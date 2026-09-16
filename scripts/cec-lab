@@ -28,13 +28,14 @@ ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().pa
 SCHEMA = ROOT / "crates/cec-lab/schemas/network-input.schema.json"
 SCHEMA_PYTHON = ROOT / ".local/schema-venv/bin/python"
 MAX_RESPONSE = 32 * 1024 * 1024
-# Reviewed source-candidate-01 is an optional operational wrapper around the
-# same native engine. A caller-selected executable hash is not a trust anchor.
+# Reference signing requires reviewed source-candidate-01 around the same native
+# engine. A caller-selected executable hash is not a trust anchor.
 GUARD_CANDIDATE_SHA256 = "401978c9eae149cd52ac4d6b41235198ae1a0844691798ba45f4d2a4158ee961"
 GUARD_BINARY_SHA256 = "572086735599484f3b7fa7cd809ecac7d795a2ce9bbdcfb8f2fae15e3c7e4139"
 GUARD_ORIGINAL_LOCK_SHA256 = "e2baac2cf25f770403d8f7808b877fd1809cd3f9efa146680126a0320b88a097"
 GUARD_ORIGINAL_BINARY_SHA256 = "7208bc199d77a540652ae511eb7bb3d416b9bc3c9e495fd672f6fca6c8ae078c"
 GUARD_UPSTREAM_COMMIT = "94d77f9f51a72e2b7d832798859f6222f08028f8"
+DEFAULT_GUARD_CANDIDATE = ROOT.parent / "cec-support/evidence/native-guard/source-candidate-01/candidate-lock.json"
 MAX_GUARD_JOURNAL = 64 * 1024 * 1024
 
 
@@ -160,6 +161,12 @@ def reviewed_guard_candidate(path: Path, binary: Path | None = None,
                 and original["engine"]["binary_sha256"] == GUARD_ORIGINAL_BINARY_SHA256,
                 "ENGINE_GUARD_ORIGINAL_CONTEXT")
     return candidate
+
+
+def reference_guard_candidate(path: Path | None = None) -> tuple[Path, dict]:
+    """Resolve the reviewed default, never an original-engine signing fallback."""
+    selected = DEFAULT_GUARD_CANDIDATE if path is None else Path(path)
+    return selected, reviewed_guard_candidate(selected, original_lock=ROOT / "artifacts/abci-engine-lock.json")
 
 
 def provisioned_native_files(home: Path, guard: Path) -> dict:
@@ -308,15 +315,21 @@ class Run:
     def binary(self, name: str) -> str:
         return str(self.path / self.manifest["binaries"][name]["file"])
 
+    def require_reference_signing(self) -> None:
+        # Legacy runs remain readable and stoppable. This check deliberately
+        # precedes every current-driver signing launch and cannot migrate keys.
+        require(not (self.path / "LOCAL-APP-TEST.json").exists(), "APPLICATION_ONLY_TEST_HISTORY_HAS_NO_NATIVE_CHAIN")
+        require(self.manifest.get("guarded_engine") == guarded_engine_provenance(),
+                "REFERENCE_REQUIRES_FULL_NATIVE_SIGNING_GUARD")
+
     def launch_arguments(self, operator: dict, kind: str) -> list[str]:
         require(kind in ["node", "engine"], "UNKNOWN_RUN_PROCESS_KIND")
+        self.require_reference_signing()
         if kind == "node":
             return [self.binary("node"), "--config", str(self.path / operator["node_config"])]
-        if self.manifest.get("guarded_engine") is not None:
-            return [self.binary("engine_guard")] + guard_arguments("start", self.path / operator["engine_home"],
-                self.path / operator["native_guard_directory"], self.manifest["run_id"],
-                self.manifest["config_hash_hex"], self.manifest["engine_genesis_sha256"])
-        return [self.binary("engine"), "start", "--home", str(self.path / operator["engine_home"])]
+        return [self.binary("engine_guard")] + guard_arguments("start", self.path / operator["engine_home"],
+            self.path / operator["native_guard_directory"], self.manifest["run_id"],
+            self.manifest["config_hash_hex"], self.manifest["engine_genesis_sha256"])
 
     def native_state(self, operator: dict) -> dict:
         home = self.path / operator["engine_home"]
@@ -464,6 +477,7 @@ class Run:
             return False
 
     def spawn(self, operator: dict, kind: str, processes: list[dict]) -> dict:
+        self.require_reference_signing()
         name = operator["operator_id"]
         old = self.latest(processes, name, kind)
         if old is not None and self.check_process(old):
@@ -549,7 +563,7 @@ class Run:
 
     def start(self) -> dict:
         with self.lock():
-            require(not (self.path / "LOCAL-APP-TEST.json").exists(), "APPLICATION_ONLY_TEST_HISTORY_HAS_NO_NATIVE_CHAIN")
+            self.require_reference_signing()
             processes, created = self.processes(), []
             initial_ids = {r["pid"] for r in processes if self.check_process(r)}
             try:
@@ -659,6 +673,9 @@ class Run:
 
 
 def initialize(args) -> dict:
+    # Resolve trust before creating a run or touching any identity. An unavailable
+    # reviewed candidate is a failure, never permission to generate unguarded keys.
+    candidate_path, candidate = reference_guard_candidate(getattr(args, "engine_guard_candidate", None))
     source = Path(args.input).resolve(strict=True)
     require(source.is_file() and source.stat().st_size <= 1024 * 1024, "LOCAL_PLAN_INPUT_LIMIT")
     destination = Path(args.run_dir).absolute()
@@ -686,15 +703,10 @@ def initialize(args) -> dict:
         observer_lock = read_json(ROOT / "artifacts/abci-observer-lock.json")
         require(digest(sources["engine"][0]) == engine_lock["engine"]["binary_sha256"], "ENGINE_PIN_MISMATCH")
         require(digest(sources["helper"][0]) == observer_lock["binary_sha256"], "OBSERVER_PIN_MISMATCH")
-        candidate_path = getattr(args, "engine_guard_candidate", None)
-        guarded = candidate_path is not None
-        if guarded:
-            candidate_path = Path(candidate_path)
-            candidate = reviewed_guard_candidate(candidate_path, original_lock=ROOT / "artifacts/abci-engine-lock.json")
-            sources["engine_guard"] = (Path(candidate["binary"]), "cec-engine-guard")
-            write_new(run / "engine-guard-candidate.json", candidate_path.read_bytes())
-            write_new(run / "original-engine-lock.json", (ROOT / "artifacts/abci-engine-lock.json").read_bytes())
-            write_new(run / "guarded-engine-provenance.json", encoded(guarded_engine_provenance()))
+        sources["engine_guard"] = (Path(candidate["binary"]), "cec-engine-guard")
+        write_new(run / "engine-guard-candidate.json", candidate_path.read_bytes())
+        write_new(run / "original-engine-lock.json", (ROOT / "artifacts/abci-engine-lock.json").read_bytes())
+        write_new(run / "guarded-engine-provenance.json", encoded(guarded_engine_provenance()))
         binaries = {}
         for name, (path, filename) in sources.items():
             target = run / "bin" / filename
@@ -703,10 +715,9 @@ def initialize(args) -> dict:
             target.chmod(0o500)
             require(digest(target) == original, "BINARY_CHANGED_DURING_COPY")
             binaries[name] = {"file": "bin/" + filename, "sha256": original, "source": str(path.resolve())}
-        if guarded:
-            reviewed_guard_candidate(run / "engine-guard-candidate.json", run / binaries["engine_guard"]["file"],
-                                     run / "original-engine-lock.json")
-            require(binaries["engine"]["sha256"] == GUARD_ORIGINAL_BINARY_SHA256, "ENGINE_GUARD_ORIGINAL_BINARY")
+        reviewed_guard_candidate(run / "engine-guard-candidate.json", run / binaries["engine_guard"]["file"],
+                                 run / "original-engine-lock.json")
+        require(binaries["engine"]["sha256"] == GUARD_ORIGINAL_BINARY_SHA256, "ENGINE_GUARD_ORIGINAL_BINARY")
         shutil.copyfile(Path(__file__), run / "bin/cec-lab-driver.py")
         (run / "bin/cec-lab-driver.py").chmod(0o500)
         binaries["driver"] = {"file": "bin/cec-lab-driver.py", "sha256": digest(run / "bin/cec-lab-driver.py"), "source": str(Path(__file__).resolve())}
@@ -726,29 +737,26 @@ def initialize(args) -> dict:
             directory = run / "validators" / name
             new_directory(directory)
             home = directory / "comet-home"
-            if guarded:
-                guard = directory / "native-guard"
-                provision_log = run / "logs" / (name + "-guard-provision.log")
-                commands.append(command([str(run / binaries["engine_guard"]["file"]), "provision", "--home", str(home),
-                                         "--guard-dir", str(guard)], provision_log, 30, 1))
-                public_identity = read_json(provision_log, 4096)
-                require(set(public_identity) == {"schema", "public_key_hex", "node_id"}
-                        and public_identity["schema"] == "cec-native-guard-provision-v0", "NATIVE_GUARD_PROVISION_RESULT")
-                provisioned[name] = {"public_identity": public_identity,
-                                     "files_before_initializer": provisioned_native_files(home, guard)}
+            guard = directory / "native-guard"
+            provision_log = run / "logs" / (name + "-guard-provision.log")
+            commands.append(command([str(run / binaries["engine_guard"]["file"]), "provision", "--home", str(home),
+                                     "--guard-dir", str(guard)], provision_log, 30, 1))
+            public_identity = read_json(provision_log, 4096)
+            require(set(public_identity) == {"schema", "public_key_hex", "node_id"}
+                    and public_identity["schema"] == "cec-native-guard-provision-v0", "NATIVE_GUARD_PROVISION_RESULT")
+            provisioned[name] = {"public_identity": public_identity,
+                                 "files_before_initializer": provisioned_native_files(home, guard)}
             commands.append(command([engine, "init", "--home", str(home)], run / "logs" / (name + "-init.log"), 30, 1))
-            if guarded:
-                require_provision_retained(provisioned[name]["files_before_initializer"], home, directory / "native-guard")
+            require_provision_retained(provisioned[name]["files_before_initializer"], home, directory / "native-guard")
             original = read_json(home / "config/genesis.json")
             require(len(original["validators"]) == 1 and original["validators"][0]["power"] == "10", "NATIVE_GENESIS_TEMPLATE")
             original_genesis.append(original)
             commands.append(command([engine, "show-node-id", "--home", str(home)], run / "logs" / (name + "-native-id.log"), 30, 1))
             node_id = (run / "logs" / (name + "-native-id.log")).read_text().strip()
-            if guarded:
-                require(public_identity["node_id"] == node_id and public_identity["public_key_hex"]
-                        == base64.b64decode(original["validators"][0]["pub_key"]["value"], validate=True).hex(),
-                        "NATIVE_GUARD_PROVISION_IDENTITY_MISMATCH")
-                require_provision_retained(provisioned[name]["files_before_initializer"], home, directory / "native-guard")
+            require(public_identity["node_id"] == node_id and public_identity["public_key_hex"]
+                    == base64.b64decode(original["validators"][0]["pub_key"]["value"], validate=True).hex(),
+                    "NATIVE_GUARD_PROVISION_IDENTITY_MISMATCH")
+            require_provision_retained(provisioned[name]["files_before_initializer"], home, directory / "native-guard")
             node_ids.append(node_id)
             abci, api, rpc, native, peer = choices[index * 5:index * 5 + 5]
             validators.append({"operator_id": name,
@@ -818,23 +826,22 @@ def initialize(args) -> dict:
                 ("instrumentation", "prometheus"): "false",
                 ("instrumentation", "prometheus_listen_addr"): '"127.0.0.1:0"',
             }))
-            if guarded:
-                guard = directory / "native-guard"
-                before = provisioned[name]["files_before_initializer"]
-                require_provision_retained(before, home, guard)
-                for artifact in [home / "config/genesis.json", configuration]:
-                    sync_file_and_parent(artifact)
-                bind_log = run / "logs" / (name + "-guard-bind.log")
-                commands.append(command([str(run / binaries["engine_guard"]["file"])] + guard_arguments("bind", home, guard,
-                    run_id, generated["config_hash_hex"], genesis_hash), bind_log, 30, 1))
-                require(read_json(bind_log, 4096) == {"schema": "cec-native-guard-bind-v0", "status": "BOUND", "run_id": run_id},
-                        "NATIVE_GUARD_BIND_RESULT")
-                after = provisioned_native_files(home, guard)
-                require(all(before[key] == after[key] for key in before if key != "guard_journal")
-                        and after["guard_journal"]["bytes"] > before["guard_journal"]["bytes"], "NATIVE_GUARD_BIND_IDENTITY_CHANGED")
-                write_new(directory / "native-provisioning.json", encoded({"schema": "cec-lab-native-provisioning-v0",
-                    "run_id": run_id, "operator_id": name, **provisioned[name], "original_initializer_retained_identity": True,
-                    "bound_files": after, "genesis_sha256": genesis_hash, "native_config_sha256": digest(configuration)}))
+            guard = directory / "native-guard"
+            before = provisioned[name]["files_before_initializer"]
+            require_provision_retained(before, home, guard)
+            for artifact in [home / "config/genesis.json", configuration]:
+                sync_file_and_parent(artifact)
+            bind_log = run / "logs" / (name + "-guard-bind.log")
+            commands.append(command([str(run / binaries["engine_guard"]["file"])] + guard_arguments("bind", home, guard,
+                run_id, generated["config_hash_hex"], genesis_hash), bind_log, 30, 1))
+            require(read_json(bind_log, 4096) == {"schema": "cec-native-guard-bind-v0", "status": "BOUND", "run_id": run_id},
+                    "NATIVE_GUARD_BIND_RESULT")
+            after = provisioned_native_files(home, guard)
+            require(all(before[key] == after[key] for key in before if key != "guard_journal")
+                    and after["guard_journal"]["bytes"] > before["guard_journal"]["bytes"], "NATIVE_GUARD_BIND_IDENTITY_CHANGED")
+            write_new(directory / "native-provisioning.json", encoded({"schema": "cec-lab-native-provisioning-v0",
+                "run_id": run_id, "operator_id": name, **provisioned[name], "original_initializer_retained_identity": True,
+                "bound_files": after, "genesis_sha256": genesis_hash, "native_config_sha256": digest(configuration)}))
             config = {"schema": "cec-node-config-v0", "engine_genesis": str(run / "engine-genesis.json"),
                 "engine_genesis_sha256_hex": genesis_hash, "config_hash_hex": generated["config_hash_hex"],
                 "native_observer": str(run / "bin/cec-engine-observer"), "profile_dir": str(run / "profile"),
@@ -849,8 +856,7 @@ def initialize(args) -> dict:
             nodes.append({"operator_id": name, "node_config": f"validators/{name}/node.json", "engine_home": f"validators/{name}/comet-home",
                           "api_address": config["api_address"], "abci_address": config["abci_address"], "engine_rpc": config["engine_rpc"],
                           "engine_node_id": node_ids[index]})
-            if guarded:
-                nodes[-1]["native_guard_directory"] = f"validators/{name}/native-guard"
+            nodes[-1]["native_guard_directory"] = f"validators/{name}/native-guard"
         for name in generated["wallet_names"]:
             config = {"schema": "cec-wallet-cli-v1", "wallet_dir": str(run / "wallets" / name), "keyring_dir": str(run / "keyrings" / name),
                 "api_address": nodes[0]["api_address"], "engine_genesis_file": str(run / "engine-genesis.json"),
@@ -864,11 +870,9 @@ def initialize(args) -> dict:
                         "key-possession.json", "app-state.json", "engine-genesis.json", "network-input.schema.json"]
         public_files += [str(p.relative_to(run)) for p in sorted((run / "profile").iterdir())]
         public_files += [f"validators/{n['operator_id']}/comet-home/config/{name}" for n in nodes for name in ["genesis.json", "config.toml"]]
-        if guarded:
-            public_files += ["guarded-engine-provenance.json", "original-engine-lock.json"]
+        public_files += ["guarded-engine-provenance.json", "original-engine-lock.json"]
         immutable = public_files + ["input-plan.json", "normalized-plan.json", "generation-request.json", "resolved-network-input.json"]
-        if guarded:
-            immutable += ["engine-guard-candidate.json"] + [f"validators/{n['operator_id']}/native-provisioning.json" for n in nodes]
+        immutable += ["engine-guard-candidate.json"] + [f"validators/{n['operator_id']}/native-provisioning.json" for n in nodes]
         immutable += [n["node_config"] for n in nodes]
         immutable += [f"validators/{n['operator_id']}/comet-home/config/{name}" for n in nodes
                       for name in ["priv_validator_key.json", "node_key.json"]]
@@ -884,8 +888,7 @@ def initialize(args) -> dict:
             "wallet_protection": "age-encrypted seeds/journal; separate plaintext owner-only wrapping identities excluded from reports",
             "schema_source_sha256": provenance["sha256"], "driver_sha256": digest(Path(__file__))}
         manifest["native_signing_guard_version"] = 1
-        if guarded:
-            manifest["guarded_engine"] = guarded_engine_provenance()
+        manifest["guarded_engine"] = guarded_engine_provenance()
         write_new(run / "manifest.json", encoded(manifest))
         write_new(run / "manifest.sha256", (digest(run / "manifest.json") + "\n").encode())
         write_new(run / "operation.lock", b"")
@@ -895,12 +898,11 @@ def initialize(args) -> dict:
             verified_run.save_native_guard(operator, verified_run.native_state(operator), False, "fresh_native_identity")
         command([generator, "__validate", str(run)], run / "logs/final-genesis-validation.log", 120, plan["local"]["proof_workers"])
         for name in immutable + ["manifest.json", "manifest.sha256"]:
-            (run / name).chmod(immutable_file_mode(name, guarded, nodes))
+            (run / name).chmod(immutable_file_mode(name, True, nodes))
         result = {"status": "INITIALIZED", "run_directory": str(run), "run_id": run_id,
                 "config_hash_hex": generated["config_hash_hex"], "mode": plan["mode"], "validators": len(nodes),
                 "wallet_configs": [str(run / "wallet-configs" / (name + ".json")) for name in generated["wallet_names"]]}
-        if guarded:
-            result["guarded_engine"] = guarded_engine_provenance()
+        result["guarded_engine"] = guarded_engine_provenance()
         return result
     except BaseException as error:
         atomic_json(run / "INIT-FAILED.json", {"status": "FAIL", "error_type": type(error).__name__,
@@ -928,10 +930,9 @@ def doctor(run: Run | None, args) -> dict:
     else:
         require(digest(Path(args.engine)) == read_json(ROOT / "artifacts/abci-engine-lock.json")["engine"]["binary_sha256"], "ENGINE_PIN_MISMATCH")
         require(digest(Path(args.helper)) == read_json(ROOT / "artifacts/abci-observer-lock.json")["binary_sha256"], "OBSERVER_PIN_MISMATCH")
-        if getattr(args, "engine_guard_candidate", None) is not None:
-            reviewed_guard_candidate(Path(args.engine_guard_candidate), original_lock=ROOT / "artifacts/abci-engine-lock.json")
-            value["guarded_engine"] = guarded_engine_provenance()
-            value["guard_validation"] = "reviewed candidate binary and provenance pins; no provision, bind or signing"
+        reference_guard_candidate(getattr(args, "engine_guard_candidate", None))
+        value["guarded_engine"] = guarded_engine_provenance()
+        value["guard_validation"] = "required reviewed candidate binary and provenance pins; no provision, bind or signing"
     return value
 
 
@@ -1056,7 +1057,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--engine", default=str(ROOT / ".local/bin/cometbft-v0.38.26-cec-p0-deps"))
     parser.add_argument("--engine-guard-candidate", type=Path,
-                        help="reviewed candidate lock for fresh init or doctor without --run; no existing key import")
+                        help="reviewed candidate lock for fresh init or doctor without --run (default: retained source-candidate-01); no unguarded fallback or existing key import")
     parser.add_argument("--helper", default=str(ROOT / ".local/bin/cec-engine-observer"))
     parser.add_argument("--node", default=str(ROOT / "target/release/cec-node"))
     parser.add_argument("--wallet", default=str(ROOT / "target/release/cec-wallet"))
@@ -1085,6 +1086,7 @@ def main() -> int:
                     with run.lock(False):
                         result = run.status()
                 elif args.command == "scenario":
+                    run.require_reference_signing()
                     require(args.scenario_name in ["vertical", "outage"] and "scenario" in run.manifest["binaries"], "FROZEN_SCENARIO_DRIVER_REQUIRED")
                     # The scenario owns its exclusive run lock. The parent must
                     # not hold it while waiting for this independently bounded job.

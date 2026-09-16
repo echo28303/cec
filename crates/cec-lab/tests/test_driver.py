@@ -7,11 +7,13 @@ import base64
 import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import uuid
@@ -153,7 +155,7 @@ class DriverGuards(unittest.TestCase):
         self.assertEqual((self.path / "processes.json").read_bytes(), before)
         with run.lock():
             pass
-        # The optional wrapper cannot turn a direct application experiment into
+        # The required wrapper cannot turn a direct application experiment into
         # an authorized native chain either. This assertion starts no process.
         run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
         with patch.object(run, "spawn", side_effect=AssertionError("no guarded process may start")):
@@ -234,16 +236,17 @@ class DriverGuards(unittest.TestCase):
             with self.assertRaisesRegex(lab.LabError, "ENGINE_GUARD_ORIGINAL_LOCK_MISMATCH"):
                 lab.reviewed_guard_candidate(candidate, executable, original)
 
-    def test_original_and_guarded_launch_arguments_are_distinct_and_frozen(self):
+    def test_only_reviewed_guarded_signing_arguments_are_available(self):
         run = self.minimal_run()
         operator = run.manifest["validators"][0]
         operator["node_config"] = "validators/v000/node.json"
         run.manifest["binaries"] = {"engine": {"file": "bin/cometbft"}, "engine_guard": {"file": "bin/cec-engine-guard"},
                                     "node": {"file": "bin/cec-node"}}
-        self.assertEqual(run.launch_arguments(operator, "engine"),
-                         [str(self.path / "bin/cometbft"), "start", "--home", str(self.path / operator["engine_home"])])
+        for kind in ["engine", "node"]:
+            with self.subTest(kind=kind):
+                with self.assertRaisesRegex(lab.LabError, "REFERENCE_REQUIRES_FULL_NATIVE_SIGNING_GUARD"):
+                    run.launch_arguments(operator, kind)
         node_arguments = [str(self.path / "bin/cec-node"), "--config", str(self.path / operator["node_config"])]
-        self.assertEqual(run.launch_arguments(operator, "node"), node_arguments)
         run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
         operator["native_guard_directory"] = "validators/v000/native-guard"
         self.assertEqual(run.launch_arguments(operator, "engine"), [str(self.path / "bin/cec-engine-guard"),
@@ -252,6 +255,131 @@ class DriverGuards(unittest.TestCase):
         self.assertEqual(run.launch_arguments(operator, "node"), node_arguments)
         with self.assertRaisesRegex(lab.LabError, "UNKNOWN_RUN_PROCESS_KIND"):
             run.launch_arguments(operator, "replacement-signer")
+
+    def test_legacy_signing_refuses_before_children_or_observation_changes(self):
+        run = self.minimal_run()
+        operator = run.manifest["validators"][0]
+        # Reproduce the precise observation gap without a native signature claim:
+        # S0, marked may-have-signed, still passes the legacy structural preflight.
+        run.save_native_guard(operator, run.native_state(operator), True, "synthetic_pre_crash_launch")
+        self.assertEqual(run.native_preflight(operator)["height"], 0)
+        retained = {str(p.relative_to(self.path)): p.read_bytes() for p in self.path.rglob("*") if p.is_file()}
+        with patch.object(lab.subprocess, "Popen", side_effect=AssertionError("legacy signing must create no child")) as child:
+            with patch.object(lab.subprocess, "run", side_effect=AssertionError("legacy signing must execute no helper")) as helper:
+                with self.assertRaisesRegex(lab.LabError, "REFERENCE_REQUIRES_FULL_NATIVE_SIGNING_GUARD"):
+                    run.start()
+                for kind in ["node", "engine"]:
+                    with self.subTest(kind=kind):
+                        with self.assertRaisesRegex(lab.LabError, "REFERENCE_REQUIRES_FULL_NATIVE_SIGNING_GUARD"):
+                            run.spawn(operator, kind, run.processes())
+                # An already-running record cannot bypass the lower-level gate.
+                with patch.object(run, "check_process", return_value=True) as check:
+                    with self.assertRaisesRegex(lab.LabError, "REFERENCE_REQUIRES_FULL_NATIVE_SIGNING_GUARD"):
+                        run.spawn(operator, "node", [{"operator":"v000", "kind":"node", "pid":123}])
+                    check.assert_not_called()
+                child.assert_not_called()
+                helper.assert_not_called()
+        self.assertEqual(retained, {str(p.relative_to(self.path)): p.read_bytes()
+                                    for p in self.path.rglob("*") if p.is_file()})
+
+    def test_legacy_inspection_and_owned_stop_remain_available(self):
+        run = self.minimal_run()
+        private_files = [self.path / "validators/v000/comet-home/config/priv_validator_key.json",
+                         self.path / "validators/v000/comet-home/data/priv_validator_state.json",
+                         self.path / "validators/v000/identity/cec-signing-key.bin"]
+        before = [p.read_bytes() for p in private_files]
+        with patch.object(lab.subprocess, "Popen", side_effect=AssertionError("inspection must not launch")), \
+             patch.object(lab, "request", side_effect=AssertionError("stopped run has no API")), \
+             patch.object(lab.signal, "pidfd_send_signal", side_effect=AssertionError("no live recorded identity")):
+            self.assertFalse(run.status()["ready"])
+            self.assertEqual(run.stop()["status"], "STOPPED")
+            self.assertEqual(lab.Run(self.path).manifest_hash, run.manifest_hash)
+        self.assertEqual(before, [p.read_bytes() for p in private_files])
+
+    def test_current_cli_refuses_legacy_start_and_frozen_scenario_before_dispatch(self):
+        self.minimal_run()
+        for command in ["start", "scenario"]:
+            with self.subTest(command=command), patch.object(sys, "argv", ["cec-lab", command,
+                    "--run-dir", str(self.path), "--name", "vertical"]), \
+                 patch.object(sys, "stderr", new_callable=io.StringIO) as stderr, \
+                 patch.object(lab.subprocess, "Popen", side_effect=AssertionError("no legacy child")) as child, \
+                 patch.object(lab.subprocess, "run", side_effect=AssertionError("no frozen legacy dispatch")) as dispatch:
+                self.assertEqual(lab.main(), 1)
+                self.assertEqual(json.loads(stderr.getvalue()), {"status":"FAIL",
+                    "error":"REFERENCE_REQUIRES_FULL_NATIVE_SIGNING_GUARD"})
+                child.assert_not_called()
+                dispatch.assert_not_called()
+
+    def test_fresh_init_defaults_to_reviewed_candidate_and_has_no_unguarded_fallback(self):
+        # Selection is separate from candidate verification, whose exact pin
+        # failures have dedicated tests above. No candidate or engine is executed.
+        with patch.object(lab, "reviewed_guard_candidate", return_value={"test":"selection-only"}) as review:
+            selected, _ = lab.reference_guard_candidate()
+            self.assertEqual(selected, lab.DEFAULT_GUARD_CANDIDATE)
+            review.assert_called_once_with(selected, original_lock=ROOT / "artifacts/abci-engine-lock.json")
+        missing = self.path / "absent-reviewed-candidate.json"
+        destination = self.path / "must-not-create-run"
+        args = SimpleNamespace(engine_guard_candidate=None, input=self.path / "must-not-read-plan", run_dir=destination)
+        with patch.object(lab, "DEFAULT_GUARD_CANDIDATE", missing), \
+             patch.object(lab.subprocess, "Popen", side_effect=AssertionError("missing guard must launch nothing")) as child, \
+             patch.object(lab.subprocess, "run", side_effect=AssertionError("missing guard must execute nothing")) as helper:
+            with self.assertRaisesRegex(lab.LabError, "UNREVIEWED_ENGINE_GUARD_CANDIDATE"):
+                lab.initialize(args)
+            self.assertFalse(destination.exists())
+            child.assert_not_called()
+            helper.assert_not_called()
+
+    def test_guarded_constructor_requires_unchanged_frozen_guard_files(self):
+        run = self.minimal_run()
+        run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
+        run.manifest["validators"][0]["native_guard_directory"] = "validators/v000/native-guard"
+        lab.new_directory(self.path / "validators/v000/native-guard")
+        lab.new_directory(self.path / "bin")
+        public_files = {
+            "guarded-engine-provenance.json": lab.encoded(lab.guarded_engine_provenance()),
+            "engine-guard-candidate.json": b'{"scope":"public synthetic constructor boundary fixture"}',
+            "original-engine-lock.json": b'{"scope":"public synthetic constructor boundary fixture"}',
+            "bin/cometbft": b"public synthetic non-executable original engine stand-in",
+            "bin/cec-engine-guard": b"public synthetic non-executable reviewed wrapper stand-in",
+        }
+        for name, raw in public_files.items():
+            lab.write_new(self.path / name, raw)
+        original_path = self.path / "bin/cometbft"
+        actual_digest = lab.digest
+        # This isolates constructor inventory checks after the independently
+        # tested reviewed-candidate trust boundary. It executes no stand-in and
+        # does not claim native candidate/provenance verification from fake bytes.
+        with patch.object(lab, "reviewed_guard_candidate", return_value={}), \
+             patch.object(lab, "digest", side_effect=lambda p: lab.GUARD_ORIGINAL_BINARY_SHA256
+                          if p == original_path else actual_digest(p)), \
+             patch.object(lab.subprocess, "Popen", side_effect=AssertionError("constructor never launches")):
+            run.manifest["immutable_files_sha256"].update({name:lab.digest(self.path/name)
+                for name in public_files if not name.startswith("bin/")})
+            run.manifest["binaries"] = {"engine":{"file":"bin/cometbft", "sha256":lab.GUARD_ORIGINAL_BINARY_SHA256},
+                "engine_guard":{"file":"bin/cec-engine-guard", "sha256":lab.digest(self.path/"bin/cec-engine-guard")}}
+            lab.atomic_json(self.path / "manifest.json", run.manifest)
+            (self.path / "manifest.sha256").write_text(lab.digest(self.path / "manifest.json"))
+            self.assertEqual(lab.Run(self.path).manifest["guarded_engine"], lab.guarded_engine_provenance())
+            for name in ["guarded-engine-provenance.json", "engine-guard-candidate.json", "original-engine-lock.json",
+                         "bin/cec-engine-guard"]:
+                path = self.path/name
+                with self.subTest(file=name, mutation="missing"):
+                    retained = path.with_name(path.name+".retained")
+                    path.rename(retained)
+                    try:
+                        with self.assertRaises((FileNotFoundError, lab.LabError)):
+                            lab.Run(self.path)
+                    finally:
+                        retained.rename(path)
+                with self.subTest(file=name, mutation="changed"):
+                    original = path.read_bytes()
+                    path.write_bytes(original+b" ")
+                    try:
+                        with self.assertRaisesRegex(lab.LabError, "IMMUTABLE_ARTIFACT_CHANGED|RUN_BINARY_CHANGED"):
+                            lab.Run(self.path)
+                    finally:
+                        path.write_bytes(original)
+                self.assertEqual(lab.Run(self.path).manifest["guarded_engine"], lab.guarded_engine_provenance())
 
     def test_original_initializer_must_retain_every_provisioned_private_file(self):
         run = self.minimal_run()
