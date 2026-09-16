@@ -6,6 +6,7 @@ mod health;
 mod metrics;
 mod peer;
 pub mod runtime;
+mod work;
 
 use cec_api::{Code, Request, Response, Result};
 use cec_core::{Id, wire::Context};
@@ -18,7 +19,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, mpsc};
 
@@ -69,17 +70,17 @@ impl Node {
         T: Send + 'static,
         F: FnOnce() -> Result<T> + Send + 'static,
     {
-        let permit = self
-            .workers
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Code::Busy)?;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            f()
-        })
-        .await
-        .map_err(|_| Code::SafetyHalt)?
+        work::try_run(self.workers.clone(), f).await
+    }
+    /// Only the configured, bounded collector task set can queue here. A
+    /// remote quorum may cancel a local vote future while its durable worker
+    /// finishes; retaining the resulting receipt must wait for that worker.
+    pub(crate) async fn collector_blocking<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T> + Send + 'static,
+    {
+        work::wait_and_run(self.workers.clone(), Duration::from_secs(30), f).await
     }
     async fn validate(self: &Arc<Self>, payment: Vec<u8>) -> Result<Id> {
         peer::cheap_payment(self, &payment)?;

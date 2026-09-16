@@ -11,3 +11,7 @@ pub mod observer;
 pub mod probe;
 pub mod transport;
 pub use probe::{ProbeApplication, ProbeCrash, ProbeStore, verify_snapshot};
+// Expose the selected native application interface to independent composition
+// targets without requiring another version of the ABCI wire dependencies.
+pub use tendermint_abci::Application as NativeApplication;
+pub use tendermint_proto::v0_38::abci as native_messages;

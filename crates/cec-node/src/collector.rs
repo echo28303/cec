@@ -137,7 +137,7 @@ async fn phase(
                 let writer = node.writer.clone();
                 let admission = node.clone();
                 let outcome = node
-                    .blocking(move || {
+                    .collector_blocking(move || {
                         if rc.is_none() {
                             admission.reservation_space()?;
                         }
@@ -162,8 +162,10 @@ async fn phase(
                             .map_err(error::core)?;
                         let writer = node.writer.clone();
                         let id = pending.id;
-                        node.blocking(move || writer.mark_delivered(id).map_err(error::store))
-                            .await?;
+                        node.collector_blocking(move || {
+                            writer.mark_delivered(id).map_err(error::store)
+                        })
+                        .await?;
                         Ok(pending.vote)
                     }
                     VoteOutcome::AlreadyCheckpointed => Err(Code::AlreadyCheckpointed),
@@ -206,7 +208,7 @@ async fn phase(
 async fn publish_receipt(node: Arc<Node>, receipt: Vec<u8>) -> Result<()> {
     let writer = node.writer.clone();
     let retained = receipt.clone();
-    node.blocking(move || writer.learn_receipt(&retained).map_err(error::store))
+    node.collector_blocking(move || writer.learn_receipt(&retained).map_err(error::store))
         .await?;
     let mut entry = Vec::new();
     put_bytes(&mut entry, &receipt).map_err(error::core)?;
@@ -219,27 +221,66 @@ async fn publish_receipt(node: Arc<Node>, receipt: Vec<u8>) -> Result<()> {
         let node = node.clone();
         let receipt = receipt.clone();
         let target = member.transport_peer_id;
-        jobs.push(async move { request(&node, target, 5, &receipt).await });
+        jobs.push(async move {
+            for attempt in 0..3 {
+                let result = match request(&node, target, 5, &receipt).await {
+                    Ok(raw) => receipt_ack(&node, &raw, &receipt),
+                    Err(code) => Err(code),
+                };
+                match result {
+                    Err(Code::Busy | Code::NotReady | Code::Unavailable) if attempt < 2 => {
+                        let mut jitter = [0];
+                        getrandom::fill(&mut jitter).map_err(|_| Code::Unavailable)?;
+                        tokio::time::sleep(Duration::from_millis(
+                            100 * (1 << attempt) + u64::from(jitter[0]),
+                        ))
+                        .await;
+                    }
+                    _ => return result,
+                }
+            }
+            Err(Code::Unavailable)
+        });
     }
     // Receipt is already durably available regardless of relay or engine liveness.
-    let _ = node.engine.submit(&entry).await;
-    while jobs.next().await.is_some() {}
+    let _ = tokio::join!(node.engine.submit(&entry), async {
+        while jobs.next().await.is_some() {}
+    });
     Ok(())
 }
-pub async fn collect(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
-    let started = Instant::now();
+fn receipt_ack(node: &Node, raw: &[u8], receipt: &[u8]) -> Result<()> {
+    let frame = Frame::decode(raw, &node.context, node.descriptor.limits().max_frame_bytes)
+        .map_err(error::core)?;
+    let mut r =
+        Reader::new(frame.body, node.descriptor.limits().max_frame_bytes).map_err(error::core)?;
+    if frame.message_type == 10 {
+        let code = Code::try_from(r.u16().map_err(error::core)?)?;
+        r.finish().map_err(error::core)?;
+        return Err(code);
+    }
+    if frame.message_type != 9
+        || !matches!(
+            r.u16().map_err(error::core)?,
+            peer::FINAL | peer::CHECKPOINTED
+        )
+        || r.bytes(node.descriptor.limits().max_frame_bytes)
+            .map_err(error::core)?
+            != receipt
+    {
+        return Err(Code::Malformed);
+    }
+    r.finish().map_err(error::core)
+}
+async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
     let tx = cec_crypto::transaction_id(&payment);
     if node.descriptor.mode() == Mode::BftControl {
         let mut entry = Vec::new();
         put_bytes(&mut entry, &payment).map_err(error::core)?;
-        let result = node.engine.submit(&entry).await;
-        node.metrics.collect(started.elapsed(), result.is_ok());
-        return result;
+        return node.engine.submit(&entry).await;
     }
     if let Some(receipt) = retained(node.clone(), tx, 4).await {
         // Native proof validation is still mandatory even for a certified object.
         if publish_receipt(node.clone(), receipt).await.is_ok() {
-            node.metrics.collect(started.elapsed(), true);
             return Ok(());
         }
     }
@@ -264,7 +305,6 @@ pub async fn collect(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
             let rc = Certificate::decode(rc, node.descriptor.roster()).map_err(error::core)?;
             let receipt = Receipt::encode(&payment, &rc, &pc).map_err(error::core)?;
             publish_receipt(node.clone(), receipt).await?;
-            node.metrics.collect(started.elapsed(), true);
             return Ok(());
         }
         if attempt < 2 {
@@ -276,6 +316,13 @@ pub async fn collect(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
             .await;
         }
     }
-    node.metrics.collect(started.elapsed(), false);
     Err(Code::Unavailable)
+}
+pub async fn collect(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
+    let started = Instant::now();
+    let result = collect_inner(node.clone(), payment).await;
+    // All terminal paths, including readiness, admission and persistence
+    // failures, receive exactly one outcome and one measured duration.
+    node.metrics.collect(started.elapsed(), result.is_ok());
+    result
 }
