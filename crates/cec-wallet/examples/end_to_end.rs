@@ -27,6 +27,13 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+#[path = "load_driver/mod.rs"]
+mod load_driver;
+
+pub fn load_driver_main() -> ExitCode {
+    load_driver::main_entry()
+}
+
 const MAX_PLAN: usize = 64 * 1024;
 const MAX_CONFIG: usize = 64 * 1024;
 const MAX_RESPONSE: usize = 32 * 1024 * 1024;
@@ -1224,6 +1231,126 @@ fn dependency_ready(
     Ok(Some(tx))
 }
 
+fn observe_once(
+    run: &Run,
+    trace: &mut Trace,
+    writer: &Writer,
+    origin: Instant,
+    index: usize,
+    tx: &Id,
+    original: &[u8],
+) -> Result<bool> {
+    let action = &run.plan.actions[index];
+    let source = &run.configs[&action.sender_config];
+    let recipient = &run.configs[&action.recipient_config];
+    let mode = run.genesis.ledger().descriptor().mode();
+    trace.actions[index].remaining(origin)?;
+    trace.actions[index].poll_count += 1;
+    if mode == Mode::Cec {
+        certificates(
+            run,
+            &mut trace.actions[index],
+            origin,
+            source.api_address,
+            tx,
+            original,
+        )?;
+        writer.save(trace)?;
+    }
+    // Both modes observe the production recipient operation before the
+    // same additional checkpoint/target-eligibility inspection. In control
+    // mode an as-yet absent target is pending only at the exact proven
+    // receive_checkpointed boundary below.
+    if (mode == Mode::BftControl || trace.actions[index].at("pc_strictly_verified").is_some())
+        && trace.actions[index]
+            .at("native_recipient_verified")
+            .is_none()
+    {
+        let result = command(
+            run,
+            trace,
+            writer,
+            origin,
+            index,
+            "receive",
+            &args(
+                "receive",
+                &action.recipient_config,
+                Some(&action.request_file),
+                Some(tx),
+            )?,
+        )?;
+        if let Err(error) = result
+            && !retryable(&error)
+            && !awaiting_control_inclusion(
+                mode,
+                &error,
+                trace.actions[index]
+                    .commands
+                    .last()
+                    .ok_or(Failure("MISSING_COMMAND_TRACE"))?,
+            )
+        {
+            return Err(Failure("NATIVE_RECIPIENT_REJECTED"));
+        }
+    }
+    let result = command(
+        run,
+        trace,
+        writer,
+        origin,
+        index,
+        "scan",
+        &args("scan", &action.recipient_config, None, None)?,
+    )?;
+    match result {
+        Ok(scanned) => {
+            let (inclusion, spendable, included_at, spendable_at) = inspect_target(
+                recipient,
+                &run.genesis,
+                height(&scanned)?,
+                tx,
+                &run.requests[index],
+                original,
+                origin,
+            )?;
+            if let Some(inclusion) = inclusion {
+                trace.actions[index].mark("checkpoint_inclusion_verified", included_at);
+                trace.actions[index].checkpoint.get_or_insert(inclusion);
+                // The independent replay has verified the exact payment and
+                // signed block. In the control, this is finality (spec 12.2),
+                // even if a prior receive poll preceded the block's arrival.
+                if mode == Mode::BftControl {
+                    trace.actions[index].mark("final_verified", included_at);
+                }
+            }
+            if spendable {
+                trace.actions[index].mark("target_notes_spendable", spendable_at);
+                // received_spendability includes receive_checkpointed and
+                // exact recipient/value plus commitment/witness validation.
+                if mode == Mode::BftControl {
+                    trace.actions[index].mark("native_recipient_verified", spendable_at);
+                }
+            }
+        }
+        Err(error) if retryable(&error) => {}
+        Err(_) => return Err(Failure("SIGNED_SCAN_REJECTED")),
+    }
+    writer.save(trace)?;
+    if [
+        "final_verified",
+        "checkpoint_inclusion_verified",
+        "target_notes_spendable",
+    ]
+    .into_iter()
+    .all(|key| trace.actions[index].timely(key))
+    {
+        trace.actions[index].outcome = "PASS";
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn perform(
     run: &Run,
     trace: &mut Trace,
@@ -1233,7 +1360,6 @@ fn perform(
 ) -> Result<()> {
     let action = &run.plan.actions[index];
     let source = &run.configs[&action.sender_config];
-    let recipient = &run.configs[&action.recipient_config];
     let dependency = dependency_ready(run, trace, writer, origin, index)?;
     let result = command(
         run,
@@ -1329,99 +1455,8 @@ fn perform(
             }
         }
     }
-    let mode = run.genesis.ledger().descriptor().mode();
     for _ in 0..run.plan.max_polls_per_action {
-        trace.actions[index].remaining(origin)?;
-        trace.actions[index].poll_count += 1;
-        if mode == Mode::Cec {
-            certificates(
-                run,
-                &mut trace.actions[index],
-                origin,
-                source.api_address,
-                &tx,
-                &original,
-            )?;
-            writer.save(trace)?;
-        }
-        // Both modes observe the production recipient operation before the
-        // same additional checkpoint/target-eligibility inspection. In control
-        // mode an as-yet absent target is pending only at the exact proven
-        // receive_checkpointed boundary below.
-        if (mode == Mode::BftControl || trace.actions[index].at("pc_strictly_verified").is_some())
-            && trace.actions[index]
-                .at("native_recipient_verified")
-                .is_none()
-        {
-            let result = command(
-                run,
-                trace,
-                writer,
-                origin,
-                index,
-                "receive",
-                &args(
-                    "receive",
-                    &action.recipient_config,
-                    Some(&action.request_file),
-                    Some(&tx),
-                )?,
-            )?;
-            if let Err(error) = result
-                && !retryable(&error)
-                && !awaiting_control_inclusion(
-                    mode,
-                    &error,
-                    trace.actions[index]
-                        .commands
-                        .last()
-                        .ok_or(Failure("MISSING_COMMAND_TRACE"))?,
-                )
-            {
-                return Err(Failure("NATIVE_RECIPIENT_REJECTED"));
-            }
-        }
-        let result = command(
-            run,
-            trace,
-            writer,
-            origin,
-            index,
-            "scan",
-            &args("scan", &action.recipient_config, None, None)?,
-        )?;
-        match result {
-            Ok(scanned) => {
-                let (inclusion, spendable, included_at, spendable_at) = inspect_target(
-                    recipient,
-                    &run.genesis,
-                    height(&scanned)?,
-                    &tx,
-                    &run.requests[index],
-                    &original,
-                    origin,
-                )?;
-                if let Some(inclusion) = inclusion {
-                    trace.actions[index].mark("checkpoint_inclusion_verified", included_at);
-                    trace.actions[index].checkpoint.get_or_insert(inclusion);
-                }
-                if spendable {
-                    trace.actions[index].mark("target_notes_spendable", spendable_at);
-                }
-            }
-            Err(error) if retryable(&error) => {}
-            Err(_) => return Err(Failure("SIGNED_SCAN_REJECTED")),
-        }
-        writer.save(trace)?;
-        if [
-            "final_verified",
-            "checkpoint_inclusion_verified",
-            "target_notes_spendable",
-        ]
-        .into_iter()
-        .all(|key| trace.actions[index].timely(key))
-        {
-            trace.actions[index].outcome = "PASS";
+        if observe_once(run, trace, writer, origin, index, &tx, &original)? {
             return Ok(());
         }
         let remaining = trace.actions[index].remaining(origin)?;
