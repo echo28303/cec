@@ -586,6 +586,7 @@ dependencies = [
  "cec-ledger",
  "cec-network",
  "cec-store",
+ "cec-wallet",
  "futures",
  "getrandom 0.4.3",
  "hex",

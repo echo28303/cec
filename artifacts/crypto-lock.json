@@ -1,5 +1,5 @@
 {
-  "cargo_lock_sha256": "43b49f1850f78e1bb523995d751f447607ae27a0facabcdf1d870047c77caf2c",
+  "cargo_lock_sha256": "5893c9e049e3442332616ead725a868ad06c71280d8ec4ee209f393a5d537a46",
   "circuit_version": "FixedPostNu6_2",
   "compatibility_report_sha256": "a54c201bbe107947b4752b299f961053c8324016991c5c18b9d4ad364ffc9ba3",
   "dependencies": [

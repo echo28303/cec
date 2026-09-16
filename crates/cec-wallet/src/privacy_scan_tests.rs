@@ -429,6 +429,26 @@ impl Matchers {
         self.patterns.push(bytes);
         Ok(())
     }
+    fn base64_patterns(&mut self, raw: &[u8]) -> ScanResult<()> {
+        let base64 = Zeroizing::new(cec_api::encode(raw));
+        self.pattern(Zeroizing::new(base64.as_bytes().to_vec()))?;
+        self.pattern(Zeroizing::new(
+            base64.trim_end_matches('=').as_bytes().to_vec(),
+        ))?;
+        let mut url = Zeroizing::new(base64.as_bytes().to_vec());
+        for byte in url.iter_mut() {
+            *byte = match *byte {
+                b'+' => b'-',
+                b'/' => b'_',
+                value => value,
+            };
+        }
+        self.pattern(Zeroizing::new(url.to_vec()))?;
+        while url.last() == Some(&b'=') {
+            url.pop();
+        }
+        self.pattern(url)
+    }
     fn add(&mut self, class: &'static str, raw: &[u8]) -> ScanResult<()> {
         need(
             raw.len() >= 32 && raw.len() <= 2048,
@@ -438,16 +458,15 @@ impl Matchers {
         self.pattern(Zeroizing::new(raw.to_vec()))?;
         self.pattern(Zeroizing::new(hex::encode(raw).into_bytes()))?;
         self.pattern(Zeroizing::new(hex::encode_upper(raw).into_bytes()))?;
-        let base64 = Zeroizing::new(cec_api::encode(raw));
-        self.pattern(Zeroizing::new(base64.as_bytes().to_vec()))?;
-        self.pattern(Zeroizing::new(
-            base64.trim_end_matches('=').as_bytes().to_vec(),
-        ))?;
-        let url = Zeroizing::new(base64.replace('+', "-").replace('/', "_"));
-        self.pattern(Zeroizing::new(url.as_bytes().to_vec()))?;
-        self.pattern(Zeroizing::new(
-            url.trim_end_matches('=').as_bytes().to_vec(),
-        ))
+        self.base64_patterns(raw)?;
+        // One slice begins on an enclosing object's triplet boundary for each
+        // possible canary offset. Complete interior groups depend on neither
+        // unknown surrounding bytes nor padding. The minimum slice is 30 bytes.
+        for skip in 0..3 {
+            let length = (raw.len() - skip) / 3 * 3;
+            self.base64_patterns(&raw[skip..skip + length])?;
+        }
+        Ok(())
     }
     fn contains(&self, raw: &[u8]) -> bool {
         self.patterns.iter().any(|pattern| {
@@ -776,6 +795,118 @@ fn streaming_matcher_self_check_covers_encodings_and_chunk_boundaries() {
             .scan(&mut std::io::Cursor::new([0u8; 100]), 99)
             .is_err(),
         "PRIVACY_SCANNER_LIMIT_FAILED"
+    );
+}
+
+fn check_encoded_enclosing_object(
+    matchers: &Matchers,
+    object: &[u8],
+    canary_start: usize,
+    canary_length: usize,
+) -> usize {
+    let skip = (3 - canary_start % 3) % 3;
+    let encoded_start = (canary_start + skip) / 3 * 4;
+    let encoded_length = (canary_length - skip) / 3 * 4;
+    let mut cases = 0;
+    for url_safe in [false, true] {
+        for padded in [false, true] {
+            // Encode the enclosing binary object independently of the matcher,
+            // including the unknown prefix/suffix groups around the canary.
+            let text = Zeroizing::new(cec_api::encode(object));
+            let mut encoded = Zeroizing::new(text.as_bytes().to_vec());
+            if url_safe {
+                for byte in encoded.iter_mut() {
+                    if *byte == b'+' {
+                        *byte = b'-';
+                    } else if *byte == b'/' {
+                        *byte = b'_';
+                    }
+                }
+            }
+            if !padded {
+                while encoded.last() == Some(&b'=') {
+                    encoded.pop();
+                }
+            }
+            for split in [None, Some(1), Some(encoded_length - 1)] {
+                let prefix = split.map_or(0, |n| CHUNK - encoded_start - n);
+                let mut input = Zeroizing::new(vec![b'.'; prefix]);
+                input.extend_from_slice(&encoded);
+                input.extend_from_slice(b":public-suffix");
+                assert!(
+                    matchers
+                        .scan(&mut std::io::Cursor::new(input.as_slice()), MAX_FILE as u64)
+                        .is_ok_and(|(matched, _, _)| matched),
+                    "PRIVACY_EMBEDDED_BASE64_SELF_CHECK_FAILED"
+                );
+                cases += 1;
+            }
+        }
+    }
+    cases
+}
+
+#[test]
+fn embedded_base64_canaries_cover_enclosing_objects_and_chunk_boundaries() {
+    let mut cases = 0;
+    for length in [32, 64, 96, 1028] {
+        let mut canary = Zeroizing::new(vec![0u8; length]);
+        OsRng.fill_bytes(canary.as_mut_slice());
+        let mut matchers = Matchers::new();
+        assert!(matchers.add("self_check_only", &canary).is_ok());
+        for prefix in [0, 1, 2, 18, 19, 20] {
+            for suffix in [1, 2, 3] {
+                let mut object = Zeroizing::new(vec![0u8; prefix + length + suffix]);
+                OsRng.fill_bytes(object.as_mut_slice());
+                object[prefix..prefix + length].copy_from_slice(&canary);
+                cases += check_encoded_enclosing_object(&matchers, &object, prefix, length);
+            }
+        }
+        assert!(
+            matchers.coverage.get("self_check_only") == Some(&1),
+            "PRIVACY_CANARY_CLASS_COUNT_CHANGED"
+        );
+    }
+    assert!(cases == 864, "PRIVACY_ENCODING_CASE_COUNT_CHANGED");
+
+    // An encoding fixture with the pinned native plaintext shape, not a claim
+    // that these random enclosing bytes form a genuine native note.
+    let mut object = Zeroizing::new(vec![0u8; 564]);
+    OsRng.fill_bytes(object.as_mut_slice());
+    let mut matchers = Matchers::new();
+    assert!(matchers.add("native_shape_only", &object[20..52]).is_ok());
+    assert!(
+        check_encoded_enclosing_object(&matchers, &object, 20, 32) == 12,
+        "PRIVACY_NATIVE_SHAPE_CASE_COUNT_CHANGED"
+    );
+    println!("PRIVACY_EMBEDDED_BASE64_CASES_PASS matrix=864 native_shape=12");
+}
+
+#[test]
+fn matcher_length_bounds_and_duplicate_canaries_remain_bounded() {
+    for length in [31, 2049] {
+        let mut raw = Zeroizing::new(vec![0u8; length]);
+        OsRng.fill_bytes(raw.as_mut_slice());
+        let mut matchers = Matchers::new();
+        assert!(
+            matchers.add("invalid_length_only", &raw).is_err()
+                && matchers.patterns.is_empty()
+                && matchers.coverage.is_empty(),
+            "PRIVACY_CANARY_LENGTH_BOUND_FAILED"
+        );
+    }
+    let mut raw = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(raw.as_mut());
+    let mut matchers = Matchers::new();
+    assert!(matchers.add("duplicate_only", raw.as_slice()).is_ok());
+    let patterns = matchers.patterns.len();
+    let bytes = matchers.bytes;
+    assert!(matchers.add("duplicate_only", raw.as_slice()).is_ok());
+    assert!(
+        matchers.patterns.len() == patterns
+            && matchers.bytes == bytes
+            && matchers.coverage.get("duplicate_only") == Some(&2),
+        "PRIVACY_CANARY_DEDUPLICATION_FAILED"
     );
 }
 

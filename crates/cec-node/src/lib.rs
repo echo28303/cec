@@ -8,6 +8,9 @@ mod peer;
 pub mod runtime;
 mod work;
 
+#[cfg(test)]
+mod low_disk_tests;
+
 use cec_api::{Code, Request, Response, Result};
 use cec_core::{Id, wire::Context};
 use cec_ledger::{Mode, NetworkDescriptor};
