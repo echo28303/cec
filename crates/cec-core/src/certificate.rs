@@ -1,0 +1,319 @@
+//! Strict individual Ed25519 certificates (document 05). No batch/legacy path.
+use crate::{
+    Error, Id, Result,
+    wire::{Context, Phase, Reader, hash, put_bytes},
+};
+use ed25519_dalek::{Signature, VerifyingKey};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug)]
+pub struct Roster {
+    keys: Vec<VerifyingKey>,
+    q: usize,
+    f: usize,
+}
+
+impl Roster {
+    pub fn from_keys(keys: &[[u8; 32]]) -> Result<Self> {
+        if keys.is_empty() || keys.len() > u32::MAX as usize {
+            return Err(Error::InvalidRoster);
+        }
+        let mut seen = BTreeSet::new();
+        let keys = keys
+            .iter()
+            .map(|bytes| {
+                let key = VerifyingKey::from_bytes(bytes).map_err(|_| Error::InvalidRoster)?;
+                if key.is_weak()
+                    || key.to_edwards().compress().to_bytes() != *bytes
+                    || !seen.insert(*bytes)
+                {
+                    return Err(Error::InvalidRoster);
+                }
+                Ok(key)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let n = keys.len();
+        let f = (n - 1) / 3;
+        let q = n.checked_mul(2).ok_or(Error::InvalidRoster)? / 3 + 1;
+        if q != n - f || 2 * q - n <= f {
+            return Err(Error::InvalidRoster);
+        }
+        Ok(Self { keys, q, f })
+    }
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+    pub fn quorum(&self) -> usize {
+        self.q
+    }
+    pub fn faults(&self) -> usize {
+        self.f
+    }
+    pub fn keys(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.keys.iter().map(VerifyingKey::to_bytes)
+    }
+    pub fn possession_statement(challenge: Id, key: Id) -> Result<Id> {
+        hash("KEY-POSSESSION", &[&challenge, &key])
+    }
+    /// Required by roster generation; re-reading a trusted immutable roster
+    /// need not solicit new proof-of-possession signatures.
+    pub fn verify_possession(&self, challenge: Id, signatures: &[[u8; 64]]) -> Result<()> {
+        if signatures.len() != self.len() {
+            return Err(Error::InvalidRoster);
+        }
+        for (key, sig) in self.keys.iter().zip(signatures) {
+            let statement = Self::possession_statement(challenge, key.to_bytes())?;
+            key.verify_strict(&statement, &Signature::from_bytes(sig))
+                .map_err(|_| Error::InvalidRoster)?;
+        }
+        Ok(())
+    }
+    pub fn verify_vote(&self, context: &Context, vote: &Vote) -> Result<()> {
+        let key = self
+            .keys
+            .get(vote.signer as usize)
+            .ok_or(Error::InvalidCertificate)?;
+        key.verify_strict(
+            &context.statement(vote.phase, vote.tx),
+            &Signature::from_bytes(&vote.signature),
+        )
+        .map_err(|_| Error::InvalidCertificate)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vote {
+    pub phase: Phase,
+    pub tx: Id,
+    pub signer: u32,
+    pub signature: [u8; 64],
+}
+impl Vote {
+    pub const SIZE: usize = 101;
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::SIZE);
+        out.push(self.phase as u8);
+        out.extend(self.tx);
+        out.extend(self.signer.to_le_bytes());
+        out.extend(self.signature);
+        out
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes, Self::SIZE)?;
+        let vote = Self {
+            phase: r.u8()?.try_into()?,
+            tx: r.fixed()?,
+            signer: r.u32()?,
+            signature: r.fixed()?,
+        };
+        r.finish()?;
+        Ok(vote)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Certificate {
+    phase: Phase,
+    tx: Id,
+    bitmap: Vec<u8>,
+    signatures: Vec<[u8; 64]>,
+}
+
+/// Only `Certificate::verify` can construct this token. It authenticates the
+/// validator statement, never the monetary validity of a native payment.
+#[derive(Clone, Debug)]
+pub struct VerifiedCertificate {
+    certificate: Certificate,
+    context: Context,
+    roster_keys: Vec<Id>,
+}
+impl VerifiedCertificate {
+    pub fn phase(&self) -> Phase {
+        self.certificate.phase
+    }
+    pub fn tx_id(&self) -> Id {
+        self.certificate.tx
+    }
+    pub fn context(&self) -> Context {
+        self.context
+    }
+    pub fn certificate(&self) -> &Certificate {
+        &self.certificate
+    }
+    pub(crate) fn roster_keys(&self) -> &[Id] {
+        &self.roster_keys
+    }
+}
+
+impl Certificate {
+    pub fn max_size(roster: &Roster) -> Result<usize> {
+        41usize
+            .checked_add(roster.len().div_ceil(8))
+            .and_then(|x| x.checked_add(roster.len().checked_mul(64)?))
+            .ok_or(Error::LimitExceeded)
+    }
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+    pub fn tx_id(&self) -> Id {
+        self.tx
+    }
+    pub fn collect(
+        context: &Context,
+        roster: &Roster,
+        phase: Phase,
+        tx: Id,
+        votes: &[Vote],
+    ) -> Result<Self> {
+        if votes.len() < roster.quorum() || votes.len() > roster.len() {
+            return Err(Error::InvalidCertificate);
+        }
+        let mut sorted = BTreeMap::new();
+        for vote in votes {
+            if vote.phase != phase
+                || vote.tx != tx
+                || sorted.insert(vote.signer, vote.signature).is_some()
+            {
+                return Err(Error::InvalidCertificate);
+            }
+            roster.verify_vote(context, vote)?;
+        }
+        let mut bitmap = vec![0; roster.len().div_ceil(8)];
+        let mut signatures = Vec::with_capacity(votes.len());
+        for (i, sig) in sorted {
+            bitmap[i as usize / 8] |= 1 << (i % 8);
+            signatures.push(sig);
+        }
+        Ok(Self {
+            phase,
+            tx,
+            bitmap,
+            signatures,
+        })
+    }
+    fn shape(&self, roster: &Roster) -> Result<()> {
+        if self.bitmap.len() != roster.len().div_ceil(8)
+            || self.signatures.len() < roster.quorum()
+            || self.signatures.len() > roster.len()
+        {
+            return Err(Error::InvalidCertificate);
+        }
+        let remaining = roster.len() % 8;
+        if remaining != 0 && self.bitmap.last().is_some_and(|b| *b >> remaining != 0) {
+            return Err(Error::InvalidCertificate);
+        }
+        if self
+            .bitmap
+            .iter()
+            .map(|x| x.count_ones() as usize)
+            .sum::<usize>()
+            != self.signatures.len()
+        {
+            return Err(Error::InvalidCertificate);
+        }
+        Ok(())
+    }
+    pub fn verify(&self, context: &Context, roster: &Roster) -> Result<VerifiedCertificate> {
+        self.shape(roster)?;
+        let statement = context.statement(self.phase, self.tx);
+        let mut sigs = self.signatures.iter();
+        for (i, key) in roster.keys.iter().enumerate() {
+            if self.bitmap[i / 8] & (1 << (i % 8)) != 0 {
+                let sig = sigs.next().ok_or(Error::InvalidCertificate)?;
+                key.verify_strict(&statement, &Signature::from_bytes(sig))
+                    .map_err(|_| Error::InvalidCertificate)?;
+            }
+        }
+        Ok(VerifiedCertificate {
+            certificate: self.clone(),
+            context: *context,
+            roster_keys: roster.keys().collect(),
+        })
+    }
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = vec![self.phase as u8];
+        out.extend(self.tx);
+        put_bytes(&mut out, &self.bitmap)?;
+        out.extend(
+            u32::try_from(self.signatures.len())
+                .map_err(|_| Error::LimitExceeded)?
+                .to_le_bytes(),
+        );
+        for signature in &self.signatures {
+            out.extend(signature);
+        }
+        Ok(out)
+    }
+    pub fn decode(raw: &[u8], roster: &Roster) -> Result<Self> {
+        let mut r = Reader::new(raw, Self::max_size(roster)?)?;
+        let phase = r.u8()?.try_into()?;
+        let tx = r.fixed()?;
+        let bitmap = r.bytes(roster.len().div_ceil(8))?.to_vec();
+        let count = r.u32()? as usize;
+        if count < roster.quorum() || count > roster.len() {
+            return Err(Error::InvalidCertificate);
+        }
+        // Check all remaining bytes exist before allocating a signature vector.
+        let raw_sigs = r.take(count.checked_mul(64).ok_or(Error::LimitExceeded)?)?;
+        r.finish()?;
+        let signatures = raw_sigs.as_chunks::<64>().0.to_vec();
+        let cert = Self {
+            phase,
+            tx,
+            bitmap,
+            signatures,
+        };
+        cert.shape(roster)?;
+        Ok(cert)
+    }
+}
+
+/// This is certificate/framing validation only. The native adapter must also
+/// validate `payment` before an application reports a final receipt.
+pub struct Receipt<'a> {
+    pub payment: &'a [u8],
+    pub reserve: VerifiedCertificate,
+    pub publish: VerifiedCertificate,
+}
+impl<'a> Receipt<'a> {
+    pub fn decode(
+        raw: &'a [u8],
+        context: &Context,
+        roster: &Roster,
+        max_payment: usize,
+    ) -> Result<Self> {
+        let max_cert = Certificate::max_size(roster)?;
+        let max = max_payment
+            .checked_add(max_cert.checked_mul(2).ok_or(Error::LimitExceeded)?)
+            .and_then(|n| n.checked_add(12))
+            .ok_or(Error::LimitExceeded)?;
+        let mut r = Reader::new(raw, max)?;
+        let payment = r.bytes(max_payment)?;
+        let reserve = Certificate::decode(r.bytes(max_cert)?, roster)?.verify(context, roster)?;
+        let publish = Certificate::decode(r.bytes(max_cert)?, roster)?.verify(context, roster)?;
+        r.finish()?;
+        let id = hash("TX-ID", &[payment])?;
+        if reserve.phase() != Phase::Reserve
+            || publish.phase() != Phase::Publish
+            || reserve.tx_id() != id
+            || publish.tx_id() != id
+        {
+            return Err(Error::InvalidCertificate);
+        }
+        Ok(Self {
+            payment,
+            reserve,
+            publish,
+        })
+    }
+    pub fn encode(payment: &[u8], reserve: &Certificate, publish: &Certificate) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        put_bytes(&mut out, payment)?;
+        put_bytes(&mut out, &reserve.encode()?)?;
+        put_bytes(&mut out, &publish.encode()?)?;
+        Ok(out)
+    }
+}

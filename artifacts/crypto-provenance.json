@@ -1,0 +1,165 @@
+{
+  "bundle_selector": "BundleVersion::orchard_v2",
+  "cargo_lock_sha256": "64cd46d850687d5955c9c00a8ececb1a78bf503646dd0524e914d702f91da640",
+  "circuit_selector": "OrchardCircuitVersion::FixedPostNu6_2",
+  "consensus_dependency_roots": [
+    "cec-core",
+    "cec-crypto"
+  ],
+  "crypto_features": [
+    "ed25519-dalek@3.0.0/default",
+    "ed25519-dalek@3.0.0/fast",
+    "ed25519-dalek@3.0.0/zeroize",
+    "halo2_proofs@0.3.5/batch",
+    "halo2_proofs@0.3.5/floor-planner-v1-legacy-pdqsort",
+    "halo2_proofs@0.3.5/halo2_legacy_pdqsort",
+    "halo2_proofs@0.3.5/multicore",
+    "orchard@0.15.5/circuit",
+    "orchard@0.15.5/multicore",
+    "orchard@0.15.5/std",
+    "pasta_curves@0.5.2/alloc",
+    "pasta_curves@0.5.2/bits",
+    "pasta_curves@0.5.2/blake2b_simd",
+    "pasta_curves@0.5.2/default",
+    "pasta_curves@0.5.2/glv",
+    "pasta_curves@0.5.2/lazy_static",
+    "pasta_curves@0.5.2/sqrt-table",
+    "reddsa@0.5.2/alloc",
+    "reddsa@0.5.2/hex",
+    "reddsa@0.5.2/serde",
+    "reddsa@0.5.2/std",
+    "reddsa@0.5.2/thiserror",
+    "reddsa@0.5.2/zeroize",
+    "zcash_note_encryption@0.4.2/alloc",
+    "zcash_note_encryption@0.4.2/default"
+  ],
+  "crypto_packages": [
+    {
+      "checksum_or_commit": "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de",
+      "name": "ed25519-dalek",
+      "version": "3.0.0"
+    },
+    {
+      "checksum_or_commit": "fb2a697cad929f706b7987fe804ad57d43622cd37463ba7e4d662a926fdcfea3",
+      "name": "halo2_gadgets",
+      "version": "0.5.0"
+    },
+    {
+      "checksum_or_commit": "f5aca1c66059a919227dec97444a11a4350d2f9c820ca48690988f0aa0e81cbf",
+      "name": "halo2_proofs",
+      "version": "0.3.5"
+    },
+    {
+      "checksum_or_commit": "30821f91f0fa8660edca547918dc59812893b497d07c1144f326f07fdd94aba9",
+      "name": "incrementalmerkletree",
+      "version": "0.8.2"
+    },
+    {
+      "checksum_or_commit": "a3cb2b35534bba3c63fbf640dc6cd9dfd1ece2fae886cdab4ab1f1e380dd6ca1",
+      "name": "orchard",
+      "version": "0.15.5"
+    },
+    {
+      "checksum_or_commit": "3437083215c505e867eea5478371feba43d7689d6d15ec0a209eb46fb0d4cda6",
+      "name": "pasta_curves",
+      "version": "0.5.2"
+    },
+    {
+      "checksum_or_commit": "4784b85c8bfd17b36b86e664e6e504ecdb586001086ee23749e4a633bbb84832",
+      "name": "reddsa",
+      "version": "0.5.2"
+    },
+    {
+      "checksum_or_commit": "e1cb1b9170c94370e3d66c5cc0877661db743337588b64de7711239eed462198",
+      "name": "zcash_note_encryption",
+      "version": "0.4.2"
+    }
+  ],
+  "excluded_matching_packages": [],
+  "exporter_helpers": {
+    "vk_export_domain.rs": "32b35ff49d8d22c792712ed22ddf8d04dee5b635ae512320f310644b60c39446",
+    "vk_export_halo2.rs": "e85bfc8260b34f9149cd60181d741d82086e641f2e517477c4befae677fd4bc1",
+    "vk_export_main.rs": "6da07d6ffaf04d9dc362404fe4eaa8c56e4da8f18629994d656233231b7f7551",
+    "vk_export_orchard.rs": "33f6e66d7aa873e9a6b3a9aba4d95931530fc2ef3fc23f64c3534832e8d2d7df"
+  },
+  "exporter_source_manifest": [
+    {
+      "name": "orchard",
+      "sha256": "a3cb2b35534bba3c63fbf640dc6cd9dfd1ece2fae886cdab4ab1f1e380dd6ca1",
+      "url": "https://static.crates.io/crates/orchard/orchard-0.15.5.crate",
+      "version": "0.15.5"
+    },
+    {
+      "name": "halo2_proofs",
+      "sha256": "f5aca1c66059a919227dec97444a11a4350d2f9c820ca48690988f0aa0e81cbf",
+      "url": "https://static.crates.io/crates/halo2_proofs/halo2_proofs-0.3.5.crate",
+      "version": "0.3.5"
+    },
+    {
+      "append_sha256": "e85bfc8260b34f9149cd60181d741d82086e641f2e517477c4befae677fd4bc1",
+      "appended_source": "vk_export_halo2.rs",
+      "original_sha256": "12b80139f13e6d51eb5913855ec6e7de89534e43ea41f989b50ddfe02f1a9a95",
+      "result_sha256": "4cdf85151419d322550d1d9bf4190d32b93432dd84979484494629e8dda942f8",
+      "target": "halo2_proofs-0.3.5/src/plonk.rs"
+    },
+    {
+      "append_sha256": "32b35ff49d8d22c792712ed22ddf8d04dee5b635ae512320f310644b60c39446",
+      "appended_source": "vk_export_domain.rs",
+      "original_sha256": "7cbe623a71732c6b0e1d99f409d53feffb1db4d867e4fb40bf582f5d26ad41ab",
+      "result_sha256": "cb589b075a07e40f9338213760f2a0cda07757e1099e48a9c8f768ca4198a86e",
+      "target": "halo2_proofs-0.3.5/src/poly/domain.rs"
+    },
+    {
+      "append_sha256": "33f6e66d7aa873e9a6b3a9aba4d95931530fc2ef3fc23f64c3534832e8d2d7df",
+      "appended_source": "vk_export_orchard.rs",
+      "original_sha256": "0b7820a9a4883a4167815ca4e9b309b1eb4ee12a591917f5343ba4e9f4075d3e",
+      "result_sha256": "3b92eb0f6f2f55a91f14ee69642b9993a0fbcf86777a628d9a1b15fccf9c7e61",
+      "target": "orchard-0.15.5/src/circuit.rs"
+    }
+  ],
+  "exporter_source_manifest_sha256": "e57204a8ab88275c524851a74d94df00b53b5ed5635b585647b8a5c71a12b9e2",
+  "profile_id_hex": "461f8d73b95d53ed83f90c8136307423f0788d2f88d48925d40acf85e1266a48",
+  "proof_length_bytes": 7264,
+  "public_vector_sha256": {
+    "binding-signature.bin": "eef254dbde65371e1cd11fa6c269d198bec14a8f694a6d794c78502f70f9f46e",
+    "duplicate-nullifier.bin": "65b0ba01274ecfa8ad13941b3c4e5fb13ede6472afeaf03dda784fdf2ae15936",
+    "encoding.json": "fe05dd9611bb43e20b604b62e4e6fe2668cb8c98d4892a81c8990db3718c6009",
+    "genesis-unsigned-body.bin": "2b12b2f794449e490a93fb89677197c444fe60c8b9f4047303e06a17a9bd81df",
+    "genesis.bin": "99d9562112b731f5c7135938e1576de770ad68e67ba6d1e968ad97babf9d9701",
+    "header.bin": "c9695b300f2260301b5baf0bcc9606909d480a8b0120fb6572aa9a176480f2d4",
+    "merge.bin": "e3da2653cfb50c42c8b8e3a74875b81ef9871576e7349e949a506ec4bc790a89",
+    "payment-preimage.bin": "80d026d3fa8940a982d6627d1633f5554a189e6eaf2adf16458ea46c375911c8",
+    "payment.bin": "753eb0337bf5756fa0b9a3b96bce01f9f498610007c848361599f83e9c64cbf7",
+    "proof.bin": "54e5297720376a9fd4c63dda502b5be7fe2aac4bba2ec96512a2321dd02317a7",
+    "respend.bin": "5e0dc6c0198e18444fac25cf902ed59fd2f0443d56a1f02a7035c81dbb2de491",
+    "roundtrip.json": "7d3124fcf2342ff0c04245fd6a61b49857890239b956e6f42f108fc50df23733",
+    "spend-signatures.bin": "b1c936ec4651c13fa82b0d86d036b9ad4f3096bbf37c824b479f1e21de12e432",
+    "transaction-id.bin": "b6da02aa9f9099152b1500f9042ffff57b6c051cf0a4cc1e07d52e5742e880b1",
+    "unsigned-body.bin": "aeb40808d14c896659428456a76fc621ff9b11f2b300dd19ae916e85a4a5d528",
+    "wallet-digest.bin": "c0d21b9214442bde1c4c373f2c3f747d6913c52bade537a1eddf601ae7a64e47"
+  },
+  "reproduction_script_sha256": {
+    "export_native_vectors.py": "7a6a6d0089c89d08531ed7483b6e58cda69af3c3af6f5e4c17c1325833810002",
+    "freeze_profile.py": "587ebe197346066507011997ebdc3407e2580d8ddb0aebfa3881dac4ec3f4de8",
+    "prepare_upstream_tests.py": "19b2636db682e555f188c225ef06ba302ffc25b146c649ee6e3a21c860af55ed",
+    "prepare_vk_exporter.py": "6e2add0b087e0da421fceea2519e7f530b681547001a3a6b996ae2f004cc5125",
+    "validate_lock.py": "b25d879bf4525e9aa7734c9a76b75d1abbba1a8fa3e20f0550e0dbb484bb67be",
+    "verify_public_vectors.py": "e51516601f37ff86258e0c94ff63b5bf04ad511174dc1187fd184af8832ff31b"
+  },
+  "runtime_dependencies_unmodified": true,
+  "rust_toolchain": "rustc 1.98.1 (48a229cea 2026-09-01)\nbinary: rustc\ncommit-hash: 48a229ceaefd4985c50990b14116b6d856af0985\ncommit-date: 2026-09-01\nhost: x86_64-unknown-linux-gnu\nrelease: 1.98.1\nLLVM version: 22.1.8",
+  "schema_version": "cec-crypto-provenance-v0",
+  "tooling_lock_sha256": {
+    "halo2-gadgets-tests.Cargo.lock": "239517e60e80218924d6a6d83276c4172052d7dd77ab185fbf1dc0448196f0b2",
+    "orchard-tests.Cargo.lock": "f09d59dfce1fdadcf24338673275319648f2a7e2804cb68fc71da3f8fe6ea7e8",
+    "schema-requirements.txt": "8908b8dde5f6a9d0cfb025ef464134e3b40197e4a2757ac573917e4ec7643a2c",
+    "vk-exporter.Cargo.lock": "92bc4d226c328154cc40fcfba683f46afd143daa00f7dc27189c7f4510b2b7a4"
+  },
+  "tree_depth": 32,
+  "verification_key_encoding_bytes": 234779,
+  "verification_key_fingerprint": {
+    "method": "sha256-cec-orchard-vk-canonical-v1",
+    "value_hex": "879fa0731e286769d1a42efe22888139fd46b8025178254f968100efd13ddf8d"
+  },
+  "wire_adapter_revision": 0
+}

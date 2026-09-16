@@ -1,0 +1,45 @@
+    // CEC isolated test harness. This code is inserted into upstream's cfg(test)
+    // module only; it is never compiled into a CEC node or the runtime dependency.
+    #[test]
+    fn cec_malicious_private_witnesses() {
+        let pk=ProvingKey::build(OrchardCircuitVersion::FixedPostNu6_2);
+        let vk=VerifyingKey::build(OrchardCircuitVersion::FixedPostNu6_2);
+        let (valid, instance, _) = cec_nonzero_fixture(OsRng, OrchardCircuitVersion::FixedPostNu6_2, false);
+        let raw=instance.to_halo2_instance().iter().map(|p|p.to_vec()).collect();
+        assert_eq!(MockProver::run(K,&valid,raw).unwrap().verify(),Ok(()));
+        let proof=Proof::create(&pk,&[valid],core::slice::from_ref(&instance),OsRng).unwrap();
+        proof.verify(&vk,core::slice::from_ref(&instance)).unwrap();
+        for case in ["value_creation", "wrong_ownership", "wrong_nullifier_key", "wrong_membership_path"] {
+            let (mut circuit,mut public,note)=cec_nonzero_fixture(OsRng,OrchardCircuitVersion::FixedPostNu6_2,false);
+            match case {
+                // A hidden output value different from the constrained output commitment.
+                "value_creation"=>circuit.v_new=Value::known(crate::value::NoteValue::from_raw(1)),
+                "wrong_ownership"=>{
+                    let (_, wrong_fvk, _) = Note::dummy(&mut OsRng,None,NoteVersion::V2);
+                    let alpha=pallas::Scalar::random(OsRng);
+                    let wrong_ak:crate::keys::SpendValidatingKey=wrong_fvk.clone().into();
+                    public.rk=wrong_ak.randomize(&alpha);
+                    public.nf_old=note.nullifier(&wrong_fvk);
+                    circuit.alpha=Value::known(alpha);circuit.ak=Value::known(wrong_ak);
+                    circuit.nk=Value::known(*wrong_fvk.nk());
+                    circuit.rivk=Value::known(wrong_fvk.rivk(crate::keys::Scope::External));
+                },
+                "wrong_nullifier_key"=>{
+                    let (_,wrong_fvk,_)=Note::dummy(&mut OsRng,None,NoteVersion::V2);
+                    circuit.nk=Value::known(*wrong_fvk.nk());
+                    public.nf_old=note.nullifier(&wrong_fvk);
+                },
+                "wrong_membership_path"=>circuit.path=Value::known(MerklePath::dummy(&mut OsRng).auth_path()),
+                _=>unreachable!(),
+            }
+            let raw=public.to_halo2_instance().iter().map(|p|p.to_vec()).collect();
+            assert!(MockProver::run(K,&circuit,raw).unwrap().verify().is_err(),"constraint system accepted {case}");
+            // This is a real invalid witness fed directly into the native IPA prover,
+            // bypassing the honest Builder's ownership/balance/witness prechecks.
+            match Proof::create(&pk,&[circuit],core::slice::from_ref(&public),OsRng) {
+                Ok(proof)=>{assert!(proof.verify(&vk,core::slice::from_ref(&public)).is_err(),"native verifier accepted {case}");std::eprintln!("CEC case {case}: native IPA proof produced; fixed verifier rejected");},
+                Err(_)=>{std::eprintln!("CEC case {case}: native prover rejected before a proof was produced");},
+            }
+            std::eprintln!("CEC malicious native witness rejected: {case}");
+        }
+    }

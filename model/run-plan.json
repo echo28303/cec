@@ -1,0 +1,117 @@
+{
+  "schema_version": "cec-finite-model-plan-v0",
+  "declared_before_final_suite_utc": "2026-09-16T17:29:28.908069+00:00",
+  "java_max_heap": "4g",
+  "workers": 2,
+  "processes_at_once": 1,
+  "per_run_time_limit_seconds": 180,
+  "suite_time_limit_seconds": 600,
+  "seed": 20260916,
+  "fingerprint_polynomial": 0,
+  "algorithm": "exhaustive BFS, no state constraint/symmetry reduction",
+  "native_tree_depth_unchanged": 32,
+  "bounds": {
+    "CECExclusion": "n4 f1 q3, two transactions with inputs A/B and A/C, M4 B1, arbitrary certificate subsets, 3 honest crash/restart bits when enabled",
+    "CECDurable": "one honest writer plus fixed reachable peer RC prefix (two honest and one Byzantine); T/U overlap; lifetime local budget1; nine crash boundaries; disk failure and repair",
+    "CECCapacity": "n4 f1 q3, four disjoint abstract transactions, model leaf capacity16 genesis2 => M7 B1; separate capacity4 genesis0 => M2 B0"
+  },
+  "scope_limits": [
+    "Finite logical state only; native proofs and strict Ed25519 remain external assumptions.",
+    "Atomic durable batches and honest nonrollback storage are modeled, not physically tested.",
+    "No liveness/fairness requirement; expected unresolved contention/withholding is preserved.",
+    "No malicious full coordinated rollback detection claim.",
+    "Network queue/codec, native tree and actual ABCI lifecycle require separate implementation tests."
+  ],
+  "cases": [
+    {
+      "model": "CECExclusion",
+      "config": "CECExclusion.cfg"
+    },
+    {
+      "model": "CECExclusion",
+      "config": "CECExclusionCrash.cfg"
+    },
+    {
+      "model": "CECDurable",
+      "config": "CECDurable.cfg"
+    },
+    {
+      "model": "CECCapacity",
+      "config": "CECCapacity.cfg"
+    },
+    {
+      "model": "CECCapacity",
+      "config": "CECCapacityZeroBudget.cfg"
+    },
+    {
+      "model": "CECExclusion",
+      "config": "CECExclusion-NeverSupersession.cfg",
+      "expected_witness": "NeverSupersession"
+    },
+    {
+      "model": "CECExclusion",
+      "config": "CECExclusion-NeverCheckpointPartialConflict.cfg",
+      "expected_witness": "NeverCheckpointPartialConflict"
+    },
+    {
+      "model": "CECExclusion",
+      "config": "CECExclusion-NeverWithheldFinal.cfg",
+      "expected_witness": "NeverWithheldFinal"
+    },
+    {
+      "model": "CECExclusion",
+      "config": "CECExclusion-NeverSubsetVariants.cfg",
+      "expected_witness": "NeverSubsetVariants"
+    },
+    {
+      "model": "CECExclusion",
+      "config": "CECExclusion-NeverBudgetExhaustedPublish.cfg",
+      "expected_witness": "NeverBudgetExhaustedPublish"
+    },
+    {
+      "model": "CECExclusion",
+      "config": "CECExclusion-NeverContentionStall.cfg",
+      "expected_witness": "NeverContentionStall"
+    },
+    {
+      "model": "CECDurable",
+      "config": "CECDurable-NeverReserveIntentRecovery.cfg",
+      "expected_witness": "NeverReserveIntentRecovery"
+    },
+    {
+      "model": "CECDurable",
+      "config": "CECDurable-NeverReserveComputedRecovery.cfg",
+      "expected_witness": "NeverReserveComputedRecovery"
+    },
+    {
+      "model": "CECDurable",
+      "config": "CECDurable-NeverReserveOutboxRecovery.cfg",
+      "expected_witness": "NeverReserveOutboxRecovery"
+    },
+    {
+      "model": "CECDurable",
+      "config": "CECDurable-NeverReserveSendRecovery.cfg",
+      "expected_witness": "NeverReserveSendRecovery"
+    },
+    {
+      "model": "CECDurable",
+      "config": "CECDurable-NeverPublishIntentRecovery.cfg",
+      "expected_witness": "NeverPublishIntentRecovery"
+    },
+    {
+      "model": "CECDurable",
+      "config": "CECDurable-NeverPublishComputedRecovery.cfg",
+      "expected_witness": "NeverPublishComputedRecovery"
+    },
+    {
+      "model": "CECDurable",
+      "config": "CECDurable-NeverPublishOutboxRecovery.cfg",
+      "expected_witness": "NeverPublishOutboxRecovery"
+    },
+    {
+      "model": "CECDurable",
+      "config": "CECDurable-NeverPublishSendRecovery.cfg",
+      "expected_witness": "NeverPublishSendRecovery"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "boot_id": "0404040404040404040404040404040404040404040404040404040404040404",
+  "classification": "public verification vectors; fresh private wallet keys not exported",
+  "config_hash": "0202020202020202020202020202020202020202020202020202020202020202",
+  "context": "synthetic context for adapter tests, not a network descriptor",
+  "elapsed_seconds": 6.321850316,
+  "fee": 1,
+  "genesis_root": "bdb09f9c0f4a88df9efa07e90671076d29d4baa057f5ae50479aaecae9071c38",
+  "issued": 100,
+  "merge_root": "d821d882d081e0724e53ca4dbd1ece8c8bc3963b1d640b1c2460e01ef1529d12",
+  "native_duplicate_proof_and_auth_valid": true,
+  "negative_checks": 56,
+  "network_id": "0101010101010101010101010101010101010101010101010101010101010101",
+  "payment_bytes": 9257,
+  "payment_root": "56f150395fc39f8c42655481175ab53855fae1778de91472dad0299fd38e6a2c",
+  "payment_tx_id": "fa6da9c8b13f10c12028a460074f062d508a0269e0130f9504f13a359bcf3242",
+  "profile_id": "0303030303030303030303030303030303030303030303030303030303030303",
+  "proof_bytes": 7264,
+  "respend_root": "e29010e5013afa8724acf9a18e93793f704125890973d0ee85dc8437d925dd29",
+  "respend_tx_id": "7fe04d32b9e710aba0f7258972990aab89776dd74eac34e023c5046d5a140b5b",
+  "wallet_digest": "3168209f39d1314baae81d7551d15dfe729f876489c106ff068241d64554c2a7"
+}

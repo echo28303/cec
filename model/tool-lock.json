@@ -1,0 +1,27 @@
+{
+  "schema_version": "cec-model-tool-lock-v0",
+  "tool": "TLA+ Tools / TLC",
+  "release_tag": "v1.7.4",
+  "release_url": "https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4",
+  "download_url": "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar",
+  "official_release_sha1": "bee4a54f3ee3d4afc347c3240ec2d9e93b075104",
+  "download_sha1": "bee4a54f3ee3d4afc347c3240ec2d9e93b075104",
+  "sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
+  "size_bytes": 2274532,
+  "tag_reference": {
+    "ref": "refs/tags/v1.7.4",
+    "node_id": "MDM6UmVmNTA5MDY5Mjc6cmVmcy90YWdzL3YxLjcuNA==",
+    "url": "https://api.github.com/repos/tlaplus/tlaplus/git/refs/tags/v1.7.4",
+    "object": {
+      "sha": "5a47802b5c391f59ecdd44117981f4ff8c0656ba",
+      "type": "commit",
+      "url": "https://api.github.com/repos/tlaplus/tlaplus/git/commits/5a47802b5c391f59ecdd44117981f4ff8c0656ba"
+    }
+  },
+  "java_policy": "local Java 21; record exact java -version per run",
+  "java_max_heap": "4g",
+  "tlc_workers": 2,
+  "tlc_seed": 20260916,
+  "tool_jar_path": ".local/tools/tla2tools-1.7.4.jar",
+  "authenticity_limit": "Official HTTPS GitHub release and published SHA-1 compared; SHA-256 pins retrieved bytes. No upstream binary signature was published in inspected release metadata."
+}

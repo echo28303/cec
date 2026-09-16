@@ -1,0 +1,10 @@
+[package]
+name = "cec-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rocksdb = { version = "=0.25.0", default-features = false, features = ["bindgen-runtime", "lz4"] }
+thiserror.workspace = true
+

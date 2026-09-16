@@ -1,0 +1,8 @@
+[
+  {
+    "destination": "fixtures/outer-wire-vectors.json",
+    "source": "../CEC-v0-Specification-Pack/fixtures/outer-wire-vectors.json",
+    "sha256": "4b1591459ca58df486b3d9652b447722741cb0bbee23cc751cc2e5ae9c20f59c",
+    "purpose": "Synthetic independent encoding conformance; no real notes or proofs"
+  }
+]

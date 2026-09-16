@@ -1,0 +1,40 @@
+[graph]
+all-features = false
+
+[advisories]
+db-path = ".local/deny-advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "Reviewed maintenance-only advisory: paste 1.0.15 is a proc macro in pinned flex-error/ABCI. No reported vulnerability; see cec-support/reports/dependency-compatibility.md. Reassess on adapter upgrades." },
+]
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0", "Zlib", "ISC"]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    "arrayref@0.3.10", "append-only-vec@0.1.9", "internment@0.8.7",
+    "proc-macro1", "proc-macro-en", "aovine", "arone", "aronenao", "tinymember",
+    "orchard:<0.14.0", "halo2_gadgets:<0.5.0",
+]
+
+[[bans.features]]
+crate = "ed25519-dalek@3.0.0"
+deny = ["batch", "legacy_compatibility", "hazmat"]
+
+[[bans.features]]
+crate = "orchard@0.15.5"
+deny = ["test-dependencies", "unstable-frost"]
+
+[[bans.features]]
+crate = "libp2p@0.57.0"
+deny = ["autonat", "dcutr", "dns", "kad", "mdns", "plaintext", "quic", "relay", "rendezvous", "upnp", "websocket", "websocket-websys", "webtransport-websys"]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

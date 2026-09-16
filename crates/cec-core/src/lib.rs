@@ -1,0 +1,47 @@
+//! Canonical CEC encoding and deterministic protocol transitions.
+
+pub mod certificate;
+pub mod cj;
+pub mod protocol;
+pub mod wire;
+
+pub type Id = [u8; 32];
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("MALFORMED")]
+    Malformed,
+    #[error("LIMIT_EXCEEDED")]
+    LimitExceeded,
+    #[error("WRONG_NETWORK")]
+    WrongNetwork,
+    #[error("WRONG_PROFILE")]
+    WrongProfile,
+    #[error("WRONG_EPOCH")]
+    WrongEpoch,
+    #[error("INVALID_AUTHORIZATION")]
+    InvalidAuthorization,
+    #[error("INVALID_FEE")]
+    InvalidFee,
+    #[error("DUPLICATE_NULLIFIER")]
+    DuplicateNullifier,
+    #[error("UNKNOWN_ANCHOR")]
+    UnknownAnchor,
+    #[error("ALREADY_CHECKPOINTED")]
+    AlreadyCheckpointed,
+    #[error("RESERVATION_CONFLICT")]
+    ReservationConflict,
+    #[error("CERTIFIED_CONFLICT")]
+    CertifiedConflict,
+    #[error("CAPACITY_EXHAUSTED")]
+    CapacityExhausted,
+    #[error("SAFETY_HALT")]
+    SafetyHalt,
+    #[error("INVALID_ROSTER")]
+    InvalidRoster,
+    #[error("INVALID_CERTIFICATE")]
+    InvalidCertificate,
+    #[error("INVALID_STATE")]
+    InvalidState,
+}

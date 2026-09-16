@@ -1,0 +1,49 @@
+{
+  "schema_version": "cec-native-wire-vectors-v0",
+  "classification": "public native proof and wire conformance artifacts; no private keys or witnesses",
+  "header_bytes": 115,
+  "action_bytes": 820,
+  "unsigned_body_bytes": 8950,
+  "proof_bytes": 7264,
+  "authorization_bytes": 192,
+  "payment_bytes": 9257,
+  "genesis_bytes": 9142,
+  "fields": {
+    "header.bin": {
+      "bytes": 115,
+      "sha256": "c9695b300f2260301b5baf0bcc9606909d480a8b0120fb6572aa9a176480f2d4"
+    },
+    "unsigned-body.bin": {
+      "bytes": 8950,
+      "sha256": "aeb40808d14c896659428456a76fc621ff9b11f2b300dd19ae916e85a4a5d528"
+    },
+    "payment-preimage.bin": {
+      "bytes": 9065,
+      "sha256": "80d026d3fa8940a982d6627d1633f5554a189e6eaf2adf16458ea46c375911c8"
+    },
+    "proof.bin": {
+      "bytes": 7264,
+      "sha256": "54e5297720376a9fd4c63dda502b5be7fe2aac4bba2ec96512a2321dd02317a7"
+    },
+    "spend-signatures.bin": {
+      "bytes": 128,
+      "sha256": "b1c936ec4651c13fa82b0d86d036b9ad4f3096bbf37c824b479f1e21de12e432"
+    },
+    "binding-signature.bin": {
+      "bytes": 64,
+      "sha256": "eef254dbde65371e1cd11fa6c269d198bec14a8f694a6d794c78502f70f9f46e"
+    },
+    "wallet-digest.bin": {
+      "bytes": 32,
+      "sha256": "c0d21b9214442bde1c4c373f2c3f747d6913c52bade537a1eddf601ae7a64e47"
+    },
+    "transaction-id.bin": {
+      "bytes": 32,
+      "sha256": "b6da02aa9f9099152b1500f9042ffff57b6c051cf0a4cc1e07d52e5742e880b1"
+    },
+    "genesis-unsigned-body.bin": {
+      "bytes": 8950,
+      "sha256": "2b12b2f794449e490a93fb89677197c444fe60c8b9f4047303e06a17a9bd81df"
+    }
+  }
+}

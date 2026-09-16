@@ -1,0 +1,79 @@
+{
+  "schema": "cec-abci-engine-lock-v0",
+  "scope": "P0 native engine/adapter compatibility; not CEC application acceptance",
+  "engine": {
+    "upstream_url": "https://github.com/cometbft/cometbft.git",
+    "tag": "v0.38.26",
+    "tag_object": "2228c7101a00994a14811e15cd8795c7e70713c2",
+    "commit": "94d77f9f51a72e2b7d832798859f6222f08028f8",
+    "dependency_patch": "artifacts/cometbft-v0.38.26-dependencies.patch",
+    "dependency_patch_sha256": "d3fcbbb6f1f0677b6339b2afca60bb8e5dc6af1a62c752777ca0d9b3e4dd4de0",
+    "go_mod_sha256": "de45a74f02eda50d5285a0a297993212586dc47f343482f5a3be49260062d6f6",
+    "go_sum_sha256": "fcb08779131fa9ea99ad9e418585f67f3592a9b530ae53b0585b48bfb728f81a",
+    "binary_basename": "cometbft-v0.38.26-cec-p0-deps",
+    "binary_sha256": "7208bc199d77a540652ae511eb7bb3d416b9bc3c9e495fd672f6fca6c8ae078c",
+    "build_arguments": [
+      "build",
+      "-p",
+      "4",
+      "-trimpath",
+      "-mod=readonly",
+      "-o",
+      "<output>",
+      "./cmd/cometbft"
+    ],
+    "build_environment": {
+      "GOTOOLCHAIN": "local",
+      "GOMAXPROCS": "4"
+    },
+    "go_source_changes": [
+      "go.mod",
+      "go.sum"
+    ]
+  },
+  "go_toolchain": {
+    "version": "go1.27.1",
+    "os": "linux",
+    "arch": "amd64",
+    "url": "https://go.dev/dl/go1.27.1.linux-amd64.tar.gz",
+    "archive_sha256": "63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445",
+    "bin_go_sha256": "30969f97169d7f43fe6a085873d75613adc21e30818a8c61d95bd27275df4624"
+  },
+  "rust_abci": {
+    "wire_schema": "tendermint_proto::v0_38::abci",
+    "rust_toolchain": "1.98.1",
+    "packages": [
+      {
+        "name": "prost",
+        "version": "0.13.5",
+        "checksum": "2796faa41db3ec313a31f7624d9286acf277b52de526150b7e69f3debf891ee5"
+      },
+      {
+        "name": "tendermint-abci",
+        "version": "0.40.4",
+        "checksum": "87265abf4063fc70605f33fd0117c0bea375d2b05a269aaf317e3ba9e6b5e6b5"
+      },
+      {
+        "name": "tendermint-proto",
+        "version": "0.40.4",
+        "checksum": "d2c40e13d39ca19082d8a7ed22de7595979350319833698f8b1080f29620a094"
+      }
+    ],
+    "transport": "cec-abci bounded socket wrapper around pinned Application trait/protobuf; 1MiB frame/8 connections",
+    "cargo_lock_sha256_at_validation": "bc1741852a2f690ad3e08cdf6065e33a9012d3b43221b33867a46c57f3ccd2d3"
+  },
+  "advisories": {
+    "scanner": "govulncheck@v1.8.0",
+    "database": "https://vuln.go.dev",
+    "database_modified": "2026-09-15T18:39:25Z",
+    "scan_target": "./cmd/cometbft",
+    "affected_imported_packages": 0,
+    "reachable_symbols": 0,
+    "module_only": [
+      "GO-2026-5841",
+      "GO-2026-5932",
+      "GO-2026-6354",
+      "GO-2026-6355"
+    ]
+  }
+}
