@@ -1,0 +1,233 @@
+//! The exact document 05 identity descriptor. No local routing or timing fields.
+use crate::{LedgerError, Result};
+use cec_core::{
+    Id,
+    certificate::{Certificate, Roster},
+    cj,
+    wire::hash,
+};
+use cec_crypto::{PAYMENT_BYTES, reference_profile_id};
+use libp2p_identity::PeerId;
+use serde_json::Value;
+use std::{collections::BTreeSet, str::FromStr};
+
+/// Startup input budget, not a new consensus parameter or alternate circuit.
+pub const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Cec,
+    BftControl,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub max_transaction_bytes: usize,
+    /// Payload size, excluding the frame's four-byte length prefix.
+    pub max_frame_bytes: usize,
+    /// Sum of the exact ABCI transaction byte lengths, including CEC framing.
+    pub max_checkpoint_bytes: usize,
+    pub max_checkpoint_transactions: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RosterMember {
+    pub cec_public_key: Id,
+    pub comet_public_key: Id,
+    pub transport_peer_id: PeerId,
+}
+
+#[derive(Clone, Debug)]
+pub struct NetworkDescriptor {
+    raw: Vec<u8>,
+    network_id: Id,
+    boot_id: Id,
+    profile_id: Id,
+    mode: Mode,
+    fee: u64,
+    limits: Limits,
+    roster: Roster,
+    members: Vec<RosterMember>,
+}
+
+pub(crate) fn text(v: &Value) -> Result<&str> {
+    v.as_str().ok_or(LedgerError::Descriptor)
+}
+pub(crate) fn hex_id(v: &Value) -> Result<Id> {
+    let s = text(v)?;
+    if s.len() != 64
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(LedgerError::Descriptor);
+    }
+    hex::decode(s)
+        .map_err(|_| LedgerError::Descriptor)?
+        .try_into()
+        .map_err(|_| LedgerError::Descriptor)
+}
+fn positive(v: &Value) -> Result<usize> {
+    let n = v
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or(LedgerError::Descriptor)?;
+    usize::try_from(n).map_err(|_| LedgerError::ResourceLimit)
+}
+
+impl NetworkDescriptor {
+    pub fn parse(raw: &[u8]) -> Result<Self> {
+        let v = cj::parse(raw, MAX_DESCRIPTOR_BYTES)?;
+        let m = cj::exact_fields(
+            &v,
+            &[
+                "schema_version",
+                "protocol_version",
+                "epoch",
+                "network_nonce_hex",
+                "mode",
+                "profile_id_hex",
+                "roster",
+                "fixed_fee_atomic",
+                "consensus_limits",
+            ],
+        )?;
+        if m["schema_version"] != "cec-network-descriptor-v0"
+            || m["protocol_version"] != 0
+            || m["epoch"] != 0
+        {
+            return Err(LedgerError::Descriptor);
+        }
+        let nonce = hex_id(&m["network_nonce_hex"])?;
+        let profile_id = hex_id(&m["profile_id_hex"])?;
+        if profile_id != reference_profile_id() {
+            return Err(LedgerError::Profile);
+        }
+        let mode = match text(&m["mode"])? {
+            "cec" => Mode::Cec,
+            "bft-control" => Mode::BftControl,
+            _ => return Err(LedgerError::Descriptor),
+        };
+        let fee = cj::decimal_amount(text(&m["fixed_fee_atomic"])?, i64::MAX as u64)?;
+        let mut keys = BTreeSet::new();
+        let mut peers = BTreeSet::new();
+        let members = m["roster"]
+            .as_array()
+            .ok_or(LedgerError::Descriptor)?
+            .iter()
+            .map(|v| {
+                let r = cj::exact_fields(
+                    v,
+                    &[
+                        "cec_public_key_hex",
+                        "comet_public_key_hex",
+                        "transport_peer_id",
+                    ],
+                )?;
+                let cec_public_key = hex_id(&r["cec_public_key_hex"])?;
+                let comet_public_key = hex_id(&r["comet_public_key_hex"])?;
+                if !keys.insert(cec_public_key) || !keys.insert(comet_public_key) {
+                    return Err(LedgerError::Descriptor);
+                }
+                let peer_text = text(&r["transport_peer_id"])?;
+                let transport_peer_id =
+                    PeerId::from_str(peer_text).map_err(|_| LedgerError::Descriptor)?;
+                if transport_peer_id.to_string() != peer_text || !peers.insert(transport_peer_id) {
+                    return Err(LedgerError::Descriptor);
+                }
+                Ok(RosterMember {
+                    cec_public_key,
+                    comet_public_key,
+                    transport_peer_id,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let roster =
+            Roster::from_keys(&members.iter().map(|r| r.cec_public_key).collect::<Vec<_>>())?;
+        Roster::from_keys(
+            &members
+                .iter()
+                .map(|r| r.comet_public_key)
+                .collect::<Vec<_>>(),
+        )?;
+        let l = cj::exact_fields(
+            &m["consensus_limits"],
+            &[
+                "max_transaction_bytes",
+                "max_frame_bytes",
+                "max_checkpoint_bytes",
+                "max_checkpoint_transactions",
+            ],
+        )?;
+        let limits = Limits {
+            max_transaction_bytes: positive(&l["max_transaction_bytes"])?,
+            max_frame_bytes: positive(&l["max_frame_bytes"])?,
+            max_checkpoint_bytes: positive(&l["max_checkpoint_bytes"])?,
+            max_checkpoint_transactions: positive(&l["max_checkpoint_transactions"])?,
+        };
+        let max_receipt = PAYMENT_BYTES
+            .checked_add(
+                Certificate::max_size(&roster)?
+                    .checked_mul(2)
+                    .ok_or(LedgerError::Arithmetic)?,
+            )
+            .and_then(|n| n.checked_add(12))
+            .ok_or(LedgerError::Arithmetic)?;
+        let min_entry = if mode == Mode::Cec {
+            max_receipt
+        } else {
+            PAYMENT_BYTES
+        }
+        .checked_add(4)
+        .ok_or(LedgerError::Arithmetic)?;
+        if limits.max_transaction_bytes < PAYMENT_BYTES
+            || limits.max_frame_bytes
+                < max_receipt.checked_add(83).ok_or(LedgerError::Arithmetic)?
+            || limits.max_checkpoint_bytes < min_entry
+            || limits.max_transaction_bytes > u32::MAX as usize
+            || limits.max_frame_bytes > u32::MAX as usize
+            || limits.max_checkpoint_bytes > u32::MAX as usize
+            || limits.max_checkpoint_transactions > u32::MAX as usize
+        {
+            return Err(LedgerError::Descriptor);
+        }
+        Ok(Self {
+            raw: raw.to_vec(),
+            network_id: hash("NETWORK", &[&nonce])?,
+            boot_id: hash("BOOT", &[raw])?,
+            profile_id,
+            mode,
+            fee,
+            limits,
+            roster,
+            members,
+        })
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.raw
+    }
+    pub fn network_id(&self) -> Id {
+        self.network_id
+    }
+    pub fn boot_id(&self) -> Id {
+        self.boot_id
+    }
+    pub fn profile_id(&self) -> Id {
+        self.profile_id
+    }
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+    pub fn fee(&self) -> u64 {
+        self.fee
+    }
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+    pub fn roster(&self) -> &Roster {
+        &self.roster
+    }
+    pub fn members(&self) -> &[RosterMember] {
+        &self.members
+    }
+}

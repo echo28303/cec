@@ -1,0 +1,295 @@
+// cec-engine-observer verifies public native CometBFT blocks and every commit
+// signature. It never reads a node database, signer key, wallet or network URL.
+// Build this exact file inside the pinned, dependency-repaired engine module.
+// The Rust parent verifies CEC genesis and independently replays these entries.
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	abci "github.com/cometbft/cometbft/abci/types"
+	cmtjson "github.com/cometbft/cometbft/libs/json"
+	rpctypes "github.com/cometbft/cometbft/rpc/core/types"
+	"github.com/cometbft/cometbft/state"
+	"github.com/cometbft/cometbft/types"
+	"github.com/cometbft/cometbft/version"
+)
+
+const maxFileBytes int64 = 64 * 1024 * 1024
+const maxBlocks int64 = 1000000
+const maxValidators = 1024
+
+func readBounded(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil || !stat.Mode().IsRegular() || stat.Size() > maxFileBytes {
+		return nil, errors.New("input is not a bounded regular public file")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
+	if err != nil || int64(len(b)) > maxFileBytes {
+		return nil, errors.New("input read exceeds bound")
+	}
+	return b, nil
+}
+
+func digest(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+// RPC exports may contain either the result alone or the complete RPC envelope.
+func decodeResult(raw []byte, target interface{}) error {
+	var envelope struct {
+		Result json.RawMessage `json:"result"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return err
+	}
+	if len(envelope.Error) != 0 && string(envelope.Error) != "null" {
+		return errors.New("RPC error response")
+	}
+	if len(envelope.Result) != 0 {
+		raw = envelope.Result
+	}
+	return cmtjson.Unmarshal(raw, target)
+}
+
+func loadGenesis(raw []byte) (*types.GenesisDoc, *types.ValidatorSet, error) {
+	var genesis types.GenesisDoc
+	if err := cmtjson.Unmarshal(raw, &genesis); err != nil {
+		return nil, nil, err
+	}
+	if genesis.InitialHeight != 1 || genesis.GenesisTime.IsZero() || genesis.ConsensusParams == nil || len(genesis.Validators) == 0 || len(genesis.Validators) > maxValidators {
+		return nil, nil, errors.New("incomplete or oversized engine genesis")
+	}
+	if genesis.ConsensusParams.ABCI.VoteExtensionsEnableHeight != 0 {
+		return nil, nil, errors.New("vote extensions must remain disabled")
+	}
+	if genesis.ConsensusParams.Block.MaxBytes < 1 || genesis.ConsensusParams.Block.MaxBytes > maxFileBytes/2 {
+		return nil, nil, errors.New("unsupported native block size")
+	}
+	if genesis.ConsensusParams.Block.MaxBytes < types.MaxOverheadForBlock+types.MaxHeaderBytes+types.MaxCommitBytes(len(genesis.Validators))+genesis.ConsensusParams.Evidence.MaxBytes {
+		return nil, nil, errors.New("native block cannot accommodate frozen evidence and validator overhead")
+	}
+	validators := make([]*types.Validator, len(genesis.Validators))
+	seen := make(map[string]bool)
+	power := genesis.Validators[0].Power
+	if power < 1 || power > types.MaxTotalVotingPower/int64(len(validators)) {
+		return nil, nil, errors.New("invalid equal voting power")
+	}
+	for i, validator := range genesis.Validators {
+		if validator.PubKey == nil || validator.PubKey.Type() != "ed25519" || len(validator.PubKey.Bytes()) != 32 || validator.Power != power {
+			return nil, nil, errors.New("invalid native validator key/power")
+		}
+		address := string(validator.PubKey.Address())
+		if seen[address] {
+			return nil, nil, errors.New("duplicate native validator")
+		}
+		seen[address] = true
+		validators[i] = types.NewValidator(validator.PubKey, validator.Power)
+	}
+	if err := genesis.ValidateAndComplete(); err != nil {
+		return nil, nil, err
+	}
+	return &genesis, types.NewValidatorSet(validators), nil
+}
+
+// This follows the pinned Handshaker's native InitChain construction. It avoids
+// inventing a second JSON duration, key-interface or validator-order mapping.
+func inspectGenesis(genesisFile, expectedSHA string, out io.Writer) error {
+	raw, err := readBounded(genesisFile)
+	if err != nil {
+		return err
+	}
+	if len(expectedSHA) != 64 || digest(raw) != expectedSHA {
+		return errors.New("engine genesis file digest mismatch")
+	}
+	genesis, validators, err := loadGenesis(raw)
+	if err != nil {
+		return err
+	}
+	params := genesis.ConsensusParams.ToProto()
+	request := abci.RequestInitChain{
+		Time: genesis.GenesisTime, ChainId: genesis.ChainID, InitialHeight: genesis.InitialHeight,
+		ConsensusParams: &params, Validators: types.TM2PB.ValidatorUpdates(validators), AppStateBytes: genesis.AppState,
+	}
+	encoded, err := request.Marshal()
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(map[string]interface{}{
+		"schema": "cec-native-genesis-contract-v0", "genesis_sha256": digest(raw),
+		"request_init_chain_proto_hex": hex.EncodeToString(encoded),
+		"max_data_bytes":               types.MaxDataBytes(genesis.ConsensusParams.Block.MaxBytes, genesis.ConsensusParams.Evidence.MaxBytes, len(genesis.Validators)),
+	})
+}
+
+type verifiedBlock struct {
+	Schema               string   `json:"schema"`
+	Height               int64    `json:"height"`
+	BlockHashHex         string   `json:"block_hash_hex"`
+	HeaderAppHashHex     string   `json:"header_app_hash_hex"`
+	EntriesHex           []string `json:"entries_hex"`
+	BlockFileSHA256      string   `json:"block_file_sha256"`
+	CommitFileSHA256     string   `json:"commit_file_sha256"`
+	NativeDataHashHex    string   `json:"native_data_hash_hex"`
+	NativeValidatorsHex  string   `json:"native_validators_hash_hex"`
+	NativePostResultsHex string   `json:"native_post_results_hash_hex"`
+}
+
+func run(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, out io.Writer) error {
+	if endHeight < 1 || endHeight > maxBlocks || len(expectedGenesisSHA) != 64 {
+		return errors.New("invalid finite replay bounds or missing trusted genesis SHA-256")
+	}
+	rawGenesis, err := readBounded(genesisFile)
+	if err != nil {
+		return err
+	}
+	if digest(rawGenesis) != expectedGenesisSHA {
+		return errors.New("engine genesis file digest mismatch")
+	}
+	genesis, validators, err := loadGenesis(rawGenesis)
+	if err != nil {
+		return err
+	}
+	encoder := json.NewEncoder(out)
+	publicKeys := make([]string, len(genesis.Validators))
+	for i, validator := range genesis.Validators {
+		publicKeys[i] = hex.EncodeToString(validator.PubKey.Bytes())
+	}
+	if err := encoder.Encode(map[string]interface{}{
+		"schema": "cec-native-observer-start-v0", "genesis_sha256": digest(rawGenesis),
+		"chain_id": genesis.ChainID, "engine_public_keys_hex": publicKeys,
+		"equal_power": genesis.Validators[0].Power, "end_height": endHeight,
+	}); err != nil {
+		return err
+	}
+	var previousID types.BlockID
+	previousTime := genesis.GenesisTime
+	// Native InitChain handshake installs the Merkle hash of an empty result
+	// list (consensus/replay.go), which differs from an absent/nil hash.
+	previousResults := types.NewResults(nil).Hash()
+	for height := int64(1); height <= endHeight; height++ {
+		blockBytes, err := readBounded(filepath.Join(blockDirectory, fmt.Sprintf("block-%d.json", height)))
+		if err != nil {
+			return err
+		}
+		commitBytes, err := readBounded(filepath.Join(blockDirectory, fmt.Sprintf("commit-%d.json", height)))
+		if err != nil {
+			return err
+		}
+		var result rpctypes.ResultBlock
+		var signed rpctypes.ResultCommit
+		if err := decodeResult(blockBytes, &result); err != nil {
+			return err
+		}
+		if err := decodeResult(commitBytes, &signed); err != nil {
+			return err
+		}
+		block := result.Block
+		if block == nil || signed.Header == nil || signed.Commit == nil {
+			return errors.New("missing complete block or signed commit")
+		}
+		if err := block.ValidateBasic(); err != nil {
+			return fmt.Errorf("height %d native block validation: %w", height, err)
+		}
+		if int64(block.Size()) > genesis.ConsensusParams.Block.MaxBytes {
+			return errors.New("block exceeds frozen native limit")
+		}
+		if block.ChainID != genesis.ChainID || block.Height != height || block.Version.Block != version.BlockProtocol || block.Version.App != genesis.ConsensusParams.Version.App {
+			return errors.New("chain, height or native version mismatch")
+		}
+		if !block.LastBlockID.Equals(previousID) || !bytes.Equal(block.ValidatorsHash, validators.Hash()) || !bytes.Equal(block.NextValidatorsHash, validators.Hash()) || !bytes.Equal(block.ConsensusHash, genesis.ConsensusParams.Hash()) || !bytes.Equal(block.LastResultsHash, previousResults) || !validators.HasAddress(block.ProposerAddress) {
+			return errors.New("native continuity, roster, parameters or result hash mismatch")
+		}
+		if block.Evidence.ByteSize() > genesis.ConsensusParams.Evidence.MaxBytes {
+			return errors.New("native evidence exceeds frozen limit")
+		}
+		if height == 1 {
+			if len(block.LastCommit.Signatures) != 0 || !block.Time.Equal(genesis.GenesisTime) {
+				return errors.New("invalid initial native commit/time")
+			}
+		} else {
+			if err := validators.VerifyCommit(genesis.ChainID, previousID, height-1, block.LastCommit); err != nil {
+				return fmt.Errorf("height %d previous commit: %w", height, err)
+			}
+			median, err := state.MedianTime(block.LastCommit, validators)
+			if err != nil || !block.Time.Equal(median) || !block.Time.After(previousTime) {
+				return errors.New("invalid native median timestamp")
+			}
+		}
+		parts, err := block.MakePartSet(types.BlockPartSizeBytes)
+		if err != nil {
+			return err
+		}
+		blockID := types.BlockID{Hash: block.Hash(), PartSetHeader: parts.Header()}
+		if !blockID.Equals(result.BlockID) || !bytes.Equal(signed.Header.Hash(), block.Hash()) {
+			return errors.New("block ID/part-set or signed header mismatch")
+		}
+		if err := signed.SignedHeader.ValidateBasic(genesis.ChainID); err != nil {
+			return err
+		}
+		if err := validators.VerifyCommit(genesis.ChainID, blockID, height, signed.Commit); err != nil {
+			return fmt.Errorf("height %d native commit: %w", height, err)
+		}
+		entries := make([]string, len(block.Txs))
+		results := make([]*abci.ExecTxResult, len(block.Txs))
+		for i, tx := range block.Txs {
+			entries[i] = hex.EncodeToString(tx)
+			results[i] = &abci.ExecTxResult{} // CEC FinalizeBlock emits exactly this.
+		}
+		previousResults = types.NewResults(results).Hash()
+		if err := encoder.Encode(verifiedBlock{
+			Schema: "cec-native-observer-block-v0", Height: height,
+			BlockHashHex: hex.EncodeToString(block.Hash()), HeaderAppHashHex: hex.EncodeToString(block.AppHash),
+			EntriesHex: entries, BlockFileSHA256: digest(blockBytes), CommitFileSHA256: digest(commitBytes),
+			NativeDataHashHex: hex.EncodeToString(block.DataHash), NativeValidatorsHex: hex.EncodeToString(block.ValidatorsHash),
+			NativePostResultsHex: hex.EncodeToString(previousResults),
+		}); err != nil {
+			return err
+		}
+		previousID, previousTime = blockID, block.Time
+	}
+	return encoder.Encode(map[string]interface{}{"schema": "cec-native-observer-complete-v0", "verified_height": endHeight})
+}
+
+func main() {
+	genesis := flag.String("genesis", "", "public frozen engine genesis file")
+	genesisSHA := flag.String("genesis-sha256", "", "expected public genesis SHA-256")
+	blocks := flag.String("blocks", "", "public block-N.json and commit-N.json directory")
+	height := flag.Int64("height", 0, "last height to verify, inclusive")
+	inspect := flag.Bool("inspect-genesis", false, "emit hash-checked native InitChain protobuf only")
+	flag.Parse()
+	if flag.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "unexpected observer arguments")
+		os.Exit(2)
+	}
+	var err error
+	if *inspect {
+		if *height != 0 || *blocks != "" {
+			err = errors.New("genesis inspection does not accept block replay arguments")
+		} else {
+			err = inspectGenesis(*genesis, *genesisSHA, os.Stdout)
+		}
+	} else {
+		err = run(*genesis, *genesisSHA, *blocks, *height, os.Stdout)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "native observer failed:", err)
+		os.Exit(1)
+	}
+}

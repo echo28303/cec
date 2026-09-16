@@ -1,0 +1,28 @@
+{
+  "schema": "cec-native-observer-build-v0",
+  "status": "VERIFIED_LOCAL_BUILD",
+  "engine_lock_sha256": "e2baac2cf25f770403d8f7808b877fd1809cd3f9efa146680126a0320b88a097",
+  "engine_commit": "94d77f9f51a72e2b7d832798859f6222f08028f8",
+  "engine_go_mod_sha256": "de45a74f02eda50d5285a0a297993212586dc47f343482f5a3be49260062d6f6",
+  "engine_go_sum_sha256": "fcb08779131fa9ea99ad9e418585f67f3592a9b530ae53b0585b48bfb728f81a",
+  "go_toolchain": {
+    "version": "go1.27.1",
+    "os": "linux",
+    "arch": "amd64",
+    "url": "https://go.dev/dl/go1.27.1.linux-amd64.tar.gz",
+    "archive_sha256": "63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445",
+    "bin_go_sha256": "30969f97169d7f43fe6a085873d75613adc21e30818a8c61d95bd27275df4624"
+  },
+  "sources_sha256": {
+    "tools/engine-observer/main.go": "36c1446f4d09bb12d2d41c9941635415de45d90f8895a318bee3686d42d002cd",
+    "tools/engine-observer/main_test.go": "a4d10766167e7f87efe039ea9f45a8c1204dd67d28de902e83db0df3eb477c3d"
+  },
+  "binary_sha256": "3b3219ad0ceb314f2bb0823cfaf0000aebfae57c2621e084727bed252fb2cf79",
+  "build_flags": [
+    "-p",
+    "2",
+    "-trimpath",
+    "-mod=readonly"
+  ],
+  "GOTOOLCHAIN": "local"
+}

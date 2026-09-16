@@ -1,0 +1,75 @@
+//! Public runtime provenance and filesystem capacity, with no private paths.
+use cec_api::{Code, Result};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{fs::File, io::Read, path::Path};
+
+fn executable_hash() -> Result<String> {
+    // /proc/self/exe retains the running inode if a separate build replaces the
+    // path. The lab additionally freezes each executable before launch.
+    let mut executable = File::open("/proc/self/exe").map_err(|_| Code::Unavailable)?;
+    let length = executable.metadata().map_err(|_| Code::Unavailable)?.len();
+    // Reference release builds retain native debug information and currently
+    // exceed 256 MiB. Hash incrementally, with a 1 GiB file bound and 64 KiB RAM.
+    if length > 1024 * 1024 * 1024 {
+        return Err(Code::Unavailable);
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut consumed = 0_u64;
+    loop {
+        let read = executable
+            .read(&mut buffer)
+            .map_err(|_| Code::Unavailable)?;
+        if read == 0 {
+            break;
+        }
+        consumed = consumed.checked_add(read as u64).ok_or(Code::Unavailable)?;
+        if consumed > length {
+            return Err(Code::Unavailable);
+        }
+        hash.update(&buffer[..read]);
+    }
+    if consumed != length {
+        return Err(Code::Unavailable);
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
+pub fn provenance() -> Result<Value> {
+    Ok(json!({
+        "node_binary_sha256": executable_hash()?,
+        "cargo_lock_sha256": hex::encode(Sha256::digest(include_bytes!("../../../Cargo.lock"))),
+        "crypto_lock_sha256": hex::encode(Sha256::digest(include_bytes!("../../../artifacts/crypto-lock.json"))),
+        "crypto_profile_sha256": hex::encode(Sha256::digest(include_bytes!("../../../artifacts/crypto-profile.json"))),
+        "native_observer_lock_sha256": hex::encode(Sha256::digest(include_bytes!("../../../artifacts/abci-observer-lock.json"))),
+        "version": env!("CARGO_PKG_VERSION")
+    }))
+}
+
+pub fn disk(path: &Path) -> Value {
+    match rustix::fs::statvfs(path) {
+        Ok(s) => json!({
+            "available_bytes": s.f_bavail.checked_mul(s.f_frsize),
+            "free_bytes": s.f_bfree.checked_mul(s.f_frsize),
+            "total_bytes": s.f_blocks.checked_mul(s.f_frsize),
+            "scope": "filesystem containing the CEC database; includes other workloads",
+            "status": "AVAILABLE"
+        }),
+        Err(_) => {
+            json!({"status":"UNAVAILABLE", "available_bytes":null, "free_bytes":null, "total_bytes":null})
+        }
+    }
+}
+
+pub fn reservation_space(path: &Path, minimum: u64) -> Result<()> {
+    let s = rustix::fs::statvfs(path).map_err(|_| Code::StorageFailure)?;
+    let available = s
+        .f_bavail
+        .checked_mul(s.f_frsize)
+        .ok_or(Code::StorageFailure)?;
+    if available < minimum {
+        return Err(Code::Busy);
+    }
+    Ok(())
+}

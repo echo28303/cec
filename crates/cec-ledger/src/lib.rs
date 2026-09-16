@@ -1,0 +1,545 @@
+//! Deterministic, native-verified CEC genesis and checkpoint transitions.
+//! No network, database, clock, local reservations, worker cache or peer fetch.
+pub mod descriptor;
+use cec_core::{
+    Id,
+    certificate::Receipt,
+    cj,
+    wire::{Context, Reader, hash, put_bytes},
+};
+use cec_crypto::{
+    CommitmentTree, GENESIS_BYTES, NativeCrypto, PaymentContext, PaymentOutput, TREE_CAPACITY,
+    VerifiedGenesis, VerifiedPayment,
+};
+pub use descriptor::{Limits, Mode, NetworkDescriptor, RosterMember};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum LedgerError {
+    #[error("INVALID_DESCRIPTOR")]
+    Descriptor,
+    #[error("WRONG_PROFILE")]
+    Profile,
+    #[error("INVALID_GENESIS")]
+    Genesis,
+    #[error("INVALID_HEIGHT_OR_REPLAY")]
+    Height,
+    #[error("INVALID_TRANSACTION_ORDER")]
+    Order,
+    #[error("ALREADY_CHECKPOINTED")]
+    Spent,
+    #[error("CHECKPOINT_CAPACITY_EXCEEDED")]
+    Capacity,
+    #[error("ARITHMETIC_OVERFLOW")]
+    Arithmetic,
+    #[error("LOCAL_RESOURCE_LIMIT")]
+    ResourceLimit,
+    #[error(transparent)]
+    Core(#[from] cec_core::Error),
+    #[error(transparent)]
+    Crypto(#[from] cec_crypto::CryptoError),
+}
+pub type Result<T> = std::result::Result<T, LedgerError>;
+/// Bounded reference startup decoding, unrelated to native tree capacity.
+pub const MAX_BOOTSTRAP_BYTES: usize = 64 * 1024 * 1024;
+
+fn ensure_capacity(current: u64, transactions: usize) -> Result<()> {
+    let result = u64::try_from(transactions)
+        .ok()
+        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| n.checked_add(current));
+    if result.is_none_or(|n| n > TREE_CAPACITY) {
+        return Err(LedgerError::Capacity);
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub struct GenesisArtifacts {
+    pub metadata: Vec<u8>,
+    pub bundles: Vec<u8>,
+}
+
+/// The generator uses exactly the same native verifier as every node. Receiver
+/// details are inputs held only by the generator/wallet, never metadata fields.
+pub fn generate_genesis(
+    crypto: &NativeCrypto,
+    descriptor: &NetworkDescriptor,
+    outputs: &[PaymentOutput],
+) -> Result<GenesisArtifacts> {
+    let count = u32::try_from(outputs.len().div_ceil(2)).map_err(|_| LedgerError::Capacity)?;
+    let mut bundles = count.to_le_bytes().to_vec();
+    let mut entries = Vec::new();
+    let mut issued = 0u128;
+    for (i, outputs) in outputs.chunks(2).enumerate() {
+        let amount = outputs.iter().try_fold(0u64, |sum, o| {
+            sum.checked_add(o.value).ok_or(LedgerError::Arithmetic)
+        })?;
+        let g = crypto.build_genesis(&descriptor.boot_id(), i as u32, outputs)?;
+        let verified = crypto.verify_genesis(&g, &descriptor.boot_id(), i as u32, amount)?;
+        issued = issued
+            .checked_add(u128::from(amount))
+            .ok_or(LedgerError::Arithmetic)?;
+        entries.push(json!({"index":i,"entry_id_hex":hex::encode(verified.entry_id()),"issued_atomic":amount.to_string()}));
+        put_bytes(&mut bundles, &g)?;
+        if bundles.len() > MAX_BOOTSTRAP_BYTES {
+            return Err(LedgerError::ResourceLimit);
+        }
+    }
+    let metadata = cj::encode(
+        &json!({"schema_version":"cec-genesis-v0","boot_id_hex":hex::encode(descriptor.boot_id()),"entries":entries,"issued_total_atomic":issued.to_string()}),
+    )?;
+    Ok(GenesisArtifacts { metadata, bundles })
+}
+
+fn amount128(v: &serde_json::Value) -> Result<u128> {
+    let s = descriptor::text(v)?;
+    if s.is_empty()
+        || s.len() > 39
+        || (s.len() > 1 && s.starts_with('0'))
+        || !s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(LedgerError::Genesis);
+    }
+    s.parse().map_err(|_| LedgerError::Arithmetic)
+}
+
+#[derive(Clone)]
+pub struct CommittedPayment {
+    height: u64,
+    index: u32,
+    first_position: u64,
+    payment: VerifiedPayment,
+}
+impl CommittedPayment {
+    pub fn height(&self) -> u64 {
+        self.height
+    }
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+    pub fn first_position(&self) -> u64 {
+        self.first_position
+    }
+    pub fn payment(&self) -> &VerifiedPayment {
+        &self.payment
+    }
+}
+
+#[derive(Clone)]
+struct State {
+    height: u64,
+    tree: CommitmentTree,
+    commitments: Vec<Id>,
+    spends: BTreeMap<Id, Id>,
+    applied: BTreeMap<Id, (u64, u32)>,
+    roots: Vec<Id>,
+    history: Id,
+    hash: Id,
+    issued: u128,
+    burned: u128,
+    payments: Vec<CommittedPayment>,
+}
+#[derive(Clone)]
+pub struct Ledger {
+    descriptor: Arc<NetworkDescriptor>,
+    context: Context,
+    genesis_hash: Id,
+    genesis: Arc<Vec<VerifiedGenesis>>,
+    genesis_artifacts: Arc<GenesisArtifacts>,
+    state: State,
+}
+
+/// Only complete proposal verification constructs this token. Persistence may
+/// inspect its effects, but cannot replace them with an arbitrary state hash.
+#[derive(Clone)]
+pub struct PreparedCheckpoint {
+    context: Context,
+    previous_hash: Id,
+    input_hash: Id,
+    entries: Vec<Vec<u8>>,
+    payments: Vec<VerifiedPayment>,
+    commitments: Vec<Id>,
+    next: State,
+}
+impl PreparedCheckpoint {
+    pub fn context(&self) -> Context {
+        self.context
+    }
+    pub fn height(&self) -> u64 {
+        self.next.height
+    }
+    pub fn input_hash(&self) -> Id {
+        self.input_hash
+    }
+    pub fn previous_hash(&self) -> Id {
+        self.previous_hash
+    }
+    pub fn state_hash(&self) -> Id {
+        self.next.hash
+    }
+    pub fn root(&self) -> Id {
+        self.next.tree.root().to_bytes()
+    }
+    pub fn tree_size(&self) -> u64 {
+        self.next.tree.len()
+    }
+    pub fn payments(&self) -> &[VerifiedPayment] {
+        &self.payments
+    }
+    pub fn entries(&self) -> &[Vec<u8>] {
+        &self.entries
+    }
+    pub fn commitments(&self) -> &[Id] {
+        &self.commitments
+    }
+    pub fn history(&self) -> Id {
+        self.next.history
+    }
+    pub fn burned(&self) -> u128 {
+        self.next.burned
+    }
+    pub fn spent_count(&self) -> u64 {
+        self.next.spends.len() as u64
+    }
+}
+
+fn state_hash(context: Context, state: &State) -> Result<Id> {
+    Ok(hash(
+        "STATE",
+        &[
+            &context.config,
+            &state.height.to_le_bytes(),
+            &state.tree.root().to_bytes(),
+            &state.tree.len().to_le_bytes(),
+            &(state.spends.len() as u64).to_le_bytes(),
+            state.issued.to_string().as_bytes(),
+            state.burned.to_string().as_bytes(),
+            &state.history,
+        ],
+    )?)
+}
+
+impl Ledger {
+    pub fn initialize(
+        crypto: &NativeCrypto,
+        descriptor_bytes: &[u8],
+        metadata: &[u8],
+        encoded_bundles: &[u8],
+    ) -> Result<Self> {
+        if metadata.len() > MAX_BOOTSTRAP_BYTES || encoded_bundles.len() > MAX_BOOTSTRAP_BYTES {
+            return Err(LedgerError::ResourceLimit);
+        }
+        let descriptor = NetworkDescriptor::parse(descriptor_bytes)?;
+        let value = cj::parse(metadata, MAX_BOOTSTRAP_BYTES)?;
+        let m = cj::exact_fields(
+            &value,
+            &[
+                "schema_version",
+                "boot_id_hex",
+                "entries",
+                "issued_total_atomic",
+            ],
+        )?;
+        if m["schema_version"] != "cec-genesis-v0"
+            || descriptor::hex_id(&m["boot_id_hex"])? != descriptor.boot_id()
+        {
+            return Err(LedgerError::Genesis);
+        }
+        let entries = m["entries"].as_array().ok_or(LedgerError::Genesis)?;
+        let mut reader = Reader::new(encoded_bundles, MAX_BOOTSTRAP_BYTES)?;
+        let count = reader.u32()? as usize;
+        if count != entries.len()
+            || count > (encoded_bundles.len().saturating_sub(4) / (GENESIS_BYTES + 4))
+            || (count as u64).checked_mul(2).ok_or(LedgerError::Capacity)? > TREE_CAPACITY
+        {
+            return Err(LedgerError::Genesis);
+        }
+        let mut genesis = Vec::with_capacity(count);
+        let mut commitments = Vec::new();
+        let mut spends = BTreeMap::new();
+        let mut issued = 0u128;
+        for (i, entry) in entries.iter().enumerate() {
+            let e = cj::exact_fields(entry, &["index", "entry_id_hex", "issued_atomic"])?;
+            if e["index"].as_u64() != Some(i as u64) {
+                return Err(LedgerError::Genesis);
+            }
+            let amount = cj::decimal_amount(descriptor::text(&e["issued_atomic"])?, u64::MAX)?;
+            let g = crypto.verify_genesis(
+                reader.bytes(GENESIS_BYTES)?,
+                &descriptor.boot_id(),
+                i as u32,
+                amount,
+            )?;
+            if descriptor::hex_id(&e["entry_id_hex"])? != *g.entry_id() {
+                return Err(LedgerError::Genesis);
+            }
+            issued = issued
+                .checked_add(u128::from(amount))
+                .ok_or(LedgerError::Arithmetic)?;
+            for nf in g.nullifiers() {
+                if spends.insert(*nf, *g.entry_id()).is_some() {
+                    return Err(LedgerError::Genesis);
+                }
+            }
+            commitments.extend_from_slice(g.commitments());
+            genesis.push(g);
+        }
+        reader.finish()?;
+        if amount128(&m["issued_total_atomic"])? != issued {
+            return Err(LedgerError::Genesis);
+        }
+        let genesis_hash = hash("GENESIS", &[metadata, encoded_bundles])?;
+        let context = Context {
+            network: descriptor.network_id(),
+            config: hash("CONFIG", &[&descriptor.boot_id(), &genesis_hash])?,
+            profile: descriptor.profile_id(),
+        };
+        let tree = CommitmentTree::from_commitments(&commitments)?;
+        let root = tree.root().to_bytes();
+        let mut state = State {
+            height: 0,
+            tree,
+            commitments,
+            spends,
+            applied: BTreeMap::new(),
+            roots: vec![root],
+            history: hash("HISTORY", &[&genesis_hash])?,
+            hash: [0; 32],
+            issued,
+            burned: 0,
+            payments: Vec::new(),
+        };
+        state.hash = state_hash(context, &state)?;
+        Ok(Self {
+            descriptor: Arc::new(descriptor),
+            context,
+            genesis_hash,
+            genesis: Arc::new(genesis),
+            genesis_artifacts: Arc::new(GenesisArtifacts {
+                metadata: metadata.to_vec(),
+                bundles: encoded_bundles.to_vec(),
+            }),
+            state,
+        })
+    }
+    pub fn descriptor(&self) -> &NetworkDescriptor {
+        &self.descriptor
+    }
+    pub fn context(&self) -> Context {
+        self.context
+    }
+    pub fn payment_context(&self) -> PaymentContext {
+        PaymentContext {
+            network_id: self.context.network,
+            config_hash: self.context.config,
+            profile_id: self.context.profile,
+            fee: self.descriptor.fee(),
+        }
+    }
+    pub fn genesis_hash(&self) -> Id {
+        self.genesis_hash
+    }
+    pub fn genesis_entries(&self) -> &[VerifiedGenesis] {
+        &self.genesis
+    }
+    pub fn genesis_artifacts(&self) -> &GenesisArtifacts {
+        &self.genesis_artifacts
+    }
+    pub fn committed_payments(&self) -> &[CommittedPayment] {
+        &self.state.payments
+    }
+    pub fn height(&self) -> u64 {
+        self.state.height
+    }
+    pub fn state_hash(&self) -> Id {
+        self.state.hash
+    }
+    pub fn history(&self) -> Id {
+        self.state.history
+    }
+    pub fn root(&self) -> Id {
+        self.state.tree.root().to_bytes()
+    }
+    pub fn tree(&self) -> &CommitmentTree {
+        &self.state.tree
+    }
+    pub fn tree_size(&self) -> u64 {
+        self.state.tree.len()
+    }
+    pub fn commitments(&self) -> &[Id] {
+        &self.state.commitments
+    }
+    pub fn spends(&self) -> &BTreeMap<Id, Id> {
+        &self.state.spends
+    }
+    pub fn accepted_roots(&self) -> &[Id] {
+        &self.state.roots
+    }
+    pub fn issued(&self) -> u128 {
+        self.state.issued
+    }
+    pub fn burned(&self) -> u128 {
+        self.state.burned
+    }
+    pub fn applied(&self) -> &BTreeMap<Id, (u64, u32)> {
+        &self.state.applied
+    }
+    pub fn chain_id(&self) -> String {
+        format!("cec0-{}", &hex::encode(self.context.config)[..40])
+    }
+
+    fn entry_payment<'a>(&self, raw: &'a [u8]) -> Result<&'a [u8]> {
+        let mut r = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
+        let framed = r.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
+        r.finish()?;
+        match self.descriptor.mode() {
+            Mode::Cec => Ok(Receipt::decode(
+                framed,
+                &self.context,
+                self.descriptor.roster(),
+                self.descriptor.limits().max_transaction_bytes,
+            )?
+            .payment),
+            Mode::BftControl => {
+                if framed.len() > self.descriptor.limits().max_transaction_bytes {
+                    return Err(cec_core::Error::LimitExceeded.into());
+                }
+                Ok(framed)
+            }
+        }
+    }
+    pub fn entry_id(&self, raw: &[u8]) -> Result<Id> {
+        Ok(hash("TX-ID", &[self.entry_payment(raw)?])?)
+    }
+    /// Bounded admission against committed state; no reservation or mutation.
+    pub fn validate_entry(&self, crypto: &NativeCrypto, raw: &[u8]) -> Result<VerifiedPayment> {
+        let payment = crypto.verify_payment(
+            self.entry_payment(raw)?,
+            &self.payment_context(),
+            self.accepted_roots(),
+        )?;
+        if self.state.applied.contains_key(payment.tx_id())
+            || payment
+                .nullifiers()
+                .iter()
+                .any(|nf| self.state.spends.contains_key(nf))
+        {
+            return Err(LedgerError::Spent);
+        }
+        Ok(payment)
+    }
+    pub fn prepare(
+        &self,
+        crypto: &NativeCrypto,
+        height: u64,
+        entries: &[Vec<u8>],
+    ) -> Result<PreparedCheckpoint> {
+        if self.height().checked_add(1) != Some(height) {
+            return Err(LedgerError::Height);
+        }
+        let limits = self.descriptor.limits();
+        if entries.len() > limits.max_checkpoint_transactions {
+            return Err(cec_core::Error::LimitExceeded.into());
+        }
+        let bytes = entries.iter().try_fold(0usize, |sum, e| {
+            sum.checked_add(e.len()).ok_or(LedgerError::Arithmetic)
+        })?;
+        if bytes > limits.max_checkpoint_bytes {
+            return Err(cec_core::Error::LimitExceeded.into());
+        }
+        ensure_capacity(self.tree_size(), entries.len())?;
+        let mut payments = Vec::with_capacity(entries.len());
+        let mut commitments = Vec::with_capacity(entries.len().saturating_mul(2));
+        let mut ids = (entries.len() as u32).to_le_bytes().to_vec();
+        let mut nullifiers = BTreeSet::new();
+        let mut previous = None;
+        // Replay identity is a local durable record digest, not a new CEC hash tag.
+        let mut input = Sha256::new();
+        input.update(b"CEC-PREPARED-v0\0");
+        input.update(height.to_le_bytes());
+        input.update(self.state_hash());
+        input.update((entries.len() as u32).to_le_bytes());
+        for entry in entries {
+            input.update((entry.len() as u32).to_le_bytes());
+            input.update(entry);
+            let p = self.validate_entry(crypto, entry)?;
+            if previous.is_some_and(|id| id >= *p.tx_id()) {
+                return Err(LedgerError::Order);
+            }
+            previous = Some(*p.tx_id());
+            ids.extend(p.tx_id());
+            for nf in p.nullifiers() {
+                if !nullifiers.insert(*nf) {
+                    return Err(LedgerError::Spent);
+                }
+            }
+            commitments.extend_from_slice(p.commitments());
+            payments.push(p);
+        }
+        let mut next = self.state.clone();
+        next.height = height;
+        next.tree.append(&commitments)?;
+        next.commitments.extend_from_slice(&commitments);
+        for (i, p) in payments.iter().enumerate() {
+            next.burned = next
+                .burned
+                .checked_add(u128::from(p.fee()))
+                .ok_or(LedgerError::Arithmetic)?;
+            if next.burned > next.issued {
+                return Err(LedgerError::Arithmetic);
+            }
+            for nf in p.nullifiers() {
+                next.spends.insert(*nf, *p.tx_id());
+            }
+            next.applied.insert(*p.tx_id(), (height, i as u32));
+            next.payments.push(CommittedPayment {
+                height,
+                index: i as u32,
+                first_position: self.tree_size() + 2 * (i as u64),
+                payment: p.clone(),
+            });
+        }
+        next.history = hash("HISTORY", &[&self.history(), &height.to_le_bytes(), &ids])?;
+        next.hash = state_hash(self.context, &next)?;
+        next.roots.push(next.tree.root().to_bytes());
+        Ok(PreparedCheckpoint {
+            context: self.context,
+            previous_hash: self.state_hash(),
+            input_hash: input.finalize().into(),
+            entries: entries.to_vec(),
+            payments,
+            commitments,
+            next,
+        })
+    }
+    pub fn activate(&mut self, prepared: &PreparedCheckpoint) -> Result<()> {
+        if prepared.context() != self.context
+            || prepared.previous_hash() != self.state_hash()
+            || self.height().checked_add(1) != Some(prepared.height())
+        {
+            return Err(LedgerError::Height);
+        }
+        self.state = prepared.next.clone();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    #[test]
+    fn native_capacity_checked_boundary_without_allocating_a_test_depth_tree() {
+        assert!(ensure_capacity(TREE_CAPACITY - 2, 1).is_ok());
+        assert!(ensure_capacity(TREE_CAPACITY - 2, 2).is_err());
+        assert!(ensure_capacity(TREE_CAPACITY, 0).is_ok());
+        assert!(ensure_capacity(TREE_CAPACITY, 1).is_err());
+        assert!(ensure_capacity(u64::MAX, 1).is_err());
+        assert!(ensure_capacity(0, usize::MAX).is_err());
+    }
+}

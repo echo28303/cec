@@ -39,6 +39,80 @@ def statement(phase, network, config, profile, tx):
     return b"CEC-VOTE\0" + struct.pack("<HB", 0, phase) + network + config + profile + struct.pack("<Q", 0) + tx
 
 
+def check_ledger_vectors(directory):
+    """Independent identity/history/state encoding; native root math is separate."""
+    descriptor_raw = (directory / "network-descriptor.json").read_bytes()
+    metadata_raw = (directory / "genesis-metadata.json").read_bytes()
+    descriptor, metadata = map(json.loads, (descriptor_raw, metadata_raw))
+    assert cj(descriptor) == descriptor_raw and cj(metadata) == metadata_raw
+    boot = h("BOOT", descriptor_raw)
+    assert boot.hex() == metadata["boot_id_hex"]
+    network = h("NETWORK", bytes.fromhex(descriptor["network_nonce_hex"]))
+    profile = h("PROFILE", (ROOT / "artifacts/crypto-profile.json").read_bytes())
+    assert profile.hex() == descriptor["profile_id_hex"]
+    bundles = (directory / "genesis-bundles.bin").read_bytes()
+    count, = struct.unpack_from("<I", bundles)
+    assert count == len(metadata["entries"])
+    position, issued, identifiers = 4, 0, set()
+    for index, entry in enumerate(metadata["entries"]):
+        length, = struct.unpack_from("<I", bundles, position)
+        position += 4
+        bundle = bundles[position:position+length]
+        position += length
+        assert len(bundle) == length == 9142
+        assert bundle[0] == 2 and bundle[41] == 2
+        assert entry["index"] == index
+        assert h("GENESIS", boot, struct.pack("<I", index), bundle).hex() == entry["entry_id_hex"]
+        balance, = struct.unpack_from("<q", bundle, 1)
+        assert balance <= 0 and str(-balance) == entry["issued_atomic"]
+        issued -= balance
+        for action in range(2):
+            nf = bundle[42 + action*820 + 32:42 + action*820 + 64]
+            assert nf not in identifiers
+            identifiers.add(nf)
+    assert position == len(bundles) and str(issued) == metadata["issued_total_atomic"]
+    genesis_hash = h("GENESIS", metadata_raw, bundles)
+    config = h("CONFIG", boot, genesis_hash)
+    state = json.loads((directory / "checkpoint-state.json").read_text())
+    assert state["config_hash_hex"] == config.hex() and state["genesis_hash_hex"] == genesis_hash.hex()
+    raw = (directory / "checkpoint-entry.bin").read_bytes()
+    receipt_length, = struct.unpack_from("<I", raw)
+    assert receipt_length == len(raw)-4
+    receipt, position, fields = raw[4:], 0, []
+    for _ in range(3):
+        length, = struct.unpack_from("<I", receipt, position)
+        position += 4
+        fields.append(receipt[position:position+length])
+        assert len(fields[-1]) == length
+        position += length
+    assert position == len(receipt)
+    payment, rc, pc = fields
+    fee = int(descriptor["fixed_fee_atomic"])
+    assert payment[:115] == struct.pack("<H", 0)+network+config+profile+struct.pack("<QQB", 0, fee, 1)
+    tx = h("TX-ID", payment)
+    assert state["tx_ids"] == [tx.hex()]
+    assert rc[:33] == bytes([1])+tx and pc[:33] == bytes([2])+tx
+    for action in range(2):
+        nf = payment[115+42+action*820+32:115+42+action*820+64]
+        assert nf not in identifiers
+        identifiers.add(nf)
+    initial = state["genesis"]
+    later = state["height_one"]
+    assert initial["height"] == 0 and initial["tree_size"] == initial["spent_count"] == count*2
+    assert later["height"] == 1 and later["tree_size"] == initial["tree_size"]+2
+    assert later["spent_count"] == len(identifiers)
+    history0 = h("HISTORY", genesis_hash)
+    history1 = h("HISTORY", history0, struct.pack("<Q", 1), struct.pack("<I", 1)+tx)
+    for item, history, burned in [(initial, history0, 0), (later, history1, fee)]:
+        assert item["history_hex"] == history.hex()
+        assert item["issued_atomic"] == str(issued) and item["burned_atomic"] == str(burned)
+        digest = h("STATE", config, struct.pack("<Q", item["height"]), bytes.fromhex(item["root_hex"]),
+                   struct.pack("<Q", item["tree_size"]), struct.pack("<Q", item["spent_count"]),
+                   str(issued).encode(), str(burned).encode(), history)
+        assert digest.hex() == item["state_hash_hex"]
+    print("PASS independent Python canonical genesis, receipt, identity, history and state hashes; native roots verified separately")
+
+
 def main():
     original = json.loads((ROOT / "fixtures/outer-wire-vectors.json").read_text())
     for v in original["hash_vectors"]:
@@ -71,6 +145,9 @@ def main():
         assert h("WALLET-AUTH", payment[:-192]).hex() == native["wallet_digest"]
         assert h("TX-ID", (native_dir / "respend.bin").read_bytes()).hex() == native["respend_tx_id"]
         print("PASS independent Python real native vector framing, fee, authorization digest and transaction IDs")
+    ledger_dir = ROOT / "artifacts/ledger-vectors"
+    if ledger_dir.is_dir():
+        check_ledger_vectors(ledger_dir)
     print("PASS independent Python H/CJ/header/vote/certificate byte comparison; native payment verification is a separate gate")
 
 

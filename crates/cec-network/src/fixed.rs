@@ -1,0 +1,817 @@
+use cec_core::wire::{Context, Frame};
+use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
+use libp2p::{
+    Multiaddr, PeerId, StreamProtocol, Swarm, Transport, allow_block_list, connection_limits,
+    identity,
+    multiaddr::Protocol,
+    request_response::{self, ProtocolSupport, ResponseChannel},
+    swarm::{NetworkBehaviour, SwarmEvent},
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io,
+    num::NonZeroUsize,
+    ops::Deref,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
+
+const PROTOCOL: &str = "/cec/v0/1";
+const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
+// Reserve configuration headroom for concurrent request/response queues. The
+// shared FrameBudget independently enforces the aggregate bound, including
+// completed frames retained inside libp2p queues. Kernel/Noise/Yamux buffers
+// and bytes moved out to the caller are outside this CEC frame budget.
+const FRAME_BUFFER_POOLS: usize = 6;
+const CONNECTIONS_PER_PEER: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NetworkError {
+    #[error("INVALID_NETWORK_CONFIGURATION")]
+    Configuration,
+    #[error("MALFORMED_FRAME")]
+    Frame,
+    #[error("PEER_NOT_REGISTERED")]
+    Peer,
+    #[error("BUSY")]
+    Busy,
+    #[error("PEER_UNAVAILABLE")]
+    Unavailable,
+    #[error("REQUEST_TIMEOUT")]
+    Timeout,
+}
+pub type Result<T> = std::result::Result<T, NetworkError>;
+
+#[derive(Default)]
+struct FrameBudget {
+    used: AtomicUsize,
+}
+impl FrameBudget {
+    fn acquire(self: &Arc<Self>, bytes: usize) -> Result<FrameCharge> {
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes).filter(|n| *n <= MAX_QUEUED_BYTES)
+            })
+            .map_err(|_| NetworkError::Busy)?;
+        Ok(FrameCharge {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+}
+struct FrameCharge {
+    budget: Arc<FrameBudget>,
+    bytes: usize,
+}
+impl Drop for FrameCharge {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+// The charge moves with the single owned buffer through every private queue.
+// Deliberately not Clone: copying a body requires another allocation/charge.
+struct FrameBytes {
+    bytes: Vec<u8>,
+    charge: FrameCharge,
+}
+impl std::fmt::Debug for FrameBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameBytes")
+            .field("len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+impl FrameBytes {
+    fn new(bytes: Vec<u8>, budget: &Arc<FrameBudget>) -> Result<Self> {
+        // Caller-provided capacity can exceed its length; charge the allocation.
+        let charge = budget.acquire(bytes.capacity())?;
+        Ok(Self { bytes, charge })
+    }
+    fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+impl Deref for FrameBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[derive(Clone)]
+pub struct NetworkConfig {
+    pub context: Context,
+    /// Fixed roster identities with replaceable loopback routing information.
+    pub peers: BTreeMap<PeerId, Multiaddr>,
+    pub max_frame: usize,
+    pub max_inflight: usize,
+    pub max_per_peer: usize,
+    pub request_timeout: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResourceBounds {
+    connections: u32,
+    streams_per_connection: usize,
+}
+fn resource_bounds(config: &NetworkConfig) -> Result<ResourceBounds> {
+    let frame_bytes = config
+        .max_frame
+        .checked_add(4)
+        .ok_or(NetworkError::Configuration)?;
+    let buffered_bytes = config
+        .max_inflight
+        .checked_mul(FRAME_BUFFER_POOLS)
+        .and_then(|slots| slots.checked_add(1))
+        .and_then(|slots| slots.checked_mul(frame_bytes))
+        .ok_or(NetworkError::Configuration)?;
+    if config.max_inflight == 0
+        || config.max_per_peer == 0
+        || config.max_per_peer > config.max_inflight
+        || config.peers.is_empty()
+        || config.max_frame < 83
+        || config.max_frame > 16 * 1024 * 1024
+        || buffered_bytes > MAX_QUEUED_BYTES
+        || config.request_timeout < Duration::from_millis(100)
+        || config.request_timeout > Duration::from_secs(120)
+        || config.peers.values().any(|a| !local_address(a))
+    {
+        return Err(NetworkError::Configuration);
+    }
+    let connections = config.max_inflight.min(
+        config
+            .peers
+            .len()
+            .checked_mul(CONNECTIONS_PER_PEER as usize)
+            .ok_or(NetworkError::Configuration)?,
+    );
+    // libp2p-request-response 0.30 creates a separate Handler/FuturesMap for
+    // every connection. Its stream setting is NOT a global semaphore. This
+    // product bounds reads before Codec::read allocates any declared body.
+    let streams_per_connection = (config.max_per_peer / CONNECTIONS_PER_PEER as usize)
+        .max(1)
+        .min(config.max_inflight / connections);
+    Ok(ResourceBounds {
+        connections: u32::try_from(connections).map_err(|_| NetworkError::Configuration)?,
+        streams_per_connection,
+    })
+}
+
+fn local_address(address: &Multiaddr) -> bool {
+    let parts = address.iter().collect::<Vec<_>>();
+    matches!(parts.as_slice(),[Protocol::Ip4(ip),Protocol::Tcp(_)] if ip.is_loopback())
+        || matches!(parts.as_slice(),[Protocol::Ip6(ip),Protocol::Tcp(_)] if ip.is_loopback())
+}
+pub fn encode(
+    context: &Context,
+    message_type: u8,
+    request_id: [u8; 16],
+    body: &[u8],
+    max_frame: usize,
+) -> Result<Vec<u8>> {
+    let n = 83usize
+        .checked_add(body.len())
+        .filter(|n| *n <= max_frame)
+        .ok_or(NetworkError::Frame)?;
+    let n32 = u32::try_from(n).map_err(|_| NetworkError::Frame)?;
+    let mut b = Vec::with_capacity(n + 4);
+    b.extend(n32.to_le_bytes());
+    b.extend(0u16.to_le_bytes());
+    b.push(message_type);
+    b.extend(context.network);
+    b.extend(context.config);
+    b.extend(request_id);
+    b.extend(body);
+    Frame::decode(&b, context, max_frame).map_err(|_| NetworkError::Frame)?;
+    Ok(b)
+}
+
+#[derive(Clone)]
+struct Codec {
+    context: Context,
+    max: usize,
+    budget: Arc<FrameBudget>,
+}
+impl Codec {
+    async fn read<T: AsyncRead + Unpin + Send>(&self, io: &mut T) -> io::Result<FrameBytes> {
+        let mut prefix = [0; 4];
+        io.read_exact(&mut prefix).await?;
+        let n = u32::from_le_bytes(prefix) as usize;
+        if n < 83 || n > self.max {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let charge = self
+            .budget
+            .acquire(n + 4)
+            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+        let mut b = vec![0; n + 4];
+        b[..4].copy_from_slice(&prefix);
+        io.read_exact(&mut b[4..]).await?;
+        let mut tail = [0; 1];
+        if io.read(&mut tail).await? != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Frame::decode(&b, &self.context, self.max)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        Ok(FrameBytes { bytes: b, charge })
+    }
+    async fn write<T: AsyncWrite + Unpin + Send>(
+        &self,
+        io: &mut T,
+        b: FrameBytes,
+    ) -> io::Result<()> {
+        Frame::decode(&b, &self.context, self.max)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        io.write_all(&b).await?;
+        io.close().await
+    }
+}
+impl request_response::Codec for Codec {
+    type Protocol = StreamProtocol;
+    type Request = FrameBytes;
+    type Response = FrameBytes;
+    async fn read_request<T: AsyncRead + Unpin + Send>(
+        &mut self,
+        _: &StreamProtocol,
+        io: &mut T,
+    ) -> io::Result<FrameBytes> {
+        self.read(io).await
+    }
+    async fn read_response<T: AsyncRead + Unpin + Send>(
+        &mut self,
+        _: &StreamProtocol,
+        io: &mut T,
+    ) -> io::Result<FrameBytes> {
+        self.read(io).await
+    }
+    async fn write_request<T: AsyncWrite + Unpin + Send>(
+        &mut self,
+        _: &StreamProtocol,
+        io: &mut T,
+        b: FrameBytes,
+    ) -> io::Result<()> {
+        self.write(io, b).await
+    }
+    async fn write_response<T: AsyncWrite + Unpin + Send>(
+        &mut self,
+        _: &StreamProtocol,
+        io: &mut T,
+        b: FrameBytes,
+    ) -> io::Result<()> {
+        self.write(io, b).await
+    }
+}
+
+#[derive(NetworkBehaviour)]
+struct Behaviour {
+    messages: request_response::Behaviour<Codec>,
+    allowed: allow_block_list::Behaviour<allow_block_list::AllowedPeers>,
+    limits: connection_limits::Behaviour,
+}
+
+#[derive(Default)]
+struct Counters {
+    sent: AtomicU64,
+    received: AtomicU64,
+    rejected: AtomicU64,
+}
+/// Logical complete CEC frame bytes accepted by this transport; excludes
+/// TCP/Noise/Yamux overhead and the separate native engine peer network.
+#[derive(Clone, Copy, Debug)]
+pub struct NetworkCounters {
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub rejected: u64,
+}
+
+enum Command {
+    Request {
+        peer: PeerId,
+        bytes: FrameBytes,
+        result: oneshot::Sender<Result<Vec<u8>>>,
+    },
+    Respond {
+        id: request_response::InboundRequestId,
+        channel: ResponseChannel<FrameBytes>,
+        bytes: FrameBytes,
+        confirmation: Option<oneshot::Sender<Result<()>>>,
+    },
+    Route {
+        peer: PeerId,
+        address: Multiaddr,
+    },
+    Stop,
+}
+#[derive(Clone)]
+pub struct NetworkHandle {
+    commands: mpsc::Sender<Command>,
+    config: Arc<NetworkConfig>,
+    counters: Arc<Counters>,
+    budget: Arc<FrameBudget>,
+}
+impl NetworkHandle {
+    pub async fn request(&self, peer: PeerId, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        if !self.config.peers.contains_key(&peer) {
+            return Err(NetworkError::Peer);
+        }
+        Frame::decode(&bytes, &self.config.context, self.config.max_frame)
+            .map_err(|_| NetworkError::Frame)?;
+        let bytes = FrameBytes::new(bytes, &self.budget)?;
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .try_send(Command::Request {
+                peer,
+                bytes,
+                result: tx,
+            })
+            .map_err(|_| NetworkError::Busy)?;
+        tokio::time::timeout(self.config.request_timeout + Duration::from_secs(2), rx)
+            .await
+            .map_err(|_| NetworkError::Timeout)?
+            .map_err(|_| NetworkError::Unavailable)?
+    }
+    pub fn set_route(&self, peer: PeerId, address: Multiaddr) -> Result<()> {
+        if !self.config.peers.contains_key(&peer) || !local_address(&address) {
+            return Err(NetworkError::Configuration);
+        }
+        self.commands
+            .try_send(Command::Route { peer, address })
+            .map_err(|_| NetworkError::Busy)
+    }
+    pub fn counters(&self) -> NetworkCounters {
+        NetworkCounters {
+            bytes_sent: self.counters.sent.load(Ordering::Relaxed),
+            bytes_received: self.counters.received.load(Ordering::Relaxed),
+            rejected: self.counters.rejected.load(Ordering::Relaxed),
+        }
+    }
+}
+pub struct Incoming {
+    id: request_response::InboundRequestId,
+    pub peer: PeerId,
+    pub bytes: Vec<u8>,
+    // Retains the charge while Incoming is queued or handled by the node.
+    _charge: FrameCharge,
+    channel: ResponseChannel<FrameBytes>,
+    handle: NetworkHandle,
+}
+impl Incoming {
+    /// Response context/correlation comes from the already checked request.
+    pub fn respond(self, message_type: u8, body: &[u8]) -> Result<()> {
+        self.queue_response(message_type, body, None)
+    }
+    /// Resolves when libp2p confirms the complete response was flushed. This is
+    /// a dispatch acknowledgment, not a remote application/finality assertion.
+    pub async fn respond_confirmed(self, message_type: u8, body: &[u8]) -> Result<()> {
+        let deadline = self.handle.config.request_timeout;
+        let (tx, rx) = oneshot::channel();
+        self.queue_response(message_type, body, Some(tx))?;
+        tokio::time::timeout(deadline, rx)
+            .await
+            .map_err(|_| NetworkError::Timeout)?
+            .map_err(|_| NetworkError::Unavailable)?
+    }
+    fn queue_response(
+        self,
+        message_type: u8,
+        body: &[u8],
+        confirmation: Option<oneshot::Sender<Result<()>>>,
+    ) -> Result<()> {
+        let frame = Frame::decode(
+            &self.bytes,
+            &self.handle.config.context,
+            self.handle.config.max_frame,
+        )
+        .map_err(|_| NetworkError::Frame)?;
+        let length = body.len().checked_add(87).ok_or(NetworkError::Frame)?;
+        let charge = self.handle.budget.acquire(length)?;
+        let bytes = encode(
+            &self.handle.config.context,
+            message_type,
+            frame.request_id,
+            body,
+            self.handle.config.max_frame,
+        )?;
+        let bytes = FrameBytes { bytes, charge };
+        self.handle
+            .commands
+            .try_send(Command::Respond {
+                id: self.id,
+                channel: self.channel,
+                bytes,
+                confirmation,
+            })
+            .map_err(|_| NetworkError::Busy)
+    }
+}
+pub struct RunningNetwork {
+    pub handle: NetworkHandle,
+    pub incoming: mpsc::Receiver<Incoming>,
+    pub listen_address: Multiaddr,
+    task: JoinHandle<()>,
+}
+impl RunningNetwork {
+    pub async fn shutdown(self) {
+        let _ = self.handle.commands.send(Command::Stop).await;
+        let _ = self.task.await;
+    }
+}
+type Pending = HashMap<
+    request_response::OutboundRequestId,
+    (PeerId, [u8; 16], oneshot::Sender<Result<Vec<u8>>>),
+>;
+type Inbound = HashMap<request_response::InboundRequestId, PeerId>;
+
+fn has_request_capacity(
+    config: &NetworkConfig,
+    pending: &Pending,
+    inbound: &Inbound,
+    peer: PeerId,
+) -> bool {
+    pending.len().saturating_add(inbound.len()) < config.max_inflight
+        && pending
+            .values()
+            .filter(|(p, _, _)| *p == peer)
+            .count()
+            .saturating_add(inbound.values().filter(|p| **p == peer).count())
+            < config.max_per_peer
+}
+
+pub async fn start(key: identity::Keypair, config: NetworkConfig) -> Result<RunningNetwork> {
+    let own = key.public().to_peer_id();
+    let listen = config
+        .peers
+        .get(&own)
+        .ok_or(NetworkError::Configuration)?
+        .clone();
+    let bounds = resource_bounds(&config)?;
+    let budget = Arc::new(FrameBudget::default());
+    let mut allowed = allow_block_list::Behaviour::<allow_block_list::AllowedPeers>::default();
+    for peer in config.peers.keys() {
+        allowed.allow_peer(*peer);
+    }
+    let behaviour = Behaviour {
+        messages: request_response::Behaviour::with_codec(
+            Codec {
+                context: config.context,
+                max: config.max_frame,
+                budget: budget.clone(),
+            },
+            [(StreamProtocol::new(PROTOCOL), ProtocolSupport::Full)],
+            request_response::Config::default()
+                .with_request_timeout(config.request_timeout)
+                .with_max_concurrent_streams(bounds.streams_per_connection),
+        ),
+        allowed,
+        limits: connection_limits::Behaviour::new(
+            connection_limits::ConnectionLimits::default()
+                .with_max_pending_incoming(Some(bounds.connections))
+                .with_max_pending_outgoing(Some(bounds.connections))
+                .with_max_established(Some(bounds.connections))
+                .with_max_established_per_peer(Some(CONNECTIONS_PER_PEER)),
+        ),
+    };
+    let transport = libp2p::core::transport::timeout::TransportTimeout::new(
+        crate::transport(&key).map_err(|_| NetworkError::Configuration)?,
+        config.request_timeout,
+    )
+    .boxed();
+    let mut swarm = Swarm::new(
+        transport,
+        behaviour,
+        own,
+        libp2p::swarm::Config::with_tokio_executor()
+            .with_notify_handler_buffer_size(NonZeroUsize::new(1).expect("one is nonzero"))
+            // futures mpsc adds the one sender's guaranteed slot to this zero.
+            .with_per_connection_event_buffer_size(0)
+            .with_max_negotiating_inbound_streams(bounds.streams_per_connection)
+            .with_idle_connection_timeout(Duration::from_secs(60)),
+    );
+    for (peer, address) in &config.peers {
+        if *peer != own {
+            swarm.add_peer_address(*peer, address.clone());
+        }
+    }
+    swarm
+        .listen_on(listen)
+        .map_err(|_| NetworkError::Configuration)?;
+    let listen_address = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match swarm.select_next_some().await {
+                SwarmEvent::NewListenAddr { address, .. } => return Ok(address),
+                SwarmEvent::ListenerError { .. } | SwarmEvent::ListenerClosed { .. } => {
+                    return Err(NetworkError::Unavailable);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| NetworkError::Timeout)??;
+    let (commands, mut commands_rx) = mpsc::channel(config.max_inflight);
+    let (incoming_tx, incoming) = mpsc::channel(config.max_inflight);
+    let config = Arc::new(config);
+    let counters = Arc::new(Counters::default());
+    let handle = NetworkHandle {
+        commands,
+        config: config.clone(),
+        counters: counters.clone(),
+        budget,
+    };
+    let task_handle = handle.clone();
+    let task = tokio::spawn(async move {
+        let mut pending = Pending::new();
+        // A received request remains charged through application handling and
+        // response flushing. Dropping a response channel produces an inbound
+        // failure, which releases the same charge. Limits combine directions.
+        let mut inbound = Inbound::new();
+        let mut sent =
+            HashMap::<request_response::InboundRequestId, oneshot::Sender<Result<()>>>::new();
+        loop {
+            tokio::select! {
+                command=commands_rx.recv()=>match command {
+                    Some(Command::Request{peer,bytes,result})=>{
+                        if peer==own || !has_request_capacity(&config,&pending,&inbound,peer) {
+                            counters.rejected.fetch_add(1,Ordering::Relaxed);let _=result.send(Err(NetworkError::Busy));continue;
+                        }
+                        let Ok(frame)=Frame::decode(&bytes,&config.context,config.max_frame) else {let _=result.send(Err(NetworkError::Frame));continue;};let correlation=frame.request_id;
+                        counters.sent.fetch_add(bytes.len() as u64,Ordering::Relaxed);
+                        let id=swarm.behaviour_mut().messages.send_request(&peer,bytes);pending.insert(id,(peer,correlation,result));
+                    },
+                    Some(Command::Respond{id,channel,bytes,confirmation})=>{
+                        if !inbound.contains_key(&id) {if let Some(c)=confirmation{let _=c.send(Err(NetworkError::Unavailable));}continue;}
+                        if sent.len()>=config.max_inflight {if let Some(c)=confirmation{let _=c.send(Err(NetworkError::Busy));}continue;}
+                        counters.sent.fetch_add(bytes.len() as u64,Ordering::Relaxed);
+                        if swarm.behaviour_mut().messages.send_response(channel,bytes).is_ok() {if let Some(c)=confirmation{sent.insert(id,c);}}
+                        else {inbound.remove(&id);if let Some(c)=confirmation {let _=c.send(Err(NetworkError::Unavailable));}}
+                    },
+                    Some(Command::Route{peer,address})=>swarm.add_peer_address(peer,address),
+                    Some(Command::Stop)|None=>break,
+                },
+                event=swarm.select_next_some()=>match event {
+                    SwarmEvent::Behaviour(BehaviourEvent::Messages(request_response::Event::Message{peer,message,..}))=>match message {
+                        request_response::Message::Request{request_id,request,channel}=>{
+                            counters.received.fetch_add(request.len() as u64,Ordering::Relaxed);
+                            if peer==own || !config.peers.contains_key(&peer) || !has_request_capacity(&config,&pending,&inbound,peer) {counters.rejected.fetch_add(1,Ordering::Relaxed);continue;}
+                            inbound.insert(request_id,peer);
+                            let FrameBytes{bytes,charge}=request;
+                            if incoming_tx.try_send(Incoming{id:request_id,peer,bytes,_charge:charge,channel,handle:task_handle.clone()}).is_err() {inbound.remove(&request_id);counters.rejected.fetch_add(1,Ordering::Relaxed);}
+                        },
+                        request_response::Message::Response{request_id,response}=>{
+                            counters.received.fetch_add(response.len() as u64,Ordering::Relaxed);
+                            if let Some((expected,correlation,result))=pending.remove(&request_id) {
+                                let valid=expected==peer && Frame::decode(&response,&config.context,config.max_frame).is_ok_and(|f|f.request_id==correlation);
+                                let _=result.send(if valid {Ok(response.into_bytes())}else{Err(NetworkError::Frame)});
+                            }
+                        }
+                    },
+                    SwarmEvent::Behaviour(BehaviourEvent::Messages(request_response::Event::OutboundFailure{request_id,..}))=>if let Some((_,_,result))=pending.remove(&request_id) {let _=result.send(Err(NetworkError::Unavailable));},
+                    SwarmEvent::Behaviour(BehaviourEvent::Messages(request_response::Event::InboundFailure{request_id,..}))=>{inbound.remove(&request_id);counters.rejected.fetch_add(1,Ordering::Relaxed);if let Some(c)=sent.remove(&request_id){let _=c.send(Err(NetworkError::Unavailable));}},
+                    SwarmEvent::Behaviour(BehaviourEvent::Messages(request_response::Event::ResponseSent{request_id,..}))=>{inbound.remove(&request_id);if let Some(c)=sent.remove(&request_id){let _=c.send(Ok(()));}},
+                    _=>{},
+                }
+            }
+        }
+        for (_, confirmation) in sent {
+            let _ = confirmation.send(Err(NetworkError::Unavailable));
+        }
+        for (_, (_, _, result)) in pending {
+            let _ = result.send(Err(NetworkError::Unavailable));
+        }
+    });
+    Ok(RunningNetwork {
+        handle,
+        incoming,
+        listen_address,
+        task,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::io::Cursor;
+    fn context() -> Context {
+        Context {
+            network: [1; 32],
+            config: [2; 32],
+            profile: [3; 32],
+        }
+    }
+    #[test]
+    fn resource_configuration_accounts_for_combined_frame_storage() {
+        let peers = (0..4)
+            .map(|_| {
+                (
+                    identity::Keypair::generate_ed25519().public().to_peer_id(),
+                    "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+                )
+            })
+            .collect();
+        let mut config = NetworkConfig {
+            context: context(),
+            peers,
+            max_frame: 65_536,
+            max_inflight: 32,
+            max_per_peer: 4,
+            request_timeout: Duration::from_secs(2),
+        };
+        let bounds = resource_bounds(&config).unwrap();
+        assert_eq!(bounds.connections, 8);
+        assert_eq!(bounds.streams_per_connection, 2);
+        for (global, per_peer) in [(1, 1), (4, 1), (16, 3), (32, 4), (64, 64)] {
+            config.max_inflight = global;
+            config.max_per_peer = per_peer;
+            let bounds = resource_bounds(&config).unwrap();
+            assert!(bounds.connections as usize * bounds.streams_per_connection <= global);
+        }
+        // Previously accepted because only one M*F queue was checked, despite
+        // retaining several such queues and per-connection codec workers.
+        config.max_inflight = 128;
+        config.max_per_peer = 128;
+        config.max_frame = 256 * 1024;
+        assert!(matches!(
+            resource_bounds(&config),
+            Err(NetworkError::Configuration)
+        ));
+        config.max_inflight = usize::MAX;
+        assert!(matches!(
+            resource_bounds(&config),
+            Err(NetworkError::Configuration)
+        ));
+    }
+    #[tokio::test]
+    async fn frame_budget_follows_codec_and_allocation_ownership() {
+        let budget = Arc::new(FrameBudget::default());
+        let occupied = budget.acquire(MAX_QUEUED_BYTES - 128).unwrap();
+        let codec = Codec {
+            context: context(),
+            max: 4096,
+            budget: budget.clone(),
+        };
+        let packet = encode(&context(), 8, [7; 16], &[8; 32], 4096).unwrap();
+        let retained = codec.read(&mut Cursor::new(&packet)).await.unwrap();
+        assert_eq!(budget.used.load(Ordering::Acquire), MAX_QUEUED_BYTES - 9);
+        // Capacity, not length, matters for caller-provided owned buffers.
+        assert!(matches!(
+            FrameBytes::new(Vec::with_capacity(10), &budget),
+            Err(NetworkError::Busy)
+        ));
+        assert!(codec.read(&mut Cursor::new(&packet)).await.is_err());
+        assert_eq!(budget.used.load(Ordering::Acquire), MAX_QUEUED_BYTES - 9);
+        drop(retained);
+        drop(occupied);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        let returned = codec
+            .read(&mut Cursor::new(&packet))
+            .await
+            .unwrap()
+            .into_bytes();
+        assert_eq!(returned, packet);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    }
+    #[tokio::test]
+    async fn bounded_codec_rejects_prefix_trailing_context_and_truncation() {
+        let c = Codec {
+            context: context(),
+            max: 4096,
+            budget: Arc::new(FrameBudget::default()),
+        };
+        assert!(
+            c.read(&mut Cursor::new(u32::MAX.to_le_bytes()))
+                .await
+                .is_err()
+        );
+        let packet = encode(&context(), 8, [7; 16], &[8; 32], 4096).unwrap();
+        assert_eq!(
+            c.read(&mut Cursor::new(packet.clone()))
+                .await
+                .unwrap()
+                .into_bytes(),
+            packet
+        );
+        for n in [0, 3, 4, 86, packet.len() - 1] {
+            assert!(c.read(&mut Cursor::new(&packet[..n])).await.is_err());
+        }
+        let mut b = packet.clone();
+        b.push(1);
+        assert!(c.read(&mut Cursor::new(b)).await.is_err());
+        let mut b = packet;
+        b[7] ^= 1;
+        assert!(c.read(&mut Cursor::new(b)).await.is_err());
+        assert_eq!(c.budget.used.load(Ordering::Acquire), 0);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_fixed_peer_request_response_bounds_and_nonmember_rejection() {
+        let a = identity::Keypair::generate_ed25519();
+        let b = identity::Keypair::generate_ed25519();
+        let c = identity::Keypair::generate_ed25519();
+        let ai = a.public().to_peer_id();
+        let bi = b.public().to_peer_id();
+        let ci = c.public().to_peer_id();
+        let empty: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().unwrap();
+        let cfg = NetworkConfig {
+            context: context(),
+            peers: BTreeMap::from([(ai, empty.clone()), (bi, empty.clone())]),
+            max_frame: 4096,
+            max_inflight: 4,
+            max_per_peer: 1,
+            request_timeout: Duration::from_secs(2),
+        };
+        let mut left = start(a, cfg.clone()).await.unwrap();
+        let mut right = start(b, cfg.clone()).await.unwrap();
+        left.handle
+            .set_route(bi, right.listen_address.clone())
+            .unwrap();
+        right
+            .handle
+            .set_route(ai, left.listen_address.clone())
+            .unwrap();
+        let handle = left.handle.clone();
+        let packet = encode(&context(), 8, [4; 16], &[5; 32], 4096).unwrap();
+        let first = tokio::spawn(async move { handle.request(bi, packet).await });
+        let incoming = tokio::time::timeout(Duration::from_secs(3), right.incoming.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(incoming.peer, ai);
+        assert_eq!(
+            left.handle
+                .request(bi, encode(&context(), 8, [6; 16], &[5; 32], 4096).unwrap())
+                .await
+                .unwrap_err(),
+            NetworkError::Busy
+        );
+        // An inbound request also occupies the shared per-peer quota. A
+        // simultaneous legitimate reverse request receives backpressure.
+        assert_eq!(
+            right
+                .handle
+                .request(ai, encode(&context(), 8, [6; 16], &[5; 32], 4096).unwrap())
+                .await
+                .unwrap_err(),
+            NetworkError::Busy
+        );
+        incoming
+            .respond_confirmed(9, &0u16.to_le_bytes())
+            .await
+            .unwrap();
+        let response = first.await.unwrap().unwrap();
+        assert_eq!(
+            Frame::decode(&response, &context(), 4096)
+                .unwrap()
+                .request_id,
+            [4; 16]
+        );
+        let handle = right.handle.clone();
+        let packet = encode(&context(), 8, [9; 16], &[5; 32], 4096).unwrap();
+        let reversed = tokio::spawn(async move { handle.request(ai, packet).await });
+        let incoming = tokio::time::timeout(Duration::from_secs(3), left.incoming.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(incoming.peer, bi);
+        incoming
+            .respond_confirmed(9, &0u16.to_le_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            Frame::decode(&reversed.await.unwrap().unwrap(), &context(), 4096)
+                .unwrap()
+                .request_id,
+            [9; 16]
+        );
+        assert!(
+            left.handle
+                .request(ci, encode(&context(), 8, [4; 16], &[], 4096).unwrap())
+                .await
+                .is_err()
+        );
+        let mut outsider_cfg = cfg;
+        outsider_cfg.peers = BTreeMap::from([(ai, left.listen_address.clone()), (ci, empty)]);
+        let outsider = start(c, outsider_cfg).await.unwrap();
+        assert!(
+            outsider
+                .handle
+                .request(ai, encode(&context(), 8, [4; 16], &[], 4096).unwrap())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), right.incoming.recv())
+                .await
+                .is_err()
+        );
+        assert!(left.handle.counters().bytes_sent > 0);
+        outsider.shutdown().await;
+        right.shutdown().await;
+        left.shutdown().await;
+    }
+}

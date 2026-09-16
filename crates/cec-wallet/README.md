@@ -1,0 +1,293 @@
+# Local CEC wallet
+
+`cec-wallet` keeps native spending/viewing material in an age-encrypted wallet
+and verifies complete signed checkpoint history before making a received note
+spendable. The separate age wrapping identity is plaintext in its owner-only
+keyring directory. A copied wallet without that keyring is encrypted; same-host
+compromise, copied keyring, RAM/swap and rollback of both locations are outside
+this protection.
+
+Create a wallet before genesis allocation:
+
+```text
+cec-wallet create --wallet-dir NEW_DIR --keyring-dir NEW_KEYRING --network-id HEX --profile-id HEX
+```
+
+The directories must have existing parents, must not exist already, and must not
+overlap. Output contains a fresh CEC address, never a seed. The lab can fund that
+public address during genesis creation.
+
+Other commands use an owner-only JSON configuration with absolute paths:
+
+```json
+{
+  "schema": "cec-wallet-cli-v1",
+  "wallet_dir": "/absolute/run/wallets/alice",
+  "keyring_dir": "/absolute/run/keyrings/alice",
+  "api_address": "127.0.0.1:28080",
+  "engine_genesis_file": "/absolute/run/engine-genesis.json",
+  "expected_engine_sha256": "64_lowercase_hex_characters",
+  "expected_config_hash": "64_lowercase_hex_characters",
+  "native_observer": "/absolute/cec/.local/bin/cec-engine-observer",
+  "crypto_profile": "/absolute/run/profile/crypto-profile.json",
+  "crypto_lock": "/absolute/run/profile/crypto-lock.json",
+  "verification_key": "/absolute/run/profile/verification-key.bin",
+  "cargo_lock": "/absolute/run/profile/Cargo.lock",
+  "history_cache": "/absolute/run/public-history/alice",
+  "proof_threads": 2
+}
+```
+
+The hash placeholders must be replaced with the locally trusted run identities.
+Profile artifacts must match the wallet binary's reviewed build. The history
+cache must be separate from both private directories. The API accepts only a
+literal loopback socket address; it does not follow redirects or use DNS/proxies.
+One to four proof threads are supported. These are local resource limits, not
+protocol parameters.
+
+```text
+cec-wallet address --config FILE
+cec-wallet scan --config FILE
+cec-wallet status --config FILE
+cec-wallet send --config FILE --request PRIVATE_JSON
+cec-wallet receive --config FILE --request PRIVATE_JSON --tx-id HEX
+cec-wallet retry --config FILE --tx-id HEX
+cec-wallet export --config FILE --kind journal --output NEW_AGE_FILE
+cec-wallet export --config FILE --kind seed --output NEW_AGE_FILE
+cec-wallet restore --kind journal --wallet-dir NEW_DIR --keyring-dir EXISTING_KEYRING --archive AGE_FILE
+cec-wallet restore --kind seed --wallet-dir NEW_DIR --keyring-dir NEW_KEYRING --source-keyring BACKUP_KEYRING --archive AGE_FILE
+```
+
+`PRIVATE_JSON` is a 0600 local file containing exactly `{"address":"cec0:...",
+"amount":123}` with an integer positive atomic amount. It is not sent to the
+node. Unknown/duplicate fields and floating amounts are rejected. No command
+accepts a raw seed or viewing key. Encrypted backup output paths must be new.
+The request file is plaintext local input; retain it only in the ignored private
+run area and exclude it from public logs and exports.
+Only the explicit local `status` command displays private balances; do not put
+its output into normal node logs or public benchmark exports.
+
+`send` persists the complete authorized payment and input locks before its HTTP
+request. A failed or uncertain submission retains those locks and returns the
+public transaction ID. `retry` resends those same bytes. Admission responses and
+server status strings do not establish finality. `receive` verifies the complete
+receipt and expected receiver/amount; an uncheckpointed receipt is reported as
+`FINAL_NOT_YET_SPENDABLE`.
+
+`scan` and `status` download every signed block and commit from height one. The
+pinned native helper verifies signatures, continuity and data hashes; the common
+ledger independently verifies and replays every CEC entry. Only then are notes
+trial-decrypted, commitments checked and witnesses rebuilt. No viewing key,
+owned-note filter, or remote root is accepted by this path. For retained public
+history, `scan` and `status` support `--offline-height N`; they still perform full
+native verification and replay. Height zero means the explicitly pinned genesis,
+never a substitute for later observed history.
+
+The reference CLI caps a scan at 4096 heights and 256 MiB of complete history,
+with a 16 MiB block JSON and 4 MiB commit JSON maximum. It requests one checkpoint
+per page under a 32 MiB HTTP response cap. A limit failure does not free locks.
+Public cache files are serialized with a file lock and atomically replaced;
+they are authenticated again on every scan.
+
+Seed recovery conservatively guards all recovered unspent notes, including those
+found later. It cannot reconstruct unknown partial reservations and has no
+unlock command. Complete journal restore requires the retained keyring's current
+ciphertext hash; stale backups fail closed. Keep the current journal and its
+separate keyring together in a controlled backup policy. A backup becomes stale
+after any wallet state change, including issuing another address.
+
+## Local operator workflow
+
+Use the wallet executable and four profile artifacts frozen for the same local
+run. In the examples below, `CEC_WALLET_BIN` is its absolute executable path,
+`CEC_ALICE_CONFIG` and `CEC_BOB_CONFIG` are the corresponding private config
+files, and `CEC_TX_ID` is the lowercase transaction ID returned by the sender.
+Replace the illustrated `/absolute/run/...` paths with existing CEC run paths.
+These examples do not create or start validators.
+
+### Establish the trusted run
+
+Take the expected configuration hash, engine-genesis SHA-256 and profile identity
+from the locally generated, reviewed run material. Do not learn these trust
+roots from `get_network` or replace them with whatever an endpoint advertises.
+The wallet checks the native observer executable against its embedded build pin,
+checks the exact genesis file hash and static roster, and verifies the genuine
+CEC genesis and crypto artifacts. The node's `get_network` response must then
+match that independently established identity, including exact mode `cec` or
+`bft-control`.
+
+Keep `crypto-profile.json`, `crypto-lock.json`, `verification-key.bin` and
+`Cargo.lock` with their matching wallet binary. Even a dependency update that
+leaves the consensus profile ID unchanged can change the exact build-lock bytes
+required at startup. A profile failure is a reason to select the correct frozen
+build and files, not to edit a trusted hash to match a server.
+
+Wallet/keyring/config/request/backup locations belong in the ignored private
+run area. Use 0700 directories and 0600 files. Parents must already exist before
+creating a wallet, keyring, history cache or backup file. Wallet and keyring
+directories must be new for `create`, and neither may contain the other.
+`history_cache` must be separate from both. Only one process may open a given
+keyring at a time; do not delete its lock file to force a second writer.
+
+`create` is appropriate before allocating genesis notes. It generates a fresh
+wallet and one receiver; it does not create spendable funds. A later `address`
+call generates another fresh receiver and durably advances the counter. It is
+not a command to recover a previously displayed address. Preserve a selected
+receiver in the local payment request before asking the sender to use it.
+
+### Scan, receive and spend
+
+```sh
+"$CEC_WALLET_BIN" scan --config "$CEC_ALICE_CONFIG"
+"$CEC_WALLET_BIN" address --config "$CEC_BOB_CONFIG"
+"$CEC_WALLET_BIN" send --config "$CEC_ALICE_CONFIG" --request /absolute/run/private-requests/to-bob.json
+"$CEC_WALLET_BIN" receive --config "$CEC_BOB_CONFIG" --request /absolute/run/private-requests/to-bob.json --tx-id "$CEC_TX_ID"
+"$CEC_WALLET_BIN" scan --config "$CEC_BOB_CONFIG"
+"$CEC_WALLET_BIN" status --config "$CEC_BOB_CONFIG"
+```
+
+Create the private request file with the intended receiver and positive integer
+atomic amount before running `send` or `receive`. The sender and receiver use
+the same expected request content. The fixed fee comes from the trusted network
+descriptor; the CLI has no fee override. `send` scans first, selects at most two
+eligible notes, constructs the native proof and change, and saves exact payment
+bytes and input locks before contacting `submit_payment`.
+
+Inspect both process exit status and JSON output. A successful submission prints
+`state: "PENDING_UNKNOWN"`, `admission_reported: true` and the public transaction
+ID. This means the matching node admission response arrived, not that the
+payment is final. After a submission error, the output retains the transaction
+ID and `retry_exact_bytes: true`, with a nonzero exit status. A command that
+fails earlier during configuration, scanning or construction can return only a
+fixed error code on stderr; it may have no new transaction ID.
+
+In `cec` mode, `receive` fetches the full receipt and verifies the payment,
+authorization, both certificates, commitment, ownership and expected amount. It
+reports `FINAL_NOT_YET_SPENDABLE` until independent checkpoint replay includes
+that payment. In `bft-control` mode it instead requires the payment already in
+the independently verified checkpoint history and checks the owned output and
+expected amount there; no CEC receipt is involved. A `CHECKPOINTED` receive
+result establishes inclusion, while current note availability remains a local
+wallet state. The output's `checkpoint_height_verified` is the scanned history
+tip, not the payment's individual inclusion height.
+
+Re-spend only after `status` shows sufficient `SPENDABLE` notes. Each further
+payment uses another private request and the same `send` command. More than two
+inputs requires supported payments separated by checkpoint scans; there is no
+generalized multi-input command or timeout-based release of old note locks.
+
+`status` performs a scan and displays private values. It does not call the node's
+`get_payment_status` operation and does not treat a remote status string as
+authority. Its `balances_atomic` values are exact decimal strings:
+
+| Local category | Meaning |
+|---|---|
+| `SPENDABLE` | Owned unspent notes with locally reconstructed eligible witnesses and no pending lock. |
+| `FINAL_NOT_YET_SPENDABLE` | Verified receipt outputs awaiting independently verified checkpoint eligibility. |
+| `PENDING` | Entire input-note values retained by noncheckpointed outgoing operations, including unresolved outcomes. |
+| `GUARDED_SEED_RECOVERY` | Recovered unspent notes whose missing operation history prevents safe spending. |
+
+Pending input values and final change outputs can describe different stages of
+the same payment; do not sum the categories as an independently spendable total.
+`pending_tx_ids` lists retained noncheckpointed outgoing operations. It is not a
+remote assertion that an operation can be abandoned. Online scans stop at the
+tip first advertised for that download; later blocks may require another scan.
+
+### Retry and retained history
+
+```sh
+"$CEC_WALLET_BIN" retry --config "$CEC_ALICE_CONFIG" --tx-id "$CEC_TX_ID"
+"$CEC_WALLET_BIN" scan --config "$CEC_BOB_CONFIG" --offline-height 105
+"$CEC_WALLET_BIN" status --config "$CEC_BOB_CONFIG" --offline-height 105
+```
+
+Replace `105` with the actual retained complete history height. Offline scans
+require every `block-N.json` and `commit-N.json` from one through that height in
+`history_cache`; the files are reverified rather than trusted because they are
+local. Height zero verifies only the explicitly trusted genesis. A height older
+than this wallet has already observed is rejected; it is not a reset option.
+`--offline-height` is accepted only by `scan` and `status`.
+
+`retry` loads the saved bytes, checks the trusted run and endpoint identity, and
+submits those bytes unchanged. It does not rebuild a proof or perform a full
+checkpoint scan. `UNAVAILABLE`, `BUSY`, `NOT_READY`, a receipt `NOT_FOUND`, or a
+missing reply never proves that no remote reservation exists. Keep the saved
+transaction and locks. If the sender process ended after persistence but before
+printing its ID, a subsequent verified `status` exposes retained pending IDs;
+do not create a replacement payment to simulate a retry.
+
+Another configured loopback node of the same trusted run can supply artifacts.
+Changing only `api_address` does not change the trust roots or authorize a
+different network. Bad or withheld public history can be downloaded again; its
+rejection does not remove private pending locks.
+
+### Encrypted backups and recovery
+
+Export to new files in an existing private backup directory:
+
+```sh
+"$CEC_WALLET_BIN" export --config "$CEC_ALICE_CONFIG" --kind seed --output /absolute/run/private-backups/alice-seed.age
+"$CEC_WALLET_BIN" export --config "$CEC_ALICE_CONFIG" --kind journal --output /absolute/run/private-backups/alice-current.age
+```
+
+The seed archive contains derivation material and network binding. The journal
+contains the current seed, counters, exact outgoing bytes, locks, receipts and
+observed history. Both use age encryption and require the source keyring's
+wrapping identity to decrypt. Export itself does not change the journal head.
+Every later state change can stale a journal archive, including issuing an
+address, preparing a payment, receiving a receipt or observing a newer height
+during `scan` or `status`. Use a new archive filename for each fresh export.
+
+For a complete current journal, retain the existing keyring and restore into a
+new wallet directory:
+
+```sh
+"$CEC_WALLET_BIN" restore --kind journal --wallet-dir /absolute/run/wallets/alice-restored --keyring-dir /absolute/run/keyrings/alice --archive /absolute/run/private-backups/alice-current.age
+```
+
+The archive must match the retained keyring's current ciphertext hash. The
+keyring also contains the plaintext age identity and writer lock. Preserve its
+current state under the private backup policy; the CLI does not export it.
+Do not operate copied keyring directories as independent active wallets.
+Rolling back an old journal **and** an old keyring can hide later pending
+operations and is outside the rollback protection. Matching an old pair is not
+evidence that unknown remote partial reservations disappeared.
+
+After restore, make a private config for the new `wallet_dir`, retain the same
+trusted run/profile identities, and run a complete verified scan. Recovered
+pending operations remain available to exact-byte `retry`. Do not overwrite or
+delete the original wallet/keyring as a recovery shortcut.
+
+If only a seed backup is trustworthy, use a new wallet and new keyring, with the
+old wrapping identity supplied only through its source keyring directory:
+
+```sh
+"$CEC_WALLET_BIN" restore --kind seed --wallet-dir /absolute/run/wallets/alice-guarded --keyring-dir /absolute/run/keyrings/alice-guarded --source-keyring /absolute/run/keyrings/alice --archive /absolute/run/private-backups/alice-seed.age
+```
+
+Make a private config pointing to both new directories and rescan the complete
+signed history. This implementation guards all recovered unspent notes,
+including notes found later, and provides no unguard command. A seed-only
+archive does not recover exact pending payment bytes or the receipt cache.
+Complete pending-state recovery requires a trustworthy current journal and
+retained current keyring state. A missing or stale marker and
+`PERSISTENCE_UNCERTAIN_REOPEN_REQUIRED` must not be repaired by editing hashes,
+removing locks, or restoring old state to make notes appear spendable.
+
+### Private output and operational limits
+
+Keep `status` output, plaintext payment requests, backup metadata linking a
+wallet to its owner, and all keyring/private wallet contents out of normal node
+logs, public API responses, metrics and benchmark exports. Seeds, viewing keys
+and witnesses are never command-line arguments. The separate age identity is
+plaintext despite its file permissions; protect that directory as a secret.
+Public transaction IDs and timings still reveal linkable activity. Full history
+download avoids a matching-note query, but it does not provide IP or timing
+anonymity.
+
+The wallet allows 90 seconds per HTTP request. The current node has narrower
+serving budgets in addition to the wallet caps above: an 8 MiB combined native
+block/commit response and a 16 MiB checkpoint page, with at most 16 entries per
+page; this wallet requests one. A resource-limit or unavailable-data error keeps
+the operation unresolved. Preserve its data and report the exact fixed error
+code instead of treating a smaller scan or omitted entry as successful replay.

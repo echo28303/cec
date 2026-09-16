@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Build the read-only native observer inside the exact corrected engine module.
+
+--record-reviewed-build explicitly records a changed reviewed helper. Ordinary
+rebuilds require the existing public source/binary lock to match exactly.
+"""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--record-reviewed-build', action='store_true')
+    args = parser.parse_args()
+    engine_lock_path = ROOT / 'artifacts/abci-engine-lock.json'
+    engine_lock = json.loads(engine_lock_path.read_text())
+    source = ROOT.parent / 'cec-support/upstream/cometbft-v0.38.26-cec-reference'
+    source_files = [ROOT / 'tools/engine-observer/main.go', ROOT / 'tools/engine-observer/main_test.go']
+    selected = engine_lock['engine']
+    for name, field in [('go.mod', 'go_mod_sha256'), ('go.sum', 'go_sum_sha256')]:
+        if sha(source / name) != selected[field]:
+            raise RuntimeError('native module lock mismatch; rebuild pinned engine first')
+    actual_commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip()
+    if actual_commit != selected['commit']:
+        raise RuntimeError('native engine source commit mismatch')
+    changes = subprocess.check_output(['git', 'status', '--porcelain'], cwd=source, text=True)
+    if sorted(line[3:] for line in changes.splitlines()) != ['go.mod', 'go.sum']:
+        raise RuntimeError('unexpected native source changes')
+    go = ROOT / '.local/toolchains' / engine_lock['go_toolchain']['version'] / 'go/bin/go'
+    if sha(go) != engine_lock['go_toolchain']['bin_go_sha256']:
+        raise RuntimeError('Go executable checksum mismatch')
+    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex[:8]
+    evidence = ROOT.parent / 'cec-support/evidence/p3-abci' / ('observer-build-' + stamp)
+    evidence.mkdir(parents=True)
+    environment = os.environ.copy()
+    environment.update(GOTOOLCHAIN='local', GOMAXPROCS='2',
+                       GOPATH=str(ROOT / '.local/go-mod'), GOCACHE=str(ROOT / '.local/go-cache'))
+    records = []
+
+    def run(name, arguments, timeout=300):
+        started = time.monotonic()
+        with (evidence / (name + '.log')).open('wb') as log:
+            process = subprocess.Popen(arguments, cwd=source, env=environment, stdout=log, stderr=subprocess.STDOUT)
+            record = {'name': name, 'argv': arguments, 'cwd': str(source), 'pid': process.pid,
+                      'state': 'RUNNING', 'GOTOOLCHAIN': 'local', 'GOMAXPROCS': 2}
+            records.append(record)
+            (evidence / 'commands.json').write_text(json.dumps(records, indent=2) + '\n')
+            try:
+                code = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                code = process.wait()
+                record['timed_out'] = True
+        record.update(state='TERMINAL', exit_code=code, elapsed_seconds=time.monotonic() - started,
+                      log_sha256=sha(evidence / (name + '.log')))
+        (evidence / 'commands.json').write_text(json.dumps(records, indent=2) + '\n')
+        if code:
+            raise RuntimeError(f'{name} failed; inspect {evidence}')
+
+    output = ROOT / '.local/bin/cec-engine-observer'
+    run('module-verify', [str(go), 'mod', 'verify'])
+    run('native-tests', [str(go), 'test', '-p', '2', '-mod=readonly', '-count=1', '-timeout=60s',
+                         *map(str, source_files)])
+    run('native-build', [str(go), 'build', '-p', '2', '-trimpath', '-mod=readonly', '-o', str(output), str(source_files[0])])
+    lock = {'schema': 'cec-native-observer-build-v0', 'status': 'VERIFIED_LOCAL_BUILD',
+            'engine_lock_sha256': sha(engine_lock_path), 'engine_commit': selected['commit'],
+            'engine_go_mod_sha256': selected['go_mod_sha256'], 'engine_go_sum_sha256': selected['go_sum_sha256'],
+            'go_toolchain': engine_lock['go_toolchain'],
+            'sources_sha256': {str(path.relative_to(ROOT)): sha(path) for path in source_files},
+            'binary_sha256': sha(output), 'build_flags': ['-p', '2', '-trimpath', '-mod=readonly'],
+            'GOTOOLCHAIN': 'local'}
+    lock_path = ROOT / 'artifacts/abci-observer-lock.json'
+    if args.record_reviewed_build:
+        lock_path.write_text(json.dumps(lock, indent=2) + '\n')
+    elif not lock_path.exists() or json.loads(lock_path.read_text()) != lock:
+        raise RuntimeError('observer build differs from reviewed public lock; inspect before recording')
+    (evidence / 'resolved-lock.json').write_text(json.dumps(lock, indent=2) + '\n')
+    print(json.dumps({'status': 'PASS', 'binary_sha256': lock['binary_sha256'], 'evidence': str(evidence)}))
+
+
+if __name__ == '__main__':
+    main()

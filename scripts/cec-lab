@@ -1,0 +1,879 @@
+#!/usr/bin/env python3
+"""Bounded loopback-only CEC lab with frozen scenario dispatch.
+
+The local generation plan is distinct from the original resolved input schema.
+Only explicit public artifacts and node/engine logs enter a sanitized report.
+"""
+from __future__ import annotations
+import argparse
+import base64
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+import urllib.request
+import uuid
+
+ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().parents[1]))).resolve()
+SCHEMA = ROOT / "crates/cec-lab/schemas/network-input.schema.json"
+SCHEMA_PYTHON = ROOT / ".local/schema-venv/bin/python"
+MAX_RESPONSE = 32 * 1024 * 1024
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
+class LabError(Exception):
+    pass
+
+
+def require(condition: bool, code: str) -> None:
+    if not condition:
+        raise LabError(code)
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def pairs(items):
+    value = {}
+    for key, item in items:
+        require(key not in value, "DUPLICATE_JSON_FIELD")
+        value[key] = item
+    return value
+
+
+def read_json(path: Path, maximum: int = 1024 * 1024):
+    require(path.stat().st_size <= maximum, "JSON_INPUT_LIMIT")
+    return json.loads(path.read_bytes(), object_pairs_hook=pairs,
+                      parse_constant=lambda _value: (_ for _ in ()).throw(LabError("JSON_NUMBER")))
+
+
+def encoded(value) -> bytes:
+    return (json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
+
+
+def write_new(path: Path, value: bytes) -> None:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(value)
+        stream.flush()
+        os.fsync(stream.fileno())
+    path.chmod(0o600)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def atomic_json(path: Path, value) -> None:
+    temporary = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
+    write_new(temporary, encoded(value))
+    os.replace(temporary, path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def private(path: Path, directory: bool = False) -> None:
+    info = path.lstat()
+    require(not stat.S_ISLNK(info.st_mode) and info.st_uid == os.getuid()
+            and info.st_mode & 0o077 == 0
+            and (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)),
+            "OWNER_ONLY_PATH_REQUIRED")
+
+
+def new_directory(path: Path) -> None:
+    path.mkdir(mode=0o700)
+
+
+def command(argv: list[str], log: Path, timeout: int, workers: int = 2) -> dict:
+    environment = os.environ.copy()
+    environment.update(GOMAXPROCS=str(workers), RAYON_NUM_THREADS=str(workers))
+    started = time.monotonic()
+    result = subprocess.run(argv, cwd=ROOT, capture_output=True, timeout=timeout,
+                            env=environment, check=False)
+    write_new(log, result.stdout + result.stderr)
+    record = {"argv": argv, "timeout_seconds": timeout, "duration_seconds": time.monotonic() - started,
+              "exit_code": result.returncode, "log_sha256": digest(log)}
+    require(result.returncode == 0, "COMMAND_FAILED_SEE_LOCAL_LOG")
+    return record
+
+
+def configure(text: str, updates: dict[tuple[str, str], str]) -> str:
+    section, seen, output = "", set(), []
+    for line in text.splitlines():
+        if line.startswith("["):
+            section = line.strip()[1:-1]
+        elif "=" in line and not line.lstrip().startswith("#"):
+            key = (section, line.split("=", 1)[0].strip())
+            if key in updates:
+                require(key not in seen, "DUPLICATE_NATIVE_CONFIG_FIELD")
+                line = f"{key[1]} = {updates[key]}"
+                seen.add(key)
+        output.append(line)
+    require(seen == updates.keys(), "NATIVE_CONFIG_FIELD_MISSING")
+    return "\n".join(output) + "\n"
+
+
+def choose_ports(count: int) -> list[int]:
+    held = [socket.socket() for _ in range(count)]
+    try:
+        for item in held:
+            item.bind(("127.0.0.1", 0))
+        return [item.getsockname()[1] for item in held]
+    finally:
+        for item in held:
+            item.close()
+
+
+def request(address: str, body: dict, *, token: str | None = None, timeout: int = 5) -> dict:
+    host, port = address.rsplit(":", 1)
+    require(host == "127.0.0.1" and 0 < int(port) < 65536, "LOOPBACK_ONLY")
+    headers = {"Content-Type": "application/json"}
+    if token is not None:
+        headers["Authorization"] = "Bearer " + token
+    query = urllib.request.Request("http://" + address + "/v0", data=encoded(body), headers=headers, method="POST")
+    with OPENER.open(query, timeout=timeout) as response:
+        payload = response.read(MAX_RESPONSE + 1)
+    require(len(payload) <= MAX_RESPONSE, "API_RESPONSE_LIMIT")
+    value = json.loads(payload, object_pairs_hook=pairs)
+    require(value.get("ok") is True and value.get("code") is None and isinstance(value.get("data"), dict), "API_REJECTED")
+    return value["data"]
+
+
+def immutable_file(run: Path, relative: str) -> Path:
+    path = run / relative
+    require(not path.is_symlink() and path.resolve().is_relative_to(run) and path.is_file(), "RUN_FILE_ESCAPE")
+    return path
+
+
+class Run:
+    def __init__(self, path: Path):
+        self.path = path.resolve(strict=True)
+        require(self.path.is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
+        private(self.path, True)
+        self.sentinel = read_json(self.path / "RUN-SENTINEL.json")
+        require(self.sentinel.get("schema") == "cec-lab-run-v0"
+                and self.sentinel.get("canonical_path") == str(self.path), "RUN_SENTINEL_MISMATCH")
+        self.manifest = read_json(self.path / "manifest.json", 4 * 1024 * 1024)
+        self.manifest_hash = digest(self.path / "manifest.json")
+        require((self.path / "manifest.sha256").read_text().strip() == self.manifest_hash,
+                "MANIFEST_HASH_MISMATCH")
+        require(self.manifest.get("schema") == "cec-lab-manifest-v0"
+                and self.manifest["run_id"] == self.sentinel["run_id"]
+                and self.manifest["sentinel_sha256"] == digest(self.path / "RUN-SENTINEL.json"),
+                "MANIFEST_IDENTITY_MISMATCH")
+        for relative, expected in self.manifest["immutable_files_sha256"].items():
+            require(digest(immutable_file(self.path, relative)) == expected, "IMMUTABLE_ARTIFACT_CHANGED")
+        for entry in self.manifest["binaries"].values():
+            require(digest(immutable_file(self.path, entry["file"])) == entry["sha256"], "RUN_BINARY_CHANGED")
+
+    def binary(self, name: str) -> str:
+        return str(self.path / self.manifest["binaries"][name]["file"])
+
+    def native_state(self, operator: dict) -> dict:
+        home = self.path / operator["engine_home"]
+        for directory in [home, home / "config", home / "data"]:
+            private(directory, True)
+        key_path = home / "config/priv_validator_key.json"
+        node_path = home / "config/node_key.json"
+        state_path = home / "data/priv_validator_state.json"
+        for path in [key_path, node_path, state_path]:
+            private(path)
+        key, node, state = (read_json(path, 16384) for path in [key_path, node_path, state_path])
+        require(set(key) == {"address", "pub_key", "priv_key"} and set(node) == {"priv_key"}, "NATIVE_KEY_FIELDS")
+        for item, kind, length in [(key["pub_key"], "tendermint/PubKeyEd25519", 32),
+                                   (key["priv_key"], "tendermint/PrivKeyEd25519", 64),
+                                   (node["priv_key"], "tendermint/PrivKeyEd25519", 64)]:
+            require(set(item) == {"type", "value"} and item["type"] == kind and isinstance(item["value"], str), "NATIVE_KEY_ENCODING")
+            raw = base64.b64decode(item["value"], validate=True)
+            require(len(raw) == length and base64.b64encode(raw).decode() == item["value"], "NATIVE_KEY_ENCODING")
+        public = base64.b64decode(key["pub_key"]["value"], validate=True)
+        private_key = base64.b64decode(key["priv_key"]["value"], validate=True)
+        node_key = base64.b64decode(node["priv_key"]["value"], validate=True)
+        generated = read_json(self.path / "generated-public.json")
+        member = next((v for v in generated["validators"] if v["operator_id"] == operator["operator_id"]), None)
+        require(member is not None and public.hex() == member["comet_public_key_hex"]
+                and private_key[32:] == public and key["address"] == hashlib.sha256(public).digest()[:20].hex().upper()
+                and hashlib.sha256(node_key[32:]).digest()[:20].hex() == operator["engine_node_id"], "NATIVE_KEY_IDENTITY_MISMATCH")
+        # The private files are immutable manifest inputs; derived identity checks
+        # alone would not establish that the original seed was retained.
+        for path in [key_path, node_path]:
+            relative = str(path.relative_to(self.path))
+            require(self.manifest["immutable_files_sha256"].get(relative) == digest(path), "NATIVE_KEY_PIN_MISMATCH")
+        height, round_number, step = state.get("height"), state.get("round"), state.get("step")
+        require(isinstance(height, str) and height.isascii() and height.isdigit()
+                and (height == "0" or not height.startswith("0")) and int(height) <= 2**63 - 1
+                and type(round_number) is int and 0 <= round_number <= 2**31 - 1
+                and type(step) is int and 0 <= step <= 3, "NATIVE_LAST_SIGN_HRS")
+        if height == "0":
+            require(round_number == 0 and step == 0 and set(state) == {"height", "round", "step"}, "NATIVE_INITIAL_SIGN_STATE")
+        else:
+            require(step in [1, 2, 3] and set(state) == {"height", "round", "step", "signature", "signbytes"}, "NATIVE_SIGNED_STATE_FIELDS")
+            signature, signbytes = state["signature"], state["signbytes"]
+            require(isinstance(signature, str) and isinstance(signbytes, str) and 0 < len(signbytes) <= 8192
+                    and len(signbytes) % 2 == 0 and all(c in "0123456789ABCDEF" for c in signbytes), "NATIVE_SIGNED_STATE_ENCODING")
+            raw = base64.b64decode(signature, validate=True)
+            require(len(raw) == 64 and base64.b64encode(raw).decode() == signature, "NATIVE_SIGNED_STATE_ENCODING")
+        return {"height": int(height), "round": round_number, "step": step,
+                "state_sha256": digest(state_path), "key_sha256": digest(key_path),
+                "validation": "pinned key identity and strict native state structure; no independent signature check"}
+
+    def guard_path(self, operator: dict) -> Path:
+        return self.path / "native-signing-guards" / (operator["operator_id"] + ".json")
+
+    def save_native_guard(self, operator: dict, state: dict, engine_may_have_signed: bool, event: str) -> None:
+        atomic_json(self.guard_path(operator), {"schema": "cec-native-signing-guard-v0", "run_id": self.manifest["run_id"],
+                    "manifest_sha256": self.manifest_hash, "operator_id": operator["operator_id"], "state": state,
+                    "engine_may_have_signed": engine_may_have_signed, "event": event})
+
+    def native_preflight(self, operator: dict) -> dict:
+        require(self.manifest.get("native_signing_guard_version") == 1, "NATIVE_SIGNING_GUARD_REQUIRED")
+        state = self.native_state(operator)
+        private(self.guard_path(operator))
+        guard = read_json(self.guard_path(operator))
+        require(guard.get("schema") == "cec-native-signing-guard-v0" and guard["run_id"] == self.manifest["run_id"]
+                and guard["manifest_sha256"] == self.manifest_hash and guard["operator_id"] == operator["operator_id"]
+                and type(guard["engine_may_have_signed"]) is bool and guard["state"]["key_sha256"] == state["key_sha256"],
+                "NATIVE_SIGNING_GUARD_CONTEXT")
+        before, current = tuple(guard["state"][k] for k in ["height", "round", "step"]), tuple(state[k] for k in ["height", "round", "step"])
+        if guard["engine_may_have_signed"]:
+            require(current >= before and (current != before or state["state_sha256"] == guard["state"]["state_sha256"]),
+                    "NATIVE_SIGNING_STATE_REGRESSION")
+        else:
+            require(state["state_sha256"] == guard["state"]["state_sha256"], "NATIVE_STOPPED_STATE_CHANGED")
+        return state
+
+    def guard_stopped(self, record: dict) -> None:
+        """Record retained native history after an owned engine has stopped.
+
+        A scenario should stop its engine and node, call this method on the
+        engine record, then save_processes. This is not a partial-vote witness.
+        """
+        require(record["kind"] == "engine" and not self.check_process(record), "NATIVE_ENGINE_MUST_BE_STOPPED")
+        operator = next((n for n in self.manifest["validators"] if n["operator_id"] == record["operator"]), None)
+        require(operator is not None, "NATIVE_OPERATOR_MISMATCH")
+        state = self.native_preflight(operator)
+        self.save_native_guard(operator, state, False, "observed_stopped_state")
+        record["native_signing_state_after_stop"] = state
+
+    @contextlib.contextmanager
+    def lock(self, exclusive: bool = True):
+        with (self.path / "operation.lock").open("rb") as stream:
+            fcntl.flock(stream.fileno(), (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            yield
+
+    def processes(self) -> list[dict]:
+        value = read_json(self.path / "processes.json", 16 * 1024 * 1024)
+        require(value["run_id"] == self.manifest["run_id"] and value["manifest_sha256"] == self.manifest_hash,
+                "PROCESS_RECORD_IDENTITY_MISMATCH")
+        require(len(value["processes"]) <= 10_000, "PROCESS_HISTORY_LIMIT")
+        return value["processes"]
+
+    def save_processes(self, processes: list[dict]) -> None:
+        atomic_json(self.path / "processes.json", {"run_id": self.manifest["run_id"],
+                    "manifest_sha256": self.manifest_hash, "processes": processes})
+
+    def latest(self, processes: list[dict], operator: str, kind: str) -> dict | None:
+        return next((r for r in reversed(processes) if r["operator"] == operator and r["kind"] == kind), None)
+
+    def check_process(self, record: dict) -> bool:
+        if record.get("terminal"):
+            return False
+        if record["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip():
+            return False
+        proc = Path("/proc") / str(record["pid"])
+        try:
+            fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+            if fields[0] == "Z":
+                return False
+            require(fields[19] == record["start_ticks"], "RECORDED_PID_REUSED")
+            executable = (proc / "exe").resolve(strict=True)
+            require(str(executable) == record["executable"], "RECORDED_EXECUTABLE_CHANGED")
+            argv = (proc / "cmdline").read_bytes().split(b"\0")[:-1]
+            require(argv == [a.encode() for a in record["argv"]], "RECORDED_ARGUMENTS_CHANGED")
+            return True
+        except FileNotFoundError:
+            return False
+
+    def spawn(self, operator: dict, kind: str, processes: list[dict]) -> dict:
+        name = operator["operator_id"]
+        old = self.latest(processes, name, kind)
+        if old is not None and self.check_process(old):
+            return old
+        if old is not None:
+            old["terminal"] = "NOT_RUNNING_EXIT_UNOBSERVED"
+        executable = self.binary("node" if kind == "node" else "engine")
+        argv = [executable]
+        if kind == "node":
+            argv += ["--config", str(self.path / operator["node_config"])]
+        else:
+            argv += ["start", "--home", str(self.path / operator["engine_home"])]
+            native_state = self.native_preflight(operator)
+            self.save_native_guard(operator, native_state, True, "before_owned_engine_launch")
+        name_log = f"{name}-{kind}-{uuid.uuid4().hex}.log"
+        log_path = self.path / "logs" / name_log
+        environment = os.environ.copy()
+        budget = self.manifest["resources"]
+        environment.update(GOMAXPROCS=str(budget["engine_workers"]), RAYON_NUM_THREADS=str(budget["node_proof_threads"]))
+        with log_path.open("xb") as log:
+            process = subprocess.Popen(argv, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log,
+                                       stderr=subprocess.STDOUT, start_new_session=True, env=environment)
+        fields = Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()
+        record = {"operator": name, "kind": kind, "pid": process.pid, "start_ticks": fields[19],
+                  "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                  "executable": executable, "argv": argv, "log": "logs/" + name_log,
+                  "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "terminal": None}
+        if kind == "engine":
+            record["native_signing_state_before"] = native_state
+        processes.append(record)
+        self.save_processes(processes)
+        return record
+
+    def terminate(self, record: dict) -> None:
+        if not self.check_process(record):
+            record["terminal"] = record.get("terminal") or "NOT_RUNNING_EXIT_UNOBSERVED"
+            return
+        # pidfd protects the interval between identity verification and signal.
+        try:
+            descriptor = os.pidfd_open(record["pid"])
+        except ProcessLookupError:
+            record["terminal"] = "NOT_RUNNING_EXIT_UNOBSERVED"
+            return
+        try:
+            if not self.check_process(record):
+                record["terminal"] = "NOT_RUNNING_EXIT_UNOBSERVED"
+                return
+            signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+            deadline = time.monotonic() + 10
+            while self.check_process(record) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if self.check_process(record):
+                signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                record["termination_signal"] = "SIGKILL_AFTER_10_SECONDS"
+                deadline = time.monotonic() + 5
+                while self.check_process(record) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+            else:
+                record["termination_signal"] = "SIGTERM"
+            require(not self.check_process(record), "OWNED_PROCESS_DID_NOT_STOP")
+            record["terminal"] = "STOPPED_EXIT_UNOBSERVED"
+        finally:
+            os.close(descriptor)
+
+    def status(self) -> dict:
+        processes = self.processes()
+        nodes = []
+        for operator in self.manifest["validators"]:
+            name = operator["operator_id"]
+            active = {kind: (record is not None and self.check_process(record)) for kind in ["node", "engine"]
+                      for record in [self.latest(processes, name, kind)]}
+            value = {"operator_id": name, "processes": active, "health": None}
+            if all(active.values()):
+                try:
+                    health = request(operator["api_address"], {"operation": "get_health"}, timeout=2)
+                    require(health["config_hash_hex"] == self.manifest["config_hash_hex"]
+                            and health["profile_id_hex"] == self.manifest["profile_id_hex"], "API_CONTEXT_MISMATCH")
+                    value["health"] = health
+                except (OSError, ValueError, LabError) as error:
+                    value["health_error"] = type(error).__name__
+            nodes.append(value)
+        ready = all(n["health"] and n["health"].get("ready") and not n["health"].get("signing_halted")
+                    and n["health"].get("height", 0) >= 1 for n in nodes)
+        return {"schema": "cec-lab-status-v0", "run_id": self.manifest["run_id"],
+                "config_hash_hex": self.manifest["config_hash_hex"], "ready": ready, "nodes": nodes}
+
+    def start(self) -> dict:
+        with self.lock():
+            processes, created = self.processes(), []
+            initial_ids = {r["pid"] for r in processes if self.check_process(r)}
+            try:
+                for operator in self.manifest["validators"]:
+                    existing = self.latest(processes, operator["operator_id"], "engine")
+                    if existing is None or not self.check_process(existing):
+                        self.native_preflight(operator)
+                for operator in self.manifest["validators"]:
+                    record = self.spawn(operator, "node", processes)
+                    if record["pid"] not in initial_ids:
+                        created.append(record)
+                deadline = time.monotonic() + 75
+                pending = list(self.manifest["validators"])
+                while pending and time.monotonic() < deadline:
+                    for operator in pending[:]:
+                        record = self.latest(processes, operator["operator_id"], "node")
+                        require(record is not None and self.check_process(record), "NODE_STARTUP_FAILED")
+                        host, port = operator["abci_address"].rsplit(":", 1)
+                        try:
+                            with socket.create_connection((host, int(port)), timeout=0.2):
+                                pending.remove(operator)
+                        except OSError:
+                            pass
+                    time.sleep(0.1)
+                require(not pending, "ABCI_STARTUP_TIMEOUT")
+                for operator in self.manifest["validators"]:
+                    record = self.spawn(operator, "engine", processes)
+                    if record["pid"] not in initial_ids:
+                        created.append(record)
+                deadline = time.monotonic() + 120
+                while time.monotonic() < deadline:
+                    for record in created:
+                        require(self.check_process(record), "MANAGED_PROCESS_EXITED_DURING_START")
+                    status = self.status()
+                    if status["ready"]:
+                        atomic_json(self.path / "last-start.json", status)
+                        return status
+                    time.sleep(0.2)
+                raise LabError("NETWORK_READINESS_TIMEOUT")
+            except BaseException:
+                for record in sorted(created, key=lambda r: r["kind"] != "engine"):
+                    self.terminate(record)
+                self.save_processes(processes)
+                raise
+
+    def stop(self) -> dict:
+        with self.lock():
+            records = self.processes()
+            # Verify every live identity before sending the first signal.
+            for record in records:
+                self.check_process(record)
+            for record in sorted(records, key=lambda r: r["kind"] != "engine"):
+                self.terminate(record)
+                self.save_processes(records)
+            if self.manifest.get("native_signing_guard_version") == 1:
+                for operator in self.manifest["validators"]:
+                    record = self.latest(records, operator["operator_id"], "engine")
+                    if record is not None:
+                        self.guard_stopped(record)
+                    else:
+                        self.native_preflight(operator)
+                self.save_processes(records)
+            return {"status": "STOPPED", "run_id": self.manifest["run_id"],
+                    "process_records": len(records), "history_preserved": True}
+
+    def verify(self) -> dict:
+        with self.lock():
+            status = self.status()
+            require(status["ready"], "ALL_VALIDATORS_MUST_BE_READY")
+            height = min(node["health"]["height"] for node in status["nodes"])
+            require(1 <= height <= 4096, "FULL_HISTORY_HEIGHT_LIMIT")
+            name = "verify-" + time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:8]
+            evidence = self.path / "evidence" / name
+            new_directory(evidence)
+            summaries, commands = [], []
+            for operator in self.manifest["validators"]:
+                directory = evidence / operator["operator_id"]
+                new_directory(directory)
+                byte_count = 0
+                checkpoint = None
+                for current in range(1, height + 1):
+                    checkpoint = request(operator["api_address"], {"operation": "get_checkpoint", "height": current})
+                    require(checkpoint["height"] == current, "CHECKPOINT_SEQUENCE_MISMATCH")
+                    for field, filename, bound in [("block_json_b64", f"block-{current}.json", 16 * 1024 * 1024),
+                                                   ("commit_json_b64", f"commit-{current}.json", 4 * 1024 * 1024)]:
+                        text = checkpoint[field]
+                        require(isinstance(text, str) and len(text) <= 2 * bound, "CHECKPOINT_RESPONSE_LIMIT")
+                        data = base64.b64decode(text, validate=True)
+                        byte_count += len(data)
+                        require(len(data) <= bound and byte_count <= 256 * 1024 * 1024, "FULL_HISTORY_BYTE_LIMIT")
+                        write_new(directory / filename, data)
+                log = evidence / (operator["operator_id"] + "-observer.log")
+                commands.append(command([self.binary("generator"), "__replay", str(self.path), str(directory), str(height)], log, 300,
+                                        self.manifest["resources"]["proof_workers"]))
+                summary = json.loads(log.read_text(), object_pairs_hook=pairs)
+                require(checkpoint is not None and summary["height"] == height, "REPLAY_HEIGHT_MISMATCH")
+                for field in ["state_hash_hex", "root_hex", "tree_size"]:
+                    require(summary[field] == checkpoint["replay"][field], "SIGNED_REPLAY_AND_NODE_STATE_DISAGREE")
+                require(summary["native_tip_hex"] == checkpoint["replay"]["engine_block_hash_hex"], "NATIVE_BLOCK_ID_DISAGREES")
+                summaries.append(summary)
+            require(all(summary == summaries[0] for summary in summaries), "CROSS_NODE_REPLAY_DISAGREEMENT")
+            result = {"status": "PASS", "height": height, "validators": len(summaries),
+                      "verified": summaries[0], "commands": commands, "evidence": str(evidence.relative_to(self.path))}
+            write_new(evidence / "result.json", encoded(result))
+            atomic_json(self.path / "last-verify.json", result)
+            return result
+
+
+def initialize(args) -> dict:
+    source = Path(args.input).resolve(strict=True)
+    require(source.is_file() and source.stat().st_size <= 1024 * 1024, "LOCAL_PLAN_INPUT_LIMIT")
+    destination = Path(args.run_dir).absolute()
+    require(destination.resolve().is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if destination.exists():
+        private(destination, True)
+        require(not any(destination.iterdir()), "INIT_REQUIRES_NEW_OR_EMPTY_DIRECTORY")
+    else:
+        new_directory(destination)
+    run = destination.resolve(strict=True)
+    run_id = uuid.uuid4().hex
+    sentinel = {"schema": "cec-lab-run-v0", "run_id": run_id, "canonical_path": str(run),
+                "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    write_new(run / "RUN-SENTINEL.json", encoded(sentinel))
+    for directory in ["bin", "validators", "logs", "metrics", "evidence", "native-signing-guards"]:
+        new_directory(run / directory)
+    commands = []
+    try:
+        write_new(run / "input-plan.json", source.read_bytes())
+        sources = {"engine": (Path(args.engine), "cometbft"), "helper": (Path(args.helper), "cec-engine-observer"),
+                   "node": (Path(args.node), "cec-node"), "wallet": (Path(args.wallet), "cec-wallet"),
+                   "generator": (Path(args.generator), "cec-lab")}
+        engine_lock = read_json(ROOT / "artifacts/abci-engine-lock.json")
+        observer_lock = read_json(ROOT / "artifacts/abci-observer-lock.json")
+        require(digest(sources["engine"][0]) == engine_lock["engine"]["binary_sha256"], "ENGINE_PIN_MISMATCH")
+        require(digest(sources["helper"][0]) == observer_lock["binary_sha256"], "OBSERVER_PIN_MISMATCH")
+        binaries = {}
+        for name, (path, filename) in sources.items():
+            target = run / "bin" / filename
+            original = digest(path)
+            shutil.copyfile(path, target)
+            target.chmod(0o500)
+            require(digest(target) == original, "BINARY_CHANGED_DURING_COPY")
+            binaries[name] = {"file": "bin/" + filename, "sha256": original, "source": str(path.resolve())}
+        shutil.copyfile(Path(__file__), run / "bin/cec-lab-driver.py")
+        (run / "bin/cec-lab-driver.py").chmod(0o500)
+        binaries["driver"] = {"file": "bin/cec-lab-driver.py", "sha256": digest(run / "bin/cec-lab-driver.py"), "source": str(Path(__file__).resolve())}
+        scenario_source = ROOT / "scripts/cec-scenarios.py"
+        require(scenario_source.is_file(), "SCENARIO_DRIVER_MISSING")
+        shutil.copyfile(scenario_source, run / "bin/cec-scenarios.py")
+        (run / "bin/cec-scenarios.py").chmod(0o500)
+        binaries["scenario"] = {"file": "bin/cec-scenarios.py", "sha256": digest(run / "bin/cec-scenarios.py"), "source": str(scenario_source)}
+        generator, engine = str(run / binaries["generator"]["file"]), str(run / binaries["engine"]["file"])
+        commands.append(command([generator, "__plan", str(run / "input-plan.json"), str(run / "normalized-plan.json")],
+                                run / "logs/plan-validation.log", 30))
+        plan = read_json(run / "normalized-plan.json")
+        choices = choose_ports(plan["validator_count"] * 5)
+        validators, original_genesis, node_ids = [], [], []
+        for index in range(plan["validator_count"]):
+            name = f"v{index:03}"
+            directory = run / "validators" / name
+            new_directory(directory)
+            home = directory / "comet-home"
+            commands.append(command([engine, "init", "--home", str(home)], run / "logs" / (name + "-init.log"), 30, 1))
+            original = read_json(home / "config/genesis.json")
+            require(len(original["validators"]) == 1 and original["validators"][0]["power"] == "10", "NATIVE_GENESIS_TEMPLATE")
+            original_genesis.append(original)
+            commands.append(command([engine, "show-node-id", "--home", str(home)], run / "logs" / (name + "-native-id.log"), 30, 1))
+            node_id = (run / "logs" / (name + "-native-id.log")).read_text().strip()
+            node_ids.append(node_id)
+            abci, api, rpc, native, peer = choices[index * 5:index * 5 + 5]
+            validators.append({"operator_id": name,
+                "comet_public_key_hex": base64.b64decode(original["validators"][0]["pub_key"]["value"], validate=True).hex(),
+                "engine_node_id": node_id, "listen_multiaddress": f"/ip4/127.0.0.1/tcp/{peer}",
+                "abci_listen_address": f"127.0.0.1:{abci}", "api_listen_address": f"127.0.0.1:{api}"})
+        write_new(run / "generation-request.json", encoded({"schema": "cec-lab-generation-request-v0", "run_directory": str(run),
+                                                            "plan": plan, "validators": validators}))
+        commands.append(command([generator, "__generate", str(run / "generation-request.json")], run / "logs/generator.log", 900,
+                                plan["local"]["proof_workers"]))
+        generated = read_json(run / "generated-public.json")
+        # Execute the original copied JSON Schema with the already isolated P0
+        # schema environment. Semantic/native checks were done by the generator.
+        schema_copy = run / "network-input.schema.json"
+        shutil.copyfile(SCHEMA, schema_copy)
+        provenance = read_json(SCHEMA.parent / "provenance.json")
+        require(digest(schema_copy) == provenance["sha256"], "ORIGINAL_SCHEMA_HASH_MISMATCH")
+        validator_code = "\n".join([
+            "import json,sys",
+            "from jsonschema import Draft202012Validator",
+            "validator=Draft202012Validator(json.load(open(sys.argv[1])))",
+            "valid=validator.is_valid(json.load(open(sys.argv[2])))",
+            "print('ORIGINAL_SCHEMA_VALID' if valid else 'ORIGINAL_SCHEMA_INVALID')",
+            "sys.exit(0 if valid else 1)",
+        ])
+        commands.append(command([str(SCHEMA_PYTHON), "-c", validator_code, str(schema_copy), str(run / "resolved-network-input.json")],
+                                run / "logs/schema-validation.log", 30, 1))
+        genesis = original_genesis[0]
+        genesis.update(chain_id=generated["chain_id"], initial_height="1", app_state=read_json(run / "app-state.json", 64 * 1024 * 1024),
+                       validators=[original["validators"][0] for original in original_genesis])
+        consensus = genesis["consensus_params"]
+        checkpoint = plan["consensus_limits"]
+        max_bytes = max(262144, checkpoint["max_checkpoint_bytes"] + 6 * checkpoint["max_checkpoint_transactions"] + 131072 + 1024 * len(validators))
+        require(max_bytes <= 32 * 1024 * 1024, "NATIVE_BLOCK_LIMIT")
+        consensus["block"].update(max_bytes=str(max_bytes), max_gas="-1")
+        consensus["evidence"]["max_bytes"] = "8192"
+        consensus.setdefault("version", {})["app"] = "0"
+        consensus.setdefault("abci", {})["vote_extensions_enable_height"] = "0"
+        write_new(run / "engine-genesis.json", encoded(genesis))
+        genesis_hash = digest(run / "engine-genesis.json")
+        nodes = []
+        routes = [{"peer_id": v["libp2p_peer_id"], "address": v["listen_multiaddress"]} for v in generated["validators"]]
+        interval = plan["local"]["checkpoint_interval_ms"]
+        for index, validator in enumerate(validators):
+            name = validator["operator_id"]
+            directory = run / "validators" / name
+            home = directory / "comet-home"
+            (home / "config/genesis.json").write_bytes(encoded(genesis))
+            peers = ",".join(f"{node_ids[j]}@127.0.0.1:{choices[j * 5 + 3]}" for j in range(len(validators)) if j != index)
+            configuration = home / "config/config.toml"
+            configuration.write_text(configure(configuration.read_text(), {
+                ("", "proxy_app"): json.dumps("tcp://" + validator["abci_listen_address"]),
+                ("", "moniker"): json.dumps("cec-" + name), ("", "log_level"): '"info"',
+                ("", "priv_validator_laddr"): '""',
+                ("rpc", "laddr"): json.dumps(f"tcp://127.0.0.1:{choices[index * 5 + 2]}"),
+                ("rpc", "grpc_laddr"): '""', ("rpc", "pprof_laddr"): '""', ("rpc", "unsafe"): "false",
+                ("rpc", "cors_allowed_origins"): "[]",
+                ("p2p", "laddr"): json.dumps(f"tcp://127.0.0.1:{choices[index * 5 + 3]}"),
+                ("p2p", "external_address"): '""', ("p2p", "seeds"): '""',
+                ("p2p", "persistent_peers"): json.dumps(peers), ("p2p", "pex"): "false",
+                ("p2p", "addr_book_strict"): "false", ("p2p", "allow_duplicate_ip"): "true",
+                ("p2p", "max_num_inbound_peers"): str(max(0, len(validators) - 1)),
+                ("p2p", "max_num_outbound_peers"): str(max(0, len(validators) - 1)),
+                ("consensus", "create_empty_blocks"): "true",
+                ("consensus", "create_empty_blocks_interval"): json.dumps(f"{interval}ms"),
+                ("consensus", "timeout_commit"): json.dumps(f"{interval}ms"),
+                ("instrumentation", "prometheus"): "false",
+                ("instrumentation", "prometheus_listen_addr"): '"127.0.0.1:0"',
+            }))
+            config = {"schema": "cec-node-config-v0", "engine_genesis": str(run / "engine-genesis.json"),
+                "engine_genesis_sha256_hex": genesis_hash, "config_hash_hex": generated["config_hash_hex"],
+                "native_observer": str(run / "bin/cec-engine-observer"), "profile_dir": str(run / "profile"),
+                "database": str(directory / "cec-data"), "identity": str(directory / "identity"),
+                "transport_key": str(directory / "transport-key.bin"), "metrics_token": str(directory / "metrics-token"),
+                "abci_address": validator["abci_listen_address"], "api_address": validator["api_listen_address"],
+                "engine_rpc": f"127.0.0.1:{choices[index * 5 + 2]}", "engine_node_id": node_ids[index], "routes": routes,
+                "verification_workers": plan["local"]["verification_workers"], "proof_threads": plan["local"]["node_proof_threads"],
+                "minimum_free_disk_bytes": 1024 * 1024 * 1024,
+                **{key: plan["local"][key] for key in ["collector_workers", "max_pending", "max_per_peer", "request_timeout_ms"]}}
+            write_new(directory / "node.json", encoded(config))
+            nodes.append({"operator_id": name, "node_config": f"validators/{name}/node.json", "engine_home": f"validators/{name}/comet-home",
+                          "api_address": config["api_address"], "abci_address": config["abci_address"], "engine_rpc": config["engine_rpc"],
+                          "engine_node_id": node_ids[index]})
+        for name in generated["wallet_names"]:
+            config = {"schema": "cec-wallet-cli-v1", "wallet_dir": str(run / "wallets" / name), "keyring_dir": str(run / "keyrings" / name),
+                "api_address": nodes[0]["api_address"], "engine_genesis_file": str(run / "engine-genesis.json"),
+                "expected_engine_sha256": genesis_hash, "expected_config_hash": generated["config_hash_hex"],
+                "native_observer": str(run / "bin/cec-engine-observer"), "crypto_profile": str(run / "profile/crypto-profile.json"),
+                "crypto_lock": str(run / "profile/crypto-lock.json"), "verification_key": str(run / "profile/verification-key.bin"),
+                "cargo_lock": str(run / "profile/Cargo.lock"), "history_cache": str(run / "public-history" / name),
+                "proof_threads": plan["local"]["proof_workers"]}
+            write_new(run / "wallet-configs" / (name + ".json"), encoded(config))
+        public_files = ["RUN-SENTINEL.json", "network-descriptor.json", "genesis-public.json", "genesis-bundles.bin", "generated-public.json",
+                        "key-possession.json", "app-state.json", "engine-genesis.json", "network-input.schema.json"]
+        public_files += [str(p.relative_to(run)) for p in sorted((run / "profile").iterdir())]
+        public_files += [f"validators/{n['operator_id']}/comet-home/config/{name}" for n in nodes for name in ["genesis.json", "config.toml"]]
+        immutable = public_files + ["input-plan.json", "normalized-plan.json", "generation-request.json", "resolved-network-input.json"]
+        immutable += [n["node_config"] for n in nodes]
+        immutable += [f"validators/{n['operator_id']}/comet-home/config/{name}" for n in nodes
+                      for name in ["priv_validator_key.json", "node_key.json"]]
+        immutable += [str(p.relative_to(run)) for p in sorted((run / "wallet-configs").iterdir())]
+        git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, timeout=10, check=False)
+        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, timeout=10, check=False)
+        manifest = {"schema": "cec-lab-manifest-v0", "run_id": run_id, "canonical_path": str(run),
+            "sentinel_sha256": digest(run / "RUN-SENTINEL.json"), "engine_genesis_sha256": genesis_hash,
+            "config_hash_hex": generated["config_hash_hex"], "profile_id_hex": generated["profile_id_hex"], "mode": plan["mode"],
+            "binaries": binaries, "validators": nodes, "resources": plan["local"], "public_files": public_files,
+            "immutable_files_sha256": {name: digest(run / name) for name in immutable},
+            "code_commit": git.stdout.strip(), "dirty_tree": dirty.stdout.splitlines(), "commands": commands,
+            "wallet_protection": "age-encrypted seeds/journal; separate plaintext owner-only wrapping identities excluded from reports",
+            "schema_source_sha256": provenance["sha256"], "driver_sha256": digest(Path(__file__))}
+        manifest["native_signing_guard_version"] = 1
+        write_new(run / "manifest.json", encoded(manifest))
+        write_new(run / "manifest.sha256", (digest(run / "manifest.json") + "\n").encode())
+        write_new(run / "operation.lock", b"")
+        write_new(run / "processes.json", encoded({"run_id": run_id, "manifest_sha256": digest(run / "manifest.json"), "processes": []}))
+        verified_run = Run(run)
+        for operator in nodes:
+            verified_run.save_native_guard(operator, verified_run.native_state(operator), False, "fresh_native_identity")
+        command([generator, "__validate", str(run)], run / "logs/final-genesis-validation.log", 120, plan["local"]["proof_workers"])
+        for name in immutable + ["manifest.json", "manifest.sha256"]:
+            (run / name).chmod(0o400)
+        return {"status": "INITIALIZED", "run_directory": str(run), "run_id": run_id,
+                "config_hash_hex": generated["config_hash_hex"], "mode": plan["mode"], "validators": len(nodes),
+                "wallet_configs": [str(run / "wallet-configs" / (name + ".json")) for name in generated["wallet_names"]]}
+    except BaseException as error:
+        atomic_json(run / "INIT-FAILED.json", {"status": "FAIL", "error_type": type(error).__name__,
+                                              "history_retained": True, "never_reinitialize_this_run": True})
+        raise
+
+
+def doctor(run: Run | None, args) -> dict:
+    require(sys.version_info >= (3, 11) and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"), "LINUX_PYTHON_PREREQUISITE")
+    storage = os.statvfs(ROOT)
+    value = {"status": "PASS", "read_only": True, "python": platform.python_version(), "platform": platform.platform(),
+             "logical_cpus": os.cpu_count(), "free_bytes": storage.f_bavail * storage.f_frsize,
+             "original_schema_sha256": digest(SCHEMA), "schema_python_available": SCHEMA_PYTHON.is_file()}
+    require(value["schema_python_available"], "ISOLATED_SCHEMA_ENVIRONMENT_MISSING")
+    if run:
+        # stdout is public validation; no database or secret store is opened.
+        result = subprocess.run([run.binary("generator"), "__validate", str(run.path)], cwd=ROOT,
+                                capture_output=True, timeout=120, check=False,
+                                env={**os.environ, "RAYON_NUM_THREADS": "2", "GOMAXPROCS": "1"})
+        require(result.returncode == 0, "READ_ONLY_RUN_VALIDATION_FAILED")
+        value["run_validation"] = json.loads(result.stdout)
+    else:
+        require(digest(Path(args.engine)) == read_json(ROOT / "artifacts/abci-engine-lock.json")["engine"]["binary_sha256"], "ENGINE_PIN_MISMATCH")
+        require(digest(Path(args.helper)) == read_json(ROOT / "artifacts/abci-observer-lock.json")["binary_sha256"], "OBSERVER_PIN_MISMATCH")
+    return value
+
+
+def report(run: Run, output: Path | None) -> dict:
+    with run.lock(False):
+        if output is None:
+            output = ROOT.parent / "cec-support/evidence/lab" / run.manifest["run_id"] / (time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:8])
+        output = output.absolute()
+        require(output.resolve().is_relative_to((ROOT.parent / "cec-support").resolve()), "REPORT_OUTSIDE_SUPPORT_TREE")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        require(not output.exists(), "REPORT_OUTPUT_ALREADY_EXISTS")
+        destination = output
+        # A failed scan must retain private evidence under the private run, never
+        # leave an export containing a discovered secret in the support tree.
+        output = run.path / "evidence" / ("report-staging-" + uuid.uuid4().hex)
+        new_directory(output)
+        for relative in run.manifest["public_files"]:
+            target = output / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(immutable_file(run.path, relative), target)
+        # Explicit allowlist: private plans, resolved allocations, wallet/keyring
+        # contents, request/status files, DBs and identity guards never traverse.
+        public_manifest = {key: run.manifest[key] for key in ["schema", "run_id", "engine_genesis_sha256", "config_hash_hex",
+            "profile_id_hex", "mode", "binaries", "validators", "resources", "code_commit", "dirty_tree", "wallet_protection", "schema_source_sha256", "driver_sha256"]}
+        write_new(output / "manifest-public.json", encoded(public_manifest))
+        status = run.status()
+        write_new(output / "status.json", encoded(status))
+        write_new(output / "processes.json", encoded(run.processes()))
+        new_directory(output / "metrics")
+        for node in run.manifest["validators"]:
+            token_file = run.path / "validators" / node["operator_id"] / "metrics-token"
+            private(token_file)
+            token = token_file.read_text()
+            require(len(token) == 64 and all(c in "0123456789abcdef" for c in token), "METRICS_TOKEN_ENCODING")
+            observed = next(n for n in status["nodes"] if n["operator_id"] == node["operator_id"])
+            if all(observed["processes"].values()) and observed.get("health") and observed["health"].get("ready"):
+                try:
+                    metrics = {"status": "AVAILABLE", "metrics": request(node["api_address"], {"operation": "get_metrics"}, token=token, timeout=2)}
+                except (OSError, ValueError, LabError) as error:
+                    metrics = {"status": "UNAVAILABLE", "metrics": None, "reason": type(error).__name__}
+            else:
+                metrics = {"status": "UNAVAILABLE", "metrics": None, "reason": "OWNED_NODE_NOT_READY"}
+            write_new(output / "metrics" / (node["operator_id"] + ".json"), encoded(metrics))
+        new_directory(output / "logs")
+        for record in run.processes():
+            source = run.path / record["log"]
+            require(source.resolve().is_relative_to(run.path / "logs"), "LOG_PATH_ESCAPE")
+            if source.exists():
+                shutil.copyfile(source, output / "logs" / source.name)
+        if (run.path / "last-verify.json").exists():
+            result = read_json(run.path / "last-verify.json", 4 * 1024 * 1024)
+            source = run.path / result["evidence"]
+            require(source.resolve().is_relative_to(run.path / "evidence"), "EVIDENCE_PATH_ESCAPE")
+            shutil.copytree(source, output / "verified-history")
+        new_directory(output / "scenarios")
+        scenario_results = [path for name in ["vertical", "outage"]
+                            for path in (run.path / "evidence").glob(name + "-*/result.json")]
+        for result_file in sorted(scenario_results):
+            value = read_json(result_file, 4 * 1024 * 1024)
+            require(value.get("schema") == "cec-scenario-result-v0" and value.get("run_id") == run.manifest["run_id"], "SCENARIO_EVIDENCE_CONTEXT")
+            shutil.copyfile(result_file, output / "scenarios" / (result_file.parent.name + ".json"))
+        secrets = []
+        for node in run.manifest["validators"]:
+            directory = run.path / "validators" / node["operator_id"]
+            for name in ["priv_validator_key.json", "node_key.json"]:
+                key = read_json(directory / "comet-home/config" / name)
+                raw = base64.b64decode(key["priv_key"]["value"], validate=True)
+                secrets.extend([raw, raw[:32]])
+            for path in [directory / "identity/cec-signing-key.bin", directory / "metrics-token", directory / "transport-key.bin"]:
+                secrets.append(path.read_bytes())
+            transport = (directory / "transport-key.bin").read_bytes()
+            require(transport[:4] == b"\x08\x01\x12\x40" and len(transport) == 68, "TRANSPORT_KEY_ENCODING")
+            secrets.append(transport[4:36])
+        for path in (run.path / "keyrings").glob("*/identity.txt"):
+            secrets.append(path.read_bytes())
+        patterns = {item for secret in secrets for item in [secret, secret.hex().encode(), base64.b64encode(secret)] if len(item) >= 32}
+        files = {}
+        for path in sorted(output.rglob("*")):
+            if path.is_file():
+                data = path.read_bytes()
+                require(not any(needle in data for needle in patterns), "PRIVATE_EXPORT_SCAN_FAILED")
+                files[str(path.relative_to(output))] = digest(path)
+        summary = {"status": "PASS", "scope": "sanitized local run evidence; no scenario/benchmark acceptance claim",
+                   "run_id": run.manifest["run_id"], "files_sha256": files, "private_key_scan": "PASS", "output": str(destination)}
+        write_new(output / "report.json", encoded(summary))
+        # Reserve a new empty target owned by this invocation. A successful
+        # rename replaces only that reservation, with the scanned tree intact.
+        new_directory(destination)
+        os.rename(output, destination)
+        parent = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+        return {"status": "EXPORTED", "output": str(destination), "files": len(files), "private_key_scan": "PASS"}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["init", "start", "status", "stop", "verify", "doctor", "report", "scenario"])
+    parser.add_argument("--run-dir", "--run", dest="run_dir")
+    parser.add_argument("--name", "--case", dest="scenario_name")
+    parser.add_argument("--input")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--engine", default=str(ROOT / ".local/bin/cometbft-v0.38.26-cec-p0-deps"))
+    parser.add_argument("--helper", default=str(ROOT / ".local/bin/cec-engine-observer"))
+    parser.add_argument("--node", default=str(ROOT / "target/release/cec-node"))
+    parser.add_argument("--wallet", default=str(ROOT / "target/release/cec-wallet"))
+    parser.add_argument("--generator", default=os.environ.get("CEC_LAB_GENERATOR", str(ROOT / "target/release/cec-lab")))
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        if args.command == "init":
+            require(args.input is not None and args.run_dir is not None, "INIT_INPUT_AND_RUN_REQUIRED")
+            result = initialize(args)
+        else:
+            run = Run(Path(args.run_dir)) if args.run_dir else None
+            if args.command == "doctor":
+                result = doctor(run, args)
+            else:
+                require(run is not None, "RUN_DIRECTORY_REQUIRED")
+                if args.command == "start":
+                    result = run.start()
+                elif args.command == "stop":
+                    result = run.stop()
+                elif args.command == "verify":
+                    result = run.verify()
+                elif args.command == "status":
+                    with run.lock(False):
+                        result = run.status()
+                elif args.command == "scenario":
+                    require(args.scenario_name in ["vertical", "outage"] and "scenario" in run.manifest["binaries"], "FROZEN_SCENARIO_DRIVER_REQUIRED")
+                    # The scenario owns its exclusive run lock. The parent must
+                    # not hold it while waiting for this independently bounded job.
+                    completed = subprocess.run([sys.executable, run.binary("scenario"), "--run-dir", str(run.path),
+                        "--name", args.scenario_name], cwd=ROOT, capture_output=True, timeout=900, check=False,
+                        env={**os.environ, "CEC_LAB_REPOSITORY": str(ROOT), "RAYON_NUM_THREADS": "2", "GOMAXPROCS": "1"})
+                    require(len(completed.stdout) + len(completed.stderr) <= 65536, "SCENARIO_OUTPUT_LIMIT")
+                    result = json.loads(completed.stdout, object_pairs_hook=pairs)
+                    require(result.get("status") in ["PASS", "FAIL"], "SCENARIO_RESULT_FORMAT")
+                    print(json.dumps(result, sort_keys=True))
+                    return 0 if completed.returncode == 0 and result["status"] == "PASS" else 1
+                else:
+                    result = report(run, args.output)
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except (LabError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        # No argv payload, private source file, wallet balance or key is printed.
+        print(json.dumps({"status": "FAIL", "error": str(error) if isinstance(error, LabError) else type(error).__name__}), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

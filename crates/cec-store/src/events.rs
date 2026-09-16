@@ -1,0 +1,170 @@
+//! Exact typed journal events. They are private storage bytes, never signed
+//! transaction encoding. Native payments/certificates retain their exact bytes.
+use crate::{
+    StoreError,
+    codec::{self, MAX_RECORD_BYTES},
+};
+use cec_core::{Id, wire::Reader};
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Event {
+    Initialize(Vec<u8>),
+    Reserve(Vec<u8>),
+    Publish {
+        payment: Vec<u8>,
+        rc: Vec<u8>,
+    },
+    Receipt(Vec<u8>),
+    Signed(Vec<u8>),
+    Delivered(u64),
+    Stage {
+        height: u64,
+        input_hash: Id,
+        previous_hash: Id,
+        state_hash: Id,
+        root: Id,
+        history: Id,
+        tree_size: u64,
+        engine_block_hash: Id,
+        entries: Vec<Vec<u8>>,
+    },
+    Activate {
+        height: u64,
+        input_hash: Id,
+    },
+    Halt {
+        reason: u8,
+        evidence: Vec<u8>,
+    },
+}
+impl Event {
+    pub fn encode(&self) -> Result<Vec<u8>, StoreError> {
+        let mut b = vec![1];
+        match self {
+            Self::Initialize(v) => {
+                b.push(0);
+                codec::bytes(&mut b, v)?;
+            }
+            Self::Reserve(v) => {
+                b.push(1);
+                codec::bytes(&mut b, v)?;
+            }
+            Self::Publish { payment, rc } => {
+                b.push(2);
+                codec::bytes(&mut b, payment)?;
+                codec::bytes(&mut b, rc)?;
+            }
+            Self::Receipt(v) => {
+                b.push(3);
+                codec::bytes(&mut b, v)?;
+            }
+            Self::Signed(v) => {
+                b.push(4);
+                codec::bytes(&mut b, v)?;
+            }
+            Self::Delivered(id) => {
+                b.push(5);
+                b.extend(id.to_le_bytes());
+            }
+            Self::Stage {
+                height,
+                input_hash,
+                previous_hash,
+                state_hash,
+                root,
+                history,
+                tree_size,
+                engine_block_hash,
+                entries,
+            } => {
+                b.push(6);
+                b.extend(height.to_le_bytes());
+                b.extend(input_hash);
+                b.extend(previous_hash);
+                b.extend(state_hash);
+                b.extend(root);
+                b.extend(history);
+                b.extend(tree_size.to_le_bytes());
+                b.extend(engine_block_hash);
+                b.extend(
+                    u32::try_from(entries.len())
+                        .map_err(|_| StoreError::Limit)?
+                        .to_le_bytes(),
+                );
+                for entry in entries {
+                    codec::bytes(&mut b, entry)?;
+                }
+            }
+            Self::Activate { height, input_hash } => {
+                b.push(7);
+                b.extend(height.to_le_bytes());
+                b.extend(input_hash);
+            }
+            Self::Halt { reason, evidence } => {
+                b.push(8);
+                b.push(*reason);
+                codec::bytes(&mut b, evidence)?;
+            }
+        }
+        if b.len() > MAX_RECORD_BYTES {
+            return Err(StoreError::Limit);
+        }
+        Ok(b)
+    }
+    pub fn decode(raw: &[u8]) -> Result<Self, StoreError> {
+        let mut r = Reader::new(raw, MAX_RECORD_BYTES)?;
+        if r.u8()? != 1 {
+            return Err(StoreError::Integrity);
+        }
+        let e = match r.u8()? {
+            0 => Self::Initialize(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            1 => Self::Reserve(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            2 => Self::Publish {
+                payment: r.bytes(MAX_RECORD_BYTES)?.to_vec(),
+                rc: r.bytes(MAX_RECORD_BYTES)?.to_vec(),
+            },
+            3 => Self::Receipt(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            4 => Self::Signed(r.bytes(cec_core::certificate::Vote::SIZE)?.to_vec()),
+            5 => Self::Delivered(r.u64()?),
+            6 => {
+                let height = r.u64()?;
+                let input_hash = r.fixed()?;
+                let previous_hash = r.fixed()?;
+                let state_hash = r.fixed()?;
+                let root = r.fixed()?;
+                let history = r.fixed()?;
+                let tree_size = r.u64()?;
+                let engine_block_hash = r.fixed()?;
+                let count = r.u32()? as usize;
+                if count > crate::codec::MAX_BATCH_ITEMS || count > raw.len() / 4 {
+                    return Err(StoreError::Limit);
+                }
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    entries.push(r.bytes(MAX_RECORD_BYTES)?.to_vec());
+                }
+                Self::Stage {
+                    height,
+                    input_hash,
+                    previous_hash,
+                    state_hash,
+                    root,
+                    history,
+                    tree_size,
+                    engine_block_hash,
+                    entries,
+                }
+            }
+            7 => Self::Activate {
+                height: r.u64()?,
+                input_hash: r.fixed()?,
+            },
+            8 => Self::Halt {
+                reason: r.u8()?,
+                evidence: r.bytes(MAX_RECORD_BYTES)?.to_vec(),
+            },
+            _ => return Err(StoreError::Integrity),
+        };
+        r.finish()?;
+        Ok(e)
+    }
+}

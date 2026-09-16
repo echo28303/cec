@@ -1,0 +1,182 @@
+{
+  "type": "object",
+  "properties": {
+    "$comment": {
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "cec-network-input-v0"
+    },
+    "mode": {
+      "enum": [
+        "cec",
+        "bft-control"
+      ]
+    },
+    "network_nonce_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "crypto_lock_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "validators": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "operator_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+          },
+          "cec_public_key_hex": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "comet_public_key_hex": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "libp2p_peer_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "listen_multiaddress": {
+            "type": "string",
+            "minLength": 1
+          },
+          "abci_listen_address": {
+            "type": "string",
+            "minLength": 1
+          },
+          "api_listen_address": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "operator_id",
+          "cec_public_key_hex",
+          "comet_public_key_hex",
+          "libp2p_peer_id",
+          "listen_multiaddress",
+          "abci_listen_address",
+          "api_listen_address"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "genesis_allocations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "recipient_receiver_hex": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{2})+$"
+          },
+          "amount_atomic": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "recipient_receiver_hex",
+          "amount_atomic"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "fixed_fee_atomic": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)$"
+    },
+    "consensus_limits": {
+      "type": "object",
+      "properties": {
+        "max_transaction_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "max_frame_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "max_checkpoint_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "max_checkpoint_transactions": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "max_transaction_bytes",
+        "max_frame_bytes",
+        "max_checkpoint_bytes",
+        "max_checkpoint_transactions"
+      ],
+      "additionalProperties": false
+    },
+    "local": {
+      "type": "object",
+      "properties": {
+        "run_directory": {
+          "type": "string",
+          "minLength": 1
+        },
+        "checkpoint_interval_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "proof_workers": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "verification_workers": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "load_profile_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_directory",
+        "checkpoint_interval_ms",
+        "proof_workers",
+        "verification_workers",
+        "load_profile_path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "schema_version",
+    "mode",
+    "network_nonce_hex",
+    "crypto_lock_path",
+    "validators",
+    "genesis_allocations",
+    "fixed_fee_atomic",
+    "consensus_limits",
+    "local"
+  ],
+  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CEC-v0 network-generation input",
+  "description": "Structure only. Must also validate canonical ASCII, distinct identities/keys/addresses, native receiver/ranges, derived quorum, size relationships, genesis proofs and tree capacity. Local fields and comments are excluded from the frozen consensus descriptor."
+}

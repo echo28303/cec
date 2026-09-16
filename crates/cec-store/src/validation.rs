@@ -1,0 +1,134 @@
+//! Private immutable event-bound validation and bounded native worker admission.
+use crate::{StoreError, events::Event, writer::WriterResourceLimits};
+use cec_core::{
+    certificate::{Certificate, Receipt, VerifiedCertificate},
+    wire::{Context, Phase},
+};
+use cec_crypto::{NativeCrypto, VerifiedPayment};
+use cec_ledger::{Ledger, PreparedCheckpoint};
+use std::sync::{Condvar, Mutex};
+
+pub(crate) struct Validated {
+    pub event: Event,
+    pub context: Context,
+    pub payment: Option<VerifiedPayment>,
+    pub reserve: Option<VerifiedCertificate>,
+    pub prepared: Option<PreparedCheckpoint>,
+}
+impl Validated {
+    pub fn new(ledger: &Ledger, crypto: &NativeCrypto, event: &Event) -> Result<Self, StoreError> {
+        let mut v = Self {
+            event: event.clone(),
+            context: ledger.context(),
+            payment: None,
+            reserve: None,
+            prepared: None,
+        };
+        let native = |raw: &[u8]| {
+            if raw.len() > ledger.descriptor().limits().max_transaction_bytes {
+                return Err(StoreError::Limit);
+            }
+            Ok(crypto.verify_payment(raw, &ledger.payment_context(), ledger.accepted_roots())?)
+        };
+        match event {
+            Event::Reserve(raw) => v.payment = Some(native(raw)?),
+            Event::Publish { payment, rc } => {
+                let p = native(payment)?;
+                let rc = Certificate::decode(rc, ledger.descriptor().roster())?
+                    .verify(&ledger.context(), ledger.descriptor().roster())?;
+                if rc.phase() != Phase::Reserve || rc.tx_id() != *p.tx_id() {
+                    return Err(StoreError::Core(cec_core::Error::InvalidCertificate));
+                }
+                v.payment = Some(p);
+                v.reserve = Some(rc);
+            }
+            Event::Receipt(raw) => {
+                let receipt = Receipt::decode(
+                    raw,
+                    &ledger.context(),
+                    ledger.descriptor().roster(),
+                    ledger.descriptor().limits().max_transaction_bytes,
+                )?;
+                v.payment = Some(native(receipt.payment)?);
+                v.reserve = Some(receipt.reserve);
+            }
+            Event::Stage {
+                height, entries, ..
+            } => v.prepared = Some(ledger.prepare(crypto, *height, entries)?),
+            _ => return Err(StoreError::Integrity),
+        }
+        Ok(v)
+    }
+    pub fn checkpoint(event: Event, prepared: PreparedCheckpoint) -> Self {
+        Self {
+            event,
+            context: prepared.context(),
+            payment: None,
+            reserve: None,
+            prepared: Some(prepared),
+        }
+    }
+    pub fn check_current(&self, ledger: &Ledger, event: &Event) -> Result<(), StoreError> {
+        if self.context != ledger.context() || self.event != *event {
+            return Err(StoreError::Integrity);
+        }
+        if self
+            .payment
+            .as_ref()
+            .is_some_and(|p| !ledger.accepted_roots().contains(p.anchor()))
+        {
+            return Err(StoreError::Configuration);
+        }
+        if self.prepared.as_ref().is_some_and(|p| {
+            p.previous_hash() != ledger.state_hash()
+                || ledger.height().checked_add(1) != Some(p.height())
+        }) {
+            return Err(StoreError::ReplayMismatch);
+        }
+        Ok(())
+    }
+}
+/// Configured proof workers and bounded waiting requests per writer. This is
+/// local admission control, not a consensus or cryptographic parameter.
+pub(crate) struct VerificationGate {
+    counts: Mutex<(usize, usize)>,
+    ready: Condvar,
+    limits: WriterResourceLimits,
+}
+pub(crate) struct Permit<'a>(&'a VerificationGate);
+impl VerificationGate {
+    pub fn new(limits: WriterResourceLimits) -> Result<Self, StoreError> {
+        limits.check()?;
+        Ok(Self {
+            counts: Mutex::new((0, 0)),
+            ready: Condvar::new(),
+            limits,
+        })
+    }
+    pub fn stats(&self) -> Result<(usize, usize), StoreError> {
+        Ok(*self.counts.lock().map_err(|_| StoreError::SigningHalted)?)
+    }
+    pub fn acquire(&self) -> Result<Permit<'_>, StoreError> {
+        let mut c = self.counts.lock().map_err(|_| StoreError::SigningHalted)?;
+        if c.0 >= self.limits.proof_workers {
+            if c.1 >= self.limits.queued_verifications {
+                return Err(StoreError::Busy);
+            }
+            c.1 += 1;
+            while c.0 >= self.limits.proof_workers {
+                c = self.ready.wait(c).map_err(|_| StoreError::SigningHalted)?;
+            }
+            c.1 -= 1;
+        }
+        c.0 += 1;
+        Ok(Permit(self))
+    }
+}
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut c) = self.0.counts.lock() {
+            c.0 -= 1;
+            self.0.ready.notify_one();
+        }
+    }
+}

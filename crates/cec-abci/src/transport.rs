@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tendermint_abci::Application;
 use tendermint_proto::v0_38::abci::{Request, Response, request, response};
@@ -22,11 +22,30 @@ use tendermint_proto::v0_38::abci::{Request, Response, request, response};
 pub const MAX_ABCI_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_ABCI_CONNECTIONS: usize = 8;
 
+#[derive(Clone, Copy, Debug)]
+pub struct TransportLimits {
+    pub max_frame_bytes: usize,
+    pub max_connections: usize,
+    pub partial_frame_timeout: Duration,
+    pub write_timeout: Duration,
+}
+
+impl Default for TransportLimits {
+    fn default() -> Self {
+        Self {
+            max_frame_bytes: MAX_ABCI_FRAME_BYTES,
+            max_connections: MAX_ABCI_CONNECTIONS,
+            partial_frame_timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
-fn read_request(mut input: impl Read) -> io::Result<Option<Request>> {
+fn read_request(mut input: impl Read, maximum: usize) -> io::Result<Option<Request>> {
     let mut length = 0_u64;
     for index in 0..10 {
         let mut byte = [0_u8];
@@ -45,7 +64,7 @@ fn read_request(mut input: impl Read) -> io::Result<Option<Request>> {
                 return Err(invalid("nonminimal ABCI length"));
             }
             let length = usize::try_from(length).map_err(|_| invalid("oversized ABCI length"))?;
-            if length > MAX_ABCI_FRAME_BYTES {
+            if length > maximum {
                 return Err(invalid("ABCI frame exceeds limit"));
             }
             let mut body = vec![0_u8; length];
@@ -61,15 +80,54 @@ fn read_request(mut input: impl Read) -> io::Result<Option<Request>> {
     Err(invalid("unterminated ABCI length"))
 }
 
-fn handle_client<App: Application>(mut stream: TcpStream, app: App) -> io::Result<()> {
-    // This probe's work is tiny. The timeout bounds a local partial-frame sender;
-    // a real CEC application must choose its documented execution budget.
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    while let Some(request) = read_request(&mut stream)? {
+struct DeadlineReader<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, "ABCI partial-frame deadline")
+            })?;
+        self.stream.set_read_timeout(Some(remaining))?;
+        self.stream.read(buffer)
+    }
+}
+
+fn read_socket_request(
+    stream: &mut TcpStream,
+    limits: TransportLimits,
+) -> io::Result<Option<Request>> {
+    // A quiet native query/mempool connection is healthy. Start the absolute
+    // deadline only once a frame's first byte has actually arrived.
+    stream.set_read_timeout(None)?;
+    let mut first = [0_u8];
+    match stream.read_exact(&mut first) {
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        result => result?,
+    }
+    let deadline = Instant::now()
+        .checked_add(limits.partial_frame_timeout)
+        .ok_or_else(|| invalid("invalid ABCI partial-frame duration"))?;
+    let body = DeadlineReader { stream, deadline };
+    read_request(first.as_slice().chain(body), limits.max_frame_bytes)
+}
+
+fn handle_client<App: Application>(
+    mut stream: TcpStream,
+    app: App,
+    limits: TransportLimits,
+) -> io::Result<()> {
+    stream.set_write_timeout(Some(limits.write_timeout))?;
+    while let Some(request) = read_socket_request(&mut stream, limits)? {
         let response = dispatch(&app, request)?;
         let bytes = response.encode_length_delimited_to_vec();
-        if bytes.len() > MAX_ABCI_FRAME_BYTES {
+        if bytes.len() > limits.max_frame_bytes {
             return Err(invalid("ABCI response exceeds limit"));
         }
         stream.write_all(&bytes)?;
@@ -124,8 +182,23 @@ impl Drop for ConnectionGuard {
 }
 
 pub fn serve_loopback<App: Application>(address: SocketAddr, app: App) -> io::Result<()> {
+    serve_loopback_with_limits(address, app, TransportLimits::default())
+}
+
+pub fn serve_loopback_with_limits<App: Application>(
+    address: SocketAddr,
+    app: App,
+    limits: TransportLimits,
+) -> io::Result<()> {
     if !address.ip().is_loopback() {
         return Err(invalid("ABCI must bind loopback"));
+    }
+    if limits.max_frame_bytes == 0
+        || limits.max_connections == 0
+        || limits.partial_frame_timeout.is_zero()
+        || limits.write_timeout.is_zero()
+    {
+        return Err(invalid("ABCI limits must be positive"));
     }
     let listener = TcpListener::bind(address)?;
     let connections = Arc::new(AtomicUsize::new(0));
@@ -133,7 +206,7 @@ pub fn serve_loopback<App: Application>(address: SocketAddr, app: App) -> io::Re
         let stream = incoming?;
         if connections
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < MAX_ABCI_CONNECTIONS).then_some(count + 1)
+                (count < limits.max_connections).then_some(count + 1)
             })
             .is_err()
         {
@@ -142,12 +215,12 @@ pub fn serve_loopback<App: Application>(address: SocketAddr, app: App) -> io::Re
         let guard = ConnectionGuard(Arc::clone(&connections));
         let app = app.clone();
         thread::Builder::new()
-            .name("cec-abci-probe".to_owned())
+            .name("cec-abci".to_owned())
             .spawn(move || {
                 let _guard = guard;
                 // Hostile/closed connections receive no successful ABCI reply.
                 // Raw request bytes are never included in logs.
-                let _ = handle_client(stream, app);
+                let _ = handle_client(stream, app, limits);
             })?;
     }
     Ok(())
@@ -165,10 +238,17 @@ mod tests {
             value: Some(request::Value::Info(RequestInfo::default())),
         };
         assert_eq!(
-            read_request(Cursor::new(message.encode_length_delimited_to_vec())).unwrap(),
+            read_request(
+                Cursor::new(message.encode_length_delimited_to_vec()),
+                MAX_ABCI_FRAME_BYTES
+            )
+            .unwrap(),
             Some(message)
         );
-        assert_eq!(read_request(Cursor::new(Vec::<u8>::new())).unwrap(), None);
+        assert_eq!(
+            read_request(Cursor::new(Vec::<u8>::new()), MAX_ABCI_FRAME_BYTES).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -179,14 +259,58 @@ mod tests {
             vec![0x81],
             vec![0xff, 0xff, 0x7f],
         ] {
-            assert!(read_request(Cursor::new(bytes)).is_err());
+            assert!(read_request(Cursor::new(bytes), MAX_ABCI_FRAME_BYTES).is_err());
         }
     }
 
     #[test]
     fn rejects_empty_unknown_and_truncated_request() {
         for bytes in [vec![0], vec![2, 0xf8, 0x07], vec![10, 1]] {
-            assert!(read_request(Cursor::new(bytes)).is_err());
+            assert!(read_request(Cursor::new(bytes), MAX_ABCI_FRAME_BYTES).is_err());
         }
+    }
+
+    #[test]
+    fn healthy_idle_socket_does_not_consume_partial_frame_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = TransportLimits {
+            partial_frame_timeout: Duration::from_millis(100),
+            ..TransportLimits::default()
+        };
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_socket_request(&mut stream, limits)
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        thread::sleep(Duration::from_millis(250));
+        let request = Request {
+            value: Some(request::Value::Info(RequestInfo::default())),
+        };
+        client
+            .write_all(&request.encode_length_delimited_to_vec())
+            .unwrap();
+        assert_eq!(server.join().unwrap().unwrap(), Some(request));
+    }
+
+    #[test]
+    fn partial_socket_frame_deadline_expires_without_complete_payload() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = TransportLimits {
+            partial_frame_timeout: Duration::from_millis(100),
+            ..TransportLimits::default()
+        };
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_socket_request(&mut stream, limits)
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        client.write_all(&[0x80]).unwrap();
+        let error = server.join().unwrap().unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
     }
 }

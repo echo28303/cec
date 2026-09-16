@@ -1,0 +1,276 @@
+//! Reference node composition. The wallet retains all spending/viewing secrets.
+mod collector;
+pub mod engine;
+mod error;
+mod health;
+mod metrics;
+mod peer;
+pub mod runtime;
+
+use cec_api::{Code, Request, Response, Result};
+use cec_core::{Id, wire::Context};
+use cec_ledger::{Mode, NetworkDescriptor};
+use cec_store::{ArtifactKind, DurableWriter};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+use tokio::sync::{Semaphore, mpsc};
+
+pub struct Node {
+    pub writer: Arc<DurableWriter>,
+    pub genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+    pub descriptor: NetworkDescriptor,
+    pub context: Context,
+    pub own_peer: libp2p::PeerId,
+    pub network: cec_network::fixed::NetworkHandle,
+    pub engine: engine::Engine,
+    ready: AtomicBool,
+    workers: Arc<Semaphore>,
+    readers: Arc<Semaphore>,
+    queue: mpsc::Sender<Vec<u8>>,
+    collecting: Mutex<BTreeSet<Id>>,
+    failures: Mutex<BTreeMap<Id, Code>>,
+    metrics: metrics::Metrics,
+    metrics_authorization: String,
+    provenance: Value,
+    database: std::path::PathBuf,
+    minimum_free_disk_bytes: u64,
+}
+impl Node {
+    /// Called only on bounded blocking workers. This is an operational
+    /// admission threshold, never an input to checkpoint validity.
+    pub(crate) fn reservation_space(&self) -> Result<()> {
+        health::reservation_space(&self.database, self.minimum_free_disk_bytes)
+    }
+    pub fn require_ready(&self) -> Result<()> {
+        if !self.ready.load(Ordering::Acquire) {
+            return Err(Code::NotReady);
+        }
+        // The writer independently checks its durable halt state at every
+        // signing transition. This quick readiness check never blocks I/O.
+        Ok(())
+    }
+    pub(crate) async fn read<T, F>(self: &Arc<Self>, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Node) -> Result<T> + Send + 'static,
+    {
+        let node = self.clone();
+        runtime::storage_read(self.readers.clone(), move || f(&node)).await
+    }
+    pub async fn blocking<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T> + Send + 'static,
+    {
+        let permit = self
+            .workers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Code::Busy)?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f()
+        })
+        .await
+        .map_err(|_| Code::SafetyHalt)?
+    }
+    async fn validate(self: &Arc<Self>, payment: Vec<u8>) -> Result<Id> {
+        peer::cheap_payment(self, &payment)?;
+        let node = self.clone();
+        let started = Instant::now();
+        let result = self
+            .blocking(move || {
+                let ledger = node.writer.snapshot().map_err(error::store)?;
+                let verified = node
+                    .genesis
+                    .crypto()
+                    .verify_payment(&payment, &ledger.payment_context(), ledger.accepted_roots())
+                    .map_err(error::crypto)?;
+                if verified
+                    .nullifiers()
+                    .iter()
+                    .any(|nf| ledger.spends().contains_key(nf))
+                {
+                    return Err(Code::AlreadyCheckpointed);
+                }
+                Ok(*verified.tx_id())
+            })
+            .await;
+        self.metrics.verify(started.elapsed());
+        result
+    }
+    fn local_status(&self, tx: Id) -> Result<Value> {
+        let (status, receipt) = peer::status(self, tx)?;
+        let checkpoint = self
+            .writer
+            .artifact("checkpoint_tx", &tx)
+            .map_err(error::store)?
+            .map(|b| {
+                let mut r = cec_core::wire::Reader::new(&b, 12).map_err(error::core)?;
+                let h = r.u64().map_err(error::core)?;
+                r.u32().map_err(error::core)?;
+                r.finish().map_err(error::core)?;
+                Ok(h)
+            })
+            .transpose()?;
+        let queued = self
+            .collecting
+            .lock()
+            .map_err(|_| Code::SafetyHalt)?
+            .contains(&tx);
+        let name = match status {
+            peer::CHECKPOINTED => "CHECKPOINTED",
+            peer::FINAL => "FINAL_NOT_YET_SPENDABLE",
+            peer::PENDING => "PENDING_UNKNOWN",
+            _ if queued => "PENDING_UNKNOWN",
+            _ => "UNKNOWN",
+        };
+        let failure = self
+            .failures
+            .lock()
+            .map_err(|_| Code::SafetyHalt)?
+            .get(&tx)
+            .copied();
+        Ok(
+            json!({"tx_id_hex":hex::encode(tx),"status":name,"receipt_b64":if receipt.is_empty(){None}else{Some(cec_api::encode(&receipt))},"checkpoint_height":checkpoint,"last_error":failure}),
+        )
+    }
+    async fn checkpoint(self: &Arc<Self>, height: u64) -> Result<Value> {
+        let record = self
+            .read(move |node| {
+                let head = node.writer.committed_head().map_err(error::store)?;
+                if height == 0 || height > head.height {
+                    return Err(Code::NotFound);
+                }
+                let record = node
+                    .writer
+                    .checkpoint_record(height)
+                    .map_err(error::store)?
+                    .ok_or(Code::NotFound)?;
+                if !record.committed {
+                    return Err(Code::NotFound);
+                }
+                Ok(record)
+            })
+            .await?;
+        let mut value = self.engine.checkpoint(height).await?;
+        value["replay"] = json!({"state_hash_hex":hex::encode(record.state_hash),"root_hex":hex::encode(record.root),"tree_size":record.tree_size,"engine_block_hash_hex":hex::encode(record.engine_block_hash)});
+        Ok(value)
+    }
+    async fn operation(
+        self: &Arc<Self>,
+        request: Request,
+        authorization: Option<String>,
+    ) -> Result<Value> {
+        match request {
+            Request::GetNetwork => Ok(
+                json!({"network_descriptor_b64":cec_api::encode(self.descriptor.bytes()),"crypto_profile_b64":cec_api::encode(include_bytes!("../../../artifacts/crypto-profile.json")),"network_id_hex":hex::encode(self.context.network),"config_hash_hex":hex::encode(self.context.config),"profile_id_hex":hex::encode(self.context.profile),"genesis_hash_hex":hex::encode(self.genesis.ledger().genesis_hash()),"engine_genesis_sha256_hex":hex::encode(self.genesis.engine_sha256()),"mode":if self.descriptor.mode()==Mode::Cec{"cec"}else{"bft-control"}}),
+            ),
+            Request::DryRun { payment_b64 } => {
+                let payment =
+                    cec_api::decode(&payment_b64, self.descriptor.limits().max_transaction_bytes)?;
+                let tx = self.validate(payment).await?;
+                Ok(json!({"tx_id_hex":hex::encode(tx),"status":"VALID_NOT_RESERVED"}))
+            }
+            Request::SubmitPayment { payment_b64 } => {
+                self.require_ready()?;
+                let payment =
+                    cec_api::decode(&payment_b64, self.descriptor.limits().max_transaction_bytes)?;
+                let tx = cec_crypto::transaction_id(&payment);
+                if self.read(move |node| Ok(node.writer.artifact("checkpoint_tx", &tx).map_err(error::store)?.is_some())).await? {
+                    return self.read(move |node| node.local_status(tx)).await;
+                }
+                self.validate(payment.clone()).await?;
+                let mut pending = self.collecting.lock().map_err(|_| Code::SafetyHalt)?;
+                if pending.insert(tx) {
+                    if self.queue.try_send(payment).is_err() {
+                        pending.remove(&tx);
+                        return Err(Code::Busy);
+                    }
+                    self.metrics.submitted.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(json!({"tx_id_hex":hex::encode(tx),"status":"PENDING_UNKNOWN"}))
+            }
+            Request::GetPaymentStatus { tx_id_hex } => {
+                let tx = cec_api::id(&tx_id_hex)?;
+                self.read(move |node| node.local_status(tx)).await
+            },
+            Request::GetArtifact { tx_id_hex, kind } => {
+                let tx = cec_api::id(&tx_id_hex)?;
+                let selected = match kind {
+                    cec_api::ArtifactKind::Payment => ArtifactKind::Payment,
+                    cec_api::ArtifactKind::ReservationCertificate => {
+                        ArtifactKind::ReservationCertificate
+                    }
+                    cec_api::ArtifactKind::PublishVote => ArtifactKind::PublishVote,
+                    cec_api::ArtifactKind::Receipt => ArtifactKind::Receipt,
+                };
+                let artifact = self.read(move |node| node.writer.artifacts(selected, tx, 1).map_err(error::store)?.pop().ok_or(Code::NotFound)).await?;
+                Ok(
+                    json!({"tx_id_hex":tx_id_hex,"kind":kind,"artifact_b64":cec_api::encode(&artifact)}),
+                )
+            }
+            Request::GetCheckpoint { height } => self.checkpoint(height).await,
+            Request::StreamCheckpoints { from_height, limit } => {
+                if from_height == 0 || limit == 0 || limit > 16 {
+                    return Err(Code::Malformed);
+                }
+                let tip = self.read(|node| Ok(node.writer.committed_head().map_err(error::store)?.height)).await?;
+                let mut page = Vec::new();
+                let mut bytes = 0;
+                let mut next = from_height;
+                for _ in 0..limit {
+                    if next > tip {
+                        break;
+                    }
+                    let checkpoint = self.checkpoint(next).await?;
+                    let size = serde_json::to_vec(&checkpoint)
+                        .map_err(|_| Code::Malformed)?
+                        .len();
+                    if bytes + size > 16 * 1024 * 1024 {
+                        if page.is_empty() {
+                            return Err(Code::Busy);
+                        }
+                        break;
+                    }
+                    bytes += size;
+                    page.push(checkpoint);
+                    next = next.checked_add(1).ok_or(Code::Malformed)?;
+                }
+                Ok(json!({"checkpoints":page,"next_height":next,"tip_height":tip}))
+            }
+            Request::GetHealth => self.read(|node| {
+                let head = node.writer.committed_head().map_err(error::store)?;
+                let writer = node.writer.status().map_err(error::store)?;
+                Ok(
+                    json!({"ready":node.ready.load(Ordering::Acquire),"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.collecting.lock().map_err(|_|Code::SafetyHalt)?.len(),"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
+                )
+            }).await,
+            Request::GetMetrics => {
+                if authorization.as_deref() != Some(self.metrics_authorization.as_str()) {
+                    return Err(Code::LocalAuthRequired);
+                }
+                let mut value = self.metrics.snapshot();
+                let network = self.network.counters();
+                value["transport"] = json!({"logical_frame_bytes_sent":network.bytes_sent,"logical_frame_bytes_received":network.bytes_received,"rejected":network.rejected,"scope":"CEC frame attempts; excludes native engine,TCP,Noise,Yamux"});
+                Ok(value)
+            }
+        }
+    }
+    pub async fn api(self: Arc<Self>, request: Request, authorization: Option<String>) -> Response {
+        match self.operation(request, authorization).await {
+            Ok(v) => Response::success(v),
+            Err(code) => {
+                self.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+                Response::error(code)
+            }
+        }
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "cec-lab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cec-core = { path = "../cec-core", version = "=0.1.0" }
+cec-crypto = { path = "../cec-crypto", version = "=0.1.0" }
+cec-ledger = { path = "../cec-ledger", version = "=0.1.0" }
+cec-store = { path = "../cec-store", version = "=0.1.0" }
+cec-abci = { path = "../cec-abci", version = "=0.1.0" }
+cec-wallet = { path = "../cec-wallet", version = "=0.1.0" }
+cec-node = { path = "../cec-node", version = "=0.1.0" }
+libp2p-identity = { version = "=0.3.0", default-features = false, features = ["ed25519", "peerid", "rand"] }
+rand_core = { version = "=0.6.4", features = ["getrandom"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true

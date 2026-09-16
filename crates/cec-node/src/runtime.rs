@@ -1,0 +1,518 @@
+//! Local process assembly. All signing remains unavailable until the native
+//! engine is synchronized with this writer's committed state.
+use crate::{Node, collector, engine::Engine, error, metrics::Metrics, peer};
+use cec_abci::{
+    application::CecApplication,
+    cli::ProfileFiles,
+    genesis::ApplicationGenesis,
+    transport::{TransportLimits, serve_loopback_with_limits},
+};
+use cec_api::{Code, Result};
+use cec_ledger::Mode;
+use cec_network::fixed::{self, NetworkConfig};
+use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig, WriterResourceLimits};
+use libp2p::{Multiaddr, PeerId, identity};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    net::SocketAddr,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{Semaphore, mpsc};
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub peer_id: String,
+    pub address: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub schema: String,
+    pub engine_genesis: PathBuf,
+    pub engine_genesis_sha256_hex: String,
+    pub config_hash_hex: String,
+    pub native_observer: PathBuf,
+    pub profile_dir: PathBuf,
+    pub database: PathBuf,
+    pub identity: PathBuf,
+    pub transport_key: PathBuf,
+    pub metrics_token: PathBuf,
+    pub abci_address: SocketAddr,
+    pub api_address: SocketAddr,
+    pub engine_rpc: SocketAddr,
+    pub engine_node_id: String,
+    pub routes: Vec<Route>,
+    pub verification_workers: usize,
+    pub proof_threads: usize,
+    pub collector_workers: usize,
+    pub max_pending: usize,
+    pub max_per_peer: usize,
+    pub request_timeout_ms: u64,
+    #[serde(default = "default_free_disk")]
+    pub minimum_free_disk_bytes: u64,
+}
+fn default_free_disk() -> u64 {
+    1024 * 1024 * 1024
+}
+pub fn read_config(path: &Path) -> Result<Config> {
+    if fs::metadata(path).map_err(|_| Code::Malformed)?.len() > 1024 * 1024 {
+        return Err(Code::Malformed);
+    }
+    let raw = fs::read(path).map_err(|_| Code::Malformed)?;
+    let config: Config = serde_json::from_slice(&raw).map_err(|_| Code::Malformed)?;
+    if config.engine_node_id.len() != 40
+        || !config
+            .engine_node_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || config.schema != "cec-node-config-v0"
+        || !(1..=4).contains(&config.proof_threads)
+        || !(1..=4).contains(&config.verification_workers)
+        || !(1..=4).contains(&config.collector_workers)
+        || config.max_pending == 0
+        || config.max_pending > 128
+        || config.max_per_peer == 0
+        || config.max_per_peer > config.max_pending
+        || !(100..=120_000).contains(&config.request_timeout_ms)
+        || config.minimum_free_disk_bytes == 0
+        || [
+            &config.abci_address,
+            &config.api_address,
+            &config.engine_rpc,
+        ]
+        .iter()
+        .any(|a| !a.ip().is_loopback() || a.port() == 0)
+    {
+        return Err(Code::Malformed);
+    }
+    let distinct = BTreeSet::from([config.abci_address, config.api_address, config.engine_rpc]);
+    if distinct.len() != 3 {
+        return Err(Code::Malformed);
+    }
+    Ok(config)
+}
+fn private(path: &Path, max: u64) -> Result<Vec<u8>> {
+    let m = fs::symlink_metadata(path).map_err(|_| Code::StorageFailure)?;
+    let status = fs::read_to_string("/proc/self/status").map_err(|_| Code::StorageFailure)?;
+    let uid = status
+        .lines()
+        .find(|s| s.starts_with("Uid:"))
+        .and_then(|s| s.split_whitespace().nth(2))
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or(Code::StorageFailure)?;
+    if !m.is_file()
+        || m.file_type().is_symlink()
+        || m.permissions().mode() & 0o077 != 0
+        || m.uid() != uid
+        || m.len() > max
+    {
+        return Err(Code::StorageFailure);
+    }
+    fs::read(path).map_err(|_| Code::StorageFailure)
+}
+async fn synchronized(
+    engine: &Engine,
+    writer: &Arc<DurableWriter>,
+    application: &CecApplication,
+    readers: Arc<Semaphore>,
+) -> bool {
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        synchronized_inner(engine, writer, application, readers),
+    )
+    .await
+    .unwrap_or(false)
+}
+async fn synchronized_inner(
+    engine: &Engine,
+    writer: &Arc<DurableWriter>,
+    application: &CecApplication,
+    readers: Arc<Semaphore>,
+) -> bool {
+    if !application.handshake_observed() {
+        return false;
+    }
+    let first = writer.clone();
+    let Ok(head) = storage_read(readers.clone(), move || {
+        first.committed_head().map_err(error::store)
+    })
+    .await
+    else {
+        return false;
+    };
+    if engine.synchronized(&head).await != Ok(true) {
+        return false;
+    }
+    let last = writer.clone();
+    storage_read(readers, move || {
+        Ok(last.committed_head().map_err(error::store)? == head
+            && !last.status().map_err(error::store)?.signing_halted)
+    })
+    .await
+        == Ok(true)
+}
+
+/// Bounded disk reads stay off the I/O executor. Ownership of the permit moves
+/// into the blocking closure so cancelling its caller never lifts the bound.
+pub(crate) async fn storage_read<T, F>(readers: Arc<Semaphore>, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    let permit = readers.try_acquire_owned().map_err(|_| Code::Busy)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|_| Code::StorageFailure)?
+}
+fn outbox_id(node: &Node, kind: u8, body: &[u8]) -> Option<u64> {
+    if !matches!(kind, 2 | 4) {
+        return None;
+    }
+    let vote = cec_core::certificate::Vote::decode(body).ok()?;
+    node.writer
+        .pending_votes()
+        .ok()?
+        .into_iter()
+        .find(|p| p.vote == vote)
+        .map(|p| p.id)
+}
+pub async fn run(config: Config, create: bool) -> Result<()> {
+    let profile = ProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
+    let genesis = Arc::new(
+        ApplicationGenesis::load(
+            &config.native_observer,
+            &config.engine_genesis,
+            cec_api::id(&config.engine_genesis_sha256_hex)?,
+            cec_api::id(&config.config_hash_hex)?,
+            profile.artifacts(),
+        )
+        .map_err(|_| Code::SafetyHalt)?,
+    );
+    let resources = WriterResourceLimits {
+        proof_workers: config.verification_workers,
+        queued_verifications: config.max_pending,
+        ..Default::default()
+    };
+    let readers = Arc::new(Semaphore::new(2));
+    let writer_config = WriterConfig {
+        database: config.database.clone(),
+        identity: config.identity.clone(),
+    };
+    let writer = Arc::new(
+        if create {
+            let identity =
+                ProvisionedIdentity::open_unbound(&config.identity).map_err(error::store)?;
+            DurableWriter::create_with_limits(
+                writer_config,
+                identity,
+                genesis.ledger().clone(),
+                profile.artifacts(),
+                resources,
+            )
+        } else {
+            DurableWriter::open_with_limits(
+                writer_config,
+                genesis.ledger().clone(),
+                profile.artifacts(),
+                resources,
+            )
+        }
+        .map_err(error::store)?,
+    );
+    let key = identity::Keypair::from_protobuf_encoding(&private(&config.transport_key, 4096)?)
+        .map_err(|_| Code::Malformed)?;
+    let own_peer = key.public().to_peer_id();
+    let token =
+        String::from_utf8(private(&config.metrics_token, 64)?).map_err(|_| Code::Malformed)?;
+    cec_api::id(&token)?;
+    let descriptor = genesis.ledger().descriptor().clone();
+    let context = genesis.ledger().context();
+    let peers = config
+        .routes
+        .iter()
+        .map(|r| {
+            Ok((
+                r.peer_id.parse::<PeerId>().map_err(|_| Code::Malformed)?,
+                r.address
+                    .parse::<Multiaddr>()
+                    .map_err(|_| Code::Malformed)?,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    if peers.len() != config.routes.len()
+        || peers.keys().copied().collect::<BTreeSet<_>>()
+            != descriptor
+                .members()
+                .iter()
+                .map(|r| r.transport_peer_id)
+                .collect()
+        || !peers.contains_key(&own_peer)
+    {
+        return Err(Code::WrongNetwork);
+    }
+    let signer = writer.signer_index().map_err(error::store)? as usize;
+    if descriptor
+        .members()
+        .get(signer)
+        .is_none_or(|member| member.transport_peer_id != own_peer)
+    {
+        return Err(Code::WrongNetwork);
+    }
+    let application = CecApplication::new(writer.clone(), genesis.clone()).map_err(error::store)?;
+    let limits = TransportLimits {
+        max_frame_bytes: genesis.transport_frame_bytes(),
+        ..Default::default()
+    };
+    let abci = config.abci_address;
+    let observed_application = application.clone();
+    std::thread::Builder::new()
+        .name("cec-abci".into())
+        .spawn(move || {
+            if serve_loopback_with_limits(abci, application, limits).is_err() {
+                eprintln!("ABCI_TRANSPORT_FAILURE");
+                std::process::exit(78);
+            }
+        })
+        .map_err(|_| Code::Unavailable)?;
+    let engine = Engine {
+        address: config.engine_rpc,
+        max_response: 8 * 1024 * 1024,
+        expected_chain_id: genesis.ledger().chain_id(),
+        expected_node_id: config.engine_node_id.clone(),
+    };
+    tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            if synchronized(&engine, &writer, &observed_application, readers.clone()).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| Code::NotReady)?;
+    let mut network = fixed::start(
+        key,
+        NetworkConfig {
+            context,
+            peers,
+            max_frame: descriptor.limits().max_frame_bytes,
+            max_inflight: config.max_pending,
+            max_per_peer: config.max_per_peer,
+            request_timeout: Duration::from_millis(config.request_timeout_ms),
+        },
+    )
+    .await
+    .map_err(error::network)?;
+    let (queue, mut submitted) = mpsc::channel(config.max_pending);
+    let node = Arc::new(Node {
+        writer,
+        genesis,
+        descriptor,
+        context,
+        own_peer,
+        network: network.handle.clone(),
+        engine,
+        ready: AtomicBool::new(true),
+        workers: Arc::new(Semaphore::new(config.verification_workers)),
+        readers,
+        queue,
+        collecting: Mutex::new(BTreeSet::new()),
+        failures: Mutex::new(BTreeMap::new()),
+        metrics: Metrics::default(),
+        metrics_authorization: format!("Bearer {token}"),
+        provenance: crate::health::provenance()?,
+        database: config.database.clone(),
+        minimum_free_disk_bytes: config.minimum_free_disk_bytes,
+    });
+    let api_node = node.clone();
+    let max_request = node
+        .descriptor
+        .limits()
+        .max_frame_bytes
+        .checked_mul(2)
+        .and_then(|x| x.checked_add(1024))
+        .ok_or(Code::Malformed)?;
+    let api = cec_api::http::serve(
+        config.api_address,
+        max_request,
+        config.max_pending.min(32),
+        move |request, authorization| api_node.clone().api(request, authorization),
+    )
+    .await?;
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut collectors = tokio::task::JoinSet::new();
+    let monitor_node = node.clone();
+    let monitor = tokio::spawn(async move {
+        loop {
+            let ready = synchronized(
+                &monitor_node.engine,
+                &monitor_node.writer,
+                &observed_application,
+                monitor_node.readers.clone(),
+            )
+            .await;
+            monitor_node.ready.store(ready, Ordering::Release);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+    let relay_node = node.clone();
+    let relay = tokio::spawn(async move {
+        let mut after = None;
+        // Doc06 availability relay continues until inclusion. Memory, each
+        // page, request deadline and backoff are bounded; no input is unlocked.
+        // Only independently committed IDs leave this retry cache.
+        let mut attempts = BTreeMap::<cec_core::Id, (u8, Instant)>::new();
+        loop {
+            if relay_node.ready.load(Ordering::Acquire) && relay_node.descriptor.mode() == Mode::Cec
+            {
+                let ids = attempts.keys().copied().collect::<Vec<_>>();
+                let writer = relay_node.writer.clone();
+                if let Ok(committed) = relay_node
+                    .read(move |_| {
+                        ids.into_iter()
+                            .filter_map(|id| match writer.artifact("checkpoint_tx", &id) {
+                                Ok(Some(_)) => Some(Ok(id)),
+                                Ok(None) => None,
+                                Err(e) => Some(Err(error::store(e))),
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .await
+                {
+                    for id in committed {
+                        attempts.remove(&id);
+                    }
+                }
+                if let Ok(page) = relay_node
+                    .read(move |node| {
+                        node.writer
+                            .pending_checkpoint_entries(after, 8)
+                            .map_err(error::store)
+                    })
+                    .await
+                {
+                    after = page.next;
+                    for (tx, entry) in page.entries {
+                        if !attempts.contains_key(&tx) && attempts.len() >= config.max_pending {
+                            continue;
+                        }
+                        let state = attempts.entry(tx).or_insert((0, Instant::now()));
+                        if Instant::now() < state.1 {
+                            continue;
+                        }
+                        state.0 = state.0.saturating_add(1).min(5);
+                        let mut jitter = [0];
+                        let _ = getrandom::fill(&mut jitter);
+                        state.1 = Instant::now()
+                            + Duration::from_millis(
+                                (500_u64 << state.0.min(5)) + u64::from(jitter[0]),
+                            );
+                        let _ = relay_node.engine.submit(&entry).await;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+    println!(
+        "{}",
+        serde_json::json!({"status":"READY","api_address":api.address,"config_hash_hex":hex::encode(node.context.config),"mode":if node.descriptor.mode()==Mode::Cec{"cec"}else{"bft-control"}})
+    );
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|_| Code::Unavailable)?;
+    loop {
+        tokio::select! {
+            _=tokio::signal::ctrl_c()=>break,
+            _=terminate.recv()=>break,
+            _=tasks.join_next(),if !tasks.is_empty()=>{},
+            _=collectors.join_next(),if !collectors.is_empty()=>{},
+            Some(payment)=submitted.recv(),if collectors.len()<config.collector_workers=>{
+                let node=node.clone();collectors.spawn(async move {
+                    let tx=cec_crypto::transaction_id(&payment);let result=collector::collect(node.clone(),payment).await;
+                    if let Ok(mut pending)=node.collecting.lock(){pending.remove(&tx);}
+                    if let Ok(mut failed)=node.failures.lock(){if let Err(code)=result{if failed.len()>=128{failed.pop_first();}failed.insert(tx,code);}else{failed.remove(&tx);}}
+                });
+            },
+            Some(incoming)=network.incoming.recv()=>{
+                if tasks.len()>=config.max_pending {let _=incoming.respond(10,&(Code::Busy as u16).to_le_bytes());continue;}
+                let node=node.clone();tasks.spawn(async move {
+                    let bytes=incoming.bytes.clone();let worker=node.clone();
+                    let result=node.blocking(move||{
+                        let (kind,body)=peer::handle(worker.clone(),&bytes)?;
+                        let pending=outbox_id(&worker,kind,&body);
+                        Ok((kind,body,pending))
+                    }).await;
+                    let (kind,body,pending)=match result {Ok(response)=>response,Err(code)=>(10,(code as u16).to_le_bytes().to_vec(),None)};
+                    if incoming.respond_confirmed(kind,&body).await.is_ok()&& let Some(id)=pending{let writer=node.writer.clone();let _=node.blocking(move||writer.mark_delivered(id).map_err(error::store)).await;}
+                });
+            }
+        }
+    }
+    node.ready.store(false, Ordering::Release);
+    relay.abort();
+    let _ = relay.await;
+    monitor.abort();
+    let _ = monitor.await;
+    api.shutdown().await;
+    collectors.abort_all();
+    tasks.abort_all();
+    while collectors.join_next().await.is_some() {}
+    while tasks.join_next().await.is_some() {}
+    network.shutdown().await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stalled_disk_read_keeps_io_live_and_cancellation_does_not_release_capacity() {
+        let readers = Arc::new(Semaphore::new(1));
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::sync_channel(1);
+        let limits = readers.clone();
+        let job = tokio::spawn(async move {
+            storage_read(limits, move || {
+                let _ = entered.send(());
+                blocked
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| Code::StorageFailure)?;
+                Ok(())
+            })
+            .await
+        });
+        observed.await.unwrap();
+        assert_eq!(
+            storage_read(readers.clone(), || Ok(())).await,
+            Err(Code::Busy)
+        );
+        job.abort();
+        assert!(job.await.unwrap_err().is_cancelled());
+        assert_eq!(readers.available_permits(), 0);
+        // This test uses one I/O worker. A blocking DB read on that worker
+        // would prevent this independent timer from completing promptly.
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        release.send(()).unwrap();
+        let permit = tokio::time::timeout(Duration::from_secs(1), readers.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(permit);
+        assert_eq!(readers.available_permits(), 1);
+    }
+}

@@ -1,0 +1,952 @@
+//! Local-only native CEC wallet. Finality and eligible witnesses originate in
+//! the independently verified full checkpoint history, never a server status.
+pub mod address;
+pub mod cli;
+mod secret_store;
+
+use cec_abci::observer::VerifiedReplay;
+use cec_core::{Id, certificate::Receipt};
+use cec_crypto::{
+    HEADER_BYTES, NativeCrypto, PAYMENT_BYTES, PaymentOutput, ReceivedNote, SpendInput,
+    VerifiedPayment,
+};
+use cec_ledger::{Ledger, Mode};
+use orchard::{
+    Address, Note,
+    keys::{FullViewingKey, Scope, SpendingKey},
+    note::ExtractedNoteCommitment,
+};
+use rand_core::{OsRng, RngCore};
+use secret_store::EncryptedStore;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+use zeroize::{Zeroize, Zeroizing};
+
+const MAX_OPERATIONS: usize = 2048;
+const VERSION: &str = "cec-private-wallet-v1";
+
+#[derive(Debug, thiserror::Error)]
+pub enum WalletError {
+    #[error("INVALID_CEC_ADDRESS")]
+    Address,
+    #[error("WRONG_NETWORK_OR_PROFILE")]
+    Network,
+    #[error("INVALID_WALLET_ARTIFACT")]
+    Artifact,
+    #[error("WALLET_NOT_SYNCHRONIZED")]
+    NotSynchronized,
+    #[error("UNVERIFIED_OR_REWOUND_HISTORY")]
+    History,
+    #[error("INVALID_RECEIPT")]
+    Receipt,
+    #[error("RECIPIENT_OR_AMOUNT_MISMATCH")]
+    Request,
+    #[error("NATIVE_CRYPTOGRAPHY_FAILED")]
+    Crypto,
+    #[error("INVALID_NOTE_COMMITMENT_OR_OWNERSHIP")]
+    Note,
+    #[error("INSUFFICIENT_SPENDABLE_NOTES")]
+    Insufficient,
+    #[error("CHECKPOINTED_CONSOLIDATION_REQUIRED")]
+    Consolidation,
+    #[error("ARITHMETIC_OVERFLOW")]
+    Arithmetic,
+    #[error("LOCAL_WALLET_RESOURCE_LIMIT")]
+    Limit,
+    #[error("WALLET_IO_ERROR")]
+    Io,
+    #[error("PRIVATE_FILE_PERMISSIONS_REQUIRED")]
+    Permissions,
+    #[error("WALLET_ALREADY_OPEN")]
+    Busy,
+    #[error("AGE_ENCRYPTION_ERROR")]
+    Encryption,
+    #[error("MISSING_OR_STALE_OPERATION_JOURNAL")]
+    JournalRollback,
+    #[error("PERSISTENCE_UNCERTAIN_REOPEN_REQUIRED")]
+    PersistenceUncertain,
+    #[error("OS_ENTROPY_UNAVAILABLE")]
+    Entropy,
+    #[error("UNKNOWN_OUTGOING_OPERATION")]
+    UnknownOperation,
+}
+pub type Result<T> = std::result::Result<T, WalletError>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteState {
+    FinalNotYetSpendable,
+    Spendable,
+    Pending,
+    GuardedSeedRecovery,
+    Spent,
+}
+
+/// Private values are exposed only on an explicit wallet call. No Debug/logging.
+pub struct Balances {
+    pub spendable: u128,
+    pub final_not_yet_spendable: u128,
+    pub pending: u128,
+    pub guarded: u128,
+}
+
+pub struct PaymentRequest {
+    network: Id,
+    receiver: Address,
+    amount: u64,
+}
+impl PaymentRequest {
+    pub fn from_address(address: &str, network: &Id, amount: u64) -> Result<Self> {
+        if amount == 0 {
+            return Err(WalletError::Request);
+        }
+        Ok(Self {
+            network: *network,
+            receiver: address::decode_address(address, network)?,
+            amount,
+        })
+    }
+    pub fn amount(&self) -> u64 {
+        self.amount
+    }
+    pub fn receiver(&self) -> &Address {
+        &self.receiver
+    }
+}
+
+/// Can only be returned after exact bytes and all real input locks are durable.
+pub struct Submission {
+    tx: Id,
+    bytes: Vec<u8>,
+}
+impl Submission {
+    pub fn tx_id(&self) -> &Id {
+        &self.tx
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum OperationState {
+    Pending,
+    Final,
+    Checkpointed,
+    Conflicted,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Operation {
+    tx: Id,
+    bytes: Vec<u8>,
+    inputs: Vec<Id>,
+    state: OperationState,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedReceipt {
+    tx: Id,
+    bytes: Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    config: Id,
+    genesis: Id,
+    fee: u64,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observed {
+    height: u64,
+    state_hash: Id,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WalletDisk {
+    version: String,
+    seed: [u8; 32],
+    network: Id,
+    profile: Id,
+    binding: Option<Binding>,
+    next_receiver: [u8; 11],
+    next_change: [u8; 11],
+    seed_only_guard: bool,
+    observed: Option<Observed>,
+    operations: Vec<Operation>,
+    receipts: Vec<CachedReceipt>,
+}
+impl Drop for WalletDisk {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeedBackup {
+    version: String,
+    seed: [u8; 32],
+    network: Id,
+    profile: Id,
+    binding: Option<Binding>,
+}
+impl Drop for SeedBackup {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+struct OwnedNote {
+    origin: Id,
+    action: usize,
+    commitment: Id,
+    nullifier: Id,
+    note: Note,
+    position: Option<u64>,
+    state: NoteState,
+}
+
+/// Wallet-private state and native notes deliberately have no Debug or Serde.
+pub struct Wallet {
+    store: EncryptedStore,
+    disk: WalletDisk,
+    ledger: Option<Ledger>,
+    notes: BTreeMap<Id, OwnedNote>,
+    uncertain: bool,
+}
+
+impl Wallet {
+    /// Creates fresh keys before genesis allocation, on a known CEC network.
+    /// Both directories must be new, distinct CEC-owned paths; parents exist.
+    pub fn create(wallet_dir: &Path, keyring_dir: &Path, network: Id, profile: Id) -> Result<Self> {
+        let mut seed = Zeroizing::new([0; 32]);
+        OsRng
+            .try_fill_bytes(seed.as_mut())
+            .map_err(|_| WalletError::Entropy)?;
+        let disk = WalletDisk {
+            version: VERSION.into(),
+            seed: *seed,
+            network,
+            profile,
+            binding: None,
+            next_receiver: [0; 11],
+            next_change: [0; 11],
+            seed_only_guard: false,
+            observed: None,
+            operations: Vec::new(),
+            receipts: Vec::new(),
+        };
+        let raw = encode(&disk)?;
+        let store = EncryptedStore::create(wallet_dir, keyring_dir, &raw)?;
+        Ok(Self {
+            store,
+            disk,
+            ledger: None,
+            notes: BTreeMap::new(),
+            uncertain: false,
+        })
+    }
+
+    pub fn open(wallet_dir: &Path, keyring_dir: &Path) -> Result<Self> {
+        let (store, raw) = EncryptedStore::open(wallet_dir, keyring_dir)?;
+        Self::from_store(store, &raw)
+    }
+
+    pub fn restore_journal(wallet_dir: &Path, keyring_dir: &Path, archive: &Path) -> Result<Self> {
+        let (store, raw) = EncryptedStore::restore_journal(wallet_dir, keyring_dir, archive)?;
+        Self::from_store(store, &raw)
+    }
+
+    pub fn restore_seed(
+        wallet_dir: &Path,
+        new_keyring_dir: &Path,
+        source_keyring_dir: &Path,
+        archive: &Path,
+    ) -> Result<Self> {
+        let raw = EncryptedStore::read_seed_archive(source_keyring_dir, archive)?;
+        let backup: SeedBackup = serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+        if backup.version != "cec-seed-backup-v1" {
+            return Err(WalletError::Artifact);
+        }
+        let disk = WalletDisk {
+            version: VERSION.into(),
+            seed: backup.seed,
+            network: backup.network,
+            profile: backup.profile,
+            binding: backup.binding.clone(),
+            next_receiver: random_diversifier()?,
+            next_change: random_diversifier()?,
+            seed_only_guard: true,
+            observed: None,
+            operations: Vec::new(),
+            receipts: Vec::new(),
+        };
+        let store = EncryptedStore::create(wallet_dir, new_keyring_dir, &encode(&disk)?)?;
+        Ok(Self {
+            store,
+            disk,
+            ledger: None,
+            notes: BTreeMap::new(),
+            uncertain: false,
+        })
+    }
+
+    fn from_store(store: EncryptedStore, raw: &[u8]) -> Result<Self> {
+        let disk: WalletDisk = serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
+        validate_disk(&disk)?;
+        Ok(Self {
+            store,
+            disk,
+            ledger: None,
+            notes: BTreeMap::new(),
+            uncertain: false,
+        })
+    }
+
+    pub fn export_journal(&self, path: &Path) -> Result<()> {
+        self.healthy()?;
+        self.store.export_journal(path)
+    }
+    pub fn export_seed(&self, path: &Path) -> Result<()> {
+        self.healthy()?;
+        let backup = SeedBackup {
+            version: "cec-seed-backup-v1".into(),
+            seed: self.disk.seed,
+            network: self.disk.network,
+            profile: self.disk.profile,
+            binding: self.disk.binding.clone(),
+        };
+        let raw = Zeroizing::new(serde_json::to_vec(&backup).map_err(|_| WalletError::Artifact)?);
+        self.store.export_secret(path, &raw)
+    }
+
+    pub fn receiver(&mut self) -> Result<String> {
+        self.healthy()?;
+        let fvk = self.viewing_key()?;
+        let receiver = fvk.address_at(
+            zip32::DiversifierIndex::from(self.disk.next_receiver),
+            Scope::External,
+        );
+        let encoded = address::encode_address(&self.disk.network, &receiver)?;
+        let mut next = self.disk.clone();
+        increment_diversifier(&mut next.next_receiver)?;
+        self.persist(next)?;
+        Ok(encoded)
+    }
+
+    /// Explicitly trusted genesis is the only non-engine path to eligibility.
+    /// A caller cannot pass a later, merely prepared Ledger checkpoint here.
+    pub fn initialize_genesis(
+        &mut self,
+        crypto: &NativeCrypto,
+        ledger: &Ledger,
+        trusted_genesis: Id,
+    ) -> Result<()> {
+        if ledger.height() != 0 || ledger.genesis_hash() != trusted_genesis {
+            return Err(WalletError::History);
+        }
+        self.scan_verified(crypto, ledger)
+    }
+
+    /// Only the native signed-block observer can construct this history token.
+    pub fn scan(&mut self, crypto: &NativeCrypto, history: &VerifiedReplay) -> Result<()> {
+        self.scan_verified(crypto, history.ledger())
+    }
+
+    fn scan_verified(&mut self, crypto: &NativeCrypto, ledger: &Ledger) -> Result<()> {
+        self.healthy()?;
+        self.check_history(ledger)?;
+        let mut next = self.disk.clone();
+        if next.binding.is_none() {
+            next.binding = Some(Binding {
+                config: ledger.context().config,
+                genesis: ledger.genesis_hash(),
+                fee: ledger.payment_context().fee,
+            });
+        }
+        let fvk = self.viewing_key()?;
+        let mut notes = BTreeMap::new();
+        for (i, g) in ledger.genesis_entries().iter().enumerate() {
+            collect_notes(
+                &mut notes,
+                &fvk,
+                *g.entry_id(),
+                g.commitments(),
+                g.trial_decrypt(&fvk.to_ivk(Scope::External)),
+                Some((i as u64) * 2),
+            )?;
+            collect_notes(
+                &mut notes,
+                &fvk,
+                *g.entry_id(),
+                g.commitments(),
+                g.trial_decrypt(&fvk.to_ivk(Scope::Internal)),
+                Some((i as u64) * 2),
+            )?;
+        }
+        for committed in ledger.committed_payments() {
+            let p = committed.payment();
+            collect_payment(&mut notes, &fvk, p, Some(committed.first_position()))?;
+        }
+        for cached in &next.receipts {
+            let p = verify_receipt(crypto, ledger, &cached.bytes)?;
+            if *p.tx_id() != cached.tx {
+                return Err(WalletError::Artifact);
+            }
+            // Full history already assigned positions for checkpointed outputs.
+            if !ledger.applied().contains_key(p.tx_id()) {
+                collect_payment(&mut notes, &fvk, &p, None)?;
+            }
+        }
+        let mut locks = BTreeSet::new();
+        for operation in &mut next.operations {
+            let p = crypto
+                .verify_payment(
+                    &operation.bytes,
+                    &ledger.payment_context(),
+                    ledger.accepted_roots(),
+                )
+                .map_err(|_| WalletError::Artifact)?;
+            if *p.tx_id() != operation.tx
+                || operation
+                    .inputs
+                    .iter()
+                    .any(|nf| !p.nullifiers().contains(nf))
+            {
+                return Err(WalletError::Artifact);
+            }
+            locks.extend(operation.inputs.iter().copied());
+            if ledger.applied().contains_key(&operation.tx) {
+                operation.state = OperationState::Checkpointed;
+            } else if operation.inputs.iter().any(|nf| {
+                ledger
+                    .spends()
+                    .get(nf)
+                    .is_some_and(|tx| *tx != operation.tx)
+            }) {
+                operation.state = OperationState::Conflicted;
+            }
+        }
+        for note in notes.values_mut() {
+            note.state = if ledger.spends().contains_key(&note.nullifier) {
+                NoteState::Spent
+            } else if note.position.is_none() {
+                NoteState::FinalNotYetSpendable
+            } else if locks.contains(&note.nullifier) {
+                NoteState::Pending
+            } else if next.seed_only_guard {
+                NoteState::GuardedSeedRecovery
+            } else {
+                NoteState::Spendable
+            };
+            if let Some(position) = note.position {
+                if ledger.commitments().get(position as usize) != Some(&note.commitment) {
+                    return Err(WalletError::Note);
+                }
+                let path = ledger
+                    .tree()
+                    .witness(position)
+                    .map_err(|_| WalletError::Note)?;
+                if path
+                    .root(ExtractedNoteCommitment::from(note.note.commitment()))
+                    .to_bytes()
+                    != ledger.root()
+                {
+                    return Err(WalletError::Note);
+                }
+            }
+        }
+        next.observed = Some(Observed {
+            height: ledger.height(),
+            state_hash: ledger.state_hash(),
+        });
+        self.persist(next)?;
+        self.notes = notes;
+        self.ledger = Some(ledger.clone());
+        Ok(())
+    }
+
+    pub fn receive_final(
+        &mut self,
+        crypto: &NativeCrypto,
+        raw: &[u8],
+        request: Option<&PaymentRequest>,
+    ) -> Result<Id> {
+        self.healthy()?;
+        let ledger = self.ledger.as_ref().ok_or(WalletError::NotSynchronized)?;
+        let payment = verify_receipt(crypto, ledger, raw)?;
+        let fvk = self.viewing_key()?;
+        let mut received = BTreeMap::new();
+        collect_payment(&mut received, &fvk, &payment, None)?;
+        if let Some(request) = request {
+            if request.network != self.disk.network
+                || fvk.scope_for_address(&request.receiver).is_none()
+            {
+                return Err(WalletError::Request);
+            }
+            let paid = received
+                .values()
+                .filter(|n| n.note.recipient() == request.receiver)
+                .try_fold(0u128, |sum, n| {
+                    sum.checked_add(u128::from(n.note.value().inner()))
+                        .ok_or(WalletError::Arithmetic)
+                })?;
+            if paid != u128::from(request.amount) {
+                return Err(WalletError::Request);
+            }
+        }
+        for (nf, note) in &received {
+            if self.notes.get(nf).is_some_and(|old| {
+                old.commitment != note.commitment
+                    || old.origin != note.origin
+                    || old.action != note.action
+            }) {
+                return Err(WalletError::Note);
+            }
+        }
+        let mut next = self.disk.clone();
+        if !next.receipts.iter().any(|r| r.tx == *payment.tx_id()) {
+            if next.receipts.len() >= MAX_OPERATIONS {
+                return Err(WalletError::Limit);
+            }
+            next.receipts.push(CachedReceipt {
+                tx: *payment.tx_id(),
+                bytes: raw.to_vec(),
+            });
+        }
+        for operation in &mut next.operations {
+            if operation.tx == *payment.tx_id() && operation.state == OperationState::Pending {
+                operation.state = OperationState::Final;
+            }
+        }
+        self.persist(next)?;
+        for (nf, note) in received {
+            self.notes.entry(nf).or_insert(note);
+        }
+        Ok(*payment.tx_id())
+    }
+
+    /// For the BFT control mode, verified checkpoint inclusion supplies finality.
+    /// The current ledger was accepted through trusted genesis or VerifiedReplay;
+    /// a server status or a caller-supplied root cannot satisfy this method.
+    pub fn receive_checkpointed(&self, tx: &Id, request: &PaymentRequest) -> Result<()> {
+        self.healthy()?;
+        let ledger = self.ledger.as_ref().ok_or(WalletError::NotSynchronized)?;
+        if !ledger.applied().contains_key(tx) {
+            return Err(WalletError::Receipt);
+        }
+        let fvk = self.viewing_key()?;
+        if request.network != self.disk.network
+            || fvk.scope_for_address(&request.receiver).is_none()
+        {
+            return Err(WalletError::Request);
+        }
+        let paid = self
+            .notes
+            .values()
+            .filter(|note| note.origin == *tx && note.note.recipient() == request.receiver)
+            .try_fold(0u128, |sum, note| {
+                sum.checked_add(u128::from(note.note.value().inner()))
+                    .ok_or(WalletError::Arithmetic)
+            })?;
+        if paid != u128::from(request.amount) {
+            return Err(WalletError::Request);
+        }
+        Ok(())
+    }
+
+    pub fn prepare_payment(
+        &mut self,
+        crypto: &NativeCrypto,
+        request: &PaymentRequest,
+    ) -> Result<Submission> {
+        self.healthy()?;
+        if request.network != self.disk.network {
+            return Err(WalletError::Network);
+        }
+        let ledger = self.ledger.as_ref().ok_or(WalletError::NotSynchronized)?;
+        let required = u128::from(request.amount)
+            .checked_add(u128::from(ledger.payment_context().fee))
+            .ok_or(WalletError::Arithmetic)?;
+        let available: Vec<_> = self
+            .notes
+            .values()
+            .filter(|n| n.state == NoteState::Spendable && n.note.value().inner() > 0)
+            .collect();
+        let chosen = choose_inputs(&available, required)?;
+        let sk = self.spending_key()?;
+        let fvk = FullViewingKey::from(&sk);
+        let mut inputs = Vec::new();
+        let mut input_nullifiers = Vec::new();
+        let mut sum = 0u128;
+        for i in chosen {
+            let note = available[i];
+            sum = sum
+                .checked_add(u128::from(note.note.value().inner()))
+                .ok_or(WalletError::Arithmetic)?;
+            let path = ledger
+                .tree()
+                .witness(note.position.ok_or(WalletError::Note)?)
+                .map_err(|_| WalletError::Note)?;
+            inputs.push(SpendInput {
+                spending_key: sk,
+                note: note.note,
+                path,
+            });
+            input_nullifiers.push(note.nullifier);
+        }
+        let change = u64::try_from(sum.checked_sub(required).ok_or(WalletError::Arithmetic)?)
+            .map_err(|_| WalletError::Arithmetic)?;
+        let mut outputs = vec![PaymentOutput::new(request.receiver, request.amount)];
+        let mut next = self.disk.clone();
+        if change > 0 {
+            outputs.push(PaymentOutput::new(
+                fvk.address_at(
+                    zip32::DiversifierIndex::from(next.next_change),
+                    Scope::Internal,
+                ),
+                change,
+            ));
+            increment_diversifier(&mut next.next_change)?;
+        }
+        if next.operations.len() >= MAX_OPERATIONS {
+            return Err(WalletError::Limit);
+        }
+        let bytes = crypto
+            .build_payment(
+                &ledger.payment_context(),
+                &inputs,
+                &outputs,
+                ledger.tree().root(),
+            )
+            .map_err(|_| WalletError::Crypto)?;
+        let payment = crypto
+            .verify_payment(&bytes, &ledger.payment_context(), ledger.accepted_roots())
+            .map_err(|_| WalletError::Crypto)?;
+        let tx = *payment.tx_id();
+        if input_nullifiers
+            .iter()
+            .any(|nf| !payment.nullifiers().contains(nf))
+        {
+            return Err(WalletError::Note);
+        }
+        next.operations.push(Operation {
+            tx,
+            bytes: bytes.clone(),
+            inputs: input_nullifiers.clone(),
+            state: OperationState::Pending,
+        });
+        self.persist(next)?;
+        for nf in input_nullifiers {
+            self.notes.get_mut(&nf).ok_or(WalletError::Note)?.state = NoteState::Pending;
+        }
+        Ok(Submission { tx, bytes })
+    }
+
+    pub fn retry(&self, tx: &Id) -> Result<Submission> {
+        self.healthy()?;
+        self.store.check_current()?;
+        let operation = self
+            .disk
+            .operations
+            .iter()
+            .find(|p| p.tx == *tx)
+            .ok_or(WalletError::UnknownOperation)?;
+        Ok(Submission {
+            tx: *tx,
+            bytes: operation.bytes.clone(),
+        })
+    }
+
+    pub fn balances(&self) -> Result<Balances> {
+        self.healthy()?;
+        if self.ledger.is_none() {
+            return Err(WalletError::NotSynchronized);
+        }
+        let mut out = Balances {
+            spendable: 0,
+            final_not_yet_spendable: 0,
+            pending: 0,
+            guarded: 0,
+        };
+        for note in self.notes.values() {
+            let sum = match note.state {
+                NoteState::Spendable => &mut out.spendable,
+                NoteState::FinalNotYetSpendable => &mut out.final_not_yet_spendable,
+                NoteState::Pending => &mut out.pending,
+                NoteState::GuardedSeedRecovery => &mut out.guarded,
+                NoteState::Spent => continue,
+            };
+            *sum = sum
+                .checked_add(u128::from(note.note.value().inner()))
+                .ok_or(WalletError::Arithmetic)?;
+        }
+        Ok(out)
+    }
+
+    pub fn pending_ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.disk
+            .operations
+            .iter()
+            .filter(|p| p.state != OperationState::Checkpointed)
+            .map(|p| p.tx)
+    }
+
+    fn check_history(&self, ledger: &Ledger) -> Result<()> {
+        self.check_network(ledger)?;
+        if self.disk.observed.as_ref().is_some_and(|o| {
+            ledger.height() < o.height
+                || (ledger.height() == o.height && ledger.state_hash() != o.state_hash)
+        }) {
+            return Err(WalletError::History);
+        }
+        Ok(())
+    }
+    fn check_network(&self, ledger: &Ledger) -> Result<()> {
+        if ledger.context().network != self.disk.network
+            || ledger.context().profile != self.disk.profile
+        {
+            return Err(WalletError::Network);
+        }
+        if self.disk.binding.as_ref().is_some_and(|b| {
+            b.config != ledger.context().config
+                || b.genesis != ledger.genesis_hash()
+                || b.fee != ledger.payment_context().fee
+        }) {
+            return Err(WalletError::Network);
+        }
+        Ok(())
+    }
+    fn spending_key(&self) -> Result<SpendingKey> {
+        SpendingKey::from_zip32_seed(&self.disk.seed, 1, zip32::AccountId::ZERO)
+            .map_err(|_| WalletError::Artifact)
+    }
+    fn viewing_key(&self) -> Result<FullViewingKey> {
+        Ok(FullViewingKey::from(&self.spending_key()?))
+    }
+    fn healthy(&self) -> Result<()> {
+        if self.uncertain {
+            Err(WalletError::PersistenceUncertain)
+        } else {
+            Ok(())
+        }
+    }
+    fn persist(&mut self, next: WalletDisk) -> Result<()> {
+        validate_disk(&next)?;
+        if next == self.disk {
+            if let Err(error) = self.store.check_current() {
+                self.uncertain = true;
+                return Err(error);
+            }
+            return Ok(());
+        }
+        let encoded = encode(&next)?;
+        if let Err(error) = self.store.save(&encoded) {
+            self.uncertain = true;
+            return Err(error);
+        }
+        self.disk = next;
+        Ok(())
+    }
+}
+
+fn encode(disk: &WalletDisk) -> Result<Zeroizing<Vec<u8>>> {
+    let bytes = Zeroizing::new(serde_json::to_vec(disk).map_err(|_| WalletError::Artifact)?);
+    if bytes.len() > secret_store::MAX_SECRET_BYTES {
+        return Err(WalletError::Limit);
+    }
+    Ok(bytes)
+}
+
+fn validate_disk(disk: &WalletDisk) -> Result<()> {
+    if disk.version != VERSION
+        || disk.operations.len() > MAX_OPERATIONS
+        || disk.receipts.len() > MAX_OPERATIONS
+    {
+        return Err(WalletError::Artifact);
+    }
+    let mut ids = BTreeSet::new();
+    let mut locked = BTreeSet::new();
+    for operation in &disk.operations {
+        let binding = disk.binding.as_ref().ok_or(WalletError::Artifact)?;
+        let context = cec_crypto::PaymentContext {
+            network_id: disk.network,
+            config_hash: binding.config,
+            profile_id: disk.profile,
+            fee: binding.fee,
+        };
+        if operation.bytes.len() != PAYMENT_BYTES
+            || operation.bytes[..HEADER_BYTES]
+                != context.header_bytes().map_err(|_| WalletError::Artifact)?
+            || cec_crypto::transaction_id(&operation.bytes) != operation.tx
+            || !ids.insert(operation.tx)
+            || operation.inputs.is_empty()
+            || operation.inputs.len() > 2
+            || operation.inputs.iter().any(|nf| !locked.insert(*nf))
+        {
+            return Err(WalletError::Artifact);
+        }
+    }
+    ids.clear();
+    for receipt in &disk.receipts {
+        if receipt.bytes.len() > secret_store::MAX_SECRET_BYTES || !ids.insert(receipt.tx) {
+            return Err(WalletError::Artifact);
+        }
+    }
+    Ok(())
+}
+
+fn verify_receipt(crypto: &NativeCrypto, ledger: &Ledger, bytes: &[u8]) -> Result<VerifiedPayment> {
+    if ledger.descriptor().mode() != Mode::Cec {
+        return Err(WalletError::Receipt);
+    }
+    let receipt = Receipt::decode(
+        bytes,
+        &ledger.context(),
+        ledger.descriptor().roster(),
+        PAYMENT_BYTES,
+    )
+    .map_err(|_| WalletError::Receipt)?;
+    let payment = crypto
+        .verify_payment(
+            receipt.payment,
+            &ledger.payment_context(),
+            ledger.accepted_roots(),
+        )
+        .map_err(|_| WalletError::Receipt)?;
+    if payment.nullifiers().iter().any(|nf| {
+        ledger
+            .spends()
+            .get(nf)
+            .is_some_and(|tx| *tx != *payment.tx_id())
+    }) {
+        return Err(WalletError::Receipt);
+    }
+    Ok(payment)
+}
+
+fn collect_payment(
+    notes: &mut BTreeMap<Id, OwnedNote>,
+    fvk: &FullViewingKey,
+    payment: &VerifiedPayment,
+    position: Option<u64>,
+) -> Result<()> {
+    for scope in [Scope::External, Scope::Internal] {
+        collect_notes(
+            notes,
+            fvk,
+            *payment.tx_id(),
+            payment.commitments(),
+            payment.trial_decrypt(&fvk.to_ivk(scope)),
+            position,
+        )?;
+    }
+    Ok(())
+}
+
+fn collect_notes(
+    notes: &mut BTreeMap<Id, OwnedNote>,
+    fvk: &FullViewingKey,
+    origin: Id,
+    commitments: &[Id; 2],
+    decrypted: Vec<ReceivedNote>,
+    first_position: Option<u64>,
+) -> Result<()> {
+    for received in decrypted {
+        let commitment = ExtractedNoteCommitment::from(received.note.commitment()).to_bytes();
+        if received.action_index >= 2
+            || commitments[received.action_index] != commitment
+            || received.note.recipient() != received.address
+            || fvk.scope_for_address(&received.address).is_none()
+        {
+            return Err(WalletError::Note);
+        }
+        let nullifier = received.note.nullifier(fvk).to_bytes();
+        let position = first_position
+            .map(|p| {
+                p.checked_add(received.action_index as u64)
+                    .ok_or(WalletError::Arithmetic)
+            })
+            .transpose()?;
+        if let Some(old) = notes.get(&nullifier) {
+            if old.commitment != commitment
+                || old.origin != origin
+                || old.action != received.action_index
+                || old.position != position
+            {
+                return Err(WalletError::Note);
+            }
+        } else {
+            notes.insert(
+                nullifier,
+                OwnedNote {
+                    origin,
+                    action: received.action_index,
+                    commitment,
+                    nullifier,
+                    note: received.note,
+                    position,
+                    state: NoteState::FinalNotYetSpendable,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+fn choose_inputs(notes: &[&OwnedNote], required: u128) -> Result<Vec<usize>> {
+    let mut best: Option<(u128, Vec<usize>)> = None;
+    for (i, a) in notes.iter().enumerate() {
+        let av = u128::from(a.note.value().inner());
+        if av >= required
+            && av - required <= u128::from(u64::MAX)
+            && best.as_ref().is_none_or(|(v, _)| av < *v)
+        {
+            best = Some((av, vec![i]));
+        }
+        for (j, b) in notes.iter().enumerate().skip(i + 1) {
+            let sum = av + u128::from(b.note.value().inner());
+            if sum >= required
+                && sum - required <= u128::from(u64::MAX)
+                && best.as_ref().is_none_or(|(v, _)| sum < *v)
+            {
+                best = Some((sum, vec![i, j]));
+            }
+        }
+    }
+    if let Some((_, indices)) = best {
+        return Ok(indices);
+    }
+    let total = notes.iter().try_fold(0u128, |sum, n| {
+        sum.checked_add(u128::from(n.note.value().inner()))
+            .ok_or(WalletError::Arithmetic)
+    })?;
+    if total >= required {
+        Err(WalletError::Consolidation)
+    } else {
+        Err(WalletError::Insufficient)
+    }
+}
+
+fn random_diversifier() -> Result<[u8; 11]> {
+    let mut index = [0; 11];
+    OsRng
+        .try_fill_bytes(&mut index)
+        .map_err(|_| WalletError::Entropy)?;
+    Ok(index)
+}
+
+fn increment_diversifier(index: &mut [u8; 11]) -> Result<()> {
+    let mut native = zip32::DiversifierIndex::from(*index);
+    native.increment().map_err(|_| WalletError::Arithmetic)?;
+    *index = *native.as_bytes();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

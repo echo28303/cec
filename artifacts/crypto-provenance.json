@@ -1,6 +1,6 @@
 {
   "bundle_selector": "BundleVersion::orchard_v2",
-  "cargo_lock_sha256": "64cd46d850687d5955c9c00a8ececb1a78bf503646dd0524e914d702f91da640",
+  "cargo_lock_sha256": "43b49f1850f78e1bb523995d751f447607ae27a0facabcdf1d870047c77caf2c",
   "circuit_selector": "OrchardCircuitVersion::FixedPostNu6_2",
   "consensus_dependency_roots": [
     "cec-core",

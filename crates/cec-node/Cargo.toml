@@ -1,0 +1,25 @@
+[package]
+name = "cec-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cec-api = { path = "../cec-api", version = "=0.1.0" }
+cec-core = { path = "../cec-core", version = "=0.1.0" }
+cec-crypto = { path = "../cec-crypto", version = "=0.1.0" }
+cec-ledger = { path = "../cec-ledger", version = "=0.1.0" }
+cec-store = { path = "../cec-store", version = "=0.1.0" }
+cec-network = { path = "../cec-network", version = "=0.1.0" }
+cec-abci = { path = "../cec-abci", version = "=0.1.0" }
+libp2p = { version = "=0.57.0", default-features = false, features = ["ed25519"] }
+tokio = { version = "=1.53.1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+futures = "=0.3.32"
+getrandom = "=0.4.3"
+rayon = "=1.12.0"
+rustix = { version = "=1.1.4", features = ["fs"] }
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "cec-ledger"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cec-core = { path = "../cec-core", version = "=0.1.0" }
+cec-crypto = { path = "../cec-crypto", version = "=0.1.0" }
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+libp2p-identity = { version = "=0.3.0", default-features = false, features = ["peerid"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+libp2p-identity = { version = "=0.3.0", default-features = false, features = ["peerid", "ed25519", "rand"] }

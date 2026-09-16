@@ -1,0 +1,134 @@
+# Local CEC lab
+
+`cec-lab` manages only generated CEC processes on literal loopback addresses.
+The Rust binary supplies genuine genesis/wallet construction and independent
+signed replay. Its Python driver supplies bounded local process orchestration.
+No command deletes a run, signing history, key, database or wallet.
+
+Build all workspace release binaries with the same locked graph. Their embedded
+crypto provenance must match. The native engine and observer must already match
+`artifacts/abci-engine-lock.json` and `artifacts/abci-observer-lock.json`. The
+original schema checker uses the isolated `.local/schema-venv` created in P0.
+
+```text
+target/release/cec-lab doctor
+target/release/cec-lab init --input crates/cec-lab/examples/local-plan.json --run-dir .local/runs/example
+target/release/cec-lab start --run-dir .local/runs/example
+target/release/cec-lab status --run-dir .local/runs/example
+target/release/cec-lab verify --run-dir .local/runs/example
+target/release/cec-lab scenario --run-dir .local/runs/example --name vertical
+target/release/cec-lab scenario --run-dir .local/runs/example --name outage
+target/release/cec-lab report --run-dir .local/runs/example
+target/release/cec-lab stop --run-dir .local/runs/example
+```
+
+`scripts/cec-lab` provides the same commands. A generated run keeps frozen copies
+of the native engine, observer, node, wallet, generator and Python drivers under
+`bin/`. For later use after workspace upgrades, invoke the run's own
+`RUN/bin/cec-lab` and `RUN/bin/cec-wallet`; they preserve its exact build/profile.
+Runtime paths are absolute. Each new run gets fresh separate CEC voting, native
+CometBFT voting/P2P, libp2p transport and wallet keys. A new run directory must be
+new or empty, owner-only, and inside this repository's ignored `.local` tree.
+Initialization failures retain their complete partial state and an
+`INIT-FAILED.json`; never retry initialization over that directory.
+Generated node configurations require at least 1 GiB available on their database
+filesystem before admitting new reservations. This is a local operational guard;
+it does not change checkpoint validity or the signed descriptor.
+
+`examples/local-plan.json` is an adjustable **local generation plan**, identified
+as `cec-lab-plan-v0`. It selects validator count, wallet allocation requests,
+consensus limits and local timers/resources. It is not the specification's
+`cec-network-input-v0` schema. Initialization emits and strictly validates that
+original resolved schema as `resolved-network-input.json`, using fresh generated
+keys and native receivers. The unmodified copied schema and its original SHA-256
+are retained under `schemas/`. Both the plan and resolved receiver/allocation
+links remain private and are excluded from reports. Local timers, worker budgets
+and endpoint choices never enter the signed CEC descriptor.
+
+The sample selects four validators, fee one atomic unit, two 100-unit genesis
+notes each for Alice and Bob, and an initially unfunded recipient. Its six-second
+checkpoint timer gives the vertical/outage scenarios time to observe a verified
+receipt before checkpoint inclusion; a two-second timer can miss that required
+observation window. The timer is a local experiment setting. The sample selects
+two wallet proof threads, one proof/verification/collector worker and one Go
+worker per validator, with bounded queues. Change `validator_count` to one or
+`mode` to `bft-control` in a new plan for the corresponding independent network.
+These are experiment choices, not protocol constants. The generator has declared
+operational caps of 16 validators, 64 wallets, 256 allocated outputs, 16 MiB
+checkpoint data, 4096 replay heights and 256 MiB public history per observer.
+All native/protocol size, amount, quorum, key, certificate and capacity rules
+are independently enforced by the common libraries. A plan must also fit the
+declared aggregate worker budget; not every combination of upper bounds fits.
+
+Wallet seeds, notes and operation journals are persisted by the established age
+wallet implementation, with separate owner-only plaintext wrapping identities
+under `keyrings/`. No plaintext spending-key fixture format is used. The separate
+keyrings do not protect against a compromised host, copying both locations, or
+memory/swap access. Receiver issuance and the verified genesis scan are persisted
+before initialization succeeds. `wallet-configs/NAME.json` is directly usable
+with the wallet CLI, including an initially unfunded receiver wallet.
+
+```text
+RUN/bin/cec-wallet address --config RUN/wallet-configs/recipient.json
+RUN/bin/cec-wallet scan --config RUN/wallet-configs/alice.json
+```
+
+Wallet status and private payment request files belong under the private run and
+must not be redirected into ordinary logs or public reports. Their balances,
+receiver/amount links and contents are deliberately absent from lab reports.
+
+Before starting, the driver verifies its sentinel, immutable manifest, artifact
+hashes and frozen binaries. Applications start their verified durable stores and
+local ABCI endpoints before native engines start. Readiness requires the node's
+engine synchronization checks and at least one committed checkpoint. Keys and
+durable histories are reused only for restarting this same retained run.
+
+Every child process is recorded with executable path, exact argv, PID, boot ID
+and kernel start ticks. Stop verifies identity and uses Linux pidfds, sends
+SIGTERM to native engines before nodes, waits ten seconds, and uses SIGKILL only
+for the same still-running recorded process. Detached processes' eventual exit
+codes are not always observable; records explicitly say so. No name-based kill,
+global service change, public bind, UPnP, discovery, DHT or cloud operation is
+performed. Native gRPC, profiling and remote private-validator endpoints are
+disabled; native P2P and application APIs bind only to `127.0.0.1`.
+
+Before every native engine launch, the driver requires the original pinned
+private-validator and P2P key files, owner-only regular files, matching public
+identities, and a strictly shaped `priv_validator_state.json`. Nonzero native
+height requires the expected signature and sign-bytes encodings. It records
+height/round/step and state hashes before launch and after an observed stop.
+A separate run-owned guard detects a changed stopped state or regression below
+the last observed launch state. Missing state never triggers reconstruction.
+The guard performs structural checks; it does not independently verify the
+last-state signature. It also cannot detect rollback of unobserved partial native
+votes after a crash merely from public checkpoints or polling. Those limitations
+remain separate from successful normal/crash restart evidence and prevent a claim
+of complete native signing-history recovery or backup safety.
+
+`verify` downloads complete public block/commit history from every node to a
+common committed height, checks every history through the pinned native verifier
+and deterministic CEC ledger, compares it to each node's stored checkpoint result,
+and compares all reconstructed states/native tips. A server's status string or
+application hash alone does not establish validity. Histories remain available
+under `evidence/verify-*`.
+
+`doctor` is read-only. `report` exports an explicit allowlist of public genesis,
+profile, configuration, node/engine logs, aggregate authenticated metrics and
+verified public history to a new `cec-support` directory. Unavailable metrics
+are `null`, never zero. It scans the export for actual generated signing,
+transport, wrapping and metrics secrets in raw, hexadecimal and Base64 forms.
+It never traverses wallet/keyring databases, private plans, private requests or
+wallet status files. Files are scanned in a private run-owned staging directory
+before an export becomes visible under `cec-support`; failed scans stay private.
+Stopped or unready nodes yield unavailable metrics without sending an
+authorization token to their former API port. Reports are local; this command
+does not upload them.
+
+`scenario --name vertical` and `scenario --name outage` dispatch the separately implemented and run-frozen
+scenario driver. It owns its own exclusive run lock and is bounded to 900 seconds.
+It currently requires a four-validator CEC run. Only its public result JSON is
+eligible for a report; private request/status files stay in its private subtree.
+`--run` and `--case` are aliases for `--run-dir` and `--name`. Benchmark workloads
+remain outside this orchestration slice. A healthy empty network and a successful
+replay do not constitute complete payment-flow, fault, recovery or benchmark
+acceptance.

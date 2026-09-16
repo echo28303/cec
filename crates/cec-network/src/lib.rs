@@ -1,5 +1,6 @@
-//! Authenticated reference transport foundation. No public discovery features.
-//! The P0 handshake smoke is not the CEC collector or payment network.
+//! Fixed-peer authenticated transport. No discovery, public routing or proof work
+//! runs in the socket task. The application owns its bounded verification pool.
+pub mod fixed;
 use libp2p::{
     PeerId, Transport,
     core::{muxing::StreamMuxerBox, transport::Boxed, upgrade},

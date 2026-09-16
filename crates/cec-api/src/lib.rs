@@ -1,0 +1,278 @@
+//! Bounded loopback JSON envelopes. These bytes are never signed CEC objects.
+//! This crate has no wallet keys, proof witnesses, database, or signing API.
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub mod http;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[repr(u16)]
+pub enum Code {
+    #[error("MALFORMED")]
+    Malformed = 1,
+    #[error("WRONG_NETWORK")]
+    WrongNetwork = 2,
+    #[error("WRONG_PROFILE")]
+    WrongProfile = 3,
+    #[error("WRONG_EPOCH")]
+    WrongEpoch = 4,
+    #[error("INVALID_PROOF")]
+    InvalidProof = 5,
+    #[error("INVALID_AUTHORIZATION")]
+    InvalidAuthorization = 6,
+    #[error("INVALID_FEE")]
+    InvalidFee = 7,
+    #[error("DUPLICATE_NULLIFIER")]
+    DuplicateNullifier = 8,
+    #[error("UNKNOWN_ANCHOR")]
+    UnknownAnchor = 9,
+    #[error("ALREADY_CHECKPOINTED")]
+    AlreadyCheckpointed = 10,
+    #[error("RESERVATION_CONFLICT")]
+    ReservationConflict = 11,
+    #[error("CERTIFIED_CONFLICT")]
+    CertifiedConflict = 12,
+    #[error("BUSY")]
+    Busy = 13,
+    #[error("CAPACITY_EXHAUSTED")]
+    CapacityExhausted = 14,
+    #[error("STORAGE_FAILURE")]
+    StorageFailure = 15,
+    #[error("SAFETY_HALT")]
+    SafetyHalt = 16,
+    #[error("INVALID_CERTIFICATE")]
+    InvalidCertificate = 17,
+    #[error("NOT_FOUND")]
+    NotFound = 18,
+    #[error("UNAVAILABLE")]
+    Unavailable = 19,
+    #[error("NOT_READY")]
+    NotReady = 20,
+    #[error("FAST_PATH_DISABLED")]
+    FastPathDisabled = 21,
+    #[error("LOCAL_AUTH_REQUIRED")]
+    LocalAuthRequired = 22,
+}
+impl TryFrom<u16> for Code {
+    type Error = Code;
+    fn try_from(n: u16) -> Result<Self> {
+        Ok(match n {
+            1 => Self::Malformed,
+            2 => Self::WrongNetwork,
+            3 => Self::WrongProfile,
+            4 => Self::WrongEpoch,
+            5 => Self::InvalidProof,
+            6 => Self::InvalidAuthorization,
+            7 => Self::InvalidFee,
+            8 => Self::DuplicateNullifier,
+            9 => Self::UnknownAnchor,
+            10 => Self::AlreadyCheckpointed,
+            11 => Self::ReservationConflict,
+            12 => Self::CertifiedConflict,
+            13 => Self::Busy,
+            14 => Self::CapacityExhausted,
+            15 => Self::StorageFailure,
+            16 => Self::SafetyHalt,
+            17 => Self::InvalidCertificate,
+            18 => Self::NotFound,
+            19 => Self::Unavailable,
+            20 => Self::NotReady,
+            21 => Self::FastPathDisabled,
+            22 => Self::LocalAuthRequired,
+            _ => return Err(Self::Malformed),
+        })
+    }
+}
+pub type Result<T> = std::result::Result<T, Code>;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    Payment,
+    ReservationCertificate,
+    PublishVote,
+    Receipt,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum Request {
+    GetNetwork,
+    SubmitPayment {
+        payment_b64: String,
+    },
+    DryRun {
+        payment_b64: String,
+    },
+    GetPaymentStatus {
+        tx_id_hex: String,
+    },
+    GetArtifact {
+        tx_id_hex: String,
+        kind: ArtifactKind,
+    },
+    GetCheckpoint {
+        height: u64,
+    },
+    StreamCheckpoints {
+        from_height: u64,
+        limit: u16,
+    },
+    GetHealth,
+    GetMetrics,
+}
+// Empty struct variants retain unknown-field rejection; Serde's unit variants
+// intentionally discard extra fields even on a deny_unknown_fields enum.
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum StrictRequest {
+    GetNetwork {},
+    SubmitPayment {
+        payment_b64: String,
+    },
+    DryRun {
+        payment_b64: String,
+    },
+    GetPaymentStatus {
+        tx_id_hex: String,
+    },
+    GetArtifact {
+        tx_id_hex: String,
+        kind: ArtifactKind,
+    },
+    GetCheckpoint {
+        height: u64,
+    },
+    StreamCheckpoints {
+        from_height: u64,
+        limit: u16,
+    },
+    GetHealth {},
+    GetMetrics {},
+}
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Ok(match StrictRequest::deserialize(deserializer)? {
+            StrictRequest::GetNetwork {} => Self::GetNetwork,
+            StrictRequest::SubmitPayment { payment_b64 } => Self::SubmitPayment { payment_b64 },
+            StrictRequest::DryRun { payment_b64 } => Self::DryRun { payment_b64 },
+            StrictRequest::GetPaymentStatus { tx_id_hex } => Self::GetPaymentStatus { tx_id_hex },
+            StrictRequest::GetArtifact { tx_id_hex, kind } => Self::GetArtifact { tx_id_hex, kind },
+            StrictRequest::GetCheckpoint { height } => Self::GetCheckpoint { height },
+            StrictRequest::StreamCheckpoints { from_height, limit } => {
+                Self::StreamCheckpoints { from_height, limit }
+            }
+            StrictRequest::GetHealth {} => Self::GetHealth,
+            StrictRequest::GetMetrics {} => Self::GetMetrics,
+        })
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Response {
+    pub ok: bool,
+    pub code: Option<Code>,
+    pub data: Option<Value>,
+}
+impl Response {
+    pub fn success(data: Value) -> Self {
+        Self {
+            ok: true,
+            code: None,
+            data: Some(data),
+        }
+    }
+    pub fn error(code: Code) -> Self {
+        Self {
+            ok: false,
+            code: Some(code),
+            data: None,
+        }
+    }
+    pub fn into_result(self) -> Result<Value> {
+        match (self.ok, self.code, self.data) {
+            (true, None, Some(data)) => Ok(data),
+            (false, Some(code), None) => Err(code),
+            _ => Err(Code::Malformed),
+        }
+    }
+}
+pub fn encode(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+pub fn decode(value: &str, max: usize) -> Result<Vec<u8>> {
+    let bound = max
+        .checked_add(2)
+        .and_then(|n| n.checked_div(3))
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(Code::Malformed)?;
+    if value.len() > bound {
+        return Err(Code::Malformed);
+    }
+    let bytes = STANDARD.decode(value).map_err(|_| Code::Malformed)?;
+    if bytes.len() > max || STANDARD.encode(&bytes) != value {
+        return Err(Code::Malformed);
+    }
+    Ok(bytes)
+}
+pub fn id(value: &str) -> Result<[u8; 32]> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(Code::Malformed);
+    }
+    hex::decode(value)
+        .map_err(|_| Code::Malformed)?
+        .try_into()
+        .map_err(|_| Code::Malformed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn strict_envelopes_and_binary_bounds() {
+        assert!(
+            serde_json::from_str::<Request>(
+                r#"{"operation":"get_network","viewing_key":"unused"}"#
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<Request>(r#"{"operation":"unlock"}"#).is_err());
+        assert!(
+            serde_json::from_str::<Request>(
+                r#"{"operation":"submit_payment","payment_b64":"a","payment_b64":"b"}"#
+            )
+            .is_err()
+        );
+        for bytes in [vec![], vec![0], vec![0, 1], vec![0, 1, 2]] {
+            let encoded = encode(&bytes);
+            assert_eq!(decode(&encoded, bytes.len()).unwrap(), bytes);
+            if !bytes.is_empty() {
+                assert!(decode(&encoded, bytes.len() - 1).is_err());
+            }
+        }
+        assert!(decode("AA", 1).is_err());
+        assert!(decode("AB==", 1).is_err());
+        assert!(id(&"A".repeat(64)).is_err());
+        assert!(
+            Response {
+                ok: true,
+                code: Some(Code::Malformed),
+                data: Some(Value::Null)
+            }
+            .into_result()
+            .is_err()
+        );
+        for code in 1..=22 {
+            assert_eq!(Code::try_from(code).unwrap() as u16, code);
+        }
+        assert!(Code::try_from(0).is_err());
+    }
+}

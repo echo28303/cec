@@ -1,0 +1,28 @@
+{
+  "classification": "public native conformance vectors; synthetic validator identities; private wallet keys not exported; ledger verification only, no signed engine block",
+  "config_hash_hex": "e6670d31dedcdffc14100e8dde050770ca18224dc64c0661b6502e72d075837a",
+  "genesis": {
+    "burned_atomic": "0",
+    "height": 0,
+    "history_hex": "d6df3c46f650fa6caa199147d33d8249a4f529204b022bb3e71163ddb1d96cc8",
+    "issued_atomic": "200",
+    "root_hex": "c80c91325dc448356049ab45f38b386f143a16c590c80ca6f40924490611571b",
+    "spent_count": 2,
+    "state_hash_hex": "bcf91ed92480b53a4232531e03dfda2e4091092e72e07020e91bcc1029900fba",
+    "tree_size": 2
+  },
+  "genesis_hash_hex": "d783698f344cd47b967b263be3710bf4f7b3db4062e76e16c045697f69c05fe2",
+  "height_one": {
+    "burned_atomic": "1",
+    "height": 1,
+    "history_hex": "92a0fbbbeb3787c4cafc4bb9b21925964142f3d5bd9cbf938eb09d1e78acbd73",
+    "issued_atomic": "200",
+    "root_hex": "32672cbfa3244153e0e8ba3779a33b4da9d1ba6fcf8a5cf1e385ac42ace11d2e",
+    "spent_count": 4,
+    "state_hash_hex": "03684c8ec9fbafccc25fd5ee8de3f8f0e5674fc4551fe65e04dbcb2856b2fa22",
+    "tree_size": 4
+  },
+  "tx_ids": [
+    "a4ae325682e5aa3068530f052bedf0c406ae509983f01c20137705d5bc9e3aa9"
+  ]
+}

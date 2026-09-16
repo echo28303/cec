@@ -4,6 +4,22 @@
 use rocksdb::{ColumnFamilyDescriptor, DB, DBCompressionType, Options, WriteBatch, WriteOptions};
 use std::path::Path;
 
+mod codec;
+mod events;
+mod guard;
+mod identity;
+mod validation;
+mod writer;
+pub use identity::ProvisionedIdentity;
+pub use writer::{
+    ArtifactKind, CheckpointRecord, CommittedHead, DurableWriter, PendingCheckpointPage,
+    PendingVote, VoteOutcome, WriterConfig, WriterResourceLimits, WriterStatus,
+};
+
+type DatabaseImage = std::collections::BTreeMap<(u8, Vec<u8>), Vec<u8>>;
+type ReceiptRows = Vec<(cec_core::Id, Vec<u8>)>;
+type ReceiptPage = (ReceiptRows, Option<cec_core::Id>);
+
 pub const COLUMN_FAMILIES: &[&str] = &[
     "meta",
     "tx",
@@ -31,6 +47,36 @@ pub enum StoreError {
     Layout,
     #[error("STORE_ALREADY_EXISTS")]
     Exists,
+    #[error("IO_FAILURE")]
+    Io(#[from] std::io::Error),
+    #[error("PROTOCOL_REJECTED: {0}")]
+    Core(#[from] cec_core::Error),
+    #[error("NATIVE_VERIFICATION_REJECTED: {0}")]
+    Crypto(#[from] cec_crypto::CryptoError),
+    #[error("CHECKPOINT_REJECTED: {0}")]
+    Ledger(#[from] cec_ledger::LedgerError),
+    #[error("STORE_INTEGRITY_FAILURE")]
+    Integrity,
+    #[error("SIGNING_HISTORY_UNAVAILABLE")]
+    HistoryUnavailable,
+    #[error("OWNER_ONLY_PERMISSIONS_REQUIRED")]
+    Permissions,
+    #[error("SIGNING_IDENTITY_LOCKED")]
+    Locked,
+    #[error("LOCAL_STORAGE_BOUND_EXCEEDED")]
+    Limit,
+    #[error("WRITER_CONFIGURATION_MISMATCH")]
+    Configuration,
+    #[error("SIGNING_HALTED")]
+    SigningHalted,
+    #[error("FAST_PATH_DISABLED")]
+    FastPathDisabled,
+    #[error("ARTIFACT_NOT_FOUND")]
+    NotFound,
+    #[error("VERIFICATION_QUEUE_FULL")]
+    Busy,
+    #[error("CHECKPOINT_REPLAY_MISMATCH")]
+    ReplayMismatch,
 }
 
 /// No database handle escapes this abstraction. The P2 writer will own one
@@ -49,6 +95,126 @@ fn options() -> Options {
 }
 
 impl Store {
+    fn receipt_page(
+        &self,
+        after: Option<cec_core::Id>,
+        limit: usize,
+    ) -> Result<ReceiptPage, StoreError> {
+        fn successor(mut id: cec_core::Id) -> Option<cec_core::Id> {
+            for byte in id.iter_mut().rev() {
+                if *byte != 255 {
+                    *byte += 1;
+                    return Some(id);
+                }
+                *byte = 0;
+            }
+            None
+        }
+        let cf = self.db.cf_handle("receipts").ok_or(StoreError::Layout)?;
+        let mut iter = self.db.raw_iterator_cf(cf);
+        if let Some(after) = after {
+            let Some(start) = successor(after) else {
+                return Ok((Vec::new(), None));
+            };
+            iter.seek(start);
+        } else {
+            iter.seek_to_first();
+        }
+        let mut rows = Vec::new();
+        let mut bytes = 0usize;
+        let mut last = None;
+        while iter.valid() && rows.len() < limit {
+            let key = iter.key().ok_or(StoreError::Integrity)?;
+            let value = iter.value().ok_or(StoreError::Integrity)?;
+            if key.len() != 64 || value.len() > codec::MAX_RECORD_BYTES {
+                return Err(StoreError::Integrity);
+            }
+            let tx: cec_core::Id = key[..32].try_into().map_err(|_| StoreError::Integrity)?;
+            if bytes
+                .checked_add(value.len() + 4)
+                .ok_or(StoreError::Limit)?
+                > 16 * 1024 * 1024
+            {
+                if rows.is_empty() {
+                    return Err(StoreError::Limit);
+                }
+                return Ok((rows, last));
+            }
+            bytes += value.len() + 4;
+            rows.push((tx, value.to_vec()));
+            last = Some(tx);
+            let Some(next) = successor(tx) else {
+                return Ok((rows, None));
+            };
+            // A seek bounds work even if one transaction has many variants.
+            iter.seek(next);
+        }
+        iter.status()?;
+        let next = if iter.valid() { last } else { None };
+        Ok((rows, next))
+    }
+    fn variants(
+        &self,
+        family: &str,
+        tx: &cec_core::Id,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, StoreError> {
+        let cf = self.db.cf_handle(family).ok_or(StoreError::Layout)?;
+        let mut out = Vec::new();
+        for item in self.db.iterator_cf(
+            cf,
+            rocksdb::IteratorMode::From(tx, rocksdb::Direction::Forward),
+        ) {
+            let (key, value) = item?;
+            if !key.starts_with(tx) {
+                break;
+            }
+            if key.len() != 64 || value.len() > codec::MAX_RECORD_BYTES {
+                return Err(StoreError::Integrity);
+            }
+            out.push(value.to_vec());
+            if out.len() == limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+    fn image(&self) -> Result<DatabaseImage, StoreError> {
+        let mut image = std::collections::BTreeMap::new();
+        for (index, name) in COLUMN_FAMILIES.iter().enumerate() {
+            let cf = self.db.cf_handle(name).ok_or(StoreError::Layout)?;
+            for item in self.db.iterator_cf(cf, rocksdb::IteratorMode::Start) {
+                let (key, value) = item?;
+                image.insert((index as u8, key.to_vec()), value.to_vec());
+            }
+        }
+        // No untracked data may hide in RocksDB's required default family.
+        if self
+            .db
+            .iterator(rocksdb::IteratorMode::Start)
+            .next()
+            .is_some()
+        {
+            return Err(StoreError::Integrity);
+        }
+        Ok(image)
+    }
+    fn write_records(
+        &mut self,
+        records: &[codec::Record],
+        seq: u64,
+        hash: cec_core::Id,
+    ) -> Result<(), StoreError> {
+        let mut marker = vec![1];
+        marker.extend(seq.to_le_bytes());
+        marker.extend(hash);
+        let mut writes = records
+            .iter()
+            .map(|r| Ok((r.family()?, r.key.as_slice(), r.value.as_slice())))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        writes.push(("meta", b"continuity", &marker));
+        self.write(&writes)
+    }
     /// Genesis-only creation; cannot silently recreate an old signer's missing DB.
     pub fn create(path: &Path) -> Result<Self, StoreError> {
         if path.exists() {
@@ -106,7 +272,10 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests;
+
+#[cfg(test)]
+mod foundation_tests {
     use super::*;
     #[test]
     fn real_database_sync_batch_lock_and_reopen() {

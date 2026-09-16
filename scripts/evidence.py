@@ -42,7 +42,7 @@ def main():
         "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "timeout_seconds": args.timeout,
         "resource_settings": {key: os.environ.get(key) for key in
-            ("CARGO_BUILD_JOBS", "RAYON_NUM_THREADS", "PROPTEST_RNG_SEED", "GOMAXPROCS")},
+            ("CARGO_BUILD_JOBS", "RAYON_NUM_THREADS", "PROPTEST_RNG_SEED", "GOMAXPROCS", "CEC_LEDGER_VECTOR_DIR")},
     }
     with log.open("xb") as output:
         process = subprocess.Popen(command, cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
