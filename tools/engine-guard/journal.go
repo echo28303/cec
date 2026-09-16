@@ -1,0 +1,174 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"syscall"
+)
+
+const journalSchema = "cec-native-signing-guard-v0"
+
+type identity struct {
+	Schema         string `json:"schema"`
+	Nonce          string `json:"nonce"`
+	Home           string `json:"home"`
+	GuardDirectory string `json:"guard_directory"`
+	PublicKey      string `json:"public_key"`
+	NodeID         string `json:"node_id"`
+	KeySHA256      string `json:"key_sha256"`
+	NodeKeySHA256  string `json:"node_key_sha256"`
+	InitialState   string `json:"initial_state_hex"`
+}
+type binding struct {
+	RunID              string `json:"run_id"`
+	CECConfigHash      string `json:"cec_config_hash"`
+	GenesisSHA256      string `json:"genesis_sha256"`
+	ChainID            string `json:"chain_id"`
+	ValidatorIndex     int32  `json:"validator_index"`
+	NativeConfigSHA256 string `json:"native_config_sha256"`
+}
+type intent struct {
+	Kind                string `json:"kind"`
+	Request             string `json:"request_hex"`
+	PreviousStateSHA256 string `json:"previous_state_sha256"`
+}
+type result struct {
+	IntentSequence uint64 `json:"intent_sequence"`
+	Response       string `json:"response_hex"`
+	NativeState    string `json:"native_state_hex"`
+}
+type rejection struct {
+	IntentSequence uint64 `json:"intent_sequence"`
+	StateSHA256    string `json:"state_sha256"`
+}
+type record struct {
+	Sequence uint64          `json:"sequence"`
+	Previous string          `json:"previous"`
+	Kind     string          `json:"kind"`
+	Data     json.RawMessage `json:"data"`
+}
+type journal struct {
+	file     *os.File
+	size     int64
+	sequence uint64
+	tip      string
+	disk     diskOps
+}
+
+func newJournal(f *os.File, d diskOps) *journal {
+	return &journal{file: f, tip: hex.EncodeToString(make([]byte, 32)), disk: d}
+}
+
+func (j *journal) read(accept func(record) error) error {
+	if _, err := j.file.Seek(0, io.SeekStart); err != nil {
+		return errors.New("journal seek")
+	}
+	for {
+		var frame [4]byte
+		n, err := io.ReadFull(j.file, frame[:])
+		if err == io.EOF && n == 0 {
+			break
+		}
+		if err != nil {
+			return errors.New("incomplete journal frame")
+		}
+		length := binary.BigEndian.Uint32(frame[:])
+		if length == 0 || length > maxPrivateFile || j.sequence >= maxRecords || j.size+int64(length)+36 > maxJournal {
+			return errors.New("journal bound")
+		}
+		raw := make([]byte, length)
+		var checksum [32]byte
+		if _, err = io.ReadFull(j.file, raw); err != nil {
+			return errors.New("incomplete journal record")
+		}
+		if _, err = io.ReadFull(j.file, checksum[:]); err != nil {
+			return errors.New("incomplete journal checksum")
+		}
+		actual := sha256.Sum256(raw)
+		if actual != checksum {
+			return errors.New("journal checksum")
+		}
+		var r record
+		if err = strictJSON(raw, &r); err != nil {
+			return err
+		}
+		canonical, err := json.Marshal(r)
+		if err != nil || !bytes.Equal(canonical, raw) || r.Sequence != j.sequence+1 || r.Previous != j.tip {
+			return errors.New("journal sequence/encoding")
+		}
+		if err = accept(r); err != nil {
+			return err
+		}
+		j.sequence = r.Sequence
+		j.tip = hex.EncodeToString(checksum[:])
+		j.size += int64(length) + 36
+	}
+	if j.sequence == 0 {
+		return errors.New("empty journal")
+	}
+	return sameNamedFile(j.file)
+}
+
+func (j *journal) append(kind string, data interface{}, stage string) (uint64, error) {
+	if err := sameNamedFile(j.file); err != nil {
+		return 0, err
+	}
+	s, err := j.file.Stat()
+	if err != nil || s.Size() != j.size {
+		return 0, errors.New("journal length changed")
+	}
+	body, err := json.Marshal(data)
+	if err != nil {
+		return 0, errors.New("journal payload encoding")
+	}
+	r := record{Sequence: j.sequence + 1, Previous: j.tip, Kind: kind, Data: body}
+	raw, err := json.Marshal(r)
+	if err != nil || len(raw) > maxPrivateFile || j.sequence >= maxRecords || j.size+int64(len(raw))+36 > maxJournal {
+		return 0, errors.New("journal append bound")
+	}
+	checksum := sha256.Sum256(raw)
+	frame := make([]byte, 4+len(raw)+32)
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(raw)))
+	copy(frame[4:], raw)
+	copy(frame[4+len(raw):], checksum[:])
+	if err = j.disk.barrier("before_" + stage + "_write"); err != nil {
+		return 0, err
+	}
+	n, err := j.disk.write(j.file, frame)
+	if err != nil || n != len(frame) {
+		return 0, errors.New("journal write failed")
+	}
+	if err = j.disk.barrier("after_" + stage + "_write"); err != nil {
+		return 0, err
+	}
+	if err = j.disk.barrier("before_" + stage + "_sync"); err != nil {
+		return 0, err
+	}
+	if err = j.disk.sync(j.file); err != nil {
+		return 0, errors.New("journal sync failed")
+	}
+	if err = sameNamedFile(j.file); err != nil {
+		return 0, err
+	}
+	if err = j.disk.barrier("after_" + stage + "_sync"); err != nil {
+		return 0, err
+	}
+	j.sequence = r.Sequence
+	j.tip = hex.EncodeToString(checksum[:])
+	j.size += int64(len(frame))
+	return r.Sequence, nil
+}
+
+func createPrivate(path string) (*os.File, error) {
+	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_APPEND|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, errors.New("fresh private file required")
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}

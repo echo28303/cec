@@ -367,6 +367,164 @@ fn native_startup_known_answers() {
     NativeCrypto::checked_new().unwrap();
 }
 
+/// Document 04 section 9 and document 11 section 3 require ciphertext replacement.
+/// Both donors are independently valid payments of distinct committed notes. Only
+/// public ciphertext material is exchanged; no secret or transaction bytes are logged.
+#[test]
+#[ignore = "real native proofs for two independently funded ciphertext-swap donors"]
+fn native_ciphertext_swaps_are_bound_by_every_authorization() {
+    let crypto = NativeCrypto::new();
+    let context = PaymentContext {
+        network_id: [1; 32],
+        config_hash: [2; 32],
+        profile_id: [3; 32],
+        fee: 1,
+    };
+    let owners = [generate_spending_key(), generate_spending_key()];
+    let owner_fvks = owners.map(|key| FullViewingKey::from(&key));
+    let recipients = [generate_spending_key(), generate_spending_key()];
+    let recipient_fvks = recipients.map(|key| FullViewingKey::from(&key));
+    let values = [100, 80];
+    let boot = [4; 32];
+    let genesis = crypto
+        .build_genesis(
+            &boot,
+            0,
+            &std::array::from_fn::<_, 2, _>(|i| {
+                PaymentOutput::new(owner_fvks[i].address_at(0_u32, Scope::External), values[i])
+            }),
+        )
+        .unwrap();
+    let genesis = crypto.verify_genesis(&genesis, &boot, 0, 180).unwrap();
+    let mut tree = CommitmentTree::default();
+    tree.append(genesis.commitments()).unwrap();
+    let root = tree.root();
+    let payments: [(Vec<u8>, usize); 2] = std::array::from_fn(|i| {
+        let funding = genesis.trial_decrypt(&owner_fvks[i].to_ivk(Scope::External));
+        assert_eq!(funding.len(), 1);
+        assert_eq!(funding[0].note.value().inner(), values[i]);
+        let bytes = crypto
+            .build_payment(
+                &context,
+                &[SpendInput {
+                    spending_key: owners[i],
+                    note: funding[0].note,
+                    path: tree.witness(funding[0].action_index as u64).unwrap(),
+                }],
+                &[PaymentOutput::new(
+                    recipient_fvks[i].address_at(0_u32, Scope::External),
+                    values[i] - context.fee,
+                )],
+                root,
+            )
+            .unwrap();
+        let verified = crypto
+            .verify_payment(&bytes, &context, &[root.to_bytes()])
+            .unwrap();
+        let received = verified.trial_decrypt(&recipient_fvks[i].to_ivk(Scope::External));
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].note.value().inner(), values[i] - context.fee);
+        // Native action shuffling means the useful output need not be action zero.
+        (bytes, received[0].action_index)
+    });
+    let originals = payments.each_ref().map(|(bytes, _)| {
+        let bundle = parse_bundle(&bytes[HEADER_BYTES..], 3).unwrap();
+        let digest = wallet_digest(&bytes[..HEADER_BYTES + BODY_BYTES]);
+        bundle.verify_proof(&crypto.verifying_key).unwrap();
+        for action in bundle.actions() {
+            action.rk().verify(&digest, action.authorization()).unwrap();
+        }
+        bundle
+            .binding_validating_key()
+            .verify(&digest, bundle.authorization().binding_signature())
+            .unwrap();
+        bundle
+    });
+    for action in originals[0].actions() {
+        assert!(
+            originals[1]
+                .actions()
+                .iter()
+                .all(|other| action.nullifier() != other.nullifier())
+        );
+    }
+    eprintln!(
+        "ciphertext-swap donors: two distinct funded inputs; both complete native payments and recipient decryptions PASS"
+    );
+
+    // Offsets within document 05's 820-byte action. The 42-byte body prefix is
+    // flags(1) + balance(8) + anchor(32) + action_count(1). Each exchange operates
+    // on the real recipient action identified by successful native decryption.
+    for (name, field) in [
+        ("ephemeral-key", 128..160),
+        ("encrypted-note", 160..740),
+        ("outgoing-ciphertext", 740..820),
+        ("complete-ciphertext", 128..820),
+    ] {
+        for target in 0..2 {
+            let donor = 1 - target;
+            let target_action = HEADER_BYTES + 42 + payments[target].1 * ACTION_BYTES;
+            let donor_action = HEADER_BYTES + 42 + payments[donor].1 * ACTION_BYTES;
+            let replaced = target_action + field.start..target_action + field.end;
+            let replacement = donor_action + field.start..donor_action + field.end;
+            let original = &payments[target].0;
+            let donor_bytes = &payments[donor].0[replacement];
+            assert!(original[replaced.clone()] != *donor_bytes);
+            let mut swapped = original.clone();
+            swapped[replaced.clone()].copy_from_slice(donor_bytes);
+            assert!(swapped[..replaced.start] == original[..replaced.start]);
+            assert!(swapped[replaced.end..] == original[replaced.end..]);
+            assert!(swapped[replaced] == *donor_bytes);
+
+            // Canonical native decoding and the unchanged genuine proof must
+            // still succeed: rejection is specifically authorization binding,
+            // not invalid field encodings, an anchor mismatch, or a bad proof.
+            let parsed = parse_bundle(&swapped[HEADER_BYTES..], 3).unwrap();
+            assert!(effects(&parsed) == effects(&originals[target]));
+            assert!(
+                parsed.authorization().proof().as_ref()
+                    == originals[target].authorization().proof().as_ref()
+            );
+            parsed.verify_proof(&crypto.verifying_key).unwrap();
+            let old_digest = wallet_digest(&original[..HEADER_BYTES + BODY_BYTES]);
+            let new_digest = wallet_digest(&swapped[..HEADER_BYTES + BODY_BYTES]);
+            assert!(old_digest != new_digest);
+            for action in parsed.actions() {
+                action
+                    .rk()
+                    .verify(&old_digest, action.authorization())
+                    .unwrap();
+                assert!(
+                    action
+                        .rk()
+                        .verify(&new_digest, action.authorization())
+                        .is_err()
+                );
+            }
+            parsed
+                .binding_validating_key()
+                .verify(&old_digest, parsed.authorization().binding_signature())
+                .unwrap();
+            assert!(
+                parsed
+                    .binding_validating_key()
+                    .verify(&new_digest, parsed.authorization().binding_signature())
+                    .is_err()
+            );
+            assert_eq!(
+                crypto
+                    .verify_payment(&swapped, &context, &[root.to_bytes()])
+                    .err(),
+                Some(CryptoError::InvalidAuthorization)
+            );
+            eprintln!(
+                "ciphertext-swap {name} donor={donor} target={target} bytes={}: canonical parse PASS; native proof PASS; action signatures rejected=2; binding rejected; adapter=InvalidAuthorization",
+                field.len()
+            );
+        }
+    }
+}
+
 #[test]
 fn profile_startup_rejects_absent_mismatched_key_and_lock() {
     let artifacts = ProfileArtifacts::embedded();

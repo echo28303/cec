@@ -291,3 +291,19 @@ block/commit response and a 16 MiB checkpoint page, with at most 16 entries per
 page; this wallet requests one. A resource-limit or unavailable-data error keeps
 the operation unresolved. Preserve its data and report the exact fixed error
 code instead of treating a smaller scan or omitted entry as successful replay.
+## Explicit native and privacy-test invocations
+
+The normal wallet native suite can include its real-proof test while excluding
+the separately configured export scan:
+
+```sh
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test --release --locked -p cec-wallet --lib -- --include-ignored --skip privacy_scan_tests::actual_stopped_synthetic_run_wallet_privacy_scan --test-threads=1
+```
+
+The ignored actual-wallet privacy scan requires a strict owner-only plan for a
+validated synthetic `.local` run and its exact public export allowlist. Invoke
+that test alone, with `CEC_WALLET_PRIVACY_SCAN_PLAN` naming the private plan and
+`--exact --ignored --test-threads=1`. It fails closed when the plan is absent.
+A general `--include-ignored` command without that plan must not be reported as
+successful privacy validation. The scan is compiled only into the test harness;
+it provides no production key-export API and never changes wallet history.

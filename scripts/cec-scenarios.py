@@ -114,7 +114,8 @@ class Scenario:
             return None
         require(completed.returncode == 0, "WALLET_" + command.upper() + "_FAILED")
         value = json.loads(completed.stdout)
-        self.event("wallet_command", command=command, duration_ns=duration)
+        public = {"state": value.get("state")} if command in ["send", "receive", "retry", "scan"] else {}
+        self.event("wallet_command", command=command, duration_ns=duration, **public)
         return value
 
     def payment_request(self, wallet, amount, label):
@@ -154,7 +155,7 @@ class Scenario:
         self.checked("RECIPIENT_INITIALLY_UNFUNDED", all(int(v) == 0 for v in before["balances_atomic"].values()))
         first = self.payment_request("recipient", 40, "first")
         second = self.payment_request("bob", 17, "second")
-        # Start immediately after a committed block; the editable six-second
+        # Start immediately after a committed block; the editable fifteen-second
         # local timer leaves time to observe the receipt before next checkpoint.
         height = self.request(0, "get_health")["height"]
         self.wait(lambda: self.request(0, "get_health"), lambda x: x["height"] > height,

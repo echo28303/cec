@@ -483,16 +483,46 @@ fn native_wallet_receipts_pending_restore_full_scan_and_respend() {
     let seed_backup = root.join("alice-seed.age");
     alice.export_seed(&seed_backup).unwrap();
     let request = PaymentRequest::from_address(&bob_address, &network, 60).unwrap();
-    let submission = alice.prepare_payment(&crypto, &request).unwrap();
+    let mut timings = WalletTimings::new(started);
+    let submission = alice
+        .prepare_payment_with_timings(&crypto, &request, &mut timings)
+        .unwrap();
+    let public_timing_bytes = serde_json::to_vec(&timings.public_json().unwrap()).unwrap();
+    let wallet_stages = timings
+        .stages()
+        .map(|(_, t)| t.unwrap())
+        .collect::<Vec<_>>();
+    let native_stages = timings
+        .native()
+        .stages()
+        .map(|(_, t)| t.unwrap())
+        .collect::<Vec<_>>();
+    assert!(wallet_stages.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert!(native_stages.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert!(timings.tx_id() == Some(submission.tx_id()));
+    assert!(
+        timings.offset(WalletStage::JournalSyncComplete).unwrap()
+            <= timings.offset(WalletStage::PrepareComplete).unwrap()
+    );
     assert!(alice.disk.operations[0].inputs.len() == 2);
     let original = submission.bytes().to_vec();
     let tx = *submission.tx_id();
     assert!(alice.retry(&tx).unwrap().bytes() == original);
     assert!(alice.balances().unwrap().pending == 100 && alice.balances().unwrap().spendable == 0);
     assert!(matches!(
-        alice.prepare_payment(&crypto, &request),
+        alice.prepare_payment_with_timings(&crypto, &request, &mut timings),
         Err(WalletError::Insufficient)
     ));
+    assert!(timings.offset(WalletStage::PrepareStarted).is_some());
+    assert!(timings.offset(WalletStage::JournalSyncComplete).is_none());
+    assert!(
+        timings
+            .native()
+            .stages()
+            .all(|(_, offset)| offset.is_none())
+    );
+    assert!(timings.tx_id().is_none());
+    assert!(alice.retry(&tx).unwrap().bytes() == original);
     let finalized = receipt(&ledger, &original, &keys);
     let mut malformed = finalized.clone();
     malformed.push(0);
@@ -513,6 +543,7 @@ fn native_wallet_receipts_pending_restore_full_scan_and_respend() {
     assert!(bob.balances().unwrap().final_not_yet_spendable == 0);
     bob.receive_final(&crypto, &finalized, Some(&request))
         .unwrap();
+    assert!(!bob.received_spendability(&tx, &request).unwrap());
     assert!(matches!(
         bob.receive_checkpointed(&tx, &request),
         Err(WalletError::Receipt)
@@ -539,6 +570,31 @@ fn native_wallet_receipts_pending_restore_full_scan_and_respend() {
     // file. The only plaintext secret file is the documented age identity.
     let seed_hex = Zeroizing::new(hex::encode(alice.disk.seed));
     let viewing_hex = Zeroizing::new(hex::encode(alice.viewing_key().unwrap().to_bytes()));
+    for forbidden in [
+        seed_hex.as_bytes(),
+        viewing_hex.as_bytes(),
+        alice_address.as_bytes(),
+        bob_address.as_bytes(),
+    ] {
+        assert!(
+            !public_timing_bytes
+                .windows(forbidden.len())
+                .any(|w| w == forbidden)
+        );
+    }
+    assert!(
+        !public_timing_bytes
+            .windows(32)
+            .any(|w| w == alice.disk.seed)
+    );
+    for input in &alice.disk.operations[0].inputs {
+        let encoded = hex::encode(input);
+        assert!(
+            !public_timing_bytes
+                .windows(encoded.len())
+                .any(|w| w == encoded.as_bytes())
+        );
+    }
     for file in [&seed_backup, &journal, &root.join("alice/wallet.age")] {
         let data = fs::read(file).unwrap();
         assert!(
@@ -594,6 +650,15 @@ fn native_wallet_receipts_pending_restore_full_scan_and_respend() {
         wallet.scan_verified(&crypto, &ledger).unwrap();
     }
     bob.receive_checkpointed(&tx, &request).unwrap();
+    assert!(bob.received_spendability(&tx, &request).unwrap());
+    assert!(matches!(
+        bob.received_spendability(&tx, &wrong_amount),
+        Err(WalletError::Request)
+    ));
+    assert!(matches!(
+        bob.received_spendability(&tx, &wrong_receiver),
+        Err(WalletError::Request)
+    ));
     assert!(matches!(
         bob.receive_checkpointed(&tx, &wrong_amount),
         Err(WalletError::Request)
@@ -607,10 +672,43 @@ fn native_wallet_receipts_pending_restore_full_scan_and_respend() {
             && bob.balances().unwrap().final_not_yet_spendable == 0
     );
     assert!(alice.balances().unwrap().spendable == 39 && alice.balances().unwrap().pending == 0);
+    let change_address = address::encode_address(
+        &network,
+        &alice
+            .notes
+            .values()
+            .find(|note| note.origin == tx && note.note.value().inner() == 39)
+            .unwrap()
+            .note
+            .recipient(),
+    )
+    .unwrap();
+    let change_request = PaymentRequest::from_address(&change_address, &network, 39).unwrap();
+    // An existing, fully verified outgoing journal entry that created this
+    // change did not itself spend the newly received change note.
+    assert!(
+        !alice
+            .received_spent_by(&crypto, &tx, &change_request, &tx)
+            .unwrap()
+    );
     assert!(
         recovered.balances().unwrap().guarded == 39 && recovered.balances().unwrap().spendable == 0
     );
     let next = bob.prepare_payment(&crypto, &onward).unwrap();
+    assert!(!bob.received_spendability(&tx, &request).unwrap());
+    assert!(
+        bob.received_spent_by(&crypto, &tx, &request, next.tx_id())
+            .unwrap()
+    );
+    assert!(!bob.received_spent_by(&crypto, &tx, &request, &tx).unwrap());
+    assert!(matches!(
+        bob.received_spent_by(&crypto, &tx, &wrong_amount, next.tx_id()),
+        Err(WalletError::Request)
+    ));
+    assert!(matches!(
+        bob.received_spent_by(&crypto, &tx, &wrong_receiver, next.tx_id()),
+        Err(WalletError::Request)
+    ));
     let onward_receipt = receipt(&ledger, next.bytes(), &keys);
     // Receiver requires the newer eligible history before accepting its anchor.
     assert!(
@@ -629,6 +727,11 @@ fn native_wallet_receipts_pending_restore_full_scan_and_respend() {
     commit_component(&crypto, &mut ledger, &onward_receipt);
     bob.scan_verified(&crypto, &ledger).unwrap();
     carol.scan_verified(&crypto, &ledger).unwrap();
+    assert!(!bob.received_spendability(&tx, &request).unwrap());
+    assert!(
+        bob.received_spent_by(&crypto, &tx, &request, next.tx_id())
+            .unwrap()
+    );
     assert!(bob.balances().unwrap().pending == 0 && bob.balances().unwrap().spendable == 0);
     assert!(carol.balances().unwrap().spendable == 59);
     let latest = root.join("alice-complete.age");
@@ -711,5 +814,232 @@ fn native_wallet_receipts_pending_restore_full_scan_and_respend() {
     eprintln!(
         "wallet native component PASS: genuine proofs, RC/PC, exact retry, encrypted recovery, guarded seed restore, full scan and re-spend; {:?}; signed-engine integration remains separate",
         started.elapsed()
+    );
+}
+
+#[test]
+#[ignore = "five real native proofs and encrypted wallet IO for explicit consolidation"]
+fn native_four_note_consolidation_waits_for_each_committed_witness() {
+    let root = scratch();
+    let crypto = NativeCrypto::new();
+    let keys = (0..4).map(|_| fresh_signing_key()).collect::<Vec<_>>();
+    let raw = descriptor(&keys);
+    let descriptor = NetworkDescriptor::parse(&raw).unwrap();
+    let network = descriptor.network_id();
+    let profile = descriptor.profile_id();
+    let alice_dir = root.join("consolidating-wallet");
+    let mut alice = Wallet::create(
+        &alice_dir,
+        &root.join("consolidating-keyring"),
+        network,
+        profile,
+    )
+    .unwrap();
+    let mut bob = Wallet::create(
+        &root.join("recipient-wallet"),
+        &root.join("recipient-keyring"),
+        network,
+        profile,
+    )
+    .unwrap();
+    let mut outputs = Vec::new();
+    for _ in 0..4 {
+        let receiver = alice.receiver().unwrap();
+        outputs.push(PaymentOutput::new(
+            address::decode_address(&receiver, &network).unwrap(),
+            20,
+        ));
+    }
+    let genesis = generate_genesis(&crypto, &descriptor, &outputs).unwrap();
+    let mut ledger =
+        Ledger::initialize(&crypto, &raw, &genesis.metadata, &genesis.bundles).unwrap();
+    for wallet in [&mut alice, &mut bob] {
+        wallet
+            .initialize_genesis(&crypto, &ledger, ledger.genesis_hash())
+            .unwrap();
+    }
+    let funding_nullifiers = alice.notes.keys().copied().collect::<Vec<_>>();
+    assert!(funding_nullifiers.len() == 4);
+    assert!(alice.balances().unwrap().spendable == 80);
+    assert!(bob.balances().unwrap().spendable == 0);
+
+    // The final amount needs all four original notes. Explicit ordinary
+    // self-payments merge 20+20 -> 39, then 39+20 -> 58, paying the fixed fee
+    // each time. Only after both checkpoints can 58+20 pay 76 with change 1.
+    let target = PaymentRequest::from_address(&bob.receiver().unwrap(), &network, 76).unwrap();
+    let consolidation = [39, 58].map(|amount| {
+        PaymentRequest::from_address(&alice.receiver().unwrap(), &network, amount).unwrap()
+    });
+    let before = fs::read(alice_dir.join("wallet.age")).unwrap();
+    assert!(matches!(
+        alice.prepare_payment(&crypto, &target),
+        Err(WalletError::Consolidation)
+    ));
+    assert!(alice.disk.operations.is_empty());
+    assert!(fs::read(alice_dir.join("wallet.age")).unwrap() == before);
+
+    // This is an application-component history, not a signed CometBFT chain.
+    // Every fresh replay still verifies the genuine genesis, proofs, native
+    // authorizations and both strict certificates through production Ledger.
+    // No VerifiedReplay token or public-wallet scan bypass is introduced.
+    let replay = |receipts: &[Vec<u8>], expected: &Ledger| {
+        let mut replayed =
+            Ledger::initialize(&crypto, &raw, &genesis.metadata, &genesis.bundles).unwrap();
+        for receipt in receipts {
+            commit_component(&crypto, &mut replayed, receipt);
+        }
+        assert!(replayed.height() == expected.height());
+        assert!(replayed.state_hash() == expected.state_hash());
+        assert!(replayed.root() == expected.root());
+        assert!(replayed.commitments() == expected.commitments());
+        assert!(replayed.spends() == expected.spends());
+        assert!(replayed.accepted_roots() == expected.accepted_roots());
+        replayed
+    };
+    let mut receipts = Vec::new();
+    let mut prepared_payments: Vec<Submission> = Vec::new();
+    for (step, request) in consolidation.iter().enumerate() {
+        let submission = alice.prepare_payment(&crypto, request).unwrap();
+        let tx = *submission.tx_id();
+        let operation = alice.disk.operations.last().unwrap();
+        assert!(operation.inputs.len() == 2);
+        assert!(operation.bytes == submission.bytes());
+        assert!(alice.retry(&tx).unwrap().bytes() == submission.bytes());
+        if step > 0 {
+            assert!(
+                alice
+                    .received_spent_by(
+                        &crypto,
+                        prepared_payments[step - 1].tx_id(),
+                        &consolidation[step - 1],
+                        &tx,
+                    )
+                    .unwrap()
+            );
+        }
+        let finalized = receipt(&ledger, submission.bytes(), &keys);
+        alice
+            .receive_final(&crypto, &finalized, Some(request))
+            .unwrap();
+        assert!(!alice.received_spendability(&tx, request).unwrap());
+        let received = alice.notes.values().find(|note| note.origin == tx).unwrap();
+        assert!(received.state == NoteState::FinalNotYetSpendable);
+        assert!(received.position.is_none());
+        assert!(
+            ledger
+                .tree()
+                .witness(ledger.tree().len() + received.action as u64)
+                .is_err()
+        );
+        let dependent = consolidation.get(step + 1).unwrap_or(&target);
+        let before = fs::read(alice_dir.join("wallet.age")).unwrap();
+        assert!(matches!(
+            alice.prepare_payment(&crypto, dependent),
+            Err(WalletError::Insufficient)
+        ));
+        assert!(fs::read(alice_dir.join("wallet.age")).unwrap() == before);
+        assert!(alice.retry(&tx).unwrap().bytes() == submission.bytes());
+
+        let mut entry = Vec::new();
+        put_bytes(&mut entry, &finalized).unwrap();
+        let prepared = ledger
+            .prepare(&crypto, ledger.height() + 1, &[entry])
+            .unwrap();
+        // A valid prepared proposal has not committed its output position.
+        assert!(!alice.received_spendability(&tx, request).unwrap());
+        assert!(matches!(
+            alice.prepare_payment(&crypto, dependent),
+            Err(WalletError::Insufficient)
+        ));
+        ledger.activate(&prepared).unwrap();
+        // Advancing a separate ledger does not update the wallet's accepted
+        // history or assign it a committed witness. The scan is mandatory.
+        assert!(!alice.received_spendability(&tx, request).unwrap());
+        assert!(matches!(
+            alice.prepare_payment(&crypto, dependent),
+            Err(WalletError::Insufficient)
+        ));
+        assert!(fs::read(alice_dir.join("wallet.age")).unwrap() == before);
+        receipts.push(finalized);
+        ledger = replay(&receipts, &ledger);
+        alice.scan_verified(&crypto, &ledger).unwrap();
+        assert!(alice.received_spendability(&tx, request).unwrap());
+        let received = alice.notes.values().find(|note| note.origin == tx).unwrap();
+        let position = received.position.unwrap();
+        assert!(received.state == NoteState::Spendable);
+        assert!(ledger.commitments()[position as usize] == received.commitment);
+        assert!(
+            ledger
+                .tree()
+                .witness(position)
+                .unwrap()
+                .root(received.note.commitment().into())
+                .to_bytes()
+                == ledger.root()
+        );
+        assert!(alice.pending_ids().count() == 0);
+        assert!(alice.retry(&tx).unwrap().bytes() == submission.bytes());
+        if step == 0 {
+            // Three notes remain. A direct final payment is still too wide.
+            assert!(matches!(
+                alice.prepare_payment(&crypto, &target),
+                Err(WalletError::Consolidation)
+            ));
+        }
+        prepared_payments.push(submission);
+        eprintln!(
+            "consolidation step {step}: exact retry PASS; dependent spend rejected after receipt, proposal, and commit before scan; fresh application replay and committed witness PASS"
+        );
+    }
+
+    let final_payment = alice.prepare_payment(&crypto, &target).unwrap();
+    assert!(alice.disk.operations.last().unwrap().inputs.len() == 2);
+    assert!(
+        alice
+            .received_spent_by(
+                &crypto,
+                prepared_payments[1].tx_id(),
+                &consolidation[1],
+                final_payment.tx_id(),
+            )
+            .unwrap()
+    );
+    let finalized = receipt(&ledger, final_payment.bytes(), &keys);
+    bob.scan_verified(&crypto, &ledger).unwrap();
+    bob.receive_final(&crypto, &finalized, Some(&target))
+        .unwrap();
+    assert!(
+        !bob.received_spendability(final_payment.tx_id(), &target)
+            .unwrap()
+    );
+    commit_component(&crypto, &mut ledger, &finalized);
+    receipts.push(finalized);
+    ledger = replay(&receipts, &ledger);
+    for wallet in [&mut alice, &mut bob] {
+        wallet.scan_verified(&crypto, &ledger).unwrap();
+    }
+    assert!(
+        bob.received_spendability(final_payment.tx_id(), &target)
+            .unwrap()
+    );
+    assert!(alice.balances().unwrap().spendable == 1);
+    assert!(bob.balances().unwrap().spendable == 76);
+    assert!(alice.pending_ids().count() == 0);
+    assert!(ledger.height() == 3 && ledger.issued() == 80 && ledger.burned() == 3);
+    assert!(
+        funding_nullifiers
+            .iter()
+            .all(|nullifier| ledger.spends().contains_key(nullifier))
+    );
+    assert!(alice.disk.operations.len() == 3);
+    assert!(
+        alice
+            .disk
+            .operations
+            .iter()
+            .all(|operation| operation.inputs.len() == 2)
+    );
+    eprintln!(
+        "four-note consolidation component PASS: two explicit self-payments, three checkpoint transitions with fresh full replay, five genuine proofs, all operations at most two real inputs; signed-network consolidation NOT_RUN"
     );
 }

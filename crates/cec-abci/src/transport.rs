@@ -22,6 +22,10 @@ use tendermint_proto::v0_38::abci::{Request, Response, request, response};
 pub const MAX_ABCI_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_ABCI_CONNECTIONS: usize = 8;
 
+#[cfg(test)]
+#[path = "transport_dispatch_tests.rs"]
+mod genuine_dispatch_tests;
+
 #[derive(Clone, Copy, Debug)]
 pub struct TransportLimits {
     pub max_frame_bytes: usize,

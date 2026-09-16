@@ -1,6 +1,9 @@
 //! Wallet process composition. HTTP returns public evidence; only the pinned
 //! native observer and independent CEC replay can make notes spendable.
-use crate::{PaymentRequest, Submission, Wallet, WalletError, secret_store};
+use crate::{
+    CommandStage, CommandTimings, PaymentRequest, Submission, Wallet, WalletError, secret_store,
+    timings::command_mark,
+};
 use cec_abci::{genesis::ApplicationGenesis, observer::VerifiedReplay};
 use cec_api::{ArtifactKind, Code, Request, http::post_blocking};
 use cec_core::Id;
@@ -374,11 +377,23 @@ fn success(value: Value) -> Outcome {
     }
 }
 
-fn submit(config: &Config, submission: Submission) -> Outcome {
+fn submit(
+    config: &Config,
+    submission: Submission,
+    mut timings: Option<&mut CommandTimings>,
+) -> Outcome {
     let tx = hex::encode(submission.tx_id());
-    let result = config.request(&Request::SubmitPayment {
+    if let Some(timings) = timings.as_deref_mut() {
+        timings.set_tx(*submission.tx_id());
+    }
+    let request = Request::SubmitPayment {
         payment_b64: cec_api::encode(submission.bytes()),
-    });
+    };
+    // This is the client HTTP-attempt boundary, after durable preparation. It
+    // makes no claim about first wire byte, remote receipt, or finality.
+    command_mark(&mut timings, CommandStage::SubmitRequestStarted);
+    let result = config.request(&request);
+    command_mark(&mut timings, CommandStage::SubmitRequestComplete);
     let (admitted, code) = match result {
         Ok(value)
             if value["tx_id_hex"].as_str() == Some(&tx)
@@ -428,7 +443,35 @@ fn done(values: &BTreeMap<&str, &str>) -> Result<()> {
 }
 
 pub fn run(args: &[String]) -> Result<Outcome> {
+    run_inner(args, None)
+}
+
+/// Execute the same CLI composition with an explicit in-process observer. The
+/// caller owns persistence/export of the safe trace; default stdout is unchanged.
+/// A recorder is reset for each invocation and retains reached stages on errors.
+pub fn run_with_timings(args: &[String], timings: &mut CommandTimings) -> Result<Outcome> {
+    timings.begin();
+    let result = run_inner(args, Some(timings));
+    let (succeeded, error) = match &result {
+        Ok(outcome) => (
+            outcome.exit_code == 0,
+            outcome
+                .value
+                .get("code")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ),
+        Err(error) => (false, Some(error.to_string())),
+    };
+    timings.finish(succeeded, error);
+    result
+}
+
+fn run_inner(args: &[String], mut timings: Option<&mut CommandTimings>) -> Result<Outcome> {
     let (command, rest) = args.split_first().ok_or(CliError::Command)?;
+    if let Some(timings) = timings.as_deref_mut() {
+        timings.command(command);
+    }
     let mut options = parse_options(rest)?;
     match command.as_str() {
         "create" => {
@@ -470,7 +513,7 @@ pub fn run(args: &[String]) -> Result<Outcome> {
                 .num_threads(config.proof_threads)
                 .build()
                 .map_err(|_| CliError::Limit)?;
-            pool.install(|| configured(command, options, &config))
+            pool.install(|| configured(command, options, &config, timings))
         }
         _ => Err(CliError::Command),
     }
@@ -480,6 +523,7 @@ fn configured(
     command: &str,
     mut options: BTreeMap<&str, &str>,
     config: &Config,
+    mut timings: Option<&mut CommandTimings>,
 ) -> Result<Outcome> {
     // Validate all syntax before opening or writing private state.
     let output = if command == "export" {
@@ -513,7 +557,9 @@ fn configured(
         None
     };
     done(&options)?;
+    command_mark(&mut timings, CommandStage::WalletOpenStarted);
     let mut wallet = Wallet::open(&config.wallet_dir, &config.keyring_dir)?;
+    command_mark(&mut timings, CommandStage::WalletOpenComplete);
     if command == "address" {
         return Ok(success(json!({"address":wallet.receiver()?})));
     }
@@ -527,16 +573,24 @@ fn configured(
             json!({"state":"ENCRYPTED_BACKUP_CREATED", "kind":kind}),
         ));
     }
+    command_mark(&mut timings, CommandStage::BootstrapStarted);
     let genesis = config.bootstrap()?;
+    command_mark(&mut timings, CommandStage::BootstrapComplete);
     wallet.check_network(genesis.ledger())?;
     if command == "retry" {
         config.network(&genesis)?;
-        return Ok(submit(config, wallet.retry(&tx.ok_or(CliError::Command)?)?));
+        return Ok(submit(
+            config,
+            wallet.retry(&tx.ok_or(CliError::Command)?)?,
+            timings,
+        ));
     }
     let request = request
         .map(|path| payment_request(path, &genesis.ledger().context().network))
         .transpose()?;
+    command_mark(&mut timings, CommandStage::HistorySyncStarted);
     let height = synchronize(&mut wallet, config, &genesis, offline)?;
+    command_mark(&mut timings, CommandStage::HistorySyncComplete);
     let crypto = genesis.crypto();
     match command {
         "scan" => Ok(success(
@@ -553,23 +607,35 @@ fn configured(
                 "GUARDED_SEED_RECOVERY":balances.guarded.to_string()},
                 "pending_tx_ids":wallet.pending_ids().map(hex::encode).collect::<Vec<_>>() })))
         }
-        "send" => Ok(submit(
-            config,
-            wallet.prepare_payment(&crypto, &request.ok_or(CliError::Command)?)?,
-        )),
+        "send" => {
+            let request = request.ok_or(CliError::Command)?;
+            let submission = if let Some(timings) = timings.as_deref_mut() {
+                wallet.prepare_payment_with_timings(&crypto, &request, &mut timings.preparation)?
+            } else {
+                wallet.prepare_payment(&crypto, &request)?
+            };
+            Ok(submit(config, submission, timings))
+        }
         "receive" => {
             let tx = tx.ok_or(CliError::Command)?;
             if genesis.ledger().descriptor().mode() == Mode::BftControl {
+                command_mark(&mut timings, CommandStage::RecipientVerificationStarted);
                 wallet.receive_checkpointed(&tx, request.as_ref().ok_or(CliError::Command)?)?;
+                command_mark(&mut timings, CommandStage::RecipientVerificationComplete);
+                if let Some(timings) = timings.as_deref_mut() {
+                    timings.set_tx(tx);
+                }
                 return Ok(success(
                     json!({"tx_id_hex":hex::encode(tx),"state":"CHECKPOINTED",
                     "checkpoint_height_verified":height}),
                 ));
             }
+            command_mark(&mut timings, CommandStage::ReceiptFetchStarted);
             let value = config.request(&Request::GetArtifact {
                 tx_id_hex: hex::encode(tx),
                 kind: ArtifactKind::Receipt,
             })?;
+            command_mark(&mut timings, CommandStage::ReceiptFetchComplete);
             if remote_id(&value, "tx_id_hex")? != tx || value["kind"].as_str() != Some("receipt") {
                 return Err(CliError::Evidence);
             }
@@ -577,8 +643,13 @@ fn configured(
                 text(&value, "artifact_b64")?,
                 genesis.ledger().descriptor().limits().max_frame_bytes,
             )?;
+            command_mark(&mut timings, CommandStage::RecipientVerificationStarted);
             if wallet.receive_final(&crypto, &receipt, request.as_ref())? != tx {
                 return Err(CliError::Evidence);
+            }
+            command_mark(&mut timings, CommandStage::RecipientVerificationComplete);
+            if let Some(timings) = timings {
+                timings.set_tx(tx);
             }
             let state = if wallet
                 .ledger
@@ -647,5 +718,33 @@ mod tests {
         assert!(
             serde_json::from_str::<LocalRequest>(r#"{"address":"unused","amount":1.0}"#).is_err()
         );
+    }
+
+    #[test]
+    fn opt_in_in_process_timings_preserve_partial_failure_without_private_arguments() {
+        let canary = "PUBLIC_SYNTHETIC_PRIVATE_ARGUMENT_CANARY";
+        let args = [canary, "--request", canary].map(str::to_owned);
+        let mut trace = CommandTimings::new(std::time::Instant::now());
+        let plain = run(&args).err().unwrap().to_string();
+        let observed = run_with_timings(&args, &mut trace)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(plain == observed);
+        assert!(trace.succeeded() == Some(false));
+        assert!(trace.offset(CommandStage::Started).is_some());
+        assert!(trace.offset(CommandStage::Finished) >= trace.offset(CommandStage::Started));
+        assert!(trace.offset(CommandStage::SubmitRequestStarted).is_none());
+        let value = trace.public_json().unwrap();
+        assert!(value["command"] == "invalid");
+        assert!(value["tx_id_hex"].is_null());
+        assert!(value["offsets_ns"]["native_proof_complete"].is_null());
+        assert!(!serde_json::to_string(&value).unwrap().contains(canary));
+        trace.set_tx([42; 32]);
+        trace.mark(CommandStage::SubmitRequestComplete);
+        assert!(run_with_timings(&[], &mut trace).is_err());
+        assert!(trace.tx_id().is_none());
+        assert!(trace.offset(CommandStage::SubmitRequestComplete).is_none());
+        assert!(trace.public_json().unwrap()["command"].is_null());
     }
 }

@@ -1,5 +1,6 @@
 //! Fixed corrected Orchard V2 adapter for CEC. No alternate verifier or mock mode.
 //! Wallet secrets are native objects and deliberately excluded from Debug and Serde.
+mod timings;
 use incrementalmerkletree::{Hashable, Level};
 use nonempty::NonEmpty;
 use orchard::{
@@ -16,6 +17,7 @@ use orchard::{
 use rand_core::{CryptoRng, OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+pub use timings::{NativeBuildStage, NativeBuildTimings};
 
 pub use orchard::{
     Address, Note,
@@ -35,6 +37,11 @@ pub const TREE_DEPTH: u8 = 32;
 pub const TREE_CAPACITY: u64 = 1_u64 << TREE_DEPTH;
 const VERSION: BundleVersion = BundleVersion::orchard_v2();
 const CIRCUIT: OrchardCircuitVersion = OrchardCircuitVersion::FixedPostNu6_2;
+
+struct BundlePolicy {
+    anchor: Anchor,
+    flags: u8,
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CryptoError {
@@ -482,7 +489,19 @@ impl NativeCrypto {
         outputs: &[PaymentOutput],
         anchor: Anchor,
     ) -> Result<Vec<u8>> {
-        self.build(context, inputs, outputs, anchor, &mut OsRng)
+        self.build(context, inputs, outputs, anchor, &mut OsRng, None)
+    }
+    /// Same production path and RNG as build_payment. Only optional monotonic
+    /// observations differ; partial stages remain available when building fails.
+    pub fn build_payment_with_timings(
+        &self,
+        context: &PaymentContext,
+        inputs: &[SpendInput],
+        outputs: &[PaymentOutput],
+        anchor: Anchor,
+        timings: &mut NativeBuildTimings,
+    ) -> Result<Vec<u8>> {
+        self.build(context, inputs, outputs, anchor, &mut OsRng, Some(timings))
     }
     fn build(
         &self,
@@ -491,7 +510,11 @@ impl NativeCrypto {
         outputs: &[PaymentOutput],
         anchor: Anchor,
         rng: &mut (impl RngCore + CryptoRng),
+        mut timings: Option<&mut NativeBuildTimings>,
     ) -> Result<Vec<u8>> {
+        if let Some(timings) = timings.as_deref_mut() {
+            timings.begin();
+        }
         let header = context.header_bytes()?;
         if inputs.len() > ACTIONS || outputs.len() > ACTIONS {
             return Err(CryptoError::Build);
@@ -505,22 +528,28 @@ impl NativeCrypto {
         if input_total - output_total != i128::from(context.fee) {
             return Err(CryptoError::InvalidFee);
         }
-        self.build_bundle(inputs, outputs, anchor, 3, rng, |unsigned| {
-            let mut u = header.to_vec();
-            u.extend_from_slice(unsigned);
-            wallet_digest(&u)
-        })
-        .and_then(|body| {
-            let mut bytes = header.to_vec();
-            bytes.extend_from_slice(&body);
-            let parsed = parse_bundle(&body, 3)?;
-            if *parsed.value_balance()
-                != i64::try_from(context.fee).map_err(|_| CryptoError::InvalidFee)?
-            {
-                return Err(CryptoError::InvalidFee);
-            }
-            Ok(bytes)
-        })
+        let body = self.build_bundle(
+            inputs,
+            outputs,
+            BundlePolicy { anchor, flags: 3 },
+            rng,
+            |unsigned| {
+                let mut u = header.to_vec();
+                u.extend_from_slice(unsigned);
+                wallet_digest(&u)
+            },
+            timings.as_deref_mut(),
+        )?;
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(&body);
+        let parsed = parse_bundle(&body, 3)?;
+        if *parsed.value_balance()
+            != i64::try_from(context.fee).map_err(|_| CryptoError::InvalidFee)?
+        {
+            return Err(CryptoError::InvalidFee);
+        }
+        timings::mark(&mut timings, NativeBuildStage::Complete);
+        Ok(bytes)
     }
     pub fn build_genesis(
         &self,
@@ -531,25 +560,29 @@ impl NativeCrypto {
         self.build_bundle(
             &[],
             outputs,
-            Anchor::empty_tree(),
-            2,
+            BundlePolicy {
+                anchor: Anchor::empty_tree(),
+                flags: 2,
+            },
             &mut OsRng,
             |unsigned| hash("GENESIS-AUTH", &[boot_id, &index.to_le_bytes(), unsigned]),
+            None,
         )
     }
     fn build_bundle(
         &self,
         inputs: &[SpendInput],
         outputs: &[PaymentOutput],
-        anchor: Anchor,
-        flags: u8,
+        policy: BundlePolicy,
         rng: &mut (impl RngCore + CryptoRng),
         digest: impl FnOnce(&[u8]) -> [u8; 32],
+        mut timings: Option<&mut NativeBuildTimings>,
     ) -> Result<Vec<u8>> {
         if inputs.len() > ACTIONS || outputs.len() > ACTIONS {
             return Err(CryptoError::Build);
         }
-        let flags = Flags::from_byte(flags, VERSION).ok_or(CryptoError::Build)?;
+        timings::mark(&mut timings, NativeBuildStage::UnsignedStarted);
+        let flags = Flags::from_byte(policy.flags, VERSION).ok_or(CryptoError::Build)?;
         let mut builder = Builder::new(
             BundleType::Transactional {
                 bundle_required: true,
@@ -557,7 +590,7 @@ impl NativeCrypto {
             },
             VERSION,
             flags,
-            anchor,
+            policy.anchor,
         )
         .map_err(|_| CryptoError::Build)?;
         let mut signing_keys = Vec::with_capacity(inputs.len());
@@ -585,12 +618,16 @@ impl NativeCrypto {
         if unsigned.actions().len() != ACTIONS || unsigned.circuit_version() != CIRCUIT {
             return Err(CryptoError::Build);
         }
+        timings::mark(&mut timings, NativeBuildStage::UnsignedComplete);
+        timings::mark(&mut timings, NativeBuildStage::ProofStarted);
         let proven = unsigned
             .create_proof(&self.proving_key, &mut *rng)
             .map_err(|_| CryptoError::Build)?;
+        timings::mark(&mut timings, NativeBuildStage::ProofComplete);
         // Upstream does not expose the proof inside InProgress. Clone and authorize once
         // only in memory to obtain the proof bytes. These temporary signatures are dropped;
         // the final signatures below authorize the exact completed proof-bearing CEC body.
+        timings::mark(&mut timings, NativeBuildStage::AuthorizationStarted);
         let preview = proven
             .clone()
             .apply_signatures(&mut *rng, [0; 32], &signing_keys)
@@ -601,6 +638,7 @@ impl NativeCrypto {
             .map_err(|_| CryptoError::Build)?;
         let mut bytes = body;
         append_signatures(&mut bytes, &bundle);
+        timings::mark(&mut timings, NativeBuildStage::AuthorizationComplete);
         Ok(bytes)
     }
 }

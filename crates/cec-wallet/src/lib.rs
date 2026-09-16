@@ -2,6 +2,8 @@
 //! the independently verified full checkpoint history, never a server status.
 pub mod address;
 pub mod cli;
+mod timings;
+pub use timings::{CommandStage, CommandTimings, WalletStage, WalletTimings};
 mod secret_store;
 
 use cec_abci::observer::VerifiedReplay;
@@ -560,11 +562,141 @@ impl Wallet {
         Ok(())
     }
 
+    /// Read-only eligibility of the exact received outputs, after this wallet's
+    /// independently verified scan. Aggregate balance or API status is insufficient.
+    pub fn received_spendability(&self, tx: &Id, request: &PaymentRequest) -> Result<bool> {
+        self.healthy()?;
+        let ledger = self.ledger.as_ref().ok_or(WalletError::NotSynchronized)?;
+        if !ledger.applied().contains_key(tx) {
+            return Ok(false);
+        }
+        self.receive_checkpointed(tx, request)?;
+        let fvk = self.viewing_key()?;
+        let root = ledger.tree().root();
+        for note in self
+            .notes
+            .values()
+            .filter(|note| note.origin == *tx && note.note.recipient() == request.receiver)
+        {
+            if note.state != NoteState::Spendable || ledger.spends().contains_key(&note.nullifier) {
+                return Ok(false);
+            }
+            let Some(position) = note.position else {
+                return Ok(false);
+            };
+            let index = usize::try_from(position).map_err(|_| WalletError::Note)?;
+            let commitment = ExtractedNoteCommitment::from(note.note.commitment());
+            if commitment.to_bytes() != note.commitment
+                || note.note.nullifier(&fvk).to_bytes() != note.nullifier
+                || ledger.commitments().get(index) != Some(&note.commitment)
+            {
+                return Err(WalletError::Note);
+            }
+            let witness = ledger
+                .tree()
+                .witness(position)
+                .map_err(|_| WalletError::Note)?;
+            if witness.root(commitment) != root {
+                return Err(WalletError::Note);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Correlate an exact received output with this wallet's durable outgoing
+    /// real-input journal. True proves prepared consumption, not outgoing finality.
+    /// Private nullifiers, notes and witnesses never leave this read-only method.
+    pub fn received_spent_by(
+        &self,
+        crypto: &NativeCrypto,
+        received_tx: &Id,
+        request: &PaymentRequest,
+        outgoing_tx: &Id,
+    ) -> Result<bool> {
+        self.healthy()?;
+        self.store.check_current()?;
+        let ledger = self.ledger.as_ref().ok_or(WalletError::NotSynchronized)?;
+        if !ledger.applied().contains_key(received_tx) {
+            return Ok(false);
+        }
+        self.receive_checkpointed(received_tx, request)?;
+        let Some(operation) = self.disk.operations.iter().find(|p| &p.tx == outgoing_tx) else {
+            return Ok(false);
+        };
+        let payment = crypto
+            .verify_payment(
+                &operation.bytes,
+                &ledger.payment_context(),
+                ledger.accepted_roots(),
+            )
+            .map_err(|_| WalletError::Artifact)?;
+        if payment.tx_id() != outgoing_tx
+            || operation.inputs.is_empty()
+            || operation.inputs.iter().collect::<BTreeSet<_>>().len() != operation.inputs.len()
+            || operation
+                .inputs
+                .iter()
+                .any(|nf| !payment.nullifiers().contains(nf))
+        {
+            return Err(WalletError::Artifact);
+        }
+        let fvk = self.viewing_key()?;
+        let root = ledger.tree().root();
+        let mut linked = false;
+        for note in self
+            .notes
+            .values()
+            .filter(|note| note.origin == *received_tx && note.note.recipient() == request.receiver)
+        {
+            let position = note.position.ok_or(WalletError::Note)?;
+            let index = usize::try_from(position).map_err(|_| WalletError::Note)?;
+            let commitment = ExtractedNoteCommitment::from(note.note.commitment());
+            let nullifier = note.note.nullifier(&fvk).to_bytes();
+            if commitment.to_bytes() != note.commitment
+                || nullifier != note.nullifier
+                || ledger.commitments().get(index) != Some(&note.commitment)
+                || ledger
+                    .tree()
+                    .witness(position)
+                    .map_err(|_| WalletError::Note)?
+                    .root(commitment)
+                    != root
+            {
+                return Err(WalletError::Note);
+            }
+            linked |= note.note.value().inner() > 0 && operation.inputs.contains(&nullifier);
+        }
+        Ok(linked)
+    }
+
     pub fn prepare_payment(
         &mut self,
         crypto: &NativeCrypto,
         request: &PaymentRequest,
     ) -> Result<Submission> {
+        self.prepare_payment_inner(crypto, request, None)
+    }
+
+    /// The same durable production operation with optional public stage clocks.
+    /// Failed attempts retain partial observations; tracing never unlocks inputs.
+    pub fn prepare_payment_with_timings(
+        &mut self,
+        crypto: &NativeCrypto,
+        request: &PaymentRequest,
+        timings: &mut WalletTimings,
+    ) -> Result<Submission> {
+        self.prepare_payment_inner(crypto, request, Some(timings))
+    }
+
+    fn prepare_payment_inner(
+        &mut self,
+        crypto: &NativeCrypto,
+        request: &PaymentRequest,
+        mut timings: Option<&mut WalletTimings>,
+    ) -> Result<Submission> {
+        if let Some(timings) = timings.as_deref_mut() {
+            timings.begin();
+        }
         self.healthy()?;
         if request.network != self.disk.network {
             return Err(WalletError::Network);
@@ -617,18 +749,34 @@ impl Wallet {
         if next.operations.len() >= MAX_OPERATIONS {
             return Err(WalletError::Limit);
         }
-        let bytes = crypto
-            .build_payment(
+        timings::wallet_mark(&mut timings, WalletStage::InputsAndWitnessesReady);
+        let bytes = if let Some(timings) = timings.as_deref_mut() {
+            crypto.build_payment_with_timings(
+                &ledger.payment_context(),
+                &inputs,
+                &outputs,
+                ledger.tree().root(),
+                &mut timings.native,
+            )
+        } else {
+            crypto.build_payment(
                 &ledger.payment_context(),
                 &inputs,
                 &outputs,
                 ledger.tree().root(),
             )
-            .map_err(|_| WalletError::Crypto)?;
+        }
+        .map_err(|_| WalletError::Crypto)?;
+        timings::wallet_mark(&mut timings, WalletStage::NativeBuildReturned);
+        timings::wallet_mark(&mut timings, WalletStage::LocalVerificationStarted);
         let payment = crypto
             .verify_payment(&bytes, &ledger.payment_context(), ledger.accepted_roots())
             .map_err(|_| WalletError::Crypto)?;
+        timings::wallet_mark(&mut timings, WalletStage::LocalVerificationComplete);
         let tx = *payment.tx_id();
+        if let Some(timings) = timings.as_deref_mut() {
+            timings.set_tx(tx);
+        }
         if input_nullifiers
             .iter()
             .any(|nf| !payment.nullifiers().contains(nf))
@@ -641,10 +789,14 @@ impl Wallet {
             inputs: input_nullifiers.clone(),
             state: OperationState::Pending,
         });
+        timings::wallet_mark(&mut timings, WalletStage::JournalSyncStarted);
         self.persist(next)?;
+        timings::wallet_mark(&mut timings, WalletStage::JournalSyncComplete);
         for nf in input_nullifiers {
             self.notes.get_mut(&nf).ok_or(WalletError::Note)?.state = NoteState::Pending;
         }
+        timings::wallet_mark(&mut timings, WalletStage::PendingInputsInstalled);
+        timings::wallet_mark(&mut timings, WalletStage::PrepareComplete);
         Ok(Submission { tx, bytes })
     }
 
@@ -948,5 +1100,7 @@ fn increment_diversifier(index: &mut [u8; 11]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod privacy_scan_tests;
 #[cfg(test)]
 mod tests;

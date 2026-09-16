@@ -143,6 +143,23 @@ class DriverGuards(unittest.TestCase):
         redirect = lab.NoRedirect()
         self.assertIsNone(redirect.redirect_request(None, None, 302, "redirect", {}, "https://example.invalid"))
 
+    def test_direct_application_experiment_cannot_launch_a_native_validator(self):
+        run = self.minimal_run()
+        lab.write_new(self.path / "LOCAL-APP-TEST.json", b'{"scope":"direct ABCI test only"}')
+        before = (self.path / "processes.json").read_bytes()
+        with patch.object(run, "spawn", side_effect=AssertionError("no process may start")):
+            with self.assertRaisesRegex(lab.LabError, "APPLICATION_ONLY_TEST_HISTORY_HAS_NO_NATIVE_CHAIN"):
+                run.start()
+        self.assertEqual((self.path / "processes.json").read_bytes(), before)
+        with run.lock():
+            pass
+        # The optional wrapper cannot turn a direct application experiment into
+        # an authorized native chain either. This assertion starts no process.
+        run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
+        with patch.object(run, "spawn", side_effect=AssertionError("no guarded process may start")):
+            with self.assertRaisesRegex(lab.LabError, "APPLICATION_ONLY_TEST_HISTORY_HAS_NO_NATIVE_CHAIN"):
+                run.start()
+
     def test_native_missing_malformed_and_stopped_changed_state_reject(self):
         run = self.minimal_run()
         operator = run.manifest["validators"][0]
@@ -171,6 +188,134 @@ class DriverGuards(unittest.TestCase):
         state_path.write_bytes(initial)
         with self.assertRaisesRegex(lab.LabError, "NATIVE_SIGNING_STATE_REGRESSION"):
             run.native_preflight(operator)
+
+    def test_engine_guard_candidate_cannot_supply_its_own_trust(self):
+        candidate = self.path / "unreviewed-candidate.json"
+        lab.write_new(candidate, lab.encoded({"schema": "cec-native-engine-guard-candidate-v0",
+            "status": "COMPONENT_TESTS_PASS", "binary": str(self.path / "must-not-open"),
+            "binary_sha256": lab.GUARD_BINARY_SHA256, "upstream_commit": lab.GUARD_UPSTREAM_COMMIT,
+            "original_engine_lock_sha256": lab.GUARD_ORIGINAL_LOCK_SHA256}))
+        with self.assertRaisesRegex(lab.LabError, "UNREVIEWED_ENGINE_GUARD_CANDIDATE"):
+            lab.reviewed_guard_candidate(candidate)
+
+    def test_final_freeze_keeps_guarded_native_secret_keys_at_exact_0600(self):
+        validators = [{"operator_id": "v000"}, {"operator_id": "v003"}]
+        native_keys = [f"validators/{node['operator_id']}/comet-home/config/{name}"
+                       for node in validators for name in ["priv_validator_key.json", "node_key.json"]]
+        for path in native_keys:
+            with self.subTest(path=path):
+                self.assertEqual(lab.immutable_file_mode(path, True, validators), 0o600)
+                self.assertEqual(lab.immutable_file_mode(path, False, validators), 0o400)
+        for path in ["manifest.json", "manifest.sha256", "engine-guard-candidate.json", "original-engine-lock.json",
+                     "validators/v000/node.json", "validators/v000/native-provisioning.json",
+                     "validators/v000/comet-home/config/genesis.json", "validators/v000/comet-home/config/config.toml",
+                     "validators/v999/comet-home/config/node_key.json", "elsewhere/node_key.json"]:
+            with self.subTest(path=path):
+                self.assertEqual(lab.immutable_file_mode(path, True, validators), 0o400)
+
+    def test_engine_guard_checks_frozen_binary_and_original_lock_pins(self):
+        candidate, executable, original = (self.path / name for name in ["candidate.json", "candidate-bin", "original.json"])
+        lab.write_new(executable, b"explicit public synthetic non-executable test bytes")
+        lab.write_new(original, lab.encoded({"engine": {"commit": lab.GUARD_UPSTREAM_COMMIT,
+                                                     "binary_sha256": lab.GUARD_ORIGINAL_BINARY_SHA256}}))
+        lab.write_new(candidate, lab.encoded({"schema": "cec-native-engine-guard-candidate-v0",
+            "status": "COMPONENT_TESTS_PASS", "binary": str(self.path / "unused-source-location"),
+            "binary_sha256": lab.GUARD_BINARY_SHA256, "upstream_commit": lab.GUARD_UPSTREAM_COMMIT,
+            "original_engine_lock_sha256": lab.GUARD_ORIGINAL_LOCK_SHA256}))
+        actual_digest = lab.digest
+        # Isolate the second trust boundary after the lock digest. No synthetic
+        # binary is executed, and this is not candidate verification evidence.
+        with patch.object(lab, "digest", side_effect=lambda path: lab.GUARD_CANDIDATE_SHA256
+                          if path == candidate else actual_digest(path)):
+            with self.assertRaisesRegex(lab.LabError, "ENGINE_GUARD_BINARY_PIN_MISMATCH"):
+                lab.reviewed_guard_candidate(candidate, executable, original)
+        with patch.object(lab, "digest", side_effect=lambda path: lab.GUARD_CANDIDATE_SHA256 if path == candidate
+                          else lab.GUARD_BINARY_SHA256 if path == executable else actual_digest(path)):
+            with self.assertRaisesRegex(lab.LabError, "ENGINE_GUARD_ORIGINAL_LOCK_MISMATCH"):
+                lab.reviewed_guard_candidate(candidate, executable, original)
+
+    def test_original_and_guarded_launch_arguments_are_distinct_and_frozen(self):
+        run = self.minimal_run()
+        operator = run.manifest["validators"][0]
+        operator["node_config"] = "validators/v000/node.json"
+        run.manifest["binaries"] = {"engine": {"file": "bin/cometbft"}, "engine_guard": {"file": "bin/cec-engine-guard"},
+                                    "node": {"file": "bin/cec-node"}}
+        self.assertEqual(run.launch_arguments(operator, "engine"),
+                         [str(self.path / "bin/cometbft"), "start", "--home", str(self.path / operator["engine_home"])])
+        node_arguments = [str(self.path / "bin/cec-node"), "--config", str(self.path / operator["node_config"])]
+        self.assertEqual(run.launch_arguments(operator, "node"), node_arguments)
+        run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
+        operator["native_guard_directory"] = "validators/v000/native-guard"
+        self.assertEqual(run.launch_arguments(operator, "engine"), [str(self.path / "bin/cec-engine-guard"),
+            "start", "--home", str(self.path / operator["engine_home"]), "--guard-dir", str(self.path / operator["native_guard_directory"]),
+            "--run-id", self.run_id, "--cec-config-hash", "synthetic", "--genesis-sha256", "synthetic"])
+        self.assertEqual(run.launch_arguments(operator, "node"), node_arguments)
+        with self.assertRaisesRegex(lab.LabError, "UNKNOWN_RUN_PROCESS_KIND"):
+            run.launch_arguments(operator, "replacement-signer")
+
+    def test_original_initializer_must_retain_every_provisioned_private_file(self):
+        run = self.minimal_run()
+        home = self.path / run.manifest["validators"][0]["engine_home"]
+        guard = home.parent / "native-guard"
+        lab.new_directory(guard)
+        lab.write_new(guard / "owner.lock", b"")
+        lab.write_new(guard / "journal.bin", b"explicit synthetic journal; no native signer uses this fixture")
+        before = lab.provisioned_native_files(home, guard)
+        lab.require_provision_retained(before, home, guard)
+        paths = [home / "config/priv_validator_key.json", home / "config/node_key.json",
+                 home / "data/priv_validator_state.json", guard / "journal.bin", guard / "owner.lock"]
+        for path in paths:
+            with self.subTest(file=path.name):
+                original = path.read_bytes()
+                path.write_bytes(original + b" ")
+                with self.assertRaises(lab.LabError):
+                    lab.require_provision_retained(before, home, guard)
+                path.write_bytes(original)
+                lab.require_provision_retained(before, home, guard)
+        # Even identical bytes from a replacement file are not the original
+        # provisioned inode. Preserve both files in this private test run.
+        state = home / "data/priv_validator_state.json"
+        state.rename(state.with_suffix(".retained"))
+        lab.write_new(state, state.with_suffix(".retained").read_bytes())
+        with self.assertRaisesRegex(lab.LabError, "NATIVE_INITIALIZER_REPLACED_PROVISIONED_IDENTITY"):
+            lab.require_provision_retained(before, home, guard)
+
+    def test_guarded_manifest_cannot_downgrade_to_original_launcher(self):
+        run = self.minimal_run()
+        run.manifest["validators"][0]["native_guard_directory"] = "validators/v000/native-guard"
+        lab.atomic_json(self.path / "manifest.json", run.manifest)
+        (self.path / "manifest.sha256").write_text(lab.digest(self.path / "manifest.json"))
+        with self.assertRaisesRegex(lab.LabError, "RUN_ENGINE_GUARD_DOWNGRADE"):
+            lab.Run(self.path)
+        run.manifest["guarded_engine"] = {"schema": "self-selected-unreviewed"}
+        lab.atomic_json(self.path / "manifest.json", run.manifest)
+        (self.path / "manifest.sha256").write_text(lab.digest(self.path / "manifest.json"))
+        with self.assertRaisesRegex(lab.LabError, "RUN_ENGINE_GUARD_PROVENANCE"):
+            lab.Run(self.path)
+
+    def test_guarded_private_journal_has_stopped_and_hot_observation_checks(self):
+        run = self.minimal_run()
+        operator = run.manifest["validators"][0]
+        operator["native_guard_directory"] = "validators/v000/native-guard"
+        run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
+        directory = self.path / operator["native_guard_directory"]
+        lab.new_directory(directory)
+        lab.write_new(directory / "owner.lock", b"")
+        journal = directory / "journal.bin"
+        lab.write_new(journal, b"explicit synthetic completed journal")
+        initial = journal.read_bytes()
+        run.save_native_guard(operator, run.native_state(operator), False, "synthetic_stopped_journal")
+        journal.write_bytes(initial + b"x")
+        with self.assertRaisesRegex(lab.LabError, "NATIVE_STOPPED_JOURNAL_CHANGED"):
+            run.native_preflight(operator)
+        journal.write_bytes(initial)
+        run.save_native_guard(operator, run.native_state(operator), True, "synthetic_hot_journal")
+        for changed in [initial[:-1], b"X" + initial[1:]]:
+            journal.write_bytes(changed)
+            with self.assertRaisesRegex(lab.LabError, "NATIVE_GUARD_JOURNAL_REGRESSION"):
+                run.native_preflight(operator)
+        journal.write_bytes(initial)
+        self.assertEqual(run.native_preflight(operator)["private_journal"]["sha256"], lab.digest(journal))
 
 
 if __name__ == "__main__":

@@ -32,7 +32,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     hint::black_box,
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Command,
@@ -65,6 +65,18 @@ fn nanos(start: Instant) -> Result<u64> {
 }
 fn sha(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+fn file_sha(path: &Path) -> Result<String> {
+    let mut file = stage(File::open(path), "open executing binary")?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 65536];
+    loop {
+        let count = stage(file.read(&mut buffer), "hash executing binary")?;
+        if count == 0 {
+            return Ok(hex::encode(hash.finalize()));
+        }
+        hash.update(&buffer[..count]);
+    }
 }
 fn private_dir(path: &Path) -> Result<()> {
     stage(
@@ -649,7 +661,7 @@ fn run() -> Result<()> {
         hashes: BTreeMap::new(),
     };
     let sources = sources();
-    let executable_hash = sha(&stage(fs::read("/proc/self/exe"), "hash executing binary")?);
+    let executable_hash = file_sha(Path::new("/proc/self/exe"))?;
     let commit = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(&workspace)

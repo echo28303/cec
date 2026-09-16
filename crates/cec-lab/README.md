@@ -46,9 +46,9 @@ links remain private and are excluded from reports. Local timers, worker budgets
 and endpoint choices never enter the signed CEC descriptor.
 
 The sample selects four validators, fee one atomic unit, two 100-unit genesis
-notes each for Alice and Bob, and an initially unfunded recipient. Its six-second
+notes each for Alice and Bob, and an initially unfunded recipient. Its fifteen-second
 checkpoint timer gives the vertical/outage scenarios time to observe a verified
-receipt before checkpoint inclusion; a two-second timer can miss that required
+receipt before checkpoint inclusion; two- and six-second timers can miss that required
 observation window. The timer is a local experiment setting. The sample selects
 two wallet proof threads, one proof/verification/collector worker and one Go
 worker per validator, with bounded queues. Change `validator_count` to one or
