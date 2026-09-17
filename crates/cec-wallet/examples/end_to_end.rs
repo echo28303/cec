@@ -41,6 +41,13 @@ pub fn concurrent_driver_main() -> ExitCode {
     concurrent_driver::main_entry()
 }
 
+#[path = "note_shapes/mod.rs"]
+mod note_shapes;
+
+pub fn note_shapes_main(economic: bool) -> ExitCode {
+    note_shapes::main_entry(economic)
+}
+
 const MAX_PLAN: usize = 64 * 1024;
 const MAX_CONFIG: usize = 64 * 1024;
 const MAX_RESPONSE: usize = 32 * 1024 * 1024;

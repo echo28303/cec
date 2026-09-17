@@ -13,6 +13,8 @@ mod work;
 #[cfg(test)]
 mod low_disk_tests;
 #[cfg(test)]
+mod never_committed_root_tests;
+#[cfg(test)]
 mod private_output_tests;
 
 use cec_api::{Code, Request, Response, Result};

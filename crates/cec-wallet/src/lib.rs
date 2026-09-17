@@ -2,6 +2,9 @@
 //! the independently verified full checkpoint history, never a server status.
 pub mod address;
 pub mod cli;
+/// Explicit wallet-private assertions for the bounded native note-shape example.
+/// This is not a node API, transaction constructor, or alternate verifier.
+pub mod note_shapes;
 mod timings;
 pub use timings::{CommandStage, CommandTimings, WalletStage, WalletTimings};
 mod secret_store;
