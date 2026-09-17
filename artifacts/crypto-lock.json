@@ -1,7 +1,9 @@
 {
+  "bundle_selector": "BundleVersion::ironwood_v3",
   "cargo_lock_sha256": "5893c9e049e3442332616ead725a868ad06c71280d8ec4ee209f393a5d537a46",
-  "circuit_version": "FixedPostNu6_2",
-  "compatibility_report_sha256": "a54c201bbe107947b4752b299f961053c8324016991c5c18b9d4ad364ffc9ba3",
+  "circuit_version": "PostNu6_3",
+  "compatibility_report_path": "cec-support/reports/P0-ironwood-crypto-01.md",
+  "compatibility_report_sha256": "c727b7b5e5c1625efcf1eab9dc44b609b926352d3ab321300a0a09380603fa0f",
   "dependencies": [
     {
       "checksum_or_commit": "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de",
@@ -79,19 +81,28 @@
     "zcash_note_encryption@0.4.2/alloc",
     "zcash_note_encryption@0.4.2/default"
   ],
+  "genesis_flags": 6,
   "native_empty_root_hex": "ae2935f1dfd8a24aed7c70df7de3a668eb7a49b1319880dde2bbd9031ae5d82f",
-  "negative_vector_sha256": "65b0ba01274ecfa8ad13941b3c4e5fb13ede6472afeaf03dda784fdf2ae15936",
-  "positive_vector_sha256": "753eb0337bf5756fa0b9a3b96bce01f9f498610007c848361599f83e9c64cbf7",
-  "profile_name": "CEC-ORCHARD-FIXED-V2",
+  "negative_vector_sha256": "a7f862c858f54b4031af88fdd7fc4abce28c35c8baba7a22beff1cc8cb2d50da",
+  "note_version": "V3",
+  "payment_flags": 7,
+  "positive_vector_sha256": "746c4c995cf02d29af63ca14524ef1010c7e7eb05fffaa77602fec3fed00c15d",
+  "profile_name": "CEC-IRONWOOD-V3",
   "proof_length_bytes": 7264,
-  "protocol_version": "V2",
+  "protocol_version": "V3",
+  "qualification_evidence_sha256": {
+    "independent_encoding": "505efee6d0474bde1aed8e86dddb95daa4a4d0579ab389b93fe82b2454624e64",
+    "key_export": "ec504c1ea1f65e4c3d48ddfa9b42dce36007374631756b4d7dce3aa64d82b1e1",
+    "native_vectors": "42426729f1e066b8be94af27e9a9e87b5b413c7ab4160751ebb7d6c10cc7d8d6",
+    "profile_facts": "ac1a1ccb550ba52ef0f034462af7b46c44320d847a2a8666a46fb66acf1fe640"
+  },
   "rust_toolchain": "rustc 1.98.1 (48a229cea 2026-09-01)\nbinary: rustc\ncommit-hash: 48a229ceaefd4985c50990b14116b6d856af0985\ncommit-date: 2026-09-01\nhost: x86_64-unknown-linux-gnu\nrelease: 1.98.1\nLLVM version: 22.1.8",
-  "schema_version": "cec-crypto-lock-v0",
+  "schema_version": "cec-crypto-lock-v1",
   "status": "VERIFIED_LOCAL",
   "validator_signature": "Ed25519-strict-individual",
-  "value_pool": "Orchard",
+  "value_pool": "Ironwood",
   "verification_key_fingerprint": {
-    "method": "sha256-cec-orchard-vk-canonical-v1",
-    "value_hex": "879fa0731e286769d1a42efe22888139fd46b8025178254f968100efd13ddf8d"
+    "method": "sha256-cec-ironwood-vk-canonical-v1",
+    "value_hex": "c271fb29e25d3a16290593e93e3d8a5bb2c167ae4e0d087f4691429fb0a2f387"
   }
 }

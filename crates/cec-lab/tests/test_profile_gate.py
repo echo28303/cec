@@ -1,0 +1,338 @@
+"""Active-profile launch boundary, with public synthetic metadata only.
+
+The compiled identity subprocess is mocked; no generator, prover, native engine,
+wallet or signing identity is executed/created by this component suite. Synthetic
+VERIFIED_LOCAL strings exercise the parser and are not artifact qualification.
+"""
+import copy
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import uuid
+
+REPOSITORY = Path(__file__).resolve().parents[3]
+os.environ["CEC_LAB_REPOSITORY"] = str(REPOSITORY)
+loader = importlib.machinery.SourceFileLoader("cec_lab_profile_gate_test", str(REPOSITORY / "scripts/cec-lab"))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+lab = importlib.util.module_from_spec(spec)
+loader.exec_module(lab)
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def snapshot(directory):
+    return {str(path.relative_to(directory)): sha(path.read_bytes())
+            for path in directory.rglob("*") if path.is_file()}
+
+
+class ProfileGate(unittest.TestCase):
+    def setUp(self):
+        os.umask(0o077)
+        self.root = REPOSITORY / ".local" / ("lab-profile-gate-test-" + uuid.uuid4().hex)
+        self.root.mkdir(mode=0o700)
+        (self.root / "artifacts").mkdir(mode=0o700)
+        (self.root / ".local").mkdir(mode=0o700)
+        self.root_patch = patch.object(lab, "ROOT", self.root)
+        self.root_patch.start()
+        self.addCleanup(self.root_patch.stop)
+        self.put(self.root / "RUN-SENTINEL.json", {"scope": "public synthetic profile parser/launcher component",
+            "no_native_or_signing": True, "never_launch_as_node": True})
+        self.make_profile(self.root / "artifacts", self.root / "Cargo.lock")
+        self.generator = self.root / "synthetic-generator-not-executable"
+        self.generator.write_bytes(b"public synthetic compiled-identity stand-in; never executed")
+        self.identity = {"schema": "cec-lab-profile-identity-v1", "profile_name": lab.ACTIVE_PROFILE_NAME,
+            "profile_id_hex": "55" * 32,
+            "artifact_sha256": lab.profile_artifact_hashes(self.root / "artifacts", self.root / "Cargo.lock"),
+            "driver_sha256": lab.digest(Path(lab.__file__))}
+        self.output = lab.encoded(self.identity)
+
+    def put(self, path, value):
+        path.write_bytes(lab.encoded(value))
+
+    def make_profile(self, directory, cargo, name="CEC-IRONWOOD-V3", status="VERIFIED_LOCAL"):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        profile = {"profile_name": name, "scope": "public synthetic parser fixture, not native qualification"}
+        key = b"public synthetic verification key"
+        cargo_bytes = b"public synthetic Cargo lock"
+        self.put(directory / "crypto-profile.json", profile)
+        (directory / "verification-key.bin").write_bytes(key)
+        cargo.write_bytes(cargo_bytes)
+        self.put(directory / "crypto-lock.json", {"profile_name": name, "status": status,
+            "verification_key_fingerprint": {"value_hex": sha(key)}, "cargo_lock_sha256": sha(cargo_bytes)})
+
+    def result(self, value=None, **changes):
+        return SimpleNamespace(**{"returncode": 0, "stdout": self.output if value is None else lab.encoded(value),
+                                  "stderr": b"", **changes})
+
+    def query(self):
+        return lab.reference_profile_identity(self.generator, lab.digest(self.generator))
+
+    def make_run(self):
+        path = self.root / ".local/run"
+        path.mkdir(mode=0o700)
+        (path / "profile").mkdir(mode=0o700)
+        (path / "bin").mkdir(mode=0o700)
+        for name in lab.PROFILE_FILES:
+            source = self.root / "Cargo.lock" if name == "Cargo.lock" else self.root / "artifacts" / name
+            (path / "profile" / name).write_bytes(source.read_bytes())
+        (path / "bin/cec-lab").write_bytes(self.generator.read_bytes())
+        (path / "bin/cec-lab-driver.py").write_bytes(Path(lab.__file__).read_bytes())
+        self.put(path / "generated-public.json", {"profile_id_hex": self.identity["profile_id_hex"],
+                                                  "config_hash_hex": "66" * 32})
+        self.put(path / "network-descriptor.json", {"profile_id_hex": self.identity["profile_id_hex"]})
+        self.put(path / "app-state.json", {"crypto_profile_descriptor_hex":
+                                          (path / "profile/crypto-profile.json").read_bytes().hex()})
+        sentinel = {"schema": "cec-lab-run-v0", "canonical_path": str(path), "run_id": "77" * 16}
+        self.put(path / "RUN-SENTINEL.json", sentinel)
+        (path / "operation.lock").write_bytes(b"")
+        manifest = {"schema": "cec-lab-manifest-v0", "run_id": sentinel["run_id"],
+            "sentinel_sha256": lab.digest(path / "RUN-SENTINEL.json"),
+            "profile_id_hex": self.identity["profile_id_hex"], "config_hash_hex": "66" * 32,
+            "driver_sha256": self.identity["driver_sha256"], "validators": [{"operator_id": "v000"}],
+            "immutable_files_sha256": {str(item.relative_to(path)): lab.digest(item)
+                                       for item in path.rglob("*") if item.is_file()},
+            "binaries": {"generator": {"file": "bin/cec-lab", "sha256": lab.digest(path / "bin/cec-lab")},
+                         "driver": {"file": "bin/cec-lab-driver.py", "sha256": self.identity["driver_sha256"]}}}
+        self.put(path / "manifest.json", manifest)
+        (path / "manifest.sha256").write_text(lab.digest(path / "manifest.json") + "\n")
+        self.put(path / "processes.json", {"run_id": sentinel["run_id"],
+            "manifest_sha256": lab.digest(path / "manifest.json"), "processes": []})
+        return lab.Run(path)
+
+    def test_exact_identity_query_has_no_mutation_and_executes_the_hashed_fd(self):
+        before = snapshot(self.root)
+        def respond(argv, **options):
+            self.assertEqual(argv, [str(self.generator), "__profile_identity"])
+            self.assertEqual(options["timeout"], 30)
+            descriptor = options["pass_fds"][0]
+            self.assertEqual(options["executable"], f"/proc/self/fd/{descriptor}")
+            self.assertEqual(os.fstat(descriptor).st_ino, self.generator.stat().st_ino)
+            self.assertEqual(options["env"]["RAYON_NUM_THREADS"], "1")
+            return self.result()
+        with patch.object(lab.subprocess, "run", side_effect=respond) as command:
+            value, record, raw = self.query()
+        self.assertEqual(value, self.identity)
+        self.assertEqual(record["binary_sha256"], lab.digest(self.generator))
+        self.assertEqual(record["log_sha256"], sha(raw))
+        self.assertEqual(raw, self.output)
+        command.assert_called_once()
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_old_and_unqualified_root_profiles_refuse_before_query(self):
+        for name, status in [("CEC-ORCHARD-FIXED-V2", "VERIFIED_LOCAL"),
+                             (lab.ACTIVE_PROFILE_NAME, "UNVERIFIED"),
+                             (lab.ACTIVE_PROFILE_NAME, None)]:
+            with self.subTest(name=name, status=status):
+                self.make_profile(self.root / "artifacts", self.root / "Cargo.lock", name, status)
+                before = snapshot(self.root)
+                with patch.object(lab.subprocess, "run") as command:
+                    with self.assertRaisesRegex(lab.LabError, "^ACTIVE_QUALIFIED_PROFILE_REQUIRED$"):
+                        self.query()
+                command.assert_not_called()
+                self.assertEqual(snapshot(self.root), before)
+
+    def test_key_and_cargo_hash_mismatches_refuse_before_query(self):
+        for target in [self.root / "artifacts/verification-key.bin", self.root / "Cargo.lock"]:
+            with self.subTest(target=target.name):
+                original = target.read_bytes()
+                target.write_bytes(original + b"changed")
+                with patch.object(lab.subprocess, "run") as command:
+                    with self.assertRaisesRegex(lab.LabError, "^REFERENCE_PROFILE_ARTIFACT_MISMATCH$"):
+                        self.query()
+                command.assert_not_called()
+                target.write_bytes(original)
+
+    def test_wrong_frozen_generator_hash_refuses_before_query(self):
+        with patch.object(lab.subprocess, "run") as command:
+            with self.assertRaisesRegex(lab.LabError, "^RUN_BINARY_CHANGED$"):
+                lab.reference_profile_identity(self.generator, "00" * 32)
+        command.assert_not_called()
+
+    def test_query_schema_artifact_driver_and_old_profile_mismatches_refuse(self):
+        cases = []
+        for field, value in [("schema", "old"), ("profile_name", "CEC-ORCHARD-FIXED-V2"),
+                             ("profile_id_hex", "AA" * 32), ("driver_sha256", "00" * 32)]:
+            changed = copy.deepcopy(self.identity); changed[field] = value; cases.append(changed)
+        changed = copy.deepcopy(self.identity); changed["artifact_sha256"]["Cargo.lock"] = "00" * 32; cases.append(changed)
+        changed = copy.deepcopy(self.identity); changed["extra"] = True; cases.append(changed)
+        changed = copy.deepcopy(self.identity); del changed["profile_name"]; cases.append(changed)
+        for value in cases:
+            with self.subTest(value=value), patch.object(lab.subprocess, "run", return_value=self.result(value)):
+                with self.assertRaisesRegex(lab.LabError, "^REFERENCE_PROFILE_IDENTITY_MISMATCH$"):
+                    self.query()
+
+    def test_query_failure_stderr_empty_and_oversized_output_are_refused(self):
+        for changes in [{"returncode": 1}, {"stderr": b"unexpected diagnostic"},
+                        {"stdout": b""}, {"stdout": b"x" * 4097}]:
+            with self.subTest(changes=list(changes)), patch.object(lab.subprocess, "run", return_value=self.result(**changes)):
+                with self.assertRaisesRegex(lab.LabError, "^PROFILE_IDENTITY_QUERY_FAILED$"):
+                    self.query()
+
+    def test_query_duplicate_fields_and_malformed_json_are_refused(self):
+        for raw in [b'{"schema":"a","schema":"b"}', b'{"schema":']:
+            with self.subTest(raw=raw), patch.object(lab.subprocess, "run", return_value=self.result(stdout=raw)):
+                with self.assertRaises((lab.LabError, ValueError)):
+                    self.query()
+
+    def test_query_timeout_is_single_shot(self):
+        with patch.object(lab.subprocess, "run", side_effect=subprocess.TimeoutExpired("public-query", 30)) as command:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.query()
+        command.assert_called_once()
+
+    def test_generator_replacement_during_query_is_rejected(self):
+        def respond(*_args, **_kwargs):
+            self.generator.rename(self.root / "retained-generator")
+            self.generator.write_bytes(b"replacement")
+            return self.result()
+        with patch.object(lab.subprocess, "run", side_effect=respond):
+            with self.assertRaisesRegex(lab.LabError, "^PROFILE_IDENTITY_BINARY_CHANGED$"):
+                self.query()
+
+    def test_root_artifact_change_during_query_is_rejected(self):
+        def respond(*_args, **_kwargs):
+            path = self.root / "artifacts/crypto-profile.json"
+            value = json.loads(path.read_bytes()); value["changed"] = True; self.put(path, value)
+            return self.result()
+        with patch.object(lab.subprocess, "run", side_effect=respond):
+            with self.assertRaisesRegex(lab.LabError, "^REFERENCE_PROFILE_ARTIFACT_CHANGED$"):
+                self.query()
+
+    def test_missing_empty_oversized_symlink_and_fifo_profile_files_refuse(self):
+        path = self.root / "selected-public-profile"
+        with self.assertRaises(FileNotFoundError): lab.profile_file(path)
+        path.write_bytes(b"")
+        with self.assertRaisesRegex(lab.LabError, "^REFERENCE_PROFILE_FILE_BOUND$"): lab.profile_file(path)
+        path.write_bytes(b"12345")
+        with patch.object(lab, "MAX_PROFILE_FILE", 4):
+            with self.assertRaisesRegex(lab.LabError, "^REFERENCE_PROFILE_FILE_BOUND$"): lab.profile_file(path)
+        link = self.root / "public-profile-symlink"; link.symlink_to(path)
+        with self.assertRaises(OSError): lab.profile_file(link)
+        fifo = self.root / "public-profile-fifo"; os.mkfifo(fifo, 0o600)
+        with self.assertRaisesRegex(lab.LabError, "^REFERENCE_PROFILE_FILE_BOUND$"): lab.profile_file(fifo)
+
+    def test_active_run_profile_gate_is_readonly(self):
+        run = self.make_run(); before = snapshot(run.path)
+        with patch.object(lab.subprocess, "run", return_value=self.result()):
+            run.require_active_profile()
+        self.assertEqual(snapshot(run.path), before)
+
+    def test_old_coherent_run_refuses_all_signing_paths_before_children_or_process_reads(self):
+        run = self.make_run()
+        self.make_profile(run.path / "profile", run.path / "profile/Cargo.lock", "CEC-ORCHARD-FIXED-V2")
+        run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
+        for name in lab.PROFILE_FILES:
+            run.manifest["immutable_files_sha256"]["profile/" + name] = lab.digest(run.path / "profile" / name)
+        before = snapshot(run.path)
+        with patch.object(run, "validate_anchor_sync"), patch.object(run, "require_native_peer_proxy_listeners"), \
+             patch.object(run, "processes", side_effect=AssertionError("must refuse before process inspection")), \
+             patch.object(lab.subprocess, "run") as query, patch.object(lab.subprocess, "Popen") as child:
+            for action in [run.start, lambda: run.spawn({}, "node", []), lambda: run.spawn({}, "engine", []),
+                           lambda: run.launch_arguments({}, "node"), lambda: run.launch_arguments({}, "engine")]:
+                with self.assertRaisesRegex(lab.LabError, "^RUN_ACTIVE_PROFILE_ARTIFACT_MISMATCH$"):
+                    action()
+        query.assert_not_called(); child.assert_not_called()
+        self.assertEqual(snapshot(run.path), before)
+
+    def test_manifest_generated_descriptor_and_wrapper_profile_labels_must_match(self):
+        run = self.make_run()
+        cases = [("generated-public.json", "profile_id_hex"), ("network-descriptor.json", "profile_id_hex"),
+                 ("app-state.json", "crypto_profile_descriptor_hex")]
+        with patch.object(lab.subprocess, "run", return_value=self.result()):
+            for name, field in cases:
+                path = run.path / name; before = path.read_bytes(); value = json.loads(before)
+                value[field] = "00" * 32; self.put(path, value)
+                with self.subTest(field=field), self.assertRaisesRegex(lab.LabError, "^RUN_ACTIVE_PROFILE_IDENTITY_MISMATCH$"):
+                    run.require_active_profile()
+                path.write_bytes(before)
+            for field in ["profile_id_hex", "config_hash_hex", "driver_sha256"]:
+                before = run.manifest[field]; run.manifest[field] = "00" * 32
+                with self.subTest(field=field), self.assertRaisesRegex(lab.LabError, "^RUN_ACTIVE_PROFILE_IDENTITY_MISMATCH$"):
+                    run.require_active_profile()
+                run.manifest[field] = before
+
+    def test_changed_run_profile_artifact_cannot_launch(self):
+        run = self.make_run()
+        for name in lab.PROFILE_FILES:
+            path = run.path / "profile" / name; original = path.read_bytes()
+            path.write_bytes(original + b"changed")
+            with self.subTest(name=name), patch.object(lab.subprocess, "run") as query:
+                with self.assertRaisesRegex(lab.LabError, "^RUN_ACTIVE_PROFILE_ARTIFACT_MISMATCH$"):
+                    run.require_active_profile()
+            query.assert_not_called(); path.write_bytes(original)
+
+    def test_fresh_init_refuses_old_profile_before_entropy_or_directory_creation(self):
+        self.make_profile(self.root / "artifacts", self.root / "Cargo.lock", "CEC-ORCHARD-FIXED-V2")
+        destination = self.root / ".local/must-not-create"
+        args = SimpleNamespace(engine_guard_candidate=None, generator=self.generator,
+            input=self.root / "must-not-read-input", run_dir=destination)
+        before = snapshot(self.root)
+        with patch.object(lab, "reference_guard_candidate", return_value=(self.root / "public-candidate", {})), \
+             patch.object(lab.uuid, "uuid4", side_effect=AssertionError("no run entropy")), \
+             patch.object(lab, "new_directory", side_effect=AssertionError("no run creation")), \
+             patch.object(lab.subprocess, "run") as query, patch.object(lab.subprocess, "Popen") as child:
+            with self.assertRaisesRegex(lab.LabError, "^ACTIVE_QUALIFIED_PROFILE_REQUIRED$"):
+                lab.initialize(args)
+        query.assert_not_called(); child.assert_not_called()
+        self.assertFalse(destination.exists()); self.assertEqual(snapshot(self.root), before)
+
+    def test_fresh_init_refuses_unusable_selected_generator_before_entropy(self):
+        destination = self.root / ".local/must-not-create"
+        args = SimpleNamespace(engine_guard_candidate=None, generator=self.generator,
+            input=self.root / "must-not-read-input", run_dir=destination)
+        before = snapshot(self.root)
+        with patch.object(lab, "reference_guard_candidate", return_value=(self.root / "public-candidate", {})), \
+             patch.object(lab.uuid, "uuid4", side_effect=AssertionError("no run entropy")), \
+             patch.object(lab, "new_directory", side_effect=AssertionError("no run creation")), \
+             patch.object(lab, "command", side_effect=AssertionError("no native provisioning")) as provision, \
+             patch.object(lab.subprocess, "run", return_value=self.result(returncode=1)) as query:
+            with self.assertRaisesRegex(lab.LabError, "^PROFILE_IDENTITY_QUERY_FAILED$"):
+                lab.initialize(args)
+        query.assert_called_once(); provision.assert_not_called()
+        self.assertFalse(destination.exists()); self.assertEqual(snapshot(self.root), before)
+
+    def test_current_cli_scenario_refuses_old_profile_before_frozen_dispatch(self):
+        run = self.make_run()
+        self.make_profile(run.path / "profile", run.path / "profile/Cargo.lock", "CEC-ORCHARD-FIXED-V2")
+        run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
+        with patch.object(lab, "Run", return_value=run), patch.object(run, "validate_anchor_sync"), \
+             patch.object(run, "require_native_peer_proxy_listeners"), \
+             patch.object(sys, "argv", ["cec-lab", "scenario", "--run", str(run.path), "--name", "vertical"]), \
+             patch.object(sys, "stderr", new_callable=io.StringIO) as error, \
+             patch.object(lab.subprocess, "run") as dispatch:
+            self.assertEqual(lab.main(), 1)
+        self.assertEqual(json.loads(error.getvalue())["error"], "RUN_ACTIVE_PROFILE_ARTIFACT_MISMATCH")
+        dispatch.assert_not_called()
+
+    def test_historical_constructor_status_and_stop_do_not_consult_active_profile(self):
+        run = self.make_run()
+        self.make_profile(run.path / "profile", run.path / "profile/Cargo.lock", "CEC-ORCHARD-FIXED-V2")
+        for name in lab.PROFILE_FILES:
+            run.manifest["immutable_files_sha256"]["profile/" + name] = lab.digest(run.path / "profile" / name)
+        self.put(run.path / "manifest.json", run.manifest)
+        digest = lab.digest(run.path / "manifest.json")
+        (run.path / "manifest.sha256").write_text(digest + "\n")
+        self.put(run.path / "processes.json", {"run_id": run.manifest["run_id"], "manifest_sha256": digest, "processes": []})
+        before = snapshot(run.path / "profile")
+        with patch.object(lab, "reference_profile_identity", side_effect=AssertionError("historical inspection has no active gate")), \
+             patch.object(lab.subprocess, "run") as query, patch.object(lab.subprocess, "Popen") as child:
+            historical = lab.Run(run.path)
+            self.assertFalse(historical.status()["ready"])
+            self.assertEqual(historical.stop()["status"], "STOPPED")
+        query.assert_not_called(); child.assert_not_called()
+        self.assertEqual(snapshot(run.path / "profile"), before)
+
+
+if __name__ == "__main__":
+    unittest.main()

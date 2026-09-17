@@ -8,8 +8,9 @@ use cec_core::{
     wire::{Phase, put_bytes},
 };
 use cec_crypto::{
-    ACTIONS, BODY_BYTES, FullViewingKey, NativeCrypto, PAYMENT_BYTES, PaymentOutput, Scope,
-    SpendInput, SpendingKey, reference_profile_id, transaction_id, wallet_digest,
+    ACTIONS, BODY_BYTES, BUNDLE_SELECTOR, FullViewingKey, GENESIS_FLAGS, NativeCrypto,
+    PAYMENT_BYTES, PAYMENT_FLAGS, PROFILE_NAME, PaymentOutput, Scope, SpendInput, SpendingKey,
+    VERSION, reference_profile_id, transaction_id, wallet_digest,
 };
 use cec_ledger::{Ledger, NetworkDescriptor, generate_genesis};
 use cec_wallet::{PaymentRequest, Wallet, address::decode_address};
@@ -18,8 +19,8 @@ use libp2p_identity::Keypair;
 use orchard::{
     Action, Bundle,
     builder::{Builder, BundleType},
-    bundle::{Authorized, BundleVersion, Flags},
-    circuit::{OrchardCircuitVersion, ProvingKey, VerifyingKey},
+    bundle::Authorized,
+    circuit::{ProvingKey, VerifyingKey},
     keys::SpendAuthorizingKey,
     note::ExtractedNoteCommitment,
     value::NoteValue,
@@ -44,8 +45,6 @@ const WARMUP: usize = 1;
 const MEASURED: usize = 5;
 const TOTAL: usize = WARMUP + MEASURED;
 const VALUE: u64 = 100;
-const CIRCUIT: OrchardCircuitVersion = OrchardCircuitVersion::FixedPostNu6_2;
-const VERSION: BundleVersion = BundleVersion::orchard_v2();
 
 struct Failure(&'static str);
 type Result<T> = std::result::Result<T, Failure>;
@@ -342,7 +341,6 @@ impl Measurement<'_> {
         let mut rng = OsRng;
 
         let start = Instant::now();
-        let flags = Flags::from_byte(3, VERSION).ok_or(Failure("fixed flags"))?;
         let mut builder = stage(
             Builder::new(
                 BundleType::Transactional {
@@ -350,7 +348,7 @@ impl Measurement<'_> {
                     pad_to_minimum: Some(ACTIONS as u8),
                 },
                 VERSION,
-                flags,
+                PAYMENT_FLAGS,
                 anchor,
             ),
             "native builder",
@@ -379,7 +377,8 @@ impl Measurement<'_> {
             .output_action_index(0)
             .ok_or(Failure("recipient output action"))?;
         require(
-            unsigned.actions().len() == ACTIONS && unsigned.circuit_version() == CIRCUIT,
+            unsigned.actions().len() == ACTIONS
+                && unsigned.circuit_version() == VERSION.circuit_version(),
             "fixed circuit shape",
         )?;
         ns.insert("unsigned_builder", nanos(start)?);
@@ -674,7 +673,13 @@ fn run() -> Result<()> {
         "schema": "cec-native-microbench-plan-v1", "run_id": run_id, "status": "RUNNING",
         "warmup_samples": WARMUP, "measured_samples": MEASURED,
         "percentiles": "nearest rank; with five samples p95 and p99 are the maximum, not stable tail estimates",
-        "native_circuit": "FixedPostNu6_2", "bundle_version": "orchard_v2", "native_actions": ACTIONS,
+        "profile_name": PROFILE_NAME, "native_circuit": format!("{:?}", VERSION.circuit_version()),
+        "bundle_version": BUNDLE_SELECTOR, "native_actions": ACTIONS,
+        "value_pool": format!("{:?}", VERSION.value_pool()),
+        "protocol_version": format!("{:?}", VERSION.protocol_version()),
+        "note_version": format!("{:?}", VERSION.note_version()),
+        "payment_flags": PAYMENT_FLAGS.to_byte(VERSION).ok_or(Failure("fixed payment flags"))?,
+        "genesis_flags": GENESIS_FLAGS.to_byte(VERSION).ok_or(Failure("fixed genesis flags"))?,
         "rayon_threads": threads, "executable_sha256": executable_hash, "embedded_source_sha256": sources,
         "private_runtime_directory": private, "public_evidence_directory": public_root,
     });
@@ -691,10 +696,11 @@ fn run() -> Result<()> {
     )?;
     setup.insert("production_checked_startup", nanos(start)?);
     let start = Instant::now();
-    let proving_key = ProvingKey::build(CIRCUIT);
-    let verifying_key = VerifyingKey::build(CIRCUIT);
+    let circuit = VERSION.circuit_version();
+    let proving_key = ProvingKey::build(circuit);
+    let verifying_key = VerifyingKey::build(circuit);
     require(
-        proving_key.circuit_version() == CIRCUIT && verifying_key.circuit_version() == CIRCUIT,
+        proving_key.circuit_version() == circuit && verifying_key.circuit_version() == circuit,
         "microbenchmark fixed key versions",
     )?;
     setup.insert(

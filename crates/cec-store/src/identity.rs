@@ -53,14 +53,14 @@ impl ProvisionedIdentity {
     pub fn open_unbound(directory: &Path) -> Result<Self, StoreError> {
         check_private(directory, true)?;
         let directory = directory.canonicalize()?;
-        let guard = Guard::open(&directory.join("cec-continuity.bin"))?;
-        if guard.committed_seq != 0 || guard.pending.is_some() {
-            return Err(StoreError::HistoryUnavailable);
-        }
         let key = load_key(&directory)?;
-        if key.verifying_key().to_bytes() != guard.public_key {
-            return Err(StoreError::Integrity);
-        }
+        let (guard, ()) = Guard::open_checked(&directory.join("cec-continuity.bin"), |guard| {
+            guard.require_pristine()?;
+            if key.verifying_key().to_bytes() != guard.public_key {
+                return Err(StoreError::Integrity);
+            }
+            Ok(())
+        })?;
         Ok(Self {
             directory,
             public_key: guard.public_key,
@@ -68,15 +68,17 @@ impl ProvisionedIdentity {
     }
     /// Separate domain-bound local registration challenge; never a vote API.
     pub fn prove_possession(&self, challenge: Id) -> Result<[u8; 64], StoreError> {
-        let guard = Guard::open(&self.directory.join("cec-continuity.bin"))?;
-        if guard.committed_seq != 0 || guard.pending.is_some() {
-            return Err(StoreError::HistoryUnavailable);
-        }
         let key = load_key(&self.directory)?;
-        if key.verifying_key().to_bytes() != self.public_key || guard.public_key != self.public_key
-        {
-            return Err(StoreError::Integrity);
-        }
+        let (_guard, ()) =
+            Guard::open_checked(&self.directory.join("cec-continuity.bin"), |guard| {
+                guard.require_pristine()?;
+                if key.verifying_key().to_bytes() != self.public_key
+                    || guard.public_key != self.public_key
+                {
+                    return Err(StoreError::Integrity);
+                }
+                Ok(())
+            })?;
         let message =
             cec_core::certificate::Roster::possession_statement(challenge, self.public_key)?;
         Ok(key.sign(&message).to_bytes())

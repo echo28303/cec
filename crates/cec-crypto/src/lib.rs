@@ -1,4 +1,4 @@
-//! Fixed corrected Orchard V2 adapter for CEC. No alternate verifier or mock mode.
+//! Fixed Ironwood V3 adapter for CEC. No alternate verifier or mock mode.
 //! Wallet secrets are native objects and deliberately excluded from Debug and Serde.
 mod anchor_hint;
 mod timings;
@@ -9,7 +9,7 @@ use orchard::{
     Action, Bundle, Proof,
     builder::{Builder, BundleType},
     bundle::{Authorization, Authorized, BundleVersion, Flags},
-    circuit::{OrchardCircuitVersion, ProvingKey, VerifyingKey},
+    circuit::{ProvingKey, VerifyingKey},
     keys::SpendAuthorizingKey,
     note::{ExtractedNoteCommitment, Nullifier, TransmittedNoteCiphertext},
     primitives::redpallas,
@@ -37,12 +37,19 @@ pub const PAYMENT_BYTES: usize = HEADER_BYTES + BODY_BYTES + AUTH_BYTES;
 pub const GENESIS_BYTES: usize = BODY_BYTES + AUTH_BYTES;
 pub const TREE_DEPTH: u8 = 32;
 pub const TREE_CAPACITY: u64 = 1_u64 << TREE_DEPTH;
-const VERSION: BundleVersion = BundleVersion::orchard_v2();
-const CIRCUIT: OrchardCircuitVersion = OrchardCircuitVersion::FixedPostNu6_2;
+/// The single active native profile; callers cannot select a different verifier.
+pub const VERSION: BundleVersion = BundleVersion::ironwood_v3();
+pub const PAYMENT_FLAGS: Flags = Flags::ENABLED;
+pub const GENESIS_FLAGS: Flags = Flags::SPENDS_DISABLED;
+pub const PROFILE_NAME: &str = "CEC-IRONWOOD-V3";
+pub const PROFILE_SCHEMA_VERSION: &str = "cec-crypto-profile-v1";
+pub const LOCK_SCHEMA_VERSION: &str = "cec-crypto-lock-v1";
+pub const BUNDLE_SELECTOR: &str = "BundleVersion::ironwood_v3";
+pub const VK_FINGERPRINT_METHOD: &str = "sha256-cec-ironwood-vk-canonical-v1";
 
 struct BundlePolicy {
     anchor: Anchor,
-    flags: u8,
+    flags: Flags,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -139,6 +146,29 @@ pub fn reference_profile_id() -> [u8; 32] {
         &[include_bytes!("../../../artifacts/crypto-profile.json")],
     )
 }
+
+// Explicit semantic checks also fail closed while the embedded artifacts still
+// describe the historical profile. Exact-byte identity alone is insufficient
+// during a source/profile migration. These fields are shared by profile and lock.
+fn profile_selection_matches(value: &serde_json::Value) -> bool {
+    let (Some(payment_flags), Some(genesis_flags)) = (
+        PAYMENT_FLAGS.to_byte(VERSION),
+        GENESIS_FLAGS.to_byte(VERSION),
+    ) else {
+        return false;
+    };
+    value["profile_name"] == PROFILE_NAME
+        && value["bundle_selector"] == BUNDLE_SELECTOR
+        && value["protocol_version"] == format!("{:?}", VERSION.protocol_version())
+        && value["value_pool"] == format!("{:?}", VERSION.value_pool())
+        && value["note_version"] == format!("{:?}", VERSION.note_version())
+        && value["circuit_version"] == format!("{:?}", VERSION.circuit_version())
+        && value["payment_flags"].as_u64() == Some(u64::from(payment_flags))
+        && value["genesis_flags"].as_u64() == Some(u64::from(genesis_flags))
+        && value["proof_length_bytes"].as_u64() == Some(PROOF_BYTES as u64)
+        && value["verification_key_fingerprint"]["method"] == VK_FINGERPRINT_METHOD
+}
+
 /// Verify the exact reviewed reference descriptor, schema-conformant lock, canonical
 /// exported key, workspace lock and known-answer vector hashes before enabling a signer.
 /// This validates artifact identity; checked_with_profile also runs native verification.
@@ -164,14 +194,22 @@ pub fn verify_profile_artifacts(
     {
         return Err(CryptoError::ProfileMismatch);
     }
+    let descriptor: serde_json::Value =
+        serde_json::from_slice(profile).map_err(|_| CryptoError::ProfileMismatch)?;
     let metadata: serde_json::Value =
         serde_json::from_slice(lock).map_err(|_| CryptoError::ProfileMismatch)?;
     let equal_sha = |bytes: &[u8], value: &serde_json::Value| {
         value.as_str() == Some(hex::encode(Sha256::digest(bytes)).as_str())
     };
-    if metadata["status"] != "VERIFIED_LOCAL"
-        || metadata["verification_key_fingerprint"]["method"]
-            != "sha256-cec-orchard-vk-canonical-v1"
+    if descriptor["schema_version"] != PROFILE_SCHEMA_VERSION
+        || metadata["schema_version"] != LOCK_SCHEMA_VERSION
+        || !profile_selection_matches(&descriptor)
+        || !profile_selection_matches(&metadata)
+        || descriptor["wire_revision"].as_u64() != Some(0)
+        || descriptor["actions_per_payment"].as_u64() != Some(ACTIONS as u64)
+        || descriptor["tree_depth"].as_u64() != Some(u64::from(TREE_DEPTH))
+        || metadata["status"] != "VERIFIED_LOCAL"
+        || descriptor["verification_key_fingerprint"] != metadata["verification_key_fingerprint"]
         || !equal_sha(key, &metadata["verification_key_fingerprint"]["value_hex"])
         || !equal_sha(cargo, &metadata["cargo_lock_sha256"])
         || !equal_sha(
@@ -315,9 +353,10 @@ impl Default for NativeCrypto {
 }
 impl NativeCrypto {
     pub fn new() -> Self {
+        let circuit = VERSION.circuit_version();
         Self {
-            proving_key: ProvingKey::build(CIRCUIT),
-            verifying_key: VerifyingKey::build(CIRCUIT),
+            proving_key: ProvingKey::build(circuit),
+            verifying_key: VerifyingKey::build(circuit),
         }
     }
     /// Startup check against embedded public fixtures produced by the unmodified native
@@ -429,7 +468,7 @@ impl NativeCrypto {
         index: u32,
         issued: u64,
     ) -> Result<VerifiedGenesis> {
-        let bundle = parse_bundle(bytes, 2)?;
+        let bundle = parse_bundle(bytes, GENESIS_FLAGS)?;
         if bundle.anchor() != &Anchor::empty_tree() {
             return Err(CryptoError::UnknownAnchor);
         }
@@ -522,7 +561,10 @@ impl NativeCrypto {
         let body = self.build_bundle(
             inputs,
             outputs,
-            BundlePolicy { anchor, flags: 3 },
+            BundlePolicy {
+                anchor,
+                flags: PAYMENT_FLAGS,
+            },
             rng,
             |unsigned| {
                 let mut u = header.to_vec();
@@ -533,7 +575,7 @@ impl NativeCrypto {
         )?;
         let mut bytes = header.to_vec();
         bytes.extend_from_slice(&body);
-        let parsed = parse_bundle(&body, 3)?;
+        let parsed = parse_bundle(&body, PAYMENT_FLAGS)?;
         if *parsed.value_balance()
             != i64::try_from(context.fee).map_err(|_| CryptoError::InvalidFee)?
         {
@@ -553,7 +595,7 @@ impl NativeCrypto {
             outputs,
             BundlePolicy {
                 anchor: Anchor::empty_tree(),
-                flags: 2,
+                flags: GENESIS_FLAGS,
             },
             &mut OsRng,
             |unsigned| hash("GENESIS-AUTH", &[boot_id, &index.to_le_bytes(), unsigned]),
@@ -573,14 +615,13 @@ impl NativeCrypto {
             return Err(CryptoError::Build);
         }
         timings::mark(&mut timings, NativeBuildStage::UnsignedStarted);
-        let flags = Flags::from_byte(policy.flags, VERSION).ok_or(CryptoError::Build)?;
         let mut builder = Builder::new(
             BundleType::Transactional {
                 bundle_required: true,
                 pad_to_minimum: Some(2),
             },
             VERSION,
-            flags,
+            policy.flags,
             policy.anchor,
         )
         .map_err(|_| CryptoError::Build)?;
@@ -606,7 +647,9 @@ impl NativeCrypto {
             .build::<i64>(&mut *rng)
             .map_err(|_| CryptoError::Build)?
             .ok_or(CryptoError::Build)?;
-        if unsigned.actions().len() != ACTIONS || unsigned.circuit_version() != CIRCUIT {
+        if unsigned.actions().len() != ACTIONS
+            || unsigned.circuit_version() != VERSION.circuit_version()
+        {
             return Err(CryptoError::Build);
         }
         timings::mark(&mut timings, NativeBuildStage::UnsignedComplete);
@@ -697,7 +740,7 @@ impl<'a> Reader<'a> {
         Ok(a)
     }
 }
-fn parse_bundle(bytes: &[u8], expected_flags: u8) -> Result<Bundle<Authorized, i64>> {
+fn parse_bundle(bytes: &[u8], expected_flags: Flags) -> Result<Bundle<Authorized, i64>> {
     if bytes.len() != GENESIS_BYTES {
         return Err(CryptoError::Malformed("body length"));
     }
@@ -706,7 +749,7 @@ fn parse_bundle(bytes: &[u8], expected_flags: u8) -> Result<Bundle<Authorized, i
         position: 0,
     };
     let flags = r.array::<1>()?[0];
-    if flags != expected_flags {
+    if Some(flags) != expected_flags.to_byte(VERSION) {
         return Err(CryptoError::Malformed("flags"));
     }
     let flags = Flags::from_byte(flags, VERSION).ok_or(CryptoError::Malformed("flags"))?;

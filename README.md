@@ -1,3 +1,5 @@
+> **Active goal amended to CEC-IRONWOOD-V3 (2026-09-17).** Migration and A0–A3 requalification are in progress, followed by all required A4/A5 work. Historical Orchard A0–A3 passes remain preserved; no old proof or benchmark result is an Ironwood pass. Current artifacts are not yet migrated. Follow [current implementation status](../cec-support/reports/IMPLEMENTATION_STATUS.md) and the [normative revision](../cec-support/decisions/IRONWOOD-V3-PROFILE-REVISION.md). Do not open old run/wallet state with revised binaries. Remaining README content describes the pre-migration implementation until its commands are reverified.
+
 # CEC-v0 local reference implementation
 
 Experimental local implementation of the original [specification](../CEC-v0-Specification-Pack/README.md), under the [full-build contract](../IMPLEMENTATION_PROMPT.md). P0-P6 and gates A0-A5 remain the objective. This checkout is in active development; it is not a complete network or a production currency.

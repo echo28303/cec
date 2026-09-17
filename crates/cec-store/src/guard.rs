@@ -73,9 +73,22 @@ impl Guard {
         header.extend(public_key);
         header.extend(nonce);
         write_new_private(path, &header)?;
-        Self::open(path)
+        let (guard, ()) = Self::open_checked(path, |guard| {
+            guard.require_pristine()?;
+            if guard.public_key != public_key || guard.nonce != nonce {
+                return Err(StoreError::Integrity);
+            }
+            Ok(())
+        })?;
+        Ok(guard)
     }
-    pub fn open(path: &Path) -> Result<Self, StoreError> {
+    /// Parse under one retained exclusive lock, then authorize any recovery.
+    /// The callback must bind the retained initialization to the requested
+    /// context. A refusal leaves even an incomplete final frame untouched.
+    pub fn open_checked<T>(
+        path: &Path,
+        check: impl FnOnce(&Self) -> Result<T, StoreError>,
+    ) -> Result<(Self, T), StoreError> {
         check_private(path, false)?;
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         file.try_lock().map_err(|_| StoreError::Locked)?;
@@ -94,14 +107,14 @@ impl Guard {
             pending: None,
             batches: Vec::new(),
         };
-        loop {
+        s.check_named_file()?;
+        let incomplete = loop {
             let offset = s.file.stream_position()?;
             let mut length = [0; 4];
             match s.file.read_exact(&mut length) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    s.retain_incomplete_tail(offset)?;
-                    break;
+                    break offset;
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -117,8 +130,7 @@ impl Guard {
                 .and_then(|()| s.file.read_exact(&mut sum))
             {
                 if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                    s.retain_incomplete_tail(offset)?;
-                    break;
+                    break offset;
                 }
                 return Err(e.into());
             }
@@ -126,9 +138,38 @@ impl Guard {
                 return Err(StoreError::Integrity);
             }
             s.accept_frame(&body)?;
-        }
+        };
+        let checked = check(&s)?;
+        // Validation and recovery use the same locked descriptor. Never reopen
+        // a possibly replaced pathname after accepting the initialization.
+        s.check_named_file()?;
+        s.retain_incomplete_tail(incomplete)?;
         s.file.seek(SeekFrom::End(0))?;
-        Ok(s)
+        Ok((s, checked))
+    }
+    pub fn require_pristine(&self) -> Result<(), StoreError> {
+        if self.committed_seq != 0
+            || self.pending.is_some()
+            || !self.batches.is_empty()
+            || self.len()? != HEADER_LEN
+        {
+            return Err(StoreError::HistoryUnavailable);
+        }
+        Ok(())
+    }
+    fn check_named_file(&self) -> Result<(), StoreError> {
+        check_private(&self.path, false)?;
+        let named = fs::symlink_metadata(&self.path)?;
+        let opened = self.file.metadata()?;
+        if !opened.is_file()
+            || named.dev() != opened.dev()
+            || named.ino() != opened.ino()
+            || opened.uid() != effective_uid()?
+            || opened.permissions().mode() & 0o077 != 0
+        {
+            return Err(StoreError::Integrity);
+        }
+        Ok(())
     }
     fn retain_incomplete_tail(&mut self, offset: u64) -> Result<(), StoreError> {
         let end = self.file.metadata()?.len();

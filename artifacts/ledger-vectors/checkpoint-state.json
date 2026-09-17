@@ -1,28 +1,28 @@
 {
   "classification": "public native conformance vectors; synthetic validator identities; private wallet keys not exported; ledger verification only, no signed engine block",
-  "config_hash_hex": "e6670d31dedcdffc14100e8dde050770ca18224dc64c0661b6502e72d075837a",
+  "config_hash_hex": "509ffe13b812c6e5d7cda69238bc1b191c8b81bcdc6127236aa9084c1c83d93f",
   "genesis": {
     "burned_atomic": "0",
     "height": 0,
-    "history_hex": "d6df3c46f650fa6caa199147d33d8249a4f529204b022bb3e71163ddb1d96cc8",
+    "history_hex": "09cce246e66fcc4e82c8ccb67273d921c25f1561721f2934e5d703ab7e896d1f",
     "issued_atomic": "200",
-    "root_hex": "c80c91325dc448356049ab45f38b386f143a16c590c80ca6f40924490611571b",
+    "root_hex": "2ea87019153cb84613670f6777c369d09fe8ed9f70a1999e030c5ddd4175bd19",
     "spent_count": 2,
-    "state_hash_hex": "bcf91ed92480b53a4232531e03dfda2e4091092e72e07020e91bcc1029900fba",
+    "state_hash_hex": "24ba7cd9fdbf924d0e11a6e8aac4f08aac6d21c90c242a84372d3b4001a52d4c",
     "tree_size": 2
   },
-  "genesis_hash_hex": "d783698f344cd47b967b263be3710bf4f7b3db4062e76e16c045697f69c05fe2",
+  "genesis_hash_hex": "861a8ee14f65cac65975ed2ed4bfef9dcb9d2606d1ba5fb98e2b8a4506bd7dcb",
   "height_one": {
     "burned_atomic": "1",
     "height": 1,
-    "history_hex": "92a0fbbbeb3787c4cafc4bb9b21925964142f3d5bd9cbf938eb09d1e78acbd73",
+    "history_hex": "528e35d1f95f90c322272c766877b6376e2634ae0ca8765173eb236872bfc6d8",
     "issued_atomic": "200",
-    "root_hex": "32672cbfa3244153e0e8ba3779a33b4da9d1ba6fcf8a5cf1e385ac42ace11d2e",
+    "root_hex": "b81ab92c91abaf44f80a0e192643adbf49009500a9c1bd43cd11b00395db211d",
     "spent_count": 4,
-    "state_hash_hex": "03684c8ec9fbafccc25fd5ee8de3f8f0e5674fc4551fe65e04dbcb2856b2fa22",
+    "state_hash_hex": "6e3967134bcacc6ad8e2fea3c24ec30cf18b70fd5a66af1b127a4157a90fbbfa",
     "tree_size": 4
   },
   "tx_ids": [
-    "a4ae325682e5aa3068530f052bedf0c406ae509983f01c20137705d5bc9e3aa9"
+    "d70edd45afee78566a4f943013912518280f36794f12c9742c14843277633fbb"
   ]
 }

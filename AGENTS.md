@@ -6,6 +6,8 @@ Build and experimentally validate the **CEC-v0 reference prototype** on this mac
 
 For the full-build goal, implement **P0 through P6**, with acceptance gates **A0 through A5**. P0 is the dependency/native-crypto/ABCI compatibility phase, not the whole application. Continue automatically after each satisfied gate; a phase boundary does not require another operator approval. P7 extensions are not part of this goal.
 
+**Active owner-authorized profile revision (2026-09-17):** The existing full-build goal now requires migration to `CEC-IRONWOOD-V3`, requalification of affected A0–A3, and completion of A4/A5 on that profile. Follow the active amendment in `../IMPLEMENTATION_PROMPT.md` and the normative delta in `../cec-support/decisions/IRONWOOD-V3-PROFILE-REVISION.md`. Historical Orchard passes remain historical; no extensive Orchard-only campaign, active fallback, in-place state conversion or relaxation of other invariants is authorized. This is the specifically authorized cryptographic revision required by section 4. The supporting `../CEC-v0-Ironwood-Documentation-v0.2.0/` edition is reconciled section by section in that local revision; its reconstructed chapters do not replace unchanged exact original Markdown rules.
+
 ## 2. Exact directory layout and source authority
 
 - Application/Git root: `/media/echo/WD4TB1/privacy_coin/cec/`
@@ -59,8 +61,8 @@ No remote Git push/publication, paid resources, unrelated account access, produc
 - No timeout, restart, changed anchor, or collector disappearance unlocks an input. Report the deliberately unsupported contention stalls rather than inventing a recovery rule.
 - Persist required history/data and signing intent before emitting any signature or publication acknowledgment. Preserve WAL and synchronous durability for reference results.
 - Checkpoint proposal validity and app hashes depend on committed state and proposed bytes, not local reservations, caches, wall clocks, or peer reachability. Accept historical committed roots as specified.
-- Use genuine native cryptography for `CEC-ORCHARD-FIXED-V2`, strict Ed25519 validator verification, and all specified proof, authorization, binding, fee, encoding, provenance, and spent-nullifier checks. A quorum certificate does not validate arbitrary money.
-- Treat dependency versions as candidates until P0 confirms actual upstream compatibility and current advisories. Preserve the selected corrected circuit; never silently use an insecure historical route or substitute another proof system, monetary relation, or verifier.
+- Use genuine native cryptography for the owner-authorized `CEC-IRONWOOD-V3` profile defined in `../cec-support/decisions/IRONWOOD-V3-PROFILE-REVISION.md`, strict Ed25519 validator verification, and all specified proof, authorization, binding, fee, encoding, provenance, and spent-nullifier checks. A quorum certificate does not validate arbitrary money.
+- Treat dependency versions as candidates until P0 confirms actual upstream compatibility and current advisories. Select the verified Ironwood circuit through the specified bundle version; preserve historical corrected-Orchard evidence and never silently use an insecure historical route or substitute another proof system, monetary relation, or verifier.
 - Keep mock cryptography and malicious/faulty signers in separate simulator/test targets, not a production node feature. No fabricated fingerprints, receipts, successful tests, or benchmark evidence.
 - A node missing required signing history under its existing key must not vote. Public checkpoint replay is not a reconstruction of private partial-vote history.
 - Wallet seeds, spend/viewing keys, private witnesses, signing secrets, and secret runtime files must not enter Git, ordinary logs, exports, or unrelated tools. Use fresh test secrets; distinguish explicitly public synthetic vectors from private run state.

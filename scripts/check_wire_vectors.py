@@ -39,7 +39,40 @@ def statement(phase, network, config, profile, tx):
     return b"CEC-VOTE\0" + struct.pack("<HB", 0, phase) + network + config + profile + struct.pack("<Q", 0) + tx
 
 
-def check_ledger_vectors(directory):
+def native_policy():
+    """Use the frozen named native policies; this is not native verification."""
+    art = ROOT / "artifacts"
+    raw_profile = (art / "crypto-profile.json").read_bytes()
+    profile = json.loads(raw_profile)
+    lock = json.loads((art / "crypto-lock.json").read_bytes())
+    facts = json.loads((art / "native-facts.json").read_bytes())
+    assert cj(profile) == raw_profile
+    assert profile["schema_version"] == facts["profile_schema_version"] == "cec-crypto-profile-v1"
+    assert lock["schema_version"] == facts["lock_schema_version"] == "cec-crypto-lock-v1"
+    assert lock["status"] == "VERIFIED_LOCAL" and facts["schema"] == "cec-native-profile-facts-v1"
+    selectors = {
+        "profile_name": "CEC-IRONWOOD-V3", "bundle_selector": "BundleVersion::ironwood_v3",
+        "value_pool": "Ironwood", "protocol_version": "V3", "note_version": "V3",
+        "circuit_version": "PostNu6_3", "proof_length_bytes": 7264,
+    }
+    for key, expected in selectors.items():
+        assert all(type(value[key]) is type(expected) and value[key] == expected
+                   for value in (profile, lock, facts))
+    for key, expected in {"actions_per_payment": 2, "tree_depth": 32, "wire_revision": 0}.items():
+        assert all(type(value[key]) is int and value[key] == expected for value in (profile, facts))
+    # Locked upstream Ironwood bit layout: spend, output, cross-address. Values
+    # come from the actual profile_facts calls to the named Flags constants.
+    named = {"Flags::ENABLED": ("payment_flags", 0x01 | 0x02 | 0x04),
+             "Flags::SPENDS_DISABLED": ("genesis_flags", 0x02 | 0x04)}
+    policy = {}
+    for name, (field, expected) in named.items():
+        assert all(type(value[field]) is int and value[field] == expected
+                   for value in (profile, lock, facts))
+        policy[name] = facts[field]
+    return policy, h("PROFILE", raw_profile)
+
+
+def check_ledger_vectors(directory, policy, reference_profile):
     """Independent identity/history/state encoding; native root math is separate."""
     descriptor_raw = (directory / "network-descriptor.json").read_bytes()
     metadata_raw = (directory / "genesis-metadata.json").read_bytes()
@@ -48,7 +81,7 @@ def check_ledger_vectors(directory):
     boot = h("BOOT", descriptor_raw)
     assert boot.hex() == metadata["boot_id_hex"]
     network = h("NETWORK", bytes.fromhex(descriptor["network_nonce_hex"]))
-    profile = h("PROFILE", (ROOT / "artifacts/crypto-profile.json").read_bytes())
+    profile = reference_profile
     assert profile.hex() == descriptor["profile_id_hex"]
     bundles = (directory / "genesis-bundles.bin").read_bytes()
     count, = struct.unpack_from("<I", bundles)
@@ -60,7 +93,7 @@ def check_ledger_vectors(directory):
         bundle = bundles[position:position+length]
         position += length
         assert len(bundle) == length == 9142
-        assert bundle[0] == 2 and bundle[41] == 2
+        assert bundle[0] == policy["Flags::SPENDS_DISABLED"] and bundle[41] == 2
         assert entry["index"] == index
         assert h("GENESIS", boot, struct.pack("<I", index), bundle).hex() == entry["entry_id_hex"]
         balance, = struct.unpack_from("<q", bundle, 1)
@@ -87,6 +120,7 @@ def check_ledger_vectors(directory):
         position += length
     assert position == len(receipt)
     payment, rc, pc = fields
+    assert len(payment) == 9257 and payment[115] == policy["Flags::ENABLED"] and payment[156] == 2
     fee = int(descriptor["fixed_fee_atomic"])
     assert payment[:115] == struct.pack("<H", 0)+network+config+profile+struct.pack("<QQB", 0, fee, 1)
     tx = h("TX-ID", payment)
@@ -114,6 +148,7 @@ def check_ledger_vectors(directory):
 
 
 def main():
+    policy, reference_profile = native_policy()
     original = json.loads((ROOT / "fixtures/outer-wire-vectors.json").read_text())
     for v in original["hash_vectors"]:
         assert h(v["tag"], *(bytes.fromhex(x) for x in v["fields_hex"])).hex() == v["digest_hex"]
@@ -137,7 +172,7 @@ def main():
         network, config, profile = [bytes.fromhex(native[x]) for x in ("network_id", "config_hash", "profile_id")]
         expected_header = struct.pack("<H", 0) + network + config + profile + struct.pack("<QQB", 0, native["fee"], 1)
         assert payment[:115] == expected_header
-        assert payment[115] == 3 and payment[156] == 2
+        assert payment[115] == policy["Flags::ENABLED"] and payment[156] == 2
         assert struct.unpack("<q", payment[116:124])[0] == native["fee"]
         assert struct.unpack("<I", payment[1797:1801])[0] == native["proof_bytes"]
         assert len(payment) == 115 + 1682 + 4 + native["proof_bytes"] + 192
@@ -147,7 +182,7 @@ def main():
         print("PASS independent Python real native vector framing, fee, authorization digest and transaction IDs")
     ledger_dir = ROOT / "artifacts/ledger-vectors"
     if ledger_dir.is_dir():
-        check_ledger_vectors(ledger_dir)
+        check_ledger_vectors(ledger_dir, policy, reference_profile)
     print("PASS independent Python H/CJ/header/vote/certificate byte comparison; native payment verification is a separate gate")
 
 

@@ -59,10 +59,19 @@ fn match_inputs(actual: &[ExpectedInput], expected: &[ExpectedInput]) -> Result<
     Ok(())
 }
 
-fn checkpoint_output(wallet: &Wallet, ledger: &Ledger, reconstructed: &OwnedNote,
-                     tx: &Id, first_position: u64) -> Result<()> {
-    let installed = wallet.notes.get(&reconstructed.nullifier).ok_or(WalletError::Note)?;
-    let position = first_position.checked_add(reconstructed.action as u64)
+fn checkpoint_output(
+    wallet: &Wallet,
+    ledger: &Ledger,
+    reconstructed: &OwnedNote,
+    tx: &Id,
+    first_position: u64,
+) -> Result<()> {
+    let installed = wallet
+        .notes
+        .get(&reconstructed.nullifier)
+        .ok_or(WalletError::Note)?;
+    let position = first_position
+        .checked_add(reconstructed.action as u64)
         .ok_or(WalletError::Arithmetic)?;
     let index = usize::try_from(position).map_err(|_| WalletError::Note)?;
     let commitment = ExtractedNoteCommitment::from(reconstructed.note.commitment());
@@ -78,7 +87,11 @@ fn checkpoint_output(wallet: &Wallet, ledger: &Ledger, reconstructed: &OwnedNote
         || installed.position != Some(position)
         || installed.state != expected_state
         || ledger.commitments().get(index) != Some(&installed.commitment)
-        || ledger.tree().witness(position).map_err(|_| WalletError::Note)?.root(commitment)
+        || ledger
+            .tree()
+            .witness(position)
+            .map_err(|_| WalletError::Note)?
+            .root(commitment)
             != ledger.tree().root()
     {
         return Err(WalletError::Note);
@@ -104,9 +117,16 @@ impl Wallet {
             return Err(WalletError::History);
         }
         let mut actual = Vec::new();
-        for note in self.notes.values().filter(|note| note.note.value().inner() > 0) {
+        for note in self
+            .notes
+            .values()
+            .filter(|note| note.note.value().inner() > 0)
+        {
             if note.state != NoteState::Spendable
-                || !ledger.genesis_entries().iter().any(|g| g.entry_id() == &note.origin)
+                || !ledger
+                    .genesis_entries()
+                    .iter()
+                    .any(|g| g.entry_id() == &note.origin)
             {
                 return Err(WalletError::Note);
             }
@@ -138,7 +158,10 @@ impl Wallet {
         self.store.check_current()?;
         recipient.store.check_current()?;
         let ledger = self.ledger.as_ref().ok_or(WalletError::NotSynchronized)?;
-        let other = recipient.ledger.as_ref().ok_or(WalletError::NotSynchronized)?;
+        let other = recipient
+            .ledger
+            .as_ref()
+            .ok_or(WalletError::NotSynchronized)?;
         if ledger.height() == 0
             || ledger.height() != other.height()
             || ledger.state_hash() != other.state_hash()
@@ -150,7 +173,11 @@ impl Wallet {
             return Err(WalletError::History);
         }
         let (own_height, _) = ledger.applied().get(tx).ok_or(WalletError::History)?;
-        let operation = self.disk.operations.iter().find(|operation| &operation.tx == tx)
+        let operation = self
+            .disk
+            .operations
+            .iter()
+            .find(|operation| &operation.tx == tx)
             .ok_or(WalletError::UnknownOperation)?;
         if operation.state != OperationState::Checkpointed
             || operation.inputs.is_empty()
@@ -159,11 +186,18 @@ impl Wallet {
         {
             return Err(WalletError::Artifact);
         }
-        let payment = crypto.verify_payment(
-            &operation.bytes, &ledger.payment_context(), ledger.accepted_roots(),
-        ).map_err(|_| WalletError::Artifact)?;
-        let committed = ledger.committed_payments().iter()
-            .find(|entry| entry.payment().tx_id() == tx).ok_or(WalletError::History)?;
+        let payment = crypto
+            .verify_payment(
+                &operation.bytes,
+                &ledger.payment_context(),
+                ledger.accepted_roots(),
+            )
+            .map_err(|_| WalletError::Artifact)?;
+        let committed = ledger
+            .committed_payments()
+            .iter()
+            .find(|entry| entry.payment().tx_id() == tx)
+            .ok_or(WalletError::History)?;
         if payment.tx_id() != tx || committed.payment().bytes() != operation.bytes {
             return Err(WalletError::Artifact);
         }
@@ -182,15 +216,26 @@ impl Wallet {
                 || commitment.to_bytes() != note.commitment
                 || ledger.commitments().get(index) != Some(&note.commitment)
                 || ledger.spends().get(nullifier) != Some(tx)
-                || ledger.tree().witness(position).map_err(|_| WalletError::Note)?
-                    .root(commitment) != ledger.tree().root()
+                || ledger
+                    .tree()
+                    .witness(position)
+                    .map_err(|_| WalletError::Note)?
+                    .root(commitment)
+                    != ledger.tree().root()
             {
                 return Err(WalletError::Note);
             }
-            let origin = if ledger.genesis_entries().iter().any(|g| g.entry_id() == &note.origin) {
+            let origin = if ledger
+                .genesis_entries()
+                .iter()
+                .any(|g| g.entry_id() == &note.origin)
+            {
                 InputOrigin::Genesis
             } else {
-                let (prior_height, _) = ledger.applied().get(&note.origin).ok_or(WalletError::History)?;
+                let (prior_height, _) = ledger
+                    .applied()
+                    .get(&note.origin)
+                    .ok_or(WalletError::History)?;
                 if prior_height >= own_height {
                     return Err(WalletError::History);
                 }
@@ -200,13 +245,18 @@ impl Wallet {
                     None => return Err(WalletError::Note),
                 }
             };
-            actual_inputs.push(ExpectedInput { value: note.note.value().inner(), origin });
+            actual_inputs.push(ExpectedInput {
+                value: note.note.value().inner(),
+                origin,
+            });
         }
         match_inputs(&actual_inputs, expected_inputs)?;
         let input_value = actual_inputs.iter().try_fold(0_u128, |sum, input| {
-            sum.checked_add(u128::from(input.value)).ok_or(WalletError::Arithmetic)
+            sum.checked_add(u128::from(input.value))
+                .ok_or(WalletError::Arithmetic)
         })?;
-        if input_value != u128::from(request.amount) + u128::from(expected_change) + u128::from(payment.fee())
+        if input_value
+            != u128::from(request.amount) + u128::from(expected_change) + u128::from(payment.fee())
             || payment.fee() != ledger.payment_context().fee
         {
             return Err(WalletError::Request);
@@ -220,15 +270,31 @@ impl Wallet {
         let mut sender_outputs = BTreeMap::new();
         collect_payment(&mut received, &recipient_fvk, &payment, None)?;
         collect_payment(&mut sender_outputs, &fvk, &payment, None)?;
-        let received: Vec<_> = received.values().filter(|note| note.note.value().inner() > 0).collect();
-        let change: Vec<_> = sender_outputs.values().filter(|note| note.note.value().inner() > 0).collect();
+        let received: Vec<_> = received
+            .values()
+            .filter(|note| note.note.value().inner() > 0)
+            .collect();
+        let change: Vec<_> = sender_outputs
+            .values()
+            .filter(|note| note.note.value().inner() > 0)
+            .collect();
         if received.len() != 1
             || received[0].note.recipient() != request.receiver
             || received[0].note.value().inner() != request.amount
             || change.len() != usize::from(expected_change > 0)
-            || change.iter().any(|note| note.note.value().inner() != expected_change
-                || !matches!(fvk.scope_for_address(&note.note.recipient()), Some(Scope::Internal)))
-            || received.iter().chain(&change).map(|note| note.action).collect::<BTreeSet<_>>().len()
+            || change.iter().any(|note| {
+                note.note.value().inner() != expected_change
+                    || !matches!(
+                        fvk.scope_for_address(&note.note.recipient()),
+                        Some(Scope::Internal)
+                    )
+            })
+            || received
+                .iter()
+                .chain(&change)
+                .map(|note| note.action)
+                .collect::<BTreeSet<_>>()
+                .len()
                 != received.len() + change.len()
         {
             return Err(WalletError::Note);
@@ -241,7 +307,11 @@ impl Wallet {
         }
         recipient.receive_checkpointed(tx, request)?;
         let cec_receipt = if ledger.descriptor().mode() == Mode::Cec {
-            let cached = recipient.disk.receipts.iter().find(|receipt| &receipt.tx == tx)
+            let cached = recipient
+                .disk
+                .receipts
+                .iter()
+                .find(|receipt| &receipt.tx == tx)
                 .ok_or(WalletError::Receipt)?;
             if verify_receipt(crypto, ledger, &cached.bytes)?.bytes() != operation.bytes {
                 return Err(WalletError::Receipt);
@@ -250,18 +320,26 @@ impl Wallet {
         } else {
             None
         };
-        let input_padding = payment.nullifiers().len().checked_sub(actual_inputs.len())
+        let input_padding = payment
+            .nullifiers()
+            .len()
+            .checked_sub(actual_inputs.len())
             .ok_or(WalletError::Note)?;
-        let output_padding = payment.commitments().len()
-            .checked_sub(received.len() + change.len()).ok_or(WalletError::Note)?;
+        let output_padding = payment
+            .commitments()
+            .len()
+            .checked_sub(received.len() + change.len())
+            .ok_or(WalletError::Note)?;
         Ok(ShapeFacts {
             real_input_notes: actual_inputs.len(),
             recipient_output_notes: received.len(),
             change_output_notes: change.len(),
             native_input_padding_slots: input_padding,
             native_output_padding_slots: output_padding,
-            prior_checkpoint_input_notes: actual_inputs.iter()
-                .filter(|input| input.origin != InputOrigin::Genesis).count(),
+            prior_checkpoint_input_notes: actual_inputs
+                .iter()
+                .filter(|input| input.origin != InputOrigin::Genesis)
+                .count(),
             exact_durable_payment_verified: true,
             native_payment_verified: true,
             recipient_and_change_commitments_verified: true,
@@ -289,10 +367,20 @@ mod tests {
         let second = input(6, InputOrigin::Genesis);
         assert!(match_inputs(&[first, second], &[second, first]).is_ok());
         assert!(match_inputs(&[first, second], &[first, first]).is_err());
-        assert!(match_inputs(&[input(5, InputOrigin::Change([1; 32]))],
-            &[input(5, InputOrigin::Recipient([1; 32]))]).is_err());
-        assert!(match_inputs(&[input(5, InputOrigin::Recipient([1; 32]))],
-            &[input(5, InputOrigin::Recipient([2; 32]))]).is_err());
+        assert!(
+            match_inputs(
+                &[input(5, InputOrigin::Change([1; 32]))],
+                &[input(5, InputOrigin::Recipient([1; 32]))]
+            )
+            .is_err()
+        );
+        assert!(
+            match_inputs(
+                &[input(5, InputOrigin::Recipient([1; 32]))],
+                &[input(5, InputOrigin::Recipient([2; 32]))]
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -300,7 +388,13 @@ mod tests {
         let positive = input(5, InputOrigin::Genesis);
         assert!(match_inputs(&[], &[]).is_err());
         assert!(match_inputs(&[positive; 3], &[positive; 3]).is_err());
-        assert!(match_inputs(&[input(0, InputOrigin::Genesis)], &[input(0, InputOrigin::Genesis)]).is_err());
+        assert!(
+            match_inputs(
+                &[input(0, InputOrigin::Genesis)],
+                &[input(0, InputOrigin::Genesis)]
+            )
+            .is_err()
+        );
         assert!(match_inputs(&[positive], &[positive, positive]).is_err());
     }
 }

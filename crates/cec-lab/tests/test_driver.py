@@ -277,10 +277,14 @@ class DriverGuards(unittest.TestCase):
         run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
         operator["native_guard_directory"] = "validators/v000/native-guard"
         self.anchor_fixture(run)
-        self.assertEqual(run.launch_arguments(operator, "engine"), [str(self.path / "bin/cec-engine-guard"),
-            "start", "--home", str(self.path / operator["engine_home"]), "--guard-dir", str(self.path / operator["native_guard_directory"]),
-            "--run-id", self.run_id, "--cec-config-hash", "synthetic", "--genesis-sha256", "synthetic"])
-        self.assertEqual(run.launch_arguments(operator, "node"), node_arguments)
+        # This public structural fixture isolates the already-reviewed native
+        # launcher contract; test_profile_gate covers the real new profile gate.
+        with patch.object(run, "require_active_profile") as profile:
+            self.assertEqual(run.launch_arguments(operator, "engine"), [str(self.path / "bin/cec-engine-guard"),
+                "start", "--home", str(self.path / operator["engine_home"]), "--guard-dir", str(self.path / operator["native_guard_directory"]),
+                "--run-id", self.run_id, "--cec-config-hash", "synthetic", "--genesis-sha256", "synthetic"])
+            self.assertEqual(run.launch_arguments(operator, "node"), node_arguments)
+            self.assertEqual(profile.call_count, 2)
         with self.assertRaisesRegex(lab.LabError, "UNKNOWN_RUN_PROCESS_KIND"):
             run.launch_arguments(operator, "replacement-signer")
 

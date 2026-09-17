@@ -54,7 +54,7 @@ fn cli_creates_fresh_receivers_and_only_encrypted_backups() {
         "--network-id".into(),
         hex::encode([31; 32]),
         "--profile-id".into(),
-        hex::encode([32; 32]),
+        hex::encode(cec_crypto::reference_profile_id()),
     ])
     .unwrap();
     assert!(created.exit_code == 0);
@@ -143,7 +143,7 @@ fn cec_addresses_are_canonical_and_network_specific() {
         &root.join("wallet"),
         &root.join("keyring"),
         network,
-        [12; 32],
+        cec_crypto::reference_profile_id(),
     )
     .unwrap();
     let a = wallet.receiver().unwrap();
@@ -208,12 +208,17 @@ fn age_journal_roundtrip_locking_rollback_and_permissions() {
     store.export_journal(&latest).unwrap();
     drop(store);
     assert!(matches!(
-        EncryptedStore::restore_journal(&root.join("stale"), &keyring, &old),
+        EncryptedStore::restore_journal(&root.join("stale"), &keyring, &old, |raw| {
+            Ok(Zeroizing::new(raw.to_vec()))
+        }),
         Err(WalletError::JournalRollback)
     ));
     assert!(!root.join("stale").exists());
     let (mut restored, clear) =
-        EncryptedStore::restore_journal(&root.join("restored"), &keyring, &latest).unwrap();
+        EncryptedStore::restore_journal(&root.join("restored"), &keyring, &latest, |raw| {
+            Ok(Zeroizing::new(raw.to_vec()))
+        })
+        .unwrap();
     assert!(clear.as_slice() == secret.as_slice());
     restored.save(b"new secret state").unwrap();
     drop(restored);
@@ -323,7 +328,8 @@ fn wallet_artifact_decoder_rejects_unknown_duplicate_oversized_and_symlink_input
     ] {
         let dir = root.join(name);
         let keyring = root.join(format!("{name}-keyring"));
-        let mut wallet = Wallet::create(&dir, &keyring, [1; 32], [2; 32]).unwrap();
+        let mut wallet =
+            Wallet::create(&dir, &keyring, [1; 32], cec_crypto::reference_profile_id()).unwrap();
         let mut raw = encode(&wallet.disk).unwrap();
         assert!(raw.pop() == Some(b'}'));
         raw.extend_from_slice(suffix);
@@ -336,7 +342,8 @@ fn wallet_artifact_decoder_rejects_unknown_duplicate_oversized_and_symlink_input
     }
     let dir = root.join("oversized");
     let keyring = root.join("oversized-keyring");
-    let wallet = Wallet::create(&dir, &keyring, [1; 32], [2; 32]).unwrap();
+    let wallet =
+        Wallet::create(&dir, &keyring, [1; 32], cec_crypto::reference_profile_id()).unwrap();
     drop(wallet);
     let file = fs::OpenOptions::new()
         .write(true)

@@ -178,11 +178,12 @@ impl EncryptedStore {
         write_new_sync(path, &ciphertext)
     }
 
-    pub fn restore_journal(
+    pub fn restore_journal<T>(
         wallet_dir: &Path,
         keyring_dir: &Path,
         archive: &Path,
-    ) -> Result<(Self, Zeroizing<Vec<u8>>)> {
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<(Self, T)> {
         private_dir(keyring_dir)?;
         let lock = acquire_lock(keyring_dir, false)?;
         let identity = read_identity(keyring_dir)?;
@@ -192,6 +193,9 @@ impl EncryptedStore {
             return Err(WalletError::JournalRollback);
         }
         let plaintext = decrypt(&identity, &ciphertext)?;
+        // Validate the same decrypted bytes while retaining the source writer
+        // lock, before creating the destination or copying any journal bytes.
+        let decoded = decode(&plaintext)?;
         create_private_dir(wallet_dir)?;
         separate_locations(wallet_dir, keyring_dir)?;
         write_new_sync(&wallet_dir.join("wallet.age"), &ciphertext)?;
@@ -206,7 +210,7 @@ impl EncryptedStore {
                 #[cfg(test)]
                 failpoint: None,
             },
-            plaintext,
+            decoded,
         ))
     }
 
@@ -216,11 +220,14 @@ impl EncryptedStore {
         // A backed-up wrapping identity can recover a guarded seed even when
         // operation-history metadata is gone. This path never restores an
         // unguarded wallet or treats a missing head as complete recovery.
-        let create_lock = !keyring_dir
-            .join("writer.lock")
-            .try_exists()
-            .map_err(|_| WalletError::Io)?;
-        let _lock = acquire_lock(keyring_dir, create_lock)?;
+        // A backup-only wrapping keyring may have no writer metadata. Reading
+        // it must not create files before the wallet accepts its profile. When
+        // a live-store lock exists, keep the original exclusive-reader check.
+        let _lock = match fs::symlink_metadata(keyring_dir.join("writer.lock")) {
+            Ok(_) => Some(acquire_lock(keyring_dir, false)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(WalletError::Io),
+        };
         let identity = read_identity(keyring_dir)?;
         let ciphertext = read_private(archive, MAX_CIPHERTEXT_BYTES)?;
         decrypt(&identity, &ciphertext)

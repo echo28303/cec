@@ -25,6 +25,44 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MAX_INPUT: u64 = 1024 * 1024;
+pub const REFERENCE_PROFILE_NAME: &str = "CEC-IRONWOOD-V3";
+pub const REFERENCE_DRIVER: &[u8] = include_bytes!("../../../scripts/cec-lab");
+
+/// Public build identity only: no entropy, native key construction, proof or
+/// filesystem mutation. Unqualified or historical artifacts are not a fallback.
+pub fn profile_identity() -> Result<Value> {
+    let artifacts = ProfileArtifacts::embedded();
+    let profile_id =
+        cec_crypto::verify_profile_artifacts(artifacts, &cec_crypto::reference_profile_id())?;
+    let profile: Value = serde_json::from_slice(artifacts.profile.ok_or("LAB_PROFILE_MISSING")?)?;
+    let lock: Value = serde_json::from_slice(artifacts.lock.ok_or("LAB_PROFILE_MISSING")?)?;
+    if profile["profile_name"] != REFERENCE_PROFILE_NAME
+        || lock["profile_name"] != REFERENCE_PROFILE_NAME
+    {
+        return Err("LAB_ACTIVE_PROFILE_REQUIRED".into());
+    }
+    let mut hashes = serde_json::Map::new();
+    for (name, bytes) in [
+        ("crypto-profile.json", artifacts.profile),
+        ("crypto-lock.json", artifacts.lock),
+        ("verification-key.bin", artifacts.verification_key),
+        ("Cargo.lock", artifacts.cargo_lock),
+    ] {
+        hashes.insert(
+            name.to_owned(),
+            Value::String(hex::encode(Sha256::digest(
+                bytes.ok_or("LAB_PROFILE_MISSING")?,
+            ))),
+        );
+    }
+    Ok(json!({
+        "schema": "cec-lab-profile-identity-v1",
+        "profile_name": REFERENCE_PROFILE_NAME,
+        "profile_id_hex": hex::encode(profile_id),
+        "artifact_sha256": hashes,
+        "driver_sha256": hex::encode(Sha256::digest(REFERENCE_DRIVER))
+    }))
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -211,6 +249,10 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
     {
         return Err("LAB_GENERATION_CONTRACT".into());
     }
+    // Direct internal generation is also an active-reference entry point.
+    // Both artifact qualification and native known answers precede fresh keys.
+    profile_identity()?;
+    let crypto = NativeCrypto::checked_new()?;
     let mut operators = BTreeSet::new();
     let mut endpoints = BTreeSet::new();
     let mut identities = Vec::new();
@@ -321,7 +363,6 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         }
         wallets.push(wallet);
     }
-    let crypto = NativeCrypto::checked_new()?;
     let artifacts = generate_genesis(&crypto, &network, &allocations)?;
     let ledger = Ledger::initialize(
         &crypto,

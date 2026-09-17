@@ -174,7 +174,11 @@ class NativePeerProxies(unittest.TestCase):
         bad = dict(mapping); bad.pop(next(iter(bad)))
         self.expect('NATIVE_PROXY_LISTENER_CENSUS', run.attach_native_peer_proxies, bad)
         lab.Run.attach_native_peer_proxies(run, mapping)
-        run.require_reference_signing()
+        # Profile qualification has its independent new component suite; this
+        # synthetic test continues to exercise actual listener ownership only.
+        with patch.object(run, 'require_active_profile') as profile:
+            run.require_reference_signing()
+            profile.assert_called_once_with()
         self.expect('NATIVE_PROXY_ALREADY_ATTACHED', run.attach_native_peer_proxies, mapping)
         self.assertEqual(before, {str(p.relative_to(run.path)): p.read_bytes() for p in run.path.rglob('*') if p.is_file()})
 

@@ -289,6 +289,9 @@ impl Store {
 mod tests;
 
 #[cfg(test)]
+mod startup_identity_tests;
+
+#[cfg(test)]
 mod foundation_tests {
     use super::*;
     #[test]

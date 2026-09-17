@@ -1,5 +1,93 @@
 use super::*;
+use orchard::{NoteVersion, ProtocolVersion, ValuePool, circuit::OrchardCircuitVersion};
 use std::{fs, time::Instant};
+
+// Public historical profile identity from baseline 52bc8608, not a selectable
+// runtime profile or a second verification path.
+const OLD_ORCHARD_PROFILE_ID: &str =
+    "461f8d73b95d53ed83f90c8136307423f0788d2f88d48925d40acf85e1266a48";
+
+#[test]
+fn fixed_ironwood_profile_and_exact_flags() {
+    assert_eq!(VERSION, BundleVersion::ironwood_v3());
+    assert_eq!(VERSION.value_pool(), ValuePool::Ironwood);
+    assert_eq!(VERSION.protocol_version(), ProtocolVersion::V3);
+    assert_eq!(VERSION.note_version(), NoteVersion::V3);
+    assert_eq!(VERSION.circuit_version(), OrchardCircuitVersion::PostNu6_3);
+    assert_eq!(PAYMENT_FLAGS, Flags::ENABLED);
+    assert_eq!(GENESIS_FLAGS, Flags::SPENDS_DISABLED);
+    assert_eq!(PAYMENT_FLAGS.to_byte(VERSION), Some(0x07));
+    assert_eq!(GENESIS_FLAGS.to_byte(VERSION), Some(0x06));
+    assert_eq!(PROFILE_NAME, "CEC-IRONWOOD-V3");
+    assert_eq!(PROFILE_SCHEMA_VERSION, "cec-crypto-profile-v1");
+    assert_eq!(LOCK_SCHEMA_VERSION, "cec-crypto-lock-v1");
+
+    for (policy, canonical, restricted) in
+        [(PAYMENT_FLAGS, 0x07, 0x03), (GENESIS_FLAGS, 0x06, 0x02)]
+    {
+        // Native Ironwood permits these restricted flags. CEC's one active
+        // policy rejects them before field/proof/authorization processing.
+        assert!(Flags::from_byte(restricted, VERSION).is_some());
+        let mut bytes = vec![0; GENESIS_BYTES];
+        bytes[0] = restricted;
+        assert_eq!(
+            parse_bundle(&bytes, policy).err(),
+            Some(CryptoError::Malformed("flags"))
+        );
+        bytes[0] = canonical | 0x08;
+        assert!(Flags::from_byte(bytes[0], VERSION).is_none());
+        assert_eq!(
+            parse_bundle(&bytes, policy).err(),
+            Some(CryptoError::Malformed("flags"))
+        );
+    }
+}
+
+#[test]
+fn profile_selection_rejects_historical_or_mixed_metadata() {
+    // Selection-field validation only; this synthetic object is never treated
+    // as a verified profile, dependency lock, key export or native result.
+    let active = serde_json::json!({
+        "profile_name": "CEC-IRONWOOD-V3",
+        "bundle_selector": "BundleVersion::ironwood_v3",
+        "value_pool": "Ironwood", "protocol_version": "V3", "note_version": "V3",
+        "circuit_version": "PostNu6_3", "payment_flags": 7, "genesis_flags": 6,
+        "proof_length_bytes": 7264,
+        "verification_key_fingerprint": {"method": "sha256-cec-ironwood-vk-canonical-v1"},
+    });
+    assert!(profile_selection_matches(&active));
+    for (field, old_value) in [
+        ("profile_name", serde_json::json!("CEC-ORCHARD-FIXED-V2")),
+        (
+            "bundle_selector",
+            serde_json::json!("BundleVersion::orchard_v2"),
+        ),
+        (
+            "bundle_selector",
+            serde_json::json!("BundleVersion::orchard_v3"),
+        ),
+        ("value_pool", serde_json::json!("Orchard")),
+        ("protocol_version", serde_json::json!("V2")),
+        ("note_version", serde_json::json!("V2")),
+        ("circuit_version", serde_json::json!("FixedPostNu6_2")),
+        ("payment_flags", serde_json::json!(3)),
+        ("genesis_flags", serde_json::json!(2)),
+        ("payment_flags", serde_json::json!("7")),
+        ("genesis_flags", serde_json::Value::Null),
+        ("proof_length_bytes", serde_json::json!(7265)),
+        (
+            "verification_key_fingerprint",
+            serde_json::json!({"method": "sha256-cec-orchard-vk-canonical-v1"}),
+        ),
+    ] {
+        let mut changed = active.clone();
+        changed[field] = old_value;
+        assert!(
+            !profile_selection_matches(&changed),
+            "accepted mixed field {field}"
+        );
+    }
+}
 
 #[test]
 fn fixed_sizes_header_and_empty_tree() {
@@ -28,17 +116,130 @@ fn fixed_sizes_header_and_empty_tree() {
 #[test]
 fn malformed_native_fields_are_bounded() {
     for n in [0, 1, 100, GENESIS_BYTES - 1, GENESIS_BYTES + 1] {
-        assert!(parse_bundle(&vec![0; n], 3).is_err());
+        assert!(parse_bundle(&vec![0; n], PAYMENT_FLAGS).is_err());
     }
     let mut bytes = vec![0; GENESIS_BYTES];
-    bytes[0] = 3;
-    bytes[41] = 2;
-    assert!(parse_bundle(&bytes, 3).is_err()); // Identity rk/epk are invalid.
     bytes[0] = 7;
-    assert!(parse_bundle(&bytes, 3).is_err());
+    bytes[41] = 2;
+    assert!(parse_bundle(&bytes, PAYMENT_FLAGS).is_err()); // Identity rk/epk are invalid.
     bytes[0] = 3;
+    assert!(parse_bundle(&bytes, PAYMENT_FLAGS).is_err());
+    bytes[0] = 7;
     bytes[41] = 3;
-    assert!(parse_bundle(&bytes, 3).is_err());
+    assert!(parse_bundle(&bytes, PAYMENT_FLAGS).is_err());
+}
+
+// Called only with a bundle already fully verified by the genuine native test.
+// Reinterpreting its ciphertext under the historical note domain tests decryption
+// policy only; no V2 proof is constructed or claimed to be rejected by this check.
+fn assert_v3_decryption_domain(bundle: &Bundle<Authorized, i64>, ivk: &IncomingViewingKey) {
+    assert_eq!(bundle.bundle_version(), VERSION);
+    let keys = std::slice::from_ref(ivk);
+    let received = bundle.decrypt_outputs_with_keys(keys);
+    assert!(!received.is_empty(), "V3_DECRYPT_EMPTY");
+    assert!(
+        received
+            .iter()
+            .all(|(_, _, note, _address, _memo)| note.version() == NoteVersion::V3),
+        "V3_DECRYPT_VERSION"
+    );
+    let old_domain = Bundle::try_from_parts(
+        bundle.actions().clone(),
+        *bundle.flags(),
+        *bundle.value_balance(),
+        *bundle.anchor(),
+        bundle.authorization().clone(),
+        BundleVersion::orchard_v2(),
+    )
+    .unwrap();
+    assert!(
+        old_domain.decrypt_outputs_with_keys(keys).is_empty(),
+        "V2_DOMAIN_ACCEPTED_V3"
+    );
+}
+
+/// One native unsigned two-output bundle, two viewing scopes, no proof generation.
+/// The received notes/memos remain private in memory; failure labels reveal none.
+#[test]
+#[ignore = "native V3 construction and IVK/OVK decryption; run in an allocated RAM-only slot"]
+fn native_ironwood_output_versions_and_viewing_scopes() {
+    let fvk = FullViewingKey::from(&generate_spending_key());
+    let scopes = [Scope::External, Scope::Internal];
+    let mut builder = Builder::new(
+        BundleType::Transactional {
+            bundle_required: true,
+            pad_to_minimum: Some(ACTIONS as u8),
+        },
+        VERSION,
+        GENESIS_FLAGS,
+        Anchor::empty_tree(),
+    )
+    .unwrap();
+    for (index, scope) in scopes.into_iter().enumerate() {
+        builder
+            .add_output(
+                Some(fvk.to_ovk(scope)),
+                fvk.address_at(0_u32, scope),
+                NoteValue::from_raw(11 + index as u64),
+                [0x51 + index as u8; 512],
+            )
+            .unwrap();
+    }
+    let (bundle, metadata) = builder.build::<i64>(&mut OsRng).unwrap().unwrap();
+    assert_eq!(bundle.bundle_version(), VERSION);
+    assert_eq!(bundle.circuit_version(), VERSION.circuit_version());
+    assert_eq!(bundle.flag_byte(), 0x06);
+    assert_eq!(bundle.actions().len(), ACTIONS);
+    for (index, scope) in scopes.into_iter().enumerate() {
+        let action = metadata.output_action_index(index).unwrap();
+        let (note, address, memo) = bundle
+            .decrypt_output_with_key(action, &fvk.to_ivk(scope))
+            .expect("V3_IVK_DECRYPT");
+        assert!(note.version() == NoteVersion::V3, "V3_IVK_VERSION");
+        assert!(note.value().inner() == 11 + index as u64, "V3_IVK_VALUE");
+        assert!(address == fvk.address_at(0_u32, scope), "V3_IVK_ADDRESS");
+        assert!(memo == [0x51 + index as u8; 512], "V3_IVK_MEMO");
+        let recovered = bundle
+            .recover_output_with_ovk(action, &fvk.to_ovk(scope))
+            .expect("V3_OVK_DECRYPT");
+        assert!(recovered.0.version() == NoteVersion::V3, "V3_OVK_VERSION");
+        assert!(
+            ExtractedNoteCommitment::from(recovered.0.commitment())
+                == ExtractedNoteCommitment::from(note.commitment()),
+            "V3_OVK_NOTE"
+        );
+        assert!(
+            recovered.1 == address && recovered.2 == memo,
+            "V3_OVK_PLAINTEXT"
+        );
+        assert!(
+            bundle
+                .decrypt_output_with_key(action, &fvk.to_ivk(scopes[1 - index]))
+                .is_none(),
+            "V3_WRONG_IVK_SCOPE"
+        );
+        assert!(
+            bundle
+                .recover_output_with_ovk(action, &fvk.to_ovk(scopes[1 - index]))
+                .is_none(),
+            "V3_WRONG_OVK_SCOPE"
+        );
+        // Same native plaintext fields, different rcm derivation. This tests
+        // note construction, not a circuit assertion about plaintext version.
+        let old_note = Note::from_parts(
+            note.recipient(),
+            note.value(),
+            note.rho(),
+            *note.rseed(),
+            NoteVersion::V2,
+        )
+        .unwrap();
+        assert!(
+            ExtractedNoteCommitment::from(old_note.commitment())
+                != ExtractedNoteCommitment::from(note.commitment()),
+            "V3_NOTE_DERIVATION"
+        );
+    }
 }
 
 /// Expensive real native proofs. Explicitly run with --ignored --test-threads=1.
@@ -73,6 +274,11 @@ fn native_genesis_payment_respend_and_negative_matrix() {
         )
         .unwrap();
     let genesis_verified = crypto.verify_genesis(&genesis, &boot, 0, 100).unwrap();
+    assert_eq!(genesis[0], 0x06);
+    assert_v3_decryption_domain(
+        &genesis_verified.bundle,
+        &sender_fvk.to_ivk(Scope::External),
+    );
     assert!(crypto.verify_genesis(&genesis, &boot, 0, 99).is_err());
     assert!(crypto.verify_genesis(&genesis, &boot, 1, 100).is_err());
     let mut injected = context.header_bytes().unwrap().to_vec();
@@ -126,7 +332,7 @@ fn native_genesis_payment_respend_and_negative_matrix() {
             genesis_root,
         )
         .unwrap();
-    let native_duplicate = parse_bundle(&duplicate[HEADER_BYTES..], 3).unwrap();
+    let native_duplicate = parse_bundle(&duplicate[HEADER_BYTES..], PAYMENT_FLAGS).unwrap();
     native_duplicate
         .verify_proof(&crypto.verifying_key)
         .unwrap();
@@ -160,6 +366,9 @@ fn native_genesis_payment_respend_and_negative_matrix() {
     let verified = crypto
         .verify_payment(&payment, &context, &[genesis_root.to_bytes()])
         .unwrap();
+    assert_eq!(payment[HEADER_BYTES], 0x07);
+    assert_v3_decryption_domain(&verified.bundle, &receiver_fvk.to_ivk(Scope::External));
+    assert_v3_decryption_domain(&verified.bundle, &sender_fvk.to_ivk(Scope::External));
     let note = verified
         .trial_decrypt(&receiver_fvk.to_ivk(Scope::External))
         .remove(0);
@@ -199,6 +408,7 @@ fn native_genesis_payment_respend_and_negative_matrix() {
     let respend_verified = crypto
         .verify_payment(&respend, &context, &[payment_root.to_bytes()])
         .unwrap();
+    assert_v3_decryption_domain(&respend_verified.bundle, &third_fvk.to_ivk(Scope::External));
     assert_eq!(
         respend_verified.trial_decrypt(&third_fvk.to_ivk(Scope::External))[0]
             .note
@@ -241,6 +451,10 @@ fn native_genesis_payment_respend_and_negative_matrix() {
     let merge_verified = crypto
         .verify_payment(&merge, &context, &[respend_root.to_bytes()])
         .unwrap();
+    assert_v3_decryption_domain(
+        &merge_verified.bundle,
+        &receiver_fvk.to_ivk(Scope::External),
+    );
     assert_eq!(
         merge_verified.trial_decrypt(&receiver_fvk.to_ivk(Scope::External))[0]
             .note
@@ -250,6 +464,30 @@ fn native_genesis_payment_respend_and_negative_matrix() {
     );
     tree.append(&merge_verified.commitments).unwrap();
     let mut negative_checks = 1;
+    // The old profile identity is rejected at the actual CEC header/context
+    // boundary, before native proof or authorization verification.
+    let mut old_profile_payment = payment.clone();
+    old_profile_payment[66..98].copy_from_slice(&hex::decode(OLD_ORCHARD_PROFILE_ID).unwrap());
+    assert_eq!(
+        crypto
+            .verify_payment(&old_profile_payment, &context, &[genesis_root.to_bytes()])
+            .err(),
+        Some(CryptoError::WrongContext)
+    );
+    negative_checks += 1;
+    for (original, policy, restricted) in [
+        (&payment[HEADER_BYTES..], PAYMENT_FLAGS, 0x03),
+        (genesis.as_slice(), GENESIS_FLAGS, 0x02),
+    ] {
+        assert!(parse_bundle(original, policy).is_ok());
+        let mut changed = original.to_vec();
+        changed[0] = restricted;
+        assert_eq!(
+            parse_bundle(&changed, policy).err(),
+            Some(CryptoError::Malformed("flags"))
+        );
+        negative_checks += 1;
+    }
     // Every outer identity and public native field, proof and authorization field.
     for offset in [
         0, 2, 34, 66, 98, 106, 114, 115, 116, 124, 156, 157, 189, 221, 253, 285, 317, 897, 977,
@@ -323,18 +561,18 @@ fn native_genesis_payment_respend_and_negative_matrix() {
     // so rejection cannot be merely an earlier invalid CEC signature.
     let mut bad = payment.clone();
     bad[HEADER_BYTES + 1682 + 4] ^= 1;
-    let parsed = parse_bundle(&bad[HEADER_BYTES..], 3).unwrap();
+    let parsed = parse_bundle(&bad[HEADER_BYTES..], PAYMENT_FLAGS).unwrap();
     assert!(parsed.verify_proof(&crypto.verifying_key).is_err());
     negative_checks += 1;
-    let wrong_vk = VerifyingKey::build(OrchardCircuitVersion::PostNu6_3);
-    let good = parse_bundle(&payment[HEADER_BYTES..], 3).unwrap();
+    let wrong_vk = VerifyingKey::build(OrchardCircuitVersion::FixedPostNu6_2);
+    let good = parse_bundle(&payment[HEADER_BYTES..], PAYMENT_FLAGS).unwrap();
     assert!(good.verify_proof(&wrong_vk).is_err());
     negative_checks += 1;
     // Genesis proof also has to fail independently when changed.
     let mut bad = genesis.clone();
     bad[1682 + 4] ^= 1;
     assert!(
-        parse_bundle(&bad, 2)
+        parse_bundle(&bad, GENESIS_FLAGS)
             .unwrap()
             .verify_proof(&crypto.verifying_key)
             .is_err()
@@ -348,12 +586,91 @@ fn native_genesis_payment_respend_and_negative_matrix() {
         fs::write(dir.join("respend.bin"), &respend).unwrap();
         fs::write(dir.join("merge.bin"), &merge).unwrap();
         fs::write(dir.join("duplicate-nullifier.bin"), &duplicate).unwrap();
-        let j = serde_json::json!({"classification":"public verification vectors; fresh private wallet keys not exported","context":"synthetic context for adapter tests, not a network descriptor","network_id":hex::encode(context.network_id),"config_hash":hex::encode(context.config_hash),"profile_id":hex::encode(context.profile_id),"boot_id":hex::encode(boot),"fee":1,"issued":100,"proof_bytes":PROOF_BYTES,"payment_bytes":PAYMENT_BYTES,"genesis_root":hex::encode(genesis_root.to_bytes()),"payment_root":hex::encode(payment_root.to_bytes()),"respend_root":hex::encode(respend_root.to_bytes()),"merge_root":hex::encode(tree.root().to_bytes()),"payment_tx_id":hex::encode(verified.tx_id),"respend_tx_id":hex::encode(respend_verified.tx_id),"wallet_digest":hex::encode(wallet_digest(&payment[..HEADER_BYTES+BODY_BYTES])),"native_duplicate_proof_and_auth_valid":true,"negative_checks":negative_checks,"elapsed_seconds":start.elapsed().as_secs_f64()});
+        let j = serde_json::json!({
+            "classification": "public verification vectors; fresh private wallet keys not exported",
+            "context": "synthetic context for adapter tests, not a network descriptor",
+            "profile_name": PROFILE_NAME,
+            "bundle_selector": BUNDLE_SELECTOR,
+            "value_pool": format!("{:?}", VERSION.value_pool()),
+            "protocol_version": format!("{:?}", VERSION.protocol_version()),
+            "note_version": format!("{:?}", VERSION.note_version()),
+            "circuit_version": format!("{:?}", VERSION.circuit_version()),
+            "payment_flags": payment[HEADER_BYTES], "genesis_flags": genesis[0],
+            "native_v3_note_decryption": true,
+            "network_id": hex::encode(context.network_id),
+            "config_hash": hex::encode(context.config_hash),
+            "profile_id": hex::encode(context.profile_id),
+            "boot_id": hex::encode(boot), "fee": 1, "issued": 100,
+            "proof_bytes": PROOF_BYTES, "payment_bytes": PAYMENT_BYTES,
+            "genesis_root": hex::encode(genesis_root.to_bytes()),
+            "payment_root": hex::encode(payment_root.to_bytes()),
+            "respend_root": hex::encode(respend_root.to_bytes()),
+            "merge_root": hex::encode(tree.root().to_bytes()),
+            "payment_tx_id": hex::encode(verified.tx_id),
+            "respend_tx_id": hex::encode(respend_verified.tx_id),
+            "wallet_digest": hex::encode(wallet_digest(&payment[..HEADER_BYTES + BODY_BYTES])),
+            "native_duplicate_proof_and_auth_valid": true,
+            "negative_checks": negative_checks,
+            "elapsed_seconds": start.elapsed().as_secs_f64(),
+        });
         fs::write(
             dir.join("roundtrip.json"),
             serde_json::to_vec_pretty(&j).unwrap(),
         )
         .unwrap();
+        // Bind this actual proving/negative run to the public bytes and compiled
+        // sources. Offline qualification must not accept an unrelated old PASS.
+        let vector_sha256: std::collections::BTreeMap<_, _> = [
+            "genesis.bin",
+            "payment.bin",
+            "respend.bin",
+            "merge.bin",
+            "duplicate-nullifier.bin",
+            "roundtrip.json",
+        ]
+        .into_iter()
+        .map(|name| {
+            (
+                name,
+                hex::encode(Sha256::digest(fs::read(dir.join(name)).unwrap())),
+            )
+        })
+        .collect();
+        let crypto_source_sha256: std::collections::BTreeMap<_, _> = [
+            (
+                "crates/cec-crypto/src/lib.rs",
+                include_bytes!("lib.rs").as_slice(),
+            ),
+            (
+                "crates/cec-crypto/src/anchor_hint.rs",
+                include_bytes!("anchor_hint.rs").as_slice(),
+            ),
+            (
+                "crates/cec-crypto/src/tests.rs",
+                include_bytes!("tests.rs").as_slice(),
+            ),
+            (
+                "crates/cec-crypto/src/timings.rs",
+                include_bytes!("timings.rs").as_slice(),
+            ),
+            (
+                "crates/cec-crypto/Cargo.toml",
+                include_bytes!("../Cargo.toml").as_slice(),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, bytes)| (name, hex::encode(Sha256::digest(bytes))))
+        .collect();
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "schema":"cec-native-vector-generation-v1", "profile_name":PROFILE_NAME,
+                "vector_sha256":vector_sha256, "crypto_source_sha256":crypto_source_sha256,
+                "cargo_lock_sha256":hex::encode(Sha256::digest(include_bytes!("../../../Cargo.lock"))),
+                "executable_sha256":hex::encode(Sha256::digest(fs::read(std::env::current_exe().unwrap()).unwrap())),
+                "negative_checks":negative_checks,
+            })
+        );
     }
     eprintln!(
         "native genesis/payment/respend complete: {negative_checks} negative checks, {:?}",
@@ -428,7 +745,7 @@ fn native_ciphertext_swaps_are_bound_by_every_authorization() {
         (bytes, received[0].action_index)
     });
     let originals = payments.each_ref().map(|(bytes, _)| {
-        let bundle = parse_bundle(&bytes[HEADER_BYTES..], 3).unwrap();
+        let bundle = parse_bundle(&bytes[HEADER_BYTES..], PAYMENT_FLAGS).unwrap();
         let digest = wallet_digest(&bytes[..HEADER_BYTES + BODY_BYTES]);
         bundle.verify_proof(&crypto.verifying_key).unwrap();
         for action in bundle.actions() {
@@ -479,7 +796,7 @@ fn native_ciphertext_swaps_are_bound_by_every_authorization() {
             // Canonical native decoding and the unchanged genuine proof must
             // still succeed: rejection is specifically authorization binding,
             // not invalid field encodings, an anchor mismatch, or a bad proof.
-            let parsed = parse_bundle(&swapped[HEADER_BYTES..], 3).unwrap();
+            let parsed = parse_bundle(&swapped[HEADER_BYTES..], PAYMENT_FLAGS).unwrap();
             assert!(effects(&parsed) == effects(&originals[target]));
             assert!(
                 parsed.authorization().proof().as_ref()
@@ -529,6 +846,7 @@ fn native_ciphertext_swaps_are_bound_by_every_authorization() {
 fn profile_startup_rejects_absent_mismatched_key_and_lock() {
     let artifacts = ProfileArtifacts::embedded();
     let id = reference_profile_id();
+    assert_ne!(hex::encode(id), OLD_ORCHARD_PROFILE_ID);
     assert_eq!(verify_profile_artifacts(artifacts, &id).unwrap(), id);
     for field in 0..4 {
         let mut bad = artifacts;
@@ -562,11 +880,12 @@ fn profile_startup_rejects_absent_mismatched_key_and_lock() {
         Err(CryptoError::ProfileMismatch)
     );
     let mut lock = artifacts.lock.unwrap().to_vec();
+    let fingerprint = hex::encode(Sha256::digest(artifacts.verification_key.unwrap()));
     let pos = lock
-        .windows(64)
-        .position(|w| w == b"879fa0731e286769d1a42efe22888139fd46b8025178254f968100efd13ddf8d")
+        .windows(fingerprint.len())
+        .position(|w| w == fingerprint.as_bytes())
         .unwrap();
-    lock[pos] = b'0';
+    lock[pos] = if lock[pos] == b'0' { b'1' } else { b'0' };
     assert_eq!(
         verify_profile_artifacts(
             ProfileArtifacts {

@@ -15,35 +15,35 @@
     },
     "unsigned-body.bin": {
       "bytes": 8950,
-      "sha256": "aeb40808d14c896659428456a76fc621ff9b11f2b300dd19ae916e85a4a5d528"
+      "sha256": "7392c0c775384efdc9b89059ac3afc6d7a3f337ccb7d9dc7b18a2e27521229a2"
     },
     "payment-preimage.bin": {
       "bytes": 9065,
-      "sha256": "80d026d3fa8940a982d6627d1633f5554a189e6eaf2adf16458ea46c375911c8"
+      "sha256": "ece564e9601d73f948fc1f33cb323bb850647ac1f00c6bcaca4614c1e8565b94"
     },
     "proof.bin": {
       "bytes": 7264,
-      "sha256": "54e5297720376a9fd4c63dda502b5be7fe2aac4bba2ec96512a2321dd02317a7"
+      "sha256": "b66bea8c0b64fd5421659c65927447aa8a7b7358575edfe4504cb5f0585b9315"
     },
     "spend-signatures.bin": {
       "bytes": 128,
-      "sha256": "b1c936ec4651c13fa82b0d86d036b9ad4f3096bbf37c824b479f1e21de12e432"
+      "sha256": "f1a1839808edc129fcc00efe46e070a1493657eebbeaffd1d7fb9acbf4ebf42f"
     },
     "binding-signature.bin": {
       "bytes": 64,
-      "sha256": "eef254dbde65371e1cd11fa6c269d198bec14a8f694a6d794c78502f70f9f46e"
+      "sha256": "b49c8bc96066bd0f13364e10d12d4fb43faa59c2b183e0ab445637146eeb28c4"
     },
     "wallet-digest.bin": {
       "bytes": 32,
-      "sha256": "c0d21b9214442bde1c4c373f2c3f747d6913c52bade537a1eddf601ae7a64e47"
+      "sha256": "f1cbb24194aca4d0241959d1e04ccde0053a50e5c26d1e4cf4fa8a2905fdd571"
     },
     "transaction-id.bin": {
       "bytes": 32,
-      "sha256": "b6da02aa9f9099152b1500f9042ffff57b6c051cf0a4cc1e07d52e5742e880b1"
+      "sha256": "185fd533476a1640b04771d922a3788c2b0a5a7bae738e40f9a0a72f3a3cea54"
     },
     "genesis-unsigned-body.bin": {
       "bytes": 8950,
-      "sha256": "2b12b2f794449e490a93fb89677197c444fe60c8b9f4047303e06a17a9bd81df"
+      "sha256": "007bd8be9d7dc22d4fcd9747c796597296d881a62447dcc46a00da51abac3392"
     }
   }
 }

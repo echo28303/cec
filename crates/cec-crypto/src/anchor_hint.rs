@@ -2,8 +2,8 @@
 //! A hint carries no proof, authorization, root-membership or money authority.
 
 use super::{
-    Authorized, Bundle, CryptoError, HEADER_BYTES, PAYMENT_BYTES, PaymentContext, Result,
-    parse_bundle,
+    Authorized, Bundle, CryptoError, HEADER_BYTES, PAYMENT_BYTES, PAYMENT_FLAGS, PaymentContext,
+    Result, parse_bundle,
 };
 
 /// Only canonical parsing constructs this advisory value. In particular it is
@@ -27,7 +27,7 @@ pub(super) fn parse_payment(
     if bytes[..HEADER_BYTES] != context.header_bytes()? {
         return Err(CryptoError::WrongContext);
     }
-    let bundle = parse_bundle(&bytes[HEADER_BYTES..], 3)?;
+    let bundle = parse_bundle(&bytes[HEADER_BYTES..], PAYMENT_FLAGS)?;
     if *bundle.value_balance() < 0
         || u64::try_from(*bundle.value_balance()).ok() != Some(context.fee)
     {
@@ -70,7 +70,7 @@ mod tests {
     #[test]
     fn hint_is_only_canonical_parsing_and_never_native_verification() {
         let context = context();
-        let expected = parse_bundle(&PAYMENT[HEADER_BYTES..], 3)
+        let expected = parse_bundle(&PAYMENT[HEADER_BYTES..], PAYMENT_FLAGS)
             .unwrap()
             .anchor()
             .to_bytes();

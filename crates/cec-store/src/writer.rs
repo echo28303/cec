@@ -678,6 +678,35 @@ fn batch_event(batch: &PreparedBatch) -> Result<Event, StoreError> {
     }
     Event::decode(&raw.value)
 }
+fn check_initialization(
+    guard: &Guard,
+    state: &State,
+    crypto: &NativeCrypto,
+) -> Result<(), StoreError> {
+    // A complete first prepare is required even when its commit was interrupted.
+    // The exact descriptor, genesis artifacts, signer and guard nonce are bound
+    // before torn-tail repair, RocksDB open/create or pending-batch recovery.
+    let first = guard
+        .batches
+        .first()
+        .or(guard.pending.as_ref())
+        .ok_or(StoreError::HistoryUnavailable)?;
+    if first.seq != 1
+        || !matches!(batch_event(first)?, Event::Initialize(ref bytes) if *bytes == state.initialization)
+    {
+        return Err(StoreError::HistoryUnavailable);
+    }
+    let (expected, _) = state.clone().apply(
+        crypto,
+        &Event::Initialize(state.initialization.clone()),
+        1,
+        None,
+    )?;
+    if first.records != expected {
+        return Err(StoreError::Integrity);
+    }
+    Ok(())
+}
 fn expected_image(batches: &[PreparedBatch]) -> Result<crate::DatabaseImage, StoreError> {
     let mut expected = BTreeMap::new();
     for b in batches {
@@ -938,17 +967,17 @@ impl DurableWriter {
             profile,
             &genesis.context().profile,
         )?);
-        let mut guard = Guard::open(&directory.join("cec-continuity.bin"))?;
         let key = load_key(&directory)?;
-        if key.verifying_key().to_bytes() != identity.public_key()
-            || guard.public_key != identity.public_key()
-        {
-            return Err(StoreError::Integrity);
-        }
-        if guard.committed_seq != 0 || guard.pending.is_some() {
-            return Err(StoreError::HistoryUnavailable);
-        }
-        let state = State::new(genesis, guard.public_key, guard.nonce)?;
+        let (mut guard, state) =
+            Guard::open_checked(&directory.join("cec-continuity.bin"), |guard| {
+                guard.require_pristine()?;
+                if key.verifying_key().to_bytes() != identity.public_key()
+                    || guard.public_key != identity.public_key()
+                {
+                    return Err(StoreError::Integrity);
+                }
+                State::new(genesis, guard.public_key, guard.nonce)
+            })?;
         let mut initialized = state.clone();
         let (records, _) = initialized.apply(
             &crypto,
@@ -997,12 +1026,16 @@ impl DurableWriter {
             profile,
             &genesis.context().profile,
         )?);
-        let mut guard = Guard::open(&directory.join("cec-continuity.bin"))?;
         let key = load_key(&directory)?;
-        if key.verifying_key().to_bytes() != guard.public_key {
-            return Err(StoreError::Integrity);
-        }
-        let mut state = State::new(genesis, guard.public_key, guard.nonce)?;
+        let (mut guard, mut state) =
+            Guard::open_checked(&directory.join("cec-continuity.bin"), |guard| {
+                if key.verifying_key().to_bytes() != guard.public_key {
+                    return Err(StoreError::Integrity);
+                }
+                let state = State::new(genesis, guard.public_key, guard.nonce)?;
+                check_initialization(guard, &state, &crypto)?;
+                Ok(state)
+            })?;
         let mut store = if database.exists() {
             Store::open_existing(&database)?
         } else {

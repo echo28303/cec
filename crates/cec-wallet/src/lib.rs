@@ -229,6 +229,7 @@ impl Wallet {
     /// Creates fresh keys before genesis allocation, on a known CEC network.
     /// Both directories must be new, distinct CEC-owned paths; parents exist.
     pub fn create(wallet_dir: &Path, keyring_dir: &Path, network: Id, profile: Id) -> Result<Self> {
+        require_active_profile(&profile)?;
         let mut seed = Zeroizing::new([0; 32]);
         OsRng
             .try_fill_bytes(seed.as_mut())
@@ -263,8 +264,9 @@ impl Wallet {
     }
 
     pub fn restore_journal(wallet_dir: &Path, keyring_dir: &Path, archive: &Path) -> Result<Self> {
-        let (store, raw) = EncryptedStore::restore_journal(wallet_dir, keyring_dir, archive)?;
-        Self::from_store(store, &raw)
+        let (store, disk) =
+            EncryptedStore::restore_journal(wallet_dir, keyring_dir, archive, decode_disk)?;
+        Ok(Self::from_validated_disk(store, disk))
     }
 
     pub fn restore_seed(
@@ -278,6 +280,7 @@ impl Wallet {
         if backup.version != "cec-seed-backup-v1" {
             return Err(WalletError::Artifact);
         }
+        require_active_profile(&backup.profile)?;
         let disk = WalletDisk {
             version: VERSION.into(),
             seed: backup.seed,
@@ -302,15 +305,17 @@ impl Wallet {
     }
 
     fn from_store(store: EncryptedStore, raw: &[u8]) -> Result<Self> {
-        let disk: WalletDisk = serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
-        validate_disk(&disk)?;
-        Ok(Self {
+        Ok(Self::from_validated_disk(store, decode_disk(raw)?))
+    }
+
+    fn from_validated_disk(store: EncryptedStore, disk: WalletDisk) -> Self {
+        Self {
             store,
             disk,
             ledger: None,
             notes: BTreeMap::new(),
             uncertain: false,
-        })
+        }
     }
 
     pub fn export_journal(&self, path: &Path) -> Result<()> {
@@ -918,7 +923,23 @@ fn encode(disk: &WalletDisk) -> Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
+fn require_active_profile(profile: &Id) -> Result<()> {
+    if *profile != cec_crypto::reference_profile_id() {
+        return Err(WalletError::Network);
+    }
+    Ok(())
+}
+
+fn decode_disk(raw: &[u8]) -> Result<WalletDisk> {
+    let disk: WalletDisk = serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
+    validate_disk(&disk)?;
+    Ok(disk)
+}
+
 fn validate_disk(disk: &WalletDisk) -> Result<()> {
+    // A retained historical wallet is usable only by its matching historical
+    // binary. This check also protects address/export before ledger bootstrap.
+    require_active_profile(&disk.profile)?;
     if disk.version != VERSION
         || disk.operations.len() > MAX_OPERATIONS
         || disk.receipts.len() > MAX_OPERATIONS
@@ -1107,5 +1128,7 @@ fn increment_diversifier(index: &mut [u8; 11]) -> Result<()> {
 mod privacy_scan_tests;
 #[cfg(test)]
 mod private_output_tests;
+#[cfg(test)]
+mod profile_boundary_tests;
 #[cfg(test)]
 mod tests;

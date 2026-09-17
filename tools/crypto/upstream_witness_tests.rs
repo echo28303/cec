@@ -2,20 +2,21 @@
     // module only; it is never compiled into a CEC node or the runtime dependency.
     #[test]
     fn cec_malicious_private_witnesses() {
-        let pk=ProvingKey::build(OrchardCircuitVersion::FixedPostNu6_2);
-        let vk=VerifyingKey::build(OrchardCircuitVersion::FixedPostNu6_2);
-        let (valid, instance, _) = cec_nonzero_fixture(OsRng, OrchardCircuitVersion::FixedPostNu6_2, false);
+        let circuit_version=crate::bundle::BundleVersion::ironwood_v3().circuit_version();
+        let pk=ProvingKey::build(circuit_version);
+        let vk=VerifyingKey::build(circuit_version);
+        let (valid, instance, _) = cec_nonzero_fixture(OsRng, circuit_version, false);
         let raw=instance.to_halo2_instance().iter().map(|p|p.to_vec()).collect();
         assert_eq!(MockProver::run(K,&valid,raw).unwrap().verify(),Ok(()));
         let proof=Proof::create(&pk,&[valid],core::slice::from_ref(&instance),OsRng).unwrap();
         proof.verify(&vk,core::slice::from_ref(&instance)).unwrap();
         for case in ["value_creation", "wrong_ownership", "wrong_nullifier_key", "wrong_membership_path"] {
-            let (mut circuit,mut public,note)=cec_nonzero_fixture(OsRng,OrchardCircuitVersion::FixedPostNu6_2,false);
+            let (mut circuit,mut public,note)=cec_nonzero_fixture(OsRng,circuit_version,false);
             match case {
                 // A hidden output value different from the constrained output commitment.
                 "value_creation"=>circuit.v_new=Value::known(crate::value::NoteValue::from_raw(1)),
                 "wrong_ownership"=>{
-                    let (_, wrong_fvk, _) = Note::dummy(&mut OsRng,None,NoteVersion::V2);
+                    let (_, wrong_fvk, _) = Note::dummy(&mut OsRng,None,NoteVersion::V3);
                     let alpha=pallas::Scalar::random(OsRng);
                     let wrong_ak:crate::keys::SpendValidatingKey=wrong_fvk.clone().into();
                     public.rk=wrong_ak.randomize(&alpha);
@@ -25,7 +26,7 @@
                     circuit.rivk=Value::known(wrong_fvk.rivk(crate::keys::Scope::External));
                 },
                 "wrong_nullifier_key"=>{
-                    let (_,wrong_fvk,_)=Note::dummy(&mut OsRng,None,NoteVersion::V2);
+                    let (_,wrong_fvk,_)=Note::dummy(&mut OsRng,None,NoteVersion::V3);
                     circuit.nk=Value::known(*wrong_fvk.nk());
                     public.nf_old=note.nullifier(&wrong_fvk);
                 },
