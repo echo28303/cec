@@ -6,6 +6,7 @@ claims a valid proof for an uncommitted root. Native execution belongs to the
 explicit dedicated-service entry point; importing this module starts nothing.
 """
 import argparse
+from contextlib import contextmanager
 import base64
 import errno
 import hashlib
@@ -186,6 +187,40 @@ def before_cooldown(trigger, now, needed=0):
             'POST_CATCHUP_PROBE_MUST_PRECEDE_ORIGINAL_COOLDOWN')
 
 
+@contextmanager
+def read_observation_deadline(until):
+    """Tighten the main-thread phase alarm across all I/O and BUSY attempts.
+
+    urllib's socket timeout alone is not an absolute response deadline. The
+    existing phase alarm is restored at its original absolute time, never
+    renewed; SIGINT/SIGTERM handling and cleanup ownership remain unchanged.
+    """
+    now = time.monotonic()
+    previous, interval = signal.getitimer(signal.ITIMER_REAL)
+    require(interval == 0, 'UNEXPECTED_REPEATING_PHASE_ALARM')
+    previous_until = now + previous if previous > 0 else None
+    effective = min(until, previous_until) if previous_until is not None else until
+    require(effective > now, 'READ_ONLY_OBSERVATION_DEADLINE')
+    handler = signal.getsignal(signal.SIGALRM)
+
+    def expired(_number, _frame):
+        raise Failure('READ_ONLY_OBSERVATION_DEADLINE')
+
+    signal.signal(signal.SIGALRM, expired)
+    try:
+        remaining = effective - time.monotonic()
+        require(remaining > 0, 'READ_ONLY_OBSERVATION_DEADLINE')
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, handler)
+        if previous_until is not None:
+            remaining = previous_until - time.monotonic()
+            require(remaining > 0, 'NATIVE_SYNC_PHASE_DEADLINE')
+            signal.setitimer(signal.ITIMER_REAL, remaining)
+
+
 class Interruption:
     def __init__(self, result):
         self.result, self.cleaning = result, False
@@ -210,6 +245,7 @@ class Experiment(base.Experiment):
         self.terminal_observed = None
         self.negative_complete = False
         self.restored = False
+        self.read_observation_attempts = []
 
     def healthy_processes(self):
         self.proxies.check()
@@ -330,12 +366,45 @@ class Experiment(base.Experiment):
             self.probe_label = 'uncommitted'
             self.save('uncommitted-probe-scope.json', self.probe)
 
+    def observation_api(self, operator, payload, expected_error=None):
+        operation = payload.get('operation')
+        require((operation == 'get_payment_status' and expected_error is None)
+                or (operation == 'get_artifact' and expected_error == 'NOT_FOUND'),
+                'READ_ONLY_NEGATIVE_OBSERVATION_REQUIRED')
+        until = time.monotonic() + min(2, self.budget.remaining())
+        with read_observation_deadline(until):
+            while True:
+                self.budget.remaining()
+                require(time.monotonic() < until, 'READ_ONLY_OBSERVATION_DEADLINE')
+                # The inherited transport retains every response, enforces
+                # the original HTTP count/byte limits and fixed /v0 route.
+                value, raw = self.http(operator['api_address'], payload, 65536, native=False)
+                require(isinstance(value, dict) and set(value) == {'ok', 'data', 'code'}
+                        and type(value['ok']) is bool, 'API_ENVELOPE')
+                busy = value['ok'] is False and value['data'] is None and value['code'] == 'BUSY'
+                self.read_observation_attempts.append({'http_call': self.calls, 'operation': operation,
+                    'response_sha256': hashlib.sha256(raw).hexdigest(), 'busy': busy,
+                    'elapsed_seconds': time.monotonic() - self.budget.started})
+                require(len(self.read_observation_attempts) <= 1200, 'HTTP_CALL_BOUND')
+                self.budget.remaining()
+                require(time.monotonic() < until, 'READ_ONLY_OBSERVATION_DEADLINE')
+                if busy:
+                    time.sleep(min(0.02, max(0, until - time.monotonic())))
+                    continue
+                if expected_error is not None:
+                    require(value['ok'] is False and value['data'] is None
+                            and value['code'] == expected_error, 'EXPECTED_API_REFUSAL')
+                    return value
+                require(value['ok'] is True and value['code'] is None and isinstance(value['data'], dict),
+                        'UNEXPECTED_API_REJECTION')
+                return value['data']
+
     def no_admission(self):
         transaction = self.probe['tx_id_hex']
-        value = self.api(self.target, {'operation': 'get_payment_status', 'tx_id_hex': transaction})
+        value = self.observation_api(self.target, {'operation': 'get_payment_status', 'tx_id_hex': transaction})
         exact_unknown(value, transaction)
         for kind in ARTIFACTS:
-            self.api(self.target, {'operation': 'get_artifact', 'tx_id_hex': transaction, 'kind': kind}, 'NOT_FOUND')
+            self.observation_api(self.target, {'operation': 'get_artifact', 'tx_id_hex': transaction, 'kind': kind}, 'NOT_FOUND')
         return {'tx_id_hex': transaction, 'status': 'UNKNOWN', 'all_artifacts': 'NOT_FOUND'}
 
     def trigger(self):
@@ -645,6 +714,7 @@ def main():
                          'coordinator_cycle_seconds': 60, 'native_lifecycle_seconds': 15,
                          'sampled_height_stop_is_not_literal_native_commit_cap': True,
                          'negative_observation_seconds': NEGATIVE_SECONDS, 'negative_phase_seconds': 70,
+                         'read_only_observation_seconds': 2,
                          'separate_cleanup_recovery_seconds': 60, 'initial_submission_retries': 0}}
     interrupted = Interruption(result)
     for number in [signal.SIGINT, signal.SIGTERM, signal.SIGALRM]:
@@ -714,11 +784,14 @@ def main():
             result['signed_history_bytes'] = experiment.history_bytes
             result['negative_terminal_observed'] = experiment.terminal_observed
             result['negative_complete'] = experiment.negative_complete
+            result['read_only_observation_count'] = len(experiment.read_observation_attempts)
+            result['read_only_busy_count'] = sum(row['busy'] for row in experiment.read_observation_attempts)
             result['all_recorded_direct_children_reaped'] = all(p.poll() is not None for p, _ in experiment.owned.children)
             result['all_helper_groups_stopped'] = all(p.returncode is not None for p, _ in experiment.commands.children)
             experiment.save('health-observations.json', experiment.observations)
             experiment.save('control-observations.json', experiment.control_observations)
             experiment.save('negative-observations-final.json', experiment.negative_observations)
+            experiment.save('read-only-observation-attempts.json', experiment.read_observation_attempts)
             experiment.save('result.json', result)
     print(json.dumps({'status': result['status'], 'scenario': args.scenario, 'run_id': result['run_id'], 'result': str(directory / 'result.json')}))
     return 0 if result['status'] == 'PASS' else 1

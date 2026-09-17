@@ -6,6 +6,7 @@ from pathlib import Path
 import signal
 import json
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -126,6 +127,148 @@ class RamOnlyTests(unittest.TestCase):
             self.assertEqual(service['ram_only']['after_cleanup_status'], 'FAIL')
             self.assertEqual(errors, ['CEC_ZERO_SWAP_AFTER_CLEANUP_FAILED'])
             self.assertNotIn('untrusted diagnostic', str(service))
+
+
+class ReadObservationTests(unittest.TestCase):
+    BUSY = {'ok': False, 'data': None, 'code': 'BUSY'}
+    ABSENT = {'ok': False, 'data': None, 'code': 'NOT_FOUND'}
+
+    def fixture(self, responses):
+        now = [100.0]
+        e = object.__new__(runner.Experiment)
+        e.target, e.probe = {'api_address': '127.0.0.1:12345'}, {'tx_id_hex': '11' * 32}
+        e.budget = runner.base.Budget(lambda: now[0])
+        e.budget.enter(70)
+        e.trigger_started = 100.0
+        e.calls, e.call_bytes, e.read_observation_attempts = 0, 0, []
+        e.directory = Path('/cec-public-synthetic-read')
+        writes, requests = {}, []
+        e.cold = SimpleNamespace(encoded=lambda value: json.dumps(value).encode(),
+            write_new=lambda path, raw: writes.__setitem__(path.name, raw))
+        sequence = iter(responses) if not callable(responses) else None
+
+        def open_response(request, timeout):
+            self.assertEqual(request.full_url, 'http://127.0.0.1:12345/v0')
+            self.assertEqual(request.get_method(), 'POST')
+            requests.append((json.loads(request.data), timeout))
+            value = responses() if callable(responses) else next(sequence)
+            response = Mock()
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            response.read.return_value = json.dumps(value).encode()
+            return response
+
+        e.run = SimpleNamespace(lab=SimpleNamespace(OPENER=SimpleNamespace(open=Mock(side_effect=open_response))))
+        return e, now, writes, requests
+
+    @staticmethod
+    def unknown():
+        return {'ok': True, 'code': None, 'data': dict(tx_id_hex='11' * 32, status='UNKNOWN',
+            receipt_b64=None, checkpoint_height=None, last_error=None)}
+
+    @contextmanager
+    def clock(self, now):
+        with patch.object(runner.time, 'monotonic', side_effect=lambda: now[0]), \
+             patch.object(runner.time, 'sleep', side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds)):
+            yield
+
+    def test_actual_no_admission_waits_busy_then_requires_status_and_every_artifact(self):
+        e, now, writes, requests = self.fixture([self.BUSY, self.unknown(), self.BUSY,
+                                                self.ABSENT, self.ABSENT, self.ABSENT, self.ABSENT])
+        with self.clock(now):
+            result = e.no_admission()
+        self.assertEqual(result['status'], 'UNKNOWN')
+        self.assertEqual(len(requests), 7)
+        self.assertEqual([request['kind'] for request, _ in requests if request['operation'] == 'get_artifact'],
+                         ['payment', *runner.ARTIFACTS])
+        self.assertTrue(all(request['operation'] in ('get_payment_status', 'get_artifact') for request, _ in requests))
+        self.assertEqual(len(writes), 7)
+        self.assertEqual(sum(row['busy'] for row in e.read_observation_attempts), 2)
+        for row in e.read_observation_attempts:
+            self.assertEqual(row['response_sha256'], hashlib.sha256(writes[f"http-{row['http_call']:04}.raw"]).hexdigest())
+        self.assertEqual(e.trigger_started, 100.0)
+        self.assertEqual(e.budget.phase_until, 170.0)
+        self.assertEqual(e.budget.work_until, 635.0)
+
+    def test_persistent_busy_exhausts_one_absolute_read_deadline(self):
+        e, now, writes, requests = self.fixture(lambda: self.BUSY)
+        with self.clock(now), self.assertRaisesRegex(runner.Failure, 'READ_ONLY_OBSERVATION_DEADLINE'):
+            e.no_admission()
+        self.assertLessEqual(now[0], 102.001)
+        self.assertGreater(now[0], 101.99)
+        self.assertTrue(all(row['busy'] for row in e.read_observation_attempts))
+        self.assertEqual(len(requests), len(writes))
+        self.assertTrue(all(request['operation'] == 'get_payment_status' for request, _ in requests))
+        self.assertEqual(e.trigger_started, 100.0)
+        self.assertEqual(e.budget.phase_until, 170.0)
+
+    def test_other_error_malformed_busy_and_admitted_status_fail_immediately(self):
+        pending = self.unknown()
+        pending['data']['status'] = 'PENDING_UNKNOWN'
+        for response in [dict(self.BUSY, ok=0), dict(self.BUSY, extra=None),
+                         dict(self.BUSY, data={}), dict(self.BUSY, ok=True),
+                         dict(self.BUSY, code='NOT_READY'), pending]:
+            with self.subTest(response=response):
+                e, now, writes, requests = self.fixture([response])
+                with self.clock(now), self.assertRaises(runner.Failure):
+                    e.no_admission()
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(len(writes), 1)
+                self.assertEqual(now[0], 100.0)
+
+    def test_existing_artifact_fails_after_busy_without_skipping_other_oracles(self):
+        e, now, _writes, requests = self.fixture([self.unknown(), self.BUSY,
+            {'ok': True, 'code': None, 'data': {'artifact_b64': 'cHVibGlj'}}])
+        with self.clock(now), self.assertRaisesRegex(runner.Failure, 'EXPECTED_API_REFUSAL'):
+            e.no_admission()
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests[-1][0]['kind'], 'payment')
+
+    def test_submit_and_dry_run_cannot_enter_read_retry_path(self):
+        for operation in ('submit_payment', 'dry_run', 'get_health'):
+            e, now, writes, requests = self.fixture([])
+            with self.clock(now), self.assertRaisesRegex(runner.Failure, 'READ_ONLY_NEGATIVE_OBSERVATION_REQUIRED'):
+                e.observation_api(e.target, {'operation': operation})
+            self.assertFalse(requests)
+            self.assertFalse(writes)
+            self.assertEqual(e.calls, 0)
+
+    def test_original_short_phase_and_http_count_still_bound_read_retries(self):
+        e, now, _writes, _requests = self.fixture(lambda: self.BUSY)
+        e.budget.phase_until = 100.1
+        with self.clock(now), self.assertRaisesRegex(runner.Failure, 'NATIVE_SYNC_PHASE_DEADLINE|READ_ONLY_OBSERVATION_DEADLINE'):
+            e.no_admission()
+        self.assertEqual(e.budget.phase_until, 100.1)
+        self.assertLessEqual(now[0], 100.101)
+        e, now, _writes, requests = self.fixture([self.unknown()])
+        e.calls = 1200
+        with self.clock(now), self.assertRaisesRegex(runner.Failure, 'HTTP_CALL_BOUND'):
+            e.no_admission()
+        self.assertFalse(requests)
+
+    def test_parent_phase_alarm_restored_at_its_old_absolute_time(self):
+        e, now, _writes, _requests = self.fixture([self.BUSY, self.unknown()])
+        original_handler = signal.getsignal(signal.SIGALRM)
+        with self.clock(now), patch.object(runner.signal, 'getitimer', return_value=(70.0, 0.0)), \
+             patch.object(runner.signal, 'setitimer') as timer:
+            e.observation_api(e.target, {'operation': 'get_payment_status', 'tx_id_hex': '11' * 32})
+        self.assertEqual(timer.call_args_list[0].args, (signal.ITIMER_REAL, 2.0))
+        self.assertAlmostEqual(timer.call_args_list[-1].args[1], 69.98)
+        self.assertEqual(signal.getsignal(signal.SIGALRM), original_handler)
+        self.assertEqual(e.budget.phase_until, 170.0)
+
+    def test_absolute_alarm_interrupts_stalled_io_and_restores_handler(self):
+        e, _now, _writes, _requests = self.fixture([])
+        e.budget = runner.base.Budget()
+        e.budget.enter(70)
+        e.run.lab.OPENER.open.side_effect = lambda *_args, **_kwargs: time.sleep(10)
+        original_handler = signal.getsignal(signal.SIGALRM)
+        started = time.monotonic()
+        with self.assertRaisesRegex(runner.Failure, 'READ_ONLY_OBSERVATION_DEADLINE'):
+            e.observation_api(e.target, {'operation': 'get_payment_status', 'tx_id_hex': '11' * 32})
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(signal.getsignal(signal.SIGALRM), original_handler)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
 
 
 class OracleTests(unittest.TestCase):
@@ -381,7 +524,7 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(expected_error, 'NOT_FOUND')
             return {'ok': False, 'data': None, 'code': 'NOT_FOUND'}
 
-        experiment.api = api
+        experiment.observation_api = api
         experiment.no_admission()
         self.assertEqual(len(calls), 5)
         self.assertEqual([request['kind'] for request, _ in calls[1:]], list(runner.ARTIFACTS))
