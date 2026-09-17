@@ -1,6 +1,8 @@
 //! Local process assembly. All signing remains unavailable until the native
 //! engine is synchronized with this writer's committed state.
-use crate::{Node, collector, engine::Engine, error, metrics::Metrics, peer, publication};
+use crate::{
+    Node, anchor_sync, collector, engine::Engine, error, metrics::Metrics, peer, publication,
+};
 use cec_abci::{
     application::CecApplication,
     cli::ProfileFiles,
@@ -50,6 +52,7 @@ pub struct Config {
     pub api_address: SocketAddr,
     pub engine_rpc: SocketAddr,
     pub engine_node_id: String,
+    pub anchor_sync: anchor_sync::Config,
     pub routes: Vec<Route>,
     pub verification_workers: usize,
     pub proof_threads: usize,
@@ -74,7 +77,14 @@ pub fn read_config(path: &Path) -> Result<Config> {
             .engine_node_id
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        || config.schema != "cec-node-config-v0"
+        || config.schema != "cec-node-config-v1"
+        || config.anchor_sync.run_id.len() != 32
+        || !config
+            .anchor_sync
+            .run_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !config.anchor_sync.guard_directory.is_absolute()
         || !(1..=4).contains(&config.proof_threads)
         || !(1..=4).contains(&config.verification_workers)
         || !(1..=4).contains(&config.collector_workers)
@@ -98,6 +108,11 @@ pub fn read_config(path: &Path) -> Result<Config> {
     if distinct.len() != 3 {
         return Err(Code::Malformed);
     }
+    anchor_sync::peer_hint::validate_sources(
+        &config.anchor_sync.sources,
+        &config.engine_node_id,
+        config.engine_rpc,
+    )?;
     Ok(config)
 }
 fn private(path: &Path, max: u64) -> Result<Vec<u8>> {
@@ -206,6 +221,31 @@ pub async fn run(config: Config, create: bool) -> Result<()> {
         ..Default::default()
     };
     let readers = Arc::new(Semaphore::new(2));
+    anchor_sync::peer_hint::validate_sources(
+        &config.anchor_sync.sources,
+        &config.engine_node_id,
+        config.engine_rpc,
+    )?;
+    if config.anchor_sync.sources.len() + 1 != genesis.ledger().descriptor().members().len() {
+        return Err(Code::WrongNetwork);
+    }
+    let shared_sync = anchor_sync::Shared::new()?;
+    let sync_directory = config.anchor_sync.guard_directory.clone();
+    let sync_context = anchor_sync::control::Context {
+        run_id: config.anchor_sync.run_id.clone(),
+        cec_config_hash: config.config_hash_hex.clone(),
+        genesis_sha256: config.engine_genesis_sha256_hex.clone(),
+        node_id: config.engine_node_id.clone(),
+    };
+    let sync_readers = readers.clone();
+    let sync_control = tokio::time::timeout(
+        Duration::from_secs(2),
+        storage_read(readers.clone(), move || {
+            anchor_sync::control::Client::open(&sync_directory, sync_context, sync_readers)
+        }),
+    )
+    .await
+    .map_err(|_| Code::Unavailable)??;
     let writer_config = WriterConfig {
         database: config.database.clone(),
         identity: config.identity.clone(),
@@ -294,8 +334,25 @@ pub async fn run(config: Config, create: bool) -> Result<()> {
     };
     tokio::time::timeout(Duration::from_secs(90), async {
         loop {
-            if synchronized(&engine, &writer, &observed_application, readers.clone()).await {
-                break;
+            if synchronized(&engine, &writer, &observed_application, readers.clone()).await
+                && let Ok(status) = sync_control.status(None, Duration::from_secs(2)).await
+                && let Some(height) = status.usable_height()
+            {
+                let observed = writer.clone();
+                if let Ok(Ok((head, _))) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    storage_read(readers.clone(), move || {
+                        observed
+                            .committed_anchor_membership(&[])
+                            .map_err(error::store)
+                    }),
+                )
+                .await
+                    && head.height == height
+                    && status.app_hash == hex::encode(head.state_hash)
+                {
+                    break;
+                }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -316,6 +373,14 @@ pub async fn run(config: Config, create: bool) -> Result<()> {
     .await
     .map_err(error::network)?;
     let (queue, mut submitted) = mpsc::channel(config.max_pending);
+    let coordinator = anchor_sync::Coordinator::new(
+        shared_sync.clone(),
+        sync_control.clone(),
+        writer.clone(),
+        readers.clone(),
+        config.anchor_sync.sources.clone(),
+        genesis.ledger().chain_id(),
+    );
     let node = Arc::new(Node {
         writer,
         genesis,
@@ -335,6 +400,7 @@ pub async fn run(config: Config, create: bool) -> Result<()> {
         provenance: crate::health::provenance()?,
         database: config.database.clone(),
         minimum_free_disk_bytes: config.minimum_free_disk_bytes,
+        anchor_sync: shared_sync,
     });
     let api_node = node.clone();
     let max_request = node
@@ -354,9 +420,16 @@ pub async fn run(config: Config, create: bool) -> Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
     let mut collectors = tokio::task::JoinSet::new();
     let publication_relay = tokio::spawn(publication::run(node.clone()));
+    let anchor_coordinator = tokio::spawn(coordinator.run());
     let monitor_node = node.clone();
     let monitor = tokio::spawn(async move {
         loop {
+            let recovery = monitor_node.anchor_sync.admission.recovery_token();
+            let barrier = if recovery.is_some() {
+                sync_control.status(None, Duration::from_secs(2)).await.ok()
+            } else {
+                None
+            };
             let ready = synchronized(
                 &monitor_node.engine,
                 &monitor_node.writer,
@@ -364,6 +437,27 @@ pub async fn run(config: Config, create: bool) -> Result<()> {
                 monitor_node.readers.clone(),
             )
             .await;
+            if ready
+                && let (Some(token), Some(status)) = (recovery, barrier)
+                && let Some(height) = status.usable_height()
+                && let Ok(Ok(head)) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    monitor_node.read(|node| {
+                        node.writer
+                            .committed_anchor_membership(&[])
+                            .map(|value| value.0)
+                            .map_err(error::store)
+                    }),
+                )
+                .await
+                && head.height == height
+                && status.app_hash == hex::encode(head.state_hash)
+            {
+                // STATUS invalidates all not-yet-evaluated prior-epoch catch
+                // requests. The generation check also rejects stale monitor
+                // work that overlaps a newer request in this Rust process.
+                monitor_node.anchor_sync.admission.resume(token);
+            }
             monitor_node.ready.store(ready, Ordering::Release);
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -450,11 +544,13 @@ pub async fn run(config: Config, create: bool) -> Result<()> {
                 if tasks.len()>=config.max_pending {let _=incoming.respond(10,&(Code::Busy as u16).to_le_bytes());continue;}
                 let node=node.clone();tasks.spawn(async move {
                     let bytes=incoming.bytes.clone();let worker=node.clone();
-                    let result=node.blocking(move||{
-                        let (kind,body)=peer::handle(worker.clone(),&bytes)?;
-                        let pending=outbox_id(&worker,kind,&body);
-                        Ok((kind,body,pending))
+                    let checked=node.blocking(move||{
+                        let handled=peer::handle(worker.clone(),&bytes);
+                        let hint=if matches!(&handled,Err(Code::UnknownAnchor)){peer::unknown_anchor_hint(&worker,&bytes)}else{None};
+                        let result=handled.map(|(kind,body)|{let pending=outbox_id(&worker,kind,&body);(kind,body,pending)});
+                        Ok((result,hint))
                     }).await;
+                    let result=checked.and_then(|value|node.finish_validation(value));
                     let (kind,body,pending)=match result {Ok(response)=>response,Err(code)=>(10,(code as u16).to_le_bytes().to_vec(),None)};
                     if incoming.respond_confirmed(kind,&body).await.is_ok()&& let Some(id)=pending{let writer=node.writer.clone();let _=node.blocking(move||writer.mark_delivered(id).map_err(error::store)).await;}
                 });
@@ -462,6 +558,9 @@ pub async fn run(config: Config, create: bool) -> Result<()> {
         }
     }
     node.ready.store(false, Ordering::Release);
+    node.anchor_sync.close();
+    anchor_coordinator.abort();
+    let _ = anchor_coordinator.await;
     publication_relay.abort();
     let _ = publication_relay.await;
     relay.abort();

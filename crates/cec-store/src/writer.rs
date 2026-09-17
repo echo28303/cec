@@ -1058,6 +1058,35 @@ impl DurableWriter {
     pub fn accepted_roots(&self) -> Result<Vec<Id>, StoreError> {
         Ok(self.lock()?.state.ledger.accepted_roots().to_vec())
     }
+    /// One coherent committed-state observation for bounded operational
+    /// synchronization. Copies at most32 membership bits, not the complete
+    /// ledger/root history; no local reserve or staged checkpoint is consulted.
+    pub fn committed_anchor_membership(
+        &self,
+        roots: &[Id],
+    ) -> Result<(CommittedHead, Vec<bool>), StoreError> {
+        if roots.len() > 32 {
+            return Err(StoreError::Limit);
+        }
+        let g = self.lock()?;
+        if g.failed || g.state.integrity_halt || g.state.local.halted() {
+            return Err(StoreError::SigningHalted);
+        }
+        let ledger = &g.state.ledger;
+        Ok((
+            CommittedHead {
+                height: ledger.height(),
+                state_hash: ledger.state_hash(),
+                root: ledger.root(),
+                tree_size: ledger.tree_size(),
+                history: ledger.history(),
+            },
+            roots
+                .iter()
+                .map(|root| ledger.accepted_roots().contains(root))
+                .collect(),
+        ))
+    }
     pub fn committed_head(&self) -> Result<CommittedHead, StoreError> {
         let g = self.lock()?;
         let l = &g.state.ledger;

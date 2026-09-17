@@ -22,8 +22,11 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT.parent / "cec-support"
-SOURCE_FILES = ["files.go", "journal.go", "guard.go", "provider.go", "main.go"]
-TEST_FILES = ["guard_test.go"]
+SOURCE_FILES = ["files.go", "journal.go", "guard.go", "provider.go", "main.go",
+                "sync_protocol.go", "sync_control.go", "sync_socket.go",
+                "sync_lifecycle.go", "sync_native.go"]
+TEST_FILES = ["guard_test.go", "sync_protocol_test.go", "sync_control_test.go",
+              "sync_socket_test.go", "sync_lifecycle_test.go", "sync_native_test.go"]
 
 
 def sha(path: Path) -> str:
@@ -91,6 +94,7 @@ def main() -> None:
         origin = ROOT / "tools/engine-guard" / filename
         destination = run / "src" / filename
         shutil.copyfile(origin, destination)
+        destination.chmod(0o400)
         hashes[filename] = sha(destination)
         if hashes[filename] != sha(origin):
             raise RuntimeError("guard source changed while freezing")
@@ -138,8 +142,10 @@ def main() -> None:
     tests = [str(run / "src" / name) for name in TEST_FILES]
     binary, test_binary = run / "bin/cec-engine-guard", run / "bin/engine-guard.test"
     command("build", [str(go), "build", "-mod=readonly", "-p", "2", "-trimpath", "-buildvcs=false", "-o", str(binary), *files])
+    binary.chmod(0o500)
     command("vet", [str(go), "vet", "-mod=readonly", "-p", "2", *files, *tests])
     command("compile-tests", [str(go), "test", "-c", "-mod=readonly", "-p", "2", "-trimpath", "-o", str(test_binary), *files, *tests])
+    test_binary.chmod(0o500)
     command("guard-tests", [str(test_binary), "-test.v", "-test.count=1", "-test.parallel=1", "-test.timeout=120s"])
     command("upstream-native-semantics", [str(go), "test", "-mod=readonly", "-p", "2", "./privval", "-count=1", "-parallel=1",
                                          "-timeout=60s", "-run=^Test(SignVote|SignProposal|DifferByTimestamp|VoteExtensionsAreAlwaysSigned)$"])
@@ -148,7 +154,9 @@ def main() -> None:
             raise RuntimeError("native lock changed during candidate build")
     command("native-source-unchanged", ["git", "diff", "--exit-code", "--", ".", ":(exclude)go.mod", ":(exclude)go.sum"])
     candidate = {"schema": "cec-native-engine-guard-candidate-v0", "status": "COMPONENT_TESTS_PASS",
-                 "scope": "guard component only; native network integration NOT_RUN; no physical power-loss claim",
+                 "scope": "guard and sync-control components only; native daemon/same-image-exec integration NOT_RUN; no physical power-loss claim",
+                 "native_sync_control": {"schema": "cec-native-sync-control-v0", "socket_name": "sync-control.sock",
+                                         "status_epoch_barrier": True, "lifecycle": "guarded-same-inode-self-exec-v0"},
                  "upstream_commit": head, "original_engine_lock_sha256": sha(lock_path),
                  "go_mod_sha256": engine["go_mod_sha256"], "go_sum_sha256": engine["go_sum_sha256"],
                  "go_toolchain": lock["go_toolchain"], "source_sha256": hashes,

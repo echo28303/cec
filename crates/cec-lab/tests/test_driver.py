@@ -80,6 +80,29 @@ class DriverGuards(unittest.TestCase):
         run.save_native_guard(operator, run.native_state(operator), False, "synthetic_initial_state")
         return run
 
+    def anchor_fixture(self, run):
+        """Public structural v1 config for guarded-boundary tests only."""
+        operator = run.manifest["validators"][0]
+        operator.update(node_config="validators/v000/node.json", engine_rpc="127.0.0.1:3",
+                        native_guard_directory="validators/v000/native-guard")
+        guard = self.path / operator["native_guard_directory"]
+        guard.mkdir(mode=0o700, exist_ok=True)
+        config = lab.fresh_node_config(self.path, self.run_id, {"operator_id": "v000",
+            "engine_node_id": operator["engine_node_id"], "api_listen_address": "127.0.0.1:1",
+            "abci_listen_address": "127.0.0.1:2"}, [operator],
+            {"verification_workers":1, "node_proof_threads":1, "collector_workers":1,
+             "max_pending":4, "max_per_peer":2, "request_timeout_ms":1000},
+            run.manifest["engine_genesis_sha256"], run.manifest["config_hash_hex"], [])
+        files = {operator["node_config"]: lab.encoded(config),
+            "validators/v000/native-provisioning.json": lab.encoded({"schema":"cec-lab-native-provisioning-v0",
+                "run_id":self.run_id,"operator_id":"v000","genesis_sha256":run.manifest["engine_genesis_sha256"],
+                "public_identity":{"schema":"cec-native-guard-provision-v0","node_id":operator["engine_node_id"]}}),
+            "validators/v000/comet-home/config/config.toml": b'[rpc]\nladdr = "tcp://127.0.0.1:3"\n'}
+        for relative, raw in files.items():
+            lab.write_new(self.path / relative, raw)
+        run.manifest["immutable_files_sha256"].update({relative:lab.digest(self.path/relative)
+            for relative in [*files, "generated-public.json"]})
+
     def test_secret_scan_failure_stays_private_and_stopped_port_gets_no_token(self):
         run = self.minimal_run()
         lab.write_new(self.path / "logs/canary.log", b"public test canary: " + (b"S" * 32).hex().encode())
@@ -196,7 +219,8 @@ class DriverGuards(unittest.TestCase):
         lab.write_new(candidate, lab.encoded({"schema": "cec-native-engine-guard-candidate-v0",
             "status": "COMPONENT_TESTS_PASS", "binary": str(self.path / "must-not-open"),
             "binary_sha256": lab.GUARD_BINARY_SHA256, "upstream_commit": lab.GUARD_UPSTREAM_COMMIT,
-            "original_engine_lock_sha256": lab.GUARD_ORIGINAL_LOCK_SHA256}))
+            "original_engine_lock_sha256": lab.GUARD_ORIGINAL_LOCK_SHA256,
+            "native_sync_control": lab.GUARD_NATIVE_SYNC_CONTROL}))
         with self.assertRaisesRegex(lab.LabError, "UNREVIEWED_ENGINE_GUARD_CANDIDATE"):
             lab.reviewed_guard_candidate(candidate)
 
@@ -223,7 +247,8 @@ class DriverGuards(unittest.TestCase):
         lab.write_new(candidate, lab.encoded({"schema": "cec-native-engine-guard-candidate-v0",
             "status": "COMPONENT_TESTS_PASS", "binary": str(self.path / "unused-source-location"),
             "binary_sha256": lab.GUARD_BINARY_SHA256, "upstream_commit": lab.GUARD_UPSTREAM_COMMIT,
-            "original_engine_lock_sha256": lab.GUARD_ORIGINAL_LOCK_SHA256}))
+            "original_engine_lock_sha256": lab.GUARD_ORIGINAL_LOCK_SHA256,
+            "native_sync_control": lab.GUARD_NATIVE_SYNC_CONTROL}))
         actual_digest = lab.digest
         # Isolate the second trust boundary after the lock digest. No synthetic
         # binary is executed, and this is not candidate verification evidence.
@@ -249,6 +274,7 @@ class DriverGuards(unittest.TestCase):
         node_arguments = [str(self.path / "bin/cec-node"), "--config", str(self.path / operator["node_config"])]
         run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
         operator["native_guard_directory"] = "validators/v000/native-guard"
+        self.anchor_fixture(run)
         self.assertEqual(run.launch_arguments(operator, "engine"), [str(self.path / "bin/cec-engine-guard"),
             "start", "--home", str(self.path / operator["engine_home"]), "--guard-dir", str(self.path / operator["native_guard_directory"]),
             "--run-id", self.run_id, "--cec-config-hash", "synthetic", "--genesis-sha256", "synthetic"])
@@ -334,6 +360,7 @@ class DriverGuards(unittest.TestCase):
         run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
         run.manifest["validators"][0]["native_guard_directory"] = "validators/v000/native-guard"
         lab.new_directory(self.path / "validators/v000/native-guard")
+        self.anchor_fixture(run)
         lab.new_directory(self.path / "bin")
         public_files = {
             "guarded-engine-provenance.json": lab.encoded(lab.guarded_engine_provenance()),

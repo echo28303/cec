@@ -1,4 +1,5 @@
 //! Reference node composition. The wallet retains all spending/viewing secrets.
+mod anchor_sync;
 mod collector;
 pub mod engine;
 mod error;
@@ -48,6 +49,7 @@ pub struct Node {
     provenance: Value,
     database: std::path::PathBuf,
     minimum_free_disk_bytes: u64,
+    anchor_sync: Arc<anchor_sync::Shared>,
 }
 impl Node {
     /// Called only on bounded blocking workers. This is an operational
@@ -56,12 +58,34 @@ impl Node {
         health::reservation_space(&self.database, self.minimum_free_disk_bytes)
     }
     pub fn require_ready(&self) -> Result<()> {
-        if !self.ready.load(Ordering::Acquire) {
+        if !self.ready.load(Ordering::Acquire) || self.anchor_sync.admission.paused() {
             return Err(Code::NotReady);
         }
         // The writer independently checks its durable halt state at every
         // signing transition. This quick readiness check never blocks I/O.
         Ok(())
+    }
+    /// Called inside the already bounded worker after ordinary validation.
+    /// Parsing yields only an advisory root, never a verified-payment token.
+    fn anchor_result<T>(&self, payment: &[u8], result: Result<T>) -> (Result<T>, Option<Id>) {
+        let hint = if matches!(&result, Err(Code::UnknownAnchor)) {
+            cec_crypto::unverified_anchor_hint(payment, &self.genesis.ledger().payment_context())
+                .ok()
+                .map(|hint| hint.root())
+        } else {
+            None
+        };
+        (result, hint)
+    }
+    /// Queue only after the blocking worker and its proof permit returned.
+    /// The caller still receives the original error; retries revalidate fully.
+    fn finish_validation<T>(&self, checked: (Result<T>, Option<Id>)) -> Result<T> {
+        if matches!(&checked.0, Err(Code::UnknownAnchor))
+            && let Some(root) = checked.1
+        {
+            self.anchor_sync.hint(root);
+        }
+        checked.0
     }
     pub(crate) async fn read<T, F>(self: &Arc<Self>, f: F) -> Result<T>
     where
@@ -94,24 +118,31 @@ impl Node {
         let started = Instant::now();
         let result = self
             .blocking(move || {
-                let ledger = node.writer.snapshot().map_err(error::store)?;
-                let verified = node
-                    .genesis
-                    .crypto()
-                    .verify_payment(&payment, &ledger.payment_context(), ledger.accepted_roots())
-                    .map_err(error::crypto)?;
-                if verified
-                    .nullifiers()
-                    .iter()
-                    .any(|nf| ledger.spends().contains_key(nf))
-                {
-                    return Err(Code::AlreadyCheckpointed);
-                }
-                Ok(*verified.tx_id())
+                let result = (|| {
+                    let ledger = node.writer.snapshot().map_err(error::store)?;
+                    let verified = node
+                        .genesis
+                        .crypto()
+                        .verify_payment(
+                            &payment,
+                            &ledger.payment_context(),
+                            ledger.accepted_roots(),
+                        )
+                        .map_err(error::crypto)?;
+                    if verified
+                        .nullifiers()
+                        .iter()
+                        .any(|nf| ledger.spends().contains_key(nf))
+                    {
+                        return Err(Code::AlreadyCheckpointed);
+                    }
+                    Ok(*verified.tx_id())
+                })();
+                Ok(node.anchor_result(&payment, result))
             })
             .await;
         self.metrics.verify(started.elapsed());
-        result
+        self.finish_validation(result?)
     }
     fn local_status(&self, tx: Id) -> Result<Value> {
         let (status, receipt) = peer::status(self, tx)?;
@@ -257,7 +288,7 @@ impl Node {
                 let head = node.writer.committed_head().map_err(error::store)?;
                 let writer = node.writer.status().map_err(error::store)?;
                 Ok(
-                    json!({"ready":node.ready.load(Ordering::Acquire),"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.collecting.lock().map_err(|_|Code::SafetyHalt)?.len(),"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
+                    json!({"ready":node.ready.load(Ordering::Acquire)&&!node.anchor_sync.admission.paused(),"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.collecting.lock().map_err(|_|Code::SafetyHalt)?.len(),"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
                 )
             }).await,
             Request::GetMetrics => {

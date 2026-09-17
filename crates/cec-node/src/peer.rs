@@ -3,7 +3,7 @@ use crate::{Node, error};
 use cec_api::{Code, Result};
 use cec_core::{
     Id,
-    certificate::Certificate,
+    certificate::{Certificate, Receipt},
     wire::{Frame, Phase, Reader, put_bytes},
 };
 use cec_store::{ArtifactKind, VoteOutcome};
@@ -140,6 +140,40 @@ pub fn handle(node: Arc<Node>, bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
         }
         _ => Err(Code::Malformed),
     }
+}
+/// Reparse only a previously rejected, completely framed peer request on its
+/// existing bounded worker. Receipt framing/certificates are checked before
+/// extracting its payment. This hint never changes the original rejection.
+pub fn unknown_anchor_hint(node: &Node, bytes: &[u8]) -> Option<Id> {
+    let limits = node.descriptor.limits();
+    let frame = Frame::decode(bytes, &node.context, limits.max_frame_bytes).ok()?;
+    let mut reader = Reader::new(frame.body, limits.max_frame_bytes).ok()?;
+    let payment = match frame.message_type {
+        1 | 3 => {
+            let payment = reader.bytes(limits.max_transaction_bytes).ok()?;
+            if frame.message_type == 3 {
+                reader
+                    .bytes(Certificate::max_size(node.descriptor.roster()).ok()?)
+                    .ok()?;
+            }
+            reader.finish().ok()?;
+            payment
+        }
+        5 => {
+            Receipt::decode(
+                frame.body,
+                &node.context,
+                node.descriptor.roster(),
+                limits.max_transaction_bytes,
+            )
+            .ok()?
+            .payment
+        }
+        _ => return None,
+    };
+    cec_crypto::unverified_anchor_hint(payment, &node.genesis.ledger().payment_context())
+        .ok()
+        .map(|hint| hint.root())
 }
 pub fn parse_vote(
     node: &Node,

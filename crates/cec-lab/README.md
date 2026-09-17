@@ -35,6 +35,38 @@ Generated node configurations require at least 1 GiB available on their database
 filesystem before admitting new reservations. This is a local operational guard;
 it does not change checkpoint validity or the signed descriptor.
 
+New runs use `cec-node-config-v1`. Its required `anchor_sync` object binds the
+fresh run ID, the absolute existing `validators/OPERATOR/native-guard` directory,
+and every other validator's native P2P node ID and actual loopback RPC address.
+A one-validator run has an empty source list. The driver derives this map from
+the same complete roster used for native provisioning and configuration, rejects
+duplicates, and rechecks the hashed map before a signing launch. This is a fixed
+source configuration, not peer discovery. Current driver upgrades do not migrate
+historical runs: operate those with their retained frozen drivers and binaries.
+
+The separate native synchronization experiment can generate a fresh four-validator
+run with `init --native-peer-proxies`. This is a finite lab option; it does not
+change the local plan schema or production node behavior. Initialization reserves
+all 32 candidate ports together, then releases the temporary reservations. It
+freezes 12 ordered source-to-target loopback P2P routes in
+`native-peer-proxies.json` before native configuration binding and retains the
+identical list and file hash in the final manifest. Each native node's three
+`persistent_peers` entries use those proxy listeners; actual P2P binds and RPC
+anchor sources stay unchanged. External advertisements, seeds and PEX stay off.
+A later port collision causes the harness's listener binding to fail.
+
+Initialization starts no proxy process. The separately reviewed sync harness
+must own all listeners in its process and call
+`run.attach_native_peer_proxies({(source_operator, target_operator): fd, ...})`
+before `run.start()`. The driver checks all 12 socket types, listening states,
+addresses, inode/device identities and the owning process/run/sentinel context,
+then rechecks them before each launch. Ordinary CLI start of a proxied run fails
+without that attachment. The harness owns forwarding, disconnects, process
+recording and teardown; listeners remain open while it starts or restarts native
+children. Socket attachment proves ownership and configuration, not successful
+forwarding or synchronization. Use an ordinary fresh run for the standard CLI
+start/scenario workflow.
+
 `examples/local-plan.json` is an adjustable **local generation plan**, identified
 as `cec-lab-plan-v0`. It selects validator count, wallet allocation requests,
 consensus limits and local timers/resources. It is not the specification's

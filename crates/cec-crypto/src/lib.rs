@@ -1,6 +1,8 @@
 //! Fixed corrected Orchard V2 adapter for CEC. No alternate verifier or mock mode.
 //! Wallet secrets are native objects and deliberately excluded from Debug and Serde.
+mod anchor_hint;
 mod timings;
+pub use anchor_hint::{UnverifiedAnchorHint, unverified_anchor_hint};
 use incrementalmerkletree::{Hashable, Level};
 use nonempty::NonEmpty;
 use orchard::{
@@ -402,18 +404,7 @@ impl NativeCrypto {
         context: &PaymentContext,
         accepted_roots: &[[u8; 32]],
     ) -> Result<VerifiedPayment> {
-        if bytes.len() != PAYMENT_BYTES {
-            return Err(CryptoError::Malformed("payment length"));
-        }
-        if bytes[..HEADER_BYTES] != context.header_bytes()? {
-            return Err(CryptoError::WrongContext);
-        }
-        let bundle = parse_bundle(&bytes[HEADER_BYTES..], 3)?;
-        if *bundle.value_balance() < 0
-            || u64::try_from(*bundle.value_balance()).ok() != Some(context.fee)
-        {
-            return Err(CryptoError::InvalidFee);
-        }
+        let bundle = anchor_hint::parse_payment(bytes, context)?;
         let anchor = bundle.anchor().to_bytes();
         if !accepted_roots.contains(&anchor) {
             return Err(CryptoError::UnknownAnchor);

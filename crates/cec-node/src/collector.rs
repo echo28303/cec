@@ -138,16 +138,19 @@ async fn phase(
                 let admission = node.clone();
                 let outcome = node
                     .collector_blocking(move || {
+                        admission.require_ready()?;
                         if rc.is_none() {
                             admission.reservation_space()?;
                         }
-                        match rc {
+                        let result = match rc {
                             Some(rc) => writer.publish(&payment, &rc),
                             None => writer.reserve(&payment),
                         }
-                        .map_err(error::store)
+                        .map_err(error::store);
+                        Ok(admission.anchor_result(&payment, result))
                     })
                     .await?;
+                let outcome = node.finish_validation(outcome)?;
                 match outcome {
                     VoteOutcome::Vote(pending) => {
                         if pending.vote.signer != index as u32
@@ -208,8 +211,31 @@ async fn phase(
 async fn publish_receipt(node: Arc<Node>, receipt: Vec<u8>) -> Result<()> {
     let writer = node.writer.clone();
     let retained = receipt.clone();
-    node.collector_blocking(move || writer.learn_receipt(&retained).map_err(error::store))
+    let admission = node.clone();
+    let checked = node
+        .collector_blocking(move || {
+            admission.require_ready()?;
+            let result = writer.learn_receipt(&retained).map_err(error::store);
+            let hint = if matches!(&result, Err(Code::UnknownAnchor)) {
+                Receipt::decode(
+                    &retained,
+                    &admission.context,
+                    admission.descriptor.roster(),
+                    admission.descriptor.limits().max_transaction_bytes,
+                )
+                .ok()
+                .and_then(|receipt| {
+                    admission
+                        .anchor_result(receipt.payment, Err::<(), _>(Code::UnknownAnchor))
+                        .1
+                })
+            } else {
+                None
+            };
+            Ok((result, hint))
+        })
         .await?;
+    node.finish_validation(checked)?;
     let mut entry = Vec::new();
     put_bytes(&mut entry, &receipt).map_err(error::core)?;
     let receipt = Arc::new(receipt);

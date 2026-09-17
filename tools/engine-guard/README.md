@@ -1,5 +1,20 @@
 # Guarded native launcher — source candidate
 
+Current source adds the reviewed local synchronization control and terminal
+lifecycle owner. Candidate `sync-candidate-02` passes build, vet, 34 component
+groups, ten owned signing-history crash children and the selected upstream
+signing tests. **Actual daemon shutdown, same-image exec and checkpoint sync for
+this new candidate remain NOT_RUN.** Its separate candidate lock is
+`cec-support/evidence/native-guard/sync-candidate-02/candidate-lock.json`
+(`48b3159aa48f240ed90caf83e50359c0112362c2e99e9bf3ddb092941efa1994`).
+The original candidate, signing policy and frozen runs remain unchanged.
+See [the component report](../../../cec-support/reports/P5-native-sync-adapter-component-03.md)
+for the status epoch barrier, retained failures and exact scope.
+
+The text below records the original candidate's historical implementation and
+test snapshot. It is not the current lab startup policy; current reference
+startup requires the reviewed full guard and never migrates old histories.
+
 This is a separately reviewed operational durability wrapper around CometBFT
 v0.38.26 commit `94d77f9f51a72e2b7d832798859f6222f08028f8`, using the existing
 dependency-only repair. **Candidate build, vet, component tests and bounded

@@ -6,10 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/signal"
 	"syscall"
-
-	"github.com/cometbft/cometbft/libs/log"
 )
 
 func options(command string, args []string) (launchOptions, error) {
@@ -62,33 +59,9 @@ func run(args []string) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(map[string]string{"schema": "cec-native-guard-bind-v0", "status": "BOUND", "run_id": o.RunID})
 	case "start":
-		c, err := loadConfiguration(o.Home)
-		if err != nil {
-			return err
-		}
-		provider := &guardedProvider{options: o}
-		logger := log.NewTMJSONLogger(log.NewSyncWriter(os.Stdout))
-		n, err := provider.provide(c, logger)
-		if provider.signer != nil {
-			defer provider.signer.Close()
-		}
-		if err != nil {
-			return errors.New("guarded native provider failed")
-		}
-		if err = n.Start(); err != nil {
-			return errors.New("guarded native node start failed")
-		}
-		stop := make(chan os.Signal, 1)
-		signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-		defer signal.Stop(stop)
-		<-stop
-		if n.IsRunning() {
-			if err = n.Stop(); err != nil {
-				return errors.New("guarded native stop failed")
-			}
-		}
-		n.Wait()
-		return nil
+		// The terminal lifecycle owner keeps the guard until all native and
+		// control work has stopped. Never add a deferred guard Close here.
+		return runGuardedNativeWithControl(o)
 	}
 	return errors.New("unsupported command")
 }

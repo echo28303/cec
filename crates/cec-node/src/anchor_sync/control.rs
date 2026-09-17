@@ -5,6 +5,7 @@ use cec_api::{Code, Result};
 use rustix::fs::{Mode, OFlags, open, openat};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     os::{
@@ -65,6 +66,7 @@ pub struct Reply {
     pub node_id: String,
     pub request_id: String,
     pub session_nonce: String,
+    pub control_epoch: String,
     pub outcome: Outcome,
     pub code: String,
     pub native_height: String,
@@ -84,6 +86,11 @@ fn lower_hex(value: &str, bytes: usize) -> bool {
 fn height(value: &str) -> Option<u64> {
     let parsed = value.parse::<u64>().ok()?;
     (parsed < i64::MAX as u64 && parsed.to_string() == value).then_some(parsed)
+}
+
+fn epoch(value: &str) -> Option<u64> {
+    let parsed = value.parse::<u64>().ok()?;
+    (parsed.to_string() == value).then_some(parsed)
 }
 
 fn valid_code(outcome: Outcome, code: &str) -> bool {
@@ -109,13 +116,19 @@ fn valid_code(outcome: Outcome, code: &str) -> bool {
                 | "COMMAND_OR_SESSION"
                 | "NATIVE_HINT_INVALID"
                 | "EXPECTED_HEIGHT_AHEAD"
+                | "CONTROL_EPOCH_STALE"
+                | "CONTROL_EPOCH_EXHAUSTED"
         ),
     }
 }
 
 impl Reply {
     pub fn usable_height(&self) -> Option<u64> {
-        if self.outcome != Outcome::Status || self.block_sync || self.transition_pending {
+        if self.outcome != Outcome::Status
+            || self.block_sync
+            || self.transition_pending
+            || epoch(&self.control_epoch)? == 0
+        {
             return None;
         }
         let h = height(&self.native_height)?;
@@ -145,6 +158,8 @@ fn parse_reply(raw: &[u8], context: &Context, request: &str, session: &str) -> R
         || !lower_hex(&reply.session_nonce, 32)
         || (!session.is_empty() && reply.session_nonce != session)
         || height(&reply.native_height).is_none()
+        || epoch(&reply.control_epoch).is_none()
+        || (reply.outcome == Outcome::Status && reply.control_epoch == "0")
         || !(reply.block_id_hash.is_empty() || lower_hex(&reply.block_id_hash, 32))
         || !(reply.app_hash.is_empty() || lower_hex(&reply.app_hash, 32))
         || !valid_code(reply.outcome, &reply.code)
@@ -158,7 +173,7 @@ fn request_body(
     context: &Context,
     request: &str,
     session: &str,
-    catch_up: Option<(u64, &[u8])>,
+    catch_up: Option<(u64, u64, &[u8])>,
 ) -> Result<Vec<u8>> {
     if !context.valid()
         || !lower_hex(request, 16)
@@ -177,7 +192,7 @@ fn request_body(
         "session_nonce": session,
     }))
     .map_err(|_| Code::Malformed)?;
-    if let Some((expected_height, commit)) = catch_up {
+    if let Some((expected_height, expected_control_epoch, commit)) = catch_up {
         if commit.is_empty() || commit.len() > MAX_COMMIT {
             return Err(Code::Malformed);
         }
@@ -185,6 +200,7 @@ fn request_body(
             .map_err(|_| Code::Malformed)?
             .trim();
         if session.is_empty()
+            || expected_control_epoch == 0
             || expected_height >= i64::MAX as u64
             || !text.starts_with('{')
             || !text.ends_with('}')
@@ -196,7 +212,7 @@ fn request_body(
         // This client never interprets an embedded proof as verified.
         raw.pop();
         raw.extend_from_slice(
-            format!(",\"expected_height\":\"{expected_height}\",\"commit_response\":").as_bytes(),
+            format!(",\"expected_height\":\"{expected_height}\",\"expected_control_epoch\":\"{expected_control_epoch}\",\"commit_response\":").as_bytes(),
         );
         raw.extend_from_slice(commit);
         raw.push(b'}');
@@ -307,7 +323,7 @@ impl Client {
     async fn exchange(
         &self,
         session: &str,
-        catch_up: Option<(u64, &[u8])>,
+        catch_up: Option<(u64, u64, &[u8])>,
         remaining: Duration,
     ) -> Result<Reply> {
         let limit = remaining.min(EXCHANGE_TIMEOUT);
@@ -340,6 +356,18 @@ impl Client {
                 || before != after
             {
                 return Err(Code::LocalAuthRequired);
+            }
+            if let Some((expected_height, expected_control_epoch, commit)) = catch_up {
+                // Bounded operational evidence only. This is a request intent,
+                // not acceptance or synchronization. No payment, header body,
+                // session nonce, path, key or sign bytes are logged.
+                eprintln!(
+                    "{}",
+                    json!({"event":"ANCHOR_SYNC_REQUESTING","run_id":self.context.run_id,
+                    "request_id":request,"expected_height":expected_height.to_string(),
+                    "expected_control_epoch":expected_control_epoch.to_string(),
+                    "commit_hint_sha256":hex::encode(Sha256::digest(commit))})
+                );
             }
             stream
                 .write_u32(raw.len() as u32)
@@ -385,7 +413,8 @@ impl Client {
         remaining: Duration,
     ) -> Result<Reply> {
         let h = status.usable_height().ok_or(Code::NotReady)?;
-        self.exchange(&status.session_nonce, Some((h, commit)), remaining)
+        let epoch = epoch(&status.control_epoch).ok_or(Code::Malformed)?;
+        self.exchange(&status.session_nonce, Some((h, epoch, commit)), remaining)
             .await
     }
 }
@@ -461,6 +490,7 @@ mod tests {
                 response["request_id"] = request["request_id"].clone();
                 if command == "catch_up_once" {
                     assert_eq!(request["expected_height"], "7");
+                    assert_eq!(request["expected_control_epoch"], "1");
                     assert_eq!(request["session_nonce"], "66".repeat(32));
                     response["outcome"] = json!("ACCEPTED");
                     response["code"] = json!("LIFECYCLE_TICKET_QUEUED");
@@ -649,7 +679,7 @@ mod tests {
         let c = context();
         json!({"schema":SCHEMA,"run_id":c.run_id,"cec_config_hash":c.cec_config_hash,
             "genesis_sha256":c.genesis_sha256,"node_id":c.node_id,"request_id":"55".repeat(16),
-            "session_nonce":"66".repeat(32),"outcome":"STATUS","code":"OK",
+            "session_nonce":"66".repeat(32),"control_epoch":"1","outcome":"STATUS","code":"OK",
             "native_height":"7","block_id_hash":"77".repeat(32),"app_hash":"88".repeat(32),
             "block_sync":false,"transition_pending":false})
     }
@@ -710,6 +740,40 @@ mod tests {
     }
 
     #[test]
+    fn control_epoch_is_canonical_nonzero_for_status_and_preserved_in_request() {
+        for invalid in ["0", "01", "-1", "+1", "1.0", "18446744073709551616"] {
+            let mut bad = reply();
+            bad["control_epoch"] = json!(invalid);
+            assert!(parse(&bad).is_err());
+        }
+        let mut maximum = reply();
+        maximum["control_epoch"] = json!(u64::MAX.to_string());
+        assert_eq!(parse(&maximum).unwrap().usable_height(), Some(7));
+        let raw = request_body(
+            &context(),
+            &"55".repeat(16),
+            &"66".repeat(32),
+            Some((7, u64::MAX, b"{}")),
+        )
+        .unwrap();
+        let request: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(request["expected_control_epoch"], u64::MAX.to_string());
+        assert!(
+            request_body(
+                &context(),
+                &"55".repeat(16),
+                &"66".repeat(32),
+                Some((7, 0, b"{}"))
+            )
+            .is_err()
+        );
+        let mut stale = reply();
+        stale["outcome"] = json!("REFUSED");
+        stale["code"] = json!("CONTROL_EPOCH_STALE");
+        assert_eq!(parse(&stale).unwrap().usable_height(), None);
+    }
+
+    #[test]
     fn only_a_current_ready_status_can_supply_the_expected_height() {
         for (outcome, code) in [
             ("ACCEPTED", "LIFECYCLE_TICKET_QUEUED"),
@@ -740,21 +804,21 @@ mod tests {
             &context(),
             &"55".repeat(16),
             &"66".repeat(32),
-            Some((7, commit)),
+            Some((7, 1, commit)),
         )
         .unwrap();
         assert!(raw.windows(commit.len()).any(|window| window == commit));
         let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(value["expected_height"], "7");
         assert_eq!(value["command"], "catch_up_once");
-        assert_eq!(value.as_object().unwrap().len(), 10);
-        assert!(request_body(&context(), &"55".repeat(16), "", Some((7, commit))).is_err());
+        assert_eq!(value.as_object().unwrap().len(), 11);
+        assert!(request_body(&context(), &"55".repeat(16), "", Some((7, 1, commit))).is_err());
         assert!(
             request_body(
                 &context(),
                 &"55".repeat(16),
                 &"66".repeat(32),
-                Some((7, b"[]"))
+                Some((7, 1, b"[]"))
             )
             .is_err()
         );
@@ -763,7 +827,7 @@ mod tests {
                 &context(),
                 &"55".repeat(16),
                 &"66".repeat(32),
-                Some((7, &vec![b' '; MAX_COMMIT + 1]))
+                Some((7, 1, &vec![b' '; MAX_COMMIT + 1]))
             )
             .is_err()
         );

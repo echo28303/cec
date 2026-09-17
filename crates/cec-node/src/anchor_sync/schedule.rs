@@ -158,13 +158,16 @@ impl Schedule {
 
     /// A cycle processes the whole bounded hint set. One node-wide cooldown
     /// also limits bogus-root and unavailable-source traffic before any restart.
-    pub fn begin(&mut self, now: Duration, height: u64, peer_count: usize) -> Result<bool, Error> {
+    pub fn can_begin(&mut self, now: Duration, peer_count: usize) -> Result<bool, Error> {
         self.clock(now)?;
-        if self.active.is_some()
-            || self.roots.is_empty()
-            || now < self.cycle_not_before
-            || peer_count == 0
-        {
+        Ok(self.active.is_none()
+            && !self.roots.is_empty()
+            && now >= self.cycle_not_before
+            && peer_count != 0)
+    }
+
+    pub fn begin(&mut self, now: Duration, height: u64, peer_count: usize) -> Result<bool, Error> {
+        if !self.can_begin(now, peer_count)? {
             return Ok(false);
         }
         let deadline = now
@@ -338,6 +341,23 @@ mod tests {
             s.poll(seconds(0), 7).unwrap(),
             Poll::Stop(Stop::AllRootsCommitted)
         );
+    }
+
+    #[test]
+    fn eligibility_skips_cooldown_and_preflight_time_is_inside_cycle_deadline() {
+        let mut s = schedule();
+        assert!(!s.can_begin(seconds(0), 3).unwrap());
+        s.enqueue([1; 32]);
+        assert!(!s.can_begin(seconds(0), 0).unwrap());
+        assert!(s.can_begin(seconds(0), 3).unwrap());
+        // A caller spends two seconds obtaining its initial committed view,
+        // then begins using the captured start instant, not a fresh instant.
+        assert!(s.begin(seconds(0), 7, 3).unwrap());
+        assert_eq!(s.remaining(seconds(2)).unwrap(), seconds(58));
+        s.finish(Stop::SourcesUnavailable);
+        s.enqueue([2; 32]);
+        assert!(!s.can_begin(seconds(2), 3).unwrap());
+        assert!(s.can_begin(seconds(60), 3).unwrap());
     }
 
     #[test]

@@ -467,6 +467,7 @@ async fn run_case() -> Check {
         provenance: checked(health::provenance(), "PROVENANCE")?,
         database: root.join("database"),
         minimum_free_disk_bytes: 0,
+        anchor_sync: checked(crate::anchor_sync::Shared::new(), "ANCHOR_SYNC_STATE")?,
     });
     let network = success(
         &node,
@@ -517,6 +518,37 @@ async fn run_case() -> Check {
     need(
         initial["status"] == "UNKNOWN" && initial["receipt_b64"].is_null(),
         "INITIAL_STATUS",
+    )?;
+    // Operational hint regression on the real API and native parser. Mutating
+    // an anchor does not create a valid proof: it must remain rejected, cause
+    // no writer/queue change, and retain only one coalesced advisory root.
+    let before_unknown = checked(writer.status(), "UNKNOWN_ANCHOR_BEFORE")?.durable_sequence;
+    let unknown_root = cec_crypto::Anchor::empty_tree().to_bytes();
+    need(
+        !ledger.accepted_roots().contains(&unknown_root),
+        "UNKNOWN_FIXTURE_ROOT",
+    )?;
+    let mut unknown_payment = payment.clone();
+    unknown_payment[cec_crypto::HEADER_BYTES + 9..cec_crypto::HEADER_BYTES + 41]
+        .copy_from_slice(&unknown_root);
+    for request in [
+        Request::DryRun {
+            payment_b64: cec_api::encode(&unknown_payment),
+        },
+        Request::SubmitPayment {
+            payment_b64: cec_api::encode(&unknown_payment),
+        },
+    ] {
+        error_response(&node, &mut scan, request, Code::UnknownAnchor).await?;
+    }
+    need(
+        node.anchor_sync.queued_roots() == vec![unknown_root],
+        "UNKNOWN_HINT_COALESCED",
+    )?;
+    need(
+        checked(writer.status(), "UNKNOWN_ANCHOR_AFTER")?.durable_sequence == before_unknown
+            && matches!(submitted.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "UNKNOWN_NO_ADMISSION_OR_SIGNING",
     )?;
     let dry = success(
         &node,
@@ -797,11 +829,11 @@ async fn run_case() -> Check {
         "NO_PEER_TRAFFIC",
     )?;
     need(
-        scan.responses == 21 && started.elapsed().as_secs() < 180,
+        scan.responses == 23 && started.elapsed().as_secs() < 180,
         "CASE_BOUND",
     )?;
     println!(
-        "NODE_PRIVATE_OUTPUT_NATIVE_PASS proofs=2 response_bodies=21 api_operations=9 durable_receipt=1 actual_input_path=1 ovk_scopes=4 application_checkpoint=1 live_http=0 native_signed_blocks=0"
+        "NODE_PRIVATE_OUTPUT_NATIVE_PASS proofs=2 response_bodies=23 api_operations=9 unknown_anchor_rejections=2 coalesced_hint=1 unknown_anchor_admission=0 durable_receipt=1 actual_input_path=1 ovk_scopes=4 application_checkpoint=1 live_http=0 native_signed_blocks=0"
     );
     Ok(())
 }

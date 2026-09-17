@@ -565,6 +565,7 @@ async fn genuine_low_free_space_preserves_publication_reads_and_checkpoint() -> 
         provenance: health::provenance()?,
         database: config.database.clone(),
         minimum_free_disk_bytes: minimum,
+        anchor_sync: crate::anchor_sync::Shared::new()?,
     });
     let untouched = durable_view(&node.writer, &config.identity, tx, &nfs)?;
     assert!(untouched.artifacts.iter().all(Vec::is_empty));

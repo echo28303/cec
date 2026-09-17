@@ -536,6 +536,19 @@ fn native_publication_availability_before_final_receipt() {
     let staged = writers[1]
         .prepare_checkpoint(1, &[entry], [0x47; 32])
         .unwrap();
+    let roots = [genesis.root(), staged.root, [0xff; 32]];
+    let initial_sequence = writers[1].status().unwrap().durable_sequence;
+    let (before_head, before_membership) = writers[1].committed_anchor_membership(&roots).unwrap();
+    assert_eq!(before_head.height, 0);
+    assert_eq!(before_membership, vec![true, false, false]);
+    assert!(matches!(
+        writers[1].committed_anchor_membership(&[[0; 32]; 33]),
+        Err(StoreError::Limit)
+    ));
+    assert_eq!(
+        writers[1].status().unwrap().durable_sequence,
+        initial_sequence
+    );
     // A merely staged checkpoint is not committed inclusion. It must not
     // suppress availability of the still-unapplied retained publication.
     assert!(
@@ -546,6 +559,14 @@ fn native_publication_availability_before_final_receipt() {
             .is_empty()
     );
     writers[1].commit_checkpoint(1, staged.input_hash).unwrap();
+    let committed_sequence = writers[1].status().unwrap().durable_sequence;
+    let (after_head, after_membership) = writers[1].committed_anchor_membership(&roots).unwrap();
+    assert_eq!(after_head, writers[1].committed_head().unwrap());
+    assert_eq!(after_membership, vec![true, true, false]);
+    assert_eq!(
+        writers[1].status().unwrap().durable_sequence,
+        committed_sequence
+    );
     assert!(
         writers[1]
             .pending_publications(None, 8)
