@@ -1,7 +1,7 @@
 //! Serialized signing authority and exact replay. All native validation precedes
 //! intents; intents and computed votes have separate synchronous durable batches.
 use crate::{
-    Store, StoreError,
+    StorageMetricsSnapshot, Store, StoreError,
     codec::{self, Record},
     events::Event,
     guard::{Guard, PreparedBatch, check_private},
@@ -1109,6 +1109,12 @@ impl DurableWriter {
             active_verifications: self.verification.stats()?.0,
             queued_verifications: self.verification.stats()?.1,
         })
+    }
+    /// Read-only, bounded storage accounting under the ordinary writer lock.
+    /// Background RocksDB work continues, so the bracket is not an atomic
+    /// cross-counter snapshot. This never flushes, compacts or resets counters.
+    pub fn storage_metrics(&self) -> Result<StorageMetricsSnapshot, StoreError> {
+        self.lock()?.store.storage_metrics()
     }
     fn prevalidate(&self, event: &Event) -> Result<Validated, StoreError> {
         let _permit = self.verification.acquire()?;

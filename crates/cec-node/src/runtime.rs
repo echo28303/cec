@@ -397,6 +397,7 @@ pub async fn run(config: Config, create: bool) -> Result<()> {
         failures: Mutex::new(BTreeMap::new()),
         metrics: Metrics::default(),
         metrics_authorization: format!("Bearer {token}"),
+        run_id: config.anchor_sync.run_id.clone(),
         provenance: crate::health::provenance()?,
         database: config.database.clone(),
         minimum_free_disk_bytes: config.minimum_free_disk_bytes,

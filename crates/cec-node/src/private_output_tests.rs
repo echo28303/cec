@@ -464,6 +464,8 @@ async fn run_case() -> Check {
         failures: Mutex::new(BTreeMap::new()),
         metrics: metrics::Metrics::default(),
         metrics_authorization: format!("Bearer {token}"),
+        // Public fixture identifier only; no native run or live HTTP is claimed.
+        run_id: "00000000000000000000000000000001".to_owned(),
         provenance: checked(health::provenance(), "PROVENANCE")?,
         database: root.join("database"),
         minimum_free_disk_bytes: 0,
@@ -680,23 +682,28 @@ async fn run_case() -> Check {
         health["height"] == 0 && health["ready"] == true,
         "HEALTH_STATE",
     )?;
+    let before_metrics_head = checked(writer.committed_head(), "METRICS_HEAD_BEFORE")?;
+    let before_metrics_sequence =
+        checked(writer.status(), "METRICS_STATUS_BEFORE")?.durable_sequence;
+    let metric_fields = &[
+        "submitted",
+        "rejected",
+        "collector_completed",
+        "collector_unresolved",
+        "reserve",
+        "publish",
+        "collector",
+        "verify",
+        "timing_scope",
+        "transport",
+        "storage",
+    ];
     let metrics = success(
         &node,
         &mut scan,
         Request::GetMetrics,
         Some(format!("Bearer {token}")),
-        &[
-            "submitted",
-            "rejected",
-            "collector_completed",
-            "collector_unresolved",
-            "reserve",
-            "publish",
-            "collector",
-            "verify",
-            "timing_scope",
-            "transport",
-        ],
+        metric_fields,
     )
     .await?;
     for field in ["reserve", "publish", "collector", "verify"] {
@@ -710,6 +717,154 @@ async fn run_case() -> Check {
             "rejected",
             "scope",
         ],
+    )?;
+    let storage = &metrics["storage"];
+    shape(
+        storage,
+        &[
+            "schema_version",
+            "scope",
+            "context",
+            "db_open_epoch_hex",
+            "sample_started_ns",
+            "sample_finished_ns",
+            "clock_scope",
+            "statistics_available",
+            "configured_statistics_level",
+            "collection_scope",
+            "counter_scope",
+            "counter_units",
+            "counters",
+            "db_gauge_scope",
+            "db_gauges",
+            "column_family_gauge_units",
+            "column_families",
+        ],
+    )?;
+    shape(
+        &storage["context"],
+        &[
+            "run_id",
+            "mode",
+            "network_id_hex",
+            "config_hash_hex",
+            "profile_id_hex",
+            "transport_peer_id",
+            "native_engine_node_id",
+        ],
+    )?;
+    need(
+        storage["schema_version"] == cec_store::STORAGE_METRICS_SCHEMA
+            && storage["statistics_available"] == true
+            && storage["context"]["run_id"] == node.run_id
+            && storage["context"]["mode"] == "cec"
+            && storage["context"]["network_id_hex"] == hex::encode(node.descriptor.network_id())
+            && storage["context"]["config_hash_hex"] == hex::encode(node.context.config)
+            && storage["context"]["profile_id_hex"] == hex::encode(node.context.profile)
+            && storage["context"]["transport_peer_id"] == node.own_peer.to_string()
+            && storage["context"]["native_engine_node_id"] == node.engine.expected_node_id,
+        "METRICS_CONTEXT",
+    )?;
+    let decimal = |value: &Value| -> Check<u64> {
+        let text = value.as_str().ok_or("METRIC_DECIMAL_STRING")?;
+        let value: u64 = checked(text.parse(), "METRIC_U64")?;
+        need(value.to_string() == text, "METRIC_CANONICAL_DECIMAL")?;
+        Ok(value)
+    };
+    let metric_value = |value: &Value| -> Check {
+        shape(value, &["value", "unavailable_reason"])?;
+        decimal(&value["value"])?;
+        need(value["unavailable_reason"].is_null(), "METRIC_AVAILABLE")
+    };
+    let epoch = storage["db_open_epoch_hex"]
+        .as_str()
+        .ok_or("METRICS_EPOCH")?;
+    need(
+        epoch.len() == 32
+            && epoch
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && decimal(&storage["sample_started_ns"])? <= decimal(&storage["sample_finished_ns"])?,
+        "METRICS_BRACKET",
+    )?;
+    let counters = storage["counters"].as_object().ok_or("METRICS_COUNTERS")?;
+    need(counters.len() == 8, "METRICS_COUNTER_BOUND")?;
+    for value in counters.values() {
+        metric_value(value)?;
+    }
+    shape(
+        &storage["db_gauges"],
+        &["running_compactions", "running_flushes"],
+    )?;
+    for name in ["running_compactions", "running_flushes"] {
+        metric_value(&storage["db_gauges"][name])?;
+    }
+    let families = storage["column_families"].as_array().ok_or("METRICS_CFS")?;
+    need(families.len() == 17, "METRICS_CF_BOUND")?;
+    for (family, name) in families
+        .iter()
+        .zip(std::iter::once("default").chain(cec_store::COLUMN_FAMILIES.iter().copied()))
+    {
+        shape(
+            family,
+            &[
+                "name",
+                "compaction_pending",
+                "mem_table_flush_pending",
+                "immutable_memtables",
+                "estimated_pending_compaction_bytes",
+                "background_errors",
+            ],
+        )?;
+        need(family["name"] == name, "METRICS_CF_NAME")?;
+        for field in [
+            "compaction_pending",
+            "mem_table_flush_pending",
+            "immutable_memtables",
+            "estimated_pending_compaction_bytes",
+            "background_errors",
+        ] {
+            metric_value(&family[field])?;
+        }
+    }
+    // Authentication must precede the bounded disk-read permit acquisition.
+    let held_reader = checked(
+        node.readers.clone().try_acquire_owned(),
+        "METRICS_READER_HOLD",
+    )?;
+    for (authorization, code) in [
+        (None, Code::LocalAuthRequired),
+        (
+            Some("Bearer deliberately-invalid".to_owned()),
+            Code::LocalAuthRequired,
+        ),
+        (Some(format!("Bearer {token}")), Code::Busy),
+    ] {
+        let response = node.clone().api(Request::GetMetrics, authorization).await;
+        scan.response(&response)?;
+        need(
+            !response.ok && response.code == Some(code) && response.data.is_none(),
+            "METRICS_AUTH_OR_BOUND",
+        )?;
+    }
+    drop(held_reader);
+    let next_metrics = success(
+        &node,
+        &mut scan,
+        Request::GetMetrics,
+        Some(format!("Bearer {token}")),
+        metric_fields,
+    )
+    .await?;
+    need(
+        next_metrics["storage"]["db_open_epoch_hex"] == storage["db_open_epoch_hex"]
+            && next_metrics["storage"]["context"] == storage["context"]
+            && decimal(&next_metrics["storage"]["sample_started_ns"])?
+                >= decimal(&storage["sample_finished_ns"])?
+            && checked(writer.committed_head(), "METRICS_HEAD_AFTER")? == before_metrics_head
+            && checked(writer.status(), "METRICS_STATUS_AFTER")?.durable_sequence
+                == before_metrics_sequence,
+        "METRICS_READ_ONLY_EPOCH",
     )?;
     let stream = success(
         &node,
@@ -829,11 +984,11 @@ async fn run_case() -> Check {
         "NO_PEER_TRAFFIC",
     )?;
     need(
-        scan.responses == 23 && started.elapsed().as_secs() < 180,
+        scan.responses == 27 && started.elapsed().as_secs() < 180,
         "CASE_BOUND",
     )?;
     println!(
-        "NODE_PRIVATE_OUTPUT_NATIVE_PASS proofs=2 response_bodies=23 api_operations=9 unknown_anchor_rejections=2 coalesced_hint=1 unknown_anchor_admission=0 durable_receipt=1 actual_input_path=1 ovk_scopes=4 application_checkpoint=1 live_http=0 native_signed_blocks=0"
+        "NODE_PRIVATE_OUTPUT_NATIVE_PASS proofs=2 response_bodies=27 api_operations=9 unknown_anchor_rejections=2 coalesced_hint=1 unknown_anchor_admission=0 durable_receipt=1 actual_input_path=1 ovk_scopes=4 storage_samples=2 metrics_auth_rejections=2 metrics_reader_busy=1 metrics_durable_mutations=0 application_checkpoint=1 live_http=0 native_signed_blocks=0"
     );
     Ok(())
 }

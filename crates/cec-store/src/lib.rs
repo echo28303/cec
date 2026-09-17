@@ -8,9 +8,14 @@ mod codec;
 mod events;
 mod guard;
 mod identity;
+mod storage_metrics;
 mod validation;
 mod writer;
 pub use identity::ProvisionedIdentity;
+pub use storage_metrics::{
+    ColumnFamilyStorageMetrics, STORAGE_METRICS_COLUMN_FAMILY_COUNT, STORAGE_METRICS_SCHEMA,
+    StorageCounters, StorageMetric, StorageMetricUnavailable, StorageMetricsSnapshot,
+};
 pub use writer::{
     ArtifactKind, CheckpointRecord, CommittedHead, DurableWriter, PendingCheckpointPage,
     PendingPublicationPage, PendingVote, PublicationArtifact, VoteOutcome, WriterConfig,
@@ -84,6 +89,7 @@ pub enum StoreError {
 /// instance and serialize state checks and atomic batches.
 pub struct Store {
     db: DB,
+    metrics: storage_metrics::StorageMetrics,
 }
 
 fn options() -> Options {
@@ -227,8 +233,10 @@ impl Store {
         let cfs = COLUMN_FAMILIES
             .iter()
             .map(|name| ColumnFamilyDescriptor::new(*name, options()));
+        let metrics = storage_metrics::StorageMetrics::new(opts)?;
         Ok(Self {
-            db: DB::open_cf_descriptors(&opts, path, cfs)?,
+            db: DB::open_cf_descriptors(metrics.options(), path, cfs)?,
+            metrics,
         })
     }
     pub fn open_existing(path: &Path) -> Result<Self, StoreError> {
@@ -248,9 +256,14 @@ impl Store {
         let cfs = COLUMN_FAMILIES
             .iter()
             .map(|name| ColumnFamilyDescriptor::new(*name, options()));
+        let metrics = storage_metrics::StorageMetrics::new(opts)?;
         Ok(Self {
-            db: DB::open_cf_descriptors(&opts, path, cfs)?,
+            db: DB::open_cf_descriptors(metrics.options(), path, cfs)?,
+            metrics,
         })
+    }
+    fn storage_metrics(&self) -> Result<StorageMetricsSnapshot, StoreError> {
+        self.metrics.snapshot(&self.db)
     }
     pub fn get(&self, family: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let cf = self.db.cf_handle(family).ok_or(StoreError::Layout)?;

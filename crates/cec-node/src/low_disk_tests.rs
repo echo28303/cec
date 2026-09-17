@@ -562,6 +562,7 @@ async fn genuine_low_free_space_preserves_publication_reads_and_checkpoint() -> 
         failures: Mutex::new(BTreeMap::new()),
         metrics: Metrics::default(),
         metrics_authorization: "Bearer local-component-unused".to_owned(),
+        run_id: config.anchor_sync.run_id.clone(),
         provenance: health::provenance()?,
         database: config.database.clone(),
         minimum_free_disk_bytes: minimum,

@@ -46,6 +46,7 @@ pub struct Node {
     failures: Mutex<BTreeMap<Id, Code>>,
     metrics: metrics::Metrics,
     metrics_authorization: String,
+    run_id: String,
     provenance: Value,
     database: std::path::PathBuf,
     minimum_free_disk_bytes: u64,
@@ -298,6 +299,20 @@ impl Node {
                 let mut value = self.metrics.snapshot();
                 let network = self.network.counters();
                 value["transport"] = json!({"logical_frame_bytes_sent":network.bytes_sent,"logical_frame_bytes_received":network.bytes_received,"rejected":network.rejected,"scope":"CEC frame attempts; excludes native engine,TCP,Noise,Yamux"});
+                value["storage"] = self.read(|node| {
+                    let snapshot = node.writer.storage_metrics().map_err(error::store)?;
+                    let mut storage = metrics::storage(snapshot)?;
+                    storage["context"] = json!({
+                        "run_id":node.run_id,
+                        "mode":if node.descriptor.mode() == Mode::Cec { "cec" } else { "bft-control" },
+                        "network_id_hex":hex::encode(node.descriptor.network_id()),
+                        "config_hash_hex":hex::encode(node.context.config),
+                        "profile_id_hex":hex::encode(node.context.profile),
+                        "transport_peer_id":node.own_peer.to_string(),
+                        "native_engine_node_id":node.engine.expected_node_id,
+                    });
+                    Ok(storage)
+                }).await?;
                 Ok(value)
             }
         }
