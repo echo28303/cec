@@ -220,7 +220,8 @@ class DriverGuards(unittest.TestCase):
             "status": "COMPONENT_TESTS_PASS", "binary": str(self.path / "must-not-open"),
             "binary_sha256": lab.GUARD_BINARY_SHA256, "upstream_commit": lab.GUARD_UPSTREAM_COMMIT,
             "original_engine_lock_sha256": lab.GUARD_ORIGINAL_LOCK_SHA256,
-            "native_sync_control": lab.GUARD_NATIVE_SYNC_CONTROL}))
+            "native_sync_control": lab.GUARD_NATIVE_SYNC_CONTROL,
+            "native_storage_observation": lab.GUARD_NATIVE_STORAGE_OBSERVATION}))
         with self.assertRaisesRegex(lab.LabError, "UNREVIEWED_ENGINE_GUARD_CANDIDATE"):
             lab.reviewed_guard_candidate(candidate)
 
@@ -248,7 +249,8 @@ class DriverGuards(unittest.TestCase):
             "status": "COMPONENT_TESTS_PASS", "binary": str(self.path / "unused-source-location"),
             "binary_sha256": lab.GUARD_BINARY_SHA256, "upstream_commit": lab.GUARD_UPSTREAM_COMMIT,
             "original_engine_lock_sha256": lab.GUARD_ORIGINAL_LOCK_SHA256,
-            "native_sync_control": lab.GUARD_NATIVE_SYNC_CONTROL}))
+            "native_sync_control": lab.GUARD_NATIVE_SYNC_CONTROL,
+            "native_storage_observation": lab.GUARD_NATIVE_STORAGE_OBSERVATION}))
         actual_digest = lab.digest
         # Isolate the second trust boundary after the lock digest. No synthetic
         # binary is executed, and this is not candidate verification evidence.
@@ -354,6 +356,58 @@ class DriverGuards(unittest.TestCase):
             self.assertFalse(destination.exists())
             child.assert_not_called()
             helper.assert_not_called()
+
+    def test_current_reference_selects_storage_candidate_exactly(self):
+        self.assertEqual(lab.GUARD_CANDIDATE_SHA256,
+            "0e30afedccc3c8f1fd22ecb2d902d11aa2b51d2486a829d6de42c870b68c71e1")
+        self.assertEqual(lab.GUARD_BINARY_SHA256,
+            "ccd6952ddffccb2799f82ff2fea4c289349db2d4a0a1217725351fe97bce6e4a")
+        self.assertEqual(lab.DEFAULT_GUARD_CANDIDATE,
+            ROOT.parent / "cec-support/evidence/p6-native-storage/candidate-01/candidate-lock.json")
+        self.assertEqual(lab.GUARD_ORIGINAL_LOCK_SHA256,
+            "e2baac2cf25f770403d8f7808b877fd1809cd3f9efa146680126a0320b88a097")
+        self.assertEqual(lab.GUARD_ORIGINAL_BINARY_SHA256,
+            "7208bc199d77a540652ae511eb7bb3d416b9bc3c9e495fd672f6fca6c8ae078c")
+        self.assertEqual(lab.GUARD_UPSTREAM_COMMIT, "94d77f9f51a72e2b7d832798859f6222f08028f8")
+
+    def test_current_reference_refuses_historical_candidate_without_fallback(self):
+        candidate = self.path / "historical-candidate.json"
+        lab.write_new(candidate, b'{"scope":"public pin-boundary fixture; no native run"}')
+        # Isolate the historical digest boundary; never read or modify an old run.
+        with patch.object(lab, "digest", return_value=
+                "48adab4387c976516edb8ee40424058dad9b99141326c4b49760cb6b8ffd570b"), \
+             patch.object(lab, "read_json", side_effect=AssertionError("reject before metadata or binary access")) as read:
+            with self.assertRaisesRegex(lab.LabError, "^UNREVIEWED_ENGINE_GUARD_CANDIDATE$"):
+                lab.reference_guard_candidate(candidate)
+            read.assert_not_called()
+
+    def test_storage_provenance_is_fresh_and_capability_exact(self):
+        expected = {"request_schema":"cec-native-storage-request-v1",
+            "response_schema":"cec-native-storage-response-v1", "snapshot_schema":"cec-native-storage-snapshot-v1",
+            "socket_name":"sync-control.sock", "read_only":True}
+        first, second = lab.guarded_engine_provenance(), lab.guarded_engine_provenance()
+        self.assertEqual(first["schema"], "cec-lab-guarded-engine-v0")
+        self.assertEqual(first["native_storage_observation"], expected)
+        self.assertIs(first["native_storage_observation"]["read_only"], True)
+        self.assertEqual(first["candidate_lock_sha256"], lab.GUARD_CANDIDATE_SHA256)
+        self.assertEqual(first["launcher_binary_sha256"], lab.GUARD_BINARY_SHA256)
+        self.assertTrue(lab.matches_guarded_engine_provenance(first))
+        first["native_storage_observation"]["read_only"] = False
+        self.assertEqual(second["native_storage_observation"], expected)
+        self.assertEqual(lab.GUARD_NATIVE_STORAGE_OBSERVATION, expected)
+        run = self.minimal_run()
+        for value in [1, "true", False]:
+            with self.subTest(read_only=value):
+                guard = lab.guarded_engine_provenance()
+                guard["native_storage_observation"]["read_only"] = value
+                self.assertFalse(lab.matches_guarded_engine_provenance(guard))
+                run.manifest["guarded_engine"] = guard
+                lab.atomic_json(self.path / "manifest.json", run.manifest)
+                (self.path / "manifest.sha256").write_text(lab.digest(self.path / "manifest.json"))
+                with self.assertRaisesRegex(lab.LabError, "^RUN_ENGINE_GUARD_PROVENANCE$"):
+                    lab.Run(self.path)
+                with self.assertRaisesRegex(lab.LabError, "^REFERENCE_REQUIRES_FULL_NATIVE_SIGNING_GUARD$"):
+                    run.require_reference_signing()
 
     def test_guarded_constructor_requires_unchanged_frozen_guard_files(self):
         run = self.minimal_run()

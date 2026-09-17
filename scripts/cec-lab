@@ -31,17 +31,20 @@ ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().pa
 SCHEMA = ROOT / "crates/cec-lab/schemas/network-input.schema.json"
 SCHEMA_PYTHON = ROOT / ".local/schema-venv/bin/python"
 MAX_RESPONSE = 32 * 1024 * 1024
-# New reference runs require reviewed sync-candidate-05 around the same native
+# New reference runs require reviewed storage-candidate-01 around the same native
 # engine. Historical runs retain their original frozen driver/candidate pins.
 # A caller-selected executable hash is not a trust anchor.
-GUARD_CANDIDATE_SHA256 = "48adab4387c976516edb8ee40424058dad9b99141326c4b49760cb6b8ffd570b"
-GUARD_BINARY_SHA256 = "5beefac79d05f95bf5359e6df544ce9cd162f890ff6c9e3d4e9af7ac9e6ed1e7"
+GUARD_CANDIDATE_SHA256 = "0e30afedccc3c8f1fd22ecb2d902d11aa2b51d2486a829d6de42c870b68c71e1"
+GUARD_BINARY_SHA256 = "ccd6952ddffccb2799f82ff2fea4c289349db2d4a0a1217725351fe97bce6e4a"
 GUARD_ORIGINAL_LOCK_SHA256 = "e2baac2cf25f770403d8f7808b877fd1809cd3f9efa146680126a0320b88a097"
 GUARD_ORIGINAL_BINARY_SHA256 = "7208bc199d77a540652ae511eb7bb3d416b9bc3c9e495fd672f6fca6c8ae078c"
 GUARD_UPSTREAM_COMMIT = "94d77f9f51a72e2b7d832798859f6222f08028f8"
-DEFAULT_GUARD_CANDIDATE = ROOT.parent / "cec-support/evidence/native-guard/sync-candidate-05/candidate-lock.json"
+DEFAULT_GUARD_CANDIDATE = ROOT.parent / "cec-support/evidence/p6-native-storage/candidate-01/candidate-lock.json"
 GUARD_NATIVE_SYNC_CONTROL = {"schema": "cec-native-sync-control-v0", "socket_name": "sync-control.sock",
                              "status_epoch_barrier": True, "lifecycle": "guarded-same-inode-self-exec-v0"}
+GUARD_NATIVE_STORAGE_OBSERVATION = {"request_schema": "cec-native-storage-request-v1",
+    "response_schema": "cec-native-storage-response-v1", "snapshot_schema": "cec-native-storage-snapshot-v1",
+    "socket_name": "sync-control.sock", "read_only": True}
 MAX_GUARD_JOURNAL = 64 * 1024 * 1024
 
 
@@ -143,7 +146,14 @@ def guarded_engine_provenance() -> dict:
             "original_engine_binary_sha256": GUARD_ORIGINAL_BINARY_SHA256,
             "upstream_commit": GUARD_UPSTREAM_COMMIT,
             "native_sync_control": dict(GUARD_NATIVE_SYNC_CONTROL),
-            "scope": "reviewed native signing durability wrapper and fixed local sync control; initialization is not network acceptance"}
+            "native_storage_observation": dict(GUARD_NATIVE_STORAGE_OBSERVATION),
+            "scope": "reviewed native signing durability wrapper, fixed local sync control and typed read-only native storage observation; initialization is not network acceptance"}
+
+
+def matches_guarded_engine_provenance(value) -> bool:
+    # JSON integers must not stand in for the required read-only boolean.
+    return (type(value) is dict and value == guarded_engine_provenance()
+            and value["native_storage_observation"]["read_only"] is True)
 
 
 def reviewed_guard_candidate(path: Path, binary: Path | None = None,
@@ -151,12 +161,15 @@ def reviewed_guard_candidate(path: Path, binary: Path | None = None,
     require(not path.is_symlink() and path.is_file() and digest(path) == GUARD_CANDIDATE_SHA256,
             "UNREVIEWED_ENGINE_GUARD_CANDIDATE")
     candidate = read_json(path, 65536)
+    storage = candidate.get("native_storage_observation")
     require(candidate.get("schema") == "cec-native-engine-guard-candidate-v0"
             and candidate.get("status") == "COMPONENT_TESTS_PASS"
             and candidate.get("binary_sha256") == GUARD_BINARY_SHA256
             and candidate.get("upstream_commit") == GUARD_UPSTREAM_COMMIT
             and candidate.get("original_engine_lock_sha256") == GUARD_ORIGINAL_LOCK_SHA256
-            and candidate.get("native_sync_control") == GUARD_NATIVE_SYNC_CONTROL,
+            and candidate.get("native_sync_control") == GUARD_NATIVE_SYNC_CONTROL
+            and type(storage) is dict and storage == GUARD_NATIVE_STORAGE_OBSERVATION
+            and storage["read_only"] is True,
             "ENGINE_GUARD_CANDIDATE_CONTEXT")
     executable = Path(candidate["binary"]) if binary is None else binary
     require(not executable.is_symlink() and executable.is_file()
@@ -461,8 +474,8 @@ class Run:
             require(digest(immutable_file(self.path, entry["file"])) == entry["sha256"], "RUN_BINARY_CHANGED")
         guard = self.manifest.get("guarded_engine")
         if guard is not None:
-            require(guard == guarded_engine_provenance(), "RUN_ENGINE_GUARD_PROVENANCE")
-            require(read_json(immutable_file(self.path, "guarded-engine-provenance.json")) == guard,
+            require(matches_guarded_engine_provenance(guard), "RUN_ENGINE_GUARD_PROVENANCE")
+            require(matches_guarded_engine_provenance(read_json(immutable_file(self.path, "guarded-engine-provenance.json"))),
                     "RUN_ENGINE_GUARD_PROVENANCE")
             reviewed_guard_candidate(immutable_file(self.path, guard["candidate_lock_file"]),
                                      Path(self.binary("engine_guard")),
@@ -487,7 +500,7 @@ class Run:
         # Legacy runs remain readable and stoppable. This check deliberately
         # precedes every current-driver signing launch and cannot migrate keys.
         require(not (self.path / "LOCAL-APP-TEST.json").exists(), "APPLICATION_ONLY_TEST_HISTORY_HAS_NO_NATIVE_CHAIN")
-        require(self.manifest.get("guarded_engine") == guarded_engine_provenance(),
+        require(matches_guarded_engine_provenance(self.manifest.get("guarded_engine")),
                 "REFERENCE_REQUIRES_FULL_NATIVE_SIGNING_GUARD")
         self.validate_anchor_sync()
         self.require_native_peer_proxy_listeners()

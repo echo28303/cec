@@ -232,7 +232,8 @@ class AnchorConfig(unittest.TestCase):
         candidate = self.base / 'public-candidate.json'
         value = {'schema': 'cec-native-engine-guard-candidate-v0', 'status': 'COMPONENT_TESTS_PASS',
             'binary': str(self.base / 'must-not-open'), 'binary_sha256': lab.GUARD_BINARY_SHA256,
-            'upstream_commit': lab.GUARD_UPSTREAM_COMMIT, 'original_engine_lock_sha256': lab.GUARD_ORIGINAL_LOCK_SHA256}
+            'upstream_commit': lab.GUARD_UPSTREAM_COMMIT, 'original_engine_lock_sha256': lab.GUARD_ORIGINAL_LOCK_SHA256,
+            'native_storage_observation': dict(lab.GUARD_NATIVE_STORAGE_OBSERVATION)}
         candidate.write_bytes(lab.encoded(value))
         # This test isolates only the metadata boundary after a synthetic pin;
         # actual candidate lock/binary readback remains separately recorded.
@@ -241,6 +242,47 @@ class AnchorConfig(unittest.TestCase):
             value['native_sync_control'] = dict(lab.GUARD_NATIVE_SYNC_CONTROL, status_epoch_barrier=False)
             candidate.write_bytes(lab.encoded(value))
             self.expect('ENGINE_GUARD_CANDIDATE_CONTEXT', lab.reviewed_guard_candidate, candidate)
+
+    def test_reviewed_candidate_requires_exact_storage_observation_capability(self):
+        candidate = self.base / 'public-storage-candidate.json'
+        original = {'schema':'cec-native-engine-guard-candidate-v0', 'status':'COMPONENT_TESTS_PASS',
+            'binary':str(self.base / 'must-not-open'), 'binary_sha256':lab.GUARD_BINARY_SHA256,
+            'upstream_commit':lab.GUARD_UPSTREAM_COMMIT, 'original_engine_lock_sha256':lab.GUARD_ORIGINAL_LOCK_SHA256,
+            'native_sync_control':dict(lab.GUARD_NATIVE_SYNC_CONTROL),
+            'native_storage_observation':dict(lab.GUARD_NATIVE_STORAGE_OBSERVATION)}
+        changes = {
+            'absent':lambda value: value.pop('native_storage_observation'),
+            'null':lambda value: value.update(native_storage_observation=None),
+            'list':lambda value: value.update(native_storage_observation=[]),
+            'request':lambda value: value['native_storage_observation'].update(request_schema='unreviewed-request'),
+            'response':lambda value: value['native_storage_observation'].update(response_schema='unreviewed-response'),
+            'snapshot':lambda value: value['native_storage_observation'].update(snapshot_schema='unreviewed-snapshot'),
+            'socket':lambda value: value['native_storage_observation'].update(socket_name='unreviewed.sock'),
+            'false':lambda value: value['native_storage_observation'].update(read_only=False),
+            'integer':lambda value: value['native_storage_observation'].update(read_only=1),
+            'string':lambda value: value['native_storage_observation'].update(read_only='true'),
+            'extra':lambda value: value['native_storage_observation'].update(extra='public-disallowed'),
+            'missing_field':lambda value: value['native_storage_observation'].pop('read_only'),
+        }
+        # Pin is synthetic only to isolate every exact capability field. None of
+        # these fixtures can reach a binary or a native request.
+        with patch.object(lab, 'digest', return_value=lab.GUARD_CANDIDATE_SHA256):
+            for name, change in changes.items():
+                with self.subTest(name=name):
+                    value = copy.deepcopy(original); change(value)
+                    candidate.write_bytes(lab.encoded(value))
+                    self.expect('ENGINE_GUARD_CANDIDATE_CONTEXT', lab.reviewed_guard_candidate, candidate)
+
+    def test_valid_storage_capability_reaches_unchanged_binary_pin_check(self):
+        candidate = self.base / 'public-valid-storage-candidate.json'
+        candidate.write_bytes(lab.encoded({'schema':'cec-native-engine-guard-candidate-v0',
+            'status':'COMPONENT_TESTS_PASS', 'binary':str(self.base / 'absent-binary'),
+            'binary_sha256':lab.GUARD_BINARY_SHA256, 'upstream_commit':lab.GUARD_UPSTREAM_COMMIT,
+            'original_engine_lock_sha256':lab.GUARD_ORIGINAL_LOCK_SHA256,
+            'native_sync_control':dict(lab.GUARD_NATIVE_SYNC_CONTROL),
+            'native_storage_observation':dict(lab.GUARD_NATIVE_STORAGE_OBSERVATION)}))
+        with patch.object(lab, 'digest', return_value=lab.GUARD_CANDIDATE_SHA256):
+            self.expect('ENGINE_GUARD_BINARY_PIN_MISMATCH', lab.reviewed_guard_candidate, candidate)
 
 
 if __name__ == '__main__':
