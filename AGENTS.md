@@ -75,6 +75,8 @@ Implement independently testable slices. Pure protocol code must not require net
 
 Record hardware-aware CPU/RAM/disk budgets before heavy work, leave the workstation usable, and avoid filling the drive. Finite fuzz/model/benchmark bounds are legitimate if declared and reported; lowering a bound after a failure does not erase the failure. Configure repeatable tests rather than launching unbounded background experiments.
 
+All CEC tests, builds, proof generation and benchmarks must use RAM only, with swapping disabled for their entire process tree. Launch them in a CEC-owned cgroup with `MemorySwapMax=0`, verify effective `memory.swap.max=0` and zero swap usage before starting, and retain swap observations with the evidence. Use `scripts/cec-ram-only.py` for bounded commands, or the equivalent verified properties on a dedicated CEC experiment service. Keep an explicit RAM budget and host headroom. Do not infer that ample free RAM prevents swapping, change global swap settings, or claim historical runs met this newer requirement without evidence.
+
 Maintain `../cec-support/reports/IMPLEMENTATION_STATUS.md`, per-phase reports, a test-to-invariant map, command evidence, and `host-changes.md`. Before context handoff, record the exact next task, branch/commit and dirty state, active owned processes, evidence paths, and open blockers. Give concise milestone updates and keep working; do not end a full-build session just because P0 passed.
 
 Run formatting, checking, Clippy, relevant tests, real native-proof tests, and release builds with the resolved locks. Review features explicitly; do not assume `--all-features` is a valid reference configuration. Support-file tests are not consensus, crypto, or network tests.
