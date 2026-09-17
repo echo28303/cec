@@ -16,6 +16,118 @@ runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
 
+class RamOnlyTests(unittest.TestCase):
+    def service(self):
+        return {'properties': {'ControlGroup': '/user.slice/cec-native-sync-ram-test.service'}}
+
+    def test_declared_and_effective_zero_swap_checked_before_action(self):
+        service = self.service()
+        zero = {'max_bytes': 0, 'current_bytes': 0, 'peak_bytes': 0,
+                'events': {'high': 0, 'max': 0, 'fail': 0}}
+        guard = SimpleNamespace(zero_swap_snapshot=Mock(return_value=zero))
+
+        def read(path):
+            return ('MemAvailable: 67108864 kB\n' if str(path) == '/proc/meminfo'
+                    else '0::' + service['properties']['ControlGroup'] + '\n')
+
+        with patch.object(runner.base, 'service_limits', return_value=service), \
+             patch.object(runner.base, 'load', return_value=guard) as load, \
+             patch.object(runner.base.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='MemorySwapMax=0\n')), \
+             patch.object(runner.Path, 'read_text', autospec=True, side_effect=read), \
+             patch.object(runner.os, 'sysconf', side_effect=lambda key: 33554432 if key == 'SC_PHYS_PAGES' else 4096):
+            actual, selected = runner.ram_only_service('cec-native-sync-ram-test.service')
+        self.assertIs(selected, guard)
+        self.assertEqual(actual['properties']['MemorySwapMax'], '0')
+        self.assertEqual(actual['ram_only']['before'], zero)
+        self.assertIsNone(actual['ram_only']['after_cleanup'])
+        self.assertEqual(actual['ram_only']['after_cleanup_status'], 'NOT_RUN')
+        self.assertEqual(actual['ram_only']['headroom']['required_host_headroom_bytes'], 16 * 1024**3)
+        guard.zero_swap_snapshot.assert_called_once_with(service['properties']['ControlGroup'])
+        self.assertEqual(load.call_args.args[2], runner.RAM_GUARD)
+
+    def test_missing_swap_property_refuses_main_before_experiment_or_cold_reader(self):
+        service = self.service()
+        argv = ['native_sync_negative.py', '--scenario', 'blocks-withheld', '--run', '/not-created',
+                '--controller', '/not-created-controller', '--input', '/not-read',
+                '--wallet-helper', '/not-launched', '--native-auditor', '/not-launched-auditor',
+                '--service-unit', 'cec-native-sync-ram-test.service']
+        for value in ['MemorySwapMax=infinity\n', 'MemorySwapMax=1\n', '']:
+            with self.subTest(value=value), patch.object(runner.sys, 'argv', argv), \
+                 patch.object(runner.base, 'service_limits', return_value=service), \
+                 patch.object(runner.base, 'load', return_value=SimpleNamespace()) as load, \
+                 patch.object(runner.base.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=value)), \
+                 patch.object(runner, 'Experiment') as experiment, \
+                 self.assertRaisesRegex(runner.Failure, 'CEC_SERVICE_MEMORY_SWAP_MAX_REQUIRED'):
+                runner.main()
+            experiment.assert_not_called()
+            self.assertEqual(load.call_count, 1)  # Only the RAM guard source, no cold reader/run/action.
+
+    def test_live_available_headroom_required_as_well_as_physical_ram(self):
+        valid = 'MemAvailable: 50331648 kB\n'  # Exactly32GiB budget plus16GiB headroom.
+        result = runner.validate_ram_headroom(valid, 128 * 1024**3)
+        self.assertEqual(result['available_bytes_before'], 48 * 1024**3)
+        for text, physical in [('MemAvailable: 50331647 kB\n', 128 * 1024**3),
+                               (valid, 48 * 1024**3 - 1), ('', 128 * 1024**3),
+                               (valid + valid, 128 * 1024**3)]:
+            with self.subTest(text=text), self.assertRaises(runner.Failure):
+                runner.validate_ram_headroom(text, physical)
+
+    def test_reviewed_kernel_guard_rejects_actual_nonzero_synthetic_counters(self):
+        guard = runner.base.load('synthetic_negative_ram_guard', runner.ROOT / 'scripts/cec-ram-only.py', runner.RAM_GUARD)
+        with tempfile.TemporaryDirectory(prefix='cec-public-zero-swap-') as name:
+            parent = Path(name)
+            group = parent / 'case'
+            group.mkdir()
+            baseline = {'memory.swap.max': '0', 'memory.swap.current': '0', 'memory.swap.peak': '0',
+                        'memory.swap.events': 'high 0\nmax 0\nfail 0\n'}
+            for filename, value in baseline.items():
+                (group / filename).write_text(value)
+            self.assertEqual(guard.zero_swap_snapshot('/case', cgroups=parent)['peak_bytes'], 0)
+            for filename, value in [('memory.swap.max', 'max'), ('memory.swap.current', '1'),
+                                     ('memory.swap.peak', '1')]:
+                (group / filename).write_text(value)
+                with self.subTest(filename=filename), self.assertRaises(ValueError):
+                    guard.zero_swap_snapshot('/case', cgroups=parent)
+                (group / filename).write_text(baseline[filename])
+
+    def test_changed_service_cgroup_cannot_report_old_groups_zero_swap(self):
+        service = self.service()
+        guard = SimpleNamespace(zero_swap_snapshot=Mock())
+        with patch.object(runner.Path, 'read_text', return_value='0::/different.service\n'), \
+             self.assertRaisesRegex(runner.Failure, 'CEC_RAM_SERVICE_CGROUP_CHANGED'):
+            runner.service_swap_snapshot(service, guard)
+        guard.zero_swap_snapshot.assert_not_called()
+
+    def test_after_cleanup_observation_retained_for_existing_failure(self):
+        service = self.service()
+        service['ram_only'] = {'before': {'max_bytes': 0}, 'after_cleanup': None}
+        result, errors = {'status': 'FAIL', 'error': 'ORIGINAL_EXPERIMENT_FAILURE'}, ['OWNED_STOP_FAILED']
+        zero = {'max_bytes': 0, 'current_bytes': 0, 'peak_bytes': 0}
+        with patch.object(runner, 'service_swap_snapshot', return_value=zero) as observed:
+            runner.record_swap_after_cleanup(result, service, object(), errors)
+        observed.assert_called_once()
+        self.assertEqual(result['status'], 'FAIL')
+        self.assertEqual(result['error'], 'ORIGINAL_EXPERIMENT_FAILURE')
+        self.assertEqual(service['ram_only']['after_cleanup'], zero)
+        self.assertEqual(service['ram_only']['after_cleanup_status'], 'PASS')
+        self.assertEqual(errors, ['OWNED_STOP_FAILED'])
+
+    def test_failed_after_cleanup_swap_read_is_fail_closed_without_raw_diagnostics(self):
+        for status in ['PASS', 'FAIL']:
+            service = self.service()
+            service['ram_only'] = {'before': {'max_bytes': 0}, 'after_cleanup': None}
+            result, errors = {'status': status}, []
+            with patch.object(runner, 'service_swap_snapshot', side_effect=ValueError('untrusted diagnostic')):
+                runner.record_swap_after_cleanup(result, service, object(), errors)
+            self.assertEqual(result['status'], 'FAIL')
+            self.assertEqual(service['ram_only']['before'], {'max_bytes': 0})
+            self.assertIsNone(service['ram_only']['after_cleanup'])
+            self.assertEqual(service['ram_only']['after_cleanup_error_type'], 'ValueError')
+            self.assertEqual(service['ram_only']['after_cleanup_status'], 'FAIL')
+            self.assertEqual(errors, ['CEC_ZERO_SWAP_AFTER_CLEANUP_FAILED'])
+            self.assertNotIn('untrusted diagnostic', str(service))
+
+
 class OracleTests(unittest.TestCase):
     def test_exact_tx_domain_hash_and_anchor_only_mutation_against_public_vector(self):
         vectors = runner.ROOT / 'artifacts/native-vectors'

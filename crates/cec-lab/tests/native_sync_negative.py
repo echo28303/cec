@@ -27,6 +27,7 @@ os.environ['CEC_LAB_REPOSITORY'] = str(ROOT)
 sys.dont_write_bytecode = True
 POSITIVE = '6cd2436b0da057811f64249ebfefd2aed22e12bba52a41cf1225afbff10f8b46'
 PLAN = 'fd4ca0ddc93a42b5d2691f2cf63ae320914cf739d163aeb78c1a46a54bffe182'
+RAM_GUARD = '02e195c7c7c73809277ff6ebbda04a5ac59ef3b06a69301e4788292575f06228'
 _base_path = ROOT / 'crates/cec-lab/tests/native_sync.py'
 if hashlib.sha256(_base_path.read_bytes()).hexdigest() != POSITIVE:
     raise RuntimeError('FROZEN_POSITIVE_RUNNER_PIN')
@@ -43,6 +44,56 @@ NEGATIVE_SECONDS = 65
 COOLDOWN_SECONDS = 60
 ANCHOR_OFFSET = 115 + 9
 CEC_FIELDS = ('height', 'state_hash_hex', 'durable_sequence', 'reserve_count')
+
+
+def validate_ram_headroom(meminfo, physical):
+    require(len(meminfo) <= 16384, 'CEC_MEMINFO_BOUND')
+    available = re.findall(r'^MemAvailable:\s+([0-9]+) kB$', meminfo, re.MULTILINE)
+    budget, headroom = 32 * 1024**3, 16 * 1024**3
+    require(len(available) == 1 and budget + headroom <= int(available[0]) * 1024
+            and budget + headroom <= physical, 'CEC_AVAILABLE_RAM_HEADROOM')
+    return {'memory_max_bytes': budget, 'required_host_headroom_bytes': headroom,
+            'physical_bytes': physical, 'available_bytes_before': int(available[0]) * 1024}
+
+
+def service_swap_snapshot(service, guard):
+    group = service['properties']['ControlGroup']
+    require(Path('/proc/self/cgroup').read_text().strip() == '0::' + group,
+            'CEC_RAM_SERVICE_CGROUP_CHANGED')
+    # This reviewed helper verifies effective maximum/current and, where
+    # available, peak zero; event counters remain observations, not swap use.
+    return guard.zero_swap_snapshot(group)
+
+
+def ram_only_service(unit):
+    service = base.service_limits(unit)
+    guard = base.load('negative_reviewed_ram_guard', ROOT / 'scripts/cec-ram-only.py', RAM_GUARD)
+    observed = base.subprocess.run(['systemctl', '--user', 'show', unit, '-p', 'MemorySwapMax'],
+                                  capture_output=True, text=True, timeout=5, check=False)
+    require(observed.returncode == 0 and observed.stdout.strip() == 'MemorySwapMax=0',
+            'CEC_SERVICE_MEMORY_SWAP_MAX_REQUIRED')
+    headroom = validate_ram_headroom(Path('/proc/meminfo').read_text(),
+                                    os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE'))
+    before = service_swap_snapshot(service, guard)
+    service['properties']['MemorySwapMax'] = '0'
+    service['ram_only'] = {'guard_source_sha256': RAM_GUARD, 'headroom': headroom,
+                           'before': before, 'after_cleanup': None,
+                           'after_cleanup_status': 'NOT_RUN'}
+    return service, guard
+
+
+def record_swap_after_cleanup(result, service, guard, errors):
+    # Called after both owned-child and helper cleanup attempts, even if the
+    # experiment or either cleanup failed. A missing/failing observation cannot
+    # turn into a successful zero-swap claim or prevent result preservation.
+    try:
+        service['ram_only']['after_cleanup'] = service_swap_snapshot(service, guard)
+        service['ram_only']['after_cleanup_status'] = 'PASS'
+    except BaseException as error:
+        service['ram_only']['after_cleanup_status'] = 'FAIL'
+        service['ram_only']['after_cleanup_error_type'] = type(error).__name__
+        result['status'] = 'FAIL'
+        errors.append('CEC_ZERO_SWAP_AFTER_CLEANUP_FAILED')
 
 
 def terminal_allowed(scenario, reason):
@@ -531,7 +582,7 @@ def main():
     parser.add_argument('--service-unit', required=True)
     args = parser.parse_args()
     os.umask(0o077)
-    service = base.service_limits(args.service_unit)
+    service, ram_guard = ram_only_service(args.service_unit)
     cold = base.load('sync_cold_utilities', ROOT / 'crates/cec-lab/tests/cold_backup.py', base.COLD)
     ownership = base.load('sync_owned_processes', ROOT / 'crates/cec-lab/tests/native_history_faults.py', base.OWNERSHIP)
     command_module = base.load('sync_owned_helpers', ROOT / 'crates/cec-lab/tests/mode_replay.py', base.COMMANDS)
@@ -651,6 +702,7 @@ def main():
                 cold.stopped(run)
             except BaseException as error:
                 errors.append(type(error).__name__)
+            record_swap_after_cleanup(result, service, ram_guard, errors)
             if errors:
                 result['status'] = 'FAIL'
                 result['cleanup_errors'] = errors
