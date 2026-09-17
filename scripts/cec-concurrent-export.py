@@ -24,7 +24,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT.parent / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', 'd4bfde2a6a3db25eb3b489602803cfe3ed6f2921663096bd543504a6f88c663a'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', 'fa2054eac32bb3e78d2ff572b51e6b583b1b6668ad51a4bf965c8d4f44f301c7'),
     'summary': ('scripts/cec-benchmark-summary.py', '25b4881d39f14103999d31c638b686c659a634e5772a0b157c7955d2c719b721'),
     'load_summary': ('scripts/cec-load-summary.py', 'd7c01d802162b91bd981f0c9cfefe46346c5a5a06dd07efb0a7b512784269f4c'),
     'load_export': ('scripts/cec-load-export.py', 'cfb7cf9b66ff0b223fb31dad055954f9af6a839eb067d6ea7fccc89933542c36'),
@@ -1421,10 +1421,10 @@ def main():
         stopped_context(supervisor, closeout, run.manifest, run.manifest_hash, S.sha(directory / 'result.json'))
         before = supervisor['resource_contract_before']
         S.stopped_unit(S.systemd_properties(before['unit'], ['Id', 'LoadState', 'ActiveState', 'MainPID', 'InvocationID']), before)
-        driver = S.read_json(S.canonical(args.driver_freeze, SUPPORT / 'evidence'))
-        args.driver = Path(driver['binaries']['driver']['path'])
         for field in ('driver_sha256', 'driver_freeze_sha256', 'network_freeze_sha256'):
             setattr(args, field, supervisor['freezes'][field])
+        driver, _, _ = S.resolve_driver_freeze(args.driver_freeze, args.driver_freeze_sha256)
+        args.driver = Path(driver['binaries']['driver']['path'])
         wrapper = S.read_json(directory / 'private/concurrent-plan.json', private=True)
         S.validate_concurrent_plan(wrapper)
         require(S.sha(directory / 'private/concurrent-plan.json') == supervisor['plans']['wrapper_sha256'], 'PRIVATE_PLAN_CHANGED')

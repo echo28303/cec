@@ -38,6 +38,16 @@ OWNERSHIP_SOURCE = 'crates/cec-lab/tests/native_history_faults.py'
 OWNERSHIP_SHA = 'fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c'
 RAM_ONLY_SHA = '02e195c7c7c73809277ff6ebbda04a5ac59ef3b06a69301e4788292575f06228'
 STORAGE_SAMPLER_SHA = 'fa39304d510e1ba0de55cf4e706c482a8d8bd3b10a7c8423029217c86ee1f77d'
+DRIVER_REUSE_PARENT_SHA = 'e301bdd1ff24bf1d38c69f22c0d9404c06ac95983372e2ffab67431c73fb1d89'
+REUSE_OPERATIONAL_SOURCES = frozenset({
+    'scripts/cec-lab', 'scripts/cec-bench-storage.py', 'scripts/cec-bench-concurrent.py',
+    'scripts/cec-concurrent-export.py', 'crates/cec-lab/tests/concurrent_supervisor.py',
+    'crates/cec-lab/tests/concurrent_export.py',
+})
+DRIVER_PROFILE_SOURCES = frozenset({'Cargo.lock', 'Cargo.toml', 'crates/cec-wallet/Cargo.toml',
+    'artifacts/crypto-lock.json', 'artifacts/crypto-profile.json', 'artifacts/verification-key.bin'})
+REUSE_SOURCE_FILE_BYTES = 16 * 1024**2
+REUSE_SOURCE_TOTAL_BYTES = 64 * 1024**2
 NETWORK_CPUS = frozenset(range(8))
 DRIVER_CPUS = frozenset(range(8, 12))
 ALL_CPUS = NETWORK_CPUS | DRIVER_CPUS
@@ -934,13 +944,8 @@ def pinned_evidence(mapping):
         require(sha(log) == identity(evidence.get('log_sha256')), 'BUILD_LOG_CHANGED')
 
 
-def load_freezes(args, run, plan_version='cec-concurrent-load-plan-v1'):
-    driver_path = canonical(args.driver_freeze, SUPPORT / 'evidence')
-    network_path = canonical(args.network_freeze, SUPPORT / 'evidence')
-    require(sha(driver_path) == identity(args.driver_freeze_sha256)
-            and sha(network_path) == identity(args.network_freeze_sha256), 'BUILD_FREEZE_CHANGED')
-    driver = read_json(driver_path)
-    require(set(driver) == {'schema', 'recorded_utc', 'state', 'git_head', 'source_review_sha256', 'source_sha256',
+def validate_driver_build(driver):
+    require(type(driver) is dict and set(driver) == {'schema', 'recorded_utc', 'state', 'git_head', 'source_review_sha256', 'source_sha256',
             'binaries', 'profile', 'compiler', 'cargo', 'feature_scope', 'build_resources', 'runtime_resource_review',
             'results', 'evidence', 'owned_processes', 'private_scratch_remaining', 'supersedes_for_native_use',
             'fix_scope', 'original_source_copy_verified', 'required_evidence_sha256'}
@@ -952,6 +957,119 @@ def load_freezes(args, run, plan_version='cec-concurrent-load-plan-v1'):
             and driver['results']['pure_tests']['failed'] == 0
             and driver['results']['clippy'] == driver['results']['release_link'] == 'PASS', 'CORRECTED_DRIVER_BUILD_REQUIRED')
     pinned_evidence(driver['required_evidence_sha256'])
+
+
+def source_map_shape(mapping):
+    require(type(mapping) is dict and 1 <= len(mapping) <= 4096, 'SOURCE_MAP_BOUND')
+    for name, expected in mapping.items():
+        require(type(name) is str and name and Path(name).as_posix() == name
+                and not Path(name).is_absolute() and '..' not in Path(name).parts
+                and name != '.local' and not name.startswith('.local/'), 'SOURCE_MAP_PATH')
+        identity(expected)
+
+
+def immutable_build_file(path, maximum, mode):
+    """Hash one retained build file with a bounded, stable no-follow read."""
+    before = regular(path, True)
+    require(stat.S_IMODE(before.st_mode) == mode and before.st_nlink == 1
+            and 0 <= before.st_size <= maximum, 'REUSE_IMMUTABLE_FILE_REQUIRED')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        opened = os.fstat(stream.fileno())
+        require(opened == before, 'REUSE_BUILD_FILE_CHANGED')
+        digest = hashlib.sha256()
+        remaining = before.st_size
+        while remaining:
+            data = stream.read(min(1024 * 1024, remaining))
+            require(data, 'REUSE_BUILD_FILE_CHANGED')
+            digest.update(data)
+            remaining -= len(data)
+        require(not stream.read(1), 'REUSE_BUILD_FILE_CHANGED')
+        # Reading may update atime; content, inode, mode and link identity must not change.
+        def version(info):
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_uid,
+                    info.st_nlink, info.st_mtime_ns, info.st_ctime_ns)
+        require(version(os.fstat(stream.fileno())) == version(before)
+                == version(path.lstat()), 'REUSE_BUILD_FILE_CHANGED')
+    return digest.hexdigest(), before.st_size
+
+
+def resolve_driver_freeze(path, expected_sha256):
+    """Return original compilation and separate current operational identities.
+
+    Reuse is one reviewed hop from a retained build. It neither creates a new
+    compilation claim nor permits Rust/profile changes behind an old binary.
+    """
+    path = canonical(path, SUPPORT / 'evidence')
+    require(sha(path) == identity(expected_sha256), 'BUILD_FREEZE_CHANGED')
+    value = read_json(path)
+    if not isinstance(value, dict) or value.get('schema') != 'cec-concurrent-driver-reuse-v1':
+        validate_driver_build(value)
+        return value, value['source_sha256'], {}
+    require(set(value) == {'schema', 'state', 'compiled_build', 'compiled_source_archive',
+                          'operational_source_sha256', 'required_evidence_sha256'}
+            and value['state'] == 'REVIEWED_OPERATIONAL_REUSE_NATIVE_NOT_RUN'
+            and type(value['compiled_build']) is dict
+            and set(value['compiled_build']) == {'path', 'sha256'}
+            and type(value['compiled_source_archive']) is dict
+            and set(value['compiled_source_archive']) == {'path'}, 'DRIVER_REUSE_SCHEMA')
+    parent = canonical(Path(value['compiled_build']['path']), SUPPORT / 'evidence')
+    require(parent != path and sha(parent) == identity(value['compiled_build']['sha256'])
+            == DRIVER_REUSE_PARENT_SHA, 'DRIVER_REUSE_PARENT_CHANGED')
+    driver = read_json(parent)
+    validate_driver_build(driver)  # A descriptor cannot be its own compiled parent.
+    source_map_shape(driver['source_sha256'])
+    replacements = value['operational_source_sha256']
+    require(type(replacements) is dict and set(replacements) == REUSE_OPERATIONAL_SOURCES
+            and REUSE_OPERATIONAL_SOURCES <= driver['source_sha256'].keys(), 'DRIVER_REUSE_REPLACEMENTS')
+    source_map_shape(replacements)
+    require(driver['original_source_copy_verified'] is True
+            and type(driver['binaries']) is dict and set(driver['binaries']) == {'driver', 'test_harness'},
+            'DRIVER_REUSE_COMPILED_BUILD')
+    binary_paths = {}
+    for role, item in driver['binaries'].items():
+        require(type(item) is dict and set(item) == {'path', 'sha256', 'bytes'}
+                and type(item['bytes']) is int and item['bytes'] > 0, 'DRIVER_REUSE_BINARY_FIELDS')
+        binary = canonical(Path(item['path']), ROOT / '.local', True)
+        digest, length = immutable_build_file(binary, 1024**3, 0o500)
+        require(digest == identity(item['sha256']) and length == item['bytes'], 'DRIVER_REUSE_BINARY_CHANGED')
+        binary_paths[role] = binary
+    archive = canonical(Path(value['compiled_source_archive']['path']), ROOT / '.local')
+    require(archive == binary_paths['driver'].parent / 'source'
+            and binary_paths['test_harness'] == archive.parent / 'test_harness', 'DRIVER_REUSE_ARCHIVE_PATH')
+    directories = set()
+    total = 0
+    for name, expected in driver['source_sha256'].items():
+        source = canonical(archive / name, archive, True)
+        directory = source.parent
+        while directory != ROOT / '.local':
+            directories.add(directory)
+            directory = directory.parent
+        remaining = REUSE_SOURCE_TOTAL_BYTES - total
+        require(regular(source, True).st_size <= remaining, 'DRIVER_REUSE_ARCHIVE_BOUND')
+        digest, length = immutable_build_file(source, min(REUSE_SOURCE_FILE_BYTES, remaining), 0o400)
+        total += length
+        require(digest == identity(expected), 'DRIVER_REUSE_ARCHIVE_CHANGED')
+    for directory in directories:
+        info = directory.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_mode & 0o077 == 0, 'DRIVER_REUSE_PRIVATE_DIRECTORY')
+    require(type(driver['profile']) is dict and set(driver['profile']) == DRIVER_PROFILE_SOURCES,
+            'DRIVER_REUSE_PROFILE_FIELDS')
+    for name, expected in driver['profile'].items():
+        require(driver['source_sha256'].get(name) == identity(expected)
+                == sha(canonical(ROOT / name, ROOT)), 'DRIVER_REUSE_PROFILE_CHANGED')
+    current_sources = {**driver['source_sha256'], **replacements}
+    for name, expected in current_sources.items():
+        require(sha(canonical(ROOT / name, ROOT)) == identity(expected), 'FROZEN_SOURCE_CHANGED')
+    pinned_evidence(value['required_evidence_sha256'])
+    return driver, current_sources, replacements
+
+
+def load_freezes(args, run, plan_version='cec-concurrent-load-plan-v1'):
+    network_path = canonical(args.network_freeze, SUPPORT / 'evidence')
+    require(sha(network_path) == identity(args.network_freeze_sha256), 'BUILD_FREEZE_CHANGED')
+    driver, driver_sources, replacements = resolve_driver_freeze(args.driver_freeze, args.driver_freeze_sha256)
     executable = canonical(args.driver, ROOT / '.local', True)
     require(driver['binaries']['driver']['path'] == str(executable)
             and sha(executable) == identity(args.driver_sha256) == driver['binaries']['driver']['sha256'], 'DRIVER_BUILD_IDENTITY')
@@ -972,12 +1090,12 @@ def load_freezes(args, run, plan_version='cec-concurrent-load-plan-v1'):
         path = canonical(Path(item['path']), ROOT / '.local', True)
         require(sha(path) == identity(item['sha256']) == run.manifest['binaries'][name]['sha256']
                 and sha(Path(run.binary(name))) == item['sha256'], 'NETWORK_BINARY_BUILD_MISMATCH')
-    for freeze in [driver, network]:
-        require(isinstance(freeze['source_sha256'], dict) and 1 <= len(freeze['source_sha256']) <= 4096, 'SOURCE_MAP_BOUND')
-        for name, expected in freeze['source_sha256'].items():
-            require(isinstance(name, str) and not Path(name).is_absolute() and '..' not in Path(name).parts
-                    and not name.startswith('.local/'), 'SOURCE_MAP_PATH')
+    for mapping in [driver_sources, network['source_sha256']]:
+        source_map_shape(mapping)
+        for name, expected in mapping.items():
             require(sha(canonical(ROOT / name, ROOT)) == identity(expected), 'FROZEN_SOURCE_CHANGED')
+    require(all(network['source_sha256'].get(name) == expected for name, expected in replacements.items()),
+            'DRIVER_REUSE_NETWORK_SOURCE_MISMATCH')
     require(network['source_sha256'].get('scripts/cec-bench-concurrent.py') == sha(Path(__file__)), 'SUPERVISOR_NOT_IN_NETWORK_FREEZE')
     require(network['source_sha256'].get(OWNERSHIP_SOURCE) == OWNERSHIP_SHA, 'OWNERSHIP_NOT_IN_NETWORK_FREEZE')
     wanted_profile = {'Cargo.lock', 'artifacts/crypto-lock.json', 'artifacts/crypto-profile.json', 'artifacts/verification-key.bin'}

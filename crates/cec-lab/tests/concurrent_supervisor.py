@@ -585,6 +585,431 @@ class BuildFreezes(Fixtures):
                 self.expect('BUILD_COMMAND_NOT_PASS', load.load_freezes, args, run)
 
 
+class DriverReuse(Fixtures):
+    """Source-only reuse fixtures: <=20 methods, <=32 variants per method.
+
+    Every source, command record and binary-shaped file contains public fixture
+    text. The 0500 files are deliberately not executable formats and are never
+    launched. Archive limits are tested with smaller patched caps, not large
+    allocations. These cases need no native process, service, wallet or socket.
+    """
+    OPERATIONAL = {
+        'scripts/cec-lab', 'scripts/cec-bench-storage.py',
+        'scripts/cec-bench-concurrent.py', 'scripts/cec-concurrent-export.py',
+        'crates/cec-lab/tests/concurrent_supervisor.py',
+        'crates/cec-lab/tests/concurrent_export.py',
+    }
+
+    def reuse_fixture(self):
+        root, support, args, run, network = BuildFreezes.freezes(self)
+        parent_path = args.driver_freeze
+        parent = load.read_json(parent_path)
+        sources = {**network['source_sha256'], **parent['profile']}
+        schema = 'crates/cec-wallet/examples/concurrent_driver/plan-v2.schema.json'
+        sources[schema] = load.sha(self.put(root / schema, 'PUBLIC_V2_PLAN_SCHEMA'))
+        for name in self.OPERATIONAL:
+            sources[name] = load.sha(self.put(root / name, 'PUBLIC_COMPILED_OPERATIONAL_' + name))
+        parent['source_sha256'] = sources
+        parent['original_source_copy_verified'] = True
+        args.driver.chmod(0o500)
+        harness = self.put(root / '.local/frozen/test_harness', 'PUBLIC_NONEXECUTABLE_TEST_HARNESS_FIXTURE', 0o500)
+        parent['binaries'] = {name: {'path': str(path), 'sha256': load.sha(path), 'bytes': path.stat().st_size}
+            for name, path in [('driver', args.driver), ('test_harness', harness)]}
+        archive = args.driver.parent / 'source'
+        for name in sources:
+            self.put(archive / name, (root / name).read_text(), 0o400)
+        self.put(parent_path, parent)
+        replacements = {name: load.sha(self.put(root / name, 'PUBLIC_CURRENT_OPERATIONAL_' + name))
+            for name in self.OPERATIONAL}
+        network['source_sha256'] = {**sources, **replacements}
+        # The freshly frozen operational lab and the run copy have the current
+        # source bytes; the separately named Rust driver remains unchanged.
+        lab_source = (root / 'scripts/cec-lab').read_text()
+        for path in [Path(network['binaries']['driver']['path']),
+                     run.path / 'bin/driver', run.path / 'bin/cec-lab-driver.py']:
+            self.put(path, lab_source, 0o500)
+        network['binaries']['driver']['sha256'] = load.sha(root / 'scripts/cec-lab')
+        self.put(args.network_freeze, network)
+        args.network_freeze_sha256 = load.sha(args.network_freeze)
+        log = self.put(support / 'evidence/freeze/operational.log', 'PUBLIC_OPERATIONAL_COMPONENT_PASS')
+        command = self.put(support / 'evidence/freeze/operational.json', {
+            'state': 'TERMINAL', 'exit_code': 0, 'timed_out': False, 'log_sha256': load.sha(log)})
+        descriptor = {'schema': 'cec-concurrent-driver-reuse-v1',
+            'state': 'REVIEWED_OPERATIONAL_REUSE_NATIVE_NOT_RUN',
+            'compiled_build': {'path': str(parent_path), 'sha256': load.sha(parent_path)},
+            'compiled_source_archive': {'path': str(archive)},
+            'operational_source_sha256': replacements,
+            'required_evidence_sha256': {str(command): load.sha(command)}}
+        reuse_path = self.put(support / 'evidence/freeze/reuse.json', descriptor)
+        args.driver_freeze, args.driver_freeze_sha256 = reuse_path, load.sha(reuse_path)
+        return SimpleNamespace(root=root, support=support, args=args, run=run, network=network,
+            parent=parent, parent_path=parent_path, parent_sha256=load.sha(parent_path), archive=archive,
+            descriptor=descriptor, reuse_path=reuse_path, replacements=replacements, command=command, log=log)
+
+    @contextlib.contextmanager
+    def reuse_environment(self, fixture):
+        with BuildFreezes.environment(self, fixture.root, fixture.support), \
+             patch.object(load, 'DRIVER_REUSE_PARENT_SHA', fixture.parent_sha256):
+            yield
+
+    def save_descriptor(self, fixture, value):
+        self.put(fixture.reuse_path, value)
+        fixture.args.driver_freeze_sha256 = load.sha(fixture.reuse_path)
+
+    def save_parent(self, fixture, value):
+        self.put(fixture.parent_path, value)
+        fixture.parent_sha256 = load.sha(fixture.parent_path)
+        fixture.descriptor['compiled_build']['sha256'] = fixture.parent_sha256
+        self.save_descriptor(fixture, fixture.descriptor)
+
+    def save_network(self, fixture, value):
+        self.put(fixture.args.network_freeze, value)
+        fixture.args.network_freeze_sha256 = load.sha(fixture.args.network_freeze)
+
+    def test_reuse_returns_original_build_and_only_six_effective_replacements(self):
+        fixture = self.reuse_fixture()
+        original_parent = fixture.parent_path.read_bytes()
+        original_archive = {name: (fixture.archive / name).read_bytes() for name in fixture.parent['source_sha256']}
+        with self.reuse_environment(fixture), patch.object(load.subprocess, 'Popen') as popen, \
+             patch.object(load.subprocess, 'run') as run:
+            original, effective, replacements = load.resolve_driver_freeze(
+                fixture.reuse_path, fixture.args.driver_freeze_sha256)
+        self.assertEqual(original, fixture.parent)
+        self.assertEqual(replacements, fixture.replacements)
+        self.assertEqual(effective, {**fixture.parent['source_sha256'], **fixture.replacements})
+        self.assertEqual(set(replacements), self.OPERATIONAL)
+        self.assertEqual(fixture.parent_path.read_bytes(), original_parent)
+        self.assertEqual({name: (fixture.archive / name).read_bytes() for name in original_archive}, original_archive)
+        popen.assert_not_called()
+        run.assert_not_called()
+
+    def test_reuse_keeps_original_rust_provenance_for_both_plan_versions(self):
+        fixture = self.reuse_fixture()
+        with self.reuse_environment(fixture):
+            for version in ['cec-concurrent-load-plan-v1', 'cec-concurrent-load-plan-v2']:
+                with self.subTest(version=version):
+                    executable, value = load.load_freezes(fixture.args, fixture.run, version)
+                    self.assertEqual(executable, fixture.args.driver)
+                    self.assertEqual(value['driver_freeze_sha256'], fixture.args.driver_freeze_sha256)
+                    self.assertEqual(value['expected_trace_provenance'],
+                        load.expected_provenance(fixture.parent, fixture.network, version))
+                    self.assertEqual(value['expected_trace_provenance']['executing_binary_sha256'],
+                        fixture.parent['binaries']['driver']['sha256'])
+
+    def test_legacy_resolver_preserves_source_map_and_rejects_current_source_change(self):
+        root, support, args, run, _ = BuildFreezes.freezes(self)
+        parent = load.read_json(args.driver_freeze)
+        with BuildFreezes.environment(self, root, support):
+            original, effective, replacements = load.resolve_driver_freeze(args.driver_freeze, args.driver_freeze_sha256)
+            self.assertEqual(original, parent)
+            self.assertEqual(effective, parent['source_sha256'])
+            self.assertEqual(replacements, {})
+            self.put(root / 'crates/cec-wallet/examples/concurrent_load.rs', 'PUBLIC_CHANGED_RUST_ENTRY')
+            self.expect('FROZEN_SOURCE_CHANGED', load.load_freezes, args, run)
+
+    def test_descriptor_exact_schema_and_hash_are_required(self):
+        fixture = self.reuse_fixture()
+        cases = [dict(fixture.descriptor, unexpected='PUBLIC_EXTRA'),
+            dict(fixture.descriptor, state='PASS'),
+            dict(fixture.descriptor, compiled_build=[]),
+            dict(fixture.descriptor, compiled_build={**fixture.descriptor['compiled_build'], 'extra': True}),
+            dict(fixture.descriptor, compiled_source_archive={**fixture.descriptor['compiled_source_archive'], 'extra': True})]
+        missing = copy.deepcopy(fixture.descriptor)
+        del missing['required_evidence_sha256']
+        cases.append(missing)
+        with self.reuse_environment(fixture):
+            self.expect('BUILD_FREEZE_CHANGED', load.resolve_driver_freeze, fixture.reuse_path, '0' * 64)
+            for index, value in enumerate(cases):
+                with self.subTest(index=index):
+                    self.save_descriptor(fixture, value)
+                    self.expect('DRIVER_REUSE_SCHEMA', load.resolve_driver_freeze,
+                        fixture.reuse_path, fixture.args.driver_freeze_sha256)
+
+    def test_parent_pin_self_reference_and_descriptor_chains_reject(self):
+        fixture = self.reuse_fixture()
+        original = fixture.parent_path.read_bytes()
+        with self.reuse_environment(fixture):
+            fixture.parent_path.write_bytes(original + b' ')
+            self.expect('DRIVER_REUSE_PARENT_CHANGED', load.resolve_driver_freeze,
+                fixture.reuse_path, fixture.args.driver_freeze_sha256)
+            fixture.parent_path.write_bytes(original)
+            changed = copy.deepcopy(fixture.descriptor)
+            changed['compiled_build']['sha256'] = '0' * 64
+            self.save_descriptor(fixture, changed)
+            self.expect('DRIVER_REUSE_PARENT_CHANGED', load.resolve_driver_freeze,
+                fixture.reuse_path, fixture.args.driver_freeze_sha256)
+            changed['compiled_build']['path'] = str(fixture.reuse_path)
+            self.save_descriptor(fixture, changed)
+            self.expect('DRIVER_REUSE_PARENT_CHANGED', load.resolve_driver_freeze,
+                fixture.reuse_path, fixture.args.driver_freeze_sha256)
+            nested = self.put(fixture.support / 'evidence/freeze/nested.json', fixture.descriptor)
+            changed['compiled_build'] = {'path': str(nested), 'sha256': load.sha(nested)}
+            self.save_descriptor(fixture, changed)
+            # Pinning a public fixture parent is not permission for another
+            # descriptor hop: its schema must still be a real compiled build.
+            with patch.object(load, 'DRIVER_REUSE_PARENT_SHA', load.sha(nested)):
+                self.expect('CORRECTED_DRIVER_BUILD_REQUIRED', load.resolve_driver_freeze,
+                    fixture.reuse_path, fixture.args.driver_freeze_sha256)
+
+    def test_exact_six_replacements_cannot_include_rust_profile_or_schema(self):
+        fixture = self.reuse_fixture()
+        cases = []
+        for forbidden in ['crates/cec-wallet/examples/concurrent_load.rs', 'Cargo.lock',
+                          'crates/cec-wallet/examples/concurrent_driver/plan-v2.schema.json']:
+            cases.append({**fixture.replacements, forbidden: fixture.parent['source_sha256'][forbidden]})
+        missing = dict(fixture.replacements)
+        del missing['scripts/cec-lab']
+        cases.extend([missing, []])
+        with self.reuse_environment(fixture):
+            for index, replacements in enumerate(cases):
+                with self.subTest(index=index):
+                    self.save_descriptor(fixture, dict(fixture.descriptor, operational_source_sha256=replacements))
+                    self.expect('DRIVER_REUSE_REPLACEMENTS', load.resolve_driver_freeze,
+                        fixture.reuse_path, fixture.args.driver_freeze_sha256)
+
+    def test_each_current_replacement_and_unchanged_rust_must_match(self):
+        fixture = self.reuse_fixture()
+        names = sorted(self.OPERATIONAL) + ['crates/cec-wallet/examples/concurrent_load.rs']
+        with self.reuse_environment(fixture):
+            for name in names:
+                path = fixture.root / name
+                original = path.read_bytes()
+                path.write_bytes(original + b'PUBLIC_CURRENT_CHANGE')
+                with self.subTest(name=name):
+                    self.expect('FROZEN_SOURCE_CHANGED', load.resolve_driver_freeze,
+                        fixture.reuse_path, fixture.args.driver_freeze_sha256)
+                path.write_bytes(original)
+
+    def test_archive_and_descriptor_paths_are_canonical_and_derived(self):
+        fixture = self.reuse_fixture()
+        wrong = fixture.args.driver.parent / 'other-source'
+        wrong.mkdir(mode=0o700)
+        alias = fixture.args.driver.parent / 'source-alias'
+        alias.symlink_to(fixture.archive, target_is_directory=True)
+        cases = [(wrong, 'DRIVER_REUSE_ARCHIVE_PATH'), (alias, 'CANONICAL_LOCAL_PATH_REQUIRED'),
+                 (fixture.archive / '..' / 'source', 'CANONICAL_LOCAL_PATH_REQUIRED')]
+        with self.reuse_environment(fixture):
+            for path, code in cases:
+                with self.subTest(code=code):
+                    self.save_descriptor(fixture, dict(fixture.descriptor, compiled_source_archive={'path': str(path)}))
+                    self.expect(code, load.resolve_driver_freeze, fixture.reuse_path, fixture.args.driver_freeze_sha256)
+            self.save_descriptor(fixture, fixture.descriptor)
+            descriptor_alias = fixture.support / 'evidence/freeze/reuse-alias.json'
+            descriptor_alias.symlink_to(fixture.reuse_path)
+            self.expect('CANONICAL_LOCAL_PATH_REQUIRED', load.resolve_driver_freeze,
+                descriptor_alias, fixture.args.driver_freeze_sha256)
+
+    def test_archive_files_reject_content_mode_hardlink_and_symlink_changes(self):
+        fixture = self.reuse_fixture()
+        path = fixture.archive / 'crates/cec-wallet/examples/concurrent_load.rs'
+        original = path.read_bytes()
+        with self.reuse_environment(fixture):
+            path.chmod(0o600)
+            path.write_bytes(original + b'PUBLIC_ARCHIVE_CHANGE')
+            path.chmod(0o400)
+            self.expect('DRIVER_REUSE_ARCHIVE_CHANGED', load.resolve_driver_freeze,
+                fixture.reuse_path, fixture.args.driver_freeze_sha256)
+            path.chmod(0o600)
+            path.write_bytes(original)
+            self.expect('REUSE_IMMUTABLE_FILE_REQUIRED', load.resolve_driver_freeze,
+                fixture.reuse_path, fixture.args.driver_freeze_sha256)
+            path.chmod(0o400)
+            linked = fixture.root / '.local/archive-hardlink'
+            os.link(path, linked)
+            self.expect('REUSE_IMMUTABLE_FILE_REQUIRED', load.resolve_driver_freeze,
+                fixture.reuse_path, fixture.args.driver_freeze_sha256)
+            linked.unlink()
+            path.unlink()
+            path.symlink_to(fixture.root / 'crates/cec-wallet/examples/concurrent_load.rs')
+            self.expect('CANONICAL_LOCAL_PATH_REQUIRED', load.resolve_driver_freeze,
+                fixture.reuse_path, fixture.args.driver_freeze_sha256)
+
+    def test_archive_directories_remain_owner_only_through_build_root(self):
+        fixture = self.reuse_fixture()
+        paths = [fixture.archive, fixture.archive / 'crates/cec-wallet', fixture.args.driver.parent]
+        with self.reuse_environment(fixture):
+            for path in paths:
+                path.chmod(0o711)
+                with self.subTest(path=path.name):
+                    self.expect('DRIVER_REUSE_PRIVATE_DIRECTORY', load.resolve_driver_freeze,
+                        fixture.reuse_path, fixture.args.driver_freeze_sha256)
+                path.chmod(0o700)
+
+    def test_missing_archive_and_binary_files_never_resolve(self):
+        fixture = self.reuse_fixture()
+        targets = [fixture.archive / 'Cargo.lock', Path(fixture.parent['binaries']['test_harness']['path'])]
+        with self.reuse_environment(fixture), patch.object(load.subprocess, 'Popen') as popen:
+            for path in targets:
+                raw, mode = path.read_bytes(), path.stat().st_mode & 0o777
+                path.unlink()
+                with self.subTest(path=path.name), self.assertRaises(FileNotFoundError):
+                    load.resolve_driver_freeze(fixture.reuse_path, fixture.args.driver_freeze_sha256)
+                self.put(path, raw.decode('ascii'), mode)
+        popen.assert_not_called()
+
+    def test_reuse_binary_shape_and_original_copy_claim_are_strict(self):
+        fixture = self.reuse_fixture()
+        mutations = [
+            (lambda value: value.update(original_source_copy_verified=False), 'DRIVER_REUSE_COMPILED_BUILD'),
+            (lambda value: value.update(original_source_copy_verified=1), 'DRIVER_REUSE_COMPILED_BUILD'),
+            (lambda value: value['binaries'].pop('test_harness'), 'DRIVER_REUSE_COMPILED_BUILD'),
+            (lambda value: value['binaries'].update(extra=value['binaries']['driver']), 'DRIVER_REUSE_COMPILED_BUILD'),
+            (lambda value: value['binaries']['driver'].update(extra=True), 'DRIVER_REUSE_BINARY_FIELDS'),
+            (lambda value: value['binaries']['test_harness'].update(bytes=True), 'DRIVER_REUSE_BINARY_FIELDS'),
+            (lambda value: value['binaries']['driver'].update(bytes=0), 'DRIVER_REUSE_BINARY_FIELDS'),
+            (lambda value: value['binaries']['driver'].update(bytes=value['binaries']['driver']['bytes'] + 1),
+                'DRIVER_REUSE_BINARY_CHANGED')]
+        for index, (mutate, code) in enumerate(mutations):
+            value = copy.deepcopy(fixture.parent)
+            mutate(value)
+            self.save_parent(fixture, value)
+            with self.reuse_environment(fixture), self.subTest(index=index):
+                self.expect(code, load.resolve_driver_freeze, fixture.reuse_path, fixture.args.driver_freeze_sha256)
+
+    def test_both_binary_contents_modes_and_link_identity_are_bound(self):
+        fixture = self.reuse_fixture()
+        with self.reuse_environment(fixture):
+            for role, item in fixture.parent['binaries'].items():
+                path = Path(item['path'])
+                original = path.read_bytes()
+                path.chmod(0o600)
+                path.write_bytes(original + b'PUBLIC_BINARY_CHANGE')
+                path.chmod(0o500)
+                with self.subTest(role=role, change='bytes'):
+                    self.expect('DRIVER_REUSE_BINARY_CHANGED', load.resolve_driver_freeze,
+                        fixture.reuse_path, fixture.args.driver_freeze_sha256)
+                path.chmod(0o600)
+                path.write_bytes(original)
+                path.chmod(0o700)
+                with self.subTest(role=role, change='mode'):
+                    self.expect('REUSE_IMMUTABLE_FILE_REQUIRED', load.resolve_driver_freeze,
+                        fixture.reuse_path, fixture.args.driver_freeze_sha256)
+                path.chmod(0o500)
+                linked = path.with_name(role + '-hardlink')
+                os.link(path, linked)
+                with self.subTest(role=role, change='hardlink'):
+                    self.expect('REUSE_IMMUTABLE_FILE_REQUIRED', load.resolve_driver_freeze,
+                        fixture.reuse_path, fixture.args.driver_freeze_sha256)
+                linked.unlink()
+
+    def test_profile_shape_original_source_and_current_bytes_must_agree(self):
+        fixture = self.reuse_fixture()
+        for field in sorted(fixture.parent['profile']):
+            path = fixture.root / field
+            original = path.read_bytes()
+            path.write_bytes(original + b'PUBLIC_PROFILE_CHANGE')
+            with self.reuse_environment(fixture), self.subTest(field=field):
+                self.expect('DRIVER_REUSE_PROFILE_CHANGED', load.resolve_driver_freeze,
+                    fixture.reuse_path, fixture.args.driver_freeze_sha256)
+            path.write_bytes(original)
+        for change, code in [('missing', 'DRIVER_REUSE_PROFILE_FIELDS'), ('extra', 'DRIVER_REUSE_PROFILE_FIELDS'),
+                             ('source-mismatch', 'DRIVER_REUSE_PROFILE_CHANGED')]:
+            value = copy.deepcopy(fixture.parent)
+            if change == 'missing':
+                del value['profile']['Cargo.lock']
+            elif change == 'extra':
+                value['profile']['extra'] = PUBLIC_HASH
+            else:
+                value['profile']['Cargo.lock'] = PUBLIC_HASH
+            self.save_parent(fixture, value)
+            with self.reuse_environment(fixture), self.subTest(change=change):
+                self.expect(code, load.resolve_driver_freeze, fixture.reuse_path, fixture.args.driver_freeze_sha256)
+
+    def test_parent_source_paths_cannot_change_normalization_or_private_scope(self):
+        fixture = self.reuse_fixture()
+        for name in ['scripts//public.py', 'scripts/./public.py', '../public.py', '/public.py', '.local/private.py']:
+            value = copy.deepcopy(fixture.parent)
+            value['source_sha256'][name] = PUBLIC_HASH
+            self.save_parent(fixture, value)
+            with self.reuse_environment(fixture), self.subTest(name=name):
+                self.expect('SOURCE_MAP_PATH', load.resolve_driver_freeze, fixture.reuse_path, fixture.args.driver_freeze_sha256)
+
+    def test_operational_and_original_command_records_remain_bound(self):
+        fixture = self.reuse_fixture()
+        with self.reuse_environment(fixture):
+            self.save_descriptor(fixture, dict(fixture.descriptor, required_evidence_sha256={}))
+            self.expect('BUILD_EVIDENCE_REQUIRED', load.resolve_driver_freeze,
+                fixture.reuse_path, fixture.args.driver_freeze_sha256)
+            self.save_descriptor(fixture, dict(fixture.descriptor,
+                required_evidence_sha256={str(fixture.command): '0' * 64}))
+            self.expect('BUILD_EVIDENCE_CHANGED', load.resolve_driver_freeze,
+                fixture.reuse_path, fixture.args.driver_freeze_sha256)
+            original = load.read_json(fixture.command)
+            for change in [{'state': 'RUNNING'}, {'exit_code': 1}, {'exit_code': False}, {'timed_out': True}]:
+                self.put(fixture.command, {**original, **change})
+                self.save_descriptor(fixture, dict(fixture.descriptor,
+                    required_evidence_sha256={str(fixture.command): load.sha(fixture.command)}))
+                with self.subTest(change=change):
+                    self.expect('BUILD_COMMAND_NOT_PASS', load.resolve_driver_freeze,
+                        fixture.reuse_path, fixture.args.driver_freeze_sha256)
+            self.put(fixture.command, original)
+            self.save_descriptor(fixture, fixture.descriptor)
+            for path in [fixture.log, fixture.support / 'evidence/freeze/build-02.log']:
+                original_log = path.read_bytes()
+                path.write_bytes(original_log + b'PUBLIC_LOG_CHANGE')
+                with self.subTest(log=path.name):
+                    self.expect('BUILD_LOG_CHANGED', load.resolve_driver_freeze,
+                        fixture.reuse_path, fixture.args.driver_freeze_sha256)
+                path.write_bytes(original_log)
+
+    def test_exact_archive_byte_limits_and_overflow_use_small_real_files(self):
+        fixture = self.reuse_fixture()
+        sizes = [(fixture.archive / name).stat().st_size for name in fixture.parent['source_sha256']]
+        with self.reuse_environment(fixture), \
+             patch.object(load, 'REUSE_SOURCE_FILE_BYTES', max(sizes)), \
+             patch.object(load, 'REUSE_SOURCE_TOTAL_BYTES', sum(sizes)):
+            load.resolve_driver_freeze(fixture.reuse_path, fixture.args.driver_freeze_sha256)
+            with patch.object(load, 'REUSE_SOURCE_FILE_BYTES', max(sizes) - 1):
+                self.expect('REUSE_IMMUTABLE_FILE_REQUIRED', load.resolve_driver_freeze,
+                    fixture.reuse_path, fixture.args.driver_freeze_sha256)
+            with patch.object(load, 'REUSE_SOURCE_TOTAL_BYTES', sum(sizes) - 1):
+                self.expect('DRIVER_REUSE_ARCHIVE_BOUND', load.resolve_driver_freeze,
+                    fixture.reuse_path, fixture.args.driver_freeze_sha256)
+
+    def test_growth_between_archive_prestat_and_verified_read_cannot_exceed_total(self):
+        fixture = self.reuse_fixture()
+        name = max(fixture.parent['source_sha256'])  # JSON source maps are sorted.
+        path = fixture.archive / name
+        original = path.read_text()
+        expanded = original + 'PUBLIC_GROWTH'
+        # The claimed archived hash is deliberately that of the later content,
+        # so an old pre-stat charge alone would incorrectly accept this fixture.
+        future = self.put(fixture.root / '.local/public-expanded-source', expanded)
+        value = copy.deepcopy(fixture.parent)
+        value['source_sha256'][name] = load.sha(future)
+        self.save_parent(fixture, value)
+        total = sum((fixture.archive / item).stat().st_size for item in fixture.parent['source_sha256'])
+        immutable = load.immutable_build_file
+        grew = []
+        def replace_before_open(candidate, maximum, mode):
+            if candidate == path:
+                path.chmod(0o600)
+                path.write_text(expanded)
+                path.chmod(0o400)
+                grew.append(True)
+            return immutable(candidate, maximum, mode)
+        with self.reuse_environment(fixture), patch.object(load, 'REUSE_SOURCE_TOTAL_BYTES', total), \
+             patch.object(load, 'immutable_build_file', side_effect=replace_before_open):
+            self.expect('REUSE_IMMUTABLE_FILE_REQUIRED', load.resolve_driver_freeze,
+                fixture.reuse_path, fixture.args.driver_freeze_sha256)
+        self.assertEqual(grew, [True])
+
+    def test_every_network_replacement_is_required_and_must_match_current(self):
+        fixture = self.reuse_fixture()
+        with self.reuse_environment(fixture):
+            for name in sorted(self.OPERATIONAL):
+                for change, code in [('missing', 'DRIVER_REUSE_NETWORK_SOURCE_MISMATCH'),
+                                     ('changed', 'FROZEN_SOURCE_CHANGED')]:
+                    network = copy.deepcopy(fixture.network)
+                    if change == 'missing':
+                        del network['source_sha256'][name]
+                    else:
+                        network['source_sha256'][name] = '0' * 64
+                    self.save_network(fixture, network)
+                    with self.subTest(name=name, change=change):
+                        self.expect(code, load.load_freezes, fixture.args, fixture.run)
+
+
 class TraceAndCleanup(Fixtures):
     def trace(self, censored=False, bounded=None):
         count, spacing_ms, drain_seconds = (12, 5000, 120) if bounded is None else bounded

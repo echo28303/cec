@@ -5,6 +5,7 @@ read no real keys. The outer test command requires a verified RAM-only unit.
 The retained helper's actual-pattern reader is replaced only in this test file
 with declared public test bytes. Temporary files remain within ignored .local.
 """
+import contextlib
 import copy
 import importlib.util
 import json
@@ -732,6 +733,54 @@ class ConcurrentExport(unittest.TestCase):
                            ('resource_accounting_disposition', 'PRESERVED_UNAUGMENTED_AFTER_BOUND_FAILURE')]:
             changed = {**closeout, key: value}
             self.expect('STOPPED_CLOSEOUT_REQUIRED', X.stopped_context, supervisor, changed, manifest, HASH, HASH)
+
+    def test_cli_resolves_compiled_parent_before_projecting_reused_driver(self):
+        # The reuse descriptor has no top-level binaries. Exercise the real CLI
+        # up to its shared freeze validator, with no process or service access.
+        run, directory, supervisor, freezes, *_ = self.fixture(bounded=(3, 10, 5))
+        run.lock = lambda _: contextlib.nullcontext()
+        descriptor = self.put('driver-reuse.json', {'schema': 'cec-concurrent-driver-reuse-v1'})
+        network = self.put('network.json', {'schema': 'PUBLIC_NETWORK_FIXTURE'})
+        compiled_path = self.base / 'PUBLIC_COMPILED_DRIVER_NEVER_EXECUTED'
+        freezes.update(driver_freeze_sha256=X.S.sha(descriptor), network_freeze_sha256=X.S.sha(network))
+        supervisor.update(run_id=RUN_ID, manifest_sha256=HASH, mode='cec', freezes=freezes)
+        supervisor['resource_contract_before']['unit'] = 'cec-public-nonexistent.service'
+        self.put(directory / 'result.json', supervisor)
+        self.put(directory / 'closeout.json', {'schema': 'cec-concurrent-closeout-v1', 'status': 'PASS',
+            'supervisor_result_status': 'PASS', 'run_id': RUN_ID, 'cgroup_io_mode': 'required',
+            'lifecycle_accounting_complete': True, 'resource_accounting_disposition': 'MATCHING_LIFECYCLE_ACCOUNTING',
+            'result_sha256': X.S.sha(directory / 'result.json')})
+        args = SimpleNamespace(action='prepare', run_dir=run.path, driver_freeze=descriptor,
+            network_freeze=network, name='public', candidate_name='public', base_report=None)
+
+        def validated(received, same_run, schema):
+            self.assertIs(received, args)
+            self.assertIs(same_run, run)
+            self.assertEqual(schema, 'cec-concurrent-load-plan-v2')
+            self.assertEqual(received.driver, compiled_path)
+            for field in ('driver_sha256', 'driver_freeze_sha256', 'network_freeze_sha256'):
+                self.assertEqual(getattr(received, field), freezes[field])
+            raise X.Failure('PUBLIC_STOP_AFTER_SHARED_FREEZE_VALIDATION')
+
+        with patch.object(X.argparse.ArgumentParser, 'parse_args', return_value=args), \
+             patch.object(X.S, 'load_lifecycle', return_value=None), \
+             patch.object(X.S, 'load_reviewed_run', return_value=(None, run)), \
+             patch.object(X.S, 'systemd_properties', return_value={}), \
+             patch.object(X.S, 'stopped_unit'), \
+             patch.object(X.S, 'resolve_driver_freeze', return_value=(
+                 {'binaries': {'driver': {'path': str(compiled_path)}}}, {}, {})) as resolver, \
+             patch.object(X.S, 'load_freezes', side_effect=validated) as validator:
+            previous_umask = os.umask(0o077)
+            try:
+                self.expect('PUBLIC_STOP_AFTER_SHARED_FREEZE_VALIDATION', X.main)
+                resolver.assert_called_once_with(descriptor, freezes['driver_freeze_sha256'])
+                validator.assert_called_once()
+                resolver.reset_mock(); validator.reset_mock()
+                resolver.side_effect = X.S.Failure('DRIVER_REUSE_PARENT_CHANGED')
+                self.expect('DRIVER_REUSE_PARENT_CHANGED', X.main)
+                validator.assert_not_called()
+            finally:
+                os.umask(previous_umask)
 
     def test_resource_mode_and_sampled_process_io_keep_endpoint_scope(self):
         fixture = self.fixture()
