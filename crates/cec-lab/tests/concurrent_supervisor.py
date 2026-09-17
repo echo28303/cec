@@ -1,7 +1,9 @@
-"""Finite synthetic supervisor checks; no service, HTTP, proof or wallet runs.
+"""Finite supervisor checks; no service, HTTP, proof or wallet runs.
 
 All process/kernel/build data below is an explicit public fixture. These tests
-exercise the orchestration boundary, never native monetary correctness.
+exercise the orchestration boundary, never native monetary correctness. The
+LifecycleIO class additionally runs bounded disposable Python fsync/fork children
+on this CEC mount: <=8 MiB and <=30 seconds per case, no daemon or network.
 """
 import contextlib
 import copy
@@ -11,7 +13,11 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
+import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -28,7 +34,13 @@ ROLES = ['scheduler', 'issuer', 'history', 'recipient']
 def workload():
     return {'schema': 'cec-closed-loop-workload-v0', 'actions': [
         {'sample': 'warmup' if i == 0 else 'measured', 'sender': f'sender{i}',
-         'recipient': f'recipient{i}', 'amount': 40, 'depends_on': None} for i in range(13)]}
+        'recipient': f'recipient{i}', 'amount': 40, 'depends_on': None} for i in range(13)]}
+
+
+def empty_closeout_accounting():
+    # Explicit structural closeout fixture, never claimed as a measured run.
+    return {'schema': 'cec-lifecycle-task-io-v1', 'complete': False,
+            'direct_children': [], 'adopted_children': []}
 
 
 class Fixtures(unittest.TestCase):
@@ -311,6 +323,40 @@ class InputsAndResources(Fixtures):
             self.assertEqual(load.read_json(Path(action['request_file']), private=True)['address'], 'PUBLIC_SYNTHETIC_ADDRESS')
 
 
+class FinalAccountingPersistence(Fixtures):
+    def fixture(self):
+        directory = self.base / 'private-result'
+        original = {'schema': 'cec-concurrent-resource-observations-v3', 'process_observations': []}
+        path = self.put(directory / 'resources.json', original)
+        observed = {'schema': 'PUBLIC_STRUCTURAL_SIZE_FIXTURE', 'complete': True,
+                    'direct_children': [{'public_counter': 12345} for _ in range(4)]}
+        lab = SimpleNamespace(encoded=lambda value: (json.dumps(value, sort_keys=True) + '\n').encode(),
+            atomic_json=lambda path, value: self.put(path, value))
+        return directory, path, original, observed, lab
+
+    def test_augmented_resource_bound_keeps_original_bytes_and_records_failure(self):
+        directory, path, original, observed, lab = self.fixture()
+        before = path.read_bytes()
+        full = lab.encoded({**original, 'lifecycle_task_io': observed})
+        result = {'status': 'PASS'}
+        with patch.object(load, 'MAX_RESOURCE_JSON', len(full) - 1):
+            load.persist_final_accounting(lab, directory, result, observed)
+        self.assertEqual(result['status'], 'FAIL')
+        self.assertEqual(result['failure_code'], 'RESOURCE_SNAPSHOT_BOUND')
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(result['unaugmented_resource_sha256'], load.sha(path))
+        self.assertEqual(load.read_json(directory / 'result.json'), result)
+
+    def test_exact_augmented_bound_is_allowed_without_changing_counters(self):
+        directory, path, original, observed, lab = self.fixture()
+        full = lab.encoded({**original, 'lifecycle_task_io': observed})
+        result = {'status': 'PASS'}
+        with patch.object(load, 'MAX_RESOURCE_JSON', len(full)):
+            load.persist_final_accounting(lab, directory, result, observed)
+        self.assertEqual(result['status'], 'PASS')
+        self.assertEqual(path.read_bytes(), full)
+
+
 class BuildFreezes(Fixtures):
     def freezes(self):
         root, support = self.base / 'repo', self.base / 'support'
@@ -328,8 +374,8 @@ class BuildFreezes(Fixtures):
             self.put('repo/.local/run/profile/' + Path(name).name, value)
         driver = self.put('repo/.local/frozen/driver', 'PUBLIC_NONEXECUTABLE_DRIVER_FIXTURE', 0o700)
         binaries = {}
-        for name in ['node', 'wallet', 'generator', 'engine', 'helper']:
-            path = self.put('repo/.local/frozen/' + name, 'PUBLIC_NONEXECUTABLE_' + name, 0o700)
+        for name in ['node', 'wallet', 'generator', 'engine', 'helper', 'engine_guard', 'driver']:
+            path = self.put('repo/.local/frozen/lab-' + name, 'PUBLIC_LAB_SOURCE' if name == 'driver' else 'PUBLIC_NONEXECUTABLE_' + name, 0o700)
             binaries[name] = {'path': str(path), 'sha256': load.sha(path)}
             self.put('repo/.local/run/bin/' + name, path.read_text(), 0o700)
         self.put('repo/.local/run/bin/cec-lab-driver.py', 'PUBLIC_LAB_SOURCE')
@@ -341,21 +387,26 @@ class BuildFreezes(Fixtures):
             evidence[label] = {'sha256': load.sha(path)}
         keys = ['schema', 'recorded_utc', 'state', 'git_head', 'source_review_sha256', 'source_sha256', 'binaries',
             'profile', 'compiler', 'cargo', 'feature_scope', 'build_resources', 'runtime_resource_review', 'results',
-            'evidence', 'owned_processes', 'private_scratch_remaining', 'supersedes_for_native_use', 'fix_scope', 'original_source_copy_verified']
+            'evidence', 'owned_processes', 'private_scratch_remaining', 'supersedes_for_native_use', 'fix_scope', 'original_source_copy_verified',
+            'required_evidence_sha256']
         driver_value = dict.fromkeys(keys)
-        driver_value.update(schema='cec-concurrent-load-build-review-v1', state='COMPONENT_PASS_NATIVE_NOT_RUN',
+        driver_value.update(schema='cec-concurrent-load-build-review-v2', state='COMPONENT_PASS_NATIVE_NOT_RUN',
             source_sha256={name: value for name, value in sources.items() if '/examples/' in name},
             binaries={'driver': {'path': str(driver), 'sha256': load.sha(driver)}}, profile={**profile,
                 'Cargo.toml': sources['Cargo.toml'], 'crates/cec-wallet/Cargo.toml': sources['crates/cec-wallet/Cargo.toml']},
-            results={'pure_tests': {'passed': 24, 'failed': 0}, 'clippy': 'PASS', 'release_link': 'PASS'}, evidence=evidence)
-        network_value = {'schema': 'cec-concurrent-network-freeze-v1', 'state': 'REVIEWED_LOCAL_BUILD', 'binaries': binaries,
+            results={'pure_tests': {'passed': 24, 'failed': 0}, 'clippy': 'PASS', 'release_link': 'PASS'}, evidence=evidence,
+            required_evidence_sha256={str(support / 'evidence/freeze' / (label + '.json')): item['sha256']
+                for label, item in evidence.items()})
+        network_value = {'schema': 'cec-concurrent-network-freeze-v2', 'guard_candidate_sha256': load.GUARD_CANDIDATE_SHA,
+            'state': 'REVIEWED_LOCAL_BUILD', 'binaries': binaries,
             'profile': profile, 'source_sha256': sources, 'build_evidence_sha256': {
                 str(support / 'evidence/freeze/build-02.json'): evidence['build-02']['sha256']}}
         driver_path = self.put('support/evidence/freeze/driver.json', driver_value)
         network_path = self.put('support/evidence/freeze/network.json', network_value)
         args = SimpleNamespace(driver=driver, driver_sha256=load.sha(driver), driver_freeze=driver_path,
             driver_freeze_sha256=load.sha(driver_path), network_freeze=network_path, network_freeze_sha256=load.sha(network_path))
-        run = SimpleNamespace(path=root / '.local/run', manifest={'binaries': binaries}, binary=lambda name: str(root / '.local/run/bin' / name))
+        run = SimpleNamespace(path=root / '.local/run', manifest={'binaries': binaries,
+            'guarded_engine': {'candidate_lock_sha256': load.GUARD_CANDIDATE_SHA}}, binary=lambda name: str(root / '.local/run/bin' / name))
         return root, support, args, run, network_value
 
     @contextlib.contextmanager
@@ -363,6 +414,7 @@ class BuildFreezes(Fixtures):
         with patch.object(load, 'ROOT', root), patch.object(load, 'SUPPORT', support), \
              patch.object(load, '__file__', str(root / 'scripts/cec-bench-concurrent.py')), \
              patch.object(load, 'OWNERSHIP_SHA', load.sha(root / load.OWNERSHIP_SOURCE)), \
+             patch.object(load, 'GUARD_BINARY_SHA', load.sha(root / '.local/run/bin/engine_guard')), \
              patch.object(load, 'LAB_SHA', load.sha(root / '.local/run/bin/cec-lab-driver.py')):
             yield
 
@@ -404,6 +456,42 @@ class BuildFreezes(Fixtures):
             args.network_freeze_sha256 = load.sha(args.network_freeze)
             with self.environment(root, support), self.subTest(change=change):
                 self.expect(code, load.load_freezes, args, run)
+
+    def test_old_freezes_guard_identity_and_missing_current_evidence_refuse(self):
+        root, support, args, run, network = self.freezes()
+        driver = load.read_json(args.driver_freeze)
+        for target, mutate, code in [
+                ('driver', lambda value: value.update(schema='cec-concurrent-load-build-review-v1'), 'CORRECTED_DRIVER_BUILD_REQUIRED'),
+                ('driver', lambda value: value.pop('required_evidence_sha256'), 'CORRECTED_DRIVER_BUILD_REQUIRED'),
+                ('driver', lambda value: value.update(required_evidence_sha256={}), 'BUILD_EVIDENCE_REQUIRED'),
+                ('network', lambda value: value.update(schema='cec-concurrent-network-freeze-v1'), 'NETWORK_FREEZE_SCHEMA'),
+                ('network', lambda value: value.update(guard_candidate_sha256='0' * 64), 'NETWORK_FREEZE_SCHEMA'),
+                ('network', lambda value: value['binaries'].pop('engine_guard'), 'NETWORK_FREEZE_SCHEMA'),
+                ('network', lambda value: value['binaries'].pop('driver'), 'NETWORK_FREEZE_SCHEMA')]:
+            self.put(args.driver_freeze, driver); self.put(args.network_freeze, network)
+            value = copy.deepcopy(driver if target == 'driver' else network); mutate(value)
+            self.put(getattr(args, target + '_freeze'), value)
+            args.driver_freeze_sha256, args.network_freeze_sha256 = load.sha(args.driver_freeze), load.sha(args.network_freeze)
+            with self.environment(root, support), self.subTest(target=target, code=code):
+                self.expect(code, load.load_freezes, args, run)
+        self.put(args.driver_freeze, driver); self.put(args.network_freeze, network)
+        args.driver_freeze_sha256, args.network_freeze_sha256 = load.sha(args.driver_freeze), load.sha(args.network_freeze)
+        run.manifest['guarded_engine']['candidate_lock_sha256'] = '0' * 64
+        with self.environment(root, support):
+            self.expect('NETWORK_SYNC_GUARD_CONTEXT', load.load_freezes, args, run)
+
+    def test_current_driver_evidence_must_be_terminal_success_with_matching_log(self):
+        root, support, args, run, _ = self.freezes()
+        driver = load.read_json(args.driver_freeze)
+        path = support / 'evidence/freeze/current-public-command.json'
+        log = self.put(path.with_suffix('.log'), 'PUBLIC_RESULT')
+        for changes in [{'state': 'RUNNING'}, {'exit_code': 1}, {'timed_out': True}, {'exit_code': False}]:
+            value = {'state': 'TERMINAL', 'exit_code': 0, 'timed_out': False, 'log_sha256': load.sha(log), **changes}
+            self.put(path, value)
+            driver['required_evidence_sha256'] = {str(path): load.sha(path)}
+            self.put(args.driver_freeze, driver); args.driver_freeze_sha256 = load.sha(args.driver_freeze)
+            with self.environment(root, support), self.subTest(changes=changes):
+                self.expect('BUILD_COMMAND_NOT_PASS', load.load_freezes, args, run)
 
 
 class TraceAndCleanup(Fixtures):
@@ -664,12 +752,14 @@ class TraceAndCleanup(Fixtures):
             network_freeze=network_freeze, network_freeze_sha256=load.sha(network_freeze))
         result = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'FAIL', 'run_id': 'public-run',
             'manifest_sha256': PUBLIC_HASH, 'cgroup_io_mode': 'required', 'failure_code': 'PUBLIC_PRESERVED_FAILURE',
+            'lifecycle_task_io': empty_closeout_accounting(),
             'freezes': {key: getattr(args, key) for key in ['driver_sha256', 'driver_freeze_sha256', 'network_freeze_sha256']},
             'resource_contract_before': {'unit': 'cec-bench-concurrent-public.service'}}
         self.put('run/evidence/concurrent-public/result.json', result)
         self.put('run/evidence/concurrent-public/process.json', {'state': 'TERMINAL', 'pid': 321, 'start_ticks': 10,
             'exit_code': 1, 'cleanup': {'live_members_after': [], 'errors': []}})
-        self.put('run/evidence/concurrent-public/resources.json', {'schema': 'cec-concurrent-resource-observations-v2', 'cgroup_io_mode': 'required',
+        self.put('run/evidence/concurrent-public/resources.json', {'schema': 'cec-concurrent-resource-observations-v3', 'cgroup_io_mode': 'required',
+            'lifecycle_task_io': empty_closeout_accounting(),
             'run_id': 'public-run', 'process_observations': [{'nodes': [{'pid': 123, 'start_ticks': 9}],
                 'driver_processes': [{'pid': 322, 'start_ticks': 11}]}]})
         run = SimpleNamespace(path=run_path, manifest_hash=PUBLIC_HASH, manifest={'run_id': 'public-run'},
@@ -692,6 +782,37 @@ class TraceAndCleanup(Fixtures):
             with patch.object(load, 'same_identity_alive', return_value=True):
                 self.expect('OWNED_PROCESS_REMAINS', load.verify_stopped, None, args)
 
+    def test_overflow_preserved_resource_has_failed_only_digest_bound_closeout(self):
+        run_path = self.base / 'overflow-run'
+        directory = run_path / 'evidence/concurrent-public'
+        driver = self.put('support/evidence/overflow-driver.json', {})
+        network = self.put('support/evidence/overflow-network.json', {})
+        args = SimpleNamespace(run_dir=run_path, name='public', cgroup_io_mode='required', driver_sha256=PUBLIC_HASH,
+            driver_freeze=driver, driver_freeze_sha256=load.sha(driver),
+            network_freeze=network, network_freeze_sha256=load.sha(network))
+        resource_path = self.put(directory / 'resources.json', {'schema': 'cec-concurrent-resource-observations-v3',
+            'cgroup_io_mode': 'required', 'run_id': 'public-run', 'process_observations': []})
+        result = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'FAIL', 'run_id': 'public-run',
+            'manifest_sha256': PUBLIC_HASH, 'cgroup_io_mode': 'required', 'failure_code': 'RESOURCE_SNAPSHOT_BOUND',
+            'resource_accounting_failure_code': 'RESOURCE_SNAPSHOT_BOUND',
+            'unaugmented_resource_sha256': load.sha(resource_path), 'lifecycle_task_io': empty_closeout_accounting(),
+            'freezes': {key: getattr(args, key) for key in ['driver_sha256', 'driver_freeze_sha256', 'network_freeze_sha256']},
+            'resource_contract_before': {'unit': 'cec-bench-concurrent-public.service'}}
+        self.put(directory / 'result.json', result)
+        run = SimpleNamespace(path=run_path, manifest_hash=PUBLIC_HASH, manifest={'run_id': 'public-run'}, processes=lambda: [])
+        saved = {}
+        lab = SimpleNamespace(encoded=lambda value: json.dumps(value).encode(), write_new=lambda _, raw: saved.update(json.loads(raw)))
+        with patch.object(load, 'SUPPORT', self.base / 'support'), patch.object(load, 'load_reviewed_run', return_value=(lab, run)), \
+             patch.object(load, 'systemd_properties', return_value={}), patch.object(load, 'stopped_unit', return_value={'populated': False}), \
+             patch.object(load, 'same_identity_alive', return_value=False), patch('sys.stdout', new_callable=io.StringIO):
+            self.assertEqual(load.verify_stopped(None, args), 0)
+            self.assertEqual(saved['supervisor_result_status'], 'FAIL')
+            self.assertEqual(saved['resource_accounting_disposition'], 'PRESERVED_UNAUGMENTED_AFTER_BOUND_FAILURE')
+            self.assertEqual(load.sha(resource_path), result['unaugmented_resource_sha256'])
+            self.assertEqual(load.read_json(directory / 'result.json')['failure_code'], 'RESOURCE_SNAPSHOT_BOUND')
+            resource_path.write_bytes(resource_path.read_bytes() + b' ')
+            self.expect('RESOURCE_ACCOUNTING_CLOSEOUT_MISMATCH', load.verify_stopped, None, args)
+
     def test_reaped_missing_start_identity_has_explicit_failed_run_closeout(self):
         run_path = self.base / 'run'
         directory = run_path / 'evidence/concurrent-public'
@@ -704,6 +825,7 @@ class TraceAndCleanup(Fixtures):
             'terminal': 'OWNED_CHILD_REAPED', 'exit_code': -9}
         result = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'FAIL', 'run_id': 'public-run',
             'manifest_sha256': PUBLIC_HASH, 'cgroup_io_mode': 'required', 'failure_code': 'PUBLIC_FIRST_IDENTITY_FAILURE',
+            'lifecycle_task_io': empty_closeout_accounting(),
             'freezes': {key: getattr(args, key) for key in ['driver_sha256', 'driver_freeze_sha256', 'network_freeze_sha256']},
             'resource_contract_before': {'unit': 'cec-bench-concurrent-public.service'}, 'owned_network_children': [row]}
         path = self.put('run/evidence/concurrent-public/result.json', result)
@@ -753,6 +875,234 @@ class TraceAndCleanup(Fixtures):
                 known.assert_called_once_with(123, 456)
                 known.return_value = True
                 self.expect('OWNED_PROCESS_REMAINS', load.verify_stopped, None, args)
+
+
+class LifecycleIO(Fixtures):
+    WRITER = """import os, signal, sys
+signal.alarm(8)
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+try:
+    for _ in range(16):
+        assert os.write(fd, b'P' * 65536) == 65536
+    os.fsync(fd)
+finally:
+    os.close(fd)
+"""
+
+    @contextlib.contextmanager
+    def accounting(self):
+        original = subprocess.Popen
+        with load.LifecycleAccounting() as collector:
+            try:
+                yield collector
+            finally:
+                for row in collector.rows:
+                    child = collector.handles[row['index']]
+                    if row['terminal'] == 'LIVE' and child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=10)
+                deadline = time.monotonic() + 10
+                while load.direct_children() and time.monotonic() < deadline:
+                    collector.inspect_adopted()
+                    time.sleep(.01)
+        self.assertIs(subprocess.Popen, original)
+        self.assertEqual(load.subreaper(), 0)
+        self.assertEqual(load.direct_children(), set())
+
+    def child(self, program, *args):
+        return subprocess.Popen([sys.executable, '-B', '-c', program, *map(str, args)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def test_real_fsynced_writer_terminal_poll_and_wait_are_counted_once(self):
+        with self.accounting() as collector:
+            child = self.child(self.WRITER, self.base / 'writer')
+            collector.tag(child, 'node', 0)
+            self.assertEqual(child.wait(timeout=10), 0)
+            self.assertEqual(child.poll(), 0)
+            self.assertEqual(child.wait(timeout=1), 0)
+            result = collector.finish()
+        self.assertTrue(result['complete'], result['reason_codes'])
+        self.assertEqual(len(result['direct_children']), 1)
+        row = result['direct_children'][0]
+        self.assertEqual(row['terminal'], 'WAIT4_REAPED')
+        if row['io_at_exit'] is None:
+            self.assertEqual(row['io_at_exit_unavailable_reason'], 'TERMINAL_PROC_IO_PERMISSION_DENIED')
+        else:
+            self.assertGreaterEqual(row['io_at_exit']['write_bytes'], 16 * 65536)
+        self.assertGreaterEqual(row['rusage']['output_512b_units'] * 512, 16 * 65536)
+        for key in load.USAGE_NAMES:
+            delta = result['accounted_deltas']['children'][key] - result['wait4_sum'][key]
+            self.assertIn(delta, [0, 1] if key.endswith('cpu_usec') else [0])
+        self.assertGreaterEqual(result['whole_execution_io']['write_bytes'], 16 * 65536)
+        self.project_actual(result)
+
+    def project_actual(self, value):
+        spec = importlib.util.spec_from_file_location('cec_actual_wait4_projection', ROOT / 'scripts/cec-concurrent-export.py')
+        exporter = importlib.util.module_from_spec(spec); spec.loader.exec_module(exporter)
+        projected = exporter.lifecycle_projection(value)
+        self.assertEqual(projected, value)
+
+    def test_real_pinned_time_wrapper_preserves_waited_writer_branch(self):
+        with self.accounting() as collector:
+            child = subprocess.Popen(['/usr/bin/time', '-v', '-o', str(self.base / 'time.txt'),
+                sys.executable, '-B', '-c', self.WRITER, str(self.base / 'wrapped-writer')],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            collector.tag(child, 'driver')
+            self.assertEqual(child.wait(timeout=12), 0)
+            result = collector.finish()
+        self.assertTrue(result['complete'], result['reason_codes'])
+        self.assertEqual(len(result['direct_children']), 1)
+        self.assertGreaterEqual(result['direct_children'][0]['rusage']['output_512b_units'] * 512, 16 * 65536)
+        self.project_actual(result)
+
+    def test_waited_grandchild_and_two_branches_do_not_double_count(self):
+        program = "import signal, subprocess, sys; signal.alarm(12); subprocess.run([sys.executable, '-B', '-c', sys.argv[1], sys.argv[2]], check=True, timeout=9)"
+        with self.accounting() as collector:
+            first = self.child(program, self.WRITER, self.base / 'grandchild')
+            second = self.child(self.WRITER, self.base / 'direct')
+            collector.tag(first, 'driver')
+            self.assertEqual(first.wait(timeout=15), 0)
+            self.assertEqual(second.wait(timeout=10), 0)
+            result = collector.finish()
+        self.assertTrue(result['complete'], result['reason_codes'])
+        self.assertEqual(len(result['direct_children']), 2)
+        self.assertEqual(result['adopted_children'], [])
+        for field in ('input_512b_units', 'output_512b_units'):
+            expected = sum(row['rusage'][field] for row in result['direct_children'])
+            self.assertEqual(result['accounted_deltas']['children'][field], expected)
+            self.assertEqual(result['whole_execution_rusage'][field], result['accounted_deltas']['self'][field] + expected)
+        # The parent already includes the waited grandchild; there is no third
+        # row to add to either whole-execution total.
+        self.assertGreaterEqual(result['direct_children'][0]['rusage']['output_512b_units'] * 512, 16 * 65536)
+        self.assertGreaterEqual(result['whole_execution_io']['write_bytes'], 2 * 16 * 65536)
+
+    def test_nonzero_and_signaled_owned_exits_preserve_status_and_usage(self):
+        with self.accounting() as collector:
+            failed = self.child('raise SystemExit(7)')
+            self.assertEqual(failed.wait(timeout=10), 7)
+            signaled = self.child('import os, signal; os.kill(os.getpid(), signal.SIGTERM)')
+            self.assertEqual(signaled.wait(timeout=10), -signal.SIGTERM)
+            result = collector.finish()
+        self.assertTrue(result['complete'], result['reason_codes'])
+        self.assertEqual([row['exit_code'] for row in result['direct_children']], [7, -signal.SIGTERM])
+        self.assertTrue(all(row['rusage'] is not None for row in result['direct_children']))
+
+    def test_unwaited_orphan_is_reaped_but_never_complete_or_zero(self):
+        program = """import os, signal, sys, time
+signal.alarm(8)
+if os.fork():
+    os._exit(0)
+time.sleep(.1)
+program, sys.argv = sys.argv[1], ['writer', sys.argv[2]]
+exec(program)
+"""
+        with self.accounting() as collector:
+            parent = self.child(program, self.WRITER, self.base / 'orphan')
+            self.assertEqual(parent.wait(timeout=10), 0)
+            deadline = time.monotonic() + 10
+            while load.direct_children() and time.monotonic() < deadline:
+                collector.inspect_adopted(); time.sleep(.01)
+            result = collector.finish()
+        self.assertFalse(result['complete'])
+        self.assertIn('ACCOUNTING_UNKNOWN_ADOPTED_CHILD', result['reason_codes'])
+        self.assertEqual(len(result['adopted_children']), 1)
+        self.assertEqual(result['adopted_children'][0]['terminal'], 'WAIT4_REAPED')
+        self.assertGreater(result['adopted_children'][0]['rusage']['output_512b_units'], 0)
+        self.assertEqual(result['remaining_direct_children'], [])
+        self.assertIsNone(result['whole_execution_io'])
+        self.assertIsNone(result['whole_execution_rusage'])
+        self.project_actual(result)
+
+    def test_first_identity_failure_keeps_owned_handle_and_terminal_usage(self):
+        with self.accounting() as collector:
+            with patch.object(load, 'child_identity', side_effect=OSError('PUBLIC_FIRST_IDENTITY_READ')):
+                child = self.child('pass')
+            self.assertEqual(child.wait(timeout=10), 0)
+            result = collector.finish()
+        self.assertFalse(result['complete'])
+        self.assertEqual(result['direct_children'][0]['terminal'], 'WAIT4_REAPED')
+        self.assertIsNotNone(result['direct_children'][0]['rusage'])
+        self.assertIsNone(result['direct_children'][0]['start_ticks'])
+        self.assertIsNone(result['whole_execution_io'])
+
+    def test_external_reap_never_becomes_fabricated_popen_success(self):
+        with self.accounting() as collector:
+            child = self.child('raise SystemExit(7)')
+            # Deliberate competing reaper, confined to this exact test child.
+            pid, _ = os.waitpid(child.pid, 0)
+            self.assertEqual(pid, child.pid)
+            self.expect('ACCOUNTING_CHILD_REAP_MISSING', child.poll)
+            self.assertIsNone(child.returncode)
+            result = collector.finish()
+        self.assertFalse(result['complete'])
+        self.assertEqual(result['direct_children'][0]['terminal'], 'MISSING_WAIT')
+        self.assertIsNone(result['direct_children'][0]['rusage'])
+        self.assertIsNone(result['whole_execution_rusage'])
+
+    def test_missing_final_snapshot_retains_rows_and_null_interval(self):
+        with self.accounting() as collector:
+            child = self.child('pass'); self.assertEqual(child.wait(timeout=10), 0)
+            with patch.object(load, 'accounting_snapshot', side_effect=OSError('PUBLIC_FINAL_COUNTER_FAILURE')):
+                result = collector.finish()
+        self.assertFalse(result['complete'])
+        self.assertIsNone(result['after'])
+        self.assertTrue(all(value is None for value in result['accounted_deltas'].values()))
+        self.assertEqual(result['direct_children'][0]['terminal'], 'WAIT4_REAPED')
+        self.assertIsNone(result['whole_execution_io'])
+
+    def test_exec_failure_and_unobserved_counter_change_fail_coverage(self):
+        with self.accounting() as collector:
+            with self.assertRaises(FileNotFoundError):
+                subprocess.Popen([str(self.base / 'does-not-exist')])
+            result = collector.finish()
+        self.assertFalse(result['complete'])
+        self.assertIn('ACCOUNTING_SPAWN_FAILURE_UNOBSERVED', result['reason_codes'])
+        with self.accounting() as collector:
+            after = load.accounting_snapshot()
+            after['children']['output_512b_units'] += 1
+            with patch.object(load, 'accounting_snapshot', return_value=after):
+                result = collector.finish()
+        self.assertFalse(result['complete'])
+        self.assertIn('ACCOUNTING_WAIT_TOTAL_MISMATCH', result['reason_codes'])
+
+    def test_existing_children_subreaper_or_changed_reaper_version_refuse(self):
+        child = self.child('import signal, time; signal.alarm(8); time.sleep(7)')
+        try:
+            self.expect('ACCOUNTING_FRESH_WAIT_CONTEXT', load.LifecycleAccounting().__enter__)
+            self.assertEqual(load.subreaper(), 0)
+        finally:
+            child.kill(); child.wait(timeout=10)
+        with self.accounting():
+            self.expect('ACCOUNTING_PREEXISTING_SUBREAPER', load.LifecycleAccounting().__enter__)
+        with patch.object(load, 'SUBPROCESS_SHA', '0' * 64):
+            self.expect('ACCOUNTING_PYTHON_REAPER_VERSION', load.LifecycleAccounting().__enter__)
+        with patch.object(load.signal, 'getsignal', return_value=signal.SIG_IGN):
+            self.expect('ACCOUNTING_FRESH_WAIT_CONTEXT', load.LifecycleAccounting().__enter__)
+        self.assertEqual(load.subreaper(), 0)
+
+    def test_empty_or_missing_primary_scope_never_claims_benchmark_coverage(self):
+        with self.accounting() as collector:
+            collector.require_primary_roles()
+            result = collector.finish()
+        self.assertFalse(result['complete'])
+        self.assertIn('ACCOUNTING_PRIMARY_ROLE_CENSUS_INCOMPLETE', result['reason_codes'])
+        self.assertIsNone(result['whole_execution_io'])
+
+    def test_readonly_closeout_checks_accounted_helpers_and_refuses_false_complete(self):
+        value = {'schema': 'cec-lifecycle-task-io-v1', 'complete': True,
+            'direct_children': [{'pid': 800, 'start_ticks': 1000}], 'adopted_children': []}
+        identities, unknown = load.accounting_closeout_identities(value, 'PASS')
+        self.assertEqual(identities, {(800, 1000)})
+        self.assertEqual(unknown, [])
+        value['complete'] = False
+        self.expect('CLOSEOUT_LIFECYCLE_ACCOUNTING_REQUIRED', load.accounting_closeout_identities, value, 'PASS')
+        row = {'pid': 801, 'start_ticks': None, 'terminal': 'WAIT4_REAPED', 'exit_code': 7}
+        value['direct_children'].append(row)
+        identities, unknown = load.accounting_closeout_identities(value, 'FAIL')
+        self.assertEqual(identities, {(800, 1000)})
+        self.assertEqual(unknown[0]['pid'], 801)
+        row['terminal'] = 'LIVE'
+        self.expect('CLOSEOUT_ACCOUNTING_IDENTITY_UNCONFIRMED', load.accounting_closeout_identities, value, 'FAIL')
 
 
 class OwnershipLease(Fixtures):
@@ -892,15 +1242,16 @@ class OwnershipLease(Fixtures):
                  patch.object(load.signal, 'signal'), patch.object(load.os, 'umask'), \
                  patch.object(load.os, 'sched_setaffinity', side_effect=lambda _, mask: affinity.__setitem__(0, mask)), \
                  patch.object(load.os, 'sched_getaffinity', side_effect=lambda _: affinity[0]), \
-                 patch.object(load, 'topology', return_value={}), \
-                 patch.object(load, 'resource_contract', return_value={'relative_path': '/public.service'}), \
-                 patch.object(load, 'canonical', side_effect=lambda path, *_: path), \
+                 patch.multiple(load, topology=Mock(return_value={}),
+                     resource_contract=Mock(return_value={'relative_path': '/public.service'}),
+                     canonical=Mock(side_effect=lambda path, *_: path)), \
                  patch.object(load, 'load_reviewed_run', return_value=(lab, run)), \
                  patch.object(load, 'load_ownership', return_value=owner), patch.object(load, 'owned_run', return_value=run), \
                  patch.object(load, 'load_freezes', return_value=(self.base / 'driver', {'expected_trace_provenance': {}})), \
                  patch.object(load.os, 'statvfs', return_value=SimpleNamespace(f_bavail=load.MIN_FREE, f_frsize=1)), \
                  patch.object(load, 'prepare', side_effect=prepare), \
                  patch.object(load, 'supervise', side_effect=lambda *_: stage('supervise') or 0), \
+                 patch.object(load.LifecycleAccounting, 'require_primary_roles'), \
                  patch.object(load, 'validate_trace', return_value={'all_measured_complete': True}), self.subTest(fail_prepare=fail_prepare):
                 self.assertEqual(load.main(), int(fail_prepare))
             self.assertEqual(stages, ['prepare', 'cleanup'] if fail_prepare else ['prepare', 'start', 'supervise', 'verify', 'cleanup'])

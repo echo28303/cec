@@ -23,7 +23,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT.parent / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', '621db31c9eac5e7e553eb2e189066dd114a923b079d7d3e8c19d85ed5c7334e9'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', 'd415dafcebc3cd1ac282b7ec26e03a771870c143853dff1cbd642b1a45a0b1a4'),
     'summary': ('scripts/cec-benchmark-summary.py', '25b4881d39f14103999d31c638b686c659a634e5772a0b157c7955d2c719b721'),
     'load_summary': ('scripts/cec-load-summary.py', 'd7c01d802162b91bd981f0c9cfefe46346c5a5a06dd07efb0a7b512784269f4c'),
     'load_export': ('scripts/cec-load-export.py', 'cfb7cf9b66ff0b223fb31dad055954f9af6a839eb067d6ea7fccc89933542c36'),
@@ -69,7 +69,7 @@ LIMITATIONS = [
     'Recipient primitive is unavailable as a matched per-payment native-verification interval; shared-history and explicit per-target phase durations remain separate raw observations.',
     'One Rust monotonic origin covers command, role and delivery clocks. Supervisor resource clocks have another origin and are never subtracted from Rust clocks.',
     'CPU is whole dedicated service before preparation through after replay/teardown, including setup/warmup. Sampled RSS is not an exact simultaneous peak.',
-    'Logical frame attempt counters, device-layer cgroup IO, and retained file sizes are distinct. Physical network bytes, per-note physical writes and compaction remain unmeasured.',
+    'Lifecycle task I/O has its own wait census and interval. Per-node/network 512-byte rusage units, final parent task byte counters, device-layer cgroup IO and retained file sizes are distinct. Physical network bytes, SSD writes, per-note physical writes and compaction remain unmeasured.',
     'The JSON tool binds existing native verification and full signed replay; it does not execute a verifier. Failed/incomplete collections unsupported by this first projector are refused and retained privately.',
     'Candidate preparation performs no secret scan. Combined export scans node/native/transport/metrics/wrapping patterns only; both disjoint13-wallet actual-derived scans remain mandatory and separate.',
 ]
@@ -327,11 +327,205 @@ def service_sample(value, nullable=False, io_unavailable=False):
     return result
 
 
+ACCOUNTING_REASONS = {
+    'ACCOUNTING_START_IDENTITY_INCOMPLETE', 'ACCOUNTING_EXIT_OBSERVATION_INCOMPLETE',
+    'ACCOUNTING_CHILD_REAP_MISSING', 'ACCOUNTING_UNKNOWN_ADOPTED_CHILD',
+    'ACCOUNTING_ORPHAN_IDENTITY_INCOMPLETE', 'ACCOUNTING_UNOBSERVED_PID_REUSE',
+    'ACCOUNTING_ORPHAN_EXIT_OBSERVATION_INCOMPLETE', 'ACCOUNTING_ORPHAN_REAP_INCOMPLETE',
+    'ACCOUNTING_SPAWN_FAILURE_UNOBSERVED', 'ACCOUNTING_OWNED_CHILD_STILL_LIVE',
+    'ACCOUNTING_FINAL_CENSUS_UNAVAILABLE', 'ACCOUNTING_CHILD_CENSUS_INCOMPLETE',
+    'ACCOUNTING_FINAL_COUNTERS_UNAVAILABLE', 'ACCOUNTING_COUNTER_REGRESSION',
+    'ACCOUNTING_WAIT_TOTAL_MISMATCH', 'ACCOUNTING_TERMINAL_CENSUS_INCOMPLETE',
+    'ACCOUNTING_PRIMARY_ROLE_CENSUS_INCOMPLETE',
+}
+
+
+def lifecycle_projection(value):
+    """Recompute the wait census and deltas; never sum proc parent + children."""
+    keys(value, ('schema', 'complete', 'reason_codes', 'clock', 'before', 'after', 'accounted_deltas',
+        'whole_execution_rusage', 'whole_execution_io', 'direct_children', 'adopted_children',
+        'remaining_direct_children', 'wait4_sum', 'subreaper_enabled', 'input_output_unit_bytes',
+        'capabilities', 'coverage', 'cpu_sum_rounding_allowance_usec', 'scope', 'semantics'))
+    require(value['schema'] == 'cec-lifecycle-task-io-v1'
+        and value['clock'] == 'supervisor-monotonic-nanoseconds'
+        and value['subreaper_enabled'] is True and type(value['input_output_unit_bytes']) is int
+        and value['input_output_unit_bytes'] == 512 and value['scope'] == S.LIFECYCLE_SCOPE
+        and value['semantics'] == S.LIFECYCLE_SEMANTICS, 'LIFECYCLE_ACCOUNTING_SCHEMA')
+    complete = boolean(value['complete'])
+    reasons = [label(item, ACCOUNTING_REASONS) for item in sequence(value['reason_codes'], len(ACCOUNTING_REASONS))]
+    require(reasons == sorted(set(reasons)) and complete == (not reasons), 'ACCOUNTING_COMPLETENESS_REASONS')
+    def counters(row, fields):
+        keys(row, fields)
+        return {name: integer(row[name]) for name in fields}
+    def snapshot(row):
+        keys(row, ('started_ns', 'finished_ns', 'self', 'children', 'self_and_waited_children_io'))
+        start, end = integer(row['started_ns']), integer(row['finished_ns'])
+        require(start <= end, 'ACCOUNTING_SNAPSHOT_CLOCK')
+        return {'started_ns': start, 'finished_ns': end, 'self': counters(row['self'], S.USAGE_NAMES),
+            'children': counters(row['children'], S.USAGE_NAMES),
+            'self_and_waited_children_io': counters(row['self_and_waited_children_io'], H.IO_NAMES)}
+    before = snapshot(value['before'])
+    after = None if value['after'] is None else snapshot(value['after'])
+    require(after is None or before['finished_ns'] <= after['started_ns'], 'ACCOUNTING_SNAPSHOT_ORDER')
+    expected_deltas = {}
+    for scope in ('self', 'children', 'self_and_waited_children_io'):
+        expected_deltas[scope] = None if after is None or any(after[scope][name] < before[scope][name] for name in before[scope]) else {
+            name: after[scope][name] - before[scope][name] for name in before[scope]}
+    keys(value['accounted_deltas'], expected_deltas)
+    deltas = {scope: None if row is None else counters(row, H.IO_NAMES if scope == 'self_and_waited_children_io' else S.USAGE_NAMES)
+              for scope, row in value['accounted_deltas'].items()}
+    require(deltas == expected_deltas, 'ACCOUNTING_DELTA_MISMATCH')
+    if after is None:
+        require('ACCOUNTING_FINAL_COUNTERS_UNAVAILABLE' in reasons, 'ACCOUNTING_FINAL_COUNTER_REASON')
+    elif any(row is None for row in deltas.values()):
+        require('ACCOUNTING_COUNTER_REGRESSION' in reasons, 'ACCOUNTING_COUNTER_REGRESSION_REASON')
+    rows, seen = {}, set()
+    for group, maximum in [('direct_children', S.MAX_ACCOUNTED_CHILDREN), ('adopted_children', S.TASKS)]:
+        rows[group] = []
+        for index, row in enumerate(sequence(value[group], maximum)):
+            fields = ('pid', 'start_ticks', 'terminal', 'exit_code', 'rusage', 'io_at_exit', 'io_at_exit_unavailable_reason',
+                      'terminal_observed_ns', 'wait_finished_ns')
+            keys(row, fields + (('index', 'role', 'validator_index', 'phase', 'launch_started_ns', 'launch_observed_ns')
+                                if group == 'direct_children' else ('first_observed_ns',)))
+            pid = integer(row['pid'], 2**31 - 1)
+            ticks = integer(row['start_ticks'], nullable=True)
+            require(pid > 0 and (pid, ticks) not in seen, 'ACCOUNTING_DUPLICATE_IDENTITY'); seen.add((pid, ticks))
+            projected = {'pid': pid, 'start_ticks': ticks, 'terminal': label(row['terminal'], {'LIVE', 'WAIT4_REAPED', 'MISSING_WAIT'}),
+                'exit_code': row['exit_code'], 'rusage': None if row['rusage'] is None else counters(row['rusage'], S.USAGE_NAMES),
+                'io_at_exit': None if row['io_at_exit'] is None else counters(row['io_at_exit'], H.IO_NAMES),
+                'io_at_exit_unavailable_reason': row['io_at_exit_unavailable_reason'],
+                'terminal_observed_ns': integer(row['terminal_observed_ns'], nullable=True),
+                'wait_finished_ns': integer(row['wait_finished_ns'], nullable=True)}
+            require((projected['io_at_exit'] is not None and projected['io_at_exit_unavailable_reason'] is None) or
+                (projected['io_at_exit'] is None and projected['io_at_exit_unavailable_reason'] in
+                    {'NOT_OBSERVED', 'TERMINAL_PROC_IO_PERMISSION_DENIED'}), 'ACCOUNTING_TERMINAL_IO_REASON')
+            if group == 'direct_children':
+                require(type(row['index']) is int and row['index'] == index, 'ACCOUNTING_ROW_ORDER')
+                role = label(row['role'], {'node', 'engine', 'driver', 'supervisor_child'})
+                validator = integer(row['validator_index'], 3, nullable=True)
+                require((role in {'node', 'engine'}) == (validator is not None), 'ACCOUNTING_ROLE_SCOPE')
+                start, observed = integer(row['launch_started_ns']), integer(row['launch_observed_ns'])
+                require(before['finished_ns'] <= start <= observed, 'ACCOUNTING_LAUNCH_CLOCK')
+                projected.update(index=index, role=role, validator_index=validator,
+                    phase=label(row['phase'], {'preflight', 'prepare', 'startup', 'driver', 'replay', 'teardown'}),
+                    launch_started_ns=start, launch_observed_ns=observed)
+            else:
+                observed = integer(row['first_observed_ns'])
+                require(before['finished_ns'] <= observed, 'ACCOUNTING_ADOPTION_CLOCK')
+                projected['first_observed_ns'] = observed
+            terminal, waited = projected['terminal_observed_ns'], projected['wait_finished_ns']
+            require(terminal is None or observed <= terminal, 'ACCOUNTING_TERMINAL_CLOCK')
+            if projected['terminal'] == 'WAIT4_REAPED':
+                require(terminal is not None and waited is not None and terminal <= waited
+                    and type(projected['exit_code']) is int and -128 <= projected['exit_code'] <= 255
+                    and projected['rusage'] is not None, 'ACCOUNTING_WAIT4_TERMINAL')
+            else:
+                require(waited is None and projected['exit_code'] is None and projected['rusage'] is None, 'ACCOUNTING_UNREAPED_VALUES')
+            require(after is None or max(item for item in (observed, terminal, waited) if item is not None) <= after['started_ns'],
+                    'ACCOUNTING_ROW_AFTER_FINAL_SNAPSHOT')
+            rows[group].append(projected)
+    direct, adopted = rows['direct_children'], rows['adopted_children']
+    remaining = None if value['remaining_direct_children'] is None else [integer(item, 2**31 - 1)
+        for item in sequence(value['remaining_direct_children'], S.TASKS)]
+    require(remaining is None or remaining == sorted(set(remaining)) and all(remaining), 'ACCOUNTING_REMAINING_CENSUS')
+    if remaining is None:
+        require('ACCOUNTING_FINAL_CENSUS_UNAVAILABLE' in reasons, 'ACCOUNTING_CENSUS_REASON')
+    if adopted:
+        require('ACCOUNTING_UNKNOWN_ADOPTED_CHILD' in reasons, 'ACCOUNTING_ORPHAN_REASON')
+    if remaining:
+        require('ACCOUNTING_CHILD_CENSUS_INCOMPLETE' in reasons, 'ACCOUNTING_LIVE_REASON')
+    waited_rows = [row for row in direct + adopted if row['rusage'] is not None]
+    summed = {name: sum(row['rusage'][name] for row in waited_rows) for name in S.USAGE_NAMES}
+    require(counters(value['wait4_sum'], S.USAGE_NAMES) == summed
+            and integer(value['cpu_sum_rounding_allowance_usec'], S.MAX_ACCOUNTED_CHILDREN + S.TASKS) == len(waited_rows),
+            'ACCOUNTING_WAIT4_SUM')
+    reconciles = deltas['children'] is not None and all(deltas['children'][key] == summed[key] for key in
+        ('input_512b_units', 'output_512b_units')) and all(0 <= deltas['children'][key] - summed[key] <= len(waited_rows)
+        for key in ('user_cpu_usec', 'system_cpu_usec'))
+    require(reconciles or 'ACCOUNTING_WAIT_TOTAL_MISMATCH' in reasons, 'ACCOUNTING_WAIT_TOTALS_UNRECONCILED')
+    coverage = {'known_child_wait4_census_complete': not adopted and remaining == [] and all(
+            row['terminal'] == 'WAIT4_REAPED' and row['start_ticks'] is not None and row['rusage'] is not None for row in direct)
+            and 'ACCOUNTING_SPAWN_FAILURE_UNOBSERVED' not in reasons,
+        'final_parent_counters_observed': after is not None,
+        'terminal_branch_proc_io_complete': all(row['io_at_exit'] is not None for row in direct + adopted)}
+    keys(value['coverage'], coverage)
+    require({key: boolean(item) for key, item in value['coverage'].items()} == coverage, 'ACCOUNTING_COVERAGE_MISMATCH')
+    whole_usage = None if value['whole_execution_rusage'] is None else counters(value['whole_execution_rusage'], S.USAGE_NAMES)
+    whole_io = None if value['whole_execution_io'] is None else counters(value['whole_execution_io'], H.IO_NAMES)
+    if complete:
+        require(reconciles and all(item is not None for item in deltas.values())
+            and coverage['known_child_wait4_census_complete'] and coverage['final_parent_counters_observed']
+            and all(row['io_at_exit_unavailable_reason'] != 'NOT_OBSERVED' for row in direct), 'ACCOUNTING_FALSE_COMPLETE')
+        require(whole_usage == {key: deltas['self'][key] + deltas['children'][key] for key in S.USAGE_NAMES}
+                and whole_io == deltas['self_and_waited_children_io'], 'ACCOUNTING_WHOLE_EXECUTION_TOTAL')
+    else:
+        require(whole_usage is None and whole_io is None, 'ACCOUNTING_INCOMPLETE_TOTAL_MUST_BE_NULL')
+    cap = value['capabilities']
+    keys(cap, ('kernel_release', 'kernel_config_sha256', 'task_io_header_sha256', 'python_subprocess_sha256',
+               'python_executable_sha256', 'gnu_time_sha256', 'task_io_accounting_enabled'))
+    require(type(cap['kernel_release']) is str and re.fullmatch('[0-9][A-Za-z0-9.+_-]{0,95}', cap['kernel_release'])
+            and cap['task_io_accounting_enabled'] is True, 'ACCOUNTING_KERNEL_CAPABILITY')
+    for name, wanted in [('task_io_header_sha256', S.TASK_IO_HEADER_SHA), ('python_subprocess_sha256', S.SUBPROCESS_SHA),
+                         ('python_executable_sha256', S.PYTHON_EXECUTABLE_SHA), ('gnu_time_sha256', S.GNU_TIME_SHA)]:
+        require(digest_value(cap[name]) == wanted, 'ACCOUNTING_CAPABILITY_PIN')
+    capabilities = {'kernel_release': cap['kernel_release'], 'task_io_accounting_enabled': True,
+        **{name: digest_value(cap[name]) for name in cap if name.endswith('_sha256')}}
+    return {'schema': 'cec-lifecycle-task-io-v1', 'complete': complete, 'reason_codes': reasons,
+        'clock': 'supervisor-monotonic-nanoseconds', 'before': before, 'after': after, 'accounted_deltas': deltas,
+        'whole_execution_rusage': whole_usage, 'whole_execution_io': whole_io, **rows,
+        'remaining_direct_children': remaining, 'wait4_sum': summed, 'subreaper_enabled': True,
+        'input_output_unit_bytes': 512, 'capabilities': capabilities, 'coverage': coverage,
+        'cpu_sum_rounding_allowance_usec': len(waited_rows), 'scope': S.LIFECYCLE_SCOPE, 'semantics': S.LIFECYCLE_SEMANTICS}
+
+
+def task_io_scopes(lifecycle, supervisor):
+    rows = lifecycle['direct_children']
+    primary = [(row['role'], row['validator_index']) for row in rows if row['role'] != 'supervisor_child']
+    expected = [(kind, index) for kind in ('node', 'engine') for index in range(4)] + [('driver', None)]
+    primary_complete = sorted(primary, key=str) == sorted(expected, key=str)
+    if supervisor['status'] == 'PASS':
+        require(primary_complete, 'ACCOUNTING_PRIMARY_BRANCH_CENSUS')
+        driver = next(row for row in rows if row['role'] == 'driver')
+        require(type(supervisor['driver_exit_code']) is int
+                and supervisor['driver_exit_code'] == driver['exit_code'] == 0, 'ACCOUNTING_DRIVER_EXIT_BINDING')
+        held = sequence(supervisor['owned_network_children'], 8)
+        network = [row for row in rows if row['role'] in {'node', 'engine'}]
+        def held_identity(row):
+            keys(row, ('pid', 'start_ticks', 'kind', 'terminal', 'exit_code'))
+            ticks = row['start_ticks']
+            if type(ticks) is str:
+                require(re.fullmatch('(0|[1-9][0-9]{0,19})', ticks), 'ACCOUNTING_HANDLE_START_ENCODING')
+                ticks = int(ticks)
+            require(type(row['exit_code']) is int and -128 <= row['exit_code'] <= 255
+                    and row['terminal'] in {'OWNED_CHILD_REAPED', 'OWNED_CHILD_REAPED_AFTER_FAILURE'},
+                    'ACCOUNTING_HANDLE_TERMINAL')
+            return integer(row['pid']), integer(ticks), row['exit_code'], label(row['kind'], {'node', 'engine'})
+        require(len(held) == 8 and sorted((row['pid'], row['start_ticks'], row['exit_code'], row['role']) for row in network)
+                == sorted(held_identity(row) for row in held),
+                'ACCOUNTING_PRIMARY_HANDLE_BINDING')
+    def total(selected):
+        return {name: sum(row['rusage'][name] for row in selected) for name in S.USAGE_NAMES}
+    usable = lifecycle['complete'] and primary_complete
+    return {'schema': 'cec-task-io-scope-totals-v1', 'complete': usable, 'input_output_unit_bytes': 512,
+        'whole_network_rusage': total([row for row in rows if row['role'] in {'node', 'engine'}]) if usable else None,
+        'driver_branch_rusage': total([row for row in rows if row['role'] == 'driver']) if usable else None,
+        'per_validator': [{'validator_index': index,
+            'node_rusage': total([row for row in rows if row['role'] == 'node' and row['validator_index'] == index]) if usable else None,
+            'engine_rusage': total([row for row in rows if row['role'] == 'engine' and row['validator_index'] == index]) if usable else None}
+            for index in range(4)],
+        'scope': 'Whole network is the eight disjoint node/engine lifetime branches, including waited helpers. Driver branch includes its time wrapper and waited observers. Whole execution additionally includes supervisor and setup/replay tools. These scopes overlap; never add network or driver subtotals to whole execution.',
+        'semantics': 'Raw rusage input/output units approximate 512 task-accounted bytes each. They are not physical device or SSD writes, and are not a measured-payment interval.'}
+
+
 def resource_projection(value, supervisor, manifest):
     keys(value, ('schema', 'run_id', 'scope', 'cgroup_io_mode', 'process_observations', 'node_metric_observations',
-                 'clock_ticks_per_second', 'storage_before', 'limitations'))
-    require(value['schema'] == 'cec-concurrent-resource-observations-v2' and value['run_id'] == manifest['run_id']
+                 'clock_ticks_per_second', 'storage_before', 'limitations', 'lifecycle_task_io'))
+    require(value['schema'] == 'cec-concurrent-resource-observations-v3' and value['run_id'] == manifest['run_id']
         and value['cgroup_io_mode'] == supervisor['cgroup_io_mode'], 'RESOURCE_CONTEXT')
+    lifecycle = lifecycle_projection(value['lifecycle_task_io'])
+    require(value['lifecycle_task_io'] == supervisor['lifecycle_task_io'], 'ACCOUNTING_RESULT_RESOURCE_MISMATCH')
+    require(supervisor['status'] != 'PASS' or lifecycle['complete'], 'SUCCESS_REQUIRES_COMPLETE_TASK_ACCOUNTING')
+    scopes = task_io_scopes(lifecycle, supervisor)
     io_mode = value['cgroup_io_mode']
     io_before = io_declaration(supervisor['resource_contract_before']['cgroup_io'], io_mode)
     members = [item['operator_id'] for item in manifest['validators']]
@@ -422,13 +616,15 @@ def resource_projection(value, supervisor, manifest):
                 require(all(row['io'][name] >= endpoint['last']['counters'][name] for name in H.IO_NAMES), 'PROCESS_IO_REGRESSION')
                 endpoint['last'] = observation; endpoint['sample_count'] += 1
                 endpoint['delta'] = {name: row['io'][name] - endpoint['first']['counters'][name] for name in H.IO_NAMES}
-    return {'schema': 'cec-concurrent-sanitized-resources-v2', 'clock_ticks_per_second': integer(value['clock_ticks_per_second'], 1000000),
+    return {'schema': 'cec-concurrent-sanitized-resources-v3', 'clock_ticks_per_second': integer(value['clock_ticks_per_second'], 1000000),
+        'lifecycle_task_io': lifecycle,
+        'task_io_scopes': scopes,
         'cgroup_io': io_before, 'process_io_endpoint_deltas': list(endpoints.values()),
         'process_io_scope': 'Per observed PID/start identity between actual sampled endpoint brackets only; one sample has null delta. Missing startup/exit intervals and unobserved short-lived children prevent complete device or whole-network write attribution. No sum is represented as total network writes.',
         'process_samples': samples, 'node_metric_samples': metrics, 'whole_service_before': before, 'whole_service_after': after,
         'whole_service_cpu_seconds_delta': cpu, 'storage_before': H.storage(value['storage_before'], members),
         'storage_after_stop': H.storage(supervisor.get('storage_after_stop'), members),
-        'scope': 'Separate supervisor origin; complete driver including setup/warmup. Whole-service counters also include startup/replay/teardown. File blocks and device IO are not per-note writes.',
+        'scope': 'Separate supervisor origin; complete driver including setup/warmup. Whole-service and lifecycle task counters also include startup/replay/teardown. Lifecycle excludes initialization and final telemetry/export writes. File blocks, kernel task writes and device IO are not per-note physical writes.',
         'exact_simultaneous_peak_rss_bytes': None, 'physical_wire_bytes': None, 'compaction_activity': None}
 
 
@@ -525,6 +721,7 @@ def report(result, companion):
         '## Question and hypothesis\n\nExcluded calibration of concurrent native observations during twelve finite five-second arrivals; no superiority or capacity target.\n\n'
         '## Execution\n\nOne warmup precedes the Rust arrival origin. Each action has its own120s deadline. Raw four-role events, command offsets, delivery waits, censoring and separate supervisor resource clocks are retained.\n\n'
         '## Outcomes\n\nOriginal-schema counters and quantiles are in benchmark-result.json; raw populations, denominator definitions, pending/drain counts and observer lag are in companion.json and trace.json. '
+        'resources.json records the complete exact-PID wait census, whole-execution kernel task I/O and disjoint node/engine branch rusage units. Unavailable zombie proc details are null with a fixed reason; these are not physical device writes. '
         'PASS does not imply every target completed. Twelve-sample p95/p99 are descriptive maxima.\n\n'
         '## Correctness and privacy checks\n\nThe frozen real driver performed monetary/certificate/target checks. Identity binds the exact successful four-node signed replay and stopped closeout. '
         'This projection performs no native verification. Private candidate: actual non-wallet and both13-wallet scans remain separate requirements.\n\n'
@@ -559,12 +756,20 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     resource_path = directory / 'resources.json'
     setup = setup_projection(S.read_json(setup_path, private=True), trace)
     resources = resource_projection(S.read_json(resource_path, S.MAX_RESOURCE_JSON, True), supervisor, run.manifest)
+    process_path = directory / 'process.json'
+    process = S.read_json(process_path, private=True)
+    driver = next(row for row in resources['lifecycle_task_io']['direct_children'] if row['role'] == 'driver')
+    require(process['state'] == 'TERMINAL' and type(process['exit_code']) is int
+            and process['exit_code'] == driver['exit_code'] == supervisor['driver_exit_code']
+            and integer(process['pid']) == driver['pid'] and integer(process['start_ticks']) == driver['start_ticks']
+            and process['cleanup']['live_members_after'] == [] and process['cleanup']['errors'] == [],
+            'ACCOUNTING_DRIVER_PROCESS_BINDING')
     result, companion = aggregate(safe_trace, setup, resources, run.manifest)
     H.validate_original(result)
     template = ROOT.parent / 'CEC-v0-Specification-Pack/templates/experiment-report.md'
     require(S.sha(template) == TEMPLATE_SHA, 'ORIGINAL_TEMPLATE_CHANGED')
     hashes.update(driver_trace=S.sha(trace_path), driver_summary=S.sha(directory / 'driver/summary.json'),
-                  setup_trace=S.sha(setup_path), resources=S.sha(resource_path))
+                  setup_trace=S.sha(setup_path), resources=S.sha(resource_path), driver_process=S.sha(process_path))
     bundle = {'benchmark-result.json': encode(result), 'companion.json': encode(companion), 'trace.json': encode(safe_trace),
         'setup.json': encode(setup), 'resources.json': encode(resources), 'experiment-report.md': report(result, companion)}
     for role in ROLES:
@@ -684,11 +889,14 @@ def stopped_context(supervisor, closeout, manifest, manifest_hash, result_hash):
     require(supervisor['schema'] == 'cec-concurrent-supervisor-v1' and supervisor['status'] == 'PASS'
         and type(supervisor['driver_exit_code']) is int and supervisor['driver_exit_code'] == 0
         and supervisor['run_id'] == manifest['run_id'] and supervisor['manifest_sha256'] == manifest_hash
-        and supervisor['mode'] == manifest['mode'] and supervisor['cgroup_io_mode'] in {'required', 'unavailable'},
+        and supervisor['mode'] == manifest['mode'] and supervisor['cgroup_io_mode'] in {'required', 'unavailable'}
+        and supervisor.get('lifecycle_task_io', {}).get('complete') is True,
         'COMPLETE_COLLECTION_REQUIRED')
     require(closeout['schema'] == 'cec-concurrent-closeout-v1' and closeout['status'] == 'PASS'
         and closeout['supervisor_result_status'] == 'PASS' and closeout['run_id'] == manifest['run_id']
         and closeout['cgroup_io_mode'] == supervisor['cgroup_io_mode']
+        and closeout.get('lifecycle_accounting_complete') is True
+        and closeout.get('resource_accounting_disposition') == 'MATCHING_LIFECYCLE_ACCOUNTING'
         and closeout['result_sha256'] == result_hash, 'STOPPED_CLOSEOUT_REQUIRED')
 
 

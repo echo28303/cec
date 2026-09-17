@@ -55,6 +55,36 @@ class ConcurrentExport(unittest.TestCase):
             'memory.events': 'low 0\nhigh 0\nmax 0\noom 0\noom_kill 0',
             'io.stat': '8:0 rbytes=8192 wbytes=4096 rios=2 wios=1 dbytes=0 dios=0'}
 
+    def accounting(self):
+        # Public structural counters. This is not a kernel or native run.
+        direct = []
+        for index, (role, validator) in enumerate([(role, i) for role in ['node', 'engine'] for i in range(4)] + [('driver', None)]):
+            direct.append({'index': index, 'pid': 700 + index, 'start_ticks': 100 + index,
+                'role': role, 'validator_index': validator, 'phase': 'driver' if role == 'driver' else 'startup',
+                'launch_started_ns': 200 + index * 10, 'launch_observed_ns': 201 + index * 10,
+                'terminal_observed_ns': 5000 + index * 10, 'wait_finished_ns': 5001 + index * 10,
+                'terminal': 'WAIT4_REAPED', 'exit_code': 0, 'io_at_exit': None,
+                'io_at_exit_unavailable_reason': 'TERMINAL_PROC_IO_PERMISSION_DENIED',
+                'rusage': {'user_cpu_usec': index + 1, 'system_cpu_usec': 1, 'input_512b_units': 0, 'output_512b_units': 8}})
+        summed = {key: sum(row['rusage'][key] for row in direct) for key in X.S.USAGE_NAMES}
+        own = {'user_cpu_usec': 10, 'system_cpu_usec': 20, 'input_512b_units': 0, 'output_512b_units': 4}
+        io = dict.fromkeys(X.H.IO_NAMES, 0); io.update(rchar=5000, wchar=2000, syscr=30, syscw=30, write_bytes=38912)
+        before = {'started_ns': 100, 'finished_ns': 110, 'self': dict.fromkeys(X.S.USAGE_NAMES, 0),
+            'children': dict.fromkeys(X.S.USAGE_NAMES, 0), 'self_and_waited_children_io': dict.fromkeys(X.H.IO_NAMES, 0)}
+        after = {'started_ns': 10000, 'finished_ns': 10010, 'self': dict(own), 'children': dict(summed), 'self_and_waited_children_io': dict(io)}
+        return {'schema': 'cec-lifecycle-task-io-v1', 'complete': True, 'reason_codes': [],
+            'clock': 'supervisor-monotonic-nanoseconds', 'before': before, 'after': after,
+            'accounted_deltas': {'self': dict(own), 'children': dict(summed), 'self_and_waited_children_io': dict(io)},
+            'whole_execution_rusage': {key: own[key] + summed[key] for key in X.S.USAGE_NAMES}, 'whole_execution_io': dict(io),
+            'direct_children': direct, 'adopted_children': [], 'remaining_direct_children': [], 'wait4_sum': dict(summed),
+            'subreaper_enabled': True, 'input_output_unit_bytes': 512, 'cpu_sum_rounding_allowance_usec': 9,
+            'capabilities': {'kernel_release': '7.0.0-31-generic', 'kernel_config_sha256': HASH,
+                'task_io_header_sha256': X.S.TASK_IO_HEADER_SHA, 'python_subprocess_sha256': X.S.SUBPROCESS_SHA,
+                'python_executable_sha256': X.S.PYTHON_EXECUTABLE_SHA, 'gnu_time_sha256': X.S.GNU_TIME_SHA,
+                'task_io_accounting_enabled': True}, 'coverage': {'known_child_wait4_census_complete': True,
+                'final_parent_counters_observed': True, 'terminal_branch_proc_io_complete': False},
+            'scope': X.S.LIFECYCLE_SCOPE, 'semantics': X.S.LIFECYCLE_SEMANTICS}
+
     def fixture(self, mode='cec', kind='real_wallet'):
         run_dir = self.base / ('run-' + mode + '-' + kind)
         directory = run_dir / 'evidence/concurrent-public'
@@ -174,14 +204,22 @@ class ConcurrentExport(unittest.TestCase):
         storage = [{'operator_id': member['operator_id'], 'role': role, 'files': 1, 'file_length_bytes': 100,
             'allocated_bytes': 4096, 'status': 'OBSERVED', 'scope': 'public synthetic fixture'}
             for member in manifest['validators'] for role in ['cec_database', 'native_database']]
-        resources = {'schema': 'cec-concurrent-resource-observations-v2', 'cgroup_io_mode': 'required', 'run_id': run.manifest['run_id'], 'scope': 'PUBLIC',
+        resources = {'schema': 'cec-concurrent-resource-observations-v3', 'cgroup_io_mode': 'required', 'run_id': run.manifest['run_id'], 'scope': 'PUBLIC',
+            'lifecycle_task_io': self.accounting(),
             'process_observations': [], 'node_metric_observations': [], 'clock_ticks_per_second': 100,
             'storage_before': storage, 'limitations': []}
         self.put(directory / 'resources.json', resources)
-        supervisor = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'PASS', 'kind': kind, 'cgroup_io_mode': 'required', 'plans': {'wrapper_sha256': HASH},
+        supervisor = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'PASS', 'driver_exit_code': 0,
+            'kind': kind, 'cgroup_io_mode': 'required', 'plans': {'wrapper_sha256': HASH},
+            'lifecycle_task_io': self.accounting(),
             'resource_contract_before': {'sample': self.sample(), 'cgroup_io': {'mode': 'required', 'status': 'OBSERVED',
                 'reason': None, 'parent_available': True, 'parent_enabled': True, 'io_stat_exists': True}}, 'dedicated_cgroup_after': self.sample(2000000),
             'storage_after_stop': storage, 'workload_sha256': HASH}
+        supervisor['owned_network_children'] = [{'pid': row['pid'], 'start_ticks': str(row['start_ticks']), 'kind': row['role'],
+            'terminal': 'OWNED_CHILD_REAPED', 'exit_code': row['exit_code']} for row in supervisor['lifecycle_task_io']['direct_children'][:8]]
+        driver_row = supervisor['lifecycle_task_io']['direct_children'][-1]
+        self.put(directory / 'process.json', {'state': 'TERMINAL', 'pid': driver_row['pid'], 'start_ticks': driver_row['start_ticks'],
+            'exit_code': 0, 'cleanup': {'live_members_after': [], 'errors': []}})
         supervisor['driver'] = X.S.validate_trace(directory, run.manifest['run_id'], HASH, mode, kind, HASH, provenance)
         self.put(directory / 'result.json', supervisor)
         freezes = {'expected_trace_provenance': provenance, 'driver_sha256': HASH, 'profile': {
@@ -284,6 +322,118 @@ class ConcurrentExport(unittest.TestCase):
         self.assertIsNone(value['whole_service_after']['device_io'])
         self.assertIsNone(value['exact_simultaneous_peak_rss_bytes'])
 
+    def test_lifecycle_parent_total_and_disjoint_branch_scopes_are_not_added_twice(self):
+        fixture = self.fixture()
+        value = X.resource_projection(fixture[6], fixture[2], fixture[0].manifest)
+        accounting = value['lifecycle_task_io']; scopes = value['task_io_scopes']
+        self.assertTrue(accounting['complete'])
+        self.assertFalse(accounting['coverage']['terminal_branch_proc_io_complete'])
+        self.assertEqual(accounting['whole_execution_io']['write_bytes'], 38912)
+        self.assertEqual(scopes['whole_network_rusage']['output_512b_units'], 64)
+        self.assertEqual(scopes['driver_branch_rusage']['output_512b_units'], 8)
+        self.assertEqual(sum(row['node_rusage']['output_512b_units'] + row['engine_rusage']['output_512b_units']
+            for row in scopes['per_validator']), 64)
+        self.assertEqual(accounting['whole_execution_rusage']['output_512b_units'], 76)
+        self.assertTrue(all(row['io_at_exit'] is None for row in accounting['direct_children']))
+
+    def test_lifecycle_unknown_private_members_and_codes_never_project(self):
+        for where in ['top', 'before', 'after', 'row', 'usage', 'capabilities', 'coverage', 'reason', 'scope']:
+            value = self.accounting()
+            if where in ['top', 'before', 'after', 'capabilities', 'coverage']:
+                target = value if where == 'top' else value[where]
+                target['private_canary'] = CANARY.decode()
+            elif where in ['row', 'usage']:
+                target = value['direct_children'][0]
+                (target if where == 'row' else target['rusage'])['private_canary'] = CANARY.decode()
+            elif where == 'reason':
+                value['reason_codes'].append(CANARY.decode())
+            else:
+                value['scope'] = CANARY.decode()
+            with self.subTest(where=where), self.assertRaises(X.Failure) as error:
+                X.lifecycle_projection(value)
+            self.assertNotIn(CANARY.decode(), str(error.exception))
+
+    def test_lifecycle_mutated_counters_units_terminals_and_double_counted_total_reject(self):
+        cases = [
+            (lambda value: value.update(input_output_unit_bytes=4096), 'LIFECYCLE_ACCOUNTING_SCHEMA'),
+            (lambda value: value['accounted_deltas']['children'].update(output_512b_units=73), 'ACCOUNTING_DELTA_MISMATCH'),
+            (lambda value: value['wait4_sum'].update(output_512b_units=73), 'ACCOUNTING_WAIT4_SUM'),
+            (lambda value: value['whole_execution_io'].update(write_bytes=77777), 'ACCOUNTING_WHOLE_EXECUTION_TOTAL'),
+            (lambda value: value['whole_execution_rusage'].update(output_512b_units=148), 'ACCOUNTING_WHOLE_EXECUTION_TOTAL'),
+            (lambda value: value['direct_children'][0].update(exit_code=None), 'ACCOUNTING_WAIT4_TERMINAL'),
+            (lambda value: value['direct_children'][0].update(terminal='LIVE'), 'ACCOUNTING_UNREAPED_VALUES'),
+            (lambda value: value['direct_children'][0].update(wait_finished_ns=99), 'ACCOUNTING_WAIT4_TERMINAL'),
+            (lambda value: value['coverage'].update(terminal_branch_proc_io_complete=True), 'ACCOUNTING_COVERAGE_MISMATCH'),
+            (lambda value: value['capabilities'].update(gnu_time_sha256='0' * 64), 'ACCOUNTING_CAPABILITY_PIN'),
+        ]
+        for mutate, error in cases:
+            value = copy.deepcopy(self.accounting()); mutate(value)
+            with self.subTest(error=error):
+                self.expect(error, X.lifecycle_projection, value)
+
+    def test_lifecycle_incomplete_orphan_final_snapshot_and_partial_intervals_remain_null(self):
+        value = self.accounting()
+        value['after'] = None
+        value['complete'] = False
+        value['reason_codes'] = ['ACCOUNTING_FINAL_COUNTERS_UNAVAILABLE', 'ACCOUNTING_WAIT_TOTAL_MISMATCH']
+        value['accounted_deltas'] = dict.fromkeys(value['accounted_deltas'])
+        value['whole_execution_io'] = value['whole_execution_rusage'] = None
+        value['coverage']['final_parent_counters_observed'] = False
+        projected = X.lifecycle_projection(value)
+        self.assertIsNone(projected['whole_execution_io'])
+        self.assertIsNone(projected['after'])
+        self.assertIsNotNone(projected['direct_children'][0]['rusage'])
+        value['whole_execution_io'] = dict.fromkeys(X.H.IO_NAMES, 0)
+        self.expect('ACCOUNTING_INCOMPLETE_TOTAL_MUST_BE_NULL', X.lifecycle_projection, value)
+        value = self.accounting()
+        row = value['direct_children'].pop()
+        value['adopted_children'] = [{key: item for key, item in row.items() if key not in
+            {'index', 'role', 'validator_index', 'phase', 'launch_started_ns', 'launch_observed_ns'}} |
+            {'first_observed_ns': row['launch_observed_ns']}]
+        value.update(complete=False, reason_codes=['ACCOUNTING_UNKNOWN_ADOPTED_CHILD'], whole_execution_io=None, whole_execution_rusage=None)
+        value['coverage']['known_child_wait4_census_complete'] = False
+        projected = X.lifecycle_projection(value)
+        self.assertFalse(projected['complete'])
+        self.assertEqual(len(projected['adopted_children']), 1)
+        value.update(complete=True, reason_codes=[])
+        self.expect('ACCOUNTING_ORPHAN_REASON', X.lifecycle_projection, value)
+
+    def test_lifecycle_resource_binding_and_primary_handle_identity_are_required(self):
+        fixture = self.fixture(); resource, supervisor = copy.deepcopy(fixture[6]), copy.deepcopy(fixture[2])
+        supervisor['lifecycle_task_io']['whole_execution_io']['write_bytes'] += 1
+        self.expect('ACCOUNTING_RESULT_RESOURCE_MISMATCH', X.resource_projection, resource, supervisor, fixture[0].manifest)
+        supervisor = copy.deepcopy(fixture[2]); supervisor['owned_network_children'][0]['start_ticks'] = '999'
+        self.expect('ACCOUNTING_PRIMARY_HANDLE_BINDING', X.resource_projection, resource, supervisor, fixture[0].manifest)
+        supervisor = copy.deepcopy(fixture[2]); supervisor['owned_network_children'][0]['exit_code'] = False
+        self.expect('ACCOUNTING_HANDLE_TERMINAL', X.resource_projection, resource, supervisor, fixture[0].manifest)
+        value = self.accounting(); value['direct_children'][0].update(role='supervisor_child', validator_index=None)
+        projected = X.lifecycle_projection(value)
+        self.expect('ACCOUNTING_PRIMARY_BRANCH_CENSUS', X.task_io_scopes, projected, fixture[2])
+        resource['schema'] = 'cec-concurrent-resource-observations-v2'
+        self.expect('RESOURCE_CONTEXT', X.resource_projection, resource, fixture[2], fixture[0].manifest)
+
+    def test_driver_branch_exit_must_match_successful_supervisor_result(self):
+        fixture = self.fixture()
+        value = copy.deepcopy(fixture[6]['lifecycle_task_io'])
+        value['direct_children'][-1]['exit_code'] = 7
+        projected = X.lifecycle_projection(value)
+        self.expect('ACCOUNTING_DRIVER_EXIT_BINDING', X.task_io_scopes, projected, fixture[2])
+
+    def test_retained_driver_pid_start_and_cleanup_must_match_accounting(self):
+        fixture = self.fixture()
+        path = fixture[1] / 'process.json'; original = X.S.read_json(path, private=True)
+        for change in ['pid', 'start_ticks', 'exit_code', 'state', 'cleanup']:
+            value = copy.deepcopy(original)
+            if change in ['pid', 'start_ticks', 'exit_code']:
+                value[change] += 1
+            elif change == 'state':
+                value['state'] = 'RUNNING'
+            else:
+                value['cleanup']['live_members_after'] = [999]
+            self.put(path, value)
+            with self.subTest(change=change):
+                self.expect('ACCOUNTING_DRIVER_PROCESS_BINDING', self.bundle, fixture)
+
     def test_missing_pregeneration_or_mixed_mode_setup_is_rejected(self):
         fixture = self.fixture(kind='consensus_only')
         setup = copy.deepcopy(fixture[5]); setup['setup_commands'].pop()
@@ -345,14 +495,19 @@ class ConcurrentExport(unittest.TestCase):
     def test_stopped_context_rejects_inflight_failed_mixed_or_changed_closeout(self):
         manifest = {'run_id': 'public', 'mode': 'cec'}
         supervisor = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'PASS', 'driver_exit_code': 0,
-            'run_id': 'public', 'manifest_sha256': HASH, 'mode': 'cec', 'cgroup_io_mode': 'required'}
+            'run_id': 'public', 'manifest_sha256': HASH, 'mode': 'cec', 'cgroup_io_mode': 'required',
+            'lifecycle_task_io': {'complete': True}}
         closeout = {'schema': 'cec-concurrent-closeout-v1', 'status': 'PASS', 'supervisor_result_status': 'PASS',
-            'run_id': 'public', 'cgroup_io_mode': 'required', 'result_sha256': HASH}
+            'run_id': 'public', 'cgroup_io_mode': 'required', 'result_sha256': HASH, 'lifecycle_accounting_complete': True,
+            'resource_accounting_disposition': 'MATCHING_LIFECYCLE_ACCOUNTING'}
         X.stopped_context(supervisor, closeout, manifest, HASH, HASH)
-        for key, value in [('status', 'RUNNING'), ('status', 'FAIL'), ('driver_exit_code', False), ('mode', 'bft-control')]:
+        for key, value in [('status', 'RUNNING'), ('status', 'FAIL'), ('driver_exit_code', False), ('mode', 'bft-control'),
+                           ('lifecycle_task_io', {'complete': False})]:
             changed = {**supervisor, key: value}
             self.expect('COMPLETE_COLLECTION_REQUIRED', X.stopped_context, changed, closeout, manifest, HASH, HASH)
-        for key, value in [('result_sha256', 'b' * 64), ('supervisor_result_status', 'FAIL'), ('cgroup_io_mode', 'unavailable')]:
+        for key, value in [('result_sha256', 'b' * 64), ('supervisor_result_status', 'FAIL'), ('cgroup_io_mode', 'unavailable'),
+                           ('lifecycle_accounting_complete', False),
+                           ('resource_accounting_disposition', 'PRESERVED_UNAUGMENTED_AFTER_BOUND_FAILURE')]:
             changed = {**closeout, key: value}
             self.expect('STOPPED_CLOSEOUT_REQUIRED', X.stopped_context, supervisor, changed, manifest, HASH, HASH)
 

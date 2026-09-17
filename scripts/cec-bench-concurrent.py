@@ -8,12 +8,14 @@ No publication/export occurs here. Only a stopped result can be projected later.
 from __future__ import annotations
 import argparse
 import contextlib
+import ctypes
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import resource
 import signal
 import stat
 import subprocess
@@ -25,7 +27,13 @@ ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT.parent / 'cec-support'
 LIFECYCLE_SHA = 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8'
 SCENARIO_SHA = 'bff97a0e7235a5653427943af59d3997d6ec3da088446a7d42d8e605309c9f06'
-LAB_SHA = '4b55462a253d83d660c7767a71303ed878db57ffbb69a952f5b09c11aaeee560'
+LAB_SHA = '8c7e2606472cbc0727aaf211e05e1ade0a6db627bfc077d4dadc221906ca55d1'
+GUARD_CANDIDATE_SHA = '48b3159aa48f240ed90caf83e50359c0112362c2e99e9bf3ddb092941efa1994'
+GUARD_BINARY_SHA = 'f6a85d6872025ea32368a8a8357f226751849e4dd716a301ce63955d54939c02'
+SUBPROCESS_SHA = 'baa9f9138d8d20df6284f67e7d2e790f847f65e2c5370de322d54cccd737f2d9'
+PYTHON_EXECUTABLE_SHA = 'e50d468e8b0adfb05733f5b87b3cff34829c4a8c1aea50c865aa8bdfe4bb150f'
+GNU_TIME_SHA = '3b11dec50514a8473e9f6efa7a34d584d0657538c09988f61b72d38ad4991a10'
+TASK_IO_HEADER_SHA = '74b323a2c49899d7c1a50355909cb1178671a53854272f72ed9641ec77464f01'
 OWNERSHIP_SOURCE = 'crates/cec-lab/tests/native_history_faults.py'
 OWNERSHIP_SHA = 'fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c'
 NETWORK_CPUS = frozenset(range(8))
@@ -39,6 +47,11 @@ DRIVER_SECONDS = 1000
 MIN_FREE = 100 * 1024**3
 MAX_PUBLIC_JSON = 16 * 1024**2
 MAX_RESOURCE_JSON = 64 * 1024**2
+IO_NAMES = ('rchar', 'wchar', 'syscr', 'syscw', 'read_bytes', 'write_bytes', 'cancelled_write_bytes')
+USAGE_NAMES = ('user_cpu_usec', 'system_cpu_usec', 'input_512b_units', 'output_512b_units')
+MAX_ACCOUNTED_CHILDREN = 4096
+LIFECYCLE_SCOPE = 'Supervisor execution and exactly waited descendant branches, including setup/warmup/replay/teardown; excludes initialization and final telemetry/export writes.'
+LIFECYCLE_SEMANTICS = 'Kernel task-accounted bytes and approximate 512-byte rusage units; not physical device or SSD writes. Parent proc counters already include waited children; cancellation remains separate.'
 
 
 class Failure(Exception):
@@ -89,6 +102,342 @@ def text(path, maximum=65536):
     return value.strip()
 
 
+def process_io(pid):
+    values = dict(line.split(':', 1) for line in text(Path('/proc') / str(pid) / 'io').splitlines())
+    require(set(values) == set(IO_NAMES), 'TASK_IO_FIELDS')
+    result = {}
+    for key, value in values.items():
+        require(re.fullmatch('[0-9]+', value.strip()) is not None, 'TASK_IO_ENCODING')
+        result[key] = int(value)
+        require(result[key] <= 2**64 - 1, 'TASK_IO_BOUND')
+    return result
+
+
+def terminal_process_io(pid):
+    # Some kernels deny /proc/<zombie>/io even to its same-UID parent. The
+    # separately required exact wait4 usage and final parent aggregate remain
+    # authoritative; an unavailable per-branch proc detail is never zero.
+    try:
+        return process_io(pid), None
+    except PermissionError:
+        return None, 'TERMINAL_PROC_IO_PERMISSION_DENIED'
+
+
+def usage(value):
+    result = {'user_cpu_usec': round(value.ru_utime * 1000000),
+              'system_cpu_usec': round(value.ru_stime * 1000000),
+              'input_512b_units': value.ru_inblock, 'output_512b_units': value.ru_oublock}
+    require(all(type(item) is int and 0 <= item <= 2**64 - 1 for item in result.values()), 'TASK_USAGE_BOUND')
+    return result
+
+
+def accounting_snapshot():
+    # No child launch/wait occurs between the parent usage reads. The final
+    # snapshot is taken only after the sole reaper has finished its census.
+    start = time.monotonic_ns()
+    result = {'self': usage(resource.getrusage(resource.RUSAGE_SELF)),
+              'children': usage(resource.getrusage(resource.RUSAGE_CHILDREN)),
+              'self_and_waited_children_io': process_io(os.getpid())}
+    return {'started_ns': start, 'finished_ns': time.monotonic_ns(), **result}
+
+
+def accounting_capabilities():
+    kernel = os.uname().release
+    config = Path('/boot') / ('config-' + kernel)
+    header = Path('/lib/modules') / kernel / 'build/include/linux/task_io_accounting_ops.h'
+    require('CONFIG_TASK_IO_ACCOUNTING=y' in text(config, 1024 * 1024).splitlines()
+            and sha(header) == TASK_IO_HEADER_SHA, 'ACCOUNTING_KERNEL_UNITS_UNVERIFIED')
+    require(sha(Path(subprocess.__file__)) == SUBPROCESS_SHA, 'ACCOUNTING_PYTHON_REAPER_VERSION')
+    require(sha(Path(sys.executable)) == PYTHON_EXECUTABLE_SHA and sha(Path('/usr/bin/time')) == GNU_TIME_SHA,
+            'ACCOUNTING_EXECUTABLE_VERSION')
+    return {'kernel_release': kernel, 'kernel_config_sha256': sha(config), 'task_io_header_sha256': sha(header),
+            'python_subprocess_sha256': SUBPROCESS_SHA, 'python_executable_sha256': PYTHON_EXECUTABLE_SHA,
+            'gnu_time_sha256': GNU_TIME_SHA, 'task_io_accounting_enabled': True}
+
+
+def direct_children():
+    values = set()
+    tasks = list((Path('/proc') / str(os.getpid()) / 'task').iterdir())
+    require(len(tasks) <= TASKS, 'ACCOUNTING_THREAD_BOUND')
+    for task in tasks:
+        try:
+            value = text(task / 'children')
+        except FileNotFoundError:
+            continue
+        require(not value or re.fullmatch(r'[0-9]+(?:\s+[0-9]+)*', value), 'ACCOUNTING_CHILD_ENCODING')
+        values.update(int(item) for item in value.split())
+    require(len(values) <= TASKS, 'ACCOUNTING_CHILD_BOUND')
+    return values
+
+
+def child_identity(pid):
+    base = Path('/proc') / str(pid)
+    fields = text(base / 'stat').rsplit(')', 1)[1].split()
+    require(base.stat().st_uid == os.getuid() and int(fields[1]) == os.getpid(), 'ACCOUNTING_DIRECT_CHILD_IDENTITY')
+    return {'pid': pid, 'start_ticks': int(fields[19]), 'cgroup': text(base / 'cgroup')}
+
+
+def subreaper(value=None):
+    libc = ctypes.CDLL(None, use_errno=True)
+    # Fixed Linux prctl operations, only on this disposable supervisor process.
+    result = ctypes.c_int()
+    require(libc.prctl(37, ctypes.byref(result), 0, 0, 0) == 0, 'ACCOUNTING_SUBREAPER_READ')
+    before = result.value
+    require(before in (0, 1), 'ACCOUNTING_SUBREAPER_STATE')
+    if value is not None:
+        require(type(value) is int and value in (0, 1), 'ACCOUNTING_SUBREAPER_VALUE')
+        require(libc.prctl(36, value, 0, 0, 0) == 0
+                and libc.prctl(37, ctypes.byref(result), 0, 0, 0) == 0
+                and result.value == value, 'ACCOUNTING_SUBREAPER_SET')
+    return before
+
+
+class LifecycleAccounting:
+    """Sole exact-PID child reaper and explicit orphan detector.
+
+    The only Popen specialization is its two existing reaping hooks. No global
+    wait(-1), new signal authority, detached worker or native protocol change.
+    This process-scoped replacement includes subprocess.run/communicate children.
+    It is installed before any benchmark child and restores the pinned class.
+    """
+    def __init__(self):
+        self.rows, self.handles, self.issues, self.adopted = [], {}, set(), {}
+        self.phase, self.finished = 'preflight', None
+        self.base_class, self.before, self.owner = None, None, os.getpid()
+        self.cgroup = text(Path('/proc/self/cgroup'))
+
+    def issue(self, code):
+        require(re.fullmatch('[A-Z][A-Z0-9_]{0,95}', code) is not None, 'ACCOUNTING_FIXED_CODE')
+        self.issues.add(code)
+
+    def register(self, child, launch_started_ns):
+        require(len(self.rows) < MAX_ACCOUNTED_CHILDREN, 'ACCOUNTING_RECORD_BOUND')
+        row = {'index': len(self.rows), 'pid': child.pid, 'start_ticks': None,
+               'role': 'supervisor_child', 'validator_index': None, 'phase': self.phase,
+               'launch_started_ns': launch_started_ns, 'launch_observed_ns': time.monotonic_ns(),
+               'terminal_observed_ns': None, 'wait_finished_ns': None,
+               'terminal': 'LIVE', 'exit_code': None, 'rusage': None, 'io_at_exit': None,
+               'io_at_exit_unavailable_reason': 'NOT_OBSERVED'}
+        # Retain the actual handle before the first /proc read can fail.
+        child.cec_accounting_index = row['index']
+        self.rows.append(row); self.handles[row['index']] = child
+        try:
+            observed = child_identity(child.pid)
+            row['start_ticks'] = observed['start_ticks']
+            require(observed['cgroup'] == self.cgroup, 'ACCOUNTING_CHILD_CGROUP')
+        except (OSError, ValueError, IndexError, Failure):
+            self.issue('ACCOUNTING_START_IDENTITY_INCOMPLETE')
+
+    def tag(self, child, role, validator_index=None):
+        require(role in ('node', 'engine', 'driver') and ((role == 'driver' and validator_index is None) or
+                (role != 'driver' and type(validator_index) is int and 0 <= validator_index < 4)), 'ACCOUNTING_ROLE')
+        row = self.rows[child.cec_accounting_index]
+        require(self.handles[row['index']] is child and row['role'] == 'supervisor_child', 'ACCOUNTING_ROLE_REASSIGN')
+        row['role'], row['validator_index'] = role, validator_index
+
+    def require_primary_roles(self):
+        actual = [(row['role'], row['validator_index']) for row in self.rows if row['role'] != 'supervisor_child']
+        expected = [(kind, index) for kind in ('node', 'engine') for index in range(4)] + [('driver', None)]
+        if sorted(actual, key=str) != sorted(expected, key=str):
+            self.issue('ACCOUNTING_PRIMARY_ROLE_CENSUS_INCOMPLETE')
+
+    def reap(self, child, flags):
+        require(os.getpid() == self.owner and flags in (0, os.WNOHANG), 'ACCOUNTING_REAPER_CONTEXT')
+        row = self.rows[child.cec_accounting_index]
+        require(row['terminal'] != 'MISSING_WAIT', 'ACCOUNTING_CHILD_REAP_MISSING')
+        require(self.handles[row['index']] is child and row['terminal'] == 'LIVE', 'ACCOUNTING_ALREADY_REAPED')
+        try:
+            ready = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT | flags)
+            if ready is None:
+                return 0, 0
+            row['terminal_observed_ns'] = time.monotonic_ns()
+            try:
+                observed = child_identity(child.pid)
+                require(observed['start_ticks'] == row['start_ticks'] and observed['cgroup'] == self.cgroup,
+                        'ACCOUNTING_EXIT_IDENTITY')
+                row['io_at_exit'], row['io_at_exit_unavailable_reason'] = terminal_process_io(child.pid)
+            except (OSError, ValueError, IndexError, Failure):
+                self.issue('ACCOUNTING_EXIT_OBSERVATION_INCOMPLETE')
+            pid, status, counters = os.wait4(child.pid, os.WNOHANG)
+            require(pid == child.pid, 'ACCOUNTING_TERMINAL_WAIT_RACE')
+            row['wait_finished_ns'] = time.monotonic_ns()
+            row.update(terminal='WAIT4_REAPED', exit_code=os.waitstatus_to_exitcode(status), rusage=usage(counters))
+            return pid, status
+        except ChildProcessError:
+            row['terminal'] = 'MISSING_WAIT'
+            self.issue('ACCOUNTING_CHILD_REAP_MISSING')
+            # Never let Popen's ECHILD fallback invent a zero exit code.
+            raise Failure('ACCOUNTING_CHILD_REAP_MISSING') from None
+
+    def inspect_adopted(self):
+        known = {row['pid'] for row in self.rows if row['terminal'] == 'LIVE'}
+        for pid in sorted(direct_children() - known):
+            if pid not in self.adopted:
+                require(len(self.adopted) < TASKS, 'ACCOUNTING_ORPHAN_BOUND')
+                row = {'pid': pid, 'start_ticks': None, 'terminal': 'LIVE', 'exit_code': None,
+                       'first_observed_ns': time.monotonic_ns(), 'terminal_observed_ns': None, 'wait_finished_ns': None,
+                       'rusage': None, 'io_at_exit': None, 'io_at_exit_unavailable_reason': 'NOT_OBSERVED'}
+                self.adopted[pid] = row
+                self.issue('ACCOUNTING_UNKNOWN_ADOPTED_CHILD')
+                try:
+                    observed = child_identity(pid)
+                    row['start_ticks'] = observed['start_ticks']
+                    require(observed['cgroup'] == self.cgroup, 'ACCOUNTING_ORPHAN_CGROUP')
+                except (OSError, ValueError, IndexError, Failure):
+                    self.issue('ACCOUNTING_ORPHAN_IDENTITY_INCOMPLETE')
+            row = self.adopted[pid]
+            if row['terminal'] != 'LIVE':
+                self.issue('ACCOUNTING_UNOBSERVED_PID_REUSE')
+                continue
+            try:
+                ready = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                if ready is None:
+                    continue  # No signaling authority is granted by adoption.
+                row['terminal_observed_ns'] = time.monotonic_ns()
+                try:
+                    observed = child_identity(pid)
+                    require(observed['start_ticks'] == row['start_ticks'] and observed['cgroup'] == self.cgroup,
+                            'ACCOUNTING_ORPHAN_IDENTITY')
+                    row['io_at_exit'], row['io_at_exit_unavailable_reason'] = terminal_process_io(pid)
+                except (OSError, ValueError, IndexError, Failure):
+                    self.issue('ACCOUNTING_ORPHAN_EXIT_OBSERVATION_INCOMPLETE')
+                # wait4 itself requires a current direct child. Observation
+                # failure cannot grant signal authority or justify leaving a
+                # known terminal adopted child unreaped.
+                waited, status, counters = os.wait4(pid, os.WNOHANG)
+                require(waited == pid, 'ACCOUNTING_ORPHAN_WAIT_RACE')
+                row['wait_finished_ns'] = time.monotonic_ns()
+                row.update(terminal='WAIT4_REAPED', exit_code=os.waitstatus_to_exitcode(status), rusage=usage(counters))
+            except (OSError, ValueError, IndexError, Failure):
+                self.issue('ACCOUNTING_ORPHAN_REAP_INCOMPLETE')
+
+    def __enter__(self):
+        self.capabilities = accounting_capabilities()
+        require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL and not direct_children(),
+                'ACCOUNTING_FRESH_WAIT_CONTEXT')
+        require(subreaper() == 0, 'ACCOUNTING_PREEXISTING_SUBREAPER')
+        subreaper(1)
+        try:
+            self.before = accounting_snapshot()
+        except BaseException:
+            subreaper(0)
+            raise
+        self.base_class = subprocess.Popen
+        owner = self
+        class AccountedPopen(self.base_class):
+            def __init__(self, *args, **kwargs):
+                require(owner.finished is None and len(owner.rows) < MAX_ACCOUNTED_CHILDREN, 'ACCOUNTING_RECORD_BOUND')
+                launch_started_ns = time.monotonic_ns()
+                try:
+                    super().__init__(*args, **kwargs)
+                except BaseException:
+                    owner.issue('ACCOUNTING_SPAWN_FAILURE_UNOBSERVED')
+                    raise
+                owner.register(self, launch_started_ns)
+
+            def _try_wait(self, wait_flags):
+                return owner.reap(self, wait_flags)
+
+            def __del__(self):
+                if hasattr(self, 'cec_accounting_index') and owner.rows[self.cec_accounting_index]['terminal'] == 'MISSING_WAIT':
+                    # A proven ECHILD cannot be repaired by another wait or a
+                    # fabricated success. Its retained row stays incomplete.
+                    return
+                super().__del__()
+
+            def _internal_poll(self, _deadstate=None):
+                if not hasattr(self, 'cec_accounting_index'):
+                    # A failed exec can be reaped by the pinned Popen
+                    # constructor before registration. That branch has
+                    # already invalidated coverage; do not invent its usage.
+                    if self.returncode is None and getattr(self, '_child_created', False):
+                        owner.issue('ACCOUNTING_SPAWN_FAILURE_UNOBSERVED')
+                    return self.returncode
+                if self.returncode is None and self._waitpid_lock.acquire(False):
+                    try:
+                        if self.returncode is None:
+                            pid, status = self._try_wait(os.WNOHANG)
+                            if pid == self.pid:
+                                self._handle_exitstatus(status)
+                    finally:
+                        self._waitpid_lock.release()
+                return self.returncode
+        subprocess.Popen = AccountedPopen
+        return self
+
+    def finish(self):
+        if self.finished is not None:
+            return self.finished
+        require(os.getpid() == self.owner and subreaper() == 1, 'ACCOUNTING_OWNER_CHANGED')
+        for child in self.handles.values():
+            try:
+                if child.poll() is None:
+                    self.issue('ACCOUNTING_OWNED_CHILD_STILL_LIVE')
+            except (OSError, Failure):
+                self.issue('ACCOUNTING_CHILD_REAP_MISSING')
+        remaining = None
+        try:
+            self.inspect_adopted()
+            remaining = sorted(direct_children())
+        except (OSError, ValueError, IndexError, Failure):
+            self.issue('ACCOUNTING_FINAL_CENSUS_UNAVAILABLE')
+        if remaining:
+            self.issue('ACCOUNTING_CHILD_CENSUS_INCOMPLETE')
+        after = None
+        try:
+            after = accounting_snapshot()
+        except (OSError, ValueError, IndexError, Failure):
+            self.issue('ACCOUNTING_FINAL_COUNTERS_UNAVAILABLE')
+        deltas = {}
+        for scope in ('self', 'children', 'self_and_waited_children_io'):
+            if after is None:
+                deltas[scope] = None
+            elif any(after[scope][key] < self.before[scope][key] for key in self.before[scope]):
+                self.issue('ACCOUNTING_COUNTER_REGRESSION')
+                deltas[scope] = None
+            else:
+                deltas[scope] = {key: after[scope][key] - self.before[scope][key] for key in self.before[scope]}
+        sum_children = {key: sum(row['rusage'][key] for row in [*self.rows, *self.adopted.values()]
+                                 if row['rusage'] is not None) for key in USAGE_NAMES}
+        reaped = sum(row['rusage'] is not None for row in [*self.rows, *self.adopted.values()])
+        if deltas['children'] is None or any(deltas['children'][key] != sum_children[key]
+                for key in ('input_512b_units', 'output_512b_units')) or any(
+                not 0 <= deltas['children'][key] - sum_children[key] <= reaped
+                for key in ('user_cpu_usec', 'system_cpu_usec')):
+            # Kernel CPU nanoseconds are independently truncated to microseconds
+            # for each wait result and the aggregate. I/O units reconcile exactly.
+            self.issue('ACCOUNTING_WAIT_TOTAL_MISMATCH')
+        if any(row['terminal'] != 'WAIT4_REAPED' or row['start_ticks'] is None
+               or row['io_at_exit_unavailable_reason'] == 'NOT_OBSERVED'
+               for row in self.rows):
+            self.issue('ACCOUNTING_TERMINAL_CENSUS_INCOMPLETE')
+        complete = not self.issues
+        total = None if not complete else {key: deltas['self'][key] + deltas['children'][key] for key in USAGE_NAMES}
+        coverage = {'known_child_wait4_census_complete': not self.adopted and remaining == [] and all(
+                row['terminal'] == 'WAIT4_REAPED' and row['start_ticks'] is not None and row['rusage'] is not None
+                for row in self.rows) and 'ACCOUNTING_SPAWN_FAILURE_UNOBSERVED' not in self.issues,
+            'final_parent_counters_observed': after is not None,
+            'terminal_branch_proc_io_complete': all(row['io_at_exit'] is not None for row in [*self.rows, *self.adopted.values()])}
+        self.finished = {'schema': 'cec-lifecycle-task-io-v1', 'complete': complete, 'reason_codes': sorted(self.issues),
+            'clock': 'supervisor-monotonic-nanoseconds', 'before': self.before, 'after': after,
+            'accounted_deltas': deltas, 'whole_execution_rusage': total,
+            'whole_execution_io': deltas['self_and_waited_children_io'] if complete else None,
+            'direct_children': self.rows, 'adopted_children': list(self.adopted.values()),
+            'remaining_direct_children': remaining, 'wait4_sum': sum_children,
+            'subreaper_enabled': True, 'input_output_unit_bytes': 512, 'capabilities': self.capabilities,
+            'coverage': coverage,
+            'cpu_sum_rounding_allowance_usec': reaped,
+            'scope': LIFECYCLE_SCOPE, 'semantics': LIFECYCLE_SEMANTICS}
+        return self.finished
+
+    def __exit__(self, kind, value, traceback):
+        try:
+            self.finish()
+        finally:
+            subprocess.Popen = self.base_class
+            subreaper(0)
+
+
 def canonical(path, root, private=False):
     path, root = Path(path), Path(root).resolve(strict=True)
     require(path.is_absolute() and path == path.resolve(strict=True)
@@ -125,6 +474,8 @@ def load_reviewed_run(common, path):
     # The run manifest's own digest is not a reviewed-code trust root. Check
     # this fixed source before the existing loader can execute the helper.
     lab = common.load_lab(path)
+    require(lab.GUARD_CANDIDATE_SHA256 == GUARD_CANDIDATE_SHA
+            and lab.GUARD_BINARY_SHA256 == GUARD_BINARY_SHA, 'REVIEWED_SYNC_GUARD_REQUIRED')
     return lab, lab.Run(path)
 
 
@@ -153,6 +504,18 @@ def owned_run(lab, path, ownership):
     set and service membership before the first signal.
     """
     class ServiceChildren(ownership.OwnedProcesses):
+        def spawn(self, operator, kind, **options):
+            before = len(self.children)
+            try:
+                return super().spawn(operator, kind, **options)
+            finally:
+                accounting = getattr(self.run, 'accounting', None)
+                if accounting is not None:
+                    for process, record in self.children[before:]:
+                        index = next(index for index, item in enumerate(self.run.manifest['validators'])
+                                     if item['operator_id'] == record['operator'])
+                        accounting.tag(process, kind, index)
+
         def _emergency(self, process, record):
             # This handle is retained immediately after Popen, before the first
             # /proc identity or process-record write can fail. An unreaped
@@ -510,25 +873,29 @@ def load_freezes(args, run):
     require(set(driver) == {'schema', 'recorded_utc', 'state', 'git_head', 'source_review_sha256', 'source_sha256',
             'binaries', 'profile', 'compiler', 'cargo', 'feature_scope', 'build_resources', 'runtime_resource_review',
             'results', 'evidence', 'owned_processes', 'private_scratch_remaining', 'supersedes_for_native_use',
-            'fix_scope', 'original_source_copy_verified'}
-            and driver.get('schema') == 'cec-concurrent-load-build-review-v1'
+            'fix_scope', 'original_source_copy_verified', 'required_evidence_sha256'}
+            and driver.get('schema') == 'cec-concurrent-load-build-review-v2'
             and driver.get('state') == 'COMPONENT_PASS_NATIVE_NOT_RUN'
             and type(driver['results']['pure_tests']['passed']) is int
             and type(driver['results']['pure_tests']['failed']) is int
             and driver['results']['pure_tests']['passed'] >= 24
             and driver['results']['pure_tests']['failed'] == 0
             and driver['results']['clippy'] == driver['results']['release_link'] == 'PASS', 'CORRECTED_DRIVER_BUILD_REQUIRED')
-    for label in ['failure-precedence-after-01', 'clippy-02', 'build-02']:
-        item = driver['evidence'][label]
-        pinned_evidence({str(driver_path.parent / (label + '.json')): item['sha256']})
+    pinned_evidence(driver['required_evidence_sha256'])
     executable = canonical(args.driver, ROOT / '.local', True)
     require(driver['binaries']['driver']['path'] == str(executable)
             and sha(executable) == identity(args.driver_sha256) == driver['binaries']['driver']['sha256'], 'DRIVER_BUILD_IDENTITY')
     network = read_json(network_path)
-    require(set(network) == {'schema', 'state', 'binaries', 'profile', 'source_sha256', 'build_evidence_sha256'}
-            and network['schema'] == 'cec-concurrent-network-freeze-v1'
+    require(set(network) == {'schema', 'state', 'binaries', 'profile', 'source_sha256', 'build_evidence_sha256',
+                            'guard_candidate_sha256'}
+            and network['schema'] == 'cec-concurrent-network-freeze-v2'
             and network['state'] == 'REVIEWED_LOCAL_BUILD'
-            and set(network['binaries']) == {'node', 'wallet', 'generator', 'engine', 'helper'}, 'NETWORK_FREEZE_SCHEMA')
+            and network['guard_candidate_sha256'] == GUARD_CANDIDATE_SHA
+            and set(network['binaries']) == {'node', 'wallet', 'generator', 'engine', 'helper', 'engine_guard', 'driver'},
+            'NETWORK_FREEZE_SCHEMA')
+    require(run.manifest['guarded_engine']['candidate_lock_sha256'] == GUARD_CANDIDATE_SHA
+            and run.manifest['binaries']['engine_guard']['sha256'] == GUARD_BINARY_SHA,
+            'NETWORK_SYNC_GUARD_CONTEXT')
     pinned_evidence(network['build_evidence_sha256'])
     for name, item in network['binaries'].items():
         require(set(item) == {'path', 'sha256'}, 'NETWORK_BINARY_FIELDS')
@@ -830,6 +1197,8 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
     child, process = None, None
     try:
         with stdout.open('xb') as out, stderr.open('xb') as err, common.owned_child(argv, out, err) as child:
+            if getattr(run, 'accounting', None) is not None:
+                run.accounting.tag(child, 'driver')
             initial = common.proc_snapshot(child.pid)
             require(initial is not None, 'DRIVER_IDENTITY_MISSING')
             process = {'pid': child.pid, 'start_ticks': initial['start_ticks'], 'session': child.pid,
@@ -902,7 +1271,7 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
                                exit_code=child.returncode, cleanup=child.cec_cleanup)
                 lab.atomic_json(directory / 'process.json', process)
         finally:
-            resource = {'schema': 'cec-concurrent-resource-observations-v2', 'cgroup_io_mode': io_mode,
+            resource = {'schema': 'cec-concurrent-resource-observations-v3', 'cgroup_io_mode': io_mode,
                 'run_id': run.manifest['run_id'], 'scope': 'whole driver including setup/warmup; supervisor origin separate from Rust clocks',
                 'process_observations': snapshots, 'node_metric_observations': metrics,
                 'clock_ticks_per_second': os.sysconf('SC_CLK_TCK'), 'storage_before': before_storage,
@@ -970,6 +1339,26 @@ def network_closeout_identities(rows, result):
     return identities, reaped
 
 
+def accounting_closeout_identities(value, status):
+    require(type(value) is dict and value.get('schema') == 'cec-lifecycle-task-io-v1'
+            and type(value.get('complete')) is bool and (status != 'PASS' or value['complete']),
+            'CLOSEOUT_LIFECYCLE_ACCOUNTING_REQUIRED')
+    identities, missing = set(), []
+    for key, limit in [('direct_children', MAX_ACCOUNTED_CHILDREN), ('adopted_children', TASKS)]:
+        require(type(value.get(key)) is list and len(value[key]) <= limit, 'CLOSEOUT_ACCOUNTING_CENSUS_BOUND')
+        for row in value[key]:
+            require(type(row['pid']) is int and row['pid'] > 0, 'CLOSEOUT_ACCOUNTING_PID')
+            if row['start_ticks'] is None:
+                require(status == 'FAIL' and not value['complete'] and row['terminal'] == 'WAIT4_REAPED'
+                        and type(row['exit_code']) is int, 'CLOSEOUT_ACCOUNTING_IDENTITY_UNCONFIRMED')
+                missing.append({'pid': row['pid'], 'exit_code': row['exit_code'],
+                    'disposition': 'EXACT_CHILD_WAIT4_REAPED_NO_START_IDENTITY_CLAIM'})
+            else:
+                require(type(row['start_ticks']) is int and row['start_ticks'] >= 0, 'CLOSEOUT_ACCOUNTING_START')
+                identities.add((row['pid'], row['start_ticks']))
+    return identities, missing
+
+
 def verify_stopped(common, args):
     lab, run = load_reviewed_run(common, args.run_dir)
     directory = run.path / 'evidence' / ('concurrent-' + args.name)
@@ -987,8 +1376,11 @@ def verify_stopped(common, args):
     properties = systemd_properties(before['unit'], ['Id', 'LoadState', 'ActiveState', 'MainPID', 'InvocationID'])
     unit = stopped_unit(properties, before)
     identities, reaped_without_identity = network_closeout_identities(run.processes(), result)
+    accounted, accounted_missing = accounting_closeout_identities(result.get('lifecycle_task_io'), result['status'])
+    identities.update(accounted)
     process_path = directory / 'process.json'
     resource_path = directory / 'resources.json'
+    resource_disposition = 'RESOURCE_NOT_CREATED'
     if result['status'] == 'PASS':
         require(process_path.is_file() and resource_path.is_file(), 'SUCCESS_EVIDENCE_MISSING')
     if process_path.exists():
@@ -999,9 +1391,18 @@ def verify_stopped(common, args):
             identities.add((process['pid'], int(process['start_ticks'])))
     if resource_path.exists():
         resources = read_json(resource_path, MAX_RESOURCE_JSON, True)
-        require(resources['schema'] == 'cec-concurrent-resource-observations-v2'
+        require(resources['schema'] == 'cec-concurrent-resource-observations-v3'
                 and resources['cgroup_io_mode'] == args.cgroup_io_mode
                 and resources['run_id'] == run.manifest['run_id'], 'RESOURCE_RUN_IDENTITY')
+        if resources.get('lifecycle_task_io') == result['lifecycle_task_io']:
+            resource_disposition = 'MATCHING_LIFECYCLE_ACCOUNTING'
+        else:
+            require(result['status'] == 'FAIL'
+                    and result.get('resource_accounting_failure_code') == 'RESOURCE_SNAPSHOT_BOUND'
+                    and 'lifecycle_task_io' not in resources
+                    and sha(resource_path) == identity(result.get('unaugmented_resource_sha256')),
+                    'RESOURCE_ACCOUNTING_CLOSEOUT_MISMATCH')
+            resource_disposition = 'PRESERVED_UNAUGMENTED_AFTER_BOUND_FAILURE'
         for sample in resources['process_observations']:
             identities.update((item['pid'], int(item['start_ticks'])) for item in sample['nodes'] + sample['driver_processes'])
     require(len(identities) <= 256000 and not any(same_identity_alive(pid, tick) for pid, tick in identities), 'OWNED_PROCESS_REMAINS')
@@ -1009,6 +1410,9 @@ def verify_stopped(common, args):
                 'supervisor_result_status': result['status'], 'result_sha256': sha(directory / 'result.json'),
                 'cgroup_io_mode': args.cgroup_io_mode,
                 'identities_checked': len(identities), 'reaped_without_start_identity': reaped_without_identity, 'unit': unit,
+                'accounting_reaped_without_start_identity': accounted_missing,
+                'lifecycle_accounting_complete': result['lifecycle_task_io']['complete'],
+                'resource_accounting_disposition': resource_disposition,
                 'scope': 'Read-only stopped-identity/cgroup check; does not promote failed experiment to PASS.'}
     lab.write_new(directory / 'closeout.json', lab.encoded(closeout))
     print(json.dumps({'status': 'STOPPED_VERIFIED', 'run_id': run.manifest['run_id'], 'identities_checked': len(identities)}))
@@ -1026,13 +1430,43 @@ def main():
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--kind', required=True, choices=['real_wallet', 'consensus_only'])
     parser.add_argument('--cgroup-io-mode', required=True, choices=['required', 'unavailable'],
-        help='Predeclare required device cgroup accounting or verified absence; unavailable preserves null and limited sampled process IO only.')
+        help='Predeclare required device cgroup accounting or verified absence; unavailable preserves null device counters. Separate task I/O requires a complete wait census.')
     parser.add_argument('--verify-stopped', action='store_true', help='After the owned service exits, read back its exact result/identities and empty cgroup; never launch or signal.')
     args = parser.parse_args()
     os.umask(0o077)
     require(re.fullmatch('[a-z0-9][a-z0-9-]{0,47}', args.name), 'CALIBRATION_NAME')
     if args.verify_stopped:
         return verify_stopped(common, args)
+    with LifecycleAccounting() as accounting:
+        return execute(common, args, accounting)
+
+
+def persist_final_accounting(lab, directory, result, observed):
+    result['lifecycle_task_io'] = observed
+    if not observed['complete']:
+        result['status'] = 'FAIL'
+        result.setdefault('failure_code', 'LIFECYCLE_TASK_IO_INCOMPLETE')
+    resource_path = directory / 'resources.json'
+    original_resource_hash = None
+    try:
+        if resource_path.exists():
+            resource_value = read_json(resource_path, MAX_RESOURCE_JSON, True)
+            original_resource_hash = sha(resource_path)
+            require(resource_value['schema'] == 'cec-concurrent-resource-observations-v3', 'RESOURCE_ACCOUNTING_VERSION')
+            resource_value['lifecycle_task_io'] = observed
+            require(len(lab.encoded(resource_value)) <= MAX_RESOURCE_JSON, 'RESOURCE_SNAPSHOT_BOUND')
+            lab.atomic_json(resource_path, resource_value)
+    except (Failure, OSError, ValueError, KeyError, TypeError) as error:
+        code = str(error) if isinstance(error, Failure) else 'RESOURCE_ACCOUNTING_PERSISTENCE_FAILED'
+        result['status'] = 'FAIL'
+        result.setdefault('failure_code', code)
+        result['resource_accounting_failure_code'] = code
+        if code == 'RESOURCE_SNAPSHOT_BOUND' and original_resource_hash is not None:
+            result['unaugmented_resource_sha256'] = original_resource_hash
+    lab.atomic_json(directory / 'result.json', result)
+
+
+def execute(common, args, accounting):
     unit = 'cec-bench-concurrent-' + args.name + '.service'
     machine = topology()
     contract = resource_contract(unit, io_mode=args.cgroup_io_mode)
@@ -1044,6 +1478,7 @@ def main():
     lab, _ = load_reviewed_run(common, run_path)
     ownership = load_ownership()
     run = owned_run(lab, run_path, ownership)
+    run.accounting = accounting
     # One actual exclusive operation.lock spans the fresh-run check through
     # cleanup. Pinned start/verify and finalize->stop reuse this same lease.
     with run.lock():
@@ -1064,16 +1499,20 @@ def main():
                   'resource_contract_before': contract, 'scope': 'Excluded finite concurrent calibration; no capacity or A5 claim.'}
         lab.write_new(directory / 'result.json', lab.encoded(result))
         try:
+            accounting.phase = 'prepare'
             plan, hashes = prepare(common, lab, run, directory, workload, args.kind)
             result['plans'] = hashes
             lab.atomic_json(directory / 'result.json', result)
+            accounting.phase = 'startup'
             with launch_affinity(NETWORK_CPUS):
                 run.start()
             status = run.status()
             require(status['ready'] and all(node['health']['reserve_count'] == 0 and node['health']['backlog'] == 0
                                            for node in status['nodes']), 'FRESH_READY_NETWORK_REQUIRED')
+            accounting.phase = 'driver'
             result['driver_exit_code'] = supervise(common, lab, run, directory, executable, plan, unit, contract['relative_path'], args.cgroup_io_mode)
             require(common.TERMINATION_REQUESTED is None, 'EXTERNAL_TERMINATION')
+            accounting.phase = 'replay'
             result['verified_replay'] = run.verify()
             result['driver'] = validate_trace(directory, run.manifest['run_id'], run.manifest_hash,
                                                run.manifest['mode'], args.kind, hashes['wrapper_sha256'],
@@ -1086,10 +1525,14 @@ def main():
                 ownership.FaultFailure)) else type(error).__name__
         finally:
             try:
+                accounting.phase = 'teardown'
                 common.finalize_run(lab, run, directory, result)
             finally:
                 result['owned_network_children'] = run.owned_observations()
-                lab.atomic_json(directory / 'result.json', result)
+                if result['status'] == 'PASS':
+                    accounting.require_primary_roles()
+                observed = accounting.finish()
+                persist_final_accounting(lab, directory, result, observed)
     print(json.dumps({'status': result['status'], 'run_id': result['run_id'],
                       'all_measured_complete': result.get('driver', {}).get('all_measured_complete')}))
     return 0 if result['status'] == 'PASS' else 1
