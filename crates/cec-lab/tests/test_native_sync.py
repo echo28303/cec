@@ -5,8 +5,9 @@ import selectors
 import socket
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("native_proxy_under_test", HERE / "native_sync_proxy.py")
@@ -99,6 +100,70 @@ class OracleTests(unittest.TestCase):
         for key, value in [('TimeoutStopUSec', '40s'), ('RuntimeMaxUSec', 'infinity'), ('KillMode', 'process')]:
             with self.assertRaises(runner.SyncFailure):
                 runner.validate_service(dict(properties, **{key: value}), kernel, 123, properties['Id'], properties['ControlGroup'], list(range(12)))
+
+
+class ReadinessTests(unittest.TestCase):
+    """Exercise the actual partition poller against the observed commit race."""
+    def experiment(self, *, persistent=False, halt=False):
+        now = [0.0]
+        experiment = object.__new__(runner.Experiment)
+        experiment.budget = runner.Budget(lambda: now[0])
+        experiment.budget.enter(35)
+        experiment.operators = [{'operator_id': f'v{i:03}'} for i in range(4)]
+        experiment.target, experiment.healthy = experiment.operators[3], experiment.operators[:3]
+        experiment.run = SimpleNamespace(manifest={'config_hash_hex': '11' * 32, 'profile_id_hex': '22' * 32})
+        experiment.observations = []
+        experiment.healthy_processes = Mock()
+        rounds = [0]
+
+        def reply(operator, payload):
+            self.assertEqual(payload, {'operation': 'get_health'})
+            if operator == experiment.target:
+                rounds[0] += 1
+            index = rounds[0]
+            target = operator == experiment.target
+            height = 1 if target or index == 1 else 2 if index == 2 else 3
+            ready = not (operator == experiment.healthy[0] and index >= 2 and (persistent or index <= 4))
+            return {'config_hash_hex': '11' * 32, 'profile_id_hex': '22' * 32,
+                    'signing_halted': halt and index >= 2, 'height': height, 'ready': ready,
+                    'state_hash_hex': '33' * 32}
+
+        experiment.api = reply
+        return experiment, now, rounds
+
+    def test_commit_alignment_transient_waits_for_ready_baseline(self):
+        experiment, now, rounds = self.experiment()
+        with patch.object(runner.time, 'sleep', side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds)):
+            target = experiment.wait_partition_baseline()
+        self.assertEqual((target['height'], target['ready'], rounds[0]), (1, True, 5))
+        self.assertEqual(sum(not row['health']['ready'] for row in experiment.observations), 3)
+        self.assertTrue(all(row['health']['ready'] for row in experiment.observations[-4:]))
+        self.assertLess(now[0], 35)
+
+    def test_persistent_unready_never_extends_original_35_second_budget(self):
+        experiment, now, _ = self.experiment(persistent=True)
+        with patch.object(runner.time, 'sleep', side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds)):
+            with self.assertRaisesRegex(runner.SyncFailure, 'NATIVE_SYNC_PHASE_DEADLINE'):
+                experiment.wait_partition_baseline()
+        self.assertEqual(now[0], 35)
+        self.assertTrue(any(not row['health']['ready'] for row in experiment.observations))
+
+    def test_signing_halt_is_still_immediate_failure(self):
+        experiment, now, rounds = self.experiment(halt=True)
+        with patch.object(runner.time, 'sleep', side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds)):
+            with self.assertRaisesRegex(runner.SyncFailure, 'HEALTH_CONTEXT_OR_HALT'):
+                experiment.wait_partition_baseline()
+        self.assertEqual(rounds[0], 2)
+
+    def test_unready_envelope_is_retained_before_strict_admission_failure(self):
+        experiment, _, _ = self.experiment()
+        # Enter the ordinary observed h2 transition, then ask the strict path.
+        experiment.health(experiment.target)
+        experiment.health(experiment.target)
+        with self.assertRaisesRegex(runner.SyncFailure, 'UNEXPECTED_NODE_NOT_READY'):
+            experiment.health(experiment.healthy[0])
+        self.assertEqual(experiment.observations[-1]['operator'], 'v000')
+        self.assertFalse(experiment.observations[-1]['health']['ready'])
 
 
 class ProxyTests(unittest.TestCase):

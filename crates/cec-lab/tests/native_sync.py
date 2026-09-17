@@ -303,10 +303,10 @@ class Experiment:
                 and value.get('signing_halted') is False and type(value.get('height')) is int
                 and 0 <= value['height'] <= 128 and type(value.get('ready')) is bool,
                 'HEALTH_CONTEXT_OR_HALT')
-        require(may_be_unready or value['ready'], 'UNEXPECTED_NODE_NOT_READY')
         self.observations.append({'elapsed_seconds': time.monotonic() - self.budget.started,
                                   'operator': operator['operator_id'], 'health': value})
         require(len(self.observations) <= 1024, 'HEALTH_OBSERVATION_BOUND')
+        require(may_be_unready or value['ready'], 'UNEXPECTED_NODE_NOT_READY')
         return value
 
     def fixture(self, action, **fields):
@@ -416,6 +416,24 @@ class Experiment:
         finally:
             os.close(fd)
 
+    def wait_partition_baseline(self):
+        stable, previous = 0, None
+        while True:
+            self.budget.remaining()
+            self.healthy_processes()
+            # A commit can briefly leave the durable and native heads unaligned.
+            # Observe this within the existing phase budget, while requiring all
+            # nodes to be ready before accepting a stable partition baseline.
+            target = self.health(self.target, may_be_unready=True)
+            healthy = [self.health(operator, may_be_unready=True) for operator in self.healthy]
+            heights = [value['height'] for value in healthy]
+            stable = stable + 1 if target['height'] == previous else 0
+            previous = target['height']
+            if (stable >= 3 and target['height'] >= 1 and min(heights) >= target['height'] + 2
+                    and target['ready'] and all(value['ready'] for value in healthy)):
+                return target
+            time.sleep(0.25)
+
     def partition(self):
         before = self.proxies.snapshot()
         net_info = {}
@@ -428,16 +446,7 @@ class Experiment:
             net_info[operator['operator_id']] = [{'id': p['node_info']['id'], 'is_outbound': p['is_outbound'],
                                                  'remote_ip': p['remote_ip']} for p in peers]
         require(self.proxies.set_isolated('v003', True)['edges'] == 6, 'EXACT_SIX_EDGE_CUT')
-        stable, previous = 0, None
-        while True:
-            self.healthy_processes()
-            target = self.health(self.target)
-            heights = [self.health(operator)['height'] for operator in self.healthy]
-            stable = stable + 1 if target['height'] == previous else 0
-            previous = target['height']
-            if stable >= 3 and target['height'] >= 1 and min(heights) >= target['height'] + 2:
-                break
-            time.sleep(0.25)
+        target = self.wait_partition_baseline()
         self.base = self.control()
         require(self.base['outcome'] == 'STATUS' and not self.base['block_sync'] and not self.base['transition_pending']
                 and int(self.base['native_height']) == target['height'] and self.base['app_hash'] == target['state_hash_hex'],
