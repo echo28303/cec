@@ -8,6 +8,8 @@ package main
 
 import (
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"github.com/cometbft/cometbft/libs/log"
+	"github.com/cometbft/cometbft/libs/service"
 )
 
 func syncNativeArgumentFixture(t *testing.T) (launchOptions, []string) {
@@ -120,6 +123,161 @@ func TestSyncNativeCloseErrorRecorderPreservesLogCalls(t *testing.T) {
 	want := []syncLogEntry{{"error", "before shutdown", []interface{}{"code", 1}}, {"info", "closing", []interface{}{"code", 2}}, {"error", "close failed", []interface{}{"module", "database", "code", 3}}}
 	if !reflect.DeepEqual(entries, want) {
 		t.Fatal("native log contents or levels changed")
+	}
+}
+
+func syncClosedTCP(operation string) error {
+	return &net.OpError{Op: operation, Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}, Err: net.ErrClosed}
+}
+
+// These are the exact upstream Error sites observed in failed native run01.
+// Typed network closure covers both read and write callbacks; a lookalike
+// string, another module/site or a real storage failure is not an exception.
+func TestSyncNativeExpectedShutdownEventsPreserveOriginalLogs(t *testing.T) {
+	cases := []struct {
+		name, module, message string
+		fields                []interface{}
+	}{
+		{"pool", "blocksync", "Error stopping pool", []interface{}{"err", service.ErrAlreadyStopped}},
+		{"peer-stop", "p2p", "error while stopping peer", []interface{}{"error", service.ErrAlreadyStopped}},
+		{"rpc-listener", "", "Error serving server", []interface{}{"err", syncClosedTCP("accept")}},
+		{"peer-read", "p2p", "Stopping peer for error", []interface{}{"peer", "opaque-test-peer", "err", syncClosedTCP("read")}},
+		{"peer-write", "p2p", "Stopping peer for error", []interface{}{"peer", "opaque-test-peer", "err", syncClosedTCP("write")}},
+		{"peer-eof", "p2p", "Stopping peer for error", []interface{}{"peer", "opaque-test-peer", "err", io.EOF}},
+		{"transport", "p2p", "Stopped accept routine, as transport is closed", []interface{}{"numPeers", 0}},
+		{"switch", "p2p", "Won't start a peer - switch is not running", []interface{}{"peer", "opaque-test-peer"}},
+	}
+	for _, item := range cases {
+		t.Run(item.name, func(t *testing.T) {
+			for _, started := range []bool{false, true} {
+				var entries []syncLogEntry
+				observation := &syncNativeCloseErrors{}
+				observation.armed.Store(true)
+				observation.nodeStopping.Store(started)
+				var logger log.Logger = syncNativeLogger{inner: syncRecordingLogger{entries: &entries}, close: observation}
+				wantFields := append([]interface{}(nil), item.fields...)
+				if item.module != "" {
+					logger = logger.With("module", item.module)
+					wantFields = append([]interface{}{"module", item.module}, wantFields...)
+				}
+				logger.Error(item.message, item.fields...)
+				if observation.failed.Load() == started {
+					t.Fatal("shutdown event was exempted before Node.Stop or refused after it")
+				}
+				if !reflect.DeepEqual(entries, []syncLogEntry{{"error", item.message, wantFields}}) {
+					t.Fatal("expected shutdown log was modified or suppressed")
+				}
+			}
+		})
+	}
+}
+
+func TestSyncNativeShutdownLookalikesAndCloseFailuresRemainFatal(t *testing.T) {
+	cases := []struct {
+		name, module, message string
+		fields                []interface{}
+	}{
+		{"error-string", "blocksync", "Error stopping pool", []interface{}{"err", "already stopped"}},
+		{"error-lookalike", "blocksync", "Error stopping pool", []interface{}{"err", errors.New("already stopped")}},
+		{"not-started", "blocksync", "Error stopping pool", []interface{}{"err", service.ErrNotStarted}},
+		{"nil-error", "blocksync", "Error stopping pool", []interface{}{"err", nil}},
+		{"wrong-module", "consensus", "Error stopping pool", []interface{}{"err", service.ErrAlreadyStopped}},
+		{"wrong-message", "blocksync", "Error stopping another pool", []interface{}{"err", service.ErrAlreadyStopped}},
+		{"wrong-key", "blocksync", "Error stopping pool", []interface{}{"error", service.ErrAlreadyStopped}},
+		{"duplicate-error", "blocksync", "Error stopping pool", []interface{}{"err", service.ErrAlreadyStopped, "err", service.ErrAlreadyStopped}},
+		{"extra-field", "blocksync", "Error stopping pool", []interface{}{"err", service.ErrAlreadyStopped, "extra", true}},
+		{"truncated-field", "blocksync", "Error stopping pool", []interface{}{"err"}},
+		{"wrong-rpc-module", "rpc", "Error serving server", []interface{}{"err", syncClosedTCP("accept")}},
+		{"rpc-listener-lookalike", "", "Error serving server", []interface{}{"err", &net.OpError{Op: "accept", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}, Err: errors.New("use of closed network connection")}}},
+		{"rpc-direct-sentinel", "", "Error serving server", []interface{}{"err", net.ErrClosed}},
+		{"rpc-typed-nil-error", "", "Error serving server", []interface{}{"err", (*net.OpError)(nil)}},
+		{"rpc-wrong-operation", "", "Error serving server", []interface{}{"err", syncClosedTCP("read")}},
+		{"peer-eof-lookalike", "p2p", "Stopping peer for error", []interface{}{"peer", "opaque-test-peer", "err", errors.New("EOF")}},
+		{"peer-unexpected-eof", "p2p", "Stopping peer for error", []interface{}{"peer", "opaque-test-peer", "err", io.ErrUnexpectedEOF}},
+		{"peer-not-started", "p2p", "error while stopping peer", []interface{}{"error", service.ErrNotStarted}},
+		{"peer-count-type", "p2p", "Stopped accept routine, as transport is closed", []interface{}{"numPeers", "0"}},
+		{"peer-count-negative", "p2p", "Stopped accept routine, as transport is closed", []interface{}{"numPeers", -1}},
+		{"transport-unexpected-error", "p2p", "Stopped accept routine, as transport is closed", []interface{}{"numPeers", 0, "err", net.ErrClosed}},
+		{"switch-extra-error", "p2p", "Won't start a peer - switch is not running", []interface{}{"peer", "opaque-test-peer", "err", service.ErrAlreadyStopped}},
+		{"unknown", "", "unknown shutdown error", []interface{}{"err", service.ErrAlreadyStopped}},
+	}
+	for _, message := range []string{
+		"Error closing eventBus", "Error closing indexerService", "Error closing switch", "Error closing transport",
+		"Error closing listener", "Error closing private validator", "Prometheus HTTP server Shutdown", "Pprof HTTP server Shutdown",
+		"problem closing blockstore", "problem closing statestore", "problem closing evidencestore",
+		"error while stopped reactor", "client error during proxyAppConn.CommitSync",
+	} {
+		cases = append(cases, struct {
+			name, module, message string
+			fields                []interface{}
+		}{"native-close-" + message, "", message, []interface{}{"err", service.ErrAlreadyStopped}})
+	}
+	for _, item := range cases {
+		t.Run(item.name, func(t *testing.T) {
+			var entries []syncLogEntry
+			observation := &syncNativeCloseErrors{}
+			observation.armed.Store(true)
+			observation.nodeStopping.Store(true)
+			var logger log.Logger = syncNativeLogger{inner: syncRecordingLogger{entries: &entries}, close: observation}
+			if item.module != "" {
+				logger = logger.With("module", item.module)
+			}
+			logger.Error(item.message, item.fields...)
+			if !observation.failed.Load() || len(entries) != 1 || entries[0].level != "error" || entries[0].message != item.message {
+				t.Fatal("unexpected native error lost fatal status or original log")
+			}
+		})
+	}
+}
+
+func TestSyncNativeShutdownContextAndNetworkIdentityAreExact(t *testing.T) {
+	for _, prefix := range [][]interface{}{
+		{"module", "p2p", "module", "p2p"}, {"module", 1}, {"module"},
+		{1, "p2p"}, {"module", "p2p", "err", io.EOF}, {"module", "p2p", "peer", "opaque-test-peer"},
+	} {
+		var entries []syncLogEntry
+		observation := &syncNativeCloseErrors{}
+		observation.armed.Store(true)
+		observation.nodeStopping.Store(true)
+		logger := syncNativeLogger{inner: syncRecordingLogger{entries: &entries}, close: observation}
+		logger.With(prefix...).Error("Stopping peer for error", "peer", "opaque-test-peer", "err", io.EOF)
+		if !observation.failed.Load() || len(entries) != 1 {
+			t.Fatal("ambiguous logger context became a shutdown exception")
+		}
+	}
+	for _, mutate := range []func(*net.OpError){
+		func(e *net.OpError) { e.Op = "dial" },
+		func(e *net.OpError) { e.Net = "udp" },
+		func(e *net.OpError) { e.Addr = nil },
+		func(e *net.OpError) { e.Addr = (*net.TCPAddr)(nil) },
+		func(e *net.OpError) { e.Addr = &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 12345} },
+		func(e *net.OpError) { e.Addr = &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0} },
+		func(e *net.OpError) { e.Source = &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 12345} },
+		func(e *net.OpError) { e.Source = (*net.TCPAddr)(nil) },
+	} {
+		err := syncClosedTCP("accept").(*net.OpError)
+		mutate(err)
+		if expectedNativeClosedTCP(err, "accept") {
+			t.Fatal("another operation/network/address became a listener-close exception")
+		}
+	}
+}
+
+func TestSyncNativeLateExpectedClosureDoesNotClearFatalState(t *testing.T) {
+	var entries []syncLogEntry
+	observation := &syncNativeCloseErrors{}
+	observation.armed.Store(true)
+	observation.nodeStopping.Store(true)
+	logger := syncNativeLogger{inner: syncRecordingLogger{entries: &entries}, close: observation}
+	// A late RPC Serve completion is still expected after Node.Stop returned.
+	logger.Error("Error serving server", "err", syncClosedTCP("accept"))
+	if observation.failed.Load() {
+		t.Fatal("late native listener closure poisoned a later close phase")
+	}
+	logger.Error("problem closing statestore", "err", errors.New("test close error"))
+	logger.Error("Error serving server", "err", syncClosedTCP("accept"))
+	if !observation.failed.Load() || len(entries) != 3 {
+		t.Fatal("later benign shutdown event erased a real close failure")
 	}
 }
 

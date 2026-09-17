@@ -31,15 +31,15 @@ ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().pa
 SCHEMA = ROOT / "crates/cec-lab/schemas/network-input.schema.json"
 SCHEMA_PYTHON = ROOT / ".local/schema-venv/bin/python"
 MAX_RESPONSE = 32 * 1024 * 1024
-# New reference runs require reviewed sync-candidate-02 around the same native
+# New reference runs require reviewed sync-candidate-05 around the same native
 # engine. Historical runs retain their original frozen driver/candidate pins.
 # A caller-selected executable hash is not a trust anchor.
-GUARD_CANDIDATE_SHA256 = "48b3159aa48f240ed90caf83e50359c0112362c2e99e9bf3ddb092941efa1994"
-GUARD_BINARY_SHA256 = "f6a85d6872025ea32368a8a8357f226751849e4dd716a301ce63955d54939c02"
+GUARD_CANDIDATE_SHA256 = "48adab4387c976516edb8ee40424058dad9b99141326c4b49760cb6b8ffd570b"
+GUARD_BINARY_SHA256 = "5beefac79d05f95bf5359e6df544ce9cd162f890ff6c9e3d4e9af7ac9e6ed1e7"
 GUARD_ORIGINAL_LOCK_SHA256 = "e2baac2cf25f770403d8f7808b877fd1809cd3f9efa146680126a0320b88a097"
 GUARD_ORIGINAL_BINARY_SHA256 = "7208bc199d77a540652ae511eb7bb3d416b9bc3c9e495fd672f6fca6c8ae078c"
 GUARD_UPSTREAM_COMMIT = "94d77f9f51a72e2b7d832798859f6222f08028f8"
-DEFAULT_GUARD_CANDIDATE = ROOT.parent / "cec-support/evidence/native-guard/sync-candidate-02/candidate-lock.json"
+DEFAULT_GUARD_CANDIDATE = ROOT.parent / "cec-support/evidence/native-guard/sync-candidate-05/candidate-lock.json"
 GUARD_NATIVE_SYNC_CONTROL = {"schema": "cec-native-sync-control-v0", "socket_name": "sync-control.sock",
                              "status_epoch_barrier": True, "lifecycle": "guarded-same-inode-self-exec-v0"}
 MAX_GUARD_JOURNAL = 64 * 1024 * 1024
@@ -1362,7 +1362,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--engine", default=str(ROOT / ".local/bin/cometbft-v0.38.26-cec-p0-deps"))
     parser.add_argument("--engine-guard-candidate", type=Path,
-                        help="reviewed candidate lock for fresh init or doctor without --run (default: retained sync-candidate-02); no unguarded fallback or existing key import")
+                        help="reviewed candidate lock for fresh init or doctor without --run (default: retained sync-candidate-05); no unguarded fallback or existing key import")
     parser.add_argument("--native-peer-proxies", action="store_true",
                         help="fresh n4 finite experiment only: freeze 12 native P2P proxy routes; a separate owning harness must attach listeners before start")
     parser.add_argument("--helper", default=str(ROOT / ".local/bin/cec-engine-observer"))

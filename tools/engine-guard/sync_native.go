@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"strconv"
@@ -19,20 +20,27 @@ import (
 	"time"
 
 	"github.com/cometbft/cometbft/libs/log"
+	"github.com/cometbft/cometbft/libs/service"
 	"github.com/cometbft/cometbft/node"
 )
 
 // Node.OnStop reports several child/database failures only through Logger.
-// Observe those unchanged Error calls while shutdown is armed. No pre-close
-// error, message, field or level is changed, suppressed, or reclassified.
+// Observe those unchanged Error calls while shutdown is armed. A small set of
+// exact native transport/already-stopped events is expected after Node.Stop is
+// initiated. Every other Error remains fatal, including all store/child-close
+// failures. The logger's original calls, contents and levels are unchanged.
 type syncNativeCloseErrors struct {
-	armed  atomic.Bool
-	failed atomic.Bool
+	armed        atomic.Bool
+	nodeStopping atomic.Bool
+	failed       atomic.Bool
 }
 
 type syncNativeLogger struct {
-	inner log.Logger
-	close *syncNativeCloseErrors
+	inner          log.Logger
+	close          *syncNativeCloseErrors
+	module         string
+	moduleSet      bool
+	invalidContext bool
 }
 
 func (logger syncNativeLogger) Debug(message string, fields ...interface{}) {
@@ -42,13 +50,89 @@ func (logger syncNativeLogger) Info(message string, fields ...interface{}) {
 	logger.inner.Info(message, fields...)
 }
 func (logger syncNativeLogger) Error(message string, fields ...interface{}) {
-	if logger.close.armed.Load() {
+	if logger.close.armed.Load() && !logger.expectedShutdown(message, fields) {
 		logger.close.failed.Store(true)
 	}
 	logger.inner.Error(message, fields...)
 }
 func (logger syncNativeLogger) With(fields ...interface{}) log.Logger {
-	return syncNativeLogger{inner: logger.inner.With(fields...), close: logger.close}
+	logger.inner = logger.inner.With(fields...)
+	if len(fields)%2 != 0 {
+		logger.invalidContext = true
+	}
+	for index := 0; index+1 < len(fields); index += 2 {
+		key, ok := fields[index].(string)
+		if !ok {
+			logger.invalidContext = true
+			continue
+		}
+		if key == "module" {
+			module, ok := fields[index+1].(string)
+			if !ok || logger.moduleSet {
+				logger.invalidContext = true
+			}
+			logger.module, logger.moduleSet = module, true
+		} else {
+			// The reviewed exceptions use the root logger or its single
+			// module prefix, never additional/shadowing contextual fields.
+			logger.invalidContext = true
+		}
+	}
+	return logger
+}
+
+// Match the pinned upstream call sites and native typed sentinels, never error
+// text. The nodeStopping latch intentionally remains set after Stop returns:
+// RPC Serve and peer goroutines can report normal closure in a later phase.
+func (logger syncNativeLogger) expectedShutdown(message string, fields []interface{}) bool {
+	if !logger.close.nodeStopping.Load() || logger.invalidContext {
+		return false
+	}
+	shape := func(keys ...string) bool {
+		if len(fields) != 2*len(keys) {
+			return false
+		}
+		for index, key := range keys {
+			if actual, ok := fields[2*index].(string); !ok || actual != key {
+				return false
+			}
+		}
+		return true
+	}
+	errorAt := func(index int) error {
+		value, _ := fields[index].(error)
+		return value
+	}
+	switch {
+	case logger.module == "blocksync" && message == "Error stopping pool" && shape("err"):
+		return errorAt(1) == service.ErrAlreadyStopped
+	case logger.module == "p2p" && message == "error while stopping peer" && shape("error"):
+		return errorAt(1) == service.ErrAlreadyStopped
+	case !logger.moduleSet && message == "Error serving server" && shape("err"):
+		return expectedNativeClosedTCP(errorAt(1), "accept")
+	case logger.module == "p2p" && message == "Stopping peer for error" && shape("peer", "err"):
+		err := errorAt(3)
+		return err == io.EOF || expectedNativeClosedTCP(err, "read") || expectedNativeClosedTCP(err, "write")
+	case logger.module == "p2p" && message == "Stopped accept routine, as transport is closed" && shape("numPeers"):
+		count, ok := fields[1].(int)
+		return ok && count >= 0
+	case logger.module == "p2p" && message == "Won't start a peer - switch is not running" && shape("peer"):
+		return true
+	default:
+		return false
+	}
+}
+
+func expectedNativeClosedTCP(err error, operation string) bool {
+	op, ok := err.(*net.OpError)
+	if !ok || op == nil || op.Op != operation || op.Net != "tcp" || !errors.Is(op.Err, net.ErrClosed) {
+		return false
+	}
+	loopback := func(address net.Addr) bool {
+		tcp, ok := address.(*net.TCPAddr)
+		return ok && tcp != nil && tcp.IP.IsLoopback() && tcp.Port > 0 && tcp.Port <= 65535
+	}
+	return loopback(op.Addr) && (op.Source == nil || loopback(op.Source))
 }
 
 // The stop deadline is independent of the restart deadline. Clearing a stale
@@ -292,6 +376,7 @@ func (steps *syncNativeSteps) quiesceControl() error {
 func (steps *syncNativeSteps) stopNode() error {
 	return steps.phase(func() error {
 		if steps.node.IsRunning() {
+			steps.errors.nodeStopping.Store(true)
 			return steps.node.Stop()
 		}
 		return nil

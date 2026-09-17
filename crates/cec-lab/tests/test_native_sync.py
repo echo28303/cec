@@ -43,6 +43,18 @@ class OracleTests(unittest.TestCase):
         with self.assertRaises(runner.SyncFailure):
             runner.validate_control(dict(reply, extra=True), request)
 
+    def test_busy_response_has_no_verified_head_or_status_barrier(self):
+        request, reply = self.control()
+        busy = dict(reply, outcome='BUSY', code='VERIFIER_OCCUPIED', control_epoch='0',
+                    native_height='0', block_id_hash='', app_hash='')
+        self.assertEqual(runner.validate_control(busy, request), busy)
+        self.assertEqual(runner.validate_control(dict(busy, control_epoch='7'), request)['outcome'], 'BUSY')
+        for key, value in [('native_height', '4'), ('app_hash', '88' * 32),
+                           ('block_id_hash', '77' * 32), ('block_sync', True),
+                           ('transition_pending', True), ('code', 'STOPPING')]:
+            with self.subTest(key=key), self.assertRaises(runner.SyncFailure):
+                runner.validate_control(dict(busy, **{key: value}), request)
+
     def test_native_blocksync_requires_commit_before_first_nonzero_switch(self):
         accepted = {'_msg': 'CEC_NATIVE_SYNC_ACCEPTED'}
         commit = {'_msg': 'committed state', 'module': 'state', 'level': 'info', 'height': 5}
@@ -100,6 +112,65 @@ class OracleTests(unittest.TestCase):
         for key, value in [('TimeoutStopUSec', '40s'), ('RuntimeMaxUSec', 'infinity'), ('KillMode', 'process')]:
             with self.assertRaises(runner.SyncFailure):
                 runner.validate_service(dict(properties, **{key: value}), kernel, 123, properties['Id'], properties['ControlGroup'], list(range(12)))
+
+
+class ControlBusyTests(unittest.TestCase):
+    def experiment(self, responses, *, phase_seconds=35):
+        now = [0.0]
+        experiment = object.__new__(runner.Experiment)
+        experiment.budget = runner.Budget(lambda: now[0])
+        experiment.budget.enter(phase_seconds)
+        experiment.healthy_processes = Mock()
+        experiment.control_observations = []
+        request, status = OracleTests().control()
+        busy = dict(status, outcome='BUSY', code='VERIFIER_OCCUPIED', control_epoch='0',
+                    native_height='0', block_id_hash='', app_hash='')
+        refused = dict(status, outcome='REFUSED', code='IDENTITY_OR_SESSION')
+        values = {'BUSY': busy, 'STATUS': status, 'REFUSED': refused,
+                  'BAD': dict(busy, native_height='4')}
+        calls = []
+
+        def exchange(nonce, until):
+            self.assertEqual(nonce, '66' * 32)
+            calls.append(until)
+            key = responses[min(len(calls) - 1, len(responses) - 1)]
+            return runner.validate_control(values[key], request)
+
+        experiment.control_exchange = exchange
+        return experiment, now, calls
+
+    def poll(self, experiment, now):
+        with patch.object(runner.time, 'monotonic', side_effect=lambda: now[0]), \
+             patch.object(runner.time, 'sleep', side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds)):
+            return experiment.control('66' * 32)
+
+    def test_busy_retries_keep_original_io_deadline_and_require_real_status(self):
+        experiment, now, calls = self.experiment(['BUSY', 'BUSY', 'STATUS'])
+        result = self.poll(experiment, now)
+        self.assertEqual((result['outcome'], result['control_epoch']), ('STATUS', '1'))
+        self.assertEqual(calls, [2, 2, 2])
+        self.assertEqual([row['reply']['outcome'] for row in experiment.control_observations],
+                         ['BUSY', 'BUSY', 'STATUS'])
+
+    def test_persistent_busy_preserves_both_io_and_phase_deadlines(self):
+        for phase in [35, 1]:
+            with self.subTest(phase=phase):
+                experiment, now, calls = self.experiment(['BUSY'], phase_seconds=phase)
+                with self.assertRaisesRegex(runner.SyncFailure,
+                        'CONTROL_IO_DEADLINE' if phase == 35 else 'NATIVE_SYNC_PHASE_DEADLINE'):
+                    self.poll(experiment, now)
+                self.assertEqual(now[0], min(2, phase))
+                self.assertEqual(set(calls), {min(2, phase)})
+                self.assertLessEqual(len(calls), 101)
+
+    def test_malformed_busy_is_fatal_and_refusal_is_returned_without_retry(self):
+        experiment, now, calls = self.experiment(['BAD', 'STATUS'])
+        with self.assertRaisesRegex(runner.SyncFailure, 'CONTROL_BUSY_HAS_NO_NATIVE_STATE'):
+            self.poll(experiment, now)
+        self.assertEqual(calls, [2])
+        experiment, now, calls = self.experiment(['REFUSED', 'STATUS'])
+        self.assertEqual(self.poll(experiment, now)['outcome'], 'REFUSED')
+        self.assertEqual(calls, [2])
 
 
 class ReadinessTests(unittest.TestCase):

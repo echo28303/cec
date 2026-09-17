@@ -24,14 +24,14 @@ import uuid
 ROOT = Path(os.environ.get('CEC_LAB_REPOSITORY', str(Path(__file__).resolve().parents[3]))).resolve()
 os.environ['CEC_LAB_REPOSITORY'] = str(ROOT)
 sys.dont_write_bytecode = True
-DRIVER = '8c7e2606472cbc0727aaf211e05e1ade0a6db627bfc077d4dadc221906ca55d1'
+DRIVER = '87066a7e9c67f9752b9c95dc06107d6d8fd9a676fb811a2ffa8f144c981b19b6'
 COLD = '8f797eaeed98895c945c2214356028f3811a932a43355b0c7fd6f0c0e4f3ecbf'
 OWNERSHIP = 'fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c'
 COMMANDS = '23e013b192672be5b6e57eba1cd6c047dc0f40fbeb1761a7877368266c7b7b17'
 PROXY = '3475bd0924f70a05639b7db988888594232b95e18e420633adc27b9ba6d4d319'
-CANDIDATE = '48b3159aa48f240ed90caf83e50359c0112362c2e99e9bf3ddb092941efa1994'
-WALLET_HELPER = '88d0309dba610c8f7bf0316c1c1f7e7ee54dd4cc21aef2cec0adadd71d5049f9'
-NATIVE_AUDITOR = 'a6df4cfe08bd24ff75c09d53d8d4c9ceccd2863df48cadb33c2af68c83cfc105'
+CANDIDATE = '48adab4387c976516edb8ee40424058dad9b99141326c4b49760cb6b8ffd570b'
+WALLET_HELPER = 'ec439de5b7bc3a4918ade126684eb9b549a6e69b826199f4d72bed5a63c36cbe'
+NATIVE_AUDITOR = '07e7928e32b183298ebee4d7c1bae1634722f91eed14f934081f4c2eb86a6208'
 BINARIES = {'node': '77c8446134d82505e4d8d5df5f8a033292423b5979763b825ac0b1d5d0fc1b99', 'wallet': '5d87f5206a24502045b8d80093ed7d63eeb49a4198dfedcca183a81eaa71e679', 'generator': 'e205664bae7ff91f8ae3be2bc66ac005b813510ea6f0a616066385c10dc466a8'}
 
 class SyncFailure(Exception):
@@ -67,9 +67,15 @@ def validate_control(reply, request):
     canonical_number(reply['control_epoch'], 2 ** 64 - 1)
     canonical_number(reply['native_height'], 2 ** 63 - 1)
     require(all((reply[k] == '' or hex_string(reply[k], 64) for k in ['block_id_hash', 'app_hash'])), 'CONTROL_RESPONSE_HASH')
-    require((reply['outcome'], reply['code']) in [('STATUS', 'OK'), ('REFUSED', 'IDENTITY_OR_SESSION')], 'CONTROL_STATUS_OUTCOME')
+    require((reply['outcome'], reply['code']) in [('STATUS', 'OK'), ('REFUSED', 'IDENTITY_OR_SESSION'),
+                                                ('BUSY', 'VERIFIER_OCCUPIED')], 'CONTROL_STATUS_OUTCOME')
     if reply['outcome'] == 'STATUS':
         require(int(reply['control_epoch']) > 0, 'CONTROL_STATUS_ZERO_EPOCH')
+    if reply['outcome'] == 'BUSY':
+        # The unbuffered verifier has not inspected native state or established
+        # a status barrier. Its atomic epoch is only an observation, not proof.
+        require(reply['native_height'] == '0' and reply['block_id_hash'] == '' and reply['app_hash'] == ''
+                and not reply['block_sync'] and not reply['transition_pending'], 'CONTROL_BUSY_HAS_NO_NATIVE_STATE')
     return reply
 
 def join_trace(requests, accepted, run_id, height, hint_hashes):
@@ -208,6 +214,7 @@ class Experiment:
         self.commands = command_module.Commands(cold, directory)
         self.proxy_module, self.proxies = proxy_module, None
         self.calls, self.call_bytes, self.history_bytes = 0, 0, 0
+        self.control_observations = []
         self.stages, self.observations = [], []
         self.fds, self.cleanup_observations = [], []
         self.helper_index = 0
@@ -377,6 +384,24 @@ class Experiment:
                 'executable_device': executable.st_dev, 'executable_inode': executable.st_ino}
 
     def control(self, nonce=''):
+        # All attempts share the original two-second I/O deadline and the
+        # current phase budget. Only the exact non-barrier BUSY is retryable.
+        until = time.monotonic() + min(2, self.budget.remaining())
+        while True:
+            self.budget.remaining()
+            require(time.monotonic() < until, 'CONTROL_IO_DEADLINE')
+            self.healthy_processes()
+            reply = self.control_exchange(nonce, until)
+            require(len(self.control_observations) < 512, 'CONTROL_OBSERVATION_BOUND')
+            self.control_observations.append({'elapsed_seconds': time.monotonic() - self.budget.started,
+                                              'reply': reply})
+            self.budget.remaining()
+            require(time.monotonic() < until, 'CONTROL_IO_DEADLINE')
+            if reply['outcome'] != 'BUSY':
+                return reply
+            time.sleep(min(0.02, max(0, until - time.monotonic())))
+
+    def control_exchange(self, nonce, until):
         directory = self.run.path / self.target['native_guard_directory']
         self.cold.private(directory, True)
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -391,13 +416,17 @@ class Experiment:
                        'request_id': uuid.uuid4().hex, 'session_nonce': nonce}
             raw = self.cold.encoded(request)
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-                until = time.monotonic() + min(2, self.budget.remaining())
-                connection.settimeout(max(0.001, until - time.monotonic()))
+                remaining = until - time.monotonic()
+                require(remaining > 0, 'CONTROL_IO_DEADLINE')
+                connection.settimeout(remaining)
                 connection.connect(path)
                 pid, uid, _ = struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                 after = os.lstat(path)
                 require(pid == self.target_record['pid'] and uid == os.getuid()
                         and (before.st_dev, before.st_ino) == (after.st_dev, after.st_ino), 'CONTROL_PEER_AUTHENTICATION')
+                remaining = until - time.monotonic()
+                require(remaining > 0, 'CONTROL_IO_DEADLINE')
+                connection.settimeout(remaining)
                 connection.sendall(struct.pack('>I', len(raw)) + raw)
                 def read_exact(length):
                     out = bytearray()
@@ -795,6 +824,7 @@ def main():
                          'heavy_workers': 12, 'node_engine_workers': 8, 'proxy_selector_threads': 1,
                          'helper_rayon_threads': 1, 'nested_observer_go_threads': 2,
                          'replay_heights': 128, 'replay_total_bytes': 64 * 1024 * 1024,
+                         'control_call_seconds': 2, 'control_reply_observation_limit': 512,
                          'coordinator_cycle_seconds': 60, 'native_lifecycle_seconds': 15,
                          'sampled_height_stop_is_not_literal_native_commit_cap': True}}
     cleaning = False
@@ -862,6 +892,7 @@ def main():
             result['all_recorded_direct_children_reaped'] = all(p.poll() is not None for p, _ in experiment.owned.children)
             result['all_helper_groups_stopped'] = all(p.returncode is not None for p, _ in experiment.commands.children)
             experiment.save('health-observations.json', experiment.observations)
+            experiment.save('control-observations.json', experiment.control_observations)
             experiment.save('result.json', result)
     print(json.dumps({'status': result['status'], 'run_id': result['run_id'], 'result': str(directory / 'result.json')}))
     return 0 if result['status'] == 'PASS' else 1

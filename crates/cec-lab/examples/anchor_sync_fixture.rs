@@ -28,7 +28,7 @@ const NO_FOLLOW: i32 = 0o400000;
 const NONBLOCK: i32 = 0o4000;
 const DIRECTORY: i32 = 0o200000;
 const MAX_GUARD: usize = 64 * 1024 * 1024;
-const CANDIDATE: &str = "48b3159aa48f240ed90caf83e50359c0112362c2e99e9bf3ddb092941efa1994";
+const CANDIDATE: &str = "48adab4387c976516edb8ee40424058dad9b99141326c4b49760cb6b8ffd570b";
 type Result<T> = std::result::Result<T, &'static str>;
 type Image = BTreeMap<(u8, Vec<u8>), Vec<u8>>;
 #[derive(Deserialize)]

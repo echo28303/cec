@@ -45,12 +45,21 @@ func syncSocketFixture(t *testing.T) (*syncTestNative, *guard) {
 
 func syncSocketRequest(t *testing.T, path string, request map[string]interface{}) syncResponse {
 	t.Helper()
-	connection, err := net.DialTimeout("unix", path, time.Second)
+	return syncSocketRequestUntil(t, path, request, time.Now().Add(3*time.Second))
+}
+
+func syncSocketRequestUntil(t *testing.T, path string, request map[string]interface{}, deadline time.Time) syncResponse {
+	t.Helper()
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		t.Fatal("synthetic control absolute deadline expired")
+	}
+	connection, err := net.DialTimeout("unix", path, min(time.Second, remaining))
 	if err != nil {
 		t.Fatal("synthetic control connection failed")
 	}
 	defer connection.Close()
-	if connection.SetDeadline(time.Now().Add(3*time.Second)) != nil || writeSyncFrame(connection, syncEncodeTest(t, request), syncMaxRequestBytes) != nil {
+	if connection.SetDeadline(deadline) != nil || writeSyncFrame(connection, syncEncodeTest(t, request), syncMaxRequestBytes) != nil {
 		t.Fatal("synthetic control request failed")
 	}
 	raw, err := readSyncFrame(connection, syncMaxResponseBytes)
@@ -61,6 +70,25 @@ func syncSocketRequest(t *testing.T, path string, request map[string]interface{}
 	return response
 }
 
+// This helper is only for STATUS exchanges whose exact prior epoch is known.
+// BUSY is not a status barrier and cannot update the expected epoch/session.
+func syncSocketStatusUntil(t *testing.T, path string, request map[string]interface{}, control *nativeSyncControl, epoch string, deadline time.Time) syncResponse {
+	t.Helper()
+	for {
+		response := syncSocketRequestUntil(t, path, request, deadline)
+		if response.Outcome != "BUSY" {
+			return response
+		}
+		want := syncResponse{Schema: syncControlSchema, syncContext: control.context,
+			RequestID: request["request_id"].(string), SessionNonce: control.nonce,
+			ControlEpoch: epoch, Outcome: "BUSY", Code: "VERIFIER_OCCUPIED", NativeHeight: "0"}
+		if response != want || !time.Now().Before(deadline) {
+			t.Fatal("unexpected busy response or absolute status deadline expired")
+		}
+		time.Sleep(min(time.Millisecond, time.Until(deadline)))
+	}
+}
+
 func TestSyncSocketOwnerStatusAndVerifiedCleanup(t *testing.T) {
 	fixture, g := syncSocketFixture(t)
 	server, err := startNativeSyncServer(fixture.control, g)
@@ -69,12 +97,15 @@ func TestSyncSocketOwnerStatusAndVerifiedCleanup(t *testing.T) {
 	}
 	defer func() { _ = server.Quiesce(); server.Wait() }()
 	request := syncTestRequest(t, "status")
-	response := syncSocketRequest(t, server.path, request)
-	if response.Outcome != "STATUS" || response.Code != "OK" || response.ControlEpoch != "1" || response.SessionNonce != fixture.control.nonce || response.syncContext != fixture.control.context {
+	// The unbuffered native verifier intentionally reports BUSY rather than
+	// queueing before its goroutine is scheduled. Wait only for that exact
+	// startup response, under the original three-second exchange deadline.
+	response := syncSocketStatusUntil(t, server.path, request, fixture.control, "0", time.Now().Add(3*time.Second))
+	if response.Schema != syncControlSchema || response.RequestID != request["request_id"] || response.Outcome != "STATUS" || response.Code != "OK" || response.ControlEpoch != "1" || response.SessionNonce != fixture.control.nonce || response.syncContext != fixture.control.context {
 		t.Fatal("status did not bind owner context and current session")
 	}
 	request["session_nonce"] = strings.Repeat("77", 32)
-	if response = syncSocketRequest(t, server.path, request); response.Outcome != "REFUSED" || response.Code != "IDENTITY_OR_SESSION" {
+	if response = syncSocketStatusUntil(t, server.path, request, fixture.control, "1", time.Now().Add(3*time.Second)); response.Outcome != "REFUSED" || response.Code != "IDENTITY_OR_SESSION" || response.ControlEpoch != "1" || response.syncContext != fixture.control.context || response.SessionNonce != fixture.control.nonce {
 		t.Fatal("stale process-image session accepted")
 	}
 	logical := filepath.Join(g.id.GuardDirectory, syncControlSocketName)

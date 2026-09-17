@@ -20,7 +20,7 @@ import (
 	"testing"
 )
 
-const nativeSyncAuditCandidate = "48b3159aa48f240ed90caf83e50359c0112362c2e99e9bf3ddb092941efa1994"
+const nativeSyncAuditCandidate = "48adab4387c976516edb8ee40424058dad9b99141326c4b49760cb6b8ffd570b"
 const nativeSyncAuditLocal = "/media/echo/WD4TB1/privacy_coin/cec/.local"
 
 var nativeSyncAuditInput = flag.String("cec-native-sync-audit-input", "", "private bounded test job")
