@@ -94,6 +94,23 @@ class Fixtures(unittest.TestCase):
 
 
 class InputsAndResources(Fixtures):
+    def test_available_ram_requires_the_full_cap_plus_host_headroom(self):
+        boundary = (load.MEMORY + 16 * 1024**3) // 1024
+        path = self.put('meminfo', f'MemAvailable: {boundary} kB\n')
+        self.assertEqual(load.host_ram_headroom(path), {
+            'available_bytes': boundary * 1024, 'workload_limit_bytes': load.MEMORY,
+            'required_headroom_bytes': 16 * 1024**3})
+        path.write_text(f'MemAvailable: {boundary - 1} kB\n')
+        self.expect('HOST_AVAILABLE_RAM_HEADROOM', load.host_ram_headroom, path)
+
+    def test_available_ram_missing_duplicate_and_overflow_fail_closed(self):
+        for value in ['', 'MemAvailable: 64 GB\n',
+                      'MemAvailable: 100000000 kB\nMemAvailable: 100000000 kB\n']:
+            path = self.put('meminfo', value)
+            self.expect('HOST_AVAILABLE_RAM_UNAVAILABLE', load.host_ram_headroom, path)
+        path.write_text(f'MemAvailable: {2**64} kB\n')
+        self.expect('HOST_AVAILABLE_RAM_HEADROOM', load.host_ram_headroom, path)
+
     def test_swap_property_and_effective_kernel_control_are_both_required(self):
         unit, _, _, leaf, args = self.kernel()
         args['properties']['MemorySwapMax'] = 'infinity'

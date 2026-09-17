@@ -27,9 +27,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT.parent / 'cec-support'
 LIFECYCLE_SHA = 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8'
 SCENARIO_SHA = 'bff97a0e7235a5653427943af59d3997d6ec3da088446a7d42d8e605309c9f06'
-LAB_SHA = '8c7e2606472cbc0727aaf211e05e1ade0a6db627bfc077d4dadc221906ca55d1'
-GUARD_CANDIDATE_SHA = '48b3159aa48f240ed90caf83e50359c0112362c2e99e9bf3ddb092941efa1994'
-GUARD_BINARY_SHA = 'f6a85d6872025ea32368a8a8357f226751849e4dd716a301ce63955d54939c02'
+LAB_SHA = '87066a7e9c67f9752b9c95dc06107d6d8fd9a676fb811a2ffa8f144c981b19b6'
+GUARD_CANDIDATE_SHA = '48adab4387c976516edb8ee40424058dad9b99141326c4b49760cb6b8ffd570b'
+GUARD_BINARY_SHA = '5beefac79d05f95bf5359e6df544ce9cd162f890ff6c9e3d4e9af7ac9e6ed1e7'
 SUBPROCESS_SHA = 'baa9f9138d8d20df6284f67e7d2e790f847f65e2c5370de322d54cccd737f2d9'
 PYTHON_EXECUTABLE_SHA = 'e50d468e8b0adfb05733f5b87b3cff34829c4a8c1aea50c865aa8bdfe4bb150f'
 GNU_TIME_SHA = '3b11dec50514a8473e9f6efa7a34d584d0657538c09988f61b72d38ad4991a10'
@@ -740,6 +740,16 @@ def unified_cgroup(path):
     relative = value[3:]
     require('..' not in Path(relative).parts and relative.startswith('/'), 'CGROUP_PATH')
     return relative
+
+
+def host_ram_headroom(meminfo=Path('/proc/meminfo')):
+    value = text(meminfo, 16384)
+    available = re.findall(r'^MemAvailable:\s+([0-9]+) kB$', value, re.MULTILINE)
+    require(len(available) == 1, 'HOST_AVAILABLE_RAM_UNAVAILABLE')
+    available = int(available[0]) * 1024
+    require(MEMORY + 16 * 1024**3 <= available <= 2**64 - 1, 'HOST_AVAILABLE_RAM_HEADROOM')
+    return {'available_bytes': available, 'workload_limit_bytes': MEMORY,
+            'required_headroom_bytes': 16 * 1024**3}
 
 
 def resource_contract(unit, *, properties=None, proc=Path('/proc'), cgroups=Path('/sys/fs/cgroup'),
@@ -1530,6 +1540,7 @@ def persist_final_accounting(lab, directory, result, observed):
 def execute(common, args, accounting):
     unit = 'cec-bench-concurrent-' + args.name + '.service'
     machine = topology()
+    host_ram = host_ram_headroom()
     contract = resource_contract(unit, io_mode=args.cgroup_io_mode)
     os.sched_setaffinity(0, DRIVER_CPUS)
     require(frozenset(os.sched_getaffinity(0)) == DRIVER_CPUS, 'DRIVER_CPU_MASK_REQUIRED')
@@ -1557,6 +1568,7 @@ def execute(common, args, accounting):
                   'cgroup_io_mode': args.cgroup_io_mode,
                   'workload_sha256': sha(args.workload), 'supervisor_sha256': sha(Path(__file__)),
                   'freezes': freezes, 'validated_resource_settings': resources, 'cpu_topology': machine,
+                  'host_ram_before': host_ram,
                   'resource_contract_before': contract, 'scope': 'Excluded finite concurrent calibration; no capacity or A5 claim.'}
         lab.write_new(directory / 'result.json', lab.encoded(result))
         try:
