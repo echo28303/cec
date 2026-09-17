@@ -1,0 +1,479 @@
+//! Two bounded observer roles, genuine production sender, separate evidence schema.
+use super::*;
+use std::collections::VecDeque;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+};
+
+mod records;
+mod workers;
+use records::*;
+use workers::*;
+#[cfg(test)]
+mod tests;
+
+const COUNT: usize = 12;
+const SPACING_NS: u64 = 5_000_000_000;
+const ACTION_NS: u64 = 120_000_000_000;
+const DRAIN_NS: u64 = 120_000_000_000;
+const TICK: Duration = Duration::from_millis(20);
+const EVENT_QUEUE: usize = 128;
+const MAX_RECORD: usize = 64 * 1024;
+const MAX_JOURNAL: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    RealWallet,
+    ConsensusOnly,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConcurrentPlan {
+    schema: String,
+    reference_plan_file: PathBuf,
+    kind: Kind,
+    measured_actions: usize,
+    arrival_interval_ms: u64,
+    drain_seconds: u64,
+    artifact_poll_interval_ms: u64,
+    history_poll_interval_ms: u64,
+    observer_roles: usize,
+    retry_rounds: u8,
+}
+impl ConcurrentPlan {
+    fn shape(&self) -> Result<()> {
+        require(
+            self.schema == "cec-concurrent-load-plan-v1"
+                && self.measured_actions == COUNT
+                && self.arrival_interval_ms == 5000
+                && self.drain_seconds == 120
+                && self.artifact_poll_interval_ms == 1000
+                && self.history_poll_interval_ms == 1000
+                && self.observer_roles == 2
+                && self.retry_rounds == 2,
+            "CONCURRENT_CALIBRATION_PLAN",
+        )
+    }
+    fn validate(&self, run: &Run) -> Result<()> {
+        self.shape()?;
+        require(
+            run.plan.actions.len() == COUNT + 1
+                && run.plan.actions[0].sample == Sample::Warmup
+                && run.plan.actions[1..]
+                    .iter()
+                    .all(|a| a.sample == Sample::Measured && a.depends_on.is_none())
+                && run.plan.actions.iter().all(|a| a.deadline_seconds == 120)
+                && run.plan.max_polls_per_action == 120
+                && run.plan.artifact_timeout_ms == 2000
+                && run.plan.poll_interval_ms == 1000
+                && run.plan.max_exact_retries == 2,
+            "CONCURRENT_POPULATION",
+        )?;
+        let mut wallets = BTreeSet::new();
+        let mut keyrings = BTreeSet::new();
+        let mut caches = BTreeSet::new();
+        require(
+            run.configs.len() == 2 * (COUNT + 1),
+            "CONCURRENT_DISTINCT_CONFIGS",
+        )?;
+        for config in run.configs.values() {
+            require(
+                config.proof_threads == 2
+                    && wallets.insert(&config.wallet_dir)
+                    && keyrings.insert(&config.keyring_dir)
+                    && caches.insert(&config.history_cache),
+                "CONCURRENT_DISTINCT_PRIVATE_PATHS",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    start: u64,
+    end: u64,
+    stop: u64,
+}
+impl Window {
+    fn new(start: u64) -> Result<Self> {
+        let end = start
+            .checked_add(COUNT as u64 * SPACING_NS)
+            .ok_or(Failure("CLOCK_BOUND"))?;
+        Ok(Self {
+            start,
+            end,
+            stop: end.checked_add(DRAIN_NS).ok_or(Failure("CLOCK_BOUND"))?,
+        })
+    }
+    fn scheduled(self, index: usize) -> Result<u64> {
+        require((1..=COUNT).contains(&index), "ACTION_INDEX")?;
+        self.start
+            .checked_add((index as u64 - 1) * SPACING_NS)
+            .ok_or(Failure("CLOCK_BOUND"))
+    }
+    fn deadline(self, index: usize) -> Result<u64> {
+        Ok(self
+            .scheduled(index)?
+            .checked_add(ACTION_NS)
+            .ok_or(Failure("CLOCK_BOUND"))?
+            .min(self.stop))
+    }
+}
+
+fn pause_until(origin: Instant, until: u64, cancelled: &AtomicBool) -> bool {
+    while !cancelled.load(Ordering::SeqCst) && ns(origin) < until {
+        thread::sleep(TICK.min(Duration::from_nanos(until - ns(origin).min(until))));
+    }
+    !cancelled.load(Ordering::SeqCst)
+}
+
+fn save_json(directory: &Path, name: &str, value: &impl Serialize) -> Result<()> {
+    let bytes = checked(serde_json::to_vec_pretty(value), "CONCURRENT_ENCODING")?;
+    require(bytes.len() <= MAX_TRACE, "CONCURRENT_TRACE_LIMIT")?;
+    let temporary = directory.join(format!("{name}.next"));
+    let mut file = checked(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary),
+        "CONCURRENT_TRACE_IO",
+    )?;
+    checked(file.write_all(&bytes), "CONCURRENT_TRACE_IO")?;
+    checked(file.sync_all(), "CONCURRENT_TRACE_IO")?;
+    checked(
+        fs::rename(temporary, directory.join(name)),
+        "CONCURRENT_TRACE_IO",
+    )?;
+    checked(
+        checked(File::open(directory), "CONCURRENT_TRACE_IO")?.sync_all(),
+        "CONCURRENT_TRACE_IO",
+    )
+}
+
+fn initial_setup(
+    run: &Run,
+    writer: &Writer,
+    origin: Instant,
+    kind: Kind,
+) -> Result<(Snapshot, BTreeMap<usize, Pending>)> {
+    let setup_writer = Writer::new(&writer.directory.join("setup"))?;
+    let mut trace = Trace {
+        schema: "cec-concurrent-load-setup-v1",
+        state: "SETUP",
+        clock: "single-process-Instant-origin-nanoseconds",
+        run_id: run.plan.run_id.clone(),
+        run_manifest_sha256: run.plan.run_manifest_sha256.clone(),
+        mode: mode_name(run.genesis.ledger().descriptor().mode()),
+        provenance: provenance()?,
+        bounds: json!({"warmup":1,"measured":COUNT,"setup_is_measured":false}),
+        setup_commands: Vec::new(),
+        initial_empty_wallet_checks: Vec::new(),
+        actions: run.plan.actions.iter().map(Observation::new).collect(),
+        summary: None,
+    };
+    setup_writer.save(&trace)?;
+    for (index, action) in run.plan.actions.iter().enumerate() {
+        let mut timings = CommandTimings::new(origin);
+        let outcome = cli::run_with_timings(
+            &args("status", &action.recipient_config, None, None)?,
+            &mut timings,
+        );
+        trace
+            .setup_commands
+            .push(checked(timings.public_json(), "SAFE_TIMING_ENCODING")?);
+        setup_writer.save(&trace)?;
+        let outcome = checked(outcome, "INITIAL_RECIPIENT_SCAN")?;
+        require(
+            outcome.exit_code == 0
+                && [
+                    "SPENDABLE",
+                    "FINAL_NOT_YET_SPENDABLE",
+                    "PENDING",
+                    "GUARDED_SEED_RECOVERY",
+                ]
+                .into_iter()
+                .all(|key| outcome.value["balances_atomic"][key].as_str() == Some("0"))
+                && outcome.value["pending_tx_ids"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty),
+            "RECIPIENT_NOT_EMPTY",
+        )?;
+        trace.initial_empty_wallet_checks.push(index);
+    }
+    let started = ns(origin);
+    trace.actions[0].started_ns = Some(started);
+    trace.actions[0].deadline_ns = Some(
+        started
+            .checked_add(ACTION_NS)
+            .ok_or(Failure("CLOCK_BOUND"))?,
+    );
+    trace.actions[0].outcome = "RUNNING";
+    perform(run, &mut trace, &setup_writer, origin, 0)?;
+    trace.actions[0].finished_ns = Some(ns(origin));
+    let warm_height = trace.actions[0]
+        .checkpoint
+        .as_ref()
+        .and_then(|v| v["verified_tip_height"].as_u64())
+        .ok_or(Failure("WARMUP_SIGNED_HISTORY_REQUIRED"))?;
+    let config = &run.configs[&run.plan.actions[0].recipient_config];
+    let (warm_history, _lock) = history(config, &run.genesis, warm_height)?;
+    let History::Checkpoints(replay) = warm_history else {
+        return Err(Failure("WARMUP_SIGNED_HISTORY_REQUIRED"));
+    };
+    let snapshot = Snapshot {
+        replay: Arc::from(replay),
+        verified_ns: ns(origin),
+    };
+    let mut prepared = BTreeMap::new();
+    if kind == Kind::ConsensusOnly {
+        let deadline = ns(origin)
+            .checked_add(300_000_000_000)
+            .ok_or(Failure("CLOCK_BOUND"))?;
+        let mut nullifiers = BTreeSet::new();
+        for index in 1..=COUNT {
+            require(ns(origin) < deadline, "PREGEN_DEADLINE")?;
+            run.stable_inputs(index)?;
+            let action = &run.plan.actions[index];
+            let config = &run.configs[&action.sender_config];
+            let mut timings = CommandTimings::new(origin);
+            let outcome = cli::run_with_timings(
+                &args("scan", &action.sender_config, None, None)?,
+                &mut timings,
+            );
+            trace
+                .setup_commands
+                .push(checked(timings.public_json(), "SAFE_TIMING_ENCODING")?);
+            setup_writer.save(&trace)?;
+            let (verified, _lock) = history(
+                config,
+                &run.genesis,
+                height(&checked(outcome, "PREGEN_SCAN")?)?,
+            )?;
+            let mut wallet = checked(
+                Wallet::open(&config.wallet_dir, &config.keyring_dir),
+                "PREGEN_WALLET",
+            )?;
+            verified.scan(&mut wallet, &run.genesis)?;
+            require(wallet.pending_ids().next().is_none(), "PREGEN_PENDING")?;
+            let mut timings = cec_wallet::WalletTimings::new(origin);
+            let submission = checked(
+                wallet.prepare_payment_with_timings(
+                    &run.genesis.crypto(),
+                    &run.requests[index],
+                    &mut timings,
+                ),
+                "PREGEN_NATIVE_PREPARATION",
+            )?;
+            let bytes = submission.bytes().to_vec();
+            let tx = *submission.tx_id();
+            let ledger = verified.ledger(&run.genesis);
+            let payment = checked(
+                run.genesis.crypto().verify_payment(
+                    &bytes,
+                    &ledger.payment_context(),
+                    ledger.accepted_roots(),
+                ),
+                "PREGEN_NATIVE_VALIDATION",
+            )?;
+            require(
+                payment.nullifiers().iter().all(|nf| nullifiers.insert(*nf)),
+                "PREGEN_OVERLAPPING_NULLIFIER",
+            )?;
+            drop(wallet);
+            require(
+                original_payment(config, &tx)? == bytes,
+                "PREGEN_DURABLE_BYTES",
+            )?;
+            prepared.insert(index, Pending { index, tx, bytes });
+            trace.setup_commands.push(json!({"kind":"genuine_pregeneration","action":index,
+                "timings":checked(timings.public_json(), "SAFE_TIMING_ENCODING")?,
+                "scope":"native proof and durable bytes before arrivals, consensus-only preparation"}));
+            setup_writer.save(&trace)?;
+            require(ns(origin) <= deadline, "PREGEN_DEADLINE")?;
+        }
+    }
+    trace.state = "PASS";
+    setup_writer.save(&trace)?;
+    Ok((snapshot, prepared))
+}
+
+fn execute(path: &Path, origin: Instant) -> Result<bool> {
+    let raw = Zeroizing::new(read(path, MAX_PLAN, true)?);
+    let plan: ConcurrentPlan = checked(serde_json::from_slice(&raw), "CONCURRENT_PLAN_ENCODING")?;
+    plan.shape()?;
+    let run = Run::load(&plan.reference_plan_file)?;
+    inside(&run.plan.run_directory, path, true)?;
+    plan.validate(&run)?;
+    let writer = Writer::new(&run.plan.output_directory)?;
+    let (initial, prepared) = match initial_setup(&run, &writer, origin, plan.kind) {
+        Ok(value) => value,
+        Err(error) => {
+            save_json(
+                &writer.directory,
+                "failure.json",
+                &json!({"schema":"cec-concurrent-load-failure-v1","state":"FAIL","phase":"setup","code":error.0}),
+            )?;
+            return Err(error);
+        }
+    };
+    let window = Window::new(
+        ns(origin)
+            .checked_add(100_000_000)
+            .ok_or(Failure("CLOCK_BOUND"))?,
+    )?;
+    let mut reducer = Reducer::new(&run, &plan, &sha(&raw), window, &initial)?;
+    save_json(&writer.directory, "trace.json", &reducer)?;
+    let (events_tx, events_rx) = mpsc::sync_channel(EVENT_QUEUE);
+    let cancelled = AtomicBool::new(false);
+    let observation_done = AtomicBool::new(false);
+    let complete = (0..=COUNT)
+        .map(|_| AtomicBool::new(false))
+        .collect::<Vec<_>>();
+    let (arrivals_tx, arrivals_rx) = mpsc::sync_channel(COUNT);
+    let (pending_tx, pending_rx) = mpsc::sync_channel(COUNT + 1);
+    let (snapshots_tx, snapshots_rx) = mpsc::sync_channel(1);
+    let mut journals = Vec::new();
+    for role in Role::ALL {
+        journals.push(Journal::new(
+            &writer.directory,
+            role,
+            origin,
+            events_tx.clone(),
+            &cancelled,
+        )?);
+    }
+    drop(events_tx);
+    let native_result = thread::scope(|scope| -> Result<()> {
+        let initial_height = initial.height();
+        let run = &run;
+        let plan = &plan;
+        let cancelled = &cancelled;
+        let observation_done = &observation_done;
+        let complete = &complete;
+        let mut js = journals.into_iter();
+        let scheduler_journal = js.next().ok_or(Failure("JOURNAL_COUNT"))?;
+        let issuer_journal = js.next().ok_or(Failure("JOURNAL_COUNT"))?;
+        let history_journal = js.next().ok_or(Failure("JOURNAL_COUNT"))?;
+        let recipient_journal = js.next().ok_or(Failure("JOURNAL_COUNT"))?;
+        let jobs = [
+            scope.spawn(move || {
+                role_run(scheduler_journal, |j| {
+                    schedule(j, arrivals_tx, window, origin, cancelled)
+                })
+            }),
+            scope.spawn(move || {
+                role_run(issuer_journal, |j| {
+                    issue(
+                        run,
+                        plan,
+                        j,
+                        arrivals_rx,
+                        pending_tx,
+                        prepared,
+                        window,
+                        origin,
+                        cancelled,
+                        complete,
+                    )
+                })
+            }),
+            scope.spawn(move || {
+                role_run(history_journal, |j| {
+                    produce_history(
+                        run,
+                        plan,
+                        j,
+                        snapshots_tx,
+                        initial_height,
+                        window,
+                        origin,
+                        cancelled,
+                        observation_done,
+                    )
+                })
+            }),
+            scope.spawn(move || {
+                role_run(recipient_journal, |j| {
+                    consume(
+                        run,
+                        plan,
+                        j,
+                        pending_rx,
+                        snapshots_rx,
+                        initial,
+                        window,
+                        origin,
+                        cancelled,
+                        observation_done,
+                        complete,
+                    )
+                })
+            }),
+        ];
+        let mut first_error = None;
+        loop {
+            match events_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(delivery) => {
+                    if let Err(error) = reducer.delivered(delivery, ns(origin)) {
+                        first_error.get_or_insert(error);
+                        cancelled.store(true, Ordering::SeqCst);
+                    }
+                    if let Err(error) = save_json(&writer.directory, "trace.json", &reducer) {
+                        first_error.get_or_insert(error);
+                        cancelled.store(true, Ordering::SeqCst);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        for job in jobs {
+            match job.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    first_error.get_or_insert(error);
+                }
+                Err(_) => {
+                    first_error.get_or_insert(Failure("CONCURRENT_ROLE_PANIC"));
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    });
+    reducer.finish(ns(origin), native_result.as_ref().err().map(|e| e.0))?;
+    save_json(&writer.directory, "trace.json", &reducer)?;
+    save_json(&writer.directory, "summary.json", &reducer.summary())?;
+    native_result?;
+    Ok(true)
+}
+
+pub(super) fn main_entry() -> ExitCode {
+    std::panic::set_hook(Box::new(|_| eprintln!("CONCURRENT_LOAD_PANIC_REDACTED")));
+    if rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build_global()
+        .is_err()
+    {
+        eprintln!("CONCURRENT_LOAD_PROOF_POOL_FAILED");
+        return ExitCode::FAILURE;
+    }
+    let values = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if values.len() != 2 || values[0] != "--plan" {
+        eprintln!("CONCURRENT_PRIVATE_PLAN_REQUIRED");
+        return ExitCode::FAILURE;
+    }
+    match execute(Path::new(&values[1]), Instant::now()) {
+        Ok(true) => ExitCode::SUCCESS,
+        _ => {
+            eprintln!("CONCURRENT_LOAD_FAILED_PRIVATE_DETAILS_SUPPRESSED");
+            ExitCode::FAILURE
+        }
+    }
+}

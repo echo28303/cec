@@ -1,0 +1,1021 @@
+"""Finite synthetic supervisor checks; no service, HTTP, proof or wallet runs.
+
+All process/kernel/build data below is an explicit public fixture. These tests
+exercise the orchestration boundary, never native monetary correctness.
+"""
+import contextlib
+import copy
+import fcntl
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[3]
+spec = importlib.util.spec_from_file_location('cec_concurrent_supervisor_test', ROOT / 'scripts/cec-bench-concurrent.py')
+load = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(load)
+
+PUBLIC_HASH = '1' * 64
+ROLES = ['scheduler', 'issuer', 'history', 'recipient']
+
+
+def workload():
+    return {'schema': 'cec-closed-loop-workload-v0', 'actions': [
+        {'sample': 'warmup' if i == 0 else 'measured', 'sender': f'sender{i}',
+         'recipient': f'recipient{i}', 'amount': 40, 'depends_on': None} for i in range(13)]}
+
+
+class Fixtures(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix='concurrent-supervisor-public-test-', dir=ROOT / '.local')
+        self.base = Path(self.temporary.name)
+        self.addCleanup(self.temporary.cleanup)
+        self.put('RUN-SENTINEL.json', {'schema': 'public-synthetic-supervisor-fixtures-v1', 'runtime_secrets': False})
+
+    def put(self, relative, value, mode=0o600):
+        path = self.base / relative
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        raw = (json.dumps(value, sort_keys=True) + '\n').encode() if isinstance(value, (dict, list)) else str(value).encode()
+        path.write_bytes(raw)
+        path.chmod(mode)
+        return path
+
+    def expect(self, code, function, *args, **kwargs):
+        with self.assertRaisesRegex(load.Failure, '^' + code + '$'):
+            function(*args, **kwargs)
+
+    def kernel(self):
+        unit = 'cec-bench-concurrent-public-fixture.service'
+        group = '/user.slice/user-1000.slice/user@1000.service/app.slice/' + unit
+        root = self.base / 'cgroups'
+        leaf = root / group.lstrip('/')
+        self.put('proc/777/cgroup', '0::' + group + '\n')
+        for name, value in {'memory.max': load.MEMORY, 'pids.max': load.TASKS, 'cpu.max': '1200000 100000',
+                'cpu.stat': 'usage_usec 10', 'memory.current': 1024, 'memory.peak': 2048,
+                'memory.events': 'oom 0\noom_kill 0', 'io.stat': '', 'pids.current': 1}.items():
+            self.put(leaf.relative_to(self.base) / name, value)
+        for name in ['cgroup.controllers', 'cgroup.subtree_control']:
+            self.put(leaf.parent.relative_to(self.base) / name, 'cpu io memory pids')
+        properties = {'Id': unit, 'ActiveState': 'active', 'SubState': 'running', 'MainPID': '777',
+            'ControlGroup': group, 'InvocationID': 'a' * 32, 'MemoryMax': str(load.MEMORY),
+            'TasksMax': str(load.TASKS), 'RuntimeMaxUSec': '20min 50s', 'TimeoutStopUSec': '45s',
+            'CPUQuotaPerSecUSec': '12s', 'KillMode': 'control-group', 'SendSIGKILL': 'yes',
+            'CPUAccounting': 'yes', 'MemoryAccounting': 'yes', 'IOAccounting': 'yes'}
+        args = {'properties': properties, 'proc': self.base / 'proc', 'cgroups': root, 'pid': 777, 'invocation': 'a' * 32}
+        return unit, group, root, leaf, args
+
+    def proc(self, pid=777, ticks=54321, mask='8-11', state='S', group='/public.service'):
+        self.put(f'proc/{pid}/stat', f'{pid} (public synthetic process) ' + ' '.join([state] + ['0'] * 18 + [str(ticks)]))
+        self.put(f'proc/{pid}/cgroup', '0::' + group)
+        self.put(f'proc/{pid}/task/{pid}/status', 'Name:\tpublic\nCpus_allowed_list:\t' + mask)
+        self.put(f'proc/{pid}/task/{pid + 1}/status', 'Cpus_allowed_list:\t' + mask)
+        return self.base / 'proc'
+
+
+class InputsAndResources(Fixtures):
+    def test_distinct_independent_workload_and_private_fixed_failures(self):
+        value = workload()
+        original = copy.deepcopy(value)
+        load.validate_workload(value)
+        self.assertEqual(value, original)
+        for change in ['duplicate', 'dependency', 'boolean', 'zero', 'overflow', 'unknown', 'extra']:
+            value = workload()
+            if change == 'duplicate':
+                value['actions'][1]['sender'] = value['actions'][0]['recipient']
+            elif change == 'dependency':
+                value['actions'][1]['depends_on'] = 0
+            elif change in ['boolean', 'zero', 'overflow']:
+                value['actions'][1]['amount'] = {'boolean': True, 'zero': 0, 'overflow': 2**63}[change]
+            elif change == 'unknown':
+                value['actions'][1]['unexpected'] = 'PUBLIC_SYNTHETIC_PRIVATE_SHAPED_CANARY'
+            else:
+                value['actions'].append(value['actions'][1])
+            with self.subTest(change=change), self.assertRaises(load.Failure) as caught:
+                load.validate_workload(value)
+            self.assertNotIn('PUBLIC_SYNTHETIC', str(caught.exception))
+
+    def test_duplicate_nonfinite_oversized_and_nonprivate_inputs_reject(self):
+        path = self.put('input.json', '{"x":1,"x":2}')
+        self.expect('DUPLICATE_JSON_FIELD', load.read_json, path)
+        path.write_text('{"x":NaN}')
+        self.expect('JSON_NUMBER', load.read_json, path)
+        self.expect('JSON_INPUT_LIMIT', load.read_json, path, maximum=2)
+        path.chmod(0o644)
+        self.expect('OWNER_ONLY_FILE_REQUIRED', load.read_json, path, private=True)
+
+    def test_symlink_and_noncanonical_inputs_reject(self):
+        path = self.put('input.json', {})
+        link = self.base / 'alias.json'
+        link.symlink_to(path)
+        self.expect('REGULAR_OWNED_FILE_REQUIRED', load.read_json, link)
+        self.expect('CANONICAL_LOCAL_PATH_REQUIRED', load.canonical, link, self.base)
+        self.expect('CANONICAL_LOCAL_PATH_REQUIRED', load.canonical, Path('input.json'), self.base)
+
+    def test_helper_is_pinned_before_import(self):
+        root = self.base / 'repository'
+        helper = self.put('repository/.local/run/bin/cec-lab-driver.py', 'UNREVIEWED_PUBLIC_TEST_SOURCE')
+        common = SimpleNamespace(load_lab=Mock())
+        with patch.object(load, 'ROOT', root):
+            self.expect('REVIEWED_LAB_DRIVER_CHANGED', load.load_reviewed_run, common, helper.parents[1])
+        common.load_lab.assert_not_called()
+
+    def test_changed_lifecycle_is_rejected_before_execution(self):
+        self.put('scripts/cec-bench-closed-loop.py', 'raise RuntimeError("UNREVIEWED_SOURCE_EXECUTED")')
+        with patch.object(load, 'ROOT', self.base):
+            self.expect('REVIEWED_HELPER_CHANGED', load.load_lifecycle)
+
+    def test_cpu_encoding_and_actual_topology(self):
+        self.assertEqual(load.cpu_list('0-3,8,10-11'), {0, 1, 2, 3, 8, 10, 11})
+        for bad in ['', '1-0', '0,0', '0-4096', '0 1', '-1', '1,']:
+            with self.subTest(value=bad), self.assertRaises(load.Failure):
+                load.cpu_list(bad)
+        self.put('sys/online', '0-31')
+        for cpu in range(12):
+            for name, value in [('core_id', cpu), ('physical_package_id', 0), ('thread_siblings_list', f'{cpu},{cpu + 16}')]:
+                self.put(f'sys/cpu{cpu}/topology/{name}', value)
+        actual = load.topology(self.base / 'sys', load.ALL_CPUS)
+        self.assertEqual(len(actual['selected']), 12)
+        self.assertFalse(actual['exclusive_reservation'])
+        self.expect('OUTER_CPU_MASK_REQUIRED', load.topology, self.base / 'sys', set(range(32)))
+        self.put('sys/cpu1/topology/core_id', 0)
+        self.expect('PHYSICAL_CORE_PARTITION_CHANGED', load.topology, self.base / 'sys', load.ALL_CPUS)
+
+    def test_effective_quota_memory_and_tasks_do_not_assume_cpuset(self):
+        unit, group, root, leaf, args = self.kernel()
+        self.assertFalse((leaf / 'cpuset.cpus.effective').exists())
+        result = load.resource_contract(unit, **args)
+        self.assertEqual(result['relative_path'], group)
+        self.assertIn('no cpuset delegation assumed', result['cpu_enforcement'])
+        self.assertEqual(result['controllers_enabled_by_parent'], ['cpu', 'io', 'memory', 'pids'])
+
+    def test_service_identity_watchdog_and_kill_guarantees_are_required(self):
+        unit, _, _, _, args = self.kernel()
+        for field, value, code in [('MainPID', '778', 'USER_SERVICE_IDENTITY'),
+                ('InvocationID', 'b' * 32, 'SERVICE_INVOCATION_IDENTITY'),
+                ('RuntimeMaxUSec', '30min', 'SERVICE_RESOURCE_SETTINGS'),
+                ('TimeoutStopUSec', 'infinity', 'SERVICE_DURATION_ENCODING'),
+                ('SendSIGKILL', 'no', 'SERVICE_RESOURCE_SETTINGS'),
+                ('KillMode', 'process', 'SERVICE_RESOURCE_SETTINGS'),
+                ('CPUQuotaPerSecUSec', '10s', 'SERVICE_RESOURCE_SETTINGS')]:
+            changed = copy.deepcopy(args)
+            changed['properties'][field] = value
+            with self.subTest(field=field):
+                self.expect(code, load.resource_contract, unit, **changed)
+
+    def test_missing_delegation_or_ineffective_limits_reject(self):
+        unit, _, _, leaf, args = self.kernel()
+        for name, value, code in [('cgroup.subtree_control', 'cpu memory pids', 'CGROUP_CONTROLLERS_NOT_DELEGATED'),
+                ('cpu.max', 'max 100000', 'CPU_QUOTA_NOT_EFFECTIVE'),
+                ('memory.max', 'max', 'CGROUP_LIMITS_NOT_EFFECTIVE'),
+                ('pids.max', 'max', 'CGROUP_LIMITS_NOT_EFFECTIVE')]:
+            path = (leaf.parent if name == 'cgroup.subtree_control' else leaf) / name
+            original = path.read_text()
+            path.write_text(value)
+            with self.subTest(field=name):
+                self.expect(code, load.resource_contract, unit, **args)
+            path.write_text(original)
+
+    def test_explicit_io_unavailable_preserves_null_and_strict_mode_still_refuses(self):
+        unit, _, _, leaf, args = self.kernel()
+        for name in ['cgroup.controllers', 'cgroup.subtree_control']:
+            (leaf.parent / name).write_text('cpu memory pids')
+        (leaf / 'io.stat').unlink()
+        self.expect('CGROUP_CONTROLLERS_NOT_DELEGATED', load.resource_contract, unit, **args)
+        value = load.resource_contract(unit, **args, io_mode='unavailable')
+        self.assertIsNone(value['sample']['io.stat'])
+        self.assertEqual(value['cgroup_io'], {'mode': 'unavailable', 'status': 'UNAVAILABLE',
+            'reason': 'IO_CONTROLLER_NOT_DELEGATED_AND_IO_STAT_ABSENT',
+            'parent_available': False, 'parent_enabled': False, 'io_stat_exists': False})
+        self.assertEqual(value['properties']['IOAccounting'], 'yes')
+        self.assertEqual(value['sample']['memory.current'], '1024')
+
+    def test_io_unavailable_cannot_hide_available_or_partial_accounting(self):
+        unit, _, _, leaf, args = self.kernel()
+        self.expect('CGROUP_IO_UNAVAILABLE_DECLARATION_MISMATCH', load.resource_contract, unit, **args, io_mode='unavailable')
+        (leaf.parent / 'cgroup.subtree_control').write_text('cpu memory pids')
+        self.expect('CGROUP_IO_UNAVAILABLE_DECLARATION_MISMATCH', load.resource_contract, unit, **args, io_mode='unavailable')
+        (leaf / 'io.stat').unlink()
+        (leaf.parent / 'cgroup.subtree_control').write_text('cpu io memory pids')
+        self.expect('CGROUP_IO_UNAVAILABLE_DECLARATION_MISMATCH', load.resource_contract, unit, **args, io_mode='unavailable')
+        self.expect('CGROUP_IO_STAT_REQUIRED', load.resource_contract, unit, **args)
+        self.expect('CGROUP_IO_MODE_REQUIRED', load.resource_contract, unit, **args, io_mode='infer')
+
+    def test_io_unavailable_never_changes_cpu_memory_pid_or_watchdog_requirements(self):
+        unit, _, _, leaf, args = self.kernel()
+        (leaf.parent / 'cgroup.controllers').write_text('cpu memory pids')
+        (leaf.parent / 'cgroup.subtree_control').write_text('cpu memory pids')
+        (leaf / 'io.stat').unlink()
+        for name, value, code in [('cpu.max', 'max 100000', 'CPU_QUOTA_NOT_EFFECTIVE'),
+                ('memory.max', 'max', 'CGROUP_LIMITS_NOT_EFFECTIVE'), ('pids.max', 'max', 'CGROUP_LIMITS_NOT_EFFECTIVE')]:
+            path = leaf / name; original = path.read_text(); path.write_text(value)
+            with self.subTest(name=name):
+                self.expect(code, load.resource_contract, unit, **args, io_mode='unavailable')
+            path.write_text(original)
+        (leaf.parent / 'cgroup.subtree_control').write_text('memory pids')
+        self.expect('CGROUP_CONTROLLERS_NOT_DELEGATED', load.resource_contract, unit, **args, io_mode='unavailable')
+        (leaf.parent / 'cgroup.subtree_control').write_text('cpu memory pids')
+        changed = copy.deepcopy(args); changed['properties']['TimeoutStopUSec'] = '120s'
+        self.expect('SERVICE_RESOURCE_SETTINGS', load.resource_contract, unit, **changed, io_mode='unavailable')
+
+    def test_cli_requires_io_declaration_before_resource_or_run_access(self):
+        common = SimpleNamespace(request_termination=lambda *_: None)
+        argv = ['cec-bench-concurrent.py', '--run-dir', '/public', '--workload', '/public', '--driver', '/public',
+            '--driver-freeze', '/public', '--network-freeze', '/public', '--driver-sha256', PUBLIC_HASH,
+            '--driver-freeze-sha256', PUBLIC_HASH, '--network-freeze-sha256', PUBLIC_HASH,
+            '--name', 'public', '--kind', 'real_wallet']
+        with patch('sys.argv', argv), patch('sys.stderr', new_callable=io.StringIO), \
+             patch.object(load, 'load_lifecycle', return_value=common), patch.object(load.signal, 'signal'), \
+             patch.object(load, 'topology') as topology, patch.object(load, 'load_reviewed_run') as run:
+            with self.assertRaises(SystemExit) as caught:
+                load.main()
+            self.assertEqual(caught.exception.code, 2)
+            topology.assert_not_called()
+            run.assert_not_called()
+
+    def test_tighter_ancestor_or_changed_usage_rejects(self):
+        unit, _, root, leaf, args = self.kernel()
+        for name, value, code in [('memory.max', str(load.MEMORY - 1), 'ANCESTOR_LIMIT_TIGHTER_THAN_PLAN'),
+                ('pids.max', '255', 'ANCESTOR_LIMIT_TIGHTER_THAN_PLAN'),
+                ('cpu.max', '1100000 100000', 'ANCESTOR_CPU_QUOTA_TIGHTER_THAN_PLAN')]:
+            path = self.put((root / name).relative_to(self.base), value)
+            with self.subTest(field=name):
+                self.expect(code, load.resource_contract, unit, **args)
+            path.unlink()
+        (leaf / 'pids.current').write_text('257')
+        self.expect('EFFECTIVE_RESOURCE_STOP', load.resource_contract, unit, **args)
+
+    def test_all_threads_checked_and_pid_reuse_cgroup_escape_reject(self):
+        proc = self.proc()
+        observed = load.thread_affinities(777, 54321, load.DRIVER_CPUS, '/public.service', proc=proc)
+        self.assertEqual(len(observed['threads']), 2)
+        self.expect('AFFINITY_PID_REUSED', load.thread_affinities, 777, 1, load.DRIVER_CPUS, '/public.service', proc=proc)
+        self.expect('DESCENDANT_CGROUP_ESCAPE', load.thread_affinities, 777, 54321, load.DRIVER_CPUS, '/other.service', proc=proc)
+        self.put('proc/777/task/778/status', 'Cpus_allowed_list:\t0-11')
+        self.expect('DESCENDANT_AFFINITY_ESCAPE', load.thread_affinities, 777, 54321, load.DRIVER_CPUS, '/public.service', proc=proc)
+
+    def test_launch_mask_is_restored_after_start_failure(self):
+        actual, calls = [load.DRIVER_CPUS], []
+        def setter(pid, mask):
+            self.assertEqual(pid, 0)
+            actual[0] = frozenset(mask)
+            calls.append(actual[0])
+        with patch.object(load.os, 'sched_setaffinity', setter), patch.object(load.os, 'sched_getaffinity', lambda _: actual[0]):
+            with self.assertRaisesRegex(RuntimeError, 'PUBLIC_START_FAILURE'):
+                with load.launch_affinity(load.NETWORK_CPUS):
+                    self.assertEqual(actual[0], load.NETWORK_CPUS)
+                    raise RuntimeError('PUBLIC_START_FAILURE')
+        self.assertEqual(calls, [load.NETWORK_CPUS, load.DRIVER_CPUS])
+
+    def test_preparer_uses_new_fixed_schema_and_private_finite_requests(self):
+        path = self.base / 'run'
+        directory = path / 'evidence/public-fixture'
+        directory.mkdir(parents=True, mode=0o700)
+        immutable = {}
+        for action in workload()['actions']:
+            for role in ['sender', 'recipient']:
+                config = self.put('run/wallet-configs/' + action[role] + '.json', {'public_fixture': True})
+                immutable[str(config.relative_to(path))] = load.sha(config)
+        run = SimpleNamespace(path=path, manifest_hash=PUBLIC_HASH,
+            manifest={'run_id': 'public-run', 'immutable_files_sha256': immutable}, binary=lambda _: '/never/executed')
+        def write_new(path, value):
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(value)
+        def address(_, argv, stdout, stderr, timeout):
+            self.assertEqual(argv[1], 'address')
+            self.assertEqual(timeout, 120)
+            write_new(stdout, b'{"address":"PUBLIC_SYNTHETIC_ADDRESS"}\n')
+            write_new(stderr, b'')
+            return 0
+        lab = SimpleNamespace(new_directory=lambda path: path.mkdir(mode=0o700),
+            write_new=write_new, encoded=lambda value: json.dumps(value).encode())
+        wrapper, hashes = load.prepare(SimpleNamespace(command_record=address), lab, run, directory, workload(), 'real_wallet')
+        value = load.read_json(wrapper, private=True)
+        reference = load.read_json(Path(value['reference_plan_file']), private=True)
+        self.assertEqual(value['schema'], 'cec-concurrent-load-plan-v1')
+        self.assertEqual(value['arrival_interval_ms'], 5000)
+        self.assertEqual(value['retry_rounds'], 2)
+        self.assertEqual(reference['poll_interval_ms'], 1000)
+        self.assertEqual(reference['max_exact_retries'], 2)
+        self.assertEqual(reference['max_polls_per_action'], 120)
+        self.assertEqual(len(reference['actions']), 13)
+        self.assertEqual(hashes['wrapper_sha256'], load.sha(wrapper))
+        self.assertTrue(all(action['deadline_seconds'] == 120 and action['depends_on'] is None for action in reference['actions']))
+        for action in reference['actions']:
+            self.assertEqual(load.read_json(Path(action['request_file']), private=True)['address'], 'PUBLIC_SYNTHETIC_ADDRESS')
+
+
+class BuildFreezes(Fixtures):
+    def freezes(self):
+        root, support = self.base / 'repo', self.base / 'support'
+        source_names = ['scripts/cec-bench-concurrent.py', load.OWNERSHIP_SOURCE, 'crates/cec-wallet/examples/concurrent_load.rs',
+            'crates/cec-wallet/examples/end_to_end.rs', 'Cargo.toml', 'crates/cec-wallet/Cargo.toml']
+        source_names += ['crates/cec-wallet/examples/concurrent_driver/' + name for name in ['mod.rs', 'records.rs', 'workers.rs', 'plan.schema.json', 'tests.rs']]
+        source_names += ['crates/' + name for name in ['cec-wallet/src/lib.rs', 'cec-wallet/src/cli.rs', 'cec-wallet/src/timings.rs',
+            'cec-wallet/src/secret_store.rs', 'cec-crypto/src/lib.rs', 'cec-crypto/src/timings.rs', 'cec-ledger/src/lib.rs',
+            'cec-core/src/certificate.rs', 'cec-abci/src/genesis.rs', 'cec-abci/src/observer.rs', 'cec-api/src/http.rs']]
+        sources = {name: load.sha(self.put('repo/' + name, 'PUBLIC_SOURCE_' + name)) for name in source_names}
+        profile = {}
+        for name in ['Cargo.lock', 'artifacts/crypto-lock.json', 'artifacts/crypto-profile.json', 'artifacts/verification-key.bin']:
+            value = 'PUBLIC_PROFILE_' + name
+            profile[name] = load.sha(self.put('repo/' + name, value))
+            self.put('repo/.local/run/profile/' + Path(name).name, value)
+        driver = self.put('repo/.local/frozen/driver', 'PUBLIC_NONEXECUTABLE_DRIVER_FIXTURE', 0o700)
+        binaries = {}
+        for name in ['node', 'wallet', 'generator', 'engine', 'helper']:
+            path = self.put('repo/.local/frozen/' + name, 'PUBLIC_NONEXECUTABLE_' + name, 0o700)
+            binaries[name] = {'path': str(path), 'sha256': load.sha(path)}
+            self.put('repo/.local/run/bin/' + name, path.read_text(), 0o700)
+        self.put('repo/.local/run/bin/cec-lab-driver.py', 'PUBLIC_LAB_SOURCE')
+        evidence = {}
+        for label in ['failure-precedence-after-01', 'clippy-02', 'build-02']:
+            log = self.put('support/evidence/freeze/' + label + '.log', 'PUBLIC_SUCCESSFUL_COMMAND_FIXTURE')
+            path = self.put('support/evidence/freeze/' + label + '.json', {'state': 'TERMINAL', 'exit_code': 0,
+                'timed_out': False, 'log_sha256': load.sha(log)})
+            evidence[label] = {'sha256': load.sha(path)}
+        keys = ['schema', 'recorded_utc', 'state', 'git_head', 'source_review_sha256', 'source_sha256', 'binaries',
+            'profile', 'compiler', 'cargo', 'feature_scope', 'build_resources', 'runtime_resource_review', 'results',
+            'evidence', 'owned_processes', 'private_scratch_remaining', 'supersedes_for_native_use', 'fix_scope', 'original_source_copy_verified']
+        driver_value = dict.fromkeys(keys)
+        driver_value.update(schema='cec-concurrent-load-build-review-v1', state='COMPONENT_PASS_NATIVE_NOT_RUN',
+            source_sha256={name: value for name, value in sources.items() if '/examples/' in name},
+            binaries={'driver': {'path': str(driver), 'sha256': load.sha(driver)}}, profile={**profile,
+                'Cargo.toml': sources['Cargo.toml'], 'crates/cec-wallet/Cargo.toml': sources['crates/cec-wallet/Cargo.toml']},
+            results={'pure_tests': {'passed': 24, 'failed': 0}, 'clippy': 'PASS', 'release_link': 'PASS'}, evidence=evidence)
+        network_value = {'schema': 'cec-concurrent-network-freeze-v1', 'state': 'REVIEWED_LOCAL_BUILD', 'binaries': binaries,
+            'profile': profile, 'source_sha256': sources, 'build_evidence_sha256': {
+                str(support / 'evidence/freeze/build-02.json'): evidence['build-02']['sha256']}}
+        driver_path = self.put('support/evidence/freeze/driver.json', driver_value)
+        network_path = self.put('support/evidence/freeze/network.json', network_value)
+        args = SimpleNamespace(driver=driver, driver_sha256=load.sha(driver), driver_freeze=driver_path,
+            driver_freeze_sha256=load.sha(driver_path), network_freeze=network_path, network_freeze_sha256=load.sha(network_path))
+        run = SimpleNamespace(path=root / '.local/run', manifest={'binaries': binaries}, binary=lambda name: str(root / '.local/run/bin' / name))
+        return root, support, args, run, network_value
+
+    @contextlib.contextmanager
+    def environment(self, root, support):
+        with patch.object(load, 'ROOT', root), patch.object(load, 'SUPPORT', support), \
+             patch.object(load, '__file__', str(root / 'scripts/cec-bench-concurrent.py')), \
+             patch.object(load, 'OWNERSHIP_SHA', load.sha(root / load.OWNERSHIP_SOURCE)), \
+             patch.object(load, 'LAB_SHA', load.sha(root / '.local/run/bin/cec-lab-driver.py')):
+            yield
+
+    def test_actual_source_log_binary_and_profile_maps_bind_trace(self):
+        root, support, args, run, _ = self.freezes()
+        with self.environment(root, support):
+            executable, value = load.load_freezes(args, run)
+        self.assertEqual(executable, args.driver)
+        self.assertEqual(value['expected_trace_provenance']['executing_binary_sha256'], args.driver_sha256)
+        self.assertEqual(len(value['expected_trace_provenance']['embedded_source_sha256']), 17)
+
+    def test_changed_binary_source_profile_log_and_freeze_are_rejected(self):
+        root, support, args, run, _ = self.freezes()
+        cases = [(args.network_freeze, 'BUILD_FREEZE_CHANGED'), (args.driver, 'DRIVER_BUILD_IDENTITY'),
+            (root / '.local/run/bin/node', 'NETWORK_BINARY_BUILD_MISMATCH'),
+            (root / 'crates/cec-wallet/src/lib.rs', 'FROZEN_SOURCE_CHANGED'),
+            (root / '.local/run/profile/Cargo.lock', 'FROZEN_PROFILE_MISMATCH'),
+            (support / 'evidence/freeze/build-02.log', 'BUILD_LOG_CHANGED')]
+        with self.environment(root, support):
+            for path, code in cases:
+                original = path.read_bytes()
+                path.write_bytes(original + b'PUBLIC_CHANGED')
+                with self.subTest(code=code):
+                    self.expect(code, load.load_freezes, args, run)
+                path.write_bytes(original)
+
+    def test_unknown_schema_missing_dependency_source_or_profile_reject(self):
+        root, support, args, run, original = self.freezes()
+        for change, code in [('unknown', 'NETWORK_FREEZE_SCHEMA'), ('source', 'TRACE_SOURCE_FREEZE_MISMATCH'),
+                             ('profile', 'NETWORK_PROFILE_FIELDS')]:
+            value = copy.deepcopy(original)
+            if change == 'unknown':
+                value['extra'] = 'PUBLIC'
+            elif change == 'source':
+                del value['source_sha256']['crates/cec-api/src/http.rs']
+            else:
+                del value['profile']['Cargo.lock']
+            self.put(args.network_freeze.relative_to(self.base), value)
+            args.network_freeze_sha256 = load.sha(args.network_freeze)
+            with self.environment(root, support), self.subTest(change=change):
+                self.expect(code, load.load_freezes, args, run)
+
+
+class TraceAndCleanup(Fixtures):
+    def trace(self, censored=False):
+        start, finished = 1000, 180000001000
+        journal = {role: [] for role in ROLES}
+        def emit(role, at, event):
+            journal[role].append({'role': role, 'sequence': len(journal[role]) + 1, 'recorded_ns': at, 'event': event})
+        actions = []
+        for index in range(1, 13):
+            scheduled = start + (index - 1) * 5000000000
+            done = censored and index == 12
+            action = {'index': index, 'scheduled_ns': scheduled, 'deadline_ns': scheduled + 120000000000,
+                'offered_ns': scheduled, 'enqueue_bracket': [scheduled, scheduled + 1, True], 'dequeued_ns': scheduled + 2,
+                'command_in_flight': False, 'commands': [], 'direct_http_intents': {}, 'http': {}, 'tx_id_hex': None,
+                'prepared': None, 'marks': {}, 'outcome': 'TIMED_OUT' if done else 'PASS',
+                'failure_code': None, 'finished_ns': scheduled + (120000000001 if done else 7),
+                'outcome_observations': []}
+            emit('scheduler', scheduled, {'event': 'offered', 'index': index, 'scheduled_ns': scheduled})
+            emit('scheduler', scheduled + 1, {'event': 'enqueued', 'index': index, 'started_ns': scheduled, 'finished_ns': scheduled + 1, 'accepted': True})
+            emit('issuer', scheduled + 2, {'event': 'dequeued', 'index': index})
+            http = {'attempt': 0, 'started_ns': scheduled + 3, 'finished_ns': scheduled + 4, 'admitted': True, 'code': None, 'invalid_evidence': False}
+            tx = f'{index:064x}'
+            emit('issuer', scheduled + 3, {'event': 'http_intent', 'index': index, 'attempt': 0})
+            emit('issuer', scheduled + 4, {'event': 'http_finished', 'index': index, 'observation': http})
+            emit('issuer', scheduled + 5, {'event': 'prepared', 'index': index, 'tx': tx, 'bytes': 9000, 'sha256': PUBLIC_HASH})
+            action.update(tx_id_hex=tx, prepared={'bytes': 9000, 'sha256': PUBLIC_HASH, 'readback_complete_ns': scheduled + 5},
+                          http={'0': http}, marks={'admission_reported': scheduled + 4})
+            for mark in ['rc_strictly_verified', 'pc_strictly_verified', 'native_recipient_verified', 'final_verified',
+                         'checkpoint_inclusion_verified', 'target_notes_spendable']:
+                if not done:
+                    emit('recipient', scheduled + 6, {'event': 'mark', 'index': index, 'kind': mark, 'at_ns': scheduled + 6})
+                    action['marks'][mark] = scheduled + 6
+            emit('recipient', action['finished_ns'], {'event': 'outcome', 'index': index,
+                'outcome': action['outcome'], 'code': None})
+            action['outcome_observations'].append({'role': 'recipient', 'outcome': action['outcome'],
+                'code': None, 'recorded_ns': action['finished_ns']})
+            actions.append(action)
+        for role in ROLES:
+            emit(role, finished - 2, {'event': 'complete'})
+        deliveries = [{key: value for key, value in record.items() if key != 'event'} |
+            {'persisted_ns': record['recorded_ns'] + 1, 'reducer_received_ns': record['recorded_ns'] + 2}
+            for values in journal.values() for record in values]
+        deliveries.sort(key=lambda value: value['reducer_received_ns'])
+        trace = {'schema': 'cec-concurrent-load-trace-v1', 'state': 'PASS', 'clock': 'single-process-Instant-origin-nanoseconds',
+            'run_id': 'public-run', 'run_manifest_sha256': PUBLIC_HASH, 'mode': 'cec', 'kind': 'consensus_only',
+            'plan_sha256': PUBLIC_HASH, 'provenance': {'public_fixture': True}, 'finished_ns': finished,
+            'bounds': {}, 'history': [], 'role_phases': [],
+            'role_sequences': {role: len(values) for role, values in journal.items()}, 'completed_roles': ROLES,
+            'role_recorded_ns': {role: values[-1]['recorded_ns'] for role, values in journal.items()},
+            'journal_event_count': len(deliveries), 'journal_deliveries': deliveries, 'failures': [],
+            'arrival_start_ns': start, 'arrival_window_end_ns': start + 60000000000,
+            'global_drain_deadline_ns': start + 180000000000, 'actions': actions}
+        complete = 11 if censored else 12
+        summary = {'schema': 'cec-concurrent-load-summary-v1', 'state': 'PASS', 'kind': 'consensus_only', 'planned': 12,
+            'warmup': 1, 'submission_event_census_complete': True, 'offers_recorded': 12, 'enqueues_recorded': 12,
+            'issuer_dequeues_recorded': 12, 'known_logical_submissions': 12, 'known_http_attempts': 12, 'known_retry_attempts': 0,
+            'reserved': complete, 'pc_observed': complete, 'final': complete, 'checkpointed': complete, 'spendable': complete,
+            'invalid_evidence': 0, 'locally_rejected': 0, 'timed_out': int(censored), 'stalled_poll_limit': 0,
+            'known_unresolved_submitted': int(censored)}
+        self.put('result/driver/trace.json', trace)
+        self.put('result/driver/summary.json', summary)
+        for role, records in journal.items():
+            self.put('result/driver/' + role + '.jsonl', ''.join(json.dumps(record) + '\n' for record in records))
+        args = [self.base / 'result', 'public-run', PUBLIC_HASH, 'cec', 'consensus_only', PUBLIC_HASH, {'public_fixture': True}]
+        return args, trace, summary
+
+    def insert_record(self, trace, role, at, event):
+        path = self.base / f'result/driver/{role}.jsonl'
+        records = [json.loads(raw) for raw in path.read_text().splitlines()]
+        records.append({'role': role, 'sequence': 0, 'recorded_ns': at, 'event': event})
+        records.sort(key=lambda value: value['recorded_ns'])
+        trace['journal_deliveries'] = [v for v in trace['journal_deliveries'] if v['role'] != role]
+        for sequence, record in enumerate(records, 1):
+            record['sequence'] = sequence
+            trace['journal_deliveries'].append({key: value for key, value in record.items() if key != 'event'} |
+                {'persisted_ns': record['recorded_ns'] + 1, 'reducer_received_ns': record['recorded_ns'] + 2})
+        trace['journal_deliveries'].sort(key=lambda value: value['reducer_received_ns'])
+        trace['journal_event_count'] = len(trace['journal_deliveries'])
+        trace['role_sequences'][role] = len(records)
+        trace['role_recorded_ns'][role] = records[-1]['recorded_ns']
+        self.put(f'result/driver/{role}.jsonl', ''.join(json.dumps(record) + '\n' for record in records))
+        self.put('result/driver/trace.json', trace)
+
+    def test_raw_failure_cannot_be_erased_by_pass_trace(self):
+        for index in [None, 1]:
+            args, trace, _ = self.trace()
+            self.insert_record(trace, 'recipient', trace['finished_ns'] - 3,
+                {'event': 'failed', 'index': index, 'code': 'INVALID_ARTIFACT_EVIDENCE'})
+            with self.subTest(index=index):
+                self.expect('RAW_FAILURE_IN_PASS_COLLECTION', load.validate_trace, *args)
+
+    def test_raw_outcome_cannot_be_erased_by_pass_trace(self):
+        args, trace, _ = self.trace()
+        self.insert_record(trace, 'recipient', trace['finished_ns'] - 3,
+            {'event': 'outcome', 'index': 1, 'outcome': 'TIMED_OUT', 'code': None})
+        self.expect('TRACE_JOURNAL_CENSUS_MISMATCH', load.validate_trace, *args)
+
+    def test_raw_outcome_observations_are_not_optional(self):
+        args, trace, _ = self.trace()
+        trace['actions'][0]['outcome_observations'] = []
+        self.put('result/driver/trace.json', trace)
+        self.expect('TRACE_JOURNAL_CENSUS_MISMATCH', load.validate_trace, *args)
+
+    def test_outcomes_follow_reducer_delivery_order_not_role_file_order(self):
+        args, trace, _ = self.trace()
+        at = trace['finished_ns'] - 3
+        self.insert_record(trace, 'issuer', at,
+            {'event': 'outcome', 'index': 1, 'outcome': 'TIMED_OUT', 'code': 'PUBLIC_SUBSTANTIVE_FAILURE'})
+        action = trace['actions'][0]
+        action.update(outcome='TIMED_OUT', failure_code='PUBLIC_SUBSTANTIVE_FAILURE', finished_ns=at)
+        action['outcome_observations'].append({'role': 'issuer', 'outcome': 'TIMED_OUT',
+            'code': 'PUBLIC_SUBSTANTIVE_FAILURE', 'recorded_ns': at})
+        self.put('result/driver/trace.json', trace)
+        summary = load.read_json(self.base / 'result/driver/summary.json')
+        summary['timed_out'] = 1
+        self.put('result/driver/summary.json', summary)
+        self.assertFalse(load.validate_trace(*args)['all_measured_complete'])
+
+    def test_delivery_reversal_and_erased_sticky_outcome_are_rejected(self):
+        args, trace, _ = self.trace()
+        trace['journal_deliveries'][0], trace['journal_deliveries'][1] = trace['journal_deliveries'][1], trace['journal_deliveries'][0]
+        self.put('result/driver/trace.json', trace)
+        self.expect('JOURNAL_DELIVERY_MISMATCH', load.validate_trace, *args)
+        args, trace, _ = self.trace()
+        self.insert_record(trace, 'issuer', trace['finished_ns'] - 4,
+            {'event': 'outcome', 'index': 1, 'outcome': 'POLL_LIMIT', 'code': 'PUBLIC_SUBSTANTIVE_FAILURE'})
+        self.insert_record(trace, 'recipient', trace['finished_ns'] - 3,
+            {'event': 'outcome', 'index': 1, 'outcome': 'PASS', 'code': None})
+        trace['actions'][0]['outcome_observations'].extend([
+            {'role': 'issuer', 'outcome': 'POLL_LIMIT', 'code': 'PUBLIC_SUBSTANTIVE_FAILURE', 'recorded_ns': trace['finished_ns'] - 4},
+            {'role': 'recipient', 'outcome': 'PASS', 'code': None, 'recorded_ns': trace['finished_ns'] - 3}])
+        trace['actions'][0]['finished_ns'] = trace['finished_ns'] - 3
+        self.put('result/driver/trace.json', trace)
+        self.expect('TRACE_JOURNAL_CENSUS_MISMATCH', load.validate_trace, *args)
+
+    def test_complete_and_censored_collections_remain_distinct(self):
+        args, _, _ = self.trace()
+        self.assertTrue(load.validate_trace(*args)['all_measured_complete'])
+        args, _, _ = self.trace(censored=True)
+        result = load.validate_trace(*args)
+        self.assertFalse(result['all_measured_complete'])
+        self.assertEqual(result['counts']['timed_out'], 1)
+        self.assertEqual(result['counts']['known_unresolved_submitted'], 1)
+
+    def test_partial_duplicate_and_post_completion_journal_records_fail(self):
+        args, _, _ = self.trace()
+        path = self.base / 'result/driver/scheduler.jsonl'
+        original = path.read_bytes()
+        path.write_bytes(original[:-1])
+        self.expect('PARTIAL_ROLE_RECORD', load.validate_trace, *args)
+        path.write_bytes(original + original.splitlines(keepends=True)[0])
+        self.expect('ROLE_JOURNAL_ORDER', load.validate_trace, *args)
+        lines = original.splitlines(keepends=True)
+        path.write_bytes(lines[0] + b''.join(lines))
+        self.expect('ROLE_JOURNAL_ORDER', load.validate_trace, *args)
+
+    def test_failed_or_inflight_collection_is_not_promoted(self):
+        args, original, summary = self.trace()
+        for mutate, code in [('state', 'INCOMPLETE_DRIVER_CENSUS'), ('inflight', 'ACTION_CENSUS_OR_DEADLINE'),
+                             ('delivery', 'JOURNAL_DELIVERY_INCOMPLETE'), ('binary', 'TRACE_COMPILED_IDENTITY')]:
+            trace = copy.deepcopy(original)
+            if mutate == 'state':
+                trace['state'] = 'FAIL'
+            elif mutate == 'inflight':
+                trace['actions'][0]['command_in_flight'] = True
+            elif mutate == 'delivery':
+                trace['journal_deliveries'].pop()
+            else:
+                trace['provenance']['public_fixture'] = False
+            self.put('result/driver/trace.json', trace)
+            with self.subTest(case=mutate):
+                self.expect(code, load.validate_trace, *args)
+
+    def test_trace_census_must_match_actual_role_records(self):
+        args, trace, _ = self.trace()
+        trace['actions'][0]['offered_ns'] += 1
+        self.put('result/driver/trace.json', trace)
+        self.expect('TRACE_JOURNAL_CENSUS_MISMATCH', load.validate_trace, *args)
+
+    def test_false_pass_or_summary_count_is_rejected(self):
+        args, trace, summary = self.trace()
+        trace['actions'][0]['marks']['target_notes_spendable'] = trace['actions'][0]['deadline_ns'] + 1
+        self.put('result/driver/trace.json', trace)
+        self.expect('FALSE_TARGET_PASS', load.validate_trace, *args)
+        args, _, summary = self.trace()
+        summary['known_http_attempts'] = 0
+        self.put('result/driver/summary.json', summary)
+        self.expect('SUMMARY_CENSUS_MISMATCH', load.validate_trace, *args)
+
+    def test_child_cleanup_survives_missing_first_identity_and_timeout(self):
+        for failure in ['identity', 'timeout', 'evidence']:
+            directory = self.base / failure
+            (directory / 'private').mkdir(parents=True, mode=0o700)
+            executable = self.put(failure + '/nonexecuted-driver', 'PUBLIC_FIXTURE')
+            child = SimpleNamespace(pid=888, returncode=None, cec_cleanup={})
+            calls, saved = [], {}
+            @contextlib.contextmanager
+            def owned(*_):
+                calls.append('entered')
+                try:
+                    yield child
+                finally:
+                    child.returncode = -9
+                    child.cec_cleanup = {'live_members_after': [], 'errors': []}
+                    calls.append('cleaned')
+            common = SimpleNamespace(owned_child=owned, storage_snapshot=lambda _: [], TERMINATION_REQUESTED=None,
+                proc_snapshot=lambda _: None if failure == 'identity' else {'start_ticks': 123})
+            def save(path, value):
+                saved[path.name] = json.loads(value) if isinstance(value, bytes) else value
+            def first_save(path, value):
+                if failure == 'evidence':
+                    raise OSError('PUBLIC_EVIDENCE_FAILURE')
+                save(path, value)
+            lab = SimpleNamespace(encoded=lambda value: json.dumps(value).encode(), write_new=first_save, atomic_json=save)
+            run = SimpleNamespace(processes=lambda: list(range(8)), check_process=lambda _: True, manifest={'run_id': 'public'})
+            with patch.object(load.time, 'monotonic_ns', side_effect=[0, (load.DRIVER_SECONDS + 1) * 1000000000]):
+                if failure == 'evidence':
+                    with self.assertRaisesRegex(OSError, '^PUBLIC_EVIDENCE_FAILURE$'):
+                        load.supervise(common, lab, run, directory, executable, directory / 'plan', 'unused.service', '/unused')
+                else:
+                    self.expect('DRIVER_IDENTITY_MISSING' if failure == 'identity' else 'WHOLE_DRIVER_TIMEOUT',
+                        load.supervise, common, lab, run, directory, executable, directory / 'plan', 'unused.service', '/unused')
+            self.assertEqual(calls, ['entered', 'cleaned'])
+            self.assertEqual(saved['process.json']['state'], 'TERMINAL')
+            self.assertEqual(saved['process.json']['cleanup']['live_members_after'], [])
+            self.assertEqual(saved['resources.json']['process_observations'], [])
+
+    def test_stopped_cgroup_and_retained_service_identity(self):
+        unit, group, root, leaf, _ = self.kernel()
+        before = {'unit': unit, 'relative_path': group, 'invocation_id': 'a' * 32}
+        props = {'Id': unit, 'MainPID': '0', 'ActiveState': 'failed', 'LoadState': 'loaded', 'InvocationID': 'a' * 32}
+        self.put(leaf.relative_to(self.base) / 'cgroup.procs', '')
+        self.put(leaf.relative_to(self.base) / 'cgroup.events', 'populated 0\nfrozen 0')
+        self.assertFalse(load.stopped_unit(props, before, cgroups=root)['populated'])
+        changed = {**props, 'InvocationID': 'b' * 32}
+        self.expect('STOPPED_SERVICE_REPLACED', load.stopped_unit, changed, before, cgroups=root)
+        self.put(leaf.relative_to(self.base) / 'cgroup.procs', '777')
+        self.expect('CALIBRATION_CGROUP_NOT_EMPTY', load.stopped_unit, props, before, cgroups=root)
+        props['MainPID'] = '777'
+        self.expect('CALIBRATION_SERVICE_NOT_STOPPED', load.stopped_unit, props, before, cgroups=root)
+
+    def test_reused_pid_and_zombie_are_not_signaled_or_claimed_alive(self):
+        proc = self.proc()
+        self.assertTrue(load.same_identity_alive(777, 54321, proc=proc))
+        self.assertFalse(load.same_identity_alive(777, 54322, proc=proc))
+        self.assertFalse(load.same_identity_alive(123, 54321, proc=proc))
+        self.proc(state='Z')
+        self.assertFalse(load.same_identity_alive(777, 54321, proc=proc))
+
+    def test_failed_experiment_closeout_stays_failed_and_checks_every_identity(self):
+        run_path = self.base / 'run'
+        directory = run_path / 'evidence/concurrent-public'
+        driver_freeze = self.put('support/evidence/driver.json', {'public_driver': True})
+        network_freeze = self.put('support/evidence/network.json', {'public_network': True})
+        args = SimpleNamespace(run_dir=run_path, name='public', cgroup_io_mode='required', driver_sha256=PUBLIC_HASH,
+            driver_freeze=driver_freeze, driver_freeze_sha256=load.sha(driver_freeze),
+            network_freeze=network_freeze, network_freeze_sha256=load.sha(network_freeze))
+        result = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'FAIL', 'run_id': 'public-run',
+            'manifest_sha256': PUBLIC_HASH, 'cgroup_io_mode': 'required', 'failure_code': 'PUBLIC_PRESERVED_FAILURE',
+            'freezes': {key: getattr(args, key) for key in ['driver_sha256', 'driver_freeze_sha256', 'network_freeze_sha256']},
+            'resource_contract_before': {'unit': 'cec-bench-concurrent-public.service'}}
+        self.put('run/evidence/concurrent-public/result.json', result)
+        self.put('run/evidence/concurrent-public/process.json', {'state': 'TERMINAL', 'pid': 321, 'start_ticks': 10,
+            'exit_code': 1, 'cleanup': {'live_members_after': [], 'errors': []}})
+        self.put('run/evidence/concurrent-public/resources.json', {'schema': 'cec-concurrent-resource-observations-v2', 'cgroup_io_mode': 'required',
+            'run_id': 'public-run', 'process_observations': [{'nodes': [{'pid': 123, 'start_ticks': 9}],
+                'driver_processes': [{'pid': 322, 'start_ticks': 11}]}]})
+        run = SimpleNamespace(path=run_path, manifest_hash=PUBLIC_HASH, manifest={'run_id': 'public-run'},
+            processes=lambda: [{'pid': 123, 'start_ticks': 9}])
+        saved, checked = {}, []
+        lab = SimpleNamespace(encoded=lambda value: json.dumps(value).encode(), write_new=lambda _, data: saved.update(json.loads(data)))
+        def alive(pid, tick):
+            checked.append((pid, tick))
+            return False
+        with patch.object(load, 'SUPPORT', self.base / 'support'), \
+             patch.object(load, 'load_reviewed_run', return_value=(lab, run)), \
+             patch.object(load, 'systemd_properties', return_value={}), \
+             patch.object(load, 'stopped_unit', return_value={'populated': False}), \
+             patch.object(load, 'same_identity_alive', side_effect=alive), patch('sys.stdout', new_callable=io.StringIO):
+            self.assertEqual(load.verify_stopped(None, args), 0)
+            self.assertEqual(set(checked), {(123, 9), (321, 10), (322, 11)})
+            self.assertEqual(saved['status'], 'PASS')
+            self.assertEqual(saved['supervisor_result_status'], 'FAIL')
+            self.assertEqual(load.read_json(directory / 'result.json')['failure_code'], 'PUBLIC_PRESERVED_FAILURE')
+            with patch.object(load, 'same_identity_alive', return_value=True):
+                self.expect('OWNED_PROCESS_REMAINS', load.verify_stopped, None, args)
+
+    def test_reaped_missing_start_identity_has_explicit_failed_run_closeout(self):
+        run_path = self.base / 'run'
+        directory = run_path / 'evidence/concurrent-public'
+        driver = self.put('support/evidence/driver.json', {'public_driver': True})
+        network = self.put('support/evidence/network.json', {'public_network': True})
+        args = SimpleNamespace(run_dir=run_path, name='public', cgroup_io_mode='required', driver_sha256=PUBLIC_HASH,
+            driver_freeze=driver, driver_freeze_sha256=load.sha(driver),
+            network_freeze=network, network_freeze_sha256=load.sha(network))
+        row = {'pid': 123, 'start_ticks': None, 'kind': 'node',
+            'terminal': 'OWNED_CHILD_REAPED', 'exit_code': -9}
+        result = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'FAIL', 'run_id': 'public-run',
+            'manifest_sha256': PUBLIC_HASH, 'cgroup_io_mode': 'required', 'failure_code': 'PUBLIC_FIRST_IDENTITY_FAILURE',
+            'freezes': {key: getattr(args, key) for key in ['driver_sha256', 'driver_freeze_sha256', 'network_freeze_sha256']},
+            'resource_contract_before': {'unit': 'cec-bench-concurrent-public.service'}, 'owned_network_children': [row]}
+        path = self.put('run/evidence/concurrent-public/result.json', result)
+        run = SimpleNamespace(path=run_path, manifest_hash=PUBLIC_HASH, manifest={'run_id': 'public-run'},
+            processes=lambda: [copy.deepcopy(row)])
+        saved = {}
+        lab = SimpleNamespace(encoded=lambda value: json.dumps(value).encode(), write_new=lambda _, raw: saved.update(json.loads(raw)))
+        with patch.object(load, 'SUPPORT', self.base / 'support'), \
+             patch.object(load, 'load_reviewed_run', return_value=(lab, run)), \
+             patch.object(load, 'systemd_properties', return_value={}), \
+             patch.object(load, 'stopped_unit', return_value={'populated': False}), \
+             patch.object(load, 'same_identity_alive') as alive, patch('sys.stdout', new_callable=io.StringIO):
+            self.assertEqual(load.verify_stopped(None, args), 0)
+            self.assertEqual(saved['identities_checked'], 0)
+            self.assertEqual(saved['reaped_without_start_identity'], [{'pid': 123, 'kind': 'node', 'exit_code': -9,
+                'disposition': 'REAPED_DIRECT_CHILD_AND_EMPTY_OWNED_CGROUP_NO_PID_IDENTITY_CLAIM'}])
+            self.assertEqual(saved['supervisor_result_status'], 'FAIL')
+            self.assertEqual(load.read_json(path)['failure_code'], 'PUBLIC_FIRST_IDENTITY_FAILURE')
+            alive.assert_not_called()
+            with patch.object(run, 'processes', return_value=[]):
+                self.assertEqual(load.verify_stopped(None, args), 0)
+                self.assertEqual(len(saved['reaped_without_start_identity']), 1)
+                alive.assert_not_called()
+            for mutation in ['missing_handle', 'missing_exit', 'wrong_exit', 'not_terminal', 'successful_run']:
+                value = copy.deepcopy(result)
+                if mutation == 'missing_handle':
+                    value['owned_network_children'] = []
+                elif mutation == 'missing_exit':
+                    value['owned_network_children'][0]['exit_code'] = None
+                elif mutation == 'wrong_exit':
+                    value['owned_network_children'][0]['exit_code'] = -15
+                elif mutation == 'not_terminal':
+                    value['owned_network_children'][0]['terminal'] = None
+                else:
+                    value['status'] = 'PASS'
+                self.put(path, value)
+                with self.subTest(mutation=mutation):
+                    self.expect('MISSING_START_IDENTITY_OWNERSHIP_UNCONFIRMED', load.verify_stopped, None, args)
+                alive.assert_not_called()
+            value = copy.deepcopy(result)
+            value['owned_network_children'][0]['start_ticks'] = '456'
+            self.put(path, value)
+            with patch.object(run, 'processes', return_value=[]), patch.object(load, 'same_identity_alive', return_value=False) as known:
+                self.assertEqual(load.verify_stopped(None, args), 0)
+                self.assertEqual(saved['identities_checked'], 1)
+                self.assertEqual(saved['reaped_without_start_identity'], [])
+                known.assert_called_once_with(123, 456)
+                known.return_value = True
+                self.expect('OWNED_PROCESS_REMAINS', load.verify_stopped, None, args)
+
+
+class OwnershipLease(Fixtures):
+    def fixture(self):
+        self.put('run/operation.lock', '')
+        (self.base / 'run/logs').mkdir(mode=0o700, exist_ok=True)
+        class LabError(Exception):
+            pass
+        class BaseRun:
+            def __init__(self, path):
+                self.path, self.stored, self.lock_events = path, [], []
+                self.manifest = {'run_id': 'public-fixture', 'resources': {'engine_workers': 1, 'node_proof_threads': 1}}
+            @contextlib.contextmanager
+            def lock(self, exclusive=True):
+                with (self.path / 'operation.lock').open('rb') as stream:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.lock_events.append('acquired')
+                    try:
+                        yield
+                    finally:
+                        self.lock_events.append('released')
+            def processes(self):
+                return copy.deepcopy(self.stored)
+            def save_processes(self, rows):
+                self.stored = copy.deepcopy(rows)
+            def check_process(self, row):
+                return not row.get('terminal')
+            def require_reference_signing(self):
+                pass
+            def launch_arguments(self, operator, kind):
+                return ['/public-synthetic-never-executed', kind, operator['operator_id']]
+            def latest(self, rows, operator, kind):
+                return next((row for row in reversed(rows) if row['operator'] == operator and row['kind'] == kind), None)
+            def guard_stopped(self, record):
+                record['public_guard_observed'] = True
+        lab = SimpleNamespace(Run=BaseRun, LabError=LabError)
+        with patch.dict(os.environ):
+            owner = load.load_ownership()
+        run = load.owned_run(lab, self.base / 'run', owner)
+        return run, lab, owner
+
+    def child(self, run, pid=777, kind='node'):
+        class Child:
+            def __init__(self, pid):
+                self.pid, self.returncode, self.kills, self.waits = pid, None, 0, []
+            def poll(self):
+                return self.returncode
+            def wait(self, timeout):
+                self.waits.append(timeout)
+                if self.returncode is None:
+                    self.returncode = 0
+                return self.returncode
+            def kill(self):
+                self.kills += 1
+                self.returncode = -9
+        process = Child(pid)
+        record = {'operator': 'public-' + str(pid), 'kind': kind, 'pid': pid, 'start_ticks': '123',
+            'boot_id': 'PUBLIC_BOOT', 'executable': '/public-synthetic-never-executed',
+            'argv': ['/public-synthetic-never-executed', kind], 'terminal': None}
+        if run.owned is not None:
+            run.owned.children.append((process, record))
+            run.owned.records.append(record)
+            run._identities.append(load.process_identity(record))
+            run.save_processes(run.owned.records)
+        return process, record
+
+    def competing_lock(self, run, blocked):
+        with (run.path / 'operation.lock').open('rb') as stream:
+            if blocked:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_one_actual_operation_lock_spans_nested_lifecycle_and_cleanup(self):
+        run, _, _ = self.fixture()
+        self.expect('OWNERSHIP_LEASE_REQUIRED', run.begin_ownership, '/public.service')
+        with run.lock():
+            run.begin_ownership('/public.service')
+            for stage in ['prepare', 'start', 'supervise', 'verify', 'stop']:
+                with self.subTest(stage=stage), run.lock():
+                    self.competing_lock(run, True)
+                    self.assertEqual(run.lock_events, ['acquired'])
+                    self.assertEqual(run._lease_depth, 2)
+            with patch.object(load.threading, 'get_ident', return_value=-1):
+                with self.assertRaisesRegex(load.Failure, '^OWNERSHIP_CROSS_THREAD_LEASE$'), run.lock():
+                    self.fail('PUBLIC_CROSS_THREAD_LEASE_ACCEPTED')
+            self.assertEqual(run.stop()['process_records'], 0)
+            self.competing_lock(run, True)
+        self.assertEqual(run.lock_events, ['acquired', 'released'])
+        self.competing_lock(run, False)
+
+    def test_main_holds_same_real_lease_through_success_or_failure_cleanup(self):
+        for fail_prepare in [False, True]:
+            run, lab, owner = self.fixture()
+            run.manifest.update(mode='cec', validators=[{}] * 4, guarded_engine={'public_fixture': True})
+            run.manifest['resources']['max_pending'] = 4
+            run.manifest_hash = PUBLIC_HASH
+            private_workload = self.put('workload.json', workload())
+            lab.new_directory = lambda path: path.mkdir(parents=True, mode=0o700)
+            lab.encoded = lambda value: json.dumps(value).encode()
+            lab.write_new = lambda path, raw: self.put(path, raw.decode())
+            lab.atomic_json = lambda path, value: self.put(path, value)
+            stages = []
+            def stage(name):
+                self.competing_lock(run, True)
+                self.assertEqual(run.lock_events, ['acquired'])
+                stages.append(name)
+            def prepare(*_):
+                stage('prepare')
+                if fail_prepare:
+                    raise load.Failure('PUBLIC_PREPARATION_FAILED')
+                return self.base / 'plan', {'wrapper_sha256': PUBLIC_HASH}
+            def start():
+                with run.lock():
+                    stage('start')
+            def verify():
+                with run.lock():
+                    stage('verify')
+                return {'public_fixture': True}
+            def finish(_, current, directory, result):
+                stage('cleanup')
+                result['stopped'] = current.stop()
+            common = SimpleNamespace(EXPECTED_RESOURCES={'engine_workers': 1, 'node_proof_threads': 1},
+                Failure=load.Failure, Termination=type('Termination', (Exception,), {}),
+                TERMINATION_REQUESTED=None, request_termination=lambda *_: None, finalize_run=finish)
+            run.start, run.verify = start, verify
+            run.status = lambda: {'ready': True, 'nodes': [{'health': {'reserve_count': 0, 'backlog': 0}}]}
+            argv = ['cec-bench-concurrent.py', '--run-dir', str(run.path), '--workload', str(private_workload),
+                '--driver', str(self.base / 'driver'), '--driver-freeze', str(self.base / 'driver-freeze'),
+                '--network-freeze', str(self.base / 'network-freeze'), '--driver-sha256', PUBLIC_HASH,
+                '--driver-freeze-sha256', PUBLIC_HASH, '--network-freeze-sha256', PUBLIC_HASH,
+                '--name', 'public-failure' if fail_prepare else 'public-success', '--kind', 'real_wallet', '--cgroup-io-mode', 'required']
+            affinity = [load.DRIVER_CPUS]
+            with patch('sys.argv', argv), patch('sys.stdout', new_callable=io.StringIO), \
+                 patch.object(load, 'load_lifecycle', return_value=common), \
+                 patch.object(load.signal, 'signal'), patch.object(load.os, 'umask'), \
+                 patch.object(load.os, 'sched_setaffinity', side_effect=lambda _, mask: affinity.__setitem__(0, mask)), \
+                 patch.object(load.os, 'sched_getaffinity', side_effect=lambda _: affinity[0]), \
+                 patch.object(load, 'topology', return_value={}), \
+                 patch.object(load, 'resource_contract', return_value={'relative_path': '/public.service'}), \
+                 patch.object(load, 'canonical', side_effect=lambda path, *_: path), \
+                 patch.object(load, 'load_reviewed_run', return_value=(lab, run)), \
+                 patch.object(load, 'load_ownership', return_value=owner), patch.object(load, 'owned_run', return_value=run), \
+                 patch.object(load, 'load_freezes', return_value=(self.base / 'driver', {'expected_trace_provenance': {}})), \
+                 patch.object(load.os, 'statvfs', return_value=SimpleNamespace(f_bavail=load.MIN_FREE, f_frsize=1)), \
+                 patch.object(load, 'prepare', side_effect=prepare), \
+                 patch.object(load, 'supervise', side_effect=lambda *_: stage('supervise') or 0), \
+                 patch.object(load, 'validate_trace', return_value={'all_measured_complete': True}), self.subTest(fail_prepare=fail_prepare):
+                self.assertEqual(load.main(), int(fail_prepare))
+            self.assertEqual(stages, ['prepare', 'cleanup'] if fail_prepare else ['prepare', 'start', 'supervise', 'verify', 'cleanup'])
+            self.assertEqual(run.lock_events, ['acquired', 'released'])
+            self.competing_lock(run, False)
+
+    def test_freshness_is_rechecked_under_lease_without_adopting_records(self):
+        run, _, _ = self.fixture()
+        self.assertEqual(run.processes(), [])
+        run.stored = [{'public_competing_process': True}]
+        with run.lock():
+            self.expect('NEVER_STARTED_RUN_REQUIRED', run.begin_ownership, '/public.service')
+        self.assertIsNone(run.owned)
+
+    def test_foreign_or_changed_row_refuses_every_signal_before_cleanup(self):
+        for change in ['foreign', 'argv', 'missing']:
+            run, lab, _ = self.fixture()
+            with run.lock():
+                run.begin_ownership('/public.service')
+                first, _ = self.child(run)
+                second, _ = self.child(run, 778, 'engine')
+                if change == 'foreign':
+                    run.stored.append({**run.stored[0], 'pid': 900})
+                elif change == 'argv':
+                    run.stored[0]['argv'].append('PUBLIC_CHANGED')
+                else:
+                    run.stored.pop()
+                with patch.object(load.signal, 'pidfd_send_signal') as send, \
+                     patch.object(run.owned, 'stop') as stop, self.subTest(change=change):
+                    with self.assertRaisesRegex(lab.LabError, '^FOREIGN_OR_CHANGED_PROCESS_RECORDS$'):
+                        run.stop()
+                    send.assert_not_called()
+                    stop.assert_not_called()
+                    self.assertEqual(first.kills + second.kills, 0)
+
+    def test_service_mismatch_refuses_whole_group_before_first_signal(self):
+        run, lab, _ = self.fixture()
+        with run.lock():
+            run.begin_ownership('/public.service')
+            self.child(run)
+            self.child(run, 778, 'engine')
+            def group(path, maximum=65536):
+                return '0::/public.service' if str(path) == '/proc/777/cgroup' else '0::/foreign.service'
+            with patch.object(load, 'text', side_effect=group), \
+                 patch.object(load.signal, 'pidfd_send_signal') as send, patch.object(run.owned, 'stop') as stop:
+                with self.assertRaisesRegex(lab.LabError, '^OWNED_CHILD_SERVICE_MISMATCH$'):
+                    run.stop()
+                send.assert_not_called()
+                stop.assert_not_called()
+
+    def test_matching_record_is_not_a_direct_child_handle(self):
+        run, _, _ = self.fixture()
+        with run.lock():
+            run.begin_ownership('/public.service')
+            _, record = self.child(run)
+            with patch.object(load, 'text', return_value='0::/public.service'), \
+                 patch.object(load.signal, 'pidfd_send_signal') as send:
+                self.expect('UNOWNED_TERMINATION_REFUSED', run.terminate, copy.deepcopy(record))
+                send.assert_not_called()
+
+    def test_owned_handles_stop_engines_first_and_reap_under_same_lease(self):
+        run, _, _ = self.fixture()
+        with run.lock():
+            run.begin_ownership('/public.service')
+            node, _ = self.child(run)
+            engine, record = self.child(run, 778, 'engine')
+            sent = []
+            def send(fd, _):
+                self.competing_lock(run, True)
+                sent.append(fd)
+            with patch.object(load, 'text', return_value='0::/public.service'), \
+                 patch.object(load.os, 'pidfd_open', side_effect=lambda pid: pid), \
+                 patch.object(load.os, 'close'), patch.object(load.signal, 'pidfd_send_signal', side_effect=send):
+                result = run.stop()
+            self.assertEqual(sent, [778, 777])
+            self.assertEqual(result['process_records'], 2)
+            self.assertEqual((node.returncode, engine.returncode), (0, 0))
+            self.assertTrue(record['public_guard_observed'])
+            self.assertTrue(all(value['terminal'] == 'OWNED_CHILD_REAPED' for value in run.owned_observations()))
+
+    def test_first_identity_or_save_failure_retains_and_reaps_direct_child(self):
+        for failure in ['identity', 'save']:
+            run, _, owner = self.fixture()
+            process, _ = self.child(run)
+            original_read, original_save = Path.read_text, run.save_processes
+            def read(path, *args, **kwargs):
+                if str(path) == '/proc/sys/kernel/random/boot_id':
+                    return 'PUBLIC_BOOT'
+                if str(path) == '/proc/777/stat':
+                    if failure == 'identity':
+                        raise OSError('PUBLIC_FIRST_IDENTITY_FAILURE')
+                    return '777 (public) S ' + ' '.join(['0'] * 18 + ['123'])
+                return original_read(path, *args, **kwargs)
+            saves = []
+            def save(rows):
+                saves.append(True)
+                if failure == 'save' and len(saves) == 1:
+                    raise OSError('PUBLIC_FIRST_SAVE_FAILURE')
+                original_save(rows)
+            with run.lock():
+                run.begin_ownership('/public.service')
+                startup_rows = []
+                with patch.object(owner.subprocess, 'Popen', return_value=process), \
+                     patch.object(Path, 'read_text', new=read), patch.object(run, 'save_processes', side_effect=save), \
+                     patch.object(load, 'text', return_value='0::/public.service'), self.subTest(failure=failure):
+                    with self.assertRaisesRegex(OSError, '^PUBLIC_FIRST_' + failure.upper() + '_FAILURE$'):
+                        run.spawn({'operator_id': 'public'}, 'node', startup_rows)
+                self.assertEqual(process.kills, 1)
+                self.assertEqual(process.returncode, -9)
+                self.assertEqual(len(run.owned.children), 1)
+                self.assertEqual(len(startup_rows), 1)
+                self.assertEqual(run.owned_observations()[0]['terminal'], 'OWNED_CHILD_REAPED_AFTER_FAILURE')
+                self.assertEqual(run.stop()['process_records'], 1)
+                self.competing_lock(run, True)
+
+
+if __name__ == '__main__':
+    unittest.main()

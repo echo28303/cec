@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cec-concurrent-load-plan-v1",
+  "title": "CEC finite concurrent observer calibration, private input",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "reference_plan_file", "kind", "measured_actions",
+    "arrival_interval_ms", "drain_seconds", "artifact_poll_interval_ms",
+    "history_poll_interval_ms", "observer_roles", "retry_rounds"
+  ],
+  "properties": {
+    "schema": { "const": "cec-concurrent-load-plan-v1" },
+    "reference_plan_file": { "type": "string", "pattern": "^/", "minLength": 2 },
+    "kind": { "enum": ["real_wallet", "consensus_only"] },
+    "measured_actions": { "const": 12 },
+    "arrival_interval_ms": { "const": 5000 },
+    "drain_seconds": { "const": 120 },
+    "artifact_poll_interval_ms": { "const": 1000 },
+    "history_poll_interval_ms": { "const": 1000 },
+    "observer_roles": { "const": 2 },
+    "retry_rounds": { "const": 2 }
+  },
+  "$comment": "Runtime additionally requires an owner-only canonical CEC .local run, its sentinel and pinned manifest/trust inputs, and a strict existing end-to-end reference plan with one warmup plus twelve independent measured actions, 120-second individual deadlines, 120 polls, 2-second artifact timeouts, 1-second polling, two exact retries, and twenty-six distinct wallet/keyring/cache/config sets. This new schema is not accepted by the historical finite-load supervisor or summary tool."
+}

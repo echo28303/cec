@@ -1,0 +1,1021 @@
+//! Fixed event/scheduling tests only. No monetary or native verification stub.
+use super::*;
+use std::sync::atomic::AtomicU64;
+
+fn okay<T>(result: Result<T>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(_) => panic!("CONCURRENT_TEST_UNEXPECTED_FAILURE"),
+    }
+}
+
+fn rejected<T>(result: Result<T>, wanted: &'static str) {
+    assert!(
+        matches!(result, Err(Failure(code)) if code == wanted),
+        "CONCURRENT_TEST_REJECTION"
+    );
+}
+
+fn window() -> Window {
+    okay(Window::new(100))
+}
+
+fn record(role: Role, sequence: u64, at: u64, event: Event) -> Record {
+    Record {
+        role,
+        sequence,
+        recorded_ns: at,
+        event,
+    }
+}
+
+fn prepared_event() -> Event {
+    Event::Prepared {
+        index: 1,
+        tx: "11".repeat(32),
+        bytes: cec_crypto::PAYMENT_BYTES,
+        sha256: "22".repeat(32),
+    }
+}
+
+fn http_event(attempt: u8, admitted: bool) -> HttpObservation {
+    HttpObservation {
+        attempt,
+        started_ns: 120,
+        finished_ns: Some(130),
+        admitted,
+        code: if admitted { None } else { Some("BUSY".into()) },
+        invalid_evidence: false,
+    }
+}
+
+fn admitted_reducer() -> Reducer {
+    let mut reducer = okay(Reducer::base(window(), Kind::ConsensusOnly));
+    okay(reducer.apply(record(Role::Issuer, 1, 110, prepared_event())));
+    okay(reducer.apply(record(
+        Role::Issuer,
+        2,
+        115,
+        Event::HttpIntent {
+            index: 1,
+            attempt: 0,
+        },
+    )));
+    okay(reducer.apply(record(
+        Role::Issuer,
+        3,
+        140,
+        Event::HttpFinished {
+            index: 1,
+            observation: http_event(0, true),
+        },
+    )));
+    reducer
+}
+
+fn finish_roles(reducer: &mut Reducer, at: u64) {
+    let view = serde_json::to_value(&*reducer).expect("SYNTHETIC_ENCODING");
+    for (role, name) in [
+        (Role::Scheduler, "scheduler"),
+        (Role::Issuer, "issuer"),
+        (Role::History, "history"),
+        (Role::Recipient, "recipient"),
+    ] {
+        let sequence = view["role_sequences"][name].as_u64().unwrap_or(0) + 1;
+        okay(reducer.apply(record(role, sequence, at, Event::Complete)));
+    }
+    okay(reducer.finish(at, None));
+}
+
+fn plan_json() -> Value {
+    json!({"schema":"cec-concurrent-load-plan-v1","reference_plan_file":"/synthetic/private-plan.json",
+        "kind":"real_wallet","measured_actions":12,"arrival_interval_ms":5000,"drain_seconds":120,
+        "artifact_poll_interval_ms":1000,"history_poll_interval_ms":1000,"observer_roles":2,"retry_rounds":2})
+}
+
+#[test]
+fn strict_plan_rejects_unknown_fields_and_changed_calibration() {
+    let value = plan_json();
+    let plan: ConcurrentPlan = serde_json::from_value(value.clone()).expect("SYNTHETIC_PLAN");
+    okay(plan.shape());
+    for key in [
+        "measured_actions",
+        "arrival_interval_ms",
+        "drain_seconds",
+        "artifact_poll_interval_ms",
+        "history_poll_interval_ms",
+        "observer_roles",
+        "retry_rounds",
+    ] {
+        let mut changed = value.clone();
+        changed[key] = json!(0);
+        let plan: ConcurrentPlan = serde_json::from_value(changed).expect("SYNTHETIC_PLAN");
+        rejected(plan.shape(), "CONCURRENT_CALIBRATION_PLAN");
+    }
+    let mut changed = value;
+    changed["accept_unverified_history"] = json!(true);
+    assert!(
+        serde_json::from_value::<ConcurrentPlan>(changed).is_err(),
+        "STRICT_UNKNOWN_FIELD"
+    );
+    let mut changed = plan_json();
+    changed["kind"] = json!("mock");
+    assert!(
+        serde_json::from_value::<ConcurrentPlan>(changed).is_err(),
+        "STRICT_KIND"
+    );
+}
+
+#[test]
+fn deadlines_follow_scheduled_arrival_without_common_extension() {
+    let w = window();
+    assert!(
+        okay(w.scheduled(1)) == 100 && okay(w.scheduled(12)) == 55_000_000_100,
+        "ARRIVAL_SCHEDULE"
+    );
+    assert!(
+        okay(w.deadline(1)) == 120_000_000_100 && okay(w.deadline(12)) == 175_000_000_100,
+        "ACTION_CUTOFF"
+    );
+    assert!(
+        w.end == 60_000_000_100 && w.stop == 180_000_000_100,
+        "DRAIN_CUTOFF"
+    );
+    rejected(w.deadline(0), "ACTION_INDEX");
+    rejected(w.deadline(13), "ACTION_INDEX");
+    rejected(Window::new(u64::MAX), "CLOCK_BOUND");
+}
+
+#[test]
+fn reducer_rejects_role_sequence_and_clock_misuse() {
+    let mut reducer = okay(Reducer::base(window(), Kind::RealWallet));
+    rejected(
+        reducer.apply(record(Role::History, 1, 100, prepared_event())),
+        "ROLE_EVENT_AUTHORITY",
+    );
+    rejected(
+        reducer.apply(record(Role::Issuer, 2, 100, prepared_event())),
+        "EVENT_SEQUENCE_GAP_OR_REPEAT",
+    );
+    okay(reducer.apply(record(Role::Issuer, 1, 110, prepared_event())));
+    rejected(
+        reducer.apply(record(Role::Issuer, 1, 120, Event::Complete)),
+        "EVENT_SEQUENCE_GAP_OR_REPEAT",
+    );
+    rejected(
+        reducer.apply(record(Role::Issuer, 2, 109, Event::Complete)),
+        "ROLE_CLOCK_REVERSAL",
+    );
+    okay(reducer.apply(record(Role::Issuer, 2, 120, Event::Complete)));
+    rejected(
+        reducer.apply(record(Role::Issuer, 3, 130, Event::Complete)),
+        "ROLE_EVENT_AUTHORITY",
+    );
+}
+
+#[test]
+fn reducer_accepts_cross_role_queue_confirmation_interleaving() {
+    let mut reducer = okay(Reducer::base(window(), Kind::RealWallet));
+    okay(reducer.apply(record(
+        Role::Scheduler,
+        1,
+        100,
+        Event::Offered {
+            index: 1,
+            scheduled_ns: 100,
+        },
+    )));
+    okay(reducer.apply(record(Role::Issuer, 1, 115, Event::Dequeued { index: 1 })));
+    okay(reducer.apply(record(
+        Role::Scheduler,
+        2,
+        120,
+        Event::Enqueued {
+            index: 1,
+            started_ns: 110,
+            finished_ns: 118,
+            accepted: true,
+        },
+    )));
+    let view = serde_json::to_value(reducer).expect("SYNTHETIC_ENCODING");
+    assert!(
+        view["actions"][0]["dequeued_ns"] == 115 && view["actions"][0]["enqueue_bracket"][1] == 118,
+        "QUEUE_ORDER"
+    );
+}
+
+#[test]
+fn full_arrival_queue_does_not_invent_http() {
+    let mut reducer = okay(Reducer::base(window(), Kind::RealWallet));
+    okay(reducer.apply(record(
+        Role::Scheduler,
+        1,
+        100,
+        Event::Offered {
+            index: 1,
+            scheduled_ns: 100,
+        },
+    )));
+    okay(reducer.apply(record(
+        Role::Scheduler,
+        2,
+        120,
+        Event::Enqueued {
+            index: 1,
+            started_ns: 110,
+            finished_ns: 118,
+            accepted: false,
+        },
+    )));
+    rejected(
+        reducer.apply(record(Role::Issuer, 1, 130, Event::Dequeued { index: 1 })),
+        "CLIENT_DEQUEUE",
+    );
+    finish_roles(&mut reducer, 200);
+    let summary = reducer.summary();
+    assert!(
+        summary["client_queue_full"] == 1 && summary["known_http_attempts"] == 0,
+        "QUEUE_CENSUS"
+    );
+}
+
+#[test]
+fn interrupted_http_intent_keeps_effective_population_unknown() {
+    let mut reducer = okay(Reducer::base(window(), Kind::ConsensusOnly));
+    okay(reducer.apply(record(Role::Issuer, 1, 110, prepared_event())));
+    okay(reducer.apply(record(
+        Role::Issuer,
+        2,
+        115,
+        Event::HttpIntent {
+            index: 1,
+            attempt: 0,
+        },
+    )));
+    okay(reducer.finish(200, Some("TEST_INTERRUPTION")));
+    let summary = reducer.summary();
+    assert!(
+        summary["known_http_attempts"] == 0 && summary["submission_event_census_complete"] == false,
+        "INCOMPLETE_CENSUS"
+    );
+    assert!(
+        summary["actual_not_submitted"].is_null()
+            && summary["effective_unresolved_submitted"].is_null()
+            && summary["observed_drain_ns"].is_null(),
+        "UNKNOWN_POPULATION"
+    );
+}
+
+#[test]
+fn expired_before_dispatch_clears_intent_without_request() {
+    let mut reducer = okay(Reducer::base(window(), Kind::ConsensusOnly));
+    okay(reducer.apply(record(Role::Issuer, 1, 110, prepared_event())));
+    okay(reducer.apply(record(
+        Role::Issuer,
+        2,
+        115,
+        Event::HttpIntent {
+            index: 1,
+            attempt: 0,
+        },
+    )));
+    okay(reducer.apply(record(
+        Role::Issuer,
+        3,
+        120,
+        Event::HttpNotDispatched {
+            index: 1,
+            attempt: 0,
+        },
+    )));
+    finish_roles(&mut reducer, 200);
+    let summary = reducer.summary();
+    assert!(summary["known_http_attempts"] == 0, "INTENT_NOT_HTTP");
+}
+
+#[test]
+fn complete_arrival_and_dispatch_census_can_report_empty_submitted_population() {
+    let w = window();
+    let mut reducer = okay(Reducer::base(w, Kind::RealWallet));
+    for index in 1..=COUNT {
+        let at = okay(w.scheduled(index));
+        let sequence = (index as u64 - 1) * 2;
+        okay(reducer.apply(record(
+            Role::Scheduler,
+            sequence + 1,
+            at,
+            Event::Offered {
+                index,
+                scheduled_ns: at,
+            },
+        )));
+        okay(reducer.apply(record(
+            Role::Scheduler,
+            sequence + 2,
+            at + 2,
+            Event::Enqueued {
+                index,
+                started_ns: at,
+                finished_ns: at + 1,
+                accepted: true,
+            },
+        )));
+    }
+    for index in 1..=COUNT {
+        let sequence = (index as u64 - 1) * 2;
+        let at = w.stop + sequence;
+        okay(reducer.apply(record(
+            Role::Issuer,
+            sequence + 1,
+            at + 3,
+            Event::Dequeued { index },
+        )));
+        okay(reducer.apply(record(
+            Role::Issuer,
+            sequence + 2,
+            at + 4,
+            Event::Outcome {
+                index,
+                outcome: "NOT_DISPATCHED_BEFORE_DEADLINE",
+                code: None,
+            },
+        )));
+    }
+    finish_roles(&mut reducer, w.stop + COUNT as u64 * 2 + 4);
+    let summary = reducer.summary();
+    assert!(
+        summary["submission_event_census_complete"] == true
+            && summary["actual_not_submitted"] == COUNT
+            && summary["known_http_attempts"] == 0,
+        "COMPLETE_EMPTY_CENSUS"
+    );
+}
+
+#[test]
+fn invalid_submit_evidence_is_distinct_from_retryable_busy() {
+    okay(http_event(0, false).validate());
+    let mut invalid = http_event(0, true);
+    invalid.invalid_evidence = true;
+    rejected(invalid.validate(), "INVALID_SUBMIT_EVIDENCE");
+    let mut rejected_payment = http_event(0, false);
+    rejected_payment.code = Some("WRONG_CONTEXT".into());
+    rejected(
+        rejected_payment.validate(),
+        "UNEXPECTED_VALID_PAYMENT_REJECTION",
+    );
+}
+
+#[test]
+fn successful_cli_return_still_retains_remote_submit_rejection_code() {
+    let timings = json!({"error_code":null,"offsets_ns":{"submit_request_started":120,"submit_request_complete":130}});
+    for (code, expected) in [
+        ("BUSY", None),
+        ("INVALID_REMOTE_EVIDENCE", Some("INVALID_SUBMIT_EVIDENCE")),
+        ("WRONG_CONTEXT", Some("UNEXPECTED_VALID_PAYMENT_REJECTION")),
+    ] {
+        let outcome = cli::Outcome {
+            value: json!({"admission_reported":false,"code":code}),
+            exit_code: 1,
+        };
+        let observation =
+            http_from_command(&timings, Some(&outcome)).expect("HTTP_BOUNDARY_PRESENT");
+        assert!(
+            observation.code.as_deref() == Some(code),
+            "CLI_REMOTE_CODE_RETAINED"
+        );
+        match expected {
+            Some(code) => rejected(observation.validate(), code),
+            None => okay(observation.validate()),
+        }
+    }
+}
+
+#[test]
+fn real_command_http_survives_later_pending_readback_failure() {
+    let mut reducer = okay(Reducer::base(window(), Kind::RealWallet));
+    okay(reducer.apply(record(
+        Role::Issuer,
+        1,
+        110,
+        Event::CommandStarted { index: 1 },
+    )));
+    okay(reducer.apply(record(
+        Role::Issuer,
+        2,
+        140,
+        Event::CommandFinished {
+            index: 1,
+            timings: json!({"offsets_ns":{"wallet_journal_sync_complete":115}}),
+            http: Some(http_event(0, true)),
+            tx: Some("11".repeat(32)),
+        },
+    )));
+    okay(reducer.apply(record(
+        Role::Issuer,
+        3,
+        150,
+        Event::Failed {
+            index: Some(1),
+            code: "EXACT_JOURNAL_BYTES_UNAVAILABLE",
+        },
+    )));
+    okay(reducer.finish(160, Some("EXACT_JOURNAL_BYTES_UNAVAILABLE")));
+    let summary = reducer.summary();
+    assert!(
+        summary["known_logical_submissions"] == 1
+            && summary["known_http_attempts"] == 1
+            && summary["known_unresolved_submitted"] == 1,
+        "PRESERVED_HTTP_CENSUS"
+    );
+    assert!(
+        summary["observed_drain_ns"].is_null(),
+        "FAILED_READBACK_NOT_DRAINED"
+    );
+}
+
+#[test]
+fn command_interruption_stays_null_without_fictitious_completion() {
+    let mut reducer = okay(Reducer::base(window(), Kind::RealWallet));
+    okay(reducer.apply(record(
+        Role::Issuer,
+        1,
+        110,
+        Event::CommandStarted { index: 1 },
+    )));
+    okay(reducer.finish(150, Some("TEST_INTERRUPTION")));
+    let view = serde_json::to_value(&reducer).expect("SYNTHETIC_ENCODING");
+    assert!(
+        view["actions"][0]["command_in_flight"] == true
+            && view["actions"][0]["finished_ns"].is_null(),
+        "INTERRUPTED_NULL"
+    );
+    assert!(
+        reducer.summary()["submission_event_census_complete"] == false,
+        "INTERRUPTED_CENSUS"
+    );
+}
+
+#[test]
+fn exact_deadline_is_eligible_and_late_observation_stays_censored() {
+    for late in [false, true] {
+        let mut reducer = admitted_reducer();
+        let deadline = okay(window().deadline(1));
+        for (sequence, kind) in [
+            "final_verified",
+            "checkpoint_inclusion_verified",
+            "target_notes_spendable",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = deadline + u64::from(late);
+            okay(reducer.apply(record(
+                Role::Recipient,
+                sequence as u64 + 1,
+                at,
+                Event::Mark {
+                    index: 1,
+                    kind,
+                    at_ns: at,
+                },
+            )));
+        }
+        let pass = reducer.apply(record(
+            Role::Recipient,
+            4,
+            deadline + 2,
+            Event::Outcome {
+                index: 1,
+                outcome: "PASS",
+                code: None,
+            },
+        ));
+        if late {
+            rejected(pass, "FALSE_ACTION_PASS");
+        } else {
+            okay(pass);
+        }
+        let summary = reducer.summary();
+        assert!(
+            summary["spendable"] == usize::from(!late),
+            "DEADLINE_CENSORING"
+        );
+        let view = serde_json::to_value(reducer).expect("SYNTHETIC_ENCODING");
+        assert!(
+            view["actions"][0]["marks"]["target_notes_spendable"] == deadline + u64::from(late),
+            "LATE_MARK_RETAINED"
+        );
+    }
+}
+
+#[test]
+fn invalid_identity_or_unsubmitted_milestone_cannot_pass() {
+    let mut empty = okay(Reducer::base(window(), Kind::RealWallet));
+    rejected(
+        empty.apply(record(
+            Role::Recipient,
+            1,
+            100,
+            Event::Mark {
+                index: 1,
+                kind: "final_verified",
+                at_ns: 100,
+            },
+        )),
+        "UNSUBMITTED_MILESTONE",
+    );
+    let mut reducer = admitted_reducer();
+    rejected(
+        reducer.apply(record(
+            Role::Issuer,
+            4,
+            150,
+            Event::Prepared {
+                index: 1,
+                tx: "33".repeat(32),
+                bytes: cec_crypto::PAYMENT_BYTES,
+                sha256: "22".repeat(32),
+            },
+        )),
+        "ACTION_TX_CHANGED",
+    );
+    rejected(
+        reducer.apply(record(
+            Role::Recipient,
+            1,
+            160,
+            Event::Mark {
+                index: 1,
+                kind: "final_verified",
+                at_ns: 100,
+            },
+        )),
+        "MILESTONE_BEFORE_SUBMISSION",
+    );
+    let evidence = Event::Artifact {
+        index: 1,
+        kind: "receipt",
+        bytes: 200,
+        sha256: "33".repeat(32),
+    };
+    okay(reducer.apply(record(Role::Recipient, 1, 160, evidence)));
+    rejected(
+        reducer.apply(record(
+            Role::Recipient,
+            2,
+            170,
+            Event::Artifact {
+                index: 1,
+                kind: "receipt",
+                bytes: 200,
+                sha256: "44".repeat(32),
+            },
+        )),
+        "ARTIFACT_CHANGED",
+    );
+}
+
+#[test]
+fn standalone_and_receipt_rc_digests_are_separate_authenticated_observations() {
+    let mut reducer = admitted_reducer();
+    okay(reducer.apply(record(
+        Role::Recipient,
+        1,
+        160,
+        Event::Artifact {
+            index: 1,
+            kind: "reserve_certificate",
+            bytes: 200,
+            sha256: "33".repeat(32),
+        },
+    )));
+    okay(reducer.apply(record(
+        Role::Recipient,
+        2,
+        170,
+        Event::Artifact {
+            index: 1,
+            kind: "receipt_reserve_certificate",
+            bytes: 200,
+            sha256: "44".repeat(32),
+        },
+    )));
+    let view = serde_json::to_value(reducer).expect("SYNTHETIC_ENCODING");
+    assert!(
+        view["actions"][0]["artifacts"]
+            .as_object()
+            .is_some_and(|v| v.len() == 2),
+        "DISTINCT_RC_RECORDS"
+    );
+}
+
+#[test]
+fn slow_observer_retains_due_lag_and_late_work_without_stopping_arrival_records() {
+    let mut reducer = admitted_reducer();
+    okay(reducer.apply(record(
+        Role::Recipient,
+        1,
+        150,
+        Event::ObservationDequeued { index: 1 },
+    )));
+    let second = okay(window().scheduled(2));
+    okay(reducer.apply(record(
+        Role::Scheduler,
+        1,
+        second,
+        Event::Offered {
+            index: 2,
+            scheduled_ns: second,
+        },
+    )));
+    okay(reducer.apply(record(
+        Role::Scheduler,
+        2,
+        second + 2,
+        Event::Enqueued {
+            index: 2,
+            started_ns: second,
+            finished_ns: second + 1,
+            accepted: true,
+        },
+    )));
+    let deadline = okay(window().deadline(1));
+    okay(reducer.apply(record(
+        Role::Recipient,
+        2,
+        deadline + 1,
+        Event::ObserverTurn {
+            index: 1,
+            poll: 1,
+            due_ns: 200,
+            started_ns: deadline + 1,
+            active_actions: 1,
+            shared_height: 1,
+        },
+    )));
+    okay(reducer.apply(record(
+        Role::Recipient,
+        3,
+        deadline + 2,
+        Event::Mark {
+            index: 1,
+            kind: "final_verified",
+            at_ns: deadline + 2,
+        },
+    )));
+    let view = serde_json::to_value(&reducer).expect("SYNTHETIC_ENCODING");
+    assert!(
+        view["actions"][1]["offered_ns"] == second
+            && view["actions"][0]["observer_turns"][0]["due_lag_ns"] == deadline + 1 - 200,
+        "OBSERVER_LAG_RECORDED"
+    );
+    assert!(reducer.summary()["final"] == 0, "LATE_NOT_ELIGIBLE");
+}
+
+#[test]
+fn control_inclusion_and_recipient_readiness_remain_distinct_clocks() {
+    let mut reducer = admitted_reducer();
+    for (sequence, kind, at) in [
+        (1, "checkpoint_inclusion_verified", 150),
+        (2, "final_verified", 150),
+        (3, "native_recipient_verified", 190),
+        (4, "target_notes_spendable", 190),
+    ] {
+        okay(reducer.apply(record(
+            Role::Recipient,
+            sequence,
+            at,
+            Event::Mark {
+                index: 1,
+                kind,
+                at_ns: at,
+            },
+        )));
+    }
+    let summary = reducer.summary();
+    assert!(
+        summary["latencies_submit_to_authenticated_observation"]["final_verified"]["median_ns"]
+            == 30
+            && summary["latencies_submit_to_authenticated_observation"]["native_recipient_verified"]
+                ["median_ns"]
+                == 70,
+        "CONTROL_CLOCK_DISTINCTION"
+    );
+}
+
+#[test]
+fn delivery_requires_durable_before_reducer_clock() {
+    let mut reducer = okay(Reducer::base(window(), Kind::RealWallet));
+    rejected(
+        reducer.delivered(
+            Delivery {
+                record: record(Role::Issuer, 1, 100, prepared_event()),
+                persisted_ns: 99,
+            },
+            120,
+        ),
+        "DELIVERY_CLOCK",
+    );
+    rejected(
+        reducer.delivered(
+            Delivery {
+                record: record(Role::Issuer, 1, 100, prepared_event()),
+                persisted_ns: 130,
+            },
+            120,
+        ),
+        "DELIVERY_CLOCK",
+    );
+    okay(reducer.delivered(
+        Delivery {
+            record: record(Role::Issuer, 1, 100, prepared_event()),
+            persisted_ns: 110,
+        },
+        120,
+    ));
+    let view = serde_json::to_value(reducer).expect("SYNTHETIC_ENCODING");
+    assert!(
+        view["journal_deliveries"][0]["persisted_ns"] == 110
+            && view["journal_deliveries"][0]["reducer_received_ns"] == 120,
+        "DELIVERY_CLOCKS"
+    );
+}
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("TEST_PROJECT");
+        let local = project.join(".local");
+        assert!(local.is_dir(), "TEST_LOCAL_REQUIRED");
+        let path = local.join(format!(
+            "concurrent-source-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .expect("TEST_DIRECTORY");
+        Self(path)
+    }
+    fn records(&self, role: &str) -> Vec<Value> {
+        let raw = fs::read(self.0.join(format!("{role}.jsonl"))).expect("TEST_JOURNAL_READ");
+        raw.split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).expect("TEST_JOURNAL_ENCODING"))
+            .collect()
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // Positively identified fixed synthetic files only; preserve unexpected files.
+        for role in ["scheduler", "issuer", "history", "recipient"] {
+            let _ = fs::remove_file(self.0.join(format!("{role}.jsonl")));
+        }
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+#[test]
+fn full_reducer_queue_preserves_durable_failed_delivery() {
+    let scratch = Scratch::new();
+    let cancelled = AtomicBool::new(false);
+    let (tx, _rx) = mpsc::sync_channel(1);
+    let mut journal = okay(Journal::new(
+        &scratch.0,
+        Role::History,
+        Instant::now(),
+        tx,
+        &cancelled,
+    ));
+    okay(journal.emit(Event::Phase {
+        index: None,
+        kind: "test_phase",
+        started_ns: 0,
+        finished_ns: 0,
+        code: "TEST",
+    }));
+    rejected(journal.emit(Event::Complete), "REDUCER_QUEUE_UNAVAILABLE");
+    assert!(cancelled.load(Ordering::SeqCst), "QUEUE_FAILURE_CANCELS");
+    let records = scratch.records("history");
+    assert!(
+        records.len() == 2 && records[1]["event"]["event"] == "complete",
+        "DURABLE_EVENT_NOT_DROPPED"
+    );
+}
+
+#[test]
+fn observer_journal_progresses_while_sender_is_blocked() {
+    let scratch = Scratch::new();
+    let origin = Instant::now();
+    let cancelled = AtomicBool::new(false);
+    let (events_tx, events_rx) = mpsc::sync_channel(8);
+    let issuer = okay(Journal::new(
+        &scratch.0,
+        Role::Issuer,
+        origin,
+        events_tx.clone(),
+        &cancelled,
+    ));
+    let observer = okay(Journal::new(
+        &scratch.0,
+        Role::History,
+        origin,
+        events_tx,
+        &cancelled,
+    ));
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    thread::scope(|scope| {
+        let sender = scope.spawn(move || {
+            role_run(issuer, |journal| {
+                journal.emit(Event::CommandStarted { index: 1 })?;
+                checked(
+                    release_rx.recv_timeout(Duration::from_secs(2)),
+                    "TEST_SENDER_TIMEOUT",
+                )?;
+                journal.emit(Event::CommandFinished {
+                    index: 1,
+                    timings: json!({}),
+                    http: None,
+                    tx: None,
+                })
+            })
+        });
+        let first = events_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("TEST_FIRST_EVENT");
+        assert!(
+            matches!(first.record.event, Event::CommandStarted { index: 1 }),
+            "SENDER_STARTED"
+        );
+        let history = scope.spawn(move || {
+            role_run(observer, |journal| {
+                let at = ns(origin);
+                journal.emit(Event::Phase {
+                    index: None,
+                    kind: "test_observer_progress",
+                    started_ns: at,
+                    finished_ns: at,
+                    code: "TEST",
+                })
+            })
+        });
+        let second = events_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("TEST_OBSERVER_EVENT");
+        assert!(
+            matches!(
+                second.record.event,
+                Event::Phase {
+                    kind: "test_observer_progress",
+                    ..
+                }
+            ),
+            "OBSERVER_PRECEDES_SENDER_COMPLETION"
+        );
+        assert!(
+            scratch.records("issuer").len() == 1 && !scratch.records("history").is_empty(),
+            "DURABLE_CONCURRENT_PROGRESS"
+        );
+        release_tx.send(()).expect("TEST_RELEASE");
+        okay(sender.join().expect("TEST_SENDER_JOIN"));
+        okay(history.join().expect("TEST_OBSERVER_JOIN"));
+    });
+}
+
+fn assert_primary_failure(reducer: &Reducer, code: &str, outcome: &str) {
+    let value = serde_json::to_value(reducer).expect("SYNTHETIC_ENCODING");
+    assert!(
+        value["actions"][0]["failure_code"] == code && value["actions"][0]["outcome"] == outcome,
+        "PRIMARY_FAILURE_MUST_SURVIVE"
+    );
+}
+
+#[test]
+fn primary_invalid_failure_survives_later_cancellation() {
+    let mut reducer = admitted_reducer();
+    okay(reducer.apply(record(
+        Role::Recipient,
+        1,
+        150,
+        Event::Failed {
+            index: Some(1),
+            code: "INVALID_RECEIPT_CERTIFICATES",
+        },
+    )));
+    okay(reducer.apply(record(
+        Role::Issuer,
+        4,
+        160,
+        Event::Failed {
+            index: Some(1),
+            code: "ROLE_CANCELLED",
+        },
+    )));
+    assert_primary_failure(&reducer, "INVALID_RECEIPT_CERTIFICATES", "INVALID_EVIDENCE");
+    assert!(
+        reducer.summary()["invalid_evidence"] == 1,
+        "INVALID_CENSUS_RETAINED"
+    );
+}
+
+#[test]
+fn primary_invalid_failure_supersedes_earlier_cancellation() {
+    let mut reducer = admitted_reducer();
+    okay(reducer.apply(record(
+        Role::Issuer,
+        4,
+        150,
+        Event::Failed {
+            index: Some(1),
+            code: "ROLE_CANCELLED",
+        },
+    )));
+    okay(reducer.apply(record(
+        Role::Recipient,
+        1,
+        160,
+        Event::Failed {
+            index: Some(1),
+            code: "INVALID_RECEIPT_CERTIFICATES",
+        },
+    )));
+    assert_primary_failure(&reducer, "INVALID_RECEIPT_CERTIFICATES", "INVALID_EVIDENCE");
+    assert!(
+        reducer.summary()["invalid_evidence"] == 1,
+        "INVALID_CENSUS_RETAINED"
+    );
+}
+
+#[test]
+fn primary_failure_survives_later_real_completion_observations() {
+    for (code, outcome) in [
+        ("INVALID_SUBMIT_EVIDENCE", "INVALID_EVIDENCE"),
+        ("EXACT_JOURNAL_BYTES_UNAVAILABLE", "ACTION_FAILED"),
+    ] {
+        let mut reducer = admitted_reducer();
+        okay(reducer.apply(record(
+            Role::Issuer,
+            4,
+            150,
+            Event::Failed {
+                index: Some(1),
+                code,
+            },
+        )));
+        for (sequence, kind) in [
+            "final_verified",
+            "checkpoint_inclusion_verified",
+            "target_notes_spendable",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            okay(reducer.apply(record(
+                Role::Recipient,
+                sequence as u64 + 1,
+                160 + sequence as u64,
+                Event::Mark {
+                    index: 1,
+                    kind,
+                    at_ns: 160 + sequence as u64,
+                },
+            )));
+        }
+        okay(reducer.apply(record(
+            Role::Recipient,
+            4,
+            180,
+            Event::Outcome {
+                index: 1,
+                outcome: "PASS",
+                code: None,
+            },
+        )));
+        assert_primary_failure(&reducer, code, outcome);
+        let value = serde_json::to_value(reducer).expect("SYNTHETIC_ENCODING");
+        assert!(
+            value["actions"][0]["marks"]["target_notes_spendable"] == 162,
+            "LATER_VERIFICATION_RETAINED"
+        );
+    }
+}
+
+#[test]
+fn primary_artifact_validation_failure_is_invalid_evidence() {
+    let mut reducer = admitted_reducer();
+    okay(reducer.apply(record(
+        Role::Recipient,
+        1,
+        150,
+        Event::Failed {
+            index: Some(1),
+            code: "INVALID_ARTIFACT_EVIDENCE",
+        },
+    )));
+    assert_primary_failure(&reducer, "INVALID_ARTIFACT_EVIDENCE", "INVALID_EVIDENCE");
+}

@@ -1,0 +1,1007 @@
+use super::*;
+
+pub(super) struct Pending {
+    pub index: usize,
+    pub tx: Id,
+    pub bytes: Vec<u8>,
+}
+pub(super) struct Snapshot {
+    pub replay: Arc<VerifiedReplay>,
+    pub verified_ns: u64,
+}
+impl Snapshot {
+    pub fn height(&self) -> u64 {
+        self.replay.ledger().height()
+    }
+}
+pub(super) struct SnapshotEnvelope {
+    snapshot: Snapshot,
+    acknowledged: SyncSender<()>,
+}
+pub(super) enum PendingMessage {
+    Payment(Pending),
+    IssuerComplete,
+}
+
+pub(super) fn schedule(
+    journal: &mut Journal<'_>,
+    sender: SyncSender<usize>,
+    window: Window,
+    origin: Instant,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    for index in 1..=COUNT {
+        journal.active = None;
+        let scheduled_ns = window.scheduled(index)?;
+        if !pause_until(origin, scheduled_ns, cancelled) {
+            return Err(Failure("ROLE_CANCELLED"));
+        }
+        journal.active = Some(index);
+        journal.emit(Event::Offered {
+            index,
+            scheduled_ns,
+        })?;
+        let started_ns = ns(origin);
+        let accepted = match sender.try_send(index) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Disconnected(_)) => return Err(Failure("ISSUER_DISCONNECTED")),
+        };
+        journal.emit(Event::Enqueued {
+            index,
+            started_ns,
+            finished_ns: ns(origin),
+            accepted,
+        })?;
+    }
+    journal.active = None;
+    Ok(())
+}
+
+fn exact_submit(
+    run: &Run,
+    pending: &Pending,
+    attempt: u8,
+    journal: &mut Journal<'_>,
+    window: Window,
+    origin: Instant,
+) -> Result<(bool, bool)> {
+    run.stable_inputs(pending.index)?;
+    let deadline = window.deadline(pending.index)?;
+    if ns(origin) >= deadline {
+        return Ok((false, false));
+    }
+    let source = &run.configs[&run.plan.actions[pending.index].sender_config];
+    require(
+        original_payment(source, &pending.tx)? == pending.bytes,
+        "PREPARED_BYTES_CHANGED",
+    )?;
+    if ns(origin) >= deadline {
+        return Ok((false, false));
+    }
+    journal.emit(Event::HttpIntent {
+        index: pending.index,
+        attempt,
+    })?;
+    if ns(origin) >= deadline {
+        journal.emit(Event::HttpNotDispatched {
+            index: pending.index,
+            attempt,
+        })?;
+        return Ok((false, false));
+    }
+    let started_ns = ns(origin);
+    let timeout = Duration::from_nanos(deadline.saturating_sub(started_ns))
+        .min(Duration::from_millis(run.plan.artifact_timeout_ms));
+    let result = post_blocking(
+        source.api_address,
+        &Request::SubmitPayment {
+            payment_b64: cec_api::encode(&pending.bytes),
+        },
+        MAX_RESPONSE,
+        timeout,
+    )
+    .and_then(|r| r.into_result());
+    let (admitted, code, invalid) = match result {
+        Ok(value) => {
+            let valid = value["tx_id_hex"].as_str() == Some(hex::encode(pending.tx).as_str())
+                && matches!(
+                    value["status"].as_str(),
+                    Some("PENDING_UNKNOWN" | "CHECKPOINTED")
+                );
+            (valid, None, !valid)
+        }
+        Err(code) => (false, Some(code.to_string()), false),
+    };
+    let observation = HttpObservation {
+        attempt,
+        started_ns,
+        finished_ns: Some(ns(origin)),
+        admitted,
+        code,
+        invalid_evidence: invalid,
+    };
+    journal.emit(Event::HttpFinished {
+        index: pending.index,
+        observation: observation.clone(),
+    })?;
+    observation.validate()?;
+    Ok((true, admitted))
+}
+
+pub(super) fn http_from_command(
+    timings: &Value,
+    outcome: Option<&cli::Outcome>,
+) -> Option<HttpObservation> {
+    let started_ns = timings["offsets_ns"]["submit_request_started"].as_u64()?;
+    let code = outcome
+        .and_then(|result| result.value["code"].as_str())
+        .or_else(|| timings["error_code"].as_str())
+        .map(str::to_owned);
+    Some(HttpObservation {
+        attempt: 0,
+        started_ns,
+        finished_ns: timings["offsets_ns"]["submit_request_complete"].as_u64(),
+        admitted: outcome.is_some_and(|result| result.value["admission_reported"] == true),
+        invalid_evidence: code.as_deref() == Some("INVALID_REMOTE_EVIDENCE"),
+        code,
+    })
+}
+
+fn real_send(
+    run: &Run,
+    index: usize,
+    journal: &mut Journal<'_>,
+    origin: Instant,
+) -> Result<Option<(Pending, bool)>> {
+    run.stable_inputs(index)?;
+    journal.emit(Event::CommandStarted { index })?;
+    let action = &run.plan.actions[index];
+    let mut timing = CommandTimings::new(origin);
+    let result = cli::run_with_timings(
+        &args(
+            "send",
+            &action.sender_config,
+            Some(&action.request_file),
+            None,
+        )?,
+        &mut timing,
+    );
+    let tx = timing.tx_id().copied();
+    let value = checked(timing.public_json(), "SAFE_TIMING_ENCODING")?;
+    let admitted = result
+        .as_ref()
+        .is_ok_and(|r| r.value["admission_reported"] == true);
+    let http = http_from_command(&value, result.as_ref().ok());
+    // One durable record includes both the finished command and its HTTP census.
+    // Later journal readback/identity validation cannot erase this observation.
+    journal.emit(Event::CommandFinished {
+        index,
+        timings: value,
+        http: http.clone(),
+        tx: tx.map(hex::encode),
+    })?;
+    if let Some(http) = &http {
+        http.validate()?;
+    }
+    require(result.is_err() || tx.is_some(), "COMMAND_TX_MISSING")?;
+    if http.is_none() {
+        journal.emit(Event::Outcome {
+            index,
+            outcome: "LOCAL_REJECTED",
+            code: Some("NO_HTTP_SUBMISSION"),
+        })?;
+        return Ok(None);
+    }
+    let tx = tx.ok_or(Failure("COMMAND_TX_MISSING"))?;
+    let bytes = original_payment(&run.configs[&action.sender_config], &tx)?;
+    require(
+        cec_crypto::transaction_id(&bytes) == tx,
+        "PENDING_PAYMENT_ID",
+    )?;
+    Ok(Some((Pending { index, tx, bytes }, admitted)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn issue(
+    run: &Run,
+    plan: &ConcurrentPlan,
+    journal: &mut Journal<'_>,
+    arrivals: Receiver<usize>,
+    pending: SyncSender<PendingMessage>,
+    mut prebuilt: BTreeMap<usize, Pending>,
+    window: Window,
+    origin: Instant,
+    cancelled: &AtomicBool,
+    complete: &[AtomicBool],
+) -> Result<()> {
+    let mut retries = BTreeMap::new();
+    loop {
+        journal.active = None;
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(Failure("ROLE_CANCELLED"));
+        }
+        let index = match arrivals.recv_timeout(TICK) {
+            Ok(index) => index,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        journal.active = Some(index);
+        journal.emit(Event::Dequeued { index })?;
+        if ns(origin) >= window.deadline(index)? {
+            journal.emit(Event::Outcome {
+                index,
+                outcome: "NOT_DISPATCHED_BEFORE_DEADLINE",
+                code: None,
+            })?;
+            continue;
+        }
+        let (payment, admitted) = match plan.kind {
+            Kind::RealWallet => match real_send(run, index, journal, origin)? {
+                Some(value) => value,
+                None => continue,
+            },
+            Kind::ConsensusOnly => {
+                let payment = prebuilt.remove(&index).ok_or(Failure("PREGEN_MISSING"))?;
+                journal.emit(Event::Prepared {
+                    index,
+                    tx: hex::encode(payment.tx),
+                    bytes: payment.bytes.len(),
+                    sha256: sha(&payment.bytes),
+                })?;
+                let (sent, admitted) = exact_submit(run, &payment, 0, journal, window, origin)?;
+                if !sent {
+                    journal.emit(Event::Outcome {
+                        index,
+                        outcome: "PREPARED_NOT_SUBMITTED",
+                        code: None,
+                    })?;
+                    continue;
+                }
+                (payment, admitted)
+            }
+        };
+        if plan.kind == Kind::RealWallet {
+            journal.emit(Event::Prepared {
+                index,
+                tx: hex::encode(payment.tx),
+                bytes: payment.bytes.len(),
+                sha256: sha(&payment.bytes),
+            })?;
+        }
+        if !admitted {
+            retries.insert(
+                index,
+                Pending {
+                    index,
+                    tx: payment.tx,
+                    bytes: payment.bytes.clone(),
+                },
+            );
+        }
+        // This durable intent precedes the bounded queue operation. A failed
+        // queue makes the experiment FAIL, never a fictional empty backlog.
+        journal.emit(Event::ObservationQueueIntent { index })?;
+        let started_ns = ns(origin);
+        let accepted = pending.try_send(PendingMessage::Payment(payment)).is_ok();
+        journal.emit(Event::ObservationEnqueued {
+            index,
+            started_ns,
+            finished_ns: ns(origin),
+            accepted,
+        })?;
+        require(accepted, "OBSERVATION_QUEUE_UNAVAILABLE")?;
+    }
+    for attempt in 1..=plan.retry_rounds {
+        for (&index, payment) in &retries {
+            journal.active = None;
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(Failure("ROLE_CANCELLED"));
+            }
+            if !complete[index].load(Ordering::SeqCst) && ns(origin) < window.deadline(index)? {
+                journal.active = Some(index);
+                let _ = exact_submit(run, payment, attempt, journal, window, origin)?;
+            }
+        }
+    }
+    journal.active = None;
+    checked(
+        pending.try_send(PendingMessage::IssuerComplete),
+        "OBSERVATION_QUEUE_UNAVAILABLE",
+    )?;
+    Ok(())
+}
+
+fn history_hint(
+    run: &Run,
+    config: &Config,
+    journal: &mut Journal<'_>,
+    origin: Instant,
+    stop: u64,
+) -> Result<Option<u64>> {
+    let started_ns = ns(origin);
+    if started_ns >= stop {
+        return Ok(None);
+    }
+    let result = post_blocking(
+        config.api_address,
+        &Request::GetHealth,
+        MAX_RESPONSE,
+        Duration::from_nanos(stop - started_ns)
+            .min(Duration::from_millis(run.plan.artifact_timeout_ms)),
+    )
+    .and_then(|r| r.into_result());
+    journal.emit(Event::Phase {
+        index: None,
+        kind: "history_height_hint",
+        started_ns,
+        finished_ns: ns(origin),
+        code: if result.is_ok() {
+            "RESPONSE"
+        } else {
+            "UNAVAILABLE"
+        },
+    })?;
+    match result {
+        Ok(value) => {
+            require(
+                value["config_hash_hex"].as_str()
+                    == Some(hex::encode(run.genesis.ledger().context().config).as_str())
+                    && value["profile_id_hex"].as_str()
+                        == Some(hex::encode(run.genesis.ledger().context().profile).as_str()),
+                "HISTORY_HINT_IDENTITY",
+            )?;
+            let height = value["height"]
+                .as_u64()
+                .ok_or(Failure("HISTORY_HINT_HEIGHT"))?;
+            require(height <= MAX_HEIGHT, "HISTORY_LIMIT")?;
+            Ok(Some(height))
+        }
+        Err(Code::Unavailable | Code::Busy | Code::NotReady | Code::NotFound) => Ok(None),
+        Err(_) => Err(Failure("HISTORY_HINT_REJECTED")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn produce_history(
+    run: &Run,
+    plan: &ConcurrentPlan,
+    journal: &mut Journal<'_>,
+    sender: SyncSender<SnapshotEnvelope>,
+    initial_height: u64,
+    window: Window,
+    origin: Instant,
+    cancelled: &AtomicBool,
+    done: &AtomicBool,
+) -> Result<()> {
+    let action = &run.plan.actions[0];
+    let config = &run.configs[&action.recipient_config];
+    let mut last_height = initial_height;
+    let mut last_tip = None;
+    let mut last_refresh = 0;
+    for _ in 0..240 {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(Failure("ROLE_CANCELLED"));
+        }
+        if done.load(Ordering::SeqCst) || ns(origin) >= window.stop {
+            return Ok(());
+        }
+        let hint = history_hint(run, config, journal, origin, window.stop)?;
+        if hint.is_some_and(|h| h > last_height)
+            || ns(origin).saturating_sub(last_refresh) >= 5_000_000_000
+        {
+            run.stable_inputs(0)?;
+            let started_ns = ns(origin);
+            let mut timings = CommandTimings::new(origin);
+            let scanned = cli::run_with_timings(
+                &args("scan", &action.recipient_config, None, None)?,
+                &mut timings,
+            );
+            journal.emit(Event::Phase {
+                index: None,
+                kind: "shared_cli_history_refresh",
+                started_ns,
+                finished_ns: ns(origin),
+                code: if scanned.is_ok() {
+                    "RETURNED"
+                } else {
+                    "FAILED"
+                },
+            })?;
+            last_refresh = ns(origin);
+            let scanned = match scanned {
+                Ok(v) => v,
+                Err(e) if retryable(&e) => {
+                    pause_until(
+                        origin,
+                        ns(origin)
+                            .saturating_add(plan.history_poll_interval_ms * 1_000_000)
+                            .min(window.stop),
+                        cancelled,
+                    );
+                    continue;
+                }
+                Err(_) => return Err(Failure("SHARED_HISTORY_SCAN_REJECTED")),
+            };
+            let height = height(&scanned)?;
+            require(height >= last_height, "SHARED_HISTORY_REWIND")?;
+            if height > last_height {
+                let started_ns = ns(origin);
+                let (verified, _lock) = history(config, &run.genesis, height)?;
+                let History::Checkpoints(replay) = verified else {
+                    return Err(Failure("SHARED_SIGNED_HISTORY_REQUIRED"));
+                };
+                if let Some(tip) = last_tip {
+                    require(
+                        replay
+                            .blocks()
+                            .iter()
+                            .any(|b| b.height == last_height && b.block_hash == tip),
+                        "SHARED_HISTORY_PREFIX_CHANGED",
+                    )?;
+                }
+                last_tip = Some(replay.native_tip());
+                last_height = height;
+                let snapshot = Snapshot {
+                    replay: Arc::from(replay),
+                    verified_ns: ns(origin),
+                };
+                journal.emit(Event::Phase {
+                    index: None,
+                    kind: "shared_native_replay",
+                    started_ns,
+                    finished_ns: snapshot.verified_ns,
+                    code: "VERIFIED",
+                })?;
+                journal.emit(Event::History {
+                    height,
+                    state_hash: hex::encode(snapshot.replay.ledger().state_hash()),
+                    native_tip: hex::encode(snapshot.replay.native_tip()),
+                    verified_ns: snapshot.verified_ns,
+                })?;
+                let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+                let mut envelope = SnapshotEnvelope {
+                    snapshot,
+                    acknowledged: ack_tx,
+                };
+                let started_ns = ns(origin);
+                loop {
+                    if cancelled.load(Ordering::SeqCst) {
+                        return Err(Failure("ROLE_CANCELLED"));
+                    }
+                    if done.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    match sender.try_send(envelope) {
+                        Ok(()) => break,
+                        Err(TrySendError::Full(value)) => {
+                            envelope = value;
+                            thread::sleep(TICK);
+                        }
+                        Err(TrySendError::Disconnected(_)) => {
+                            return Err(Failure("HISTORY_CONSUMER_DISCONNECTED"));
+                        }
+                    }
+                }
+                loop {
+                    match ack_rx.recv_timeout(TICK) {
+                        Ok(()) => break,
+                        Err(mpsc::RecvTimeoutError::Disconnected)
+                            if done.load(Ordering::SeqCst) =>
+                        {
+                            return Ok(());
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(Failure("HISTORY_ACK_DISCONNECTED"));
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if cancelled.load(Ordering::SeqCst) {
+                                return Err(Failure("ROLE_CANCELLED"));
+                            }
+                            if done.load(Ordering::SeqCst) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                journal.emit(Event::Phase {
+                    index: None,
+                    kind: "history_snapshot_handoff",
+                    started_ns,
+                    finished_ns: ns(origin),
+                    code: "ACKNOWLEDGED",
+                })?;
+            }
+        }
+        let next = ns(origin)
+            .saturating_add(plan.history_poll_interval_ms * 1_000_000)
+            .min(window.stop);
+        pause_until(origin, next, cancelled);
+    }
+    Err(Failure("HISTORY_POLL_LIMIT"))
+}
+
+struct Recipient {
+    pending: Pending,
+    wallet: Wallet,
+    applied_height: Option<u64>,
+    receipt: Option<Vec<u8>>,
+    marks: BTreeMap<&'static str, u64>,
+    polls: u32,
+    due: u64,
+}
+impl Recipient {
+    fn mark(&mut self, journal: &mut Journal<'_>, name: &'static str, at: u64) -> Result<()> {
+        if !self.marks.contains_key(name) {
+            journal.emit(Event::Mark {
+                index: self.pending.index,
+                kind: name,
+                at_ns: at,
+            })?;
+            self.marks.insert(name, at);
+        }
+        Ok(())
+    }
+}
+
+fn get_artifact(
+    run: &Run,
+    state: &Recipient,
+    journal: &mut Journal<'_>,
+    origin: Instant,
+    deadline: u64,
+    kind: ArtifactKind,
+    label: &'static str,
+) -> Result<Option<Vec<u8>>> {
+    let now = ns(origin);
+    if now >= deadline {
+        return Ok(None);
+    }
+    let index = state.pending.index;
+    let source = &run.configs[&run.plan.actions[index].sender_config];
+    let result = post_blocking(
+        source.api_address,
+        &Request::GetArtifact {
+            tx_id_hex: hex::encode(state.pending.tx),
+            kind,
+        },
+        MAX_RESPONSE,
+        Duration::from_nanos(deadline - now)
+            .min(Duration::from_millis(run.plan.artifact_timeout_ms)),
+    )
+    .and_then(|r| r.into_result());
+    journal.emit(Event::Phase {
+        index: Some(index),
+        kind: label,
+        started_ns: now,
+        finished_ns: ns(origin),
+        code: if result.is_ok() {
+            "RESPONSE"
+        } else {
+            "UNAVAILABLE"
+        },
+    })?;
+    match result {
+        Ok(value) => Ok(Some(
+            artifact(
+                &value,
+                &state.pending.tx,
+                label,
+                run.genesis.ledger().descriptor().limits().max_frame_bytes,
+            )
+            .map_err(|_| Failure("INVALID_ARTIFACT_EVIDENCE"))?,
+        )),
+        Err(Code::Unavailable | Code::Busy | Code::NotReady | Code::NotFound) => Ok(None),
+        Err(_) => Err(Failure("API_ARTIFACT_REJECTED")),
+    }
+}
+
+fn observe_turn(
+    run: &Run,
+    state: &mut Recipient,
+    snapshot: &Snapshot,
+    journal: &mut Journal<'_>,
+    origin: Instant,
+    deadline: u64,
+) -> Result<bool> {
+    let index = state.pending.index;
+    let tx = state.pending.tx;
+    let ledger = snapshot.replay.ledger();
+    let crypto = run.genesis.crypto();
+    let mode = ledger.descriptor().mode();
+    if mode == Mode::Cec
+        && !state.marks.contains_key("rc_strictly_verified")
+        && let Some(raw) = get_artifact(
+            run,
+            state,
+            journal,
+            origin,
+            deadline,
+            ArtifactKind::ReservationCertificate,
+            "reservation_certificate",
+        )?
+    {
+        let started_ns = ns(origin);
+        let certificate = checked(
+            Certificate::decode(&raw, ledger.descriptor().roster()),
+            "INVALID_RESERVATION_CERTIFICATE",
+        )?;
+        let verified = checked(
+            certificate.verify(&ledger.context(), ledger.descriptor().roster()),
+            "INVALID_RESERVATION_CERTIFICATE",
+        )?;
+        require(
+            verified.tx_id() == tx && verified.phase() == Phase::Reserve,
+            "INVALID_RESERVATION_CERTIFICATE",
+        )?;
+        let finished_ns = ns(origin);
+        journal.emit(Event::Phase {
+            index: Some(index),
+            kind: "strict_reservation_certificate",
+            started_ns,
+            finished_ns,
+            code: "VERIFIED",
+        })?;
+        state.mark(journal, "rc_strictly_verified", finished_ns)?;
+        journal.emit(Event::Artifact {
+            index,
+            kind: "reserve_certificate",
+            bytes: raw.len(),
+            sha256: sha(&raw),
+        })?;
+    }
+    if mode == Mode::Cec
+        && state.receipt.is_none()
+        && let Some(raw) = get_artifact(
+            run,
+            state,
+            journal,
+            origin,
+            deadline,
+            ArtifactKind::Receipt,
+            "receipt",
+        )?
+    {
+        let started_ns = ns(origin);
+        let receipt = checked(
+            Receipt::decode(
+                &raw,
+                &ledger.context(),
+                ledger.descriptor().roster(),
+                ledger.descriptor().limits().max_transaction_bytes,
+            ),
+            "INVALID_RECEIPT_CERTIFICATES",
+        )?;
+        require(
+            receipt.payment == state.pending.bytes,
+            "RECEIPT_PAYMENT_CHANGED",
+        )?;
+        let at = ns(origin);
+        journal.emit(Event::Phase {
+            index: Some(index),
+            kind: "strict_receipt_certificates_and_exact_bytes",
+            started_ns,
+            finished_ns: at,
+            code: "VERIFIED",
+        })?;
+        state.mark(journal, "rc_strictly_verified", at)?;
+        state.mark(journal, "pc_strictly_verified", at)?;
+        // A separately retrieved valid RC can have a different signer subset;
+        // retain both authenticated artifacts without imposing a new protocol rule.
+        for (kind, bytes) in [
+            (
+                "receipt_reserve_certificate",
+                checked(
+                    receipt.reserve.certificate().encode(),
+                    "CERTIFICATE_ENCODING",
+                )?,
+            ),
+            (
+                "receipt_publish_certificate",
+                checked(
+                    receipt.publish.certificate().encode(),
+                    "CERTIFICATE_ENCODING",
+                )?,
+            ),
+        ] {
+            journal.emit(Event::Artifact {
+                index,
+                kind,
+                bytes: bytes.len(),
+                sha256: sha(&bytes),
+            })?;
+        }
+        journal.emit(Event::Artifact {
+            index,
+            kind: "receipt",
+            bytes: raw.len(),
+            sha256: sha(&raw),
+        })?;
+        state.receipt = Some(raw);
+    }
+    if ns(origin) >= deadline {
+        return Ok(false);
+    }
+    // Independent inclusion and exact public bytes establish control finality
+    // before local recipient decryption/persistence/witness work. Never backdate
+    // this target check to the earlier shared snapshot completion timestamp.
+    if !state.marks.contains_key("checkpoint_inclusion_verified")
+        && let Some((height, position)) = ledger.applied().get(&tx)
+    {
+        let payment = ledger
+            .committed_payments()
+            .iter()
+            .find(|p| p.payment().tx_id() == &tx)
+            .ok_or(Failure("COMMITTED_PAYMENT_MISSING"))?;
+        require(
+            payment.payment().bytes() == state.pending.bytes,
+            "COMMITTED_PAYMENT_BYTES_CHANGED",
+        )?;
+        let block = snapshot
+            .replay
+            .blocks()
+            .iter()
+            .find(|b| b.height == *height)
+            .ok_or(Failure("COMMITTED_BLOCK_MISSING"))?;
+        let at = ns(origin);
+        journal.emit(Event::Checkpoint {index,evidence:json!({"height":height,"entry_index":position,
+            "verified_tip_height":ledger.height(),"shared_history_verified_ns":snapshot.verified_ns,
+            "native_block_hash_hex":hex::encode(block.block_hash),"state_hash_hex":hex::encode(block.state_hash),
+            "block_file_sha256":hex::encode(block.block_file_sha256),"commit_file_sha256":hex::encode(block.commit_file_sha256)})})?;
+        state.mark(journal, "checkpoint_inclusion_verified", at)?;
+        if mode == Mode::BftControl {
+            state.mark(journal, "final_verified", at)?;
+        }
+    }
+    if ns(origin) >= deadline {
+        return Ok(false);
+    }
+    if state.applied_height != Some(snapshot.height()) {
+        let started_ns = ns(origin);
+        checked(
+            state.wallet.scan(&crypto, &snapshot.replay),
+            "RECIPIENT_SIGNED_SCAN_REJECTED",
+        )?;
+        state.applied_height = Some(snapshot.height());
+        journal.emit(Event::Phase {
+            index: Some(index),
+            kind: "recipient_shared_snapshot_apply",
+            started_ns,
+            finished_ns: ns(origin),
+            code: "VERIFIED",
+        })?;
+    }
+    if ns(origin) >= deadline {
+        return Ok(false);
+    }
+    if mode == Mode::Cec
+        && !state.marks.contains_key("native_recipient_verified")
+        && let Some(raw) = state.receipt.as_ref()
+    {
+        let started_ns = ns(origin);
+        match crypto.verify_payment(
+            &state.pending.bytes,
+            &ledger.payment_context(),
+            ledger.accepted_roots(),
+        ) {
+            Err(cec_crypto::CryptoError::UnknownAnchor) => {
+                journal.emit(Event::Phase {
+                    index: Some(index),
+                    kind: "receipt_anchor_preflight",
+                    started_ns,
+                    finished_ns: ns(origin),
+                    code: "WAITING_VERIFIED_ANCHOR",
+                })?;
+            }
+            Err(_) => return Err(Failure("NATIVE_PAYMENT_REJECTED")),
+            Ok(_) => {
+                let received = checked(
+                    state
+                        .wallet
+                        .receive_final(&crypto, raw, Some(&run.requests[index])),
+                    "NATIVE_RECIPIENT_REJECTED",
+                )?;
+                require(received == tx, "RECIPIENT_TX_CHANGED")?;
+                let finished_ns = ns(origin);
+                journal.emit(Event::Phase {
+                    index: Some(index),
+                    kind: "native_receipt_verify_and_encrypted_sync",
+                    started_ns,
+                    finished_ns,
+                    code: "VERIFIED",
+                })?;
+                state.mark(journal, "native_recipient_verified", finished_ns)?;
+                state.mark(journal, "final_verified", finished_ns)?;
+            }
+        }
+    }
+    if ns(origin) >= deadline {
+        return Ok(false);
+    }
+    if state.marks.contains_key("checkpoint_inclusion_verified")
+        && !state.marks.contains_key("target_notes_spendable")
+    {
+        let started_ns = ns(origin);
+        let spendable = checked(
+            state
+                .wallet
+                .received_spendability(&tx, &run.requests[index]),
+            "TARGET_NOTE_VALIDATION",
+        )?;
+        let finished_ns = ns(origin);
+        journal.emit(Event::Phase {
+            index: Some(index),
+            kind: "exact_target_request_and_witness",
+            started_ns,
+            finished_ns,
+            code: if spendable {
+                "SPENDABLE"
+            } else {
+                "NOT_SPENDABLE"
+            },
+        })?;
+        if spendable {
+            state.mark(journal, "target_notes_spendable", finished_ns)?;
+            if mode == Mode::BftControl {
+                state.mark(journal, "native_recipient_verified", finished_ns)?;
+            }
+        }
+    }
+    Ok([
+        "final_verified",
+        "checkpoint_inclusion_verified",
+        "target_notes_spendable",
+    ]
+    .into_iter()
+    .all(|m| state.marks.get(m).is_some_and(|at| *at <= deadline)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn consume(
+    run: &Run,
+    plan: &ConcurrentPlan,
+    journal: &mut Journal<'_>,
+    incoming: Receiver<PendingMessage>,
+    snapshots: Receiver<SnapshotEnvelope>,
+    mut snapshot: Snapshot,
+    window: Window,
+    origin: Instant,
+    cancelled: &AtomicBool,
+    done: &AtomicBool,
+    complete: &[AtomicBool],
+) -> Result<()> {
+    let mut active = BTreeMap::<usize, Recipient>::new();
+    let mut order = VecDeque::new();
+    let mut seen = BTreeSet::new();
+    let mut issuer_done = false;
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(Failure("ROLE_CANCELLED"));
+        }
+        while let Ok(message) = incoming.try_recv() {
+            match message {
+                PendingMessage::IssuerComplete => {
+                    require(!issuer_done, "DUPLICATE_ISSUER_COMPLETE")?;
+                    issuer_done = true;
+                }
+                PendingMessage::Payment(pending) => {
+                    let index = pending.index;
+                    journal.active = Some(index);
+                    require(
+                        (1..=COUNT).contains(&index) && seen.insert(index) && !issuer_done,
+                        "DUPLICATE_OBSERVATION_TASK",
+                    )?;
+                    require(
+                        cec_crypto::transaction_id(&pending.bytes) == pending.tx,
+                        "OBSERVATION_TASK_IDENTITY",
+                    )?;
+                    run.stable_inputs(index)?;
+                    journal.emit(Event::ObservationDequeued { index })?;
+                    let config = &run.configs[&run.plan.actions[index].recipient_config];
+                    let wallet = checked(
+                        Wallet::open(&config.wallet_dir, &config.keyring_dir),
+                        "RECIPIENT_WALLET_OPEN",
+                    )?;
+                    active.insert(
+                        index,
+                        Recipient {
+                            pending,
+                            wallet,
+                            applied_height: None,
+                            receipt: None,
+                            marks: BTreeMap::new(),
+                            polls: 0,
+                            due: ns(origin),
+                        },
+                    );
+                    order.push_back(index);
+                }
+            }
+        }
+        journal.active = None;
+        match snapshots.try_recv() {
+            Ok(envelope) => {
+                require(
+                    envelope.snapshot.height() > snapshot.height()
+                        && envelope.snapshot.replay.blocks().iter().any(|b| {
+                            b.height == snapshot.height()
+                                && b.block_hash == snapshot.replay.native_tip()
+                        }),
+                    "SHARED_HISTORY_PREFIX_CHANGED",
+                )?;
+                snapshot = envelope.snapshot;
+                checked(envelope.acknowledged.try_send(()), "HISTORY_ACK_FAILED")?;
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+        }
+        if issuer_done && active.is_empty() {
+            done.store(true, Ordering::SeqCst);
+            journal.active = None;
+            return Ok(());
+        }
+        let turns = order.len();
+        for _ in 0..turns {
+            let index = order.pop_front().ok_or(Failure("OBSERVER_QUEUE_STATE"))?;
+            journal.active = Some(index);
+            let active_actions = active.len();
+            let state = active
+                .get_mut(&index)
+                .ok_or(Failure("OBSERVER_QUEUE_STATE"))?;
+            let deadline = window.deadline(index)?;
+            let outcome = if ns(origin) >= deadline {
+                Some("TIMED_OUT")
+            } else if state.polls >= run.plan.max_polls_per_action {
+                Some("POLL_LIMIT")
+            } else if ns(origin) < state.due {
+                None
+            } else {
+                state.polls += 1;
+                let started_ns = ns(origin);
+                journal.emit(Event::ObserverTurn {
+                    index,
+                    poll: state.polls,
+                    due_ns: state.due,
+                    started_ns,
+                    active_actions,
+                    shared_height: snapshot.height(),
+                })?;
+                let ready = observe_turn(run, state, &snapshot, journal, origin, deadline)?;
+                journal.emit(Event::Phase {
+                    index: Some(index),
+                    kind: "observer_turn",
+                    started_ns,
+                    finished_ns: ns(origin),
+                    code: if ready { "COMPLETE" } else { "PENDING" },
+                })?;
+                if state
+                    .marks
+                    .get("final_verified")
+                    .is_some_and(|at| *at <= deadline)
+                {
+                    complete[index].store(true, Ordering::SeqCst);
+                }
+                state.due = ns(origin).saturating_add(plan.artifact_poll_interval_ms * 1_000_000);
+                journal.emit(Event::ObserverNextDue {
+                    index,
+                    due_ns: state.due,
+                })?;
+                if ready { Some("PASS") } else { None }
+            };
+            if let Some(outcome) = outcome {
+                journal.emit(Event::Outcome {
+                    index,
+                    outcome,
+                    code: None,
+                })?;
+                active.remove(&index);
+            } else {
+                order.push_back(index);
+            }
+        }
+        journal.active = None;
+        if ns(origin) >= window.stop && !issuer_done {
+            return Err(Failure("ISSUER_NOT_COMPLETE_AT_CUTOFF"));
+        }
+        thread::sleep(TICK);
+    }
+}

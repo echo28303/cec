@@ -1,0 +1,1103 @@
+#!/usr/bin/env python3
+"""Private, finite concurrent-observer calibration in an owned user service.
+
+This separate supervisor preserves the historical experiment tools. CPU masks
+cover complete inherited descendant/thread groups, not nominal thread counts.
+No publication/export occurs here. Only a stopped result can be projected later.
+"""
+from __future__ import annotations
+import argparse
+import contextlib
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+SUPPORT = ROOT.parent / 'cec-support'
+LIFECYCLE_SHA = 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8'
+SCENARIO_SHA = 'bff97a0e7235a5653427943af59d3997d6ec3da088446a7d42d8e605309c9f06'
+LAB_SHA = '4b55462a253d83d660c7767a71303ed878db57ffbb69a952f5b09c11aaeee560'
+OWNERSHIP_SOURCE = 'crates/cec-lab/tests/native_history_faults.py'
+OWNERSHIP_SHA = 'fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c'
+NETWORK_CPUS = frozenset(range(8))
+DRIVER_CPUS = frozenset(range(8, 12))
+ALL_CPUS = NETWORK_CPUS | DRIVER_CPUS
+MEMORY = 32 * 1024**3
+TASKS = 256
+SERVICE_SECONDS = 1250
+CLEANUP_SECONDS = 45
+DRIVER_SECONDS = 1000
+MIN_FREE = 100 * 1024**3
+MAX_PUBLIC_JSON = 16 * 1024**2
+MAX_RESOURCE_JSON = 64 * 1024**2
+
+
+class Failure(Exception):
+    """Only fixed public case codes may reach result/error output."""
+
+
+def require(condition, code):
+    if not condition:
+        raise Failure(code)
+
+
+def sha(path):
+    with Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def pairs(items):
+    value = {}
+    for key, item in items:
+        require(key not in value, 'DUPLICATE_JSON_FIELD')
+        value[key] = item
+    return value
+
+
+def regular(path, private=False):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+            and info.st_uid == os.getuid(), 'REGULAR_OWNED_FILE_REQUIRED')
+    if private:
+        require(info.st_mode & 0o077 == 0, 'OWNER_ONLY_FILE_REQUIRED')
+    return info
+
+
+def read_json(path, maximum=MAX_PUBLIC_JSON, private=False):
+    require(regular(path, private).st_size <= maximum, 'JSON_INPUT_LIMIT')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as stream:
+        raw = stream.read(maximum + 1)
+    require(len(raw) <= maximum, 'JSON_INPUT_LIMIT')
+    return json.loads(raw, object_pairs_hook=pairs,
+                      parse_constant=lambda _: (_ for _ in ()).throw(Failure('JSON_NUMBER')))
+
+
+def text(path, maximum=65536):
+    with Path(path).open('r', encoding='utf-8') as stream:
+        value = stream.read(maximum + 1)
+    require(len(value) <= maximum, 'KERNEL_READ_LIMIT')
+    return value.strip()
+
+
+def canonical(path, root, private=False):
+    path, root = Path(path), Path(root).resolve(strict=True)
+    require(path.is_absolute() and path == path.resolve(strict=True)
+            and path.is_relative_to(root) and path != root, 'CANONICAL_LOCAL_PATH_REQUIRED')
+    relative = path.relative_to(root)
+    current = root
+    for part in relative.parts:
+        current /= part
+        require(not current.is_symlink(), 'SYMLINK_PATH_REJECTED')
+    if private:
+        regular(path, True)
+    return path
+
+
+def identity(value):
+    require(isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value), 'SHA256_REQUIRED')
+    return value
+
+
+def load_lifecycle():
+    for name, expected in [('scripts/cec-bench-closed-loop.py', LIFECYCLE_SHA),
+                           ('scripts/cec-scenarios.py', SCENARIO_SHA)]:
+        require(sha(ROOT / name) == expected and not (ROOT / name).is_symlink(), 'REVIEWED_HELPER_CHANGED')
+    spec = importlib.util.spec_from_file_location('cec_concurrent_lifecycle', ROOT / 'scripts/cec-bench-closed-loop.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_reviewed_run(common, path):
+    path = canonical(path, ROOT / '.local')
+    helper = canonical(path / 'bin/cec-lab-driver.py', path, True)
+    require(sha(helper) == LAB_SHA, 'REVIEWED_LAB_DRIVER_CHANGED')
+    # The run manifest's own digest is not a reviewed-code trust root. Check
+    # this fixed source before the existing loader can execute the helper.
+    lab = common.load_lab(path)
+    return lab, lab.Run(path)
+
+
+def load_ownership():
+    path = ROOT / OWNERSHIP_SOURCE
+    require(not path.is_symlink() and sha(path) == OWNERSHIP_SHA, 'REVIEWED_OWNERSHIP_HELPER_CHANGED')
+    spec = importlib.util.spec_from_file_location('cec_concurrent_owned_children', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def process_identity(record):
+    # The values stay private. Terminal/guard observations may change; these
+    # immutable launch fields may not, and never grant ownership by themselves.
+    return tuple(record[key] if key != 'argv' else tuple(record[key]) for key in
+        ['operator', 'kind', 'pid', 'start_ticks', 'boot_id', 'executable', 'argv'])
+
+
+def owned_run(lab, path, ownership):
+    """A single operation.lock lease and retained Popen handles for this run.
+
+    The pinned lab still performs startup/preflight/replay. Its nested lock
+    calls reuse only the currently held exclusive lease on this same thread.
+    No existing process may be adopted; cleanup prechecks the complete owned
+    set and service membership before the first signal.
+    """
+    class ServiceChildren(ownership.OwnedProcesses):
+        def _emergency(self, process, record):
+            # This handle is retained immediately after Popen, before the first
+            # /proc identity or process-record write can fail. An unreaped
+            # direct child cannot have its PID reused.
+            if process.poll() is None:
+                self.run.require_service_child(process)
+            super()._emergency(process, record)
+
+    class Run(lab.Run):
+        def __init__(self, directory):
+            super().__init__(directory)
+            self.lab, self.owned = lab, None
+            self._lease_thread, self._lease_depth = None, 0
+            self._service_cgroup, self._identities = None, []
+            self._publication_failed = False
+
+        @contextlib.contextmanager
+        def lock(self, exclusive=True):
+            thread = threading.get_ident()
+            require(exclusive, 'OWNERSHIP_EXCLUSIVE_LEASE_REQUIRED')
+            if self._lease_thread is not None:
+                require(self._lease_thread == thread, 'OWNERSHIP_CROSS_THREAD_LEASE')
+                self._lease_depth += 1
+                try:
+                    yield
+                finally:
+                    self._lease_depth -= 1
+            else:
+                with super().lock(exclusive=True):
+                    self._lease_thread, self._lease_depth = thread, 1
+                    try:
+                        yield
+                    finally:
+                        self._lease_thread, self._lease_depth = None, 0
+
+        def require_lease(self):
+            require(self._lease_thread == threading.get_ident() and self._lease_depth > 0,
+                    'OWNERSHIP_LEASE_REQUIRED')
+
+        def begin_ownership(self, cgroup):
+            self.require_lease()
+            require(self.owned is None and not self.processes(), 'NEVER_STARTED_RUN_REQUIRED')
+            require(isinstance(cgroup, str) and cgroup.startswith('/') and '..' not in Path(cgroup).parts,
+                    'OWNED_SERVICE_CGROUP_REQUIRED')
+            require(self.manifest['resources']['engine_workers'] == 1
+                    and self.manifest['resources']['node_proof_threads'] == 1, 'OWNED_CHILD_WORKER_BUDGET')
+            self._service_cgroup = cgroup
+            self.owned = ServiceChildren(self)
+
+        def require_service_child(self, process):
+            self.require_lease()
+            require(text(Path('/proc') / str(process.pid) / 'cgroup') == '0::' + self._service_cgroup,
+                    'OWNED_CHILD_SERVICE_MISMATCH')
+
+        def assert_owned_records(self):
+            self.require_lease()
+            require(self.owned is not None, 'OWNERSHIP_NOT_INITIALIZED')
+            actual = [process_identity(record) for record in self.processes()]
+            retained = [process_identity(record) for _, record in self.owned.children]
+            require(retained == self._identities and len(set(retained)) == len(retained), 'OWNED_IDENTITIES_CHANGED')
+            # A first persistent write may fail. Only that recorded error allows
+            # a missing suffix of our retained children; never any foreign row.
+            require(actual == retained or self._publication_failed
+                    and actual == retained[:len(actual)], 'FOREIGN_OR_CHANGED_PROCESS_RECORDS')
+            for process, record in self.owned.children:
+                require(process.pid == record['pid'], 'OWNED_HANDLE_IDENTITY_CHANGED')
+                if process.poll() is None:
+                    require(self.check_process(record), 'OWNED_LIVE_IDENTITY_MISMATCH')
+                    self.require_service_child(process)
+
+        def spawn(self, operator, kind, processes):
+            self.assert_owned_records()
+            self.require_reference_signing()
+            try:
+                _, record = self.owned.spawn(operator, kind)
+                return record
+            except BaseException:
+                self._publication_failed = True
+                raise
+            finally:
+                # Keep the pinned startup rollback list complete even if the
+                # first /proc read or save failed after creating a direct child.
+                processes[:] = self.owned.records
+                self._identities = [process_identity(record) for _, record in self.owned.children]
+
+        def terminate(self, record):
+            self.assert_owned_records()
+            matches = [process for process, retained in self.owned.children if record is retained]
+            require(len(matches) == 1, 'UNOWNED_TERMINATION_REFUSED')
+            process = matches[0]
+            if process.poll() is not None:
+                record['terminal'] = record.get('terminal') or 'OWNED_CHILD_REAPED'
+                return
+            descriptor = os.pidfd_open(process.pid)
+            try:
+                require(self.check_process(record), 'OWNED_LIVE_IDENTITY_MISMATCH')
+                self.require_service_child(process)
+                signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+                try:
+                    process.wait(timeout=10)
+                    record['termination_signal'] = 'SIGTERM'
+                except subprocess.TimeoutExpired:
+                    require(self.check_process(record), 'OWNED_LIVE_IDENTITY_MISMATCH')
+                    self.require_service_child(process)
+                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                    record['termination_signal'] = 'SIGKILL_AFTER_10_SECONDS'
+                    process.wait(timeout=5)
+                record['terminal'] = 'OWNED_CHILD_REAPED'
+                record['exit_code'] = process.returncode
+            finally:
+                os.close(descriptor)
+
+        def stop(self):
+            with self.lock():
+                try:
+                    self.assert_owned_records()
+                    # Do not use the generic stop/current processes.json loop
+                    # or the helper's emergency fallback after a guard fails.
+                    for kind in ['engine', 'node']:
+                        for item in reversed(self.owned.children):
+                            if item[1]['kind'] == kind:
+                                self.owned.stop(item)
+                    require(all(process.poll() is not None for process, _ in self.owned.children),
+                            'OWNED_CLEANUP_INCOMPLETE')
+                    return {'status': 'STOPPED', 'run_id': self.manifest['run_id'],
+                            'process_records': len(self.owned.children), 'history_preserved': True,
+                            'scope': 'exact retained direct children under continuous operation.lock'}
+                except (Failure, ownership.FaultFailure) as error:
+                    # Pinned finalize_run already preserves LabError cleanup
+                    # failures without attempting a broader fallback stop.
+                    raise lab.LabError(str(error)) from None
+
+        def owned_observations(self):
+            return [{'pid': process.pid, 'start_ticks': record['start_ticks'],
+                     'kind': record['kind'], 'terminal': record.get('terminal'),
+                     'exit_code': process.returncode}
+                    for process, record in self.owned.children] if self.owned is not None else []
+
+    return Run(path)
+
+
+def cpu_list(value):
+    require(isinstance(value, str) and value and len(value) <= 1024, 'CPU_LIST_ENCODING')
+    result = set()
+    for part in value.split(','):
+        match = re.fullmatch(r'(\d+)(?:-(\d+))?', part)
+        require(match is not None, 'CPU_LIST_ENCODING')
+        first, last = int(match[1]), int(match[2] or match[1])
+        require(0 <= first <= last < 4096, 'CPU_LIST_BOUND')
+        values = set(range(first, last + 1))
+        require(not result & values, 'CPU_LIST_DUPLICATE')
+        result |= values
+    return frozenset(result)
+
+
+def topology(sys_cpu=Path('/sys/devices/system/cpu'), allowed=None):
+    allowed = frozenset(os.sched_getaffinity(0) if allowed is None else allowed)
+    require(allowed == ALL_CPUS, 'OUTER_CPU_MASK_REQUIRED')
+    online = cpu_list(text(sys_cpu / 'online'))
+    require(ALL_CPUS <= online, 'CPU_OFFLINE')
+    rows = []
+    cores = set()
+    for cpu in sorted(ALL_CPUS):
+        base = sys_cpu / f'cpu{cpu}/topology'
+        core = (int(text(base / 'physical_package_id')), int(text(base / 'core_id')))
+        siblings = cpu_list(text(base / 'thread_siblings_list'))
+        require(core not in cores and siblings & ALL_CPUS == {cpu}, 'PHYSICAL_CORE_PARTITION_CHANGED')
+        require(core == (0, cpu) and siblings == {cpu, cpu + 16}, 'PREDECLARED_TOPOLOGY_CHANGED')
+        cores.add(core)
+        rows.append({'cpu': cpu, 'socket': core[0], 'core': core[1], 'siblings': sorted(siblings)})
+    return {'allowed': sorted(allowed), 'online': sorted(online), 'selected': rows,
+            'exclusive_reservation': False, 'scope': 'inherited affinity; unrelated host work may contend'}
+
+
+def duration_us(raw):
+    raw = ''.join(raw.split())
+    parts = re.findall(r'(\d+)(min|ms|us|s|h)', raw)
+    require(parts and ''.join(number + unit for number, unit in parts) == raw, 'SERVICE_DURATION_ENCODING')
+    scales = {'us': 1, 'ms': 1000, 's': 1000000, 'min': 60000000, 'h': 3600000000}
+    return sum(int(number) * scales[unit] for number, unit in parts)
+
+
+def systemd_properties(unit, fields):
+    result = subprocess.run(['/usr/bin/systemctl', '--user', 'show', unit,
+                             '--property=' + ','.join(fields)], capture_output=True, timeout=5, check=False)
+    require(result.returncode in [0, 1] and len(result.stdout) + len(result.stderr) <= 65536, 'USER_SERVICE_READBACK')
+    values = pairs(line.split('=', 1) for line in result.stdout.decode().splitlines() if '=' in line)
+    require(set(values) == set(fields), 'USER_SERVICE_FIELDS')
+    return values
+
+
+def service_properties(unit):
+    fields = ['Id', 'ActiveState', 'SubState', 'MainPID', 'ControlGroup', 'InvocationID',
+              'MemoryMax', 'TasksMax', 'RuntimeMaxUSec', 'TimeoutStopUSec', 'KillMode',
+              'CPUAccounting', 'MemoryAccounting', 'IOAccounting', 'CPUQuotaPerSecUSec', 'SendSIGKILL']
+    return systemd_properties(unit, fields)
+
+
+def unified_cgroup(path):
+    value = text(path)
+    require(value.count('\n') == 0 and value.startswith('0::/'), 'UNIFIED_CGROUP_REQUIRED')
+    relative = value[3:]
+    require('..' not in Path(relative).parts and relative.startswith('/'), 'CGROUP_PATH')
+    return relative
+
+
+def resource_contract(unit, *, properties=None, proc=Path('/proc'), cgroups=Path('/sys/fs/cgroup'),
+                      pid=None, invocation=None, io_mode='required'):
+    require(io_mode in ['required', 'unavailable'], 'CGROUP_IO_MODE_REQUIRED')
+    pid = os.getpid() if pid is None else pid
+    invocation = os.environ.get('INVOCATION_ID') if invocation is None else invocation
+    require(re.fullmatch(r'cec-bench-concurrent-[a-z0-9-]+\.service', unit), 'DEDICATED_SERVICE_REQUIRED')
+    relative = unified_cgroup(proc / str(pid) / 'cgroup')
+    require(Path(relative).name == unit, 'WRONG_SERVICE_CGROUP')
+    properties = service_properties(unit) if properties is None else properties
+    require(properties['Id'] == unit and properties['ActiveState'] == 'active'
+            and properties['SubState'] == 'running' and properties['MainPID'] == str(pid)
+            and properties['ControlGroup'] == relative, 'USER_SERVICE_IDENTITY')
+    require(isinstance(invocation, str) and re.fullmatch('[0-9a-f]{32}', invocation)
+            and properties['InvocationID'] == invocation, 'SERVICE_INVOCATION_IDENTITY')
+    require(properties['MemoryMax'] == str(MEMORY) and properties['TasksMax'] == str(TASKS)
+            and duration_us(properties['RuntimeMaxUSec']) == SERVICE_SECONDS * 1000000
+            and duration_us(properties['TimeoutStopUSec']) == CLEANUP_SECONDS * 1000000
+            and duration_us(properties['CPUQuotaPerSecUSec']) == 12 * 1000000
+            and properties['KillMode'] == 'control-group'
+            and properties['SendSIGKILL'] == 'yes'
+            and all(properties[key] == 'yes' for key in ['CPUAccounting', 'MemoryAccounting', 'IOAccounting']),
+            'SERVICE_RESOURCE_SETTINGS')
+    base = (cgroups / relative.lstrip('/')).resolve(strict=True)
+    require(base.is_relative_to(cgroups.resolve(strict=True)), 'CGROUP_PATH')
+    controls = set(text(base.parent / 'cgroup.subtree_control').split())
+    available = set(text(base.parent / 'cgroup.controllers').split())
+    require({'memory', 'pids', 'cpu'} <= controls & available, 'CGROUP_CONTROLLERS_NOT_DELEGATED')
+    io_delegated = 'io' in controls & available
+    try:
+        (base / 'io.stat').stat()
+        io_exists = True
+    except FileNotFoundError:
+        io_exists = False  # Permission/read errors remain failures, not absence.
+    if io_mode == 'required':
+        require(io_delegated, 'CGROUP_CONTROLLERS_NOT_DELEGATED')
+        require(io_exists, 'CGROUP_IO_STAT_REQUIRED')
+    else:
+        require(not io_delegated and not io_exists, 'CGROUP_IO_UNAVAILABLE_DECLARATION_MISMATCH')
+    io_contract = {'mode': io_mode, 'status': 'OBSERVED' if io_mode == 'required' else 'UNAVAILABLE',
+        'reason': None if io_mode == 'required' else 'IO_CONTROLLER_NOT_DELEGATED_AND_IO_STAT_ABSENT',
+        'parent_available': 'io' in available, 'parent_enabled': 'io' in controls, 'io_stat_exists': io_exists}
+    require(text(base / 'memory.max') == str(MEMORY) and text(base / 'pids.max') == str(TASKS), 'CGROUP_LIMITS_NOT_EFFECTIVE')
+    quota = text(base / 'cpu.max').split()
+    require(len(quota) == 2 and all(part.isdecimal() for part in quota)
+            and int(quota[1]) > 0 and int(quota[0]) == 12 * int(quota[1]), 'CPU_QUOTA_NOT_EFFECTIVE')
+    ancestry = []
+    current = base
+    while True:
+        require(len(ancestry) < 32, 'CGROUP_ANCESTRY_BOUND')
+        entry = {'path': str(current.relative_to(cgroups)), 'limits': {}}
+        for name, minimum in [('memory.max', MEMORY), ('pids.max', TASKS)]:
+            path = current / name
+            if path.exists():
+                value = text(path)
+                require(value == 'max' or value.isdecimal() and int(value) >= minimum, 'ANCESTOR_LIMIT_TIGHTER_THAN_PLAN')
+                entry['limits'][name] = value
+        cpu_path = current / 'cpu.max'
+        if cpu_path.exists():
+            cpu = text(cpu_path).split()
+            require(len(cpu) == 2 and cpu[1].isdecimal() and int(cpu[1]) > 0
+                    and (cpu[0] == 'max' or cpu[0].isdecimal() and int(cpu[0]) >= 12 * int(cpu[1])),
+                    'ANCESTOR_CPU_QUOTA_TIGHTER_THAN_PLAN')
+            entry['limits']['cpu.max'] = ' '.join(cpu)
+        ancestry.append(entry)
+        if current == cgroups.resolve(strict=True):
+            break
+        current = current.parent
+    sample = {name: text(base / name) for name in ['cpu.stat', 'memory.current', 'memory.peak', 'memory.events', 'pids.current']}
+    sample['io.stat'] = text(base / 'io.stat') if io_mode == 'required' else None
+    require(int(sample['memory.current']) <= MEMORY and int(sample['pids.current']) <= TASKS, 'EFFECTIVE_RESOURCE_STOP')
+    return {'unit': unit, 'invocation_id': invocation, 'relative_path': relative,
+            'cpu_enforcement': 'kernel cpu.max at12 CPU equivalents plus inherited per-group affinity; no cpuset delegation assumed',
+            'controllers_available': sorted(available), 'controllers_enabled_by_parent': sorted(controls),
+            'ancestry_limits': ancestry, 'properties': properties, 'sample': sample, 'cgroup_io': io_contract}
+
+
+def thread_affinities(pid, start_ticks, expected, cgroup, *, proc=Path('/proc')):
+    base = proc / str(pid)
+    before = text(base / 'stat').rsplit(')', 1)[1].split()
+    require(int(before[19]) == int(start_ticks), 'AFFINITY_PID_REUSED')
+    require(unified_cgroup(base / 'cgroup') == cgroup, 'DESCENDANT_CGROUP_ESCAPE')
+    tids = list((base / 'task').iterdir())
+    require(0 < len(tids) <= TASKS, 'THREAD_BOUND')
+    values = []
+    for tid in tids:
+        require(tid.name.isdecimal(), 'THREAD_ID_ENCODING')
+        try:
+            status = text(tid / 'status')
+        except FileNotFoundError:
+            continue
+        matches = re.findall(r'^Cpus_allowed_list:\s*(.*)$', status, re.MULTILINE)
+        require(len(matches) == 1, 'THREAD_AFFINITY_FIELD')
+        actual = cpu_list(matches[0])
+        require(actual and actual <= expected, 'DESCENDANT_AFFINITY_ESCAPE')
+        values.append({'tid': int(tid.name), 'allowed': sorted(actual)})
+    after = text(base / 'stat').rsplit(')', 1)[1].split()
+    require(before[19] == after[19] and values, 'AFFINITY_IDENTITY_CHANGED')
+    return {'pid': pid, 'start_ticks': int(start_ticks), 'threads': values}
+
+
+@contextlib.contextmanager
+def launch_affinity(mask, restore=DRIVER_CPUS):
+    os.sched_setaffinity(0, mask)
+    require(frozenset(os.sched_getaffinity(0)) == mask, 'AFFINITY_SET_FAILED')
+    try:
+        yield
+    finally:
+        os.sched_setaffinity(0, restore)
+        require(frozenset(os.sched_getaffinity(0)) == restore, 'AFFINITY_RESTORE_FAILED')
+
+
+def validate_workload(workload):
+    require(isinstance(workload, dict) and set(workload) == {'schema', 'actions'}
+            and workload['schema'] == 'cec-closed-loop-workload-v0'
+            and isinstance(workload['actions'], list) and len(workload['actions']) == 13, 'CONCURRENT_WORKLOAD_SHAPE')
+    names = set()
+    for index, action in enumerate(workload['actions']):
+        require(isinstance(action, dict) and set(action) == {'sample', 'sender', 'recipient', 'amount', 'depends_on'}
+                and action['sample'] == ('warmup' if index == 0 else 'measured')
+                and action['depends_on'] is None and type(action['amount']) is int
+                and 0 < action['amount'] <= 2**63 - 1, 'INDEPENDENT_WORKLOAD_REQUIRED')
+        for role in ['sender', 'recipient']:
+            name = action[role]
+            require(isinstance(name, str) and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', name)
+                    and name not in names, 'DISTINCT_PRIVATE_WALLETS_REQUIRED')
+            names.add(name)
+
+
+def pinned_evidence(mapping):
+    require(isinstance(mapping, dict) and 1 <= len(mapping) <= 32, 'BUILD_EVIDENCE_REQUIRED')
+    for path, expected in mapping.items():
+        source = canonical(Path(path), SUPPORT / 'evidence')
+        require(sha(source) == identity(expected), 'BUILD_EVIDENCE_CHANGED')
+        evidence = read_json(source)
+        require(evidence.get('state') == 'TERMINAL' and type(evidence.get('exit_code')) is int and evidence['exit_code'] == 0
+                and evidence.get('timed_out') is False, 'BUILD_COMMAND_NOT_PASS')
+        log = source.with_suffix('.log')
+        regular(log)
+        require(log == log.resolve(strict=True), 'BUILD_LOG_PATH')
+        require(sha(log) == identity(evidence.get('log_sha256')), 'BUILD_LOG_CHANGED')
+
+
+def load_freezes(args, run):
+    driver_path = canonical(args.driver_freeze, SUPPORT / 'evidence')
+    network_path = canonical(args.network_freeze, SUPPORT / 'evidence')
+    require(sha(driver_path) == identity(args.driver_freeze_sha256)
+            and sha(network_path) == identity(args.network_freeze_sha256), 'BUILD_FREEZE_CHANGED')
+    driver = read_json(driver_path)
+    require(set(driver) == {'schema', 'recorded_utc', 'state', 'git_head', 'source_review_sha256', 'source_sha256',
+            'binaries', 'profile', 'compiler', 'cargo', 'feature_scope', 'build_resources', 'runtime_resource_review',
+            'results', 'evidence', 'owned_processes', 'private_scratch_remaining', 'supersedes_for_native_use',
+            'fix_scope', 'original_source_copy_verified'}
+            and driver.get('schema') == 'cec-concurrent-load-build-review-v1'
+            and driver.get('state') == 'COMPONENT_PASS_NATIVE_NOT_RUN'
+            and type(driver['results']['pure_tests']['passed']) is int
+            and type(driver['results']['pure_tests']['failed']) is int
+            and driver['results']['pure_tests']['passed'] >= 24
+            and driver['results']['pure_tests']['failed'] == 0
+            and driver['results']['clippy'] == driver['results']['release_link'] == 'PASS', 'CORRECTED_DRIVER_BUILD_REQUIRED')
+    for label in ['failure-precedence-after-01', 'clippy-02', 'build-02']:
+        item = driver['evidence'][label]
+        pinned_evidence({str(driver_path.parent / (label + '.json')): item['sha256']})
+    executable = canonical(args.driver, ROOT / '.local', True)
+    require(driver['binaries']['driver']['path'] == str(executable)
+            and sha(executable) == identity(args.driver_sha256) == driver['binaries']['driver']['sha256'], 'DRIVER_BUILD_IDENTITY')
+    network = read_json(network_path)
+    require(set(network) == {'schema', 'state', 'binaries', 'profile', 'source_sha256', 'build_evidence_sha256'}
+            and network['schema'] == 'cec-concurrent-network-freeze-v1'
+            and network['state'] == 'REVIEWED_LOCAL_BUILD'
+            and set(network['binaries']) == {'node', 'wallet', 'generator', 'engine', 'helper'}, 'NETWORK_FREEZE_SCHEMA')
+    pinned_evidence(network['build_evidence_sha256'])
+    for name, item in network['binaries'].items():
+        require(set(item) == {'path', 'sha256'}, 'NETWORK_BINARY_FIELDS')
+        path = canonical(Path(item['path']), ROOT / '.local', True)
+        require(sha(path) == identity(item['sha256']) == run.manifest['binaries'][name]['sha256']
+                and sha(Path(run.binary(name))) == item['sha256'], 'NETWORK_BINARY_BUILD_MISMATCH')
+    for freeze in [driver, network]:
+        require(isinstance(freeze['source_sha256'], dict) and 1 <= len(freeze['source_sha256']) <= 4096, 'SOURCE_MAP_BOUND')
+        for name, expected in freeze['source_sha256'].items():
+            require(isinstance(name, str) and not Path(name).is_absolute() and '..' not in Path(name).parts
+                    and not name.startswith('.local/'), 'SOURCE_MAP_PATH')
+            require(sha(canonical(ROOT / name, ROOT)) == identity(expected), 'FROZEN_SOURCE_CHANGED')
+    require(network['source_sha256'].get('scripts/cec-bench-concurrent.py') == sha(Path(__file__)), 'SUPERVISOR_NOT_IN_NETWORK_FREEZE')
+    require(network['source_sha256'].get(OWNERSHIP_SOURCE) == OWNERSHIP_SHA, 'OWNERSHIP_NOT_IN_NETWORK_FREEZE')
+    wanted_profile = {'Cargo.lock', 'artifacts/crypto-lock.json', 'artifacts/crypto-profile.json', 'artifacts/verification-key.bin'}
+    require(set(network['profile']) == wanted_profile, 'NETWORK_PROFILE_FIELDS')
+    for name in wanted_profile:
+        actual = sha(run.path / 'profile' / Path(name).name)
+        require(actual == identity(network['profile'][name]) == driver['profile'][name], 'FROZEN_PROFILE_MISMATCH')
+    require(sha(run.path / 'bin/cec-lab-driver.py') == LAB_SHA, 'REVIEWED_LAB_DRIVER_CHANGED')
+    return executable, {'driver_freeze_sha256': args.driver_freeze_sha256,
+                        'network_freeze_sha256': args.network_freeze_sha256,
+                        'driver_sha256': args.driver_sha256, 'profile': network['profile'],
+                        'expected_trace_provenance': expected_provenance(driver, network)}
+
+
+def expected_provenance(driver, network):
+    def frozen(name):
+        values = [mapping[name] for mapping in [driver['source_sha256'], network['source_sha256'],
+                  driver['profile'], network['profile']] if name in mapping]
+        require(values and all(identity(value) == values[0] for value in values), 'TRACE_SOURCE_FREEZE_MISMATCH')
+        return values[0]
+    embedded = {'examples/end_to_end.rs': 'crates/cec-wallet/examples/end_to_end.rs',
+        'Cargo.lock': 'Cargo.lock', 'Cargo.toml': 'Cargo.toml', 'cec-wallet/Cargo.toml': 'crates/cec-wallet/Cargo.toml',
+        'crypto-profile.json': 'artifacts/crypto-profile.json', 'crypto-lock.json': 'artifacts/crypto-lock.json'}
+    for name in ['cec-wallet/src/lib.rs', 'cec-wallet/src/cli.rs', 'cec-wallet/src/timings.rs',
+                 'cec-wallet/src/secret_store.rs', 'cec-crypto/src/lib.rs', 'cec-crypto/src/timings.rs',
+                 'cec-ledger/src/lib.rs', 'cec-core/src/certificate.rs', 'cec-abci/src/genesis.rs',
+                 'cec-abci/src/observer.rs', 'cec-api/src/http.rs']:
+        embedded[name] = 'crates/' + name
+    value = {'executing_binary_sha256': driver['binaries']['driver']['sha256'],
+        'embedded_source_sha256': {key: frozen(path) for key, path in embedded.items()},
+        'compiler_and_features': 'recorded_by_external_locked_build_manifest'}
+    for field, path in [('module', 'concurrent_driver/mod.rs'), ('records', 'concurrent_driver/records.rs'),
+                        ('workers', 'concurrent_driver/workers.rs'), ('entry', 'concurrent_load.rs'),
+                        ('plan_schema', 'concurrent_driver/plan.schema.json')]:
+        value['concurrent_' + field + '_sha256'] = frozen('crates/cec-wallet/examples/' + path)
+    return value
+
+
+def prepare(common, lab, run, directory, workload, kind):
+    private = directory / 'private'
+    lab.new_directory(private)
+    actions = []
+    for index, action in enumerate(workload['actions']):
+        sender = run.path / 'wallet-configs' / (action['sender'] + '.json')
+        recipient = run.path / 'wallet-configs' / (action['recipient'] + '.json')
+        require(all(str(p.relative_to(run.path)) in run.manifest['immutable_files_sha256'] for p in [sender, recipient]), 'UNPINNED_WALLET_CONFIG')
+        stdout, stderr = private / f'address-{index}.stdout', private / f'address-{index}.stderr'
+        code = common.command_record(lab, [run.binary('wallet'), 'address', '--config', str(recipient)], stdout, stderr, 120)
+        require(code == 0, 'REQUEST_ADDRESS_FAILED')
+        address = read_json(stdout, 65536, True)['address']
+        request = private / f'request-{index}.json'
+        lab.write_new(request, lab.encoded({'address': address, 'amount': action['amount']}))
+        actions.append({'sample': action['sample'], 'sender_config': str(sender), 'recipient_config': str(recipient),
+                        'request_file': str(request), 'deadline_seconds': 120, 'depends_on': None})
+    reference = {'schema': 'cec-wallet-end-to-end-plan-v1', 'run_directory': str(run.path),
+                 'run_id': run.manifest['run_id'], 'run_manifest_sha256': run.manifest_hash,
+                 'output_directory': str(directory / 'driver'), 'poll_interval_ms': 1000,
+                 'max_polls_per_action': 120, 'artifact_timeout_ms': 2000, 'max_exact_retries': 2, 'actions': actions}
+    reference_path = private / 'reference-plan.json'
+    lab.write_new(reference_path, lab.encoded(reference))
+    plan = {'schema': 'cec-concurrent-load-plan-v1', 'reference_plan_file': str(reference_path), 'kind': kind,
+            'measured_actions': 12, 'arrival_interval_ms': 5000, 'drain_seconds': 120,
+            'artifact_poll_interval_ms': 1000, 'history_poll_interval_ms': 1000, 'observer_roles': 2, 'retry_rounds': 2}
+    path = private / 'concurrent-plan.json'
+    lab.write_new(path, lab.encoded(plan))
+    return path, {'wrapper_sha256': sha(path), 'reference_sha256': sha(reference_path)}
+
+
+def journal_census(records, actions, finished_ns):
+    # A bounded non-cryptographic projection checks that summary populations
+    # and timestamps exist in the fsynced role records. Native money/history
+    # verification remains the frozen Rust driver's responsibility.
+    expected = {index: {'offered_ns': None, 'enqueue_bracket': None, 'dequeued_ns': None,
+        'command_in_flight': False, 'commands': [], 'http': {}, 'direct_http_intents': {},
+        'tx_id_hex': None, 'prepared': None, 'marks': {}, 'outcome': 'NOT_STARTED',
+        'failure_code': None, 'finished_ns': None, 'outcome_observations': []} for index in range(1, 13)}
+    roles = {name: {'scheduler'} for name in ['offered', 'enqueued']}
+    roles.update({name: {'issuer'} for name in ['dequeued', 'command_started', 'command_finished', 'prepared',
+        'http_intent', 'http_not_dispatched', 'http_finished', 'observation_queue_intent', 'observation_enqueued']})
+    roles.update({name: {'recipient'} for name in ['observation_dequeued', 'observer_turn', 'observer_next_due',
+        'artifact', 'mark', 'checkpoint']})
+    roles.update({'history': {'history'}, 'phase': {'history', 'recipient'}, 'outcome': {'issuer', 'recipient'},
+        'complete': {'scheduler', 'issuer', 'history', 'recipient'}, 'failed': {'scheduler', 'issuer', 'history', 'recipient'}})
+    for record in records:
+        event, now = record['event'], record['recorded_ns']
+        kind = event['event']
+        require(kind in roles and record['role'] in roles[kind], 'ROLE_EVENT_OWNERSHIP')
+        # This validator accepts complete collections only. Rust makes any raw
+        # Failed event collection-fatal, including a role-wide index=None.
+        # Never let an edited trace erase that record or promote it to PASS.
+        require(kind != 'failed', 'RAW_FAILURE_IN_PASS_COLLECTION')
+        index = event.get('index')
+        if index is None:
+            require(kind in ['history', 'phase', 'complete', 'failed'], 'ACTION_RECORD_INDEX')
+            continue
+        require(type(index) is int and index in expected, 'ACTION_RECORD_INDEX')
+        action = expected[index]
+        def mark(name, at):
+            require(type(at) is int and 0 <= at <= now, 'JOURNAL_MARK_CLOCK')
+            action['marks'][name] = min(at, action['marks'].get(name, at))
+        def http(value):
+            key = str(value['attempt'])
+            require(type(value['attempt']) is int and key in ['0', '1', '2'] and key not in action['http'], 'JOURNAL_HTTP_DUPLICATE')
+            action['http'][key] = value
+            if value['admitted']:
+                mark('admission_reported', value['finished_ns'])
+        if kind in ['offered', 'dequeued']:
+            field = 'offered_ns' if kind == 'offered' else 'dequeued_ns'
+            require(action[field] is None, 'DUPLICATE_CENSUS_EVENT')
+            action[field] = now
+            if kind == 'offered':
+                require(event['scheduled_ns'] == actions[index - 1]['scheduled_ns'], 'JOURNAL_SCHEDULE_MISMATCH')
+            else:
+                action['outcome'] = 'RUNNING'
+        elif kind == 'enqueued':
+            require(action['enqueue_bracket'] is None and type(event['accepted']) is bool, 'DUPLICATE_CENSUS_EVENT')
+            action['enqueue_bracket'] = [event['started_ns'], event['finished_ns'], event['accepted']]
+            if not event['accepted']:
+                action['outcome'], action['finished_ns'] = 'CLIENT_QUEUE_FULL', now
+        elif kind == 'command_started':
+            require(not action['command_in_flight'] and not action['commands'], 'JOURNAL_COMMAND_REENTRY')
+            action['command_in_flight'] = True
+        elif kind == 'command_finished':
+            require(action['command_in_flight'], 'JOURNAL_COMMAND_WITHOUT_START')
+            action['command_in_flight'] = False
+            action['commands'].append(event['timings'])
+            at = event['timings'].get('offsets_ns', {}).get('wallet_journal_sync_complete')
+            if at is not None:
+                mark('pending_journal_complete', at)
+            if event['http'] is not None:
+                http(event['http'])
+        elif kind == 'prepared':
+            require(action['prepared'] is None, 'DUPLICATE_CENSUS_EVENT')
+            action['prepared'] = {'bytes': event['bytes'], 'sha256': event['sha256'], 'readback_complete_ns': now}
+        elif kind == 'http_intent':
+            key = str(event['attempt'])
+            require(key not in action['direct_http_intents'], 'DUPLICATE_CENSUS_EVENT')
+            action['direct_http_intents'][key] = now
+        elif kind in ['http_not_dispatched', 'http_finished']:
+            key = str(event['attempt'] if kind == 'http_not_dispatched' else event['observation']['attempt'])
+            require(key in action['direct_http_intents'], 'JOURNAL_MISSING_HTTP_INTENT')
+            del action['direct_http_intents'][key]
+            if kind == 'http_finished':
+                http(event['observation'])
+        elif kind == 'mark':
+            mark(event['kind'], event['at_ns'])
+        elif kind == 'outcome':
+            require(event['outcome'] in ['PASS', 'LOCAL_REJECTED', 'NOT_DISPATCHED_BEFORE_DEADLINE',
+                'PREPARED_NOT_SUBMITTED', 'TIMED_OUT', 'POLL_LIMIT']
+                and (event['code'] is None or isinstance(event['code'], str)
+                     and re.fullmatch('[A-Z][A-Z0-9_]{0,95}', event['code'])), 'JOURNAL_OUTCOME_LABEL')
+            action['outcome_observations'].append({'role': record['role'], 'outcome': event['outcome'],
+                'code': event['code'], 'recorded_ns': now})
+            # Match the reducer's sticky substantive outcome code. These are
+            # applied in actual delivery order, not concatenated role-file order.
+            if action['failure_code'] in [None, 'ROLE_CANCELLED']:
+                action['outcome'], action['failure_code'] = event['outcome'], event['code']
+                action['finished_ns'] = now
+        if kind in ['prepared', 'command_finished'] and event['tx'] is not None:
+            tx = identity(event['tx'])
+            require(action['tx_id_hex'] in [None, tx], 'JOURNAL_TX_CHANGED')
+            action['tx_id_hex'] = tx
+    for action in actions:
+        projection = expected[action['index']]
+        if projection['outcome'] in ['RUNNING', 'NOT_STARTED']:
+            projection['outcome'], projection['finished_ns'] = 'TIMED_OUT', finished_ns
+        require(all(action[key] == value for key, value in projection.items()), 'TRACE_JOURNAL_CENSUS_MISMATCH')
+
+
+def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, provenance):
+    trace = read_json(directory / 'driver/trace.json', private=True)
+    summary = read_json(directory / 'driver/summary.json', private=True)
+    require(set(trace) == {'schema', 'state', 'clock', 'run_id', 'run_manifest_sha256', 'mode', 'kind',
+            'plan_sha256', 'provenance', 'bounds', 'arrival_start_ns', 'arrival_window_end_ns',
+            'global_drain_deadline_ns', 'finished_ns', 'role_sequences', 'role_recorded_ns', 'completed_roles',
+            'actions', 'history', 'role_phases', 'failures', 'journal_event_count', 'journal_deliveries'}, 'TRACE_SCHEMA_FIELDS')
+    require(trace['schema'] == 'cec-concurrent-load-trace-v1' and summary['schema'] == 'cec-concurrent-load-summary-v1'
+            and trace['run_id'] == run_id and trace['run_manifest_sha256'] == manifest_hash
+            and trace['mode'] == mode and trace['kind'] == summary['kind'] == kind
+            and trace['plan_sha256'] == plan_hash, 'CONCURRENT_TRACE_IDENTITY')
+    require(trace['provenance'] == provenance, 'TRACE_COMPILED_IDENTITY')
+    require(trace['clock'] == 'single-process-Instant-origin-nanoseconds'
+            and type(trace['finished_ns']) is int and trace['finished_ns'] >= 0
+            and set(trace['role_sequences']) == {'scheduler', 'issuer', 'history', 'recipient'}, 'TRACE_CLOCK_OR_ROLES')
+    sequences, clocks, recorded = {}, {}, {}
+    for role in ['scheduler', 'issuer', 'history', 'recipient']:
+        path = directory / f'driver/{role}.jsonl'
+        require(regular(path, True).st_size <= 4 * 1024**2, 'ROLE_JOURNAL_LIMIT')
+        previous = 0
+        records = 0
+        complete = False
+        with path.open('rb') as stream:
+            for raw in stream:
+                require(len(raw) <= 65536 and raw.endswith(b'\n'), 'PARTIAL_ROLE_RECORD')
+                value = json.loads(raw, object_pairs_hook=pairs,
+                    parse_constant=lambda _: (_ for _ in ()).throw(Failure('JSON_NUMBER')))
+                records += 1
+                require(set(value) == {'role', 'sequence', 'recorded_ns', 'event'}
+                        and not complete and value['role'] == role and type(value['sequence']) is int and value['sequence'] == records
+                        and type(value['recorded_ns']) is int and value['recorded_ns'] >= previous, 'ROLE_JOURNAL_ORDER')
+                previous = value['recorded_ns']
+                clocks[(role, records)] = previous
+                recorded[(role, records)] = value
+                complete = value['event']['event'] == 'complete'
+        require(complete and type(trace['role_sequences'][role]) is int and trace['role_sequences'][role] == records
+                and trace['role_recorded_ns'][role] == previous, 'ROLE_JOURNAL_INCOMPLETE')
+        sequences[role] = records
+    require(trace['state'] == summary['state'] == 'PASS' and not trace['failures']
+            and sorted(trace['completed_roles']) == sorted(sequences)
+            and trace['journal_event_count'] == sum(sequences.values())
+            and type(trace['journal_event_count']) is int and len(trace['actions']) == 12
+            and type(summary['planned']) is int and summary['planned'] == 12 and summary['warmup'] == 1
+            and summary['submission_event_census_complete'] is True, 'INCOMPLETE_DRIVER_CENSUS')
+    delivered, ordered, received, role_sequence = set(), [], 0, dict.fromkeys(sequences, 0)
+    for value in trace['journal_deliveries']:
+        key = (value['role'], value['sequence'])
+        require(set(value) == {'role', 'sequence', 'recorded_ns', 'persisted_ns', 'reducer_received_ns'}
+                and all(type(value[field]) is int for field in ['sequence', 'recorded_ns', 'persisted_ns', 'reducer_received_ns'])
+                and key in clocks and key not in delivered and value['recorded_ns'] == clocks[key]
+                and value['recorded_ns'] <= value['persisted_ns'] <= value['reducer_received_ns'] <= trace['finished_ns']
+                and value['reducer_received_ns'] >= received and value['sequence'] == role_sequence[value['role']] + 1,
+                'JOURNAL_DELIVERY_MISMATCH')
+        delivered.add(key)
+        ordered.append(recorded[key])
+        received = value['reducer_received_ns']
+        role_sequence[value['role']] = value['sequence']
+    require(delivered == set(clocks), 'JOURNAL_DELIVERY_INCOMPLETE')
+    start = trace['arrival_start_ns']
+    require(type(start) is int and start >= 0 and trace['arrival_window_end_ns'] == start + 60000000000
+            and trace['global_drain_deadline_ns'] == start + 180000000000 and trace['finished_ns'] >= start,
+            'ARRIVAL_WINDOW_MISMATCH')
+    actions = trace['actions']
+    for index, action in enumerate(actions, 1):
+        require(type(action['index']) is int and action['index'] == index
+                and action['scheduled_ns'] == start + (index - 1) * 5000000000
+                and action['deadline_ns'] == action['scheduled_ns'] + 120000000000
+                and action['command_in_flight'] is False and not action['direct_http_intents'], 'ACTION_CENSUS_OR_DEADLINE')
+        for attempt, http in action['http'].items():
+            require(attempt in ['0', '1', '2'] and http['attempt'] == int(attempt)
+                    and type(http['started_ns']) is int and type(http['finished_ns']) is int
+                    and 0 <= http['started_ns'] <= http['finished_ns'] <= trace['finished_ns'], 'HTTP_CENSUS_CLOCK')
+        if action['outcome'] == 'PASS':
+            require(action['http'] and all(type(action['marks'].get(mark)) is int
+                        and action['scheduled_ns'] <= action['marks'][mark] <= min(action['deadline_ns'], trace['finished_ns'])
+                        for mark in ['final_verified', 'checkpoint_inclusion_verified', 'target_notes_spendable']), 'FALSE_TARGET_PASS')
+    journal_census(ordered, actions, trace['finished_ns'])
+    timely = lambda action, mark: type(action['marks'].get(mark)) is int and action['marks'][mark] <= action['deadline_ns']
+    expected_counts = {
+        'offers_recorded': sum(action['offered_ns'] is not None for action in actions),
+        'enqueues_recorded': sum(action['enqueue_bracket'] is not None and action['enqueue_bracket'][2] is True for action in actions),
+        'issuer_dequeues_recorded': sum(action['dequeued_ns'] is not None for action in actions),
+        'known_logical_submissions': sum(bool(action['http']) for action in actions),
+        'known_http_attempts': sum(len(action['http']) for action in actions),
+        'known_retry_attempts': sum(sum(int(attempt) > 0 for attempt in action['http']) for action in actions),
+        'known_unresolved_submitted': sum(bool(action['http']) and not timely(action, 'checkpoint_inclusion_verified') for action in actions)}
+    for key, mark in [('reserved', 'rc_strictly_verified'), ('pc_observed', 'pc_strictly_verified'),
+                      ('final', 'final_verified'), ('checkpointed', 'checkpoint_inclusion_verified'), ('spendable', 'target_notes_spendable')]:
+        expected_counts[key] = sum(timely(action, mark) for action in actions)
+    for key, outcome in [('invalid_evidence', 'INVALID_EVIDENCE'), ('locally_rejected', 'LOCAL_REJECTED'),
+                         ('timed_out', 'TIMED_OUT'), ('stalled_poll_limit', 'POLL_LIMIT')]:
+        expected_counts[key] = sum(action['outcome'] == outcome for action in actions)
+    require(expected_counts['offers_recorded'] == 12
+            and all(type(summary[key]) is int and summary[key] == value for key, value in expected_counts.items()),
+            'SUMMARY_CENSUS_MISMATCH')
+    require(all(action['enqueue_bracket'] is not None
+                and (action['enqueue_bracket'][2] is False or action['dequeued_ns'] is not None) for action in actions),
+            'INCOMPLETE_DRIVER_CENSUS')
+    all_complete = all(action['outcome'] == 'PASS' for action in trace['actions'])
+    return {'state': 'PASS', 'all_measured_complete': all_complete,
+            'trace_sha256': sha(directory / 'driver/trace.json'), 'summary_sha256': sha(directory / 'driver/summary.json'),
+            'journal_sha256': {role: sha(directory / f'driver/{role}.jsonl') for role in sequences},
+            'journal_records': sequences, 'counts': {key: summary[key] for key in ['offers_recorded', 'enqueues_recorded',
+              'issuer_dequeues_recorded', 'known_logical_submissions', 'known_http_attempts', 'known_retry_attempts',
+              'reserved', 'pc_observed', 'final', 'checkpointed', 'spendable', 'invalid_evidence',
+              'locally_rejected', 'timed_out', 'stalled_poll_limit', 'known_unresolved_submitted']}}
+
+
+def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mode='required'):
+    records = [item for item in run.processes() if run.check_process(item)]
+    require(len(records) == 8, 'EXPECTED_OWNED_PROCESSES')
+    start = time.monotonic_ns()
+    snapshots, metrics = [], []
+    before_storage = common.storage_snapshot(run)
+    private = directory / 'private'
+    stdout, stderr = private / 'driver.stdout', private / 'driver.stderr'
+    argv = ['/usr/bin/time', '-v', '-o', str(private / 'driver-time.txt'), str(executable), '--plan', str(plan)]
+    child, process = None, None
+    try:
+        with stdout.open('xb') as out, stderr.open('xb') as err, common.owned_child(argv, out, err) as child:
+            initial = common.proc_snapshot(child.pid)
+            require(initial is not None, 'DRIVER_IDENTITY_MISSING')
+            process = {'pid': child.pid, 'start_ticks': initial['start_ticks'], 'session': child.pid,
+                       'boot_id': text(Path('/proc/sys/kernel/random/boot_id')), 'state': 'RUNNING',
+                       'executable_sha256': sha(executable), 'timeout_seconds': DRIVER_SECONDS}
+            lab.write_new(directory / 'process.json', lab.encoded(process))
+            next_metrics = 0
+            while True:
+                elapsed = time.monotonic_ns() - start
+                require(elapsed <= DRIVER_SECONDS * 1000000000, 'WHOLE_DRIVER_TIMEOUT')
+                node_samples, child_samples, affinity = [], [], []
+                require(frozenset(os.sched_getaffinity(0)) == DRIVER_CPUS, 'SUPERVISOR_AFFINITY_ESCAPE')
+                own = common.proc_snapshot(os.getpid())
+                require(own is not None, 'SUPERVISOR_IDENTITY_MISSING')
+                affinity.append(thread_affinities(os.getpid(), own['start_ticks'], DRIVER_CPUS, cgroup))
+                seen_network = set()
+                for item in records:
+                    require(run.check_process(item), 'OWNED_NODE_EXITED')
+                    for pid in common.descendants(item['pid']):
+                        require(pid not in seen_network, 'OVERLAPPING_NETWORK_DESCENDANTS')
+                        seen_network.add(pid)
+                        sample = common.proc_snapshot(pid)
+                        if pid == item['pid']:
+                            require(sample is not None and sample['start_ticks'] == int(item['start_ticks']), 'OWNED_NODE_IDENTITY')
+                        if sample is None:
+                            continue
+                        try:
+                            affinity.append(thread_affinities(pid, sample['start_ticks'], NETWORK_CPUS, cgroup))
+                        except FileNotFoundError:
+                            require(pid != item['pid'], 'OWNED_NODE_EXITED')
+                            continue
+                        node_samples.append({'operator_id': item['operator'], 'kind': item['kind'],
+                                             'recorded_primary': pid == item['pid'], **sample})
+                for pid in common.descendants(child.pid):
+                    sample = common.proc_snapshot(pid)
+                    if sample is None:
+                        continue
+                    try:
+                        affinity.append(thread_affinities(pid, sample['start_ticks'], DRIVER_CPUS, cgroup))
+                    except FileNotFoundError:
+                        continue  # A short-lived child can exit during sampling; it is never counted as validated.
+                    child_samples.append(sample)
+                contract = resource_contract(unit, io_mode=io_mode)
+                require(contract['relative_path'] == cgroup, 'SERVICE_CGROUP_CHANGED')
+                snapshots.append({'elapsed_ns': elapsed, 'nodes': node_samples, 'driver_processes': child_samples,
+                                  'supervisor_process': own,
+                                  'affinity_observations': affinity, 'service_sample': contract['sample'],
+                                  'cgroup_io': contract['cgroup_io'],
+                                  'sample_finished_elapsed_ns': time.monotonic_ns() - start})
+                require(len(snapshots) <= DRIVER_SECONDS + 8, 'RESOURCE_SAMPLE_BOUND')
+                require(os.statvfs(run.path).f_bavail * os.statvfs(run.path).f_frsize >= MIN_FREE, 'DISK_RESOURCE_STOP')
+                require(sum(item['rss_bytes'] or 0 for item in node_samples + child_samples + [own]) <= MEMORY, 'MEMORY_RESOURCE_STOP')
+                if elapsed >= next_metrics:
+                    metric_start = time.monotonic_ns() - start
+                    nodes = common.metrics_snapshot(lab, run)
+                    metrics.append({'elapsed_ns': metric_start, 'nodes': nodes,
+                                    'sample_finished_elapsed_ns': time.monotonic_ns() - start})
+                    next_metrics = elapsed + 5000000000
+                require(time.monotonic_ns() - start <= DRIVER_SECONDS * 1000000000, 'WHOLE_DRIVER_TIMEOUT')
+                require(stdout.stat().st_size + stderr.stat().st_size <= MAX_PUBLIC_JSON, 'DRIVER_LOG_BOUND')
+                if common.child_exited(child):
+                    require(not common.session_members(child.pid), 'DRIVER_LEFT_LIVE_HELPERS')
+                    break
+                time.sleep(1)
+    finally:
+        try:
+            if child is not None:
+                process = process or {'pid': child.pid, 'state': 'UNRECORDED_START_FAILURE'}
+                process.update(state='TERMINAL' if child.returncode is not None else 'CLEANUP_FAILED',
+                               exit_code=child.returncode, cleanup=child.cec_cleanup)
+                lab.atomic_json(directory / 'process.json', process)
+        finally:
+            resource = {'schema': 'cec-concurrent-resource-observations-v2', 'cgroup_io_mode': io_mode,
+                'run_id': run.manifest['run_id'], 'scope': 'whole driver including setup/warmup; supervisor origin separate from Rust clocks',
+                'process_observations': snapshots, 'node_metric_observations': metrics,
+                'clock_ticks_per_second': os.sysconf('SC_CLK_TCK'), 'storage_before': before_storage,
+                'limitations': ['CPU masks constrain inherited descendants; sampled threads can miss short-lived children.',
+                    'Process IO is OS per-process accounting at observed endpoints; short-lived/unobserved children and startup/exit intervals are not complete device or whole-network write attribution.',
+                    'Cgroup IO is separately declared; unavailable io.stat is null, never zero or a replacement device measurement.',
+                    'CPUs are not exclusively reserved against unrelated host processes.', 'RSS sampling is not exact simultaneous peak.',
+                    'cgroup IO is whole-service device-layer accounting, not per-note logical writes; physical network bytes are unmeasured.']}
+            require(len(lab.encoded(resource)) <= MAX_RESOURCE_JSON, 'RESOURCE_OUTPUT_BOUND')
+            lab.atomic_json(directory / 'resources.json', resource)
+    require(common.TERMINATION_REQUESTED is None, 'EXTERNAL_TERMINATION')
+    return child.returncode
+
+
+def same_identity_alive(pid, start_ticks, *, proc=Path('/proc')):
+    try:
+        fields = text(proc / str(pid) / 'stat').rsplit(')', 1)[1].split()
+    except FileNotFoundError:
+        return False
+    return fields[0] != 'Z' and int(fields[19]) == int(start_ticks)
+
+
+def stopped_unit(properties, before, *, cgroups=Path('/sys/fs/cgroup')):
+    relative = Path(before['relative_path'])
+    require(relative.is_absolute() and '..' not in relative.parts and relative.name == before['unit'], 'CLOSEOUT_CGROUP_PATH')
+    require(properties['Id'] == before['unit'] and properties['MainPID'] == '0'
+            and properties['ActiveState'] in ['inactive', 'failed'], 'CALIBRATION_SERVICE_NOT_STOPPED')
+    if properties['LoadState'] != 'not-found':
+        require(properties['InvocationID'] == before['invocation_id'], 'STOPPED_SERVICE_REPLACED')
+    base = cgroups / before['relative_path'].lstrip('/')
+    if base.exists():
+        require(not text(base / 'cgroup.procs'), 'CALIBRATION_CGROUP_NOT_EMPTY')
+        events = dict(line.split() for line in text(base / 'cgroup.events').splitlines())
+        require(events.get('populated') == '0', 'CALIBRATION_CGROUP_NOT_EMPTY')
+    return {'properties': properties, 'recorded_cgroup_exists': base.exists(), 'populated': False}
+
+
+def network_closeout_identities(rows, result):
+    require(type(rows) is list and len(rows) <= 10000, 'CLOSEOUT_PROCESS_BOUND')
+    retained = result.get('owned_network_children', [])
+    require(type(retained) is list and len(retained) <= 8, 'CLOSEOUT_OWNED_HANDLE_BOUND')
+    identities = {(item['pid'], int(item['start_ticks'])) for item in rows if item['start_ticks'] is not None}
+    # The retained direct-child observations remain authoritative when a
+    # persistent process-record write failed, including known start identities.
+    identities.update((item['pid'], int(item['start_ticks'])) for item in retained if item['start_ticks'] is not None)
+    missing = [item for item in rows if item['start_ticks'] is None]
+    # A failed first persistent write can omit a retained direct child from
+    # processes.json entirely. Its safe result observation still needs an
+    # explicit disposition, under the same already-checked empty cgroup.
+    missing.extend(item for item in retained if item['start_ticks'] is None
+                   and not any(row['pid'] == item['pid'] for row in rows))
+    reaped, seen = [], set()
+    for item in missing:
+        matches = [held for held in retained if held['pid'] == item['pid'] and held['kind'] == item['kind']]
+        require(result['status'] == 'FAIL' and len(matches) == 1
+                and type(item['pid']) is int and item['pid'] > 0 and item['pid'] not in seen
+                and item['kind'] in ['node', 'engine']
+                and item['terminal'] in ['OWNED_CHILD_REAPED', 'OWNED_CHILD_REAPED_AFTER_FAILURE']
+                and type(item['exit_code']) is int
+                and all(matches[0].get(key) == item[key] for key in ['start_ticks', 'terminal', 'exit_code'])
+                and type(matches[0].get('exit_code')) is int, 'MISSING_START_IDENTITY_OWNERSHIP_UNCONFIRMED')
+        seen.add(item['pid'])
+        reaped.append({'pid': item['pid'], 'kind': item['kind'], 'exit_code': item['exit_code'],
+            'disposition': 'REAPED_DIRECT_CHILD_AND_EMPTY_OWNED_CGROUP_NO_PID_IDENTITY_CLAIM'})
+    return identities, reaped
+
+
+def verify_stopped(common, args):
+    lab, run = load_reviewed_run(common, args.run_dir)
+    directory = run.path / 'evidence' / ('concurrent-' + args.name)
+    result = read_json(directory / 'result.json', private=True)
+    require(result['schema'] == 'cec-concurrent-supervisor-v1' and result['run_id'] == run.manifest['run_id']
+            and result['manifest_sha256'] == run.manifest_hash, 'CLOSEOUT_RUN_IDENTITY')
+    require(result['cgroup_io_mode'] == args.cgroup_io_mode, 'CLOSEOUT_IO_DECLARATION_CHANGED')
+    for field in ['driver_sha256', 'driver_freeze_sha256', 'network_freeze_sha256']:
+        require(result['freezes'][field] == identity(getattr(args, field)), 'CLOSEOUT_FREEZE_IDENTITY')
+    for field in ['driver_freeze', 'network_freeze']:
+        require(sha(canonical(getattr(args, field), SUPPORT / 'evidence')) == getattr(args, field + '_sha256'),
+                'CLOSEOUT_FREEZE_CHANGED')
+    before = result['resource_contract_before']
+    require(before['unit'] == 'cec-bench-concurrent-' + args.name + '.service', 'CLOSEOUT_UNIT_IDENTITY')
+    properties = systemd_properties(before['unit'], ['Id', 'LoadState', 'ActiveState', 'MainPID', 'InvocationID'])
+    unit = stopped_unit(properties, before)
+    identities, reaped_without_identity = network_closeout_identities(run.processes(), result)
+    process_path = directory / 'process.json'
+    resource_path = directory / 'resources.json'
+    if result['status'] == 'PASS':
+        require(process_path.is_file() and resource_path.is_file(), 'SUCCESS_EVIDENCE_MISSING')
+    if process_path.exists():
+        process = read_json(process_path, private=True)
+        require(process['state'] == 'TERMINAL' and process['cleanup']['live_members_after'] == []
+                and not process['cleanup']['errors'], 'DRIVER_CLEANUP_NOT_CONFIRMED')
+        if process.get('start_ticks') is not None:
+            identities.add((process['pid'], int(process['start_ticks'])))
+    if resource_path.exists():
+        resources = read_json(resource_path, MAX_RESOURCE_JSON, True)
+        require(resources['schema'] == 'cec-concurrent-resource-observations-v2'
+                and resources['cgroup_io_mode'] == args.cgroup_io_mode
+                and resources['run_id'] == run.manifest['run_id'], 'RESOURCE_RUN_IDENTITY')
+        for sample in resources['process_observations']:
+            identities.update((item['pid'], int(item['start_ticks'])) for item in sample['nodes'] + sample['driver_processes'])
+    require(len(identities) <= 256000 and not any(same_identity_alive(pid, tick) for pid, tick in identities), 'OWNED_PROCESS_REMAINS')
+    closeout = {'schema': 'cec-concurrent-closeout-v1', 'status': 'PASS', 'run_id': run.manifest['run_id'],
+                'supervisor_result_status': result['status'], 'result_sha256': sha(directory / 'result.json'),
+                'cgroup_io_mode': args.cgroup_io_mode,
+                'identities_checked': len(identities), 'reaped_without_start_identity': reaped_without_identity, 'unit': unit,
+                'scope': 'Read-only stopped-identity/cgroup check; does not promote failed experiment to PASS.'}
+    lab.write_new(directory / 'closeout.json', lab.encoded(closeout))
+    print(json.dumps({'status': 'STOPPED_VERIFIED', 'run_id': run.manifest['run_id'], 'identities_checked': len(identities)}))
+    return 0
+
+
+def main():
+    common = load_lifecycle()
+    signal.signal(signal.SIGTERM, common.request_termination)
+    signal.signal(signal.SIGINT, common.request_termination)
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ['run-dir', 'workload', 'driver', 'driver-freeze', 'network-freeze']:
+        parser.add_argument('--' + name, required=True, type=Path)
+    for name in ['driver-sha256', 'driver-freeze-sha256', 'network-freeze-sha256', 'name']:
+        parser.add_argument('--' + name, required=True)
+    parser.add_argument('--kind', required=True, choices=['real_wallet', 'consensus_only'])
+    parser.add_argument('--cgroup-io-mode', required=True, choices=['required', 'unavailable'],
+        help='Predeclare required device cgroup accounting or verified absence; unavailable preserves null and limited sampled process IO only.')
+    parser.add_argument('--verify-stopped', action='store_true', help='After the owned service exits, read back its exact result/identities and empty cgroup; never launch or signal.')
+    args = parser.parse_args()
+    os.umask(0o077)
+    require(re.fullmatch('[a-z0-9][a-z0-9-]{0,47}', args.name), 'CALIBRATION_NAME')
+    if args.verify_stopped:
+        return verify_stopped(common, args)
+    unit = 'cec-bench-concurrent-' + args.name + '.service'
+    machine = topology()
+    contract = resource_contract(unit, io_mode=args.cgroup_io_mode)
+    os.sched_setaffinity(0, DRIVER_CPUS)
+    require(frozenset(os.sched_getaffinity(0)) == DRIVER_CPUS, 'DRIVER_CPU_MASK_REQUIRED')
+    run_path = canonical(args.run_dir, ROOT / '.local')
+    workload = read_json(canonical(args.workload, ROOT / '.local', True), 65536, True)
+    validate_workload(workload)
+    lab, _ = load_reviewed_run(common, run_path)
+    ownership = load_ownership()
+    run = owned_run(lab, run_path, ownership)
+    # One actual exclusive operation.lock spans the fresh-run check through
+    # cleanup. Pinned start/verify and finalize->stop reuse this same lease.
+    with run.lock():
+        executable, freezes = load_freezes(args, run)
+        resources = {**common.EXPECTED_RESOURCES, 'max_pending': 4}
+        require(len(run.manifest['validators']) == 4 and run.manifest['mode'] in ['cec', 'bft-control']
+                and run.manifest['resources'] == resources and run.manifest.get('guarded_engine') is not None,
+                'PREDECLARED_GUARDED_N4_REQUIRED')
+        run.begin_ownership(contract['relative_path'])
+        require(os.statvfs(run.path).f_bavail * os.statvfs(run.path).f_frsize >= MIN_FREE, 'DISK_RESOURCE_STOP')
+        directory = run.path / 'evidence' / ('concurrent-' + args.name)
+        lab.new_directory(directory)
+        result = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'RUNNING', 'run_id': run.manifest['run_id'],
+                  'mode': run.manifest['mode'], 'kind': args.kind, 'manifest_sha256': run.manifest_hash,
+                  'cgroup_io_mode': args.cgroup_io_mode,
+                  'workload_sha256': sha(args.workload), 'supervisor_sha256': sha(Path(__file__)),
+                  'freezes': freezes, 'validated_resource_settings': resources, 'cpu_topology': machine,
+                  'resource_contract_before': contract, 'scope': 'Excluded finite concurrent calibration; no capacity or A5 claim.'}
+        lab.write_new(directory / 'result.json', lab.encoded(result))
+        try:
+            plan, hashes = prepare(common, lab, run, directory, workload, args.kind)
+            result['plans'] = hashes
+            lab.atomic_json(directory / 'result.json', result)
+            with launch_affinity(NETWORK_CPUS):
+                run.start()
+            status = run.status()
+            require(status['ready'] and all(node['health']['reserve_count'] == 0 and node['health']['backlog'] == 0
+                                           for node in status['nodes']), 'FRESH_READY_NETWORK_REQUIRED')
+            result['driver_exit_code'] = supervise(common, lab, run, directory, executable, plan, unit, contract['relative_path'], args.cgroup_io_mode)
+            require(common.TERMINATION_REQUESTED is None, 'EXTERNAL_TERMINATION')
+            result['verified_replay'] = run.verify()
+            result['driver'] = validate_trace(directory, run.manifest['run_id'], run.manifest_hash,
+                                               run.manifest['mode'], args.kind, hashes['wrapper_sha256'],
+                                               freezes['expected_trace_provenance'])
+            result['status'] = 'PASS' if result['driver_exit_code'] == 0 else 'FAIL'
+        except (Failure, common.Failure, common.Termination, lab.LabError, ownership.FaultFailure,
+                OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            result['status'] = 'FAIL'
+            result['failure_code'] = str(error) if isinstance(error, (Failure, common.Failure, common.Termination,
+                ownership.FaultFailure)) else type(error).__name__
+        finally:
+            try:
+                common.finalize_run(lab, run, directory, result)
+            finally:
+                result['owned_network_children'] = run.owned_observations()
+                lab.atomic_json(directory / 'result.json', result)
+    print(json.dumps({'status': result['status'], 'run_id': result['run_id'],
+                      'all_measured_complete': result.get('driver', {}).get('all_measured_complete')}))
+    return 0 if result['status'] == 'PASS' else 1
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except Exception:
+        print('CONCURRENT_SUPERVISOR_FAILED_PRIVATE_DETAILS_SUPPRESSED', file=sys.stderr)
+        raise SystemExit(1)

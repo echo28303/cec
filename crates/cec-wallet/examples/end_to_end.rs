@@ -34,6 +34,13 @@ pub fn load_driver_main() -> ExitCode {
     load_driver::main_entry()
 }
 
+#[path = "concurrent_driver/mod.rs"]
+mod concurrent_driver;
+
+pub fn concurrent_driver_main() -> ExitCode {
+    concurrent_driver::main_entry()
+}
+
 const MAX_PLAN: usize = 64 * 1024;
 const MAX_CONFIG: usize = 64 * 1024;
 const MAX_RESPONSE: usize = 32 * 1024 * 1024;
