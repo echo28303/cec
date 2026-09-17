@@ -1,0 +1,201 @@
+"""Synthetic lifecycle oracles and bounded plain-TCP proxy tests; no CEC node."""
+import importlib.util
+from pathlib import Path
+import selectors
+import socket
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("native_proxy_under_test", HERE / "native_sync_proxy.py")
+proxy = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(proxy)
+spec = importlib.util.spec_from_file_location("native_sync_under_test", HERE / "native_sync.py")
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+
+
+class OracleTests(unittest.TestCase):
+    def test_fixed_cec_api_and_native_rpc_paths(self):
+        self.assertEqual(runner.request_url('127.0.0.1:1234', False), 'http://127.0.0.1:1234/v0')
+        self.assertEqual(runner.request_url('127.0.0.1:1234', True), 'http://127.0.0.1:1234/')
+        for address in ['localhost:1234', '127.0.0.1:1234/v0', '0.0.0.0:1234']:
+            with self.assertRaises(runner.SyncFailure):
+                runner.request_url(address, False)
+
+    def control(self):
+        request = dict(schema='cec-native-sync-control-v0', run_id='11'*16, cec_config_hash='22'*32,
+                       genesis_sha256='33'*32, node_id='44'*20, request_id='55'*16)
+        return request, dict(**request, session_nonce='66'*32, control_epoch='1', native_height='4',
+            block_id_hash='77'*32, app_hash='88'*32, block_sync=False, transition_pending=False, outcome='STATUS', code='OK')
+
+    def test_status_binding_and_nonzero_epoch(self):
+        request, reply = self.control()
+        self.assertEqual(runner.validate_control(reply, request), reply)
+        for key, value in [('request_id', '99'*16), ('control_epoch', '0'), ('control_epoch', '01'),
+                           ('control_epoch', str(2**64)), ('native_height', '-1'), ('block_sync', 0),
+                           ('session_nonce', 'private-output-is-not-hex'), ('code', 'LIFECYCLE_TICKET_QUEUED')]:
+            with self.subTest(key=key, value=value), self.assertRaises(runner.SyncFailure):
+                runner.validate_control(dict(reply, **{key: value}), request)
+        with self.assertRaises(runner.SyncFailure):
+            runner.validate_control(dict(reply, extra=True), request)
+
+    def test_native_blocksync_requires_commit_before_first_nonzero_switch(self):
+        accepted = {'_msg': 'CEC_NATIVE_SYNC_ACCEPTED'}
+        commit = {'_msg': 'committed state', 'module': 'state', 'level': 'info', 'height': 5}
+        switch = {'_msg': 'Time to switch to consensus reactor!', 'module': 'blocksync', 'level': 'info', 'height': 6}
+        result = runner.native_catchup_events([accepted, commit, switch], 4)
+        self.assertEqual([v['log_index'] for v in result['ordered_events']], [1, 2])
+        for events in [[accepted, switch, commit], [accepted, dict(switch, height=5), commit],
+                       [accepted, dict(commit, module='untrusted'), switch],
+                       [accepted, dict(commit, height=6), switch],
+                       [accepted, commit, dict(switch, height=5), switch],
+                       [commit, accepted, switch], [accepted, commit, accepted, switch]]:
+            with self.subTest(events=events), self.assertRaises(runner.SyncFailure):
+                runner.native_catchup_events(events, 4)
+
+    def test_trace_join_requires_exact_hint_and_native_claim(self):
+        request = dict(event='ANCHOR_SYNC_REQUESTING', run_id='11'*16, request_id='22'*16,
+                       expected_height='4', expected_control_epoch='7', commit_hint_sha256='33'*32)
+        accepted = dict(run_id='11'*16, request_id='22'*16, native_height='4')
+        self.assertIsNone(runner.join_trace([request], [], '11'*16, 4, ['33'*32]))
+        self.assertIsNotNone(runner.join_trace([request], [accepted], '11'*16, 4, ['33'*32]))
+        for wrong in [dict(request, commit_hint_sha256='44'*32), dict(request, expected_height='5'),
+                      dict(request, expected_control_epoch='0'), dict(request, extra='body')]:
+            with self.assertRaises(runner.SyncFailure):
+                runner.join_trace([wrong], [accepted], '11'*16, 4, ['33'*32])
+        with self.assertRaises(runner.SyncFailure):
+            runner.join_trace([request], [accepted, accepted], '11'*16, 4, ['33'*32])
+
+    def test_log_read_allocates_at_most_one_bounded_line(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory(prefix='cec-public-synthetic-log-') as temp:
+            root = Path(temp)
+            (root / 'log').write_bytes(b'x' * (1024 * 1024 + 1) + b'\n')
+            experiment = object.__new__(runner.Experiment)
+            experiment.run = SimpleNamespace(path=root)
+            with self.assertRaisesRegex(runner.SyncFailure, 'LOG_LINE_BOUND'):
+                experiment.events({'log': 'log'})
+            (root / 'log').write_bytes(b'{"event":"complete"}\n{"event":"partial"')
+            self.assertEqual(experiment.events({'log': 'log'}), [{'event': 'complete'}])
+
+    def test_whole_budget_and_service_limits_cannot_be_extended(self):
+        now = [0.0]
+        budget = runner.Budget(lambda: now[0])
+        budget.enter(80)
+        now[0] = 80
+        with self.assertRaises(runner.SyncFailure):
+            budget.remaining()
+        now[0] = 530
+        with self.assertRaises(runner.SyncFailure):
+            budget.enter(30)
+        properties = dict(Id='cec-native-sync-test.service', MainPID='123', ActiveState='active',
+            ControlGroup='/user.slice/cec-native-sync-test.service', RuntimeMaxUSec='9min',
+            TimeoutStopUSec='1min', KillMode='mixed', SendSIGKILL='yes')
+        kernel = dict(cpu_max='1200000 100000', memory_max=str(32*1024**3), pids_max='256')
+        runner.validate_service(properties, kernel, 123, properties['Id'], properties['ControlGroup'], list(range(12)))
+        for key, value in [('TimeoutStopUSec', '40s'), ('RuntimeMaxUSec', 'infinity'), ('KillMode', 'process')]:
+            with self.assertRaises(runner.SyncFailure):
+                runner.validate_service(dict(properties, **{key: value}), kernel, 123, properties['Id'], properties['ControlGroup'], list(range(12)))
+
+
+class ProxyTests(unittest.TestCase):
+    def test_loopback_canonical_endpoint_only(self):
+        self.assertEqual(proxy.endpoint("127.0.0.1:1234"), ("127.0.0.1", 1234))
+        for value in [None, 12, "localhost:1234", "0.0.0.0:1234", "127.0.0.1:0",
+                      "127.0.0.1:0123", "127.0.0.1:65536", "127.0.0.1:１２"]:
+            with self.subTest(value=value), self.assertRaises(proxy.ProxyFailure):
+                proxy.endpoint(value)
+
+    def test_exact_global_byte_limit_is_checked_before_send(self):
+        network = object.__new__(proxy.ProxyNetwork)
+        network.max_bytes, network.transferred, network.buffer_bytes = 2, 0, 64
+        network.pairs = {1: (("v000", "v001"), ())}
+        network.edges = {("v000", "v001"): {"bytes": 0}}
+        sent = []
+        stream = Mock()
+        stream.send.side_effect = lambda raw: sent.append(bytes(raw)) or len(raw)
+        end = proxy.End(stream, 1)
+        end.peer = proxy.End(Mock(), 1)
+        end.peer.peer = end
+        end.pending.extend(b"abc")
+        network._events = lambda _end: None
+        network._transfer(end, selectors.EVENT_WRITE)
+        self.assertEqual((network.transferred, sent, bytes(end.pending)), (2, [b"ab"], b"c"))
+        with self.assertRaisesRegex(proxy.ProxyFailure, "PROXY_BYTE_BOUND"):
+            network._transfer(end, selectors.EVENT_WRITE)
+        self.assertEqual((network.transferred, sent), (2, [b"ab"]))
+
+    def test_ordinary_bytes_half_close_and_isolation_restore(self):
+        destination = socket.socket()
+        destination.bind(("127.0.0.1", 0))
+        destination.listen(4)
+        destination.settimeout(2)
+        self.addCleanup(destination.close)
+        reservation = socket.socket()
+        reservation.bind(("127.0.0.1", 0))
+        listen = reservation.getsockname()
+        reservation.close()
+        target = destination.getsockname()
+        routes = [{"source_operator": "v000", "target_operator": "v003",
+                   "listen_address": f"{listen[0]}:{listen[1]}", "target_address": f"{target[0]}:{target[1]}"}]
+        network = proxy.ProxyNetwork(routes, buffer_bytes=32)
+        self.addCleanup(network.close)
+        payload = b"public synthetic TCP bytes" * 32
+
+        def exchange():
+            errors = []
+            def server():
+                try:
+                    connection, _ = destination.accept()
+                    with connection:
+                        connection.settimeout(2)
+                        received = bytearray()
+                        while True:
+                            part = connection.recv(63)
+                            if not part:
+                                break
+                            received.extend(part)
+                        self.assertEqual(bytes(received), payload)
+                        connection.sendall(received)
+                except BaseException as error:
+                    errors.append(error)
+            worker = threading.Thread(target=server)
+            worker.start()
+            try:
+                with socket.create_connection(listen, timeout=2) as connection:
+                    connection.sendall(payload)
+                    connection.shutdown(socket.SHUT_WR)
+                    received = bytearray()
+                    while True:
+                        part = connection.recv(127)
+                        if not part:
+                            break
+                        received.extend(part)
+                    self.assertEqual(bytes(received), payload)
+            finally:
+                worker.join(3)
+            self.assertFalse(worker.is_alive())
+            if errors:
+                raise errors[0]
+            network.check()
+
+        exchange()
+        self.assertEqual(network.set_isolated("v003", True)["edges"], 1)
+        with socket.create_connection(listen, timeout=2) as connection:
+            self.assertEqual(connection.recv(1), b"")
+        network.set_isolated("v003", False)
+        exchange()
+        result = network.snapshot()
+        self.assertEqual(result["forwarded_bytes"], len(payload) * 4)
+        self.assertEqual(result["edges"][0]["disabled_rejections"], 1)
+        self.assertFalse(result["payload_recorded"])
+        network.close()
+        self.assertFalse(network.thread.is_alive())
+        self.assertTrue(all(value.fileno() == -1 for value in network.listeners.values()))
+
+
+if __name__ == "__main__":
+    unittest.main()
