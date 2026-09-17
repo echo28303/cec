@@ -276,6 +276,7 @@ func checkConfiguration(c *cfg.Config, home string) error {
 type guardedProvider struct {
 	options launchOptions
 	signer  *guard
+	storage *nativeStorageRegistry
 }
 
 func (p *guardedProvider) provide(c *cfg.Config, logger log.Logger) (*node.Node, error) {
@@ -309,7 +310,8 @@ func (p *guardedProvider) provide(c *cfg.Config, logger log.Logger) (*node.Node,
 		return nil, errors.New("loaded native node identity changed")
 	}
 	p.signer = g
-	n, err := node.NewNode(c, g, key, proxy.DefaultClientCreator(c.ProxyApp, c.ABCI, c.DBDir()), func() (*types.GenesisDoc, error) { return gen, nil }, cfg.DefaultDBProvider, node.DefaultMetricsProvider(c.Instrumentation), logger)
+	p.storage = newNativeStorageRegistry(syncContext{RunID: expected.RunID, CECConfigHash: expected.CECConfigHash, GenesisSHA256: expected.GenesisSHA256, NodeID: g.id.NodeID}, c)
+	n, err := node.NewNode(c, g, key, proxy.DefaultClientCreator(c.ProxyApp, c.ABCI, c.DBDir()), func() (*types.GenesisDoc, error) { return gen, nil }, p.storage.provide, node.DefaultMetricsProvider(c.Instrumentation), logger)
 	if err != nil {
 		g.Close()
 		return nil, err

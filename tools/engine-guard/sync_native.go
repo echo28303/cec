@@ -528,7 +528,7 @@ func runGuardedNativeWithControl(options launchOptions) (result error) {
 	if err != nil {
 		return shutdown("native sync control startup failed")
 	}
-	server, err = startNativeSyncServer(control, provider.signer)
+	server, err = startNativeSyncServer(control, provider.signer, provider.storage)
 	if err != nil {
 		return shutdown("native sync listener startup failed")
 	}

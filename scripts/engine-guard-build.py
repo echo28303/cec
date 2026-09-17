@@ -24,9 +24,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT.parent / "cec-support"
 SOURCE_FILES = ["files.go", "journal.go", "guard.go", "provider.go", "main.go",
                 "sync_protocol.go", "sync_control.go", "sync_socket.go",
-                "sync_lifecycle.go", "sync_native.go"]
+                "sync_lifecycle.go", "sync_native.go", "native_storage.go", "native_storage_protocol.go"]
 TEST_FILES = ["guard_test.go", "sync_protocol_test.go", "sync_control_test.go",
-              "sync_socket_test.go", "sync_lifecycle_test.go", "sync_native_test.go"]
+              "sync_socket_test.go", "sync_lifecycle_test.go", "sync_native_test.go", "native_storage_test.go"]
 
 
 def sha(path: Path) -> str:
@@ -157,6 +157,10 @@ def main() -> None:
                  "scope": "guard and sync-control components only; native daemon/same-image-exec integration NOT_RUN; no physical power-loss claim",
                  "native_sync_control": {"schema": "cec-native-sync-control-v0", "socket_name": "sync-control.sock",
                                          "status_epoch_barrier": True, "lifecycle": "guarded-same-inode-self-exec-v0"},
+                 "native_storage_observation": {"request_schema": "cec-native-storage-request-v1",
+                                                "response_schema": "cec-native-storage-response-v1",
+                                                "snapshot_schema": "cec-native-storage-snapshot-v1",
+                                                "socket_name": "sync-control.sock", "read_only": True},
                  "upstream_commit": head, "original_engine_lock_sha256": sha(lock_path),
                  "go_mod_sha256": engine["go_mod_sha256"], "go_sum_sha256": engine["go_sum_sha256"],
                  "go_toolchain": lock["go_toolchain"], "source_sha256": hashes,

@@ -26,20 +26,23 @@ type syncControlJob struct {
 // the operation really returns. Four client slots are bounded independently;
 // timing out one of them never creates another verification worker.
 type nativeSyncServer struct {
-	control    *nativeSyncControl
-	directory  *os.File
-	listener   *net.UnixListener
-	path       string
-	socket     os.FileInfo
-	jobs       chan syncControlJob
-	done       chan struct{}
-	acceptDone chan struct{}
-	once       sync.Once
-	workers    sync.WaitGroup
-	clients    sync.WaitGroup
-	mu         sync.Mutex
-	accepted   map[*net.UnixConn]struct{}
-	closeErr   error
+	control     *nativeSyncControl
+	directory   *os.File
+	listener    *net.UnixListener
+	path        string
+	socket      os.FileInfo
+	jobs        chan syncControlJob
+	done        chan struct{}
+	acceptDone  chan struct{}
+	once        sync.Once
+	workers     sync.WaitGroup
+	clients     sync.WaitGroup
+	mu          sync.Mutex
+	accepted    map[*net.UnixConn]struct{}
+	closeErr    error
+	storage     *nativeStorageRegistry
+	storageJobs chan nativeStorageJob
+	storageDone chan struct{}
 }
 
 func syncSocketIdentity(path string) (os.FileInfo, error) {
@@ -58,8 +61,8 @@ func syncSocketIdentity(path string) (os.FileInfo, error) {
 // access it through a no-follow opened directory descriptor and /proc/self/fd
 // so legitimate long private run paths do not exceed Unix socket path limits.
 // There is no caller-selected socket path or abstract global socket name.
-func startNativeSyncServer(control *nativeSyncControl, g *guard) (*nativeSyncServer, error) {
-	if control == nil || g == nil || control.closed.Load() {
+func startNativeSyncServer(control *nativeSyncControl, g *guard, storage ...*nativeStorageRegistry) (*nativeSyncServer, error) {
+	if control == nil || g == nil || control.closed.Load() || len(storage) > 1 {
 		return nil, errors.New("native sync listener startup refused")
 	}
 	g.mu.Lock()
@@ -132,10 +135,15 @@ func startNativeSyncServer(control *nativeSyncControl, g *guard) (*nativeSyncSer
 		return nil, err
 	}
 	server := &nativeSyncServer{control: control, directory: directory, listener: listener, path: path, socket: socket,
-		jobs: make(chan syncControlJob), done: make(chan struct{}), acceptDone: make(chan struct{}), accepted: make(map[*net.UnixConn]struct{})}
-	server.workers.Add(2)
+		jobs: make(chan syncControlJob), done: make(chan struct{}), acceptDone: make(chan struct{}), accepted: make(map[*net.UnixConn]struct{}),
+		storageJobs: make(chan nativeStorageJob), storageDone: make(chan struct{})}
+	if len(storage) == 1 {
+		server.storage = storage[0]
+	}
+	server.workers.Add(3)
 	go server.verifyLoop()
 	go server.acceptLoop()
+	go server.storageLoop()
 	keep = true
 	return server, nil
 }
@@ -210,6 +218,10 @@ func (server *nativeSyncServer) handle(connection *net.UnixConn) {
 	if err != nil {
 		return
 	}
+	if request, storageErr := decodeNativeStorageRequest(raw); storageErr == nil {
+		server.handleStorage(connection, request, deadline)
+		return
+	}
 	request, err := decodeSyncRequest(raw)
 	if err != nil {
 		return
@@ -245,10 +257,11 @@ func (server *nativeSyncServer) handle(connection *net.UnixConn) {
 	}
 }
 
-// Quiesce never waits for a blocked native state/verification call. It rejects
-// new tickets and explicitly closes accepted sockets. The launcher's bounded
-// lifecycle watchdog must encompass native Stop/Wait, server.Wait, guard close
-// and exec; it must not close the guard while a verification worker can use it.
+// Quiesce rejects new tickets and closes accepted sockets, then waits for the
+// storage Stats reader so it cannot race native DB close. It does not wait for
+// the separate state/verification worker; server.Wait does that later. The
+// launcher's bounded lifecycle watchdog encompasses both waits, native Stop,
+// guard close and exec, and the guard stays open until verification has ended.
 func (server *nativeSyncServer) Quiesce() error {
 	server.once.Do(func() {
 		server.control.closed.Store(true)
@@ -261,6 +274,10 @@ func (server *nativeSyncServer) Quiesce() error {
 			_ = connection.Close()
 		}
 		server.mu.Unlock()
+		// A Stats read cannot race Node.Stop's DB close. The unchanged native
+		// lifecycle watchdog bounds this wait; a client timeout never spawns
+		// a replacement reader. Status/restart verification remains separate.
+		<-server.storageDone
 		current, err := syncSocketIdentity(server.path)
 		if err != nil || !os.SameFile(server.socket, current) {
 			server.closeErr = errors.New("native sync socket cleanup identity changed")
