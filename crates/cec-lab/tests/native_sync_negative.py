@@ -39,6 +39,7 @@ require, Failure = base.require, base.SyncFailure
 
 SCENARIOS = ('sources-unavailable', 'blocks-withheld', 'uncommitted-anchor-probe')
 ARTIFACTS = ('payment', 'reservation_certificate', 'publish_vote', 'receipt')
+READ_OBSERVATIONS = ('get_health', 'get_payment_status', 'get_artifact', 'get_checkpoint')
 TERMINALS = ('AllRootsCommitted', 'Deadline', 'ObservedHeightAdvance', 'HeightWentBackwards',
              'ObservationLimit', 'SourcesUnavailable', 'ControlRefused', 'Shutdown')
 NEGATIVE_SECONDS = 65
@@ -366,11 +367,19 @@ class Experiment(base.Experiment):
             self.probe_label = 'uncommitted'
             self.save('uncommitted-probe-scope.json', self.probe)
 
+    def api(self, operator, payload, expected_error=None):
+        # Apply the same bounded read policy to inherited health, retained
+        # artifact and checkpoint collectors. Writes and DryRun stay single-shot.
+        if payload.get('operation') in READ_OBSERVATIONS:
+            return self.observation_api(operator, payload, expected_error)
+        return super().api(operator, payload, expected_error)
+
     def observation_api(self, operator, payload, expected_error=None):
         operation = payload.get('operation')
-        require((operation == 'get_payment_status' and expected_error is None)
-                or (operation == 'get_artifact' and expected_error == 'NOT_FOUND'),
+        require((operation in ('get_health', 'get_payment_status', 'get_checkpoint') and expected_error is None)
+                or (operation == 'get_artifact' and expected_error in (None, 'NOT_FOUND')),
                 'READ_ONLY_NEGATIVE_OBSERVATION_REQUIRED')
+        limit = 16 * 1024 * 1024 if operation == 'get_checkpoint' else 65536
         until = time.monotonic() + min(2, self.budget.remaining())
         with read_observation_deadline(until):
             while True:
@@ -378,7 +387,7 @@ class Experiment(base.Experiment):
                 require(time.monotonic() < until, 'READ_ONLY_OBSERVATION_DEADLINE')
                 # The inherited transport retains every response, enforces
                 # the original HTTP count/byte limits and fixed /v0 route.
-                value, raw = self.http(operator['api_address'], payload, 65536, native=False)
+                value, raw = self.http(operator['api_address'], payload, limit, native=False)
                 require(isinstance(value, dict) and set(value) == {'ok', 'data', 'code'}
                         and type(value['ok']) is bool, 'API_ENVELOPE')
                 busy = value['ok'] is False and value['data'] is None and value['code'] == 'BUSY'

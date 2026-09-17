@@ -1,5 +1,6 @@
 """Finite synthetic negative-runner regressions; no native engine or signer."""
 from contextlib import contextmanager
+import base64
 import hashlib
 import importlib.util
 from pathlib import Path
@@ -136,11 +137,12 @@ class ReadObservationTests(unittest.TestCase):
     def fixture(self, responses):
         now = [100.0]
         e = object.__new__(runner.Experiment)
-        e.target, e.probe = {'api_address': '127.0.0.1:12345'}, {'tx_id_hex': '11' * 32}
+        e.target, e.probe = {'operator_id': 'v003', 'api_address': '127.0.0.1:12345'}, {'tx_id_hex': '11' * 32}
         e.budget = runner.base.Budget(lambda: now[0])
         e.budget.enter(70)
         e.trigger_started = 100.0
         e.calls, e.call_bytes, e.read_observation_attempts = 0, 0, []
+        e.observations, e.history_bytes, e.http_responses = [], 0, []
         e.directory = Path('/cec-public-synthetic-read')
         writes, requests = {}, []
         e.cold = SimpleNamespace(encoded=lambda value: json.dumps(value).encode(),
@@ -156,15 +158,38 @@ class ReadObservationTests(unittest.TestCase):
             response.__enter__ = Mock(return_value=response)
             response.__exit__ = Mock(return_value=False)
             response.read.return_value = json.dumps(value).encode()
+            e.http_responses.append(response)
             return response
 
-        e.run = SimpleNamespace(lab=SimpleNamespace(OPENER=SimpleNamespace(open=Mock(side_effect=open_response))))
+        e.run = SimpleNamespace(manifest={'mode': 'cec', 'config_hash_hex': '22' * 32, 'profile_id_hex': '33' * 32},
+            lab=SimpleNamespace(OPENER=SimpleNamespace(open=Mock(side_effect=open_response))))
         return e, now, writes, requests
 
     @staticmethod
     def unknown():
         return {'ok': True, 'code': None, 'data': dict(tx_id_hex='11' * 32, status='UNKNOWN',
             receipt_b64=None, checkpoint_height=None, last_error=None)}
+
+    @staticmethod
+    def health_response(**changed):
+        data = dict(config_hash_hex='22' * 32, profile_id_hex='33' * 32,
+                    signing_halted=False, height=6, ready=True)
+        return {'ok': True, 'code': None, 'data': dict(data, **changed)}
+
+    @staticmethod
+    def artifact_response(kind, raw=None, **changed):
+        raw = b'public synthetic ' + kind.encode() if raw is None else raw
+        data = dict(tx_id_hex='44' * 32, kind=kind, artifact_b64=base64.b64encode(raw).decode())
+        return {'ok': True, 'code': None, 'data': dict(data, **changed)}
+
+    @staticmethod
+    def checkpoint_response(height=2):
+        # These bytes test only bounded HTTP collection, not signed replay.
+        return {'ok': True, 'code': None, 'data': {
+            'height': height, 'block_json_b64': base64.b64encode(b'{"public":"synthetic block"}').decode(),
+            'commit_json_b64': base64.b64encode(b'{"public":"synthetic commit"}').decode(),
+            'replay': {'state_hash_hex': '55' * 32, 'root_hex': '66' * 32, 'tree_size': 4,
+                       'engine_block_hash_hex': '77' * 32}}}
 
     @contextmanager
     def clock(self, now):
@@ -225,7 +250,7 @@ class ReadObservationTests(unittest.TestCase):
         self.assertEqual(requests[-1][0]['kind'], 'payment')
 
     def test_submit_and_dry_run_cannot_enter_read_retry_path(self):
-        for operation in ('submit_payment', 'dry_run', 'get_health'):
+        for operation in ('submit_payment', 'dry_run', 'get_network', 'get_metrics', 'stream_checkpoints'):
             e, now, writes, requests = self.fixture([])
             with self.clock(now), self.assertRaisesRegex(runner.Failure, 'READ_ONLY_NEGATIVE_OBSERVATION_REQUIRED'):
                 e.observation_api(e.target, {'operation': operation})
@@ -269,6 +294,207 @@ class ReadObservationTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 3)
         self.assertEqual(signal.getsignal(signal.SIGALRM), original_handler)
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+
+    def test_inherited_health_observes_exact_busy_then_validates_response(self):
+        e, now, writes, requests = self.fixture([self.BUSY, self.health_response()])
+        with self.clock(now):
+            value = e.health(e.target)
+        self.assertTrue(value['ready'])
+        self.assertEqual(len(e.observations), 1)
+        self.assertEqual([request for request, _ in requests], [{'operation': 'get_health'}] * 2)
+        self.assertEqual([row['busy'] for row in e.read_observation_attempts], [True, False])
+        self.assertEqual(e.read_observation_attempts[0]['response_sha256'],
+                         hashlib.sha256(writes['http-0001.raw']).hexdigest())
+        self.assertEqual((e.trigger_started, e.budget.phase_until, e.budget.work_until), (100.0, 170.0, 635.0))
+
+    def test_health_bad_context_halt_type_or_required_readiness_still_fails(self):
+        for changes in [dict(config_hash_hex='88' * 32), dict(profile_id_hex='88' * 32),
+                        dict(signing_halted=True), dict(height=True), dict(height=129),
+                        dict(ready=1), dict(ready=False)]:
+            with self.subTest(changes=changes):
+                e, now, _writes, requests = self.fixture([self.BUSY, self.health_response(**changes)])
+                with self.clock(now), self.assertRaisesRegex(runner.Failure, 'HEALTH_CONTEXT_OR_HALT|UNEXPECTED_NODE_NOT_READY'):
+                    e.health(e.target)
+                self.assertEqual(len(requests), 2)
+        e, now, _writes, requests = self.fixture([self.BUSY, self.health_response(ready=False)])
+        with self.clock(now):
+            self.assertFalse(e.health(e.target, may_be_unready=True)['ready'])
+        self.assertEqual(len(requests), 2)  # ready=false is returned, never retried.
+
+    def test_positive_retained_artifacts_observe_busy_and_preserve_exact_bytes(self):
+        replies = [value for kind in runner.ARTIFACTS for value in (self.BUSY, self.artifact_response(kind))]
+        e, now, writes, requests = self.fixture(replies)
+        e.first = {'tx_id_hex': '44' * 32}
+        with self.clock(now):
+            result = e.retained_artifacts('component')
+        expected = {kind: hashlib.sha256(b'public synthetic ' + kind.encode()).hexdigest() for kind in runner.ARTIFACTS}
+        self.assertEqual(result, expected)
+        self.assertEqual(len(requests), 8)
+        self.assertEqual(sum(row['busy'] for row in e.read_observation_attempts), 4)
+        for kind in runner.ARTIFACTS:
+            self.assertEqual(writes[f'target-{kind}-component.bin'], b'public synthetic ' + kind.encode())
+
+    def test_positive_artifact_context_and_encoding_remain_required_after_busy(self):
+        for changes in [dict(tx_id_hex='99' * 32), dict(kind='receipt'),
+                        dict(artifact_b64='!invalid'), dict(artifact_b64='')]:
+            with self.subTest(changes=changes):
+                response = self.artifact_response('payment')
+                response['data'].update(changes)
+                e, now, writes, requests = self.fixture([self.BUSY, response])
+                e.first = {'tx_id_hex': '44' * 32}
+                with self.clock(now), self.assertRaises((runner.Failure, ValueError)):
+                    e.retained_artifacts('component')
+                self.assertEqual(len(requests), 2)
+                self.assertNotIn('target-payment-component.bin', writes)
+
+    def catchup_fixture(self, *, bad_checkpoint=False, changed_artifact=False):
+        checkpoint = self.checkpoint_response()
+        expected = dict(checkpoint['data']['replay'])
+        if bad_checkpoint:
+            checkpoint['data']['replay']['root_hex'] = '99' * 32
+        artifacts = [self.artifact_response(kind) for kind in runner.ARTIFACTS]
+        if changed_artifact:
+            artifacts[0] = self.artifact_response('payment', b'other public synthetic bytes')
+        replies = [self.health_response(), self.BUSY, checkpoint,
+                   {'ok': False, 'data': None, 'code': 'UNKNOWN_ANCHOR'},
+                   self.unknown(), *([self.ABSENT] * 4), self.BUSY, *artifacts]
+        e, now, writes, requests = self.fixture(replies)
+        e.scenario, e.restored, e.probe_label = 'uncommitted-anchor-probe', False, 'uncommitted'
+        e.proxies = SimpleNamespace(set_isolated=Mock(return_value={'edges': 6}))
+        e.healthy_processes = Mock()
+        e.first, e.first_checkpoint, e.first_checkpoint_height = {'tx_id_hex': '44' * 32}, expected, 2
+        e.base_height, e.engine_offset, e.target_record = 1, 0, {}
+        e.events = Mock(return_value=[{'_msg': 'CEC_NATIVE_SYNC_ACCEPTED'},
+            {'_msg': 'committed state', 'module': 'state', 'level': 'info', 'height': 2},
+            {'_msg': 'Time to switch to consensus reactor!', 'module': 'blocksync', 'level': 'info', 'height': 3}])
+        e.payment_bytes = Mock(return_value='cHVibGlj')
+        e.old_artifacts = {kind: hashlib.sha256(b'public synthetic ' + kind.encode()).hexdigest() for kind in runner.ARTIFACTS}
+        return e, now, writes, requests
+
+    def test_actual_catchup_still_requires_checkpoint_and_retained_artifact_equality(self):
+        for bad_checkpoint, changed_artifact in [(False, False), (True, False), (False, True)]:
+            with self.subTest(bad_checkpoint=bad_checkpoint, changed_artifact=changed_artifact):
+                e, now, writes, requests = self.catchup_fixture(bad_checkpoint=bad_checkpoint,
+                                                             changed_artifact=changed_artifact)
+                with self.clock(now):
+                    if bad_checkpoint or changed_artifact:
+                        expected = 'ACTUAL_ABCI_COMMIT_ROOT_AND_HASH_CATCHUP' if bad_checkpoint else 'OLD_CEC_ARTIFACTS_CHANGED_AFTER_SYNC'
+                        with self.assertRaisesRegex(runner.Failure, expected):
+                            e.catchup(cleanup=False)
+                        self.assertNotIn('probe-ordinary-catchup.json', writes)
+                    else:
+                        value = e.catchup(cleanup=False)
+                        self.assertEqual(value['caught_up_checkpoint'], e.first_checkpoint)
+                        self.assertIn('probe-ordinary-catchup.json', writes)
+                        self.assertEqual(e.probe_retry['code'], 'UNKNOWN_ANCHOR')
+                        self.assertLess(e.probe_retry['completion_after_trigger_seconds'], 60)
+                dry_runs = [request for request, _ in requests if request['operation'] == 'dry_run']
+                self.assertEqual(len(dry_runs), 0 if bad_checkpoint else 1)
+                self.assertEqual((e.trigger_started, e.budget.phase_until, e.budget.work_until), (100.0, 170.0, 635.0))
+
+    def test_actual_checkpoint_collection_observes_busy_with_original_size_bound(self):
+        replies = [self.BUSY, self.checkpoint_response(1), self.BUSY, self.checkpoint_response(2)]
+        e, now, writes, requests = self.fixture(replies)
+        e.healthy_processes = Mock()
+        with tempfile.TemporaryDirectory(prefix='cec-public-read-checkpoint-') as name:
+            e.directory = Path(name)
+            with self.clock(now):
+                directory, last = e.collect_history(e.target, 2, 'component')
+            self.assertEqual(directory, e.directory / 'history-component')
+            self.assertEqual(last, self.checkpoint_response(2)['data']['replay'])
+        self.assertEqual(len(requests), 4)
+        self.assertEqual([request['height'] for request, _ in requests], [1, 1, 2, 2])
+        self.assertEqual(set(name for name in writes if not name.startswith('http-')),
+                         {'block-1.json', 'commit-1.json', 'block-2.json', 'commit-2.json'})
+        for response in e.http_responses:
+            response.read.assert_called_once_with(16 * 1024 * 1024 + 1)
+        self.assertEqual(e.history_bytes, sum(len(writes[name]) for name in writes if not name.startswith('http-')))
+
+    def test_checkpoint_collection_wrong_height_or_encoding_is_not_retried(self):
+        for field, value in [('height', 3), ('block_json_b64', '!invalid'), ('commit_json_b64', '')]:
+            with self.subTest(field=field):
+                response = self.checkpoint_response(1)
+                response['data'][field] = value
+                e, now, _writes, requests = self.fixture([self.BUSY, response])
+                e.healthy_processes = Mock()
+                with tempfile.TemporaryDirectory(prefix='cec-public-read-checkpoint-reject-') as name:
+                    e.directory = Path(name)
+                    with self.clock(now), self.assertRaises((runner.Failure, ValueError)):
+                        e.collect_history(e.target, 1, 'component')
+                self.assertEqual(len(requests), 2)
+
+    def test_all_four_dispatch_routes_keep_original_response_limits(self):
+        cases = [('get_health', {}, self.health_response(), 65536),
+                 ('get_payment_status', {'tx_id_hex': '11' * 32}, self.unknown(), 65536),
+                 ('get_artifact', {'tx_id_hex': '44' * 32, 'kind': 'payment'}, self.artifact_response('payment'), 65536),
+                 ('get_checkpoint', {'height': 2}, self.checkpoint_response(), 16 * 1024 * 1024)]
+        self.assertEqual(set(runner.READ_OBSERVATIONS), {case[0] for case in cases})
+        for operation, fields, reply, limit in cases:
+            with self.subTest(operation=operation):
+                e, now, _writes, requests = self.fixture([self.BUSY, reply])
+                with self.clock(now):
+                    self.assertEqual(e.api(e.target, {'operation': operation, **fields}), reply['data'])
+                self.assertEqual(len(requests), 2)
+                for response in e.http_responses:
+                    response.read.assert_called_once_with(limit + 1)
+
+    def test_all_four_persistent_busy_dispatches_share_one_absolute_deadline(self):
+        for operation in runner.READ_OBSERVATIONS:
+            with self.subTest(operation=operation):
+                e, now, _writes, requests = self.fixture(lambda: self.BUSY)
+                payload = {'operation': operation}
+                if operation in ('get_payment_status', 'get_artifact'):
+                    payload['tx_id_hex'] = '11' * 32
+                if operation == 'get_artifact':
+                    payload['kind'] = 'payment'
+                if operation == 'get_checkpoint':
+                    payload['height'] = 2
+                with self.clock(now), self.assertRaisesRegex(runner.Failure, 'READ_ONLY_OBSERVATION_DEADLINE'):
+                    e.api(e.target, payload)
+                self.assertLessEqual(now[0], 102.001)
+                self.assertGreater(now[0], 101.99)
+                self.assertTrue(all(row['busy'] for row in e.read_observation_attempts))
+                self.assertEqual(len(e.read_observation_attempts), len(requests))
+                self.assertEqual((e.trigger_started, e.budget.phase_until, e.budget.work_until), (100.0, 170.0, 635.0))
+
+    def test_actual_dispatcher_keeps_submit_and_dry_run_busy_single_shot(self):
+        for operation in ['submit_payment', 'dry_run']:
+            for expected_error in [None, 'UNKNOWN_ANCHOR']:
+                with self.subTest(operation=operation, expected_error=expected_error):
+                    e, now, writes, requests = self.fixture([self.BUSY, self.unknown()])
+                    with self.clock(now), self.assertRaisesRegex(runner.Failure, 'EXPECTED_API_REFUSAL|UNEXPECTED_API_REJECTION'):
+                        e.api(e.target, {'operation': operation, 'payment_b64': 'cHVibGlj'}, expected_error)
+                    self.assertEqual(len(requests), 1)
+                    self.assertEqual(len(writes), 1)
+                    self.assertFalse(e.read_observation_attempts)
+                    self.assertEqual(now[0], 100.0)
+
+    def test_read_dispatch_expected_errors_and_malformed_or_other_errors_stay_strict(self):
+        for operation, expected in [('get_health', 'NOT_FOUND'), ('get_payment_status', 'NOT_FOUND'),
+                                    ('get_checkpoint', 'NOT_FOUND'), ('get_artifact', 'NOT_READY')]:
+            e, now, _writes, requests = self.fixture([])
+            with self.subTest(operation=operation), self.clock(now), \
+                 self.assertRaisesRegex(runner.Failure, 'READ_ONLY_NEGATIVE_OBSERVATION_REQUIRED'):
+                e.api(e.target, {'operation': operation}, expected)
+            self.assertFalse(requests)
+        for reply in [dict(self.BUSY, ok=0), dict(self.BUSY, extra=None),
+                      dict(self.BUSY, data={}), dict(self.BUSY, code='NOT_READY')]:
+            e, now, _writes, requests = self.fixture([reply])
+            with self.subTest(reply=reply), self.clock(now), self.assertRaises(runner.Failure):
+                e.health(e.target)
+            self.assertEqual(len(requests), 1)
+
+    def test_read_dispatch_preserves_aggregate_http_bytes_and_count(self):
+        for limit in ['bytes', 'count']:
+            e, now, _writes, requests = self.fixture([self.health_response()])
+            if limit == 'bytes':
+                e.call_bytes = 128 * 1024 * 1024
+            else:
+                e.calls = 1200
+            with self.subTest(limit=limit), self.clock(now), \
+                 self.assertRaisesRegex(runner.Failure, 'HTTP_TOTAL_BYTE_BOUND|HTTP_CALL_BOUND'):
+                e.health(e.target)
+            self.assertEqual(len(requests), 1 if limit == 'bytes' else 0)
 
 
 class OracleTests(unittest.TestCase):
