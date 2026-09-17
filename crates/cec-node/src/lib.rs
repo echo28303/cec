@@ -10,6 +10,8 @@ mod work;
 
 #[cfg(test)]
 mod low_disk_tests;
+#[cfg(test)]
+mod private_output_tests;
 
 use cec_api::{Code, Request, Response, Result};
 use cec_core::{Id, wire::Context};
