@@ -82,7 +82,9 @@ impl NativeProcess {
             .args(arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            // Decoder and filesystem diagnostics may include caller-supplied
+            // bytes or paths. Expose only our typed, fixed errors and status.
+            .stderr(Stdio::null())
             .env("GOMAXPROCS", "2")
             .spawn()?;
         let output = BufReader::new(child.stdout.take().ok_or(NativeError::Incomplete)?);

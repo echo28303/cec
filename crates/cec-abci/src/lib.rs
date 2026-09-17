@@ -3,6 +3,7 @@
 //! The P0 synthetic lifecycle probe remains separate from the CEC application.
 
 pub mod application;
+pub mod audit;
 pub mod cli;
 pub mod generation;
 pub mod genesis;
