@@ -417,7 +417,7 @@ class InputsAndResources(Fixtures):
 class FinalAccountingPersistence(Fixtures):
     def fixture(self):
         directory = self.base / 'private-result'
-        original = {'schema': 'cec-concurrent-resource-observations-v4', 'process_observations': []}
+        original = {'schema': 'cec-concurrent-resource-observations-v5', 'process_observations': []}
         path = self.put(directory / 'resources.json', original)
         observed = {'schema': 'PUBLIC_STRUCTURAL_SIZE_FIXTURE', 'complete': True,
                     'direct_children': [{'public_counter': 12345} for _ in range(4)]}
@@ -855,11 +855,20 @@ class TraceAndCleanup(Fixtures):
             class Sampler:
                 def __init__(self, *args, **kwargs):
                     self.value = {'driver_started_ns': None, 'driver_finished_ns': None}
+                    self.clock = {}
                 def offset(self):
                     return str((load.DRIVER_SECONDS + 1) * 1000000000)
                 def sample(self, phase, **kwargs):
                     return {'elapsed_ns': 0, 'sample_finished_elapsed_ns': 0, 'nodes': []}, False
-            telemetry = SimpleNamespace(Sampler=Sampler, PERIOD_NS=5000000000, FINAL_GRACE_NS=32000000000, SCOPE='public fixture')
+            class NativeSampler:
+                def __init__(self, *args, **kwargs):
+                    self.clock = {}
+                    self.value = {'samples': []}
+                def sample(self, phase, **kwargs):
+                    self.value['samples'].append({'finished_ns': '0'})
+                    return False
+            telemetry = SimpleNamespace(Sampler=Sampler, NativeSampler=NativeSampler, PERIOD_NS=5000000000,
+                SWEEP_NS=30000000000, FINAL_GRACE_NS=32000000000, SCOPE='public fixture', NATIVE_SCOPE='public native fixture')
             overdue = (load.DRIVER_SECONDS + 1) * 1000000000
             ticks = iter([0, overdue])
             with patch.object(load.time, 'monotonic_ns', side_effect=lambda: next(ticks, overdue)), \
@@ -913,7 +922,7 @@ class TraceAndCleanup(Fixtures):
         self.put('run/evidence/concurrent-public/result.json', result)
         self.put('run/evidence/concurrent-public/process.json', {'state': 'TERMINAL', 'pid': 321, 'start_ticks': 10,
             'exit_code': 1, 'cleanup': {'live_members_after': [], 'errors': []}})
-        self.put('run/evidence/concurrent-public/resources.json', {'schema': 'cec-concurrent-resource-observations-v4', 'cgroup_io_mode': 'required',
+        self.put('run/evidence/concurrent-public/resources.json', {'schema': 'cec-concurrent-resource-observations-v5', 'cgroup_io_mode': 'required',
             'lifecycle_task_io': empty_closeout_accounting(),
             'run_id': 'public-run', 'process_observations': [{'nodes': [{'pid': 123, 'start_ticks': 9}],
                 'driver_processes': [{'pid': 322, 'start_ticks': 11}]}]})
@@ -945,7 +954,7 @@ class TraceAndCleanup(Fixtures):
         args = SimpleNamespace(run_dir=run_path, name='public', cgroup_io_mode='required', driver_sha256=PUBLIC_HASH,
             driver_freeze=driver, driver_freeze_sha256=load.sha(driver),
             network_freeze=network, network_freeze_sha256=load.sha(network))
-        resource_path = self.put(directory / 'resources.json', {'schema': 'cec-concurrent-resource-observations-v4',
+        resource_path = self.put(directory / 'resources.json', {'schema': 'cec-concurrent-resource-observations-v5',
             'cgroup_io_mode': 'required', 'run_id': 'public-run', 'process_observations': []})
         result = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'FAIL', 'run_id': 'public-run',
             'manifest_sha256': PUBLIC_HASH, 'cgroup_io_mode': 'required', 'failure_code': 'RESOURCE_SNAPSHOT_BOUND',
@@ -1546,6 +1555,11 @@ class StorageLifecycleWiring(Fixtures):
                 events.append('cleanup'); now[0] += 100
                 child.returncode = 0
                 child.cec_cleanup = {'live_members_after': [], 'errors': []}
+                if case in ('cleanup-live', 'cleanup-unknown', 'cleanup-errors'):
+                    child.cec_cleanup = {'live_members_after': [777] if case == 'cleanup-live' else (
+                        None if case == 'cleanup-unknown' else []),
+                        'errors': ['PUBLIC_SYNTHETIC_CLEANUP_ERROR'] if case == 'cleanup-errors' else []}
+                    raise load.Failure('PUBLIC_EXPECTED_CLEANUP_FAILURE')
         common.owned_child = owned
         def proc(pid):
             if pid == 888:
@@ -1569,6 +1583,7 @@ class StorageLifecycleWiring(Fixtures):
                 self.value = {'driver_started_ns': None, 'driver_finished_ns': None,
                     'failure_codes': [], 'samples': []}
                 self.calls = []
+                self.clock = {}
                 samplers.append(self)
             def offset(self):
                 return str(now[0])
@@ -1586,8 +1601,29 @@ class StorageLifecycleWiring(Fixtures):
                 self.value['samples'].append({'phase': phase, 'begin': begin, 'end': now[0],
                     'http_attempted': not expired})
                 return {'elapsed_ns': begin, 'sample_finished_elapsed_ns': now[0], 'nodes': []}, failed
-        telemetry = SimpleNamespace(Sampler=Sampler, PERIOD_NS=5_000_000_000,
-            FINAL_GRACE_NS=32_000_000_000, SCOPE='PUBLIC_SYNTHETIC_WIRING')
+        class NativeSampler:
+            def __init__(self, *args, **kwargs):
+                self.value = {'samples': [], 'failure_codes': [], 'driver_started_ns': None, 'driver_finished_ns': None}
+                self.clock = {'wrong': True} if case == 'native-clock-changed' else {}
+                self.calls = []
+                samplers[0].native = self
+            def sample(self, phase, *, deadline_ns, prior_failed):
+                events.append('native_' + phase)
+                begin = now[0]
+                self.calls.append((phase, begin, deadline_ns, prior_failed))
+                failed = prior_failed or begin >= deadline_ns
+                if not failed:
+                    now[0] += 3_000_000_000 if phase == 'before_driver' else 100
+                    if case == 'native-final-overrun' and phase == 'after_driver':
+                        now[0] = deadline_ns + 1
+                    failed = now[0] > deadline_ns or case == 'native-baseline-fail' and phase == 'before_driver'
+                if failed:
+                    self.value['failure_codes'] = ['NATIVE_STORAGE_COLLECTION_INVALID']
+                self.value['samples'].append({'phase': phase, 'started_ns': str(begin), 'finished_ns': str(now[0])})
+                return failed
+        telemetry = SimpleNamespace(Sampler=Sampler, NativeSampler=NativeSampler, PERIOD_NS=5_000_000_000,
+            SWEEP_NS=30_000_000_000, FINAL_GRACE_NS=32_000_000_000, SCOPE='PUBLIC_SYNTHETIC_WIRING',
+            NATIVE_SCOPE='PUBLIC_SYNTHETIC_NATIVE_WIRING')
         def save(path, value):
             if case == 'final-grace' and path.name == 'process.json' and value['state'] == 'TERMINAL':
                 now[0] += 33_000_000_000
@@ -1615,20 +1651,20 @@ class StorageLifecycleWiring(Fixtures):
     def test_no_final_http_when_baseline_failed_before_child_launch(self):
         error, events, saved, _ = self.exercise('baseline-fail')
         self.assertEqual(str(error), 'STORAGE_COLLECTION_INVALID')
-        self.assertEqual(events, ['before_driver'])
+        self.assertEqual(events, ['before_driver', 'native_before_driver'])
         self.assertNotIn('process.json', saved)
         self.assertIn('resources.json', saved)
 
     def test_no_final_http_after_pending_termination(self):
         error, events, saved, _ = self.exercise('termination')
         self.assertEqual(str(error), 'EXTERNAL_TERMINATION')
-        self.assertEqual(events, ['before_driver', 'launch', 'cleanup'])
+        self.assertEqual(events, ['before_driver', 'native_before_driver', 'launch', 'cleanup'])
         self.assertEqual(saved['process.json']['state'], 'TERMINAL')
 
     def test_original_failure_survives_failed_final_collection(self):
         error, events, saved, _ = self.exercise('primary-and-final-fail')
         self.assertEqual(str(error), 'DRIVER_IDENTITY_MISSING')
-        self.assertEqual(events, ['before_driver', 'launch', 'cleanup', 'after_driver'])
+        self.assertEqual(events, ['before_driver', 'native_before_driver', 'launch', 'cleanup', 'after_driver', 'native_after_driver'])
         self.assertEqual(saved['resources.json']['storage_observations']['failure_codes'],
             ['STORAGE_COLLECTION_INVALID', 'STORAGE_FINAL_COLLECTION_INVALID'])
 
@@ -1653,13 +1689,63 @@ class StorageLifecycleWiring(Fixtures):
     def test_periodic_sweeps_follow_actual_finish_and_final_follows_cleanup(self):
         error, events, _, sampler = self.exercise('cadence')
         self.assertIsNone(error)
-        self.assertEqual(events, ['before_driver', 'launch', 'periodic', 'periodic', 'cleanup', 'after_driver'])
-        previous = sampler.value['samples'][0]['end']
+        self.assertEqual(events, ['before_driver', 'native_before_driver', 'launch', 'periodic', 'periodic', 'cleanup',
+            'after_driver', 'native_after_driver'])
+        previous = int(sampler.native.value['samples'][0]['finished_ns'])
         for row in sampler.value['samples'][1:-1]:
             self.assertGreaterEqual(row['begin'], previous + 5_000_000_000)
             previous = row['end']
-        self.assertTrue(all(deadline == load.DRIVER_SECONDS * 1_000_000_000 for phase, _, deadline in sampler.calls
+        self.assertTrue(all(deadline == min(begin + 30_000_000_000, load.DRIVER_SECONDS * 1_000_000_000)
+            for phase, begin, deadline in sampler.calls
             if phase != 'after_driver'))
+
+    def test_native_boundaries_share_cec_deadline_and_exact_driver_markers(self):
+        error, _, saved, sampler = self.exercise('cadence')
+        self.assertIsNone(error)
+        self.assertEqual(saved['resources.json']['schema'], 'cec-concurrent-resource-observations-v5')
+        for marker in ('driver_started_ns', 'driver_finished_ns'):
+            self.assertEqual(sampler.value[marker], sampler.native.value[marker])
+        self.assertEqual([row[0] for row in sampler.native.calls], ['before_driver', 'after_driver'])
+        for phase, begin, deadline, prior_failed in sampler.native.calls:
+            cec = next(row for row in sampler.calls if row[0] == phase)
+            self.assertEqual(deadline, cec[2])
+            self.assertLessEqual(deadline, cec[1] + 30_000_000_000)
+            self.assertGreaterEqual(begin, cec[1])
+            self.assertFalse(prior_failed)
+        self.assertLessEqual(sampler.native.calls[-1][2], int(sampler.value['driver_finished_ns']) + 32_000_000_000)
+
+    def test_invalid_native_baseline_prevents_launch_and_retains_failed_dataset(self):
+        error, events, saved, _ = self.exercise('native-baseline-fail')
+        self.assertEqual(str(error), 'STORAGE_COLLECTION_INVALID')
+        self.assertEqual(events, ['before_driver', 'native_before_driver'])
+        self.assertNotIn('process.json', saved)
+        self.assertEqual(saved['resources.json']['native_storage_observations']['failure_codes'],
+            ['NATIVE_STORAGE_COLLECTION_INVALID'])
+
+    def test_native_final_overrun_cannot_extend_original_collection_budget(self):
+        error, _, saved, sampler = self.exercise('native-final-overrun')
+        self.assertEqual(str(error), 'STORAGE_COLLECTION_INVALID')
+        self.assertEqual(saved['process.json']['state'], 'TERMINAL')
+        self.assertEqual(saved['resources.json']['native_storage_observations']['failure_codes'],
+            ['NATIVE_STORAGE_COLLECTION_INVALID', 'NATIVE_STORAGE_FINAL_COLLECTION_INVALID'])
+        self.assertGreater(int(sampler.native.value['samples'][-1]['finished_ns']), sampler.native.calls[-1][2])
+
+    def test_native_clock_cannot_silently_use_another_origin(self):
+        error, events, saved, _ = self.exercise('native-clock-changed')
+        self.assertEqual(str(error), 'NATIVE_STORAGE_CLOCK_CONTEXT')
+        self.assertEqual(events, [])
+        self.assertNotIn('process.json', saved)
+
+    def test_no_final_collection_after_leader_reap_with_unconfirmed_cleanup(self):
+        for case in ('cleanup-live', 'cleanup-unknown', 'cleanup-errors'):
+            with self.subTest(case=case):
+                error, events, saved, sampler = self.exercise(case)
+                self.assertEqual(str(error), 'PUBLIC_EXPECTED_CLEANUP_FAILURE')
+                self.assertEqual(events, ['before_driver', 'native_before_driver', 'launch', 'cleanup'])
+                self.assertEqual(saved['process.json']['state'], 'TERMINAL')
+                self.assertEqual(saved['process.json']['exit_code'], 0)
+                self.assertEqual(len(sampler.native.value['samples']), 1)
+                self.assertEqual(len(sampler.value['samples']), 1)
 
 
 if __name__ == '__main__':

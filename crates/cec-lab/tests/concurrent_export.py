@@ -49,7 +49,7 @@ class ConcurrentExport(unittest.TestCase):
         return path
 
     def expect(self, code, function, *args):
-        with self.assertRaisesRegex((X.Failure, X.S.Failure, X.E.Failure, X.M.Invalid), '^' + code + '$'):
+        with self.assertRaisesRegex((X.Failure, X.S.Failure, X.E.Failure, X.M.Invalid, X.N.Invalid, X.C.Invalid), '^' + code + '$'):
             function(*args)
 
     def sample(self, cpu=1000000):
@@ -227,10 +227,13 @@ class ConcurrentExport(unittest.TestCase):
             'engine_genesis_sha256': HASH, 'code_commit': 'c' * 40, 'dirty_tree': ['PUBLIC_FIXTURE'],
             'resources': dict(X.L.RESOURCES), 'validators': [{'operator_id': f'v{i:03}', 'engine_node_id': f'{i+1:040x}'} for i in range(4)]}
         run = SimpleNamespace(path=run_dir, manifest=manifest, manifest_hash=HASH, processes=lambda: [], check_process=lambda _: False)
+        run.binary = lambda name: str(run_dir / 'bin/cec-engine-guard')
+        run.launch_arguments = lambda member, kind: [run.binary(kind), 'start', '--home',
+            str(run_dir / 'validators' / member['operator_id'] / 'comet-home')]
         storage = [{'operator_id': member['operator_id'], 'role': role, 'files': 1, 'file_length_bytes': 100,
             'allocated_bytes': 4096, 'status': 'OBSERVED', 'scope': 'public synthetic fixture'}
             for member in manifest['validators'] for role in ['cec_database', 'native_database']]
-        resources = {'schema': 'cec-concurrent-resource-observations-v4', 'cgroup_io_mode': 'required', 'run_id': run.manifest['run_id'], 'scope': 'PUBLIC',
+        resources = {'schema': 'cec-concurrent-resource-observations-v5', 'cgroup_io_mode': 'required', 'run_id': run.manifest['run_id'], 'scope': 'PUBLIC',
             'lifecycle_task_io': self.accounting(),
             'process_observations': [], 'node_metric_observations': [], 'clock_ticks_per_second': 100,
             'storage_before': storage, 'limitations': []}
@@ -247,6 +250,7 @@ class ConcurrentExport(unittest.TestCase):
         self.put(directory / 'process.json', {'state': 'TERMINAL', 'pid': driver_row['pid'], 'start_ticks': driver_row['start_ticks'],
             'boot_id': BOOT, 'exit_code': 0, 'cleanup': {'live_members_after': [], 'errors': []}})
         self.add_storage_fixture(run, directory, supervisor, resources, count)
+        self.add_native_fixture(run, directory, resources)
         self.put(directory / 'resources.json', resources)
         supervisor['driver'] = X.S.validate_trace(directory, run.manifest['run_id'], HASH, mode, kind, plan_hash, provenance)
         self.put(directory / 'result.json', supervisor)
@@ -322,7 +326,69 @@ class ConcurrentExport(unittest.TestCase):
         run, directory, *_ = fixture
         return {'generated_public': X.S.read_json(run.path / 'generated-public.json', private=True),
             'process_history': X.S.read_json(run.path / 'processes.json', private=True)['processes'],
-            'driver_process': X.S.read_json(directory / 'process.json', private=True)}
+            'driver_process': X.S.read_json(directory / 'process.json', private=True),
+            'native_configs': [X.C.native_config(run.manifest, run.path, row['operator_id']) for row in run.manifest['validators']],
+            'engine_launch_arguments': [run.launch_arguments(row, 'engine') for row in run.manifest['validators']]}
+
+    def add_native_fixture(self, run, directory, resources):
+        # Distinct public engine identities and native-image clocks. These
+        # typed fixtures perform no socket, native or process operation.
+        path = run.path / 'processes.json'
+        history = X.S.read_json(path, private=True)
+        engines = [row for row in history['processes'] if row['kind'] == 'engine']
+        members = []
+        run.manifest['immutable_files_sha256']['engine-genesis.json'] = HASH
+        for index, (member, engine) in enumerate(zip(run.manifest['validators'], engines)):
+            config_path = f"validators/{member['operator_id']}/comet-home/config/config.toml"
+            config = self.put(run.path / config_path,
+                b'db_backend = "goleveldb"\ndb_dir = "data"\n[tx_index]\nindexer = "kv"\n')
+            digest = X.S.sha(config)
+            run.manifest['immutable_files_sha256'][config_path] = digest
+            engine.update(executable=run.binary('engine_guard'), argv=run.launch_arguments(member, 'engine'))
+            owner = {name: str(engine[name]) for name in ('pid', 'start_ticks', 'boot_id')}
+            members.append({'validator_index': str(index), 'validator_id': member['operator_id'],
+                'expected_context': {'run_id': RUN_ID, 'cec_config_hash': HASH, 'genesis_sha256': HASH,
+                                     'node_id': member['engine_node_id']},
+                'expected_process': owner, 'index_enabled': True, 'native_config_sha256': digest})
+        self.put(path, history)
+        cec = resources['storage_observations']
+        clock = copy.deepcopy(cec['clock'])
+        sweeps = []
+        for boundary, cec_sweep in enumerate([cec['samples'][0], cec['samples'][-1]]):
+            start = int(cec_sweep['finished_ns']) + 1000000
+            wrappers = []
+            for index, member in enumerate(members):
+                first = int(clock['origin_monotonic_ns']) + start + index * 1000000
+                request_id = f'{boundary * 4 + index + 1:032x}'
+                native_start = 100 + boundary * 200
+                databases = [{'role': role, 'enabled': True, 'open_epoch': f'{index * 4 + role_index + 1:064x}',
+                    'open_started_ns': '10', 'open_finished_ns': '20',
+                    'sample_started_ns': str(native_start + role_index * 15 + 1),
+                    'sample_finished_ns': str(native_start + role_index * 15 + 10),
+                    'status': 'OBSERVED', 'unavailable_reason': None,
+                    'compaction_counts': dict.fromkeys(X.N.COUNTS, '7' if boundary else '3'),
+                    'levels': [{'level': '0', 'compaction_read_bytes': '105' if boundary else '100',
+                        'compaction_write_bytes': '127' if boundary else '120',
+                        'compaction_duration_ns': '141' if boundary else '130'}]}
+                    for role_index, role in enumerate(X.N.ROLES)]
+                response = {'schema': 'cec-native-storage-response-v1', **member['expected_context'],
+                    'request_id': request_id, 'outcome': 'SNAPSHOT', 'code': 'OK',
+                    'snapshot': {'schema': 'cec-native-storage-snapshot-v1',
+                        'process': {**member['expected_process'], 'image_epoch': f'{index + 1:064x}'},
+                        'clock': X.N.NATIVE_CLOCK, 'scope': X.N.NATIVE_SCOPE, 'sample_started_ns': str(native_start),
+                        'sample_finished_ns': str(native_start + 100), 'databases': databases}}
+                endpoint = {'schema': 'cec-native-storage-endpoint-v1', 'context': member['expected_context'],
+                    'expected_process': member['expected_process'], 'request_id': request_id,
+                    'observer_process': clock['process'], 'request_started_ns': str(first),
+                    'request_deadline_ns': str(first + X.N.DEADLINE_NS), 'request_finished_ns': str(first + 500000),
+                    **{name: copy.deepcopy(member['expected_process']) for name in ('process_before', 'process_after', 'peer_process')},
+                    'response': response, 'unavailable_reason': None}
+                wrappers.append({'endpoint': copy.deepcopy(endpoint), 'unavailable_reason': None})
+            sweeps.append({'phase': cec_sweep['phase'], 'started_ns': str(start),
+                'finished_ns': str(start + 4000000), 'endpoints': wrappers})
+        resources['native_storage_observations'] = {'schema': 'cec-benchmark-native-storage-observations-v1',
+            'clock': clock, 'scope': X.NATIVE_STORAGE_SCOPE, 'members': members, 'samples': sweeps,
+            'driver_started_ns': cec['driver_started_ns'], 'driver_finished_ns': cec['driver_finished_ns'], 'failure_codes': []}
 
     def project(self, fixture, resources=None, supervisor=None):
         return X.resource_projection(fixture[6] if resources is None else resources,
@@ -727,9 +793,9 @@ class ConcurrentExport(unittest.TestCase):
     def test_storage_exact_raw_sweeps_and_recomputed_four_member_totals(self):
         fixture = self.fixture()
         result = self.project(fixture)
-        self.assertEqual(result['schema'], 'cec-concurrent-sanitized-resources-v4')
+        self.assertEqual(result['schema'], 'cec-concurrent-sanitized-resources-v5')
         self.assertEqual(result['storage_observations'], fixture[6]['storage_observations'])
-        aggregate = result['compaction_activity']['aggregate']
+        aggregate = result['compaction_activity']['cec_rocksdb']['aggregate']
         self.assertTrue(aggregate['all_counter_totals_available'])
         self.assertEqual(aggregate['required_member_count'], '4')
         for counter in aggregate['counters'].values():
@@ -749,7 +815,7 @@ class ConcurrentExport(unittest.TestCase):
         self.assertIsNone(result['node_metric_samples'][1]['nodes'][0]['health'])
         self.assertIsNotNone(result['node_metric_samples'][1]['nodes'][0]['metrics']['storage'])
         self.assertFalse(result['node_metric_samples'][0]['nodes'][0]['health']['ready'])
-        self.assertTrue(result['compaction_activity']['aggregate']['all_counter_totals_available'])
+        self.assertTrue(result['compaction_activity']['cec_rocksdb']['aggregate']['all_counter_totals_available'])
 
     def test_each_request_and_process_unavailability_preserves_missing_member(self):
         fixture = self.fixture()
@@ -757,7 +823,7 @@ class ConcurrentExport(unittest.TestCase):
             resources = copy.deepcopy(fixture[6]); self.unavailable_storage(resources, reason=reason)
             with self.subTest(reason=reason):
                 result = self.project(fixture, resources)
-                aggregate = result['compaction_activity']['aggregate']
+                aggregate = result['compaction_activity']['cec_rocksdb']['aggregate']
                 value = aggregate['counters']['compact_file_write_bytes']
                 self.assertEqual(value['whole_network_total'], T.missing('INCOMPLETE_MEMBER_COVERAGE'))
                 self.assertEqual(value['observed_subtotal'], T.available(45))
@@ -773,7 +839,7 @@ class ConcurrentExport(unittest.TestCase):
         endpoint, metric = self.storage_row(resources)
         endpoint['process_before'] = endpoint['process_after'] = None
         result = self.project(fixture, resources)
-        observed = result['compaction_activity']['aggregate']['members'][0]['interval']['after']
+        observed = result['compaction_activity']['cec_rocksdb']['aggregate']['members'][0]['interval']['after']
         self.assertEqual(observed['request_unavailable_reason'], 'REQUEST_NOT_ATTEMPTED')
         self.assertEqual(observed['unavailable_reason'], 'PROCESS_UNOBSERVED')
         self.assertEqual(result['node_metric_samples'][-1]['nodes'][0]['metrics_unavailable_reason'], 'REQUEST_NOT_ATTEMPTED')
@@ -784,7 +850,7 @@ class ConcurrentExport(unittest.TestCase):
         fixture = self.fixture(); resources = copy.deepcopy(fixture[6])
         for index in range(4):
             self.unavailable_storage(resources, index)
-        aggregate = self.project(fixture, resources)['compaction_activity']['aggregate']
+        aggregate = self.project(fixture, resources)['compaction_activity']['cec_rocksdb']['aggregate']
         for value in aggregate['counters'].values():
             self.assertEqual(value['observed_member_count'], '0')
             self.assertEqual(value['observed_subtotal'], T.missing('NO_OBSERVED_CONTRIBUTORS'))
@@ -799,7 +865,7 @@ class ConcurrentExport(unittest.TestCase):
         endpoint, metric = self.storage_row(resources, member=1)
         endpoint['storage']['counters']['compact_file_write_bytes'] = T.available(9)
         metric['metrics']['storage'] = copy.deepcopy(endpoint['storage'])
-        aggregate = self.project(fixture, resources)['compaction_activity']['aggregate']
+        aggregate = self.project(fixture, resources)['compaction_activity']['cec_rocksdb']['aggregate']
         first, second = [row['interval'] for row in aggregate['members'][:2]]
         self.assertEqual(first['interval_unavailable_reason'], 'DB_REOPENED')
         self.assertEqual(first['terminal_gauges']['db_gauges']['running_compactions'], T.available(1))
@@ -814,6 +880,9 @@ class ConcurrentExport(unittest.TestCase):
         self.shift_sweep(resources, 1, 6200000000 - 1)
         self.expect('STORAGE_PERIODIC_CADENCE', self.project, fixture, resources)
         self.shift_sweep(resources, 1, 6200000000)
+        self.expect('NATIVE_STORAGE_COMBINED_PERIODIC_CADENCE', self.project, fixture, resources)
+        combined_end = int(resources['native_storage_observations']['samples'][0]['finished_ns'])
+        self.shift_sweep(resources, 1, combined_end + X.C.PERIOD_NS)
         self.project(fixture, resources)
 
     def test_storage_members_bind_generated_ids_and_exact_retained_processes(self):
@@ -1040,6 +1109,7 @@ class ConcurrentExport(unittest.TestCase):
         fixture = self.fixture()
         paths = {fixture[0].path / name for name in ('generated-public.json', 'processes.json')}
         paths.add(fixture[1] / 'process.json')
+        paths.update(fixture[0].path / f'validators/v{index:03}/comet-home/config/config.toml' for index in range(4))
         original = X.S.sha
         def bounded_only(path):
             if Path(path) in paths:
@@ -1080,6 +1150,266 @@ class ConcurrentExport(unittest.TestCase):
             with self.subTest(value_type=type(value).__name__), self.assertRaises(X.M.Invalid) as failure:
                 self.project(fixture, resources)
             self.assertNotIn(CANARY.decode(), str(failure.exception))
+
+    def native_endpoint(self, resources, boundary=-1, member=0):
+        return resources['native_storage_observations']['samples'][boundary]['endpoints'][member]['endpoint']
+
+    def native_activity(self, fixture, resources=None, supervisor=None):
+        return self.project(fixture, resources, supervisor)['compaction_activity']['native_goleveldb']
+
+    def native_unavailable(self, resources, member=0, reason='REQUEST_TIMEOUT'):
+        endpoint = self.native_endpoint(resources, member=member)
+        endpoint.update(response=None, unavailable_reason=reason)
+
+    def late_replay(self, resources, supervisor):
+        for value in (resources, supervisor):
+            row = value['lifecycle_task_io']['direct_children'][-1]
+            row.update(launch_started_ns=89 * NS, launch_observed_ns=89 * NS + 1)
+
+    def test_native_v5_keeps_sixteen_intervals_and_separate_recomputed_counts(self):
+        fixture = self.fixture(); result = self.project(fixture)
+        self.assertEqual(result['native_storage_observations'], fixture[6]['native_storage_observations'])
+        activity = result['compaction_activity']
+        self.assertEqual(set(activity), {'schema', 'cec_rocksdb', 'native_goleveldb'})
+        self.assertEqual(activity['schema'], 'cec-concurrent-compaction-activity-v2')
+        native = activity['native_goleveldb']
+        self.assertEqual(sum(len(row['interval']['databases']) for row in native['members']), 16)
+        self.assertIsNone(native['unconditional_compaction_byte_total'])
+        for role in native['database_role_totals']:
+            for count in role['compaction_counts'].values():
+                self.assertEqual(count['whole_network_total'], {'value': '16', 'unavailable_reason': None})
+                self.assertEqual(count['observed_member_count'], '4')
+                self.assertEqual(count['missing_members'], [])
+        resources = copy.deepcopy(fixture[6]); resources['schema'] = 'cec-concurrent-resource-observations-v4'
+        self.expect('RESOURCE_CONTEXT', self.project, fixture, resources)
+
+    def test_native_unavailable_and_busy_are_partial_not_zero_or_failed_money(self):
+        fixture = self.fixture()
+        for reason in ('REQUEST_TIMEOUT', 'REQUEST_UNAVAILABLE', 'GUARD_DIRECTORY_UNAVAILABLE', 'SOCKET_UNAVAILABLE', 'busy'):
+            resources = copy.deepcopy(fixture[6]); endpoint = self.native_endpoint(resources)
+            if reason == 'busy':
+                endpoint['response'].update(outcome='BUSY', code='STORAGE_OBSERVER_OCCUPIED', snapshot=None)
+            else:
+                self.native_unavailable(resources, reason=reason)
+            with self.subTest(reason=reason):
+                native = self.native_activity(fixture, resources)
+                count = native['database_role_totals'][0]['compaction_counts']['memory_compactions']
+                self.assertEqual(count['whole_network_total'], X.N.missing('INCOMPLETE_MEMBER_COVERAGE'))
+                self.assertEqual(count['observed_subtotal'], {'value': '12', 'unavailable_reason': None})
+                self.assertEqual(count['observed_member_count'], '3')
+                self.assertEqual(count['missing_members'][0]['validator_index'], '0')
+        resources = copy.deepcopy(fixture[6])
+        for index in range(4):
+            self.native_unavailable(resources, member=index)
+        count = self.native_activity(fixture, resources)['database_role_totals'][0]['compaction_counts']['memory_compactions']
+        self.assertEqual(count['observed_subtotal'], X.N.missing('NO_OBSERVED_CONTRIBUTORS'))
+
+    def test_native_uint32_sources_use_checked_u64_totals_without_wrapping(self):
+        fixture = self.fixture(); resources = copy.deepcopy(fixture[6])
+        for index in range(4):
+            for boundary, count in ((0, '0'), (-1, str(X.N.U32))):
+                database = self.native_endpoint(resources, boundary=boundary, member=index)['response']['snapshot']['databases'][0]
+                database['compaction_counts']['memory_compactions'] = count
+        count = self.native_activity(fixture, resources)['database_role_totals'][0]['compaction_counts']['memory_compactions']
+        self.assertEqual(count['whole_network_total']['value'], str(4 * X.N.U32))
+        self.assertEqual(count['source_counter_type'], 'uint32')
+        self.assertEqual(count['total_encoding'], 'checked_u64_decimal')
+        self.native_endpoint(resources)['response']['snapshot']['databases'][0]['compaction_counts']['memory_compactions'] = str(X.N.U32 + 1)
+        with self.assertRaises(X.N.Invalid): self.project(fixture, resources)
+
+    def test_native_invalid_reason_peer_or_refusal_cannot_hide_behind_empty_failure_list(self):
+        fixture = self.fixture()
+        for reason in sorted(X.NATIVE_INVALID_REASONS) + ['refused', 'wrong_observed_owner']:
+            resources = copy.deepcopy(fixture[6]); endpoint = self.native_endpoint(resources)
+            if reason == 'refused':
+                endpoint['response'].update(outcome='REFUSED', code='IDENTITY_MISMATCH', snapshot=None)
+            elif reason == 'wrong_observed_owner':
+                self.native_unavailable(resources)
+                endpoint['process_after']['pid'] = '1234'
+            else:
+                self.native_unavailable(resources, reason=reason)
+            with self.subTest(reason=reason):
+                self.expect('NATIVE_STORAGE_INVALID_EVIDENCE', self.project, fixture, resources)
+        for reason in ('ATTEMPTED_NATIVE_EVIDENCE_INVALID', 'NOT_ATTEMPTED_AFTER_COLLECTION_FAILURE'):
+            resources = copy.deepcopy(fixture[6])
+            resources['native_storage_observations']['samples'][-1]['endpoints'][0] = {'endpoint': None, 'unavailable_reason': reason}
+            self.expect('NATIVE_STORAGE_SKIPPED_FAILURE_WITHOUT_FAILURE', self.project, fixture, resources)
+
+    def test_native_exact_failure_phase_and_endpoint_census_refuse(self):
+        fixture = self.fixture()
+        for codes in ([X.NATIVE_FAILURE_CODES[0]], [X.NATIVE_FAILURE_CODES[1]], list(X.NATIVE_FAILURE_CODES)):
+            resources = copy.deepcopy(fixture[6]); resources['native_storage_observations']['failure_codes'] = codes
+            self.expect('NATIVE_STORAGE_COMPLETE_COLLECTION', self.project, fixture, resources)
+        resources = copy.deepcopy(fixture[6]); resources['native_storage_observations']['failure_codes'] = [X.NATIVE_FAILURE_CODES[0]] * 2
+        self.expect('NATIVE_STORAGE_DUPLICATE_FAILURE_CODE', self.project, fixture, resources)
+        for mutation, code in [('periodic', 'NATIVE_STORAGE_PHASE_CENSUS'), ('missing', 'NATIVE_STORAGE_COMPLETE_COLLECTION'),
+                ('extra', 'LIST_BOUND'), ('member', 'NATIVE_STORAGE_ENDPOINT_CENSUS')]:
+            resources = copy.deepcopy(fixture[6]); samples = resources['native_storage_observations']['samples']
+            if mutation == 'periodic': samples[0]['phase'] = 'periodic'
+            elif mutation == 'missing': samples.pop()
+            elif mutation == 'extra': samples.append(copy.deepcopy(samples[-1]))
+            else: samples[-1]['endpoints'].pop()
+            with self.subTest(mutation=mutation): self.expect(code, self.project, fixture, resources)
+
+    def test_native_unknown_fields_and_untrusted_strings_never_enter_projection(self):
+        fixture = self.fixture()
+        paths = [(), ('clock',), ('members', 0), ('samples', 0), ('samples', 0, 'endpoints', 0),
+            ('samples', 0, 'endpoints', 0, 'endpoint'),
+            ('samples', 0, 'endpoints', 0, 'endpoint', 'response', 'snapshot', 'databases', 0)]
+        for path in paths:
+            resources = copy.deepcopy(fixture[6]); target = resources['native_storage_observations']
+            for key in path: target = target[key]
+            target['PRIVATE_PATH'] = CANARY.decode()
+            with self.subTest(path=path):
+                with self.assertRaises((X.Failure, X.M.Invalid, X.N.Invalid)):
+                    self.project(fixture, resources)
+        result = X.encode(self.project(fixture))
+        self.assertNotIn(CANARY, result)
+        self.assertNotIn(str(fixture[0].path).encode(), result)
+
+    def test_native_members_require_engine_process_context_config_and_real_boolean(self):
+        fixture = self.fixture()
+        cases = [('validator_id', 'v003', 'NATIVE_STORAGE_DECLARED_MEMBER_BINDING'),
+            ('native_config_sha256', 'f' * 64, 'NATIVE_STORAGE_CONFIG_HASH_BINDING'),
+            ('index_enabled', 1, 'NATIVE_STORAGE_INDEXER_BINDING')]
+        for field, value, code in cases:
+            resources = copy.deepcopy(fixture[6]); resources['native_storage_observations']['members'][0][field] = value
+            self.expect(code, self.project, fixture, resources)
+        for field, code in [('expected_context', 'NATIVE_STORAGE_DECLARED_CONTEXT_BINDING'),
+                ('expected_process', 'NATIVE_STORAGE_DECLARED_PROCESS_BINDING')]:
+            resources = copy.deepcopy(fixture[6]); member = resources['native_storage_observations']['members'][0]
+            if field == 'expected_context': member[field]['node_id'] = 'f' * 40
+            else: member[field] = copy.deepcopy(resources['storage_observations']['members'][0]['expected_process'])
+            self.expect(code, self.project, fixture, resources)
+
+    def test_native_retained_engine_argv_history_handle_and_lifetime_joins(self):
+        for mutation, code in [('argv', 'NATIVE_STORAGE_ENGINE_IMAGE_ARGUMENTS'), ('executable', 'NATIVE_STORAGE_ENGINE_IMAGE_ARGUMENTS'),
+                ('duplicate', 'STORAGE_ENGINE_PROCESS_CENSUS'), ('owner', 'STORAGE_ENGINE_PROCESS_BINDING')]:
+            fixture = self.fixture(); path = fixture[0].path / 'processes.json'; history = X.S.read_json(path, private=True)
+            engine = next(row for row in history['processes'] if row['kind'] == 'engine')
+            if mutation == 'duplicate': history['processes'].append(copy.deepcopy(engine))
+            elif mutation == 'owner': engine['pid'] += 100
+            elif mutation == 'argv': engine['argv'][-1] = '/public/wrong-home'
+            else: engine['executable'] = '/public/wrong-image'
+            self.put(path, history)
+            with self.subTest(mutation=mutation): self.expect(code, self.project, fixture)
+        fixture = self.fixture(); supervisor = copy.deepcopy(fixture[2])
+        supervisor['owned_network_children'][4]['pid'] += 100
+        self.expect('ACCOUNTING_PRIMARY_HANDLE_BINDING', self.project, fixture, fixture[6], supervisor)
+        resources, supervisor = copy.deepcopy(fixture[6]), copy.deepcopy(fixture[2])
+        for value in (resources, supervisor):
+            value['lifecycle_task_io']['direct_children'][4].update(terminal_observed_ns=40 * NS, wait_finished_ns=40 * NS + 1)
+        self.expect('NATIVE_STORAGE_REQUEST_ENGINE_LIFETIME', self.project, fixture, resources, supervisor)
+
+    def test_native_clock_origin_markers_observer_and_request_identity_are_bound(self):
+        fixture = self.fixture()
+        for mutation, code in [('origin', 'NATIVE_STORAGE_COMMON_CLOCK_OR_MARKERS'), ('marker', 'NATIVE_STORAGE_COMMON_CLOCK_OR_MARKERS'),
+                ('observer', 'NATIVE_STORAGE_REQUEST_OBSERVER_BINDING'), ('request', 'NATIVE_STORAGE_DUPLICATE_REQUEST_ID')]:
+            resources = copy.deepcopy(fixture[6]); value = resources['native_storage_observations']; endpoint = self.native_endpoint(resources)
+            if mutation == 'origin': value['clock']['origin_monotonic_ns'] = str(3 * NS)
+            elif mutation == 'marker': value['driver_started_ns'] = '1900000001'
+            elif mutation == 'observer': endpoint['observer_process']['pid'] = '1234'
+            else:
+                request_id = self.native_endpoint(resources, boundary=0)['request_id']
+                endpoint['request_id'] = endpoint['response']['request_id'] = request_id
+            with self.subTest(mutation=mutation): self.expect(code, self.project, fixture, resources)
+
+    def test_native_combined_deadline_and_periodic_cadence_are_not_separate_budgets(self):
+        fixture = self.fixture()
+        resources = copy.deepcopy(fixture[6])
+        resources['native_storage_observations']['samples'][-1]['finished_ns'] = str(79100000001)
+        self.expect('NATIVE_STORAGE_COMMON_SWEEP_BOUND', self.project, fixture, resources)
+        resources = copy.deepcopy(fixture[6]); self.shift_sweep(resources, 1, 6200000000)
+        self.expect('NATIVE_STORAGE_COMBINED_PERIODIC_CADENCE', self.project, fixture, resources)
+        resources = copy.deepcopy(fixture[6])
+        resources['native_storage_observations']['samples'][0]['started_ns'] = str(NS)
+        self.expect('NATIVE_STORAGE_COMMON_SWEEP_BOUND', self.project, fixture, resources)
+
+    def test_native_full_two_second_slot_and_request_order_are_required(self):
+        fixture = self.fixture(); resources, supervisor = copy.deepcopy(fixture[6]), copy.deepcopy(fixture[2])
+        self.late_replay(resources, supervisor)
+        sweep = resources['native_storage_observations']['samples'][-1]
+        sweep['finished_ns'] = '79100000000'
+        endpoint = self.native_endpoint(resources, member=3)
+        endpoint.update(request_started_ns='80100000000', request_finished_ns='80600000000', request_deadline_ns='82100000000')
+        self.expect('NATIVE_STORAGE_REQUEST_SWEEP_BOUND', self.project, fixture, resources, supervisor)
+        resources = copy.deepcopy(fixture[6]); endpoint = self.native_endpoint(resources, member=1)
+        first = self.native_endpoint(resources)
+        for key in ('request_started_ns', 'request_deadline_ns', 'request_finished_ns'): endpoint[key] = first[key]
+        self.expect('NATIVE_STORAGE_REQUEST_SWEEP_BOUND', self.project, fixture, resources)
+
+    def test_native_unattempted_budget_is_honest_null_and_cannot_precede_attempt(self):
+        fixture = self.fixture(); resources, supervisor = copy.deepcopy(fixture[6]), copy.deepcopy(fixture[2])
+        self.late_replay(resources, supervisor)
+        sweep = resources['native_storage_observations']['samples'][-1]
+        sweep['endpoints'] = [{'endpoint': None, 'unavailable_reason': 'COLLECTION_BUDGET_EXHAUSTED'} for _ in range(4)]
+        self.expect('NATIVE_STORAGE_FALSE_BUDGET_SKIP', self.project, fixture, resources, supervisor)
+        sweep['finished_ns'] = '78100000000'
+        count = self.native_activity(fixture, resources, supervisor)['database_role_totals'][0]['compaction_counts']['memory_compactions']
+        self.assertEqual(count['observed_subtotal'], X.N.missing('NO_OBSERVED_CONTRIBUTORS'))
+        sweep['endpoints'][3] = copy.deepcopy(fixture[6]['native_storage_observations']['samples'][-1]['endpoints'][3])
+        self.expect('NATIVE_STORAGE_ENDPOINT_AFTER_SKIP', self.project, fixture, resources, supervisor)
+
+    def test_native_image_reopen_and_level_changes_do_not_fabricate_global_bytes(self):
+        fixture = self.fixture()
+        for mutation, reason in [('image', 'PROCESS_IMAGE_CHANGED'), ('open', 'DATABASE_REOPENED'),
+                ('levels', 'LEVEL_CENSUS_CHANGED'), ('empty', 'NO_RETURNED_LEVEL_COVERAGE'),
+                ('decrease', 'COUNTER_DECREASE_OR_WRAP')]:
+            resources = copy.deepcopy(fixture[6]); snapshot = self.native_endpoint(resources)['response']['snapshot']
+            database = snapshot['databases'][0]
+            if mutation == 'image': snapshot['process']['image_epoch'] = 'f' * 64
+            elif mutation == 'open': database['open_epoch'] = 'f' * 64
+            elif mutation == 'levels': database['levels'].append({**database['levels'][0], 'level': '1'})
+            elif mutation == 'empty':
+                database['levels'] = []
+                self.native_endpoint(resources, boundary=0)['response']['snapshot']['databases'][0]['levels'] = []
+            else: database['compaction_counts']['memory_compactions'] = '2'
+            native = self.native_activity(fixture, resources); row = native['members'][0]['interval']['databases'][0]
+            with self.subTest(mutation=mutation):
+                if mutation in ('levels', 'empty'): self.assertEqual(row['levels_unavailable_reason'], reason)
+                else: self.assertEqual(row['compaction_counts']['memory_compactions']['unavailable_reason'], reason)
+                self.assertIsNone(native['unconditional_compaction_byte_total'])
+                if mutation in ('levels', 'empty'):
+                    self.assertEqual(row['compaction_counts']['memory_compactions']['value'], '4')
+
+    def test_native_disabled_indexer_is_manifest_bound_and_never_zero_filled(self):
+        fixture = self.fixture(); run = fixture[0]; resources = copy.deepcopy(fixture[6])
+        relative = 'validators/v000/comet-home/config/config.toml'
+        path = self.put(run.path / relative, b'db_backend = "goleveldb"\ndb_dir = "data"\n[tx_index]\nindexer = "null"\n')
+        digest = X.S.sha(path); run.manifest['immutable_files_sha256'][relative] = digest
+        resources['native_storage_observations']['members'][0].update(index_enabled=False, native_config_sha256=digest)
+        for boundary in (0, -1):
+            row = self.native_endpoint(resources, boundary=boundary)['response']['snapshot']['databases'][3]
+            row.update(enabled=False, status='UNAVAILABLE', unavailable_reason='INDEXER_DISABLED',
+                open_epoch=None, open_started_ns=None, open_finished_ns=None,
+                sample_started_ns=None, sample_finished_ns=None, compaction_counts=None, levels=None)
+        native = self.native_activity(fixture, resources)
+        count = native['database_role_totals'][3]['compaction_counts']['memory_compactions']
+        self.assertEqual(count['observed_member_count'], '3')
+        self.assertEqual(count['missing_members'], [{'validator_index': '0', 'unavailable_reason': 'INDEXER_DISABLED'}])
+        self.assertIsNone(count['whole_network_total']['value'])
+
+    def test_native_config_digests_are_exported_without_paths_and_final_readback_is_bounded(self):
+        fixture = self.fixture(); bundle = self.bundle(fixture)
+        identity = X.H.parse(bundle['identity.json'])
+        self.assertEqual(identity['helper_sha256']['native_storage'], X.PINS['native_storage'][1])
+        for index in range(4):
+            name = f'v{index:03}'
+            path = fixture[0].path / f'validators/{name}/comet-home/config/config.toml'
+            self.assertEqual(identity['input_sha256']['native_config/' + name], X.S.sha(path))
+        original, calls = X.C.native_config, []
+        def changed(manifest, run_path, name):
+            value = original(manifest, run_path, name)
+            if name == 'v000':
+                calls.append(name)
+                if len(calls) == 2: value['digest'] = 'f' * 64
+            return value
+        with patch.object(X.C, 'native_config', side_effect=changed):
+            self.expect('NATIVE_STORAGE_CONFIG_READBACK_CHANGED', self.bundle, fixture)
+        self.assertEqual(len(calls), 2)
+        path = fixture[0].path / 'validators/v000/comet-home/config/config.toml'
+        self.put(path, b'db_backend = "goleveldb"\ndb_dir = "data"\n[tx_index]\nindexer = "null"\n')
+        self.expect('NATIVE_STORAGE_CONFIG_HASH', self.bundle, fixture)
 
     def test_ram_only_property_and_each_kernel_snapshot_are_mandatory(self):
         fixture = self.fixture()

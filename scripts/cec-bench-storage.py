@@ -6,6 +6,7 @@ projection module validates the exact storage body before it is retained.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -15,11 +16,22 @@ import re
 import socket
 import stat
 import time
+import tomllib
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECTION_SHA = 'd80ddff732912fc07801b5c3f9d3f318c97c317d3dc8633b9537ffb84b9dc784'
+NATIVE_PROJECTION_SHA = '4f84e525ef0992e4b866371763699a4680cb19fe0ac0db84d7cfc74f5b959073'
 SCOPE = ('Authenticated CEC RocksDB samples before and after the whole driver, including setup, warmup and drain; '
     'excludes replay, teardown and physical-device attribution. Periodic sweeps and per-node request brackets are sequential, not simultaneous.')
+NATIVE_SCOPE = ('Authenticated native GoLevelDB endpoints before and after the whole driver, including setup, warmup and drain; '
+    'excludes replay, teardown and physical-device attribution. Four engine requests per boundary are sequential, not simultaneous; '
+    'no periodic native polling or unconditional native byte total.')
+NATIVE_FAILURE_CODES = ('NATIVE_STORAGE_COLLECTION_INVALID', 'NATIVE_STORAGE_FINAL_COLLECTION_INVALID')
+NATIVE_INVALID_REASONS = frozenset({'SOCKET_CHANGED', 'PEER_IDENTITY_MISMATCH', 'PROCESS_UNOBSERVED',
+    'PROCESS_CHANGED', 'INVALID_NATIVE_STORAGE_EVIDENCE'})
+NATIVE_UNATTEMPTED_REASONS = frozenset({'COLLECTION_BUDGET_EXHAUSTED',
+    'NOT_ATTEMPTED_AFTER_COLLECTION_FAILURE', 'ATTEMPTED_NATIVE_EVIDENCE_INVALID'})
 MAX_SAMPLES = 204
 PERIOD_NS = 5_000_000_000
 REQUEST_NS = 2_000_000_000
@@ -28,6 +40,8 @@ FINAL_GRACE_NS = 32_000_000_000
 MAX_BODY = 65536
 MAX_HEADERS = 4096
 MAX_GENERATED = 1024 * 1024
+MAX_NATIVE_CONFIG = 65536
+MAX_NATIVE_IMAGE = 128 * 1024 * 1024
 REASONS = frozenset({'REQUEST_TIMEOUT', 'API_BUSY', 'API_STORAGE_FAILURE', 'REQUEST_UNAVAILABLE',
     'REQUEST_NOT_ATTEMPTED', 'PROCESS_UNOBSERVED', 'PROCESS_CHANGED'})
 HEALTH_COUNTERS = ('height', 'reserve_count', 'reserve_budget', 'durable_sequence',
@@ -53,6 +67,78 @@ def load_projection():
     value = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(value)
     return value
+
+
+def load_native_projection():
+    path = ROOT / 'scripts/cec-native-storage-metrics.py'
+    require(not path.is_symlink() and hashlib.sha256(path.read_bytes()).hexdigest() == NATIVE_PROJECTION_SHA,
+            'NATIVE_STORAGE_PROJECTION_CHANGED')
+    spec = importlib.util.spec_from_file_location('cec_bench_native_storage_projection', path)
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    require(value.DEADLINE_NS == REQUEST_NS, 'NATIVE_STORAGE_REQUEST_BOUND')
+    return value
+
+
+def file_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+        info.st_mode, info.st_uid, info.st_nlink)
+
+
+def owned_file(path, maximum):
+    """Hash/parse callers receive the same bounded bytes from one held file."""
+    path = Path(path)
+    require(path.is_absolute() and '..' not in path.parts and len(path.parts) <= 32,
+            'NATIVE_STORAGE_FILE_PATH')
+    with contextlib.ExitStack() as stack:
+        directory = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, directory)
+        held = []
+        for name in path.parts[1:-1]:
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            stack.callback(os.close, child)
+            held.append((directory, name, child))
+            directory = child
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        stream = stack.enter_context(os.fdopen(fd, 'rb'))
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+            and 0 < info.st_size <= maximum, 'NATIVE_STORAGE_FILE_BOUND')
+        original = file_identity(info)
+        raw = stream.read(maximum + 1)
+        require(len(raw) == info.st_size and file_identity(os.fstat(fd)) == original
+            and file_identity(os.stat(path.name, dir_fd=directory, follow_symlinks=False)) == original,
+            'NATIVE_STORAGE_FILE_CHANGED')
+        for parent, name, child in held:
+            observed, opened = os.stat(name, dir_fd=parent, follow_symlinks=False), os.fstat(child)
+            require(stat.S_ISDIR(observed.st_mode) and (observed.st_dev, observed.st_ino)
+                == (opened.st_dev, opened.st_ino), 'NATIVE_STORAGE_FILE_CHANGED')
+        return raw, original
+
+
+def native_config(manifest, run_path, validator_id):
+    require(type(validator_id) is str and re.fullmatch(r'v[0-9]{3}', validator_id), 'NATIVE_STORAGE_VALIDATOR')
+    relative = f'validators/{validator_id}/comet-home/config/config.toml'
+    expected = manifest['immutable_files_sha256'][relative]
+    require(type(expected) is str and re.fullmatch('[0-9a-f]{64}', expected), 'NATIVE_STORAGE_CONFIG_HASH')
+    raw, _ = owned_file(Path(run_path) / relative, MAX_NATIVE_CONFIG)
+    digest = hashlib.sha256(raw).hexdigest()
+    require(digest == expected, 'NATIVE_STORAGE_CONFIG_HASH')
+    try:
+        value = tomllib.loads(raw.decode('utf-8'))
+    except (UnicodeError, tomllib.TOMLDecodeError):
+        raise Invalid('NATIVE_STORAGE_CONFIG_ENCODING') from None
+    require(value.get('db_backend') == 'goleveldb' and value.get('db_dir') == 'data'
+        and type(value.get('tx_index')) is dict and value['tx_index'].get('indexer') in ('kv', 'null'),
+        'NATIVE_STORAGE_CONFIG_UNSUPPORTED')
+    return {'digest': digest, 'db_backend': value['db_backend'], 'db_dir': value['db_dir'],
+        'indexer': value['tx_index']['indexer']}
+
+
+def process_image(pid, path):
+    executable = Path('/proc') / str(pid) / 'exe'
+    require(executable.resolve(strict=True) == path, 'NATIVE_STORAGE_PROCESS_IMAGE')
+    return file_identity(executable.stat())
 
 
 def pairs(items):
@@ -320,3 +406,117 @@ class Sampler:
         if failed:
             self.value['failure_codes'] = ['STORAGE_COLLECTION_INVALID']
         return {'elapsed_ns': int(begin), 'nodes': rows, 'sample_finished_elapsed_ns': int(end)}, failed
+
+
+class NativeSampler:
+    """Eight maximum observations of the four already-owned native engines."""
+
+    def __init__(self, lab, run, origin, *, operational_errors=()):
+        self.errors = (ValueError, KeyError, TypeError, OSError, IndexError) + operational_errors
+        self.N, self.run, self.origin = load_native_projection(), run, origin
+        run.assert_owned_records()
+        require(run.manifest['engine_genesis_sha256'] == run.manifest['immutable_files_sha256']['engine-genesis.json'],
+            'NATIVE_STORAGE_GENESIS_BINDING')
+        self.clock = load_projection().clock({'process': process_identity(os.getpid()),
+            'origin_monotonic_ns': str(origin)})
+        binary = run.manifest['binaries']['engine_guard']
+        require(binary['file'] == 'bin/cec-engine-guard', 'NATIVE_STORAGE_ENGINE_IMAGE')
+        self.image_path = run.path / binary['file']
+        require(Path(run.binary('engine_guard')) == self.image_path, 'NATIVE_STORAGE_ENGINE_IMAGE')
+        raw, self.image = owned_file(self.image_path, MAX_NATIVE_IMAGE)
+        require(hashlib.sha256(raw).hexdigest() == binary['sha256']
+            and stat.S_IMODE(self.image[5]) == 0o500, 'NATIVE_STORAGE_ENGINE_HASH')
+        roster = run.manifest['validators']
+        require(type(roster) is list and len(roster) == 4, 'NATIVE_STORAGE_ROSTER')
+        self.handles, members = [], []
+        for index, row in enumerate(roster):
+            operator = row['operator_id']
+            require(operator == f'v{index:03}', 'NATIVE_STORAGE_ROSTER')
+            owned = [(handle, record) for handle, record in run.owned.children
+                if record['operator'] == operator and record['kind'] == 'engine']
+            require(len(owned) == 1, 'NATIVE_STORAGE_ENGINE_HANDLE_REQUIRED')
+            handle, record = owned[0]
+            owner = self.N.process({'pid': str(record['pid']), 'start_ticks': str(record['start_ticks']),
+                'boot_id': record['boot_id']})
+            require(handle.pid == record['pid'] and record['executable'] == str(self.image_path)
+                and record['argv'][0] == str(self.image_path), 'NATIVE_STORAGE_ENGINE_NOT_OWNED')
+            config = native_config(run.manifest, run.path, operator)
+            ctx = self.N.context({'run_id': run.manifest['run_id'],
+                'cec_config_hash': run.manifest['config_hash_hex'],
+                'genesis_sha256': run.manifest['engine_genesis_sha256'], 'node_id': row['engine_node_id']})
+            self.handles.append((handle, record))
+            members.append({'validator_index': str(index), 'validator_id': operator,
+                'expected_context': ctx, 'expected_process': owner, 'index_enabled': config['indexer'] == 'kv',
+                'native_config_sha256': config['digest']})
+        require(len({row['expected_context']['node_id'] for row in members}) == 4
+            and len({row['expected_process']['pid'] for row in members}) == 4, 'NATIVE_STORAGE_DUPLICATE_MEMBER')
+        self.value = {'schema': 'cec-benchmark-native-storage-observations-v1', 'clock': self.clock,
+            'scope': NATIVE_SCOPE, 'members': members, 'samples': [], 'driver_started_ns': None,
+            'driver_finished_ns': None, 'failure_codes': []}
+        for index in range(4):
+            self.observe(index)
+
+    def offset(self):
+        value = time.monotonic_ns() - self.origin
+        self.N.number(str(value))
+        return str(value)
+
+    def observe(self, index):
+        handle, record = self.handles[index]
+        expected = self.value['members'][index]['expected_process']
+        require(any(handle is h and record is r for h, r in self.run.owned.children)
+            and handle.pid == int(expected['pid']) and handle.poll() is None
+            and self.run.check_process(record), 'NATIVE_STORAGE_ENGINE_NOT_OWNED')
+        self.run.require_service_child(handle)
+        require(process_identity(handle.pid) == expected, 'NATIVE_STORAGE_ENGINE_NOT_OWNED')
+        require(process_image(handle.pid, self.image_path) == self.image
+            and file_identity(self.image_path.lstat()) == self.image, 'NATIVE_STORAGE_PROCESS_IMAGE')
+
+    def sample(self, phase, *, deadline_ns, prior_failed=False):
+        require(phase in ('before_driver', 'after_driver') and len(self.value['samples']) < 2
+            and phase == ('before_driver' if not self.value['samples'] else 'after_driver'),
+            'NATIVE_STORAGE_SAMPLE_BOUND')
+        require(type(deadline_ns) is int and deadline_ns >= 0 and type(prior_failed) is bool,
+            'NATIVE_STORAGE_DEADLINE_ENCODING')
+        begin = self.offset()
+        endpoints, failed = [], prior_failed
+        for index, member in enumerate(self.value['members']):
+            endpoint, attempted = None, False
+            reason = 'NOT_ATTEMPTED_AFTER_COLLECTION_FAILURE' if failed else None
+            try:
+                if not failed:
+                    self.observe(index)
+                    if deadline_ns - time.monotonic_ns() < REQUEST_NS:
+                        reason = 'COLLECTION_BUDGET_EXHAUSTED'
+                    else:
+                        attempted = True
+                        value = self.N.read_endpoint(str(self.run.path), member['validator_id'],
+                            member['expected_context'], member['expected_process'], uuid.uuid4().hex,
+                            member['index_enabled'])
+                        endpoint = self.N.project_endpoint(value, member['expected_context'],
+                            member['expected_process'], member['index_enabled'])
+                        # Preserve an attempted typed endpoint even when an independent
+                        # caller observation or common deadline fails immediately after it.
+                        self.observe(index)
+                        require(endpoint['observer_process'] == self.clock['process']
+                            and self.origin + int(begin) <= self.N.number(endpoint['request_started_ns'])
+                            <= self.N.number(endpoint['request_finished_ns']) <= time.monotonic_ns()
+                            and self.N.number(endpoint['request_deadline_ns']) <= deadline_ns,
+                            'NATIVE_STORAGE_OBSERVATION_CLOCK')
+                        require(endpoint['unavailable_reason'] not in NATIVE_INVALID_REASONS
+                            and (endpoint['response'] is None or endpoint['response']['outcome'] != 'REFUSED'),
+                            'NATIVE_STORAGE_INVALID_EVIDENCE')
+            except self.errors:
+                failed = True
+                if endpoint is None:
+                    reason = 'ATTEMPTED_NATIVE_EVIDENCE_INVALID' if attempted else 'NOT_ATTEMPTED_AFTER_COLLECTION_FAILURE'
+            endpoints.append({'endpoint': endpoint, 'unavailable_reason': None if endpoint is not None else reason})
+            if time.monotonic_ns() > deadline_ns:
+                failed = True
+        end = self.offset()
+        if self.origin + int(end) > deadline_ns:
+            failed = True
+        self.value['samples'].append({'phase': phase, 'started_ns': begin, 'finished_ns': end, 'endpoints': endpoints})
+        if failed and NATIVE_FAILURE_CODES[0] not in self.value['failure_codes']:
+            self.value['failure_codes'].append(NATIVE_FAILURE_CODES[0])
+        return failed

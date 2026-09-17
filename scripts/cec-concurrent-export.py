@@ -24,12 +24,13 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT.parent / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', '9f798ef4336d197f5c4acc2f411a6e3324a3856991b4795238b2995030b86558'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', 'd4bfde2a6a3db25eb3b489602803cfe3ed6f2921663096bd543504a6f88c663a'),
     'summary': ('scripts/cec-benchmark-summary.py', '25b4881d39f14103999d31c638b686c659a634e5772a0b157c7955d2c719b721'),
     'load_summary': ('scripts/cec-load-summary.py', 'd7c01d802162b91bd981f0c9cfefe46346c5a5a06dd07efb0a7b512784269f4c'),
     'load_export': ('scripts/cec-load-export.py', 'cfb7cf9b66ff0b223fb31dad055954f9af6a839eb067d6ea7fccc89933542c36'),
     'storage': ('scripts/cec-storage-metrics.py', 'd80ddff732912fc07801b5c3f9d3f318c97c317d3dc8633b9537ffb84b9dc784'),
-    'sampler': ('scripts/cec-bench-storage.py', 'ac76f718e4579f6b2ab59ab72cbe71e8078a2eb228391404ad3d728dface2077'),
+    'sampler': ('scripts/cec-bench-storage.py', 'fa39304d510e1ba0de55cf4e706c482a8d8bd3b10a7c8423029217c86ee1f77d'),
+    'native_storage': ('scripts/cec-native-storage-metrics.py', '4f84e525ef0992e4b866371763699a4680cb19fe0ac0db84d7cfc74f5b959073'),
 }
 TEMPLATE_SHA = '21ebcb29004d5ab4b5c88fe2718849888d64e7cbe420191df41087d1f19049f6'
 
@@ -45,7 +46,7 @@ def module(name):
     return value
 
 
-S, H, L, E, M, C = [module(name) for name in PINS]
+S, H, L, E, M, C, N = [module(name) for name in PINS]
 require, Failure = H.require, H.Invalid
 keys, integer, boolean, digest_value, sequence = H.keys, H.integer, H.boolean, H.digest_value, H.sequence
 encode, sha = H.encode, H.sha
@@ -65,10 +66,21 @@ ARTIFACTS = {'reserve_certificate', 'receipt_reserve_certificate', 'receipt_publ
 STORAGE_SCOPE = ('Authenticated CEC RocksDB samples before and after the whole driver, including setup, warmup and drain; '
     'excludes replay, teardown and physical-device attribution. Periodic sweeps and per-node request brackets are sequential, not simultaneous.')
 METRIC_REASONS = M.REQUEST_REASONS | {'PROCESS_UNOBSERVED', 'PROCESS_CHANGED'}
+NATIVE_STORAGE_SCOPE = ('Authenticated native GoLevelDB endpoints before and after the whole driver, including setup, warmup and drain; '
+    'excludes replay, teardown and physical-device attribution. Four engine requests per boundary are sequential, not simultaneous; '
+    'no periodic native polling or unconditional native byte total.')
+NATIVE_FAILURE_CODES = ('NATIVE_STORAGE_COLLECTION_INVALID', 'NATIVE_STORAGE_FINAL_COLLECTION_INVALID')
+NATIVE_SKIP_REASONS = {'COLLECTION_BUDGET_EXHAUSTED', 'NOT_ATTEMPTED_AFTER_COLLECTION_FAILURE', 'ATTEMPTED_NATIVE_EVIDENCE_INVALID'}
+NATIVE_INVALID_REASONS = {'SOCKET_CHANGED', 'PEER_IDENTITY_MISMATCH', 'PROCESS_UNOBSERVED',
+    'PROCESS_CHANGED', 'INVALID_NATIVE_STORAGE_EVIDENCE'}
 require(C.SCOPE == STORAGE_SCOPE and C.PROJECTION_SHA == PINS['storage'][1]
     and S.STORAGE_SAMPLER_SHA == PINS['sampler'][1] and C.REASONS == METRIC_REASONS
     and (C.MAX_SAMPLES, C.PERIOD_NS, C.SWEEP_NS, C.FINAL_GRACE_NS) == (204, 5000000000, 30000000000, 32000000000)
     and (S.DRIVER_SECONDS, S.CLEANUP_SECONDS) == (1000, 45), 'REVIEWED_STORAGE_BOUND_CONTRACT')
+require(C.NATIVE_SCOPE == NATIVE_STORAGE_SCOPE and C.NATIVE_PROJECTION_SHA == PINS['native_storage'][1]
+    and C.NATIVE_FAILURE_CODES == NATIVE_FAILURE_CODES and set(C.NATIVE_UNATTEMPTED_REASONS) == NATIVE_SKIP_REASONS
+    and N.DEADLINE_NS == 2000000000,
+    'REVIEWED_NATIVE_STORAGE_BOUND_CONTRACT')
 LIMITATIONS = [
     'Excluded finite calibration: one warmup, twelve scheduled arrivals at five-second spacing, individual120s cutoffs. Not steady-state, capacity, a mode comparison or A5.',
     'PASS means complete bounded evidence collection, not that all twelve actions succeeded. Late clocks are retained and censored; no timeout unlocks an input.',
@@ -80,7 +92,7 @@ LIMITATIONS = [
     'One Rust monotonic origin covers command, role and delivery clocks. Supervisor resource clocks have another origin and are never subtracted from Rust clocks.',
     'CPU is whole dedicated service before preparation through after replay/teardown, including setup/warmup. Sampled RSS is not an exact simultaneous peak.',
     'Lifecycle task I/O has its own wait census and interval. Per-node/network 512-byte rusage units, final parent task byte counters, device-layer cgroup IO and retained file sizes are distinct. Physical network bytes, SSD writes and per-note physical writes remain unmeasured.',
-    'Storage compaction telemetry is CEC RocksDB accounting only, over individually bracketed whole-driver endpoints including setup/warmup/drain and excluding later replay/shutdown. Missing/restarted/decreasing endpoints remain null; no common Rust-clock steady interval, successful-job count or physical write attribution is inferred.',
+    'CEC RocksDB and native GoLevelDB compaction accounting remain separate, over individually bracketed whole-driver endpoints including setup/warmup/drain and excluding replay/shutdown. Native counts and returned per-level file bytes/timers are distinct; missing/restarted/decreasing or changed-level coverage remains null. No common Rust-clock steady interval, unconditional native byte sum or physical-device attribution is inferred.',
     'The JSON tool binds existing native verification and full signed replay; it does not execute a verifier. Failed/incomplete collections unsupported by this first projector are refused and retained privately.',
     'Candidate preparation performs no secret scan. Combined export scans node/native/transport/metrics/wrapping patterns only; both disjoint13-wallet actual-derived scans remain mandatory and separate.',
 ]
@@ -580,7 +592,7 @@ def storage_contexts(manifest, generated):
         'native_engine_node_id': member['engine_node_id']}) for member, peer in zip(roster, public)]
 
 
-def storage_process_binding(supervisor, lifecycle, samples, manifest, inputs):
+def storage_process_binding(supervisor, lifecycle, samples, manifest, inputs, kind='node'):
     """Join telemetry to the retained service, process history and wait census."""
     process = inputs['driver_process']
     driver = next(row for row in lifecycle['direct_children'] if row['role'] == 'driver')
@@ -591,18 +603,25 @@ def storage_process_binding(supervisor, lifecycle, samples, manifest, inputs):
             'ACCOUNTING_DRIVER_PROCESS_BINDING')
     boot = M.identifier(process['boot_id'], r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
     history = sequence(inputs['process_history'], 10000)
-    nodes = [row for row in lifecycle['direct_children'] if row['role'] == 'node']
+    require(kind in ('node', 'engine'), 'STORAGE_PROCESS_ROLE')
+    nodes = [row for row in lifecycle['direct_children'] if row['role'] == kind]
     require(len(nodes) == 4 and sorted(row['validator_index'] for row in nodes) == list(range(4)),
-            'STORAGE_NODE_LIFECYCLE_CENSUS')
+            'STORAGE_' + kind.upper() + '_LIFECYCLE_CENSUS')
     owners = []
     for index, member in enumerate(manifest['validators']):
         node = next(row for row in nodes if row['validator_index'] == index)
-        matching = [row for row in history if row['kind'] == 'node' and row['operator'] == member['operator_id']]
-        require(len(matching) == 1, 'STORAGE_NODE_PROCESS_CENSUS')
+        matching = [row for row in history if row['kind'] == kind and row['operator'] == member['operator_id']]
+        require(len(matching) == 1, 'STORAGE_' + kind.upper() + '_PROCESS_CENSUS')
         held = matching[0]
         owner = M.process({'pid': str(integer(held['pid'])), 'start_ticks': held['start_ticks'], 'boot_id': held['boot_id']})
         require(owner == {'pid': str(node['pid']), 'start_ticks': str(node['start_ticks']), 'boot_id': boot},
-                'STORAGE_NODE_PROCESS_BINDING')
+                'STORAGE_' + kind.upper() + '_PROCESS_BINDING')
+        if kind == 'engine':
+            argv = inputs['engine_launch_arguments'][index]
+            require(type(argv) is list and 1 <= len(argv) <= 64
+                    and all(type(item) is str and 0 < len(item) <= 4096 for item in argv)
+                    and held.get('executable') == argv[0] and held.get('argv') == argv,
+                    'NATIVE_STORAGE_ENGINE_IMAGE_ARGUMENTS')
         owners.append(owner)
     require(samples, 'STORAGE_SUPERVISOR_OBSERVATIONS_REQUIRED')
     main = supervisor['resource_contract_before']['properties']['MainPID']
@@ -615,15 +634,15 @@ def storage_process_binding(supervisor, lifecycle, samples, manifest, inputs):
         'STORAGE_SUPERVISOR_PROCESS_BINDING')
     for sample in samples:
         for row in sample['nodes']:
-            if row['kind'] == 'node' and row['recorded_primary']:
+            if row['kind'] == kind and row['recorded_primary']:
                 owner = owners[row['validator_index']]
                 require(str(row['pid']) == owner['pid'] and str(row['start_ticks']) == owner['start_ticks'],
-                        'STORAGE_SAMPLED_NODE_BINDING')
+                        'STORAGE_SAMPLED_' + kind.upper() + '_BINDING')
     return owners, observer, driver
 
 
 def storage_dataset(value, metric_rounds, supervisor, lifecycle, process_samples, manifest, inputs):
-    keys(inputs, ('generated_public', 'process_history', 'driver_process'))
+    keys(inputs, ('generated_public', 'process_history', 'driver_process', 'native_configs', 'engine_launch_arguments'))
     keys(value, ('schema', 'clock', 'scope', 'members', 'samples', 'driver_started_ns',
                  'driver_finished_ns', 'failure_codes'))
     require(value['schema'] == 'cec-benchmark-storage-observations-v1' and value['scope'] == STORAGE_SCOPE,
@@ -756,10 +775,164 @@ def storage_dataset(value, metric_rounds, supervisor, lifecycle, process_samples
         'source': 'storage_observations', 'scope': M.NETWORK_SCOPE, 'aggregate': aggregate}
 
 
+def native_compaction(members, endpoints):
+    """Keep all16 DB-role intervals; sum only checked like-for-like counts."""
+    rows = [{'validator_index': member['validator_index'], 'validator_id': member['validator_id'],
+        'native_config_sha256': member['native_config_sha256'], 'interval': N.interval(
+            endpoints.get('before_driver', [None] * 4)[index], endpoints.get('after_driver', [None] * 4)[index],
+            member['expected_context'], member['expected_process'], member['index_enabled'])}
+        for index, member in enumerate(members)]
+    roles = []
+    for index, role in enumerate(N.ROLES):
+        counts = {}
+        for name in N.COUNTS:
+            observed, missing = [], []
+            for row in rows:
+                metric = row['interval']['databases'][index]['compaction_counts'][name]
+                if metric['value'] is None:
+                    missing.append({'validator_index': row['validator_index'], 'unavailable_reason': metric['unavailable_reason']})
+                else:
+                    observed.append((row['validator_index'], N.number(metric['value'], N.U32)))
+            subtotal = sum(value for _, value in observed)
+            require(subtotal <= N.U64, 'NATIVE_STORAGE_COUNT_SUM_OVERFLOW')
+            value = {'value': str(subtotal), 'unavailable_reason': None} if observed else N.missing('NO_OBSERVED_CONTRIBUTORS')
+            counts[name] = {'whole_network_total': dict(value) if len(observed) == 4 else N.missing('INCOMPLETE_MEMBER_COVERAGE'),
+                'observed_subtotal': value, 'observed_member_count': str(len(observed)),
+                'missing_members': missing, 'unit': 'compaction_count', 'source_counter_type': 'uint32',
+                'total_encoding': 'checked_u64_decimal'}
+        roles.append({'role': role, 'compaction_counts': counts})
+    return {'schema': 'cec-native-goleveldb-compaction-activity-v1', 'source': 'native_storage_observations',
+        'scope': N.INTERVAL_SCOPE, 'required_member_count': '4', 'members': rows, 'database_role_totals': roles,
+        'count_aggregation_scope': 'Sum of available named-count differences for the same DB role across individually bracketed engine intervals. Complete totals require all four members.',
+        'unconditional_compaction_byte_total': None,
+        'byte_total_unavailable_reason': 'NO_UNCONDITIONAL_NATIVE_BYTE_TOTAL'}
+
+
+def native_storage_dataset(value, cec, supervisor, lifecycle, process_samples, manifest, inputs):
+    keys(value, ('schema', 'clock', 'scope', 'members', 'samples', 'driver_started_ns', 'driver_finished_ns', 'failure_codes'))
+    require(value['schema'] == 'cec-benchmark-native-storage-observations-v1'
+            and value['scope'] == NATIVE_STORAGE_SCOPE, 'NATIVE_STORAGE_DATASET_SCHEMA')
+    observed_clock = M.clock(value['clock'])
+    require(observed_clock == cec['clock'] and all(value[name] == cec[name]
+            for name in ('driver_started_ns', 'driver_finished_ns')), 'NATIVE_STORAGE_COMMON_CLOCK_OR_MARKERS')
+    declared, configurations = sequence(value['members'], 4), sequence(inputs['native_configs'], 4)
+    require(len(declared) == len(configurations) == len(sequence(inputs['engine_launch_arguments'], 4)) == 4,
+            'NATIVE_STORAGE_MEMBER_CENSUS')
+    owners, observer, driver = storage_process_binding(supervisor, lifecycle, process_samples, manifest, inputs, 'engine')
+    require(observed_clock['process'] == observer, 'NATIVE_STORAGE_OBSERVER_BINDING')
+    origin = M.u64(observed_clock['origin_monotonic_ns'])
+    def absolute(offset):
+        total = origin + M.u64(offset)
+        require(total <= N.U64, 'NATIVE_STORAGE_ABSOLUTE_CLOCK_OVERFLOW')
+        return total
+    genesis = digest_value(manifest['engine_genesis_sha256'])
+    require(digest_value(manifest['immutable_files_sha256']['engine-genesis.json']) == genesis,
+            'NATIVE_STORAGE_GENESIS_BINDING')
+    safe_members, native_ids, identities = [], set(), set()
+    for index, (member, config, owner, roster) in enumerate(zip(declared, configurations, owners, manifest['validators'])):
+        keys(member, ('validator_index', 'validator_id', 'expected_context', 'expected_process', 'index_enabled', 'native_config_sha256'))
+        keys(config, ('digest', 'db_backend', 'db_dir', 'indexer'))
+        require(config['db_backend'] == 'goleveldb' and config['db_dir'] == 'data'
+                and config['indexer'] in ('kv', 'null'), 'NATIVE_STORAGE_REFERENCE_CONFIGURATION')
+        wanted_hash = digest_value(manifest['immutable_files_sha256'][f"validators/{roster['operator_id']}/comet-home/config/config.toml"])
+        require(digest_value(config['digest']) == digest_value(member['native_config_sha256']) == wanted_hash,
+                'NATIVE_STORAGE_CONFIG_HASH_BINDING')
+        ctx = N.context({'run_id': manifest['run_id'], 'cec_config_hash': manifest['config_hash_hex'],
+            'genesis_sha256': genesis, 'node_id': roster['engine_node_id']})
+        require(M.u64(member['validator_index']) == index and member['validator_id'] == roster['operator_id'] == f'v{index:03}',
+                'NATIVE_STORAGE_DECLARED_MEMBER_BINDING')
+        require(N.context(member['expected_context']) == ctx, 'NATIVE_STORAGE_DECLARED_CONTEXT_BINDING')
+        require(N.process(member['expected_process']) == owner, 'NATIVE_STORAGE_DECLARED_PROCESS_BINDING')
+        require(type(member['index_enabled']) is bool and member['index_enabled'] == (config['indexer'] == 'kv'),
+                'NATIVE_STORAGE_INDEXER_BINDING')
+        identity = tuple(owner[name] for name in ('pid', 'start_ticks', 'boot_id'))
+        require(ctx['node_id'] not in native_ids and identity not in identities, 'NATIVE_STORAGE_DUPLICATE_IDENTITY')
+        native_ids.add(ctx['node_id']); identities.add(identity)
+        safe_members.append({'validator_index': str(index), 'validator_id': member['validator_id'],
+            'expected_context': ctx, 'expected_process': owner, 'index_enabled': member['index_enabled'],
+            'native_config_sha256': wanted_hash})
+    failures = [label(item, set(NATIVE_FAILURE_CODES)) for item in sequence(value['failure_codes'], 2)]
+    require(len(failures) == len(set(failures)), 'NATIVE_STORAGE_DUPLICATE_FAILURE_CODE')
+    sweeps = sequence(value['samples'], 2)
+    phases = [sweep['phase'] for sweep in sweeps]
+    require(phases == ['before_driver', 'after_driver'][:len(sweeps)], 'NATIVE_STORAGE_PHASE_CENSUS')
+    if supervisor['status'] == 'PASS':
+        require(not failures and len(sweeps) == 2, 'NATIVE_STORAGE_COMPLETE_COLLECTION')
+    cec_by_phase = {row['phase']: row for row in cec['samples'] if row['phase'] != 'periodic'}
+    replay = [row['launch_started_ns'] for row in lifecycle['direct_children'] if row['phase'] == 'replay']
+    safe, endpoints, request_ids = [], {}, set()
+    for sweep in sweeps:
+        keys(sweep, ('phase', 'started_ns', 'finished_ns', 'endpoints'))
+        phase_name = sweep['phase']
+        require(phase_name in cec_by_phase, 'NATIVE_STORAGE_CEC_BOUNDARY_REQUIRED')
+        paired = cec_by_phase[phase_name]
+        begin, end = M.u64(sweep['started_ns']), M.u64(sweep['finished_ns'])
+        common_start = M.u64(paired['started_ns'])
+        common_deadline = common_start + C.SWEEP_NS
+        require(common_deadline <= N.U64 and M.u64(paired['finished_ns']) <= begin <= end <= common_deadline,
+                'NATIVE_STORAGE_COMMON_SWEEP_BOUND')
+        require(lifecycle['before']['finished_ns'] <= absolute(str(begin))
+                and lifecycle['after'] is not None and absolute(str(end)) <= lifecycle['after']['started_ns'],
+                'NATIVE_STORAGE_LIFECYCLE_BOUND')
+        if phase_name == 'before_driver':
+            require(value['driver_started_ns'] is not None and end <= M.u64(value['driver_started_ns'])
+                    and absolute(str(end)) <= driver['launch_started_ns'], 'NATIVE_STORAGE_BEFORE_DRIVER_BINDING')
+            periodic = [row for row in cec['samples'] if row['phase'] == 'periodic']
+            require(not periodic or M.u64(periodic[0]['started_ns']) >= end + C.PERIOD_NS,
+                    'NATIVE_STORAGE_COMBINED_PERIODIC_CADENCE')
+        else:
+            finished = value['driver_finished_ns']
+            require(finished is not None and begin >= M.u64(finished)
+                    and absolute(str(begin)) >= driver['wait_finished_ns']
+                    and end <= M.u64(finished) + C.FINAL_GRACE_NS
+                    and (not replay or absolute(str(end)) <= min(replay)), 'NATIVE_STORAGE_AFTER_DRIVER_BINDING')
+            common_deadline = min(common_deadline, M.u64(finished) + C.FINAL_GRACE_NS)
+        raw = sequence(sweep['endpoints'], 4)
+        require(len(raw) == 4, 'NATIVE_STORAGE_ENDPOINT_CENSUS')
+        wrappers, projected, previous, skipped = [], [], absolute(str(begin)), False
+        for index, (wrapper, member) in enumerate(zip(raw, safe_members)):
+            keys(wrapper, ('endpoint', 'unavailable_reason'))
+            endpoint, why = wrapper['endpoint'], wrapper['unavailable_reason']
+            if endpoint is None:
+                require(type(why) is str and why in NATIVE_SKIP_REASONS, 'NATIVE_STORAGE_SKIP_REASON')
+                if why != 'COLLECTION_BUDGET_EXHAUSTED':
+                    require(failures and supervisor['status'] != 'PASS', 'NATIVE_STORAGE_SKIPPED_FAILURE_WITHOUT_FAILURE')
+                else:
+                    require(end + N.DEADLINE_NS > common_deadline, 'NATIVE_STORAGE_FALSE_BUDGET_SKIP')
+                skipped = True
+                projected.append(None); wrappers.append({'endpoint': None, 'unavailable_reason': why})
+                continue
+            require(why is None and not skipped, 'NATIVE_STORAGE_ENDPOINT_AFTER_SKIP')
+            item = N.project_endpoint(endpoint, member['expected_context'], member['expected_process'], member['index_enabled'])
+            require(item['observer_process'] == observer, 'NATIVE_STORAGE_REQUEST_OBSERVER_BINDING')
+            require(item['request_id'] not in request_ids, 'NATIVE_STORAGE_DUPLICATE_REQUEST_ID')
+            request_ids.add(item['request_id'])
+            request_start, request_end = N.number(item['request_started_ns']), N.number(item['request_finished_ns'])
+            require(previous <= request_start <= request_end <= absolute(str(end))
+                    and N.number(item['request_deadline_ns']) <= absolute(str(common_deadline)),
+                    'NATIVE_STORAGE_REQUEST_SWEEP_BOUND')
+            previous = request_end
+            engine = next(row for row in lifecycle['direct_children'] if row['role'] == 'engine' and row['validator_index'] == index)
+            require(engine['launch_observed_ns'] <= request_start and request_end <= engine['terminal_observed_ns'],
+                    'NATIVE_STORAGE_REQUEST_ENGINE_LIFETIME')
+            invalid = item['unavailable_reason'] in NATIVE_INVALID_REASONS or (
+                item['response'] is not None and item['response']['outcome'] == 'REFUSED') or any(
+                    item[name] is not None and item[name] != member['expected_process']
+                    for name in ('process_before', 'process_after', 'peer_process'))
+            require(not invalid or failures and supervisor['status'] != 'PASS', 'NATIVE_STORAGE_INVALID_EVIDENCE')
+            projected.append(item); wrappers.append({'endpoint': item, 'unavailable_reason': None})
+        safe.append({'phase': phase_name, 'started_ns': str(begin), 'finished_ns': str(end), 'endpoints': wrappers})
+        endpoints[phase_name] = projected
+    return {'schema': 'cec-benchmark-native-storage-observations-v1', 'clock': observed_clock, 'scope': NATIVE_STORAGE_SCOPE,
+        'members': safe_members, 'samples': safe, 'driver_started_ns': value['driver_started_ns'],
+        'driver_finished_ns': value['driver_finished_ns'], 'failure_codes': failures}, native_compaction(safe_members, endpoints)
+
+
 def resource_projection(value, supervisor, manifest, *, storage_inputs):
     keys(value, ('schema', 'run_id', 'scope', 'cgroup_io_mode', 'process_observations', 'node_metric_observations',
-                 'clock_ticks_per_second', 'storage_before', 'limitations', 'lifecycle_task_io', 'storage_observations'))
-    require(value['schema'] == 'cec-concurrent-resource-observations-v4' and value['run_id'] == manifest['run_id']
+                 'clock_ticks_per_second', 'storage_before', 'limitations', 'lifecycle_task_io', 'storage_observations',
+                 'native_storage_observations'))
+    require(value['schema'] == 'cec-concurrent-resource-observations-v5' and value['run_id'] == manifest['run_id']
         and value['cgroup_io_mode'] == supervisor['cgroup_io_mode'], 'RESOURCE_CONTEXT')
     lifecycle = lifecycle_projection(value['lifecycle_task_io'])
     require(value['lifecycle_task_io'] == supervisor['lifecycle_task_io'], 'ACCOUNTING_RESULT_RESOURCE_MISMATCH')
@@ -809,6 +982,8 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
             row['affinity_observations'].append({'pid': integer(item['pid']), 'start_ticks': integer(item['start_ticks']), 'threads': threads})
         samples.append(row)
     storage_observations, compaction = storage_dataset(value['storage_observations'], value['node_metric_observations'],
+        supervisor, lifecycle, samples, manifest, storage_inputs)
+    native_observations, native_activity = native_storage_dataset(value['native_storage_observations'], storage_observations,
         supervisor, lifecycle, samples, manifest, storage_inputs)
     expected_contexts = storage_contexts(manifest, storage_inputs['generated_public'])
     metrics = []
@@ -867,7 +1042,7 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
                 require(all(row['io'][name] >= endpoint['last']['counters'][name] for name in H.IO_NAMES), 'PROCESS_IO_REGRESSION')
                 endpoint['last'] = observation; endpoint['sample_count'] += 1
                 endpoint['delta'] = {name: row['io'][name] - endpoint['first']['counters'][name] for name in H.IO_NAMES}
-    return {'schema': 'cec-concurrent-sanitized-resources-v4', 'clock_ticks_per_second': integer(value['clock_ticks_per_second'], 1000000),
+    return {'schema': 'cec-concurrent-sanitized-resources-v5', 'clock_ticks_per_second': integer(value['clock_ticks_per_second'], 1000000),
         'lifecycle_task_io': lifecycle,
         'task_io_scopes': scopes,
         'ram_only': {'property_memory_swap_max': '0', 'before': swap_before, 'after_stop': None,
@@ -877,10 +1052,12 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
         'process_io_scope': 'Per observed PID/start identity between actual sampled endpoint brackets only; one sample has null delta. Missing startup/exit intervals and unobserved short-lived children prevent complete device or whole-network write attribution. No sum is represented as total network writes.',
         'process_samples': samples, 'node_metric_samples': metrics, 'whole_service_before': before, 'whole_service_after': after,
         'storage_observations': storage_observations,
+        'native_storage_observations': native_observations,
         'whole_service_cpu_seconds_delta': cpu, 'storage_before': H.storage(value['storage_before'], members),
         'storage_after_stop': H.storage(supervisor.get('storage_after_stop'), members),
         'scope': 'Separate supervisor origin; complete driver including setup/warmup. Whole-service and lifecycle task counters also include startup/replay/teardown. Lifecycle excludes initialization and final telemetry/export writes. File blocks, kernel task writes and device IO are not per-note physical writes.',
-        'exact_simultaneous_peak_rss_bytes': None, 'physical_wire_bytes': None, 'compaction_activity': compaction}
+        'exact_simultaneous_peak_rss_bytes': None, 'physical_wire_bytes': None, 'compaction_activity': {
+            'schema': 'cec-concurrent-compaction-activity-v2', 'cec_rocksdb': compaction, 'native_goleveldb': native_activity}}
 
 
 def aggregate(trace, setup, resources, manifest):
@@ -1000,7 +1177,7 @@ def report(result, companion):
         '## Execution\n\n' + execution + ' Raw four-role events, command offsets, delivery waits, censoring and separate supervisor resource clocks are retained.\n\n'
         '## Outcomes\n\nOriginal-schema counters and quantiles are in benchmark-result.json; raw populations, denominator definitions, pending/drain counts and observer lag are in companion.json and trace.json. '
         'resources.json records the complete exact-PID wait census, whole-execution kernel task I/O and disjoint node/engine branch rusage units. Unavailable zombie proc details are null with a fixed reason; these are not physical device writes. '
-        'It also preserves authenticated CEC RocksDB sweep endpoints and recomputed compaction counter differences, with process/epoch coverage and separate interval brackets. These include whole-driver setup/warmup/drain and exclude replay/shutdown; unavailable counters are never zero-filled. '
+        'It also preserves authenticated CEC RocksDB sweeps and native GoLevelDB baseline/final endpoints, with separate recomputed compaction branches. Native engine/config/image/DB-open and returned-level coverage stay explicit; named counts are totaled only with all four members. These are individually bracketed whole-driver setup/warmup/drain observations excluding replay/shutdown; unavailable counters are never zero-filled and no unconditional native byte total is inferred. '
         'PASS does not imply every target completed. Small-sample p95/p99 are descriptive maxima.\n\n'
         '## Correctness and privacy checks\n\nThe frozen real driver performed monetary/certificate/target checks. Identity binds the exact successful four-node signed replay and stopped closeout. '
         'This projection performs no native verification. Private candidate: actual non-wallet and ' + privacy + ' remain separate requirements.\n\n'
@@ -1068,6 +1245,15 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     require(history['run_id'] == run.manifest['run_id'] and history['manifest_sha256'] == run.manifest_hash,
             'STORAGE_PROCESS_HISTORY_CONTEXT')
     inputs['process_history'] = history['processes']
+    inputs['native_configs'], inputs['engine_launch_arguments'] = [], []
+    for member in sequence(run.manifest['validators'], 4):
+        name = member['operator_id']
+        config = C.native_config(run.manifest, run.path, name)
+        inputs['native_configs'].append(config)
+        hashes['native_config/' + name] = digest_value(config['digest'])
+        argv = run.launch_arguments(member, 'engine')
+        require(argv[0] == run.binary('engine_guard'), 'NATIVE_STORAGE_FROZEN_ENGINE_IMAGE')
+        inputs['engine_launch_arguments'].append(argv)
     resources = resource_projection(S.read_json(resource_path, S.MAX_RESOURCE_JSON, True), supervisor, run.manifest,
         storage_inputs=inputs)
     result, companion = aggregate(safe_trace, setup, resources, run.manifest)
@@ -1078,6 +1264,8 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
                   setup_trace=S.sha(setup_path), resources=S.sha(resource_path))
     require(all(storage_input(path, maximum)[1] == hashes[name] for name, (path, maximum) in input_paths.items()),
             'STORAGE_INPUT_READBACK_CHANGED')
+    require(all(C.native_config(run.manifest, run.path, member['operator_id']) == inputs['native_configs'][index]
+                for index, member in enumerate(run.manifest['validators'])), 'NATIVE_STORAGE_CONFIG_READBACK_CHANGED')
     bundle = {'benchmark-result.json': encode(result), 'companion.json': encode(companion), 'trace.json': encode(safe_trace),
         'setup.json': encode(setup), 'resources.json': encode(resources), 'experiment-report.md': report(result, companion)}
     for role in ROLES:

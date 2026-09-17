@@ -326,5 +326,250 @@ class SamplerTests(unittest.TestCase):
             S.Sampler(SimpleNamespace(), self.run, 0)
 
 
+class NativeSamplerTests(unittest.TestCase):
+    """Caller joins only; peers/handles and storage counters are public fixtures."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='cec-native-caller-public-', dir=ROOT / '.local')
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name)
+        (self.path / 'PUBLIC-SYNTHETIC-ONLY.json').write_text('{"secrets":false,"native_processes":false}')
+        self.fixture = module('cec_native_caller_public_fixture', ROOT / 'crates/cec-lab/tests/native_storage_metrics.py')
+        self.image = self.path / 'bin/cec-engine-guard'
+        self.image.parent.mkdir()
+        self.image.write_bytes(b'PUBLIC_NONEXECUTED_IMAGE')
+        self.image.chmod(0o500)
+        self.now = 1_000_000_000_000
+        self.origin = self.now - 1000
+        self.observer = {**self.fixture.OBSERVER, 'pid': str(os.getpid())}
+        self.owners = [{**self.fixture.OWNER, 'pid': str(1000 + i)} for i in range(4)]
+        self.records = [{'operator': f'v{i:03}', 'kind': 'engine', 'pid': 1000 + i,
+            'start_ticks': row['start_ticks'], 'boot_id': row['boot_id'],
+            'executable': str(self.image), 'argv': [str(self.image), 'PUBLIC_ARGUMENT']}
+            for i, row in enumerate(self.owners)]
+        self.handles = [SimpleNamespace(pid=row['pid'], poll=lambda: None) for row in self.records]
+        self.manifest = {'run_id': self.fixture.CTX['run_id'], 'config_hash_hex': self.fixture.CTX['cec_config_hash'],
+            'engine_genesis_sha256': self.fixture.CTX['genesis_sha256'],
+            'immutable_files_sha256': {'engine-genesis.json': self.fixture.CTX['genesis_sha256']},
+            'binaries': {'engine_guard': {'file': 'bin/cec-engine-guard',
+                'sha256': hashlib.sha256(self.image.read_bytes()).hexdigest()}},
+            'validators': [{'operator_id': f'v{i:03}', 'engine_node_id': f'{i+1:040x}'} for i in range(4)]}
+        for index in range(4):
+            self.configuration(index, indexer='null' if index == 3 else 'kv')
+        self.run = SimpleNamespace(path=self.path, manifest=self.manifest,
+            binary=lambda _: str(self.image), owned=SimpleNamespace(children=list(zip(self.handles, self.records))),
+            assert_owned_records=Mock(), check_process=Mock(return_value=True), require_service_child=Mock())
+        identities = {int(row['pid']): row for row in self.owners}
+        identities[os.getpid()] = self.observer
+        for target, name, kwargs in [(S, 'process_identity', {'side_effect': identities.get}),
+                (S, 'process_image', {'side_effect': lambda *_: S.file_identity(self.image.stat())}),
+                (S.time, 'monotonic_ns', {'side_effect': lambda: self.now})]:
+            item = patch.object(target, name, **kwargs)
+            item.start(); self.addCleanup(item.stop)
+        self.sampler = S.NativeSampler(SimpleNamespace(), self.run, self.origin)
+        self.calls, self.duration = [], 100
+        item = patch.object(self.sampler.N, 'read_endpoint', side_effect=self.response)
+        self.query = item.start(); self.addCleanup(item.stop)
+
+    def configuration(self, index, *, backend='goleveldb', directory='data', indexer='kv', extra=''):
+        relative = f'validators/v{index:03}/comet-home/config/config.toml'
+        path = self.path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = (f'db_backend = "{backend}"\ndb_dir = "{directory}"\n{extra}\n[tx_index]\nindexer = "{indexer}"\n').encode()
+        path.write_bytes(raw)
+        self.manifest['immutable_files_sha256'][relative] = hashlib.sha256(raw).hexdigest()
+        return path
+
+    def response(self, path, validator, context, owner, request_id, index_enabled):
+        self.calls.append((path, validator, context, owner, request_id, index_enabled))
+        value = self.fixture.endpoint(len(self.calls) > 4, index_enabled)
+        start = self.now
+        self.now += self.duration
+        value.update(context=copy.deepcopy(context), expected_process=copy.deepcopy(owner), request_id=request_id,
+            observer_process=self.observer, request_started_ns=str(start), request_finished_ns=str(self.now),
+            request_deadline_ns=str(start + S.REQUEST_NS), process_before=owner, process_after=owner, peer_process=owner)
+        value['response'].update(**context, request_id=request_id)
+        value['response']['snapshot']['process'].update(**owner)
+        return value
+
+    def sample(self, phase='before_driver', *, deadline=None, **kwargs):
+        return self.sampler.sample(phase, deadline_ns=self.now + S.SWEEP_NS if deadline is None else deadline, **kwargs)
+
+    def test_eight_engine_requests_with_configured_indexer_and_absolute_clock(self):
+        self.assertFalse(self.sample())
+        self.assertFalse(self.sample('after_driver'))
+        self.assertEqual(len(self.calls), 8)
+        self.assertEqual(len({row[4] for row in self.calls}), 8)
+        for i, row in enumerate(self.calls):
+            self.assertEqual(row[0], str(self.path))
+            self.assertEqual(row[1], f'v{i % 4:03}')
+            self.assertEqual(row[3], self.owners[i % 4])
+            self.assertIs(row[5], i % 4 != 3)
+        sample = self.sampler.value['samples'][0]
+        for entry in sample['endpoints']:
+            endpoint = entry['endpoint']
+            self.assertGreaterEqual(int(endpoint['request_started_ns']), self.origin + int(sample['started_ns']))
+            self.assertLessEqual(int(endpoint['request_finished_ns']), self.origin + int(sample['finished_ns']))
+        self.assertEqual(self.sampler.clock['process'], self.observer)
+        with self.assertRaisesRegex(S.Invalid, '^NATIVE_STORAGE_SAMPLE_BOUND$'):
+            self.sample('periodic')
+
+    def test_missing_or_substituted_engine_handle_never_becomes_node_telemetry(self):
+        self.records[0]['kind'] = 'node'
+        with self.assertRaisesRegex(S.Invalid, '^NATIVE_STORAGE_ENGINE_HANDLE_REQUIRED$'):
+            S.NativeSampler(SimpleNamespace(), self.run, self.origin)
+        self.records[0]['kind'] = 'engine'
+        self.run.owned.children[0] = (SimpleNamespace(pid=1000, poll=lambda: None), self.records[0])
+        self.assertTrue(self.sample())
+        self.query.assert_not_called()
+
+    def test_wrong_launch_image_refused_before_observing(self):
+        self.records[0]['executable'] = '/PUBLIC_WRONG_IMAGE'
+        with self.assertRaisesRegex(S.Invalid, '^NATIVE_STORAGE_ENGINE_NOT_OWNED$'):
+            S.NativeSampler(SimpleNamespace(), self.run, self.origin)
+        self.query.assert_not_called()
+
+    def test_hash_backend_directory_and_indexer_are_bound_to_same_config_bytes(self):
+        path = self.configuration(0, extra='public_canary = "UNEXPORTED_PUBLIC_VALUE"')
+        value = S.native_config(self.manifest, self.path, 'v000')
+        self.assertEqual(set(value), {'digest', 'db_backend', 'db_dir', 'indexer'})
+        self.assertNotIn('UNEXPORTED_PUBLIC_VALUE', json.dumps(value))
+        path.write_bytes(path.read_bytes() + b'\n# changed\n')
+        with self.assertRaisesRegex(S.Invalid, '^NATIVE_STORAGE_CONFIG_HASH$'):
+            S.native_config(self.manifest, self.path, 'v000')
+        for kwargs in [{'backend': 'rocksdb'}, {'directory': '/tmp'}, {'indexer': 'other'}]:
+            self.configuration(0, **kwargs)
+            with self.assertRaisesRegex(S.Invalid, '^NATIVE_STORAGE_CONFIG_UNSUPPORTED$'):
+                S.NativeSampler(SimpleNamespace(), self.run, self.origin)
+
+    def test_config_fifo_symlink_and_size_refused_without_reading(self):
+        path = self.configuration(0)
+        path.unlink(); os.mkfifo(path, 0o600)
+        with self.assertRaisesRegex(S.Invalid, '^NATIVE_STORAGE_FILE_BOUND$'):
+            S.native_config(self.manifest, self.path, 'v000')
+        path.unlink(); path.symlink_to(self.path / 'validators/v001/comet-home/config/config.toml')
+        with self.assertRaises(OSError):
+            S.native_config(self.manifest, self.path, 'v000')
+        path.unlink()
+        path.write_bytes(b' ' * (S.MAX_NATIVE_CONFIG + 1))
+        with self.assertRaisesRegex(S.Invalid, '^NATIVE_STORAGE_FILE_BOUND$'):
+            S.native_config(self.manifest, self.path, 'v000')
+
+    def test_binary_hash_permissions_and_post_read_identity_cannot_be_forged(self):
+        self.manifest['binaries']['engine_guard']['sha256'] = '0' * 64
+        with self.assertRaisesRegex(S.Invalid, '^NATIVE_STORAGE_ENGINE_HASH$'):
+            S.NativeSampler(SimpleNamespace(), self.run, self.origin)
+        self.image.chmod(0o700)
+        self.assertTrue(self.sample())
+        self.query.assert_not_called()
+
+    def test_endpoint_retained_if_pinned_image_changes_after_request(self):
+        def response(*args):
+            value = self.response(*args)
+            self.image.chmod(0o700)
+            return value
+        self.query.side_effect = response
+        self.assertTrue(self.sample())
+        entries = self.sampler.value['samples'][0]['endpoints']
+        self.assertIsNotNone(entries[0]['endpoint'])
+        self.assertTrue(all(row['unavailable_reason'] == 'NOT_ATTEMPTED_AFTER_COLLECTION_FAILURE' for row in entries[1:]))
+        self.assertEqual(self.query.call_count, 1)
+
+    def test_budget_skips_are_null_and_fixed_two_second_slots_are_reserved(self):
+        self.duration = S.REQUEST_NS
+        self.assertFalse(self.sample(deadline=self.now + 3 * S.REQUEST_NS))
+        self.assertEqual(self.query.call_count, 3)
+        self.assertEqual(self.sampler.value['samples'][0]['endpoints'][3],
+            {'endpoint': None, 'unavailable_reason': 'COLLECTION_BUDGET_EXHAUSTED'})
+
+    def test_common_deadline_overrun_is_retained_as_failure(self):
+        def response(*args):
+            value = self.response(*args)
+            value.update(response=None, unavailable_reason='REQUEST_TIMEOUT')
+            return value
+        self.duration = S.REQUEST_NS + 1
+        self.query.side_effect = response
+        deadline = self.now + S.REQUEST_NS
+        self.assertTrue(self.sample(deadline=deadline))
+        self.assertEqual(self.query.call_count, 1)
+        sample = self.sampler.value['samples'][0]
+        self.assertGreater(self.origin + int(sample['finished_ns']), deadline)
+        self.assertEqual(sample['endpoints'][0]['endpoint']['unavailable_reason'], 'REQUEST_TIMEOUT')
+
+    def test_request_preflight_cannot_extend_reserved_slot_despite_timely_finish(self):
+        def response(*args):
+            self.now += 1
+            return self.response(*args)
+        self.query.side_effect = response
+        deadline = self.now + S.REQUEST_NS
+        self.assertTrue(self.sample(deadline=deadline))
+        self.assertEqual(self.query.call_count, 1)
+        endpoint = self.sampler.value['samples'][0]['endpoints'][0]['endpoint']
+        self.assertLess(int(endpoint['request_finished_ns']), deadline)
+        self.assertGreater(int(endpoint['request_deadline_ns']), deadline)
+
+    def test_manifest_genesis_is_joined_to_immutable_hash(self):
+        self.manifest['engine_genesis_sha256'] = 'f' * 64
+        with self.assertRaisesRegex(S.Invalid, '^NATIVE_STORAGE_GENESIS_BINDING$'):
+            S.NativeSampler(SimpleNamespace(), self.run, self.origin)
+
+    def test_busy_unavailable_timeout_remain_distinct_partial_observations(self):
+        def response(*args):
+            value = self.response(*args)
+            index = len(self.calls) - 1
+            if index == 0:
+                value['response'].update(outcome='BUSY', code='STORAGE_OBSERVER_OCCUPIED', snapshot=None)
+            elif index == 1:
+                value['response'].update(outcome='UNAVAILABLE', code='OBSERVER_UNAVAILABLE', snapshot=None)
+            elif index == 2:
+                value.update(response=None, unavailable_reason='REQUEST_TIMEOUT')
+            return value
+        self.query.side_effect = response
+        self.assertFalse(self.sample())
+        self.assertEqual(self.query.call_count, 4)
+        entries = self.sampler.value['samples'][0]['endpoints']
+        self.assertEqual(entries[0]['endpoint']['response']['outcome'], 'BUSY')
+        self.assertEqual(entries[1]['endpoint']['response']['outcome'], 'UNAVAILABLE')
+        self.assertEqual(entries[2]['endpoint']['unavailable_reason'], 'REQUEST_TIMEOUT')
+
+    def test_peer_or_response_identity_failure_is_not_healthy_unavailability(self):
+        for reason in sorted(S.NATIVE_INVALID_REASONS) + ['REFUSED']:
+            self.sampler.value['samples'] = []
+            def response(*args):
+                value = self.response(*args)
+                if reason == 'REFUSED':
+                    value['response'].update(outcome='REFUSED', code='IDENTITY_MISMATCH', snapshot=None)
+                else:
+                    value.update(response=None, unavailable_reason=reason)
+                return value
+            self.query.side_effect = response
+            with self.subTest(reason=reason):
+                self.assertTrue(self.sample())
+                self.assertIsNotNone(self.sampler.value['samples'][0]['endpoints'][0]['endpoint'])
+
+    def test_wrong_observer_and_malformed_body_fail_without_leaking_raw_text(self):
+        def response(*args):
+            value = self.response(*args)
+            value['observer_process'] = {**self.observer, 'pid': '999'}
+            return value
+        self.query.side_effect = response
+        self.assertTrue(self.sample())
+        self.sampler.value['samples'] = []
+        self.query.side_effect = lambda *_: {'unexpected': self.fixture.PUBLIC_CANARY}
+        self.assertTrue(self.sample())
+        self.assertEqual(self.sampler.value['samples'][0]['endpoints'][0],
+            {'endpoint': None, 'unavailable_reason': 'ATTEMPTED_NATIVE_EVIDENCE_INVALID'})
+        self.assertNotIn(self.fixture.PUBLIC_CANARY, json.dumps(self.sampler.value))
+
+    def test_prior_failure_skips_every_read_and_termination_propagates(self):
+        self.assertTrue(self.sample(prior_failed=True))
+        self.query.assert_not_called()
+        class Termination(Exception):
+            pass
+        self.run.require_service_child.side_effect = Termination()
+        with self.assertRaises(Termination):
+            self.sample('after_driver')
+
+
 if __name__ == '__main__':
     unittest.main()

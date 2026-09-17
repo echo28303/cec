@@ -27,9 +27,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT.parent / 'cec-support'
 LIFECYCLE_SHA = 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8'
 SCENARIO_SHA = 'bff97a0e7235a5653427943af59d3997d6ec3da088446a7d42d8e605309c9f06'
-LAB_SHA = '87066a7e9c67f9752b9c95dc06107d6d8fd9a676fb811a2ffa8f144c981b19b6'
-GUARD_CANDIDATE_SHA = '48adab4387c976516edb8ee40424058dad9b99141326c4b49760cb6b8ffd570b'
-GUARD_BINARY_SHA = '5beefac79d05f95bf5359e6df544ce9cd162f890ff6c9e3d4e9af7ac9e6ed1e7'
+LAB_SHA = '1fdc67d537b70b74c171429e8f733a3fa3fb4f7cc07b2c85640d789c4b89776c'
+GUARD_CANDIDATE_SHA = '0e30afedccc3c8f1fd22ecb2d902d11aa2b51d2486a829d6de42c870b68c71e1'
+GUARD_BINARY_SHA = 'ccd6952ddffccb2799f82ff2fea4c289349db2d4a0a1217725351fe97bce6e4a'
 SUBPROCESS_SHA = 'baa9f9138d8d20df6284f67e7d2e790f847f65e2c5370de322d54cccd737f2d9'
 PYTHON_EXECUTABLE_SHA = 'e50d468e8b0adfb05733f5b87b3cff34829c4a8c1aea50c865aa8bdfe4bb150f'
 GNU_TIME_SHA = '3b11dec50514a8473e9f6efa7a34d584d0657538c09988f61b72d38ad4991a10'
@@ -37,7 +37,7 @@ TASK_IO_HEADER_SHA = '74b323a2c49899d7c1a50355909cb1178671a53854272f72ed9641ec77
 OWNERSHIP_SOURCE = 'crates/cec-lab/tests/native_history_faults.py'
 OWNERSHIP_SHA = 'fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c'
 RAM_ONLY_SHA = '02e195c7c7c73809277ff6ebbda04a5ac59ef3b06a69301e4788292575f06228'
-STORAGE_SAMPLER_SHA = 'ac76f718e4579f6b2ab59ab72cbe71e8078a2eb228391404ad3d728dface2077'
+STORAGE_SAMPLER_SHA = 'fa39304d510e1ba0de55cf4e706c482a8d8bd3b10a7c8423029217c86ee1f77d'
 NETWORK_CPUS = frozenset(range(8))
 DRIVER_CPUS = frozenset(range(8, 12))
 ALL_CPUS = NETWORK_CPUS | DRIVER_CPUS
@@ -1285,18 +1285,29 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
     private = directory / 'private'
     stdout, stderr = private / 'driver.stdout', private / 'driver.stderr'
     argv = ['/usr/bin/time', '-v', '-o', str(private / 'driver-time.txt'), str(executable), '--plan', str(plan)]
-    child, process, sampler, primary_error = None, None, None, None
+    child, process, sampler, native_sampler, primary_error = None, None, None, None, None
+    last_metric_finished = None
     sampler_module = load_storage_sampler()
     def take_sample(phase):
+        nonlocal last_metric_finished
         deadline = start + DRIVER_SECONDS * 1000000000 if phase != 'after_driver' else (
             start + int(sampler.value['driver_finished_ns']) + sampler_module.FINAL_GRACE_NS)
+        deadline = min(deadline, time.monotonic_ns() + sampler_module.SWEEP_NS)
         row, failed = sampler.sample(phase, deadline_ns=deadline)
         metrics.append(row)
+        last_metric_finished = row['sample_finished_elapsed_ns']
+        if phase != 'periodic':
+            native_failed = native_sampler.sample(phase, deadline_ns=deadline, prior_failed=failed)
+            last_metric_finished = int(native_sampler.value['samples'][-1]['finished_ns'])
+            failed = failed or native_failed
         return failed
     try:
         sampler = sampler_module.Sampler(lab, run, start, operational_errors=(Failure, lab.LabError))
+        native_sampler = sampler_module.NativeSampler(lab, run, start, operational_errors=(Failure, lab.LabError))
+        require(native_sampler.clock == sampler.clock, 'NATIVE_STORAGE_CLOCK_CONTEXT')
         require(not take_sample('before_driver'), 'STORAGE_COLLECTION_INVALID')
         sampler.value['driver_started_ns'] = sampler.offset()
+        native_sampler.value['driver_started_ns'] = sampler.value['driver_started_ns']
         with stdout.open('xb') as out, stderr.open('xb') as err, common.owned_child(argv, out, err) as child:
             if getattr(run, 'accounting', None) is not None:
                 run.accounting.tag(child, 'driver')
@@ -1306,7 +1317,7 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
                        'boot_id': text(Path('/proc/sys/kernel/random/boot_id')), 'state': 'RUNNING',
                        'executable_sha256': sha(executable), 'timeout_seconds': DRIVER_SECONDS}
             lab.write_new(directory / 'process.json', lab.encoded(process))
-            next_metrics = metrics[-1]['sample_finished_elapsed_ns'] + sampler_module.PERIOD_NS
+            next_metrics = last_metric_finished + sampler_module.PERIOD_NS
             while True:
                 elapsed = time.monotonic_ns() - start
                 require(elapsed <= DRIVER_SECONDS * 1000000000, 'WHOLE_DRIVER_TIMEOUT')
@@ -1360,7 +1371,7 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
                     break
                 if time.monotonic_ns() - start >= next_metrics:
                     require(not take_sample('periodic'), 'STORAGE_COLLECTION_INVALID')
-                    next_metrics = metrics[-1]['sample_finished_elapsed_ns'] + sampler_module.PERIOD_NS
+                    next_metrics = last_metric_finished + sampler_module.PERIOD_NS
                 require(time.monotonic_ns() - start <= DRIVER_SECONDS * 1000000000, 'WHOLE_DRIVER_TIMEOUT')
                 require(stdout.stat().st_size + stderr.stat().st_size <= MAX_PUBLIC_JSON, 'DRIVER_LOG_BOUND')
                 if common.child_exited(child):
@@ -1373,6 +1384,7 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
     finally:
         if sampler is not None and child is not None:
             sampler.value['driver_finished_ns'] = sampler.offset()
+            native_sampler.value['driver_finished_ns'] = sampler.value['driver_finished_ns']
         try:
             if child is not None:
                 process = process or {'pid': child.pid, 'state': 'UNRECORDED_START_FAILURE'}
@@ -1382,7 +1394,10 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
         finally:
             try:
                 try:
-                    if sampler is not None and child is not None and child.returncode is not None and common.TERMINATION_REQUESTED is None:
+                    cleanup = None if child is None else getattr(child, 'cec_cleanup', None)
+                    cleanup_complete = (type(cleanup) is dict and cleanup.get('live_members_after') == []
+                        and cleanup.get('errors') == [])
+                    if sampler is not None and child is not None and child.returncode is not None and cleanup_complete and common.TERMINATION_REQUESTED is None:
                         final_start = start + int(sampler.value['driver_finished_ns'])
                         require(not take_sample('after_driver'), 'STORAGE_COLLECTION_INVALID')
                         require(time.monotonic_ns() - final_start <= sampler_module.FINAL_GRACE_NS,
@@ -1392,20 +1407,26 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
                         codes = sampler.value.setdefault('failure_codes', [])
                         if 'STORAGE_FINAL_COLLECTION_INVALID' not in codes:
                             codes.append('STORAGE_FINAL_COLLECTION_INVALID')
+                    if native_sampler is not None:
+                        codes = native_sampler.value.setdefault('failure_codes', [])
+                        if 'NATIVE_STORAGE_FINAL_COLLECTION_INVALID' not in codes:
+                            codes.append('NATIVE_STORAGE_FINAL_COLLECTION_INVALID')
                     if primary_error is None:
                         raise
             finally:
-                resource = {'schema': 'cec-concurrent-resource-observations-v4', 'cgroup_io_mode': io_mode,
+                resource = {'schema': 'cec-concurrent-resource-observations-v5', 'cgroup_io_mode': io_mode,
                     'run_id': run.manifest['run_id'], 'scope': 'whole driver including setup/warmup; supervisor origin separate from Rust clocks',
                     'process_observations': snapshots, 'node_metric_observations': metrics,
                     'storage_observations': None if sampler is None else sampler.value,
+                    'native_storage_observations': None if native_sampler is None else native_sampler.value,
                     'clock_ticks_per_second': os.sysconf('SC_CLK_TCK'), 'storage_before': before_storage,
                     'limitations': ['CPU masks constrain inherited descendants; sampled threads can miss short-lived children.',
                         'Process IO is OS per-process accounting at observed endpoints; short-lived/unobserved children and startup/exit intervals are not complete device or whole-network write attribution.',
                         'Cgroup IO is separately declared; unavailable io.stat is null, never zero or a replacement device measurement.',
                         'CPUs are not exclusively reserved against unrelated host processes.', 'RSS sampling is not exact simultaneous peak.',
                         'cgroup IO is whole-service device-layer accounting, not per-note logical writes; physical network bytes are unmeasured.',
-                        sampler_module.SCOPE, 'CEC test cgroup forbids swapping; swap denial events are distinct from swap usage.']}
+                        sampler_module.SCOPE, sampler_module.NATIVE_SCOPE,
+                        'CEC test cgroup forbids swapping; swap denial events are distinct from swap usage.']}
                 require(len(lab.encoded(resource)) <= MAX_RESOURCE_JSON, 'RESOURCE_OUTPUT_BOUND')
                 lab.atomic_json(directory / 'resources.json', resource)
     require(common.TERMINATION_REQUESTED is None, 'EXTERNAL_TERMINATION')
@@ -1517,7 +1538,7 @@ def verify_stopped(common, args):
             identities.add((process['pid'], int(process['start_ticks'])))
     if resource_path.exists():
         resources = read_json(resource_path, MAX_RESOURCE_JSON, True)
-        require(resources['schema'] == 'cec-concurrent-resource-observations-v4'
+        require(resources['schema'] == 'cec-concurrent-resource-observations-v5'
                 and resources['cgroup_io_mode'] == args.cgroup_io_mode
                 and resources['run_id'] == run.manifest['run_id'], 'RESOURCE_RUN_IDENTITY')
         if resources.get('lifecycle_task_io') == result['lifecycle_task_io']:
@@ -1578,7 +1599,7 @@ def persist_final_accounting(lab, directory, result, observed):
         if resource_path.exists():
             resource_value = read_json(resource_path, MAX_RESOURCE_JSON, True)
             original_resource_hash = sha(resource_path)
-            require(resource_value['schema'] == 'cec-concurrent-resource-observations-v4', 'RESOURCE_ACCOUNTING_VERSION')
+            require(resource_value['schema'] == 'cec-concurrent-resource-observations-v5', 'RESOURCE_ACCOUNTING_VERSION')
             resource_value['lifecycle_task_io'] = observed
             require(len(lab.encoded(resource_value)) <= MAX_RESOURCE_JSON, 'RESOURCE_SNAPSHOT_BOUND')
             lab.atomic_json(resource_path, resource_value)
