@@ -226,7 +226,12 @@ fn checkpoint_reconciliation_applies_committed_effects_and_preserves_conflict_ev
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig {
+        failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::Direct(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/proptest-regressions/protocol.txt")
+        ))),
+        ..ProptestConfig::with_cases(256)
+    })]
     #[test]
     fn reserve_interleavings_are_atomic_monotonic_and_idempotent(schedule in proptest::collection::vec((0u8..16,0u8..8,0u8..8),0..100)) {
         let mut state=LocalState::new(context(),0,&roster()).unwrap();

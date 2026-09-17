@@ -1125,6 +1125,8 @@ fn increment_diversifier(index: &mut [u8; 11]) -> Result<()> {
 }
 
 #[cfg(test)]
+mod migration_negative_tests;
+#[cfg(test)]
 mod privacy_scan_tests;
 #[cfg(test)]
 mod private_output_tests;

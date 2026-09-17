@@ -146,7 +146,12 @@ fn header_checks_all_context_and_truncation() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig {
+        failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::Direct(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/proptest-regressions/encoding.txt")
+        ))),
+        ..ProptestConfig::with_cases(256)
+    })]
     #[test]
     fn canonical_ascii_roundtrip(s in "[\\x00-\\x7f]{0,200}", n in -(1i64<<52)..(1i64<<52)) {
         let value = json!({"a":s,"z":[true,false,null,n]});

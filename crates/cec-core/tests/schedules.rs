@@ -16,7 +16,12 @@ fn disjoint(set: &BTreeSet<usize>, payments: &[PaymentFacts]) -> bool {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig {
+        failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::Direct(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/proptest-regressions/schedules.txt")
+        ))),
+        ..ProptestConfig::with_cases(64)
+    })]
     #[test]
     fn n4_one_byzantine_reordered_delivery_withheld_certs_and_restart(
         schedule in proptest::collection::vec((0u8..4,0usize..4,0usize..4),1..100)
