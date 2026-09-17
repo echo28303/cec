@@ -30,7 +30,9 @@ const DIRECTORY: i32 = 0o200000;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const MAX_GUARD: usize = 64 * 1024 * 1024;
-const CANDIDATE: &str = "401978c9eae149cd52ac4d6b41235198ae1a0844691798ba45f4d2a4158ee961";
+// Reviewed storage candidate used by fresh Ironwood runs. Historical fixture
+// source/binaries remain retained with their original candidate and run state.
+const CANDIDATE: &str = "0e30afedccc3c8f1fd22ecb2d902d11aa2b51d2486a829d6de42c870b68c71e1";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

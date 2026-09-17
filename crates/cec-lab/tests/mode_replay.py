@@ -26,15 +26,16 @@ import time
 import urllib.request
 import uuid
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().parents[3]))).resolve()
 os.environ["CEC_LAB_REPOSITORY"] = str(ROOT)
 sys.dont_write_bytecode = True
-DRIVER_SHA256 = "4b55462a253d83d660c7767a71303ed878db57ffbb69a952f5b09c11aaeee560"
+DRIVER_SHA256 = "34c465fd660e4bab2040861c2dc61267f210bfc29de7a3ed48dacca60c9ffe12"
 OWNERSHIP_SHA256 = "fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c"
-CANDIDATE_SHA256 = "401978c9eae149cd52ac4d6b41235198ae1a0844691798ba45f4d2a4158ee961"
-# Observed reviewed build; no dependency, profile or signing-policy change.
-FIXTURE_BINARY_SHA256 = "43426bce51f12d08297b4e3cd641df1857a4cdcdd37630b6d6740b75e6c473bb"
-FIXTURE_SOURCE_SHA256 = "e1f840c113777577faa116e86dd81586c1c2ef247b5e3906f5775f62eb2fa2b9"
+CANDIDATE_SHA256 = "0e30afedccc3c8f1fd22ecb2d902d11aa2b51d2486a829d6de42c870b68c71e1"
+# Actual locked Ironwood fixture build; qualified current driver/native candidate.
+# Historical source, images and run histories retain their original identities.
+FIXTURE_BINARY_SHA256 = "6b428d630f7066a2d1d8052f4017403095a5b815b3c20b2e2a95d4cf44b15e81"
+FIXTURE_SOURCE_SHA256 = "dc9d589e34db4501737e649eb720e7e7f58809a203df31b27f308ab2bf45cb92"
 COPY_SOURCE_SHA256 = "8f797eaeed98895c945c2214356028f3811a932a43355b0c7fd6f0c0e4f3ecbf"
 MAX_PAYMENT = 512 * 1024
 MAX_LOG = 1024 * 1024
