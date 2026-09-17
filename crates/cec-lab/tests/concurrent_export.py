@@ -1,6 +1,7 @@
 """Bounded public structural fixtures; never native benchmark or secret evidence.
 
-No process/service, HTTP, wallet, proof, Cargo or real-key read is performed.
+The test methods launch no child/service, HTTP, wallet, proof or Cargo work and
+read no real keys. The outer test command requires a verified RAM-only unit.
 The retained helper's actual-pattern reader is replaced only in this test file
 with declared public test bytes. Temporary files remain within ignored .local.
 """
@@ -26,7 +27,9 @@ def module(name, relative):
 
 X = module('cec_concurrent_export_tests', 'scripts/cec-concurrent-export.py')
 F = module('cec_concurrent_public_clock_fixtures', 'crates/cec-lab/tests/load_summary.py')
+T = module('cec_concurrent_public_storage_fixtures', 'crates/cec-lab/tests/storage_metrics.py')
 HASH, NS = 'a' * 64, 10**9
+RUN_ID, BOOT = 'a' * 32, '01234567-89ab-cdef-0123-456789abcdef'
 CANARY = b'PUBLIC_SYNTHETIC_PATTERN_FOR_COMPONENT_TEST_ONLY_123456789'
 
 
@@ -46,7 +49,7 @@ class ConcurrentExport(unittest.TestCase):
         return path
 
     def expect(self, code, function, *args):
-        with self.assertRaisesRegex((X.Failure, X.S.Failure, X.E.Failure), '^' + code + '$'):
+        with self.assertRaisesRegex((X.Failure, X.S.Failure, X.E.Failure, X.M.Invalid), '^' + code + '$'):
             function(*args)
 
     def sample(self, cpu=1000000):
@@ -62,10 +65,17 @@ class ConcurrentExport(unittest.TestCase):
             direct.append({'index': index, 'pid': 700 + index, 'start_ticks': 100 + index,
                 'role': role, 'validator_index': validator, 'phase': 'driver' if role == 'driver' else 'startup',
                 'launch_started_ns': 200 + index * 10, 'launch_observed_ns': 201 + index * 10,
-                'terminal_observed_ns': 5000 + index * 10, 'wait_finished_ns': 5001 + index * 10,
+                'terminal_observed_ns': (5000 if role == 'driver' else 9500) + index * 10,
+                'wait_finished_ns': (5001 if role == 'driver' else 9501) + index * 10,
                 'terminal': 'WAIT4_REAPED', 'exit_code': 0, 'io_at_exit': None,
                 'io_at_exit_unavailable_reason': 'TERMINAL_PROC_IO_PERMISSION_DENIED',
                 'rusage': {'user_cpu_usec': index + 1, 'system_cpu_usec': 1, 'input_512b_units': 0, 'output_512b_units': 8}})
+        direct[-1].update(launch_started_ns=400, launch_observed_ns=401)
+        direct.append({'index': 9, 'pid': 709, 'start_ticks': 109, 'role': 'supervisor_child',
+            'validator_index': None, 'phase': 'replay', 'launch_started_ns': 7000, 'launch_observed_ns': 7001,
+            'terminal_observed_ns': 9000, 'wait_finished_ns': 9001, 'terminal': 'WAIT4_REAPED', 'exit_code': 0,
+            'io_at_exit': None, 'io_at_exit_unavailable_reason': 'TERMINAL_PROC_IO_PERMISSION_DENIED',
+            'rusage': dict.fromkeys(X.S.USAGE_NAMES, 0)})
         summed = {key: sum(row['rusage'][key] for row in direct) for key in X.S.USAGE_NAMES}
         own = {'user_cpu_usec': 10, 'system_cpu_usec': 20, 'input_512b_units': 0, 'output_512b_units': 4}
         io = dict.fromkeys(X.H.IO_NAMES, 0); io.update(rchar=5000, wchar=2000, syscr=30, syscw=30, write_bytes=38912)
@@ -77,7 +87,7 @@ class ConcurrentExport(unittest.TestCase):
             'accounted_deltas': {'self': dict(own), 'children': dict(summed), 'self_and_waited_children_io': dict(io)},
             'whole_execution_rusage': {key: own[key] + summed[key] for key in X.S.USAGE_NAMES}, 'whole_execution_io': dict(io),
             'direct_children': direct, 'adopted_children': [], 'remaining_direct_children': [], 'wait4_sum': dict(summed),
-            'subreaper_enabled': True, 'input_output_unit_bytes': 512, 'cpu_sum_rounding_allowance_usec': 9,
+            'subreaper_enabled': True, 'input_output_unit_bytes': 512, 'cpu_sum_rounding_allowance_usec': 10,
             'capabilities': {'kernel_release': '7.0.0-31-generic', 'kernel_config_sha256': HASH,
                 'task_io_header_sha256': X.S.TASK_IO_HEADER_SHA, 'python_subprocess_sha256': X.S.SUBPROCESS_SHA,
                 'python_executable_sha256': X.S.PYTHON_EXECUTABLE_SHA, 'gnu_time_sha256': X.S.GNU_TIME_SHA,
@@ -160,7 +170,7 @@ class ConcurrentExport(unittest.TestCase):
             'compiler_and_features': 'recorded_by_external_locked_build_manifest',
             **{'concurrent_' + name + '_sha256': HASH for name in ['module', 'records', 'workers', 'entry', 'plan_schema']}}
         trace = {'schema': 'cec-concurrent-load-trace-v1', 'state': 'PASS', 'clock': 'single-process-Instant-origin-nanoseconds',
-            'run_id': 'public-run', 'run_manifest_sha256': HASH, 'mode': mode, 'kind': kind, 'plan_sha256': HASH,
+            'run_id': RUN_ID, 'run_manifest_sha256': HASH, 'mode': mode, 'kind': kind, 'plan_sha256': HASH,
             'provenance': provenance, 'bounds': {}, 'arrival_start_ns': start, 'arrival_window_end_ns': start + 60 * NS,
             'global_drain_deadline_ns': start + 180 * NS, 'finished_ns': finish,
             'role_sequences': {role: len(rows) for role, rows in journals.items()},
@@ -197,34 +207,110 @@ class ConcurrentExport(unittest.TestCase):
                     'timings': {'schema': 'cec-wallet-preparation-timings-v1', 'clock': 'shared-process-monotonic-offsets',
                         'tx_id_hex': item['tx_id_hex'], 'offsets_ns': {key: clocks[key] for key in X.L.WALLET_STAGES}}})
         self.put(directory / 'driver/setup/trace.json', setup)
-        manifest = {'run_id': 'public-run', 'mode': mode, 'config_hash_hex': HASH, 'profile_id_hex': HASH,
+        manifest = {'run_id': RUN_ID, 'mode': mode, 'config_hash_hex': HASH, 'profile_id_hex': HASH,
             'engine_genesis_sha256': HASH, 'code_commit': 'c' * 40, 'dirty_tree': ['PUBLIC_FIXTURE'],
-            'resources': dict(X.L.RESOURCES), 'validators': [{'operator_id': f'v{i:03}' } for i in range(4)]}
+            'resources': dict(X.L.RESOURCES), 'validators': [{'operator_id': f'v{i:03}', 'engine_node_id': f'{i+1:040x}'} for i in range(4)]}
         run = SimpleNamespace(path=run_dir, manifest=manifest, manifest_hash=HASH, processes=lambda: [], check_process=lambda _: False)
         storage = [{'operator_id': member['operator_id'], 'role': role, 'files': 1, 'file_length_bytes': 100,
             'allocated_bytes': 4096, 'status': 'OBSERVED', 'scope': 'public synthetic fixture'}
             for member in manifest['validators'] for role in ['cec_database', 'native_database']]
-        resources = {'schema': 'cec-concurrent-resource-observations-v3', 'cgroup_io_mode': 'required', 'run_id': run.manifest['run_id'], 'scope': 'PUBLIC',
+        resources = {'schema': 'cec-concurrent-resource-observations-v4', 'cgroup_io_mode': 'required', 'run_id': run.manifest['run_id'], 'scope': 'PUBLIC',
             'lifecycle_task_io': self.accounting(),
             'process_observations': [], 'node_metric_observations': [], 'clock_ticks_per_second': 100,
             'storage_before': storage, 'limitations': []}
-        self.put(directory / 'resources.json', resources)
         supervisor = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'PASS', 'driver_exit_code': 0,
             'kind': kind, 'cgroup_io_mode': 'required', 'plans': {'wrapper_sha256': HASH},
             'lifecycle_task_io': self.accounting(),
-            'resource_contract_before': {'sample': self.sample(), 'cgroup_io': {'mode': 'required', 'status': 'OBSERVED',
+            'resource_contract_before': {'properties': {'MainPID': '777', 'MemorySwapMax': '0'}, 'swap': self.swap(),
+                'sample': self.sample(), 'cgroup_io': {'mode': 'required', 'status': 'OBSERVED',
                 'reason': None, 'parent_available': True, 'parent_enabled': True, 'io_stat_exists': True}}, 'dedicated_cgroup_after': self.sample(2000000),
             'storage_after_stop': storage, 'workload_sha256': HASH}
         supervisor['owned_network_children'] = [{'pid': row['pid'], 'start_ticks': str(row['start_ticks']), 'kind': row['role'],
             'terminal': 'OWNED_CHILD_REAPED', 'exit_code': row['exit_code']} for row in supervisor['lifecycle_task_io']['direct_children'][:8]]
-        driver_row = supervisor['lifecycle_task_io']['direct_children'][-1]
+        driver_row = next(row for row in supervisor['lifecycle_task_io']['direct_children'] if row['role'] == 'driver')
         self.put(directory / 'process.json', {'state': 'TERMINAL', 'pid': driver_row['pid'], 'start_ticks': driver_row['start_ticks'],
-            'exit_code': 0, 'cleanup': {'live_members_after': [], 'errors': []}})
+            'boot_id': BOOT, 'exit_code': 0, 'cleanup': {'live_members_after': [], 'errors': []}})
+        self.add_storage_fixture(run, directory, supervisor, resources)
+        self.put(directory / 'resources.json', resources)
         supervisor['driver'] = X.S.validate_trace(directory, run.manifest['run_id'], HASH, mode, kind, HASH, provenance)
         self.put(directory / 'result.json', supervisor)
         freezes = {'expected_trace_provenance': provenance, 'driver_sha256': HASH, 'profile': {
             name: HASH for name in ['Cargo.lock', 'artifacts/crypto-lock.json', 'artifacts/crypto-profile.json', 'artifacts/verification-key.bin']}}
         return run, directory, supervisor, freezes, trace, setup, resources
+
+    def swap(self):
+        return {'max_bytes': 0, 'current_bytes': 0, 'peak_bytes': 0, 'events': {'high': 0, 'max': 0, 'fail': 0}}
+
+    def add_storage_fixture(self, run, directory, supervisor, resources):
+        # An explicit second, supervisor-only clock. The Rust fixture clocks
+        # are intentionally different and never mapped onto these timestamps.
+        for lifecycle in (supervisor['lifecycle_task_io'], resources['lifecycle_task_io']):
+            for endpoint in ('before', 'after'):
+                for name in ('started_ns', 'finished_ns'):
+                    lifecycle[endpoint][name] *= 10000000
+            for row in lifecycle['direct_children']:
+                for name in ('launch_started_ns', 'launch_observed_ns', 'terminal_observed_ns', 'wait_finished_ns'):
+                    row[name] *= 10000000
+        generated = {'schema': 'cec-lab-generated-v0', 'mode': run.manifest['mode'], 'network_id_hex': 'b' * 64,
+            'config_hash_hex': HASH, 'profile_id_hex': HASH, 'validators': [
+                {'operator_id': f'v{i:03}', 'libp2p_peer_id': T.context(i)['transport_peer_id']} for i in range(4)]}
+        path = self.put(run.path / 'generated-public.json', generated)
+        run.manifest['immutable_files_sha256'] = {'generated-public.json': X.S.sha(path)}
+        contexts = X.storage_contexts(run.manifest, generated)
+        primary = supervisor['lifecycle_task_io']['direct_children'][:8]
+        history = [{'operator': f"v{row['validator_index']:03}", 'kind': row['role'], 'pid': row['pid'],
+            'start_ticks': str(row['start_ticks']), 'boot_id': BOOT} for row in primary]
+        self.put(run.path / 'processes.json', {'run_id': RUN_ID, 'manifest_sha256': HASH, 'processes': history})
+        owners = [{'pid': str(row['pid']), 'start_ticks': row['start_ticks'], 'boot_id': BOOT} for row in history[:4]]
+        clock = {'process': {'pid': '777', 'start_ticks': '100', 'boot_id': BOOT}, 'origin_monotonic_ns': str(2 * NS)}
+        def process(pid, ticks):
+            return {'pid': pid, 'start_ticks': ticks, 'cpu_ticks': 1, 'rss_bytes': 4096, 'lifetime_hwm_bytes': 8192,
+                'io': dict.fromkeys(X.H.IO_NAMES, 0), 'threads': 1, 'state': 'S'}
+        resources['process_observations'] = [{'elapsed_ns': 7 * NS, 'sample_finished_elapsed_ns': 7 * NS + 1,
+            'nodes': [dict(process(row['pid'], int(row['start_ticks'])), operator_id=row['operator'], kind=row['kind'],
+                recorded_primary=True) for row in history], 'driver_processes': [],
+            'supervisor_process': process(777, 100), 'affinity_observations': [], 'swap': self.swap(),
+            'cgroup_io': copy.deepcopy(supervisor['resource_contract_before']['cgroup_io']),
+            'service_sample': copy.deepcopy(supervisor['resource_contract_before']['sample'])}]
+        sweeps, rounds = [], []
+        for phase, start, counter, native in [('before_driver', NS, 10, 1000),
+                ('periodic', 7 * NS, 15, 1500), ('after_driver', 49100000000, 25, 2000)]:
+            end = start + 200000000
+            endpoints, metrics = [], []
+            for index in range(4):
+                storage = T.storage(index, counter, native)
+                storage['context'] = copy.deepcopy(contexts[index])
+                endpoints.append({'schema': 'cec-storage-endpoint-v1', 'clock': copy.deepcopy(clock),
+                    'request_started_ns': str(start + index * 1000000),
+                    'request_finished_ns': str(start + (index + 1) * 1000000),
+                    'process_before': copy.deepcopy(owners[index]), 'process_after': copy.deepcopy(owners[index]),
+                    'storage': storage, 'unavailable_reason': None})
+                health = dict.fromkeys(('height', 'reserve_count', 'reserve_budget', 'durable_sequence', 'backlog',
+                    'verification_active', 'verification_queued'), 0)
+                health.update(ready=False, signing_halted=False, config_hash_hex=HASH, profile_id_hex=HASH)
+                metrics.append({'operator_id': f'v{index:03}', 'health': health, 'health_unavailable_reason': None,
+                    'metrics_unavailable_reason': None, 'metrics': dict.fromkeys(
+                        ('submitted', 'rejected', 'collector_completed', 'collector_unresolved'), 0) | {
+                        'transport': dict.fromkeys(('logical_frame_bytes_sent', 'logical_frame_bytes_received', 'rejected'), 0),
+                        'storage': copy.deepcopy(storage)}})
+            sweeps.append({'phase': phase, 'started_ns': str(start), 'finished_ns': str(end), 'endpoints': endpoints})
+            rounds.append({'elapsed_ns': start, 'sample_finished_elapsed_ns': end, 'nodes': metrics})
+        resources['node_metric_observations'] = rounds
+        resources['storage_observations'] = {'schema': 'cec-benchmark-storage-observations-v1', 'clock': clock,
+            'scope': X.STORAGE_SCOPE, 'members': [{'validator_index': str(index), 'validator_id': f'v{index:03}',
+                'expected_context': contexts[index], 'expected_process': owners[index]} for index in range(4)],
+            'samples': sweeps, 'driver_started_ns': '1900000000', 'driver_finished_ns': '49000000000', 'failure_codes': []}
+
+    def storage_inputs(self, fixture):
+        run, directory, *_ = fixture
+        return {'generated_public': X.S.read_json(run.path / 'generated-public.json', private=True),
+            'process_history': X.S.read_json(run.path / 'processes.json', private=True)['processes'],
+            'driver_process': X.S.read_json(directory / 'process.json', private=True)}
+
+    def project(self, fixture, resources=None, supervisor=None):
+        return X.resource_projection(fixture[6] if resources is None else resources,
+            fixture[2] if supervisor is None else supervisor, fixture[0].manifest,
+            storage_inputs=self.storage_inputs(fixture))
 
     def bundle(self, fixture):
         run, directory, supervisor, freezes, *_ = fixture
@@ -294,7 +380,7 @@ class ConcurrentExport(unittest.TestCase):
         safe = X.action(row, 'cec')
         self.assertEqual(set(safe['censored_marks']), {'target_notes_spendable', 'checkpoint_inclusion_verified'})
         trace['actions'][1]['marks']['final_verified'] = trace['actions'][1]['marks']['checkpoint_inclusion_verified'] + 1
-        resources = X.resource_projection(fixture[6], fixture[2], fixture[0].manifest)
+        resources = self.project(fixture)
         result, detail = X.aggregate(trace, {'consensus_only_preparation': []}, resources, fixture[0].manifest)
         self.assertEqual(result['counts']['checkpointed'], 11)
         self.assertEqual(detail['drain']['unresolved'], 1)
@@ -306,7 +392,7 @@ class ConcurrentExport(unittest.TestCase):
 
     def test_raw_quantiles_and_shared_invocations_are_distinct(self):
         fixture = self.fixture()
-        resources = X.resource_projection(fixture[6], fixture[2], fixture[0].manifest)
+        resources = self.project(fixture)
         _, detail = X.aggregate(fixture[4], {'consensus_only_preparation': []}, resources, fixture[0].manifest)
         self.assertEqual(detail['latencies']['native_proof'], X.H.quantiles([10] * 12))
         self.assertEqual(detail['shared_phase_invocations']['history_height_hint']['samples'], 1)
@@ -317,14 +403,14 @@ class ConcurrentExport(unittest.TestCase):
         fixture = self.fixture()
         supervisor = copy.deepcopy(fixture[2])
         supervisor['dedicated_cgroup_after'] = {key: None for key in self.sample()}
-        value = X.resource_projection(fixture[6], supervisor, fixture[0].manifest)
+        value = self.project(fixture, supervisor=supervisor)
         self.assertIsNone(value['whole_service_cpu_seconds_delta'])
         self.assertIsNone(value['whole_service_after']['device_io'])
         self.assertIsNone(value['exact_simultaneous_peak_rss_bytes'])
 
     def test_lifecycle_parent_total_and_disjoint_branch_scopes_are_not_added_twice(self):
         fixture = self.fixture()
-        value = X.resource_projection(fixture[6], fixture[2], fixture[0].manifest)
+        value = self.project(fixture)
         accounting = value['lifecycle_task_io']; scopes = value['task_io_scopes']
         self.assertTrue(accounting['complete'])
         self.assertFalse(accounting['coverage']['terminal_branch_proc_io_complete'])
@@ -401,21 +487,21 @@ class ConcurrentExport(unittest.TestCase):
     def test_lifecycle_resource_binding_and_primary_handle_identity_are_required(self):
         fixture = self.fixture(); resource, supervisor = copy.deepcopy(fixture[6]), copy.deepcopy(fixture[2])
         supervisor['lifecycle_task_io']['whole_execution_io']['write_bytes'] += 1
-        self.expect('ACCOUNTING_RESULT_RESOURCE_MISMATCH', X.resource_projection, resource, supervisor, fixture[0].manifest)
+        self.expect('ACCOUNTING_RESULT_RESOURCE_MISMATCH', self.project, fixture, resource, supervisor)
         supervisor = copy.deepcopy(fixture[2]); supervisor['owned_network_children'][0]['start_ticks'] = '999'
-        self.expect('ACCOUNTING_PRIMARY_HANDLE_BINDING', X.resource_projection, resource, supervisor, fixture[0].manifest)
+        self.expect('ACCOUNTING_PRIMARY_HANDLE_BINDING', self.project, fixture, resource, supervisor)
         supervisor = copy.deepcopy(fixture[2]); supervisor['owned_network_children'][0]['exit_code'] = False
-        self.expect('ACCOUNTING_HANDLE_TERMINAL', X.resource_projection, resource, supervisor, fixture[0].manifest)
+        self.expect('ACCOUNTING_HANDLE_TERMINAL', self.project, fixture, resource, supervisor)
         value = self.accounting(); value['direct_children'][0].update(role='supervisor_child', validator_index=None)
         projected = X.lifecycle_projection(value)
         self.expect('ACCOUNTING_PRIMARY_BRANCH_CENSUS', X.task_io_scopes, projected, fixture[2])
         resource['schema'] = 'cec-concurrent-resource-observations-v2'
-        self.expect('RESOURCE_CONTEXT', X.resource_projection, resource, fixture[2], fixture[0].manifest)
+        self.expect('RESOURCE_CONTEXT', self.project, fixture, resource)
 
     def test_driver_branch_exit_must_match_successful_supervisor_result(self):
         fixture = self.fixture()
         value = copy.deepcopy(fixture[6]['lifecycle_task_io'])
-        value['direct_children'][-1]['exit_code'] = 7
+        next(row for row in value['direct_children'] if row['role'] == 'driver')['exit_code'] = 7
         projected = X.lifecycle_projection(value)
         self.expect('ACCOUNTING_DRIVER_EXIT_BINDING', X.task_io_scopes, projected, fixture[2])
 
@@ -521,25 +607,444 @@ class ConcurrentExport(unittest.TestCase):
         supervisor['resource_contract_before']['sample']['io.stat'] = supervisor['dedicated_cgroup_after']['io.stat'] = None
         process = {'pid': 777, 'start_ticks': 100, 'cpu_ticks': 1, 'rss_bytes': 4096, 'lifetime_hwm_bytes': 8192,
             'io': dict.fromkeys(X.H.IO_NAMES, 100), 'threads': 1, 'state': 'S'}
-        sample = {'elapsed_ns': 1, 'sample_finished_elapsed_ns': 2, 'nodes': [], 'driver_processes': [],
+        sample = {'elapsed_ns': 7 * NS + 1, 'sample_finished_elapsed_ns': 7 * NS + 2, 'nodes': [], 'driver_processes': [],
             'supervisor_process': process, 'affinity_observations': [], 'cgroup_io': mode,
-            'service_sample': supervisor['resource_contract_before']['sample']}
+            'service_sample': supervisor['resource_contract_before']['sample'], 'swap': self.swap()}
         resources['process_observations'] = [sample]
-        one = X.resource_projection(resources, supervisor, fixture[0].manifest)
+        one = self.project(fixture, resources, supervisor)
         self.assertIsNone(one['whole_service_before']['device_io'])
         self.assertIsNone(one['process_io_endpoint_deltas'][0]['delta'])
-        last = copy.deepcopy(sample); last.update(elapsed_ns=10, sample_finished_elapsed_ns=12)
+        last = copy.deepcopy(sample); last.update(elapsed_ns=7 * NS + 10, sample_finished_elapsed_ns=7 * NS + 12)
         last['supervisor_process']['io'] = dict.fromkeys(X.H.IO_NAMES, 150)
         resources['process_observations'].append(last)
-        two = X.resource_projection(resources, supervisor, fixture[0].manifest)
+        two = self.project(fixture, resources, supervisor)
         self.assertEqual(two['process_io_endpoint_deltas'][0]['delta'], dict.fromkeys(X.H.IO_NAMES, 50))
-        self.assertEqual(two['process_io_endpoint_deltas'][0]['last']['sample_finished_ns'], 12)
+        self.assertEqual(two['process_io_endpoint_deltas'][0]['last']['sample_finished_ns'], 7 * NS + 12)
         self.assertIsNone(two['physical_wire_bytes'])
         self.assertIn('not', two['scope'])
         resources['process_observations'][1]['supervisor_process']['io']['write_bytes'] = 99
-        self.expect('PROCESS_IO_REGRESSION', X.resource_projection, resources, supervisor, fixture[0].manifest)
+        self.expect('PROCESS_IO_REGRESSION', self.project, fixture, resources, supervisor)
         wrong = dict(mode); wrong['io_stat_exists'] = True
         self.expect('CGROUP_IO_DECLARATION', X.io_declaration, wrong, 'unavailable')
+
+    def storage_row(self, resources, sweep=-1, member=0):
+        return (resources['storage_observations']['samples'][sweep]['endpoints'][member],
+                resources['node_metric_observations'][sweep]['nodes'][member])
+
+    def unavailable_storage(self, resources, member=0, reason='REQUEST_TIMEOUT', sweep=-1):
+        endpoint, metric = self.storage_row(resources, sweep, member)
+        endpoint['storage'] = None
+        endpoint['unavailable_reason'] = reason if reason in X.M.REQUEST_REASONS else 'REQUEST_UNAVAILABLE'
+        if reason == 'PROCESS_UNOBSERVED':
+            endpoint['process_after'] = None
+        elif reason == 'PROCESS_CHANGED':
+            endpoint['process_after']['start_ticks'] = '999'
+        metric['metrics'] = None
+        metric['metrics_unavailable_reason'] = reason
+
+    def shift_sweep(self, resources, index, start):
+        sweep = resources['storage_observations']['samples'][index]
+        delta = start - int(sweep['started_ns'])
+        for key in ('started_ns', 'finished_ns'):
+            sweep[key] = str(int(sweep[key]) + delta)
+        for endpoint in sweep['endpoints']:
+            for key in ('request_started_ns', 'request_finished_ns'):
+                endpoint[key] = str(int(endpoint[key]) + delta)
+        metric = resources['node_metric_observations'][index]
+        for key in ('elapsed_ns', 'sample_finished_elapsed_ns'):
+            metric[key] += delta
+
+    def test_storage_exact_raw_sweeps_and_recomputed_four_member_totals(self):
+        fixture = self.fixture()
+        result = self.project(fixture)
+        self.assertEqual(result['schema'], 'cec-concurrent-sanitized-resources-v4')
+        self.assertEqual(result['storage_observations'], fixture[6]['storage_observations'])
+        aggregate = result['compaction_activity']['aggregate']
+        self.assertTrue(aggregate['all_counter_totals_available'])
+        self.assertEqual(aggregate['required_member_count'], '4')
+        for counter in aggregate['counters'].values():
+            self.assertEqual(counter['whole_network_total'], T.available(60))
+            self.assertEqual(counter['observed_member_count'], '4')
+        self.assertNotIn('db_gauges', aggregate)
+        for member in aggregate['members']:
+            gauges = member['interval']['terminal_gauges']
+            self.assertEqual(len(gauges['column_families']), 17)
+            self.assertEqual(gauges['db_gauges']['running_compactions'], T.available(0))
+
+    def test_unavailable_health_and_ready_false_do_not_suppress_metrics(self):
+        fixture = self.fixture(); resources = copy.deepcopy(fixture[6])
+        row = resources['node_metric_observations'][1]['nodes'][0]
+        row.update(health=None, health_unavailable_reason='REQUEST_UNAVAILABLE')
+        result = self.project(fixture, resources)
+        self.assertIsNone(result['node_metric_samples'][1]['nodes'][0]['health'])
+        self.assertIsNotNone(result['node_metric_samples'][1]['nodes'][0]['metrics']['storage'])
+        self.assertFalse(result['node_metric_samples'][0]['nodes'][0]['health']['ready'])
+        self.assertTrue(result['compaction_activity']['aggregate']['all_counter_totals_available'])
+
+    def test_each_request_and_process_unavailability_preserves_missing_member(self):
+        fixture = self.fixture()
+        for reason in sorted(X.METRIC_REASONS):
+            resources = copy.deepcopy(fixture[6]); self.unavailable_storage(resources, reason=reason)
+            with self.subTest(reason=reason):
+                result = self.project(fixture, resources)
+                aggregate = result['compaction_activity']['aggregate']
+                value = aggregate['counters']['compact_file_write_bytes']
+                self.assertEqual(value['whole_network_total'], T.missing('INCOMPLETE_MEMBER_COVERAGE'))
+                self.assertEqual(value['observed_subtotal'], T.available(45))
+                self.assertEqual(value['observed_member_count'], '3')
+                self.assertEqual(value['missing_contributions'], [
+                    {'validator_index': '0', 'unavailable_reason': 'AFTER_ENDPOINT_UNAVAILABLE'}])
+                self.assertIsNone(aggregate['members'][0]['interval']['terminal_gauges'])
+                self.assertEqual(result['node_metric_samples'][-1]['nodes'][0]['metrics_unavailable_reason'], reason)
+
+    def test_not_attempted_request_and_unobserved_process_reasons_remain_distinct(self):
+        fixture = self.fixture(); resources = copy.deepcopy(fixture[6])
+        self.unavailable_storage(resources, reason='REQUEST_NOT_ATTEMPTED')
+        endpoint, metric = self.storage_row(resources)
+        endpoint['process_before'] = endpoint['process_after'] = None
+        result = self.project(fixture, resources)
+        observed = result['compaction_activity']['aggregate']['members'][0]['interval']['after']
+        self.assertEqual(observed['request_unavailable_reason'], 'REQUEST_NOT_ATTEMPTED')
+        self.assertEqual(observed['unavailable_reason'], 'PROCESS_UNOBSERVED')
+        self.assertEqual(result['node_metric_samples'][-1]['nodes'][0]['metrics_unavailable_reason'], 'REQUEST_NOT_ATTEMPTED')
+        metric['metrics_unavailable_reason'] = 'API_BUSY'
+        self.expect('STORAGE_RESPONSE_UNAVAILABLE_MISMATCH', self.project, fixture, resources)
+
+    def test_all_failed_zero_endpoints_remain_null_not_zero_network_activity(self):
+        fixture = self.fixture(); resources = copy.deepcopy(fixture[6])
+        for index in range(4):
+            self.unavailable_storage(resources, index)
+        aggregate = self.project(fixture, resources)['compaction_activity']['aggregate']
+        for value in aggregate['counters'].values():
+            self.assertEqual(value['observed_member_count'], '0')
+            self.assertEqual(value['observed_subtotal'], T.missing('NO_OBSERVED_CONTRIBUTORS'))
+            self.assertIsNone(value['contributor_request_envelope'])
+
+    def test_reopen_and_decreasing_counter_are_null_with_retained_terminal_gauges(self):
+        fixture = self.fixture(); resources = copy.deepcopy(fixture[6])
+        endpoint, metric = self.storage_row(resources, member=0)
+        endpoint['storage']['db_open_epoch_hex'] = 'f' * 32
+        endpoint['storage']['db_gauges']['running_compactions'] = T.available(1)
+        metric['metrics']['storage'] = copy.deepcopy(endpoint['storage'])
+        endpoint, metric = self.storage_row(resources, member=1)
+        endpoint['storage']['counters']['compact_file_write_bytes'] = T.available(9)
+        metric['metrics']['storage'] = copy.deepcopy(endpoint['storage'])
+        aggregate = self.project(fixture, resources)['compaction_activity']['aggregate']
+        first, second = [row['interval'] for row in aggregate['members'][:2]]
+        self.assertEqual(first['interval_unavailable_reason'], 'DB_REOPENED')
+        self.assertEqual(first['terminal_gauges']['db_gauges']['running_compactions'], T.available(1))
+        self.assertEqual(second['counters']['compact_file_write_bytes'], T.missing('COUNTER_DECREASE'))
+        self.assertEqual(aggregate['counters']['compact_file_write_bytes']['observed_member_count'], '2')
+        self.assertEqual(aggregate['counters']['flush_file_write_bytes']['observed_member_count'], '3')
+
+    def test_periodic_cadence_is_from_actual_previous_finish_without_catchup(self):
+        fixture = self.fixture(); resources = copy.deepcopy(fixture[6])
+        # All four requests and ordinary metric brackets move together. Only
+        # the declared no-catch-up cadence is violated by this mutation.
+        self.shift_sweep(resources, 1, 6200000000 - 1)
+        self.expect('STORAGE_PERIODIC_CADENCE', self.project, fixture, resources)
+        self.shift_sweep(resources, 1, 6200000000)
+        self.project(fixture, resources)
+
+    def test_storage_members_bind_generated_ids_and_exact_retained_processes(self):
+        fixture = self.fixture()
+        cases = [('validator_index', '1', 'STORAGE_DECLARED_MEMBER_BINDING'),
+                 ('validator_id', 'v003', 'STORAGE_DECLARED_MEMBER_BINDING'),
+                 ('expected_context', T.context(0), 'STORAGE_DECLARED_CONTEXT_BINDING'),
+                 ('expected_process', T.owner(0), 'STORAGE_DECLARED_PROCESS_BINDING')]
+        for name, value, code in cases:
+            resources = copy.deepcopy(fixture[6])
+            resources['storage_observations']['members'][0][name] = value
+            with self.subTest(field=name):
+                self.expect(code, self.project, fixture, resources)
+
+    def test_process_history_owner_mismatch_and_duplicate_node_census_reject(self):
+        fixture = self.fixture(); path = fixture[0].path / 'processes.json'
+        original = X.S.read_json(path, private=True)
+        for mutation in ['ticks', 'operator', 'duplicate', 'boot']:
+            value = copy.deepcopy(original)
+            if mutation == 'ticks':
+                value['processes'][0]['start_ticks'] = '999'
+            elif mutation == 'operator':
+                value['processes'][0]['operator'] = 'v003'
+            elif mutation == 'duplicate':
+                value['processes'].append(copy.deepcopy(value['processes'][0]))
+            else:
+                value['processes'][0]['boot_id'] = '00000000-0000-0000-0000-000000000000'
+            self.put(path, value)
+            with self.subTest(mutation=mutation):
+                self.expect('STORAGE_NODE_PROCESS_CENSUS' if mutation in ['operator', 'duplicate']
+                            else 'STORAGE_NODE_PROCESS_BINDING', self.project, fixture)
+        self.put(path, original)
+
+    def test_service_main_pid_process_samples_and_storage_clock_are_bound(self):
+        fixture = self.fixture()
+        for mutation, code in [('service', 'STORAGE_SUPERVISOR_PROCESS_BINDING'),
+                ('clock', 'STORAGE_CLOCK_PROCESS_BINDING'), ('sample', 'STORAGE_SUPERVISOR_PROCESS_BINDING'),
+                ('node', 'STORAGE_SAMPLED_NODE_BINDING')]:
+            resources, supervisor = copy.deepcopy(fixture[6]), copy.deepcopy(fixture[2])
+            if mutation == 'service':
+                supervisor['resource_contract_before']['properties']['MainPID'] = '778'
+            elif mutation == 'clock':
+                resources['storage_observations']['clock']['process']['pid'] = '778'
+            elif mutation == 'sample':
+                resources['process_observations'][0]['supervisor_process']['pid'] = 778
+            else:
+                resources['process_observations'][0]['nodes'][0]['start_ticks'] = 999
+            with self.subTest(mutation=mutation):
+                self.expect(code, self.project, fixture, resources, supervisor)
+
+    def test_exact_same_response_and_availability_reason_are_required(self):
+        fixture = self.fixture()
+        cases = [('different_storage', 'STORAGE_RESPONSE_DATASET_MISMATCH'),
+                 ('missing_metrics', 'STORAGE_RESPONSE_UNAVAILABLE_MISMATCH'),
+                 ('missing_reason', 'METRIC_AVAILABILITY_REASON'),
+                 ('unknown_reason', 'METRIC_AVAILABILITY_REASON'),
+                 ('body_and_reason', 'METRIC_AVAILABILITY_REASON')]
+        for mutation, code in cases:
+            resources = copy.deepcopy(fixture[6]); endpoint, row = self.storage_row(resources)
+            if mutation == 'different_storage':
+                row['metrics']['storage']['counters']['flush_file_write_bytes'] = T.available(27)
+            elif mutation == 'missing_metrics':
+                row.update(metrics=None, metrics_unavailable_reason='REQUEST_TIMEOUT')
+            elif mutation in ['missing_reason', 'unknown_reason']:
+                row.update(health=None, health_unavailable_reason=None if mutation == 'missing_reason' else CANARY.decode())
+            else:
+                row['metrics_unavailable_reason'] = 'REQUEST_UNAVAILABLE'
+            with self.subTest(mutation=mutation):
+                self.expect(code, self.project, fixture, resources)
+
+    def test_unknown_storage_mapping_members_and_strings_cannot_enter_public_projection(self):
+        fixture = self.fixture()
+        paths = [(), ('clock',), ('clock', 'process'), ('members', 0), ('samples', 1),
+                 ('samples', 1, 'endpoints', 0), ('samples', 1, 'endpoints', 0, 'storage'),
+                 ('samples', 1, 'endpoints', 0, 'storage', 'counters', 'flush_run_us')]
+        for path in paths:
+            resources = copy.deepcopy(fixture[6]); target = resources['storage_observations']
+            for part in path:
+                target = target[part]
+            target['private_unknown'] = CANARY.decode()
+            with self.subTest(path=path), self.assertRaises((X.Failure, X.M.Invalid)) as failure:
+                self.project(fixture, resources)
+            self.assertNotIn(CANARY.decode(), str(failure.exception))
+        bundle = self.bundle(fixture)
+        self.assertTrue(all(CANARY not in value for value in bundle.values()))
+
+    def test_storage_metric_round_census_clock_member_order_and_extra_fields_reject(self):
+        fixture = self.fixture()
+        for mutation, code in [('missing', 'STORAGE_METRIC_ROUND_CENSUS'), ('clock', 'STORAGE_METRIC_ROUND_CLOCK'),
+                ('order', 'STORAGE_METRIC_MEMBER_ORDER'), ('row_extra', 'OBJECT_FIELDS'), ('row_missing', 'STORAGE_ENDPOINT_CENSUS')]:
+            resources = copy.deepcopy(fixture[6]); rounds = resources['node_metric_observations']
+            if mutation == 'missing':
+                rounds.pop()
+            elif mutation == 'clock':
+                rounds[0]['elapsed_ns'] += 1
+            elif mutation == 'order':
+                rounds[0]['nodes'].reverse()
+            elif mutation == 'row_extra':
+                rounds[0]['nodes'][0]['unknown'] = CANARY.decode()
+            else:
+                rounds[0]['nodes'].pop()
+            with self.subTest(mutation=mutation):
+                self.expect(code, self.project, fixture, resources)
+
+    def test_projected_health_metric_and_transport_shapes_reject_extra_members(self):
+        fixture = self.fixture()
+        for path in [('health',), ('metrics',), ('metrics', 'transport')]:
+            resources = copy.deepcopy(fixture[6]); target = resources['node_metric_observations'][0]['nodes'][0]
+            for name in path:
+                target = target[name]
+            target['unrecognized'] = CANARY.decode()
+            with self.subTest(path=path):
+                self.expect('OBJECT_FIELDS', self.project, fixture, resources)
+
+    def test_storage_driver_phase_census_and_fixed_collection_failure_reject(self):
+        fixture = self.fixture()
+        for mutation in ['before', 'after', 'start', 'finish', 'failure']:
+            resources = copy.deepcopy(fixture[6]); value = resources['storage_observations']
+            if mutation in ['before', 'after']:
+                value['samples'][0 if mutation == 'before' else -1]['phase'] = 'periodic'
+            elif mutation in ['start', 'finish']:
+                value['driver_started_ns' if mutation == 'start' else 'driver_finished_ns'] = None
+                if mutation == 'start':
+                    value['driver_finished_ns'] = None
+            else:
+                value['failure_codes'] = ['STORAGE_COLLECTION_INVALID']
+            with self.subTest(mutation=mutation):
+                self.expect('STORAGE_COMPLETE_DRIVER_CENSUS', self.project, fixture, resources)
+        for codes in [['STORAGE_FINAL_COLLECTION_INVALID'],
+                      ['STORAGE_COLLECTION_INVALID', 'STORAGE_FINAL_COLLECTION_INVALID']]:
+            resources = copy.deepcopy(fixture[6]); resources['storage_observations']['failure_codes'] = codes
+            self.expect('STORAGE_COMPLETE_DRIVER_CENSUS', self.project, fixture, resources)
+        resources['storage_observations']['failure_codes'] = ['STORAGE_COLLECTION_INVALID'] * 2
+        self.expect('STORAGE_DUPLICATE_FAILURE_CODE', self.project, fixture, resources)
+
+    def test_storage_absolute_origin_driver_and_replay_containment_reject_forgery(self):
+        fixture = self.fixture()
+        for mutation, code in [('origin', 'STORAGE_ORIGIN_LIFECYCLE_BINDING'),
+                ('start', 'STORAGE_DRIVER_START_BINDING'), ('finish', 'STORAGE_DRIVER_FINISH_BINDING'),
+                ('before', 'STORAGE_BEFORE_DRIVER_BINDING'), ('after', 'STORAGE_AFTER_DRIVER_BINDING'),
+                ('replay', 'STORAGE_REPLAY_BOUND_REQUIRED')]:
+            resources, supervisor = copy.deepcopy(fixture[6]), copy.deepcopy(fixture[2])
+            value = resources['storage_observations']
+            if mutation == 'origin':
+                value['clock']['origin_monotonic_ns'] = '0'
+            elif mutation == 'start':
+                value['driver_started_ns'] = str(3 * NS)
+            elif mutation == 'finish':
+                value['driver_finished_ns'] = str(48 * NS)
+            elif mutation == 'before':
+                self.shift_sweep(resources, 0, 18 * NS // 10)
+            elif mutation == 'after':
+                self.shift_sweep(resources, -1, 48 * NS)
+            else:
+                for obj in (resources, supervisor):
+                    obj['lifecycle_task_io']['direct_children'][-1]['phase'] = 'teardown'
+            with self.subTest(mutation=mutation):
+                self.expect(code, self.project, fixture, resources, supervisor)
+
+    def test_storage_sample_count_and_duration_caps_are_finite(self):
+        fixture = self.fixture(); resources = copy.deepcopy(fixture[6])
+        resources['storage_observations']['samples'] *= 69
+        self.expect('LIST_BOUND', self.project, fixture, resources)
+        resources = copy.deepcopy(fixture[6])
+        resources['storage_observations']['samples'][1]['finished_ns'] = str(38 * NS)
+        self.expect('STORAGE_SWEEP_CLOCK_OR_BOUND', self.project, fixture, resources)
+
+    def test_storage_driver_grace_and_checked_absolute_addition_have_distinct_bounds(self):
+        fixture = self.fixture(); resources = copy.deepcopy(fixture[6])
+        resources['storage_observations']['driver_finished_ns'] = str(1045 * NS + 1)
+        self.expect('STORAGE_DRIVER_BUDGET', self.project, fixture, resources)
+        resources['storage_observations']['driver_finished_ns'] = str(X.M.U64_MAX)
+        self.expect('STORAGE_ABSOLUTE_CLOCK_OVERFLOW', self.project, fixture, resources)
+        resources, supervisor = copy.deepcopy(fixture[6]), copy.deepcopy(fixture[2])
+        # Move only the replay start later, retaining the same completed child.
+        # This isolates the32s final collection grace from the replay gate.
+        for obj in (resources, supervisor):
+            replay = obj['lifecycle_task_io']['direct_children'][-1]
+            replay.update(launch_started_ns=85 * NS, launch_observed_ns=85 * NS + 1)
+        self.shift_sweep(resources, -1, 81 * NS)
+        self.expect('STORAGE_AFTER_DRIVER_BINDING', self.project, fixture, resources, supervisor)
+
+    def test_storage_request_order_and_node_lifetime_are_checked(self):
+        fixture = self.fixture(); resources = copy.deepcopy(fixture[6])
+        endpoint = resources['storage_observations']['samples'][0]['endpoints'][1]
+        endpoint['request_started_ns'] = str(NS)
+        self.expect('STORAGE_REQUEST_SWEEP_BINDING', self.project, fixture, resources)
+        resources, supervisor = copy.deepcopy(fixture[6]), copy.deepcopy(fixture[2])
+        for obj in (resources, supervisor):
+            obj['lifecycle_task_io']['direct_children'][0].update(terminal_observed_ns=40 * NS, wait_finished_ns=40 * NS + 1)
+        self.expect('STORAGE_REQUEST_NODE_LIFETIME', self.project, fixture, resources, supervisor)
+
+    def test_generated_and_process_history_hashes_are_bound_in_candidate(self):
+        fixture = self.fixture(); result = X.H.parse(self.bundle(fixture)['identity.json'])
+        for name, path in [('generated_public', fixture[0].path / 'generated-public.json'),
+                ('process_history', fixture[0].path / 'processes.json'), ('driver_process', fixture[1] / 'process.json')]:
+            self.assertEqual(result['input_sha256'][name], X.S.sha(path))
+        path = fixture[0].path / 'generated-public.json'
+        original = X.S.read_json(path, private=True); value = copy.deepcopy(original)
+        value['validators'][0]['libp2p_peer_id'] = T.context(1)['transport_peer_id']
+        self.put(path, value)
+        self.expect('STORAGE_GENERATED_FILE_CHANGED', self.bundle, fixture)
+        self.put(path, original)
+        path = fixture[0].path / 'processes.json'; value = X.S.read_json(path, private=True)
+        value['manifest_sha256'] = '0' * 64
+        self.put(path, value)
+        self.expect('STORAGE_PROCESS_HISTORY_CONTEXT', self.bundle, fixture)
+
+    def test_storage_generated_readback_change_refuses_candidate_before_projection(self):
+        fixture = self.fixture(); path = fixture[0].path / 'generated-public.json'
+        original, reads = X.storage_input, []
+        def changed(candidate, maximum):
+            value, digest = original(candidate, maximum)
+            if Path(candidate) == path:
+                reads.append(candidate)
+                if len(reads) == 1:
+                    self.put(path, value | {'public_fixture_readback_change': True})
+            return value, digest
+        with patch.object(X, 'storage_input', side_effect=changed):
+            self.expect('STORAGE_INPUT_READBACK_CHANGED', self.bundle, fixture)
+        self.assertEqual(len(reads), 2)
+
+    def test_new_storage_identity_inputs_never_use_unbounded_path_hashing(self):
+        fixture = self.fixture()
+        paths = {fixture[0].path / name for name in ('generated-public.json', 'processes.json')}
+        paths.add(fixture[1] / 'process.json')
+        original = X.S.sha
+        def bounded_only(path):
+            if Path(path) in paths:
+                raise AssertionError('UNBOUNDED_STORAGE_IDENTITY_HASH')
+            return original(path)
+        with patch.object(X.S, 'sha', side_effect=bounded_only):
+            bundle = self.bundle(fixture)
+        self.assertEqual(set(bundle), X.PAYLOADS)
+
+    def test_storage_input_hash_and_decode_share_capped_bytes_after_metadata_growth(self):
+        path = self.put('bounded-identity.json', {'public': 'fixture'})
+        raw = path.read_bytes()
+        value, digest = X.storage_input(path, len(raw))
+        self.assertEqual(value, {'public': 'fixture'})
+        self.assertEqual(digest, X.sha(raw))
+        self.expect('STORAGE_INPUT_BOUND', X.storage_input, path, len(raw) - 1)
+        original = os.fstat
+        def stale_size(fd):
+            info = original(fd)
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid, st_size=0)
+        with patch.object(X.os, 'fstat', side_effect=stale_size):
+            self.expect('STORAGE_INPUT_BOUND', X.storage_input, path, len(raw) - 1)
+
+    def test_storage_input_refuses_symlink_fifo_and_nonprivate_files_without_blocking(self):
+        path = self.put('public-identity.json', {'public': True})
+        symlink = self.base / 'identity-link'; symlink.symlink_to(path)
+        self.expect('STORAGE_INPUT_READ', X.storage_input, symlink, 1024)
+        fifo = self.base / 'identity-fifo'; os.mkfifo(fifo, 0o600)
+        self.expect('STORAGE_INPUT_PRIVATE_REGULAR_FILE', X.storage_input, fifo, 1024)
+        path.chmod(0o644)
+        self.expect('STORAGE_INPUT_PRIVATE_REGULAR_FILE', X.storage_input, path, 1024)
+
+    def test_canonical_storage_clocks_are_not_coerced_or_arbitrary_strings(self):
+        fixture = self.fixture()
+        for value in [True, 1, '01', '-1', CANARY.decode(), str(1 << 64)]:
+            resources = copy.deepcopy(fixture[6])
+            resources['storage_observations']['samples'][0]['started_ns'] = value
+            with self.subTest(value_type=type(value).__name__), self.assertRaises(X.M.Invalid) as failure:
+                self.project(fixture, resources)
+            self.assertNotIn(CANARY.decode(), str(failure.exception))
+
+    def test_ram_only_property_and_each_kernel_snapshot_are_mandatory(self):
+        fixture = self.fixture()
+        for location in ['property', 'before', 'sample']:
+            resources, supervisor = copy.deepcopy(fixture[6]), copy.deepcopy(fixture[2])
+            if location == 'property':
+                supervisor['resource_contract_before']['properties']['MemorySwapMax'] = 'infinity'
+            else:
+                target = supervisor['resource_contract_before']['swap'] if location == 'before' else resources['process_observations'][0]['swap']
+                target['current_bytes'] = 1
+            with self.subTest(location=location):
+                self.expect('RAM_ONLY_SERVICE_PROPERTY' if location == 'property' else 'RAM_ONLY_SWAP_CONTRACT',
+                    self.project, fixture, resources, supervisor)
+        resources = copy.deepcopy(fixture[6]); del resources['process_observations'][0]['swap']
+        self.expect('OBJECT_FIELDS', self.project, fixture, resources)
+
+    def test_swap_denial_events_and_missing_peak_are_not_swap_usage_or_fake_poststop_zero(self):
+        fixture = self.fixture(); resources, supervisor = copy.deepcopy(fixture[6]), copy.deepcopy(fixture[2])
+        supervisor['resource_contract_before']['swap'].update(peak_bytes=None, events={'high': 0, 'max': 7, 'fail': 2})
+        resources['process_observations'][0]['swap'].update(peak_bytes=None, events={'high': 0, 'max': 8, 'fail': 3})
+        result = self.project(fixture, resources, supervisor)
+        self.assertIsNone(result['ram_only']['before']['peak_bytes'])
+        self.assertEqual(result['process_samples'][0]['swap']['events']['max'], 8)
+        self.assertIsNone(result['ram_only']['after_stop'])
+        self.assertEqual(result['ram_only']['after_stop_unavailable_reason'], 'NOT_RECORDED_AFTER_STOP')
+        for mutate in ['peak', 'max', 'bool', 'extra', 'event']:
+            value = self.swap()
+            if mutate == 'extra':
+                value['unknown'] = CANARY.decode()
+            elif mutate == 'event':
+                value['events']['fail'] = 1 << 64
+            else:
+                value[{'peak': 'peak_bytes', 'max': 'max_bytes', 'bool': 'current_bytes'}[mutate]] = False if mutate == 'bool' else 1
+            with self.subTest(mutate=mutate), self.assertRaises(X.Failure):
+                X.swap_projection(value)
 
     def lifecycle(self):
         fixture = self.fixture()

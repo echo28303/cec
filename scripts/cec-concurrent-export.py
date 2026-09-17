@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import time
 import uuid
@@ -23,10 +24,12 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT.parent / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', 'd415dafcebc3cd1ac282b7ec26e03a771870c143853dff1cbd642b1a45a0b1a4'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', 'e7622f7965586fdb886a0ddec7fe0db9ebd572e8a6d63828350b8de726b5e7be'),
     'summary': ('scripts/cec-benchmark-summary.py', '25b4881d39f14103999d31c638b686c659a634e5772a0b157c7955d2c719b721'),
     'load_summary': ('scripts/cec-load-summary.py', 'd7c01d802162b91bd981f0c9cfefe46346c5a5a06dd07efb0a7b512784269f4c'),
     'load_export': ('scripts/cec-load-export.py', 'cfb7cf9b66ff0b223fb31dad055954f9af6a839eb067d6ea7fccc89933542c36'),
+    'storage': ('scripts/cec-storage-metrics.py', 'd80ddff732912fc07801b5c3f9d3f318c97c317d3dc8633b9537ffb84b9dc784'),
+    'sampler': ('scripts/cec-bench-storage.py', 'ac76f718e4579f6b2ab59ab72cbe71e8078a2eb228391404ad3d728dface2077'),
 }
 TEMPLATE_SHA = '21ebcb29004d5ab4b5c88fe2718849888d64e7cbe420191df41087d1f19049f6'
 
@@ -42,7 +45,7 @@ def module(name):
     return value
 
 
-S, H, L, E = [module(name) for name in PINS]
+S, H, L, E, M, C = [module(name) for name in PINS]
 require, Failure = H.require, H.Invalid
 keys, integer, boolean, digest_value, sequence = H.keys, H.integer, H.boolean, H.digest_value, H.sequence
 encode, sha = H.encode, H.sha
@@ -59,6 +62,13 @@ PHASES = {'history_height_hint', 'shared_cli_history_refresh', 'shared_native_re
 PHASE_CODES = {'RESPONSE', 'UNAVAILABLE', 'RETURNED', 'FAILED', 'VERIFIED', 'ACKNOWLEDGED',
     'WAITING_VERIFIED_ANCHOR', 'SPENDABLE', 'NOT_SPENDABLE', 'COMPLETE', 'PENDING'}
 ARTIFACTS = {'reserve_certificate', 'receipt_reserve_certificate', 'receipt_publish_certificate', 'receipt'}
+STORAGE_SCOPE = ('Authenticated CEC RocksDB samples before and after the whole driver, including setup, warmup and drain; '
+    'excludes replay, teardown and physical-device attribution. Periodic sweeps and per-node request brackets are sequential, not simultaneous.')
+METRIC_REASONS = M.REQUEST_REASONS | {'PROCESS_UNOBSERVED', 'PROCESS_CHANGED'}
+require(C.SCOPE == STORAGE_SCOPE and C.PROJECTION_SHA == PINS['storage'][1]
+    and S.STORAGE_SAMPLER_SHA == PINS['sampler'][1] and C.REASONS == METRIC_REASONS
+    and (C.MAX_SAMPLES, C.PERIOD_NS, C.SWEEP_NS, C.FINAL_GRACE_NS) == (204, 5000000000, 30000000000, 32000000000)
+    and (S.DRIVER_SECONDS, S.CLEANUP_SECONDS) == (1000, 45), 'REVIEWED_STORAGE_BOUND_CONTRACT')
 LIMITATIONS = [
     'Excluded finite calibration: one warmup, twelve scheduled arrivals at five-second spacing, individual120s cutoffs. Not steady-state, capacity, a mode comparison or A5.',
     'PASS means complete bounded evidence collection, not that all twelve actions succeeded. Late clocks are retained and censored; no timeout unlocks an input.',
@@ -69,7 +79,8 @@ LIMITATIONS = [
     'Recipient primitive is unavailable as a matched per-payment native-verification interval; shared-history and explicit per-target phase durations remain separate raw observations.',
     'One Rust monotonic origin covers command, role and delivery clocks. Supervisor resource clocks have another origin and are never subtracted from Rust clocks.',
     'CPU is whole dedicated service before preparation through after replay/teardown, including setup/warmup. Sampled RSS is not an exact simultaneous peak.',
-    'Lifecycle task I/O has its own wait census and interval. Per-node/network 512-byte rusage units, final parent task byte counters, device-layer cgroup IO and retained file sizes are distinct. Physical network bytes, SSD writes, per-note physical writes and compaction remain unmeasured.',
+    'Lifecycle task I/O has its own wait census and interval. Per-node/network 512-byte rusage units, final parent task byte counters, device-layer cgroup IO and retained file sizes are distinct. Physical network bytes, SSD writes and per-note physical writes remain unmeasured.',
+    'Storage compaction telemetry is CEC RocksDB accounting only, over individually bracketed whole-driver endpoints including setup/warmup/drain and excluding later replay/shutdown. Missing/restarted/decreasing endpoints remain null; no common Rust-clock steady interval, successful-job count or physical write attribution is inferred.',
     'The JSON tool binds existing native verification and full signed replay; it does not execute a verifier. Failed/incomplete collections unsupported by this first projector are refused and retained privately.',
     'Candidate preparation performs no secret scan. Combined export scans node/native/transport/metrics/wrapping patterns only; both disjoint13-wallet actual-derived scans remain mandatory and separate.',
 ]
@@ -327,6 +338,18 @@ def service_sample(value, nullable=False, io_unavailable=False):
     return result
 
 
+def swap_projection(value):
+    """Effective RAM-only kernel controls, not an inference from no allocation."""
+    keys(value, ('max_bytes', 'current_bytes', 'peak_bytes', 'events'))
+    keys(value['events'], ('high', 'max', 'fail'))
+    result = {name: integer(value[name], nullable=name == 'peak_bytes')
+              for name in ('max_bytes', 'current_bytes', 'peak_bytes')}
+    require(result['max_bytes'] == result['current_bytes'] == 0
+            and result['peak_bytes'] in (None, 0), 'RAM_ONLY_SWAP_CONTRACT')
+    result['events'] = {name: integer(value['events'][name]) for name in ('high', 'max', 'fail')}
+    return result
+
+
 ACCOUNTING_REASONS = {
     'ACCOUNTING_START_IDENTITY_INCOMPLETE', 'ACCOUNTING_EXIT_OBSERVATION_INCOMPLETE',
     'ACCOUNTING_CHILD_REAP_MISSING', 'ACCOUNTING_UNKNOWN_ADOPTED_CHILD',
@@ -517,10 +540,201 @@ def task_io_scopes(lifecycle, supervisor):
         'semantics': 'Raw rusage input/output units approximate 512 task-accounted bytes each. They are not physical device or SSD writes, and are not a measured-payment interval.'}
 
 
-def resource_projection(value, supervisor, manifest):
+def storage_contexts(manifest, generated):
+    """Project identities from hash-bound generator/manifest inputs, never telemetry."""
+    require(generated['schema'] == 'cec-lab-generated-v0'
+        and all(generated[name] == manifest[name] for name in ('mode', 'config_hash_hex', 'profile_id_hex')),
+        'STORAGE_GENERATED_CONTEXT')
+    roster, public = sequence(manifest['validators'], 4), sequence(generated['validators'], 4)
+    require(len(roster) == len(public) == 4
+        and [row['operator_id'] for row in roster] == [row['operator_id'] for row in public],
+        'STORAGE_GENERATED_ROSTER')
+    return [M.context({'run_id': manifest['run_id'], 'mode': manifest['mode'],
+        'network_id_hex': generated['network_id_hex'], 'config_hash_hex': manifest['config_hash_hex'],
+        'profile_id_hex': manifest['profile_id_hex'], 'transport_peer_id': peer['libp2p_peer_id'],
+        'native_engine_node_id': member['engine_node_id']}) for member, peer in zip(roster, public)]
+
+
+def storage_process_binding(supervisor, lifecycle, samples, manifest, inputs):
+    """Join telemetry to the retained service, process history and wait census."""
+    process = inputs['driver_process']
+    driver = next(row for row in lifecycle['direct_children'] if row['role'] == 'driver')
+    require(process['state'] == 'TERMINAL' and type(process['exit_code']) is int
+            and process['exit_code'] == driver['exit_code'] == supervisor['driver_exit_code']
+            and integer(process['pid']) == driver['pid'] and integer(process['start_ticks']) == driver['start_ticks']
+            and process['cleanup']['live_members_after'] == [] and process['cleanup']['errors'] == [],
+            'ACCOUNTING_DRIVER_PROCESS_BINDING')
+    boot = M.identifier(process['boot_id'], r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+    history = sequence(inputs['process_history'], 10000)
+    nodes = [row for row in lifecycle['direct_children'] if row['role'] == 'node']
+    require(len(nodes) == 4 and sorted(row['validator_index'] for row in nodes) == list(range(4)),
+            'STORAGE_NODE_LIFECYCLE_CENSUS')
+    owners = []
+    for index, member in enumerate(manifest['validators']):
+        node = next(row for row in nodes if row['validator_index'] == index)
+        matching = [row for row in history if row['kind'] == 'node' and row['operator'] == member['operator_id']]
+        require(len(matching) == 1, 'STORAGE_NODE_PROCESS_CENSUS')
+        held = matching[0]
+        owner = M.process({'pid': str(integer(held['pid'])), 'start_ticks': held['start_ticks'], 'boot_id': held['boot_id']})
+        require(owner == {'pid': str(node['pid']), 'start_ticks': str(node['start_ticks']), 'boot_id': boot},
+                'STORAGE_NODE_PROCESS_BINDING')
+        owners.append(owner)
+    require(samples, 'STORAGE_SUPERVISOR_OBSERVATIONS_REQUIRED')
+    main = supervisor['resource_contract_before']['properties']['MainPID']
+    require(M.u64(main) > 0, 'STORAGE_SERVICE_MAINPID')
+    first = samples[0]['supervisor_process']
+    observer = M.process({'pid': main, 'start_ticks': str(first['start_ticks']), 'boot_id': boot})
+    require(all(row['supervisor_process']['pid'] == int(main)
+                and row['supervisor_process']['start_ticks'] == first['start_ticks'] for row in samples)
+        and all(row['pid'] != int(main) for row in lifecycle['direct_children']),
+        'STORAGE_SUPERVISOR_PROCESS_BINDING')
+    for sample in samples:
+        for row in sample['nodes']:
+            if row['kind'] == 'node' and row['recorded_primary']:
+                owner = owners[row['validator_index']]
+                require(str(row['pid']) == owner['pid'] and str(row['start_ticks']) == owner['start_ticks'],
+                        'STORAGE_SAMPLED_NODE_BINDING')
+    return owners, observer, driver
+
+
+def storage_dataset(value, metric_rounds, supervisor, lifecycle, process_samples, manifest, inputs):
+    keys(inputs, ('generated_public', 'process_history', 'driver_process'))
+    keys(value, ('schema', 'clock', 'scope', 'members', 'samples', 'driver_started_ns',
+                 'driver_finished_ns', 'failure_codes'))
+    require(value['schema'] == 'cec-benchmark-storage-observations-v1' and value['scope'] == STORAGE_SCOPE,
+            'STORAGE_DATASET_SCHEMA')
+    contexts = storage_contexts(manifest, inputs['generated_public'])
+    owners, observer, driver = storage_process_binding(supervisor, lifecycle, process_samples, manifest, inputs)
+    observed_clock = M.clock(value['clock'])
+    require(observed_clock['process'] == observer, 'STORAGE_CLOCK_PROCESS_BINDING')
+    origin = M.u64(observed_clock['origin_monotonic_ns'])
+    def absolute(offset):
+        total = origin + M.u64(offset)
+        require(total <= M.U64_MAX, 'STORAGE_ABSOLUTE_CLOCK_OVERFLOW')
+        return total
+    require(lifecycle['before']['finished_ns'] <= origin <= driver['launch_started_ns'], 'STORAGE_ORIGIN_LIFECYCLE_BINDING')
+    started, finished = value['driver_started_ns'], value['driver_finished_ns']
+    if started is not None:
+        require(absolute(started) <= driver['launch_started_ns'], 'STORAGE_DRIVER_START_BINDING')
+        require(M.u64(started) <= S.DRIVER_SECONDS * 1000000000, 'STORAGE_DRIVER_BUDGET')
+    if finished is not None:
+        require(started is not None and M.u64(started) <= M.u64(finished)
+                and driver['wait_finished_ns'] <= absolute(finished), 'STORAGE_DRIVER_FINISH_BINDING')
+        require(M.u64(finished) <= (S.DRIVER_SECONDS + S.CLEANUP_SECONDS) * 1000000000,
+                'STORAGE_DRIVER_BUDGET')
+    for sample in process_samples:
+        require(driver['launch_started_ns'] <= absolute(str(sample['elapsed_ns']))
+                <= absolute(str(sample['sample_finished_elapsed_ns'])) <= driver['wait_finished_ns'],
+                'STORAGE_PROCESS_ORIGIN_BINDING')
+        require(sample['sample_finished_elapsed_ns'] <= S.DRIVER_SECONDS * 1000000000, 'STORAGE_DRIVER_BUDGET')
+    declared = sequence(value['members'], 4)
+    require(len(declared) == 4, 'STORAGE_MEMBER_CENSUS')
+    safe_members = []
+    for index, (member, ctx, owner, roster) in enumerate(zip(declared, contexts, owners, manifest['validators'])):
+        keys(member, ('validator_index', 'validator_id', 'expected_context', 'expected_process'))
+        require(M.u64(member['validator_index']) == index and member['validator_id'] == roster['operator_id'],
+                'STORAGE_DECLARED_MEMBER_BINDING')
+        require(M.context(member['expected_context']) == ctx, 'STORAGE_DECLARED_CONTEXT_BINDING')
+        require(M.process(member['expected_process']) == owner, 'STORAGE_DECLARED_PROCESS_BINDING')
+        safe_members.append({'validator_index': str(index), 'validator_id': member['validator_id'],
+                             'expected_context': ctx, 'expected_process': owner})
+    failures = [label(item, {'STORAGE_COLLECTION_INVALID', 'STORAGE_FINAL_COLLECTION_INVALID'})
+                for item in sequence(value['failure_codes'], 2)]
+    require(len(failures) == len(set(failures)), 'STORAGE_DUPLICATE_FAILURE_CODE')
+    samples = sequence(value['samples'], 204)
+    rounds = sequence(metric_rounds, 204)
+    require(len(samples) == len(rounds), 'STORAGE_METRIC_ROUND_CENSUS')
+    phases = [sample['phase'] for sample in samples]
+    if supervisor['status'] == 'PASS':
+        require(not failures and started is not None and finished is not None
+                and len(samples) >= 2 and phases == ['before_driver'] + ['periodic'] * (len(samples)-2) + ['after_driver'],
+                'STORAGE_COMPLETE_DRIVER_CENSUS')
+    require(phases.count('before_driver') <= 1 and phases.count('after_driver') <= 1, 'STORAGE_DUPLICATE_ENDPOINT_PHASE')
+    replay = [row['launch_started_ns'] for row in lifecycle['direct_children'] if row['phase'] == 'replay']
+    if supervisor['status'] == 'PASS':
+        require(replay, 'STORAGE_REPLAY_BOUND_REQUIRED')
+    safe, previous = [], 0
+    endpoints_by_phase = {}
+    for sweep, metric_round in zip(samples, rounds):
+        keys(sweep, ('phase', 'started_ns', 'finished_ns', 'endpoints'))
+        phase_name = label(sweep['phase'], {'before_driver', 'periodic', 'after_driver'})
+        begin, end = M.u64(sweep['started_ns']), M.u64(sweep['finished_ns'])
+        require(previous <= begin <= end and end-begin <= 30000000000, 'STORAGE_SWEEP_CLOCK_OR_BOUND')
+        if phase_name == 'periodic':
+            require(begin >= previous + 5000000000, 'STORAGE_PERIODIC_CADENCE')
+        previous = end
+        absolute_begin, absolute_end = absolute(sweep['started_ns']), absolute(sweep['finished_ns'])
+        require(lifecycle['before']['finished_ns'] <= absolute_begin
+                and lifecycle['after'] is not None and absolute_end <= lifecycle['after']['started_ns'],
+                'STORAGE_SWEEP_LIFECYCLE_BOUND')
+        if phase_name == 'before_driver':
+            require(started is not None and end <= M.u64(started)
+                    and absolute_end <= driver['launch_started_ns'], 'STORAGE_BEFORE_DRIVER_BINDING')
+        elif phase_name == 'after_driver':
+            require(finished is not None and begin >= M.u64(finished)
+                    and absolute_begin >= driver['wait_finished_ns']
+                    and end-M.u64(finished) <= 32000000000
+                    and (not replay or absolute_end <= min(replay)), 'STORAGE_AFTER_DRIVER_BINDING')
+        else:
+            require(started is not None and finished is not None
+                    and M.u64(started) <= begin <= end <= M.u64(finished)
+                    and end <= S.DRIVER_SECONDS * 1000000000, 'STORAGE_PERIODIC_DRIVER_BINDING')
+        keys(metric_round, ('elapsed_ns', 'nodes', 'sample_finished_elapsed_ns'))
+        require(integer(metric_round['elapsed_ns']) == begin
+                and integer(metric_round['sample_finished_elapsed_ns']) == end, 'STORAGE_METRIC_ROUND_CLOCK')
+        raw_endpoints, raw_rows = sequence(sweep['endpoints'], 4), sequence(metric_round['nodes'], 4)
+        require(len(raw_endpoints) == len(raw_rows) == 4, 'STORAGE_ENDPOINT_CENSUS')
+        projected_endpoints, request_end = [], begin
+        for index, (endpoint, row) in enumerate(zip(raw_endpoints, raw_rows)):
+            keys(row, ('operator_id', 'health', 'metrics', 'health_unavailable_reason', 'metrics_unavailable_reason'))
+            require(row['operator_id'] == manifest['validators'][index]['operator_id'], 'STORAGE_METRIC_MEMBER_ORDER')
+            for name in ('health', 'metrics'):
+                reason = row[name + '_unavailable_reason']
+                require((row[name] is not None and reason is None)
+                        or (row[name] is None and type(reason) is str and reason in METRIC_REASONS),
+                        'METRIC_AVAILABILITY_REASON')
+            projected = M.project_endpoint(endpoint, contexts[index], owners[index], observed_clock)
+            request_begin = M.u64(projected['request_started_ns'])
+            request_finish = M.u64(projected['request_finished_ns'])
+            require(request_end <= request_begin <= request_finish <= end, 'STORAGE_REQUEST_SWEEP_BINDING')
+            request_end = request_finish
+            node = next(node for node in lifecycle['direct_children']
+                        if node['role'] == 'node' and node['validator_index'] == index)
+            if projected['status'] == 'OBSERVED':
+                require(node['launch_observed_ns'] <= absolute(projected['request_started_ns'])
+                        and absolute(projected['request_finished_ns']) <= node['terminal_observed_ns'],
+                        'STORAGE_REQUEST_NODE_LIFETIME')
+            if row['metrics'] is not None:
+                require(projected['status'] == 'OBSERVED' and row['metrics']['storage'] == projected['storage'],
+                        'STORAGE_RESPONSE_DATASET_MISMATCH')
+            else:
+                require(projected['status'] == 'UNAVAILABLE'
+                        and row['metrics_unavailable_reason'] in {
+                            projected['request_unavailable_reason'], projected['unavailable_reason']},
+                        'STORAGE_RESPONSE_UNAVAILABLE_MISMATCH')
+            # Reconstruct the exact allowed raw endpoint rather than copying
+            # arbitrary fields or accepting an unverified derived delta.
+            projected_endpoints.append({'schema': 'cec-storage-endpoint-v1', 'clock': projected['clock'],
+                **{key: projected[key] for key in ('request_started_ns', 'request_finished_ns',
+                                                  'process_before', 'process_after', 'storage')},
+                'unavailable_reason': projected['request_unavailable_reason']})
+        safe.append({'phase': phase_name, 'started_ns': str(begin), 'finished_ns': str(end), 'endpoints': projected_endpoints})
+        if phase_name != 'periodic':
+            endpoints_by_phase[phase_name] = projected_endpoints
+    before = endpoints_by_phase.get('before_driver', [None] * 4)
+    after = endpoints_by_phase.get('after_driver', [None] * 4)
+    aggregate = M.aggregate_four([{**member, 'before': before[index], 'after': after[index]}
+                                 for index, member in enumerate(safe_members)], observed_clock)
+    return {'schema': 'cec-benchmark-storage-observations-v1', 'clock': observed_clock, 'scope': STORAGE_SCOPE,
+        'members': safe_members, 'samples': safe, 'driver_started_ns': started, 'driver_finished_ns': finished,
+        'failure_codes': failures}, {'schema': 'cec-concurrent-compaction-activity-v1',
+        'source': 'storage_observations', 'scope': M.NETWORK_SCOPE, 'aggregate': aggregate}
+
+
+def resource_projection(value, supervisor, manifest, *, storage_inputs):
     keys(value, ('schema', 'run_id', 'scope', 'cgroup_io_mode', 'process_observations', 'node_metric_observations',
-                 'clock_ticks_per_second', 'storage_before', 'limitations', 'lifecycle_task_io'))
-    require(value['schema'] == 'cec-concurrent-resource-observations-v3' and value['run_id'] == manifest['run_id']
+                 'clock_ticks_per_second', 'storage_before', 'limitations', 'lifecycle_task_io', 'storage_observations'))
+    require(value['schema'] == 'cec-concurrent-resource-observations-v4' and value['run_id'] == manifest['run_id']
         and value['cgroup_io_mode'] == supervisor['cgroup_io_mode'], 'RESOURCE_CONTEXT')
     lifecycle = lifecycle_projection(value['lifecycle_task_io'])
     require(value['lifecycle_task_io'] == supervisor['lifecycle_task_io'], 'ACCOUNTING_RESULT_RESOURCE_MISMATCH')
@@ -528,6 +742,8 @@ def resource_projection(value, supervisor, manifest):
     scopes = task_io_scopes(lifecycle, supervisor)
     io_mode = value['cgroup_io_mode']
     io_before = io_declaration(supervisor['resource_contract_before']['cgroup_io'], io_mode)
+    require(supervisor['resource_contract_before']['properties'].get('MemorySwapMax') == '0', 'RAM_ONLY_SERVICE_PROPERTY')
+    swap_before = swap_projection(supervisor['resource_contract_before']['swap'])
     members = [item['operator_id'] for item in manifest['validators']]
     samples = []
     def proc(item, node=False):
@@ -546,7 +762,7 @@ def resource_projection(value, supervisor, manifest):
     previous = 0
     for sample in sequence(value['process_observations'], 1008):
         keys(sample, ('elapsed_ns', 'nodes', 'driver_processes', 'supervisor_process', 'affinity_observations', 'cgroup_io',
-                     'service_sample', 'sample_finished_elapsed_ns'))
+                     'service_sample', 'sample_finished_elapsed_ns', 'swap'))
         begin, end = integer(sample['elapsed_ns']), integer(sample['sample_finished_elapsed_ns'])
         require(previous <= begin <= end, 'RESOURCE_SAMPLE_CLOCK'); previous = begin
         row = {'elapsed_ns': begin, 'sample_finished_elapsed_ns': end,
@@ -555,6 +771,7 @@ def resource_projection(value, supervisor, manifest):
             'supervisor_process': proc(sample['supervisor_process']),
             'cgroup_io': io_declaration(sample['cgroup_io'], io_mode),
             'service_sample': service_sample(sample['service_sample'], io_unavailable=io_mode == 'unavailable'),
+            'swap': swap_projection(sample['swap']),
             'affinity_observations': []}
         for item in sequence(sample['affinity_observations'], 256):
             keys(item, ('pid', 'start_ticks', 'threads'))
@@ -566,28 +783,37 @@ def resource_projection(value, supervisor, manifest):
                 threads.append({'tid': integer(thread['tid']), 'allowed': cpus})
             row['affinity_observations'].append({'pid': integer(item['pid']), 'start_ticks': integer(item['start_ticks']), 'threads': threads})
         samples.append(row)
+    storage_observations, compaction = storage_dataset(value['storage_observations'], value['node_metric_observations'],
+        supervisor, lifecycle, samples, manifest, storage_inputs)
+    expected_contexts = storage_contexts(manifest, storage_inputs['generated_public'])
     metrics = []
     for sample in sequence(value['node_metric_observations'], 1008):
         keys(sample, ('elapsed_ns', 'nodes', 'sample_finished_elapsed_ns'))
         require(integer(sample['elapsed_ns']) <= integer(sample['sample_finished_elapsed_ns']), 'METRIC_SAMPLE_CLOCK')
         rows, seen = [], set()
         for item in sequence(sample['nodes'], 4):
-            keys(item, ('operator_id', 'health', 'metrics'))
+            keys(item, ('operator_id', 'health', 'metrics', 'health_unavailable_reason', 'metrics_unavailable_reason'))
             require(item['operator_id'] in members and item['operator_id'] not in seen, 'METRIC_ROSTER')
             seen.add(item['operator_id'])
-            row = {'validator_index': members.index(item['operator_id']), 'health': None, 'metrics': None}
+            row = {'validator_index': members.index(item['operator_id']), 'health': None, 'metrics': None,
+                'health_unavailable_reason': item['health_unavailable_reason'],
+                'metrics_unavailable_reason': item['metrics_unavailable_reason']}
             if item['health'] is not None:
                 health = item['health']
+                keys(health, ('height', 'reserve_count', 'reserve_budget', 'durable_sequence', 'backlog',
+                    'verification_active', 'verification_queued', 'ready', 'signing_halted', 'config_hash_hex', 'profile_id_hex'))
                 require(health['config_hash_hex'] == manifest['config_hash_hex'] and health['profile_id_hex'] == manifest['profile_id_hex'], 'METRIC_CONTEXT')
                 row['health'] = {key: integer(health[key]) for key in ('height', 'reserve_count', 'reserve_budget',
                     'durable_sequence', 'backlog', 'verification_active', 'verification_queued')}
                 row['health'].update({key: boolean(health[key]) for key in ('ready', 'signing_halted')})
             if item['metrics'] is not None:
-                require(row['health'] is not None, 'METRIC_AUTHENTICATION_CONTEXT')
                 metric = item['metrics']
+                keys(metric, ('submitted', 'rejected', 'collector_completed', 'collector_unresolved', 'transport', 'storage'))
+                keys(metric['transport'], ('logical_frame_bytes_sent', 'logical_frame_bytes_received', 'rejected'))
                 row['metrics'] = {key: integer(metric[key]) for key in ('submitted', 'rejected', 'collector_completed', 'collector_unresolved')}
                 row['metrics']['logical_frame_attempts'] = {key: integer(metric['transport'][key]) for key in
                     ('logical_frame_bytes_sent', 'logical_frame_bytes_received', 'rejected')}
+                row['metrics']['storage'] = M.project_storage(metric['storage'], expected_contexts[row['validator_index']])
             rows.append(row)
         require(len(rows) == 4, 'METRIC_POPULATION')
         metrics.append({'elapsed_ns': sample['elapsed_ns'], 'sample_finished_elapsed_ns': sample['sample_finished_elapsed_ns'], 'nodes': rows})
@@ -616,16 +842,20 @@ def resource_projection(value, supervisor, manifest):
                 require(all(row['io'][name] >= endpoint['last']['counters'][name] for name in H.IO_NAMES), 'PROCESS_IO_REGRESSION')
                 endpoint['last'] = observation; endpoint['sample_count'] += 1
                 endpoint['delta'] = {name: row['io'][name] - endpoint['first']['counters'][name] for name in H.IO_NAMES}
-    return {'schema': 'cec-concurrent-sanitized-resources-v3', 'clock_ticks_per_second': integer(value['clock_ticks_per_second'], 1000000),
+    return {'schema': 'cec-concurrent-sanitized-resources-v4', 'clock_ticks_per_second': integer(value['clock_ticks_per_second'], 1000000),
         'lifecycle_task_io': lifecycle,
         'task_io_scopes': scopes,
+        'ram_only': {'property_memory_swap_max': '0', 'before': swap_before, 'after_stop': None,
+            'after_stop_unavailable_reason': 'NOT_RECORDED_AFTER_STOP',
+            'scope': 'Effective zero-swap service control before launch and at every retained process sample. Denied swap events are counts, not used bytes. No post-stop swap gauge is inferred.'},
         'cgroup_io': io_before, 'process_io_endpoint_deltas': list(endpoints.values()),
         'process_io_scope': 'Per observed PID/start identity between actual sampled endpoint brackets only; one sample has null delta. Missing startup/exit intervals and unobserved short-lived children prevent complete device or whole-network write attribution. No sum is represented as total network writes.',
         'process_samples': samples, 'node_metric_samples': metrics, 'whole_service_before': before, 'whole_service_after': after,
+        'storage_observations': storage_observations,
         'whole_service_cpu_seconds_delta': cpu, 'storage_before': H.storage(value['storage_before'], members),
         'storage_after_stop': H.storage(supervisor.get('storage_after_stop'), members),
         'scope': 'Separate supervisor origin; complete driver including setup/warmup. Whole-service and lifecycle task counters also include startup/replay/teardown. Lifecycle excludes initialization and final telemetry/export writes. File blocks, kernel task writes and device IO are not per-note physical writes.',
-        'exact_simultaneous_peak_rss_bytes': None, 'physical_wire_bytes': None, 'compaction_activity': None}
+        'exact_simultaneous_peak_rss_bytes': None, 'physical_wire_bytes': None, 'compaction_activity': compaction}
 
 
 def aggregate(trace, setup, resources, manifest):
@@ -710,6 +940,7 @@ def aggregate(trace, setup, resources, manifest):
         'shared_phase_invocations': {name: H.quantiles(values) for name, values in shared_phase_metrics.items()},
         'warmup_scope': 'setup.json contains separate actual warmup clocks; excluded from every measured quantile/count above',
         'consensus_only_preparation_count': len(setup['consensus_only_preparation']),
+        'storage_compaction_resource': 'resources.json#/compaction_activity',
         'sustained_throughput': None, 'limitations': LIMITATIONS}
     return result, companion
 
@@ -722,6 +953,7 @@ def report(result, companion):
         '## Execution\n\nOne warmup precedes the Rust arrival origin. Each action has its own120s deadline. Raw four-role events, command offsets, delivery waits, censoring and separate supervisor resource clocks are retained.\n\n'
         '## Outcomes\n\nOriginal-schema counters and quantiles are in benchmark-result.json; raw populations, denominator definitions, pending/drain counts and observer lag are in companion.json and trace.json. '
         'resources.json records the complete exact-PID wait census, whole-execution kernel task I/O and disjoint node/engine branch rusage units. Unavailable zombie proc details are null with a fixed reason; these are not physical device writes. '
+        'It also preserves authenticated CEC RocksDB sweep endpoints and recomputed compaction counter differences, with process/epoch coverage and separate interval brackets. These include whole-driver setup/warmup/drain and exclude replay/shutdown; unavailable counters are never zero-filled. '
         'PASS does not imply every target completed. Twelve-sample p95/p99 are descriptive maxima.\n\n'
         '## Correctness and privacy checks\n\nThe frozen real driver performed monetary/certificate/target checks. Identity binds the exact successful four-node signed replay and stopped closeout. '
         'This projection performs no native verification. Private candidate: actual non-wallet and both13-wallet scans remain separate requirements.\n\n'
@@ -729,6 +961,23 @@ def report(result, companion):
         'Shared observation phases are not a matched recipient-verification primitive. All explicit limitations remain in the result and companion.\n\n'
         '## Artifacts\n\nThe exact11 payload files are hashed in files-sha256.json. Sanitized journals retain every recorded role event; free CLI diagnostic text is represented only by occurrence. '
         'No wallet key, request, address, amount, memo, plaintext note or private witness is selected. Originals and earlier candidates remain unchanged.\n').encode('ascii')
+
+
+def storage_input(path, maximum):
+    """One capped opened-file read supplies both the JSON and its exact digest."""
+    require(0 < integer(maximum, S.MAX_PUBLIC_JSON), 'STORAGE_INPUT_BOUND')
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and info.st_mode & 0o077 == 0, 'STORAGE_INPUT_PRIVATE_REGULAR_FILE')
+            require(info.st_size <= maximum, 'STORAGE_INPUT_BOUND')
+            raw = stream.read(maximum + 1)
+        require(len(raw) <= maximum, 'STORAGE_INPUT_BOUND')
+    except OSError:
+        raise Failure('STORAGE_INPUT_READ') from None
+    return H.parse(raw), sha(raw)
 
 
 def candidate_bundle(run, directory, supervisor, freezes, hashes):
@@ -755,21 +1004,29 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     setup_path = directory / 'driver/setup/trace.json'
     resource_path = directory / 'resources.json'
     setup = setup_projection(S.read_json(setup_path, private=True), trace)
-    resources = resource_projection(S.read_json(resource_path, S.MAX_RESOURCE_JSON, True), supervisor, run.manifest)
-    process_path = directory / 'process.json'
-    process = S.read_json(process_path, private=True)
-    driver = next(row for row in resources['lifecycle_task_io']['direct_children'] if row['role'] == 'driver')
-    require(process['state'] == 'TERMINAL' and type(process['exit_code']) is int
-            and process['exit_code'] == driver['exit_code'] == supervisor['driver_exit_code']
-            and integer(process['pid']) == driver['pid'] and integer(process['start_ticks']) == driver['start_ticks']
-            and process['cleanup']['live_members_after'] == [] and process['cleanup']['errors'] == [],
-            'ACCOUNTING_DRIVER_PROCESS_BINDING')
+    inputs, input_paths = {}, {}
+    for name, path in [('generated_public', run.path / 'generated-public.json'),
+                       ('process_history', run.path / 'processes.json'), ('driver_process', directory / 'process.json')]:
+        maximum = C.MAX_GENERATED if name == 'generated_public' else S.MAX_PUBLIC_JSON
+        inputs[name], hashes[name] = storage_input(path, maximum)
+        input_paths[name] = (path, maximum)
+    require(hashes['generated_public'] == digest_value(run.manifest['immutable_files_sha256']['generated-public.json']),
+            'STORAGE_GENERATED_FILE_CHANGED')
+    history = inputs['process_history']
+    keys(history, ('run_id', 'manifest_sha256', 'processes'))
+    require(history['run_id'] == run.manifest['run_id'] and history['manifest_sha256'] == run.manifest_hash,
+            'STORAGE_PROCESS_HISTORY_CONTEXT')
+    inputs['process_history'] = history['processes']
+    resources = resource_projection(S.read_json(resource_path, S.MAX_RESOURCE_JSON, True), supervisor, run.manifest,
+        storage_inputs=inputs)
     result, companion = aggregate(safe_trace, setup, resources, run.manifest)
     H.validate_original(result)
     template = ROOT.parent / 'CEC-v0-Specification-Pack/templates/experiment-report.md'
     require(S.sha(template) == TEMPLATE_SHA, 'ORIGINAL_TEMPLATE_CHANGED')
     hashes.update(driver_trace=S.sha(trace_path), driver_summary=S.sha(directory / 'driver/summary.json'),
-                  setup_trace=S.sha(setup_path), resources=S.sha(resource_path), driver_process=S.sha(process_path))
+                  setup_trace=S.sha(setup_path), resources=S.sha(resource_path))
+    require(all(storage_input(path, maximum)[1] == hashes[name] for name, (path, maximum) in input_paths.items()),
+            'STORAGE_INPUT_READBACK_CHANGED')
     bundle = {'benchmark-result.json': encode(result), 'companion.json': encode(companion), 'trace.json': encode(safe_trace),
         'setup.json': encode(setup), 'resources.json': encode(resources), 'experiment-report.md': report(result, companion)}
     for role in ROLES:

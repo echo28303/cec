@@ -36,6 +36,8 @@ GNU_TIME_SHA = '3b11dec50514a8473e9f6efa7a34d584d0657538c09988f61b72d38ad4991a10
 TASK_IO_HEADER_SHA = '74b323a2c49899d7c1a50355909cb1178671a53854272f72ed9641ec77464f01'
 OWNERSHIP_SOURCE = 'crates/cec-lab/tests/native_history_faults.py'
 OWNERSHIP_SHA = 'fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c'
+RAM_ONLY_SHA = '02e195c7c7c73809277ff6ebbda04a5ac59ef3b06a69301e4788292575f06228'
+STORAGE_SAMPLER_SHA = 'ac76f718e4579f6b2ab59ab72cbe71e8078a2eb228391404ad3d728dface2077'
 NETWORK_CPUS = frozenset(range(8))
 DRIVER_CPUS = frozenset(range(8, 12))
 ALL_CPUS = NETWORK_CPUS | DRIVER_CPUS
@@ -488,6 +490,24 @@ def load_ownership():
     return module
 
 
+def load_ram_only():
+    path = ROOT / 'scripts/cec-ram-only.py'
+    require(not path.is_symlink() and sha(path) == RAM_ONLY_SHA, 'REVIEWED_RAM_GUARD_CHANGED')
+    spec = importlib.util.spec_from_file_location('cec_concurrent_ram_only', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_storage_sampler():
+    path = ROOT / 'scripts/cec-bench-storage.py'
+    require(not path.is_symlink() and sha(path) == STORAGE_SAMPLER_SHA, 'REVIEWED_STORAGE_SAMPLER_CHANGED')
+    spec = importlib.util.spec_from_file_location('cec_concurrent_storage_sampler', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def process_identity(record):
     # The values stay private. Terminal/guard observations may change; these
     # immutable launch fields may not, and never grant ownership by themselves.
@@ -709,7 +729,7 @@ def systemd_properties(unit, fields):
 
 def service_properties(unit):
     fields = ['Id', 'ActiveState', 'SubState', 'MainPID', 'ControlGroup', 'InvocationID',
-              'MemoryMax', 'TasksMax', 'RuntimeMaxUSec', 'TimeoutStopUSec', 'KillMode',
+              'MemoryMax', 'MemorySwapMax', 'TasksMax', 'RuntimeMaxUSec', 'TimeoutStopUSec', 'KillMode',
               'CPUAccounting', 'MemoryAccounting', 'IOAccounting', 'CPUQuotaPerSecUSec', 'SendSIGKILL']
     return systemd_properties(unit, fields)
 
@@ -736,7 +756,8 @@ def resource_contract(unit, *, properties=None, proc=Path('/proc'), cgroups=Path
             and properties['ControlGroup'] == relative, 'USER_SERVICE_IDENTITY')
     require(isinstance(invocation, str) and re.fullmatch('[0-9a-f]{32}', invocation)
             and properties['InvocationID'] == invocation, 'SERVICE_INVOCATION_IDENTITY')
-    require(properties['MemoryMax'] == str(MEMORY) and properties['TasksMax'] == str(TASKS)
+    require(properties['MemoryMax'] == str(MEMORY) and properties.get('MemorySwapMax') == '0'
+            and properties['TasksMax'] == str(TASKS)
             and duration_us(properties['RuntimeMaxUSec']) == SERVICE_SECONDS * 1000000
             and duration_us(properties['TimeoutStopUSec']) == CLEANUP_SECONDS * 1000000
             and duration_us(properties['CPUQuotaPerSecUSec']) == 12 * 1000000
@@ -746,6 +767,10 @@ def resource_contract(unit, *, properties=None, proc=Path('/proc'), cgroups=Path
             'SERVICE_RESOURCE_SETTINGS')
     base = (cgroups / relative.lstrip('/')).resolve(strict=True)
     require(base.is_relative_to(cgroups.resolve(strict=True)), 'CGROUP_PATH')
+    try:
+        swap = load_ram_only().zero_swap_snapshot(relative, cgroups=cgroups)
+    except (OSError, ValueError):
+        raise Failure('RAM_ONLY_KERNEL_CONTRACT') from None
     controls = set(text(base.parent / 'cgroup.subtree_control').split())
     available = set(text(base.parent / 'cgroup.controllers').split())
     require({'memory', 'pids', 'cpu'} <= controls & available, 'CGROUP_CONTROLLERS_NOT_DELEGATED')
@@ -795,7 +820,8 @@ def resource_contract(unit, *, properties=None, proc=Path('/proc'), cgroups=Path
     return {'unit': unit, 'invocation_id': invocation, 'relative_path': relative,
             'cpu_enforcement': 'kernel cpu.max at12 CPU equivalents plus inherited per-group affinity; no cpuset delegation assumed',
             'controllers_available': sorted(available), 'controllers_enabled_by_parent': sorted(controls),
-            'ancestry_limits': ancestry, 'properties': properties, 'sample': sample, 'cgroup_io': io_contract}
+            'ancestry_limits': ancestry, 'properties': properties, 'sample': sample, 'cgroup_io': io_contract,
+            'swap': swap}
 
 
 def thread_affinities(pid, start_ticks, expected, cgroup, *, proc=Path('/proc')):
@@ -1194,8 +1220,18 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
     private = directory / 'private'
     stdout, stderr = private / 'driver.stdout', private / 'driver.stderr'
     argv = ['/usr/bin/time', '-v', '-o', str(private / 'driver-time.txt'), str(executable), '--plan', str(plan)]
-    child, process = None, None
+    child, process, sampler, primary_error = None, None, None, None
+    sampler_module = load_storage_sampler()
+    def take_sample(phase):
+        deadline = start + DRIVER_SECONDS * 1000000000 if phase != 'after_driver' else (
+            start + int(sampler.value['driver_finished_ns']) + sampler_module.FINAL_GRACE_NS)
+        row, failed = sampler.sample(phase, deadline_ns=deadline)
+        metrics.append(row)
+        return failed
     try:
+        sampler = sampler_module.Sampler(lab, run, start, operational_errors=(Failure, lab.LabError))
+        require(not take_sample('before_driver'), 'STORAGE_COLLECTION_INVALID')
+        sampler.value['driver_started_ns'] = sampler.offset()
         with stdout.open('xb') as out, stderr.open('xb') as err, common.owned_child(argv, out, err) as child:
             if getattr(run, 'accounting', None) is not None:
                 run.accounting.tag(child, 'driver')
@@ -1205,7 +1241,7 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
                        'boot_id': text(Path('/proc/sys/kernel/random/boot_id')), 'state': 'RUNNING',
                        'executable_sha256': sha(executable), 'timeout_seconds': DRIVER_SECONDS}
             lab.write_new(directory / 'process.json', lab.encoded(process))
-            next_metrics = 0
+            next_metrics = metrics[-1]['sample_finished_elapsed_ns'] + sampler_module.PERIOD_NS
             while True:
                 elapsed = time.monotonic_ns() - start
                 require(elapsed <= DRIVER_SECONDS * 1000000000, 'WHOLE_DRIVER_TIMEOUT')
@@ -1247,23 +1283,31 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
                                   'supervisor_process': own,
                                   'affinity_observations': affinity, 'service_sample': contract['sample'],
                                   'cgroup_io': contract['cgroup_io'],
+                                  'swap': contract['swap'],
                                   'sample_finished_elapsed_ns': time.monotonic_ns() - start})
                 require(len(snapshots) <= DRIVER_SECONDS + 8, 'RESOURCE_SAMPLE_BOUND')
                 require(os.statvfs(run.path).f_bavail * os.statvfs(run.path).f_frsize >= MIN_FREE, 'DISK_RESOURCE_STOP')
                 require(sum(item['rss_bytes'] or 0 for item in node_samples + child_samples + [own]) <= MEMORY, 'MEMORY_RESOURCE_STOP')
-                if elapsed >= next_metrics:
-                    metric_start = time.monotonic_ns() - start
-                    nodes = common.metrics_snapshot(lab, run)
-                    metrics.append({'elapsed_ns': metric_start, 'nodes': nodes,
-                                    'sample_finished_elapsed_ns': time.monotonic_ns() - start})
-                    next_metrics = elapsed + 5000000000
+                require(time.monotonic_ns() - start <= DRIVER_SECONDS * 1000000000, 'WHOLE_DRIVER_TIMEOUT')
+                require(stdout.stat().st_size + stderr.stat().st_size <= MAX_PUBLIC_JSON, 'DRIVER_LOG_BOUND')
+                if common.child_exited(child):
+                    require(not common.session_members(child.pid), 'DRIVER_LEFT_LIVE_HELPERS')
+                    break
+                if time.monotonic_ns() - start >= next_metrics:
+                    require(not take_sample('periodic'), 'STORAGE_COLLECTION_INVALID')
+                    next_metrics = metrics[-1]['sample_finished_elapsed_ns'] + sampler_module.PERIOD_NS
                 require(time.monotonic_ns() - start <= DRIVER_SECONDS * 1000000000, 'WHOLE_DRIVER_TIMEOUT')
                 require(stdout.stat().st_size + stderr.stat().st_size <= MAX_PUBLIC_JSON, 'DRIVER_LOG_BOUND')
                 if common.child_exited(child):
                     require(not common.session_members(child.pid), 'DRIVER_LEFT_LIVE_HELPERS')
                     break
                 time.sleep(1)
+    except BaseException as error:
+        primary_error = error
+        raise
     finally:
+        if sampler is not None and child is not None:
+            sampler.value['driver_finished_ns'] = sampler.offset()
         try:
             if child is not None:
                 process = process or {'pid': child.pid, 'state': 'UNRECORDED_START_FAILURE'}
@@ -1271,17 +1315,34 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
                                exit_code=child.returncode, cleanup=child.cec_cleanup)
                 lab.atomic_json(directory / 'process.json', process)
         finally:
-            resource = {'schema': 'cec-concurrent-resource-observations-v3', 'cgroup_io_mode': io_mode,
-                'run_id': run.manifest['run_id'], 'scope': 'whole driver including setup/warmup; supervisor origin separate from Rust clocks',
-                'process_observations': snapshots, 'node_metric_observations': metrics,
-                'clock_ticks_per_second': os.sysconf('SC_CLK_TCK'), 'storage_before': before_storage,
-                'limitations': ['CPU masks constrain inherited descendants; sampled threads can miss short-lived children.',
-                    'Process IO is OS per-process accounting at observed endpoints; short-lived/unobserved children and startup/exit intervals are not complete device or whole-network write attribution.',
-                    'Cgroup IO is separately declared; unavailable io.stat is null, never zero or a replacement device measurement.',
-                    'CPUs are not exclusively reserved against unrelated host processes.', 'RSS sampling is not exact simultaneous peak.',
-                    'cgroup IO is whole-service device-layer accounting, not per-note logical writes; physical network bytes are unmeasured.']}
-            require(len(lab.encoded(resource)) <= MAX_RESOURCE_JSON, 'RESOURCE_OUTPUT_BOUND')
-            lab.atomic_json(directory / 'resources.json', resource)
+            try:
+                try:
+                    if sampler is not None and child is not None and child.returncode is not None and common.TERMINATION_REQUESTED is None:
+                        final_start = start + int(sampler.value['driver_finished_ns'])
+                        require(not take_sample('after_driver'), 'STORAGE_COLLECTION_INVALID')
+                        require(time.monotonic_ns() - final_start <= sampler_module.FINAL_GRACE_NS,
+                                'STORAGE_FINAL_COLLECTION_TIMEOUT')
+                except (Failure, ValueError, OSError, KeyError, TypeError, lab.LabError):
+                    if sampler is not None:
+                        codes = sampler.value.setdefault('failure_codes', [])
+                        if 'STORAGE_FINAL_COLLECTION_INVALID' not in codes:
+                            codes.append('STORAGE_FINAL_COLLECTION_INVALID')
+                    if primary_error is None:
+                        raise
+            finally:
+                resource = {'schema': 'cec-concurrent-resource-observations-v4', 'cgroup_io_mode': io_mode,
+                    'run_id': run.manifest['run_id'], 'scope': 'whole driver including setup/warmup; supervisor origin separate from Rust clocks',
+                    'process_observations': snapshots, 'node_metric_observations': metrics,
+                    'storage_observations': None if sampler is None else sampler.value,
+                    'clock_ticks_per_second': os.sysconf('SC_CLK_TCK'), 'storage_before': before_storage,
+                    'limitations': ['CPU masks constrain inherited descendants; sampled threads can miss short-lived children.',
+                        'Process IO is OS per-process accounting at observed endpoints; short-lived/unobserved children and startup/exit intervals are not complete device or whole-network write attribution.',
+                        'Cgroup IO is separately declared; unavailable io.stat is null, never zero or a replacement device measurement.',
+                        'CPUs are not exclusively reserved against unrelated host processes.', 'RSS sampling is not exact simultaneous peak.',
+                        'cgroup IO is whole-service device-layer accounting, not per-note logical writes; physical network bytes are unmeasured.',
+                        sampler_module.SCOPE, 'CEC test cgroup forbids swapping; swap denial events are distinct from swap usage.']}
+                require(len(lab.encoded(resource)) <= MAX_RESOURCE_JSON, 'RESOURCE_OUTPUT_BOUND')
+                lab.atomic_json(directory / 'resources.json', resource)
     require(common.TERMINATION_REQUESTED is None, 'EXTERNAL_TERMINATION')
     return child.returncode
 
@@ -1391,7 +1452,7 @@ def verify_stopped(common, args):
             identities.add((process['pid'], int(process['start_ticks'])))
     if resource_path.exists():
         resources = read_json(resource_path, MAX_RESOURCE_JSON, True)
-        require(resources['schema'] == 'cec-concurrent-resource-observations-v3'
+        require(resources['schema'] == 'cec-concurrent-resource-observations-v4'
                 and resources['cgroup_io_mode'] == args.cgroup_io_mode
                 and resources['run_id'] == run.manifest['run_id'], 'RESOURCE_RUN_IDENTITY')
         if resources.get('lifecycle_task_io') == result['lifecycle_task_io']:
@@ -1452,7 +1513,7 @@ def persist_final_accounting(lab, directory, result, observed):
         if resource_path.exists():
             resource_value = read_json(resource_path, MAX_RESOURCE_JSON, True)
             original_resource_hash = sha(resource_path)
-            require(resource_value['schema'] == 'cec-concurrent-resource-observations-v3', 'RESOURCE_ACCOUNTING_VERSION')
+            require(resource_value['schema'] == 'cec-concurrent-resource-observations-v4', 'RESOURCE_ACCOUNTING_VERSION')
             resource_value['lifecycle_task_io'] = observed
             require(len(lab.encoded(resource_value)) <= MAX_RESOURCE_JSON, 'RESOURCE_SNAPSHOT_BOUND')
             lab.atomic_json(resource_path, resource_value)

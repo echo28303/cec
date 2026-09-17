@@ -72,11 +72,14 @@ class Fixtures(unittest.TestCase):
                 'cpu.stat': 'usage_usec 10', 'memory.current': 1024, 'memory.peak': 2048,
                 'memory.events': 'oom 0\noom_kill 0', 'io.stat': '', 'pids.current': 1}.items():
             self.put(leaf.relative_to(self.base) / name, value)
+        for name, value in {'memory.swap.max': '0', 'memory.swap.current': '0',
+                'memory.swap.peak': '0', 'memory.swap.events': 'high 0\nmax 0\nfail 0'}.items():
+            self.put(leaf.relative_to(self.base) / name, value)
         for name in ['cgroup.controllers', 'cgroup.subtree_control']:
             self.put(leaf.parent.relative_to(self.base) / name, 'cpu io memory pids')
         properties = {'Id': unit, 'ActiveState': 'active', 'SubState': 'running', 'MainPID': '777',
             'ControlGroup': group, 'InvocationID': 'a' * 32, 'MemoryMax': str(load.MEMORY),
-            'TasksMax': str(load.TASKS), 'RuntimeMaxUSec': '20min 50s', 'TimeoutStopUSec': '45s',
+            'TasksMax': str(load.TASKS), 'MemorySwapMax': '0', 'RuntimeMaxUSec': '20min 50s', 'TimeoutStopUSec': '45s',
             'CPUQuotaPerSecUSec': '12s', 'KillMode': 'control-group', 'SendSIGKILL': 'yes',
             'CPUAccounting': 'yes', 'MemoryAccounting': 'yes', 'IOAccounting': 'yes'}
         args = {'properties': properties, 'proc': self.base / 'proc', 'cgroups': root, 'pid': 777, 'invocation': 'a' * 32}
@@ -91,6 +94,30 @@ class Fixtures(unittest.TestCase):
 
 
 class InputsAndResources(Fixtures):
+    def test_swap_property_and_effective_kernel_control_are_both_required(self):
+        unit, _, _, leaf, args = self.kernel()
+        args['properties']['MemorySwapMax'] = 'infinity'
+        self.expect('SERVICE_RESOURCE_SETTINGS', load.resource_contract, unit, **args)
+        args['properties']['MemorySwapMax'] = '0'
+        for name in ['memory.swap.max', 'memory.swap.current', 'memory.swap.peak']:
+            path = leaf / name
+            path.write_text('4096')
+            self.expect('RAM_ONLY_KERNEL_CONTRACT', load.resource_contract, unit, **args)
+            path.write_text('0')
+        (leaf / 'memory.swap.max').unlink()
+        self.expect('RAM_ONLY_KERNEL_CONTRACT', load.resource_contract, unit, **args)
+
+    def test_swap_denial_events_remain_distinct_from_swap_usage(self):
+        unit, _, _, leaf, args = self.kernel()
+        (leaf / 'memory.swap.events').write_text('high 0\nmax 7\nfail 2')
+        swap = load.resource_contract(unit, **args)['swap']
+        self.assertEqual(swap, {'max_bytes': 0, 'current_bytes': 0, 'peak_bytes': 0,
+            'events': {'high': 0, 'max': 7, 'fail': 2}})
+        (leaf / 'memory.swap.peak').unlink()
+        self.assertIsNone(load.resource_contract(unit, **args)['swap']['peak_bytes'])
+        (leaf / 'memory.swap.events').write_text('high 0\nmax 18446744073709551616\nfail 0')
+        self.expect('RAM_ONLY_KERNEL_CONTRACT', load.resource_contract, unit, **args)
+
     def test_distinct_independent_workload_and_private_fixed_failures(self):
         value = workload()
         original = copy.deepcopy(value)
@@ -326,7 +353,7 @@ class InputsAndResources(Fixtures):
 class FinalAccountingPersistence(Fixtures):
     def fixture(self):
         directory = self.base / 'private-result'
-        original = {'schema': 'cec-concurrent-resource-observations-v3', 'process_observations': []}
+        original = {'schema': 'cec-concurrent-resource-observations-v4', 'process_observations': []}
         path = self.put(directory / 'resources.json', original)
         observed = {'schema': 'PUBLIC_STRUCTURAL_SIZE_FIXTURE', 'complete': True,
                     'direct_children': [{'public_counter': 12345} for _ in range(4)]}
@@ -706,9 +733,21 @@ class TraceAndCleanup(Fixtures):
                 if failure == 'evidence':
                     raise OSError('PUBLIC_EVIDENCE_FAILURE')
                 save(path, value)
-            lab = SimpleNamespace(encoded=lambda value: json.dumps(value).encode(), write_new=first_save, atomic_json=save)
+            lab = SimpleNamespace(encoded=lambda value: json.dumps(value).encode(), write_new=first_save, atomic_json=save,
+                                  LabError=RuntimeError)
             run = SimpleNamespace(processes=lambda: list(range(8)), check_process=lambda _: True, manifest={'run_id': 'public'})
-            with patch.object(load.time, 'monotonic_ns', side_effect=[0, (load.DRIVER_SECONDS + 1) * 1000000000]):
+            class Sampler:
+                def __init__(self, *args, **kwargs):
+                    self.value = {'driver_started_ns': None, 'driver_finished_ns': None}
+                def offset(self):
+                    return str((load.DRIVER_SECONDS + 1) * 1000000000)
+                def sample(self, phase, **kwargs):
+                    return {'elapsed_ns': 0, 'sample_finished_elapsed_ns': 0, 'nodes': []}, False
+            telemetry = SimpleNamespace(Sampler=Sampler, PERIOD_NS=5000000000, FINAL_GRACE_NS=32000000000, SCOPE='public fixture')
+            overdue = (load.DRIVER_SECONDS + 1) * 1000000000
+            ticks = iter([0, overdue])
+            with patch.object(load.time, 'monotonic_ns', side_effect=lambda: next(ticks, overdue)), \
+                 patch.object(load, 'load_storage_sampler', return_value=telemetry):
                 if failure == 'evidence':
                     with self.assertRaisesRegex(OSError, '^PUBLIC_EVIDENCE_FAILURE$'):
                         load.supervise(common, lab, run, directory, executable, directory / 'plan', 'unused.service', '/unused')
@@ -758,7 +797,7 @@ class TraceAndCleanup(Fixtures):
         self.put('run/evidence/concurrent-public/result.json', result)
         self.put('run/evidence/concurrent-public/process.json', {'state': 'TERMINAL', 'pid': 321, 'start_ticks': 10,
             'exit_code': 1, 'cleanup': {'live_members_after': [], 'errors': []}})
-        self.put('run/evidence/concurrent-public/resources.json', {'schema': 'cec-concurrent-resource-observations-v3', 'cgroup_io_mode': 'required',
+        self.put('run/evidence/concurrent-public/resources.json', {'schema': 'cec-concurrent-resource-observations-v4', 'cgroup_io_mode': 'required',
             'lifecycle_task_io': empty_closeout_accounting(),
             'run_id': 'public-run', 'process_observations': [{'nodes': [{'pid': 123, 'start_ticks': 9}],
                 'driver_processes': [{'pid': 322, 'start_ticks': 11}]}]})
@@ -790,7 +829,7 @@ class TraceAndCleanup(Fixtures):
         args = SimpleNamespace(run_dir=run_path, name='public', cgroup_io_mode='required', driver_sha256=PUBLIC_HASH,
             driver_freeze=driver, driver_freeze_sha256=load.sha(driver),
             network_freeze=network, network_freeze_sha256=load.sha(network))
-        resource_path = self.put(directory / 'resources.json', {'schema': 'cec-concurrent-resource-observations-v3',
+        resource_path = self.put(directory / 'resources.json', {'schema': 'cec-concurrent-resource-observations-v4',
             'cgroup_io_mode': 'required', 'run_id': 'public-run', 'process_observations': []})
         result = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'FAIL', 'run_id': 'public-run',
             'manifest_sha256': PUBLIC_HASH, 'cgroup_io_mode': 'required', 'failure_code': 'RESOURCE_SNAPSHOT_BOUND',
@@ -1366,6 +1405,145 @@ class OwnershipLease(Fixtures):
                 self.assertEqual(run.owned_observations()[0]['terminal'], 'OWNED_CHILD_REAPED_AFTER_FAILURE')
                 self.assertEqual(run.stop()['process_records'], 1)
                 self.competing_lock(run, True)
+
+
+class StorageLifecycleWiring(Fixtures):
+    """Exercise the real supervisor finally/deadline/cadence branches."""
+    def exercise(self, case):
+        directory = self.base / case
+        (directory / 'private').mkdir(parents=True)
+        executable = self.put(case + '/public-driver', 'PUBLIC_NOT_EXECUTED')
+        child = SimpleNamespace(pid=888, returncode=None, cec_cleanup={})
+        now, events, saved, samplers = [0], [], {}, []
+        records = [{'pid': 200+i, 'start_ticks': 1000+i, 'operator': f'v{i%4:03}',
+            'kind': 'node' if i < 4 else 'engine'} for i in range(8)]
+        class Termination(Exception):
+            pass
+        common = SimpleNamespace(TERMINATION_REQUESTED=None, Termination=Termination,
+            storage_snapshot=lambda _: [], descendants=lambda pid: {pid}, session_members=lambda _: [])
+        @contextlib.contextmanager
+        def owned(*_):
+            events.append('launch'); now[0] += 10
+            try:
+                yield child
+            finally:
+                events.append('cleanup'); now[0] += 100
+                child.returncode = 0
+                child.cec_cleanup = {'live_members_after': [], 'errors': []}
+        common.owned_child = owned
+        def proc(pid):
+            if pid == 888:
+                if case == 'primary-and-final-fail':
+                    return None
+                if case == 'termination':
+                    common.TERMINATION_REQUESTED = signal.SIGTERM
+                    raise Termination('EXTERNAL_TERMINATION')
+                if case == 'late-log':
+                    with (directory / 'private/driver.stdout').open('ab') as stream:
+                        stream.truncate(load.MAX_PUBLIC_JSON + 1)
+            return {'pid': pid, 'start_ticks': 1000 + pid - 200 if 200 <= pid < 208 else 9000,
+                'cpu_ticks': 0, 'rss_bytes': 1, 'lifetime_hwm_bytes': 1, 'threads': 1, 'state': 'S',
+                'io': {name: 0 for name in load.IO_NAMES}}
+        common.proc_snapshot = proc
+        def exited(_):
+            return case != 'cadence' or events.count('periodic') >= 2
+        common.child_exited = exited
+        class Sampler:
+            def __init__(self, *args, **kwargs):
+                self.value = {'driver_started_ns': None, 'driver_finished_ns': None,
+                    'failure_codes': [], 'samples': []}
+                self.calls = []
+                samplers.append(self)
+            def offset(self):
+                return str(now[0])
+            def sample(self, phase, *, deadline_ns):
+                events.append(phase)
+                begin = now[0]
+                self.calls.append((phase, begin, deadline_ns))
+                expired = begin >= deadline_ns
+                if not expired:
+                    now[0] += 2_000_000_000 if phase == 'periodic' else 100
+                failed = expired or case == 'baseline-fail' and phase == 'before_driver' or (
+                    case == 'primary-and-final-fail' and phase == 'after_driver')
+                if failed:
+                    self.value['failure_codes'] = ['STORAGE_COLLECTION_INVALID']
+                self.value['samples'].append({'phase': phase, 'begin': begin, 'end': now[0],
+                    'http_attempted': not expired})
+                return {'elapsed_ns': begin, 'sample_finished_elapsed_ns': now[0], 'nodes': []}, failed
+        telemetry = SimpleNamespace(Sampler=Sampler, PERIOD_NS=5_000_000_000,
+            FINAL_GRACE_NS=32_000_000_000, SCOPE='PUBLIC_SYNTHETIC_WIRING')
+        def save(path, value):
+            if case == 'final-grace' and path.name == 'process.json' and value['state'] == 'TERMINAL':
+                now[0] += 33_000_000_000
+            saved[path.name] = copy.deepcopy(value)
+        lab = SimpleNamespace(LabError=RuntimeError, encoded=lambda value: json.dumps(value).encode(),
+            write_new=lambda path, value: save(path, json.loads(value)), atomic_json=save)
+        run = SimpleNamespace(path=directory, processes=lambda: records, check_process=lambda _: True, manifest={'run_id': 'public'})
+        def contract(*args, **kwargs):
+            if case == 'late-exit':
+                now[0] = load.DRIVER_SECONDS * 1_000_000_000 + 1
+            return {'relative_path': '/public.service', 'sample': {}, 'cgroup_io': {}, 'swap': {}}
+        error = None
+        with patch.object(load, 'load_storage_sampler', return_value=telemetry), \
+             patch.object(load.time, 'monotonic_ns', side_effect=lambda: now[0]), \
+             patch.object(load.time, 'sleep', side_effect=lambda _: now.__setitem__(0, now[0] + 6_000_000_000)), \
+             patch.object(load.os, 'sched_getaffinity', return_value=load.DRIVER_CPUS), \
+             patch.object(load, 'thread_affinities', return_value={}), \
+             patch.object(load, 'resource_contract', side_effect=contract):
+            try:
+                load.supervise(common, lab, run, directory, executable, directory / 'plan', 'unused.service', '/public.service')
+            except (load.Failure, Termination) as caught:
+                error = caught
+        return error, events, saved, samplers[0]
+
+    def test_no_final_http_when_baseline_failed_before_child_launch(self):
+        error, events, saved, _ = self.exercise('baseline-fail')
+        self.assertEqual(str(error), 'STORAGE_COLLECTION_INVALID')
+        self.assertEqual(events, ['before_driver'])
+        self.assertNotIn('process.json', saved)
+        self.assertIn('resources.json', saved)
+
+    def test_no_final_http_after_pending_termination(self):
+        error, events, saved, _ = self.exercise('termination')
+        self.assertEqual(str(error), 'EXTERNAL_TERMINATION')
+        self.assertEqual(events, ['before_driver', 'launch', 'cleanup'])
+        self.assertEqual(saved['process.json']['state'], 'TERMINAL')
+
+    def test_original_failure_survives_failed_final_collection(self):
+        error, events, saved, _ = self.exercise('primary-and-final-fail')
+        self.assertEqual(str(error), 'DRIVER_IDENTITY_MISSING')
+        self.assertEqual(events, ['before_driver', 'launch', 'cleanup', 'after_driver'])
+        self.assertEqual(saved['resources.json']['storage_observations']['failure_codes'],
+            ['STORAGE_COLLECTION_INVALID', 'STORAGE_FINAL_COLLECTION_INVALID'])
+
+    def test_final_deadline_includes_slow_process_record_write(self):
+        error, _, saved, sampler = self.exercise('final-grace')
+        self.assertEqual(str(error), 'STORAGE_COLLECTION_INVALID')
+        phase, begin, deadline = sampler.calls[-1]
+        self.assertEqual(phase, 'after_driver')
+        self.assertEqual(deadline, int(sampler.value['driver_finished_ns']) + 32_000_000_000)
+        self.assertGreater(begin, deadline)
+        self.assertFalse(sampler.value['samples'][-1]['http_attempted'])
+        self.assertIn('STORAGE_FINAL_COLLECTION_INVALID', saved['resources.json']['storage_observations']['failure_codes'])
+
+    def test_early_terminal_branch_checks_current_deadline_and_log_bound(self):
+        for case, code in [('late-exit', 'WHOLE_DRIVER_TIMEOUT'), ('late-log', 'DRIVER_LOG_BOUND')]:
+            with self.subTest(case=case):
+                error, events, saved, _ = self.exercise(case)
+                self.assertEqual(str(error), code)
+                self.assertIn('cleanup', events)
+                self.assertEqual(saved['process.json']['state'], 'TERMINAL')
+
+    def test_periodic_sweeps_follow_actual_finish_and_final_follows_cleanup(self):
+        error, events, _, sampler = self.exercise('cadence')
+        self.assertIsNone(error)
+        self.assertEqual(events, ['before_driver', 'launch', 'periodic', 'periodic', 'cleanup', 'after_driver'])
+        previous = sampler.value['samples'][0]['end']
+        for row in sampler.value['samples'][1:-1]:
+            self.assertGreaterEqual(row['begin'], previous + 5_000_000_000)
+            previous = row['end']
+        self.assertTrue(all(deadline == load.DRIVER_SECONDS * 1_000_000_000 for phase, _, deadline in sampler.calls
+            if phase != 'after_driver'))
 
 
 if __name__ == '__main__':
