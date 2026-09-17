@@ -1,6 +1,6 @@
 //! Local process assembly. All signing remains unavailable until the native
 //! engine is synchronized with this writer's committed state.
-use crate::{Node, collector, engine::Engine, error, metrics::Metrics, peer};
+use crate::{Node, collector, engine::Engine, error, metrics::Metrics, peer, publication};
 use cec_abci::{
     application::CecApplication,
     cli::ProfileFiles,
@@ -353,6 +353,7 @@ pub async fn run(config: Config, create: bool) -> Result<()> {
     .await?;
     let mut tasks = tokio::task::JoinSet::new();
     let mut collectors = tokio::task::JoinSet::new();
+    let publication_relay = tokio::spawn(publication::run(node.clone()));
     let monitor_node = node.clone();
     let monitor = tokio::spawn(async move {
         loop {
@@ -461,6 +462,8 @@ pub async fn run(config: Config, create: bool) -> Result<()> {
         }
     }
     node.ready.store(false, Ordering::Release);
+    publication_relay.abort();
+    let _ = publication_relay.await;
     relay.abort();
     let _ = relay.await;
     monitor.abort();

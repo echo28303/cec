@@ -13,7 +13,8 @@ mod writer;
 pub use identity::ProvisionedIdentity;
 pub use writer::{
     ArtifactKind, CheckpointRecord, CommittedHead, DurableWriter, PendingCheckpointPage,
-    PendingVote, VoteOutcome, WriterConfig, WriterResourceLimits, WriterStatus,
+    PendingPublicationPage, PendingVote, PublicationArtifact, VoteOutcome, WriterConfig,
+    WriterResourceLimits, WriterStatus,
 };
 
 type DatabaseImage = std::collections::BTreeMap<(u8, Vec<u8>), Vec<u8>>;

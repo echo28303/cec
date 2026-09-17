@@ -5,6 +5,7 @@ mod error;
 mod health;
 mod metrics;
 mod peer;
+mod publication;
 pub mod runtime;
 mod work;
 

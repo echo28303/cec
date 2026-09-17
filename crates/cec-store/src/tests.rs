@@ -363,6 +363,212 @@ fn owner_only_fresh_identity_and_bounded_codec() {
         1
     );
 }
+
+#[test]
+#[ignore = "genuine native payments and four durable signing stores"]
+fn native_publication_availability_before_final_receipt() {
+    let root = run_directory("publication-availability");
+    let (genesis, identities, payment, conflicting) = unsigned_fixture(&root);
+    let mut writers = identities
+        .into_iter()
+        .enumerate()
+        .map(|(i, identity)| {
+            DurableWriter::create(
+                cfg(&root, i),
+                identity,
+                genesis.clone(),
+                ProfileArtifacts::embedded(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let tx = cec_crypto::transaction_id(&payment);
+    for writer in &writers {
+        assert!(
+            writer
+                .pending_publications(None, 8)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        assert!(matches!(
+            writer.pending_publications(None, 0),
+            Err(StoreError::Limit)
+        ));
+        assert!(matches!(
+            writer.pending_publications(None, 65),
+            Err(StoreError::Limit)
+        ));
+    }
+    let reserves = writers[..3]
+        .iter()
+        .map(|w| must_vote(w.reserve(&payment).unwrap()).vote)
+        .collect::<Vec<_>>();
+    let rc = certificate(&genesis, Phase::Reserve, tx, &reserves);
+    for writer in &writers {
+        assert!(
+            writer
+                .pending_publications(None, 8)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+    }
+    let published = must_vote(writers[0].publish(&payment, &rc).unwrap());
+    let before = writers[0].evidence_image_hash().unwrap();
+    let page = writers[0].pending_publications(None, 1).unwrap();
+    assert_eq!(page.next, None);
+    assert_eq!(
+        page.entries,
+        vec![PublicationArtifact {
+            tx,
+            payment: payment.clone(),
+            reservation_certificate: rc.clone(),
+        }]
+    );
+    assert_eq!(writers[0].evidence_image_hash().unwrap(), before);
+    assert!(
+        writers[0]
+            .artifacts(ArtifactKind::Receipt, tx, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        writers[0]
+            .pending_publications(Some(tx), 1)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(
+        writers[0]
+            .pending_publications(Some([255; 32]), 1)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    writers[0].mark_delivered(published.id).unwrap();
+    assert_eq!(writers[0].pending_publications(None, 8).unwrap(), page);
+    // A retained exact vote is eligible independently of its response-delivery
+    // marker and remains eligible after a real close/reopen with the same history.
+    drop(writers.remove(0));
+    writers.insert(0, open(&root, 0, &genesis));
+    assert_eq!(writers[0].pending_publications(None, 8).unwrap(), page);
+
+    // A durable unsigned publication intent is insufficient. Inject the actual
+    // existing test-only failure before signature construction, then reopen.
+    must_vote(writers[3].reserve(&conflicting).unwrap());
+    writers[3].inject(injected(Point::BeforeSign, Action::Error, 1));
+    assert!(writers[3].publish(&payment, &rc).is_err());
+    assert!(matches!(
+        writers[3].pending_publications(None, 8),
+        Err(StoreError::SigningHalted)
+    ));
+    drop(writers.pop().unwrap());
+    writers.push(open(&root, 3, &genesis));
+    assert!(
+        writers[3]
+            .pending_publications(None, 8)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(
+        writers[3]
+            .artifacts(ArtifactKind::PublishVote, tx, 1)
+            .unwrap()
+            .is_empty()
+    );
+    let before_resume = writers[3].evidence_image_hash().unwrap();
+    assert!(
+        writers[3]
+            .pending_publications(None, 8)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert_eq!(writers[3].evidence_image_hash().unwrap(), before_resume);
+    writers[3].resume_pending_votes().unwrap();
+    assert_eq!(writers[3].pending_publications(None, 8).unwrap(), page);
+    let conflicting_id = cec_crypto::transaction_id(&conflicting);
+    let checked = NativeCrypto::new()
+        .verify_payment(
+            &conflicting,
+            &genesis.payment_context(),
+            genesis.accepted_roots(),
+        )
+        .unwrap();
+    for nf in checked.nullifiers() {
+        assert_eq!(
+            writers[3].artifact("reserve_history", nf).unwrap(),
+            Some(conflicting_id.to_vec())
+        );
+    }
+
+    let published_votes = writers[..3]
+        .iter()
+        .map(|w| must_vote(w.publish(&payment, &rc).unwrap()).vote)
+        .collect::<Vec<_>>();
+    let pc = certificate(&genesis, Phase::Publish, tx, &published_votes);
+    let receipt = Receipt::encode(
+        &payment,
+        &Certificate::decode(&rc, genesis.descriptor().roster()).unwrap(),
+        &Certificate::decode(&pc, genesis.descriptor().roster()).unwrap(),
+    )
+    .unwrap();
+    writers[0].learn_receipt(&receipt).unwrap();
+    assert!(
+        writers[0]
+            .pending_publications(None, 8)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(
+        !writers[1]
+            .pending_publications(None, 8)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let mut entry = Vec::new();
+    put_bytes(&mut entry, &receipt).unwrap();
+    let staged = writers[1]
+        .prepare_checkpoint(1, &[entry], [0x47; 32])
+        .unwrap();
+    // A merely staged checkpoint is not committed inclusion. It must not
+    // suppress availability of the still-unapplied retained publication.
+    assert!(
+        !writers[1]
+            .pending_publications(None, 8)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    writers[1].commit_checkpoint(1, staged.input_hash).unwrap();
+    assert!(
+        writers[1]
+            .pending_publications(None, 8)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(
+        !writers[1]
+            .artifacts(ArtifactKind::PublishVote, tx, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !writers[1]
+            .artifacts(ArtifactKind::ReservationCertificate, tx, 1)
+            .unwrap()
+            .is_empty()
+    );
+    println!(
+        "PUBLICATION_AVAILABILITY PASS: empty/reserve-only exclusions; exact durable T/RC before PC; no read mutation; response delivery and reopen; unsigned/failure refusal; resumed intent; immutable conflicting reservation; receipt and committed suppression; staged inclusion remains pending"
+    );
+}
 /// Adversarial signatures exist only in the test binary. Some contradiction
 /// cases deliberately exceed f to test fail-closed evidence handling.
 fn adversarial_certificate(

@@ -117,6 +117,21 @@ pub struct PendingCheckpointPage {
     /// Continue with this ID even when entries is empty. None means exhausted.
     pub next: Option<Id>,
 }
+/// Full retained availability data, selected only after a publication signature
+/// and its outbox record have completed synchronous persistence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicationArtifact {
+    pub tx: Id,
+    pub payment: Vec<u8>,
+    pub reservation_certificate: Vec<u8>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPublicationPage {
+    pub entries: Vec<PublicationArtifact>,
+    /// Last examined vote, including skipped finalized/applied transactions.
+    /// None ends this pass; it never authorizes deletion of retained history.
+    pub next: Option<Id>,
+}
 #[derive(Clone)]
 struct State {
     ledger: Arc<Ledger>,
@@ -1359,5 +1374,84 @@ impl DurableWriter {
             }
         }
         Ok(PendingCheckpointPage { entries, next })
+    }
+
+    /// Bounded availability scan independent of final-receipt construction.
+    /// Examines at most `limit` durable publication votes (1..=64); returns at
+    /// most 16 MiB of framed T/RC payload. Finalized/applied entries advance the
+    /// cursor without output. This method neither signs nor marks delivery.
+    pub fn pending_publications(
+        &self,
+        after: Option<Id>,
+        limit: usize,
+    ) -> Result<PendingPublicationPage, StoreError> {
+        use std::ops::Bound::{Excluded, Included};
+        if !(1..=64).contains(&limit) {
+            return Err(StoreError::Limit);
+        }
+        let g = self.lock()?;
+        if g.failed || g.state.integrity_halt || g.state.local.halted() {
+            return Err(StoreError::SigningHalted);
+        }
+        if g.state.ledger.descriptor().mode() != Mode::Cec {
+            return Err(StoreError::FastPathDisabled);
+        }
+        let lower = after.map_or(Included((Phase::Publish, [0; 32])), |id| {
+            Excluded((Phase::Publish, id))
+        });
+        let mut votes = g
+            .state
+            .votes
+            .range((lower, Included((Phase::Publish, [255; 32]))))
+            .peekable();
+        let mut entries = Vec::new();
+        let mut bytes = 0usize;
+        let mut last = after;
+        for _ in 0..limit {
+            let Some(((_, tx), _)) = votes.next() else {
+                return Ok(PendingPublicationPage {
+                    entries,
+                    next: None,
+                });
+            };
+            if g.state.ledger.applied().contains_key(tx)
+                || !g.store.variants("receipts", tx, 1)?.is_empty()
+            {
+                last = Some(*tx);
+                continue;
+            }
+            let payment = g.store.get("tx", tx)?.ok_or(StoreError::Integrity)?;
+            let rc = g
+                .store
+                .variants("rc", tx, 1)?
+                .pop()
+                .ok_or(StoreError::Integrity)?;
+            let size = payment
+                .len()
+                .checked_add(rc.len())
+                .and_then(|n| n.checked_add(8))
+                .ok_or(StoreError::Limit)?;
+            let next_bytes = bytes.checked_add(size).ok_or(StoreError::Limit)?;
+            if next_bytes > 16 * 1024 * 1024 {
+                if entries.is_empty() {
+                    return Err(StoreError::Limit);
+                }
+                return Ok(PendingPublicationPage {
+                    entries,
+                    next: last,
+                });
+            }
+            bytes = next_bytes;
+            entries.push(PublicationArtifact {
+                tx: *tx,
+                payment,
+                reservation_certificate: rc,
+            });
+            last = Some(*tx);
+        }
+        Ok(PendingPublicationPage {
+            entries,
+            next: if votes.peek().is_some() { last } else { None },
+        })
     }
 }
