@@ -869,10 +869,43 @@ def launch_affinity(mask, restore=DRIVER_CPUS):
         require(frozenset(os.sched_getaffinity(0)) == restore, 'AFFINITY_RESTORE_FAILED')
 
 
+def concurrent_schedule(schema, count, interval_ms, drain_seconds):
+    require(type(schema) is str and all(type(value) is int for value in (count, interval_ms, drain_seconds)),
+            'CONCURRENT_SCHEDULE_ENCODING')
+    if schema == 'cec-concurrent-load-plan-v1':
+        require((count, interval_ms, drain_seconds) == (12, 5000, 120), 'CONCURRENT_CALIBRATION_PLAN')
+    else:
+        require(schema == 'cec-concurrent-load-plan-v2' and 1 <= count <= 15
+                and 1 <= interval_ms <= 5000 and 1 <= drain_seconds <= 120, 'CONCURRENT_EXPERIMENT_PLAN')
+    return {'schema': schema, 'measured_actions': count,
+            'arrival_interval_ms': interval_ms, 'drain_seconds': drain_seconds}
+
+
+def validate_concurrent_plan(plan):
+    require(type(plan) is dict and set(plan) == {'schema', 'reference_plan_file', 'kind', 'measured_actions',
+        'arrival_interval_ms', 'drain_seconds', 'artifact_poll_interval_ms', 'history_poll_interval_ms',
+        'observer_roles', 'retry_rounds'}, 'CONCURRENT_PLAN_FIELDS')
+    require(type(plan['reference_plan_file']) is str and len(plan['reference_plan_file']) >= 2
+            and plan['reference_plan_file'].startswith('/')
+            and type(plan['kind']) is str and plan['kind'] in ('real_wallet', 'consensus_only')
+            and all(type(plan[key]) is int and plan[key] == value for key, value in
+                [('artifact_poll_interval_ms', 1000), ('history_poll_interval_ms', 1000),
+                 ('observer_roles', 2), ('retry_rounds', 2)]), 'CONCURRENT_PLAN_SETTINGS')
+    return concurrent_schedule(plan['schema'], plan['measured_actions'], plan['arrival_interval_ms'], plan['drain_seconds'])
+
+
 def validate_workload(workload):
-    require(isinstance(workload, dict) and set(workload) == {'schema', 'actions'}
-            and workload['schema'] == 'cec-closed-loop-workload-v0'
-            and isinstance(workload['actions'], list) and len(workload['actions']) == 13, 'CONCURRENT_WORKLOAD_SHAPE')
+    require(type(workload) is dict and type(workload.get('actions')) is list, 'CONCURRENT_WORKLOAD_SHAPE')
+    if workload.get('schema') == 'cec-closed-loop-workload-v0':
+        require(set(workload) == {'schema', 'actions'} and len(workload['actions']) == 13, 'CONCURRENT_WORKLOAD_SHAPE')
+        schedule = concurrent_schedule('cec-concurrent-load-plan-v1', 12, 5000, 120)
+    else:
+        require(set(workload) == {'schema', 'actions', 'schedule'}
+                and workload['schema'] == 'cec-concurrent-workload-v1'
+                and type(workload['schedule']) is dict
+                and set(workload['schedule']) == {'arrival_interval_ms', 'drain_seconds'}, 'CONCURRENT_WORKLOAD_SHAPE')
+        schedule = concurrent_schedule('cec-concurrent-load-plan-v2', len(workload['actions']) - 1,
+                                       workload['schedule']['arrival_interval_ms'], workload['schedule']['drain_seconds'])
     names = set()
     for index, action in enumerate(workload['actions']):
         require(isinstance(action, dict) and set(action) == {'sample', 'sender', 'recipient', 'amount', 'depends_on'}
@@ -884,6 +917,7 @@ def validate_workload(workload):
             require(isinstance(name, str) and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', name)
                     and name not in names, 'DISTINCT_PRIVATE_WALLETS_REQUIRED')
             names.add(name)
+    return schedule
 
 
 def pinned_evidence(mapping):
@@ -900,7 +934,7 @@ def pinned_evidence(mapping):
         require(sha(log) == identity(evidence.get('log_sha256')), 'BUILD_LOG_CHANGED')
 
 
-def load_freezes(args, run):
+def load_freezes(args, run, plan_version='cec-concurrent-load-plan-v1'):
     driver_path = canonical(args.driver_freeze, SUPPORT / 'evidence')
     network_path = canonical(args.network_freeze, SUPPORT / 'evidence')
     require(sha(driver_path) == identity(args.driver_freeze_sha256)
@@ -955,10 +989,11 @@ def load_freezes(args, run):
     return executable, {'driver_freeze_sha256': args.driver_freeze_sha256,
                         'network_freeze_sha256': args.network_freeze_sha256,
                         'driver_sha256': args.driver_sha256, 'profile': network['profile'],
-                        'expected_trace_provenance': expected_provenance(driver, network)}
+                        'expected_trace_provenance': expected_provenance(driver, network, plan_version)}
 
 
-def expected_provenance(driver, network):
+def expected_provenance(driver, network, plan_version='cec-concurrent-load-plan-v1'):
+    require(plan_version in ('cec-concurrent-load-plan-v1', 'cec-concurrent-load-plan-v2'), 'CONCURRENT_PLAN_VERSION')
     def frozen(name):
         values = [mapping[name] for mapping in [driver['source_sha256'], network['source_sha256'],
                   driver['profile'], network['profile']] if name in mapping]
@@ -977,12 +1012,14 @@ def expected_provenance(driver, network):
         'compiler_and_features': 'recorded_by_external_locked_build_manifest'}
     for field, path in [('module', 'concurrent_driver/mod.rs'), ('records', 'concurrent_driver/records.rs'),
                         ('workers', 'concurrent_driver/workers.rs'), ('entry', 'concurrent_load.rs'),
-                        ('plan_schema', 'concurrent_driver/plan.schema.json')]:
+                        ('plan_schema', 'concurrent_driver/' + ('plan.schema.json'
+                            if plan_version == 'cec-concurrent-load-plan-v1' else 'plan-v2.schema.json'))]:
         value['concurrent_' + field + '_sha256'] = frozen('crates/cec-wallet/examples/' + path)
     return value
 
 
 def prepare(common, lab, run, directory, workload, kind):
+    schedule = validate_workload(workload)
     private = directory / 'private'
     lab.new_directory(private)
     actions = []
@@ -1004,8 +1041,7 @@ def prepare(common, lab, run, directory, workload, kind):
                  'max_polls_per_action': 120, 'artifact_timeout_ms': 2000, 'max_exact_retries': 2, 'actions': actions}
     reference_path = private / 'reference-plan.json'
     lab.write_new(reference_path, lab.encoded(reference))
-    plan = {'schema': 'cec-concurrent-load-plan-v1', 'reference_plan_file': str(reference_path), 'kind': kind,
-            'measured_actions': 12, 'arrival_interval_ms': 5000, 'drain_seconds': 120,
+    plan = {**schedule, 'reference_plan_file': str(reference_path), 'kind': kind,
             'artifact_poll_interval_ms': 1000, 'history_poll_interval_ms': 1000, 'observer_roles': 2, 'retry_rounds': 2}
     path = private / 'concurrent-plan.json'
     lab.write_new(path, lab.encoded(plan))
@@ -1019,7 +1055,7 @@ def journal_census(records, actions, finished_ns):
     expected = {index: {'offered_ns': None, 'enqueue_bracket': None, 'dequeued_ns': None,
         'command_in_flight': False, 'commands': [], 'http': {}, 'direct_http_intents': {},
         'tx_id_hex': None, 'prepared': None, 'marks': {}, 'outcome': 'NOT_STARTED',
-        'failure_code': None, 'finished_ns': None, 'outcome_observations': []} for index in range(1, 13)}
+        'failure_code': None, 'finished_ns': None, 'outcome_observations': []} for index in range(1, len(actions) + 1)}
     roles = {name: {'scheduler'} for name in ['offered', 'enqueued']}
     roles.update({name: {'issuer'} for name in ['dequeued', 'command_started', 'command_finished', 'prepared',
         'http_intent', 'http_not_dispatched', 'http_finished', 'observation_queue_intent', 'observation_enqueued']})
@@ -1114,17 +1150,28 @@ def journal_census(records, actions, finished_ns):
 
 
 def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, provenance):
+    plan_path = directory / 'private/concurrent-plan.json'
+    plan = read_json(plan_path, private=True)
+    require(sha(plan_path) == plan_hash and plan.get('kind') == kind, 'CONCURRENT_PLAN_BINDING')
+    schedule = validate_concurrent_plan(plan)
+    version = 'v1' if schedule['schema'] == 'cec-concurrent-load-plan-v1' else 'v2'
+    count, spacing, drain = schedule['measured_actions'], schedule['arrival_interval_ms'] * 1000000, schedule['drain_seconds'] * 1000000000
     trace = read_json(directory / 'driver/trace.json', private=True)
     summary = read_json(directory / 'driver/summary.json', private=True)
     require(set(trace) == {'schema', 'state', 'clock', 'run_id', 'run_manifest_sha256', 'mode', 'kind',
             'plan_sha256', 'provenance', 'bounds', 'arrival_start_ns', 'arrival_window_end_ns',
             'global_drain_deadline_ns', 'finished_ns', 'role_sequences', 'role_recorded_ns', 'completed_roles',
             'actions', 'history', 'role_phases', 'failures', 'journal_event_count', 'journal_deliveries'}, 'TRACE_SCHEMA_FIELDS')
-    require(trace['schema'] == 'cec-concurrent-load-trace-v1' and summary['schema'] == 'cec-concurrent-load-summary-v1'
+    require(trace['schema'] == 'cec-concurrent-load-trace-' + version and summary['schema'] == 'cec-concurrent-load-summary-' + version
             and trace['run_id'] == run_id and trace['run_manifest_sha256'] == manifest_hash
             and trace['mode'] == mode and trace['kind'] == summary['kind'] == kind
             and trace['plan_sha256'] == plan_hash, 'CONCURRENT_TRACE_IDENTITY')
     require(trace['provenance'] == provenance, 'TRACE_COMPILED_IDENTITY')
+    expected_bounds = {'calibration_only': version == 'v1', 'measured_actions': count,
+        'spacing_ns': spacing, 'per_action_limit_ns': 120000000000, 'drain_limit_ns': drain,
+        'arrival_queue': count, 'observation_queue': count + 1}
+    require(type(trace['bounds']) is dict and all(type(trace['bounds'].get(key)) is type(value)
+            and trace['bounds'][key] == value for key, value in expected_bounds.items()), 'TRACE_PLAN_BOUNDS')
     require(trace['clock'] == 'single-process-Instant-origin-nanoseconds'
             and type(trace['finished_ns']) is int and trace['finished_ns'] >= 0
             and set(trace['role_sequences']) == {'scheduler', 'issuer', 'history', 'recipient'}, 'TRACE_CLOCK_OR_ROLES')
@@ -1154,8 +1201,8 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
     require(trace['state'] == summary['state'] == 'PASS' and not trace['failures']
             and sorted(trace['completed_roles']) == sorted(sequences)
             and trace['journal_event_count'] == sum(sequences.values())
-            and type(trace['journal_event_count']) is int and len(trace['actions']) == 12
-            and type(summary['planned']) is int and summary['planned'] == 12 and summary['warmup'] == 1
+            and type(trace['journal_event_count']) is int and len(trace['actions']) == count
+            and type(summary['planned']) is int and summary['planned'] == count and summary['warmup'] == 1
             and summary['submission_event_census_complete'] is True, 'INCOMPLETE_DRIVER_CENSUS')
     delivered, ordered, received, role_sequence = set(), [], 0, dict.fromkeys(sequences, 0)
     for value in trace['journal_deliveries']:
@@ -1172,14 +1219,22 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
         role_sequence[value['role']] = value['sequence']
     require(delivered == set(clocks), 'JOURNAL_DELIVERY_INCOMPLETE')
     start = trace['arrival_start_ns']
-    require(type(start) is int and start >= 0 and trace['arrival_window_end_ns'] == start + 60000000000
-            and trace['global_drain_deadline_ns'] == start + 180000000000 and trace['finished_ns'] >= start,
+    require(all(type(trace[key]) is int and 0 <= trace[key] < 2**64 for key in
+                ('arrival_start_ns', 'arrival_window_end_ns', 'global_drain_deadline_ns', 'finished_ns'))
+            and trace['arrival_window_end_ns'] == start + count * spacing
+            and trace['global_drain_deadline_ns'] == start + count * spacing + drain and trace['finished_ns'] >= start,
             'ARRIVAL_WINDOW_MISMATCH')
+    if version == 'v2':
+        require(type(trace['bounds'].get('issuer_census_grace_ns')) is int
+                and trace['bounds']['issuer_census_grace_ns'] == 120000000000
+                and type(trace['bounds'].get('issuer_census_deadline_ns')) is int
+                and trace['bounds']['issuer_census_deadline_ns'] == trace['global_drain_deadline_ns'] + 120000000000
+                and trace['bounds']['issuer_census_deadline_ns'] < 2**64, 'TRACE_CENSUS_BOUND')
     actions = trace['actions']
     for index, action in enumerate(actions, 1):
         require(type(action['index']) is int and action['index'] == index
-                and action['scheduled_ns'] == start + (index - 1) * 5000000000
-                and action['deadline_ns'] == action['scheduled_ns'] + 120000000000
+                and action['scheduled_ns'] == start + (index - 1) * spacing
+                and action['deadline_ns'] == min(action['scheduled_ns'] + 120000000000, trace['global_drain_deadline_ns'])
                 and action['command_in_flight'] is False and not action['direct_http_intents'], 'ACTION_CENSUS_OR_DEADLINE')
         for attempt, http in action['http'].items():
             require(attempt in ['0', '1', '2'] and http['attempt'] == int(attempt)
@@ -1205,7 +1260,7 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
     for key, outcome in [('invalid_evidence', 'INVALID_EVIDENCE'), ('locally_rejected', 'LOCAL_REJECTED'),
                          ('timed_out', 'TIMED_OUT'), ('stalled_poll_limit', 'POLL_LIMIT')]:
         expected_counts[key] = sum(action['outcome'] == outcome for action in actions)
-    require(expected_counts['offers_recorded'] == 12
+    require(expected_counts['offers_recorded'] == count
             and all(type(summary[key]) is int and summary[key] == value for key, value in expected_counts.items()),
             'SUMMARY_CENSUS_MISMATCH')
     require(all(action['enqueue_bracket'] is not None
@@ -1546,7 +1601,7 @@ def execute(common, args, accounting):
     require(frozenset(os.sched_getaffinity(0)) == DRIVER_CPUS, 'DRIVER_CPU_MASK_REQUIRED')
     run_path = canonical(args.run_dir, ROOT / '.local')
     workload = read_json(canonical(args.workload, ROOT / '.local', True), 65536, True)
-    validate_workload(workload)
+    schedule = validate_workload(workload)
     lab, _ = load_reviewed_run(common, run_path)
     ownership = load_ownership()
     run = owned_run(lab, run_path, ownership)
@@ -1554,7 +1609,7 @@ def execute(common, args, accounting):
     # One actual exclusive operation.lock spans the fresh-run check through
     # cleanup. Pinned start/verify and finalize->stop reuse this same lease.
     with run.lock():
-        executable, freezes = load_freezes(args, run)
+        executable, freezes = load_freezes(args, run, schedule['schema'])
         resources = {**common.EXPECTED_RESOURCES, 'max_pending': 4}
         require(len(run.manifest['validators']) == 4 and run.manifest['mode'] in ['cec', 'bft-control']
                 and run.manifest['resources'] == resources and run.manifest.get('guarded_engine') is not None,
@@ -1569,7 +1624,9 @@ def execute(common, args, accounting):
                   'workload_sha256': sha(args.workload), 'supervisor_sha256': sha(Path(__file__)),
                   'freezes': freezes, 'validated_resource_settings': resources, 'cpu_topology': machine,
                   'host_ram_before': host_ram,
-                  'resource_contract_before': contract, 'scope': 'Excluded finite concurrent calibration; no capacity or A5 claim.'}
+                  'resource_contract_before': contract, 'scope': ('Excluded finite concurrent calibration; no capacity or A5 claim.'
+                      if schedule['schema'] == 'cec-concurrent-load-plan-v1' else
+                      'Bounded independent arrival experiment; collection PASS is not a capacity, comparison or A5 verdict.')}
         lab.write_new(directory / 'result.json', lab.encoded(result))
         try:
             accounting.phase = 'prepare'

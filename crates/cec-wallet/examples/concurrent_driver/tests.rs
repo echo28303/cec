@@ -126,6 +126,122 @@ fn strict_plan_rejects_unknown_fields_and_changed_calibration() {
     );
 }
 
+fn experiment_plan(count: usize, spacing_ms: u64, drain_seconds: u64) -> ConcurrentPlan {
+    let mut value = plan_json();
+    value["schema"] = json!("cec-concurrent-load-plan-v2");
+    value["measured_actions"] = json!(count);
+    value["arrival_interval_ms"] = json!(spacing_ms);
+    value["drain_seconds"] = json!(drain_seconds);
+    serde_json::from_value(value).expect("SYNTHETIC_EXPERIMENT_PLAN")
+}
+
+#[test]
+fn bounded_experiment_inputs_preserve_the_legacy_contract() {
+    for plan in [experiment_plan(1, 1, 1), experiment_plan(15, 5000, 120)] {
+        okay(plan.shape());
+    }
+    for plan in [
+        experiment_plan(0, 1, 1),
+        experiment_plan(16, 1, 1),
+        experiment_plan(1, 0, 1),
+        experiment_plan(1, 5001, 1),
+        experiment_plan(1, 1, 0),
+        experiment_plan(1, 1, 121),
+    ] {
+        rejected(plan.shape(), "CONCURRENT_EXPERIMENT_PLAN");
+    }
+    let mut changed = experiment_plan(3, 100, 2);
+    changed.schema = "cec-concurrent-load-plan-v1".into();
+    rejected(changed.shape(), "CONCURRENT_CALIBRATION_PLAN");
+    changed.schema = "cec-concurrent-load-plan-v2".into();
+    changed.retry_rounds = 3;
+    rejected(changed.shape(), "CONCURRENT_EXPERIMENT_PLAN");
+}
+
+#[test]
+fn shortened_drain_censors_at_the_declared_stop_without_extending_actions() {
+    let plan = experiment_plan(3, 100, 2);
+    let w = okay(Window::from_plan(100, &plan));
+    assert_eq!(okay(w.scheduled(3)), 200_000_100);
+    assert_eq!(w.end, 300_000_100);
+    assert_eq!(w.stop, 2_300_000_100);
+    for index in 1..=3 {
+        assert_eq!(okay(w.deadline(index)), 2_300_000_100);
+    }
+    rejected(w.scheduled(4), "ACTION_INDEX");
+    rejected(Window::from_plan(u64::MAX, &plan), "CLOCK_BOUND");
+}
+
+#[test]
+fn largest_bounded_population_retains_individual_deadlines() {
+    let plan = experiment_plan(15, 5000, 120);
+    let w = okay(Window::from_plan(100, &plan));
+    assert_eq!(okay(w.scheduled(15)), 70_000_000_100);
+    assert_eq!(okay(w.deadline(1)), 120_000_000_100);
+    assert_eq!(okay(w.deadline(15)), 190_000_000_100);
+    assert_eq!(w.end, 75_000_000_100);
+    assert_eq!(w.stop, 195_000_000_100);
+}
+
+#[test]
+fn bounded_population_census_counts_unsubmitted_work_without_successes() {
+    let plan = experiment_plan(3, 1, 1);
+    let w = okay(Window::from_plan(100, &plan));
+    let mut reducer = okay(Reducer::base(w, Kind::ConsensusOnly));
+    let mut invalid = okay(Reducer::base(w, Kind::ConsensusOnly));
+    rejected(
+        invalid.apply(record(
+            Role::Scheduler,
+            1,
+            w.start,
+            Event::Offered {
+                index: 4,
+                scheduled_ns: w.start,
+            },
+        )),
+        "ACTION_INDEX",
+    );
+    for index in 1..=3 {
+        let at = okay(w.scheduled(index));
+        okay(reducer.apply(record(
+            Role::Scheduler,
+            (index * 2 - 1) as u64,
+            at,
+            Event::Offered {
+                index,
+                scheduled_ns: at,
+            },
+        )));
+        okay(reducer.apply(record(
+            Role::Scheduler,
+            (index * 2) as u64,
+            at + 3,
+            Event::Enqueued {
+                index,
+                started_ns: at + 1,
+                finished_ns: at + 2,
+                accepted: false,
+            },
+        )));
+    }
+    finish_roles(&mut reducer, w.stop + 1);
+    let summary = reducer.summary();
+    assert_eq!(summary["schema"], "cec-concurrent-load-summary-v2");
+    assert_eq!(summary["planned"], 3);
+    assert_eq!(summary["offers_recorded"], 3);
+    assert_eq!(summary["client_queue_full"], 3);
+    assert_eq!(summary["submission_event_census_complete"], true);
+    assert_eq!(summary["actual_not_submitted"], 3);
+    assert_eq!(summary["known_logical_submissions"], 0);
+    assert_eq!(summary["final"], 0);
+    let trace = serde_json::to_value(reducer).expect("SYNTHETIC_TRACE");
+    assert_eq!(trace["schema"], "cec-concurrent-load-trace-v2");
+    assert_eq!(trace["bounds"]["calibration_only"], false);
+    assert_eq!(trace["bounds"]["arrival_queue"], 3);
+    assert_eq!(trace["bounds"]["observation_queue"], 4);
+    assert_eq!(trace["bounds"]["capacity_or_steady_state_claim"], false);
+}
+
 #[test]
 fn deadlines_follow_scheduled_arrival_without_common_extension() {
     let w = window();
@@ -885,6 +1001,154 @@ fn observer_journal_progresses_while_sender_is_blocked() {
         okay(sender.join().expect("TEST_SENDER_JOIN"));
         okay(history.join().expect("TEST_OBSERVER_JOIN"));
     });
+}
+
+#[test]
+fn versioned_census_grace_is_bounded_and_does_not_extend_observation_deadlines() {
+    let window = okay(Window::bounded(0, 3, 100_000_000, 2_000_000_000, false));
+    assert_eq!(okay(window.deadline(1)), 2_300_000_000);
+    assert_eq!(okay(window.census_deadline()), 122_300_000_000);
+    okay(window.check_issuer_wait(window.stop, false));
+    rejected(
+        window.check_issuer_wait(okay(window.census_deadline()), false),
+        "ISSUER_CENSUS_LIMIT",
+    );
+    okay(window.check_issuer_wait(okay(window.census_deadline()), true));
+    let legacy = okay(Window::new(0));
+    assert_eq!(okay(legacy.census_deadline()), legacy.stop);
+    rejected(
+        legacy.check_issuer_wait(legacy.stop, false),
+        "ISSUER_NOT_COMPLETE_AT_CUTOFF",
+    );
+    rejected(
+        Window::bounded(u64::MAX - ISSUER_CENSUS_NS, 1, 1, 1, false),
+        "CLOCK_BOUND",
+    );
+}
+
+#[test]
+fn delayed_issuer_handoff_records_late_http_and_censors_without_recipient_work() {
+    // Real bounded threads/channels/fsynced journals, but public structural
+    // command/payment bytes only: no native payment or verifier is substituted.
+    let scratch = Scratch::new();
+    let origin = Instant::now();
+    let window = okay(Window::bounded(0, 1, 1_000_000, 1_000_000_000, false));
+    let cancelled = AtomicBool::new(false);
+    let (events_tx, events_rx) = mpsc::sync_channel(16);
+    let issuer = okay(Journal::new(
+        &scratch.0,
+        Role::Issuer,
+        origin,
+        events_tx.clone(),
+        &cancelled,
+    ));
+    let recipient = okay(Journal::new(
+        &scratch.0,
+        Role::Recipient,
+        origin,
+        events_tx,
+        &cancelled,
+    ));
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let (pending_tx, pending_rx) = mpsc::sync_channel(2);
+    thread::scope(|scope| {
+        let sender = scope.spawn(move || {
+            role_run(issuer, |journal| {
+                journal.emit(Event::CommandStarted { index: 1 })?;
+                checked(
+                    release_rx.recv_timeout(Duration::from_secs(3)),
+                    "TEST_SENDER_TIMEOUT",
+                )?;
+                let bytes = vec![0; cec_crypto::PAYMENT_BYTES];
+                let tx = cec_crypto::transaction_id(&bytes);
+                let started_ns = ns(origin);
+                journal.emit(Event::CommandFinished {
+                    index: 1,
+                    timings: json!({"offsets_ns":{"submit_request_started":started_ns,
+                    "submit_request_complete":started_ns}}),
+                    http: Some(HttpObservation {
+                        attempt: 0,
+                        started_ns,
+                        finished_ns: Some(started_ns),
+                        admitted: true,
+                        code: None,
+                        invalid_evidence: false,
+                    }),
+                    tx: Some(hex::encode(tx)),
+                })?;
+                journal.emit(Event::Prepared {
+                    index: 1,
+                    tx: hex::encode(tx),
+                    bytes: bytes.len(),
+                    sha256: sha(&bytes),
+                })?;
+                journal.emit(Event::ObservationQueueIntent { index: 1 })?;
+                let started_ns = ns(origin);
+                checked(
+                    pending_tx.try_send(PendingMessage::Payment(Pending {
+                        index: 1,
+                        tx,
+                        bytes,
+                    })),
+                    "TEST_PENDING_QUEUE",
+                )?;
+                journal.emit(Event::ObservationEnqueued {
+                    index: 1,
+                    started_ns,
+                    finished_ns: ns(origin),
+                    accepted: true,
+                })?;
+                checked(
+                    pending_tx.try_send(PendingMessage::IssuerComplete),
+                    "TEST_PENDING_QUEUE",
+                )
+            })
+        });
+        let first = events_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("TEST_FIRST_COMMAND");
+        assert!(matches!(
+            first.record.event,
+            Event::CommandStarted { index: 1 }
+        ));
+        assert!(first.record.recorded_ns < window.stop);
+        assert!(pause_until(origin, window.stop, &cancelled));
+        okay(window.check_issuer_wait(ns(origin), false));
+        release_tx.send(()).expect("TEST_RELEASE");
+        okay(role_run(recipient, |journal| {
+            let mut census = PendingCensus::new();
+            for _ in 0..2 {
+                let message = checked(
+                    pending_rx.recv_timeout(Duration::from_secs(3)),
+                    "TEST_PENDING_TIMEOUT",
+                )?;
+                require(
+                    census.receive(message, journal, window, origin)?.is_none(),
+                    "LATE_RECIPIENT_WORK_STARTED",
+                )?;
+            }
+            require(census.issuer_done, "TEST_CENSUS_INCOMPLETE")?;
+            window.check_issuer_wait(ns(origin), census.issuer_done)
+        }));
+        okay(sender.join().expect("TEST_SENDER_PANIC"));
+    });
+    assert!(!cancelled.load(Ordering::SeqCst));
+    let issuer = scratch.records("issuer");
+    let command = &issuer[1]["event"];
+    assert!(
+        command["http"]["started_ns"]
+            .as_u64()
+            .is_some_and(|at| at >= window.stop)
+    );
+    assert_eq!(
+        issuer.last().expect("TEST_ISSUER_COMPLETE")["event"]["event"],
+        "complete"
+    );
+    let recipient = scratch.records("recipient");
+    assert_eq!(recipient.len(), 3);
+    assert_eq!(recipient[0]["event"]["event"], "observation_dequeued");
+    assert_eq!(recipient[1]["event"]["outcome"], "TIMED_OUT");
+    assert_eq!(recipient[2]["event"]["event"], "complete");
 }
 
 fn assert_primary_failure(reducer: &Reducer, code: &str, outcome: &str) {

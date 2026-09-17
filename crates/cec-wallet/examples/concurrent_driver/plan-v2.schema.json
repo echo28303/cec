@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cec-concurrent-load-plan-v2",
+  "title": "CEC bounded concurrent independent arrivals, private input",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "reference_plan_file", "kind", "measured_actions",
+    "arrival_interval_ms", "drain_seconds", "artifact_poll_interval_ms",
+    "history_poll_interval_ms", "observer_roles", "retry_rounds"
+  ],
+  "properties": {
+    "schema": { "const": "cec-concurrent-load-plan-v2" },
+    "reference_plan_file": { "type": "string", "pattern": "^/", "minLength": 2 },
+    "kind": { "enum": ["real_wallet", "consensus_only"] },
+    "measured_actions": { "type": "integer", "minimum": 1, "maximum": 15 },
+    "arrival_interval_ms": { "type": "integer", "minimum": 1, "maximum": 5000 },
+    "drain_seconds": { "type": "integer", "minimum": 1, "maximum": 120 },
+    "artifact_poll_interval_ms": { "const": 1000 },
+    "history_poll_interval_ms": { "const": 1000 },
+    "observer_roles": { "const": 2 },
+    "retry_rounds": { "const": 2 }
+  },
+  "$comment": "A versioned bounded experiment, not an acceptance or performance claim. Runtime requires the unchanged strict end-to-end plan, one genuine warmup and independent measured actions with distinct wallet/keyring/cache/config paths. The parent plan has at most sixteen actions including warmup. Each measured cutoff is min(scheduled arrival plus120 seconds, end of declared arrivals plus declared drain). After cutoff, the recipient waits at most120 additional seconds for the already-running issuer command and its complete submission census; this does not extend any eligible observation deadline or permit a new queued send, retry or recipient operation. Late in-flight CLI HTTP dispatch/completion remains explicitly counted and censored. The external whole-driver watchdog bounds a stuck synchronous command. Native verification, durability, observation roles, polling, exact retries and all byte/queue limits remain bounded. The separate v1 schema keeps its original twelve-action calibration contract."
+}

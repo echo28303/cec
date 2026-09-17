@@ -23,6 +23,63 @@ pub(super) enum PendingMessage {
     IssuerComplete,
 }
 
+// This handoff accounts for an already-running genuine CLI command even when
+// its proving/HTTP work ends after the observation cutoff. Late tasks get no
+// wallet open, replay, receipt polling or retry; their actual issuer clocks and
+// a durable censored outcome remain in the separate journals.
+pub(super) struct PendingCensus {
+    seen: BTreeSet<usize>,
+    pub issuer_done: bool,
+}
+impl PendingCensus {
+    pub fn new() -> Self {
+        Self {
+            seen: BTreeSet::new(),
+            issuer_done: false,
+        }
+    }
+
+    pub fn receive(
+        &mut self,
+        message: PendingMessage,
+        journal: &mut Journal<'_>,
+        window: Window,
+        origin: Instant,
+    ) -> Result<Option<Pending>> {
+        match message {
+            PendingMessage::IssuerComplete => {
+                require(!self.issuer_done, "DUPLICATE_ISSUER_COMPLETE")?;
+                self.issuer_done = true;
+                Ok(None)
+            }
+            PendingMessage::Payment(pending) => {
+                let index = pending.index;
+                journal.active = Some(index);
+                require(
+                    (1..=window.count).contains(&index)
+                        && self.seen.insert(index)
+                        && !self.issuer_done,
+                    "DUPLICATE_OBSERVATION_TASK",
+                )?;
+                require(
+                    cec_crypto::transaction_id(&pending.bytes) == pending.tx,
+                    "OBSERVATION_TASK_IDENTITY",
+                )?;
+                journal.emit(Event::ObservationDequeued { index })?;
+                if !window.calibration && ns(origin) >= window.deadline(index)? {
+                    journal.emit(Event::Outcome {
+                        index,
+                        outcome: "TIMED_OUT",
+                        code: None,
+                    })?;
+                    return Ok(None);
+                }
+                Ok(Some(pending))
+            }
+        }
+    }
+}
+
 pub(super) fn schedule(
     journal: &mut Journal<'_>,
     sender: SyncSender<usize>,
@@ -30,7 +87,7 @@ pub(super) fn schedule(
     origin: Instant,
     cancelled: &AtomicBool,
 ) -> Result<()> {
-    for index in 1..=COUNT {
+    for index in 1..=window.count {
         journal.active = None;
         let scheduled_ns = window.scheduled(index)?;
         if !pause_until(origin, scheduled_ns, cancelled) {
@@ -872,50 +929,36 @@ pub(super) fn consume(
 ) -> Result<()> {
     let mut active = BTreeMap::<usize, Recipient>::new();
     let mut order = VecDeque::new();
-    let mut seen = BTreeSet::new();
-    let mut issuer_done = false;
+    let mut census = PendingCensus::new();
     loop {
         if cancelled.load(Ordering::SeqCst) {
             return Err(Failure("ROLE_CANCELLED"));
         }
+        if !window.calibration {
+            window.check_issuer_wait(ns(origin), census.issuer_done)?;
+        }
         while let Ok(message) = incoming.try_recv() {
-            match message {
-                PendingMessage::IssuerComplete => {
-                    require(!issuer_done, "DUPLICATE_ISSUER_COMPLETE")?;
-                    issuer_done = true;
-                }
-                PendingMessage::Payment(pending) => {
-                    let index = pending.index;
-                    journal.active = Some(index);
-                    require(
-                        (1..=COUNT).contains(&index) && seen.insert(index) && !issuer_done,
-                        "DUPLICATE_OBSERVATION_TASK",
-                    )?;
-                    require(
-                        cec_crypto::transaction_id(&pending.bytes) == pending.tx,
-                        "OBSERVATION_TASK_IDENTITY",
-                    )?;
-                    run.stable_inputs(index)?;
-                    journal.emit(Event::ObservationDequeued { index })?;
-                    let config = &run.configs[&run.plan.actions[index].recipient_config];
-                    let wallet = checked(
-                        Wallet::open(&config.wallet_dir, &config.keyring_dir),
-                        "RECIPIENT_WALLET_OPEN",
-                    )?;
-                    active.insert(
-                        index,
-                        Recipient {
-                            pending,
-                            wallet,
-                            applied_height: None,
-                            receipt: None,
-                            marks: BTreeMap::new(),
-                            polls: 0,
-                            due: ns(origin),
-                        },
-                    );
-                    order.push_back(index);
-                }
+            if let Some(pending) = census.receive(message, journal, window, origin)? {
+                let index = pending.index;
+                run.stable_inputs(index)?;
+                let config = &run.configs[&run.plan.actions[index].recipient_config];
+                let wallet = checked(
+                    Wallet::open(&config.wallet_dir, &config.keyring_dir),
+                    "RECIPIENT_WALLET_OPEN",
+                )?;
+                active.insert(
+                    index,
+                    Recipient {
+                        pending,
+                        wallet,
+                        applied_height: None,
+                        receipt: None,
+                        marks: BTreeMap::new(),
+                        polls: 0,
+                        due: ns(origin),
+                    },
+                );
+                order.push_back(index);
             }
         }
         journal.active = None;
@@ -934,7 +977,7 @@ pub(super) fn consume(
             }
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
         }
-        if issuer_done && active.is_empty() {
+        if census.issuer_done && active.is_empty() {
             done.store(true, Ordering::SeqCst);
             journal.active = None;
             return Ok(());
@@ -999,9 +1042,7 @@ pub(super) fn consume(
             }
         }
         journal.active = None;
-        if ns(origin) >= window.stop && !issuer_done {
-            return Err(Failure("ISSUER_NOT_COMPLETE_AT_CUTOFF"));
-        }
+        window.check_issuer_wait(ns(origin), census.issuer_done)?;
         thread::sleep(TICK);
     }
 }

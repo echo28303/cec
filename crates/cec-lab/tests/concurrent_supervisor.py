@@ -165,6 +165,53 @@ class InputsAndResources(Fixtures):
         path.chmod(0o644)
         self.expect('OWNER_ONLY_FILE_REQUIRED', load.read_json, path, private=True)
 
+    def test_adjustable_workload_keeps_independent_wallets_and_strict_bounds(self):
+        value = workload()
+        value.update(schema='cec-concurrent-workload-v1', schedule={'arrival_interval_ms': 100, 'drain_seconds': 2})
+        value['actions'] = value['actions'][:4]
+        self.assertEqual(load.validate_workload(value), {'schema': 'cec-concurrent-load-plan-v2',
+            'measured_actions': 3, 'arrival_interval_ms': 100, 'drain_seconds': 2})
+        for field, invalid in [('arrival_interval_ms', 0), ('arrival_interval_ms', 5001),
+                               ('drain_seconds', 0), ('drain_seconds', 121), ('drain_seconds', True)]:
+            changed = copy.deepcopy(value)
+            changed['schedule'][field] = invalid
+            with self.subTest(field=field, value=invalid), self.assertRaises(load.Failure):
+                load.validate_workload(changed)
+        for changed in [dict(value, actions=value['actions'][:1]),
+                        dict(value, actions=value['actions'] * 5)]:
+            self.expect('CONCURRENT_EXPERIMENT_PLAN', load.validate_workload, changed)
+        value['actions'][1]['depends_on'] = 0
+        self.expect('INDEPENDENT_WORKLOAD_REQUIRED', load.validate_workload, value)
+
+    def test_versioned_plan_schema_and_runtime_agree_on_bounded_inputs(self):
+        from jsonschema import Draft202012Validator
+        schema = json.loads((ROOT / 'crates/cec-wallet/examples/concurrent_driver/plan-v2.schema.json').read_text())
+        validator = Draft202012Validator(schema)
+        original = {'schema': 'cec-concurrent-load-plan-v2', 'reference_plan_file': '/public/reference.json',
+            'kind': 'real_wallet', 'measured_actions': 3, 'arrival_interval_ms': 100, 'drain_seconds': 2,
+            'artifact_poll_interval_ms': 1000, 'history_poll_interval_ms': 1000, 'observer_roles': 2, 'retry_rounds': 2}
+        cases = [(original, True)]
+        for name, values in {'measured_actions': [0, 1, 15, 16, True], 'arrival_interval_ms': [0, 1, 5000, 5001],
+                             'drain_seconds': [0, 1, 120, 121], 'reference_plan_file': ['/', 'relative'],
+                             'kind': ['consensus_only', 'unknown'], 'retry_rounds': [True, 3]}.items():
+            for value in values:
+                changed = dict(original, **{name: value})
+                cases.append((changed, validator.is_valid(changed)))
+        cases.append((dict(original, unknown=True), False))
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(validator.is_valid(value), expected)
+                if expected:
+                    load.validate_concurrent_plan(value)
+                else:
+                    with self.assertRaises(load.Failure):
+                        load.validate_concurrent_plan(value)
+        legacy = dict(original, schema='cec-concurrent-load-plan-v1', measured_actions=12,
+                      arrival_interval_ms=5000, drain_seconds=120)
+        self.assertEqual(load.validate_concurrent_plan(legacy)['measured_actions'], 12)
+        self.expect('CONCURRENT_CALIBRATION_PLAN', load.validate_concurrent_plan,
+                    dict(legacy, measured_actions=3))
+
     def test_symlink_and_noncanonical_inputs_reject(self):
         path = self.put('input.json', {})
         link = self.base / 'alias.json'
@@ -539,20 +586,33 @@ class BuildFreezes(Fixtures):
 
 
 class TraceAndCleanup(Fixtures):
-    def trace(self, censored=False):
-        start, finished = 1000, 180000001000
+    def trace(self, censored=False, bounded=None):
+        count, spacing_ms, drain_seconds = (12, 5000, 120) if bounded is None else bounded
+        version = 'v1' if bounded is None else 'v2'
+        start, spacing, drain = 1000, spacing_ms * 1000000, drain_seconds * 1000000000
+        stop = start + count * spacing + drain
+        finished = stop if bounded is None else stop + 10
+        plan = {'schema': 'cec-concurrent-load-plan-' + version,
+            'reference_plan_file': str(self.base / 'result/private/reference-plan.json'),
+            'kind': 'consensus_only', 'measured_actions': count,
+            'arrival_interval_ms': spacing_ms, 'drain_seconds': drain_seconds,
+            'artifact_poll_interval_ms': 1000, 'history_poll_interval_ms': 1000,
+            'observer_roles': 2, 'retry_rounds': 2}
+        wrapper = self.put('result/private/concurrent-plan.json', plan)
+        plan_hash = load.sha(wrapper)
         journal = {role: [] for role in ROLES}
         def emit(role, at, event):
             journal[role].append({'role': role, 'sequence': len(journal[role]) + 1, 'recorded_ns': at, 'event': event})
         actions = []
-        for index in range(1, 13):
-            scheduled = start + (index - 1) * 5000000000
-            done = censored and index == 12
-            action = {'index': index, 'scheduled_ns': scheduled, 'deadline_ns': scheduled + 120000000000,
+        for index in range(1, count + 1):
+            scheduled = start + (index - 1) * spacing
+            deadline = min(scheduled + 120000000000, stop)
+            done = censored and index == count
+            action = {'index': index, 'scheduled_ns': scheduled, 'deadline_ns': deadline,
                 'offered_ns': scheduled, 'enqueue_bracket': [scheduled, scheduled + 1, True], 'dequeued_ns': scheduled + 2,
                 'command_in_flight': False, 'commands': [], 'direct_http_intents': {}, 'http': {}, 'tx_id_hex': None,
                 'prepared': None, 'marks': {}, 'outcome': 'TIMED_OUT' if done else 'PASS',
-                'failure_code': None, 'finished_ns': scheduled + (120000000001 if done else 7),
+                'failure_code': None, 'finished_ns': deadline + 1 if done else scheduled + 7,
                 'outcome_observations': []}
             emit('scheduler', scheduled, {'event': 'offered', 'index': index, 'scheduled_ns': scheduled})
             emit('scheduler', scheduled + 1, {'event': 'enqueued', 'index': index, 'started_ns': scheduled, 'finished_ns': scheduled + 1, 'accepted': True})
@@ -580,19 +640,24 @@ class TraceAndCleanup(Fixtures):
             {'persisted_ns': record['recorded_ns'] + 1, 'reducer_received_ns': record['recorded_ns'] + 2}
             for values in journal.values() for record in values]
         deliveries.sort(key=lambda value: value['reducer_received_ns'])
-        trace = {'schema': 'cec-concurrent-load-trace-v1', 'state': 'PASS', 'clock': 'single-process-Instant-origin-nanoseconds',
+        trace = {'schema': 'cec-concurrent-load-trace-' + version, 'state': 'PASS', 'clock': 'single-process-Instant-origin-nanoseconds',
             'run_id': 'public-run', 'run_manifest_sha256': PUBLIC_HASH, 'mode': 'cec', 'kind': 'consensus_only',
-            'plan_sha256': PUBLIC_HASH, 'provenance': {'public_fixture': True}, 'finished_ns': finished,
-            'bounds': {}, 'history': [], 'role_phases': [],
+            'plan_sha256': plan_hash, 'provenance': {'public_fixture': True}, 'finished_ns': finished,
+            'bounds': {'calibration_only': version == 'v1', 'measured_actions': count,
+                'spacing_ns': spacing, 'per_action_limit_ns': 120000000000,
+                'drain_limit_ns': drain, 'arrival_queue': count, 'observation_queue': count + 1,
+                'issuer_census_grace_ns': 0 if bounded is None else 120000000000,
+                'issuer_census_deadline_ns': stop + (0 if bounded is None else 120000000000)},
+            'history': [], 'role_phases': [],
             'role_sequences': {role: len(values) for role, values in journal.items()}, 'completed_roles': ROLES,
             'role_recorded_ns': {role: values[-1]['recorded_ns'] for role, values in journal.items()},
             'journal_event_count': len(deliveries), 'journal_deliveries': deliveries, 'failures': [],
-            'arrival_start_ns': start, 'arrival_window_end_ns': start + 60000000000,
-            'global_drain_deadline_ns': start + 180000000000, 'actions': actions}
-        complete = 11 if censored else 12
-        summary = {'schema': 'cec-concurrent-load-summary-v1', 'state': 'PASS', 'kind': 'consensus_only', 'planned': 12,
-            'warmup': 1, 'submission_event_census_complete': True, 'offers_recorded': 12, 'enqueues_recorded': 12,
-            'issuer_dequeues_recorded': 12, 'known_logical_submissions': 12, 'known_http_attempts': 12, 'known_retry_attempts': 0,
+            'arrival_start_ns': start, 'arrival_window_end_ns': start + count * spacing,
+            'global_drain_deadline_ns': stop, 'actions': actions}
+        complete = count - int(censored)
+        summary = {'schema': 'cec-concurrent-load-summary-' + version, 'state': 'PASS', 'kind': 'consensus_only', 'planned': count,
+            'warmup': 1, 'submission_event_census_complete': True, 'offers_recorded': count, 'enqueues_recorded': count,
+            'issuer_dequeues_recorded': count, 'known_logical_submissions': count, 'known_http_attempts': count, 'known_retry_attempts': 0,
             'reserved': complete, 'pc_observed': complete, 'final': complete, 'checkpointed': complete, 'spendable': complete,
             'invalid_evidence': 0, 'locally_rejected': 0, 'timed_out': int(censored), 'stalled_poll_limit': 0,
             'known_unresolved_submitted': int(censored)}
@@ -600,8 +665,42 @@ class TraceAndCleanup(Fixtures):
         self.put('result/driver/summary.json', summary)
         for role, records in journal.items():
             self.put('result/driver/' + role + '.jsonl', ''.join(json.dumps(record) + '\n' for record in records))
-        args = [self.base / 'result', 'public-run', PUBLIC_HASH, 'cec', 'consensus_only', PUBLIC_HASH, {'public_fixture': True}]
+        args = [self.base / 'result', 'public-run', PUBLIC_HASH, 'cec', 'consensus_only', plan_hash, {'public_fixture': True}]
         return args, trace, summary
+
+    def test_bounded_schedule_and_censored_census_bind_actual_plan(self):
+        args, trace, _ = self.trace(censored=True, bounded=(3, 100, 2))
+        result = load.validate_trace(*args)
+        self.assertFalse(result['all_measured_complete'])
+        self.assertEqual(result['counts']['known_logical_submissions'], 3)
+        self.assertEqual(result['counts']['final'], 2)
+        self.assertEqual(result['counts']['timed_out'], 1)
+        self.assertEqual(trace['arrival_window_end_ns'], 300001000)
+        self.assertEqual(trace['global_drain_deadline_ns'], 2300001000)
+        self.assertEqual({action['deadline_ns'] for action in trace['actions']}, {2300001000})
+        wrapper = self.base / 'result/private/concurrent-plan.json'
+        changed = load.read_json(wrapper)
+        changed['drain_seconds'] = 3
+        self.put(wrapper, changed)
+        self.expect('CONCURRENT_PLAN_BINDING', load.validate_trace, *args)
+
+    def test_bounded_trace_cannot_forge_deadline_or_declaration(self):
+        args, trace, _ = self.trace(bounded=(3, 100, 2))
+        trace['bounds']['measured_actions'] = 12
+        self.put('result/driver/trace.json', trace)
+        self.expect('TRACE_PLAN_BOUNDS', load.validate_trace, *args)
+        args, trace, _ = self.trace(bounded=(3, 100, 2))
+        trace['actions'][0]['deadline_ns'] += 1
+        self.put('result/driver/trace.json', trace)
+        self.expect('ACTION_CENSUS_OR_DEADLINE', load.validate_trace, *args)
+
+    def test_census_grace_is_explicit_and_cannot_redefine_the_observation_window(self):
+        for field in ('issuer_census_grace_ns', 'issuer_census_deadline_ns'):
+            args, trace, _ = self.trace(censored=True, bounded=(3, 100, 2))
+            self.assertEqual(load.validate_trace(*args)['counts']['final'], 2)
+            trace['bounds'][field] += 1
+            self.put('result/driver/trace.json', trace)
+            self.expect('TRACE_CENSUS_BOUND', load.validate_trace, *args)
 
     def insert_record(self, trace, role, at, event):
         path = self.base / f'result/driver/{role}.jsonl'

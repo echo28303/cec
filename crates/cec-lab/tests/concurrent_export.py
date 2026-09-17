@@ -95,10 +95,21 @@ class ConcurrentExport(unittest.TestCase):
                 'final_parent_counters_observed': True, 'terminal_branch_proc_io_complete': False},
             'scope': X.S.LIFECYCLE_SCOPE, 'semantics': X.S.LIFECYCLE_SEMANTICS}
 
-    def fixture(self, mode='cec', kind='real_wallet'):
+    def fixture(self, mode='cec', kind='real_wallet', bounded=None):
         run_dir = self.base / ('run-' + mode + '-' + kind)
         directory = run_dir / 'evidence/concurrent-public'
-        start, finish = 10 * NS, 190 * NS
+        count, interval_ms, drain_seconds = (12, 5000, 120) if bounded is None else bounded
+        version = 'v1' if bounded is None else 'v2'
+        spacing = interval_ms * 1000000
+        start = 10 * NS
+        window_end = start + count * spacing
+        finish = window_end + drain_seconds * NS
+        collected = finish + (0 if bounded is None else 10)
+        plan = {'schema': 'cec-concurrent-load-plan-' + version,
+            'reference_plan_file': str(directory / 'private/reference-plan.json'), 'kind': kind,
+            'measured_actions': count, 'arrival_interval_ms': interval_ms, 'drain_seconds': drain_seconds,
+            'artifact_poll_interval_ms': 1000, 'history_poll_interval_ms': 1000, 'observer_roles': 2, 'retry_rounds': 2}
+        plan_hash = X.S.sha(self.put(directory / 'private/concurrent-plan.json', plan))
         journals = {role: [] for role in X.ROLES}
         def emit(role, at, event):
             journals[role].append({'role': role, 'sequence': len(journals[role]) + 1, 'recorded_ns': at, 'event': event})
@@ -107,8 +118,8 @@ class ConcurrentExport(unittest.TestCase):
         emit('history', start + 2, {'event': 'phase', 'index': None, **{key: value for key, value in history_phase.items() if key != 'role'}})
         emit('history', start + 3, {'event': 'history', 'height': 2, 'state_hash': HASH, 'native_tip': HASH, 'verified_ns': start + 3})
         actions = []
-        for index in range(1, 13):
-            at = start + (index - 1) * 5 * NS
+        for index in range(1, count + 1):
+            at = start + (index - 1) * spacing
             tx = f'{index + 100:064x}'
             command = F.command('send', at + 10, tx)
             http = {'attempt': 0, 'started_ns': at + 47, 'finished_ns': at + 50,
@@ -126,7 +137,7 @@ class ConcurrentExport(unittest.TestCase):
             phase = {'role': 'recipient', 'kind': 'exact_target_request_and_witness',
                 'started_ns': at + 63, 'finished_ns': at + 64, 'code': 'SPENDABLE'}
             artifacts = {name: {'bytes': 100, 'sha256': HASH} for name in X.ARTIFACTS} if mode == 'cec' else {}
-            action = {'index': index, 'scheduled_ns': at, 'deadline_ns': at + 120 * NS,
+            action = {'index': index, 'scheduled_ns': at, 'deadline_ns': min(at + 120 * NS, finish),
                 'offered_ns': at, 'enqueue_bracket': [at, at + 1, True], 'dequeued_ns': at + 2,
                 'command_in_flight': False, 'commands': [command] if kind == 'real_wallet' else [],
                 'tx_id_hex': tx, 'prepared': {'bytes': 9000, 'sha256': HASH, 'readback_complete_ns': at + 52},
@@ -161,7 +172,7 @@ class ConcurrentExport(unittest.TestCase):
             emit('recipient', at + 66, {'event': 'outcome', 'index': index, 'outcome': 'PASS', 'code': None})
             actions.append(action)
         for role in X.ROLES:
-            emit(role, finish - 2, {'event': 'complete'})
+            emit(role, collected - 2, {'event': 'complete'})
         deliveries = [{key: value for key, value in row.items() if key != 'event'} |
             {'persisted_ns': row['recorded_ns'] + 1, 'reducer_received_ns': row['recorded_ns'] + 2}
             for rows in journals.values() for row in rows]
@@ -169,26 +180,31 @@ class ConcurrentExport(unittest.TestCase):
         provenance = {'executing_binary_sha256': HASH, 'embedded_source_sha256': {name: HASH for name in X.H.SOURCE_NAMES},
             'compiler_and_features': 'recorded_by_external_locked_build_manifest',
             **{'concurrent_' + name + '_sha256': HASH for name in ['module', 'records', 'workers', 'entry', 'plan_schema']}}
-        trace = {'schema': 'cec-concurrent-load-trace-v1', 'state': 'PASS', 'clock': 'single-process-Instant-origin-nanoseconds',
-            'run_id': RUN_ID, 'run_manifest_sha256': HASH, 'mode': mode, 'kind': kind, 'plan_sha256': HASH,
-            'provenance': provenance, 'bounds': {}, 'arrival_start_ns': start, 'arrival_window_end_ns': start + 60 * NS,
-            'global_drain_deadline_ns': start + 180 * NS, 'finished_ns': finish,
+        trace = {'schema': 'cec-concurrent-load-trace-' + version, 'state': 'PASS', 'clock': 'single-process-Instant-origin-nanoseconds',
+            'run_id': RUN_ID, 'run_manifest_sha256': HASH, 'mode': mode, 'kind': kind, 'plan_sha256': plan_hash,
+            'provenance': provenance, 'bounds': {'calibration_only': version == 'v1', 'measured_actions': count,
+                'spacing_ns': spacing, 'per_action_limit_ns': 120 * NS, 'drain_limit_ns': drain_seconds * NS,
+                'arrival_queue': count, 'observation_queue': count + 1,
+                'issuer_census_grace_ns': 0 if bounded is None else 120 * NS,
+                'issuer_census_deadline_ns': finish + (0 if bounded is None else 120 * NS)},
+            'arrival_start_ns': start, 'arrival_window_end_ns': window_end,
+            'global_drain_deadline_ns': finish, 'finished_ns': collected,
             'role_sequences': {role: len(rows) for role, rows in journals.items()},
             'role_recorded_ns': {role: rows[-1]['recorded_ns'] for role, rows in journals.items()}, 'completed_roles': list(X.ROLES),
             'actions': actions, 'history': [{'height': 2, 'state_hash_hex': HASH, 'native_tip_hex': HASH, 'verified_ns': start + 3}],
             'role_phases': [history_phase], 'failures': [], 'journal_event_count': len(deliveries), 'journal_deliveries': deliveries}
-        summary = {'schema': 'cec-concurrent-load-summary-v1', 'state': 'PASS', 'kind': kind, 'planned': 12, 'warmup': 1,
-            'submission_event_census_complete': True, 'offers_recorded': 12, 'enqueues_recorded': 12,
-            'issuer_dequeues_recorded': 12, 'known_logical_submissions': 12, 'known_http_attempts': 12, 'known_retry_attempts': 0,
-            'reserved': 12 if mode == 'cec' else 0, 'pc_observed': 12 if mode == 'cec' else 0,
-            'final': 12, 'checkpointed': 12, 'spendable': 12, 'invalid_evidence': 0, 'locally_rejected': 0,
+        summary = {'schema': 'cec-concurrent-load-summary-' + version, 'state': 'PASS', 'kind': kind, 'planned': count, 'warmup': 1,
+            'submission_event_census_complete': True, 'offers_recorded': count, 'enqueues_recorded': count,
+            'issuer_dequeues_recorded': count, 'known_logical_submissions': count, 'known_http_attempts': count, 'known_retry_attempts': 0,
+            'reserved': count if mode == 'cec' else 0, 'pc_observed': count if mode == 'cec' else 0,
+            'final': count, 'checkpointed': count, 'spendable': count, 'invalid_evidence': 0, 'locally_rejected': 0,
             'timed_out': 0, 'stalled_poll_limit': 0, 'known_unresolved_submitted': 0}
         for name, value in [('trace.json', trace), ('summary.json', summary)]:
             self.put(directory / 'driver' / name, value)
         for role, rows in journals.items():
             self.put(directory / 'driver' / (role + '.jsonl'), b''.join(X.encode(row).replace(b'\n', b'') + b'\n' for row in rows))
         setup_actions = [F.action(0, mode, fallback=mode == 'bft-control')]
-        for _ in range(12):
+        for _ in range(count):
             setup_actions.append({'sample': 'measured', 'depends_on': None, 'started_ns': None, 'deadline_ns': None,
                 'finished_ns': None, 'outcome': 'NOT_STARTED', 'failure_code': None, 'tx_id_hex': None,
                 'attempted': False, 'exact_retries': 0, 'poll_count': 0, 'in_flight_command': None,
@@ -197,8 +213,8 @@ class ConcurrentExport(unittest.TestCase):
         setup = {'schema': 'cec-concurrent-load-setup-v1', 'state': 'PASS', 'clock': trace['clock'], 'run_id': trace['run_id'],
             'run_manifest_sha256': HASH, 'mode': mode, 'provenance': {key: provenance[key] for key in
                 ['executing_binary_sha256', 'embedded_source_sha256', 'compiler_and_features']},
-            'bounds': {'warmup': 1, 'measured': 12, 'setup_is_measured': False}, 'setup_commands': [],
-            'initial_empty_wallet_checks': list(range(13)), 'actions': setup_actions, 'summary': None}
+            'bounds': {'warmup': 1, 'measured': count, 'setup_is_measured': False}, 'setup_commands': [],
+            'initial_empty_wallet_checks': list(range(count + 1)), 'actions': setup_actions, 'summary': None}
         if kind == 'consensus_only':
             for item in actions:
                 clocks = F.command('send', 2000000 + item['index'] * 1000, item['tx_id_hex'])['offsets_ns']
@@ -219,7 +235,7 @@ class ConcurrentExport(unittest.TestCase):
             'process_observations': [], 'node_metric_observations': [], 'clock_ticks_per_second': 100,
             'storage_before': storage, 'limitations': []}
         supervisor = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'PASS', 'driver_exit_code': 0,
-            'kind': kind, 'cgroup_io_mode': 'required', 'plans': {'wrapper_sha256': HASH},
+            'kind': kind, 'cgroup_io_mode': 'required', 'plans': {'wrapper_sha256': plan_hash},
             'lifecycle_task_io': self.accounting(),
             'resource_contract_before': {'properties': {'MainPID': '777', 'MemorySwapMax': '0'}, 'swap': self.swap(),
                 'sample': self.sample(), 'cgroup_io': {'mode': 'required', 'status': 'OBSERVED',
@@ -230,9 +246,9 @@ class ConcurrentExport(unittest.TestCase):
         driver_row = next(row for row in supervisor['lifecycle_task_io']['direct_children'] if row['role'] == 'driver')
         self.put(directory / 'process.json', {'state': 'TERMINAL', 'pid': driver_row['pid'], 'start_ticks': driver_row['start_ticks'],
             'boot_id': BOOT, 'exit_code': 0, 'cleanup': {'live_members_after': [], 'errors': []}})
-        self.add_storage_fixture(run, directory, supervisor, resources)
+        self.add_storage_fixture(run, directory, supervisor, resources, count)
         self.put(directory / 'resources.json', resources)
-        supervisor['driver'] = X.S.validate_trace(directory, run.manifest['run_id'], HASH, mode, kind, HASH, provenance)
+        supervisor['driver'] = X.S.validate_trace(directory, run.manifest['run_id'], HASH, mode, kind, plan_hash, provenance)
         self.put(directory / 'result.json', supervisor)
         freezes = {'expected_trace_provenance': provenance, 'driver_sha256': HASH, 'profile': {
             name: HASH for name in ['Cargo.lock', 'artifacts/crypto-lock.json', 'artifacts/crypto-profile.json', 'artifacts/verification-key.bin']}}
@@ -241,7 +257,7 @@ class ConcurrentExport(unittest.TestCase):
     def swap(self):
         return {'max_bytes': 0, 'current_bytes': 0, 'peak_bytes': 0, 'events': {'high': 0, 'max': 0, 'fail': 0}}
 
-    def add_storage_fixture(self, run, directory, supervisor, resources):
+    def add_storage_fixture(self, run, directory, supervisor, resources, population=12):
         # An explicit second, supervisor-only clock. The Rust fixture clocks
         # are intentionally different and never mapped onto these timestamps.
         for lifecycle in (supervisor['lifecycle_task_io'], resources['lifecycle_task_io']):
@@ -252,7 +268,8 @@ class ConcurrentExport(unittest.TestCase):
                 for name in ('launch_started_ns', 'launch_observed_ns', 'terminal_observed_ns', 'wait_finished_ns'):
                     row[name] *= 10000000
         generated = {'schema': 'cec-lab-generated-v0', 'mode': run.manifest['mode'], 'network_id_hex': 'b' * 64,
-            'config_hash_hex': HASH, 'profile_id_hex': HASH, 'validators': [
+            'config_hash_hex': HASH, 'profile_id_hex': HASH,
+            'wallet_names': [f'public-wallet-{i}' for i in range(2 * (population + 1))], 'validators': [
                 {'operator_id': f'v{i:03}', 'libp2p_peer_id': T.context(i)['transport_peer_id']} for i in range(4)]}
         path = self.put(run.path / 'generated-public.json', generated)
         run.manifest['immutable_files_sha256'] = {'generated-public.json': X.S.sha(path)}
@@ -351,6 +368,59 @@ class ConcurrentExport(unittest.TestCase):
         self.assertNotIn('PUBLIC_TEST_DISCARDED_DIAGNOSTIC', json.dumps(projected))
         self.assertNotIn('error_code', projected)
 
+    def test_bounded_arrivals_keep_population_windows_and_complete_wallet_scan_groups(self):
+        for mode, kind, count in [('cec', 'real_wallet', 3), ('bft-control', 'consensus_only', 15),
+                                 ('cec', 'consensus_only', 1)]:
+            with self.subTest(mode=mode, kind=kind, count=count):
+                fixture = self.fixture(mode, kind, bounded=(count, 100, 2))
+                bundle = self.bundle(fixture)
+                result, detail, identity, trace = [X.H.parse(bundle[name]) for name in
+                    ['benchmark-result.json', 'companion.json', 'identity.json', 'trace.json']]
+                X.H.validate_original(result)
+                self.assertEqual(detail['schema'], 'cec-concurrent-experiment-summary-v2')
+                self.assertEqual(identity['schema'], 'cec-concurrent-experiment-identity-v2')
+                self.assertEqual(identity['required_wallet_scan_groups'], [count + 1, count + 1])
+                self.assertEqual(trace['source_schema'], 'cec-concurrent-load-trace-v2')
+                self.assertEqual(len(trace['actions']), count)
+                self.assertEqual(detail['planned'], count)
+                setup = X.H.parse(bundle['setup.json'])
+                self.assertEqual(setup['unstarted_measured_count'], count)
+                self.assertEqual(setup['initial_empty_recipient_count'], count + 1)
+                self.assertEqual(detail['arrivals']['offered'], count)
+                self.assertEqual(detail['arrivals']['actual_never_submitted'], 0)
+                self.assertEqual(result['counts']['final'], count)
+                self.assertEqual(detail['intervals']['scheduled_seconds'], count / 10)
+                self.assertEqual(result['measurement_seconds'], count / 10 + 2)
+                self.assertEqual(detail['census_closeout']['observed_after_eligible_end_ns'], 10)
+                self.assertEqual(detail['census_closeout']['actual_driver_finish_ns'], trace['finished_ns'])
+                self.assertEqual(detail['census_closeout']['issuer_wait_deadline_ns'], trace['global_drain_deadline_ns'] + 120 * NS)
+                self.assertTrue(all(row['deadline_ns'] == trace['global_drain_deadline_ns'] for row in trace['actions']))
+                self.assertEqual(detail['consensus_only_preparation_count'], count if kind == 'consensus_only' else 0)
+                self.assertNotIn('Excluded finite calibration', bundle['experiment-report.md'].decode())
+
+    def test_wallet_scan_roster_must_cover_the_entire_declared_population(self):
+        fixture = self.fixture(bounded=(3, 100, 2))
+        run = fixture[0]
+        path = run.path / 'generated-public.json'
+        original = X.S.read_json(path, private=True)
+        for roster in [original['wallet_names'][:-1], original['wallet_names'] + ['unexpected'],
+                       original['wallet_names'][:-1] + [original['wallet_names'][0]]]:
+            changed = dict(original, wallet_names=roster)
+            self.put(path, changed)
+            run.manifest['immutable_files_sha256']['generated-public.json'] = X.S.sha(path)
+            self.expect('COMPLETE_WALLET_SCAN_ROSTER', self.bundle, fixture)
+        for invalid in [0, 16, True]:
+            self.expect('WALLET_SCAN_POPULATION', X.wallet_scan_groups, invalid)
+
+    def test_calibration_cannot_be_relabelled_as_a_versioned_experiment(self):
+        fixture = self.fixture()
+        bundle = self.bundle(fixture)
+        self.assertEqual(X.H.parse(bundle['identity.json'])['schema'], 'cec-concurrent-calibration-identity-v1')
+        self.assertEqual(X.H.parse(bundle['companion.json'])['schema'], 'cec-concurrent-calibration-summary-v1')
+        fixture[4]['schema'] = 'cec-concurrent-load-trace-v2'
+        self.put(fixture[1] / 'driver/trace.json', fixture[4])
+        self.expect('CONCURRENT_TRACE_IDENTITY', self.bundle, fixture)
+
     def test_unknown_role_clock_member_is_rejected_before_projection(self):
         fixture = self.fixture()
         run, directory, supervisor, freezes, trace, *_ = fixture
@@ -360,7 +430,7 @@ class ConcurrentExport(unittest.TestCase):
         # additional map member. Keep all of its integrity/census checks active
         # so this specifically exercises the new export allowlist boundary.
         supervisor['driver'] = X.S.validate_trace(directory, run.manifest['run_id'], HASH,
-            trace['mode'], trace['kind'], HASH, freezes['expected_trace_provenance'])
+            trace['mode'], trace['kind'], trace['plan_sha256'], freezes['expected_trace_provenance'])
         self.expect('OBJECT_FIELDS', self.bundle, fixture)
 
     def test_control_finality_cannot_use_later_recipient_completion(self):
@@ -568,7 +638,7 @@ class ConcurrentExport(unittest.TestCase):
         summary_path = directory / 'driver/summary.json'; summary = X.S.read_json(summary_path, private=True)
         summary.update(checkpointed=11, spendable=11, timed_out=1, known_unresolved_submitted=1)
         self.put(summary_path, summary)
-        supervisor['driver'] = X.S.validate_trace(directory, fixture[0].manifest['run_id'], HASH, 'cec', 'real_wallet', HASH, trace['provenance'])
+        supervisor['driver'] = X.S.validate_trace(directory, fixture[0].manifest['run_id'], HASH, 'cec', 'real_wallet', trace['plan_sha256'], trace['provenance'])
         self.put(directory / 'result.json', supervisor)
         bundle = self.bundle(fixture)
         result, detail = [X.H.parse(bundle[name]) for name in ['benchmark-result.json', 'companion.json']]

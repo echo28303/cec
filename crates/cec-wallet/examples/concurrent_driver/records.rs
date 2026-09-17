@@ -491,13 +491,20 @@ impl Reducer {
         value.provenance["concurrent_workers_sha256"] = json!(sha(include_bytes!("workers.rs")));
         value.provenance["concurrent_entry_sha256"] =
             json!(sha(include_bytes!("../concurrent_load.rs")));
-        value.provenance["concurrent_plan_schema_sha256"] =
-            json!(sha(include_bytes!("plan.schema.json")));
+        value.provenance["concurrent_plan_schema_sha256"] = if window.calibration {
+            json!(sha(include_bytes!("plan.schema.json")))
+        } else {
+            json!(sha(include_bytes!("plan-v2.schema.json")))
+        };
         Ok(value)
     }
     pub(super) fn base(window: Window, kind: Kind) -> Result<Self> {
         Ok(Self {
-            schema: "cec-concurrent-load-trace-v1",
+            schema: if window.calibration {
+                "cec-concurrent-load-trace-v1"
+            } else {
+                "cec-concurrent-load-trace-v2"
+            },
             state: "RUNNING",
             clock: "single-process-Instant-origin-nanoseconds",
             run_id: String::new(),
@@ -506,12 +513,13 @@ impl Reducer {
             kind,
             plan_sha256: String::new(),
             provenance: Value::Null,
-            bounds: json!({"calibration_only":true,"measured_actions":COUNT,"spacing_ns":SPACING_NS,"per_action_limit_ns":ACTION_NS,
-                "drain_limit_ns":DRAIN_NS,"observer_roles":2,"issuer_roles":1,"arrival_roles":1,"reducer_roles":1,
+            bounds: json!({"calibration_only":window.calibration,"measured_actions":window.count,"spacing_ns":window.spacing_ns,"per_action_limit_ns":ACTION_NS,
+                "drain_limit_ns":window.drain_ns,"issuer_census_grace_ns":if window.calibration {0} else {ISSUER_CENSUS_NS},
+                "issuer_census_deadline_ns":window.census_deadline()?,"observer_roles":2,"issuer_roles":1,"arrival_roles":1,"reducer_roles":1,
                 "rayon_threads":2,"history_helpers_from_history_role":1,"native_helper_go_threads":2,
                 "whole_descendant_cpu_enforcement":"external root supervisor required; logical role counts are not CPU quotas",
                 "max_polls_per_action":120,"max_history_polls":240,"artifact_poll_interval_ms":1000,"history_poll_interval_ms":1000,"max_retained_snapshots":2,
-                "event_queue":EVENT_QUEUE,"arrival_queue":COUNT,"observation_queue":COUNT+1,
+                "event_queue":EVENT_QUEUE,"arrival_queue":window.count,"observation_queue":window.count+1,
                 "role_journal_max_bytes":MAX_JOURNAL,"event_max_bytes":MAX_RECORD,"trace_max_bytes":MAX_TRACE,
                 "history_max_height":MAX_HEIGHT,"history_max_bytes":MAX_HISTORY,
                 "status_is_finality":false,"capacity_or_steady_state_claim":false}),
@@ -522,7 +530,7 @@ impl Reducer {
             role_sequences: BTreeMap::new(),
             role_recorded_ns: BTreeMap::new(),
             completed_roles: BTreeSet::new(),
-            actions: (1..=COUNT)
+            actions: (1..=window.count)
                 .map(|i| ActionRecord::new(i, window))
                 .collect::<Result<_>>()?,
             history: Vec::new(),
@@ -545,7 +553,7 @@ impl Reducer {
         Ok(())
     }
     fn action(&mut self, index: usize) -> Result<&mut ActionRecord> {
-        require((1..=COUNT).contains(&index), "ACTION_INDEX")?;
+        require((1..=self.actions.len()).contains(&index), "ACTION_INDEX")?;
         Ok(&mut self.actions[index - 1])
     }
     pub fn apply(&mut self, record: Record) -> Result<()> {
@@ -725,6 +733,7 @@ impl Reducer {
                 active_actions,
                 shared_height,
             } => {
+                let population = self.actions.len();
                 let a = self.action(index)?;
                 require(
                     a.observation_dequeued_ns.is_some()
@@ -732,7 +741,7 @@ impl Reducer {
                         && poll <= 120
                         && due_ns <= started_ns
                         && started_ns <= now
-                        && (1..=COUNT).contains(&active_actions)
+                        && (1..=population).contains(&active_actions)
                         && shared_height > 0
                         && shared_height <= MAX_HEIGHT,
                     "OBSERVER_TURN_ORDER",
@@ -941,6 +950,7 @@ impl Reducer {
         Ok(())
     }
     pub fn summary(&self) -> Value {
+        let calibration = self.schema == "cec-concurrent-load-trace-v1";
         let count = |mark: &str| self.actions.iter().filter(|a| a.timely(mark)).count();
         let submitted = self
             .actions
@@ -991,8 +1001,8 @@ impl Reducer {
             end.min(self.global_drain_deadline_ns)
                 .saturating_sub(self.arrival_start_ns)
         });
-        json!({"schema":"cec-concurrent-load-summary-v1","state":self.state,"kind":self.kind,
-            "planned":COUNT,"warmup":1,"command_attempts_recorded":self.actions.iter().filter(|a| a.command_in_flight || !a.commands.is_empty()).count(),
+        json!({"schema":if calibration {"cec-concurrent-load-summary-v1"} else {"cec-concurrent-load-summary-v2"},"state":self.state,"kind":self.kind,
+            "planned":self.actions.len(),"warmup":1,"command_attempts_recorded":self.actions.iter().filter(|a| a.command_in_flight || !a.commands.is_empty()).count(),
             "offers_recorded":self.actions.iter().filter(|a|a.offered_ns.is_some()).count(),
             "enqueues_recorded":self.actions.iter().filter(|a|a.enqueue_bracket.is_some_and(|(_,_,accepted)|accepted)).count(),
             "issuer_dequeues_recorded":self.actions.iter().filter(|a|a.dequeued_ns.is_some()).count(),
@@ -1000,7 +1010,7 @@ impl Reducer {
             "known_retry_attempts":self.actions.iter().map(|a|a.http.keys().filter(|i|**i>0).count()).sum::<usize>(),
             "known_http_started_after_action_deadline":self.actions.iter().map(|a|a.http.values().filter(|h|h.started_ns>a.deadline_ns).count()).sum::<usize>(),
             "known_http_completed_after_action_deadline":self.actions.iter().map(|a|a.http.values().filter(|h|h.finished_ns.is_some_and(|t|t>a.deadline_ns)).count()).sum::<usize>(),
-            "submission_event_census_complete":census,"actual_not_submitted":if census {Some(COUNT-submitted.len())} else {None},
+            "submission_event_census_complete":census,"actual_not_submitted":if census {Some(self.actions.len()-submitted.len())} else {None},
             "reserved":count("rc_strictly_verified"),"pc_observed":count("pc_strictly_verified"),"final":count("final_verified"),
             "checkpointed":count("checkpoint_inclusion_verified"),"spendable":count("target_notes_spendable"),
             "locally_rejected":self.actions.iter().filter(|a|a.outcome=="LOCAL_REJECTED").count(),
@@ -1015,6 +1025,7 @@ impl Reducer {
             "observed_drain_ns":if census && unresolved==0 {Some(final_inclusion.map_or(0,|t|t.saturating_sub(self.arrival_window_end_ns)))} else {None},
             "eligible_observation_interval_ns":interval,"latencies_submit_to_authenticated_observation":latency,
             "sustained_throughput":null,"physical_network_bytes":null,"disk_writes":null,
-            "scope":"Finite 60s calibration. PASS means bounded evidence collection completed, not all actions succeeded or steady/capacity evidence. Real-wallet and pre-generated consensus-only classes are distinct; shared observer costs are not CLI primitive timings."})
+            "scope":if calibration {"Finite 60s calibration. PASS means bounded evidence collection completed, not all actions succeeded or steady/capacity evidence. Real-wallet and pre-generated consensus-only classes are distinct; shared observer costs are not CLI primitive timings."}
+                else {"Bounded independent arrivals with declared count, spacing and drain. PASS means evidence collection completed, not all actions succeeded or a capacity/comparison gate passed. Real-wallet and pre-generated consensus-only classes are distinct; shared observer costs are not CLI primitive timings."}})
     }
 }

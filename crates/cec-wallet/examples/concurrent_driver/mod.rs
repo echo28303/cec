@@ -18,6 +18,10 @@ const COUNT: usize = 12;
 const SPACING_NS: u64 = 5_000_000_000;
 const ACTION_NS: u64 = 120_000_000_000;
 const DRAIN_NS: u64 = 120_000_000_000;
+const ISSUER_CENSUS_NS: u64 = 120_000_000_000;
+// The shared end-to-end plan permits sixteen actions including the warmup.
+// These are bounded local experiment inputs, not protocol constants.
+const MAX_MEASURED_ACTIONS: usize = 15;
 const TICK: Duration = Duration::from_millis(20);
 const EVENT_QUEUE: usize = 128;
 const MAX_RECORD: usize = 64 * 1024;
@@ -46,22 +50,32 @@ struct ConcurrentPlan {
 }
 impl ConcurrentPlan {
     fn shape(&self) -> Result<()> {
+        let common = self.artifact_poll_interval_ms == 1000
+            && self.history_poll_interval_ms == 1000
+            && self.observer_roles == 2
+            && self.retry_rounds == 2;
+        if self.schema == "cec-concurrent-load-plan-v2" {
+            return require(
+                common
+                    && (1..=MAX_MEASURED_ACTIONS).contains(&self.measured_actions)
+                    && (1..=5000).contains(&self.arrival_interval_ms)
+                    && (1..=120).contains(&self.drain_seconds),
+                "CONCURRENT_EXPERIMENT_PLAN",
+            );
+        }
         require(
             self.schema == "cec-concurrent-load-plan-v1"
                 && self.measured_actions == COUNT
                 && self.arrival_interval_ms == 5000
                 && self.drain_seconds == 120
-                && self.artifact_poll_interval_ms == 1000
-                && self.history_poll_interval_ms == 1000
-                && self.observer_roles == 2
-                && self.retry_rounds == 2,
+                && common,
             "CONCURRENT_CALIBRATION_PLAN",
         )
     }
     fn validate(&self, run: &Run) -> Result<()> {
         self.shape()?;
         require(
-            run.plan.actions.len() == COUNT + 1
+            run.plan.actions.len() == self.measured_actions + 1
                 && run.plan.actions[0].sample == Sample::Warmup
                 && run.plan.actions[1..]
                     .iter()
@@ -77,7 +91,7 @@ impl ConcurrentPlan {
         let mut keyrings = BTreeSet::new();
         let mut caches = BTreeSet::new();
         require(
-            run.configs.len() == 2 * (COUNT + 1),
+            run.configs.len() == 2 * (self.measured_actions + 1),
             "CONCURRENT_DISTINCT_CONFIGS",
         )?;
         for config in run.configs.values() {
@@ -98,22 +112,60 @@ struct Window {
     start: u64,
     end: u64,
     stop: u64,
+    count: usize,
+    spacing_ns: u64,
+    drain_ns: u64,
+    calibration: bool,
 }
 impl Window {
     fn new(start: u64) -> Result<Self> {
+        Self::bounded(start, COUNT, SPACING_NS, DRAIN_NS, true)
+    }
+    fn from_plan(start: u64, plan: &ConcurrentPlan) -> Result<Self> {
+        plan.shape()?;
+        if plan.schema == "cec-concurrent-load-plan-v1" {
+            return Self::new(start);
+        }
+        Self::bounded(
+            start,
+            plan.measured_actions,
+            plan.arrival_interval_ms * 1_000_000,
+            plan.drain_seconds * 1_000_000_000,
+            false,
+        )
+    }
+    fn bounded(
+        start: u64,
+        count: usize,
+        spacing_ns: u64,
+        drain_ns: u64,
+        calibration: bool,
+    ) -> Result<Self> {
+        require(
+            (1..=MAX_MEASURED_ACTIONS).contains(&count)
+                && (1..=SPACING_NS).contains(&spacing_ns)
+                && (1..=DRAIN_NS).contains(&drain_ns),
+            "CONCURRENT_EXPERIMENT_PLAN",
+        )?;
         let end = start
-            .checked_add(COUNT as u64 * SPACING_NS)
+            .checked_add(count as u64 * spacing_ns)
             .ok_or(Failure("CLOCK_BOUND"))?;
-        Ok(Self {
+        let window = Self {
             start,
             end,
-            stop: end.checked_add(DRAIN_NS).ok_or(Failure("CLOCK_BOUND"))?,
-        })
+            stop: end.checked_add(drain_ns).ok_or(Failure("CLOCK_BOUND"))?,
+            count,
+            spacing_ns,
+            drain_ns,
+            calibration,
+        };
+        window.census_deadline()?;
+        Ok(window)
     }
     fn scheduled(self, index: usize) -> Result<u64> {
-        require((1..=COUNT).contains(&index), "ACTION_INDEX")?;
+        require((1..=self.count).contains(&index), "ACTION_INDEX")?;
         self.start
-            .checked_add((index as u64 - 1) * SPACING_NS)
+            .checked_add((index as u64 - 1) * self.spacing_ns)
             .ok_or(Failure("CLOCK_BOUND"))
     }
     fn deadline(self, index: usize) -> Result<u64> {
@@ -122,6 +174,27 @@ impl Window {
             .checked_add(ACTION_NS)
             .ok_or(Failure("CLOCK_BOUND"))?
             .min(self.stop))
+    }
+
+    fn census_deadline(self) -> Result<u64> {
+        self.stop
+            .checked_add(if self.calibration {
+                0
+            } else {
+                ISSUER_CENSUS_NS
+            })
+            .ok_or(Failure("CLOCK_BOUND"))
+    }
+
+    fn check_issuer_wait(self, now: u64, issuer_done: bool) -> Result<()> {
+        require(
+            issuer_done || now < self.census_deadline()?,
+            if self.calibration {
+                "ISSUER_NOT_COMPLETE_AT_CUTOFF"
+            } else {
+                "ISSUER_CENSUS_LIMIT"
+            },
+        )
     }
 }
 
@@ -161,7 +234,7 @@ fn initial_setup(
     run: &Run,
     writer: &Writer,
     origin: Instant,
-    kind: Kind,
+    plan: &ConcurrentPlan,
 ) -> Result<(Snapshot, BTreeMap<usize, Pending>)> {
     let setup_writer = Writer::new(&writer.directory.join("setup"))?;
     let mut trace = Trace {
@@ -172,7 +245,7 @@ fn initial_setup(
         run_manifest_sha256: run.plan.run_manifest_sha256.clone(),
         mode: mode_name(run.genesis.ledger().descriptor().mode()),
         provenance: provenance()?,
-        bounds: json!({"warmup":1,"measured":COUNT,"setup_is_measured":false}),
+        bounds: json!({"warmup":1,"measured":plan.measured_actions,"setup_is_measured":false}),
         setup_commands: Vec::new(),
         initial_empty_wallet_checks: Vec::new(),
         actions: run.plan.actions.iter().map(Observation::new).collect(),
@@ -232,12 +305,12 @@ fn initial_setup(
         verified_ns: ns(origin),
     };
     let mut prepared = BTreeMap::new();
-    if kind == Kind::ConsensusOnly {
+    if plan.kind == Kind::ConsensusOnly {
         let deadline = ns(origin)
             .checked_add(300_000_000_000)
             .ok_or(Failure("CLOCK_BOUND"))?;
         let mut nullifiers = BTreeSet::new();
-        for index in 1..=COUNT {
+        for index in 1..=plan.measured_actions {
             require(ns(origin) < deadline, "PREGEN_DEADLINE")?;
             run.stable_inputs(index)?;
             let action = &run.plan.actions[index];
@@ -312,7 +385,7 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
     inside(&run.plan.run_directory, path, true)?;
     plan.validate(&run)?;
     let writer = Writer::new(&run.plan.output_directory)?;
-    let (initial, prepared) = match initial_setup(&run, &writer, origin, plan.kind) {
+    let (initial, prepared) = match initial_setup(&run, &writer, origin, &plan) {
         Ok(value) => value,
         Err(error) => {
             save_json(
@@ -323,21 +396,22 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
             return Err(error);
         }
     };
-    let window = Window::new(
+    let window = Window::from_plan(
         ns(origin)
             .checked_add(100_000_000)
             .ok_or(Failure("CLOCK_BOUND"))?,
+        &plan,
     )?;
     let mut reducer = Reducer::new(&run, &plan, &sha(&raw), window, &initial)?;
     save_json(&writer.directory, "trace.json", &reducer)?;
     let (events_tx, events_rx) = mpsc::sync_channel(EVENT_QUEUE);
     let cancelled = AtomicBool::new(false);
     let observation_done = AtomicBool::new(false);
-    let complete = (0..=COUNT)
+    let complete = (0..=window.count)
         .map(|_| AtomicBool::new(false))
         .collect::<Vec<_>>();
-    let (arrivals_tx, arrivals_rx) = mpsc::sync_channel(COUNT);
-    let (pending_tx, pending_rx) = mpsc::sync_channel(COUNT + 1);
+    let (arrivals_tx, arrivals_rx) = mpsc::sync_channel(window.count);
+    let (pending_tx, pending_rx) = mpsc::sync_channel(window.count + 1);
     let (snapshots_tx, snapshots_rx) = mpsc::sync_channel(1);
     let mut journals = Vec::new();
     for role in Role::ALL {

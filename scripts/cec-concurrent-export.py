@@ -24,7 +24,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT.parent / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', '19c17f0c3c83cc680415e1aef0350e0ff35e4f532211f6c3828ea2e624d107d7'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', '9f798ef4336d197f5c4acc2f411a6e3324a3856991b4795238b2995030b86558'),
     'summary': ('scripts/cec-benchmark-summary.py', '25b4881d39f14103999d31c638b686c659a634e5772a0b157c7955d2c719b721'),
     'load_summary': ('scripts/cec-load-summary.py', 'd7c01d802162b91bd981f0c9cfefe46346c5a5a06dd07efb0a7b512784269f4c'),
     'load_export': ('scripts/cec-load-export.py', 'cfb7cf9b66ff0b223fb31dad055954f9af6a839eb067d6ea7fccc89933542c36'),
@@ -84,6 +84,29 @@ LIMITATIONS = [
     'The JSON tool binds existing native verification and full signed replay; it does not execute a verifier. Failed/incomplete collections unsupported by this first projector are refused and retained privately.',
     'Candidate preparation performs no secret scan. Combined export scans node/native/transport/metrics/wrapping patterns only; both disjoint13-wallet actual-derived scans remain mandatory and separate.',
 ]
+
+
+def experiment_version(trace):
+    version = trace.get('source_schema', trace.get('schema'))
+    require(version in ('cec-concurrent-load-trace-v1', 'cec-concurrent-load-trace-v2'), 'CONCURRENT_TRACE_VERSION')
+    return version
+
+
+def experiment_limitations(trace):
+    if experiment_version(trace) == 'cec-concurrent-load-trace-v1':
+        return list(LIMITATIONS)
+    values = list(LIMITATIONS)
+    values[0] = 'Bounded independent arrivals with one warmup and the declared count, spacing and drain. This collection alone is not a steady-state, capacity, repeated comparison or A5 verdict.'
+    values[1] = 'PASS means complete bounded evidence collection, not that every action succeeded. Late clocks are retained and censored; no timeout unlocks an input.'
+    values[5] = 'Raw nearest-rank transaction quantiles are descriptive; small-sample tails may be maxima. Repeated observer turns are not independent payment samples.'
+    values[-1] = 'Candidate preparation performs no secret scan. Combined export checks actual non-wallet secrets; all declared wallet-derived scan groups remain mandatory and separate.'
+    values.append('After the eligible observation cutoff, the recipient waits at most120 additional seconds for issuer census handoff. An already-running genuine CLI may finish or dispatch HTTP late; those clocks are retained and censored. No new queued send, retry or recipient work is started during this wait. Whole-driver resources include this closeout; the outer driver watchdog still bounds a stuck synchronous command.')
+    return values
+
+
+def wallet_scan_groups(population):
+    require(type(population) is int and 1 <= population <= 15, 'WALLET_SCAN_POPULATION')
+    return [population + 1, population + 1]
 
 
 def code(value):
@@ -155,7 +178,7 @@ def phase(value):
     return dict(value)
 
 
-def action(value, mode):
+def action(value, mode, population=12):
     keys(value, ('index', 'scheduled_ns', 'deadline_ns', 'offered_ns', 'enqueue_bracket', 'dequeued_ns',
         'command_in_flight', 'commands', 'tx_id_hex', 'prepared', 'http', 'direct_http_intents',
         'observation_queue_intent_ns', 'observation_enqueue_bracket', 'observation_dequeued_ns',
@@ -182,7 +205,7 @@ def action(value, mode):
     for turn in sequence(value['observer_turns'], 120):
         keys(turn, ('poll', 'due_ns', 'started_ns', 'due_lag_ns', 'active_actions', 'shared_height'))
         row = {key: integer(item) for key, item in turn.items()}
-        require(1 <= row['poll'] <= 120 and 1 <= row['active_actions'] <= 12 and 1 <= row['shared_height'] <= 4096
+        require(1 <= row['poll'] <= 120 and 1 <= row['active_actions'] <= population and 1 <= row['shared_height'] <= 4096
                 and row['started_ns'] - row['due_ns'] == row['due_lag_ns'], 'OBSERVER_TURN')
         result['observer_turns'].append(row)
     result['outcome_observations'] = []
@@ -200,7 +223,7 @@ def action(value, mode):
     return result
 
 
-def journal_record(value):
+def journal_record(value, population=12):
     keys(value, ('role', 'sequence', 'recorded_ns', 'event'))
     role = label(value['role'], ROLES)
     event = value['event']; kind = event.get('event')
@@ -222,7 +245,7 @@ def journal_record(value):
         if key == 'event':
             continue
         if key == 'index':
-            out[key] = integer(item, 12, nullable=kind in {'phase', 'failed'})
+            out[key] = integer(item, population, nullable=kind in {'phase', 'failed'})
         elif key in {'tx', 'sha256', 'state_hash', 'native_tip'}:
             out[key] = digest_value(item, nullable=key == 'tx' and kind == 'command_finished')
         elif key == 'code':
@@ -245,18 +268,20 @@ def journal_record(value):
 
 
 def setup_projection(value, trace):
+    population = len(trace['actions'])
+    require(1 <= population <= 15, 'SETUP_POPULATION')
     keys(value, ('schema', 'state', 'clock', 'run_id', 'run_manifest_sha256', 'mode', 'provenance', 'bounds',
                  'setup_commands', 'initial_empty_wallet_checks', 'actions', 'summary'))
     require(value['schema'] == 'cec-concurrent-load-setup-v1' and value['state'] == 'PASS'
-            and value['initial_empty_wallet_checks'] == list(range(13)), 'COMPLETE_SETUP_REQUIRED')
+            and value['initial_empty_wallet_checks'] == list(range(population + 1)), 'COMPLETE_SETUP_REQUIRED')
     for key in ('clock', 'run_id', 'run_manifest_sha256', 'mode'):
         require(value[key] == trace[key], 'SETUP_CONTEXT')
-    require(value['bounds'] == {'warmup': 1, 'measured': 12, 'setup_is_measured': False}
+    require(value['bounds'] == {'warmup': 1, 'measured': population, 'setup_is_measured': False}
             and value['summary'] is None, 'SETUP_SCOPE')
     require(value['provenance'] == {key: trace['provenance'][key] for key in
         ('executing_binary_sha256', 'embedded_source_sha256', 'compiler_and_features')}, 'SETUP_BUILD_IDENTITY')
-    actions = sequence(value['actions'], 13)
-    require(len(actions) == 13 and actions[0]['outcome'] == 'PASS', 'WARMUP_REQUIRED')
+    actions = sequence(value['actions'], population + 1)
+    require(len(actions) == population + 1 and actions[0]['outcome'] == 'PASS', 'WARMUP_REQUIRED')
     for index, item in enumerate(actions):
         L.action_check(item, index, trace['mode'], trace['kind'])
         require(index == 0 or item['outcome'] == 'NOT_STARTED', 'SETUP_MEASURED_ACTION')
@@ -265,7 +290,7 @@ def setup_projection(value, trace):
         if item.get('kind') == 'genuine_pregeneration':
             keys(item, ('kind', 'action', 'timings', 'scope'))
             require(trace['kind'] == 'consensus_only' and item['scope'] == 'native proof and durable bytes before arrivals, consensus-only preparation', 'PREGENERATION_CLASS')
-            index = integer(item['action'], 12)
+            index = integer(item['action'], population)
             require(index == len(prepared) + 1, 'PREGENERATION_POPULATION')
             timing = keys(item['timings'], ('schema', 'clock', 'tx_id_hex', 'offsets_ns'))
             require(timing['schema'] == 'cec-wallet-preparation-timings-v1' and timing['clock'] == 'shared-process-monotonic-offsets'
@@ -277,9 +302,9 @@ def setup_projection(value, trace):
             prepared.append({'index': index, 'tx_id_hex': timing['tx_id_hex'], 'offsets_ns': offsets})
         else:
             rows.append(command(item))
-    require(len(prepared) == (12 if trace['kind'] == 'consensus_only' else 0), 'PREGENERATION_POPULATION')
+    require(len(prepared) == (population if trace['kind'] == 'consensus_only' else 0), 'PREGENERATION_POPULATION')
     return {'schema': 'cec-concurrent-sanitized-setup-v1', 'clock': value['clock'], 'warmup_actions': H.safe_actions(actions[:1]),
-        'unstarted_measured_count': 12, 'initial_empty_recipient_count': 13, 'setup_commands': rows,
+        'unstarted_measured_count': population, 'initial_empty_recipient_count': population + 1, 'setup_commands': rows,
         'consensus_only_preparation': prepared, 'scope': 'Excluded from measured arrivals; no addresses, amounts or request/config paths.'}
 
 
@@ -860,6 +885,7 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
 
 def aggregate(trace, setup, resources, manifest):
     rows = trace['actions']; start = trace['arrival_start_ns']; end = min(trace['finished_ns'], trace['global_drain_deadline_ns'])
+    limitations = experiment_limitations(trace)
     require(end > start, 'MEASUREMENT_INTERVAL')
     def timely(row, mark):
         return mark in row['marks'] and row['marks'][mark] <= row['deadline_ns']
@@ -902,7 +928,7 @@ def aggregate(trace, setup, resources, manifest):
         'counts': counts, 'latencies': {name: H.schema_latency(quantiles[source]) for name, source in latencies.items()},
         'resources': {'cpu_seconds': resources['whole_service_cpu_seconds_delta'], 'peak_rss_bytes': None,
             'wire_bytes': None, 'logical_retained_bytes': None, 'physical_storage_bytes': None},
-        'limitations': LIMITATIONS, 'evidence_paths': sorted(PAYLOADS - {'benchmark-result.json'})}
+        'limitations': limitations, 'evidence_paths': sorted(PAYLOADS - {'benchmark-result.json'})}
     for name in ['receiver_verification', 'dependent_respend']:
         result['latencies'][name] = H.schema_latency(H.quantiles([]))
     observations = []
@@ -915,12 +941,14 @@ def aggregate(trace, setup, resources, manifest):
         backlog += sum(change for stamp, change in observations if stamp == at)
         require(backlog >= 0, 'CLIENT_BACKLOG_ORDER')
         series.append({'at_ns': at, 'offered_not_dequeued': backlog})
-    companion = {'schema': 'cec-concurrent-calibration-summary-v1', 'status': 'PASS', 'kind': trace['kind'],
+    companion = {'schema': ('cec-concurrent-calibration-summary-v1' if experiment_version(trace) == 'cec-concurrent-load-trace-v1'
+                            else 'cec-concurrent-experiment-summary-v2'), 'status': 'PASS', 'kind': trace['kind'],
         **{key: manifest[key] for key in ('run_id', 'mode', 'config_hash_hex', 'profile_id_hex', 'engine_genesis_sha256')},
-        'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING', 'planned': 12, 'warmup': 1,
+        'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING', 'planned': len(rows), 'warmup': 1,
         'counts': counts, 'all_targets_completed': all(row['outcome'] == 'PASS' for row in rows),
         'submission_event_census_complete': True, 'outcomes': {name: sum(row['outcome'] == name for row in rows) for name in sorted(OUTCOMES)},
-        'intervals': {'arrival_start_ns': start, 'scheduled_window_end_ns': trace['arrival_window_end_ns'], 'scheduled_seconds': 60,
+        'intervals': {'arrival_start_ns': start, 'scheduled_window_end_ns': trace['arrival_window_end_ns'],
+            'scheduled_seconds': (trace['arrival_window_end_ns'] - start) / 1e9,
             'eligible_observation_end_ns': end, 'eligible_observation_seconds': (end-start)/1e9,
             'actual_first_http_ns': min((h['started_ns'] for row in rows for h in row['http'].values()), default=None),
             'actual_last_http_ns': max((h['started_ns'] for row in rows for h in row['http'].values()), default=None)},
@@ -930,7 +958,7 @@ def aggregate(trace, setup, resources, manifest):
             'exact_retries': sum(int(attempt) > 0 for row in rows for attempt in row['http']),
             'http_started_after_action_cutoff': sum(h['started_ns'] > row['deadline_ns'] for row in rows for h in row['http'].values()),
             'http_finished_after_action_cutoff': sum(h['finished_ns'] > row['deadline_ns'] for row in rows for h in row['http'].values()),
-            'actual_never_submitted': 12-len(submitted), 'prepared_never_submitted': sum(row['prepared'] is not None and not row['http'] for row in rows)},
+            'actual_never_submitted': len(rows)-len(submitted), 'prepared_never_submitted': sum(row['prepared'] is not None and not row['http'] for row in rows)},
         'drain': {'selected_population': 'known logical submissions without timely verified inclusion; not all network work',
             'unresolved': pending, 'censored': pending != 0, 'empty_submitted_population': not submitted,
             'observed_ns': None if pending else max(0, max(final_inclusions, default=trace['arrival_window_end_ns']) - trace['arrival_window_end_ns'])},
@@ -941,23 +969,42 @@ def aggregate(trace, setup, resources, manifest):
         'warmup_scope': 'setup.json contains separate actual warmup clocks; excluded from every measured quantile/count above',
         'consensus_only_preparation_count': len(setup['consensus_only_preparation']),
         'storage_compaction_resource': 'resources.json#/compaction_activity',
-        'sustained_throughput': None, 'limitations': LIMITATIONS}
+        'sustained_throughput': None, 'limitations': limitations}
+    if experiment_version(trace) == 'cec-concurrent-load-trace-v2':
+        companion['census_closeout'] = {
+            'issuer_wait_deadline_ns': trace['global_drain_deadline_ns'] + 120000000000,
+            'actual_driver_finish_ns': trace['finished_ns'],
+            'observed_after_eligible_end_ns': max(0, trace['finished_ns'] - trace['global_drain_deadline_ns']),
+            'scope': 'Issuer handoff wait only; no extension to eligible action clocks. Whole-driver resources include closeout.'}
     return result, companion
 
 
 def report(result, companion):
+    calibration = companion['schema'] == 'cec-concurrent-calibration-summary-v1'
+    count = companion['planned']
+    question = ('Excluded calibration of concurrent native observations during twelve finite five-second arrivals; no superiority or capacity target.'
+        if calibration else 'Execute the declared bounded independent arrivals with complete submission, rejection and drain accounting. A collected run alone does not establish capacity or a repeated mode comparison.')
+    execution = ('One warmup precedes the Rust arrival origin. Each action has its own120s deadline.' if calibration else
+        'One genuine warmup precedes ' + str(count) + ' measured arrivals over ' + str(companion['intervals']['scheduled_seconds'])
+        + ' scheduled seconds. Each cutoff is the earlier of its scheduled arrival plus120 seconds and the declared drain stop.')
+    if not calibration:
+        execution += (' After cutoff, a bounded120-second issuer handoff wait retains late results from an already-running CLI. '
+            'Those results remain censored; queued sends, retries and recipient checks do not begin after their cutoff. '
+            'Whole-driver resource observations include this closeout.')
+    privacy = ('both13-wallet scans' if calibration else 'all wallet-derived scan groups')
+    interpretation = ('Finite calibration only.' if calibration else 'Bounded independent-arrival experiment.')
     return ('# CEC-v0 experiment report\n\nStatus: PASS (evidence collection only)\n\n'
         '## Identity and reproducibility\n\nRun `' + result['run_id'] + '`, mode `' + result['mode'] + '`, class `' + companion['kind'] + '`. '
         'Exact input/build/profile/source hashes are in identity.json. Workload values and paths remain private.\n\n'
-        '## Question and hypothesis\n\nExcluded calibration of concurrent native observations during twelve finite five-second arrivals; no superiority or capacity target.\n\n'
-        '## Execution\n\nOne warmup precedes the Rust arrival origin. Each action has its own120s deadline. Raw four-role events, command offsets, delivery waits, censoring and separate supervisor resource clocks are retained.\n\n'
+        '## Question and hypothesis\n\n' + question + '\n\n'
+        '## Execution\n\n' + execution + ' Raw four-role events, command offsets, delivery waits, censoring and separate supervisor resource clocks are retained.\n\n'
         '## Outcomes\n\nOriginal-schema counters and quantiles are in benchmark-result.json; raw populations, denominator definitions, pending/drain counts and observer lag are in companion.json and trace.json. '
         'resources.json records the complete exact-PID wait census, whole-execution kernel task I/O and disjoint node/engine branch rusage units. Unavailable zombie proc details are null with a fixed reason; these are not physical device writes. '
         'It also preserves authenticated CEC RocksDB sweep endpoints and recomputed compaction counter differences, with process/epoch coverage and separate interval brackets. These include whole-driver setup/warmup/drain and exclude replay/shutdown; unavailable counters are never zero-filled. '
-        'PASS does not imply every target completed. Twelve-sample p95/p99 are descriptive maxima.\n\n'
+        'PASS does not imply every target completed. Small-sample p95/p99 are descriptive maxima.\n\n'
         '## Correctness and privacy checks\n\nThe frozen real driver performed monetary/certificate/target checks. Identity binds the exact successful four-node signed replay and stopped closeout. '
-        'This projection performs no native verification. Private candidate: actual non-wallet and both13-wallet scans remain separate requirements.\n\n'
-        '## Interpretation\n\nFinite calibration only. No steady-state throughput, formal comparison, physical network cost, per-note disk-write or A5 conclusion. '
+        'This projection performs no native verification. Private candidate: actual non-wallet and ' + privacy + ' remain separate requirements.\n\n'
+        '## Interpretation\n\n' + interpretation + ' No steady-state throughput, formal comparison, physical network cost, per-note disk-write or A5 conclusion. '
         'Shared observation phases are not a matched recipient-verification primitive. All explicit limitations remain in the result and companion.\n\n'
         '## Artifacts\n\nThe exact11 payload files are hashed in files-sha256.json. Sanitized journals retain every recorded role event; free CLI diagnostic text is represented only by occurrence. '
         'No wallet key, request, address, amount, memo, plaintext note or private witness is selected. Originals and earlier candidates remain unchanged.\n').encode('ascii')
@@ -993,7 +1040,8 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     safe_trace['role_recorded_ns'] = {role: integer(trace['role_recorded_ns'][role]) for role in ROLES}
     safe_trace['schema'] = 'cec-concurrent-sanitized-trace-v1'
     safe_trace['source_schema'] = trace['schema']
-    safe_trace['actions'] = [action(row, trace['mode']) for row in trace['actions']]
+    population = len(trace['actions'])
+    safe_trace['actions'] = [action(row, trace['mode'], population) for row in trace['actions']]
     safe_trace['role_phases'] = [phase(item) for item in sequence(trace['role_phases'], 2048)]
     safe_trace['history'] = []
     for item in sequence(trace['history'], 240):
@@ -1012,6 +1060,9 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
         input_paths[name] = (path, maximum)
     require(hashes['generated_public'] == digest_value(run.manifest['immutable_files_sha256']['generated-public.json']),
             'STORAGE_GENERATED_FILE_CHANGED')
+    roster = inputs['generated_public'].get('wallet_names')
+    require(type(roster) is list and len(roster) == 2 * (population + 1)
+            and all(type(name) is str for name in roster) and len(set(roster)) == len(roster), 'COMPLETE_WALLET_SCAN_ROSTER')
     history = inputs['process_history']
     keys(history, ('run_id', 'manifest_sha256', 'processes'))
     require(history['run_id'] == run.manifest['run_id'] and history['manifest_sha256'] == run.manifest_hash,
@@ -1032,10 +1083,11 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     for role in ROLES:
         path = directory / ('driver/' + role + '.jsonl')
         hashes['journal/' + role] = S.sha(path)
-        rows = [journal_record(H.parse(raw)) for raw in path.read_bytes().splitlines()]
+        rows = [journal_record(H.parse(raw), population) for raw in path.read_bytes().splitlines()]
         require(len(rows) == checked['journal_records'][role], 'SANITIZED_JOURNAL_CENSUS')
         bundle[role + '.jsonl'] = b''.join(json.dumps(row, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('ascii') + b'\n' for row in rows)
-    identity = {'schema': 'cec-concurrent-calibration-identity-v1', 'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING',
+    identity = {'schema': ('cec-concurrent-calibration-identity-v1' if experiment_version(trace) == 'cec-concurrent-load-trace-v1'
+                          else 'cec-concurrent-experiment-identity-v2'), 'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING',
         **{key: run.manifest[key] for key in ('run_id', 'mode', 'config_hash_hex', 'profile_id_hex', 'engine_genesis_sha256')},
         'kind': trace['kind'], 'input_sha256': hashes, 'exporter_sha256': S.sha(Path(__file__)),
         'helper_sha256': {name: digest for name, (_, digest) in PINS.items()},
@@ -1044,7 +1096,7 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
         'expected_trace_provenance': freezes['expected_trace_provenance'], 'validated_resource_settings': run.manifest['resources'],
         'workload_sha256': supervisor['workload_sha256'], 'original_schema_sha256': H.SCHEMA_SHA,
         'original_template_sha256': TEMPLATE_SHA, 'source_tree_dirty': bool(run.manifest.get('dirty_tree')),
-        'required_wallet_scan_groups': [13, 13]}
+        'required_wallet_scan_groups': wallet_scan_groups(population)}
     bundle['identity.json'] = encode(identity)
     require(set(bundle) == PAYLOADS and all(len(raw) <= MAX_FILE for raw in bundle.values())
             and sum(map(len, bundle.values())) <= MAX_TOTAL, 'CANDIDATE_OUTPUT_BOUND')
@@ -1106,11 +1158,14 @@ def combine(lab, run, directory, candidate, bundle, base):
         destination = SUPPORT / 'evidence/lab' / run.manifest['run_id'] / (
             time.strftime('%Y%m%dT%H%M%S', time.gmtime()) + '-concurrent-' + uuid.uuid4().hex[:8])
         result = {'status': 'PASS', 'run_id': run.manifest['run_id'], 'private_key_scan': 'PASS', 'files_sha256': hashes,
-            'scope': 'Scanned core plus excluded concurrent calibration; no A4/A5 verdict.', 'replay_binding': replay_scope,
+            'scope': ('Scanned core plus excluded concurrent calibration; no A4/A5 verdict.'
+                      if H.parse(bundle['identity.json'])['schema'] == 'cec-concurrent-calibration-identity-v1' else
+                      'Scanned core plus bounded independent arrival experiment; no A4/A5 verdict.'), 'replay_binding': replay_scope,
             'source_core_report_sha256': S.sha(base / 'report.json'), 'source_candidate_manifest_sha256': S.sha(table_path),
             'scanner_sha256': S.sha(Path(__file__)), 'bytes_scanned': total, 'matcher_count': len(patterns),
             'scan_scope': 'files_sha256 payload bytes counted; report separately scanned before placement',
-            'wallet_derived_scan': 'NOT_RUN_FOR_THIS_EXPORT', 'required_wallet_scan_groups': [13, 13], 'output': str(destination)}
+            'wallet_derived_scan': 'NOT_RUN_FOR_THIS_EXPORT',
+            'required_wallet_scan_groups': H.parse(bundle['identity.json'])['required_wallet_scan_groups'], 'output': str(destination)}
         report_raw = encode(result)
         lab.write_new(stage / 'report.json', report_raw)
         require(helper.scan(stage / 'report.json', patterns) + total <= MAX_TOTAL, 'COMBINED_SCAN_BOUND')
@@ -1182,7 +1237,10 @@ def main():
         args.driver = Path(driver['binaries']['driver']['path'])
         for field in ('driver_sha256', 'driver_freeze_sha256', 'network_freeze_sha256'):
             setattr(args, field, supervisor['freezes'][field])
-        _, freezes = S.load_freezes(args, run)
+        wrapper = S.read_json(directory / 'private/concurrent-plan.json', private=True)
+        S.validate_concurrent_plan(wrapper)
+        require(S.sha(directory / 'private/concurrent-plan.json') == supervisor['plans']['wrapper_sha256'], 'PRIVATE_PLAN_CHANGED')
+        _, freezes = S.load_freezes(args, run, wrapper['schema'])
         require(freezes == supervisor['freezes'] and supervisor['supervisor_sha256'] == PINS['supervisor'][1]
             and supervisor['validated_resource_settings'] == run.manifest['resources'], 'FROZEN_SUPERVISOR_CONTEXT')
         replay = supervisor['verified_replay']
