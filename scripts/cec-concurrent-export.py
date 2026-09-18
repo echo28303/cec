@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test-support projection/export for stopped concurrent calibration evidence.
+"""Test-support projection/export for stopped namespace experiments.
 
 Preparation reads recorded evidence only and creates a private candidate. Combine
 adds the exact same-run signed-history core export, scans actual non-wallet key
