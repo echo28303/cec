@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Public stop-race reproduction; no native engine, wallet, or protocol evidence.
 
---counterexample deliberately exits nonzero against the frozen production source.
-Default tests characterize that failure and a one-line IN-MEMORY proposal only.
+--counterexample runs the original ordinary-stop assertion against actual source.
+Default tests require it to pass and retain identity/nonzero-exit rejection checks.
+The historical refusal characterization is an explicit selector, not a regression
+expectation on fixed source. Its original failing evidence remains unchanged.
 """
 from __future__ import annotations
 
@@ -109,7 +111,7 @@ class Review(unittest.TestCase):
             return result
         return observe, fired
 
-    def test_frozen_source_refuses_ordinary_exit_race(self):
+    def historical_frozen_source_refuses_ordinary_exit_race(self):
         lifecycle = L.FixedV001Lifecycle(S, self.run, self.items)
         observe, fired = self.interleaving()
         with patch.object(S, 'exit_observed', side_effect=observe):
@@ -175,6 +177,8 @@ class Review(unittest.TestCase):
         observe, _ = self.interleaving()
         with patch.object(S, 'exit_observed', side_effect=observe):
             self.assertEqual(lifecycle.stop(self.until())['status'], 'PASS')
+
+    test_ordinary_stop_must_succeed = counterexample_ordinary_stop_must_succeed
 
 
 if __name__ == '__main__':
