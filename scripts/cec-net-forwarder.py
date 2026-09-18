@@ -27,7 +27,7 @@ import time
 import types
 
 ROOT = Path(os.environ.get('CEC_LAB_REPOSITORY', str(Path(__file__).resolve().parents[1]))).resolve()
-ROUTING_SHA256 = 'e6d976a106c25c942d4cbb09b9e79dbb10ecf47e464ae29aceba816178a47fda'
+ROUTING_SHA256 = '4c430aed5a380acdcdc482ae1a8064b437bafe5eff816813bf9fc40a549418d1'
 MAX_JSON, MAX_OUTPUT = 256 * 1024, 64 * 1024
 MAX_LINK_BYTES, MAX_NETLINK_ROWS = 128 * 1024, 256
 MAX_LISTENERS, IO_CHUNK, KERNEL_BUFFER = 64, 16384, 65536

@@ -36,9 +36,9 @@ SELF = Path(__file__).resolve()
 PINS = {
     'cec-lab': 'e85598e6d068c0de0758925863594b0c381badb94f25a8a1186e3eb127c0dd04',
     'cec-net-topology.py': '1b4cf72e020f7201b8d086f065336539df1fb3ea1c938f4d69af2022f07b92fb',
-    'cec-net-routing.py': 'e6d976a106c25c942d4cbb09b9e79dbb10ecf47e464ae29aceba816178a47fda',
+    'cec-net-routing.py': '4c430aed5a380acdcdc482ae1a8064b437bafe5eff816813bf9fc40a549418d1',
     'cec-net-exec.py': '8d6c92bbb549c59b3739045389a19418f52b3b03f3d4bd1c320b96d347f4a567',
-    'cec-net-forwarder.py': '8ba472401fe3b7fd0ac01376fd6a6d2623f0ee64bc368c28185d7ac4c0f70cbb',
+    'cec-net-forwarder.py': '71260d5f5645c6fe4533926f85246f960e09defaad222813352ee81d597ebc9e',
 }
 CANDIDATE = '0e30afedccc3c8f1fd22ecb2d902d11aa2b51d2486a829d6de42c870b68c71e1'
 GUARD = 'ccd6952ddffccb2799f82ff2fea4c289349db2d4a0a1217725351fe97bce6e4a'
@@ -529,15 +529,22 @@ def child_preexec(drop_caps):
     return execute
 
 
-def retain(label, argv, *, pass_fds=(), image_fd=None, interactive=False, drop_caps=False, workers=None):
+def retain(label, argv, *, pass_fds=(), image_fd=None, interactive=False, drop_caps=False, workers=None, daemon_logs=False):
     """Popen ownership is appended before *any* fallible identity/pidfd/save work."""
     remaining()
     need(len(OWNED) < CHILD_LIMIT and len(os.listdir('/proc/self/task')) == 1, 'PROCESS_CENSUS_BOUND')
     need(re.fullmatch('[a-z0-9-]{1,45}', label) is not None, 'PROCESS_LABEL')
     need(workers is None or integer(workers, 1, 12), 'COMMAND_WORKER_BOUND')
+    need(type(daemon_logs) is bool, 'DAEMON_LOG_SELECTION')
+    log_directory = DIRECTORY
+    if daemon_logs:
+        need(not interactive and label in {role + '-' + kind for role in VALIDATORS
+             for kind in ('node', 'engine')}, 'DAEMON_LOG_ROLE')
+        log_directory = Path(PLAN['input']['run']) / 'logs'
+        private_dir(log_directory)
     index = len(OWNED)
-    stdout = None if interactive else (DIRECTORY / f'{os.getpid()}-{index}-{label}.stdout').open('xb')
-    stderr = (DIRECTORY / f'{os.getpid()}-{index}-{label}.stderr').open('xb')
+    stdout = None if interactive else (log_directory / f'{os.getpid()}-{index}-{label}.stdout').open('xb')
+    stderr = (log_directory / f'{os.getpid()}-{index}-{label}.stderr').open('xb')
     environment = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'CEC_LAB_REPOSITORY': str(REPO),
                    'PYTHONDONTWRITEBYTECODE': '1', 'GOMAXPROCS': '2', 'RAYON_NUM_THREADS': '1'}
     if workers is not None:
@@ -953,7 +960,7 @@ def persisted_owned(run, daemon_items):
     need(actual == expected, 'FOREIGN_OR_CHANGED_PROCESS_RECORD')
 
 
-def start_exec(label, net_fd, user_fd, argv, expected_sha, interactive=False, witness_fds=(), *, workers=None):
+def start_exec(label, net_fd, user_fd, argv, expected_sha, interactive=False, witness_fds=(), *, workers=None, daemon_logs=False):
     need(not witness_fds or (label in ('abci-probe-' + role for role in VALIDATORS)
          and type(witness_fds) is tuple and len(witness_fds) == 2 and len(set(witness_fds)) == 2
          and all(integer(fd, 3, 2**31 - 1) for fd in witness_fds)
@@ -979,7 +986,7 @@ def start_exec(label, net_fd, user_fd, argv, expected_sha, interactive=False, wi
         helper = [python['path'], '-I', '-B', '-c', bootstrap, *launch.argv[3:]]
         item = retain(label, helper, image_fd=python_fd,
                       pass_fds=(python_fd, *launch.pass_fds, *witness_fds),
-                      interactive=interactive, workers=workers)
+                      interactive=interactive, workers=workers, daemon_logs=daemon_logs)
         item['record']['held_interpreter_image'] = python_image
         ready = launch.wait_exec(item['child'], timeout=remaining(10))
         actual = owned_identity(item, True)
@@ -1764,7 +1771,8 @@ def start_daemon(run, operator, kind, net_fd, user_fd, daemon_items):
     workers = None if CONTRACT.kind == 'smoke' else run.manifest['resources'][
         'node_proof_threads' if kind == 'node' else 'engine_workers']
     item = start_exec(operator['operator_id'] + '-' + kind, net_fd, user_fd, argv,
-                      PLAN['input']['binary_sha256']['node' if kind == 'node' else 'engine_guard'], workers=workers)
+                      PLAN['input']['binary_sha256']['node' if kind == 'node' else 'engine_guard'],
+                      workers=workers, daemon_logs=True)
     record = {'operator': operator['operator_id'], 'kind': kind, 'pid': item['child'].pid,
               'start_ticks': str(item['record']['start_ticks']), 'boot_id': PLAN['clock']['boot_id'],
               'executable': argv[0], 'argv': argv,

@@ -20,7 +20,7 @@ import stat
 
 ROOT = Path(__file__).resolve().parents[1]
 ROUTING_PATH = Path(__file__).resolve().parent / 'cec-net-routing.py'
-ROUTING_SHA256 = 'e6d976a106c25c942d4cbb09b9e79dbb10ecf47e464ae29aceba816178a47fda'
+ROUTING_SHA256 = '4c430aed5a380acdcdc482ae1a8064b437bafe5eff816813bf9fc40a549418d1'
 MAX_INPUT = 16 * 1024**2
 MAX_PROCESSES = 64
 REQUEST_NAME = 'network-accounting-request.json'

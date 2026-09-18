@@ -28,9 +28,9 @@ REPO = Path('/media/echo/WD4TB1/privacy_coin/cec')
 SELF = Path(__file__).resolve()
 PINS = {
     'cec-net-topology.py': '1b4cf72e020f7201b8d086f065336539df1fb3ea1c938f4d69af2022f07b92fb',
-    'cec-net-routing.py': 'e6d976a106c25c942d4cbb09b9e79dbb10ecf47e464ae29aceba816178a47fda',
+    'cec-net-routing.py': '4c430aed5a380acdcdc482ae1a8064b437bafe5eff816813bf9fc40a549418d1',
     'cec-net-exec.py': '8d6c92bbb549c59b3739045389a19418f52b3b03f3d4bd1c320b96d347f4a567',
-    'cec-net-forwarder.py': '8ba472401fe3b7fd0ac01376fd6a6d2623f0ee64bc368c28185d7ac4c0f70cbb',
+    'cec-net-forwarder.py': '71260d5f5645c6fe4533926f85246f960e09defaad222813352ee81d597ebc9e',
 }
 ROLES = ('v000', 'client')
 FLOWS = ((4096, 2048), (8192, 4096), (65536, 32768),

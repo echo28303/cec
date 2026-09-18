@@ -90,11 +90,20 @@ def build_route_plan(context, roster, limits):
     addresses = {name: f'172.28.99.{i + 2}' for i, name in enumerate([*names, 'client'])}
     participants = [{'role': name, 'address': addresses[name], 'validator': name != 'client'}
                     for name in [*names, 'client']]
+    # Locked libp2p TCP reuses its listen port for outbound sockets by binding
+    # INADDR_ANY. A non-reuseport forwarder bound on another address with that
+    # same port makes this bind fail before connect. Keep all application
+    # endpoints unchanged and reserve separate internal CEC ingress ports.
+    occupied = {loopback_port(row[service]) for row in roster for service in SERVICES}
+    available = (port for port in range(32768, 65536) if port not in occupied)
+    cec_ingress = {name: next(available) for name in names}
+    def ingress_port(row, service):
+        return cec_ingress[row['operator_id']] if service == 'cec_peer' else loopback_port(row[service])
     routes = []
     for row in roster:
         name = row['operator_id']
         for service in SERVICES:
-            port = loopback_port(row[service])
+            port = ingress_port(row, service)
             routes.append({'namespace': name, 'direction': 'ingress', 'service': service,
                            'target_operator': name, 'listen': f'{addresses[name]}:{port}',
                            'target': row[service]})
@@ -102,7 +111,7 @@ def build_route_plan(context, roster, limits):
             if target['operator_id'] == name:
                 continue
             for service in REMOTE_SERVICES:
-                port = loopback_port(target[service])
+                port = ingress_port(target, service)
                 routes.append({'namespace': name, 'direction': 'egress', 'service': service,
                                'target_operator': target['operator_id'], 'listen': target[service],
                                'target': f"{addresses[target['operator_id']]}:{port}"})
@@ -114,7 +123,7 @@ def build_route_plan(context, roster, limits):
                            'target': f"{addresses[row['operator_id']]}:{port}"})
     require(len({(row['namespace'], row['listen']) for row in routes}) == len(routes),
             'ROUTE_LISTENER_COLLISION')
-    return {'schema': 'cec-isolated-network-routes-v1', 'context': copy.deepcopy(context),
+    return {'schema': 'cec-isolated-network-routes-v2', 'context': copy.deepcopy(context),
             'roster': copy.deepcopy(roster), 'participants': participants,
             'bridge': {'role': 'bridge', 'address': None}, 'routes': routes,
             'limits': copy.deepcopy(limits), 'separate_native_fault_proxy': False,

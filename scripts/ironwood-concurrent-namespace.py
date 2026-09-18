@@ -22,12 +22,12 @@ import time
 import types
 
 SELF = Path(__file__).resolve()
-BASE_SHA = 'ba129e1116856c4eeb79fd23f12f05c803739c79cf5b5e0fde45bb09781fa748'
+BASE_SHA = '550794a9f3033098d7f39486ababcc993120fe1b437dc54b5a1b98519b5b1497'
 PINS = {
-    'cec-bench-concurrent.py': '563e11d5c64b2001e9d869936ad7ce5f56eb70f4e41fdadf9ff6593b9e046a54',
+    'cec-bench-concurrent.py': '9b9248f38ad1a06bee8ab4ddb3b8954f91c894909c51e165149763367c67e6a4',
     'cec-bench-closed-loop.py': 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8',
     'cec-bench-storage.py': '7063874cf37d6db1a1fdc2e66b38fd33d9911739d32b80c2711f2a59bb70b739',
-    'cec-bench-network.py': 'c58869dde01ac86f48c98d6ebb3d9808942222dddf50be5b27e631b230fa4549',
+    'cec-bench-network.py': '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec',
     'cec-bench-network-producer.py': '669f5fe523b629f80f1a884c3b14bfbd4b053a879fd1c0506e5ad11c70b6d67a',
     'cec-bench-network-hook.py': 'b96a28782335e483cbda65db2f02c11185f65337a90aed8b2a208d4fcdc4710f',
     'cec-bench-client-transport.py': '1421e7cb80ee91f7a718f251af78fe19329f1d96bbb36e53ffd2eee010b47acd',

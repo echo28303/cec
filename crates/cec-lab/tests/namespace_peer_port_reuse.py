@@ -78,6 +78,7 @@ class RoutePolicy(unittest.TestCase):
                 context['mode'] = mode
                 # Include endpoints in the selected ingress allocation range.
                 for index, row in enumerate(roster):
+                    row['cec_peer_id'] = '12D3KooW' + 'A' * 30 + 'ABCDEFGHJKLMNPQR'[index]
                     for offset, service in enumerate(F.routing.SERVICES):
                         row[service] = f'127.0.0.1:{32768 + index * 5 + offset}'
                 plan = F.routing.build_route_plan(context, roster, limits)
