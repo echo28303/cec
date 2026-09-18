@@ -2067,11 +2067,13 @@ def accounting_closeout_identities(value, status):
     return identities, missing
 
 
-def verify_stopped(common, args):
+def verify_stopped(common, args, *, execution='concurrent'):
+    require(execution in ('concurrent', 'sequential'), 'CLOSEOUT_EXECUTION_KIND')
     lab, run = load_reviewed_run(common, args.run_dir)
-    directory = run.path / 'evidence' / ('concurrent-' + args.name)
+    directory = run.path / 'evidence' / (execution + '-' + args.name)
     result = read_json(directory / 'result.json', private=True)
-    require(result['schema'] == 'cec-concurrent-supervisor-v1' and result['run_id'] == run.manifest['run_id']
+    schema = 'cec-concurrent-supervisor-v1' if execution == 'concurrent' else 'cec-sequential-namespace-supervisor-v1'
+    require(result['schema'] == schema and result['run_id'] == run.manifest['run_id']
             and result['manifest_sha256'] == run.manifest_hash, 'CLOSEOUT_RUN_IDENTITY')
     require(result['cgroup_io_mode'] == args.cgroup_io_mode, 'CLOSEOUT_IO_DECLARATION_CHANGED')
     for field in ['driver_sha256', 'driver_freeze_sha256', 'network_freeze_sha256']:
@@ -2114,7 +2116,7 @@ def verify_stopped(common, args):
         for sample in resources['process_observations']:
             identities.update((item['pid'], int(item['start_ticks'])) for item in sample['nodes'] + sample['driver_processes'])
     require(len(identities) <= 256000 and not any(same_identity_alive(pid, tick) for pid, tick in identities), 'OWNED_PROCESS_REMAINS')
-    closeout = {'schema': 'cec-concurrent-closeout-v1', 'status': 'PASS', 'run_id': run.manifest['run_id'],
+    closeout = {'schema': 'cec-' + execution + '-closeout-v1', 'status': 'PASS', 'run_id': run.manifest['run_id'],
                 'supervisor_result_status': result['status'], 'result_sha256': sha(directory / 'result.json'),
                 'cgroup_io_mode': args.cgroup_io_mode,
                 'identities_checked': len(identities), 'reaped_without_start_identity': reaped_without_identity, 'unit': unit,
@@ -2140,11 +2142,14 @@ def main():
     parser.add_argument('--cgroup-io-mode', required=True, choices=['required', 'unavailable'],
         help='Predeclare required device cgroup accounting or verified absence; unavailable preserves null device counters. Separate task I/O requires a complete wait census.')
     parser.add_argument('--verify-stopped', action='store_true', help='After the owned service exits, read back its exact result/identities and empty cgroup; never launch or signal.')
+    parser.add_argument('--execution', choices=['concurrent', 'sequential'], default='concurrent',
+        help='Sequential selects its distinct stopped-result schema; native sequential launch requires the namespace coordinator.')
     args = parser.parse_args()
     os.umask(0o077)
     require(re.fullmatch('[a-z0-9][a-z0-9-]{0,47}', args.name), 'CALIBRATION_NAME')
     if args.verify_stopped:
-        return verify_stopped(common, args)
+        return verify_stopped(common, args, execution=args.execution)
+    require(args.execution == 'concurrent', 'SEQUENTIAL_NAMESPACE_COORDINATOR_REQUIRED')
     with LifecycleAccounting() as accounting:
         return execute(common, args, accounting)
 

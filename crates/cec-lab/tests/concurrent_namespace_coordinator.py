@@ -332,6 +332,16 @@ class Boundaries(unittest.TestCase):
         changed = {**value, 'time_image': {**value['time_image'], 'path': str(K.S.REPO / '.local/../outside')}}
         with self.assertRaisesRegex(K.Refused, '^BENCHMARK_TIME_IMAGE$'):
             K.benchmark(K.S.encoded(changed), plan)
+        sequential = {**value, 'schema': 'cec-ironwood-sequential-namespace-benchmark-v1',
+                      'execution': 'sequential'}
+        self.assertEqual(K.benchmark(K.S.encoded(sequential), plan), sequential)
+        for changes in ({'kind': 'consensus_only'}, {'execution': 'concurrent'},
+                        {'schema': value['schema']}, {'execution': 'unchecked'},
+                        {'run_id': '3' * 32}, {'command': ['public-command']}):
+            with self.subTest(sequential=changes), self.assertRaises(K.Refused):
+                K.benchmark(K.S.encoded({**sequential, **changes}), plan)
+        with self.assertRaises(K.Refused):
+            K.benchmark(K.S.encoded({k: v for k, v in sequential.items() if k != 'execution'}), plan)
 
 
 if __name__ == '__main__':

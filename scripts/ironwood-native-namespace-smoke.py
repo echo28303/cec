@@ -105,7 +105,8 @@ class RuntimeContract:
         'cec-bench-concurrent.py', 'cec-bench-closed-loop.py', 'cec-bench-storage.py',
         'cec-bench-network.py', 'cec-bench-network-producer.py', 'cec-bench-network-hook.py',
         'cec-bench-client-transport.py', 'cec-storage-metrics.py',
-        'cec-native-storage-metrics.py', 'cec-ram-only.py'))
+        'cec-native-storage-metrics.py', 'cec-ram-only.py',
+        'cec-bench-sequential.py', 'cec-benchmark-summary.py'))
 
     def __init__(self, kind='smoke', *, extra_sources=None):
         need(kind in ('smoke', 'concurrent'), 'RUNTIME_CONTRACT_KIND')

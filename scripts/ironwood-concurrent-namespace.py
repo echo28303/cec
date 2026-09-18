@@ -22,9 +22,11 @@ import time
 import types
 
 SELF = Path(__file__).resolve()
-BASE_SHA = '550794a9f3033098d7f39486ababcc993120fe1b437dc54b5a1b98519b5b1497'
+BASE_SHA = 'a3ac1062481fd75c0b0a9d4837e93357bf85908229e431a53adeb7ce8ad7607b'
 PINS = {
-    'cec-bench-concurrent.py': '9b9248f38ad1a06bee8ab4ddb3b8954f91c894909c51e165149763367c67e6a4',
+    'cec-bench-sequential.py': '00decfc4961a6c873299ef6225e68410557a260c2585189e351d7c569b847450',
+    'cec-benchmark-summary.py': '4ea8e0935b0580beafc7280418241ee4be784abbf7f370e5eecd98f3458ecae2',
+    'cec-bench-concurrent.py': '827c35433708eba6b5acb820fce1e18a7fb9306e31bf2243b8cbafbe226254c7',
     'cec-bench-closed-loop.py': 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8',
     'cec-bench-storage.py': '7063874cf37d6db1a1fdc2e66b38fd33d9911739d32b80c2711f2a59bb70b739',
     'cec-bench-network.py': '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec',
@@ -38,7 +40,7 @@ PINS = {
 FINAL_WORK_RESERVE_NS = 200 * 10**9
 SNAPSHOT_NS = 30 * 10**9
 MODULES = {}
-S = B = C = T = N = P = H = None
+S = B = C = T = N = P = H = V = J = None
 
 
 class Refused(Exception):
@@ -100,12 +102,14 @@ def load(name, expected):
 
 
 def bootstrap():
-    global S, B, C, T, N, P, H
+    global S, B, C, T, N, P, H, V, J
     S = load('ironwood-native-namespace-smoke.py', BASE_SHA)
     os.environ['CEC_LAB_REPOSITORY'] = str(S.REPO)
     B, C, T, N, P, H = [load(name, PINS[name]) for name in (
         'cec-bench-concurrent.py', 'cec-bench-closed-loop.py', 'cec-bench-client-transport.py',
         'cec-bench-network.py', 'cec-bench-network-producer.py', 'cec-bench-network-hook.py')]
+    V = load('cec-bench-sequential.py', PINS['cec-bench-sequential.py'])
+    J = load('cec-benchmark-summary.py', PINS['cec-benchmark-summary.py'])
     require(B.LIFECYCLE_SHA == PINS['cec-bench-closed-loop.py']
             and B.STORAGE_SAMPLER_SHA == PINS['cec-bench-storage.py']
             and B.NETWORK_ACCOUNTING_SHA == PINS['cec-bench-network.py']
@@ -119,8 +123,13 @@ def benchmark(raw, plan):
     fields = {'schema', 'name', 'kind', 'run_id', 'manifest_sha256', 'workload', 'workload_sha256',
               'driver', 'driver_sha256', 'driver_freeze', 'driver_freeze_sha256',
               'network_freeze', 'network_freeze_sha256', 'cgroup_io_mode', 'time_image'}
-    require(type(value) is dict and set(value) == fields
-            and value['schema'] == 'cec-ironwood-namespace-benchmark-v1', 'BENCHMARK_FIELDS')
+    require(type(value) is dict, 'BENCHMARK_FIELDS')
+    if value.get('schema') == 'cec-ironwood-sequential-namespace-benchmark-v1':
+        require(set(value) == fields | {'execution'} and value['execution'] == 'sequential'
+                and value['kind'] == 'real_wallet', 'SEQUENTIAL_BENCHMARK_FIELDS')
+    else:
+        require(set(value) == fields and value.get('schema') == 'cec-ironwood-namespace-benchmark-v1',
+                'BENCHMARK_FIELDS')
     require(type(value['name']) is str and re.fullmatch('[a-z0-9][a-z0-9-]{0,47}', value['name'])
             and value['kind'] in ('real_wallet', 'consensus_only')
             and value['cgroup_io_mode'] in ('required', 'unavailable'), 'BENCHMARK_SETTINGS')
@@ -295,6 +304,11 @@ class Preparation:
     def __init__(self, run):
         self.run, self.sequence = run, 0
 
+    def read_address(self, path):
+        value = B.read_json(path, 65536, True)
+        require(type(value) is dict and type(value.get('address')) is str, 'ADDRESS_HELPER_OUTPUT')
+        return value['address']
+
     def command_record(self, lab, argv, stdout, stderr, seconds):
         require(argv[:3] == [self.run.binary('wallet'), 'address', '--config'] and len(argv) == 4
                 and str(Path(argv[3]).relative_to(self.run.path)) in self.run.manifest['immutable_files_sha256'],
@@ -419,7 +433,12 @@ def h2_request(client, address, body, until):
 
 
 def checked_failure(error):
-    if isinstance(error, (Refused, S.Failure, B.Failure, C.Failure, C.Termination)) \
+    classes = (Refused, S.Failure, B.Failure, C.Failure, C.Termination)
+    if V is not None:
+        classes += (V.Failure,)
+    if J is not None:
+        classes += (J.Invalid,)
+    if isinstance(error, classes) \
             and re.fullmatch('[A-Z][A-Z0-9_]{1,79}', str(error)):
         return str(error)
     return 'NAMESPACE_MEASUREMENT_FAILED'
@@ -427,15 +446,18 @@ def checked_failure(error):
 
 def execute(value, accounting):
     lab = S.mod('lab')
-    directory = Path(S.PLAN['input']['run']) / 'evidence' / ('concurrent-' + value['name'])
+    sequential = value.get('execution') == 'sequential'
+    directory = Path(S.PLAN['input']['run']) / 'evidence' / (
+        ('sequential-' if sequential else 'concurrent-') + value['name'])
     lab.new_directory(directory)
-    result = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'RUNNING',
+    result = {'schema': 'cec-sequential-namespace-supervisor-v1' if sequential else 'cec-concurrent-supervisor-v1', 'status': 'RUNNING',
               'run_id': value['run_id'], 'mode': S.PLAN['input']['mode'], 'kind': value['kind'],
               'manifest_sha256': value['manifest_sha256'], 'cgroup_io_mode': value['cgroup_io_mode'],
               'workload_sha256': value['workload_sha256'], 'supervisor_sha256': PINS['cec-bench-concurrent.py'],
               'namespace_controller_sha256': S.CONTRACT.extra_sources[SELF.name],
               'namespace_runtime_plan_sha256': S.PLAN['plan_sha256'],
-              'scope': 'Bounded independent arrivals over owned namespaces; collection PASS is not an A5 verdict.',
+              'scope': ('Bounded sequential E2E actions over owned namespaces; collection PASS is not an A5 verdict.'
+                        if sequential else 'Bounded independent arrivals over owned namespaces; collection PASS is not an A5 verdict.'),
               'transport_resource_scope': 'Namespace holders and TCP forwarding helpers share CPUs0-11 in both modes; '
                   'native applications use0-7 and the driver/supervisor use8-11. Whole-service accounting includes helpers.',
               'cleanup_failure_codes': []}
@@ -462,18 +484,26 @@ def execute(value, accounting):
                 workload_raw = S.read(workload_path, 65536)
                 require(S.sha(workload_raw) == value['workload_sha256'], 'WORKLOAD_PIN')
                 workload = S.parsed(workload_raw, 65536)
-                schedule = B.validate_workload(workload)
+                schedule = V.validate_workload(workload) if sequential else B.validate_workload(workload)
                 args = types.SimpleNamespace(**{name: Path(value[name]) if name in
                     ('driver', 'driver_freeze', 'network_freeze') else value[name] for name in
                     ('driver', 'driver_freeze', 'network_freeze', 'driver_sha256',
                      'driver_freeze_sha256', 'network_freeze_sha256')})
-                executable, freezes = B.load_freezes(args, run, schedule['schema'])
+                executable, freezes = (V.load_freezes(args, run, B) if sequential else
+                                       B.load_freezes(args, run, schedule['schema']))
                 result['freezes'] = freezes
                 require(os.statvfs(run.path).f_bavail * os.statvfs(run.path).f_frsize >= B.MIN_FREE,
                         'DISK_RESOURCE_STOP')
                 accounting.phase = 'prepare'
                 S.fresh_run(run)
-                plan, hashes = B.prepare(Preparation(run), lab, run, directory, workload, value['kind'])
+                if sequential:
+                    plan, counts = V.prepare(Preparation(run), lab, run, directory, workload, value['kind'])
+                    hashes = {'wrapper_sha256': B.sha(plan), 'reference_sha256': B.sha(plan)}
+                    result['planned_actions'] = counts['planned_actions']
+                    result['warmup_actions'] = counts['warmup_actions']
+                    result['measured_actions'] = counts['measured_actions']
+                else:
+                    plan, hashes = B.prepare(Preparation(run), lab, run, directory, workload, value['kind'])
                 result['plans'] = hashes
                 lab.atomic_json(directory / 'result.json', result)
                 accounting.phase = 'startup'
@@ -535,8 +565,13 @@ def execute(value, accounting):
                 hook.close()
                 accounting.phase = 'replay'
                 result['verified_replay'] = run.verify()
-                result['driver'] = B.validate_trace(directory, value['run_id'], value['manifest_sha256'],
-                    run.manifest['mode'], value['kind'], hashes['wrapper_sha256'], freezes['expected_trace_provenance'])
+                if sequential:
+                    result['driver'] = V.validate_trace(directory, run, hashes, freezes, B, J)
+                    require(result['driver_exit_code'] != 0 or result['driver']['state'] == 'PASS',
+                            'SEQUENTIAL_DRIVER_FALSE_PASS')
+                else:
+                    result['driver'] = B.validate_trace(directory, value['run_id'], value['manifest_sha256'],
+                        run.manifest['mode'], value['kind'], hashes['wrapper_sha256'], freezes['expected_trace_provenance'])
                 result['status'] = 'PASS' if result['driver_exit_code'] == 0 else 'FAIL'
             except BaseException as error:
                 primary = error
