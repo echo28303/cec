@@ -217,6 +217,31 @@ def command_time(action, name, stage):
     return command['offsets_ns'][stage] if command else None
 
 
+def first_observation(*candidates):
+    return min((value for value in candidates if value is not None), default=None)
+
+
+def validate_replay_observation(commands, at, mode):
+    # inspect_target runs after a successful scan, outside any CLI command.
+    completed = [item for item in commands if item['offsets_ns']['command_finished'] <= at]
+    require(completed and completed[-1]['command'] == 'scan' and completed[-1]['succeeded']
+            and not any(item['offsets_ns']['command_started'] < at < item['offsets_ns']['command_finished']
+                        for item in commands), 'REPLAY_SCAN_ORDER')
+    if mode == 'bft-control':
+        # observe_once tries receive before scanning, even when inclusion has
+        # not arrived. Only these failures permit continuing to that scan.
+        receives = [item for item in completed[:-1] if item['command'] == 'receive']
+        require(receives, 'CONTROL_RECEIVE_REQUIRED')
+        for receive in receives:
+            times = receive['offsets_ns']
+            require(receive['succeeded'] or receive['error_code'] in {'UNAVAILABLE', 'BUSY', 'NOT_FOUND', 'NOT_READY'}
+                    or receive['error_code'] == 'INVALID_RECEIPT'
+                    and times['verified_history_sync_complete'] is not None
+                    and times['recipient_verification_started'] is not None
+                    and times['verified_history_sync_complete'] <= times['recipient_verification_started']
+                    and times['recipient_verification_complete'] is None, 'CONTROL_RECEIVE_PROVENANCE')
+
+
 def validate_trace(trace, manifest, manifest_hash, supervisor, build):
     keys(trace, ('schema', 'state', 'clock', 'run_id', 'run_manifest_sha256', 'mode', 'provenance',
                  'bounds', 'setup_commands', 'initial_empty_wallet_checks', 'actions', 'summary'))
@@ -261,9 +286,9 @@ def validate_trace(trace, manifest, manifest_hash, supervisor, build):
     setup = [validate_command(item) for item in sequence(trace['setup_commands'], 16)]
     require(all(item['command'] == 'status' for item in setup), 'SETUP_COMMAND')
     empty = sequence(trace['initial_empty_wallet_checks'], 16)
-    require(len(set(empty)) == len(empty), 'DUPLICATE_EMPTY_CHECK')
     for index in empty:
         integer(index, len(actions) - 1)
+    require(len(set(empty)) == len(empty), 'DUPLICATE_EMPTY_CHECK')
     seen_tx, measured, previous_finish = set(), False, None
     closed_action_prefix = False
     for index, action in enumerate(actions):
@@ -327,15 +352,24 @@ def validate_trace(trace, manifest, manifest_hash, supervisor, build):
         if values['admission_reported'] is not None:
             require(any(item['command'] in {'send', 'retry'} and item['offsets_ns']['submit_request_complete'] == values['admission_reported']
                         for item in commands), 'ADMISSION_CLOCK')
-        require(values['native_recipient_verified'] == values['final_verified'], 'FINAL_RECIPIENT_IDENTITY')
-        if values['native_recipient_verified'] is not None:
-            require(any(item['command'] == 'receive' and item['succeeded'] is True
-                        and item['offsets_ns']['recipient_verification_complete'] == values['native_recipient_verified'] for item in commands),
-                    'NATIVE_RECIPIENT_CLOCK')
+        received = [item['offsets_ns']['recipient_verification_complete'] for item in commands
+                    if item['command'] == 'receive' and item['succeeded']]
+        require(all(at is not None for at in received), 'NATIVE_RECIPIENT_CLOCK')
+        receive_at = first_observation(*received)
         if trace['mode'] == 'bft-control':
             require(values['rc_strictly_verified'] is None and values['pc_strictly_verified'] is None
                     and not action['polls'] and all(sizes[key] is None for key in sizes if key != 'payment'), 'CONTROL_FAST_PATH_EVIDENCE')
+            # Rust mark/get_or_insert retains the first observation. A verified
+            # exact block inclusion proves control finality; the independent
+            # target-note check also proves recipient verification. Neither is
+            # an admission/status response, nor does inclusion prove ownership.
+            require(values['final_verified'] == first_observation(receive_at, values['checkpoint_inclusion_verified']),
+                    'CONTROL_FINAL_CLOCK')
+            require(values['native_recipient_verified'] == first_observation(receive_at, values['target_notes_spendable']),
+                    'CONTROL_RECIPIENT_CLOCK')
         else:
+            require(values['native_recipient_verified'] == values['final_verified'], 'FINAL_RECIPIENT_IDENTITY')
+            require(values['native_recipient_verified'] == receive_at, 'NATIVE_RECIPIENT_CLOCK')
             rc, pc = values['rc_strictly_verified'], values['pc_strictly_verified']
             if rc is not None:
                 require(sizes['reserve_certificate'] is not None, 'RC_ARTIFACT_REQUIRED')
@@ -344,6 +378,9 @@ def validate_trace(trace, manifest, manifest_hash, supervisor, build):
                         'PC_ARTIFACT_REQUIRED')
             if values['final_verified'] is not None:
                 require(pc is not None and pc <= values['final_verified'], 'CEC_FINALITY_ORDER')
+        if values['native_recipient_verified'] is not None:
+            require(all(item['offsets_ns']['command_started'] <= values['native_recipient_verified']
+                        for item in commands if item['command'] == 'receive'), 'RECEIVE_AFTER_VERIFICATION')
         checkpoint = action['checkpoint']
         require((checkpoint is not None) == (values['checkpoint_inclusion_verified'] is not None), 'CHECKPOINT_PAIR')
         if checkpoint is not None:
@@ -355,8 +392,30 @@ def validate_trace(trace, manifest, manifest_hash, supervisor, build):
                 digest_value(checkpoint[key])
         if values['target_notes_spendable'] is not None:
             require(checkpoint is not None and values['checkpoint_inclusion_verified'] <= values['target_notes_spendable'], 'SPENDABILITY_ORDER')
-        if values['dependent_input_consumption_verified'] is not None:
+        for stage in ('checkpoint_inclusion_verified', 'target_notes_spendable'):
+            if values[stage] is not None:
+                validate_replay_observation(commands, values[stage], trace['mode'])
+        consumed = values['dependent_input_consumption_verified']
+        if consumed is not None:
             require(dependency is not None and tx is not None and actions[dependency]['outcome'] == 'PASS', 'DEPENDENT_CONSUMPTION')
+            send = first_command(action, 'send')
+            require(send is not None and sizes['payment'] is not None and values['pending_journal_complete'] is not None,
+                    'DEPENDENT_CONSUMPTION_ORDER')
+            sent = send['offsets_ns']
+            scans = [item['offsets_ns'] for item in commands if item['command'] == 'scan' and item['succeeded']]
+            # A durable send can report unacknowledged admission (succeeded=false).
+            # Exact-input correlation still follows its completed post-send scan.
+            require(sent['submit_request_complete'] is not None
+                    and any(scan['command_finished'] <= sent['command_started'] for scan in scans)
+                    and any(sent['command_finished'] <= scan['command_started'] <= scan['command_finished'] <= consumed
+                            for scan in scans)
+                    and all(consumed <= item['offsets_ns']['command_started'] for item in commands
+                            if item['command'] in {'receive', 'retry'})
+                    and all(consumed <= poll['started_ns'] for poll in action['polls'])
+                    and all(values[stage] is None or consumed <= values[stage] for stage in OBS[2:8]),
+                    'DEPENDENT_CONSUMPTION_ORDER')
+            if checkpoint is not None:
+                require(checkpoint['height'] > actions[dependency]['checkpoint']['height'], 'DEPENDENT_CHECKPOINT_ORDER')
         if action['outcome'] == 'PASS':
             require(finish is not None and action['attempted'] and tx is not None and action['failure_code'] is None
                     and action['in_flight_command'] is None and sizes['payment'] is not None
@@ -364,6 +423,22 @@ def validate_trace(trace, manifest, manifest_hash, supervisor, build):
                     'PASS_WITHOUT_NATIVE_MILESTONES')
             if dependency is not None:
                 require(timely(action, 'dependent_input_consumption_verified'), 'DEPENDENCY_NOT_DEMONSTRATED')
+    dependencies = [index for index, action in enumerate(actions) if action['depends_on'] is not None]
+    setup_complete = trace['state'] not in {'SETUP', 'SETUP_FAILED'}
+    # setup deduplicates by private sender wallet_dir, absent from this public
+    # trace. Check the ordered declared subset and first dependency, not an
+    # invented one-status-per-action rule for reused wallets.
+    require(empty == sorted(empty) and all(index in dependencies for index in empty)
+            and (not empty or empty[0] == dependencies[0])
+            and (not setup_complete or not dependencies or bool(empty)), 'DEPENDENT_INITIAL_EMPTY_CHECK')
+    require(len(empty) <= len(setup) <= len(empty) + (0 if setup_complete else 1)
+            and all(item['succeeded'] for item in setup[:len(empty)]), 'DEPENDENT_SETUP_COMMANDS')
+    setup_finish = 0
+    for item in setup:
+        require(setup_finish <= item['offsets_ns']['command_started'], 'SETUP_COMMAND_ORDER')
+        setup_finish = item['offsets_ns']['command_finished']
+    require(all(action['started_ns'] is None or setup_complete and action['started_ns'] >= setup_finish for action in actions),
+            'SETUP_ACTION_ORDER')
     require(measured, 'NO_MEASURED_ACTION')
     require(sum(item['sample'] == 'warmup' for item in actions) == supervisor['warmup_actions']
             and sum(item['sample'] == 'measured' for item in actions) == supervisor['measured_actions'], 'SUPERVISOR_POPULATION')

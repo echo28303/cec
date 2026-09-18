@@ -48,25 +48,30 @@ def command(name, base, tx=None):
 
 
 def action(index, sample='measured', dependency=None, mode='cec'):
-    base = index * 1000
+    base = index * 1000 + 100
     tx = f'{index + 1:064x}'
     times = dict.fromkeys(summary.OBS)
     times.update({key: base + offset for key, offset in {
         'pending_journal_complete': 34, 'admission_reported': 40,
-        'native_recipient_verified': 60, 'final_verified': 60,
-        'checkpoint_inclusion_verified': 80, 'target_notes_spendable': 90}.items()})
+        'native_recipient_verified': 80, 'final_verified': 80,
+        'checkpoint_inclusion_verified': 100, 'target_notes_spendable': 110}.items()})
     sizes = {'payment': 9257, 'reserve_certificate': None, 'publish_certificate': None, 'receipt': None}
     if mode == 'cec':
         times.update(rc_strictly_verified=base + 41, pc_strictly_verified=base + 42)
         sizes.update(reserve_certificate=234, publish_certificate=234, receipt=9737)
     if dependency is not None:
-        times['dependent_input_consumption_verified'] = base + 41
-    return {'sample': sample, 'depends_on': dependency, 'started_ns': base, 'deadline_ns': base + 10**9,
-            'finished_ns': base + 100, 'outcome': 'PASS', 'failure_code': None, 'tx_id_hex': tx,
+        times['dependent_input_consumption_verified'] = base + 51
+        if mode == 'cec':
+            times.update(rc_strictly_verified=base + 52, pc_strictly_verified=base + 53)
+    return {'sample': sample, 'depends_on': dependency, 'started_ns': base - 20, 'deadline_ns': base - 20 + 10**9,
+            'finished_ns': base + 120, 'outcome': 'PASS', 'failure_code': None, 'tx_id_hex': tx,
             'attempted': True, 'exact_retries': 0, 'poll_count': 1, 'in_flight_command': None,
-            'offsets_ns': times, 'commands': [command('send', base, tx), command('receive', base, tx), command('scan', base)],
+            'offsets_ns': times, 'commands': ([command('scan', base - 82)] if dependency is not None else [])
+                + [command('send', base, tx)]
+                + ([command('scan', base - 20)] if dependency is not None else [])
+                + [command('receive', base + 20, tx), command('scan', base + 20)],
             'polls': [], 'artifact_sha256': {key: HASH for key, value in sizes.items() if value is not None},
-            'artifact_bytes': sizes, 'checkpoint': {'height': 1, 'entry_index': index, 'verified_tip_height': 1,
+            'artifact_bytes': sizes, 'checkpoint': {'height': index + 1, 'entry_index': 0, 'verified_tip_height': index + 1,
                  'native_block_hash_hex': HASH, 'block_file_sha256': HASH, 'commit_file_sha256': HASH, 'state_hash_hex': HASH}}
 
 
@@ -101,16 +106,16 @@ def fixture(mode='cec'):
                         'declared_resources': {key: resources[key] for key in summary.TRACE_RESOURCE_NAMES},
                         'status_is_finality': False, 'single_writer_workload_required': True,
                         'extra_signed_replay_for_target_eligibility': True},
-             'setup_commands': [], 'initial_empty_wallet_checks': [2],
+             'setup_commands': [command('status', -62)], 'initial_empty_wallet_checks': [2],
              'actions': [action(0, 'warmup', mode=mode), action(1, mode=mode), action(2, dependency=1, mode=mode)], 'summary': None}
     refresh(trace)
     supervisor = {'schema': 'cec-closed-loop-supervisor-v0', 'status': 'PASS', 'run_id': RUN, 'mode': mode,
                   'manifest_sha256': HASH, 'driver_sha256': HASH, 'supervisor_sha256': HASH, 'workload_sha256': HASH,
                   'validated_resource_settings': resources, 'planned_actions': 3, 'warmup_actions': 1, 'measured_actions': 2,
                   'driver_exit_code': 0, 'driver_state': 'PASS', 'stopped': {'status': 'STOPPED', 'run_id': RUN,
-                  'history_preserved': True, 'process_records': 8}, 'verified_replay': {'status': 'PASS', 'height': 1, 'validators': 4,
-                  'verified': {'status': 'VERIFIED_SIGNED_FULL_REPLAY', 'height': 1, 'state_hash_hex': HASH,
-                               'root_hex': HASH, 'native_tip_hex': HASH, 'tree_size': 12, 'spent_count': 6, 'verified_blocks': 1}}}
+                  'history_preserved': True, 'process_records': 8}, 'verified_replay': {'status': 'PASS', 'height': 3, 'validators': 4,
+                  'verified': {'status': 'VERIFIED_SIGNED_FULL_REPLAY', 'height': 3, 'state_hash_hex': HASH,
+                               'root_hex': HASH, 'native_tip_hex': HASH, 'tree_size': 12, 'spent_count': 6, 'verified_blocks': 3}}}
     storage = [{'operator_id': member['operator_id'], 'role': role, 'files': 1, 'file_length_bytes': 100,
                 'allocated_bytes': 4096, 'status': 'OBSERVED', 'scope': 'synthetic public storage observation'}
                for member in manifest['validators'] for role in ('cec_database', 'native_database')]
@@ -120,7 +125,375 @@ def fixture(mode='cec'):
     return manifest, HASH, supervisor, trace, observations, build
 
 
+def bft_fallback_fixture(index=1):
+    """Public synthetic observe_once: absent receive, scan, inclusion, target check."""
+    values = fixture('bft-control')
+    item = values[3]['actions'][index]
+    receive = summary.first_command(item, 'receive')
+    receive.update(succeeded=False, error_code='INVALID_RECEIPT')
+    receive['offsets_ns']['recipient_verification_complete'] = None
+    item['offsets_ns']['final_verified'] = item['offsets_ns']['checkpoint_inclusion_verified']
+    item['offsets_ns']['native_recipient_verified'] = item['offsets_ns']['target_notes_spendable']
+    refresh(values[3])
+    return values
+
+
 class BenchmarkSummary(unittest.TestCase):
+    def test_bft_replay_fallback_without_successful_receive(self):
+        values = bft_fallback_fixture()
+        schema, detail = summary.aggregate(*values)
+        self.assertEqual(schema['counts']['final'], 2)
+        self.assertEqual(detail['actions'][1]['offsets_ns']['final_verified'], 1200)
+        self.assertEqual(detail['actions'][1]['offsets_ns']['native_recipient_verified'], 1210)
+        self.assertEqual(schema['latencies']['receiver_verification']['samples'], 1)
+
+    def test_dependent_pass_requires_initial_empty_check(self):
+        values = fixture()
+        values[3]['initial_empty_wallet_checks'] = []
+        values[3]['setup_commands'] = []
+        with self.assertRaisesRegex(summary.Invalid, 'DEPENDENT_INITIAL_EMPTY_CHECK'):
+            summary.aggregate(*values)
+
+    def test_dependent_pass_requires_later_checkpoint(self):
+        values = fixture()
+        values[3]['actions'][2]['checkpoint']['height'] = 2
+        with self.assertRaisesRegex(summary.Invalid, 'DEPENDENT_CHECKPOINT_ORDER'):
+            summary.aggregate(*values)
+
+    def test_dependent_consumption_requires_post_send_scan(self):
+        values = fixture()
+        del values[3]['actions'][2]['commands'][2]
+        with self.assertRaisesRegex(summary.Invalid, 'DEPENDENT_CONSUMPTION_ORDER'):
+            summary.aggregate(*values)
+
+    def test_bft_receive_first_preserves_first_observation(self):
+        values = fixture('bft-control')
+        item = values[3]['actions'][1]
+        schema, detail = summary.aggregate(*values)
+        self.assertEqual(item['offsets_ns']['final_verified'], 1180)
+        self.assertEqual(detail['actions'][1]['offsets_ns']['native_recipient_verified'], 1180)
+        self.assertEqual(schema['latencies']['receiver_verification']['samples'], 2)
+        for stage, late in (('final_verified', 1200), ('native_recipient_verified', 1210)):
+            with self.subTest(stage=stage):
+                changed = copy.deepcopy(values)
+                changed[3]['actions'][1]['offsets_ns'][stage] = late
+                refresh(changed[3])
+                with self.assertRaises(summary.Invalid):
+                    summary.aggregate(*changed)
+
+    def test_bft_checkpoint_then_successful_receive_then_target(self):
+        values = bft_fallback_fixture(2)
+        item = values[3]['actions'][2]
+        item['commands'] += [command('receive', 2200, item['tx_id_hex']), command('scan', 2200)]
+        item['offsets_ns'].update(native_recipient_verified=2260, target_notes_spendable=2290)
+        item['finished_ns'] = 2300
+        refresh(values[3])
+        schema, detail = summary.aggregate(*values)
+        self.assertEqual(schema['counts']['final'], 2)
+        self.assertEqual(detail['actions'][2]['offsets_ns']['final_verified'], 2200)
+        self.assertEqual(detail['actions'][2]['offsets_ns']['native_recipient_verified'], 2260)
+        item['offsets_ns']['final_verified'] = 2260
+        refresh(values[3])
+        with self.assertRaisesRegex(summary.Invalid, 'CONTROL_FINAL_CLOCK'):
+            summary.aggregate(*values)
+
+    def test_bft_checkpoint_only_is_final_but_not_recipient_or_pass(self):
+        values = bft_fallback_fixture(2)
+        item = values[3]['actions'][2]
+        item['offsets_ns'].update(native_recipient_verified=None, target_notes_spendable=None)
+        item.update(outcome='POLL_LIMIT', failure_code='OBSERVATION_POLL_LIMIT')
+        values[3]['state'] = 'INCOMPLETE'
+        values[2].update(status='FAIL', driver_state='INCOMPLETE', driver_exit_code=1)
+        refresh(values[3])
+        schema, detail = summary.aggregate(*values)
+        self.assertEqual(schema['counts']['final'], 2)
+        self.assertEqual(detail['populations']['measured']['counts']['spendable'], 1)
+        self.assertEqual(schema['latencies']['receiver_verification']['samples'], 1)
+        item.update(outcome='PASS', failure_code=None)
+        refresh(values[3])
+        with self.assertRaisesRegex(summary.Invalid, 'PASS_WITHOUT_NATIVE_MILESTONES'):
+            summary.aggregate(*values)
+
+    def test_receive_verified_without_extra_checkpoint_is_incomplete(self):
+        for mode in ('cec', 'bft-control'):
+            with self.subTest(mode=mode):
+                values = fixture(mode)
+                item = values[3]['actions'][2]
+                item.update(checkpoint=None, outcome='POLL_LIMIT', failure_code='OBSERVATION_POLL_LIMIT')
+                item['offsets_ns'].update(checkpoint_inclusion_verified=None, target_notes_spendable=None)
+                values[3]['state'] = 'INCOMPLETE'
+                values[2].update(status='FAIL', driver_state='INCOMPLETE', driver_exit_code=1)
+                refresh(values[3])
+                schema, _ = summary.aggregate(*values)
+                self.assertEqual(schema['counts']['final'], 2)
+                self.assertEqual(schema['counts']['checkpointed'], 1)
+
+    def test_bft_fallback_deadline_censoring_and_inclusive_boundary(self):
+        for delta in (0, 1):
+            with self.subTest(delta=delta):
+                values = bft_fallback_fixture(2)
+                item = values[3]['actions'][2]
+                at = item['deadline_ns'] + delta
+                item['commands'][-1] = command('scan', at - 71)
+                item['offsets_ns'].update(checkpoint_inclusion_verified=at, final_verified=at,
+                                          target_notes_spendable=at, native_recipient_verified=at)
+                item['finished_ns'] = at + 1
+                if delta:
+                    item.update(outcome='TIMED_OUT', failure_code='OBSERVATION_DEADLINE')
+                    values[3]['state'] = 'INCOMPLETE'
+                    values[2].update(status='FAIL', driver_state='INCOMPLETE', driver_exit_code=1)
+                refresh(values[3])
+                schema, detail = summary.aggregate(*values)
+                self.assertEqual(schema['counts']['final'], 2 - delta)
+                self.assertEqual(schema['latencies']['dependent_respend']['samples'], 1 - delta)
+                self.assertEqual(schema['latencies']['receiver_verification']['samples'], 1)
+                self.assertEqual('final_verified' in detail['actions'][2]['censored_stages'], bool(delta))
+                self.assertEqual(detail['actions'][2]['offsets_ns']['final_verified'], at)
+
+    def test_bft_missing_provenance_and_invalid_chronology_reject(self):
+        for mutation in ('checkpoint', 'target', 'receive', 'scan', 'scan_failed', 'during_scan',
+                         'target_before_checkpoint', 'final_at_admission', 'recipient_at_inclusion',
+                         'receive_failed_fatal', 'absent_before_history', 'absent_before_recipient',
+                         'absent_with_completion'):
+            with self.subTest(mutation=mutation):
+                values = bft_fallback_fixture()
+                item = values[3]['actions'][1]
+                times = item['offsets_ns']
+                receive = summary.first_command(item, 'receive')
+                if mutation == 'checkpoint':
+                    item['checkpoint'] = None
+                elif mutation == 'target':
+                    times['target_notes_spendable'] = None
+                elif mutation == 'receive':
+                    item['commands'].remove(receive)
+                elif mutation == 'scan':
+                    item['commands'].pop()
+                elif mutation == 'scan_failed':
+                    item['commands'][-1]['succeeded'] = False
+                elif mutation == 'during_scan':
+                    times.update(checkpoint_inclusion_verified=1185, final_verified=1185)
+                elif mutation == 'target_before_checkpoint':
+                    times.update(target_notes_spendable=1199, native_recipient_verified=1199)
+                elif mutation == 'final_at_admission':
+                    times['final_verified'] = times['admission_reported']
+                elif mutation == 'recipient_at_inclusion':
+                    times['native_recipient_verified'] = times['checkpoint_inclusion_verified']
+                elif mutation == 'receive_failed_fatal':
+                    receive['error_code'] = 'RECIPIENT_OR_AMOUNT_MISMATCH'
+                elif mutation == 'absent_before_history':
+                    receive['offsets_ns']['verified_history_sync_complete'] = None
+                elif mutation == 'absent_before_recipient':
+                    receive['offsets_ns']['recipient_verification_started'] = None
+                else:
+                    receive['offsets_ns']['recipient_verification_complete'] = 1180
+                refresh(values[3])
+                with self.assertRaises(summary.Invalid):
+                    summary.aggregate(*values)
+
+    def test_bft_fatal_earlier_receive_cannot_be_hidden_by_later_success(self):
+        values = fixture('bft-control')
+        item = values[3]['actions'][1]
+        earlier = command('receive', 1100, item['tx_id_hex'])
+        earlier.update(succeeded=False, error_code='RECIPIENT_OR_AMOUNT_MISMATCH')
+        earlier['offsets_ns']['recipient_verification_complete'] = None
+        item['commands'].insert(1, earlier)
+        with self.assertRaisesRegex(summary.Invalid, 'CONTROL_RECEIVE_PROVENANCE'):
+            summary.aggregate(*values)
+
+    def test_bft_absent_receive_requires_history_before_recipient_stage(self):
+        values = bft_fallback_fixture()
+        receive = summary.first_command(values[3]['actions'][1], 'receive')
+        receive['offsets_ns']['verified_history_sync_complete'] = 1175
+        with self.assertRaisesRegex(summary.Invalid, 'CONTROL_RECEIVE_PROVENANCE'):
+            summary.aggregate(*values)
+
+    def test_bft_cannot_receive_again_after_target_verification(self):
+        values = bft_fallback_fixture(2)
+        item = values[3]['actions'][2]
+        item['commands'].append(command('receive', 2200, item['tx_id_hex']))
+        item['finished_ns'] = 2300
+        refresh(values[3])
+        with self.assertRaisesRegex(summary.Invalid, 'RECEIVE_AFTER_VERIFICATION'):
+            summary.aggregate(*values)
+
+    def test_bft_dependent_consumption_precedes_receive_dispatch(self):
+        values = fixture('bft-control')
+        values[3]['actions'][2]['offsets_ns']['dependent_input_consumption_verified'] = 2165
+        refresh(values[3])
+        with self.assertRaisesRegex(summary.Invalid, 'DEPENDENT_CONSUMPTION_ORDER'):
+            summary.aggregate(*values)
+
+    def test_retryable_receive_failure_can_precede_bft_replay(self):
+        for code in ('UNAVAILABLE', 'BUSY', 'NOT_FOUND', 'NOT_READY'):
+            with self.subTest(code=code):
+                values = bft_fallback_fixture()
+                receive = summary.first_command(values[3]['actions'][1], 'receive')
+                receive['error_code'] = code
+                receive['offsets_ns']['recipient_verification_started'] = None
+                summary.aggregate(*values)
+
+    def test_bft_rejects_every_cec_evidence_channel(self):
+        for name in ('rc_strictly_verified', 'pc_strictly_verified', 'poll',
+                     'reserve_certificate', 'publish_certificate', 'receipt'):
+            with self.subTest(name=name):
+                values = bft_fallback_fixture()
+                item = values[3]['actions'][1]
+                if name in summary.OBS:
+                    item['offsets_ns'][name] = 1142
+                elif name == 'poll':
+                    item['polls'] = [{'kind': 'receipt', 'started_ns': 1141,
+                                     'finished_ns': 1142, 'result': 'RESPONSE'}]
+                else:
+                    item['artifact_bytes'][name] = 234
+                    item['artifact_sha256'][name] = HASH
+                refresh(values[3])
+                with self.assertRaisesRegex(summary.Invalid, 'CONTROL_FAST_PATH_EVIDENCE'):
+                    summary.aggregate(*values)
+
+    def test_cec_cannot_use_replay_as_recipient_or_finality(self):
+        for mutation in ('fallback', 'no_pc', 'no_receive', 'failed_receive', 'late_pc'):
+            with self.subTest(mutation=mutation):
+                values = fixture()
+                item = values[3]['actions'][1]
+                if mutation == 'fallback':
+                    item['offsets_ns'].update(final_verified=1200, native_recipient_verified=1210)
+                elif mutation == 'no_pc':
+                    item['offsets_ns']['pc_strictly_verified'] = None
+                elif mutation == 'no_receive':
+                    item['commands'].pop(1)
+                elif mutation == 'failed_receive':
+                    item['commands'][1]['succeeded'] = False
+                else:
+                    item['offsets_ns']['pc_strictly_verified'] = 1181
+                refresh(values[3])
+                with self.assertRaises(summary.Invalid):
+                    summary.aggregate(*values)
+
+    def test_bft_fallback_keeps_context_and_summary_binding(self):
+        for mutation in ('run', 'mode', 'source', 'binary', 'compiler', 'profile', 'summary'):
+            with self.subTest(mutation=mutation):
+                values = bft_fallback_fixture()
+                trace = values[3]
+                if mutation == 'run':
+                    trace['run_id'] = 'd' * 32
+                elif mutation == 'mode':
+                    trace['mode'] = 'cec'
+                elif mutation == 'source':
+                    trace['provenance']['embedded_source_sha256']['cec-wallet/src/lib.rs'] = 'd' * 64
+                elif mutation == 'binary':
+                    trace['provenance']['executing_binary_sha256'] = 'd' * 64
+                elif mutation == 'compiler':
+                    trace['provenance']['compiler_and_features'] = 'unbound'
+                elif mutation == 'profile':
+                    trace['provenance']['embedded_source_sha256']['crypto-profile.json'] = 'd' * 64
+                else:
+                    trace['summary']['measured']['final'] = 0
+                with self.assertRaises(summary.Invalid):
+                    summary.aggregate(*values)
+
+    def test_setup_empty_check_fields_commands_and_order(self):
+        for mutation in ('independent_index', 'duplicate', 'boolean', 'unhashable', 'missing_command',
+                         'failed_command', 'extra_command', 'late_command'):
+            with self.subTest(mutation=mutation):
+                values = fixture()
+                trace = values[3]
+                if mutation == 'independent_index':
+                    trace['initial_empty_wallet_checks'] = [1]
+                elif mutation == 'duplicate':
+                    trace['initial_empty_wallet_checks'] = [2, 2]
+                elif mutation == 'boolean':
+                    trace['initial_empty_wallet_checks'] = [True]
+                elif mutation == 'unhashable':
+                    trace['initial_empty_wallet_checks'] = [[]]
+                elif mutation == 'missing_command':
+                    trace['setup_commands'] = []
+                elif mutation == 'failed_command':
+                    trace['setup_commands'][0]['succeeded'] = False
+                elif mutation == 'extra_command':
+                    trace['setup_commands'].append(command('status', 0))
+                else:
+                    trace['setup_commands'][0] = command('status', 0)
+                    trace['setup_commands'][0]['offsets_ns']['command_finished'] = 81
+                with self.assertRaises(summary.Invalid):
+                    summary.aggregate(*values)
+
+    def test_setup_interruption_before_empty_check_is_not_false_pass(self):
+        for state in ('SETUP', 'SETUP_FAILED'):
+            with self.subTest(state=state):
+                values = fixture()
+                trace = values[3]
+                trace.update(state=state, summary=None, initial_empty_wallet_checks=[])
+                for item in trace['actions']:
+                    item.update(started_ns=None, deadline_ns=None, finished_ns=None, outcome='NOT_STARTED',
+                                attempted=False, tx_id_hex=None, commands=[], polls=[], checkpoint=None,
+                                offsets_ns=dict.fromkeys(summary.OBS), artifact_sha256={},
+                                artifact_bytes=dict.fromkeys(item['artifact_bytes']))
+                values[2].update(status='FAIL', driver_state=state, driver_exit_code=1)
+                schema, _ = summary.aggregate(*values)
+                self.assertEqual(schema['status'], 'FAIL')
+                self.assertEqual(schema['counts']['attempted'], 0)
+
+    def test_initial_empty_check_deduplicates_reused_sender_wallet(self):
+        # Public trace omits wallet paths. A->B, B->C (exact spend/no change),
+        # D->B, B->E can reuse B with only one initial check. B never has
+        # two prior receipts available together; the native driver checks this.
+        values = fixture()
+        trace = values[3]
+        trace['actions'] = [action(0, 'warmup'), action(1, dependency=0),
+                            action(2), action(3, dependency=2)]
+        trace['initial_empty_wallet_checks'] = [1]
+        trace['bounds']['action_deadlines_seconds'].append(1)
+        values[2].update(planned_actions=4, measured_actions=3)
+        values[2]['verified_replay']['height'] = 4
+        values[2]['verified_replay']['verified'].update(height=4, verified_blocks=4)
+        refresh(trace)
+        summary.aggregate(*values)
+        trace['initial_empty_wallet_checks'] = [3]
+        with self.assertRaisesRegex(summary.Invalid, 'DEPENDENT_INITIAL_EMPTY_CHECK'):
+            summary.aggregate(*values)
+
+    def test_dependent_consumption_requires_preparation_and_scan_chronology(self):
+        for mutation in ('pre_scan', 'pre_scan_failed', 'post_scan_failed', 'before_scan', 'after_final',
+                         'journal', 'submit', 'payment', 'prior_not_pass', 'checkpoint_before_parent'):
+            with self.subTest(mutation=mutation):
+                values = fixture()
+                item = values[3]['actions'][2]
+                if mutation == 'pre_scan':
+                    item['commands'].pop(0)
+                elif mutation == 'pre_scan_failed':
+                    item['commands'][0]['succeeded'] = False
+                elif mutation == 'post_scan_failed':
+                    item['commands'][2]['succeeded'] = False
+                elif mutation == 'before_scan':
+                    item['offsets_ns']['dependent_input_consumption_verified'] = 2149
+                elif mutation == 'after_final':
+                    item['offsets_ns']['dependent_input_consumption_verified'] = 2181
+                elif mutation == 'journal':
+                    item['offsets_ns']['pending_journal_complete'] = None
+                elif mutation == 'submit':
+                    item['commands'][1]['offsets_ns']['submit_request_complete'] = None
+                    item['offsets_ns']['admission_reported'] = None
+                elif mutation == 'payment':
+                    item['artifact_bytes']['payment'] = None
+                    del item['artifact_sha256']['payment']
+                elif mutation == 'prior_not_pass':
+                    values[3]['actions'][1].update(outcome='FAILED', failure_code='PUBLIC_TEST_FAILURE')
+                else:
+                    item['checkpoint']['height'] = 1
+                refresh(values[3])
+                with self.assertRaises(summary.Invalid):
+                    summary.aggregate(*values)
+
+    def test_dependent_durable_send_does_not_require_admission(self):
+        values = fixture()
+        item = values[3]['actions'][2]
+        item['commands'][1].update(succeeded=False, error_code='UNAVAILABLE')
+        item['offsets_ns']['admission_reported'] = None
+        refresh(values[3])
+        schema, detail = summary.aggregate(*values)
+        self.assertEqual(schema['latencies']['dependent_respend']['samples'], 1)
+        self.assertEqual(detail['populations']['measured']['counts']['admission_reported'], 1)
+
     def test_resource_projection_matches_frozen_rust_trace_schema(self):
         source = (ROOT / 'crates/cec-wallet/examples/end_to_end.rs').read_text()
         body = source.split('fn safe_resources(', 1)[1].split('\n}', 1)[0]
@@ -137,7 +510,7 @@ class BenchmarkSummary(unittest.TestCase):
         self.assertEqual(schema['latencies']['proof']['median_ms'], 10 / 1e6)
         self.assertEqual(schema['latencies']['dependent_respend']['samples'], 1)
         self.assertEqual(schema['latencies']['dependent_respend']['median_ms'], 1000 / 1e6)
-        self.assertEqual(schema['measurement_seconds'], 1100 / 1e9)
+        self.assertEqual(schema['measurement_seconds'], 1140 / 1e9)
 
     def test_nearest_rank_quantiles_and_empty_samples(self):
         self.assertEqual(summary.quantiles([50, 10, 30, 40, 20]),
@@ -196,10 +569,10 @@ class BenchmarkSummary(unittest.TestCase):
         supervisor, trace = values[2:4]
         item = trace['actions'][2]
         late = item['deadline_ns'] + 1
-        receive = item['commands'][1]['offsets_ns']
+        receive = summary.first_command(item, 'receive')['offsets_ns']
         receive['recipient_verification_complete'] = late + 1
         receive['command_finished'] = late + 2
-        scan = item['commands'][2]['offsets_ns']
+        scan = item['commands'][-1]['offsets_ns']
         scan['command_started'], scan['command_finished'] = late + 3, late + 4
         item['offsets_ns'].update(native_recipient_verified=late + 1, final_verified=late + 1,
                                   checkpoint_inclusion_verified=late + 5, target_notes_spendable=late + 6)
@@ -289,12 +662,14 @@ class BenchmarkSummary(unittest.TestCase):
 
     def test_earlier_checkpoint_observation_is_not_zero_lag(self):
         values = fixture()
-        values[3]['actions'][2]['offsets_ns']['checkpoint_inclusion_verified'] = 2050
+        item = values[3]['actions'][2]
+        item['commands'].insert(3, command('scan', 2090))
+        item['offsets_ns']['checkpoint_inclusion_verified'] = 2161
         refresh(values[3])
         schema, detail = summary.aggregate(*values)
         self.assertEqual(schema['latencies']['checkpoint_lag']['samples'], 1)
         self.assertEqual(detail['populations']['measured']['counts']['checkpoint_observed_before_final'], 1)
-        self.assertEqual(detail['actions'][2]['offsets_ns']['checkpoint_inclusion_verified'], 2050)
+        self.assertEqual(detail['actions'][2]['offsets_ns']['checkpoint_inclusion_verified'], 2161)
 
     def test_cleanup_failure_cannot_become_a_successful_benchmark(self):
         values = fixture()
