@@ -37,7 +37,7 @@ PINS = {
     'cec-lab': 'e85598e6d068c0de0758925863594b0c381badb94f25a8a1186e3eb127c0dd04',
     'cec-net-topology.py': '1b4cf72e020f7201b8d086f065336539df1fb3ea1c938f4d69af2022f07b92fb',
     'cec-net-routing.py': 'e6d976a106c25c942d4cbb09b9e79dbb10ecf47e464ae29aceba816178a47fda',
-    'cec-net-exec.py': '7b7422896c9afeb18db2bc21992d6a2d075b6404f8f002465ef8fddcd71108aa',
+    'cec-net-exec.py': '8d6c92bbb549c59b3739045389a19418f52b3b03f3d4bd1c320b96d347f4a567',
     'cec-net-forwarder.py': '8ba472401fe3b7fd0ac01376fd6a6d2623f0ee64bc368c28185d7ac4c0f70cbb',
 }
 CANDIDATE = '0e30afedccc3c8f1fd22ecb2d902d11aa2b51d2486a829d6de42c870b68c71e1'

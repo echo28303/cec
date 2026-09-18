@@ -44,7 +44,7 @@ NETWORK_ACCOUNTING_SOURCE = 'scripts/cec-bench-network.py'
 NETWORK_ACCOUNTING_SHA = 'c58869dde01ac86f48c98d6ebb3d9808942222dddf50be5b27e631b230fa4549'
 NETWORK_ROUTING_SOURCE = 'scripts/cec-net-routing.py'
 NETWORK_ROUTING_SHA = 'e6d976a106c25c942d4cbb09b9e79dbb10ecf47e464ae29aceba816178a47fda'
-NAMESPACE_EXEC_SHA = '7b7422896c9afeb18db2bc21992d6a2d075b6404f8f002465ef8fddcd71108aa'
+NAMESPACE_EXEC_SHA = '8d6c92bbb549c59b3739045389a19418f52b3b03f3d4bd1c320b96d347f4a567'
 DRIVER_REUSE_PARENT_SHA = 'e301bdd1ff24bf1d38c69f22c0d9404c06ac95983372e2ffab67431c73fb1d89'
 REUSE_OPERATIONAL_SOURCES = frozenset({
     'scripts/cec-lab', 'scripts/cec-bench-storage.py', 'scripts/cec-bench-concurrent.py',

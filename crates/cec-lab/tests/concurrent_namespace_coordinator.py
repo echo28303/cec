@@ -2,7 +2,8 @@
 
 Real source files, descriptors, PID ownership and non-reaping observation are
 exercised. Run/lease/native-image contexts in worker cases are explicitly public
-fixtures. No wallet, key, native daemon, topology or benchmark is launched.
+fixtures. Six public namespaces are exercised without configured native routes.
+No wallet, key, native daemon or benchmark is launched.
 """
 import hashlib
 import importlib.util
