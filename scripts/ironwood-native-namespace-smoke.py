@@ -1,0 +1,1900 @@
+#!/usr/bin/env python3
+"""One fresh n4 Ironwood H0 -> signed H2 namespace smoke, then owned stop.
+
+Caller supplies an independently qualified build/input and the RAM-only unit.
+This controller does not initialize runs, generate keys, change bound endpoints,
+or grant benchmark/monetary-workload credit. All detailed observations are private.
+Only fixed topology commands run with the fresh user-namespace capabilities.
+Native applications, forwarders and read-only helpers have no capabilities.
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import ctypes
+import fcntl
+import hashlib
+import errno
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+import tomllib
+import types
+
+REPO = Path('/media/echo/WD4TB1/privacy_coin/cec')
+SELF = Path(__file__).resolve()
+PINS = {
+    'cec-lab': '34c465fd660e4bab2040861c2dc61267f210bfc29de7a3ed48dacca60c9ffe12',
+    'cec-net-topology.py': '1b4cf72e020f7201b8d086f065336539df1fb3ea1c938f4d69af2022f07b92fb',
+    'cec-net-routing.py': 'e6d976a106c25c942d4cbb09b9e79dbb10ecf47e464ae29aceba816178a47fda',
+    'cec-net-exec.py': '7b7422896c9afeb18db2bc21992d6a2d075b6404f8f002465ef8fddcd71108aa',
+    'cec-net-forwarder.py': '8ba472401fe3b7fd0ac01376fd6a6d2623f0ee64bc368c28185d7ac4c0f70cbb',
+}
+CANDIDATE = '0e30afedccc3c8f1fd22ecb2d902d11aa2b51d2486a829d6de42c870b68c71e1'
+GUARD = 'ccd6952ddffccb2799f82ff2fea4c289349db2d4a0a1217725351fe97bce6e4a'
+ORIGINAL_ENGINE = '7208bc199d77a540652ae511eb7bb3d416b9bc3c9e495fd672f6fca6c8ae078c'
+ROLES = ('v000', 'v001', 'v002', 'v003', 'client')
+VALIDATORS = ROLES[:-1]
+PROFILE_FIELDS = {'schema', 'profile_name', 'profile_id_hex', 'artifact_sha256', 'driver_sha256'}
+PROFILE_FILES = {'crypto-profile.json', 'crypto-lock.json', 'verification-key.bin', 'Cargo.lock'}
+BINARY_NAMES = {'engine', 'engine_guard', 'helper', 'node', 'wallet', 'generator', 'driver', 'scenario'}
+SOURCE_LIMIT = 512 * 1024
+FILE_LIMIT, MESSAGE_LIMIT = 16 * 1024**2, 65536
+RESULT_LIMIT, LOG_LIMIT, TOTAL_LOG_LIMIT = 16 * 1024**2, 16 * 1024**2, 256 * 1024**2
+CHILD_LIMIT = 384
+WORK_SECONDS, STOP_SECONDS = 1000, 45
+PROBE_SECONDS, HEALTH_SECONDS, REPLAY_SECONDS = 75, 120, 150
+SCOPE = ('Fresh n4 guarded Ironwood startup and four signed full H2 replays; '
+         'sequential interface snapshots include startup, readiness, replay requests and ordinary teardown. '
+         'No payment, collector, anchor-sync completion, fault, matched workload or A5 claim.')
+MODULES, OWNED = {}, []
+READINESS_EVIDENCE_FAILURES = []
+DIRECTORY = PLAN = None
+STOP = False
+CLEANING = False
+CLEANUP_UNTIL_NS = None
+AUXILIARY = False
+RUN = None
+sys.dont_write_bytecode = True
+
+
+class Failure(Exception):
+    pass
+
+
+def need(value, code):
+    if not value:
+        raise Failure(code)
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def hexdigest(value, size=64):
+    return type(value) is str and re.fullmatch('[0-9a-f]{' + str(size) + '}', value) is not None
+
+
+def integer(value, low, high):
+    return type(value) is int and low <= value <= high
+
+
+def pairs(values):
+    result = {}
+    for key, value in values:
+        need(key not in result, 'DUPLICATE_JSON_FIELD')
+        result[key] = value
+    return result
+
+
+def parsed(raw, maximum=FILE_LIMIT):
+    need(type(raw) is bytes and 0 < len(raw) <= maximum, 'JSON_BYTE_BOUND')
+    try:
+        return json.loads(raw, object_pairs_hook=pairs,
+                          parse_constant=lambda _: (_ for _ in ()).throw(Failure('JSON_NONFINITE')))
+    except (UnicodeError, ValueError, RecursionError):
+        raise Failure('JSON_ENCODING') from None
+
+
+def encoded(value, maximum=RESULT_LIMIT):
+    raw = (json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode()
+    need(len(raw) <= maximum, 'ENCODED_BYTE_BOUND')
+    return raw
+
+
+def identity(info):
+    return tuple(getattr(info, name) for name in ('st_dev', 'st_ino', 'st_mode', 'st_uid',
+                 'st_nlink', 'st_size', 'st_mtime_ns', 'st_ctime_ns'))
+
+
+def private_dir(path):
+    need(path.is_absolute() and path.resolve(strict=True) == path, 'CANONICAL_DIRECTORY')
+    info = path.stat()
+    need(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+         and stat.S_IMODE(info.st_mode) == 0o700, 'PRIVATE_DIRECTORY')
+
+
+def read(path, maximum=FILE_LIMIT, private=True):
+    need(path.is_absolute() and path.resolve(strict=True) == path, 'CANONICAL_FILE')
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        first = os.fstat(fd)
+        need(stat.S_ISREG(first.st_mode) and 0 <= first.st_size <= maximum, 'FILE_BOUND')
+        if private:
+            need(first.st_uid == os.getuid() and first.st_mode & 0o077 == 0
+                 and first.st_nlink == 1, 'PRIVATE_FILE')
+        raw = bytearray()
+        while len(raw) <= first.st_size:
+            block = os.read(fd, min(65536, first.st_size + 1 - len(raw)))
+            if not block:
+                break
+            raw.extend(block)
+            need(len(raw) <= first.st_size, 'FILE_GREW')
+        need(len(raw) == first.st_size and identity(first) == identity(os.fstat(fd))
+             == identity(path.lstat()), 'FILE_CHANGED')
+        return bytes(raw)
+    finally:
+        os.close(fd)
+
+
+def new_file(path, raw, mode=0o400):
+    need(type(raw) is bytes and len(raw) <= RESULT_LIMIT, 'NEW_FILE_BOUND')
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    try:
+        view = memoryview(raw)
+        while view:
+            count = os.write(fd, view)
+            need(count > 0, 'FILE_WRITE')
+            view = view[count:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def save(name, value):
+    need(re.fullmatch('[a-zA-Z0-9_.-]{1,100}', name) is not None, 'OUTPUT_NAME')
+    new_file(DIRECTORY / name, encoded(value), 0o600)
+
+
+def load_modules(base):
+    for name, expected in PINS.items():
+        raw = read(base / name, SOURCE_LIMIT, False)
+        need(sha(raw) == expected, 'REVIEWED_SOURCE_CHANGED')
+        module = types.ModuleType('native_namespace_' + name.replace('-', '_').replace('.', '_'))
+        module.__file__ = str(base / name)
+        sys.modules[module.__name__] = module
+        exec(compile(raw, module.__file__, 'exec'), module.__dict__)
+        MODULES[name] = module
+
+
+def mod(name):
+    return MODULES['cec-lab' if name == 'lab' else 'cec-net-' + name + '.py']
+
+
+def now_ns():
+    return time.monotonic_ns()
+
+
+def remaining(cap=2, cleanup=False):
+    need(cleanup or CLEANING or not STOP, 'OPERATOR_STOPPED')
+    end = PLAN['stop_deadline_ns'] if cleanup or CLEANING or AUXILIARY else PLAN['work_deadline_ns']
+    if (cleanup or CLEANING) and CLEANUP_UNTIL_NS is not None:
+        end = min(end, CLEANUP_UNTIL_NS)
+    value = min(cap, (end - now_ns()) / 1e9)
+    need(value > 0, 'CONTROLLER_DEADLINE')
+    return value
+
+
+def stopped_signal(_number, _frame):
+    global STOP
+    STOP = True  # Never raise through Popen -> ownership retention.
+
+
+def install_signals():
+    critical = {signal.SIGTERM, signal.SIGINT, signal.SIGALRM}
+    need(len(os.listdir('/proc/self/task')) == 1, 'SINGLE_THREAD_REQUIRED')
+    need(not signal.pthread_sigmask(signal.SIG_BLOCK, set()).intersection(critical), 'CRITICAL_SIGNAL_BLOCKED')
+    for number in critical:
+        signal.signal(number, stopped_signal)
+
+
+def namespaces(pid='self'):
+    return {name: Path(f'/proc/{pid}/ns/{name}').stat().st_ino for name in ('net', 'user')}
+
+
+def clock():
+    return {'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+            'clock_name': 'CLOCK_MONOTONIC', 'time_namespace': Path('/proc/self/ns/time').stat().st_ino}
+
+
+def process(pid):
+    return mod('exec').process_identity(pid)
+
+
+def isolated():
+    value = namespaces()
+    need(value['net'] != PLAN['host_namespaces']['net'] and value['user'] != PLAN['host_namespaces']['user'],
+         'HOST_NAMESPACE_REFUSED')
+    need(os.getuid() == PLAN['uid'] and os.getgid() == PLAN['gid']
+         and mod('exec').small('/proc/self/uid_map').split() == [str(os.getuid()).encode()] * 2 + [b'1']
+         and mod('exec').small('/proc/self/gid_map').split() == [str(os.getgid()).encode()] * 2 + [b'1'],
+         'CURRENT_ID_MAPPING')
+    need(clock() == PLAN['clock'] and mod('exec').cgroup() == PLAN['resources']['cgroup'], 'CLOCK_OR_SERVICE_CHANGED')
+    need(mod('forwarder').namespace_identity() == value, 'NAMESPACE_OWNER')
+    return value
+
+
+def failure_code(error):
+    # Native stdout/stderr, arbitrary exception text, paths and key fingerprints
+    # never become public diagnostics. Even known modules get only fixed labels.
+    if type(error) is Failure and re.fullmatch('[A-Z][A-Z0-9_]{1,79}', str(error)):
+        return str(error)
+    for name, label in (('lab', 'LAB_PREFLIGHT_OR_HISTORY_FAILURE'), ('exec', 'NAMESPACE_EXEC_FAILURE'),
+                        ('routing', 'ROUTING_OR_COUNTER_FAILURE'), ('forwarder', 'FORWARDER_BOUND_FAILURE'),
+                        ('topology', 'TOPOLOGY_FAILURE')):
+        if name == 'lab':
+            kind = getattr(mod(name), 'LabError', None)
+        else:
+            kind = getattr(mod(name), {'exec': 'ExecFailure', 'routing': 'RoutingFailure',
+                           'forwarder': 'ForwarderFailure', 'topology': 'Failure'}[name], None)
+        if type(error) is kind:
+            return label
+    return 'CONTROLLER_INTERNAL_FAILURE'
+
+
+def profile_shape(value, expected_artifacts, driver_hash):
+    need(type(value) is dict and set(value) == PROFILE_FIELDS
+         and value['schema'] == 'cec-lab-profile-identity-v1'
+         and value['profile_name'] == 'CEC-IRONWOOD-V3' and hexdigest(value['profile_id_hex'])
+         and type(value['artifact_sha256']) is dict and set(value['artifact_sha256']) == PROFILE_FILES
+         and value['artifact_sha256'] == expected_artifacts and all(hexdigest(v) for v in expected_artifacts.values())
+         and value['driver_sha256'] == driver_hash == PINS['cec-lab'], 'COMPILED_PROFILE_CONTEXT')
+
+
+def input_shape(value):
+    fields = {'schema', 'run', 'run_id', 'manifest_sha256', 'sentinel_sha256', 'generated_public_sha256',
+              'profile_identity', 'config_hash_hex', 'engine_genesis_sha256', 'mode', 'binary_sha256',
+              'route_plan', 'route_plan_sha256', 'build_freeze', 'tool_images', 'source_sha256', 'cpus'}
+    need(type(value) is dict and set(value) == fields and value['schema'] == 'cec-ironwood-namespace-smoke-input-v1',
+         'INPUT_FIELDS')
+    need(value['mode'] in ('cec', 'bft-control') and hexdigest(value['run_id'], 32), 'INPUT_CONTEXT')
+    for field in ('manifest_sha256', 'sentinel_sha256', 'generated_public_sha256', 'config_hash_hex',
+                  'engine_genesis_sha256', 'route_plan_sha256'):
+        need(hexdigest(value[field]), 'INPUT_HASH')
+    need(type(value['binary_sha256']) is dict and set(value['binary_sha256']) == BINARY_NAMES
+         and all(hexdigest(v) for v in value['binary_sha256'].values()), 'INPUT_BINARY_CENSUS')
+    need(value['binary_sha256']['engine_guard'] == GUARD
+         and value['binary_sha256']['engine'] == ORIGINAL_ENGINE
+         and value['binary_sha256']['driver'] == PINS['cec-lab'], 'INPUT_NATIVE_AUTHORITY')
+    need(type(value['source_sha256']) is dict and set(value['source_sha256']) == {*PINS, SELF.name}
+         and all(value['source_sha256'].get(k) == v for k, v in PINS.items())
+         and hexdigest(value['source_sha256'][SELF.name]), 'INPUT_SOURCE_CENSUS')
+    for field in ('route_plan', 'run'):
+        need(type(value[field]) is str and Path(value[field]).is_absolute(), 'INPUT_PATH')
+    record = value['build_freeze']
+    need(type(record) is dict and set(record) == {'path', 'sha256'} and hexdigest(record['sha256'])
+         and type(record['path']) is str and Path(record['path']).is_absolute(), 'INPUT_BUILD_RECORD')
+    need(type(value['tool_images']) is dict and set(value['tool_images']) == {'python', 'unshare', 'ip', 'ethtool'},
+         'TOOL_IMAGE_CENSUS')
+    for image in value['tool_images'].values():
+        need(type(image) is dict and set(image) == {'path', 'sha256', 'bytes'} and hexdigest(image['sha256'])
+             and type(image['path']) is str and Path(image['path']).is_absolute()
+             and integer(image['bytes'], 4, 16 * 1024**2), 'TOOL_IMAGE_FIELDS')
+    cpus = value['cpus']
+    need(type(cpus) is list and 1 <= len(cpus) <= 12 and all(integer(v, 0, 4095) for v in cpus)
+         and cpus == sorted(set(cpus)), 'CPU_INPUT')
+    identity_value = value['profile_identity']
+    need(type(identity_value) is dict and type(identity_value.get('artifact_sha256')) is dict, 'INPUT_PROFILE')
+    profile_shape(identity_value, identity_value['artifact_sha256'], value['binary_sha256']['driver'])
+
+
+def immutable_json(run, manifest, relative, maximum=FILE_LIMIT):
+    need(type(relative) is str and str(Path(relative)) == relative and not Path(relative).is_absolute()
+         and '..' not in Path(relative).parts, 'IMMUTABLE_RELATIVE_PATH')
+    path = run / relative
+    raw = read(path, maximum)
+    need(manifest['immutable_files_sha256'].get(relative) == sha(raw), 'IMMUTABLE_INPUT_CHANGED')
+    return parsed(raw, maximum)
+
+
+def derive_roster(manifest, generated, request, descriptor, configs, settings):
+    """Pure full ordinary-run join; the lab's absent fault-proxy fast path is insufficient."""
+    operators = manifest['validators']
+    for rows in (operators, generated['validators'], request['validators']):
+        need(type(rows) is list and [r.get('operator_id') for r in rows] == list(VALIDATORS), 'EXACT_N4_ROSTER')
+    need(descriptor['mode'] == generated['mode'] == manifest['mode']
+         and descriptor['profile_id_hex'] == generated['profile_id_hex'] == manifest['profile_id_hex'], 'DESCRIPTOR_CONTEXT')
+    need(type(descriptor['roster']) is list and len(descriptor['roster']) == 4, 'DESCRIPTOR_ROSTER')
+    routes = [{'peer_id': r['libp2p_peer_id'], 'address': r['listen_multiaddress']} for r in generated['validators']]
+    rows = []
+    for index, (operator, member, original) in enumerate(zip(operators, generated['validators'], request['validators'])):
+        name = operator['operator_id']
+        node, native = configs[name], settings[name]
+        peer = member['listen_multiaddress']
+        need(type(peer) is str and re.fullmatch(r'/ip4/127\.0\.0\.1/tcp/[1-9][0-9]{0,4}', peer), 'CEC_LOOPBACK_ENDPOINT')
+        pinned = descriptor['roster'][index]
+        need(pinned == {'cec_public_key_hex': member['cec_public_key_hex'],
+                        'comet_public_key_hex': member['comet_public_key_hex'],
+                        'transport_peer_id': member['libp2p_peer_id']}, 'DESCRIPTOR_MEMBER')
+        need(original['engine_node_id'] == node['engine_node_id'] == operator['engine_node_id']
+             and original['comet_public_key_hex'] == member['comet_public_key_hex']
+             and original['listen_multiaddress'] == peer and node['routes'] == routes, 'PEER_IDENTITY_OR_ROUTES')
+        for key, public_key in (('api_address', 'api_listen_address'), ('abci_address', 'abci_listen_address')):
+            need(operator[key] == node[key] == member[public_key] == original[public_key], 'LOCAL_ENDPOINT_JOIN')
+        need(native['rpc']['laddr'] == 'tcp://' + operator['engine_rpc']
+             and node['engine_rpc'] == operator['engine_rpc']
+             and native['proxy_app'] == 'tcp://' + operator['abci_address'], 'NATIVE_LOCAL_ENDPOINT_JOIN')
+        p2p = native['p2p']
+        need(type(p2p['laddr']) is str and p2p['laddr'].startswith('tcp://127.0.0.1:'), 'NATIVE_P2P_LOOPBACK')
+        need(p2p['external_address'] == p2p['seeds'] == '' and p2p['pex'] is False
+             and p2p['addr_book_strict'] is False and p2p['allow_duplicate_ip'] is True, 'NATIVE_FIXED_PEER_POLICY')
+        rows.append({'operator_id': name, 'engine_node_id': operator['engine_node_id'],
+                     'cec_peer_id': member['libp2p_peer_id'], 'cec_peer': '127.0.0.1:' + peer.rsplit('/', 1)[1],
+                     'native_p2p': p2p['laddr'][6:], 'native_rpc': operator['engine_rpc'],
+                     'api': operator['api_address'], 'abci': operator['abci_address']})
+    for row in rows:
+        name = row['operator_id']
+        expected = ','.join(other['engine_node_id'] + '@' + other['native_p2p'] for other in rows if other != row)
+        need(settings[name]['p2p']['persistent_peers'] == expected, 'NATIVE_COMPLETE_PERSISTENT_PEERS')
+        sources = [{'node_id': other['engine_node_id'], 'rpc': other['native_rpc']} for other in rows if other != row]
+        need(configs[name]['anchor_sync']['sources'] == sources, 'COMPLETE_NATIVE_RPC_SOURCES')
+    return rows
+
+
+def route_join(value, manifest, generated, request, descriptor, configs, settings, route_plan):
+    need('native_peer_proxies' not in manifest, 'FAULT_PROXY_NOT_THIS_TOPOLOGY')
+    roster = derive_roster(manifest, generated, request, descriptor, configs, settings)
+    context = {'run_id': value['run_id'], 'manifest_sha256': value['manifest_sha256'],
+               'generated_public_sha256': value['generated_public_sha256'], 'config_sha256': value['config_hash_hex'],
+               'engine_genesis_sha256': value['engine_genesis_sha256'], 'mode': value['mode']}
+    need(type(route_plan) is dict and type(route_plan.get('limits')) is dict, 'ROUTE_SIDECAR')
+    expected = mod('routing').build_route_plan(context, roster, route_plan['limits'])
+    need(route_plan == expected and len(route_plan['routes']) == 68, 'COMPLETE_IMMUTABLE_ROUTE_JOIN')
+    return expected
+
+
+def qualified_build(value, manifest):
+    """Bind actual retained build metadata; caller still independently qualifies its command/source archive."""
+    reference = value['build_freeze']
+    raw = read(Path(reference['path']), FILE_LIMIT, False)
+    need(sha(raw) == reference['sha256'], 'QUALIFIED_BUILD_RECORD_CHANGED')
+    build = parsed(raw)
+    need(build.get('schema') == 'cec-ironwood-smoke-build-freeze-v1'
+         and build.get('driver_sha256') == PINS['cec-lab'] and type(build.get('source_files')) is dict,
+         'QUALIFIED_BUILD_SCHEMA')
+    need(build['source_files'].get('scripts/cec-lab') == PINS['cec-lab'], 'BUILD_EMBEDDED_DRIVER')
+    for label in ('node', 'wallet', 'generator'):
+        binary_name = {'node': 'cec-node', 'wallet': 'cec-wallet', 'generator': 'cec-lab'}[label]
+        record = build['binary_files'][binary_name]
+        need(record['sha256'] == value['binary_sha256'][label] == manifest['binaries'][label]['sha256']
+             and integer(record['bytes'], 4, 1024**3), 'BUILD_BINARY_LINKAGE')
+    native = build['native_input_sha256']
+    need(native.get('.local/engine-guard-builds/storage-candidate-01/bin/cec-engine-guard') == GUARD
+         and native.get('.local/bin/cometbft-v0.38.26-cec-p0-deps') == ORIGINAL_ENGINE
+         and native.get('.local/bin/cec-engine-observer') == value['binary_sha256']['helper']
+         and native.get('../cec-support/evidence/p6-native-storage/candidate-01/candidate-lock.json') == CANDIDATE,
+         'BUILD_NATIVE_LINKAGE')
+    for name, expected in value['profile_identity']['artifact_sha256'].items():
+        relative = name if name == 'Cargo.lock' else 'artifacts/' + name
+        need(build['public_files'].get(relative) == build['source_files'].get(relative) == expected,
+             'BUILD_PROFILE_LINKAGE')
+    command_raw = read(Path(build['release_record']), 2 * 1024**2, False)
+    need(sha(command_raw) == build['release_record_sha256'], 'BUILD_COMMAND_RECORD_CHANGED')
+    command = parsed(command_raw)
+    need(command.get('state') == 'TERMINAL' and command.get('exit_code') == 0
+         and command.get('timed_out') is False, 'BUILD_COMMAND_NOT_SUCCESSFUL')
+    return build
+
+
+class Line:
+    """One bounded newline frame; used only with retained direct child pipes."""
+    def __init__(self, reader, writer):
+        self.reader, self.writer, self.raw = reader, writer, bytearray()
+        for fd in (reader, writer):
+            if fd is not None:
+                os.set_blocking(fd, False)
+
+    def send(self, value):
+        raw = encoded(value, MESSAGE_LIMIT)
+        need(self.writer is not None, 'CONTROL_WRITER')
+        until = time.monotonic() + remaining(2)
+        while raw:
+            need(time.monotonic() < until, 'CONTROL_SEND_DEADLINE')
+            need(select.select([], [self.writer], [], max(0, until - time.monotonic()))[1], 'CONTROL_SEND_DEADLINE')
+            try:
+                count = os.write(self.writer, raw)
+            except BlockingIOError:
+                continue
+            need(count > 0, 'CONTROL_SEND')
+            raw = raw[count:]
+        need(time.monotonic() < until, 'CONTROL_SEND_DEADLINE')
+
+    def receive(self, seconds=3):
+        until = time.monotonic() + remaining(seconds)
+        while b'\n' not in self.raw:
+            check_logs()
+            need(time.monotonic() < until, 'CONTROL_RECEIVE_DEADLINE')
+            ready = select.select([self.reader], [], [], min(0.05, max(0, until - time.monotonic())))[0]
+            if not ready:
+                remaining()
+                continue
+            try:
+                block = os.read(self.reader, min(8192, MESSAGE_LIMIT + 1 - len(self.raw)))
+            except BlockingIOError:
+                continue
+            need(block, 'CONTROL_EOF')
+            self.raw.extend(block)
+            need(len(self.raw) <= MESSAGE_LIMIT, 'CONTROL_RECEIVE_BOUND')
+        raw, _, self.raw = self.raw.partition(b'\n')
+        self.raw = bytearray(self.raw)
+        result = parsed(bytes(raw), MESSAGE_LIMIT)
+        need(type(result) is dict and result.get('status') != 'FAIL', 'CHILD_CONTROL_FAILURE')
+        need(time.monotonic() < until, 'CONTROL_RECEIVE_DEADLINE')
+        return result
+
+
+def child_preexec(drop_caps):
+    parent = os.getpid()
+    def execute():
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != parent:
+            os._exit(125)
+        if drop_caps:
+            if libc.prctl(38, 1, 0, 0, 0) != 0:
+                os._exit(125)
+            mod('exec').drop_namespace_capabilities(libc)
+    return execute
+
+
+def retain(label, argv, *, pass_fds=(), image_fd=None, interactive=False, drop_caps=False):
+    """Popen ownership is appended before *any* fallible identity/pidfd/save work."""
+    remaining()
+    need(len(OWNED) < CHILD_LIMIT and len(os.listdir('/proc/self/task')) == 1, 'PROCESS_CENSUS_BOUND')
+    need(re.fullmatch('[a-z0-9-]{1,45}', label) is not None, 'PROCESS_LABEL')
+    index = len(OWNED)
+    stdout = None if interactive else (DIRECTORY / f'{os.getpid()}-{index}-{label}.stdout').open('xb')
+    stderr = (DIRECTORY / f'{os.getpid()}-{index}-{label}.stderr').open('xb')
+    environment = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'CEC_LAB_REPOSITORY': str(REPO),
+                   'PYTHONDONTWRITEBYTECODE': '1', 'GOMAXPROCS': '2', 'RAYON_NUM_THREADS': '1'}
+    try:
+        child = subprocess.Popen(argv, executable=None if image_fd is None else f'/proc/self/fd/{image_fd}',
+            cwd=REPO, stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,
+            stdout=subprocess.PIPE if interactive else stdout, stderr=stderr, env=environment,
+            pass_fds=tuple(pass_fds), preexec_fn=child_preexec(drop_caps))
+    except BaseException:
+        stderr.close()
+        if stdout is not None:
+            stdout.close()
+        raise
+    item = {'child': child, 'pidfd': None, 'stdout': stdout, 'stderr': stderr, 'line': None,
+            'record': {'label': label, 'pid': child.pid, 'start_ticks': None, 'parent_pid': os.getpid(),
+                       'boot_id': PLAN['clock']['boot_id'], 'argv': list(argv), 'signals': [], 'reaped': False}}
+    OWNED.append(item)
+    # STOP may have arrived inside Popen. The handle already belongs to cleanup.
+    item['pidfd'] = os.pidfd_open(child.pid)
+    actual = process(child.pid)
+    need(actual['parent_pid'] == os.getpid(), 'CHILD_PARENT_CHANGED')
+    item['record']['start_ticks'] = actual['start_ticks']
+    item['record']['initial_state'] = actual['state']
+    if interactive:
+        item['line'] = Line(child.stdout.fileno(), child.stdin.fileno())
+    save(f'process-{os.getpid()}-{child.pid}.json', item['record'])
+    remaining()
+    return item
+
+
+def check_logs():
+    total = 0
+    for item in OWNED:
+        for key in ('stdout', 'stderr'):
+            stream = item[key]
+            if stream is not None and not stream.closed:
+                size = os.fstat(stream.fileno()).st_size
+                need(size <= LOG_LIMIT, 'CHILD_LOG_BOUND')
+                total += size
+    need(total <= TOTAL_LOG_LIMIT, 'TOTAL_CHILD_LOG_BOUND')
+
+
+def owned_identity(item, live=False):
+    need(not item['record']['reaped'] and item['child'].returncode is None, 'CHILD_ALREADY_REAPED')
+    actual = process(item['child'].pid)
+    expected = item['record']['start_ticks']
+    need(actual['parent_pid'] == os.getpid() and (expected is None or actual['start_ticks'] == expected),
+         'OWNED_CHILD_CHANGED')
+    need(not live or actual['state'] not in ('Z', 'X'), 'OWNED_CHILD_NOT_LIVE')
+    need(mod('exec').small(f"/proc/{actual['pid']}/cgroup", 4096).strip()
+         == ('0::' + PLAN['resources']['cgroup']).encode(), 'OWNED_CHILD_CGROUP')
+    return actual
+
+
+def exit_observed(item):
+    if item['record']['reaped']:
+        return True
+    need(item['child'].returncode is None, 'UNRECORDED_REAP')
+    result = os.waitid(os.P_PID, item['child'].pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    return result is not None
+
+
+def reap(item, until):
+    while not exit_observed(item):
+        need(time.monotonic() < until, 'CHILD_EXIT_DEADLINE')
+        if item['record']['start_ticks'] is not None:
+            owned_identity(item)
+        check_logs()
+        remaining()
+        time.sleep(min(0.02, max(0, until - time.monotonic())))
+    if not item['record']['reaped']:
+        if item['record']['start_ticks'] is not None:
+            owned_identity(item)
+        code = item['child'].wait(timeout=max(0.001, until - time.monotonic()))
+        item['record'].update(reaped=True, exit_code=code, terminal_observed_ns=now_ns(),
+                              identity_absent=not Path(f'/proc/{item["child"].pid}').exists())
+        save(f'terminal-{os.getpid()}-{item["child"].pid}.json', item['record'])
+    need(time.monotonic() < until, 'CHILD_EXIT_DEADLINE')
+    check_logs()
+    return item['record']['exit_code']
+
+
+def send_signal(item, number):
+    if item['record']['reaped'] or exit_observed(item):
+        return
+    if item['record']['start_ticks'] is not None:
+        owned_identity(item, live=True)
+    item['record']['signals'].append({'signal': number, 'at_ns': now_ns()})
+    if item['pidfd'] is not None:
+        signal.pidfd_send_signal(item['pidfd'], number)
+    else:
+        # A never-reaped retained direct child cannot have its PID reused.
+        # This covers the first pidfd/start-record acquisition failure only.
+        need(item['child'].returncode is None, 'UNKNOWN_IDENTITY_ALREADY_REAPED')
+        os.kill(item['child'].pid, number)
+
+
+def close_all():
+    """Best-effort exact direct-child closeout; never selects processes by name/group."""
+    rows = []
+    for item in reversed(OWNED):
+        try:
+            if not item['record']['reaped']:
+                send_signal(item, signal.SIGTERM)
+                until = time.monotonic() + remaining(0.35, True)
+                while not exit_observed(item) and time.monotonic() < until:
+                    time.sleep(0.01)
+                if not exit_observed(item):
+                    send_signal(item, signal.SIGKILL)
+                reap(item, time.monotonic() + remaining(1, True))
+        except BaseException:
+            item['record']['cleanup_error'] = 'OWNED_CHILD_CLEANUP_FAILED'
+        finally:
+            for stream in (item['stdout'], item['stderr'], item['child'].stdin, item['child'].stdout):
+                if stream is not None:
+                    stream.close()
+            if item['pidfd'] is not None:
+                os.close(item['pidfd'])
+                item['pidfd'] = None
+        rows.append(dict(item['record']))
+    return rows
+
+
+def read_output(item, maximum):
+    need(item['record']['reaped'] and item['stdout'] is not None, 'TERMINAL_OUTPUT_REQUIRED')
+    return read(Path(item['stdout'].name), maximum)
+
+
+def command(label, argv, expected_sha, seconds, maximum=65536, drop_caps=True):
+    until = time.monotonic() + remaining(seconds)
+    fd, image = mod('exec').verified_executable(Path(argv[0]), expected_sha, until)
+    try:
+        before = identity(os.fstat(fd))
+        item = retain(label, argv, pass_fds=(fd,), image_fd=fd, drop_caps=drop_caps)
+        item['record']['held_exec_image'] = image
+        code = reap(item, until)
+        need(identity(os.fstat(fd)) == before == identity(Path(argv[0]).lstat()), 'COMMAND_IMAGE_CHANGED')
+        raw = read_output(item, maximum)
+        need(code == 0 and os.fstat(item['stderr'].fileno()).st_size == 0, 'COMMAND_FAILED')
+        need(time.monotonic() < until, 'COMMAND_DEADLINE')
+        return raw, item
+    finally:
+        os.close(fd)
+
+
+def profile_query(generator, expected_binary_sha256=None):
+    """Owned implementation of the lab's actual public query; no cache/bypass."""
+    lab = mod('lab')
+    expected = lab.profile_artifact_hashes(REPO / 'artifacts', REPO / 'Cargo.lock')
+    path = Path(generator)
+    need(path.resolve(strict=True) == path == Path(RUN.binary('generator')), 'PROFILE_GENERATOR_PATH')
+    expected_binary = PLAN['input']['binary_sha256']['generator']
+    need(expected_binary_sha256 is None or expected_binary_sha256 == expected_binary, 'PROFILE_BINARY_CONTEXT')
+    started = time.monotonic()
+    raw, item = command('profile-query', [str(path), '__profile_identity'], expected_binary, 30, 4096)
+    value = parsed(raw, 4096)
+    profile_shape(value, expected, sha(read(Path(lab.__file__), SOURCE_LIMIT, False)))
+    need(value == PLAN['input']['profile_identity']
+         and lab.profile_artifact_hashes(REPO / 'artifacts', REPO / 'Cargo.lock') == expected,
+         'PROFILE_ARTIFACT_CHANGED')
+    record = {'argv': [str(path), '__profile_identity'], 'timeout_seconds': 30,
+              'duration_seconds': time.monotonic() - started, 'exit_code': 0,
+              'binary_sha256': expected_binary, 'log_sha256': sha(raw), 'owned_pid': item['child'].pid}
+    return value, record, raw
+
+
+@contextlib.contextmanager
+def lease(run):
+    path = run.path / 'operation.lock'
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0
+             and info.st_nlink == 1 and os.path.samestat(info, path.lstat()), 'OPERATION_LOCK_IDENTITY')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+        need(os.path.samestat(info, path.lstat()), 'OPERATION_LOCK_REPLACED')
+    finally:
+        os.close(fd)
+
+
+def persisted_owned(run, daemon_items):
+    actual = run.processes()
+    expected = [item['native_record'] for item in daemon_items if 'native_record' in item]
+    need(actual == expected, 'FOREIGN_OR_CHANGED_PROCESS_RECORD')
+
+
+def start_exec(label, net_fd, user_fd, argv, expected_sha, interactive=False, witness_fds=()):
+    need(not witness_fds or (label in ('abci-probe-' + role for role in VALIDATORS)
+         and type(witness_fds) is tuple and len(witness_fds) == 2 and len(set(witness_fds)) == 2
+         and all(integer(fd, 3, 2**31 - 1) for fd in witness_fds)
+         and argv[-4:-1] == [label.removeprefix('abci-probe-'), *map(str, witness_fds)]), 'PROBE_WITNESS_EXEC_ALLOWLIST')
+    launch = mod('exec').NamespaceLaunch(net_fd, user_fd, argv, expected_sha, PLAN['resources']['cgroup'])
+    try:
+        item = retain(label, launch.argv, pass_fds=(*launch.pass_fds, *witness_fds), interactive=interactive)
+        ready = launch.wait_exec(item['child'], timeout=remaining(10))
+        actual = owned_identity(item, True)
+        need(actual['start_ticks'] == ready['start_ticks'], 'EXEC_CHILD_CHANGED')
+        item['record']['exec_handshake'] = ready
+        item['record']['actual_argv'] = list(argv)
+        save(f'exec-{os.getpid()}-{item["child"].pid}.json', item['record'])
+        remaining()
+        return item
+    finally:
+        launch.close()
+
+
+def inner_args(mode, *values):
+    return [PLAN['input']['tool_images']['python']['path'], '-I', '-B',
+            str(DIRECTORY / 'source' / SELF.name), mode, str(DIRECTORY), PLAN['plan_sha256'], *map(str, values)]
+
+
+def own_role(role):
+    need(role in (*ROLES, 'bridge'), 'NAMESPACE_ROLE')
+    value = parsed(read(DIRECTORY / ('namespace-' + role + '.json'), MESSAGE_LIMIT), MESSAGE_LIMIT)
+    need(set(value) == {'role', 'namespace', 'owner'} and value['role'] == role
+         and value['namespace'] == isolated(), 'ROLE_NAMESPACE_CHANGED')
+    owner = process(value['owner']['pid'])
+    need(owner['start_ticks'] == value['owner']['start_ticks'] and owner['state'] not in ('Z', 'X')
+         and namespaces(owner['pid']) == value['namespace'], 'ROLE_OWNER_CHANGED')
+    return value
+
+
+def probe_descriptor(fd, kind, expected_inode):
+    """An actual nsfs descriptor, not a pathname or a caller-asserted Boolean."""
+    need(integer(fd, 3, 2**31 - 1) and kind in ('net', 'user'), 'PROBE_DESCRIPTOR_ARGUMENT')
+    mod('exec').namespace_identity(fd, kind, expected_inode)
+    info = os.fstat(fd)
+    return {'device': info.st_dev, 'inode': info.st_ino}
+
+
+def probe_holder(role, item, net_fd, user_fd):
+    """Capability-retaining coordinator checks the live, retained holder."""
+    need(role in VALIDATORS and any(owned is item for owned in OWNED)
+         and item['record']['label'] == 'holder-' + role and item['pidfd'] is not None,
+         'PROBE_RETAINED_HOLDER_REQUIRED')
+    own_role('client')
+    owner = owned_identity(item, True)
+    need(not select.select([item['pidfd']], [], [], 0)[0], 'PROBE_HOLDER_EXITED')
+    record = parsed(read(DIRECTORY / ('namespace-' + role + '.json'), MESSAGE_LIMIT), MESSAGE_LIMIT)
+    need(set(record) == {'role', 'namespace', 'owner'} and record['role'] == role
+         and record['owner'] == {'pid': owner['pid'], 'start_ticks': owner['start_ticks']}
+         and namespaces(owner['pid']) == record['namespace'], 'PROBE_HOLDER_CONTEXT')
+    descriptors = {kind: probe_descriptor(fd, kind, record['namespace'][kind])
+                   for kind, fd in (('net', net_fd), ('user', user_fd))}
+    for kind, expected in descriptors.items():
+        info = Path(f'/proc/{owner["pid"]}/ns/{kind}').stat()
+        need({'device': info.st_dev, 'inode': info.st_ino} == expected, 'PROBE_HOLDER_DESCRIPTOR_CHANGED')
+    owner_user = fcntl.ioctl(net_fd, 0xB701)  # NS_GET_USERNS; performed only by the coordinator.
+    try:
+        need(probe_descriptor(owner_user, 'user', record['namespace']['user']) == descriptors['user'],
+             'PROBE_NETWORK_USER_NAMESPACE')
+    finally:
+        os.close(owner_user)
+    after = owned_identity(item, True)
+    need(after['start_ticks'] == owner['start_ticks'] and not select.select([item['pidfd']], [], [], 0)[0],
+         'PROBE_HOLDER_CHANGED')
+    return {'owner': record['owner'], 'namespace': record['namespace'], 'descriptors': descriptors}
+
+
+def start_probe(role, holder_item, net_fd, user_fd):
+    observed = probe_holder(role, holder_item, net_fd, user_fd)
+    parent = process(os.getpid())
+    authority = {'schema': 'cec-namespace-probe-authority-v1', 'role': role,
+                 'plan_sha256': PLAN['plan_sha256'], 'input_sha256': PLAN['input_sha256'],
+                 'parent': {'pid': parent['pid'], 'start_ticks': parent['start_ticks']}, **observed}
+    raw = encoded(authority, MESSAGE_LIMIT)
+    new_file(DIRECTORY / ('probe-authority-' + role + '.json'), raw, 0o600)
+    with contextlib.ExitStack() as close:
+        witnesses = []
+        for source_fd in (net_fd, user_fd):
+            fd = os.dup(source_fd)
+            close.callback(os.close, fd)
+            witnesses.append(fd)
+        argv = inner_args('--probe', role, *witnesses, sha(raw))
+        item = start_exec('abci-probe-' + role, net_fd, user_fd, argv,
+                          PLAN['input']['tool_images']['python']['sha256'], interactive=True,
+                          witness_fds=tuple(witnesses))
+        item['record']['probe_authority_sha256'] = sha(raw)
+        return item
+
+
+def dropped_probe_role(role, net_fd, user_fd, expected):
+    """Explicit inherited-descriptor path. Never falls back from own_role failure."""
+    need(role in VALIDATORS and net_fd != user_fd and hexdigest(expected), 'PROBE_AUTHORITY_ARGUMENT')
+    raw = read(DIRECTORY / ('probe-authority-' + role + '.json'), MESSAGE_LIMIT)
+    need(sha(raw) == expected, 'PROBE_AUTHORITY_PIN')
+    authority = parsed(raw, MESSAGE_LIMIT)
+    need(set(authority) == {'schema', 'role', 'plan_sha256', 'input_sha256', 'parent', 'owner', 'namespace', 'descriptors'}
+         and authority['schema'] == 'cec-namespace-probe-authority-v1' and authority['role'] == role
+         and authority['plan_sha256'] == PLAN['plan_sha256'] and authority['input_sha256'] == PLAN['input_sha256'],
+         'PROBE_AUTHORITY_CONTEXT')
+    record = parsed(read(DIRECTORY / ('namespace-' + role + '.json'), MESSAGE_LIMIT), MESSAGE_LIMIT)
+    need(record == {'role': role, 'owner': authority['owner'], 'namespace': authority['namespace']}
+         and authority['namespace'] == isolated(), 'PROBE_SELF_CONTEXT')
+    parent_record = parsed(read(DIRECTORY / 'namespace-client.json', MESSAGE_LIMIT), MESSAGE_LIMIT)
+    need(set(parent_record) == {'role', 'namespace', 'owner'} and parent_record['role'] == 'client'
+         and parent_record['owner'] == authority['parent'], 'PROBE_PARENT_RECORD')
+    parent = process(os.getppid())
+    owner = process(authority['owner']['pid'])
+    need(authority['parent'] == {'pid': parent['pid'], 'start_ticks': parent['start_ticks']}
+         and parent['state'] not in ('Z', 'X') and owner['parent_pid'] == parent['pid']
+         and authority['owner'] == {'pid': owner['pid'], 'start_ticks': owner['start_ticks']}
+         and owner['state'] not in ('Z', 'X'), 'PROBE_PARENT_OR_HOLDER_CHANGED')
+    need(all(mod('exec').small(f'/proc/{row["pid"]}/cgroup', 4096).strip()
+             == ('0::' + PLAN['resources']['cgroup']).encode() for row in (parent, owner)), 'PROBE_PARENT_OR_HOLDER_CGROUP')
+    caps = dict(line.split(':', 1) for line in mod('exec').small('/proc/self/status', 65536).decode('ascii').splitlines() if ':' in line)
+    need(all(caps.get(name, '').strip() == '0000000000000000' for name in ('CapInh', 'CapPrm', 'CapEff', 'CapAmb'))
+         and caps.get('NoNewPrivs', '').strip() == '1', 'PROBE_DROPPED_CAPABILITIES_REQUIRED')
+    need(type(authority['descriptors']) is dict and set(authority['descriptors']) == {'net', 'user'}, 'PROBE_DESCRIPTOR_CENSUS')
+    for kind, fd in (('net', net_fd), ('user', user_fd)):
+        expected_descriptor = authority['descriptors'][kind]
+        need(type(expected_descriptor) is dict and set(expected_descriptor) == {'device', 'inode'}
+             and all(integer(v, 1, 2**64 - 1) for v in expected_descriptor.values()), 'PROBE_DESCRIPTOR_FIELDS')
+        actual = probe_descriptor(fd, kind, authority['namespace'][kind])
+        self_fd = os.open('/proc/self/ns/' + kind, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            need(actual == expected_descriptor == probe_descriptor(self_fd, kind, authority['namespace'][kind]),
+                 'PROBE_DESCRIPTOR_SELF_MISMATCH')
+        finally:
+            os.close(self_fd)
+    return record
+
+
+def peer_targets():
+    value = parsed(read(DIRECTORY / 'topology-peers.json', MESSAGE_LIMIT), MESSAGE_LIMIT)
+    need(type(value) is dict and set(value) == set(ROLES), 'TOPOLOGY_PEER_CENSUS')
+    coordinator = value['client']
+    for role, entry in value.items():
+        need(set(entry) == {'pid', 'start_ticks', 'namespace'}, 'TOPOLOGY_PEER_FIELDS')
+        actual = process(entry['pid'])
+        need(actual['start_ticks'] == entry['start_ticks'] and actual['state'] not in ('Z', 'X')
+             and namespaces(entry['pid']) == entry['namespace']
+             and entry['namespace']['user'] == namespaces()['user'], 'TOPOLOGY_PEER_CHANGED')
+        need(role == 'client' or actual['parent_pid'] == coordinator['pid'], 'TOPOLOGY_PEER_OWNERSHIP')
+    need(len({entry['namespace']['net'] for entry in value.values()}) == 5, 'TOPOLOGY_NAMESPACE_DUPLICATE')
+    return value
+
+
+def validate_tool(role, arguments, targets=None):
+    need(role in (*ROLES, 'bridge') and type(arguments) is list and arguments, 'FIXED_TOOL')
+    if arguments[0] == 'ethtool':
+        names = [f'b{i}' for i in range(5)] if role == 'bridge' else ['eth0']
+        need(len(arguments) == 3 and arguments[1] == '-k' and arguments[2] in names, 'FIXED_OFFLOAD_QUERY')
+        return
+    need(arguments[0] == 'ip', 'FIXED_TOOL')
+    args = tuple(arguments[1:])
+    allowed = {('-j', '-d', '-s', 'link', 'show'), ('-j', 'address', 'show'),
+               ('-j', '-4', 'route', 'show'), ('-j', '-6', 'route', 'show'), ('link', 'set', 'lo', 'up')}
+    if role == 'bridge':
+        allowed.update({('link', 'add', 'br0', 'type', 'bridge', 'stp_state', '0', 'mcast_snooping', '0'),
+                        ('link', 'set', 'br0', 'addrgenmode', 'none'), ('link', 'set', 'br0', 'up')})
+        for index in range(5):
+            allowed.update({('link', 'add', f'b{index}', 'type', 'veth', 'peer', 'name', f'p{index}'),
+                            ('link', 'set', f'b{index}', 'addrgenmode', 'none'),
+                            ('link', 'set', f'b{index}', 'master', 'br0'), ('link', 'set', f'b{index}', 'up')})
+        if len(args) == 5 and args[:2] == ('link', 'set') and args[2] in {f'p{i}' for i in range(5)} and args[3] == 'netns':
+            need(targets is not None and set(targets) == set(ROLES), 'FIXED_MOVE_TARGETS')
+            target = targets[ROLES[int(args[2][1:])]]
+            need(args[4] == str(target['pid']), 'FIXED_MOVE_OWNED_TARGET')
+            return
+    else:
+        index = ROLES.index(role)
+        allowed.update({('link', 'set', f'p{index}', 'name', 'eth0'),
+                        ('link', 'set', 'eth0', 'addrgenmode', 'none'), ('link', 'set', 'eth0', 'up'),
+                        ('link', 'set', 'eth0', 'address', f'02:ce:00:00:04:{index + 1:02x}', 'mtu', '1500'),
+                        ('link', 'set', 'eth0', 'alias', 'cec-ironwood-' + role),
+                        ('address', 'add', f'172.28.99.{index + 2}/24', 'dev', 'eth0')})
+    need(args in allowed, 'FIXED_TOOL_ARGUMENTS')
+
+
+def tool(role, *arguments):
+    own_role(role)
+    validate_tool(role, list(arguments), peer_targets() if role == 'bridge' else None)
+    # The fixed helper validates again in its own inherited namespace and then
+    # executes a held exact ELF. It keeps capabilities only for these commands.
+    raw, _ = command('topology-tool', inner_args('--tool', role, *arguments),
+                     PLAN['input']['tool_images']['python']['sha256'], 3, MESSAGE_LIMIT, False)
+    return raw
+
+
+def configure(role):
+    own_role(role)
+    ip = lambda *args: tool(role, 'ip', *args)
+    ip('link', 'set', 'lo', 'up')
+    if role == 'bridge':
+        targets = peer_targets()
+        ip('link', 'add', 'br0', 'type', 'bridge', 'stp_state', '0', 'mcast_snooping', '0')
+        ip('link', 'set', 'br0', 'addrgenmode', 'none')
+        ip('link', 'set', 'br0', 'up')
+        for index, target_role in enumerate(ROLES):
+            ip('link', 'add', f'b{index}', 'type', 'veth', 'peer', 'name', f'p{index}')
+            ip('link', 'set', f'b{index}', 'addrgenmode', 'none')
+            ip('link', 'set', f'b{index}', 'master', 'br0')
+            ip('link', 'set', f'p{index}', 'netns', str(targets[target_role]['pid']))
+            ip('link', 'set', f'b{index}', 'up')
+    else:
+        index = ROLES.index(role)
+        ip('link', 'set', f'p{index}', 'name', 'eth0')
+        ip('link', 'set', 'eth0', 'addrgenmode', 'none')
+        ip('link', 'set', 'eth0', 'address', f'02:ce:00:00:04:{index + 1:02x}', 'mtu', '1500')
+        ip('link', 'set', 'eth0', 'alias', 'cec-ironwood-' + role)
+        ip('address', 'add', f'172.28.99.{index + 2}/24', 'dev', 'eth0')
+        ip('link', 'set', 'eth0', 'up')
+
+
+def snapshot(role):
+    begin = now_ns()
+    context = own_role(role)['namespace']
+    links = mod('topology').link_projection(parsed(tool(role, 'ip', '-j', '-d', '-s', 'link', 'show'), MESSAGE_LIMIT))
+    if role == 'bridge':
+        need(set(links) == {'lo', 'br0', *(f'b{i}' for i in range(5))}
+             and links['br0']['identity']['kind'] == 'bridge', 'BRIDGE_LINK_CENSUS')
+        need(all(links[f'b{i}']['identity']['kind'] == 'veth' and links[f'b{i}']['identity']['master'] == 'br0'
+                 for i in range(5)), 'BRIDGE_PORT_CENSUS')
+        addresses = parsed(tool(role, 'ip', '-j', 'address', 'show'), MESSAGE_LIMIT)
+        need({r['ifname'] for r in addresses} == set(links)
+             and all(not row['addr_info'] if row['ifname'] != 'lo'
+                     else {v['local'] for v in row['addr_info']} <= {'127.0.0.1', '::1'} for row in addresses),
+             'ADDRESS_FREE_BRIDGE')
+        need(parsed(tool(role, 'ip', '-j', '-4', 'route', 'show'), MESSAGE_LIMIT) == []
+             and parsed(tool(role, 'ip', '-j', '-6', 'route', 'show'), MESSAGE_LIMIT) == [], 'BRIDGE_NO_UPLINK')
+    else:
+        address = next(r['address'] for r in PLAN['routes']['participants'] if r['role'] == role)
+        mod('forwarder').inspect_topology({'namespace': context,
+            'links': {key: row['identity'] for key, row in links.items()}}, address,
+            time.monotonic() + remaining(2))
+    value = {'namespace': context, 'clock': clock(), 'start_ns': begin, 'end_ns': now_ns(), 'links': links}
+    mod('routing').checked_snapshot(value, role, list(ROLES))
+    return value
+
+
+def offloads(role):
+    names = [f'b{i}' for i in range(5)] if role == 'bridge' else ['eth0']
+    result = {}
+    for name in names:
+        text = tool(role, 'ethtool', '-k', name).decode('ascii')
+        header = f'Features for {name}:\n'
+        need(text.startswith(header), 'OFFLOAD_INTERFACE_HEADER')
+        # The pinned parser has one literal eth0 header. Authenticate the exact
+        # requested interface first; preserve its feature body byte-for-byte.
+        result[name] = mod('topology').parse_offloads('Features for eth0:\n' + text[len(header):])
+    return result
+
+
+def call(item, operation, seconds=10):
+    owned_identity(item, True)
+    item['line'].send({'op': operation})
+    return item['line'].receive(seconds)
+
+
+def holder(role):
+    global CLEANING
+    need(role in (*VALIDATORS, 'bridge'), 'HOLDER_ROLE')
+    libc = ctypes.CDLL(None, use_errno=True)
+    need(libc.unshare(mod('exec').CLONE_NEWNET) == 0, 'HOLDER_UNSHARE')
+    context = isolated()
+    need(socket.if_nameindex() == [(1, 'lo')], 'FRESH_HOLDER_NAMESPACE')
+    channel = Line(0, 1)
+    channel.send({'status': 'READY', 'process': process(os.getpid()), 'namespace': context})
+    configured = False
+    result = {'schema': 'cec-native-namespace-holder-v1', 'role': role, 'status': 'FAIL'}
+    try:
+        for _ in range(12):
+            request = channel.receive(remaining(WORK_SECONDS))
+            need(set(request) == {'op'}, 'HOLDER_CONTROL_FIELDS')
+            operation = request['op']
+            if operation == 'configure':
+                need(not configured, 'HOLDER_CONFIGURE_ONCE')
+                configure(role)
+                configured = True
+                channel.send({'status': 'CONFIGURED'})
+            elif operation == 'snapshot':
+                need(configured, 'HOLDER_NOT_CONFIGURED')
+                channel.send({'status': 'SNAPSHOT', 'snapshot': snapshot(role)})
+            elif operation == 'offloads':
+                need(configured, 'HOLDER_NOT_CONFIGURED')
+                channel.send({'status': 'OFFLOADS', 'offloads': offloads(role)})
+            elif operation == 'stop':
+                result['status'] = 'PASS'
+                channel.send({'status': 'STOPPED'})
+                return
+            else:
+                raise Failure('HOLDER_OPERATION')
+        raise Failure('HOLDER_REQUEST_BOUND')
+    except BaseException as error:
+        result['cause'] = failure_code(error)
+        raise
+    finally:
+        CLEANING = True
+        result['cleanup'] = close_all()
+        if not all(row.get('reaped') and row.get('identity_absent') for row in result['cleanup']):
+            result['status'] = 'FAIL'
+        save('holder-' + role + '-result.json', result)
+        if 'cause' not in result:
+            need(result['status'] == 'PASS', 'HOLDER_CLOSEOUT')
+
+
+def tool_main(role, arguments):
+    own_role(role)
+    validate_tool(role, arguments, peer_targets() if role == 'bridge' else None)
+    image = PLAN['input']['tool_images'][arguments[0]]
+    fd, _ = mod('exec').verified_executable(Path(image['path']), image['sha256'], time.monotonic() + remaining(2))
+    os.execve(fd, [image['path'], *arguments[1:]], os.environ)
+
+
+def probe_main(role, net_fd, user_fd, authority_sha256):
+    """No forwarder in this path: probe own loopback in the target validator netns."""
+    try:
+        dropped_probe_role(role, net_fd, user_fd, authority_sha256)
+    finally:
+        try:
+            os.close(net_fd)
+        finally:
+            os.close(user_fd)
+    need(role in VALIDATORS, 'PROBE_VALIDATOR')
+    row = next(r for r in PLAN['routes']['roster'] if r['operator_id'] == role)
+    port = mod('routing').loopback_port(row['abci'])
+    channel = Line(0, 1)
+    channel.send({'status': 'PROBE_READY', 'role': role, 'namespace': namespaces()})
+    # Keep this child alive through NamespaceLaunch's actual exec observation.
+    need(channel.receive(10) == {'op': 'go'}, 'PROBE_GO')
+    until = time.monotonic() + remaining(PROBE_SECONDS)
+    attempts = 0
+    while time.monotonic() < until:
+        attempts += 1
+        need(attempts <= 750, 'PROBE_ATTEMPT_BOUND')
+        try:
+            with socket.create_connection(('127.0.0.1', port), timeout=min(0.2, max(0.001, until - time.monotonic()))):
+                need(time.monotonic() < until, 'ABCI_PROBE_DEADLINE')
+                channel.send({'status': 'ABCI_LISTENING', 'role': role, 'endpoint': row['abci'],
+                              'namespace': namespaces(), 'attempts': attempts})
+                need(channel.receive(10) == {'op': 'stop'}, 'PROBE_STOP')
+                return
+        except OSError:
+            remaining()
+            time.sleep(min(0.1, max(0, until - time.monotonic())))
+    raise Failure('ABCI_PROBE_DEADLINE')
+
+
+def response_header(raw, maximum):
+    need(len(raw) <= 8192, 'HTTP_HEADER_BOUND')
+    lines = raw.split(b'\r\n')
+    need(1 <= len(lines) <= 65 and lines[0] in (b'HTTP/1.1 200 OK', b'HTTP/1.0 200 OK'), 'HTTP_STATUS')
+    headers = {}
+    for line in lines[1:]:
+        name, separator, value = line.partition(b':')
+        need(separator and re.fullmatch(b'[a-zA-Z0-9-]{1,80}', name), 'HTTP_HEADER_ENCODING')
+        key = name.lower()
+        need(key not in headers and len(value) <= 4096, 'HTTP_HEADER_DUPLICATE')
+        headers[key] = value.strip()
+    length = headers.get(b'content-length')
+    need(type(length) is bytes and re.fullmatch(b'(0|[1-9][0-9]{0,8})', length)
+         and 0 < int(length) <= maximum and b'transfer-encoding' not in headers, 'HTTP_LENGTH')
+    return int(length)
+
+
+def request(address, operation, until):
+    """Fixed public API requests with a whole-exchange nonblocking deadline."""
+    own_role('client')
+    need(address in [row['api'] for row in PLAN['routes']['roster']], 'API_FIXED_DESTINATION')
+    need(operation == {'operation': 'get_health'} or operation in (
+         {'operation': 'get_checkpoint', 'height': 1}, {'operation': 'get_checkpoint', 'height': 2}),
+         'API_FIXED_OPERATION')
+    need(time.monotonic() < until, 'API_DEADLINE')
+    port = mod('routing').loopback_port(address)
+    body = encoded(operation, 256)
+    outgoing = (f'POST /v0 HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n'
+                f'Content-Length: {len(body)}\r\nConnection: close\r\n\r\n').encode() + body
+    maximum = 65536 if operation['operation'] == 'get_health' else 32 * 1024**2
+    incoming, length, offset = bytearray(), None, None
+    stream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    stream.setblocking(False)
+    try:
+        connected = stream.connect_ex(('127.0.0.1', port))
+        need(connected != errno.ECONNREFUSED, 'API_CONNECTION_REFUSED')
+        need(connected in (0, errno.EINPROGRESS, errno.EALREADY, errno.EWOULDBLOCK), 'API_CONNECT')
+        pending = connected != 0
+        while True:
+            need(time.monotonic() < until, 'API_DEADLINE')
+            remaining()
+            check_logs()
+            readers = [] if pending or outgoing else [stream]
+            writers = [stream] if pending or outgoing else []
+            ready_r, ready_w, _ = select.select(readers, writers, [], min(0.05, max(0, until - time.monotonic())))
+            need(time.monotonic() < until, 'API_DEADLINE')
+            if stream in ready_w:
+                if pending:
+                    error_number = stream.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    need(error_number != errno.ECONNREFUSED, 'API_CONNECTION_REFUSED')
+                    need(error_number == 0, 'API_CONNECT')
+                    pending = False
+                try:
+                    sent = stream.send(outgoing)
+                except BlockingIOError:
+                    sent = 0
+                outgoing = outgoing[sent:]
+            if stream in ready_r:
+                try:
+                    block = stream.recv(min(65536, maximum + 8193 - len(incoming)))
+                except BlockingIOError:
+                    continue
+                need(block or not incoming, 'HTTP_TRUNCATED_RESPONSE')
+                need(block, 'API_PREMATURE_EOF')
+                incoming.extend(block)
+                need(len(incoming) <= maximum + 8192, 'API_RESPONSE_BOUND')
+                if offset is None:
+                    index = incoming.find(b'\r\n\r\n')
+                    need(index >= 0 or len(incoming) <= 8192, 'HTTP_HEADER_BOUND')
+                    if index >= 0:
+                        length = response_header(bytes(incoming[:index]), maximum)
+                        offset = index + 4
+                if offset is not None and len(incoming) >= offset + length:
+                    need(len(incoming) == offset + length, 'HTTP_TRAILING_BYTES')
+                    result = parsed(bytes(incoming[offset:]), maximum)
+                    need(time.monotonic() < until, 'API_DEADLINE')
+                    need(type(result) is dict and set(result) == {'ok', 'code', 'data'}, 'API_ENVELOPE')
+                    if result['ok'] is False and result['data'] is None and result['code'] in ('BUSY', 'UNAVAILABLE', 'NOT_READY'):
+                        raise Failure('API_' + result['code'])
+                    need(result['ok'] is True and result['code'] is None
+                         and type(result['data']) is dict, 'API_REJECTED')
+                    need(time.monotonic() < until, 'API_DEADLINE')
+                    return result['data']
+    finally:
+        stream.close()
+
+
+def health_context(value, manifest, profile):
+    need(value.get('config_hash_hex') == manifest['config_hash_hex']
+         and value.get('profile_id_hex') == manifest['profile_id_hex'], 'HEALTH_CONTEXT')
+    versions = value.get('version_hashes')
+    need(type(versions) is dict and versions.get('node_binary_sha256') == manifest['binaries']['node']['sha256']
+         and versions.get('cargo_lock_sha256') == profile['artifact_sha256']['Cargo.lock']
+         and versions.get('crypto_profile_sha256') == profile['artifact_sha256']['crypto-profile.json']
+         and versions.get('crypto_lock_sha256') == profile['artifact_sha256']['crypto-lock.json'], 'HEALTH_IMAGE_OR_PROFILE')
+    need(type(value.get('ready')) is bool and type(value.get('signing_halted')) is bool
+         and integer(value.get('height'), 0, 2**64 - 1), 'HEALTH_TYPES')
+    return value['ready'] and not value['signing_halted'] and value['height'] >= 2
+
+
+def transient_api(error):
+    """Finite transport/availability retry class; controller and schema gates stay fatal."""
+    if type(error) is Failure and str(error) in {
+            'API_CONNECTION_REFUSED', 'API_PREMATURE_EOF', 'API_DEADLINE',
+            'API_BUSY', 'API_UNAVAILABLE', 'API_NOT_READY'}:
+        return str(error)
+    if isinstance(error, OSError):
+        return {errno.ECONNREFUSED: 'API_CONNECTION_REFUSED', errno.ECONNRESET: 'API_CONNECTION_RESET',
+                errno.ECONNABORTED: 'API_CONNECTION_ABORTED', errno.ETIMEDOUT: 'API_TRANSPORT_TIMEOUT'}.get(error.errno)
+    return None
+
+
+def persist_readiness(name, value, primary):
+    need(name in ('loaded-h0-private.json', 'readiness-private.json'), 'READINESS_EVIDENCE_NAME')
+    try:
+        save(name, value)
+    except BaseException:
+        # Preserve a pre-existing body failure. Failure to persist its bounded
+        # observations is also retained in the controller's fixed cleanup codes.
+        code = 'READINESS_EVIDENCE_PERSIST_FAILED'
+        if code not in READINESS_EVIDENCE_FAILURES:
+            READINESS_EVIDENCE_FAILURES.append(code)
+        if primary is None:
+            raise Failure(code) from None
+
+
+def fresh_node_heads(run, daemon_items):
+    """Observe the real loaded H0 stores before the first engine can commit."""
+    expected = immutable_json(run.path, run.manifest, 'generated-public.json')
+    until = time.monotonic() + remaining(30)
+    pending, observations, polls, primary = list(run.manifest['validators']), {}, [], None
+    try:
+        for _ in range(120):
+            remaining()
+            for item in daemon_items:
+                owned_identity(item, True)
+                need(run.check_process(item['native_record']), 'NODE_EXITED_BEFORE_H0')
+            for operator in pending[:]:
+                name = operator['operator_id']
+                try:
+                    value = request(operator['api_address'], {'operation': 'get_health'}, min(until, time.monotonic() + 2))
+                    health_context(value, run.manifest, PLAN['input']['profile_identity'])
+                    need(value['height'] == 0 and value['state_hash_hex'] == expected['genesis_state_hash_hex']
+                         and value['signing_halted'] is False and value['reserve_count'] == 0 and value['backlog'] == 0,
+                         'NODE_STORE_NOT_PRISTINE_GENESIS')
+                except (OSError, Failure) as error:
+                    code = transient_api(error)
+                    polls.append({'operator': name, 'at_ns': now_ns(), 'failure': code or failure_code(error),
+                                  'retryable': code is not None})
+                    if code is None:
+                        raise
+                    continue
+                polls.append({'operator': name, 'at_ns': now_ns(), 'height': value['height'], 'pristine': True})
+                need(len(polls) <= 480, 'H0_OBSERVATION_BOUND')
+                observations[name] = value
+                pending.remove(operator)
+            if not pending:
+                need(time.monotonic() < until, 'INITIAL_H0_DEADLINE')
+                return
+            need(time.monotonic() < until, 'INITIAL_H0_DEADLINE')
+            time.sleep(min(0.1, max(0, until - time.monotonic())))
+        raise Failure('INITIAL_H0_POLL_BOUND')
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        persist_readiness('loaded-h0-private.json', {'polls': polls, 'final': observations,
+                          'failure': None if primary is None else failure_code(primary)}, primary)
+
+
+def replay_summary(summary, checkpoint, genesis):
+    fields = {'status', 'height', 'state_hash_hex', 'root_hex', 'tree_size', 'spent_count',
+              'issued_atomic', 'burned_atomic', 'native_tip_hex', 'verified_blocks', 'engine_genesis_sha256'}
+    need(type(summary) is dict and set(summary) == fields and summary['status'] == 'VERIFIED_SIGNED_FULL_REPLAY'
+         and type(summary['height']) is int and summary['height'] == 2
+         and type(summary['verified_blocks']) is int and summary['verified_blocks'] == 2
+         and summary['engine_genesis_sha256'] == genesis, 'SIGNED_H2_REPLAY_SCOPE')
+    need(type(checkpoint) is dict and checkpoint.get('height') == 2 and type(checkpoint.get('replay')) is dict,
+         'H2_CHECKPOINT')
+    for key in ('state_hash_hex', 'root_hex', 'tree_size'):
+        need(summary[key] == checkpoint['replay'].get(key), 'SIGNED_H2_NODE_DISAGREEMENT')
+    need(summary['native_tip_hex'] == checkpoint['replay'].get('engine_block_hash_hex'), 'SIGNED_H2_NATIVE_ID')
+    need(all(hexdigest(summary[key]) for key in ('state_hash_hex', 'root_hex', 'native_tip_hex'))
+         and integer(summary['tree_size'], 0, 2**32), 'SIGNED_H2_ENCODING')
+    return {key: summary[key] for key in ('status', 'height', 'verified_blocks', 'state_hash_hex',
+                                         'root_hex', 'native_tip_hex', 'engine_genesis_sha256')}
+
+
+def start_daemon(run, operator, kind, net_fd, user_fd, daemon_items):
+    persisted_owned(run, daemon_items)
+    argv = run.launch_arguments(operator, kind)  # Includes genuine active-profile query, every time.
+    state = None
+    if kind == 'engine':
+        state = run.native_preflight(operator)
+        need(state['height'] == state['round'] == state['step'] == 0, 'FRESH_NATIVE_H0_BEFORE_SIGNING')
+        run.save_native_guard(operator, state, True, 'before_owned_engine_launch')
+    item = start_exec(operator['operator_id'] + '-' + kind, net_fd, user_fd, argv,
+                      PLAN['input']['binary_sha256']['node' if kind == 'node' else 'engine_guard'])
+    record = {'operator': operator['operator_id'], 'kind': kind, 'pid': item['child'].pid,
+              'start_ticks': str(item['record']['start_ticks']), 'boot_id': PLAN['clock']['boot_id'],
+              'executable': argv[0], 'argv': argv,
+              'log': str(Path(item['stdout'].name).relative_to(run.path)),
+              'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'terminal': None}
+    if state is not None:
+        record['native_signing_state_before'] = state
+    item['native_record'] = record
+    daemon_items.append(item)
+    need(run.check_process(record), 'ACTUAL_NATIVE_EXEC_NOT_LIVE')
+    run.save_processes([row['native_record'] for row in daemon_items])
+    return item
+
+
+def daemons_live(run, daemon_items):
+    persisted_owned(run, daemon_items)
+    need(len(daemon_items) == 8, 'EXACT_EIGHT_DAEMONS')
+    for item in daemon_items:
+        owned_identity(item, True)
+        need(run.check_process(item['native_record']), 'NATIVE_PROCESS_CHANGED_OR_EXITED')
+
+
+def signed_h2(run, daemon_items):
+    until = time.monotonic() + remaining(HEALTH_SECONDS)
+    polls, ready, primary = [], {}, None
+    try:
+        for _ in range(600):
+            remaining()
+            daemons_live(run, daemon_items)
+            for operator in run.manifest['validators']:
+                name = operator['operator_id']
+                try:
+                    value = request(operator['api_address'], {'operation': 'get_health'}, min(until, time.monotonic() + 2))
+                    good = health_context(value, run.manifest, PLAN['input']['profile_identity'])
+                except (OSError, Failure) as error:
+                    code = transient_api(error)
+                    polls.append({'operator': name, 'at_ns': now_ns(), 'failure': code or failure_code(error),
+                                  'retryable': code is not None})
+                    if code is None:
+                        raise
+                    ready.pop(name, None)
+                else:
+                    polls.append({'operator': name, 'at_ns': now_ns(), 'ready': good, 'height': value['height']})
+                    if good:
+                        ready[name] = value
+                    else:
+                        ready.pop(name, None)
+                need(len(polls) <= 2400, 'READINESS_POLL_BOUND')
+            if set(ready) == set(VALIDATORS):
+                break
+            need(time.monotonic() < until, 'HEALTH_H2_DEADLINE')
+            time.sleep(min(0.2, max(0, until - time.monotonic())))
+        need(set(ready) == set(VALIDATORS) and time.monotonic() < until, 'HEALTH_H2_DEADLINE')
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        persist_readiness('readiness-private.json', {'polls': polls, 'final': ready,
+                          'failure': None if primary is None else failure_code(primary)}, primary)
+    summaries, projections = [], []
+    for operator in run.manifest['validators']:
+        daemons_live(run, daemon_items)
+        directory = DIRECTORY / ('h2-' + operator['operator_id'])
+        directory.mkdir(mode=0o700)
+        byte_count, checkpoint = 0, None
+        for height in (1, 2):
+            checkpoint = request(operator['api_address'], {'operation': 'get_checkpoint', 'height': height},
+                                 time.monotonic() + remaining(5))
+            need(type(checkpoint.get('height')) is int and checkpoint['height'] == height, 'CHECKPOINT_SEQUENCE')
+            for field, filename, bound in (('block_json_b64', f'block-{height}.json', 16 * 1024**2),
+                                            ('commit_json_b64', f'commit-{height}.json', 4 * 1024**2)):
+                value = checkpoint[field]
+                need(type(value) is str and len(value) <= 2 * bound, 'CHECKPOINT_BASE64_BOUND')
+                try:
+                    raw = base64.b64decode(value, validate=True)
+                except ValueError:
+                    raise Failure('CHECKPOINT_BASE64') from None
+                need(base64.b64encode(raw).decode() == value and 0 < len(raw) <= bound, 'CHECKPOINT_BYTES')
+                byte_count += len(raw)
+                need(byte_count <= 40 * 1024**2, 'H2_CAPTURE_BOUND')
+                new_file(directory / filename, raw)
+        raw, _ = command('signed-h2-' + operator['operator_id'],
+                         [run.binary('generator'), '__replay', str(run.path), str(directory), '2'],
+                         PLAN['input']['binary_sha256']['generator'], REPLAY_SECONDS, 65536)
+        summary = parsed(raw, 65536)
+        projections.append(replay_summary(summary, checkpoint, run.manifest['engine_genesis_sha256']))
+        summaries.append(summary)
+        new_file(directory / 'full-private-replay.json', raw)
+        new_file(directory / 'checkpoint-private.json', encoded(checkpoint))
+        daemons_live(run, daemon_items)
+    need(len(summaries) == 4 and all(value == summaries[0] for value in summaries), 'FOUR_SIGNED_H2_DISAGREEMENT')
+    return projections
+
+
+def begin_cleanup():
+    global CLEANING, CLEANUP_UNTIL_NS
+    CLEANING = True
+    if CLEANUP_UNTIL_NS is None:
+        CLEANUP_UNTIL_NS = min(PLAN['stop_deadline_ns'], now_ns() + STOP_SECONDS * 10**9)
+
+
+def daemon_stop(run, daemon_items, strict):
+    """Keep all relays up while exact engines, then nodes, terminate."""
+    persisted_owned(run, daemon_items)  # Never adopts or signals a disk-record PID.
+    errors = []
+    known = {f'{role}-{kind}' for role in VALIDATORS for kind in ('node', 'engine')}
+    # Include a child whose exec handshake/first process-row save failed. Its
+    # retained handle is cleanup authority; it does not gain a successful row.
+    items = [item for item in OWNED if item['record']['label'] in known]
+    for kind in ('engine', 'node'):
+        group = [item for item in items if item['record']['label'].endswith('-' + kind)]
+        until = time.monotonic() + remaining(12, True)
+        for item in group:
+            try:
+                if strict:
+                    need(not item['record']['reaped'] and not exit_observed(item), 'NATIVE_EARLY_EXIT')
+                send_signal(item, signal.SIGTERM)
+            except BaseException as error:
+                errors.append(failure_code(error))
+        for item in group:
+            try:
+                code = reap(item, until)
+                need(code == 0, 'NATIVE_ORDINARY_EXIT_NOT_ZERO')
+            except BaseException as error:
+                errors.append(failure_code(error))
+                try:
+                    send_signal(item, signal.SIGKILL)
+                    reap(item, time.monotonic() + remaining(1, True))
+                except BaseException:
+                    errors.append('NATIVE_OWNED_REAP_INCOMPLETE')
+        for item in group:
+            record = item.get('native_record')
+            if record is not None and item['record']['reaped']:
+                record['terminal'] = 'EXIT_OBSERVED'
+                record['exit_code'] = item['record']['exit_code']
+        if all(item['record']['reaped'] for item in group):
+            run.save_processes([item['native_record'] for item in daemon_items])
+    for item in daemon_items:
+        if item['native_record']['kind'] == 'engine' and item['record']['reaped']:
+            try:
+                run.guard_stopped(item['native_record'])
+            except BaseException as error:
+                errors.append(failure_code(error))
+    run.save_processes([item['native_record'] for item in daemon_items])
+    need(all(item['record']['reaped'] for item in items), 'NATIVE_TEARDOWN_INCOMPLETE')
+    need(not errors, 'NATIVE_ORDINARY_SHUTDOWN_FAILED')
+
+
+def all_snapshots(holders):
+    values = {role: call(holders[role], 'snapshot', 15)['snapshot'] for role in (*VALIDATORS, 'bridge')}
+    values['client'] = snapshot('client')
+    return values
+
+
+def all_offloads(holders):
+    values = {role: call(holders[role], 'offloads', 15)['offloads'] for role in (*VALIDATORS, 'bridge')}
+    values['client'] = offloads('client')
+    return values
+
+
+def context_record(role, namespace, owner):
+    save('namespace-' + role + '.json', {'role': role, 'namespace': namespace,
+         'owner': {'pid': owner['pid'], 'start_ticks': owner['start_ticks']}})
+
+
+def topology_start():
+    own = isolated()
+    outer = parsed(read(DIRECTORY / 'owner.json', MESSAGE_LIMIT), MESSAGE_LIMIT)['outer']
+    need(os.getppid() == outer['pid'] and process(outer['pid'])['start_ticks'] == outer['start_ticks'],
+         'COORDINATOR_PARENT_CHANGED')
+    libc = ctypes.CDLL(None, use_errno=True)
+    need(libc.prctl(1, signal.SIGKILL, 0, 0, 0) == 0 and os.getppid() == outer['pid'],
+         'COORDINATOR_PARENT_DEATH_GUARD')
+    need(socket.if_nameindex() == [(1, 'lo')], 'FRESH_CLIENT_NAMESPACE')
+    context_record('client', own, process(os.getpid()))
+    holders, descriptors = {}, {}
+    descriptors['client'] = os.open('/proc/self/ns/net', os.O_RDONLY | os.O_CLOEXEC)
+    user_fd = os.open('/proc/self/ns/user', os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        for role in (*VALIDATORS, 'bridge'):
+            item = retain('holder-' + role, inner_args('--holder', role), interactive=True)
+            holders[role] = item
+            ready = item['line'].receive(10)
+            need(set(ready) == {'status', 'process', 'namespace'} and ready['status'] == 'READY'
+                 and ready['process']['pid'] == item['child'].pid
+                 and ready['process']['start_ticks'] == item['record']['start_ticks']
+                 and ready['namespace']['user'] == own['user'] and ready['namespace']['net'] != own['net'],
+                 'HOLDER_CONTEXT')
+            need(namespaces(item['child'].pid) == ready['namespace'], 'HOLDER_NAMESPACE_CHANGED')
+            fd = os.open(f'/proc/{item["child"].pid}/ns/net', os.O_RDONLY | os.O_CLOEXEC)
+            descriptors[role] = fd
+            mod('exec').namespace_identity(fd, 'net', ready['namespace']['net'])
+            item['namespace'] = ready['namespace']
+            context_record(role, ready['namespace'], ready['process'])
+        need(len({own['net'], *(item['namespace']['net'] for item in holders.values())}) == 6,
+             'SIX_DISTINCT_NETWORK_NAMESPACES')
+        targets = {role: {'pid': item['child'].pid, 'start_ticks': item['record']['start_ticks'],
+                          'namespace': item['namespace']} for role, item in holders.items() if role != 'bridge'}
+        targets['client'] = {'pid': os.getpid(), 'start_ticks': process(os.getpid())['start_ticks'], 'namespace': own}
+        save('topology-peers.json', targets)
+        need(call(holders['bridge'], 'configure', 90) == {'status': 'CONFIGURED'}, 'BRIDGE_CONFIGURE')
+        for role in VALIDATORS:
+            need(call(holders[role], 'configure', 30) == {'status': 'CONFIGURED'}, 'PARTICIPANT_CONFIGURE')
+        configure('client')
+        return holders, descriptors, user_fd
+    except BaseException:
+        for fd in (*descriptors.values(), user_fd):
+            os.close(fd)
+        raise
+
+
+def forwarders_start(before, net_fds, user_fd):
+    result = {}
+    for role in ROLES:
+        source = {'schema': 'cec-fixed-tcp-forwarder-input-v1', 'plan': PLAN['routes'], 'participant': role,
+                  'namespace': before[role]['namespace'],
+                  'links': {name: row['identity'] for name, row in before[role]['links'].items()},
+                  'parent': {'pid': os.getpid(), 'start_ticks': process(os.getpid())['start_ticks'],
+                             'boot_id': PLAN['clock']['boot_id']},
+                  'resources': PLAN['resources'], 'work_seconds': 1200,
+                  'connect_milliseconds': 2000, 'drain_milliseconds': 3000}
+        raw = encoded(source)
+        path = DIRECTORY / (role + '-forwarder-input.json')
+        new_file(path, raw)
+        argv = [PLAN['input']['tool_images']['python']['path'], '-I', '-B',
+                str(DIRECTORY / 'source/cec-net-forwarder.py'), '--input', str(path), '--input-sha256', sha(raw)]
+        item = start_exec('forwarder-' + role, net_fds[role], user_fd, argv,
+                          PLAN['input']['tool_images']['python']['sha256'], interactive=True)
+        result[role] = item
+        need(item['line'].receive(10) == {'schema': 'cec-fixed-tcp-forwarder-ready-v1', 'input_sha256': sha(raw),
+             'participant': role, 'pid': item['child'].pid, 'namespace': before[role]['namespace'],
+             'listeners': 12 if role == 'client' else 14}, 'EXACT_FORWARDER_READY')
+    return result
+
+
+def forwarders_stop(forwarders):
+    until = time.monotonic() + remaining(6, True)
+    for item in forwarders.values():
+        owned_identity(item, True)
+    for item in forwarders.values():
+        send_signal(item, signal.SIGTERM)
+    rows = {}
+    for role, item in forwarders.items():
+        row = item['line'].receive(max(0.001, until - time.monotonic()))
+        need(row['schema'] == 'cec-fixed-tcp-forwarder-result-v1' and row['status'] == 'STOPPED'
+             and row['error'] is None and row['all_owned_sockets_closed'] is True
+             and row['participant'] == role and row['context'] == PLAN['routes']['context'], 'FORWARDER_STOP_RESULT')
+        need(reap(item, until) == 0, 'FORWARDER_EXIT_NOT_ZERO')
+        rows[role] = row  # Reconnect/refusal/discard counters are retained, never assumed zero.
+    return rows
+
+
+def fresh_run(run):
+    value, manifest = PLAN['input'], run.manifest
+    need(run.manifest_hash == value['manifest_sha256'] and manifest['run_id'] == value['run_id']
+         and manifest['mode'] == value['mode'] and manifest['config_hash_hex'] == value['config_hash_hex']
+         and manifest['engine_genesis_sha256'] == value['engine_genesis_sha256']
+         and manifest['profile_id_hex'] == value['profile_identity']['profile_id_hex'], 'FRESH_RUN_CONTEXT')
+    need(run.processes() == [] and not any((run.path / name).exists() for name in
+         ('LOCAL-APP-TEST.json', 'INIT-FAILED.json', 'native-peer-proxies.json', 'last-start.json', 'last-stop.json')),
+         'NEVER_STARTED_RUN_REQUIRED')
+    need(sha(read(run.path / 'RUN-SENTINEL.json', MESSAGE_LIMIT)) == value['sentinel_sha256'], 'FRESH_SENTINEL')
+    need({name: row['sha256'] for name, row in manifest['binaries'].items()} == value['binary_sha256'], 'FRESH_BINARY_CENSUS')
+    need(manifest['immutable_files_sha256'].get('engine-genesis.json') == value['engine_genesis_sha256']
+         and manifest['immutable_files_sha256'].get('engine-guard-candidate.json') == CANDIDATE, 'FRESH_GUARD_CONTEXT')
+    run.require_reference_signing()
+    for operator in manifest['validators']:
+        state = run.native_preflight(operator)
+        guard = mod('lab').read_json(run.guard_path(operator))
+        need(state['height'] == state['round'] == state['step'] == 0
+             and guard['engine_may_have_signed'] is False and guard['event'] == 'fresh_native_identity',
+             'PRISTINE_NATIVE_HISTORY_REQUIRED')
+    raw, _ = command('native-genesis-validate', [run.binary('generator'), '__validate', str(run.path)],
+                     value['binary_sha256']['generator'], 120)
+    checked = parsed(raw, 65536)
+    generated = immutable_json(run.path, manifest, 'generated-public.json')
+    need(checked == {'status': 'VALIDATED', 'validators': 4, 'config_hash_hex': value['config_hash_hex'],
+                     'genesis_state_hash_hex': generated['genesis_state_hash_hex']}, 'GENUINE_GENESIS_VALIDATION_RESULT')
+
+
+def coordinator():
+    global RUN
+    context = isolated()
+    outer_owner = parsed(read(DIRECTORY / 'owner.json', MESSAGE_LIMIT), MESSAGE_LIMIT)['outer']
+    need(os.getppid() == outer_owner['pid']
+         and process(outer_owner['pid'])['start_ticks'] == outer_owner['start_ticks'], 'COORDINATOR_PARENT_CHANGED')
+    libc = ctypes.CDLL(None, use_errno=True)
+    need(libc.prctl(1, signal.SIGKILL, 0, 0, 0) == 0 and os.getppid() == outer_owner['pid'],
+         'COORDINATOR_PARENT_DEATH_GUARD')
+    channel = Line(0, 1)
+    channel.send({'status': 'COORDINATOR_READY', 'namespace': context, 'process': process(os.getpid())})
+    # The outer owner observes the actual interpreter, argv, new namespaces and
+    # retained start identity before any lab native-state/private-key preflight.
+    need(channel.receive(10) == {'op': 'go'}, 'COORDINATOR_GO')
+    result = {'schema': 'cec-ironwood-namespace-isolated-v1', 'status': 'FAIL', 'scope': SCOPE,
+              'run_id': PLAN['input']['run_id'], 'mode': PLAN['input']['mode'], 'input_sha256': PLAN['input_sha256'],
+              'failure_codes': [], 'cleanup_failure_codes': []}
+    holders, descriptors, forwarders, daemon_items = {}, {}, {}, []
+    user_fd, native_stopped, body_pass = None, False, False
+    lab = mod('lab')
+    original_query = lab.reference_profile_identity
+    # Acquire the actual lock before Run/freshness, and retain through all cleanup.
+    with lease(types.SimpleNamespace(path=Path(PLAN['input']['run']))):
+        try:
+            RUN = lab.Run(Path(PLAN['input']['run']))
+            lab.reference_profile_identity = profile_query
+            fresh_run(RUN)
+            holders, descriptors, user_fd = topology_start()
+            before_offload = all_offloads(holders)
+            baseline = all_snapshots(holders)
+            result.update(baseline=baseline, offloads_before=before_offload)
+            forwarders = forwarders_start(baseline, descriptors, user_fd)
+            for operator in RUN.manifest['validators']:
+                start_daemon(RUN, operator, 'node', descriptors[operator['operator_id']], user_fd, daemon_items)
+            probes = []
+            probe_until = time.monotonic() + remaining(PROBE_SECONDS)
+            for role in VALIDATORS:
+                item = start_probe(role, holders[role], descriptors[role], user_fd)
+                probes.append((role, item))
+                need(item['line'].receive(10) == {'status': 'PROBE_READY', 'role': role,
+                     'namespace': baseline[role]['namespace']}, 'PROBE_READY_CONTEXT')
+                save('probe-holder-' + role + '-before-go.json', probe_holder(role, holders[role], descriptors[role], user_fd))
+                item['line'].send({'op': 'go'})
+            result['abci_probes'] = []
+            for role, item in probes:
+                ready = item['line'].receive(max(0.001, probe_until - time.monotonic()))
+                row = next(row for row in PLAN['routes']['roster'] if row['operator_id'] == role)
+                need(ready['status'] == 'ABCI_LISTENING' and ready['role'] == role
+                     and ready['namespace'] == baseline[role]['namespace'] and ready['endpoint'] == row['abci']
+                     and integer(ready['attempts'], 1, 750), 'DIRECT_ABCI_PROBE_CONTEXT')
+                save('probe-holder-' + role + '-after-result.json', probe_holder(role, holders[role], descriptors[role], user_fd))
+                item['line'].send({'op': 'stop'})
+                need(reap(item, time.monotonic() + remaining(3)) == 0, 'PROBE_EXIT')
+                result['abci_probes'].append(ready)
+            fresh_node_heads(RUN, daemon_items)
+            for role in VALIDATORS:
+                save('probe-holder-' + role + '-before-engines.json', probe_holder(role, holders[role], descriptors[role], user_fd))
+            for operator in RUN.manifest['validators']:
+                start_daemon(RUN, operator, 'engine', descriptors[operator['operator_id']], user_fd, daemon_items)
+            result['signed_h2'] = signed_h2(RUN, daemon_items)
+            begin_cleanup()
+            daemon_stop(RUN, daemon_items, strict=True)
+            native_stopped = True
+            result['forwarders'] = forwarders_stop(forwarders)
+            result['offloads_after'] = all_offloads(holders)
+            need(result['offloads_after'] == before_offload, 'OFFLOAD_CONFIGURATION_CHANGED')
+            final = all_snapshots(holders)
+            time.sleep(min(0.2, remaining()))
+            quiet = all_snapshots(holders)
+            result.update(final=final, quiet=quiet,
+                          accounting=mod('routing').project_interval(PLAN['routes'], baseline, quiet),
+                          quiet_interval=mod('routing').project_interval(PLAN['routes'], final, quiet))
+            need(result['accounting']['complete_counter_coverage'], 'COUNTER_COVERAGE_INCOMPLETE')
+            # A single bounded quiet observation is retained even if background
+            # kernel counters move. No repeated sample-selection or loss claim.
+            for role, item in holders.items():
+                need(call(item, 'stop', 3) == {'status': 'STOPPED'}, 'HOLDER_STOP')
+                need(reap(item, time.monotonic() + remaining(3)) == 0, 'HOLDER_EXIT')
+            body_pass = True
+        except BaseException as error:
+            result['failure_codes'].append(failure_code(error))
+        finally:
+            begin_cleanup()
+            if RUN is not None and not native_stopped:
+                try:
+                    daemon_stop(RUN, daemon_items, strict=False)
+                    native_stopped = True
+                except BaseException as error:
+                    result['cleanup_failure_codes'].append(failure_code(error))
+            result['cleanup'] = close_all()
+            for fd in [*descriptors.values(), *([] if user_fd is None else [user_fd])]:
+                os.close(fd)
+            result['namespace_fds_closed'] = True
+            lab.reference_profile_identity = original_query
+            try:
+                result['resources_after'] = mod('forwarder').checked_resources(PLAN['resources'])
+            except BaseException:
+                result['resources_after'] = None
+                result['cleanup_failure_codes'].append('RESOURCE_CLOSEOUT_UNAVAILABLE')
+            if not all(row.get('reaped') and row.get('identity_absent') for row in result['cleanup']):
+                result['cleanup_failure_codes'].append('OWNED_CLOSEOUT_INCOMPLETE')
+            if any(row.get('start_ticks') is None for row in result['cleanup']):
+                result['cleanup_failure_codes'].append('OWNED_IDENTITY_OBSERVATION_INCOMPLETE')
+            result['cleanup_failure_codes'].extend(READINESS_EVIDENCE_FAILURES)
+            if body_pass and native_stopped and not result['failure_codes'] and not result['cleanup_failure_codes']:
+                result['status'] = 'PASS'
+            save('isolated-result.json', result)
+    return 0 if result['status'] == 'PASS' else 1
+
+
+def joined_public_run(value):
+    """Read only the exact named public run inputs; private keys stay with lab preflight."""
+    run = Path(value['run'])
+    private_dir(run)
+    need(run.parent == REPO / '.local/runs', 'FRESH_RUN_LOCATION')
+    manifest_raw = read(run / 'manifest.json', 4 * 1024**2)
+    need(sha(manifest_raw) == value['manifest_sha256'], 'MANIFEST_PIN')
+    manifest = parsed(manifest_raw, 4 * 1024**2)
+    sentinel_raw = read(run / 'RUN-SENTINEL.json', MESSAGE_LIMIT)
+    need(sha(sentinel_raw) == value['sentinel_sha256'], 'SENTINEL_PIN')
+    sentinel = parsed(sentinel_raw, MESSAGE_LIMIT)
+    need(manifest.get('schema') == 'cec-lab-manifest-v0' and sentinel.get('schema') == 'cec-lab-run-v0'
+         and sentinel['run_id'] == manifest['run_id'] == value['run_id']
+         and sentinel['canonical_path'] == manifest['canonical_path'] == str(run)
+         and manifest['sentinel_sha256'] == value['sentinel_sha256'], 'RUN_IDENTITY_JOIN')
+    need(manifest['mode'] == value['mode'] and manifest['config_hash_hex'] == value['config_hash_hex']
+         and manifest['profile_id_hex'] == value['profile_identity']['profile_id_hex']
+         and manifest['engine_genesis_sha256'] == value['engine_genesis_sha256']
+         and manifest['driver_sha256'] == PINS['cec-lab'], 'RUN_PROFILE_JOIN')
+    need(manifest['immutable_files_sha256'].get('engine-genesis.json') == value['engine_genesis_sha256']
+         and manifest['immutable_files_sha256'].get('engine-guard-candidate.json') == CANDIDATE, 'RUN_CANDIDATE_JOIN')
+    need({name: row['sha256'] for name, row in manifest['binaries'].items()} == value['binary_sha256'], 'RUN_BINARY_MAP')
+    generated = immutable_json(run, manifest, 'generated-public.json')
+    need(manifest['immutable_files_sha256']['generated-public.json'] == value['generated_public_sha256'], 'GENERATED_PIN')
+    original = immutable_json(run, manifest, 'generation-request.json')
+    need(original.get('run_directory') == str(run) and original['plan']['mode'] == value['mode'], 'GENERATION_REQUEST_CONTEXT')
+    descriptor = immutable_json(run, manifest, 'network-descriptor.json')
+    configs, settings = {}, {}
+    need([row.get('operator_id') for row in manifest['validators']] == list(VALIDATORS), 'EXACT_N4_ROSTER')
+    for operator in manifest['validators']:
+        name = operator['operator_id']
+        need(operator['node_config'] == f'validators/{name}/node.json'
+             and operator['engine_home'] == f'validators/{name}/comet-home'
+             and operator['native_guard_directory'] == f'validators/{name}/native-guard', 'FIXED_OPERATOR_PATHS')
+        configs[name] = immutable_json(run, manifest, operator['node_config'], 1024**2)
+        relative = f'validators/{name}/comet-home/config/config.toml'
+        raw = read(run / relative, 1024**2)
+        need(sha(raw) == manifest['immutable_files_sha256'].get(relative), 'NATIVE_CONFIG_PIN')
+        settings[name] = tomllib.loads(raw.decode())
+    route_path = Path(value['route_plan'])
+    need(route_path.is_relative_to(run) and route_path.name == 'namespace-routes.json', 'RUN_ROUTE_SIDECAR')
+    raw = read(route_path, 1024**2)
+    need(sha(raw) == value['route_plan_sha256'], 'ROUTE_PLAN_PIN')
+    routes = route_join(value, manifest, generated, original, descriptor, configs, settings, parsed(raw, 1024**2))
+    profile = mod('lab').profile_artifact_hashes(REPO / 'artifacts', REPO / 'Cargo.lock')
+    profile_shape(value['profile_identity'], profile, PINS['cec-lab'])
+    for name in PROFILE_FILES:
+        raw = read(run / 'profile' / name, 8 * 1024**2)
+        need(sha(raw) == profile[name] == manifest['immutable_files_sha256'].get('profile/' + name), 'RUN_PROFILE_BYTES')
+    qualified_build(value, manifest)
+    return manifest, routes
+
+
+def headroom():
+    text = mod('exec').small('/proc/meminfo', 65536).decode('ascii')
+    values = dict(line.split(':', 1) for line in text.splitlines() if ':' in line)
+    available = values['MemAvailable'].split()
+    need(len(available) == 2 and available[1] == 'kB' and available[0].isdigit(), 'HOST_RAM_READBACK')
+    amount = int(available[0]) * 1024
+    need(amount >= 48 * 1024**3, 'HOST_RAM_HEADROOM')
+    return {'mem_available_bytes': amount, 'job_budget_bytes': 32 * 1024**3, 'reserved_headroom_bytes': 16 * 1024**3}
+
+
+def prepare(input_path, input_sha256, source_sha256):
+    global PLAN, DIRECTORY
+    origin = now_ns()
+    need(hexdigest(input_sha256) and hexdigest(source_sha256), 'CALLER_PINS')
+    need(SELF == REPO / 'scripts' / SELF.name and sha(read(SELF, SOURCE_LIMIT, False)) == source_sha256, 'CONTROLLER_SOURCE_PIN')
+    raw = read(input_path, 2 * 1024**2)
+    need(sha(raw) == input_sha256, 'INPUT_PIN')
+    value = parsed(raw, 2 * 1024**2)
+    input_shape(value)
+    need(value['source_sha256'][SELF.name] == source_sha256, 'INPUT_CONTROLLER_PIN')
+    load_modules(REPO / 'scripts')
+    need(mod('lab').ROOT == REPO, 'CANONICAL_LAB_REPOSITORY')
+    group = mod('exec').cgroup()
+    base = Path('/sys/fs/cgroup') / group.lstrip('/')
+    resources = {'cgroup': group, 'cpus': sorted(os.sched_getaffinity(0)),
+                 'memory_max_bytes': int(mod('exec').small(base / 'memory.max', 64)),
+                 'tasks_max': int(mod('exec').small(base / 'pids.max', 64))}
+    need(resources['cpus'] == value['cpus'] and resources['memory_max_bytes'] == 32 * 1024**3,
+         'DECLARED_NATIVE_RESOURCE_CONTRACT')
+    before = mod('forwarder').checked_resources(resources)
+    ram = headroom()
+    manifest, routes = joined_public_run(value)
+    run = Path(value['run'])
+    need(not any((run / name).exists() for name in ('LOCAL-APP-TEST.json', 'INIT-FAILED.json', 'native-peer-proxies.json')),
+         'REFERENCE_FRESH_RUN_REQUIRED')
+    for image in value['tool_images'].values():
+        path = Path(image['path'])
+        need(path.is_relative_to(REPO / '.local'), 'PRIVATE_TOOL_IMAGE_LOCATION')
+        private_dir(path.parent)
+        fd, _ = mod('exec').verified_executable(path, image['sha256'], time.monotonic() + 10)
+        try:
+            need(os.fstat(fd).st_size == image['bytes'], 'TOOL_IMAGE_SIZE')
+        finally:
+            os.close(fd)
+    need(now_ns() < origin + 90 * 10**9, 'PREPARATION_DEADLINE')
+    private_dir(run / 'evidence')
+    DIRECTORY = run / 'evidence/ironwood-namespace-smoke-01'
+    DIRECTORY.mkdir(mode=0o700)  # Exists => retain failure; never retry the same lineage.
+    (DIRECTORY / 'source').mkdir(mode=0o700)
+    for name, expected in value['source_sha256'].items():
+        source = read(REPO / 'scripts' / name, SOURCE_LIMIT, False)
+        need(sha(source) == expected, 'SOURCE_SNAPSHOT_CHANGED')
+        new_file(DIRECTORY / 'source' / name, source)
+    new_file(DIRECTORY / 'input.json', raw)
+    plan = {'schema': 'cec-ironwood-namespace-runtime-v1', 'directory': str(DIRECTORY),
+            'input': value, 'input_sha256': input_sha256, 'routes': routes,
+            'uid': os.getuid(), 'gid': os.getgid(), 'clock': clock(), 'host_namespaces': namespaces(),
+            'resources': resources, 'origin_ns': origin, 'work_deadline_ns': origin + WORK_SECONDS * 10**9,
+            'stop_deadline_ns': origin + (WORK_SECONDS + STOP_SECONDS) * 10**9,
+            'scope': SCOPE, 'host_ram_before': ram}
+    raw_plan = encoded(plan)
+    new_file(DIRECTORY / 'runtime-plan.json', raw_plan)
+    PLAN = {**plan, 'plan_sha256': sha(raw_plan)}
+    save('owner.json', {'schema': 'cec-ironwood-namespace-output-owner-v1', 'run_id': value['run_id'],
+                        'manifest_sha256': value['manifest_sha256'], 'input_sha256': input_sha256,
+                        'canonical_directory': str(DIRECTORY), 'outer': process(os.getpid()), 'clock': clock()})
+    return before
+
+
+def context_from_plan(directory, expected):
+    global DIRECTORY, PLAN
+    private_dir(directory)
+    need(directory.name == 'ironwood-namespace-smoke-01' and directory.parent.name == 'evidence'
+         and directory.parent.parent.parent == REPO / '.local/runs', 'FIXED_RUNTIME_DIRECTORY')
+    raw = read(directory / 'runtime-plan.json', RESULT_LIMIT)
+    need(sha(raw) == expected, 'RUNTIME_PLAN_PIN')
+    plan = parsed(raw, RESULT_LIMIT)
+    fields = {'schema', 'directory', 'input', 'input_sha256', 'routes', 'uid', 'gid', 'clock', 'host_namespaces',
+              'resources', 'origin_ns', 'work_deadline_ns', 'stop_deadline_ns', 'scope', 'host_ram_before'}
+    need(type(plan) is dict and set(plan) == fields and plan['schema'] == 'cec-ironwood-namespace-runtime-v1'
+         and plan['directory'] == str(directory) and plan['scope'] == SCOPE, 'RUNTIME_PLAN_FIELDS')
+    value = plan['input']
+    input_shape(value)
+    need(plan['work_deadline_ns'] == plan['origin_ns'] + WORK_SECONDS * 10**9
+         and plan['stop_deadline_ns'] == plan['origin_ns'] + (WORK_SECONDS + STOP_SECONDS) * 10**9
+         and clock() == plan['clock'], 'RUNTIME_CLOCK')
+    need(str(directory.parent.parent) == value['run'], 'RUNTIME_RUN_CONTEXT')
+    need(sha(read(directory / 'input.json', 2 * 1024**2)) == plan['input_sha256'], 'RETAINED_INPUT_PIN')
+    need(sha(read(SELF, SOURCE_LIMIT)) == value['source_sha256'][SELF.name], 'RETAINED_CONTROLLER_PIN')
+    DIRECTORY, PLAN = directory, {**plan, 'plan_sha256': expected}
+    load_modules(directory / 'source')
+    need(mod('lab').ROOT == REPO, 'CANONICAL_LAB_REPOSITORY')
+    mod('routing').validate_route_plan(plan['routes'], plan['routes']['context'], plan['routes']['roster'])
+    need(mod('exec').cgroup() == plan['resources']['cgroup'], 'RUNTIME_CGROUP')
+    mod('forwarder').checked_resources(plan['resources'])
+    remaining()
+
+
+def closed_census(own_pid):
+    """Exact retained terminal identities plus live service census, without adopting any PID."""
+    paths = sorted(DIRECTORY.glob('terminal-*.json'))
+    need(len(paths) <= 1024, 'TERMINAL_CENSUS_BOUND')
+    rows, seen = [], set()
+    for path in paths:
+        row = parsed(read(path, MESSAGE_LIMIT), MESSAGE_LIMIT)
+        need(integer(row.get('pid'), 1, 2**31 - 1) and integer(row.get('start_ticks'), 1, 2**64 - 1)
+             and row.get('boot_id') == PLAN['clock']['boot_id'] and row.get('reaped') is True,
+             'TERMINAL_IDENTITY_INCOMPLETE')
+        key = row['pid'], row['start_ticks']
+        need(key not in seen, 'TERMINAL_IDENTITY_DUPLICATE')
+        seen.add(key)
+        try:
+            actual = process(row['pid'])
+        except FileNotFoundError:
+            absent = True
+        else:
+            absent = actual['start_ticks'] != row['start_ticks']
+        need(absent, 'OWNED_TERMINAL_IDENTITY_PRESENT')
+        rows.append({'pid': row['pid'], 'start_ticks': row['start_ticks'], 'boot_id': row['boot_id'],
+                     'label': row['label'], 'exit_code': row['exit_code'], 'identity_absent': absent})
+    originals = sorted(DIRECTORY.glob('process-*.json'))
+    need(len(originals) == len(paths), 'MISSING_TERMINAL_PROCESS_RECORD')
+    for path in originals:
+        row = parsed(read(path, MESSAGE_LIMIT), MESSAGE_LIMIT)
+        need((row['pid'], row['start_ticks']) in seen, 'MISSING_TERMINAL_IDENTITY')
+    # The RAM wrapper ancestors are caller-owned and still live. Bind them by
+    # the recorded outer ancestry, not a guessed path/name or unrestricted set.
+    group = Path('/sys/fs/cgroup') / PLAN['resources']['cgroup'].lstrip('/')
+    current = {int(v) for v in mod('exec').small(group / 'cgroup.procs', 65536).split()}
+    allowed, pid = {own_pid}, os.getppid()
+    for _ in range(12):
+        if pid <= 1 or pid not in current:
+            break
+        allowed.add(pid)
+        pid = process(pid)['parent_pid']
+    need(current <= allowed, 'UNOWNED_OR_UNREAPED_SERVICE_PROCESS')
+    return {'identities': rows, 'identities_absent': len(rows), 'live_cgroup_pids': sorted(current),
+            'only_outer_and_wrapper_ancestors_live': True,
+            'identity_census_scope': 'All children directly launched by these controllers/holders; transient application-owned native observer children are not separately sampled.',
+            'external_unit_and_cgroup_absence': 'REQUIRED_AFTER_WRAPPER_EXIT'}
+
+
+def outer(input_path, input_sha256, source_sha256):
+    before = prepare(input_path, input_sha256, source_sha256)
+    result = {'schema': 'cec-ironwood-native-namespace-smoke-v1', 'status': 'FAIL', 'scope': SCOPE,
+              'run_id': PLAN['input']['run_id'], 'mode': PLAN['input']['mode'], 'input_sha256': input_sha256,
+              'controller_sha256': source_sha256, 'resources_before': before, 'failure_codes': []}
+    try:
+        image = PLAN['input']['tool_images']['unshare']
+        fd, _ = mod('exec').verified_executable(Path(image['path']), image['sha256'], time.monotonic() + remaining(5))
+        python_image = PLAN['input']['tool_images']['python']
+        python_fd = None
+        try:
+            python_fd, expected_image = mod('exec').verified_executable(Path(python_image['path']), python_image['sha256'],
+                                                                       time.monotonic() + remaining(5))
+            argv = [image['path'], '--user', '--net', '--map-current-user', '--keep-caps', *inner_args('--coordinator')]
+            item = retain('client-coordinator', argv, pass_fds=(fd,), image_fd=fd, interactive=True)
+            ready = item['line'].receive(10)
+            actual = owned_identity(item, True)
+            current_image = os.stat(f'/proc/{item["child"].pid}/exe')
+            need(ready['status'] == 'COORDINATOR_READY' and ready['process']['pid'] == item['child'].pid
+                 and ready['process']['start_ticks'] == actual['start_ticks'] == item['record']['start_ticks']
+                 and namespaces(item['child'].pid) == ready['namespace']
+                 and ready['namespace']['net'] != PLAN['host_namespaces']['net']
+                 and ready['namespace']['user'] != PLAN['host_namespaces']['user'], 'COORDINATOR_EXEC_CONTEXT')
+            need((current_image.st_dev, current_image.st_ino) == (expected_image['device'], expected_image['inode'])
+                 and os.path.samestat(os.fstat(python_fd), Path(python_image['path']).lstat())
+                 and os.readlink(f'/proc/{item["child"].pid}/exe') == python_image['path']
+                 and mod('exec').small(f'/proc/{item["child"].pid}/cmdline')
+                 == b'\0'.join(a.encode() for a in inner_args('--coordinator')) + b'\0', 'COORDINATOR_EXEC_IMAGE')
+            save('coordinator-exec.json', {'process': actual, 'namespace': ready['namespace'], 'image': expected_image})
+            item['line'].send({'op': 'go'})
+        finally:
+            os.close(fd)
+            if python_fd is not None:
+                os.close(python_fd)
+        # The child has its own work + stop envelope. Outer continues observing
+        # through the stop envelope, while the independent service caps the tree.
+        while not exit_observed(item):
+            need(now_ns() < PLAN['stop_deadline_ns'], 'COORDINATOR_TERMINAL_DEADLINE')
+            check_logs()
+            if STOP:
+                send_signal(item, signal.SIGTERM)
+            time.sleep(0.05)
+        code = reap(item, time.monotonic() + remaining(2, True))
+        inner = parsed(read(DIRECTORY / 'isolated-result.json', RESULT_LIMIT))
+        need(not STOP and code == 0 and inner['status'] == 'PASS' and inner['run_id'] == result['run_id']
+             and inner['mode'] == result['mode'] and inner['input_sha256'] == input_sha256, 'ISOLATED_NATIVE_SMOKE_FAILED')
+        # Exact public allowlist: raw history, monetary amounts, private journals,
+        # daemon output and arbitrary endpoint objects never enter this result.
+        result.update(signed_h2=inner['signed_h2'], accounting=inner['accounting'],
+                      quiet_interval=inner['quiet_interval'], daemon_exits_zero=True,
+                      native_history_preserved=True, active_profile='CEC-IRONWOOD-V3',
+                      route_listeners=68, participant_forwarders=5, network_namespaces=6,
+                      census=closed_census(os.getpid()), status='PASS')
+    except BaseException as error:
+        result['failure_codes'].append(failure_code(error))
+    finally:
+        begin_cleanup()
+        cleanup = close_all()
+        save('outer-cleanup-private.json', cleanup)
+        if not all(row.get('reaped') and row.get('identity_absent') for row in cleanup):
+            result['status'] = 'FAIL'
+            result['failure_codes'].append('OUTER_CHILD_CLEANUP_INCOMPLETE')
+        try:
+            result['resources_after'] = mod('forwarder').checked_resources(PLAN['resources'])
+        except BaseException:
+            result['resources_after'] = None
+            result['status'] = 'FAIL'
+            result['failure_codes'].append('RESOURCE_CLOSEOUT_UNAVAILABLE')
+        save('result.json', result)
+    print(json.dumps({'status': result['status'], 'run_id': result['run_id'],
+                      'mode': result['mode'], 'result': str(DIRECTORY / 'result.json'), 'scope': SCOPE}, sort_keys=True))
+    return 0 if result['status'] == 'PASS' else 1
+
+
+def main():
+    global AUXILIARY
+    os.umask(0o077)
+    install_signals()
+    arguments = sys.argv[1:]
+    if len(arguments) == 6 and arguments[0] == '--input' and arguments[2] == '--input-sha256' and arguments[4] == '--source-sha256':
+        return outer(Path(arguments[1]), arguments[3], arguments[5])
+    need(len(arguments) >= 3 and arguments[0] in ('--coordinator', '--holder', '--tool', '--probe'), 'CONTROLLER_ARGUMENTS')
+    mode, directory, expected, *rest = arguments
+    AUXILIARY = mode in ('--holder', '--tool')
+    context_from_plan(Path(directory), expected)
+    if mode == '--coordinator':
+        need(not rest, 'COORDINATOR_ARGUMENTS')
+        return coordinator()
+    if mode == '--holder':
+        need(len(rest) == 1, 'HOLDER_ARGUMENTS')
+        holder(rest[0])
+    elif mode == '--tool':
+        need(2 <= len(rest) <= 16, 'TOOL_ARGUMENTS')
+        tool_main(rest[0], rest[1:])
+    else:
+        need(len(rest) == 4 and all(re.fullmatch('[1-9][0-9]{0,9}', item) for item in rest[1:3])
+             and all(3 <= int(item) < 2**31 for item in rest[1:3]) and rest[1] != rest[2], 'PROBE_ARGUMENTS')
+        probe_main(rest[0], int(rest[1]), int(rest[2]), rest[3])
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except BaseException as error:
+        if isinstance(error, SystemExit):
+            raise
+        # Failure details stay in owner-only evidence when available. No raw
+        # native exception/path/command output is printed, even before prepare.
+        code = failure_code(error) if len(MODULES) == len(PINS) else 'NAMESPACE_SMOKE_REFUSED'
+        if type(error) is Failure and re.fullmatch('[A-Z][A-Z0-9_]{1,79}', str(error)):
+            code = str(error)
+        print(json.dumps({'status': 'FAIL', 'error': code}), file=sys.stderr)
+        sys.exit(1)

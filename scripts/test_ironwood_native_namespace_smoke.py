@@ -1,0 +1,757 @@
+#!/usr/bin/env python3
+"""Fixed public component fixtures. No CEC keys, sockets, netns or child execution.
+
+Root must run this only under the reviewed RAM-only wrapper. Process operations
+below are mocked at their syscall boundary, with no synthetic/native PASS claim.
+"""
+from __future__ import annotations
+
+import copy
+import contextlib
+import errno
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import tempfile
+import types
+import unittest
+from unittest.mock import Mock, patch
+
+HERE = Path(__file__).resolve().parent
+
+
+def module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    result = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(result)
+    return result
+
+
+S = module('native_namespace_smoke_tested', HERE / 'ironwood-native-namespace-smoke.py')
+R = module('native_namespace_smoke_routes', HERE / 'cec-net-routing.py')
+T = module('native_namespace_smoke_topology', HERE / 'cec-net-topology.py')
+
+# Field names were captured by root from fresh native-cec-01's actual public
+# generator output and successful __validate stdout, then checked against the
+# exact Rust producer below. Values used in fixtures remain public synthetic
+# data; this component test does not claim native generation or verification.
+GENERATOR_SOURCE_SHA256 = 'eb82c2255c18680ee3ca532833f93eaf8784611bf37e56c62c5594553fd004ae'
+GENERATED_PUBLIC_FIELDS = {'chain_id', 'config_hash_hex', 'genesis_hash_hex', 'genesis_root_hex',
+                           'genesis_state_hash_hex', 'issued_atomic', 'mode', 'network_id_hex',
+                           'profile_id_hex', 'schema', 'tree_size', 'validators', 'wallet_names'}
+VALIDATION_PUBLIC_FIELDS = {'config_hash_hex', 'genesis_state_hash_hex', 'status', 'validators'}
+
+
+def fixtures():
+    profile = {'schema': 'cec-lab-profile-identity-v1', 'profile_name': 'CEC-IRONWOOD-V3',
+               'profile_id_hex': 'aa' * 32, 'artifact_sha256': {name: 'bb' * 32 for name in S.PROFILE_FILES},
+               'driver_sha256': S.PINS['cec-lab']}
+    manifest = {'validators': [], 'mode': 'cec', 'profile_id_hex': profile['profile_id_hex'],
+                'binaries': {'node': {'sha256': 'cc' * 32}}, 'config_hash_hex': 'dd' * 32}
+    generated = {'schema': 'cec-lab-generated-v0', 'mode': 'cec', 'network_id_hex': '01' * 32,
+                 'config_hash_hex': manifest['config_hash_hex'], 'profile_id_hex': profile['profile_id_hex'],
+                 'genesis_hash_hex': '02' * 32, 'genesis_state_hash_hex': 'aa' * 32,
+                 'genesis_root_hex': '03' * 32, 'issued_atomic': '100', 'validators': [],
+                 'wallet_names': ['public-alice'], 'chain_id': 'public-component-fixture', 'tree_size': 2}
+    original, descriptor, configs, native = {'validators': []}, {'mode': 'cec', 'profile_id_hex': profile['profile_id_hex'], 'roster': []}, {}, {}
+    for index, name in enumerate(S.VALIDATORS):
+        port = 24000 + index * 5
+        row = {'operator_id': name, 'engine_node_id': f'{index + 1:040x}',
+               'engine_rpc': f'127.0.0.1:{port + 2}', 'api_address': f'127.0.0.1:{port + 3}',
+               'abci_address': f'127.0.0.1:{port + 4}'}
+        member = {'operator_id': name, 'libp2p_peer_id': '12D3KooW' + ('ABCD'[index] * 32),
+                  'listen_multiaddress': f'/ip4/127.0.0.1/tcp/{port}',
+                  'cec_public_key_hex': f'{index + 16:064x}', 'comet_public_key_hex': f'{index + 32:064x}',
+                  'api_listen_address': row['api_address'], 'abci_listen_address': row['abci_address']}
+        manifest['validators'].append(row)
+        generated['validators'].append(member)
+        original['validators'].append({**member, 'engine_node_id': row['engine_node_id']})
+        descriptor['roster'].append({'transport_peer_id': member['libp2p_peer_id'],
+                                    'cec_public_key_hex': member['cec_public_key_hex'],
+                                    'comet_public_key_hex': member['comet_public_key_hex']})
+        configs[name] = {'engine_node_id': row['engine_node_id'], 'engine_rpc': row['engine_rpc'],
+                         'api_address': row['api_address'], 'abci_address': row['abci_address'], 'anchor_sync': {}}
+        native[name] = {'proxy_app': 'tcp://' + row['abci_address'], 'rpc': {'laddr': 'tcp://' + row['engine_rpc']},
+                        'p2p': {'laddr': f'tcp://127.0.0.1:{port + 1}', 'persistent_peers': '', 'external_address': '',
+                                'seeds': '', 'pex': False, 'addr_book_strict': False, 'allow_duplicate_ip': True}}
+    for row in manifest['validators']:
+        name = row['operator_id']
+        configs[name]['routes'] = [{'peer_id': item['libp2p_peer_id'], 'address': item['listen_multiaddress']}
+                                   for item in generated['validators']]
+        configs[name]['anchor_sync']['sources'] = [{'node_id': other['engine_node_id'], 'rpc': other['engine_rpc']}
+                                                   for other in manifest['validators'] if other != row]
+        native[name]['p2p']['persistent_peers'] = ','.join(other['engine_node_id'] + '@' + native[other['operator_id']]['p2p']['laddr'][6:]
+                                                          for other in manifest['validators'] if other != row)
+    value = {'schema': 'cec-ironwood-namespace-smoke-input-v1', 'run': '/public/never-used', 'run_id': '11' * 16,
+             'manifest_sha256': '22' * 32, 'sentinel_sha256': '33' * 32, 'generated_public_sha256': '44' * 32,
+             'profile_identity': profile, 'config_hash_hex': manifest['config_hash_hex'],
+             'engine_genesis_sha256': '55' * 32, 'mode': 'cec',
+             'binary_sha256': {name: '66' * 32 for name in S.BINARY_NAMES},
+             'route_plan': '/public/never-used/namespace-routes.json', 'route_plan_sha256': '77' * 32,
+             'build_freeze': {'path': '/public/never-used/build.json', 'sha256': '88' * 32},
+             'tool_images': {name: {'path': '/public/never-used/' + name, 'sha256': '99' * 32, 'bytes': 8}
+                             for name in ('python', 'unshare', 'ip', 'ethtool')},
+             'source_sha256': {**S.PINS, S.SELF.name: 'ee' * 32}, 'cpus': [16, 17, 18, 19]}
+    value['binary_sha256'].update(engine=S.ORIGINAL_ENGINE, engine_guard=S.GUARD, driver=S.PINS['cec-lab'])
+    context = {'run_id': value['run_id'], 'manifest_sha256': value['manifest_sha256'],
+               'generated_public_sha256': value['generated_public_sha256'], 'config_sha256': value['config_hash_hex'],
+               'engine_genesis_sha256': value['engine_genesis_sha256'], 'mode': value['mode']}
+    roster = S.derive_roster(manifest, generated, original, descriptor, configs, native)
+    limits = {'live_pairs_per_forwarder': 64, 'pending_bytes_per_direction': 65536,
+              'accept_attempts_per_forwarder': 4096, 'forwarded_bytes_per_forwarder': 1024**3}
+    return value, manifest, generated, original, descriptor, configs, native, R.build_route_plan(context, roster, limits)
+
+
+class NamespaceSmokeComponents(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix='cec-public-namespace-components-')
+        self.directory = Path(self.temporary.name)
+        self.directory.chmod(0o700)
+        self.original_globals = {name: getattr(S, name) for name in ('MODULES', 'OWNED', 'DIRECTORY', 'PLAN', 'STOP',
+                                                                    'CLEANING', 'CLEANUP_UNTIL_NS', 'AUXILIARY',
+                                                                    'READINESS_EVIDENCE_FAILURES')}
+        S.MODULES = {'cec-net-routing.py': R}
+        S.OWNED, S.DIRECTORY, S.STOP, S.CLEANING = [], self.directory, False, False
+        S.CLEANUP_UNTIL_NS, S.AUXILIARY = None, False
+        S.READINESS_EVIDENCE_FAILURES = []
+        S.PLAN = {'clock': {'boot_id': 'public-fixture'}, 'work_deadline_ns': 1000 * 10**9,
+                  'stop_deadline_ns': 1045 * 10**9, 'resources': {'cgroup': '/public-never-used'}}
+        self.fx = fixtures()
+
+    def tearDown(self):
+        for item in S.OWNED:
+            for field in ('stdout', 'stderr'):
+                stream = item.get(field)
+                if stream is not None:
+                    stream.close()
+        for name, value in self.original_globals.items():
+            setattr(S, name, value)
+        self.temporary.cleanup()
+
+    def failure(self, code, function, *arguments):
+        with self.assertRaisesRegex(S.Failure, '^' + code + '$'):
+            function(*arguments)
+
+    def join(self, fx=None):
+        return S.route_join(*(self.fx if fx is None else fx))
+
+    def test_full_68_routes_and_exact_four_node_join(self):
+        plan = self.join()
+        self.assertEqual(len(plan['routes']), 68)
+        self.assertEqual([sum(row['namespace'] == role for row in plan['routes']) for role in S.ROLES], [14, 14, 14, 14, 12])
+        self.assertEqual(sum(row['direction'] == 'ingress' for row in plan['routes']), 20)
+        self.assertEqual(plan['maximum_pending_userspace_bytes'], 40 * 1024**2)
+        self.assertFalse(plan['separate_native_fault_proxy'])
+
+    def test_missing_or_changed_cec_peer_map_refused(self):
+        for replacement in ([], [{'peer_id': 'untrusted', 'address': '/ip4/127.0.0.1/tcp/1'}]):
+            fx = copy.deepcopy(self.fx)
+            fx[5]['v002']['routes'] = replacement
+            self.failure('PEER_IDENTITY_OR_ROUTES', self.join, fx)
+
+    def test_native_peer_identity_and_fixed_options_refused(self):
+        fx = copy.deepcopy(self.fx)
+        fx[6]['v001']['p2p']['persistent_peers'] = fx[6]['v001']['p2p']['persistent_peers'].replace('0001@', 'ffff@')
+        self.failure('NATIVE_COMPLETE_PERSISTENT_PEERS', self.join, fx)
+        for field, bad in (('pex', True), ('addr_book_strict', True), ('allow_duplicate_ip', False), ('pex', 0)):
+            fx = copy.deepcopy(self.fx)
+            fx[6]['v000']['p2p'][field] = bad
+            self.failure('NATIVE_FIXED_PEER_POLICY', self.join, fx)
+
+    def test_missing_foreign_rpc_and_self_source_refused(self):
+        for sources in ([], [{'node_id': self.fx[1]['validators'][0]['engine_node_id'], 'rpc': '127.0.0.1:24002'}]):
+            fx = copy.deepcopy(self.fx)
+            fx[5]['v000']['anchor_sync']['sources'] = sources
+            self.failure('COMPLETE_NATIVE_RPC_SOURCES', self.join, fx)
+
+    def test_native_abci_cannot_be_a_foreign_front_address(self):
+        fx = copy.deepcopy(self.fx)
+        fx[6]['v000']['proxy_app'] = 'tcp://' + fx[1]['validators'][1]['abci_address']
+        self.failure('NATIVE_LOCAL_ENDPOINT_JOIN', self.join, fx)
+
+    def test_generated_public_is_not_invented_native_id_authority(self):
+        self.assertNotIn('engine_node_id', self.fx[2]['validators'][0])
+        fx = copy.deepcopy(self.fx)
+        fx[3]['validators'][0]['engine_node_id'] = 'ff' * 20
+        self.failure('PEER_IDENTITY_OR_ROUTES', self.join, fx)
+        fx = copy.deepcopy(self.fx)
+        fx[4]['roster'].reverse()
+        self.failure('DESCRIPTOR_MEMBER', self.join, fx)
+
+    def test_captured_public_field_census_matches_exact_rust_producer(self):
+        path = HERE.parent / 'crates/cec-lab/src/lib.rs'
+        with path.open('rb') as source:
+            raw = source.read(1024 * 1024 + 1)
+        self.assertLessEqual(len(raw), 1024 * 1024)
+        self.assertEqual(S.sha(raw), GENERATOR_SOURCE_SHA256)
+        text = raw.decode('utf-8')
+        public = text.split('let public = json!(', 1)[1].split('json_new(&run.join("generated-public.json")', 1)[0]
+        validation = text.split('pub fn validate_run(', 1)[1].split('pub fn replay(', 1)[0]
+        fields = lambda value: set(re.findall(r'"([a-z_]+)"\s*:', value))
+        self.assertEqual(fields(public), GENERATED_PUBLIC_FIELDS)
+        self.assertEqual(fields(validation), VALIDATION_PUBLIC_FIELDS)
+        self.assertEqual(set(self.fx[2]), GENERATED_PUBLIC_FIELDS)
+        self.assertNotIn('state_hash_hex', self.fx[2])
+
+    def test_fresh_run_joins_captured_validate_schema_to_generated_genesis(self):
+        value, manifest, generated = copy.deepcopy(self.fx[:3])
+        value['sentinel_sha256'] = S.sha(b'public-sentinel')
+        manifest.update(run_id=value['run_id'], engine_genesis_sha256=value['engine_genesis_sha256'],
+                        binaries={name: {'sha256': expected} for name, expected in value['binary_sha256'].items()},
+                        immutable_files_sha256={'engine-genesis.json': value['engine_genesis_sha256'],
+                                                'engine-guard-candidate.json': S.CANDIDATE})
+        run = types.SimpleNamespace(path=self.directory, manifest=manifest, manifest_hash=value['manifest_sha256'],
+                                    processes=Mock(return_value=[]), require_reference_signing=Mock(),
+                                    native_preflight=Mock(return_value={'height': 0, 'round': 0, 'step': 0}),
+                                    guard_path=Mock(return_value=self.directory / 'public-guard.json'),
+                                    binary=Mock(return_value='/public/generator-never-executed'))
+        guard = {'engine_may_have_signed': False, 'event': 'fresh_native_identity'}
+        S.MODULES['cec-lab'] = types.SimpleNamespace(read_json=Mock(return_value=guard))
+        S.PLAN['input'] = value
+        validated = {'status': 'VALIDATED', 'validators': 4, 'config_hash_hex': value['config_hash_hex'],
+                     'genesis_state_hash_hex': generated['genesis_state_hash_hex']}
+        self.assertEqual(set(validated), VALIDATION_PUBLIC_FIELDS)
+        with patch.object(S, 'read', return_value=b'public-sentinel'), \
+             patch.object(S, 'immutable_json', return_value=generated), \
+             patch.object(S, 'command', return_value=(json.dumps(validated).encode(), b'')) as command:
+            S.fresh_run(run)
+            command.assert_called_once_with('native-genesis-validate',
+                ['/public/generator-never-executed', '__validate', str(self.directory)],
+                value['binary_sha256']['generator'], 120)
+            for key, bad in (('genesis_state_hash_hex', 'ff' * 32), ('config_hash_hex', 'ee' * 32), ('validators', 3)):
+                changed = dict(validated); changed[key] = bad
+                command.return_value = (json.dumps(changed).encode(), b'')
+                self.failure('GENUINE_GENESIS_VALIDATION_RESULT', S.fresh_run, run)
+
+    def test_sidecar_missing_route_wrong_mode_or_fault_proxy_refused(self):
+        fx = copy.deepcopy(self.fx)
+        fx[-1]['routes'].pop()
+        self.failure('COMPLETE_IMMUTABLE_ROUTE_JOIN', self.join, fx)
+        fx = copy.deepcopy(self.fx)
+        fx[-1]['context']['mode'] = 'bft-control'
+        self.failure('COMPLETE_IMMUTABLE_ROUTE_JOIN', self.join, fx)
+        fx = copy.deepcopy(self.fx)
+        fx[1]['native_peer_proxies'] = []
+        self.failure('FAULT_PROXY_NOT_THIS_TOPOLOGY', self.join, fx)
+
+    def test_old_or_partial_compiled_profile_refused(self):
+        profile = self.fx[0]['profile_identity']
+        S.profile_shape(profile, profile['artifact_sha256'], S.PINS['cec-lab'])
+        for field, bad in (('profile_name', 'CEC-ORCHARD-FIXED-V2'), ('driver_sha256', '00' * 32),
+                           ('schema', 'old'), ('profile_id_hex', 'private-canary')):
+            changed = copy.deepcopy(profile)
+            changed[field] = bad
+            self.failure('COMPILED_PROFILE_CONTEXT', S.profile_shape, changed, profile['artifact_sha256'], S.PINS['cec-lab'])
+        changed = copy.deepcopy(profile)
+        changed['artifact_sha256'].pop('verification-key.bin')
+        self.failure('COMPILED_PROFILE_CONTEXT', S.profile_shape, changed, profile['artifact_sha256'], S.PINS['cec-lab'])
+
+    def test_input_unknown_fields_old_candidate_and_cpu_bool_refused(self):
+        S.input_shape(self.fx[0])
+        value = copy.deepcopy(self.fx[0]); value['canary'] = 'never-export'
+        self.failure('INPUT_FIELDS', S.input_shape, value)
+        value = copy.deepcopy(self.fx[0]); value['binary_sha256']['engine_guard'] = '00' * 32
+        self.failure('INPUT_NATIVE_AUTHORITY', S.input_shape, value)
+        value = copy.deepcopy(self.fx[0]); value['cpus'] = [True]
+        self.failure('CPU_INPUT', S.input_shape, value)
+        value = copy.deepcopy(self.fx[0]); value['source_sha256']['cec-lab'] = '00' * 32
+        self.failure('INPUT_SOURCE_CENSUS', S.input_shape, value)
+
+    def health(self):
+        profile = self.fx[0]['profile_identity']
+        return {'config_hash_hex': self.fx[1]['config_hash_hex'], 'profile_id_hex': profile['profile_id_hex'],
+                'ready': True, 'signing_halted': False, 'height': 2,
+                'version_hashes': {'node_binary_sha256': self.fx[1]['binaries']['node']['sha256'],
+                                   'cargo_lock_sha256': profile['artifact_sha256']['Cargo.lock'],
+                                   'crypto_profile_sha256': profile['artifact_sha256']['crypto-profile.json'],
+                                   'crypto_lock_sha256': profile['artifact_sha256']['crypto-lock.json']}}
+
+    def test_health_actual_image_context_and_ready_state(self):
+        value = self.health()
+        self.assertTrue(S.health_context(value, self.fx[1], self.fx[0]['profile_identity']))
+        value['ready'] = False
+        self.assertFalse(S.health_context(value, self.fx[1], self.fx[0]['profile_identity']))
+        value['version_hashes']['node_binary_sha256'] = '00' * 32
+        self.failure('HEALTH_IMAGE_OR_PROFILE', S.health_context, value, self.fx[1], self.fx[0]['profile_identity'])
+        value = self.health(); value['config_hash_hex'] = '00' * 32
+        self.failure('HEALTH_CONTEXT', S.health_context, value, self.fx[1], self.fx[0]['profile_identity'])
+
+    def replay(self):
+        summary = {'status': 'VERIFIED_SIGNED_FULL_REPLAY', 'height': 2, 'state_hash_hex': 'aa' * 32,
+                   'root_hex': 'bb' * 32, 'tree_size': 4, 'spent_count': 2, 'issued_atomic': '100',
+                   'burned_atomic': '0', 'native_tip_hex': 'cc' * 32, 'verified_blocks': 2,
+                   'engine_genesis_sha256': self.fx[0]['engine_genesis_sha256']}
+        checkpoint = {'height': 2, 'replay': {'state_hash_hex': summary['state_hash_hex'], 'root_hex': summary['root_hex'],
+                                            'tree_size': 4, 'engine_block_hash_hex': summary['native_tip_hex']}}
+        return summary, checkpoint
+
+    def test_signed_h2_requires_full_replay_and_matching_native_state(self):
+        summary, checkpoint = self.replay()
+        for field, bad in (('status', 'FRAME_ONLY'), ('height', 1), ('verified_blocks', True),
+                           ('engine_genesis_sha256', '00' * 32)):
+            changed = dict(summary); changed[field] = bad
+            self.failure('SIGNED_H2_REPLAY_SCOPE', S.replay_summary, changed, checkpoint, summary['engine_genesis_sha256'])
+        changed = copy.deepcopy(checkpoint); changed['replay']['root_hex'] = 'ff' * 32
+        self.failure('SIGNED_H2_NODE_DISAGREEMENT', S.replay_summary, summary, changed, summary['engine_genesis_sha256'])
+        changed = copy.deepcopy(checkpoint); changed['replay']['engine_block_hash_hex'] = 'ff' * 32
+        self.failure('SIGNED_H2_NATIVE_ID', S.replay_summary, summary, changed, summary['engine_genesis_sha256'])
+
+    def test_public_replay_projection_omits_amounts_spends_and_tree_size(self):
+        summary, checkpoint = self.replay()
+        projection = S.replay_summary(summary, checkpoint, summary['engine_genesis_sha256'])
+        self.assertEqual(set(projection), {'status', 'height', 'verified_blocks', 'state_hash_hex', 'root_hex',
+                                          'native_tip_hex', 'engine_genesis_sha256'})
+        self.assertNotIn('issued_atomic', projection)
+        self.assertNotIn('spent_count', projection)
+
+    def test_fixed_tools_forbid_host_routes_firewall_and_wrong_target(self):
+        for role, arguments in (('client', ['ip', 'route', 'add', 'default', 'via', '172.28.99.1']),
+                                 ('v000', ['ip', 'link', 'set', 'lo', 'down']),
+                                 ('bridge', ['ip', 'address', 'add', '172.28.99.1/24', 'dev', 'br0']),
+                                 ('client', ['iptables', '-F'])):
+            with self.assertRaises(S.Failure):
+                S.validate_tool(role, arguments)
+        targets = {role: {'pid': 200 + index} for index, role in enumerate(S.ROLES)}
+        S.validate_tool('bridge', ['ip', 'link', 'set', 'p4', 'netns', '204'], targets)
+        self.failure('FIXED_MOVE_OWNED_TARGET', S.validate_tool, 'bridge',
+                     ['ip', 'link', 'set', 'p4', 'netns', '1'], targets)
+
+    def test_offload_fixed_interface_headers_preserve_native_features(self):
+        self.assertEqual(S.sha((HERE / 'cec-net-topology.py').read_bytes()), S.PINS['cec-net-topology.py'])
+        S.MODULES['cec-net-topology.py'] = T
+        body = 'rx-checksumming: on\n\tgeneric-receive-offload: off [fixed]\n'
+        for role in ('v000', 'client', 'bridge'):
+            names = [f'b{i}' for i in range(5)] if role == 'bridge' else ['eth0']
+            def reply(observed_role, *arguments):
+                S.validate_tool(observed_role, list(arguments))
+                return (f'Features for {arguments[2]}:\n' + body).encode('ascii')
+            with self.subTest(role=role), patch.object(S, 'tool', side_effect=reply) as query, \
+                 patch.object(T, 'parse_offloads', wraps=T.parse_offloads) as parser:
+                result = S.offloads(role)
+                self.assertEqual([row.args for row in query.call_args_list],
+                                 [(role, 'ethtool', '-k', name) for name in names])
+                self.assertEqual(set(result), set(names))
+                self.assertEqual([row.args for row in parser.call_args_list],
+                                 [('Features for eth0:\n' + body,)] * len(names))
+                for observed in result.values():
+                    self.assertEqual(observed, {'rx-checksumming': {'enabled': True, 'fixed': False},
+                                                'generic-receive-offload': {'enabled': False, 'fixed': True}})
+
+    def test_offload_wrong_interface_header_rejected_before_parser(self):
+        S.MODULES['cec-net-topology.py'] = T
+        for role, header in (('bridge', 'Features for eth0:\n'), ('v000', 'Features for b0:\n'),
+                             ('bridge', 'Features for b1:\n'), ('bridge', 'Features for b0:\r\n'),
+                             ('client', 'Features for eth0-extra:\n')):
+            with self.subTest(role=role, header=header), \
+                 patch.object(S, 'tool', return_value=(header + 'rx-checksumming: on\n').encode()) as query, \
+                 patch.object(T, 'parse_offloads', wraps=T.parse_offloads) as parser:
+                self.failure('OFFLOAD_INTERFACE_HEADER', S.offloads, role)
+                query.assert_called_once_with(role, 'ethtool', '-k', 'b0' if role == 'bridge' else 'eth0')
+                parser.assert_not_called()
+
+    def test_offload_feature_body_validation_remains_strict(self):
+        S.MODULES['cec-net-topology.py'] = T
+        for body, code in (('rx-checksumming: on\nrx-checksumming: off\n', 'OFFLOAD_DUPLICATE'),
+                           ('rx-checksumming: unknown\n', 'OFFLOAD_SHAPE'), ('', 'OFFLOAD_EMPTY')):
+            with self.subTest(code=code), patch.object(S, 'tool', return_value=('Features for b0:\n' + body).encode()):
+                with self.assertRaisesRegex(T.Failure, '^' + code + '$'):
+                    S.offloads('bridge')
+
+    def test_duplicate_json_and_opened_file_bounds(self):
+        self.failure('DUPLICATE_JSON_FIELD', S.parsed, b'{"a":1,"a":2}')
+        path = self.directory / 'public.json'; path.write_bytes(b'{"public":true}'); path.chmod(0o600)
+        self.assertEqual(S.read(path, 32), b'{"public":true}')
+        self.failure('FILE_BOUND', S.read, path, 4)
+        link = self.directory / 'link.json'; link.symlink_to(path)
+        self.failure('CANONICAL_FILE', S.read, link)
+        pipe = self.directory / 'fifo'; os.mkfifo(pipe, 0o600)
+        self.failure('FILE_BOUND', S.read, pipe)
+
+    def test_http_framing_rejects_chunking_duplicate_and_oversize(self):
+        self.assertEqual(S.response_header(b'HTTP/1.1 200 OK\r\ncontent-length: 10', 20), 10)
+        for raw in (b'HTTP/1.1 302 Found\r\ncontent-length: 1',
+                    b'HTTP/1.1 200 OK\r\ncontent-length: 1\r\nContent-Length: 2',
+                    b'HTTP/1.1 200 OK\r\ncontent-length: 100',
+                    b'HTTP/1.1 200 OK\r\ncontent-length: 1\r\ntransfer-encoding: chunked'):
+            with self.assertRaises(S.Failure):
+                S.response_header(raw, 20)
+
+    def fake_child(self, pid=1234567):
+        return types.SimpleNamespace(pid=pid, returncode=None, stdin=None, stdout=None)
+
+    def test_handle_retained_before_first_identity_failure(self):
+        child = self.fake_child()
+        with patch.object(S, 'remaining', return_value=1), patch.object(S.os, 'listdir', return_value=['one']), \
+             patch.object(S.subprocess, 'Popen', return_value=child) as create, \
+             patch.object(S.os, 'pidfd_open', side_effect=OSError('public fixture')):
+            with self.assertRaises(OSError):
+                S.retain('public-child', ['/public/not-executed'])
+        self.assertEqual(create.call_count, 1)
+        self.assertIs(S.OWNED[0]['child'], child)
+        self.assertIsNone(S.OWNED[0]['record']['start_ticks'])
+        self.assertFalse(S.OWNED[0]['record']['reaped'])
+
+    def test_signal_during_creation_does_not_escape_retention(self):
+        child = self.fake_child()
+        def creation(*_args, **_kwargs):
+            S.stopped_signal(signal.SIGTERM, None)
+            return child
+        with patch.object(S, 'now_ns', return_value=0), patch.object(S.os, 'listdir', return_value=['one']), \
+             patch.object(S.subprocess, 'Popen', side_effect=creation), patch.object(S.os, 'pidfd_open', return_value=41), \
+             patch.object(S, 'process', return_value={'parent_pid': os.getpid(), 'start_ticks': 7, 'state': 'S'}), \
+             patch.object(S, 'save'):
+            self.failure('OPERATOR_STOPPED', S.retain, 'public-child', ['/public/not-executed'])
+        self.assertIs(S.OWNED[0]['child'], child)
+        self.assertEqual(S.OWNED[0]['record']['start_ticks'], 7)
+
+    def test_unknown_start_cleanup_uses_unreaped_direct_handle_only(self):
+        child = self.fake_child()
+        item = {'child': child, 'pidfd': None, 'record': {'start_ticks': None, 'reaped': False, 'signals': []}}
+        with patch.object(S, 'exit_observed', return_value=False), patch.object(S, 'owned_identity') as identity, \
+             patch.object(S.os, 'kill') as kill:
+            S.send_signal(item, signal.SIGKILL)
+        identity.assert_not_called()
+        kill.assert_called_once_with(child.pid, signal.SIGKILL)
+        child.returncode = 0
+        with patch.object(S, 'exit_observed', return_value=False), patch.object(S.os, 'kill') as kill:
+            self.failure('UNKNOWN_IDENTITY_ALREADY_REAPED', S.send_signal, item, signal.SIGKILL)
+            kill.assert_not_called()
+
+    def test_changed_known_identity_refuses_before_signal(self):
+        child = self.fake_child()
+        item = {'child': child, 'pidfd': 41, 'record': {'start_ticks': 7, 'reaped': False, 'signals': []}}
+        with patch.object(S, 'exit_observed', return_value=False), \
+             patch.object(S, 'process', return_value={'parent_pid': os.getpid(), 'start_ticks': 8, 'state': 'S'}), \
+             patch.object(S.signal, 'pidfd_send_signal') as send:
+            self.failure('OWNED_CHILD_CHANGED', S.send_signal, item, signal.SIGTERM)
+            send.assert_not_called()
+
+    def test_foreign_disk_record_is_not_adopted_or_signaled(self):
+        run = types.SimpleNamespace(processes=lambda: [{'pid': 1}])
+        with patch.object(S, 'send_signal') as send:
+            self.failure('FOREIGN_OR_CHANGED_PROCESS_RECORD', S.daemon_stop, run, [], False)
+            send.assert_not_called()
+
+    def daemon_fixture(self):
+        rows = []
+        for kind in ('node', 'engine'):
+            for index, role in enumerate(S.VALIDATORS):
+                record = {'operator': role, 'kind': kind, 'pid': 100 + len(rows), 'terminal': None}
+                rows.append({'native_record': record, 'record': {'label': role + '-' + kind, 'reaped': False},
+                             'child': self.fake_child(record['pid'])})
+        run = types.SimpleNamespace(processes=lambda: [row['native_record'] for row in rows],
+                                    save_processes=Mock(), guard_stopped=Mock())
+        return rows, run
+
+    def test_stop_order_keeps_relays_up_through_all_native_exits(self):
+        rows, run = self.daemon_fixture()
+        relay = {'record': {'label': 'forwarder-client', 'reaped': False}}
+        S.OWNED = [relay, *rows]
+        events = []
+        def signal_child(item, number):
+            events.append(('signal', item['record']['label'], number))
+        def terminal(item, _until):
+            events.append(('reap', item['record']['label']))
+            item['record'].update(reaped=True, exit_code=0)
+            return 0
+        with patch.object(S, 'remaining', return_value=10), patch.object(S, 'exit_observed', return_value=False), \
+             patch.object(S, 'send_signal', side_effect=signal_child), patch.object(S, 'reap', side_effect=terminal):
+            S.daemon_stop(run, rows, True)
+        self.assertTrue(all(event[1].endswith('-engine') for event in events[:8]))
+        self.assertTrue(all(event[1].endswith('-node') for event in events[8:]))
+        self.assertEqual(run.guard_stopped.call_count, 4)
+        self.assertFalse(relay['record']['reaped'])
+        self.assertEqual(len([event for event in events if event[0] == 'signal']), 8)
+
+    def test_nonzero_native_exit_is_retained_as_failure(self):
+        rows, run = self.daemon_fixture()
+        S.OWNED = list(rows)
+        def terminal(item, _until):
+            code = 1 if item is rows[-1] else 0
+            item['record'].update(reaped=True, exit_code=code)
+            return code
+        with patch.object(S, 'remaining', return_value=10), patch.object(S, 'send_signal'), \
+             patch.object(S, 'reap', side_effect=terminal):
+            self.failure('NATIVE_ORDINARY_SHUTDOWN_FAILED', S.daemon_stop, run, rows, False)
+        self.assertEqual(rows[-1]['native_record']['exit_code'], 1)
+        self.assertTrue(all(row['record']['reaped'] for row in rows))
+
+    def test_own_namespace_probe_targets_original_abci_only(self):
+        S.PLAN['routes'] = self.fx[-1]
+        channel = Mock(); channel.receive.side_effect = [{'op': 'go'}, {'op': 'stop'}]
+        connection = Mock(); connection.__enter__ = Mock(return_value=connection); connection.__exit__ = Mock(return_value=False)
+        with patch.object(S, 'dropped_probe_role') as role, patch.object(S, 'remaining', return_value=1), \
+             patch.object(S, 'Line', return_value=channel), patch.object(S, 'namespaces', return_value={'net': 42, 'user': 43}), \
+             patch.object(S.socket, 'create_connection', return_value=connection) as connect, patch.object(S.os, 'close') as close:
+            S.probe_main('v002', 91, 92, 'aa' * 32)
+        role.assert_called_once_with('v002', 91, 92, 'aa' * 32)
+        self.assertEqual({call.args[0] for call in close.call_args_list}, {91, 92})
+        self.assertEqual(connect.call_args.args[0], ('127.0.0.1', 24014))
+        self.assertEqual(channel.send.call_args_list[-1].args[0]['endpoint'], self.fx[1]['validators'][2]['abci_address'])
+
+    def probe_fixture(self):
+        namespace = {'net': 4026533907, 'user': 4026533277}
+        descriptors = {kind: {'device': 4, 'inode': inode} for kind, inode in namespace.items()}
+        parent = {'pid': 300, 'start_ticks': 100, 'parent_pid': 299, 'state': 'S'}
+        owner = {'pid': 301, 'start_ticks': 101, 'parent_pid': 300, 'state': 'S'}
+        S.PLAN.update(plan_sha256='ab' * 32, input_sha256='cd' * 32)
+        authority = {'schema': 'cec-namespace-probe-authority-v1', 'role': 'v000',
+                     'plan_sha256': S.PLAN['plan_sha256'], 'input_sha256': S.PLAN['input_sha256'],
+                     'parent': {'pid': 300, 'start_ticks': 100}, 'owner': {'pid': 301, 'start_ticks': 101},
+                     'namespace': namespace, 'descriptors': descriptors}
+        return authority, parent, owner
+
+    @contextlib.contextmanager
+    def leaf_proof(self, authority=None, parent=None, owner=None, caps=None, descriptor_override=None):
+        original, default_parent, default_owner = self.probe_fixture()
+        authority = original if authority is None else authority
+        parent = default_parent if parent is None else parent
+        owner = default_owner if owner is None else owner
+        raw = S.encoded(authority)
+        roles = {'probe-authority-v000.json': raw,
+                 'namespace-v000.json': S.encoded({'role': 'v000', 'owner': original['owner'], 'namespace': original['namespace']}),
+                 'namespace-client.json': S.encoded({'role': 'client', 'owner': original['parent'],
+                                                    'namespace': {'net': 4026533284, 'user': original['namespace']['user']}})}
+        status = {name: '0000000000000000' for name in ('CapInh', 'CapPrm', 'CapEff', 'CapAmb')}
+        status['NoNewPrivs'] = '1'
+        status.update(caps or {})
+        public_status = ('\n'.join(k + ':\t' + v for k, v in status.items()) + '\n').encode()
+        executive = types.SimpleNamespace(namespace_identity=Mock(), small=lambda path, maximum:
+            public_status if path == '/proc/self/status' else ('0::' + S.PLAN['resources']['cgroup']).encode())
+        S.MODULES['cec-net-exec.py'] = executive
+        def info(fd):
+            kind = 'net' if fd in (11, 21) else 'user'
+            row = (descriptor_override or {}).get(fd, original['descriptors'][kind])
+            return types.SimpleNamespace(st_dev=row['device'], st_ino=row['inode'])
+        with patch.object(S, 'read', side_effect=lambda path, *_a: roles[path.name]), \
+             patch.object(S, 'isolated', return_value=original['namespace']), \
+             patch.object(S.os, 'getppid', return_value=300), \
+             patch.object(S, 'process', side_effect=lambda pid: parent if pid == 300 else owner), \
+             patch.object(S.os, 'open', side_effect=lambda path, _flags: 21 if path.endswith('/net') else 22), \
+             patch.object(S.os, 'fstat', side_effect=info), patch.object(S.os, 'close') as close:
+            yield S.sha(raw), close, executive
+
+    def test_dropped_probe_descriptor_identity_passes_without_holder_ns_dereference(self):
+        with self.leaf_proof() as (pin, close, executive), \
+             patch.object(S, 'own_role', side_effect=S.Failure('ROLE_OWNER_CHANGED')) as legacy, \
+             patch.object(S, 'namespaces', side_effect=AssertionError('no cross-process namespace reads')):
+            record = S.dropped_probe_role('v000', 11, 12, pin)
+        self.assertEqual(record['owner'], {'pid': 301, 'start_ticks': 101})
+        legacy.assert_not_called()
+        self.assertEqual({call.args[0] for call in close.call_args_list}, {21, 22})
+        self.assertEqual(executive.namespace_identity.call_count, 4)
+
+    def test_original_strict_role_still_refuses_observed_wrong_namespace_values(self):
+        authority, _, owner = self.probe_fixture()
+        record = {'role': 'v000', 'owner': authority['owner'], 'namespace': authority['namespace']}
+        with patch.object(S, 'read', return_value=S.encoded(record)), \
+             patch.object(S, 'isolated', return_value=authority['namespace']), patch.object(S, 'process', return_value=owner), \
+             patch.object(S, 'namespaces', return_value={'net': 35347878, 'user': 35347878}):
+            self.failure('ROLE_OWNER_CHANGED', S.own_role, 'v000')
+
+    def test_probe_wrong_role_context_or_authority_hash_refused(self):
+        authority, _, _ = self.probe_fixture()
+        for field, value in (('role', 'v001'), ('plan_sha256', 'ef' * 32), ('input_sha256', 'ef' * 32), ('schema', 'other')):
+            changed = copy.deepcopy(authority); changed[field] = value
+            with self.subTest(field=field), self.leaf_proof(authority=changed) as (pin, _, _):
+                self.failure('PROBE_AUTHORITY_CONTEXT', S.dropped_probe_role, 'v000', 11, 12, pin)
+        with self.leaf_proof() as (pin, _, _):
+            self.failure('PROBE_AUTHORITY_PIN', S.dropped_probe_role, 'v000', 11, 12, '00' * 32)
+            self.failure('PROBE_AUTHORITY_ARGUMENT', S.dropped_probe_role, 'client', 11, 12, pin)
+
+    def test_probe_changed_parent_holder_start_and_dead_holder_refused(self):
+        _, parent, owner = self.probe_fixture()
+        cases = ({'parent': {**parent, 'start_ticks': 999}}, {'parent': {**parent, 'state': 'Z'}},
+                 {'owner': {**owner, 'start_ticks': 999}}, {'owner': {**owner, 'parent_pid': 999}},
+                 {'owner': {**owner, 'state': 'Z'}})
+        for case in cases:
+            with self.subTest(case=case), self.leaf_proof(**case) as (pin, _, _):
+                self.failure('PROBE_PARENT_OR_HOLDER_CHANGED', S.dropped_probe_role, 'v000', 11, 12, pin)
+
+    def test_probe_nonzero_capabilities_or_missing_no_new_privileges_refused(self):
+        for key in ('CapInh', 'CapPrm', 'CapEff', 'CapAmb', 'NoNewPrivs'):
+            with self.subTest(key=key), self.leaf_proof(caps={key: '0' if key == 'NoNewPrivs' else '0000000000000001'}) as (pin, _, _):
+                self.failure('PROBE_DROPPED_CAPABILITIES_REQUIRED', S.dropped_probe_role, 'v000', 11, 12, pin)
+
+    def test_probe_wrong_namespace_descriptor_or_ordinary_fd_refused(self):
+        for fd in (11, 12, 21, 22):
+            with self.subTest(fd=fd), self.leaf_proof(descriptor_override={fd: {'device': 4, 'inode': 123}}) as (pin, _, _):
+                self.failure('PROBE_DESCRIPTOR_SELF_MISMATCH', S.dropped_probe_role, 'v000', 11, 12, pin)
+        with self.leaf_proof() as (pin, _, executive):
+            executive.namespace_identity.side_effect = OSError(errno.ENOTTY, 'public fixed non-nsfs fixture')
+            with self.assertRaises(OSError) as caught:
+                S.dropped_probe_role('v000', 11, 12, pin)
+            self.assertEqual(caught.exception.errno, errno.ENOTTY)
+            self.failure('PROBE_AUTHORITY_ARGUMENT', S.dropped_probe_role, 'v000', 11, 11, pin)
+
+    def test_probe_closes_witnesses_on_authority_failure_before_ready_or_socket(self):
+        with patch.object(S, 'dropped_probe_role', side_effect=S.Failure('PROBE_PARENT_OR_HOLDER_CHANGED')), \
+             patch.object(S.os, 'close') as close, patch.object(S, 'Line') as channel, \
+             patch.object(S.socket, 'create_connection') as connect:
+            self.failure('PROBE_PARENT_OR_HOLDER_CHANGED', S.probe_main, 'v000', 11, 12, 'ab' * 32)
+        self.assertEqual({call.args[0] for call in close.call_args_list}, {11, 12})
+        channel.assert_not_called(); connect.assert_not_called()
+
+    @contextlib.contextmanager
+    def retained_holder(self, ready=True, owner_user_inode=None):
+        authority, _, owner = self.probe_fixture()
+        item = {'record': {'label': 'holder-v000'}, 'pidfd': 9}
+        S.OWNED = [item]
+        record = {'role': 'v000', 'owner': authority['owner'], 'namespace': authority['namespace']}
+        executive = types.SimpleNamespace(namespace_identity=Mock())
+        S.MODULES['cec-net-exec.py'] = executive
+        def info(fd):
+            inode = authority['namespace']['net'] if fd == 11 else authority['namespace']['user']
+            if fd == 13 and owner_user_inode is not None:
+                inode = owner_user_inode
+            return types.SimpleNamespace(st_dev=4, st_ino=inode)
+        def path_stat(path):
+            return types.SimpleNamespace(st_dev=4, st_ino=authority['namespace'][path.name])
+        with patch.object(S, 'own_role'), patch.object(S, 'owned_identity', return_value=owner) as identity, \
+             patch.object(S.select, 'select', return_value=([] if ready else [9], [], [])), \
+             patch.object(S, 'read', return_value=S.encoded(record)), patch.object(S, 'namespaces', return_value=authority['namespace']), \
+             patch.object(S.Path, 'stat', path_stat), patch.object(S.os, 'fstat', side_effect=info), \
+             patch.object(S.fcntl, 'ioctl', return_value=13), patch.object(S.os, 'close') as close:
+            yield item, identity, close
+
+    def test_coordinator_requires_exact_retained_live_holder_and_user_namespace(self):
+        with self.retained_holder() as (item, identity, close):
+            value = S.probe_holder('v000', item, 11, 12)
+            self.assertEqual(value['owner'], {'pid': 301, 'start_ticks': 101})
+            self.assertEqual(identity.call_count, 2)
+            close.assert_called_once_with(13)
+            self.failure('PROBE_RETAINED_HOLDER_REQUIRED', S.probe_holder, 'v000', dict(item), 11, 12)
+            self.failure('PROBE_RETAINED_HOLDER_REQUIRED', S.probe_holder, 'v001', item, 11, 12)
+        with self.retained_holder(ready=False) as (item, _, _):
+            self.failure('PROBE_HOLDER_EXITED', S.probe_holder, 'v000', item, 11, 12)
+        with self.retained_holder(owner_user_inode=123) as (item, _, close):
+            self.failure('PROBE_NETWORK_USER_NAMESPACE', S.probe_holder, 'v000', item, 11, 12)
+            close.assert_called_once_with(13)
+
+    def test_probe_parent_closes_duplicate_witnesses_when_spawn_fails(self):
+        authority, parent, _ = self.probe_fixture()
+        S.PLAN['input'] = self.fx[0]
+        context = {k: authority[k] for k in ('owner', 'namespace', 'descriptors')}
+        with patch.object(S, 'probe_holder', return_value=context), patch.object(S, 'process', return_value=parent), \
+             patch.object(S, 'new_file'), patch.object(S.os, 'dup', side_effect=[31, 32]), \
+             patch.object(S.os, 'close') as close, patch.object(S, 'start_exec', side_effect=S.Failure('CONTROL_EOF')) as start:
+            self.failure('CONTROL_EOF', S.start_probe, 'v000', {}, 11, 12)
+        self.assertEqual({call.args[0] for call in close.call_args_list}, {31, 32})
+        self.assertEqual(start.call_args.kwargs['witness_fds'], (31, 32))
+        self.assertEqual(start.call_args.args[3][-4:-1], ['v000', '31', '32'])
+
+    def test_probe_witness_exec_allowlist_refuses_extra_or_unbound_descriptors(self):
+        rows = [('v000-node', ('a',), (31, 32)),
+                ('abci-probe-v000', ['v000', '31', '32', 'ab' * 32], (31, 32, 33)),
+                ('abci-probe-v000', ['v001', '31', '32', 'ab' * 32], (31, 32)),
+                ('abci-probe-v000', ['v000', '31', '31', 'ab' * 32], (31, 31))]
+        with patch.object(S, 'retain') as retain:
+            for label, argv, fds in rows:
+                with self.subTest(label=label, fds=fds):
+                    self.failure('PROBE_WITNESS_EXEC_ALLOWLIST', S.start_exec,
+                                 label, 11, 12, argv, 'ab' * 32, True, fds)
+        retain.assert_not_called()
+
+    def test_probe_changed_self_namespace_or_service_refused(self):
+        with self.leaf_proof() as (pin, _, _), patch.object(S, 'isolated', return_value={'net': 1, 'user': 2}):
+            self.failure('PROBE_SELF_CONTEXT', S.dropped_probe_role, 'v000', 11, 12, pin)
+        with self.leaf_proof() as (pin, _, executive):
+            executive.small = lambda *_a: b'0::/foreign-cgroup'
+            self.failure('PROBE_PARENT_OR_HOLDER_CGROUP', S.dropped_probe_role, 'v000', 11, 12, pin)
+
+    def test_original_deadline_and_auxiliary_cleanup_window_are_separate(self):
+        with patch.object(S, 'now_ns', return_value=1001 * 10**9):
+            self.failure('CONTROLLER_DEADLINE', S.remaining, 100)
+            S.AUXILIARY = True
+            self.assertEqual(S.remaining(100), 44)
+            S.STOP = True
+            self.failure('OPERATOR_STOPPED', S.remaining, 1)
+            S.CLEANING, S.CLEANUP_UNTIL_NS = True, 1002 * 10**9
+            self.assertEqual(S.remaining(100), 1)
+
+    def test_both_readiness_loops_propagate_fatal_gates_and_save_observations(self):
+        S.PLAN['input'] = self.fx[0]
+        run = types.SimpleNamespace(path=self.directory, manifest=self.fx[1])
+        codes = ('OPERATOR_STOPPED', 'CONTROLLER_DEADLINE', 'CHILD_LOG_BOUND',
+                 'TOTAL_CHILD_LOG_BOUND', 'HTTP_HEADER_DUPLICATE', 'HEALTH_CONTEXT')
+        for function in (S.fresh_node_heads, S.signed_h2):
+            for code in codes:
+                with self.subTest(function=function.__name__, code=code), \
+                     patch.object(S, 'remaining', return_value=10), patch.object(S, 'daemons_live'), \
+                     patch.object(S, 'immutable_json', return_value=self.fx[2]), \
+                     patch.object(S, 'request', side_effect=S.Failure(code)) as request, patch.object(S, 'save') as save:
+                    self.failure(code, function, run, [])
+                    request.assert_called_once()
+                    save.assert_called_once()
+                    observation = save.call_args.args[1]
+                    self.assertEqual(observation['failure'], code)
+                    self.assertEqual(observation['polls'][0]['failure'], code)
+                    self.assertFalse(observation['polls'][0]['retryable'])
+
+    def test_connection_refused_errno_retries_then_retains_valid_h0(self):
+        S.PLAN['input'] = self.fx[0]
+        run = types.SimpleNamespace(path=self.directory, manifest=self.fx[1])
+        value = self.health()
+        value.update(height=0, state_hash_hex='aa' * 32, reserve_count=0, backlog=0)
+        calls = 0
+        def query(*_args):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ConnectionRefusedError(errno.ECONNREFUSED, 'public refused-connection fixture')
+            return copy.deepcopy(value)
+        with patch.object(S, 'remaining', return_value=10), \
+             patch.object(S, 'immutable_json', return_value=self.fx[2]), \
+             patch.object(S, 'request', side_effect=query), patch.object(S.time, 'sleep'), patch.object(S, 'save') as save:
+            S.fresh_node_heads(run, [])
+        self.assertEqual(calls, 5)
+        observation = save.call_args.args[1]
+        self.assertIsNone(observation['failure'])
+        self.assertEqual(set(observation['final']), set(S.VALIDATORS))
+        self.assertEqual(observation['polls'][0]['failure'], 'API_CONNECTION_REFUSED')
+        self.assertTrue(observation['polls'][0]['retryable'])
+
+    def test_request_projects_connect_ex_refusal_and_closes_owned_socket(self):
+        S.PLAN['routes'] = self.fx[-1]
+        stream = Mock()
+        stream.connect_ex.return_value = errno.ECONNREFUSED
+        with patch.object(S, 'own_role'), patch.object(S.socket, 'socket', return_value=stream):
+            self.failure('API_CONNECTION_REFUSED', S.request, self.fx[-1]['roster'][0]['api'],
+                         {'operation': 'get_health'}, S.time.monotonic() + 2)
+        stream.connect_ex.assert_called_once_with(('127.0.0.1', 24003))
+        stream.close.assert_called_once()
+        stream = Mock()
+        stream.connect_ex.return_value = 0
+        stream.send.side_effect = len
+        stream.recv.side_effect = [b'HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n{', b'']
+        with patch.object(S, 'own_role'), patch.object(S.socket, 'socket', return_value=stream), \
+             patch.object(S, 'remaining', return_value=1), patch.object(S, 'check_logs'), \
+             patch.object(S.select, 'select', side_effect=lambda readers, writers, _errors, _timeout: (readers, writers, [])):
+            self.failure('HTTP_TRUNCATED_RESPONSE', S.request, self.fx[-1]['roster'][0]['api'],
+                         {'operation': 'get_health'}, S.time.monotonic() + 2)
+        stream.close.assert_called_once()
+
+    def test_transient_api_classification_never_includes_arbitrary_rejection(self):
+        for code in ('API_CONNECTION_REFUSED', 'API_PREMATURE_EOF', 'API_DEADLINE', 'API_BUSY', 'API_UNAVAILABLE', 'API_NOT_READY'):
+            self.assertEqual(S.transient_api(S.Failure(code)), code)
+        for code in ('API_REJECTED', 'API_ENVELOPE', 'HTTP_LENGTH', 'HTTP_TRUNCATED_RESPONSE', 'OWNED_CHILD_CHANGED', 'JSON_ENCODING'):
+            self.assertIsNone(S.transient_api(S.Failure(code)))
+        self.assertIsNone(S.transient_api(OSError(errno.EMFILE, 'public resource fixture')))
+        self.assertEqual(S.transient_api(ConnectionResetError(errno.ECONNRESET, 'public transport fixture')), 'API_CONNECTION_RESET')
+
+    def test_observation_write_failure_preserves_primary_and_records_secondary(self):
+        S.PLAN['input'] = self.fx[0]
+        run = types.SimpleNamespace(path=self.directory, manifest=self.fx[1])
+        with patch.object(S, 'remaining', return_value=10), patch.object(S, 'daemons_live'), \
+             patch.object(S, 'request', side_effect=S.Failure('OPERATOR_STOPPED')), \
+             patch.object(S, 'save', side_effect=OSError('public write fixture')):
+            self.failure('OPERATOR_STOPPED', S.signed_h2, run, [])
+            self.assertEqual(S.READINESS_EVIDENCE_FAILURES, ['READINESS_EVIDENCE_PERSIST_FAILED'])
+            self.failure('READINESS_EVIDENCE_PERSIST_FAILED', S.persist_readiness, 'readiness-private.json', {}, None)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
