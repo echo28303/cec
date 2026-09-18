@@ -22,7 +22,7 @@ import time
 import types
 
 SELF = Path(__file__).resolve()
-BASE_SHA = 'a3ac1062481fd75c0b0a9d4837e93357bf85908229e431a53adeb7ce8ad7607b'
+BASE_SHA = '5e01d1e7d27b5ee7df0526c8f45aa1bd646129544b71ed03e96a41d1a2e9d068'
 PINS = {
     'cec-bench-sequential.py': '00decfc4961a6c873299ef6225e68410557a260c2585189e351d7c569b847450',
     'cec-benchmark-summary.py': '4ea8e0935b0580beafc7280418241ee4be784abbf7f370e5eecd98f3458ecae2',
