@@ -32,7 +32,7 @@ import time
 
 SOURCES = {
     'ironwood-native-namespace-smoke.py': 'a3ac1062481fd75c0b0a9d4837e93357bf85908229e431a53adeb7ce8ad7607b',
-    'cec-net-delivery-gate.py': '3806e9efaee3bc3eaca3756e20be70d7ba47ee0deee6a4146c7fb671843e16f0',
+    'cec-net-delivery-gate.py': '99b2904bbb580c45508df1cb6908e570895c75a2a83374c96ae9f02be7326cda',
     'cec-net-forwarder.py': '71260d5f5645c6fe4533926f85246f960e09defaad222813352ee81d597ebc9e',
     'cec-net-routing.py': '4c430aed5a380acdcdc482ae1a8064b437bafe5eff816813bf9fc40a549418d1',
 }
@@ -206,6 +206,7 @@ class DeliverySession:
         self.net_fds, self.user_fd = dict(net_fds), user_fd
         self.items, self.inputs, self.ready, self.results, self.cleanup_rows = {}, {}, {}, {}, []
         self.started = self.stopped = False
+        self.release_raw = self.release_evidence = None
         self.plan_raw = S.encoded(S.PLAN)
         self.source_files = {name: S.DIRECTORY / 'source' / name for name in self.value['sources']}
         need(set(before) >= set(ROLES) and set(net_fds) == set(ROLES), 'DELIVERY_ROLE_CENSUS')
@@ -240,6 +241,12 @@ class DeliverySession:
         for role, raw in self.ready.items():
             need(S.read(S.DIRECTORY / ('delivery-' + role + '-ready.json'), LIMIT) == raw,
                  'DELIVERY_READY_CHANGED')
+        if self.release_raw is not None:
+            need(S.read(S.DIRECTORY / 'delivery-v000-release.json', LIMIT) == self.release_raw,
+                 'DELIVERY_RELEASE_CHANGED')
+        if self.release_evidence is not None:
+            need(S.read(S.DIRECTORY / 'delivery-release-evidence.json', LIMIT) == self.release_evidence,
+                 'DELIVERY_RELEASE_EVIDENCE_CHANGED')
         S.remaining()
 
     def __enter__(self):
@@ -305,12 +312,102 @@ class DeliverySession:
                 self.check_unchanged()
             need(len(self.items) == 5 and S.now_ns() < self.value['ready_ns'], 'DELIVERY_READY_DEADLINE')
 
+    def live_children(self):
+        need(tuple(self.items) == ROLES, 'DELIVERY_LIVE_CENSUS')
+        for item in self.items.values():
+            need(any(item is retained for retained in self.S.OWNED), 'DELIVERY_LOST_RETAINED_HANDLE')
+            self.S.owned_identity(item, True)
+
+    def await_release(self):
+        """Retain one actual transition while all five forwarders stay live.
+
+        Returns the adapter input/context join and immutable evidence hash. The
+        caller must authenticate its separate observer declaration/context and
+        map them explicitly; the adapter cannot authenticate native identities.
+        Any failure aborts the exclusive runtime, even if called without `with`.
+        """
+        try:
+            return self._await_release()
+        except BaseException as error:
+            self.abort(error)
+            raise
+
+    def _await_release(self):
+        S = self.S
+        need(self.started and not self.stopped and self.release_raw is None,
+             'DELIVERY_RELEASE_ONCE')
+        with S.deadline_scope(self.value['end_ns']):
+            self.check_unchanged()
+            self.live_children()
+            item = self.items['v000']
+            row = item['line'].receive(S.remaining(1200))
+            observed = S.now_ns()
+            self.release_raw = S.encoded(row)
+            S.new_file(S.DIRECTORY / 'delivery-v000-release.json', self.release_raw)
+            self.live_children()
+            _, raw, base, _, gate = self.inputs['v000']
+            fixed = {'schema': 'cec-fixed-cec-delivery-gate-release-v1',
+                'input_sha256': sha(raw), 'participant': 'v000', 'namespace': base['namespace'],
+                'context': base['plan']['context'],
+                'process': {'pid': item['child'].pid, 'start_ticks': item['record']['start_ticks'],
+                            'boot_id': gate.clock[0]},
+                'gate_declaration_sha256': gate.declaration_sha256,
+                'route_plan_sha256': gate.plan_sha256, 'context_sha256': gate.context_sha256,
+                'route_indices': list(gate.route_indices), 'clock': self.value['clock'],
+                'start_ns': gate.start_ns, 'scheduled_release_ns': gate.release_ns,
+                'end_ns': gate.end_ns, 'release_count': 1}
+            need(type(row) is dict and set(row) == {*fixed, 'actual_release_ns', 'events', 'blocked_connections'}
+                 and S.encoded({k: row[k] for k in fixed}) == S.encoded(fixed),
+                 'DELIVERY_RELEASE_EVENT_IDENTITY')
+            released = row['actual_release_ns']
+            need(S.integer(released, gate.release_ns, gate.end_ns - 1)
+                 and released <= observed < gate.end_ns, 'DELIVERY_LIVE_RELEASE_TIME')
+            need(type(row['events']) is list and len(row['events']) == 2
+                 and type(row['events'][0]) is dict and set(row['events'][0]) == {'event', 'observed_ns'}
+                 and row['events'][0]['event'] == 'ARMED'
+                 and S.integer(row['events'][0]['observed_ns'], gate.start_ns, gate.release_ns - 1)
+                 and S.encoded(row['events'][1]) == S.encoded({'event': 'RELEASED', 'observed_ns': released}),
+                 'DELIVERY_LIVE_RELEASE_EVENTS')
+            connections = row['blocked_connections']
+            need(type(connections) is list and 1 <= len(connections) <= gate.max_connections,
+                 'DELIVERY_LIVE_BLOCK_CENSUS')
+            seen, covered = set(), set()
+            for c in connections:
+                need(type(c) is dict and set(c) == {'id', 'route_index', 'accepted_ns', 'phase',
+                     'paired', 'disposition', 'closed', 'closed_ns'}
+                     and S.integer(c['id'], 1, gate.max_connections) and c['id'] not in seen
+                     and S.integer(c['route_index'], 0, len(base['plan']['routes']) - 1)
+                     and c['route_index'] in gate.route_indices and c['phase'] == 'BLOCKED'
+                     and c['paired'] is False and c['closed'] is True
+                     and c['disposition'] in ('GATE_BLOCKED_WITHOUT_PAYLOAD_READ', 'PEER_REJECTED')
+                     and S.integer(c['accepted_ns'], gate.start_ns, released)
+                     and S.integer(c['closed_ns'], c['accepted_ns'], released), 'DELIVERY_LIVE_BLOCK_IDENTITY')
+                seen.add(c['id'])
+                if c['disposition'] == 'GATE_BLOCKED_WITHOUT_PAYLOAD_READ':
+                    covered.add(c['route_index'])
+            need([c['id'] for c in connections] == sorted(seen)
+                 and covered == set(gate.route_indices), 'DELIVERY_LIVE_EACH_ROUTE_BLOCK_REQUIRED')
+            evidence = {'schema': 'cec-publication-delivery-release-evidence-v1',
+                'input_sha256': self.input_sha, 'sources': self.value['sources'],
+                'runtime_plan_sha256': self.value['runtime_plan_sha256'],
+                'route_plan_sha256': self.value['route_plan_sha256'], 'context': self.value['context'],
+                'observed_ns': observed, 'gate_event': row}
+            self.release_evidence = S.encoded(evidence)
+            S.new_file(S.DIRECTORY / 'delivery-release-evidence.json', self.release_evidence)
+            self.check_unchanged()
+            return {'input_sha256': self.input_sha, 'context': S.parsed(S.encoded(self.value['context'])),
+                    'scheduled_release_ns': gate.release_ns, 'actual_release_ns': released,
+                    'evidence_sha256': sha(self.release_evidence)}
+
     def stop(self):
         S = self.S
         need(self.started and not self.stopped and tuple(self.items) == ROLES, 'DELIVERY_STOP_STATE')
         with S.deadline_scope(self.value['end_ns']):
             self.check_unchanged()
             need(S.now_ns() >= self.value['release_ns'], 'DELIVERY_STOP_BEFORE_RELEASE')
+            if self.release_raw is None:
+                self._await_release()
+            need(self.release_evidence is not None, 'DELIVERY_RELEASE_NOT_AUTHENTICATED')
             until = time.monotonic() + S.remaining(6)
             for item in self.items.values():
                 need(any(item is retained for retained in S.OWNED), 'DELIVERY_LOST_RETAINED_HANDLE')
@@ -323,7 +420,18 @@ class DeliverySession:
                 self.results[role] = S.encoded(row)
                 S.new_file(S.DIRECTORY / ('delivery-' + role + '-result.json'), self.results[role])
                 validate_result(S, self.G, self.F, row, base, sha(raw), routes, policy)
+                if role == 'v000':
+                    live = S.parsed(self.release_raw, LIMIT)
+                    final = row['gate']
+                    need(S.encoded(live['actual_release_ns']) == S.encoded(final['actual_release_ns'])
+                         and S.encoded(live['events']) == S.encoded(final['events'])
+                         and S.encoded(live['blocked_connections']) == S.encoded([
+                             c for c in final['connections'] if c['route_index'] in policy.route_indices
+                             and c['phase'] == 'BLOCKED']), 'DELIVERY_RELEASE_RESULT_MISMATCH')
                 need(S.reap(item, until) == 0 and item['record']['identity_absent'], 'DELIVERY_TERMINAL_CHILD')
+            for item in self.items.values():
+                need(not item['line'].raw and not os.read(item['line'].reader, LIMIT + 1),
+                     'DELIVERY_EXTRA_CONTROL_RECORD')
             self.check_unchanged()
             for role, raw in self.results.items():
                 need(S.read(S.DIRECTORY / ('delivery-' + role + '-result.json'), LIMIT) == raw, 'DELIVERY_RESULT_CHANGED')
@@ -346,10 +454,11 @@ class DeliverySession:
         checks, before any R1 fault/recovery acceptance. The forwarding session's
         ordinary stop result only establishes the forwarding lifecycle.
         """
-        need(self.stopped and self.S.integer(node_ready_ns, self.value['start_ns'],
+        need(self.release_evidence is not None and self.S.integer(node_ready_ns, self.value['start_ns'],
              self.value['release_ns'] - 1), 'DELIVERY_NODE_READINESS_BOUND')
-        row = self.S.parsed(self.results['v000'], LIMIT)
-        observed = {c['route_index'] for c in row['gate']['connections']
+        self.check_unchanged()
+        row = self.S.parsed(self.release_raw, LIMIT)
+        observed = {c['route_index'] for c in row['blocked_connections']
                     if c['disposition'] == 'GATE_BLOCKED_WITHOUT_PAYLOAD_READ'
                     and c['phase'] == 'BLOCKED' and node_ready_ns <= c['accepted_ns'] < self.value['release_ns']}
         need(observed == set(self.value['route_indices']), 'DELIVERY_POST_READINESS_EACH_ROUTE_BLOCK_REQUIRED')

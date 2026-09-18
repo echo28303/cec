@@ -49,7 +49,7 @@ import time
 import types
 
 ORIGINAL_SHA256 = '10bb587e5924850ff0be8c474386c502f797772779828e089fbb8f81edf725cb'
-DELIVERY_SHA256 = 'af791b5472e69db61da941c2c0f2160fd1582b1532a360f549a2f6377a01e060'
+DELIVERY_SHA256 = '868479b2bab11e1bf0eab7311c2fb43b5d1c6b69bee138a7e77739f93ef1a84b'
 ROLES = ('v000', 'v001', 'v002', 'v003')
 KINDS = ('payment', 'reservation_certificate', 'publish_vote', 'receipt')
 NS = 10**9
@@ -127,8 +127,8 @@ class PrivateEvidence:
 
     def close(self):
         if self.fd is not None:
-            os.close(self.fd)
-            self.fd = None
+            fd, self.fd = self.fd, None
+            os.close(fd)
 
 
 class Scope:
@@ -153,6 +153,7 @@ class Scope:
         self.sink.write(path.name, raw)
 
     def call_artifact(self, operator, tx, kind):
+        need(not self.owner.closed and self.sink.fd is not None, 'EVIDENCE_CLOSED')
         need(tx == self.owner.tx and operator['operator_id'] in ROLES and kind in KINDS,
              'ARTIFACT_QUERY_IDENTITY')
         need(self.api_count < self.max_calls, 'ARTIFACT_CALL_BUDGET')
@@ -235,6 +236,7 @@ class Observer:
         self.input_sha256 = declaration_sha256
         self.seen, self.scopes = {}, []
         self.state = 'NEW'
+        self.closed = False
         self.original_error = None
         self.report = {'schema': 'cec-publication-recovery-result-v1',
             'input_sha256': declaration_sha256, 'scope': 'availability_only_no_finality',
@@ -286,11 +288,13 @@ class Observer:
         self.seen[key] = raw
 
     def scope(self, name, deadline, calls, byte_limit):
+        need(not self.closed and self.sink.fd is not None, 'EVIDENCE_CLOSED')
         result = Scope(self, name, deadline, calls, byte_limit)
         self.scopes.append(result)
         return result
 
     def pre_release(self):
+        need(not self.closed and self.sink.fd is not None, 'EVIDENCE_CLOSED')
         need(self.state == 'NEW', 'PRE_RELEASE_ORDER')
         self.state = 'PRE_RUNNING'
         scope = self.scope('pre-release', self.value['pre_deadline_ns'], 16, 2 * 1024**2)
@@ -313,6 +317,7 @@ class Observer:
             raise
 
     def post_release(self, authenticated_release):
+        need(not self.closed and self.sink.fd is not None, 'EVIDENCE_CLOSED')
         need(self.state == 'PRE_DONE', 'POST_RELEASE_ORDER')
         need(type(authenticated_release) is dict and set(authenticated_release) ==
              {'input_sha256', 'context', 'scheduled_release_ns', 'actual_release_ns', 'evidence_sha256'}
@@ -392,6 +397,9 @@ class Observer:
         need(self.report['original'].get('status') == 'PASS', 'ORIGINAL_NOT_PASS')
 
     def close(self):
+        # Revoke work before any fallible descriptor close, even on NEW.
+        self.closed = True
+        self.state = 'CLOSED'
         errors = []
         for sink in [*(scope.sink for scope in self.scopes), self.sink]:
             try:
@@ -403,6 +411,7 @@ class Observer:
             raise errors[0]
 
     def __enter__(self):
+        need(not self.closed and self.sink.fd is not None, 'EVIDENCE_CLOSED')
         return self
 
     def __exit__(self, kind, error, traceback):

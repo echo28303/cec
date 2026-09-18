@@ -121,6 +121,43 @@ class Tests(unittest.TestCase):
             operation()
         self.assertEqual(caught.exception.args, (code,))
 
+    def test_closed_new_observer_rejects_before_scope_or_request(self):
+        f = self.fixture()
+        f.observer.close()
+        before = sorted(str(p.relative_to(f.observer.directory)) for p in f.observer.directory.rglob('*'))
+        self.assertCode('EVIDENCE_CLOSED', f.observer.pre_release)
+        self.assertCode('EVIDENCE_CLOSED', f.observer.__enter__)
+        self.assertEqual(f.calls, [])
+        self.assertEqual(f.observer.state, 'CLOSED')
+        self.assertEqual(before, sorted(str(p.relative_to(f.observer.directory)) for p in f.observer.directory.rglob('*')))
+
+    def test_close_failure_revokes_work_before_descriptor_close(self):
+        f = self.fixture()
+        original = f.observer.sink.close
+        error = OSError('PUBLIC_CLOSE_FAILURE')
+        def fail():
+            self.assertTrue(f.observer.closed)
+            self.assertEqual(f.observer.state, 'CLOSED')
+            raise error
+        f.observer.sink.close = fail
+        try:
+            with self.assertRaises(OSError) as caught:
+                f.observer.close()
+            self.assertIs(caught.exception, error)
+            self.assertCode('EVIDENCE_CLOSED', f.observer.pre_release)
+            self.assertCode('EVIDENCE_CLOSED', lambda: f.observer.post_release({}))
+            self.assertEqual(f.calls, [])
+        finally:
+            f.observer.sink.close = original
+            f.observer.close()
+
+    def test_closed_existing_scope_cannot_request(self):
+        f = self.fixture()
+        scope = f.observer.scope('held', 90 * M.NS, 16, M.BYTE_LIMIT)
+        f.observer.close()
+        self.assertCode('EVIDENCE_CLOSED', scope.census)
+        self.assertEqual(f.calls, [])
+
     def test_exact_prefix_and_separate_original_recovery_pass(self):
         f = self.fixture()
         before = f.observer.pre_release()

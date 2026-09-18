@@ -96,7 +96,27 @@ def public_child(input_path, expected, behavior):
     for listener in reservations:
         listener.close()
     until = time.monotonic() + 10
-    forwarder = (G.gate_class(F)(local, base['plan']['limits'], until, policy, drain_seconds=.05)
+    def released_event(gate_instance):
+        row = G.release_record(gate_instance, expected, base)
+        if behavior == 'missing-release':
+            return
+        if behavior == 'wrong-release-identity':
+            row['process']['start_ticks'] += 1
+        if behavior == 'wrong-release-route':
+            row['route_indices'] = []
+        if behavior == 'wrong-release-source':
+            row['input_sha256'] = '00' * 32
+        if behavior == 'late-release':
+            row['actual_release_ns'] = policy.end_ns
+        if behavior == 'wrong-release-time':
+            row['actual_release_ns'] = policy.release_ns - 1
+        if behavior == 'missing-live-route':
+            row['blocked_connections'].pop()
+        print(S.encoded(row).decode(), end='', flush=True)
+        if behavior == 'duplicate-release':
+            print(S.encoded(row).decode(), end='', flush=True)
+    forwarder = (G.gate_class(F)(local, base['plan']['limits'], until, policy, drain_seconds=.05,
+                                release_event=released_event)
                  if gate else F.Forwarder(local, base['plan']['limits'], until, drain_seconds=.05))
     stopping = False
     def stop(_sig, _frame):
@@ -137,9 +157,14 @@ def public_child(input_path, expected, behavior):
                   external_process_closeout='CALLER_REQUIRED')
     if gate:
         result.update(forwarder_source_sha256=G.FORWARDER_SHA256, routing_source_sha256=G.ROUTING_SHA256)
+    if gate and behavior == 'mismatched-final-release':
+        result['gate']['actual_release_ns'] += 1
+        result['gate']['events'][1]['observed_ns'] += 1
     if behavior == 'bad-result':
         result['context']['run_id'] = 'ff' * 16
     print(S.encoded(result).decode(), end='', flush=True)
+    if behavior == 'extra-after-result':
+        print(S.encoded({'extra': 'PUBLIC'}).decode(), end='', flush=True)
     return 0 if result['status'] == 'STOPPED' else 1
 
 
@@ -227,7 +252,15 @@ class Adapter(unittest.TestCase):
         with patch.object(S, 'start_exec', side_effect=self.launch):
             with self.session() as session:
                 self.assertEqual(self.launched, ['delivery-' + role for role in A.ROLES])
-                self.released()
+                release = session.await_release()
+                self.assertEqual(release['input_sha256'], session.input_sha)
+                self.assertGreaterEqual(release['actual_release_ns'], self.value['release_ns'])
+                self.assertEqual(release['evidence_sha256'], A.sha(session.release_evidence))
+                session.live_children()
+                self.assertEqual(session.results, {})
+                self.assertFalse(session.stopped)
+                self.assertEqual(session.require_post_readiness_failures(self.value['start_ns'])['route_indices'],
+                                 self.value['route_indices'])
         self.assertTrue(session.stopped)
         self.assertEqual(len(session.census), 5)
         gate = S.parsed(session.results['v000'])
@@ -255,6 +288,71 @@ class Adapter(unittest.TestCase):
             else: row['gate']['blocked_accepts'] = 2
             with self.subTest(mutate=mutate), self.assertRaises(A.Failure):
                 A.validate_result(S, G, F, row, base, A.sha(raw), routes, policy)
+
+    def reject_live_event(self, behavior):
+        self.behavior = behavior
+        with patch.object(S, 'start_exec', side_effect=self.launch), self.assertRaises(A.Failure):
+            with self.session() as session:
+                session.await_release()
+        self.assertTrue(all(item['record']['reaped'] for item in S.OWNED))
+
+    def test_live_event_wrong_release_identity(self):
+        self.reject_live_event('wrong-release-identity')
+
+    def test_live_event_wrong_release_route(self):
+        self.reject_live_event('wrong-release-route')
+
+    def test_live_event_wrong_release_source(self):
+        self.reject_live_event('wrong-release-source')
+
+    def test_live_event_late_release(self):
+        self.reject_live_event('late-release')
+
+    def test_live_event_wrong_release_time(self):
+        self.reject_live_event('wrong-release-time')
+
+    def test_live_event_missing_live_route(self):
+        self.reject_live_event('missing-live-route')
+
+    def test_duplicate_live_event_and_final_disagreement_reject(self):
+        self.behavior = 'duplicate-release'
+        with patch.object(S, 'start_exec', side_effect=self.launch), self.assertRaisesRegex(A.Failure, 'DELIVERY_RESULT_FIELDS'):
+            with self.session() as session:
+                session.await_release()
+
+    def test_live_event_must_match_terminal_release(self):
+        self.behavior = 'mismatched-final-release'
+        with patch.object(S, 'start_exec', side_effect=self.launch), self.assertRaisesRegex(A.Failure, 'DELIVERY_RELEASE_RESULT_MISMATCH'):
+            with self.session() as session:
+                session.await_release()
+
+    def test_extra_frame_after_terminal_result_rejects(self):
+        self.behavior = 'extra-after-result'
+        with patch.object(S, 'start_exec', side_effect=self.launch), self.assertRaisesRegex(A.Failure, 'DELIVERY_EXTRA_CONTROL_RECORD'):
+            with self.session() as session:
+                session.await_release()
+
+    def test_missing_live_event_has_fixed_deadline_and_closes(self):
+        self.behavior = 'missing-release'
+        self.value['end_ns'] = self.value['release_ns'] + 500_000_000
+        with patch.object(S, 'start_exec', side_effect=self.launch), self.assertRaises(S.Failure):
+            with self.session() as session:
+                session.await_release()
+        self.assertTrue(all(item['record']['reaped'] for item in S.OWNED))
+
+    def test_mutated_live_event_evidence_refuses(self):
+        with patch.object(S, 'start_exec', side_effect=self.launch), self.assertRaisesRegex(A.Failure, 'DELIVERY_RELEASE_CHANGED'):
+            with self.session() as session:
+                session.await_release()
+                path = S.DIRECTORY / 'delivery-v000-release.json'
+                path.chmod(0o600)
+                path.write_bytes(b'{}\n')
+
+    def test_live_release_once_and_cleanup_preserves_original(self):
+        with patch.object(S, 'start_exec', side_effect=self.launch), self.assertRaisesRegex(A.Failure, 'DELIVERY_RELEASE_ONCE'):
+            with self.session() as session:
+                session.await_release()
+                session.await_release()
 
     def test_exact_route_context_source_and_deadline_negatives(self):
         original = copy.deepcopy(self.value)

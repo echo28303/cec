@@ -9,6 +9,7 @@ all payload-leak assertions observe actual TCP sockets and qualified byte IO.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import selectors
@@ -46,6 +47,13 @@ def tearDownModule():
     if F is not None and RESOURCES is not None:
         if F.checked_resources(RESOURCES) != BEFORE:
             raise RuntimeError('PUBLIC_COMPONENT_SWAP_OBSERVATIONS_CHANGED')
+        children = Path(f'/proc/self/task/{os.getpid()}/children').read_text().strip()
+        if children:
+            raise RuntimeError('PUBLIC_COMPONENT_CHILD_CENSUS')
+        print(json.dumps({'schema': 'cec-live-gate-public-closeout-v1', 'pid': os.getpid(),
+            'start_ticks': int(Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19]),
+            'cgroup': RESOURCES['cgroup'], 'direct_children': [],
+            'swap_before': BEFORE, 'swap_after': F.checked_resources(RESOURCES)}), flush=True)
 
 
 def declaration():
@@ -198,7 +206,7 @@ class Clock:
 
 
 class Harness:
-    def __init__(self, maximum=32, unauthorized=False):
+    def __init__(self, maximum=32, unauthorized=False, release_event=None):
         self.sockets, self.targets, self.accepted = [], [], {0: [], 1: []}
         self.clock = Clock()
         self.routes = []
@@ -220,7 +228,7 @@ class Harness:
                       'accept_attempts_per_forwarder': 128, 'forwarded_bytes_per_forwarder': 512 * 1024}
             policy = G.Policy((0,), CLOCK, self.clock.now, self.clock.now + G.NANOSECONDS,
                               self.clock.now + 5 * G.NANOSECONDS, maximum, '1' * 64, '2' * 64, '3' * 64)
-            self.gate = D(self.routes, limits, 15.0, policy, clock_ns=self.clock, context=lambda: self.clock.context)
+            self.gate = D(self.routes, limits, 15.0, policy, clock_ns=self.clock, context=lambda: self.clock.context, release_event=release_event)
             self.gate.start()
         except BaseException:
             self.close()
@@ -321,6 +329,42 @@ class RealSockets(unittest.TestCase):
         value = Harness(**options)
         self.addCleanup(value.close)
         return value
+
+    def test_live_release_emits_actual_transition_once_before_new_transfer(self):
+        events = []
+        base = declaration()['forwarder']
+        h = self.fixture(release_event=lambda gate: events.append(G.release_record(gate, 'a' * 64, base)))
+        h.client().send(b'PUBLIC_BLOCKED_BEFORE_EVENT')
+        h.pump(lambda: h.gate.blocked_accepts == 1)
+        self.assertEqual(events, [])
+        h.release()
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual(event['actual_release_ns'], h.gate.released_ns)
+        self.assertEqual(event['process']['pid'], os.getpid())
+        self.assertEqual(event['process']['start_ticks'], int(Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19]))
+        self.assertEqual(event['blocked_connections'], h.gate.connections)
+        self.assertEqual(h.gate.counts[0]['connected'], 0)
+        snapshot = G.canonical(event)
+        h.exchange(0)
+        h.gate.step(0)
+        final = h.stop()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(G.canonical(event), snapshot)
+        self.assertEqual(event['events'], final['gate']['events'])
+        self.assertEqual(event['blocked_connections'], final['gate']['connections'][:1])
+
+    def test_release_event_sink_failure_closes_before_new_transfer(self):
+        error = G.GateFailure('PUBLIC_RELEASE_SINK_FAILURE')
+        def fail(_gate):
+            raise error
+        h = self.fixture(release_event=fail)
+        with self.assertRaises(G.GateFailure) as caught:
+            h.release()
+        self.assertIs(caught.exception, error)
+        self.assertTrue(h.gate.closed)
+        self.assertEqual(h.accepted[0], [])
+        self.assertEqual(h.gate.counts[0]['connected'], 0)
 
     def test_selected_blocked_connection_never_connects_or_reads_payload(self):
         h = self.fixture()
