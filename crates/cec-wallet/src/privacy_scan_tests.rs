@@ -19,6 +19,9 @@ use std::{
 #[path = "privacy_scan_publication.rs"]
 mod publication;
 
+#[path = "privacy_scan_publication_namespace.rs"]
+mod publication_namespace;
+
 #[path = "workload_value_tests.rs"]
 mod workload_values;
 
@@ -150,13 +153,20 @@ struct Inputs {
     manifest: Value,
     files: Vec<(PathBuf, Id)>,
     publication: Option<publication::Authorization>,
+    namespace: Option<publication_namespace::Authorization>,
 }
 impl Inputs {
     fn load(path: &Path) -> ScanResult<Self> {
         private(path, false)?;
         let plan_raw = Zeroizing::new(read(path, 64 * 1024)?);
         let plan_hash = Sha256::digest(plan_raw.as_slice()).into();
-        let (plan, publication_scope) = publication::parse_plan(&plan_raw)?;
+        let (plan, publication_scope, namespace_scope) =
+            if let Some((plan, scope)) = publication_namespace::parse_plan(&plan_raw)? {
+                (plan, None, Some(scope))
+            } else {
+                let (plan, scope) = publication::parse_plan(&plan_raw)?;
+                (plan, scope, None)
+            };
         need(
             !plan.wallets.is_empty() && plan.wallets.len() <= 16,
             "PRIVATE_SCAN_PLAN_LIMIT",
@@ -322,7 +332,15 @@ impl Inputs {
                 publication::Authorization::load(scope, &root, &plan, &manifest, path, plan_hash)
             })
             .transpose()?;
+        let namespace = namespace_scope
+            .map(|scope| {
+                publication_namespace::Authorization::load(
+                    scope, &root, &plan, &manifest, path, plan_hash,
+                )
+            })
+            .transpose()?;
         Ok(Self {
+            namespace,
             publication,
             plan,
             run_id,
@@ -653,6 +671,8 @@ struct PublicResult {
     exclusions: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     publication_fixture_scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication_namespace_scope: Option<&'static str>,
 }
 fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
     let inputs = Inputs::load(plan_path)?;
@@ -703,12 +723,20 @@ fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
         wallet_matchers(&mut matchers, &auth.source, ledger, &genesis.crypto())?;
         auth.recheck()?;
     }
+    if let Some(auth) = &inputs.namespace {
+        auth.recheck()?;
+        wallet_matchers(&mut matchers, &auth.source, ledger, &genesis.crypto())?;
+        auth.recheck()?;
+    }
     let mut result = PublicResult {
+        publication_namespace_scope: inputs.namespace.as_ref().map(|_| "closed_publication_namespace_fixture_fork_wallet_pending_operations_and_owned_notes"),
         publication_fixture_scope: inputs
             .publication
             .as_ref()
             .map(|_| "closed_publication_fixture_fork_wallet_pending_operations_and_owned_notes"),
-        schema: if inputs.publication.is_some() {
+        schema: if inputs.namespace.is_some() {
+            "cec-wallet-privacy-scan-result-v3"
+        } else if inputs.publication.is_some() {
             "cec-wallet-privacy-scan-result-v2"
         } else {
             "cec-wallet-privacy-scan-result-v1"
@@ -763,6 +791,12 @@ fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
             .exclusions
             .push("prefork_encrypted_backup_not_separately_decrypted_bytes_held_unchanged");
     }
+    if let Some(auth) = &inputs.namespace {
+        auth.recheck()?;
+        result
+            .exclusions
+            .push("prefork_encrypted_backup_not_separately_decrypted_bytes_held_unchanged");
+    }
     let bytes = check(serde_json::to_vec_pretty(&result), "PUBLIC_RESULT_ENCODING")?;
     let mut output = check(
         OpenOptions::new()
@@ -793,6 +827,22 @@ fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
     {
         // This descriptor is the new result created above, never an input.
         // A late authorization failure must not leave our PASS receipt.
+        result.status = "FAIL";
+        result.wallet_histories_unchanged = false;
+        let failed = check(serde_json::to_vec_pretty(&result), "PUBLIC_RESULT_ENCODING")?;
+        check(
+            output
+                .set_len(0)
+                .and_then(|_| output.rewind())
+                .and_then(|_| output.write_all(&failed))
+                .and_then(|_| output.sync_all()),
+            "PUBLIC_RESULT_IO",
+        )?;
+        return Err(error);
+    }
+    if let Some(auth) = &inputs.namespace
+        && let Err(error) = auth.recheck()
+    {
         result.status = "FAIL";
         result.wallet_histories_unchanged = false;
         let failed = check(serde_json::to_vec_pretty(&result), "PUBLIC_RESULT_ENCODING")?;

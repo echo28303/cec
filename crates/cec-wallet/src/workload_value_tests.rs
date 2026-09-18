@@ -1135,6 +1135,7 @@ fn execute(plan_path: &Path, expected_plan: Id) -> ScanResult<()> {
         manifest,
         files: public_files,
         publication: None,
+        namespace: None,
     };
     guard.recheck()?;
     let _silence = SilenceStderr::new()?;
