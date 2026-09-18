@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dedicated bounded R1 publication orchestration; explicit pinned service entry.
+"""Dedicated bounded publication experiments; explicit pinned service entry.
 
 The caller freezes this source, the publication-only runtime contract, actual
 entry/namespace ownership and fixture provenance before compose(). CLI entry requires explicit source/input/template pins; helper modes remain narrow. No smoke/concurrent workload switch,
@@ -24,13 +24,21 @@ import types
 SELF = Path(__file__).resolve()
 BASE_SHA = '5e01d1e7d27b5ee7df0526c8f45aa1bd646129544b71ed03e96a41d1a2e9d068'
 PINS = {'cec-net-delivery-gate.py': '99b2904bbb580c45508df1cb6908e570895c75a2a83374c96ae9f02be7326cda',
-        'cec-publication-delivery-adapter.py': '67db0f6a5b51f7e2dd5f3b7fa92f81c5e3334fb0f8045d0a3e39f6d703992840',
-        'cec-publication-recovery-observer.py': '97e360eb5c264471762bb3cc20fd5722d702f77296137d1278f9fe981020cdb6',
+        'cec-publication-delivery-adapter.py': '0757252392233c54210d64b8a7330b2db20d5bb80e6c50b504298c452e1fd58e',
+        'cec-publication-recovery-observer.py': '078514d80894ff291a7ec4a9757f9cf3dc38c15c15da222281d50108926cf6ee',
         'cec-publication-artifact-transport.py': 'a865e426631e79ed1f4fff9f61fcaafc866e73ed00037751bacff7b0e42fbbf7'}
 ORIGINAL = 'crates/cec-lab/tests/publication_availability.py'
 FIXTURE_VALIDATOR = 'crates/cec-lab/tests/ironwood_publication_conflict.py'
 HELD_INPUTS = {ORIGINAL: '10bb587e5924850ff0be8c474386c502f797772779828e089fbb8f81edf725cb',
-    FIXTURE_VALIDATOR: '2015901f42a26960aca6b66aee43b7e9ee1ef827389de06d0d62a050c2bc94b8'}
+    FIXTURE_VALIDATOR: '83fbd358cdf3e3c71a0b09f46f0429b2061f0edb5769601dab5fbcba24788559'}
+COLLECTOR_INPUTS = {
+    'scripts/cec-collector-loss-lifecycle.py': '8e4d3eaa6cf0d53a893cecca79d7c6fe19fda1073660f7dd0cff882706d5e35f',
+    'scripts/cec-collector-loss-restart.py': 'a4a1d64c7bf6603f7ea284626ea8fba65bc9f92a093de4fec24db416fc134a3a',
+    'scripts/cec-collector-loss-session.py': '18080f35c3eebde86e1c126a23e5b86c4e550d9cfab6b205c1719b8f2a483fee',
+    'scripts/cec-publication-collector-client.py': 'effffbcdb4666e3e3adf87d4652ed9c04f3a55a6557a9ccb4799a8f17a2a9e4c'}
+CASE_SCHEMAS = {
+    'cec-publication-namespace-template-v1': ('cec-publication-namespace-freeze-v1', 'publication-r1'),
+    'cec-collector-loss-namespace-template-v1': ('cec-collector-loss-namespace-freeze-v1', 'collector-loss')}
 FIXTURE_BUILD_SHA = '5ece27e7317c1967f8cb432f0263c038b552f0821d5762926393bba41486cef7'
 RUNTIME_BUILD_SHA = '410eb020db3f65815e8bc65607656590abfffcfb3729fb3ac42c8b17b85ea30d'
 HELPER_SHA = 'e8f5168aae3c403dbcf3b192db6a1ff3e776b35b833aae55402e13d077f8a720'
@@ -48,6 +56,28 @@ class Failure(Exception):
 def need(ok, code):
     if not ok:
         raise Failure(code)
+
+
+def collector_case(value):
+    need(type(value) is dict and value.get('schema') in {r[0] for r in CASE_SCHEMAS.values()},
+         'PUBLICATION_EXPLICIT_CASE_TAG')
+    return value['schema'] == 'cec-collector-loss-namespace-freeze-v1'
+
+
+def held_inputs(value):
+    return {**HELD_INPUTS, **(COLLECTOR_INPUTS if collector_case(value) else {})}
+
+
+def collector_session_type():
+    modules = {}
+    for name,pin in COLLECTOR_INPUTS.items():
+        path = S.DIRECTORY/'publication-sources'/Path(name).name
+        raw = S.read(path,S.SOURCE_LIMIT)
+        need(S.sha(raw) == pin, 'PUBLICATION_HELD_SOURCE_CHANGED')
+        modules[Path(name).name] = module(Path(name).name,raw,path)
+    return modules['cec-collector-loss-session.py'].session_type(sys.modules[__name__],
+        modules['cec-collector-loss-lifecycle.py'],modules['cec-publication-collector-client.py'],
+        modules['cec-collector-loss-restart.py'])
 
 
 def held(path, expected, maximum=512 * 1024):
@@ -103,11 +133,11 @@ def freeze_shape(value, plan, controller_sha):
     fields = {'schema', 'runtime_plan_sha256', 'controller_sha256', 'run_id', 'manifest_sha256',
               'network_id', 'config_hash', 'profile_id', 'source_commit', 'sources',
               'fixture_build', 'fixture_helper', 'seed_input_sha256', 'entry_authority_sha256'}
-    need(type(value) is dict and set(value) == fields and value['schema'] == 'cec-publication-namespace-freeze-v1',
+    need(type(value) is dict and set(value) == fields and value['schema'] in {r[0] for r in CASE_SCHEMAS.values()},
          'PUBLICATION_FREEZE_FIELDS')
     need(value['runtime_plan_sha256'] == plan['plan_sha256'] and value['controller_sha256'] == controller_sha
          and value['sources'] == {**PINS, 'ironwood-native-namespace-smoke.py': BASE_SHA,
-                                 SELF.name: controller_sha, **HELD_INPUTS}
+                                 SELF.name: controller_sha, **held_inputs(value)}
          and value['run_id'] == plan['input']['run_id'] and value['manifest_sha256'] == plan['input']['manifest_sha256']
          and value['config_hash'] == plan['input']['config_hash_hex'] and value['profile_id'] == 'CEC-IRONWOOD-V3'
          and value['source_commit'] == RUNTIME_COMMIT and plan['input']['mode'] == 'cec', 'PUBLICATION_FREEZE_CONTEXT')
@@ -137,7 +167,7 @@ def prepare_freeze(raw, expected, seed_raw, entry_raw):
          'PUBLICATION_PRIVATE_INPUT_PIN')
     source_dir = S.DIRECTORY / 'publication-sources'
     source_dir.mkdir(mode=0o700)
-    for name, pin in HELD_INPUTS.items():
+    for name, pin in held_inputs(value).items():
         source = held(S.REPO / name, pin)
         S.new_file(source_dir / Path(name).name, source)
     V = module('fixture_validator', S.read(source_dir / Path(FIXTURE_VALIDATOR).name, S.SOURCE_LIMIT),
@@ -179,7 +209,7 @@ def load_freeze(expected):
     raw = S.read(S.DIRECTORY / 'publication-freeze.json', 65536)
     need(S.sha(raw) == expected, 'PUBLICATION_FREEZE_PIN')
     value = freeze_shape(S.parsed(raw, 65536), S.PLAN, S.CONTRACT.extra_sources[SELF.name])
-    for name, pin in HELD_INPUTS.items():
+    for name, pin in held_inputs(value).items():
         raw_source = S.read(S.DIRECTORY / 'publication-sources' / Path(name).name, S.SOURCE_LIMIT)
         need(S.sha(raw_source) == pin, 'PUBLICATION_HELD_SOURCE_CHANGED')
         if name == FIXTURE_VALIDATOR and V is None:
@@ -806,7 +836,9 @@ class PublicationPhases:
     duplicated from the operational lease. Each operational acquisition creates
     a fresh HeldRunLease; each live RunContext is bound once to that new lease.
     """
-    def __init__(self, path):
+    def __init__(self, path, *, collector_loss=False):
+        need(type(collector_loss) is bool, 'PUBLICATION_PHASE_CASE')
+        self.collector_loss = collector_loss
         self.path, self.pid, self.thread, self.clock = path, os.getpid(), threading.get_ident(), S.clock()
         self.active = self.context = None
         self.controller_fd = self.directory_fd = self.lock_fd = None
@@ -882,9 +914,15 @@ class PublicationPhases:
              and self.marker_raw is not None and self.active is not None, 'PUBLICATION_OFFLINE_PHASE_ORDER')
         self.active.assert_held(run)
         rows = run.processes()
-        need((not rows if action == 'seed' else len(rows) == 8 and all(
+        need((not rows if action == 'seed' else len(rows) == (10 if self.collector_loss else 8) and all(
             r.get('terminal') == 'EXIT_OBSERVED' and r.get('exit_code') == 0 for r in rows)),
             'PUBLICATION_OFFLINE_PROCESS_HISTORY')
+        if action == 'inspect' and self.collector_loss:
+            need({(r.get('operator'),r.get('kind')) for r in rows[:8]}
+                 == {(role,kind) for role in S.VALIDATORS for kind in ('node','engine')}
+                 and [(r.get('operator'),r.get('kind')) for r in rows[8:]] == [('v001','node'),('v001','engine')]
+                 and len({(r.get('pid'),r.get('start_ticks')) for r in rows}) == 10,
+                 'PUBLICATION_COLLECTOR_TEN_RETAINED_IDENTITIES')
         self.process_raw = S.read(self.path / 'processes.json', S.RESULT_LIMIT)
         context, self.context, self.active = self.context, None, None
         self.state = 'helper-' + action
@@ -947,7 +985,10 @@ def compose(freeze_sha):
     holders, descriptors, session, primary = {}, [], None, None
     final = {'schema': 'cec-publication-namespace-closeout-v1', 'status': 'FAIL',
              'scope': 'bounded component orchestration; no native acceptance or export/privacy claim'}
-    with PublicationPhases(Path(S.PLAN['input']['run'])) as phases:
+    is_collector = collector_case(value)
+    if is_collector:
+        final['schema'] = 'cec-collector-loss-namespace-closeout-v1'
+    with PublicationPhases(Path(S.PLAN['input']['run']), collector_loss=is_collector) as phases:
         held_lease = phases.active
         try:
             ops = operations(held_lease)
@@ -957,7 +998,8 @@ def compose(freeze_sha):
             need(S.immutable_json(run.path, run.manifest, 'generated-public.json')['network_id_hex'] == value['network_id'], 'PUBLICATION_NETWORK_JOIN')
             net_fds, user_fd = topology(holders, descriptors)
             before = {role: S.call(holder, 'snapshot', 30)['snapshot'] for role, holder in holders.items()}
-            session = Session(freeze_sha, run, held_lease, ops, holders, net_fds, user_fd, before, phases)
+            selected = collector_session_type() if is_collector else Session
+            session = selected(freeze_sha, run, held_lease, ops, holders, net_fds, user_fd, before, phases)
             final['result'] = session.execute()
             final['status'] = 'STAGES_COMPLETE_NO_NATIVE_ACCEPTANCE'
         except BaseException as error:
@@ -1012,14 +1054,15 @@ def template(raw, expected, input_sha, controller_sha):
     fields = {'schema', 'runtime_input_sha256', 'controller_sha256', 'run_id', 'manifest_sha256',
               'network_id', 'config_hash', 'profile_id', 'source_commit', 'sources',
               'fixture_build', 'fixture_helper', 'seed_input', 'seed_input_sha256', 'unit'}
-    need(type(value) is dict and set(value) == fields and value['schema'] == 'cec-publication-namespace-template-v1'
+    need(type(value) is dict and set(value) == fields and value['schema'] in CASE_SCHEMAS
          and value['runtime_input_sha256'] == input_sha and value['controller_sha256'] == controller_sha,
          'PUBLICATION_TEMPLATE_FIELDS')
-    need(type(value['unit']) is str and re.fullmatch(r'cec-ram-publication-r1-[a-z0-9][a-z0-9-]{0,47}\.service', value['unit'])
+    freeze_schema, unit_prefix = CASE_SCHEMAS[value['schema']]
+    need(type(value['unit']) is str and re.fullmatch('cec-ram-'+unit_prefix+r'-[a-z0-9][a-z0-9-]{0,47}\.service', value['unit'])
          and type(value['seed_input']) is str and Path(value['seed_input']).is_absolute()
          and Path(value['seed_input']).is_relative_to(S.REPO / '.local'), 'PUBLICATION_TEMPLATE_PATHS')
     projected = {k: v for k, v in value.items() if k not in ('runtime_input_sha256', 'seed_input', 'unit')}
-    projected.update(schema='cec-publication-namespace-freeze-v1', runtime_plan_sha256=S.PLAN['plan_sha256'],
+    projected.update(schema=freeze_schema, runtime_plan_sha256=S.PLAN['plan_sha256'],
                      entry_authority_sha256='0' * 64)
     freeze_shape(projected, S.PLAN, controller_sha)
     return value
@@ -1157,7 +1200,7 @@ def bridge(arguments):
         'runtime_plan_sha256': entry['runtime_plan_sha256'], 'controller_sha256': entry['controller_sha256']}
     authority_raw = S.encoded(authority)
     freeze = {k: v for k, v in value.items() if k not in ('runtime_input_sha256', 'seed_input', 'unit')}
-    freeze.update(schema='cec-publication-namespace-freeze-v1', runtime_plan_sha256=S.PLAN['plan_sha256'],
+    freeze.update(schema=CASE_SCHEMAS[value['schema']][0], runtime_plan_sha256=S.PLAN['plan_sha256'],
                   entry_authority_sha256=S.sha(authority_raw))
     freeze_raw = S.encoded(freeze)
     prepare_freeze(freeze_raw, S.sha(freeze_raw), S.read(Path(value['seed_input']), 65536), authority_raw)
