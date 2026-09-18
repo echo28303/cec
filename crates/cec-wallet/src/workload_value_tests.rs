@@ -684,14 +684,20 @@ fn held_json(guard: &mut Guard, path: &Path, hash: &Value) -> ScanResult<Value> 
 }
 fn action_context(action: &Action, row: &Value, index: usize, warmup: bool) -> ScanResult<()> {
     need(
-        row["index"] == index
-            && row["outcome"] == action.outcome
+        row["outcome"] == action.outcome
             && row["tx_id_hex"]
                 == serde_json::to_value(&action.tx_id_hex).map_err(|_| Failure("W01_ENCODING"))?,
         "W01_ACTION_CONTEXT",
     )?;
     if warmup {
-        need(row["sample"] == "warmup", "W01_WARMUP_CONTEXT")?;
+        // Setup uses reference::Observation at position zero, not the
+        // measured reducer's indexed ActionRecord representation.
+        need(
+            index == 0 && row.get("index").is_none() && row["sample"] == "warmup",
+            "W01_WARMUP_CONTEXT",
+        )?;
+    } else {
+        need(index > 0 && row["index"] == index, "W01_ACTION_CONTEXT")?;
     }
     Ok(())
 }
@@ -1500,6 +1506,41 @@ mod tests {
         }
         assert!(disposition(&p.actions[0], false, true).is_err());
     }
+    #[test]
+    fn w01_warmup_uses_setup_observation_position_without_fabricated_index() {
+        // The genuine driver's serialized reference::Observation identifies
+        // setup warmup by its array position and sample, and has no index.
+        // Measured reducer rows have their distinct explicit index field.
+        let p = public_plan();
+        let row = serde_json::json!({
+            "sample": "warmup", "outcome": "PASS", "tx_id_hex": p.actions[0].tx_id_hex
+        });
+        assert!(action_context(&p.actions[0], &row, 0, true).is_ok());
+        assert!(action_context(&p.actions[0], &row, 1, true).is_err());
+        assert!(action_context(&p.actions[0], &row, 0, false).is_err());
+        for (field, value) in [
+            ("sample", serde_json::json!("measured")),
+            ("sample", serde_json::Value::Null),
+            ("outcome", serde_json::json!("TIMED_OUT")),
+            ("tx_id_hex", serde_json::json!("f".repeat(64))),
+            ("tx_id_hex", serde_json::Value::Null),
+            ("index", serde_json::json!(0)),
+            ("index", serde_json::json!(1)),
+        ] {
+            let mut changed = row.clone();
+            changed[field] = value;
+            assert!(action_context(&p.actions[0], &changed, 0, true).is_err());
+        }
+        let measured = serde_json::json!({
+            "index": 1, "outcome": "PASS", "tx_id_hex": p.actions[1].tx_id_hex
+        });
+        assert!(action_context(&p.actions[1], &measured, 1, false).is_ok());
+        assert!(action_context(&p.actions[1], &measured, 2, false).is_err());
+        let mut missing = measured.clone();
+        missing.as_object_mut().unwrap().remove("index");
+        assert!(action_context(&p.actions[1], &missing, 1, false).is_err());
+    }
+
     #[test]
     fn w01_action_and_signed_history_context_are_exact() {
         let p = public_plan();
