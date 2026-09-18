@@ -111,12 +111,15 @@ class RuntimeContract:
     PUBLICATION_SOURCES = frozenset(('ironwood-publication-namespace.py',
         'cec-publication-artifact-transport.py', 'cec-net-delivery-gate.py',
         'cec-publication-delivery-adapter.py', 'cec-publication-recovery-observer.py'))
+    FORMED_WITHHOLDING_SOURCES = frozenset(('ironwood-formed-withholding.py',
+        'cec-formed-withholding-client.py'))
 
     def __init__(self, kind='smoke', *, extra_sources=None):
-        need(kind in ('smoke', 'concurrent', 'publication'), 'RUNTIME_CONTRACT_KIND')
+        need(kind in ('smoke', 'concurrent', 'publication', 'formed-withholding'), 'RUNTIME_CONTRACT_KIND')
         extras = {} if extra_sources is None else extra_sources
         need(type(extras) is dict and set(extras) == (set() if kind == 'smoke' else
-             self.CONCURRENT_SOURCES if kind == 'concurrent' else self.PUBLICATION_SOURCES)
+             self.CONCURRENT_SOURCES if kind == 'concurrent' else
+             self.FORMED_WITHHOLDING_SOURCES if kind == 'formed-withholding' else self.PUBLICATION_SOURCES)
              and all(hexdigest(value) for value in extras.values()), 'RUNTIME_CONTRACT_SOURCES')
         values = {'kind': kind, 'extra_sources': types.MappingProxyType(dict(extras)),
             'input_schema': 'cec-ironwood-namespace-smoke-input-v1' if kind == 'smoke'
@@ -130,7 +133,7 @@ class RuntimeContract:
                 'counter coverage, replay and terminal ownership require separate measured evidence.',
             'entrypoint': SELF.name if kind == 'smoke' else 'ironwood-concurrent-namespace.py',
             'checkpoint_limit': 2 if kind == 'smoke' else 4096,
-            'child_limit': CHILD_LIMIT if kind != 'publication' else 1536}
+            'child_limit': 1536 if kind in ('publication', 'formed-withholding') else CHILD_LIMIT}
         if kind == 'publication':
             values.update(input_schema='cec-ironwood-publication-namespace-input-v1',
                 schema='cec-ironwood-publication-namespace-runtime-v1',
@@ -138,6 +141,13 @@ class RuntimeContract:
                 entrypoint='ironwood-publication-namespace.py',
                 scope='Fresh n4 Ironwood publication fault runtime; separate original availability, recovery, '
                       'cryptographic verification, signed replay, stopped inspection and closure are required.')
+        if kind == 'formed-withholding':
+            values.update(input_schema='cec-ironwood-formed-withholding-namespace-input-v1',
+                schema='cec-ironwood-formed-withholding-namespace-runtime-v1',
+                directory_name='ironwood-formed-withholding-namespace-01',
+                entrypoint='ironwood-formed-withholding.py',
+                scope='Fresh n4 F01 complete-receipt withholding; formation, live conflicts, signed '
+                      'empty prefixes, exact release, replay and stopped inspection remain distinct oracles.')
         for name, value in values.items():
             object.__setattr__(self, name, value)
 
@@ -975,7 +985,7 @@ def persisted_owned(run, daemon_items):
 
 
 def start_exec(label, net_fd, user_fd, argv, expected_sha, interactive=False, witness_fds=(), *, workers=None, daemon_logs=False):
-    witness_argv = argv[:-2] if CONTRACT.kind == 'publication' and len(argv) >= 2 and argv[-2] == '--work-deadline-ns' else argv
+    witness_argv = argv[:-2] if CONTRACT.kind in ('publication', 'formed-withholding') and len(argv) >= 2 and argv[-2] == '--work-deadline-ns' else argv
     probe_witness = (label in ('abci-probe-' + role for role in VALIDATORS)
                      and witness_argv[-4:-1] == [label.removeprefix('abci-probe-'), *map(str, witness_fds)])
     publication_witness = (CONTRACT.kind == 'publication' and len(witness_argv) >= 10
@@ -1241,7 +1251,7 @@ def peer_targets():
     value = parsed(read(DIRECTORY / 'topology-peers.json', MESSAGE_LIMIT), MESSAGE_LIMIT)
     need(type(value) is dict and set(value) == set(ROLES), 'TOPOLOGY_PEER_CENSUS')
     coordinator = value['client']
-    if CONTRACT.kind in ('concurrent', 'publication'):
+    if CONTRACT.kind in ('concurrent', 'publication', 'formed-withholding'):
         bridge = parsed(read(DIRECTORY / 'namespace-bridge.json', MESSAGE_LIMIT), MESSAGE_LIMIT)
         need(set(bridge) == {'role', 'namespace', 'owner'} and bridge['role'] == 'bridge', 'BRIDGE_OWNER_RECORD')
         coordinator = bridge['owner']
@@ -1387,7 +1397,7 @@ def holder(role, *, client_server=None):
     global CLEANING
     allowed = (*VALIDATORS, 'bridge') if CONTRACT.kind == 'smoke' else ROLES
     need(role in allowed, 'HOLDER_ROLE')
-    need((client_server is None) if role != 'client' or CONTRACT.kind == 'publication'
+    need((client_server is None) if role != 'client' or CONTRACT.kind in ('publication', 'formed-withholding')
          else callable(client_server), 'HOLDER_CLIENT_SERVER')
     libc = ctypes.CDLL(None, use_errno=True)
     need(libc.unshare(mod('exec').CLONE_NEWNET) == 0, 'HOLDER_UNSHARE')
@@ -1830,7 +1840,7 @@ def fresh_node_heads(run, daemon_items, *, info_transport=None):
                           'observation': 'ABCI_INFO_V0_38', 'completed_info_responses': responses,
                           'info_effect': 'Info marks volatile handshake_observed; it is not an engine/guard readiness proof.',
                           'reservation_evidence': ('Publication was genuinely seeded before node startup; ABCI Info establishes only loaded genesis H0. The publication controller separately requires ready H2 reserve_count=1; no pristine reserve_count=0/backlog=0 assertion is claimed.'
-                              if CONTRACT.kind == 'publication' else 'Genuine initializer checks reserve_count=0; later same-node ready H2 health must report reserve_count=0 and backlog=0. No pre-engine collector metric is fabricated.')}, primary)
+                              if CONTRACT.kind in ('publication', 'formed-withholding') else 'Genuine initializer checks reserve_count=0; later same-node ready H2 health must report reserve_count=0 and backlog=0. No pre-engine collector metric is fabricated.')}, primary)
 
 
 def replay_summary(summary, checkpoint, genesis):
