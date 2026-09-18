@@ -696,6 +696,54 @@ def closure_summary(rows):
     return result
 
 
+# Qualified S.closed_census checks, with a publication-only total1536 cap.
+def whole_tree_census():
+    own_pid = os.getpid()
+    """Exact retained terminal identities plus live service census, without adopting any PID."""
+    need(S.CONTRACT.kind == 'publication', 'PUBLICATION_TREE_CONTRACT')
+    paths = sorted(S.DIRECTORY.glob('terminal-*.json'))
+    need(len(paths) <= 1536, 'TERMINAL_CENSUS_BOUND')
+    rows, seen = [], set()
+    for path in paths:
+        row = S.parsed(S.read(path, S.MESSAGE_LIMIT), S.MESSAGE_LIMIT)
+        need(S.integer(row.get('pid'), 1, 2**31 - 1) and S.integer(row.get('start_ticks'), 1, 2**64 - 1)
+             and row.get('boot_id') == S.PLAN['clock']['boot_id'] and row.get('reaped') is True,
+             'TERMINAL_IDENTITY_INCOMPLETE')
+        key = row['pid'], row['start_ticks']
+        need(key not in seen, 'TERMINAL_IDENTITY_DUPLICATE')
+        seen.add(key)
+        try:
+            actual = S.process(row['pid'])
+        except FileNotFoundError:
+            absent = True
+        else:
+            absent = actual['start_ticks'] != row['start_ticks']
+        need(absent, 'OWNED_TERMINAL_IDENTITY_PRESENT')
+        rows.append({'pid': row['pid'], 'start_ticks': row['start_ticks'], 'boot_id': row['boot_id'],
+                     'label': row['label'], 'exit_code': row['exit_code'], 'identity_absent': absent})
+    originals = sorted(S.DIRECTORY.glob('process-*.json'))
+    need(len(originals) == len(paths), 'MISSING_TERMINAL_PROCESS_RECORD')
+    for path in originals:
+        row = S.parsed(S.read(path, S.MESSAGE_LIMIT), S.MESSAGE_LIMIT)
+        need((row['pid'], row['start_ticks']) in seen, 'MISSING_TERMINAL_IDENTITY')
+    # The RAM wrapper ancestors are caller-owned and still live. Bind them by
+    # the recorded outer ancestry, not a guessed path/name or unrestricted set.
+    group = Path('/sys/fs/cgroup') / S.PLAN['resources']['cgroup'].lstrip('/')
+    current = {int(v) for v in S.mod('exec').small(group / 'cgroup.procs', 65536).split()}
+    allowed, pid = {own_pid}, os.getppid()
+    for _ in range(12):
+        if pid <= 1 or pid not in current:
+            break
+        allowed.add(pid)
+        pid = S.process(pid)['parent_pid']
+    need(current <= allowed, 'UNOWNED_OR_UNREAPED_SERVICE_PROCESS')
+    need(len(S.encoded(rows, 1024 * 1024)) <= 1024 * 1024, 'PUBLICATION_TREE_JSON_BOUND')
+    return {'identities': rows, 'identities_absent': len(rows), 'live_cgroup_pids': sorted(current),
+            'only_outer_and_wrapper_ancestors_live': True,
+            'identity_census_scope': 'All children directly launched by these controllers/holders; transient application-owned native observer children are not separately sampled.',
+            'external_unit_and_cgroup_absence': 'REQUIRED_AFTER_WRAPPER_EXIT'}
+
+
 @contextlib.contextmanager
 def publication_lease(run):
     primary = None
@@ -762,6 +810,10 @@ def compose(freeze_sha):
                 final['children'] = closure_summary(rows)
                 need(all(r.get('reaped') and r.get('identity_absent') and not r.get('cleanup_error') for r in rows),
                      'PUBLICATION_WHOLE_TREE_CLOSEOUT')
+            except BaseException as error:
+                primary = secondary(primary, error)
+            try:
+                final['whole_tree'] = whole_tree_census()
             except BaseException as error:
                 primary = secondary(primary, error)
             for fd in reversed(descriptors):

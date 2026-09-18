@@ -218,6 +218,25 @@ class Tests(unittest.TestCase):
     evidence=persist.call_args.args[1]['reservation_evidence']
     if kind=='publication':self.assertIn('separately requires ready H2 reserve_count=1',evidence);self.assertNotEqual(evidence,original)
     else:self.assertEqual(evidence,original)
+ def test_whole_tree_census_rejects_missing_terminal_and_live_identity(self):
+  with tempfile.TemporaryDirectory(prefix='cec-publication-tree-') as name:
+   d=Path(name);group=Path('/proc/self/cgroup').read_text().strip()[3:]
+   contract=S.RuntimeContract('publication',extra_sources={n:'11'*32 for n in S.RuntimeContract.PUBLICATION_SOURCES})
+   plan={'resources':{'cgroup':group},'clock':S.clock()}
+   with patch.object(S,'DIRECTORY',d),patch.object(S,'PLAN',plan),patch.object(S,'CONTRACT',contract):
+    self.assertEqual(K.whole_tree_census()['identities_absent'],0)
+    actual=S.process(os.getpid());row={k:actual[k] for k in ('pid','start_ticks','parent_pid')}
+    row.update(boot_id=plan['clock']['boot_id'],reaped=True,label='public',exit_code=0)
+    S.new_file(d/'process-public.json',S.encoded(row))
+    with self.assertRaisesRegex(K.Failure,'MISSING_TERMINAL_PROCESS_RECORD'):K.whole_tree_census()
+    S.new_file(d/'terminal-public.json',S.encoded(row))
+    with self.assertRaisesRegex(K.Failure,'OWNED_TERMINAL_IDENTITY_PRESENT'):K.whole_tree_census()
+ def test_whole_tree_census_refuses1537_without_reading_records(self):
+  with tempfile.TemporaryDirectory(prefix='cec-publication-tree-bound-') as name:
+   d=Path(name)
+   for n in range(1537):(d/f'terminal-{n}.json').write_bytes(b'{}')
+   contract=S.RuntimeContract('publication',extra_sources={n:'11'*32 for n in S.RuntimeContract.PUBLICATION_SOURCES})
+   with patch.object(S,'DIRECTORY',d),patch.object(S,'CONTRACT',contract),self.assertRaisesRegex(K.Failure,'TERMINAL_CENSUS_BOUND'):K.whole_tree_census()
  def test_all_changed_python_sources_compile(self):
   for name in ('ironwood-publication-namespace.py','cec-publication-artifact-transport.py','ironwood-native-namespace-smoke.py'):
    path=ROOT/'scripts'/name;compile(path.read_bytes(),str(path),'exec')
