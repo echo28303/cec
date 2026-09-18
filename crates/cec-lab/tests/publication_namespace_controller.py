@@ -223,6 +223,28 @@ class Tests(unittest.TestCase):
     self.assertEqual(launch.call_args.args[0][:4],['/usr/bin/systemctl','--user','show',unit])
     record=S.parsed(S.read(Path(name)/'publication-service-probe.json'))
     self.assertTrue(record['reaped']);self.assertFalse(record['identity_absent'])
+ def test_entry_retains_verified_before_swap_before_template_or_namespace(self):
+  with tempfile.TemporaryDirectory(prefix='cec-publication-entry-resources-') as name:
+   directory=Path(name);target=directory/'publication-entry-resources.json'
+   resources=copy.deepcopy(CENSUS['resources']);before=copy.deepcopy(CENSUS['swap_before'])
+   contract=S.RuntimeContract('publication',extra_sources={**K.PINS,K.SELF.name:self.sha})
+   with patch.object(S,'REPO',ROOT),patch.object(S,'DIRECTORY',directory),patch.object(S,'PLAN',{'resources':resources}),patch.object(S,'prepare',return_value=before) as prepare:
+    with patch.object(S,'read',side_effect=RuntimeError('PUBLIC_ENTRY_TEST_STOP')) as read,patch.object(K,'service_identity',side_effect=AssertionError('service reached')) as service,patch.object(os,'execve',side_effect=AssertionError('namespace reached')) as execute:
+     start=time.monotonic_ns()
+     with self.assertRaisesRegex(RuntimeError,'PUBLIC_ENTRY_TEST_STOP'):
+      K.enter(Path('/public/input'),'11'*32,self.sha,Path('/public/template'),'22'*32,contract)
+     end=time.monotonic_ns();raw=target.read_bytes();value=json.loads(raw)
+     self.assertEqual(set(value),{'schema','resources','swap','observed_ns'})
+     self.assertEqual(value['schema'],'cec-publication-entry-resources-v1')
+     self.assertEqual(value['resources'],resources);self.assertEqual(value['swap'],before)
+     self.assertIs(type(value['observed_ns']),int);self.assertLessEqual(start,value['observed_ns']);self.assertLessEqual(value['observed_ns'],end)
+     self.assertEqual(target.stat().st_mode & 0o777,0o400)
+     prepare.assert_called_once_with(Path('/public/input'),'11'*32,K.BASE_SHA,contract=contract)
+     read.assert_called_once_with(Path('/public/template'),65536)
+     with self.assertRaises(FileExistsError):
+      K.enter(Path('/public/input'),'11'*32,self.sha,Path('/public/template'),'22'*32,contract)
+     self.assertEqual(target.read_bytes(),raw);self.assertEqual(read.call_count,1)
+     service.assert_not_called();execute.assert_not_called()
  def test_service_identity_retains_exact_unit_invocation_and_resource_checks(self):
   import subprocess
   unit='cec-ram-publication-r1-public.service'

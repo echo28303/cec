@@ -1072,7 +1072,10 @@ def enter(input_path, input_sha, controller_sha, template_path, template_sha, co
     """Exact frozen input; prepare, then exec into namespaces as same MainPID."""
     need(SELF == S.REPO / 'scripts' / SELF.name and S.sha(held(SELF, controller_sha)) == controller_sha,
          'PUBLICATION_ENTRY_SOURCE')
-    S.prepare(input_path, input_sha, BASE_SHA, contract=contract)
+    before = S.prepare(input_path, input_sha, BASE_SHA, contract=contract)
+    S.new_file(S.DIRECTORY / 'publication-entry-resources.json', S.encoded({
+        'schema': 'cec-publication-entry-resources-v1', 'resources': S.PLAN['resources'],
+        'swap': before, 'observed_ns': S.now_ns()}))
     raw = S.read(template_path, 65536)
     value = template(raw, template_sha, input_sha, controller_sha)
     service = service_identity(value['unit'])
