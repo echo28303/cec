@@ -1,0 +1,105 @@
+{
+  "captured_from_git_head": "f00924aab5f844128e16eece7a4df9bb1e24b950",
+  "schema": "cec-historical-publication-source-fixtures-v1",
+  "scope": "Inert public bytes for historical v2/v3 privacy admission tests. Not an active runtime configuration or current-source qualification.",
+  "sources": [
+    {
+      "bytes": 72506,
+      "original_path": "scripts/ironwood-publication-namespace.py",
+      "retained_path": "scripts/ironwood-publication-namespace.py.txt",
+      "sha256": "c354923ec297b6f33a0f913c566e9b45797c84bceacd6a5f315b0be6b84d0125",
+      "source_commit": "41bc2c438e0d0b525625f9798d0113859a7ed4ba"
+    },
+    {
+      "bytes": 142425,
+      "original_path": "scripts/ironwood-native-namespace-smoke.py",
+      "retained_path": "scripts/ironwood-native-namespace-smoke.py.txt",
+      "sha256": "5e01d1e7d27b5ee7df0526c8f45aa1bd646129544b71ed03e96a41d1a2e9d068",
+      "source_commit": "519736eea6446f08dfe41028801bcc859b1655fb"
+    },
+    {
+      "bytes": 23933,
+      "original_path": "scripts/cec-net-delivery-gate.py",
+      "retained_path": "scripts/cec-net-delivery-gate.py.txt",
+      "sha256": "99b2904bbb580c45508df1cb6908e570895c75a2a83374c96ae9f02be7326cda",
+      "source_commit": "1cc17b6b312ef826ba8d5f6053a7f3163fdf202d"
+    },
+    {
+      "bytes": 30217,
+      "original_path": "scripts/cec-publication-delivery-adapter.py",
+      "retained_path": "scripts/cec-publication-delivery-adapter.py.txt",
+      "sha256": "67db0f6a5b51f7e2dd5f3b7fa92f81c5e3334fb0f8045d0a3e39f6d703992840",
+      "source_commit": "519736eea6446f08dfe41028801bcc859b1655fb"
+    },
+    {
+      "bytes": 20847,
+      "original_path": "scripts/cec-publication-recovery-observer.py",
+      "retained_path": "scripts/cec-publication-recovery-observer.py.txt",
+      "sha256": "97e360eb5c264471762bb3cc20fd5722d702f77296137d1278f9fe981020cdb6",
+      "source_commit": "519736eea6446f08dfe41028801bcc859b1655fb"
+    },
+    {
+      "bytes": 15991,
+      "original_path": "scripts/cec-publication-artifact-transport.py",
+      "retained_path": "scripts/cec-publication-artifact-transport.py.txt",
+      "sha256": "a865e426631e79ed1f4fff9f61fcaafc866e73ed00037751bacff7b0e42fbbf7",
+      "source_commit": "519736eea6446f08dfe41028801bcc859b1655fb"
+    },
+    {
+      "bytes": 101939,
+      "original_path": "scripts/cec-lab",
+      "retained_path": "scripts/cec-lab.txt",
+      "sha256": "e85598e6d068c0de0758925863594b0c381badb94f25a8a1186e3eb127c0dd04",
+      "source_commit": "36cccb689900be4d25c1324935e3076085ced30f"
+    },
+    {
+      "bytes": 36837,
+      "original_path": "scripts/cec-net-topology.py",
+      "retained_path": "scripts/cec-net-topology.py.txt",
+      "sha256": "1b4cf72e020f7201b8d086f065336539df1fb3ea1c938f4d69af2022f07b92fb",
+      "source_commit": "677f1a74e9a97129ca09831a1c169d183c078209"
+    },
+    {
+      "bytes": 15306,
+      "original_path": "scripts/cec-net-routing.py",
+      "retained_path": "scripts/cec-net-routing.py.txt",
+      "sha256": "4c430aed5a380acdcdc482ae1a8064b437bafe5eff816813bf9fc40a549418d1",
+      "source_commit": "155dfbfe585159b961fc599b1eeb044031570747"
+    },
+    {
+      "bytes": 15012,
+      "original_path": "scripts/cec-net-exec.py",
+      "retained_path": "scripts/cec-net-exec.py.txt",
+      "sha256": "8d6c92bbb549c59b3739045389a19418f52b3b03f3d4bd1c320b96d347f4a567",
+      "source_commit": "05ff9ccd01131660f0f98086d6fec5457074dc45"
+    },
+    {
+      "bytes": 38167,
+      "original_path": "scripts/cec-net-forwarder.py",
+      "retained_path": "scripts/cec-net-forwarder.py.txt",
+      "sha256": "71260d5f5645c6fe4533926f85246f960e09defaad222813352ee81d597ebc9e",
+      "source_commit": "155dfbfe585159b961fc599b1eeb044031570747"
+    },
+    {
+      "bytes": 24148,
+      "original_path": "crates/cec-lab/tests/publication_availability.py",
+      "retained_path": "crates/cec-lab/tests/publication_availability.py.txt",
+      "sha256": "10bb587e5924850ff0be8c474386c502f797772779828e089fbb8f81edf725cb",
+      "source_commit": "06345a2f0361b638ffd8450548e8544eb664cd64"
+    },
+    {
+      "bytes": 41360,
+      "original_path": "crates/cec-lab/tests/ironwood_publication_conflict.py",
+      "retained_path": "crates/cec-lab/tests/ironwood_publication_conflict.py.txt",
+      "sha256": "2015901f42a26960aca6b66aee43b7e9ee1ef827389de06d0d62a050c2bc94b8",
+      "source_commit": "5fc289c59526956697c8313237d86e6e8bfc6880"
+    },
+    {
+      "bytes": 79059,
+      "original_path": "crates/cec-lab/examples/ironwood_publication_conflict_fixture.rs",
+      "retained_path": "crates/cec-lab/examples/ironwood_publication_conflict_fixture.rs.txt",
+      "sha256": "89ce2a8837c64c7dd0197153da29b471d50a502c2486326caa98d577101ca97f",
+      "source_commit": "fd2e1aa768e90eca0ae9a796e90afd71a05bd72c"
+    }
+  ]
+}

@@ -678,24 +678,34 @@ mod tests {
     }
     impl Fixture {
         fn new() -> Self {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../..")
                 .canonicalize()
                 .unwrap();
             let mut nonce = [0u8; 16];
             OsRng.fill_bytes(&mut nonce);
             let name = format!("publication-scan-public-{}", hex::encode(nonce));
-            let scratch = root.join(".local").join(&name);
+            let scratch = repository.join(".local").join(&name);
             directory(&scratch);
-            let evidence = root
-                .parent()
-                .unwrap()
-                .join("cec-support/evidence/native-publication-fork-scan-v2-20260918")
-                .join(&name);
+            // This verifier deliberately accepts only the retained v2 harness.
+            // Give the synthetic case its original public source bytes rather
+            // than treating today's checkout as the historical source tree.
+            let root = scratch.join("cec");
+            directory(&root.join(".local"));
+            let originals = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/historical-publication-sources-v1");
+            for (path, pin) in [(ADAPTER, ADAPTER_SHA), (FIXTURE, FIXTURE_SHA)] {
+                let raw = fs::read(originals.join(format!("{path}.txt"))).unwrap();
+                assert_eq!(hex::encode(Sha256::digest(&raw)), pin);
+                let target = root.join(path);
+                directory(target.parent().unwrap());
+                fs::write(target, raw).unwrap();
+            }
+            let evidence = scratch.join("cec-support/evidence").join(&name);
             directory(&evidence);
-            let run = scratch.join("run");
+            let run = root.join(".local/run");
             directory(&run);
-            let controller = scratch.join("controller");
+            let controller = root.join(".local/controller");
             directory(&controller);
             for path in [
                 run.join("operation.lock"),
@@ -792,7 +802,7 @@ mod tests {
             }
         }
         fn prepare(&mut self) -> (Scope, PathBuf, Id) {
-            let input_path = self.scratch.join("input.json");
+            let input_path = self.root.join(".local/input.json");
             let input_sha = put(&input_path, &self.input);
             self.public["input"] = reference(&input_path, &input_sha);
             self.result["input_sha256"] = json!(input_sha);
@@ -899,7 +909,6 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.scratch).unwrap();
-            fs::remove_dir_all(&self.evidence).unwrap();
         }
     }
     #[test]
@@ -912,6 +921,37 @@ mod tests {
         assert!(auth.source.keyring_directory == f.controller.join("fork-keyring"));
         assert!(auth.recheck().is_ok());
         drop(auth);
+    }
+    #[test]
+    fn publication_v2_historical_source_bytes_must_match_before_admission() {
+        for path in [ADAPTER, FIXTURE] {
+            let mut f = Fixture::new();
+            let target = f.root.join(path);
+            let mut raw = fs::read(&target).unwrap();
+            raw[0] ^= 1;
+            fs::write(target, raw).unwrap();
+            assert!(matches!(
+                f.load(),
+                Err(Failure("PUBLICATION_HASH_MISMATCH"))
+            ));
+        }
+    }
+    #[test]
+    fn publication_v2_historical_source_bytes_remain_held_after_admission() {
+        for path in [ADAPTER, FIXTURE] {
+            let mut f = Fixture::new();
+            let auth = f
+                .load()
+                .unwrap_or_else(|_| panic!("PUBLIC_AUTH_POSITIVE_REJECTED"));
+            let target = f.root.join(path);
+            let mut raw = fs::read(&target).unwrap();
+            raw[0] ^= 1;
+            fs::write(target, raw).unwrap();
+            assert!(matches!(
+                auth.recheck(),
+                Err(Failure("PUBLICATION_INPUT_CHANGED"))
+            ));
+        }
     }
     #[test]
     fn publication_v2_rejects_failed_active_and_incomplete_closeout() {

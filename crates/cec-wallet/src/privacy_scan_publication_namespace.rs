@@ -2173,18 +2173,40 @@ mod tests {
         assert_eq!(r, p);
     }
     #[test]
-    fn r1_reviewed_public_source_pins_match_exact_final_controller_and_dependencies() {
-        let root = Path::new("/media/echo/WD4TB1/privacy_coin/cec");
+    fn r1_historical_public_source_pins_match_retained_controller_and_dependencies() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/historical-publication-sources-v1");
         let expected = pins().unwrap_or_else(|_| panic!("PUBLIC_PINS"));
         assert_eq!(expected.len(), 14);
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(
+            manifest["schema"],
+            "cec-historical-publication-source-fixtures-v1"
+        );
+        assert_eq!(
+            manifest["sources"].as_array().unwrap().len(),
+            expected.len()
+        );
         for (path, pin) in expected {
-            let raw = snapshot(&root.join(path), 512 * 1024, false)
+            let retained = format!("{path}.txt");
+            let raw = snapshot(&root.join(&retained), 512 * 1024, false)
                 .unwrap_or_else(|_| panic!("PUBLIC_SOURCE_READ"));
             assert_eq!(
                 hex::encode(Sha256::digest(raw.as_slice())),
                 pin,
                 "PUBLIC_SOURCE_PIN"
             );
+            let rows: Vec<_> = manifest["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["original_path"] == path)
+                .collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["retained_path"], retained);
+            assert_eq!(rows[0]["sha256"], pin);
+            assert_eq!(rows[0]["bytes"], raw.len());
         }
         assert_eq!(
             hash(&json!({"b":2,"a":1})).unwrap_or_default(),
