@@ -909,9 +909,29 @@ def start_exec(label, net_fd, user_fd, argv, expected_sha, interactive=False, wi
          and type(witness_fds) is tuple and len(witness_fds) == 2 and len(set(witness_fds)) == 2
          and all(integer(fd, 3, 2**31 - 1) for fd in witness_fds)
          and argv[-4:-1] == [label.removeprefix('abci-probe-'), *map(str, witness_fds)]), 'PROBE_WITNESS_EXEC_ALLOWLIST')
-    launch = mod('exec').NamespaceLaunch(net_fd, user_fd, argv, expected_sha, PLAN['resources']['cgroup'])
+    launch, python_fd, primary = None, None, None
     try:
-        item = retain(label, launch.argv, pass_fds=(*launch.pass_fds, *witness_fds), interactive=interactive, workers=workers)
+        python = PLAN['input']['tool_images']['python']
+        python_fd, python_image = mod('exec').verified_executable(
+            Path(python['path']), python['sha256'], time.monotonic() + remaining(5))
+        need(os.fstat(python_fd).st_size == python['bytes'], 'LAUNCHER_IMAGE_SIZE')
+        source_path = Path(mod('exec').__file__)
+        source = read(source_path, SOURCE_LIMIT, False)
+        need(sha(source) == PINS['cec-net-exec.py'], 'LAUNCHER_SOURCE_PIN')
+        launch = mod('exec').NamespaceLaunch(net_fd, user_fd, argv, expected_sha, PLAN['resources']['cgroup'])
+        # Same-PID namespace entry leaves sys.executable as /proc/self/fd/N.
+        # Popen closes that unlisted descriptor before exec. Launch the exact
+        # held interpreter explicitly, and prevent its FD leaking into native
+        # descendants after the adapter's final exec.
+        bootstrap = ('import os\nos.set_inheritable(' + str(python_fd) + ', False)\n'
+            + '__file__ = ' + repr(str(source_path)) + '\n'
+            + 'exec(compile(' + repr(source) + ', __file__, "exec"))\n')
+        need(len(bootstrap.encode()) <= 120 * 1024, 'LAUNCHER_SOURCE_BOUND')
+        helper = [python['path'], '-I', '-B', '-c', bootstrap, *launch.argv[3:]]
+        item = retain(label, helper, image_fd=python_fd,
+                      pass_fds=(python_fd, *launch.pass_fds, *witness_fds),
+                      interactive=interactive, workers=workers)
+        item['record']['held_interpreter_image'] = python_image
         ready = launch.wait_exec(item['child'], timeout=remaining(10))
         actual = owned_identity(item, True)
         need(actual['start_ticks'] == ready['start_ticks'], 'EXEC_CHILD_CHANGED')
@@ -920,8 +940,35 @@ def start_exec(label, net_fd, user_fd, argv, expected_sha, interactive=False, wi
         save(f'exec-{os.getpid()}-{item["child"].pid}.json', item['record'])
         remaining()
         return item
+    except BaseException as error:
+        primary = error
+        raise
     finally:
-        launch.close()
+        cleanup_error = None
+        def close_launch():
+            nonlocal python_fd, cleanup_error
+            descriptor, python_fd = python_fd, None
+            actions = [] if launch is None else [launch.close]
+            if descriptor is not None:
+                actions.append(lambda: os.close(descriptor))
+            for action in actions:
+                try:
+                    action()
+                except BaseException as error:
+                    previous = primary if primary is not None else cleanup_error
+                    if previous is None:
+                        cleanup_error = error
+                    elif previous is not error:
+                        previous.cec_secondary_errors = (*getattr(previous, 'cec_secondary_errors', ()), error)[:8]
+        if DRIVER_COMMON is None:
+            close_launch()
+        else:
+            DRIVER_COMMON.cleanup_guard(close_launch)()
+        if primary is None:
+            if cleanup_error is not None:
+                raise cleanup_error
+            if DRIVER_COMMON is not None and DRIVER_COMMON.TERMINATION_REQUESTED is not None:
+                raise DRIVER_COMMON.Termination('EXTERNAL_TERMINATION')
 
 
 def inner_args(mode, *values):

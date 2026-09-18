@@ -47,6 +47,8 @@ def worker(directory, stage, descriptor=None):
     join = F.PublicJoin(fixture)
     join.S.PLAN['input'] = {'tool_images': {'python': {'path': str(image),
         'sha256': K.B.PYTHON_EXECUTABLE_SHA, 'bytes': image.stat().st_size}}}
+    if (directory / 'wrong-pin').exists():
+        join.S.PLAN['input']['tool_images']['python']['sha256'] = '0' * 64
     result = {'entry_descriptor_is_current_image': os.path.samestat(os.fstat(descriptor), os.stat('/proc/self/exe')),
               'sys_executable_uses_entry_descriptor': sys.executable == f'/proc/self/fd/{descriptor}',
               'exit': None, 'error_type': None, 'errno': None}
@@ -54,11 +56,19 @@ def worker(directory, stage, descriptor=None):
     user = os.open('/proc/self/ns/user', os.O_RDONLY | os.O_CLOEXEC)
     with join.A.LifecycleAccounting() as accounting, join.S.driver_signal_policy(join.C):
         try:
+            code = ('import os,json,time\nimage=os.stat("/proc/self/exe");held=[]\n'
+                    'for name in os.listdir("/proc/self/fd"):\n'
+                    ' try:\n'
+                    '  if os.path.samestat(os.fstat(int(name)),image):held.append(int(name))\n'
+                    ' except OSError:pass\n'
+                    'print(json.dumps({"held_image_descriptors":len(held)}),flush=True)\n'
+                    'time.sleep(.1)\nraise SystemExit(7)')
             item = join.S.start_exec('public-exec-after-entry', net, user,
-                [str(image), '-I', '-B', '-c', 'import time;time.sleep(.1);raise SystemExit(7)'],
+                [str(image), '-I', '-B', '-c', code],
                 K.B.PYTHON_EXECUTABLE_SHA)
             result['exit'] = join.S.reap(item, time.monotonic() + 3)
             result['handshake'] = item['record']['exec_handshake']['status']
+            result['target'] = json.loads(join.S.read_output(item, 4096))
         except BaseException as error:
             result['error_type'], result['errno'] = type(error).__name__, getattr(error, 'errno', None)
         finally:
@@ -86,9 +96,25 @@ class EntryLaunch(unittest.TestCase):
             self.assertIsNone(value['error_type'], value)
             self.assertEqual(value['exit'], 7)
             self.assertEqual(value['handshake'], 'READY_TO_EXEC')
+            self.assertEqual(value['target'], {'held_image_descriptors': 0})
             self.assertTrue(value['accounting_complete'], value)
             self.assertEqual(value['closed_children'], 1)
             self.assertTrue(value['all_absent'])
+            self.assertEqual(value['remaining'], [])
+
+    def test_changed_interpreter_pin_refuses_before_any_launch(self):
+        with tempfile.TemporaryDirectory(prefix='public-entry-pin-', dir=ROOT / '.local') as directory:
+            (Path(directory) / 'wrong-pin').touch()
+            result = subprocess.run([sys.executable, '-I', '-B', str(Path(__file__).resolve()),
+                                     '--before', directory], capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            value = json.loads(result.stdout)
+            self.assertTrue(value['entry_descriptor_is_current_image'])
+            self.assertTrue(value['sys_executable_uses_entry_descriptor'])
+            self.assertEqual(value['error_type'], 'ExecFailure')
+            self.assertIsNone(value['exit'])
+            self.assertTrue(value['accounting_complete'], value)
+            self.assertEqual(value['closed_children'], 0)
             self.assertEqual(value['remaining'], [])
 
 
