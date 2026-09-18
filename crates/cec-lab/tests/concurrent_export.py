@@ -806,6 +806,8 @@ class ConcurrentExport(unittest.TestCase):
         self.assertEqual(two['process_io_endpoint_deltas'][0]['delta'], dict.fromkeys(X.H.IO_NAMES, 50))
         self.assertEqual(two['process_io_endpoint_deltas'][0]['last']['sample_finished_ns'], 7 * NS + 12)
         self.assertIsNone(two['physical_wire_bytes'])
+        self.assertEqual(two['network_accounting']['failure_codes'],
+                         ['HISTORICAL_SCHEMA_NETWORK_ACCOUNTING_NOT_RECORDED'])
         self.assertIn('not', two['scope'])
         resources['process_observations'][1]['supervisor_process']['io']['write_bytes'] = 99
         self.expect('PROCESS_IO_REGRESSION', self.project, fixture, resources, supervisor)
@@ -842,7 +844,7 @@ class ConcurrentExport(unittest.TestCase):
     def test_storage_exact_raw_sweeps_and_recomputed_four_member_totals(self):
         fixture = self.fixture()
         result = self.project(fixture)
-        self.assertEqual(result['schema'], 'cec-concurrent-sanitized-resources-v5')
+        self.assertEqual(result['schema'], 'cec-concurrent-sanitized-resources-v6')
         self.assertEqual(result['storage_observations'], fixture[6]['storage_observations'])
         aggregate = result['compaction_activity']['cec_rocksdb']['aggregate']
         self.assertTrue(aggregate['all_counter_totals_available'])
@@ -855,6 +857,23 @@ class ConcurrentExport(unittest.TestCase):
             gauges = member['interval']['terminal_gauges']
             self.assertEqual(len(gauges['column_families']), 17)
             self.assertEqual(gauges['db_gauges']['running_compactions'], T.available(0))
+
+    def test_v6_network_accounting_is_sanitized_and_context_bound(self):
+        fixture = self.fixture()
+        resources, supervisor = copy.deepcopy(fixture[6]), copy.deepcopy(fixture[2])
+        manifest = fixture[0].manifest
+        supervisor['manifest_sha256'] = fixture[0].manifest_hash
+        binding = {'run_id': manifest['run_id'], 'mode': manifest['mode'],
+            'manifest_sha256': fixture[0].manifest_hash, 'generated_public_sha256': 'b' * 64,
+            'config_sha256': manifest['config_hash_hex'], 'profile_id_hex': manifest['profile_id_hex'],
+            'engine_genesis_sha256': manifest['engine_genesis_sha256'], 'freeze_sha256': 'c' * 64}
+        resources['schema'] = 'cec-concurrent-resource-observations-v6'
+        resources['network_accounting'] = X.A.incomplete(binding, 'NETWORK_ACCOUNTING_REQUEST_ABSENT')
+        result = self.project(fixture, resources, supervisor)
+        self.assertEqual(result['network_accounting']['status'], 'INCOMPLETE')
+        self.assertIsNone(result['network_accounting']['whole_participant_veth'])
+        resources['network_accounting']['binding']['profile_id_hex'] = 'd' * 64
+        self.expect('NETWORK_ACCOUNTING_EXPORT_CONTEXT', self.project, fixture, resources, supervisor)
 
     def test_unavailable_health_and_ready_false_do_not_suppress_metrics(self):
         fixture = self.fixture(); resources = copy.deepcopy(fixture[6])

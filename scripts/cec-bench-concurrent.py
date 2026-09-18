@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT.parent / 'cec-support'
 LIFECYCLE_SHA = 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8'
 SCENARIO_SHA = 'bff97a0e7235a5653427943af59d3997d6ec3da088446a7d42d8e605309c9f06'
-LAB_SHA = '1fdc67d537b70b74c171429e8f733a3fa3fb4f7cc07b2c85640d789c4b89776c'
+LAB_SHA = '34c465fd660e4bab2040861c2dc61267f210bfc29de7a3ed48dacca60c9ffe12'
 GUARD_CANDIDATE_SHA = '0e30afedccc3c8f1fd22ecb2d902d11aa2b51d2486a829d6de42c870b68c71e1'
 GUARD_BINARY_SHA = 'ccd6952ddffccb2799f82ff2fea4c289349db2d4a0a1217725351fe97bce6e4a'
 SUBPROCESS_SHA = 'baa9f9138d8d20df6284f67e7d2e790f847f65e2c5370de322d54cccd737f2d9'
@@ -38,6 +38,10 @@ OWNERSHIP_SOURCE = 'crates/cec-lab/tests/native_history_faults.py'
 OWNERSHIP_SHA = 'fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c'
 RAM_ONLY_SHA = '02e195c7c7c73809277ff6ebbda04a5ac59ef3b06a69301e4788292575f06228'
 STORAGE_SAMPLER_SHA = 'fa39304d510e1ba0de55cf4e706c482a8d8bd3b10a7c8423029217c86ee1f77d'
+NETWORK_ACCOUNTING_SOURCE = 'scripts/cec-bench-network.py'
+NETWORK_ACCOUNTING_SHA = '0f91a83af1865647efebeaec8f083cd1f185d5ba17e51ee351fe71314eaa8816'
+NETWORK_ROUTING_SOURCE = 'scripts/cec-net-routing.py'
+NETWORK_ROUTING_SHA = 'e6d976a106c25c942d4cbb09b9e79dbb10ecf47e464ae29aceba816178a47fda'
 DRIVER_REUSE_PARENT_SHA = 'e301bdd1ff24bf1d38c69f22c0d9404c06ac95983372e2ffab67431c73fb1d89'
 REUSE_OPERATIONAL_SOURCES = frozenset({
     'scripts/cec-lab', 'scripts/cec-bench-storage.py', 'scripts/cec-bench-concurrent.py',
@@ -78,6 +82,17 @@ def require(condition, code):
 def sha(path):
     with Path(path).open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def load_network_accounting():
+    path = ROOT / NETWORK_ACCOUNTING_SOURCE
+    require(not path.is_symlink() and sha(path) == NETWORK_ACCOUNTING_SHA,
+            'REVIEWED_NETWORK_ACCOUNTING_CHANGED')
+    spec = importlib.util.spec_from_file_location('cec_bench_concurrent_network', path)
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    require(value.ROUTING_SHA256 == NETWORK_ROUTING_SHA, 'REVIEWED_NETWORK_ROUTING_CHANGED')
+    return value
 
 
 def pairs(items):
@@ -1097,6 +1112,9 @@ def load_freezes(args, run, plan_version='cec-concurrent-load-plan-v1'):
     require(all(network['source_sha256'].get(name) == expected for name, expected in replacements.items()),
             'DRIVER_REUSE_NETWORK_SOURCE_MISMATCH')
     require(network['source_sha256'].get('scripts/cec-bench-concurrent.py') == sha(Path(__file__)), 'SUPERVISOR_NOT_IN_NETWORK_FREEZE')
+    require(network['source_sha256'].get(NETWORK_ACCOUNTING_SOURCE) == NETWORK_ACCOUNTING_SHA
+            and network['source_sha256'].get(NETWORK_ROUTING_SOURCE) == NETWORK_ROUTING_SHA,
+            'NETWORK_ACCOUNTING_NOT_IN_NETWORK_FREEZE')
     require(network['source_sha256'].get(OWNERSHIP_SOURCE) == OWNERSHIP_SHA, 'OWNERSHIP_NOT_IN_NETWORK_FREEZE')
     wanted_profile = {'Cargo.lock', 'artifacts/crypto-lock.json', 'artifacts/crypto-profile.json', 'artifacts/verification-key.bin'}
     require(set(network['profile']) == wanted_profile, 'NETWORK_PROFILE_FIELDS')
@@ -1107,6 +1125,8 @@ def load_freezes(args, run, plan_version='cec-concurrent-load-plan-v1'):
     return executable, {'driver_freeze_sha256': args.driver_freeze_sha256,
                         'network_freeze_sha256': args.network_freeze_sha256,
                         'driver_sha256': args.driver_sha256, 'profile': network['profile'],
+                        'source_sha256': network['source_sha256'],
+                        'binary_sha256': {name: item['sha256'] for name, item in network['binaries'].items()},
                         'expected_trace_provenance': expected_provenance(driver, network, plan_version)}
 
 
@@ -1394,7 +1414,7 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
               'locally_rejected', 'timed_out', 'stalled_poll_limit', 'known_unresolved_submitted']}}
 
 
-def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mode='required'):
+def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mode='required', network_context=None):
     records = [item for item in run.processes() if run.check_process(item)]
     require(len(records) == 8, 'EXPECTED_OWNED_PROCESSES')
     start = time.monotonic_ns()
@@ -1404,6 +1424,15 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
     stdout, stderr = private / 'driver.stdout', private / 'driver.stderr'
     argv = ['/usr/bin/time', '-v', '-o', str(private / 'driver-time.txt'), str(executable), '--plan', str(plan)]
     child, process, sampler, native_sampler, primary_error = None, None, None, None, None
+    network_module, network_state = None, None
+    if network_context is not None:
+        network_module = load_network_accounting()
+        binding = network_module.expected_binding(run, network_context['freezes'],
+                                                  network_context['generated_public_sha256'])
+        roster = network_module.expected_processes(records, network_context['freezes']['binary_sha256'])
+        clock = {'boot_id': text(Path('/proc/sys/kernel/random/boot_id')),
+                 'clock_name': 'CLOCK_MONOTONIC', 'time_namespace': os.stat('/proc/self/ns/time').st_ino}
+        network_state = network_module.begin(private, binding, roster, clock)
     last_metric_finished = None
     sampler_module = load_storage_sampler()
     def take_sample(phase):
@@ -1532,17 +1561,26 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
                     if primary_error is None:
                         raise
             finally:
-                resource = {'schema': 'cec-concurrent-resource-observations-v5', 'cgroup_io_mode': io_mode,
+                network_accounting = None
+                if network_module is not None:
+                    started = None if sampler is None else sampler.value.get('driver_started_ns')
+                    finished = None if sampler is None else sampler.value.get('driver_finished_ns')
+                    if type(started) is int and type(finished) is int:
+                        started, finished = start + started, start + finished
+                    network_accounting = network_module.finish(network_state, private, started, finished)
+                resource = {'schema': 'cec-concurrent-resource-observations-v6', 'cgroup_io_mode': io_mode,
                     'run_id': run.manifest['run_id'], 'scope': 'whole driver including setup/warmup; supervisor origin separate from Rust clocks',
                     'process_observations': snapshots, 'node_metric_observations': metrics,
                     'storage_observations': None if sampler is None else sampler.value,
                     'native_storage_observations': None if native_sampler is None else native_sampler.value,
+                    'network_accounting': network_accounting,
                     'clock_ticks_per_second': os.sysconf('SC_CLK_TCK'), 'storage_before': before_storage,
                     'limitations': ['CPU masks constrain inherited descendants; sampled threads can miss short-lived children.',
                         'Process IO is OS per-process accounting at observed endpoints; short-lived/unobserved children and startup/exit intervals are not complete device or whole-network write attribution.',
                         'Cgroup IO is separately declared; unavailable io.stat is null, never zero or a replacement device measurement.',
                         'CPUs are not exclusively reserved against unrelated host processes.', 'RSS sampling is not exact simultaneous peak.',
-                        'cgroup IO is whole-service device-layer accounting, not per-note logical writes; physical network bytes are unmeasured.',
+                        'Cgroup IO is whole-service device-layer accounting, not per-note logical writes.',
+                        'Owned-veth counters are separate from logical CEC frames; physical WAN and unique payload bytes remain null.',
                         sampler_module.SCOPE, sampler_module.NATIVE_SCOPE,
                         'CEC test cgroup forbids swapping; swap denial events are distinct from swap usage.']}
                 require(len(lab.encoded(resource)) <= MAX_RESOURCE_JSON, 'RESOURCE_OUTPUT_BOUND')
@@ -1656,7 +1694,7 @@ def verify_stopped(common, args):
             identities.add((process['pid'], int(process['start_ticks'])))
     if resource_path.exists():
         resources = read_json(resource_path, MAX_RESOURCE_JSON, True)
-        require(resources['schema'] == 'cec-concurrent-resource-observations-v5'
+        require(resources['schema'] in ('cec-concurrent-resource-observations-v5', 'cec-concurrent-resource-observations-v6')
                 and resources['cgroup_io_mode'] == args.cgroup_io_mode
                 and resources['run_id'] == run.manifest['run_id'], 'RESOURCE_RUN_IDENTITY')
         if resources.get('lifecycle_task_io') == result['lifecycle_task_io']:
@@ -1717,7 +1755,8 @@ def persist_final_accounting(lab, directory, result, observed):
         if resource_path.exists():
             resource_value = read_json(resource_path, MAX_RESOURCE_JSON, True)
             original_resource_hash = sha(resource_path)
-            require(resource_value['schema'] == 'cec-concurrent-resource-observations-v5', 'RESOURCE_ACCOUNTING_VERSION')
+            require(resource_value['schema'] in ('cec-concurrent-resource-observations-v5',
+                    'cec-concurrent-resource-observations-v6'), 'RESOURCE_ACCOUNTING_VERSION')
             resource_value['lifecycle_task_io'] = observed
             require(len(lab.encoded(resource_value)) <= MAX_RESOURCE_JSON, 'RESOURCE_SNAPSHOT_BOUND')
             lab.atomic_json(resource_path, resource_value)
@@ -1779,7 +1818,12 @@ def execute(common, args, accounting):
             require(status['ready'] and all(node['health']['reserve_count'] == 0 and node['health']['backlog'] == 0
                                            for node in status['nodes']), 'FRESH_READY_NETWORK_REQUIRED')
             accounting.phase = 'driver'
-            result['driver_exit_code'] = supervise(common, lab, run, directory, executable, plan, unit, contract['relative_path'], args.cgroup_io_mode)
+            generated = run.path / 'generated-public.json'
+            require(run.manifest['immutable_files_sha256'].get('generated-public.json') == sha(generated),
+                    'GENERATED_PUBLIC_CONTEXT_CHANGED')
+            network_context = {'freezes': freezes, 'generated_public_sha256': sha(generated)}
+            result['driver_exit_code'] = supervise(common, lab, run, directory, executable, plan, unit,
+                contract['relative_path'], args.cgroup_io_mode, network_context)
             require(common.TERMINATION_REQUESTED is None, 'EXTERNAL_TERMINATION')
             accounting.phase = 'replay'
             result['verified_replay'] = run.verify()

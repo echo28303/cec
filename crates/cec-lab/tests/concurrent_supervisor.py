@@ -451,7 +451,8 @@ class FinalAccountingPersistence(Fixtures):
 class BuildFreezes(Fixtures):
     def freezes(self):
         root, support = self.base / 'repo', self.base / 'support'
-        source_names = ['scripts/cec-bench-concurrent.py', load.OWNERSHIP_SOURCE, 'crates/cec-wallet/examples/concurrent_load.rs',
+        source_names = ['scripts/cec-bench-concurrent.py', load.NETWORK_ACCOUNTING_SOURCE,
+            load.NETWORK_ROUTING_SOURCE, load.OWNERSHIP_SOURCE, 'crates/cec-wallet/examples/concurrent_load.rs',
             'crates/cec-wallet/examples/end_to_end.rs', 'Cargo.toml', 'crates/cec-wallet/Cargo.toml']
         source_names += ['crates/cec-wallet/examples/concurrent_driver/' + name for name in ['mod.rs', 'records.rs', 'workers.rs', 'plan.schema.json', 'tests.rs']]
         source_names += ['crates/' + name for name in ['cec-wallet/src/lib.rs', 'cec-wallet/src/cli.rs', 'cec-wallet/src/timings.rs',
@@ -505,6 +506,8 @@ class BuildFreezes(Fixtures):
         with patch.object(load, 'ROOT', root), patch.object(load, 'SUPPORT', support), \
              patch.object(load, '__file__', str(root / 'scripts/cec-bench-concurrent.py')), \
              patch.object(load, 'OWNERSHIP_SHA', load.sha(root / load.OWNERSHIP_SOURCE)), \
+             patch.object(load, 'NETWORK_ACCOUNTING_SHA', load.sha(root / load.NETWORK_ACCOUNTING_SOURCE)), \
+             patch.object(load, 'NETWORK_ROUTING_SHA', load.sha(root / load.NETWORK_ROUTING_SOURCE)), \
              patch.object(load, 'GUARD_BINARY_SHA', load.sha(root / '.local/run/bin/engine_guard')), \
              patch.object(load, 'LAB_SHA', load.sha(root / '.local/run/bin/cec-lab-driver.py')):
             yield
@@ -1790,6 +1793,8 @@ class OwnershipLease(Fixtures):
             run.manifest.update(mode='cec', validators=[{}] * 4, guarded_engine={'public_fixture': True})
             run.manifest['resources']['max_pending'] = 4
             run.manifest_hash = PUBLIC_HASH
+            generated = self.put(run.path / 'generated-public.json', {'schema': 'public-fixture'})
+            run.manifest['immutable_files_sha256'] = {'generated-public.json': load.sha(generated)}
             private_workload = self.put('workload.json', workload())
             lab.new_directory = lambda path: path.mkdir(parents=True, mode=0o700)
             lab.encoded = lambda value: json.dumps(value).encode()
@@ -2127,7 +2132,8 @@ class StorageLifecycleWiring(Fixtures):
     def test_native_boundaries_share_cec_deadline_and_exact_driver_markers(self):
         error, _, saved, sampler = self.exercise('cadence')
         self.assertIsNone(error)
-        self.assertEqual(saved['resources.json']['schema'], 'cec-concurrent-resource-observations-v5')
+        self.assertEqual(saved['resources.json']['schema'], 'cec-concurrent-resource-observations-v6')
+        self.assertIsNone(saved['resources.json']['network_accounting'])
         for marker in ('driver_started_ns', 'driver_finished_ns'):
             self.assertEqual(sampler.value[marker], sampler.native.value[marker])
         self.assertEqual([row[0] for row in sampler.native.calls], ['before_driver', 'after_driver'])

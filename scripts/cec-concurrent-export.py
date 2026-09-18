@@ -24,7 +24,8 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT.parent / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', 'fa2054eac32bb3e78d2ff572b51e6b583b1b6668ad51a4bf965c8d4f44f301c7'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', 'd0c1633aa8b91f1f6bd86c5b400dd973585f39231c96a8bd2a0f4b05a0a0c86d'),
+    'network': ('scripts/cec-bench-network.py', '0f91a83af1865647efebeaec8f083cd1f185d5ba17e51ee351fe71314eaa8816'),
     'summary': ('scripts/cec-benchmark-summary.py', '25b4881d39f14103999d31c638b686c659a634e5772a0b157c7955d2c719b721'),
     'load_summary': ('scripts/cec-load-summary.py', 'd7c01d802162b91bd981f0c9cfefe46346c5a5a06dd07efb0a7b512784269f4c'),
     'load_export': ('scripts/cec-load-export.py', 'cfb7cf9b66ff0b223fb31dad055954f9af6a839eb067d6ea7fccc89933542c36'),
@@ -46,7 +47,7 @@ def module(name):
     return value
 
 
-S, H, L, E, M, C, N = [module(name) for name in PINS]
+S, A, H, L, E, M, C, N = [module(name) for name in PINS]
 require, Failure = H.require, H.Invalid
 keys, integer, boolean, digest_value, sequence = H.keys, H.integer, H.boolean, H.digest_value, H.sequence
 encode, sha = H.encode, H.sha
@@ -91,7 +92,7 @@ LIMITATIONS = [
     'Recipient primitive is unavailable as a matched per-payment native-verification interval; shared-history and explicit per-target phase durations remain separate raw observations.',
     'One Rust monotonic origin covers command, role and delivery clocks. Supervisor resource clocks have another origin and are never subtracted from Rust clocks.',
     'CPU is whole dedicated service before preparation through after replay/teardown, including setup/warmup. Sampled RSS is not an exact simultaneous peak.',
-    'Lifecycle task I/O has its own wait census and interval. Per-node/network 512-byte rusage units, final parent task byte counters, device-layer cgroup IO and retained file sizes are distinct. Physical network bytes, SSD writes and per-note physical writes remain unmeasured.',
+    'Lifecycle task I/O has its own wait census and interval. Logical CEC frames, owned-veth bytes, task counters, device-layer cgroup IO and retained files are distinct. Physical WAN bytes, unique payload bytes, SSD writes and per-note physical writes remain null.',
     'CEC RocksDB and native GoLevelDB compaction accounting remain separate, over individually bracketed whole-driver endpoints including setup/warmup/drain and excluding replay/shutdown. Native counts and returned per-level file bytes/timers are distinct; missing/restarted/decreasing or changed-level coverage remains null. No common Rust-clock steady interval, unconditional native byte sum or physical-device attribution is inferred.',
     'The JSON tool binds existing native verification and full signed replay; it does not execute a verifier. Failed/incomplete collections unsupported by this first projector are refused and retained privately.',
     'Candidate preparation performs no secret scan. Combined export scans node/native/transport/metrics/wrapping patterns only; both disjoint13-wallet actual-derived scans remain mandatory and separate.',
@@ -929,10 +930,29 @@ def native_storage_dataset(value, cec, supervisor, lifecycle, process_samples, m
 
 
 def resource_projection(value, supervisor, manifest, *, storage_inputs):
-    keys(value, ('schema', 'run_id', 'scope', 'cgroup_io_mode', 'process_observations', 'node_metric_observations',
-                 'clock_ticks_per_second', 'storage_before', 'limitations', 'lifecycle_task_io', 'storage_observations',
-                 'native_storage_observations'))
-    require(value['schema'] == 'cec-concurrent-resource-observations-v5' and value['run_id'] == manifest['run_id']
+    version = value.get('schema')
+    required = ('schema', 'run_id', 'scope', 'cgroup_io_mode', 'process_observations', 'node_metric_observations',
+                'clock_ticks_per_second', 'storage_before', 'limitations', 'lifecycle_task_io', 'storage_observations',
+                'native_storage_observations')
+    if version == 'cec-concurrent-resource-observations-v6':
+        keys(value, (*required, 'network_accounting'))
+        network_accounting = A.sanitize(value['network_accounting'])
+        require(network_accounting['binding']['run_id'] == manifest['run_id']
+                and network_accounting['binding']['mode'] == manifest['mode']
+                and network_accounting['binding']['manifest_sha256'] == supervisor['manifest_sha256']
+                and network_accounting['binding']['config_sha256'] == manifest['config_hash_hex']
+                and network_accounting['binding']['profile_id_hex'] == manifest['profile_id_hex']
+                and network_accounting['binding']['engine_genesis_sha256'] == manifest['engine_genesis_sha256'],
+                'NETWORK_ACCOUNTING_EXPORT_CONTEXT')
+    else:
+        keys(value, required)
+        require(version == 'cec-concurrent-resource-observations-v5', 'RESOURCE_CONTEXT')
+        network_accounting = {'schema': 'cec-concurrent-network-accounting-unavailable-v1',
+            'status': 'INCOMPLETE', 'failure_codes': ['HISTORICAL_SCHEMA_NETWORK_ACCOUNTING_NOT_RECORDED'],
+            'whole_participant_veth': None, 'whole_validator_veth': None, 'client_veth': None,
+            'interface_interval': None, 'physical_ethernet_or_wan_bytes': None,
+            'unique_payload_bytes': None, 'traffic_delivery_complete': None}
+    require(value['run_id'] == manifest['run_id']
         and value['cgroup_io_mode'] == supervisor['cgroup_io_mode'], 'RESOURCE_CONTEXT')
     lifecycle = lifecycle_projection(value['lifecycle_task_io'])
     require(value['lifecycle_task_io'] == supervisor['lifecycle_task_io'], 'ACCOUNTING_RESULT_RESOURCE_MISMATCH')
@@ -1042,7 +1062,7 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
                 require(all(row['io'][name] >= endpoint['last']['counters'][name] for name in H.IO_NAMES), 'PROCESS_IO_REGRESSION')
                 endpoint['last'] = observation; endpoint['sample_count'] += 1
                 endpoint['delta'] = {name: row['io'][name] - endpoint['first']['counters'][name] for name in H.IO_NAMES}
-    return {'schema': 'cec-concurrent-sanitized-resources-v5', 'clock_ticks_per_second': integer(value['clock_ticks_per_second'], 1000000),
+    return {'schema': 'cec-concurrent-sanitized-resources-v6', 'clock_ticks_per_second': integer(value['clock_ticks_per_second'], 1000000),
         'lifecycle_task_io': lifecycle,
         'task_io_scopes': scopes,
         'ram_only': {'property_memory_swap_max': '0', 'before': swap_before, 'after_stop': None,
@@ -1053,6 +1073,7 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
         'process_samples': samples, 'node_metric_samples': metrics, 'whole_service_before': before, 'whole_service_after': after,
         'storage_observations': storage_observations,
         'native_storage_observations': native_observations,
+        'network_accounting': network_accounting,
         'whole_service_cpu_seconds_delta': cpu, 'storage_before': H.storage(value['storage_before'], members),
         'storage_after_stop': H.storage(supervisor.get('storage_after_stop'), members),
         'scope': 'Separate supervisor origin; complete driver including setup/warmup. Whole-service and lifecycle task counters also include startup/replay/teardown. Lifecycle excludes initialization and final telemetry/export writes. File blocks, kernel task writes and device IO are not per-note physical writes.',
