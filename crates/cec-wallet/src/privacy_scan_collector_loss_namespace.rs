@@ -3121,9 +3121,11 @@ fn wallet_outcome(v: &Value, step: &str, tx: &str) -> ScanResult<()> {
             "CL4_WALLET_NATIVE_RECEIPT",
         )?;
         let h = integer(&v["checkpoint_height_verified"], 0, 4096)?;
+        // This is the independently synchronized prefix height, even when the
+        // receipt's transaction is not yet included in that prefix.
         need(
-            (v["state"] != "FINAL_NOT_YET_SPENDABLE" || h == 0)
-                && (step != "receive-checkpointed" || (v["state"] == "CHECKPOINTED" && h > 0)),
+            (v["state"] != "CHECKPOINTED" || h > 0)
+                && (step != "receive-checkpointed" || v["state"] == "CHECKPOINTED"),
             "CL4_WALLET_CHECKPOINT",
         )
     }
@@ -3684,6 +3686,54 @@ mod tests {
         v["state"] = json!("CHECKPOINTED");
         v["checkpoint_height_verified"] = json!(6);
         good(wallet_outcome(&v, "receive-checkpointed", "t"));
+    }
+    #[test]
+    fn v4_wallet_checkpoint_final_receipt_can_follow_nonzero_verified_prefix() {
+        let v = json!({"tx_id_hex":"t","state":"FINAL_NOT_YET_SPENDABLE","receipt_independently_verified":true,"checkpoint_height_verified":32});
+        good(wallet_outcome(&v, "receive-final", "t"));
+        assert!(wallet_outcome(&v, "receive-checkpointed", "t").is_err());
+    }
+    #[test]
+    fn v4_wallet_checkpoint_zero_height_never_proves_checkpointed() {
+        let v = json!({"tx_id_hex":"t","state":"CHECKPOINTED","receipt_independently_verified":true,"checkpoint_height_verified":0});
+        for step in ["receive-final", "receive-checkpointed"] {
+            assert!(wallet_outcome(&v, step, "t").is_err(), "{step}");
+        }
+    }
+    #[test]
+    fn v4_wallet_checkpoint_receipt_state_and_height_boundaries_stay_strict() {
+        let mut v = json!({"tx_id_hex":"t","state":"FINAL_NOT_YET_SPENDABLE","receipt_independently_verified":true,"checkpoint_height_verified":0});
+        for height in [0, 1, 32, 4096] {
+            v["checkpoint_height_verified"] = json!(height);
+            good(wallet_outcome(&v, "receive-final", "t"));
+            assert!(wallet_outcome(&v, "receive-checkpointed", "t").is_err());
+        }
+        v["state"] = json!("CHECKPOINTED");
+        for height in [1, 37, 4096] {
+            v["checkpoint_height_verified"] = json!(height);
+            for step in ["receive-final", "receive-checkpointed"] {
+                good(wallet_outcome(&v, step, "t"));
+            }
+        }
+        for height in [
+            json!(-1),
+            json!(4097),
+            json!(true),
+            json!("32"),
+            Value::Null,
+        ] {
+            v["checkpoint_height_verified"] = height;
+            for step in ["receive-final", "receive-checkpointed"] {
+                assert!(wallet_outcome(&v, step, "t").is_err());
+            }
+        }
+        v["checkpoint_height_verified"] = json!(37);
+        v["receipt_independently_verified"] = json!(false);
+        assert!(wallet_outcome(&v, "receive-final", "t").is_err());
+        v["receipt_independently_verified"] = json!(true);
+        assert!(wallet_outcome(&v, "receive-final", "other-tx").is_err());
+        v["extra"] = json!(true);
+        assert!(wallet_outcome(&v, "receive-final", "t").is_err());
     }
     #[test]
     fn v4_artifact_raw_envelopes_are_exact_and_bounded() {
