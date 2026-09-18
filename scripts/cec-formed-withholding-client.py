@@ -9,8 +9,9 @@ an authority. Historical former execution is authenticated controller evidence,
 not independently reconstructible by this child. Full native/absence/stall/replay
 and privacy oracles belong to the future separately tagged F01 controller.
 
-Every attempt is consumed before network I/O. A partial/failed attempt poisons
-all subsequent steps, including after child restart. WITHHOLD never opens the
+The controller durably consumes each ordinal before launch; this child joins
+that intent and consumes its own claim before context or stage work. A failed
+attempt poisons all subsequent steps, including after child restart. WITHHOLD never opens the
 former job, result, completion record or receipt. Only RELEASE opens those files.
 Outputs contain hashes/context and admission status, never payment/receipt bytes.
 """
@@ -135,7 +136,7 @@ def read_at(fd, name, maximum=MAX_JSON, sealed=True):
         os.close(f)
 
 
-def file_hash(path, maximum=64*1024**2):
+def file_hash(path, maximum=64*1024**2, image=None):
     absolute(path)
     fd = directory(str(Path(path).parent))
     f = None
@@ -144,6 +145,10 @@ def file_hash(path, maximum=64*1024**2):
         s = os.fstat(f)
         need(stat.S_ISREG(s.st_mode) and s.st_uid in (0, os.getuid()) and not s.st_mode & 0o022
              and 0 < s.st_size <= maximum, 'SOURCE_FILE')
+        if image is not None:
+            need(path == image['path'] and (s.st_dev, s.st_ino, s.st_size) ==
+                 (image['device'], image['inode'], image['bytes'])
+                 and os.path.samestat(s, os.stat('/proc/self/exe')), 'INTERPRETER_IDENTITY')
         h = hashlib.sha256()
         remaining = s.st_size
         while remaining:
@@ -196,12 +201,17 @@ def plan_shape(p):
     fields(p['directory'], 'path device inode ledger_device ledger_inode lease_device lease_inode')
     absolute(p['directory']['path'])
     need(all(number(v, 1) for k, v in p['directory'].items() if k != 'path'), 'DIRECTORY_IDENTITY')
-    fields(p['parent'], 'pid start_ticks argv_sha256 source_path source_sha256')
+    fields(p['parent'], 'pid start_ticks argv_sha256 source_path source_sha256 image')
     parent = p['parent']
     need(number(parent['pid'], 2) and number(parent['start_ticks'], 1)
          and digest(parent['argv_sha256']) and digest(parent['source_sha256']), 'PARENT_SHAPE')
     absolute(parent['source_path'])
-    need(Path(parent['source_path']).name == 'ironwood-publication-namespace.py', 'PARENT_SOURCE_NAME')
+    need(Path(parent['source_path']).name == 'ironwood-formed-withholding.py', 'PARENT_SOURCE_NAME')
+    fields(parent['image'], 'path sha256 bytes device inode')
+    absolute(parent['image']['path'])
+    need(parent['image']['sha256'] == p['interpreter_sha256']
+         and number(parent['image']['bytes'], 1, 64*1024**2)
+         and all(number(parent['image'][k], 1) for k in ('device', 'inode')), 'PARENT_IMAGE_AUTHORITY')
     for key in ('namespace', 'host_namespace'):
         fields(p[key], 'net user')
         need(all(number(v, 1) for v in p[key].values()), 'NAMESPACE_SHAPE')
@@ -226,10 +236,13 @@ def plan_shape(p):
     need(p['t']['tx_id_hex'] != p['u']['tx_id_hex']
          and p['t']['payment_sha256'] != p['u']['payment_sha256'], 'DISTINCT_U')
     f = p['formation']
-    fields(f, 'job_sha256 result_sha256 receipt_sha256 completion_sha256 helper_sha256 observer_sha256 rc_sha256 vote_sha256')
-    need(all(digest(v) for k, v in f.items() if k != 'vote_sha256')
+    fields(f, 'job_sha256 result_sha256 receipt_sha256 completion_sha256 helper_sha256 observer_sha256 rc_sha256 vote_sha256 tracer')
+    need(all(digest(v) for k, v in f.items() if k not in ('vote_sha256', 'tracer'))
          and type(f['vote_sha256']) is list and len(f['vote_sha256']) == 3
          and all(digest(v) for v in f['vote_sha256']) and len(set(f['vote_sha256'])) == 3, 'FORMATION_PINS')
+    fields(f['tracer'], 'path sha256 bytes')
+    absolute(f['tracer']['path'])
+    need(digest(f['tracer']['sha256']) and number(f['tracer']['bytes'], 1, 64*1024**2), 'TRACER_IMAGE')
     return p
 
 
@@ -250,8 +263,10 @@ def context(p):
     need(file_hash(p['parent']['source_path'], 1024**2) == p['parent']['source_sha256']
          and file_hash(str(SELF), 1024**2) == p['client_sha256'], 'SOURCE_PIN')
     executable = str(Path('/proc/self/exe').resolve(strict=True))
-    need(file_hash(executable) == p['interpreter_sha256']
-         and str(Path(f'/proc/{parent["pid"]}/exe').resolve(strict=True)) == executable, 'INTERPRETER_PIN')
+    # The sealed plan carries the coordinator's retained image authority. The
+    # dropped child can validate its own image, but cannot dereference the
+    # capability-retaining parent's ptrace-gated /proc/PID/exe.
+    need(file_hash(executable, image=p['parent']['image']) == p['interpreter_sha256'], 'INTERPRETER_PIN')
     need({k: Path('/proc/self/ns/'+k).stat().st_ino for k in ('net', 'user')} == p['namespace']
          and Path('/proc/self/ns/time').stat().st_ino == p['clock']['time_namespace']
          and Path('/proc/sys/kernel/random/boot_id').read_text().strip() == p['clock']['boot_id'], 'NAMESPACE_CLOCK')
@@ -266,22 +281,52 @@ def context(p):
     need(time.monotonic_ns() < p['work_deadline_ns'], 'WORK_DEADLINE')
 
 
+def child_identity(row):
+    fields(row, 'pid start_ticks')
+    need(number(row['pid'], 2) and number(row['start_ticks'], 1), 'CHILD_IDENTITY')
+    return row['pid'], row['start_ticks']
+
+
+def own_child():
+    row = process(os.getpid())
+    need(row['state'] not in ('Z', 'X'), 'CHILD_NOT_LIVE')
+    return {'pid': row['pid'], 'start_ticks': row['start_ticks']}
+
+
+def action_argv(p, psha, step):
+    return [p['parent']['image']['path'], '-B', str(SELF), '--directory',
+            p['directory']['path'], '--plan-sha256', psha, '--step', step]
+
+
+def launch_shape(row, p, psha, step):
+    """Durable controller intent, written before launching any child attempt."""
+    fields(row, 'schema plan_sha256 step parent created_ns argv')
+    slot = p['arm_ns']+SLOTS[STEPS.index(step)]*NS
+    need(row['schema'] == 'cec-formed-withholding-launch-v1' and row['plan_sha256'] == psha
+         and row['step'] == step and row['parent'] == p['parent']
+         and row['argv'] == action_argv(p, psha, step)
+         and number(row['created_ns']) and slot <= row['created_ns'] <= slot+NS, 'LAUNCH_CONTEXT')
+
+
 def claim_shape(row, psha, step, p):
-    fields(row, 'schema plan_sha256 step started_ns parent')
+    fields(row, 'schema plan_sha256 step started_ns parent child launch_sha256')
     need(row['schema'] == 'cec-formed-withholding-attempt-v1' and row['plan_sha256'] == psha
          and row['step'] == step and row['parent'] == p['parent'], 'CLAIM_CONTEXT')
     slot = p['arm_ns']+SLOTS[STEPS.index(step)]*NS
     need(number(row['started_ns']) and slot <= row['started_ns'] <= slot+NS, 'CLAIM_SLOT')
+    child_identity(row['child'])
+    need(digest(row['launch_sha256']), 'CLAIM_LAUNCH')
 
 
 def result_shape(row, psha, step, claim, p):
     fields(row, 'schema plan_sha256 step claim_sha256 started_ns finished_ns request_sha256 response_sha256 '
-           'response_bytes tx_id_hex status scope')
+           'response_bytes tx_id_hex status scope child')
     index = STEPS.index(step)
     slot = p['arm_ns']+SLOTS[index]*NS
     need(row['schema'] == 'cec-formed-withholding-action-result-v1' and row['plan_sha256'] == psha
          and row['step'] == step and row['claim_sha256'] == sha(encoded(claim))
          and row['started_ns'] == claim['started_ns'] and number(row['finished_ns'])
+         and row['child'] == claim['child']
          and row['started_ns'] <= row['finished_ns'] <= slot+(5 if step == 'release' else 10)*NS
          and digest(row['request_sha256']) and digest(row['response_sha256'])
          and number(row['response_bytes'], 1, MAX_JSON)
@@ -290,51 +335,61 @@ def result_shape(row, psha, step, claim, p):
          and row['scope'] == SCOPE, 'RESULT_CONTEXT')
 
 
-def prior_actions(ledger, p, psha, index):
-    expected = {'lease'}
+def prior_actions(ledger, p, psha, index, u_request_sha256, current_child):
+    expected = {'lease', STEPS[index]+'.launch.json', STEPS[index]+'.claim.json'}
     retained = {}
+    children = {child_identity(current_child)}
     for i in range(index):
         step = STEPS[i]
-        expected.update((step+'.claim.json', step+'.result.json', step+'.response.json', step+'.completion.json'))
+        expected.update(step+'.'+suffix for suffix in
+                        ('launch.json', 'claim.json', 'result.json', 'response.json', 'completion.json'))
+        launch_raw = read_at(ledger, step+'.launch.json')
+        launch = parsed(launch_raw, True)
+        launch_shape(launch, p, psha, step)
         claim = parsed(read_at(ledger, step+'.claim.json'), True)
         result = parsed(read_at(ledger, step+'.result.json'), True)
         claim_shape(claim, psha, step, p)
+        need(claim['launch_sha256'] == sha(launch_raw)
+             and launch['created_ns'] <= claim['started_ns'], 'CLAIM_LAUNCH')
         result_shape(result, psha, step, claim, p)
+        need(result['request_sha256'] == u_request_sha256, 'PRIOR_REQUEST_JOIN')
         response = read_at(ledger, step+'.response.json')
         need(sha(response) == result['response_sha256'] and len(response) == result['response_bytes'],
              'PRIOR_RESPONSE_JOIN')
         response_ok(response, p, step)
         completion = parsed(read_at(ledger, step+'.completion.json'), True)
-        fields(completion, 'schema plan_sha256 step result_sha256 parent completed_ns child')
+        fields(completion, 'schema plan_sha256 step launch_sha256 result_sha256 parent completed_ns child')
         need(completion['schema'] == 'cec-formed-withholding-child-completion-v1'
              and completion['plan_sha256'] == psha and completion['step'] == step
+             and completion['launch_sha256'] == claim['launch_sha256']
              and completion['result_sha256'] == sha(encoded(result)) and completion['parent'] == p['parent']
              and number(completion['completed_ns']) and result['finished_ns'] <= completion['completed_ns']
              <= p['arm_ns']+(SLOTS[i]+24)*NS, 'U_COMPLETION_CONTEXT')
         child = completion['child']
         fields(child, 'pid start_ticks parent_pid client_sha256 interpreter_sha256 argv exit_code reaped identity_absent')
         need(number(child['pid'], 2) and number(child['start_ticks'], 1)
+             and {'pid':child['pid'], 'start_ticks':child['start_ticks']} == claim['child']
              and child['parent_pid'] == p['parent']['pid'] and child['client_sha256'] == p['client_sha256']
              and child['interpreter_sha256'] == p['interpreter_sha256']
-             and type(child['argv']) is list and len(child['argv']) == 9
-             and type(child['argv'][0]) is str and child['argv'][0].startswith('/')
-             and child['argv'][1:] == ['-B', str(SELF), '--directory', p['directory']['path'],
-                                       '--plan-sha256', psha, '--step', step]
+             and child['argv'] == action_argv(p, psha, step)
              and type(child['exit_code']) is int and child['exit_code'] == 0
              and child['reaped'] is True and child['identity_absent'] is True, 'U_ORDINARY_EXIT')
+        pair = (child['pid'], child['start_ticks'])
+        need(pair not in children, 'DUPLICATE_CHILD_IDENTITY')
+        children.add(pair)
         try:
             actual = process(child['pid'])
         except FileNotFoundError:
             actual = None
         need(actual is None or actual['start_ticks'] != child['start_ticks'], 'U_CHILD_STILL_PRESENT')
-        for suffix in ('claim.json', 'result.json', 'response.json', 'completion.json'):
+        for suffix in ('launch.json', 'claim.json', 'result.json', 'response.json', 'completion.json'):
             name = step+'.'+suffix
             retained[name] = read_at(ledger, name)
     need(set(os.listdir(ledger)) == expected, 'CONSUMED_OR_INCOMPLETE_SEQUENCE')
-    return retained
+    return retained, children
 
 
-def formation(root, p):
+def formation(root, p, used_children):
     """No call from U branch. All historical process fields are parent testimony."""
     f = p['formation']
     job_raw = read_at(root, 'former-job.json')
@@ -372,7 +427,7 @@ def formation(root, p):
     need(all(type(result[k]) is type(v) and result[k] == v for k, v in expected.items())
          and all(type(i) is int for i in result['publish_signers']), 'FORMER_RESULT_CONTEXT')
     fields(complete, 'schema parent run_id runtime_plan_sha256 clock cgroup started_ns finished_ns '
-           'job_sha256 result_sha256 receipt_sha256 child observer_trace_sha256')
+           'job_sha256 result_sha256 receipt_sha256 tracer former observer_trace_sha256')
     need(complete['schema'] == 'cec-formed-withholding-formation-completion-v1'
          and complete['parent'] == p['parent'] and complete['run_id'] == p['run_id']
          and complete['runtime_plan_sha256'] == p['runtime_plan_sha256']
@@ -382,21 +437,39 @@ def formation(root, p):
          and number(complete['started_ns']) and number(complete['finished_ns'])
          and p['arm_ns'] <= complete['started_ns'] <= complete['finished_ns'] <= p['arm_ns']+180*NS,
          'FORMER_COMPLETION_CONTEXT')
-    child = complete['child']
-    fields(child, 'pid start_ticks parent_pid image_path image_sha256 argv job_path exit_code reaped identity_absent')
+    tracer = complete['tracer']
+    fields(tracer, 'pid start_ticks parent_pid image_path image_sha256 argv exit_code reaped identity_absent')
+    need(number(tracer['pid'], 2) and number(tracer['start_ticks'], 1)
+         and tracer['parent_pid'] == p['parent']['pid'] and tracer['pid'] != p['parent']['pid']
+         and tracer['image_path'] == f['tracer']['path'] and tracer['image_sha256'] == f['tracer']['sha256']
+         and type(tracer['exit_code']) is int and tracer['exit_code'] == 0
+         and tracer['reaped'] is True and tracer['identity_absent'] is True, 'TRACER_ORDINARY_EXIT')
+    child = complete['former']
+    fields(child, 'pid start_ticks parent_pid image_path image_sha256 argv job_path exit_code identity_absent '
+           'terminal_source observed_ns identity_observation_sha256 exec_record_sha256 exit_record_sha256')
     absolute(child['image_path']); absolute(child['job_path'])
     need(number(child['pid'], 2) and number(child['start_ticks'], 1)
-         and child['parent_pid'] == p['parent']['pid'] and child['image_sha256'] == f['helper_sha256']
+         and child['parent_pid'] == tracer['pid'] and child['pid'] not in (p['parent']['pid'], tracer['pid'])
+         and child['image_sha256'] == f['helper_sha256']
          and child['argv'] == [child['image_path'], '--job', child['job_path'], '--job-sha256', f['job_sha256']]
          and type(child['exit_code']) is int and child['exit_code'] == 0
-         and child['reaped'] is True and child['identity_absent'] is True, 'FORMER_ORDINARY_EXIT')
+         and child['identity_absent'] is True and child['terminal_source'] == 'process_trace'
+         and number(child['observed_ns']) and complete['started_ns'] <= child['observed_ns'] <= complete['finished_ns']
+         and all(digest(child[k]) for k in ('identity_observation_sha256', 'exec_record_sha256', 'exit_record_sha256')),
+         'FORMER_TRACE_TERMINAL')
+    need(tracer['argv'] == [f['tracer']['path'], '-ff', '-qq', '-s', '4096', '-e', 'trace=process',
+         '-o', p['directory']['path']+'/former-trace/process', *child['argv']], 'TRACER_COMMAND')
+    pair = (tracer['pid'], tracer['start_ticks'])
+    need(pair not in used_children and (child['pid'], child['start_ticks']) not in {*used_children, pair},
+         'DUPLICATE_CHILD_IDENTITY')
     # An absent/reused PID cannot establish historical execution, but a matching
     # still-live former contradicts the sealed ordinary-completion record.
-    try:
-        actual = process(child['pid'])
-    except FileNotFoundError:
-        actual = None
-    need(actual is None or actual['start_ticks'] != child['start_ticks'], 'FORMER_STILL_PRESENT')
+    for row in (tracer, child):
+        try:
+            actual = process(row['pid'])
+        except FileNotFoundError:
+            actual = None
+        need(actual is None or actual['start_ticks'] != row['start_ticks'], 'FORMER_STILL_PRESENT')
     return receipt
 
 
@@ -467,30 +540,42 @@ def run(directory_path, expected, step):
                      (expected_directory['ledger_device'], expected_directory['ledger_inode'])
                  and (s.st_dev, s.st_ino) ==
                      (expected_directory['lease_device'], expected_directory['lease_inode']), 'DIRECTORY_IDENTITY')
-            context(p)
             index = STEPS.index(step)
-            retained = prior_actions(ledger, p, expected, index)
+            # The controller must already have consumed the actual launch,
+            # including any failure before this child can acquire its lease.
+            launch_raw = read_at(ledger, step+'.launch.json')
             started = time.monotonic_ns()
             slot = p['arm_ns']+SLOTS[index]*NS
-            need(slot <= started <= slot+NS, 'ACTION_SLOT')
+            self_child = own_child()
             claim = {'schema':'cec-formed-withholding-attempt-v1', 'plan_sha256':expected,
-                'step':step, 'started_ns':started, 'parent':p['parent']}
+                'step':step, 'started_ns':started, 'parent':p['parent'],
+                'child':self_child, 'launch_sha256':sha(launch_raw)}
+            need(step+'.claim.json' not in os.listdir(ledger), 'CONSUMED_OR_INCOMPLETE_SEQUENCE')
             place(ledger, step+'.claim.json', encoded(claim))
             deadline = slot+(5 if step == 'release' else 10)*NS
             def expired(_signum, _frame):
                 raise Failure('ACTION_DEADLINE')
             old_handler = signal.signal(signal.SIGALRM, expired)
             signal.setitimer(signal.ITIMER_REAL, max(0.000001, (deadline-time.monotonic_ns())/NS))
+            need(slot <= started <= slot+NS, 'ACTION_SLOT')
+            launch = parsed(launch_raw, True)
+            launch_shape(launch, p, expected, step)
+            need(launch['created_ns'] <= started, 'CLAIM_LAUNCH')
+            context(p)
+            u_payload = read_at(root, 'u.bin', MAX_ARTIFACT)
+            need(sha(u_payload) == p['u']['payment_sha256'] and tx_id(u_payload) == p['u']['tx_id_hex'], 'EXACT_U')
+            u_request_sha256 = sha(request_for(p, 'u-0', u_payload)[2])
+            retained, used_children = prior_actions(ledger, p, expected, index, u_request_sha256, self_child)
             if step == 'release':
-                payload = formation(root, p)
+                payload = formation(root, p, used_children)
             else:
-                payload = read_at(root, 'u.bin', MAX_ARTIFACT)
-                need(sha(payload) == p['u']['payment_sha256'] and tx_id(payload) == p['u']['tx_id_hex'], 'EXACT_U')
+                payload = u_payload
             address, path, body = request_for(p, step, payload)
+            retained.update({step+'.launch.json':launch_raw, step+'.claim.json':encoded(claim)})
             context(p)
             need(read_at(root, 'plan.json') == raw, 'PLAN_CHANGED')
             need(identity(os.stat('lease', dir_fd=ledger, follow_symlinks=False)) == identity(s), 'LEASE_CHANGED')
-            need(set(os.listdir(ledger)) == {'lease', step+'.claim.json', *retained}, 'LEDGER_CHANGED')
+            need(set(os.listdir(ledger)) == {'lease', *retained}, 'LEDGER_CHANGED')
             need(all(read_at(ledger, name) == value for name, value in retained.items()), 'PRIOR_CHANGED')
             response = post(address, path, body, deadline)
             # Retain even a refused response. A missing success record poisons
@@ -504,6 +589,7 @@ def run(directory_path, expected, step):
             row = {'schema':'cec-formed-withholding-action-result-v1', 'plan_sha256':expected,
                 'step':step, 'claim_sha256':sha(encoded(claim)), 'started_ns':started, 'finished_ns':finished,
                 'request_sha256':sha(body), 'response_sha256':sha(response), 'response_bytes':len(response),
+                'child':self_child,
                 'tx_id_hex':p['t' if step == 'release' else 'u']['tx_id_hex'],
                 'status':'CHECKTX_ADMITTED_ONLY' if step == 'release' else 'U_ADMITTED_ONLY', 'scope':SCOPE}
             result_shape(row, expected, step, claim, p)

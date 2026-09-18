@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import tempfile
 import sys
+import subprocess
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -38,7 +40,8 @@ class Fixture:
             'manifest_sha256':H(1), 'config_hash_hex':H(2), 'profile_id_hex':H(3), 'genesis_sha256':H(4),
             'runtime_plan_sha256':H(5), 'client_sha256':H(6), 'interpreter_sha256':H(7),
             'parent':{'pid':123, 'start_ticks':456, 'argv_sha256':H(8),
-                'source_path':'/public/ironwood-publication-namespace.py', 'source_sha256':H(9)},
+                'source_path':'/public/ironwood-formed-withholding.py', 'source_sha256':H(9),
+                'image':{'path':'/public/python3','sha256':H(7),'bytes':100,'device':1,'inode':2}},
             'namespace':{'net':11, 'user':12}, 'host_namespace':{'net':21, 'user':22},
             'clock':{'boot_id':'12345678-1234-1234-1234-123456789abc', 'time_namespace':31},
             'cgroup':'/user.slice/user-1000.slice/user@1000.service/app.slice/cec-ram-formed-withholding-public.service',
@@ -50,6 +53,7 @@ class Fixture:
             'formation':{k:H(i+40) for i, k in enumerate(('job_sha256','result_sha256','receipt_sha256',
                 'completion_sha256','helper_sha256','observer_sha256','rc_sha256'))}}
         self.p['formation']['vote_sha256'] = [H(51), H(52), H(53)]
+        self.p['formation']['tracer']={'path':'/public/strace','sha256':H(54),'bytes':100}
         root_stat, ledger_stat, lease_stat = [path.stat() for path in (self.root, self.root/'ledger', self.root/'ledger/lease')]
         self.p['directory'] = {'path':str(self.root), 'device':root_stat.st_dev, 'inode':root_stat.st_ino,
             'ledger_device':ledger_stat.st_dev, 'ledger_inode':ledger_stat.st_ino,
@@ -86,10 +90,17 @@ class Fixture:
             'run_id':p['run_id'], 'runtime_plan_sha256':p['runtime_plan_sha256'], 'clock':p['clock'],
             'cgroup':p['cgroup'], 'started_ns':p['arm_ns']+160*C.NS, 'finished_ns':p['arm_ns']+180*C.NS,
             'job_sha256':f['job_sha256'], 'result_sha256':f['result_sha256'], 'receipt_sha256':f['receipt_sha256'],
-            'observer_trace_sha256':H(99), 'child':{'pid':987654321, 'start_ticks':1,
-                'parent_pid':p['parent']['pid'], 'image_path':'/public/former', 'image_sha256':f['helper_sha256'],
+            'observer_trace_sha256':H(99), 'former':{'pid':987654321, 'start_ticks':1,
+                'parent_pid':987654322, 'image_path':'/public/former', 'image_sha256':f['helper_sha256'],
                 'job_path':'/public/former-job.json', 'argv':['/public/former','--job','/public/former-job.json',
-                    '--job-sha256',f['job_sha256']], 'exit_code':0, 'reaped':True, 'identity_absent':True}}
+                    '--job-sha256',f['job_sha256']], 'exit_code':0, 'identity_absent':True,
+                'terminal_source':'process_trace','observed_ns':p['arm_ns']+170*C.NS,
+                'identity_observation_sha256':H(100),'exec_record_sha256':H(101),'exit_record_sha256':H(102)}}
+        complete['tracer']={'pid':987654322,'start_ticks':1,'parent_pid':p['parent']['pid'],
+            'image_path':f['tracer']['path'],'image_sha256':f['tracer']['sha256'],
+            'argv':[f['tracer']['path'],'-ff','-qq','-s','4096','-e','trace=process','-o',
+                    p['directory']['path']+'/former-trace/process',*complete['former']['argv']],
+            'exit_code':0,'reaped':True,'identity_absent':True}
         if change_completion:
             change_completion(complete)
         complete_raw = C.encoded(complete)
@@ -110,16 +121,26 @@ class Fixture:
             return C.encoded({'ok':True,'code':None,'data':{'tx_id_hex':self.p['u']['tx_id_hex'],'status':'PENDING_UNKNOWN'}})
         return C.encoded({'jsonrpc':'2.0','id':1,'result':{'code':0,'data':'','log':'','codespace':'','hash':'A'*64}})
 
-    def invoke(self, step, offset=0, post=None):
+    def invoke(self, step, offset=0, post=None, context=None):
         now = self.p['arm_ns']+C.SLOTS[C.STEPS.index(step)]*C.NS+offset
-        with mock.patch.object(C, 'context'), mock.patch.object(C.time, 'monotonic_ns', return_value=now), \
+        launch_path = self.root/'ledger'/(step+'.launch.json')
+        if not launch_path.exists():
+            launch = {'schema':'cec-formed-withholding-launch-v1','plan_sha256':self.psha,
+                'step':step,'parent':self.p['parent'],
+                'created_ns':self.p['arm_ns']+C.SLOTS[C.STEPS.index(step)]*C.NS,
+                'argv':C.action_argv(self.p,self.psha,step)}
+            seal(launch_path,C.encoded(launch))
+        child = {'pid':987654400+C.STEPS.index(step),'start_ticks':1}
+        with mock.patch.object(C, 'context', side_effect=context), mock.patch.object(C.time, 'monotonic_ns', return_value=now), \
+             mock.patch.object(C, 'own_child', return_value=child), \
              mock.patch.object(C, 'post', side_effect=post or self.http):
             result = C.run(str(self.root), self.psha, step)
         # Explicit public fake parent evidence, never asserted as process history.
         if step != 'release':
             completion = {'schema':'cec-formed-withholding-child-completion-v1', 'plan_sha256':self.psha,
                 'step':step, 'result_sha256':C.sha(C.encoded(result)), 'parent':self.p['parent'],
-                'completed_ns':now, 'child':{'pid':987654320, 'start_ticks':1,
+                'launch_sha256':C.sha(launch_path.read_bytes()),
+                'completed_ns':now, 'child':{**child,
                     'parent_pid':self.p['parent']['pid'], 'client_sha256':self.p['client_sha256'],
                     'interpreter_sha256':self.p['interpreter_sha256'],
                     'argv':['/public/python3','-B',str(C.SELF),'--directory',str(self.root),
@@ -155,7 +176,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(release[:2], (self.f.p['roster'][2]['native_rpc'],'/'))
         wire = C.base64.b64decode(C.parsed(release[2])['params']['tx'])
         self.assertEqual(wire, len(receipt).to_bytes(4,'little')+receipt)
-        self.assertEqual(len(list((self.f.root/'ledger').iterdir())), 20)
+        self.assertEqual(len(list((self.f.root/'ledger').iterdir())), 25)
 
     def test_withhold_never_opens_former_or_receipt(self):
         # Deliberately missing former files. U still admits; no accidental reads.
@@ -163,10 +184,12 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(len(self.f.requests), 4)
 
     def test_early_and_late_slot_refused_without_packet(self):
-        self.f.plan()
         for offset in (-1, C.NS+1):
-            self.reject('ACTION_SLOT', lambda: self.f.invoke('u-0', offset))
-        self.assertEqual(self.f.requests, [])
+            with tempfile.TemporaryDirectory(prefix='cec-public-slot-') as tmp:
+                f=Fixture(tmp);f.plan()
+                self.reject('ACTION_SLOT', lambda: f.invoke('u-0', offset))
+                self.reject('CONSUMED_OR_INCOMPLETE_SEQUENCE', lambda:f.invoke('u-0'))
+                self.assertEqual(f.requests, [])
 
     def test_skipped_ordinal_refused(self):
         self.f.plan()
@@ -203,8 +226,8 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(len(self.f.requests), 4)
 
     def test_release_ordinary_exit_required(self):
-        self.f.former(change_completion=lambda c:c['child'].update(exit_code=1)); self.f.plan(); self.f.four()
-        self.reject('FORMER_ORDINARY_EXIT', lambda:self.f.invoke('release'))
+        self.f.former(change_completion=lambda c:c['former'].update(exit_code=1)); self.f.plan(); self.f.four()
+        self.reject('FORMER_TRACE_TERMINAL', lambda:self.f.invoke('release'))
 
     def test_release_formation_deadline_required(self):
         self.f.former(change_completion=lambda c:c.update(finished_ns=c['finished_ns']+1)); self.f.plan(); self.f.four()
@@ -249,7 +272,9 @@ class ClientTests(unittest.TestCase):
             (lambda p:p['roster'][0].update(api='example.com:80'),'LOOPBACK_ENDPOINT'),
             (lambda p:p['roster'][1].update(operator_id='v000'),'ROSTER_ROLE'),
             (lambda p:p.update(namespace=p['host_namespace']),'HOST_NAMESPACE'),
-            (lambda p:p['parent'].update(source_path='/public/../ironwood-publication-namespace.py'),'ABSOLUTE_PATH'),
+            (lambda p:p['parent'].update(source_path='/public/../ironwood-formed-withholding.py'),'ABSOLUTE_PATH'),
+            (lambda p:p['parent'].update(source_path='/public/ironwood-publication-namespace.py'),'PARENT_SOURCE_NAME'),
+            (lambda p:p['parent']['image'].update(sha256=H(999)),'PARENT_IMAGE_AUTHORITY'),
             (lambda p:p.update(work_deadline_ns=p['arm_ns']+1001*C.NS),'WORK_BOUND')]
         for mutate, code in mutations:
             p = copy.deepcopy(self.f.p); mutate(p)
@@ -297,7 +322,7 @@ class ClientTests(unittest.TestCase):
         p['parent']['argv_sha256'] = C.sha(argv)
         values = {
             '/proc/123/cmdline':argv,
-            '/proc/self/exe':'/public/python3', '/proc/123/exe':'/public/python3',
+            '/proc/self/exe':'/public/python3',
             '/proc/self/ns/net':p['namespace']['net'], '/proc/self/ns/user':p['namespace']['user'],
             '/proc/self/ns/time':p['clock']['time_namespace'],
             '/proc/sys/kernel/random/boot_id':p['clock']['boot_id'],
@@ -317,7 +342,7 @@ class ClientTests(unittest.TestCase):
                 '/public/python3':p['interpreter_sha256']}
         with mock.patch.object(C,'Path',PublicPath), mock.patch.object(C,'process',return_value={
                 'pid':123,'start_ticks':456,'state':'S','ppid':1}), \
-             mock.patch.object(C,'file_hash',side_effect=lambda path,*a:pins[path]), \
+             mock.patch.object(C,'file_hash',side_effect=lambda path,*a,**k:pins[path]), \
              mock.patch.object(C.time,'monotonic_ns',return_value=p['arm_ns']):
             C.context(p)
             for path, bad, code in (('/proc/self/ns/net',999,'NAMESPACE_CLOCK'),
@@ -354,8 +379,246 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError): self.f.invoke('u-1')
         self.assertEqual(len(self.f.requests), 1)
 
+    def change_row(self, name, change):
+        path=self.f.root/'ledger'/name
+        row=C.parsed(path.read_bytes());change(row)
+        path.chmod(0o600);path.write_bytes(C.encoded(row));path.chmod(0o400)
+        return row
+
+    def test_context_failure_consumes_claim_before_stage_work(self):
+        self.f.plan()
+        def refused(_):raise C.Failure('PARENT_IDENTITY')
+        self.reject('PARENT_IDENTITY',lambda:self.f.invoke('u-0',context=refused))
+        self.assertTrue((self.f.root/'ledger/u-0.claim.json').exists())
+        self.reject('CONSUMED_OR_INCOMPLETE_SEQUENCE',lambda:self.f.invoke('u-0'))
+        self.assertEqual(self.f.requests,[])
+
+    def test_actual_controller_launch_required(self):
+        self.f.plan()
+        with self.assertRaises(FileNotFoundError):
+            C.run(str(self.f.root),self.f.psha,'u-0')
+        self.assertEqual(self.f.requests,[])
+
+    def test_changed_launch_is_consumed_before_context(self):
+        self.f.plan()
+        launch={'schema':'cec-formed-withholding-launch-v1','plan_sha256':self.f.psha,
+            'step':'u-0','parent':self.f.p['parent'],'created_ns':self.f.p['arm_ns']+185*C.NS,
+            'argv':['/arbitrary']}
+        seal(self.f.root/'ledger/u-0.launch.json',C.encoded(launch))
+        self.reject('LAUNCH_CONTEXT',lambda:self.f.invoke('u-0'))
+        self.reject('CONSUMED_OR_INCOMPLETE_SEQUENCE',lambda:self.f.invoke('u-0'))
+        self.assertEqual(self.f.requests,[])
+
+    def test_prior_request_hash_must_be_exact_even_with_matching_completion(self):
+        self.f.former();self.f.plan();self.f.four()
+        row=self.change_row('u-2.result.json',lambda r:r.update(request_sha256=H(999)))
+        self.change_row('u-2.completion.json',lambda r:r.update(result_sha256=C.sha(C.encoded(row))))
+        self.reject('PRIOR_REQUEST_JOIN',lambda:self.f.invoke('release'))
+        self.assertEqual(len(self.f.requests),4)
+
+    def test_completion_must_match_child_authored_identity(self):
+        self.f.plan();self.f.invoke('u-0')
+        self.change_row('u-0.completion.json',lambda r:r['child'].update(start_ticks=2))
+        self.reject('U_ORDINARY_EXIT',lambda:self.f.invoke('u-1'))
+        self.assertEqual(len(self.f.requests),1)
+
+    def test_duplicate_ordinary_child_identity_rejected_even_when_all_hashes_join(self):
+        self.f.former();self.f.plan();self.f.four()
+        first=C.parsed((self.f.root/'ledger/u-0.claim.json').read_bytes())['child']
+        claim=self.change_row('u-1.claim.json',lambda r:r.update(child=first))
+        row=self.change_row('u-1.result.json',lambda r:r.update(child=first,claim_sha256=C.sha(C.encoded(claim))))
+        def completion(r):
+            r['child'].update(first);r['result_sha256']=C.sha(C.encoded(row))
+        self.change_row('u-1.completion.json',completion)
+        self.reject('DUPLICATE_CHILD_IDENTITY',lambda:self.f.invoke('release'))
+        self.assertEqual(len(self.f.requests),4)
+
+    def test_former_identity_cannot_reuse_an_ordinary_u_child(self):
+        self.f.former(change_completion=lambda r:r['former'].update(pid=987654400,start_ticks=1))
+        self.f.plan();self.f.four()
+        self.reject('DUPLICATE_CHILD_IDENTITY',lambda:self.f.invoke('release'))
+        self.assertEqual(len(self.f.requests),4)
+
+    def test_prior_launch_drift_rejected_even_when_completion_is_rehashed(self):
+        self.f.plan();self.f.invoke('u-0')
+        self.change_row('u-0.launch.json',lambda r:r.update(created_ns=r['created_ns']+1))
+        self.reject('CLAIM_LAUNCH',lambda:self.f.invoke('u-1'))
+        self.assertEqual(len(self.f.requests),1)
+
+    def test_formation_graph_refuses_false_direct_reap_unobserved_and_substituted_processes(self):
+        mutations=[
+            (lambda r:r['former'].update(reaped=True),'FIELDS'),
+            (lambda r:r['former'].update(parent_pid=self.f.p['parent']['pid']),'FORMER_TRACE_TERMINAL'),
+            (lambda r:r['former'].update(observed_ns=0),'FORMER_TRACE_TERMINAL'),
+            (lambda r:r['former'].update(identity_observation_sha256=None),'FORMER_TRACE_TERMINAL'),
+            (lambda r:r['former'].update(terminal_source='controller_waitpid'),'FORMER_TRACE_TERMINAL'),
+            (lambda r:r['tracer'].update(reaped=False),'TRACER_ORDINARY_EXIT'),
+            (lambda r:r['tracer'].update(exit_code=1),'TRACER_ORDINARY_EXIT'),
+            (lambda r:r['tracer'].update(argv=['/public/strace','-e','trace=all']),'TRACER_COMMAND'),
+            (lambda r:r['tracer'].update(image_sha256=H(999)),'TRACER_ORDINARY_EXIT'),
+            (lambda r:r['former'].update(pid=r['tracer']['pid']),'FORMER_TRACE_TERMINAL'),
+        ]
+        for mutate,code in mutations:
+            with self.subTest(code=code),tempfile.TemporaryDirectory(prefix='cec-public-formation-graph-') as tmp:
+                f=Fixture(tmp);f.former(change_completion=mutate);f.plan();f.four()
+                self.reject(code,lambda:f.invoke('release'))
+                self.assertEqual(len(f.requests),4)
+
+
+def staged_client(root):
+    global C
+    spec=importlib.util.spec_from_file_location('public_sealed_client',Path(root)/'cec-formed-withholding-client.py')
+    C=importlib.util.module_from_spec(spec);spec.loader.exec_module(C)
+
+
+def native_context_child(plan_path):
+    """Actual dropped leaf: no HTTP, node, wallet, proof, or mocked context."""
+    if sys.stdin.buffer.readline(4) != b'go\n':
+        raise RuntimeError('PUBLIC_PARENT_HANDSHAKE')
+    staged_client(Path(plan_path).parent)
+    p=C.parsed(Path(plan_path).read_bytes(),True)
+    C.plan_shape(p)
+    status=dict(line.split(':',1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
+    caps={k:status[k].strip() for k in ('CapInh','CapPrm','CapEff','CapAmb','NoNewPrivs')}
+    if any(caps[k]!='0000000000000000' for k in ('CapInh','CapPrm','CapEff','CapAmb')) or caps['NoNewPrivs']!='1':
+        raise RuntimeError('PUBLIC_CAPABILITIES_NOT_DROPPED')
+    # Characterize the original exact disputed operation; never fall back from
+    # a production context failure. This observation belongs only to the test.
+    try:
+        old_parent_exe=str(Path(f'/proc/{os.getppid()}/exe').resolve(strict=True))
+        old={'state':'ACCESSIBLE','matches':old_parent_exe==p['parent']['image']['path']}
+    except PermissionError:
+        old={'state':'PERMISSION_DENIED'}
+    C.context(p)
+    print(C.encoded({'state':'PASS_CONTEXT_ONLY','child':C.own_child(),
+        'parent':{'pid':p['parent']['pid'],'start_ticks':p['parent']['start_ticks']},
+        'namespace':p['namespace'],'clock':p['clock'],'caps':caps,'original_parent_exe':old}).decode(),end='',flush=True)
+    return 0
+
+
+def native_context_parent(root_path, host_net, host_user):
+    """Retained-capability coordinator launched only by the public test."""
+    root=Path(root_path)
+    staged_client(root)
+    f=Fixture(root)
+    parent=C.process(os.getpid());image=Path('/proc/self/exe').resolve(strict=True);st=image.stat()
+    source=root/'ironwood-formed-withholding.py'
+    f.p['parent']={'pid':parent['pid'],'start_ticks':parent['start_ticks'],
+        'argv_sha256':C.sha(Path('/proc/self/cmdline').read_bytes()),'source_path':str(source),
+        'source_sha256':C.file_hash(str(source)),
+        'image':{'path':str(image),'sha256':C.file_hash(str(image)),'bytes':st.st_size,'device':st.st_dev,'inode':st.st_ino}}
+    f.p['interpreter_sha256']=f.p['parent']['image']['sha256']
+    f.p['client_sha256']=C.file_hash(str(C.SELF))
+    f.p['namespace']={k:Path('/proc/self/ns/'+k).stat().st_ino for k in ('net','user')}
+    f.p['host_namespace']={'net':int(host_net),'user':int(host_user)}
+    f.p['clock']={'boot_id':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+        'time_namespace':Path('/proc/self/ns/time').stat().st_ino}
+    f.p['cgroup']=Path('/proc/self/cgroup').read_text().strip().removeprefix('0::')
+    f.p['arm_ns']=time.monotonic_ns();f.p['work_deadline_ns']=f.p['arm_ns']+900*C.NS
+    C.plan_shape(f.p);f.plan()
+    spec=importlib.util.spec_from_file_location('public_actual_exec',ROOT/'scripts/cec-net-exec.py')
+    adapter=importlib.util.module_from_spec(spec);spec.loader.exec_module(adapter)
+    net=os.open('/proc/self/ns/net',os.O_RDONLY|os.O_CLOEXEC)
+    user=os.open('/proc/self/ns/user',os.O_RDONLY|os.O_CLOEXEC)
+    launch=None;child=None;record=None
+    try:
+        argv=[str(image),'-I','-B',str(Path(__file__).resolve()),'--native-context-child',str(root/'plan.json')]
+        launch=adapter.NamespaceLaunch(net,user,argv,f.p['interpreter_sha256'],f.p['cgroup'])
+        child=subprocess.Popen(launch.argv,pass_fds=launch.pass_fds,stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,stderr=subprocess.PIPE,env={'PATH':'/usr/bin:/bin','LANG':'C','PYTHONDONTWRITEBYTECODE':'1'})
+        # Ownership is retained immediately; cleanup never signals another PID.
+        record=C.process(child.pid)
+        seal(root/'public-owned-child.json',C.encoded(record))
+        ready=launch.wait_exec(child,timeout=5)
+        raw,err=child.communicate(b'go\n',timeout=5)
+        if len(raw)>16384 or len(err)>16384 or child.returncode!=0:
+            print(C.encoded({'public_child_failure':{'identity':record,'exit_code':child.returncode,
+                'stdout':raw[:16384].decode(errors='replace'),'stderr':err[:16384].decode(errors='replace')}}).decode(),end='',flush=True)
+            raise RuntimeError('PUBLIC_CONTEXT_CHILD_FAILED')
+        row=C.parsed(raw,True)
+        if row['child']!={'pid':child.pid,'start_ticks':ready['start_ticks']} or ready['start_ticks']!=record['start_ticks']:
+            raise RuntimeError('PUBLIC_CHILD_IDENTITY_CHANGED')
+        try:after=C.process(child.pid)
+        except FileNotFoundError:after=None
+        if after is not None and after['start_ticks']==record['start_ticks']:
+            raise RuntimeError('PUBLIC_CHILD_STILL_PRESENT')
+        caps=dict(line.split(':',1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
+        result={'schema':'cec-formed-client-public-context-v1','state':'PASS_CONTEXT_ONLY',
+            'parent':{'pid':parent['pid'],'start_ticks':parent['start_ticks'],
+                      'permitted_caps':caps['CapPrm'].strip(),'effective_caps':caps['CapEff'].strip()},
+            'child':row,'exec_handshake':ready,'exit_code':child.returncode,'reaped':True,'identity_absent':True}
+        seal(root/'public-context-result.json',C.encoded(result))
+        print(C.encoded(result).decode(),end='',flush=True)
+    finally:
+        if child is not None and child.poll() is None:
+            child.terminate()
+            try:child.wait(timeout=2)
+            except subprocess.TimeoutExpired:child.kill();child.wait(timeout=2)
+        if child is not None and record is not None:
+            try:after=C.process(child.pid)
+            except FileNotFoundError:after=None
+            seal(root/'public-child-terminal.json',C.encoded({'identity':record,'exit_code':child.returncode,
+                'reaped':child.returncode is not None,'identity_absent':after is None or after['start_ticks']!=record['start_ticks']}))
+        if launch is not None:launch.close()
+        os.close(user);os.close(net)
+
+
+class ActualContextTests(unittest.TestCase):
+    def test_actual_namespace_adapter_dropped_context(self):
+        # This case must run under a wrapper label formed-withholding-... so
+        # the actual cgroup matches the production client's closed authority.
+        # A refused unshare/adapter is a retained failure, never a skipped test.
+        with tempfile.TemporaryDirectory(prefix='cec-public-formed-context-') as temporary:
+            root=Path(temporary)
+            seal(root/'cec-formed-withholding-client.py',C.SELF.read_bytes())
+            image=root/'python3';image.write_bytes(Path(sys.executable).resolve(strict=True).read_bytes());image.chmod(0o500)
+            source=root/'ironwood-formed-withholding.py'
+            text=('import importlib.util\n'
+                's=importlib.util.spec_from_file_location("public_context_test",'+repr(str(Path(__file__).resolve()))+')\n'
+                'm=importlib.util.module_from_spec(s);s.loader.exec_module(m)\n'
+                'm.native_context_parent('+repr(str(root))+','+
+                str(Path('/proc/self/ns/net').stat().st_ino)+','+str(Path('/proc/self/ns/user').stat().st_ino)+')\n')
+            seal(source,text.encode())
+            argv=['/usr/bin/unshare','--user','--map-current-user','--keep-caps','--net',str(image),'-I','-B',str(source)]
+            child=subprocess.Popen(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                env={'PATH':'/usr/bin:/bin','LANG':'C','PYTHONDONTWRITEBYTECODE':'1'})
+            record=None
+            try:
+                record=C.process(child.pid)
+                raw,err=child.communicate(timeout=20)
+                self.assertLessEqual(len(raw),32768);self.assertLessEqual(len(err),32768)
+                if child.returncode!=0:
+                    print(C.encoded({'public_coordinator_failure':{'identity':record,'exit_code':child.returncode,
+                        'stdout':raw.decode(errors='replace'),'stderr':err.decode(errors='replace'),
+                        'child_terminal':C.parsed((root/'public-child-terminal.json').read_bytes(),True)
+                            if (root/'public-child-terminal.json').exists() else None}}).decode(),end='',flush=True)
+                self.assertEqual(child.returncode,0,'PUBLIC_CONTEXT_COORDINATOR_REFUSED')
+                row=C.parsed(raw,True)
+                self.assertEqual(row['state'],'PASS_CONTEXT_ONLY')
+                self.assertEqual(row['parent']['pid'],child.pid)
+                self.assertEqual(row['parent']['start_ticks'],record['start_ticks'])
+                self.assertNotEqual(int(row['parent']['permitted_caps'],16),0)
+                self.assertTrue(row['reaped'] and row['identity_absent'])
+                try:after=C.process(child.pid)
+                except FileNotFoundError:after=None
+                self.assertTrue(after is None or after['start_ticks']!=record['start_ticks'])
+                # Public fixed fields retain the genuine permission observation,
+                # exact handshake/identity/capabilities, and all ordinary exits.
+                print(C.encoded({'public_actual_context':row,'coordinator_exit':child.returncode,
+                    'coordinator_reaped':True,'coordinator_identity_absent':True}).decode(),end='',flush=True)
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                    try:child.wait(timeout=2)
+                    except subprocess.TimeoutExpired:child.kill();child.wait(timeout=2)
+
 
 if __name__ == '__main__':
+    if len(sys.argv)==3 and sys.argv[1]=='--native-context-child':
+        raise SystemExit(native_context_child(sys.argv[2]))
+    if sys.argv[1:]==['--actual-context']:
+        result=unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(ActualContextTests))
+        raise SystemExit(0 if result.wasSuccessful() and not result.skipped else 1)
     if sys.argv[1:] == ['--counterexample-consumed-attempt']:
         with tempfile.TemporaryDirectory(prefix='cec-public-counterexample-') as tmp:
             f = Fixture(tmp); f.plan()
@@ -371,6 +634,6 @@ if __name__ == '__main__':
             raise SystemExit('UNEXPECTED_RETRY_ADMISSION')
     assert not sys.argv[1:]
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(ClientTests)
-    assert suite.countTestCases() == 29
+    assert suite.countTestCases() == 38
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(0 if result.wasSuccessful() and not result.skipped else 1)
