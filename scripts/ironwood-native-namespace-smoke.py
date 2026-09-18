@@ -745,6 +745,7 @@ class HeldRunLease:
         self.path, self.run_id, self.manifest_sha256 = path, run_id, manifest_sha256
         self.deadline_ns, self.owner, self.thread, self.clock = deadline_ns, os.getpid(), threading.get_ident(), clock()
         self.fd, self.parent_fd, self.depth, self.entered = None, None, 0, False
+        self.close_errors, self.close_uncertain = (), ()
 
     def __enter__(self):
         need(not self.entered, 'OPERATION_LEASE_ONCE')
@@ -760,8 +761,8 @@ class HeldRunLease:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assert_held()
             return self
-        except BaseException:
-            self._close()
+        except BaseException as error:
+            self._close(error)
             raise
 
     def assert_held(self, run=None, *, check_deadline=True):
@@ -790,23 +791,71 @@ class HeldRunLease:
         finally:
             self.depth -= 1
 
-    def _close(self):
-        for name in ('fd', 'parent_fd'):
-            fd = getattr(self, name)
-            if fd is not None:
+    @staticmethod
+    def _secondary(primary, error):
+        # One validation error and at most two distinct descriptor errors.
+        errors = getattr(primary, 'cec_lease_close_errors', ())
+        primary.cec_lease_close_errors = (*errors, error)[:3]
+        primary.cec_lease_close_error = primary.cec_lease_close_errors[0]
+
+    def _close(self, primary=None):
+        if self.fd is None and self.parent_fd is None:
+            return
+        # The installed driver policy can throw between Python statements.
+        # Reuse its finite cleanup guard across ownership transfer and attempts.
+        if DRIVER_COMMON is None:
+            self._close_retained(primary)
+        else:
+            DRIVER_COMMON.cleanup_guard(self._close_retained)(primary)
+            if primary is None and DRIVER_COMMON.TERMINATION_REQUESTED is not None:
+                raise DRIVER_COMMON.Termination('EXTERNAL_TERMINATION')
+
+    def _close_retained(self, primary):
+        pending = (('fd', self.fd), ('parent_fd', self.parent_fd))
+        # A failed close may already have consumed/reused its number. Transfer
+        # ownership before any attempt, and never retry even an uncertain close.
+        self.fd = self.parent_fd = None
+        attempted, errors, uncertain = set(), [], []
+        for name, fd in pending:
+            if fd is None or fd in attempted:
+                continue
+            attempted.add(fd)
+            try:
                 os.close(fd)
-                setattr(self, name, None)
+            except BaseException as error:
+                errors.append(error)
+                uncertain.append(name)
+        if not errors:
+            return
+        # Retain uncertainty across repeated cleanup; detached is not closed.
+        self.close_errors, self.close_uncertain = tuple(errors), tuple(uncertain)
+        if primary is None:
+            primary = errors[0]
+            for error in errors[1:]:
+                self._secondary(primary, error)
+            raise primary
+        for error in errors:
+            self._secondary(primary, error)
 
     def __exit__(self, kind, error, _traceback):
-        try:
-            need(self.depth == 0, 'OPERATION_BORROW_STILL_ACTIVE')
-            self.assert_held(check_deadline=False)
-        except BaseException as close_error:
-            if error is None:
-                raise
-            error.cec_lease_close_error = close_error
-        finally:
-            self._close()
+        def finish_lease():
+            primary = error
+            try:
+                need(self.depth == 0, 'OPERATION_BORROW_STILL_ACTIVE')
+                self.assert_held(check_deadline=False)
+            except BaseException as close_error:
+                if primary is None:
+                    primary = close_error
+                else:
+                    self._secondary(primary, close_error)
+            finally:
+                self._close(primary)
+            if error is None and primary is not None:
+                raise primary
+        if DRIVER_COMMON is None:
+            finish_lease()
+        else:
+            DRIVER_COMMON.cleanup_guard(finish_lease)()
 
 
 @contextlib.contextmanager
