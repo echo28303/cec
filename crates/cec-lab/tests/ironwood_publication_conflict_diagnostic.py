@@ -25,12 +25,12 @@ ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().pa
 PREFIX = "crates/cec-lab/tests/"
 SELF = PREFIX + "ironwood_publication_conflict_diagnostic.py"
 ADAPTER = PREFIX + "ironwood_publication_conflict.py"
-ADAPTER_SHA = "4bd047561aff5f94f1965848a4ae492fc37f5398bdb2638f539cce90abc10aef"
+ADAPTER_SHA = "2015901f42a26960aca6b66aee43b7e9ee1ef827389de06d0d62a050c2bc94b8"
 ORIGINAL = PREFIX + "publication_availability.py"
 ORIGINAL_SHA = "10bb587e5924850ff0be8c474386c502f797772779828e089fbb8f81edf725cb"
 INITIALIZATION = {
-    "path": str(ROOT.parent / "cec-support/evidence/ironwood-migration/qualification-01/publication-conflict-initializer-closeout-03.json"),
-    "sha256": "d951800b9fdd3a1c3ccb1af5fb79f1a97fb5d6342252f900d046de00e9f8bd73",
+    "path": str(ROOT.parent / "cec-support/evidence/ironwood-migration/qualification-01/publication-conflict-initializer-closeout-04.json"),
+    "sha256": "e5a50c2c1e9d05c336ef949c0ae8a0770486b563a899b935953cca1fb08e4bf8",
 }
 MAX_SOURCE = 1024 * 1024
 MAX_RESPONSE = 65536

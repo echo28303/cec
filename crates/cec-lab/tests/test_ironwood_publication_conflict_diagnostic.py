@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[3]
-DIAGNOSTIC_SHA = "fea146aeee79b71538471bbcd248fd267297085d3acfea3983eeb30fe30548ac"
+DIAGNOSTIC_SHA = "de9619c2b1fc50f3896330b5ea2f3b3e5366384f740ed794c0166202d9464452"
 
 
 def load(name, relative, expected):
