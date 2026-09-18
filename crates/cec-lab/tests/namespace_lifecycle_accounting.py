@@ -2,14 +2,15 @@
 
 Run only via the primary RAM-only wrapper. Each scenario is a separate Python
 process so Popen specialization, subreaper and signal policy cannot contaminate
-the unittest runner. RequiredJoin tests deliberately assert the required behavior
-and remain FAIL while the fixed-base counterexamples are unresolved. Injection
+the unittest runner. RequiredJoin preserves the original regression assertions.
+Injection
 wraps real operations; it never fabricates successful kernel ownership.
 """
 from __future__ import annotations
 
 import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -18,8 +19,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -89,6 +91,7 @@ class PublicJoin:
     def run(self, case):
         original = subprocess.Popen
         result = {}
+        case, *self.boundary = case.split(':')
         with self.A.LifecycleAccounting() as accounting:
             try:
                 getattr(self, 'case_' + case)(accounting, result)
@@ -231,19 +234,35 @@ class PublicJoin:
         except self.S.Failure as error:
             result['reaped_observation'] = str(error)
 
-    def signal_reap(self, accounting, result, guarded):
+    def signal_reap(self, accounting, result, guarded, number=signal.SIGTERM, boundary='wait4'):
         item, release = self.child('reap-signal')
         release.touch()
         until(lambda: self.S.exit_observed(item))
         wait4 = os.wait4
+        wait = item['child'].wait
+        save = self.S.save
         def interrupted_wait4(pid, flags):
             observed = wait4(pid, flags)
             if observed[0] == item['child'].pid:
                 result['actual_kernel_exit_code'] = os.waitstatus_to_exitcode(observed[1])
-                os.kill(os.getpid(), signal.SIGTERM)
+                if boundary == 'wait4':
+                    os.kill(os.getpid(), number)
             return observed
+        def interrupted_wait(*args, **kwargs):
+            code = wait(*args, **kwargs)
+            if boundary == 'popen':
+                os.kill(os.getpid(), number)
+            return code
+        def interrupted_save(name, value):
+            if boundary == 'publication_before':
+                os.kill(os.getpid(), number)
+            save(name, value)
+            if boundary == 'publication_after':
+                os.kill(os.getpid(), number)
         try:
-            with self.S.driver_signal_policy(self.C), patch.object(os, 'wait4', side_effect=interrupted_wait4):
+            with self.S.driver_signal_policy(self.C), patch.object(os, 'wait4', side_effect=interrupted_wait4), \
+                 patch.object(item['child'], 'wait', side_effect=interrupted_wait), \
+                 patch.object(self.S, 'save', side_effect=interrupted_save):
                 operation = self.C.cleanup_guard(self.S.reap) if guarded else self.S.reap
                 operation(item, time.monotonic() + 3)
                 # A guard defers the signal only through the terminal commit;
@@ -251,14 +270,25 @@ class PublicJoin:
                 self.S.remaining()
         except (self.C.Termination, self.S.Failure) as error:
             result['original'] = str(error)
-        result['signal_recorded'] = self.C.TERMINATION_REQUESTED == signal.SIGTERM
+        result['signal_recorded'] = self.C.TERMINATION_REQUESTED == number
         result['recorded_before_cleanup'] = accounting.rows[0]['terminal']
+        result['terminal_before_cleanup'] = json.loads(
+            (self.directory / f'terminal-{os.getpid()}-{item["child"].pid}.json').read_bytes())
+        result['popen_exit_before_cleanup'] = item['child'].returncode
+        try:
+            self.S.remaining()
+        except self.S.Failure as error:
+            result['subsequent_work'] = str(error)
 
     def case_reap_signal(self, accounting, result):
         self.signal_reap(accounting, result, False)
 
     def case_guarded_reap(self, accounting, result):
         self.signal_reap(accounting, result, True)
+
+    def case_terminal_boundary(self, accounting, result):
+        number, boundary = self.boundary
+        self.signal_reap(accounting, result, False, int(number), boundary)
 
     def case_close_failure(self, accounting, result):
         first, _ = self.child('earlier-child')
@@ -274,7 +304,7 @@ class PublicJoin:
         last['stdout'] = CloseFailure()
         self.S.begin_cleanup()
         try:
-            self.S.close_all()
+            result['first_cleanup_rows'] = self.S.close_all()
         except OSError as error:
             result['close_error_escaped'] = error is original
         finally:
@@ -283,6 +313,204 @@ class PublicJoin:
         result['earlier_still_live_on_first_pass'] = not self.S.exit_observed(first)
         # run() performs a second explicit cleanup after removing the injected
         # failure; this rescues only these actual retained test children.
+
+    def case_consumed_pidfd(self, accounting, result):
+        first, _ = self.child('pidfd-earlier')
+        last, _ = self.child('pidfd-later')
+        descriptor = last['pidfd']
+        if descriptor is None:
+            raise AssertionError('PUBLIC_PIDFD_REQUIRED')
+        real_close = os.close
+        replacement = None
+        calls = []
+        def consumed_close(fd):
+            nonlocal replacement
+            if fd == descriptor:
+                calls.append(fd)
+                real_close(fd)
+                replacement = os.open('/dev/null', os.O_RDONLY | os.O_CLOEXEC)
+                if replacement != descriptor:
+                    os.dup2(replacement, descriptor)
+                    real_close(replacement)
+                    replacement = descriptor
+                raise OSError('PUBLIC_CONSUMED_PIDFD')
+            real_close(fd)
+        try:
+            self.S.begin_cleanup()
+            with patch.object(os, 'close', side_effect=consumed_close):
+                result['first_cleanup_rows'] = self.S.close_all()
+                result['repeat_cleanup_rows'] = self.S.close_all()
+            result['raw_close_attempts'] = len(calls)
+            result['replacement_still_open'] = os.fstat(replacement).st_ino == os.stat('/dev/null').st_ino
+            result['earlier_reaped_on_first_pass'] = result['first_cleanup_rows'][1]['reaped']
+            result['pidfd_detached'] = last['pidfd'] is None
+        finally:
+            if replacement is not None:
+                real_close(replacement)
+
+    def case_stream_aliases(self, accounting, result):
+        first, _ = self.child('alias-earlier')
+        last, _ = self.child('alias-later')
+        stdout, stderr = last['stdout'], last['stderr']
+        counts = [0, 0]
+        class AliasedClose:
+            def __init__(self, stream, index):
+                self.stream, self.index = stream, index
+            def __getattr__(self, name):
+                return getattr(self.stream, name)
+            def close(self):
+                counts[self.index] += 1
+                self.stream.close()
+                raise OSError('PUBLIC_CONSUMED_STREAM')
+        last['stdout'] = last['child'].stdout = AliasedClose(stdout, 0)
+        last['stderr'] = last['child'].stderr = AliasedClose(stderr, 1)
+        original = RuntimeError('PUBLIC_PRIMARY_BODY_FAILURE')
+        try:
+            try:
+                raise original
+            finally:
+                result['first_cleanup_rows'] = self.cleanup()
+        except RuntimeError as error:
+            result['primary_preserved'] = error is original
+        result['close_attempts'] = counts
+        result['earlier_reaped_on_first_pass'] = first['record']['reaped']
+
+    def case_coordinator(self, accounting, result):
+        # Public caller fixture: lifecycle closeout and result publication are
+        # real; native/topology/lease/body operations are explicit test doubles.
+        mode = self.boundary[0]
+        first, _ = self.child('caller-earlier')
+        last, _ = self.child('caller-later')
+        stream = last['stdout']
+        class CloseFailure:
+            def __getattr__(self, name):
+                return getattr(stream, name)
+            def close(self):
+                stream.close()
+                raise OSError('PUBLIC_CALLER_CLOSE_FAILURE')
+        if mode != 'success':
+            last['stdout'] = CloseFailure()
+        descriptors = [os.open('/dev/null', os.O_RDONLY | os.O_CLOEXEC) for _ in range(3)]
+        real_close, attempts = os.close, []
+        def consumed_close(fd):
+            if fd in descriptors:
+                attempts.append(fd)
+                real_close(fd)
+                if fd == descriptors[0] and mode == 'body_failure':
+                    raise OSError('PUBLIC_NAMESPACE_DESCRIPTOR_CLOSE')
+            else:
+                real_close(fd)
+        self.S.save('owner.json', {'outer': self.S.process(os.getppid())})
+        self.S.PLAN.update(input={'run_id': 'public', 'mode': 'cec', 'run': str(self.directory)},
+                           input_sha256='ab' * 32, routes={})
+        run = SimpleNamespace(manifest={'validators': []})
+        lab = SimpleNamespace(Run=lambda *a, **k: run, RunContext=lambda x: x)
+        modules = {**self.S.MODULES, 'cec-lab': lab,
+            'cec-net-routing.py': SimpleNamespace(project_interval=lambda *a: {'complete_counter_coverage': True}),
+            'cec-net-forwarder.py': SimpleNamespace(checked_resources=lambda *a: {'public': True})}
+        body_error = self.S.Failure('PUBLIC_BODY_FAILURE')
+        patches = {'CONTRACT': self.S.SMOKE_CONTRACT, 'MODULES': modules, 'VALIDATORS': (),
+            'isolated': lambda: {'public': True}, 'Line': lambda *a: SimpleNamespace(send=lambda *a: None, receive=lambda *a: {'op': 'go'}),
+            'lease': lambda *a: contextlib.nullcontext(object()), 'RetainedRunOperations': lambda *a: object(),
+            'fresh_run': lambda *a: None,
+            'topology_start': lambda: ({}, {'a': descriptors[0], 'alias': descriptors[0], 'b': descriptors[1]}, descriptors[2]),
+            'all_offloads': lambda *a: {}, 'all_snapshots': lambda *a: {},
+            'forwarders_start': lambda *a: {}, 'forwarders_stop': lambda *a: {},
+            'fresh_node_heads': Mock(side_effect=body_error) if mode == 'body_failure' else lambda *a: None,
+            'signed_h2': lambda *a: {}, 'daemon_stop': lambda *a, **k: None}
+        try:
+            with contextlib.ExitStack() as stack:
+                for name, value in patches.items():
+                    stack.enter_context(patch.object(self.S, name, value))
+                stack.enter_context(patch.object(self.S.ctypes, 'CDLL', return_value=SimpleNamespace(prctl=lambda *a: 0)))
+                stack.enter_context(patch.object(os, 'close', side_effect=consumed_close))
+                result['caller_exit'] = self.S.coordinator()
+            result['caller_result'] = json.loads((self.directory / 'isolated-result.json').read_bytes())
+            result['descriptor_attempts'] = [attempts.count(fd) for fd in descriptors]
+            result['earlier_reaped_on_first_pass'] = first['record']['reaped']
+        finally:
+            # Only fixture-owned descriptors, never retry consumed numbers.
+            for fd in descriptors:
+                if fd not in attempts:
+                    real_close(fd)
+
+    def failing_stream(self, item):
+        stream = item['stdout']
+        class CloseFailure:
+            def __getattr__(self, name):
+                return getattr(stream, name)
+            def close(self):
+                stream.close()
+                raise OSError('PUBLIC_CALLER_CONSUMED_STREAM')
+        item['stdout'] = CloseFailure()
+
+    def case_holder(self, accounting, result):
+        # Namespace creation and protocol channel are public test doubles;
+        # exact child ownership, cleanup and saved caller result are real.
+        mode = self.boundary[0]
+        item, _ = self.child('holder-public-child')
+        if mode != 'success':
+            self.failing_stream(item)
+        channel = SimpleNamespace(send=lambda *a: None,
+            receive=lambda *a: {'op': 'unknown' if mode == 'body_failure' else 'stop'})
+        with patch.object(self.S.ctypes, 'CDLL', return_value=SimpleNamespace(unshare=lambda *a: 0)), \
+             patch.object(self.S, 'isolated', return_value={'public': True}), \
+             patch.object(self.S.socket, 'if_nameindex', return_value=[(1, 'lo')]), \
+             patch.object(self.S, 'Line', return_value=channel):
+            try:
+                self.S.holder('v000')
+            except self.S.Failure as error:
+                result['caller_error'] = str(error)
+        result['caller_result'] = json.loads((self.directory / 'holder-v000-result.json').read_bytes())
+
+    def case_outer(self, accounting, result):
+        # Public image/channel/namespace context only: no unshare/native launch.
+        # Run the real outer acceptance path over already-retained Python PIDs.
+        mode = self.boundary[0]
+        self.child('outer-earlier')
+        release = self.directory / 'outer-release'
+        code = ('import time;from pathlib import Path;'
+                f'p=Path({str(release)!r});end=time.monotonic()+5\n'
+                'while not p.exists() and time.monotonic()<end:time.sleep(.002)\n')
+        item, _ = self.child('outer-public-coordinator', code)
+        if mode != 'success':
+            self.failing_stream(item)
+        namespace = {'net': 1, 'user': 2}
+        ready = {'status': 'COORDINATOR_READY', 'namespace': namespace,
+                 'process': self.S.process(item['child'].pid)}
+        item['line'] = SimpleNamespace(receive=lambda *a: ready, send=lambda *a: release.touch())
+        executable = Path(sys.executable).resolve()
+        image = {'path': str(executable), 'sha256': 'ab' * 32}
+        self.S.PLAN.update(input={'run_id': 'public', 'mode': 'cec',
+            'tool_images': {'unshare': image, 'python': image}}, host_namespaces={'net': 0, 'user': 0})
+        self.S.save('isolated-result.json', {'status': 'PASS', 'run_id': 'public', 'mode': 'cec',
+            'input_sha256': 'ab' * 32, 'signed_h2': [], 'accounting': {}, 'quiet_interval': {}})
+        descriptors = []
+        def public_image(*args):
+            fd = os.open(executable, os.O_RDONLY | os.O_CLOEXEC)
+            descriptors.append(fd)
+            info = os.fstat(fd)
+            return fd, {'device': info.st_dev, 'inode': info.st_ino}
+        try:
+            with patch.object(self.S, 'prepare', return_value={}), \
+                 patch.object(self.E, 'verified_executable', side_effect=public_image), \
+                 patch.object(self.S, 'inner_args', return_value=item['child'].args), \
+                 patch.object(self.S, 'retain', return_value=item), \
+                 patch.object(self.S, 'namespaces', return_value=namespace), \
+                 patch.object(self.S, 'closed_census', return_value={'public': True}), \
+                 patch.dict(self.S.MODULES, {'cec-net-forwarder.py': SimpleNamespace(checked_resources=lambda *a: {})}), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                result['caller_exit'] = self.S.outer(self.directory / 'unused', 'ab' * 32, 'ab' * 32)
+            result['caller_result'] = json.loads((self.directory / 'result.json').read_bytes())
+        finally:
+            # The production outer finally owns these fds; assert closure
+            # without retrying potentially recycled descriptor numbers.
+            for fd in descriptors:
+                try:
+                    os.fstat(fd)
+                except OSError:
+                    continue
+                raise AssertionError('PUBLIC_OUTER_IMAGE_FD_NOT_CLOSED')
 
     def case_adopted(self, accounting, result):
         code = ('import os,time,signal;signal.alarm(3)\n'
@@ -407,6 +635,121 @@ class RequiredJoin(Cases):
         self.assertFalse(value.get('close_error_escaped', False),
                          'COUNTEREXAMPLE: descriptor close escaped close_all before remaining child cleanup')
         self.assertTrue(value['earlier_reaped_on_first_pass'])
+
+
+class CleanupRegressions(Cases):
+    def terminal_boundary(self, boundary):
+        for number in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=number, boundary=boundary):
+                value = self.observe(f'terminal_boundary:{number}:{boundary}')
+                self.assertEqual(value['original'], 'EXTERNAL_TERMINATION')
+                self.assertTrue(value['signal_recorded'])
+                self.assertEqual(value['actual_kernel_exit_code'], 7)
+                self.assertEqual(value['popen_exit_before_cleanup'], 7)
+                self.assertEqual(value['recorded_before_cleanup'], 'WAIT4_REAPED')
+                terminal = value['terminal_before_cleanup']
+                self.assertTrue(terminal['reaped'] and terminal['identity_absent'])
+                self.assertEqual(terminal['exit_code'], 7)
+                self.assertEqual(value['subsequent_work'], 'OPERATOR_STOPPED')
+                account = value['accounting']
+                self.assertTrue(account['complete'], account['reason_codes'])
+                self.assertIsNotNone(account['direct_children'][0]['rusage'])
+                self.assertEqual(len(account['direct_children']), 1)
+
+    def test_real_signals_after_exact_wait4(self):
+        self.terminal_boundary('wait4')
+
+    def test_real_signals_after_popen_status(self):
+        self.terminal_boundary('popen')
+
+    def test_real_signals_before_terminal_publication(self):
+        self.terminal_boundary('publication_before')
+
+    def test_real_signals_after_terminal_publication(self):
+        self.terminal_boundary('publication_after')
+
+    def test_consumed_raw_descriptor_is_never_retried_after_number_reuse(self):
+        value = self.observe('consumed_pidfd')
+        self.assertEqual(value['raw_close_attempts'], 1)
+        self.assertTrue(value['replacement_still_open'] and value['pidfd_detached'])
+        self.assertTrue(value['earlier_reaped_on_first_pass'])
+        for field in ('first_cleanup_rows', 'repeat_cleanup_rows', 'cleanup_rows'):
+            self.assertEqual(value[field][0]['cleanup_error'], 'OWNED_CHILD_CLEANUP_FAILED')
+            self.assertTrue(all(row['reaped'] and row['identity_absent'] for row in value[field]))
+        self.assertTrue(value['accounting']['complete'])
+
+    def test_consumed_aliased_streams_close_once_and_preserve_primary_failure(self):
+        value = self.observe('stream_aliases')
+        self.assertTrue(value['primary_preserved'] and value['earlier_reaped_on_first_pass'])
+        self.assertEqual(value['close_attempts'], [1, 1])
+        self.assertEqual(value['first_cleanup_rows'][0]['cleanup_error'], 'OWNED_CHILD_CLEANUP_FAILED')
+        self.assertNotIn('cleanup_error', value['first_cleanup_rows'][1])
+        self.assertTrue(value['accounting']['complete'])
+
+    def test_original_close_counterexample_keeps_accurate_first_pass_errors(self):
+        value = self.observe('close_failure')
+        self.assertFalse(value['earlier_still_live_on_first_pass'])
+        self.assertEqual(value['first_cleanup_rows'][0]['cleanup_error'], 'OWNED_CHILD_CLEANUP_FAILED')
+        self.assertNotIn('cleanup_error', value['first_cleanup_rows'][1])
+
+    def coordinator(self, mode):
+        value = self.observe('coordinator:' + mode)
+        self.assertTrue(value['earlier_reaped_on_first_pass'])
+        self.assertEqual(value['descriptor_attempts'], [1, 1, 1])
+        self.assertTrue(value['accounting']['complete'])
+        self.assertTrue(all(row['reaped'] and row['identity_absent'] for row in value['caller_result']['cleanup']))
+        return value
+
+    def test_public_caller_success_control(self):
+        value = self.coordinator('success')
+        self.assertEqual(value['caller_exit'], 0)
+        self.assertEqual(value['caller_result']['status'], 'PASS')
+        self.assertEqual(value['caller_result']['cleanup_failure_codes'], [])
+
+    def test_public_caller_cannot_pass_when_every_pid_is_gone_but_close_failed(self):
+        value = self.coordinator('close_failure')
+        self.assertEqual(value['caller_exit'], 1)
+        self.assertEqual(value['caller_result']['status'], 'FAIL')
+        self.assertEqual(value['caller_result']['failure_codes'], [])
+        self.assertEqual(value['caller_result']['cleanup_failure_codes'], ['OWNED_CHILD_CLEANUP_FAILED'])
+
+    def test_public_caller_keeps_body_error_and_attempts_every_namespace_fd(self):
+        value = self.coordinator('body_failure')
+        self.assertEqual(value['caller_exit'], 1)
+        self.assertEqual(value['caller_result']['status'], 'FAIL')
+        self.assertEqual(value['caller_result']['failure_codes'], ['PUBLIC_BODY_FAILURE'])
+        self.assertEqual(value['caller_result']['cleanup_failure_codes'],
+                         ['NAMESPACE_DESCRIPTOR_CLOSE_FAILED', 'OWNED_CHILD_CLEANUP_FAILED'])
+        self.assertFalse(value['caller_result']['namespace_fds_closed'])
+
+    def test_public_holder_success_control(self):
+        value = self.observe('holder:success')
+        self.assertNotIn('caller_error', value)
+        self.assertEqual(value['caller_result']['status'], 'PASS')
+
+    def test_public_holder_close_error_refuses_success(self):
+        value = self.observe('holder:close_failure')
+        self.assertEqual(value['caller_error'], 'HOLDER_CLOSEOUT')
+        self.assertEqual(value['caller_result']['status'], 'FAIL')
+        self.assertEqual(value['caller_result']['cleanup_failure_codes'], ['OWNED_CHILD_CLEANUP_FAILED'])
+
+    def test_public_holder_close_error_preserves_body_error(self):
+        value = self.observe('holder:body_failure')
+        self.assertEqual(value['caller_error'], 'HOLDER_OPERATION')
+        self.assertEqual(value['caller_result']['cause'], 'HOLDER_OPERATION')
+        self.assertEqual(value['caller_result']['cleanup_failure_codes'], ['OWNED_CHILD_CLEANUP_FAILED'])
+
+    def test_public_outer_success_control(self):
+        value = self.observe('outer:success')
+        self.assertEqual(value['caller_exit'], 0)
+        self.assertEqual(value['caller_result']['status'], 'PASS')
+        self.assertEqual(value['caller_result']['failure_codes'], [])
+
+    def test_public_outer_close_error_refuses_success(self):
+        value = self.observe('outer:close_failure')
+        self.assertEqual(value['caller_exit'], 1)
+        self.assertEqual(value['caller_result']['status'], 'FAIL')
+        self.assertEqual(value['caller_result']['failure_codes'], ['OWNED_CHILD_CLEANUP_FAILED'])
 
 
 if __name__ == '__main__':

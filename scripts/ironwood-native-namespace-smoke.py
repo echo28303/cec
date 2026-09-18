@@ -617,12 +617,22 @@ def reap(item, until):
         remaining()
         time.sleep(min(0.02, max(0, until - time.monotonic())))
     if not item['record']['reaped']:
-        if item['record']['start_ticks'] is not None:
-            owned_identity(item)
-        code = item['child'].wait(timeout=max(0.001, until - time.monotonic()))
-        item['record'].update(reaped=True, exit_code=code, terminal_observed_ns=now_ns(),
-                              identity_absent=not Path(f'/proc/{item["child"].pid}').exists())
-        save(f'terminal-{os.getpid()}-{item["child"].pid}.json', item['record'])
+        def finish_item():
+            if item['record']['start_ticks'] is not None:
+                owned_identity(item)
+            code = item['child'].wait(timeout=max(0.001, until - time.monotonic()))
+            item['record'].update(reaped=True, exit_code=code, terminal_observed_ns=now_ns(),
+                                  identity_absent=not Path(f'/proc/{item["child"].pid}').exists())
+            save(f'terminal-{os.getpid()}-{item["child"].pid}.json', item['record'])
+        # Defer throwing signals through wait4, Popen status, and publication.
+        # An enclosing cleanup guard retains responsibility for pending stop.
+        if DRIVER_COMMON is None:
+            finish_item()
+        else:
+            DRIVER_COMMON.cleanup_guard(finish_item)()
+            if (DRIVER_COMMON.TERMINATION_REQUESTED is not None
+                    and DRIVER_COMMON.CLEANUP_DEPTH == 0 and not CLEANING):
+                raise DRIVER_COMMON.Termination('EXTERNAL_TERMINATION')
     need(time.monotonic() < until, 'CHILD_EXIT_DEADLINE')
     check_logs()
     return item['record']['exit_code']
@@ -646,6 +656,7 @@ def send_signal(item, number):
 def close_all():
     """Best-effort exact direct-child closeout; never selects processes by name/group."""
     rows = []
+    closed_streams = set()
     for item in reversed(OWNED):
         try:
             if not item['record']['reaped']:
@@ -659,12 +670,23 @@ def close_all():
         except BaseException:
             item['record']['cleanup_error'] = 'OWNED_CHILD_CLEANUP_FAILED'
         finally:
-            for stream in (item['stdout'], item['stderr'], item['child'].stdin, item['child'].stdout):
-                if stream is not None:
-                    stream.close()
+            for stream in (item['stdout'], item['stderr'], item['child'].stdin,
+                           item['child'].stdout, item['child'].stderr):
+                if stream is not None and id(stream) not in closed_streams:
+                    closed_streams.add(id(stream))
+                    try:
+                        if not stream.closed:
+                            stream.close()
+                    except BaseException:
+                        item['record']['cleanup_error'] = 'OWNED_CHILD_CLEANUP_FAILED'
             if item['pidfd'] is not None:
-                os.close(item['pidfd'])
-                item['pidfd'] = None
+                descriptor, item['pidfd'] = item['pidfd'], None
+                try:
+                    os.close(descriptor)
+                except BaseException:
+                    # close may consume the descriptor before raising. Never
+                    # retry a number which could now identify another resource.
+                    item['record']['cleanup_error'] = 'OWNED_CHILD_CLEANUP_FAILED'
         rows.append(dict(item['record']))
     return rows
 
@@ -1229,6 +1251,9 @@ def holder(role, *, client_server=None):
         result['cleanup'] = close_all()
         if not all(row.get('reaped') and row.get('identity_absent') for row in result['cleanup']):
             result['status'] = 'FAIL'
+        if any(row.get('cleanup_error') for row in result['cleanup']):
+            result['status'] = 'FAIL'
+            result['cleanup_failure_codes'] = ['OWNED_CHILD_CLEANUP_FAILED']
         save('holder-' + role + '-result.json', result)
         if 'cause' not in result:
             need(result['status'] == 'PASS', 'HOLDER_CLOSEOUT')
@@ -2017,9 +2042,14 @@ def coordinator():
                 except BaseException as error:
                     result['cleanup_failure_codes'].append(failure_code(error))
             result['cleanup'] = close_all()
-            for fd in [*descriptors.values(), *([] if user_fd is None else [user_fd])]:
-                os.close(fd)
             result['namespace_fds_closed'] = True
+            for fd in dict.fromkeys([*descriptors.values(), *([] if user_fd is None else [user_fd])]):
+                try:
+                    os.close(fd)
+                except BaseException:
+                    result['namespace_fds_closed'] = False
+                    if 'NAMESPACE_DESCRIPTOR_CLOSE_FAILED' not in result['cleanup_failure_codes']:
+                        result['cleanup_failure_codes'].append('NAMESPACE_DESCRIPTOR_CLOSE_FAILED')
             try:
                 result['resources_after'] = mod('forwarder').checked_resources(PLAN['resources'])
             except BaseException:
@@ -2029,6 +2059,8 @@ def coordinator():
                 result['cleanup_failure_codes'].append('OWNED_CLOSEOUT_INCOMPLETE')
             if any(row.get('start_ticks') is None for row in result['cleanup']):
                 result['cleanup_failure_codes'].append('OWNED_IDENTITY_OBSERVATION_INCOMPLETE')
+            if any(row.get('cleanup_error') for row in result['cleanup']):
+                result['cleanup_failure_codes'].append('OWNED_CHILD_CLEANUP_FAILED')
             result['cleanup_failure_codes'].extend(READINESS_EVIDENCE_FAILURES)
             if body_pass and native_stopped and not result['failure_codes'] and not result['cleanup_failure_codes']:
                 result['status'] = 'PASS'
@@ -2342,6 +2374,9 @@ def outer(input_path, input_sha256, source_sha256):
         if not all(row.get('reaped') and row.get('identity_absent') for row in cleanup):
             result['status'] = 'FAIL'
             result['failure_codes'].append('OUTER_CHILD_CLEANUP_INCOMPLETE')
+        if any(row.get('cleanup_error') for row in cleanup):
+            result['status'] = 'FAIL'
+            result['failure_codes'].append('OWNED_CHILD_CLEANUP_FAILED')
         try:
             result['resources_after'] = mod('forwarder').checked_resources(PLAN['resources'])
         except BaseException:
