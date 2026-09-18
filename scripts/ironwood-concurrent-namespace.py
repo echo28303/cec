@@ -1,0 +1,757 @@
+#!/usr/bin/env python3
+"""Fresh Ironwood namespace measurement coordinator.
+
+The service MainPID becomes the address-free bridge without forking. Five
+retained children own the validator/client namespaces. This local test target
+composes the qualified native startup, ordinary workload supervisor, raw counter
+producer and independent consumer. A successful collection is not an A5 verdict.
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import stat
+import sys
+import time
+import types
+
+SELF = Path(__file__).resolve()
+BASE_SHA = 'bb000b2bba8c3e4248da0befafef18a5f05dde0debe8416e1b3786952a120419'
+PINS = {
+    'cec-bench-concurrent.py': 'e82130202546a8be786cd932b67295c02212e83b3bf6df4a64bbd29a9d00f074',
+    'cec-bench-closed-loop.py': 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8',
+    'cec-bench-storage.py': 'c7ea241c3f413bebd05196bbdda0d14d4c47c49817d1e531eb1e6d4407cd512f',
+    'cec-bench-network.py': 'c58869dde01ac86f48c98d6ebb3d9808942222dddf50be5b27e631b230fa4549',
+    'cec-bench-network-producer.py': '669f5fe523b629f80f1a884c3b14bfbd4b053a879fd1c0506e5ad11c70b6d67a',
+    'cec-bench-network-hook.py': 'b96a28782335e483cbda65db2f02c11185f65337a90aed8b2a208d4fcdc4710f',
+    'cec-bench-client-transport.py': '1421e7cb80ee91f7a718f251af78fe19329f1d96bbb36e53ffd2eee010b47acd',
+    'cec-storage-metrics.py': 'd80ddff732912fc07801b5c3f9d3f318c97c317d3dc8633b9537ffb84b9dc784',
+    'cec-native-storage-metrics.py': '4f84e525ef0992e4b866371763699a4680cb19fe0ac0db84d7cfc74f5b959073',
+    'cec-ram-only.py': '02e195c7c7c73809277ff6ebbda04a5ac59ef3b06a69301e4788292575f06228',
+}
+FINAL_WORK_RESERVE_NS = 200 * 10**9
+SNAPSHOT_NS = 30 * 10**9
+MODULES = {}
+S = B = C = T = N = P = H = None
+
+
+class Refused(Exception):
+    pass
+
+
+def require(ok, code):
+    if not ok:
+        raise Refused(code)
+
+
+def held_source(path, wanted):
+    """Bootstrap source once, refusing symlinked parents and changed files."""
+    require(path.is_absolute() and '..' not in path.parts, 'SOURCE_PATH')
+    with contextlib.ExitStack() as close:
+        parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        close.callback(os.close, parent)
+        chain = []
+        for part in path.parts[1:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            dir_fd=parent)
+            close.callback(os.close, child)
+            chain.append((parent, part, child))
+            parent = child
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     dir_fd=parent)
+        close.callback(os.close, fd)
+        before = os.fstat(fd)
+        def identity(info):
+            return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+                    info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+                and before.st_nlink == 1 and 0 < before.st_size <= 512 * 1024, 'SOURCE_FILE')
+        raw = bytearray()
+        while len(raw) < before.st_size:
+            chunk = os.read(fd, min(65536, before.st_size - len(raw)))
+            require(chunk, 'SOURCE_TRUNCATED')
+            raw.extend(chunk)
+        require(not os.read(fd, 1) and identity(before) == identity(os.fstat(fd))
+                == identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)), 'SOURCE_CHANGED')
+        for parent_fd, name, child_fd in chain:
+            named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            opened = os.fstat(child_fd)
+            require(stat.S_ISDIR(named.st_mode) and (named.st_dev, named.st_ino)
+                    == (opened.st_dev, opened.st_ino), 'SOURCE_PARENT_CHANGED')
+        raw = bytes(raw)
+        require(wanted is None or hashlib.sha256(raw).hexdigest() == wanted, 'SOURCE_PIN')
+        return raw
+
+
+def load(name, expected):
+    raw = held_source(SELF.parent / name, expected)
+    spec = importlib.util.spec_from_file_location('cec_namespace_' + name.replace('-', '_'),
+                                                 SELF.parent / name)
+    value = importlib.util.module_from_spec(spec)
+    exec(compile(raw, str(SELF.parent / name), 'exec'), value.__dict__)
+    MODULES[name] = value
+    return value
+
+
+def bootstrap():
+    global S, B, C, T, N, P, H
+    S = load('ironwood-native-namespace-smoke.py', BASE_SHA)
+    os.environ['CEC_LAB_REPOSITORY'] = str(S.REPO)
+    B, C, T, N, P, H = [load(name, PINS[name]) for name in (
+        'cec-bench-concurrent.py', 'cec-bench-closed-loop.py', 'cec-bench-client-transport.py',
+        'cec-bench-network.py', 'cec-bench-network-producer.py', 'cec-bench-network-hook.py')]
+    require(B.LIFECYCLE_SHA == PINS['cec-bench-closed-loop.py']
+            and B.STORAGE_SAMPLER_SHA == PINS['cec-bench-storage.py']
+            and B.NETWORK_ACCOUNTING_SHA == PINS['cec-bench-network.py']
+            and B.LAB_SHA == S.PINS['cec-lab'], 'COMPONENT_PIN_JOIN')
+    own = hashlib.sha256(held_source(SELF, None)).hexdigest()
+    return S.RuntimeContract('concurrent', extra_sources={**PINS, SELF.name: own})
+
+
+def benchmark(raw, plan):
+    value = S.parsed(raw, 65536)
+    fields = {'schema', 'name', 'kind', 'run_id', 'manifest_sha256', 'workload', 'workload_sha256',
+              'driver', 'driver_sha256', 'driver_freeze', 'driver_freeze_sha256',
+              'network_freeze', 'network_freeze_sha256', 'cgroup_io_mode', 'time_image'}
+    require(type(value) is dict and set(value) == fields
+            and value['schema'] == 'cec-ironwood-namespace-benchmark-v1', 'BENCHMARK_FIELDS')
+    require(type(value['name']) is str and re.fullmatch('[a-z0-9][a-z0-9-]{0,47}', value['name'])
+            and value['kind'] in ('real_wallet', 'consensus_only')
+            and value['cgroup_io_mode'] in ('required', 'unavailable'), 'BENCHMARK_SETTINGS')
+    require(value['run_id'] == plan['input']['run_id']
+            and value['manifest_sha256'] == plan['input']['manifest_sha256'], 'BENCHMARK_RUN')
+    for name in ('workload', 'driver', 'driver_freeze', 'network_freeze'):
+        require(type(value[name]) is str and Path(value[name]).is_absolute()
+                and '..' not in Path(value[name]).parts and S.hexdigest(value[name + '_sha256']),
+                'BENCHMARK_REFERENCE')
+    image = value['time_image']
+    require(type(image) is dict and set(image) == {'path', 'sha256', 'bytes'}
+            and type(image['path']) is str and '..' not in Path(image['path']).parts
+            and Path(image['path']).is_relative_to(S.REPO / '.local')
+            and image['sha256'] == B.GNU_TIME_SHA and S.integer(image['bytes'], 4, 1024**3),
+            'BENCHMARK_TIME_IMAGE')
+    return value
+
+
+def close_descriptors(descriptors, errors):
+    """Each exact retained descriptor is attempted once, even after an error."""
+    complete, attempted = True, set()
+    while descriptors:
+        fd = descriptors.pop()
+        if fd in attempted:
+            continue
+        attempted.add(fd)
+        try:
+            os.close(fd)
+        except BaseException:
+            complete = False
+            errors.append('NAMESPACE_DESCRIPTOR_CLOSE_FAILED')
+    return complete
+
+
+def topology(holders, descriptors):
+    """Populate caller-owned containers before any fallible readiness check."""
+    own = S.isolated()
+    require(socket.if_nameindex() == [(1, 'lo')], 'FRESH_BRIDGE_NAMESPACE')
+    S.context_record('bridge', own, S.process(os.getpid()))
+    user_fd = os.open('/proc/self/ns/user', os.O_RDONLY | os.O_CLOEXEC)
+    descriptors.append(user_fd)
+    net_fds = {}
+    for role in S.ROLES:
+        image = S.PLAN['input']['tool_images']['python']
+        fd, pinned = S.mod('exec').verified_executable(Path(image['path']), image['sha256'],
+                                                      time.monotonic() + S.remaining(5))
+        try:
+            item = S.retain('holder-' + role, S.inner_args('--holder', role), interactive=True,
+                            image_fd=fd, pass_fds=(fd,))
+        finally:
+            os.close(fd)
+        holders[role] = item
+        ready = item['line'].receive(10)
+        actual = S.owned_identity(item, True)
+        require(type(ready) is dict and set(ready) == {'status', 'process', 'namespace'}
+                and ready['status'] == 'READY' and ready['process']['pid'] == item['child'].pid
+                and ready['process']['start_ticks'] == actual['start_ticks']
+                and ready['namespace'] == S.namespaces(item['child'].pid)
+                and ready['namespace']['user'] == own['user']
+                and ready['namespace']['net'] != own['net'], 'HOLDER_EXEC_CONTEXT')
+        actual_image = os.stat(f'/proc/{item["child"].pid}/exe')
+        require((actual_image.st_dev, actual_image.st_ino) == (pinned['device'], pinned['inode'])
+                and S.mod('exec').small(f'/proc/{item["child"].pid}/cmdline')
+                == b'\0'.join(v.encode() for v in S.inner_args('--holder', role)) + b'\0', 'HOLDER_EXEC_IMAGE')
+        fd = os.open(f'/proc/{item["child"].pid}/ns/net', os.O_RDONLY | os.O_CLOEXEC)
+        descriptors.append(fd)
+        net_fds[role] = fd
+        S.mod('exec').namespace_identity(fd, 'net', ready['namespace']['net'])
+        item['namespace'] = ready['namespace']
+        S.context_record(role, ready['namespace'], actual)
+    require(len({own['net'], *(item['namespace']['net'] for item in holders.values())}) == 6,
+            'SIX_DISTINCT_NAMESPACES')
+    S.save('topology-peers.json', {role: {'pid': item['child'].pid,
+        'start_ticks': item['record']['start_ticks'], 'namespace': item['namespace']}
+        for role, item in holders.items()})
+    S.configure('bridge')
+    for role in S.ROLES:
+        require(S.call(holders[role], 'configure', 30) == {'status': 'CONFIGURED'}, 'HOLDER_CONFIGURE')
+    return net_fds, user_fd
+
+
+def snapshot_all(holders):
+    values = {role: S.call(holders[role], 'snapshot', 30)['snapshot'] for role in S.ROLES}
+    values['bridge'] = S.snapshot('bridge')
+    return values
+
+
+def offloads_all(holders):
+    values = {role: S.call(holders[role], 'offloads', 30)['offloads'] for role in S.ROLES}
+    values['bridge'] = S.offloads('bridge')
+    return values
+
+
+def operations(held):
+    class Operations(S.RetainedRunOperations):
+        client = None
+        def request(self, run, address, body, *, timeout=5):
+            self.check(run)
+            require(type(self.client) is T.Client, 'RETAINED_CLIENT_REQUIRED')
+            with S.deadline_scope(min(self.held.deadline_ns, S.now_ns() + timeout * 10**9)):
+                result = self.client.request(address, body, timeout=timeout)
+                self.check(run)
+                return result
+    return Operations(held)
+
+
+class OwnedRun:
+    """Sampler facade around one plain Run and the base's retained handles."""
+    def __init__(self, run, held, daemon_items, accounting):
+        self.run, self.held, self.items, self.accounting = run, held, daemon_items, accounting
+
+    def __getattr__(self, name):
+        return getattr(self.run, name)
+
+    @property
+    def owned(self):
+        return types.SimpleNamespace(children=[(item['child'], item['native_record']) for item in self.items])
+
+    def item(self, child):
+        found = [item for item in self.items if item['child'] is child]
+        require(len(found) == 1 and any(item is found[0] for item in S.OWNED), 'RETAINED_NATIVE_HANDLE')
+        return found[0]
+
+    def observe(self, child):
+        self.held.assert_held(self.run)
+        item = self.item(child)
+        if S.exit_observed(item):
+            return False
+        S.owned_identity(item, True)
+        require(self.run.check_process(item['native_record']), 'NATIVE_EXEC_IDENTITY_CHANGED')
+        return True
+
+    def require_service_child(self, child):
+        require(self.observe(child), 'OWNED_NATIVE_NOT_LIVE')
+
+    def assert_owned_records(self):
+        self.held.assert_held(self.run)
+        S.persisted_owned(self.run, self.items)
+        require(len(self.items) == 8 and all(self.observe(item['child']) for item in self.items),
+                'EIGHT_LIVE_NATIVE_CHILDREN')
+
+    def check_process(self, record):
+        found = [item for item in self.items
+                 if B.process_identity(item['native_record']) == B.process_identity(record)]
+        return len(found) == 1 and self.observe(found[0]['child'])
+
+    def observations(self):
+        return [{'pid': item['child'].pid, 'start_ticks': item['native_record']['start_ticks'],
+                 'kind': item['native_record']['kind'], 'terminal': item['native_record'].get('terminal'),
+                 'exit_code': item['child'].returncode} for item in self.items]
+
+
+class Preparation:
+    """Existing workload preparation with retained, authenticated address helpers."""
+    def __init__(self, run):
+        self.run, self.sequence = run, 0
+
+    def command_record(self, lab, argv, stdout, stderr, seconds):
+        require(argv[:3] == [self.run.binary('wallet'), 'address', '--config'] and len(argv) == 4
+                and str(Path(argv[3]).relative_to(self.run.path)) in self.run.manifest['immutable_files_sha256'],
+                'ADDRESS_HELPER_ARGUMENTS')
+        raw, item = S.command('wallet-address-' + str(self.sequence), argv,
+            S.PLAN['input']['binary_sha256']['wallet'], seconds)
+        self.sequence += 1
+        require(item['record']['reaped'] and item['record']['exit_code'] == 0, 'ADDRESS_HELPER_TERMINAL')
+        lab.write_new(stdout, raw)
+        lab.write_new(stderr, b'')
+        return 0
+
+
+class CounterOwner:
+    def __init__(self, run, holders, net_fds, user_fd, forwarders, launch, freezes):
+        self.run, self.holders, self.net_fds, self.user_fd = run, holders, net_fds, user_fd
+        self.forwarders, self.launch, self.freezes, self.hook = forwarders, launch, freezes, None
+
+    def namespaces(self):
+        values = {'bridge': S.namespaces()}
+        for role, item in self.holders.items():
+            S.owned_identity(item, True)
+            observed = S.namespaces(item['child'].pid)
+            require(observed == item['namespace'], 'COUNTER_HOLDER_NAMESPACE')
+            S.mod('exec').namespace_identity(self.net_fds[role], 'net', observed['net'])
+            S.mod('exec').namespace_identity(self.user_fd, 'user', observed['user'])
+            values[role] = observed
+        require(set(values) == {*S.ROLES, 'bridge'} and len({v['net'] for v in values.values()}) == 6,
+                'COUNTER_NAMESPACE_CENSUS')
+        return values
+
+    def check(self, phase, deadline_ns, interval):
+        with S.deadline_scope(deadline_ns):
+            self.launch.check_holder()
+            self.run.assert_owned_records()
+            namespaces = self.namespaces()
+            for role, item in self.forwarders.items():
+                S.owned_identity(item, True)
+                require(S.namespaces(item['child'].pid) == namespaces[role], 'FORWARDER_NAMESPACE_CHANGED')
+                image = os.stat(f'/proc/{item["child"].pid}/exe')
+                expected = Path(S.PLAN['input']['tool_images']['python']['path']).stat()
+                require(os.path.samestat(image, expected), 'FORWARDER_IMAGE_CHANGED')
+            for item in self.run.items:
+                require(S.namespaces(item['child'].pid) == namespaces[item['native_record']['operator']],
+                        'NATIVE_NAMESPACE_CHANGED')
+            terminal = None
+            if interval is not None:
+                hook = self.hook
+                require(hook is not None and hook.child is not None
+                        and any(row['child'] is hook.child for row in self.launch.children)
+                        and hook.child.returncode is not None
+                        and type(interval) is tuple and len(interval) == 2
+                        and hook.started == interval[0], 'COUNTER_DRIVER_IDENTITY')
+                for retained in self.launch.children:
+                    child = retained['child']
+                    cleanup = getattr(child, 'cec_cleanup', None)
+                    require(child.returncode is not None and type(cleanup) is dict
+                            and cleanup.get('errors') == [] and cleanup.get('live_members_after') == []
+                            and cleanup.get('forced_termination') is False, 'COUNTER_DRIVER_CLEANUP')
+                    row = self.run.accounting.rows[child.cec_accounting_index]
+                    require(self.run.accounting.handles[row['index']] is child
+                            and row['terminal'] == 'WAIT4_REAPED' and row['exit_code'] == child.returncode,
+                            'COUNTER_DRIVER_WAIT_CENSUS')
+                terminal = True
+            generated = self.run.path / 'generated-public.json'
+            require(B.sha(generated) == self.run.manifest['immutable_files_sha256']['generated-public.json'],
+                    'COUNTER_GENERATED_CONTEXT')
+            return {'binding_without_route': N.expected_binding(self.run, self.freezes, B.sha(generated)),
+                    'owned_process_roster': N.expected_processes(self.run.processes(), self.freezes['binary_sha256']),
+                    'clock': S.clock(), 'namespaces': namespaces, 'driver_terminal': terminal}
+
+    def collect(self, role, deadline_ns):
+        require(role in (*S.ROLES, 'bridge'), 'COUNTER_ROLE')
+        if role == 'bridge':
+            # Topology helpers use the same declared transport budget in both
+            # modes; restore driver affinity before the next ownership check.
+            with B.launch_affinity(B.ALL_CPUS):
+                value = S.snapshot(role, deadline_ns=deadline_ns)
+        else:
+            value = S.call(self.holders[role], 'snapshot', 30, deadline_ns=deadline_ns)['snapshot']
+        return S.encoded(value)
+
+
+def pre_engine(run, items, holders, net_fds, user_fd, client):
+    probes = []
+    until = time.monotonic() + S.remaining(S.PROBE_SECONDS)
+    for role in S.VALIDATORS:
+        item = S.start_probe(role, holders[role], net_fds[role], user_fd)
+        probes.append((role, item))
+        require(item['line'].receive(10) == {'status': 'PROBE_READY', 'role': role,
+                'namespace': holders[role]['namespace']}, 'PROBE_READY_CONTEXT')
+        S.save('probe-holder-' + role + '-before-go.json',
+               S.probe_holder(role, holders[role], net_fds[role], user_fd))
+        item['line'].send({'op': 'go'})
+    results = []
+    for role, item in probes:
+        ready = item['line'].receive(max(.001, until - time.monotonic()))
+        row = next(row for row in S.PLAN['routes']['roster'] if row['operator_id'] == role)
+        require(ready['status'] == 'ABCI_LISTENING' and ready['role'] == role
+                and ready['namespace'] == holders[role]['namespace'] and ready['endpoint'] == row['abci']
+                and S.integer(ready['attempts'], 1, 750), 'DIRECT_ABCI_PROBE_CONTEXT')
+        S.save('probe-holder-' + role + '-after-result.json',
+               S.probe_holder(role, holders[role], net_fds[role], user_fd))
+        item['line'].send({'op': 'stop'})
+        require(S.reap(item, time.monotonic() + S.remaining(3)) == 0, 'PROBE_EXIT')
+        results.append(ready)
+    S.fresh_node_heads(run, items, info_transport=client.info)
+    for role in S.VALIDATORS:
+        S.save('probe-holder-' + role + '-before-engines.json',
+               S.probe_holder(role, holders[role], net_fds[role], user_fd))
+    return results
+
+
+def h2_request(client, address, body, until):
+    value, reason = client.exchange(address, body,
+        deadline_ns=min(S.PLAN['work_deadline_ns'], int(until * 10**9)))
+    if reason is not None:
+        codes = {'API_BUSY': 'API_BUSY', 'API_NOT_READY': 'API_NOT_READY',
+                 'REQUEST_UNAVAILABLE': 'API_UNAVAILABLE', 'REQUEST_TIMEOUT': 'API_DEADLINE'}
+        raise S.Failure(codes.get(reason, 'H2_TRANSPORT_FAILURE'))
+    return value
+
+
+def checked_failure(error):
+    if isinstance(error, (Refused, S.Failure, B.Failure, C.Failure, C.Termination)) \
+            and re.fullmatch('[A-Z][A-Z0-9_]{1,79}', str(error)):
+        return str(error)
+    return 'NAMESPACE_MEASUREMENT_FAILED'
+
+
+def execute(value, accounting):
+    lab = S.mod('lab')
+    directory = Path(S.PLAN['input']['run']) / 'evidence' / ('concurrent-' + value['name'])
+    lab.new_directory(directory)
+    result = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'RUNNING',
+              'run_id': value['run_id'], 'mode': S.PLAN['input']['mode'], 'kind': value['kind'],
+              'manifest_sha256': value['manifest_sha256'], 'cgroup_io_mode': value['cgroup_io_mode'],
+              'workload_sha256': value['workload_sha256'], 'supervisor_sha256': PINS['cec-bench-concurrent.py'],
+              'namespace_controller_sha256': S.CONTRACT.extra_sources[SELF.name],
+              'namespace_runtime_plan_sha256': S.PLAN['plan_sha256'],
+              'scope': 'Bounded independent arrivals over owned namespaces; collection PASS is not an A5 verdict.',
+              'transport_resource_scope': 'Namespace holders and TCP forwarding helpers share CPUs0-11 in both modes; '
+                  'native applications use0-7 and the driver/supervisor use8-11. Whole-service accounting includes helpers.',
+              'cleanup_failure_codes': []}
+    lab.write_new(directory / 'result.json', lab.encoded(result))
+    unit = 'cec-bench-concurrent-' + value['name'] + '.service'
+    holders, descriptors, items, forwarders = {}, [], [], {}
+    launch = hook = producer = owned = run = None
+    native_stopped, primary = False, None
+    with S.lease(types.SimpleNamespace(path=Path(S.PLAN['input']['run']))) as held:
+        try:
+            result['cpu_topology'] = B.topology()
+            result['host_ram_before'] = B.host_ram_headroom()
+            result['resource_contract_before'] = B.resource_contract(unit, io_mode=value['cgroup_io_mode'])
+            require(result['resource_contract_before']['relative_path'] == S.PLAN['resources']['cgroup'],
+                    'SERVICE_CGROUP_CHANGED')
+            ops = operations(held)
+            run = lab.Run(held.path, context=lab.RunContext(ops))
+            S.RUN = run
+            resources = {**C.EXPECTED_RESOURCES, 'max_pending': 4}
+            require(run.manifest['resources'] == resources, 'MATCHED_NATIVE_RESOURCES')
+            result['validated_resource_settings'] = resources
+            workload_path = B.canonical(Path(value['workload']), S.REPO / '.local', True)
+            workload_raw = S.read(workload_path, 65536)
+            require(S.sha(workload_raw) == value['workload_sha256'], 'WORKLOAD_PIN')
+            workload = S.parsed(workload_raw, 65536)
+            schedule = B.validate_workload(workload)
+            args = types.SimpleNamespace(**{name: Path(value[name]) if name in
+                ('driver', 'driver_freeze', 'network_freeze') else value[name] for name in
+                ('driver', 'driver_freeze', 'network_freeze', 'driver_sha256',
+                 'driver_freeze_sha256', 'network_freeze_sha256')})
+            executable, freezes = B.load_freezes(args, run, schedule['schema'])
+            result['freezes'] = freezes
+            require(os.statvfs(run.path).f_bavail * os.statvfs(run.path).f_frsize >= B.MIN_FREE,
+                    'DISK_RESOURCE_STOP')
+            accounting.phase = 'prepare'
+            S.fresh_run(run)
+            plan, hashes = B.prepare(Preparation(run), lab, run, directory, workload, value['kind'])
+            result['plans'] = hashes
+            lab.atomic_json(directory / 'result.json', result)
+            accounting.phase = 'startup'
+            net_fds, user_fd = topology(holders, descriptors)
+            before_offloads = offloads_all(holders)
+            baseline = snapshot_all(holders)
+            S.save('topology-before-private.json', {'offloads': before_offloads, 'snapshots': baseline})
+            forwarders = S.forwarders_start(baseline, net_fds, user_fd)
+            client = T.Client(S, holders['client'], net_fds['client'], user_fd)
+            ops.client = client
+            with B.launch_affinity(B.NETWORK_CPUS, restore=B.ALL_CPUS):
+                for index, operator in enumerate(run.manifest['validators']):
+                    item = S.start_daemon(run, operator, 'node', net_fds[operator['operator_id']], user_fd, items)
+                    accounting.tag(item['child'], 'node', index)
+            result['abci_probes'] = pre_engine(run, items, holders, net_fds, user_fd, client)
+            with B.launch_affinity(B.NETWORK_CPUS, restore=B.ALL_CPUS):
+                for index, operator in enumerate(run.manifest['validators']):
+                    item = S.start_daemon(run, operator, 'engine', net_fds[operator['operator_id']], user_fd, items)
+                    accounting.tag(item['child'], 'engine', index)
+            result['signed_h2'] = S.signed_h2(run, items,
+                api_request=lambda address, body, until: h2_request(client, address, body, until))
+            owned = OwnedRun(run, held, items, accounting)
+            os.sched_setaffinity(0, B.DRIVER_CPUS)
+            py = S.PLAN['input']['tool_images']['python']
+            image = value['time_image']
+            fd, _ = S.mod('exec').verified_executable(Path(image['path']), image['sha256'],
+                                                      time.monotonic() + S.remaining(5))
+            try:
+                require(os.fstat(fd).st_size == image['bytes'], 'TIME_IMAGE_SIZE')
+            finally:
+                os.close(fd)
+            launch = B.RetainedNamespaceLaunch(holders['client']['child'],
+                service_cgroup=S.PLAN['resources']['cgroup'], python_image=py['path'], time_image=image['path'],
+                executable_hashes={py['path']: py['sha256'], image['path']: image['sha256'],
+                                   str(executable): value['driver_sha256']})
+            counter = CounterOwner(owned, holders, net_fds, user_fd, forwarders, launch, freezes)
+            namespaces = counter.namespaces()
+            generated_sha = B.sha(run.path / 'generated-public.json')
+            work_deadline = S.PLAN['work_deadline_ns'] - FINAL_WORK_RESERVE_NS
+            require(S.now_ns() + 60 * 10**9 < work_deadline, 'DRIVER_AND_FINAL_COLLECTION_BUDGET')
+            producer = P.Producer(directory / 'private', adapter=N, route_plan=S.PLAN['routes'],
+                binding_without_route=N.expected_binding(run, freezes, generated_sha),
+                processes=N.expected_processes(run.processes(), freezes['binary_sha256']),
+                clock=S.clock(), namespaces=namespaces, collect=counter.collect, check_owned=counter.check,
+                whole_deadline_ns=work_deadline, snapshot_budget_ns=SNAPSHOT_NS)
+            hook = H.NetworkHook(producer, whole_deadline_ns=work_deadline,
+                                 driver_sha256=value['driver_sha256'])
+            counter.hook = hook
+            accounting.phase = 'driver'
+            result['driver_exit_code'] = B.supervise(C, T.LabFacade(lab, client), owned,
+                directory, executable, plan, unit, S.PLAN['resources']['cgroup'], value['cgroup_io_mode'],
+                {'freezes': freezes, 'generated_public_sha256': generated_sha,
+                 'route_plan': S.PLAN['routes'], 'namespaces': namespaces},
+                network_hook=hook, launch_context=launch, driver_work_deadline_ns=work_deadline,
+                storage_requester=client.sample_request, child_observer=owned.observe)
+            require(C.TERMINATION_REQUESTED is None, 'EXTERNAL_TERMINATION')
+            resource = B.read_json(directory / 'resources.json', B.MAX_RESOURCE_JSON, True)
+            require(resource['network_accounting']['status'] == 'COMPLETE', 'NETWORK_COUNTERS_INCOMPLETE')
+            hook.close()
+            accounting.phase = 'replay'
+            result['verified_replay'] = run.verify()
+            result['driver'] = B.validate_trace(directory, value['run_id'], value['manifest_sha256'],
+                run.manifest['mode'], value['kind'], hashes['wrapper_sha256'], freezes['expected_trace_provenance'])
+            result['status'] = 'PASS' if result['driver_exit_code'] == 0 else 'FAIL'
+        except BaseException as error:
+            primary = error
+            result['status'], result['failure_code'] = 'FAIL', checked_failure(error)
+        finally:
+            # Non-throwing cancellation during closeout cannot erase an earlier
+            # exception or prevent another retained child/descriptor attempt.
+            @C.cleanup_guard
+            def cleanup():
+                nonlocal primary, native_stopped
+                S.begin_cleanup()
+                accounting.phase = 'teardown'
+                def attempt(action):
+                    nonlocal primary
+                    try:
+                        return action()
+                    except BaseException as error:
+                        primary = B.remember_failure(primary, error)
+                        result['cleanup_failure_codes'].append(checked_failure(error))
+                        return None
+                if hook is not None:
+                    attempt(lambda: hook.close(primary))
+                elif producer is not None:
+                    attempt(producer.close)
+                if launch is not None:
+                    # Include pre-yield children even if supervise never tagged
+                    # them as the primary driver. The launcher owns their exact
+                    # private-session cleanup; none is inferred from a PID file.
+                    for row in launch.children:
+                        if row['child'].returncode is None or row['cleanup'].get('live_members_after') != []:
+                            attempt(lambda row=row: C.cleanup_child(row['child'], row['cleanup']))
+                    attempt(launch.close)
+                os.sched_setaffinity(0, B.ALL_CPUS)
+                if run is not None:
+                    def stop_native():
+                        nonlocal native_stopped
+                        S.daemon_stop(run, items, strict=primary is None)
+                        native_stopped = True
+                        result['stopped'] = {'status': 'STOPPED', 'process_records': len(items),
+                                             'history_preserved': True, 'already_stopped': False}
+                    attempt(stop_native)
+                if forwarders:
+                    result['forwarders'] = attempt(lambda: S.forwarders_stop(forwarders))
+                if len(holders) == 5 and native_stopped:
+                    def finish_topology():
+                        after = offloads_all(holders)
+                        require(after == before_offloads, 'OFFLOAD_CONFIGURATION_CHANGED')
+                        S.save('topology-after-private.json', {'offloads': after, 'snapshots': snapshot_all(holders)})
+                    attempt(finish_topology)
+                for item in holders.values():
+                    def stop_holder(item=item):
+                        require(S.call(item, 'stop', 3) == {'status': 'STOPPED'}, 'HOLDER_STOP')
+                        require(S.reap(item, time.monotonic() + S.remaining(3, True)) == 0, 'HOLDER_EXIT')
+                    attempt(stop_holder)
+                rows = attempt(S.close_all)
+                result['namespace_cleanup'] = rows
+                if rows is None or any(not row.get('reaped') or not row.get('identity_absent')
+                                       or row.get('cleanup_error') for row in rows):
+                    result['cleanup_failure_codes'].append('OWNED_CLOSEOUT_INCOMPLETE')
+                result['namespace_fds_closed'] = close_descriptors(descriptors, result['cleanup_failure_codes'])
+                if run is not None:
+                    result['storage_after_stop'] = attempt(lambda: C.storage_snapshot(run))
+                result['dedicated_cgroup_after'] = attempt(C.cgroup_snapshot)
+                result['namespace_census'] = attempt(lambda: S.closed_census(os.getpid()))
+                result['owned_network_children'] = [] if owned is None else owned.observations()
+                if C.TERMINATION_REQUESTED is not None:
+                    result['termination_signal'] = C.TERMINATION_REQUESTED
+                    result.setdefault('failure_code', 'EXTERNAL_TERMINATION')
+                    result['status'] = 'FAIL'
+                if primary is not None or result['cleanup_failure_codes'] or not native_stopped:
+                    result['status'] = 'FAIL'
+                if result['status'] == 'PASS':
+                    accounting.require_primary_roles()
+                observed = attempt(accounting.finish)
+                if observed is None:
+                    result['status'] = 'FAIL'
+                    result.setdefault('failure_code', 'FINAL_ACCOUNTING_UNAVAILABLE')
+                    result['cleanup_failure_codes'].append('FINAL_ACCOUNTING_UNAVAILABLE')
+                    lab.atomic_json(directory / 'result.json', result)
+                else:
+                    B.persist_final_accounting(lab, directory, result, observed)
+            cleanup()
+    print(lab.encoded({'status': result['status'], 'run_id': value['run_id'],
+                      'mode': result['mode'], 'result': str(directory / 'result.json')}).decode().strip())
+    return 0 if result['status'] == 'PASS' else 1
+
+
+def replace_with_namespace(unshare_fd, python_fd, unshare_path, entrypoint, arguments):
+    """Exec already-authenticated images; no fork or new accounting interval."""
+    require(type(unshare_fd) is int and type(python_fd) is int
+            and unshare_fd >= 3 and python_fd >= 3 and unshare_fd != python_fd, 'ENTRY_EXEC_DESCRIPTORS')
+    os.set_inheritable(python_fd, True)
+    argv = [str(unshare_path), '--user', '--net', '--map-current-user', '--keep-caps',
+            f'/proc/self/fd/{python_fd}', '-I', '-B', str(entrypoint), *arguments]
+    os.execve(unshare_fd, argv, dict(os.environ))
+    raise Refused('NAMESPACE_EXEC_RETURNED')
+
+
+def enter(input_path, input_sha, source_sha, benchmark_path, benchmark_sha, contract):
+    """Prepare without children, then replace this same service MainPID."""
+    require(SELF == S.REPO / 'scripts' / SELF.name
+            and hashlib.sha256(held_source(SELF, source_sha)).hexdigest() == source_sha,
+            'COORDINATOR_SOURCE_PIN')
+    require(not B.direct_children() and B.subreaper() == 0, 'FRESH_ENTRY_PROCESS')
+    before = B.accounting_snapshot()
+    S.prepare(input_path, input_sha, BASE_SHA, contract=contract)
+    require(S.PLAN['resources']['cpus'] == sorted(B.ALL_CPUS), 'MATCHED_NAMESPACE_CPU_BUDGET')
+    raw = S.read(benchmark_path, 65536)
+    require(S.hexdigest(benchmark_sha) and S.sha(raw) == benchmark_sha, 'BENCHMARK_PIN')
+    value = benchmark(raw, S.PLAN)
+    require(Path(S.PLAN['resources']['cgroup']).name
+            == 'cec-bench-concurrent-' + value['name'] + '.service', 'ENTRY_SERVICE_NAME')
+    S.new_file(S.DIRECTORY / 'benchmark-input.json', raw, 0o400)
+    image, python = (S.PLAN['input']['tool_images'][name] for name in ('unshare', 'python'))
+    unshare_fd, _ = S.mod('exec').verified_executable(Path(image['path']), image['sha256'],
+                                                    time.monotonic() + S.remaining(5))
+    py_fd = None
+    try:
+        py_fd, py_image = S.mod('exec').verified_executable(Path(python['path']), python['sha256'],
+                                                          time.monotonic() + S.remaining(5))
+        require(not B.direct_children() and B.accounting_snapshot()['children'] == before['children'],
+                'NO_CHILDREN_BEFORE_NAMESPACE_ENTRY')
+        entry = {'schema': 'cec-ironwood-service-namespace-entry-v1', 'process': S.process(os.getpid()),
+                 'clock': S.clock(), 'cgroup': S.PLAN['resources']['cgroup'],
+                 'plan_sha256': S.PLAN['plan_sha256'], 'benchmark_sha256': benchmark_sha,
+                 'controller_sha256': source_sha, 'python_image': py_image,
+                 'python_fd': py_fd, 'accounting_before': before,
+                 'invocation_id': os.environ.get('INVOCATION_ID')}
+        require(S.hexdigest(entry['invocation_id'], 32), 'ENTRY_INVOCATION_ID')
+        raw_entry = S.encoded(entry)
+        S.new_file(S.DIRECTORY / 'service-entry.json', raw_entry, 0o400)
+        # A fork would change MainPID, lifecycle accounting and ownership.
+        # The held executable descriptors survive only as explicitly needed.
+        replace_with_namespace(unshare_fd, py_fd, image['path'], S.DIRECTORY / 'source' / SELF.name,
+            ['--bridge', str(S.DIRECTORY), S.PLAN['plan_sha256'], benchmark_sha, S.sha(raw_entry), str(py_fd)])
+    finally:
+        os.close(unshare_fd)
+        if py_fd is not None:
+            os.close(py_fd)
+
+
+def bridge(arguments):
+    require(len(arguments) == 3 and all(S.hexdigest(v) for v in arguments[:2])
+            and re.fullmatch('[1-9][0-9]{0,9}', arguments[2]), 'BRIDGE_ARGUMENTS')
+    benchmark_sha, entry_sha, descriptor = arguments
+    descriptor = int(descriptor)
+    raw = S.read(S.DIRECTORY / 'service-entry.json', 65536)
+    require(S.sha(raw) == entry_sha, 'SERVICE_ENTRY_PIN')
+    entry = S.parsed(raw, 65536)
+    current = S.process(os.getpid())
+    expected = ['schema', 'process', 'clock', 'cgroup', 'plan_sha256', 'benchmark_sha256',
+                'controller_sha256', 'python_image', 'python_fd', 'accounting_before', 'invocation_id']
+    require(type(entry) is dict and set(entry) == set(expected)
+            and entry['schema'] == 'cec-ironwood-service-namespace-entry-v1'
+            and entry['plan_sha256'] == S.PLAN['plan_sha256']
+            and entry['benchmark_sha256'] == benchmark_sha
+            and entry['controller_sha256'] == S.CONTRACT.extra_sources[SELF.name]
+            and entry['clock'] == S.clock()
+            and entry['cgroup'] == S.PLAN['resources']['cgroup']
+            and entry['invocation_id'] == os.environ.get('INVOCATION_ID')
+            and all(entry['process'][key] == current[key] for key in ('pid', 'start_ticks', 'parent_pid')),
+            'SAME_SERVICE_MAINPID_REQUIRED')
+    require(descriptor >= 3 and entry['python_fd'] == descriptor, 'ENTRY_PYTHON_DESCRIPTOR')
+    retained = os.fstat(descriptor)
+    actual = os.stat('/proc/self/exe')
+    image = entry['python_image']
+    require(os.path.samestat(retained, actual) and (actual.st_dev, actual.st_ino)
+            == (image['device'], image['inode'])
+            and B.sha(Path(f'/proc/self/fd/{descriptor}')) == B.PYTHON_EXECUTABLE_SHA,
+            'ENTRY_PYTHON_IMAGE')
+    wanted = [f'/proc/self/fd/{descriptor}', '-I', '-B', str(SELF), '--bridge', str(S.DIRECTORY),
+              S.PLAN['plan_sha256'], benchmark_sha, entry_sha, str(descriptor)]
+    require(S.mod('exec').small('/proc/self/cmdline') == b'\0'.join(v.encode() for v in wanted) + b'\0',
+            'ENTRY_ARGUMENTS_CHANGED')
+    S.isolated()
+    require(not B.direct_children() and B.subreaper() == 0, 'FRESH_BRIDGE_ACCOUNTING')
+    raw_bench = S.read(S.DIRECTORY / 'benchmark-input.json', 65536)
+    require(S.sha(raw_bench) == benchmark_sha, 'RETAINED_BENCHMARK_PIN')
+    value = benchmark(raw_bench, S.PLAN)
+    # The same-PID exec preserves accumulated usage. Account preparation and
+    # entry as well as all subsequent children; reject an unobserved pre-entry
+    # wait instead of silently starting the resource interval later.
+    with B.LifecycleAccounting() as accounting:
+        before = entry['accounting_before']
+        require(accounting.before['children'] == before['children']
+                and before['finished_ns'] <= accounting.before['started_ns'], 'ENTRY_ACCOUNTING_CONTINUITY')
+        accounting.before = before
+        with S.driver_signal_policy(C):
+            return execute(value, accounting)
+
+
+def main():
+    os.umask(0o077)
+    contract = bootstrap()
+    S.install_signals()
+    args = sys.argv[1:]
+    if len(args) == 10 and args[::2] == ['--input', '--input-sha256', '--source-sha256',
+                                       '--benchmark', '--benchmark-sha256']:
+        return enter(Path(args[1]), args[3], args[5], Path(args[7]), args[9], contract)
+    require(len(args) >= 3 and args[0] in ('--bridge', '--holder', '--tool', '--probe'), 'ENTRY_ARGUMENTS')
+    mode, directory, expected, *rest = args
+    deadline = None
+    if len(rest) >= 2 and rest[-2] == '--work-deadline-ns':
+        require(re.fullmatch('[1-9][0-9]{0,19}', rest[-1]), 'HELPER_DEADLINE_ARGUMENT')
+        deadline, rest = int(rest[-1]), rest[:-2]
+    S.AUXILIARY = mode in ('--holder', '--tool')
+    S.context_from_plan(Path(directory), expected, contract=contract)
+    storage = load('cec-bench-storage.py', PINS['cec-bench-storage.py'])
+    S.MODULES['cec-bench-storage.py'] = storage
+    if deadline is not None:
+        require(mode != '--bridge' and S.now_ns() < deadline <= S.PLAN['work_deadline_ns'],
+                'HELPER_ABSOLUTE_DEADLINE')
+        S.CALL_DEADLINE_NS = deadline
+    if mode == '--bridge':
+        return bridge(rest)
+    if mode == '--holder':
+        require(len(rest) == 1, 'HOLDER_ARGUMENTS')
+        S.holder(rest[0], client_server=(lambda: T.Server(S, storage)) if rest[0] == 'client' else None)
+    elif mode == '--tool':
+        require(2 <= len(rest) <= 16, 'TOOL_ARGUMENTS')
+        S.tool_main(rest[0], rest[1:])
+    else:
+        require(len(rest) == 4 and all(re.fullmatch('[1-9][0-9]{0,9}', value) for value in rest[1:3])
+                and all(3 <= int(value) < 2**31 for value in rest[1:3])
+                and rest[1] != rest[2], 'PROBE_ARGUMENTS')
+        S.probe_main(rest[0], int(rest[1]), int(rest[2]), rest[3])
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except Exception:
+        # Private detail belongs to the owned runtime evidence, never stderr.
+        print('IRONWOOD_NAMESPACE_MEASUREMENT_REFUSED', file=sys.stderr)
+        raise SystemExit(1)
