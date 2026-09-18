@@ -616,6 +616,12 @@ def execute(value, accounting):
         @C.cleanup_guard
         def finalize():
             nonlocal primary
+            try:
+                result['swap_after'] = B.load_ram_only().zero_swap_snapshot(S.PLAN['resources']['cgroup'])
+            except BaseException as error:
+                primary = B.remember_failure(primary, error)
+                result['swap_after'] = None
+                result['cleanup_failure_codes'].append('RAM_ONLY_FINAL_OBSERVATION_FAILED')
             if C.TERMINATION_REQUESTED is not None:
                 result['termination_signal'] = C.TERMINATION_REQUESTED
                 result.setdefault('failure_code', 'EXTERNAL_TERMINATION')

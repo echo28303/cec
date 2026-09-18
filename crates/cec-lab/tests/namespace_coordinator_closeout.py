@@ -34,7 +34,7 @@ def fixture():
     return item, row, accounting, K.OwnedRun(None, None, [item], accounting)
 
 
-def lease_worker(directory):
+def lease_worker(directory, fault='lease'):
     original_join = R.F.PublicJoin
     events = []
     def instrumented(path):
@@ -45,7 +45,8 @@ def lease_worker(directory):
             with original_lease(run) as held:
                 yield held
             events.append('lease-released')
-            raise K.Refused('PUBLIC_LATE_LEASE_FAILURE')
+            if fault == 'lease':
+                raise K.Refused('PUBLIC_LATE_LEASE_FAILURE')
         def finish(accounting):
             events.append('accounting-finished')
             if 'lease-released' not in events:
@@ -53,6 +54,10 @@ def lease_worker(directory):
             return original_finish(accounting)
         join.S.lease = lease
         join.A.LifecycleAccounting.finish = finish
+        if fault == 'swap':
+            def missing_swap(*args):
+                raise ValueError('PUBLIC_FINAL_SWAP_UNAVAILABLE')
+            join.A.load_ram_only = lambda: SimpleNamespace(zero_swap_snapshot=missing_swap)
         return join
     with patch.object(R.F, 'PublicJoin', instrumented):
         value = R.cleanup_worker(directory, 'cleanup-control')
@@ -111,14 +116,33 @@ class CoordinatorCloseout(unittest.TestCase):
             self.assertEqual(persisted['failure_code'], 'PUBLIC_BODY_FAILURE')
             self.assertIn('PUBLIC_LATE_LEASE_FAILURE', persisted['cleanup_failure_codes'])
             self.assertFalse(persisted['namespace_lease_released'])
+            self.assertEqual(persisted['swap_after'], {'max_bytes': 0, 'current_bytes': 0, 'peak_bytes': 0,
+                                                      'events': {'high': 0, 'max': 0, 'fail': 0}})
             self.assertEqual(value['lease_events'][0], 'lease-released')
             self.assertEqual(value['pre_rescue']['remaining_children'], [])
             self.assertEqual(value['pre_rescue']['descriptors_open'], [])
             self.assertTrue(value['pre_rescue']['accounting_complete'])
 
+    def test_missing_final_swap_evidence_stays_failed_after_other_cleanup(self):
+        with tempfile.TemporaryDirectory(prefix='public-final-swap-', dir=ROOT / '.local') as directory:
+            result = subprocess.run([sys.executable, '-I', '-B', str(Path(__file__).resolve()),
+                                     '--swap-worker', directory], capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            value = json.loads(result.stdout.splitlines()[-1])
+            persisted = value['persisted']
+            self.assertEqual(value['execute_exit'], 1)
+            self.assertEqual(persisted['status'], 'FAIL')
+            self.assertEqual(persisted['failure_code'], 'PUBLIC_BODY_FAILURE')
+            self.assertIn('RAM_ONLY_FINAL_OBSERVATION_FAILED', persisted['cleanup_failure_codes'])
+            self.assertIsNone(persisted['swap_after'])
+            self.assertEqual(value['pre_rescue']['remaining_children'], [])
+            self.assertEqual(value['pre_rescue']['descriptors_open'], [])
+
 
 if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == '--worker':
         print(json.dumps(lease_worker(Path(sys.argv[2]))), flush=True)
+    elif len(sys.argv) == 3 and sys.argv[1] == '--swap-worker':
+        print(json.dumps(lease_worker(Path(sys.argv[2]), 'swap')), flush=True)
     else:
         unittest.main(verbosity=2)
