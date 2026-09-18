@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[3]
-CONTROLLER_SHA = "4bd047561aff5f94f1965848a4ae492fc37f5398bdb2638f539cce90abc10aef"
+CONTROLLER_SHA = "2015901f42a26960aca6b66aee43b7e9ee1ef827389de06d0d62a050c2bc94b8"
 
 
 def load(name, path, expected):
@@ -43,7 +43,7 @@ def reviewed_input():
         "controller": str(C.LOCAL / "public-component-controller/new"),
         "unit": "cec-publication-conflict-component-only.service",
         "seed_input": str(C.LOCAL / "public-component-input/seed.json"),
-        "source_sha256": {**C.SOURCE_PINS, C.SELF: CONTROLLER_SHA}, "profile_identity": copy.deepcopy(S.PROFILE),
+        "source_sha256": {**C.SOURCE_PINS, C.SELF: CONTROLLER_SHA}, "profile_identity": copy.deepcopy(C.PROFILE),
         "build_records": {k: {"path": str(C.Q / name), "sha256": sha} for k, (name, sha) in C.BUILD_PINS.items()},
         "initialization": copy.deepcopy(C.INITIALIZATION), "cpus": list(range(8, 20))}
 
@@ -119,6 +119,60 @@ class FixedPublicationBoundaries(unittest.TestCase):
         value = reviewed_input()
         self.assertIs(C.validate_input(value, S), value)
 
+    def test_retained_sync_runtime_is_not_an_active_profile_fallback(self):
+        self.assertNotEqual(C.PROFILE["driver_sha256"], S.PROFILE["driver_sha256"])
+        self.assertEqual(C.PROFILE["profile_id_hex"], S.PROFILE["profile_id_hex"])
+        value = reviewed_input()
+        value["profile_identity"] = copy.deepcopy(S.PROFILE)
+        with self.assertRaisesRegex(C.Failure, "EXACT_QUALIFIED_SOURCE_PROFILE"):
+            C.validate_input(value, S)
+
+    def test_current_reproduction_binds_both_runtime_and_rebuilt_fixture(self):
+        value = reviewed_input()
+        runtime = {"schema": "cec-ironwood-smoke-build-freeze-v1", "source_commit": C.RUNTIME_COMMIT,
+                   "driver_sha256": C.SOURCE_PINS["scripts/cec-lab"],
+                   "binary_files": {name: {"sha256": C.BINARIES[role]} for name, role in
+                                    (("cec-node", "node"), ("cec-wallet", "wallet"), ("cec-lab", "generator"))}}
+        fixture = {"schema": "cec-ironwood-publication-conflict-helper-build-v2",
+                   "status": "BUILD_AND_SEVEN_COMPONENT_TESTS_PASS_NATIVE_NOT_RUN",
+                   "source_checkpoint": C.RUNTIME_COMMIT, "production_runtime_checkpoint": C.RUNTIME_COMMIT,
+                   "candidate_lock_sha256": S.CANDIDATE,
+                   "source": {"path": str(C.ROOT / C.FIXTURE), "sha256": C.SOURCE_PINS[C.FIXTURE]},
+                   "binary": {"sha256": C.HELPER_SHA, "bytes": 509698040},
+                   "qualified_runtime_source_reference": value["build_records"]["runtime"],
+                   "rust_public_source_and_artifact_closure": {C.FIXTURE: C.SOURCE_PINS[C.FIXTURE]},
+                   "commands": {kind: {"record": {"path": str(C.Q / ("synthetic-" + kind + ".json")), "sha256": "1" * 64},
+                                       "log": {"path": str(C.Q / ("synthetic-" + kind + ".log")), "sha256": "2" * 64},
+                                       "exit_code": 0, "launcher_and_cgroup_absent": True}
+                                for kind in ("format", "check", "clippy", "tests", "build")}}
+
+        def validate(r, f):
+            def public(path, _expected, _budget):
+                if str(path) == value["build_records"]["runtime"]["path"]:
+                    return r
+                if str(path) == value["build_records"]["fixture"]["path"]:
+                    return f
+                if path.name.startswith("synthetic-"):
+                    return {"exit_code": 0, "timed_out": False, "log_sha256": "2" * 64}
+                if path.name == "candidate-lock.json":
+                    return {"source_sha256": S.PRODUCTION.copy()}
+                raise AssertionError("UNEXPECTED_SYNTHETIC_PUBLIC_READ")
+            with patch.object(S, "public_json", side_effect=public), patch.object(S, "consume"):
+                return C.reviewed_builds(value, S, object())
+
+        # The unmutated fixture must satisfy the entire parser first, so these
+        # negatives cannot pass merely because another required field is absent.
+        self.assertEqual(validate(runtime, fixture), {"runtime": runtime, "fixture": fixture})
+        for mutate in (lambda r, f: r.update(source_commit="b438dc44cf7774141451b499d3b65281484616aa"),
+                       lambda r, f: r["binary_files"]["cec-node"].update(sha256=S.BINARIES["node"]),
+                       lambda r, f: f.update(schema="cec-ironwood-publication-conflict-helper-build-v1"),
+                       lambda r, f: f.update(source_checkpoint="b438dc44cf7774141451b499d3b65281484616aa"),
+                       lambda r, f: f["binary"].update(sha256="a8621f6a3269ac3b80abab7f58fb8f0ef714b6d3f8a41038240e528dbc7bae17")):
+            r, f = copy.deepcopy(runtime), copy.deepcopy(fixture)
+            mutate(r, f)
+            with self.assertRaisesRegex(C.Failure, "QUALIFIED_RUNTIME_FREEZE|QUALIFIED_RUNTIME_IMAGE|EXACT_PUBLICATION_HELPER_BUILD"):
+                validate(r, f)
+
     def test_input_refuses_profile_driver_build_and_initialization_changes(self):
         for change in (lambda v: v.update(mode="bft-control"),
                        lambda v: v["profile_identity"].update(profile_name="CEC-ORCHARD-FIXED-V2"),
@@ -150,7 +204,7 @@ class FixedPublicationBoundaries(unittest.TestCase):
         receipt.update(schema="cec-ironwood-publication-conflict-initializer-closeout-v1",
             status="INITIALIZED_CLOSED_NATIVE_CASE_NOT_RUN", runtime_started=False, empty_process_history=True,
             launcher_absent=True, cgroup_absent=True, zero_swap_before_after=True,
-            profile_id_hex=S.PROFILE["profile_id_hex"], public_files_sha256={"manifest.json": value["manifest_sha256"]},
+            profile_id_hex=C.PROFILE["profile_id_hex"], public_files_sha256={"manifest.json": value["manifest_sha256"]},
             unit_properties={"MainPID": "0", "ControlGroup": "", "LoadState": "not-found", "ActiveState": "inactive", "SubState": "dead"})
         C.validate_initialization(value, receipt, S)
         for name, bad in (("run_id", "e" * 32), ("empty_process_history", False), ("runtime_started", True),

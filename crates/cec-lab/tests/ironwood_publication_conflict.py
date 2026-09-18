@@ -32,23 +32,46 @@ PREFIX = "crates/cec-lab/tests/"
 SELF = PREFIX + "ironwood_publication_conflict.py"
 UTILITY = PREFIX + "ironwood_native_sync.py"
 FIXTURE = "crates/cec-lab/examples/ironwood_publication_conflict_fixture.rs"
-HELPER_SHA = "a8621f6a3269ac3b80abab7f58fb8f0ef714b6d3f8a41038240e528dbc7bae17"
+HELPER_SHA = "e8f5168aae3c403dbcf3b192db6a1ff3e776b35b833aae55402e13d077f8a720"
+RUNTIME_COMMIT = "c61952eca6a9b56c08c7769df664a8367a33ad12"
+# Only generic bounded IO/ownership helpers are used from the held historical
+# sync module. Its old experiment main/profile/build checks are not invoked.
+# This experiment has one explicit current runtime and profile, no fallback.
+BINARIES = {
+    "node": "4b05eab5122004c6dc4381a48cdd8bec14571ce9057aed27b146a99ae623e0ea",
+    "wallet": "32f1525e03e20a85cff960f5cf9b634e28d6c0c8dc53744492063ba93b0a1f3e",
+    "generator": "2da0c9219af22246c2e1b83321b81bfb2e2bf0f44bf44bf05845ee7ef7d032ef",
+    "engine": "7208bc199d77a540652ae511eb7bb3d416b9bc3c9e495fd672f6fca6c8ae078c",
+    "engine_guard": "ccd6952ddffccb2799f82ff2fea4c289349db2d4a0a1217725351fe97bce6e4a",
+    "helper": "3b3219ad0ceb314f2bb0823cfaf0000aebfae57c2621e084727bed252fb2cf79",
+}
 SOURCE_PINS = {
     UTILITY: "7aae3cedece2646a7bac3dda80cd0caa6a9f4c04e1fc2daf29dc7886c349f5b1",
     PREFIX + "publication_availability.py": "10bb587e5924850ff0be8c474386c502f797772779828e089fbb8f81edf725cb",
     PREFIX + "cold_backup.py": "8f797eaeed98895c945c2214356028f3811a932a43355b0c7fd6f0c0e4f3ecbf",
     PREFIX + "native_history_faults.py": "fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c",
     PREFIX + "mode_replay.py": "3b7d0613445fb4f04bd6664da091603153ef875a0fe07a0d606b9eea0076ff2b",
-    "scripts/cec-lab": "34c465fd660e4bab2040861c2dc61267f210bfc29de7a3ed48dacca60c9ffe12",
+    "scripts/cec-lab": "e85598e6d068c0de0758925863594b0c381badb94f25a8a1186e3eb127c0dd04",
     "scripts/cec-ram-only.py": "02e195c7c7c73809277ff6ebbda04a5ac59ef3b06a69301e4788292575f06228",
     FIXTURE: "89ce2a8837c64c7dd0197153da29b471d50a502c2486326caa98d577101ca97f",
 }
 BUILD_PINS = {
-    "runtime": ("smoke-build-freeze-02.json", "0761f150b55a1459bcc4ef6c14b1200d56ba9784a823129c22fed8174fc7e114"),
-    "fixture": ("publication-conflict-helper-build-freeze-01.json", "49994583d5017be1eb50721f7b212c689ff44d3cdba184bb3dd7eaf9857fe287"),
+    "runtime": ("namespace-build-freeze-11.json", "410eb020db3f65815e8bc65607656590abfffcfb3729fb3ac42c8b17b85ea30d"),
+    "fixture": ("publication-current-fixture-build-freeze-02.json", "5ece27e7317c1967f8cb432f0263c038b552f0821d5762926393bba41486cef7"),
 }
-INITIALIZATION = {"path": str(Q / "publication-conflict-initializer-closeout-02.json"),
-                  "sha256": "fcb52181cc02697719cd74bf87796828bca1e2f3269c2714d9a1867cd2e64a09"}
+PROFILE = {
+    "schema": "cec-lab-profile-identity-v1", "profile_name": "CEC-IRONWOOD-V3",
+    "profile_id_hex": "376223da6e86cc20289a02c369b8cbb1c3078fc95cf71d8a937a3da29b1e7abb",
+    "driver_sha256": SOURCE_PINS["scripts/cec-lab"],
+    "artifact_sha256": {
+        "Cargo.lock": "5893c9e049e3442332616ead725a868ad06c71280d8ec4ee209f393a5d537a46",
+        "crypto-lock.json": "3d71d19f5c5e885a3720ec182ddea6b7b660f498140165afe5e1ed6910d8e5ef",
+        "crypto-profile.json": "769f988852b66031d1bc13ae65692cb43b3e5bb56781b67ad9824e765bdee1ee",
+        "verification-key.bin": "c271fb29e25d3a16290593e93e3d8a5bb2c167ae4e0d087f4691429fb0a2f387",
+    },
+}
+INITIALIZATION = {"path": str(Q / "publication-conflict-initializer-closeout-04.json"),
+                  "sha256": "e5a50c2c1e9d05c336ef949c0ae8a0770486b563a899b935953cca1fb08e4bf8"}
 STAGES = (("seed", 120), ("native_start", 195), ("observe", 60),
           ("verify_artifacts", 30), ("signed_replay", 90),
           ("normal_stop", 45), ("stopped_inspection", 60))
@@ -120,7 +143,7 @@ def validate_input(value, utilities):
          "EXACT_PUBLICATION_CONTEXT")
     need(type(value["source_sha256"]) is dict and set(value["source_sha256"]) == {*SOURCE_PINS, SELF}
          and all(value["source_sha256"][k] == v for k, v in SOURCE_PINS.items())
-         and hex_id(value["source_sha256"][SELF]) and value["profile_identity"] == utilities.PROFILE,
+         and hex_id(value["source_sha256"][SELF]) and value["profile_identity"] == PROFILE,
          "EXACT_QUALIFIED_SOURCE_PROFILE")
     expected = {k: {"path": str(Q / name), "sha256": sha} for k, (name, sha) in BUILD_PINS.items()}
     need(value["build_records"] == expected, "FIXED_ACTUAL_BUILD_RECORDS")
@@ -147,17 +170,18 @@ def reviewed_builds(value, utilities, budget):
               for k, v in value["build_records"].items()}
     runtime, fixture = builds["runtime"], builds["fixture"]
     need(runtime["schema"] == "cec-ironwood-smoke-build-freeze-v1"
-         and runtime["source_commit"] == "b438dc44cf7774141451b499d3b65281484616aa"
+         and runtime["source_commit"] == RUNTIME_COMMIT
          and runtime["driver_sha256"] == SOURCE_PINS["scripts/cec-lab"], "QUALIFIED_RUNTIME_FREEZE")
     for name, role in (("cec-node", "node"), ("cec-wallet", "wallet"), ("cec-lab", "generator")):
-        need(runtime["binary_files"][name]["sha256"] == utilities.BINARIES[role], "QUALIFIED_RUNTIME_IMAGE")
-    need(fixture["schema"] == "cec-ironwood-publication-conflict-helper-build-v1"
+        need(runtime["binary_files"][name]["sha256"] == BINARIES[role], "QUALIFIED_RUNTIME_IMAGE")
+    need(fixture["schema"] == "cec-ironwood-publication-conflict-helper-build-v2"
          and fixture["status"] == "BUILD_AND_SEVEN_COMPONENT_TESTS_PASS_NATIVE_NOT_RUN"
+         and fixture["source_checkpoint"] == fixture["production_runtime_checkpoint"] == RUNTIME_COMMIT
          and fixture["candidate_lock_sha256"] == utilities.CANDIDATE
          and fixture["source"] == {"path": str(ROOT / FIXTURE), "sha256": SOURCE_PINS[FIXTURE]}
-         and fixture["binary"]["sha256"] == HELPER_SHA and fixture["binary"]["bytes"] == 509791760
+         and fixture["binary"]["sha256"] == HELPER_SHA and fixture["binary"]["bytes"] == 509698040
          and fixture["qualified_runtime_source_reference"] == value["build_records"]["runtime"]
-         and set(fixture["commands"]) == {"format_apply", "format", "check", "clippy", "tests", "build"},
+         and set(fixture["commands"]) == {"format", "check", "clippy", "tests", "build"},
          "EXACT_PUBLICATION_HELPER_BUILD")
     for item in fixture["commands"].values():
         record = utilities.public_json(Path(item["record"]["path"]), item["record"]["sha256"], budget)
@@ -178,7 +202,7 @@ def reviewed_builds(value, utilities, budget):
          "EXACT_TWELVE_NATIVE_PRODUCTION_SOURCES")
     for name, expected in utilities.PRODUCTION.items():
         utilities.consume(ROOT / "tools/engine-guard" / name, MAX_JSON, budget, expected=expected, contents=False)
-    for name, sha in utilities.PROFILE["artifact_sha256"].items():
+    for name, sha in PROFILE["artifact_sha256"].items():
         path = ROOT / name if name == "Cargo.lock" else ROOT / "artifacts" / name
         utilities.consume(path, MAX_JSON, budget, expected=sha, contents=False)
     return builds
@@ -194,7 +218,7 @@ def validate_initialization(value, record, utilities):
     # pin, the strict input and the verified fixture descriptor bind CEC mode.
     for name in ("run", "run_id", "manifest_sha256", "sentinel_sha256", "config_hash_hex"):
         need(record.get(name) == value[name], "INITIALIZATION_CONTEXT")
-    need(record.get("profile_id_hex") == utilities.PROFILE["profile_id_hex"]
+    need(record.get("profile_id_hex") == PROFILE["profile_id_hex"]
          and record.get("unit_properties") == {"MainPID": "0", "ControlGroup": "", "LoadState": "not-found",
                                                "ActiveState": "inactive", "SubState": "dead"},
          "INITIALIZER_ABSENCE_AND_PROFILE")
@@ -206,12 +230,12 @@ def validate_run(value, run, utilities):
     m = run.manifest
     need(run.manifest_hash == value["manifest_sha256"] and m["run_id"] == value["run_id"]
          and m["sentinel_sha256"] == value["sentinel_sha256"] and m["config_hash_hex"] == value["config_hash_hex"]
-         and m["mode"] == "cec" and m["profile_id_hex"] == utilities.PROFILE["profile_id_hex"]
+         and m["mode"] == "cec" and m["profile_id_hex"] == PROFILE["profile_id_hex"]
          and m["guarded_engine"]["candidate_lock_sha256"] == utilities.CANDIDATE,
          "EXACT_FRESH_RUN_CONTEXT")
     need([v["operator_id"] for v in m["validators"]] == OPERATORS
          and not m.get("native_peer_proxies") and not m.get("network_namespace"), "EXACT_DIRECT_N4_ROSTER")
-    for name, expected in {**utilities.BINARIES, "driver": SOURCE_PINS["scripts/cec-lab"]}.items():
+    for name, expected in {**BINARIES, "driver": SOURCE_PINS["scripts/cec-lab"]}.items():
         need(m["binaries"][name]["sha256"] == expected, "FROZEN_QUALIFIED_RUNTIME_REQUIRED")
     need(all(type(m["resources"][k]) is int and m["resources"][k] == 1 for k in
              ("proof_workers", "node_proof_threads", "engine_workers", "verification_workers", "collector_workers"))
@@ -526,7 +550,7 @@ def main():
             cold.write_new(directory / "operation.lock", b"")
             stack.enter_context(cold.file_lock(directory / "operation.lock"))
             result.update(run_id=value["run_id"], manifest_sha256=value["manifest_sha256"], input_sha256=args.input_sha256,
-                          source_sha256=value["source_sha256"], profile_identity=utilities.PROFILE,
+                          source_sha256=value["source_sha256"], profile_identity=PROFILE,
                           build_records=value["build_records"], initialization=value["initialization"],
                           candidate_lock_sha256=utilities.CANDIDATE, fixture_binary_sha256=HELPER_SHA)
             capture = utilities.capture_class(commands, cold, directory, signals, budget, images, value["unit"], Path(run.binary("generator")))
@@ -541,7 +565,7 @@ def main():
                 "adapter_total_read_bytes": utilities.MAX_READ, "adapter_read_budget_excludes_original_validators": True,
                 "signed_replay_max_height": 4096, "signed_replay_bytes_per_validator": 256 * 1024**2,
                 "max_owned_helpers": 64, "max_capture_helpers": 64, "no_performance_claim": True}
-            for role, sha in utilities.BINARIES.items():
+            for role, sha in BINARIES.items():
                 images.add(Path(run.binary(role)), sha)
             helper = Path(builds["fixture"]["binary"]["path"])
             images.add(helper, HELPER_SHA)
