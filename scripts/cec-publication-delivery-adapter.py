@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test-only R1 forwarding composition; no native acceptance or launch authority.
+"""Test-only R1 and collector-loss forwarding composition; no native acceptance or launch authority.
 
 Caller contract: pass already loaded, frozen S/G/F/R modules (namespace smoke,
 delivery gate, forwarder, routing), an initialized exclusive S runtime, its
@@ -20,6 +20,11 @@ and close_all close the complete S.OWNED census, including previously retained
 nodes/holders. The original BaseException is re-raised with secondary cleanup
 errors attached. Successful exit only closes these five children's descriptors;
 caller retains responsibility for all other children and final cgroup closure.
+CollectorLossDeliverySession uses its own strict declaration schema and retained
+collector-loss-delivery-* records. It gates only v001's three outbound CEC
+routes plus its one inbound CEC route. The default DeliverySession continues to
+admit only R1's v000 three-outbound-route declaration. Neither session proves
+collector admission, loss, native readiness or replacement; the caller does.
 Read-only declaration/result checks are public fixture APIs, not native proof.
 """
 from __future__ import annotations
@@ -55,14 +60,24 @@ def sha(raw):
 
 
 def declaration(S, G, F, R, raw, expected, adapter_sha):
-    """Validate held bytes against independent runtime context and fixed sources."""
+    """Original R1-only declaration; collector-loss declarations are refused."""
+    return _declaration(S, G, F, R, raw, expected, adapter_sha, collector_loss=False)
+
+
+def collector_loss_declaration(S, G, F, R, raw, expected, adapter_sha):
+    """Only v001 CEC isolation, bidirectional, with no caller-selected victim."""
+    return _declaration(S, G, F, R, raw, expected, adapter_sha, collector_loss=True)
+
+
+def _declaration(S, G, F, R, raw, expected, adapter_sha, *, collector_loss):
     need(type(raw) is bytes and 0 < len(raw) <= LIMIT and S.hexdigest(expected)
          and sha(raw) == expected, 'DELIVERY_INPUT_PIN')
     value = S.parsed(raw, LIMIT)
     need(type(value) is dict and set(value) == {'schema', 'sources', 'runtime_plan_sha256',
          'route_plan_sha256', 'context', 'route_indices', 'clock', 'start_ns', 'ready_ns',
          'release_ns', 'end_ns', 'max_connections'}
-         and value['schema'] == 'cec-publication-delivery-input-v1', 'DELIVERY_INPUT_FIELDS')
+         and value['schema'] == ('cec-collector-loss-delivery-input-v1' if collector_loss
+             else 'cec-publication-delivery-input-v1'), 'DELIVERY_INPUT_FIELDS')
     need(S.hexdigest(adapter_sha) and value['sources'] == {**SOURCES, NAME: adapter_sha},
          'DELIVERY_SOURCE_PINS')
     plan = S.PLAN['routes']
@@ -72,12 +87,23 @@ def declaration(S, G, F, R, raw, expected, adapter_sha):
          and value['route_plan_sha256'] == G.digest(plan), 'DELIVERY_RUNTIME_CONTEXT')
     need([row['operator_id'] for row in plan['roster']] == list(ROLES[:-1])
          and [row['role'] for row in plan['participants']] == list(ROLES), 'DELIVERY_N4_ROSTER')
-    indexes = [i for i, row in enumerate(plan['routes']) if row['namespace'] == 'v000'
-               and row['direction'] == 'egress' and row['service'] == 'cec_peer']
-    need(type(value['route_indices']) is list and all(type(i) is int for i in value['route_indices'])
-         and value['route_indices'] == indexes and len(indexes) == 3
-         and {plan['routes'][i]['target_operator'] for i in indexes} == set(ROLES[1:4]),
-         'DELIVERY_EXACT_THREE_V000_EGRESS_CEC_ROUTES')
+    if collector_loss:
+        indexes = [i for i, row in enumerate(plan['routes']) if row['namespace'] == 'v001'
+                   and row['service'] == 'cec_peer' and row['direction'] in ('egress', 'ingress')]
+        egress = [plan['routes'][i] for i in indexes if plan['routes'][i]['direction'] == 'egress']
+        ingress = [plan['routes'][i] for i in indexes if plan['routes'][i]['direction'] == 'ingress']
+        need(type(value['route_indices']) is list and all(type(i) is int for i in value['route_indices'])
+             and value['route_indices'] == indexes and len(indexes) == 4 and len(egress) == 3
+             and {row['target_operator'] for row in egress} == {'v000', 'v002', 'v003'}
+             and len(ingress) == 1 and ingress[0]['target_operator'] == 'v001',
+             'COLLECTOR_LOSS_EXACT_FOUR_V001_CEC_ROUTES')
+    else:
+        indexes = [i for i, row in enumerate(plan['routes']) if row['namespace'] == 'v000'
+                   and row['direction'] == 'egress' and row['service'] == 'cec_peer']
+        need(type(value['route_indices']) is list and all(type(i) is int for i in value['route_indices'])
+             and value['route_indices'] == indexes and len(indexes) == 3
+             and {plan['routes'][i]['target_operator'] for i in indexes} == set(ROLES[1:4]),
+             'DELIVERY_EXACT_THREE_V000_EGRESS_CEC_ROUTES')
     need(value['clock'] == S.PLAN['clock'] == dict(zip(
          ('boot_id', 'clock_name', 'time_namespace'), G.clock_identity())), 'DELIVERY_CLOCK')
     need(all(S.integer(value[k], 1, 2**64 - 1) for k in ('start_ns', 'ready_ns', 'release_ns', 'end_ns'))
@@ -198,9 +224,15 @@ def validate_result(S, G, F, row, base, input_sha, routes, gate=None):
 
 
 class DeliverySession:
+    _validate_declaration = staticmethod(declaration)
+    _gate_role = 'v000'
+    _prefix = 'delivery'
+    _release_schema = 'cec-publication-delivery-release-evidence-v1'
+
     def __init__(self, S, G, F, R, raw, expected, adapter_sha, before, net_fds, user_fd):
         self.S, self.G, self.F, self.R = S, G, F, R
-        self.value = declaration(S, G, F, R, raw, expected, adapter_sha)
+        self.value = self._validate_declaration(S, G, F, R, raw, expected, adapter_sha)
+        self.case_identity = (self.value['schema'], self._gate_role, self._prefix, self._release_schema)
         self.raw, self.input_sha = raw, expected
         self.before = S.parsed(S.encoded(before))
         self.net_fds, self.user_fd = dict(net_fds), user_fd
@@ -228,6 +260,8 @@ class DeliverySession:
 
     def check_unchanged(self):
         S = self.S
+        need(self.case_identity == (self.value['schema'], self._gate_role, self._prefix, self._release_schema),
+             'DELIVERY_CASE_CHANGED')
         need(S.encoded(self.value) == S.encoded(S.parsed(self.raw, LIMIT))
              and sha(self.raw) == self.input_sha, 'DELIVERY_DECLARATION_CHANGED')
         need(S.encoded(S.PLAN) == self.plan_raw, 'DELIVERY_RUNTIME_CHANGED')
@@ -239,13 +273,13 @@ class DeliverySession:
         for role, (path, raw, _, _, _) in self.inputs.items():
             need(S.read(path, LIMIT) == raw, 'DELIVERY_CHILD_INPUT_CHANGED')
         for role, raw in self.ready.items():
-            need(S.read(S.DIRECTORY / ('delivery-' + role + '-ready.json'), LIMIT) == raw,
+            need(S.read(S.DIRECTORY / (self._prefix + '-' + role + '-ready.json'), LIMIT) == raw,
                  'DELIVERY_READY_CHANGED')
         if self.release_raw is not None:
-            need(S.read(S.DIRECTORY / 'delivery-v000-release.json', LIMIT) == self.release_raw,
+            need(S.read(S.DIRECTORY / (self._prefix + '-' + self._gate_role + '-release.json'), LIMIT) == self.release_raw,
                  'DELIVERY_RELEASE_CHANGED')
         if self.release_evidence is not None:
-            need(S.read(S.DIRECTORY / 'delivery-release-evidence.json', LIMIT) == self.release_evidence,
+            need(S.read(S.DIRECTORY / (self._prefix + '-release-evidence.json'), LIMIT) == self.release_evidence,
                  'DELIVERY_RELEASE_EVIDENCE_CHANGED')
         S.remaining()
 
@@ -282,7 +316,7 @@ class DeliverySession:
                                'boot_id': S.PLAN['clock']['boot_id']}, 'resources': S.PLAN['resources'],
                     'work_seconds': 1200, 'connect_milliseconds': 2000, 'drain_milliseconds': 1000}
                 policy = None
-                if role == 'v000':
+                if role == self._gate_role:
                     gate = {k: self.value[k] for k in ('route_indices', 'clock', 'start_ns', 'release_ns', 'end_ns', 'max_connections', 'context')}
                     gate['plan_sha256'] = self.value['route_plan_sha256']
                     value = {'schema': 'cec-fixed-cec-delivery-gate-input-v1', 'forwarder': base,
@@ -294,19 +328,19 @@ class DeliverySession:
                     raw = S.encoded(base)
                     base, routes = F.input_contract(raw, sha(raw), self.R)
                     name = 'cec-net-forwarder.py'
-                path = S.DIRECTORY / ('delivery-' + role + '-input.json')
+                path = S.DIRECTORY / (self._prefix + '-' + role + '-input.json')
                 S.new_file(path, raw)
                 self.inputs[role] = (path, raw, base, routes, policy)
                 python = S.PLAN['input']['tool_images']['python']
                 argv = [python['path'], '-I', '-B', str(self.source_files[name]), '--input', str(path), '--input-sha256', sha(raw)]
                 previous = len(S.OWNED)
-                item = S.start_exec('delivery-' + role, self.net_fds[role], self.user_fd, argv, python['sha256'], interactive=True)
+                item = S.start_exec(self._prefix + '-' + role, self.net_fds[role], self.user_fd, argv, python['sha256'], interactive=True)
                 need(len(S.OWNED) == previous + 1 and S.OWNED[-1] is item, 'DELIVERY_RETAINED_HANDLE_CENSUS')
                 self.items[role] = item
                 S.owned_identity(item, True)
                 row = item['line'].receive(S.remaining(10))
                 self.ready[role] = S.encoded(row)
-                S.new_file(S.DIRECTORY / ('delivery-' + role + '-ready.json'), self.ready[role])
+                S.new_file(S.DIRECTORY / (self._prefix + '-' + role + '-ready.json'), self.ready[role])
                 need(self.ready[role] == S.encoded(ready_record(base, sha(raw), item['child'].pid, routes, policy)),
                      'DELIVERY_EXACT_READY')
                 self.check_unchanged()
@@ -339,15 +373,15 @@ class DeliverySession:
         with S.deadline_scope(self.value['end_ns']):
             self.check_unchanged()
             self.live_children()
-            item = self.items['v000']
+            item = self.items[self._gate_role]
             row = item['line'].receive(S.remaining(1200))
             observed = S.now_ns()
             self.release_raw = S.encoded(row)
-            S.new_file(S.DIRECTORY / 'delivery-v000-release.json', self.release_raw)
+            S.new_file(S.DIRECTORY / (self._prefix + '-' + self._gate_role + '-release.json'), self.release_raw)
             self.live_children()
-            _, raw, base, _, gate = self.inputs['v000']
+            _, raw, base, _, gate = self.inputs[self._gate_role]
             fixed = {'schema': 'cec-fixed-cec-delivery-gate-release-v1',
-                'input_sha256': sha(raw), 'participant': 'v000', 'namespace': base['namespace'],
+                'input_sha256': sha(raw), 'participant': self._gate_role, 'namespace': base['namespace'],
                 'context': base['plan']['context'],
                 'process': {'pid': item['child'].pid, 'start_ticks': item['record']['start_ticks'],
                             'boot_id': gate.clock[0]},
@@ -387,13 +421,13 @@ class DeliverySession:
                     covered.add(c['route_index'])
             need([c['id'] for c in connections] == sorted(seen)
                  and covered == set(gate.route_indices), 'DELIVERY_LIVE_EACH_ROUTE_BLOCK_REQUIRED')
-            evidence = {'schema': 'cec-publication-delivery-release-evidence-v1',
+            evidence = {'schema': self._release_schema,
                 'input_sha256': self.input_sha, 'sources': self.value['sources'],
                 'runtime_plan_sha256': self.value['runtime_plan_sha256'],
                 'route_plan_sha256': self.value['route_plan_sha256'], 'context': self.value['context'],
                 'observed_ns': observed, 'gate_event': row}
             self.release_evidence = S.encoded(evidence)
-            S.new_file(S.DIRECTORY / 'delivery-release-evidence.json', self.release_evidence)
+            S.new_file(S.DIRECTORY / (self._prefix + '-release-evidence.json'), self.release_evidence)
             self.check_unchanged()
             return {'input_sha256': self.input_sha, 'context': S.parsed(S.encoded(self.value['context'])),
                     'scheduled_release_ns': gate.release_ns, 'actual_release_ns': released,
@@ -418,9 +452,9 @@ class DeliverySession:
                 _, raw, base, routes, policy = self.inputs[role]
                 row = item['line'].receive(max(.001, until - time.monotonic()))
                 self.results[role] = S.encoded(row)
-                S.new_file(S.DIRECTORY / ('delivery-' + role + '-result.json'), self.results[role])
+                S.new_file(S.DIRECTORY / (self._prefix + '-' + role + '-result.json'), self.results[role])
                 validate_result(S, self.G, self.F, row, base, sha(raw), routes, policy)
-                if role == 'v000':
+                if role == self._gate_role:
                     live = S.parsed(self.release_raw, LIMIT)
                     final = row['gate']
                     need(S.encoded(live['actual_release_ns']) == S.encoded(final['actual_release_ns'])
@@ -434,7 +468,7 @@ class DeliverySession:
                      'DELIVERY_EXTRA_CONTROL_RECORD')
             self.check_unchanged()
             for role, raw in self.results.items():
-                need(S.read(S.DIRECTORY / ('delivery-' + role + '-result.json'), LIMIT) == raw, 'DELIVERY_RESULT_CHANGED')
+                need(S.read(S.DIRECTORY / (self._prefix + '-' + role + '-result.json'), LIMIT) == raw, 'DELIVERY_RESULT_CHANGED')
             for item in self.items.values():
                 for stream in (item['stdout'], item['stderr'], item['child'].stdin, item['child'].stdout):
                     if stream is not None and not stream.closed:
@@ -444,10 +478,10 @@ class DeliverySession:
                     os.close(fd)
             self.stopped = True
             self.census = [dict(item['record']) for item in S.OWNED]
-            S.new_file(S.DIRECTORY / 'delivery-census.json', S.encoded(self.census))
+            S.new_file(S.DIRECTORY / (self._prefix + '-census.json'), S.encoded(self.census))
 
     def require_post_readiness_failures(self, node_ready_ns):
-        """Caller joins independently validated native v000 readiness here.
+        """Caller joins independently validated native gated-role readiness here.
 
         This check does not itself establish node readiness, process continuity,
         monetary propagation or retries. It is required, alongside those caller
@@ -473,3 +507,17 @@ class DeliverySession:
                      for row in self.cleanup_rows), 'DELIVERY_ABORT_CLOSEOUT_INCOMPLETE')
         except BaseException as secondary:
             primary.cec_secondary_errors = (*getattr(primary, 'cec_secondary_errors', ()), secondary)[:8]
+
+
+class CollectorLossDeliverySession(DeliverySession):
+    """Fixed v001 ingress+egress CEC isolation; all R1 inputs are refused.
+
+    Signature/lifecycle match DeliverySession. Five child identities and all
+    retained files use collector-loss-delivery-*; release evidence has its own
+    cec-collector-loss-delivery-release-evidence-v1 schema. Callers must bind
+    v001 readiness and prove its admission/stop separately before fixed release.
+    """
+    _validate_declaration = staticmethod(collector_loss_declaration)
+    _gate_role = 'v001'
+    _prefix = 'collector-loss-delivery'
+    _release_schema = 'cec-collector-loss-delivery-release-evidence-v1'
