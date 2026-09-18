@@ -43,9 +43,13 @@ FIXTURE_BUILD_SHA = '5ece27e7317c1967f8cb432f0263c038b552f0821d5762926393bba4148
 RUNTIME_BUILD_SHA = '410eb020db3f65815e8bc65607656590abfffcfb3729fb3ac42c8b17b85ea30d'
 HELPER_SHA = 'e8f5168aae3c403dbcf3b192db6a1ff3e776b35b833aae55402e13d077f8a720'
 RUNTIME_COMMIT = 'c61952eca6a9b56c08c7769df664a8367a33ad12'
-# Primary must replace None only after independently reviewing an actual v3
-# helper build. Historical fixture02 is never a collector execution fallback.
-COLLECTOR_FIXTURE = None
+# Actual canonical v3 component build; live collector acceptance is separate.
+# Historical fixture02 is never a collector execution fallback.
+COLLECTOR_FIXTURE = {
+    'source_commit': 'faede97e59df9e7528d1bc30754b6c04a71acf6a',
+    'source_sha256': 'd455e5a20ec8fe21ca185473eba7707d4e7f1923c01deef8fa2b8377ff23a22d',
+    'build_sha256': '5614d6f502e3891223ea103f4c2be214bd2d80523634ffd6350b8bf49b1fe67e',
+    'helper_sha256': '8d320a04a68bab7ee7843e5f4f4fe8fc8052c5f8c839a27c2a78a95022a1be3e'}
 COLLECTOR_FIXTURE_SOURCE = 'crates/cec-lab/examples/ironwood_publication_conflict_fixture.rs'
 COLLECTOR_FIXTURE_SOURCE_SHA = 'd455e5a20ec8fe21ca185473eba7707d4e7f1923c01deef8fa2b8377ff23a22d'
 NS = 10**9

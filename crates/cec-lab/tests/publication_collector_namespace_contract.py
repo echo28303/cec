@@ -149,11 +149,12 @@ class Contract(unittest.TestCase):
 
     def test_unfrozen_collector_never_falls_back_to_fixture02(self):
         value=copy.deepcopy(self.value);value['schema']='cec-collector-loss-namespace-freeze-v1';value['sources'].update(P.COLLECTOR_INPUTS)
-        with self.assertRaisesRegex(P.Failure,'FIXTURE_NOT_FROZEN'):P.freeze_shape(value,S.PLAN,self.sha)
-        template=self.template(value,True);raw=S.encoded(template)
-        with self.assertRaisesRegex(P.Failure,'FIXTURE_NOT_FROZEN'):P.template(raw,S.sha(raw),'66'*32,self.sha)
-        self.assertEqual(P.fixture_pins(self.value)['helper_sha256'],P.HELPER_SHA)
-        self.assertIsNone(P.COLLECTOR_FIXTURE)
+        with patch.object(P,'COLLECTOR_FIXTURE',None):
+            with self.assertRaisesRegex(P.Failure,'FIXTURE_NOT_FROZEN'):P.freeze_shape(value,S.PLAN,self.sha)
+            template=self.template(value,True);raw=S.encoded(template)
+            with self.assertRaisesRegex(P.Failure,'FIXTURE_NOT_FROZEN'):P.template(raw,S.sha(raw),'66'*32,self.sha)
+            self.assertEqual(P.fixture_pins(self.value)['helper_sha256'],P.HELPER_SHA)
+            self.assertIsNone(P.COLLECTOR_FIXTURE)
 
     def test_v3_fixture_join_separates_runtime_and_helper_commit(self):
         value=self.collector();build=self.build(value)
