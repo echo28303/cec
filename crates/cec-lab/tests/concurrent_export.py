@@ -751,7 +751,7 @@ class ConcurrentExport(unittest.TestCase):
             'lifecycle_accounting_complete': True, 'resource_accounting_disposition': 'MATCHING_LIFECYCLE_ACCOUNTING',
             'result_sha256': X.S.sha(directory / 'result.json')})
         args = SimpleNamespace(action='prepare', run_dir=run.path, driver_freeze=descriptor,
-            network_freeze=network, name='public', candidate_name='public', base_report=None)
+            network_freeze=network, name='public', candidate_name='public', base_report=None, execution='concurrent')
 
         def validated(received, same_run, schema):
             self.assertIs(received, args)

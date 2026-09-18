@@ -32,6 +32,7 @@ PINS = {
     'storage': ('scripts/cec-storage-metrics.py', 'd80ddff732912fc07801b5c3f9d3f318c97c317d3dc8633b9537ffb84b9dc784'),
     'sampler': ('scripts/cec-bench-storage.py', '7063874cf37d6db1a1fdc2e66b38fd33d9911739d32b80c2711f2a59bb70b739'),
     'native_storage': ('scripts/cec-native-storage-metrics.py', '4f84e525ef0992e4b866371763699a4680cb19fe0ac0db84d7cfc74f5b959073'),
+    'sequential': ('scripts/cec-bench-sequential.py', '00decfc4961a6c873299ef6225e68410557a260c2585189e351d7c569b847450'),
 }
 TEMPLATE_SHA = '21ebcb29004d5ab4b5c88fe2718849888d64e7cbe420191df41087d1f19049f6'
 
@@ -89,13 +90,15 @@ def module(name):
 
 
 MODULES = {}
-S, A, H, L, E, M, C, N = [module(name) for name in PINS]
+S, A, H, L, E, M, C, N, V = [module(name) for name in PINS]
 require, Failure = H.require, H.Invalid
 keys, integer, boolean, digest_value, sequence = H.keys, H.integer, H.boolean, H.digest_value, H.sequence
 encode, sha = H.encode, H.sha
 ROLES = ('scheduler', 'issuer', 'history', 'recipient')
 PAYLOADS = {'benchmark-result.json', 'companion.json', 'identity.json', 'experiment-report.md',
             'trace.json', 'setup.json', 'resources.json', *(role + '.jsonl' for role in ROLES)}
+SEQUENTIAL_PAYLOADS = {'benchmark-result.json', 'companion.json', 'identity.json',
+                       'experiment-report.md', 'trace.json', 'resources.json'}
 MAX_TOTAL = 512 * 1024**2
 MAX_FILE = 64 * 1024**2
 OUTCOMES = L.OUTCOMES | {'CLIENT_QUEUE_FULL'}
@@ -1274,7 +1277,7 @@ def report(result, companion):
 
 def storage_input(path, maximum):
     """One capped opened-file read supplies both the JSON and its exact digest."""
-    require(0 < integer(maximum, S.MAX_PUBLIC_JSON), 'STORAGE_INPUT_BOUND')
+    require(0 < integer(maximum, S.MAX_RESOURCE_JSON), 'STORAGE_INPUT_BOUND')
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as stream:
@@ -1376,11 +1379,165 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     return bundle
 
 
-def write_candidate(path, bundle):
+def sequential_aggregate(trace, resources, manifest):
+    """Use actual E2E milestones without inventing arrival or drain clocks."""
+    populations = {sample: H.population(trace['actions'], sample) for sample in ('warmup', 'measured')}
+    measured = populations['measured']
+    counter_map = {'attempted': 'attempted', 'admitted': 'admission_reported', 'reserved': 'reserved',
+        'final': 'final', 'receiver_verified': 'receiver_verified', 'checkpointed': 'checkpointed',
+        'respendable': 'spendable', 'rejected': 'locally_rejected', 'stalled': 'stalled', 'timed_out': 'timed_out'}
+    latency_map = {'proof': 'native_proof', 'reservation': 'submit_to_rc', 'publication': 'submit_to_pc',
+        'receiver_verification': 'receiver_native_verification', 'checkpoint_lag': 'final_to_checkpoint',
+        'dependent_respend': 'dependent_final_to_final'}
+    limitations = list(H.LIMITATIONS)
+    limitations[1] = 'Warmup and measured actions are separate. Nearest-rank quantiles are descriptive; small-sample p95/p99 can equal the maximum.'
+    limitations += [
+        'The shared namespace resource schema records the whole owned service and driver, including setup/warmup/replay/teardown at their declared boundaries. Its historical concurrent name does not imply independent arrivals.',
+        'Network evidence is logical frames and actual namespace veth counters with separate bridge diagnostics; physical WAN bytes, unique payload and delivery/loss are not inferred.',
+        'Public trace validation checks the ordered initial-empty evidence and first dependent use. Native private wallet-directory deduplication, monetary checks and exact prior-note consumption remain driver responsibilities.',
+        'Actual non-wallet export scanning and every declared wallet-derived scan group remain separate mandatory evidence. This candidate is not an A4/A5 verdict.',
+    ]
+    result = {'schema_version': 'cec-benchmark-result-v0', 'status': 'PASS',
+        **{key: manifest[key] for key in ('run_id', 'mode', 'config_hash_hex')},
+        'code_commit': manifest.get('code_commit'),
+        'measurement_seconds': measured['observation_interval_ns'] / 1e9 if measured['observation_interval_ns'] is not None else None,
+        'counts': {target: measured['counts'][source] for target, source in counter_map.items()},
+        'latencies': {target: H.schema_latency(measured['latencies'][source]) for target, source in latency_map.items()},
+        'resources': {'cpu_seconds': resources['whole_service_cpu_seconds_delta'], 'peak_rss_bytes': None,
+            'wire_bytes': None, 'logical_retained_bytes': None, 'physical_storage_bytes': None},
+        'limitations': limitations, 'evidence_paths': sorted(SEQUENTIAL_PAYLOADS - {'benchmark-result.json'})}
+    safe = {key: trace[key] for key in ('state', 'clock', 'run_id', 'run_manifest_sha256', 'mode', 'provenance', 'bounds')}
+    safe.update(schema='cec-sequential-sanitized-trace-v1', source_schema=trace['schema'],
+        actions=H.safe_actions(trace['actions']), initial_empty_wallet_checks=trace['initial_empty_wallet_checks'],
+        setup_commands=[{key: item[key] for key in ('command', 'succeeded', 'tx_id_hex', 'offsets_ns')}
+                        for item in trace['setup_commands']],
+        scope='Allowlisted native E2E trace after strict validation; private request/config paths and diagnostic text are excluded.')
+    companion = {'schema': 'cec-sequential-namespace-summary-v1', 'status': 'PASS', 'kind': 'real_wallet',
+        **{key: manifest[key] for key in ('run_id', 'mode', 'config_hash_hex', 'profile_id_hex', 'engine_genesis_sha256')},
+        'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING', 'quantile_method': 'nearest_rank',
+        'populations': populations, 'schema_latency_mapping': latency_map,
+        'open_loop_arrivals': None, 'backlog_growth': None, 'separate_drain_duration_ns': None,
+        'sustained_throughput': None, 'all_targets_completed': all(a['outcome'] == 'PASS' for a in trace['actions']),
+        'resource_scope': resources['scope'], 'resources': 'resources.json', 'limitations': limitations}
+    return result, companion, safe
+
+
+def sequential_wallet_groups(roster, run, plan):
+    require(type(roster) is list and 1 <= len(roster) <= 32
+        and all(type(name) is str and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', name) for name in roster)
+        and len(set(roster)) == len(roster), 'SEQUENTIAL_COMPLETE_WALLET_ROSTER')
+    configs = {'wallet-configs/' + name + '.json' for name in roster}
+    require(configs == {name for name in run.manifest['immutable_files_sha256'] if name.startswith('wallet-configs/')},
+            'SEQUENTIAL_WALLET_CONFIG_CENSUS')
+    absolute = {str(run.path / name) for name in configs}
+    require(all(action[role + '_config'] in absolute for action in plan['actions'] for role in ('sender', 'recipient')),
+            'SEQUENTIAL_WALLET_PLAN_COVERAGE')
+    return [min(16, len(roster) - start) for start in range(0, len(roster), 16)]
+
+
+def sequential_supervisor_projection(supervisor, manifest):
+    stopped = supervisor['stopped']
+    require(stopped['status'] == 'STOPPED' and stopped['history_preserved'] is True
+            and stopped['already_stopped'] is False, 'SEQUENTIAL_STOPPED_HISTORY_REQUIRED')
+    replay, verified = supervisor['verified_replay'], supervisor['verified_replay']['verified']
+    return {'schema': 'cec-sequential-namespace-supervisor-observation-v1',
+        'run_id': manifest['run_id'], 'mode': manifest['mode'], 'status': supervisor['status'],
+        'driver_exit_code': supervisor['driver_exit_code'],
+        'stopped': {'status': 'STOPPED', 'history_preserved': True, 'already_stopped': False,
+                    'process_records': integer(stopped['process_records'], 10000)},
+        'verified_replay': {'status': 'PASS', 'validators': integer(replay['validators'], 4),
+            'height': integer(replay['height'], 4096),
+            **{key: digest_value(verified[key]) for key in ('state_hash_hex', 'root_hex', 'native_tip_hex')},
+            **{key: integer(verified[key]) for key in ('tree_size', 'spent_count', 'verified_blocks')}}}
+
+
+def sequential_candidate_bundle(run, directory, supervisor, freezes, hashes):
+    trace_path, resource_path = directory / 'driver/trace.json', directory / 'resources.json'
+    trace, trace_digest = storage_input(trace_path, S.MAX_PUBLIC_JSON)
+    checked = V.validate_trace(directory, run, supervisor['plans'], freezes, S, H)
+    require(checked == supervisor['driver'] and checked['state'] == 'PASS'
+            and checked['trace_sha256'] == trace_digest, 'SEQUENTIAL_DRIVER_READBACK_CHANGED')
+    require(all(type(supervisor.get(key)) is int and supervisor[key] == checked[key]
+                for key in ('planned_actions', 'warmup_actions', 'measured_actions')), 'SEQUENTIAL_SUPERVISOR_COUNTS')
+    replay = supervisor['verified_replay']
+    require(replay['status'] == 'PASS' and integer(replay['validators'], 4) == 4 and integer(replay['height'], 4096) >= 1
+        and replay['verified']['status'] == 'VERIFIED_SIGNED_FULL_REPLAY'
+        and replay['verified']['height'] == replay['height']
+        and all(a['checkpoint']['verified_tip_height'] <= replay['height'] for a in trace['actions']),
+        'SEQUENTIAL_FINAL_REPLAY_HEIGHT')
+    inputs, input_paths = {}, {}
+    for name, path in [('generated_public', run.path / 'generated-public.json'),
+                       ('process_history', run.path / 'processes.json'), ('driver_process', directory / 'process.json')]:
+        maximum = C.MAX_GENERATED if name == 'generated_public' else S.MAX_PUBLIC_JSON
+        inputs[name], hashes[name] = storage_input(path, maximum)
+        input_paths[name] = (path, maximum)
+    require(hashes['generated_public'] == digest_value(run.manifest['immutable_files_sha256']['generated-public.json']),
+            'STORAGE_GENERATED_FILE_CHANGED')
+    plan = S.read_json(directory / 'private/driver-plan.json', 65536, True)
+    groups = sequential_wallet_groups(inputs['generated_public'].get('wallet_names'), run, plan)
+    history = inputs['process_history']
+    keys(history, ('run_id', 'manifest_sha256', 'processes'))
+    require(history['run_id'] == run.manifest['run_id'] and history['manifest_sha256'] == run.manifest_hash,
+            'STORAGE_PROCESS_HISTORY_CONTEXT')
+    inputs['process_history'] = history['processes']
+    inputs['native_configs'], inputs['engine_launch_arguments'] = [], []
+    for member in sequence(run.manifest['validators'], 4):
+        name = member['operator_id']
+        config = C.native_config(run.manifest, run.path, name)
+        inputs['native_configs'].append(config)
+        hashes['native_config/' + name] = digest_value(config['digest'])
+        argv = run.launch_arguments(member, 'engine')
+        require(argv[0] == run.binary('engine_guard'), 'NATIVE_STORAGE_FROZEN_ENGINE_IMAGE')
+        inputs['engine_launch_arguments'].append(argv)
+    raw_resources, resource_digest = storage_input(resource_path, S.MAX_RESOURCE_JSON)
+    require(raw_resources.get('schema') == 'cec-concurrent-resource-observations-v6', 'SEQUENTIAL_NETWORK_ACCOUNTING_REQUIRED')
+    resources = resource_projection(raw_resources, supervisor, run.manifest, storage_inputs=inputs)
+    result, companion, safe = sequential_aggregate(trace, resources, run.manifest)
+    H.validate_original(result)
+    template = ROOT.parent / 'CEC-v0-Specification-Pack/templates/experiment-report.md'
+    require(S.sha(template) == TEMPLATE_SHA, 'ORIGINAL_TEMPLATE_CHANGED')
+    hashes.update(driver_trace=trace_digest, resources=resource_digest)
+    require(all(storage_input(path, maximum)[1] == hashes[name] for name, (path, maximum) in input_paths.items()),
+            'STORAGE_INPUT_READBACK_CHANGED')
+    require(all(C.native_config(run.manifest, run.path, member['operator_id']) == inputs['native_configs'][index]
+                for index, member in enumerate(run.manifest['validators'])), 'NATIVE_STORAGE_CONFIG_READBACK_CHANGED')
+    # Revalidate the held projection's exact trace/plan bytes before staging.
+    require(V.validate_trace(directory, run, supervisor['plans'], freezes, S, H) == checked
+            and S.sha(trace_path) == trace_digest and S.sha(resource_path) == resource_digest,
+            'SEQUENTIAL_TRACE_READBACK_CHANGED')
+    identity = {'schema': 'cec-sequential-namespace-identity-v1', 'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING',
+        **{key: run.manifest[key] for key in ('run_id', 'mode', 'config_hash_hex', 'profile_id_hex', 'engine_genesis_sha256')},
+        'kind': 'real_wallet', 'input_sha256': hashes, 'exporter_sha256': S.sha(Path(__file__)),
+        'helper_sha256': {name: digest for name, (_, digest) in PINS.items()}, 'profile': freezes['profile'],
+        'driver_binary_sha256': freezes['driver_sha256'], 'expected_trace_provenance': freezes['expected_trace_provenance'],
+        'cgroup_io': resources['cgroup_io'], 'validated_resource_settings': run.manifest['resources'],
+        'workload_sha256': supervisor['workload_sha256'], 'original_schema_sha256': H.SCHEMA_SHA,
+        'original_template_sha256': TEMPLATE_SHA, 'source_tree_dirty': bool(run.manifest.get('dirty_tree')),
+        'required_wallet_scan_groups': groups,
+        'wallet_scan_grouping': 'Complete generated wallet roster in original order, consecutive groups of at most16.'}
+    companion['supervisor'] = sequential_supervisor_projection(supervisor, run.manifest)
+    text = H.report(result, companion, identity)
+    text += ('\n## Namespace resources\n\nresources.json retains the same guarded lifecycle, native storage and veth projections as the namespace arrival harness. '
+             'CPU covers the whole service, not only measured actions. Warmup and measurement are separated in driver populations; '
+             'this closed loop does not measure open-loop backlog or a separate drain. No aggregate physical WAN/disk or A5 claim is made.\n').encode('ascii')
+    bundle = {'benchmark-result.json': encode(result), 'companion.json': encode(companion), 'trace.json': encode(safe),
+        'resources.json': encode(resources), 'identity.json': encode(identity), 'experiment-report.md': text}
+    require(set(bundle) == SEQUENTIAL_PAYLOADS and all(len(raw) <= MAX_FILE for raw in bundle.values())
+            and sum(map(len, bundle.values())) <= MAX_TOTAL, 'CANDIDATE_OUTPUT_BOUND')
+    return bundle
+
+
+def export_payloads(execution):
+    require(execution in ('concurrent', 'sequential'), 'EXPORT_EXECUTION_KIND')
+    return SEQUENTIAL_PAYLOADS if execution == 'sequential' else PAYLOADS
+
+
+def write_candidate(path, bundle, *, execution='concurrent'):
+    require(set(bundle) == export_payloads(execution), 'CANDIDATE_ALLOWLIST')
     path.mkdir(mode=0o700)
     for name, raw in bundle.items():
         H.write_new(path / name, raw)
-    H.write_new(path / 'files-sha256.json', encode({'schema': 'cec-private-concurrent-files-v1',
+    H.write_new(path / 'files-sha256.json', encode({'schema': 'cec-private-' + execution + '-files-v1',
         'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING', 'files_sha256': {name: sha(raw) for name, raw in bundle.items()}}))
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -1389,19 +1546,24 @@ def write_candidate(path, bundle):
         os.close(fd)
 
 
-def combine(lab, run, directory, candidate, bundle, base):
+def combine(lab, run, directory, candidate, bundle, base, *, execution='concurrent'):
+    payloads = export_payloads(execution)
+    require(set(bundle) == payloads, 'CANDIDATE_ALLOWLIST')
+    identity = H.parse(bundle['identity.json'])
+    require(identity['schema'] in ({'cec-sequential-namespace-identity-v1'} if execution == 'sequential' else
+            {'cec-concurrent-calibration-identity-v1', 'cec-concurrent-experiment-identity-v2'}), 'EXPORT_IDENTITY_KIND')
     helper = E.helper
     base = S.canonical(base, SUPPORT / 'evidence/lab')
     core = helper.read_json(helper.source_file(base, 'report.json'))
     require(core['status'] == core['private_key_scan'] == 'PASS' and core['run_id'] == run.manifest['run_id']
         and core['output'] == str(base) and base.parent == SUPPORT / 'evidence/lab' / run.manifest['run_id'], 'BASE_CONTEXT')
     table_path = helper.source_file(candidate, 'files-sha256.json')
-    require({path.name for path in candidate.iterdir()} == PAYLOADS | {'files-sha256.json'}, 'CANDIDATE_DIRECTORY_ALLOWLIST')
+    require({path.name for path in candidate.iterdir()} == payloads | {'files-sha256.json'}, 'CANDIDATE_DIRECTORY_ALLOWLIST')
     table = helper.read_json(table_path)
     keys(table, ('schema', 'privacy_export_status', 'files_sha256'))
-    require(table['schema'] == 'cec-private-concurrent-files-v1' and table['privacy_export_status'] == 'NOT_SCANNED_PRIVATE_STAGING'
-        and set(table['files_sha256']) == PAYLOADS, 'CANDIDATE_ALLOWLIST')
-    for name in PAYLOADS:
+    require(table['schema'] == 'cec-private-' + execution + '-files-v1' and table['privacy_export_status'] == 'NOT_SCANNED_PRIVATE_STAGING'
+        and set(table['files_sha256']) == payloads, 'CANDIDATE_ALLOWLIST')
+    for name in payloads:
         source = helper.source_file(candidate, name)
         require(S.sha(source) == table['files_sha256'][name] == sha(bundle[name]), 'CANDIDATE_PROJECTION_CHANGED')
     require(type(core['files_sha256']) is dict and 1 <= len(core['files_sha256']) <= 4096
@@ -1413,7 +1575,7 @@ def combine(lab, run, directory, candidate, bundle, base):
     files.update({prefix + name: (helper.source_file(candidate, name), expected) for name, expected in table['files_sha256'].items()})
     files[prefix + 'files-sha256.json'] = (table_path, S.sha(table_path))
     require(len(files) <= 4096 and sum(path.stat().st_size for path, _ in files.values()) <= MAX_TOTAL, 'COMBINED_BOUND')
-    stage = run.path / 'evidence' / ('concurrent-export-staging-' + uuid.uuid4().hex)
+    stage = run.path / 'evidence' / (execution + '-export-staging-' + uuid.uuid4().hex)
     lab.new_directory(stage)
     destination, reserved = None, False
     try:
@@ -1429,9 +1591,10 @@ def combine(lab, run, directory, candidate, bundle, base):
             require(total <= MAX_TOTAL, 'COMBINED_SCAN_BOUND')
             hashes[name] = expected
         destination = SUPPORT / 'evidence/lab' / run.manifest['run_id'] / (
-            time.strftime('%Y%m%dT%H%M%S', time.gmtime()) + '-concurrent-' + uuid.uuid4().hex[:8])
+            time.strftime('%Y%m%dT%H%M%S', time.gmtime()) + '-' + execution + '-' + uuid.uuid4().hex[:8])
         result = {'status': 'PASS', 'run_id': run.manifest['run_id'], 'private_key_scan': 'PASS', 'files_sha256': hashes,
-            'scope': ('Scanned core plus excluded concurrent calibration; no A4/A5 verdict.'
+            'scope': ('Scanned core plus bounded sequential E2E experiment; no A4/A5 verdict.' if execution == 'sequential' else
+                      'Scanned core plus excluded concurrent calibration; no A4/A5 verdict.'
                       if H.parse(bundle['identity.json'])['schema'] == 'cec-concurrent-calibration-identity-v1' else
                       'Scanned core plus bounded independent arrival experiment; no A4/A5 verdict.'), 'replay_binding': replay_scope,
             'source_core_report_sha256': S.sha(base / 'report.json'), 'source_candidate_manifest_sha256': S.sha(table_path),
@@ -1470,19 +1633,25 @@ def combine(lab, run, directory, candidate, bundle, base):
         raise
 
 
-def stopped_context(supervisor, closeout, manifest, manifest_hash, result_hash):
-    require(supervisor['schema'] == 'cec-concurrent-supervisor-v1' and supervisor['status'] == 'PASS'
+def stopped_context(supervisor, closeout, manifest, manifest_hash, result_hash, *, execution='concurrent'):
+    export_payloads(execution)
+    schema = 'cec-sequential-namespace-supervisor-v1' if execution == 'sequential' else 'cec-concurrent-supervisor-v1'
+    require(supervisor['schema'] == schema and supervisor['status'] == 'PASS'
         and type(supervisor['driver_exit_code']) is int and supervisor['driver_exit_code'] == 0
         and supervisor['run_id'] == manifest['run_id'] and supervisor['manifest_sha256'] == manifest_hash
         and supervisor['mode'] == manifest['mode'] and supervisor['cgroup_io_mode'] in {'required', 'unavailable'}
         and supervisor.get('lifecycle_task_io', {}).get('complete') is True,
         'COMPLETE_COLLECTION_REQUIRED')
-    require(closeout['schema'] == 'cec-concurrent-closeout-v1' and closeout['status'] == 'PASS'
+    require(closeout['schema'] == 'cec-' + execution + '-closeout-v1' and closeout['status'] == 'PASS'
         and closeout['supervisor_result_status'] == 'PASS' and closeout['run_id'] == manifest['run_id']
         and closeout['cgroup_io_mode'] == supervisor['cgroup_io_mode']
         and closeout.get('lifecycle_accounting_complete') is True
         and closeout.get('resource_accounting_disposition') == 'MATCHING_LIFECYCLE_ACCOUNTING'
         and closeout['result_sha256'] == result_hash, 'STOPPED_CLOSEOUT_REQUIRED')
+    if execution == 'sequential':
+        require(supervisor.get('cleanup_failure_codes') == [] and supervisor.get('kind') == 'real_wallet'
+            and not any(name in supervisor for name in ('failure_code', 'cleanup_error', 'evidence_error', 'termination_signal')),
+            'SEQUENTIAL_FAILED_SUPERVISOR_PASS')
 
 
 def main():
@@ -1493,50 +1662,61 @@ def main():
     for name in ('name', 'candidate-name'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--base-report', type=Path)
+    parser.add_argument('--execution', choices=['concurrent', 'sequential'], default='concurrent')
     args = parser.parse_args()
     os.umask(0o077)
     for name in (args.name, args.candidate_name):
         require(re.fullmatch('[a-z0-9][a-z0-9-]{0,47}', name), 'BOUNDED_NAME')
     lab, run = S.load_reviewed_run(S.load_lifecycle(), args.run_dir)
-    directory = S.canonical(run.path / 'evidence' / ('concurrent-' + args.name), run.path)
+    sequential = args.execution == 'sequential'
+    directory = S.canonical(run.path / 'evidence' / (args.execution + '-' + args.name), run.path)
     with run.lock(False):
         require(not any(run.check_process(record) for record in run.processes()), 'RUN_NOT_STOPPED')
         supervisor = S.read_json(directory / 'result.json', private=True)
         closeout = S.read_json(directory / 'closeout.json', private=True)
-        stopped_context(supervisor, closeout, run.manifest, run.manifest_hash, S.sha(directory / 'result.json'))
+        stopped_context(supervisor, closeout, run.manifest, run.manifest_hash, S.sha(directory / 'result.json'), execution=args.execution)
         before = supervisor['resource_contract_before']
         S.stopped_unit(S.systemd_properties(before['unit'], ['Id', 'LoadState', 'ActiveState', 'MainPID', 'InvocationID']), before)
         for field in ('driver_sha256', 'driver_freeze_sha256', 'network_freeze_sha256'):
             setattr(args, field, supervisor['freezes'][field])
-        driver, _, _ = S.resolve_driver_freeze(args.driver_freeze, args.driver_freeze_sha256)
+        if sequential:
+            driver = S.read_json(S.canonical(args.driver_freeze, SUPPORT / 'evidence'))
+            V.validate_driver_build(driver, S)
+        else:
+            driver, _, _ = S.resolve_driver_freeze(args.driver_freeze, args.driver_freeze_sha256)
         args.driver = Path(driver['binaries']['driver']['path'])
-        wrapper = S.read_json(directory / 'private/concurrent-plan.json', private=True)
-        S.validate_concurrent_plan(wrapper)
-        require(S.sha(directory / 'private/concurrent-plan.json') == supervisor['plans']['wrapper_sha256'], 'PRIVATE_PLAN_CHANGED')
-        _, freezes = S.load_freezes(args, run, wrapper['schema'])
+        if sequential:
+            _, freezes = V.load_freezes(args, run, S)
+        else:
+            wrapper = S.read_json(directory / 'private/concurrent-plan.json', private=True)
+            S.validate_concurrent_plan(wrapper)
+            require(S.sha(directory / 'private/concurrent-plan.json') == supervisor['plans']['wrapper_sha256'], 'PRIVATE_PLAN_CHANGED')
+            _, freezes = S.load_freezes(args, run, wrapper['schema'])
         require(freezes == supervisor['freezes'] and supervisor['supervisor_sha256'] == PINS['supervisor'][1]
             and supervisor['validated_resource_settings'] == run.manifest['resources'], 'FROZEN_SUPERVISOR_CONTEXT')
         replay = supervisor['verified_replay']
         require(replay['status'] == 'PASS' and replay['validators'] == 4 and 1 <= integer(replay['height'], 4096)
             and replay['verified']['status'] == 'VERIFIED_SIGNED_FULL_REPLAY', 'COMPLETE_REPLAY_REQUIRED')
-        for filename, field in [('reference-plan.json', 'reference_sha256'), ('concurrent-plan.json', 'wrapper_sha256')]:
+        plan_names = ([('driver-plan.json', 'reference_sha256'), ('driver-plan.json', 'wrapper_sha256')] if sequential else
+                      [('reference-plan.json', 'reference_sha256'), ('concurrent-plan.json', 'wrapper_sha256')])
+        for filename, field in plan_names:
             plan = S.canonical(directory / 'private' / filename, run.path, True)
             require(S.sha(plan) == digest_value(supervisor['plans'][field]), 'PRIVATE_PLAN_CHANGED')
         hashes = {'run_manifest': run.manifest_hash, 'supervisor_result': S.sha(directory / 'result.json'),
             'closeout': S.sha(directory / 'closeout.json'), 'driver_freeze': args.driver_freeze_sha256,
             'network_freeze': args.network_freeze_sha256, 'private_reference_plan': supervisor['plans']['reference_sha256'],
             'private_wrapper_plan': supervisor['plans']['wrapper_sha256']}
-        bundle = candidate_bundle(run, directory, supervisor, freezes, hashes)
+        bundle = (sequential_candidate_bundle if sequential else candidate_bundle)(run, directory, supervisor, freezes, hashes)
         candidate = directory / ('candidate-summary-' + args.candidate_name)
         if args.action == 'prepare':
             require(args.base_report is None, 'PREPARE_HAS_NO_PUBLIC_EXPORT')
-            write_candidate(candidate, bundle)
-            output = {'status': 'PRIVATE_CANDIDATE_WRITTEN', 'run_id': run.manifest['run_id'], 'files': 12,
+            write_candidate(candidate, bundle, execution=args.execution)
+            output = {'status': 'PRIVATE_CANDIDATE_WRITTEN', 'run_id': run.manifest['run_id'], 'files': len(bundle) + 1,
                       'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING'}
         else:
             require(args.base_report is not None, 'BASE_REPORT_REQUIRED')
             S.canonical(candidate, run.path)
-            result = combine(lab, run, directory, candidate, bundle, args.base_report)
+            result = combine(lab, run, directory, candidate, bundle, args.base_report, execution=args.execution)
             output = {key: result[key] for key in ('status', 'run_id', 'output', 'private_key_scan', 'wallet_derived_scan')}
     print(json.dumps(output, sort_keys=True))
     return 0
