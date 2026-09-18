@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""Hash-pinned, create-only preparation; never initializes or launches a network.
+
+The caller authenticates the plan and reviewed freeze producer. Exit0 means only
+PREPARED_NATIVE_NOT_RUN. A failed placement is retained and must not be reused.
+No key/DB paths or arbitrary commands/endpoints are accepted in the plan.
+"""
+from __future__ import annotations
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import tomllib
+import types
+
+ROOT = Path(__file__).resolve().parents[1]
+SUPPORT = ROOT.parent / 'cec-support'
+TOOLS = {
+    'python': ('/usr/bin/python3.12', 'e50d468e8b0adfb05733f5b87b3cff34829c4a8c1aea50c865aa8bdfe4bb150f'),
+    'unshare': ('/usr/bin/unshare', 'a23c8863860669003dc4660039fe642f5795c8c2195898ebc5d01afa1ac3d11c'),
+    'ip': ('/usr/bin/ip', 'ea200fcc3a7bf723a8e0e2a21ceb3805324812fef36f6ba0552362a9a9e65f92'),
+    'ethtool': ('/usr/sbin/ethtool', '745d414944b7e40a8d6fc611c595786ab1f6b09be3b5d31e8f2f0ad9bf2ac568'),
+    'time': ('/usr/bin/time', '3b11dec50514a8473e9f6efa7a34d584d0657538c09988f61b72d38ad4991a10'),
+}
+LIMITS = {'live_pairs_per_forwarder': 64, 'pending_bytes_per_direction': 65536,
+          'accept_attempts_per_forwarder': 4096, 'forwarded_bytes_per_forwarder': 1024**3}
+LOCAL = {'checkpoint_interval_ms': 15000, 'proof_workers': 2, 'verification_workers': 1,
+         'node_proof_threads': 1, 'collector_workers': 1, 'max_pending': 4,
+         'max_per_peer': 4, 'request_timeout_ms': 2000, 'engine_workers': 1}
+ZERO = {'max_bytes': 0, 'current_bytes': 0, 'peak_bytes': 0,
+        'events': {'high': 0, 'max': 0, 'fail': 0}}
+REFS = {'initializer', 'initializer_plan', 'freeze_command', 'freeze_producer',
+        'build_freeze', 'driver_freeze', 'network_freeze', 'workload'}
+
+
+class Refused(Exception):
+    pass
+
+
+def need(ok, code):
+    if not ok:
+        raise Refused(code)
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def fields(v, keys):
+    need(type(v) is dict and set(v) == set(keys), 'FIELDS')
+
+
+def digest(s):
+    need(type(s) is str and re.fullmatch('[a-f0-9]{64}', s), 'DIGEST')
+    return s
+
+
+def parsed(raw):
+    def pairs(items):
+        out = {}
+        for key, value in items:
+            need(key not in out, 'DUPLICATE_JSON')
+            out[key] = value
+        return out
+    def invalid(_):
+        raise Refused('JSON_NUMBER')
+    def finite(text):
+        value = float(text)
+        need(math.isfinite(value), 'JSON_NUMBER')
+        return value
+    return json.loads(raw, object_pairs_hook=pairs, parse_float=finite, parse_constant=invalid)
+
+
+def encoded(v):
+    return (json.dumps(v, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode()
+
+
+def path(value):
+    need(type(value) is str and value.isascii() and 1 < len(value) <= 4096
+         and value.startswith('/') and len(value.split('/')) <= 64
+         and all(p not in ('', '.', '..') for p in value.split('/')[1:]), 'PATH')
+    return Path(value)
+
+
+def under(value, root, direct=False):
+    p = path(value)
+    need(p.parent == root if direct else p != root and p.is_relative_to(root), 'PATH_SCOPE')
+    return p
+
+
+def open_path(p, directory=False):
+    p = path(str(p))
+    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for i, name in enumerate(p.parts[1:]):
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+            if directory or i != len(p.parts) - 2:
+                flags |= os.O_DIRECTORY
+            nxt = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def identity(m):
+    return (m.st_dev, m.st_ino, m.st_mode, m.st_uid, m.st_nlink, m.st_size,
+            m.st_mtime_ns, m.st_ctime_ns)
+
+
+class Reads:
+    """Hold public inputs; recheck exact bytes and named inode before publication."""
+    def __init__(self):
+        self.rows = []
+        self.total = 0
+
+    def read(self, p, maximum=4*1024**2, wanted=None, private=False):
+        fd = open_path(p)
+        try:
+            m = os.fstat(fd)
+            need(stat.S_ISREG(m.st_mode) and m.st_uid in (0, os.getuid()) and m.st_nlink == 1
+                 and (not private or m.st_uid == os.getuid() and not m.st_mode & 0o077)
+                 and 0 < m.st_size <= maximum, 'FILE_IDENTITY_BOUND')
+            raw = b''
+            while len(raw) <= maximum:
+                b = os.read(fd, min(65536, maximum + 1-len(raw)))
+                if not b:
+                    break
+                raw += b
+            need(len(raw) == m.st_size and identity(m) == identity(os.fstat(fd)), 'FILE_CHANGED')
+            need(wanted is None or sha(raw) == digest(wanted), 'INPUT_PIN')
+            self.total += len(raw)
+            need(self.total <= 128*1024**2 and len(self.rows) < 4096, 'TOTAL_INPUT_BOUND')
+            self.rows.append((p, fd, identity(m), sha(raw)))
+            return raw
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def recheck(self):
+        for p, fd, original, expected in self.rows:
+            named = open_path(p)
+            try:
+                need(identity(os.fstat(named)) == original == identity(os.fstat(fd)), 'INPUT_CHANGED')
+            finally:
+                os.close(named)
+            os.lseek(fd, 0, os.SEEK_SET)
+            h = hashlib.sha256()
+            for _ in range(original[5] // 65536 + 1):
+                h.update(os.read(fd, 65536))
+            need(h.hexdigest() == expected and identity(os.fstat(fd)) == original, 'INPUT_CHANGED')
+
+    def close(self):
+        for _, fd, _, _ in self.rows:
+            os.close(fd)
+
+
+def zero_swap():
+    group = Path('/proc/self/cgroup').read_text().strip()
+    need(group.startswith('0::/') and '\n' not in group and 'cec-' in group, 'CEC_CGROUP')
+    base = Path('/sys/fs/cgroup') / group[4:]
+    need(all((base/k).read_text().strip() == '0' for k in
+             ('memory.swap.max', 'memory.swap.current', 'memory.swap.peak')), 'ZERO_SWAP')
+
+
+def plan_shape(p):
+    fields(p, {'schema', 'execution', 'kind', 'mode', 'run', 'run_id', 'manifest_sha256',
+               'source_commit', 'controller_sha256', 'self_sha256', 'name', 'destination',
+               'prepared_output', 'initializer_label', 'initializer_cpus', 'freeze_label',
+               'freeze_timeout', 'freeze_cpus', 'references'})
+    need(p['schema'] == 'cec-namespace-benchmark-preparation-plan-v1', 'PLAN_SCHEMA')
+    need(p['execution'] in ('concurrent', 'sequential') and p['kind'] in ('real_wallet', 'consensus_only')
+         and (p['execution'] != 'sequential' or p['kind'] == 'real_wallet'), 'EXECUTION_KIND')
+    need(p['mode'] in ('cec', 'bft-control'), 'MODE')
+    for k in ('manifest_sha256', 'controller_sha256', 'self_sha256'):
+        digest(p[k])
+    need(type(p['run_id']) is str and re.fullmatch('[a-f0-9]{32}', p['run_id']), 'RUN_ID')
+    need(type(p['source_commit']) is str and re.fullmatch('[a-f0-9]{40}', p['source_commit']), 'COMMIT')
+    for k in ('name', 'initializer_label', 'freeze_label'):
+        need(type(p[k]) is str and re.fullmatch('[a-z0-9][a-z0-9-]{0,38}', p[k]), 'LABEL')
+    need(p['initializer_cpus'] in ('0-3', '4-7') and p['freeze_cpus'] in ('0-3', '20-23')
+         and type(p['freeze_timeout']) is int and 1 <= p['freeze_timeout'] <= 600, 'COMMAND_BUDGET')
+    run = under(p['run'], ROOT / '.local/runs', True)
+    dest = under(p['destination'], ROOT / '.local', True)
+    out = under(p['prepared_output'], SUPPORT / 'evidence')
+    need(dest != run.parent and dest.name not in ('runs', 'bin') and out.suffix == '.json', 'OUTPUT_SCOPE')
+    fields(p['references'], REFS)
+    for v in p['references'].values():
+        fields(v, {'path', 'sha256'})
+        under(v['path'], SUPPORT / 'evidence')
+        digest(v['sha256'])
+    need(Path(p['references']['freeze_producer']['path']).suffix == '.py', 'FREEZE_PRODUCER_PATH')
+    need(len({v['path'] for v in p['references'].values()}) == len(REFS)
+         and p['prepared_output'] not in {v['path'] for v in p['references'].values()}, 'REFERENCE_ALIAS')
+    return run, dest, out
+
+
+def closed(raw, log, cpus, memory):
+    v = parsed(raw)
+    need(v.get('state') == 'TERMINAL' and type(v.get('exit_code')) is int and v['exit_code'] == 0
+         and v.get('timed_out') is False and v.get('cwd') == str(ROOT)
+         and sha(log) == v.get('log_sha256'), 'COMMAND_NOT_PASS')
+    rows = []
+    for line in log.splitlines():
+        try:
+            item = parsed(line)
+        except (ValueError, Refused):
+            continue
+        if type(item) is dict and item.get('schema') == 'cec-zero-swap-command-v1':
+            rows.append(item)
+    wanted = list(range(int(cpus.split('-')[0]), int(cpus.split('-')[1])+1))
+    need(len(rows) == 2 and [r['stage'] for r in rows] == ['before', 'after']
+         and type(rows[1]['exit_code']) is int and rows[1]['exit_code'] == 0
+         and all(encoded(r['swap']) == encoded(ZERO) for r in rows)
+         and all(type(c) is int for c in rows[0]['cpus']) and rows[0]['cpus'] == wanted and rows[0]['memory_max_bytes'] == memory*1024**3,
+         'ZERO_SWAP_COMMAND')
+    need(re.fullmatch('cec-ram-[a-z0-9-]+\\.service', rows[0]['unit']), 'COMMAND_UNIT')
+    # These records are historical command evidence, never process-control authority.
+    return v
+
+
+def wrapper(label, timeout, memory, cpus):
+    return ['python3', '-B', 'scripts/cec-ram-only.py', '--label', label, '--timeout', str(timeout),
+            '--memory-gib', str(memory), '--cpus', cpus, '--']
+
+
+def initializer_argv(p, network):
+    images = {k: v['path'] for k, v in network['binaries'].items()}
+    argv = wrapper(p['initializer_label'], 600, 32, p['initializer_cpus'])
+    argv += ['env', 'CEC_LAB_REPOSITORY='+str(ROOT), 'RAYON_NUM_THREADS=2', 'GOMAXPROCS=1',
+             images['generator'], 'init', '--run-dir', p['run'], '--input', p['references']['initializer_plan']['path']]
+    for option, role in [('generator', 'generator'), ('node', 'node'), ('wallet', 'wallet'),
+                         ('engine', 'engine'), ('helper', 'helper')]:
+        argv += ['--'+option, images[role]]
+    return argv + ['--engine-guard-candidate', str(SUPPORT/'evidence/p6-native-storage/candidate-01/candidate-lock.json')]
+
+
+def image_layout(p, build, driver, network):
+    names = {'node':'cec-node', 'wallet':'cec-wallet', 'generator':'cec-lab',
+             'engine':'engine', 'helper':'helper', 'engine_guard':'engine_guard', 'driver':'cec-lab-driver.py'}
+    need(type(network.get('binaries')) is dict and set(network['binaries']) == set(names), 'NETWORK_IMAGES')
+    root = path(network['binaries']['generator']['path']).parent.parent
+    under(str(root), ROOT/'.local', True)
+    need(root.name not in ('runs', 'bin'), 'BUILD_DIRECTORY')
+    for role, leaf in names.items():
+        row = network['binaries'][role]
+        fields(row, {'path', 'sha256'}); digest(row['sha256'])
+        need(row['path'] == str(root/'bin'/leaf), 'NETWORK_IMAGE_PATH')
+    name = 'end_to_end' if p['execution'] == 'sequential' else 'concurrent_load'
+    need(type(driver.get('binaries')) is dict and set(driver['binaries']) == {'driver','test_harness'}, 'DRIVER_IMAGES')
+    for role, leaf in [('driver',name),('test_harness',name+'_tests')]:
+        row = driver['binaries'][role]
+        fields(row, {'path','sha256','bytes'}); digest(row['sha256'])
+        need(row['path'] == str(root/'bin'/leaf) and type(row['bytes']) is int and 4 <= row['bytes'] <= 1024**3,
+             'DRIVER_IMAGE_PATH')
+    need(build['source_archive'] == str(root/'source.tar'), 'SOURCE_ARCHIVE_PATH')
+    digest(build['source_archive_sha256'])
+    return root
+
+
+def source_join(p, build, driver, network, reads):
+    need(build.get('source_commit') == driver.get('git_head') == p['source_commit'], 'SOURCE_COMMIT_JOIN')
+    maps = [build['source_files'], driver['source_sha256'], network['source_sha256']]
+    need(maps[0] == maps[1] == maps[2] and 1 <= len(maps[0]) <= 1024, 'FULL_SOURCE_JOIN')
+    need(maps[0].get('scripts/ironwood-concurrent-namespace.py') == p['controller_sha256']
+         and maps[0].get('scripts/cec-namespace-benchmark-prepare.py') == p['self_sha256'], 'PREPARER_SOURCE_JOIN')
+    for name, pin in maps[0].items():
+        need(type(name) is str and not name.startswith('/') and all(x not in ('', '.', '..') for x in name.split('/'))
+             and not name.startswith('.local/'), 'SOURCE_PATH')
+        reads.read(ROOT/name, 8*1024**2, pin)
+    need(type(network['profile']) is dict and set(network['profile']) ==
+         {'Cargo.lock', 'artifacts/crypto-lock.json', 'artifacts/crypto-profile.json', 'artifacts/verification-key.bin'}, 'PROFILE_FIELDS')
+    for name, pin in network['profile'].items():
+        need(maps[0].get(name) == driver['profile'].get(name) == pin, 'PROFILE_JOIN')
+
+
+def pristine(run, contract):
+    for leaf in ('INIT-FAILED.json', 'LOCAL-APP-TEST.json', 'last-start.json', 'last-stop.json',
+                 'namespace-routes.json', 'native-peer-proxies.json', 'evidence/'+contract.directory_name):
+        need(not os.path.lexists(run/leaf), 'FRESH_RUN_REQUIRED')
+
+
+@contextlib.contextmanager
+def lease(run):
+    fd = open_path(run/'operation.lock')
+    try:
+        m = os.fstat(fd)
+        need(stat.S_ISREG(m.st_mode) and m.st_uid == os.getuid() and m.st_nlink == 1
+             and not m.st_mode & 0o077 and m.st_size == 0, 'LEASE_IDENTITY')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        def check():
+            other = open_path(run/'operation.lock')
+            try:
+                need(identity(os.fstat(other)) == identity(m) == identity(os.fstat(fd)), 'LEASE_CHANGED')
+            finally:
+                os.close(other)
+        check()
+        yield check
+        check()
+    finally:
+        os.close(fd)
+
+
+def create(p, raw, mode=0o600):
+    parent = open_path(p.parent, True)
+    try:
+        m = os.fstat(parent)
+        need(m.st_uid == os.getuid() and not m.st_mode & 0o022, 'OUTPUT_PARENT')
+        fd = os.open(p.name, os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC, mode, dir_fd=parent)
+        try:
+            with os.fdopen(fd, 'wb', closefd=False) as f:
+                f.write(raw); f.flush(); os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
+def mkdir(p):
+    parent = open_path(p.parent, True)
+    try:
+        m = os.fstat(parent)
+        need(m.st_uid == os.getuid() and not m.st_mode & 0o022, 'OUTPUT_PARENT')
+        os.mkdir(p.name, 0o700, dir_fd=parent)
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
+def command(p, dest, input_raw, bench_raw):
+    unit = 'cec-bench-concurrent-'+p['name']+'.service'
+    argv = ['systemd-run', '--user', '--wait', '--pipe', '--collect', '--quiet', '--unit='+unit,
+            '--working-directory='+str(ROOT), '--property=CPUAccounting=yes', '--property=MemoryAccounting=yes',
+            '--property=IOAccounting=yes', '--property=MemoryMax=34359738368', '--property=MemorySwapMax=0',
+            '--property=TasksMax=256', '--property=CPUQuota=1200%', '--property=CPUAffinity=0 1 2 3 4 5 6 7 8 9 10 11',
+            '--property=RuntimeMaxSec=1250', '--property=TimeoutStopSec=45', '--property=KillMode=control-group',
+            '--property=SendSIGKILL=yes', '--setenv=RAYON_NUM_THREADS=2', '--setenv=GOMAXPROCS=1',
+            str(dest/'bin/python'), '-I', '-B', str(ROOT/'scripts/ironwood-concurrent-namespace.py'),
+            '--input', str(dest/'input.json'), '--input-sha256', sha(input_raw), '--source-sha256', p['controller_sha256'],
+            '--benchmark', str(dest/'benchmark.json'), '--benchmark-sha256', sha(bench_raw)]
+    return unit, argv
+
+
+def load_runtime(reads, p):
+    controller = ROOT/'scripts/ironwood-concurrent-namespace.py'
+    code = reads.read(controller, 512*1024, p['controller_sha256'])
+    K = types.ModuleType('cec_benchmark_preparation_controller'); K.__file__ = str(controller)
+    exec(compile(code, str(controller), 'exec'), K.__dict__)
+    contract = K.bootstrap()
+    K.S.load_modules(ROOT/'scripts')
+    return K, contract
+
+
+def execute(plan_path, pin):
+    os.umask(0o077)
+    zero_swap()
+    reads = Reads()
+    try:
+        raw_plan = reads.read(under(str(plan_path), SUPPORT/'evidence'), 65536, digest(pin))
+        p = parsed(raw_plan); run, dest, output = plan_shape(p)
+        need(not os.path.lexists(dest) and not os.path.lexists(output), 'FRESH_OUTPUT_REQUIRED')
+        reads.read(Path(__file__).resolve(), 512*1024, p['self_sha256'])
+        refs = {k: reads.read(path(v['path']), 4*1024**2, v['sha256']) for k, v in p['references'].items()}
+        build, driver, network, workload, init_plan = [parsed(refs[k]) for k in
+            ('build_freeze', 'driver_freeze', 'network_freeze', 'workload', 'initializer_plan')]
+        image_layout(p, build, driver, network)
+        source_join(p, build, driver, network, reads)
+        reads.read(Path(build['source_archive']), 64*1024**2, build['source_archive_sha256'], True)
+        for label, cpus, mem in [('initializer', p['initializer_cpus'], 32), ('freeze_command', p['freeze_cpus'], 4)]:
+            rp = Path(p['references'][label]['path'])
+            log = reads.read(rp.with_suffix('.log'), 16*1024**2)
+            value = closed(refs[label], log, cpus, mem)
+            expected = initializer_argv(p, network) if label == 'initializer' else (
+                wrapper(p['freeze_label'], p['freeze_timeout'], 4, p['freeze_cpus']) +
+                ['python3', '-I', '-B', p['references']['freeze_producer']['path']])
+            need(value['command'] == expected, 'EXACT_COMMAND_JOIN')
+        # The authenticated plan's producer pin is the external review authority;
+        # exact argv, successful command/log/swap and output/source joins are checked
+        # here. This is not proof that arbitrary exit0 Python performed a review.
+        K, contract = load_runtime(reads, p)
+        S, B, V = K.S, K.B, K.V
+        if p['execution'] == 'sequential':
+            V.validate_driver_build(driver, B); schedule = V.validate_workload(workload)
+        else:
+            B.validate_driver_build(driver); schedule = B.validate_workload(workload)
+        S.private_dir(run)
+        with lease(run) as lease_check:
+            pristine(run, contract)
+            def read_json(name, expected=None, maximum=4*1024**2):
+                return parsed(reads.read(run/name, maximum, expected, True))
+            manifest = read_json('manifest.json', p['manifest_sha256'])
+            sentinel_raw = reads.read(run/'RUN-SENTINEL.json', 65536, private=True)
+            need(manifest['run_id'] == p['run_id'] and manifest['mode'] == p['mode']
+                 and manifest['canonical_path'] == str(run), 'RUN_JOIN')
+            need(read_json('processes.json') == {'run_id':p['run_id'], 'manifest_sha256':p['manifest_sha256'], 'processes':[]}, 'PRISTINE_PROCESS_CENSUS')
+            def immutable(name, maximum=4*1024**2):
+                return read_json(name, manifest['immutable_files_sha256'][name], maximum)
+            generated, request, descriptor = [immutable(n) for n in ('generated-public.json', 'generation-request.json', 'network-descriptor.json')]
+            need(request['plan'] == init_plan and init_plan['mode'] == p['mode']
+                 and init_plan['validator_count'] == 4 and init_plan['local'] == LOCAL, 'INITIALIZER_PLAN_JOIN')
+            configs, settings = {}, {}
+            need([r['operator_id'] for r in manifest['validators']] == ['v000','v001','v002','v003'], 'N4_ROSTER')
+            for row in manifest['validators']:
+                role = row['operator_id']; name = f'validators/{role}/node.json'
+                need(row['node_config'] == name, 'NODE_PATH')
+                configs[role] = immutable(name, 1024**2)
+                name = f'validators/{role}/comet-home/config/config.toml'
+                settings[role] = tomllib.loads(reads.read(run/name, 1024**2, manifest['immutable_files_sha256'][name], True).decode())
+            roster = S.derive_roster(manifest, generated, request, descriptor, configs, settings)
+            profile_raw = reads.read(run/'logs/profile-identity.log', 4096, private=True); profile = parsed(profile_raw)
+            need(manifest['commands'][0]['log_sha256'] == sha(profile_raw) and manifest['commands'][0]['exit_code'] == 0, 'PROFILE_COMMAND')
+            # Existing frozen driver loaders verify images, guard, full source and
+            # profile bindings without executing a driver or reading key material.
+            args = types.SimpleNamespace(driver_freeze=Path(p['references']['driver_freeze']['path']),
+                driver_freeze_sha256=p['references']['driver_freeze']['sha256'], network_freeze=Path(p['references']['network_freeze']['path']),
+                network_freeze_sha256=p['references']['network_freeze']['sha256'], driver=Path(driver['binaries']['driver']['path']),
+                driver_sha256=driver['binaries']['driver']['sha256'])
+            binary_names = {'node':'cec-node', 'wallet':'cec-wallet', 'generator':'cec-lab',
+                'engine':'cometbft', 'helper':'cec-engine-observer', 'engine_guard':'cec-engine-guard', 'driver':'cec-lab-driver.py'}
+            need(set(manifest['binaries']) == set(binary_names), 'BINARY_ROLES')
+            for role, name in binary_names.items():
+                need(manifest['binaries'][role]['file'] == 'bin/'+name, 'BINARY_PATH')
+            run_view = types.SimpleNamespace(path=run, manifest=manifest,
+                binary=lambda role: str(run/manifest['binaries'][role]['file']))
+            if p['execution'] == 'sequential':
+                V.load_freezes(args, run_view, B)
+            else:
+                B.load_freezes(args, run_view, schedule['schema'])
+            context = {'run_id':p['run_id'], 'manifest_sha256':p['manifest_sha256'],
+                'generated_public_sha256':manifest['immutable_files_sha256']['generated-public.json'],
+                'config_sha256':manifest['config_hash_hex'], 'engine_genesis_sha256':manifest['engine_genesis_sha256'], 'mode':p['mode']}
+            routes_raw = S.encoded(S.mod('routing').build_route_plan(context, roster, LIMITS))
+            tools = {}
+            tool_raw = {}
+            for name, (origin, expected) in TOOLS.items():
+                b = reads.read(Path(origin), 16*1024**2, expected)
+                need(b.startswith(b'\x7fELF'), 'TOOL_ELF')
+                tool_raw[name] = b; tools[name] = {'path':str(dest/'bin'/name), 'sha256':expected, 'bytes':len(b)}
+            value = {'schema':contract.input_schema, 'run':str(run), **{k:context[k] for k in
+                ('run_id','manifest_sha256','generated_public_sha256','engine_genesis_sha256','mode')},
+                'sentinel_sha256':sha(sentinel_raw), 'config_hash_hex':manifest['config_hash_hex'],
+                'profile_identity':profile, 'binary_sha256':{k:r['sha256'] for k,r in manifest['binaries'].items()},
+                'route_plan':str(run/'namespace-routes.json'), 'route_plan_sha256':sha(routes_raw),
+                'build_freeze':p['references']['build_freeze'], 'tool_images':{k:v for k,v in tools.items() if k!='time'},
+                'source_sha256':{**S.PINS, **contract.extra_sources, S.SELF.name:K.BASE_SHA}, 'cpus':list(range(12))}
+            S.input_shape(value, contract); S.qualified_build(value, manifest)
+            S.route_join(value, manifest, generated, request, descriptor, configs, settings, parsed(routes_raw))
+            bench = {'schema':'cec-ironwood-namespace-benchmark-v1', 'name':p['name'], 'kind':p['kind'],
+                'run_id':p['run_id'], 'manifest_sha256':p['manifest_sha256'], 'workload':str(dest/'workload.json'),
+                'workload_sha256':p['references']['workload']['sha256'], 'driver':driver['binaries']['driver']['path'],
+                'driver_sha256':driver['binaries']['driver']['sha256'], 'driver_freeze':str(args.driver_freeze),
+                'driver_freeze_sha256':args.driver_freeze_sha256, 'network_freeze':str(args.network_freeze),
+                'network_freeze_sha256':args.network_freeze_sha256, 'cgroup_io_mode':'unavailable', 'time_image':tools['time']}
+            if p['execution'] == 'sequential':
+                bench.update(schema='cec-ironwood-sequential-namespace-benchmark-v1', execution='sequential')
+            input_raw, bench_raw = S.encoded(value), S.encoded(bench)
+            K.benchmark(bench_raw, {'input':value})
+            public_profile = S.mod('lab').profile_artifact_hashes(ROOT/'artifacts', ROOT/'Cargo.lock')
+            S.profile_shape(profile, public_profile, S.PINS['cec-lab'])
+            for name in S.PROFILE_FILES:
+                reads.read(run/'profile'/name, 8*1024**2, public_profile[name], True)
+            sentinel = parsed(sentinel_raw)
+            need(sentinel.get('schema') == 'cec-lab-run-v0' and sentinel.get('run_id') == p['run_id']
+                 and sentinel.get('canonical_path') == str(run) and manifest['sentinel_sha256'] == sha(sentinel_raw), 'SENTINEL_JOIN')
+            reads.recheck(); lease_check(); pristine(run, contract); zero_swap()
+            mkdir(dest); mkdir(dest/'bin')
+            destination_fd = open_path(dest, True)
+            destination_identity = os.fstat(destination_fd)
+            os.close(destination_fd)
+            for name, b in tool_raw.items():
+                create(dest/'bin'/name, b, 0o500)
+            create(dest/'workload.json', refs['workload'])
+            create(run/'namespace-routes.json', routes_raw)
+            S.joined_public_run(value)
+            create(dest/'input.json', input_raw); create(dest/'benchmark.json', bench_raw)
+            for name, b in tool_raw.items():
+                reads.read(dest/'bin'/name, 16*1024**2, sha(b), True)
+            for path_, b in [(dest/'workload.json', refs['workload']), (run/'namespace-routes.json', routes_raw),
+                             (dest/'input.json', input_raw), (dest/'benchmark.json', bench_raw)]:
+                reads.read(path_, 4*1024**2, sha(b), True)
+            destination_fd = open_path(dest, True)
+            try:
+                need(os.path.samestat(os.fstat(destination_fd), destination_identity), 'DESTINATION_CHANGED')
+            finally:
+                os.close(destination_fd)
+            reads.recheck(); lease_check(); zero_swap()
+            unit, argv = command(p, dest, input_raw, bench_raw)
+            result = {'schema':'cec-namespace-benchmark-preparation-result-v1', 'status':'PREPARED_NATIVE_NOT_RUN',
+                'plan_sha256':pin, 'run_id':p['run_id'], 'mode':p['mode'], 'execution':p['execution'], 'kind':p['kind'],
+                'input':str(dest/'input.json'), 'input_sha256':sha(input_raw), 'benchmark':str(dest/'benchmark.json'),
+                'benchmark_sha256':sha(bench_raw), 'controller_sha256':p['controller_sha256'],
+                'initializer_command_sha256':p['references']['initializer']['sha256'], 'references':p['references'],
+                'unit':unit, 'argv':argv, 'stop_argv':['systemctl','--user','stop',unit],
+                'stop_scope':'Only after exact MainPID/cgroup and this run owner identity are positively joined.',
+                'scope':'Preparation only; no native execution, measurement, acceptance or privacy evidence.'}
+            create(output, encoded(result)); reads.recheck(); lease_check()
+            return {'status':result['status'], 'run_id':p['run_id'], 'prepared_sha256':sha(encoded(result))}
+    finally:
+        reads.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--plan', required=True, type=Path)
+    parser.add_argument('--plan-sha256', required=True)
+    args = parser.parse_args()
+    try:
+        print(json.dumps(execute(args.plan, args.plan_sha256)))
+    except Exception:
+        # No path, private payload, foreign exception or argv interpolation.
+        print('NAMESPACE_BENCHMARK_PREPARATION_REFUSED', file=__import__('sys').stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
