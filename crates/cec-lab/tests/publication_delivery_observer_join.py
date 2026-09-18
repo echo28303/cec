@@ -4,9 +4,9 @@
 Real retained S children run the real delivery gate and forwarder classes with
 explicit public loopback endpoint substitution from the existing fixture. The
 observer executes the held original code with synthetic artifacts and clock.
-Post observations below are deliberately AFTER forwarding stop: they qualify
-terminal-record plumbing only, never live recovery or native propagation.
-The live-release seam check records that limitation explicitly.
+The live join uses an actual retained gate transition with all five forwarders
+alive; request/clock/artifacts remain synthetic. Separate after-stop tests
+qualify terminal-record plumbing only, never native propagation.
 """
 from __future__ import annotations
 
@@ -35,7 +35,8 @@ def load(name, path):
 D = load('join_delivery_fixture', ROOT / 'crates/cec-lab/tests/publication_delivery_adapter.py')
 O = load('join_observer_fixture', ROOT / 'crates/cec-lab/tests/publication_recovery_observer.py')
 A, S, M = D.A, D.S, O.M
-METRICS = {'live_recovery_qualification': 'NOT_RUN', 'native_runs': 0, 'tests': []}
+COMPONENT_COMMIT = 'a3ff0867d634e6060b24df7b107d18c3f07013e7'
+METRICS = {'native_live_recovery_qualification': 'NOT_RUN', 'native_runs': 0, 'tests': []}
 
 
 class Join(unittest.TestCase):
@@ -147,24 +148,115 @@ class Join(unittest.TestCase):
         self.assertEqual(literal_path.read_bytes(), literal)
         self.assertEqual(json.loads(literal), result['original'])
 
-    def test_live_release_evidence_seam_is_not_available(self):
+    def live_release(self, delivery, fixture):
+        release = delivery.await_release()
+        self.assertFalse(delivery.stopped)
+        self.assertEqual(delivery.results, {})
+        self.assertEqual(release['input_sha256'], delivery.input_sha)
+        self.assertEqual(release['context'], self.value['context'])
+        self.assertEqual(release['scheduled_release_ns'], fixture.value['release_ns'])
+        self.assertEqual(release['evidence_sha256'], M.sha(delivery.release_evidence))
+        evidence = S.parsed(delivery.release_evidence)
+        event = S.parsed(delivery.release_raw)
+        self.assertEqual(evidence['gate_event'], event)
+        self.assertEqual(evidence['sources'], self.value['sources'])
+        self.assertEqual(evidence['runtime_plan_sha256'], fixture.context['runtime_plan_sha256'])
+        self.assertEqual(evidence['route_plan_sha256'], fixture.context['route_plan_sha256'])
+        self.assertEqual(event['clock']['boot_id'], fixture.context['boot_id'])
+        self.assertEqual(str(event['clock']['time_namespace']), fixture.context['time_namespace'])
+        self.assertEqual(event['actual_release_ns'], release['actual_release_ns'])
+        self.assertEqual(event['context']['run_id'], fixture.context['run_id'])
+        self.assertEqual(event['context']['config_sha256'], fixture.context['config_hash'])
+        self.assertEqual(event['context']['manifest_sha256'], fixture.context['manifest_sha256'])
+        self.assertEqual(event['process']['pid'], delivery.items['v000']['child'].pid)
+        self.assertEqual(event['process']['start_ticks'], delivery.items['v000']['record']['start_ticks'])
+        self.assertEqual(delivery.require_post_readiness_failures(self.value['start_ns'])['route_indices'],
+                         self.value['route_indices'])
+        # Independent test caller mapping: the two declaration hashes and context
+        # schemas are deliberately different; no production authenticator claim.
+        self.assertNotEqual(release['input_sha256'], M.sha(fixture.raw))
+        fixture.clock.now = release['actual_release_ns']
+        fixture.ready_at += release['actual_release_ns'] - fixture.release
+        return {**release, 'input_sha256': M.sha(fixture.raw), 'context': fixture.context}
+
+    def assert_all_live(self, delivery):
+        self.assertEqual(len(delivery.items), 5)
+        for item in delivery.items.values():
+            S.owned_identity(item, True)
+            self.assertIsNone(item['child'].poll())
+            self.assertFalse(item['record'].get('reaped', False))
+
+    def test_live_release_join_retains_all_five_children_through_observation(self):
         fixture = self.observer()
         with patch.object(S, 'start_exec', side_effect=self.launch):
-            with self.session() as delivery:
+            with self.session() as delivery, fixture.observer:
                 fixture.observer.pre_release()
-                self.released()
-                self.assertTrue(all(S.owned_identity(item, True) is not False for item in delivery.items.values()))
-                # Positive check of the actual unsupported seam, not a claim that
-                # a scheduled deadline authenticates the gate's release event.
+                release = self.live_release(delivery, fixture)
+                self.assert_all_live(delivery)
+                held = delivery.release_raw, delivery.release_evidence
+                result = fixture.observer.post_release(release)
+                self.assertEqual(result['original']['status'], 'PASS')
+                self.assertEqual(result['recovery']['status'], 'PASS')
+                self.assertEqual(result['scope'], 'availability_only_no_finality')
+                self.assertEqual(len(fixture.calls), 48)
+                self.assert_all_live(delivery)
                 self.assertEqual(delivery.results, {})
-                self.assertTrue(all('actual_release_ns' not in S.parsed(raw) for raw in delivery.ready.values()))
-                self.assertEqual(list(self.directory.glob('delivery-*-result.json')), [])
-                (self.directory / 'live-release-seam.json').write_bytes(M.encoded({
-                    'status': 'BLOCKED', 'code': 'NO_RETAINED_LIVE_RELEASE_EVENT',
-                    'retained_children_live': 5, 'observer_state': fixture.observer.state,
-                    'scheduled_release_ns': self.value['release_ns'],
-                    'native_recovery': 'NOT_RUN', 'post_release_called': False}))
-        self.assertEqual(fixture.observer.state, 'PRE_DONE')
+                (self.directory / 'live-release-join.json').write_bytes(M.encoded({
+                    'status': 'PASS', 'scope': 'public_synthetic_component_only',
+                    'retained_children_live_before_and_after_observation': 5,
+                    'observer_state': fixture.observer.state, 'authenticated_release': release,
+                    'native_recovery': 'NOT_RUN'}))
+        self.assertTrue(delivery.stopped)
+        self.assertEqual((delivery.release_raw, delivery.release_evidence), held)
+        self.assertTrue(all(row['identity_absent'] for row in delivery.census))
+        self.assertEqual(S.parsed(delivery.results['v000'])['gate']['actual_release_ns'],
+                         release['actual_release_ns'])
+
+    def test_live_source_mismatch_prevents_observer_and_aborts_children(self):
+        fixture = self.observer()
+        self.behavior = 'wrong-release-source'
+        with patch.object(S, 'start_exec', side_effect=self.launch), self.assertRaisesRegex(
+                A.Failure, 'DELIVERY_RELEASE_EVENT_IDENTITY'):
+            with self.session() as delivery, fixture.observer:
+                fixture.observer.pre_release()
+                self.live_release(delivery, fixture)
+                self.fail('untrusted release reached observer')
+        self.assertEqual(len(fixture.calls), 16)
+        self.assertEqual(fixture.observer.report['original']['status'], 'NOT_RUN')
+        self.assertTrue(all(item['record']['reaped'] for item in S.OWNED))
+
+    def test_missing_live_event_deadline_prevents_observer_and_aborts_children(self):
+        fixture = self.observer()
+        self.behavior = 'missing-release'
+        self.value['end_ns'] = self.value['release_ns'] + 500_000_000
+        with patch.object(S, 'start_exec', side_effect=self.launch), self.assertRaises(S.Failure):
+            with self.session() as delivery, fixture.observer:
+                fixture.observer.pre_release()
+                delivery.await_release()
+                self.fail('missing release reached observer')
+        self.assertEqual(len(fixture.calls), 16)
+        self.assertEqual(fixture.observer.report['original']['status'], 'NOT_RUN')
+        self.assertTrue(all(item['record']['reaped'] for item in S.OWNED))
+
+    def test_duplicate_live_event_rejects_composition_even_after_observer_pass(self):
+        fixture = self.observer()
+        self.behavior = 'duplicate-release'
+        with patch.object(S, 'start_exec', side_effect=self.launch), self.assertRaisesRegex(
+                A.Failure, 'DELIVERY_RESULT_FIELDS'):
+            with self.session() as delivery, fixture.observer:
+                fixture.observer.pre_release()
+                release = self.live_release(delivery, fixture)
+                self.assert_all_live(delivery)
+                result = fixture.observer.post_release(release)
+                self.assertEqual(result['original']['status'], 'PASS')
+                self.assert_all_live(delivery)
+        self.assertFalse(delivery.stopped)
+        self.assertEqual(fixture.observer.report['recovery']['status'], 'PASS')
+        self.assertTrue(all(item['record']['reaped'] for item in S.OWNED))
+        (self.directory / 'duplicate-composition-rejected.json').write_bytes(M.encoded({
+            'status': 'FAIL', 'code': 'DELIVERY_RESULT_FIELDS',
+            'original_availability': 'PASS', 'recovery_availability': 'PASS',
+            'composition_accepted': False, 'native_recovery': 'NOT_RUN'}))
 
     def test_request_cancellation_aborts_all_retained_children(self):
         fixture = self.observer()
@@ -223,6 +315,7 @@ class Join(unittest.TestCase):
                     fixture.observer.pre_release()
                 self.assertEqual(len(fixture.calls), 0,
                     'Closed observer must fail before creating a scope or issuing requests')
+                self.released()
 
 
 if __name__ == '__main__':
@@ -237,6 +330,7 @@ if __name__ == '__main__':
     after = D.F.checked_resources(D.RESOURCES)
     children = Path(f'/proc/self/task/{os.getpid()}/children').read_text().strip()
     report = {'schema': 'cec-publication-delivery-observer-join-tests-v1', 'scope': __doc__,
+        'tested_component_commit': COMPONENT_COMMIT,
         'tests_run': result.testsRun, 'failures': len(result.failures), 'errors': len(result.errors),
         'metrics': METRICS, 'synthetic_request_calls': O.TEST_METRICS['request_calls'],
         'original_invocations': sum(row['original_invocations'] for row in METRICS['tests']),
@@ -245,7 +339,9 @@ if __name__ == '__main__':
         'direct_children': children, 'pid': os.getpid(), 'start_ticks': S.process(os.getpid())['start_ticks'],
         'resources': D.RESOURCES,
         'sources': {str(path.relative_to(ROOT)): M.sha(path.read_bytes()) for path in
-            [Path(__file__), ROOT / 'scripts/cec-publication-delivery-adapter.py',
+            [Path(__file__), ROOT / 'scripts/cec-net-delivery-gate.py',
+             ROOT / 'crates/cec-lab/tests/publication_availability.py',
+             ROOT / 'scripts/cec-publication-delivery-adapter.py',
              ROOT / 'scripts/cec-publication-recovery-observer.py',
              ROOT / 'crates/cec-lab/tests/publication_delivery_adapter.py',
              ROOT / 'crates/cec-lab/tests/publication_recovery_observer.py']}}
