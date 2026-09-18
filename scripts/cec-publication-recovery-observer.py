@@ -49,7 +49,7 @@ import time
 import types
 
 ORIGINAL_SHA256 = '10bb587e5924850ff0be8c474386c502f797772779828e089fbb8f81edf725cb'
-DELIVERY_SHA256 = '868479b2bab11e1bf0eab7311c2fb43b5d1c6b69bee138a7e77739f93ef1a84b'
+DELIVERY_SHA256 = '67db0f6a5b51f7e2dd5f3b7fa92f81c5e3334fb0f8045d0a3e39f6d703992840'
 ROLES = ('v000', 'v001', 'v002', 'v003')
 KINDS = ('payment', 'reservation_certificate', 'publish_vote', 'receipt')
 NS = 10**9
