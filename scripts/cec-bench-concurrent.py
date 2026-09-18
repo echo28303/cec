@@ -39,7 +39,7 @@ OWNERSHIP_SHA = 'fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1
 RAM_ONLY_SHA = '02e195c7c7c73809277ff6ebbda04a5ac59ef3b06a69301e4788292575f06228'
 STORAGE_SAMPLER_SHA = 'fa39304d510e1ba0de55cf4e706c482a8d8bd3b10a7c8423029217c86ee1f77d'
 NETWORK_ACCOUNTING_SOURCE = 'scripts/cec-bench-network.py'
-NETWORK_ACCOUNTING_SHA = '0f91a83af1865647efebeaec8f083cd1f185d5ba17e51ee351fe71314eaa8816'
+NETWORK_ACCOUNTING_SHA = 'be303a6db26e509639b76ed5d6b77d59f68251bfea4b1899d95f1fa691f3d561'
 NETWORK_ROUTING_SOURCE = 'scripts/cec-net-routing.py'
 NETWORK_ROUTING_SHA = 'e6d976a106c25c942d4cbb09b9e79dbb10ecf47e464ae29aceba816178a47fda'
 DRIVER_REUSE_PARENT_SHA = 'e301bdd1ff24bf1d38c69f22c0d9404c06ac95983372e2ffab67431c73fb1d89'
@@ -86,13 +86,54 @@ def sha(path):
 
 def load_network_accounting():
     path = ROOT / NETWORK_ACCOUNTING_SOURCE
-    require(not path.is_symlink() and sha(path) == NETWORK_ACCOUNTING_SHA,
-            'REVIEWED_NETWORK_ACCOUNTING_CHANGED')
+    # Hash and execute the same held bytes. Never authenticate one pathname
+    # read and let importlib reopen a potentially replaced source file.
+    raw = reviewed_source(path, NETWORK_ACCOUNTING_SHA)
     spec = importlib.util.spec_from_file_location('cec_bench_concurrent_network', path)
     value = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(value)
+    exec(compile(raw, str(path), 'exec'), value.__dict__)
     require(value.ROUTING_SHA256 == NETWORK_ROUTING_SHA, 'REVIEWED_NETWORK_ROUTING_CHANGED')
     return value
+
+
+def reviewed_source(path, expected):
+    """Bounded stable source read, rejecting symlinks in every component."""
+    path = Path(path)
+    require(path.is_absolute() and '..' not in path.parts, 'REVIEWED_SOURCE_PATH')
+    directory, fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC), None
+    def identity(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    try:
+        for part in path.parent.parts[1:]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            dir_fd=directory)
+            os.close(directory)
+            directory = child
+        parent = os.fstat(directory)
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     dir_fd=directory)
+        before = os.fstat(fd)
+        require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+                and before.st_nlink == 1 and 0 < before.st_size <= MAX_PUBLIC_JSON,
+                'REVIEWED_SOURCE_FILE')
+        chunks, remaining = [], before.st_size
+        while remaining:
+            chunk = os.read(fd, min(remaining, 65536))
+            require(chunk, 'REVIEWED_SOURCE_CHANGED')
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b''.join(chunks)
+        named_parent = path.parent.stat(follow_symlinks=False)
+        require(not os.read(fd, 1) and identity(before) == identity(os.fstat(fd))
+                == identity(os.stat(path.name, dir_fd=directory, follow_symlinks=False))
+                and (parent.st_dev, parent.st_ino) == (named_parent.st_dev, named_parent.st_ino)
+                and hashlib.sha256(raw).hexdigest() == expected, 'REVIEWED_SOURCE_CHANGED')
+        return raw
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(directory)
 
 
 def pairs(items):
@@ -1432,7 +1473,9 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
         roster = network_module.expected_processes(records, network_context['freezes']['binary_sha256'])
         clock = {'boot_id': text(Path('/proc/sys/kernel/random/boot_id')),
                  'clock_name': 'CLOCK_MONOTONIC', 'time_namespace': os.stat('/proc/self/ns/time').st_ino}
-        network_state = network_module.begin(private, binding, roster, clock)
+        network_state = network_module.begin(private, binding, roster, clock,
+            expected_route_plan=network_context.get('route_plan'),
+            expected_namespaces=network_context.get('namespaces'))
     last_metric_finished = None
     sampler_module = load_storage_sampler()
     def take_sample(phase):

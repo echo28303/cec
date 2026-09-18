@@ -94,6 +94,48 @@ class Fixtures(unittest.TestCase):
 
 
 class InputsAndResources(Fixtures):
+    def test_network_loader_executes_exact_held_bytes_after_path_replacement(self):
+        raw = "ROUTING_SHA256 = '" + load.NETWORK_ROUTING_SHA + "'\nPUBLIC_VALUE = 1\n"
+        path = self.put('scripts/cec-bench-network.py', raw)
+        wanted = load.sha(path)
+        reader = load.reviewed_source
+        def replace_after_read(source, expected):
+            held = reader(source, expected)
+            self.put('replacement.py', "raise RuntimeError('PUBLIC_UNREVIEWED_SOURCE')\n").replace(source)
+            return held
+        with patch.object(load, 'ROOT', self.base), patch.object(load, 'NETWORK_ACCOUNTING_SHA', wanted), \
+             patch.object(load, 'reviewed_source', replace_after_read):
+            self.assertEqual(load.load_network_accounting().PUBLIC_VALUE, 1)
+        self.assertNotEqual(load.sha(path), wanted)
+
+    def test_reviewed_source_refuses_links_fifo_hash_change_and_read_replacement(self):
+        path = self.put('source.py', 'PUBLIC_VALUE = 1\n')
+        wanted = load.sha(path)
+        self.assertEqual(load.reviewed_source(path, wanted), path.read_bytes())
+        self.expect('REVIEWED_SOURCE_CHANGED', load.reviewed_source, path, '0' * 64)
+        link = self.base / 'link.py'
+        link.symlink_to(path)
+        with self.assertRaises(OSError):
+            load.reviewed_source(link, wanted)
+        directory_link = self.base / 'linked'
+        directory_link.symlink_to(self.base, target_is_directory=True)
+        with self.assertRaises(OSError):
+            load.reviewed_source(directory_link / 'source.py', wanted)
+        fifo = self.base / 'fifo.py'
+        os.mkfifo(fifo, 0o600)
+        self.expect('REVIEWED_SOURCE_FILE', load.reviewed_source, fifo, wanted)
+        real_read = os.read
+        replaced = False
+        def replace_while_reading(fd, maximum):
+            nonlocal replaced
+            raw = real_read(fd, maximum)
+            if raw and not replaced:
+                replaced = True
+                self.put('new.py', 'PUBLIC_VALUE = 2\n').replace(path)
+            return raw
+        with patch.object(load.os, 'read', replace_while_reading):
+            self.expect('REVIEWED_SOURCE_CHANGED', load.reviewed_source, path, wanted)
+
     def test_available_ram_requires_the_full_cap_plus_host_headroom(self):
         boundary = (load.MEMORY + 16 * 1024**3) // 1024
         path = self.put('meminfo', f'MemAvailable: {boundary} kB\n')

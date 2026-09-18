@@ -24,8 +24,8 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT.parent / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', 'd0c1633aa8b91f1f6bd86c5b400dd973585f39231c96a8bd2a0f4b05a0a0c86d'),
-    'network': ('scripts/cec-bench-network.py', '0f91a83af1865647efebeaec8f083cd1f185d5ba17e51ee351fe71314eaa8816'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', '5db91c81ebf0e557560777479bf3e3087fc78e3c734b6787a6af498da651ad85'),
+    'network': ('scripts/cec-bench-network.py', 'be303a6db26e509639b76ed5d6b77d59f68251bfea4b1899d95f1fa691f3d561'),
     'summary': ('scripts/cec-benchmark-summary.py', '25b4881d39f14103999d31c638b686c659a634e5772a0b157c7955d2c719b721'),
     'load_summary': ('scripts/cec-load-summary.py', 'd7c01d802162b91bd981f0c9cfefe46346c5a5a06dd07efb0a7b512784269f4c'),
     'load_export': ('scripts/cec-load-export.py', 'cfb7cf9b66ff0b223fb31dad055954f9af6a839eb067d6ea7fccc89933542c36'),
@@ -39,14 +39,56 @@ TEMPLATE_SHA = '21ebcb29004d5ab4b5c88fe2718849888d64e7cbe420191df41087d1f19049f6
 def module(name):
     relative, wanted = PINS[name]
     path = ROOT / relative
-    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != wanted:
-        raise ValueError('REVIEWED_EXPORT_DEPENDENCY_CHANGED')
+    # Bootstrap from the same held supervisor bytes that were hashed. All
+    # subsequent modules use its bounded no-follow reader, without reopening.
+    if name == 'supervisor':
+        if not path.is_absolute() or '..' in path.parts:
+            raise ValueError('REVIEWED_EXPORT_DEPENDENCY_PATH')
+        directory, fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC), None
+        def identity(info):
+            return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+                    info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        try:
+            for part in path.parent.parts[1:]:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                dir_fd=directory)
+                os.close(directory)
+                directory = child
+            parent = os.fstat(directory)
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         dir_fd=directory)
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                    or before.st_nlink != 1 or not 0 < before.st_size <= 16 * 1024**2):
+                raise ValueError('REVIEWED_EXPORT_DEPENDENCY_FILE')
+            chunks, remaining = [], before.st_size
+            while remaining:
+                chunk = os.read(fd, min(remaining, 65536))
+                if not chunk:
+                    raise ValueError('REVIEWED_EXPORT_DEPENDENCY_CHANGED')
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b''.join(chunks)
+            named_parent = path.parent.stat(follow_symlinks=False)
+            if (os.read(fd, 1) or identity(before) != identity(os.fstat(fd))
+                    or identity(before) != identity(os.stat(path.name, dir_fd=directory, follow_symlinks=False))
+                    or (parent.st_dev, parent.st_ino) != (named_parent.st_dev, named_parent.st_ino)
+                    or hashlib.sha256(raw).hexdigest() != wanted):
+                raise ValueError('REVIEWED_EXPORT_DEPENDENCY_CHANGED')
+        finally:
+            if fd is not None:
+                os.close(fd)
+            os.close(directory)
+    else:
+        raw = MODULES['supervisor'].reviewed_source(path, wanted)
     spec = importlib.util.spec_from_file_location('cec_concurrent_export_' + name, path)
     value = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(value)
+    exec(compile(raw, str(path), 'exec'), value.__dict__)
+    MODULES[name] = value
     return value
 
 
+MODULES = {}
 S, A, H, L, E, M, C, N = [module(name) for name in PINS]
 require, Failure = H.require, H.Invalid
 keys, integer, boolean, digest_value, sequence = H.keys, H.integer, H.boolean, H.digest_value, H.sequence
@@ -936,7 +978,8 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
                 'native_storage_observations')
     if version == 'cec-concurrent-resource-observations-v6':
         keys(value, (*required, 'network_accounting'))
-        network_accounting = A.sanitize(value['network_accounting'])
+        network_accounting = A.sanitize(value['network_accounting'],
+            expected_operators=[row['operator_id'] for row in manifest['validators']])
         require(network_accounting['binding']['run_id'] == manifest['run_id']
                 and network_accounting['binding']['mode'] == manifest['mode']
                 and network_accounting['binding']['manifest_sha256'] == supervisor['manifest_sha256']
@@ -944,6 +987,10 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
                 and network_accounting['binding']['profile_id_hex'] == manifest['profile_id_hex']
                 and network_accounting['binding']['engine_genesis_sha256'] == manifest['engine_genesis_sha256'],
                 'NETWORK_ACCOUNTING_EXPORT_CONTEXT')
+        require(network_accounting['binding']['generated_public_sha256']
+                    == digest_value(manifest['immutable_files_sha256']['generated-public.json'])
+                and network_accounting['binding']['freeze_sha256'] == A.digest(supervisor['freezes']),
+                'NETWORK_ACCOUNTING_EXPORT_ARTIFACT_BINDING')
     else:
         keys(value, required)
         require(version == 'cec-concurrent-resource-observations-v5', 'RESOURCE_CONTEXT')
@@ -1003,6 +1050,23 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
         samples.append(row)
     storage_observations, compaction = storage_dataset(value['storage_observations'], value['node_metric_observations'],
         supervisor, lifecycle, samples, manifest, storage_inputs)
+    if network_accounting['interface_interval'] is not None:
+        # The network uses absolute CLOCK_MONOTONIC readings; the validated
+        # storage stream retains this supervisor's origin and driver markers.
+        # Join them instead of accepting an internally consistent shifted
+        # interval. No time-namespace identity is inferred from a boot UUID.
+        origin = M.u64(storage_observations['clock']['origin_monotonic_ns'])
+        expected_boundaries = {}
+        for name in ('driver_started_ns', 'driver_finished_ns'):
+            require(storage_observations[name] is not None, 'NETWORK_ACCOUNTING_DRIVER_CLOCK_BINDING')
+            absolute = origin + M.u64(storage_observations[name])
+            require(absolute <= M.U64_MAX, 'NETWORK_ACCOUNTING_DRIVER_CLOCK_BINDING')
+            expected_boundaries[name] = absolute
+        network_clock = network_accounting['interface_interval']['clock']
+        require(network_accounting['collection_boundaries_ns'] == expected_boundaries
+                and (network_clock is None or network_clock['boot_id']
+                     == storage_observations['clock']['process']['boot_id']),
+                'NETWORK_ACCOUNTING_DRIVER_CLOCK_BINDING')
     native_observations, native_activity = native_storage_dataset(value['native_storage_observations'], storage_observations,
         supervisor, lifecycle, samples, manifest, storage_inputs)
     expected_contexts = storage_contexts(manifest, storage_inputs['generated_public'])

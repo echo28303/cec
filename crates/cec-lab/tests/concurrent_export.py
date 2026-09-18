@@ -863,17 +863,68 @@ class ConcurrentExport(unittest.TestCase):
         resources, supervisor = copy.deepcopy(fixture[6]), copy.deepcopy(fixture[2])
         manifest = fixture[0].manifest
         supervisor['manifest_sha256'] = fixture[0].manifest_hash
+        supervisor['freezes'] = copy.deepcopy(fixture[3])
         binding = {'run_id': manifest['run_id'], 'mode': manifest['mode'],
-            'manifest_sha256': fixture[0].manifest_hash, 'generated_public_sha256': 'b' * 64,
+            'manifest_sha256': fixture[0].manifest_hash,
+            'generated_public_sha256': manifest['immutable_files_sha256']['generated-public.json'],
             'config_sha256': manifest['config_hash_hex'], 'profile_id_hex': manifest['profile_id_hex'],
-            'engine_genesis_sha256': manifest['engine_genesis_sha256'], 'freeze_sha256': 'c' * 64}
+            'engine_genesis_sha256': manifest['engine_genesis_sha256'],
+            'freeze_sha256': X.A.digest(supervisor['freezes'])}
         resources['schema'] = 'cec-concurrent-resource-observations-v6'
         resources['network_accounting'] = X.A.incomplete(binding, 'NETWORK_ACCOUNTING_REQUEST_ABSENT')
         result = self.project(fixture, resources, supervisor)
         self.assertEqual(result['network_accounting']['status'], 'INCOMPLETE')
         self.assertIsNone(result['network_accounting']['whole_participant_veth'])
+        for field in ('generated_public_sha256', 'freeze_sha256'):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(resources)
+                changed['network_accounting']['binding'][field] = 'd' * 64
+                self.expect('NETWORK_ACCOUNTING_EXPORT_ARTIFACT_BINDING', self.project, fixture, changed, supervisor)
         resources['network_accounting']['binding']['profile_id_hex'] = 'd' * 64
         self.expect('NETWORK_ACCOUNTING_EXPORT_CONTEXT', self.project, fixture, resources, supervisor)
+
+    def test_network_counter_window_and_boot_are_bound_to_recorded_driver(self):
+        fixture = self.fixture()
+        resources, supervisor = copy.deepcopy(fixture[6]), copy.deepcopy(fixture[2])
+        manifest = fixture[0].manifest
+        supervisor['manifest_sha256'], supervisor['freezes'] = fixture[0].manifest_hash, copy.deepcopy(fixture[3])
+        binding = {'run_id': manifest['run_id'], 'mode': manifest['mode'],
+            'manifest_sha256': fixture[0].manifest_hash,
+            'generated_public_sha256': manifest['immutable_files_sha256']['generated-public.json'],
+            'config_sha256': manifest['config_hash_hex'], 'profile_id_hex': manifest['profile_id_hex'],
+            'engine_genesis_sha256': manifest['engine_genesis_sha256'],
+            'freeze_sha256': X.A.digest(supervisor['freezes'])}
+        public = module('cec_export_network_public_fixture', 'crates/cec-lab/tests/net_routing.py')
+        _, roster, limits = public.inputs()
+        plan = X.A.ROUTING.build_route_plan({name: binding[name] for name in X.A.ROUTING.CONTEXT_KEYS}, roster, limits)
+        before, after = public.snapshots(plan)
+        for rows, start in ((before, NS), (after, 52 * NS)):
+            for row in rows.values():
+                row['clock']['boot_id'] = BOOT
+                row['start_ns'], row['end_ns'] = start, start + 100
+        interval = X.A.ROUTING.project_interval(plan, before, after)
+        binding['route_plan_sha256'] = X.A.digest(plan)
+        network = X.A.incomplete(binding, 'CONTROLLER_COLLECTION_FAILED',
+            request_sha256='c' * 64, route_plan_sha256=binding['route_plan_sha256'])
+        network.update(status='COMPLETE', failure_codes=[], interface_interval=interval,
+            collection_boundaries_ns={'driver_started_ns': 3900000000, 'driver_finished_ns': 51 * NS})
+        for name in ('whole_participant_veth', 'whole_validator_veth', 'client_veth'):
+            network[name] = copy.deepcopy(interval[name])
+        resources.update(schema='cec-concurrent-resource-observations-v6', network_accounting=network)
+        self.assertEqual(self.project(fixture, resources, supervisor)['network_accounting']['status'], 'COMPLETE')
+        for mutation in ('window', 'boot'):
+            changed = copy.deepcopy(resources)
+            value = changed['network_accounting']
+            if mutation == 'window':
+                for key in value['collection_boundaries_ns']:
+                    value['collection_boundaries_ns'][key] += 1
+                for row in value['interface_interval']['participant_intervals_ns'].values():
+                    for key in ('before', 'after'):
+                        row[key] = [number + 1 for number in row[key]]
+            else:
+                value['interface_interval']['clock']['boot_id'] = '12345678-1234-1234-1234-123456789abc'
+            with self.subTest(mutation=mutation):
+                self.expect('NETWORK_ACCOUNTING_DRIVER_CLOCK_BINDING', self.project, fixture, changed, supervisor)
 
     def test_unavailable_health_and_ready_false_do_not_suppress_metrics(self):
         fixture = self.fixture(); resources = copy.deepcopy(fixture[6])
