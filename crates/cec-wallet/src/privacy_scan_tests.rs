@@ -8,13 +8,16 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Component, PathBuf},
 };
+
+#[path = "privacy_scan_publication.rs"]
+mod publication;
 
 const MAX_FILE: usize = 64 * 1024 * 1024;
 const MAX_WALLET_CIPHER: usize = secret_store::MAX_SECRET_BYTES + 1024 * 1024;
@@ -143,18 +146,16 @@ struct Inputs {
     run_id: String,
     manifest: Value,
     files: Vec<(PathBuf, Id)>,
+    publication: Option<publication::Authorization>,
 }
 impl Inputs {
     fn load(path: &Path) -> ScanResult<Self> {
         private(path, false)?;
-        let plan: Plan = check(
-            serde_json::from_slice(&Zeroizing::new(read(path, 64 * 1024)?)),
-            "INVALID_PRIVATE_SCAN_PLAN",
-        )?;
+        let plan_raw = Zeroizing::new(read(path, 64 * 1024)?);
+        let plan_hash = Sha256::digest(plan_raw.as_slice()).into();
+        let (plan, publication_scope) = publication::parse_plan(&plan_raw)?;
         need(
-            plan.schema == "cec-wallet-privacy-scan-plan-v1"
-                && !plan.wallets.is_empty()
-                && plan.wallets.len() <= 16,
+            !plan.wallets.is_empty() && plan.wallets.len() <= 16,
             "PRIVATE_SCAN_PLAN_LIMIT",
         )?;
         let root = check(
@@ -313,7 +314,13 @@ impl Inputs {
                 }
             }
         }
+        let publication = publication_scope
+            .map(|scope| {
+                publication::Authorization::load(scope, &root, &plan, &manifest, path, plan_hash)
+            })
+            .transpose()?;
         Ok(Self {
+            publication,
             plan,
             run_id,
             manifest,
@@ -641,6 +648,8 @@ struct PublicResult {
     verified_height: u64,
     wallet_histories_unchanged: bool,
     exclusions: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication_fixture_scope: Option<&'static str>,
 }
 fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
     let inputs = Inputs::load(plan_path)?;
@@ -686,8 +695,21 @@ fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
     for source in &inputs.plan.wallets {
         wallet_matchers(&mut matchers, source, ledger, &genesis.crypto())?;
     }
+    if let Some(auth) = &inputs.publication {
+        auth.recheck()?;
+        wallet_matchers(&mut matchers, &auth.source, ledger, &genesis.crypto())?;
+        auth.recheck()?;
+    }
     let mut result = PublicResult {
-        schema: "cec-wallet-privacy-scan-result-v1",
+        publication_fixture_scope: inputs
+            .publication
+            .as_ref()
+            .map(|_| "closed_publication_fixture_fork_wallet_pending_operations_and_owned_notes"),
+        schema: if inputs.publication.is_some() {
+            "cec-wallet-privacy-scan-result-v2"
+        } else {
+            "cec-wallet-privacy-scan-result-v1"
+        },
         status: "PASS",
         run_id: inputs.run_id,
         export_report_sha256: inputs.plan.export_report_sha256.clone(),
@@ -732,6 +754,12 @@ fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
             break;
         }
     }
+    if let Some(auth) = &inputs.publication {
+        auth.recheck()?;
+        result
+            .exclusions
+            .push("prefork_encrypted_backup_not_separately_decrypted_bytes_held_unchanged");
+    }
     let bytes = check(serde_json::to_vec_pretty(&result), "PUBLIC_RESULT_ENCODING")?;
     let mut output = check(
         OpenOptions::new()
@@ -757,6 +785,24 @@ fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
         .and_then(|f| f.sync_all()),
         "PUBLIC_RESULT_IO",
     )?;
+    if let Some(auth) = &inputs.publication
+        && let Err(error) = auth.recheck()
+    {
+        // This descriptor is the new result created above, never an input.
+        // A late authorization failure must not leave our PASS receipt.
+        result.status = "FAIL";
+        result.wallet_histories_unchanged = false;
+        let failed = check(serde_json::to_vec_pretty(&result), "PUBLIC_RESULT_ENCODING")?;
+        check(
+            output
+                .set_len(0)
+                .and_then(|_| output.rewind())
+                .and_then(|_| output.write_all(&failed))
+                .and_then(|_| output.sync_all()),
+            "PUBLIC_RESULT_IO",
+        )?;
+        return Err(error);
+    }
     if let Some(index) = result.failed_public_file_index {
         println!("WALLET_PRIVACY_MATCH_PUBLIC_FILE_INDEX={index}");
     } else {
