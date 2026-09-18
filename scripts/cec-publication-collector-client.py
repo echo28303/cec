@@ -46,6 +46,10 @@ def add_secondary(primary, error):
     return primary
 
 
+def inode_identity(info):
+    return info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink
+
+
 def result_shape(value, step, tx):
     need(step in STEPS and type(value) is dict, 'COLLECTOR_WALLET_RESULT_KIND')
     if step in STEPS[:2]:
@@ -82,6 +86,8 @@ def config_for(base, run, step):
          and config['expected_config_hash'] == run.manifest['config_hash_hex']
          and type(config['proof_threads']) is int and config['proof_threads'] == 1,
          'COLLECTOR_WALLET_CONFIG_SHAPE')
+    need(type(run.manifest['validators']) is list and len(run.manifest['validators']) == 4,
+         'COLLECTOR_WALLET_N4_ROSTER')
     roles = {row['operator_id']:row for row in run.manifest['validators']}
     need(set(roles) == {'v000','v001','v002','v003'}
          and config['api_address'] == roles['v000']['api_address'], 'COLLECTOR_WALLET_ORIGINAL_ENDPOINT')
@@ -96,6 +102,7 @@ class WalletClient:
     """Single-owner, four-command sequence; no implicit retry or new payment."""
     def __init__(self, base, run, lease, holder, net_fd, user_fd, seed, request_ref):
         need(base.CONTRACT.kind == 'publication' and base.RUN is run
+             and type(lease) is base.HeldRunLease
              and run.path == lease.path and type(seed) is dict
              and digest(seed.get('tx_id_hex')) and digest(seed.get('payment_sha256'))
              and digest(seed.get('payment_request_sha256')),
@@ -105,8 +112,13 @@ class WalletClient:
         self.tx, self.payment_sha = seed['tx_id_hex'], seed['payment_sha256']
         self.pid, self.thread = os.getpid(), threading.get_ident()
         self.sequence, self.failed = 0, False
-        self.directory = base.DIRECTORY/'collector-wallet'
+        self.pending_result = None
+        self.root = base.DIRECTORY
+        base.private_dir(self.root)
+        self.root_identity = inode_identity(self.root.lstat())[:4]
+        self.directory = self.root/'collector-wallet'
         self.directory.mkdir(mode=0o700)
+        self.directory_identity = inode_identity(self.directory.lstat())[:4]
         self.payment = base.DIRECTORY/'publication-artifacts/exact-payment.bin'
         self.request = base.DIRECTORY/'publication-artifacts/collector-payment-request.json'
         need(type(request_ref) is dict and set(request_ref) == {'path','sha256'}
@@ -120,7 +132,9 @@ class WalletClient:
              and run.manifest['binaries']['wallet']['sha256'] == base.PLAN['input']['binary_sha256']['wallet'],
              'COLLECTOR_WALLET_IMAGE')
         self.binary_sha = base.PLAN['input']['binary_sha256']['wallet']
+        need(digest(self.binary_sha), 'COLLECTOR_WALLET_IMAGE')
         self.namespace = self.check()
+        self.sender_state = self.retry_state()
 
     def check(self):
         b = self.base
@@ -128,6 +142,17 @@ class WalletClient:
              and b.RUN is self.run and b.CONTRACT.kind == 'publication'
              and b.encoded(b.PLAN) == self.runtime_raw and b.encoded(self.run.manifest) == self.manifest_raw,
              'COLLECTOR_WALLET_OWNER_OR_CONTEXT_CHANGED')
+        need(b.DIRECTORY == self.root and inode_identity(self.root.lstat())[:4] == self.root_identity
+             and self.directory == self.root/'collector-wallet'
+             and inode_identity(self.directory.lstat())[:4] == self.directory_identity
+             and self.payment == self.root/'publication-artifacts/exact-payment.bin'
+             and self.request == self.root/'publication-artifacts/collector-payment-request.json',
+             'COLLECTOR_WALLET_DIRECTORY_CHANGED')
+        b.private_dir(self.root); b.private_dir(self.directory)
+        need(b.PLAN['input']['run'] == str(self.run.path)
+             and b.PLAN['input']['run_id'] == self.run.manifest['run_id']
+             and b.PLAN['input']['manifest_sha256'] == self.run.manifest_hash,
+             'COLLECTOR_WALLET_RUN_CONTEXT')
         self.lease.assert_held(self.run)
         b.own_role('bridge')
         observed = b._namespace_holder('client',self.holder,self.net_fd,self.user_fd)
@@ -140,6 +165,8 @@ class WalletClient:
              and type(request['address']) is str and len(request['address']) <= 512
              and request['address'].startswith('cec0:')
              and type(request['amount']) is int and request['amount'] == 40, 'COLLECTOR_WALLET_PRIVATE_REQUEST')
+        if hasattr(self, 'sender_state'):
+            need(self.retry_state() == self.sender_state, 'COLLECTOR_WALLET_RETRY_MUTATED_HISTORY')
         b.remaining()
         return observed
 
@@ -155,10 +182,24 @@ class WalletClient:
         # consumed attempt. Even a failure before child creation poisons this
         # instance; the coordinator still owns every retained cleanup handle.
         try:
-            return self._invoke(step, deadline_ns)
-        except BaseException:
+            b = self.base
+            need(type(deadline_ns) is int and b.now_ns() < deadline_ns <= b.PLAN['work_deadline_ns']
+                 and (b.CALL_DEADLINE_NS is None or deadline_ns <= b.CALL_DEADLINE_NS),
+                 'COLLECTOR_WALLET_SEQUENCE_OR_DEADLINE')
+            with b.deadline_scope(deadline_ns):
+                result = self._invoke(step, deadline_ns)
+        except BaseException as primary:
             self.failed = True
+            try:
+                if self.base.DRIVER_COMMON is None:
+                    self.rollback_result(primary)
+                else:
+                    self.base.DRIVER_COMMON.cleanup_guard(lambda: self.rollback_result(primary))()
+            except BaseException as secondary:
+                add_secondary(primary,secondary)
             raise
+        self.pending_result = None
+        return result
 
     def _invoke(self, step, deadline_ns):
         b = self.base
@@ -218,5 +259,77 @@ class WalletClient:
             'child':{key:item['record'][key] for key in ('pid','start_ticks','exit_code','reaped','identity_absent')},
             'result':result,'original_sender_history_unchanged':True if opaque_before is not None else None,
             'scope':'Exact pending-byte submission/admission or independent native recipient verification; no worker-instruction claim.'}
-        b.new_file(self.directory/(step+'-result.json'),b.encoded(row,MAX_RESULT))
+        self.publish_result(step, b.encoded(row,MAX_RESULT))
         return row
+
+    def publish_result(self, step, raw):
+        """Create-only bounded receipt; failed publication cannot leave our row.
+
+        Acquired descriptors are retained through cancellation and all closes
+        are attempted. Rollback removes only the exact inode we created.
+        """
+        b = self.base
+        path = self.directory/(step+'-result.json')
+        state = {'directory_fd':None, 'file_fd':None, 'created':None}
+        primary = None
+        def guarded(operation):
+            return operation() if b.DRIVER_COMMON is None else b.DRIVER_COMMON.cleanup_guard(operation)()
+        def acquire():
+            state['directory_fd'] = os.open(self.directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+            need(inode_identity(os.fstat(state['directory_fd']))[:4] == self.directory_identity,
+                 'COLLECTOR_WALLET_DIRECTORY_CHANGED')
+            state['file_fd'] = os.open(path.name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,
+                                      0o400,dir_fd=state['directory_fd'])
+            state['created'] = inode_identity(os.fstat(state['file_fd']))
+            self.pending_result = (path,self.directory_identity,state['created'])
+        # Transfer ownership before close; never retry an uncertain descriptor.
+        def close_all():
+            nonlocal primary
+            if state['created'] is None and state['file_fd'] is not None:
+                try:
+                    state['created'] = inode_identity(os.fstat(state['file_fd']))
+                    self.pending_result = (path,self.directory_identity,state['created'])
+                except BaseException as error: primary = add_secondary(primary,error)
+            for key in ('file_fd','directory_fd'):
+                fd,state[key] = state[key],None
+                if fd is not None:
+                    try: os.close(fd)
+                    except BaseException as error: primary = add_secondary(primary,error)
+        try:
+            guarded(acquire)
+            view = memoryview(raw)
+            while view:
+                b.remaining()
+                count = os.write(state['file_fd'],view)
+                need(count > 0,'COLLECTOR_WALLET_RESULT_WRITE')
+                view = view[count:]
+            os.fsync(state['file_fd'])
+            need(b.read(path,MAX_RESULT) == raw,'COLLECTOR_WALLET_RESULT_READBACK')
+            self.check()
+        except BaseException as error:
+            primary = error
+        finally:
+            try: guarded(close_all)
+            except BaseException as error: primary = add_secondary(primary,error)
+        if primary is None:
+            try:
+                self.check()
+                b.remaining()
+            except BaseException as error: primary = error
+        if primary is not None:
+            raise primary
+
+    def rollback_result(self, primary):
+        if self.pending_result is None:
+            return
+        path,directory_identity,created = self.pending_result
+        self.pending_result = None
+        try:
+            need(inode_identity(path.parent.lstat())[:4] == directory_identity
+                 and inode_identity(path.lstat()) == created,
+                 'COLLECTOR_WALLET_RESULT_ROLLBACK_IDENTITY')
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except BaseException as error:
+            add_secondary(primary,error)
