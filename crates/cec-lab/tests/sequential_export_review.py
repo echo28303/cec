@@ -217,10 +217,54 @@ class SequentialExportReview(unittest.TestCase):
             changed.append(True)
             return value
         with patch.object(X, 'resource_projection', side_effect=project):
-            with self.assertRaisesRegex(X.E.Failure, 'BASE_SUPERVISOR_REPLAY_MISMATCH') as caught:
+            # Exact opened result-byte binding now rejects this change before
+            # the later core/replay join. The original failing-source evidence
+            # retains its BASE_SUPERVISOR_REPLAY_MISMATCH enforcement point.
+            with self.assertRaisesRegex(X.Failure, 'EXPORT_INPUT_CHANGED') as caught:
                 self.cli(c)
         print('PUBLIC_REVIEW_REJECTION ' + str(caught.exception), flush=True)
         self.assertEqual(changed, [True])
+        self.assertEqual(list(c.base.parent.iterdir()), [c.base])
+
+    def test_post_placement_context_drift_rolls_back_every_public_destination(self):
+        for name in ('result', 'closeout', 'core', 'candidate', 'driver_freeze', 'plan'):
+            with self.subTest(changed=name):
+                self.setUp()  # Each mutation owns fresh public fixture paths.
+                c = self.prepared()
+                path = {'result': c.directory / 'result.json', 'closeout': c.directory / 'closeout.json',
+                    'core': c.base / 'report.json', 'driver_freeze': c.args.driver_freeze,
+                    'plan': c.directory / 'private/driver-plan.json',
+                    'candidate': c.directory / 'candidate-summary-independent-review/files-sha256.json'}[name]
+                original, changes = X.os.rename, []
+                def rename(source, target):
+                    value = original(source, target)
+                    if Path(target).parent == c.base.parent and not changes:
+                        body = X.H.parse(path.read_bytes())
+                        body['public_review_mutation'] = True
+                        self.fixture.f.put(path, body)
+                        changes.append(True)
+                    return value
+                with patch.object(X.os, 'rename', side_effect=rename):
+                    with self.assertRaisesRegex(X.Failure, 'EXPORT_INPUT_CHANGED'):
+                        self.cli(c)
+                self.assertEqual(changes, [True])
+                self.assertEqual(list(c.base.parent.iterdir()), [c.base])
+                failures = list((c.run.path / 'evidence').glob('sequential-export-staging-*/EXPORT-FAILED.json'))
+                self.assertEqual(len(failures), 1)
+                self.assertEqual(X.H.parse(failures[0].read_bytes())['status'], 'FAIL')
+                self.assertEqual(X.H.parse((failures[0].parent / 'report.json').read_bytes())['status'], 'FAIL')
+
+    def test_combine_rejects_stale_candidate_collection_identity(self):
+        c = self.prepared()
+        path = c.directory / 'result.json'
+        value = X.H.parse(path.read_bytes())
+        value['public_review_mutation'] = True
+        self.fixture.f.put(path, value)
+        closeout = X.H.parse((c.directory / 'closeout.json').read_bytes())
+        closeout['result_sha256'] = X.S.sha(path)
+        self.fixture.f.put(c.directory / 'closeout.json', closeout)
+        with self.assertRaisesRegex(X.Failure, 'CANDIDATE_PROJECTION_CHANGED'):
+            self.cli(c)
         self.assertEqual(list(c.base.parent.iterdir()), [c.base])
 
 

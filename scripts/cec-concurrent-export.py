@@ -1546,20 +1546,77 @@ def write_candidate(path, bundle, *, execution='concurrent'):
         os.close(fd)
 
 
-def combine(lab, run, directory, candidate, bundle, base, *, execution='concurrent'):
+class ExportInputs:
+    """Bind decisions to capped opened bytes, then detect drift at placement.
+
+    This is a stopped-run evidence check, not a lock against arbitrary writers.
+    Every readback precedes a successful return; post-placement failure uses
+    combine's existing private rollback path.
+    """
+    def __init__(self):
+        self.inputs = {}
+
+    @staticmethod
+    def snapshot(path, private):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(fd, 'rb') as stream:
+                before = os.fstat(stream.fileno())
+                require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+                        and (not private or before.st_mode & 0o077 == 0), 'EXPORT_INPUT_FILE')
+                require(0 < before.st_size <= S.MAX_PUBLIC_JSON, 'EXPORT_INPUT_BOUND')
+                raw = stream.read(S.MAX_PUBLIC_JSON + 1)
+                require(len(raw) == before.st_size, 'EXPORT_INPUT_CHANGED')
+                fields = ('st_dev', 'st_ino', 'st_mode', 'st_uid', 'st_nlink', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
+                expected = tuple(getattr(before, key) for key in fields)
+                require(all(tuple(getattr(info, key) for key in fields) == expected for info in
+                            (os.fstat(stream.fileno()), path.stat(follow_symlinks=False))), 'EXPORT_INPUT_CHANGED')
+        except OSError:
+            raise Failure('EXPORT_INPUT_READ') from None
+        return H.parse(raw), sha(raw)
+
+    def read(self, path, *, private=True):
+        value, digest = self.snapshot(path, private)
+        require(path not in self.inputs or self.inputs[path] == (private, digest), 'EXPORT_INPUT_CHANGED')
+        self.inputs[path] = (private, digest)
+        return value, digest
+
+    def check(self):
+        for path, (private, digest) in self.inputs.items():
+            require(self.snapshot(path, private)[1] == digest, 'EXPORT_INPUT_CHANGED')
+
+
+def collection_inputs(run, directory, execution):
+    inputs = ExportInputs()
+    supervisor, result_hash = inputs.read(directory / 'result.json')
+    closeout, closeout_hash = inputs.read(directory / 'closeout.json')
+    stopped_context(supervisor, closeout, run.manifest, run.manifest_hash, result_hash, execution=execution)
+    return inputs, supervisor, {'supervisor_result': result_hash, 'closeout': closeout_hash}
+
+
+def combine(lab, run, directory, candidate, bundle, base, *, execution='concurrent', context_inputs=None):
     payloads = export_payloads(execution)
     require(set(bundle) == payloads, 'CANDIDATE_ALLOWLIST')
     identity = H.parse(bundle['identity.json'])
     require(identity['schema'] in ({'cec-sequential-namespace-identity-v1'} if execution == 'sequential' else
             {'cec-concurrent-calibration-identity-v1', 'cec-concurrent-experiment-identity-v2'}), 'EXPORT_IDENTITY_KIND')
+    if context_inputs is not None:
+        context_inputs.check()
+    inputs, supervisor, collection_hashes = collection_inputs(run, directory, execution)
+    require(all(identity['input_sha256'].get(name) == digest for name, digest in collection_hashes.items()),
+            'EXPORT_COLLECTION_BINDING')
+    def unchanged():
+        inputs.check()
+        if context_inputs is not None:
+            context_inputs.check()
     helper = E.helper
     base = S.canonical(base, SUPPORT / 'evidence/lab')
-    core = helper.read_json(helper.source_file(base, 'report.json'))
+    core, core_hash = inputs.read(helper.source_file(base, 'report.json'), private=False)
     require(core['status'] == core['private_key_scan'] == 'PASS' and core['run_id'] == run.manifest['run_id']
         and core['output'] == str(base) and base.parent == SUPPORT / 'evidence/lab' / run.manifest['run_id'], 'BASE_CONTEXT')
     table_path = helper.source_file(candidate, 'files-sha256.json')
     require({path.name for path in candidate.iterdir()} == payloads | {'files-sha256.json'}, 'CANDIDATE_DIRECTORY_ALLOWLIST')
-    table = helper.read_json(table_path)
+    table, table_hash = inputs.read(table_path)
     keys(table, ('schema', 'privacy_export_status', 'files_sha256'))
     require(table['schema'] == 'cec-private-' + execution + '-files-v1' and table['privacy_export_status'] == 'NOT_SCANNED_PRIVATE_STAGING'
         and set(table['files_sha256']) == payloads, 'CANDIDATE_ALLOWLIST')
@@ -1568,13 +1625,13 @@ def combine(lab, run, directory, candidate, bundle, base, *, execution='concurre
         require(S.sha(source) == table['files_sha256'][name] == sha(bundle[name]), 'CANDIDATE_PROJECTION_CHANGED')
     require(type(core['files_sha256']) is dict and 1 <= len(core['files_sha256']) <= 4096
         and not any(name.startswith('benchmarks/') for name in core['files_sha256']), 'CORE_ALLOWLIST')
-    supervisor = S.read_json(directory / 'result.json', private=True)
     replay_scope = E.validate_replay_bundle(base, core['files_sha256'], supervisor, run.manifest)
     prefix = 'benchmarks/' + directory.name + '/'
     files = {name: (helper.source_file(base, name), value) for name, value in core['files_sha256'].items()}
     files.update({prefix + name: (helper.source_file(candidate, name), expected) for name, expected in table['files_sha256'].items()})
-    files[prefix + 'files-sha256.json'] = (table_path, S.sha(table_path))
+    files[prefix + 'files-sha256.json'] = (table_path, table_hash)
     require(len(files) <= 4096 and sum(path.stat().st_size for path, _ in files.values()) <= MAX_TOTAL, 'COMBINED_BOUND')
+    unchanged()
     stage = run.path / 'evidence' / (execution + '-export-staging-' + uuid.uuid4().hex)
     lab.new_directory(stage)
     destination, reserved = None, False
@@ -1597,7 +1654,7 @@ def combine(lab, run, directory, candidate, bundle, base, *, execution='concurre
                       'Scanned core plus excluded concurrent calibration; no A4/A5 verdict.'
                       if H.parse(bundle['identity.json'])['schema'] == 'cec-concurrent-calibration-identity-v1' else
                       'Scanned core plus bounded independent arrival experiment; no A4/A5 verdict.'), 'replay_binding': replay_scope,
-            'source_core_report_sha256': S.sha(base / 'report.json'), 'source_candidate_manifest_sha256': S.sha(table_path),
+            'source_core_report_sha256': core_hash, 'source_candidate_manifest_sha256': table_hash,
             'scanner_sha256': S.sha(Path(__file__)), 'bytes_scanned': total, 'matcher_count': len(patterns),
             'scan_scope': 'files_sha256 payload bytes counted; report separately scanned before placement',
             'wallet_derived_scan': 'NOT_RUN_FOR_THIS_EXPORT',
@@ -1606,6 +1663,7 @@ def combine(lab, run, directory, candidate, bundle, base, *, execution='concurre
         lab.write_new(stage / 'report.json', report_raw)
         require(helper.scan(stage / 'report.json', patterns) + total <= MAX_TOTAL, 'COMBINED_SCAN_BOUND')
         require(not any(run.check_process(record) for record in run.processes()), 'RUN_RESTARTED_DURING_EXPORT')
+        unchanged()
         destination.parent.mkdir(parents=True, exist_ok=True)
         lab.new_directory(destination)
         reserved = True
@@ -1619,6 +1677,8 @@ def combine(lab, run, directory, candidate, bundle, base, *, execution='concurre
             require(S.sha(destination / name) == expected, 'EXPORTED_HASH_CHANGED')
         require(S.sha(destination / 'report.json') == sha(report_raw)
             and helper.read_json(destination / 'report.json') == result, 'EXPORTED_REPORT_CHANGED')
+        unchanged()
+        require(not any(run.check_process(record) for record in run.processes()), 'RUN_RESTARTED_DURING_EXPORT')
         return result
     except BaseException:
         if reserved and destination.exists() and not stage.exists():
@@ -1672,9 +1732,7 @@ def main():
     directory = S.canonical(run.path / 'evidence' / (args.execution + '-' + args.name), run.path)
     with run.lock(False):
         require(not any(run.check_process(record) for record in run.processes()), 'RUN_NOT_STOPPED')
-        supervisor = S.read_json(directory / 'result.json', private=True)
-        closeout = S.read_json(directory / 'closeout.json', private=True)
-        stopped_context(supervisor, closeout, run.manifest, run.manifest_hash, S.sha(directory / 'result.json'), execution=args.execution)
+        inputs, supervisor, collection_hashes = collection_inputs(run, directory, args.execution)
         before = supervisor['resource_contract_before']
         S.stopped_unit(S.systemd_properties(before['unit'], ['Id', 'LoadState', 'ActiveState', 'MainPID', 'InvocationID']), before)
         for field in ('driver_sha256', 'driver_freeze_sha256', 'network_freeze_sha256'):
@@ -1694,6 +1752,9 @@ def main():
             _, freezes = S.load_freezes(args, run, wrapper['schema'])
         require(freezes == supervisor['freezes'] and supervisor['supervisor_sha256'] == PINS['supervisor'][1]
             and supervisor['validated_resource_settings'] == run.manifest['resources'], 'FROZEN_SUPERVISOR_CONTEXT')
+        for field in ('driver_freeze', 'network_freeze'):
+            path = S.canonical(getattr(args, field), SUPPORT / 'evidence')
+            require(inputs.read(path, private=False)[1] == freezes[field + '_sha256'], 'FROZEN_EXPORT_INPUT_CHANGED')
         replay = supervisor['verified_replay']
         require(replay['status'] == 'PASS' and replay['validators'] == 4 and 1 <= integer(replay['height'], 4096)
             and replay['verified']['status'] == 'VERIFIED_SIGNED_FULL_REPLAY', 'COMPLETE_REPLAY_REQUIRED')
@@ -1701,22 +1762,24 @@ def main():
                       [('reference-plan.json', 'reference_sha256'), ('concurrent-plan.json', 'wrapper_sha256')])
         for filename, field in plan_names:
             plan = S.canonical(directory / 'private' / filename, run.path, True)
-            require(S.sha(plan) == digest_value(supervisor['plans'][field]), 'PRIVATE_PLAN_CHANGED')
-        hashes = {'run_manifest': run.manifest_hash, 'supervisor_result': S.sha(directory / 'result.json'),
-            'closeout': S.sha(directory / 'closeout.json'), 'driver_freeze': args.driver_freeze_sha256,
+            require(inputs.read(plan)[1] == digest_value(supervisor['plans'][field]), 'PRIVATE_PLAN_CHANGED')
+        hashes = {'run_manifest': run.manifest_hash, **collection_hashes, 'driver_freeze': args.driver_freeze_sha256,
             'network_freeze': args.network_freeze_sha256, 'private_reference_plan': supervisor['plans']['reference_sha256'],
             'private_wrapper_plan': supervisor['plans']['wrapper_sha256']}
         bundle = (sequential_candidate_bundle if sequential else candidate_bundle)(run, directory, supervisor, freezes, hashes)
+        inputs.check()
         candidate = directory / ('candidate-summary-' + args.candidate_name)
         if args.action == 'prepare':
             require(args.base_report is None, 'PREPARE_HAS_NO_PUBLIC_EXPORT')
             write_candidate(candidate, bundle, execution=args.execution)
+            inputs.check()
             output = {'status': 'PRIVATE_CANDIDATE_WRITTEN', 'run_id': run.manifest['run_id'], 'files': len(bundle) + 1,
                       'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING'}
         else:
             require(args.base_report is not None, 'BASE_REPORT_REQUIRED')
             S.canonical(candidate, run.path)
-            result = combine(lab, run, directory, candidate, bundle, args.base_report, execution=args.execution)
+            result = combine(lab, run, directory, candidate, bundle, args.base_report, execution=args.execution,
+                             context_inputs=inputs)
             output = {key: result[key] for key in ('status', 'run_id', 'output', 'private_key_scan', 'wallet_derived_scan')}
     print(json.dumps(output, sort_keys=True))
     return 0

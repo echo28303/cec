@@ -396,9 +396,9 @@ class ConcurrentExport(unittest.TestCase):
             fixture[2] if supervisor is None else supervisor, fixture[0].manifest,
             storage_inputs=self.storage_inputs(fixture))
 
-    def bundle(self, fixture):
+    def bundle(self, fixture, collection_hashes=None):
         run, directory, supervisor, freezes, *_ = fixture
-        return X.candidate_bundle(run, directory, supervisor, freezes, {'run_manifest': HASH})
+        return X.candidate_bundle(run, directory, supervisor, freezes, {'run_manifest': HASH, **(collection_hashes or {})})
 
     def test_both_modes_and_classes_keep_full_journals_and_original_schema(self):
         for mode in ['cec', 'bft-control']:
@@ -1585,8 +1585,14 @@ class ConcurrentExport(unittest.TestCase):
         self.put(base / 'report.json', {'status': 'PASS', 'private_key_scan': 'PASS', 'run_id': run.manifest['run_id'],
             'output': str(base), 'files_sha256': core_files})
         supervisor['verified_replay'] = replay
+        supervisor.update(run_id=run.manifest['run_id'], manifest_sha256=run.manifest_hash, mode=run.manifest['mode'])
         self.put(directory / 'result.json', supervisor)
-        bundle = self.bundle(fixture)
+        self.put(directory / 'closeout.json', {'schema': 'cec-concurrent-closeout-v1', 'status': 'PASS',
+            'supervisor_result_status': 'PASS', 'run_id': run.manifest['run_id'], 'cgroup_io_mode': 'required',
+            'lifecycle_accounting_complete': True, 'resource_accounting_disposition': 'MATCHING_LIFECYCLE_ACCOUNTING',
+            'result_sha256': X.S.sha(directory / 'result.json')})
+        bundle = self.bundle(fixture, {'supervisor_result': X.S.sha(directory / 'result.json'),
+                                     'closeout': X.S.sha(directory / 'closeout.json')})
         candidate = directory / 'candidate-summary-public'
         X.write_candidate(candidate, bundle)
         lab = SimpleNamespace(new_directory=lambda path: path.mkdir(mode=0o700),

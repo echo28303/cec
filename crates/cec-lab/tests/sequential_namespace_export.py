@@ -77,8 +77,8 @@ class SequentialExport(unittest.TestCase):
         self.f.put(directory / 'result.json', supervisor)
         return run, directory, supervisor, freezes, trace, plan, resources
 
-    def bundle(self, f):
-        return X.sequential_candidate_bundle(*f[:4], {'run_manifest': HASH})
+    def bundle(self, f, collection_hashes=None):
+        return X.sequential_candidate_bundle(*f[:4], {'run_manifest': HASH, **(collection_hashes or {})})
 
     def test_two_modes_keep_genuine_trace_contract_and_full_resource_projection(self):
         for mode in ('cec', 'bft-control'):
@@ -280,7 +280,12 @@ class SequentialExport(unittest.TestCase):
             'output': str(base), 'files_sha256': files})
         supervisor['verified_replay'] = replay
         self.f.put(directory / 'result.json', supervisor)
-        bundle = self.bundle(f)
+        self.f.put(directory / 'closeout.json', {'schema': 'cec-sequential-closeout-v1', 'status': 'PASS',
+            'supervisor_result_status': 'PASS', 'run_id': run.manifest['run_id'], 'cgroup_io_mode': 'required',
+            'lifecycle_accounting_complete': True, 'resource_accounting_disposition': 'MATCHING_LIFECYCLE_ACCOUNTING',
+            'result_sha256': X.S.sha(directory / 'result.json')})
+        bundle = self.bundle(f, {'supervisor_result': X.S.sha(directory / 'result.json'),
+                                'closeout': X.S.sha(directory / 'closeout.json')})
         candidate = directory / 'candidate-summary-public'
         X.write_candidate(candidate, bundle, execution='sequential')
         lab = SimpleNamespace(new_directory=lambda p: p.mkdir(mode=0o700),
