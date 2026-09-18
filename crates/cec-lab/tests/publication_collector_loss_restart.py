@@ -22,7 +22,7 @@ R = D.load('collector_restart_tested',ROOT/'scripts/cec-collector-loss-restart.p
 
 def setUpModule():
     D.RESOURCES = D.resources()
-    assert D.RESOURCES['cpus'] == list(range(12,16)) and D.RESOURCES['memory_max_bytes'] == 4*1024**3
+    assert D.RESOURCES['cpus'] == list(range(16,20)) and D.RESOURCES['memory_max_bytes'] == 4*1024**3
     D.BEFORE = D.F.checked_resources(D.RESOURCES)
     assert D.BEFORE == {'max_bytes':0,'current_bytes':0,'peak_bytes':0,'events':{'high':0,'max':0,'fail':0}}
 
@@ -55,7 +55,13 @@ class Tests(unittest.TestCase):
         self.run.native_preflight = lambda _operator: copy.deepcopy(self.state)
         self.run.save_native_guard = self.save_guard
         self.run.launch_arguments = self.arguments
-        self.lease=PublicLease(self.run)
+        S.new_file(self.run.path/'manifest.json',S.encoded(self.run.manifest))
+        self.run.manifest_hash=S.sha(S.read(self.run.path/'manifest.json',65536))
+        S.PLAN['input']['manifest_sha256']=self.run.manifest_hash
+        S.new_file(self.run.path/'operation.lock',b'')
+        self.lease=S.HeldRunLease(self.run.path,self.run.manifest['run_id'],self.run.manifest_hash,S.PLAN['work_deadline_ns'])
+        self.lease.__enter__();self.addCleanup(self.close_lease)
+        self.run.guard_path=lambda operator:self.directory/('public-guard-'+operator['operator_id']+'.json')
         self.helper=L.FixedV001Lifecycle(S,self.run,self.items)
         self.helper.stop(S.now_ns()+3*10**9)
         self.old=copy.deepcopy(self.run.processes())
@@ -70,9 +76,23 @@ class Tests(unittest.TestCase):
         self.assertEqual(row['kind'],'engine')
         self.assertFalse(self.run.check_process(row))
         row['native_signing_state_after_stop']=copy.deepcopy(self.state)
+        path=self.run.guard_path({'operator_id':row['operator']})
+        value={'schema':'cec-native-signing-guard-v0','run_id':self.run.manifest['run_id'],
+            'manifest_sha256':self.run.manifest_hash,'operator_id':row['operator'],'state':copy.deepcopy(self.state),
+            'engine_may_have_signed':False,'event':'observed_stopped_state'}
+        if path.exists():
+            temporary=path.with_suffix('.next');S.new_file(temporary,S.encoded(value));os.replace(temporary,path)
+        else:S.new_file(path,S.encoded(value))
+
+    def close_lease(self):
+        if self.lease.fd is not None:self.lease.__exit__(None,None,None)
+        self.assertIsNone(self.lease.fd);self.assertIsNone(self.lease.parent_fd)
 
     def save_guard(self,operator,state,may_sign,event):
         self.saved_guards.append((operator['operator_id'],copy.deepcopy(state),may_sign,event))
+        path=self.run.guard_path(operator);value=S.parsed(S.read(path,65536))
+        value.update(state=copy.deepcopy(state),engine_may_have_signed=may_sign,event=event)
+        temporary=path.with_suffix('.next');S.new_file(temporary,S.encoded(value));os.replace(temporary,path)
 
     def arguments(self,operator,kind):
         control=self.directory/(operator['operator_id']+'-'+kind+'.json')
@@ -127,8 +147,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.launches,[])
 
     def test_lost_lease_refuses_new_child(self):
-        self.lease.valid=False
-        with self.assertRaisesRegex(RuntimeError,'LEASE_CHANGED'):self.restart()
+        self.lease.__exit__(None,None,None)
+        with self.assertRaisesRegex(S.Failure,'OPERATION_LEASE_OWNER'):self.restart()
         self.assertEqual(self.launches,[]);self.assertTrue(self.context.failed)
 
     def test_nested_deadline_not_extended_and_poisoned(self):
@@ -186,6 +206,67 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'POST_SAVE_ERROR'):self.restart()
         self.assertEqual(len(self.items),9);self.assertEqual(len(self.run.processes()),9)
         self.assertTrue(self.context.failed);self.retired_unchanged()
+
+    def test_retained_launch_argv_mutation_blocks_restart(self):
+        self.items[0]['record']['argv'].append('PUBLIC_MUTATION')
+        with self.assertRaises(R.Failure):self.restart()
+        self.assertEqual(self.launches,[])
+
+    def test_retired_terminal_bookkeeping_mutation_blocks_restart(self):
+        self.context.retired[0]['record']['terminal_observed_ns']+=1
+        with self.assertRaises(R.Failure):self.restart()
+        self.assertEqual(self.launches,[])
+
+    def test_restart_retains_old_private_guard_before_overwrite(self):
+        self.restart()
+        self.assertTrue((self.directory/'collector-v001-before-restart-guard.json').is_file())
+
+    def test_reap_exception_after_actual_reap_mirrors_terminal_census(self):
+        self.restart();original=RuntimeError('PUBLIC_AFTER_REAP')
+        old_reap=S.reap
+        def fail(item,until):
+            old_reap(item,until)
+            raise original
+        with patch.object(S,'reap',side_effect=fail):
+            with self.assertRaises(RuntimeError) as caught:self.context.stop_all(S.now_ns()+3*10**9)
+        self.assertIs(caught.exception,original)
+        for item,row in zip(self.items,self.run.processes()):
+            if item['record']['reaped']:
+                self.assertEqual(row['terminal'],'EXIT_OBSERVED')
+                self.assertEqual(row['exit_code'],item['record']['exit_code'])
+
+
+    def test_successful_guard_write_must_be_read_back_before_engine_launch(self):
+        with patch.object(self.run,'save_native_guard',return_value=None):
+            with self.assertRaisesRegex(R.Failure,'RESTART_GUARD_NOT_SAVED'):self.restart()
+        self.assertEqual(self.launches,['v001-node']);self.assertEqual(len(self.items),9)
+        self.assertTrue(self.context.failed);self.retired_unchanged()
+
+    def test_replacement_lease_object_cannot_adopt_original_ownership(self):
+        replacement=copy.copy(self.lease);self.context.lease=replacement
+        with self.assertRaisesRegex(R.Failure,'FIXED_RECOVERY_CONTEXT'):self.restart()
+        self.assertEqual(self.launches,[]);self.assertTrue(self.context.failed)
+
+    def test_final_terminal_mutation_never_passes_continuity(self):
+        self.restart();self.context.stop_all(S.now_ns()+3*10**9)
+        row=self.items[0]['record'];original=row['exit_code'];row['exit_code']=False
+        try:
+            with self.assertRaisesRegex(R.Failure,'TERMINAL_CHANGED|RETIRED_HISTORY_CHANGED'):
+                self.context.continuity()
+        finally:row['exit_code']=original
+
+    def test_failure_retention_error_does_not_replace_cancellation(self):
+        primary=KeyboardInterrupt('PUBLIC_CANCEL');secondary=RuntimeError('PUBLIC_SAVE_FAILURE')
+        self.early_error=primary
+        with patch.object(self.run,'save_processes',side_effect=secondary):
+            with self.assertRaises(KeyboardInterrupt) as caught:self.restart()
+        self.assertIs(caught.exception,primary);self.assertIn(secondary,primary.cec_secondary_errors)
+        self.assertEqual(len(S.OWNED),9);self.assertEqual(len(self.items),8)
+
+    def test_missing_private_stopped_guard_prevents_restart(self):
+        self.run.guard_path({'operator_id':'v001'}).unlink()
+        with self.assertRaises(Exception):self.restart()
+        self.assertEqual(self.launches,[]);self.assertTrue(self.context.failed)
 
 
 if __name__=='__main__':unittest.main(verbosity=2)
