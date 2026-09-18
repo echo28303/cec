@@ -140,8 +140,10 @@ def main():
         properties = dict(line.split('=', 1) for line in state.stdout.decode().splitlines())
         need(properties == {'LoadState': 'not-found', 'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': '0'},
              'EXPERIMENT_SERVICE_NOT_CLOSED')
-        group = Path('/sys/fs/cgroup/user.slice') / ('user-' + str(os.getuid()) + '.slice') / (
-            'user@' + str(os.getuid()) + '.service/app.slice') / unit
+        relative = closed['whole_service_resources']['properties']['ControlGroup']
+        need(relative.startswith('/') and '..' not in Path(relative).parts and Path(relative).name == unit,
+             'RETAINED_CGROUP_PATH')
+        group = Path('/sys/fs/cgroup') / relative.lstrip('/')
         need(not group.exists(), 'EXPERIMENT_CGROUP_PRESENT')
         lock = os.open(run / 'operation.lock', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         need(os.path.samestat(os.fstat(lock), cold.private(run / 'operation.lock')), 'OPERATION_LOCK_CHANGED')
@@ -175,13 +177,13 @@ def main():
         read(executable, freeze['binary_roles']['node']['sha256'], maximum=512 * 1024**2, retain=False)
         helper = run / 'bin/cec-engine-observer'
         read(helper, freeze['binary_roles']['helper']['sha256'], maximum=64 * 1024**2, retain=False)
-        controller = Path(plan['controller'])
-        prepared = parsed(controller / 'fixture-01-prepare-result.json')
-        first_tx = bytes.fromhex(prepared['data']['tx_id_hex'])
-        probe = parsed(controller / ('uncommitted-probe-scope.json' if public['scenario'] == 'uncommitted-anchor-probe'
-                                     else 'fixture-03-prepare-result.json'))
-        probe_tx = bytes.fromhex((probe if public['scenario'] == 'uncommitted-anchor-probe' else probe['data'])['tx_id_hex'])
-        need(len(first_tx) == len(probe_tx) == 32 and first_tx != probe_tx, 'TRANSACTION_IDENTITIES')
+        # Bind IDs to the original hash-pinned result, including the genuine
+        # second payment used for dry-run and the altered U-case probe.
+        first_tx = bytes.fromhex(private['initial']['first']['tx_id_hex'])
+        probes = {bytes.fromhex(private['negative']['initial']['tx_id_hex']),
+                  bytes.fromhex(private['second_payment_prepared']['tx_id_hex'])}
+        need(len(first_tx) == 32 and all(len(tx) == 32 and first_tx != tx for tx in probes),
+             'TRANSACTION_IDENTITIES')
         rows = []
         need([r['operator_id'] for r in manifest['validators']] == ['v000', 'v001', 'v002', 'v003'], 'EXACT_ROSTER')
         for operator in manifest['validators']:
@@ -191,7 +193,8 @@ def main():
             before = cold.cec_journal(journal)  # Refuses pending/incomplete history; no recovery.
             image = before['image']
             probe_families = ('tx', 'reserve_votes', 'publish_votes', 'rc', 'receipts', 'checkpoint_tx')
-            need(not any(family in probe_families and key.startswith(probe_tx) for family, key in image),
+            need(not any(family in probe_families and any(key.startswith(tx) for tx in probes)
+                         for family, key in image),
                  'UNADMITTED_PROBE_HAS_DURABLE_ARTIFACT')
             target_lagging = public['scenario'] == 'sources-unavailable' and name == 'v003'
             need((('checkpoint_tx', first_tx) in image) is (not target_lagging), 'EXPECTED_T1_CHECKPOINT_STATE')
@@ -223,6 +226,7 @@ def main():
                          'stopped_height': inspected['height'], 'signed_prefix_height': expected['height'],
                          'exact_signed_head_compared': inspected['height'] == expected['height'],
                          'monetary_root_and_tree_match': True, 'probe_durable_artifacts_absent': True,
+                         'distinct_unadmitted_ids_checked': len(probes),
                          'target_deliberately_lagging': target_lagging, 'T1_checkpointed': not target_lagging,
                          'inspect_exit_code': command['exit_code'], 'private_inspect_log_sha256': command['log_sha256']})
         runner.cleanup()
