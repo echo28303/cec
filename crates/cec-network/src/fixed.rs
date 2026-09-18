@@ -494,11 +494,11 @@ pub async fn start(key: identity::Keypair, config: NetworkConfig) -> Result<Runn
             .with_max_negotiating_inbound_streams(bounds.streams_per_connection)
             .with_idle_connection_timeout(Duration::from_secs(60)),
     );
-    for (peer, address) in &config.peers {
-        if *peer != own {
-            swarm.add_peer_address(*peer, address.clone());
-        }
-    }
+    // Operator routes are authoritative, not libp2p's evictable address cache.
+    // Keep exactly one address per roster entry and supply it on each new
+    // application request. Do not populate the upstream cache: it would merge
+    // obsolete addresses into later dials after an explicit route replacement.
+    let mut routes = config.peers.clone();
     swarm
         .listen_on(listen)
         .map_err(|_| NetworkError::Configuration)?;
@@ -542,8 +542,9 @@ pub async fn start(key: identity::Keypair, config: NetworkConfig) -> Result<Runn
                             counters.rejected.fetch_add(1,Ordering::Relaxed);let _=result.send(Err(NetworkError::Busy));continue;
                         }
                         let Ok(frame)=Frame::decode(&bytes,&config.context,config.max_frame) else {let _=result.send(Err(NetworkError::Frame));continue;};let correlation=frame.request_id;
+                        let Some(address)=routes.get(&peer) else {let _=result.send(Err(NetworkError::Peer));continue;};
                         counters.sent.fetch_add(bytes.len() as u64,Ordering::Relaxed);
-                        let id=swarm.behaviour_mut().messages.send_request(&peer,bytes);pending.insert(id,(peer,correlation,result));
+                        let id=swarm.behaviour_mut().messages.send_request_with_addresses(&peer,bytes,vec![address.clone()]);pending.insert(id,(peer,correlation,result));
                     },
                     Some(Command::Respond{id,channel,bytes,confirmation})=>{
                         if !inbound.contains_key(&id) {if let Some(c)=confirmation{let _=c.send(Err(NetworkError::Unavailable));}continue;}
@@ -552,7 +553,9 @@ pub async fn start(key: identity::Keypair, config: NetworkConfig) -> Result<Runn
                         if swarm.behaviour_mut().messages.send_response(channel,bytes).is_ok() {if let Some(c)=confirmation{sent.insert(id,c);}}
                         else {inbound.remove(&id);if let Some(c)=confirmation {let _=c.send(Err(NetworkError::Unavailable));}}
                     },
-                    Some(Command::Route{peer,address})=>swarm.add_peer_address(peer,address),
+                    // Serialized with requests. Existing authenticated connections
+                    // and already pending dials retain their normal lifecycle.
+                    Some(Command::Route{peer,address})=>{if let Some(route)=routes.get_mut(&peer) {*route=address;}},
                     Some(Command::Stop)|None=>break,
                 },
                 event=swarm.select_next_some()=>match event {
