@@ -52,6 +52,7 @@ RESULT_LIMIT, LOG_LIMIT, TOTAL_LOG_LIMIT = 16 * 1024**2, 16 * 1024**2, 256 * 102
 CHILD_LIMIT = 384
 WORK_SECONDS, STOP_SECONDS = 1000, 45
 PROBE_SECONDS, HEALTH_SECONDS, REPLAY_SECONDS = 75, 120, 150
+INFO_REQUEST = b'\x02\x1a\x00'  # tendermint-proto 0.40.4 v0_38 Request.Info, delimited.
 SCOPE = ('Fresh n4 guarded Ironwood startup and four signed full H2 replays; '
          'sequential interface snapshots include startup, readiness, replay requests and ordinary teardown. '
          'No payment, collector, anchor-sync completion, fault, matched workload or A5 claim.')
@@ -1088,6 +1089,140 @@ def request(address, operation, until):
         stream.close()
 
 
+def info_varint(raw, offset):
+    """Unsigned protobuf varint, bounded to u64 and the minimal spelling."""
+    value = 0
+    for index in range(10):
+        need(offset + index < len(raw), 'INFO_VARINT_EOF')
+        byte = raw[offset + index]
+        need(index < 9 or byte <= 1, 'INFO_VARINT_OVERFLOW')
+        value |= (byte & 127) << (7 * index)
+        if byte < 128:
+            need(index == 0 or byte != 0, 'INFO_VARINT_NONMINIMAL')
+            return value, offset + index + 1
+    raise Failure('INFO_VARINT_OVERFLOW')
+
+
+def info_fields(raw, schema):
+    need(type(raw) is bytes and len(raw) <= MESSAGE_LIMIT, 'INFO_MESSAGE_BOUND')
+    fields, offset = {}, 0
+    while offset < len(raw):
+        key, offset = info_varint(raw, offset)
+        number, wire = key >> 3, key & 7
+        need(number in schema, 'INFO_UNSUPPORTED_FIELD')
+        need(number not in fields, 'INFO_DUPLICATE_FIELD')
+        need(wire == schema[number], 'INFO_FIELD_TYPE')
+        value, offset = info_varint(raw, offset)
+        if wire == 2:
+            need(value <= MESSAGE_LIMIT and value <= len(raw) - offset, 'INFO_FIELD_BOUND')
+            value, offset = raw[offset:offset + value], offset + value
+        fields[number] = value
+    return fields
+
+
+def info_response(raw):
+    """One exact v0_38 Response.Info; no raw strings enter the observation."""
+    need(type(raw) is bytes and 0 < len(raw) <= MESSAGE_LIMIT + 10, 'INFO_FRAME_BOUND')
+    length, offset = info_varint(raw, 0)
+    need(0 < length <= MESSAGE_LIMIT, 'INFO_FRAME_BOUND')
+    need(len(raw) == offset + length, 'INFO_FRAME_LENGTH')
+    outer = info_fields(raw[offset:], {4: 2})
+    need(set(outer) == {4}, 'INFO_RESPONSE_VARIANT')
+    value = info_fields(outer[4], {1: 2, 2: 2, 3: 0, 4: 0, 5: 2})
+    # These bytes are the qualified CecApplication producer, not peer-selected metadata.
+    need(value.get(1) == b'cec-v0-reference' and value.get(2) == b'0.1.0'
+         and value.get(3, 0) == 0, 'INFO_APPLICATION_IDENTITY')
+    height, state_hash = value.get(4, 0), value.get(5)
+    need(integer(height, 0, 2**63 - 1) and type(state_hash) is bytes and len(state_hash) == 32,
+         'INFO_COMMITTED_IDENTITY')
+    return {'height': height, 'state_hash_hex': state_hash.hex()}
+
+
+def request_info(address, until):
+    """Fixed ABCI Info only; one nonblocking exchange, <=2s including parsing."""
+    until = min(until, time.monotonic() + 2)
+    incoming, outgoing, total = bytearray(), INFO_REQUEST, None
+
+    def guard():
+        remaining()
+        check_logs()
+        need(time.monotonic() < until,
+             'INFO_PARTIAL_RESPONSE_DEADLINE' if incoming else 'INFO_REQUEST_DEADLINE')
+
+    own_role('client')
+    need(address in [row['abci'] for row in PLAN['routes']['roster']], 'INFO_FIXED_DESTINATION')
+    port = mod('routing').loopback_port(address)
+    guard()
+    stream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        stream.setblocking(False)
+        guard()
+        connected = stream.connect_ex(('127.0.0.1', port))
+        guard()
+        need(connected != errno.ECONNREFUSED, 'INFO_CONNECTION_REFUSED')
+        need(connected in (0, errno.EINPROGRESS, errno.EALREADY, errno.EWOULDBLOCK), 'INFO_CONNECT')
+        pending = connected != 0
+        while True:
+            guard()
+            readers = [] if pending or outgoing else [stream]
+            writers = [stream] if pending or outgoing else []
+            ready_r, ready_w, _ = select.select(readers, writers, [], min(0.05, max(0, until - time.monotonic())))
+            guard()
+            if stream in ready_w:
+                if pending:
+                    error_number = stream.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    need(error_number != errno.ECONNREFUSED, 'INFO_CONNECTION_REFUSED')
+                    need(error_number == 0, 'INFO_CONNECT')
+                    pending = False
+                guard()
+                try:
+                    sent = stream.send(outgoing)
+                except BlockingIOError:
+                    continue
+                need(0 < sent <= len(outgoing), 'INFO_SEND_FAILED')
+                outgoing = outgoing[sent:]
+                guard()
+            if stream in ready_r:
+                guard()
+                try:
+                    block = stream.recv(MESSAGE_LIMIT + 11 - len(incoming))
+                except BlockingIOError:
+                    continue
+                need(block, 'INFO_FRAME_EOF' if incoming else 'INFO_PREMATURE_EOF')
+                incoming.extend(block)
+                guard()
+                need(len(incoming) <= MESSAGE_LIMIT + 10, 'INFO_FRAME_BOUND')
+                if total is None:
+                    prefix = next((index + 1 for index, byte in enumerate(incoming[:10]) if byte < 128), None)
+                    need(prefix is not None or len(incoming) < 10, 'INFO_VARINT_OVERFLOW')
+                    if prefix is not None:
+                        length, offset = info_varint(incoming, 0)
+                        need(0 < length <= MESSAGE_LIMIT, 'INFO_FRAME_BOUND')
+                        total = offset + length
+                if total is not None:
+                    need(len(incoming) <= total, 'INFO_TRAILING_BYTES')
+                    if len(incoming) == total:
+                        value = info_response(bytes(incoming))
+                        guard()
+                        return value
+    except OSError:
+        if incoming:
+            raise Failure('INFO_FRAME_EOF') from None
+        raise
+    finally:
+        stream.close()
+
+
+def transient_info(error):
+    if type(error) is Failure and str(error) in {
+            'INFO_CONNECTION_REFUSED', 'INFO_PREMATURE_EOF', 'INFO_REQUEST_DEADLINE'}:
+        return str(error)
+    if isinstance(error, OSError):
+        return {errno.ECONNREFUSED: 'INFO_CONNECTION_REFUSED', errno.ECONNRESET: 'INFO_CONNECTION_RESET',
+                errno.ECONNABORTED: 'INFO_CONNECTION_ABORTED', errno.ETIMEDOUT: 'INFO_TRANSPORT_TIMEOUT'}.get(error.errno)
+    return None
+
+
 def health_context(value, manifest, profile):
     need(value.get('config_hash_hex') == manifest['config_hash_hex']
          and value.get('profile_id_hex') == manifest['profile_id_hex'], 'HEALTH_CONTEXT')
@@ -1099,6 +1234,15 @@ def health_context(value, manifest, profile):
     need(type(value.get('ready')) is bool and type(value.get('signing_halted')) is bool
          and integer(value.get('height'), 0, 2**64 - 1), 'HEALTH_TYPES')
     return value['ready'] and not value['signing_halted'] and value['height'] >= 2
+
+
+def pristine_h2_health(value, manifest, profile):
+    good = health_context(value, manifest, profile)
+    if good:
+        need(integer(value.get('reserve_count'), 0, 2**64 - 1) and value['reserve_count'] == 0
+             and integer(value.get('backlog'), 0, 2**64 - 1) and value['backlog'] == 0,
+             'POST_ENGINE_PRISTINE_COUNTS')
+    return good
 
 
 def transient_api(error):
@@ -1128,11 +1272,15 @@ def persist_readiness(name, value, primary):
 
 
 def fresh_node_heads(run, daemon_items):
-    """Observe the real loaded H0 stores before the first engine can commit."""
+    """Observe loaded H0 via ABCI; Info marks the volatile handshake flag."""
     expected = immutable_json(run.path, run.manifest, 'generated-public.json')
     until = time.monotonic() + remaining(30)
-    pending, observations, polls, primary = list(run.manifest['validators']), {}, [], None
+    pending, observations, polls, primary, responses = list(run.manifest['validators']), {}, [], None, 0
     try:
+        nodes = {item['native_record']['operator']: item for item in daemon_items}
+        need(len(daemon_items) == len(nodes) == 4 and set(nodes) == set(VALIDATORS)
+             and all(item['native_record']['kind'] == 'node' and item['record']['label'] == role + '-node'
+                     for role, item in nodes.items()), 'H0_EXACT_NODE_CENSUS')
         for _ in range(120):
             remaining()
             for item in daemon_items:
@@ -1141,17 +1289,26 @@ def fresh_node_heads(run, daemon_items):
             for operator in pending[:]:
                 name = operator['operator_id']
                 try:
-                    value = request(operator['api_address'], {'operation': 'get_health'}, min(until, time.monotonic() + 2))
-                    health_context(value, run.manifest, PLAN['input']['profile_identity'])
-                    need(value['height'] == 0 and value['state_hash_hex'] == expected['genesis_state_hash_hex']
-                         and value['signing_halted'] is False and value['reserve_count'] == 0 and value['backlog'] == 0,
+                    need(time.monotonic() < until, 'INITIAL_H0_DEADLINE')
+                    before = owned_identity(nodes[name], True)
+                    need(run.check_process(nodes[name]['native_record']), 'NODE_EXITED_BEFORE_H0')
+                    value = request_info(operator['abci_address'], min(until, time.monotonic() + 2))
+                    after = owned_identity(nodes[name], True)
+                    need(before['pid'] == after['pid'] and before['start_ticks'] == after['start_ticks']
+                         and run.check_process(nodes[name]['native_record']), 'H0_NODE_IDENTITY_CHANGED')
+                    need(time.monotonic() < until, 'INITIAL_H0_DEADLINE')
+                    responses += 1
+                    need(type(value) is dict and set(value) == {'height', 'state_hash_hex'}
+                         and integer(value['height'], 0, 0)
+                         and value['state_hash_hex'] == expected['genesis_state_hash_hex'],
                          'NODE_STORE_NOT_PRISTINE_GENESIS')
                 except (OSError, Failure) as error:
-                    code = transient_api(error)
+                    code = transient_info(error)
                     polls.append({'operator': name, 'at_ns': now_ns(), 'failure': code or failure_code(error),
                                   'retryable': code is not None})
                     if code is None:
                         raise
+                    need(time.monotonic() < until, 'INITIAL_H0_DEADLINE')
                     continue
                 polls.append({'operator': name, 'at_ns': now_ns(), 'height': value['height'], 'pristine': True})
                 need(len(polls) <= 480, 'H0_OBSERVATION_BOUND')
@@ -1168,7 +1325,10 @@ def fresh_node_heads(run, daemon_items):
         raise
     finally:
         persist_readiness('loaded-h0-private.json', {'polls': polls, 'final': observations,
-                          'failure': None if primary is None else failure_code(primary)}, primary)
+                          'failure': None if primary is None else failure_code(primary),
+                          'observation': 'ABCI_INFO_V0_38', 'completed_info_responses': responses,
+                          'info_effect': 'Info marks volatile handshake_observed; it is not an engine/guard readiness proof.',
+                          'reservation_evidence': 'Genuine initializer checks reserve_count=0; later same-node ready H2 health must report reserve_count=0 and backlog=0. No pre-engine collector metric is fabricated.'}, primary)
 
 
 def replay_summary(summary, checkpoint, genesis):
@@ -1232,7 +1392,7 @@ def signed_h2(run, daemon_items):
                 name = operator['operator_id']
                 try:
                     value = request(operator['api_address'], {'operation': 'get_health'}, min(until, time.monotonic() + 2))
-                    good = health_context(value, run.manifest, PLAN['input']['profile_identity'])
+                    good = pristine_h2_health(value, run.manifest, PLAN['input']['profile_identity'])
                 except (OSError, Failure) as error:
                     code = transient_api(error)
                     polls.append({'operator': name, 'at_ns': now_ns(), 'failure': code or failure_code(error),

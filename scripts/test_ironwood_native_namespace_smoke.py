@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Fixed public component fixtures. No CEC keys, sockets, netns or child execution.
+"""Fixed public component fixtures. No CEC keys, netns or child execution.
 
 Root must run this only under the reviewed RAM-only wrapper. Process operations
-below are mocked at their syscall boundary, with no synthetic/native PASS claim.
+below are mocked at their syscall boundary. One bounded loopback byte fixture
+uses a public protocol stub, not a native node or native/proof success claim.
 """
 from __future__ import annotations
 
@@ -15,7 +16,10 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest.mock import Mock, patch
@@ -43,6 +47,24 @@ GENERATED_PUBLIC_FIELDS = {'chain_id', 'config_hash_hex', 'genesis_hash_hex', 'g
                            'genesis_state_hash_hex', 'issued_atomic', 'mode', 'network_id_hex',
                            'profile_id_hex', 'schema', 'tree_size', 'validators', 'wallet_names'}
 VALIDATION_PUBLIC_FIELDS = {'config_hash_hex', 'genesis_state_hash_hex', 'status', 'validators'}
+# Independently derived from locked v0_38 Response.Info and the qualified
+# CecApplication producer. Fields3/4 are genuinely omitted at zero. Hash is a
+# public synthetic32-byte value; this is not a captured native response.
+PUBLIC_INFO_FRAME = b'\x3d\x22\x3b\x0a\x10cec-v0-reference\x12\x050.1.0\x2a\x20' + b'\xaa' * 32
+
+
+def public_varint(value):
+    encoded = bytearray()
+    while value >= 128:
+        encoded.append((value & 127) | 128)
+        value >>= 7
+    encoded.append(value)
+    return bytes(encoded)
+
+
+def public_info_frame(inner):
+    response = b'\x22' + public_varint(len(inner)) + inner
+    return public_varint(len(response)) + response
 
 
 def fixtures():
@@ -112,11 +134,12 @@ class NamespaceSmokeComponents(unittest.TestCase):
         self.directory.chmod(0o700)
         self.original_globals = {name: getattr(S, name) for name in ('MODULES', 'OWNED', 'DIRECTORY', 'PLAN', 'STOP',
                                                                     'CLEANING', 'CLEANUP_UNTIL_NS', 'AUXILIARY',
-                                                                    'READINESS_EVIDENCE_FAILURES')}
+                                                                    'READINESS_EVIDENCE_FAILURES', 'RUN')}
         S.MODULES = {'cec-net-routing.py': R}
         S.OWNED, S.DIRECTORY, S.STOP, S.CLEANING = [], self.directory, False, False
         S.CLEANUP_UNTIL_NS, S.AUXILIARY = None, False
         S.READINESS_EVIDENCE_FAILURES = []
+        S.RUN = None
         S.PLAN = {'clock': {'boot_id': 'public-fixture'}, 'work_deadline_ns': 1000 * 10**9,
                   'stop_deadline_ns': 1045 * 10**9, 'resources': {'cgroup': '/public-never-used'}}
         self.fx = fixtures()
@@ -263,7 +286,7 @@ class NamespaceSmokeComponents(unittest.TestCase):
     def health(self):
         profile = self.fx[0]['profile_identity']
         return {'config_hash_hex': self.fx[1]['config_hash_hex'], 'profile_id_hex': profile['profile_id_hex'],
-                'ready': True, 'signing_halted': False, 'height': 2,
+                'ready': True, 'signing_halted': False, 'height': 2, 'reserve_count': 0, 'backlog': 0,
                 'version_hashes': {'node_binary_sha256': self.fx[1]['binaries']['node']['sha256'],
                                    'cargo_lock_sha256': profile['artifact_sha256']['Cargo.lock'],
                                    'crypto_profile_sha256': profile['artifact_sha256']['crypto-profile.json'],
@@ -674,16 +697,17 @@ class NamespaceSmokeComponents(unittest.TestCase):
 
     def test_both_readiness_loops_propagate_fatal_gates_and_save_observations(self):
         S.PLAN['input'] = self.fx[0]
-        run = types.SimpleNamespace(path=self.directory, manifest=self.fx[1])
+        run, nodes = self.h0_fixture()
         codes = ('OPERATOR_STOPPED', 'CONTROLLER_DEADLINE', 'CHILD_LOG_BOUND',
                  'TOTAL_CHILD_LOG_BOUND', 'HTTP_HEADER_DUPLICATE', 'HEALTH_CONTEXT')
-        for function in (S.fresh_node_heads, S.signed_h2):
+        for function, transport in ((S.fresh_node_heads, 'request_info'), (S.signed_h2, 'request')):
             for code in codes:
                 with self.subTest(function=function.__name__, code=code), \
                      patch.object(S, 'remaining', return_value=10), patch.object(S, 'daemons_live'), \
+                     patch.object(S, 'owned_identity', return_value={'pid': 101, 'start_ticks': 202}), \
                      patch.object(S, 'immutable_json', return_value=self.fx[2]), \
-                     patch.object(S, 'request', side_effect=S.Failure(code)) as request, patch.object(S, 'save') as save:
-                    self.failure(code, function, run, [])
+                     patch.object(S, transport, side_effect=S.Failure(code)) as request, patch.object(S, 'save') as save:
+                    self.failure(code, function, run, nodes)
                     request.assert_called_once()
                     save.assert_called_once()
                     observation = save.call_args.args[1]
@@ -693,9 +717,8 @@ class NamespaceSmokeComponents(unittest.TestCase):
 
     def test_connection_refused_errno_retries_then_retains_valid_h0(self):
         S.PLAN['input'] = self.fx[0]
-        run = types.SimpleNamespace(path=self.directory, manifest=self.fx[1])
-        value = self.health()
-        value.update(height=0, state_hash_hex='aa' * 32, reserve_count=0, backlog=0)
+        run, nodes = self.h0_fixture()
+        value = {'height': 0, 'state_hash_hex': 'aa' * 32}
         calls = 0
         def query(*_args):
             nonlocal calls
@@ -704,15 +727,18 @@ class NamespaceSmokeComponents(unittest.TestCase):
                 raise ConnectionRefusedError(errno.ECONNREFUSED, 'public refused-connection fixture')
             return copy.deepcopy(value)
         with patch.object(S, 'remaining', return_value=10), \
+             patch.object(S, 'owned_identity', return_value={'pid': 101, 'start_ticks': 202}), \
              patch.object(S, 'immutable_json', return_value=self.fx[2]), \
-             patch.object(S, 'request', side_effect=query), patch.object(S.time, 'sleep'), patch.object(S, 'save') as save:
-            S.fresh_node_heads(run, [])
+             patch.object(S, 'request_info', side_effect=query), patch.object(S.time, 'sleep'), patch.object(S, 'save') as save:
+            S.fresh_node_heads(run, nodes)
         self.assertEqual(calls, 5)
         observation = save.call_args.args[1]
         self.assertIsNone(observation['failure'])
         self.assertEqual(set(observation['final']), set(S.VALIDATORS))
-        self.assertEqual(observation['polls'][0]['failure'], 'API_CONNECTION_REFUSED')
+        self.assertEqual(observation['polls'][0]['failure'], 'INFO_CONNECTION_REFUSED')
         self.assertTrue(observation['polls'][0]['retryable'])
+        self.assertEqual(observation['completed_info_responses'], 4)
+        self.assertEqual(observation['observation'], 'ABCI_INFO_V0_38')
 
     def test_request_projects_connect_ex_refusal_and_closes_owned_socket(self):
         S.PLAN['routes'] = self.fx[-1]
@@ -751,6 +777,293 @@ class NamespaceSmokeComponents(unittest.TestCase):
             self.failure('OPERATOR_STOPPED', S.signed_h2, run, [])
             self.assertEqual(S.READINESS_EVIDENCE_FAILURES, ['READINESS_EVIDENCE_PERSIST_FAILED'])
             self.failure('READINESS_EVIDENCE_PERSIST_FAILED', S.persist_readiness, 'readiness-private.json', {}, None)
+
+
+    def h0_fixture(self):
+        run = types.SimpleNamespace(path=self.directory, manifest=self.fx[1], check_process=Mock(return_value=True))
+        nodes = [{'record': {'label': role + '-node', 'pid': 100 + index, 'start_ticks': 200 + index},
+                  'native_record': {'operator': role, 'kind': 'node'}} for index, role in enumerate(S.VALIDATORS)]
+        return run, nodes
+
+    @contextlib.contextmanager
+    def info_transport(self, stream):
+        S.PLAN['routes'] = self.fx[-1]
+        with patch.object(S, 'own_role'), patch.object(S, 'remaining', return_value=1), \
+             patch.object(S, 'check_logs'), patch.object(S.socket, 'socket', return_value=stream), \
+             patch.object(S.select, 'select', side_effect=lambda r, w, _x, _t: (r, w, [])):
+            yield self.fx[-1]['roster'][0]['abci']
+
+    def test_info_exact_public_schema_default_zero_height_and_app_version(self):
+        self.assertEqual(S.INFO_REQUEST, b'\x02\x1a\x00')
+        self.assertEqual(len(PUBLIC_INFO_FRAME), 62)
+        self.assertEqual(S.info_response(PUBLIC_INFO_FRAME), {'height': 0, 'state_hash_hex': 'aa' * 32})
+        self.assertEqual(S.info_response(public_info_frame(PUBLIC_INFO_FRAME[3:] + b'\x18\x00\x20\x00')),
+                         {'height': 0, 'state_hash_hex': 'aa' * 32})
+
+    def test_info_schema_duplicate_wrong_variant_and_typed_fields_are_fatal(self):
+        inner = PUBLIC_INFO_FRAME[3:]
+        cases = [
+            ('INFO_UNSUPPORTED_FIELD', b'\x02\x1a\x00'),
+            ('INFO_UNSUPPORTED_FIELD', public_info_frame(inner + b'\x30\x00')),
+            ('INFO_DUPLICATE_FIELD', public_info_frame(inner + b'\x2a\x20' + b'\xaa' * 32)),
+            ('INFO_FIELD_TYPE', public_info_frame(inner[:25] + b'\x28\x00')),
+            ('INFO_APPLICATION_IDENTITY', public_info_frame(inner.replace(b'cec-v0', b'bad-v0'))),
+            ('INFO_APPLICATION_IDENTITY', public_info_frame(inner.replace(b'0.1.0', b'9.9.9'))),
+            ('INFO_APPLICATION_IDENTITY', public_info_frame(inner + b'\x18\x01')),
+            ('INFO_COMMITTED_IDENTITY', public_info_frame(inner[:25])),
+            ('INFO_COMMITTED_IDENTITY', public_info_frame(inner[:25] + b'\x2a\x1f' + b'\xaa' * 31)),
+            ('INFO_COMMITTED_IDENTITY', public_info_frame(inner + b'\x20' + public_varint(2**64 - 1))),
+            ('INFO_FIELD_BOUND', public_info_frame(b'\x0a\x80\x80\x04')),
+            ('INFO_VARINT_NONMINIMAL', public_info_frame(b'\x8a\x00' + inner[1:])),
+        ]
+        for code, frame in cases:
+            with self.subTest(code=code, bytes=len(frame)):
+                self.failure(code, S.info_response, frame)
+
+    def test_info_varint_overflow_nonminimal_and_truncated_are_not_retried(self):
+        for raw, code in ((b'\x80\x00', 'INFO_VARINT_NONMINIMAL'), (b'\x80', 'INFO_VARINT_EOF'),
+                          (b'\xff' * 9 + b'\x02', 'INFO_VARINT_OVERFLOW'),
+                          (b'\x80' * 10, 'INFO_VARINT_OVERFLOW')):
+            self.failure(code, S.info_varint, raw, 0)
+            self.assertIsNone(S.transient_info(S.Failure(code)))
+        self.assertEqual(S.info_varint(b'\xff' * 9 + b'\x01', 0), (2**64 - 1, 10))
+
+    def test_info_frame_cap_truncation_and_trailing_data(self):
+        for raw, code in ((b'\x00', 'INFO_FRAME_BOUND'),
+                          (public_varint(65537) + b'\x22\x00', 'INFO_FRAME_BOUND'),
+                          (PUBLIC_INFO_FRAME[:-1], 'INFO_FRAME_LENGTH'),
+                          (PUBLIC_INFO_FRAME + b'\x00', 'INFO_FRAME_LENGTH'),
+                          (b'\x00' * 65547, 'INFO_FRAME_BOUND')):
+            self.failure(code, S.info_response, raw)
+
+    def test_info_partial_writes_and_response_fragments_keep_exact_request(self):
+        stream = Mock()
+        stream.connect_ex.return_value = errno.EINPROGRESS
+        stream.getsockopt.return_value = 0
+        stream.send.side_effect = [1, BlockingIOError(), 2]
+        stream.recv.side_effect = [PUBLIC_INFO_FRAME[:1], PUBLIC_INFO_FRAME[1:2], PUBLIC_INFO_FRAME[2:]]
+        with self.info_transport(stream) as address:
+            self.assertEqual(S.request_info(address, time.monotonic() + 2),
+                             {'height': 0, 'state_hash_hex': 'aa' * 32})
+        self.assertEqual([call.args[0] for call in stream.send.call_args_list],
+                         [b'\x02\x1a\x00', b'\x1a\x00', b'\x1a\x00'])
+        stream.setblocking.assert_called_once_with(False)
+        stream.close.assert_called_once()
+
+    def test_info_immediate_connect_return_after_original_deadline_refuses(self):
+        clock = [0.0]
+        stream = Mock()
+        def late(_address):
+            clock[0] = 2.0
+            return 0
+        stream.connect_ex.side_effect = late
+        with self.info_transport(stream) as address, patch.object(S.time, 'monotonic', side_effect=lambda: clock[0]):
+            self.failure('INFO_REQUEST_DEADLINE', S.request_info, address, 2.0)
+        stream.send.assert_not_called()
+        stream.close.assert_called_once()
+
+    def test_info_partial_frame_eof_or_expiry_is_fatal_but_empty_exchange_can_retry(self):
+        for suffix in (b'', ConnectionResetError(errno.ECONNRESET, 'public byte fixture')):
+            stream = Mock(); stream.connect_ex.return_value = 0; stream.send.side_effect = len
+            stream.recv.side_effect = [b'\x3d', suffix]
+            with self.info_transport(stream) as address:
+                self.failure('INFO_FRAME_EOF', S.request_info, address, time.monotonic() + 2)
+            stream.close.assert_called_once()
+        clock = [0.0]
+        stream = Mock(); stream.connect_ex.return_value = 0; stream.send.side_effect = len
+        def late(_maximum):
+            clock[0] = 2.0
+            return b'\x3d'
+        stream.recv.side_effect = late
+        with self.info_transport(stream) as address, patch.object(S.time, 'monotonic', side_effect=lambda: clock[0]):
+            self.failure('INFO_PARTIAL_RESPONSE_DEADLINE', S.request_info, address, 2.0)
+        for code in ('INFO_FRAME_EOF', 'INFO_PARTIAL_RESPONSE_DEADLINE', 'INITIAL_H0_DEADLINE',
+                     'OPERATOR_STOPPED', 'CONTROLLER_DEADLINE', 'CHILD_LOG_BOUND'):
+            self.assertIsNone(S.transient_info(S.Failure(code)))
+        for code in ('INFO_CONNECTION_REFUSED', 'INFO_PREMATURE_EOF', 'INFO_REQUEST_DEADLINE'):
+            self.assertEqual(S.transient_info(S.Failure(code)), code)
+
+    def test_info_fixed_destination_and_connect_refusal_before_any_payload(self):
+        S.PLAN['routes'] = self.fx[-1]
+        with patch.object(S, 'own_role'), patch.object(S.socket, 'socket') as constructor:
+            self.failure('INFO_FIXED_DESTINATION', S.request_info, '127.0.0.1:1', time.monotonic() + 2)
+            constructor.assert_not_called()
+        stream = Mock(); stream.connect_ex.return_value = errno.ECONNREFUSED
+        with self.info_transport(stream) as address:
+            self.failure('INFO_CONNECTION_REFUSED', S.request_info, address, time.monotonic() + 2)
+        stream.send.assert_not_called(); stream.close.assert_called_once()
+
+    def test_h0_wrong_height_hash_or_type_preserves_failure_before_engine(self):
+        run, nodes = self.h0_fixture()
+        for bad in ({'height': 1, 'state_hash_hex': 'aa' * 32},
+                    {'height': 0, 'state_hash_hex': 'bb' * 32},
+                    {'height': False, 'state_hash_hex': 'aa' * 32}):
+            with patch.object(S, 'remaining', return_value=30), \
+                 patch.object(S, 'owned_identity', return_value={'pid': 100, 'start_ticks': 200}), \
+                 patch.object(S, 'immutable_json', return_value=self.fx[2]), \
+                 patch.object(S, 'request_info', return_value=bad), patch.object(S, 'request') as http, \
+                 patch.object(S, 'save') as save:
+                self.failure('NODE_STORE_NOT_PRISTINE_GENESIS', S.fresh_node_heads, run, nodes)
+                http.assert_not_called()
+            record = save.call_args.args[1]
+            self.assertEqual(record['failure'], 'NODE_STORE_NOT_PRISTINE_GENESIS')
+            self.assertEqual(record['final'], {})
+            self.assertEqual(record['completed_info_responses'], 1)
+
+    def test_h0_same_retained_node_before_after_and_complete_node_census(self):
+        run, nodes = self.h0_fixture()
+        calls = [0]
+        def observe(item, _live):
+            calls[0] += 1
+            return {'pid': item['record']['pid'],
+                    'start_ticks': 999 if calls[0] == 6 else item['record']['start_ticks']}
+        with patch.object(S, 'remaining', return_value=30), patch.object(S, 'owned_identity', side_effect=observe), \
+             patch.object(S, 'immutable_json', return_value=self.fx[2]), \
+             patch.object(S, 'request_info', return_value={'height': 0, 'state_hash_hex': 'aa' * 32}), \
+             patch.object(S, 'save') as save:
+            self.failure('H0_NODE_IDENTITY_CHANGED', S.fresh_node_heads, run, nodes)
+            self.assertEqual(save.call_args.args[1]['failure'], 'H0_NODE_IDENTITY_CHANGED')
+            self.failure('H0_EXACT_NODE_CENSUS', S.fresh_node_heads, run, nodes[:-1])
+
+    def test_h0_original_phase_deadline_never_becomes_a_renewed_retry(self):
+        run, nodes = self.h0_fixture()
+        clock = [0.0]
+        def late(_address, until):
+            self.assertEqual(until, 2.0)
+            clock[0] = 30.0
+            raise S.Failure('INFO_REQUEST_DEADLINE')
+        with patch.object(S.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(S, 'remaining', return_value=30), \
+             patch.object(S, 'owned_identity', return_value={'pid': 100, 'start_ticks': 200}), \
+             patch.object(S, 'immutable_json', return_value=self.fx[2]), \
+             patch.object(S, 'request_info', side_effect=late) as info, patch.object(S, 'save') as save:
+            self.failure('INITIAL_H0_DEADLINE', S.fresh_node_heads, run, nodes)
+            info.assert_called_once()
+        self.assertEqual(save.call_args.args[1]['failure'], 'INITIAL_H0_DEADLINE')
+        self.assertEqual(save.call_args.args[1]['polls'][0]['failure'], 'INFO_REQUEST_DEADLINE')
+
+    def test_ready_h2_requires_typed_real_zero_reservations_and_backlog(self):
+        self.assertTrue(S.pristine_h2_health(self.health(), self.fx[1], self.fx[0]['profile_identity']))
+        for key in ('reserve_count', 'backlog'):
+            for bad in (1, True, False, None, -1, '0'):
+                value = self.health(); value[key] = bad
+                self.failure('POST_ENGINE_PRISTINE_COUNTS', S.pristine_h2_health,
+                             value, self.fx[1], self.fx[0]['profile_identity'])
+        value = self.health(); value['ready'] = False; value.pop('backlog')
+        self.assertFalse(S.pristine_h2_health(value, self.fx[1], self.fx[0]['profile_identity']))
+
+    def test_signed_h2_checks_actual_counts_before_any_checkpoint_or_replay(self):
+        S.PLAN['input'] = self.fx[0]
+        run, nodes = self.h0_fixture()
+        value = self.health(); value['reserve_count'] = 1
+        with patch.object(S, 'remaining', return_value=120), patch.object(S, 'daemons_live'), \
+             patch.object(S, 'request', return_value=value) as query, patch.object(S, 'command') as command, \
+             patch.object(S, 'save') as save:
+            self.failure('POST_ENGINE_PRISTINE_COUNTS', S.signed_h2, run, nodes)
+            self.assertEqual(query.call_args.args[1], {'operation': 'get_health'})
+            query.assert_called_once(); command.assert_not_called()
+        self.assertEqual(save.call_args.args[1]['failure'], 'POST_ENGINE_PRISTINE_COUNTS')
+
+    def test_coordinator_all_four_loaded_info_responses_precede_first_engine(self):
+        run, nodes = self.h0_fixture()
+        S.PLAN.update(input=self.fx[0], input_sha256='44' * 32, routes=self.fx[-1])
+        S.MODULES['cec-lab'] = types.SimpleNamespace(Run=Mock(return_value=run), reference_profile_identity=Mock())
+        S.MODULES['cec-net-forwarder.py'] = types.SimpleNamespace(checked_resources=Mock(return_value={}))
+        roles = (*S.VALIDATORS, 'bridge')
+        holders, descriptors = {role: {} for role in roles}, {role: 40 + index for index, role in enumerate(S.VALIDATORS)}
+        baseline = {role: {'namespace': {'net': 10 + index, 'user': 20}} for index, role in enumerate(roles)}
+        events, channel = [], Mock(); channel.receive.return_value = {'op': 'go'}
+        def start(_run, operator, kind, _net, _user, retained):
+            role = operator['operator_id']; events.append((kind, role))
+            if kind == 'engine':
+                self.assertEqual([v for k, v in events if k == 'info'], list(S.VALIDATORS))
+                raise S.Failure('PUBLIC_COMPONENT_STOP_BEFORE_ENGINE_EXEC')
+            retained.append(nodes[S.VALIDATORS.index(role)])
+        def probe(role, *_args):
+            line = Mock(); row = next(row for row in self.fx[-1]['roster'] if row['operator_id'] == role)
+            line.receive.side_effect = [
+                {'status': 'PROBE_READY', 'role': role, 'namespace': baseline[role]['namespace']},
+                {'status': 'ABCI_LISTENING', 'role': role, 'namespace': baseline[role]['namespace'],
+                 'endpoint': row['abci'], 'attempts': 1}]
+            return {'line': line}
+        def info(address, _until):
+            events.append(('info', next(row['operator_id'] for row in self.fx[1]['validators'] if row['abci_address'] == address)))
+            return {'height': 0, 'state_hash_hex': 'aa' * 32}
+        with contextlib.ExitStack() as stack:
+            patches = {
+                'isolated': Mock(return_value={'net': 1, 'user': 2}),
+                'read': Mock(return_value=b'{"outer":{"pid":1,"start_ticks":2}}'),
+                'process': Mock(return_value={'pid': 1, 'start_ticks': 2}), 'Line': Mock(return_value=channel),
+                'lease': Mock(return_value=contextlib.nullcontext()), 'fresh_run': Mock(),
+                'topology_start': Mock(return_value=(holders, descriptors, 50)),
+                'all_offloads': Mock(return_value={}), 'all_snapshots': Mock(return_value=baseline),
+                'forwarders_start': Mock(return_value={}), 'start_daemon': Mock(side_effect=start),
+                'start_probe': Mock(side_effect=probe), 'probe_holder': Mock(return_value={}),
+                'reap': Mock(return_value=0), 'remaining': Mock(return_value=30),
+                'owned_identity': Mock(return_value={'pid': 100, 'start_ticks': 200}),
+                'immutable_json': Mock(return_value=self.fx[2]), 'request_info': Mock(side_effect=info),
+                'request': Mock(), 'daemon_stop': Mock(), 'begin_cleanup': Mock(),
+                'close_all': Mock(return_value=[]), 'save': Mock(),
+            }
+            for name, replacement in patches.items():
+                stack.enter_context(patch.object(S, name, replacement))
+            stack.enter_context(patch.object(S.os, 'getppid', return_value=1))
+            stack.enter_context(patch.object(S.os, 'close'))
+            stack.enter_context(patch.object(S.ctypes, 'CDLL', return_value=types.SimpleNamespace(prctl=Mock(return_value=0))))
+            self.assertEqual(S.coordinator(), 1)  # Deliberate fixture stop; no native process was created.
+            patches['request'].assert_not_called()
+        self.assertEqual(events, [('node', role) for role in S.VALIDATORS]
+                         + [('info', role) for role in S.VALIDATORS] + [('engine', 'v000')])
+
+    def test_info_actual_public_loopback_bytes_with_bounded_owned_socket_cleanup(self):
+        # Actual TCP and framing only. This server is a fixed public byte fixture,
+        # not CecApplication, and carries no key, history, payment or native credit.
+        observed, errors, accepted = [], [], []
+        def serve():
+            try:
+                until = time.monotonic() + 2
+                with listener.accept()[0] as connection:
+                    accepted.append(connection)
+                    raw = bytearray()
+                    while len(raw) < 3:
+                        left = until - time.monotonic()
+                        if left <= 0:
+                            raise TimeoutError('PUBLIC_FIXTURE_DEADLINE')
+                        connection.settimeout(left)
+                        part = connection.recv(3 - len(raw))
+                        if not part:
+                            raise RuntimeError('PUBLIC_FIXTURE_EOF')
+                        raw.extend(part)
+                    observed.append(bytes(raw))
+                    if raw != b'\x02\x1a\x00':
+                        raise RuntimeError('PUBLIC_FIXTURE_REQUEST')
+                    for fragment in (PUBLIC_INFO_FRAME[:2], PUBLIC_INFO_FRAME[2:]):
+                        left = until - time.monotonic()
+                        if left <= 0:
+                            raise TimeoutError('PUBLIC_FIXTURE_DEADLINE')
+                        connection.settimeout(left)
+                        connection.sendall(fragment)
+            except BaseException as error:
+                errors.append(type(error).__name__)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(('127.0.0.1', 0)); listener.listen(1); listener.settimeout(2)
+            address = '127.0.0.1:' + str(listener.getsockname()[1])
+            S.PLAN['routes'] = copy.deepcopy(self.fx[-1])
+            S.PLAN['routes']['roster'][0]['abci'] = address
+            worker = threading.Thread(target=serve, name='cec-public-info-byte-fixture')
+            worker.start()
+            try:
+                with patch.object(S, 'own_role'), patch.object(S, 'remaining', return_value=2), patch.object(S, 'check_logs'):
+                    self.assertEqual(S.request_info(address, time.monotonic() + 2),
+                                     {'height': 0, 'state_hash_hex': 'aa' * 32})
+            finally:
+                listener.close()
+                worker.join(3)
+                self.assertFalse(worker.is_alive(), 'Bounded fixture thread did not finish')
+        self.assertEqual(errors, [])
+        self.assertEqual(observed, [b'\x02\x1a\x00'])
+        self.assertEqual(listener.fileno(), -1)
+        self.assertEqual([connection.fileno() for connection in accepted], [-1])
 
 
 if __name__ == '__main__':
