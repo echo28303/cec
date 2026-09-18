@@ -155,13 +155,40 @@ def input_contract(raw, expected_hash, forwarder, routing, now_ns, actual_clock)
     return base, routes, policy
 
 
+def release_record(forwarder, input_sha256, base):
+    """Actual one-shot gate transition, emitted on its retained control pipe.
+
+    No scheduled-time inference: called synchronously by advance after the
+    transition and before any released connection can be admitted.
+    """
+    policy = forwarder.policy
+    need(forwarder.released_ns is not None, 'GATE_RELEASE_EVENT_BEFORE_TRANSITION')
+    with open('/proc/self/stat', 'rb') as stream:
+        raw = stream.read(4097)
+    need(len(raw) <= 4096, 'GATE_PROCESS_IDENTITY_BOUND')
+    fields = raw[raw.rfind(b')') + 2:].split()
+    return {'schema': 'cec-fixed-cec-delivery-gate-release-v1',
+        'input_sha256': input_sha256, 'participant': base['participant'],
+        'namespace': base['namespace'], 'context': base['plan']['context'],
+        'process': {'pid': os.getpid(), 'start_ticks': int(fields[19]), 'boot_id': policy.clock[0]},
+        'gate_declaration_sha256': policy.declaration_sha256,
+        'route_plan_sha256': policy.plan_sha256, 'context_sha256': policy.context_sha256,
+        'route_indices': list(policy.route_indices),
+        'clock': dict(zip(('boot_id', 'clock_name', 'time_namespace'), policy.clock)),
+        'start_ns': policy.start_ns, 'scheduled_release_ns': policy.release_ns,
+        'end_ns': policy.end_ns, 'actual_release_ns': forwarder.released_ns,
+        'release_count': 1, 'events': [dict(row) for row in forwarder.events],
+        'blocked_connections': [dict(row) for row in forwarder.connections
+            if row['route_index'] in policy.route_indices and row['phase'] == 'BLOCKED']}
+
+
 def gate_class(forwarder):
     """Subclass only connection admission and gate checks around qualified IO."""
     f, base = forwarder, forwarder.Forwarder
 
     class DeliveryGate(base):
         def __init__(self, routes, limits, until, policy, connect_seconds=2, drain_seconds=2,
-                     clock_ns=time.monotonic_ns, context=clock_identity):
+                     clock_ns=time.monotonic_ns, context=clock_identity, release_event=None):
             f.need(type(policy) is Policy and type(policy.route_indices) is tuple
                    and 1 <= len(policy.route_indices) <= f.MAX_LISTENERS
                    and all(type(index) is int for index in policy.route_indices)
@@ -172,6 +199,7 @@ def gate_class(forwarder):
             f.need(all(index in by_index and by_index[index].service == 'cec_peer'
                        for index in policy.route_indices), 'GATE_LOCAL_ROUTE_IDENTITY')
             self.policy, self.clock_ns, self.clock_context = policy, clock_ns, context
+            self.release_event = release_event
             now = clock_ns()
             f.need(type(now) is int and policy.start_ns <= now < policy.release_ns < policy.end_ns
                    and context() == policy.clock, 'GATE_INITIAL_CLOCK_CONTEXT')
@@ -208,6 +236,8 @@ def gate_class(forwarder):
                 if now >= self.policy.release_ns and self.stop_until is None:
                     self.released_ns = now
                     self.events.append({'event': 'RELEASED', 'observed_ns': now})
+                    if self.release_event is not None:
+                        self.release_event(self)
             return now
 
         def accept(self, route):
@@ -365,7 +395,9 @@ def main():
         f.need(not pending and time.monotonic_ns() < policy.release_ns and time.monotonic() < until,
                'GATE_STARTUP_CANCELLED_OR_EXPIRED')
         forwarder = gate_class(f)(routes, value['plan']['limits'], until, policy,
-                                 value['connect_milliseconds'] / 1000, value['drain_milliseconds'] / 1000)
+                                 value['connect_milliseconds'] / 1000, value['drain_milliseconds'] / 1000,
+                                 release_event=lambda gate: print(canonical(
+                                     release_record(gate, sys.argv[4], value)).decode(), end='', flush=True))
         forwarder.start()
         f.need(time.monotonic_ns() < policy.release_ns and clock_identity() == policy.clock,
                'GATE_READY_AFTER_DECLARED_RELEASE')

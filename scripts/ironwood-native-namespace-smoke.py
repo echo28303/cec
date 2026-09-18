@@ -100,7 +100,7 @@ class RuntimeContract:
     entry authority. That separate coordinator remains required.
     """
     __slots__ = ('kind', 'input_schema', 'schema', 'directory_name', 'scope',
-                 'entrypoint', 'extra_sources', 'checkpoint_limit')
+                 'entrypoint', 'extra_sources', 'checkpoint_limit', 'child_limit')
     CONCURRENT_SOURCES = frozenset(('ironwood-concurrent-namespace.py',
         'cec-bench-concurrent.py', 'cec-bench-closed-loop.py', 'cec-bench-storage.py',
         'cec-bench-network.py', 'cec-bench-network-producer.py', 'cec-bench-network-hook.py',
@@ -108,10 +108,15 @@ class RuntimeContract:
         'cec-native-storage-metrics.py', 'cec-ram-only.py',
         'cec-bench-sequential.py', 'cec-benchmark-summary.py'))
 
+    PUBLICATION_SOURCES = frozenset(('ironwood-publication-namespace.py',
+        'cec-publication-artifact-transport.py', 'cec-net-delivery-gate.py',
+        'cec-publication-delivery-adapter.py', 'cec-publication-recovery-observer.py'))
+
     def __init__(self, kind='smoke', *, extra_sources=None):
-        need(kind in ('smoke', 'concurrent'), 'RUNTIME_CONTRACT_KIND')
+        need(kind in ('smoke', 'concurrent', 'publication'), 'RUNTIME_CONTRACT_KIND')
         extras = {} if extra_sources is None else extra_sources
-        need(type(extras) is dict and set(extras) == (set() if kind == 'smoke' else self.CONCURRENT_SOURCES)
+        need(type(extras) is dict and set(extras) == (set() if kind == 'smoke' else
+             self.CONCURRENT_SOURCES if kind == 'concurrent' else self.PUBLICATION_SOURCES)
              and all(hexdigest(value) for value in extras.values()), 'RUNTIME_CONTRACT_SOURCES')
         values = {'kind': kind, 'extra_sources': types.MappingProxyType(dict(extras)),
             'input_schema': 'cec-ironwood-namespace-smoke-input-v1' if kind == 'smoke'
@@ -124,7 +129,15 @@ class RuntimeContract:
                 'Fresh n4 guarded Ironwood concurrent namespace runtime; actual workload, '
                 'counter coverage, replay and terminal ownership require separate measured evidence.',
             'entrypoint': SELF.name if kind == 'smoke' else 'ironwood-concurrent-namespace.py',
-            'checkpoint_limit': 2 if kind == 'smoke' else 4096}
+            'checkpoint_limit': 2 if kind == 'smoke' else 4096,
+            'child_limit': CHILD_LIMIT if kind != 'publication' else 1536}
+        if kind == 'publication':
+            values.update(input_schema='cec-ironwood-publication-namespace-input-v1',
+                schema='cec-ironwood-publication-namespace-runtime-v1',
+                directory_name='ironwood-publication-namespace-01',
+                entrypoint='ironwood-publication-namespace.py',
+                scope='Fresh n4 Ironwood publication fault runtime; separate original availability, recovery, '
+                      'cryptographic verification, signed replay, stopped inspection and closure are required.')
         for name, value in values.items():
             object.__setattr__(self, name, value)
 
@@ -533,7 +546,7 @@ def child_preexec(drop_caps):
 def retain(label, argv, *, pass_fds=(), image_fd=None, interactive=False, drop_caps=False, workers=None, daemon_logs=False):
     """Popen ownership is appended before *any* fallible identity/pidfd/save work."""
     remaining()
-    need(len(OWNED) < CHILD_LIMIT and len(os.listdir('/proc/self/task')) == 1, 'PROCESS_CENSUS_BOUND')
+    need(len(OWNED) < CONTRACT.child_limit and len(os.listdir('/proc/self/task')) == 1, 'PROCESS_CENSUS_BOUND')
     need(re.fullmatch('[a-z0-9-]{1,45}', label) is not None, 'PROCESS_LABEL')
     need(workers is None or integer(workers, 1, 12), 'COMMAND_WORKER_BOUND')
     need(type(daemon_logs) is bool, 'DAEMON_LOG_SELECTION')
@@ -962,10 +975,21 @@ def persisted_owned(run, daemon_items):
 
 
 def start_exec(label, net_fd, user_fd, argv, expected_sha, interactive=False, witness_fds=(), *, workers=None, daemon_logs=False):
-    need(not witness_fds or (label in ('abci-probe-' + role for role in VALIDATORS)
-         and type(witness_fds) is tuple and len(witness_fds) == 2 and len(set(witness_fds)) == 2
-         and all(integer(fd, 3, 2**31 - 1) for fd in witness_fds)
-         and argv[-4:-1] == [label.removeprefix('abci-probe-'), *map(str, witness_fds)]), 'PROBE_WITNESS_EXEC_ALLOWLIST')
+    witness_argv = argv[:-2] if CONTRACT.kind == 'publication' and len(argv) >= 2 and argv[-2] == '--work-deadline-ns' else argv
+    probe_witness = (label in ('abci-probe-' + role for role in VALIDATORS)
+                     and witness_argv[-4:-1] == [label.removeprefix('abci-probe-'), *map(str, witness_fds)])
+    publication_witness = (CONTRACT.kind == 'publication' and len(witness_argv) >= 10
+        and witness_argv[:4] == [PLAN['input']['tool_images']['python']['path'], '-I', '-B',
+                               str(DIRECTORY / 'source' / CONTRACT.entrypoint)]
+        and witness_argv[5:7] == [str(DIRECTORY), PLAN['plan_sha256']]
+        and witness_argv[7:9] == list(map(str, witness_fds)) and hexdigest(witness_argv[9])
+        and ((label == 'publication-control-server' and witness_argv[4] == '--control-server' and len(witness_argv) == 10)
+             or (re.fullmatch(r'artifact-[0-9]{4}', label) and witness_argv[4] == '--artifact-request'
+                 and len(witness_argv) == 12 and witness_argv[10] == str(DIRECTORY / ('artifact-request-' + label[9:] + '.json'))
+                 and hexdigest(witness_argv[11]))))
+    need(not witness_fds or (type(witness_fds) is tuple and len(witness_fds) == 2
+         and len(set(witness_fds)) == 2 and all(integer(fd, 3, 2**31 - 1) for fd in witness_fds)
+         and (probe_witness or publication_witness)), 'PROBE_WITNESS_EXEC_ALLOWLIST')
     launch, python_fd, primary = None, None, None
     try:
         python = PLAN['input']['tool_images']['python']
@@ -1056,8 +1080,14 @@ def probe_descriptor(fd, kind, expected_inode):
 
 
 def probe_holder(role, item, net_fd, user_fd):
+    need(role in VALIDATORS, 'PROBE_ROLE')
+    return _namespace_holder(role, item, net_fd, user_fd)
+
+
+def _namespace_holder(role, item, net_fd, user_fd):
     """Capability-retaining coordinator checks the live, retained holder."""
-    need(role in VALIDATORS and any(owned is item for owned in OWNED)
+    need((role in VALIDATORS or (CONTRACT.kind == 'publication' and role == 'client'))
+         and any(owned is item for owned in OWNED)
          and item['record']['label'] == 'holder-' + role and item['pidfd'] is not None,
          'PROBE_RETAINED_HOLDER_REQUIRED')
     own_role('client' if CONTRACT.kind == 'smoke' else 'bridge')
@@ -1108,7 +1138,13 @@ def start_probe(role, holder_item, net_fd, user_fd):
 
 def dropped_probe_role(role, net_fd, user_fd, expected):
     """Explicit inherited-descriptor path. Never falls back from own_role failure."""
-    need(role in VALIDATORS and net_fd != user_fd and hexdigest(expected), 'PROBE_AUTHORITY_ARGUMENT')
+    need(role in VALIDATORS, 'PROBE_ROLE')
+    return _dropped_namespace_role(role, net_fd, user_fd, expected)
+
+
+def _dropped_namespace_role(role, net_fd, user_fd, expected):
+    need((role in VALIDATORS or (CONTRACT.kind == 'publication' and role == 'client'))
+         and net_fd != user_fd and hexdigest(expected), 'PROBE_AUTHORITY_ARGUMENT')
     raw = read(DIRECTORY / ('probe-authority-' + role + '.json'), MESSAGE_LIMIT)
     need(sha(raw) == expected, 'PROBE_AUTHORITY_PIN')
     authority = parsed(raw, MESSAGE_LIMIT)
@@ -1149,11 +1185,63 @@ def dropped_probe_role(role, net_fd, user_fd, expected):
     return record
 
 
+class PublicationClientAuthority:
+    """Publication-only inherited nsfs authority; revalidated for every request."""
+    __slots__ = ('_net', '_user', '_sha')
+
+    def __init__(self, net_fd, user_fd, expected):
+        need(CONTRACT.kind == 'publication', 'PUBLICATION_CLIENT_CONTRACT')
+        self._net, self._user, self._sha = net_fd, user_fd, expected
+        self.check()
+
+    def check(self):
+        need(CONTRACT.kind == 'publication', 'PUBLICATION_CLIENT_CONTRACT')
+        return _dropped_namespace_role('client', self._net, self._user, self._sha)
+
+
+def start_publication_client(label, holder_item, net_fd, user_fd, mode, *values):
+    need(CONTRACT.kind == 'publication' and (
+        (mode == '--artifact-request' and re.fullmatch(r'artifact-[0-9]{4}', label) and len(values) == 2)
+        or (mode == '--control-server' and label == 'publication-control-server' and not values)),
+        'PUBLICATION_CLIENT_ENTRY')
+    observed = _namespace_holder('client', holder_item, net_fd, user_fd)
+    parent = process(os.getpid())
+    authority = {'schema': 'cec-namespace-probe-authority-v1', 'role': 'client',
+                 'plan_sha256': PLAN['plan_sha256'], 'input_sha256': PLAN['input_sha256'],
+                 'parent': {'pid': parent['pid'], 'start_ticks': parent['start_ticks']}, **observed}
+    raw = encoded(authority, MESSAGE_LIMIT)
+    path = DIRECTORY / 'probe-authority-client.json'
+    if path.exists():
+        need(read(path, MESSAGE_LIMIT) == raw, 'PUBLICATION_CLIENT_AUTHORITY_CHANGED')
+    else:
+        new_file(path, raw, 0o400)
+    with contextlib.ExitStack() as close:
+        witnesses = []
+        for source_fd in (net_fd, user_fd):
+            fd = os.dup(source_fd)
+            close.callback(os.close, fd)
+            witnesses.append(fd)
+        argv = inner_args(mode, *witnesses, sha(raw), *values)
+        item = start_exec(label, net_fd, user_fd, argv, PLAN['input']['tool_images']['python']['sha256'],
+                          interactive=True, witness_fds=tuple(witnesses))
+        item['record']['publication_client_authority_sha256'] = sha(raw)
+        return item
+
+
+def _client_authority(authority):
+    if authority is None:
+        own_role('client')
+    else:
+        need(CONTRACT.kind == 'publication' and type(authority) is PublicationClientAuthority,
+             'PUBLICATION_CLIENT_TYPED_AUTHORITY')
+        authority.check()
+
+
 def peer_targets():
     value = parsed(read(DIRECTORY / 'topology-peers.json', MESSAGE_LIMIT), MESSAGE_LIMIT)
     need(type(value) is dict and set(value) == set(ROLES), 'TOPOLOGY_PEER_CENSUS')
     coordinator = value['client']
-    if CONTRACT.kind == 'concurrent':
+    if CONTRACT.kind in ('concurrent', 'publication'):
         bridge = parsed(read(DIRECTORY / 'namespace-bridge.json', MESSAGE_LIMIT), MESSAGE_LIMIT)
         need(set(bridge) == {'role', 'namespace', 'owner'} and bridge['role'] == 'bridge', 'BRIDGE_OWNER_RECORD')
         coordinator = bridge['owner']
@@ -1299,7 +1387,8 @@ def holder(role, *, client_server=None):
     global CLEANING
     allowed = (*VALIDATORS, 'bridge') if CONTRACT.kind == 'smoke' else ROLES
     need(role in allowed, 'HOLDER_ROLE')
-    need((client_server is None) if role != 'client' else callable(client_server), 'HOLDER_CLIENT_SERVER')
+    need((client_server is None) if role != 'client' or CONTRACT.kind == 'publication'
+         else callable(client_server), 'HOLDER_CLIENT_SERVER')
     libc = ctypes.CDLL(None, use_errno=True)
     need(libc.unshare(mod('exec').CLONE_NEWNET) == 0, 'HOLDER_UNSHARE')
     context = isolated()
@@ -1310,7 +1399,7 @@ def holder(role, *, client_server=None):
     client_handler = None
     result = {'schema': 'cec-native-namespace-holder-v1', 'role': role, 'status': 'FAIL'}
     try:
-        for _ in range(12 if CONTRACT.kind == 'smoke' else 32780):
+        for _ in range(32780 if CONTRACT.kind == 'concurrent' else 12):
             request = channel.receive(remaining(WORK_SECONDS))
             if request.get('op') == 'client_request':
                 need(CONTRACT.kind == 'concurrent' and role == 'client' and configured,
@@ -1430,9 +1519,9 @@ def public_request_operation(operation, checkpoint_limit):
     need(health or checkpoint, 'API_FIXED_OPERATION')
 
 
-def request(address, operation, until):
+def request(address, operation, until, *, publication_authority=None):
     """Fixed public API requests with a whole-exchange nonblocking deadline."""
-    own_role('client')
+    _client_authority(publication_authority)
     need(address in [row['api'] for row in PLAN['routes']['roster']], 'API_FIXED_DESTINATION')
     public_request_operation(operation, CONTRACT.checkpoint_limit)
     need(type(until) in (int, float) and math.isfinite(until) and time.monotonic() < until, 'API_DEADLINE')
@@ -1547,7 +1636,7 @@ def info_response(raw):
     return {'height': height, 'state_hash_hex': state_hash.hex()}
 
 
-def request_info(address, until):
+def request_info(address, until, *, publication_authority=None):
     """Fixed ABCI Info only; one nonblocking exchange, <=2s including parsing."""
     until = min(until, time.monotonic() + 2)
     incoming, outgoing, total = bytearray(), INFO_REQUEST, None
@@ -1558,7 +1647,7 @@ def request_info(address, until):
         need(time.monotonic() < until,
              'INFO_PARTIAL_RESPONSE_DEADLINE' if incoming else 'INFO_REQUEST_DEADLINE')
 
-    own_role('client')
+    _client_authority(publication_authority)
     need(address in [row['abci'] for row in PLAN['routes']['roster']], 'INFO_FIXED_DESTINATION')
     port = mod('routing').loopback_port(address)
     guard()
@@ -1740,7 +1829,8 @@ def fresh_node_heads(run, daemon_items, *, info_transport=None):
                           'failure': None if primary is None else failure_code(primary),
                           'observation': 'ABCI_INFO_V0_38', 'completed_info_responses': responses,
                           'info_effect': 'Info marks volatile handshake_observed; it is not an engine/guard readiness proof.',
-                          'reservation_evidence': 'Genuine initializer checks reserve_count=0; later same-node ready H2 health must report reserve_count=0 and backlog=0. No pre-engine collector metric is fabricated.'}, primary)
+                          'reservation_evidence': ('Publication was genuinely seeded before node startup; ABCI Info establishes only loaded genesis H0. The publication controller separately requires ready H2 reserve_count=1; no pristine reserve_count=0/backlog=0 assertion is claimed.'
+                              if CONTRACT.kind == 'publication' else 'Genuine initializer checks reserve_count=0; later same-node ready H2 health must report reserve_count=0 and backlog=0. No pre-engine collector metric is fabricated.')}, primary)
 
 
 def replay_summary(summary, checkpoint, genesis):
