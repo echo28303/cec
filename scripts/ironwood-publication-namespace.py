@@ -43,6 +43,11 @@ FIXTURE_BUILD_SHA = '5ece27e7317c1967f8cb432f0263c038b552f0821d5762926393bba4148
 RUNTIME_BUILD_SHA = '410eb020db3f65815e8bc65607656590abfffcfb3729fb3ac42c8b17b85ea30d'
 HELPER_SHA = 'e8f5168aae3c403dbcf3b192db6a1ff3e776b35b833aae55402e13d077f8a720'
 RUNTIME_COMMIT = 'c61952eca6a9b56c08c7769df664a8367a33ad12'
+# Primary must replace None only after independently reviewing an actual v3
+# helper build. Historical fixture02 is never a collector execution fallback.
+COLLECTOR_FIXTURE = None
+COLLECTOR_FIXTURE_SOURCE = 'crates/cec-lab/examples/ironwood_publication_conflict_fixture.rs'
+COLLECTOR_FIXTURE_SOURCE_SHA = 'd455e5a20ec8fe21ca185473eba7707d4e7f1923c01deef8fa2b8377ff23a22d'
 NS = 10**9
 CONTROL_MAX_CALLS = 4 * 4096 + 4 * 120 + 4 * 40 + 4  # checkpoints + H0 + readiness + verify health
 CONTROL_MAX_BYTES = 2 * 1024**3
@@ -59,9 +64,52 @@ def need(ok, code):
 
 
 def collector_case(value):
-    need(type(value) is dict and value.get('schema') in {r[0] for r in CASE_SCHEMAS.values()},
+    need(type(value) is dict and type(value.get('schema')) is str
+         and value['schema'] in {r[0] for r in CASE_SCHEMAS.values()},
          'PUBLICATION_EXPLICIT_CASE_TAG')
     return value['schema'] == 'cec-collector-loss-namespace-freeze-v1'
+
+
+def fixture_pins(value):
+    if not collector_case(value):
+        return {'source_commit':RUNTIME_COMMIT, 'source_sha256':None,
+                'build_sha256':FIXTURE_BUILD_SHA, 'helper_sha256':HELPER_SHA}
+    pins = COLLECTOR_FIXTURE
+    need(type(pins) is dict and set(pins) == {'source_commit','source_sha256','build_sha256','helper_sha256'}
+         and S.hexdigest(pins['source_commit'],40) and pins['source_commit'] != RUNTIME_COMMIT
+         and pins['source_sha256'] == COLLECTOR_FIXTURE_SOURCE_SHA
+         and S.hexdigest(pins['build_sha256']) and S.hexdigest(pins['helper_sha256']),
+         'PUBLICATION_COLLECTOR_FIXTURE_NOT_FROZEN')
+    return dict(pins)
+
+
+def fixture_build_join(build, value):
+    pins = fixture_pins(value)
+    need(type(build) is dict, 'PUBLICATION_BUILD_HELPER_RUNTIME_JOIN')
+    if not collector_case(value):
+        need(build['schema'] == 'cec-ironwood-publication-conflict-helper-build-v2'
+             and build['production_runtime_checkpoint'] == build['source_checkpoint'] == RUNTIME_COMMIT
+             and build['binary']['sha256'] == HELPER_SHA and build['binary']['path'] == value['fixture_helper']['path']
+             and build['qualified_runtime_source_reference'] == S.PLAN['input']['build_freeze'],
+             'PUBLICATION_BUILD_HELPER_RUNTIME_JOIN')
+        return build
+    source = build.get('source_sha256')
+    binary = build.get('binary')
+    need(build.get('schema') == 'cec-ironwood-publication-conflict-helper-build-v3'
+         and build.get('status') == 'COMPONENT_QUALIFIED_NATIVE_NOT_RUN'
+         and build.get('native_execution') is False
+         and build.get('production_runtime_checkpoint') == RUNTIME_COMMIT
+         and build.get('source_checkpoint') == pins['source_commit']
+         and build.get('qualified_runtime_source_reference') == S.PLAN['input']['build_freeze']
+         and type(source) is dict and source.get(COLLECTOR_FIXTURE_SOURCE) == pins['source_sha256']
+         and all(type(name) is str and name and not Path(name).is_absolute()
+                 and '..' not in Path(name).parts and str(Path(name)) == name
+                 and S.hexdigest(pin) for name,pin in source.items())
+         and type(binary) is dict and set(binary) == {'path','sha256','bytes'}
+         and binary['path'] == value['fixture_helper']['path'] and binary['sha256'] == pins['helper_sha256']
+         and S.integer(binary['bytes'],4,S.mod('exec').MAX_EXECUTABLE),
+         'PUBLICATION_COLLECTOR_BUILD_V3_JOIN')
+    return build
 
 
 def held_inputs(value):
@@ -133,7 +181,7 @@ def freeze_shape(value, plan, controller_sha):
     fields = {'schema', 'runtime_plan_sha256', 'controller_sha256', 'run_id', 'manifest_sha256',
               'network_id', 'config_hash', 'profile_id', 'source_commit', 'sources',
               'fixture_build', 'fixture_helper', 'seed_input_sha256', 'entry_authority_sha256'}
-    need(type(value) is dict and set(value) == fields and value['schema'] in {r[0] for r in CASE_SCHEMAS.values()},
+    need(type(value) is dict and set(value) == fields and type(value['schema']) is str and value['schema'] in {r[0] for r in CASE_SCHEMAS.values()},
          'PUBLICATION_FREEZE_FIELDS')
     need(value['runtime_plan_sha256'] == plan['plan_sha256'] and value['controller_sha256'] == controller_sha
          and value['sources'] == {**PINS, 'ironwood-native-namespace-smoke.py': BASE_SHA,
@@ -143,7 +191,8 @@ def freeze_shape(value, plan, controller_sha):
          and value['source_commit'] == RUNTIME_COMMIT and plan['input']['mode'] == 'cec', 'PUBLICATION_FREEZE_CONTEXT')
     need(S.hexdigest(value['network_id']) and S.hexdigest(value['seed_input_sha256'])
          and S.hexdigest(value['entry_authority_sha256']), 'PUBLICATION_FREEZE_HASHES')
-    for key, expected in (('fixture_build', FIXTURE_BUILD_SHA), ('fixture_helper', HELPER_SHA)):
+    pins = fixture_pins(value)
+    for key, expected in (('fixture_build', pins['build_sha256']), ('fixture_helper', pins['helper_sha256'])):
         row = value[key]
         need(type(row) is dict and set(row) == {'path', 'sha256'} and type(row['path']) is str
              and Path(row['path']).is_absolute() and '..' not in Path(row['path']).parts
@@ -173,17 +222,17 @@ def prepare_freeze(raw, expected, seed_raw, entry_raw):
     V = module('fixture_validator', S.read(source_dir / Path(FIXTURE_VALIDATOR).name, S.SOURCE_LIMIT),
                source_dir / Path(FIXTURE_VALIDATOR).name)
     V.validate_seed(S.parsed(seed_raw, 65536))
-    need(held(Path(value['fixture_build']['path']), FIXTURE_BUILD_SHA, 16 * 1024**2), 'PUBLICATION_FIXTURE_BUILD')
-    build = S.parsed(S.read(Path(value['fixture_build']['path']), 16 * 1024**2, False))
-    need(build['schema'] == 'cec-ironwood-publication-conflict-helper-build-v2'
-         and build['production_runtime_checkpoint'] == build['source_checkpoint'] == RUNTIME_COMMIT
-         and build['binary']['sha256'] == HELPER_SHA and build['binary']['path'] == value['fixture_helper']['path']
-         and build['qualified_runtime_source_reference'] == S.PLAN['input']['build_freeze'],
-         'PUBLICATION_BUILD_HELPER_RUNTIME_JOIN')
+    pins = fixture_pins(value)
+    build_raw = held(Path(value['fixture_build']['path']), pins['build_sha256'], 16 * 1024**2)
+    build = fixture_build_join(S.parsed(build_raw,16 * 1024**2), value)
     helper = Path(value['fixture_helper']['path'])
     need(helper.is_relative_to(S.REPO / '.local'), 'PUBLICATION_PRIVATE_HELPER')
-    fd, _ = S.mod('exec').verified_executable(helper, HELPER_SHA, time.monotonic() + S.remaining(10))
-    os.close(fd)
+    fd, _ = S.mod('exec').verified_executable(helper, pins['helper_sha256'], time.monotonic() + S.remaining(10))
+    try:
+        if collector_case(value):
+            need(os.fstat(fd).st_size == build['binary']['bytes'], 'PUBLICATION_COLLECTOR_HELPER_SIZE')
+    finally:
+        os.close(fd)
     for name, content in (('publication-freeze.json', raw), ('publication-seed-input.json', seed_raw),
                           ('publication-entry-authority.json', entry_raw)):
         S.new_file(S.DIRECTORY / name, content)
@@ -838,11 +887,15 @@ class PublicationPhases:
     """
     def __init__(self, path, *, collector_loss=False):
         need(type(collector_loss) is bool, 'PUBLICATION_PHASE_CASE')
-        self.collector_loss = collector_loss
+        self._collector_loss = collector_loss
         self.path, self.pid, self.thread, self.clock = path, os.getpid(), threading.get_ident(), S.clock()
         self.active = self.context = None
         self.controller_fd = self.directory_fd = self.lock_fd = None
         self.state, self.marker_raw, self.process_raw = 'NEW', None, None
+
+    @property
+    def collector_loss(self):
+        return self._collector_loss
 
     def __enter__(self):
         need(self.state == 'NEW' and self.path == Path(S.PLAN['input']['run']), 'PUBLICATION_PHASE_ENTRY')
@@ -918,12 +971,32 @@ class PublicationPhases:
             r.get('terminal') == 'EXIT_OBSERVED' and r.get('exit_code') == 0 for r in rows)),
             'PUBLICATION_OFFLINE_PROCESS_HISTORY')
         if action == 'inspect' and self.collector_loss:
+            need(type(rows) is list and all(type(r) is dict
+                 and type(r.get('exit_code')) is int and r['exit_code'] == 0
+                 and S.integer(r.get('pid'),1,2**31-1)
+                 and type(r.get('start_ticks')) is str and re.fullmatch('[1-9][0-9]{0,19}',r['start_ticks'])
+                 and int(r['start_ticks']) < 2**64 and r.get('boot_id') == S.PLAN['clock']['boot_id']
+                 for r in rows), 'PUBLICATION_COLLECTOR_TYPED_TERMINALS')
             need({(r.get('operator'),r.get('kind')) for r in rows[:8]}
                  == {(role,kind) for role in S.VALIDATORS for kind in ('node','engine')}
                  and [(r.get('operator'),r.get('kind')) for r in rows[8:]] == [('v001','node'),('v001','engine')]
                  and len({(r.get('pid'),r.get('start_ticks')) for r in rows}) == 10,
                  'PUBLICATION_COLLECTOR_TEN_RETAINED_IDENTITIES')
+            retained = [item for item in S.OWNED if 'native_record' in item]
+            need(len(retained) == 10 and [i['native_record'] for i in retained] == rows
+                 and all(i['record'].get('label') == r['operator']+'-'+r['kind']
+                     and i['record'].get('pid') == r['pid'] == i['child'].pid
+                     and type(i['record'].get('start_ticks')) is int
+                     and str(i['record']['start_ticks']) == r['start_ticks']
+                     and i['record'].get('boot_id') == r['boot_id']
+                     and i['record'].get('reaped') is True and i['record'].get('identity_absent') is True
+                     and type(i['record'].get('exit_code')) is int and i['record']['exit_code'] == 0
+                     and i['child'].returncode == 0 and not Path('/proc',str(r['pid'])).exists()
+                     for i,r in zip(retained,rows)), 'PUBLICATION_COLLECTOR_OWNED_TERMINALS')
         self.process_raw = S.read(self.path / 'processes.json', S.RESULT_LIMIT)
+        if self.collector_loss:
+            need(S.parsed(self.process_raw,S.RESULT_LIMIT).get('processes') == rows,
+                 'PUBLICATION_COLLECTOR_HISTORY_READBACK')
         context, self.context, self.active = self.context, None, None
         self.state = 'helper-' + action
         context.__exit__(None, None, None)
@@ -1054,7 +1127,7 @@ def template(raw, expected, input_sha, controller_sha):
     fields = {'schema', 'runtime_input_sha256', 'controller_sha256', 'run_id', 'manifest_sha256',
               'network_id', 'config_hash', 'profile_id', 'source_commit', 'sources',
               'fixture_build', 'fixture_helper', 'seed_input', 'seed_input_sha256', 'unit'}
-    need(type(value) is dict and set(value) == fields and value['schema'] in CASE_SCHEMAS
+    need(type(value) is dict and set(value) == fields and type(value['schema']) is str and value['schema'] in CASE_SCHEMAS
          and value['runtime_input_sha256'] == input_sha and value['controller_sha256'] == controller_sha,
          'PUBLICATION_TEMPLATE_FIELDS')
     freeze_schema, unit_prefix = CASE_SCHEMAS[value['schema']]
