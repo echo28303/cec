@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import types
 import urllib.request
 import uuid
 
@@ -116,6 +117,18 @@ def profile_artifact_hashes(directory: Path, cargo_lock: Path) -> dict:
     return hashes
 
 
+def validate_profile_identity(value: dict, expected: dict) -> None:
+    require(type(value) is dict and set(value) == {
+        "schema", "profile_name", "profile_id_hex", "artifact_sha256", "driver_sha256"}
+        and value.get("schema") == "cec-lab-profile-identity-v1"
+        and value.get("profile_name") == ACTIVE_PROFILE_NAME
+        and type(value.get("profile_id_hex")) is str
+        and re.fullmatch(r"[0-9a-f]{64}", value["profile_id_hex"]) is not None
+        and type(value.get("artifact_sha256")) is dict
+        and value["artifact_sha256"] == expected
+        and value.get("driver_sha256") == digest(Path(__file__)), "REFERENCE_PROFILE_IDENTITY_MISMATCH")
+
+
 def reference_profile_identity(generator: Path, expected_binary_sha256: str | None = None) -> tuple[dict, dict, bytes]:
     # This is a public, read-only compiled-artifact query, not a proof or key
     # generation command. Old/unqualified root artifacts refuse before a child.
@@ -149,15 +162,7 @@ def reference_profile_identity(generator: Path, expected_binary_sha256: str | No
     require(result.returncode == 0 and not result.stderr and 0 < len(result.stdout) <= 4096,
             "PROFILE_IDENTITY_QUERY_FAILED")
     value = json.loads(result.stdout, object_pairs_hook=pairs)
-    require(type(value) is dict and set(value) == {
-        "schema", "profile_name", "profile_id_hex", "artifact_sha256", "driver_sha256"}
-        and value.get("schema") == "cec-lab-profile-identity-v1"
-        and value.get("profile_name") == ACTIVE_PROFILE_NAME
-        and type(value.get("profile_id_hex")) is str
-        and re.fullmatch(r"[0-9a-f]{64}", value["profile_id_hex"]) is not None
-        and type(value.get("artifact_sha256")) is dict
-        and value["artifact_sha256"] == expected
-        and value.get("driver_sha256") == digest(Path(__file__)), "REFERENCE_PROFILE_IDENTITY_MISMATCH")
+    validate_profile_identity(value, expected)
     require(profile_artifact_hashes(ROOT / "artifacts", ROOT / "Cargo.lock") == expected,
             "REFERENCE_PROFILE_ARTIFACT_CHANGED")
     record = {"argv": argv, "timeout_seconds": 30, "duration_seconds": duration,
@@ -548,8 +553,39 @@ def fresh_node_config(run: Path, run_id: str, validator: dict, roster: list[dict
         **{key: local[key] for key in ["collector_workers", "max_pending", "max_per_peer", "request_timeout_ms"]}}
 
 
+class RunContext:
+    """Trusted local orchestration seam, never constructed from a run document.
+
+    The same source-frozen owner supplies all five bound methods. It must hold
+    the real lease and retain every helper before fallible work. The lab keeps
+    its profile, process, checkpoint and replay-result checks. This object
+    confers no authority to adopt processes or start a second runtime lifecycle.
+    """
+    __slots__ = ("_methods", "_run")
+
+    def __init__(self, owner):
+        names = ("bind", "profile_query", "request", "lease", "replay")
+        methods = {name: getattr(owner, name, None) for name in names}
+        require(all(type(method) is types.MethodType and method.__self__ is owner
+                    for method in methods.values()), "RUN_CONTEXT_BOUND_METHODS")
+        self._methods = types.MappingProxyType(methods)
+        self._run = None
+
+    def bind(self, run):
+        require(self._run is None and type(run) is Run, "RUN_CONTEXT_BIND_ONCE")
+        self._methods["bind"](run)
+        self._run = run
+
+    def call(self, operation, run, *args, **kwargs):
+        require(operation in ("profile_query", "request", "lease", "replay")
+                and self._run is run, "RUN_CONTEXT_IDENTITY")
+        return self._methods[operation](run, *args, **kwargs)
+
+
 class Run:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, context: RunContext | None = None):
+        require(context is None or type(context) is RunContext, "RUN_CONTEXT_TYPE")
+        self._context = context
         self.path = path.resolve(strict=True)
         require(self.path.is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
         private(self.path, True)
@@ -588,6 +624,14 @@ class Run:
                     and not (self.path / "guarded-engine-provenance.json").exists()
                     and all("native_guard_directory" not in item for item in self.manifest["validators"]),
                     "RUN_ENGINE_GUARD_DOWNGRADE")
+        if context is not None:
+            context.bind(self)
+
+    def public_request(self, address: str, body: dict, *, timeout: int = 5) -> dict:
+        context = getattr(self, "_context", None)
+        if context is None:
+            return request(address, body, timeout=timeout)
+        return context.call("request", self, address, body, timeout=timeout)
 
     def binary(self, name: str) -> str:
         return str(self.path / self.manifest["binaries"][name]["file"])
@@ -611,8 +655,14 @@ class Run:
             actual = hashlib.sha256(profile_file(immutable_file(self.path, relative))).hexdigest()
             require(self.manifest["immutable_files_sha256"].get(relative) == actual
                     and actual == expected[name], "RUN_ACTIVE_PROFILE_ARTIFACT_MISMATCH")
-        identity, _, _ = reference_profile_identity(Path(self.binary("generator")),
-            self.manifest["binaries"]["generator"]["sha256"])
+        generator = Path(self.binary("generator"))
+        expected_binary = self.manifest["binaries"]["generator"]["sha256"]
+        context = getattr(self, "_context", None)
+        identity, _, _ = (reference_profile_identity(generator, expected_binary) if context is None
+            else context.call("profile_query", self, generator, expected_binary))
+        validate_profile_identity(identity, expected)
+        require(profile_artifact_hashes(ROOT / "artifacts", ROOT / "Cargo.lock") == expected,
+                "REFERENCE_PROFILE_ARTIFACT_CHANGED")
         generated = require_generated_profile(self.path, identity)
         require(self.manifest.get("profile_id_hex") == identity["profile_id_hex"]
                 and generated.get("config_hash_hex") == self.manifest["config_hash_hex"]
@@ -860,6 +910,11 @@ class Run:
 
     @contextlib.contextmanager
     def lock(self, exclusive: bool = True):
+        context = getattr(self, "_context", None)
+        if context is not None:
+            with context.call("lease", self, exclusive=exclusive):
+                yield
+            return
         with (self.path / "operation.lock").open("rb") as stream:
             fcntl.flock(stream.fileno(), (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
             yield
@@ -898,6 +953,7 @@ class Run:
             return False
 
     def spawn(self, operator: dict, kind: str, processes: list[dict]) -> dict:
+        require(getattr(self, "_context", None) is None, "RUN_CONTEXT_EXTERNAL_LIFECYCLE")
         self.require_reference_signing()
         name = operator["operator_id"]
         old = self.latest(processes, name, kind)
@@ -930,6 +986,7 @@ class Run:
         return record
 
     def terminate(self, record: dict) -> None:
+        require(getattr(self, "_context", None) is None, "RUN_CONTEXT_EXTERNAL_LIFECYCLE")
         if not self.check_process(record):
             record["terminal"] = record.get("terminal") or "NOT_RUNNING_EXIT_UNOBSERVED"
             return
@@ -970,7 +1027,7 @@ class Run:
             value = {"operator_id": name, "processes": active, "health": None}
             if all(active.values()):
                 try:
-                    health = request(operator["api_address"], {"operation": "get_health"}, timeout=2)
+                    health = self.public_request(operator["api_address"], {"operation": "get_health"}, timeout=2)
                     require(health["config_hash_hex"] == self.manifest["config_hash_hex"]
                             and health["profile_id_hex"] == self.manifest["profile_id_hex"], "API_CONTEXT_MISMATCH")
                     value["health"] = health
@@ -983,6 +1040,7 @@ class Run:
                 "config_hash_hex": self.manifest["config_hash_hex"], "ready": ready, "nodes": nodes}
 
     def start(self) -> dict:
+        require(getattr(self, "_context", None) is None, "RUN_CONTEXT_EXTERNAL_LIFECYCLE")
         with self.lock():
             self.require_reference_signing()
             processes, created = self.processes(), []
@@ -1031,6 +1089,7 @@ class Run:
                 raise
 
     def stop(self) -> dict:
+        require(getattr(self, "_context", None) is None, "RUN_CONTEXT_EXTERNAL_LIFECYCLE")
         with self.lock():
             records = self.processes()
             # Verify every live identity before sending the first signal.
@@ -1066,7 +1125,7 @@ class Run:
                 byte_count = 0
                 checkpoint = None
                 for current in range(1, height + 1):
-                    checkpoint = request(operator["api_address"], {"operation": "get_checkpoint", "height": current})
+                    checkpoint = self.public_request(operator["api_address"], {"operation": "get_checkpoint", "height": current})
                     require(checkpoint["height"] == current, "CHECKPOINT_SEQUENCE_MISMATCH")
                     for field, filename, bound in [("block_json_b64", f"block-{current}.json", 16 * 1024 * 1024),
                                                    ("commit_json_b64", f"commit-{current}.json", 4 * 1024 * 1024)]:
@@ -1077,8 +1136,11 @@ class Run:
                         require(len(data) <= bound and byte_count <= 256 * 1024 * 1024, "FULL_HISTORY_BYTE_LIMIT")
                         write_new(directory / filename, data)
                 log = evidence / (operator["operator_id"] + "-observer.log")
-                commands.append(command([self.binary("generator"), "__replay", str(self.path), str(directory), str(height)], log, 300,
-                                        self.manifest["resources"]["proof_workers"]))
+                argv = [self.binary("generator"), "__replay", str(self.path), str(directory), str(height)]
+                workers = self.manifest["resources"]["proof_workers"]
+                context = getattr(self, "_context", None)
+                commands.append(command(argv, log, 300, workers) if context is None
+                    else context.call("replay", self, argv, log, 300, workers))
                 summary = json.loads(log.read_text(), object_pairs_hook=pairs)
                 require(checkpoint is not None and summary["height"] == height, "REPLAY_HEIGHT_MISMATCH")
                 for field in ["state_hash_hex", "root_hex", "tree_size"]:

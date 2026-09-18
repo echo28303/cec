@@ -967,7 +967,7 @@ class NamespaceSmokeComponents(unittest.TestCase):
     def test_coordinator_all_four_loaded_info_responses_precede_first_engine(self):
         run, nodes = self.h0_fixture()
         S.PLAN.update(input=self.fx[0], input_sha256='44' * 32, routes=self.fx[-1])
-        S.MODULES['cec-lab'] = types.SimpleNamespace(Run=Mock(return_value=run), reference_profile_identity=Mock())
+        S.MODULES['cec-lab'] = types.SimpleNamespace(Run=Mock(return_value=run), RunContext=Mock())
         S.MODULES['cec-net-forwarder.py'] = types.SimpleNamespace(checked_resources=Mock(return_value={}))
         roles = (*S.VALIDATORS, 'bridge')
         holders, descriptors = {role: {} for role in roles}, {role: 40 + index for index, role in enumerate(S.VALIDATORS)}
@@ -995,6 +995,7 @@ class NamespaceSmokeComponents(unittest.TestCase):
                 'read': Mock(return_value=b'{"outer":{"pid":1,"start_ticks":2}}'),
                 'process': Mock(return_value={'pid': 1, 'start_ticks': 2}), 'Line': Mock(return_value=channel),
                 'lease': Mock(return_value=contextlib.nullcontext()), 'fresh_run': Mock(),
+                'RetainedRunOperations': Mock(),
                 'topology_start': Mock(return_value=(holders, descriptors, 50)),
                 'all_offloads': Mock(return_value={}), 'all_snapshots': Mock(return_value=baseline),
                 'forwarders_start': Mock(return_value={}), 'start_daemon': Mock(side_effect=start),

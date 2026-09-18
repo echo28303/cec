@@ -16,6 +16,7 @@ import fcntl
 import hashlib
 import errno
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -25,6 +26,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 import types
@@ -32,7 +34,7 @@ import types
 REPO = Path('/media/echo/WD4TB1/privacy_coin/cec')
 SELF = Path(__file__).resolve()
 PINS = {
-    'cec-lab': '34c465fd660e4bab2040861c2dc61267f210bfc29de7a3ed48dacca60c9ffe12',
+    'cec-lab': 'e85598e6d068c0de0758925863594b0c381badb94f25a8a1186e3eb127c0dd04',
     'cec-net-topology.py': '1b4cf72e020f7201b8d086f065336539df1fb3ea1c938f4d69af2022f07b92fb',
     'cec-net-routing.py': 'e6d976a106c25c942d4cbb09b9e79dbb10ecf47e464ae29aceba816178a47fda',
     'cec-net-exec.py': '7b7422896c9afeb18db2bc21992d6a2d075b6404f8f002465ef8fddcd71108aa',
@@ -64,6 +66,8 @@ CLEANING = False
 CLEANUP_UNTIL_NS = None
 AUXILIARY = False
 RUN = None
+CALL_DEADLINE_NS = None
+DRIVER_COMMON = None
 sys.dont_write_bytecode = True
 
 
@@ -86,6 +90,68 @@ def hexdigest(value, size=64):
 
 def integer(value, low, high):
     return type(value) is int and low <= value <= high
+
+
+class RuntimeContract:
+    """Closed local contract selected by frozen code, never from input JSON.
+
+    The concurrent contract only enables reusable validation/helper APIs. It
+    does not authenticate a service MainPID or grant the old smoke topology
+    entry authority. That separate coordinator remains required.
+    """
+    __slots__ = ('kind', 'input_schema', 'schema', 'directory_name', 'scope',
+                 'entrypoint', 'extra_sources', 'checkpoint_limit')
+    CONCURRENT_SOURCES = frozenset(('ironwood-concurrent-namespace.py',
+        'cec-bench-concurrent.py', 'cec-bench-closed-loop.py', 'cec-bench-storage.py',
+        'cec-bench-network.py', 'cec-bench-network-producer.py', 'cec-bench-network-hook.py'))
+
+    def __init__(self, kind='smoke', *, extra_sources=None):
+        need(kind in ('smoke', 'concurrent'), 'RUNTIME_CONTRACT_KIND')
+        extras = {} if extra_sources is None else extra_sources
+        need(type(extras) is dict and set(extras) == (set() if kind == 'smoke' else self.CONCURRENT_SOURCES)
+             and all(hexdigest(value) for value in extras.values()), 'RUNTIME_CONTRACT_SOURCES')
+        values = {'kind': kind, 'extra_sources': types.MappingProxyType(dict(extras)),
+            'input_schema': 'cec-ironwood-namespace-smoke-input-v1' if kind == 'smoke'
+                else 'cec-ironwood-concurrent-namespace-input-v1',
+            'schema': 'cec-ironwood-namespace-runtime-v1' if kind == 'smoke'
+                else 'cec-ironwood-concurrent-namespace-runtime-v1',
+            'directory_name': 'ironwood-namespace-smoke-01' if kind == 'smoke'
+                else 'ironwood-concurrent-namespace-01',
+            'scope': SCOPE if kind == 'smoke' else
+                'Fresh n4 guarded Ironwood concurrent namespace runtime; actual workload, '
+                'counter coverage, replay and terminal ownership require separate measured evidence.',
+            'entrypoint': SELF.name if kind == 'smoke' else 'ironwood-concurrent-namespace.py',
+            'checkpoint_limit': 2 if kind == 'smoke' else 4096}
+        for name, value in values.items():
+            object.__setattr__(self, name, value)
+
+    def __setattr__(self, _name, _value):
+        raise Failure('IMMUTABLE_RUNTIME_CONTRACT')
+
+
+SMOKE_CONTRACT = RuntimeContract()
+CONTRACT = SMOKE_CONTRACT
+
+
+def runtime_contract(value):
+    need(type(value) is RuntimeContract, 'TRUSTED_RUNTIME_CONTRACT_REQUIRED')
+    return value
+
+
+@contextlib.contextmanager
+def deadline_scope(until_ns):
+    """One absolute bound shared by every nested retained operation."""
+    global CALL_DEADLINE_NS
+    need(integer(until_ns, 1, 2**64 - 1) and PLAN is not None
+         and now_ns() < until_ns <= PLAN['work_deadline_ns'], 'ABSOLUTE_WORK_DEADLINE')
+    previous = CALL_DEADLINE_NS
+    CALL_DEADLINE_NS = until_ns if previous is None else min(previous, until_ns)
+    try:
+        remaining()
+        yield
+        remaining()
+    finally:
+        CALL_DEADLINE_NS = previous
 
 
 def pairs(values):
@@ -186,9 +252,13 @@ def now_ns():
 
 def remaining(cap=2, cleanup=False):
     need(cleanup or CLEANING or not STOP, 'OPERATOR_STOPPED')
+    need(cleanup or CLEANING or DRIVER_COMMON is None or DRIVER_COMMON.TERMINATION_REQUESTED is None,
+         'OPERATOR_STOPPED')
     end = PLAN['stop_deadline_ns'] if cleanup or CLEANING or AUXILIARY else PLAN['work_deadline_ns']
     if (cleanup or CLEANING) and CLEANUP_UNTIL_NS is not None:
         end = min(end, CLEANUP_UNTIL_NS)
+    if not (cleanup or CLEANING) and CALL_DEADLINE_NS is not None:
+        end = min(end, CALL_DEADLINE_NS)
     value = min(cap, (end - now_ns()) / 1e9)
     need(value > 0, 'CONTROLLER_DEADLINE')
     return value
@@ -260,11 +330,12 @@ def profile_shape(value, expected_artifacts, driver_hash):
          and value['driver_sha256'] == driver_hash == PINS['cec-lab'], 'COMPILED_PROFILE_CONTEXT')
 
 
-def input_shape(value):
+def input_shape(value, contract=SMOKE_CONTRACT):
+    contract = runtime_contract(contract)
     fields = {'schema', 'run', 'run_id', 'manifest_sha256', 'sentinel_sha256', 'generated_public_sha256',
               'profile_identity', 'config_hash_hex', 'engine_genesis_sha256', 'mode', 'binary_sha256',
               'route_plan', 'route_plan_sha256', 'build_freeze', 'tool_images', 'source_sha256', 'cpus'}
-    need(type(value) is dict and set(value) == fields and value['schema'] == 'cec-ironwood-namespace-smoke-input-v1',
+    need(type(value) is dict and set(value) == fields and value['schema'] == contract.input_schema,
          'INPUT_FIELDS')
     need(value['mode'] in ('cec', 'bft-control') and hexdigest(value['run_id'], 32), 'INPUT_CONTEXT')
     for field in ('manifest_sha256', 'sentinel_sha256', 'generated_public_sha256', 'config_hash_hex',
@@ -275,8 +346,9 @@ def input_shape(value):
     need(value['binary_sha256']['engine_guard'] == GUARD
          and value['binary_sha256']['engine'] == ORIGINAL_ENGINE
          and value['binary_sha256']['driver'] == PINS['cec-lab'], 'INPUT_NATIVE_AUTHORITY')
-    need(type(value['source_sha256']) is dict and set(value['source_sha256']) == {*PINS, SELF.name}
-         and all(value['source_sha256'].get(k) == v for k, v in PINS.items())
+    pins = {**PINS, **contract.extra_sources}
+    need(type(value['source_sha256']) is dict and set(value['source_sha256']) == {*pins, SELF.name}
+         and all(value['source_sha256'].get(k) == v for k, v in pins.items())
          and hexdigest(value['source_sha256'][SELF.name]), 'INPUT_SOURCE_CENSUS')
     for field in ('route_plan', 'run'):
         need(type(value[field]) is str and Path(value[field]).is_absolute(), 'INPUT_PATH')
@@ -455,30 +527,40 @@ def child_preexec(drop_caps):
     return execute
 
 
-def retain(label, argv, *, pass_fds=(), image_fd=None, interactive=False, drop_caps=False):
+def retain(label, argv, *, pass_fds=(), image_fd=None, interactive=False, drop_caps=False, workers=None):
     """Popen ownership is appended before *any* fallible identity/pidfd/save work."""
     remaining()
     need(len(OWNED) < CHILD_LIMIT and len(os.listdir('/proc/self/task')) == 1, 'PROCESS_CENSUS_BOUND')
     need(re.fullmatch('[a-z0-9-]{1,45}', label) is not None, 'PROCESS_LABEL')
+    need(workers is None or integer(workers, 1, 12), 'COMMAND_WORKER_BOUND')
     index = len(OWNED)
     stdout = None if interactive else (DIRECTORY / f'{os.getpid()}-{index}-{label}.stdout').open('xb')
     stderr = (DIRECTORY / f'{os.getpid()}-{index}-{label}.stderr').open('xb')
     environment = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'CEC_LAB_REPOSITORY': str(REPO),
                    'PYTHONDONTWRITEBYTECODE': '1', 'GOMAXPROCS': '2', 'RAYON_NUM_THREADS': '1'}
-    try:
-        child = subprocess.Popen(argv, executable=None if image_fd is None else f'/proc/self/fd/{image_fd}',
-            cwd=REPO, stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,
-            stdout=subprocess.PIPE if interactive else stdout, stderr=stderr, env=environment,
-            pass_fds=tuple(pass_fds), preexec_fn=child_preexec(drop_caps))
-    except BaseException:
-        stderr.close()
-        if stdout is not None:
-            stdout.close()
-        raise
-    item = {'child': child, 'pidfd': None, 'stdout': stdout, 'stderr': stderr, 'line': None,
-            'record': {'label': label, 'pid': child.pid, 'start_ticks': None, 'parent_pid': os.getpid(),
-                       'boot_id': PLAN['clock']['boot_id'], 'argv': list(argv), 'signals': [], 'reaped': False}}
-    OWNED.append(item)
+    if workers is not None:
+        environment.update(GOMAXPROCS=str(workers), RAYON_NUM_THREADS=str(workers))
+    def create_retained():
+        try:
+            child = subprocess.Popen(argv, executable=None if image_fd is None else f'/proc/self/fd/{image_fd}',
+                cwd=REPO, stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,
+                stdout=subprocess.PIPE if interactive else stdout, stderr=stderr, env=environment,
+                pass_fds=tuple(pass_fds), preexec_fn=child_preexec(drop_caps))
+        except BaseException:
+            stderr.close()
+            if stdout is not None:
+                stdout.close()
+            raise
+        item = {'child': child, 'pidfd': None, 'stdout': stdout, 'stderr': stderr, 'line': None,
+                'record': {'label': label, 'pid': child.pid, 'start_ticks': None, 'parent_pid': os.getpid(),
+                           'boot_id': PLAN['clock']['boot_id'], 'argv': list(argv), 'signals': [], 'reaped': False}}
+        OWNED.append(item)
+        return item
+    item = (create_retained() if DRIVER_COMMON is None
+            else DRIVER_COMMON.cleanup_guard(create_retained)())
+    child = item['child']
+    if DRIVER_COMMON is not None and DRIVER_COMMON.TERMINATION_REQUESTED is not None:
+        raise DRIVER_COMMON.Termination('EXTERNAL_TERMINATION')
     # STOP may have arrived inside Popen. The handle already belongs to cleanup.
     item['pidfd'] = os.pidfd_open(child.pid)
     actual = process(child.pid)
@@ -590,12 +672,12 @@ def read_output(item, maximum):
     return read(Path(item['stdout'].name), maximum)
 
 
-def command(label, argv, expected_sha, seconds, maximum=65536, drop_caps=True):
+def command(label, argv, expected_sha, seconds, maximum=65536, drop_caps=True, *, workers=None):
     until = time.monotonic() + remaining(seconds)
     fd, image = mod('exec').verified_executable(Path(argv[0]), expected_sha, until)
     try:
         before = identity(os.fstat(fd))
-        item = retain(label, argv, pass_fds=(fd,), image_fd=fd, drop_caps=drop_caps)
+        item = retain(label, argv, pass_fds=(fd,), image_fd=fd, drop_caps=drop_caps, workers=workers)
         item['record']['held_exec_image'] = image
         code = reap(item, until)
         need(identity(os.fstat(fd)) == before == identity(Path(argv[0]).lstat()), 'COMMAND_IMAGE_CHANGED')
@@ -607,14 +689,14 @@ def command(label, argv, expected_sha, seconds, maximum=65536, drop_caps=True):
         os.close(fd)
 
 
-def profile_query(generator, expected_binary_sha256=None):
+def profile_query(run, generator, expected_binary_sha256):
     """Owned implementation of the lab's actual public query; no cache/bypass."""
     lab = mod('lab')
     expected = lab.profile_artifact_hashes(REPO / 'artifacts', REPO / 'Cargo.lock')
     path = Path(generator)
-    need(path.resolve(strict=True) == path == Path(RUN.binary('generator')), 'PROFILE_GENERATOR_PATH')
+    need(path.resolve(strict=True) == path == Path(run.binary('generator')), 'PROFILE_GENERATOR_PATH')
     expected_binary = PLAN['input']['binary_sha256']['generator']
-    need(expected_binary_sha256 is None or expected_binary_sha256 == expected_binary, 'PROFILE_BINARY_CONTEXT')
+    need(expected_binary_sha256 == expected_binary, 'PROFILE_BINARY_CONTEXT')
     started = time.monotonic()
     raw, item = command('profile-query', [str(path), '__profile_identity'], expected_binary, 30, 4096)
     value = parsed(raw, 4096)
@@ -628,19 +710,168 @@ def profile_query(generator, expected_binary_sha256=None):
     return value, record, raw
 
 
+class HeldRunLease:
+    """One actual flock descriptor; borrowers cannot reacquire, transfer or adopt it."""
+    def __init__(self, path, run_id, manifest_sha256, deadline_ns):
+        need(type(path) is Path or isinstance(path, Path), 'OPERATION_RUN_PATH')
+        private_dir(path)
+        need(hexdigest(run_id, 32) and hexdigest(manifest_sha256)
+             and integer(deadline_ns, 1, 2**64 - 1)
+             and now_ns() < deadline_ns <= now_ns() + WORK_SECONDS * 10**9, 'OPERATION_LEASE_CONTEXT')
+        self.path, self.run_id, self.manifest_sha256 = path, run_id, manifest_sha256
+        self.deadline_ns, self.owner, self.thread, self.clock = deadline_ns, os.getpid(), threading.get_ident(), clock()
+        self.fd, self.parent_fd, self.depth, self.entered = None, None, 0, False
+
+    def __enter__(self):
+        need(not self.entered, 'OPERATION_LEASE_ONCE')
+        self.entered = True
+        try:
+            self.parent_fd = os.open(self.path, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
+            self.parent_info = os.fstat(self.parent_fd)
+            self.fd = os.open('operation.lock', os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                              dir_fd=self.parent_fd)
+            self.info = os.fstat(self.fd)
+            need(stat.S_ISREG(self.info.st_mode) and self.info.st_uid == os.getuid()
+                 and self.info.st_mode & 0o077 == 0 and self.info.st_nlink == 1, 'OPERATION_LOCK_IDENTITY')
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assert_held()
+            return self
+        except BaseException:
+            self._close()
+            raise
+
+    def assert_held(self, run=None, *, check_deadline=True):
+        need(self.fd is not None and self.parent_fd is not None and self.owner == os.getpid()
+             and self.thread == threading.get_ident() and clock() == self.clock, 'OPERATION_LEASE_OWNER')
+        need(not check_deadline or now_ns() < self.deadline_ns, 'OPERATION_LEASE_EXPIRED')
+        need(os.path.samestat(self.parent_info, os.fstat(self.parent_fd))
+             and os.path.samestat(self.parent_info, self.path.lstat()), 'OPERATION_RUN_REPLACED')
+        named = os.stat('operation.lock', dir_fd=self.parent_fd, follow_symlinks=False)
+        need(identity(self.info) == identity(os.fstat(self.fd)) == identity(named), 'OPERATION_LOCK_REPLACED')
+        raw = read(self.path / 'manifest.json', 4 * 1024**2)
+        need(sha(raw) == self.manifest_sha256 and parsed(raw).get('run_id') == self.run_id,
+             'OPERATION_MANIFEST_CHANGED')
+        if run is not None:
+            need(run.path == self.path and run.manifest_hash == self.manifest_sha256
+                 and run.manifest.get('run_id') == self.run_id, 'OPERATION_FOREIGN_RUN')
+
+    @contextlib.contextmanager
+    def borrow(self, run, *, exclusive=True):
+        need(type(exclusive) is bool and self.depth < 16, 'OPERATION_BORROW_BOUND')
+        self.assert_held(run)
+        self.depth += 1
+        try:
+            yield self
+            self.assert_held(run)
+        finally:
+            self.depth -= 1
+
+    def _close(self):
+        for name in ('fd', 'parent_fd'):
+            fd = getattr(self, name)
+            if fd is not None:
+                os.close(fd)
+                setattr(self, name, None)
+
+    def __exit__(self, kind, error, _traceback):
+        try:
+            need(self.depth == 0, 'OPERATION_BORROW_STILL_ACTIVE')
+            self.assert_held(check_deadline=False)
+        except BaseException as close_error:
+            if error is None:
+                raise
+            error.cec_lease_close_error = close_error
+        finally:
+            self._close()
+
+
 @contextlib.contextmanager
 def lease(run):
-    path = run.path / 'operation.lock'
-    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        info = os.fstat(fd)
-        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0
-             and info.st_nlink == 1 and os.path.samestat(info, path.lstat()), 'OPERATION_LOCK_IDENTITY')
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
-        need(os.path.samestat(info, path.lstat()), 'OPERATION_LOCK_REPLACED')
-    finally:
-        os.close(fd)
+    value = PLAN['input']
+    need(run.path == Path(value['run']), 'OPERATION_RUN_CONTEXT')
+    with HeldRunLease(run.path, value['run_id'], value['manifest_sha256'], PLAN['work_deadline_ns']) as held:
+        yield held
+
+
+class RetainedRunOperations:
+    """The base's actual client-local lab operations, bound to one frozen plan.
+
+    A bridge MainPID cannot use request() here: own_role('client') still refuses
+    it. A future coordinator must supply a reviewed retained client transport;
+    no callback/destination/namespace is accepted from the runtime document.
+    """
+    def __init__(self, held):
+        need(type(held) is HeldRunLease, 'HELD_RUN_LEASE_REQUIRED')
+        held.assert_held()
+        self.held, self.run = held, None
+        self.plan, self.directory, self.contract = PLAN, DIRECTORY, CONTRACT
+        need(type(self.plan) is dict and hexdigest(self.plan.get('plan_sha256')), 'RUN_RUNTIME_REQUIRED')
+        self.plan_sha256 = self.plan['plan_sha256']
+        self.check()
+
+    def check(self, run=None):
+        need(PLAN is self.plan and DIRECTORY == self.directory and CONTRACT is self.contract,
+             'RUN_RUNTIME_REPLACED')
+        need(sha(encoded({k: v for k, v in self.plan.items() if k != 'plan_sha256'})) == self.plan_sha256
+             and sha(read(self.directory / 'runtime-plan.json')) == self.plan_sha256, 'RUN_RUNTIME_CHANGED')
+        value = self.plan['input']
+        need(self.held.path == Path(value['run']) and self.held.run_id == value['run_id']
+             and self.held.manifest_sha256 == value['manifest_sha256']
+             and clock() == self.plan['clock'], 'RUN_RUNTIME_BINDING')
+        self.held.assert_held(run)
+        if run is not None:
+            need(self.run is run, 'RUN_RUNTIME_FOREIGN_OBJECT')
+        remaining()
+
+    def bind(self, run):
+        need(self.run is None and type(run) is mod('lab').Run, 'RUN_RUNTIME_BIND_ONCE')
+        self.held.assert_held(run)
+        self.run = run
+        self.check(run)
+
+    def profile_query(self, run, generator, expected_binary_sha256):
+        self.check(run)
+        with deadline_scope(min(self.held.deadline_ns, now_ns() + 30 * 10**9)):
+            result = profile_query(run, generator, expected_binary_sha256)
+            self.check(run)
+            return result
+
+    def request(self, run, address, body, *, timeout=5):
+        self.check(run)
+        need(integer(timeout, 1, 30), 'RUN_REQUEST_TIMEOUT')
+        with deadline_scope(min(self.held.deadline_ns, now_ns() + timeout * 10**9)):
+            result = request(address, body, CALL_DEADLINE_NS / 1e9)
+            self.check(run)
+            return result
+
+    def lease(self, run, *, exclusive=True):
+        self.check(run)
+        return self.held.borrow(run, exclusive=exclusive)
+
+    def replay(self, run, argv, log, timeout, workers):
+        self.check(run)
+        need(type(argv) is list and len(argv) == 5 and argv[:3] == [run.binary('generator'), '__replay', str(run.path)]
+             and type(argv[4]) is str and re.fullmatch('[1-9][0-9]{0,3}', argv[4]) is not None
+             and int(argv[4]) <= self.contract.checkpoint_limit, 'RUN_REPLAY_ARGUMENTS')
+        directory, log = Path(argv[3]), Path(log)
+        private_dir(directory)
+        need(directory.name in VALIDATORS and directory.parent.parent == run.path / 'evidence'
+             and re.fullmatch(r'verify-[0-9]{8}T[0-9]{6}-[0-9a-f]{8}', directory.parent.name) is not None
+             and log == directory.parent / (directory.name + '-observer.log'), 'RUN_REPLAY_PATH')
+        need(integer(timeout, 1, 300) and integer(workers, 1, 12)
+             and workers == run.manifest['resources']['proof_workers'], 'RUN_REPLAY_BUDGET')
+        started = time.monotonic()
+        with deadline_scope(min(self.held.deadline_ns, now_ns() + timeout * 10**9)):
+            raw, item = command('lab-replay-' + directory.name, argv,
+                run.manifest['binaries']['generator']['sha256'], timeout, 65536, workers=workers)
+            need(any(owned is item for owned in OWNED) and item['record']['reaped'] is True
+                 and item['record']['exit_code'] == 0 and item['record']['identity_absent'] is True,
+                 'RUN_REPLAY_NOT_RETAINED_TERMINAL')
+            self.check(run)
+            new_file(log, raw, 0o600)
+            need(read(log, 65536) == raw, 'RUN_REPLAY_LOG_READBACK')
+            return {'argv': list(argv), 'timeout_seconds': timeout, 'duration_seconds': time.monotonic() - started,
+                    'exit_code': 0, 'log_sha256': sha(raw), 'owned_pid': item['child'].pid}
 
 
 def persisted_owned(run, daemon_items):
@@ -670,8 +901,11 @@ def start_exec(label, net_fd, user_fd, argv, expected_sha, interactive=False, wi
 
 
 def inner_args(mode, *values):
-    return [PLAN['input']['tool_images']['python']['path'], '-I', '-B',
-            str(DIRECTORY / 'source' / SELF.name), mode, str(DIRECTORY), PLAN['plan_sha256'], *map(str, values)]
+    argv = [PLAN['input']['tool_images']['python']['path'], '-I', '-B',
+            str(DIRECTORY / 'source' / CONTRACT.entrypoint), mode, str(DIRECTORY), PLAN['plan_sha256'], *map(str, values)]
+    if CALL_DEADLINE_NS is not None:
+        argv.extend(('--work-deadline-ns', str(CALL_DEADLINE_NS)))
+    return argv
 
 
 def own_role(role):
@@ -868,7 +1102,10 @@ def configure(role):
         ip('link', 'set', 'eth0', 'up')
 
 
-def snapshot(role):
+def snapshot(role, *, deadline_ns=None):
+    if deadline_ns is not None:
+        with deadline_scope(deadline_ns):
+            return snapshot(role)
     begin = now_ns()
     context = own_role(role)['namespace']
     links = mod('topology').link_projection(parsed(tool(role, 'ip', '-j', '-d', '-s', 'link', 'show'), MESSAGE_LIMIT))
@@ -907,7 +1144,15 @@ def offloads(role):
     return result
 
 
-def call(item, operation, seconds=10):
+def call(item, operation, seconds=10, *, deadline_ns=None):
+    if deadline_ns is not None:
+        need(operation in ('snapshot', 'offloads'), 'BOUNDED_HOLDER_OPERATION')
+        with deadline_scope(deadline_ns):
+            owned_identity(item, True)
+            item['line'].send({'op': operation, 'deadline_ns': CALL_DEADLINE_NS})
+            result = item['line'].receive(remaining(seconds))
+            owned_identity(item, True)
+            return result
     owned_identity(item, True)
     item['line'].send({'op': operation})
     return item['line'].receive(seconds)
@@ -927,8 +1172,16 @@ def holder(role):
     try:
         for _ in range(12):
             request = channel.receive(remaining(WORK_SECONDS))
-            need(set(request) == {'op'}, 'HOLDER_CONTROL_FIELDS')
+            need(set(request) in ({'op'}, {'op', 'deadline_ns'}), 'HOLDER_CONTROL_FIELDS')
             operation = request['op']
+            if 'deadline_ns' in request:
+                need(operation in ('snapshot', 'offloads') and configured, 'BOUNDED_HOLDER_OPERATION')
+                with deadline_scope(request['deadline_ns']):
+                    if operation == 'snapshot':
+                        channel.send({'status': 'SNAPSHOT', 'snapshot': snapshot(role)})
+                    else:
+                        channel.send({'status': 'OFFLOADS', 'offloads': offloads(role)})
+                continue
             if operation == 'configure':
                 need(not configured, 'HOLDER_CONFIGURE_ONCE')
                 configure(role)
@@ -1019,14 +1272,20 @@ def response_header(raw, maximum):
     return int(length)
 
 
+def public_request_operation(operation, checkpoint_limit):
+    need(type(operation) is dict and integer(checkpoint_limit, 1, 4096), 'API_FIXED_OPERATION')
+    health = set(operation) == {'operation'} and operation['operation'] == 'get_health'
+    checkpoint = set(operation) == {'operation', 'height'} and operation['operation'] == 'get_checkpoint'\
+        and integer(operation['height'], 1, checkpoint_limit)
+    need(health or checkpoint, 'API_FIXED_OPERATION')
+
+
 def request(address, operation, until):
     """Fixed public API requests with a whole-exchange nonblocking deadline."""
     own_role('client')
     need(address in [row['api'] for row in PLAN['routes']['roster']], 'API_FIXED_DESTINATION')
-    need(operation == {'operation': 'get_health'} or operation in (
-         {'operation': 'get_checkpoint', 'height': 1}, {'operation': 'get_checkpoint', 'height': 2}),
-         'API_FIXED_OPERATION')
-    need(time.monotonic() < until, 'API_DEADLINE')
+    public_request_operation(operation, CONTRACT.checkpoint_limit)
+    need(type(until) in (int, float) and math.isfinite(until) and time.monotonic() < until, 'API_DEADLINE')
     port = mod('routing').loopback_port(address)
     body = encoded(operation, 256)
     outgoing = (f'POST /v0 HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n'
@@ -1525,6 +1784,7 @@ def context_record(role, namespace, owner):
 
 
 def topology_start():
+    need(CONTRACT.kind == 'smoke', 'SMOKE_TOPOLOGY_AUTHORITY_REQUIRED')
     own = isolated()
     outer = parsed(read(DIRECTORY / 'owner.json', MESSAGE_LIMIT), MESSAGE_LIMIT)['outer']
     need(os.getppid() == outer['pid'] and process(outer['pid'])['start_ticks'] == outer['start_ticks'],
@@ -1641,6 +1901,7 @@ def fresh_run(run):
 
 def coordinator():
     global RUN
+    need(CONTRACT.kind == 'smoke', 'SMOKE_COORDINATOR_AUTHORITY_REQUIRED')
     context = isolated()
     outer_owner = parsed(read(DIRECTORY / 'owner.json', MESSAGE_LIMIT), MESSAGE_LIMIT)['outer']
     need(os.getppid() == outer_owner['pid']
@@ -1659,12 +1920,11 @@ def coordinator():
     holders, descriptors, forwarders, daemon_items = {}, {}, {}, []
     user_fd, native_stopped, body_pass = None, False, False
     lab = mod('lab')
-    original_query = lab.reference_profile_identity
     # Acquire the actual lock before Run/freshness, and retain through all cleanup.
-    with lease(types.SimpleNamespace(path=Path(PLAN['input']['run']))):
+    with lease(types.SimpleNamespace(path=Path(PLAN['input']['run']))) as held:
         try:
-            RUN = lab.Run(Path(PLAN['input']['run']))
-            lab.reference_profile_identity = profile_query
+            operations = RetainedRunOperations(held)
+            RUN = lab.Run(Path(PLAN['input']['run']), context=lab.RunContext(operations))
             fresh_run(RUN)
             holders, descriptors, user_fd = topology_start()
             before_offload = all_offloads(holders)
@@ -1732,7 +1992,6 @@ def coordinator():
             for fd in [*descriptors.values(), *([] if user_fd is None else [user_fd])]:
                 os.close(fd)
             result['namespace_fds_closed'] = True
-            lab.reference_profile_identity = original_query
             try:
                 result['resources_after'] = mod('forwarder').checked_resources(PLAN['resources'])
             except BaseException:
@@ -1812,15 +2071,16 @@ def headroom():
     return {'mem_available_bytes': amount, 'job_budget_bytes': 32 * 1024**3, 'reserved_headroom_bytes': 16 * 1024**3}
 
 
-def prepare(input_path, input_sha256, source_sha256):
-    global PLAN, DIRECTORY
+def prepare(input_path, input_sha256, source_sha256, *, contract=SMOKE_CONTRACT):
+    global PLAN, DIRECTORY, CONTRACT
+    contract = runtime_contract(contract)
     origin = now_ns()
     need(hexdigest(input_sha256) and hexdigest(source_sha256), 'CALLER_PINS')
     need(SELF == REPO / 'scripts' / SELF.name and sha(read(SELF, SOURCE_LIMIT, False)) == source_sha256, 'CONTROLLER_SOURCE_PIN')
     raw = read(input_path, 2 * 1024**2)
     need(sha(raw) == input_sha256, 'INPUT_PIN')
     value = parsed(raw, 2 * 1024**2)
-    input_shape(value)
+    input_shape(value, contract)
     need(value['source_sha256'][SELF.name] == source_sha256, 'INPUT_CONTROLLER_PIN')
     load_modules(REPO / 'scripts')
     need(mod('lab').ROOT == REPO, 'CANONICAL_LAB_REPOSITORY')
@@ -1848,7 +2108,7 @@ def prepare(input_path, input_sha256, source_sha256):
             os.close(fd)
     need(now_ns() < origin + 90 * 10**9, 'PREPARATION_DEADLINE')
     private_dir(run / 'evidence')
-    DIRECTORY = run / 'evidence/ironwood-namespace-smoke-01'
+    DIRECTORY = run / 'evidence' / contract.directory_name
     DIRECTORY.mkdir(mode=0o700)  # Exists => retain failure; never retry the same lineage.
     (DIRECTORY / 'source').mkdir(mode=0o700)
     for name, expected in value['source_sha256'].items():
@@ -1856,48 +2116,96 @@ def prepare(input_path, input_sha256, source_sha256):
         need(sha(source) == expected, 'SOURCE_SNAPSHOT_CHANGED')
         new_file(DIRECTORY / 'source' / name, source)
     new_file(DIRECTORY / 'input.json', raw)
-    plan = {'schema': 'cec-ironwood-namespace-runtime-v1', 'directory': str(DIRECTORY),
+    plan = {'schema': contract.schema, 'directory': str(DIRECTORY),
             'input': value, 'input_sha256': input_sha256, 'routes': routes,
             'uid': os.getuid(), 'gid': os.getgid(), 'clock': clock(), 'host_namespaces': namespaces(),
             'resources': resources, 'origin_ns': origin, 'work_deadline_ns': origin + WORK_SECONDS * 10**9,
             'stop_deadline_ns': origin + (WORK_SECONDS + STOP_SECONDS) * 10**9,
-            'scope': SCOPE, 'host_ram_before': ram}
+            'scope': contract.scope, 'host_ram_before': ram}
     raw_plan = encoded(plan)
     new_file(DIRECTORY / 'runtime-plan.json', raw_plan)
-    PLAN = {**plan, 'plan_sha256': sha(raw_plan)}
+    PLAN, CONTRACT = {**plan, 'plan_sha256': sha(raw_plan)}, contract
     save('owner.json', {'schema': 'cec-ironwood-namespace-output-owner-v1', 'run_id': value['run_id'],
                         'manifest_sha256': value['manifest_sha256'], 'input_sha256': input_sha256,
                         'canonical_directory': str(DIRECTORY), 'outer': process(os.getpid()), 'clock': clock()})
     return before
 
 
-def context_from_plan(directory, expected):
-    global DIRECTORY, PLAN
+def read_runtime_plan(directory, expected, *, contract=SMOKE_CONTRACT):
+    """Validate an exact freeze without installing globals or claiming entry authority."""
+    contract = runtime_contract(contract)
     private_dir(directory)
-    need(directory.name == 'ironwood-namespace-smoke-01' and directory.parent.name == 'evidence'
+    need(directory.name == contract.directory_name and directory.parent.name == 'evidence'
          and directory.parent.parent.parent == REPO / '.local/runs', 'FIXED_RUNTIME_DIRECTORY')
     raw = read(directory / 'runtime-plan.json', RESULT_LIMIT)
     need(sha(raw) == expected, 'RUNTIME_PLAN_PIN')
     plan = parsed(raw, RESULT_LIMIT)
     fields = {'schema', 'directory', 'input', 'input_sha256', 'routes', 'uid', 'gid', 'clock', 'host_namespaces',
               'resources', 'origin_ns', 'work_deadline_ns', 'stop_deadline_ns', 'scope', 'host_ram_before'}
-    need(type(plan) is dict and set(plan) == fields and plan['schema'] == 'cec-ironwood-namespace-runtime-v1'
-         and plan['directory'] == str(directory) and plan['scope'] == SCOPE, 'RUNTIME_PLAN_FIELDS')
+    need(type(plan) is dict and set(plan) == fields and plan['schema'] == contract.schema
+         and plan['directory'] == str(directory) and plan['scope'] == contract.scope, 'RUNTIME_PLAN_FIELDS')
     value = plan['input']
-    input_shape(value)
-    need(plan['work_deadline_ns'] == plan['origin_ns'] + WORK_SECONDS * 10**9
+    input_shape(value, contract)
+    need(all(integer(plan[name], 1, 2**64 - 1) for name in ('origin_ns', 'work_deadline_ns', 'stop_deadline_ns'))
+         and plan['origin_ns'] <= now_ns()
+         and plan['work_deadline_ns'] == plan['origin_ns'] + WORK_SECONDS * 10**9
          and plan['stop_deadline_ns'] == plan['origin_ns'] + (WORK_SECONDS + STOP_SECONDS) * 10**9
          and clock() == plan['clock'], 'RUNTIME_CLOCK')
     need(str(directory.parent.parent) == value['run'], 'RUNTIME_RUN_CONTEXT')
-    need(sha(read(directory / 'input.json', 2 * 1024**2)) == plan['input_sha256'], 'RETAINED_INPUT_PIN')
+    input_raw = read(directory / 'input.json', 2 * 1024**2)
+    need(sha(input_raw) == plan['input_sha256'] and parsed(input_raw) == value, 'RETAINED_INPUT_PIN')
+    for name, expected_source in value['source_sha256'].items():
+        need(sha(read(directory / 'source' / name, SOURCE_LIMIT)) == expected_source, 'RETAINED_SOURCE_PIN')
     need(sha(read(SELF, SOURCE_LIMIT)) == value['source_sha256'][SELF.name], 'RETAINED_CONTROLLER_PIN')
-    DIRECTORY, PLAN = directory, {**plan, 'plan_sha256': expected}
+    return {**plan, 'plan_sha256': expected}
+
+
+def context_from_plan(directory, expected, *, contract=SMOKE_CONTRACT):
+    global DIRECTORY, PLAN, CONTRACT
+    plan = read_runtime_plan(directory, expected, contract=contract)
+    DIRECTORY, PLAN, CONTRACT = directory, plan, contract
     load_modules(directory / 'source')
     need(mod('lab').ROOT == REPO, 'CANONICAL_LAB_REPOSITORY')
     mod('routing').validate_route_plan(plan['routes'], plan['routes']['context'], plan['routes']['roster'])
     need(mod('exec').cgroup() == plan['resources']['cgroup'], 'RUNTIME_CGROUP')
     mod('forwarder').checked_resources(plan['resources'])
     remaining()
+
+
+@contextlib.contextmanager
+def driver_signal_policy(common):
+    """Compose the topology stop bit with the exact frozen supervisor handlers."""
+    global STOP, DRIVER_COMMON
+    need(CONTRACT.kind == 'concurrent' and type(common) is types.ModuleType,
+         'DRIVER_SIGNAL_RUNTIME')
+    path = DIRECTORY / 'source/cec-bench-closed-loop.py'
+    need(Path(common.__file__) == path and sha(read(path, SOURCE_LIMIT))
+         == CONTRACT.extra_sources['cec-bench-closed-loop.py'], 'DRIVER_SIGNAL_SOURCE')
+    critical = {signal.SIGTERM, signal.SIGINT, signal.SIGALRM}
+    need(len(os.listdir('/proc/self/task')) == 1 and not STOP and DRIVER_COMMON is None
+         and common.TERMINATION_REQUESTED is None
+         and common.CLEANUP_DEPTH == 0, 'DRIVER_SIGNAL_CONTEXT')
+    need(all(signal.getsignal(number) is stopped_signal for number in critical), 'TOPOLOGY_SIGNAL_POLICY')
+    original_mask = signal.pthread_sigmask(signal.SIG_BLOCK, critical)
+    installed = False
+    try:
+        need(not original_mask.intersection(critical), 'CRITICAL_SIGNAL_BLOCKED')
+        installed = True
+        for number in critical:
+            signal.signal(number, common.request_termination)
+        DRIVER_COMMON = common
+        signal.pthread_sigmask(signal.SIG_SETMASK, original_mask)
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_BLOCK, critical)
+        try:
+            if installed:
+                STOP = STOP or common.TERMINATION_REQUESTED is not None
+                for number in critical:
+                    signal.signal(number, stopped_signal)
+            DRIVER_COMMON = None
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, original_mask)
 
 
 def closed_census(own_pid):
@@ -2019,7 +2327,7 @@ def outer(input_path, input_sha256, source_sha256):
 
 
 def main():
-    global AUXILIARY
+    global AUXILIARY, CALL_DEADLINE_NS
     os.umask(0o077)
     install_signals()
     arguments = sys.argv[1:]
@@ -2027,8 +2335,16 @@ def main():
         return outer(Path(arguments[1]), arguments[3], arguments[5])
     need(len(arguments) >= 3 and arguments[0] in ('--coordinator', '--holder', '--tool', '--probe'), 'CONTROLLER_ARGUMENTS')
     mode, directory, expected, *rest = arguments
+    requested_deadline = None
+    if len(rest) >= 2 and rest[-2] == '--work-deadline-ns':
+        need(re.fullmatch('[1-9][0-9]{0,19}', rest[-1]) is not None, 'HELPER_DEADLINE_ARGUMENT')
+        requested_deadline, rest = int(rest[-1]), rest[:-2]
     AUXILIARY = mode in ('--holder', '--tool')
     context_from_plan(Path(directory), expected)
+    if requested_deadline is not None:
+        need(mode in ('--holder', '--tool', '--probe') and now_ns() < requested_deadline <= PLAN['work_deadline_ns'],
+             'HELPER_WORK_DEADLINE')
+        CALL_DEADLINE_NS = requested_deadline
     if mode == '--coordinator':
         need(not rest, 'COORDINATOR_ARGUMENTS')
         return coordinator()
