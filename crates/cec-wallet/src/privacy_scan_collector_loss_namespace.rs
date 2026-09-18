@@ -4,7 +4,7 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 const JSON_MAX: usize = 16 * 1024 * 1024;
 const TOTAL_AUTH: usize = 256 * 1024 * 1024;
-const P_SHA: &str = "8696d60c1eec2e165b21f0106e11619ce475b199a5924f326331ffbd70b50176";
+const P_SHA: &str = "489a77b332ced6f3671708700eed287ce701bb227504aa9ead3d7bd6e204b022";
 const HELPER: &str = "8d320a04a68bab7ee7843e5f4f4fe8fc8052c5f8c839a27c2a78a95022a1be3e";
 const FIXTURE_BUILD: &str = "5614d6f502e3891223ea103f4c2be214bd2d80523634ffd6350b8bf49b1fe67e";
 const RUNTIME_BUILD: &str = "410eb020db3f65815e8bc65607656590abfffcfb3729fb3ac42c8b17b85ea30d";
@@ -2480,11 +2480,11 @@ fn pins() -> ScanResult<BTreeMap<&'static str, &'static str>> {
     Ok([
         (
             "scripts/ironwood-publication-namespace.py",
-            "8696d60c1eec2e165b21f0106e11619ce475b199a5924f326331ffbd70b50176",
+            "489a77b332ced6f3671708700eed287ce701bb227504aa9ead3d7bd6e204b022",
         ),
         (
             "scripts/ironwood-native-namespace-smoke.py",
-            "5e01d1e7d27b5ee7df0526c8f45aa1bd646129544b71ed03e96a41d1a2e9d068",
+            "961a8cd1c961b029cde757cafa4f969c2e04b331f1ffdde28de210bb9e27a61d",
         ),
         (
             "scripts/cec-net-delivery-gate.py",
@@ -2492,11 +2492,11 @@ fn pins() -> ScanResult<BTreeMap<&'static str, &'static str>> {
         ),
         (
             "scripts/cec-publication-delivery-adapter.py",
-            "0757252392233c54210d64b8a7330b2db20d5bb80e6c50b504298c452e1fd58e",
+            "06aec5752cd102c326eaf06d5962b35f4f78ea55ec936a7f9aadc931ea73f2f1",
         ),
         (
             "scripts/cec-publication-recovery-observer.py",
-            "078514d80894ff291a7ec4a9757f9cf3dc38c15c15da222281d50108926cf6ee",
+            "39dda1073019d5d070229f2b0d634403b117ad327ba3b3bdf7b31383b1d75653",
         ),
         (
             "scripts/cec-publication-artifact-transport.py",

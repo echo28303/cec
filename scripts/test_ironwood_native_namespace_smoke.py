@@ -585,6 +585,34 @@ class NamespaceSmokeComponents(unittest.TestCase):
             self.failure('PROBE_AUTHORITY_PIN', S.dropped_probe_role, 'v000', 11, 12, '00' * 32)
             self.failure('PROBE_AUTHORITY_ARGUMENT', S.dropped_probe_role, 'client', 11, 12, pin)
 
+    def test_public_probe_holder_rejects_nonvalidator_before_authority_work(self):
+        for kind in ('smoke', 'concurrent', 'publication'):
+            names = (set() if kind == 'smoke' else S.RuntimeContract.CONCURRENT_SOURCES
+                     if kind == 'concurrent' else S.RuntimeContract.PUBLICATION_SOURCES)
+            contract = S.RuntimeContract(kind, extra_sources={name: 'ab' * 32 for name in names})
+            for role in ('client', 'bridge', 'unknown'):
+                with self.subTest(kind=kind, role=role), patch.object(S, 'CONTRACT', contract), \
+                     patch.object(S, '_namespace_holder') as downstream, patch.object(S, 'read') as read:
+                    try:
+                        self.failure('PROBE_RETAINED_HOLDER_REQUIRED', S.probe_holder, role, None, 11, 12)
+                    finally:
+                        downstream.assert_not_called()
+                        read.assert_not_called()
+
+    def test_public_dropped_probe_rejects_nonvalidator_before_authority_work(self):
+        for kind in ('smoke', 'concurrent', 'publication'):
+            names = (set() if kind == 'smoke' else S.RuntimeContract.CONCURRENT_SOURCES
+                     if kind == 'concurrent' else S.RuntimeContract.PUBLICATION_SOURCES)
+            contract = S.RuntimeContract(kind, extra_sources={name: 'ab' * 32 for name in names})
+            for role in ('client', 'bridge', 'unknown'):
+                with self.subTest(kind=kind, role=role), patch.object(S, 'CONTRACT', contract), \
+                     patch.object(S, '_dropped_namespace_role') as downstream, patch.object(S, 'read') as read:
+                    try:
+                        self.failure('PROBE_AUTHORITY_ARGUMENT', S.dropped_probe_role, role, 11, 12, 'ab' * 32)
+                    finally:
+                        downstream.assert_not_called()
+                        read.assert_not_called()
+
     def test_probe_changed_parent_holder_start_and_dead_holder_refused(self):
         _, parent, owner = self.probe_fixture()
         cases = ({'parent': {**parent, 'start_ticks': 999}}, {'parent': {**parent, 'state': 'Z'}},

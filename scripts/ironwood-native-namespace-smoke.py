@@ -1080,7 +1080,7 @@ def probe_descriptor(fd, kind, expected_inode):
 
 
 def probe_holder(role, item, net_fd, user_fd):
-    need(role in VALIDATORS, 'PROBE_ROLE')
+    need(role in VALIDATORS, 'PROBE_RETAINED_HOLDER_REQUIRED')
     return _namespace_holder(role, item, net_fd, user_fd)
 
 
@@ -1138,7 +1138,7 @@ def start_probe(role, holder_item, net_fd, user_fd):
 
 def dropped_probe_role(role, net_fd, user_fd, expected):
     """Explicit inherited-descriptor path. Never falls back from own_role failure."""
-    need(role in VALIDATORS, 'PROBE_ROLE')
+    need(role in VALIDATORS, 'PROBE_AUTHORITY_ARGUMENT')
     return _dropped_namespace_role(role, net_fd, user_fd, expected)
 
 
