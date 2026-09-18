@@ -32,7 +32,7 @@ FIXTURE_VALIDATOR = 'crates/cec-lab/tests/ironwood_publication_conflict.py'
 HELD_INPUTS = {ORIGINAL: '10bb587e5924850ff0be8c474386c502f797772779828e089fbb8f81edf725cb',
     FIXTURE_VALIDATOR: '83fbd358cdf3e3c71a0b09f46f0429b2061f0edb5769601dab5fbcba24788559'}
 COLLECTOR_INPUTS = {
-    'scripts/cec-collector-loss-lifecycle.py': '8e4d3eaa6cf0d53a893cecca79d7c6fe19fda1073660f7dd0cff882706d5e35f',
+    'scripts/cec-collector-loss-lifecycle.py': '9c2d561d9fb0e43ab79b4886af953c4d9e19205b676fee56a7332bed8d47c3e7',
     'scripts/cec-collector-loss-restart.py': 'f8ea0c274ae0670d6d6a302601abdc704a2bee26da48e2d97c7bc25ad988ffcb',
     'scripts/cec-collector-loss-session.py': '7f817bb9df02936cb90ef3e37b26ac78b82f95a51b5664e7dff80a45b149fa98',
     'scripts/cec-publication-collector-client.py': 'effffbcdb4666e3e3adf87d4652ed9c04f3a55a6557a9ccb4799a8f17a2a9e4c'}

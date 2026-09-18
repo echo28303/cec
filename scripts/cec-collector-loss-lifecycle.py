@@ -197,7 +197,10 @@ class FixedV001Lifecycle:
                         item = self._identity(label)
                         if S.exit_observed(item):
                             break
-                        S.owned_identity(item,True)
+                        # SIGTERM may complete after the nonblocking exit check.
+                        # Keep the unreaped child's identity checks, allowing its
+                        # expected zombie state until the next wait observation.
+                        S.owned_identity(item)
                         time.sleep(min(.02,S.remaining(.02)))
                     code = S.reap(item,deadline_ns/10**9)
                     self._mirror()
