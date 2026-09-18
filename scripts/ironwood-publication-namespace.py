@@ -1003,7 +1003,7 @@ def template(raw, expected, input_sha, controller_sha):
     need(type(value) is dict and set(value) == fields and value['schema'] == 'cec-publication-namespace-template-v1'
          and value['runtime_input_sha256'] == input_sha and value['controller_sha256'] == controller_sha,
          'PUBLICATION_TEMPLATE_FIELDS')
-    need(type(value['unit']) is str and re.fullmatch(r'cec-publication-r1-[a-z0-9][a-z0-9-]{0,47}\.service', value['unit'])
+    need(type(value['unit']) is str and re.fullmatch(r'cec-ram-publication-r1-[a-z0-9][a-z0-9-]{0,47}\.service', value['unit'])
          and type(value['seed_input']) is str and Path(value['seed_input']).is_absolute()
          and Path(value['seed_input']).is_relative_to(S.REPO / '.local'), 'PUBLICATION_TEMPLATE_PATHS')
     projected = {k: v for k, v in value.items() if k not in ('runtime_input_sha256', 'seed_input', 'unit')}
@@ -1195,9 +1195,35 @@ def main():
     return 0
 
 
-if __name__ == '__main__':
+def entrypoint():
+    """Early refusal remains diagnosable without printing exception payloads."""
     try:
-        raise SystemExit(main())
-    except Exception:
-        print('PUBLICATION_NAMESPACE_HELPER_REFUSED', file=sys.stderr)
-        raise SystemExit(1)
+        return main()
+    except Exception as error:
+        code = 'PUBLICATION_NAMESPACE_HELPER_REFUSED'
+        # Only enumerated entry checks may pass through, never arbitrary text
+        # (including uppercase text that merely resembles a diagnostic code).
+        known = {'PUBLICATION_CANONICAL_SOURCE', 'PUBLICATION_SOURCE_BOUND',
+            'PUBLICATION_SOURCE_TRUNCATED', 'PUBLICATION_SOURCE_PIN', 'PUBLICATION_MODULE_ONCE',
+            'PUBLICATION_PIN_JOIN', 'PUBLICATION_ENTRY_SOURCE', 'PUBLICATION_TEMPLATE_PIN',
+            'PUBLICATION_TEMPLATE_FIELDS', 'PUBLICATION_TEMPLATE_PATHS',
+            'PUBLICATION_DEDICATED_SERVICE', 'PUBLICATION_SERVICE_PROBE',
+            'PUBLICATION_SERVICE_FIELDS', 'PUBLICATION_SERVICE_IDENTITY_OR_BOUND',
+            'PUBLICATION_ENTRY_CHILD_CENSUS', 'PUBLICATION_HELPER_ENTRY_ONLY'}
+        if type(error) is Failure and len(error.args) == 1 and type(error.args[0]) is str and error.args[0] in known:
+            code = error.args[0]
+        elif S is not None:
+            try:
+                mapped = S.failure_code(error)
+                if type(mapped) is str and mapped in {'LAB_PREFLIGHT_OR_HISTORY_FAILURE',
+                        'NAMESPACE_EXEC_FAILURE', 'ROUTING_OR_COUNTER_FAILURE',
+                        'FORWARDER_BOUND_FAILURE', 'TOPOLOGY_FAILURE', 'CONTROLLER_INTERNAL_FAILURE'}:
+                    code = mapped
+            except Exception:
+                pass  # Incomplete bootstrap must not expose a secondary error.
+        print(code, file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(entrypoint())

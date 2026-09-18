@@ -6,6 +6,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import io
 import os
 from pathlib import Path
 import sys
@@ -154,15 +155,50 @@ class Tests(unittest.TestCase):
   self.assertEqual(len(value),1536);self.assertNotIn('argv',value[0])
   self.assertLess(len(S.encoded(value)),1024**2)
   with self.assertRaises(K.Failure):K.closure_summary([row]*1537)
+ def test_original_dedicated_unit_is_rejected_by_pinned_exec(self):
+  # Preserve the exact preflight incompatibility without launching any service.
+  group='/user.slice/public/cec-publication-r1-public.service'
+  with patch.object(E,'small',return_value=('0::'+group+'\n').encode()):
+   with self.assertRaisesRegex(E.ExecFailure,'NAMESPACE_CEC_SERVICE_REQUIRED'):E.cgroup()
+ def test_dedicated_template_unit_is_accepted_by_pinned_exec(self):
+  v={k:val for k,val in self.value.items() if k not in ('runtime_plan_sha256','entry_authority_sha256')}
+  v.update(schema='cec-publication-namespace-template-v1',runtime_input_sha256='66'*32,
+    seed_input=str(S.REPO/'.local/public-seed.json'),unit='cec-ram-publication-r1-public.service')
+  group='/user.slice/public/'+v['unit']
+  with patch.object(S,'PLAN',self.plan),patch.object(E,'small',return_value=('0::'+group+'\n').encode()):
+   self.assertEqual(E.cgroup(),group)
+   raw=S.encoded(v);self.assertEqual(K.template(raw,S.sha(raw),'66'*32,self.sha),v)
  def test_preparation_template_requires_independent_exact_inputs(self):
   v={k:val for k,val in self.value.items() if k not in ('runtime_plan_sha256','entry_authority_sha256')}
   v.update(schema='cec-publication-namespace-template-v1',runtime_input_sha256='66'*32,
-    seed_input=str(S.REPO/'.local/public-seed.json'),unit='cec-publication-r1-public.service')
+    seed_input=str(S.REPO/'.local/public-seed.json'),unit='cec-ram-publication-r1-public.service')
   with patch.object(S,'PLAN',self.plan):
    raw=S.encoded(v);self.assertEqual(K.template(raw,S.sha(raw),'66'*32,self.sha),v)
-   for key,val in [('runtime_input_sha256','77'*32),('unit','unrelated.service'),('seed_input','/tmp/seed'),('schema','smoke')]:
+   for key,val in [('runtime_input_sha256','77'*32),('unit','unrelated.service'),('unit','cec-publication-r1-public.service'),
+                  ('unit','cec-ram-unrelated.service'),('unit','cec-bench-concurrent-public.service'),
+                  ('unit','cec-ram-publication-r10-public.service'),('unit','cec-ram-publication-r1-.service'),('seed_input','/tmp/seed'),('schema','smoke')]:
     changed=copy.deepcopy(v);changed[key]=val;raw=S.encoded(changed)
     with self.subTest(key=key),self.assertRaises(K.Failure):K.template(raw,S.sha(raw),'66'*32,self.sha)
+ def test_entry_refusal_prints_only_enumerated_codes(self):
+  errors=[(K.Failure('PUBLICATION_TEMPLATE_PATHS'),'PUBLICATION_TEMPLATE_PATHS'),
+          (K.Failure('PRIVATE_UPPERCASE_PAYLOAD'),'PUBLICATION_NAMESPACE_HELPER_REFUSED'),
+          (K.Failure('PUBLICATION_TEMPLATE_PATHS','PRIVATE_PAYLOAD'),'PUBLICATION_NAMESPACE_HELPER_REFUSED'),
+          (RuntimeError('/private/secret=value'),'PUBLICATION_NAMESPACE_HELPER_REFUSED'),
+          (E.ExecFailure('PRIVATE_PAYLOAD'),'NAMESPACE_EXEC_FAILURE')]
+  # Use the actual S mapper and E error class; provide only its preceding lab
+  # type lookup, without loading private state or launching any process.
+  with patch.dict(S.MODULES,{'cec-lab':types.SimpleNamespace(LabError=type('PublicLabError',(Exception,),{}))}):
+   for error,expected in errors:
+    stderr=io.StringIO()
+    with self.subTest(kind=type(error).__name__,expected=expected),patch.object(K,'main',side_effect=error),contextlib.redirect_stderr(stderr):
+     self.assertEqual(K.entrypoint(),1)
+    self.assertEqual(stderr.getvalue(),expected+'\n')
+  with patch.object(K,'S',None),patch.object(K,'main',side_effect=OSError('PRIVATE_PAYLOAD')),contextlib.redirect_stderr(io.StringIO()) as stderr:
+   self.assertEqual(K.entrypoint(),1)
+  self.assertEqual(stderr.getvalue(),'PUBLICATION_NAMESPACE_HELPER_REFUSED\n')
+  with patch.object(K,'main',return_value=0),contextlib.redirect_stderr(io.StringIO()) as stderr:
+   self.assertEqual(K.entrypoint(),0)
+  self.assertEqual(stderr.getvalue(),'')
  def test_control_call_and_storage_bounds_reject_before_spawn(self):
   K.A=types.SimpleNamespace(Client=type('Guard',(),{'check':lambda self:None}))
   guard=K.A.Client();control=K.Control(guard)
@@ -172,7 +208,7 @@ class Tests(unittest.TestCase):
  def test_service_probe_reaps_on_mismatched_mainpid_without_launching_native(self):
   import subprocess
   with tempfile.TemporaryDirectory(prefix='cec-publication-service-') as name:
-   unit='cec-publication-r1-public.service'
+   unit='cec-ram-publication-r1-public.service'
    plan={'resources':{'cgroup':'/public/'+unit,'memory_max_bytes':32*1024**3,'tasks_max':256}}
    fields={'Id':unit,'ActiveState':'active','SubState':'running','MainPID':str(os.getpid()+1),
     'ControlGroup':plan['resources']['cgroup'],'InvocationID':'ab'*16,'MemoryMax':str(32*1024**3),
@@ -187,6 +223,30 @@ class Tests(unittest.TestCase):
     self.assertEqual(launch.call_args.args[0][:4],['/usr/bin/systemctl','--user','show',unit])
     record=S.parsed(S.read(Path(name)/'publication-service-probe.json'))
     self.assertTrue(record['reaped']);self.assertFalse(record['identity_absent'])
+ def test_service_identity_retains_exact_unit_invocation_and_resource_checks(self):
+  import subprocess
+  unit='cec-ram-publication-r1-public.service'
+  plan={'resources':{'cgroup':'/public/'+unit,'memory_max_bytes':32*1024**3,'tasks_max':256}}
+  original={'Id':unit,'ActiveState':'active','SubState':'running','MainPID':str(os.getpid()),
+   'ControlGroup':plan['resources']['cgroup'],'InvocationID':'ab'*16,'MemoryMax':str(32*1024**3),
+   'MemorySwapMax':'0','TasksMax':'256','KillMode':'control-group','SendSIGKILL':'yes',
+   'RuntimeMaxUSec':'16min 40s','TimeoutStopUSec':'45s'}
+  changes=[None,('Id','cec-ram-unrelated.service'),('MainPID',str(os.getpid()+1)),
+   ('ControlGroup','/public/other'),('InvocationID','cd'*16),('MemoryMax',str(64*1024**3)),
+   ('MemorySwapMax','1'),('TasksMax','512'),('KillMode','process'),('SendSIGKILL','no'),
+   ('RuntimeMaxUSec','2000s'),('TimeoutStopUSec','90s'),('ActiveState','inactive'),('SubState','dead')]
+  for change in changes:
+   fields=dict(original)
+   if change is not None:fields[change[0]]=change[1]
+   class Probe:
+    pid=os.getpid();returncode=0;stdout=types.SimpleNamespace(close=lambda:None);stderr=types.SimpleNamespace(close=lambda:None)
+    def communicate(self,timeout):return ('\n'.join(k+'='+v for k,v in fields.items()).encode(),b'')
+    def poll(self):return 0
+   with self.subTest(field=None if change is None else change[0]),tempfile.TemporaryDirectory(prefix='cec-publication-service-binding-') as name:
+    with patch.object(S,'PLAN',plan),patch.object(S,'DIRECTORY',Path(name)),patch.dict(os.environ,{'INVOCATION_ID':'ab'*16}),patch.object(subprocess,'Popen',return_value=Probe()):
+     if change is None:self.assertEqual(K.service_identity(unit)['properties'],original)
+     else:
+      with self.assertRaisesRegex(K.Failure,'PUBLICATION_SERVICE_IDENTITY_OR_BOUND'):K.service_identity(unit)
  def test_bridge_refuses_changed_same_pid_before_namespace_or_exec(self):
   with tempfile.TemporaryDirectory(prefix='cec-publication-entry-') as name:
    actual=S.process(os.getpid());sha=self.sha
