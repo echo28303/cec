@@ -24,13 +24,13 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT.parent / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', '04cbd47734554da110f4cb664f3f2976eb09e254b481d40cca4a9806839ed7bb'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', '563e11d5c64b2001e9d869936ad7ce5f56eb70f4e41fdadf9ff6593b9e046a54'),
     'network': ('scripts/cec-bench-network.py', 'c58869dde01ac86f48c98d6ebb3d9808942222dddf50be5b27e631b230fa4549'),
     'summary': ('scripts/cec-benchmark-summary.py', '25b4881d39f14103999d31c638b686c659a634e5772a0b157c7955d2c719b721'),
     'load_summary': ('scripts/cec-load-summary.py', 'd7c01d802162b91bd981f0c9cfefe46346c5a5a06dd07efb0a7b512784269f4c'),
     'load_export': ('scripts/cec-load-export.py', 'cfb7cf9b66ff0b223fb31dad055954f9af6a839eb067d6ea7fccc89933542c36'),
     'storage': ('scripts/cec-storage-metrics.py', 'd80ddff732912fc07801b5c3f9d3f318c97c317d3dc8633b9537ffb84b9dc784'),
-    'sampler': ('scripts/cec-bench-storage.py', 'c7ea241c3f413bebd05196bbdda0d14d4c47c49817d1e531eb1e6d4407cd512f'),
+    'sampler': ('scripts/cec-bench-storage.py', '7063874cf37d6db1a1fdc2e66b38fd33d9911739d32b80c2711f2a59bb70b739'),
     'native_storage': ('scripts/cec-native-storage-metrics.py', '4f84e525ef0992e4b866371763699a4680cb19fe0ac0db84d7cfc74f5b959073'),
 }
 TEMPLATE_SHA = '21ebcb29004d5ab4b5c88fe2718849888d64e7cbe420191df41087d1f19049f6'

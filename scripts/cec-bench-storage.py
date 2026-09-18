@@ -187,6 +187,13 @@ def request(address, operation, *, token=None, deadline_ns):
             while True:
                 stream.settimeout(remaining())
                 chunk = stream.recv(4096)
+                # A retained forwarding route can accept before its API backend
+                # starts listening, then close without returning any HTTP bytes.
+                # This is unavailable, like connect refusal. Once any response
+                # byte has arrived, truncation remains a fatal protocol error.
+                if not chunk and not raw:
+                    remaining()
+                    return None, 'REQUEST_UNAVAILABLE'
                 require(chunk, 'STORAGE_HTTP_TRUNCATED')
                 raw.extend(chunk)
                 require(len(raw) <= MAX_HEADERS + MAX_BODY + 4, 'STORAGE_HTTP_BODY_BOUND')
