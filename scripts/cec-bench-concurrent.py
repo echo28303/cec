@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT.parent / 'cec-support'
 LIFECYCLE_SHA = 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8'
 SCENARIO_SHA = 'bff97a0e7235a5653427943af59d3997d6ec3da088446a7d42d8e605309c9f06'
-LAB_SHA = '34c465fd660e4bab2040861c2dc61267f210bfc29de7a3ed48dacca60c9ffe12'
+LAB_SHA = 'e85598e6d068c0de0758925863594b0c381badb94f25a8a1186e3eb127c0dd04'
 GUARD_CANDIDATE_SHA = '0e30afedccc3c8f1fd22ecb2d902d11aa2b51d2486a829d6de42c870b68c71e1'
 GUARD_BINARY_SHA = 'ccd6952ddffccb2799f82ff2fea4c289349db2d4a0a1217725351fe97bce6e4a'
 SUBPROCESS_SHA = 'baa9f9138d8d20df6284f67e7d2e790f847f65e2c5370de322d54cccd737f2d9'
@@ -38,7 +38,7 @@ TASK_IO_HEADER_SHA = '74b323a2c49899d7c1a50355909cb1178671a53854272f72ed9641ec77
 OWNERSHIP_SOURCE = 'crates/cec-lab/tests/native_history_faults.py'
 OWNERSHIP_SHA = 'fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c'
 RAM_ONLY_SHA = '02e195c7c7c73809277ff6ebbda04a5ac59ef3b06a69301e4788292575f06228'
-STORAGE_SAMPLER_SHA = 'fa39304d510e1ba0de55cf4e706c482a8d8bd3b10a7c8423029217c86ee1f77d'
+STORAGE_SAMPLER_SHA = '55990702f8f95ff12beeb80b56e71086aab5f3a883ef7e4e112bfbb2a5e68ecc'
 NETWORK_ACCOUNTING_SOURCE = 'scripts/cec-bench-network.py'
 NETWORK_ACCOUNTING_SHA = 'be303a6db26e509639b76ed5d6b77d59f68251bfea4b1899d95f1fa691f3d561'
 NETWORK_ROUTING_SOURCE = 'scripts/cec-net-routing.py'
@@ -1686,7 +1686,8 @@ class RetainedNamespaceLaunch:
 
 
 def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mode='required', network_context=None,
-              *, network_hook=None, launch_context=None, driver_work_deadline_ns=None):
+              *, network_hook=None, launch_context=None, driver_work_deadline_ns=None,
+              storage_requester=None, child_observer=None):
     # Optional trusted, source-frozen coordinator object; never constructed from
     # request JSON. before_driver publishes READY, retain_driver receives the
     # actual Popen, after_driver publishes COMPLETE, and cancel is idempotent.
@@ -1695,6 +1696,8 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
         require(network_context is not None and all(callable(getattr(network_hook, name, None))
             for name in ('before_driver', 'retain_driver', 'after_driver', 'cancel')),
             'CONTROLLER_INPUT_INVALID')
+    require(storage_requester is None or callable(storage_requester), 'TRUSTED_STORAGE_REQUESTER_REQUIRED')
+    require(child_observer is None or callable(child_observer), 'TRUSTED_CHILD_OBSERVER_REQUIRED')
     records = [item for item in run.processes() if run.check_process(item)]
     require(len(records) == 8, 'EXPECTED_OWNED_PROCESSES')
     start = time.monotonic_ns()
@@ -1736,8 +1739,13 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
             failed = failed or native_failed
         return failed
     try:
-        sampler = sampler_module.Sampler(lab, run, start, operational_errors=(Failure, lab.LabError))
-        native_sampler = sampler_module.NativeSampler(lab, run, start, operational_errors=(Failure, lab.LabError))
+        storage_options, native_options = {}, {}
+        if storage_requester is not None:
+            storage_options['requester'] = storage_requester
+        if child_observer is not None:
+            storage_options['child_observer'] = native_options['child_observer'] = child_observer
+        sampler = sampler_module.Sampler(lab, run, start, operational_errors=(Failure, lab.LabError), **storage_options)
+        native_sampler = sampler_module.NativeSampler(lab, run, start, operational_errors=(Failure, lab.LabError), **native_options)
         require(native_sampler.clock == sampler.clock, 'NATIVE_STORAGE_CLOCK_CONTEXT')
         require(not take_sample('before_driver'), 'STORAGE_COLLECTION_INVALID')
         if network_hook is not None:

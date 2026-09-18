@@ -207,7 +207,7 @@ class Orchestration(unittest.TestCase):
         self.base = Path(self.temporary.name)
         self.addCleanup(self.temporary.cleanup)
 
-    def exercise(self, case, *, requested_seconds=None):
+    def exercise(self, case, *, requested_seconds=None, storage_requester=None, child_observer=None):
         directory = self.base / case
         (directory / 'private').mkdir(parents=True, mode=0o700)
         executable = directory / 'public-not-a-native-driver'
@@ -223,6 +223,7 @@ class Orchestration(unittest.TestCase):
 
         class Sampler:
             def __init__(self, _lab, _run, origin, **_kwargs):
+                self.options = _kwargs
                 self.origin = origin
                 self.clock = {}
                 self.value = {'driver_started_ns': None, 'driver_finished_ns': None, 'failure_codes': []}
@@ -237,6 +238,7 @@ class Orchestration(unittest.TestCase):
 
         class NativeSampler:
             def __init__(self, *_args, **_kwargs):
+                sampler_instances[0].native_options = _kwargs
                 self.clock = {}
                 self.value = {'samples': []}
             def sample(self, phase, **_kwargs):
@@ -362,7 +364,8 @@ class Orchestration(unittest.TestCase):
                 try:
                     returned = S.supervise(C, lab, run, directory, executable, directory / 'plan', 'public.service', group,
                         network_context=None if case == 'ordinary' else context,
-                        network_hook=None if case == 'ordinary' else Hook(), driver_work_deadline_ns=wanted_deadline)
+                        network_hook=None if case == 'ordinary' else Hook(), driver_work_deadline_ns=wanted_deadline,
+                        storage_requester=storage_requester, child_observer=child_observer)
                 except BaseException as caught:
                     error = caught
         finally:
@@ -391,6 +394,16 @@ class Orchestration(unittest.TestCase):
         for first, second in [('request', 'consumer-begin'), ('consumer-begin', 'launch'), ('launch', 'retained'),
                               ('cleaned', 'response'), ('response', 'consumer-finish')]:
             self.assertLess(result.events.index(first), result.events.index(second))
+
+    def test_explicit_namespace_sampler_callbacks_are_forwarded_without_native_network_override(self):
+        requester, observer = (lambda *_a, **_kw: None), (lambda *_a: True)
+        result = self.exercise('success', storage_requester=requester, child_observer=observer)
+        self.assertIsNone(result.error)
+        sampler = result.samplers[0]
+        self.assertIs(sampler.options['requester'], requester)
+        self.assertIs(sampler.options['child_observer'], observer)
+        self.assertIs(sampler.native_options['child_observer'], observer)
+        self.assertNotIn('requester', sampler.native_options)
 
     def test_nonzero_terminal_exit_keeps_coverage_separate_from_workload_success(self):
         result = self.exercise('nonzero')

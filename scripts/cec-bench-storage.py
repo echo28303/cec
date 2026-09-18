@@ -269,7 +269,10 @@ def token_for(run, operator):
 
 
 class Sampler:
-    def __init__(self, lab, run, origin, *, operational_errors=()):
+    def __init__(self, lab, run, origin, *, operational_errors=(), requester=None, child_observer=None):
+        require(requester is None or callable(requester), 'STORAGE_REQUESTER_REQUIRED')
+        require(child_observer is None or callable(child_observer), 'STORAGE_CHILD_OBSERVER_REQUIRED')
+        self.requester, self.child_observer = requester, child_observer
         self.errors = (ValueError, KeyError, TypeError, OSError, IndexError) + operational_errors
         self.M, self.lab, self.run, self.origin = load_projection(), lab, run, origin
         run.assert_owned_records()
@@ -321,7 +324,9 @@ class Sampler:
         handle, record = self.handles[index]
         require(any(handle is h and record is r for h, r in self.run.owned.children), 'STORAGE_HANDLE_CHANGED')
         require(handle.pid == int(self.value['members'][index]['expected_process']['pid']), 'STORAGE_HANDLE_CHANGED')
-        if handle.poll() is not None or not self.run.check_process(record):
+        live = handle.poll() is None if self.child_observer is None else self.child_observer(handle)
+        require(type(live) is bool, 'STORAGE_CHILD_OBSERVATION')
+        if not live or not self.run.check_process(record):
             return None
         self.run.require_service_child(handle)
         return process_identity(handle.pid)
@@ -339,8 +344,9 @@ class Sampler:
         address = self.run.manifest['validators'][index]['api_address']
         def call(operation, token=None):
             before, begin = self.observe(index), self.offset()
-            value, reason = (None, 'REQUEST_NOT_ATTEMPTED') if before != expected else request(
-                address, operation, token=token, deadline_ns=deadline)
+            value, reason = (None, 'REQUEST_NOT_ATTEMPTED') if before != expected else (
+                request if self.requester is None else self.requester)(
+                    address, operation, token=token, deadline_ns=deadline)
             after, end = self.observe(index), self.offset()
             if before is None or after is None:
                 value, reason = None, 'PROCESS_UNOBSERVED'
@@ -411,7 +417,9 @@ class Sampler:
 class NativeSampler:
     """Eight maximum observations of the four already-owned native engines."""
 
-    def __init__(self, lab, run, origin, *, operational_errors=()):
+    def __init__(self, lab, run, origin, *, operational_errors=(), child_observer=None):
+        require(child_observer is None or callable(child_observer), 'NATIVE_STORAGE_CHILD_OBSERVER_REQUIRED')
+        self.child_observer = child_observer
         self.errors = (ValueError, KeyError, TypeError, OSError, IndexError) + operational_errors
         self.N, self.run, self.origin = load_native_projection(), run, origin
         run.assert_owned_records()
@@ -465,8 +473,10 @@ class NativeSampler:
         handle, record = self.handles[index]
         expected = self.value['members'][index]['expected_process']
         require(any(handle is h and record is r for h, r in self.run.owned.children)
-            and handle.pid == int(expected['pid']) and handle.poll() is None
-            and self.run.check_process(record), 'NATIVE_STORAGE_ENGINE_NOT_OWNED')
+            and handle.pid == int(expected['pid']), 'NATIVE_STORAGE_ENGINE_NOT_OWNED')
+        live = handle.poll() is None if self.child_observer is None else self.child_observer(handle)
+        require(type(live) is bool, 'NATIVE_STORAGE_CHILD_OBSERVATION')
+        require(live and self.run.check_process(record), 'NATIVE_STORAGE_ENGINE_NOT_OWNED')
         self.run.require_service_child(handle)
         require(process_identity(handle.pid) == expected, 'NATIVE_STORAGE_ENGINE_NOT_OWNED')
         require(process_image(handle.pid, self.image_path) == self.image

@@ -103,7 +103,8 @@ class RuntimeContract:
                  'entrypoint', 'extra_sources', 'checkpoint_limit')
     CONCURRENT_SOURCES = frozenset(('ironwood-concurrent-namespace.py',
         'cec-bench-concurrent.py', 'cec-bench-closed-loop.py', 'cec-bench-storage.py',
-        'cec-bench-network.py', 'cec-bench-network-producer.py', 'cec-bench-network-hook.py'))
+        'cec-bench-network.py', 'cec-bench-network-producer.py', 'cec-bench-network-hook.py',
+        'cec-bench-client-transport.py'))
 
     def __init__(self, kind='smoke', *, extra_sources=None):
         need(kind in ('smoke', 'concurrent'), 'RUNTIME_CONTRACT_KIND')
@@ -212,8 +213,8 @@ def read(path, maximum=FILE_LIMIT, private=True):
         os.close(fd)
 
 
-def new_file(path, raw, mode=0o400):
-    need(type(raw) is bytes and len(raw) <= RESULT_LIMIT, 'NEW_FILE_BOUND')
+def new_file(path, raw, mode=0o400, *, maximum=RESULT_LIMIT):
+    need(integer(maximum, 1, 32 * 1024**2) and type(raw) is bytes and len(raw) <= maximum, 'NEW_FILE_BOUND')
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
     try:
         view = memoryview(raw)
@@ -932,7 +933,7 @@ def probe_holder(role, item, net_fd, user_fd):
     need(role in VALIDATORS and any(owned is item for owned in OWNED)
          and item['record']['label'] == 'holder-' + role and item['pidfd'] is not None,
          'PROBE_RETAINED_HOLDER_REQUIRED')
-    own_role('client')
+    own_role('client' if CONTRACT.kind == 'smoke' else 'bridge')
     owner = owned_identity(item, True)
     need(not select.select([item['pidfd']], [], [], 0)[0], 'PROBE_HOLDER_EXITED')
     record = parsed(read(DIRECTORY / ('namespace-' + role + '.json'), MESSAGE_LIMIT), MESSAGE_LIMIT)
@@ -991,8 +992,9 @@ def dropped_probe_role(role, net_fd, user_fd, expected):
     record = parsed(read(DIRECTORY / ('namespace-' + role + '.json'), MESSAGE_LIMIT), MESSAGE_LIMIT)
     need(record == {'role': role, 'owner': authority['owner'], 'namespace': authority['namespace']}
          and authority['namespace'] == isolated(), 'PROBE_SELF_CONTEXT')
-    parent_record = parsed(read(DIRECTORY / 'namespace-client.json', MESSAGE_LIMIT), MESSAGE_LIMIT)
-    need(set(parent_record) == {'role', 'namespace', 'owner'} and parent_record['role'] == 'client'
+    parent_role = 'client' if CONTRACT.kind == 'smoke' else 'bridge'
+    parent_record = parsed(read(DIRECTORY / ('namespace-' + parent_role + '.json'), MESSAGE_LIMIT), MESSAGE_LIMIT)
+    need(set(parent_record) == {'role', 'namespace', 'owner'} and parent_record['role'] == parent_role
          and parent_record['owner'] == authority['parent'], 'PROBE_PARENT_RECORD')
     parent = process(os.getppid())
     owner = process(authority['owner']['pid'])
@@ -1024,13 +1026,21 @@ def peer_targets():
     value = parsed(read(DIRECTORY / 'topology-peers.json', MESSAGE_LIMIT), MESSAGE_LIMIT)
     need(type(value) is dict and set(value) == set(ROLES), 'TOPOLOGY_PEER_CENSUS')
     coordinator = value['client']
+    if CONTRACT.kind == 'concurrent':
+        bridge = parsed(read(DIRECTORY / 'namespace-bridge.json', MESSAGE_LIMIT), MESSAGE_LIMIT)
+        need(set(bridge) == {'role', 'namespace', 'owner'} and bridge['role'] == 'bridge', 'BRIDGE_OWNER_RECORD')
+        coordinator = bridge['owner']
+        owner = process(coordinator['pid'])
+        need(owner['start_ticks'] == coordinator['start_ticks'] and owner['state'] not in ('Z', 'X')
+             and namespaces(owner['pid']) == bridge['namespace'] == namespaces(), 'BRIDGE_OWNER_CHANGED')
     for role, entry in value.items():
         need(set(entry) == {'pid', 'start_ticks', 'namespace'}, 'TOPOLOGY_PEER_FIELDS')
         actual = process(entry['pid'])
         need(actual['start_ticks'] == entry['start_ticks'] and actual['state'] not in ('Z', 'X')
              and namespaces(entry['pid']) == entry['namespace']
              and entry['namespace']['user'] == namespaces()['user'], 'TOPOLOGY_PEER_CHANGED')
-        need(role == 'client' or actual['parent_pid'] == coordinator['pid'], 'TOPOLOGY_PEER_OWNERSHIP')
+        need((CONTRACT.kind == 'smoke' and role == 'client')
+             or actual['parent_pid'] == coordinator['pid'], 'TOPOLOGY_PEER_OWNERSHIP')
     need(len({entry['namespace']['net'] for entry in value.values()}) == 5, 'TOPOLOGY_NAMESPACE_DUPLICATE')
     return value
 
@@ -1158,9 +1168,11 @@ def call(item, operation, seconds=10, *, deadline_ns=None):
     return item['line'].receive(seconds)
 
 
-def holder(role):
+def holder(role, *, client_server=None):
     global CLEANING
-    need(role in (*VALIDATORS, 'bridge'), 'HOLDER_ROLE')
+    allowed = (*VALIDATORS, 'bridge') if CONTRACT.kind == 'smoke' else ROLES
+    need(role in allowed, 'HOLDER_ROLE')
+    need((client_server is None) if role != 'client' else callable(client_server), 'HOLDER_CLIENT_SERVER')
     libc = ctypes.CDLL(None, use_errno=True)
     need(libc.unshare(mod('exec').CLONE_NEWNET) == 0, 'HOLDER_UNSHARE')
     context = isolated()
@@ -1168,10 +1180,18 @@ def holder(role):
     channel = Line(0, 1)
     channel.send({'status': 'READY', 'process': process(os.getpid()), 'namespace': context})
     configured = False
+    client_handler = None
     result = {'schema': 'cec-native-namespace-holder-v1', 'role': role, 'status': 'FAIL'}
     try:
-        for _ in range(12):
+        for _ in range(12 if CONTRACT.kind == 'smoke' else 32780):
             request = channel.receive(remaining(WORK_SECONDS))
+            if request.get('op') == 'client_request':
+                need(CONTRACT.kind == 'concurrent' and role == 'client' and configured,
+                     'HOLDER_CLIENT_OPERATION')
+                if client_handler is None:
+                    client_handler = client_server()
+                channel.send(client_handler.handle(request))
+                continue
             need(set(request) in ({'op'}, {'op', 'deadline_ns'}), 'HOLDER_CONTROL_FIELDS')
             operation = request['op']
             if 'deadline_ns' in request:
@@ -1530,8 +1550,9 @@ def persist_readiness(name, value, primary):
             raise Failure(code) from None
 
 
-def fresh_node_heads(run, daemon_items):
+def fresh_node_heads(run, daemon_items, *, info_transport=None):
     """Observe loaded H0 via ABCI; Info marks the volatile handshake flag."""
+    need(info_transport is None or callable(info_transport), 'INFO_TRANSPORT_REQUIRED')
     expected = immutable_json(run.path, run.manifest, 'generated-public.json')
     until = time.monotonic() + remaining(30)
     pending, observations, polls, primary, responses = list(run.manifest['validators']), {}, [], None, 0
@@ -1551,7 +1572,9 @@ def fresh_node_heads(run, daemon_items):
                     need(time.monotonic() < until, 'INITIAL_H0_DEADLINE')
                     before = owned_identity(nodes[name], True)
                     need(run.check_process(nodes[name]['native_record']), 'NODE_EXITED_BEFORE_H0')
-                    value = request_info(operator['abci_address'], min(until, time.monotonic() + 2))
+                    deadline = min(until, time.monotonic() + 2)
+                    value = (request_info(operator['abci_address'], deadline) if info_transport is None
+                             else info_transport(operator['abci_address'], int(deadline * 10**9)))
                     after = owned_identity(nodes[name], True)
                     need(before['pid'] == after['pid'] and before['start_ticks'] == after['start_ticks']
                          and run.check_process(nodes[name]['native_record']), 'H0_NODE_IDENTITY_CHANGED')

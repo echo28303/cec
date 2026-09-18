@@ -194,6 +194,36 @@ class SamplerTests(unittest.TestCase):
         self.assertTrue(all(node['health'] is None and node['health_unavailable_reason'] == 'API_BUSY'
             and node['metrics'] is not None for node in row['nodes']))
 
+    def test_explicit_transport_and_nonreaping_observer_preserve_real_projection(self):
+        requester = Mock(side_effect=self.response)
+        observer = Mock(return_value=True)
+        for handle in self.handles:
+            handle.poll = Mock(side_effect=AssertionError('REAPING_POLL_FORBIDDEN'))
+        sampler = S.Sampler(SimpleNamespace(), self.run, time.monotonic_ns(),
+            requester=requester, child_observer=observer)
+        deadline = time.monotonic_ns() + S.SWEEP_NS
+        row, failed = sampler.sample('before_driver', deadline_ns=deadline)
+        self.assertFalse(failed)
+        self.query.assert_not_called()
+        self.assertEqual(requester.call_count, 12)
+        self.assertTrue(all(call.kwargs['deadline_ns'] == deadline for call in requester.call_args_list))
+        self.assertEqual({id(call.args[0]) for call in observer.call_args_list}, {id(h) for h in self.handles})
+        self.assertTrue(all(node['metrics']['storage'] is not None for node in row['nodes']))
+        self.assertNotIn(TOKEN, json.dumps(sampler.value))
+
+    def test_explicit_observer_requires_boolean_and_keeps_failure_unavailable(self):
+        self.sampler.child_observer = Mock(return_value=1)
+        _, failed = self.sampler.sample('before_driver')
+        self.assertTrue(failed)
+        self.query.assert_not_called()
+        self.sampler.child_observer = Mock(return_value=False)
+        self.assertIsNone(self.sampler.observe(0))
+
+    def test_invalid_transport_callbacks_refused_before_owned_run_access(self):
+        for kwargs in ({'requester': {}}, {'child_observer': True}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(S.Invalid):
+                S.Sampler(None, None, 0, **kwargs)
+
     def test_preflight_unavailable_retains_owned_unavailable_endpoints(self):
         self.query.side_effect = lambda address, op, **kw: (None, 'REQUEST_TIMEOUT') if op == 'get_network' else self.response(address, op, **kw)
         row, failed = self.sampler.sample('before_driver')
@@ -422,6 +452,27 @@ class NativeSamplerTests(unittest.TestCase):
         self.run.owned.children[0] = (SimpleNamespace(pid=1000, poll=lambda: None), self.records[0])
         self.assertTrue(self.sample())
         self.query.assert_not_called()
+
+    def test_native_explicit_observation_never_reaps_and_still_checks_process_image(self):
+        observer = Mock(return_value=True)
+        for handle in self.handles:
+            handle.poll = Mock(side_effect=AssertionError('REAPING_POLL_FORBIDDEN'))
+        sampler = S.NativeSampler(SimpleNamespace(), self.run, self.origin, child_observer=observer)
+        self.assertEqual(observer.call_count, 4)
+        sampler.child_observer = Mock(return_value=1)
+        with self.assertRaisesRegex(S.Invalid, '^NATIVE_STORAGE_CHILD_OBSERVATION$'):
+            sampler.observe(0)
+        sampler.child_observer = Mock(return_value=False)
+        with self.assertRaisesRegex(S.Invalid, '^NATIVE_STORAGE_ENGINE_NOT_OWNED$'):
+            sampler.observe(0)
+        sampler.child_observer = observer
+        self.image.chmod(0o700)
+        with self.assertRaisesRegex(S.Invalid, '^NATIVE_STORAGE_PROCESS_IMAGE$'):
+            sampler.observe(0)
+
+    def test_native_noncallable_observer_refused_before_owned_run_access(self):
+        with self.assertRaisesRegex(S.Invalid, '^NATIVE_STORAGE_CHILD_OBSERVER_REQUIRED$'):
+            S.NativeSampler(None, None, 0, child_observer={})
 
     def test_wrong_launch_image_refused_before_observing(self):
         self.records[0]['executable'] = '/PUBLIC_WRONG_IMAGE'
