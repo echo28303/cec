@@ -1177,6 +1177,13 @@ fn seed(
     ] {
         private_output(&job.artifact_directory.join(name), &job.artifact_directory)?;
     }
+    if job.schema == COLLECTOR_SCHEMA {
+        private_output(
+            &job.artifact_directory
+                .join("collector-payment-request.json"),
+            &job.artifact_directory,
+        )?;
+    }
     let sender = wallet_name(job.sender.as_deref())?;
     let recipient = wallet_name(job.recipient.as_deref())?;
     require(sender != recipient, "DISTINCT_WALLETS")?;
@@ -1200,6 +1207,7 @@ fn seed(
             .receiver()
             .map_err(|_| "RECIPIENT_ADDRESS")?
     };
+    let request_sha = collector_request(job, &address, amount)?;
     let request = |value| {
         PaymentRequest::from_address(&address, &genesis.ledger().context().network, value)
             .map_err(|_| "PAYMENT_REQUEST")
@@ -1464,6 +1472,10 @@ fn seed(
     result["wallet_input_locks_and_exact_payments_persisted"] = json!(true);
     result["conflicting_nonoverlap_reservation_retained"] = json!(true);
     result["native_engine_started"] = json!(false);
+    if let Some(hash) = request_sha {
+        collector_tag(&mut result);
+        result["payment_request_sha256"] = json!(hash);
+    }
     Ok(result)
 }
 fn inspect(
@@ -1630,16 +1642,740 @@ fn inspect(
     result["physical_database_open_metadata_may_change"] = json!(true);
     Ok(result)
 }
-fn run() -> Result<(PathBuf, Value)> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    require(args.len() == 2 && args[0] == "--input", "USAGE_INPUT")?;
-    let job: Job =
-        serde_json::from_slice(&read(&PathBuf::from(&args[1]), 65536)?).map_err(|_| "JOB_JSON")?;
+const COLLECTOR_SCHEMA: &str = "cec-publication-collector-loss-fixture-v1";
+const COLLECTOR_RESULT: &str = "cec-publication-collector-loss-fixture-result-v1";
+const SURVIVORS: [&str; 3] = ["v000", "v002", "v003"];
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CollectorJob {
+    schema: String,
+    run: PathBuf,
+    run_id: String,
+    manifest_sha256: String,
+    action: String,
+    output: PathBuf,
+    artifact_directory: PathBuf,
+    expected_pre_state_sha256: Option<String>,
+    sender: Option<String>,
+    recipient: Option<String>,
+    amount: Option<u64>,
+    conflicting_amount: Option<u64>,
+    phase: Option<String>,
+    signed_height: Option<u64>,
+}
+impl CollectorJob {
+    fn common(&self) -> Result<Job> {
+        require(
+            self.schema == COLLECTOR_SCHEMA
+                && match self.action.as_str() {
+                    "seed" => {
+                        self.phase.is_none()
+                            && self.signed_height.is_none()
+                            && self.expected_pre_state_sha256.is_none()
+                    }
+                    "verify-survivors" => {
+                        matches!(self.phase.as_deref(), Some("before-loss" | "after-loss"))
+                            && self.signed_height.is_none()
+                    }
+                    "verify-receipt" => self.phase.is_none() && self.signed_height.is_none(),
+                    "inspect-takeover" => {
+                        self.phase.is_none()
+                            && self.signed_height.is_some_and(|h| (1..=4096).contains(&h))
+                    }
+                    _ => false,
+                },
+            "COLLECTOR_JOB_SCHEMA",
+        )?;
+        require(
+            if self.action == "seed" {
+                self.sender
+                    .as_deref()
+                    .is_some_and(|v| wallet_name(Some(v)).is_ok())
+                    && self
+                        .recipient
+                        .as_deref()
+                        .is_some_and(|v| wallet_name(Some(v)).is_ok())
+                    && self.sender != self.recipient
+                    && self.amount == Some(40)
+                    && self.conflicting_amount == Some(150)
+            } else {
+                self.sender.is_none()
+                    && self.recipient.is_none()
+                    && self.amount.is_none()
+                    && self.conflicting_amount.is_none()
+                    && self
+                        .expected_pre_state_sha256
+                        .as_deref()
+                        .is_some_and(|v| id(v).is_ok())
+            },
+            "COLLECTOR_JOB_PARAMETERS",
+        )?;
+        Ok(Job {
+            schema: self.schema.clone(),
+            run: self.run.clone(),
+            run_id: self.run_id.clone(),
+            manifest_sha256: self.manifest_sha256.clone(),
+            action: self.action.clone(),
+            output: self.output.clone(),
+            artifact_directory: self.artifact_directory.clone(),
+            sender: self.sender.clone(),
+            recipient: self.recipient.clone(),
+            amount: self.amount,
+            conflicting_amount: self.conflicting_amount,
+            expected_pre_state_sha256: self.expected_pre_state_sha256.clone(),
+        })
+    }
+}
+fn decode_job(raw: &[u8]) -> Result<(Job, Option<CollectorJob>)> {
+    let tag: Value = serde_json::from_slice(raw).map_err(|_| "JOB_JSON")?;
+    if tag["schema"] == COLLECTOR_SCHEMA {
+        let collector: CollectorJob =
+            serde_json::from_slice(raw).map_err(|_| "COLLECTOR_JOB_JSON")?;
+        return Ok((collector.common()?, Some(collector)));
+    }
+    let job: Job = serde_json::from_slice(raw).map_err(|_| "JOB_JSON")?;
     require(
         job.schema == "cec-publication-conflict-fixture-v0"
             && matches!(job.action.as_str(), "seed" | "verify" | "inspect"),
         "JOB_SCHEMA",
     )?;
+    Ok((job, None))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AbsentQuery {
+    operation: String,
+    tx_id_hex: String,
+    kind: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AbsentResponse {
+    ok: bool,
+    code: String,
+    data: Value,
+}
+fn receipt_absent(query: &[u8], response: &[u8], tx: Id) -> Result<()> {
+    let query: AbsentQuery = serde_json::from_slice(query).map_err(|_| "ABSENCE_QUERY_JSON")?;
+    let response: AbsentResponse =
+        serde_json::from_slice(response).map_err(|_| "ABSENCE_RESPONSE_JSON")?;
+    require(
+        query.operation == "get_artifact"
+            && query.kind == "receipt"
+            && query.tx_id_hex == hex::encode(tx)
+            && !response.ok
+            && response.code == "NOT_FOUND"
+            && response.data.is_null(),
+        "EXACT_RECEIPT_ABSENCE",
+    )
+}
+fn collector_vote(
+    raw: &[u8],
+    tx: Id,
+    operator: &Operator,
+    ledger: &cec_ledger::Ledger,
+) -> Result<Vote> {
+    let vote = Vote::decode(raw).map_err(|_| "COLLECTOR_VOTE_ENCODING")?;
+    require(
+        vote.phase == Phase::Publish && vote.tx == tx && vote.signer == operator.signer,
+        "COLLECTOR_OWN_VOTE",
+    )?;
+    ledger
+        .descriptor()
+        .roster()
+        .verify_vote(&ledger.context(), &vote)
+        .map_err(|_| "COLLECTOR_STRICT_SIGNATURE")?;
+    Ok(vote)
+}
+fn collector_artifacts(
+    job: &Job,
+    genesis: &ApplicationGenesis,
+    ops: &[Operator],
+    loaded: &LoadedArtifacts,
+    phase: &str,
+) -> Result<(Vec<Value>, Vec<Vote>)> {
+    require(
+        matches!(phase, "before-loss" | "after-loss"),
+        "COLLECTOR_PHASE",
+    )?;
+    let directory = job.artifact_directory.join(format!("collector-{phase}"));
+    private_directory(&directory)?;
+    let mut rows = Vec::new();
+    let mut votes = Vec::new();
+    for operator in ops.iter().filter(|o| SURVIVORS.contains(&o.name.as_str())) {
+        let payment = read(
+            &directory.join(format!("api-{}-payment.bin", operator.name)),
+            MAX_ARTIFACT,
+        )?;
+        let rc = read(
+            &directory.join(format!("api-{}-reservation_certificate.bin", operator.name)),
+            MAX_ARTIFACT,
+        )?;
+        let vote = read(
+            &directory.join(format!("api-{}-publish_vote.bin", operator.name)),
+            Vote::SIZE,
+        )?;
+        require(
+            payment == loaded.payments.t.bytes() && rc == loaded.rc,
+            "COLLECTOR_EXACT_T_RC",
+        )?;
+        votes.push(collector_vote(
+            &vote,
+            *loaded.payments.t.tx_id(),
+            operator,
+            genesis.ledger(),
+        )?);
+        rows.push(json!({"operator":operator.name,"signer_index":operator.signer,"payment_sha256":sha(&payment),
+            "rc_sha256":sha(&rc),"publish_vote_sha256":sha(&vote),"publish_vote_bytes":vote.len(),"strict_own_publish_signature":"PASS"}));
+    }
+    require(rows.len() == 3, "COLLECTOR_EXACT_SURVIVOR_SET")?;
+    for operator in ops
+        .iter()
+        .filter(|o| phase == "before-loss" || SURVIVORS.contains(&o.name.as_str()))
+    {
+        receipt_absent(
+            &read(
+                &directory.join(format!("request-{}-receipt.json", operator.name)),
+                1024,
+            )?,
+            &read(
+                &directory.join(format!("response-{}-receipt.raw", operator.name)),
+                1024,
+            )?,
+            *loaded.payments.t.tx_id(),
+        )?;
+    }
+    Ok((rows, votes))
+}
+fn checked_collector_receipt(
+    raw: &[u8],
+    ledger: &cec_ledger::Ledger,
+    payment: &VerifiedPayment,
+    rc: &[u8],
+    votes: &[Vote],
+) -> Result<Vec<u8>> {
+    let receipt = cec_core::certificate::Receipt::decode(
+        raw,
+        &ledger.context(),
+        ledger.descriptor().roster(),
+        MAX_ARTIFACT,
+    )
+    .map_err(|_| "COLLECTOR_RECEIPT_SIGNATURES_OR_FRAMING")?;
+    require(
+        receipt.payment == payment.bytes()
+            && receipt
+                .reserve
+                .certificate()
+                .encode()
+                .map_err(|_| "COLLECTOR_RC_ENCODE")?
+                == rc,
+        "COLLECTOR_RECEIPT_EXACT_T_RC",
+    )?;
+    require(votes.len() == 3, "COLLECTOR_THREE_VOTES")?;
+    // Verify existing votes and exact q3 survivor subset; this never signs or assembles a receipt.
+    let pc = Certificate::collect(
+        &ledger.context(),
+        ledger.descriptor().roster(),
+        Phase::Publish,
+        *payment.tx_id(),
+        votes,
+    )
+    .map_err(|_| "COLLECTOR_PC_SURVIVORS")?
+    .encode()
+    .map_err(|_| "COLLECTOR_PC_ENCODE")?;
+    require(
+        receipt
+            .publish
+            .certificate()
+            .encode()
+            .map_err(|_| "COLLECTOR_PC_ENCODE")?
+            == pc,
+        "COLLECTOR_PC_EXACT_SURVIVORS",
+    )?;
+    Ok(pc)
+}
+fn collector_request(job: &Job, address: &str, amount: u64) -> Result<Option<String>> {
+    if job.schema != COLLECTOR_SCHEMA {
+        return Ok(None);
+    }
+    require(
+        job.action == "seed" && amount == 40,
+        "COLLECTOR_REQUEST_ACTION",
+    )?;
+    let raw = serde_json::to_vec(&json!({"address":address,"amount":amount}))
+        .map_err(|_| "COLLECTOR_REQUEST_ENCODING")?;
+    require(raw.len() <= 1024, "COLLECTOR_REQUEST_BOUND")?;
+    write_new(
+        &job.artifact_directory
+            .join("collector-payment-request.json"),
+        &raw,
+    )?;
+    Ok(Some(sha(&raw)))
+}
+fn collector_tag(v: &mut Value) {
+    let object = v.as_object_mut().expect("public object");
+    object.remove("no_receipt_constructed");
+    object.remove("root_hex");
+    object.remove("tree_size");
+    v["schema"] = json!(COLLECTOR_RESULT);
+    v["scope"] = json!("admitted_collector_loss_survivor_takeover");
+    v["victim"] = json!("v001");
+    v["replacement"] = json!("v002");
+    v["survivors"] = json!(SURVIVORS);
+    v["fixture_constructed_receipt"] = json!(false);
+}
+fn collector_result(
+    job: &Job,
+    genesis: &ApplicationGenesis,
+    loaded: &LoadedArtifacts,
+    ops: &[Operator],
+) -> Result<Value> {
+    let mut v = public_result(
+        job,
+        genesis,
+        &loaded.payments,
+        &loaded.rc,
+        &loaded.hash,
+        ops,
+    );
+    collector_tag(&mut v);
+    v["payment_request_sha256"] = json!(sha(&read(
+        &job.artifact_directory
+            .join("collector-payment-request.json"),
+        1024
+    )?));
+    Ok(v)
+}
+fn verify_collector(
+    job: &Job,
+    case: &CollectorJob,
+    genesis: &ApplicationGenesis,
+    ops: &[Operator],
+) -> Result<Value> {
+    let loaded = load_pre(job, genesis, ops)?;
+    let phase = case.phase.as_deref().unwrap_or("after-loss");
+    let (rows, votes) = collector_artifacts(job, genesis, ops, &loaded, phase)?;
+    let mut result = collector_result(job, genesis, &loaded, ops)?;
+    result["survivor_artifacts"] = json!(rows);
+    if job.action == "verify-survivors" {
+        result["phase"] = json!(phase);
+        result["receipt_absent_operators"] = if phase == "before-loss" {
+            json!(["v000", "v001", "v002", "v003"])
+        } else {
+            json!(SURVIVORS)
+        };
+    } else {
+        let raw = read(
+            &job.artifact_directory.join("collector-receipt.bin"),
+            MAX_ARTIFACT,
+        )?;
+        let pc = checked_collector_receipt(
+            &raw,
+            genesis.ledger(),
+            &loaded.payments.t,
+            &loaded.rc,
+            &votes,
+        )?;
+        result["receipt_sha256"] = json!(sha(&raw));
+        result["receipt_bytes"] = json!(raw.len());
+        result["pc_sha256"] = json!(sha(&pc));
+        result["strict_survivor_pc"] = json!(true);
+        result["recipient_decryption"] = json!("SEPARATE_WALLET_ORACLE_REQUIRED");
+    }
+    Ok(result)
+}
+fn takeover_monetary(
+    ledger: &cec_ledger::Ledger,
+    genesis: &cec_ledger::Ledger,
+    payment: &VerifiedPayment,
+) -> Result<(u64, u32)> {
+    let tx = *payment.tx_id();
+    let applied = *ledger
+        .applied()
+        .get(&tx)
+        .ok_or("TAKEOVER_T_NOT_CHECKPOINTED")?;
+    let mut commitments = genesis.commitments().to_vec();
+    commitments.extend(payment.commitments());
+    let mut spends = genesis.spends().clone();
+    for nf in payment.nullifiers() {
+        require(
+            spends.insert(*nf, tx).is_none(),
+            "TAKEOVER_PREEXISTING_SPEND",
+        )?;
+    }
+    require(
+        applied.0 > 0
+            && applied.0 <= ledger.height()
+            && applied.1 == 0
+            && ledger.context() == genesis.context()
+            && ledger.applied().len() == 1
+            && ledger.committed_payments().len() == 1
+            && ledger.commitments() == commitments
+            && ledger.spends() == &spends
+            && ledger.tree_size() == genesis.tree_size() + 2
+            && ledger.issued() == genesis.issued()
+            && ledger.burned() == genesis.burned() + u128::from(payment.fee())
+            && ledger.committed_payments()[0].payment().bytes() == payment.bytes()
+            && ledger.committed_payments()[0].height() == applied.0
+            && ledger.committed_payments()[0].index() == applied.1
+            && ledger.committed_payments()[0].first_position() == genesis.tree_size(),
+        "TAKEOVER_EXACT_MONETARY_EFFECTS",
+    )?;
+    Ok(applied)
+}
+fn collector_stopped_census(records: &Value) -> Result<()> {
+    let rows = records["processes"]
+        .as_array()
+        .ok_or("COLLECTOR_PROCESS_HISTORY")?;
+    require(rows.len() == 10, "COLLECTOR_TEN_NATIVE_RECORDS")?;
+    let expected = ["v000", "v001", "v002", "v003"]
+        .into_iter()
+        .flat_map(|role| ["node", "engine"].map(|kind| (role, kind)))
+        .collect::<BTreeSet<_>>();
+    let mut first = BTreeSet::new();
+    let mut restart = BTreeSet::new();
+    let mut identities = BTreeSet::new();
+    for (index, row) in rows.iter().enumerate() {
+        let role = row["operator"]
+            .as_str()
+            .ok_or("COLLECTOR_NATIVE_OPERATOR")?;
+        let kind = row["kind"].as_str().ok_or("COLLECTOR_NATIVE_KIND")?;
+        let pid = row["pid"].as_u64().ok_or("COLLECTOR_NATIVE_PID")?;
+        let ticks = row["start_ticks"]
+            .as_str()
+            .ok_or("COLLECTOR_NATIVE_TICKS")?;
+        let boot = row["boot_id"].as_str().ok_or("COLLECTOR_NATIVE_BOOT")?;
+        require(
+            pid > 1
+                && pid <= i32::MAX as u64
+                && ticks
+                    .parse::<u64>()
+                    .is_ok_and(|n| n > 0 && n.to_string() == ticks)
+                && row["terminal"] == "EXIT_OBSERVED"
+                && row["exit_code"].as_i64() == Some(0)
+                && identities.insert((boot, pid, ticks)),
+            "COLLECTOR_NATIVE_TERMINAL_IDENTITY",
+        )?;
+        if index < 8 {
+            require(first.insert((role, kind)), "COLLECTOR_ORIGINAL_DUPLICATE")?;
+        } else {
+            require(
+                role == "v001" && restart.insert(kind),
+                "COLLECTOR_RESTART_ONLY_VICTIM",
+            )?;
+        }
+    }
+    require(
+        first == expected && restart == BTreeSet::from(["node", "engine"]),
+        "COLLECTOR_EXACT_NATIVE_CENSUS",
+    )
+}
+
+// Hold hashes from descriptor-walked, owner-only files around the independent
+// native verifier. Its own reported per-block hashes must match this snapshot.
+fn collector_history(directory: &Path, height: u64) -> Result<Vec<(Id, Id)>> {
+    require((1..=4096).contains(&height), "TAKEOVER_HISTORY_HEIGHT")?;
+    private_directory(directory)?;
+    let mut bytes = 0usize;
+    let mut rows = Vec::new();
+    for h in 1..=height {
+        let mut pair = [[0u8; 32]; 2];
+        for (i, (kind, bound)) in [("block", 16 * 1024 * 1024), ("commit", 4 * 1024 * 1024)]
+            .into_iter()
+            .enumerate()
+        {
+            let raw = read(&directory.join(format!("{kind}-{h}.json")), bound)?;
+            bytes = bytes
+                .checked_add(raw.len())
+                .ok_or("TAKEOVER_HISTORY_BOUND")?;
+            require(
+                bytes <= 64 * 1024 * 1024 && !raw.is_empty(),
+                "TAKEOVER_HISTORY_BOUND",
+            )?;
+            pair[i] = Sha256::digest(&raw).into();
+        }
+        rows.push((pair[0], pair[1]));
+    }
+    Ok(rows)
+}
+
+struct TakeoverStore<'a> {
+    operator: &'a Operator,
+    writer: &'a DurableWriter,
+    prior: &'a PreMember,
+    guard: &'a [u8],
+    ledger: &'a cec_ledger::Ledger,
+    genesis: &'a cec_ledger::Ledger,
+    payments: &'a Payments,
+    rc: &'a [u8],
+    receipt: &'a [u8],
+    expected_own: Option<&'a [u8]>,
+    location: (u64, u32),
+}
+fn inspect_takeover_store(evidence: TakeoverStore<'_>) -> Result<Value> {
+    let TakeoverStore {
+        operator,
+        writer,
+        prior,
+        guard,
+        ledger,
+        genesis,
+        payments,
+        rc,
+        receipt,
+        expected_own,
+        location,
+    } = evidence;
+    let tx = *payments.t.tx_id();
+    let ux = *payments.u.tx_id();
+    let (_, u_only) = exact_conflict(tx, payments.t.nullifiers(), ux, payments.u.nullifiers())?;
+    let status = writer.status().map_err(|_| "TAKEOVER_STATUS")?;
+    require(
+        !status.signing_halted
+            && status.reserve_count == prior.reserve_count
+            && status.reserve_count == 1,
+        "TAKEOVER_RESERVE_COUNT",
+    )?;
+    let reserved = if operator.name == "v003" {
+        &payments.u
+    } else {
+        &payments.t
+    };
+    let image = complete_guard(guard)?;
+    exact_reservation_history(
+        &image,
+        &prior.reserve_history,
+        &reserve_map(*reserved.tx_id(), reserved.nullifiers()),
+    )?;
+    require(
+        family(&image, "reserve_votes")? == prior.reserve_vote_records
+            && family(&image, "evidence")?.is_empty(),
+        "TAKEOVER_ORIGINAL_HISTORY",
+    )?;
+    let reserve = one(writer, ArtifactKind::ReserveVote, *reserved.tx_id())?
+        .ok_or("TAKEOVER_MISSING_RESERVE_VOTE")?;
+    let reserve_vote = Vote::decode(&reserve).map_err(|_| "TAKEOVER_RESERVE_ENCODING")?;
+    require(
+        reserve_vote.phase == Phase::Reserve
+            && reserve_vote.tx == *reserved.tx_id()
+            && reserve_vote.signer == operator.signer,
+        "TAKEOVER_RESERVE_CONTEXT",
+    )?;
+    genesis
+        .descriptor()
+        .roster()
+        .verify_vote(&genesis.context(), &reserve_vote)
+        .map_err(|_| "TAKEOVER_RESERVE_SIGNATURE")?;
+    require(
+        hex::encode(reserve) == prior.reserve_vote_hex
+            && one(
+                writer,
+                ArtifactKind::ReserveVote,
+                if operator.name == "v003" { tx } else { ux },
+            )?
+            .is_none(),
+        "TAKEOVER_RESERVE_SIGNATURE_CHANGED",
+    )?;
+    exact_certified_ownership(&image, ledger.spends(), None)?;
+    require(
+        writer
+            .artifact("reserve_history", &u_only)
+            .map_err(|_| "TAKEOVER_U_LOCK")?
+            == if operator.name == "v003" {
+                Some(ux.to_vec())
+            } else {
+                None
+            }
+            && !ledger.spends().contains_key(&u_only),
+        "TAKEOVER_U_ONLY_RETAINED",
+    )?;
+    require(
+        one(writer, ArtifactKind::Payment, tx)? == Some(payments.t.bytes().to_vec())
+            && one(writer, ArtifactKind::ReservationCertificate, tx)? == Some(rc.to_vec())
+            && one(writer, ArtifactKind::Receipt, tx)? == Some(receipt.to_vec()),
+        "TAKEOVER_RETAINED_T_RC_RECEIPT",
+    )?;
+    require(
+        one(writer, ArtifactKind::Payment, ux)?
+            == if operator.name == "v003" {
+                Some(payments.u.bytes().to_vec())
+            } else {
+                None
+            }
+            && one(writer, ArtifactKind::ReservationCertificate, ux)?.is_none()
+            && one(writer, ArtifactKind::PublishVote, ux)?.is_none()
+            && one(writer, ArtifactKind::Receipt, ux)?.is_none()
+            && !ledger.applied().contains_key(&ux),
+        "TAKEOVER_NO_U_RC_PC_CHECKPOINT",
+    )?;
+    let own = one(writer, ArtifactKind::PublishVote, tx)?;
+    if let Some(raw) = &own {
+        collector_vote(raw, tx, operator, genesis)?;
+    }
+    if SURVIVORS.contains(&operator.name.as_str()) {
+        require(
+            own.as_deref() == expected_own,
+            "TAKEOVER_SURVIVOR_OWN_VOTE_CHANGED",
+        )?;
+    }
+    if let Some(original) = &prior.publish_vote_hex {
+        require(
+            own.as_ref().map(hex::encode).as_ref() == Some(original),
+            "TAKEOVER_SEED_PUBLISH_CHANGED",
+        )?;
+    }
+    require(
+        family(&image, "tx")?.len() == if operator.name == "v003" { 2 } else { 1 }
+            && family(&image, "rc")?.len() == 1
+            && family(&image, "receipts")?.len() == 1
+            && family(&image, "publish_votes")?.len() == usize::from(own.is_some())
+            && family(&image, "checkpoint_tx")?.len() == 1,
+        "TAKEOVER_EXACT_ARTIFACT_CENSUS",
+    )?;
+    let mut checkpoint = location.0.to_le_bytes().to_vec();
+    checkpoint.extend(location.1.to_le_bytes());
+    require(
+        writer
+            .artifact("checkpoint_tx", &tx)
+            .map_err(|_| "TAKEOVER_CHECKPOINT_RECORD")?
+            == Some(checkpoint),
+        "TAKEOVER_CHECKPOINT_LOCATION",
+    )?;
+    Ok(
+        json!({"operator":operator.name,"signer_index":operator.signer,"height":ledger.height(),"reserve_count":status.reserve_count,
+            "checkpoint_height":location.0,"checkpoint_index":location.1,"original_reserve_history_and_signature_unchanged":true,
+            "own_publish_vote_present":own.is_some(),"u_only_reservation_retained":if operator.name=="v003" {Some(true)}else{None},"continuity_unchanged":true}),
+    )
+}
+fn inspect_collector(
+    job: &Job,
+    case: &CollectorJob,
+    genesis: &ApplicationGenesis,
+    ops: &[Operator],
+    writers: &[DurableWriter],
+    guards: &[Vec<u8>],
+) -> Result<Value> {
+    let loaded = load_pre(job, genesis, ops)?;
+    let (live, votes) = collector_artifacts(job, genesis, ops, &loaded, "after-loss")?;
+    let receipt = read(
+        &job.artifact_directory.join("collector-receipt.bin"),
+        MAX_ARTIFACT,
+    )?;
+    let pc = checked_collector_receipt(
+        &receipt,
+        genesis.ledger(),
+        &loaded.payments.t,
+        &loaded.rc,
+        &votes,
+    )?;
+    let signed_height = case.signed_height.ok_or("TAKEOVER_SIGNED_HEIGHT")?;
+    let mut rows = Vec::new();
+    let mut common = None;
+    for (((operator, writer), prior), guard) in
+        ops.iter().zip(writers).zip(&loaded.pre.members).zip(guards)
+    {
+        let history_path = job
+            .artifact_directory
+            .join("signed-history")
+            .join(&operator.name);
+        let history_before = collector_history(&history_path, signed_height)?;
+        let signed = cec_abci::observer::VerifiedReplay::replay(
+            genesis,
+            &job.run.join("bin/cec-engine-observer"),
+            &job.run.join("engine-genesis.json"),
+            &job.artifact_directory
+                .join("signed-history")
+                .join(&operator.name),
+            signed_height,
+        )
+        .map_err(|_| "TAKEOVER_SIGNED_NATIVE_REPLAY")?;
+        require(
+            collector_history(&history_path, signed_height)? == history_before
+                && signed
+                    .blocks()
+                    .iter()
+                    .map(|b| (b.block_file_sha256, b.commit_file_sha256))
+                    .collect::<Vec<_>>()
+                    == history_before,
+            "TAKEOVER_SIGNED_HISTORY_FILE_JOIN",
+        )?;
+        let replay = signed.ledger();
+        let location = takeover_monetary(replay, genesis.ledger(), &loaded.payments.t)?;
+        let ledger = writer.snapshot().map_err(|_| "TAKEOVER_LEDGER")?;
+        require(
+            takeover_monetary(&ledger, genesis.ledger(), &loaded.payments.t)? == location
+                && ledger.height() >= signed_height
+                && ledger.root() == replay.root()
+                && ledger.tree_size() == replay.tree_size(),
+            "TAKEOVER_STOPPED_SIGNED_JOIN",
+        )?;
+        let signature = (replay.state_hash(), signed.native_tip(), location);
+        require(
+            common.as_ref().is_none_or(|v| v == &signature),
+            "TAKEOVER_FOUR_SIGNED_PREFIXES_DISAGREE",
+        )?;
+        common = Some(signature);
+        let expected_own = if SURVIVORS.contains(&operator.name.as_str()) {
+            Some(read(
+                &job.artifact_directory
+                    .join("collector-after-loss")
+                    .join(format!("api-{}-publish_vote.bin", operator.name)),
+                Vote::SIZE,
+            )?)
+        } else {
+            None
+        };
+        rows.push(inspect_takeover_store(TakeoverStore {
+            operator,
+            writer,
+            prior,
+            guard,
+            ledger: &ledger,
+            genesis: genesis.ledger(),
+            payments: &loaded.payments,
+            rc: &loaded.rc,
+            receipt: &receipt,
+            expected_own: expected_own.as_deref(),
+            location,
+        })?);
+        require(
+            read(
+                &job.run
+                    .join("validators")
+                    .join(&operator.name)
+                    .join("identity/cec-continuity.bin"),
+                MAX_GUARD,
+            )? == *guard,
+            "TAKEOVER_INSPECTION_CHANGED_CONTINUITY",
+        )?;
+    }
+    let (state_hash, native_tip, location) = common.ok_or("TAKEOVER_NO_REPLAY")?;
+    let mut result = collector_result(job, genesis, &loaded, ops)?;
+    result["survivor_artifacts"] = json!(live);
+    result["validators"] = json!(rows);
+    result["receipt_sha256"] = json!(sha(&receipt));
+    result["receipt_bytes"] = json!(receipt.len());
+    result["pc_sha256"] = json!(sha(&pc));
+    result["strict_survivor_pc"] = json!(true);
+    result["signed_height"] = json!(signed_height);
+    result["signed_state_hash_hex"] = json!(hex::encode(state_hash));
+    result["native_tip_hex"] = json!(hex::encode(native_tip));
+    let ledger = writers[0].snapshot().map_err(|_| "TAKEOVER_LEDGER")?;
+    result["root_hex"] = json!(hex::encode(ledger.root()));
+    result["tree_size"] = json!(ledger.tree_size());
+    result["checkpoint_height"] = json!(location.0);
+    result["issued_atomic"] = json!(ledger.issued().to_string());
+    result["burned_atomic"] = json!(ledger.burned().to_string());
+    result["no_U_receipt_or_checkpoint"] = json!(true);
+    result["four_genuine_signed_replays"] = json!(true);
+    result["physical_database_open_metadata_may_change"] = json!(true);
+    Ok(result)
+}
+
+fn run() -> Result<(PathBuf, Value)> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    require(args.len() == 2 && args[0] == "--input", "USAGE_INPUT")?;
+    let (job, collector) = decode_job(&read(&PathBuf::from(&args[1]), 65536)?)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -1670,7 +2406,10 @@ fn run() -> Result<(PathBuf, Value)> {
     // Offline mutations/inspection own this lock before current provenance,
     // process, fresh-state and pre-state checks; callers must not nest it.
     // Live verification never opens a validator database or continuity guard.
-    let operation = if job.action != "verify" {
+    let operation = if !matches!(
+        job.action.as_str(),
+        "verify" | "verify-survivors" | "verify-receipt"
+    ) {
         let lock = open_path(&job.run.join("operation.lock"), false)?;
         lock.try_lock().map_err(|_| "OPERATION_ALREADY_OWNED")?;
         Some(lock)
@@ -1680,6 +2419,9 @@ fn run() -> Result<(PathBuf, Value)> {
     if operation.is_some() {
         let processes = value(&job.run.join("processes.json"), 16 * 1024 * 1024)?;
         stopped(&processes, &job)?;
+        if job.schema == COLLECTOR_SCHEMA && job.action == "inspect-takeover" {
+            collector_stopped_census(&processes)?;
+        }
         if job.action == "seed" {
             require(
                 processes["processes"]
@@ -1732,6 +2474,14 @@ fn run() -> Result<(PathBuf, Value)> {
     )?;
     fixture_genesis(&genesis)?;
     let ops = operators(&job, &manifest, &genesis)?;
+    if let Some(case) = &collector
+        && matches!(job.action.as_str(), "verify-survivors" | "verify-receipt")
+    {
+        return Ok((
+            job.output.clone(),
+            verify_collector(&job, case, &genesis, &ops)?,
+        ));
+    }
     if job.action == "verify" {
         let LoadedArtifacts {
             payments, rc, hash, ..
@@ -1793,17 +2543,21 @@ fn run() -> Result<(PathBuf, Value)> {
             transport.public().to_peer_id().to_string() == operator.transport,
             "ACTUAL_OPERATOR_TRANSPORT_BINDING",
         )?;
-        no_monetary_change(&writer, &genesis)?;
+        if job.action != "inspect-takeover" {
+            no_monetary_change(&writer, &genesis)?;
+        }
         writers.push(writer);
         guards.push(raw);
     }
     let result = if job.action == "seed" {
         seed(&job, &manifest, &genesis, &ops, &writers)?
+    } else if let Some(case) = &collector {
+        inspect_collector(&job, case, &genesis, &ops, &writers, &guards)?
     } else {
         inspect(&job, &genesis, &ops, &writers, &guards)?
     };
     drop(writers);
-    if job.action == "inspect" {
+    if matches!(job.action.as_str(), "inspect" | "inspect-takeover") {
         for (operator, expected) in ops.iter().zip(&guards) {
             require(
                 read(
@@ -2084,5 +2838,515 @@ mod tests {
             balance.pending += 1;
             assert!(!balance_matches(&balance, spendable, pending));
         }
+    }
+}
+
+#[cfg(test)]
+mod collector_tests {
+    use super::*;
+    use cec_core::{certificate::Receipt, cj, wire::put_bytes};
+    use cec_crypto::{
+        FullViewingKey, NativeCrypto, PaymentOutput, ProfileArtifacts, Scope, SpendInput,
+        SpendingKey, generate_spending_key,
+    };
+    use cec_ledger::{Ledger, NetworkDescriptor, generate_genesis};
+    use cec_store::ProvisionedIdentity;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn exact_absence_requires_null_data_exact_query_and_no_unknown_or_duplicate_fields() {
+        let query = serde_json::to_vec(
+            &json!({"operation":"get_artifact","tx_id_hex":hex::encode([1;32]),"kind":"receipt"}),
+        )
+        .unwrap();
+        let absent = br#"{"ok":false,"code":"NOT_FOUND","data":null}"#;
+        assert_eq!(receipt_absent(&query, absent, [1; 32]), Ok(()));
+        for bad in [
+            br#"{"ok":false,"code":"NOT_FOUND"}"#.as_slice(),
+            br#"{"ok":false,"code":"NOT_FOUND","data":{}}"#,
+            br#"{"ok":true,"code":"NOT_FOUND","data":null}"#,
+            br#"{"ok":false,"code":"NOT_FOUND","data":null,"extra":0}"#,
+            br#"{"ok":false,"ok":false,"code":"NOT_FOUND","data":null}"#,
+            br#"{"ok":false,"code":"TEMPORARY_UNAVAILABLE","data":null}"#,
+        ] {
+            assert!(receipt_absent(&query, bad, [1; 32]).is_err());
+        }
+        assert!(receipt_absent(&query, absent, [2; 32]).is_err());
+        let mut wrong: Value = serde_json::from_slice(&query).unwrap();
+        wrong["kind"] = json!("publish_vote");
+        assert!(receipt_absent(&serde_json::to_vec(&wrong).unwrap(), absent, [1; 32]).is_err());
+    }
+
+    #[test]
+    fn collector_job_tag_does_not_weaken_original_or_admit_mixed_actions() {
+        let base = json!({"schema":COLLECTOR_SCHEMA,"run":"/public-component","run_id":"test","manifest_sha256":hex::encode([2;32]),
+            "action":"verify-survivors","output":"/public-output","artifact_directory":"/public-artifacts",
+            "expected_pre_state_sha256":hex::encode([3;32]),"phase":"before-loss","signed_height":null});
+        assert!(decode_job(&serde_json::to_vec(&base).unwrap()).is_ok());
+        for (key, value) in [
+            ("schema", json!("cec-publication-conflict-fixture-v0")),
+            ("phase", Value::Null),
+            ("signed_height", json!(1)),
+            ("action", json!("verify")),
+            ("amount", json!(40)),
+            ("unexpected", json!(false)),
+        ] {
+            let mut bad = base.clone();
+            bad[key] = value;
+            assert!(decode_job(&serde_json::to_vec(&bad).unwrap()).is_err());
+        }
+        let mut inspect = base.clone();
+        inspect["action"] = json!("inspect-takeover");
+        inspect["phase"] = Value::Null;
+        for height in [0, 4097] {
+            inspect["signed_height"] = json!(height);
+            assert!(decode_job(&serde_json::to_vec(&inspect).unwrap()).is_err());
+        }
+        inspect["signed_height"] = json!(9);
+        assert!(decode_job(&serde_json::to_vec(&inspect).unwrap()).is_ok());
+        let duplicate = String::from_utf8(serde_json::to_vec(&base).unwrap())
+            .unwrap()
+            .replacen('{', "{\"phase\":\"before-loss\",", 1);
+        assert!(decode_job(duplicate.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn takeover_requires_original_eight_and_only_victim_restart_all_terminal() {
+        let mut rows = Vec::new();
+        for role in ["v000", "v001", "v002", "v003"] {
+            for kind in ["node", "engine"] {
+                rows.push(json!({"operator":role,"kind":kind,"pid":100+rows.len(),"start_ticks":"1","boot_id":"public-test","terminal":"EXIT_OBSERVED","exit_code":0}));
+            }
+        }
+        for kind in ["node", "engine"] {
+            rows.push(json!({"operator":"v001","kind":kind,"pid":100+rows.len(),"start_ticks":"2","boot_id":"public-test","terminal":"EXIT_OBSERVED","exit_code":0}));
+        }
+        let good = json!({"processes":rows});
+        assert_eq!(collector_stopped_census(&good), Ok(()));
+        for (index, key, value) in [
+            (8, "operator", json!("v003")),
+            (9, "kind", json!("node")),
+            (0, "terminal", Value::Null),
+            (1, "exit_code", json!(1)),
+            (2, "start_ticks", json!("01")),
+            (0, "kind", json!("other")),
+            (8, "pid", json!(100)),
+        ] {
+            let mut bad = good.clone();
+            bad["processes"][index][key] = value;
+            if index == 8 && key == "pid" {
+                bad["processes"][index]["start_ticks"] = json!("1");
+            }
+            assert!(collector_stopped_census(&bad).is_err());
+        }
+        let mut missing = good.clone();
+        missing["processes"].as_array_mut().unwrap().pop();
+        assert!(collector_stopped_census(&missing).is_err());
+    }
+
+    fn fresh_directory() -> PathBuf {
+        let parent =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/collector-loss-oracle-tests");
+        fs::create_dir_all(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let directory = parent.join(format!(
+            "genuine-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let directory = directory.canonicalize().unwrap();
+        write_new(&directory.join("RUN-SENTINEL.json"),br#"{"purpose":"fresh genuine collector oracle test","network_started":false,"preserve":true}"#).unwrap();
+        directory.canonicalize().unwrap()
+    }
+    #[test]
+    fn collector_request_is_tagged_private_create_only_and_exact_cli_shape() {
+        let root = fresh_directory();
+        let raw = json!({"schema":"cec-publication-conflict-fixture-v0","run":root,"run_id":"public-test","manifest_sha256":hex::encode([1;32]),
+            "action":"seed","output":root.join("result.json"),"artifact_directory":root});
+        let mut job: Job = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            collector_request(&job, "PUBLIC_SYNTHETIC_ADDRESS", 40),
+            Ok(None)
+        );
+        assert!(!root.join("collector-payment-request.json").exists());
+        job.schema = COLLECTOR_SCHEMA.into();
+        assert!(collector_request(&job, "PUBLIC_SYNTHETIC_ADDRESS", 41).is_err());
+        assert!(collector_request(&job, &"x".repeat(1024), 40).is_err());
+        let hash = collector_request(&job, "PUBLIC_SYNTHETIC_ADDRESS", 40)
+            .unwrap()
+            .unwrap();
+        let path = root.join("collector-payment-request.json");
+        let held = read(&path, 1024).unwrap();
+        assert_eq!(sha(&held), hash);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&held).unwrap(),
+            json!({"address":"PUBLIC_SYNTHETIC_ADDRESS","amount":40})
+        );
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert!(collector_request(&job, "CHANGED_SYNTHETIC_ADDRESS", 40).is_err());
+        assert_eq!(read(&path, 1024).unwrap(), held);
+    }
+    #[test]
+    fn signed_history_snapshot_requires_complete_private_bounded_nofollow_files() {
+        let root = fresh_directory();
+        assert!(collector_history(&root, 1).is_err());
+        write_new(&root.join("block-1.json"), b"PUBLIC_BLOCK").unwrap();
+        write_new(&root.join("commit-1.json"), b"PUBLIC_COMMIT").unwrap();
+        let first = collector_history(&root, 1).unwrap();
+        assert_eq!(
+            first,
+            vec![(
+                Sha256::digest(b"PUBLIC_BLOCK").into(),
+                Sha256::digest(b"PUBLIC_COMMIT").into()
+            )]
+        );
+        assert!(collector_history(&root, 0).is_err());
+        assert!(collector_history(&root, 4097).is_err());
+        assert!(collector_history(&root, 2).is_err());
+        fs::write(root.join("block-1.json"), b"PUBLIC_CHANGED").unwrap();
+        assert_ne!(collector_history(&root, 1).unwrap(), first);
+        std::os::unix::fs::symlink(root.join("block-1.json"), root.join("block-2.json")).unwrap();
+        write_new(&root.join("commit-2.json"), b"PUBLIC_COMMIT").unwrap();
+        assert!(collector_history(&root, 2).is_err());
+        fs::set_permissions(
+            root.join("commit-1.json"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(collector_history(&root, 1).is_err());
+    }
+
+    fn cfg(root: &Path, index: usize) -> WriterConfig {
+        WriterConfig {
+            database: root.join(format!("db-{index}")),
+            identity: root.join(format!("identity-{index}")),
+        }
+    }
+    fn vote(outcome: VoteOutcome) -> Vote {
+        if let VoteOutcome::Vote(v) = outcome {
+            v.vote
+        } else {
+            panic!("GENUINE_VOTE_REQUIRED")
+        }
+    }
+    fn cert(ledger: &Ledger, phase: Phase, tx: Id, votes: &[Vote]) -> Vec<u8> {
+        Certificate::collect(
+            &ledger.context(),
+            ledger.descriptor().roster(),
+            phase,
+            tx,
+            votes,
+        )
+        .unwrap()
+        .encode()
+        .unwrap()
+    }
+
+    #[test]
+    #[ignore = "genuine native proofs and four durable stores; run explicitly inside bounded RAM-only wrapper"]
+    fn genuine_survivor_receipt_and_stopped_history_oracles() {
+        let root = fresh_directory();
+        let ids = (0..4)
+            .map(|i| ProvisionedIdentity::provision(&cfg(&root, i).identity).unwrap())
+            .collect::<Vec<_>>();
+        let members=ids.iter().map(|id|json!({"cec_public_key_hex":hex::encode(id.public_key()),
+            "comet_public_key_hex":hex::encode(libp2p_identity::Keypair::generate_ed25519().public().try_into_ed25519().unwrap().to_bytes()),
+            "transport_peer_id":libp2p_identity::Keypair::generate_ed25519().public().to_peer_id().to_string()})).collect::<Vec<_>>();
+        let mut nonce = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
+        let descriptor_raw=cj::encode(&json!({"schema_version":"cec-network-descriptor-v0","protocol_version":0,"epoch":0,
+            "network_nonce_hex":hex::encode(nonce),"mode":"cec","profile_id_hex":hex::encode(cec_crypto::reference_profile_id()),
+            "roster":members,"fixed_fee_atomic":"1","consensus_limits":{"max_transaction_bytes":10000,"max_frame_bytes":65536,
+            "max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64}})).unwrap();
+        let descriptor = NetworkDescriptor::parse(&descriptor_raw).unwrap();
+        let crypto = NativeCrypto::checked_new().unwrap();
+        let key = generate_spending_key();
+        let view = FullViewingKey::from(&key);
+        let outputs = [
+            PaymentOutput::new(view.address_at(0u32, Scope::External), 100),
+            PaymentOutput::new(view.address_at(1u32, Scope::External), 100),
+        ];
+        let artifacts = generate_genesis(&crypto, &descriptor, &outputs).unwrap();
+        let genesis = Ledger::initialize(
+            &crypto,
+            &descriptor_raw,
+            &artifacts.metadata,
+            &artifacts.bundles,
+        )
+        .unwrap();
+        assert_eq!((genesis.tree_size(), genesis.issued()), (2, 200));
+        let notes = genesis.genesis_entries()[0].trial_decrypt(&view.to_ivk(Scope::External));
+        assert_eq!(notes.len(), 2);
+        let spend = |i: usize| SpendInput {
+            spending_key: SpendingKey::from_bytes(*key.to_bytes()).unwrap(),
+            note: notes[i].note.clone(),
+            path: genesis
+                .tree()
+                .witness(notes[i].action_index as u64)
+                .unwrap(),
+        };
+        let recipient =
+            FullViewingKey::from(&generate_spending_key()).address_at(0u32, Scope::External);
+        let t = crypto
+            .build_payment(
+                &genesis.payment_context(),
+                &[spend(0)],
+                &[
+                    PaymentOutput::new(recipient, 40),
+                    PaymentOutput::new(view.address_at(2u32, Scope::External), 59),
+                ],
+                genesis.tree().root(),
+            )
+            .unwrap();
+        let u = crypto
+            .build_payment(
+                &genesis.payment_context(),
+                &[spend(0), spend(1)],
+                &[
+                    PaymentOutput::new(recipient, 150),
+                    PaymentOutput::new(view.address_at(3u32, Scope::External), 49),
+                ],
+                genesis.tree().root(),
+            )
+            .unwrap();
+        let payments = Payments {
+            t: crypto
+                .verify_payment(&t, &genesis.payment_context(), genesis.accepted_roots())
+                .unwrap(),
+            u: crypto
+                .verify_payment(&u, &genesis.payment_context(), genesis.accepted_roots())
+                .unwrap(),
+        };
+        let tx = *payments.t.tx_id();
+        let ux = *payments.u.tx_id();
+        assert!(exact_conflict(tx, payments.t.nullifiers(), ux, payments.u.nullifiers()).is_ok());
+        for (name, raw) in [
+            ("descriptor.json", descriptor_raw.as_slice()),
+            ("genesis.json", artifacts.metadata.as_slice()),
+            ("genesis.bin", artifacts.bundles.as_slice()),
+            ("T.bin", t.as_slice()),
+            ("U.bin", u.as_slice()),
+        ] {
+            write_new(&root.join(name), raw).unwrap();
+        }
+        let writers = ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                DurableWriter::create(
+                    cfg(&root, i),
+                    id,
+                    genesis.clone(),
+                    ProfileArtifacts::embedded(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let ops = writers
+            .iter()
+            .enumerate()
+            .map(|(i, w)| Operator {
+                name: format!("v{i:03}"),
+                signer: w.signer_index().unwrap(),
+                key: w.public_key().unwrap(),
+                transport: members[i]["transport_peer_id"].as_str().unwrap().into(),
+            })
+            .collect::<Vec<_>>();
+        let reserve = writers
+            .iter()
+            .enumerate()
+            .map(|(i, w)| vote(w.reserve(if i == 3 { &u } else { &t }).unwrap()))
+            .collect::<Vec<_>>();
+        let rc = cert(&genesis, Phase::Reserve, tx, &reserve[..3]);
+        let initial_publish = vote(writers[0].publish(&t, &rc).unwrap());
+        let prior = writers
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let image = complete_guard(
+                    &read(
+                        &cfg(&root, i).identity.join("cec-continuity.bin"),
+                        MAX_GUARD,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                PreMember {
+                    operator: ops[i].name.clone(),
+                    signer_index: ops[i].signer,
+                    cec_public_key_hex: hex::encode(ops[i].key),
+                    transport_peer_id: ops[i].transport.clone(),
+                    reserve_count: w.status().unwrap().reserve_count,
+                    reserve_history: family(&image, "reserve_history").unwrap(),
+                    reserve_vote_records: family(&image, "reserve_votes").unwrap(),
+                    reserved_tx_id_hex: hex::encode(if i == 3 { ux } else { tx }),
+                    reserve_vote_hex: hex::encode(reserve[i].encode()),
+                    publish_vote_hex: if i == 0 {
+                        Some(hex::encode(initial_publish.encode()))
+                    } else {
+                        None
+                    },
+                }
+            })
+            .collect::<Vec<_>>();
+        let votes = vec![
+            initial_publish,
+            vote(writers[2].publish(&t, &rc).unwrap()),
+            vote(writers[3].publish(&t, &rc).unwrap()),
+        ];
+        for (v, i) in votes.iter().zip([0, 2, 3]) {
+            assert_eq!(
+                collector_vote(&v.encode(), tx, &ops[i], &genesis).unwrap(),
+                *v
+            );
+        }
+        assert!(collector_vote(&votes[0].encode(), tx, &ops[1], &genesis).is_err());
+        let pc = cert(&genesis, Phase::Publish, tx, &votes);
+        // Receipt assembly is confined to this fresh offline test; fixture actions
+        // only validate the actual replacement collector's externally held bytes.
+        let receipt = Receipt::encode(
+            &t,
+            &Certificate::decode(&rc, genesis.descriptor().roster()).unwrap(),
+            &Certificate::decode(&pc, genesis.descriptor().roster()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            checked_collector_receipt(&receipt, &genesis, &payments.t, &rc, &votes).unwrap(),
+            pc
+        );
+        assert!(checked_collector_receipt(&receipt, &genesis, &payments.u, &rc, &votes).is_err());
+        assert!(
+            checked_collector_receipt(&receipt, &genesis, &payments.t, &rc, &votes[..2]).is_err()
+        );
+        let mut wrong_votes = votes.clone();
+        wrong_votes[2] = wrong_votes[0].clone();
+        assert!(
+            checked_collector_receipt(&receipt, &genesis, &payments.t, &rc, &wrong_votes).is_err()
+        );
+        let mut corrupt = receipt.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(checked_collector_receipt(&corrupt, &genesis, &payments.t, &rc, &votes).is_err());
+        let mut corrupt_t = t.clone();
+        *corrupt_t.last_mut().unwrap() ^= 1;
+        assert!(
+            crypto
+                .verify_payment(
+                    &corrupt_t,
+                    &genesis.payment_context(),
+                    genesis.accepted_roots()
+                )
+                .is_err()
+        );
+        assert_eq!(
+            takeover_monetary(&genesis, &genesis, &payments.t),
+            Err("TAKEOVER_T_NOT_CHECKPOINTED")
+        );
+        let mut entry = Vec::new();
+        put_bytes(&mut entry, &receipt).unwrap();
+        for (i, w) in writers.iter().enumerate() {
+            // Victim learns solely through genuine checkpoint activation and
+            // retains no own PUBLISH. Every original RESERVE intent survives.
+            if i != 1 {
+                w.learn_receipt(&receipt).unwrap();
+            }
+            let empty = w.prepare_checkpoint(1, &[], [0x31; 32]).unwrap();
+            w.commit_checkpoint(1, empty.input_hash).unwrap();
+            assert!(takeover_monetary(&w.snapshot().unwrap(), &genesis, &payments.t).is_err());
+            let prepared = w
+                .prepare_checkpoint(2, std::slice::from_ref(&entry), [0x32; 32])
+                .unwrap();
+            w.commit_checkpoint(2, prepared.input_hash).unwrap();
+            let empty = w.prepare_checkpoint(3, &[], [0x33; 32]).unwrap();
+            w.commit_checkpoint(3, empty.input_hash).unwrap();
+            let ledger = w.snapshot().unwrap();
+            assert_eq!(
+                takeover_monetary(&ledger, &genesis, &payments.t),
+                Ok((2, 0))
+            );
+            let guard = read(
+                &cfg(&root, i).identity.join("cec-continuity.bin"),
+                MAX_GUARD,
+            )
+            .unwrap();
+            let own = votes
+                .iter()
+                .find(|v| v.signer == ops[i].signer)
+                .map(Vote::encode);
+            let check = |prior: &PreMember,
+                         guard: &[u8],
+                         receipt: &[u8],
+                         expected_own: Option<&[u8]>,
+                         location| {
+                inspect_takeover_store(TakeoverStore {
+                    operator: &ops[i],
+                    writer: w,
+                    prior,
+                    guard,
+                    ledger: &ledger,
+                    genesis: &genesis,
+                    payments: &payments,
+                    rc: &rc,
+                    receipt,
+                    expected_own,
+                    location,
+                })
+            };
+            assert!(check(&prior[i], &guard, &receipt, own.as_deref(), (2, 0)).is_ok());
+            assert!(check(&prior[i], &guard, &receipt, own.as_deref(), (3, 0)).is_err());
+            assert!(check(&prior[i], &guard, &corrupt, own.as_deref(), (2, 0)).is_err());
+            let mut changed: PreMember =
+                serde_json::from_value(serde_json::to_value(&prior[i]).unwrap()).unwrap();
+            changed.reserve_history.clear();
+            assert!(check(&changed, &guard, &receipt, own.as_deref(), (2, 0)).is_err());
+            if i != 1 {
+                assert!(check(&prior[i], &guard, &receipt, None, (2, 0)).is_err());
+            }
+            let mut incomplete = guard.clone();
+            incomplete.pop();
+            assert!(check(&prior[i], &incomplete, &receipt, own.as_deref(), (2, 0)).is_err());
+            assert_eq!(
+                read(
+                    &cfg(&root, i).identity.join("cec-continuity.bin"),
+                    MAX_GUARD
+                )
+                .unwrap(),
+                guard
+            );
+        }
+        drop(writers);
+        for (i, prior) in prior.iter().enumerate() {
+            let before = read(
+                &cfg(&root, i).identity.join("cec-continuity.bin"),
+                MAX_GUARD,
+            )
+            .unwrap();
+            let writer =
+                DurableWriter::open(cfg(&root, i), genesis.clone(), ProfileArtifacts::embedded())
+                    .unwrap();
+            assert_eq!(writer.status().unwrap().reserve_count, prior.reserve_count);
+            assert_eq!(
+                takeover_monetary(&writer.snapshot().unwrap(), &genesis, &payments.t),
+                Ok((2, 0))
+            );
+            drop(writer);
+            assert_eq!(
+                read(
+                    &cfg(&root, i).identity.join("cec-continuity.bin"),
+                    MAX_GUARD
+                )
+                .unwrap(),
+                before
+            );
+        }
+        println!(
+            "COLLECTOR_GENUINE_ORACLE_PASS four_stores=4 native_payments=2 strict_survivor_votes=3 checkpoint_height=2 stopped_height=3 native_network=NOT_RUN"
+        );
     }
 }

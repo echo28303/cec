@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[3]
-CONTROLLER_SHA = "2015901f42a26960aca6b66aee43b7e9ee1ef827389de06d0d62a050c2bc94b8"
+CONTROLLER_SHA = "83fbd358cdf3e3c71a0b09f46f0429b2061f0edb5769601dab5fbcba24788559"
 
 
 def load(name, path, expected):
@@ -407,6 +407,141 @@ class FixedPublicationBoundaries(unittest.TestCase):
             C.record_swap_after_cleanup(result, service, None, [])
         self.assertEqual(service["ram_only"]["after_cleanup_status"], "PASS")
         self.assertEqual(result["status"], "FAIL")
+
+
+def collector_seed_result():
+    value = seed_result()
+    for key in ("root_hex", "tree_size", "no_receipt_constructed"):
+        del value[key]
+    value.update(schema=C.COLLECTOR_RESULT, scope="admitted_collector_loss_survivor_takeover", victim="v001",
+        replacement="v002", survivors=C.COLLECTOR_SURVIVORS[:], fixture_constructed_receipt=False,
+        payment_request_sha256="b" * 64)
+    return value
+
+
+def collector_result(action, phase=None):
+    value = {k: copy.deepcopy(v) for k, v in collector_seed_result().items() if k in C.COLLECTOR_COMMON}
+    value["action"] = action
+    value["survivor_artifacts"] = [row for row in live_rows(value) if row["operator"] in C.COLLECTOR_SURVIVORS]
+    for row in value["survivor_artifacts"]:
+        row["publish_vote_bytes"] = 101
+    if action == "verify-survivors":
+        value.update(phase=phase, receipt_absent_operators=(C.OPERATORS[:] if phase == "before-loss" else C.COLLECTOR_SURVIVORS[:]))
+    else:
+        value.update(receipt_sha256="c" * 64, receipt_bytes=3800, pc_sha256="d" * 64, strict_survivor_pc=True)
+        if action == "verify-receipt":
+            value["recipient_decryption"] = "SEPARATE_WALLET_ORACLE_REQUIRED"
+        else:
+            value.update(signed_height=9, checkpoint_height=7, signed_state_hash_hex="e" * 64, native_tip_hex="f" * 64,
+                root_hex="a" * 64, tree_size=4, issued_atomic="200", burned_atomic="1", no_U_receipt_or_checkpoint=True,
+                four_genuine_signed_replays=True, physical_database_open_metadata_may_change=True,
+                validators=[{"operator": op, "signer_index": value["operator_signer_indexes"][op], "height": 10,
+                    "reserve_count": 1, "checkpoint_height": 7, "checkpoint_index": 0,
+                    "original_reserve_history_and_signature_unchanged": True, "continuity_unchanged": True,
+                    "own_publish_vote_present": op != "v001", "u_only_reservation_retained": True if op == "v003" else None}
+                    for op in C.OPERATORS])
+    return value
+
+
+class CollectorLossFixtureContract(unittest.TestCase):
+    def validate(self, value, *, phase=None):
+        action = value["action"]
+        return C.validate_collector_fixture_result(value, action, run_context(), "9" * 64,
+            None if action == "seed" else collector_seed_result(), phase=phase,
+            signed_height=9 if action == "inspect-takeover" else None)
+
+    def test_separate_tagged_seed_and_live_and_stopped_actions(self):
+        self.validate(collector_seed_result())
+        for action, phase in (("verify-survivors", "before-loss"), ("verify-survivors", "after-loss"),
+                              ("verify-receipt", None), ("inspect-takeover", None)):
+            value = collector_result(action, phase)
+            self.assertIs(self.validate(value, phase=phase), value)
+
+    def test_job_phase_height_seed_parameters_are_disjoint(self):
+        directory = C.LOCAL / "public-collector-component"
+        paths = set()
+        for action, phase, height in (("seed", None, None), ("verify-survivors", "before-loss", None),
+                ("verify-survivors", "after-loss", None), ("verify-receipt", None, None), ("inspect-takeover", None, 9)):
+            job = C.collector_fixture_job(action, run_context(), directory,
+                seed_parameters() if action == "seed" else None, None if action == "seed" else "9" * 64,
+                phase=phase, signed_height=height)
+            self.assertEqual(job["schema"], C.COLLECTOR_SCHEMA)
+            self.assertNotIn(job["output"], paths)
+            paths.add(job["output"])
+        for action, phase, height in (("verify", None, None), ("verify-survivors", None, None),
+                ("verify-receipt", "after-loss", None), ("inspect-takeover", None, True),
+                ("inspect-takeover", None, 0), ("inspect-takeover", None, 4097)):
+            with self.assertRaises(C.Failure):
+                C.collector_fixture_job(action, run_context(), directory, None, "9" * 64, phase=phase, signed_height=height)
+
+    def test_original_v0_or_four_vote_result_cannot_be_relabelled(self):
+        with self.assertRaises(C.Failure):
+            self.validate(seed_result())
+        value = collector_result("verify-survivors", "before-loss")
+        value["survivor_artifacts"] = live_rows(value)
+        with self.assertRaises(C.Failure):
+            self.validate(value, phase="before-loss")
+        with self.assertRaises(C.Failure):
+            C.validate_fixture_result(collector_seed_result(), "seed", run_context(), "9" * 64, None)
+
+    def test_request_and_common_context_are_immutable_and_unknown_fields_fail(self):
+        for key, replacement in (("payment_request_sha256", "0" * 64), ("pre_state_sha256", "0" * 64),
+                ("victim", "v000"), ("replacement", "v003"), ("fixture_constructed_receipt", True),
+                ("payment_bytes", True), ("secret", "MUST_NOT_BE_ACCEPTED")):
+            value = collector_result("verify-receipt")
+            value[key] = replacement
+            with self.assertRaises(C.Failure):
+                self.validate(value)
+
+    def test_survivor_identity_signature_and_exact_phase_census(self):
+        mutations = (("operator", "v001"), ("signer_index", 2), ("publish_vote_bytes", 174),
+                     ("strict_own_publish_signature", "FAIL"), ("payment_sha256", "0" * 64))
+        for key, replacement in mutations:
+            value = collector_result("verify-survivors", "before-loss")
+            value["survivor_artifacts"][0][key] = replacement
+            with self.assertRaises(C.Failure):
+                self.validate(value, phase="before-loss")
+        for absent in (C.COLLECTOR_SURVIVORS, C.OPERATORS + ["v004"], list(reversed(C.OPERATORS))):
+            value = collector_result("verify-survivors", "before-loss")
+            value["receipt_absent_operators"] = absent
+            with self.assertRaises(C.Failure):
+                self.validate(value, phase="before-loss")
+
+    def test_receipt_requires_strict_pc_and_separate_wallet_oracle(self):
+        for key, replacement in (("strict_survivor_pc", False), ("receipt_bytes", 65537),
+                                 ("pc_sha256", None), ("recipient_decryption", "PASS")):
+            value = collector_result("verify-receipt")
+            value[key] = replacement
+            with self.assertRaises(C.Failure):
+                self.validate(value)
+
+    def test_actual_prefix_and_checkpoint_height_must_join_all_four_stopped(self):
+        for key, replacement in (("signed_height", 10), ("checkpoint_height", 10), ("tree_size", 2),
+                                 ("issued_atomic", "201"), ("burned_atomic", "0"), ("four_genuine_signed_replays", False)):
+            value = collector_result("inspect-takeover")
+            value[key] = replacement
+            with self.assertRaises(C.Failure):
+                self.validate(value)
+        for key, replacement in (("height", 8), ("reserve_count", 0), ("checkpoint_height", 8),
+                ("checkpoint_index", 1), ("original_reserve_history_and_signature_unchanged", False),
+                ("own_publish_vote_present", False), ("u_only_reservation_retained", None), ("continuity_unchanged", False)):
+            value = collector_result("inspect-takeover")
+            value["validators"][3][key] = replacement
+            with self.assertRaises(C.Failure):
+                self.validate(value)
+        value = collector_result("inspect-takeover")
+        value["validators"].pop(1)
+        with self.assertRaises(C.Failure):
+            self.validate(value)
+
+    def test_victim_may_learn_checkpoint_without_own_publish_but_survivors_may_not(self):
+        value = collector_result("inspect-takeover")
+        self.validate(value)
+        value["validators"][1]["own_publish_vote_present"] = True
+        self.validate(value)
+        value["validators"][0]["own_publish_vote_present"] = False
+        with self.assertRaises(C.Failure):
+            self.validate(value)
 
 
 if __name__ == "__main__":

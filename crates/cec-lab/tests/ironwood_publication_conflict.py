@@ -428,6 +428,124 @@ def validate_fixture_result(value, action, run, pre_hash, prior):
     return value
 
 
+# Collector-loss is a separately tagged fixture contract. These pure helpers
+# deliberately do not alter the frozen v0 experiment's source/build authority.
+COLLECTOR_SCHEMA = "cec-publication-collector-loss-fixture-v1"
+COLLECTOR_RESULT = "cec-publication-collector-loss-fixture-result-v1"
+COLLECTOR_SURVIVORS = ["v000", "v002", "v003"]
+COLLECTOR_COMMON = (COMMON_FIELDS - {"root_hex", "tree_size", "no_receipt_constructed"}) | {
+    "victim", "replacement", "survivors", "fixture_constructed_receipt", "payment_request_sha256"}
+COLLECTOR_SEED_FIELDS = {"seed_reserve_operators", "seed_conflicting_reserve_operator", "seed_publisher",
+    "wallet_input_locks_and_exact_payments_persisted", "conflicting_nonoverlap_reservation_retained", "native_engine_started"}
+COLLECTOR_RECEIPT_FIELDS = {"receipt_sha256", "receipt_bytes", "pc_sha256", "strict_survivor_pc"}
+
+
+def collector_fixture_job(action, run, directory, seed, pre_state, *, phase=None, signed_height=None):
+    need(action in ("seed", "verify-survivors", "verify-receipt", "inspect-takeover"), "COLLECTOR_ACTION")
+    need((phase in ("before-loss", "after-loss") if action == "verify-survivors" else phase is None)
+         and (type(signed_height) is int and 1 <= signed_height <= 4096
+              if action == "inspect-takeover" else signed_height is None), "COLLECTOR_ACTION_PARAMETERS")
+    suffix = action + ("-" + phase if phase is not None else "")
+    value = {"schema": COLLECTOR_SCHEMA, "run": str(run.path), "run_id": run.manifest["run_id"],
+        "manifest_sha256": run.manifest_hash, "action": action, "artifact_directory": str(directory),
+        "output": str(directory / (suffix + "-result.json")), "phase": phase, "signed_height": signed_height}
+    if action == "seed":
+        need(pre_state is None, "COLLECTOR_SEED_FIRST")
+        value.update(validate_seed(seed))
+    else:
+        need(seed is None and hex_id(pre_state), "COLLECTOR_READONLY_PARAMETERS")
+        value["expected_pre_state_sha256"] = pre_state
+    return value
+
+
+def validate_collector_rows(rows, value):
+    fields = {"operator", "signer_index", "payment_sha256", "rc_sha256", "publish_vote_sha256",
+              "publish_vote_bytes", "strict_own_publish_signature"}
+    need(type(rows) is list and len(rows) == 3, "COLLECTOR_THREE_SURVIVORS")
+    for operator, row in zip(COLLECTOR_SURVIVORS, rows):
+        need(type(row) is dict and set(row) == fields and row["operator"] == operator
+             and type(row["signer_index"]) is int and row["signer_index"] == value["operator_signer_indexes"][operator]
+             and row["payment_sha256"] == value["payment_sha256"] and row["rc_sha256"] == value["rc_sha256"]
+             and hex_id(row["publish_vote_sha256"]) and type(row["publish_vote_bytes"]) is int
+             and row["publish_vote_bytes"] == 101 and row["strict_own_publish_signature"] == "PASS",
+             "COLLECTOR_STRICT_SURVIVOR_VOTE")
+
+
+def validate_collector_fixture_result(value, action, run, pre_hash, prior, *, phase=None, signed_height=None):
+    extra = {
+        "seed": COLLECTOR_SEED_FIELDS,
+        "verify-survivors": {"survivor_artifacts", "phase", "receipt_absent_operators"},
+        "verify-receipt": {"survivor_artifacts", "recipient_decryption"} | COLLECTOR_RECEIPT_FIELDS,
+        "inspect-takeover": {"survivor_artifacts", "validators", "signed_height", "signed_state_hash_hex", "native_tip_hex",
+            "root_hex", "tree_size", "checkpoint_height", "issued_atomic", "burned_atomic", "no_U_receipt_or_checkpoint",
+            "four_genuine_signed_replays", "physical_database_open_metadata_may_change"} | COLLECTOR_RECEIPT_FIELDS,
+    }
+    need(action in extra and type(value) is dict and set(value) == COLLECTOR_COMMON | extra[action], "COLLECTOR_RESULT_SCHEMA")
+    need(value["schema"] == COLLECTOR_RESULT and value["status"] == "PASS" and value["action"] == action
+         and value["run_id"] == run.manifest["run_id"] and value["manifest_sha256"] == run.manifest_hash
+         and value["config_hash_hex"] == run.manifest["config_hash_hex"] and value["pre_state_sha256"] == pre_hash,
+         "COLLECTOR_RESULT_CONTEXT")
+    need(value["scope"] == "admitted_collector_loss_survivor_takeover" and value["victim"] == "v001"
+         and value["replacement"] == "v002" and value["survivors"] == COLLECTOR_SURVIVORS
+         and value["fixture_constructed_receipt"] is False and value["exactly_one_overlapping_nullifier"] is True
+         and value["real_input_overlap_seed_evidence"] is True, "COLLECTOR_EXACT_SCOPE")
+    hashes = ("tx_id_hex", "payment_sha256", "conflicting_tx_id_hex", "conflicting_payment_sha256",
+              "rc_sha256", "pre_state_sha256", "payment_request_sha256")
+    need(all(hex_id(value[k]) for k in hashes) and value["tx_id_hex"] != value["conflicting_tx_id_hex"]
+         and value["payment_sha256"] != value["conflicting_payment_sha256"]
+         and all(type(value[k]) is int and 0 < value[k] <= 65536
+                 for k in ("payment_bytes", "conflicting_payment_bytes", "rc_bytes")), "COLLECTOR_GENUINE_T_U")
+    indexes = value["operator_signer_indexes"]
+    need(type(indexes) is dict and set(indexes) == set(OPERATORS)
+         and all(type(v) is int for v in indexes.values()) and sorted(indexes.values()) == [0, 1, 2, 3], "COLLECTOR_OPERATOR_MAP")
+    need((phase in ("before-loss", "after-loss") if action == "verify-survivors" else phase is None)
+         and (type(signed_height) is int and 1 <= signed_height <= 4096
+              if action == "inspect-takeover" else signed_height is None), "COLLECTOR_RESULT_PARAMETERS")
+    if action == "seed":
+        need(prior is None and value["seed_reserve_operators"] == OPERATORS[:3]
+             and value["seed_conflicting_reserve_operator"] == "v003" and value["seed_publisher"] == "v000"
+             and value["native_engine_started"] is False and value["wallet_input_locks_and_exact_payments_persisted"] is True
+             and value["conflicting_nonoverlap_reservation_retained"] is True, "COLLECTOR_OFFLINE_SEED")
+    else:
+        need(type(prior) is dict and set(prior) == COLLECTOR_COMMON | COLLECTOR_SEED_FIELDS
+             and prior["action"] == "seed" and all(value[k] == prior[k] for k in COLLECTOR_COMMON - {"action"}),
+             "COLLECTOR_SEEDED_RESULT_CHANGED")
+        validate_collector_rows(value["survivor_artifacts"], value)
+        if action == "verify-survivors":
+            need(value["phase"] == phase and value["receipt_absent_operators"] ==
+                 (OPERATORS if phase == "before-loss" else COLLECTOR_SURVIVORS), "COLLECTOR_EXACT_ABSENCE_PHASE")
+        else:
+            need(hex_id(value["receipt_sha256"]) and hex_id(value["pc_sha256"])
+                 and type(value["receipt_bytes"]) is int and 0 < value["receipt_bytes"] <= 65536
+                 and value["strict_survivor_pc"] is True, "COLLECTOR_GENUINE_RECEIPT")
+            if action == "verify-receipt":
+                need(value["recipient_decryption"] == "SEPARATE_WALLET_ORACLE_REQUIRED", "COLLECTOR_SEPARATE_RECIPIENT_ORACLE")
+            else:
+                need(type(value["signed_height"]) is int and value["signed_height"] == signed_height
+                     and type(value["checkpoint_height"]) is int and 1 <= value["checkpoint_height"] <= signed_height
+                     and all(hex_id(value[k]) for k in ("signed_state_hash_hex", "native_tip_hex", "root_hex"))
+                     and type(value["tree_size"]) is int and value["tree_size"] == 4
+                     and value["issued_atomic"] == "200" and value["burned_atomic"] == "1"
+                     and all(value[k] is True for k in ("no_U_receipt_or_checkpoint", "four_genuine_signed_replays",
+                         "physical_database_open_metadata_may_change")), "COLLECTOR_SIGNED_MONETARY_JOIN")
+                rows = value["validators"]
+                flags = {"original_reserve_history_and_signature_unchanged", "continuity_unchanged"}
+                fields = flags | {"operator", "signer_index", "height", "reserve_count", "checkpoint_height", "checkpoint_index",
+                                  "own_publish_vote_present", "u_only_reservation_retained"}
+                need(type(rows) is list and len(rows) == 4, "COLLECTOR_ALL_FOUR_STOPPED")
+                for operator, row in zip(OPERATORS, rows):
+                    need(type(row) is dict and set(row) == fields and row["operator"] == operator
+                         and type(row["signer_index"]) is int and row["signer_index"] == indexes[operator]
+                         and type(row["height"]) is int and row["height"] >= signed_height
+                         and type(row["reserve_count"]) is int and row["reserve_count"] == 1
+                         and type(row["checkpoint_height"]) is int and row["checkpoint_height"] == value["checkpoint_height"]
+                         and type(row["checkpoint_index"]) is int and row["checkpoint_index"] == 0
+                         and all(row[k] is True for k in flags) and type(row["own_publish_vote_present"]) is bool
+                         and (operator == "v001" or row["own_publish_vote_present"])
+                         and row["u_only_reservation_retained"] is (True if operator == "v003" else None), "COLLECTOR_STOPPED_HISTORY")
+    return value
+
+
 def experiment_class(base, utilities, budget):
     class Experiment(base.Experiment):
         def stage(self, *args):
