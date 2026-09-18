@@ -94,6 +94,35 @@ class Fixtures(unittest.TestCase):
 
 
 class InputsAndResources(Fixtures):
+    def test_absolute_driver_deadline_only_shortens_the_existing_bound(self):
+        origin = 123456789
+        self.assertEqual(load.driver_deadline(origin), origin + 1000 * 10**9)
+        self.assertEqual(load.driver_deadline(origin, origin + 1), origin + 1)
+        self.assertEqual(load.driver_deadline(origin, origin + 1000 * 10**9), origin + 1000 * 10**9)
+        for value in (True, 1.5, '100', origin - 1, origin, origin + 1000 * 10**9 + 1):
+            with self.subTest(value=value):
+                self.expect('DRIVER_WORK_DEADLINE_INVALID', load.driver_deadline, origin, value)
+        for value in (True, -1, 2**64 - 1):
+            self.expect('DRIVER_WORK_DEADLINE_INVALID', load.driver_deadline, value)
+
+    def test_real_sampler_decimal_markers_are_checked_before_absolute_conversion(self):
+        self.assertEqual(load.absolute_driver_marker(100, '234'), 334)
+        self.assertEqual(load.absolute_driver_marker(100, '0'), 100)
+        self.assertEqual(load.absolute_driver_marker(100, 234), 334)
+        for value in (None, True, 1.5, '-1', '+1', '01', ' 1', '1 ', '1e2', '-0', -1,
+                      str(2**64), 2**64):
+            with self.subTest(value=value):
+                self.expect('DRIVER_MARKER_INVALID', load.absolute_driver_marker, 100, value)
+        self.expect('DRIVER_MARKER_INVALID', load.absolute_driver_marker, 2**64 - 1, '1')
+
+    def test_first_operational_exception_retains_distinct_secondary_errors(self):
+        first, second = RuntimeError('public-first'), OSError('public-second')
+        self.assertIs(load.remember_failure(None, first), first)
+        self.assertIs(load.remember_failure(first, first), first)
+        self.assertFalse(hasattr(first, 'cec_secondary_errors'))
+        self.assertIs(load.remember_failure(first, second), first)
+        self.assertEqual(first.cec_secondary_errors, (second,))
+
     def test_network_loader_executes_exact_held_bytes_after_path_replacement(self):
         raw = "ROUTING_SHA256 = '" + load.NETWORK_ROUTING_SHA + "'\nPUBLIC_VALUE = 1\n"
         path = self.put('scripts/cec-bench-network.py', raw)

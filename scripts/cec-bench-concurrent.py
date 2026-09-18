@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import resource
+import select
 import signal
 import stat
 import subprocess
@@ -42,6 +43,7 @@ NETWORK_ACCOUNTING_SOURCE = 'scripts/cec-bench-network.py'
 NETWORK_ACCOUNTING_SHA = 'be303a6db26e509639b76ed5d6b77d59f68251bfea4b1899d95f1fa691f3d561'
 NETWORK_ROUTING_SOURCE = 'scripts/cec-net-routing.py'
 NETWORK_ROUTING_SHA = 'e6d976a106c25c942d4cbb09b9e79dbb10ecf47e464ae29aceba816178a47fda'
+NAMESPACE_EXEC_SHA = '7b7422896c9afeb18db2bc21992d6a2d075b6404f8f002465ef8fddcd71108aa'
 DRIVER_REUSE_PARENT_SHA = 'e301bdd1ff24bf1d38c69f22c0d9404c06ac95983372e2ffab67431c73fb1d89'
 REUSE_OPERATIONAL_SOURCES = frozenset({
     'scripts/cec-lab', 'scripts/cec-bench-storage.py', 'scripts/cec-bench-concurrent.py',
@@ -1455,15 +1457,256 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
               'locally_rejected', 'timed_out', 'stalled_poll_limit', 'known_unresolved_submitted']}}
 
 
-def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mode='required', network_context=None):
+def driver_deadline(origin_ns, requested_ns=None):
+    """An optional absolute work bound can shorten, never extend, the default."""
+    require(type(origin_ns) is int and 0 <= origin_ns <= 2**64 - 1 - DRIVER_SECONDS * 1000000000,
+            'DRIVER_WORK_DEADLINE_INVALID')
+    maximum = origin_ns + DRIVER_SECONDS * 1000000000
+    require(requested_ns is None or type(requested_ns) is int and origin_ns < requested_ns <= maximum,
+            'DRIVER_WORK_DEADLINE_INVALID')
+    return maximum if requested_ns is None else requested_ns
+
+
+def absolute_driver_marker(origin_ns, value):
+    # Storage's canonical wire representation is a decimal u64 string. Reject
+    # booleans, signs, leading zeros and floats instead of coercing them.
+    if type(value) is str and re.fullmatch(r'0|[1-9][0-9]{0,19}', value):
+        value = int(value)
+    require(type(value) is int and 0 <= value <= 2**64 - 1
+            and 0 <= origin_ns <= 2**64 - 1 - value, 'DRIVER_MARKER_INVALID')
+    return origin_ns + value
+
+
+def remember_failure(primary, error):
+    """Retain secondary exceptions privately without replacing the first one."""
+    if primary is None:
+        return error
+    if error is not primary:
+        retained = getattr(primary, 'cec_secondary_errors', ())
+        primary.cec_secondary_errors = (*retained, error)[:8]
+    return primary
+
+
+@contextlib.contextmanager
+def retained_driver_child(common, argv, stdout, stderr, *, launch_context, deadline_ns):
+    context = common.owned_child(argv, stdout, stderr) if launch_context is None else (
+        launch_context.owned_child(common, argv, stdout, stderr, deadline_ns=deadline_ns))
+    primary = None
+    try:
+        with context as child:
+            try:
+                yield child
+            except BaseException as error:
+                primary = error
+                raise
+    except BaseException as error:
+        retained = remember_failure(primary, error)
+        if retained is not error:
+            raise retained from error
+        raise
+
+
+class RetainedNamespaceLaunch:
+    """Trusted local facility for a retained client's actual network namespace.
+
+    The caller freezes this supervisor and the qualified exec adapter. The
+    target is derived from a held, live direct-child Popen and namespace FDs,
+    never authorized by caller-supplied inode numbers. This object does not
+    create namespaces, adopt processes, stop the holder, or provide a CLI.
+    All launched children retain the existing private-session cleanup contract.
+    """
+    def __init__(self, holder, *, service_cgroup, python_image, time_image, executable_hashes):
+        self.fds, self.children, self.closed = [], [], False
+        path = ROOT / 'scripts/cec-net-exec.py'
+        self.source = reviewed_source(path, NAMESPACE_EXEC_SHA)
+        require(len(self.source) <= 65536, 'NAMESPACE_LAUNCH_SOURCE_BOUND')
+        spec = importlib.util.spec_from_file_location('cec_concurrent_namespace_exec', path)
+        self.adapter = importlib.util.module_from_spec(spec)
+        exec(compile(self.source, str(path), 'exec'), self.adapter.__dict__)
+        self.source_path, self.holder, self.cgroup = path, holder, service_cgroup
+        self.parent = self.adapter.process_identity(os.getpid())
+        self.boot_id = text(Path('/proc/sys/kernel/random/boot_id'))
+        self.affinity = frozenset(os.sched_getaffinity(0))
+        self.parent_namespaces = self.namespaces(os.getpid())
+        self.python_image, self.time_image = Path(python_image), Path(time_image)
+        require(type(executable_hashes) is dict and 2 <= len(executable_hashes) <= 32
+                and all(type(name) is str and Path(name).is_absolute()
+                        and type(value) is str and re.fullmatch('[0-9a-f]{64}', value)
+                        for name, value in executable_hashes.items()), 'NAMESPACE_LAUNCH_IMAGE_CENSUS')
+        self.images = dict(executable_hashes)
+        require(self.images.get(str(self.python_image)) == PYTHON_EXECUTABLE_SHA
+                and self.images.get(str(self.time_image)) == GNU_TIME_SHA,
+                'NAMESPACE_LAUNCH_TOOL_PIN')
+        require(isinstance(holder, subprocess.Popen) and holder.returncode is None,
+                'NAMESPACE_LAUNCH_RETAINED_HOLDER_REQUIRED')
+        try:
+            self.holder_identity = self.adapter.process_identity(holder.pid)
+            require(self.holder_identity['parent_pid'] == os.getpid()
+                    and self.holder_identity['state'] not in ('Z', 'X'), 'NAMESPACE_LAUNCH_HOLDER_OWNER')
+            self.pidfd = os.pidfd_open(holder.pid)
+            self.fds.append(self.pidfd)
+            self.net_fd = os.open(f'/proc/{holder.pid}/ns/net', os.O_RDONLY | os.O_CLOEXEC)
+            self.fds.append(self.net_fd)
+            self.user_fd = os.open(f'/proc/{holder.pid}/ns/user', os.O_RDONLY | os.O_CLOEXEC)
+            self.fds.append(self.user_fd)
+            self.target = self.namespaces(holder.pid)
+            self.adapter.namespace_identity(self.net_fd, 'net', self.target['net'])
+            self.adapter.namespace_identity(self.user_fd, 'user', self.target['user'])
+            require(self.target['net'] != self.parent_namespaces['net']
+                    and self.target['user'] == self.parent_namespaces['user']
+                    and self.target['time'] == self.parent_namespaces['time'],
+                    'NAMESPACE_LAUNCH_HOLDER_CONTEXT')
+            self.check_holder()
+        except BaseException:
+            self.close()
+            raise
+
+    @staticmethod
+    def namespaces(pid):
+        return {name: os.stat(f'/proc/{pid}/ns/{name}').st_ino for name in ('net', 'user', 'time')}
+
+    def check_holder(self):
+        require(not self.closed and len(os.listdir('/proc/self/task')) == 1,
+                'NAMESPACE_LAUNCH_OWNER_CONTEXT')
+        parent = self.adapter.process_identity(os.getpid())
+        actual = self.adapter.process_identity(self.holder.pid)
+        ready = select.poll()
+        ready.register(self.pidfd, select.POLLIN)
+        require(not ready.poll(0) and self.holder.returncode is None
+                and parent['pid'] == self.parent['pid'] and parent['start_ticks'] == self.parent['start_ticks']
+                and actual['pid'] == self.holder_identity['pid']
+                and actual['start_ticks'] == self.holder_identity['start_ticks']
+                and actual['parent_pid'] == parent['pid'] and actual['state'] not in ('Z', 'X'),
+                'NAMESPACE_LAUNCH_HOLDER_CHANGED')
+        require(self.adapter.cgroup() == self.cgroup
+                and unified_cgroup(Path(f'/proc/{self.holder.pid}/cgroup')) == self.cgroup
+                and self.namespaces(os.getpid()) == self.parent_namespaces
+                and self.namespaces(self.holder.pid) == self.target
+                and frozenset(os.sched_getaffinity(0)) == self.affinity
+                and text(Path('/proc/sys/kernel/random/boot_id')) == self.boot_id,
+                'NAMESPACE_LAUNCH_CONTEXT_CHANGED')
+        self.adapter.namespace_identity(self.net_fd, 'net', self.target['net'])
+        self.adapter.namespace_identity(self.user_fd, 'user', self.target['user'])
+
+    @contextlib.contextmanager
+    def owned_child(self, common, argv, stdout, stderr, *, deadline_ns):
+        require(all(signal.getsignal(number) is common.request_termination
+                    for number in (signal.SIGTERM, signal.SIGINT)),
+                'NAMESPACE_LAUNCH_SIGNAL_POLICY')
+        if common.TERMINATION_REQUESTED is not None:
+            raise common.Termination('EXTERNAL_TERMINATION')
+        self.check_holder()
+        now = time.monotonic_ns()
+        require(type(deadline_ns) is int and now < deadline_ns <= now + DRIVER_SECONDS * 1000000000
+                and len(self.children) < MAX_ACCOUNTED_CHILDREN,
+                'NAMESPACE_LAUNCH_DEADLINE')
+        require(type(argv) is list and 1 <= len(argv) <= 128
+                and all(type(value) is str and '\x00' not in value for value in argv)
+                and sum(len(value.encode()) + 1 for value in argv) <= 65536
+                and argv[0] in self.images, 'NAMESPACE_LAUNCH_COMMAND')
+        prepared = self.adapter.NamespaceLaunch(self.net_fd, self.user_fd, argv, self.images[argv[0]], self.cgroup)
+        python_fd, child, primary_error = None, None, None
+        cleanup = {'forced_termination': False, 'members_signaled': [], 'live_members_after': None, 'errors': []}
+        row = None
+        try:
+            handshake_deadline = min(deadline_ns, time.monotonic_ns() + 10 * 1000000000)
+            python_fd, _ = self.adapter.verified_executable(self.python_image, PYTHON_EXECUTABLE_SHA,
+                                                           handshake_deadline / 1000000000)
+            # Execute the exact held, hashed adapter bytes, not a reopened path.
+            # The bootstrap only sets provenance and CLOEXEC for the interpreter
+            # descriptor; every entry/capability/exec check stays in the adapter.
+            bootstrap = ('import os\nos.set_inheritable(' + str(python_fd) + ', False)\n'
+                + '__file__ = ' + repr(str(self.source_path)) + '\n'
+                + 'exec(compile(' + repr(self.source) + ', __file__, "exec"))\n')
+            require(len(bootstrap.encode()) <= 120 * 1024, 'NAMESPACE_LAUNCH_SOURCE_BOUND')
+            helper = [str(self.python_image), '-I', '-B', '-c', bootstrap, *prepared.argv[3:]]
+            env = {'PATH': os.defpath, 'LANG': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1',
+                   'RAYON_NUM_THREADS': '2', 'GOMAXPROCS': '1', 'CEC_LAB_REPOSITORY': str(ROOT)}
+            @common.cleanup_guard
+            def create_retained_child():
+                # The required handlers record SIGTERM/SIGINT without throwing
+                # during Popen return/assignment. Retain first, then honor the
+                # recorded signal before any handshake or workload publication.
+                nonlocal child, row
+                child = subprocess.Popen(helper, executable=f'/proc/self/fd/{python_fd}', cwd=ROOT, env=env,
+                    stdout=stdout, stderr=stderr, pass_fds=(python_fd, *prepared.pass_fds), start_new_session=True)
+                row = {'child': child, 'argv': list(argv), 'handshake': None, 'cleanup': cleanup}
+                self.children.append(row)
+                child.cec_cleanup = cleanup
+            create_retained_child()
+            if common.TERMINATION_REQUESTED is not None:
+                raise common.Termination('EXTERNAL_TERMINATION')
+            receipt = prepared.wait_exec(child, timeout=max(0, (handshake_deadline - time.monotonic_ns()) / 1000000000))
+            self.check_holder()
+            require(time.monotonic_ns() < deadline_ns
+                    and self.namespaces(child.pid) == self.target
+                    and unified_cgroup(Path(f'/proc/{child.pid}/cgroup')) == self.cgroup,
+                    'NAMESPACE_LAUNCH_CHILD_CONTEXT')
+            status = dict(line.split(':', 1) for line in text(Path(f'/proc/{child.pid}/status')).splitlines() if ':' in line)
+            require(all(status.get(key, '').strip() == '0000000000000000'
+                        for key in ('CapInh', 'CapPrm', 'CapEff', 'CapAmb'))
+                    and status.get('NoNewPrivs', '').strip() == '1'
+                    and frozenset(os.sched_getaffinity(child.pid)) == self.affinity,
+                    'NAMESPACE_LAUNCH_CHILD_CREDENTIALS')
+            row['handshake'] = receipt
+            child.cec_launch = {'schema': 'cec-retained-namespace-launch-v1',
+                'adapter_sha256': NAMESPACE_EXEC_SHA, 'python_sha256': PYTHON_EXECUTABLE_SHA,
+                'holder_pid': self.holder.pid,
+                'holder_start_ticks': self.holder_identity['start_ticks'], 'boot_id': self.boot_id,
+                'namespace': dict(self.target), 'cgroup': self.cgroup, 'receipt': receipt,
+                'capabilities': {key: 0 for key in ('CapInh', 'CapPrm', 'CapEff', 'CapAmb')}, 'no_new_privileges': True}
+            yield child
+        except BaseException as error:
+            primary_error = error
+            raise
+        finally:
+            try:
+                if child is not None:
+                    try:
+                        common.cleanup_child(child, cleanup)
+                    except BaseException as error:
+                        if row is not None:
+                            row['cleanup_error_type'] = type(error).__name__
+                        if primary_error is None:
+                            raise
+                        remember_failure(primary_error, error)
+            finally:
+                prepared.close()
+                if python_fd is not None:
+                    os.close(python_fd)
+
+    def close(self):
+        require(all(row['child'].returncode is not None and row['cleanup']['live_members_after'] == []
+                    and row['cleanup']['errors'] == [] for row in self.children),
+                'NAMESPACE_LAUNCH_CHILDREN_NOT_CLOSED')
+        for descriptor in self.fds:
+            os.close(descriptor)
+        self.fds.clear()
+        self.closed = True
+
+
+def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mode='required', network_context=None,
+              *, network_hook=None, launch_context=None, driver_work_deadline_ns=None):
+    # Optional trusted, source-frozen coordinator object; never constructed from
+    # request JSON. before_driver publishes READY, retain_driver receives the
+    # actual Popen, after_driver publishes COMPLETE, and cancel is idempotent.
+    # The consumer still independently validates every raw request/response.
+    if network_hook is not None:
+        require(network_context is not None and all(callable(getattr(network_hook, name, None))
+            for name in ('before_driver', 'retain_driver', 'after_driver', 'cancel')),
+            'CONTROLLER_INPUT_INVALID')
     records = [item for item in run.processes() if run.check_process(item)]
     require(len(records) == 8, 'EXPECTED_OWNED_PROCESSES')
     start = time.monotonic_ns()
+    work_deadline = driver_deadline(start, driver_work_deadline_ns)
+    require(launch_context is None or type(launch_context) is RetainedNamespaceLaunch,
+            'TRUSTED_LAUNCH_CONTEXT_REQUIRED')
     snapshots, metrics = [], []
     before_storage = common.storage_snapshot(run)
     private = directory / 'private'
     stdout, stderr = private / 'driver.stdout', private / 'driver.stderr'
-    argv = ['/usr/bin/time', '-v', '-o', str(private / 'driver-time.txt'), str(executable), '--plan', str(plan)]
+    argv = ['/usr/bin/time' if launch_context is None else str(launch_context.time_image),
+            '-v', '-o', str(private / 'driver-time.txt'), str(executable), '--plan', str(plan)]
     child, process, sampler, native_sampler, primary_error = None, None, None, None, None
     network_module, network_state = None, None
     if network_context is not None:
@@ -1473,14 +1716,15 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
         roster = network_module.expected_processes(records, network_context['freezes']['binary_sha256'])
         clock = {'boot_id': text(Path('/proc/sys/kernel/random/boot_id')),
                  'clock_name': 'CLOCK_MONOTONIC', 'time_namespace': os.stat('/proc/self/ns/time').st_ino}
-        network_state = network_module.begin(private, binding, roster, clock,
-            expected_route_plan=network_context.get('route_plan'),
-            expected_namespaces=network_context.get('namespaces'))
+        if network_hook is None:
+            network_state = network_module.begin(private, binding, roster, clock,
+                expected_route_plan=network_context.get('route_plan'),
+                expected_namespaces=network_context.get('namespaces'))
     last_metric_finished = None
     sampler_module = load_storage_sampler()
     def take_sample(phase):
         nonlocal last_metric_finished
-        deadline = start + DRIVER_SECONDS * 1000000000 if phase != 'after_driver' else (
+        deadline = work_deadline if phase != 'after_driver' else (
             start + int(sampler.value['driver_finished_ns']) + sampler_module.FINAL_GRACE_NS)
         deadline = min(deadline, time.monotonic_ns() + sampler_module.SWEEP_NS)
         row, failed = sampler.sample(phase, deadline_ns=deadline)
@@ -1496,9 +1740,20 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
         native_sampler = sampler_module.NativeSampler(lab, run, start, operational_errors=(Failure, lab.LabError))
         require(native_sampler.clock == sampler.clock, 'NATIVE_STORAGE_CLOCK_CONTEXT')
         require(not take_sample('before_driver'), 'STORAGE_COLLECTION_INVALID')
+        if network_hook is not None:
+            ready = network_hook.before_driver()
+            require(type(ready) is dict and ready.get('status') == 'READY', 'CONTROLLER_INPUT_INVALID')
+            network_state = network_module.begin(private, binding, roster, clock,
+                expected_route_plan=network_context.get('route_plan'),
+                expected_namespaces=network_context.get('namespaces'))
+            require(network_state['request'] is not None and network_state['result'] is None,
+                    'CONTROLLER_INPUT_INVALID')
+        if driver_work_deadline_ns is not None or network_hook is not None:
+            require(time.monotonic_ns() <= work_deadline, 'WHOLE_DRIVER_TIMEOUT')
         sampler.value['driver_started_ns'] = sampler.offset()
         native_sampler.value['driver_started_ns'] = sampler.value['driver_started_ns']
-        with stdout.open('xb') as out, stderr.open('xb') as err, common.owned_child(argv, out, err) as child:
+        with stdout.open('xb') as out, stderr.open('xb') as err, retained_driver_child(
+            common, argv, out, err, launch_context=launch_context, deadline_ns=work_deadline) as child:
             if getattr(run, 'accounting', None) is not None:
                 run.accounting.tag(child, 'driver')
             initial = common.proc_snapshot(child.pid)
@@ -1506,11 +1761,19 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
             process = {'pid': child.pid, 'start_ticks': initial['start_ticks'], 'session': child.pid,
                        'boot_id': text(Path('/proc/sys/kernel/random/boot_id')), 'state': 'RUNNING',
                        'executable_sha256': sha(executable), 'timeout_seconds': DRIVER_SECONDS}
+            if driver_work_deadline_ns is not None:
+                process['work_deadline_monotonic_ns'] = str(work_deadline)
+            if launch_context is not None:
+                process['launch'] = child.cec_launch
             lab.write_new(directory / 'process.json', lab.encoded(process))
+            if network_hook is not None:
+                # Pass the held object while alive. The coordinator must retain
+                # it, verify its recorded identity, and recheck it at closeout.
+                network_hook.retain_driver(child, dict(process), absolute_driver_marker(start, sampler.value['driver_started_ns']))
             next_metrics = last_metric_finished + sampler_module.PERIOD_NS
             while True:
                 elapsed = time.monotonic_ns() - start
-                require(elapsed <= DRIVER_SECONDS * 1000000000, 'WHOLE_DRIVER_TIMEOUT')
+                require(start + elapsed <= work_deadline, 'WHOLE_DRIVER_TIMEOUT')
                 node_samples, child_samples, affinity = [], [], []
                 require(frozenset(os.sched_getaffinity(0)) == DRIVER_CPUS, 'SUPERVISOR_AFFINITY_ESCAPE')
                 own = common.proc_snapshot(os.getpid())
@@ -1554,7 +1817,7 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
                 require(len(snapshots) <= DRIVER_SECONDS + 8, 'RESOURCE_SAMPLE_BOUND')
                 require(os.statvfs(run.path).f_bavail * os.statvfs(run.path).f_frsize >= MIN_FREE, 'DISK_RESOURCE_STOP')
                 require(sum(item['rss_bytes'] or 0 for item in node_samples + child_samples + [own]) <= MEMORY, 'MEMORY_RESOURCE_STOP')
-                require(time.monotonic_ns() - start <= DRIVER_SECONDS * 1000000000, 'WHOLE_DRIVER_TIMEOUT')
+                require(time.monotonic_ns() <= work_deadline, 'WHOLE_DRIVER_TIMEOUT')
                 require(stdout.stat().st_size + stderr.stat().st_size <= MAX_PUBLIC_JSON, 'DRIVER_LOG_BOUND')
                 if common.child_exited(child):
                     require(not common.session_members(child.pid), 'DRIVER_LEFT_LIVE_HELPERS')
@@ -1562,72 +1825,128 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
                 if time.monotonic_ns() - start >= next_metrics:
                     require(not take_sample('periodic'), 'STORAGE_COLLECTION_INVALID')
                     next_metrics = last_metric_finished + sampler_module.PERIOD_NS
-                require(time.monotonic_ns() - start <= DRIVER_SECONDS * 1000000000, 'WHOLE_DRIVER_TIMEOUT')
+                require(time.monotonic_ns() <= work_deadline, 'WHOLE_DRIVER_TIMEOUT')
                 require(stdout.stat().st_size + stderr.stat().st_size <= MAX_PUBLIC_JSON, 'DRIVER_LOG_BOUND')
                 if common.child_exited(child):
                     require(not common.session_members(child.pid), 'DRIVER_LEFT_LIVE_HELPERS')
                     break
-                time.sleep(1)
+                time.sleep(1 if driver_work_deadline_ns is None else
+                           min(1, max(0, (work_deadline - time.monotonic_ns()) / 1000000000)))
     except BaseException as error:
-        primary_error = error
-        raise
+        primary_error = remember_failure(primary_error, error)
     finally:
-        if sampler is not None and child is not None:
-            sampler.value['driver_finished_ns'] = sampler.offset()
-            native_sampler.value['driver_finished_ns'] = sampler.value['driver_finished_ns']
+        # Finish each independent evidence step. A later cleanup/storage/file
+        # error is retained on the first exception, never substituted for it.
         try:
+            if sampler is not None and child is not None:
+                sampler.value['driver_finished_ns'] = sampler.offset()
+                if native_sampler is not None:
+                    native_sampler.value['driver_finished_ns'] = sampler.value['driver_finished_ns']
             if child is not None:
                 process = process or {'pid': child.pid, 'state': 'UNRECORDED_START_FAILURE'}
                 process.update(state='TERMINAL' if child.returncode is not None else 'CLEANUP_FAILED',
                                exit_code=child.returncode, cleanup=child.cec_cleanup)
                 lab.atomic_json(directory / 'process.json', process)
-        finally:
-            try:
+        except BaseException as error:
+            primary_error = remember_failure(primary_error, error)
+        try:
+            cleanup = None if child is None else getattr(child, 'cec_cleanup', None)
+            cleanup_complete = (type(cleanup) is dict and cleanup.get('live_members_after') == []
+                and cleanup.get('errors') == [])
+            if sampler is not None and child is not None and child.returncode is not None and cleanup_complete and common.TERMINATION_REQUESTED is None:
+                final_start = absolute_driver_marker(start, sampler.value['driver_finished_ns'])
+                require(not take_sample('after_driver'), 'STORAGE_COLLECTION_INVALID')
+                require(time.monotonic_ns() - final_start <= sampler_module.FINAL_GRACE_NS,
+                        'STORAGE_FINAL_COLLECTION_TIMEOUT')
+        except BaseException as error:
+            if sampler is not None:
+                codes = sampler.value.setdefault('failure_codes', [])
+                if 'STORAGE_FINAL_COLLECTION_INVALID' not in codes:
+                    codes.append('STORAGE_FINAL_COLLECTION_INVALID')
+            if native_sampler is not None:
+                codes = native_sampler.value.setdefault('failure_codes', [])
+                if 'NATIVE_STORAGE_FINAL_COLLECTION_INVALID' not in codes:
+                    codes.append('NATIVE_STORAGE_FINAL_COLLECTION_INVALID')
+            primary_error = remember_failure(primary_error, error)
+        if common.TERMINATION_REQUESTED is not None and primary_error is None:
+            primary_error = Failure('EXTERNAL_TERMINATION')
+        network_accounting = None
+        try:
+            if network_module is not None:
+                started = None if sampler is None else sampler.value.get('driver_started_ns')
+                finished = None if sampler is None else sampler.value.get('driver_finished_ns')
                 try:
+                    started, finished = absolute_driver_marker(start, started), absolute_driver_marker(start, finished)
+                except Failure:
+                    started, finished = None, None
+                hook_failure_code = None
+                if network_hook is not None:
                     cleanup = None if child is None else getattr(child, 'cec_cleanup', None)
-                    cleanup_complete = (type(cleanup) is dict and cleanup.get('live_members_after') == []
-                        and cleanup.get('errors') == [])
-                    if sampler is not None and child is not None and child.returncode is not None and cleanup_complete and common.TERMINATION_REQUESTED is None:
-                        final_start = start + int(sampler.value['driver_finished_ns'])
-                        require(not take_sample('after_driver'), 'STORAGE_COLLECTION_INVALID')
-                        require(time.monotonic_ns() - final_start <= sampler_module.FINAL_GRACE_NS,
-                                'STORAGE_FINAL_COLLECTION_TIMEOUT')
-                except (Failure, ValueError, OSError, KeyError, TypeError, lab.LabError):
-                    if sampler is not None:
-                        codes = sampler.value.setdefault('failure_codes', [])
-                        if 'STORAGE_FINAL_COLLECTION_INVALID' not in codes:
-                            codes.append('STORAGE_FINAL_COLLECTION_INVALID')
-                    if native_sampler is not None:
-                        codes = native_sampler.value.setdefault('failure_codes', [])
-                        if 'NATIVE_STORAGE_FINAL_COLLECTION_INVALID' not in codes:
-                            codes.append('NATIVE_STORAGE_FINAL_COLLECTION_INVALID')
-                    if primary_error is None:
-                        raise
-            finally:
-                network_accounting = None
-                if network_module is not None:
-                    started = None if sampler is None else sampler.value.get('driver_started_ns')
-                    finished = None if sampler is None else sampler.value.get('driver_finished_ns')
-                    if type(started) is int and type(finished) is int:
-                        started, finished = start + started, start + finished
-                    network_accounting = network_module.finish(network_state, private, started, finished)
-                resource = {'schema': 'cec-concurrent-resource-observations-v6', 'cgroup_io_mode': io_mode,
-                    'run_id': run.manifest['run_id'], 'scope': 'whole driver including setup/warmup; supervisor origin separate from Rust clocks',
-                    'process_observations': snapshots, 'node_metric_observations': metrics,
-                    'storage_observations': None if sampler is None else sampler.value,
-                    'native_storage_observations': None if native_sampler is None else native_sampler.value,
-                    'network_accounting': network_accounting,
-                    'clock_ticks_per_second': os.sysconf('SC_CLK_TCK'), 'storage_before': before_storage,
-                    'limitations': ['CPU masks constrain inherited descendants; sampled threads can miss short-lived children.',
-                        'Process IO is OS per-process accounting at observed endpoints; short-lived/unobserved children and startup/exit intervals are not complete device or whole-network write attribution.',
-                        'Cgroup IO is separately declared; unavailable io.stat is null, never zero or a replacement device measurement.',
-                        'CPUs are not exclusively reserved against unrelated host processes.', 'RSS sampling is not exact simultaneous peak.',
-                        'Cgroup IO is whole-service device-layer accounting, not per-note logical writes.',
-                        'Owned-veth counters are separate from logical CEC frames; physical WAN and unique payload bytes remain null.',
-                        sampler_module.SCOPE, sampler_module.NATIVE_SCOPE,
-                        'CEC test cgroup forbids swapping; swap denial events are distinct from swap usage.']}
-                require(len(lab.encoded(resource)) <= MAX_RESOURCE_JSON, 'RESOURCE_OUTPUT_BOUND')
-                lab.atomic_json(directory / 'resources.json', resource)
+                    terminal = (child is not None and child.returncode is not None
+                        and type(cleanup) is dict and cleanup.get('live_members_after') == []
+                        and cleanup.get('errors') == [] and cleanup.get('forced_termination') is False
+                        and type(started) is int and type(finished) is int
+                        and 0 <= started <= finished <= time.monotonic_ns())
+                    try:
+                        if primary_error is None and common.TERMINATION_REQUESTED is None and terminal:
+                            # The existing context has checked all helper-group
+                            # members while the leader's PID was still pinned,
+                            # then reaped it. The hook checks that same handle.
+                            completed = network_hook.after_driver(child, started, finished)
+                            require(type(completed) is dict and completed.get('status') == 'COMPLETE',
+                                    'CONTROLLER_INPUT_INVALID')
+                        else:
+                            hook_failure_code = 'CONTROLLER_COLLECTION_CANCELLED'
+                            if primary_error is None:
+                                primary_error = Failure('CONTROLLER_DRIVER_NOT_TERMINAL')
+                                hook_failure_code = 'CONTROLLER_DRIVER_NOT_TERMINAL'
+                    except BaseException as error:
+                        primary_error = remember_failure(primary_error, error)
+                        hook_failure_code = 'CONTROLLER_COLLECTION_FAILED'
+                    if hook_failure_code is not None:
+                        try:
+                            network_hook.cancel()
+                        except BaseException as error:
+                            primary_error = remember_failure(primary_error, error)
+                    if network_state is None:
+                        # Validate a retained INCOMPLETE request through the
+                        # original parser, including all authoritative joins.
+                        network_state = network_module.begin(private, binding, roster, clock,
+                            expected_route_plan=network_context.get('route_plan'),
+                            expected_namespaces=network_context.get('namespaces'))
+                network_accounting = network_module.finish(network_state, private, started, finished)
+                if hook_failure_code is not None:
+                    network_accounting = network_module.incomplete(network_accounting['binding'],
+                        *network_accounting['failure_codes'], hook_failure_code,
+                        request_sha256=network_accounting['request_sha256'],
+                        route_plan_sha256=network_accounting['route_plan_sha256'])
+        except BaseException as error:
+            primary_error = remember_failure(primary_error, error)
+            # A consumer finalization exception is a failed run, with no
+            # manufactured counter scope. Original request/response remain.
+            network_accounting = None
+        try:
+            resource = {'schema': 'cec-concurrent-resource-observations-v6', 'cgroup_io_mode': io_mode,
+                'run_id': run.manifest['run_id'], 'scope': 'whole driver including setup/warmup; supervisor origin separate from Rust clocks',
+                'process_observations': snapshots, 'node_metric_observations': metrics,
+                'storage_observations': None if sampler is None else sampler.value,
+                'native_storage_observations': None if native_sampler is None else native_sampler.value,
+                'network_accounting': network_accounting,
+                'clock_ticks_per_second': os.sysconf('SC_CLK_TCK'), 'storage_before': before_storage,
+                'limitations': ['CPU masks constrain inherited descendants; sampled threads can miss short-lived children.',
+                    'Process IO is OS per-process accounting at observed endpoints; short-lived/unobserved children and startup/exit intervals are not complete device or whole-network write attribution.',
+                    'Cgroup IO is separately declared; unavailable io.stat is null, never zero or a replacement device measurement.',
+                    'CPUs are not exclusively reserved against unrelated host processes.', 'RSS sampling is not exact simultaneous peak.',
+                    'Cgroup IO is whole-service device-layer accounting, not per-note logical writes.',
+                    'Owned-veth counters are separate from logical CEC frames; physical WAN and unique payload bytes remain null.',
+                    sampler_module.SCOPE, sampler_module.NATIVE_SCOPE,
+                    'CEC test cgroup forbids swapping; swap denial events are distinct from swap usage.']}
+            require(len(lab.encoded(resource)) <= MAX_RESOURCE_JSON, 'RESOURCE_OUTPUT_BOUND')
+            lab.atomic_json(directory / 'resources.json', resource)
+        except BaseException as error:
+            primary_error = remember_failure(primary_error, error)
+    if primary_error is not None:
+        raise primary_error
     require(common.TERMINATION_REQUESTED is None, 'EXTERNAL_TERMINATION')
     return child.returncode
 

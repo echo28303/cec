@@ -24,7 +24,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = ROOT.parent / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', '5db91c81ebf0e557560777479bf3e3087fc78e3c734b6787a6af498da651ad85'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', 'b7de0e1b9f6b0f6daf1657b58c1ee7ae9105464094148c485c5d78369cec03f9'),
     'network': ('scripts/cec-bench-network.py', 'be303a6db26e509639b76ed5d6b77d59f68251bfea4b1899d95f1fa691f3d561'),
     'summary': ('scripts/cec-benchmark-summary.py', '25b4881d39f14103999d31c638b686c659a634e5772a0b157c7955d2c719b721'),
     'load_summary': ('scripts/cec-load-summary.py', 'd7c01d802162b91bd981f0c9cfefe46346c5a5a06dd07efb0a7b512784269f4c'),
