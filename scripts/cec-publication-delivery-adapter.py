@@ -171,6 +171,7 @@ def validate_result(S, G, F, row, base, input_sha, routes, gate=None):
     need(type(rows) is list and 1 <= len(rows) <= gate.max_connections
          and len(rows) == totals['accepted'], 'DELIVERY_CONNECTION_CENSUS')
     blocked = 0
+    blocked_routes = set()
     for index, connection in enumerate(rows, 1):
         need(type(connection) is dict and set(connection) == {'id', 'route_index', 'accepted_ns', 'phase', 'paired',
              'disposition', 'closed', 'closed_ns'} and S.integer(connection['id'], index, index)
@@ -189,6 +190,8 @@ def validate_result(S, G, F, row, base, input_sha, routes, gate=None):
             need(connection['route_index'] in gate.route_indices and connection['phase'] == 'BLOCKED',
                  'DELIVERY_BLOCKED_ROUTE')
             blocked += 1
+            blocked_routes.add(connection['route_index'])
+    need(blocked_routes == set(gate.route_indices), 'DELIVERY_EACH_ROUTE_BLOCK_REQUIRED')
     need(type(g['blocked_accepts']) is int and g['blocked_accepts'] == blocked >= 1
          and g['blocked_live_pairs_closed'] == 0, 'DELIVERY_OBSERVED_BLOCK_REQUIRED')
     return row
@@ -334,6 +337,24 @@ class DeliverySession:
             self.stopped = True
             self.census = [dict(item['record']) for item in S.OWNED]
             S.new_file(S.DIRECTORY / 'delivery-census.json', S.encoded(self.census))
+
+    def require_post_readiness_failures(self, node_ready_ns):
+        """Caller joins independently validated native v000 readiness here.
+
+        This check does not itself establish node readiness, process continuity,
+        monetary propagation or retries. It is required, alongside those caller
+        checks, before any R1 fault/recovery acceptance. The forwarding session's
+        ordinary stop result only establishes the forwarding lifecycle.
+        """
+        need(self.stopped and self.S.integer(node_ready_ns, self.value['start_ns'],
+             self.value['release_ns'] - 1), 'DELIVERY_NODE_READINESS_BOUND')
+        row = self.S.parsed(self.results['v000'], LIMIT)
+        observed = {c['route_index'] for c in row['gate']['connections']
+                    if c['disposition'] == 'GATE_BLOCKED_WITHOUT_PAYLOAD_READ'
+                    and c['phase'] == 'BLOCKED' and node_ready_ns <= c['accepted_ns'] < self.value['release_ns']}
+        need(observed == set(self.value['route_indices']), 'DELIVERY_POST_READINESS_EACH_ROUTE_BLOCK_REQUIRED')
+        return {'scope': 'Caller-supplied readiness timestamp join only; native readiness independently required',
+                'node_ready_ns': node_ready_ns, 'route_indices': sorted(observed)}
 
     def abort(self, primary):
         try:

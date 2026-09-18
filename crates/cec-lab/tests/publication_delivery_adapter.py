@@ -106,15 +106,15 @@ def public_child(input_path, expected, behavior):
     signal.signal(signal.SIGINT, stop)
     forwarder.start()
     if gate:
-        route = next(r for r in local if r.index in policy.route_indices)
-        with socket.create_connection(route.listen, timeout=1) as peer:
-            peer.sendall(b'PUBLIC_BLOCKED_PAYLOAD')
-            for _ in range(20):
-                forwarder.step(.01)
-                if forwarder.blocked_accepts:
-                    break
-            assert forwarder.blocked_accepts == 1
-            assert forwarder.totals['read_bytes'] == forwarder.totals['connected'] == 0
+        for count, route in enumerate((r for r in local if r.index in policy.route_indices), 1):
+            with socket.create_connection(route.listen, timeout=1) as peer:
+                peer.sendall(b'PUBLIC_BLOCKED_PAYLOAD')
+                for _ in range(20):
+                    forwarder.step(.01)
+                    if forwarder.blocked_accepts == count:
+                        break
+                assert forwarder.blocked_accepts == count
+                assert forwarder.totals['read_bytes'] == forwarder.totals['connected'] == 0
     ready = A.ready_record(base, expected, os.getpid(), routes, policy)
     if behavior == 'bad-ready':
         ready['schema'] = 'cec-fixed-tcp-forwarder-ready-v1'
@@ -231,12 +231,15 @@ class Adapter(unittest.TestCase):
         self.assertTrue(session.stopped)
         self.assertEqual(len(session.census), 5)
         gate = S.parsed(session.results['v000'])
-        self.assertEqual(gate['gate']['blocked_accepts'], 1)
+        self.assertEqual(gate['gate']['blocked_accepts'], 3)
+        self.assertEqual(session.require_post_readiness_failures(self.value['start_ns'])['route_indices'], self.value['route_indices'])
+        with self.assertRaisesRegex(A.Failure, 'DELIVERY_POST_READINESS_EACH_ROUTE_BLOCK_REQUIRED'):
+            session.require_post_readiness_failures(self.value['release_ns'] - 1)
         self.assertEqual(gate['gate']['release_count'], 1)
         self.assertTrue(all(row['reaped'] and row['identity_absent'] for row in session.census))
         self.good = gate
         _, raw, base, routes, policy = session.inputs['v000']
-        for mutate in ('schema', 'source', 'route', 'unclosed', 'release', 'paired', 'swap', 'extra', 'count', 'scope', 'bool'):
+        for mutate in ('schema', 'source', 'route', 'unclosed', 'release', 'paired', 'swap', 'extra', 'count', 'scope', 'bool', 'missing_route'):
             row = copy.deepcopy(gate)
             if mutate == 'schema': row['schema'] = 'cec-fixed-tcp-forwarder-result-v1'
             elif mutate == 'source': row['routing_source_sha256'] = '00' * 32
@@ -248,6 +251,7 @@ class Adapter(unittest.TestCase):
             elif mutate == 'extra': row['unrecognized'] = 1
             elif mutate == 'scope': row['scope'] = 'PUBLIC_UNRECOGNIZED_SCOPE'
             elif mutate == 'bool': row['gate']['release_count'] = True
+            elif mutate == 'missing_route': row['gate']['connections'][1]['route_index'] = row['gate']['connections'][0]['route_index']
             else: row['gate']['blocked_accepts'] = 2
             with self.subTest(mutate=mutate), self.assertRaises(A.Failure):
                 A.validate_result(S, G, F, row, base, A.sha(raw), routes, policy)
