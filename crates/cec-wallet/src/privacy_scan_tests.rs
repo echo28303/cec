@@ -22,6 +22,9 @@ mod publication;
 #[path = "privacy_scan_publication_namespace.rs"]
 mod publication_namespace;
 
+#[path = "privacy_scan_collector_loss_namespace.rs"]
+mod collector_loss_namespace;
+
 #[path = "workload_value_tests.rs"]
 mod workload_values;
 
@@ -154,18 +157,21 @@ struct Inputs {
     files: Vec<(PathBuf, Id)>,
     publication: Option<publication::Authorization>,
     namespace: Option<publication_namespace::Authorization>,
+    collector_loss: Option<collector_loss_namespace::Authorization>,
 }
 impl Inputs {
     fn load(path: &Path) -> ScanResult<Self> {
         private(path, false)?;
         let plan_raw = Zeroizing::new(read(path, 64 * 1024)?);
         let plan_hash = Sha256::digest(plan_raw.as_slice()).into();
-        let (plan, publication_scope, namespace_scope) =
-            if let Some((plan, scope)) = publication_namespace::parse_plan(&plan_raw)? {
-                (plan, None, Some(scope))
+        let (plan, publication_scope, namespace_scope, collector_scope) =
+            if let Some((plan, scope)) = collector_loss_namespace::parse_plan(&plan_raw)? {
+                (plan, None, None, Some(scope))
+            } else if let Some((plan, scope)) = publication_namespace::parse_plan(&plan_raw)? {
+                (plan, None, Some(scope), None)
             } else {
                 let (plan, scope) = publication::parse_plan(&plan_raw)?;
-                (plan, scope, None)
+                (plan, scope, None, None)
             };
         need(
             !plan.wallets.is_empty() && plan.wallets.len() <= 16,
@@ -339,7 +345,15 @@ impl Inputs {
                 )
             })
             .transpose()?;
+        let collector_loss = collector_scope
+            .map(|scope| {
+                collector_loss_namespace::Authorization::load(
+                    scope, &root, &plan, &manifest, path, plan_hash,
+                )
+            })
+            .transpose()?;
         Ok(Self {
+            collector_loss,
             namespace,
             publication,
             plan,
@@ -728,13 +742,24 @@ fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
         wallet_matchers(&mut matchers, &auth.source, ledger, &genesis.crypto())?;
         auth.recheck()?;
     }
+    if let Some(auth) = &inputs.collector_loss {
+        auth.recheck()?;
+        wallet_matchers(&mut matchers, &auth.source, ledger, &genesis.crypto())?;
+        auth.recheck()?;
+        need(
+            matchers.coverage.get("wallet_zip32_seed").copied() == Some(3),
+            "CL4_THREE_WALLET_COVERAGE",
+        )?;
+    }
     let mut result = PublicResult {
         publication_namespace_scope: inputs.namespace.as_ref().map(|_| "closed_publication_namespace_fixture_fork_wallet_pending_operations_and_owned_notes"),
         publication_fixture_scope: inputs
             .publication
             .as_ref()
             .map(|_| "closed_publication_fixture_fork_wallet_pending_operations_and_owned_notes"),
-        schema: if inputs.namespace.is_some() {
+        schema: if inputs.collector_loss.is_some() {
+            "cec-wallet-privacy-scan-result-v4"
+        } else if inputs.namespace.is_some() {
             "cec-wallet-privacy-scan-result-v3"
         } else if inputs.publication.is_some() {
             "cec-wallet-privacy-scan-result-v2"
@@ -797,7 +822,17 @@ fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
             .exclusions
             .push("prefork_encrypted_backup_not_separately_decrypted_bytes_held_unchanged");
     }
-    let bytes = check(serde_json::to_vec_pretty(&result), "PUBLIC_RESULT_ENCODING")?;
+    if let Some(auth) = &inputs.collector_loss {
+        auth.recheck()?;
+        result
+            .exclusions
+            .push("prefork_encrypted_backup_not_separately_decrypted_bytes_held_unchanged");
+    }
+    let bytes = if inputs.collector_loss.is_some() {
+        collector_loss_namespace::encode_result(&result)?
+    } else {
+        check(serde_json::to_vec_pretty(&result), "PUBLIC_RESULT_ENCODING")?
+    };
     let mut output = check(
         OpenOptions::new()
             .write(true)
@@ -855,6 +890,9 @@ fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
             "PUBLIC_RESULT_IO",
         )?;
         return Err(error);
+    }
+    if let Some(auth) = &inputs.collector_loss {
+        auth.after_output(&mut result, &mut output)?;
     }
     if let Some(index) = result.failed_public_file_index {
         println!("WALLET_PRIVACY_MATCH_PUBLIC_FILE_INDEX={index}");
