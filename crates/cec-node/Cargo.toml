@@ -26,3 +26,4 @@ thiserror.workspace = true
 
 [dev-dependencies]
 cec-wallet = { path = "../cec-wallet", version = "=0.1.0" }
+tokio = { version = "=1.53.1", features = ["test-util"] }
