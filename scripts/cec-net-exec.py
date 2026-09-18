@@ -180,6 +180,7 @@ class NamespaceLaunch:
     """Prepare only. Caller owns/records the child immediately after Popen."""
     def __init__(self, net_fd, user_fd, argv, executable_sha256, service_cgroup):
         self.fds, self.reader, self.writer = [], None, None
+        self.close_error = None
         try:
             self.net_fd = os.dup(net_fd)
             self.fds.append(self.net_fd)
@@ -198,17 +199,18 @@ class NamespaceLaunch:
                          '--ack-fd', str(self.writer), '--executable-sha256', executable_sha256,
                          '--', *argv]
             self.pass_fds = (self.net_fd, self.user_fd, self.writer)
-        except BaseException:
-            self.close()
+        except BaseException as primary:
+            try:
+                self.close()
+            except BaseException as error:
+                if error is not primary:
+                    primary.cec_secondary_errors = (*getattr(primary, 'cec_secondary_errors', ()), error)[:8]
             raise
 
     def wait_exec(self, process, timeout=MAX_EXEC_SECONDS):
         require(0 < timeout <= MAX_EXEC_SECONDS, 'NAMESPACE_HANDSHAKE_DEADLINE')
         require(self.writer is not None, 'NAMESPACE_HANDSHAKE_ONCE')
-        for fd in (self.net_fd, self.user_fd, self.writer):
-            os.close(fd)
-            self.fds.remove(fd)
-        self.writer = None
+        self._close_descriptors((self.net_fd, self.user_fd, self.writer))
         deadline, raw = time.monotonic() + timeout, bytearray()
         while True:
             remaining = deadline - time.monotonic()
@@ -251,10 +253,29 @@ class NamespaceLaunch:
         except (ValueError, KeyError, TypeError, UnicodeError):
             raise ExecFailure('NAMESPACE_HANDSHAKE_ENCODING') from None
 
+    def _close_descriptors(self, descriptors):
+        # Relinquish raw-number authority before close: even an error may have
+        # consumed it. Deduplicate aliases, never retry an ambiguous number.
+        owned = tuple(dict.fromkeys(descriptors))
+        self.fds = [fd for fd in self.fds if fd not in owned]
+        for name in ('net_fd', 'user_fd', 'reader', 'writer'):
+            if getattr(self, name, None) in owned:
+                setattr(self, name, None)
+        self.pass_fds = tuple(fd for fd in getattr(self, 'pass_fds', ()) if fd not in owned)
+        for fd in owned:
+            try:
+                os.close(fd)
+            except BaseException as error:
+                if self.close_error is None:
+                    self.close_error = error
+                elif error is not self.close_error:
+                    self.close_error.cec_secondary_errors = (
+                        *getattr(self.close_error, 'cec_secondary_errors', ()), error)[:8]
+        if self.close_error is not None:
+            raise self.close_error
+
     def close(self):
-        for fd in self.fds:
-            os.close(fd)
-        self.fds.clear()
+        self._close_descriptors(self.fds)
 
 
 def main():

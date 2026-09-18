@@ -1558,8 +1558,11 @@ class RetainedNamespaceLaunch:
                     and self.target['time'] == self.parent_namespaces['time'],
                     'NAMESPACE_LAUNCH_HOLDER_CONTEXT')
             self.check_holder()
-        except BaseException:
-            self.close()
+        except BaseException as primary:
+            try:
+                self.close()
+            except BaseException as error:
+                remember_failure(primary, error)
             raise
 
     @staticmethod
@@ -1661,29 +1664,60 @@ class RetainedNamespaceLaunch:
             primary_error = error
             raise
         finally:
-            try:
+            @common.cleanup_guard
+            def finalize():
+                nonlocal python_fd, primary_error
                 if child is not None:
+                    row['cleanup_attempted'] = True
                     try:
                         common.cleanup_child(child, cleanup)
                     except BaseException as error:
+                        row['cleanup_error_type'] = type(error).__name__
+                        primary_error = remember_failure(primary_error, error)
+                # Independent actions: a prepared-close failure must not skip
+                # the held interpreter, or replace a body/handshake failure.
+                descriptor, python_fd = python_fd, None
+                for code, action in (
+                    ('NAMESPACE_PREPARED_CLOSE_FAILED', prepared.close),
+                    ('NAMESPACE_PYTHON_CLOSE_FAILED', lambda: os.close(descriptor) if descriptor is not None else None),
+                ):
+                    try:
+                        action()
+                    except BaseException as error:
                         if row is not None:
-                            row['cleanup_error_type'] = type(error).__name__
-                        if primary_error is None:
-                            raise
-                        remember_failure(primary_error, error)
-            finally:
-                prepared.close()
-                if python_fd is not None:
-                    os.close(python_fd)
+                            row.setdefault('descriptor_close_errors', []).append(code)
+                        self.close_error = remember_failure(getattr(self, 'close_error', None), Failure(code))
+                        primary_error = remember_failure(primary_error, error)
+            finalize()
+            # Signals arriving in the guarded finalizer remain pending and
+            # cannot silently turn a successful body into successful closeout.
+            if common.TERMINATION_REQUESTED is not None and primary_error is None:
+                primary_error = common.Termination('EXTERNAL_TERMINATION')
+            if primary_error is not None:
+                raise primary_error
 
     def close(self):
-        require(all(row['child'].returncode is not None and row['cleanup']['live_members_after'] == []
-                    and row['cleanup']['errors'] == [] for row in self.children),
-                'NAMESPACE_LAUNCH_CHILDREN_NOT_CLOSED')
-        for descriptor in self.fds:
-            os.close(descriptor)
-        self.fds.clear()
+        # A caller probing close during an active context must leave it usable.
+        # Once finalization was attempted, release descriptors even when the
+        # retained child/census is incomplete; never invent terminal success.
+        require(all(row.get('cleanup_attempted', False) for row in self.children), 'NAMESPACE_LAUNCH_CHILDREN_NOT_CLOSED')
+        primary = getattr(self, 'close_error', None)
+        if not all(row['child'].returncode is not None and row['cleanup']['live_members_after'] == []
+                   and row['cleanup']['errors'] == [] for row in self.children):
+            primary = remember_failure(primary, Failure('NAMESPACE_LAUNCH_CHILDREN_NOT_CLOSED'))
+        descriptors, self.fds = tuple(dict.fromkeys(self.fds)), []
         self.closed = True
+        for name in ('pidfd', 'net_fd', 'user_fd'):
+            if getattr(self, name, None) in descriptors:
+                setattr(self, name, None)
+        for descriptor in descriptors:
+            try:
+                os.close(descriptor)
+            except BaseException as error:
+                primary = remember_failure(primary, error)
+        self.close_error = primary
+        if primary is not None:
+            raise primary
 
 
 def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mode='required', network_context=None,
