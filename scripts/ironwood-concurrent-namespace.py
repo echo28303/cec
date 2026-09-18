@@ -268,9 +268,26 @@ class OwnedRun:
         return len(found) == 1 and self.observe(found[0]['child'])
 
     def observations(self):
-        return [{'pid': item['child'].pid, 'start_ticks': item['native_record']['start_ticks'],
-                 'kind': item['native_record']['kind'], 'terminal': item['native_record'].get('terminal'),
-                 'exit_code': item['child'].returncode} for item in self.items]
+        values = []
+        for item in self.items:
+            child, native, record = item['child'], item['native_record'], item['record']
+            require(self.item(child) is item, 'RETAINED_NATIVE_HANDLE')
+            index = getattr(child, 'cec_accounting_index', None)
+            require(type(index) is int and 0 <= index < len(self.accounting.rows)
+                    and self.accounting.handles.get(index) is child, 'NATIVE_ACCOUNTING_HANDLE')
+            row = self.accounting.rows[index]
+            require(type(row['start_ticks']) is int and row['start_ticks'] > 0
+                    and native['pid'] == record['pid'] == row['pid'] == child.pid
+                    and str(native['start_ticks']) == str(record['start_ticks']) == str(row['start_ticks'])
+                    and native['kind'] == row['role'] in ('node', 'engine'), 'NATIVE_ACCOUNTING_IDENTITY')
+            require(record['reaped'] is True and record['identity_absent'] is True
+                    and native.get('terminal') == 'EXIT_OBSERVED' and row['terminal'] == 'WAIT4_REAPED'
+                    and type(child.returncode) is int
+                    and native.get('exit_code') == record['exit_code'] == row['exit_code'] == child.returncode,
+                    'NATIVE_ACCOUNTING_TERMINAL')
+            values.append({'pid': child.pid, 'start_ticks': native['start_ticks'], 'kind': native['kind'],
+                           'terminal': 'OWNED_CHILD_REAPED', 'exit_code': child.returncode})
+        return values
 
 
 class Preparation:
@@ -427,180 +444,199 @@ def execute(value, accounting):
     holders, descriptors, items, forwarders = {}, [], [], {}
     launch = hook = producer = owned = run = None
     native_stopped, primary = False, None
-    with S.lease(types.SimpleNamespace(path=Path(S.PLAN['input']['run']))) as held:
-        try:
-            result['cpu_topology'] = B.topology()
-            result['host_ram_before'] = B.host_ram_headroom()
-            result['resource_contract_before'] = B.resource_contract(unit, io_mode=value['cgroup_io_mode'])
-            require(result['resource_contract_before']['relative_path'] == S.PLAN['resources']['cgroup'],
-                    'SERVICE_CGROUP_CHANGED')
-            ops = operations(held)
-            run = lab.Run(held.path, context=lab.RunContext(ops))
-            S.RUN = run
-            resources = {**C.EXPECTED_RESOURCES, 'max_pending': 4}
-            require(run.manifest['resources'] == resources, 'MATCHED_NATIVE_RESOURCES')
-            result['validated_resource_settings'] = resources
-            workload_path = B.canonical(Path(value['workload']), S.REPO / '.local', True)
-            workload_raw = S.read(workload_path, 65536)
-            require(S.sha(workload_raw) == value['workload_sha256'], 'WORKLOAD_PIN')
-            workload = S.parsed(workload_raw, 65536)
-            schedule = B.validate_workload(workload)
-            args = types.SimpleNamespace(**{name: Path(value[name]) if name in
-                ('driver', 'driver_freeze', 'network_freeze') else value[name] for name in
-                ('driver', 'driver_freeze', 'network_freeze', 'driver_sha256',
-                 'driver_freeze_sha256', 'network_freeze_sha256')})
-            executable, freezes = B.load_freezes(args, run, schedule['schema'])
-            result['freezes'] = freezes
-            require(os.statvfs(run.path).f_bavail * os.statvfs(run.path).f_frsize >= B.MIN_FREE,
-                    'DISK_RESOURCE_STOP')
-            accounting.phase = 'prepare'
-            S.fresh_run(run)
-            plan, hashes = B.prepare(Preparation(run), lab, run, directory, workload, value['kind'])
-            result['plans'] = hashes
-            lab.atomic_json(directory / 'result.json', result)
-            accounting.phase = 'startup'
-            net_fds, user_fd = topology(holders, descriptors)
-            before_offloads = offloads_all(holders)
-            baseline = snapshot_all(holders)
-            S.save('topology-before-private.json', {'offloads': before_offloads, 'snapshots': baseline})
-            forwarders = S.forwarders_start(baseline, net_fds, user_fd)
-            client = T.Client(S, holders['client'], net_fds['client'], user_fd)
-            ops.client = client
-            with B.launch_affinity(B.NETWORK_CPUS, restore=B.ALL_CPUS):
-                for index, operator in enumerate(run.manifest['validators']):
-                    item = S.start_daemon(run, operator, 'node', net_fds[operator['operator_id']], user_fd, items)
-                    accounting.tag(item['child'], 'node', index)
-            result['abci_probes'] = pre_engine(run, items, holders, net_fds, user_fd, client)
-            with B.launch_affinity(B.NETWORK_CPUS, restore=B.ALL_CPUS):
-                for index, operator in enumerate(run.manifest['validators']):
-                    item = S.start_daemon(run, operator, 'engine', net_fds[operator['operator_id']], user_fd, items)
-                    accounting.tag(item['child'], 'engine', index)
-            result['signed_h2'] = S.signed_h2(run, items,
-                api_request=lambda address, body, until: h2_request(client, address, body, until))
-            owned = OwnedRun(run, held, items, accounting)
-            os.sched_setaffinity(0, B.DRIVER_CPUS)
-            py = S.PLAN['input']['tool_images']['python']
-            image = value['time_image']
-            fd, _ = S.mod('exec').verified_executable(Path(image['path']), image['sha256'],
-                                                      time.monotonic() + S.remaining(5))
+    try:
+        with S.lease(types.SimpleNamespace(path=Path(S.PLAN['input']['run']))) as held:
             try:
-                require(os.fstat(fd).st_size == image['bytes'], 'TIME_IMAGE_SIZE')
+                result['cpu_topology'] = B.topology()
+                result['host_ram_before'] = B.host_ram_headroom()
+                result['resource_contract_before'] = B.resource_contract(unit, io_mode=value['cgroup_io_mode'])
+                require(result['resource_contract_before']['relative_path'] == S.PLAN['resources']['cgroup'],
+                        'SERVICE_CGROUP_CHANGED')
+                ops = operations(held)
+                run = lab.Run(held.path, context=lab.RunContext(ops))
+                S.RUN = run
+                resources = {**C.EXPECTED_RESOURCES, 'max_pending': 4}
+                require(run.manifest['resources'] == resources, 'MATCHED_NATIVE_RESOURCES')
+                result['validated_resource_settings'] = resources
+                workload_path = B.canonical(Path(value['workload']), S.REPO / '.local', True)
+                workload_raw = S.read(workload_path, 65536)
+                require(S.sha(workload_raw) == value['workload_sha256'], 'WORKLOAD_PIN')
+                workload = S.parsed(workload_raw, 65536)
+                schedule = B.validate_workload(workload)
+                args = types.SimpleNamespace(**{name: Path(value[name]) if name in
+                    ('driver', 'driver_freeze', 'network_freeze') else value[name] for name in
+                    ('driver', 'driver_freeze', 'network_freeze', 'driver_sha256',
+                     'driver_freeze_sha256', 'network_freeze_sha256')})
+                executable, freezes = B.load_freezes(args, run, schedule['schema'])
+                result['freezes'] = freezes
+                require(os.statvfs(run.path).f_bavail * os.statvfs(run.path).f_frsize >= B.MIN_FREE,
+                        'DISK_RESOURCE_STOP')
+                accounting.phase = 'prepare'
+                S.fresh_run(run)
+                plan, hashes = B.prepare(Preparation(run), lab, run, directory, workload, value['kind'])
+                result['plans'] = hashes
+                lab.atomic_json(directory / 'result.json', result)
+                accounting.phase = 'startup'
+                net_fds, user_fd = topology(holders, descriptors)
+                before_offloads = offloads_all(holders)
+                baseline = snapshot_all(holders)
+                S.save('topology-before-private.json', {'offloads': before_offloads, 'snapshots': baseline})
+                forwarders = S.forwarders_start(baseline, net_fds, user_fd)
+                client = T.Client(S, holders['client'], net_fds['client'], user_fd)
+                ops.client = client
+                with B.launch_affinity(B.NETWORK_CPUS, restore=B.ALL_CPUS):
+                    for index, operator in enumerate(run.manifest['validators']):
+                        item = S.start_daemon(run, operator, 'node', net_fds[operator['operator_id']], user_fd, items)
+                        accounting.tag(item['child'], 'node', index)
+                result['abci_probes'] = pre_engine(run, items, holders, net_fds, user_fd, client)
+                with B.launch_affinity(B.NETWORK_CPUS, restore=B.ALL_CPUS):
+                    for index, operator in enumerate(run.manifest['validators']):
+                        item = S.start_daemon(run, operator, 'engine', net_fds[operator['operator_id']], user_fd, items)
+                        accounting.tag(item['child'], 'engine', index)
+                result['signed_h2'] = S.signed_h2(run, items,
+                    api_request=lambda address, body, until: h2_request(client, address, body, until))
+                owned = OwnedRun(run, held, items, accounting)
+                os.sched_setaffinity(0, B.DRIVER_CPUS)
+                py = S.PLAN['input']['tool_images']['python']
+                image = value['time_image']
+                fd, _ = S.mod('exec').verified_executable(Path(image['path']), image['sha256'],
+                                                          time.monotonic() + S.remaining(5))
+                try:
+                    require(os.fstat(fd).st_size == image['bytes'], 'TIME_IMAGE_SIZE')
+                finally:
+                    os.close(fd)
+                launch = B.RetainedNamespaceLaunch(holders['client']['child'],
+                    service_cgroup=S.PLAN['resources']['cgroup'], python_image=py['path'], time_image=image['path'],
+                    executable_hashes={py['path']: py['sha256'], image['path']: image['sha256'],
+                                       str(executable): value['driver_sha256']})
+                counter = CounterOwner(owned, holders, net_fds, user_fd, forwarders, launch, freezes)
+                namespaces = counter.namespaces()
+                generated_sha = B.sha(run.path / 'generated-public.json')
+                work_deadline = S.PLAN['work_deadline_ns'] - FINAL_WORK_RESERVE_NS
+                require(S.now_ns() + 60 * 10**9 < work_deadline, 'DRIVER_AND_FINAL_COLLECTION_BUDGET')
+                producer = P.Producer(directory / 'private', adapter=N, route_plan=S.PLAN['routes'],
+                    binding_without_route=N.expected_binding(run, freezes, generated_sha),
+                    processes=N.expected_processes(run.processes(), freezes['binary_sha256']),
+                    clock=S.clock(), namespaces=namespaces, collect=counter.collect, check_owned=counter.check,
+                    whole_deadline_ns=work_deadline, snapshot_budget_ns=SNAPSHOT_NS)
+                hook = H.NetworkHook(producer, whole_deadline_ns=work_deadline,
+                                     driver_sha256=value['driver_sha256'])
+                counter.hook = hook
+                accounting.phase = 'driver'
+                result['driver_exit_code'] = B.supervise(C, T.LabFacade(lab, client), owned,
+                    directory, executable, plan, unit, S.PLAN['resources']['cgroup'], value['cgroup_io_mode'],
+                    {'freezes': freezes, 'generated_public_sha256': generated_sha,
+                     'route_plan': S.PLAN['routes'], 'namespaces': namespaces},
+                    network_hook=hook, launch_context=launch, driver_work_deadline_ns=work_deadline,
+                    storage_requester=client.sample_request, child_observer=owned.observe)
+                require(C.TERMINATION_REQUESTED is None, 'EXTERNAL_TERMINATION')
+                resource = B.read_json(directory / 'resources.json', B.MAX_RESOURCE_JSON, True)
+                require(resource['network_accounting']['status'] == 'COMPLETE', 'NETWORK_COUNTERS_INCOMPLETE')
+                hook.close()
+                accounting.phase = 'replay'
+                result['verified_replay'] = run.verify()
+                result['driver'] = B.validate_trace(directory, value['run_id'], value['manifest_sha256'],
+                    run.manifest['mode'], value['kind'], hashes['wrapper_sha256'], freezes['expected_trace_provenance'])
+                result['status'] = 'PASS' if result['driver_exit_code'] == 0 else 'FAIL'
+            except BaseException as error:
+                primary = error
+                result['status'], result['failure_code'] = 'FAIL', checked_failure(error)
             finally:
-                os.close(fd)
-            launch = B.RetainedNamespaceLaunch(holders['client']['child'],
-                service_cgroup=S.PLAN['resources']['cgroup'], python_image=py['path'], time_image=image['path'],
-                executable_hashes={py['path']: py['sha256'], image['path']: image['sha256'],
-                                   str(executable): value['driver_sha256']})
-            counter = CounterOwner(owned, holders, net_fds, user_fd, forwarders, launch, freezes)
-            namespaces = counter.namespaces()
-            generated_sha = B.sha(run.path / 'generated-public.json')
-            work_deadline = S.PLAN['work_deadline_ns'] - FINAL_WORK_RESERVE_NS
-            require(S.now_ns() + 60 * 10**9 < work_deadline, 'DRIVER_AND_FINAL_COLLECTION_BUDGET')
-            producer = P.Producer(directory / 'private', adapter=N, route_plan=S.PLAN['routes'],
-                binding_without_route=N.expected_binding(run, freezes, generated_sha),
-                processes=N.expected_processes(run.processes(), freezes['binary_sha256']),
-                clock=S.clock(), namespaces=namespaces, collect=counter.collect, check_owned=counter.check,
-                whole_deadline_ns=work_deadline, snapshot_budget_ns=SNAPSHOT_NS)
-            hook = H.NetworkHook(producer, whole_deadline_ns=work_deadline,
-                                 driver_sha256=value['driver_sha256'])
-            counter.hook = hook
-            accounting.phase = 'driver'
-            result['driver_exit_code'] = B.supervise(C, T.LabFacade(lab, client), owned,
-                directory, executable, plan, unit, S.PLAN['resources']['cgroup'], value['cgroup_io_mode'],
-                {'freezes': freezes, 'generated_public_sha256': generated_sha,
-                 'route_plan': S.PLAN['routes'], 'namespaces': namespaces},
-                network_hook=hook, launch_context=launch, driver_work_deadline_ns=work_deadline,
-                storage_requester=client.sample_request, child_observer=owned.observe)
-            require(C.TERMINATION_REQUESTED is None, 'EXTERNAL_TERMINATION')
-            resource = B.read_json(directory / 'resources.json', B.MAX_RESOURCE_JSON, True)
-            require(resource['network_accounting']['status'] == 'COMPLETE', 'NETWORK_COUNTERS_INCOMPLETE')
-            hook.close()
-            accounting.phase = 'replay'
-            result['verified_replay'] = run.verify()
-            result['driver'] = B.validate_trace(directory, value['run_id'], value['manifest_sha256'],
-                run.manifest['mode'], value['kind'], hashes['wrapper_sha256'], freezes['expected_trace_provenance'])
-            result['status'] = 'PASS' if result['driver_exit_code'] == 0 else 'FAIL'
-        except BaseException as error:
-            primary = error
-            result['status'], result['failure_code'] = 'FAIL', checked_failure(error)
-        finally:
-            # Non-throwing cancellation during closeout cannot erase an earlier
-            # exception or prevent another retained child/descriptor attempt.
-            @C.cleanup_guard
-            def cleanup():
-                nonlocal primary, native_stopped
-                S.begin_cleanup()
-                accounting.phase = 'teardown'
-                def attempt(action):
-                    nonlocal primary
-                    try:
-                        return action()
-                    except BaseException as error:
-                        primary = B.remember_failure(primary, error)
-                        result['cleanup_failure_codes'].append(checked_failure(error))
-                        return None
-                if hook is not None:
-                    attempt(lambda: hook.close(primary))
-                elif producer is not None:
-                    attempt(producer.close)
-                if launch is not None:
-                    # Include pre-yield children even if supervise never tagged
-                    # them as the primary driver. The launcher owns their exact
-                    # private-session cleanup; none is inferred from a PID file.
-                    for row in launch.children:
-                        if row['child'].returncode is None or row['cleanup'].get('live_members_after') != []:
-                            attempt(lambda row=row: C.cleanup_child(row['child'], row['cleanup']))
-                    attempt(launch.close)
-                os.sched_setaffinity(0, B.ALL_CPUS)
-                if run is not None:
-                    def stop_native():
-                        nonlocal native_stopped
-                        S.daemon_stop(run, items, strict=primary is None)
-                        native_stopped = True
-                        result['stopped'] = {'status': 'STOPPED', 'process_records': len(items),
-                                             'history_preserved': True, 'already_stopped': False}
-                    attempt(stop_native)
-                if forwarders:
-                    result['forwarders'] = attempt(lambda: S.forwarders_stop(forwarders))
-                if len(holders) == 5 and native_stopped:
-                    def finish_topology():
-                        after = offloads_all(holders)
-                        require(after == before_offloads, 'OFFLOAD_CONFIGURATION_CHANGED')
-                        S.save('topology-after-private.json', {'offloads': after, 'snapshots': snapshot_all(holders)})
-                    attempt(finish_topology)
-                for item in holders.values():
-                    def stop_holder(item=item):
-                        require(S.call(item, 'stop', 3) == {'status': 'STOPPED'}, 'HOLDER_STOP')
-                        require(S.reap(item, time.monotonic() + S.remaining(3, True)) == 0, 'HOLDER_EXIT')
-                    attempt(stop_holder)
-                rows = attempt(S.close_all)
-                result['namespace_cleanup'] = rows
-                if rows is None or any(not row.get('reaped') or not row.get('identity_absent')
-                                       or row.get('cleanup_error') for row in rows):
-                    result['cleanup_failure_codes'].append('OWNED_CLOSEOUT_INCOMPLETE')
-                result['namespace_fds_closed'] = close_descriptors(descriptors, result['cleanup_failure_codes'])
-                if run is not None:
-                    result['storage_after_stop'] = attempt(lambda: C.storage_snapshot(run))
-                result['dedicated_cgroup_after'] = attempt(C.cgroup_snapshot)
-                result['namespace_census'] = attempt(lambda: S.closed_census(os.getpid()))
-                result['owned_network_children'] = [] if owned is None else owned.observations()
-                if C.TERMINATION_REQUESTED is not None:
-                    result['termination_signal'] = C.TERMINATION_REQUESTED
-                    result.setdefault('failure_code', 'EXTERNAL_TERMINATION')
-                    result['status'] = 'FAIL'
-                if primary is not None or result['cleanup_failure_codes'] or not native_stopped:
-                    result['status'] = 'FAIL'
+                # Non-throwing cancellation during closeout cannot erase an earlier
+                # exception or prevent another retained child/descriptor attempt.
+                @C.cleanup_guard
+                def cleanup():
+                    nonlocal primary, native_stopped
+                    accounting.phase = 'teardown'
+                    def attempt(action):
+                        nonlocal primary
+                        try:
+                            return action()
+                        except BaseException as error:
+                            primary = B.remember_failure(primary, error)
+                            result['cleanup_failure_codes'].append(checked_failure(error))
+                            return None
+                    attempt(S.begin_cleanup)
+                    if hook is not None:
+                        attempt(lambda: hook.close(primary))
+                    elif producer is not None:
+                        attempt(producer.close)
+                    if launch is not None:
+                        # Include pre-yield children even if supervise never tagged
+                        # them as the primary driver. The launcher owns their exact
+                        # private-session cleanup; none is inferred from a PID file.
+                        for row in launch.children:
+                            if row['child'].returncode is None or row['cleanup'].get('live_members_after') != []:
+                                attempt(lambda row=row: C.cleanup_child(row['child'], row['cleanup']))
+                        attempt(launch.close)
+                    attempt(lambda: os.sched_setaffinity(0, B.ALL_CPUS))
+                    if run is not None:
+                        def stop_native():
+                            nonlocal native_stopped
+                            S.daemon_stop(run, items, strict=primary is None)
+                            native_stopped = True
+                            result['stopped'] = {'status': 'STOPPED', 'process_records': len(items),
+                                                 'history_preserved': True, 'already_stopped': False}
+                        attempt(stop_native)
+                    if forwarders:
+                        result['forwarders'] = attempt(lambda: S.forwarders_stop(forwarders))
+                    if len(holders) == 5 and native_stopped:
+                        def finish_topology():
+                            after = offloads_all(holders)
+                            require(after == before_offloads, 'OFFLOAD_CONFIGURATION_CHANGED')
+                            S.save('topology-after-private.json', {'offloads': after, 'snapshots': snapshot_all(holders)})
+                        attempt(finish_topology)
+                    for item in holders.values():
+                        def stop_holder(item=item):
+                            require(S.call(item, 'stop', 3) == {'status': 'STOPPED'}, 'HOLDER_STOP')
+                            require(S.reap(item, time.monotonic() + S.remaining(3, True)) == 0, 'HOLDER_EXIT')
+                        attempt(stop_holder)
+                    rows = attempt(S.close_all)
+                    result['namespace_cleanup'] = rows
+                    if rows is None or any(not row.get('reaped') or not row.get('identity_absent')
+                                           or row.get('cleanup_error') for row in rows):
+                        result['cleanup_failure_codes'].append('OWNED_CLOSEOUT_INCOMPLETE')
+                    result['namespace_fds_closed'] = close_descriptors(descriptors, result['cleanup_failure_codes'])
+                    if run is not None:
+                        result['storage_after_stop'] = attempt(lambda: C.storage_snapshot(run))
+                    result['dedicated_cgroup_after'] = attempt(C.cgroup_snapshot)
+                    result['namespace_census'] = attempt(lambda: S.closed_census(os.getpid()))
+                    result['owned_network_children'] = [] if owned is None else attempt(owned.observations)
+                cleanup()
+        result['namespace_lease_released'] = True
+    except BaseException as error:
+        primary = B.remember_failure(primary, error)
+        result['status'] = 'FAIL'
+        result.setdefault('failure_code', checked_failure(primary))
+        result['cleanup_failure_codes'].append(checked_failure(error))
+        result['namespace_lease_released'] = False
+    finally:
+        # Lease validation/release is part of closeout. Never persist PASS while
+        # it can still fail, or allow a late error to leave a RUNNING result.
+        @C.cleanup_guard
+        def finalize():
+            nonlocal primary
+            if C.TERMINATION_REQUESTED is not None:
+                result['termination_signal'] = C.TERMINATION_REQUESTED
+                result.setdefault('failure_code', 'EXTERNAL_TERMINATION')
+                result['status'] = 'FAIL'
+            if primary is not None or result['cleanup_failure_codes'] or not native_stopped:
+                result['status'] = 'FAIL'
+                if primary is not None:
+                    result.setdefault('failure_code', checked_failure(primary))
+            try:
                 if result['status'] == 'PASS':
                     accounting.require_primary_roles()
-                observed = attempt(accounting.finish)
-                if observed is None:
-                    result['status'] = 'FAIL'
-                    result.setdefault('failure_code', 'FINAL_ACCOUNTING_UNAVAILABLE')
-                    result['cleanup_failure_codes'].append('FINAL_ACCOUNTING_UNAVAILABLE')
-                    lab.atomic_json(directory / 'result.json', result)
-                else:
-                    B.persist_final_accounting(lab, directory, result, observed)
-            cleanup()
+                observed = accounting.finish()
+            except BaseException as error:
+                primary = B.remember_failure(primary, error)
+                result['status'] = 'FAIL'
+                result.setdefault('failure_code', 'FINAL_ACCOUNTING_UNAVAILABLE')
+                result['cleanup_failure_codes'].append('FINAL_ACCOUNTING_UNAVAILABLE')
+                lab.atomic_json(directory / 'result.json', result)
+            else:
+                B.persist_final_accounting(lab, directory, result, observed)
+        finalize()
     print(lab.encoded({'status': result['status'], 'run_id': value['run_id'],
                       'mode': result['mode'], 'result': str(directory / 'result.json')}).decode().strip())
     return 0 if result['status'] == 'PASS' else 1

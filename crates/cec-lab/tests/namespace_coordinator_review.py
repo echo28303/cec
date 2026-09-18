@@ -253,13 +253,21 @@ class CoordinatorReview(unittest.TestCase):
             data = fixture.fixture()
             fixture.project(data)  # Positive control using the existing fixture.
             rows = data[2]['lifecycle_task_io']['direct_children'][:8]
-            # Explicit public process context. The terminal field is produced by
-            # the actual daemon_stop routine in a separate regression below.
-            items = [{'child': SimpleNamespace(pid=row['pid'], returncode=row['exit_code']),
-                      'native_record': {'kind': row['role'], 'start_ticks': str(row['start_ticks']),
-                                        'terminal': 'EXIT_OBSERVED'}} for row in rows]
-            owner = K.OwnedRun(data[0], None, items, None)
-            data[2]['owned_network_children'] = owner.observations()
+            # Complete explicit public ownership/accounting fixture. The old
+            # reproduction omitted these joins because the producer did not
+            # check them. The original failing source and assertions are retained
+            # in f5335d4; no exporter check or positive expectation is relaxed.
+            items = [{'child': SimpleNamespace(pid=row['pid'], returncode=row['exit_code'],
+                                               cec_accounting_index=index),
+                      'record': {'pid': row['pid'], 'start_ticks': row['start_ticks'],
+                                 'exit_code': row['exit_code'], 'reaped': True, 'identity_absent': True},
+                      'native_record': {'pid': row['pid'], 'kind': row['role'],
+                                        'start_ticks': str(row['start_ticks']), 'exit_code': row['exit_code'],
+                                        'terminal': 'EXIT_OBSERVED'}} for index, row in enumerate(rows)]
+            accounting = SimpleNamespace(rows=rows, handles={i: item['child'] for i, item in enumerate(items)})
+            owner = K.OwnedRun(data[0], None, items, accounting)
+            with patch.object(K, 'S', SimpleNamespace(OWNED=items)):
+                data[2]['owned_network_children'] = owner.observations()
             fixture.project(data)  # Must accept the coordinator's real shape.
         finally:
             fixture.doCleanups()
@@ -268,6 +276,7 @@ class CoordinatorReview(unittest.TestCase):
         value = self.worker('daemon-terminal')
         self.assertEqual(value['terminal'], 'EXIT_OBSERVED')
         self.assertEqual(value['wait_terminal'], 'WAIT4_REAPED')
+        self.assertEqual(value['export_terminal'], 'OWNED_CHILD_REAPED')
         self.assertEqual(value['remaining'], [])
 
 
@@ -277,6 +286,7 @@ def daemon_worker(directory):
         item, _ = join.child('v000-node', 'import time;time.sleep(.05)')
         item['native_record'] = {'kind': 'node', 'operator': 'v000',
             'pid': item['child'].pid, 'start_ticks': str(item['record']['start_ticks'])}
+        accounting.tag(item['child'], 'node', 0)
         run = SimpleNamespace(processes=lambda: [item['native_record']], save_processes=lambda rows: None)
         # Wait for normal public child exit before non-strict stop; no signaling
         # a native process and no fabricated native-image validation.
@@ -287,8 +297,11 @@ def daemon_worker(directory):
         finally:
             rows = join.cleanup()
         observed = accounting.finish()
+        with patch.object(K, 'S', join.S):
+            exported = K.OwnedRun(run, None, [item], accounting).observations()
     return {'terminal': item['native_record']['terminal'],
         'wait_terminal': observed['direct_children'][0]['terminal'],
+        'export_terminal': exported[0]['terminal'],
         'remaining': sorted(join.A.direct_children()),
         'all_absent': all(row['identity_absent'] for row in rows)}
 
