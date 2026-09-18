@@ -132,7 +132,7 @@ class InputsAndResources(Fixtures):
             held = reader(source, expected)
             self.put('replacement.py', "raise RuntimeError('PUBLIC_UNREVIEWED_SOURCE')\n").replace(source)
             return held
-        with patch.object(load, 'ROOT', self.base), patch.object(load, 'NETWORK_ACCOUNTING_SHA', wanted), \
+        with patch.object(load, 'SOURCE_DIRECTORY', self.base / 'scripts'), patch.object(load, 'NETWORK_ACCOUNTING_SHA', wanted), \
              patch.object(load, 'reviewed_source', replace_after_read):
             self.assertEqual(load.load_network_accounting().PUBLIC_VALUE, 1)
         self.assertNotEqual(load.sha(path), wanted)

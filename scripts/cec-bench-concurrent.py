@@ -24,7 +24,8 @@ import sys
 import threading
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get('CEC_LAB_REPOSITORY', str(Path(__file__).resolve().parents[1]))).resolve()
+SOURCE_DIRECTORY = Path(__file__).resolve().parent
 SUPPORT = ROOT.parent / 'cec-support'
 LIFECYCLE_SHA = 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8'
 SCENARIO_SHA = 'bff97a0e7235a5653427943af59d3997d6ec3da088446a7d42d8e605309c9f06'
@@ -38,9 +39,9 @@ TASK_IO_HEADER_SHA = '74b323a2c49899d7c1a50355909cb1178671a53854272f72ed9641ec77
 OWNERSHIP_SOURCE = 'crates/cec-lab/tests/native_history_faults.py'
 OWNERSHIP_SHA = 'fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c'
 RAM_ONLY_SHA = '02e195c7c7c73809277ff6ebbda04a5ac59ef3b06a69301e4788292575f06228'
-STORAGE_SAMPLER_SHA = '55990702f8f95ff12beeb80b56e71086aab5f3a883ef7e4e112bfbb2a5e68ecc'
+STORAGE_SAMPLER_SHA = 'c7ea241c3f413bebd05196bbdda0d14d4c47c49817d1e531eb1e6d4407cd512f'
 NETWORK_ACCOUNTING_SOURCE = 'scripts/cec-bench-network.py'
-NETWORK_ACCOUNTING_SHA = 'be303a6db26e509639b76ed5d6b77d59f68251bfea4b1899d95f1fa691f3d561'
+NETWORK_ACCOUNTING_SHA = 'c58869dde01ac86f48c98d6ebb3d9808942222dddf50be5b27e631b230fa4549'
 NETWORK_ROUTING_SOURCE = 'scripts/cec-net-routing.py'
 NETWORK_ROUTING_SHA = 'e6d976a106c25c942d4cbb09b9e79dbb10ecf47e464ae29aceba816178a47fda'
 NAMESPACE_EXEC_SHA = '7b7422896c9afeb18db2bc21992d6a2d075b6404f8f002465ef8fddcd71108aa'
@@ -87,7 +88,7 @@ def sha(path):
 
 
 def load_network_accounting():
-    path = ROOT / NETWORK_ACCOUNTING_SOURCE
+    path = SOURCE_DIRECTORY / Path(NETWORK_ACCOUNTING_SOURCE).name
     # Hash and execute the same held bytes. Never authenticate one pathname
     # read and let importlib reopen a potentially replaced source file.
     raw = reviewed_source(path, NETWORK_ACCOUNTING_SHA)
@@ -559,20 +560,20 @@ def load_ownership():
 
 
 def load_ram_only():
-    path = ROOT / 'scripts/cec-ram-only.py'
-    require(not path.is_symlink() and sha(path) == RAM_ONLY_SHA, 'REVIEWED_RAM_GUARD_CHANGED')
+    path = SOURCE_DIRECTORY / 'cec-ram-only.py'
+    raw = reviewed_source(path, RAM_ONLY_SHA)
     spec = importlib.util.spec_from_file_location('cec_concurrent_ram_only', path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    exec(compile(raw, str(path), 'exec'), module.__dict__)
     return module
 
 
 def load_storage_sampler():
-    path = ROOT / 'scripts/cec-bench-storage.py'
-    require(not path.is_symlink() and sha(path) == STORAGE_SAMPLER_SHA, 'REVIEWED_STORAGE_SAMPLER_CHANGED')
+    path = SOURCE_DIRECTORY / 'cec-bench-storage.py'
+    raw = reviewed_source(path, STORAGE_SAMPLER_SHA)
     spec = importlib.util.spec_from_file_location('cec_concurrent_storage_sampler', path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    exec(compile(raw, str(path), 'exec'), module.__dict__)
     return module
 
 
@@ -1517,7 +1518,7 @@ class RetainedNamespaceLaunch:
     """
     def __init__(self, holder, *, service_cgroup, python_image, time_image, executable_hashes):
         self.fds, self.children, self.closed = [], [], False
-        path = ROOT / 'scripts/cec-net-exec.py'
+        path = SOURCE_DIRECTORY / 'cec-net-exec.py'
         self.source = reviewed_source(path, NAMESPACE_EXEC_SHA)
         require(len(self.source) <= 65536, 'NAMESPACE_LAUNCH_SOURCE_BOUND')
         spec = importlib.util.spec_from_file_location('cec_concurrent_namespace_exec', path)

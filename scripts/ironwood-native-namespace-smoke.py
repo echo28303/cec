@@ -104,7 +104,8 @@ class RuntimeContract:
     CONCURRENT_SOURCES = frozenset(('ironwood-concurrent-namespace.py',
         'cec-bench-concurrent.py', 'cec-bench-closed-loop.py', 'cec-bench-storage.py',
         'cec-bench-network.py', 'cec-bench-network-producer.py', 'cec-bench-network-hook.py',
-        'cec-bench-client-transport.py'))
+        'cec-bench-client-transport.py', 'cec-storage-metrics.py',
+        'cec-native-storage-metrics.py', 'cec-ram-only.py'))
 
     def __init__(self, kind='smoke', *, extra_sources=None):
         need(kind in ('smoke', 'concurrent'), 'RUNTIME_CONTRACT_KIND')
@@ -881,14 +882,14 @@ def persisted_owned(run, daemon_items):
     need(actual == expected, 'FOREIGN_OR_CHANGED_PROCESS_RECORD')
 
 
-def start_exec(label, net_fd, user_fd, argv, expected_sha, interactive=False, witness_fds=()):
+def start_exec(label, net_fd, user_fd, argv, expected_sha, interactive=False, witness_fds=(), *, workers=None):
     need(not witness_fds or (label in ('abci-probe-' + role for role in VALIDATORS)
          and type(witness_fds) is tuple and len(witness_fds) == 2 and len(set(witness_fds)) == 2
          and all(integer(fd, 3, 2**31 - 1) for fd in witness_fds)
          and argv[-4:-1] == [label.removeprefix('abci-probe-'), *map(str, witness_fds)]), 'PROBE_WITNESS_EXEC_ALLOWLIST')
     launch = mod('exec').NamespaceLaunch(net_fd, user_fd, argv, expected_sha, PLAN['resources']['cgroup'])
     try:
-        item = retain(label, launch.argv, pass_fds=(*launch.pass_fds, *witness_fds), interactive=interactive)
+        item = retain(label, launch.argv, pass_fds=(*launch.pass_fds, *witness_fds), interactive=interactive, workers=workers)
         ready = launch.wait_exec(item['child'], timeout=remaining(10))
         actual = owned_identity(item, True)
         need(actual['start_ticks'] == ready['start_ticks'], 'EXEC_CHILD_CHANGED')
@@ -1639,8 +1640,10 @@ def start_daemon(run, operator, kind, net_fd, user_fd, daemon_items):
         state = run.native_preflight(operator)
         need(state['height'] == state['round'] == state['step'] == 0, 'FRESH_NATIVE_H0_BEFORE_SIGNING')
         run.save_native_guard(operator, state, True, 'before_owned_engine_launch')
+    workers = None if CONTRACT.kind == 'smoke' else run.manifest['resources'][
+        'node_proof_threads' if kind == 'node' else 'engine_workers']
     item = start_exec(operator['operator_id'] + '-' + kind, net_fd, user_fd, argv,
-                      PLAN['input']['binary_sha256']['node' if kind == 'node' else 'engine_guard'])
+                      PLAN['input']['binary_sha256']['node' if kind == 'node' else 'engine_guard'], workers=workers)
     record = {'operator': operator['operator_id'], 'kind': kind, 'pid': item['child'].pid,
               'start_ticks': str(item['record']['start_ticks']), 'boot_id': PLAN['clock']['boot_id'],
               'executable': argv[0], 'argv': argv,
@@ -1663,7 +1666,9 @@ def daemons_live(run, daemon_items):
         need(run.check_process(item['native_record']), 'NATIVE_PROCESS_CHANGED_OR_EXITED')
 
 
-def signed_h2(run, daemon_items):
+def signed_h2(run, daemon_items, *, api_request=None):
+    need(api_request is None or callable(api_request), 'H2_TRANSPORT_REQUIRED')
+    query = request if api_request is None else api_request
     until = time.monotonic() + remaining(HEALTH_SECONDS)
     polls, ready, primary = [], {}, None
     try:
@@ -1673,7 +1678,7 @@ def signed_h2(run, daemon_items):
             for operator in run.manifest['validators']:
                 name = operator['operator_id']
                 try:
-                    value = request(operator['api_address'], {'operation': 'get_health'}, min(until, time.monotonic() + 2))
+                    value = query(operator['api_address'], {'operation': 'get_health'}, min(until, time.monotonic() + 2))
                     good = pristine_h2_health(value, run.manifest, PLAN['input']['profile_identity'])
                 except (OSError, Failure) as error:
                     code = transient_api(error)
@@ -1707,7 +1712,7 @@ def signed_h2(run, daemon_items):
         directory.mkdir(mode=0o700)
         byte_count, checkpoint = 0, None
         for height in (1, 2):
-            checkpoint = request(operator['api_address'], {'operation': 'get_checkpoint', 'height': height},
+            checkpoint = query(operator['api_address'], {'operation': 'get_checkpoint', 'height': height},
                                  time.monotonic() + remaining(5))
             need(type(checkpoint.get('height')) is int and checkpoint['height'] == height, 'CHECKPOINT_SEQUENCE')
             for field, filename, bound in (('block_json_b64', f'block-{height}.json', 16 * 1024**2),

@@ -60,22 +60,24 @@ def require(ok, code):
 
 
 def load_projection():
-    path = ROOT / 'scripts/cec-storage-metrics.py'
-    require(not path.is_symlink() and hashlib.sha256(path.read_bytes()).hexdigest() == PROJECTION_SHA,
+    path = Path(__file__).resolve().parent / 'cec-storage-metrics.py'
+    raw, _ = owned_file(path, 1024 * 1024)
+    require(hashlib.sha256(raw).hexdigest() == PROJECTION_SHA,
             'STORAGE_PROJECTION_CHANGED')
     spec = importlib.util.spec_from_file_location('cec_bench_storage_projection', path)
     value = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(value)
+    exec(compile(raw, str(path), 'exec'), value.__dict__)
     return value
 
 
 def load_native_projection():
-    path = ROOT / 'scripts/cec-native-storage-metrics.py'
-    require(not path.is_symlink() and hashlib.sha256(path.read_bytes()).hexdigest() == NATIVE_PROJECTION_SHA,
+    path = Path(__file__).resolve().parent / 'cec-native-storage-metrics.py'
+    raw, _ = owned_file(path, 1024 * 1024)
+    require(hashlib.sha256(raw).hexdigest() == NATIVE_PROJECTION_SHA,
             'NATIVE_STORAGE_PROJECTION_CHANGED')
     spec = importlib.util.spec_from_file_location('cec_bench_native_storage_projection', path)
     value = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(value)
+    exec(compile(raw, str(path), 'exec'), value.__dict__)
     require(value.DEADLINE_NS == REQUEST_NS, 'NATIVE_STORAGE_REQUEST_BOUND')
     return value
 

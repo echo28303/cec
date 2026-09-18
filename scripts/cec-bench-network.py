@@ -19,7 +19,7 @@ import stat
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ROUTING_PATH = ROOT / 'scripts/cec-net-routing.py'
+ROUTING_PATH = Path(__file__).resolve().parent / 'cec-net-routing.py'
 ROUTING_SHA256 = 'e6d976a106c25c942d4cbb09b9e79dbb10ecf47e464ae29aceba816178a47fda'
 MAX_INPUT = 16 * 1024**2
 MAX_PROCESSES = 64
