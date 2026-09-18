@@ -122,11 +122,17 @@ class Reads:
         self.rows = []
         self.total = 0
 
-    def read(self, p, maximum=4*1024**2, wanted=None, private=False):
+    def read(self, p, maximum=4*1024**2, wanted=None, private=False, system_tool=False):
         fd = open_path(p)
         try:
             m = os.fstat(fd)
-            need(stat.S_ISREG(m.st_mode) and m.st_uid in (0, os.getuid()) and m.st_nlink == 1
+            # Some installed system tools have a root-owned hard-link alias.
+            # Only the exact named, pinned tool source may have that shape;
+            # retained run files and copies always remain single-link files.
+            root_alias = (system_tool and not private and m.st_uid == 0
+                          and not m.st_mode & 0o022 and m.st_nlink == 2
+                          and any(p == Path(origin) and wanted == pin for origin, pin in TOOLS.values()))
+            need(stat.S_ISREG(m.st_mode) and m.st_uid in (0, os.getuid()) and (m.st_nlink == 1 or root_alias)
                  and (not private or m.st_uid == os.getuid() and not m.st_mode & 0o077)
                  and 0 < m.st_size <= maximum, 'FILE_IDENTITY_BOUND')
             raw = b''
@@ -449,7 +455,7 @@ def execute(plan_path, pin):
             tools = {}
             tool_raw = {}
             for name, (origin, expected) in TOOLS.items():
-                b = reads.read(Path(origin), 16*1024**2, expected)
+                b = reads.read(Path(origin), 16*1024**2, expected, system_tool=True)
                 need(b.startswith(b'\x7fELF'), 'TOOL_ELF')
                 tool_raw[name] = b; tools[name] = {'path':str(dest/'bin'/name), 'sha256':expected, 'bytes':len(b)}
             value = {'schema':contract.input_schema, 'run':str(run), **{k:context[k] for k in

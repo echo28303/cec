@@ -133,6 +133,40 @@ class Preparation(unittest.TestCase):
                 with self.assertRaises(P.Refused):r.recheck()
             finally:r.close()
 
+    def test_actual_pinned_system_tools_copy_to_single_link_private_images(self):
+        # This is real read-only workstation-tool integration, not a fake
+        # runtime validator. No native network or system tool is executed.
+        with tempfile.TemporaryDirectory(prefix='cec-public-tool-copy-') as tmp:
+            reads=P.Reads()
+            try:
+                for name,(origin,pin) in P.TOOLS.items():
+                    raw=reads.read(Path(origin),16*1024**2,pin,system_tool=True)
+                    self.assertTrue(raw.startswith(b'\x7fELF'))
+                    target=Path(tmp)/name;P.create(target,raw,0o500)
+                    self.assertEqual(target.stat().st_nlink,1)
+                    self.assertEqual(reads.read(target,16*1024**2,pin,True),raw)
+                reads.recheck()
+            finally:reads.close()
+
+    def test_root_tool_alias_policy_does_not_relax_other_file_reads(self):
+        with tempfile.TemporaryDirectory(prefix='cec-public-tool-alias-') as tmp:
+            p=Path(tmp)/'tool';p.write_bytes(b'\x7fELFPUBLIC');os.link(p,p.with_name('alias'))
+            reads=P.Reads()
+            try:
+                with patch.object(P,'TOOLS',{'public':(str(p),P.sha(p.read_bytes()))}):
+                    for private in (False,True):
+                        with self.subTest(private=private),self.assertRaises(P.Refused):
+                            reads.read(p,100,P.sha(p.read_bytes()),private,system_tool=True)
+                # The known real alias is permitted only through the explicit
+                # root-tool read and correct source pin, never ordinary reads.
+                origin,pin=P.TOOLS['time'];info=Path(origin).stat()
+                self.assertEqual(info.st_uid,0)
+                if info.st_nlink==2:
+                    with self.assertRaises(P.Refused):reads.read(Path(origin),16*1024**2,pin)
+                    with self.assertRaises(P.Refused):reads.read(Path(origin),16*1024**2,'0'*64,system_tool=True)
+                    with self.assertRaises(P.Refused):reads.read(Path(origin),16*1024**2,pin,True,system_tool=True)
+            finally:reads.close()
+
     def test_lease_and_pristine_state(self):
         with tempfile.TemporaryDirectory(prefix='cec-public-preparation-') as tmp:
             run=Path(tmp);(run/'operation.lock').touch(mode=0o600)
