@@ -10,6 +10,8 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import fcntl
+import threading
 import os
 from pathlib import Path
 import re
@@ -407,7 +409,7 @@ class Session:
     callback stages or caller-supplied request function can replace production
     operations. Public tests exercise lower boundaries with labelled fixtures.
     """
-    def __init__(self, freeze_sha, run, held, ops, holders, net_fds, user_fd, before):
+    def __init__(self, freeze_sha, run, held, ops, holders, net_fds, user_fd, before, phases):
         self.value = load_freeze(freeze_sha)
         entry_authority(S.read(S.DIRECTORY / 'publication-entry-authority.json', 65536),
                         self.value['entry_authority_sha256'])
@@ -415,7 +417,7 @@ class Session:
              and set(net_fds) == set(S.ROLES) and run.path == held.path
              and ops.run is run, 'PUBLICATION_SESSION_OWNERSHIP')
         held.assert_held(run)
-        self.run, self.held, self.ops = run, held, ops
+        self.run, self.held, self.ops, self.phases = run, held, ops, phases
         self.holders, self.net_fds, self.user_fd, self.before = holders, net_fds, user_fd, before
         self.items, self.fixture_result, self.delivery, self.observer = [], None, None, None
         self.directory = S.DIRECTORY / 'publication-artifacts'
@@ -432,9 +434,26 @@ class Session:
         path = self.directory / (action + '-job.json')
         S.new_file(path, S.encoded(job), 0o600)
         with S.deadline_scope(deadline):
+            if action in ('seed', 'inspect'):
+                need(all(i['record'].get('reaped') and i['record'].get('identity_absent')
+                         and i['record'].get('exit_code') == 0 for i in self.items), 'PUBLICATION_OFFLINE_NATIVE_STOPPED')
+                if action == 'inspect':
+                    S.persisted_owned(self.run, self.items)
+                self.phases.release_for_helper(action, self.run)
             raw, item = S.command('publication-fixture-' + action,
                 [self.value['fixture_helper']['path'], '--input', str(path)], HELPER_SHA,
                 min(120, max(1, int(S.remaining(120)))), maximum=65536, workers=1)
+            need(item['record']['reaped'] and item['record']['identity_absent'] and item['record']['exit_code'] == 0,
+                 'PUBLICATION_FIXTURE_TERMINAL')
+            if action in ('seed', 'inspect'):
+                held = self.phases.reacquire(action)
+                # A fresh Run/operations/context owns each new lease. No trusted
+                # object is rebound to an adopted/reopened lock descriptor.
+                ops = operations(held)
+                run = S.mod('lab').Run(held.path, context=S.mod('lab').RunContext(ops))
+                need(run.manifest_hash == self.run.manifest_hash and run.manifest == self.run.manifest,
+                     'PUBLICATION_PHASE_RUN_CHANGED')
+                self.run, self.ops, self.held, S.RUN = run, ops, held, run
             S.new_file(self.directory / (action + '-helper.log'), raw, 0o600)
             value = S.parsed(S.read(Path(job['output']), 1024**2), 1024**2)
             pre_raw = S.read(self.directory / 'pre-state.json', 1024**2)
@@ -540,6 +559,7 @@ class Session:
 
     def execute(self):
         S.fresh_run(self.run)
+        self.phases.create_marker(self.run)
         self.result['stages']['seed'] = self.fixture('seed', min(S.PLAN['work_deadline_ns'], S.now_ns() + 120 * NS))
         arm = S.now_ns()
         deadlines = schedule(arm)
@@ -745,7 +765,8 @@ def whole_tree_census():
 
 
 @contextlib.contextmanager
-def publication_lease(run):
+def publication_lease(run, phase=None):
+    need(phase in (None, 'fresh', 'live', 'stopped'), 'PUBLICATION_LEASE_PHASE')
     primary = None
     try:
         with S.lease(run) as held_lease:
@@ -755,7 +776,7 @@ def publication_lease(run):
         raise
     finally:
         try:
-            S.new_file(S.DIRECTORY / 'publication-lease-terminal.json', S.encoded({
+            S.new_file(S.DIRECTORY / ('publication-lease-terminal' + ('' if phase is None else '-' + phase) + '.json'), S.encoded({
                 'schema': 'cec-publication-lease-terminal-v1',
                 'status': 'CLOSED' if primary is None else 'FAIL',
                 'stage_or_close_exception': primary is not None,
@@ -764,6 +785,142 @@ def publication_lease(run):
             if primary is None:
                 raise
             secondary(primary, error)
+
+
+class PublicationPhases:
+    """Retained controller ownership across explicit offline-helper lock handoff.
+
+    The separate run/lock descriptors are identity witnesses, never flocked or
+    duplicated from the operational lease. Each operational acquisition creates
+    a fresh HeldRunLease; each live RunContext is bound once to that new lease.
+    """
+    def __init__(self, path):
+        self.path, self.pid, self.thread, self.clock = path, os.getpid(), threading.get_ident(), S.clock()
+        self.active = self.context = None
+        self.controller_fd = self.directory_fd = self.lock_fd = None
+        self.state, self.marker_raw, self.process_raw = 'NEW', None, None
+
+    def __enter__(self):
+        need(self.state == 'NEW' and self.path == Path(S.PLAN['input']['run']), 'PUBLICATION_PHASE_ENTRY')
+        try:
+            self.controller_path = S.DIRECTORY / 'publication-controller.lock'
+            self.controller_raw = S.encoded({'schema': 'cec-publication-controller-owner-v1',
+                'process': {k: S.process(self.pid)[k] for k in ('pid', 'start_ticks', 'parent_pid')},
+                'clock': self.clock, 'runtime_plan_sha256': S.PLAN['plan_sha256'],
+                'run_id': S.PLAN['input']['run_id'], 'manifest_sha256': S.PLAN['input']['manifest_sha256']})
+            S.new_file(self.controller_path, self.controller_raw)
+            self.controller_fd = os.open(self.controller_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fcntl.flock(self.controller_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.controller_info = os.fstat(self.controller_fd)
+            self.directory_fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            self.directory_info = os.fstat(self.directory_fd)
+            self.lock_fd = os.open('operation.lock', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.directory_fd)
+            self.lock_info = os.fstat(self.lock_fd)
+            self.state = 'OWNED'
+            self.check()
+            self.acquire('fresh')
+            return self
+        except BaseException as error:
+            self.__exit__(type(error), error, error.__traceback__)
+            raise
+
+    def check(self):
+        need(self.state not in ('NEW', 'CLOSED') and self.pid == os.getpid()
+             and self.thread == threading.get_ident() and self.clock == S.clock()
+             and S.mod('exec').cgroup() == S.PLAN['resources']['cgroup'], 'PUBLICATION_PHASE_OWNER')
+        need(S.identity(self.controller_info) == S.identity(os.fstat(self.controller_fd))
+             == S.identity(self.controller_path.lstat()) and S.read(self.controller_path, 65536) == self.controller_raw,
+             'PUBLICATION_CONTROLLER_OWNER_CHANGED')
+        need(os.path.samestat(self.directory_info, os.fstat(self.directory_fd))
+             and os.path.samestat(self.directory_info, self.path.lstat()), 'PUBLICATION_PHASE_RUN_REPLACED')
+        need(S.identity(self.lock_info) == S.identity(os.fstat(self.lock_fd))
+             == S.identity(os.stat('operation.lock', dir_fd=self.directory_fd, follow_symlinks=False)),
+             'PUBLICATION_PHASE_LOCK_REPLACED')
+        need(S.sha(S.read(self.path / 'manifest.json', 4 * 1024**2)) == S.PLAN['input']['manifest_sha256'],
+             'PUBLICATION_PHASE_MANIFEST_CHANGED')
+        if self.marker_raw is not None:
+            need(S.read(self.path / 'PUBLICATION-CONFLICT-TEST.json', 65536) == self.marker_raw,
+                 'PUBLICATION_PHASE_MARKER_CHANGED')
+
+    def acquire(self, phase):
+        self.check()
+        need(self.active is None and self.context is None
+             and (self.state, phase) in (('OWNED', 'fresh'), ('helper-seed', 'live'), ('helper-inspect', 'stopped')),
+             'PUBLICATION_PHASE_ALREADY_HELD')
+        context = publication_lease(types.SimpleNamespace(path=self.path), phase)
+        held = context.__enter__()
+        self.context, self.active, self.state = context, held, phase
+        return held
+
+    def create_marker(self, run):
+        self.check()
+        need(self.state == 'fresh' and self.marker_raw is None and self.active is not None,
+             'PUBLICATION_MARKER_ONCE')
+        self.active.assert_held(run)
+        need(run.processes() == [] and not (self.path / 'LOCAL-APP-TEST.json').exists(), 'PUBLICATION_MARKER_FRESH_NATIVE')
+        marker = {'schema': 'cec-publication-conflict-test-v0', 'run_id': run.manifest['run_id'],
+                  'manifest_sha256': run.manifest_hash}
+        self.marker_raw = S.encoded(marker)
+        S.new_file(self.path / 'PUBLICATION-CONFLICT-TEST.json', self.marker_raw)
+        self.check()
+
+    def release_for_helper(self, action, run):
+        self.check()
+        need((action, self.state) in (('seed', 'fresh'), ('inspect', 'live'))
+             and self.marker_raw is not None and self.active is not None, 'PUBLICATION_OFFLINE_PHASE_ORDER')
+        self.active.assert_held(run)
+        rows = run.processes()
+        need((not rows if action == 'seed' else len(rows) == 8 and all(
+            r.get('terminal') == 'EXIT_OBSERVED' and r.get('exit_code') == 0 for r in rows)),
+            'PUBLICATION_OFFLINE_PROCESS_HISTORY')
+        self.process_raw = S.read(self.path / 'processes.json', S.RESULT_LIMIT)
+        context, self.context, self.active = self.context, None, None
+        self.state = 'helper-' + action
+        context.__exit__(None, None, None)
+        self.check()
+        S.new_file(S.DIRECTORY / ('publication-handoff-' + action + '.json'), S.encoded({
+            'schema': 'cec-publication-offline-handoff-v1', 'action': action, 'observed_ns': S.now_ns(),
+            'controller_owner_sha256': S.sha(self.controller_raw), 'marker_sha256': S.sha(self.marker_raw),
+            'process_history_sha256': S.sha(self.process_raw), 'operational_lease': 'RELEASED_FOR_HELPER'}))
+
+    def reacquire(self, action):
+        self.check()
+        need(action in ('seed', 'inspect') and self.state == 'helper-' + action, 'PUBLICATION_REACQUIRE_ORDER')
+        held = self.acquire('live' if action == 'seed' else 'stopped')
+        self.check()
+        need(S.read(self.path / 'processes.json', S.RESULT_LIMIT) == self.process_raw,
+             'PUBLICATION_OFFLINE_PROCESS_HISTORY_CHANGED')
+        S.new_file(S.DIRECTORY / ('publication-reacquired-' + action + '.json'), S.encoded({
+            'schema': 'cec-publication-lease-reacquired-v1', 'action': action, 'observed_ns': S.now_ns(),
+            'controller_owner_sha256': S.sha(self.controller_raw), 'marker_sha256': S.sha(self.marker_raw),
+            'process_history_sha256': S.sha(self.process_raw), 'new_held_run_lease': True}))
+        return held
+
+    def __exit__(self, kind, error, traceback):
+        primary = error
+        if self.state not in ('NEW', 'CLOSED'):
+            try:
+                self.check()
+            except BaseException as close_error:
+                primary = secondary(primary, close_error)
+        context, self.context, self.active = self.context, None, None
+        self.state = 'CLOSED'
+        if context is not None:
+            try:
+                context.__exit__(type(primary) if primary is not None else kind, primary,
+                                 primary.__traceback__ if primary is not None else traceback)
+            except BaseException as close_error:
+                primary = secondary(primary, close_error)
+        for name in ('lock_fd', 'directory_fd', 'controller_fd'):
+            fd = getattr(self, name)
+            setattr(self, name, None)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except BaseException as close_error:
+                    primary = secondary(primary, close_error)
+        if error is None and primary is not None:
+            raise primary
 
 
 def compose(freeze_sha):
@@ -778,7 +935,8 @@ def compose(freeze_sha):
     holders, descriptors, session, primary = {}, [], None, None
     final = {'schema': 'cec-publication-namespace-closeout-v1', 'status': 'FAIL',
              'scope': 'bounded component orchestration; no native acceptance or export/privacy claim'}
-    with publication_lease(types.SimpleNamespace(path=Path(S.PLAN['input']['run']))) as held_lease:
+    with PublicationPhases(Path(S.PLAN['input']['run'])) as phases:
+        held_lease = phases.active
         try:
             ops = operations(held_lease)
             lab = S.mod('lab')
@@ -787,7 +945,7 @@ def compose(freeze_sha):
             need(S.immutable_json(run.path, run.manifest, 'generated-public.json')['network_id_hex'] == value['network_id'], 'PUBLICATION_NETWORK_JOIN')
             net_fds, user_fd = topology(holders, descriptors)
             before = {role: S.call(holder, 'snapshot', 30)['snapshot'] for role, holder in holders.items()}
-            session = Session(freeze_sha, run, held_lease, ops, holders, net_fds, user_fd, before)
+            session = Session(freeze_sha, run, held_lease, ops, holders, net_fds, user_fd, before, phases)
             final['result'] = session.execute()
             final['status'] = 'STAGES_COMPLETE_NO_NATIVE_ACCEPTANCE'
         except BaseException as error:
