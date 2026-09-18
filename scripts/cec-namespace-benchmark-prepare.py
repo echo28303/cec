@@ -425,10 +425,17 @@ def execute(plan_path, pin):
                 network_freeze_sha256=p['references']['network_freeze']['sha256'], driver=Path(driver['binaries']['driver']['path']),
                 driver_sha256=driver['binaries']['driver']['sha256'])
             binary_names = {'node':'cec-node', 'wallet':'cec-wallet', 'generator':'cec-lab',
-                'engine':'cometbft', 'helper':'cec-engine-observer', 'engine_guard':'cec-engine-guard', 'driver':'cec-lab-driver.py'}
+                'engine':'cometbft', 'helper':'cec-engine-observer', 'engine_guard':'cec-engine-guard',
+                'driver':'cec-lab-driver.py', 'scenario':'cec-scenarios.py'}
             need(set(manifest['binaries']) == set(binary_names), 'BINARY_ROLES')
             for role, name in binary_names.items():
                 need(manifest['binaries'][role]['file'] == 'bin/'+name, 'BINARY_PATH')
+            # The initializer retains a scenario image as well as the seven
+            # measured network images. Bind it to the reviewed source, without
+            # adding another executable role to the network-freeze schema.
+            scenario_sha = digest(build['source_files']['scripts/cec-scenarios.py'])
+            need(manifest['binaries']['scenario']['sha256'] == scenario_sha, 'SCENARIO_SOURCE_PIN')
+            reads.read(run/'bin/cec-scenarios.py', 8*1024**2, scenario_sha, True)
             run_view = types.SimpleNamespace(path=run, manifest=manifest,
                 binary=lambda role: str(run/manifest['binaries'][role]['file']))
             if p['execution'] == 'sequential':
