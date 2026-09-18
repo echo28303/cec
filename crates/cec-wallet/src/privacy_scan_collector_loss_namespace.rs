@@ -94,6 +94,50 @@ fn decimal(value: &Value) -> ScanResult<u64> {
 fn rows(v: &Value) -> ScanResult<&Vec<Value>> {
     v.as_array().ok_or(Failure("CL4_ARRAY"))
 }
+
+fn query_chronology(previous_end: Option<u64>, started: u64, observed: u64) -> ScanResult<()> {
+    need(
+        previous_end.is_none_or(|end| end <= started) && started <= observed,
+        "CL4_QUERY_CHRONOLOGY",
+    )
+}
+
+fn survivor_rounds(trace: &[(&str, &str, bool, u64, u64)]) -> ScanResult<()> {
+    let mut pending: BTreeSet<_> = SURVIVORS
+        .iter()
+        .flat_map(|role| {
+            ["payment", "publish_vote", "reservation_certificate"]
+                .into_iter()
+                .map(move |kind| (*role, kind))
+        })
+        .collect();
+    let mut cursor = 0;
+    let mut previous_end = None;
+    // C.slots spaces unrecorded round starts. Query timestamps occur after
+    // continuity checks, and shrinking pending sets change positions within a
+    // round. Their difference cannot establish the two-second slot interval.
+    // Authenticate the exact source separately; check the retained query order,
+    // complete shrinking rounds, twelve-round cap and absolute stage bounds.
+    for _ in 0..12 {
+        let round: Vec<_> = pending.iter().copied().collect();
+        for key in round {
+            let &(role, kind, present, started, observed) = trace
+                .get(cursor)
+                .ok_or(Failure("CL4_SURVIVOR_INCOMPLETE_ROUND"))?;
+            need(key == (role, kind), "CL4_SURVIVOR_ROUND_ORDER")?;
+            query_chronology(previous_end, started, observed)?;
+            previous_end = Some(observed);
+            if present {
+                pending.remove(&key);
+            }
+            cursor += 1;
+        }
+        if pending.is_empty() {
+            return need(cursor == trace.len(), "CL4_SURVIVOR_EXTRA_QUERY");
+        }
+    }
+    Err(Failure("CL4_SURVIVOR_ROUND_BOUND"))
+}
 struct Held {
     path: PathBuf,
     digest: Id,
@@ -1343,7 +1387,7 @@ impl Authorization {
             };
             let end = integer(&deadlines[until], threshold, u64::MAX)?;
             let mut found = BTreeSet::new();
-            let mut attempted = BTreeMap::new();
+            let mut query_trace = Vec::new();
             for row in obs {
                 let value = self.artifact_call(
                     files,
@@ -1359,18 +1403,21 @@ impl Authorization {
                 let kind = field(row, "kind")?;
                 need(SURVIVORS.contains(&role), "CL4_SURVIVOR_ROLE")?;
                 let started = integer(&row["started_ns"], threshold, end - 1)?;
-                if let Some(previous) =
-                    attempted.insert((role.to_owned(), kind.to_owned()), started)
-                {
-                    need(started >= previous + 2_000_000_000, "CL4_SURVIVOR_PACING")?;
-                }
-
                 if kind == "receipt" {
                     need(
-                        phase == "after-loss" && value.is_none(),
+                        phase == "after-loss" && value.is_none() && found.len() == 9,
                         "CL4_POST_LOSS_RECEIPT_ABSENCE",
                     )?;
-                } else if let Some(raw) = value {
+                } else {
+                    query_trace.push((
+                        role,
+                        kind,
+                        value.is_some(),
+                        started,
+                        integer(&row["observed_ns"], started, end - 1)?,
+                    ));
+                }
+                if let Some(raw) = value {
                     need(
                         found.insert((role.to_owned(), kind.to_owned())),
                         "CL4_DUPLICATE_ARTIFACT",
@@ -1398,6 +1445,7 @@ impl Authorization {
                     )?;
                 }
             }
+            survivor_rounds(&query_trace)?;
             need(
                 found.len() == 9
                     && stages[key]["phase"] == phase
@@ -1577,10 +1625,9 @@ impl Authorization {
                 "CL4_RECEIPT_QUERY",
             )?;
             let start_call = integer(&row["started_ns"], replacement, u64::MAX)?;
-            if let Some(p) = previous {
-                need(start_call >= p + 2_000_000_000, "CL4_RECEIPT_PACING")?;
-            }
-            previous = Some(start_call);
+            let observed_call = integer(&row["observed_ns"], start_call, u64::MAX)?;
+            query_chronology(previous, start_call, observed_call)?;
+            previous = Some(observed_call);
             let body = self.artifact_call(
                 files,
                 d,
@@ -3301,6 +3348,88 @@ mod tests {
     fn good<T>(value: ScanResult<T>) -> T {
         value.unwrap_or_else(|e| panic!("PUBLIC_FIXTURE_{}", e.0))
     }
+
+    #[test]
+    fn v4_shrinking_rounds_allow_unretained_query_clock_offsets() {
+        let mut trace = Vec::new();
+        for role in SURVIVORS {
+            for kind in ["payment", "publish_vote", "reservation_certificate"] {
+                let start = 1_000_000_000 + trace.len() as u64 * 100_000_000;
+                trace.push((
+                    role,
+                    kind,
+                    !(role == "v003" && kind == "reservation_certificate"),
+                    start,
+                    start + 1,
+                ));
+            }
+        }
+        // Slot starts may be 0 and2s, with1s and50ms of pre-query work.
+        // Last pending query moves from position9 to position1 in round2.
+        trace.push((
+            "v003",
+            "reservation_certificate",
+            true,
+            2_050_000_000,
+            2_050_000_001,
+        ));
+        assert!(trace[9].3 - trace[8].3 < 2_000_000_000);
+        good(survivor_rounds(&trace));
+    }
+
+    #[test]
+    fn v4_survivor_round_order_completion_and_twelve_round_bound() {
+        let keys: Vec<_> = SURVIVORS
+            .into_iter()
+            .flat_map(|role| {
+                ["payment", "publish_vote", "reservation_certificate"]
+                    .into_iter()
+                    .map(move |kind| (role, kind))
+            })
+            .collect();
+        let valid: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .map(|(n, &(role, kind))| (role, kind, true, 2 * n as u64, 2 * n as u64 + 1))
+            .collect();
+        good(survivor_rounds(&valid));
+        for variant in 0..4 {
+            let mut bad = valid.clone();
+            match variant {
+                0 => bad.swap(0, 1),
+                1 => {
+                    bad.pop();
+                }
+                2 => bad.push(("v003", "reservation_certificate", true, 20, 21)),
+                _ => bad[1].3 = 0,
+            }
+            assert!(survivor_rounds(&bad).is_err());
+        }
+        let mut bounded = Vec::new();
+        for round in 0..12 {
+            for &(role, kind) in &keys {
+                let start = bounded.len() as u64 * 2;
+                bounded.push((role, kind, round == 11, start, start + 1));
+            }
+        }
+        good(survivor_rounds(&bounded));
+        for row in &mut bounded {
+            row.2 = false;
+        }
+        assert!(survivor_rounds(&bounded).is_err());
+    }
+
+    #[test]
+    fn v4_receipt_queries_use_retained_chronology_not_unretained_slot_gap() {
+        good(query_chronology(None, 1_000_000_000, 1_100_000_000));
+        good(query_chronology(
+            Some(1_100_000_000),
+            2_050_000_000,
+            2_100_000_000,
+        ));
+        assert!(query_chronology(Some(2_100_000_000), 2_000_000_000, 2_200_000_000).is_err());
+        assert!(query_chronology(None, 2, 1).is_err());
+    }
     fn seed() -> Value {
         json!({"schema":"cec-publication-collector-loss-fixture-result-v1","status":"PASS","action":"seed","run_id":"r","manifest_sha256":"a".repeat(64),"config_hash_hex":"b".repeat(64),"tx_id_hex":"c".repeat(64),"payment_sha256":"d".repeat(64),"payment_bytes":100,"conflicting_tx_id_hex":"e".repeat(64),"conflicting_payment_sha256":"f".repeat(64),"conflicting_payment_bytes":101,"exactly_one_overlapping_nullifier":true,"real_input_overlap_seed_evidence":true,"rc_sha256":"1".repeat(64),"rc_bytes":102,"pre_state_sha256":"2".repeat(64),"operator_signer_indexes":{"v000":0,"v001":1,"v002":2,"v003":3},"scope":"admitted_collector_loss_survivor_takeover","victim":"v001","replacement":"v002","survivors":SURVIVORS,"fixture_constructed_receipt":false,"payment_request_sha256":"3".repeat(64),"seed_reserve_operators":["v000","v001","v002"],"seed_conflicting_reserve_operator":"v003","seed_publisher":"v000","wallet_input_locks_and_exact_payments_persisted":true,"conflicting_nonoverlap_reservation_retained":true,"native_engine_started":false})
     }
@@ -3977,7 +4106,7 @@ mod tests {
             ] {
                 let mut observations = vec![];
                 for (role_index, role) in SURVIVORS.iter().enumerate() {
-                    for (kind_index, kind) in ["payment", "reservation_certificate", "publish_vote"]
+                    for (kind_index, kind) in ["payment", "publish_vote", "reservation_certificate"]
                         .iter()
                         .enumerate()
                     {
