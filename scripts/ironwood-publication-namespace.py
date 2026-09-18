@@ -482,12 +482,25 @@ class Session:
     def ready(self, control, until):
         observations = {}
         with S.deadline_scope(until):
-            for _ in range(40):
+            started = S.now_ns()
+            # Forty rounds are a request cap, not a four-second readiness
+            # timeout. Spread them over the already-declared absolute window,
+            # reserving four one-second requests plus retention slack at its end.
+            last_round = max(started, until - 4 * NS - 250_000_000)
+            for index in range(40):
+                slot = started + (last_round - started) * index // 39
+                while True:
+                    delay = (slot - S.now_ns()) / NS
+                    if delay <= 0:
+                        break
+                    time.sleep(S.remaining(min(.1, delay)))
+                S.remaining()
                 self.continuity()
                 for operator in self.run.manifest['validators']:
                     role = operator['operator_id']
                     if role in observations:
                         continue
+                    S.remaining()
                     try:
                         value = control.request(operator['api_address'], {'operation': 'get_health'}, timeout=1,
                                                 deadline_ns=until)
@@ -503,7 +516,6 @@ class Session:
                 if len(observations) == 4:
                     S.new_file(S.DIRECTORY / 'publication-native-readiness.json', S.encoded(observations), maximum=S.RESULT_LIMIT)
                     return observations
-                time.sleep(min(.1, S.remaining(.1)))
         raise Failure('PUBLICATION_NATIVE_READINESS_BOUND')
 
     def observe(self, deadlines, readiness, identities, control):
@@ -1212,7 +1224,8 @@ def entrypoint():
             'PUBLICATION_TEMPLATE_FIELDS', 'PUBLICATION_TEMPLATE_PATHS',
             'PUBLICATION_DEDICATED_SERVICE', 'PUBLICATION_SERVICE_PROBE',
             'PUBLICATION_SERVICE_FIELDS', 'PUBLICATION_SERVICE_IDENTITY_OR_BOUND',
-            'PUBLICATION_ENTRY_CHILD_CENSUS', 'PUBLICATION_HELPER_ENTRY_ONLY'}
+            'PUBLICATION_ENTRY_CHILD_CENSUS', 'PUBLICATION_HELPER_ENTRY_ONLY',
+            'PUBLICATION_NATIVE_READINESS_BOUND', 'PUBLICATION_SEEDED_RESERVATION_COUNT'}
         if type(error) is Failure and len(error.args) == 1 and type(error.args[0]) is str and error.args[0] in known:
             code = error.args[0]
         elif S is not None:
