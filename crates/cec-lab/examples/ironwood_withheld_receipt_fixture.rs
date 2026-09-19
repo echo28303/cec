@@ -81,6 +81,8 @@ fn id(s: &str) -> Result<[u8; 32]> {
 
 // Existing manifest/native wrappers are not CJ serialization. Reject duplicate
 // keys before selecting public fields; never lose a duplicate through Value.
+// Their command-accounting metadata may contain finite decimal durations.
+// This parser does not change typed Job fields or canonical protocol decoders.
 struct Unique(Value);
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
@@ -101,6 +103,11 @@ impl<'de> Deserialize<'de> for Unique {
             }
             fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Unique, E> {
                 Ok(Unique(v.into()))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Unique, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|number| Unique(Value::Number(number)))
+                    .ok_or_else(|| E::custom("nonfinite wrapper number"))
             }
             fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Unique, E> {
                 Ok(Unique(v.into()))
@@ -768,10 +775,64 @@ mod tests {
         swap_guard().unwrap();
     }
     #[test]
+    fn non_cj_manifest_duration_metadata_is_accepted() {
+        // Public counterexample for real initializer command accounting, not
+        // protocol/CJ bytes and not retained private run values.
+        let minimal = unique(br#"{"commands":[{"duration_seconds":0.25}]}"#)
+            .expect("finite non-CJ command duration must parse");
+        assert_eq!(minimal["commands"][0]["duration_seconds"], json!(0.25));
+        let manifest = json!({
+            "schema":"cec-lab-manifest-v0",
+            "commands":(0..20).map(|_| json!({"duration_seconds":0.25,"exit_code":0})).collect::<Vec<_>>(),
+            "nested_public_metadata":{"seconds":1.5,"sample":0,"ok":true}
+        });
+        let raw = serde_json::to_vec(&manifest).unwrap();
+        assert_eq!(unique(&raw).unwrap(), manifest);
+    }
+    #[test]
+    fn non_cj_nonfinite_overflow_and_duplicate_metadata_are_refused() {
+        for raw in [
+            br#"{"seconds":NaN}"#.as_slice(),
+            br#"{"seconds":Infinity}"#,
+            br#"{"seconds":-Infinity}"#,
+            br#"{"seconds":1e400}"#,
+            br#"{"seconds":-1e400}"#,
+            br#"{"seconds":0.25,"seconds":0.5}"#,
+            br#"{"commands":[{"duration_seconds":0.25,"duration_seconds":0.5}]}"#,
+            br#"{"seconds":0.25} trailing"#,
+        ] {
+            assert_eq!(unique(raw).unwrap_err(), "UNIQUE_JSON");
+        }
+    }
+    #[test]
+    fn wrapper_floats_do_not_relax_typed_job_fields() {
+        let job = json!({
+            "schema":"cec-offline-formed-receipt-job-v1","run_id":"11".repeat(16),
+            "run_path":"/public/run","config_hash_hex":"22".repeat(32),
+            "profile_id_hex":"33".repeat(32),"input_directory":"/public/input",
+            "manifest_sha256":"44".repeat(32),"genesis_sha256":"55".repeat(32),
+            "helper_sha256":"66".repeat(32),
+            "observer":{"path":"/public/observer","sha256":"77".repeat(32),"bytes":1},
+            "payment_sha256":"88".repeat(32),"rc_sha256":"99".repeat(32),
+            "publish_votes":[],"output_directory":"/public/output"
+        });
+        assert!(serde_json::from_value::<Job>(job.clone()).is_ok());
+        for bytes in [json!(0.25), json!(1.0), json!(-1), json!(true)] {
+            let mut bad = job.clone();
+            bad["observer"]["bytes"] = bytes;
+            assert!(serde_json::from_value::<Job>(bad).is_err());
+        }
+        let mut bad = job.clone();
+        bad["observer"]["extra"] = json!(0.25);
+        assert!(serde_json::from_value::<Job>(bad).is_err());
+        let mut bad = job;
+        bad["duration_seconds"] = json!(0.25);
+        assert!(serde_json::from_value::<Job>(bad).is_err());
+    }
+    #[test]
     fn duplicate_json_unknown_job_fields_and_paths_refused() {
         assert!(unique(br#"{"a":{"b":1,"b":2}}"#).is_err());
         assert!(unique(br#"{"a":1,"a":2}"#).is_err());
-        assert!(unique(br#"{"a":1.5}"#).is_err());
         assert!(
             serde_json::from_slice::<VoteInput>(br#"{"file":"vote-0.bin","sha256":"x","extra":1}"#)
                 .is_err()
@@ -891,6 +952,7 @@ mod tests {
         };
         let manifest=serde_json::to_vec(&json!({"schema":"cec-lab-manifest-v0","run_id":j.run_id,"canonical_path":j.run_path,
             "mode":"cec","config_hash_hex":j.config_hash_hex,"profile_id_hex":j.profile_id_hex,"engine_genesis_sha256":j.genesis_sha256,
+            "commands":(0..20).map(|_|json!({"duration_seconds":0.25,"exit_code":0})).collect::<Vec<_>>(),
             "binaries":{"helper":{"sha256":j.observer.sha256}},"validators":ledger.descriptor().members().iter().map(|m|json!({
             "cec_public_key_hex":hex::encode(m.cec_public_key),"comet_public_key_hex":hex::encode(m.comet_public_key)})).collect::<Vec<_>>() })).unwrap();
         j.manifest_sha256 = sha(&manifest);
