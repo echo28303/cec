@@ -3087,6 +3087,21 @@ def compose_topology(entry, namespace, freeze):
             if coordinator.forwarders:
                 try:final['forwarders'] = S.forwarders_stop(coordinator.forwarders)
                 except BaseException as error:primary = secondary(primary,error)
+        if collected is not None:
+            # Successful collection has finished every holder operation. Use
+            # their ordinary stop protocol before generic failure cleanup;
+            # SIGTERM makes a waiting holder report OPERATOR_STOPPED/exit1.
+            for role,item in holders.items():
+                try:
+                    need(role in S.ROLES and item['record']['label'] == 'holder-'+role,
+                         'F01_ENTRY_HOLDER_IDENTITY')
+                    need(S.call(item,'stop',min(3,S.remaining(3,True))) == {'status':'STOPPED'},
+                         'F01_ENTRY_HOLDER_STOP')
+                    S.reap(item,time.monotonic()+S.remaining(3,True))
+                    terminal_identity(item,os.getpid(),item['record']['argv'])
+                except BaseException as error:
+                    primary = secondary(primary,error)
+                    final['secondary_failures'].append('HOLDER_CLOSEOUT_FAILED')
         try:
             final['children'] = S.close_all()
             need(all(r.get('reaped') and r.get('identity_absent') and not r.get('cleanup_error')
