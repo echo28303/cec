@@ -8,6 +8,8 @@ It is a closed-loop experiment, with no invented arrival or drain measurements.
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
+import json
 import re
 
 
@@ -21,8 +23,10 @@ def require(ok, code):
 
 
 def validate_workload(value):
-    require(type(value) is dict and set(value) == {'schema', 'actions'}
-            and value['schema'] == 'cec-closed-loop-workload-v0'
+    require(type(value) is dict and (
+            set(value) == {'schema', 'actions'} and value['schema'] == 'cec-closed-loop-workload-v0'
+            or set(value) == {'schema', 'actions', 'drain_seconds'} and value['schema'] == 'cec-closed-loop-workload-v1'
+            and type(value['drain_seconds']) is int and 1 <= value['drain_seconds'] <= 120)
             and type(value['actions']) is list and 2 <= len(value['actions']) <= 16,
             'SEQUENTIAL_WORKLOAD_SCHEMA')
     measured, warmup = False, 0
@@ -47,7 +51,8 @@ def validate_workload(value):
             require(action['sender'] == value['actions'][prior]['recipient'],
                     'SEQUENTIAL_DEPENDENCY_WALLET')
     require(measured and warmup > 0, 'SEQUENTIAL_WARMUP_AND_MEASUREMENT_REQUIRED')
-    return {'schema': 'cec-wallet-end-to-end-plan-v1', 'planned_actions': len(value['actions']),
+    return {'schema': ('cec-wallet-end-to-end-plan-v2' if value['schema'] == 'cec-closed-loop-workload-v1'
+                       else 'cec-wallet-end-to-end-plan-v1'), 'planned_actions': len(value['actions']),
             'warmup_actions': warmup, 'measured_actions': len(value['actions']) - warmup}
 
 
@@ -84,6 +89,8 @@ def prepare(common, lab, run, directory, workload, kind):
             'output_directory': str(directory / 'driver'), 'poll_interval_ms': 1000,
             'max_polls_per_action': 120, 'artifact_timeout_ms': 2000,
             'max_exact_retries': 2, 'actions': actions}
+    if counts['schema'] == 'cec-wallet-end-to-end-plan-v2':
+        plan['drain_seconds'] = workload['drain_seconds']
     path = private / 'driver-plan.json'
     lab.write_new(path, lab.encoded(plan))
     return path, counts
@@ -189,16 +196,31 @@ def load_freezes(args, run, supervisor):
             'binary_sha256': args.driver_sha256, 'source_sha256': driver['source_sha256']}}
 
 
-def validate_trace(directory, run, hashes, freezes, supervisor, summary):
+def held_json(B, path, maximum, expected=None):
+    """V2: hash and decode the same bounded stable bytes, never a re-encoding."""
+    require(B.regular(path, True).st_size <= maximum, 'SEQUENTIAL_DRAIN_INPUT_BOUND')
+    wanted = expected if expected is not None else B.sha(path)
+    raw = B.reviewed_source(path, wanted)
+    require(len(raw) <= maximum, 'SEQUENTIAL_DRAIN_INPUT_BOUND')
+    value = json.loads(raw, object_pairs_hook=B.pairs,
+        parse_constant=lambda _: (_ for _ in ()).throw(Failure('SEQUENTIAL_JSON_NUMBER')))
+    return value, hashlib.sha256(raw).hexdigest()
+
+
+def validate_trace(directory, run, hashes, freezes, supervisor, summary, *, drain_validator=None):
     B, H = supervisor, summary
     path = directory / 'private/driver-plan.json'
     require(B.sha(path) == hashes['wrapper_sha256'] == hashes['reference_sha256'], 'SEQUENTIAL_PLAN_CHANGED')
     plan = B.read_json(path, 65536, True)
     trace_path = directory / 'driver/trace.json'
     trace = B.read_json(trace_path, B.MAX_PUBLIC_JSON, True)
+    trace_sha = None
+    if plan.get('schema') == 'cec-wallet-end-to-end-plan-v2':
+        plan, _ = held_json(B, path, 65536, hashes['wrapper_sha256'])
+        trace, trace_sha = held_json(B, trace_path, 16 * 1024**2)
     require(trace.get('provenance') == freezes['expected_trace_provenance'], 'SEQUENTIAL_TRACE_PROVENANCE')
     require(plan['run_id'] == run.manifest['run_id'] and plan['run_manifest_sha256'] == run.manifest_hash
-            and plan['schema'] == 'cec-wallet-end-to-end-plan-v1'
+            and plan['schema'] in ('cec-wallet-end-to-end-plan-v1', 'cec-wallet-end-to-end-plan-v2')
             and plan['output_directory'] == str(directory / 'driver')
             and plan['run_directory'] == str(run.path), 'SEQUENTIAL_PLAN_CONTEXT')
     require(type(trace.get('actions')) is list and len(trace['actions']) == len(plan['actions']),
@@ -214,11 +236,28 @@ def validate_trace(directory, run, hashes, freezes, supervisor, summary):
         'warmup_actions': sum(a['sample'] == 'warmup' for a in plan['actions']),
         'measured_actions': sum(a['sample'] == 'measured' for a in plan['actions'])}
     H.validate_trace(trace, run.manifest, run.manifest_hash, context, freezes['sequential_build'])
-    return {'schema': 'cec-sequential-driver-observation-v1', 'state': trace['state'],
+    result = {'schema': 'cec-sequential-driver-observation-v1', 'state': trace['state'],
         'planned_actions': len(plan['actions']),
         'warmup_actions': sum(a['sample'] == 'warmup' for a in trace['actions']),
         'measured_actions': sum(a['sample'] == 'measured' for a in trace['actions']),
-        'trace_sha256': B.sha(trace_path), 'plan_sha256': hashes['wrapper_sha256'],
+        'trace_sha256': trace_sha if trace_sha is not None else B.sha(trace_path), 'plan_sha256': hashes['wrapper_sha256'],
         'populations': {sample: H.population(trace['actions'], sample) for sample in ('warmup', 'measured')},
         'scope': 'Closed-loop E2E actions in one Rust monotonic origin; exact native verification is performed by the frozen driver. '
                  'Open-loop rate, queue growth and separate drain duration are not measured by this adapter.'}
+    if plan['schema'] == 'cec-wallet-end-to-end-plan-v2':
+        require(drain_validator is not None, 'SEQUENTIAL_DRAIN_VALIDATOR_REQUIRED')
+        drain_path = directory / 'driver/drain.json'
+        drain, drain_sha = held_json(B, drain_path, 16 * 1024**2)
+        validated = drain_validator.validate(drain, trace, plan,
+            plan_sha256=hashes['wrapper_sha256'], trace_sha256=result['trace_sha256'],
+            manifest=run.manifest, manifest_sha256=run.manifest_hash,
+            build=freezes['sequential_build'], summary=H)
+        require(B.sha(drain_path) == drain_sha and B.sha(trace_path) == result['trace_sha256']
+                and B.sha(path) == hashes['wrapper_sha256'], 'SEQUENTIAL_DRAIN_INPUT_CHANGED')
+        state = 'PASS' if trace['state'] == 'PASS' and validated['collection_state'] == 'COLLECTION_COMPLETE' else 'INCOMPLETE'
+        result.update(schema='cec-sequential-driver-observation-v2', state=state,
+            expected_driver_exit_code=0 if state == 'PASS' else 1,
+            original_trace_state=trace['state'], drain_sha256=drain_sha, drain=validated,
+            scope='Original action outcomes remain immutable; separate bounded drain collection and target resolution. '
+                  'Resources cover the whole driver child, including actions and drain; no network-wide drain or phase resource claim.')
+    return result

@@ -24,6 +24,7 @@ V = module('sequential_contract', ROOT / 'scripts/cec-bench-sequential.py')
 B = module('sequential_existing_resources', ROOT / 'scripts/cec-bench-concurrent.py')
 F = module('sequential_public_trace', ROOT / 'crates/cec-lab/tests/benchmark_summary.py')
 CF = module('sequential_public_build', ROOT / 'crates/cec-lab/tests/concurrent_supervisor.py')
+DF = module('sequential_public_drain', ROOT / 'crates/cec-lab/tests/sequential_drain.py')
 
 
 def workload():
@@ -61,6 +62,93 @@ class Fixture:
 
 
 class SequentialContract(unittest.TestCase):
+    def test_v1_workload_generates_v2_plan_only_with_explicit_bound(self):
+        with tempfile.TemporaryDirectory(prefix='cec-public-sequential-') as tmp:
+            f = Fixture(Path(tmp)); w = workload()
+            w.update(schema='cec-closed-loop-workload-v1', drain_seconds=30)
+            path, counts = V.prepare(f, f.lab, f, f.directory, w, 'real_wallet')
+            plan = json.loads(path.read_bytes())
+            self.assertEqual(plan['schema'], 'cec-wallet-end-to-end-plan-v2')
+            self.assertEqual(plan['drain_seconds'], 30)
+            self.assertEqual(counts['measured_actions'], 2)
+            self.assertEqual(plan['actions'][2]['depends_on'], 1)
+
+    def test_drain_workload_strict_versions_and_bounds(self):
+        for bad in (None, True, False, 0, 121, '30', 1.0):
+            w = workload(); w.update(schema='cec-closed-loop-workload-v1', drain_seconds=bad)
+            with self.subTest(bad=bad), self.assertRaises(V.Failure): V.validate_workload(w)
+        w = workload(); w['drain_seconds'] = 30
+        with self.assertRaises(V.Failure): V.validate_workload(w)
+        w = workload(); w['schema'] = 'cec-closed-loop-workload-v1'
+        with self.assertRaises(V.Failure): V.validate_workload(w)
+        for bound in (1, 120):
+            w = workload(); w.update(schema='cec-closed-loop-workload-v1', drain_seconds=bound)
+            self.assertEqual(V.validate_workload(w)['schema'], 'cec-wallet-end-to-end-plan-v2')
+
+    def drain_fixture(self, tmp, pending=False, kind=None):
+        run, directory, plan, trace, wp, wt, freeze = self.trace_fixture(tmp)
+        d, actual, p, _, _, _ = DF.fixture('cec', pending)
+        if kind is not None: DF.observed((d, actual, p, None, None, None), kind)
+        trace.clear(); trace.update(actual)
+        plan.update(schema='cec-wallet-end-to-end-plan-v2', drain_seconds=1)
+        for i,a in enumerate(plan['actions']):
+            a.update(sender_config=str(run.path / f's{i}.json'),recipient_config=str(run.path / f'r{i}.json'),
+                     request_file=str(run.path / f'p{i}.json'))
+        wt(); hashes=wp()
+        d['original_plan_sha256']=hashes['wrapper_sha256']
+        d['original_trace_sha256']=B.sha(directory / 'driver/trace.json')
+        path=directory / 'driver/drain.json'
+        path.write_text(json.dumps(d)); path.chmod(0o600)
+        return run,directory,hashes,freeze,d
+
+    def test_v2_authenticates_drain_and_exposes_separate_states(self):
+        for pending,kind in ((False,None),(True,'resolved'),(True,'unknown'),(True,'failure')):
+            with self.subTest(pending=pending,kind=kind), tempfile.TemporaryDirectory(prefix='cec-public-drain-') as tmp:
+                run,d,h,f,drain=self.drain_fixture(tmp,pending,kind)
+                result=V.validate_trace(d,run,h,f,B,F.summary,drain_validator=DF.D)
+                self.assertEqual(result['schema'],'cec-sequential-driver-observation-v2')
+                self.assertEqual(result['state'],'INCOMPLETE' if pending else 'PASS')
+                self.assertEqual(result['expected_driver_exit_code'],int(pending))
+                self.assertEqual(result['drain']['collection_state'],drain['state'])
+                self.assertEqual(result['drain_sha256'],B.sha(d/'driver/drain.json'))
+                self.assertNotIn('failure_code',repr(result['drain']['public_drain']))
+
+    def test_v2_refuses_missing_malformed_or_untrusted_drain_even_original_pass(self):
+        for defect in ('missing','malformed','wrong-trace','missing-validator','symlink','duplicate'):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory(prefix='cec-public-drain-') as tmp:
+                run,d,h,f,drain=self.drain_fixture(tmp)
+                path=d/'driver/drain.json'
+                validator=DF.D
+                if defect=='missing': path.unlink()
+                elif defect=='malformed': path.write_text('{}')
+                elif defect=='wrong-trace':
+                    drain['original_trace_sha256']='0'*64;path.write_text(json.dumps(drain))
+                elif defect=='missing-validator': validator=None
+                elif defect=='symlink':
+                    target=d/'driver/public-drain.json';path.rename(target);path.symlink_to(target)
+                elif defect=='duplicate': path.write_text('{"schema":1,"schema":2}')
+                with self.assertRaises((V.Failure,B.Failure,DF.D.Invalid,FileNotFoundError)):
+                    V.validate_trace(d,run,h,f,B,F.summary,drain_validator=validator)
+
+    def test_v2_preserves_raw_hash_not_reserialized_hash(self):
+        with tempfile.TemporaryDirectory(prefix='cec-public-drain-') as tmp:
+            run,d,h,f,drain=self.drain_fixture(tmp)
+            trace=d/'driver/trace.json';trace.write_bytes(b'\n'+trace.read_bytes()+b'\n')
+            drain['original_trace_sha256']=B.sha(trace)
+            (d/'driver/drain.json').write_text(json.dumps(drain))
+            result=V.validate_trace(d,run,h,f,B,F.summary,drain_validator=DF.D)
+            self.assertEqual(result['trace_sha256'],drain['original_trace_sha256'])
+
+    def test_v2_late_input_mutation_refused(self):
+        with tempfile.TemporaryDirectory(prefix='cec-public-drain-') as tmp:
+            run,d,h,f,drain=self.drain_fixture(tmp)
+            def changed(*args,**kwargs):
+                value=DF.D.validate(*args,**kwargs)
+                (d/'driver/trace.json').write_text('{}')
+                return value
+            with self.assertRaisesRegex(V.Failure,'SEQUENTIAL_DRAIN_INPUT_CHANGED'):
+                V.validate_trace(d,run,h,f,B,F.summary,drain_validator=SimpleNamespace(validate=changed))
+
     def test_chain_preserves_dependency_and_private_request(self):
         with tempfile.TemporaryDirectory(prefix='cec-public-sequential-') as tmp:
             f = Fixture(Path(tmp))
