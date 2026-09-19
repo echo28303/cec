@@ -410,6 +410,13 @@ class CoordinatorTests(unittest.TestCase):
             self.assertTrue(all(r['terminal']=='EXIT_OBSERVED' and r['exit_code']==0 for r in rows))
             self.assertTrue(all(('native_signing_state_after_stop' in r)==(r['kind']=='engine') for r in rows))
 
+    def test_node_stop_rejects_live_engine_before_signaling_nodes(self):
+        with self.eight_retained_stop_children() as (value,run,guards):
+            with self.assertRaises(F.Failure):
+                value.stop_group('node',S.now_ns()+3*F.NS)
+            self.assertTrue(all(i['record']['signals']==[] for i in value.items))
+            self.assertEqual(guards,[])
+
     def test_guard_failure_persists_observations_and_preserves_primary_on_save_failure(self):
         for fail_save in (False,True):
             with self.subTest(fail_save=fail_save),self.eight_retained_stop_children() as (value,run,guards):
@@ -450,7 +457,7 @@ class CoordinatorTests(unittest.TestCase):
 if __name__=='__main__':
     assert os.sched_getaffinity(0)==set(range(16,20))
     suite=unittest.defaultTestLoader.loadTestsFromTestCase(CoordinatorTests)
-    assert suite.countTestCases()==31
+    assert suite.countTestCases()==32
     result=unittest.TextTestRunner(verbosity=2).run(suite)
     print(json.dumps({'schema':'cec-f01-public-coordinator-test-census-v1','tests':result.testsRun,'children':CHILDREN},sort_keys=True))
     raise SystemExit(0 if result.wasSuccessful() and not result.skipped else 1)
