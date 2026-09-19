@@ -28,6 +28,9 @@ mod collector_loss_namespace;
 #[path = "privacy_scan_formed_withholding_namespace.rs"]
 mod formed_withholding_namespace;
 
+#[path = "backlog_workload_value_tests.rs"]
+mod backlog_workload_values;
+
 #[path = "workload_value_tests.rs"]
 mod workload_values;
 
