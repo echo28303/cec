@@ -39,9 +39,9 @@ MAX_CONTROL_CALLS = 4*4096+4*120+4*40+4
 MAX_CONTROL_BYTES = 2*1024**3
 MAX_FORMER_TRACE_FILES = 128
 MAX_FORMER_TRACE_BYTES = 8*1024**2
-FORMER_FREEZE_SHA256 = 'bcb63d541586d818ae7ceb7bc859d5a69c59df5e70b555c01fd96207e689c521'
-FORMER_IMAGE_SHA256 = 'a70fd038e90aff522e2d37bc3d811eb2e5760dd499f1a29465cedd7cdaa16f19'
-FORMER_IMAGE_BYTES = 499134912
+FORMER_FREEZE_SHA256 = '3ccd7950a1b57b1e29c15998a0b043b8765da37cf7a612398482cc8accebaff3'
+FORMER_IMAGE_SHA256 = '7f1589b06ed2be22b431163fcbd9e8059b432629a7bcef5e34882a44ca272e6d'
+FORMER_IMAGE_BYTES = 498993528
 FORMER_OBSERVER_SHA256 = '3b3219ad0ceb314f2bb0823cfaf0000aebfae57c2621e084727bed252fb2cf79'
 SELF = Path(__file__).resolve()
 # Actual component evidence, accepted separately before this narrow pin delta.
@@ -682,7 +682,7 @@ class RetainedFormation:
              and freeze['former_image']['bytes'] == FORMER_IMAGE_BYTES
              and freeze['former_qualification_sha256'] == FORMER_FREEZE_SHA256,
              'F01_FORMER_JOB_CONTEXT')
-        qualification = S.REPO.parent/'cec-support/evidence/ironwood-migration/qualification-01/formed-receipt-qualified-freeze-02.json'
+        qualification = S.REPO.parent/'cec-support/evidence/ironwood-migration/qualification-01/formed-receipt-qualified-freeze-03.json'
         need(sha(S.read(qualification,2*1024**2,False)) == FORMER_FREEZE_SHA256, 'F01_FORMER_QUALIFICATION')
         fields(job['observer'],'path sha256 bytes')
         need(job['observer']['sha256'] == FORMER_OBSERVER_SHA256
