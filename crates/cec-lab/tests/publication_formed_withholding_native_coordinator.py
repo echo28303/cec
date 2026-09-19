@@ -362,6 +362,73 @@ class CoordinatorTests(unittest.TestCase):
                     CHILDREN.append({k:item['record'][k] for k in ('pid','start_ticks','exit_code','reaped','identity_absent','signals')})
             finally:S.close_all()
 
+    @contextlib.contextmanager
+    def eight_retained_stop_children(self):
+        with O.environment() as (run,__,d):
+            S.CONTRACT.child_limit=16;value=subject();value.items=[];value.run=run
+            guard_calls=[];run.fail_save=False
+            def save(rows):
+                if run.fail_save:raise OSError('synthetic process-record storage failure')
+                path=run.path/'processes.json';path.chmod(0o600);path.write_bytes(F.encoded({'processes':rows}))
+            def guard(row):
+                # Public synthetic metadata models the actual lab method's
+                # documented mutation, not a native signing-history witness.
+                guard_calls.append({'operator':row['operator'],
+                    'all_stopped':all(i['record']['reaped'] for i in value.items)})
+                row['native_signing_state_after_stop']={'state_sha256':H(8)}
+            run.save_processes=save;run.guard_stopped=guard
+            program='import signal,time\nsignal.signal(signal.SIGTERM,lambda *_:exit(0))\nprint("{\\"ready\\":true}",flush=True)\nwhile True:time.sleep(.01)\n'
+            try:
+                for kind in ('node','engine'):
+                    for role in F.ROLES:
+                        argv=[sys.executable,'-I','-B','-c',program]
+                        item=S.retain(role+'-'+kind,argv,interactive=True)
+                        self.assertEqual(item['line'].receive(2),{'ready':True})
+                        item['record']['actual_argv']=argv
+                        item['native_record']={'operator':role,'kind':kind,'pid':item['child'].pid,
+                            'start_ticks':str(item['record']['start_ticks']),'argv':argv,'terminal':None}
+                        value.items.append(item)
+                save([i['native_record'] for i in value.items])
+                yield value,run,guard_calls
+            finally:
+                S.close_all()
+                for item in value.items:
+                    CHILDREN.append({k:item['record'][k] for k in ('pid','start_ticks','exit_code','reaped','identity_absent','signals')})
+
+    def test_real_engine_then_node_stop_persists_guard_metadata(self):
+        with self.eight_retained_stop_children() as (value,run,guards):
+            value.stop_group('engine',S.now_ns()+3*F.NS)
+            # Original F05 fails here with FOREIGN_OR_CHANGED_PROCESS_RECORD:
+            # guard_stopped mutated memory after the earlier disk save.
+            S.persisted_owned(run,value.items)
+            self.assertEqual(guards,[])
+            value.stop_group('node',S.now_ns()+3*F.NS)
+            S.persisted_owned(run,value.items)
+            self.assertEqual([g['operator'] for g in guards],list(F.ROLES))
+            self.assertTrue(all(g['all_stopped'] for g in guards))
+            rows=run.processes()
+            self.assertTrue(all(r['terminal']=='EXIT_OBSERVED' and r['exit_code']==0 for r in rows))
+            self.assertTrue(all(('native_signing_state_after_stop' in r)==(r['kind']=='engine') for r in rows))
+
+    def test_guard_failure_persists_observations_and_preserves_primary_on_save_failure(self):
+        for fail_save in (False,True):
+            with self.subTest(fail_save=fail_save),self.eight_retained_stop_children() as (value,run,guards):
+                value.stop_group('engine',S.now_ns()+3*F.NS)
+                original=OSError('synthetic stopped-guard failure')
+                guard=run.guard_stopped
+                def failing(row):
+                    guard(row);run.fail_save=fail_save;raise original
+                run.guard_stopped=failing
+                with self.assertRaises(OSError) as raised:
+                    value.stop_group('node',S.now_ns()+3*F.NS)
+                self.assertIs(raised.exception,original)
+                self.assertTrue(all(i['record']['reaped'] and i['record']['exit_code']==0 for i in value.items))
+                if fail_save:
+                    self.assertEqual(original.cec_formed_secondary_failures,('CLEANUP_OR_EVIDENCE_FAILED',))
+                else:
+                    S.persisted_owned(run,value.items)
+                    self.assertTrue(any('native_signing_state_after_stop' in r for r in run.processes()))
+
     def test_real_retained_sigterm_child_and_old_native_join_counterexample(self):
         with O.environment() as (run,__,d):
             S.CONTRACT.child_limit=8
@@ -383,7 +450,7 @@ class CoordinatorTests(unittest.TestCase):
 if __name__=='__main__':
     assert os.sched_getaffinity(0)==set(range(16,20))
     suite=unittest.defaultTestLoader.loadTestsFromTestCase(CoordinatorTests)
-    assert suite.countTestCases()==29
+    assert suite.countTestCases()==31
     result=unittest.TextTestRunner(verbosity=2).run(suite)
     print(json.dumps({'schema':'cec-f01-public-coordinator-test-census-v1','tests':result.testsRun,'children':CHILDREN},sort_keys=True))
     raise SystemExit(0 if result.wasSuccessful() and not result.skipped else 1)
