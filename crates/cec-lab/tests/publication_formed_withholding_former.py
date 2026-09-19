@@ -118,7 +118,7 @@ class FormerTests(unittest.TestCase):
         freeze = {'former_image':{'path':'/public/former'},'tracer_image':{'path':'/public/strace'},'formation_job_sha256':H(1)}
         argv,tracer = F.former_argv(freeze,Path('/public/client'))
         self.assertEqual(argv,['/public/former','--job','/public/client/former-job.json','--job-sha256',H(1)])
-        self.assertEqual(tracer,['/public/strace','-ff','-qq','-s','4096','-e','trace=process',
+        self.assertEqual(tracer,['/public/strace','-ff','-q','-a','0','-s','4096','-e','trace=process',
             '-o','/public/client/former-trace/process',*argv])
 
     def test_actual_tracer_retains_required_exit_records(self):
@@ -137,16 +137,27 @@ class FormerTests(unittest.TestCase):
             self.assertEqual(len(files),1)
             records = F.trace_records(files[0].read_bytes())
             self.assertEqual(records[-1][0],'+++ exited with 0 +++')
+            self.assertIn('exit_group(0) = ?',[line for line,_ in records])
+            self.assertEqual(F.trace_exec(records[0][0])[0],'/usr/bin/true')
             self.assertFalse(Path('/proc',files[0].suffix[1:]).exists())
             # The original double-quiet configuration must remain a failing
             # evidence source; do not invent or normalize its missing terminal.
             old = list(tracer);old[2] = '-qq'
-            old[8] = str(root/'former-trace/old')
+            old[old.index('-o')+1] = str(root/'former-trace/old')
             result = subprocess.run(old,capture_output=True,timeout=5)
             self.assertEqual((result.returncode,result.stdout,result.stderr),(0,b'',b''))
             files = list((root/'former-trace').glob('old.*'))
             self.assertEqual(len(files),1)
             self.assertNotIn(b'+++ exited with 0 +++',files[0].read_bytes())
+            self.assertFalse(Path('/proc',files[0].suffix[1:]).exists())
+            padded = list(tracer)
+            index = padded.index('-a');del padded[index:index+2]
+            padded[padded.index('-o')+1] = str(root/'former-trace/padded')
+            result = subprocess.run(padded,capture_output=True,timeout=5)
+            self.assertEqual((result.returncode,result.stdout,result.stderr),(0,b'',b''))
+            files = list((root/'former-trace').glob('padded.*'))
+            self.assertEqual(len(files),1)
+            self.assertNotIn(b'exit_group(0) = ?\n',files[0].read_bytes())
             self.assertFalse(Path('/proc',files[0].suffix[1:]).exists())
 
     def test_pidfd_cleanup_never_calls_pid_kill_or_wait4(self):

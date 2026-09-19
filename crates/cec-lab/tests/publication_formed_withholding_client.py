@@ -99,7 +99,7 @@ class Fixture:
                 'identity_observation_sha256':H(100),'exec_record_sha256':H(101),'exit_record_sha256':H(102)}}
         complete['tracer']={'pid':987654322,'start_ticks':1,'parent_pid':p['parent']['pid'],
             'image_path':f['tracer']['path'],'image_sha256':f['tracer']['sha256'],
-            'argv':[f['tracer']['path'],'-ff','-qq','-s','4096','-e','trace=process','-o',
+            'argv':[f['tracer']['path'],'-ff','-q','-a','0','-s','4096','-e','trace=process','-o',
                     p['directory']['path']+'/former-trace/process',*complete['former']['argv']],
             'exit_code':0,'reaped':True,'identity_absent':True}
         if change_completion:

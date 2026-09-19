@@ -104,7 +104,7 @@ def real_case(directory, strict, completed=False):
         (case/'trace').mkdir(mode=0o700)
         release_read, release_write = os.pipe2(os.O_CLOEXEC)
         argv = [str(directory/'python3.12'), '-I', '-B', '-c', HANDSHAKE, str(release_read), duration]
-        tracer_argv = [str(directory/'strace'), '-ff', '-qq', '-s', '4096', '-e', 'trace=process',
+        tracer_argv = [str(directory/'strace'), '-ff', '-q', '-a', '0', '-s', '4096', '-e', 'trace=process',
                        '-o', str(case/'trace/process'), *argv]
         tracer_fd, _ = E.verified_executable(tracer_argv[0], TRACER_PIN, time.monotonic()+5)
         image_fd, image = E.verified_executable(argv[0], context['python_sha256'], time.monotonic()+5)

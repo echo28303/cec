@@ -462,7 +462,7 @@ def formation(root, p, used_children):
          and number(child['observed_ns']) and complete['started_ns'] <= child['observed_ns'] <= complete['finished_ns']
          and all(digest(child[k]) for k in ('identity_observation_sha256', 'exec_record_sha256', 'exit_record_sha256')),
          'FORMER_TRACE_TERMINAL')
-    need(tracer['argv'] == [f['tracer']['path'], '-ff', '-qq', '-s', '4096', '-e', 'trace=process',
+    need(tracer['argv'] == [f['tracer']['path'], '-ff', '-q', '-a', '0', '-s', '4096', '-e', 'trace=process',
          '-o', p['directory']['path']+'/former-trace/process', *child['argv']], 'TRACER_COMMAND')
     pair = (tracer['pid'], tracer['start_ticks'])
     need(pair not in used_children and (child['pid'], child['start_ticks']) not in {*used_children, pair},

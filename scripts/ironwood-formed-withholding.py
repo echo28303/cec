@@ -53,7 +53,7 @@ F01_CLIENT_QUALIFICATION_SHA256 = '6e57a6bcb1631b8eb60d7f512d00d04eccae0b0dc220c
 # Exact independently tested source bytes; never learned from runtime input.
 ENTRY_DEPENDENCIES = {
     'ironwood-native-namespace-smoke.py':'46a206e1c68a7dc1721c082e43d722da2b436eb1d87f55808248f289835a974e',
-    'cec-formed-withholding-client.py':'1ec044bd3900fe034058f3a09f2bd396c4becae92c093d993ea6d8256db8f4cf',
+    'cec-formed-withholding-client.py':'ed460f82ef4cae495567fb40e59febb2ffd6f2e46e39405fb08169ed14a531f6',
 }
 S = None
 FIXTURE_TAG = 'cec-publication-formed-withholding-fixture-v1'
@@ -390,7 +390,9 @@ def former_argv(freeze, root, *, sealed_job_sha256=None):
         pin = freeze['formation_job_sha256']
     job = [freeze['former_image']['path'],'--job',str(root/'former-job.json'),
            '--job-sha256',pin]
-    tracer = [freeze['tracer_image']['path'],'-ff','-qq','-s','4096','-e','trace=process',
+    # Retain ordinary terminal records and disable column padding so the locked
+    # trace grammar sees the exact process records it authenticates.
+    tracer = [freeze['tracer_image']['path'],'-ff','-q','-a','0','-s','4096','-e','trace=process',
               '-o',str(root/'former-trace/process'),*job]
     return job,tracer
 
