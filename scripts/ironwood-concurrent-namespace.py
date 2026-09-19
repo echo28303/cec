@@ -22,9 +22,11 @@ import time
 import types
 
 SELF = Path(__file__).resolve()
-BASE_SHA = '961a8cd1c961b029cde757cafa4f969c2e04b331f1ffdde28de210bb9e27a61d'
+BASE_SHA = 'dae491336e9e8fb31559fba59ee837d6499ad0cc4d1c16e8348d444398c817e1'
 PINS = {
-    'cec-bench-sequential.py': '00decfc4961a6c873299ef6225e68410557a260c2585189e351d7c569b847450',
+    # Reviewed f7140e8 component; native freezes remain separately required.
+    'cec-sequential-drain.py': '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321',
+    'cec-bench-sequential.py': '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134',
     'cec-benchmark-summary.py': '4ea8e0935b0580beafc7280418241ee4be784abbf7f370e5eecd98f3458ecae2',
     'cec-bench-concurrent.py': '827c35433708eba6b5acb820fce1e18a7fb9306e31bf2243b8cbafbe226254c7',
     'cec-bench-closed-loop.py': 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8',
@@ -40,7 +42,7 @@ PINS = {
 FINAL_WORK_RESERVE_NS = 200 * 10**9
 SNAPSHOT_NS = 30 * 10**9
 MODULES = {}
-S = B = C = T = N = P = H = V = J = None
+S = B = C = T = N = P = H = V = J = D = None
 
 
 class Refused(Exception):
@@ -102,7 +104,7 @@ def load(name, expected):
 
 
 def bootstrap():
-    global S, B, C, T, N, P, H, V, J
+    global S, B, C, T, N, P, H, V, J, D
     S = load('ironwood-native-namespace-smoke.py', BASE_SHA)
     os.environ['CEC_LAB_REPOSITORY'] = str(S.REPO)
     B, C, T, N, P, H = [load(name, PINS[name]) for name in (
@@ -110,6 +112,7 @@ def bootstrap():
         'cec-bench-network.py', 'cec-bench-network-producer.py', 'cec-bench-network-hook.py')]
     V = load('cec-bench-sequential.py', PINS['cec-bench-sequential.py'])
     J = load('cec-benchmark-summary.py', PINS['cec-benchmark-summary.py'])
+    D = load('cec-sequential-drain.py', PINS['cec-sequential-drain.py'])
     require(B.LIFECYCLE_SHA == PINS['cec-bench-closed-loop.py']
             and B.STORAGE_SAMPLER_SHA == PINS['cec-bench-storage.py']
             and B.NETWORK_ACCOUNTING_SHA == PINS['cec-bench-network.py']
@@ -438,10 +441,33 @@ def checked_failure(error):
         classes += (V.Failure,)
     if J is not None:
         classes += (J.Invalid,)
+    if D is not None:
+        classes += (D.Invalid,)
     if isinstance(error, classes) \
             and re.fullmatch('[A-Z][A-Z0-9_]{1,79}', str(error)):
         return str(error)
     return 'NAMESPACE_MEASUREMENT_FAILED'
+
+
+def sequential_exit(observation, exit_code):
+    """Return collection status; a valid drain cannot rescue an action outcome."""
+    require(type(exit_code) is int, 'SEQUENTIAL_DRIVER_EXIT')
+    if observation.get('schema') == 'cec-sequential-driver-observation-v2':
+        drain = observation.get('drain')
+        require(type(drain) is dict and drain.get('terminal') is True
+                and drain.get('collection_state') in {'COLLECTION_COMPLETE', 'INCOMPLETE'},
+                'SEQUENTIAL_DRAIN_NOT_TERMINAL')
+        require(observation.get('state') in {'PASS', 'INCOMPLETE'}
+                and type(observation.get('expected_driver_exit_code')) is int
+                and observation['expected_driver_exit_code'] == exit_code
+                and exit_code == (0 if observation['state'] == 'PASS' else 1),
+                'SEQUENTIAL_DRAIN_DRIVER_EXIT')
+        return 'PASS'
+    else:
+        require(observation.get('schema') == 'cec-sequential-driver-observation-v1'
+                and (exit_code != 0 or observation.get('state') == 'PASS'),
+                'SEQUENTIAL_DRIVER_FALSE_PASS')
+        return 'PASS' if exit_code == 0 else 'FAIL'
 
 
 def execute(value, accounting):
@@ -566,13 +592,13 @@ def execute(value, accounting):
                 accounting.phase = 'replay'
                 result['verified_replay'] = run.verify()
                 if sequential:
-                    result['driver'] = V.validate_trace(directory, run, hashes, freezes, B, J)
-                    require(result['driver_exit_code'] != 0 or result['driver']['state'] == 'PASS',
-                            'SEQUENTIAL_DRIVER_FALSE_PASS')
+                    result['driver'] = V.validate_trace(directory, run, hashes, freezes, B, J,
+                                                        drain_validator=D)
+                    result['status'] = sequential_exit(result['driver'], result['driver_exit_code'])
                 else:
                     result['driver'] = B.validate_trace(directory, value['run_id'], value['manifest_sha256'],
                         run.manifest['mode'], value['kind'], hashes['wrapper_sha256'], freezes['expected_trace_provenance'])
-                result['status'] = 'PASS' if result['driver_exit_code'] == 0 else 'FAIL'
+                    result['status'] = 'PASS' if result['driver_exit_code'] == 0 else 'FAIL'
             except BaseException as error:
                 primary = error
                 result['status'], result['failure_code'] = 'FAIL', checked_failure(error)

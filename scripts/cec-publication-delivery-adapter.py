@@ -36,7 +36,7 @@ import signal
 import time
 
 SOURCES = {
-    'ironwood-native-namespace-smoke.py': '961a8cd1c961b029cde757cafa4f969c2e04b331f1ffdde28de210bb9e27a61d',
+    'ironwood-native-namespace-smoke.py': 'dae491336e9e8fb31559fba59ee837d6499ad0cc4d1c16e8348d444398c817e1',
     'cec-net-delivery-gate.py': '99b2904bbb580c45508df1cb6908e570895c75a2a83374c96ae9f02be7326cda',
     'cec-net-forwarder.py': '71260d5f5645c6fe4533926f85246f960e09defaad222813352ee81d597ebc9e',
     'cec-net-routing.py': '4c430aed5a380acdcdc482ae1a8064b437bafe5eff816813bf9fc40a549418d1',

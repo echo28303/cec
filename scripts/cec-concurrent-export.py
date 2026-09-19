@@ -32,7 +32,9 @@ PINS = {
     'storage': ('scripts/cec-storage-metrics.py', 'd80ddff732912fc07801b5c3f9d3f318c97c317d3dc8633b9537ffb84b9dc784'),
     'sampler': ('scripts/cec-bench-storage.py', '7063874cf37d6db1a1fdc2e66b38fd33d9911739d32b80c2711f2a59bb70b739'),
     'native_storage': ('scripts/cec-native-storage-metrics.py', '4f84e525ef0992e4b866371763699a4680cb19fe0ac0db84d7cfc74f5b959073'),
-    'sequential': ('scripts/cec-bench-sequential.py', '00decfc4961a6c873299ef6225e68410557a260c2585189e351d7c569b847450'),
+    'sequential': ('scripts/cec-bench-sequential.py', '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134'),
+    # Reviewed f7140e8 component; native freezes remain separately required.
+    'sequential_drain': ('scripts/cec-sequential-drain.py', '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321'),
 }
 TEMPLATE_SHA = '21ebcb29004d5ab4b5c88fe2718849888d64e7cbe420191df41087d1f19049f6'
 
@@ -90,7 +92,7 @@ def module(name):
 
 
 MODULES = {}
-S, A, H, L, E, M, C, N, V = [module(name) for name in PINS]
+S, A, H, L, E, M, C, N, V, D = [module(name) for name in PINS]
 require, Failure = H.require, H.Invalid
 keys, integer, boolean, digest_value, sequence = H.keys, H.integer, H.boolean, H.digest_value, H.sequence
 encode, sha = H.encode, H.sha
@@ -99,6 +101,7 @@ PAYLOADS = {'benchmark-result.json', 'companion.json', 'identity.json', 'experim
             'trace.json', 'setup.json', 'resources.json', *(role + '.jsonl' for role in ROLES)}
 SEQUENTIAL_PAYLOADS = {'benchmark-result.json', 'companion.json', 'identity.json',
                        'experiment-report.md', 'trace.json', 'resources.json'}
+SEQUENTIAL_DRAIN_PAYLOADS = SEQUENTIAL_PAYLOADS | {'drain.json'}
 MAX_TOTAL = 512 * 1024**2
 MAX_FILE = 64 * 1024**2
 OUTCOMES = L.OUTCOMES | {'CLIENT_QUEUE_FULL'}
@@ -593,7 +596,12 @@ def task_io_scopes(lifecycle, supervisor):
         require(primary_complete, 'ACCOUNTING_PRIMARY_BRANCH_CENSUS')
         driver = next(row for row in rows if row['role'] == 'driver')
         require(type(supervisor['driver_exit_code']) is int
-                and supervisor['driver_exit_code'] == driver['exit_code'] == 0, 'ACCOUNTING_DRIVER_EXIT_BINDING')
+                and supervisor['driver_exit_code'] == driver['exit_code'], 'ACCOUNTING_DRIVER_EXIT_BINDING')
+        if (supervisor.get('schema') == 'cec-sequential-namespace-supervisor-v1'
+                and supervisor.get('driver', {}).get('schema') == 'cec-sequential-driver-observation-v2'):
+            sequential_driver_terminal(supervisor['driver'], driver['exit_code'])
+        else:
+            require(driver['exit_code'] == 0, 'ACCOUNTING_DRIVER_EXIT_BINDING')
         held = sequence(supervisor['owned_network_children'], 8)
         network = [row for row in rows if row['role'] in {'node', 'engine'}]
         def held_identity(row):
@@ -1379,7 +1387,7 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     return bundle
 
 
-def sequential_aggregate(trace, resources, manifest):
+def sequential_aggregate(trace, resources, manifest, *, drain=None):
     """Use actual E2E milestones without inventing arrival or drain clocks."""
     populations = {sample: H.population(trace['actions'], sample) for sample in ('warmup', 'measured')}
     measured = populations['measured']
@@ -1419,6 +1427,20 @@ def sequential_aggregate(trace, resources, manifest):
         'open_loop_arrivals': None, 'backlog_growth': None, 'separate_drain_duration_ns': None,
         'sustained_throughput': None, 'all_targets_completed': all(a['outcome'] == 'PASS' for a in trace['actions']),
         'resource_scope': resources['scope'], 'resources': 'resources.json', 'limitations': limitations}
+    if drain is not None:
+        state = 'PASS' if trace['state'] == 'PASS' and drain['collection_state'] == 'COLLECTION_COMPLETE' else 'FAIL'
+        result['status'] = state
+        result['evidence_paths'] = sorted(SEQUENTIAL_DRAIN_PAYLOADS - {'benchmark-result.json'})
+        companion.update(schema='cec-sequential-namespace-summary-v2', status=state,
+            original_trace_state=trace['state'],
+            drain={key: value for key, value in drain.items() if key != 'public_drain'},
+            separate_drain_duration_ns=drain['public_drain']['finished_ns'] - drain['public_drain']['started_ns']
+                if drain['public_drain']['finished_ns'] is not None else None)
+        limitations += [
+            'The separate drain observes originally dispatched targets only. Warmup and measured populations are separate; empty submitted populations have no drain-time estimate. This is not network-wide drain.',
+            'Late receipt/inclusion/spendability observations cannot change original action outcomes or launch a dependent send. COLLECTION_COMPLETE describes bounded collection, not complete resolution.',
+            'Drain dispatch has a declared cutoff; synchronous work may finish late, with actual overrun retained. Whole-child resources include actions plus this phase; separate phase CPU, memory and network costs are unavailable.',
+        ]
     return result, companion, safe
 
 
@@ -1451,11 +1473,31 @@ def sequential_supervisor_projection(supervisor, manifest):
             **{key: integer(verified[key]) for key in ('tree_size', 'spent_count', 'verified_blocks')}}}
 
 
+def sequential_driver_terminal(observation, exit_code):
+    """Retain valid v2 failures without permitting a falsely successful child."""
+    require(type(exit_code) is int, 'SEQUENTIAL_DRIVER_EXIT')
+    if observation.get('schema') == 'cec-sequential-driver-observation-v2':
+        drain = observation.get('drain')
+        require(type(drain) is dict and drain.get('terminal') is True
+                and drain.get('collection_state') in {'COLLECTION_COMPLETE', 'INCOMPLETE'},
+                'SEQUENTIAL_DRAIN_NOT_TERMINAL')
+        require(observation.get('state') in {'PASS', 'INCOMPLETE'}
+            and type(observation.get('expected_driver_exit_code')) is int
+            and exit_code == observation['expected_driver_exit_code']
+                == (0 if observation['state'] == 'PASS' else 1), 'SEQUENTIAL_DRAIN_DRIVER_EXIT')
+    else:
+        require(observation.get('schema') == 'cec-sequential-driver-observation-v1'
+                and observation.get('state') == 'PASS' and exit_code == 0,
+                'SEQUENTIAL_DRIVER_READBACK_CHANGED')
+
+
 def sequential_candidate_bundle(run, directory, supervisor, freezes, hashes):
     trace_path, resource_path = directory / 'driver/trace.json', directory / 'resources.json'
     trace, trace_digest = storage_input(trace_path, S.MAX_PUBLIC_JSON)
-    checked = V.validate_trace(directory, run, supervisor['plans'], freezes, S, H)
-    require(checked == supervisor['driver'] and checked['state'] == 'PASS'
+    checked = V.validate_trace(directory, run, supervisor['plans'], freezes, S, H, drain_validator=D)
+    sequential_driver_terminal(checked, supervisor['driver_exit_code'])
+    drain = checked.get('drain') if checked['schema'] == 'cec-sequential-driver-observation-v2' else None
+    require(checked == supervisor['driver']
             and checked['trace_sha256'] == trace_digest, 'SEQUENTIAL_DRIVER_READBACK_CHANGED')
     require(all(type(supervisor.get(key)) is int and supervisor[key] == checked[key]
                 for key in ('planned_actions', 'warmup_actions', 'measured_actions')), 'SEQUENTIAL_SUPERVISOR_COUNTS')
@@ -1463,8 +1505,14 @@ def sequential_candidate_bundle(run, directory, supervisor, freezes, hashes):
     require(replay['status'] == 'PASS' and integer(replay['validators'], 4) == 4 and integer(replay['height'], 4096) >= 1
         and replay['verified']['status'] == 'VERIFIED_SIGNED_FULL_REPLAY'
         and replay['verified']['height'] == replay['height']
-        and all(a['checkpoint']['verified_tip_height'] <= replay['height'] for a in trace['actions']),
+        and all(a['checkpoint']['verified_tip_height'] <= replay['height'] for a in trace['actions']
+                if a['checkpoint'] is not None),
         'SEQUENTIAL_FINAL_REPLAY_HEIGHT')
+    if drain is not None:
+        require(drain['terminal'] is True and all(
+            check['checkpoint']['verified_tip_height'] <= replay['height']
+            for action in drain['public_drain']['actions'] for check in action['checks']
+            if check.get('checkpoint') is not None), 'SEQUENTIAL_DRAIN_FINAL_REPLAY_HEIGHT')
     inputs, input_paths = {}, {}
     for name, path in [('generated_public', run.path / 'generated-public.json'),
                        ('process_history', run.path / 'processes.json'), ('driver_process', directory / 'process.json')]:
@@ -1492,20 +1540,24 @@ def sequential_candidate_bundle(run, directory, supervisor, freezes, hashes):
     raw_resources, resource_digest = storage_input(resource_path, S.MAX_RESOURCE_JSON)
     require(raw_resources.get('schema') == 'cec-concurrent-resource-observations-v6', 'SEQUENTIAL_NETWORK_ACCOUNTING_REQUIRED')
     resources = resource_projection(raw_resources, supervisor, run.manifest, storage_inputs=inputs)
-    result, companion, safe = sequential_aggregate(trace, resources, run.manifest)
+    result, companion, safe = sequential_aggregate(trace, resources, run.manifest, drain=drain)
     H.validate_original(result)
     template = ROOT.parent / 'CEC-v0-Specification-Pack/templates/experiment-report.md'
     require(S.sha(template) == TEMPLATE_SHA, 'ORIGINAL_TEMPLATE_CHANGED')
     hashes.update(driver_trace=trace_digest, resources=resource_digest)
+    if drain is not None:
+        hashes['driver_drain'] = digest_value(checked['drain_sha256'])
+        hashes['driver_plan'] = digest_value(checked['plan_sha256'])
     require(all(storage_input(path, maximum)[1] == hashes[name] for name, (path, maximum) in input_paths.items()),
             'STORAGE_INPUT_READBACK_CHANGED')
     require(all(C.native_config(run.manifest, run.path, member['operator_id']) == inputs['native_configs'][index]
                 for index, member in enumerate(run.manifest['validators'])), 'NATIVE_STORAGE_CONFIG_READBACK_CHANGED')
     # Revalidate the held projection's exact trace/plan bytes before staging.
-    require(V.validate_trace(directory, run, supervisor['plans'], freezes, S, H) == checked
+    require(V.validate_trace(directory, run, supervisor['plans'], freezes, S, H, drain_validator=D) == checked
             and S.sha(trace_path) == trace_digest and S.sha(resource_path) == resource_digest,
             'SEQUENTIAL_TRACE_READBACK_CHANGED')
-    identity = {'schema': 'cec-sequential-namespace-identity-v1', 'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING',
+    identity = {'schema': 'cec-sequential-namespace-identity-v2' if drain is not None else 'cec-sequential-namespace-identity-v1',
+        'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING',
         **{key: run.manifest[key] for key in ('run_id', 'mode', 'config_hash_hex', 'profile_id_hex', 'engine_genesis_sha256')},
         'kind': 'real_wallet', 'input_sha256': hashes, 'exporter_sha256': S.sha(Path(__file__)),
         'helper_sha256': {name: digest for name, (_, digest) in PINS.items()}, 'profile': freezes['profile'],
@@ -1517,23 +1569,36 @@ def sequential_candidate_bundle(run, directory, supervisor, freezes, hashes):
         'wallet_scan_grouping': 'Complete generated wallet roster in original order, consecutive groups of at most16.'}
     companion['supervisor'] = sequential_supervisor_projection(supervisor, run.manifest)
     text = H.report(result, companion, identity)
+    if drain is not None:
+        old = b'Open-loop arrival rate, steady saturation and drain are unmeasured.'
+        require(text.count(old) == 1, 'SEQUENTIAL_REPORT_DRAIN_SCOPE')
+        text = text.replace(old, b'Open-loop arrival rate and steady saturation are unmeasured. '
+            b'The separate bounded drain is recorded in drain.json with immutable original outcomes.')
     text += ('\n## Namespace resources\n\nresources.json retains the same guarded lifecycle, native storage and veth projections as the namespace arrival harness. '
-             'CPU covers the whole service, not only measured actions. Warmup and measurement are separated in driver populations; '
-             'this closed loop does not measure open-loop backlog or a separate drain. No aggregate physical WAN/disk or A5 claim is made.\n').encode('ascii')
+             'CPU covers the whole service, not only measured actions. Warmup and measurement are separated in driver populations. '
+             + ('The separate drain.json retains late observations and independent submitted populations; whole-child resources include this phase. No drain-only cost is inferred. '
+                if drain is not None else 'This closed loop does not measure a separate drain. ')
+             + 'No open-loop queue growth, aggregate physical WAN/disk or A5 claim is made.\n').encode('ascii')
     bundle = {'benchmark-result.json': encode(result), 'companion.json': encode(companion), 'trace.json': encode(safe),
         'resources.json': encode(resources), 'identity.json': encode(identity), 'experiment-report.md': text}
-    require(set(bundle) == SEQUENTIAL_PAYLOADS and all(len(raw) <= MAX_FILE for raw in bundle.values())
+    if drain is not None:
+        bundle['drain.json'] = encode(drain['public_drain'])
+    require(set(bundle) == export_payloads('sequential', drain=drain is not None)
+            and all(len(raw) <= MAX_FILE for raw in bundle.values())
             and sum(map(len, bundle.values())) <= MAX_TOTAL, 'CANDIDATE_OUTPUT_BOUND')
     return bundle
 
 
-def export_payloads(execution):
+def export_payloads(execution, *, drain=False):
     require(execution in ('concurrent', 'sequential'), 'EXPORT_EXECUTION_KIND')
+    require(type(drain) is bool and (not drain or execution == 'sequential'), 'EXPORT_DRAIN_KIND')
+    if drain:
+        return SEQUENTIAL_DRAIN_PAYLOADS
     return SEQUENTIAL_PAYLOADS if execution == 'sequential' else PAYLOADS
 
 
 def write_candidate(path, bundle, *, execution='concurrent'):
-    require(set(bundle) == export_payloads(execution), 'CANDIDATE_ALLOWLIST')
+    require(set(bundle) == export_payloads(execution, drain='drain.json' in bundle), 'CANDIDATE_ALLOWLIST')
     path.mkdir(mode=0o700)
     for name, raw in bundle.items():
         H.write_new(path / name, raw)
@@ -1595,10 +1660,10 @@ def collection_inputs(run, directory, execution):
 
 
 def combine(lab, run, directory, candidate, bundle, base, *, execution='concurrent', context_inputs=None):
-    payloads = export_payloads(execution)
-    require(set(bundle) == payloads, 'CANDIDATE_ALLOWLIST')
     identity = H.parse(bundle['identity.json'])
-    require(identity['schema'] in ({'cec-sequential-namespace-identity-v1'} if execution == 'sequential' else
+    payloads = export_payloads(execution, drain=identity.get('schema') == 'cec-sequential-namespace-identity-v2')
+    require(set(bundle) == payloads, 'CANDIDATE_ALLOWLIST')
+    require(identity['schema'] in ({'cec-sequential-namespace-identity-v1', 'cec-sequential-namespace-identity-v2'} if execution == 'sequential' else
             {'cec-concurrent-calibration-identity-v1', 'cec-concurrent-experiment-identity-v2'}), 'EXPORT_IDENTITY_KIND')
     if context_inputs is not None:
         context_inputs.check()
@@ -1696,8 +1761,11 @@ def combine(lab, run, directory, candidate, bundle, base, *, execution='concurre
 def stopped_context(supervisor, closeout, manifest, manifest_hash, result_hash, *, execution='concurrent'):
     export_payloads(execution)
     schema = 'cec-sequential-namespace-supervisor-v1' if execution == 'sequential' else 'cec-concurrent-supervisor-v1'
+    driver_v2 = execution == 'sequential' and supervisor.get('driver', {}).get('schema') == 'cec-sequential-driver-observation-v2'
+    if driver_v2:
+        sequential_driver_terminal(supervisor['driver'], supervisor['driver_exit_code'])
     require(supervisor['schema'] == schema and supervisor['status'] == 'PASS'
-        and type(supervisor['driver_exit_code']) is int and supervisor['driver_exit_code'] == 0
+        and type(supervisor['driver_exit_code']) is int and (driver_v2 or supervisor['driver_exit_code'] == 0)
         and supervisor['run_id'] == manifest['run_id'] and supervisor['manifest_sha256'] == manifest_hash
         and supervisor['mode'] == manifest['mode'] and supervisor['cgroup_io_mode'] in {'required', 'unavailable'}
         and supervisor.get('lifecycle_task_io', {}).get('complete') is True,

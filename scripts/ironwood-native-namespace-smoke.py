@@ -106,7 +106,7 @@ class RuntimeContract:
         'cec-bench-network.py', 'cec-bench-network-producer.py', 'cec-bench-network-hook.py',
         'cec-bench-client-transport.py', 'cec-storage-metrics.py',
         'cec-native-storage-metrics.py', 'cec-ram-only.py',
-        'cec-bench-sequential.py', 'cec-benchmark-summary.py'))
+        'cec-bench-sequential.py', 'cec-sequential-drain.py', 'cec-benchmark-summary.py'))
 
     PUBLICATION_SOURCES = frozenset(('ironwood-publication-namespace.py',
         'cec-publication-artifact-transport.py', 'cec-net-delivery-gate.py',

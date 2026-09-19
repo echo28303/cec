@@ -38,6 +38,7 @@ def load(name, relative):
 K = load('independent_sequential_coordinator', 'scripts/ironwood-concurrent-namespace.py')
 F = load('independent_sequential_join', 'crates/cec-lab/tests/namespace_lifecycle_accounting.py')
 Q = load('independent_sequential_contract', 'crates/cec-lab/tests/sequential_namespace_adapter.py')
+G = load('independent_sequential_drain_contract', 'crates/cec-lab/tests/sequential_drain.py')
 
 
 def worker(directory, case):
@@ -45,9 +46,18 @@ def worker(directory, case):
     directory = Path(directory)
     join = F.PublicJoin(directory)
     A, S, C, V, J = join.A, join.S, join.C, Q.V, Q.F.summary
-    mode = 'bft-control' if case.startswith('bft-') else 'cec'
+    drain_case = case.startswith('v2-')
+    mode = 'bft-control' if case.startswith(('bft-', 'v2-bft-')) else 'cec'
     template = Q.F.bft_fallback_fixture() if case == 'bft-replay-first' else Q.F.fixture(mode)
     manifest, _, _, trace, _, build = copy.deepcopy(template)
+    pending = drain_case and case not in ('v2-cec-pass', 'v2-bft-pass')
+    if pending:
+        last = trace['actions'][-1]
+        last.update(outcome='TIMED_OUT', failure_code='OBSERVATION_DEADLINE', checkpoint=None)
+        last['offsets_ns']['checkpoint_inclusion_verified'] = None
+        last['offsets_ns']['target_notes_spendable'] = None
+        trace['state'] = 'INCOMPLETE'
+        Q.F.refresh(trace)
     resources = {**C.EXPECTED_RESOURCES, 'max_pending': 4}
     manifest['resources'] = resources
     trace['bounds']['declared_resources'] = {name: resources[name] for name in J.TRACE_RESOURCE_NAMES}
@@ -75,7 +85,10 @@ def worker(directory, case):
     S.PLAN['stop_deadline_ns'] = S.PLAN['work_deadline_ns'] + 30 * 10**9
     (run_path / 'generated-public.json').write_bytes(b'{"scope":"PUBLIC_NO_NATIVE_NETWORK"}')
     workload = directory / 'public-workload.json'
-    workload.write_bytes(S.encoded(Q.workload()))
+    workload_value = Q.workload()
+    if drain_case:
+        workload_value.update(schema='cec-closed-loop-workload-v1', drain_seconds=1)
+    workload.write_bytes(S.encoded(workload_value))
     workload.chmod(0o600)
     driver = directory / 'public-driver.py'
     public_trace = directory / 'public-trace.json'
@@ -84,11 +97,40 @@ def worker(directory, case):
     time_image = directory / 'public-time-image'
     shutil.copyfile('/usr/bin/time', time_image)
     time_image.chmod(0o500)
+    drain_code = ''
+    if drain_case:
+        drain_fixture = G.fixture(mode, pending)
+        if case == 'v2-drain-failure':
+            G.observed(drain_fixture, 'failure')
+        public_drain = directory / 'public-drain.json'
+        public_drain.write_bytes(S.encoded(drain_fixture[0]))
+        public_drain.chmod(0o600)
+        drain_code = (
+            'import hashlib\n'
+            f'd=json.loads(Path({str(public_drain)!r}).read_bytes())\n'
+            'd.update(clock=t["clock"],run_id=t["run_id"],run_manifest_sha256=t["run_manifest_sha256"],'
+            'provenance=t["provenance"],original_trace_state=t["state"],'
+            'original_plan_sha256=hashlib.sha256(p.read_bytes()).hexdigest(),'
+            'original_trace_sha256=hashlib.sha256((out/"trace.json").read_bytes()).hexdigest(),'
+            'poll_interval_ms=v["poll_interval_ms"],max_observation_rounds=1,observation_rounds=1)\n'
+            'for a,o in zip(d["actions"],t["actions"]):a["original_deadline_ns"]=o["deadline_ns"]\n'
+            '(out/"drain.json").write_text(json.dumps(d));(out/"drain.json").chmod(0o600)\n')
+        if case == 'v2-corrupt-hash':
+            drain_code += 'd["original_plan_sha256"]="f"*64;(out/"drain.json").write_text(json.dumps(d))\n'
+        if case == 'v2-missing-drain':
+            drain_code += '(out/"drain.json").unlink()\n'
+        if case == 'v2-partial-drain':
+            drain_code += (
+                'd.update(state="RUNNING",finished_ns=None,overrun_ns=None,unresolved_at_cutoff=None,in_flight_action=2)\n'
+                'for pop in d["populations"]:pop["unresolved_at_cutoff"]=None\n'
+                'd["populations"][1]["disposition"]="OBSERVING"\n'
+                '(out/"drain.json").write_text(json.dumps(d))\n')
+        drain_code += 'time.sleep(.05)\nsys.exit(' + str(0 if not pending or case == 'v2-false-zero' else 1) + ')\n'
     driver.write_text('#!' + sys.executable + ' -I\n' +
         'import json,sys,time\nfrom pathlib import Path\n'
         'assert sys.argv[1] == "--plan" and len(sys.argv) == 3\n'
         'p=Path(sys.argv[2]);v=json.loads(p.read_bytes())\n'
-        'assert v["schema"] == "cec-wallet-end-to-end-plan-v1"\n'
+        f'assert v["schema"] == "cec-wallet-end-to-end-plan-v{2 if drain_case else 1}"\n'
         'assert [a["depends_on"] for a in v["actions"]] == [None,None,1]\n'
         'assert [a["sample"] for a in v["actions"]] == ["warmup","measured","measured"]\n'
         'assert [json.loads(Path(a["request_file"]).read_bytes())["amount"] for a in v["actions"]] == [2,10,4]\n'
@@ -98,7 +140,7 @@ def worker(directory, case):
         'for a in t["actions"]:a["deadline_ns"]=a["started_ns"]+120*10**9\n'
         'out=Path(v["output_directory"]);out.mkdir(mode=0o700)\n'
         '(out/"trace.json").write_text(json.dumps(t));(out/"trace.json").chmod(0o600)\n'
-        'time.sleep(.05)\n')
+        + (drain_code if drain_case else 'time.sleep(.05)\n'))
     driver.chmod(0o700)
     value = {'schema': 'cec-ironwood-sequential-namespace-benchmark-v1',
         'execution': 'sequential', 'name': 'public-review', 'run_id': manifest['run_id'],
@@ -288,11 +330,14 @@ def worker(directory, case):
             t['private_surprise'] = 'PUBLIC_SYNTHETIC_CANARY'
         elif case == 'plan-mismatch':
             with plan.open('ab') as stream: stream.write(b' ')
-        lab.atomic_json(tp, t)
+        # V2 drain binds the actual child's exact trace bytes. There is no
+        # v2 trace mutation in this fixture; re-encoding would invalidate it.
+        if not drain_case:
+            lab.atomic_json(tp, t)
         return 7 if case == 'driver-nonzero-pass-trace' else code
 
     public_modules = (
-        (K, 'S', S), (K, 'B', A), (K, 'C', C), (K, 'V', V), (K, 'J', J),
+        (K, 'S', S), (K, 'B', A), (K, 'C', C), (K, 'V', V), (K, 'J', J), (K, 'D', G.D),
         (K, 'T', SimpleNamespace(Client=Client, LabFacade=lambda lab, client: lab)),
         (K, 'N', SimpleNamespace(expected_binding=lambda *a: {}, expected_processes=lambda *a: [])),
         (K, 'P', SimpleNamespace(Producer=Producer)), (K, 'H', SimpleNamespace(NetworkHook=Hook)),
@@ -438,6 +483,33 @@ class SequentialNamespaceReview(unittest.TestCase):
     def test_cec_direct_plan_dispatch_and_cleanup(self): self.accepted('cec-pass')
     def test_bft_receive_first_is_accepted(self): self.accepted('bft-receive-first')
     def test_bft_replay_first_is_accepted(self): self.accepted('bft-replay-first')
+
+    def test_v2_actual_child_and_collection_exit_are_separate(self):
+        for case in ('v2-cec-pass', 'v2-bft-pass', 'v2-original-timeout', 'v2-drain-failure'):
+            with self.subTest(case=case):
+                value = self.exercise(case)
+                result = value['persisted']
+                self.assertEqual(value['execute_exit'], 0, result.get('failure_code'))
+                self.assertEqual(result['status'], 'PASS')
+                self.assertEqual(result['driver']['schema'], 'cec-sequential-driver-observation-v2')
+                code = 0 if case.endswith('-pass') else 1
+                self.assertEqual(result['driver_exit_code'], code)
+                row = next(r for r in value['pre_rescue']['rows'] if r['role'] == 'driver')
+                self.assertEqual(row['exit_code'], code)
+                self.assertEqual(result['driver']['state'], 'PASS' if code == 0 else 'INCOMPLETE')
+                self.assertEqual(result['driver']['drain']['collection_state'],
+                                 'INCOMPLETE' if case == 'v2-drain-failure' else 'COLLECTION_COMPLETE')
+
+    def test_v2_false_zero_and_corrupt_evidence_refuse_after_actual_wait(self):
+        self.rejected('v2-false-zero', 'SEQUENTIAL_DRAIN_DRIVER_EXIT')
+        self.rejected('v2-corrupt-hash', 'DRAIN_CONTEXT')
+        value = self.exercise('v2-missing-drain')
+        self.assertEqual(value['execute_exit'], 1)
+        self.assertEqual(value['persisted']['status'], 'FAIL')
+        self.assertEqual(value['persisted']['driver_exit_code'], 1)
+
+    def test_v2_partial_drain_cannot_claim_complete_collection(self):
+        self.rejected('v2-partial-drain', 'SEQUENTIAL_DRAIN_NOT_TERMINAL')
     def test_trace_source_mismatch_is_fail_closed(self): self.rejected('trace-source-mismatch', 'SEQUENTIAL_TRACE_PROVENANCE')
     def test_trace_profile_mismatch_is_fail_closed(self): self.rejected('trace-profile-mismatch', 'SEQUENTIAL_TRACE_PROVENANCE')
     def test_dependency_identity_survives_dispatch(self): self.rejected('trace-dependency-mismatch', 'SEQUENTIAL_TRACE_PLAN_ACTION')
