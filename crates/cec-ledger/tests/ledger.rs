@@ -89,6 +89,98 @@ fn descriptor_exactness_identity_separation_and_limits() {
     assert_ne!(d.boot_id(), control.boot_id());
 }
 
+// Reuse the real fixture without changing its descriptor, proof context or
+// exported vectors. Exact-limit malformed batches establish passage to entry
+// decoding, not acceptance of a full block of valid payments.
+fn proposal_limit_boundaries(crypto: &NativeCrypto, base: &Ledger, genuine: &[u8]) {
+    base.validate_entry(crypto, genuine).unwrap();
+    let before = base.clone();
+    let unchanged = || {
+        assert_eq!(base.height(), before.height());
+        assert_eq!(base.state_hash(), before.state_hash());
+        assert_eq!(base.history(), before.history());
+        assert_eq!(base.root(), before.root());
+        assert_eq!(base.tree_size(), before.tree_size());
+        assert_eq!(base.commitments(), before.commitments());
+        assert_eq!(base.accepted_roots(), before.accepted_roots());
+        assert_eq!(base.spends(), before.spends());
+        assert_eq!(base.applied(), before.applied());
+        assert_eq!(base.issued(), before.issued());
+        assert_eq!(base.burned(), before.burned());
+        assert_eq!(
+            base.committed_payments().len(),
+            before.committed_payments().len()
+        );
+    };
+    let limits = base.descriptor().limits();
+    assert_eq!(limits.max_checkpoint_transactions, 64);
+    assert_eq!(limits.max_checkpoint_bytes, 1_048_576);
+
+    // With unchanged total bytes, one extra empty entry crosses only the
+    // aggregate count limit. At the exact limit, the first genuine entry is
+    // verified and the next empty entry lacks its u32 frame length.
+    let mut by_count = vec![Vec::new(); limits.max_checkpoint_transactions];
+    by_count[0] = genuine.to_vec();
+    assert!(genuine.len() < limits.max_checkpoint_bytes);
+    assert!(matches!(
+        base.prepare(crypto, 1, &by_count),
+        Err(LedgerError::Core(cec_core::Error::Malformed))
+    ));
+    unchanged();
+    by_count.push(Vec::new());
+    assert_eq!(by_count.len(), limits.max_checkpoint_transactions + 1);
+    assert!(matches!(
+        base.prepare(crypto, 1, &by_count),
+        Err(LedgerError::Core(cec_core::Error::LimitExceeded))
+    ));
+    unchanged();
+
+    // Each entry stays strictly below the byte limit; only their sum reaches
+    // it. The all-zero suffix declares an empty outer frame but has trailing
+    // bytes: entry_payment's outer Reader::finish rejects it before receipt
+    // or native payment decoding in BOTH modes. Appending one byte must instead
+    // hit the aggregate limit, never an individual entry/frame-size limit.
+    let suffix_len = limits
+        .max_checkpoint_bytes
+        .checked_sub(genuine.len())
+        .unwrap();
+    assert!(suffix_len > 4);
+    let mut by_bytes = vec![genuine.to_vec(), vec![0; suffix_len]];
+    assert_eq!(
+        by_bytes.iter().map(Vec::len).sum::<usize>(),
+        limits.max_checkpoint_bytes
+    );
+    assert!(
+        by_bytes
+            .iter()
+            .all(|e| e.len() < limits.max_checkpoint_bytes)
+    );
+    assert!(matches!(
+        base.validate_entry(crypto, &by_bytes[1]),
+        Err(LedgerError::Core(cec_core::Error::Malformed))
+    ));
+    assert!(matches!(
+        base.prepare(crypto, 1, &by_bytes),
+        Err(LedgerError::Core(cec_core::Error::Malformed))
+    ));
+    unchanged();
+    by_bytes[1].push(0);
+    assert_eq!(
+        by_bytes.iter().map(Vec::len).sum::<usize>(),
+        limits.max_checkpoint_bytes + 1
+    );
+    assert!(
+        by_bytes
+            .iter()
+            .all(|e| e.len() < limits.max_checkpoint_bytes)
+    );
+    assert!(matches!(
+        base.prepare(crypto, 1, &by_bytes),
+        Err(LedgerError::Core(cec_core::Error::LimitExceeded))
+    ));
+    unchanged();
+}
+
 #[test]
 #[ignore = "real native proving and genesis verification; run release with include-ignored"]
 fn genuine_genesis_receipts_historical_roots_respend_and_replay() {
@@ -164,6 +256,9 @@ fn genuine_genesis_receipts_historical_roots_respend_and_replay() {
         let mut both = vec![e1.clone(), e2.clone()];
         both.sort_by_key(|e| base.entry_id(e).unwrap());
         let ordered = base.prepare(&crypto, 1, &both).unwrap();
+        // This remains the genuine two-entry acceptance control, separate
+        // from exact-limit passage to a deliberately malformed suffix.
+        proposal_limit_boundaries(&crypto, &base, &e1);
         both.reverse();
         assert!(matches!(
             base.prepare(&crypto, 1, &both),

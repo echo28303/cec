@@ -1,7 +1,9 @@
 use cec_core::{
     Error,
     certificate::{Certificate, Roster, VerifiedCertificate, Vote},
-    protocol::{CheckpointOutcome, LocalState, NATIVE_TREE_CAPACITY, Outcome, PaymentFacts},
+    protocol::{
+        CheckpointOutcome, LocalState, NATIVE_TREE_CAPACITY, Outcome, PaymentFacts, reserve_budget,
+    },
     wire::{Context, Phase},
 };
 use ed25519_dalek::{Signer, SigningKey};
@@ -105,10 +107,26 @@ fn conflicting_input_is_atomic_and_retries_cost_one_vote() {
 }
 
 #[test]
+fn reserve_budget_rejects_overfull_genesis_and_empty_roster() {
+    assert_eq!(reserve_budget(NATIVE_TREE_CAPACITY, 4), Ok(0));
+    assert_eq!(
+        reserve_budget(NATIVE_TREE_CAPACITY + 1, 4),
+        Err(Error::CapacityExhausted)
+    );
+    assert_eq!(reserve_budget(u64::MAX, 4), Err(Error::CapacityExhausted));
+    assert_eq!(reserve_budget(0, 0), Err(Error::InvalidRoster));
+    assert_eq!(
+        reserve_budget(NATIVE_TREE_CAPACITY, 0),
+        Err(Error::InvalidRoster)
+    );
+}
+
+#[test]
 fn capacity_is_lifetime_and_publication_survives_exhaustion() {
     let mut state = LocalState::new(context(), NATIVE_TREE_CAPACITY - 8, &roster()).unwrap();
     assert_eq!(state.budget(), 1);
     state.reserve(payment(10, 1, 2)).unwrap();
+    let history = state.reserve_history().clone();
     assert_eq!(
         state.reserve(payment(11, 3, 4)),
         Err(Error::CapacityExhausted)
@@ -116,11 +134,39 @@ fn capacity_is_lifetime_and_publication_survives_exhaustion() {
     let second = payment(11, 3, 4);
     state.publish(second, &rc(second, &[1, 2, 3])).unwrap();
     assert_eq!(state.reserve_count(), 1);
+    assert_eq!(state.reserve_history(), &history);
+    // Pure checkpoint effects remain applicable after exhaustion. This does
+    // not exercise native proof validation, receipt serving or disk recovery.
+    assert_eq!(state.checkpoint(&[second]), Ok(CheckpointOutcome::Applied));
+    for nf in second.nullifiers {
+        assert_eq!(state.checkpoint_spends().get(&nf), Some(&second.tx));
+    }
+    assert!(!state.halted());
+    assert_eq!(state.budget(), 1);
+    assert_eq!(state.reserve_count(), 1);
+    assert_eq!(state.reserve_history(), &history);
+    assert_eq!(state.reserve(second), Ok(Outcome::AlreadyCheckpointed));
+    assert_eq!(
+        state.reserve(payment(10, 1, 2)),
+        Ok(Outcome::ExistingIntent)
+    );
+    assert_eq!(state.budget(), 1);
+    assert_eq!(state.reserve_count(), 1);
+    assert_eq!(state.reserve_history(), &history);
+    let after = state.clone();
+    assert_eq!(
+        state.reserve(payment(12, 5, 6)),
+        Err(Error::CapacityExhausted)
+    );
+    assert_eq!(state, after);
+    assert_eq!(state.checkpoint(&[second]), Err(Error::AlreadyCheckpointed));
+    assert_eq!(state, after);
     let mut restarted = state.clone();
     assert_eq!(
         restarted.reserve(payment(12, 5, 6)),
         Err(Error::CapacityExhausted)
     );
+    assert_eq!(restarted, after);
 }
 
 #[test]
