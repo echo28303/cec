@@ -98,7 +98,8 @@ class ControllerTests(unittest.TestCase):
         self.reject('F01_FIELDS',lambda:F.freeze_shape(value))
 
     def test_native_entry_refuses_before_any_run_access(self):
-        with mock.patch.object(F,'Path',side_effect=AssertionError('must not open run')):
+        with mock.patch.object(F,'F01_INSPECTOR_QUALIFICATION_SHA256',None), \
+             mock.patch.object(F,'Path',side_effect=AssertionError('must not open run')):
             self.reject('F01_GENUINE_STOPPED_INSPECTOR_NOT_QUALIFIED',lambda:F.native_entry(None))
 
     def test_fixed_native_receipt_wire(self):

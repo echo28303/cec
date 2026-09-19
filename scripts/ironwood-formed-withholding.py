@@ -44,14 +44,17 @@ FORMER_IMAGE_SHA256 = 'ef2a1cc6f361495299741356f79d70b927f2e583afbaa1c702497eed4
 FORMER_IMAGE_BYTES = 499134128
 FORMER_OBSERVER_SHA256 = '3b3219ad0ceb314f2bb0823cfaf0000aebfae57c2621e084727bed252fb2cf79'
 SELF = Path(__file__).resolve()
-# Deliberately absent, rather than inferring authority from an arbitrary
-# PASS-shaped JSON supplied by a future caller. A reviewed follow-up must pin
-# actual qualification of the new native inspector and repaired child client.
-F01_INSPECTOR_QUALIFICATION_SHA256 = None
-F01_CLIENT_QUALIFICATION_SHA256 = None
-# Set only by a separately reviewed source qualification, never from input/HEAD.
-# The repaired client0196303 remains a prerequisite, not silently adopted here.
-ENTRY_DEPENDENCIES = None
+# Actual component evidence, accepted separately before this narrow pin delta.
+# Receipts: cec-support/evidence/ironwood-migration/qualification-01/
+# formed-inspector-qualification-03.json and formed-client-qualification-02.json.
+# The inspector03 receipt corrects wording only; native F01 remains separate.
+F01_INSPECTOR_QUALIFICATION_SHA256 = '04b98c8179dc9d96752518c824a6c5ce1da2e6eae8bca8c16cf8ece37ed23353'
+F01_CLIENT_QUALIFICATION_SHA256 = '6e57a6bcb1631b8eb60d7f512d00d04eccae0b0dc220c59c1b2b2064033dce08'
+# Exact independently tested source bytes; never learned from runtime input.
+ENTRY_DEPENDENCIES = {
+    'ironwood-native-namespace-smoke.py':'391267890a6e824bdf52d15b09225fe91a59a535bc5902f2f6f066a439c7126e',
+    'cec-formed-withholding-client.py':'1ec044bd3900fe034058f3a09f2bd396c4becae92c093d993ea6d8256db8f4cf',
+}
 S = None
 FIXTURE_TAG = 'cec-publication-formed-withholding-fixture-v1'
 FIXTURE_RESULT = 'cec-publication-formed-withholding-fixture-result-v1'

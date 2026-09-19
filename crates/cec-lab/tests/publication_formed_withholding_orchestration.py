@@ -214,7 +214,8 @@ class OrchestrationTests(unittest.TestCase):
             phases.__exit__(None,None,None)
 
     def test_qualification_precedes_fixture_private_reads(self):
-        with mock.patch.object(F.Path,'mkdir',side_effect=AssertionError):
+        with mock.patch.object(F,'F01_INSPECTOR_QUALIFICATION_SHA256',None), \
+             mock.patch.object(F.Path,'mkdir',side_effect=AssertionError):
             self.reject('F01_GENUINE_STOPPED_INSPECTOR_NOT_QUALIFIED',lambda:F.FixtureStages(C.freeze(),None))
 
     def test_fixture_attempt_poison_after_preflight_failure(self):

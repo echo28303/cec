@@ -86,7 +86,8 @@ class EntryTests(unittest.TestCase):
                 F.authenticate_bridge(args)
 
     def test_native_prerequisite_refusal_has_zero_downstream_reads(self):
-        with mock.patch.object(F,'captured',side_effect=AssertionError),mock.patch.object(F,'bootstrap',side_effect=AssertionError):
+        with mock.patch.object(F,'F01_INSPECTOR_QUALIFICATION_SHA256',None), \
+             mock.patch.object(F,'captured',side_effect=AssertionError),mock.patch.object(F,'bootstrap',side_effect=AssertionError):
             with self.assertRaisesRegex(F.Failure,'F01_GENUINE_STOPPED_INSPECTOR_NOT_QUALIFIED'):
                 F.native_entry(None)
 
@@ -125,7 +126,8 @@ class EntryTests(unittest.TestCase):
             'work_deadline_ns':1000*F.NS},now_ns=lambda:1,DIRECTORY=Path('/public'),
             new_file=mock.Mock(),begin_cleanup=mock.Mock(),close_all=mock.Mock(return_value=[]),closed_census=mock.Mock(return_value={}),
             mod=lambda name:SimpleNamespace(checked_resources=lambda value:{}),save=mock.Mock())
-        with mock.patch.object(F,'S',runtime),mock.patch.object(F,'topology',return_value=({},1)), \
+        with mock.patch.object(F,'F01_INSPECTOR_QUALIFICATION_SHA256',None), \
+             mock.patch.object(F,'S',runtime),mock.patch.object(F,'topology',return_value=({},1)), \
              mock.patch.object(F,'FormedPhases'),mock.patch.object(F,'FixtureStages') as fixture:
             fixture.return_value.invoke.return_value=({},b'{}',{})
             with self.assertRaisesRegex(F.Failure,'F01_GENUINE_STOPPED_INSPECTOR_NOT_QUALIFIED'):
