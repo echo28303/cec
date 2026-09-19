@@ -35,6 +35,12 @@ MAX_RECORD = 65536
 MAX_ARTIFACT_CALLS = 192
 MAX_CONTROL_CALLS = 4*4096+4*120+4*40+4
 MAX_CONTROL_BYTES = 2*1024**3
+MAX_FORMER_TRACE_FILES = 128
+MAX_FORMER_TRACE_BYTES = 8*1024**2
+FORMER_FREEZE_SHA256 = 'aa0f5774c3f03f8c980ab917dbfda81a64a468089e2794246937b23c2072057c'
+FORMER_IMAGE_SHA256 = 'ef2a1cc6f361495299741356f79d70b927f2e583afbaa1c702497eed496de6df'
+FORMER_IMAGE_BYTES = 499134128
+FORMER_OBSERVER_SHA256 = '3b3219ad0ceb314f2bb0823cfaf0000aebfae57c2621e084727bed252fb2cf79'
 SELF = Path(__file__).resolve()
 # Deliberately absent, rather than inferring authority from an arbitrary
 # PASS-shaped JSON supplied by a future caller. A reviewed follow-up must pin
@@ -104,14 +110,14 @@ def freeze_shape(value):
     fields(value, 'schema controller_sha256 runtime_sha256 client_sha256 source_commit runtime_plan_sha256 '
         'run_id manifest_sha256 config_hash_hex profile_id_hex genesis_sha256 network_id_hex '
         'former_image former_qualification_sha256 fixture_image inspector_qualification_sha256 '
-        'client_qualification_sha256 seed_sha256 source_closure_sha256')
-    need(value['schema'] == 'cec-formed-withholding-namespace-freeze-v1', 'F01_SEPARATE_TAG')
+        'client_qualification_sha256 seed_sha256 source_closure_sha256 tracer_image formation_job_sha256')
+    need(value['schema'] == 'cec-formed-withholding-namespace-freeze-v2', 'F01_SEPARATE_TAG')
     need(type(value['source_commit']) is str and re.fullmatch('[0-9a-f]{40}',value['source_commit'])
          and type(value['run_id']) is str and re.fullmatch('[0-9a-f]{32}',value['run_id']), 'F01_SOURCE_RUN')
     for key, pin in value.items():
         if key.endswith(('sha256','_hex')):
             need(digest(pin), 'F01_FREEZE_DIGEST')
-    for key in ('former_image','fixture_image'):
+    for key in ('former_image','fixture_image','tracer_image'):
         fields(value[key], 'path sha256 bytes')
         row = value[key]
         need(type(row['path']) is str and Path(row['path']).is_absolute()
@@ -227,6 +233,490 @@ def inspected(value, context, expected, signed):
     return value
 
 
+def former_argv(freeze, root):
+    root = Path(root)
+    job = [freeze['former_image']['path'],'--job',str(root/'former-job.json'),
+           '--job-sha256',freeze['formation_job_sha256']]
+    tracer = [freeze['tracer_image']['path'],'-ff','-qq','-s','4096','-e','trace=process',
+              '-o',str(root/'former-trace/process'),*job]
+    return job,tracer
+
+
+def former_new_file(runtime,path,raw):
+    runtime.new_file(path,raw,0o400)
+    fd = os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+
+def trace_records(raw):
+    """Join only actual unfinished/resumed syscall pairs; retain original bytes.
+
+    This is a deliberately closed process-only strace grammar. An unfamiliar
+    encoding is a failed stage, never permission to omit a trace record.
+    """
+    need(type(raw) is bytes and 0 < len(raw) <= 1024**2 and raw.endswith(b'\n'), 'F01_TRACE_BOUND')
+    try:
+        lines = raw.decode('ascii').splitlines()
+    except UnicodeError:
+        raise Failure('F01_TRACE_ENCODING') from None
+    records,pending = [],None
+    for line in lines:
+        need(len(line) <= 16384, 'F01_TRACE_LINE_BOUND')
+        if line.startswith('--- '):
+            need(re.fullmatch(r'--- SIG[A-Z0-9]+ \{.*\} ---',line) is not None, 'F01_TRACE_SIGNAL')
+            continue
+        if line.endswith(' <unfinished ...>'):
+            need(pending is None and re.match(r'[a-z0-9_]+\(',line) is not None, 'F01_TRACE_UNFINISHED')
+            pending = line
+            continue
+        if line.startswith('<... '):
+            resumed = re.fullmatch(r'<\.\.\. ([a-z0-9_]+) resumed>(.*)',line)
+            need(pending is not None and resumed is not None
+                 and pending.startswith(resumed[1]+'('), 'F01_TRACE_RESUME')
+            joined = pending[:-len(' <unfinished ...>')]+resumed[2]
+            records.append((joined,(pending+'\n'+line+'\n').encode()))
+            pending = None
+            continue
+        need(pending is None, 'F01_TRACE_INTERLEAVED')
+        records.append((line,(line+'\n').encode()))
+    need(pending is None, 'F01_TRACE_INCOMPLETE')
+    return records
+
+
+def trace_exec(line):
+    need(line.startswith('execve('), 'F01_TRACE_EXEC_KIND')
+    decoder = json.JSONDecoder()
+    try:
+        path,end = decoder.raw_decode(line,len('execve('))
+        need(line[end:end+2] == ', ', 'F01_TRACE_EXEC_SHAPE')
+        argv,end = decoder.raw_decode(line,end+2)
+        need(type(path) is str and type(argv) is list and argv
+             and all(type(x) is str for x in argv)
+             and re.fullmatch(r', (?:0x[0-9a-f]+|NULL)(?: /\* [0-9]+ vars \*/)?\) = 0',line[end:]),
+             'F01_TRACE_EXEC_SHAPE')
+    except (ValueError,TypeError):
+        raise Failure('F01_TRACE_EXEC_SHAPE') from None
+    return path,argv
+
+
+def formation_trace(traces, former_pid, argv, genesis_sha):
+    """Authenticate complete process/thread graph, not a global grep for wait4.
+
+    Only the former has a live start-time observation. The nested observer is
+    bound by exact inherited-fd exec, former-parent creation and wait4, and its
+    ordinary exit. No nested start ticks or captured native stdout are invented.
+    """
+    need(type(traces) is dict and 1 <= len(traces) <= MAX_FORMER_TRACE_FILES
+         and all(integer(pid,2) for pid in traces) and former_pid in traces
+         and sum(len(raw) for raw in traces.values()) <= MAX_FORMER_TRACE_BYTES,
+         'F01_TRACE_CENSUS')
+    records = {pid:trace_records(raw) for pid,raw in traces.items()}
+    edges,execs,exits,waits = {},{}, {},[]
+    allowed = {'clone','clone3','fork','vfork','execve','wait4','exit','exit_group'}
+    for pid,rows in records.items():
+        for line,raw in rows:
+            if line.startswith('+++'):
+                need(line == '+++ exited with 0 +++' and pid not in exits, 'F01_TRACE_ORDINARY_EXIT')
+                exits[pid] = sha(raw)
+                continue
+            call = re.match(r'([a-z0-9_]+)\(',line)
+            need(call is not None and call[1] in allowed, 'F01_TRACE_CALL')
+            need(pid not in exits, 'F01_TRACE_AFTER_EXIT')
+            if call[1] == 'execve':
+                need(pid not in execs, 'F01_TRACE_DUPLICATE_EXEC')
+                path,args = trace_exec(line)
+                execs[pid] = (path,args,sha(raw))
+            elif call[1] in ('clone','clone3','fork','vfork'):
+                returned = re.search(r'\) = ([1-9][0-9]*)$',line)
+                if returned:
+                    child = int(returned[1])
+                    need(child in traces and child not in edges and child != former_pid, 'F01_TRACE_CHILD_JOIN')
+                    edges[child] = (pid,'CLONE_THREAD' in line)
+                else:
+                    need(re.search(r'\) = -1 [A-Z0-9_]+(?: \([^\n]*\))?$',line) is not None,
+                         'F01_TRACE_FORK_RESULT')
+            elif call[1] == 'wait4':
+                # A successful wait must name the exact PID, ordinary status0,
+                # and return that same PID. WNOHANG=0 and errors are not proof.
+                waited = re.fullmatch(r'wait4\(([1-9][0-9]*), \[\{WIFEXITED\(s\) && WEXITSTATUS\(s\) == 0\}\], (?:0|WNOHANG), (?:NULL|\{.*\})\) = \1',line)
+                if waited:
+                    waits.append((pid,int(waited[1]),sha(raw)))
+                else:
+                    pending = re.fullmatch(r'wait4\([1-9][0-9]*, (?:NULL|0x[0-9a-f]+|\[\]), WNOHANG, (?:NULL|\{.*\})\) = 0',line)
+                    interrupted = re.fullmatch(r'wait4\([1-9][0-9]*, (?:NULL|0x[0-9a-f]+|\[\]), (?:0|WNOHANG), (?:NULL|\{.*\})\) = -1 EINTR \(Interrupted system call\)',line)
+                    need(pending is not None or interrupted is not None, 'F01_TRACE_OBSERVER_WAIT')
+            elif call[1] in ('exit','exit_group'):
+                need(re.fullmatch(r'exit(?:_group)?\(0\) = \?',line) is not None, 'F01_TRACE_EXIT_CALL')
+    need(set(exits) == set(traces) and set(edges) == set(traces)-{former_pid}, 'F01_TRACE_COMPLETE_TREE')
+    for pid in edges:
+        seen = set()
+        while pid != former_pid:
+            need(pid not in seen and pid in edges, 'F01_TRACE_CYCLE')
+            seen.add(pid);pid = edges[pid][0]
+    need(former_pid in execs and execs[former_pid][:2] == (argv[0],argv)
+         and len(execs) == 2, 'F01_TRACE_EXACT_EXEC_CENSUS')
+    observer_pid = next(pid for pid in execs if pid != former_pid)
+    path,args,_ = execs[observer_pid]
+    need(re.fullmatch(r'/proc/self/fd/(?:[3-9]|[1-9][0-9]+)',path) is not None
+         and len(args) == 6 and args[:3] == [path,'--inspect-genesis','--genesis']
+         and re.fullmatch(r'/proc/'+str(former_pid)+r'/fd/(?:[3-9]|[1-9][0-9]+)',args[3]) is not None
+         and args[4:] == ['--genesis-sha256',genesis_sha]
+         and edges[observer_pid] == (former_pid,False), 'F01_TRACE_OBSERVER_LINEAGE')
+    observer_waits = [row for row in waits if row[:2] == (former_pid,observer_pid)]
+    need(len(observer_waits) == 1, 'F01_TRACE_OBSERVER_WAIT')
+    # All other descendants are threads in those two genuine process trees.
+    need(all(thread or pid == observer_pid for pid,(_,thread) in edges.items()), 'F01_TRACE_EXTRA_PROCESS')
+    projection = {'schema':'cec-formed-withholding-observer-trace-v1','former_pid':former_pid,
+        'observer_pid':observer_pid,'observer_exec_sha256':execs[observer_pid][2],
+        'observer_exit_sha256':exits[observer_pid],'observer_wait_sha256':observer_waits[0][2],
+        'files':{str(pid):sha(raw) for pid,raw in sorted(traces.items())}}
+    return {'exec_record_sha256':execs[former_pid][2],'exit_record_sha256':exits[former_pid],
+            'observer_trace_sha256':sha(encoded(projection)),'projection':projection}
+
+
+class ObservedDescendants:
+    """Pidfds acquired from live ancestry only; never from trace-file PIDs.
+
+    Signal authority survives PID reuse through the held pidfd. No wait4 or
+    grandchild-reaped claim is made. Failure always requires outer whole-service
+    stop/census too: a process could exit before its descendants were observed.
+    """
+    def __init__(self,runtime,tracer):
+        self.S,self.tracer = runtime,tracer
+        self.handles = {}
+        self.closed = False
+
+    def scan(self):
+        need(not self.closed, 'F01_DESCENDANT_CLOSED')
+        S = self.S;E = S.mod('exec')
+        root = S.owned_identity(self.tracer)
+        parents = [root]+[row['identity'] for row in self.handles.values()]
+        for parent in parents:
+            try:
+                actual = S.process(parent['pid'])
+                need(actual['start_ticks'] == parent['start_ticks'], 'F01_DESCENDANT_PARENT_CHANGED')
+                if actual['state'] in ('Z','X'):
+                    continue
+                tasks = os.listdir('/proc/'+str(parent['pid'])+'/task')
+                need(len(tasks) <= 64 and all(re.fullmatch('[1-9][0-9]*',x) for x in tasks), 'F01_DESCENDANT_TASK_BOUND')
+                children = set()
+                for tid in tasks:
+                    raw = E.small('/proc/'+str(parent['pid'])+'/task/'+tid+'/children',4096)
+                    need(re.fullmatch(rb'(?:[1-9][0-9]*\s*)*',raw) is not None, 'F01_DESCENDANT_CHILDREN')
+                    children.update(map(int,raw.split()))
+                for pid in sorted(children):
+                    need(len(self.handles) < 16 or pid in self.handles, 'F01_DESCENDANT_BOUND')
+                    if pid in self.handles:
+                        continue
+                    before = S.process(pid)
+                    if before['state'] in ('Z','X'):
+                        continue
+                    need(before['parent_pid'] == parent['pid'], 'F01_DESCENDANT_ANCESTRY')
+                    group = E.small('/proc/'+str(pid)+'/cgroup',4096).strip()
+                    need(group == ('0::'+S.PLAN['resources']['cgroup']).encode(), 'F01_DESCENDANT_CGROUP')
+                    fd = os.pidfd_open(pid)
+                    try:
+                        after = S.process(pid);again = S.process(parent['pid'])
+                        need(all(after[k] == before[k] for k in ('pid','start_ticks','parent_pid'))
+                             and after['state'] not in ('Z','X') and again['start_ticks'] == parent['start_ticks']
+                             and E.small('/proc/'+str(pid)+'/cgroup',4096).strip() == group,
+                             'F01_DESCENDANT_CHANGED')
+                        self.handles[pid] = {'fd':fd,'identity':before,'observed_ns':S.now_ns(),'signals':[]}
+                        fd = None
+                        # Retain authority before fallible persistence. This is
+                        # an observation, not a Popen/wait4 or reaping claim.
+                        try:
+                            former_new_file(S,S.DIRECTORY/('formed-descendant-'+str(pid)+'.json'),encoded({
+                                'schema':'cec-formed-withholding-descendant-observation-v1','identity':before,
+                                'parent_identity':parent,'observed_ns':self.handles[pid]['observed_ns'],
+                                'clock':S.clock(),'cgroup':S.PLAN['resources']['cgroup'],
+                                'authority':'LIVE_ANCESTRY_PIDFD_ONLY','reaped':False}))
+                        except OSError:
+                            raise Failure('F01_DESCENDANT_PERSISTENCE') from None
+                    finally:
+                        if fd is not None:os.close(fd)
+            except FileNotFoundError:
+                # Fast-exited processes can be joined by trace on success.
+                # They confer no pidfd cleanup authority.
+                continue
+
+    def close(self,failed):
+        if self.closed:return []
+        self.closed = True  # descriptor failures cannot reopen the object
+        failures = []
+        for row in reversed(list(self.handles.values())):
+            try:
+                if failed:
+                    try:
+                        signal.pidfd_send_signal(row['fd'],signal.SIGKILL)
+                        row['signals'].append(signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            except BaseException:
+                failures.append('DESCENDANT_SIGNAL_FAILED')
+            finally:
+                try:os.close(row['fd'])
+                except BaseException:failures.append('DESCENDANT_DESCRIPTOR_CLOSE_FAILED')
+        return failures
+
+
+class RetainedFormation:
+    """One genuine offline former under an ordinary, directly retained tracer.
+
+    Inputs must already be staged by the separately qualified native fixture
+    orchestration. This adapter creates no votes, job, genesis, keys or fixture.
+    A completed object can later seed the final client plan, avoiding hash cycles.
+    """
+    def __init__(self,runtime,run,lease,freeze,root,arm,parent):
+        need(type(runtime) is types.ModuleType and type(lease) is runtime.HeldRunLease
+             and runtime.RUN is run and lease.path == run.path, 'F01_FORMER_REAL_LEASE')
+        need(type(runtime.CONTRACT) is runtime.RuntimeContract
+             and runtime.CONTRACT.kind == 'formed-withholding'
+             and runtime.CONTRACT.entrypoint == SELF.name, 'F01_RUNTIME_KIND')
+        self.S,self.run,self.lease = runtime,run,lease
+        self.freeze,self.root = freeze_shape(freeze),Path(root)
+        self.arm,self.parent = arm,parent
+        self.deadline = schedule(arm)['formed']
+        self.used,self.complete = False,None
+        self.tracer,self.descendants = None,None
+        self.owner = runtime.process(os.getpid())
+        need(self.root == runtime.DIRECTORY/'formed-client', 'F01_FORMER_FIXED_DIRECTORY')
+
+    def check(self):
+        S = self.S
+        self.lease.assert_held(self.run)
+        now = S.process(os.getpid())
+        need(all(now[k] == self.owner[k] for k in ('pid','parent_pid','start_ticks'))
+             and self.arm <= S.now_ns() < self.deadline
+             and S.clock() == S.PLAN['clock']
+             and S.PLAN['plan_sha256'] == self.freeze['runtime_plan_sha256'], 'F01_FORMER_OWNER_DEADLINE')
+        S.remaining()
+
+    def preflight(self):
+        S = self.S;E = S.mod('exec');freeze = self.freeze
+        self.check();qualification_required(freeze);S.private_dir(self.root)
+        raw = S.read(self.root/'former-job.json',MAX_RECORD)
+        need(sha(raw) == freeze['formation_job_sha256'], 'F01_FORMER_JOB_PIN')
+        job = S.parsed(raw,MAX_RECORD)
+        fields(job,'schema run_id run_path config_hash_hex profile_id_hex input_directory manifest_sha256 '
+                   'genesis_sha256 helper_sha256 observer payment_sha256 rc_sha256 publish_votes output_directory')
+        need(job['schema'] == 'cec-offline-formed-receipt-job-v1'
+             and all(job[k] == freeze[k] for k in ('run_id','config_hash_hex','profile_id_hex','manifest_sha256','genesis_sha256'))
+             and job['run_path'] == str(self.run.path)
+             and job['input_directory'] == str(self.root/'former-input')
+             and job['output_directory'] == str(self.root/'former-output')
+             and job['helper_sha256'] == freeze['former_image']['sha256'] == FORMER_IMAGE_SHA256
+             and freeze['former_image']['bytes'] == FORMER_IMAGE_BYTES
+             and freeze['former_qualification_sha256'] == FORMER_FREEZE_SHA256,
+             'F01_FORMER_JOB_CONTEXT')
+        qualification = S.REPO.parent/'cec-support/evidence/ironwood-migration/qualification-01/formed-receipt-qualified-freeze-01.json'
+        need(sha(S.read(qualification,2*1024**2,False)) == FORMER_FREEZE_SHA256, 'F01_FORMER_QUALIFICATION')
+        fields(job['observer'],'path sha256 bytes')
+        need(job['observer']['sha256'] == FORMER_OBSERVER_SHA256
+             and integer(job['observer']['bytes'],1,256*1024**2)
+             and Path(job['observer']['path']).is_absolute(), 'F01_FORMER_OBSERVER_PIN')
+        need(digest(job['payment_sha256']) and digest(job['rc_sha256'])
+             and type(job['publish_votes']) is list and len(job['publish_votes']) == 3, 'F01_FORMER_ARTIFACTS')
+        for index,vote in enumerate(job['publish_votes']):
+            fields(vote,'file sha256')
+            need(vote['file'] == 'vote-'+str(index)+'.bin' and digest(vote['sha256']), 'F01_FORMER_VOTE_PIN')
+        fields(self.parent,'pid start_ticks argv_sha256 source_path source_sha256 image')
+        fields(self.parent['image'],'path sha256 bytes device inode')
+        need(self.parent['pid'] == self.owner['pid'] and self.parent['start_ticks'] == self.owner['start_ticks']
+             and self.parent['source_path'] == str(SELF)
+             and self.parent['source_sha256'] == freeze['controller_sha256']
+             and sha(S.read(SELF,S.SOURCE_LIMIT,False)) == freeze['controller_sha256']
+             and sha(E.small('/proc/self/cmdline',65536)) == self.parent['argv_sha256'], 'F01_FORMER_PARENT')
+        python = S.PLAN['input']['tool_images']['python']
+        need(all(self.parent['image'][k] == python[k] for k in ('path','sha256','bytes')), 'F01_FORMER_PARENT_IMAGE')
+        image = os.stat('/proc/self/exe')
+        need((image.st_dev,image.st_ino,image.st_size) == tuple(self.parent['image'][k] for k in ('device','inode','bytes')),
+             'F01_FORMER_PARENT_EXECUTABLE')
+        S.private_dir(self.root/'former-input')
+        need(not (self.root/'former-output').exists(), 'F01_FORMER_OUTPUT_EXISTS')
+        self.job,self.job_raw = job,raw
+        # All verification is genuine in the pinned former. These reads only
+        # authenticate staging; they do not claim cryptographic validity.
+        refs = {'manifest.json':job['manifest_sha256'],'engine-genesis.json':job['genesis_sha256'],
+                'payment.bin':job['payment_sha256'],'rc.bin':job['rc_sha256'],
+                **{v['file']:v['sha256'] for v in job['publish_votes']}}
+        need(set(os.listdir(self.root/'former-input')) == set(refs), 'F01_FORMER_INPUT_CENSUS')
+        self.inputs = {}
+        for name,pin in refs.items():
+            value = S.read(self.root/'former-input'/name,16*1024**2 if name == 'engine-genesis.json' else 1024**2)
+            need(sha(value) == pin, 'F01_FORMER_INPUT_PIN');self.inputs[name] = value
+        S.private_dir(self.root)
+        return E
+
+    def observe_former(self,image,argv):
+        S = self.S;E = S.mod('exec')
+        candidates = []
+        for row in self.descendants.handles.values():
+            identity = row['identity']
+            if identity['parent_pid'] != self.tracer['child'].pid:continue
+            try:
+                pid = identity['pid'];before = S.process(pid)
+                if before['state'] in ('Z','X'):continue
+                info = os.stat('/proc/'+str(pid)+'/exe')
+                if (info.st_dev,info.st_ino) != (image['device'],image['inode']):continue
+                command = E.small('/proc/'+str(pid)+'/cmdline',16384)
+                need(command == b'\0'.join(x.encode() for x in argv)+b'\0', 'F01_FORMER_EXEC_ARGV')
+                status = E.small('/proc/'+str(pid)+'/status',65536).decode('ascii')
+                for field,wanted in (('CapInh',0),('CapPrm',0),('CapEff',0),('CapBnd',0),('CapAmb',0),('NoNewPrivs',1)):
+                    match = re.search(r'^'+field+r':\s*([0-9a-f]+)$',status,re.M)
+                    need(match is not None and int(match[1],10 if field=='NoNewPrivs' else 16) == wanted,
+                         'F01_FORMER_DROPPED_CAPABILITIES')
+                after = S.process(pid)
+                need(all(before[k] == after[k] == identity[k] for k in ('pid','start_ticks','parent_pid'))
+                     and after['state'] not in ('Z','X')
+                     and S.namespaces(pid) == S.namespaces(), 'F01_FORMER_LIVE_IDENTITY')
+                candidates.append({'identity':{k:after[k] for k in ('pid','start_ticks','parent_pid')},
+                    'observed_ns':S.now_ns(),'image':image,'argv':argv,
+                    'cgroup':S.PLAN['resources']['cgroup'],'clock':S.clock()})
+            except FileNotFoundError:
+                continue
+        need(len(candidates) <= 1, 'F01_FORMER_AMBIGUOUS')
+        return candidates[0] if candidates else None
+
+    def validate_result(self,raw,receipt):
+        result = self.S.parsed(raw,MAX_RECORD);job = self.job
+        fields(result,'schema status job_sha256 run_id manifest_sha256 engine_genesis_sha256 config_hash_hex '
+            'profile_id_hex helper_sha256 observer_sha256 payment_sha256 rc_sha256 publish_vote_sha256 '
+            'publish_signers tx_id_hex receipt_sha256 receipt_bytes genesis_anchor_only native_contract scope')
+        need(result['schema'] == 'cec-offline-formed-receipt-result-v1' and result['status'] == 'PASS_FORMATION_ONLY'
+             and result['job_sha256'] == self.freeze['formation_job_sha256']
+             and all(result[k] == job[k] for k in ('run_id','manifest_sha256','config_hash_hex','profile_id_hex',
+                 'helper_sha256','payment_sha256','rc_sha256'))
+             and result['engine_genesis_sha256'] == job['genesis_sha256']
+             and result['observer_sha256'] == job['observer']['sha256']
+             and result['publish_vote_sha256'] == [v['sha256'] for v in job['publish_votes']]
+             and result['publish_signers'] == [0,1,2] and all(type(x) is int for x in result['publish_signers'])
+             and result['tx_id_hex'] == sha(b'CEC\0'+(5).to_bytes(2,'little')+b'TX-ID'
+                 +(1).to_bytes(2,'little')+len(self.inputs['payment.bin']).to_bytes(8,'little')+self.inputs['payment.bin'])
+             and result['receipt_sha256'] == sha(receipt)
+             and integer(result['receipt_bytes'],1,65536) and result['receipt_bytes'] == len(receipt)
+             and result['genesis_anchor_only'] is True
+             and result['native_contract'] == 'ApplicationGenesis::load complete parsed contract and ordinary child exit0; raw nested stdout and PID are private to existing API; external process trace required'
+             and result['scope'] == 'Offline canonical formation and complete validation only. No live withholding, continued conflict, privacy, native-network or acceptance evidence. No votes created or receipt submitted.',
+             'F01_FORMER_RESULT')
+        return result
+
+    def invoke(self):
+        S = self.S;fds = [];primary = None;secondary_errors = []
+        need(not self.used, 'F01_FORMER_ONCE');self.used = True
+        started = S.now_ns()
+        try:
+            # The independently frozen job digest is bound in durable poison
+            # before job/image/lease preflight or any launch. No retry on error.
+            former_new_file(S,S.DIRECTORY/'formed-former-attempt.json',encoded({
+                'schema':'cec-formed-withholding-former-attempt-v1','job_sha256':self.freeze['formation_job_sha256'],
+                'runtime_plan_sha256':self.freeze['runtime_plan_sha256'],'owner':self.owner,'consumed_ns':started}))
+            E = self.preflight()
+            images,image_stats = {},{}
+            for name in ('former_image','tracer_image'):
+                ref = self.freeze[name]
+                fd,image = E.verified_executable(ref['path'],ref['sha256'],self.deadline/NS)
+                fds.append(fd)
+                need(os.fstat(fd).st_size == ref['bytes'], 'F01_FORMER_IMAGE_SIZE')
+                images[name] = image
+                image_stats[name] = S.identity(os.fstat(fd))
+            (self.root/'former-trace').mkdir(mode=0o700)
+            argv,tracer_argv = former_argv(self.freeze,self.root)
+            with S.deadline_scope(self.deadline):
+                self.tracer = S.retain('formed-former-tracer',tracer_argv,image_fd=fds[1],pass_fds=(fds[1],),drop_caps=True,workers=1)
+                self.descendants = ObservedDescendants(S,self.tracer)
+                observed = None
+                while not S.exit_observed(self.tracer):
+                    self.check();self.descendants.scan()
+                    if observed is None:
+                        observed = self.observe_former(images['former_image'],argv)
+                        if observed is not None:
+                            former_new_file(S,self.root/'former-identity.json',encoded(observed))
+                    S.check_logs()
+                    names = os.listdir(self.root/'former-trace')
+                    need(len(names) <= MAX_FORMER_TRACE_FILES
+                         and all(re.fullmatch(r'process\.[1-9][0-9]*',name) for name in names), 'F01_TRACE_FILE_NAMES')
+                    need(sum((self.root/'former-trace'/name).stat().st_size for name in names) <= MAX_FORMER_TRACE_BYTES,
+                         'F01_TRACE_STORAGE_BOUND')
+                    time.sleep(min(0.002,max(0,(self.deadline-S.now_ns())/NS)))
+                S.reap(self.tracer,self.deadline/NS)
+                tracer_pair = terminal_identity(self.tracer,os.getpid(),tracer_argv)
+                need(observed is not None, 'F01_FORMER_LIVE_IDENTITY_MISSED')
+                need(all(os.fstat(self.tracer[key].fileno()).st_size == 0 for key in ('stdout','stderr')),
+                     'F01_FORMER_STDIO')
+                traces = {int(name.split('.')[1]):S.read(self.root/'former-trace'/name,1024**2)
+                          for name in os.listdir(self.root/'former-trace')}
+                identity = observed['identity'];pid = identity['pid']
+                projection = formation_trace(traces,pid,argv,self.job['genesis_sha256'])
+                need(all(not Path('/proc/'+str(child)).exists() for child in self.descendants.handles)
+                     and (pid,identity['start_ticks']) != tracer_pair,
+                     'F01_FORMER_IDENTITY_ABSENT')
+                need(S.read(self.root/'former-job.json',MAX_RECORD) == self.job_raw
+                     and all(S.read(self.root/'former-input'/name,len(raw)) == raw for name,raw in self.inputs.items()),
+                     'F01_FORMER_INPUT_CHANGED')
+                for name,fd in zip(('former_image','tracer_image'),fds):
+                    named = os.stat(self.freeze[name]['path'],follow_symlinks=False);held = os.fstat(fd)
+                    need(S.identity(named) == S.identity(held) == image_stats[name], 'F01_FORMER_IMAGE_CHANGED')
+                S.private_dir(self.root/'former-output')
+                need(set(os.listdir(self.root/'former-output')) == {'receipt.bin','result.json'}, 'F01_FORMER_OUTPUT_CENSUS')
+                raw = S.read(self.root/'former-output/result.json',MAX_RECORD)
+                receipt = S.read(self.root/'former-output/receipt.bin',65536)
+                self.result = self.validate_result(raw,receipt)
+                self.check()
+                complete = {'schema':'cec-formed-withholding-formation-completion-v1','parent':self.parent,
+                    'run_id':self.freeze['run_id'],'runtime_plan_sha256':self.freeze['runtime_plan_sha256'],
+                    'clock':{k:S.clock()[k] for k in ('boot_id','time_namespace')},
+                    'cgroup':S.PLAN['resources']['cgroup'],'started_ns':started,'finished_ns':S.now_ns(),
+                    'job_sha256':self.freeze['formation_job_sha256'],'result_sha256':sha(raw),'receipt_sha256':sha(receipt),
+                    'tracer':{'pid':tracer_pair[0],'start_ticks':tracer_pair[1],'parent_pid':os.getpid(),
+                        'image_path':self.freeze['tracer_image']['path'],'image_sha256':self.freeze['tracer_image']['sha256'],
+                        'argv':tracer_argv,'exit_code':0,'reaped':True,'identity_absent':True},
+                    'former':{**identity,'image_path':argv[0],'image_sha256':self.freeze['former_image']['sha256'],
+                        'argv':argv,'job_path':argv[2],'exit_code':0,'identity_absent':True,'terminal_source':'process_trace',
+                        'observed_ns':observed['observed_ns'],'identity_observation_sha256':sha(encoded(observed)),
+                        'exec_record_sha256':projection['exec_record_sha256'],'exit_record_sha256':projection['exit_record_sha256']},
+                    'observer_trace_sha256':projection['observer_trace_sha256']}
+                former_new_file(S,self.root/'observer-trace.json',encoded(projection['projection']))
+                former_new_file(S,self.root/'former-result.json',raw)
+                former_new_file(S,self.root/'receipt.bin',receipt)
+                former_new_file(S,self.root/'formation-completion.json',encoded(complete))
+                self.check()  # late placement is failure, not an extended deadline
+                self.complete = complete
+        except BaseException as error:
+            primary = error
+        finally:
+            if self.descendants is not None:
+                secondary_errors.extend(self.descendants.close(primary is not None))
+            if primary is not None and self.tracer is not None:
+                # Stop only our direct tracer here. This does not change the
+                # outer engine-before-node shutdown order. Its real Popen stays
+                # in S.OWNED even if this bounded attempt cannot close it.
+                try:
+                    S.begin_cleanup()
+                    S.send_signal(self.tracer,signal.SIGKILL)
+                    S.reap(self.tracer,time.monotonic()+S.remaining(1,True))
+                except BaseException:
+                    secondary_errors.append('FORMER_TRACER_CLOSE_FAILED')
+            for fd in reversed(fds):
+                try:os.close(fd)
+                except BaseException:secondary_errors.append('FORMER_IMAGE_DESCRIPTOR_CLOSE_FAILED')
+            if primary is not None:
+                # Direct tracer remains S.OWNED; outer failure cleanup preserves
+                # engine-before-node order. Unobserved descendants require the
+                # existing exact-unit service stop/census, never guessed kills.
+                self.complete = None
+                try:
+                    S.new_file(S.DIRECTORY/'formed-former-cleanup.json',encoded({
+                        'schema':'cec-formed-withholding-former-cleanup-v1','status':'INCOMPLETE',
+                        'whole_service_stop_and_census_required':True,'secondary_failures':secondary_errors}),0o400)
+                except BaseException:pass
+        if primary is not None:raise primary
+        if secondary_errors:self.complete = None
+        need(not secondary_errors, 'F01_FORMER_DESCRIPTOR_CLEANUP')
+        return self.complete
+
+
 class RetainedActions:
     """Actual ordinary wait4 lifecycle via the unchanged retained runtime.
 
@@ -234,7 +724,7 @@ class RetainedActions:
     Failure is terminal, including a child whose own internal claim is absent.
     Completion records are minted only from this instance's retained Popen.
     """
-    def __init__(self, runtime, client, freeze, root, plan, plan_sha, holder, net_fd, user_fd, former_item):
+    def __init__(self, runtime, client, freeze, root, plan, plan_sha, holder, net_fd, user_fd, formation):
         need(type(runtime) is types.ModuleType and type(client) is types.ModuleType, 'F01_MODULES')
         self.S,self.C = runtime,client
         self.freeze = freeze_shape(freeze)
@@ -246,13 +736,29 @@ class RetainedActions:
         self.owner_pid = os.getpid()
         self.owner_start = runtime.process(self.owner_pid)['start_ticks']
         self.sequence,self.failed = 0,False
-        self.identities = set()
-        need(any(x is former_item for x in runtime.OWNED), 'F01_RETAINED_FORMER_REQUIRED')
-        former_argv = former_item['record'].get('actual_argv',former_item['record'].get('argv'))
-        need(type(former_argv) is list and len(former_argv) == 5
-             and former_argv[0] == freeze['former_image']['path'] and former_argv[1] == '--job'
-             and former_argv[3:] == ['--job-sha256',plan['formation']['job_sha256']], 'F01_FORMER_ARGV')
-        self.former_identity = terminal_identity(former_item,self.owner_pid,former_argv)
+        need(type(formation) is RetainedFormation and formation.S is runtime
+             and formation.root == self.root and formation.freeze == self.freeze
+             and formation.complete is not None and formation.parent == plan['parent']
+             and formation.arm == plan['arm_ns'] and formation.complete['clock'] == plan['clock']
+             and formation.complete['cgroup'] == plan['cgroup']
+             and all(plan[k] == freeze[k] for k in ('run_id','manifest_sha256','config_hash_hex',
+                 'profile_id_hex','genesis_sha256','runtime_plan_sha256'))
+             and any(x is formation.tracer for x in runtime.OWNED), 'F01_RETAINED_FORMER_REQUIRED')
+        _,tracer_argv = former_argv(freeze,self.root)
+        tracer_pair = terminal_identity(formation.tracer,self.owner_pid,tracer_argv)
+        self.former_identity = tuple(formation.complete['former'][k] for k in ('pid','start_ticks'))
+        self.identities = {tracer_pair,self.former_identity}
+        need(len(self.identities) == 2
+             and runtime.read(self.root/'formation-completion.json',MAX_RECORD) == encoded(formation.complete)
+             and sha(encoded(formation.complete)) == plan['formation']['completion_sha256']
+             and all(plan['formation'][k] == formation.complete[k] for k in ('job_sha256','result_sha256','receipt_sha256'))
+             and plan['formation']['tracer'] == freeze['tracer_image']
+             and plan['formation']['helper_sha256'] == freeze['former_image']['sha256']
+             and plan['formation']['observer_sha256'] == formation.job['observer']['sha256']
+             and plan['formation']['rc_sha256'] == formation.job['rc_sha256']
+             and plan['formation']['vote_sha256'] == [v['sha256'] for v in formation.job['publish_votes']]
+             and plan['t'] == {k:formation.result[k] for k in ('tx_id_hex','payment_sha256')},
+             'F01_SEALED_FORMATION_REQUIRED')
         self.attempt_directory = self.root/'controller-attempts'
         self.attempt_directory.mkdir(mode=0o700)
         need(sha(encoded(plan)) == plan_sha and plan['client_sha256'] == freeze['client_sha256'], 'F01_ACTION_PLAN')
@@ -346,16 +852,7 @@ class RetainedActions:
 
     @staticmethod
     def formation_completion():
-        """Explicit unresolved ordinary-strace graph; never mint false wait4.
-
-        A future adapter must own/reap tracer, observe the live former's actual
-        PID/start/parent/cgroup/exec identity, and bind fresh process-only trace
-        exec/exit/wait lineage. Nested observer starttime/raw stdout are not
-        required or inferred. A former that exits before actual identity
-        observation is a failed/incomplete stage, not reconstructed provenance.
-        The leaf's current direct-child formation schema also needs an explicit
-        distinct graph revision before this controller can create its record.
-        """
+        """No unbound completion constructor. Use actual RetainedFormation."""
         raise Failure('F01_TRACER_FORMER_GRAPH_ADAPTER_REQUIRED')
 
 
@@ -503,10 +1000,10 @@ def bootstrap(controller_sha):
 def template(raw, expected, input_sha, controller_sha):
     need(type(raw) is bytes and digest(expected) and sha(raw) == expected, 'F01_TEMPLATE_PIN')
     value = S.parsed(raw,MAX_RECORD)
-    need(type(value) is dict and value.get('schema') == 'cec-formed-withholding-namespace-template-v1', 'F01_TEMPLATE_TAG')
+    need(type(value) is dict and value.get('schema') == 'cec-formed-withholding-namespace-template-v2', 'F01_TEMPLATE_TAG')
     need('runtime_plan_sha256' not in value and set(value) >= {'runtime_input_sha256','unit'}, 'F01_TEMPLATE_FIELDS')
     projected = {k:v for k,v in value.items() if k not in ('runtime_input_sha256','unit')}
-    projected.update(schema='cec-formed-withholding-namespace-freeze-v1',runtime_plan_sha256=S.PLAN['plan_sha256'])
+    projected.update(schema='cec-formed-withholding-namespace-freeze-v2',runtime_plan_sha256=S.PLAN['plan_sha256'])
     freeze_shape(projected)
     need(value['runtime_input_sha256'] == input_sha == S.PLAN['input_sha256']
          and value['controller_sha256'] == controller_sha == S.CONTRACT.extra_sources[SELF.name]

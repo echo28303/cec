@@ -137,8 +137,9 @@ class EntryTests(unittest.TestCase):
                 F.qualification_required({'inspector_qualification_sha256':H(2),'client_qualification_sha256':H(2)})
 
     def test_template_joins_frozen_input_sources_network_and_exact_tag(self):
-        value={'schema':'cec-formed-withholding-namespace-template-v1','source_commit':'a'*40,'run_id':'b'*32,
+        value={'schema':'cec-formed-withholding-namespace-template-v2','source_commit':'a'*40,'run_id':'b'*32,
             'former_image':{'path':'/public/former','sha256':H(1),'bytes':100},
+            'tracer_image':{'path':'/public/strace','sha256':H(3),'bytes':100},'formation_job_sha256':H(4),
             'fixture_image':{'path':'/public/fixture','sha256':H(2),'bytes':100},
             'runtime_input_sha256':H(3),'unit':'cec-ram-formed-withholding-public01.service'}
         for i,key in enumerate(('controller_sha256','runtime_sha256','client_sha256','manifest_sha256',

@@ -31,8 +31,9 @@ H = lambda n:f'{n:064x}'
 
 
 def freeze():
-    value = {'schema':'cec-formed-withholding-namespace-freeze-v1','source_commit':'a'*40,'run_id':'b'*32,
+    value = {'schema':'cec-formed-withholding-namespace-freeze-v2','source_commit':'a'*40,'run_id':'b'*32,
         'former_image':{'path':'/public/former','sha256':H(1),'bytes':100},
+        'tracer_image':{'path':'/public/strace','sha256':H(3),'bytes':100},'formation_job_sha256':H(4),
         'fixture_image':{'path':'/public/fixture','sha256':H(2),'bytes':100}}
     for i,key in enumerate(('controller_sha256','runtime_sha256','client_sha256','runtime_plan_sha256',
         'manifest_sha256','config_hash_hex','profile_id_hex','genesis_sha256','network_id_hex',
