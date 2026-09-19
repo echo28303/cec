@@ -5,7 +5,9 @@ import importlib.util
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -118,6 +120,34 @@ class FormerTests(unittest.TestCase):
         self.assertEqual(argv,['/public/former','--job','/public/client/former-job.json','--job-sha256',H(1)])
         self.assertEqual(tracer,['/public/strace','-ff','-qq','-s','4096','-e','trace=process',
             '-o','/public/client/former-trace/process',*argv])
+
+    def test_actual_tracer_retains_required_exit_records(self):
+        # A real owned child catches quiet-mode semantics that synthetic traces
+        # cannot establish. No native payment or private run is involved.
+        image = os.environ.get('CEC_FORMER_TRACER_IMAGE', '/usr/bin/strace')
+        with tempfile.TemporaryDirectory(prefix='cec-public-former-trace-') as directory:
+            root = Path(directory)
+            (root/'former-trace').mkdir()
+            freeze = {'former_image':{'path':'/usr/bin/true'},
+                      'tracer_image':{'path':image},'formation_job_sha256':H(1)}
+            _, tracer = F.former_argv(freeze,root)
+            result = subprocess.run(tracer,capture_output=True,timeout=5)
+            self.assertEqual((result.returncode,result.stdout,result.stderr),(0,b'',b''))
+            files = list((root/'former-trace').glob('process.*'))
+            self.assertEqual(len(files),1)
+            records = F.trace_records(files[0].read_bytes())
+            self.assertEqual(records[-1][0],'+++ exited with 0 +++')
+            self.assertFalse(Path('/proc',files[0].suffix[1:]).exists())
+            # The original double-quiet configuration must remain a failing
+            # evidence source; do not invent or normalize its missing terminal.
+            old = list(tracer);old[2] = '-qq'
+            old[8] = str(root/'former-trace/old')
+            result = subprocess.run(old,capture_output=True,timeout=5)
+            self.assertEqual((result.returncode,result.stdout,result.stderr),(0,b'',b''))
+            files = list((root/'former-trace').glob('old.*'))
+            self.assertEqual(len(files),1)
+            self.assertNotIn(b'+++ exited with 0 +++',files[0].read_bytes())
+            self.assertFalse(Path('/proc',files[0].suffix[1:]).exists())
 
     def test_pidfd_cleanup_never_calls_pid_kill_or_wait4(self):
         value = F.ObservedDescendants(SimpleNamespace(),{})
