@@ -1744,6 +1744,11 @@ class ReadOnlyClient:
         self.phases, self.holder, self.net_fd, self.user_fd = phases, holder, net_fd, user_fd
         self.sequence, self.artifacts, self.controls, self.retained = 0, 0, 0, 0
         self.item, self.closed = None, False
+        # Capture the enclosing lifetime before any temporary request scope.
+        self.server_deadline_ns = min(S.PLAN['work_deadline_ns'],
+            S.CALL_DEADLINE_NS if S.CALL_DEADLINE_NS is not None else S.PLAN['work_deadline_ns'])
+        need(integer(self.server_deadline_ns, 1) and S.now_ns() < self.server_deadline_ns,
+             'F01_READONLY_SERVER_DEADLINE')
         self.check()
 
     def check(self):
@@ -1761,7 +1766,7 @@ class ReadOnlyClient:
             own = self.check()
             artifact, maximum = readonly_operation(body, info)
             need(address in [r['abci' if info else 'api'] for r in S.PLAN['routes']['roster']], 'F01_READONLY_ENDPOINT')
-            need(integer(until, 1, 2**64-1) and S.now_ns()+200_000_000 < until <= S.PLAN['work_deadline_ns']
+            need(integer(until, 1, 2**64-1) and S.now_ns()+200_000_000 < until <= self.server_deadline_ns
                  and (S.CALL_DEADLINE_NS is None or until <= S.CALL_DEADLINE_NS), 'F01_READONLY_DEADLINE')
             need((self.artifacts < MAX_ARTIFACT_CALLS if artifact else self.controls < MAX_CONTROL_CALLS)
                  and self.retained + maximum <= MAX_CONTROL_BYTES, 'F01_READONLY_BOUND')
@@ -1780,7 +1785,8 @@ class ReadOnlyClient:
             former_new_file(S, path, raw)
             with S.deadline_scope(until-150_000_000):
                 if self.item is None:
-                    self.item = S.start_formed_client(self.holder, self.net_fd, self.user_fd)
+                    self.item = S.start_formed_client(self.holder, self.net_fd, self.user_fd,
+                        server_deadline_ns=self.server_deadline_ns)
                     ready = self.item['line'].receive(S.remaining(2))
                     actual = S.owned_identity(self.item, True)
                     need(ready == {'schema':'cec-formed-readonly-ready-v1',

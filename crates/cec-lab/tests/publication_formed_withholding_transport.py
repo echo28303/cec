@@ -57,7 +57,7 @@ class FakeLine:
 def fake_server(x):
  item={'record':{'pid':987654321,'start_ticks':123,'formed_client_authority_sha256':H(9)},'pidfd':None}
  item['line']=FakeLine(item)
- def start(*args):S.OWNED.append(item);return item
+ def start(*args,**kwargs):S.OWNED.append(item);return item
  with mock.patch.object(S,'start_formed_client',side_effect=start) as launch,mock.patch.object(S,'owned_identity',return_value=item['record']),mock.patch.object(F,'readonly_close',side_effect=lambda i,u,p=None:p) as close:
   yield item,launch,close
 
@@ -95,6 +95,30 @@ class TransportTests(unittest.TestCase):
    self.assertEqual(launch.call_count,1);self.assertEqual(x.client.sequence,2)
    self.assertEqual(len(list(x.directory.glob('formed-readonly-*.observation.json'))),2)
    x.client.close(S.now_ns()+F.NS);self.assertTrue(x.client.closed)
+
+ def test_server_lifetime_is_not_first_request_deadline(self):
+  with parent_context() as x,fake_server(x) as (_,launch,_):
+   until=S.now_ns()+F.NS
+   x.client.request('127.0.0.1:1234',{'operation':'get_health'},deadline_ns=until)
+   self.assertEqual(launch.call_args.kwargs,{'server_deadline_ns':S.PLAN['work_deadline_ns']})
+   self.assertGreater(x.client.server_deadline_ns,until)
+
+ def test_original_enclosing_lifetime_survives_temporary_scope(self):
+  with parent_context() as x:
+   until=S.now_ns()+5*F.NS
+   with S.deadline_scope(until):
+    client=F.ReadOnlyClient(x.phases,x.client.holder,3,4)
+   with fake_server(x) as (_,launch,_):
+    client.request('127.0.0.1:1234',{'operation':'get_health'},deadline_ns=S.now_ns()+F.NS)
+    self.assertEqual(launch.call_args.kwargs,{'server_deadline_ns':until})
+    with self.assertRaisesRegex(F.Failure,'F01_READONLY_DEADLINE'):
+     client.request('127.0.0.1:1234',{'operation':'get_health'},deadline_ns=until+1)
+
+ def test_expired_enclosing_lifetime_rejected_before_holder_read(self):
+  with parent_context() as x,mock.patch.object(S,'CALL_DEADLINE_NS',S.now_ns()-1),mock.patch.object(S,'_namespace_holder') as holder:
+   with self.assertRaisesRegex(F.Failure,'F01_READONLY_SERVER_DEADLINE'):
+    F.ReadOnlyClient(x.phases,x.client.holder,3,4)
+   holder.assert_not_called()
 
  def test_consumed_claim_survives_failed_start_and_prevents_retry(self):
   with parent_context() as x,mock.patch.object(S,'start_formed_client',side_effect=RuntimeError('PRIMARY')):
@@ -238,8 +262,14 @@ class TransportTests(unittest.TestCase):
     item={'child':child,'record':record,'pidfd':os.pidfd_open(child.pid),'stdout':None,'stderr':None,'line':S.Line(child.stdout.fileno(),child.stdin.fileno())}
     S.OWNED.append(item)
     with mock.patch.object(S,'start_formed_client',return_value=item),mock.patch.object(S,'check_logs'):
-     raw=x.client.request('127.0.0.1:1234',{'operation':'get_health'},deadline_ns=S.now_ns()+2*F.NS)
-     self.assertEqual(raw,RESPONSE);x.client.close(S.now_ns()+2*F.NS)
+     first_until=S.now_ns()+2*F.NS
+     raw=x.client.request('127.0.0.1:1234',{'operation':'get_health'},deadline_ns=first_until)
+     self.assertEqual(raw,RESPONSE)
+     time.sleep(max(0,(first_until-S.now_ns())/F.NS)+0.02)
+     self.assertGreater(S.now_ns(),first_until)
+     self.assertEqual(x.client.request('127.0.0.1:1234',{'operation':'get_health'},
+       deadline_ns=S.now_ns()+2*F.NS),RESPONSE)
+     x.client.close(S.now_ns()+2*F.NS)
     self.assertEqual(record['exit_code'],0);self.assertTrue(record['reaped']);self.assertTrue(record['identity_absent'])
     print('PUBLIC_READONLY_CHILD_CLOSED '+json.dumps(record,sort_keys=True),flush=True)
    finally:
