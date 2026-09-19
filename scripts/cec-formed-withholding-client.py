@@ -193,7 +193,7 @@ def plan_shape(p):
     fields(p, 'schema run_id manifest_sha256 config_hash_hex profile_id_hex genesis_sha256 runtime_plan_sha256 '
            'client_sha256 interpreter_sha256 directory parent namespace host_namespace clock cgroup arm_ns work_deadline_ns '
            'roster t u formation')
-    need(p['schema'] == 'cec-formed-withholding-client-plan-v1'
+    need(p['schema'] == 'cec-formed-withholding-client-plan-v2'
          and type(p['run_id']) is str and re.fullmatch('[0-9a-f]{32}', p['run_id']), 'PLAN_TAG_RUN')
     for k in ('manifest_sha256', 'config_hash_hex', 'profile_id_hex', 'genesis_sha256',
               'runtime_plan_sha256', 'client_sha256', 'interpreter_sha256'):
@@ -236,10 +236,15 @@ def plan_shape(p):
     need(p['t']['tx_id_hex'] != p['u']['tx_id_hex']
          and p['t']['payment_sha256'] != p['u']['payment_sha256'], 'DISTINCT_U')
     f = p['formation']
-    fields(f, 'job_sha256 result_sha256 receipt_sha256 completion_sha256 helper_sha256 observer_sha256 rc_sha256 vote_sha256 tracer')
-    need(all(digest(v) for k, v in f.items() if k not in ('vote_sha256', 'tracer'))
+    fields(f, 'job_sha256 result_sha256 receipt_sha256 completion_sha256 helper_sha256 observer_sha256 rc_sha256 vote_sha256 publish_signers tracer')
+    need(all(digest(v) for k, v in f.items() if k not in ('vote_sha256', 'publish_signers', 'tracer'))
          and type(f['vote_sha256']) is list and len(f['vote_sha256']) == 3
          and all(digest(v) for v in f['vote_sha256']) and len(set(f['vote_sha256'])) == 3, 'FORMATION_PINS')
+    # These are canonical validator indexes sealed by the genuine formation
+    # coordinator, not the positions of operator names in its selected roster.
+    need(type(f['publish_signers']) is list and len(f['publish_signers']) == 3
+         and all(number(index, 0, 3) for index in f['publish_signers'])
+         and f['publish_signers'] == sorted(set(f['publish_signers'])), 'FORMATION_SIGNERS')
     fields(f['tracer'], 'path sha256 bytes')
     absolute(f['tracer']['path'])
     need(digest(f['tracer']['sha256']) and number(f['tracer']['bytes'], 1, 64*1024**2), 'TRACER_IMAGE')
@@ -421,7 +426,7 @@ def formation(root, p, used_children):
         'profile_id_hex':p['profile_id_hex'], 'helper_sha256':f['helper_sha256'],
         'observer_sha256':f['observer_sha256'], 'payment_sha256':p['t']['payment_sha256'],
         'rc_sha256':f['rc_sha256'], 'publish_vote_sha256':f['vote_sha256'],
-        'publish_signers':[0, 1, 2], 'tx_id_hex':p['t']['tx_id_hex'], 'receipt_sha256':f['receipt_sha256'],
+        'publish_signers':f['publish_signers'], 'tx_id_hex':p['t']['tx_id_hex'], 'receipt_sha256':f['receipt_sha256'],
         'receipt_bytes':len(receipt), 'genesis_anchor_only':True}
     expected.update(native_contract=FORMER_NATIVE, scope=FORMER_SCOPE)
     need(all(type(result[k]) is type(v) and result[k] == v for k, v in expected.items())

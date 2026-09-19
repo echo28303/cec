@@ -36,7 +36,7 @@ class Fixture:
         (self.root/'ledger/lease').touch(mode=0o600)
         self.u = b'EXPLICIT PUBLIC SYNTHETIC U; NOT A NATIVE PAYMENT'
         seal(self.root/'u.bin', self.u)
-        self.p = {'schema':'cec-formed-withholding-client-plan-v1', 'run_id':'ab'*16,
+        self.p = {'schema':'cec-formed-withholding-client-plan-v2', 'run_id':'ab'*16,
             'manifest_sha256':H(1), 'config_hash_hex':H(2), 'profile_id_hex':H(3), 'genesis_sha256':H(4),
             'runtime_plan_sha256':H(5), 'client_sha256':H(6), 'interpreter_sha256':H(7),
             'parent':{'pid':123, 'start_ticks':456, 'argv_sha256':H(8),
@@ -53,6 +53,7 @@ class Fixture:
             'formation':{k:H(i+40) for i, k in enumerate(('job_sha256','result_sha256','receipt_sha256',
                 'completion_sha256','helper_sha256','observer_sha256','rc_sha256'))}}
         self.p['formation']['vote_sha256'] = [H(51), H(52), H(53)]
+        self.p['formation']['publish_signers'] = [0, 1, 2]
         self.p['formation']['tracer']={'path':'/public/strace','sha256':H(54),'bytes':100}
         root_stat, ledger_stat, lease_stat = [path.stat() for path in (self.root, self.root/'ledger', self.root/'ledger/lease')]
         self.p['directory'] = {'path':str(self.root), 'device':root_stat.st_dev, 'inode':root_stat.st_ino,
@@ -79,7 +80,7 @@ class Fixture:
             'engine_genesis_sha256':p['genesis_sha256'], 'config_hash_hex':p['config_hash_hex'],
             'profile_id_hex':p['profile_id_hex'], 'helper_sha256':f['helper_sha256'],
             'observer_sha256':f['observer_sha256'], 'payment_sha256':p['t']['payment_sha256'],
-            'rc_sha256':f['rc_sha256'], 'publish_vote_sha256':f['vote_sha256'], 'publish_signers':[0,1,2],
+            'rc_sha256':f['rc_sha256'], 'publish_vote_sha256':f['vote_sha256'], 'publish_signers':list(f['publish_signers']),
             'tx_id_hex':p['t']['tx_id_hex'], 'receipt_sha256':f['receipt_sha256'], 'receipt_bytes':len(receipt),
             'genesis_anchor_only':True, 'native_contract':C.FORMER_NATIVE, 'scope':C.FORMER_SCOPE}
         if change_result:
@@ -242,6 +243,34 @@ class ClientTests(unittest.TestCase):
             with self.subTest(signers=signers), tempfile.TemporaryDirectory(prefix='cec-public-signers-') as tmp:
                 f = Fixture(tmp); f.former(change_result=lambda r:r.update(publish_signers=signers)); f.plan(); f.four()
                 self.reject('FORMER_RESULT_CONTEXT', lambda:f.invoke('release'))
+
+    def test_release_exact_selected_three_of_four_quorum(self):
+        for signers in ([0,1,2], [0,1,3], [0,2,3], [1,2,3]):
+            with self.subTest(signers=signers), tempfile.TemporaryDirectory(prefix='cec-public-quorum-') as tmp:
+                f = Fixture(tmp); f.p['formation']['publish_signers'] = signers
+                f.former(); f.plan(); f.four()
+                self.assertEqual(f.invoke('release')['status'], 'CHECKTX_ADMITTED_ONLY')
+                self.assertEqual(len(f.requests), 5)
+
+    def test_result_quorum_must_match_sealed_plan_even_when_rehashed(self):
+        self.f.p['formation']['publish_signers'] = [1,2,3]
+        self.f.former(change_result=lambda r:r.update(publish_signers=[0,1,2]))
+        self.f.plan(); self.f.four()
+        self.reject('FORMER_RESULT_CONTEXT', lambda:self.f.invoke('release'))
+        self.assertEqual(len(self.f.requests), 4)
+        self.reject('CONSUMED_OR_INCOMPLETE_SEQUENCE', lambda:self.f.invoke('release'))
+
+    def test_plan_requires_exact_sorted_distinct_integer_quorum(self):
+        for signers in ([], [0,1], [0,1,2,3], [0,0,2], [0,2,1], [False,1,2], [0.0,1,2], [-1,1,2], [0,1,4], '012'):
+            with self.subTest(signers=signers):
+                plan = copy.deepcopy(self.f.p); plan['formation']['publish_signers'] = signers
+                self.reject('FORMATION_SIGNERS', lambda:C.plan_shape(plan))
+        plan = copy.deepcopy(self.f.p); del plan['formation']['publish_signers']
+        self.reject('FIELDS', lambda:C.plan_shape(plan))
+
+    def test_legacy_plan_is_not_an_implicit_signer_fallback(self):
+        plan = copy.deepcopy(self.f.p); plan['schema'] = 'cec-formed-withholding-client-plan-v1'
+        self.reject('PLAN_TAG_RUN', lambda:C.plan_shape(plan))
 
     def test_receipt_drift_rejected(self):
         self.f.former(); self.f.plan(); self.f.four()
@@ -634,6 +663,6 @@ if __name__ == '__main__':
             raise SystemExit('UNEXPECTED_RETRY_ADMISSION')
     assert not sys.argv[1:]
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(ClientTests)
-    assert suite.countTestCases() == 38
+    assert suite.countTestCases() == 42
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(0 if result.wasSuccessful() and not result.skipped else 1)
