@@ -2,11 +2,11 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-// Q/formed-native-privacy-qualification-03 binds the separately reviewed runtime
+// Q/formed-native-privacy-qualification-04 binds the separately reviewed runtime
 // and producer. Native execution and private scanning still require real evidence.
 // Input records and synthetic tests cannot confer operational source authority.
 const QUALIFICATION_SHA256: Option<&str> =
-    Some("5ffa82e1c6b466d98843fe1aed31b9daf543520374aa0035b5b2220852a43252");
+    Some("e4d96344d6e5c011c543c7cc39ff4021de40e3af989d4015c56e475adabe51a0");
 const D_NAME: &str = "evidence/ironwood-formed-withholding-namespace-01";
 const MAX_JSON: usize = 16 * 1024 * 1024;
 const MAX_AUTH: usize = 256 * 1024 * 1024;
