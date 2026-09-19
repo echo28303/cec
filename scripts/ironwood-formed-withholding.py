@@ -109,11 +109,15 @@ def qualification_required(freeze=None):
 
 
 def freeze_shape(value):
+    need(type(value) is dict, 'F01_FIELDS')
+    version = value.get('schema')
+    need(version in ('cec-formed-withholding-namespace-freeze-v2',
+                     'cec-formed-withholding-namespace-freeze-v3'), 'F01_SEPARATE_TAG')
     fields(value, 'schema controller_sha256 runtime_sha256 client_sha256 source_commit runtime_plan_sha256 '
         'run_id manifest_sha256 config_hash_hex profile_id_hex genesis_sha256 network_id_hex '
         'former_image former_qualification_sha256 fixture_image inspector_qualification_sha256 '
-        'client_qualification_sha256 seed_sha256 source_closure_sha256 tracer_image formation_job_sha256')
-    need(value['schema'] == 'cec-formed-withholding-namespace-freeze-v2', 'F01_SEPARATE_TAG')
+        'client_qualification_sha256 seed_sha256 source_closure_sha256 tracer_image '+
+        ('formation_job_sha256' if version.endswith('-v2') else 'formation_recipe formation_recipe_sha256'))
     need(type(value['source_commit']) is str and re.fullmatch('[0-9a-f]{40}',value['source_commit'])
          and type(value['run_id']) is str and re.fullmatch('[0-9a-f]{32}',value['run_id']), 'F01_SOURCE_RUN')
     for key, pin in value.items():
@@ -125,6 +129,25 @@ def freeze_shape(value):
         need(type(row['path']) is str and Path(row['path']).is_absolute()
              and str(Path(row['path'])) == row['path'] and '..' not in Path(row['path']).parts
              and digest(row['sha256']) and integer(row['bytes'],1,1024**3), 'F01_IMAGE')
+    if version.endswith('-v3'):
+        recipe_shape(value['formation_recipe'],value)
+        need(sha(encoded(value['formation_recipe'])) == value['formation_recipe_sha256'], 'F01_RECIPE_PIN')
+    return value
+
+
+def recipe_shape(value, freeze):
+    fields(value,'schema run_path runtime_directory selected_operators observer seed_job_sha256')
+    need(value['schema'] == 'cec-formed-withholding-formation-recipe-v1'
+         and value['selected_operators'] == list(ROLES[:3])
+         and value['seed_job_sha256'] == freeze['seed_sha256'], 'F01_RECIPE_CONTEXT')
+    for key in ('run_path','runtime_directory'):
+        path = value[key]
+        need(type(path) is str and Path(path).is_absolute() and str(Path(path)) == path
+             and '..' not in Path(path).parts, 'F01_RECIPE_PATH')
+    fields(value['observer'],'path sha256 bytes')
+    need(value['observer']['path'] == str(Path(value['run_path'])/'bin/cec-engine-observer')
+         and value['observer']['sha256'] == FORMER_OBSERVER_SHA256
+         and integer(value['observer']['bytes'],1,256*1024**2), 'F01_RECIPE_OBSERVER')
     return value
 
 
@@ -354,10 +377,16 @@ def inspected(value, context, expected, signed):
     return value
 
 
-def former_argv(freeze, root):
+def former_argv(freeze, root, *, sealed_job_sha256=None):
     root = Path(root)
+    if freeze.get('schema') == 'cec-formed-withholding-namespace-freeze-v3':
+        need(digest(sealed_job_sha256), 'F01_SEALED_JOB_REQUIRED')
+        pin = sealed_job_sha256
+    else:
+        need(sealed_job_sha256 is None, 'F01_LEGACY_JOB_AUTHORITY')
+        pin = freeze['formation_job_sha256']
     job = [freeze['former_image']['path'],'--job',str(root/'former-job.json'),
-           '--job-sha256',freeze['formation_job_sha256']]
+           '--job-sha256',pin]
     tracer = [freeze['tracer_image']['path'],'-ff','-qq','-s','4096','-e','trace=process',
               '-o',str(root/'former-trace/process'),*job]
     return job,tracer
@@ -589,7 +618,7 @@ class RetainedFormation:
     orchestration. This adapter creates no votes, job, genesis, keys or fixture.
     A completed object can later seed the final client plan, avoiding hash cycles.
     """
-    def __init__(self,runtime,run,lease,freeze,root,arm,parent):
+    def __init__(self,runtime,run,lease,freeze,root,arm,parent,*,seal=None):
         need(type(runtime) is types.ModuleType and type(lease) is runtime.HeldRunLease
              and runtime.RUN is run and lease.path == run.path, 'F01_FORMER_REAL_LEASE')
         need(type(runtime.CONTRACT) is runtime.RuntimeContract
@@ -603,9 +632,28 @@ class RetainedFormation:
         self.tracer,self.descendants = None,None
         self.owner = runtime.process(os.getpid())
         need(self.root == runtime.DIRECTORY/'formed-client', 'F01_FORMER_FIXED_DIRECTORY')
+        self.seal = seal
+        if freeze['schema'].endswith('-v3'):
+            need(type(seal) is FormationRecipe and seal._issuing
+                 and seal.freeze == freeze and seal.phases.active is lease
+                 and seal.fixture.run is run and seal.arm_ns == arm and seal.parent == parent,
+                 'F01_FORMER_SEALED_AUTHORITY')
+            seal.check_sealed()
+        else:
+            need(seal is None, 'F01_LEGACY_JOB_AUTHORITY')
 
-    def check(self):
+    @property
+    def job_pin(self):
+        return self.seal.job_sha256 if self.freeze.get('schema','').endswith('-v3') else self.freeze['formation_job_sha256']
+
+    def argv(self):
+        return former_argv(self.freeze,self.root,**({'sealed_job_sha256':self.job_pin}
+            if self.freeze.get('schema','').endswith('-v3') else {}))
+
+    def check(self, *, sealed_full=False):
         S = self.S
+        if self.freeze.get('schema','').endswith('-v3'):
+            self.seal.check_sealed(revalidate=sealed_full)
         self.lease.assert_held(self.run)
         now = S.process(os.getpid())
         need(all(now[k] == self.owner[k] for k in ('pid','parent_pid','start_ticks'))
@@ -616,9 +664,9 @@ class RetainedFormation:
 
     def preflight(self):
         S = self.S;E = S.mod('exec');freeze = self.freeze
-        self.check();qualification_required(freeze);S.private_dir(self.root)
+        self.check(sealed_full=True);qualification_required(freeze);S.private_dir(self.root)
         raw = S.read(self.root/'former-job.json',MAX_RECORD)
-        need(sha(raw) == freeze['formation_job_sha256'], 'F01_FORMER_JOB_PIN')
+        need(sha(raw) == self.job_pin, 'F01_FORMER_JOB_PIN')
         job = S.parsed(raw,MAX_RECORD)
         fields(job,'schema run_id run_path config_hash_hex profile_id_hex input_directory manifest_sha256 '
                    'genesis_sha256 helper_sha256 observer payment_sha256 rc_sha256 publish_votes output_directory')
@@ -706,13 +754,14 @@ class RetainedFormation:
             'profile_id_hex helper_sha256 observer_sha256 payment_sha256 rc_sha256 publish_vote_sha256 '
             'publish_signers tx_id_hex receipt_sha256 receipt_bytes genesis_anchor_only native_contract scope')
         need(result['schema'] == 'cec-offline-formed-receipt-result-v1' and result['status'] == 'PASS_FORMATION_ONLY'
-             and result['job_sha256'] == self.freeze['formation_job_sha256']
+             and result['job_sha256'] == self.job_pin
              and all(result[k] == job[k] for k in ('run_id','manifest_sha256','config_hash_hex','profile_id_hex',
                  'helper_sha256','payment_sha256','rc_sha256'))
              and result['engine_genesis_sha256'] == job['genesis_sha256']
              and result['observer_sha256'] == job['observer']['sha256']
              and result['publish_vote_sha256'] == [v['sha256'] for v in job['publish_votes']]
-             and result['publish_signers'] == [0,1,2] and all(type(x) is int for x in result['publish_signers'])
+             and result['publish_signers'] == (self.seal.signers if self.freeze.get('schema','').endswith('-v3') else [0,1,2])
+             and all(type(x) is int for x in result['publish_signers'])
              and result['tx_id_hex'] == sha(b'CEC\0'+(5).to_bytes(2,'little')+b'TX-ID'
                  +(1).to_bytes(2,'little')+len(self.inputs['payment.bin']).to_bytes(8,'little')+self.inputs['payment.bin'])
              and result['receipt_sha256'] == sha(receipt)
@@ -731,7 +780,7 @@ class RetainedFormation:
             # The independently frozen job digest is bound in durable poison
             # before job/image/lease preflight or any launch. No retry on error.
             former_new_file(S,S.DIRECTORY/'formed-former-attempt.json',encoded({
-                'schema':'cec-formed-withholding-former-attempt-v1','job_sha256':self.freeze['formation_job_sha256'],
+                'schema':'cec-formed-withholding-former-attempt-v1','job_sha256':self.job_pin,
                 'runtime_plan_sha256':self.freeze['runtime_plan_sha256'],'owner':self.owner,'consumed_ns':started}))
             E = self.preflight()
             images,image_stats = {},{}
@@ -743,7 +792,7 @@ class RetainedFormation:
                 images[name] = image
                 image_stats[name] = S.identity(os.fstat(fd))
             (self.root/'former-trace').mkdir(mode=0o700)
-            argv,tracer_argv = former_argv(self.freeze,self.root)
+            argv,tracer_argv = self.argv()
             with S.deadline_scope(self.deadline):
                 self.tracer = S.retain('formed-former-tracer',tracer_argv,image_fd=fds[1],pass_fds=(fds[1],),drop_caps=True,workers=1)
                 self.descendants = ObservedDescendants(S,self.tracer)
@@ -784,12 +833,12 @@ class RetainedFormation:
                 raw = S.read(self.root/'former-output/result.json',MAX_RECORD)
                 receipt = S.read(self.root/'former-output/receipt.bin',65536)
                 self.result = self.validate_result(raw,receipt)
-                self.check()
+                self.check(sealed_full=True)
                 complete = {'schema':'cec-formed-withholding-formation-completion-v1','parent':self.parent,
                     'run_id':self.freeze['run_id'],'runtime_plan_sha256':self.freeze['runtime_plan_sha256'],
                     'clock':{k:S.clock()[k] for k in ('boot_id','time_namespace')},
                     'cgroup':S.PLAN['resources']['cgroup'],'started_ns':started,'finished_ns':S.now_ns(),
-                    'job_sha256':self.freeze['formation_job_sha256'],'result_sha256':sha(raw),'receipt_sha256':sha(receipt),
+                    'job_sha256':self.job_pin,'result_sha256':sha(raw),'receipt_sha256':sha(receipt),
                     'tracer':{'pid':tracer_pair[0],'start_ticks':tracer_pair[1],'parent_pid':os.getpid(),
                         'image_path':self.freeze['tracer_image']['path'],'image_sha256':self.freeze['tracer_image']['sha256'],
                         'argv':tracer_argv,'exit_code':0,'reaped':True,'identity_absent':True},
@@ -865,7 +914,7 @@ class RetainedActions:
              and all(plan[k] == freeze[k] for k in ('run_id','manifest_sha256','config_hash_hex',
                  'profile_id_hex','genesis_sha256','runtime_plan_sha256'))
              and any(x is formation.tracer for x in runtime.OWNED), 'F01_RETAINED_FORMER_REQUIRED')
-        _,tracer_argv = former_argv(freeze,self.root)
+        _,tracer_argv = formation.argv()
         tracer_pair = terminal_identity(formation.tracer,self.owner_pid,tracer_argv)
         self.former_identity = tuple(formation.complete['former'][k] for k in ('pid','start_ticks'))
         self.identities = {tracer_pair,self.former_identity}
@@ -1188,6 +1237,7 @@ class FixtureStages:
         phases.check()
         self.phases, self.used, self.failed = phases, set(), False
         self.seed = None
+        self.completed = {}
         self.directory = S.DIRECTORY/'formed-artifacts'
         self.directory.mkdir(mode=0o700)
         self.bind_run()
@@ -1247,6 +1297,7 @@ class FixtureStages:
                 if offline is not None:
                     self.phases.release_for_helper(offline, self.run)
                 argv = [self.freeze['fixture_image']['path'], '--input', str(path), '--input-sha256', sha(raw)]
+                started_ns = S.now_ns()
                 log, item = S.command('formed-fixture-'+key, argv, self.freeze['fixture_image']['sha256'],
                     min(120, max(1, int(S.remaining(120)))), maximum=MAX_RECORD, workers=1)
                 pair = terminal_identity(item, os.getpid(), argv)
@@ -1270,6 +1321,10 @@ class FixtureStages:
                     'action':action, 'observation':observation, 'deadline_ns':deadline}
                 S.new_file(self.directory/(key+'-command.json'), encoded(record), 0o400)
                 self.check()
+                if not hasattr(self,'completed'):
+                    self.completed = {}
+                self.completed[key] = {'item':item,'argv':argv,'job':raw,'result':result_raw,
+                    'record':encoded(record),'started_ns':started_ns}
             if action == 'seed':
                 self.seed = value
             return value, result_raw, record
@@ -1315,6 +1370,329 @@ class FixtureStages:
             # Do not silently accept a PASS-shaped helper result in their absence.
             raise Failure('F01_INCLUSION_STOPPED_TRANSPORT_JOIN_REQUIRED')
         return value
+
+
+class FormationRecipe:
+    """Prelaunch recipe -> retained baseline -> durable job -> one former.
+
+    This object issues no network requests and performs no cryptography. The
+    native seed/live inspectors and former remain independently qualified. A
+    failed transition is terminal, including a partial durable write.
+    """
+    def __init__(self, freeze, phases):
+        freeze_shape(freeze);qualification_required(freeze)
+        need(freeze['schema'].endswith('-v3') and type(phases) is FormedPhases
+             and phases.state == 'fresh', 'F01_RECIPE_FRESH_AUTHORITY')
+        phases.check()
+        self.freeze_raw = encoded(freeze)
+        self.freeze = S.parsed(self.freeze_raw,MAX_RECORD)
+        self.recipe = self.freeze['formation_recipe']
+        self.phases,self.owner = phases,S.process(os.getpid())
+        self.used,self.failed,self._issuing = set(),False,False
+        self.fixture,self.client,self.arm_ns = None,None,None
+        self.root = S.DIRECTORY/'formed-client'
+        self.held,self.native,self.staged = {},None,None
+        self.parent,self.job_sha256,self.signers = None,None,None
+        runtime = S.PLAN['input']
+        need(S.CONTRACT.kind == 'formed-withholding'
+             and self.freeze['controller_sha256'] == S.CONTRACT.extra_sources[SELF.name]
+             and self.freeze['runtime_sha256'] == runtime['source_sha256']['ironwood-native-namespace-smoke.py']
+             and self.freeze['client_sha256'] == runtime['source_sha256']['cec-formed-withholding-client.py']
+             and self.freeze['source_closure_sha256'] == sha(encoded(runtime['source_sha256']))
+             and all(self.freeze[k] == runtime[k] for k in ('run_id','manifest_sha256','config_hash_hex'))
+             and self.freeze['profile_id_hex'] == runtime['profile_identity']['profile_id_hex']
+             and self.freeze['genesis_sha256'] == runtime['engine_genesis_sha256'], 'F01_RECIPE_FROZEN_INPUT')
+        self.check()
+        self.capture(S.DIRECTORY/'formed-freeze.json',self.freeze_raw)
+        self.write(S.DIRECTORY/'formed-recipe.json',encoded(self.recipe))
+
+    def check(self, *, recheck_bytes=True):
+        need(not self.failed, 'F01_RECIPE_TERMINAL')
+        qualification_required(self.freeze);self.phases.check()
+        need(encoded(self.freeze) == self.freeze_raw
+             and encoded(self.recipe) == encoded(self.freeze['formation_recipe'])
+             and S.PLAN['plan_sha256'] == self.freeze['runtime_plan_sha256']
+             and S.PLAN['input']['run'] == self.recipe['run_path'] == str(self.phases.path)
+             and str(S.DIRECTORY) == self.recipe['runtime_directory']
+             and S.clock() == S.PLAN['clock'], 'F01_RECIPE_CONTEXT_CHANGED')
+        now = S.process(os.getpid())
+        need(all(now[k] == self.owner[k] for k in ('pid','parent_pid','start_ticks')), 'F01_RECIPE_OWNER')
+        S.remaining()
+        if self.fixture is not None:
+            need(not self.fixture.failed, 'F01_RECIPE_FIXTURE_TERMINAL')
+            self.fixture.check()
+            need(self.fixture.phases is self.phases and self.fixture.freeze == self.freeze,
+                 'F01_RECIPE_FIXTURE_CHANGED')
+        if self.arm_ns is not None:
+            need(self.arm_ns <= S.now_ns() < schedule(self.arm_ns)['formed'], 'F01_RECIPE_DEADLINE')
+        if self.native is not None:
+            need(all(any(item is held for held in S.OWNED) for item in self.native), 'F01_RECIPE_NATIVE_OWNER')
+            S.daemons_live(self.fixture.run,self.native)
+            need(self.native_pairs() == self.pairs, 'F01_RECIPE_NATIVE_CHANGED')
+        if self.client is not None:
+            self.client.check()
+        if recheck_bytes:
+            for path,raw in self.held.items():
+                need(S.read(path,max(1,len(raw))) == raw, 'F01_RECIPE_RETAINED_BYTES_CHANGED')
+
+    def capture(self, path, raw):
+        need(type(raw) is bytes and S.read(path,max(1,len(raw))) == raw, 'F01_RECIPE_CAPTURE')
+        need(path not in self.held or self.held[path] == raw, 'F01_RECIPE_CAPTURE_CHANGED')
+        self.held[path] = raw
+
+    def write(self, path, raw):
+        former_new_file(S,path,raw)
+        self.capture(path,raw)
+
+    @contextlib.contextmanager
+    def transition(self, name):
+        need(not self.failed and name not in self.used, 'F01_RECIPE_ONCE')
+        self.used.add(name)
+        try:
+            # Poison precedes owner, lease, input and deadline rechecks.
+            former_new_file(S,S.DIRECTORY/('formed-recipe-'+name+'-attempt.json'),encoded({
+                'schema':'cec-formed-recipe-attempt-v1','stage':name,
+                'recipe_sha256':self.freeze['formation_recipe_sha256'],
+                'runtime_plan_sha256':self.freeze['runtime_plan_sha256'],'consumed_ns':S.now_ns()}))
+            self.check()
+            yield
+            self.check()
+        except BaseException:
+            self.failed = True
+            raise
+
+    def completion(self, key):
+        fixture = self.fixture
+        need(type(fixture) is FixtureStages and key in fixture.completed, 'F01_RECIPE_RETAINED_FIXTURE')
+        need(not fixture.failed, 'F01_RECIPE_FIXTURE_TERMINAL')
+        row = fixture.completed[key]
+        need(any(row['item'] is item for item in S.OWNED), 'F01_RECIPE_FIXTURE_CHILD')
+        pair = terminal_identity(row['item'],os.getpid(),row['argv'])
+        job = S.parsed(row['job'],MAX_RECORD);result = S.parsed(row['result'],1024**2)
+        record = S.parsed(row['record'],MAX_RECORD)
+        fields(record,'schema input_sha256 result_sha256 image_sha256 child observed_ns action observation deadline_ns')
+        need(record['schema'] == 'cec-formed-fixture-command-v1'
+             and record['child'] == {'pid':pair[0],'start_ticks':pair[1]}
+             and record['input_sha256'] == sha(row['job']) and record['result_sha256'] == sha(row['result'])
+             and record['image_sha256'] == self.freeze['fixture_image']['sha256']
+             and record['action'] == job['action'] and record['observation'] == job['observation']
+             and integer(row['started_ns'],1) and integer(record['observed_ns'],row['started_ns'])
+             and record['observed_ns'] < record['deadline_ns'] <= S.PLAN['work_deadline_ns'],
+             'F01_RECIPE_FIXTURE_COMMAND')
+        need(row['argv'] == [self.freeze['fixture_image']['path'],'--input',
+             str(fixture.directory/(key+'-job.json')),'--input-sha256',sha(row['job'])], 'F01_RECIPE_FIXTURE_ARGV')
+        expected = fixture_job(job['action'],fixture.run,fixture.directory,self.freeze,
+            pre_state=None if key == 'seed' else fixture.seed['pre_state_sha256'],
+            observation=None if key == 'seed' else 'baseline')
+        need(encoded(job) == encoded(expected), 'F01_RECIPE_FIXTURE_JOB')
+        result_capture(row['result'],result,record['result_sha256']);fixture.validate(result,job)
+        for path,raw in ((fixture.directory/(key+'-job.json'),row['job']),
+                (Path(job['output']),row['result']),(fixture.directory/(key+'-command.json'),row['record']),
+                (fixture.directory/(key+'-helper.log'),b'FORMED_WITHHOLDING_FIXTURE_PASS\n')):
+            self.capture(path,raw)
+        return result,record,row['started_ns']
+
+    def arm(self, fixture):
+        with self.transition('arm'):
+            need(type(fixture) is FixtureStages and fixture.phases is self.phases
+                 and fixture.freeze == self.freeze and self.phases.state == 'live', 'F01_RECIPE_SEED_AUTHORITY')
+            self.fixture = fixture
+            seed,record,_ = self.completion('seed')
+            need(encoded(seed) == encoded(fixture.seed) and record['input_sha256'] == self.freeze['seed_sha256']
+                 and fixture.run.processes() == [] and not any('native_record' in item for item in S.OWNED),
+                 'F01_RECIPE_PRESTART_SEED')
+            self.arm_ns = S.now_ns()
+            need(schedule(self.arm_ns)['closed'] <= S.PLAN['work_deadline_ns'], 'F01_RECIPE_OUTER_DEADLINE')
+            self.write(S.DIRECTORY/'formed-recipe-arm.json',encoded({'schema':'cec-formed-recipe-arm-v1',
+                'recipe_sha256':self.freeze['formation_recipe_sha256'],'arm_ns':self.arm_ns,
+                'seed_command_sha256':sha(fixture.completed['seed']['record'])}))
+        return self.arm_ns
+
+    def native_pairs(self):
+        return {item['record']['label']:{k:item['record'][k] for k in ('pid','start_ticks')} for item in self.native}
+
+    def begin_live(self, client):
+        with self.transition('live'):
+            need(self.arm_ns is not None and type(client) is ReadOnlyClient and client.phases is self.phases,
+                 'F01_RECIPE_LIVE_CLIENT')
+            client.check()
+            self.native = [item for item in S.OWNED if 'native_record' in item]
+            need(len(self.native) == 8 and {item['record']['label'] for item in self.native} ==
+                 {role+'-'+kind for role in ROLES for kind in ('node','engine')}
+                 and all(item['record']['label'] == item['native_record']['operator']+'-'+item['native_record']['kind']
+                         for item in self.native), 'F01_RECIPE_NATIVE_CENSUS')
+            self.pairs = self.native_pairs()
+            need(len({(row['pid'],row['start_ticks']) for row in self.pairs.values()}) == 8, 'F01_RECIPE_NATIVE_PAIRS')
+            self.client,self.first,self.live_ns = client,client.sequence,S.now_ns()
+            need(client.recipe_capture is None and not client.observations, 'F01_RECIPE_CAPTURE_ONCE')
+            client.recipe_capture = (self,self.first,self.first+24)
+            need(self.live_ns < schedule(self.arm_ns)['ready'], 'F01_RECIPE_READY_DEADLINE')
+            roster = S.PLAN['routes']['roster']
+            need(len(roster) == 4 and {row['operator_id'] for row in roster} == set(ROLES), 'F01_RECIPE_ROSTER')
+            endpoints = {row['operator_id']:row['api'] for row in roster}
+            need(len(set(endpoints.values())) == 4, 'F01_RECIPE_ENDPOINTS')
+            self.requests = [(role,endpoints[role],{'operation':'get_health'}) for role in ROLES]
+            seed = self.fixture.seed
+            for role in ROLES:
+                for tx,kind in ((seed['tx_id_hex'],'payment'),(seed['tx_id_hex'],'reservation_certificate'),
+                        (seed['tx_id_hex'],'publish_vote'),(seed['tx_id_hex'],'receipt'),(seed['conflicting_tx_id_hex'],'receipt')):
+                    self.requests.append((role,endpoints[role],{'operation':'get_artifact','tx_id_hex':tx,'kind':kind}))
+            self.write(S.DIRECTORY/'formed-recipe-live.json',encoded({'schema':'cec-formed-recipe-live-v1',
+                'arm_ns':self.arm_ns,'observed_ns':self.live_ns,'native':self.pairs,'first_sequence':self.first,
+                'requests':[{'operator':r,'address':a,'body':b} for r,a,b in self.requests]}))
+        return [(address,dict(body)) for _,address,body in self.requests]
+
+    def baseline_observations(self):
+        client = self.client
+        need(type(client) is ReadOnlyClient and client.sequence == self.first+24
+             and set(client.observations) == set(range(self.first,self.first+24)), 'F01_RECIPE_OBSERVATION_CENSUS')
+        own = client.check();actual = S.owned_identity(client.item,True)
+        previous,output,heights = self.live_ns,{},{}
+        for offset,(role,address,body) in enumerate(self.requests):
+            sequence = self.first+offset
+            raw,response,meta_raw = client.observations[sequence]
+            request = S.parsed(raw,2048);meta = S.parsed(meta_raw,MAX_RECORD)
+            fields(request,'schema sequence runtime_plan_sha256 input_sha256 deadline_ns created_ns address body info parent namespace')
+            fields(meta,'schema sequence input_sha256 bytes sha256 reason started_ns finished_ns child authority_sha256')
+            limit = schedule(self.arm_ns)['ready' if offset < 4 else 'artifacts']
+            need(request['schema'] == 'cec-formed-readonly-request-v1' and meta['schema'] == 'cec-formed-readonly-response-v1'
+                 and type(request['sequence']) is int and type(meta['sequence']) is int
+                 and request['sequence'] == meta['sequence'] == sequence
+                 and request['runtime_plan_sha256'] == self.freeze['runtime_plan_sha256']
+                 and request['input_sha256'] == S.PLAN['input_sha256'] and request['address'] == address
+                 and encoded(request['body']) == encoded(body) and request['info'] is False
+                 and request['parent'] == {k:self.owner[k] for k in ('pid','start_ticks')}
+                 and request['namespace'] == own['namespace']
+                 and meta['child'] == {k:actual[k] for k in ('pid','start_ticks')}
+                 and meta['authority_sha256'] == client.item['record']['formed_client_authority_sha256']
+                 and meta['input_sha256'] == sha(raw) and meta['sha256'] == sha(response)
+                 and type(meta['bytes']) is int and meta['bytes'] == len(response) <= MAX_RECORD
+                 and meta['reason'] is None
+                 and all(integer(n,1) for n in (request['created_ns'],request['deadline_ns'],meta['started_ns'],meta['finished_ns']))
+                 and previous <= request['created_ns'] <= meta['started_ns'] <= meta['finished_ns']
+                 < request['deadline_ns'] <= min(limit,client.server_deadline_ns)
+                 and request['deadline_ns']-request['created_ns'] <= 2*NS, 'F01_RECIPE_OBSERVATION_JOIN')
+            previous = meta['finished_ns']
+            for suffix,data in (('.json',raw),('.response',response),('.observation.json',meta_raw)):
+                self.capture(S.DIRECTORY/f'formed-readonly-{sequence:05}{suffix}',data)
+            envelope = S.parsed(response,MAX_RECORD);fields(envelope,'ok code data')
+            if offset < 4:
+                need(envelope['ok'] is True and envelope['code'] is None and type(envelope['data']) is dict,
+                     'F01_RECIPE_HEALTH_RESPONSE')
+                data = envelope['data']
+                need(S.health_context(data,self.fixture.run.manifest,S.PLAN['input']['profile_identity'])
+                     and type(data.get('reserve_count')) is int and data['reserve_count'] == 1
+                     and type(data.get('backlog')) is int and data['backlog'] == 0, 'F01_RECIPE_HEALTH')
+                heights[role] = data['height']
+            elif body['kind'] == 'receipt':
+                absence(envelope)
+                kind = 't' if body['tx_id_hex'] == self.fixture.seed['tx_id_hex'] else 'u'
+                output[f'api-{role}-{kind}-receipt-query.json'] = encoded(body)
+                output[f'api-{role}-{kind}-receipt-response.json'] = response
+            else:
+                need(envelope['ok'] is True and envelope['code'] is None, 'F01_RECIPE_ARTIFACT_RESPONSE')
+                data = envelope['data'];fields(data,'tx_id_hex kind artifact_b64')
+                need(data['tx_id_hex'] == body['tx_id_hex'] and data['kind'] == body['kind']
+                     and type(data['artifact_b64']) is str, 'F01_RECIPE_ARTIFACT_CONTEXT')
+                try:artifact = base64.b64decode(data['artifact_b64'],validate=True)
+                except (ValueError,TypeError):raise Failure('F01_RECIPE_ARTIFACT_ENCODING') from None
+                need(0 < len(artifact) <= 65536 and base64.b64encode(artifact).decode() == data['artifact_b64'],
+                     'F01_RECIPE_ARTIFACT_ENCODING')
+                key = {'payment':'payment','reservation_certificate':'rc'}.get(body['kind'])
+                if key is not None:
+                    need(sha(artifact) == self.fixture.seed[key+'_sha256'] and len(artifact) == self.fixture.seed[key+'_bytes'],
+                         'F01_RECIPE_SEEDED_ARTIFACT')
+                output[f"api-{role}-{body['kind']}.bin"] = artifact
+        need(len(output) == 28, 'F01_RECIPE_BASELINE_CENSUS')
+        return output,heights,previous
+
+    def stage_baseline(self):
+        with self.transition('baseline'):
+            need(self.client is not None, 'F01_RECIPE_LIVE_REQUIRED')
+            output,self.heights,self.last_observation_ns = self.baseline_observations()
+            directory = self.fixture.directory/'baseline';directory.mkdir(mode=0o700)
+            for name,raw in output.items():self.write(directory/name,raw)
+            self.staged = output
+            self.baseline_ns = S.now_ns()
+            need(self.baseline_ns < schedule(self.arm_ns)['artifacts'], 'F01_RECIPE_BASELINE_DEADLINE')
+        return dict(self.heights)
+
+    def seal(self, parent):
+        with self.transition('seal'):
+            need(self.staged is not None, 'F01_RECIPE_BASELINE_REQUIRED')
+            output,heights,last = self.baseline_observations()
+            need(output == self.staged and heights == self.heights and last == self.last_observation_ns,
+                 'F01_RECIPE_BASELINE_CHANGED')
+            live,record,started = self.completion('verify-live-baseline')
+            self.completion('seed')
+            need(self.last_observation_ns <= self.baseline_ns <= started <= record['observed_ns']
+                 < record['deadline_ns'] <= schedule(self.arm_ns)['artifacts'], 'F01_RECIPE_LIVE_ORACLE_TIME')
+            for row in live['validators']:
+                vote = self.staged['api-'+row['operator']+'-publish_vote.bin']
+                need(sha(vote) == row['publish_vote_sha256'] and len(vote) == row['publish_vote_bytes'],
+                     'F01_RECIPE_GENUINE_VOTE_JOIN')
+            self.signers = sorted(self.fixture.seed['operator_signer_indexes'][role] for role in ROLES[:3])
+            manifest = S.read(self.fixture.run.path/'manifest.json',1024**2)
+            genesis = S.read(self.fixture.run.path/'engine-genesis.json',16*1024**2)
+            need(sha(manifest) == self.freeze['manifest_sha256'] and sha(genesis) == self.freeze['genesis_sha256']
+                 and S.parsed(manifest,1024**2)['binaries']['helper']['sha256'] == self.recipe['observer']['sha256'],
+                 'F01_RECIPE_GENESIS_MANIFEST')
+            self.capture(self.fixture.run.path/'manifest.json',manifest)
+            self.capture(self.fixture.run.path/'engine-genesis.json',genesis)
+            self.parent = S.parsed(encoded(parent),MAX_RECORD)
+            fields(self.parent,'pid start_ticks argv_sha256 source_path source_sha256 image')
+            need(self.parent['pid'] == self.owner['pid'] and self.parent['start_ticks'] == self.owner['start_ticks']
+                 and self.parent['source_path'] == str(SELF) and self.parent['source_sha256'] == self.freeze['controller_sha256'],
+                 'F01_RECIPE_PARENT')
+            self.root.mkdir(mode=0o700);inputs = self.root/'former-input';inputs.mkdir(mode=0o700)
+            payloads = {'manifest.json':manifest,'engine-genesis.json':genesis,
+                'payment.bin':self.staged['api-v000-payment.bin'],'rc.bin':self.staged['api-v000-reservation_certificate.bin'],
+                **{f'vote-{n}.bin':self.staged[f'api-{role}-publish_vote.bin'] for n,role in enumerate(ROLES[:3])}}
+            for name,raw in payloads.items():self.write(inputs/name,raw)
+            job = {k:self.freeze[k] for k in ('run_id','config_hash_hex','profile_id_hex','manifest_sha256','genesis_sha256')}
+            job.update(schema='cec-offline-formed-receipt-job-v1',run_path=self.recipe['run_path'],
+                input_directory=str(inputs),output_directory=str(self.root/'former-output'),
+                helper_sha256=self.freeze['former_image']['sha256'],observer=self.recipe['observer'],
+                payment_sha256=sha(payloads['payment.bin']),rc_sha256=sha(payloads['rc.bin']),
+                publish_votes=[{'file':f'vote-{n}.bin','sha256':sha(payloads[f'vote-{n}.bin'])} for n in range(3)])
+            self.job_sha256 = sha(encoded(job));self.write(self.root/'former-job.json',encoded(job))
+            self.write(self.root/'formation-stage-seal.json',encoded({'schema':'cec-formed-stage-seal-v1',
+                'recipe_sha256':self.freeze['formation_recipe_sha256'],'job_sha256':self.job_sha256,
+                'runtime_plan_sha256':self.freeze['runtime_plan_sha256'],'arm_ns':self.arm_ns,'sealed_ns':S.now_ns(),
+                'parent':self.parent,'publish_signers':self.signers,'native':self.pairs,
+                'seed_command_sha256':sha(self.fixture.completed['seed']['record']),
+                'live_command_sha256':sha(self.fixture.completed['verify-live-baseline']['record']),
+                'observation_sha256':[sha(self.client.observations[n][2]) for n in range(self.first,self.first+24)],
+                'input_sha256':{name:sha(raw) for name,raw in payloads.items()}}))
+        return self.job_sha256
+
+    def check_sealed(self, *, revalidate=True):
+        # Full retained-byte/oracle rechecks bracket the actual former. The
+        # frequent live-process poll retains lease/deadline/identity checks;
+        # it does not reread megabytes of baseline files every two milliseconds.
+        self.check(recheck_bytes=revalidate)
+        need(self.job_sha256 is not None and 'seal' in self.used
+             and sha(self.held[self.root/'former-job.json']) == self.job_sha256,
+             'F01_RECIPE_SEAL_REQUIRED')
+        stage = S.parsed(self.held[self.root/'formation-stage-seal.json'],MAX_RECORD)
+        need(stage['job_sha256'] == self.job_sha256 and encoded(stage['parent']) == encoded(self.parent)
+             and stage['publish_signers'] == self.signers
+             == sorted(self.fixture.seed['operator_signer_indexes'][role] for role in ROLES[:3])
+             and set(os.listdir(self.root/'former-input')) == set(stage['input_sha256'])
+             and set(os.listdir(self.fixture.directory/'baseline')) == set(self.staged), 'F01_RECIPE_SEAL_CHANGED')
+        if revalidate:
+            self.completion('seed');self.completion('verify-live-baseline')
+
+    def formation(self, parent):
+        with self.transition('grant'):
+            self.check_sealed()
+            need(encoded(parent) == encoded(self.parent), 'F01_RECIPE_PARENT_CHANGED')
+            self._issuing = True
+            try:
+                result = RetainedFormation(S,self.fixture.run,self.phases.active,self.freeze,self.root,
+                    self.arm_ns,self.parent,seal=self)
+            finally:self._issuing = False
+        return result
 
 
 class OracleLedger:
@@ -1463,10 +1841,11 @@ def bootstrap(controller_sha):
 def template(raw, expected, input_sha, controller_sha):
     need(type(raw) is bytes and digest(expected) and sha(raw) == expected, 'F01_TEMPLATE_PIN')
     value = S.parsed(raw,MAX_RECORD)
-    need(type(value) is dict and value.get('schema') == 'cec-formed-withholding-namespace-template-v2', 'F01_TEMPLATE_TAG')
+    need(type(value) is dict and value.get('schema') in ('cec-formed-withholding-namespace-template-v2',
+        'cec-formed-withholding-namespace-template-v3'), 'F01_TEMPLATE_TAG')
     need('runtime_plan_sha256' not in value and set(value) >= {'runtime_input_sha256','unit'}, 'F01_TEMPLATE_FIELDS')
     projected = {k:v for k,v in value.items() if k not in ('runtime_input_sha256','unit')}
-    projected.update(schema='cec-formed-withholding-namespace-freeze-v2',runtime_plan_sha256=S.PLAN['plan_sha256'])
+    projected.update(schema=value['schema'].replace('-template-','-freeze-'),runtime_plan_sha256=S.PLAN['plan_sha256'])
     freeze_shape(projected)
     need(value['runtime_input_sha256'] == input_sha == S.PLAN['input_sha256']
          and value['controller_sha256'] == controller_sha == S.CONTRACT.extra_sources[SELF.name]
@@ -1744,6 +2123,8 @@ class ReadOnlyClient:
         self.phases, self.holder, self.net_fd, self.user_fd = phases, holder, net_fd, user_fd
         self.sequence, self.artifacts, self.controls, self.retained = 0, 0, 0, 0
         self.item, self.closed = None, False
+        self.observations = {}
+        self.recipe_capture = None
         # Capture the enclosing lifetime before any temporary request scope.
         self.server_deadline_ns = min(S.PLAN['work_deadline_ns'],
             S.CALL_DEADLINE_NS if S.CALL_DEADLINE_NS is not None else S.PLAN['work_deadline_ns'])
@@ -1812,6 +2193,13 @@ class ReadOnlyClient:
                 S.new_file(S.DIRECTORY/f'formed-readonly-{sequence:05}.observation.json', S.encoded(reply))
                 self.check()
                 S.owned_identity(self.item, True)
+                if self.recipe_capture is not None:
+                    recipe,first,end = self.recipe_capture
+                    if first <= sequence < end:
+                        need(type(recipe) is FormationRecipe and recipe.client is self
+                             and not recipe.failed and end-first == 24 and len(response) <= MAX_RECORD,
+                             'F01_READONLY_RECIPE_CAPTURE')
+                        self.observations[sequence] = (raw,response,S.encoded(reply))
         except BaseException as error:
             primary = error
             self.closed = True
