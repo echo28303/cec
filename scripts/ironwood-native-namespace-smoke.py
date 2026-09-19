@@ -1096,7 +1096,7 @@ def probe_holder(role, item, net_fd, user_fd):
 
 def _namespace_holder(role, item, net_fd, user_fd):
     """Capability-retaining coordinator checks the live, retained holder."""
-    need((role in VALIDATORS or (CONTRACT.kind == 'publication' and role == 'client'))
+    need((role in VALIDATORS or (CONTRACT.kind in ('publication', 'formed-withholding') and role == 'client'))
          and any(owned is item for owned in OWNED)
          and item['record']['label'] == 'holder-' + role and item['pidfd'] is not None,
          'PROBE_RETAINED_HOLDER_REQUIRED')
@@ -1156,10 +1156,17 @@ def _dropped_namespace_role(role, net_fd, user_fd, expected):
     need((role in VALIDATORS or (CONTRACT.kind == 'publication' and role == 'client'))
          and net_fd != user_fd and hexdigest(expected), 'PROBE_AUTHORITY_ARGUMENT')
     raw = read(DIRECTORY / ('probe-authority-' + role + '.json'), MESSAGE_LIMIT)
+    return _validate_namespace_authority(role, net_fd, user_fd, expected, raw,
+                                         'cec-namespace-probe-authority-v1')
+
+
+def _validate_namespace_authority(role, net_fd, user_fd, expected, raw, schema):
+    # Entry-specific guards choose the tag/path. This shared body preserves the
+    # qualified descriptor, live owner, parent, cgroup and capability checks.
     need(sha(raw) == expected, 'PROBE_AUTHORITY_PIN')
     authority = parsed(raw, MESSAGE_LIMIT)
     need(set(authority) == {'schema', 'role', 'plan_sha256', 'input_sha256', 'parent', 'owner', 'namespace', 'descriptors'}
-         and authority['schema'] == 'cec-namespace-probe-authority-v1' and authority['role'] == role
+         and authority['schema'] == schema and authority['role'] == role
          and authority['plan_sha256'] == PLAN['plan_sha256'] and authority['input_sha256'] == PLAN['input_sha256'],
          'PROBE_AUTHORITY_CONTEXT')
     record = parsed(read(DIRECTORY / ('namespace-' + role + '.json'), MESSAGE_LIMIT), MESSAGE_LIMIT)
@@ -1235,6 +1242,52 @@ def start_publication_client(label, holder_item, net_fd, user_fd, mode, *values)
         item = start_exec(label, net_fd, user_fd, argv, PLAN['input']['tool_images']['python']['sha256'],
                           interactive=True, witness_fds=tuple(witnesses))
         item['record']['publication_client_authority_sha256'] = sha(raw)
+        return item
+
+
+class FormedClientAuthority:
+    """Distinct F01 read-only authority; never a publication/probe authority."""
+    __slots__ = ('_net', '_user', '_sha')
+
+    def __init__(self, net_fd, user_fd, expected):
+        self._net, self._user, self._sha = net_fd, user_fd, expected
+        self.check()
+
+    def check(self):
+        need(CONTRACT.kind == 'formed-withholding' and self._net != self._user
+             and hexdigest(self._sha), 'FORMED_CLIENT_CONTRACT')
+        raw = read(DIRECTORY / 'formed-client-authority.json', MESSAGE_LIMIT)
+        return _validate_namespace_authority('client', self._net, self._user, self._sha, raw,
+                                             'cec-formed-client-authority-v1')
+
+
+def formed_client_authority(authority):
+    need(CONTRACT.kind == 'formed-withholding' and type(authority) is FormedClientAuthority,
+         'FORMED_CLIENT_TYPED_AUTHORITY')
+    return authority.check()
+
+
+def start_formed_client(holder_item, net_fd, user_fd):
+    need(CONTRACT.kind == 'formed-withholding', 'FORMED_CLIENT_ENTRY')
+    observed = _namespace_holder('client', holder_item, net_fd, user_fd)
+    parent = process(os.getpid())
+    value = {'schema': 'cec-formed-client-authority-v1', 'role': 'client',
+             'plan_sha256': PLAN['plan_sha256'], 'input_sha256': PLAN['input_sha256'],
+             'parent': {'pid': parent['pid'], 'start_ticks': parent['start_ticks']}, **observed}
+    raw = encoded(value, MESSAGE_LIMIT)
+    # One retained server per entry; a failed start is terminal, not replaceable.
+    new_file(DIRECTORY / 'formed-client-authority.json', raw, 0o400)
+    with contextlib.ExitStack() as close:
+        witnesses = []
+        for source_fd in (net_fd, user_fd):
+            fd = os.dup(source_fd)
+            close.callback(os.close, fd)
+            witnesses.append(fd)
+        argv = inner_args('--formed-readonly-server', *witnesses, sha(raw))
+        item = start_exec('formed-readonly-server', net_fd, user_fd, argv,
+                          PLAN['input']['tool_images']['python']['sha256'], interactive=True,
+                          witness_fds=tuple(witnesses))
+        item['record']['formed_client_authority_sha256'] = sha(raw)
         return item
 
 
@@ -1534,12 +1587,45 @@ def request(address, operation, until, *, publication_authority=None):
     _client_authority(publication_authority)
     need(address in [row['api'] for row in PLAN['routes']['roster']], 'API_FIXED_DESTINATION')
     public_request_operation(operation, CONTRACT.checkpoint_limit)
+    maximum = 65536 if operation['operation'] == 'get_health' else 32 * 1024**2
+    return _request_http(address, operation, until, maximum, False)
+
+
+def formed_request_operation(operation, checkpoint_limit):
+    need(type(operation) is dict, 'FORMED_READONLY_OPERATION')
+    if operation.get('operation') in ('get_health', 'get_checkpoint'):
+        public_request_operation(operation, checkpoint_limit)
+        return
+    need(operation.get('operation') in ('get_payment_status', 'get_artifact')
+         and hexdigest(operation.get('tx_id_hex')), 'FORMED_READONLY_OPERATION')
+    keys = {'operation', 'tx_id_hex'}
+    if operation['operation'] == 'get_artifact':
+        keys.add('kind')
+        need(operation.get('kind') in ('payment', 'reservation_certificate', 'publish_vote', 'receipt'),
+             'FORMED_READONLY_ARTIFACT')
+    need(set(operation) == keys, 'FORMED_READONLY_FIELDS')
+
+
+def formed_request(address, operation, until, *, authority):
+    """Exact raw JSON body, including typed unavailable replies; no inference of absence."""
+    formed_client_authority(authority)
+    need(address in [row['api'] for row in PLAN['routes']['roster']], 'API_FIXED_DESTINATION')
+    formed_request_operation(operation, CONTRACT.checkpoint_limit)
+    need(type(until) in (int, float) and math.isfinite(until), 'API_DEADLINE')
+    checkpoint = operation['operation'] == 'get_checkpoint'
+    until = min(until, time.monotonic() + (30 if checkpoint else 1))
+    raw = _request_http(address, operation, until, 32 * 1024**2 if checkpoint else 65536, True)
+    formed_client_authority(authority)
+    need(time.monotonic() < until, 'API_DEADLINE')
+    return raw
+
+
+def _request_http(address, operation, until, maximum, raw_envelope):
     need(type(until) in (int, float) and math.isfinite(until) and time.monotonic() < until, 'API_DEADLINE')
     port = mod('routing').loopback_port(address)
     body = encoded(operation, 256)
     outgoing = (f'POST /v0 HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n'
                 f'Content-Length: {len(body)}\r\nConnection: close\r\n\r\n').encode() + body
-    maximum = 65536 if operation['operation'] == 'get_health' else 32 * 1024**2
     incoming, length, offset = bytearray(), None, None
     stream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     stream.setblocking(False)
@@ -1587,6 +1673,13 @@ def request(address, operation, until, *, publication_authority=None):
                     result = parsed(bytes(incoming[offset:]), maximum)
                     need(time.monotonic() < until, 'API_DEADLINE')
                     need(type(result) is dict and set(result) == {'ok', 'code', 'data'}, 'API_ENVELOPE')
+                    if raw_envelope:
+                        need((result['ok'] is True and result['code'] is None and type(result['data']) is dict)
+                             or (result['ok'] is False and result['data'] is None
+                                 and (result['code'] in ('BUSY', 'UNAVAILABLE', 'NOT_READY')
+                                      or (operation['operation'] == 'get_artifact' and result['code'] == 'NOT_FOUND'))),
+                             'API_REJECTED')
+                        return bytes(incoming[offset:])
                     if result['ok'] is False and result['data'] is None and result['code'] in ('BUSY', 'UNAVAILABLE', 'NOT_READY'):
                         raise Failure('API_' + result['code'])
                     need(result['ok'] is True and result['code'] is None
@@ -1648,6 +1741,21 @@ def info_response(raw):
 
 def request_info(address, until, *, publication_authority=None):
     """Fixed ABCI Info only; one nonblocking exchange, <=2s including parsing."""
+    _client_authority(publication_authority)
+    return _request_info(address, until)
+
+
+def formed_request_info(address, until, *, authority):
+    formed_client_authority(authority)
+    need(type(until) in (int, float) and math.isfinite(until), 'INFO_REQUEST_DEADLINE')
+    until = min(until, time.monotonic() + 2)
+    value = _request_info(address, until)
+    formed_client_authority(authority)
+    need(time.monotonic() < until, 'INFO_REQUEST_DEADLINE')
+    return value
+
+
+def _request_info(address, until):
     until = min(until, time.monotonic() + 2)
     incoming, outgoing, total = bytearray(), INFO_REQUEST, None
 
@@ -1657,7 +1765,6 @@ def request_info(address, until, *, publication_authority=None):
         need(time.monotonic() < until,
              'INFO_PARTIAL_RESPONSE_DEADLINE' if incoming else 'INFO_REQUEST_DEADLINE')
 
-    _client_authority(publication_authority)
     need(address in [row['abci'] for row in PLAN['routes']['roster']], 'INFO_FIXED_DESTINATION')
     port = mod('routing').loopback_port(address)
     guard()

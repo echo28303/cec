@@ -1682,6 +1682,241 @@ def topology(holders, descriptors):
     return net_fds,user_fd
 
 
+# Raw response bodies stay owner-only. A transport observation is never an oracle.
+READONLY_RESPONSE_MAX = 32 * 1024**2
+READONLY_REASONS = frozenset({
+    'API_CONNECTION_REFUSED', 'API_PREMATURE_EOF', 'API_DEADLINE', 'API_CONNECTION_RESET',
+    'API_CONNECTION_ABORTED', 'API_TRANSPORT_TIMEOUT',
+    'INFO_CONNECTION_REFUSED', 'INFO_PREMATURE_EOF', 'INFO_REQUEST_DEADLINE',
+    'INFO_CONNECTION_RESET', 'INFO_CONNECTION_ABORTED', 'INFO_TRANSPORT_TIMEOUT'})
+
+
+def readonly_operation(body, info):
+    need(type(info) is bool, 'F01_READONLY_INFO_TYPE')
+    if info:
+        need(type(body) is dict and body == {'operation':'abci_info'}, 'F01_READONLY_INFO_ONLY')
+    else:
+        S.formed_request_operation(body, S.CONTRACT.checkpoint_limit)
+    artifact = not info and body['operation'] == 'get_artifact'
+    maximum = READONLY_RESPONSE_MAX if not info and body['operation'] == 'get_checkpoint' else MAX_RECORD
+    return artifact, maximum
+
+
+def readonly_close(item, until_ns, primary=None):
+    """Exact retained direct child only; outer entry still owns incomplete cleanup."""
+    try:
+        if primary is not None:
+            S.send_signal(item, signal.SIGKILL)
+        with S.deadline_scope(until_ns):
+            code = S.reap(item, until_ns / NS)
+            need(primary is not None or code == 0, 'F01_READONLY_EXIT')
+            if primary is None:
+                need(not item['line'].raw and not os.read(item['line'].reader, MAX_RECORD+1),
+                     'F01_READONLY_TRAILING_OUTPUT')
+    except BaseException as error:
+        primary = secondary(primary, error)
+    finally:
+        streams = (item['stdout'], item['stderr'], item['child'].stdin, item['child'].stdout, item['child'].stderr)
+        for stream in streams:
+            try:
+                if stream is not None and not stream.closed:
+                    stream.close()
+            except BaseException as error:
+                primary = secondary(primary, error)
+        if item['pidfd'] is not None:
+            fd, item['pidfd'] = item['pidfd'], None
+            try:
+                os.close(fd)
+            except BaseException as error:
+                primary = secondary(primary, error)
+    return primary
+
+
+class ReadOnlyClient:
+    """One typed, retained F01 child; callers receive exact response body bytes.
+
+    This authority cannot submit a payment, release a receipt, run a former or
+    infer artifact absence. Each observation consumes its own ordinal, including
+    transient failures. Stage scheduling and genuine validation remain separate.
+    """
+    def __init__(self, phases, holder, net_fd, user_fd):
+        need(type(phases) is FormedPhases and S.CONTRACT.kind == 'formed-withholding', 'F01_READONLY_PHASE_TYPE')
+        self.phases, self.holder, self.net_fd, self.user_fd = phases, holder, net_fd, user_fd
+        self.sequence, self.artifacts, self.controls, self.retained = 0, 0, 0, 0
+        self.item, self.closed = None, False
+        self.check()
+
+    def check(self):
+        need(not self.closed, 'F01_READONLY_CLOSED')
+        self.phases.check()
+        need(self.phases.state == 'live' and type(self.phases.active) is S.HeldRunLease,
+             'F01_READONLY_LIVE_LEASE')
+        self.phases.active.assert_held(S.RUN)
+        return S._namespace_holder('client', self.holder, self.net_fd, self.user_fd)
+
+    def request(self, address, body, *, deadline_ns, info=False):
+        need(not self.closed, 'F01_READONLY_CLOSED')
+        start, primary, until, response, reply = len(S.OWNED), None, deadline_ns, None, None
+        try:
+            own = self.check()
+            artifact, maximum = readonly_operation(body, info)
+            need(address in [r['abci' if info else 'api'] for r in S.PLAN['routes']['roster']], 'F01_READONLY_ENDPOINT')
+            need(integer(until, 1, 2**64-1) and S.now_ns()+200_000_000 < until <= S.PLAN['work_deadline_ns']
+                 and (S.CALL_DEADLINE_NS is None or until <= S.CALL_DEADLINE_NS), 'F01_READONLY_DEADLINE')
+            need((self.artifacts < MAX_ARTIFACT_CALLS if artifact else self.controls < MAX_CONTROL_CALLS)
+                 and self.retained + maximum <= MAX_CONTROL_BYTES, 'F01_READONLY_BOUND')
+            until = min(until, S.now_ns()+(30 if maximum == READONLY_RESPONSE_MAX else 2)*NS)
+            sequence = self.sequence
+            self.sequence += 1
+            self.artifacts += int(artifact)
+            self.controls += int(not artifact)
+            value = {'schema':'cec-formed-readonly-request-v1','sequence':sequence,
+                'runtime_plan_sha256':S.PLAN['plan_sha256'],'input_sha256':S.PLAN['input_sha256'],
+                'deadline_ns':until,'created_ns':S.now_ns(),'address':address,'body':body,'info':info,
+                'parent':{k:S.process(os.getpid())[k] for k in ('pid','start_ticks')},'namespace':own['namespace']}
+            raw = S.encoded(value, 2048)
+            path = S.DIRECTORY/f'formed-readonly-{sequence:05}.json'
+            # Create-only file plus directory fsync precedes any child request.
+            former_new_file(S, path, raw)
+            with S.deadline_scope(until-150_000_000):
+                if self.item is None:
+                    self.item = S.start_formed_client(self.holder, self.net_fd, self.user_fd)
+                    ready = self.item['line'].receive(S.remaining(2))
+                    actual = S.owned_identity(self.item, True)
+                    need(ready == {'schema':'cec-formed-readonly-ready-v1',
+                        'child':{k:actual[k] for k in ('pid','start_ticks')},
+                        'authority_sha256':self.item['record']['formed_client_authority_sha256']}, 'F01_READONLY_READY')
+                actual = S.owned_identity(self.item, True)
+                self.item['line'].send({'op':'request','path':str(path),'sha256':S.sha(raw),'deadline_ns':until})
+                reply = self.item['line'].receive(S.remaining(30))
+                fields(reply,'schema sequence input_sha256 bytes sha256 reason started_ns finished_ns child authority_sha256')
+                need(reply['schema'] == 'cec-formed-readonly-response-v1'
+                     and type(reply['sequence']) is int and reply['sequence'] == sequence
+                     and reply['input_sha256'] == S.sha(raw) and integer(reply['bytes'],0,maximum)
+                     and digest(reply['sha256']) and reply['reason'] in (None,*READONLY_REASONS)
+                     and reply['child'] == {k:actual[k] for k in ('pid','start_ticks')}
+                     and reply['authority_sha256'] == self.item['record']['formed_client_authority_sha256']
+                     and integer(reply['started_ns'],1) and integer(reply['finished_ns'],1)
+                     and value['created_ns'] <= reply['started_ns'] <= reply['finished_ns'] <= S.now_ns() < until,
+                     'F01_READONLY_RESPONSE')
+                response = S.read(S.DIRECTORY/f'formed-readonly-{sequence:05}.response', maximum)
+                need(len(response) == reply['bytes'] and S.sha(response) == reply['sha256']
+                     and (reply['reason'] is None or not response), 'F01_READONLY_RESPONSE_PIN')
+                self.retained += len(response)
+                S.new_file(S.DIRECTORY/f'formed-readonly-{sequence:05}.observation.json', S.encoded(reply))
+                self.check()
+                S.owned_identity(self.item, True)
+        except BaseException as error:
+            primary = error
+            self.closed = True
+        finally:
+            if primary is not None:
+                # Includes a launch retained in OWNED before start_exec raised.
+                for item in ([self.item] if self.item is not None else S.OWNED[start:]):
+                    primary = readonly_close(item, until, primary)
+        if primary is not None:
+            raise primary
+        if reply['reason'] is not None:
+            raise S.Failure(reply['reason'])
+        return response
+
+    def info(self, address, deadline_ns):
+        return S.parsed(self.request(address, {'operation':'abci_info'}, deadline_ns=deadline_ns, info=True), MAX_RECORD)
+
+    def close(self, until_ns):
+        # Closing an unused instance is terminal; no later request can start work.
+        if self.closed:
+            return
+        self.closed = True
+        if self.item is None:
+            return
+        primary = None
+        try:
+            with S.deadline_scope(until_ns):
+                S.owned_identity(self.item, True)
+                self.item['line'].send({'op':'stop'})
+                need(self.item['line'].receive(S.remaining(2)) == {'schema':'cec-formed-readonly-stopped-v1'},
+                     'F01_READONLY_STOP')
+        except BaseException as error:
+            primary = error
+        primary = readonly_close(self.item, until_ns, primary)
+        if primary is not None:
+            raise primary
+
+
+def readonly_child(path, expected, authority):
+    need(type(authority) is S.FormedClientAuthority, 'F01_READONLY_TYPED_AUTHORITY')
+    own = S.formed_client_authority(authority)
+    need(path.parent == S.DIRECTORY and re.fullmatch(r'formed-readonly-[0-9]{5}\.json',path.name), 'F01_READONLY_PATH')
+    raw = S.read(path,2048)
+    need(digest(expected) and S.sha(raw) == expected, 'F01_READONLY_INPUT_PIN')
+    value = S.parsed(raw,2048)
+    fields(value,'schema sequence runtime_plan_sha256 input_sha256 deadline_ns created_ns address body info parent namespace')
+    need(value['schema'] == 'cec-formed-readonly-request-v1'
+         and integer(value['sequence'],0,MAX_CONTROL_CALLS+MAX_ARTIFACT_CALLS-1)
+         and path.name == f"formed-readonly-{value['sequence']:05}.json"
+         and value['runtime_plan_sha256'] == S.PLAN['plan_sha256']
+         and value['input_sha256'] == S.PLAN['input_sha256'], 'F01_READONLY_CONTEXT')
+    parent = S.process(os.getppid())
+    need(value['parent'] == {k:parent[k] for k in ('pid','start_ticks')}
+         and parent['state'] not in ('Z','X') and value['namespace'] == own['namespace'], 'F01_READONLY_PARENT')
+    artifact,maximum = readonly_operation(value['body'],value['info'])
+    need(value['address'] in [r['abci' if value['info'] else 'api'] for r in S.PLAN['routes']['roster']], 'F01_READONLY_ENDPOINT')
+    started = S.now_ns()
+    need(integer(value['created_ns'],1) and value['created_ns'] <= started
+         and integer(value['deadline_ns'],1) and started < value['deadline_ns']
+         and value['deadline_ns']-value['created_ns'] <= (30 if maximum == READONLY_RESPONSE_MAX else 2)*NS,
+         'F01_READONLY_REQUEST_TIME')
+    with S.deadline_scope(value['deadline_ns']-150_000_000):
+        result,reason = b'',None
+        try:
+            until = (value['deadline_ns']-150_000_000)/NS
+            result = S.encoded(S.formed_request_info(value['address'],until,authority=authority),MAX_RECORD) if value['info'] else S.formed_request(value['address'],value['body'],until,authority=authority)
+        except (S.Failure,OSError) as error:
+            reason = S.transient_info(error) if value['info'] else S.transient_api(error)
+            if reason not in READONLY_REASONS:
+                raise
+        S.formed_client_authority(authority)
+        S.new_file(S.DIRECTORY/f"formed-readonly-{value['sequence']:05}.response",result,maximum=maximum)
+        child = S.process(os.getpid())
+        reply = {'schema':'cec-formed-readonly-response-v1','sequence':value['sequence'],'input_sha256':expected,
+            'bytes':len(result),'sha256':S.sha(result),'reason':reason,'started_ns':started,'finished_ns':S.now_ns(),
+            'child':{k:child[k] for k in ('pid','start_ticks')},'authority_sha256':authority._sha}
+        return reply, artifact
+
+
+def readonly_server(authority):
+    S.formed_client_authority(authority)
+    channel = S.Line(0,1)
+    child = S.process(os.getpid())
+    channel.send({'schema':'cec-formed-readonly-ready-v1','child':{k:child[k] for k in ('pid','start_ticks')},
+                  'authority_sha256':authority._sha})
+    total,artifacts,controls = 0,0,0
+    for sequence in range(MAX_CONTROL_CALLS+MAX_ARTIFACT_CALLS+1):
+        request = channel.receive(S.remaining(1000))
+        S.formed_client_authority(authority)
+        if request == {'op':'stop'}:
+            channel.send({'schema':'cec-formed-readonly-stopped-v1'})
+            return
+        fields(request,'op path sha256 deadline_ns')
+        path = S.DIRECTORY/f'formed-readonly-{sequence:05}.json'
+        need(request['op'] == 'request' and request['path'] == str(path) and digest(request['sha256']), 'F01_READONLY_SEQUENCE')
+        raw = S.read(path,2048)
+        need(S.sha(raw) == request['sha256'], 'F01_READONLY_INPUT_PIN')
+        value = S.parsed(raw,2048)
+        need(type(value.get('sequence')) is int and value['sequence'] == sequence
+             and value.get('deadline_ns') == request['deadline_ns'], 'F01_READONLY_REQUEST_JOIN')
+        artifact,maximum = readonly_operation(value.get('body'),value.get('info'))
+        need((artifacts < MAX_ARTIFACT_CALLS if artifact else controls < MAX_CONTROL_CALLS)
+             and total+maximum <= MAX_CONTROL_BYTES, 'F01_READONLY_BOUND')
+        artifacts += int(artifact)
+        controls += int(not artifact)
+        reply,_ = readonly_child(path,request['sha256'],authority)
+        total += reply['bytes']
+        channel.send(reply)
+    raise Failure('F01_READONLY_CALL_BOUND')
+
+
 def compose_topology(entry, namespace, freeze):
     """Genuine seed prerequisite followed by an explicit transport refusal.
 
@@ -1759,7 +1994,7 @@ def native_entry(args):
 
 
 def helper_entry(arguments):
-    need(len(arguments) >= 3 and arguments[0] in ('--bridge','--holder','--tool','--probe'), 'F01_HELPER_ENTRY_ONLY')
+    need(len(arguments) >= 3 and arguments[0] in ('--bridge','--holder','--tool','--probe','--formed-readonly-server'), 'F01_HELPER_ENTRY_ONLY')
     mode,directory,expected,*rest = arguments
     qualification_required()
     # Independently pinned dependencies are required before reading runtime input.
@@ -1786,6 +2021,11 @@ def helper_entry(arguments):
     if mode == '--tool':
         need(2 <= len(rest) <= 16, 'F01_TOOL_ARGUMENTS')
         return S.tool_main(rest[0],rest[1:])
+    if mode == '--formed-readonly-server':
+        need(len(rest) == 3 and all(re.fullmatch('[1-9][0-9]{0,9}',v) for v in rest[:2])
+             and all(3 <= int(v) < 2**31 for v in rest[:2]) and rest[0] != rest[1] and digest(rest[2]),
+             'F01_READONLY_ARGUMENTS')
+        return readonly_server(S.FormedClientAuthority(int(rest[0]),int(rest[1]),rest[2]))
     need(len(rest) == 4 and all(re.fullmatch('[1-9][0-9]{0,9}',v) for v in rest[1:3])
          and all(3 <= int(v) < 2**31 for v in rest[1:3]) and rest[1] != rest[2] and digest(rest[3]), 'F01_PROBE_ARGUMENTS')
     return S.probe_main(rest[0],int(rest[1]),int(rest[2]),rest[3])
@@ -1794,7 +2034,7 @@ def helper_entry(arguments):
 def main():
     os.umask(0o077)
     args = sys.argv[1:]
-    if args and args[0] in ('--bridge','--holder','--tool','--probe'):
+    if args and args[0] in ('--bridge','--holder','--tool','--probe','--formed-readonly-server'):
         return helper_entry(args)
     flags = ('--input','--input-sha256','--source-sha256','--formed','--formed-sha256')
     need(len(args) == 10 and tuple(args[::2]) == flags, 'F01_OUTER_ARGUMENTS')
