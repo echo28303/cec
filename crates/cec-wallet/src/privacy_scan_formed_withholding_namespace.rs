@@ -2,9 +2,11 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-// A separately reviewed actual F01 qualification must fill this pin. Input
-// records and synthetic tests can never confer operational source authority.
-const QUALIFICATION_SHA256: Option<&str> = None;
+// Q/formed-native-privacy-qualification-01 binds the separately reviewed runtime
+// and producer. Native execution and private scanning still require real evidence.
+// Input records and synthetic tests cannot confer operational source authority.
+const QUALIFICATION_SHA256: Option<&str> =
+    Some("0a1fb8985e223de6bb1f2e15d1ff61efe11b281c4b5429d559a2f05a6f647129");
 const D_NAME: &str = "evidence/ironwood-formed-withholding-namespace-01";
 const MAX_JSON: usize = 16 * 1024 * 1024;
 const MAX_AUTH: usize = 256 * 1024 * 1024;
@@ -742,6 +744,11 @@ impl Authorization {
         // Fail before any additional private input/wallet access until the
         // native-only qualification has been independently reviewed and pinned.
         let trusted = id(QUALIFICATION_SHA256.ok_or(Failure("F5_UNQUALIFIED"))?)?;
+        let ScanScope::ClosedFormedWithholdingNamespaceFixture { qualification, .. } = &scope;
+        need(
+            id(&qualification.sha256)? == trusted,
+            "F5_QUALIFICATION_PIN",
+        )?;
         Self::load_qualified(scope, root, plan, manifest, plan_path, plan_hash, trusted)
     }
     fn load_qualified(
@@ -2576,7 +2583,7 @@ mod tests {
                 Path::new("/missing"),
                 [0; 32]
             ),
-            Err(Failure("F5_UNQUALIFIED"))
+            Err(Failure("F5_QUALIFICATION_PIN"))
         ));
     }
     #[test]
