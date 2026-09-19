@@ -23,6 +23,12 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[3]
 TRACER_PIN = '28f957c227012de0b18d1bd7fff2d396cb693ea60ed8013be68de071e84b5001'
 FIELDS = ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb', 'NoNewPrivs')
+# Public lifetime synchronization only, not a production former or observation
+# bypass. Exactly one parent release precedes the requested completion delay.
+HANDSHAKE = ('import os,select,sys,time; fd=int(sys.argv[1]); '
+             'ready=select.select([fd],[],[],10)[0]; '
+             'token=os.read(fd,1) if ready else b""; os.close(fd); '
+             'sys.exit(125) if token!=b"R" else None; time.sleep(float(sys.argv[2]))')
 
 
 def load(name, path):
@@ -76,7 +82,7 @@ def pure(libc, status=b'CapBnd:\t0000000000000000\n'):
         S.drop_child_bounding_capabilities(libc)
 
 
-def real_case(directory, strict):
+def real_case(directory, strict, completed=False):
     F = load('actual_formed_capability_boundary', ROOT/'scripts/ironwood-formed-withholding.py')
     contract = F.bootstrap(hashlib.sha256(Path(F.__file__).read_bytes()).hexdigest())
     runtime = F.S
@@ -91,30 +97,47 @@ def real_case(directory, strict):
     runtime.isolated()
     before = caps()
     rows = []
-    for i, duration in enumerate(('1', '0.25', '0.02') if strict else ('0.25',)):
+    for i, duration in enumerate(('0.02',) if completed else ('1', '0.25', '0.02') if strict else ('0.25',)):
         case = directory/str(i)
         case.mkdir(mode=0o700)
         runtime.DIRECTORY = case
         (case/'trace').mkdir(mode=0o700)
-        argv = [str(directory/'sleep'), duration]
+        release_read, release_write = os.pipe2(os.O_CLOEXEC)
+        argv = [str(directory/'python3.12'), '-I', '-B', '-c', HANDSHAKE, str(release_read), duration]
         tracer_argv = [str(directory/'strace'), '-ff', '-qq', '-s', '4096', '-e', 'trace=process',
                        '-o', str(case/'trace/process'), *argv]
         tracer_fd, _ = E.verified_executable(tracer_argv[0], TRACER_PIN, time.monotonic()+5)
-        image_fd, image = E.verified_executable(argv[0], context['sleep_sha256'], time.monotonic()+5)
+        image_fd, image = E.verified_executable(argv[0], context['python_sha256'], time.monotonic()+5)
         tracer = None
         descendants = None
         observed = None
         error = None
         child_caps = None
+        released = False
+        retained_before_exit = False
         try:
             options = {'drop_bounding_caps': True} if strict else {}
             tracer = runtime.retain('formed-former-tracer', tracer_argv, image_fd=tracer_fd,
-                pass_fds=(tracer_fd,), drop_caps=True, workers=1, **options)
+                pass_fds=(tracer_fd, release_read), drop_caps=True, workers=1, **options)
+            os.close(release_read); release_read = None
             descendants = F.ObservedDescendants(runtime, tracer)
             view = SimpleNamespace(S=runtime, tracer=tracer, descendants=descendants)
             deadline = time.monotonic()+3
             while not runtime.exit_observed(tracer) and time.monotonic() < deadline:
                 descendants.scan()
+                if completed:
+                    # Retain the real identity, but deliberately defer the actual
+                    # F observer until after ordinary exit. No success is allowed.
+                    for row in descendants.handles.values():
+                        try:
+                            current = os.stat('/proc/'+str(row['identity']['pid'])+'/exe')
+                            retained_before_exit |= ((current.st_dev, current.st_ino) ==
+                                                     (image['device'], image['inode']))
+                        except FileNotFoundError:
+                            pass
+                    if retained_before_exit: break
+                    time.sleep(.002)
+                    continue
                 try:
                     observed = F.RetainedFormation.observe_former(view, image, argv)
                 except F.Failure as exc:
@@ -134,18 +157,33 @@ def real_case(directory, strict):
                             child_caps = status_caps(E.small('/proc/'+str(pid)+'/status'))
                     except FileNotFoundError:
                         pass
+            assert (retained_before_exit if completed else observed is not None if strict else
+                    error == 'F01_FORMER_DROPPED_CAPABILITIES'), 'PUBLIC_HANDSHAKE_OBSERVATION_REQUIRED'
+            assert os.write(release_write, b'R') == 1
+            released = True
+            os.close(release_write); release_write = None
             runtime.reap(tracer, time.monotonic()+3)
+            if completed:
+                observed = F.RetainedFormation.observe_former(view, image, argv)
+                assert observed is None, 'PUBLIC_COMPLETED_CHILD_CANNOT_BE_OBSERVED'
         finally:
+            for fd in (release_read, release_write):
+                if fd is not None: os.close(fd)
             failures = [] if descendants is None else descendants.close(False)
             terminal = runtime.close_all()
             os.close(image_fd)
             os.close(tracer_fd)
         rows.append({'duration': duration, 'observed': observed is not None, 'error': error,
+                     'public_fixture_image': image, 'public_fixture_argv': argv,
+                     'observation': observed,
+                     'retained_descendant_identities': [r['identity'] for r in descendants.handles.values()],
+                     'one_time_release': released, 'completed_before_observation': completed,
+                     'retained_before_exit': retained_before_exit,
                      'child_capabilities': child_caps, 'descendant_close_failures': failures,
                      'descendants_absent': all(not Path('/proc', str(pid)).exists() for pid in descendants.handles),
                      'tracer': {k: tracer['record'].get(k) for k in
                                 ('pid', 'start_ticks', 'reaped', 'identity_absent', 'exit_code', 'signals', 'cleanup_error')}})
-    result = {'schema': 'cec-public-formed-capability-boundary-v1', 'strict': strict,
+    result = {'schema': 'cec-public-formed-capability-handshake-v1', 'strict': strict,
               'parent_before': before, 'parent_after': caps(), 'cases': rows,
               'all_direct_reaped_absent': all(r['reaped'] and r['identity_absent'] and not r.get('cleanup_error') for r in terminal)}
     with (directory/'result.json').open('x') as out:
@@ -220,21 +258,21 @@ class CapabilityBoundary(unittest.TestCase):
             with self.subTest(status=status), self.assertRaisesRegex(S.Failure, 'CHILD_CAPABILITY_BOUND_STATUS'):
                 pure(FakePrctl(), status)
 
-    def namespace_run(self, strict):
+    def namespace_run(self, strict, completed=False):
         host_before = caps()
         with tempfile.TemporaryDirectory(prefix='cec-public-capability-') as temp:
             directory = Path(temp)
             pins = {}
-            for name in ('strace', 'sleep'):
+            for name in ('strace', 'python3.12'):
                 raw = (Path('/usr/bin')/name).read_bytes()
                 pins[name] = hashlib.sha256(raw).hexdigest()
                 if name == 'strace': self.assertEqual(pins[name], TRACER_PIN)
                 (directory/name).write_bytes(raw)
                 (directory/name).chmod(0o500)
-            (directory/'context.json').write_text(json.dumps({'sleep_sha256': pins['sleep'],
+            (directory/'context.json').write_text(json.dumps({'python_sha256': pins['python3.12'],
                 'host_namespaces': {n: Path('/proc/self/ns/'+n).stat().st_ino for n in ('net', 'user')}}))
             argv = ['/usr/bin/unshare', '--user', '--net', '--map-current-user', '--keep-caps',
-                    '/usr/bin/python3.12', '-I', '-B', str(Path(__file__)), '--namespace-case', str(directory), str(int(strict))]
+                    '/usr/bin/python3.12', '-I', '-B', str(Path(__file__)), '--namespace-case', str(directory), str(int(strict)), str(int(completed))]
             child = subprocess.Popen(argv)
             try: code = child.wait(timeout=45)
             finally:
@@ -247,6 +285,7 @@ class CapabilityBoundary(unittest.TestCase):
         self.assertGreater(result['parent_before']['CapBnd'], 0)
         self.assertTrue(result['all_direct_reaped_absent'])
         for row in result['cases']:
+            self.assertTrue(row['one_time_release'])
             self.assertEqual(row['descendant_close_failures'], [])
             self.assertTrue(row['descendants_absent'])
             self.assertEqual(row['tracer']['exit_code'], 0)
@@ -271,9 +310,16 @@ class CapabilityBoundary(unittest.TestCase):
         self.assertEqual({k: row['child_capabilities'][k] for k in FIELDS if k != 'CapBnd'},
                          {k: int(k == 'NoNewPrivs') for k in FIELDS if k != 'CapBnd'})
 
+    def test_real_completed_unobserved_child_cannot_receive_observation_success(self):
+        row = self.namespace_run(True, completed=True)['cases'][0]
+        self.assertTrue(row['retained_before_exit'])
+        self.assertTrue(row['completed_before_observation'])
+        self.assertFalse(row['observed'])
+        self.assertIsNone(row['child_capabilities'])
+
 
 if __name__ == '__main__':
-    if len(sys.argv) == 4 and sys.argv[1] == '--namespace-case':
-        real_case(Path(sys.argv[2]), bool(int(sys.argv[3])))
+    if len(sys.argv) == 5 and sys.argv[1] == '--namespace-case':
+        real_case(Path(sys.argv[2]), bool(int(sys.argv[3])), bool(int(sys.argv[4])))
     else:
         unittest.main(verbosity=2)
