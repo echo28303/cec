@@ -46,10 +46,10 @@ FORMER_OBSERVER_SHA256 = '3b3219ad0ceb314f2bb0823cfaf0000aebfae57c2621e084727bed
 SELF = Path(__file__).resolve()
 # Actual component evidence, accepted separately before this narrow pin delta.
 # Receipts: cec-support/evidence/ironwood-migration/qualification-01/
-# formed-inspector-qualification-03.json and formed-client-qualification-04.json.
+# formed-inspector-qualification-03.json and formed-client-qualification-05.json.
 # The inspector03 receipt corrects wording only; native F01 remains separate.
 F01_INSPECTOR_QUALIFICATION_SHA256 = '04b98c8179dc9d96752518c824a6c5ce1da2e6eae8bca8c16cf8ece37ed23353'
-F01_CLIENT_QUALIFICATION_SHA256 = '3a3ce550de12fbb8b3bb48a83fe3f4305aa1bf87c11d83946e6b96931d009838'
+F01_CLIENT_QUALIFICATION_SHA256 = '7a82c353299a6e90764bbe9d5e6b21723d408da506fdfc5e23b4028fd53bb3ec'
 # Exact reviewed and tested source bytes; never learned from runtime input.
 ENTRY_DEPENDENCIES = {
     'ironwood-native-namespace-smoke.py':'46a206e1c68a7dc1721c082e43d722da2b436eb1d87f55808248f289835a974e',
