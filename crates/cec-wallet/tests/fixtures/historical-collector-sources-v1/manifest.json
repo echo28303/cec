@@ -1,0 +1,133 @@
+{
+  "captured_from_git_head": "8945a72339d267b2bca5ea6271d9fee27d838bf1",
+  "schema": "cec-historical-collector-source-fixtures-v1",
+  "scope": "Inert public bytes for historical v4 collector-loss source partition and pin checks. Not an active runtime configuration or current-source qualification.",
+  "sources": [
+    {
+      "bytes": 79793,
+      "original_path": "scripts/ironwood-publication-namespace.py",
+      "retained_path": "scripts/ironwood-publication-namespace.py.txt",
+      "sha256": "489a77b332ced6f3671708700eed287ce701bb227504aa9ead3d7bd6e204b022",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 142459,
+      "original_path": "scripts/ironwood-native-namespace-smoke.py",
+      "retained_path": "scripts/ironwood-native-namespace-smoke.py.txt",
+      "sha256": "961a8cd1c961b029cde757cafa4f969c2e04b331f1ffdde28de210bb9e27a61d",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 23933,
+      "original_path": "scripts/cec-net-delivery-gate.py",
+      "retained_path": "scripts/cec-net-delivery-gate.py.txt",
+      "sha256": "99b2904bbb580c45508df1cb6908e570895c75a2a83374c96ae9f02be7326cda",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 33233,
+      "original_path": "scripts/cec-publication-delivery-adapter.py",
+      "retained_path": "scripts/cec-publication-delivery-adapter.py.txt",
+      "sha256": "06aec5752cd102c326eaf06d5962b35f4f78ea55ec936a7f9aadc931ea73f2f1",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 20847,
+      "original_path": "scripts/cec-publication-recovery-observer.py",
+      "retained_path": "scripts/cec-publication-recovery-observer.py.txt",
+      "sha256": "39dda1073019d5d070229f2b0d634403b117ad327ba3b3bdf7b31383b1d75653",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 15991,
+      "original_path": "scripts/cec-publication-artifact-transport.py",
+      "retained_path": "scripts/cec-publication-artifact-transport.py.txt",
+      "sha256": "a865e426631e79ed1f4fff9f61fcaafc866e73ed00037751bacff7b0e42fbbf7",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 101939,
+      "original_path": "scripts/cec-lab",
+      "retained_path": "scripts/cec-lab.txt",
+      "sha256": "e85598e6d068c0de0758925863594b0c381badb94f25a8a1186e3eb127c0dd04",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 36837,
+      "original_path": "scripts/cec-net-topology.py",
+      "retained_path": "scripts/cec-net-topology.py.txt",
+      "sha256": "1b4cf72e020f7201b8d086f065336539df1fb3ea1c938f4d69af2022f07b92fb",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 15306,
+      "original_path": "scripts/cec-net-routing.py",
+      "retained_path": "scripts/cec-net-routing.py.txt",
+      "sha256": "4c430aed5a380acdcdc482ae1a8064b437bafe5eff816813bf9fc40a549418d1",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 15012,
+      "original_path": "scripts/cec-net-exec.py",
+      "retained_path": "scripts/cec-net-exec.py.txt",
+      "sha256": "8d6c92bbb549c59b3739045389a19418f52b3b03f3d4bd1c320b96d347f4a567",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 38167,
+      "original_path": "scripts/cec-net-forwarder.py",
+      "retained_path": "scripts/cec-net-forwarder.py.txt",
+      "sha256": "71260d5f5645c6fe4533926f85246f960e09defaad222813352ee81d597ebc9e",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 24148,
+      "original_path": "crates/cec-lab/tests/publication_availability.py",
+      "retained_path": "crates/cec-lab/tests/publication_availability.py.txt",
+      "sha256": "10bb587e5924850ff0be8c474386c502f797772779828e089fbb8f81edf725cb",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 50629,
+      "original_path": "crates/cec-lab/tests/ironwood_publication_conflict.py",
+      "retained_path": "crates/cec-lab/tests/ironwood_publication_conflict.py.txt",
+      "sha256": "83fbd358cdf3e3c71a0b09f46f0429b2061f0edb5769601dab5fbcba24788559",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 128706,
+      "original_path": "crates/cec-lab/examples/ironwood_publication_conflict_fixture.rs",
+      "retained_path": "crates/cec-lab/examples/ironwood_publication_conflict_fixture.rs.txt",
+      "sha256": "d455e5a20ec8fe21ca185473eba7707d4e7f1923c01deef8fa2b8377ff23a22d",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 12832,
+      "original_path": "scripts/cec-collector-loss-lifecycle.py",
+      "retained_path": "scripts/cec-collector-loss-lifecycle.py.txt",
+      "sha256": "9c2d561d9fb0e43ab79b4886af953c4d9e19205b676fee56a7332bed8d47c3e7",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 16368,
+      "original_path": "scripts/cec-collector-loss-restart.py",
+      "retained_path": "scripts/cec-collector-loss-restart.py.txt",
+      "sha256": "f8ea0c274ae0670d6d6a302601abdc704a2bee26da48e2d97c7bc25ad988ffcb",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 27500,
+      "original_path": "scripts/cec-collector-loss-session.py",
+      "retained_path": "scripts/cec-collector-loss-session.py.txt",
+      "sha256": "7f817bb9df02936cb90ef3e37b26ac78b82f95a51b5664e7dff80a45b149fa98",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    },
+    {
+      "bytes": 17874,
+      "original_path": "scripts/cec-publication-collector-client.py",
+      "retained_path": "scripts/cec-publication-collector-client.py.txt",
+      "sha256": "effffbcdb4666e3e3adf87d4652ed9c04f3a55a6557a9ccb4799a8f17a2a9e4c",
+      "source_commit": "377952cc852b6ff1721dfc4b29ac47913f24ca84"
+    }
+  ]
+}

@@ -3784,16 +3784,31 @@ mod tests {
     }
     #[test]
     fn v4_source_partition_and_compiled_pins_are_exact() {
-        let root = std::env::var_os("CEC_LAB_REPOSITORY")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/historical-collector-sources-v1");
         let p = good(pins());
         assert_eq!(p.len(), 18);
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(
+            manifest["schema"],
+            "cec-historical-collector-source-fixtures-v1"
+        );
+        let rows = manifest["sources"].as_array().unwrap();
+        assert_eq!(rows.len(), p.len());
         for (name, pin) in p {
-            assert_eq!(
-                hex::encode(Sha256::digest(fs::read(root.join(name)).unwrap())),
-                pin
-            );
+            let retained = format!("{name}.txt");
+            let raw = snapshot(&root.join(&retained), 512 * 1024, false)
+                .unwrap_or_else(|_| panic!("PUBLIC_SOURCE_READ"));
+            assert_eq!(hex::encode(Sha256::digest(raw.as_slice())), pin);
+            let matches: Vec<_> = rows
+                .iter()
+                .filter(|row| row["original_path"] == name)
+                .collect();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0]["retained_path"], retained);
+            assert_eq!(matches[0]["sha256"], pin);
+            assert_eq!(matches[0]["bytes"], raw.len());
         }
         assert!(collector_source("scripts/cec-collector-loss-restart.py"));
         assert!(!collector_source(
