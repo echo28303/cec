@@ -260,6 +260,6 @@ class FormerTests(unittest.TestCase):
 
 if __name__ == '__main__':
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(FormerTests)
-    assert suite.countTestCases() == 20
+    assert suite.countTestCases() == 21
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(0 if result.wasSuccessful() and not result.skipped else 1)
