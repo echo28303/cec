@@ -2743,6 +2743,9 @@ class NativeCoordinator:
         S.persisted_owned(self.run,self.items)
         group = [i for i in self.items if i['native_record']['kind'] == kind]
         need(len(group) == 4, 'F01_COORDINATOR_STOP_CENSUS')
+        engines = [i for i in self.items if i['native_record']['kind'] == 'engine']
+        if kind == 'node':
+            for item in engines:native_terminal(item)
         for item in group:
             S.owned_identity(item,True)
             need(not S.exit_observed(item), 'F01_COORDINATOR_EARLY_NATIVE_EXIT')
@@ -2752,8 +2755,21 @@ class NativeCoordinator:
             native_terminal(item)
             item['native_record'].update(terminal='EXIT_OBSERVED',exit_code=0)
         self.run.save_processes([i['native_record'] for i in self.items])
-        if kind == 'engine':
-            for item in group:self.run.guard_stopped(item['native_record'])
+        if kind == 'node' and engines:
+            # The lab guard mutates the retained engine record. Capture it only
+            # after both groups stop, then persist before another ownership
+            # comparison. Retain partial observations if a guard check fails.
+            primary = None
+            try:
+                for item in engines:self.run.guard_stopped(item['native_record'])
+            except BaseException as error:
+                primary = error
+                raise
+            finally:
+                try:self.run.save_processes([i['native_record'] for i in self.items])
+                except BaseException as error:
+                    if primary is None:raise
+                    secondary(primary,error)
 
     def fixture_inputs(self, action, height, receipt_sha):
         need(action in ('verify-inclusion','inspect-stopped') and self.fixture.coordinator is self
