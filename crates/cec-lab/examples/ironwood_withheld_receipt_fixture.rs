@@ -495,6 +495,38 @@ fn place(output: &Path, receipt: &[u8], result: &Value) -> Result<()> {
         "OUTPUT_PATH_CHANGED",
     )
 }
+fn manifest_native_roster(manifest: &Value, ledger: &Ledger) -> Result<()> {
+    let validators = manifest["validators"].as_array().ok_or("MANIFEST_ROSTER")?;
+    need(
+        validators.len() == 4 && ledger.descriptor().members().len() == 4,
+        "N4_MANIFEST",
+    )?;
+    let mut operators = BTreeSet::new();
+    for row in validators {
+        let operator = row["operator_id"].as_str().ok_or("MANIFEST_OPERATOR")?;
+        need(
+            !operator.is_empty()
+                && operator.len() <= 64
+                && operator.as_bytes()[0].is_ascii_alphanumeric()
+                && operator
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+            "MANIFEST_OPERATOR",
+        )?;
+        need(operators.insert(operator), "MANIFEST_ROSTER_DUPLICATE")?;
+    }
+    // scripts/cec-lab records operational paths in validators, and binds public
+    // keys through the immutable canonical descriptor. ApplicationGenesis::load
+    // has already verified that descriptor against the actual native genesis.
+    let expected = manifest["immutable_files_sha256"]["network-descriptor.json"]
+        .as_str()
+        .ok_or("MANIFEST_DESCRIPTOR_PIN")?;
+    id(expected)?;
+    need(
+        expected == sha(ledger.descriptor().bytes()),
+        "MANIFEST_NATIVE_ROSTER_JOIN",
+    )
+}
 fn execute(job_path: &Path, job_sha: &str) -> Result<()> {
     swap_guard()?;
     let mut job_input = Held::pinned(job_path, JSON_MAX, job_sha, true)?;
@@ -575,33 +607,7 @@ fn execute(job_path: &Path, job_sha: &str) -> Result<()> {
             && hex::encode(ledger.context().config) == j.config_hash_hex,
         "VERIFIED_CONTEXT",
     )?;
-    let validators = manifest["validators"].as_array().ok_or("MANIFEST_ROSTER")?;
-    need(validators.len() == 4, "N4_MANIFEST")?;
-    let mut roster = BTreeSet::new();
-    for row in validators {
-        let keys = (
-            row["cec_public_key_hex"]
-                .as_str()
-                .ok_or("MANIFEST_CEC_KEY")?,
-            row["comet_public_key_hex"]
-                .as_str()
-                .ok_or("MANIFEST_COMET_KEY")?,
-        );
-        need(
-            roster.insert((id(keys.0)?, id(keys.1)?)),
-            "MANIFEST_ROSTER_DUPLICATE",
-        )?;
-    }
-    need(
-        roster
-            == ledger
-                .descriptor()
-                .members()
-                .iter()
-                .map(|m| (m.cec_public_key, m.comet_public_key))
-                .collect(),
-        "MANIFEST_NATIVE_ROSTER_JOIN",
-    )?;
+    manifest_native_roster(&manifest, ledger)?;
     let votes = held[4..].iter().map(|h| h.raw.clone()).collect::<Vec<_>>();
     let (receipt, signers) = form(
         &genesis.crypto(),
@@ -992,6 +998,58 @@ mod tests {
         }
         let raw = serde_json::to_vec(&j).unwrap();
         (j, raw)
+    }
+    #[test]
+    fn real_manifest_descriptor_binding_rejects_wrong_or_missing_identity() {
+        swap_guard().unwrap();
+        let (_, ledger, _, _, _) = corpus();
+        let manifest = json!({
+            "validators": (0..4).map(|i| json!({"operator_id":format!("v{i:03}")})).collect::<Vec<_>>(),
+            "immutable_files_sha256":{"network-descriptor.json":sha(ledger.descriptor().bytes())}
+        });
+        manifest_native_roster(&manifest, &ledger).unwrap();
+        let mut wrong = manifest.clone();
+        wrong["immutable_files_sha256"]["network-descriptor.json"] = json!("00".repeat(32));
+        assert_eq!(
+            manifest_native_roster(&wrong, &ledger).unwrap_err(),
+            "MANIFEST_NATIVE_ROSTER_JOIN"
+        );
+        wrong["immutable_files_sha256"]
+            .as_object_mut()
+            .unwrap()
+            .remove("network-descriptor.json");
+        assert_eq!(
+            manifest_native_roster(&wrong, &ledger).unwrap_err(),
+            "MANIFEST_DESCRIPTOR_PIN"
+        );
+        let mut wrong = manifest.clone();
+        wrong["validators"][1]["operator_id"] = wrong["validators"][0]["operator_id"].clone();
+        assert_eq!(
+            manifest_native_roster(&wrong, &ledger).unwrap_err(),
+            "MANIFEST_ROSTER_DUPLICATE"
+        );
+        for bad in [
+            json!(null),
+            json!(1),
+            json!(""),
+            json!("../escape"),
+            json!("bad/name"),
+            json!("a".repeat(65)),
+        ] {
+            let mut wrong = manifest.clone();
+            wrong["validators"][0]["operator_id"] = bad;
+            assert_eq!(
+                manifest_native_roster(&wrong, &ledger).unwrap_err(),
+                "MANIFEST_OPERATOR"
+            );
+        }
+        let mut wrong = manifest;
+        wrong["validators"].as_array_mut().unwrap().pop();
+        assert_eq!(
+            manifest_native_roster(&wrong, &ledger).unwrap_err(),
+            "N4_MANIFEST"
+        );
+        swap_guard().unwrap();
     }
     #[test]
     fn actual_offline_observer_and_create_only_formation() {
