@@ -997,9 +997,19 @@ def start_exec(label, net_fd, user_fd, argv, expected_sha, interactive=False, wi
              or (re.fullmatch(r'artifact-[0-9]{4}', label) and witness_argv[4] == '--artifact-request'
                  and len(witness_argv) == 12 and witness_argv[10] == str(DIRECTORY / ('artifact-request-' + label[9:] + '.json'))
                  and hexdigest(witness_argv[11]))))
+    formed_witness = (CONTRACT.kind == 'formed-withholding'
+        and label == 'formed-readonly-server' and interactive is True
+        and workers is None and daemon_logs is False
+        and len(witness_argv) == 10 and len(argv) == 12
+        and witness_argv[:4] == [PLAN['input']['tool_images']['python']['path'], '-I', '-B',
+                               str(DIRECTORY / 'source' / CONTRACT.entrypoint)]
+        and witness_argv[4:7] == ['--formed-readonly-server', str(DIRECTORY), PLAN['plan_sha256']]
+        and witness_argv[7:9] == list(map(str, witness_fds)) and hexdigest(witness_argv[9])
+        and argv[-2] == '--work-deadline-ns' and re.fullmatch('[1-9][0-9]{0,19}', argv[-1])
+        and now_ns() < int(argv[-1]) <= PLAN['work_deadline_ns'])
     need(not witness_fds or (type(witness_fds) is tuple and len(witness_fds) == 2
          and len(set(witness_fds)) == 2 and all(integer(fd, 3, 2**31 - 1) for fd in witness_fds)
-         and (probe_witness or publication_witness)), 'PROBE_WITNESS_EXEC_ALLOWLIST')
+         and (probe_witness or publication_witness or formed_witness)), 'PROBE_WITNESS_EXEC_ALLOWLIST')
     launch, python_fd, primary = None, None, None
     try:
         python = PLAN['input']['tool_images']['python']
@@ -1267,8 +1277,10 @@ def formed_client_authority(authority):
     return authority.check()
 
 
-def start_formed_client(holder_item, net_fd, user_fd):
+def start_formed_client(holder_item, net_fd, user_fd, *, server_deadline_ns):
     need(CONTRACT.kind == 'formed-withholding', 'FORMED_CLIENT_ENTRY')
+    need(integer(server_deadline_ns, 1, 2**64 - 1)
+         and now_ns() < server_deadline_ns <= PLAN['work_deadline_ns'], 'FORMED_SERVER_LIFETIME')
     observed = _namespace_holder('client', holder_item, net_fd, user_fd)
     parent = process(os.getpid())
     value = {'schema': 'cec-formed-client-authority-v1', 'role': 'client',
@@ -1282,6 +1294,13 @@ def start_formed_client(holder_item, net_fd, user_fd):
         for source_fd in (net_fd, user_fd):
             witnesses.append(os.dup(source_fd))
         argv = inner_args('--formed-readonly-server', *witnesses, sha(raw))
+        # F captures the enclosing lifetime before entering a request scope.
+        # Keep that short current scope for start_exec/readiness, while the
+        # retained child gets its explicit, independently bounded lifetime.
+        if CALL_DEADLINE_NS is not None:
+            need(argv[-2:] == ['--work-deadline-ns', str(CALL_DEADLINE_NS)], 'FORMED_LAUNCH_DEADLINE')
+            argv = argv[:-2]
+        argv += ['--work-deadline-ns', str(server_deadline_ns)]
         item = start_exec('formed-readonly-server', net_fd, user_fd, argv,
                           PLAN['input']['tool_images']['python']['sha256'], interactive=True,
                           witness_fds=tuple(witnesses))

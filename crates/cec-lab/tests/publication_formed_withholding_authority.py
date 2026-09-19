@@ -11,11 +11,12 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest import mock
 ROOT=Path(__file__).resolve().parents[3]
@@ -148,9 +149,9 @@ class AuthorityTests(unittest.TestCase):
     for fd in kw['witness_fds']:os.fstat(fd)
     calls.append(argv);return {'record':{}}
    with mock.patch.object(S,'_namespace_holder',return_value=observed),mock.patch.object(S,'inner_args',side_effect=lambda *a:list(a)),mock.patch.object(S,'start_exec',side_effect=start):
-    item=S.start_formed_client(None,x.net,x.user)
+    item=S.start_formed_client(None,x.net,x.user,server_deadline_ns=x.plan['work_deadline_ns'])
     self.assertEqual(item['record']['formed_client_authority_sha256'],S.sha((x.directory/'formed-client-authority.json').read_bytes()))
-    with self.assertRaises(FileExistsError):S.start_formed_client(None,x.net,x.user)
+    with self.assertRaises(FileExistsError):S.start_formed_client(None,x.net,x.user,server_deadline_ns=x.plan['work_deadline_ns'])
    self.assertEqual(len(calls),1)
    for fd in calls[0][1:3]:
     with self.assertRaises(OSError):os.fstat(fd)
@@ -176,15 +177,40 @@ class AuthorityTests(unittest.TestCase):
      def selected_close(fd):
       return fail_close(fd) if fd in witnesses else original(fd)
      with mock.patch.object(S.os,'dup',side_effect=duplicate),mock.patch.object(S.os,'close',side_effect=selected_close):
-      with self.assertRaises(RuntimeError) as caught:S.start_formed_client(None,x.net,x.user)
+      with self.assertRaises(RuntimeError) as caught:S.start_formed_client(None,x.net,x.user,server_deadline_ns=x.plan['work_deadline_ns'])
       self.assertIs(caught.exception,primary)
    self.assertEqual(len(closed),2)
    self.assertEqual(len(getattr(primary,'cec_lease_close_errors',())),2)
 
  def test_starter_rejects_other_contract_before_holder_or_files(self):
   for kind in ('publication','smoke','concurrent'):
-   with mock.patch.object(S,'CONTRACT',contract(kind)),mock.patch.object(S,'_namespace_holder') as holder,self.assertRaises(S.Failure):S.start_formed_client(None,3,4)
+   with mock.patch.object(S,'CONTRACT',contract(kind)),mock.patch.object(S,'_namespace_holder') as holder,self.assertRaises(S.Failure):S.start_formed_client(None,3,4,server_deadline_ns=1)
    holder.assert_not_called()
+
+ def test_persistent_lifetime_is_distinct_from_current_launch_request(self):
+  with authority_context() as x:
+   (x.directory/'formed-client-authority.json').unlink()
+   x.plan['input']={'tool_images':{'python':{'path':'/public/frozen-python','sha256':H(4)}}}
+   observed={k:x.value[k] for k in ('owner','namespace','descriptors')}
+   request_deadline=S.now_ns()+2*F.NS;server_deadline=x.plan['work_deadline_ns']
+   def start(label,net,user,argv,pin,**kw):
+    self.assertEqual(S.CALL_DEADLINE_NS,request_deadline)
+    self.assertEqual(argv[-2:],['--work-deadline-ns',str(server_deadline)])
+    self.assertNotIn(str(request_deadline),argv)
+    self.assertEqual(argv.count('--work-deadline-ns'),1)
+    self.assertEqual(argv[4],'--formed-readonly-server')
+    return {'record':{}}
+   with mock.patch.object(S,'_namespace_holder',return_value=observed),mock.patch.object(S,'start_exec',side_effect=start) as launch,mock.patch.object(S,'CALL_DEADLINE_NS',request_deadline):
+    S.start_formed_client(None,x.net,x.user,server_deadline_ns=server_deadline)
+    launch.assert_called_once()
+    self.assertEqual(S.CALL_DEADLINE_NS,request_deadline)
+
+ def test_invalid_server_lifetime_refused_before_authority_or_holder(self):
+  with authority_context() as x:
+   for deadline in (None,True,0,1,str(x.plan['work_deadline_ns']),x.plan['work_deadline_ns']+1):
+    with self.subTest(deadline=deadline),mock.patch.object(S,'_namespace_holder') as holder,mock.patch.object(S,'new_file') as create,self.assertRaisesRegex(S.Failure,'FORMED_SERVER_LIFETIME'):
+     S.start_formed_client(None,x.net,x.user,server_deadline_ns=deadline)
+    holder.assert_not_called();create.assert_not_called()
 
  def test_fixed_readonly_operations_exclude_submission_release_and_extra_fields(self):
   allowed=[{'operation':'get_health'},{'operation':'get_checkpoint','height':4096},{'operation':'get_payment_status','tx_id_hex':H(4)}]
@@ -260,6 +286,85 @@ class PublicationExchangeTests(unittest.TestCase):
       with self.assertRaisesRegex(S.Failure,'^API_UNAVAILABLE$'):S.request(address,{'operation':'get_health'},time.monotonic()+1,publication_authority=a)
      else:self.assertEqual(S.request(address,{'operation':'get_health'},time.monotonic()+1,publication_authority=a),expected)
 
+class PreflightBoundaryReached(Exception):pass
+
+@contextlib.contextmanager
+def launch_preflight(runtime=S,kind='formed-withholding'):
+ """Real start_exec and image/source checks; only NamespaceLaunch is mocked.
+
+ The image is inert public ELF-shaped bytes, never an executable invocation.
+ Host namespace FDs are real; reaching a constructor sentinel is not namespace
+ entry, retained-child or dropped-capability evidence.
+ """
+ with tempfile.TemporaryDirectory(prefix='cec-f01-real-preflight-') as tmp,contextlib.ExitStack() as st:
+  directory=Path(tmp);python=directory/'inert-elf';raw=b'\x7fELFPUBLIC-PREFLIGHT-NOT-EXECUTED'
+  python.write_bytes(raw);python.chmod(0o500)
+  net=st.enter_context(open('/proc/self/ns/net','rb'));user=st.enter_context(open('/proc/self/ns/user','rb'))
+  names=runtime.RuntimeContract.FORMED_WITHHOLDING_SOURCES if kind=='formed-withholding' else runtime.RuntimeContract.PUBLICATION_SOURCES
+  ctx=runtime.RuntimeContract(kind,extra_sources={n:H(1) for n in names})
+  until=runtime.now_ns()+30*F.NS
+  plan={'plan_sha256':H(2),'work_deadline_ns':until,'stop_deadline_ns':until+F.NS,
+        'resources':{'cgroup':E.cgroup()},'input':{'tool_images':{'python':{
+        'path':str(python),'sha256':runtime.sha(raw),'bytes':len(raw)}}}}
+  for name,value in [('DIRECTORY',directory),('PLAN',plan),('CONTRACT',ctx),('OWNED',[]),
+                     ('CALL_DEADLINE_NS',None),('DRIVER_COMMON',None),('STOP',False),('CLEANING',False),
+                     ('AUXILIARY',False),('MODULES',{'cec-net-exec.py':E})]:
+   st.enter_context(mock.patch.object(runtime,name,value))
+  constructor=st.enter_context(mock.patch.object(E,'NamespaceLaunch',side_effect=PreflightBoundaryReached))
+  fds=(net.fileno(),user.fileno())
+  argv=runtime.inner_args('--formed-readonly-server',*fds,H(9))+['--work-deadline-ns',str(until)]
+  yield SimpleNamespace(S=runtime,constructor=constructor,argv=argv,fds=fds,pin=runtime.sha(raw),plan=plan,directory=directory)
+
+class LaunchPreflightTests(unittest.TestCase):
+ runtime=S
+ def test_formed_launch_reaches_real_preflight_boundary(self):
+  with launch_preflight(self.runtime) as x:
+   with self.assertRaises(PreflightBoundaryReached):
+    x.S.start_exec('formed-readonly-server',*x.fds,x.argv,x.pin,interactive=True,witness_fds=x.fds)
+   x.constructor.assert_called_once_with(*x.fds,x.argv,x.pin,x.plan['resources']['cgroup'])
+   self.assertEqual(x.S.OWNED,[])
+
+ def test_formed_preflight_rejects_changed_entry_fields_before_constructor(self):
+  for change in ('label','mode','entrypoint','plan','authority','witness','missing_deadline','late_deadline',
+                 'extra','interactive','workers','daemon_logs'):
+   with self.subTest(change=change),launch_preflight() as x:
+    argv=list(x.argv);label='formed-readonly-server';options={'interactive':True,'witness_fds':x.fds}
+    if change=='label':label='publication-control-server'
+    elif change=='mode':argv[4]='--control-server'
+    elif change=='entrypoint':argv[3]=str(x.directory/'foreign.py')
+    elif change=='plan':argv[6]=H(8)
+    elif change=='authority':argv[9]='bad'
+    elif change=='witness':argv[7:9]=reversed(argv[7:9])
+    elif change=='missing_deadline':argv=argv[:-2]
+    elif change=='late_deadline':argv[-1]=str(x.plan['work_deadline_ns']+1)
+    elif change=='extra':argv.append('extra')
+    elif change=='interactive':options['interactive']=False
+    elif change=='workers':options['workers']=2
+    else:options['daemon_logs']=True
+    with self.assertRaisesRegex(S.Failure,'PROBE_WITNESS_EXEC_ALLOWLIST'):
+     S.start_exec(label,*x.fds,argv,x.pin,**options)
+    x.constructor.assert_not_called();self.assertEqual(S.OWNED,[])
+
+ def test_publication_preflight_branch_still_reaches_constructor(self):
+  with launch_preflight(kind='publication') as x:
+   argv=S.inner_args('--control-server',*x.fds,H(9))
+   with self.assertRaises(PreflightBoundaryReached):
+    S.start_exec('publication-control-server',*x.fds,argv,x.pin,interactive=True,witness_fds=x.fds)
+   x.constructor.assert_called_once()
+
+def historical_preflight_suite():
+ """Intentionally red old-source counterexample; not a historical PASS test."""
+ path=ROOT.parent/'cec-support/reviews/native-a4-formed-client-authority-independent-20260919/ORIGINAL-S-3d811.py'
+ raw=path.read_bytes()
+ original=subprocess.check_output(['git','show','3d811ea48e1accb8c3663a59b57a65c8142510c2:scripts/ironwood-native-namespace-smoke.py'],cwd=ROOT,timeout=5)
+ if raw!=original:raise RuntimeError('HISTORICAL_SOURCE_CHANGED')
+ runtime=ModuleType('historical_preflight_3d811');runtime.__file__=str(ROOT/'scripts/ironwood-native-namespace-smoke.py')
+ exec(compile(raw,str(path),'exec'),runtime.__dict__)
+ case=LaunchPreflightTests('test_formed_launch_reaches_real_preflight_boundary');case.runtime=runtime
+ return unittest.TestSuite([case])
+
 if __name__=='__main__':
- result=unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in (AuthorityTests,PublicationExchangeTests)]))
+ if sys.argv[1:] not in ([],['--counterexample']):raise SystemExit('FIXED_PUBLIC_TEST_SELECTOR')
+ suite=historical_preflight_suite() if sys.argv[1:] else unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in (AuthorityTests,PublicationExchangeTests,LaunchPreflightTests)])
+ result=unittest.TextTestRunner(verbosity=2).run(suite)
  raise SystemExit(0 if result.wasSuccessful() and not result.skipped else 1)
