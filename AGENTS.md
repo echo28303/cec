@@ -17,12 +17,6 @@ For the full-build goal, implement **P0 through P6**, with acceptance gates **A0
 - Generated non-build documentation/evidence: `/media/echo/WD4TB1/privacy_coin/cec-support/`
 - New subagent worktrees and task directories: `/media/echo/WD4TB1/privacy_coin/cec_subagents/`
 
-**Subagent directory rule (owner instruction, 2026-09-19):** Create every new subagent checkout, Git worktree, or task working directory inside `cec_subagents/`, using a distinct task directory. Do not create new sibling task directories directly under `privacy_coin/`. Existing retained worktree and evidence paths remain valid. In nested worktrees, resolve this file's parent-relative prompt, specification, and support references against the canonical application root listed above; keep shared reports/evidence in the canonical `cec-support/` tree.
-
-Run application builds from `cec/`, not from the parent or specification directory. Do not make the parent the application repository. Do not copy the entire pack or its old AGENTS.md into this repository.
-
-Read the specification README and numbered Markdown documents. They define the protocol. The PDF is a reading copy; prior chat sketches are not alternate specifications. Read documents 01-07, 09, 11, and 13 before protocol implementation, and 08, 10, 12, 14, and 15 before their relevant work. Inspect fixtures, schemas, templates, and tools as needed.
-
 **Operational overrides:** this file and the current parent-level prompt explicitly replace the old pack's P0-only session stop, read-only environment phase, separate permission for necessary local installations, and instruction to copy the pack into `cec/spec/`. These overrides do **not** weaken protocol rules or acceptance gates. Treat the pack's AGENTS.md and IMPLEMENTATION_PROMPT.md as historical operational guidance, not additional restrictions on this authorized workflow. Do not edit those originals to accomplish the override.
 
 Preserve the original pack, ZIP, PDFs, and checksum manifest unchanged. Record their hashes. Map original `reports/...` outputs to `../cec-support/reports/...`; put raw evidence in `../cec-support/evidence/` and engineering decisions in `../cec-support/decisions/`. Keep source, tests, executable models, build locks, public crypto manifests, and necessary test vectors in `cec/`. Generated private runtime data belongs in a Git-ignored `cec/.local/` tree by default. Copy only schemas/fixtures actually needed by the build or tests, preserving provenance and hashes.
