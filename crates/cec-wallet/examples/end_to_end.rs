@@ -194,12 +194,25 @@ struct Plan {
     max_polls_per_action: u32,
     artifact_timeout_ms: u64,
     max_exact_retries: u8,
+    #[serde(default, deserialize_with = "present_drain_seconds")]
+    drain_seconds: Option<u64>,
     actions: Vec<Action>,
+}
+// Absence is the original v1 format. An explicit null must not silently become
+// absence: that field was previously unknown and v1 rejected it.
+fn present_drain_seconds<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    u64::deserialize(deserializer).map(Some)
 }
 impl Plan {
     fn shape(&self) -> Result<()> {
         require(
-            self.schema == "cec-wallet-end-to-end-plan-v1"
+            ((self.schema == "cec-wallet-end-to-end-plan-v1" && self.drain_seconds.is_none())
+                || (self.schema == "cec-wallet-end-to-end-plan-v2"
+                    && self
+                        .drain_seconds
+                        .is_some_and(|seconds| (1..=120).contains(&seconds))))
                 && self.run_id.len() == 32
                 && self
                     .run_id
@@ -305,6 +318,7 @@ fn request(path: &Path, network: &Id) -> Result<(PaymentRequest, String)> {
 
 struct Run {
     plan: Plan,
+    plan_sha256: String,
     configs: BTreeMap<PathBuf, Config>,
     requests: Vec<PaymentRequest>,
     private_request_hashes: Vec<String>,
@@ -338,10 +352,8 @@ impl Run {
         )
     }
     fn load(path: &Path) -> Result<Self> {
-        let plan: Plan = checked(
-            serde_json::from_slice(&Zeroizing::new(read(path, MAX_PLAN, true)?)),
-            "PLAN_ENCODING",
-        )?;
+        let plan_raw = Zeroizing::new(read(path, MAX_PLAN, true)?);
+        let plan: Plan = checked(serde_json::from_slice(&plan_raw), "PLAN_ENCODING")?;
         plan.shape()?;
         let project = checked(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -498,6 +510,7 @@ impl Run {
         }
         Ok(Self {
             plan,
+            plan_sha256: sha(&plan_raw),
             configs,
             requests,
             private_request_hashes,
@@ -653,9 +666,13 @@ impl Writer {
         })
     }
     fn save(&self, trace: &Trace) -> Result<()> {
-        let bytes = checked(serde_json::to_vec_pretty(trace), "TRACE_ENCODING")?;
+        self.save_named("trace", trace)
+    }
+    fn save_named(&self, name: &str, value: &impl Serialize) -> Result<()> {
+        require(matches!(name, "trace" | "drain"), "TRACE_NAME")?;
+        let bytes = checked(serde_json::to_vec_pretty(value), "TRACE_ENCODING")?;
         require(bytes.len() <= MAX_TRACE, "TRACE_LIMIT")?;
-        let temporary = self.directory.join("trace.next");
+        let temporary = self.directory.join(format!("{name}.next"));
         let mut file = checked(
             OpenOptions::new()
                 .write(true)
@@ -668,7 +685,7 @@ impl Writer {
         checked(file.write_all(&bytes), "TRACE_IO")?;
         checked(file.sync_all(), "TRACE_IO")?;
         checked(
-            fs::rename(&temporary, self.directory.join("trace.json")),
+            fs::rename(&temporary, self.directory.join(format!("{name}.json"))),
             "TRACE_IO",
         )?;
         checked(
@@ -1579,6 +1596,565 @@ fn sample_summary(actions: &[Observation], kind: Sample) -> Value {
         "open_loop_throughput":null,"drain_time_ns":null,"network_bytes":null,"backlog_growth":null})
 }
 
+#[derive(Serialize)]
+struct DrainAction {
+    index: usize,
+    sample: Sample,
+    original_outcome: &'static str,
+    original_deadline_ns: Option<u64>,
+    tx_id_hex: Option<String>,
+    submitted: bool,
+    disposition: &'static str,
+    failure_code: Option<&'static str>,
+    checks: Vec<Value>,
+    resolved_at_ns: Option<u64>,
+}
+
+// A journal or local send attempt alone does not demonstrate dispatch. A lost
+// acknowledgement still qualifies once the real HTTP request has started.
+fn drain_submitted(action: &Observation) -> bool {
+    action.tx_id_hex.is_some()
+        && action.commands.iter().any(|command| {
+            matches!(command["command"].as_str(), Some("send" | "retry"))
+                && command["offsets_ns"]["submit_request_started"]
+                    .as_u64()
+                    .is_some()
+        })
+}
+
+fn drain_action(index: usize, action: &Observation) -> DrainAction {
+    let disposition = if action.outcome == "INVALID_EVIDENCE" {
+        "INVALID_ORIGINAL_EVIDENCE"
+    } else if !drain_submitted(action) {
+        "NOT_SUBMITTED"
+    } else if action.at("checkpoint_inclusion_verified").is_some()
+        && action.at("target_notes_spendable").is_some()
+    {
+        "COMPLETE_BEFORE_DRAIN"
+    } else {
+        "PENDING"
+    };
+    DrainAction {
+        index,
+        sample: action.sample,
+        original_outcome: action.outcome,
+        original_deadline_ns: action.deadline_ns,
+        tx_id_hex: action.tx_id_hex.clone(),
+        submitted: drain_submitted(action),
+        disposition,
+        failure_code: (disposition == "INVALID_ORIGINAL_EVIDENCE")
+            .then_some("INVALID_ORIGINAL_EVIDENCE"),
+        checks: Vec::new(),
+        resolved_at_ns: None,
+    }
+}
+
+#[derive(Serialize)]
+struct DrainPopulation {
+    sample: Sample,
+    started_ns: u64,
+    planned: usize,
+    submitted: usize,
+    excluded_not_submitted: usize,
+    invalid_original: usize,
+    pending_at_start: usize,
+    unresolved_at_cutoff: Option<usize>,
+    disposition: &'static str,
+    first_observed_drained_ns: Option<u64>,
+}
+
+fn drain_population_complete(actions: &[DrainAction], sample: Sample) -> bool {
+    actions.iter().any(|a| a.sample == sample && a.submitted)
+        && actions.iter().filter(|a| a.sample == sample).all(|a| {
+            a.failure_code.is_none()
+                && (!a.submitted
+                    || matches!(
+                        a.disposition,
+                        "COMPLETE_BEFORE_DRAIN" | "COMPLETE_DURING_DRAIN"
+                    ))
+        })
+}
+
+impl DrainPopulation {
+    fn new(sample: Sample, actions: &[DrainAction], started: u64) -> Self {
+        let selected = actions
+            .iter()
+            .filter(|a| a.sample == sample)
+            .collect::<Vec<_>>();
+        let submitted = selected.iter().filter(|a| a.submitted).count();
+        let complete = drain_population_complete(actions, sample);
+        Self {
+            sample,
+            started_ns: started,
+            planned: selected.len(),
+            submitted,
+            excluded_not_submitted: selected.iter().filter(|a| !a.submitted).count(),
+            invalid_original: selected
+                .iter()
+                .filter(|a| a.disposition == "INVALID_ORIGINAL_EVIDENCE")
+                .count(),
+            pending_at_start: selected
+                .iter()
+                .filter(|a| a.submitted && a.disposition == "PENDING")
+                .count(),
+            unresolved_at_cutoff: None,
+            disposition: if submitted == 0 {
+                "EMPTY_SUBMITTED_POPULATION"
+            } else if complete {
+                "DRAINED_AT_START"
+            } else {
+                "OBSERVING"
+            },
+            first_observed_drained_ns: complete.then_some(started),
+        }
+    }
+
+    fn observe(&mut self, actions: &[DrainAction], bookkeeping_at: u64, cutoff: u64) {
+        // Resolution is already bounded by each retained check's finished
+        // clock. Bookkeeping may occur after cutoff; do not turn a timely,
+        // observed empty target set into a contradictory unresolved result.
+        let completion = actions
+            .iter()
+            .filter(|a| a.sample == self.sample && a.submitted)
+            .map(|a| match a.disposition {
+                "COMPLETE_BEFORE_DRAIN" => Some(self.started_ns),
+                "COMPLETE_DURING_DRAIN" => a.resolved_at_ns,
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .and_then(|times| times.into_iter().max());
+        if let Some(at) = completion
+            && at <= cutoff
+            && at <= bookkeeping_at
+            && drain_population_complete(actions, self.sample)
+            && self.first_observed_drained_ns.is_none()
+        {
+            self.first_observed_drained_ns = Some(at);
+            self.disposition = "DRAINED_WITHIN_BOUND";
+        }
+    }
+
+    fn finish(&mut self, actions: &[DrainAction]) {
+        self.unresolved_at_cutoff = Some(
+            actions
+                .iter()
+                .filter(|a| {
+                    a.sample == self.sample
+                        && a.submitted
+                        && !matches!(
+                            a.disposition,
+                            "COMPLETE_BEFORE_DRAIN" | "COMPLETE_DURING_DRAIN"
+                        )
+                })
+                .count(),
+        );
+        self.disposition = if actions
+            .iter()
+            .any(|a| a.sample == self.sample && a.failure_code.is_some())
+        {
+            "OBSERVATION_FAILED"
+        } else if self.submitted == 0 {
+            "EMPTY_SUBMITTED_POPULATION"
+        } else if self.first_observed_drained_ns.is_none() {
+            "UNRESOLVED_AT_CUTOFF"
+        } else {
+            self.disposition
+        };
+    }
+}
+
+#[derive(Serialize)]
+struct DrainTrace {
+    schema: &'static str,
+    state: &'static str,
+    clock: &'static str,
+    run_id: String,
+    run_manifest_sha256: String,
+    mode: &'static str,
+    provenance: Value,
+    original_trace_sha256: String,
+    original_plan_sha256: String,
+    original_trace_state: &'static str,
+    measurement_finished_ns: u64,
+    started_ns: u64,
+    cutoff_ns: u64,
+    finished_ns: Option<u64>,
+    dispatch_bound_seconds: u64,
+    poll_interval_ms: u64,
+    max_observation_rounds: u64,
+    observation_rounds: u64,
+    overrun_ns: Option<u64>,
+    pending_at_start: usize,
+    unresolved_at_cutoff: Option<usize>,
+    population_scope: &'static str,
+    populations: [DrainPopulation; 2],
+    in_flight_action: Option<usize>,
+    actions: Vec<DrainAction>,
+    limitations: [&'static str; 4],
+}
+
+fn drain_receive_clock(
+    result: &std::result::Result<cli::Outcome, cli::CliError>,
+    command: &Value,
+    tx: &Id,
+) -> Result<Option<u64>> {
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(error) if retryable(error) => return Ok(None),
+        Err(_) => return Err(Failure("DRAIN_NATIVE_RECEIPT_REJECTED")),
+    };
+    require(
+        outcome.exit_code == 0
+            && outcome.value["receipt_independently_verified"] == true
+            && outcome.value["tx_id_hex"].as_str() == Some(hex::encode(tx).as_str())
+            && matches!(
+                outcome.value["state"].as_str(),
+                Some("CHECKPOINTED" | "FINAL_NOT_YET_SPENDABLE")
+            )
+            && command["command"] == "receive"
+            && command["succeeded"] == true
+            && command["tx_id_hex"].as_str() == Some(hex::encode(tx).as_str()),
+        "DRAIN_NATIVE_RECEIPT_CONTEXT",
+    )?;
+    let time = command["offsets_ns"]["recipient_verification_complete"]
+        .as_u64()
+        .ok_or(Failure("DRAIN_NATIVE_RECEIPT_CLOCK"))?;
+    require(
+        command["offsets_ns"]["recipient_verification_started"]
+            .as_u64()
+            .is_some_and(|t| t <= time)
+            && command["offsets_ns"]["command_finished"]
+                .as_u64()
+                .is_some_and(|t| time <= t),
+        "DRAIN_NATIVE_RECEIPT_CLOCK",
+    )?;
+    Ok(Some(time))
+}
+
+fn drain_check(
+    run: &Run,
+    original: &Observation,
+    index: usize,
+    origin: Instant,
+    cutoff: u64,
+) -> Value {
+    let mut check = json!({"started_ns":ns(origin),"finished_ns":null,"code":"IN_FLIGHT",
+        "failure_code":null,"certificates":null,"receive_command":null,"command":null,
+        "checkpoint":null,"verified_height":null,"payment_sha256":null,"payment_bytes":null,
+        "native_receipt_verified_ns":null,"native_recipient_verified_ns":null,"final_verified_ns":null,
+        "checkpoint_inclusion_verified_ns":null,"target_notes_spendable":false,"target_notes_spendable_ns":null});
+    let result =
+        drain_check_inner(run, original, index, origin, cutoff, &mut check).and_then(|()| {
+            run.stable_inputs(index)?;
+            if let Some(expected) = check["payment_sha256"].as_str() {
+                let action = &run.plan.actions[index];
+                let tx = ident(original.tx_id_hex.as_deref().ok_or(Failure("DRAIN_TX"))?)?;
+                require(
+                    sha(&original_payment(&run.configs[&action.sender_config], &tx)?) == expected,
+                    "DRAIN_JOURNAL_CHANGED",
+                )?;
+            }
+            Ok(())
+        });
+    check["finished_ns"] = json!(ns(origin));
+    match result {
+        Ok(()) => {}
+        Err(Failure("DRAIN_DISPATCH_CUTOFF")) => check["code"] = json!("NOT_DISPATCHED_AT_CUTOFF"),
+        Err(error) => {
+            check["code"] = json!("OBSERVATION_FAILED");
+            check["failure_code"] = json!(error.0);
+        }
+    }
+    check
+}
+
+fn drain_check_inner(
+    run: &Run,
+    original: &Observation,
+    index: usize,
+    origin: Instant,
+    cutoff: u64,
+    check: &mut Value,
+) -> Result<()> {
+    // This phase has no send/retry/dependency execution path. The existing
+    // Wallet::retry call below only reads retained exact journal bytes.
+    run.stable_inputs(index)?;
+    require(drain_submitted(original), "DRAIN_NOT_SUBMITTED")?;
+    let action = &run.plan.actions[index];
+    let source = &run.configs[&action.sender_config];
+    let recipient = &run.configs[&action.recipient_config];
+    let tx = ident(original.tx_id_hex.as_deref().ok_or(Failure("DRAIN_TX"))?)?;
+    let payment = original_payment(source, &tx)?;
+    require(
+        cec_crypto::transaction_id(&payment) == tx,
+        "DRAIN_JOURNAL_TX",
+    )?;
+    if let Some(expected) = original.artifact_sha256.get("payment") {
+        require(sha(&payment) == *expected, "DRAIN_JOURNAL_CHANGED")?;
+    }
+    check["payment_sha256"] = json!(sha(&payment));
+    check["payment_bytes"] = json!(payment.len());
+    let started = ns(origin);
+    require(started < cutoff, "DRAIN_DISPATCH_CUTOFF")?;
+    let mut certificates_observed = Observation::new(action);
+    certificates_observed.started_ns = Some(started);
+    certificates_observed.deadline_ns = Some(cutoff);
+    let mode = run.genesis.ledger().descriptor().mode();
+    if mode == Mode::Cec {
+        let result = certificates(
+            run,
+            &mut certificates_observed,
+            origin,
+            source.api_address,
+            &tx,
+            &payment,
+        );
+        check["certificates"] = json!({"rc_verified_ns":certificates_observed.at("rc_strictly_verified"),
+            "pc_verified_ns":certificates_observed.at("pc_strictly_verified"),
+            "artifact_sha256":certificates_observed.artifact_sha256,
+            "artifact_bytes":certificates_observed.artifact_bytes,"polls":certificates_observed.polls,
+            "enforcement":"strict validator certificates and exact payment bytes; native receipt verification is separate"});
+        match result {
+            Ok(()) | Err(Failure("OBSERVATION_DEADLINE")) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if ns(origin) >= cutoff {
+        check["code"] = json!("CUTOFF_AFTER_CERTIFICATES");
+        return Ok(());
+    }
+    // A strictly signed PC is not native receipt verification. The ordinary
+    // receive path verifies proof, authorization, recipient and exact request;
+    // it never submits a payment. BFT finality is recorded only from inclusion.
+    if mode == Mode::Cec && certificates_observed.at("pc_strictly_verified").is_some() {
+        let mut timings = CommandTimings::new(origin);
+        let received = cli::run_with_timings(
+            &args(
+                "receive",
+                &action.recipient_config,
+                Some(&action.request_file),
+                Some(&tx),
+            )?,
+            &mut timings,
+        );
+        check["receive_command"] = checked(timings.public_json(), "SAFE_TIMING_ENCODING")?;
+        let at = drain_receive_clock(&received, &check["receive_command"], &tx)?;
+        check["native_receipt_verified_ns"] = json!(at);
+        check["native_recipient_verified_ns"] = json!(at);
+        check["final_verified_ns"] = json!(at);
+        if ns(origin) >= cutoff {
+            check["code"] = json!("RECEIVE_FINISHED_AFTER_CUTOFF");
+            return Ok(());
+        }
+    }
+    let mut timings = CommandTimings::new(origin);
+    let scan = cli::run_with_timings(
+        &args("scan", &action.recipient_config, None, None)?,
+        &mut timings,
+    );
+    check["command"] = checked(timings.public_json(), "SAFE_TIMING_ENCODING")?;
+    let mut checkpoint = None;
+    let mut spendable = false;
+    let mut inclusion_at = None;
+    let mut spendable_at = None;
+    let mut verified_height = None;
+    let code = match scan {
+        Ok(_) if ns(origin) >= cutoff => "SCAN_FINISHED_AFTER_CUTOFF",
+        Ok(scanned) => {
+            let at_height = height(&scanned)?;
+            let (included, ready, included_time, ready_time) = inspect_target(
+                recipient,
+                &run.genesis,
+                at_height,
+                &tx,
+                &run.requests[index],
+                &payment,
+                origin,
+            )?;
+            verified_height = Some(at_height);
+            inclusion_at = included.as_ref().map(|_| included_time);
+            spendable_at = ready.then_some(ready_time);
+            checkpoint = included;
+            spendable = ready;
+            "VERIFIED"
+        }
+        Err(error) if retryable(&error) => "UNAVAILABLE",
+        Err(_) => return Err(Failure("DRAIN_SIGNED_SCAN_REJECTED")),
+    };
+    check["code"] = json!(code);
+    check["checkpoint"] = json!(checkpoint);
+    check["verified_height"] = json!(verified_height);
+    check["checkpoint_inclusion_verified_ns"] = json!(inclusion_at);
+    check["target_notes_spendable"] = json!(spendable);
+    check["target_notes_spendable_ns"] = json!(spendable_at);
+    if mode == Mode::BftControl {
+        check["final_verified_ns"] = json!(inclusion_at);
+        check["native_recipient_verified_ns"] = json!(spendable_at);
+    }
+    Ok(())
+}
+
+fn drain_resolved(check: &Value, cutoff: u64) -> Option<u64> {
+    let inclusion = check["checkpoint_inclusion_verified_ns"].as_u64()?;
+    let spendable = check["target_notes_spendable_ns"].as_u64()?;
+    let finished = check["finished_ns"].as_u64()?;
+    (check["code"] == "VERIFIED"
+        && check["target_notes_spendable"] == true
+        && !check["checkpoint"].is_null()
+        && inclusion <= spendable
+        && spendable <= finished
+        && finished <= cutoff)
+        .then_some(finished)
+}
+
+fn retain_drain_check(action: &mut DrainAction, check: Value, cutoff: u64) {
+    if check["code"] == "OBSERVATION_FAILED" {
+        action.failure_code = Some("DRAIN_OBSERVATION_FAILED");
+        action.disposition = "OBSERVATION_FAILED";
+    } else if let Some(at) = drain_resolved(&check, cutoff) {
+        action.resolved_at_ns = Some(at);
+        action.disposition = "COMPLETE_DURING_DRAIN";
+    }
+    action.checks.push(check);
+}
+
+fn drain(run: &Run, trace: &Trace, writer: &Writer, origin: Instant, seconds: u64) -> Result<bool> {
+    require(
+        (1..=120).contains(&seconds) && matches!(trace.state, "PASS" | "INCOMPLETE"),
+        "DRAIN_BOUND",
+    )?;
+    let frozen = read(&writer.directory.join("trace.json"), MAX_TRACE, true)?;
+    require(
+        frozen == checked(serde_json::to_vec_pretty(trace), "TRACE_ENCODING")?,
+        "DRAIN_TRACE_CHANGED",
+    )?;
+    let started = ns(origin);
+    let cutoff = started
+        .checked_add(seconds * 1_000_000_000)
+        .ok_or(Failure("DRAIN_CLOCK"))?;
+    let actions = trace
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(i, a)| drain_action(i, a))
+        .collect::<Vec<_>>();
+    let pending = actions
+        .iter()
+        .filter(|a| a.disposition == "PENDING")
+        .count();
+    let mut value = DrainTrace {
+        schema: "cec-wallet-end-to-end-drain-v1",
+        state: "RUNNING",
+        clock: trace.clock,
+        run_id: trace.run_id.clone(),
+        run_manifest_sha256: trace.run_manifest_sha256.clone(),
+        mode: trace.mode,
+        provenance: trace.provenance.clone(),
+        original_trace_sha256: sha(&frozen),
+        original_trace_state: trace.state,
+        original_plan_sha256: run.plan_sha256.clone(),
+        measurement_finished_ns: trace
+            .actions
+            .iter()
+            .filter(|a| a.sample == Sample::Measured)
+            .filter_map(|a| a.finished_ns)
+            .max()
+            .ok_or(Failure("DRAIN_MEASUREMENT_MISSING"))?,
+        started_ns: started,
+        cutoff_ns: cutoff,
+        finished_ns: None,
+        dispatch_bound_seconds: seconds,
+        poll_interval_ms: run.plan.poll_interval_ms,
+        max_observation_rounds: (seconds * 1000).div_ceil(run.plan.poll_interval_ms),
+        observation_rounds: 0,
+        overrun_ns: None,
+        pending_at_start: pending,
+        unresolved_at_cutoff: None,
+        population_scope: "originally-dispatched-targets-only; separate warmup and measured populations; not network-wide drain",
+        populations: [
+            DrainPopulation::new(Sample::Warmup, &actions, started),
+            DrainPopulation::new(Sample::Measured, &actions, started),
+        ],
+        in_flight_action: None,
+        actions,
+        limitations: [
+            "dispatch-and-observation cutoff; in-flight durable scan/replay may overrun; outer owned service bounds the process tree",
+            "original outcomes and deadlines remain immutable; no new payment, retry, dependent action or input unlock",
+            "scan updates wallet/cache/witness state; this is no-submission observation, not read-only filesystem access",
+            "driver resource collection includes this phase; separate phase CPU, peak memory and network totals are unmeasured",
+        ],
+    };
+    require(value.measurement_finished_ns <= started, "DRAIN_CLOCK")?;
+    writer.save_named("drain", &value)?;
+    while ns(origin) < cutoff && value.observation_rounds < value.max_observation_rounds {
+        value.observation_rounds += 1;
+        for index in 0..value.actions.len() {
+            if ns(origin) >= cutoff {
+                break;
+            }
+            if value.actions[index].disposition != "PENDING" {
+                continue;
+            }
+            value.in_flight_action = Some(index);
+            writer.save_named("drain", &value)?;
+            let dispatch = ns(origin);
+            if dispatch >= cutoff {
+                value.in_flight_action = None;
+                break;
+            }
+            let check = drain_check(run, &trace.actions[index], index, origin, cutoff);
+            value.in_flight_action = None;
+            retain_drain_check(&mut value.actions[index], check, cutoff);
+            for population in &mut value.populations {
+                population.observe(&value.actions, ns(origin), cutoff);
+            }
+            writer.save_named("drain", &value)?;
+        }
+        let now = ns(origin);
+        if now < cutoff {
+            thread::sleep(
+                Duration::from_nanos(cutoff - now)
+                    .min(Duration::from_millis(run.plan.poll_interval_ms)),
+            );
+        }
+    }
+    // Even an empty backlog gets the declared fixed observation interval.
+    let now = ns(origin);
+    if now < cutoff {
+        thread::sleep(Duration::from_nanos(cutoff - now));
+    }
+    let finished = ns(origin);
+    value.finished_ns = Some(finished);
+    value.overrun_ns = Some(finished.saturating_sub(cutoff));
+    value.unresolved_at_cutoff = Some(
+        value
+            .actions
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.disposition,
+                    "PENDING" | "OBSERVATION_FAILED" | "INVALID_ORIGINAL_EVIDENCE"
+                )
+            })
+            .count(),
+    );
+    for population in &mut value.populations {
+        population.finish(&value.actions);
+    }
+    require(
+        read(&writer.directory.join("trace.json"), MAX_TRACE, true)? == frozen,
+        "DRAIN_TRACE_CHANGED",
+    )?;
+    let complete = value.actions.iter().all(|a| a.failure_code.is_none());
+    value.state = if complete {
+        "COLLECTION_COMPLETE"
+    } else {
+        "INCOMPLETE"
+    };
+    writer.save_named("drain", &value)?;
+    Ok(complete)
+}
+
 fn execute(path: &Path, origin: Instant) -> Result<bool> {
     let run = Run::load(path)?;
     let writer = Writer::new(&run.plan.output_directory)?;
@@ -1644,6 +2220,10 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
     trace.summary = Some(json!({"scope":"bounded_closed_loop_wallet_driver_only",
         "warmup":sample_summary(&trace.actions, Sample::Warmup),"measured":sample_summary(&trace.actions, Sample::Measured)}));
     writer.save(&trace)?;
+    if let Some(seconds) = run.plan.drain_seconds {
+        let collected = drain(&run, &trace, &writer, origin, seconds)?;
+        return Ok(passed && collected);
+    }
     Ok(passed)
 }
 
@@ -1674,6 +2254,323 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn drain_test_ok<T>(result: Result<T>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(_) => panic!("DRAIN_PUBLIC_TEST_FAILURE"),
+        }
+    }
+    #[test]
+    fn sequential_drain_explicit_null_is_not_absent() {
+        for schema in [
+            "cec-wallet-end-to-end-plan-v1",
+            "cec-wallet-end-to-end-plan-v2",
+        ] {
+            let mut value = plan_value();
+            value["schema"] = json!(schema);
+            value["drain_seconds"] = Value::Null;
+            assert!(serde_json::from_value::<Plan>(value).is_err(), "{schema}");
+        }
+    }
+    #[test]
+    fn sequential_drain_requires_explicit_bounded_v2_plan() {
+        let mut value = plan_value();
+        value["schema"] = json!("cec-wallet-end-to-end-plan-v2");
+        let plan: Plan = serde_json::from_value(value.clone()).unwrap();
+        assert!(plan.shape().is_err());
+        for seconds in [0, 121] {
+            value["drain_seconds"] = json!(seconds);
+            let plan: Plan = serde_json::from_value(value.clone()).unwrap();
+            assert!(plan.shape().is_err());
+        }
+        value["drain_seconds"] = json!(30);
+        let plan: Plan = serde_json::from_value(value.clone()).unwrap();
+        assert!(plan.shape().is_ok());
+        value["schema"] = json!("cec-wallet-end-to-end-plan-v1");
+        let plan: Plan = serde_json::from_value(value).unwrap();
+        assert!(plan.shape().is_err());
+    }
+
+    fn submitted_observation() -> Observation {
+        let plan: Plan = serde_json::from_value(plan_value()).unwrap();
+        let mut action = Observation::new(&plan.actions[0]);
+        action.outcome = "TIMED_OUT";
+        action.tx_id_hex = Some("a".repeat(64));
+        action.deadline_ns = Some(100);
+        action
+            .commands
+            .push(json!({"command":"send","offsets_ns":{"submit_request_started":20}}));
+        action
+    }
+
+    #[test]
+    fn sequential_drain_requires_actual_submission_not_journal_or_attempt() {
+        let mut action = submitted_observation();
+        assert!(drain_submitted(&action));
+        action.commands.clear();
+        action.attempted = true;
+        action.mark("pending_journal_complete", 10);
+        assert!(!drain_submitted(&action));
+        action
+            .commands
+            .push(json!({"command":"scan","offsets_ns":{"submit_request_started":20}}));
+        assert!(!drain_submitted(&action));
+        action.commands[0]["command"] = json!("retry");
+        assert!(drain_submitted(&action));
+        action.tx_id_hex = None;
+        assert!(!drain_submitted(&action));
+    }
+
+    #[test]
+    fn sequential_drain_never_promotes_late_original_completion() {
+        let mut action = submitted_observation();
+        action.mark("checkpoint_inclusion_verified", 105);
+        action.mark("target_notes_spendable", 110);
+        let before = serde_json::to_vec(&action).unwrap();
+        let row = drain_action(0, &action);
+        assert_eq!(row.disposition, "COMPLETE_BEFORE_DRAIN");
+        assert_eq!(row.original_outcome, "TIMED_OUT");
+        assert!(!action.timely("checkpoint_inclusion_verified"));
+        assert_eq!(serde_json::to_vec(&action).unwrap(), before);
+    }
+
+    #[test]
+    fn sequential_drain_keeps_unreached_dependency_unsubmitted() {
+        let mut action = submitted_observation();
+        action.outcome = "DEPENDENCY_UNREACHED";
+        action.depends_on = Some(0);
+        action.commands.clear();
+        action.tx_id_hex = None;
+        let before = serde_json::to_vec(&action).unwrap();
+        let row = drain_action(1, &action);
+        assert_eq!(row.disposition, "NOT_SUBMITTED");
+        assert_eq!(row.original_outcome, "DEPENDENCY_UNREACHED");
+        assert_eq!(serde_json::to_vec(&action).unwrap(), before);
+    }
+
+    #[test]
+    fn sequential_drain_retains_invalid_original_evidence() {
+        let mut action = submitted_observation();
+        action.outcome = "INVALID_EVIDENCE";
+        let row = drain_action(0, &action);
+        assert_eq!(row.disposition, "INVALID_ORIGINAL_EVIDENCE");
+        assert_eq!(row.failure_code, Some("INVALID_ORIGINAL_EVIDENCE"));
+    }
+
+    #[test]
+    fn sequential_drain_late_inflight_result_is_not_timely_resolution() {
+        let check = json!({"code":"VERIFIED","checkpoint":{"height":3},
+            "checkpoint_inclusion_verified_ns":80,"target_notes_spendable_ns":90,
+            "target_notes_spendable":true,"finished_ns":100});
+        assert_eq!(drain_resolved(&check, 100), Some(100));
+        assert_eq!(drain_resolved(&check, 99), None);
+        for field in [
+            "checkpoint",
+            "target_notes_spendable_ns",
+            "checkpoint_inclusion_verified_ns",
+        ] {
+            let mut absent = check.clone();
+            absent[field] = Value::Null;
+            assert_eq!(drain_resolved(&absent, 100), None);
+        }
+        let mut wrong = check;
+        wrong["target_notes_spendable_ns"] = json!(70);
+        assert_eq!(drain_resolved(&wrong, 100), None);
+    }
+
+    #[test]
+    fn sequential_drain_empty_and_warmup_only_never_invent_measured_drain_time() {
+        let mut measured = submitted_observation();
+        measured.commands.clear();
+        let before = serde_json::to_vec(&measured).unwrap();
+        let mut warmup = submitted_observation();
+        warmup.sample = Sample::Warmup;
+        warmup.mark("checkpoint_inclusion_verified", 50);
+        warmup.mark("target_notes_spendable", 60);
+        for warmup_submitted in [false, true] {
+            let mut rows = vec![drain_action(0, &measured)];
+            if warmup_submitted {
+                rows.push(drain_action(1, &warmup));
+            }
+            let mut population = DrainPopulation::new(Sample::Measured, &rows, 200);
+            population.observe(&rows, 250, 300);
+            population.finish(&rows);
+            assert_eq!(population.planned, 1);
+            assert_eq!(population.submitted, 0);
+            assert_eq!(population.excluded_not_submitted, 1);
+            assert_eq!(population.disposition, "EMPTY_SUBMITTED_POPULATION");
+            assert_eq!(population.first_observed_drained_ns, None);
+            let warmup_population = DrainPopulation::new(Sample::Warmup, &rows, 200);
+            assert_eq!(
+                warmup_population.first_observed_drained_ns,
+                warmup_submitted.then_some(200)
+            );
+        }
+        assert_eq!(serde_json::to_vec(&measured).unwrap(), before);
+    }
+
+    #[test]
+    fn sequential_drain_unknown_absence_and_failure_remain_distinct() {
+        let original = submitted_observation();
+        let frozen = serde_json::to_vec(&original).unwrap();
+        for check in [
+            json!({"code":"UNAVAILABLE","finished_ns":210,"checkpoint":null,"verified_height":null}),
+            json!({"code":"VERIFIED","finished_ns":210,"checkpoint":null,"verified_height":4,
+                "target_notes_spendable":false}),
+            json!({"code":"OBSERVATION_FAILED","finished_ns":210,"failure_code":"DRAIN_SIGNED_SCAN_REJECTED",
+                "command":{"command":"scan","succeeded":false,"offsets_ns":{"command_started":200}}}),
+        ] {
+            let hard_failure = check["code"] == "OBSERVATION_FAILED";
+            let retained = check.clone();
+            let mut rows = vec![drain_action(0, &original)];
+            let mut population = DrainPopulation::new(Sample::Measured, &rows, 200);
+            retain_drain_check(&mut rows[0], check, 300);
+            population.observe(&rows, 215, 300);
+            population.finish(&rows);
+            assert_eq!(rows[0].checks[0], retained);
+            assert_eq!(rows[0].failure_code.is_some(), hard_failure);
+            assert_eq!(rows[0].resolved_at_ns, None);
+            assert_eq!(population.unresolved_at_cutoff, Some(1));
+            assert_eq!(population.first_observed_drained_ns, None);
+            assert_eq!(
+                population.disposition,
+                if hard_failure {
+                    "OBSERVATION_FAILED"
+                } else {
+                    "UNRESOLVED_AT_CUTOFF"
+                }
+            );
+        }
+        assert_eq!(serde_json::to_vec(&original).unwrap(), frozen);
+    }
+
+    #[test]
+    fn sequential_drain_late_receipt_is_final_but_not_checkpoint_resolution() {
+        // Public command-shape checks only; this does not fabricate native proof evidence.
+        let tx = [42; 32];
+        let outcome = Ok(cli::Outcome {
+            exit_code: 0,
+            value: json!({"tx_id_hex":hex::encode(tx),
+            "state":"FINAL_NOT_YET_SPENDABLE","receipt_independently_verified":true}),
+        });
+        let mut command = json!({"command":"receive","succeeded":true,"tx_id_hex":hex::encode(tx),
+            "offsets_ns":{"recipient_verification_started":200,"recipient_verification_complete":210,"command_finished":215}});
+        assert_eq!(
+            drain_test_ok(drain_receive_clock(&outcome, &command, &tx)),
+            Some(210)
+        );
+        let mut row = drain_action(0, &submitted_observation());
+        retain_drain_check(
+            &mut row,
+            json!({"code":"VERIFIED","finished_ns":220,
+            "native_receipt_verified_ns":210,"native_recipient_verified_ns":210,"final_verified_ns":210,
+            "checkpoint":null,"checkpoint_inclusion_verified_ns":null,"target_notes_spendable":false,
+            "target_notes_spendable_ns":null}),
+            300,
+        );
+        assert_eq!(row.disposition, "PENDING");
+        assert_eq!(row.resolved_at_ns, None);
+        let unavailable = Err(cli::CliError::Api(Code::Unavailable));
+        assert_eq!(
+            drain_test_ok(drain_receive_clock(&unavailable, &command, &tx)),
+            None
+        );
+        let invalid = Err(cli::CliError::Wallet(cec_wallet::WalletError::Crypto));
+        assert!(matches!(
+            drain_receive_clock(&invalid, &command, &tx),
+            Err(Failure("DRAIN_NATIVE_RECEIPT_REJECTED"))
+        ));
+        command["offsets_ns"]["recipient_verification_complete"] = Value::Null;
+        assert!(matches!(
+            drain_receive_clock(&outcome, &command, &tx),
+            Err(Failure("DRAIN_NATIVE_RECEIPT_CLOCK"))
+        ));
+    }
+
+    #[test]
+    fn sequential_drain_records_late_inflight_success_without_promoting_population() {
+        let original = submitted_observation();
+        let frozen = serde_json::to_vec(&original).unwrap();
+        for finish in [299, 301] {
+            let mut rows = vec![drain_action(0, &original)];
+            let mut population = DrainPopulation::new(Sample::Measured, &rows, 200);
+            retain_drain_check(
+                &mut rows[0],
+                json!({"code":"VERIFIED","checkpoint":{"height":4},
+                "finished_ns":finish,"checkpoint_inclusion_verified_ns":270,"target_notes_spendable":true,
+                "target_notes_spendable_ns":280}),
+                300,
+            );
+            population.observe(&rows, finish, 300);
+            population.finish(&rows);
+            assert_eq!(
+                population.first_observed_drained_ns,
+                (finish <= 300).then_some(finish)
+            );
+            assert_eq!(
+                population.unresolved_at_cutoff,
+                Some(usize::from(finish > 300))
+            );
+            assert_eq!(rows[0].checks.len(), 1);
+        }
+        assert_eq!(serde_json::to_vec(&original).unwrap(), frozen);
+    }
+
+    #[test]
+    fn sequential_drain_bookkeeping_lateness_keeps_timely_resolution_clock() {
+        let mut rows = vec![drain_action(0, &submitted_observation())];
+        let mut population = DrainPopulation::new(Sample::Measured, &rows, 200);
+        retain_drain_check(
+            &mut rows[0],
+            json!({"code":"VERIFIED","checkpoint":{"height":4},
+            "finished_ns":299,"checkpoint_inclusion_verified_ns":270,"target_notes_spendable":true,
+            "target_notes_spendable_ns":280}),
+            300,
+        );
+        population.observe(&rows, 301, 300);
+        population.finish(&rows);
+        assert_eq!(population.unresolved_at_cutoff, Some(0));
+        assert_eq!(population.disposition, "DRAINED_WITHIN_BOUND");
+        assert_eq!(population.first_observed_drained_ns, Some(299));
+    }
+
+    #[test]
+    fn sequential_drain_writer_caps_output_and_preserves_terminal_trace() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local")
+            .join(format!(
+                "e2e-drain-public-writer-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+        fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let writer = drain_test_ok(Writer::new(&base.join("output")));
+        let original = json!({"state":"PASS","public_synthetic":true});
+        drain_test_ok(writer.save_named("trace", &original));
+        let frozen = fs::read(writer.directory.join("trace.json")).unwrap();
+        let running = json!({"state":"RUNNING","in_flight_action":1});
+        drain_test_ok(writer.save_named("drain", &running));
+        assert!(matches!(
+            writer.save_named("drain", &"x".repeat(MAX_TRACE)),
+            Err(Failure("TRACE_LIMIT"))
+        ));
+        assert_eq!(
+            fs::read(writer.directory.join("trace.json")).unwrap(),
+            frozen
+        );
+        let retained: Value =
+            serde_json::from_slice(&fs::read(writer.directory.join("drain.json")).unwrap())
+                .unwrap();
+        assert_eq!(retained, running);
+        assert!(!writer.directory.join("drain.next").exists());
+        assert!(matches!(
+            writer.save_named("../trace", &original),
+            Err(Failure("TRACE_NAME"))
+        ));
+        fs::remove_dir_all(base).unwrap();
+    }
+
     fn plan_value() -> Value {
         json!({"schema":"cec-wallet-end-to-end-plan-v1", "run_directory":"/public-synthetic/run",
             "run_id":"00000000000000000000000000000000", "run_manifest_sha256":"00".repeat(32),

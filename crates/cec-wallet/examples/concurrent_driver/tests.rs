@@ -136,6 +136,47 @@ fn experiment_plan(count: usize, spacing_ms: u64, drain_seconds: u64) -> Concurr
 }
 
 #[test]
+fn concurrent_adapter_rejects_valid_sequential_v2_reference_plan() {
+    // Exercise the same first validation stage as validate(&Run), without
+    // inventing a genesis, wallet, lock or native verification token.
+    for mut adapter in [
+        serde_json::from_value::<ConcurrentPlan>(plan_json()).expect("SYNTHETIC_PLAN"),
+        experiment_plan(2, 100, 30),
+    ] {
+        for kind in [Kind::RealWallet, Kind::ConsensusOnly] {
+            adapter.kind = kind;
+            let actions: Vec<_> = (0..=adapter.measured_actions)
+                .map(|index| {
+                    json!({"sample":if index == 0 {"warmup"} else {"measured"},
+                        "sender_config":format!("/public-synthetic/sender-{index}.json"),
+                        "recipient_config":format!("/public-synthetic/recipient-{index}.json"),
+                        "request_file":format!("/public-synthetic/request-{index}.json"),
+                        "deadline_seconds":120,"depends_on":null})
+                })
+                .collect();
+            let mut plan: Plan = serde_json::from_value(json!({
+                "schema":"cec-wallet-end-to-end-plan-v1",
+                "run_directory":"/public-synthetic/run","run_id":"a".repeat(32),
+                "run_manifest_sha256":"b".repeat(64),
+                "output_directory":"/public-synthetic/run/trace","poll_interval_ms":1000,
+                "max_polls_per_action":120,"artifact_timeout_ms":2000,
+                "max_exact_retries":2,"actions":actions
+            }))
+            .expect("SYNTHETIC_REFERENCE_PLAN");
+            okay(plan.shape());
+            okay(adapter.validate_reference_plan(&plan));
+            plan.schema = "cec-wallet-end-to-end-plan-v2".into();
+            plan.drain_seconds = Some(30);
+            okay(plan.shape());
+            rejected(
+                adapter.validate_reference_plan(&plan),
+                "CONCURRENT_POPULATION",
+            );
+        }
+    }
+}
+
+#[test]
 fn bounded_experiment_inputs_preserve_the_legacy_contract() {
     for plan in [experiment_plan(1, 1, 1), experiment_plan(15, 5000, 120)] {
         okay(plan.shape());

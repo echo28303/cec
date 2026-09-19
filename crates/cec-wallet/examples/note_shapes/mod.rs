@@ -111,7 +111,10 @@ fn recipe_roles(
 ) -> Result<Vec<PathBuf>> {
     let steps = recipe(workflow);
     require(
-        plan.actions.len() == steps.len() && amounts.len() == steps.len() && fee == 1,
+        plan.drain_seconds.is_none()
+            && plan.actions.len() == steps.len()
+            && amounts.len() == steps.len()
+            && fee == 1,
         "NOTE_SHAPE_FIXED_RECIPE",
     )?;
     let mut roles: BTreeMap<usize, PathBuf> = BTreeMap::new();
@@ -613,6 +616,7 @@ mod tests {
             max_polls_per_action: 120,
             artifact_timeout_ms: 2000,
             max_exact_retries: 1,
+            drain_seconds: None,
             actions: recipe(workflow)
                 .iter()
                 .enumerate()
@@ -646,6 +650,23 @@ mod tests {
         changed = plan(workflow);
         changed.actions[0].sample = Sample::Measured;
         assert!(recipe_roles(&changed, &amounts, 1, workflow).is_err());
+    }
+
+    #[test]
+    fn both_note_shape_adapters_reject_valid_sequential_v2_plan() {
+        for workflow in [Workflow::Basic, Workflow::Economic] {
+            let amounts: Vec<_> = recipe(workflow).iter().map(|step| step.amount).collect();
+            let mut reference = plan(workflow);
+            assert!(reference.shape().is_ok());
+            assert!(recipe_roles(&reference, &amounts, 1, workflow).is_ok());
+            reference.schema = "cec-wallet-end-to-end-plan-v2".into();
+            reference.drain_seconds = Some(30);
+            assert!(reference.shape().is_ok());
+            assert!(matches!(
+                recipe_roles(&reference, &amounts, 1, workflow),
+                Err(Failure("NOTE_SHAPE_FIXED_RECIPE"))
+            ));
+        }
     }
 
     #[test]

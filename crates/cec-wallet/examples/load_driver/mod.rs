@@ -30,6 +30,7 @@ impl Schedule {
     fn validate(&self, plan: &Plan) -> Result<()> {
         require(
             self.schema == "cec-finite-arrival-plan-v1"
+                && plan.drain_seconds.is_none()
                 && (1..=15).contains(&self.measured_actions)
                 && self.measured_actions + 1 == plan.actions.len()
                 && (1..=5000).contains(&self.arrival_interval_ms)

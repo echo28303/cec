@@ -55,6 +55,44 @@ fn failure<T>(value: Result<T>, expected: &str) {
 }
 
 #[test]
+fn finite_arrival_adapter_rejects_valid_sequential_v2_reference_plan() {
+    for kind in [Kind::RealWallet, Kind::ConsensusOnly] {
+        let adapter = Schedule {
+            schema: "cec-finite-arrival-plan-v1".into(),
+            kind,
+            measured_actions: 1,
+            arrival_interval_ms: 100,
+            drain_seconds: 30,
+            retry_rounds: 2,
+        };
+        let actions: Vec<_> = (0..=1)
+            .map(|index| {
+                json!({"sample":if index == 0 {"warmup"} else {"measured"},
+                    "sender_config":format!("/public-synthetic/sender-{index}.json"),
+                    "recipient_config":format!("/public-synthetic/recipient-{index}.json"),
+                    "request_file":format!("/public-synthetic/request-{index}.json"),
+                    "deadline_seconds":120,"depends_on":null})
+            })
+            .collect();
+        let mut plan: Plan = serde_json::from_value(json!({
+            "schema":"cec-wallet-end-to-end-plan-v1",
+            "run_directory":"/public-synthetic/run","run_id":"a".repeat(32),
+            "run_manifest_sha256":"b".repeat(64),
+            "output_directory":"/public-synthetic/run/trace","poll_interval_ms":1000,
+            "max_polls_per_action":120,"artifact_timeout_ms":2000,
+            "max_exact_retries":2,"actions":actions
+        }))
+        .expect("SYNTHETIC_REFERENCE_PLAN");
+        success(plan.shape());
+        success(adapter.validate(&plan));
+        plan.schema = "cec-wallet-end-to-end-plan-v2".into();
+        plan.drain_seconds = Some(30);
+        success(plan.shape());
+        failure(adapter.validate(&plan), "ARRIVAL_PLAN_BOUND");
+    }
+}
+
+#[test]
 fn rejected_and_never_submitted_preparation_are_not_network_backlog() {
     let mut rejected = observation(Sample::Measured);
     rejected.attempted = true;

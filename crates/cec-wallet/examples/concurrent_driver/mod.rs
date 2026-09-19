@@ -72,21 +72,25 @@ impl ConcurrentPlan {
             "CONCURRENT_CALIBRATION_PLAN",
         )
     }
-    fn validate(&self, run: &Run) -> Result<()> {
+    fn validate_reference_plan(&self, plan: &Plan) -> Result<()> {
         self.shape()?;
         require(
-            run.plan.actions.len() == self.measured_actions + 1
-                && run.plan.actions[0].sample == Sample::Warmup
-                && run.plan.actions[1..]
+            plan.drain_seconds.is_none()
+                && plan.actions.len() == self.measured_actions + 1
+                && plan.actions[0].sample == Sample::Warmup
+                && plan.actions[1..]
                     .iter()
                     .all(|a| a.sample == Sample::Measured && a.depends_on.is_none())
-                && run.plan.actions.iter().all(|a| a.deadline_seconds == 120)
-                && run.plan.max_polls_per_action == 120
-                && run.plan.artifact_timeout_ms == 2000
-                && run.plan.poll_interval_ms == 1000
-                && run.plan.max_exact_retries == 2,
+                && plan.actions.iter().all(|a| a.deadline_seconds == 120)
+                && plan.max_polls_per_action == 120
+                && plan.artifact_timeout_ms == 2000
+                && plan.poll_interval_ms == 1000
+                && plan.max_exact_retries == 2,
             "CONCURRENT_POPULATION",
-        )?;
+        )
+    }
+    fn validate(&self, run: &Run) -> Result<()> {
+        self.validate_reference_plan(&run.plan)?;
         let mut wallets = BTreeSet::new();
         let mut keyrings = BTreeSet::new();
         let mut caches = BTreeSet::new();
