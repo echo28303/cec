@@ -1277,18 +1277,31 @@ def start_formed_client(holder_item, net_fd, user_fd):
     raw = encoded(value, MESSAGE_LIMIT)
     # One retained server per entry; a failed start is terminal, not replaceable.
     new_file(DIRECTORY / 'formed-client-authority.json', raw, 0o400)
-    with contextlib.ExitStack() as close:
-        witnesses = []
+    witnesses, primary = [], None
+    try:
         for source_fd in (net_fd, user_fd):
-            fd = os.dup(source_fd)
-            close.callback(os.close, fd)
-            witnesses.append(fd)
+            witnesses.append(os.dup(source_fd))
         argv = inner_args('--formed-readonly-server', *witnesses, sha(raw))
         item = start_exec('formed-readonly-server', net_fd, user_fd, argv,
                           PLAN['input']['tool_images']['python']['sha256'], interactive=True,
                           witness_fds=tuple(witnesses))
         item['record']['formed_client_authority_sha256'] = sha(raw)
         return item
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        active_error = primary is not None
+        for fd in reversed(witnesses):
+            try:
+                os.close(fd)
+            except BaseException as error:
+                if primary is None:
+                    primary = error
+                else:
+                    HeldRunLease._secondary(primary, error)
+        if not active_error and primary is not None:
+            raise primary
 
 
 def _client_authority(authority):

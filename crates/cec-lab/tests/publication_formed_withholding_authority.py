@@ -155,6 +155,32 @@ class AuthorityTests(unittest.TestCase):
    for fd in calls[0][1:3]:
     with self.assertRaises(OSError):os.fstat(fd)
 
+ def test_failed_start_preserves_primary_after_both_witness_closes_fail(self):
+  with authority_context() as x:
+   (x.directory/'formed-client-authority.json').unlink();x.plan['input']={'tool_images':{'python':{'sha256':H(4)}}}
+   observed={k:x.value[k] for k in ('owner','namespace','descriptors')};closed=[];original=os.close
+   primary=RuntimeError('PUBLIC_START_FAILURE')
+   def fail_close(fd):
+    closed.append(fd);original(fd);raise OSError('PUBLIC_CLOSE_FAILURE')
+   with mock.patch.object(S,'_namespace_holder',return_value=observed),mock.patch.object(S,'inner_args',side_effect=lambda *a:list(a)),mock.patch.object(S,'start_exec',side_effect=primary):
+    # new_file closes its own fd before witness cleanup is patched.
+    new_file=S.new_file
+    def create(*args,**kwargs):
+     new_file(*args,**kwargs)
+     return None
+    with mock.patch.object(S,'new_file',side_effect=create):
+     # Only witness closes use the injected error, not the authority file close.
+     dup=os.dup;witnesses=[]
+     def duplicate(fd):
+      v=dup(fd);witnesses.append(v);return v
+     def selected_close(fd):
+      return fail_close(fd) if fd in witnesses else original(fd)
+     with mock.patch.object(S.os,'dup',side_effect=duplicate),mock.patch.object(S.os,'close',side_effect=selected_close):
+      with self.assertRaises(RuntimeError) as caught:S.start_formed_client(None,x.net,x.user)
+      self.assertIs(caught.exception,primary)
+   self.assertEqual(len(closed),2)
+   self.assertEqual(len(getattr(primary,'cec_lease_close_errors',())),2)
+
  def test_starter_rejects_other_contract_before_holder_or_files(self):
   for kind in ('publication','smoke','concurrent'):
    with mock.patch.object(S,'CONTRACT',contract(kind)),mock.patch.object(S,'_namespace_holder') as holder,self.assertRaises(S.Failure):S.start_formed_client(None,3,4)
