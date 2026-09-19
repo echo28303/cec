@@ -260,10 +260,11 @@ class OrchestrationTests(unittest.TestCase):
         rows=[]
         for index,(role,kind) in enumerate((r,k) for r in F.ROLES for k in ('node','engine')):
             row={'operator':role,'kind':kind,'pid':900000000+index,'start_ticks':str(100+index),
-                 'boot_id':S.PLAN['clock']['boot_id'],'exit_code':0,'terminal':'EXIT_OBSERVED'}
+                 'boot_id':S.PLAN['clock']['boot_id'],'exit_code':0,'terminal':'EXIT_OBSERVED','argv':['/public/'+kind]}
             rows.append(row)
             record={'pid':row['pid'],'start_ticks':100+index,'parent_pid':os.getpid(),'label':role+'-'+kind,
-                'boot_id':row['boot_id'],'argv':['/public/'+kind], 'signals':[], 'reaped':True,
+                'boot_id':row['boot_id'],'argv':['/public/namespace-launcher'],'actual_argv':row['argv'],
+                'signals':[{'signal':15,'at_ns':S.now_ns()-1}], 'reaped':True,
                 'identity_absent':True,'exit_code':0,'terminal_observed_ns':S.now_ns()}
             S.OWNED.append({'native_record':row,'record':record,'child':SimpleNamespace(pid=row['pid'],returncode=0)})
         path=run.path/'processes.json';path.chmod(0o600);path.write_bytes(F.encoded({'processes':rows}))

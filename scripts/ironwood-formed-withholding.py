@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Separate F01 same-PID entry/topology; remaining native stages fail closed.
+"""Separate F01 same-PID fixed native coordinator; qualification fails closed.
 
 This source does not modify or enter R0/R1/collector schemas. The genuine F01
 stopped-state fixture and repaired fixed client are external prerequisites.
@@ -927,6 +927,9 @@ class RetainedActions:
              and plan['formation']['observer_sha256'] == formation.job['observer']['sha256']
              and plan['formation']['rc_sha256'] == formation.job['rc_sha256']
              and plan['formation']['vote_sha256'] == [v['sha256'] for v in formation.job['publish_votes']]
+             and plan['schema'] == 'cec-formed-withholding-client-plan-v2'
+             and type(formation.seal) is FormationRecipe
+             and plan['formation']['publish_signers'] == formation.seal.signers == formation.result['publish_signers']
              and plan['t'] == {k:formation.result[k] for k in ('tx_id_hex','payment_sha256')},
              'F01_SEALED_FORMATION_REQUIRED')
         self.attempt_directory = self.root/'controller-attempts'
@@ -1156,7 +1159,7 @@ class FormedPhases:
             need(len(retained) == 8 and [i['native_record'] for i in retained] == rows,
                  'F01_OWNED_NATIVE_HISTORY')
             for item, row in zip(retained, rows):
-                pair = terminal_identity(item, os.getpid(), item['record']['argv'])
+                pair = native_terminal(item)
                 need(pair == (row['pid'], int(row['start_ticks']))
                      and item['record'].get('label') == row['operator']+'-'+row['kind']
                      and item['record'].get('boot_id') == row['boot_id'], 'F01_OWNED_NATIVE_TERMINAL')
@@ -1265,8 +1268,10 @@ class FixtureStages:
     def invoke(self, action, deadline, *, observation=None, formation_height=None,
                signed_height=None, receipt_sha256=None):
         need(not self.failed and action in ACTIONS, 'F01_FIXTURE_TERMINAL')
-        need(action not in ('verify-inclusion', 'inspect-stopped'),
-             'F01_INCLUSION_STOPPED_TRANSPORT_JOIN_REQUIRED')
+        if action in ('verify-inclusion','inspect-stopped'):
+            need(type(getattr(self,'coordinator',None)) is NativeCoordinator
+                 and self.coordinator.fixture is self, 'F01_INCLUSION_STOPPED_TRANSPORT_JOIN_REQUIRED')
+            self.coordinator.fixture_inputs(action,signed_height,receipt_sha256)
         key = action if observation is None else action+'-'+observation
         need(key not in self.used, 'F01_FIXTURE_ONCE')
         self.used.add(key)  # All subsequent errors poison this stage/session.
@@ -1365,10 +1370,9 @@ class FixtureStages:
                  'F01_EMPTY_RESULT')
             prefix_rows(value['validators'], value['height'])
         else:
-            # Full native inclusion/stopped joins need the qualified transport's
-            # independently retained prior artifacts and signed replay records.
-            # Do not silently accept a PASS-shaped helper result in their absence.
-            raise Failure('F01_INCLUSION_STOPPED_TRANSPORT_JOIN_REQUIRED')
+            need(type(getattr(self,'coordinator',None)) is NativeCoordinator
+                 and self.coordinator.fixture is self, 'F01_INCLUSION_STOPPED_TRANSPORT_JOIN_REQUIRED')
+            self.coordinator.fixture_result(value,job)
         return value
 
 
@@ -1875,8 +1879,10 @@ def template(raw, expected, input_sha, controller_sha):
 def secondary(primary, error):
     if primary is None:
         return error
-    # Public diagnostics never contain exception messages. Keep only typed
-    # secondary failure categories in the retained owner-only closeout.
+    # No exception messages or payloads enter diagnostics; preserve a bounded
+    # indication even when secondary evidence persistence itself failed.
+    primary.cec_formed_secondary_failures = (*getattr(primary,'cec_formed_secondary_failures',()),
+                                            'CLEANUP_OR_EVIDENCE_FAILED')[:16]
     return primary
 
 
@@ -2311,13 +2317,670 @@ def readonly_server(authority):
     raise Failure('F01_READONLY_CALL_BOUND')
 
 
-def compose_topology(entry, namespace, freeze):
-    """Genuine seed prerequisite followed by an explicit transport refusal.
+class NativeCoordinator:
+    """Fixed F01 schedule, retained processes and genuine offline oracles.
 
-    Qualification pins remain unset. This does not run any node/former/client
-    or claim that seed plus topology constitutes an executable F01 experiment.
+    No injected transport/oracle/stage callbacks. Every observation is obtained
+    through the one typed retained client, and every oracle is an actual helper.
+    Export and wallet secret scanning remain separate offline acceptance gates.
     """
-    holders,descriptors,primary,phases = {},[],None,None
+    def __init__(self, freeze, phases, holders, descriptors):
+        qualification_required(freeze)
+        need(type(phases) is FormedPhases and phases.state == 'fresh'
+             and freeze['schema'].endswith('-v3'), 'F01_COORDINATOR_AUTHORITY')
+        self.freeze, self.phases = freeze_shape(freeze), phases
+        self.holders,self.descriptors = holders,descriptors
+        self.fixture = FixtureStages(freeze,phases)
+        self.recipe = FormationRecipe(freeze,phases)
+        self.run = self.fixture.run
+        self.items,self.forwarders,self.client = [],{},None
+        self.used,self.failed,self.stopped = set(),False,False
+        self.history,self.history_bytes,self.history_staged_bytes = {},0,0
+        self.stages = {}
+        self.arm,self.times = None,None
+        self.fixture.coordinator = self
+
+    def check(self, *, live=True):
+        need(not self.failed, 'F01_COORDINATOR_TERMINAL')
+        self.fixture.check()
+        need(self.phases is self.fixture.phases and self.freeze == self.fixture.freeze,
+             'F01_COORDINATOR_CONTEXT')
+        if live and self.items:
+            S.daemons_live(self.run,self.items)
+            self.ledger.assert_live([(i['record']['pid'],i['record']['start_ticks']) for i in self.items])
+
+    @contextlib.contextmanager
+    def stage(self, name, until):
+        need(not self.failed and name not in self.used, 'F01_COORDINATOR_ONCE')
+        self.used.add(name)
+        try:
+            former_new_file(S,S.DIRECTORY/('formed-stage-'+name+'-attempt.json'),encoded({
+                'schema':'cec-formed-native-stage-attempt-v1','stage':name,
+                'runtime_plan_sha256':self.freeze['runtime_plan_sha256'],
+                'deadline_ns':until,'consumed_ns':S.now_ns()}))
+            need(integer(until,1) and S.now_ns() < until <= S.PLAN['work_deadline_ns'],
+                 'F01_COORDINATOR_STAGE_DEADLINE')
+            self.check(live=False)
+            with S.deadline_scope(until):
+                yield
+                need(S.now_ns() < until, 'F01_COORDINATOR_STAGE_DEADLINE')
+                self.check(live=False)
+            former_new_file(S,S.DIRECTORY/('formed-stage-'+name+'-complete.json'),encoded({
+                'schema':'cec-formed-native-stage-complete-v1','stage':name,
+                'runtime_plan_sha256':self.freeze['runtime_plan_sha256'],
+                'deadline_ns':until,'finished_ns':S.now_ns()}))
+        except BaseException:
+            self.failed = True
+            raise
+
+    def wait(self, target, until, *, live=True):
+        need(integer(target,1) and target < until, 'F01_COORDINATOR_WAIT')
+        while S.now_ns() < target:
+            self.check(live=live)
+            need(S.now_ns() < until, 'F01_COORDINATOR_WAIT_DEADLINE')
+            time.sleep(min(.05,max(0,(target-S.now_ns())/NS)))
+        need(S.now_ns() < until, 'F01_COORDINATOR_WAIT_DEADLINE')
+
+    def query(self, role, body, until):
+        need(role in ROLES and type(self.client) is ReadOnlyClient, 'F01_COORDINATOR_CLIENT')
+        self.phases.active.assert_held(self.run)
+        raw = self.client.request(self.endpoints[role]['api'],body,deadline_ns=until)
+        value = S.parsed(raw,READONLY_RESPONSE_MAX)
+        fields(value,'ok code data')
+        need(type(value['ok']) is bool, 'F01_COORDINATOR_RESPONSE')
+        return value,raw
+
+    def data(self, role, body, until):
+        value,raw = self.query(role,body,until)
+        need(value['ok'] is True and value['code'] is None and type(value['data']) is dict,
+             'F01_COORDINATOR_RESPONSE')
+        return value['data'],raw
+
+    def health(self, until, *, ready=True, allow_backlog=False):
+        rows = {}
+        for role in ROLES:
+            value,_ = self.data(role,{'operation':'get_health'},until)
+            good = S.health_context(value,self.run.manifest,S.PLAN['input']['profile_identity'])
+            need(type(value.get('reserve_count')) is int and value['reserve_count'] == 1
+                 and integer(value.get('backlog'),0,2**32) and (allow_backlog or value['backlog'] == 0)
+                 and value['signing_halted'] is False and integer(value['height'],0,4096),
+                 'F01_COORDINATOR_HEALTH')
+            need(not ready or good, 'F01_COORDINATOR_NOT_READY')
+            rows[role] = value
+        return rows
+
+    def await_stall(self, index, until):
+        # Queue admission is not completion of the asynchronous collector.
+        # Retain each fresh read; never resubmit U or reuse a previous phase.
+        need(integer(index,0,3), 'F01_COORDINATOR_U_INDEX')
+        origin = S.now_ns()
+        for round_no in range(10):
+            self.wait(origin+round_no*NS,until)
+            self.check()
+            health = self.health(until,allow_backlog=True)
+            status,_ = self.data(ROLES[index],{'operation':'get_payment_status',
+                'tx_id_hex':self.fixture.seed['conflicting_tx_id_hex']},until)
+            fields(status,'tx_id_hex status receipt_b64 checkpoint_height last_error')
+            need(status['tx_id_hex'] == self.fixture.seed['conflicting_tx_id_hex']
+                 and status['status'] in ('UNKNOWN','PENDING_UNKNOWN') and status['receipt_b64'] is None
+                 and status['checkpoint_height'] is None and status['last_error'] in (None,'UNAVAILABLE'),
+                 'F01_COORDINATOR_U_BECAME_FINAL')
+            observed = S.now_ns()
+            rows = {r:{'health':h,'status':status if r == ROLES[index] else None,'observed_ns':observed}
+                    for r,h in health.items()}
+            former_new_file(S,S.DIRECTORY/f'formed-u-{index}-poll-{round_no:02}.json',encoded(rows))
+            if status['last_error'] == 'UNAVAILABLE' and all(h['backlog'] == 0 for h in health.values()):
+                live_stall(rows[ROLES[index]],ROLES[index],self.fixture.seed['conflicting_tx_id_hex'],
+                    self.freeze['config_hash_hex'],self.freeze['profile_id_hex'])
+                return rows
+        raise Failure('F01_COORDINATOR_U_STALL_POLL_BOUND')
+
+    def ready(self):
+        origin,until = S.now_ns(),self.times['ready']
+        rows = []
+        for index in range(40):
+            self.wait(origin+index*NS,until)
+            try:
+                health = self.health(until,ready=False)
+                good = all(h['ready'] and h['height'] >= 2 for h in health.values())
+                rows.append({'round':index,'observed_ns':S.now_ns(),'health':health})
+                if good:
+                    S.new_file(S.DIRECTORY/'formed-readiness.json',encoded(rows))
+                    return health
+            except S.Failure as error:
+                need(str(error) in READONLY_REASONS, 'F01_COORDINATOR_READINESS_FATAL')
+                rows.append({'round':index,'observed_ns':S.now_ns(),'reason':str(error)})
+            finally:
+                primary = sys.exc_info()[1]
+                if not rows or rows[-1]['round'] != index:
+                    rows.append({'round':index,'observed_ns':S.now_ns(),'reason':'READINESS_REJECTED'})
+                try:S.save(f'formed-readiness-round-{index:02}.json',rows[-1])
+                except BaseException as error:
+                    if primary is None:raise
+                    secondary(primary,error)
+        raise Failure('F01_COORDINATOR_READINESS_BOUND')
+
+    def pre_engine(self):
+        probes = []
+        until = min(self.times['ready'],S.now_ns()+S.PROBE_SECONDS*NS)
+        for role in ROLES:
+            item = S.start_probe(role,self.holders[role],self.net_fds[role],self.user_fd)
+            probes.append((role,item))
+            need(item['line'].receive(S.remaining(10)) == {'status':'PROBE_READY','role':role,
+                 'namespace':self.holders[role]['namespace']}, 'F01_COORDINATOR_PROBE_READY')
+            S.save('probe-holder-'+role+'-before-go.json',S.probe_holder(role,self.holders[role],self.net_fds[role],self.user_fd))
+            item['line'].send({'op':'go'})
+        for role,item in probes:
+            value = item['line'].receive(max(.001,(until-S.now_ns())/NS))
+            need(value.get('status') == 'ABCI_LISTENING' and value.get('role') == role
+                 and value.get('namespace') == self.holders[role]['namespace']
+                 and value.get('endpoint') == self.endpoints[role]['abci']
+                 and integer(value.get('attempts'),1,750), 'F01_COORDINATOR_PROBE_RESULT')
+            S.save('probe-holder-'+role+'-after-result.json',S.probe_holder(role,self.holders[role],self.net_fds[role],self.user_fd))
+            item['line'].send({'op':'stop'})
+            need(S.reap(item,min(until/NS,time.monotonic()+S.remaining(3))) == 0, 'F01_COORDINATOR_PROBE_EXIT')
+        S.fresh_node_heads(self.run,self.items,info_transport=self.client.info)
+        for role in ROLES:
+            S.save('probe-holder-'+role+'-before-engines.json',S.probe_holder(role,self.holders[role],self.net_fds[role],self.user_fd))
+
+    def parent(self):
+        row = S.process(os.getpid());image = os.stat('/proc/self/exe')
+        python = S.PLAN['input']['tool_images']['python']
+        return {'pid':row['pid'],'start_ticks':row['start_ticks'],
+            'argv_sha256':sha(S.mod('exec').small('/proc/self/cmdline',MAX_RECORD)),
+            'source_path':str(SELF),'source_sha256':self.freeze['controller_sha256'],
+            'image':{**python,'device':image.st_dev,'inode':image.st_ino}}
+
+    def action_plan(self):
+        f = self.formation;root = self.recipe.root
+        need(type(f) is RetainedFormation and f.complete is not None and f.seal is self.recipe
+             and f.result['publish_signers'] == self.recipe.signers, 'F01_COORDINATOR_FORMATION')
+        ledger = root/'ledger';ledger.mkdir(mode=0o700)
+        S.new_file(ledger/'lease',b'',0o600)
+        ledger_fd = os.open(ledger,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        try:os.fsync(ledger_fd)
+        finally:os.close(ledger_fd)
+        for name,raw in (('u.bin',S.read(self.fixture.directory/'exact-conflicting-payment.bin',65536)),):
+            former_new_file(S,root/name,raw)
+        d,l,k = root.stat(),ledger.stat(),(ledger/'lease').stat()
+        plan = {key:self.freeze[key] for key in ('run_id','manifest_sha256','config_hash_hex',
+            'profile_id_hex','genesis_sha256','runtime_plan_sha256','client_sha256')}
+        plan.update(schema='cec-formed-withholding-client-plan-v2',
+            interpreter_sha256=S.PLAN['input']['tool_images']['python']['sha256'],
+            directory={'path':str(root),'device':d.st_dev,'inode':d.st_ino,
+                'ledger_device':l.st_dev,'ledger_inode':l.st_ino,'lease_device':k.st_dev,'lease_inode':k.st_ino},
+            parent=f.parent,namespace=self.holders['client']['namespace'],host_namespace=S.PLAN['host_namespaces'],
+            clock={k:S.PLAN['clock'][k] for k in ('boot_id','time_namespace')},
+            cgroup=S.PLAN['resources']['cgroup'],arm_ns=self.arm,
+            work_deadline_ns=S.PLAN['work_deadline_ns'],
+            roster=[{k:self.endpoints[r][k] for k in ('operator_id','api','native_rpc')} for r in ROLES],
+            t={k:f.result[k] for k in ('tx_id_hex','payment_sha256')},
+            u={'tx_id_hex':self.fixture.seed['conflicting_tx_id_hex'],'payment_sha256':self.fixture.seed['conflicting_payment_sha256']},
+            formation={**{k:f.complete[k] for k in ('job_sha256','result_sha256','receipt_sha256')},
+                'completion_sha256':sha(encoded(f.complete)),'helper_sha256':self.freeze['former_image']['sha256'],
+                'observer_sha256':f.job['observer']['sha256'],'rc_sha256':f.job['rc_sha256'],
+                'vote_sha256':[r['sha256'] for r in f.job['publish_votes']],
+                'publish_signers':list(self.recipe.signers),'tracer':self.freeze['tracer_image']})
+        source = Path(S.DIRECTORY/'source/cec-formed-withholding-client.py')
+        raw = captured(source,self.freeze['client_sha256'])
+        C = types.ModuleType('formed_native_fixed_client');C.__file__ = str(source)
+        exec(compile(raw,str(source),'exec'),C.__dict__)
+        C.plan_shape(plan)  # Requires separately reviewed v2 client; v1 fails closed.
+        former_new_file(S,root/'plan.json',encoded(plan))
+        return RetainedActions(S,C,self.freeze,root,plan,sha(encoded(plan)),self.holders['client'],
+                               self.net_fds['client'],self.user_fd,f)
+
+    def live_artifacts(self, name, until):
+        directory = self.fixture.directory/name;directory.mkdir(mode=0o700)
+        seed = self.fixture.seed;absences = {}
+        for role in ROLES:
+            for kind in ('payment','reservation_certificate','publish_vote'):
+                body = {'operation':'get_artifact','tx_id_hex':seed['tx_id_hex'],'kind':kind}
+                value,_ = self.query(role,body,until)
+                raw = coordinator_artifact(value,body)
+                expected = self.recipe.staged[f'api-{role}-{kind}.bin']
+                need(raw == expected, 'F01_COORDINATOR_LIVE_ARTIFACT_CHANGED')
+                former_new_file(S,directory/f'api-{role}-{kind}.bin',raw)
+            for key,tx in (('t',seed['tx_id_hex']),('u',seed['conflicting_tx_id_hex'])):
+                body = {'operation':'get_artifact','tx_id_hex':tx,'kind':'receipt'}
+                value,raw = self.query(role,body,until);absence(value)
+                former_new_file(S,directory/f'api-{role}-{key}-receipt-query.json',encoded(body))
+                former_new_file(S,directory/f'api-{role}-{key}-receipt-response.json',raw)
+                absences[role+'-'+key] = value
+        return absences
+
+    def cache_checkpoint(self, role, height, until):
+        cache = self.history.setdefault(role,{})
+        need(integer(height,1,4096), 'F01_COORDINATOR_CHECKPOINT')
+        if height not in cache:
+            value,_ = self.data(role,{'operation':'get_checkpoint','height':height},until)
+            need(type(value.get('height')) is int and value['height'] == height
+                 and type(value.get('replay')) is dict, 'F01_COORDINATOR_CHECKPOINT')
+            block = coordinator_b64(value.get('block_json_b64'),16*1024**2)
+            commit = coordinator_b64(value.get('commit_json_b64'),4*1024**2)
+            self.history_bytes += len(block)+len(commit)
+            need(self.history_bytes <= 256*1024**2, 'F01_COORDINATOR_HISTORY_BOUND')
+            cache[height] = (block,commit,value['replay'])
+        return cache[height]
+
+    def capture_live_tail(self, until):
+        self.check()
+        heights = {r:h['height'] for r,h in self.health(until).items()}
+        first = self.client.sequence
+        for role in ROLES:
+            for height in range(1,heights[role]+1):self.cache_checkpoint(role,height,until)
+        self.check()
+        row = {'schema':'cec-formed-live-tail-capture-v1','heights':heights,
+            'first_sequence':first,'last_sequence_exclusive':self.client.sequence,'observed_ns':S.now_ns(),
+            'scope':'Captured while engines live. Final stopped heights must independently fit this retained prefix.'}
+        former_new_file(S,S.DIRECTORY/'formed-live-tail-capture.json',encoded(row))
+        self.stages['live-tail'] = row
+
+    def history_prefix(self, scope, heights, until):
+        need(scope in ('signed-empty-history','signed-history','stopped-history')
+             and set(heights) == set(ROLES) and all(integer(h,1,4096) for h in heights.values()),
+             'F01_COORDINATOR_HISTORY_SCOPE')
+        if scope == 'stopped-history':
+            need(all(all(h in self.history.get(role,{}) for h in range(1,heights[role]+1)) for role in ROLES),
+                 'F01_STOPPED_TAIL_NOT_RETAINED')
+        directory = self.fixture.directory/scope;directory.mkdir(mode=0o700)
+        rows = {}
+        for role in ROLES:
+            dest = directory/role;dest.mkdir(mode=0o700)
+            cache = self.history.setdefault(role,{})
+            for height in range(1,heights[role]+1):
+                if scope == 'stopped-history':
+                    block,commit,replay = cache[height]  # Never RPC a reaped engine.
+                else:
+                    block,commit,replay = self.cache_checkpoint(role,height,until)
+                self.history_staged_bytes += len(block)+len(commit)
+                need(self.history_staged_bytes <= 768*1024**2, 'F01_COORDINATOR_HISTORY_COPY_BOUND')
+                former_new_file(S,dest/f'block-{height}.json',block)
+                former_new_file(S,dest/f'commit-{height}.json',commit)
+                need(S.now_ns() < until, 'F01_COORDINATOR_HISTORY_DEADLINE')
+            rows[role] = replay
+        self.stages[scope] = {'heights':dict(heights),'replay':rows}
+        return rows
+
+    def receive(self, until):
+        run = self.run;path = run.path/'wallet-configs/bob.json'
+        original = S.read(path,MAX_RECORD)
+        need(sha(original) == run.manifest['immutable_files_sha256']['wallet-configs/bob.json'],
+             'F01_COORDINATOR_WALLET_CONFIG_PIN')
+        config = S.parsed(original,MAX_RECORD)
+        fields(config,'schema wallet_dir keyring_dir api_address engine_genesis_file expected_engine_sha256 '
+            'expected_config_hash native_observer crypto_profile crypto_lock verification_key cargo_lock history_cache proof_threads')
+        need(config['schema'] == 'cec-wallet-cli-v1' and config['wallet_dir'] == str(run.path/'wallets/bob')
+             and config['keyring_dir'] == str(run.path/'keyrings/bob')
+             and config['history_cache'] == str(run.path/'public-history/bob')
+             and config['api_address'] == self.endpoints['v000']['api']
+             and config['expected_config_hash'] == self.freeze['config_hash_hex']
+             and integer(config['proof_threads'],1,12)
+             and config['proof_threads'] == run.manifest['resources']['proof_workers'],
+             'F01_COORDINATOR_WALLET_CONFIG')
+        request = self.fixture.directory/'formed-payment-request.json'
+        raw = S.read(request,1024)
+        need(sha(raw) == self.fixture.seed['payment_request_sha256'], 'F01_COORDINATOR_WALLET_REQUEST')
+        value = S.parsed(raw,1024);fields(value,'address amount')
+        need(type(value['amount']) is int and value['amount'] == 40 and type(value['address']) is str
+             and value['address'].startswith('cec0:') and len(value['address']) <= 512,
+             'F01_COORDINATOR_WALLET_REQUEST')
+        target = S.DIRECTORY/'formed-recipient-config.json'
+        config = {**config,'api_address':self.endpoints['v002']['api']}
+        former_new_file(S,target,encoded(config))
+        pin = run.manifest['binaries']['wallet']['sha256']
+        need(pin == S.PLAN['input']['binary_sha256']['wallet'], 'F01_COORDINATOR_WALLET_IMAGE')
+        argv = [run.binary('wallet'),'receive','--config',str(target),'--tx-id',self.fixture.seed['tx_id_hex'],
+                '--request',str(request)]
+        self.client.check();self.phases.active.assert_held(run)
+        item = S.start_exec('formed-recipient',self.net_fds['client'],self.user_fd,argv,pin,
+                            workers=run.manifest['resources']['proof_workers'])
+        need(S.reap(item,until/NS) == 0 and os.fstat(item['stderr'].fileno()).st_size == 0,
+             'F01_COORDINATOR_WALLET_EXIT')
+        terminal_identity(item,os.getpid(),argv)
+        result_raw = S.read_output(item,MAX_RECORD);result = S.parsed(result_raw,MAX_RECORD)
+        fields(result,'tx_id_hex state receipt_independently_verified checkpoint_height_verified')
+        need(result['tx_id_hex'] == self.fixture.seed['tx_id_hex'] and result['state'] == 'CHECKPOINTED'
+             and result['receipt_independently_verified'] is True
+             and integer(result['checkpoint_height_verified'],self.inclusion['checkpoint_height'],4096),
+             'F01_COORDINATOR_RECIPIENT_WITNESS')
+        need(S.read(path,MAX_RECORD) == original and S.read(target,MAX_RECORD) == encoded(config)
+             and S.read(request,1024) == raw, 'F01_COORDINATOR_RECIPIENT_INPUT_CHANGED')
+        former_new_file(S,S.DIRECTORY/'formed-recipient-result.json',result_raw)
+        return {'result':result,'result_sha256':sha(result_raw),'config_sha256':sha(encoded(config)),
+                'request_sha256':sha(raw),'child':{k:item['record'][k] for k in ('pid','start_ticks')}}
+
+    def replay_four(self, until):
+        self.check();self.replay_commands = {}
+        expected = None
+        for role in ROLES:
+            self.check()
+            argv = [self.run.binary('generator'),'__replay',str(self.run.path),
+                str(self.fixture.directory/'signed-history'/role),str(self.inclusion['signed_height'])]
+            raw,item = S.command('formed-full-replay-'+role,argv,
+                self.run.manifest['binaries']['generator']['sha256'],
+                min(120,max(1,int((until-S.now_ns())/NS))),maximum=MAX_RECORD,
+                workers=self.run.manifest['resources']['proof_workers'])
+            pair = terminal_identity(item,os.getpid(),argv)
+            need(any(item is retained for retained in S.OWNED), 'F01_COORDINATOR_REPLAY_OWNER')
+            value = S.parsed(raw,MAX_RECORD)
+            coordinator_replay(value,self.inclusion,self.history[role][self.inclusion['signed_height']][2],
+                               self.freeze['genesis_sha256'])
+            need(expected is None or encoded(value) == encoded(expected), 'F01_COORDINATOR_FOUR_REPLAY_DISAGREEMENT')
+            expected = value
+            former_new_file(S,S.DIRECTORY/('formed-signed-replay-'+role+'.json'),raw)
+            self.replay_commands[role] = {'item':item,'argv':argv,'raw':raw}
+        self.check()
+        return {'verified':expected,'commands':{role:{'argv':row['argv'],'result_sha256':sha(row['raw']),
+            'child':{k:row['item']['record'][k] for k in ('pid','start_ticks')}}
+            for role,row in self.replay_commands.items()}}
+
+    def stop_group(self, kind, until):
+        need(kind in ('engine','node'), 'F01_COORDINATOR_STOP_KIND')
+        S.persisted_owned(self.run,self.items)
+        group = [i for i in self.items if i['native_record']['kind'] == kind]
+        need(len(group) == 4, 'F01_COORDINATOR_STOP_CENSUS')
+        for item in group:
+            S.owned_identity(item,True)
+            need(not S.exit_observed(item), 'F01_COORDINATOR_EARLY_NATIVE_EXIT')
+        for item in group:S.send_signal(item,int(signal.SIGTERM))
+        for item in group:
+            need(S.reap(item,until/NS) == 0, 'F01_COORDINATOR_NATIVE_EXIT')
+            native_terminal(item)
+            item['native_record'].update(terminal='EXIT_OBSERVED',exit_code=0)
+        self.run.save_processes([i['native_record'] for i in self.items])
+        if kind == 'engine':
+            for item in group:self.run.guard_stopped(item['native_record'])
+
+    def fixture_inputs(self, action, height, receipt_sha):
+        need(action in ('verify-inclusion','inspect-stopped') and self.fixture.coordinator is self
+             and integer(height,1,4096) and hasattr(self,'formation')
+             and receipt_sha == self.formation.complete['receipt_sha256']
+             and self.ledger.rows.get('released',{}).get('status') == 'CHECKTX_ADMITTED_ONLY',
+             'F01_COORDINATOR_FIXTURE_JOIN')
+        # Bind actual retained helper commands and files, never a passed-in PASS.
+        for key in ('seed','verify-live-baseline','verify-empty-prefixes'):
+            row = self.fixture.completed[key]
+            terminal_identity(row['item'],os.getpid(),row['argv'])
+            need(any(row['item'] is item for item in S.OWNED), 'F01_COORDINATOR_HELPER_OWNER')
+            job = S.parsed(row['job'],MAX_RECORD);record = S.parsed(row['record'],MAX_RECORD)
+            need(record['input_sha256'] == sha(row['job']) and record['result_sha256'] == sha(row['result'])
+                 and record['image_sha256'] == self.freeze['fixture_image']['sha256']
+                 and row['argv'] == [self.freeze['fixture_image']['path'],'--input',
+                    str(self.fixture.directory/(key+'-job.json')),'--input-sha256',sha(row['job'])]
+                 and S.read(Path(job['output']),1024**2) == row['result']
+                 and S.read(self.fixture.directory/(key+'-job.json'),MAX_RECORD) == row['job']
+                 and S.read(self.fixture.directory/(key+'-command.json'),MAX_RECORD) == row['record'],
+                 'F01_COORDINATOR_HELPER_CAPTURE')
+        need(S.read(self.fixture.directory/'formed-receipt.bin',65536)
+             == S.read(self.recipe.root/'receipt.bin',65536)
+             and sha(S.read(self.fixture.directory/'formed-receipt.bin',65536)) == receipt_sha,
+             'F01_COORDINATOR_FIXTURE_RECEIPT')
+        for name,raw in self.recipe.staged.items():
+            need(S.read(self.fixture.directory/'baseline'/name,MAX_RECORD) == raw,
+                 'F01_COORDINATOR_BASELINE_CHANGED')
+        scopes = ['signed-history']+(['stopped-history'] if action == 'inspect-stopped' else [])
+        for scope in scopes:
+            wanted = self.stages[scope]['heights']
+            need(scope != 'signed-history' or set(wanted.values()) == {height},
+                 'F01_COORDINATOR_SIGNED_HEIGHT')
+            for role in ROLES:
+                directory = self.fixture.directory/scope/role
+                names = {f'{kind}-{h}.json' for h in range(1,wanted[role]+1) for kind in ('block','commit')}
+                need(set(os.listdir(directory)) == names, 'F01_COORDINATOR_HISTORY_CENSUS')
+                for h in range(1,wanted[role]+1):
+                    block,commit,_ = self.history[role][h]
+                    need(S.read(directory/f'block-{h}.json',16*1024**2) == block
+                         and S.read(directory/f'commit-{h}.json',4*1024**2) == commit,
+                         'F01_COORDINATOR_HISTORY_CHANGED')
+        if action == 'inspect-stopped':
+            need(set(getattr(self,'replay_commands',{})) == set(ROLES), 'F01_COORDINATOR_FOUR_REPLAY_REQUIRED')
+            for role, replay in self.replay_commands.items():
+                terminal_identity(replay['item'],os.getpid(),replay['argv'])
+                need(any(replay['item'] is item for item in S.OWNED)
+                     and S.read(S.DIRECTORY/('formed-signed-replay-'+role+'.json'),MAX_RECORD) == replay['raw'],
+                     'F01_COORDINATOR_REPLAY_CHANGED')
+                coordinator_replay(S.parsed(replay['raw'],MAX_RECORD),self.inclusion,
+                    self.history[role][height][2],self.freeze['genesis_sha256'])
+            need(self.stopped and self.client.closed and len(self.items) == 8,
+                 'F01_COORDINATOR_INSPECT_TERMINALS')
+            for item in self.items:native_terminal(item)
+            row = self.fixture.completed['verify-inclusion']
+            terminal_identity(row['item'],os.getpid(),row['argv'])
+            need(S.read(Path(S.parsed(row['job'],MAX_RECORD)['output']),1024**2) == row['result']
+                 and S.parsed(row['result'],1024**2) == self.inclusion,
+                 'F01_COORDINATOR_INCLUSION_CHANGED')
+
+    def fixture_result(self, value, job):
+        self.fixture_inputs(job['action'],job['signed_height'],job['receipt_sha256'])
+        if job['action'] == 'verify-inclusion':
+            fields(value,'schema action status run_id manifest_sha256 config_hash_hex pre_state_sha256 '
+                'receipt_sha256 signed_height root_hex tree_size checkpoint_height checkpoint_index '
+                't_entries u_entries validators')
+            need(value['pre_state_sha256'] == self.fixture.seed['pre_state_sha256']
+                 and value['receipt_sha256'] == job['receipt_sha256']
+                 and type(value['signed_height']) is int and value['signed_height'] == job['signed_height']
+                 and digest(value['root_hex']) and type(value['tree_size']) is int and value['tree_size'] == 4
+                 and integer(value['checkpoint_height'],1,value['signed_height'])
+                 and type(value['checkpoint_index']) is int and value['checkpoint_index'] == 0
+                 and type(value['t_entries']) is int and value['t_entries'] == 1
+                 and type(value['u_entries']) is int and value['u_entries'] == 0,
+                 'F01_COORDINATOR_INCLUSION_RESULT')
+            prefix_rows(value['validators'],value['signed_height'],inclusion=True)
+            for row in value['validators']:
+                replay = self.history[row['operator']][value['signed_height']][2]
+                need(row['checkpoint_height'] == value['checkpoint_height']
+                     and row['checkpoint_index'] == value['checkpoint_index']
+                     and row['state_hash_hex'] == replay['state_hash_hex']
+                     and row['native_tip_hex'] == replay['engine_block_hash_hex']
+                     and value['root_hex'] == replay['root_hex'] and value['tree_size'] == replay['tree_size'],
+                     'F01_COORDINATOR_INCLUSION_REPLAY')
+        else:
+            seed = self.fixture.seed
+            raw = S.read(self.fixture.directory/'pre-state.json',1024**2)
+            need(sha(raw) == seed['pre_state_sha256'], 'F01_COORDINATOR_PRE_STATE')
+            pre = S.parsed(raw,1024**2)
+            need(type(pre.get('members')) is list and [r['operator'] for r in pre['members']] == list(ROLES),
+                 'F01_COORDINATOR_PRE_MEMBERS')
+            expected = {**seed,'receipt_sha256':job['receipt_sha256'],'u_tx_id_hex':seed['conflicting_tx_id_hex'],
+                'validators':{r['operator']:{
+                    'reserve_history_sha256':sha(json.dumps(r['reserve_history'],sort_keys=True,separators=(',',':')).encode()),
+                    'reserve_vote_sha256':sha(bytes.fromhex(r['reserve_vote_hex'])),
+                    'publish_vote_sha256':sha(self.recipe.staged['api-'+r['operator']+'-publish_vote.bin'])}
+                    for r in pre['members']}}
+            inspected(value,self.freeze,expected,{'height':self.inclusion['signed_height'],
+                'root_hex':self.inclusion['root_hex'],'tree_size':self.inclusion['tree_size']})
+            need({r['operator']:r['height'] for r in value['validators']}
+                 == self.stages['stopped-history']['heights'], 'F01_COORDINATOR_ACTUAL_STOPPED_HEIGHTS')
+
+    def execute(self):
+        with self.stage('seed',min(S.PLAN['work_deadline_ns'],S.now_ns()+120*NS)):
+            S.fresh_run(self.run);self.phases.create_marker(self.run)
+            self.stages['seed'] = self.fixture.invoke('seed',S.CALL_DEADLINE_NS)[2]
+            self.run = self.fixture.run
+        self.net_fds,self.user_fd = topology(self.holders,self.descriptors)
+        before = {r:S.call(h,'snapshot',S.remaining(15))['snapshot'] for r,h in self.holders.items()}
+        self.forwarders = S.forwarders_start(before,self.net_fds,self.user_fd)
+        self.arm = self.recipe.arm(self.fixture);self.times = schedule(self.arm)
+        self.ledger = OracleLedger(self.freeze,self.arm)
+        self.endpoints = {r['operator_id']:r for r in S.PLAN['routes']['roster']}
+        self.client = ReadOnlyClient(self.phases,self.holders['client'],self.net_fds['client'],self.user_fd)
+        with self.stage('startup',self.times['ready']):
+            for op in self.run.manifest['validators']:
+                S.start_daemon(self.run,op,'node',self.net_fds[op['operator_id']],self.user_fd,self.items)
+            self.pre_engine()
+            for op in self.run.manifest['validators']:
+                S.start_daemon(self.run,op,'engine',self.net_fds[op['operator_id']],self.user_fd,self.items)
+            self.stages['ready'] = self.ready()
+            requests = self.recipe.begin_live(self.client)
+            for address,body in requests[:4]:self.client.request(address,body,deadline_ns=self.times['ready'])
+        with self.stage('baseline',self.times['artifacts']):
+            for address,body in requests[4:]:self.client.request(address,body,deadline_ns=self.times['artifacts'])
+            self.recipe.stage_baseline()
+            self.fixture.invoke('verify-live',self.times['artifacts'],observation='baseline')
+            self.recipe.seal(self.parent())
+        with self.stage('formation',self.times['formed']):
+            self.formation = self.recipe.formation(self.parent());self.formation.invoke()
+            receipt = S.read(self.recipe.root/'receipt.bin',65536)
+            former_new_file(S,self.fixture.directory/'formed-receipt.bin',receipt)
+        self.ledger.formed(self.formation.complete,self.formation.result,sha(receipt),
+            {r:h['height'] for r,h in self.health(self.times['u-0']).items()},S.now_ns(),
+            result_raw=S.read(self.recipe.root/'former-result.json',MAX_RECORD))
+        self.actions = self.action_plan()
+        for index,step in enumerate(STEPS[:4]):
+            until = self.times[step]+24*NS
+            self.wait(self.times[step],self.times[step]+NS)
+            with self.stage(step,until):
+                self.check();admission = self.actions.invoke(step)
+                observations = self.await_stall(index,until)
+                absences = self.live_artifacts(step,until)
+                self.fixture.invoke('verify-live',until,observation=step)
+                self.ledger.u_observed(index,admission,observations,absences,S.now_ns())
+        with self.stage('empty-prefix',self.times['pre_release']):
+            self.live_artifacts('pre-release',self.times['pre_release'])
+            self.fixture.invoke('verify-live',self.times['pre_release'],observation='pre-release')
+            h = min(v['height'] for v in self.health(self.times['pre_release']).values())
+            need(h >= self.ledger.formation_height+2, 'F01_COORDINATOR_EMPTY_PROGRESS')
+            self.history_prefix('signed-empty-history',dict.fromkeys(ROLES,h),self.times['pre_release'])
+            v,raw,record = self.fixture.invoke('verify-empty-prefixes',self.times['pre_release'],
+                formation_height=self.ledger.formation_height,signed_height=h,receipt_sha256=sha(receipt))
+            self.ledger.pre_release(v,record,S.now_ns(),result_raw=raw)
+        self.wait(self.times['release'],self.times['release']+NS)
+        with self.stage('release',self.times['release_complete']):
+            need(self.ledger.release_allowed(S.now_ns()) == sha(receipt), 'F01_COORDINATOR_RELEASE_BYTES')
+            self.ledger.released(self.actions.invoke('release'))
+        with self.stage('inclusion',self.times['inclusion']):
+            directory = self.fixture.directory/'inclusion';directory.mkdir(mode=0o700)
+            pending = set(ROLES);origin = S.now_ns();height = None
+            for index in range(16):
+                self.wait(origin+index*2*NS,self.times['inclusion'])
+                for role in sorted(pending):
+                    body = {'operation':'get_artifact','tx_id_hex':self.fixture.seed['tx_id_hex'],'kind':'receipt'}
+                    value,_ = self.query(role,body,self.times['inclusion'])
+                    if value['ok'] is False:absence(value);continue
+                    need(coordinator_artifact(value,body) == receipt, 'F01_COORDINATOR_RECEIPT_CHANGED')
+                    former_new_file(S,directory/f'api-{role}-receipt.bin',receipt);pending.remove(role)
+                if not pending:
+                    positions = []
+                    for role in ROLES:
+                        status,_ = self.data(role,{'operation':'get_payment_status',
+                            'tx_id_hex':self.fixture.seed['tx_id_hex']},self.times['inclusion'])
+                        fields(status,'tx_id_hex status receipt_b64 checkpoint_height last_error')
+                        need(status['tx_id_hex'] == self.fixture.seed['tx_id_hex'], 'F01_COORDINATOR_INCLUDED_TX')
+                        if status['checkpoint_height'] is not None:
+                            need(integer(status['checkpoint_height'],1,4096)
+                                 and coordinator_b64(status['receipt_b64'],65536) == receipt,
+                                 'F01_COORDINATOR_INCLUDED_LOCATION')
+                            positions.append(status['checkpoint_height'])
+                    if len(positions) == 4:
+                        heights = self.health(self.times['inclusion'])
+                        candidate = min(v['height'] for v in heights.values())
+                        if candidate >= max(positions):height = candidate;break
+            need(not pending and height is not None, 'F01_COORDINATOR_RECEIPT_POLL_BOUND')
+            self.history_prefix('signed-history',dict.fromkeys(ROLES,height),self.times['inclusion'])
+            self.inclusion,_,_ = self.fixture.invoke('verify-inclusion',self.times['inclusion'],
+                signed_height=height,receipt_sha256=sha(receipt))
+        with self.stage('recipient',self.times['recipient']):
+            self.stages['recipient'] = self.receive(self.times['recipient'])
+        # Separate ordinary retained generator commands, in addition to the
+        # fixture's native verification. Prefix height is never relabelled as stopped height.
+        with self.stage('replay',self.times['replay']):
+            self.stages['four-signed-replays'] = self.replay_four(self.times['replay'])
+        with self.stage('live-tail',self.times['replay']):
+            self.capture_live_tail(self.times['replay'])
+        with self.stage('stop-engines',self.times['native_stop']):
+            self.check();self.stop_group('engine',min(self.times['native_stop'],S.now_ns()+12*NS))
+            heights = self.health(self.times['native_stop'],ready=False)
+            self.history_prefix('stopped-history',{r:h['height'] for r,h in heights.items()},self.times['native_stop'])
+            self.stop_group('node',min(self.times['native_stop'],S.now_ns()+12*NS))
+            self.stopped = True
+            self.client.close(self.times['native_stop'])
+        with self.stage('inspect',self.times['inspect']):
+            self.inspection,_,_ = self.fixture.invoke('inspect-stopped',self.times['inspect'],
+                signed_height=height,receipt_sha256=sha(receipt))
+        return {'schema':'cec-formed-collected-native-v1','status':'COLLECTED_NATIVE_REQUIRES_OFFLINE_EXPORT_PRIVACY',
+            **{k:self.freeze[k] for k in ('run_id','manifest_sha256','config_hash_hex','profile_id_hex',
+                'genesis_sha256','runtime_plan_sha256','controller_sha256')},
+            'fixture_commands':{k:sha(v['record']) for k,v in self.fixture.completed.items()},
+            'transport':{'artifact_calls':self.client.artifacts,'control_calls':self.client.controls,
+                'response_bytes':self.client.retained,'unique_history_bytes':self.history_bytes,
+                'copied_history_bytes':self.history_staged_bytes},
+            'arm_ns':self.arm,'deadlines':self.times,'signed_height':height,
+            'stopped_heights':{r['operator']:r['height'] for r in self.inspection['validators']},
+            'stages':self.stages,'oracle':self.ledger.rows,'inspection':self.inspection,
+            'export':'NOT_RUN','privacy_scan':'NOT_RUN'}
+
+
+def coordinator_replay(value, inclusion, checkpoint, genesis):
+    fields(value,'status height state_hash_hex root_hex tree_size spent_count issued_atomic burned_atomic '
+        'native_tip_hex verified_blocks engine_genesis_sha256')
+    need(value['status'] == 'VERIFIED_SIGNED_FULL_REPLAY' and type(value['height']) is int
+         and value['height'] == inclusion['signed_height']
+         and type(value['verified_blocks']) is int and value['verified_blocks'] == value['height']
+         and value['engine_genesis_sha256'] == genesis
+         and value['root_hex'] == inclusion['root_hex'] == checkpoint['root_hex']
+         and type(value['tree_size']) is int and value['tree_size'] == inclusion['tree_size'] == checkpoint['tree_size'] == 4
+         and value['state_hash_hex'] == checkpoint['state_hash_hex']
+         and value['native_tip_hex'] == checkpoint['engine_block_hash_hex']
+         and all(digest(value[k]) for k in ('root_hex','state_hash_hex','native_tip_hex','engine_genesis_sha256'))
+         and integer(value['spent_count'],0,2**64-1)
+         # cec_lab::replay emits ledger u128 totals as canonical decimal strings.
+         and all(type(value[k]) is str and re.fullmatch(r'0|[1-9][0-9]{0,38}',value[k])
+                 and int(value[k]) < 2**128 for k in ('issued_atomic','burned_atomic')),
+         'F01_COORDINATOR_SIGNED_REPLAY')
+    return value
+
+
+def coordinator_b64(value, maximum):
+    need(type(value) is str and len(value) <= 2*maximum, 'F01_COORDINATOR_BASE64')
+    try:raw = base64.b64decode(value,validate=True)
+    except (ValueError,TypeError):raise Failure('F01_COORDINATOR_BASE64') from None
+    need(0 < len(raw) <= maximum and base64.b64encode(raw).decode() == value, 'F01_COORDINATOR_BASE64')
+    return raw
+
+
+def coordinator_artifact(value, body):
+    need(value['ok'] is True and value['code'] is None, 'F01_COORDINATOR_ARTIFACT')
+    data = value['data'];fields(data,'tx_id_hex kind artifact_b64')
+    need(data['tx_id_hex'] == body['tx_id_hex'] and data['kind'] == body['kind'], 'F01_COORDINATOR_ARTIFACT_CONTEXT')
+    return coordinator_b64(data['artifact_b64'],65536)
+
+
+def native_terminal(item):
+    """Native SIGTERM completion is distinct from an unsignalled helper exit."""
+    record = item['record'];row = item['native_record']
+    need(item['child'].returncode == 0 and type(item['child'].returncode) is int
+         and record.get('exit_code') == 0 and type(record.get('exit_code')) is int
+         and record.get('reaped') is True and record.get('identity_absent') is True
+         and record.get('parent_pid') == os.getpid() and record.get('pid') == item['child'].pid == row['pid']
+         and integer(record.get('start_ticks'),1) and str(record['start_ticks']) == row['start_ticks']
+         and record.get('label') == row['operator']+'-'+row['kind']
+         and record.get('actual_argv') == row['argv']
+         and not Path('/proc',str(item['child'].pid)).exists() and not record.get('cleanup_error')
+         and type(record.get('signals')) is list and len(record['signals']) == 1,
+         'F01_COORDINATOR_NATIVE_TERMINAL')
+    signal_row = record['signals'][0];fields(signal_row,'signal at_ns')
+    need(type(signal_row['signal']) is int and signal_row['signal'] == signal.SIGTERM
+         and integer(signal_row['at_ns'],1) and integer(record.get('terminal_observed_ns'),signal_row['at_ns']),
+         'F01_COORDINATOR_NATIVE_SIGNAL')
+    return (record['pid'],record['start_ticks'])
+
+
+def retained_native_attempts():
+    labels = {role+'-'+kind for role in ROLES for kind in ('node','engine')}
+    return [item for item in getattr(S,'OWNED',()) if item.get('record',{}).get('label') in labels]
+
+
+def native_start_observation():
+    items = retained_native_attempts()
+    return {'native_launch_attempted':bool(items),
+        'native_started':True if any('native_record' in item for item in items) else None if items else False}
+
+
+def compose_topology(entry, namespace, freeze):
+    """Actual fixed coordinator; terminal collection still requires offline acceptance."""
+    holders,descriptors,primary,phases,coordinator = {},[],None,None,None
+    collected = None
     final = {'schema':'cec-formed-entry-closeout-v1','status':'FAIL','native_started':False,'secondary_failures':[]}
     try:
         authority = {'schema':'cec-formed-entry-authority-v1','process':entry['process'],'clock':entry['clock'],
@@ -2327,16 +2990,24 @@ def compose_topology(entry, namespace, freeze):
         S.new_file(S.DIRECTORY/'formed-freeze.json',encoded(freeze),0o400)
         phases = FormedPhases(Path(S.PLAN['input']['run']))
         phases.__enter__()
-        fixture = FixtureStages(freeze,phases)
-        phases.create_marker(fixture.run)
-        value,raw,record = fixture.invoke('seed',min(S.PLAN['work_deadline_ns'],S.now_ns()+120*NS))
-        final['seed'] = {'result':value,'result_sha256':sha(raw),'command':record}
-        topology(holders,descriptors)
-        raise Failure('F01_QUALIFIED_READONLY_NAMESPACE_TRANSPORT_REQUIRED')
+        coordinator = NativeCoordinator(freeze,phases,holders,descriptors)
+        collected = coordinator.execute()
     except BaseException as error:
         primary = error
     finally:
         S.begin_cleanup()
+        if coordinator is not None:
+            final.update(native_start_observation())
+            # All closures are attempted; forwarding remains live through native stop.
+            if coordinator.client is not None:
+                try:coordinator.client.close(min(S.PLAN['stop_deadline_ns'],S.now_ns()+3*NS))
+                except BaseException as error:primary = secondary(primary,error)
+            if retained_native_attempts() and not coordinator.stopped:
+                try:S.daemon_stop(coordinator.run,coordinator.items,strict=False)
+                except BaseException as error:primary = secondary(primary,error)
+            if coordinator.forwarders:
+                try:final['forwarders'] = S.forwarders_stop(coordinator.forwarders)
+                except BaseException as error:primary = secondary(primary,error)
         try:
             final['children'] = S.close_all()
             need(all(r.get('reaped') and r.get('identity_absent') and not r.get('cleanup_error')
@@ -2345,8 +3016,8 @@ def compose_topology(entry, namespace, freeze):
             primary = secondary(primary,error)
             final['secondary_failures'].append('CHILD_CLOSEOUT_FAILED')
         try:
-            # This entry-only topology has fewer than the existing1024 census
-            # bound. Do not widen it to pretend the full1536-child case ran.
+            # Fixed persistent transport and helper calls stay below the
+            # existing1024 census cap; all actual retained identities are joined.
             final['whole_tree'] = S.closed_census(os.getpid())
         except BaseException as error:
             primary = secondary(primary,error)
@@ -2371,12 +3042,19 @@ def compose_topology(entry, namespace, freeze):
                 final['secondary_failures'].append('PHASE_CLOSEOUT_FAILED')
             final['phase_close_failures'] = phases.close_failures
         try:
+            if primary is None and collected is not None:
+                need(S.now_ns() < coordinator.times['closed'], 'F01_COORDINATOR_CLOSE_DEADLINE')
+                final['status'] = 'CLOSED_NATIVE_COLLECTION'
             S.save('formed-entry-closeout-private.json',final)
         except BaseException as error:
             primary = secondary(primary,error)
     if primary is not None:
         raise primary
-    raise Failure('F01_ENTRY_CANNOT_CLAIM_NATIVE_SUCCESS')
+    need(collected is not None, 'F01_ENTRY_CANNOT_CLAIM_NATIVE_SUCCESS')
+    collected['closeout_sha256'] = sha(S.read(S.DIRECTORY/'formed-entry-closeout-private.json',S.RESULT_LIMIT))
+    S.new_file(S.DIRECTORY/'formed-collected-native.json',S.encoded(collected))
+    need(S.now_ns() < coordinator.times['closed'], 'F01_COORDINATOR_CLOSE_DEADLINE')
+    return collected
 
 
 def native_entry(args):
@@ -2439,14 +3117,16 @@ def main():
 
 def entrypoint():
     try:
-        return main()
+        main()
+        return 0
     except Exception as error:
         # Fixed class plus enumerated codes only; arbitrary payloads stay private.
         known = {'F01_GENUINE_STOPPED_INSPECTOR_NOT_QUALIFIED','F01_REPAIRED_CLIENT_NOT_QUALIFIED',
                  'F01_ENTRY_SOURCES_NOT_QUALIFIED','F01_FIXTURE_FORMER_ORCHESTRATION_NOT_IMPLEMENTED'}
         code = str(error) if type(error) is Failure and str(error) in known else 'F01_ENTRY_REFUSED'
-        print(json.dumps({'schema':'cec-formed-withholding-controller-refusal-v1','status':'BLOCKED',
-                          'code':code,'native_started':False}),file=sys.stderr)
+        print(json.dumps({'schema':'cec-formed-withholding-controller-refusal-v1',
+                          'status':'FAIL' if retained_native_attempts() else 'BLOCKED',
+                          'code':code,**native_start_observation()}),file=sys.stderr)
         return 1
 
 
