@@ -61,6 +61,42 @@ class FormerTests(unittest.TestCase):
             b'<... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 102\n')
         F.formation_trace(traces,101,argv,H(2))
 
+    def test_observer_runtime_preemption_binds_both_thread_group_members(self):
+        traces,argv = trace_fixture()
+        traces[102] = traces[102].replace(b'exit_group(0)',
+            b'tgkill(102, 103, SIGURG) = 0\nexit_group(0)')
+        traces[103] = b'tgkill(102, 102, SIGURG) = 0\n'+traces[103]
+        result = F.formation_trace(traces,101,argv,H(2))
+        self.assertEqual(result['projection']['files'],{str(k):F.sha(v) for k,v in traces.items()})
+
+    def test_preemption_accepts_threads_created_by_other_observer_threads(self):
+        traces,argv = trace_fixture()
+        traces[103] = (b'clone(child_stack=0xabc, flags=CLONE_VM|CLONE_THREAD) = 104\n'
+                       b'tgkill(102, 104, SIGURG) = 0\n'+traces[103])
+        traces[104] = b'tgkill(102, 103, SIGURG) = 0\nexit(0) = ?\n+++ exited with 0 +++\n'
+        F.formation_trace(traces,101,argv,H(2))
+
+    def test_preemption_rejects_wrong_signal_return_or_unobserved_members(self):
+        for extra in (b'tgkill(102, 103, SIGUSR1) = 0\n',
+                      b'tgkill(102, 103, SIGKILL) = 0\n',
+                      b'tgkill(102, 103, SIGURG) = -1 EPERM (Operation not permitted)\n',
+                      b'tgkill(102, 999, SIGURG) = 0\n',
+                      b'tgkill(999, 103, SIGURG) = 0\n',
+                      b'tgkill(103, 103, SIGURG) = 0\n',
+                      b'tgkill(101, 101, SIGURG) = 0\n'):
+            traces,argv = trace_fixture();traces[103] = extra+traces[103]
+            with self.subTest(extra=extra),self.assertRaises(F.Failure):
+                F.formation_trace(traces,101,argv,H(2))
+
+    def test_preemption_cannot_cross_former_observer_process_boundary(self):
+        traces,argv = trace_fixture()
+        traces[101] = traces[101].replace(b'exit_group(0)',
+            b'tgkill(102, 103, SIGURG) = 0\nexit_group(0)')
+        with self.assertRaises(F.Failure):F.formation_trace(traces,101,argv,H(2))
+        traces,argv = trace_fixture()
+        traces[103] = b'tgkill(102, 101, SIGURG) = 0\n'+traces[103]
+        with self.assertRaises(F.Failure):F.formation_trace(traces,101,argv,H(2))
+
     def test_unknown_or_failed_exec_is_not_an_observer(self):
         for old,new in ((b'/proc/self/fd/8',b'/public/not-observer'),(b') = 0\n',b') = -1 EACCES (Permission denied)\n')):
             traces,argv = trace_fixture();traces[102] = traces[102].replace(old,new,1)
@@ -271,6 +307,6 @@ class FormerTests(unittest.TestCase):
 
 if __name__ == '__main__':
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(FormerTests)
-    assert suite.countTestCases() == 21
+    assert suite.countTestCases() == 25
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(0 if result.wasSuccessful() and not result.skipped else 1)
