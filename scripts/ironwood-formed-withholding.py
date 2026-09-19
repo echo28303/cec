@@ -467,8 +467,8 @@ def formation_trace(traces, former_pid, argv, genesis_sha):
          and sum(len(raw) for raw in traces.values()) <= MAX_FORMER_TRACE_BYTES,
          'F01_TRACE_CENSUS')
     records = {pid:trace_records(raw) for pid,raw in traces.items()}
-    edges,execs,exits,waits = {},{}, {},[]
-    allowed = {'clone','clone3','fork','vfork','execve','wait4','exit','exit_group'}
+    edges,execs,exits,waits,preemptions = {},{}, {},[],[]
+    allowed = {'clone','clone3','fork','vfork','execve','wait4','exit','exit_group','tgkill'}
     for pid,rows in records.items():
         for line,raw in rows:
             if line.startswith('+++'):
@@ -503,6 +503,13 @@ def formation_trace(traces, former_pid, argv, genesis_sha):
                     need(pending is not None or interrupted is not None, 'F01_TRACE_OBSERVER_WAIT')
             elif call[1] in ('exit','exit_group'):
                 need(re.fullmatch(r'exit(?:_group)?\(0\) = \?',line) is not None, 'F01_TRACE_EXIT_CALL')
+            elif call[1] == 'tgkill':
+                # The locked Go observer uses SIGURG for asynchronous thread
+                # preemption. Authenticate its members after the complete
+                # clone graph is known; this is never exit or wait evidence.
+                preempt = re.fullmatch(r'tgkill\(([1-9][0-9]*), ([1-9][0-9]*), SIGURG\) = 0',line)
+                need(preempt is not None, 'F01_TRACE_PREEMPTION')
+                preemptions.append((pid,int(preempt[1]),int(preempt[2])))
     need(set(exits) == set(traces) and set(edges) == set(traces)-{former_pid}, 'F01_TRACE_COMPLETE_TREE')
     for pid in edges:
         seen = set()
@@ -518,6 +525,13 @@ def formation_trace(traces, former_pid, argv, genesis_sha):
          and re.fullmatch(r'/proc/'+str(former_pid)+r'/fd/(?:[3-9]|[1-9][0-9]+)',args[3]) is not None
          and args[4:] == ['--genesis-sha256',genesis_sha]
          and edges[observer_pid] == (former_pid,False), 'F01_TRACE_OBSERVER_LINEAGE')
+    def thread_group(pid):
+        while pid in edges and edges[pid][1]:
+            pid = edges[pid][0]
+        return pid
+    observer_members = {pid for pid in traces if thread_group(pid) == observer_pid}
+    need(all(group == observer_pid and sender in observer_members and target in observer_members
+             for sender,group,target in preemptions), 'F01_TRACE_PREEMPTION_LINEAGE')
     observer_waits = [row for row in waits if row[:2] == (former_pid,observer_pid)]
     need(len(observer_waits) == 1, 'F01_TRACE_OBSERVER_WAIT')
     # All other descendants are threads in those two genuine process trees.
