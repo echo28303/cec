@@ -22,7 +22,14 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
-SUPPORT = ROOT.parent / 'cec-support'
+_PROJECT_PARENTS = [parent for parent in (ROOT.parent, ROOT.parents[1])
+                    if (parent / 'CEC-v0-Specification-Pack').is_dir()
+                    and (parent / 'cec-support').is_dir()
+                    and (parent / 'IMPLEMENTATION_PROMPT.md').is_file()]
+if len(_PROJECT_PARENTS) != 1:
+    raise ValueError('CEC_PROJECT_PARENT')
+PROJECT_PARENT = _PROJECT_PARENTS[0]
+SUPPORT = PROJECT_PARENT / 'cec-support'
 PINS = {
     'supervisor': ('scripts/cec-bench-concurrent.py', '827c35433708eba6b5acb820fce1e18a7fb9306e31bf2243b8cbafbe226254c7'),
     'network': ('scripts/cec-bench-network.py', '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec'),
@@ -96,6 +103,38 @@ S, A, H, L, E, M, C, N, V, D = [module(name) for name in PINS]
 require, Failure = H.require, H.Invalid
 keys, integer, boolean, digest_value, sequence = H.keys, H.integer, H.boolean, H.digest_value, H.sequence
 encode, sha = H.encode, H.sha
+# Imported helpers resolve their repository source from this worktree, while
+# non-build inputs and outputs remain in the canonical project parent.
+S.SUPPORT = SUPPORT
+E.SUPPORT = SUPPORT
+H.SCHEMA = PROJECT_PARENT / 'CEC-v0-Specification-Pack/schemas/benchmark-result.schema.json'
+FIXED_CODE_SOURCE_PINS = {
+    'crates/cec-wallet/src/cli.rs': 'd6e068df321785e90cb5d27b9497f0902b3cb8ca28bd6dc491aa6d6b9f372e41',
+    'crates/cec-wallet/src/lib.rs': 'e6505bccfe4ba0e577ba61035ad5ee1eb9c4ff6503cf83a1bbab54b8c9490c52',
+    'crates/cec-api/src/lib.rs': '160503567c4499c0488405b27e6deb415bacd7bb0744495b294f5cc3600c3df8',
+}
+for relative, wanted in FIXED_CODE_SOURCE_PINS.items():
+    S.reviewed_source(ROOT / relative, wanted)
+
+# Exact Display strings from the pinned CliError, WalletError and cec_api::Code
+# enums above. This is intentionally not an uppercase-pattern allowlist.
+FIXED_WALLET_ERROR_CODES = frozenset('''
+INVALID_WALLET_COMMAND INVALID_WALLET_CONFIGURATION INVALID_TRUSTED_GENESIS_OR_PROFILE
+INVALID_SIGNED_CHECKPOINT_HISTORY INVALID_REMOTE_EVIDENCE LOCAL_WALLET_RESOURCE_LIMIT
+WALLET_IO_ERROR INVALID_CEC_ADDRESS WRONG_NETWORK_OR_PROFILE INVALID_WALLET_ARTIFACT
+WALLET_NOT_SYNCHRONIZED UNVERIFIED_OR_REWOUND_HISTORY INVALID_RECEIPT
+RECIPIENT_OR_AMOUNT_MISMATCH NATIVE_CRYPTOGRAPHY_FAILED INVALID_NOTE_COMMITMENT_OR_OWNERSHIP
+INSUFFICIENT_SPENDABLE_NOTES CHECKPOINTED_CONSOLIDATION_REQUIRED ARITHMETIC_OVERFLOW
+PRIVATE_FILE_PERMISSIONS_REQUIRED WALLET_ALREADY_OPEN AGE_ENCRYPTION_ERROR
+MISSING_OR_STALE_OPERATION_JOURNAL PERSISTENCE_UNCERTAIN_REOPEN_REQUIRED
+OS_ENTROPY_UNAVAILABLE UNKNOWN_OUTGOING_OPERATION MALFORMED WRONG_NETWORK WRONG_PROFILE
+WRONG_EPOCH INVALID_PROOF INVALID_AUTHORIZATION INVALID_FEE DUPLICATE_NULLIFIER
+UNKNOWN_ANCHOR ALREADY_CHECKPOINTED RESERVATION_CONFLICT CERTIFIED_CONFLICT BUSY
+CAPACITY_EXHAUSTED STORAGE_FAILURE SAFETY_HALT INVALID_CERTIFICATE NOT_FOUND UNAVAILABLE
+NOT_READY FAST_PATH_DISABLED LOCAL_AUTH_REQUIRED
+'''.split())
+DIAGNOSTIC_CLASSIFICATIONS = frozenset(
+    ('NONE', 'VERIFIED_FIXED_CODE', 'REDACTED_UNRECOGNIZED', 'MISSING_FIXED_CODE'))
 ROLES = ('scheduler', 'issuer', 'history', 'recipient')
 PAYLOADS = {'benchmark-result.json', 'companion.json', 'identity.json', 'experiment-report.md',
             'trace.json', 'setup.json', 'resources.json', *(role + '.jsonl' for role in ROLES)}
@@ -182,10 +221,44 @@ def label(value, choices):
 
 def command(value):
     H.validate_command(value)
-    # Arbitrary error text never propagates. The complete record remains in the
-    # private original; occurrence, outcome and fixed role failure codes remain.
-    return {key: value[key] for key in ('schema', 'clock', 'command', 'succeeded', 'tx_id_hex', 'offsets_ns')} | {
-        'error_recorded': value['error_code'] is not None}
+    error = value['error_code']
+    require(not value['succeeded'] or error is None, 'COMMAND_SUCCESS_ERROR_MISMATCH')
+    if value['succeeded']:
+        classification, fixed = 'NONE', None
+    elif error is None:
+        classification, fixed = 'MISSING_FIXED_CODE', None
+    elif error in FIXED_WALLET_ERROR_CODES:
+        classification, fixed = 'VERIFIED_FIXED_CODE', error
+    else:
+        # Preserve occurrence while ensuring arbitrary strings, paths, keys,
+        # values, witnesses and raw/debug response text never propagate.
+        classification, fixed = 'REDACTED_UNRECOGNIZED', None
+    offsets = value['offsets_ns']
+    observed = [(at, index, name) for index, name in enumerate(H.COMMAND_STAGES)
+                if name != 'command_finished' and (at := offsets[name]) is not None]
+    last = None
+    if observed:
+        at, _, name = max(observed)
+        last = {'name': name, 'offset_ns': at}
+    require(classification in DIAGNOSTIC_CLASSIFICATIONS, 'COMMAND_DIAGNOSTIC_CLASSIFICATION')
+    return {key: value[key] for key in ('clock', 'command', 'succeeded', 'tx_id_hex', 'offsets_ns')} | {
+        'schema': 'cec-sanitized-wallet-command-timings-v1',
+        'error_recorded': error is not None,
+        'failure_diagnostic': {
+            'classification': classification,
+            'error_code': fixed,
+            'last_stage': last,
+        },
+    }
+
+
+def safe_actions(actions):
+    """Retain the existing sequential projection plus bounded commands."""
+    projected = H.safe_actions(actions)
+    require(len(projected) == len(actions), 'SAFE_ACTION_CENSUS')
+    for source, target in zip(actions, projected, strict=True):
+        target['commands'] = [command(item) for item in sequence(source['commands'], 8)]
+    return projected
 
 
 def bracket(value):
@@ -364,7 +437,7 @@ def setup_projection(value, trace):
         else:
             rows.append(command(item))
     require(len(prepared) == (population if trace['kind'] == 'consensus_only' else 0), 'PREGENERATION_POPULATION')
-    return {'schema': 'cec-concurrent-sanitized-setup-v1', 'clock': value['clock'], 'warmup_actions': H.safe_actions(actions[:1]),
+    return {'schema': 'cec-concurrent-sanitized-setup-v2', 'clock': value['clock'], 'warmup_actions': safe_actions(actions[:1]),
         'unstarted_measured_count': population, 'initial_empty_recipient_count': population + 1, 'setup_commands': rows,
         'consensus_only_preparation': prepared, 'scope': 'Excluded from measured arrivals; no addresses, amounts or request/config paths.'}
 
@@ -1279,7 +1352,7 @@ def report(result, companion):
         'This projection performs no native verification. Private candidate: actual non-wallet and ' + privacy + ' remain separate requirements.\n\n'
         '## Interpretation\n\n' + interpretation + ' No steady-state throughput, formal comparison, physical network cost, per-note disk-write or A5 conclusion. '
         'Shared observation phases are not a matched recipient-verification primitive. All explicit limitations remain in the result and companion.\n\n'
-        '## Artifacts\n\nThe exact11 payload files are hashed in files-sha256.json. Sanitized journals retain every recorded role event; free CLI diagnostic text is represented only by occurrence. '
+        '## Artifacts\n\nThe exact11 payload files are hashed in files-sha256.json. Sanitized journals retain every recorded role event; source-pinned fixed CLI codes and the last observed pre-terminal command stage are retained, while arbitrary diagnostic text is represented only by occurrence and a redaction classification. '
         'No wallet key, request, address, amount, memo, plaintext note or private witness is selected. Originals and earlier candidates remain unchanged.\n').encode('ascii')
 
 
@@ -1311,7 +1384,7 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
         'role_sequences', 'completed_roles', 'journal_event_count', 'journal_deliveries')}
     keys(trace['role_recorded_ns'], ROLES)
     safe_trace['role_recorded_ns'] = {role: integer(trace['role_recorded_ns'][role]) for role in ROLES}
-    safe_trace['schema'] = 'cec-concurrent-sanitized-trace-v1'
+    safe_trace['schema'] = 'cec-concurrent-sanitized-trace-v2'
     safe_trace['source_schema'] = trace['schema']
     population = len(trace['actions'])
     safe_trace['actions'] = [action(row, trace['mode'], population) for row in trace['actions']]
@@ -1354,7 +1427,7 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
         storage_inputs=inputs)
     result, companion = aggregate(safe_trace, setup, resources, run.manifest)
     H.validate_original(result)
-    template = ROOT.parent / 'CEC-v0-Specification-Pack/templates/experiment-report.md'
+    template = PROJECT_PARENT / 'CEC-v0-Specification-Pack/templates/experiment-report.md'
     require(S.sha(template) == TEMPLATE_SHA, 'ORIGINAL_TEMPLATE_CHANGED')
     hashes.update(driver_trace=S.sha(trace_path), driver_summary=S.sha(directory / 'driver/summary.json'),
                   setup_trace=S.sha(setup_path), resources=S.sha(resource_path))
@@ -1415,11 +1488,10 @@ def sequential_aggregate(trace, resources, manifest, *, drain=None):
             'wire_bytes': None, 'logical_retained_bytes': None, 'physical_storage_bytes': None},
         'limitations': limitations, 'evidence_paths': sorted(SEQUENTIAL_PAYLOADS - {'benchmark-result.json'})}
     safe = {key: trace[key] for key in ('state', 'clock', 'run_id', 'run_manifest_sha256', 'mode', 'provenance', 'bounds')}
-    safe.update(schema='cec-sequential-sanitized-trace-v1', source_schema=trace['schema'],
-        actions=H.safe_actions(trace['actions']), initial_empty_wallet_checks=trace['initial_empty_wallet_checks'],
-        setup_commands=[{key: item[key] for key in ('command', 'succeeded', 'tx_id_hex', 'offsets_ns')}
-                        for item in trace['setup_commands']],
-        scope='Allowlisted native E2E trace after strict validation; private request/config paths and diagnostic text are excluded.')
+    safe.update(schema='cec-sequential-sanitized-trace-v2', source_schema=trace['schema'],
+        actions=safe_actions(trace['actions']), initial_empty_wallet_checks=trace['initial_empty_wallet_checks'],
+        setup_commands=[command(item) for item in trace['setup_commands']],
+        scope='Allowlisted native E2E trace after strict validation; source-pinned fixed command codes and the last observed pre-terminal stage are retained, while private request/config paths and arbitrary diagnostic text are excluded.')
     companion = {'schema': 'cec-sequential-namespace-summary-v1', 'status': 'PASS', 'kind': 'real_wallet',
         **{key: manifest[key] for key in ('run_id', 'mode', 'config_hash_hex', 'profile_id_hex', 'engine_genesis_sha256')},
         'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING', 'quantile_method': 'nearest_rank',
@@ -1542,7 +1614,7 @@ def sequential_candidate_bundle(run, directory, supervisor, freezes, hashes):
     resources = resource_projection(raw_resources, supervisor, run.manifest, storage_inputs=inputs)
     result, companion, safe = sequential_aggregate(trace, resources, run.manifest, drain=drain)
     H.validate_original(result)
-    template = ROOT.parent / 'CEC-v0-Specification-Pack/templates/experiment-report.md'
+    template = PROJECT_PARENT / 'CEC-v0-Specification-Pack/templates/experiment-report.md'
     require(S.sha(template) == TEMPLATE_SHA, 'ORIGINAL_TEMPLATE_CHANGED')
     hashes.update(driver_trace=trace_digest, resources=resource_digest)
     if drain is not None:

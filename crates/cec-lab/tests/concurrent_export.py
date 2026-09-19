@@ -422,18 +422,21 @@ class ConcurrentExport(unittest.TestCase):
                         self.assertEqual(len(original), len(projected))
                         self.assertEqual([X.H.parse(row)['event']['event'] for row in original],
                                          [X.H.parse(row)['event']['event'] for row in projected])
-                    self.assertEqual(X.H.parse(bundle['trace.json'])['schema'], 'cec-concurrent-sanitized-trace-v1')
+                    self.assertEqual(X.H.parse(bundle['trace.json'])['schema'], 'cec-concurrent-sanitized-trace-v2')
+                    self.assertEqual(X.H.parse(bundle['setup.json'])['schema'], 'cec-concurrent-sanitized-setup-v2')
 
     def test_unknown_private_fields_and_free_diagnostic_text_never_project(self):
         row = self.fixture()[4]['actions'][0]
         row['private_request'] = 'PUBLIC_TEST_DISALLOWED_DATA'
         self.expect('OBJECT_FIELDS', X.action, row, 'cec')
         timing = F.command('send', 10, HASH)
+        timing['succeeded'] = False
         timing['error_code'] = 'PUBLIC_TEST_DISCARDED_DIAGNOSTIC'
         projected = X.command(timing)
         self.assertTrue(projected['error_recorded'])
         self.assertNotIn('PUBLIC_TEST_DISCARDED_DIAGNOSTIC', json.dumps(projected))
-        self.assertNotIn('error_code', projected)
+        self.assertEqual(projected['failure_diagnostic']['classification'], 'REDACTED_UNRECOGNIZED')
+        self.assertIsNone(projected['failure_diagnostic']['error_code'])
 
     def test_bounded_arrivals_keep_population_windows_and_complete_wallet_scan_groups(self):
         for mode, kind, count in [('cec', 'real_wallet', 3), ('bft-control', 'consensus_only', 15),
