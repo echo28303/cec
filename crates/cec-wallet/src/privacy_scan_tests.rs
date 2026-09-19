@@ -25,6 +25,9 @@ mod publication_namespace;
 #[path = "privacy_scan_collector_loss_namespace.rs"]
 mod collector_loss_namespace;
 
+#[path = "privacy_scan_formed_withholding_namespace.rs"]
+mod formed_withholding_namespace;
+
 #[path = "workload_value_tests.rs"]
 mod workload_values;
 
@@ -167,17 +170,26 @@ struct Inputs {
 }
 impl Inputs {
     fn load(path: &Path) -> ScanResult<Self> {
+        Ok(Self::load_scoped(path, false)?.0)
+    }
+    fn load_scoped(
+        path: &Path,
+        allow_formed: bool,
+    ) -> ScanResult<(Self, Option<formed_withholding_namespace::Authorization>)> {
         private(path, false)?;
         let plan_raw = Zeroizing::new(read(path, 64 * 1024)?);
         let plan_hash = Sha256::digest(plan_raw.as_slice()).into();
-        let (plan, publication_scope, namespace_scope, collector_scope) =
-            if let Some((plan, scope)) = collector_loss_namespace::parse_plan(&plan_raw)? {
-                (plan, None, None, Some(scope))
+        let (plan, publication_scope, namespace_scope, collector_scope, formed_scope) =
+            if let Some((plan, scope)) = formed_withholding_namespace::parse_plan(&plan_raw)? {
+                need(allow_formed, "F5_EXPLICIT_SCANNER_ONLY")?;
+                (plan, None, None, None, Some(scope))
+            } else if let Some((plan, scope)) = collector_loss_namespace::parse_plan(&plan_raw)? {
+                (plan, None, None, Some(scope), None)
             } else if let Some((plan, scope)) = publication_namespace::parse_plan(&plan_raw)? {
-                (plan, None, Some(scope), None)
+                (plan, None, Some(scope), None, None)
             } else {
                 let (plan, scope) = publication::parse_plan(&plan_raw)?;
-                (plan, scope, None, None)
+                (plan, scope, None, None, None)
             };
         need(
             !plan.wallets.is_empty() && plan.wallets.len() <= 16,
@@ -358,15 +370,25 @@ impl Inputs {
                 )
             })
             .transpose()?;
-        Ok(Self {
-            collector_loss,
-            namespace,
-            publication,
-            plan,
-            run_id,
-            manifest,
-            files,
-        })
+        let formed = formed_scope
+            .map(|scope| {
+                formed_withholding_namespace::Authorization::load(
+                    scope, &root, &plan, &manifest, path, plan_hash,
+                )
+            })
+            .transpose()?;
+        Ok((
+            Self {
+                collector_loss,
+                namespace,
+                publication,
+                plan,
+                run_id,
+                manifest,
+                files,
+            },
+            formed,
+        ))
     }
     fn pinned(&self, relative: &str, max: usize) -> ScanResult<Vec<u8>> {
         let path = self.plan.run_directory.join(relative);
@@ -695,7 +717,7 @@ struct PublicResult {
     publication_namespace_scope: Option<&'static str>,
 }
 fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
-    let inputs = Inputs::load(plan_path)?;
+    let (inputs, formed) = Inputs::load_scoped(plan_path, true)?;
     // Verify the selected public bytes before the native verifier reads any of
     // them. They are repeated by the later streaming matcher without reading
     // unlisted private run directories.
@@ -735,6 +757,11 @@ fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
         .map(VerifiedReplay::ledger)
         .unwrap_or_else(|| genesis.ledger());
     let mut matchers = Matchers::new();
+    if let Some(auth) = &formed {
+        auth.recheck()?;
+        auth.verify_values(ledger, &genesis.crypto())?;
+        auth.recheck()?;
+    }
     for source in &inputs.plan.wallets {
         wallet_matchers(&mut matchers, source, ledger, &genesis.crypto())?;
     }
@@ -757,13 +784,23 @@ fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
             "CL4_THREE_WALLET_COVERAGE",
         )?;
     }
+    if let Some(auth) = &formed {
+        wallet_matchers(&mut matchers, &auth.source, ledger, &genesis.crypto())?;
+        auth.recheck()?;
+        need(
+            matchers.coverage.get("wallet_zip32_seed").copied() == Some(3),
+            "F5_THREE_WALLET_COVERAGE",
+        )?;
+    }
     let mut result = PublicResult {
         publication_namespace_scope: inputs.namespace.as_ref().map(|_| "closed_publication_namespace_fixture_fork_wallet_pending_operations_and_owned_notes"),
         publication_fixture_scope: inputs
             .publication
             .as_ref()
             .map(|_| "closed_publication_fixture_fork_wallet_pending_operations_and_owned_notes"),
-        schema: if inputs.collector_loss.is_some() {
+        schema: if formed.is_some() {
+            "cec-wallet-privacy-scan-result-v5"
+        } else if inputs.collector_loss.is_some() {
             "cec-wallet-privacy-scan-result-v4"
         } else if inputs.namespace.is_some() {
             "cec-wallet-privacy-scan-result-v3"
@@ -834,7 +871,15 @@ fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
             .exclusions
             .push("prefork_encrypted_backup_not_separately_decrypted_bytes_held_unchanged");
     }
-    let bytes = if inputs.collector_loss.is_some() {
+    if let Some(auth) = &formed {
+        auth.recheck()?;
+        result
+            .exclusions
+            .push("prefork_encrypted_backup_not_separately_decrypted_bytes_held_unchanged");
+    }
+    let bytes = if formed.is_some() {
+        formed_withholding_namespace::encode_result(&result)?
+    } else if inputs.collector_loss.is_some() {
         collector_loss_namespace::encode_result(&result)?
     } else {
         check(serde_json::to_vec_pretty(&result), "PUBLIC_RESULT_ENCODING")?
@@ -898,6 +943,9 @@ fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
         return Err(error);
     }
     if let Some(auth) = &inputs.collector_loss {
+        auth.after_output(&mut result, &mut output)?;
+    }
+    if let Some(auth) = &formed {
         auth.after_output(&mut result, &mut output)?;
     }
     if let Some(index) = result.failed_public_file_index {
