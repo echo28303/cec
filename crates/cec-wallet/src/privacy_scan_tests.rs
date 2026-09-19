@@ -28,6 +28,9 @@ mod collector_loss_namespace;
 #[path = "workload_value_tests.rs"]
 mod workload_values;
 
+#[path = "dependent_workload_value_tests.rs"]
+mod dependent_workload_values;
+
 const MAX_FILE: usize = 64 * 1024 * 1024;
 const MAX_WALLET_CIPHER: usize = secret_store::MAX_SECRET_BYTES + 1024 * 1024;
 const MAX_TOTAL: u64 = 512 * 1024 * 1024;
