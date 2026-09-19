@@ -99,13 +99,16 @@ class EntryTests(unittest.TestCase):
 
     def test_partial_topology_cleanup_preserves_original_failure(self):
         original=F.Failure('PUBLIC_READINESS_REFUSED')
-        runtime=SimpleNamespace(PLAN={'plan_sha256':H(1),'resources':{}},DIRECTORY=Path('/public'),
+        runtime=SimpleNamespace(PLAN={'plan_sha256':H(1),'resources':{},'input':{'run':'/public/run'},
+            'work_deadline_ns':1000*F.NS},now_ns=lambda:1,DIRECTORY=Path('/public'),
             new_file=mock.Mock(),begin_cleanup=mock.Mock(),close_all=mock.Mock(return_value=[]),closed_census=mock.Mock(return_value={}),
             mod=lambda name:SimpleNamespace(checked_resources=lambda value:{'max_bytes':0}),save=mock.Mock())
         def partial(holders,descriptors):
             holders['v000']=object();descriptors.extend([10,11]);raise original
         with mock.patch.object(F,'S',runtime),mock.patch.object(F,'topology',side_effect=partial), \
+             mock.patch.object(F,'FormedPhases'),mock.patch.object(F,'FixtureStages') as fixture, \
              mock.patch.object(F.os,'close',side_effect=OSError('private exception text')) as close:
+            fixture.return_value.invoke.return_value=({},b'{}',{})
             with self.assertRaises(F.Failure) as raised:
                 F.compose_topology({'process':{},'clock':{},'cgroup':'public','controller_sha256':H(2)}, {}, {})
             self.assertIs(raised.exception,original)
@@ -116,11 +119,14 @@ class EntryTests(unittest.TestCase):
             self.assertFalse(result['native_started'])
 
     def test_completed_topology_still_refuses_missing_genuine_stages(self):
-        runtime=SimpleNamespace(PLAN={'plan_sha256':H(1),'resources':{}},DIRECTORY=Path('/public'),
+        runtime=SimpleNamespace(PLAN={'plan_sha256':H(1),'resources':{},'input':{'run':'/public/run'},
+            'work_deadline_ns':1000*F.NS},now_ns=lambda:1,DIRECTORY=Path('/public'),
             new_file=mock.Mock(),begin_cleanup=mock.Mock(),close_all=mock.Mock(return_value=[]),closed_census=mock.Mock(return_value={}),
             mod=lambda name:SimpleNamespace(checked_resources=lambda value:{}),save=mock.Mock())
-        with mock.patch.object(F,'S',runtime),mock.patch.object(F,'topology',return_value=({},1)):
-            with self.assertRaisesRegex(F.Failure,'F01_FIXTURE_FORMER_ORCHESTRATION_NOT_IMPLEMENTED'):
+        with mock.patch.object(F,'S',runtime),mock.patch.object(F,'topology',return_value=({},1)), \
+             mock.patch.object(F,'FormedPhases'),mock.patch.object(F,'FixtureStages') as fixture:
+            fixture.return_value.invoke.return_value=({},b'{}',{})
+            with self.assertRaisesRegex(F.Failure,'F01_QUALIFIED_READONLY_NAMESPACE_TRANSPORT_REQUIRED'):
                 F.compose_topology({'process':{},'clock':{},'cgroup':'public','controller_sha256':H(2)}, {}, {})
             self.assertEqual(runtime.save.call_args.args[1]['status'],'FAIL')
 

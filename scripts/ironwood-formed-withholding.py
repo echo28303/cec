@@ -13,6 +13,7 @@ as inclusion, reconstructs private votes or accepts arbitrary stage callbacks.
 from __future__ import annotations
 
 import base64
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -25,6 +26,7 @@ import stat
 import subprocess
 import sys
 import time
+import threading
 import types
 
 NS = 10**9
@@ -197,6 +199,125 @@ def absence(value):
          and value['ok'] is False, 'F01_RECEIPT_MUST_BE_ABSENT')
 
 
+def result_capture(raw, value, expected):
+    """Hash the helper's actual bytes, including its native JSON formatting."""
+    need(type(raw) is bytes and 0 < len(raw) <= 1024**2 and digest(expected)
+         and sha(raw) == expected, 'F01_RESULT_CAPTURE')
+    def pairs(rows):
+        result = {}
+        for key, item in rows:
+            need(key not in result, 'F01_RESULT_DUPLICATE_FIELD')
+            result[key] = item
+        return result
+    try:
+        parsed = json.loads(raw, object_pairs_hook=pairs,
+                            parse_constant=lambda _: (_ for _ in ()).throw(Failure('F01_RESULT_JSON')))
+    except (ValueError, UnicodeError):
+        raise Failure('F01_RESULT_JSON') from None
+    # JSON equality alone conflates true/1. Canonical reencoding is used only
+    # for typed value equality; it never replaces the retained raw-byte digest.
+    need(encoded(parsed) == encoded(value), 'F01_RESULT_VALUE_CHANGED')
+    return value
+
+
+def prefix_rows(rows, height, *, inclusion=False):
+    need(type(rows) is list and len(rows) == 4 and integer(height, 1, 4096), 'F01_PREFIX_FOUR')
+    common = None
+    for role, row in zip(ROLES, rows):
+        fields(row, 'operator height state_hash_hex native_tip_hex' +
+               (' checkpoint_height checkpoint_index' if inclusion else ''))
+        need(row['operator'] == role and type(row['height']) is int and row['height'] == height
+             and digest(row['state_hash_hex']) and digest(row['native_tip_hex']), 'F01_PREFIX_ROW')
+        pair = (row['state_hash_hex'], row['native_tip_hex'])
+        need(common is None or common == pair, 'F01_PREFIX_DISAGREEMENT')
+        common = pair
+        if inclusion:
+            need(integer(row['checkpoint_height'], 1, height)
+                 and type(row['checkpoint_index']) is int and row['checkpoint_index'] == 0,
+                 'F01_PREFIX_LOCATION')
+    return rows
+
+
+def fixture_job(action, run, directory, freeze, *, pre_state=None, observation=None,
+                formation_height=None, signed_height=None, receipt_sha256=None):
+    """One closed genuine-helper job. No caller-selected paths or wallet inputs."""
+    need(action in ACTIONS and directory == S.DIRECTORY/'formed-artifacts'
+         and run.path == Path(S.PLAN['input']['run'])
+         and run.manifest_hash == freeze['manifest_sha256']
+         and run.manifest['run_id'] == freeze['run_id'], 'F01_FIXTURE_JOB_CONTEXT')
+    if action == 'seed':
+        need(all(x is None for x in (pre_state, observation, formation_height, signed_height, receipt_sha256)),
+             'F01_SEED_ONLY_FIELDS')
+    else:
+        need(digest(pre_state), 'F01_FIXTURE_PRE_STATE')
+        if action == 'verify-live':
+            need(observation in ('baseline', *STEPS[:4], 'pre-release')
+                 and all(x is None for x in (formation_height, signed_height, receipt_sha256)),
+                 'F01_LIVE_ONLY_FIELDS')
+        else:
+            need(observation is None and integer(signed_height, 1, 4096) and digest(receipt_sha256),
+                 'F01_SIGNED_ONLY_FIELDS')
+            need(integer(formation_height, 0, 4094) and signed_height >= formation_height+2
+                 if action == 'verify-empty-prefixes' else formation_height is None,
+                 'F01_FORMATION_HEIGHT_FIELDS')
+    label = action if observation is None else action+'-'+observation
+    return {'schema':FIXTURE_TAG, 'run':str(run.path), 'run_id':freeze['run_id'],
+        'manifest_sha256':freeze['manifest_sha256'], 'config_hash_hex':freeze['config_hash_hex'],
+        'profile_id_hex':freeze['profile_id_hex'], 'engine_genesis_sha256':freeze['genesis_sha256'],
+        'action':action, 'output':str(directory/(label+'-result.json')), 'artifact_directory':str(directory),
+        'sender':'alice' if action == 'seed' else None, 'recipient':'bob' if action == 'seed' else None,
+        'amount':40 if action == 'seed' else None, 'conflicting_amount':150 if action == 'seed' else None,
+        'expected_pre_state_sha256':pre_state, 'observation':observation, 'formation_height':formation_height,
+        'signed_height':signed_height, 'receipt_sha256':receipt_sha256}
+
+
+def seed_result(value, job, directory):
+    """Join native verified seed metadata to its retained exact artifact bytes.
+
+    Monetary/signature/store checks belong to the qualified genuine helper.
+    This adapter neither reconstructs private wallet locks nor verifies proofs.
+    """
+    fields(value, 'schema status action run_id manifest_sha256 config_hash_hex tx_id_hex payment_sha256 payment_bytes '
+        'conflicting_tx_id_hex conflicting_payment_sha256 conflicting_payment_bytes exactly_one_overlapping_nullifier '
+        'real_input_overlap_seed_evidence rc_sha256 rc_bytes pre_state_sha256 operator_signer_indexes root_hex tree_size '
+        'no_receipt_constructed scope seed_reserve_operators seed_conflicting_reserve_operator seed_publisher '
+        'wallet_input_locks_and_exact_payments_persisted conflicting_nonoverlap_reservation_retained '
+        'native_engine_started payment_request_sha256 wallets')
+    need(value['schema'] == FIXTURE_RESULT and value['status'] == 'PASS' and value['action'] == 'seed'
+         and all(value[k] == job[k] for k in ('run_id','manifest_sha256','config_hash_hex'))
+         and all(digest(value[k]) for k in ('tx_id_hex','conflicting_tx_id_hex','root_hex','pre_state_sha256',
+             'payment_sha256','conflicting_payment_sha256','rc_sha256','payment_request_sha256'))
+         and value['tx_id_hex'] != value['conflicting_tx_id_hex']
+         and all(value[k] is True for k in ('exactly_one_overlapping_nullifier','real_input_overlap_seed_evidence',
+             'no_receipt_constructed','wallet_input_locks_and_exact_payments_persisted',
+             'conflicting_nonoverlap_reservation_retained'))
+         and value['native_engine_started'] is False and type(value['tree_size']) is int and value['tree_size'] == 2
+         and value['scope'] == 'formed_receipt_withholding_f01_seed'
+         and value['seed_reserve_operators'] == list(ROLES[:3])
+         and value['seed_conflicting_reserve_operator'] == 'v003' and value['seed_publisher'] == 'v000',
+         'F01_SEED_RESULT')
+    indexes = value['operator_signer_indexes']
+    need(type(indexes) is dict and set(indexes) == set(ROLES)
+         and all(integer(x, 0, 3) for x in indexes.values()) and set(indexes.values()) == set(range(4)),
+         'F01_SEED_SIGNERS')
+    fields(value['wallets'], 'sender_pending_sha256 fork_pending_sha256 sender_state_sha256 fork_state_sha256')
+    need(all(digest(v) for v in value['wallets'].values()), 'F01_SEED_WALLET_DIGESTS')
+    for filename, key, maximum in (('exact-payment.bin','payment',65536),
+            ('exact-conflicting-payment.bin','conflicting_payment',65536), ('exact-rc.bin','rc',65536)):
+        raw = S.read(directory/filename, maximum)
+        need(integer(value[key+'_bytes'], 1, maximum) and len(raw) == value[key+'_bytes']
+             and sha(raw) == value[key+'_sha256'], 'F01_SEED_ARTIFACT_CHANGED')
+    pre_raw = S.read(directory/'pre-state.json', 1024**2)
+    pre = S.parsed(pre_raw, 1024**2)
+    need(sha(pre_raw) == value['pre_state_sha256'] and pre.get('schema') == 'cec-formed-withholding-pre-state-v1'
+         and all(pre.get(k) == value[k] for k in ('run_id','manifest_sha256','config_hash_hex','tx_id_hex',
+             'conflicting_tx_id_hex','payment_sha256','conflicting_payment_sha256','rc_sha256',
+             'payment_request_sha256','wallets')) and pre.get('sender') == 'alice', 'F01_SEED_PRE_STATE_CHANGED')
+    request = S.read(directory/'formed-payment-request.json', 1024)
+    need(sha(request) == value['payment_request_sha256'], 'F01_SEED_REQUEST_CHANGED')
+    return value
+
+
 def inspected(value, context, expected, signed):
     """Proposed strict genuine F01 helper interface, not implemented by old v0/v3.
 
@@ -228,8 +349,8 @@ def inspected(value, context, expected, signed):
              and row['checkpoint_receipt_sha256'] == expected['receipt_sha256']
              and type(row['t_inclusions']) is int and row['t_inclusions'] == 1
              and type(row['u_inclusions']) is int and row['u_inclusions'] == 0, 'F01_NO_UNLOCK_OR_HISTORY_REWRITE')
-    fields(value['wallets'],'sender_pending_sha256 fork_pending_sha256 sender_locks_sha256 fork_locks_sha256')
-    need(value['wallets'] == expected['wallets'], 'F01_PENDING_LOCKS_UNCHANGED')
+    fields(value['wallets'],'sender_pending_sha256 fork_pending_sha256 sender_state_sha256 fork_state_sha256')
+    need(value['wallets'] == expected['wallets'], 'F01_PENDING_ENCRYPTED_STATE_UNCHANGED')
     return value
 
 
@@ -856,6 +977,346 @@ class RetainedActions:
         raise Failure('F01_TRACER_FORMER_GRAPH_ADAPTER_REQUIRED')
 
 
+@contextlib.contextmanager
+def formed_lease(run, phase=None):
+    need(phase in (None, 'fresh', 'live', 'stopped'), 'F01_LEASE_PHASE')
+    primary = None
+    try:
+        with S.lease(run) as held_lease:
+            yield held_lease
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        try:
+            S.new_file(S.DIRECTORY / ('formed-lease-terminal' + ('' if phase is None else '-' + phase) + '.json'), S.encoded({
+                'schema': 'cec-formed-lease-terminal-v1',
+                'status': 'CLOSED' if primary is None else 'FAIL',
+                'stage_or_close_exception': primary is not None,
+                'lease_close_exception': bool(getattr(primary, 'cec_lease_close_errors', ())) if primary else False}))
+        except BaseException as error:
+            if primary is None:
+                raise
+            secondary(primary, error)
+
+
+class FormedPhases:
+    """Retained controller ownership across explicit offline-helper lock handoff.
+
+    The separate run/lock descriptors are identity witnesses, never flocked or
+    duplicated from the operational lease. Each operational acquisition creates
+    a fresh HeldRunLease; each live RunContext is bound once to that new lease.
+    """
+    def __init__(self, path):
+        self.path, self.pid, self.thread, self.clock = path, os.getpid(), threading.get_ident(), S.clock()
+        self.active = self.context = None
+        self.controller_fd = self.directory_fd = self.lock_fd = None
+        self.state, self.marker_raw, self.process_raw = 'NEW', None, None
+        self.close_failures = []
+
+    def __enter__(self):
+        need(self.state == 'NEW' and S.CONTRACT.kind == 'formed-withholding'
+             and self.path == Path(S.PLAN['input']['run']), 'F01_PHASE_ENTRY')
+        try:
+            self.controller_path = S.DIRECTORY / 'formed-controller.lock'
+            self.controller_raw = S.encoded({'schema': 'cec-formed-controller-owner-v1',
+                'process': {k: S.process(self.pid)[k] for k in ('pid', 'start_ticks', 'parent_pid')},
+                'clock': self.clock, 'runtime_plan_sha256': S.PLAN['plan_sha256'],
+                'run_id': S.PLAN['input']['run_id'], 'manifest_sha256': S.PLAN['input']['manifest_sha256']})
+            S.new_file(self.controller_path, self.controller_raw)
+            self.controller_fd = os.open(self.controller_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fcntl.flock(self.controller_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.controller_info = os.fstat(self.controller_fd)
+            self.directory_fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            self.directory_info = os.fstat(self.directory_fd)
+            self.lock_fd = os.open('operation.lock', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.directory_fd)
+            self.lock_info = os.fstat(self.lock_fd)
+            self.state = 'OWNED'
+            self.check()
+            self.acquire('fresh')
+            return self
+        except BaseException as error:
+            self.__exit__(type(error), error, error.__traceback__)
+            raise
+
+    def check(self):
+        need(self.state not in ('NEW', 'CLOSED') and self.pid == os.getpid()
+             and self.thread == threading.get_ident() and self.clock == S.clock()
+             and S.mod('exec').cgroup() == S.PLAN['resources']['cgroup'], 'F01_PHASE_OWNER')
+        need(S.identity(self.controller_info) == S.identity(os.fstat(self.controller_fd))
+             == S.identity(self.controller_path.lstat()) and S.read(self.controller_path, 65536) == self.controller_raw,
+             'F01_CONTROLLER_OWNER_CHANGED')
+        need(os.path.samestat(self.directory_info, os.fstat(self.directory_fd))
+             and os.path.samestat(self.directory_info, self.path.lstat()), 'F01_PHASE_RUN_REPLACED')
+        need(S.identity(self.lock_info) == S.identity(os.fstat(self.lock_fd))
+             == S.identity(os.stat('operation.lock', dir_fd=self.directory_fd, follow_symlinks=False)),
+             'F01_PHASE_LOCK_REPLACED')
+        need(S.sha(S.read(self.path / 'manifest.json', 4 * 1024**2)) == S.PLAN['input']['manifest_sha256'],
+             'F01_PHASE_MANIFEST_CHANGED')
+        if self.marker_raw is not None:
+            need(S.read(self.path / 'FORMED-WITHHOLDING-TEST.json', 65536) == self.marker_raw,
+                 'F01_PHASE_MARKER_CHANGED')
+
+    def acquire(self, phase):
+        self.check()
+        need(self.active is None and self.context is None
+             and (self.state, phase) in (('OWNED', 'fresh'), ('helper-seed', 'live'), ('helper-inspect', 'stopped')),
+             'F01_PHASE_ALREADY_HELD')
+        context = formed_lease(types.SimpleNamespace(path=self.path), phase)
+        self.state = 'acquiring-' + phase
+        try:
+            held = context.__enter__()
+        except BaseException:
+            self.state = 'FAILED'
+            raise
+        self.context, self.active, self.state = context, held, phase
+        return held
+
+    def create_marker(self, run):
+        self.check()
+        need(self.state == 'fresh' and self.marker_raw is None and self.active is not None,
+             'F01_MARKER_ONCE')
+        self.active.assert_held(run)
+        need(run.processes() == [] and not (self.path / 'LOCAL-APP-TEST.json').exists(), 'F01_MARKER_FRESH_NATIVE')
+        marker = {'schema': 'cec-formed-withholding-test-v1', 'run_id': run.manifest['run_id'],
+                  'manifest_sha256': run.manifest_hash}
+        self.marker_raw = S.encoded(marker)
+        S.new_file(self.path / 'FORMED-WITHHOLDING-TEST.json', self.marker_raw)
+        self.check()
+
+    def release_for_helper(self, action, run):
+        self.check()
+        need((action, self.state) in (('seed', 'fresh'), ('inspect', 'live'))
+             and self.marker_raw is not None and self.active is not None, 'F01_OFFLINE_PHASE_ORDER')
+        self.active.assert_held(run)
+        rows = run.processes()
+        need((not rows if action == 'seed' else len(rows) == 8 and all(
+            r.get('terminal') == 'EXIT_OBSERVED' and r.get('exit_code') == 0 for r in rows)),
+            'F01_OFFLINE_PROCESS_HISTORY')
+        if action == 'inspect':
+            need(type(rows) is list and all(type(r) is dict
+                 and type(r.get('exit_code')) is int and r['exit_code'] == 0
+                 and integer(r.get('pid'), 2, 2**31-1)
+                 and type(r.get('start_ticks')) is str and re.fullmatch('[1-9][0-9]{0,19}', r['start_ticks'])
+                 and int(r['start_ticks']) < 2**64 and r.get('boot_id') == S.PLAN['clock']['boot_id']
+                 for r in rows), 'F01_TYPED_TERMINALS')
+            need({(r.get('operator'), r.get('kind')) for r in rows}
+                 == {(role, kind) for role in ROLES for kind in ('node', 'engine')}
+                 and len({(r['pid'], r['start_ticks']) for r in rows}) == 8, 'F01_EIGHT_RETAINED_IDENTITIES')
+            retained = [item for item in S.OWNED if 'native_record' in item]
+            need(len(retained) == 8 and [i['native_record'] for i in retained] == rows,
+                 'F01_OWNED_NATIVE_HISTORY')
+            for item, row in zip(retained, rows):
+                pair = terminal_identity(item, os.getpid(), item['record']['argv'])
+                need(pair == (row['pid'], int(row['start_ticks']))
+                     and item['record'].get('label') == row['operator']+'-'+row['kind']
+                     and item['record'].get('boot_id') == row['boot_id'], 'F01_OWNED_NATIVE_TERMINAL')
+        self.process_raw = S.read(self.path / 'processes.json', S.RESULT_LIMIT)
+        need(S.parsed(self.process_raw,S.RESULT_LIMIT).get('processes') == rows,
+             'F01_HISTORY_READBACK')
+        context, self.context, self.active = self.context, None, None
+        self.state = 'helper-' + action
+        try:
+            context.__exit__(None, None, None)
+        except BaseException:
+            self.state = 'FAILED'
+            raise
+        self.check()
+        S.new_file(S.DIRECTORY / ('formed-handoff-' + action + '.json'), S.encoded({
+            'schema': 'cec-formed-offline-handoff-v1', 'action': action, 'observed_ns': S.now_ns(),
+            'controller_owner_sha256': S.sha(self.controller_raw), 'marker_sha256': S.sha(self.marker_raw),
+            'process_history_sha256': S.sha(self.process_raw), 'operational_lease': 'RELEASED_FOR_HELPER'}))
+
+    def reacquire(self, action):
+        self.check()
+        need(action in ('seed', 'inspect') and self.state == 'helper-' + action, 'F01_REACQUIRE_ORDER')
+        try:
+            held = self.acquire('live' if action == 'seed' else 'stopped')
+            self.check()
+            need(S.read(self.path / 'processes.json', S.RESULT_LIMIT) == self.process_raw,
+                 'F01_OFFLINE_PROCESS_HISTORY_CHANGED')
+            S.new_file(S.DIRECTORY / ('formed-reacquired-' + action + '.json'), S.encoded({
+                'schema': 'cec-formed-lease-reacquired-v1', 'action': action, 'observed_ns': S.now_ns(),
+                'controller_owner_sha256': S.sha(self.controller_raw), 'marker_sha256': S.sha(self.marker_raw),
+                'process_history_sha256': S.sha(self.process_raw), 'new_held_run_lease': True}))
+            return held
+        except BaseException:
+            self.state = 'FAILED'
+            raise
+
+    def __exit__(self, kind, error, traceback):
+        primary = error
+        if self.state not in ('NEW', 'CLOSED'):
+            try:
+                self.check()
+            except BaseException as close_error:
+                self.close_failures.append('PHASE_IDENTITY_CLOSE_FAILED')
+                primary = secondary(primary, close_error)
+        context, self.context, self.active = self.context, None, None
+        self.state = 'CLOSED'
+        if context is not None:
+            try:
+                context.__exit__(type(primary) if primary is not None else kind, primary,
+                                 primary.__traceback__ if primary is not None else traceback)
+            except BaseException as close_error:
+                self.close_failures.append('OPERATION_LEASE_CLOSE_FAILED')
+                primary = secondary(primary, close_error)
+        for name in ('lock_fd', 'directory_fd', 'controller_fd'):
+            fd = getattr(self, name)
+            setattr(self, name, None)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except BaseException as close_error:
+                    self.close_failures.append('PHASE_DESCRIPTOR_CLOSE_FAILED')
+                    primary = secondary(primary, close_error)
+        if error is None and primary is not None:
+            raise primary
+
+
+class FixtureStages:
+    """Retained, one-use genuine-helper calls under the F01 phase lease.
+
+    The current executable composition reaches seed only. Later methods expose
+    the closed helper interface for the forthcoming reviewed transport/recipe
+    coordinator; their results alone are never aggregate native acceptance.
+    """
+    def __init__(self, freeze, phases):
+        qualification_required(freeze)
+        self.freeze = freeze_shape(freeze)
+        need(type(phases) is FormedPhases and phases.state == 'fresh', 'F01_FIXTURE_PHASE_TYPE')
+        phases.check()
+        self.phases, self.used, self.failed = phases, set(), False
+        self.seed = None
+        self.directory = S.DIRECTORY/'formed-artifacts'
+        self.directory.mkdir(mode=0o700)
+        self.bind_run()
+
+    def bind_run(self):
+        """Never rebind a RunContext to a replaced operational descriptor."""
+        held = self.phases.active
+        need(type(held) is S.HeldRunLease, 'F01_FIXTURE_HELD_LEASE')
+        held.assert_held()
+        ops = S.RetainedRunOperations(held)
+        lab = S.mod('lab')
+        run = lab.Run(held.path, context=lab.RunContext(ops))
+        if hasattr(self, 'run'):
+            need(run.manifest_hash == self.run.manifest_hash and run.manifest == self.run.manifest,
+                 'F01_FIXTURE_RUN_CHANGED')
+        self.run, self.ops, self.held, S.RUN = run, ops, held, run
+
+    def check(self):
+        qualification_required(self.freeze)
+        self.phases.check()
+        need(self.phases.active is self.held and S.RUN is self.run, 'F01_FIXTURE_LEASE_REPLACED')
+        self.held.assert_held(self.run)
+        self.ops.check(self.run)
+
+    def invoke(self, action, deadline, *, observation=None, formation_height=None,
+               signed_height=None, receipt_sha256=None):
+        need(not self.failed and action in ACTIONS, 'F01_FIXTURE_TERMINAL')
+        need(action not in ('verify-inclusion', 'inspect-stopped'),
+             'F01_INCLUSION_STOPPED_TRANSPORT_JOIN_REQUIRED')
+        key = action if observation is None else action+'-'+observation
+        need(key not in self.used, 'F01_FIXTURE_ONCE')
+        self.used.add(key)  # All subsequent errors poison this stage/session.
+        try:
+            self.check()
+            need(integer(deadline, 1) and S.now_ns() < deadline <= S.PLAN['work_deadline_ns'],
+                 'F01_FIXTURE_DEADLINE')
+            need((action == 'seed' and self.seed is None and self.phases.state == 'fresh')
+                 or (action != 'seed' and self.seed is not None and self.phases.state == 'live'),
+                 'F01_FIXTURE_ORDER')
+            job = fixture_job(action, self.run, self.directory, self.freeze,
+                pre_state=None if self.seed is None else self.seed['pre_state_sha256'],
+                observation=observation, formation_height=formation_height,
+                signed_height=signed_height, receipt_sha256=receipt_sha256)
+            raw = encoded(job)
+            if action == 'seed':
+                need(sha(raw) == self.freeze['seed_sha256'], 'F01_PREDECLARED_SEED_JOB')
+            path = self.directory/(key+'-job.json')
+            S.new_file(self.directory/(key+'-attempt.json'), encoded({
+                'schema':'cec-formed-fixture-attempt-v1', 'action':action, 'observation':observation,
+                'input_sha256':sha(raw), 'deadline_ns':deadline, 'consumed_ns':S.now_ns(),
+                'runtime_plan_sha256':self.freeze['runtime_plan_sha256']}), 0o400)
+            S.new_file(path, raw, 0o400)
+            output = Path(job['output'])
+            need(not os.path.lexists(output), 'F01_FIXTURE_OUTPUT_EXISTS')
+            offline = 'seed' if action == 'seed' else 'inspect' if action == 'inspect-stopped' else None
+            with S.deadline_scope(deadline):
+                if offline is not None:
+                    self.phases.release_for_helper(offline, self.run)
+                argv = [self.freeze['fixture_image']['path'], '--input', str(path), '--input-sha256', sha(raw)]
+                log, item = S.command('formed-fixture-'+key, argv, self.freeze['fixture_image']['sha256'],
+                    min(120, max(1, int(S.remaining(120)))), maximum=MAX_RECORD, workers=1)
+                pair = terminal_identity(item, os.getpid(), argv)
+                need(any(owned is item for owned in S.OWNED), 'F01_FIXTURE_RETAINED_COMMAND')
+                need(log == b'FORMED_WITHHOLDING_FIXTURE_PASS\n', 'F01_FIXTURE_LOG')
+                S.new_file(self.directory/(key+'-helper.log'), log, 0o600)
+                if offline is not None:
+                    self.phases.reacquire(offline)
+                    self.bind_run()
+                self.check()
+                need(S.read(path, MAX_RECORD) == raw, 'F01_FIXTURE_JOB_CHANGED')
+                result_raw = S.read(output, 1024**2)
+                value = S.parsed(result_raw, 1024**2)
+                result_capture(result_raw, value, sha(result_raw))
+                self.validate(value, job)
+                need(S.read(output, 1024**2) == result_raw and S.now_ns() < deadline,
+                     'F01_FIXTURE_LATE_OR_CHANGED_RESULT')
+                record = {'schema':'cec-formed-fixture-command-v1', 'input_sha256':sha(raw),
+                    'result_sha256':sha(result_raw), 'image_sha256':self.freeze['fixture_image']['sha256'],
+                    'child':{'pid':pair[0], 'start_ticks':pair[1]}, 'observed_ns':S.now_ns(),
+                    'action':action, 'observation':observation, 'deadline_ns':deadline}
+                S.new_file(self.directory/(key+'-command.json'), encoded(record), 0o400)
+                self.check()
+            if action == 'seed':
+                self.seed = value
+            return value, result_raw, record
+        except BaseException:
+            self.failed = True
+            raise
+
+    def validate(self, value, job):
+        action = job['action']
+        need(type(value) is dict and value.get('schema') == FIXTURE_RESULT and value.get('status') == 'PASS'
+             and value.get('action') == action and all(value.get(k) == job[k]
+                 for k in ('run_id','manifest_sha256','config_hash_hex')), 'F01_FIXTURE_RESULT_CONTEXT')
+        if action == 'seed':
+            return seed_result(value, job, self.directory)
+        need(sha(S.read(self.directory/'pre-state.json', 1024**2)) == self.seed['pre_state_sha256'],
+             'F01_FIXTURE_SEED_CHANGED')
+        if action == 'verify-live':
+            fields(value, 'schema status action run_id manifest_sha256 config_hash_hex pre_state_sha256 '
+                'observation validators t_receipts u_receipts')
+            need(value['pre_state_sha256'] == self.seed['pre_state_sha256']
+                 and value['observation'] == job['observation']
+                 and all(type(value[k]) is int and value[k] == 0 for k in ('t_receipts','u_receipts'))
+                 and type(value['validators']) is list and len(value['validators']) == 4, 'F01_LIVE_RESULT')
+            for role, row in zip(ROLES, value['validators']):
+                fields(row, 'operator signer_index payment_sha256 rc_sha256 publish_vote_sha256 '
+                    'publish_vote_bytes strict_own_publish_signature')
+                need(row['operator'] == role and type(row['signer_index']) is int
+                     and row['signer_index'] == self.seed['operator_signer_indexes'][role]
+                     and row['payment_sha256'] == self.seed['payment_sha256'] and row['rc_sha256'] == self.seed['rc_sha256']
+                     and row['strict_own_publish_signature'] == 'PASS' and digest(row['publish_vote_sha256'])
+                     and integer(row['publish_vote_bytes'], 1, 65536), 'F01_LIVE_ARTIFACT_RESULT')
+        elif action == 'verify-empty-prefixes':
+            fields(value, 'schema status action run_id manifest_sha256 config_hash_hex input_sha256 '
+                'receipt_sha256 t_entries u_entries height validators')
+            need(value['input_sha256'] == sha(encoded(job)) and value['receipt_sha256'] == job['receipt_sha256']
+                 and type(value['height']) is int and value['height'] == job['signed_height']
+                 and all(type(value[k]) is int and value[k] == 0 for k in ('t_entries','u_entries')),
+                 'F01_EMPTY_RESULT')
+            prefix_rows(value['validators'], value['height'])
+        else:
+            # Full native inclusion/stopped joins need the qualified transport's
+            # independently retained prior artifacts and signed replay records.
+            # Do not silently accept a PASS-shaped helper result in their absence.
+            raise Failure('F01_INCLUSION_STOPPED_TRANSPORT_JOIN_REQUIRED')
+        return value
+
+
 class OracleLedger:
     """Finite phase joins. Every native assertion requires a retained command.
 
@@ -880,11 +1341,12 @@ class OracleLedger:
             self.native_identities = tuple(identities)
         need(tuple(identities) == self.native_identities, 'F01_LIVE_IDENTITY_DRIFT')
 
-    def formed(self,completion,result,receipt_sha,observed_heights,observed_ns):
+    def formed(self,completion,result,receipt_sha,observed_heights,observed_ns,*,result_raw):
+        result_capture(result_raw,result,completion['result_sha256'])
         need('formed' not in self.rows and completion['finished_ns'] <= self.times['formed']
              and result['schema'] == 'cec-offline-formed-receipt-result-v1'
              and result['status'] == 'PASS_FORMATION_ONLY' and result['receipt_sha256'] == receipt_sha
-             and completion['result_sha256'] == sha(encoded(result))
+             and digest(completion['result_sha256'])
              and completion['receipt_sha256'] == receipt_sha
              and completion['finished_ns'] <= observed_ns < self.times['u-0']
              and type(observed_heights) is dict and set(observed_heights) == set(ROLES)
@@ -920,7 +1382,8 @@ class OracleLedger:
             self.failed = True
             raise
 
-    def pre_release(self,verified,retained_command,observed_ns):
+    def pre_release(self,verified,retained_command,observed_ns,*,result_raw):
+        result_capture(result_raw,verified,retained_command['result_sha256'])
         need(not self.failed and self.next_u == 4 and 'empty-prefixes' not in self.rows
              and observed_ns <= self.times['pre_release'], 'F01_PRE_RELEASE_ORDER')
         fields(verified,'schema action status run_id manifest_sha256 config_hash_hex input_sha256 '
@@ -932,10 +1395,10 @@ class OracleLedger:
              and type(verified['u_entries']) is int and verified['u_entries'] == 0
              and verified['receipt_sha256'] == self.rows['formed']['receipt_sha256']
              and integer(verified['height'],self.formation_height+2,4096)
-             and verified['validators'] == list(ROLES)
-             and retained_command['result_sha256'] == sha(encoded(verified))
+             and verified['input_sha256'] == retained_command['input_sha256']
              and retained_command['image_sha256'] == self.freeze['fixture_image']['sha256'],
              'F01_SIGNED_EMPTY_PROGRESS_REQUIRED')
+        prefix_rows(verified['validators'],verified['height'])
         self.rows['empty-prefixes'] = {'verified':verified,'command':retained_command,'observed_ns':observed_ns}
 
     def release_allowed(self,now):
@@ -1220,8 +1683,12 @@ def topology(holders, descriptors):
 
 
 def compose_topology(entry, namespace, freeze):
-    """Entry slice only: no seed/native/former callback can bypass missing stages."""
-    holders,descriptors,primary = {},[],None
+    """Genuine seed prerequisite followed by an explicit transport refusal.
+
+    Qualification pins remain unset. This does not run any node/former/client
+    or claim that seed plus topology constitutes an executable F01 experiment.
+    """
+    holders,descriptors,primary,phases = {},[],None,None
     final = {'schema':'cec-formed-entry-closeout-v1','status':'FAIL','native_started':False,'secondary_failures':[]}
     try:
         authority = {'schema':'cec-formed-entry-authority-v1','process':entry['process'],'clock':entry['clock'],
@@ -1229,8 +1696,14 @@ def compose_topology(entry, namespace, freeze):
             'controller_sha256':entry['controller_sha256']}
         S.new_file(S.DIRECTORY/'formed-entry-authority.json',encoded(authority),0o400)
         S.new_file(S.DIRECTORY/'formed-freeze.json',encoded(freeze),0o400)
+        phases = FormedPhases(Path(S.PLAN['input']['run']))
+        phases.__enter__()
+        fixture = FixtureStages(freeze,phases)
+        phases.create_marker(fixture.run)
+        value,raw,record = fixture.invoke('seed',min(S.PLAN['work_deadline_ns'],S.now_ns()+120*NS))
+        final['seed'] = {'result':value,'result_sha256':sha(raw),'command':record}
         topology(holders,descriptors)
-        raise Failure('F01_FIXTURE_FORMER_ORCHESTRATION_NOT_IMPLEMENTED')
+        raise Failure('F01_QUALIFIED_READONLY_NAMESPACE_TRANSPORT_REQUIRED')
     except BaseException as error:
         primary = error
     finally:
@@ -1260,6 +1733,14 @@ def compose_topology(entry, namespace, freeze):
         except BaseException as error:
             primary = secondary(primary,error)
             final['secondary_failures'].append('RESOURCE_CLOSEOUT_FAILED')
+        if phases is not None:
+            try:
+                phases.__exit__(type(primary) if primary is not None else None, primary,
+                                primary.__traceback__ if primary is not None else None)
+            except BaseException as error:
+                primary = secondary(primary,error)
+                final['secondary_failures'].append('PHASE_CLOSEOUT_FAILED')
+            final['phase_close_failures'] = phases.close_failures
         try:
             S.save('formed-entry-closeout-private.json',final)
         except BaseException as error:
