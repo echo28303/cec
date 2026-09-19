@@ -953,8 +953,19 @@ mod tests {
         let manifest=serde_json::to_vec(&json!({"schema":"cec-lab-manifest-v0","run_id":j.run_id,"canonical_path":j.run_path,
             "mode":"cec","config_hash_hex":j.config_hash_hex,"profile_id_hex":j.profile_id_hex,"engine_genesis_sha256":j.genesis_sha256,
             "commands":(0..20).map(|_|json!({"duration_seconds":0.25,"exit_code":0})).collect::<Vec<_>>(),
-            "binaries":{"helper":{"sha256":j.observer.sha256}},"validators":ledger.descriptor().members().iter().map(|m|json!({
-            "cec_public_key_hex":hex::encode(m.cec_public_key),"comet_public_key_hex":hex::encode(m.comet_public_key)})).collect::<Vec<_>>() })).unwrap();
+            "binaries":{"helper":{"sha256":j.observer.sha256}},
+            "immutable_files_sha256":{"network-descriptor.json":sha(ledger.descriptor().bytes())},
+            // Match scripts/cec-lab init: operational manifest rows have no
+            // public-key fields. The immutable descriptor binds the real keys.
+            "validators":(0..ledger.descriptor().members().len()).map(|i|json!({
+                "operator_id":format!("v{i:03}"),"node_config":format!("validators/v{i:03}/node.json"),
+                "engine_home":format!("validators/v{i:03}/comet-home"),
+                "api_address":format!("127.0.0.1:{}",20000+i*5),
+                "abci_address":format!("127.0.0.1:{}",20001+i*5),
+                "engine_rpc":format!("127.0.0.1:{}",20002+i*5),
+                "engine_node_id":format!("{i:040x}"),
+                "native_guard_directory":format!("validators/v{i:03}/native-guard")
+            })).collect::<Vec<_>>() })).unwrap();
         j.manifest_sha256 = sha(&manifest);
         for (name, data) in [
             ("manifest.json", manifest),
