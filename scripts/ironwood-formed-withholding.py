@@ -1884,9 +1884,53 @@ def secondary(primary, error):
         return error
     # No exception messages or payloads enter diagnostics; preserve a bounded
     # indication even when secondary evidence persistence itself failed.
-    primary.cec_formed_secondary_failures = (*getattr(primary,'cec_formed_secondary_failures',()),
-                                            'CLEANUP_OR_EVIDENCE_FAILED')[:16]
+    try:
+        previous = getattr(primary,'cec_formed_secondary_failures',())
+        previous = previous if type(previous) is tuple else ()
+        primary.cec_formed_secondary_failures = (*previous,'CLEANUP_OR_EVIDENCE_FAILED')[:16]
+    except BaseException:
+        # Exception metadata is optional; a hostile/read-only attribute must
+        # never replace the original failure during cleanup.
+        pass
     return primary
+
+
+def failure_diagnostic(error):
+    """Retain fixed failure metadata without formatting payloads or paths."""
+    known = frozenset(('F01_FORMER_DROPPED_CAPABILITIES', 'F01_FORMER_EXEC_ARGV',
+        'F01_FORMER_LIVE_IDENTITY',
+        'F01_COORDINATOR_CLOSE_DEADLINE', 'F01_ENTRY_CANNOT_CLAIM_NATIVE_SUCCESS',
+        'F01_ENTRY_CHILD_CLOSEOUT', 'F01_GENUINE_STOPPED_INSPECTOR_NOT_QUALIFIED',
+        'F01_REPAIRED_CLIENT_NOT_QUALIFIED', 'F01_ENTRY_SOURCES_NOT_QUALIFIED'))
+    code, number = 'F01_INTERNAL_FAILURE', None
+    if type(error) is Failure:
+        code = error.args[0] if len(error.args) == 1 and type(error.args[0]) is str \
+            and error.args[0] in known else 'F01_CHECK_FAILED'
+    elif type(error) is getattr(S, 'Failure', None):
+        code = 'F01_RUNTIME_REFUSED'
+    elif isinstance(error, OSError):
+        code = 'F01_OS_FAILURE'
+        number = error.errno if type(error.errno) is int and 1 <= error.errno <= 4095 else None
+    elif isinstance(error, (KeyboardInterrupt, SystemExit)):
+        code = 'F01_INTERRUPTED'
+    location, trace = None, error.__traceback__
+    runtime_globals = getattr(S, '__dict__', None)
+    # Only this module and the pinned runtime are named. No traceback text,
+    # function names, filenames, locals, exception strings or child output.
+    for _ in range(64):
+        if trace is None:
+            break
+        frame = trace.tb_frame
+        label = 'formed-controller' if frame.f_globals is globals() else \
+            'namespace-runtime' if frame.f_globals is runtime_globals else None
+        if label is not None and frame.f_code is not need.__code__ \
+                and frame.f_code is not getattr(getattr(S, 'need', None), '__code__', None):
+            location = {'module':label, 'line':trace.tb_lineno}
+        trace = trace.tb_next
+    secondary_codes = getattr(error, 'cec_formed_secondary_failures', ())
+    return {'schema':'cec-formed-failure-diagnostic-v1', 'code':code,
+        'location':location, 'errno':number,
+        'secondary_count':min(len(secondary_codes),16) if type(secondary_codes) is tuple else 0}
 
 
 def service_identity(unit):
@@ -3044,10 +3088,22 @@ def compose_topology(entry, namespace, freeze):
                 primary = secondary(primary,error)
                 final['secondary_failures'].append('PHASE_CLOSEOUT_FAILED')
             final['phase_close_failures'] = phases.close_failures
-        try:
-            if primary is None and collected is not None:
+        if primary is None:
+            try:
+                need(collected is not None, 'F01_ENTRY_CANNOT_CLAIM_NATIVE_SUCCESS')
                 need(S.now_ns() < coordinator.times['closed'], 'F01_COORDINATOR_CLOSE_DEADLINE')
                 final['status'] = 'CLOSED_NATIVE_COLLECTION'
+            except BaseException as error:
+                primary = error
+        if primary is not None:
+            try:
+                final['primary_failure'] = failure_diagnostic(primary)
+            except BaseException:
+                final['secondary_failures'].append('PRIMARY_DIAGNOSTIC_FAILED')
+                final['primary_failure'] = {'schema':'cec-formed-failure-diagnostic-v1',
+                    'code':'F01_DIAGNOSTIC_UNAVAILABLE', 'location':None,
+                    'errno':None, 'secondary_count':None}
+        try:
             S.save('formed-entry-closeout-private.json',final)
         except BaseException as error:
             primary = secondary(primary,error)

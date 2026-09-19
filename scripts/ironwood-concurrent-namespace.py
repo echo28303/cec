@@ -22,7 +22,7 @@ import time
 import types
 
 SELF = Path(__file__).resolve()
-BASE_SHA = '391267890a6e824bdf52d15b09225fe91a59a535bc5902f2f6f066a439c7126e'
+BASE_SHA = '46a206e1c68a7dc1721c082e43d722da2b436eb1d87f55808248f289835a974e'
 PINS = {
     # Reviewed f7140e8 component; native freezes remain separately required.
     'cec-sequential-drain.py': '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321',
