@@ -52,7 +52,7 @@ F01_INSPECTOR_QUALIFICATION_SHA256 = '04b98c8179dc9d96752518c824a6c5ce1da2e6eae8
 F01_CLIENT_QUALIFICATION_SHA256 = '6e57a6bcb1631b8eb60d7f512d00d04eccae0b0dc220c59c1b2b2064033dce08'
 # Exact independently tested source bytes; never learned from runtime input.
 ENTRY_DEPENDENCIES = {
-    'ironwood-native-namespace-smoke.py':'391267890a6e824bdf52d15b09225fe91a59a535bc5902f2f6f066a439c7126e',
+    'ironwood-native-namespace-smoke.py':'46a206e1c68a7dc1721c082e43d722da2b436eb1d87f55808248f289835a974e',
     'cec-formed-withholding-client.py':'1ec044bd3900fe034058f3a09f2bd396c4becae92c093d993ea6d8256db8f4cf',
 }
 S = None
@@ -797,7 +797,7 @@ class RetainedFormation:
             (self.root/'former-trace').mkdir(mode=0o700)
             argv,tracer_argv = self.argv()
             with S.deadline_scope(self.deadline):
-                self.tracer = S.retain('formed-former-tracer',tracer_argv,image_fd=fds[1],pass_fds=(fds[1],),drop_caps=True,workers=1)
+                self.tracer = S.retain('formed-former-tracer',tracer_argv,image_fd=fds[1],pass_fds=(fds[1],),drop_caps=True,drop_bounding_caps=True,workers=1)
                 self.descendants = ObservedDescendants(S,self.tracer)
                 observed = None
                 while not S.exit_observed(self.tracer):

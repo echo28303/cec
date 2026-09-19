@@ -540,7 +540,32 @@ class Line:
         return result
 
 
-def child_preexec(drop_caps):
+def drop_child_bounding_capabilities(libc):
+    """Child-only Linux bounding-set removal, before losing CAP_SETPCAP."""
+    supported = []
+    for capability in range(64):
+        ctypes.set_errno(0)
+        present = libc.prctl(23, capability, 0, 0, 0)  # PR_CAPBSET_READ
+        if present == -1 and ctypes.get_errno() == errno.EINVAL:
+            need(capability > 0, 'CHILD_CAPABILITY_BOUND_UNSUPPORTED')
+            break
+        need(present in (0, 1), 'CHILD_CAPABILITY_BOUND_READ')
+        supported.append(capability)
+        if present:
+            need(libc.prctl(24, capability, 0, 0, 0) == 0,  # PR_CAPBSET_DROP
+                 'CHILD_CAPABILITY_BOUND_DROP')
+    else:
+        raise Failure('CHILD_CAPABILITY_BOUND_LIMIT')
+    need(all(libc.prctl(23, capability, 0, 0, 0) == 0 for capability in supported),
+         'CHILD_CAPABILITY_BOUND_REMAINS')
+    status = mod('exec').small('/proc/self/status', 65536).decode('ascii')
+    row = re.search(r'^CapBnd:\s*([0-9a-f]+)$', status, re.M)
+    need(row is not None and int(row[1], 16) == 0, 'CHILD_CAPABILITY_BOUND_STATUS')
+
+
+def child_preexec(drop_caps, *, drop_bounding_caps=False):
+    need(type(drop_bounding_caps) is bool and (not drop_bounding_caps or drop_caps is True),
+         'CHILD_CAPABILITY_BOUND_FLAG')
     parent = os.getpid()
     def execute():
         libc = ctypes.CDLL(None, use_errno=True)
@@ -549,12 +574,19 @@ def child_preexec(drop_caps):
         if drop_caps:
             if libc.prctl(38, 1, 0, 0, 0) != 0:
                 os._exit(125)
+            if drop_bounding_caps:
+                try:
+                    drop_child_bounding_capabilities(libc)
+                except BaseException:
+                    os._exit(125)
             mod('exec').drop_namespace_capabilities(libc)
     return execute
 
 
-def retain(label, argv, *, pass_fds=(), image_fd=None, interactive=False, drop_caps=False, workers=None, daemon_logs=False):
+def retain(label, argv, *, pass_fds=(), image_fd=None, interactive=False, drop_caps=False, workers=None, daemon_logs=False, drop_bounding_caps=False):
     """Popen ownership is appended before *any* fallible identity/pidfd/save work."""
+    need(type(drop_bounding_caps) is bool and (not drop_bounding_caps or drop_caps is True),
+         'CHILD_CAPABILITY_BOUND_FLAG')
     remaining()
     need(len(OWNED) < CONTRACT.child_limit and len(os.listdir('/proc/self/task')) == 1, 'PROCESS_CENSUS_BOUND')
     need(re.fullmatch('[a-z0-9-]{1,45}', label) is not None, 'PROCESS_LABEL')
@@ -578,7 +610,7 @@ def retain(label, argv, *, pass_fds=(), image_fd=None, interactive=False, drop_c
             child = subprocess.Popen(argv, executable=None if image_fd is None else f'/proc/self/fd/{image_fd}',
                 cwd=REPO, stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,
                 stdout=subprocess.PIPE if interactive else stdout, stderr=stderr, env=environment,
-                pass_fds=tuple(pass_fds), preexec_fn=child_preexec(drop_caps))
+                pass_fds=tuple(pass_fds), preexec_fn=child_preexec(drop_caps, drop_bounding_caps=drop_bounding_caps))
         except BaseException:
             stderr.close()
             if stdout is not None:
