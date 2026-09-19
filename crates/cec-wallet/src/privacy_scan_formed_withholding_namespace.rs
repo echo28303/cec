@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 // and producer. Native execution and private scanning still require real evidence.
 // Input records and synthetic tests cannot confer operational source authority.
 const QUALIFICATION_SHA256: Option<&str> =
-    Some("0a1fb8985e223de6bb1f2e15d1ff61efe11b281c4b5429d559a2f05a6f647129");
+    Some("abdc740eba39d0cb60ec77cf906d55664d05c2143c2c5ed41613b5be48fb9f20");
 const D_NAME: &str = "evidence/ironwood-formed-withholding-namespace-01";
 const MAX_JSON: usize = 16 * 1024 * 1024;
 const MAX_AUTH: usize = 256 * 1024 * 1024;
