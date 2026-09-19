@@ -15,6 +15,9 @@ For the full-build goal, implement **P0 through P6**, with acceptance gates **A0
 - Original specification: `/media/echo/WD4TB1/privacy_coin/CEC-v0-Specification-Pack/`
 - Current full-build prompt: `/media/echo/WD4TB1/privacy_coin/IMPLEMENTATION_PROMPT.md`
 - Generated non-build documentation/evidence: `/media/echo/WD4TB1/privacy_coin/cec-support/`
+- New subagent worktrees and task directories: `/media/echo/WD4TB1/privacy_coin/cec_subagents/`
+
+**Subagent directory rule (owner instruction, 2026-09-19):** Create every new subagent checkout, Git worktree, or task working directory inside `cec_subagents/`, using a distinct task directory. Do not create new sibling task directories directly under `privacy_coin/`. Existing retained worktree and evidence paths remain valid. In nested worktrees, resolve this file's parent-relative prompt, specification, and support references against the canonical application root listed above; keep shared reports/evidence in the canonical `cec-support/` tree.
 
 Run application builds from `cec/`, not from the parent or specification directory. Do not make the parent the application repository. Do not copy the entire pack or its old AGENTS.md into this repository.
 
