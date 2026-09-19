@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Separately tagged F01 controller composition; draft, native entry fail-closed.
+"""Separate F01 same-PID entry/topology; remaining native stages fail closed.
 
 This source does not modify or enter R0/R1/collector schemas. The genuine F01
 stopped-state fixture and repaired fixed client are external prerequisites.
@@ -12,7 +12,6 @@ as inclusion, reconstructs private votes or accepts arbitrary stage callbacks.
 """
 from __future__ import annotations
 
-import argparse
 import base64
 import fcntl
 import hashlib
@@ -21,6 +20,9 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
+import stat
+import subprocess
 import sys
 import time
 import types
@@ -39,6 +41,10 @@ SELF = Path(__file__).resolve()
 # actual qualification of the new native inspector and repaired child client.
 F01_INSPECTOR_QUALIFICATION_SHA256 = None
 F01_CLIENT_QUALIFICATION_SHA256 = None
+# Set only by a separately reviewed source qualification, never from input/HEAD.
+# The repaired client0196303 remains a prerequisite, not silently adopted here.
+ENTRY_DEPENDENCIES = None
+S = None
 FIXTURE_TAG = 'cec-publication-formed-withholding-fixture-v1'
 FIXTURE_RESULT = 'cec-publication-formed-withholding-fixture-result-v1'
 ACTIONS = ('seed', 'verify-live', 'verify-empty-prefixes', 'verify-inclusion', 'inspect-stopped')
@@ -83,10 +89,12 @@ def schedule(arm):
         'native_stop':680, 'inspect':800, 'closed':820}.items()}
 
 
-def qualification_required(freeze):
+def qualification_required(freeze=None):
     """Never route F01 through an old no-receipt/takeover inspector."""
     need(digest(F01_INSPECTOR_QUALIFICATION_SHA256), 'F01_GENUINE_STOPPED_INSPECTOR_NOT_QUALIFIED')
     need(digest(F01_CLIENT_QUALIFICATION_SHA256), 'F01_REPAIRED_CLIENT_NOT_QUALIFIED')
+    if freeze is None:
+        return
     need(freeze['inspector_qualification_sha256'] == F01_INSPECTOR_QUALIFICATION_SHA256
          and freeze['client_qualification_sha256'] == F01_CLIENT_QUALIFICATION_SHA256,
          'F01_QUALIFICATION_PIN')
@@ -451,29 +459,384 @@ class OracleLedger:
         raise Failure('F01_INCLUSION_RECIPIENT_REPLAY_STOPPED_PRIVACY_NOT_EXECUTED')
 
 
-def native_entry(_args):
-    # Even an arbitrary external PASS-shaped freeze cannot bypass these absent
-    # reviewed source qualifications. No run files are opened or processes
-    # launched before this gate.
-    qualification_required({})
-    raise Failure('F01_SAME_PID_ENTRY_TRACE_AND_INSPECTOR_INTEGRATION_REQUIRED')
+def captured(path, expected, maximum=512*1024):
+    """Load one pinned byte string; compile that capture, never import/pyc reread."""
+    need(type(path) is Path or isinstance(path, Path), 'F01_SOURCE_PATH')
+    need(path.is_absolute() and path.resolve(strict=True) == path and (expected is None or digest(expected)), 'F01_SOURCE_PIN')
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(fd)
+        need(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+             and 0 < before.st_size <= maximum, 'F01_SOURCE_BOUND')
+        raw = bytearray()
+        while len(raw) < before.st_size:
+            part = os.read(fd, min(65536, before.st_size-len(raw)))
+            need(part, 'F01_SOURCE_TRUNCATED')
+            raw.extend(part)
+        identity = lambda row:(row.st_dev,row.st_ino,row.st_mode,row.st_uid,row.st_nlink,
+                               row.st_size,row.st_mtime_ns,row.st_ctime_ns)
+        need(not os.read(fd,1) and identity(before) == identity(os.fstat(fd)) == identity(path.lstat())
+             and (expected is None or sha(raw) == expected), 'F01_SOURCE_CHANGED')
+        return bytes(raw)
+    finally:
+        os.close(fd)
+
+
+def bootstrap(controller_sha):
+    global S
+    pins = ENTRY_DEPENDENCIES
+    need(type(pins) is dict and set(pins) == {'ironwood-native-namespace-smoke.py','cec-formed-withholding-client.py'}
+         and all(digest(v) for v in pins.values()), 'F01_ENTRY_SOURCES_NOT_QUALIFIED')
+    captured(SELF,controller_sha)
+    path = SELF.parent/'ironwood-native-namespace-smoke.py'
+    raw = captured(path,pins[path.name])
+    need(S is None, 'F01_BOOTSTRAP_ONCE')
+    runtime = types.ModuleType('cec_formed_runtime')
+    runtime.__file__ = str(path)
+    exec(compile(raw,str(path),'exec'),runtime.__dict__)
+    captured(SELF.parent/'cec-formed-withholding-client.py',pins['cec-formed-withholding-client.py'])
+    S = runtime
+    return S.RuntimeContract('formed-withholding',extra_sources={SELF.name:controller_sha,
+        'cec-formed-withholding-client.py':pins['cec-formed-withholding-client.py']})
+
+
+def template(raw, expected, input_sha, controller_sha):
+    need(type(raw) is bytes and digest(expected) and sha(raw) == expected, 'F01_TEMPLATE_PIN')
+    value = S.parsed(raw,MAX_RECORD)
+    need(type(value) is dict and value.get('schema') == 'cec-formed-withholding-namespace-template-v1', 'F01_TEMPLATE_TAG')
+    need('runtime_plan_sha256' not in value and set(value) >= {'runtime_input_sha256','unit'}, 'F01_TEMPLATE_FIELDS')
+    projected = {k:v for k,v in value.items() if k not in ('runtime_input_sha256','unit')}
+    projected.update(schema='cec-formed-withholding-namespace-freeze-v1',runtime_plan_sha256=S.PLAN['plan_sha256'])
+    freeze_shape(projected)
+    need(value['runtime_input_sha256'] == input_sha == S.PLAN['input_sha256']
+         and value['controller_sha256'] == controller_sha == S.CONTRACT.extra_sources[SELF.name]
+         and value['runtime_sha256'] == ENTRY_DEPENDENCIES['ironwood-native-namespace-smoke.py']
+         and value['client_sha256'] == ENTRY_DEPENDENCIES['cec-formed-withholding-client.py'], 'F01_TEMPLATE_SOURCE_JOIN')
+    input_value = S.PLAN['input']
+    need(input_value['mode'] == 'cec' and all(value[k] == input_value[k] for k in
+         ('run_id','manifest_sha256','config_hash_hex'))
+         and value['genesis_sha256'] == input_value['engine_genesis_sha256']
+         and value['profile_id_hex'] == input_value['profile_identity']['profile_id_hex']
+         and value['source_closure_sha256'] == sha(encoded(input_value['source_sha256'])), 'F01_TEMPLATE_RUN_JOIN')
+    build_ref = input_value['build_freeze']
+    build_raw = S.read(Path(build_ref['path']),2*1024**2,False)
+    need(sha(build_raw) == build_ref['sha256'], 'F01_BUILD_PIN')
+    build = S.parsed(build_raw,2*1024**2)
+    need(build.get('source_commit') == value['source_commit'] and type(build.get('source_files')) is dict
+         and all(build['source_files'].get('scripts/'+name) == pin
+                 for name,pin in input_value['source_sha256'].items()), 'F01_BUILD_SOURCE_JOIN')
+    generated_raw = S.read(Path(input_value['run'])/'generated-public.json',S.FILE_LIMIT)
+    need(sha(generated_raw) == input_value['generated_public_sha256']
+         and S.parsed(generated_raw,S.FILE_LIMIT)['network_id_hex'] == value['network_id_hex'], 'F01_NETWORK_ID_JOIN')
+    need(type(value['unit']) is str and re.fullmatch(r'cec-ram-formed-withholding-[a-z0-9][a-z0-9-]{0,47}\.service',value['unit']), 'F01_TEMPLATE_UNIT')
+    qualification_required(projected)
+    return value,projected
+
+
+def secondary(primary, error):
+    if primary is None:
+        return error
+    # Public diagnostics never contain exception messages. Keep only typed
+    # secondary failure categories in the retained owner-only closeout.
+    return primary
+
+
+def service_identity(unit):
+    """Retain/reap a bounded exact systemd probe; do not infer MainPID from PPID."""
+    need(Path(S.PLAN['resources']['cgroup']).name == unit
+         and S.hexdigest(os.environ.get('INVOCATION_ID'),32), 'F01_DEDICATED_SERVICE')
+    names = ('Id','ActiveState','SubState','MainPID','ControlGroup','InvocationID',
+             'MemoryMax','MemorySwapMax','TasksMax','KillMode','SendSIGKILL','RuntimeMaxUSec','TimeoutStopUSec')
+    child,record,primary = None,None,None
+    try:
+        blocked = signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGTERM,signal.SIGINT,signal.SIGALRM})
+        try:
+            child = subprocess.Popen(['/usr/bin/systemctl','--user','show',unit,'--property='+','.join(names)],
+                                     stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            record = {'pid':child.pid,'start_ticks':S.process(child.pid)['start_ticks'],'parent_pid':os.getpid()}
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK,blocked)
+        out,err = child.communicate(timeout=min(3,S.remaining(3)))
+        need(child.returncode == 0 and len(out) <= 8192 and not err, 'F01_SERVICE_PROBE')
+        values = {}
+        for line in out.decode('ascii').splitlines():
+            key,sep,value = line.partition('=')
+            need(sep and key in names and key not in values, 'F01_SERVICE_FIELDS')
+            values[key] = value
+        need(set(values) == set(names) and values['Id'] == unit and values['ActiveState'] == 'active'
+             and values['SubState'] == 'running' and values['MainPID'] == str(os.getpid())
+             and values['ControlGroup'] == S.PLAN['resources']['cgroup']
+             and values['InvocationID'] == os.environ['INVOCATION_ID']
+             and values['MemoryMax'] == str(S.PLAN['resources']['memory_max_bytes'])
+             and values['MemorySwapMax'] == '0' and values['TasksMax'] == str(S.PLAN['resources']['tasks_max'])
+             and values['KillMode'] == 'control-group' and values['SendSIGKILL'] == 'yes'
+             and values['RuntimeMaxUSec'] in ('16min 40s','1000s') and values['TimeoutStopUSec'] == '45s',
+             'F01_SERVICE_IDENTITY_OR_BOUND')
+        return {'properties':values,'probe':record}
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        try:
+            if child is not None:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=1)
+                if record is None:
+                    record = {'pid':child.pid,'start_ticks':None,'parent_pid':os.getpid()}
+                record.update(exit_code=child.returncode,reaped=child.returncode is not None,
+                              identity_absent=not Path('/proc',str(child.pid)).exists())
+                for stream in (child.stdout,child.stderr):
+                    stream.close()
+                S.new_file(S.DIRECTORY/'formed-service-probe.json',encoded(record),0o400)
+        except BaseException as error:
+            if primary is None:
+                raise
+            secondary(primary,error)
+
+
+def enter(args, contract):
+    need(SELF == S.REPO/'scripts'/SELF.name, 'F01_CANONICAL_ENTRY')
+    captured(SELF,args.source_sha256)
+    before = S.prepare(Path(args.input),args.input_sha256,ENTRY_DEPENDENCIES['ironwood-native-namespace-smoke.py'],contract=contract)
+    S.new_file(S.DIRECTORY/'formed-entry-resources.json',encoded({'schema':'cec-formed-entry-resources-v1',
+        'resources':S.PLAN['resources'],'swap':before,'observed_ns':S.now_ns()}),0o400)
+    raw = S.read(Path(args.formed),MAX_RECORD)
+    value,_ = template(raw,args.formed_sha256,args.input_sha256,args.source_sha256)
+    service = service_identity(value['unit'])
+    S.new_file(S.DIRECTORY/'formed-template.json',raw,0o400)
+    need(not Path(f'/proc/self/task/{os.getpid()}/children').read_text().strip(), 'F01_ENTRY_CHILD_CENSUS')
+    unshare,python = (S.PLAN['input']['tool_images'][name] for name in ('unshare','python'))
+    unshare_fd, _ = S.mod('exec').verified_executable(Path(unshare['path']),unshare['sha256'],time.monotonic()+S.remaining(5))
+    python_fd = None
+    try:
+        python_fd,image = S.mod('exec').verified_executable(Path(python['path']),python['sha256'],time.monotonic()+S.remaining(5))
+        need(os.fstat(python_fd).st_size == python['bytes'], 'F01_ENTRY_IMAGE_SIZE')
+        entry = {'schema':'cec-formed-same-pid-entry-v1',
+            'process':{k:S.process(os.getpid())[k] for k in ('pid','start_ticks','parent_pid')},
+            'clock':S.clock(),'cgroup':S.PLAN['resources']['cgroup'],'runtime_plan_sha256':S.PLAN['plan_sha256'],
+            'controller_sha256':args.source_sha256,'template_sha256':args.formed_sha256,
+            'invocation_id':os.environ['INVOCATION_ID'],'python_fd':python_fd,'python_image':image,'service':service}
+        raw_entry = encoded(entry)
+        S.new_file(S.DIRECTORY/'formed-same-pid-entry.json',raw_entry,0o400)
+        os.set_inheritable(python_fd,True)
+        argv = [unshare['path'],'--user','--net','--map-current-user','--keep-caps',
+            f'/proc/self/fd/{python_fd}','-I','-B',str(S.DIRECTORY/'source'/SELF.name),
+            '--bridge',str(S.DIRECTORY),S.PLAN['plan_sha256'],args.formed_sha256,sha(raw_entry),str(python_fd)]
+        os.execve(unshare_fd,argv,dict(os.environ))
+        raise Failure('F01_NAMESPACE_EXEC_RETURNED')
+    finally:
+        os.close(unshare_fd)
+        if python_fd is not None:
+            os.close(python_fd)
+
+
+def authenticate_bridge(arguments):
+    need(len(arguments) == 3 and all(digest(v) for v in arguments[:2])
+         and re.fullmatch('[1-9][0-9]{0,9}',arguments[2]), 'F01_BRIDGE_ARGUMENTS')
+    template_sha,entry_sha,number = arguments
+    fd = int(number)
+    raw = S.read(S.DIRECTORY/'formed-same-pid-entry.json',MAX_RECORD)
+    need(sha(raw) == entry_sha, 'F01_SAME_PID_ENTRY_PIN')
+    entry = S.parsed(raw,MAX_RECORD)
+    fields(entry,'schema process clock cgroup runtime_plan_sha256 controller_sha256 template_sha256 invocation_id python_fd python_image service')
+    actual = S.process(os.getpid())
+    need(entry['schema'] == 'cec-formed-same-pid-entry-v1'
+         and entry['process'] == {k:actual[k] for k in ('pid','start_ticks','parent_pid')}
+         and all(integer(entry['process'][k],1) for k in ('pid','start_ticks','parent_pid'))
+         and entry['runtime_plan_sha256'] == S.PLAN['plan_sha256']
+         and entry['controller_sha256'] == S.CONTRACT.extra_sources[SELF.name]
+         and entry['template_sha256'] == template_sha and entry['clock'] == S.clock()
+         and entry['cgroup'] == S.PLAN['resources']['cgroup']
+         and entry['invocation_id'] == os.environ.get('INVOCATION_ID')
+         and integer(entry['python_fd'],3,2**31-1) and entry['python_fd'] == fd, 'F01_SAME_SERVICE_MAINPID')
+    image = entry['python_image']
+    fields(image,'device inode sha256')
+    need(integer(image['device']) and integer(image['inode'],1) and digest(image['sha256']), 'F01_ENTRY_IMAGE_FIELDS')
+    python = S.PLAN['input']['tool_images']['python']
+    executable = os.stat('/proc/self/exe')
+    need(os.path.samestat(executable,os.fstat(fd))
+         and (executable.st_dev,executable.st_ino) == (image['device'],image['inode'])
+         and image['sha256'] == python['sha256']
+         and executable.st_size == python['bytes'], 'F01_ENTRY_IMAGE_IDENTITY')
+    # Reauthenticate retained bytes, not merely a descriptor number or same inode.
+    check_fd,checked = S.mod('exec').verified_executable(Path(python['path']),python['sha256'],time.monotonic()+S.remaining(5))
+    try:
+        need(os.path.samestat(os.fstat(fd),os.fstat(check_fd)) and checked == image, 'F01_ENTRY_IMAGE_CHANGED')
+    finally:
+        os.close(check_fd)
+    wanted = [f'/proc/self/fd/{fd}','-I','-B',str(SELF),'--bridge',str(S.DIRECTORY),
+              S.PLAN['plan_sha256'],template_sha,entry_sha,number]
+    need(S.mod('exec').small('/proc/self/cmdline') == b'\0'.join(v.encode() for v in wanted)+b'\0', 'F01_ENTRY_ARGV')
+    namespace = S.isolated()
+    need(not Path(f'/proc/self/task/{os.getpid()}/children').read_text().strip(), 'F01_BRIDGE_CHILD_CENSUS')
+    value,freeze = template(S.read(S.DIRECTORY/'formed-template.json',MAX_RECORD),template_sha,
+                          S.PLAN['input_sha256'],entry['controller_sha256'])
+    need(entry['service']['properties']['Id'] == value['unit']
+         and entry['service']['properties']['MainPID'] == str(os.getpid())
+         and entry['service']['probe']['reaped'] is True and entry['service']['probe']['identity_absent'] is True
+         and type(entry['service']['probe']['exit_code']) is int and entry['service']['probe']['exit_code'] == 0,
+         'F01_SERVICE_PROBE_CLOSED')
+    os.close(fd)
+    return entry,namespace,freeze
+
+
+def topology(holders, descriptors):
+    """Qualified fixed five-holder topology; retain ownership before readiness."""
+    own = S.isolated()
+    need(socket.if_nameindex() == [(1,'lo')], 'F01_FRESH_BRIDGE_NAMESPACE')
+    S.context_record('bridge',own,S.process(os.getpid()))
+    user_fd = os.open('/proc/self/ns/user',os.O_RDONLY|os.O_CLOEXEC)
+    descriptors.append(user_fd)
+    net_fds = {}
+    for role in S.ROLES:
+        image = S.PLAN['input']['tool_images']['python']
+        fd,pinned = S.mod('exec').verified_executable(Path(image['path']),image['sha256'],time.monotonic()+S.remaining(5))
+        try:
+            item = S.retain('holder-'+role,S.inner_args('--holder',role),interactive=True,image_fd=fd,pass_fds=(fd,))
+        finally:
+            os.close(fd)
+        holders[role] = item
+        ready = item['line'].receive(S.remaining(10))
+        actual = S.owned_identity(item,True)
+        need(type(ready) is dict and set(ready) == {'status','process','namespace'} and ready['status'] == 'READY'
+             and ready['process']['pid'] == item['child'].pid and ready['process']['start_ticks'] == actual['start_ticks']
+             and ready['namespace'] == S.namespaces(item['child'].pid)
+             and ready['namespace']['user'] == own['user'] and ready['namespace']['net'] != own['net'], 'F01_HOLDER_EXEC_CONTEXT')
+        actual_image = os.stat(f'/proc/{item["child"].pid}/exe')
+        need((actual_image.st_dev,actual_image.st_ino) == (pinned['device'],pinned['inode'])
+             and S.mod('exec').small(f'/proc/{item["child"].pid}/cmdline')
+             == b'\0'.join(v.encode() for v in S.inner_args('--holder',role))+b'\0', 'F01_HOLDER_EXEC_IMAGE')
+        fd = os.open(f'/proc/{item["child"].pid}/ns/net',os.O_RDONLY|os.O_CLOEXEC)
+        descriptors.append(fd)
+        net_fds[role] = fd
+        S.mod('exec').namespace_identity(fd,'net',ready['namespace']['net'])
+        item['namespace'] = ready['namespace']
+        S.context_record(role,ready['namespace'],actual)
+    need(len({own['net'],*(item['namespace']['net'] for item in holders.values())}) == 6, 'F01_SIX_DISTINCT_NAMESPACES')
+    S.save('topology-peers.json',{role:{'pid':item['child'].pid,'start_ticks':item['record']['start_ticks'],
+        'namespace':item['namespace']} for role,item in holders.items()})
+    S.configure('bridge')
+    for role in S.ROLES:
+        need(S.call(holders[role],'configure',S.remaining(30)) == {'status':'CONFIGURED'}, 'F01_HOLDER_CONFIGURE')
+    return net_fds,user_fd
+
+
+def compose_topology(entry, namespace, freeze):
+    """Entry slice only: no seed/native/former callback can bypass missing stages."""
+    holders,descriptors,primary = {},[],None
+    final = {'schema':'cec-formed-entry-closeout-v1','status':'FAIL','native_started':False,'secondary_failures':[]}
+    try:
+        authority = {'schema':'cec-formed-entry-authority-v1','process':entry['process'],'clock':entry['clock'],
+            'cgroup':entry['cgroup'],'namespace':namespace,'runtime_plan_sha256':S.PLAN['plan_sha256'],
+            'controller_sha256':entry['controller_sha256']}
+        S.new_file(S.DIRECTORY/'formed-entry-authority.json',encoded(authority),0o400)
+        S.new_file(S.DIRECTORY/'formed-freeze.json',encoded(freeze),0o400)
+        topology(holders,descriptors)
+        raise Failure('F01_FIXTURE_FORMER_ORCHESTRATION_NOT_IMPLEMENTED')
+    except BaseException as error:
+        primary = error
+    finally:
+        S.begin_cleanup()
+        try:
+            final['children'] = S.close_all()
+            need(all(r.get('reaped') and r.get('identity_absent') and not r.get('cleanup_error')
+                     for r in final['children']), 'F01_ENTRY_CHILD_CLOSEOUT')
+        except BaseException as error:
+            primary = secondary(primary,error)
+            final['secondary_failures'].append('CHILD_CLOSEOUT_FAILED')
+        try:
+            # This entry-only topology has fewer than the existing1024 census
+            # bound. Do not widen it to pretend the full1536-child case ran.
+            final['whole_tree'] = S.closed_census(os.getpid())
+        except BaseException as error:
+            primary = secondary(primary,error)
+            final['secondary_failures'].append('TREE_CENSUS_FAILED')
+        for fd in reversed(descriptors):
+            try:
+                os.close(fd)
+            except BaseException as error:
+                primary = secondary(primary,error)
+                final['secondary_failures'].append('DESCRIPTOR_CLOSE_FAILED')
+        try:
+            final['swap_after'] = S.mod('forwarder').checked_resources(S.PLAN['resources'])
+        except BaseException as error:
+            primary = secondary(primary,error)
+            final['secondary_failures'].append('RESOURCE_CLOSEOUT_FAILED')
+        try:
+            S.save('formed-entry-closeout-private.json',final)
+        except BaseException as error:
+            primary = secondary(primary,error)
+    if primary is not None:
+        raise primary
+    raise Failure('F01_ENTRY_CANNOT_CLAIM_NATIVE_SUCCESS')
+
+
+def native_entry(args):
+    # Deliberate prerequisite gate precedes input/run reads and namespace work.
+    qualification_required()
+    contract = bootstrap(args.source_sha256)
+    S.install_signals()
+    return enter(args,contract)
+
+
+def helper_entry(arguments):
+    need(len(arguments) >= 3 and arguments[0] in ('--bridge','--holder','--tool','--probe'), 'F01_HELPER_ENTRY_ONLY')
+    mode,directory,expected,*rest = arguments
+    qualification_required()
+    # Independently pinned dependencies are required before reading runtime input.
+    # The self hash is then joined to the entire authenticated retained plan.
+    need(type(ENTRY_DEPENDENCIES) is dict, 'F01_ENTRY_SOURCES_NOT_QUALIFIED')
+    raw = captured(SELF,None)
+    contract = bootstrap(sha(raw))
+    S.install_signals()
+    deadline = None
+    if len(rest) >= 2 and rest[-2] == '--work-deadline-ns':
+        need(re.fullmatch('[1-9][0-9]{0,19}',rest[-1]), 'F01_HELPER_DEADLINE')
+        deadline,rest = int(rest[-1]),rest[:-2]
+    S.AUXILIARY = mode in ('--holder','--tool')
+    S.context_from_plan(Path(directory),expected,contract=contract)
+    if deadline is not None:
+        need(mode != '--bridge' and S.now_ns() < deadline <= S.PLAN['work_deadline_ns'], 'F01_HELPER_ABSOLUTE_DEADLINE')
+        S.CALL_DEADLINE_NS = deadline
+    if mode == '--bridge':
+        need(deadline is None, 'F01_BRIDGE_NO_OVERRIDE')
+        return compose_topology(*authenticate_bridge(rest))
+    if mode == '--holder':
+        need(len(rest) == 1 and rest[0] in S.ROLES, 'F01_HOLDER_ARGUMENTS')
+        return S.holder(rest[0])
+    if mode == '--tool':
+        need(2 <= len(rest) <= 16, 'F01_TOOL_ARGUMENTS')
+        return S.tool_main(rest[0],rest[1:])
+    need(len(rest) == 4 and all(re.fullmatch('[1-9][0-9]{0,9}',v) for v in rest[1:3])
+         and all(3 <= int(v) < 2**31 for v in rest[1:3]) and rest[1] != rest[2] and digest(rest[3]), 'F01_PROBE_ARGUMENTS')
+    return S.probe_main(rest[0],int(rest[1]),int(rest[2]),rest[3])
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--input',required=True)
-    parser.add_argument('--input-sha256',required=True)
-    parser.add_argument('--source-sha256',required=True)
-    parser.add_argument('--freeze',required=True)
-    parser.add_argument('--freeze-sha256',required=True)
-    args = parser.parse_args()
+    os.umask(0o077)
+    args = sys.argv[1:]
+    if args and args[0] in ('--bridge','--holder','--tool','--probe'):
+        return helper_entry(args)
+    flags = ('--input','--input-sha256','--source-sha256','--formed','--formed-sha256')
+    need(len(args) == 10 and tuple(args[::2]) == flags, 'F01_OUTER_ARGUMENTS')
+    need(all(digest(args[n]) for n in (3,5,9)), 'F01_OUTER_PINS')
+    return native_entry(types.SimpleNamespace(input=args[1],input_sha256=args[3],
+        source_sha256=args[5],formed=args[7],formed_sha256=args[9]))
+
+
+def entrypoint():
     try:
-        return native_entry(args)
-    except Failure as error:
+        return main()
+    except Exception as error:
+        # Fixed class plus enumerated codes only; arbitrary payloads stay private.
+        known = {'F01_GENUINE_STOPPED_INSPECTOR_NOT_QUALIFIED','F01_REPAIRED_CLIENT_NOT_QUALIFIED',
+                 'F01_ENTRY_SOURCES_NOT_QUALIFIED','F01_FIXTURE_FORMER_ORCHESTRATION_NOT_IMPLEMENTED'}
+        code = str(error) if type(error) is Failure and str(error) in known else 'F01_ENTRY_REFUSED'
         print(json.dumps({'schema':'cec-formed-withholding-controller-refusal-v1','status':'BLOCKED',
-                          'code':str(error),'native_started':False}),file=sys.stderr)
+                          'code':code,'native_started':False}),file=sys.stderr)
         return 1
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    raise SystemExit(entrypoint())
