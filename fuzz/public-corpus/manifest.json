@@ -1,0 +1,98 @@
+{
+  "classification": "public synthetic CEC conformance vectors only",
+  "schema": "cec-public-fuzz-corpus-v1",
+  "seeds": {
+    "cec_frame_decoder": {
+      "bytes": 87,
+      "max_len": 65540,
+      "path": "fuzz/public-corpus/cec_frame_decoder/public-seed",
+      "sha256": "1b26e73321f16203a4175809d97ff886a5ed9f0aa7cf82e83d3689f9abab5796"
+    },
+    "certificate_decoder": {
+      "bytes": 234,
+      "max_len": 298,
+      "path": "fuzz/public-corpus/certificate_decoder/public-seed",
+      "sha256": "4a38a5e8eb304d841d795b1c22c186f0653dc4fff5a160c9c9addddf118e4ed0"
+    },
+    "checkpoint_proposal_validator": {
+      "bytes": 9746,
+      "max_len": 1048576,
+      "path": "fuzz/public-corpus/checkpoint_proposal_validator/public-seed",
+      "sha256": "996e3bbdf299d07d295ec79293409980a8f30635e04e0b4710220284d3ee2a79"
+    },
+    "cj_cec_decoder": {
+      "bytes": 1454,
+      "max_len": 1048576,
+      "path": "fuzz/public-corpus/cj_cec_decoder/public-seed",
+      "sha256": "837d2e6b62cb7b612f711879b93d395e7cbae0e771da181eb4b05628583c2203"
+    },
+    "genesis_input_validator": {
+      "bytes": 27059,
+      "max_len": 67108864,
+      "path": "fuzz/public-corpus/genesis_input_validator/public-seed",
+      "sha256": "687723c6f09a6f506d7b22b29ad73f590fd2088539fdd066371939c98de95f00"
+    },
+    "genesis_input_validator_plan": {
+      "bytes": 488,
+      "max_len": 67108864,
+      "path": "fuzz/public-corpus/genesis_input_validator/public-plan-seed",
+      "sha256": "ac4296b41ac4dd6b0b615d36aade4bb41f66afbd19d8bf16f9770febb668e4cb"
+    },
+    "native_field_adapter": {
+      "bytes": 9142,
+      "max_len": 9142,
+      "path": "fuzz/public-corpus/native_field_adapter/public-seed",
+      "sha256": "0264af57f99c094b56f743509969b5d3aba7fbcf55c34d360f8c017696b1a080"
+    },
+    "payment_decoder": {
+      "bytes": 9257,
+      "max_len": 9257,
+      "path": "fuzz/public-corpus/payment_decoder/public-seed",
+      "sha256": "f19daab2d491c751f24587225a427d4372723292194da1db40b83d95a52b2fe1"
+    },
+    "receipt_decoder": {
+      "bytes": 9737,
+      "max_len": 10608,
+      "path": "fuzz/public-corpus/receipt_decoder/public-seed",
+      "sha256": "539953cfaa5e09d88526cef57d5218bfba1d25b04e96e55cd984e35bda6511b7"
+    },
+    "wallet_artifact_decoder": {
+      "bytes": 524,
+      "max_len": 67108864,
+      "path": "fuzz/public-corpus/wallet_artifact_decoder/public-seed",
+      "sha256": "1e8fb017d891a59ae97e1cc8875e28af1ffd11dd3dce6dd83bca7d482213ea9b"
+    }
+  },
+  "sources": [
+    {
+      "bytes": 1454,
+      "path": "artifacts/ledger-vectors/network-descriptor.json",
+      "sha256": "837d2e6b62cb7b612f711879b93d395e7cbae0e771da181eb4b05628583c2203"
+    },
+    {
+      "bytes": 1233,
+      "path": "artifacts/ledger-vectors/checkpoint-state.json",
+      "sha256": "763d0d91d4d3b1db6b0a7331a728f3c2b3c1c8f44485603e7deb17046db1a0af"
+    },
+    {
+      "bytes": 9741,
+      "path": "artifacts/ledger-vectors/checkpoint-entry.bin",
+      "sha256": "313fad18bba575ea4a8d4c153e6b5c63b9225923cdaca5596dc274da0de453aa"
+    },
+    {
+      "bytes": 272,
+      "path": "artifacts/ledger-vectors/genesis-metadata.json",
+      "sha256": "0aac40d794aacffd60aa0ba3f4abf1484557d57e16682034739fb71e931a24d5"
+    },
+    {
+      "bytes": 9150,
+      "path": "artifacts/ledger-vectors/genesis-bundles.bin",
+      "sha256": "32cd25757c52452eb9f01fc8e2fa990f619fe73a62e146e58870f9e4e32ccacf"
+    },
+    {
+      "bytes": 2532,
+      "path": "artifacts/crypto-profile.json",
+      "sha256": "769f988852b66031d1bc13ae65692cb43b3e5bb56781b67ad9824e765bdee1ee"
+    }
+  ]
+}

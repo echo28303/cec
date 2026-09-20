@@ -1,0 +1,86 @@
+[package]
+name = "cec-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+age = { version = "=0.12.1", default-features = false }
+cec-abci = { path = "../crates/cec-abci" }
+cec-core = { path = "../crates/cec-core" }
+cec-crypto = { path = "../crates/cec-crypto" }
+cec-ledger = { path = "../crates/cec-ledger" }
+cec-lab = { path = "../crates/cec-lab" }
+cec-wallet = { path = "../crates/cec-wallet" }
+libfuzzer-sys = "=0.4.13"
+serde_json = "=1.0.145"
+sha2 = "=0.10.9"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "cec_frame_decoder"
+path = "fuzz_targets/cec_frame_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cj_cec_decoder"
+path = "fuzz_targets/cj_cec_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "payment_decoder"
+path = "fuzz_targets/payment_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "certificate_decoder"
+path = "fuzz_targets/certificate_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "receipt_decoder"
+path = "fuzz_targets/receipt_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "native_field_adapter"
+path = "fuzz_targets/native_field_adapter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "genesis_input_validator"
+path = "fuzz_targets/genesis_input_validator.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "checkpoint_proposal_validator"
+path = "fuzz_targets/checkpoint_proposal_validator.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wallet_artifact_decoder"
+path = "fuzz_targets/wallet_artifact_decoder.rs"
+test = false
+doc = false
+bench = false
