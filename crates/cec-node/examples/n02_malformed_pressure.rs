@@ -239,6 +239,12 @@ enum PollEnd {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SenderSettlement {
+    Closed,
+    TimedOut,
+}
+
 #[derive(Debug)]
 struct Outcome {
     request_identity: String,
@@ -936,13 +942,6 @@ async fn drain_after_cancellation(
     while let Ok(identity) = accounting.written_rx.try_recv() {
         record_written(identity, accounting.indexes, accounting.outcomes)?;
     }
-    mark_remaining(
-        accounting.pending,
-        accounting.outcomes,
-        origin,
-        "OUTSTANDING_CANCELLED",
-        "CANCELLED_BEFORE_OFFER",
-    );
     Ok(())
 }
 
@@ -968,35 +967,39 @@ fn mark_remaining(
     }
 }
 
-async fn settle_after_error(
+async fn settle_written_notices(
     accounting: &mut Accounting<'_>,
-    origin: Instant,
     drain_timeout: Duration,
-) {
+) -> AppResult<SenderSettlement> {
     let deadline = Instant::now() + drain_timeout;
     loop {
         let notice = match tokio::time::timeout_at(deadline, accounting.written_rx.recv()).await {
             Ok(Some(notice)) => notice,
-            Ok(None) | Err(_) => break,
+            Ok(None) => return Ok(SenderSettlement::Closed),
+            Err(_) => return Ok(SenderSettlement::TimedOut),
         };
-        if let Some(index) = accounting.indexes.get(&notice.identity).copied()
-            && !accounting.outcomes[index].written
-            && accounting.outcomes[index]
-                .sender_offer_elapsed_ns
-                .is_some_and(|offered| offered <= notice.local_flush_elapsed_ns)
-        {
-            accounting.outcomes[index].written = true;
-            accounting.outcomes[index].local_write_flush_elapsed_ns =
-                Some(notice.local_flush_elapsed_ns);
-        }
+        record_written(notice, accounting.indexes, accounting.outcomes)?;
     }
+}
+
+async fn shutdown_and_settle(
+    swarm: RawSwarm,
+    accounting: &mut Accounting<'_>,
+    origin: Instant,
+    drain_timeout: Duration,
+    offered_code: &'static str,
+    unoffered_code: &'static str,
+) -> AppResult<SenderSettlement> {
+    drop(swarm);
+    let settlement = settle_written_notices(accounting, drain_timeout).await;
     mark_remaining(
         accounting.pending,
         accounting.outcomes,
         origin,
-        "POST_START_ERROR_CANCELLED",
-        "POST_START_ERROR_BEFORE_OFFER",
+        offered_code,
+        unoffered_code,
     );
+    settlement
 }
 
 #[derive(Clone, Copy)]
@@ -1258,11 +1261,13 @@ async fn execute_inner(
     }
 
     if let Some(code) = failure {
-        drop(swarm);
-        settle_after_error(
+        let _ = shutdown_and_settle(
+            swarm,
             &mut accounting,
             origin,
             Duration::from_millis(plan.source.drain_timeout_ms),
+            "POST_START_ERROR_CANCELLED",
+            "POST_START_ERROR_BEFORE_OFFER",
         )
         .await;
         return finalize_report(
@@ -1277,11 +1282,13 @@ async fn execute_inner(
         && let Err(error) =
             drain_after_cancellation(&mut swarm, &plan, &mut accounting, origin).await
     {
-        drop(swarm);
-        settle_after_error(
+        let _ = shutdown_and_settle(
+            swarm,
             &mut accounting,
             origin,
             Duration::from_millis(plan.source.drain_timeout_ms),
+            "POST_START_ERROR_CANCELLED",
+            "POST_START_ERROR_BEFORE_OFFER",
         )
         .await;
         return finalize_report(
@@ -1292,18 +1299,26 @@ async fn execute_inner(
             origin,
         );
     }
-    drop(swarm);
-    finalize_report(
-        &plan,
-        plan_hash,
-        outcomes,
-        if cancelled {
-            Lifecycle::Cancelled
-        } else {
-            Lifecycle::Finished
-        },
-        origin,
-    )
+    let lifecycle = if cancelled {
+        match shutdown_and_settle(
+            swarm,
+            &mut accounting,
+            origin,
+            Duration::from_millis(plan.source.drain_timeout_ms),
+            "OUTSTANDING_CANCELLED",
+            "CANCELLED_BEFORE_OFFER",
+        )
+        .await
+        {
+            Ok(SenderSettlement::Closed) => Lifecycle::Cancelled,
+            Ok(SenderSettlement::TimedOut) => Lifecycle::Incomplete("SENDER_SHUTDOWN_UNCONFIRMED"),
+            Err(error) => Lifecycle::Incomplete(error.0),
+        }
+    } else {
+        drop(swarm);
+        Lifecycle::Finished
+    };
+    finalize_report(&plan, plan_hash, outcomes, lifecycle, origin)
 }
 
 async fn execute(plan: ValidatedPlan, key: identity::Keypair, plan_hash: String) -> Report {
@@ -1323,14 +1338,16 @@ fn same_file(path: &Path, device: u64, inode: u64) -> bool {
     })
 }
 
-fn reserve_output_with<F>(
+fn reserve_output_with<I, W>(
     path: &Path,
     plan: &ValidatedPlan,
     plan_hash: &str,
-    write_marker: F,
+    inspect_created: I,
+    write_marker: W,
 ) -> AppResult<ReservedOutput>
 where
-    F: FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    I: FnOnce(&File, &Path) -> io::Result<fs::Metadata>,
+    W: FnOnce(&mut File, &[u8]) -> io::Result<()>,
 {
     let owner_uid = effective_uid()?;
     let mut marker = serde_json::to_vec_pretty(&serde_json::json!({
@@ -1353,14 +1370,8 @@ where
     )
     .map_err(|_| AppError("OUTPUT_CREATE"))?;
     let file = File::from(descriptor);
-    let metadata = match file.metadata() {
-        Ok(metadata) => metadata,
-        Err(_) => {
-            drop(file);
-            let _ = fs::remove_file(path);
-            return Err(AppError("OUTPUT_CREATE"));
-        }
-    };
+    let metadata =
+        inspect_created(&file, path).map_err(|_| AppError("OUTPUT_CREATE_IDENTITY_UNRESOLVED"))?;
     let mut output = UncommittedOutput {
         file: Some(file),
         path: path.to_path_buf(),
@@ -1382,10 +1393,22 @@ where
 }
 
 fn reserve_output(path: &Path, plan: &ValidatedPlan, plan_hash: &str) -> AppResult<ReservedOutput> {
-    reserve_output_with(path, plan, plan_hash, |file, marker| file.write_all(marker))
+    reserve_output_with(
+        path,
+        plan,
+        plan_hash,
+        |file, _| file.metadata(),
+        |file, marker| file.write_all(marker),
+    )
 }
 
-fn create_staged_output(output: &ReservedOutput) -> AppResult<UncommittedOutput> {
+fn create_staged_output_with<I>(
+    output: &ReservedOutput,
+    mut inspect_created: I,
+) -> AppResult<UncommittedOutput>
+where
+    I: FnMut(&File, &Path) -> io::Result<fs::Metadata>,
+{
     let parent = output
         .path
         .parent()
@@ -1409,14 +1432,8 @@ fn create_staged_output(output: &ReservedOutput) -> AppResult<UncommittedOutput>
             Err(_) => return Err(AppError("OUTPUT_WRITE")),
         };
         let file = File::from(descriptor);
-        let metadata = match file.metadata() {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                drop(file);
-                let _ = fs::remove_file(&path);
-                return Err(AppError("OUTPUT_WRITE"));
-            }
-        };
+        let metadata = inspect_created(&file, &path)
+            .map_err(|_| AppError("OUTPUT_STAGE_IDENTITY_UNRESOLVED"))?;
         return Ok(UncommittedOutput {
             file: Some(file),
             path,
@@ -1426,6 +1443,10 @@ fn create_staged_output(output: &ReservedOutput) -> AppResult<UncommittedOutput>
         });
     }
     Err(AppError("OUTPUT_WRITE"))
+}
+
+fn create_staged_output(output: &ReservedOutput) -> AppResult<UncommittedOutput> {
+    create_staged_output_with(output, |file, _| file.metadata())
 }
 
 fn write_report(output: &mut ReservedOutput, report: &Report) -> AppResult<()> {
@@ -1734,13 +1755,86 @@ mod tests {
         )
         .unwrap();
         let output = directory.0.join("result.json");
-        let error = reserve_output_with(&output, &plan, &"00".repeat(32), |file, _| {
-            file.write_all(b"{")?;
-            Err(io::Error::other("injected marker failure"))
-        })
+        let error = reserve_output_with(
+            &output,
+            &plan,
+            &"00".repeat(32),
+            |file, _| file.metadata(),
+            |file, _| {
+                file.write_all(b"{")?;
+                Err(io::Error::other("injected marker failure"))
+            },
+        )
         .unwrap_err();
         assert_eq!(error.0, "OUTPUT_WRITE");
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn reservation_metadata_failure_preserves_unverified_replacement() {
+        let directory = TestDirectory::new("reservation-metadata");
+        let sender = identity::Keypair::generate_ed25519();
+        let target = identity::Keypair::generate_ed25519();
+        let plan = validate_plan(
+            plan(
+                sender.public().to_peer_id(),
+                target.public().to_peer_id(),
+                "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
+            ),
+            loopback_snapshot(),
+        )
+        .unwrap();
+        let output = directory.0.join("result.json");
+        let retained = directory.0.join("created-object");
+        let replacement = b"public replacement evidence\n";
+        let error = reserve_output_with(
+            &output,
+            &plan,
+            &"00".repeat(32),
+            |_, created_path| {
+                fs::rename(created_path, &retained).unwrap();
+                write_private(created_path, replacement);
+                Err(io::Error::other("injected metadata failure"))
+            },
+            |file, marker| file.write_all(marker),
+        )
+        .unwrap_err();
+        assert_eq!(error.0, "OUTPUT_CREATE_IDENTITY_UNRESOLVED");
+        assert_eq!(fs::read(output).unwrap(), replacement);
+        assert!(retained.metadata().unwrap().is_file());
+    }
+
+    #[test]
+    fn staging_metadata_failure_preserves_unverified_replacement() {
+        let directory = TestDirectory::new("staging-metadata");
+        let sender = identity::Keypair::generate_ed25519();
+        let target = identity::Keypair::generate_ed25519();
+        let plan = validate_plan(
+            plan(
+                sender.public().to_peer_id(),
+                target.public().to_peer_id(),
+                "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
+            ),
+            loopback_snapshot(),
+        )
+        .unwrap();
+        let output_path = directory.0.join("result.json");
+        let output = reserve_output(&output_path, &plan, &"00".repeat(32)).unwrap();
+        let marker = fs::read(&output_path).unwrap();
+        let retained = directory.0.join("created-stage");
+        let replacement = b"public stage replacement evidence\n";
+        let mut replacement_path = None;
+        let error = create_staged_output_with(&output, |_, created_path| {
+            fs::rename(created_path, &retained).unwrap();
+            write_private(created_path, replacement);
+            replacement_path = Some(created_path.to_path_buf());
+            Err(io::Error::other("injected metadata failure"))
+        })
+        .unwrap_err();
+        assert_eq!(error.0, "OUTPUT_STAGE_IDENTITY_UNRESOLVED");
+        assert_eq!(fs::read(output_path).unwrap(), marker);
+        assert_eq!(fs::read(replacement_path.unwrap()).unwrap(), replacement);
+        assert!(retained.metadata().unwrap().is_file());
     }
 
     #[test]
@@ -1827,7 +1921,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn error_settlement_waits_for_late_closed_channel_notice() {
+    async fn cancellation_shutdown_records_late_codec_notice_before_marking_pending() {
         let sender = identity::Keypair::generate_ed25519();
         let target = identity::Keypair::generate_ed25519();
         let plan = validate_plan(
@@ -1839,12 +1933,8 @@ mod tests {
             loopback_snapshot(),
         )
         .unwrap();
+        let origin = Instant::now();
         let mut outcomes = planned_outcomes(&plan);
-        outcomes[0].offered = true;
-        outcomes[0].sender_offer_elapsed_ns = Some(1);
-        outcomes[0].terminal = Some(Terminal::Refused);
-        outcomes[0].code = Some("TEST_REFUSED");
-        outcomes[0].sender_terminal_elapsed_ns = Some(3);
         let indexes = outcomes
             .iter()
             .enumerate()
@@ -1852,16 +1942,7 @@ mod tests {
             .collect::<HashMap<_, _>>();
         let identity = outcomes[0].request_identity.clone();
         let (written_tx, mut written_rx) = mpsc::channel(outcomes.len() + 1);
-        let sender = tokio::spawn(async move {
-            tokio::task::yield_now().await;
-            written_tx
-                .send(WrittenNotice {
-                    identity,
-                    local_flush_elapsed_ns: 2,
-                })
-                .await
-                .unwrap();
-        });
+        let mut swarm = build_swarm(&sender, &plan, written_tx.clone(), origin).unwrap();
         let mut pending = HashMap::new();
         let mut accounting = Accounting {
             written_rx: &mut written_rx,
@@ -1869,10 +1950,120 @@ mod tests {
             pending: &mut pending,
             outcomes: &mut outcomes,
         };
-        settle_after_error(&mut accounting, Instant::now(), Duration::from_secs(1)).await;
-        sender.await.unwrap();
+        offer(
+            &mut swarm,
+            &plan,
+            0,
+            Vec::new(),
+            Duration::ZERO,
+            origin,
+            &mut accounting,
+        )
+        .unwrap();
+        let context = plan.context;
+        let max_frame = plan.source.max_frame;
+        let writer = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            let mut codec = RawCodec {
+                context,
+                max_frame,
+                written: written_tx,
+                origin,
+            };
+            let mut sink = futures::io::Cursor::new(Vec::new());
+            request_response::Codec::write_request(
+                &mut codec,
+                &StreamProtocol::new(PROTOCOL),
+                &mut sink,
+                RawRequest {
+                    identity,
+                    bytes: Vec::new(),
+                    hold: Duration::ZERO,
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let settlement = shutdown_and_settle(
+            swarm,
+            &mut accounting,
+            origin,
+            Duration::from_secs(1),
+            "TEST_CANCELLED",
+            "TEST_CANCELLED_BEFORE_OFFER",
+        )
+        .await
+        .unwrap();
+        writer.await.unwrap();
+        assert_eq!(settlement, SenderSettlement::Closed);
         assert!(outcomes[0].written);
-        assert_eq!(outcomes[0].local_write_flush_elapsed_ns, Some(2));
+        assert_eq!(outcomes[0].terminal, Some(Terminal::Cancelled));
+        assert_eq!(outcomes[0].code, Some("TEST_CANCELLED"));
+        assert!(outcomes[0].local_write_flush_elapsed_ns <= outcomes[0].sender_terminal_elapsed_ns);
+    }
+
+    #[tokio::test]
+    async fn cancellation_shutdown_timeout_is_explicitly_incomplete() {
+        let sender = identity::Keypair::generate_ed25519();
+        let target = identity::Keypair::generate_ed25519();
+        let plan = validate_plan(
+            plan(
+                sender.public().to_peer_id(),
+                target.public().to_peer_id(),
+                "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
+            ),
+            loopback_snapshot(),
+        )
+        .unwrap();
+        let origin = Instant::now();
+        let mut outcomes = planned_outcomes(&plan);
+        let indexes = outcomes
+            .iter()
+            .enumerate()
+            .map(|(index, outcome)| (outcome.request_identity.clone(), index))
+            .collect::<HashMap<_, _>>();
+        let (written_tx, mut written_rx) = mpsc::channel(outcomes.len() + 1);
+        let mut swarm = build_swarm(&sender, &plan, written_tx.clone(), origin).unwrap();
+        let mut pending = HashMap::new();
+        let mut accounting = Accounting {
+            written_rx: &mut written_rx,
+            indexes: &indexes,
+            pending: &mut pending,
+            outcomes: &mut outcomes,
+        };
+        offer(
+            &mut swarm,
+            &plan,
+            0,
+            Vec::new(),
+            Duration::ZERO,
+            origin,
+            &mut accounting,
+        )
+        .unwrap();
+        let settlement = shutdown_and_settle(
+            swarm,
+            &mut accounting,
+            origin,
+            Duration::from_millis(1),
+            "TEST_CANCELLED",
+            "TEST_CANCELLED_BEFORE_OFFER",
+        )
+        .await
+        .unwrap();
+        assert_eq!(settlement, SenderSettlement::TimedOut);
+        drop(written_tx);
+        let report = finalize_report(
+            &plan,
+            "00".repeat(32),
+            outcomes,
+            Lifecycle::Incomplete("SENDER_SHUTDOWN_UNCONFIRMED"),
+            origin,
+        );
+        assert_eq!(report.status, "incomplete_error");
+        assert_eq!(report.error_code, Some("SENDER_SHUTDOWN_UNCONFIRMED"));
+        assert_eq!(report.counts.cancelled, report.counts.planned);
+        assert!(!report.outcomes[0].written);
     }
 
     #[test]
