@@ -217,6 +217,10 @@ NeverRestartedVote == ~(hadCrash /\ online = Honest /\
 NeverBudgetExhaustedPublish == ~(\E v \in Honest : ReserveCount(v) = Budget
                                              /\ history[v][A] = U
                                              /\ Vote(v,T) \in sentPublish)
+NeverBudgetExhaustedReceiptCheckpoint ==
+  ~(T \in receipts /\ T \in Committed
+    /\ (\A v \in Honest : ReserveCount(v) = Budget)
+    /\ (\E v \in Honest : history[v][A] = U))
 \* All honest vote budgets/history are occupied on both conflicting attempts;
 \* neither RC exists. Byzantine withholding and stuttering may persist forever.
 NeverContentionStall == ~(~HasRC(T) /\ ~HasRC(U)

@@ -731,17 +731,28 @@ fn inventory(wallet: &Wallet, genesis: &Ledger) -> ScanResult<BTreeMap<Id, Owned
     }
     Ok(notes)
 }
+struct ActionVerification<'a> {
+    sender: &'a Wallet,
+    recipient: &'a Wallet,
+    request: &'a PaymentRequest,
+    genesis: &'a ApplicationGenesis,
+    ledger: &'a Ledger,
+}
+
 fn verify_action(
     index: usize,
     action: &Action,
     prepared_row: Option<&Value>,
     prepared: bool,
-    sender: &Wallet,
-    recipient: &Wallet,
-    request: &PaymentRequest,
-    genesis: &ApplicationGenesis,
-    ledger: &Ledger,
+    verification: ActionVerification<'_>,
 ) -> ScanResult<VerifiedAction> {
+    let ActionVerification {
+        sender,
+        recipient,
+        request,
+        genesis,
+        ledger,
+    } = verification;
     for w in [sender, recipient] {
         check(w.check_history(ledger), "W05_WALLET_HISTORY")?;
         need(!w.disk.seed_only_guard, "W05_GUARDED_WALLET")?;
@@ -2030,17 +2041,28 @@ fn shared_recipient_inventory(
     Ok(())
 }
 
-fn verify_run(
-    campaign: &ValuePlan,
+struct RunVerification<'a> {
+    campaign: &'a ValuePlan,
     plan_hash: Id,
-    descriptor: &BuildDescriptor,
-    root: &Path,
-    local: &Path,
-    evidence_root: &Path,
-    image: &Path,
-    run: &RunPlan,
-    plan_path: &Path,
-) -> ScanResult<(RunResult, Guard)> {
+    descriptor: &'a BuildDescriptor,
+    root: &'a Path,
+    local: &'a Path,
+    evidence_root: &'a Path,
+    image: &'a Path,
+    plan_path: &'a Path,
+}
+
+fn verify_run(run: &RunPlan, verification: RunVerification<'_>) -> ScanResult<(RunResult, Guard)> {
+    let RunVerification {
+        campaign,
+        plan_hash,
+        descriptor,
+        root,
+        local,
+        evidence_root,
+        image,
+        plan_path,
+    } = verification;
     owner_path(local, &run.run_directory, true)?;
     let mut guard = Guard::new(&run.run_directory)?;
     guard.hold(
@@ -2569,15 +2591,17 @@ fn verify_run(
             action,
             prepared_row,
             prepared,
-            wallets
-                .get(&action.sender)
-                .ok_or(Failure("W05_WALLET_MAP"))?,
-            wallets
-                .get(&action.recipient)
-                .ok_or(Failure("W05_WALLET_MAP"))?,
-            &request,
-            &genesis,
-            ledger,
+            ActionVerification {
+                sender: wallets
+                    .get(&action.sender)
+                    .ok_or(Failure("W05_WALLET_MAP"))?,
+                recipient: wallets
+                    .get(&action.recipient)
+                    .ok_or(Failure("W05_WALLET_MAP"))?,
+                request: &request,
+                genesis: &genesis,
+                ledger,
+            },
         )?);
     }
     let actual_txs: BTreeSet<_> = verified.iter().filter_map(|row| row.tx).collect();
@@ -2751,15 +2775,17 @@ fn execute(plan_path: &Path, expected_plan: Id) -> ScanResult<()> {
     let mut guards = Vec::new();
     for run in &plan.runs {
         let (result, guard) = verify_run(
-            &plan,
-            expected_plan,
-            &descriptor,
-            &root,
-            &local,
-            &evidence_root,
-            &image,
             run,
-            plan_path,
+            RunVerification {
+                campaign: &plan,
+                plan_hash: expected_plan,
+                descriptor: &descriptor,
+                root: &root,
+                local: &local,
+                evidence_root: &evidence_root,
+                image: &image,
+                plan_path,
+            },
         )?;
         results.push(result);
         guards.push(guard);
