@@ -37,6 +37,34 @@ def workload():
         'recipient': f'recipient{i}', 'amount': 40, 'depends_on': None} for i in range(13)]}
 
 
+def w05_workload():
+    return {'schema': 'cec-sustained-admission-workload-v1',
+        'schedule': {'arrival_interval_ms': 500, 'offered_interval_ms': 30000, 'drain_seconds': 120},
+        'layout': 'unique_senders_shared_measured_recipient-v1',
+        'actions': [{'sample': 'warmup' if i == 0 else 'measured', 'sender': f's{i:02}',
+            'recipient': 'r00' if i == 0 else 'r-measured', 'amount': 40, 'depends_on': None}
+            for i in range(61)]}
+
+
+def setup_actions(count):
+    offsets = ['pending_journal_complete', 'admission_reported', 'rc_strictly_verified',
+        'pc_strictly_verified', 'native_recipient_verified', 'final_verified',
+        'checkpoint_inclusion_verified', 'target_notes_spendable', 'dependent_input_consumption_verified']
+    sizes = ['payment', 'reserve_certificate', 'publish_certificate', 'receipt']
+    measured = lambda: {'sample': 'measured', 'depends_on': None, 'started_ns': None,
+        'deadline_ns': None, 'finished_ns': None, 'outcome': 'NOT_STARTED', 'failure_code': None,
+        'tx_id_hex': None, 'attempted': False, 'exact_retries': 0, 'poll_count': 0,
+        'in_flight_command': None, 'offsets_ns': dict.fromkeys(offsets), 'commands': [], 'polls': [],
+        'artifact_sha256': {}, 'artifact_bytes': dict.fromkeys(sizes), 'checkpoint': None}
+    warmup = measured()
+    warmup.update(sample='warmup', started_ns=10, finished_ns=20, deadline_ns=30, outcome='PASS',
+        tx_id_hex='1' * 64, attempted=True, poll_count=1, commands=[{'public': True}],
+        polls=[{'public': True}], artifact_sha256={'payment': PUBLIC_HASH}, checkpoint={'public': True})
+    warmup['offsets_ns'].update({name: 15 for name in offsets if name != 'dependent_input_consumption_verified'})
+    warmup['artifact_bytes']['payment'] = 1
+    return [warmup, *(measured() for _ in range(count))]
+
+
 def empty_closeout_accounting():
     # Explicit structural closeout fixture, never claimed as a measured run.
     return {'schema': 'cec-lifecycle-task-io-v1', 'complete': False,
@@ -283,6 +311,57 @@ class InputsAndResources(Fixtures):
         self.expect('CONCURRENT_CALIBRATION_PLAN', load.validate_concurrent_plan,
                     dict(legacy, measured_actions=3))
 
+    def test_w05_public_workload_is_exact_but_generic_v3_count_reaches_61(self):
+        value = w05_workload()
+        original = copy.deepcopy(value)
+        self.assertEqual(load.validate_workload(value), {'schema': 'cec-concurrent-load-plan-v3',
+            'measured_actions': 60, 'arrival_interval_ms': 500, 'offered_interval_ms': 30000,
+            'drain_seconds': 120})
+        self.assertEqual(value, original)
+        for count in (1, 59, 60, 61):
+            self.assertEqual(load.concurrent_schedule('cec-concurrent-load-plan-v3', count, 500, 120,
+                count * 500)['measured_actions'], count)
+        for count in (0, 62):
+            self.expect('CONCURRENT_SUSTAINED_PLAN', load.concurrent_schedule,
+                'cec-concurrent-load-plan-v3', count, 500, 120, count * 500)
+        self.expect('CONCURRENT_SUSTAINED_PLAN', load.concurrent_schedule,
+            'cec-concurrent-load-plan-v3', 60, 500, 120, 29999)
+        mutations = []
+        changed = copy.deepcopy(value); changed['actions'] = changed['actions'][:-1]; mutations.append(changed)
+        changed = copy.deepcopy(value); changed['actions'][2]['sender'] = 's01'; mutations.append(changed)
+        changed = copy.deepcopy(value); changed['actions'][2]['recipient'] = 'r-other'; mutations.append(changed)
+        changed = copy.deepcopy(value); changed['actions'][2]['amount'] = 39; mutations.append(changed)
+        changed = copy.deepcopy(value); changed['layout'] = 'unknown'; mutations.append(changed)
+        changed = copy.deepcopy(value); changed['schedule']['offered_interval_ms'] = 29999; mutations.append(changed)
+        for changed in mutations:
+            with self.subTest(changed=changed):
+                with self.assertRaises(load.Failure):
+                    load.validate_workload(changed)
+
+    def test_v3_plan_json_schema_and_runtime_share_fields_and_bounds(self):
+        from jsonschema import Draft202012Validator
+        schema = json.loads((ROOT / 'crates/cec-wallet/examples/concurrent_driver/plan-v3.schema.json').read_text())
+        validator = Draft202012Validator(schema)
+        original = {'schema': 'cec-concurrent-load-plan-v3', 'reference_plan_file': '/public/reference.json',
+            'kind': 'real_wallet', 'measured_actions': 60, 'arrival_interval_ms': 500,
+            'offered_interval_ms': 30000, 'drain_seconds': 120, 'artifact_poll_interval_ms': 1000,
+            'history_poll_interval_ms': 1000, 'observer_roles': 2, 'retry_rounds': 2}
+        cases = [(original, True, True), (dict(original, measured_actions=61, offered_interval_ms=30500), True, True),
+            (dict(original, measured_actions=1, offered_interval_ms=500), True, True),
+            (dict(original, measured_actions=62, offered_interval_ms=31000), False, False),
+            (dict(original, offered_interval_ms=29999), True, False),
+            (dict(original, unknown=True), False, False)]
+        for value, schema_expected, runtime_expected in cases:
+            with self.subTest(value=value):
+                schema_valid = validator.is_valid(value)
+                runtime_valid = True
+                try:
+                    load.validate_concurrent_plan(value)
+                except load.Failure:
+                    runtime_valid = False
+                self.assertEqual(schema_valid, schema_expected)
+                self.assertEqual(runtime_valid, runtime_expected)
+
     def test_symlink_and_noncanonical_inputs_reject(self):
         path = self.put('input.json', {})
         link = self.base / 'alias.json'
@@ -483,6 +562,163 @@ class InputsAndResources(Fixtures):
         self.assertTrue(all(action['deadline_seconds'] == 120 and action['depends_on'] is None for action in reference['actions']))
         for action in reference['actions']:
             self.assertEqual(load.read_json(Path(action['request_file']), private=True)['address'], 'PUBLIC_SYNTHETIC_ADDRESS')
+
+    def test_w05_preparer_deduplicates_shared_recipient_and_writes_v3(self):
+        path = self.base / 'w05-run'
+        directory = path / 'evidence/public-fixture'
+        directory.mkdir(parents=True, mode=0o700)
+        immutable = {}
+        value = w05_workload()
+        for name in [*(f's{i:02}' for i in range(61)), 'r00', 'r-measured']:
+            config = self.put('w05-run/wallet-configs/' + name + '.json', {'public_fixture': True})
+            immutable[str(config.relative_to(path))] = load.sha(config)
+        run = SimpleNamespace(path=path, manifest_hash=PUBLIC_HASH,
+            manifest={'run_id': 'public-run', 'immutable_files_sha256': immutable}, binary=lambda _: '/never/executed')
+        def write_new(path, raw):
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(raw)
+        calls = []
+        def address(_, argv, stdout, stderr, timeout):
+            calls.append(Path(argv[-1]).name)
+            write_new(stdout, ('{"address":"PUBLIC_' + Path(argv[-1]).stem + '"}\n').encode())
+            write_new(stderr, b'')
+            return 0
+        lab = SimpleNamespace(new_directory=lambda path: path.mkdir(mode=0o700), write_new=write_new,
+            encoded=lambda value: json.dumps(value).encode())
+        wrapper, hashes = load.prepare(SimpleNamespace(command_record=address), lab, run, directory, value, 'real_wallet')
+        plan = load.read_json(wrapper, private=True)
+        reference = load.read_json(Path(plan['reference_plan_file']), private=True)
+        self.assertEqual(calls, ['r00.json', 'r-measured.json'])
+        self.assertEqual(plan['schema'], 'cec-concurrent-load-plan-v3')
+        self.assertEqual(plan['offered_interval_ms'], 30000)
+        self.assertEqual(reference['schema'], 'cec-wallet-end-to-end-plan-v3')
+        self.assertEqual(reference['drain_seconds'], 120)
+        self.assertEqual(len(reference['actions']), 61)
+        self.assertEqual(len({row['sender_config'] for row in reference['actions']}), 61)
+        self.assertEqual(len({row['recipient_config'] for row in reference['actions']}), 2)
+        self.assertEqual(hashes, {'wrapper_sha256': load.sha(wrapper),
+            'reference_sha256': load.sha(Path(plan['reference_plan_file']))})
+        for index, action in enumerate(reference['actions']):
+            request = load.read_json(Path(action['request_file']), private=True)
+            self.assertEqual(request['amount'], 40)
+            self.assertEqual(request['address'], 'PUBLIC_r00' if index == 0 else 'PUBLIC_r-measured')
+        provenance = {'executing_binary_sha256': PUBLIC_HASH, 'embedded_source_sha256': {},
+            'compiler_and_features': 'public', 'concurrent_module_sha256': PUBLIC_HASH}
+        setup = {'schema': 'cec-concurrent-load-setup-v2', 'state': 'PASS',
+            'clock': 'single-process-Instant-origin-nanoseconds', 'run_id': 'public-run',
+            'run_manifest_sha256': PUBLIC_HASH, 'mode': 'cec', 'provenance': {
+                'executing_binary_sha256': PUBLIC_HASH, 'embedded_source_sha256': {},
+                'compiler_and_features': 'public'},
+            'bounds': {'warmup': 1, 'measured': 60, 'setup_is_measured': False}, 'setup_commands': [],
+            'recipient_empty_checks': [
+                {'phase': 'before_warmup', 'representative_index': 0},
+                {'phase': 'before_warmup', 'representative_index': 1},
+                {'phase': 'after_warmup', 'representative_index': 1}],
+            'actions': setup_actions(60),
+            'summary': None}
+        self.put('w05-run/evidence/public-fixture/driver/setup/trace.json', setup)
+        checked = load.validate_v3_inputs(directory, plan, load.validate_concurrent_plan(plan),
+            'public-run', PUBLIC_HASH, 'cec', provenance)
+        self.assertEqual(checked['reference_sha256'], hashes['reference_sha256'])
+        changed = copy.deepcopy(setup); changed['recipient_empty_checks'][2]['representative_index'] = 2
+        self.put('changed-setup.json', changed)
+        setup_path = directory / 'driver/setup/trace.json'
+        setup_path.write_bytes((json.dumps(changed) + '\n').encode())
+        self.expect('CONCURRENT_SETUP_V2', load.validate_v3_inputs, directory, plan,
+            load.validate_concurrent_plan(plan), 'public-run', PUBLIC_HASH, 'cec', provenance)
+
+    def test_resource_v8_binds_common_clock_and_periodic_sequence(self):
+        bridge = {'clock_name': 'CLOCK_MONOTONIC', 'boot_id': 'public-boot', 'time_namespace_inode': 7,
+            'rust_relative_marker_ns': 100, 'monotonic_before_ns': 1000, 'monotonic_after_ns': 1002,
+            'bracket_width_ns': 2}
+        base = {'elapsed_ns': 10, 'nodes': [], 'sample_finished_elapsed_ns': 20}
+        periodic = [
+            {'elapsed_ns': 30, 'nodes': [], 'sample_finished_elapsed_ns': 40, 'sequence': 1,
+             'scheduled_elapsed_ns': 25},
+            {'elapsed_ns': 5_000_000_050, 'nodes': [], 'sample_finished_elapsed_ns': 5_000_000_060,
+             'sequence': 2, 'scheduled_elapsed_ns': 5_000_000_040}]
+        resource = {'schema': 'cec-concurrent-resource-observations-v8', 'cgroup_io_mode': 'required',
+            'run_id': 'public-run', 'scope': 'public', 'process_observations': [],
+            'node_metric_observations': [base, *periodic, dict(base, elapsed_ns=6_000_000_000,
+                sample_finished_elapsed_ns=6_000_000_010)], 'storage_observations': {},
+            'native_storage_observations': {}, 'network_accounting': None, 'clock_ticks_per_second': 100,
+            'storage_before': [], 'limitations': [], 'boot_id': 'public-boot',
+            'time_namespace_inode': 7, 'monotonic_origin_ns': 500}
+        path = self.put('v8/resources.json', resource)
+        result = load.validate_v3_resource(path.parent, bridge, 'public-run')
+        self.assertEqual(result['periodic_samples'], 2)
+        for mutate, code in [('identity', 'RESOURCE_V8_IDENTITY'), ('sequence', 'RESOURCE_V8_PERIODIC_SEQUENCE'),
+                             ('cadence', 'RESOURCE_V8_PERIODIC_CADENCE'), ('boundary', 'RESOURCE_V8_SAMPLE_POPULATION')]:
+            changed = copy.deepcopy(resource)
+            if mutate == 'identity':
+                changed['boot_id'] = 'other'
+            elif mutate == 'sequence':
+                changed['node_metric_observations'][2]['sequence'] = 3
+            elif mutate == 'cadence':
+                changed['node_metric_observations'][2]['scheduled_elapsed_ns'] += 1
+            else:
+                changed['node_metric_observations'].pop()
+            path.write_bytes((json.dumps(changed) + '\n').encode())
+            with self.subTest(mutate=mutate):
+                self.expect(code, load.validate_v3_resource, path.parent, bridge, 'public-run')
+        path.write_bytes((json.dumps(resource) + '\n').encode())
+
+    def test_v3_census_preserves_all_four_disjoint_populations(self):
+        def action(index, enqueue, dequeued, prepared, outcome, native=False):
+            receipt_phases = [{'kind': name, 'code': 'VERIFIED'} for name in
+                ('strict_receipt_certificates_and_exact_bytes', 'native_receipt_verify_and_encrypted_sync')]
+            return {'index': index, 'enqueue_bracket': [index, index + 1, enqueue],
+                'dequeued_ns': None if not enqueue else index + 2, 'prepared': {'bytes': 1} if prepared else None,
+                'deadline_ns': 100, 'outcome': outcome, 'finished_ns': index + 9,
+                'observer_turns': [] if dequeued in (None, 100) else [{'poll': 1}],
+                'marks': {'native_recipient_verified': index + 8} if native else {},
+                'artifacts': ({name: {'bytes': 1} for name in
+                    ('receipt', 'receipt_reserve_certificate', 'receipt_publish_certificate')} if native else {}),
+                'phases': receipt_phases if native else []}
+        actions = [action(1, False, None, False, 'CLIENT_QUEUE_FULL'),
+            action(2, True, None, False, 'LOCAL_REJECTED'),
+            action(3, True, 100, True, 'TIMED_OUT'), action(4, True, 50, True, 'PASS', True)]
+        observations = {1: {'observation_queue_intent_ns': None,
+                'observation_enqueue_bracket': None, 'observation_dequeued_ns': None},
+            2: {'observation_queue_intent_ns': None,
+                'observation_enqueue_bracket': None, 'observation_dequeued_ns': None},
+            3: {'observation_queue_intent_ns': 3,
+                'observation_enqueue_bracket': [3, 4, True], 'observation_dequeued_ns': 100},
+            4: {'observation_queue_intent_ns': 4,
+                'observation_enqueue_bracket': [4, 5, True], 'observation_dequeued_ns': 50}}
+        owners = {'opened': {0: 1}, 'applied': {0: [(1, 1)]},
+            'closed': {0: {'activated_indices': [4], 'receipts_retained': [4]}}}
+        census = {'assigned_indices': [1, 2, 3, 4], 'scheduler_rejected': [1],
+            'issuer_terminal_without_task': [2], 'task_received_indices': [3, 4],
+            'task_received_late_nonactivated': [3], 'activated_indices': [4],
+            'task_received_activated_terminal': [4]}
+        reference = {'actions': [{}, *[{'recipient_config': '/private/r-measured.json'} for _ in range(4)]]}
+        counts = load.validate_v3_census(census, actions, copy.deepcopy(census),
+            {'observations': observations, 'owners': owners}, 'cec', reference)
+        self.assertEqual(counts['assigned_indices'], 4)
+        self.assertEqual(counts['activated_indices'], 1)
+        for name in ('scheduler_rejected', 'issuer_terminal_without_task',
+                     'task_received_late_nonactivated', 'task_received_activated_terminal'):
+            changed = copy.deepcopy(census); changed[name] = []
+            with self.subTest(name=name):
+                self.expect('CONCURRENT_ACTION_CENSUS', load.validate_v3_census, changed, actions,
+                    changed, {'observations': observations, 'owners': owners}, 'cec', reference)
+        changed_observations = copy.deepcopy(observations)
+        changed_observations[3]['observation_enqueue_bracket'][2] = False
+        self.expect('CONCURRENT_ACTION_CENSUS', load.validate_v3_census, census, actions, census,
+            {'observations': changed_observations, 'owners': owners}, 'cec', reference)
+        changed_actions = copy.deepcopy(actions); changed_actions[2]['observer_turns'] = [{'poll': 1}]
+        self.expect('CONCURRENT_ACTION_CENSUS', load.validate_v3_census, census, changed_actions, census,
+            {'observations': observations, 'owners': owners}, 'cec', reference)
+        missing_receipt = copy.deepcopy(actions); del missing_receipt[3]['artifacts']['receipt_publish_certificate']
+        self.expect('RECIPIENT_OWNER_CENSUS', load.validate_v3_census, census, missing_receipt, census,
+            {'observations': observations, 'owners': owners}, 'cec', reference)
+        bft_actions = copy.deepcopy(actions)
+        bft_actions[3]['marks'] = {}; bft_actions[3]['artifacts'] = {}; bft_actions[3]['phases'] = []
+        bft_owners = copy.deepcopy(owners); bft_owners['closed'][0]['receipts_retained'] = []
+        load.validate_v3_census(census, bft_actions, census,
+            {'observations': observations, 'owners': bft_owners}, 'bft-control', reference)
 
 
 class FinalAccountingPersistence(Fixtures):
@@ -1168,6 +1404,157 @@ class TraceAndCleanup(Fixtures):
         args = [self.base / 'result', 'public-run', PUBLIC_HASH, 'cec', 'consensus_only', plan_hash, {'public_fixture': True}]
         return args, trace, summary
 
+    def v3_trace(self):
+        args, trace, summary = self.trace(bounded=(3, 100, 2))
+        directory = self.base / 'result'
+        plan_path = directory / 'private/concurrent-plan.json'
+        plan = load.read_json(plan_path, private=True)
+        plan.update(schema='cec-concurrent-load-plan-v3', offered_interval_ms=300)
+        run_directory = self.base / 'run-directory'
+        reference_actions = []
+        for index in range(4):
+            sender = self.put(f'run-directory/wallet-configs/s{index:02}.json', {'public': True})
+            recipient = self.put('run-directory/wallet-configs/' + ('r00.json' if index == 0 else 'r-measured.json'),
+                                 {'public': True})
+            request = self.put(f'result/private/request-{index}.json', {'address': f'PUBLIC-{index}', 'amount': 40})
+            reference_actions.append({'sample': 'warmup' if index == 0 else 'measured',
+                'sender_config': str(sender), 'recipient_config': str(recipient), 'request_file': str(request),
+                'deadline_seconds': 120, 'depends_on': None})
+        reference = {'schema': 'cec-wallet-end-to-end-plan-v3', 'run_directory': str(run_directory),
+            'run_id': 'public-run', 'run_manifest_sha256': PUBLIC_HASH,
+            'output_directory': str(directory / 'driver'), 'poll_interval_ms': 1000,
+            'max_polls_per_action': 120, 'artifact_timeout_ms': 2000, 'max_exact_retries': 2,
+            'drain_seconds': 2, 'actions': reference_actions}
+        self.put('result/private/reference-plan.json', reference)
+        self.put('result/private/concurrent-plan.json', plan)
+        plan_hash = load.sha(plan_path)
+        provenance = {'executing_binary_sha256': PUBLIC_HASH, 'embedded_source_sha256': {},
+            'compiler_and_features': 'public', 'concurrent_module_sha256': PUBLIC_HASH}
+        setup = {'schema': 'cec-concurrent-load-setup-v2', 'state': 'PASS',
+            'clock': 'single-process-Instant-origin-nanoseconds', 'run_id': 'public-run',
+            'run_manifest_sha256': PUBLIC_HASH, 'mode': 'cec',
+            'provenance': {key: provenance[key] for key in
+                ('executing_binary_sha256', 'embedded_source_sha256', 'compiler_and_features')},
+            'bounds': {'warmup': 1, 'measured': 3, 'setup_is_measured': False}, 'setup_commands': [],
+            'recipient_empty_checks': [{'phase': 'before_warmup', 'representative_index': 0},
+                {'phase': 'before_warmup', 'representative_index': 1},
+                {'phase': 'after_warmup', 'representative_index': 1}],
+            'actions': setup_actions(3),
+            'summary': None}
+        self.put('result/driver/setup/trace.json', setup)
+        records = {role: [json.loads(raw) for raw in
+            (directory / f'driver/{role}.jsonl').read_text().splitlines()] for role in ROLES}
+        for action in trace['actions']:
+            at = action['scheduled_ns'] + 5
+            records['issuer'].extend([
+                {'role': 'issuer', 'sequence': 0, 'recorded_ns': at,
+                 'event': {'event': 'observation_queue_intent', 'index': action['index'],
+                     'tx_id_hex': action['tx_id_hex']}},
+                {'role': 'issuer', 'sequence': 0, 'recorded_ns': at,
+                 'event': {'event': 'observation_enqueued', 'index': action['index'],
+                     'tx_id_hex': action['tx_id_hex'], 'started_ns': at, 'finished_ns': at,
+                     'accepted': True}}])
+            records['recipient'].append({'role': 'recipient', 'sequence': 0, 'recorded_ns': at,
+                'event': {'event': 'observation_dequeued', 'index': action['index'],
+                    'tx_id_hex': action['tx_id_hex']}})
+            action.update(observation_queue_intent_ns=at, observation_enqueue_bracket=[at, at, True],
+                observation_dequeued_ns=at, observer_turns=[], next_observer_due_ns=None,
+                phases=[{'role': 'recipient', 'kind': kind, 'started_ns': at, 'finished_ns': at,
+                    'code': 'VERIFIED'} for kind in ('strict_receipt_certificates_and_exact_bytes',
+                        'native_receipt_verify_and_encrypted_sync')],
+                artifacts={name: {'bytes': 1, 'sha256': PUBLIC_HASH} for name in
+                    ('receipt', 'receipt_reserve_certificate', 'receipt_publish_certificate')},
+                checkpoint=None)
+        records['recipient'].extend([
+            {'role': 'recipient', 'sequence': 0, 'recorded_ns': trace['arrival_start_ns'] - 10,
+             'event': {'event': 'recipient_owner_opened', 'owner': 0, 'representative_index': 1}},
+            {'role': 'recipient', 'sequence': 0, 'recorded_ns': trace['arrival_start_ns'] - 9,
+             'event': {'event': 'recipient_snapshot_applied', 'owner': 0, 'height': 1,
+                 'verified_ns': trace['arrival_start_ns'] - 20}},
+            {'role': 'recipient', 'sequence': 0, 'recorded_ns': trace['finished_ns'] - 3,
+             'event': {'event': 'recipient_owner_closed', 'owner': 0,
+                 'activated_indices': [1, 2, 3], 'receipts_retained': [1, 2, 3]}}])
+        deliveries = []
+        for role in ROLES:
+            records[role].sort(key=lambda value: value['recorded_ns'])
+            for sequence, record in enumerate(records[role], 1):
+                record['sequence'] = sequence
+                deliveries.append({key: value for key, value in record.items() if key != 'event'} |
+                    {'persisted_ns': record['recorded_ns'] + 1,
+                     'reducer_received_ns': record['recorded_ns'] + 2})
+            self.put(f'result/driver/{role}.jsonl', ''.join(json.dumps(record) + '\n' for record in records[role]))
+        deliveries.sort(key=lambda value: value['reducer_received_ns'])
+        census = {'assigned_indices': [1, 2, 3], 'scheduler_rejected': [],
+            'issuer_terminal_without_task': [], 'task_received_indices': [1, 2, 3],
+            'task_received_late_nonactivated': [], 'activated_indices': [1, 2, 3],
+            'task_received_activated_terminal': [1, 2, 3]}
+        trace.update(schema='cec-concurrent-load-trace-v3', plan_sha256=plan_hash, provenance=provenance,
+            journal_deliveries=deliveries, journal_event_count=len(deliveries),
+            role_sequences={role: len(records[role]) for role in ROLES},
+            role_recorded_ns={role: records[role][-1]['recorded_ns'] for role in ROLES},
+            producer_recipient_census=census,
+            clock_bridge={'clock_name': 'CLOCK_MONOTONIC', 'boot_id': 'public-boot',
+                'time_namespace_inode': 7, 'rust_relative_marker_ns': 100,
+                'monotonic_before_ns': 1000, 'monotonic_after_ns': 1002, 'bracket_width_ns': 2})
+        trace['bounds'].update(observer_roles=2, issuer_roles=1, arrival_roles=1, reducer_roles=1,
+            rayon_threads=2, history_helpers_from_history_role=1, native_helper_go_threads=2,
+            whole_descendant_cpu_enforcement='public fixture', max_polls_per_action=120,
+            max_history_polls=240, artifact_poll_interval_ms=1000, history_poll_interval_ms=1000,
+            max_retained_snapshots=2, event_queue=8, role_journal_max_bytes=4 * 1024**2,
+            event_max_bytes=65536, trace_max_bytes=8 * 1024**2, history_max_height=1000,
+            history_max_bytes=1024, status_is_finality=False, capacity_or_steady_state_claim=False,
+            artifact_timeout_ms=2000, initial_shared_history={'height': 1})
+        summary.update(schema='cec-concurrent-load-summary-v3', producer_recipient_census=census)
+        resource = {'schema': 'cec-concurrent-resource-observations-v8', 'cgroup_io_mode': 'required',
+            'run_id': 'public-run', 'scope': 'public', 'process_observations': [],
+            'node_metric_observations': [
+                {'elapsed_ns': 10, 'nodes': [], 'sample_finished_elapsed_ns': 20},
+                {'elapsed_ns': 30, 'nodes': [], 'sample_finished_elapsed_ns': 40,
+                 'sequence': 1, 'scheduled_elapsed_ns': 25},
+                {'elapsed_ns': 50, 'nodes': [], 'sample_finished_elapsed_ns': 60}],
+            'storage_observations': {}, 'native_storage_observations': {}, 'network_accounting': None,
+            'clock_ticks_per_second': 100, 'storage_before': [], 'limitations': [],
+            'boot_id': 'public-boot', 'time_namespace_inode': 7, 'monotonic_origin_ns': 500}
+        self.put('result/resources.json', resource)
+        self.put('result/driver/trace.json', trace)
+        self.put('result/driver/summary.json', summary)
+        return [directory, 'public-run', PUBLIC_HASH, 'cec', 'consensus_only', plan_hash, provenance]
+
+    def test_v3_trace_binds_plan_setup_census_clock_and_resource_shapes(self):
+        args = self.v3_trace()
+        result = load.validate_trace(*args)
+        self.assertTrue(result['all_measured_complete'])
+        self.assertEqual(result['v3']['periodic_samples'], 1)
+        self.assertEqual(result['v3']['producer_recipient_counts']['activated_indices'], 3)
+        journal = self.base / 'result/driver/issuer.jsonl'
+        records = [json.loads(raw) for raw in journal.read_text().splitlines()]
+        event = next(record['event'] for record in records if record['event']['event'] == 'observation_enqueued')
+        event['tx_id_hex'] = '2' * 64
+        journal.write_text(''.join(json.dumps(record) + '\n' for record in records))
+        self.expect('OBSERVATION_QUEUE_CENSUS', load.validate_trace, *args)
+
+    def test_v2_observation_events_keep_tx_identity_field_omitted(self):
+        _, trace, _ = self.trace(bounded=(3, 100, 2))
+        records = [json.loads(raw) for role in ROLES for raw in
+            (self.base / f'result/driver/{role}.jsonl').read_text().splitlines()]
+        for action in trace['actions']:
+            at = action['scheduled_ns'] + 5
+            records.extend([
+                {'role': 'issuer', 'sequence': 0, 'recorded_ns': at,
+                 'event': {'event': 'observation_queue_intent', 'index': action['index']}},
+                {'role': 'issuer', 'sequence': 0, 'recorded_ns': at,
+                 'event': {'event': 'observation_enqueued', 'index': action['index'],
+                     'started_ns': at, 'finished_ns': at, 'accepted': True}},
+                {'role': 'recipient', 'sequence': 0, 'recorded_ns': at,
+                 'event': {'event': 'observation_dequeued', 'index': action['index']}}])
+        records.sort(key=lambda record: record['recorded_ns'])
+        load.journal_census(records, trace['actions'], trace['finished_ns'], 'v2')
+        changed = copy.deepcopy(records)
+        next(record['event'] for record in changed
+            if record['event']['event'] == 'observation_queue_intent')['tx_id_hex'] = '1' * 64
+        self.expect('OBSERVATION_QUEUE_CENSUS', load.journal_census,
+            changed, trace['actions'], trace['finished_ns'], 'v2')
+
     def test_bounded_schedule_and_censored_census_bind_actual_plan(self):
         args, trace, _ = self.trace(censored=True, bounded=(3, 100, 2))
         result = load.validate_trace(*args)
@@ -1446,6 +1833,53 @@ class TraceAndCleanup(Fixtures):
             self.assertEqual(load.read_json(directory / 'result.json')['failure_code'], 'PUBLIC_PRESERVED_FAILURE')
             with patch.object(load, 'same_identity_alive', return_value=True):
                 self.expect('OWNED_PROCESS_REMAINS', load.verify_stopped, None, args)
+
+    def test_v8_success_resource_is_accepted_by_actual_stopped_closeout(self):
+        run_path = self.base / 'v8-run'
+        directory = run_path / 'evidence/concurrent-public'
+        driver = self.put('support/evidence/v8-driver.json', {'public_driver': True})
+        network = self.put('support/evidence/v8-network.json', {'public_network': True})
+        args = SimpleNamespace(run_dir=run_path, name='public', cgroup_io_mode='required',
+            driver_sha256=PUBLIC_HASH, driver_freeze=driver, driver_freeze_sha256=load.sha(driver),
+            network_freeze=network, network_freeze_sha256=load.sha(network))
+        lifecycle = {**empty_closeout_accounting(), 'complete': True}
+        result = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'PASS', 'run_id': 'public-run',
+            'manifest_sha256': PUBLIC_HASH, 'cgroup_io_mode': 'required', 'lifecycle_task_io': lifecycle,
+            'freezes': {key: getattr(args, key) for key in
+                ['driver_sha256', 'driver_freeze_sha256', 'network_freeze_sha256']},
+            'resource_contract_before': {'unit': 'cec-bench-concurrent-public.service'}}
+        self.put(directory / 'result.json', result)
+        self.put(directory / 'process.json', {'state': 'TERMINAL', 'pid': 321, 'start_ticks': 10,
+            'exit_code': 0, 'cleanup': {'live_members_after': [], 'errors': []}})
+        resource = {'schema': 'cec-concurrent-resource-observations-v8', 'cgroup_io_mode': 'required',
+            'run_id': 'public-run', 'scope': 'public stopped-closeout fixture',
+            'process_observations': [{'nodes': [{'pid': 123, 'start_ticks': 9}],
+                'driver_processes': [{'pid': 322, 'start_ticks': 11}]}],
+            'node_metric_observations': [], 'storage_observations': {},
+            'native_storage_observations': {}, 'network_accounting': None,
+            'clock_ticks_per_second': 100, 'storage_before': [], 'limitations': [],
+            'boot_id': 'public-boot', 'time_namespace_inode': 7, 'monotonic_origin_ns': 500,
+            'lifecycle_task_io': lifecycle}
+        self.put(directory / 'resources.json', resource)
+        run = SimpleNamespace(path=run_path, manifest_hash=PUBLIC_HASH, manifest={'run_id': 'public-run'},
+            processes=lambda: [{'pid': 123, 'start_ticks': 9}])
+        saved, checked = {}, []
+        lab = SimpleNamespace(encoded=lambda value: json.dumps(value).encode(),
+            write_new=lambda _, raw: saved.update(json.loads(raw)))
+        def alive(pid, tick):
+            checked.append((pid, tick))
+            return False
+        with patch.object(load, 'SUPPORT', self.base / 'support'), \
+             patch.object(load, 'load_reviewed_run', return_value=(lab, run)), \
+             patch.object(load, 'systemd_properties', return_value={}), \
+             patch.object(load, 'stopped_unit', return_value={'populated': False}), \
+             patch.object(load, 'same_identity_alive', side_effect=alive), \
+             patch('sys.stdout', new_callable=io.StringIO):
+            self.assertEqual(load.verify_stopped(None, args), 0)
+        self.assertEqual(set(checked), {(123, 9), (321, 10), (322, 11)})
+        self.assertEqual(saved['supervisor_result_status'], 'PASS')
+        self.assertTrue(saved['lifecycle_accounting_complete'])
+        self.assertEqual(saved['resource_accounting_disposition'], 'MATCHING_LIFECYCLE_ACCOUNTING')
 
     def test_overflow_preserved_resource_has_failed_only_digest_bound_closeout(self):
         run_path = self.base / 'overflow-run'
@@ -1917,7 +2351,7 @@ class OwnershipLease(Fixtures):
                  patch.object(load, 'load_freezes', return_value=(self.base / 'driver', {'expected_trace_provenance': {}})), \
                  patch.object(load.os, 'statvfs', return_value=SimpleNamespace(f_bavail=load.MIN_FREE, f_frsize=1)), \
                  patch.object(load, 'prepare', side_effect=prepare), \
-                 patch.object(load, 'supervise', side_effect=lambda *_: stage('supervise') or 0), \
+                 patch.object(load, 'supervise', side_effect=lambda *_, **__: stage('supervise') or 0), \
                  patch.object(load.LifecycleAccounting, 'require_primary_roles'), \
                  patch.object(load, 'validate_trace', return_value={'all_measured_complete': True}), self.subTest(fail_prepare=fail_prepare):
                 self.assertEqual(load.main(), int(fail_prepare))

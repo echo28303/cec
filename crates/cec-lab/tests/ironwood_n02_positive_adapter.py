@@ -26,12 +26,12 @@ ROOT = Path(__file__).resolve().parents[3]
 PINS = {
     "crates/cec-lab/tests/ironwood_n02_native.py": "8d8e7974c23786e9df49cc37d22188e3d0eda53acc4fe694af67b73efe5613c2",
     "scripts/cec-bench-closed-loop.py": "c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8",
-    "scripts/cec-bench-concurrent.py": "ce22482dc8501f11c40c9287b43a16bd9e3d8625fd93110c98fd5dd0c9b32dd9",
+    "scripts/cec-bench-concurrent.py": "fa2af7ae4697dfd3470bd9e07d7577b890072f2eb4092af5d6835aa47a3e767b",
     "scripts/cec-bench-sequential.py": "0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134",
     "scripts/cec-benchmark-summary.py": "4ea8e0935b0580beafc7280418241ee4be784abbf7f370e5eecd98f3458ecae2",
     "scripts/cec-sequential-drain.py": "4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321",
     "scripts/cec-net-exec.py": "8d6c92bbb549c59b3739045389a19418f52b3b03f3d4bd1c320b96d347f4a567",
-    "scripts/ironwood-concurrent-namespace.py": "2da44ec91acdb7320468a06233601a5762a24f153f167374ff7ec838d7215281",
+    "scripts/ironwood-concurrent-namespace.py": "6035e170d365615edddee84d6fb1d87f99e74a6113952592554002f7f0d02576",
     "scripts/ironwood-native-namespace-smoke.py": "46a206e1c68a7dc1721c082e43d722da2b436eb1d87f55808248f289835a974e",
 }
 PREPARATION_SCHEMA = "cec-ironwood-n02-positive-preparation-v1"

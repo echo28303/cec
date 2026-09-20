@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     net::SocketAddr,
@@ -132,6 +133,20 @@ fn inside(root: &Path, path: &Path, exists: bool) -> Result<()> {
     }
     Ok(())
 }
+fn repository_root(explicit: Option<OsString>) -> Result<PathBuf> {
+    let selected = match explicit {
+        Some(path) if path.is_empty() => return Err(Failure("LAB_REPOSITORY_INVALID")),
+        Some(path) => {
+            let path = PathBuf::from(path);
+            require(path.is_absolute(), "LAB_REPOSITORY_INVALID")?;
+            path
+        }
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    };
+    let repository = checked(selected.canonicalize(), "LAB_REPOSITORY_INVALID")?;
+    require(repository.is_dir(), "LAB_REPOSITORY_INVALID")?;
+    Ok(repository)
+}
 fn read(path: &Path, maximum: usize, private: bool) -> Result<Vec<u8>> {
     if private {
         private_metadata(path, false)?;
@@ -207,12 +222,20 @@ fn present_drain_seconds<'de, D: serde::Deserializer<'de>>(
 }
 impl Plan {
     fn shape(&self) -> Result<()> {
+        let versioned_shape = match self.schema.as_str() {
+            "cec-wallet-end-to-end-plan-v1" => self.drain_seconds.is_none(),
+            "cec-wallet-end-to-end-plan-v2" | "cec-wallet-end-to-end-plan-v3" => self
+                .drain_seconds
+                .is_some_and(|seconds| (1..=120).contains(&seconds)),
+            _ => false,
+        };
+        let action_limit = if self.schema == "cec-wallet-end-to-end-plan-v3" {
+            62
+        } else {
+            16
+        };
         require(
-            ((self.schema == "cec-wallet-end-to-end-plan-v1" && self.drain_seconds.is_none())
-                || (self.schema == "cec-wallet-end-to-end-plan-v2"
-                    && self
-                        .drain_seconds
-                        .is_some_and(|seconds| (1..=120).contains(&seconds))))
+            versioned_shape
                 && self.run_id.len() == 32
                 && self
                     .run_id
@@ -220,7 +243,7 @@ impl Plan {
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                 && ident(&self.run_manifest_sha256).is_ok()
                 && !self.actions.is_empty()
-                && self.actions.len() <= 16
+                && self.actions.len() <= action_limit
                 && (100..=5000).contains(&self.poll_interval_ms)
                 && (1..=120).contains(&self.max_polls_per_action)
                 && (100..=5000).contains(&self.artifact_timeout_ms)
@@ -355,13 +378,8 @@ impl Run {
         let plan_raw = Zeroizing::new(read(path, MAX_PLAN, true)?);
         let plan: Plan = checked(serde_json::from_slice(&plan_raw), "PLAN_ENCODING")?;
         plan.shape()?;
-        let project = checked(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .canonicalize(),
-            "PROJECT_PATH",
-        )?;
-        let local = checked(project.join(".local").canonicalize(), "LOCAL_PATH")?;
+        let repository = repository_root(std::env::var_os("CEC_LAB_REPOSITORY"))?;
+        let local = checked(repository.join(".local").canonicalize(), "LOCAL_PATH")?;
         inside(&local, &plan.run_directory, true)?;
         private_metadata(&plan.run_directory, true)?;
         inside(&plan.run_directory, path, true)?;
@@ -636,6 +654,11 @@ impl Observation {
 }
 
 #[derive(Serialize)]
+struct RecipientEmptyCheck {
+    phase: &'static str,
+    representative_index: usize,
+}
+
 struct Trace {
     schema: &'static str,
     state: &'static str,
@@ -649,6 +672,48 @@ struct Trace {
     initial_empty_wallet_checks: Vec<usize>,
     actions: Vec<Observation>,
     summary: Option<Value>,
+}
+impl Serialize for Trace {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut trace = serializer.serialize_struct("Trace", 12)?;
+        trace.serialize_field("schema", self.schema)?;
+        trace.serialize_field("state", self.state)?;
+        trace.serialize_field("clock", self.clock)?;
+        trace.serialize_field("run_id", &self.run_id)?;
+        trace.serialize_field("run_manifest_sha256", &self.run_manifest_sha256)?;
+        trace.serialize_field("mode", self.mode)?;
+        trace.serialize_field("provenance", &self.provenance)?;
+        trace.serialize_field("bounds", &self.bounds)?;
+        trace.serialize_field("setup_commands", &self.setup_commands)?;
+        if self.schema == "cec-concurrent-load-setup-v2" {
+            let checks = self
+                .initial_empty_wallet_checks
+                .iter()
+                .enumerate()
+                .map(|(position, representative_index)| RecipientEmptyCheck {
+                    phase: if position < 2 {
+                        "before_warmup"
+                    } else {
+                        "after_warmup"
+                    },
+                    representative_index: *representative_index,
+                })
+                .collect::<Vec<_>>();
+            trace.serialize_field("recipient_empty_checks", &checks)?;
+        } else {
+            trace.serialize_field(
+                "initial_empty_wallet_checks",
+                &self.initial_empty_wallet_checks,
+            )?;
+        }
+        trace.serialize_field("actions", &self.actions)?;
+        trace.serialize_field("summary", &self.summary)?;
+        trace.end()
+    }
 }
 struct Writer {
     directory: PathBuf,
@@ -2260,6 +2325,76 @@ mod tests {
             Err(_) => panic!("DRAIN_PUBLIC_TEST_FAILURE"),
         }
     }
+
+    #[test]
+    fn repository_selection_retains_compile_time_default() {
+        let expected = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        assert_eq!(drain_test_ok(repository_root(None)), expected);
+    }
+
+    #[test]
+    fn repository_selection_rejects_every_invalid_explicit_value_without_fallback() {
+        let invalid = |value| {
+            assert!(matches!(
+                repository_root(Some(value)),
+                Err(Failure("LAB_REPOSITORY_INVALID"))
+            ));
+        };
+        invalid(OsString::new());
+        invalid(OsString::from("relative/repository"));
+        invalid(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("missing-repository-{}", std::process::id()))
+                .into_os_string(),
+        );
+        invalid(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("Cargo.toml")
+                .into_os_string(),
+        );
+    }
+
+    #[test]
+    fn explicit_sibling_runtime_repository_preserves_strict_local_containment() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let default = drain_test_ok(repository_root(None));
+        let base = default.join(".local").join(format!(
+            "e2e-repository-root-public-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let build = base.join("build-repository");
+        let runtime = base.join("runtime-repository");
+        let runtime_child = runtime.join("canonicalize-child");
+        let build_local = build.join(".local");
+        let runtime_local = runtime.join(".local");
+        let run = runtime_local.join("runs/public-synthetic-run");
+        for directory in [&build_local, &runtime_child, &run] {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(directory)
+                .unwrap();
+        }
+
+        let selected = drain_test_ok(repository_root(Some(
+            runtime_child.join("..").into_os_string(),
+        )));
+        assert_eq!(selected, runtime.canonicalize().unwrap());
+        let selected_local = selected.join(".local").canonicalize().unwrap();
+        let run = run.canonicalize().unwrap();
+        assert!(inside(&selected_local, &run, true).is_ok());
+        assert!(matches!(
+            inside(&build_local.canonicalize().unwrap(), &run, true),
+            Err(Failure("PATH_OUTSIDE_RUN"))
+        ));
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn sequential_drain_explicit_null_is_not_absent() {
         for schema in [

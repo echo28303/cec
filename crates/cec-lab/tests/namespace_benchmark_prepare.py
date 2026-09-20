@@ -96,6 +96,8 @@ class Preparation(unittest.TestCase):
                           '--property=TasksMax=256','--property=RuntimeMaxSec=1250',
                           '--property=TimeoutStopSec=45','--property=CPUQuota=1200%']:
                 self.assertIn(value,argv)
+            self.assertEqual([value for value in argv if value.startswith('--setenv=CEC_LAB_REPOSITORY=')],
+                             ['--setenv=CEC_LAB_REPOSITORY='+str(P.ROOT)])
             self.assertEqual(argv[argv.index('--input-sha256')+1],P.sha(b'input'))
 
     def test_full_source_and_profile_join(self):

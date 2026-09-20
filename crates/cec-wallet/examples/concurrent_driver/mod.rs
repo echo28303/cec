@@ -22,10 +22,12 @@ const ISSUER_CENSUS_NS: u64 = 120_000_000_000;
 // The shared end-to-end plan permits sixteen actions including the warmup.
 // These are bounded local experiment inputs, not protocol constants.
 const MAX_MEASURED_ACTIONS: usize = 15;
+const MAX_V3_MEASURED_ACTIONS: usize = 61;
 const TICK: Duration = Duration::from_millis(20);
 const EVENT_QUEUE: usize = 128;
 const MAX_RECORD: usize = 64 * 1024;
 const MAX_JOURNAL: usize = 4 * 1024 * 1024;
+const MAX_V3_JOURNAL: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -42,13 +44,24 @@ struct ConcurrentPlan {
     kind: Kind,
     measured_actions: usize,
     arrival_interval_ms: u64,
+    #[serde(default, deserialize_with = "present_offered_interval_ms")]
+    offered_interval_ms: Option<u64>,
     drain_seconds: u64,
     artifact_poll_interval_ms: u64,
     history_poll_interval_ms: u64,
     observer_roles: usize,
     retry_rounds: u8,
 }
+fn present_offered_interval_ms<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    u64::deserialize(deserializer).map(Some)
+}
 impl ConcurrentPlan {
+    fn is_v3(&self) -> bool {
+        self.schema == "cec-concurrent-load-plan-v3"
+    }
+
     fn shape(&self) -> Result<()> {
         let common = self.artifact_poll_interval_ms == 1000
             && self.history_poll_interval_ms == 1000
@@ -57,14 +70,29 @@ impl ConcurrentPlan {
         if self.schema == "cec-concurrent-load-plan-v2" {
             return require(
                 common
+                    && self.offered_interval_ms.is_none()
                     && (1..=MAX_MEASURED_ACTIONS).contains(&self.measured_actions)
                     && (1..=5000).contains(&self.arrival_interval_ms)
                     && (1..=120).contains(&self.drain_seconds),
                 "CONCURRENT_EXPERIMENT_PLAN",
             );
         }
+        if self.is_v3() {
+            let offered = u64::try_from(self.measured_actions)
+                .ok()
+                .and_then(|count| count.checked_mul(self.arrival_interval_ms));
+            return require(
+                common
+                    && (1..=MAX_V3_MEASURED_ACTIONS).contains(&self.measured_actions)
+                    && (1..=5000).contains(&self.arrival_interval_ms)
+                    && offered == self.offered_interval_ms
+                    && (1..=120).contains(&self.drain_seconds),
+                "CONCURRENT_SUSTAINED_PLAN",
+            );
+        }
         require(
             self.schema == "cec-concurrent-load-plan-v1"
+                && self.offered_interval_ms.is_none()
                 && self.measured_actions == COUNT
                 && self.arrival_interval_ms == 5000
                 && self.drain_seconds == 120
@@ -74,8 +102,14 @@ impl ConcurrentPlan {
     }
     fn validate_reference_plan(&self, plan: &Plan) -> Result<()> {
         self.shape()?;
-        require(
+        let reference_version = if self.is_v3() {
+            plan.schema == "cec-wallet-end-to-end-plan-v3"
+                && plan.drain_seconds == Some(self.drain_seconds)
+        } else {
             plan.drain_seconds.is_none()
+        };
+        require(
+            reference_version
                 && plan.actions.len() == self.measured_actions + 1
                 && plan.actions[0].sample == Sample::Warmup
                 && plan.actions[1..]
@@ -94,8 +128,53 @@ impl ConcurrentPlan {
         let mut wallets = BTreeSet::new();
         let mut keyrings = BTreeSet::new();
         let mut caches = BTreeSet::new();
+        if self.is_v3() {
+            let senders = run
+                .plan
+                .actions
+                .iter()
+                .map(|action| action.sender_config.clone())
+                .collect::<BTreeSet<_>>();
+            let measured_recipient = &run.plan.actions[1].recipient_config;
+            let recipients = run
+                .plan
+                .actions
+                .iter()
+                .map(|action| action.recipient_config.clone())
+                .collect::<BTreeSet<_>>();
+            let configs = run
+                .plan
+                .actions
+                .iter()
+                .flat_map(|action| {
+                    [
+                        action.sender_config.clone(),
+                        action.recipient_config.clone(),
+                    ]
+                })
+                .collect::<BTreeSet<_>>();
+            require(
+                senders.len() == self.measured_actions + 1
+                    && recipients.len() == 2
+                    && run.plan.actions[1..]
+                        .iter()
+                        .all(|action| &action.recipient_config == measured_recipient)
+                    && &run.plan.actions[0].recipient_config != measured_recipient
+                    && !senders.contains(&run.plan.actions[0].recipient_config)
+                    && !senders.contains(measured_recipient)
+                    && configs.len() == self.measured_actions + 3
+                    && run.configs.len() == configs.len()
+                    && run.configs.keys().all(|path| configs.contains(path)),
+                "CONCURRENT_SHARED_RECIPIENT_LAYOUT",
+            )?;
+        }
         require(
-            run.configs.len() == 2 * (self.measured_actions + 1),
+            run.configs.len()
+                == if self.is_v3() {
+                    self.measured_actions + 3
+                } else {
+                    2 * (self.measured_actions + 1)
+                },
             "CONCURRENT_DISTINCT_CONFIGS",
         )?;
         for config in run.configs.values() {
@@ -120,6 +199,7 @@ struct Window {
     spacing_ns: u64,
     drain_ns: u64,
     calibration: bool,
+    version: u8,
 }
 impl Window {
     fn new(start: u64) -> Result<Self> {
@@ -130,6 +210,14 @@ impl Window {
         if plan.schema == "cec-concurrent-load-plan-v1" {
             return Self::new(start);
         }
+        if plan.is_v3() {
+            return Self::bounded_v3(
+                start,
+                plan.measured_actions,
+                plan.arrival_interval_ms * 1_000_000,
+                plan.drain_seconds * 1_000_000_000,
+            );
+        }
         Self::bounded(
             start,
             plan.measured_actions,
@@ -138,6 +226,10 @@ impl Window {
             false,
         )
     }
+
+    fn bounded_v3(start: u64, count: usize, spacing_ns: u64, drain_ns: u64) -> Result<Self> {
+        Self::bounded_version(start, count, spacing_ns, drain_ns, 3)
+    }
     fn bounded(
         start: u64,
         count: usize,
@@ -145,11 +237,36 @@ impl Window {
         drain_ns: u64,
         calibration: bool,
     ) -> Result<Self> {
+        Self::bounded_version(
+            start,
+            count,
+            spacing_ns,
+            drain_ns,
+            if calibration { 1 } else { 2 },
+        )
+    }
+
+    fn bounded_version(
+        start: u64,
+        count: usize,
+        spacing_ns: u64,
+        drain_ns: u64,
+        version: u8,
+    ) -> Result<Self> {
+        let count_limit = if version == 3 {
+            MAX_V3_MEASURED_ACTIONS
+        } else {
+            MAX_MEASURED_ACTIONS
+        };
         require(
-            (1..=MAX_MEASURED_ACTIONS).contains(&count)
+            (1..=count_limit).contains(&count)
                 && (1..=SPACING_NS).contains(&spacing_ns)
                 && (1..=DRAIN_NS).contains(&drain_ns),
-            "CONCURRENT_EXPERIMENT_PLAN",
+            if version == 3 {
+                "CONCURRENT_SUSTAINED_PLAN"
+            } else {
+                "CONCURRENT_EXPERIMENT_PLAN"
+            },
         )?;
         let end = start
             .checked_add(count as u64 * spacing_ns)
@@ -161,7 +278,8 @@ impl Window {
             count,
             spacing_ns,
             drain_ns,
-            calibration,
+            calibration: version == 1,
+            version,
         };
         window.census_deadline()?;
         Ok(window)
@@ -202,6 +320,97 @@ impl Window {
     }
 }
 
+#[derive(Clone, Serialize)]
+struct ClockBridge {
+    clock_name: &'static str,
+    boot_id: String,
+    time_namespace_inode: u64,
+    rust_relative_marker_ns: u64,
+    monotonic_before_ns: u64,
+    monotonic_after_ns: u64,
+    bracket_width_ns: u64,
+}
+impl ClockBridge {
+    fn capture(origin: Instant) -> Result<Self> {
+        let boot_raw = checked(
+            fs::read("/proc/sys/kernel/random/boot_id"),
+            "CLOCK_IDENTITY_IO",
+        )?;
+        require(boot_raw.len() <= 64, "CLOCK_IDENTITY_IO")?;
+        let boot_id = checked(String::from_utf8(boot_raw), "CLOCK_IDENTITY_IO")?
+            .trim()
+            .to_owned();
+        require(
+            boot_id.len() == 36
+                && boot_id.bytes().enumerate().all(|(index, byte)| {
+                    matches!(index, 8 | 13 | 18 | 23) && byte == b'-'
+                        || !matches!(index, 8 | 13 | 18 | 23)
+                            && byte.is_ascii_hexdigit()
+                            && !byte.is_ascii_uppercase()
+                }),
+            "CLOCK_BOOT_ID",
+        )?;
+        let time_namespace_inode =
+            checked(fs::metadata("/proc/self/ns/time"), "CLOCK_IDENTITY_IO")?.ino();
+        require(time_namespace_inode > 0, "CLOCK_IDENTITY_IO")?;
+        let monotonic_before_ns = monotonic_ns()?;
+        let rust_relative_marker_ns = ns(origin);
+        let monotonic_after_ns = monotonic_ns()?;
+        let bracket_width_ns = monotonic_after_ns
+            .checked_sub(monotonic_before_ns)
+            .ok_or(Failure("CLOCK_BRIDGE_ORDER"))?;
+        let value = Self {
+            clock_name: "CLOCK_MONOTONIC",
+            boot_id,
+            time_namespace_inode,
+            rust_relative_marker_ns,
+            monotonic_before_ns,
+            monotonic_after_ns,
+            bracket_width_ns,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    fn validate(&self) -> Result<()> {
+        require(
+            self.clock_name == "CLOCK_MONOTONIC"
+                && self.monotonic_before_ns >= self.rust_relative_marker_ns
+                && self.monotonic_after_ns >= self.monotonic_before_ns
+                && self.bracket_width_ns
+                    == self
+                        .monotonic_after_ns
+                        .checked_sub(self.monotonic_before_ns)
+                        .ok_or(Failure("CLOCK_BRIDGE_ORDER"))?,
+            "CLOCK_BRIDGE_ORDER",
+        )
+    }
+}
+
+fn monotonic_ns() -> Result<u64> {
+    let mut value = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the pointer is valid for one initialized timespec and CLOCK_MONOTONIC
+    // has no mutation contract beyond writing that value.
+    require(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut value) } == 0
+            && value.tv_sec >= 0
+            && (0..1_000_000_000).contains(&value.tv_nsec),
+        "CLOCK_MONOTONIC_READ",
+    )?;
+    u64::try_from(value.tv_sec)
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(1_000_000_000))
+        .and_then(|base| {
+            u64::try_from(value.tv_nsec)
+                .ok()
+                .and_then(|ns| base.checked_add(ns))
+        })
+        .ok_or(Failure("CLOCK_MONOTONIC_BOUND"))
+}
+
 fn pause_until(origin: Instant, until: u64, cancelled: &AtomicBool) -> bool {
     while !cancelled.load(Ordering::SeqCst) && ns(origin) < until {
         thread::sleep(TICK.min(Duration::from_nanos(until - ns(origin).min(until))));
@@ -234,6 +443,48 @@ fn save_json(directory: &Path, name: &str, value: &impl Serialize) -> Result<()>
     )
 }
 
+fn recipient_empty_check(
+    run: &Run,
+    trace: &mut Trace,
+    setup_writer: &Writer,
+    origin: Instant,
+    index: usize,
+    phase: Option<&'static str>,
+) -> Result<()> {
+    let action = run.plan.actions.get(index).ok_or(Failure("ACTION_INDEX"))?;
+    let mut timings = CommandTimings::new(origin);
+    let outcome = cli::run_with_timings(
+        &args("status", &action.recipient_config, None, None)?,
+        &mut timings,
+    );
+    trace
+        .setup_commands
+        .push(checked(timings.public_json(), "SAFE_TIMING_ENCODING")?);
+    setup_writer.save(trace)?;
+    let outcome = checked(outcome, "INITIAL_RECIPIENT_SCAN")?;
+    require(
+        outcome.exit_code == 0
+            && [
+                "SPENDABLE",
+                "FINAL_NOT_YET_SPENDABLE",
+                "PENDING",
+                "GUARDED_SEED_RECOVERY",
+            ]
+            .into_iter()
+            .all(|key| outcome.value["balances_atomic"][key].as_str() == Some("0"))
+            && outcome.value["pending_tx_ids"]
+                .as_array()
+                .is_some_and(Vec::is_empty),
+        "RECIPIENT_NOT_EMPTY",
+    )?;
+    trace.initial_empty_wallet_checks.push(index);
+    if phase.is_some() {
+        setup_writer.save(trace)
+    } else {
+        Ok(())
+    }
+}
+
 fn initial_setup(
     run: &Run,
     writer: &Writer,
@@ -242,7 +493,11 @@ fn initial_setup(
 ) -> Result<(Snapshot, BTreeMap<usize, Pending>)> {
     let setup_writer = Writer::new(&writer.directory.join("setup"))?;
     let mut trace = Trace {
-        schema: "cec-concurrent-load-setup-v1",
+        schema: if plan.is_v3() {
+            "cec-concurrent-load-setup-v2"
+        } else {
+            "cec-concurrent-load-setup-v1"
+        },
         state: "SETUP",
         clock: "single-process-Instant-origin-nanoseconds",
         run_id: run.plan.run_id.clone(),
@@ -256,33 +511,21 @@ fn initial_setup(
         summary: None,
     };
     setup_writer.save(&trace)?;
-    for (index, action) in run.plan.actions.iter().enumerate() {
-        let mut timings = CommandTimings::new(origin);
-        let outcome = cli::run_with_timings(
-            &args("status", &action.recipient_config, None, None)?,
-            &mut timings,
-        );
-        trace
-            .setup_commands
-            .push(checked(timings.public_json(), "SAFE_TIMING_ENCODING")?);
-        setup_writer.save(&trace)?;
-        let outcome = checked(outcome, "INITIAL_RECIPIENT_SCAN")?;
-        require(
-            outcome.exit_code == 0
-                && [
-                    "SPENDABLE",
-                    "FINAL_NOT_YET_SPENDABLE",
-                    "PENDING",
-                    "GUARDED_SEED_RECOVERY",
-                ]
-                .into_iter()
-                .all(|key| outcome.value["balances_atomic"][key].as_str() == Some("0"))
-                && outcome.value["pending_tx_ids"]
-                    .as_array()
-                    .is_some_and(Vec::is_empty),
-            "RECIPIENT_NOT_EMPTY",
-        )?;
-        trace.initial_empty_wallet_checks.push(index);
+    if plan.is_v3() {
+        for index in [0, 1] {
+            recipient_empty_check(
+                run,
+                &mut trace,
+                &setup_writer,
+                origin,
+                index,
+                Some("before_warmup"),
+            )?;
+        }
+    } else {
+        for index in 0..run.plan.actions.len() {
+            recipient_empty_check(run, &mut trace, &setup_writer, origin, index, None)?;
+        }
     }
     let started = ns(origin);
     trace.actions[0].started_ns = Some(started);
@@ -308,6 +551,16 @@ fn initial_setup(
         replay: Arc::from(replay),
         verified_ns: ns(origin),
     };
+    if plan.is_v3() {
+        recipient_empty_check(
+            run,
+            &mut trace,
+            &setup_writer,
+            origin,
+            1,
+            Some("after_warmup"),
+        )?;
+    }
     let mut prepared = BTreeMap::new();
     if plan.kind == Kind::ConsensusOnly {
         let deadline = ns(origin)
@@ -400,13 +653,18 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
             return Err(error);
         }
     };
+    let clock_bridge = if plan.is_v3() {
+        Some(ClockBridge::capture(origin)?)
+    } else {
+        None
+    };
     let window = Window::from_plan(
         ns(origin)
             .checked_add(100_000_000)
             .ok_or(Failure("CLOCK_BOUND"))?,
         &plan,
     )?;
-    let mut reducer = Reducer::new(&run, &plan, &sha(&raw), window, &initial)?;
+    let mut reducer = Reducer::new(&run, &plan, &sha(&raw), window, &initial, clock_bridge)?;
     save_json(&writer.directory, "trace.json", &reducer)?;
     let (events_tx, events_rx) = mpsc::sync_channel(EVENT_QUEUE);
     let cancelled = AtomicBool::new(false);
@@ -419,12 +677,17 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
     let (snapshots_tx, snapshots_rx) = mpsc::sync_channel(1);
     let mut journals = Vec::new();
     for role in Role::ALL {
-        journals.push(Journal::new(
+        journals.push(Journal::with_limit(
             &writer.directory,
             role,
             origin,
             events_tx.clone(),
             &cancelled,
+            if window.version == 3 {
+                MAX_V3_JOURNAL
+            } else {
+                MAX_JOURNAL
+            },
         )?);
     }
     drop(events_tx);
@@ -479,19 +742,35 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
             }),
             scope.spawn(move || {
                 role_run(recipient_journal, |j| {
-                    consume(
-                        run,
-                        plan,
-                        j,
-                        pending_rx,
-                        snapshots_rx,
-                        initial,
-                        window,
-                        origin,
-                        cancelled,
-                        observation_done,
-                        complete,
-                    )
+                    if plan.is_v3() {
+                        consume_v3(
+                            run,
+                            plan,
+                            j,
+                            pending_rx,
+                            snapshots_rx,
+                            initial,
+                            window,
+                            origin,
+                            cancelled,
+                            observation_done,
+                            complete,
+                        )
+                    } else {
+                        consume(
+                            run,
+                            plan,
+                            j,
+                            pending_rx,
+                            snapshots_rx,
+                            initial,
+                            window,
+                            origin,
+                            cancelled,
+                            observation_done,
+                            complete,
+                        )
+                    }
                 })
             }),
         ];
@@ -529,6 +808,7 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
     save_json(&writer.directory, "trace.json", &reducer)?;
     save_json(&writer.directory, "summary.json", &reducer.summary())?;
     native_result?;
+    require(reducer.passed(), "CONCURRENT_REDUCER_FAILED")?;
     Ok(true)
 }
 

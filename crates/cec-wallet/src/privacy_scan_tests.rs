@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, Write},
     os::{
@@ -40,6 +41,9 @@ mod dependent_workload_values;
 #[path = "shape_workload_value_tests.rs"]
 mod shape_workload_values;
 
+#[path = "w05_workload_value_tests.rs"]
+mod w05_workload_values;
+
 const MAX_FILE: usize = 64 * 1024 * 1024;
 const MAX_WALLET_CIPHER: usize = secret_store::MAX_SECRET_BYTES + 1024 * 1024;
 const MAX_TOTAL: u64 = 512 * 1024 * 1024;
@@ -64,6 +68,20 @@ fn field<'a>(value: &'a Value, key: &str) -> ScanResult<&'a str> {
 }
 fn id(raw: &str) -> ScanResult<Id> {
     check(cec_api::id(raw), "INVALID_PUBLIC_IDENTITY")
+}
+fn repository_root(explicit: Option<OsString>) -> ScanResult<PathBuf> {
+    let selected = match explicit {
+        Some(path) if path.is_empty() => return Err(Failure("LAB_REPOSITORY_INVALID")),
+        Some(path) => {
+            let path = PathBuf::from(path);
+            need(path.is_absolute(), "LAB_REPOSITORY_INVALID")?;
+            path
+        }
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    };
+    let repository = check(selected.canonicalize(), "LAB_REPOSITORY_INVALID")?;
+    need(repository.is_dir(), "LAB_REPOSITORY_INVALID")?;
+    Ok(repository)
 }
 fn private(path: &Path, directory: bool) -> ScanResult<()> {
     let meta = check(fs::symlink_metadata(path), "PRIVATE_INPUT_IO")?;
@@ -198,12 +216,7 @@ impl Inputs {
             !plan.wallets.is_empty() && plan.wallets.len() <= 16,
             "PRIVATE_SCAN_PLAN_LIMIT",
         )?;
-        let root = check(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .canonicalize(),
-            "PROJECT_PATH",
-        )?;
+        let root = repository_root(std::env::var_os("CEC_LAB_REPOSITORY"))?;
         let local = check(root.join(".local").canonicalize(), "PROJECT_PATH")?;
         within(&local, &plan.run_directory)?;
         within(&plan.run_directory, path)?;
@@ -957,6 +970,41 @@ fn actual_scan(plan_path: &Path) -> ScanResult<bool> {
         println!("WALLET_PRIVACY_ALLOWLIST_PASS");
     }
     Ok(!result.matched)
+}
+
+#[test]
+fn repository_selection_uses_explicit_canonical_root_or_compiled_default() {
+    let compiled = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    assert!(matches!(repository_root(None), Ok(root) if root == compiled));
+
+    let explicit = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let canonical = explicit.canonicalize().unwrap();
+    assert!(matches!(
+        repository_root(Some(explicit.join(".").into_os_string())),
+        Ok(root) if root == canonical
+    ));
+}
+
+#[test]
+fn repository_selection_rejects_invalid_explicit_roots_without_fallback() {
+    for value in [
+        OsString::new(),
+        OsString::from("relative/repository"),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("Cargo.toml")
+            .into_os_string(),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("missing-repository-{}", std::process::id()))
+            .into_os_string(),
+    ] {
+        assert!(matches!(
+            repository_root(Some(value)),
+            Err(Failure("LAB_REPOSITORY_INVALID"))
+        ));
+    }
 }
 
 #[test]

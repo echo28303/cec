@@ -99,15 +99,21 @@ pub(super) enum Event {
     },
     ObservationQueueIntent {
         index: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tx_id_hex: Option<String>,
     },
     ObservationEnqueued {
         index: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tx_id_hex: Option<String>,
         started_ns: u64,
         finished_ns: u64,
         accepted: bool,
     },
     ObservationDequeued {
         index: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tx_id_hex: Option<String>,
     },
     ObserverTurn {
         index: usize,
@@ -142,6 +148,20 @@ pub(super) enum Event {
     Checkpoint {
         index: usize,
         evidence: Value,
+    },
+    RecipientOwnerOpened {
+        owner: u8,
+        representative_index: usize,
+    },
+    RecipientSnapshotApplied {
+        owner: u8,
+        height: u64,
+        verified_ns: u64,
+    },
+    RecipientOwnerClosed {
+        owner: u8,
+        activated_indices: Vec<usize>,
+        receipts_retained: Vec<usize>,
     },
     History {
         height: u64,
@@ -178,13 +198,25 @@ impl Event {
             | Self::ObserverNextDue { .. }
             | Self::Artifact { .. }
             | Self::Mark { .. }
-            | Self::Checkpoint { .. } => role == Role::Recipient,
+            | Self::Checkpoint { .. }
+            | Self::RecipientOwnerOpened { .. }
+            | Self::RecipientSnapshotApplied { .. }
+            | Self::RecipientOwnerClosed { .. } => role == Role::Recipient,
             Self::History { .. } => role == Role::History,
             Self::Phase { .. } => matches!(role, Role::History | Role::Recipient),
             Self::Outcome { .. } => matches!(role, Role::Issuer | Role::Recipient),
             Self::Complete | Self::Failed { .. } => true,
         }
     }
+}
+
+#[derive(Default)]
+struct RecipientOwnerRecord {
+    representative_index: usize,
+    applied_height: Option<u64>,
+    closed: bool,
+    activated_indices: BTreeSet<usize>,
+    receipts_retained: BTreeSet<usize>,
 }
 
 #[derive(Clone, Serialize)]
@@ -205,12 +237,14 @@ pub(super) struct Journal<'a> {
     role: Role,
     sequence: u64,
     bytes: usize,
+    max_bytes: usize,
     origin: Instant,
     sender: SyncSender<Delivery>,
     pub cancelled: &'a AtomicBool,
     pub active: Option<usize>,
 }
 impl<'a> Journal<'a> {
+    #[allow(dead_code)]
     pub fn new(
         directory: &Path,
         role: Role,
@@ -218,6 +252,20 @@ impl<'a> Journal<'a> {
         sender: SyncSender<Delivery>,
         cancelled: &'a AtomicBool,
     ) -> Result<Self> {
+        Self::with_limit(directory, role, origin, sender, cancelled, MAX_JOURNAL)
+    }
+    pub fn with_limit(
+        directory: &Path,
+        role: Role,
+        origin: Instant,
+        sender: SyncSender<Delivery>,
+        cancelled: &'a AtomicBool,
+        max_bytes: usize,
+    ) -> Result<Self> {
+        require(
+            matches!(max_bytes, MAX_JOURNAL | MAX_V3_JOURNAL),
+            "ROLE_JOURNAL_LIMIT",
+        )?;
         let file = checked(
             OpenOptions::new()
                 .write(true)
@@ -236,6 +284,7 @@ impl<'a> Journal<'a> {
             role,
             sequence: 0,
             bytes: 0,
+            max_bytes,
             origin,
             sender,
             cancelled,
@@ -261,7 +310,7 @@ impl<'a> Journal<'a> {
             .checked_add(raw.len())
             .ok_or(Failure("ROLE_JOURNAL_LIMIT"))?;
         require(
-            raw.len() <= MAX_RECORD && self.bytes <= MAX_JOURNAL,
+            raw.len() <= MAX_RECORD && self.bytes <= self.max_bytes,
             "ROLE_JOURNAL_LIMIT",
         )?;
         checked(self.file.write_all(&raw), "ROLE_JOURNAL_IO")?;
@@ -269,12 +318,16 @@ impl<'a> Journal<'a> {
         Ok(record)
     }
     pub fn emit(&mut self, event: Event) -> Result<()> {
+        self.emit_recorded(event).map(|_| ())
+    }
+    pub fn emit_recorded(&mut self, event: Event) -> Result<u64> {
         let record = self.append(event)?;
+        let recorded_ns = record.recorded_ns;
         match self.sender.try_send(Delivery {
             record,
             persisted_ns: ns(self.origin),
         }) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(recorded_ns),
             Err(_) => {
                 self.cancelled.store(true, Ordering::SeqCst);
                 Err(Failure("REDUCER_QUEUE_UNAVAILABLE"))
@@ -330,8 +383,14 @@ struct ActionRecord {
     http: BTreeMap<u8, HttpObservation>,
     direct_http_intents: BTreeMap<u8, u64>,
     observation_queue_intent_ns: Option<u64>,
+    #[serde(skip)]
+    observation_queue_intent_tx_id_hex: Option<String>,
     observation_enqueue_bracket: Option<(u64, u64, bool)>,
+    #[serde(skip)]
+    observation_enqueued_tx_id_hex: Option<String>,
     observation_dequeued_ns: Option<u64>,
+    #[serde(skip)]
+    observation_dequeued_tx_id_hex: Option<String>,
     observer_turns: Vec<Value>,
     next_observer_due_ns: Option<u64>,
     marks: BTreeMap<&'static str, u64>,
@@ -384,8 +443,11 @@ impl ActionRecord {
             http: BTreeMap::new(),
             direct_http_intents: BTreeMap::new(),
             observation_queue_intent_ns: None,
+            observation_queue_intent_tx_id_hex: None,
             observation_enqueue_bracket: None,
+            observation_enqueued_tx_id_hex: None,
             observation_dequeued_ns: None,
+            observation_dequeued_tx_id_hex: None,
             observer_turns: Vec::new(),
             next_observer_due_ns: None,
             marks: BTreeMap::new(),
@@ -417,6 +479,12 @@ impl ActionRecord {
     }
     fn timely(&self, name: &str) -> bool {
         self.marks.get(name).is_some_and(|t| *t <= self.deadline_ns)
+    }
+    fn verified_phase_count(&self, name: &str) -> usize {
+        self.phases
+            .iter()
+            .filter(|phase| phase["kind"] == name && phase["code"] == "VERIFIED")
+            .count()
     }
     fn add_http(&mut self, value: HttpObservation, replacement: bool) -> Result<()> {
         require(
@@ -455,6 +523,10 @@ pub(super) struct Reducer {
     plan_sha256: String,
     provenance: Value,
     bounds: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clock_bridge: Option<ClockBridge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    producer_recipient_census: Option<Value>,
     arrival_start_ns: u64,
     arrival_window_end_ns: u64,
     global_drain_deadline_ns: u64,
@@ -468,16 +540,33 @@ pub(super) struct Reducer {
     failures: Vec<Value>,
     journal_event_count: usize,
     journal_deliveries: Vec<Value>,
+    #[serde(skip)]
+    recipient_owners: BTreeMap<u8, RecipientOwnerRecord>,
 }
 impl Reducer {
+    #[cfg(test)]
+    pub(super) fn set_mode_for_test(&mut self, mode: &'static str) {
+        assert!(matches!(mode, "cec" | "bft"), "SYNTHETIC_MODE");
+        self.mode = mode;
+    }
+
     pub fn new(
         run: &Run,
         plan: &ConcurrentPlan,
         plan_hash: &str,
         window: Window,
         initial: &Snapshot,
+        clock_bridge: Option<ClockBridge>,
     ) -> Result<Self> {
         let mut value = Self::base(window, plan.kind)?;
+        require(
+            clock_bridge.is_some() == plan.is_v3(),
+            "CLOCK_BRIDGE_VERSION",
+        )?;
+        if let Some(bridge) = &clock_bridge {
+            bridge.validate()?;
+        }
+        value.clock_bridge = clock_bridge;
         value.run_id = run.plan.run_id.clone();
         value.run_manifest_sha256 = run.plan.run_manifest_sha256.clone();
         value.plan_sha256 = plan_hash.into();
@@ -491,19 +580,32 @@ impl Reducer {
         value.provenance["concurrent_workers_sha256"] = json!(sha(include_bytes!("workers.rs")));
         value.provenance["concurrent_entry_sha256"] =
             json!(sha(include_bytes!("../concurrent_load.rs")));
-        value.provenance["concurrent_plan_schema_sha256"] = if window.calibration {
-            json!(sha(include_bytes!("plan.schema.json")))
-        } else {
-            json!(sha(include_bytes!("plan-v2.schema.json")))
+        value.provenance["concurrent_plan_schema_sha256"] = match window.version {
+            1 => json!(sha(include_bytes!("plan.schema.json"))),
+            2 => json!(sha(include_bytes!("plan-v2.schema.json"))),
+            3 => json!(sha(include_bytes!("plan-v3.schema.json"))),
+            _ => return Err(Failure("CONCURRENT_PLAN_VERSION")),
         };
         Ok(value)
     }
     pub(super) fn base(window: Window, kind: Kind) -> Result<Self> {
+        let initial_v3_census = (window.version == 3).then(|| {
+            json!({
+                "assigned_indices":(1..=window.count).collect::<Vec<_>>(),
+                "scheduler_rejected":[],
+                "issuer_terminal_without_task":[],
+                "task_received_indices":[],
+                "task_received_late_nonactivated":[],
+                "activated_indices":[],
+                "task_received_activated_terminal":[],
+            })
+        });
         Ok(Self {
-            schema: if window.calibration {
-                "cec-concurrent-load-trace-v1"
-            } else {
-                "cec-concurrent-load-trace-v2"
+            schema: match window.version {
+                1 => "cec-concurrent-load-trace-v1",
+                2 => "cec-concurrent-load-trace-v2",
+                3 => "cec-concurrent-load-trace-v3",
+                _ => return Err(Failure("CONCURRENT_PLAN_VERSION")),
             },
             state: "RUNNING",
             clock: "single-process-Instant-origin-nanoseconds",
@@ -520,9 +622,11 @@ impl Reducer {
                 "whole_descendant_cpu_enforcement":"external root supervisor required; logical role counts are not CPU quotas",
                 "max_polls_per_action":120,"max_history_polls":240,"artifact_poll_interval_ms":1000,"history_poll_interval_ms":1000,"max_retained_snapshots":2,
                 "event_queue":EVENT_QUEUE,"arrival_queue":window.count,"observation_queue":window.count+1,
-                "role_journal_max_bytes":MAX_JOURNAL,"event_max_bytes":MAX_RECORD,"trace_max_bytes":MAX_TRACE,
+                "role_journal_max_bytes":if window.version == 3 {MAX_V3_JOURNAL} else {MAX_JOURNAL},"event_max_bytes":MAX_RECORD,"trace_max_bytes":MAX_TRACE,
                 "history_max_height":MAX_HEIGHT,"history_max_bytes":MAX_HISTORY,
                 "status_is_finality":false,"capacity_or_steady_state_claim":false}),
+            clock_bridge: None,
+            producer_recipient_census: initial_v3_census,
             arrival_start_ns: window.start,
             arrival_window_end_ns: window.end,
             global_drain_deadline_ns: window.stop,
@@ -538,6 +642,7 @@ impl Reducer {
             failures: Vec::new(),
             journal_event_count: 0,
             journal_deliveries: Vec::new(),
+            recipient_owners: BTreeMap::new(),
         })
     }
     pub fn delivered(&mut self, delivery: Delivery, received_ns: u64) -> Result<()> {
@@ -692,38 +797,71 @@ impl Reducer {
                 )?;
                 a.add_http(observation, false)?;
             }
-            Event::ObservationQueueIntent { index } => {
+            Event::ObservationQueueIntent { index, tx_id_hex } => {
+                let v3 = self.schema == "cec-concurrent-load-trace-v3";
                 let a = self.action(index)?;
                 require(
-                    a.prepared.is_some() && a.observation_queue_intent_ns.is_none(),
+                    a.prepared.is_some()
+                        && a.observation_queue_intent_ns.is_none()
+                        && if v3 {
+                            tx_id_hex.as_ref().is_some_and(|tx| {
+                                ident(tx).is_ok() && a.tx_id_hex.as_ref() == Some(tx)
+                            })
+                        } else {
+                            tx_id_hex.is_none()
+                        },
                     "OBSERVATION_QUEUE_IDENTITY",
                 )?;
                 a.observation_queue_intent_ns = Some(now);
+                a.observation_queue_intent_tx_id_hex = tx_id_hex;
             }
             Event::ObservationEnqueued {
                 index,
+                tx_id_hex,
                 started_ns,
                 finished_ns,
                 accepted,
             } => {
+                let v3 = self.schema == "cec-concurrent-load-trace-v3";
                 let a = self.action(index)?;
                 require(
                     a.observation_queue_intent_ns
                         .is_some_and(|t| t <= started_ns)
                         && started_ns <= finished_ns
                         && finished_ns <= now
-                        && a.observation_enqueue_bracket.is_none(),
+                        && a.observation_enqueue_bracket.is_none()
+                        && if v3 {
+                            tx_id_hex.as_ref().is_some_and(|tx| {
+                                a.tx_id_hex.as_ref() == Some(tx)
+                                    && a.observation_queue_intent_tx_id_hex.as_ref() == Some(tx)
+                            })
+                        } else {
+                            tx_id_hex.is_none()
+                        },
                     "OBSERVATION_ENQUEUE_BRACKET",
                 )?;
                 a.observation_enqueue_bracket = Some((started_ns, finished_ns, accepted));
+                a.observation_enqueued_tx_id_hex = tx_id_hex;
             }
-            Event::ObservationDequeued { index } => {
+            Event::ObservationDequeued { index, tx_id_hex } => {
+                let v3 = self.schema == "cec-concurrent-load-trace-v3";
                 let a = self.action(index)?;
                 require(
-                    a.prepared.is_some() && a.observation_dequeued_ns.is_none(),
+                    a.prepared.is_some()
+                        && a.observation_dequeued_ns.is_none()
+                        && if v3 {
+                            tx_id_hex.as_ref().is_some_and(|tx| {
+                                a.tx_id_hex.as_ref() == Some(tx)
+                                    && a.observation_queue_intent_tx_id_hex.as_ref() == Some(tx)
+                                    && a.observation_enqueued_tx_id_hex.as_ref() == Some(tx)
+                            })
+                        } else {
+                            tx_id_hex.is_none()
+                        },
                     "OBSERVATION_DEQUEUE",
                 )?;
                 a.observation_dequeued_ns = Some(now);
+                a.observation_dequeued_tx_id_hex = tx_id_hex;
             }
             Event::ObserverTurn {
                 index,
@@ -802,6 +940,9 @@ impl Reducer {
                 a.artifacts.insert(kind, value);
             }
             Event::Mark { index, kind, at_ns } => {
+                let require_receipt_evidence = self.schema == "cec-concurrent-load-trace-v3"
+                    && self.mode == "cec"
+                    && kind == "native_recipient_verified";
                 require(
                     at_ns <= now
                         && matches!(
@@ -816,6 +957,23 @@ impl Reducer {
                     "MILESTONE_CLOCK",
                 )?;
                 let a = self.action(index)?;
+                if require_receipt_evidence {
+                    require(
+                        [
+                            "receipt",
+                            "receipt_reserve_certificate",
+                            "receipt_publish_certificate",
+                        ]
+                        .into_iter()
+                        .all(|artifact| a.artifacts.contains_key(artifact))
+                            && a.verified_phase_count(
+                                "strict_receipt_certificates_and_exact_bytes",
+                            ) == 1
+                            && a.verified_phase_count("native_receipt_verify_and_encrypted_sync")
+                                == 1,
+                        "V3_RECIPIENT_RECEIPT_JOIN",
+                    )?;
+                }
                 require(
                     a.prepared.is_some() && !a.http.is_empty(),
                     "UNSUBMITTED_MILESTONE",
@@ -833,6 +991,70 @@ impl Reducer {
                     "CHECKPOINT_CHANGED",
                 )?;
                 a.checkpoint = Some(evidence);
+            }
+            Event::RecipientOwnerOpened {
+                owner,
+                representative_index,
+            } => {
+                require(
+                    self.schema == "cec-concurrent-load-trace-v3"
+                        && (1..=self.actions.len()).contains(&representative_index)
+                        && !self.recipient_owners.contains_key(&owner),
+                    "RECIPIENT_OWNER_OPEN",
+                )?;
+                self.recipient_owners.insert(
+                    owner,
+                    RecipientOwnerRecord {
+                        representative_index,
+                        ..RecipientOwnerRecord::default()
+                    },
+                );
+            }
+            Event::RecipientSnapshotApplied {
+                owner,
+                height,
+                verified_ns,
+            } => {
+                let state = self
+                    .recipient_owners
+                    .get_mut(&owner)
+                    .ok_or(Failure("RECIPIENT_OWNER_UNKNOWN"))?;
+                require(
+                    !state.closed
+                        && height > 0
+                        && height <= MAX_HEIGHT
+                        && verified_ns <= now
+                        && state.applied_height.is_none_or(|old| old < height),
+                    "RECIPIENT_OWNER_SNAPSHOT_ORDER",
+                )?;
+                state.applied_height = Some(height);
+            }
+            Event::RecipientOwnerClosed {
+                owner,
+                activated_indices,
+                receipts_retained,
+            } => {
+                let activated = activated_indices.iter().copied().collect::<BTreeSet<_>>();
+                let receipts = receipts_retained.iter().copied().collect::<BTreeSet<_>>();
+                let population = self.actions.len();
+                let state = self
+                    .recipient_owners
+                    .get_mut(&owner)
+                    .ok_or(Failure("RECIPIENT_OWNER_UNKNOWN"))?;
+                require(
+                    !state.closed
+                        && state.applied_height.is_some()
+                        && activated.len() == activated_indices.len()
+                        && receipts.len() == receipts_retained.len()
+                        && activated
+                            .iter()
+                            .all(|index| (1..=population).contains(index))
+                        && receipts.is_subset(&activated),
+                    "RECIPIENT_OWNER_CLOSE",
+                )?;
+                state.closed = true;
+                state.activated_indices = activated;
+                state.receipts_retained = receipts;
             }
             Event::History {
                 height,
@@ -928,13 +1150,202 @@ impl Reducer {
         self.journal_event_count += 1;
         Ok(())
     }
+    fn v3_census(&self) -> Result<Value> {
+        let assigned = (1..=self.actions.len()).collect::<BTreeSet<_>>();
+        let mut scheduler_rejected = BTreeSet::new();
+        let mut issuer_terminal_without_task = BTreeSet::new();
+        let mut task_received = BTreeSet::new();
+        let mut late_nonactivated = BTreeSet::new();
+        let mut activated = BTreeSet::new();
+        let mut activated_terminal = BTreeSet::new();
+        for action in &self.actions {
+            require(action.offered_ns.is_some(), "V3_OFFER_CENSUS")?;
+            let (_, _, enqueue_accepted) = action
+                .enqueue_bracket
+                .ok_or(Failure("V3_OFFER_DISPOSITION"))?;
+            if !enqueue_accepted {
+                require(
+                    action.dequeued_ns.is_none()
+                        && action.prepared.is_none()
+                        && action.observation_queue_intent_ns.is_none()
+                        && action.observation_queue_intent_tx_id_hex.is_none()
+                        && action.observation_enqueue_bracket.is_none()
+                        && action.observation_enqueued_tx_id_hex.is_none()
+                        && action.observation_dequeued_ns.is_none()
+                        && action.observation_dequeued_tx_id_hex.is_none()
+                        && action.outcome == "CLIENT_QUEUE_FULL",
+                    "V3_SCHEDULER_REJECTED_LEAF",
+                )?;
+                scheduler_rejected.insert(action.index);
+                continue;
+            }
+            require(action.dequeued_ns.is_some(), "V3_ISSUER_DEQUEUE_CENSUS")?;
+            match action.observation_enqueue_bracket {
+                Some((_, _, true)) => {
+                    require(
+                        action.prepared.is_some()
+                            && action.observation_queue_intent_ns.is_some()
+                            && action.observation_dequeued_ns.is_some()
+                            && action.tx_id_hex.is_some()
+                            && action.observation_queue_intent_tx_id_hex == action.tx_id_hex
+                            && action.observation_enqueued_tx_id_hex == action.tx_id_hex
+                            && action.observation_dequeued_tx_id_hex == action.tx_id_hex,
+                        "V3_RECEIVED_TASK_JOIN",
+                    )?;
+                    task_received.insert(action.index);
+                    if action.observation_dequeued_ns >= Some(action.deadline_ns) {
+                        require(
+                            action.outcome == "TIMED_OUT" && action.observer_turns.is_empty(),
+                            "V3_LATE_NONACTIVATED_LEAF",
+                        )?;
+                        late_nonactivated.insert(action.index);
+                    } else {
+                        require(
+                            matches!(action.outcome, "PASS" | "TIMED_OUT" | "POLL_LIMIT")
+                                && action.finished_ns.is_some(),
+                            "V3_ACTIVATED_TERMINAL_LEAF",
+                        )?;
+                        activated.insert(action.index);
+                        activated_terminal.insert(action.index);
+                    }
+                }
+                Some((_, _, false)) => return Err(Failure("V3_OBSERVATION_QUEUE_FAILURE")),
+                None => {
+                    let prepared_matches = match action.outcome {
+                        "PREPARED_NOT_SUBMITTED" => action.prepared.is_some(),
+                        "LOCAL_REJECTED" | "NOT_DISPATCHED_BEFORE_DEADLINE" => {
+                            action.prepared.is_none()
+                        }
+                        _ => false,
+                    };
+                    require(
+                        prepared_matches
+                            && action.observation_queue_intent_ns.is_none()
+                            && action.observation_queue_intent_tx_id_hex.is_none()
+                            && action.observation_enqueued_tx_id_hex.is_none()
+                            && action.observation_dequeued_ns.is_none()
+                            && action.observation_dequeued_tx_id_hex.is_none(),
+                        "V3_ISSUER_TERMINAL_LEAF",
+                    )?;
+                    issuer_terminal_without_task.insert(action.index);
+                }
+            }
+        }
+        require(
+            task_received == late_nonactivated.union(&activated).copied().collect()
+                && activated == activated_terminal,
+            "V3_RECEIVED_ACTIVATED_PARTITION",
+        )?;
+        let leaves = [
+            &scheduler_rejected,
+            &issuer_terminal_without_task,
+            &late_nonactivated,
+            &activated_terminal,
+        ];
+        let mut union = BTreeSet::new();
+        for leaf in leaves {
+            require(
+                leaf.iter().all(|index| union.insert(*index)),
+                "V3_CENSUS_OVERLAP",
+            )?;
+        }
+        require(union == assigned, "V3_CENSUS_INCOMPLETE")?;
+
+        require(
+            !self.recipient_owners.is_empty()
+                && self.recipient_owners.values().all(|owner| owner.closed),
+            "V3_RECIPIENT_OWNER_CLOSE_CENSUS",
+        )?;
+        let mut owner_activated = BTreeSet::new();
+        let mut owner_receipts = BTreeSet::new();
+        let mut representatives = BTreeSet::new();
+        for owner in self.recipient_owners.values() {
+            require(
+                representatives.insert(owner.representative_index)
+                    && owner
+                        .activated_indices
+                        .iter()
+                        .all(|index| owner_activated.insert(*index))
+                    && owner
+                        .receipts_retained
+                        .iter()
+                        .all(|index| owner_receipts.insert(*index)),
+                "V3_RECIPIENT_OWNER_PARTITION",
+            )?;
+        }
+        require(
+            owner_activated == activated,
+            "V3_RECIPIENT_OWNER_ACTIVATED_JOIN",
+        )?;
+        if self.mode == "cec" {
+            let native = self
+                .actions
+                .iter()
+                .filter(|action| {
+                    activated.contains(&action.index)
+                        && action.marks.contains_key("native_recipient_verified")
+                })
+                .map(|action| action.index)
+                .collect::<BTreeSet<_>>();
+            require(
+                owner_receipts == native
+                    && native.iter().all(|index| {
+                        let action = &self.actions[*index - 1];
+                        [
+                            "receipt",
+                            "receipt_reserve_certificate",
+                            "receipt_publish_certificate",
+                        ]
+                        .into_iter()
+                        .all(|kind| action.artifacts.contains_key(kind))
+                            && action
+                                .verified_phase_count("strict_receipt_certificates_and_exact_bytes")
+                                == 1
+                            && action
+                                .verified_phase_count("native_receipt_verify_and_encrypted_sync")
+                                == 1
+                    }),
+                "V3_RECIPIENT_RECEIPT_JOIN",
+            )?;
+        } else {
+            require(
+                owner_receipts.is_empty()
+                    && self.actions.iter().all(|action| {
+                        [
+                            "receipt",
+                            "receipt_reserve_certificate",
+                            "receipt_publish_certificate",
+                        ]
+                        .into_iter()
+                        .all(|kind| !action.artifacts.contains_key(kind))
+                            && action
+                                .verified_phase_count("strict_receipt_certificates_and_exact_bytes")
+                                == 0
+                            && action
+                                .verified_phase_count("native_receipt_verify_and_encrypted_sync")
+                                == 0
+                    }),
+                "V3_CONTROL_RECEIPT_CENSUS",
+            )?;
+        }
+        let values = |set: &BTreeSet<usize>| set.iter().copied().collect::<Vec<_>>();
+        Ok(json!({
+            "assigned_indices":values(&assigned),
+            "scheduler_rejected":values(&scheduler_rejected),
+            "issuer_terminal_without_task":values(&issuer_terminal_without_task),
+            "task_received_indices":values(&task_received),
+            "task_received_late_nonactivated":values(&late_nonactivated),
+            "activated_indices":values(&activated),
+            "task_received_activated_terminal":values(&activated_terminal),
+        }))
+    }
+
     pub fn finish(&mut self, now: u64, error: Option<&'static str>) -> Result<()> {
         self.finished_ns = Some(now);
         if let Some(code) = error {
             self.failures.push(json!({"code":code,"recorded_ns":now}));
         }
-        let complete = self.completed_roles.len() == 4 && self.failures.is_empty();
-        self.state = if complete { "PASS" } else { "FAIL" };
+        let mut complete = self.completed_roles.len() == 4 && self.failures.is_empty();
         for a in &mut self.actions {
             if matches!(a.outcome, "RUNNING" | "NOT_STARTED") {
                 a.outcome = if complete {
@@ -947,7 +1358,22 @@ impl Reducer {
                 }
             }
         }
+        if complete && self.schema == "cec-concurrent-load-trace-v3" {
+            match self.v3_census() {
+                Ok(census) => self.producer_recipient_census = Some(census),
+                Err(error) => {
+                    self.failures.push(
+                        json!({"code":error.0,"phase":"producer_recipient_census","recorded_ns":now}),
+                    );
+                    complete = false;
+                }
+            }
+        }
+        self.state = if complete { "PASS" } else { "FAIL" };
         Ok(())
+    }
+    pub fn passed(&self) -> bool {
+        self.state == "PASS"
     }
     pub fn summary(&self) -> Value {
         let calibration = self.schema == "cec-concurrent-load-trace-v1";
@@ -1001,7 +1427,13 @@ impl Reducer {
             end.min(self.global_drain_deadline_ns)
                 .saturating_sub(self.arrival_start_ns)
         });
-        json!({"schema":if calibration {"cec-concurrent-load-summary-v1"} else {"cec-concurrent-load-summary-v2"},"state":self.state,"kind":self.kind,
+        let summary_schema = match self.schema {
+            "cec-concurrent-load-trace-v1" => "cec-concurrent-load-summary-v1",
+            "cec-concurrent-load-trace-v2" => "cec-concurrent-load-summary-v2",
+            "cec-concurrent-load-trace-v3" => "cec-concurrent-load-summary-v3",
+            _ => "cec-concurrent-load-summary-invalid",
+        };
+        let mut summary = json!({"schema":summary_schema,"state":self.state,"kind":self.kind,
             "planned":self.actions.len(),"warmup":1,"command_attempts_recorded":self.actions.iter().filter(|a| a.command_in_flight || !a.commands.is_empty()).count(),
             "offers_recorded":self.actions.iter().filter(|a|a.offered_ns.is_some()).count(),
             "enqueues_recorded":self.actions.iter().filter(|a|a.enqueue_bracket.is_some_and(|(_,_,accepted)|accepted)).count(),
@@ -1026,6 +1458,13 @@ impl Reducer {
             "eligible_observation_interval_ns":interval,"latencies_submit_to_authenticated_observation":latency,
             "sustained_throughput":null,"physical_network_bytes":null,"disk_writes":null,
             "scope":if calibration {"Finite 60s calibration. PASS means bounded evidence collection completed, not all actions succeeded or steady/capacity evidence. Real-wallet and pre-generated consensus-only classes are distinct; shared observer costs are not CLI primitive timings."}
-                else {"Bounded independent arrivals with declared count, spacing and drain. PASS means evidence collection completed, not all actions succeeded or a capacity/comparison gate passed. Real-wallet and pre-generated consensus-only classes are distinct; shared observer costs are not CLI primitive timings."}})
+                else {"Bounded independent arrivals with declared count, spacing and drain. PASS means evidence collection completed, not all actions succeeded or a capacity/comparison gate passed. Real-wallet and pre-generated consensus-only classes are distinct; shared observer costs are not CLI primitive timings."}});
+        if self.schema == "cec-concurrent-load-trace-v3" {
+            summary["producer_recipient_census"] = self
+                .producer_recipient_census
+                .clone()
+                .unwrap_or(Value::Null);
+        }
+        summary
     }
 }

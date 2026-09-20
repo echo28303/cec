@@ -1393,12 +1393,7 @@ fn execute(plan_path: &Path, expected_plan: Id) -> ScanResult<()> {
         "SHAPE_PLAN_ENCODING",
     )?;
     shape(&plan)?;
-    let root = check(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .canonicalize(),
-        "SHAPE_ROOT",
-    )?;
+    let root = repository_root(std::env::var_os("CEC_LAB_REPOSITORY"))?;
     let local = check(root.join(".local").canonicalize(), "SHAPE_ROOT")?;
     owner_path(&local, &plan.run_directory, true)?;
     owner_path(&plan.run_directory, plan_path, false)?;

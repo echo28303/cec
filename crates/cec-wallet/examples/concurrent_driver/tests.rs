@@ -87,6 +87,18 @@ fn finish_roles(reducer: &mut Reducer, at: u64) {
     okay(reducer.finish(at, None));
 }
 
+fn apply_next(reducer: &mut Reducer, role: Role, at: u64, event: Event) {
+    let view = serde_json::to_value(&*reducer).expect("SYNTHETIC_ENCODING");
+    let name = match role {
+        Role::Scheduler => "scheduler",
+        Role::Issuer => "issuer",
+        Role::History => "history",
+        Role::Recipient => "recipient",
+    };
+    let sequence = view["role_sequences"][name].as_u64().unwrap_or(0) + 1;
+    okay(reducer.apply(record(role, sequence, at, event)));
+}
+
 fn plan_json() -> Value {
     json!({"schema":"cec-concurrent-load-plan-v1","reference_plan_file":"/synthetic/private-plan.json",
         "kind":"real_wallet","measured_actions":12,"arrival_interval_ms":5000,"drain_seconds":120,
@@ -124,6 +136,12 @@ fn strict_plan_rejects_unknown_fields_and_changed_calibration() {
         serde_json::from_value::<ConcurrentPlan>(changed).is_err(),
         "STRICT_KIND"
     );
+    let mut changed = plan_json();
+    changed["offered_interval_ms"] = Value::Null;
+    assert!(
+        serde_json::from_value::<ConcurrentPlan>(changed).is_err(),
+        "LEGACY_EXPLICIT_NULL_FIELD"
+    );
 }
 
 fn experiment_plan(count: usize, spacing_ms: u64, drain_seconds: u64) -> ConcurrentPlan {
@@ -133,6 +151,87 @@ fn experiment_plan(count: usize, spacing_ms: u64, drain_seconds: u64) -> Concurr
     value["arrival_interval_ms"] = json!(spacing_ms);
     value["drain_seconds"] = json!(drain_seconds);
     serde_json::from_value(value).expect("SYNTHETIC_EXPERIMENT_PLAN")
+}
+
+fn sustained_plan(count: usize, spacing_ms: u64, drain_seconds: u64) -> ConcurrentPlan {
+    let mut value = plan_json();
+    value["schema"] = json!("cec-concurrent-load-plan-v3");
+    value["measured_actions"] = json!(count);
+    value["arrival_interval_ms"] = json!(spacing_ms);
+    value["offered_interval_ms"] = json!(
+        u64::try_from(count)
+            .ok()
+            .and_then(|count| count.checked_mul(spacing_ms))
+            .unwrap_or(u64::MAX)
+    );
+    value["drain_seconds"] = json!(drain_seconds);
+    serde_json::from_value(value).expect("SYNTHETIC_SUSTAINED_PLAN")
+}
+
+#[test]
+fn v3_plan_uses_authenticated_count_and_checked_offered_interval() {
+    for count in [1, 59, 60, 61] {
+        let plan = sustained_plan(count, 500, 120);
+        okay(plan.shape());
+        let window = okay(Window::from_plan(100, &plan));
+        assert_eq!(window.version, 3);
+        assert_eq!(window.count, count);
+        assert_eq!(window.end - window.start, count as u64 * 500_000_000);
+    }
+    rejected(
+        sustained_plan(62, 500, 120).shape(),
+        "CONCURRENT_SUSTAINED_PLAN",
+    );
+    let mut mismatch = sustained_plan(60, 500, 120);
+    mismatch.offered_interval_ms = Some(29_999);
+    rejected(mismatch.shape(), "CONCURRENT_SUSTAINED_PLAN");
+    let mut legacy = experiment_plan(2, 500, 120);
+    legacy.offered_interval_ms = Some(1000);
+    rejected(legacy.shape(), "CONCURRENT_EXPERIMENT_PLAN");
+}
+
+#[test]
+fn v3_reference_plan_has_its_own_bound_without_widening_v1_v2() {
+    let actions = |count: usize| {
+        (0..count)
+            .map(|index| {
+                json!({"sample":if index == 0 {"warmup"} else {"measured"},
+                    "sender_config":format!("/public-synthetic/sender-{index}.json"),
+                    "recipient_config":if index == 0 {"/public-synthetic/r00.json".to_owned()} else {"/public-synthetic/r-measured.json".to_owned()},
+                    "request_file":format!("/public-synthetic/request-{index}.json"),
+                    "deadline_seconds":120,"depends_on":null})
+            })
+            .collect::<Vec<_>>()
+    };
+    for (schema, count, drain, accepted) in [
+        ("cec-wallet-end-to-end-plan-v1", 17, Value::Null, false),
+        ("cec-wallet-end-to-end-plan-v2", 17, json!(120), false),
+        ("cec-wallet-end-to-end-plan-v3", 62, json!(120), true),
+        ("cec-wallet-end-to-end-plan-v3", 63, json!(120), false),
+    ] {
+        let mut value = json!({"schema":schema,"run_directory":"/public-synthetic/run",
+            "run_id":"a".repeat(32),"run_manifest_sha256":"b".repeat(64),
+            "output_directory":"/public-synthetic/run/trace","poll_interval_ms":1000,
+            "max_polls_per_action":120,"artifact_timeout_ms":2000,"max_exact_retries":2,
+            "actions":actions(count)});
+        if !drain.is_null() {
+            value["drain_seconds"] = drain;
+        }
+        let plan: Plan = serde_json::from_value(value).expect("SYNTHETIC_REFERENCE_PLAN");
+        assert_eq!(plan.shape().is_ok(), accepted);
+    }
+}
+
+#[test]
+fn clock_bridge_is_a_checked_monotonic_bracket() {
+    let bridge = okay(ClockBridge::capture(Instant::now()));
+    okay(bridge.validate());
+    assert_eq!(bridge.clock_name, "CLOCK_MONOTONIC");
+    assert_eq!(
+        bridge.bracket_width_ns,
+        bridge.monotonic_after_ns - bridge.monotonic_before_ns
+    );
+    assert!(bridge.monotonic_before_ns >= bridge.rust_relative_marker_ns);
 }
 
 #[test]
@@ -773,7 +872,10 @@ fn slow_observer_retains_due_lag_and_late_work_without_stopping_arrival_records(
         Role::Recipient,
         1,
         150,
-        Event::ObservationDequeued { index: 1 },
+        Event::ObservationDequeued {
+            index: 1,
+            tx_id_hex: None,
+        },
     )));
     let second = okay(window().scheduled(2));
     okay(reducer.apply(record(
@@ -1123,7 +1225,10 @@ fn delayed_issuer_handoff_records_late_http_and_censors_without_recipient_work()
                     bytes: bytes.len(),
                     sha256: sha(&bytes),
                 })?;
-                journal.emit(Event::ObservationQueueIntent { index: 1 })?;
+                journal.emit(Event::ObservationQueueIntent {
+                    index: 1,
+                    tx_id_hex: None,
+                })?;
                 let started_ns = ns(origin);
                 checked(
                     pending_tx.try_send(PendingMessage::Payment(Pending {
@@ -1135,6 +1240,7 @@ fn delayed_issuer_handoff_records_late_http_and_censors_without_recipient_work()
                 )?;
                 journal.emit(Event::ObservationEnqueued {
                     index: 1,
+                    tx_id_hex: None,
                     started_ns,
                     finished_ns: ns(origin),
                     accepted: true,
@@ -1308,6 +1414,791 @@ fn primary_failure_survives_later_real_completion_observations() {
             "LATER_VERIFICATION_RETAINED"
         );
     }
+}
+
+fn v3_offer(reducer: &mut Reducer, window: Window, index: usize, accepted: bool) {
+    let at = okay(window.scheduled(index));
+    apply_next(
+        reducer,
+        Role::Scheduler,
+        at,
+        Event::Offered {
+            index,
+            scheduled_ns: at,
+        },
+    );
+    apply_next(
+        reducer,
+        Role::Scheduler,
+        at + 1,
+        Event::Enqueued {
+            index,
+            started_ns: at,
+            finished_ns: at + 1,
+            accepted,
+        },
+    );
+}
+
+fn v3_prepared_task(reducer: &mut Reducer, index: usize, at: u64) {
+    let tx_id_hex = format!("{index:064x}");
+    apply_next(reducer, Role::Issuer, at, Event::Dequeued { index });
+    apply_next(
+        reducer,
+        Role::Issuer,
+        at + 1,
+        Event::Prepared {
+            index,
+            tx: tx_id_hex.clone(),
+            bytes: cec_crypto::PAYMENT_BYTES,
+            sha256: "22".repeat(32),
+        },
+    );
+    apply_next(
+        reducer,
+        Role::Issuer,
+        at + 2,
+        Event::ObservationQueueIntent {
+            index,
+            tx_id_hex: Some(tx_id_hex.clone()),
+        },
+    );
+    apply_next(
+        reducer,
+        Role::Issuer,
+        at + 3,
+        Event::ObservationEnqueued {
+            index,
+            tx_id_hex: Some(tx_id_hex),
+            started_ns: at + 2,
+            finished_ns: at + 3,
+            accepted: true,
+        },
+    );
+}
+
+fn v3_receipt_evidence(reducer: &mut Reducer, index: usize, at: u64) {
+    for (offset, kind) in [
+        "receipt_reserve_certificate",
+        "receipt_publish_certificate",
+        "receipt",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        apply_next(
+            reducer,
+            Role::Recipient,
+            at + offset as u64,
+            Event::Artifact {
+                index,
+                kind,
+                bytes: 200 + offset,
+                sha256: format!("{:064x}", index * 10 + offset),
+            },
+        );
+    }
+    for (offset, kind) in [
+        "strict_receipt_certificates_and_exact_bytes",
+        "native_receipt_verify_and_encrypted_sync",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let recorded_ns = at + 3 + offset as u64;
+        apply_next(
+            reducer,
+            Role::Recipient,
+            recorded_ns,
+            Event::Phase {
+                index: Some(index),
+                kind,
+                started_ns: recorded_ns - 1,
+                finished_ns: recorded_ns,
+                code: "VERIFIED",
+            },
+        );
+    }
+}
+
+#[test]
+fn v3_observation_handoff_rejects_every_mismatched_transaction_identity() {
+    let window = okay(Window::bounded_v3(100, 1, 10, 10_000));
+    let mut reducer = okay(Reducer::base(window, Kind::ConsensusOnly));
+    v3_offer(&mut reducer, window, 1, true);
+    apply_next(
+        &mut reducer,
+        Role::Issuer,
+        200,
+        Event::Dequeued { index: 1 },
+    );
+    apply_next(&mut reducer, Role::Issuer, 201, prepared_event());
+    let expected = "11".repeat(32);
+    let wrong = "22".repeat(32);
+
+    let mut sequence = 3;
+    rejected(
+        reducer.apply(record(
+            Role::Issuer,
+            sequence,
+            202,
+            Event::ObservationQueueIntent {
+                index: 1,
+                tx_id_hex: Some(wrong.clone()),
+            },
+        )),
+        "OBSERVATION_QUEUE_IDENTITY",
+    );
+    apply_next(
+        &mut reducer,
+        Role::Issuer,
+        202,
+        Event::ObservationQueueIntent {
+            index: 1,
+            tx_id_hex: Some(expected.clone()),
+        },
+    );
+    sequence += 1;
+    rejected(
+        reducer.apply(record(
+            Role::Issuer,
+            sequence,
+            203,
+            Event::ObservationEnqueued {
+                index: 1,
+                tx_id_hex: Some(wrong.clone()),
+                started_ns: 202,
+                finished_ns: 203,
+                accepted: true,
+            },
+        )),
+        "OBSERVATION_ENQUEUE_BRACKET",
+    );
+    apply_next(
+        &mut reducer,
+        Role::Issuer,
+        203,
+        Event::ObservationEnqueued {
+            index: 1,
+            tx_id_hex: Some(expected.clone()),
+            started_ns: 202,
+            finished_ns: 203,
+            accepted: true,
+        },
+    );
+    rejected(
+        reducer.apply(record(
+            Role::Recipient,
+            1,
+            204,
+            Event::ObservationDequeued {
+                index: 1,
+                tx_id_hex: Some(wrong),
+            },
+        )),
+        "OBSERVATION_DEQUEUE",
+    );
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        204,
+        Event::ObservationDequeued {
+            index: 1,
+            tx_id_hex: Some(expected),
+        },
+    );
+
+    let legacy = serde_json::to_value(Event::ObservationQueueIntent {
+        index: 1,
+        tx_id_hex: None,
+    })
+    .expect("LEGACY_EVENT_ENCODING");
+    assert_eq!(
+        legacy,
+        json!({"event":"observation_queue_intent","index":1})
+    );
+}
+
+#[test]
+fn v3_cec_native_recipient_mark_requires_durable_exact_receipt_evidence() {
+    let window = okay(Window::bounded_v3(100, 1, 10, 10_000));
+    let mut reducer = okay(Reducer::base(window, Kind::ConsensusOnly));
+    v3_offer(&mut reducer, window, 1, true);
+    v3_prepared_task(&mut reducer, 1, 200);
+    apply_next(
+        &mut reducer,
+        Role::Issuer,
+        210,
+        Event::HttpIntent {
+            index: 1,
+            attempt: 0,
+        },
+    );
+    apply_next(
+        &mut reducer,
+        Role::Issuer,
+        212,
+        Event::HttpFinished {
+            index: 1,
+            observation: HttpObservation {
+                attempt: 0,
+                started_ns: 211,
+                finished_ns: Some(212),
+                admitted: true,
+                code: None,
+                invalid_evidence: false,
+            },
+        },
+    );
+    rejected(
+        reducer.apply(record(
+            Role::Recipient,
+            1,
+            300,
+            Event::Mark {
+                index: 1,
+                kind: "native_recipient_verified",
+                at_ns: 300,
+            },
+        )),
+        "V3_RECIPIENT_RECEIPT_JOIN",
+    );
+    v3_receipt_evidence(&mut reducer, 1, 301);
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        306,
+        Event::Mark {
+            index: 1,
+            kind: "native_recipient_verified",
+            at_ns: 306,
+        },
+    );
+}
+
+#[test]
+fn v3_bft_control_rejects_receipt_specific_artifacts() {
+    let window = okay(Window::bounded_v3(100, 1, 10, 10_000));
+    let mut reducer = okay(Reducer::base(window, Kind::ConsensusOnly));
+    reducer.set_mode_for_test("bft");
+    v3_offer(&mut reducer, window, 1, true);
+    v3_prepared_task(&mut reducer, 1, 200);
+    apply_next(
+        &mut reducer,
+        Role::Issuer,
+        210,
+        Event::HttpIntent {
+            index: 1,
+            attempt: 0,
+        },
+    );
+    apply_next(
+        &mut reducer,
+        Role::Issuer,
+        212,
+        Event::HttpFinished {
+            index: 1,
+            observation: HttpObservation {
+                attempt: 0,
+                started_ns: 211,
+                finished_ns: Some(212),
+                admitted: false,
+                code: Some("BUSY".into()),
+                invalid_evidence: false,
+            },
+        },
+    );
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        300,
+        Event::RecipientOwnerOpened {
+            owner: 0,
+            representative_index: 1,
+        },
+    );
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        301,
+        Event::RecipientSnapshotApplied {
+            owner: 0,
+            height: 1,
+            verified_ns: 300,
+        },
+    );
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        302,
+        Event::ObservationDequeued {
+            index: 1,
+            tx_id_hex: Some(format!("{:064x}", 1)),
+        },
+    );
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        303,
+        Event::Artifact {
+            index: 1,
+            kind: "receipt",
+            bytes: 200,
+            sha256: "33".repeat(32),
+        },
+    );
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        304,
+        Event::Outcome {
+            index: 1,
+            outcome: "TIMED_OUT",
+            code: None,
+        },
+    );
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        305,
+        Event::RecipientOwnerClosed {
+            owner: 0,
+            activated_indices: vec![1],
+            receipts_retained: vec![],
+        },
+    );
+    finish_roles(&mut reducer, 306);
+    assert!(!reducer.passed());
+    let trace = serde_json::to_value(reducer).expect("SYNTHETIC_TRACE");
+    assert_eq!(trace["failures"][0]["code"], "V3_CONTROL_RECEIPT_CENSUS");
+}
+
+#[test]
+fn v3_reducer_preserves_the_four_disjoint_producer_recipient_leaves() {
+    let window = okay(Window::bounded_v3(100, 4, 10, 10_000));
+    let mut reducer = okay(Reducer::base(window, Kind::ConsensusOnly));
+    for index in 1..=4 {
+        v3_offer(&mut reducer, window, index, index != 1);
+    }
+    apply_next(
+        &mut reducer,
+        Role::Issuer,
+        200,
+        Event::Dequeued { index: 2 },
+    );
+    apply_next(
+        &mut reducer,
+        Role::Issuer,
+        201,
+        Event::Outcome {
+            index: 2,
+            outcome: "NOT_DISPATCHED_BEFORE_DEADLINE",
+            code: None,
+        },
+    );
+    v3_prepared_task(&mut reducer, 3, 300);
+    v3_prepared_task(&mut reducer, 4, 400);
+
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        500,
+        Event::RecipientOwnerOpened {
+            owner: 0,
+            representative_index: 3,
+        },
+    );
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        501,
+        Event::RecipientSnapshotApplied {
+            owner: 0,
+            height: 1,
+            verified_ns: 500,
+        },
+    );
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        600,
+        Event::ObservationDequeued {
+            index: 4,
+            tx_id_hex: Some(format!("{:064x}", 4)),
+        },
+    );
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        601,
+        Event::Outcome {
+            index: 4,
+            outcome: "TIMED_OUT",
+            code: None,
+        },
+    );
+    let late = okay(window.deadline(3));
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        late,
+        Event::ObservationDequeued {
+            index: 3,
+            tx_id_hex: Some(format!("{:064x}", 3)),
+        },
+    );
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        late + 1,
+        Event::Outcome {
+            index: 3,
+            outcome: "TIMED_OUT",
+            code: None,
+        },
+    );
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        late + 2,
+        Event::RecipientOwnerClosed {
+            owner: 0,
+            activated_indices: vec![4],
+            receipts_retained: vec![],
+        },
+    );
+    finish_roles(&mut reducer, late + 3);
+    assert!(reducer.passed());
+    let trace = serde_json::to_value(&reducer).expect("SYNTHETIC_TRACE");
+    assert_eq!(trace["schema"], "cec-concurrent-load-trace-v3");
+    assert_eq!(
+        trace["producer_recipient_census"]["assigned_indices"],
+        json!([1, 2, 3, 4])
+    );
+    assert_eq!(
+        trace["producer_recipient_census"]["scheduler_rejected"],
+        json!([1])
+    );
+    assert_eq!(
+        trace["producer_recipient_census"]["issuer_terminal_without_task"],
+        json!([2])
+    );
+    assert_eq!(
+        trace["producer_recipient_census"]["task_received_late_nonactivated"],
+        json!([3])
+    );
+    assert_eq!(
+        trace["producer_recipient_census"]["activated_indices"],
+        json!([4])
+    );
+    assert_eq!(
+        reducer.summary()["producer_recipient_census"],
+        trace["producer_recipient_census"]
+    );
+}
+
+#[test]
+fn v3_zero_task_closeout_and_observation_queue_failure_remain_distinct() {
+    let window = okay(Window::bounded_v3(100, 2, 10, 10_000));
+    let mut zero = okay(Reducer::base(window, Kind::RealWallet));
+    for index in 1..=2 {
+        v3_offer(&mut zero, window, index, false);
+    }
+    apply_next(
+        &mut zero,
+        Role::Recipient,
+        200,
+        Event::RecipientOwnerOpened {
+            owner: 0,
+            representative_index: 1,
+        },
+    );
+    apply_next(
+        &mut zero,
+        Role::Recipient,
+        201,
+        Event::RecipientSnapshotApplied {
+            owner: 0,
+            height: 1,
+            verified_ns: 200,
+        },
+    );
+    apply_next(
+        &mut zero,
+        Role::Recipient,
+        202,
+        Event::RecipientOwnerClosed {
+            owner: 0,
+            activated_indices: vec![],
+            receipts_retained: vec![],
+        },
+    );
+    finish_roles(&mut zero, 203);
+    assert!(zero.passed());
+
+    let one = okay(Window::bounded_v3(100, 1, 10, 10_000));
+    let mut failed = okay(Reducer::base(one, Kind::ConsensusOnly));
+    v3_offer(&mut failed, one, 1, true);
+    apply_next(&mut failed, Role::Issuer, 200, Event::Dequeued { index: 1 });
+    apply_next(&mut failed, Role::Issuer, 201, prepared_event());
+    apply_next(
+        &mut failed,
+        Role::Issuer,
+        202,
+        Event::ObservationQueueIntent {
+            index: 1,
+            tx_id_hex: Some("11".repeat(32)),
+        },
+    );
+    apply_next(
+        &mut failed,
+        Role::Issuer,
+        203,
+        Event::ObservationEnqueued {
+            index: 1,
+            tx_id_hex: Some("11".repeat(32)),
+            started_ns: 202,
+            finished_ns: 203,
+            accepted: false,
+        },
+    );
+    apply_next(
+        &mut failed,
+        Role::Recipient,
+        204,
+        Event::RecipientOwnerOpened {
+            owner: 0,
+            representative_index: 1,
+        },
+    );
+    apply_next(
+        &mut failed,
+        Role::Recipient,
+        205,
+        Event::RecipientSnapshotApplied {
+            owner: 0,
+            height: 1,
+            verified_ns: 204,
+        },
+    );
+    apply_next(
+        &mut failed,
+        Role::Recipient,
+        206,
+        Event::RecipientOwnerClosed {
+            owner: 0,
+            activated_indices: vec![],
+            receipts_retained: vec![],
+        },
+    );
+    finish_roles(&mut failed, 207);
+    assert!(!failed.passed());
+    let trace = serde_json::to_value(failed).expect("SYNTHETIC_TRACE");
+    assert_eq!(trace["failures"][0]["code"], "V3_OBSERVATION_QUEUE_FAILURE");
+}
+
+#[test]
+fn v3_shared_owner_overlaps_two_actions_and_retains_distinct_receipts() {
+    let window = okay(Window::bounded_v3(100, 2, 10, 10_000));
+    let mut reducer = okay(Reducer::base(window, Kind::ConsensusOnly));
+    for index in 1..=2 {
+        v3_offer(&mut reducer, window, index, true);
+        v3_prepared_task(&mut reducer, index, 200 + index as u64 * 20);
+        apply_next(
+            &mut reducer,
+            Role::Issuer,
+            205 + index as u64 * 20,
+            Event::HttpIntent { index, attempt: 0 },
+        );
+        apply_next(
+            &mut reducer,
+            Role::Issuer,
+            207 + index as u64 * 20,
+            Event::HttpFinished {
+                index,
+                observation: HttpObservation {
+                    attempt: 0,
+                    started_ns: 206 + index as u64 * 20,
+                    finished_ns: Some(207 + index as u64 * 20),
+                    admitted: false,
+                    code: Some("BUSY".into()),
+                    invalid_evidence: false,
+                },
+            },
+        );
+    }
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        300,
+        Event::RecipientOwnerOpened {
+            owner: 0,
+            representative_index: 1,
+        },
+    );
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        301,
+        Event::RecipientSnapshotApplied {
+            owner: 0,
+            height: 1,
+            verified_ns: 300,
+        },
+    );
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        302,
+        Event::RecipientSnapshotApplied {
+            owner: 0,
+            height: 2,
+            verified_ns: 301,
+        },
+    );
+    let next =
+        serde_json::to_value(&reducer).expect("SYNTHETIC_TRACE")["role_sequences"]["recipient"]
+            .as_u64()
+            .expect("RECIPIENT_SEQUENCE")
+            + 1;
+    rejected(
+        reducer.apply(record(
+            Role::Recipient,
+            next,
+            303,
+            Event::RecipientSnapshotApplied {
+                owner: 0,
+                height: 2,
+                verified_ns: 302,
+            },
+        )),
+        "RECIPIENT_OWNER_SNAPSHOT_ORDER",
+    );
+    for index in 1..=2 {
+        let at = 310 + index as u64 * 10;
+        apply_next(
+            &mut reducer,
+            Role::Recipient,
+            at,
+            Event::ObservationDequeued {
+                index,
+                tx_id_hex: Some(format!("{index:064x}")),
+            },
+        );
+        apply_next(
+            &mut reducer,
+            Role::Recipient,
+            at + 1,
+            Event::ObserverTurn {
+                index,
+                poll: 1,
+                due_ns: at,
+                started_ns: at,
+                active_actions: 2,
+                shared_height: 2,
+            },
+        );
+        v3_receipt_evidence(&mut reducer, index, at + 2);
+        apply_next(
+            &mut reducer,
+            Role::Recipient,
+            at + 7,
+            Event::Mark {
+                index,
+                kind: "native_recipient_verified",
+                at_ns: at + 7,
+            },
+        );
+        apply_next(
+            &mut reducer,
+            Role::Recipient,
+            at + 8,
+            Event::Outcome {
+                index,
+                outcome: "TIMED_OUT",
+                code: None,
+            },
+        );
+    }
+    apply_next(
+        &mut reducer,
+        Role::Recipient,
+        400,
+        Event::RecipientOwnerClosed {
+            owner: 0,
+            activated_indices: vec![1, 2],
+            receipts_retained: vec![1, 2],
+        },
+    );
+    finish_roles(&mut reducer, 401);
+    assert!(reducer.passed());
+    let trace = serde_json::to_value(reducer).expect("SYNTHETIC_TRACE");
+    assert_eq!(
+        trace["producer_recipient_census"]["task_received_indices"],
+        json!([1, 2])
+    );
+    assert_eq!(
+        trace["producer_recipient_census"]["activated_indices"],
+        json!([1, 2])
+    );
+}
+
+#[test]
+fn v1_v2_trace_shapes_do_not_gain_v3_fields() {
+    for reducer in [
+        okay(Reducer::base(window(), Kind::RealWallet)),
+        okay(Reducer::base(
+            okay(Window::from_plan(100, &experiment_plan(2, 100, 2))),
+            Kind::RealWallet,
+        )),
+    ] {
+        let value = serde_json::to_value(reducer).expect("SYNTHETIC_TRACE");
+        assert!(value.get("clock_bridge").is_none());
+        assert!(value.get("producer_recipient_census").is_none());
+    }
+}
+
+#[test]
+fn setup_v2_serialization_replaces_only_the_legacy_recipient_census_field() {
+    let action = Action {
+        sample: Sample::Warmup,
+        sender_config: "/public-synthetic/sender.json".into(),
+        recipient_config: "/public-synthetic/recipient.json".into(),
+        request_file: "/public-synthetic/request.json".into(),
+        deadline_seconds: 120,
+        depends_on: None,
+    };
+    let encode = |schema, checks| {
+        serde_json::to_value(Trace {
+            schema,
+            state: "SETUP",
+            clock: "single-process-Instant-origin-nanoseconds",
+            run_id: "a".repeat(32),
+            run_manifest_sha256: "b".repeat(64),
+            mode: "cec",
+            provenance: json!({}),
+            bounds: json!({}),
+            setup_commands: vec![],
+            initial_empty_wallet_checks: checks,
+            actions: vec![Observation::new(&action)],
+            summary: None,
+        })
+        .expect("SYNTHETIC_SETUP")
+    };
+    let legacy = encode("cec-concurrent-load-setup-v1", vec![0]);
+    assert_eq!(legacy["initial_empty_wallet_checks"], json!([0]));
+    assert!(legacy.get("recipient_empty_checks").is_none());
+
+    let v3 = encode("cec-concurrent-load-setup-v2", vec![0, 1, 1]);
+    assert!(v3.get("initial_empty_wallet_checks").is_none());
+    assert_eq!(
+        v3["recipient_empty_checks"],
+        json!([
+            {"phase":"before_warmup","representative_index":0},
+            {"phase":"before_warmup","representative_index":1},
+            {"phase":"after_warmup","representative_index":1},
+        ])
+    );
 }
 
 #[test]

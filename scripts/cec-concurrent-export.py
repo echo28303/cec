@@ -31,7 +31,7 @@ if len(_PROJECT_PARENTS) != 1:
 PROJECT_PARENT = _PROJECT_PARENTS[0]
 SUPPORT = PROJECT_PARENT / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', 'ce22482dc8501f11c40c9287b43a16bd9e3d8625fd93110c98fd5dd0c9b32dd9'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', 'fa2af7ae4697dfd3470bd9e07d7577b890072f2eb4092af5d6835aa47a3e767b'),
     'network': ('scripts/cec-bench-network.py', '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec'),
     'summary': ('scripts/cec-benchmark-summary.py', '4ea8e0935b0580beafc7280418241ee4be784abbf7f370e5eecd98f3458ecae2'),
     'load_summary': ('scripts/cec-load-summary.py', '04cbf612d8bf82986418025c37bae3db6fbc1a86f72e9a96c96fb6ea0f0f501c'),
@@ -144,6 +144,13 @@ SEQUENTIAL_DRAIN_PAYLOADS = SEQUENTIAL_PAYLOADS | {'drain.json'}
 MAX_TOTAL = 512 * 1024**2
 MAX_FILE = 64 * 1024**2
 OUTCOMES = L.OUTCOMES | {'CLIENT_QUEUE_FULL'}
+U64_MAX = (1 << 64) - 1
+W05_COUNT = 60
+W05_OFFER_NS = 30_000_000_000
+W05_STEADY_START_NS = 5_000_000_000
+W05_STEADY_END_NS = 25_000_000_000
+W05_DRAIN_END_NS = 150_000_000_000
+W05_SAMPLE_SPAN_NS = 10_000_000_000
 PHASES = {'history_height_hint', 'shared_cli_history_refresh', 'shared_native_replay', 'history_snapshot_handoff',
     'reservation_certificate', 'receipt', 'strict_reservation_certificate',
     'strict_receipt_certificates_and_exact_bytes', 'recipient_shared_snapshot_apply', 'receipt_anchor_preflight',
@@ -188,7 +195,8 @@ LIMITATIONS = [
 
 def experiment_version(trace):
     version = trace.get('source_schema', trace.get('schema'))
-    require(version in ('cec-concurrent-load-trace-v1', 'cec-concurrent-load-trace-v2'), 'CONCURRENT_TRACE_VERSION')
+    require(version in ('cec-concurrent-load-trace-v1', 'cec-concurrent-load-trace-v2',
+                        'cec-concurrent-load-trace-v3'), 'CONCURRENT_TRACE_VERSION')
     return version
 
 
@@ -201,12 +209,28 @@ def experiment_limitations(trace):
     values[5] = 'Raw nearest-rank transaction quantiles are descriptive; small-sample tails may be maxima. Repeated observer turns are not independent payment samples.'
     values[-1] = 'Candidate preparation performs no secret scan. Combined export checks actual non-wallet secrets; all declared wallet-derived scan groups remain mandatory and separate.'
     values.append('After the eligible observation cutoff, the recipient waits at most120 additional seconds for issuer census handoff. An already-running genuine CLI may finish or dispatch HTTP late; those clocks are retained and censored. No new queued send, retry or recipient work is started during this wait. Whole-driver resources include this closeout; the outer driver watchdog still bounds a stuck synchronous command.')
+    if experiment_version(trace) == 'cec-concurrent-load-trace-v3':
+        values[0] = ('Predeclared W05 open-loop probe: one excluded warmup and60 measured offers at500ms spacing, '
+            'with a20-second steady classification window and120-second drain. A collected or unsaturated run alone is not an A5 verdict.')
+        values[5] = ('Raw nearest-rank transaction quantiles are descriptive. W05 interval rates use exact integer '
+            '30-second fractions; sampled saturation does not imply continuous saturation between samples.')
+        values.append('The v3 common-clock bridge conservatively admits only resource brackets wholly inside every possible mapping; ambiguous boundaries and incomplete four-node samples remain explicit and cannot establish a negative finding.')
     return values
 
 
 def wallet_scan_groups(population):
     require(type(population) is int and 1 <= population <= 15, 'WALLET_SCAN_POPULATION')
     return [population + 1, population + 1]
+
+
+def w05_wallet_scan_groups(roster):
+    """Derive bounded scan work from the authenticated actual wallet roster."""
+    require(type(roster) is list and len(roster) == W05_COUNT + 3
+            and all(type(name) is str for name in roster) and len(set(roster)) == len(roster),
+            'W05_WALLET_SCAN_ROSTER')
+    require(set(roster) == {*(f's{i:02}' for i in range(W05_COUNT + 1)), 'r00', 'r-measured'},
+            'W05_WALLET_SCAN_ROSTER')
+    return [min(16, len(roster) - offset) for offset in range(0, len(roster), 16)]
 
 
 def code(value):
@@ -269,11 +293,14 @@ def bracket(value):
     return value
 
 
-def http(value):
+def http(value, *, incomplete=False):
     keys(value, ('attempt', 'started_ns', 'finished_ns', 'admitted', 'code', 'invalid_evidence'))
     integer(value['attempt'], 2)
-    require(integer(value['started_ns']) <= integer(value['finished_ns']), 'HTTP_CLOCK')
-    boolean(value['admitted']); boolean(value['invalid_evidence'])
+    started = integer(value['started_ns'])
+    finished = integer(value['finished_ns'], nullable=incomplete)
+    require(finished is None or started <= finished, 'HTTP_CLOCK')
+    admitted = boolean(value['admitted']); boolean(value['invalid_evidence'])
+    require(finished is not None or not admitted, 'HTTP_COMPLETION_REQUIRED')
     require(value['code'] is None or value['code'] in H.API_CODES, 'HTTP_FIXED_CODE')
     return dict(value)
 
@@ -312,7 +339,7 @@ def phase(value):
     return dict(value)
 
 
-def action(value, mode, population=12):
+def action(value, mode, population=12, *, version=2):
     keys(value, ('index', 'scheduled_ns', 'deadline_ns', 'offered_ns', 'enqueue_bracket', 'dequeued_ns',
         'command_in_flight', 'commands', 'tx_id_hex', 'prepared', 'http', 'direct_http_intents',
         'observation_queue_intent_ns', 'observation_enqueue_bracket', 'observation_dequeued_ns',
@@ -329,7 +356,7 @@ def action(value, mode, population=12):
         outcome=label(value['outcome'], OUTCOMES), failure_code=code(value['failure_code']),
         checkpoint=checkpoint(value['checkpoint']), phases=[phase(item) for item in sequence(value['phases'], 2048)])
     keys(value['http'], (), ('0', '1', '2')); keys(value['direct_http_intents'], (), ('0', '1', '2'))
-    result['http'] = {key: http(item) for key, item in value['http'].items()}
+    result['http'] = {key: http(item, incomplete=version == 3) for key, item in value['http'].items()}
     result['direct_http_intents'] = {key: integer(item) for key, item in value['direct_http_intents'].items()}
     keys(value['marks'], (), H.OBS)
     result['marks'] = {key: integer(item) for key, item in value['marks'].items()}
@@ -357,7 +384,7 @@ def action(value, mode, population=12):
     return result
 
 
-def journal_record(value, population=12):
+def journal_record(value, population=12, *, version=2):
     keys(value, ('role', 'sequence', 'recorded_ns', 'event'))
     role = label(value['role'], ROLES)
     event = value['event']; kind = event.get('event')
@@ -372,7 +399,17 @@ def journal_record(value, population=12):
         'observer_next_due': ('index', 'due_ns'), 'phase': ('index', 'kind', 'started_ns', 'finished_ns', 'code'),
         'artifact': ('index', 'kind', 'bytes', 'sha256'), 'mark': ('index', 'kind', 'at_ns'),
         'checkpoint': ('index', 'evidence'), 'history': ('height', 'state_hash', 'native_tip', 'verified_ns'),
-        'outcome': ('index', 'outcome', 'code'), 'complete': (), 'failed': ('index', 'code')}
+        'outcome': ('index', 'outcome', 'code'),
+        'recipient_owner_opened': ('owner', 'representative_index'),
+        'recipient_snapshot_applied': ('owner', 'height', 'verified_ns'),
+        'recipient_owner_closed': ('owner', 'activated_indices', 'receipts_retained'),
+        'complete': (), 'failed': ('index', 'code')}
+    if version == 3:
+        for name in ('observation_queue_intent', 'observation_dequeued'):
+            fields[name] = (*fields[name], 'tx_id_hex')
+        fields['observation_enqueued'] = (*fields['observation_enqueued'], 'tx_id_hex')
+    require(version == 3 or kind not in {'recipient_owner_opened', 'recipient_snapshot_applied',
+        'recipient_owner_closed'}, 'ROLE_EVENT_SCHEMA')
     require(kind in fields, 'ROLE_EVENT_SCHEMA'); keys(event, ('event', *fields[kind]))
     out = {'event': kind}
     for key, item in event.items():
@@ -380,7 +417,13 @@ def journal_record(value, population=12):
             continue
         if key == 'index':
             out[key] = integer(item, population, nullable=kind in {'phase', 'failed'})
-        elif key in {'tx', 'sha256', 'state_hash', 'native_tip'}:
+        elif key in {'owner', 'representative_index'}:
+            out[key] = integer(item, population)
+        elif key == 'activated_indices':
+            out[key] = sorted_index_set(item, population, allow_zero=False)
+        elif key == 'receipts_retained':
+            out[key] = sorted_index_set(item, population, allow_zero=False)
+        elif key in {'tx', 'tx_id_hex', 'sha256', 'state_hash', 'native_tip'}:
             out[key] = digest_value(item, nullable=key == 'tx' and kind == 'command_finished')
         elif key == 'code':
             out[key] = code(item)
@@ -393,17 +436,123 @@ def journal_record(value, population=12):
         elif key == 'timings':
             out[key] = command(item)
         elif key in {'http', 'observation'}:
-            out[key] = None if item is None and key == 'http' else http(item)
+            out[key] = None if item is None and key == 'http' else http(item, incomplete=version == 3)
         elif key == 'evidence':
             out[key] = checkpoint(item)
         else:
             out[key] = integer(item)
+    if kind.startswith('recipient_'):
+        require(role == 'recipient', 'ROLE_EVENT_AUTHORITY')
     return {'role': role, 'sequence': integer(value['sequence']), 'recorded_ns': integer(value['recorded_ns']), 'event': out}
+
+
+def v3_journal_consistency(trace, journals):
+    """Join sanitized v3 journal identities and receipt evidence to projected actions."""
+    require(trace.get('source_schema') == 'cec-concurrent-load-trace-v3'
+            and trace.get('mode') in {'cec', 'bft-control'}, 'V3_JOURNAL_CONTEXT')
+    actions = {row['index']: row for row in trace['actions']}
+    require(len(actions) == len(trace['actions']) and actions, 'V3_JOURNAL_CONTEXT')
+    census = recipient_census(trace['producer_recipient_census'], len(actions))
+    prepared, observations, activated, receipts = {}, {}, set(), set()
+    observation_kinds = {'observation_queue_intent', 'observation_enqueued', 'observation_dequeued'}
+    for role in ROLES:
+        for row in journals[role]:
+            event = row['event']; kind = event['event']
+            if kind == 'prepared':
+                index = event['index']
+                require(index not in prepared, 'V3_OBSERVATION_TRANSACTION_BINDING')
+                prepared[index] = event['tx']
+            elif kind in observation_kinds:
+                index = event['index']
+                observed = observations.setdefault(index, {})
+                require(kind not in observed, 'V3_OBSERVATION_TRANSACTION_BINDING')
+                observed[kind] = event['tx_id_hex']
+            elif kind == 'recipient_owner_closed':
+                owner_activated, owner_receipts = set(event['activated_indices']), set(event['receipts_retained'])
+                require(not activated.intersection(owner_activated) and not receipts.intersection(owner_receipts),
+                        'V3_RECEIPT_EVIDENCE_BINDING')
+                activated.update(owner_activated); receipts.update(owner_receipts)
+    task_received = set(census['task_received_indices'])
+    require(set(observations) == task_received and activated == set(census['activated_indices']),
+            'V3_OBSERVATION_TRANSACTION_BINDING')
+    for index, action in actions.items():
+        if action['prepared'] is None:
+            require(index not in prepared, 'V3_OBSERVATION_TRANSACTION_BINDING')
+        else:
+            require(action['tx_id_hex'] is not None and prepared.get(index) == action['tx_id_hex'],
+                    'V3_OBSERVATION_TRANSACTION_BINDING')
+        if index in task_received:
+            require(set(observations[index]) == observation_kinds and index in prepared
+                    and set(observations[index].values()) == {action['tx_id_hex']},
+                    'V3_OBSERVATION_TRANSACTION_BINDING')
+    receipt_artifacts = {'receipt', 'receipt_reserve_certificate', 'receipt_publish_certificate'}
+    receipt_phases = {'strict_receipt_certificates_and_exact_bytes',
+                      'native_receipt_verify_and_encrypted_sync'}
+    if trace['mode'] == 'cec':
+        expected = {index for index in activated
+            if 'native_recipient_verified' in actions[index]['marks']}
+        require(receipts == expected, 'V3_RECEIPT_EVIDENCE_BINDING')
+        for index in receipts:
+            action = actions[index]
+            verified = [phase['kind'] for phase in action['phases']
+                if phase['kind'] in receipt_phases and phase['code'] == 'VERIFIED']
+            require(receipt_artifacts.issubset(action['artifacts'])
+                    and all(verified.count(name) == 1 for name in receipt_phases),
+                    'V3_RECEIPT_EVIDENCE_BINDING')
+    else:
+        require(not receipts and all(receipt_artifacts.isdisjoint(action['artifacts'])
+                and not any(phase['kind'] in receipt_phases for phase in action['phases'])
+                for action in actions.values()), 'V3_RECEIPT_EVIDENCE_BINDING')
+
+
+def sorted_index_set(value, population, *, allow_zero=False):
+    rows = sequence(value, population + int(allow_zero))
+    parsed = [integer(item, population) for item in rows]
+    require(parsed == sorted(set(parsed)) and (allow_zero or all(parsed)), 'INDEX_SET')
+    return parsed
+
+
+def recipient_census(value, population):
+    fields = ('assigned_indices', 'scheduler_rejected', 'issuer_terminal_without_task',
+        'task_received_indices', 'task_received_late_nonactivated', 'activated_indices',
+        'task_received_activated_terminal')
+    keys(value, fields)
+    census = {name: sorted_index_set(value[name], population, allow_zero=False) for name in fields}
+    assigned = set(census['assigned_indices'])
+    leaves = [set(census[name]) for name in ('scheduler_rejected', 'issuer_terminal_without_task',
+        'task_received_late_nonactivated', 'task_received_activated_terminal')]
+    require(assigned == set(range(1, population + 1))
+            and set().union(*leaves) == assigned
+            and sum(map(len, leaves)) == len(assigned), 'RECIPIENT_CENSUS_PARTITION')
+    received = set(census['task_received_indices'])
+    activated = set(census['activated_indices'])
+    require(received == leaves[2] | leaves[3] and activated == leaves[3], 'RECIPIENT_CENSUS_TASKS')
+    return census
+
+
+def clock_bridge(value):
+    keys(value, ('clock_name', 'boot_id', 'time_namespace_inode', 'rust_relative_marker_ns',
+        'monotonic_before_ns', 'monotonic_after_ns', 'bracket_width_ns'))
+    require(value['clock_name'] == 'CLOCK_MONOTONIC'
+            and type(value['boot_id']) is str and re.fullmatch('[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', value['boot_id'])
+            and type(value['time_namespace_inode']) is int and 1 <= value['time_namespace_inode'] <= U64_MAX,
+            'CLOCK_BRIDGE_IDENTITY')
+    result = dict(value)
+    for name in ('rust_relative_marker_ns', 'monotonic_before_ns', 'monotonic_after_ns', 'bracket_width_ns'):
+        result[name] = integer(value[name])
+    require(result['monotonic_before_ns'] >= result['rust_relative_marker_ns']
+            and result['monotonic_after_ns'] >= result['monotonic_before_ns']
+            and result['bracket_width_ns'] == result['monotonic_after_ns'] - result['monotonic_before_ns'],
+            'CLOCK_BRIDGE_ORDER')
+    return result
 
 
 def setup_projection(value, trace):
     population = len(trace['actions'])
-    require(1 <= population <= 15, 'SETUP_POPULATION')
+    version = experiment_version(trace)
+    require(1 <= population <= (61 if version == 'cec-concurrent-load-trace-v3' else 15), 'SETUP_POPULATION')
+    if version == 'cec-concurrent-load-trace-v3':
+        return setup_projection_v3(value, trace)
     keys(value, ('schema', 'state', 'clock', 'run_id', 'run_manifest_sha256', 'mode', 'provenance', 'bounds',
                  'setup_commands', 'initial_empty_wallet_checks', 'actions', 'summary'))
     require(value['schema'] == 'cec-concurrent-load-setup-v1' and value['state'] == 'PASS'
@@ -440,6 +589,57 @@ def setup_projection(value, trace):
     return {'schema': 'cec-concurrent-sanitized-setup-v2', 'clock': value['clock'], 'warmup_actions': safe_actions(actions[:1]),
         'unstarted_measured_count': population, 'initial_empty_recipient_count': population + 1, 'setup_commands': rows,
         'consensus_only_preparation': prepared, 'scope': 'Excluded from measured arrivals; no addresses, amounts or request/config paths.'}
+
+
+def setup_projection_v3(value, trace):
+    population = len(trace['actions'])
+    keys(value, ('schema', 'state', 'clock', 'run_id', 'run_manifest_sha256', 'mode', 'provenance', 'bounds',
+                 'setup_commands', 'recipient_empty_checks', 'actions', 'summary'))
+    checks = [
+        {'phase': 'before_warmup', 'representative_index': 0},
+        {'phase': 'before_warmup', 'representative_index': 1},
+        {'phase': 'after_warmup', 'representative_index': 1},
+    ]
+    require(value['schema'] == 'cec-concurrent-load-setup-v2' and value['state'] == 'PASS'
+            and value['recipient_empty_checks'] == checks, 'COMPLETE_SETUP_REQUIRED')
+    for key in ('clock', 'run_id', 'run_manifest_sha256', 'mode'):
+        require(value[key] == trace[key], 'SETUP_CONTEXT')
+    require(value['bounds'] == {'warmup': 1, 'measured': population, 'setup_is_measured': False}
+            and value['summary'] is None, 'SETUP_SCOPE')
+    require(value['provenance'] == {key: trace['provenance'][key] for key in
+        ('executing_binary_sha256', 'embedded_source_sha256', 'compiler_and_features')}, 'SETUP_BUILD_IDENTITY')
+    actions = sequence(value['actions'], population + 1)
+    require(len(actions) == population + 1 and actions[0]['outcome'] == 'PASS', 'WARMUP_REQUIRED')
+    for index, item in enumerate(actions):
+        L.action_check(item, index, trace['mode'], trace['kind'])
+        require(index == 0 or item['outcome'] == 'NOT_STARTED', 'SETUP_MEASURED_ACTION')
+    rows, prepared = [], []
+    for item in sequence(value['setup_commands'], population + 40):
+        if item.get('kind') == 'genuine_pregeneration':
+            keys(item, ('kind', 'action', 'timings', 'scope'))
+            require(trace['kind'] == 'consensus_only'
+                    and item['scope'] == 'native proof and durable bytes before arrivals, consensus-only preparation',
+                    'PREGENERATION_CLASS')
+            index = integer(item['action'], population)
+            require(index == len(prepared) + 1, 'PREGENERATION_POPULATION')
+            timing = keys(item['timings'], ('schema', 'clock', 'tx_id_hex', 'offsets_ns'))
+            require(timing['schema'] == 'cec-wallet-preparation-timings-v1'
+                    and timing['clock'] == 'shared-process-monotonic-offsets'
+                    and digest_value(timing['tx_id_hex']) == trace['actions'][index - 1]['tx_id_hex'],
+                    'PREGENERATION_IDENTITY')
+            offsets = H.offsets(timing['offsets_ns'], L.WALLET_STAGES)
+            require(all(at is not None and at < trace['arrival_start_ns'] for at in offsets.values()),
+                    'PREGENERATION_BEFORE_ARRIVALS')
+            for first, last in H.PRIMITIVES.values():
+                require(offsets[first] <= offsets[last], 'PREGENERATION_CLOCK')
+            prepared.append({'index': index, 'tx_id_hex': timing['tx_id_hex'], 'offsets_ns': offsets})
+        else:
+            rows.append(command(item))
+    require(len(prepared) == (population if trace['kind'] == 'consensus_only' else 0), 'PREGENERATION_POPULATION')
+    return {'schema': 'cec-concurrent-sanitized-setup-v3', 'clock': value['clock'],
+        'warmup_actions': safe_actions(actions[:1]), 'unstarted_measured_count': population,
+        'recipient_empty_checks': checks, 'setup_commands': rows, 'consensus_only_preparation': prepared,
+        'scope': 'Excluded from measured arrivals; exact distinct-recipient empty checks retained without addresses or config paths.'}
 
 
 def table(raw, allowed):
@@ -1133,12 +1333,15 @@ def resource_encoding(value):
 
 def resource_projection(value, supervisor, manifest, *, storage_inputs):
     version = value.get('schema')
-    diagnostics_enabled = version == 'cec-concurrent-resource-observations-v7'
+    diagnostics_enabled = version in ('cec-concurrent-resource-observations-v7',
+                                      'cec-concurrent-resource-observations-v8')
     required = ('schema', 'run_id', 'scope', 'cgroup_io_mode', 'process_observations', 'node_metric_observations',
                 'clock_ticks_per_second', 'storage_before', 'limitations', 'lifecycle_task_io', 'storage_observations',
                 'native_storage_observations')
-    if version in ('cec-concurrent-resource-observations-v6', 'cec-concurrent-resource-observations-v7'):
-        keys(value, (*required, 'network_accounting'))
+    if version in ('cec-concurrent-resource-observations-v6', 'cec-concurrent-resource-observations-v7',
+                   'cec-concurrent-resource-observations-v8'):
+        extra = ('boot_id', 'time_namespace_inode', 'monotonic_origin_ns') if version.endswith('v8') else ()
+        keys(value, (*required, 'network_accounting', *extra))
         network_accounting = A.sanitize(value['network_accounting'],
             expected_operators=[row['operator_id'] for row in manifest['validators']])
         require(network_accounting['binding']['run_id'] == manifest['run_id']
@@ -1231,10 +1434,24 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
     native_observations, native_activity = native_storage_dataset(value['native_storage_observations'], storage_observations,
         supervisor, lifecycle, samples, manifest, storage_inputs)
     expected_contexts = storage_contexts(manifest, storage_inputs['generated_public'])
-    metrics = []
+    metrics, periodic_sequence, previous_periodic_finish = [], 0, None
     for sample in sequence(value['node_metric_observations'], 1008):
-        keys(sample, ('elapsed_ns', 'nodes', 'sample_finished_elapsed_ns'))
-        require(integer(sample['elapsed_ns']) <= integer(sample['sample_finished_elapsed_ns']), 'METRIC_SAMPLE_CLOCK')
+        periodic = version.endswith('v8') and 'sequence' in sample
+        keys(sample, ('elapsed_ns', 'nodes', 'sample_finished_elapsed_ns',
+                      *(('sequence', 'scheduled_elapsed_ns') if periodic else ())))
+        begin, finish = integer(sample['elapsed_ns']), integer(sample['sample_finished_elapsed_ns'])
+        require(begin <= finish, 'METRIC_SAMPLE_CLOCK')
+        if version.endswith('v8'):
+            require(('sequence' in sample) == ('scheduled_elapsed_ns' in sample), 'METRIC_PERIODIC_FIELDS')
+            if periodic:
+                periodic_sequence += 1
+                scheduled = integer(sample['scheduled_elapsed_ns'])
+                require(integer(sample['sequence']) == periodic_sequence and scheduled <= begin
+                        and (previous_periodic_finish is None
+                             or previous_periodic_finish <= U64_MAX - C.PERIOD_NS
+                             and scheduled == previous_periodic_finish + C.PERIOD_NS),
+                        'METRIC_PERIODIC_CADENCE')
+                previous_periodic_finish = finish
         rows, seen = [], set()
         for item in sequence(sample['nodes'], 4):
             keys(item, ('operator_id', 'health', 'metrics', 'health_unavailable_reason', 'metrics_unavailable_reason'))
@@ -1264,7 +1481,11 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
                     row['metrics']['diagnostics'] = C.project_diagnostics(metric['diagnostics'], row['metrics']['storage'], M)
             rows.append(row)
         require(len(rows) == 4, 'METRIC_POPULATION')
-        metrics.append({'elapsed_ns': sample['elapsed_ns'], 'sample_finished_elapsed_ns': sample['sample_finished_elapsed_ns'], 'nodes': rows})
+        metric_row = {'elapsed_ns': sample['elapsed_ns'],
+            'sample_finished_elapsed_ns': sample['sample_finished_elapsed_ns'], 'nodes': rows}
+        if periodic:
+            metric_row.update(sequence=sample['sequence'], scheduled_elapsed_ns=sample['scheduled_elapsed_ns'])
+        metrics.append(metric_row)
     before = service_sample(supervisor['resource_contract_before']['sample'], io_unavailable=io_mode == 'unavailable')
     after = supervisor.get('dedicated_cgroup_after')
     after = None if after is None else service_sample({key: after[key] for key in
@@ -1290,8 +1511,15 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
                 require(all(row['io'][name] >= endpoint['last']['counters'][name] for name in H.IO_NAMES), 'PROCESS_IO_REGRESSION')
                 endpoint['last'] = observation; endpoint['sample_count'] += 1
                 endpoint['delta'] = {name: row['io'][name] - endpoint['first']['counters'][name] for name in H.IO_NAMES}
-    return {'schema': 'cec-concurrent-sanitized-resources-v7',
-        'node_diagnostic_history': diagnostic_history(metrics, diagnostics_enabled),
+    diagnostic = diagnostic_history(metrics, diagnostics_enabled)
+    if version.endswith('v8'):
+        diagnostic['complete_recording_established'] = (len(diagnostic['streams']) == 4
+            and not diagnostic['unavailable_samples']
+            and all(not stream['unobserved_sequence_ranges'] and stream['lock_losses_max'] == '0'
+                    and not stream['sequence_exhausted_observed'] for stream in diagnostic['streams']))
+    result = {'schema': ('cec-concurrent-sanitized-resources-v8' if version.endswith('v8')
+                         else 'cec-concurrent-sanitized-resources-v7'),
+        'node_diagnostic_history': diagnostic,
         'clock_ticks_per_second': integer(value['clock_ticks_per_second'], 1000000),
         'lifecycle_task_io': lifecycle,
         'task_io_scopes': scopes,
@@ -1309,9 +1537,364 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
         'scope': 'Separate supervisor origin; complete driver including setup/warmup. Whole-service and lifecycle task counters also include startup/replay/teardown. Lifecycle excludes initialization and final telemetry/export writes. File blocks, kernel task writes and device IO are not per-note physical writes.',
         'exact_simultaneous_peak_rss_bytes': None, 'physical_wire_bytes': None, 'compaction_activity': {
             'schema': 'cec-concurrent-compaction-activity-v2', 'cec_rocksdb': compaction, 'native_goleveldb': native_activity}}
+    if version.endswith('v8'):
+        require(type(value['boot_id']) is str and re.fullmatch('[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', value['boot_id'])
+                and type(value['time_namespace_inode']) is int and 1 <= value['time_namespace_inode'] <= U64_MAX,
+                'RESOURCE_CLOCK_IDENTITY')
+        result.update(clock_name='CLOCK_MONOTONIC', boot_id=value['boot_id'],
+            time_namespace_inode=value['time_namespace_inode'],
+            monotonic_origin_ns=integer(value['monotonic_origin_ns']))
+        result['periodic_node_metric_sample_count'] = periodic_sequence
+    return result
+
+
+def checked_add(left, right, code_name='CLOCK_ARITHMETIC'):
+    left, right = integer(left), integer(right)
+    require(left <= U64_MAX - right, code_name)
+    return left + right
+
+
+def common_clock(trace, resources):
+    bridge = clock_bridge(trace['clock_bridge'])
+    require(resources.get('clock_name') == bridge['clock_name']
+            and resources.get('boot_id') == bridge['boot_id']
+            and resources.get('time_namespace_inode') == bridge['time_namespace_inode'],
+            'COMMON_CLOCK_IDENTITY')
+    origin = integer(resources.get('monotonic_origin_ns'))
+    require(origin <= bridge['monotonic_before_ns'], 'COMMON_CLOCK_ORIGIN')
+    low = bridge['monotonic_before_ns'] - bridge['rust_relative_marker_ns']
+    high = bridge['monotonic_after_ns'] - bridge['rust_relative_marker_ns']
+    return {'schema': 'cec-w05-common-clock-map-v1', 'clock_name': bridge['clock_name'],
+        'boot_id': bridge['boot_id'], 'time_namespace_inode': bridge['time_namespace_inode'],
+        'resource_origin_ns': origin, 'rust_origin_monotonic_ns': {'minimum': low, 'maximum': high},
+        'bridge_bracket_width_ns': bridge['bracket_width_ns']}
+
+
+def mapped_interval(clock, start, end):
+    start, end = integer(start), integer(end)
+    require(start <= end, 'COMMON_CLOCK_INTERVAL')
+    low = clock['rust_origin_monotonic_ns']['minimum']
+    high = clock['rust_origin_monotonic_ns']['maximum']
+    return {'definite_start_ns': checked_add(high, start),
+        'possible_start_ns': checked_add(low, start),
+        'definite_end_ns': checked_add(low, end),
+        'possible_end_ns': checked_add(high, end)}
+
+
+def absolute_sample(clock, sample):
+    begin = checked_add(clock['resource_origin_ns'], integer(sample['elapsed_ns']))
+    finish = checked_add(clock['resource_origin_ns'], integer(sample['sample_finished_elapsed_ns']))
+    require(begin <= finish, 'COMMON_CLOCK_SAMPLE')
+    return begin, finish
+
+
+def bracket_membership(clock, sample, start, end):
+    begin, finish = absolute_sample(clock, sample)
+    mapped = mapped_interval(clock, start, end)
+    if begin >= mapped['definite_start_ns'] and finish <= mapped['definite_end_ns']:
+        return 'INSIDE', begin, finish
+    if finish < mapped['possible_start_ns'] or begin > mapped['possible_end_ns']:
+        return 'OUTSIDE', begin, finish
+    return 'AMBIGUOUS', begin, finish
+
+
+def point_membership(clock, point, start, end):
+    absolute = checked_add(clock['resource_origin_ns'], integer(point))
+    mapped = mapped_interval(clock, start, end)
+    if absolute >= mapped['definite_start_ns'] and absolute < mapped['definite_end_ns']:
+        return 'INSIDE'
+    if absolute < mapped['possible_start_ns'] or absolute >= mapped['possible_end_ns']:
+        return 'OUTSIDE'
+    return 'AMBIGUOUS'
+
+
+def population_row(rows, getter, start, end):
+    counts = {'missing_boundary': 0, 'before_interval': 0, 'at_or_after_interval': 0}
+    selected = 0
+    for row in rows:
+        value = getter(row)
+        if value is None:
+            counts['missing_boundary'] += 1
+        elif value < start:
+            counts['before_interval'] += 1
+        elif value >= end:
+            counts['at_or_after_interval'] += 1
+        else:
+            selected += 1
+    require(selected + sum(counts.values()) == len(rows), 'INTERVAL_POPULATION_PARTITION')
+    return {'count': selected, 'rate': {'numerator': selected, 'denominator_ns': W05_OFFER_NS},
+        'excluded': counts}
+
+
+def interval_populations(trace):
+    rows, start = trace['actions'], trace['arrival_start_ns']
+    end, drain_end = checked_add(start, W05_OFFER_NS), checked_add(start, W05_DRAIN_END_NS)
+    boundaries = {
+        'scheduled': lambda row: row['scheduled_ns'],
+        'offered': lambda row: row['offered_ns'],
+        'initial_attempted': lambda row: row['http'].get('0', {}).get('started_ns'),
+        'initial_admitted': lambda row: (row['http'].get('0', {}).get('finished_ns')
+            if row['http'].get('0', {}).get('admitted') is True else None),
+        'checkpointed': lambda row: row['marks'].get('checkpoint_inclusion_verified'),
+        'spendable': lambda row: row['marks'].get('target_notes_spendable'),
+    }
+    populations = {name: population_row(rows, getter, start, end) for name, getter in boundaries.items()}
+    admitted_excluded = {'initial_attempt_missing': 0, 'not_admitted': 0,
+        'finish_missing': 0, 'before_interval': 0, 'at_or_after_interval': 0}
+    admitted_count = 0
+    for row in rows:
+        item = row['http'].get('0')
+        if item is None:
+            admitted_excluded['initial_attempt_missing'] += 1
+        elif not item['admitted']:
+            admitted_excluded['not_admitted'] += 1
+        elif item['finished_ns'] is None:
+            admitted_excluded['finish_missing'] += 1
+        elif item['finished_ns'] < start:
+            admitted_excluded['before_interval'] += 1
+        elif item['finished_ns'] >= end:
+            admitted_excluded['at_or_after_interval'] += 1
+        else:
+            admitted_count += 1
+    require(admitted_count + sum(admitted_excluded.values()) == len(rows), 'INTERVAL_POPULATION_PARTITION')
+    populations['initial_admitted'] = {'count': admitted_count,
+        'rate': {'numerator': admitted_count, 'denominator_ns': W05_OFFER_NS},
+        'excluded': admitted_excluded}
+    attempted = [row['http']['0'] for row in rows
+        if '0' in row['http'] and start <= row['http']['0']['started_ns'] < end]
+    response = dict.fromkeys(('admitted_in_interval', 'rejected_in_interval', 'completed_after_interval', 'censored'), 0)
+    for item in attempted:
+        finished = item['finished_ns']
+        if finished is None:
+            response['censored'] += 1
+        elif finished >= end:
+            response['completed_after_interval'] += 1
+        elif item['admitted']:
+            response['admitted_in_interval'] += 1
+        else:
+            response['rejected_in_interval'] += 1
+    require(sum(response.values()) == len(attempted)
+            and populations['initial_admitted']['count'] == response['admitted_in_interval'],
+            'INITIAL_RESPONSE_PARTITION')
+    retry = {}
+    for attempt in ('1', '2'):
+        values = [row['http'][attempt] for row in rows if attempt in row['http']]
+        retry[attempt] = {
+            'attempt_count': len(values),
+            'started_in_offered_interval': sum(start <= item['started_ns'] < end for item in values),
+            'started_in_drain_interval': sum(end <= item['started_ns'] <= drain_end for item in values),
+            'finished_in_offered_interval': sum(item['finished_ns'] is not None
+                and start <= item['finished_ns'] < end for item in values),
+            'finished_in_drain_interval': sum(item['finished_ns'] is not None
+                and end <= item['finished_ns'] <= drain_end for item in values),
+            'censored': sum(item['finished_ns'] is None for item in values),
+            'offered_denominator': None,
+        }
+    return {'schema': 'cec-w05-interval-populations-v1',
+        'offered_interval': {'start_ns': start, 'end_ns': end, 'end_exclusive': True},
+        'steady_interval': {'start_ns': checked_add(start, W05_STEADY_START_NS),
+            'end_ns': checked_add(start, W05_STEADY_END_NS), 'end_exclusive': True},
+        'drain_interval': {'start_ns': end, 'end_ns': drain_end, 'end_inclusive': True},
+        'populations': populations,
+        'initial_attempt_response_cohort': {'denominator': len(attempted), **response},
+        'retry_attempts': retry,
+        'eventual_action_cohort': {'count': len(rows),
+            'outcomes': {name: sum(row['outcome'] == name for row in rows) for name in sorted(OUTCOMES)},
+            'prepared': sum(row['prepared'] is not None for row in rows),
+            'unprepared': sum(row['prepared'] is None for row in rows),
+            'transaction_id_present': sum(row['tx_id_hex'] is not None for row in rows)},
+        'scope': 'Warmup excluded. Exact integer fractions use the predeclared30-second offered denominator; excluded boundaries are never zero-filled.'}
+
+
+def diagnostic_events(resources):
+    seen, events = set(), []
+    for sample in resources['node_metric_samples']:
+        for node in sample['nodes']:
+            metric = node['metrics']
+            if metric is None or 'diagnostics' not in metric or not metric['diagnostics'].get('available'):
+                continue
+            snapshot = metric['diagnostics']
+            for event in snapshot['events']:
+                identity = (node['validator_index'], snapshot['db_open_epoch_hex'], event['sequence'])
+                if identity not in seen:
+                    seen.add(identity)
+                    events.append((node['validator_index'], event))
+    return events
+
+
+def pressure_classification(trace, resources):
+    origins = {'STORAGE_READ_PERMIT', 'VERIFICATION_PERMIT', 'PAYMENT_QUEUE'}
+    initial, retries = {}, set()
+    for row in trace['actions']:
+        for attempt, item in row['http'].items():
+            if item['code'] == 'BUSY' and item['admitted'] is False and row['tx_id_hex'] is not None:
+                if attempt == '0':
+                    initial[row['tx_id_hex']] = row['index']
+                else:
+                    retries.add(row['tx_id_hex'])
+    matches, retry_matches = [], 0
+    for validator, event in diagnostic_events(resources):
+        attributed = (event['stage'] == 'ADMISSION' and event['outcome'] == 'ERROR'
+            and event['code'] == 'BUSY' and event['origin'] in origins)
+        if attributed and event['tx_id_hex'] in initial:
+            matches.append({'action_index': initial[event['tx_id_hex']], 'validator_index': validator,
+                'diagnostic_sequence': event['sequence'], 'origin': event['origin']})
+        if attributed and event['tx_id_hex'] in retries:
+            retry_matches += 1
+    complete = resources['node_diagnostic_history']['complete_recording_established']
+    status = ('ADMISSION_PRESSURE_OBSERVED' if matches else
+              'ADMISSION_PRESSURE_NOT_OBSERVED' if complete else 'INDETERMINATE')
+    attributed_actions = {item['action_index'] for item in matches}
+    return {'schema': 'cec-w05-admission-pressure-v1', 'status': status,
+        'initial_busy_count': len(initial), 'attributed_initial_busy_count': len(attributed_actions),
+        'attributed_initial_busy_event_count': len(matches),
+        'attributed_initial_busy': matches, 'retry_busy_count': len(retries),
+        'attributed_retry_busy_event_count': retry_matches,
+        'diagnostic_coverage_complete': complete,
+        'scope': 'Only initial-attempt BUSY joined by transaction ID to a fixed-origin node ADMISSION/ERROR establishes instantaneous pressure. Retry pressure is separate.'}
+
+
+def complete_health(sample):
+    return len(sample['nodes']) == 4 and sorted(node['validator_index'] for node in sample['nodes']) == list(range(4)) \
+        and all(node['health'] is not None for node in sample['nodes'])
+
+
+def saturation_classification(trace, resources, manifest):
+    start = trace['arrival_start_ns']
+    steady_start, steady_end = checked_add(start, W05_STEADY_START_NS), checked_add(start, W05_STEADY_END_NS)
+    clock = common_clock(trace, resources)
+    bins = [(checked_add(start, offset), checked_add(start, offset + 5_000_000_000))
+            for offset in range(W05_STEADY_START_NS, W05_STEADY_END_NS, 5_000_000_000)]
+    bin_counts = [sum(begin <= row['http'].get('0', {}).get('started_ns', U64_MAX) < end
+        for row in trace['actions']) for begin, end in bins]
+    periodic, ambiguous, outside = [], 0, 0
+    for sample in resources['node_metric_samples']:
+        if 'sequence' not in sample:
+            continue
+        scheduled = point_membership(clock, sample['scheduled_elapsed_ns'], steady_start, steady_end)
+        whole, begin, finish = bracket_membership(clock, sample, steady_start, steady_end)
+        if scheduled == 'AMBIGUOUS' or whole == 'AMBIGUOUS':
+            ambiguous += 1
+        elif scheduled == 'INSIDE' and whole == 'INSIDE':
+            periodic.append((sample, begin, finish))
+        elif scheduled == 'INSIDE':
+            ambiguous += 1
+        else:
+            outside += 1
+    settings = manifest['resources']
+    verification_workers = integer(settings['verification_workers'])
+    max_pending = integer(settings['max_pending'])
+    collector_workers = integer(settings['collector_workers'])
+    evidence = None
+    for validator in range(4):
+        rows = []
+        for sample, begin, finish in periodic:
+            node = next((item for item in sample['nodes'] if item['validator_index'] == validator), None)
+            saturated = node is not None and node['health'] is not None and (
+                node['health']['verification_active'] == verification_workers
+                and node['health']['verification_queued'] == max_pending
+                or node['health']['backlog'] == max_pending + collector_workers)
+            rows.append((sample['sequence'], begin, finish, saturated))
+        for first, second, third in zip(rows, rows[1:], rows[2:]):
+            if (second[0] == first[0] + 1 and third[0] == second[0] + 1
+                    and first[3] and second[3] and third[3]
+                    and third[1] >= checked_add(first[2], W05_SAMPLE_SPAN_NS)):
+                evidence = {'validator_index': validator,
+                    'periodic_sequences': [first[0], second[0], third[0]],
+                    'first_sample_finished_monotonic_ns': first[2],
+                    'third_sample_started_monotonic_ns': third[1]}
+                break
+        if evidence is not None:
+            break
+    census = trace['producer_recipient_census']
+    durable = (len(trace['actions']) == W05_COUNT
+        and census['assigned_indices'] == list(range(1, W05_COUNT + 1))
+        and all(row['offered_ns'] is not None and row['enqueue_bracket'] is not None for row in trace['actions']))
+    bins_complete = all(bin_counts)
+    complete_negative = (durable and bins_complete and len(periodic) >= 3 and ambiguous == 0
+        and all(complete_health(sample) for sample, _, _ in periodic))
+    status = ('SUSTAINED_SATURATION_OBSERVED' if durable and bins_complete and evidence is not None else
+              'SATURATION_NOT_OBSERVED' if complete_negative else 'INDETERMINATE')
+    return {'schema': 'cec-w05-sampled-saturation-v1', 'status': status,
+        'predeclared_threshold': {'consecutive_complete_samples': 3, 'minimum_span_ns': W05_SAMPLE_SPAN_NS},
+        'durable_offer_dispositions_complete': durable, 'steady_bin_initial_attempt_counts': bin_counts,
+        'steady_periodic_complete_sample_count': sum(complete_health(sample) for sample, _, _ in periodic),
+        'steady_periodic_incomplete_sample_count': sum(not complete_health(sample) for sample, _, _ in periodic),
+        'boundary_ambiguous_sample_count': ambiguous, 'outside_steady_sample_count': outside,
+        'sustained_evidence': evidence, 'common_clock': clock,
+        'scope': 'Three samples establish only the predeclared sampled criterion, not continuous saturation between brackets.'}
+
+
+def drain_classification(trace, resources):
+    start, end = checked_add(trace['arrival_start_ns'], W05_OFFER_NS), checked_add(trace['arrival_start_ns'], W05_DRAIN_END_NS)
+    events = []
+    for row in trace['actions']:
+        if row['offered_ns'] is not None:
+            events.append((row['offered_ns'], 1))
+        bracket_value = row['enqueue_bracket']
+        if bracket_value is not None and not bracket_value[2]:
+            events.append((bracket_value[1], -1))
+        elif row['dequeued_ns'] is not None:
+            events.append((row['dequeued_ns'], -1))
+    outstanding, dispatch_at = 0, None
+    for at in sorted({value for value, _ in events}):
+        outstanding += sum(change for value, change in events if value == at)
+        require(outstanding >= 0, 'CLIENT_DISPATCH_CENSUS')
+        if at >= start and outstanding == 0:
+            dispatch_at = at
+        elif at >= start and outstanding != 0:
+            dispatch_at = None
+    if dispatch_at is None and outstanding == 0 and events:
+        dispatch_at = start
+    dispatch_at = dispatch_at if dispatch_at is not None and dispatch_at <= end else None
+    clock, quiet = common_clock(trace, resources), None
+    complete = []
+    for sample in resources['node_metric_samples']:
+        if 'sequence' not in sample:
+            continue
+        member, begin, finish = bracket_membership(clock, sample, start, end)
+        zero = complete_health(sample) and all(
+            node['health'][name] == 0 for node in sample['nodes']
+            for name in ('backlog', 'verification_active', 'verification_queued', 'reserve_count'))
+        complete.append((sample['sequence'], member, begin, finish, zero))
+    for first, second in zip(complete, complete[1:]):
+        if (first[0] + 1 == second[0] and first[1] == second[1] == 'INSIDE'
+                and first[4] and second[4]):
+            low_origin, high_origin = (clock['rust_origin_monotonic_ns'][name] for name in ('minimum', 'maximum'))
+            require(second[3] >= high_origin, 'COMMON_CLOCK_REVERSE')
+            relative_min, relative_max = second[3] - high_origin, second[3] - low_origin
+            require(start <= relative_min <= relative_max <= end, 'COMMON_CLOCK_REVERSE')
+            quiet = {'second_periodic_sequence': second[0],
+                'resource_sample_finished_monotonic_ns': second[3],
+                'rust_relative_ns_bounds': {'minimum': relative_min, 'maximum': relative_max},
+                'drain_duration_ns_bounds': {'minimum': relative_min - start,
+                    'maximum': relative_max - start}}
+            break
+    submitted = [row for row in trace['actions'] if row['http']]
+    checkpoints = [row['marks'].get('checkpoint_inclusion_verified') for row in submitted]
+    checkpoint_at = max(checkpoints, default=start) if all(value is not None for value in checkpoints) else None
+    if checkpoint_at is not None:
+        checkpoint_at = max(start, checkpoint_at)
+        checkpoint_at = checkpoint_at if checkpoint_at <= end else None
+    spendable = [row['marks'].get('target_notes_spendable') for row in submitted]
+    spendable_at = max(spendable, default=start) if all(value is not None for value in spendable) else None
+    if spendable_at is not None:
+        spendable_at = max(start, spendable_at)
+        spendable_at = spendable_at if spendable_at <= end else None
+    endpoint = lambda at: {'reached_ns': at, 'duration_ns': None if at is None else at - start,
+        'censored': at is None}
+    return {'schema': 'cec-w05-drain-endpoints-v1', 'interval': {'start_ns': start, 'end_ns': end},
+        'client_dispatch_zero': endpoint(dispatch_at),
+        'node_quiet_two_complete_samples': {'evidence': quiet, 'censored': quiet is None},
+        'known_logical_submissions_checkpointed': endpoint(checkpoint_at),
+        'known_logical_submissions_spendable': endpoint(spendable_at),
+        'known_logical_submission_count': len(submitted),
+        'scope': 'Three independent endpoints; null means unreached within the predeclared drain and is retained as censored.'}
 
 
 def aggregate(trace, setup, resources, manifest):
+    if experiment_version(trace) == 'cec-concurrent-load-trace-v3':
+        return aggregate_v3(trace, setup, resources, manifest)
     rows = trace['actions']; start = trace['arrival_start_ns']; end = min(trace['finished_ns'], trace['global_drain_deadline_ns'])
     limitations = experiment_limitations(trace)
     require(end > start, 'MEASUREMENT_INTERVAL')
@@ -1407,11 +1990,134 @@ def aggregate(trace, setup, resources, manifest):
     return result, companion
 
 
+def aggregate_v3(trace, setup, resources, manifest):
+    rows, start = trace['actions'], trace['arrival_start_ns']
+    end = min(trace['finished_ns'], trace['global_drain_deadline_ns'])
+    require(len(rows) == W05_COUNT and trace['arrival_window_end_ns'] == checked_add(start, W05_OFFER_NS)
+            and trace['global_drain_deadline_ns'] == checked_add(start, W05_DRAIN_END_NS)
+            and end > start, 'W05_INTERVAL_CONTRACT')
+    limitations = experiment_limitations(trace)
+    def timely(row, mark):
+        return mark in row['marks'] and row['marks'][mark] <= row['deadline_ns']
+    submitted = [row for row in rows if row['http']]
+    metrics = {name: [] for name in [*H.PRIMITIVES, *H.SUBMIT_FINISH,
+        'final_to_checkpoint', 'final_to_target_spendable']}
+    due, phase_metrics = [], {name: [] for name in PHASES}
+    for row in rows:
+        clocks = row['commands'][0]['offsets_ns'] if row['commands'] else {}
+        first = min((item['started_ns'] for item in row['http'].values()), default=None)
+        pairs = {name: (clocks.get(a), clocks.get(b)) for name, (a, b) in H.PRIMITIVES.items()}
+        pairs.update({name: (first, row['marks'].get(last)) for name, last in H.SUBMIT_FINISH.items()})
+        pairs.update({name: (row['marks'].get('final_verified'), row['marks'].get(last)) for name, last in
+            [('final_to_checkpoint', 'checkpoint_inclusion_verified'),
+             ('final_to_target_spendable', 'target_notes_spendable')]})
+        for name, (begin, finish) in pairs.items():
+            if begin is not None and finish is not None and begin <= finish <= row['deadline_ns']:
+                metrics[name].append(finish - begin)
+        due += [turn['due_lag_ns'] for turn in row['observer_turns']]
+        for item in row['phases']:
+            if item['finished_ns'] <= row['deadline_ns']:
+                phase_metrics[item['kind']].append(item['finished_ns'] - item['started_ns'])
+    shared_phase_metrics = {name: [] for name in PHASES}
+    for item in trace['role_phases']:
+        if start <= item['started_ns'] <= item['finished_ns'] <= end:
+            shared_phase_metrics[item['kind']].append(item['finished_ns'] - item['started_ns'])
+    quantiles = {name: H.quantiles(values) for name, values in metrics.items()}
+    count = lambda mark: sum(timely(row, mark) for row in rows)
+    counts = {'attempted': len(submitted), 'admitted': count('admission_reported'),
+        'reserved': count('rc_strictly_verified'), 'final': count('final_verified'),
+        'receiver_verified': count('native_recipient_verified'),
+        'checkpointed': count('checkpoint_inclusion_verified'),
+        'respendable': count('target_notes_spendable'),
+        'rejected': sum(row['outcome'] == 'LOCAL_REJECTED' for row in rows),
+        'stalled': sum(row['outcome'] == 'POLL_LIMIT' for row in rows),
+        'timed_out': sum(row['outcome'] == 'TIMED_OUT' for row in rows)}
+    latencies = {'proof': 'native_proof', 'reservation': 'submit_to_rc',
+        'publication': 'submit_to_pc', 'checkpoint_lag': 'final_to_checkpoint'}
+    result = {'schema_version': 'cec-benchmark-result-v0', 'status': 'PASS',
+        'run_id': manifest['run_id'], 'mode': manifest['mode'],
+        'config_hash_hex': manifest['config_hash_hex'], 'code_commit': manifest.get('code_commit'),
+        'measurement_seconds': (end - start) / 1e9, 'counts': counts,
+        'latencies': {name: H.schema_latency(quantiles[source]) for name, source in latencies.items()},
+        'resources': {'cpu_seconds': resources['whole_service_cpu_seconds_delta'], 'peak_rss_bytes': None,
+            'wire_bytes': None, 'logical_retained_bytes': None, 'physical_storage_bytes': None},
+        'limitations': limitations, 'evidence_paths': sorted(PAYLOADS - {'benchmark-result.json'})}
+    for name in ('receiver_verification', 'dependent_respend'):
+        result['latencies'][name] = H.schema_latency(H.quantiles([]))
+    observations = []
+    for row in rows:
+        if row['offered_ns'] is not None:
+            observations.append((row['offered_ns'], 1))
+        bracket_value = row['enqueue_bracket']
+        if bracket_value is not None and not bracket_value[2]:
+            observations.append((bracket_value[1], -1))
+        elif row['dequeued_ns'] is not None:
+            observations.append((row['dequeued_ns'], -1))
+    backlog, series = 0, []
+    for at in sorted({stamp for stamp, _ in observations}):
+        backlog += sum(change for stamp, change in observations if stamp == at)
+        require(backlog >= 0, 'CLIENT_BACKLOG_ORDER')
+        series.append({'at_ns': at, 'offered_not_terminal_at_dispatch': backlog})
+    populations = interval_populations(trace)
+    pressure = pressure_classification(trace, resources)
+    saturation = saturation_classification(trace, resources, manifest)
+    drain = drain_classification(trace, resources)
+    workload_sha256 = digest_value(manifest.get('workload_sha256'))
+    companion = {'schema': 'cec-concurrent-experiment-summary-v3', 'status': 'PASS',
+        'kind': trace['kind'], **{key: manifest[key] for key in
+            ('run_id', 'mode', 'config_hash_hex', 'profile_id_hex', 'engine_genesis_sha256')},
+        'workload_sha256': workload_sha256,
+        'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING', 'planned': len(rows), 'warmup': 1,
+        'counts': counts, 'all_targets_completed': all(row['outcome'] == 'PASS' for row in rows),
+        'submission_event_census_complete': True,
+        'producer_recipient_census': trace['producer_recipient_census'],
+        'outcomes': {name: sum(row['outcome'] == name for row in rows) for name in sorted(OUTCOMES)},
+        'intervals': {'arrival_start_ns': start, 'scheduled_window_end_ns': trace['arrival_window_end_ns'],
+            'scheduled_seconds': W05_OFFER_NS / 1e9, 'eligible_observation_end_ns': end,
+            'eligible_observation_seconds': (end - start) / 1e9,
+            'actual_first_http_ns': min((item['started_ns'] for row in rows for item in row['http'].values()), default=None),
+            'actual_last_http_ns': max((item['started_ns'] for row in rows for item in row['http'].values()), default=None)},
+        'arrivals': {'offered': sum(row['offered_ns'] is not None for row in rows),
+            'offered_within_scheduled_window': sum(row['offered_ns'] is not None
+                and row['offered_ns'] < trace['arrival_window_end_ns'] for row in rows),
+            'accepted_enqueues': sum(row['enqueue_bracket'] is not None and row['enqueue_bracket'][2] for row in rows),
+            'issuer_dequeued': sum(row['dequeued_ns'] is not None for row in rows),
+            'logical_http_submissions': len(submitted), 'http_attempts': sum(len(row['http']) for row in rows),
+            'exact_retries': sum(int(attempt) > 0 for row in rows for attempt in row['http']),
+            'http_started_after_action_cutoff': sum(item['started_ns'] > row['deadline_ns']
+                for row in rows for item in row['http'].values()),
+            'http_finished_after_action_cutoff': sum(item['finished_ns'] is not None
+                and item['finished_ns'] > row['deadline_ns'] for row in rows for item in row['http'].values()),
+            'http_incomplete': sum(item['finished_ns'] is None for row in rows for item in row['http'].values()),
+            'actual_never_submitted': len(rows) - len(submitted),
+            'prepared_never_submitted': sum(row['prepared'] is not None and not row['http'] for row in rows)},
+        'interval_populations': populations, 'admission_pressure': pressure,
+        'sampled_saturation': saturation, 'drain': drain,
+        'admission_throughput': populations['populations']['initial_admitted']['rate'],
+        'sustained_throughput': (populations['populations']['initial_admitted']['rate']
+            if saturation['status'] == 'SUSTAINED_SATURATION_OBSERVED' else None),
+        'client_backlog_observations': series, 'latencies': quantiles,
+        'observer_due_lag': H.quantiles(due),
+        'observer_phase_invocations': {name: H.quantiles(values) for name, values in phase_metrics.items()},
+        'shared_phase_invocations': {name: H.quantiles(values) for name, values in shared_phase_metrics.items()},
+        'warmup_scope': 'setup.json contains the separate actual warmup; excluded from every W05 interval population',
+        'consensus_only_preparation_count': len(setup['consensus_only_preparation']),
+        'storage_compaction_resource': 'resources.json#/compaction_activity',
+        'census_closeout': {'issuer_wait_deadline_ns': checked_add(trace['global_drain_deadline_ns'], 120_000_000_000),
+            'actual_driver_finish_ns': trace['finished_ns'],
+            'observed_after_eligible_end_ns': max(0, trace['finished_ns'] - trace['global_drain_deadline_ns']),
+            'scope': 'Issuer handoff wait only; no extension to eligible action clocks.'},
+        'limitations': limitations}
+    return result, companion
+
+
 def report(result, companion):
     calibration = companion['schema'] == 'cec-concurrent-calibration-summary-v1'
+    w05 = companion['schema'] == 'cec-concurrent-experiment-summary-v3'
     count = companion['planned']
     question = ('Excluded calibration of concurrent native observations during twelve finite five-second arrivals; no superiority or capacity target.'
-        if calibration else 'Execute the declared bounded independent arrivals with complete submission, rejection and drain accounting. A collected run alone does not establish capacity or a repeated mode comparison.')
+        if calibration else 'Measure the predeclared W05 fixed-load admission probe with exact populations, sampled saturation and three drain endpoints.'
+        if w05 else 'Execute the declared bounded independent arrivals with complete submission, rejection and drain accounting. A collected run alone does not establish capacity or a repeated mode comparison.')
     execution = ('One warmup precedes the Rust arrival origin. Each action has its own120s deadline.' if calibration else
         'One genuine warmup precedes ' + str(count) + ' measured arrivals over ' + str(companion['intervals']['scheduled_seconds'])
         + ' scheduled seconds. Each cutoff is the earlier of its scheduled arrival plus120 seconds and the declared drain stop.')
@@ -1419,8 +2125,11 @@ def report(result, companion):
         execution += (' After cutoff, a bounded120-second issuer handoff wait retains late results from an already-running CLI. '
             'Those results remain censored; queued sends, retries and recipient checks do not begin after their cutoff. '
             'Whole-driver resource observations include this closeout.')
-    privacy = ('both13-wallet scans' if calibration else 'all wallet-derived scan groups')
-    interpretation = ('Finite calibration only.' if calibration else 'Bounded independent-arrival experiment.')
+    privacy = ('both13-wallet scans' if calibration else 'the exact four W05 wallet-derived scan groups' if w05
+               else 'all wallet-derived scan groups')
+    interpretation = ('Finite calibration only.' if calibration else
+        'Predeclared W05 fixed-load probe; sampled saturation and instantaneous attributed pressure remain distinct.'
+        if w05 else 'Bounded independent-arrival experiment.')
     return ('# CEC-v0 experiment report\n\nStatus: PASS (evidence collection only)\n\n'
         '## Identity and reproducibility\n\nRun `' + result['run_id'] + '`, mode `' + result['mode'] + '`, class `' + companion['kind'] + '`. '
         'Exact input/build/profile/source hashes are in identity.json. Workload values and paths remain private.\n\n'
@@ -1461,15 +2170,23 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     checked = S.validate_trace(directory, run.manifest['run_id'], run.manifest_hash, run.manifest['mode'],
         supervisor['kind'], supervisor['plans']['wrapper_sha256'], freezes['expected_trace_provenance'])
     require(checked == supervisor['driver'], 'SUPERVISOR_DRIVER_READBACK_CHANGED')
+    version = experiment_version(trace)
+    v3 = version == 'cec-concurrent-load-trace-v3'
     safe_trace = {key: trace[key] for key in ('schema', 'state', 'clock', 'run_id', 'run_manifest_sha256', 'mode', 'kind', 'plan_sha256',
         'provenance', 'arrival_start_ns', 'arrival_window_end_ns', 'global_drain_deadline_ns', 'finished_ns',
         'role_sequences', 'completed_roles', 'journal_event_count', 'journal_deliveries')}
     keys(trace['role_recorded_ns'], ROLES)
     safe_trace['role_recorded_ns'] = {role: integer(trace['role_recorded_ns'][role]) for role in ROLES}
-    safe_trace['schema'] = 'cec-concurrent-sanitized-trace-v2'
+    safe_trace['schema'] = 'cec-concurrent-sanitized-trace-v3' if v3 else 'cec-concurrent-sanitized-trace-v2'
     safe_trace['source_schema'] = trace['schema']
     population = len(trace['actions'])
-    safe_trace['actions'] = [action(row, trace['mode'], population) for row in trace['actions']]
+    if v3:
+        require(population == W05_COUNT, 'W05_ACTION_POPULATION')
+        safe_trace['bounds'] = trace['bounds']
+        safe_trace['clock_bridge'] = clock_bridge(trace['clock_bridge'])
+        safe_trace['producer_recipient_census'] = recipient_census(trace['producer_recipient_census'], population)
+    safe_trace['actions'] = [action(row, trace['mode'], population, version=3 if v3 else 2)
+        for row in trace['actions']]
     safe_trace['role_phases'] = [phase(item) for item in sequence(trace['role_phases'], 2048)]
     safe_trace['history'] = []
     for item in sequence(trace['history'], 240):
@@ -1489,8 +2206,13 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     require(hashes['generated_public'] == digest_value(run.manifest['immutable_files_sha256']['generated-public.json']),
             'STORAGE_GENERATED_FILE_CHANGED')
     roster = inputs['generated_public'].get('wallet_names')
-    require(type(roster) is list and len(roster) == 2 * (population + 1)
-            and all(type(name) is str for name in roster) and len(set(roster)) == len(roster), 'COMPLETE_WALLET_SCAN_ROSTER')
+    if v3:
+        groups = w05_wallet_scan_groups(roster)
+    else:
+        require(type(roster) is list and len(roster) == 2 * (population + 1)
+                and all(type(name) is str for name in roster) and len(set(roster)) == len(roster),
+                'COMPLETE_WALLET_SCAN_ROSTER')
+        groups = wallet_scan_groups(population)
     history = inputs['process_history']
     keys(history, ('run_id', 'manifest_sha256', 'processes'))
     require(history['run_id'] == run.manifest['run_id'] and history['manifest_sha256'] == run.manifest_hash,
@@ -1505,9 +2227,13 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
         argv = run.launch_arguments(member, 'engine')
         require(argv[0] == run.binary('engine_guard'), 'NATIVE_STORAGE_FROZEN_ENGINE_IMAGE')
         inputs['engine_launch_arguments'].append(argv)
-    resources = resource_projection(S.read_json(resource_path, S.MAX_RESOURCE_JSON, True), supervisor, run.manifest,
+    raw_resources = S.read_json(resource_path, S.MAX_RESOURCE_JSON, True)
+    require(not v3 or raw_resources.get('schema') == 'cec-concurrent-resource-observations-v8',
+            'W05_RESOURCE_VERSION')
+    resources = resource_projection(raw_resources, supervisor, run.manifest,
         storage_inputs=inputs)
-    result, companion = aggregate(safe_trace, setup, resources, run.manifest)
+    result, companion = aggregate(safe_trace, setup, resources,
+        {**run.manifest, 'workload_sha256': supervisor['workload_sha256']} if v3 else run.manifest)
     H.validate_original(result)
     template = PROJECT_PARENT / 'CEC-v0-Specification-Pack/templates/experiment-report.md'
     require(S.sha(template) == TEMPLATE_SHA, 'ORIGINAL_TEMPLATE_CHANGED')
@@ -1519,13 +2245,19 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
                 for index, member in enumerate(run.manifest['validators'])), 'NATIVE_STORAGE_CONFIG_READBACK_CHANGED')
     bundle = {'benchmark-result.json': encode(result), 'companion.json': encode(companion), 'trace.json': encode(safe_trace),
         'setup.json': encode(setup), 'resources.json': resource_encoding(resources), 'experiment-report.md': report(result, companion)}
+    journal_rows = {}
     for role in ROLES:
         path = directory / ('driver/' + role + '.jsonl')
         hashes['journal/' + role] = S.sha(path)
-        rows = [journal_record(H.parse(raw), population) for raw in path.read_bytes().splitlines()]
+        rows = [journal_record(H.parse(raw), population, version=3 if v3 else 2)
+            for raw in path.read_bytes().splitlines()]
         require(len(rows) == checked['journal_records'][role], 'SANITIZED_JOURNAL_CENSUS')
+        journal_rows[role] = rows
         bundle[role + '.jsonl'] = b''.join(json.dumps(row, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('ascii') + b'\n' for row in rows)
-    identity = {'schema': ('cec-concurrent-calibration-identity-v1' if experiment_version(trace) == 'cec-concurrent-load-trace-v1'
+    if v3:
+        v3_journal_consistency(safe_trace, journal_rows)
+    identity = {'schema': ('cec-concurrent-calibration-identity-v1' if version == 'cec-concurrent-load-trace-v1'
+                          else 'cec-concurrent-experiment-identity-v3' if v3
                           else 'cec-concurrent-experiment-identity-v2'), 'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING',
         **{key: run.manifest[key] for key in ('run_id', 'mode', 'config_hash_hex', 'profile_id_hex', 'engine_genesis_sha256')},
         'kind': trace['kind'], 'input_sha256': hashes, 'exporter_sha256': S.sha(Path(__file__)),
@@ -1535,7 +2267,10 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
         'expected_trace_provenance': freezes['expected_trace_provenance'], 'validated_resource_settings': run.manifest['resources'],
         'workload_sha256': supervisor['workload_sha256'], 'original_schema_sha256': H.SCHEMA_SHA,
         'original_template_sha256': TEMPLATE_SHA, 'source_tree_dirty': bool(run.manifest.get('dirty_tree')),
-        'required_wallet_scan_groups': wallet_scan_groups(population)}
+        'required_wallet_scan_groups': groups}
+    if v3:
+        identity['wallet_scan_grouping'] = ('Exact unique public W05 wallet roster in generated-public order, '
+            'consecutive groups of at most16; fixed roster count63.')
     bundle['identity.json'] = encode(identity)
     require(set(bundle) == PAYLOADS and all(len(raw) <= MAX_FILE for raw in bundle.values())
             and sum(map(len, bundle.values())) <= MAX_TOTAL, 'CANDIDATE_OUTPUT_BOUND')
@@ -1819,7 +2554,8 @@ def combine(lab, run, directory, candidate, bundle, base, *, execution='concurre
     payloads = export_payloads(execution, drain=identity.get('schema') == 'cec-sequential-namespace-identity-v2')
     require(set(bundle) == payloads, 'CANDIDATE_ALLOWLIST')
     require(identity['schema'] in ({'cec-sequential-namespace-identity-v1', 'cec-sequential-namespace-identity-v2'} if execution == 'sequential' else
-            {'cec-concurrent-calibration-identity-v1', 'cec-concurrent-experiment-identity-v2'}), 'EXPORT_IDENTITY_KIND')
+            {'cec-concurrent-calibration-identity-v1', 'cec-concurrent-experiment-identity-v2',
+             'cec-concurrent-experiment-identity-v3'}), 'EXPORT_IDENTITY_KIND')
     if context_inputs is not None:
         context_inputs.check()
     inputs, supervisor, collection_hashes = collection_inputs(run, directory, execution)

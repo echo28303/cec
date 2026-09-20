@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cec-concurrent-load-plan-v3",
+  "title": "CEC bounded sustained independent arrivals, private input",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "reference_plan_file", "kind", "measured_actions",
+    "arrival_interval_ms", "offered_interval_ms", "drain_seconds",
+    "artifact_poll_interval_ms", "history_poll_interval_ms",
+    "observer_roles", "retry_rounds"
+  ],
+  "properties": {
+    "schema": { "const": "cec-concurrent-load-plan-v3" },
+    "reference_plan_file": { "type": "string", "pattern": "^/", "minLength": 2 },
+    "kind": { "enum": ["real_wallet", "consensus_only"] },
+    "measured_actions": { "type": "integer", "minimum": 1, "maximum": 61 },
+    "arrival_interval_ms": { "type": "integer", "minimum": 1, "maximum": 5000 },
+    "offered_interval_ms": { "type": "integer", "minimum": 1, "maximum": 305000 },
+    "drain_seconds": { "type": "integer", "minimum": 1, "maximum": 120 },
+    "artifact_poll_interval_ms": { "const": 1000 },
+    "history_poll_interval_ms": { "const": 1000 },
+    "observer_roles": { "const": 2 },
+    "retry_rounds": { "const": 2 }
+  },
+  "$comment": "Runtime requires offered_interval_ms to equal measured_actions times arrival_interval_ms with checked arithmetic, a strict v3 end-to-end reference plan, unique measured senders, one shared measured recipient, an independent warmup pair, genuine proofs and durable exact-byte retries. The frozen W05 workload is separately fixed at 60 measured actions, 500 ms spacing, a 30000 ms offered interval and 120 second drain. Generic bounds permit 1 through 61 measured actions for validation and sizing."
+}

@@ -29,12 +29,14 @@ pub(super) enum PendingMessage {
 // a durable censored outcome remain in the separate journals.
 pub(super) struct PendingCensus {
     seen: BTreeSet<usize>,
+    late: BTreeSet<usize>,
     pub issuer_done: bool,
 }
 impl PendingCensus {
     pub fn new() -> Self {
         Self {
             seen: BTreeSet::new(),
+            late: BTreeSet::new(),
             issuer_done: false,
         }
     }
@@ -44,7 +46,7 @@ impl PendingCensus {
         message: PendingMessage,
         journal: &mut Journal<'_>,
         window: Window,
-        origin: Instant,
+        _origin: Instant,
     ) -> Result<Option<Pending>> {
         match message {
             PendingMessage::IssuerComplete => {
@@ -65,8 +67,12 @@ impl PendingCensus {
                     cec_crypto::transaction_id(&pending.bytes) == pending.tx,
                     "OBSERVATION_TASK_IDENTITY",
                 )?;
-                journal.emit(Event::ObservationDequeued { index })?;
-                if !window.calibration && ns(origin) >= window.deadline(index)? {
+                let dequeued_ns = journal.emit_recorded(Event::ObservationDequeued {
+                    index,
+                    tx_id_hex: (window.version == 3).then(|| hex::encode(pending.tx)),
+                })?;
+                if !window.calibration && dequeued_ns >= window.deadline(index)? {
+                    self.late.insert(index);
                     journal.emit(Event::Outcome {
                         index,
                         outcome: "TIMED_OUT",
@@ -77,6 +83,14 @@ impl PendingCensus {
                 Ok(Some(pending))
             }
         }
+    }
+
+    fn received(&self) -> &BTreeSet<usize> {
+        &self.seen
+    }
+
+    fn late(&self) -> &BTreeSet<usize> {
+        &self.late
     }
 }
 
@@ -243,11 +257,30 @@ fn real_send(
     }
     require(result.is_err() || tx.is_some(), "COMMAND_TX_MISSING")?;
     if http.is_none() {
-        journal.emit(Event::Outcome {
-            index,
-            outcome: "LOCAL_REJECTED",
-            code: Some("NO_HTTP_SUBMISSION"),
-        })?;
+        if let Some(tx) = tx {
+            let bytes = original_payment(&run.configs[&action.sender_config], &tx)?;
+            require(
+                cec_crypto::transaction_id(&bytes) == tx,
+                "PENDING_PAYMENT_ID",
+            )?;
+            journal.emit(Event::Prepared {
+                index,
+                tx: hex::encode(tx),
+                bytes: bytes.len(),
+                sha256: sha(&bytes),
+            })?;
+            journal.emit(Event::Outcome {
+                index,
+                outcome: "PREPARED_NOT_SUBMITTED",
+                code: Some("NO_HTTP_SUBMISSION"),
+            })?;
+        } else {
+            journal.emit(Event::Outcome {
+                index,
+                outcome: "LOCAL_REJECTED",
+                code: Some("NO_HTTP_SUBMISSION"),
+            })?;
+        }
         return Ok(None);
     }
     let tx = tx.ok_or(Failure("COMMAND_TX_MISSING"))?;
@@ -338,11 +371,16 @@ pub(super) fn issue(
         }
         // This durable intent precedes the bounded queue operation. A failed
         // queue makes the experiment FAIL, never a fictional empty backlog.
-        journal.emit(Event::ObservationQueueIntent { index })?;
+        let observation_tx_id_hex = (window.version == 3).then(|| hex::encode(payment.tx));
+        journal.emit(Event::ObservationQueueIntent {
+            index,
+            tx_id_hex: observation_tx_id_hex.clone(),
+        })?;
         let started_ns = ns(origin);
         let accepted = pending.try_send(PendingMessage::Payment(payment)).is_ok();
         journal.emit(Event::ObservationEnqueued {
             index,
+            tx_id_hex: observation_tx_id_hex,
             started_ns,
             finished_ns: ns(origin),
             accepted,
@@ -578,16 +616,14 @@ pub(super) fn produce_history(
     Err(Failure("HISTORY_POLL_LIMIT"))
 }
 
-struct Recipient {
+struct ActionObservation {
     pending: Pending,
-    wallet: Wallet,
-    applied_height: Option<u64>,
     receipt: Option<Vec<u8>>,
     marks: BTreeMap<&'static str, u64>,
     polls: u32,
     due: u64,
 }
-impl Recipient {
+impl ActionObservation {
     fn mark(&mut self, journal: &mut Journal<'_>, name: &'static str, at: u64) -> Result<()> {
         if !self.marks.contains_key(name) {
             journal.emit(Event::Mark {
@@ -601,9 +637,15 @@ impl Recipient {
     }
 }
 
+struct Recipient {
+    action: ActionObservation,
+    wallet: Wallet,
+    applied_height: Option<u64>,
+}
+
 fn get_artifact(
     run: &Run,
-    state: &Recipient,
+    state: &ActionObservation,
     journal: &mut Journal<'_>,
     origin: Instant,
     deadline: u64,
@@ -653,9 +695,12 @@ fn get_artifact(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn observe_turn(
     run: &Run,
-    state: &mut Recipient,
+    state: &mut ActionObservation,
+    wallet: &mut Wallet,
+    applied_height: Option<&mut Option<u64>>,
     snapshot: &Snapshot,
     journal: &mut Journal<'_>,
     origin: Instant,
@@ -813,13 +858,15 @@ fn observe_turn(
     if ns(origin) >= deadline {
         return Ok(false);
     }
-    if state.applied_height != Some(snapshot.height()) {
+    if let Some(applied_height) = applied_height
+        && *applied_height != Some(snapshot.height())
+    {
         let started_ns = ns(origin);
         checked(
-            state.wallet.scan(&crypto, &snapshot.replay),
+            wallet.scan(&crypto, &snapshot.replay),
             "RECIPIENT_SIGNED_SCAN_REJECTED",
         )?;
-        state.applied_height = Some(snapshot.height());
+        *applied_height = Some(snapshot.height());
         journal.emit(Event::Phase {
             index: Some(index),
             kind: "recipient_shared_snapshot_apply",
@@ -853,9 +900,7 @@ fn observe_turn(
             Err(_) => return Err(Failure("NATIVE_PAYMENT_REJECTED")),
             Ok(_) => {
                 let received = checked(
-                    state
-                        .wallet
-                        .receive_final(&crypto, raw, Some(&run.requests[index])),
+                    wallet.receive_final(&crypto, raw, Some(&run.requests[index])),
                     "NATIVE_RECIPIENT_REJECTED",
                 )?;
                 require(received == tx, "RECIPIENT_TX_CHANGED")?;
@@ -880,9 +925,7 @@ fn observe_turn(
     {
         let started_ns = ns(origin);
         let spendable = checked(
-            state
-                .wallet
-                .received_spendability(&tx, &run.requests[index]),
+            wallet.received_spendability(&tx, &run.requests[index]),
             "TARGET_NOTE_VALIDATION",
         )?;
         let finished_ns = ns(origin);
@@ -949,13 +992,15 @@ pub(super) fn consume(
                 active.insert(
                     index,
                     Recipient {
-                        pending,
+                        action: ActionObservation {
+                            pending,
+                            receipt: None,
+                            marks: BTreeMap::new(),
+                            polls: 0,
+                            due: ns(origin),
+                        },
                         wallet,
                         applied_height: None,
-                        receipt: None,
-                        marks: BTreeMap::new(),
-                        polls: 0,
-                        due: ns(origin),
                     },
                 );
                 order.push_back(index);
@@ -993,6 +1038,344 @@ pub(super) fn consume(
             let deadline = window.deadline(index)?;
             let outcome = if ns(origin) >= deadline {
                 Some("TIMED_OUT")
+            } else if state.action.polls >= run.plan.max_polls_per_action {
+                Some("POLL_LIMIT")
+            } else if ns(origin) < state.action.due {
+                None
+            } else {
+                state.action.polls += 1;
+                let started_ns = ns(origin);
+                journal.emit(Event::ObserverTurn {
+                    index,
+                    poll: state.action.polls,
+                    due_ns: state.action.due,
+                    started_ns,
+                    active_actions,
+                    shared_height: snapshot.height(),
+                })?;
+                let ready = observe_turn(
+                    run,
+                    &mut state.action,
+                    &mut state.wallet,
+                    Some(&mut state.applied_height),
+                    &snapshot,
+                    journal,
+                    origin,
+                    deadline,
+                )?;
+                journal.emit(Event::Phase {
+                    index: Some(index),
+                    kind: "observer_turn",
+                    started_ns,
+                    finished_ns: ns(origin),
+                    code: if ready { "COMPLETE" } else { "PENDING" },
+                })?;
+                if state
+                    .action
+                    .marks
+                    .get("final_verified")
+                    .is_some_and(|at| *at <= deadline)
+                {
+                    complete[index].store(true, Ordering::SeqCst);
+                }
+                state.action.due =
+                    ns(origin).saturating_add(plan.artifact_poll_interval_ms * 1_000_000);
+                journal.emit(Event::ObserverNextDue {
+                    index,
+                    due_ns: state.action.due,
+                })?;
+                if ready { Some("PASS") } else { None }
+            };
+            if let Some(outcome) = outcome {
+                journal.emit(Event::Outcome {
+                    index,
+                    outcome,
+                    code: None,
+                })?;
+                active.remove(&index);
+            } else {
+                order.push_back(index);
+            }
+        }
+        journal.active = None;
+        window.check_issuer_wait(ns(origin), census.issuer_done)?;
+        thread::sleep(TICK);
+    }
+}
+
+struct RecipientOwner {
+    ordinal: u8,
+    config: PathBuf,
+    wallet: Wallet,
+    applied_height: u64,
+    activated_indices: BTreeSet<usize>,
+    receipts_retained: BTreeSet<usize>,
+}
+
+struct V3Consumer {
+    owners: BTreeMap<PathBuf, RecipientOwner>,
+    active: BTreeMap<usize, ActionObservation>,
+    round_robin: VecDeque<usize>,
+    assigned_indices: BTreeSet<usize>,
+    task_received_indices: BTreeSet<usize>,
+    activated_indices: BTreeSet<usize>,
+    census: PendingCensus,
+}
+
+impl V3Consumer {
+    fn new(
+        run: &Run,
+        window: Window,
+        snapshot: &Snapshot,
+        journal: &mut Journal<'_>,
+    ) -> Result<Self> {
+        require(window.version == 3, "V3_CONSUMER_VERSION")?;
+        let assigned_indices = (1..=window.count).collect::<BTreeSet<_>>();
+        let mut representatives = BTreeMap::<PathBuf, usize>::new();
+        for index in &assigned_indices {
+            let config = run.plan.actions[*index].recipient_config.clone();
+            representatives.entry(config).or_insert(*index);
+        }
+        require(
+            !representatives.is_empty() && representatives.len() <= window.count,
+            "V3_RECIPIENT_OWNER_BOUND",
+        )?;
+        let mut owners = BTreeMap::new();
+        for (ordinal, (path, representative_index)) in representatives.into_iter().enumerate() {
+            let ordinal = u8::try_from(ordinal).map_err(|_| Failure("V3_RECIPIENT_OWNER_BOUND"))?;
+            run.stable_inputs(representative_index)?;
+            let config = &run.configs[&path];
+            let mut wallet = checked(
+                Wallet::open(&config.wallet_dir, &config.keyring_dir),
+                "RECIPIENT_WALLET_OPEN",
+            )?;
+            checked(
+                wallet.scan(&run.genesis.crypto(), &snapshot.replay),
+                "RECIPIENT_SIGNED_SCAN_REJECTED",
+            )?;
+            journal.emit(Event::RecipientOwnerOpened {
+                owner: ordinal,
+                representative_index,
+            })?;
+            journal.emit(Event::RecipientSnapshotApplied {
+                owner: ordinal,
+                height: snapshot.height(),
+                verified_ns: snapshot.verified_ns,
+            })?;
+            owners.insert(
+                path.clone(),
+                RecipientOwner {
+                    ordinal,
+                    config: path,
+                    wallet,
+                    applied_height: snapshot.height(),
+                    activated_indices: BTreeSet::new(),
+                    receipts_retained: BTreeSet::new(),
+                },
+            );
+        }
+        Ok(Self {
+            owners,
+            active: BTreeMap::new(),
+            round_robin: VecDeque::new(),
+            assigned_indices,
+            task_received_indices: BTreeSet::new(),
+            activated_indices: BTreeSet::new(),
+            census: PendingCensus::new(),
+        })
+    }
+
+    fn receive(
+        &mut self,
+        message: PendingMessage,
+        run: &Run,
+        journal: &mut Journal<'_>,
+        window: Window,
+        origin: Instant,
+    ) -> Result<()> {
+        let pending = self.census.receive(message, journal, window, origin)?;
+        self.task_received_indices = self.census.received().clone();
+        let Some(pending) = pending else {
+            return Ok(());
+        };
+        let index = pending.index;
+        run.stable_inputs(index)?;
+        require(
+            self.assigned_indices.contains(&index)
+                && !self.census.late().contains(&index)
+                && self.activated_indices.insert(index),
+            "V3_ACTIVATED_TASK_CENSUS",
+        )?;
+        let owner_key = &run.plan.actions[index].recipient_config;
+        let owner = self
+            .owners
+            .get_mut(owner_key)
+            .ok_or(Failure("V3_RECIPIENT_OWNER_UNKNOWN"))?;
+        require(
+            &owner.config == owner_key && owner.activated_indices.insert(index),
+            "V3_RECIPIENT_OWNER_ACTIVATION",
+        )?;
+        require(
+            self.active
+                .insert(
+                    index,
+                    ActionObservation {
+                        pending,
+                        receipt: None,
+                        marks: BTreeMap::new(),
+                        polls: 0,
+                        due: ns(origin),
+                    },
+                )
+                .is_none(),
+            "V3_ACTIVE_TASK_DUPLICATE",
+        )?;
+        self.round_robin.push_back(index);
+        Ok(())
+    }
+
+    fn apply_snapshot(
+        &mut self,
+        run: &Run,
+        snapshot: &Snapshot,
+        journal: &mut Journal<'_>,
+    ) -> Result<()> {
+        for owner in self.owners.values_mut() {
+            require(
+                snapshot.height() > owner.applied_height,
+                "RECIPIENT_OWNER_SNAPSHOT_ORDER",
+            )?;
+            checked(
+                owner.wallet.scan(&run.genesis.crypto(), &snapshot.replay),
+                "RECIPIENT_SIGNED_SCAN_REJECTED",
+            )?;
+            owner.applied_height = snapshot.height();
+            journal.emit(Event::RecipientSnapshotApplied {
+                owner: owner.ordinal,
+                height: snapshot.height(),
+                verified_ns: snapshot.verified_ns,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn close(self, mode: Mode, journal: &mut Journal<'_>) -> Result<()> {
+        require(
+            self.census.issuer_done
+                && self.active.is_empty()
+                && self.round_robin.is_empty()
+                && self.task_received_indices == *self.census.received()
+                && self.census.late().is_subset(&self.task_received_indices)
+                && self
+                    .activated_indices
+                    .is_subset(&self.task_received_indices)
+                && self.census.late().is_disjoint(&self.activated_indices),
+            "V3_CONSUMER_CLOSE_CENSUS",
+        )?;
+        require(
+            self.task_received_indices
+                == self
+                    .census
+                    .late()
+                    .union(&self.activated_indices)
+                    .copied()
+                    .collect(),
+            "V3_CONSUMER_CLOSE_CENSUS",
+        )?;
+        let mut owner_activated = BTreeSet::new();
+        for owner in self.owners.values() {
+            require(
+                owner
+                    .activated_indices
+                    .iter()
+                    .all(|index| owner_activated.insert(*index))
+                    && (mode == Mode::Cec || owner.receipts_retained.is_empty()),
+                "V3_RECIPIENT_OWNER_CLOSE",
+            )?;
+        }
+        require(
+            owner_activated == self.activated_indices,
+            "V3_RECIPIENT_OWNER_CLOSE",
+        )?;
+        for owner in self.owners.values() {
+            journal.emit(Event::RecipientOwnerClosed {
+                owner: owner.ordinal,
+                activated_indices: owner.activated_indices.iter().copied().collect(),
+                receipts_retained: owner.receipts_retained.iter().copied().collect(),
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn consume_v3(
+    run: &Run,
+    plan: &ConcurrentPlan,
+    journal: &mut Journal<'_>,
+    incoming: Receiver<PendingMessage>,
+    snapshots: Receiver<SnapshotEnvelope>,
+    mut snapshot: Snapshot,
+    window: Window,
+    origin: Instant,
+    cancelled: &AtomicBool,
+    done: &AtomicBool,
+    complete: &[AtomicBool],
+) -> Result<()> {
+    require(plan.is_v3() && window.version == 3, "V3_CONSUMER_VERSION")?;
+    let mode = run.genesis.ledger().descriptor().mode();
+    let mut consumer = V3Consumer::new(run, window, &snapshot, journal)?;
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(Failure("ROLE_CANCELLED"));
+        }
+        window.check_issuer_wait(ns(origin), consumer.census.issuer_done)?;
+        while let Ok(message) = incoming.try_recv() {
+            consumer.receive(message, run, journal, window, origin)?;
+        }
+        journal.active = None;
+        match snapshots.try_recv() {
+            Ok(envelope) => {
+                require(
+                    envelope.snapshot.height() > snapshot.height()
+                        && envelope.snapshot.replay.blocks().iter().any(|block| {
+                            block.height == snapshot.height()
+                                && block.block_hash == snapshot.replay.native_tip()
+                        }),
+                    "SHARED_HISTORY_PREFIX_CHANGED",
+                )?;
+                consumer.apply_snapshot(run, &envelope.snapshot, journal)?;
+                snapshot = envelope.snapshot;
+                checked(envelope.acknowledged.try_send(()), "HISTORY_ACK_FAILED")?;
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+        }
+        if consumer.census.issuer_done && consumer.active.is_empty() {
+            consumer.close(mode, journal)?;
+            done.store(true, Ordering::SeqCst);
+            journal.active = None;
+            return Ok(());
+        }
+        let turns = consumer.round_robin.len();
+        for _ in 0..turns {
+            let index = consumer
+                .round_robin
+                .pop_front()
+                .ok_or(Failure("OBSERVER_QUEUE_STATE"))?;
+            journal.active = Some(index);
+            let active_actions = consumer.active.len();
+            let mut state = consumer
+                .active
+                .remove(&index)
+                .ok_or(Failure("OBSERVER_QUEUE_STATE"))?;
+            let owner_key = &run.plan.actions[index].recipient_config;
+            let owner = consumer
+                .owners
+                .get_mut(owner_key)
+                .ok_or(Failure("V3_RECIPIENT_OWNER_UNKNOWN"))?;
+            let deadline = window.deadline(index)?;
+            let outcome = if ns(origin) >= deadline {
+                Some("TIMED_OUT")
             } else if state.polls >= run.plan.max_polls_per_action {
                 Some("POLL_LIMIT")
             } else if ns(origin) < state.due {
@@ -1008,7 +1391,16 @@ pub(super) fn consume(
                     active_actions,
                     shared_height: snapshot.height(),
                 })?;
-                let ready = observe_turn(run, state, &snapshot, journal, origin, deadline)?;
+                let ready = observe_turn(
+                    run,
+                    &mut state,
+                    &mut owner.wallet,
+                    None,
+                    &snapshot,
+                    journal,
+                    origin,
+                    deadline,
+                )?;
                 journal.emit(Event::Phase {
                     index: Some(index),
                     kind: "observer_turn",
@@ -1031,18 +1423,22 @@ pub(super) fn consume(
                 if ready { Some("PASS") } else { None }
             };
             if let Some(outcome) = outcome {
+                if mode == Mode::Cec && state.marks.contains_key("native_recipient_verified") {
+                    require(state.receipt.is_some(), "V3_RECIPIENT_RECEIPT_JOIN")?;
+                    owner.receipts_retained.insert(index);
+                }
                 journal.emit(Event::Outcome {
                     index,
                     outcome,
                     code: None,
                 })?;
-                active.remove(&index);
             } else {
-                order.push_back(index);
+                consumer.active.insert(index, state);
+                consumer.round_robin.push_back(index);
             }
         }
         journal.active = None;
-        window.check_issuer_wait(ns(origin), census.issuer_done)?;
+        window.check_issuer_wait(ns(origin), consumer.census.issuer_done)?;
         thread::sleep(TICK);
     }
 }

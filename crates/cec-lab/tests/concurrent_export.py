@@ -482,6 +482,190 @@ class ConcurrentExport(unittest.TestCase):
         for invalid in [0, 16, True]:
             self.expect('WALLET_SCAN_POPULATION', X.wallet_scan_groups, invalid)
 
+    def v3_projection_fixture(self):
+        start = 2 * NS
+        actions = []
+        for index in range(1, 61):
+            scheduled = start + (index - 1) * NS // 2
+            tx = f'{index:064x}'
+            attempt = {'attempt': 0, 'started_ns': scheduled + 1, 'finished_ns': scheduled + 2,
+                'admitted': True, 'code': None, 'invalid_evidence': False}
+            actions.append({'index': index, 'scheduled_ns': scheduled, 'deadline_ns': start + 150 * NS,
+                'offered_ns': scheduled, 'enqueue_bracket': [scheduled, scheduled + 1, True],
+                'dequeued_ns': scheduled + 2, 'http': {'0': attempt},
+                'marks': {'admission_reported': scheduled + 2,
+                    'checkpoint_inclusion_verified': scheduled + 3,
+                    'target_notes_spendable': scheduled + 4},
+                'outcome': 'PASS', 'prepared': {'bytes': 1, 'sha256': HASH,
+                    'readback_complete_ns': scheduled}, 'tx_id_hex': tx})
+        census = {'assigned_indices': list(range(1, 61)), 'scheduler_rejected': [],
+            'issuer_terminal_without_task': [], 'task_received_indices': list(range(1, 61)),
+            'task_received_late_nonactivated': [], 'activated_indices': list(range(1, 61)),
+            'task_received_activated_terminal': list(range(1, 61))}
+        trace = {'source_schema': 'cec-concurrent-load-trace-v3', 'arrival_start_ns': start,
+            'arrival_window_end_ns': start + 30 * NS, 'global_drain_deadline_ns': start + 150 * NS,
+            'clock_bridge': {'clock_name': 'CLOCK_MONOTONIC', 'boot_id': BOOT,
+                'time_namespace_inode': 91, 'rust_relative_marker_ns': NS,
+                'monotonic_before_ns': 10 * NS, 'monotonic_after_ns': 10 * NS + 100,
+                'bracket_width_ns': 100}, 'producer_recipient_census': census, 'actions': actions}
+        def nodes(saturated=True, zero=False, diagnostics=None):
+            result = []
+            for validator in range(4):
+                health = {'backlog': 0 if zero else 5 if saturated else 0,
+                    'verification_active': 0 if zero else 1 if saturated else 0,
+                    'verification_queued': 0 if zero else 4 if saturated else 0,
+                    'reserve_count': 0, 'reserve_budget': 0, 'height': 3,
+                    'durable_sequence': 1, 'ready': True, 'signing_halted': False}
+                metric = {'diagnostics': diagnostics} if diagnostics is not None and validator == 0 else {}
+                result.append({'validator_index': validator, 'health': health, 'metrics': metric,
+                    'health_unavailable_reason': None, 'metrics_unavailable_reason': None})
+            return result
+        samples = []
+        for sequence, (elapsed, finished) in enumerate([(7 * NS, 7 * NS + NS // 10),
+                (121 * NS // 10, 122 * NS // 10), (172 * NS // 10, 173 * NS // 10)], 1):
+            samples.append({'sequence': sequence, 'scheduled_elapsed_ns': elapsed,
+                'elapsed_ns': elapsed, 'sample_finished_elapsed_ns': finished, 'nodes': nodes()})
+        resources = {'clock_name': 'CLOCK_MONOTONIC', 'boot_id': BOOT,
+            'time_namespace_inode': 91, 'monotonic_origin_ns': 10 * NS,
+            'node_metric_samples': samples,
+            'node_diagnostic_history': {'complete_recording_established': True}}
+        manifest = {'workload_sha256': HASH,
+            'resources': {'verification_workers': 1, 'max_pending': 4, 'collector_workers': 1}}
+        return trace, resources, manifest, nodes
+
+    def test_v3_census_owner_events_and_actual_wallet_groups_are_exact(self):
+        trace, _, _, _ = self.v3_projection_fixture()
+        self.assertEqual(X.recipient_census(trace['producer_recipient_census'], 60),
+            trace['producer_recipient_census'])
+        changed = copy.deepcopy(trace['producer_recipient_census'])
+        changed['scheduler_rejected'] = [1]
+        self.expect('RECIPIENT_CENSUS_PARTITION', X.recipient_census, changed, 60)
+        opened = {'role': 'recipient', 'sequence': 1, 'recorded_ns': 1,
+            'event': {'event': 'recipient_owner_opened', 'owner': 0, 'representative_index': 1}}
+        closed = {'role': 'recipient', 'sequence': 2, 'recorded_ns': 2,
+            'event': {'event': 'recipient_owner_closed', 'owner': 0,
+                'activated_indices': [1, 2], 'receipts_retained': [1]}}
+        self.assertEqual(X.journal_record(opened, 60, version=3)['event']['owner'], 0)
+        self.assertEqual(X.journal_record(closed, 60, version=3)['event']['receipts_retained'], [1])
+        roster = [*(f's{i:02}' for i in range(61)), 'r00', 'r-measured']
+        self.assertEqual(X.w05_wallet_scan_groups(roster), [16, 16, 16, 15])
+        self.expect('W05_WALLET_SCAN_ROSTER', X.w05_wallet_scan_groups, roster[:-1] + ['s00'])
+
+    def test_v3_journal_transactions_and_retained_receipts_join_actions(self):
+        tx = '1' * 64
+        census = {'assigned_indices': [1], 'scheduler_rejected': [],
+            'issuer_terminal_without_task': [], 'task_received_indices': [1],
+            'task_received_late_nonactivated': [], 'activated_indices': [1],
+            'task_received_activated_terminal': [1]}
+        action = {'index': 1, 'tx_id_hex': tx, 'prepared': {'bytes': 1},
+            'marks': {'native_recipient_verified': 9},
+            'artifacts': {name: {'bytes': 1} for name in
+                {'receipt', 'receipt_reserve_certificate', 'receipt_publish_certificate'}},
+            'phases': [{'kind': name, 'code': 'VERIFIED'} for name in
+                {'strict_receipt_certificates_and_exact_bytes',
+                 'native_receipt_verify_and_encrypted_sync'}]}
+        trace = {'source_schema': 'cec-concurrent-load-trace-v3', 'mode': 'cec',
+            'producer_recipient_census': census, 'actions': [action]}
+        def record(role, sequence, event):
+            return X.journal_record({'role': role, 'sequence': sequence,
+                'recorded_ns': sequence, 'event': event}, 1, version=3)
+        journals = {role: [] for role in X.ROLES}
+        journals['issuer'] = [
+            record('issuer', 1, {'event': 'prepared', 'index': 1, 'tx': tx,
+                'bytes': 1, 'sha256': HASH}),
+            record('issuer', 2, {'event': 'observation_queue_intent', 'index': 1,
+                'tx_id_hex': tx}),
+            record('issuer', 3, {'event': 'observation_enqueued', 'index': 1,
+                'started_ns': 2, 'finished_ns': 3, 'accepted': True, 'tx_id_hex': tx})]
+        journals['recipient'] = [
+            record('recipient', 1, {'event': 'observation_dequeued', 'index': 1,
+                'tx_id_hex': tx}),
+            record('recipient', 2, {'event': 'recipient_owner_closed', 'owner': 0,
+                'activated_indices': [1], 'receipts_retained': [1]})]
+        X.v3_journal_consistency(trace, journals)
+        changed = copy.deepcopy(journals)
+        changed['recipient'][0]['event']['tx_id_hex'] = '2' * 64
+        self.expect('V3_OBSERVATION_TRANSACTION_BINDING', X.v3_journal_consistency, trace, changed)
+        changed = copy.deepcopy(trace)
+        del changed['actions'][0]['artifacts']['receipt']
+        self.expect('V3_RECEIPT_EVIDENCE_BINDING', X.v3_journal_consistency, changed, journals)
+        control = copy.deepcopy(trace); control['mode'] = 'bft-control'
+        control['actions'][0].update(marks={}, artifacts={}, phases=[])
+        control_journals = copy.deepcopy(journals)
+        control_journals['recipient'][1]['event']['receipts_retained'] = []
+        X.v3_journal_consistency(control, control_journals)
+        control['actions'][0]['artifacts']['receipt'] = {'bytes': 1}
+        self.expect('V3_RECEIPT_EVIDENCE_BINDING', X.v3_journal_consistency,
+            control, control_journals)
+
+    def test_v3_interval_populations_partition_censored_and_late_responses(self):
+        trace, _, _, _ = self.v3_projection_fixture()
+        trace['actions'][0]['http']['0'].update(finished_ns=None, admitted=False, code='BUSY')
+        trace['actions'][0]['marks'].pop('admission_reported')
+        trace['actions'][1]['http']['0']['finished_ns'] = trace['arrival_window_end_ns'] + 1
+        trace['actions'][1]['marks']['admission_reported'] = trace['arrival_window_end_ns'] + 1
+        trace['actions'][2]['marks'].pop('checkpoint_inclusion_verified')
+        value = X.interval_populations(trace)
+        self.assertEqual(value['schema'], 'cec-w05-interval-populations-v1')
+        self.assertEqual(value['populations']['scheduled']['rate'],
+            {'numerator': 60, 'denominator_ns': 30 * NS})
+        self.assertEqual(value['populations']['initial_admitted']['count'], 58)
+        self.assertEqual(value['populations']['initial_admitted']['excluded']['not_admitted'], 1)
+        self.assertEqual(value['populations']['initial_admitted']['excluded']['at_or_after_interval'], 1)
+        self.assertEqual(value['initial_attempt_response_cohort']['censored'], 1)
+        self.assertEqual(value['initial_attempt_response_cohort']['completed_after_interval'], 1)
+        self.assertEqual(value['populations']['checkpointed']['excluded']['missing_boundary'], 1)
+
+    def test_v3_censored_http_cannot_claim_admission(self):
+        value = {'attempt': 0, 'started_ns': 1, 'finished_ns': None, 'admitted': True,
+            'code': None, 'invalid_evidence': False}
+        self.expect('HTTP_COMPLETION_REQUIRED', lambda: X.http(value, incomplete=True))
+
+    def test_v3_common_clock_saturation_and_boundary_ambiguity_are_distinct(self):
+        trace, resources, manifest, nodes = self.v3_projection_fixture()
+        observed = X.saturation_classification(trace, resources, manifest)
+        self.assertEqual(observed['status'], 'SUSTAINED_SATURATION_OBSERVED')
+        self.assertEqual(observed['sustained_evidence']['periodic_sequences'], [1, 2, 3])
+        incomplete = copy.deepcopy(resources)
+        for sample in incomplete['node_metric_samples']:
+            sample['nodes'] = nodes(saturated=False)
+        incomplete['node_metric_samples'][1]['nodes'][2]['health'] = None
+        self.assertEqual(X.saturation_classification(trace, incomplete, manifest)['status'], 'INDETERMINATE')
+        ambiguous = copy.deepcopy(resources)
+        mapped = X.mapped_interval(X.common_clock(trace, resources),
+            trace['arrival_start_ns'] + 5 * NS, trace['arrival_start_ns'] + 25 * NS)
+        ambiguous['node_metric_samples'][0]['elapsed_ns'] = (
+            mapped['possible_start_ns'] - ambiguous['monotonic_origin_ns'])
+        value = X.saturation_classification(trace, ambiguous, manifest)
+        self.assertEqual(value['status'], 'INDETERMINATE')
+        self.assertGreater(value['boundary_ambiguous_sample_count'], 0)
+
+    def test_v3_pressure_requires_tx_join_and_drain_endpoints_stay_separate(self):
+        trace, resources, _, nodes = self.v3_projection_fixture()
+        busy = trace['actions'][0]
+        busy['http']['0'].update(admitted=False, code='BUSY')
+        event = {'sequence': '1', 'elapsed_ns': '1', 'tx_id_hex': busy['tx_id_hex'],
+            'stage': 'ADMISSION', 'origin': 'PAYMENT_QUEUE', 'outcome': 'ERROR', 'code': 'BUSY',
+            'attempt': None, 'peer_index': None, 'verified_votes': None, 'quorum': None}
+        diagnostics = {'available': True, 'db_open_epoch_hex': HASH, 'events': [event]}
+        resources['node_metric_samples'][0]['nodes'] = nodes(diagnostics=diagnostics)
+        pressure = X.pressure_classification(trace, resources)
+        self.assertEqual(pressure['status'], 'ADMISSION_PRESSURE_OBSERVED')
+        self.assertEqual(pressure['attributed_initial_busy'][0]['action_index'], 1)
+        resources['node_metric_samples'][0]['nodes'][0]['metrics']['diagnostics']['events'][0]['tx_id_hex'] = 'f' * 64
+        self.assertEqual(X.pressure_classification(trace, resources)['status'], 'ADMISSION_PRESSURE_NOT_OBSERVED')
+        quiet = copy.deepcopy(resources)
+        quiet['node_metric_samples'] += [
+            {'sequence': 4, 'scheduled_elapsed_ns': 223 * NS // 10, 'elapsed_ns': 32 * NS,
+             'sample_finished_elapsed_ns': 33 * NS, 'nodes': nodes(zero=True)},
+            {'sequence': 5, 'scheduled_elapsed_ns': 38 * NS, 'elapsed_ns': 38 * NS,
+             'sample_finished_elapsed_ns': 39 * NS, 'nodes': nodes(zero=True)}]
+        drain = X.drain_classification(trace, quiet)
+        self.assertFalse(drain['client_dispatch_zero']['censored'])
+        self.assertFalse(drain['node_quiet_two_complete_samples']['censored'])
+        self.assertFalse(drain['known_logical_submissions_checkpointed']['censored'])
+        self.assertFalse(drain['known_logical_submissions_spendable']['censored'])
+
     def test_calibration_cannot_be_relabelled_as_a_versioned_experiment(self):
         fixture = self.fixture()
         bundle = self.bundle(fixture)
