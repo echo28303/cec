@@ -20,10 +20,11 @@ use std::{
     env, fs,
     fs::File,
     future::Future,
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     pin::Pin,
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use tokio::{sync::mpsc, time::Instant};
@@ -39,6 +40,7 @@ const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MAX_PRESSURE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_INCOMPLETE: usize = 64;
+static OUTPUT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const CASES: [&str; 10] = [
     "oversize_prefix",
@@ -304,8 +306,45 @@ struct Report {
     outcomes: Vec<PublicOutcome>,
 }
 
+#[derive(Debug)]
 struct ReservedOutput {
     file: File,
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+#[derive(Debug)]
+struct UncommittedOutput {
+    file: Option<File>,
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    cleanup: bool,
+}
+
+impl UncommittedOutput {
+    fn file_mut(&mut self) -> &mut File {
+        self.file.as_mut().expect("uncommitted output file")
+    }
+
+    fn preserve(mut self) -> ReservedOutput {
+        self.cleanup = false;
+        ReservedOutput {
+            file: self.file.take().expect("uncommitted output file"),
+            path: self.path.clone(),
+            device: self.device,
+            inode: self.inode,
+        }
+    }
+}
+
+impl Drop for UncommittedOutput {
+    fn drop(&mut self) {
+        if self.cleanup && same_file(&self.path, self.device, self.inode) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn parse_cli() -> AppResult<Cli> {
@@ -929,8 +968,17 @@ fn mark_remaining(
     }
 }
 
-fn settle_after_error(accounting: &mut Accounting<'_>, origin: Instant) {
-    while let Ok(notice) = accounting.written_rx.try_recv() {
+async fn settle_after_error(
+    accounting: &mut Accounting<'_>,
+    origin: Instant,
+    drain_timeout: Duration,
+) {
+    let deadline = Instant::now() + drain_timeout;
+    loop {
+        let notice = match tokio::time::timeout_at(deadline, accounting.written_rx.recv()).await {
+            Ok(Some(notice)) => notice,
+            Ok(None) | Err(_) => break,
+        };
         if let Some(index) = accounting.indexes.get(&notice.identity).copied()
             && !accounting.outcomes[index].written
             && accounting.outcomes[index]
@@ -1210,8 +1258,13 @@ async fn execute_inner(
     }
 
     if let Some(code) = failure {
-        settle_after_error(&mut accounting, origin);
         drop(swarm);
+        settle_after_error(
+            &mut accounting,
+            origin,
+            Duration::from_millis(plan.source.drain_timeout_ms),
+        )
+        .await;
         return finalize_report(
             &plan,
             plan_hash,
@@ -1224,8 +1277,13 @@ async fn execute_inner(
         && let Err(error) =
             drain_after_cancellation(&mut swarm, &plan, &mut accounting, origin).await
     {
-        settle_after_error(&mut accounting, origin);
         drop(swarm);
+        settle_after_error(
+            &mut accounting,
+            origin,
+            Duration::from_millis(plan.source.drain_timeout_ms),
+        )
+        .await;
         return finalize_report(
             &plan,
             plan_hash,
@@ -1259,7 +1317,21 @@ async fn execute(plan: ValidatedPlan, key: identity::Keypair, plan_hash: String)
     .await
 }
 
-fn reserve_output(path: &Path, plan: &ValidatedPlan, plan_hash: &str) -> AppResult<ReservedOutput> {
+fn same_file(path: &Path, device: u64, inode: u64) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.is_file() && metadata.dev() == device && metadata.ino() == inode
+    })
+}
+
+fn reserve_output_with<F>(
+    path: &Path,
+    plan: &ValidatedPlan,
+    plan_hash: &str,
+    write_marker: F,
+) -> AppResult<ReservedOutput>
+where
+    F: FnOnce(&mut File, &[u8]) -> io::Result<()>,
+{
     let owner_uid = effective_uid()?;
     let mut marker = serde_json::to_vec_pretty(&serde_json::json!({
         "schema": RESERVATION_SCHEMA,
@@ -1280,8 +1352,22 @@ fn reserve_output(path: &Path, plan: &ValidatedPlan, plan_hash: &str) -> AppResu
         Mode::RUSR | Mode::WUSR,
     )
     .map_err(|_| AppError("OUTPUT_CREATE"))?;
-    let mut file = File::from(descriptor);
-    let metadata = file.metadata().map_err(|_| AppError("OUTPUT_CREATE"))?;
+    let file = File::from(descriptor);
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(_) => {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(AppError("OUTPUT_CREATE"));
+        }
+    };
+    let mut output = UncommittedOutput {
+        file: Some(file),
+        path: path.to_path_buf(),
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        cleanup: true,
+    };
     if !metadata.is_file()
         || metadata.uid() != owner_uid
         || metadata.nlink() != 1
@@ -1289,10 +1375,57 @@ fn reserve_output(path: &Path, plan: &ValidatedPlan, plan_hash: &str) -> AppResu
     {
         return Err(AppError("OUTPUT_CREATE"));
     }
-    file.write_all(&marker)
-        .and_then(|_| file.sync_all())
+    write_marker(output.file_mut(), &marker)
+        .and_then(|_| output.file_mut().sync_all())
         .map_err(|_| AppError("OUTPUT_WRITE"))?;
-    Ok(ReservedOutput { file })
+    Ok(output.preserve())
+}
+
+fn reserve_output(path: &Path, plan: &ValidatedPlan, plan_hash: &str) -> AppResult<ReservedOutput> {
+    reserve_output_with(path, plan, plan_hash, |file, marker| file.write_all(marker))
+}
+
+fn create_staged_output(output: &ReservedOutput) -> AppResult<UncommittedOutput> {
+    let parent = output
+        .path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty());
+    let parent = parent.unwrap_or_else(|| Path::new("."));
+    for _ in 0..16 {
+        let suffix = OUTPUT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".cec-n02-report-{}-{suffix}", std::process::id()));
+        let descriptor = match open(
+            &path,
+            OFlags::WRONLY
+                | OFlags::CREATE
+                | OFlags::EXCL
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        ) {
+            Ok(descriptor) => descriptor,
+            Err(_) if path.exists() => continue,
+            Err(_) => return Err(AppError("OUTPUT_WRITE")),
+        };
+        let file = File::from(descriptor);
+        let metadata = match file.metadata() {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return Err(AppError("OUTPUT_WRITE"));
+            }
+        };
+        return Ok(UncommittedOutput {
+            file: Some(file),
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            cleanup: true,
+        });
+    }
+    Err(AppError("OUTPUT_WRITE"))
 }
 
 fn write_report(output: &mut ReservedOutput, report: &Report) -> AppResult<()> {
@@ -1301,13 +1434,84 @@ fn write_report(output: &mut ReservedOutput, report: &Report) -> AppResult<()> {
     if bytes.len() > MAX_OUTPUT_BYTES {
         return Err(AppError("OUTPUT_BOUNDS"));
     }
-    output
+    let owner_uid = effective_uid().map_err(|_| AppError("OUTPUT_WRITE"))?;
+    let mut staged = create_staged_output(output)?;
+    let metadata = staged
+        .file_mut()
+        .metadata()
+        .map_err(|_| AppError("OUTPUT_WRITE"))?;
+    if !metadata.is_file()
+        || metadata.uid() != owner_uid
+        || metadata.nlink() != 1
+        || metadata.permissions().mode() & 0o077 != 0
+    {
+        return Err(AppError("OUTPUT_WRITE"));
+    }
+    staged
+        .file_mut()
+        .write_all(&bytes)
+        .and_then(|_| staged.file_mut().sync_all())
+        .map_err(|_| AppError("OUTPUT_WRITE"))?;
+    let held = output
         .file
-        .rewind()
-        .and_then(|_| output.file.write_all(&bytes))
-        .and_then(|_| output.file.set_len(bytes.len() as u64))
-        .and_then(|_| output.file.sync_all())
+        .metadata()
+        .map_err(|_| AppError("OUTPUT_WRITE"))?;
+    if held.dev() != output.device
+        || held.ino() != output.inode
+        || !same_file(&output.path, output.device, output.inode)
+    {
+        return Err(AppError("OUTPUT_REPLACED"));
+    }
+    fs::rename(&staged.path, &output.path).map_err(|_| AppError("OUTPUT_WRITE"))?;
+    let parent = output
+        .path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
         .map_err(|_| AppError("OUTPUT_WRITE"))
+}
+
+fn write_result_line<W: Write>(writer: &mut W, report: &Report) -> AppResult<()> {
+    writeln!(
+        writer,
+        "N02_RESULT status={} error_code={} planned={} offered={} written={} completed={} refused={} timed_out={} cancelled={}",
+        report.status,
+        report.error_code.unwrap_or("NONE"),
+        report.counts.planned,
+        report.counts.offered,
+        report.counts.written,
+        report.counts.completed,
+        report.counts.refused,
+        report.counts.timed_out,
+        report.counts.cancelled
+    )
+    .and_then(|_| writer.flush())
+    .map_err(|_| AppError("OUTPUT_STDOUT"))
+}
+
+fn publish_report_with<W, F>(
+    output: &mut ReservedOutput,
+    report: &Report,
+    public_output: &mut W,
+    persist: F,
+) -> AppResult<()>
+where
+    W: Write,
+    F: FnOnce(&mut ReservedOutput, &Report) -> AppResult<()>,
+{
+    let public_result = write_result_line(public_output, report);
+    let persist_result = persist(output, report);
+    match (public_result, persist_result) {
+        (_, Err(error)) => Err(error),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+fn publish_report(output: &mut ReservedOutput, report: &Report) -> AppResult<()> {
+    publish_report_with(output, report, &mut io::stdout().lock(), write_report)
 }
 
 async fn run_with_executor<F, Fut>(
@@ -1331,19 +1535,7 @@ where
         "incomplete_error" => 2,
         _ => return Err(AppError("INTERNAL_STATUS")),
     };
-    write_report(&mut output, &report)?;
-    println!(
-        "N02_RESULT status={} error_code={} planned={} offered={} written={} completed={} refused={} timed_out={} cancelled={}",
-        report.status,
-        report.error_code.unwrap_or("NONE"),
-        report.counts.planned,
-        report.counts.offered,
-        report.counts.written,
-        report.counts.completed,
-        report.counts.refused,
-        report.counts.timed_out,
-        report.counts.cancelled
-    );
+    publish_report(&mut output, &report)?;
     Ok(exit)
 }
 
@@ -1374,10 +1566,7 @@ mod tests {
         collections::BTreeMap,
         fs::OpenOptions,
         os::unix::fs::{DirBuilderExt, OpenOptionsExt, symlink},
-        sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicU64, Ordering},
-        },
+        sync::{Arc, atomic::AtomicBool},
     };
     use tokio::time::timeout;
 
@@ -1528,6 +1717,162 @@ mod tests {
             read_opened_bounded(opened, 4, "TEST_READ").unwrap_err().0,
             "TEST_READ"
         );
+    }
+
+    #[test]
+    fn failed_reservation_marker_removes_created_output() {
+        let directory = TestDirectory::new("reservation-cleanup");
+        let sender = identity::Keypair::generate_ed25519();
+        let target = identity::Keypair::generate_ed25519();
+        let plan = validate_plan(
+            plan(
+                sender.public().to_peer_id(),
+                target.public().to_peer_id(),
+                "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
+            ),
+            loopback_snapshot(),
+        )
+        .unwrap();
+        let output = directory.0.join("result.json");
+        let error = reserve_output_with(&output, &plan, &"00".repeat(32), |file, _| {
+            file.write_all(b"{")?;
+            Err(io::Error::other("injected marker failure"))
+        })
+        .unwrap_err();
+        assert_eq!(error.0, "OUTPUT_WRITE");
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn final_output_failure_preserves_marker_and_public_census() {
+        let directory = TestDirectory::new("report-failure");
+        let sender = identity::Keypair::generate_ed25519();
+        let target = identity::Keypair::generate_ed25519();
+        let plan = validate_plan(
+            plan(
+                sender.public().to_peer_id(),
+                target.public().to_peer_id(),
+                "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
+            ),
+            loopback_snapshot(),
+        )
+        .unwrap();
+        let output_path = directory.0.join("result.json");
+        let plan_hash = "00".repeat(32);
+        let mut output = reserve_output(&output_path, &plan, &plan_hash).unwrap();
+        let marker = fs::read(&output_path).unwrap();
+        let origin = Instant::now();
+        let mut outcomes = planned_outcomes(&plan);
+        mark_remaining(
+            &mut HashMap::new(),
+            &mut outcomes,
+            origin,
+            "TEST_CANCELLED",
+            "TEST_CANCELLED_BEFORE_OFFER",
+        );
+        let report = finalize_report(
+            &plan,
+            plan_hash,
+            outcomes,
+            Lifecycle::Incomplete("TEST_OUTPUT_FAILURE"),
+            origin,
+        );
+        let mut public = Vec::new();
+        let error = publish_report_with(&mut output, &report, &mut public, |_, _| {
+            Err(AppError("OUTPUT_WRITE"))
+        })
+        .unwrap_err();
+        assert_eq!(error.0, "OUTPUT_WRITE");
+        assert_eq!(fs::read(output_path).unwrap(), marker);
+        let public = String::from_utf8(public).unwrap();
+        assert!(public.starts_with(
+            "N02_RESULT status=incomplete_error error_code=TEST_OUTPUT_FAILURE planned=12 offered=0 written=0"
+        ));
+    }
+
+    #[test]
+    fn staged_report_atomically_replaces_reservation_marker() {
+        let directory = TestDirectory::new("report-success");
+        let sender = identity::Keypair::generate_ed25519();
+        let target = identity::Keypair::generate_ed25519();
+        let plan = validate_plan(
+            plan(
+                sender.public().to_peer_id(),
+                target.public().to_peer_id(),
+                "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
+            ),
+            loopback_snapshot(),
+        )
+        .unwrap();
+        let output_path = directory.0.join("result.json");
+        let plan_hash = "00".repeat(32);
+        let mut output = reserve_output(&output_path, &plan, &plan_hash).unwrap();
+        let origin = Instant::now();
+        let mut outcomes = planned_outcomes(&plan);
+        mark_remaining(
+            &mut HashMap::new(),
+            &mut outcomes,
+            origin,
+            "TEST_CANCELLED",
+            "TEST_CANCELLED_BEFORE_OFFER",
+        );
+        let report = finalize_report(&plan, plan_hash, outcomes, Lifecycle::Cancelled, origin);
+        let mut public = Vec::new();
+        publish_report_with(&mut output, &report, &mut public, write_report).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(&output_path).unwrap()).unwrap();
+        assert_eq!(written["schema"], RESULT_SCHEMA);
+        assert_eq!(written["status"], "cancelled");
+        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn error_settlement_waits_for_late_closed_channel_notice() {
+        let sender = identity::Keypair::generate_ed25519();
+        let target = identity::Keypair::generate_ed25519();
+        let plan = validate_plan(
+            plan(
+                sender.public().to_peer_id(),
+                target.public().to_peer_id(),
+                "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
+            ),
+            loopback_snapshot(),
+        )
+        .unwrap();
+        let mut outcomes = planned_outcomes(&plan);
+        outcomes[0].offered = true;
+        outcomes[0].sender_offer_elapsed_ns = Some(1);
+        outcomes[0].terminal = Some(Terminal::Refused);
+        outcomes[0].code = Some("TEST_REFUSED");
+        outcomes[0].sender_terminal_elapsed_ns = Some(3);
+        let indexes = outcomes
+            .iter()
+            .enumerate()
+            .map(|(index, outcome)| (outcome.request_identity.clone(), index))
+            .collect::<HashMap<_, _>>();
+        let identity = outcomes[0].request_identity.clone();
+        let (written_tx, mut written_rx) = mpsc::channel(outcomes.len() + 1);
+        let sender = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            written_tx
+                .send(WrittenNotice {
+                    identity,
+                    local_flush_elapsed_ns: 2,
+                })
+                .await
+                .unwrap();
+        });
+        let mut pending = HashMap::new();
+        let mut accounting = Accounting {
+            written_rx: &mut written_rx,
+            indexes: &indexes,
+            pending: &mut pending,
+            outcomes: &mut outcomes,
+        };
+        settle_after_error(&mut accounting, Instant::now(), Duration::from_secs(1)).await;
+        sender.await.unwrap();
+        assert!(outcomes[0].written);
+        assert_eq!(outcomes[0].local_write_flush_elapsed_ns, Some(2));
     }
 
     #[test]
