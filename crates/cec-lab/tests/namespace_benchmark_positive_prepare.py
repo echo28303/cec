@@ -1,0 +1,220 @@
+"""Public positive-preparation component tests; no native process or private state."""
+import copy
+import importlib.util
+from pathlib import Path
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[3]
+SPEC = importlib.util.spec_from_file_location(
+    "positive_namespace_prepare", ROOT / "scripts/cec-namespace-benchmark-prepare.py"
+)
+P = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(P)
+
+
+def config():
+    return {
+        "schema": P.POSITIVE_CONFIG_SCHEMA,
+        "output_name": "native-n02-positive-public",
+        "limits": {
+            "max_frame": 1024, "max_inflight": 4, "max_per_peer": 2,
+            "request_timeout_ms": 100, "overall_deadline_ms": 5000,
+            "drain_timeout_ms": 100, "hold_ms": 100,
+        },
+        "resources": {
+            "cpus": list(range(12)), "memory_max_bytes": 32 * 1024**3,
+            "memory_swap_max_bytes": 0,
+        },
+    }
+
+
+def base_plan(root, support, positive):
+    keys = P.POSITIVE_REFS if positive else P.REFS
+    refs = {key: {"path": str(support / "evidence" / f"{key}.json"),
+                  "sha256": "a" * 64} for key in keys}
+    refs["freeze_producer"]["path"] = str(support / "evidence" / "freeze-producer.py")
+    value = {
+        "schema": P.POSITIVE_PLAN_SCHEMA if positive
+                  else "cec-namespace-benchmark-preparation-plan-v1",
+        "execution": P.POSITIVE_EXECUTION if positive else "sequential",
+        "kind": "real_wallet", "mode": "cec",
+        "run": str(root / ".local/runs/ironwood-n4-cec-n02-01"),
+        "run_id": "1" * 32, "manifest_sha256": "2" * 64,
+        "source_commit": "3" * 40, "controller_sha256": "4" * 64,
+        "self_sha256": "5" * 64, "name": "public-positive",
+        "destination": str(root / ".local/public-positive-input"),
+        "prepared_output": str(support / "evidence/public-positive-result.json"),
+        "initializer_label": "public-init", "initializer_cpus": "4-7",
+        "freeze_label": "public-freeze", "freeze_timeout": 120,
+        "freeze_cpus": "20-23", "references": refs,
+    }
+    if positive:
+        value["n02"] = config()
+    return value
+
+
+def sequential(plan, root):
+    reference = str(root / ".local/public-reference.json")
+    return {
+        "schema": "cec-ironwood-sequential-namespace-benchmark-v1",
+        "execution": "sequential", "name": plan["name"], "kind": "real_wallet",
+        "run_id": plan["run_id"], "manifest_sha256": plan["manifest_sha256"],
+        "workload": reference, "workload_sha256": "6" * 64,
+        "driver": reference, "driver_sha256": "7" * 64,
+        "driver_freeze": plan["references"]["driver_freeze"]["path"],
+        "driver_freeze_sha256": plan["references"]["driver_freeze"]["sha256"],
+        "network_freeze": plan["references"]["network_freeze"]["path"],
+        "network_freeze_sha256": plan["references"]["network_freeze"]["sha256"],
+        "cgroup_io_mode": "unavailable",
+        "time_image": {"path": str(root / ".local/bin/time"),
+                       "sha256": "8" * 64, "bytes": 4096},
+    }
+
+
+class PositivePreparation(unittest.TestCase):
+    def test_distinct_positive_plan_and_ordinary_plan_regression(self):
+        with tempfile.TemporaryDirectory(prefix="cec-public-positive-plan-") as temporary:
+            root = Path(temporary) / "repo"
+            support = Path(temporary) / "support"
+            (root / ".local/runs").mkdir(parents=True)
+            (support / "evidence").mkdir(parents=True)
+            positive = base_plan(root, support, True)
+            ordinary = base_plan(root, support, False)
+            with patch.object(P, "ROOT", root), patch.object(P, "SUPPORT", support):
+                P.plan_shape(positive)
+                P.plan_shape(ordinary)
+                for key, value in (("mode", "bft-control"), ("kind", "consensus_only"),
+                                   ("execution", "sequential")):
+                    changed = copy.deepcopy(positive)
+                    changed[key] = value
+                    with self.subTest(key=key), self.assertRaises(P.Refused):
+                        P.plan_shape(changed)
+                changed = copy.deepcopy(ordinary)
+                changed["n02"] = config()
+                with self.assertRaises(P.Refused):
+                    P.plan_shape(changed)
+                for key, value in (("cpus", [4, 5, 6, 7]), ("memory_max_bytes", 4*1024**3)):
+                    changed = copy.deepcopy(positive)
+                    changed['n02']['resources'][key] = value
+                    with self.subTest(resource=key), self.assertRaisesRegex(P.Refused, 'POSITIVE_SERVICE_RESOURCES'):
+                        P.plan_shape(changed)
+
+    def test_positive_projection_preserves_sequential_record(self):
+        with tempfile.TemporaryDirectory(prefix="cec-public-positive-record-") as temporary:
+            root = Path(temporary) / "repo"
+            support = Path(temporary) / "support"
+            plan = base_plan(root, support, True)
+            original = sequential(plan, root)
+            before = P.encoded(original)
+            authority = {"schema": P.POSITIVE_AUTHORITY_SCHEMA}
+            projected = P.positive_benchmark(original, plan["n02"], authority)
+            self.assertIs(projected["sequential"], original)
+            self.assertEqual(P.encoded(projected["sequential"]), before)
+            self.assertEqual(set(projected), {"schema", "sequential", "n02", "source_authority"})
+            self.assertEqual(projected["schema"], P.POSITIVE_BENCHMARK_SCHEMA)
+
+    def test_source_projection_and_reviewed_staged_helper_join(self):
+        with tempfile.TemporaryDirectory(prefix="cec-public-positive-authority-") as temporary:
+            root = Path(temporary) / "repo"
+            support = Path(temporary) / "support"
+            evidence = support / "evidence"
+            run = root / ".local/runs/ironwood-n4-cec-n02-01"
+            (run / "bin").mkdir(parents=True)
+            evidence.mkdir(parents=True)
+            plan = base_plan(root, support, True)
+
+            required = {
+                "crates/cec-node/examples/n02_malformed_pressure.rs",
+                "scripts/ironwood-concurrent-namespace.py",
+                "scripts/cec-namespace-benchmark-prepare.py",
+            }
+            paths = required | {f"public/source-{index}.txt" for index in range(21)}
+            self.assertEqual(len(paths), P.POSITIVE_SOURCE_COUNT)
+            full = {name: P.sha(("source:" + name).encode()) for name in paths}
+            build = {"source_commit": plan["source_commit"], "source_files": full,
+                     "source_archive": str(root / ".local/public-source.tar"),
+                     "source_archive_sha256": "9" * 64}
+            driver = {"git_head": plan["source_commit"], "source_sha256": dict(full)}
+            observer = {"path": str(root / ".local/bin/helper"), "sha256": "a" * 64}
+            network = {"source_sha256": dict(full), "binaries": {"helper": observer}}
+
+            helper = run / "bin/n02_malformed_pressure"
+            helper.write_bytes(b"\x7fELFpublic synthetic helper image\n")
+            helper.chmod(0o500)
+            compile_evidence = evidence / "public-compile-evidence.json"
+            compile_evidence.write_bytes(b'{"scope":"synthetic-public-fixture"}\n')
+            compile_ref = {"path": str(compile_evidence),
+                           "sha256": P.sha(compile_evidence.read_bytes())}
+            sidecar = {
+                "schema": P.POSITIVE_HELPER_SCHEMA, "state": "REVIEWED_LOCAL_BUILD",
+                "source_commit": plan["source_commit"],
+                "helper_source_sha256": full["crates/cec-node/examples/n02_malformed_pressure.rs"],
+                "binary": {"path": str(helper), "sha256": P.sha(helper.read_bytes())},
+                "build_freeze": plan["references"]["build_freeze"],
+                "network_freeze": plan["references"]["network_freeze"],
+                "compile_source_commit": "b" * 40,
+                "compile_helper_source_sha256": full["crates/cec-node/examples/n02_malformed_pressure.rs"],
+                "compile_evidence": compile_ref,
+            }
+            sidecar_path = Path(plan["references"]["n02_helper_sidecar"]["path"])
+            sidecar_path.write_bytes(P.encoded(sidecar))
+            plan["references"]["n02_helper_sidecar"]["sha256"] = P.sha(sidecar_path.read_bytes())
+            runtime = types.SimpleNamespace(positive_source_paths=lambda: set(paths))
+            reads = P.Reads()
+            try:
+                with patch.object(P, "ROOT", root), patch.object(P, "SUPPORT", support):
+                    authority = P.positive_authority(plan, build, driver, network, reads, runtime)
+                    self.assertEqual(authority["source_sha256"], full)
+                    self.assertEqual(set(authority["source_sha256"]), paths)
+                    self.assertEqual(authority["source_archive"], {
+                        "path": build["source_archive"], "sha256": build["source_archive_sha256"]})
+                    self.assertEqual(authority["helper_image"]["observer"], observer)
+                    self.assertNotEqual(authority["helper_image"]["sha256"], observer["sha256"])
+                    reads.recheck()
+            finally:
+                reads.close()
+
+            # Explicit synthetic mutations prove that no candidate state or
+            # changed compile-source binding can cross the preparation seam.
+            for key, value in (("state", "CANDIDATE_METADATA_JOIN"),
+                               ("compile_helper_source_sha256", "0" * 64)):
+                changed = copy.deepcopy(sidecar)
+                changed[key] = value
+                sidecar_path.write_bytes(P.encoded(changed))
+                plan["references"]["n02_helper_sidecar"]["sha256"] = P.sha(sidecar_path.read_bytes())
+                rejected = P.Reads()
+                try:
+                    with self.subTest(key=key), patch.object(P, "ROOT", root), \
+                            patch.object(P, "SUPPORT", support), self.assertRaisesRegex(
+                                P.Refused, "POSITIVE_HELPER_SOURCE"
+                            ):
+                        P.positive_authority(plan, build, driver, network, rejected, runtime)
+                finally:
+                    rejected.close()
+
+    def test_coordinator_cli_prefix_and_ordinary_argv_are_stable(self):
+        with tempfile.TemporaryDirectory(prefix="cec-public-positive-command-") as temporary:
+            root = Path(temporary) / "repo"
+            support = Path(temporary) / "support"
+            positive = base_plan(root, support, True)
+            ordinary = base_plan(root, support, False)
+            destination = Path(positive["destination"])
+            with patch.object(P, "ROOT", root):
+                positive_unit, positive_argv = P.command(positive, destination, b"input", b"benchmark")
+                ordinary_unit, ordinary_argv = P.command(ordinary, destination, b"input", b"benchmark")
+            controller = str(root / "scripts/ironwood-concurrent-namespace.py")
+            index = positive_argv.index(controller)
+            self.assertEqual(positive_argv[index + 1:index + 4],
+                             ["--n02-positive", "--input", str(destination / "input.json")])
+            self.assertNotIn("--n02-positive", ordinary_argv)
+            ordinary_index = ordinary_argv.index(controller)
+            self.assertEqual(ordinary_argv[ordinary_index + 1], "--input")
+            self.assertEqual(positive_unit, ordinary_unit)
+
+
+if __name__ == "__main__":
+    unittest.main()

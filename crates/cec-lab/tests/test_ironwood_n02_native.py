@@ -32,7 +32,7 @@ def contract():
             "plan": str(run / "evidence/native-n02/plan.json"), "plan_sha256": "9" * 64,
             "result": str(run / "evidence/native-n02/result.json"),
             "transport_key": str(run / "validators/v003/transport-key.bin"),
-            "unit": "cec-ironwood-n02-component.service"},
+            "unit": "cec-bench-concurrent-n02-component.service"},
         "sender": {"operator_id": "v003", "peer_id": peer_a},
         "target": {"operator_id": "v001", "peer_id": peer_b,
             "engine_node_id": "e" * 40,
@@ -43,7 +43,7 @@ def contract():
         "limits": {"max_frame": 65536, "max_inflight": 32, "max_per_peer": 4,
             "request_timeout_ms": 1000, "overall_deadline_ms": 15000,
             "drain_timeout_ms": 1000, "hold_ms": 5000},
-        "resources": {"cpus": [16, 17, 18, 19], "memory_max_bytes": 16 * 1024**3,
+        "resources": {"cpus": list(range(12)), "memory_max_bytes": 32 * 1024**3,
                       "memory_swap_max_bytes": 0}}
 
 
@@ -72,6 +72,7 @@ def report(value=None):
 
 class FakeRun:
     def __init__(self, value):
+        self.path = Path(value["run"])
         self.manifest_hash = value["manifest_sha256"]
         self.manifest = {"run_id": value["run_id"], "sentinel_sha256": value["sentinel_sha256"],
             "config_hash_hex": value["config_hash_hex"], "profile_id_hex": value["profile_id_hex"],
@@ -96,7 +97,199 @@ class FakeRun:
         return {"ready": True}
 
 
+def generated(value):
+    return {"validators": [{"operator_id": f"v00{i}", "libp2p_peer_id":
+        value["sender"]["peer_id"] if i == 3 else value["target"]["peer_id"] if i == 1
+        else "12D3KooW" + chr(67 + i) * 44,
+        "engine_node_id": value["target"]["engine_node_id"] if i == 1 else str(i + 1) * 40}
+        for i in range(4)]}
+
+
+class FakeFreshRun(FakeRun):
+    def __init__(self, value, events):
+        super().__init__(value)
+        self.rows = []
+        self.events = events
+        self.stopped = False
+
+    def start(self):
+        self.events.append("run.start")
+        for i in range(4):
+            operator = f"v00{i}"
+            for kind in ("engine", "node"):
+                current = self.latest(self.rows, operator, kind) if any(
+                    row["operator"] == operator and row["kind"] == kind for row in self.rows) else None
+                if current is None or not self.check_process(current):
+                    row = {"operator": operator, "kind": kind, "terminal": None}
+                    if kind == "engine" and current is not None:
+                        row["native_signing_state_before"] = current["native_signing_state_after_stop"]
+                    self.rows.append(row)
+        return self.status()
+
+    def status(self):
+        nodes = []
+        for i in range(4):
+            operator = f"v00{i}"
+            active = {kind: any(row["operator"] == operator and row["kind"] == kind
+                                and self.check_process(row) for row in self.rows)
+                      for kind in ("node", "engine")}
+            nodes.append({"operator_id": operator, "processes": active,
+                "health": {"ready": True, "signing_halted": False, "height": 3}
+                if all(active.values()) else None})
+        return {"schema": "cec-lab-status-v0", "run_id": self.manifest["run_id"],
+                "config_hash_hex": self.manifest["config_hash_hex"],
+                "ready": all(row["health"] is not None for row in nodes), "nodes": nodes}
+
+    def verify(self):
+        self.events.append("run.verify")
+        return {"status": "PASS", "height": 3, "validators": 4,
+                "verified": {"state_hash_hex": "a" * 64},
+                "commands": [{"exit_code": 0} for _ in range(4)],
+                "evidence": "evidence/public-synthetic-replay"}
+
+    def stop(self):
+        self.events.append("run.stop")
+        for row in self.rows:
+            if self.check_process(row):
+                self.terminate(row)
+        self.stopped = True
+        return {"status": "STOPPED", "run_id": self.manifest["run_id"],
+                "process_records": len(self.rows), "history_preserved": True}
+
+
+class FakeLaunch:
+    def __init__(self, value, events):
+        self.events, self.closed = events, False
+        self.handshake_change = None
+        self.expected = {"net_inode": value["target"]["expected_netns_inode"],
+            "user_inode": value["target"]["expected_userns_inode"],
+            "executable_sha256": value["binaries"]["helper"],
+            "argv": N.helper_argv(value)}
+
+    def wait_exec(self, _child, timeout=10):
+        self.events.append(("launch.wait_exec", timeout))
+        value = {"status": "READY_TO_EXEC", "pid": _child.pid,
+            "start_ticks": 99, "net_inode": self.expected["net_inode"],
+            "user_inode": self.expected["user_inode"],
+            "image": {"device": 2, "inode": 3,
+                      "sha256": self.expected["executable_sha256"]}}
+        if self.handshake_change:
+            self.handshake_change(value)
+        return value
+
+    def close(self):
+        self.events.append("launch.close")
+        self.closed = True
+
+
+class FakePositiveDriver:
+    def __init__(self, value, events):
+        self.value, self.events = value, events
+        self.preparation_change = None
+        self.snapshot_change = None
+        self.payment_change = None
+        self.skip_during = False
+        self.child = types.SimpleNamespace(pid=1234, returncode=None)
+
+    def prepare(self, _run, _launch, _contract, _deadline):
+        self.events.append("driver.prepare")
+        value = {"schema": N.POSITIVE_PREPARATION_SCHEMA,
+            "run_id": self.value["run_id"],
+            "manifest_sha256": self.value["manifest_sha256"],
+            "sentinel_sha256": self.value["sentinel_sha256"],
+            "config_hash_hex": self.value["config_hash_hex"],
+            "profile_id_hex": self.value["profile_id_hex"],
+            "sources": copy.deepcopy(self.value["sources"]),
+            "binaries": copy.deepcopy(self.value["binaries"]),
+            "launch": {"kind": "existing_namespace_launch",
+                "net_inode": self.value["target"]["expected_netns_inode"],
+                "user_inode": self.value["target"]["expected_userns_inode"]}}
+        if self.preparation_change:
+            self.preparation_change(value)
+        return value
+
+    def start(self, _run, _launch, _deadline):
+        self.events.append("driver.start")
+        return {"child": self.child, "ownership": {"schema": N.POSITIVE_CHILD_SCHEMA,
+                "pid": self.child.pid, "start_ticks": 99, "retained": True}}
+
+    def snapshot(self, run, _child, phase, _deadline):
+        self.events.append("driver.snapshot." + phase)
+        value = {"schema": N.POSITIVE_SNAPSHOT_SCHEMA, "phase": phase,
+            "run_id": self.value["run_id"], "config_hash_hex": self.value["config_hash_hex"],
+            "profile_id_hex": self.value["profile_id_hex"], "status": run.status(),
+            "receiver_metrics": {"transport": {"logical_frame_bytes_sent": 1,
+                "logical_frame_bytes_received": 2, "rejected": 0,
+                "scope": "CEC frame attempts; excludes native engine,TCP,Noise,Yamux"},
+                "storage": {"context": {"run_id": self.value["run_id"], "mode": "cec",
+                    "network_id_hex": self.value["context"]["network_hex"],
+                    "config_hash_hex": self.value["config_hash_hex"],
+                    "profile_id_hex": self.value["profile_id_hex"],
+                    "transport_peer_id": self.value["target"]["peer_id"],
+                    "native_engine_node_id": self.value["target"]["engine_node_id"]}}},
+            "queues": {"pending": 0, "per_peer": 0, "verification": 0},
+            "resources": {"rss_bytes": 1024, "fd_count": 4, "threads": 2,
+                          "sockets": 1, "cgroup_memory_current_bytes": 2048}}
+        if self.snapshot_change:
+            self.snapshot_change(value, phase)
+        return value
+
+    def drive_valid(self, _run, _child, observe, _deadline):
+        self.events.append("driver.drive.begin")
+        if not self.skip_during:
+            observe()
+        self.events.append("driver.drive.end")
+        value = {"schema": N.POSITIVE_PAYMENT_SCHEMA, "run_id": self.value["run_id"],
+            "config_hash_hex": self.value["config_hash_hex"],
+            "profile_id_hex": self.value["profile_id_hex"], "validation": "VALID",
+            "ordinary_payment": True, "payment_tx_id_hex": "a" * 64,
+            "respend_tx_id_hex": "b" * 64, "payment_committed_height": 2,
+            "recipient_verified_height": 2, "respend_committed_height": 3,
+            "received_output_respended": True, "during_observations": 1}
+        if self.payment_change:
+            self.payment_change(value)
+        return value
+
+    def stop(self, child, _deadline):
+        self.events.append("driver.stop")
+        child.returncode = 0
+        return {"schema": N.POSITIVE_STOP_SCHEMA, "pid": child.pid, "start_ticks": 99,
+                "exit_code": 0, "drained": True, "descendants_remaining": 0}
+
+    def close(self, _deadline):
+        self.events.append("driver.close")
+        return {"schema": N.POSITIVE_CLOSE_SCHEMA, "owned_children_remaining": 0}
+
+
 class N02OrchestrationComponent(unittest.TestCase):
+    def test_v2_uses_one_bounded_declared_service_budget(self):
+        value = contract()
+        self.assertIs(N.validate_contract(value), value)
+        self.assertEqual(value["resources"]["cpus"], list(range(12)))
+        changes = [lambda v: v["resources"].update(cpus=[]),
+            lambda v: v["resources"].update(cpus=[0, 0]),
+            lambda v: v["resources"].update(cpus=list(range(13))),
+            lambda v: v["resources"].update(cpus=[True]),
+            lambda v: v["resources"].update(memory_max_bytes=True),
+            lambda v: v["resources"].update(memory_max_bytes=33 * 1024**3),
+            lambda v: v["resources"].update(memory_swap_max_bytes=1)]
+        for change in changes:
+            with self.subTest(change=changes.index(change)):
+                altered = copy.deepcopy(value)
+                change(altered)
+                with self.assertRaises(N.Failure):
+                    N.validate_contract(altered)
+
+    def test_old_helper_service_contract_is_not_the_active_runtime(self):
+        value = contract()
+        value["schema"] = "cec-ironwood-n02-native-contract-v1"
+        with self.assertRaises(N.Failure):
+            N.validate_contract(value)
+        value = contract()
+        value["helper"]["unit"] = "cec-ironwood-n02-component.service"
+        with self.assertRaises(N.Failure):
+            N.validate_contract(value)
+
     def test_exact_contract_builds_only_fixed_helper_plan_and_argv(self):
         value = contract()
         self.assertIs(N.validate_contract(value), value)
@@ -119,7 +312,7 @@ class N02OrchestrationComponent(unittest.TestCase):
 
     def test_helper_source_resource_and_pressure_bounds_are_exact(self):
         changes = [lambda v: v["sources"].update({N.HELPER_SOURCE: "0" * 64}),
-            lambda v: v["resources"].update(cpus=[12, 13, 14, 15]),
+            lambda v: v["resources"].update(cpus=[4096]),
             lambda v: v["limits"].update(max_frame=16 * 1024 * 1024, max_per_peer=4),
             lambda v: v["limits"].update(overall_deadline_ms=1000)]
         for change in changes:
@@ -245,6 +438,99 @@ class N02OrchestrationComponent(unittest.TestCase):
         self.assertIs(N.validate_receiver_metrics(metrics, value), metrics)
         metrics["storage"]["context"]["transport_peer_id"] = value["sender"]["peer_id"]
         with self.assertRaises(N.Failure): N.validate_receiver_metrics(metrics, value)
+
+    def positive_fixture(self):
+        value, events = contract(), []
+        run = FakeFreshRun(value, events)
+        launch = FakeLaunch(value, events)
+        driver = FakePositiveDriver(value, events)
+        controller = N.PositiveNativeController(value, run, generated(value), launch, driver)
+        return value, events, run, launch, driver, controller
+
+    def test_positive_controller_joins_fresh_run_valid_payment_restart_replay_and_closeout(self):
+        value, events, run, launch, _driver, controller = self.positive_fixture()
+        result = controller.execute()
+        self.assertEqual(result["schema"], N.POSITIVE_RESULT_SCHEMA)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["run_id"], value["run_id"])
+        self.assertEqual([row["phase"] for row in result["snapshots"]],
+                         ["before", "during", "after"])
+        self.assertEqual(result["payment"]["validation"], "VALID")
+        self.assertTrue(result["payment"]["received_output_respended"])
+        self.assertEqual(result["signed_replay"]["validators"], 4)
+        self.assertEqual(result["mixed_traffic_native_acceptance"], "NOT_RUN")
+        self.assertTrue(run.stopped and launch.closed)
+        self.assertLess(events.index("driver.start"), events.index(("launch.wait_exec", 10)))
+        self.assertLess(events.index(("launch.wait_exec", 10)),
+                        events.index("driver.snapshot.before"))
+        self.assertLess(events.index("driver.stop"), events.index("driver.close"))
+        self.assertLess(events.index("driver.close"), events.index("launch.close"))
+        self.assertLess(events.index("launch.close"), events.index("run.verify"))
+        self.assertLess(events.index("run.verify"), events.index("run.stop"))
+
+    def test_positive_controller_refuses_nonfresh_run_before_preparation(self):
+        _value, events, run, launch, _driver, controller = self.positive_fixture()
+        run.rows.append({"operator": "v000", "kind": "node", "terminal": "STOPPED"})
+        with self.assertRaisesRegex(N.Failure, "^N02_FRESH_RUN_REQUIRED$"):
+            controller.execute()
+        self.assertEqual(events, ["driver.close", "launch.close"])
+        self.assertFalse(run.stopped)
+        self.assertTrue(launch.closed)
+
+    def test_positive_controller_refuses_mismatched_existing_launch_handle(self):
+        value, events = contract(), []
+        run, launch = FakeFreshRun(value, events), FakeLaunch(value, events)
+        launch.expected["executable_sha256"] = "f" * 64
+        with self.assertRaisesRegex(N.Failure, "^N02_EXISTING_LAUNCH_BINDING$"):
+            N.PositiveNativeController(value, run, generated(value), launch,
+                                       FakePositiveDriver(value, events))
+
+    def test_positive_controller_refuses_unbound_frozen_preparation(self):
+        _value, events, run, launch, driver, controller = self.positive_fixture()
+        driver.preparation_change = lambda value: value.update(manifest_sha256="f" * 64)
+        with self.assertRaisesRegex(N.Failure, "^N02_POSITIVE_PREPARATION_BINDING$"):
+            controller.execute()
+        self.assertEqual(events, ["driver.prepare", "driver.close", "launch.close"])
+        self.assertFalse(run.stopped)
+
+    def test_positive_controller_handshake_failure_still_stops_retained_child(self):
+        _value, events, run, launch, _driver, controller = self.positive_fixture()
+        launch.handshake_change = lambda value: value["image"].update(sha256="f" * 64)
+        with self.assertRaisesRegex(N.Failure, "^N02_LAUNCH_HANDSHAKE_BINDING$"):
+            controller.execute()
+        self.assertIn("driver.stop", events)
+        self.assertTrue(run.stopped and launch.closed)
+
+    def test_positive_controller_failure_still_stops_child_restarts_sender_and_stops_run(self):
+        _value, events, run, launch, driver, controller = self.positive_fixture()
+        def change(snapshot, phase):
+            if phase == "during":
+                snapshot["queues"]["pending"] = 33
+        driver.snapshot_change = change
+        with self.assertRaisesRegex(N.Failure, "^N02_POSITIVE_QUEUE_BOUND$"):
+            controller.execute()
+        self.assertTrue(run.stopped and launch.closed)
+        self.assertIn("driver.stop", events)
+        self.assertLess(events.index("driver.stop"), events.index("driver.close"))
+        self.assertLess(events.index("launch.close"), events.index("run.stop"))
+        self.assertEqual(events.count("run.start"), 2)
+
+    def test_positive_controller_requires_callback_during_valid_payment(self):
+        _value, events, run, _launch, driver, controller = self.positive_fixture()
+        driver.skip_during = True
+        with self.assertRaisesRegex(N.Failure, "^N02_DURING_OBSERVATION_MISSING$"):
+            controller.execute()
+        self.assertTrue(run.stopped)
+        self.assertNotIn("driver.snapshot.during", events)
+        self.assertIn("driver.stop", events)
+
+    def test_positive_controller_rejects_nonvalid_or_nonrespent_payment(self):
+        _value, _events, run, _launch, driver, controller = self.positive_fixture()
+        driver.payment_change = lambda value: value.update(
+            validation="UNKNOWN", received_output_respended=False)
+        with self.assertRaisesRegex(N.Failure, "^N02_POSITIVE_PAYMENT_BINDING$"):
+            controller.execute()
+        self.assertTrue(run.stopped)
 
 
 if __name__ == "__main__":

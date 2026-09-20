@@ -37,6 +37,15 @@ ZERO = {'max_bytes': 0, 'current_bytes': 0, 'peak_bytes': 0,
         'events': {'high': 0, 'max': 0, 'fail': 0}}
 REFS = {'initializer', 'initializer_plan', 'freeze_command', 'freeze_producer',
         'build_freeze', 'driver_freeze', 'network_freeze', 'workload'}
+POSITIVE_PLAN_SCHEMA = 'cec-namespace-benchmark-positive-preparation-plan-v1'
+POSITIVE_EXECUTION = 'n02-positive'
+POSITIVE_REFS = REFS | {'n02_helper_sidecar'}
+POSITIVE_BENCHMARK_SCHEMA = 'cec-ironwood-n02-positive-namespace-benchmark-v1'
+POSITIVE_AUTHORITY_SCHEMA = 'cec-ironwood-n02-positive-source-authority-v1'
+POSITIVE_CONFIG_SCHEMA = 'cec-ironwood-n02-positive-config-v1'
+POSITIVE_HELPER_SCHEMA = 'cec-n02-helper-runtime-image-v1'
+POSITIVE_HELPER_ROLE = 'n02_test_only_malformed_pressure'
+POSITIVE_SOURCE_COUNT = 24
 
 
 class Refused(Exception):
@@ -178,14 +187,24 @@ def zero_swap():
 
 
 def plan_shape(p):
-    fields(p, {'schema', 'execution', 'kind', 'mode', 'run', 'run_id', 'manifest_sha256',
-               'source_commit', 'controller_sha256', 'self_sha256', 'name', 'destination',
-               'prepared_output', 'initializer_label', 'initializer_cpus', 'freeze_label',
-               'freeze_timeout', 'freeze_cpus', 'references'})
-    need(p['schema'] == 'cec-namespace-benchmark-preparation-plan-v1', 'PLAN_SCHEMA')
-    need(p['execution'] in ('concurrent', 'sequential') and p['kind'] in ('real_wallet', 'consensus_only')
-         and (p['execution'] != 'sequential' or p['kind'] == 'real_wallet'), 'EXECUTION_KIND')
-    need(p['mode'] in ('cec', 'bft-control'), 'MODE')
+    common = {'schema', 'execution', 'kind', 'mode', 'run', 'run_id', 'manifest_sha256',
+              'source_commit', 'controller_sha256', 'self_sha256', 'name', 'destination',
+              'prepared_output', 'initializer_label', 'initializer_cpus', 'freeze_label',
+              'freeze_timeout', 'freeze_cpus', 'references'}
+    positive = p.get('schema') == POSITIVE_PLAN_SCHEMA
+    fields(p, common | ({'n02'} if positive else set()))
+    if positive:
+        need(p['execution'] == POSITIVE_EXECUTION and p['kind'] == 'real_wallet', 'EXECUTION_KIND')
+        need(p['mode'] == 'cec', 'MODE')
+        positive_config(p['n02'])
+        need(p['n02']['resources'] == {'cpus': list(range(12)),
+             'memory_max_bytes': 32*1024**3, 'memory_swap_max_bytes': 0},
+             'POSITIVE_SERVICE_RESOURCES')
+    else:
+        need(p['schema'] == 'cec-namespace-benchmark-preparation-plan-v1', 'PLAN_SCHEMA')
+        need(p['execution'] in ('concurrent', 'sequential') and p['kind'] in ('real_wallet', 'consensus_only')
+             and (p['execution'] != 'sequential' or p['kind'] == 'real_wallet'), 'EXECUTION_KIND')
+        need(p['mode'] in ('cec', 'bft-control'), 'MODE')
     for k in ('manifest_sha256', 'controller_sha256', 'self_sha256'):
         digest(p[k])
     need(type(p['run_id']) is str and re.fullmatch('[a-f0-9]{32}', p['run_id']), 'RUN_ID')
@@ -198,15 +217,49 @@ def plan_shape(p):
     dest = under(p['destination'], ROOT / '.local', True)
     out = under(p['prepared_output'], SUPPORT / 'evidence')
     need(dest != run.parent and dest.name not in ('runs', 'bin') and out.suffix == '.json', 'OUTPUT_SCOPE')
-    fields(p['references'], REFS)
+    fields(p['references'], POSITIVE_REFS if positive else REFS)
     for v in p['references'].values():
         fields(v, {'path', 'sha256'})
         under(v['path'], SUPPORT / 'evidence')
         digest(v['sha256'])
     need(Path(p['references']['freeze_producer']['path']).suffix == '.py', 'FREEZE_PRODUCER_PATH')
-    need(len({v['path'] for v in p['references'].values()}) == len(REFS)
+    need(len({v['path'] for v in p['references'].values()}) == len(POSITIVE_REFS if positive else REFS)
          and p['prepared_output'] not in {v['path'] for v in p['references'].values()}, 'REFERENCE_ALIAS')
     return run, dest, out
+
+
+def integer(v, low, high):
+    return type(v) is int and low <= v <= high
+
+
+def positive_config(value):
+    fields(value, {'schema', 'output_name', 'limits', 'resources'})
+    need(value['schema'] == POSITIVE_CONFIG_SCHEMA
+         and type(value['output_name']) is str
+         and re.fullmatch('native-n02-positive-[a-z0-9][a-z0-9-]{0,31}', value['output_name']),
+         'POSITIVE_CONFIG')
+    limits = value['limits']
+    fields(limits, {'max_frame', 'max_inflight', 'max_per_peer', 'request_timeout_ms',
+                    'overall_deadline_ms', 'drain_timeout_ms', 'hold_ms'})
+    need(integer(limits['max_frame'], 83, 16*1024**2)
+         and integer(limits['max_inflight'], 1, 2**31-1)
+         and integer(limits['max_per_peer'], 1, limits['max_inflight'])
+         and integer(limits['request_timeout_ms'], 100, 120000)
+         and integer(limits['drain_timeout_ms'], 1, 10000)
+         and integer(limits['hold_ms'], limits['request_timeout_ms'], 120000)
+         and integer(limits['overall_deadline_ms'],
+                     limits['request_timeout_ms']*12 + limits['drain_timeout_ms'], 300000)
+         and min(4, limits['max_per_peer'])*limits['max_frame'] <= 32*1024**2,
+         'POSITIVE_LIMITS')
+    resources = value['resources']
+    fields(resources, {'cpus', 'memory_max_bytes', 'memory_swap_max_bytes'})
+    cpus = resources['cpus']
+    need(type(cpus) is list and 1 <= len(cpus) <= 12
+         and all(integer(cpu, 0, 4095) for cpu in cpus) and cpus == sorted(set(cpus))
+         and integer(resources['memory_max_bytes'], 1024**3, 32*1024**3)
+         and resources['memory_swap_max_bytes'] == 0
+         and type(resources['memory_swap_max_bytes']) is int, 'POSITIVE_RESOURCES')
+    return value
 
 
 def closed(raw, log, cpus, memory):
@@ -260,7 +313,7 @@ def image_layout(p, build, driver, network):
         row = network['binaries'][role]
         fields(row, {'path', 'sha256'}); digest(row['sha256'])
         need(row['path'] == str(root/'bin'/leaf), 'NETWORK_IMAGE_PATH')
-    name = 'end_to_end' if p['execution'] == 'sequential' else 'concurrent_load'
+    name = 'end_to_end' if p['execution'] in ('sequential', POSITIVE_EXECUTION) else 'concurrent_load'
     need(type(driver.get('binaries')) is dict and set(driver['binaries']) == {'driver','test_harness'}, 'DRIVER_IMAGES')
     for role, leaf in [('driver',name),('test_harness',name+'_tests')]:
         row = driver['binaries'][role]
@@ -286,6 +339,80 @@ def source_join(p, build, driver, network, reads):
          {'Cargo.lock', 'artifacts/crypto-lock.json', 'artifacts/crypto-profile.json', 'artifacts/verification-key.bin'}, 'PROFILE_FIELDS')
     for name, pin in network['profile'].items():
         need(maps[0].get(name) == driver['profile'].get(name) == pin, 'PROFILE_JOIN')
+
+
+def reference(value):
+    fields(value, {'path', 'sha256'})
+    path(value['path']); digest(value['sha256'])
+    return value
+
+
+def positive_authority(p, build, driver, network, reads, runtime):
+    """Construct only the externally authenticated positive source projection."""
+    need(callable(getattr(runtime, 'positive_source_paths', None)), 'POSITIVE_RUNTIME_INTERFACE')
+    selected_paths = runtime.positive_source_paths()
+    need(type(selected_paths) is set and len(selected_paths) == POSITIVE_SOURCE_COUNT
+         and all(type(name) is str and not name.startswith('/')
+                 and all(part not in ('', '.', '..') for part in name.split('/'))
+                 for name in selected_paths), 'POSITIVE_SOURCE_PATHS')
+    full = build['source_files']
+    need(full == driver['source_sha256'] == network['source_sha256'], 'POSITIVE_FULL_SOURCE_JOIN')
+    selected = {name: digest(full.get(name)) for name in selected_paths}
+    sidecar_ref = reference(p['references']['n02_helper_sidecar'])
+    sidecar = parsed(reads.read(path(sidecar_ref['path']), 8*1024**2, sidecar_ref['sha256']))
+    fields(sidecar, {'schema', 'state', 'source_commit', 'helper_source_sha256', 'binary',
+                     'build_freeze', 'network_freeze', 'compile_source_commit',
+                     'compile_helper_source_sha256', 'compile_evidence'})
+    helper_source = 'crates/cec-node/examples/n02_malformed_pressure.rs'
+    need(sidecar['schema'] == POSITIVE_HELPER_SCHEMA
+         and sidecar['state'] == 'REVIEWED_LOCAL_BUILD'
+         and sidecar['source_commit'] == p['source_commit']
+         and type(sidecar['compile_source_commit']) is str
+         and re.fullmatch('[a-f0-9]{40}', sidecar['compile_source_commit'])
+         and sidecar['helper_source_sha256'] == selected.get(helper_source)
+         and sidecar['compile_helper_source_sha256'] == selected.get(helper_source),
+         'POSITIVE_HELPER_SOURCE')
+    need(sidecar['build_freeze'] == p['references']['build_freeze']
+         and sidecar['network_freeze'] == p['references']['network_freeze'],
+         'POSITIVE_HELPER_FREEZES')
+    compile_ref = reference(sidecar['compile_evidence'])
+    reads.read(under(compile_ref['path'], SUPPORT/'evidence'), 8*1024**2, compile_ref['sha256'])
+    binary = sidecar['binary']; fields(binary, {'path', 'sha256'})
+    helper_path = path(binary['path'])
+    need(helper_path == Path(p['run'])/'bin/n02_malformed_pressure', 'POSITIVE_HELPER_PATH')
+    helper_raw = reads.read(helper_path, 64*1024**2, digest(binary['sha256']), True)
+    helper_fd = open_path(helper_path)
+    try:
+        metadata = os.fstat(helper_fd)
+        need(helper_raw.startswith(b'\x7fELF') and stat.S_IMODE(metadata.st_mode) == 0o500
+             and metadata.st_uid == os.getuid() and metadata.st_nlink == 1,
+             'POSITIVE_HELPER_IMAGE')
+    finally:
+        os.close(helper_fd)
+    observer = network.get('binaries', {}).get('helper')
+    need(type(observer) is dict and set(observer) == {'path', 'sha256'}
+         and observer['sha256'] != binary['sha256'], 'POSITIVE_OBSERVER_DISTINCT')
+    archive = {'path': build['source_archive'], 'sha256': build['source_archive_sha256']}
+    return {'schema':POSITIVE_AUTHORITY_SCHEMA, 'source_commit':p['source_commit'],
+            'build':p['references']['build_freeze'], 'source_archive':archive,
+            'network':p['references']['network_freeze'], 'driver':p['references']['driver_freeze'],
+            'source_sha256':selected, 'helper_image':{'role':POSITIVE_HELPER_ROLE,
+            **binary, 'sidecar':sidecar_ref, 'observer':observer}}
+
+
+def positive_benchmark(sequential, config, authority):
+    fields(sequential, {'schema', 'execution', 'name', 'kind', 'run_id', 'manifest_sha256',
+                        'workload', 'workload_sha256', 'driver', 'driver_sha256',
+                        'driver_freeze', 'driver_freeze_sha256', 'network_freeze',
+                        'network_freeze_sha256', 'cgroup_io_mode', 'time_image'})
+    need(sequential['schema'] == 'cec-ironwood-sequential-namespace-benchmark-v1'
+         and sequential['execution'] == 'sequential' and sequential['kind'] == 'real_wallet',
+         'POSITIVE_SEQUENTIAL')
+    positive_config(config)
+    need(type(authority) is dict and authority.get('schema') == POSITIVE_AUTHORITY_SCHEMA,
+         'POSITIVE_AUTHORITY')
+    return {'schema':POSITIVE_BENCHMARK_SCHEMA, 'sequential':sequential,
+            'n02':config, 'source_authority':authority}
 
 
 def pristine(run, contract):
@@ -351,6 +478,7 @@ def command(p, dest, input_raw, bench_raw):
             '--property=RuntimeMaxSec=1250', '--property=TimeoutStopSec=45', '--property=KillMode=control-group',
             '--property=SendSIGKILL=yes', '--setenv=RAYON_NUM_THREADS=2', '--setenv=GOMAXPROCS=1',
             str(dest/'bin/python'), '-I', '-B', str(ROOT/'scripts/ironwood-concurrent-namespace.py'),
+            *(['--n02-positive'] if p['execution'] == POSITIVE_EXECUTION else []),
             '--input', str(dest/'input.json'), '--input-sha256', sha(input_raw), '--source-sha256', p['controller_sha256'],
             '--benchmark', str(dest/'benchmark.json'), '--benchmark-sha256', sha(bench_raw)]
     return unit, argv
@@ -394,7 +522,7 @@ def execute(plan_path, pin):
         # here. This is not proof that arbitrary exit0 Python performed a review.
         K, contract = load_runtime(reads, p)
         S, B, V = K.S, K.B, K.V
-        if p['execution'] == 'sequential':
+        if p['execution'] in ('sequential', POSITIVE_EXECUTION):
             V.validate_driver_build(driver, B); schedule = V.validate_workload(workload)
         else:
             B.validate_driver_build(driver); schedule = B.validate_workload(workload)
@@ -444,7 +572,7 @@ def execute(plan_path, pin):
             reads.read(run/'bin/cec-scenarios.py', 8*1024**2, scenario_sha, True)
             run_view = types.SimpleNamespace(path=run, manifest=manifest,
                 binary=lambda role: str(run/manifest['binaries'][role]['file']))
-            if p['execution'] == 'sequential':
+            if p['execution'] in ('sequential', POSITIVE_EXECUTION):
                 V.load_freezes(args, run_view, B)
             else:
                 B.load_freezes(args, run_view, schedule['schema'])
@@ -473,10 +601,16 @@ def execute(plan_path, pin):
                 'driver_sha256':driver['binaries']['driver']['sha256'], 'driver_freeze':str(args.driver_freeze),
                 'driver_freeze_sha256':args.driver_freeze_sha256, 'network_freeze':str(args.network_freeze),
                 'network_freeze_sha256':args.network_freeze_sha256, 'cgroup_io_mode':'unavailable', 'time_image':tools['time']}
-            if p['execution'] == 'sequential':
+            if p['execution'] in ('sequential', POSITIVE_EXECUTION):
                 bench.update(schema='cec-ironwood-sequential-namespace-benchmark-v1', execution='sequential')
+            if p['execution'] == POSITIVE_EXECUTION:
+                authority = positive_authority(p, build, driver, network, reads, K)
+                bench = positive_benchmark(bench, p['n02'], authority)
             input_raw, bench_raw = S.encoded(value), S.encoded(bench)
-            K.benchmark(bench_raw, {'input':value})
+            if p['execution'] == POSITIVE_EXECUTION:
+                K.positive_benchmark(bench_raw, {'input':value})
+            else:
+                K.benchmark(bench_raw, {'input':value})
             public_profile = S.mod('lab').profile_artifact_hashes(ROOT/'artifacts', ROOT/'Cargo.lock')
             S.profile_shape(profile, public_profile, S.PINS['cec-lab'])
             for name in S.PROFILE_FILES:

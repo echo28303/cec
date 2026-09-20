@@ -43,6 +43,13 @@ FINAL_WORK_RESERVE_NS = 200 * 10**9
 SNAPSHOT_NS = 30 * 10**9
 MODULES = {}
 S = B = C = T = N = P = H = V = J = D = None
+POSITIVE_SCHEMA = 'cec-ironwood-n02-positive-namespace-benchmark-v1'
+POSITIVE_AUTHORITY_SCHEMA = 'cec-ironwood-n02-positive-source-authority-v1'
+POSITIVE_CONTROLLER = 'crates/cec-lab/tests/ironwood_n02_native.py'
+POSITIVE_ADAPTER = 'crates/cec-lab/tests/ironwood_n02_positive_adapter.py'
+POSITIVE_BUILDER = 'scripts/cec-n02-positive-inputs.py'
+POSITIVE_HELPER_SOURCE = 'crates/cec-node/examples/n02_malformed_pressure.rs'
+POSITIVE_AUTHORITY_SHA256 = None
 
 
 class Refused(Exception):
@@ -119,6 +126,127 @@ def bootstrap():
             and B.LAB_SHA == S.PINS['cec-lab'], 'COMPONENT_PIN_JOIN')
     own = hashlib.sha256(held_source(SELF, None)).hexdigest()
     return S.RuntimeContract('concurrent', extra_sources={**PINS, SELF.name: own})
+
+
+def positive_source_paths():
+    # Path names, never hashes of a consumer that itself pins this coordinator.
+    # The independently qualified full source map supplies those hashes.
+    return {*(('scripts/' + name) for name in {*S.PINS, *PINS, SELF.name, S.SELF.name}),
+            POSITIVE_CONTROLLER, POSITIVE_ADAPTER, POSITIVE_BUILDER, POSITIVE_HELPER_SOURCE}
+
+
+def positive_reference(reference, maximum=8 * 1024**2):
+    require(type(reference) is dict and set(reference) == {'path', 'sha256'}
+            and type(reference['path']) is str and Path(reference['path']).is_absolute()
+            and S.hexdigest(reference['sha256']), 'POSITIVE_REFERENCE')
+    raw = S.read(Path(reference['path']), maximum, False)
+    require(S.sha(raw) == reference['sha256'], 'POSITIVE_REFERENCE_CHANGED')
+    return raw
+
+
+def positive_authority(authority, plan, sequential):
+    """Recheck external qualified identities before accepting selected code."""
+    fields = {'schema', 'source_commit', 'build', 'source_archive', 'network', 'driver',
+              'source_sha256', 'helper_image'}
+    require(type(authority) is dict and set(authority) == fields
+            and authority['schema'] == POSITIVE_AUTHORITY_SCHEMA
+            and S.hexdigest(authority['source_commit'], 40), 'POSITIVE_AUTHORITY_FIELDS')
+    require(authority['build'] == plan['input']['build_freeze']
+            and authority['network'] == {'path': sequential['network_freeze'],
+                                         'sha256': sequential['network_freeze_sha256']}
+            and authority['driver'] == {'path': sequential['driver_freeze'],
+                                        'sha256': sequential['driver_freeze_sha256']},
+            'POSITIVE_AUTHORITY_CONTEXT')
+    build, driver, network = (S.parsed(positive_reference(authority[name]), 8 * 1024**2)
+                              for name in ('build', 'driver', 'network'))
+    require(build.get('source_commit') == driver.get('git_head') == authority['source_commit'],
+            'POSITIVE_SOURCE_COMMIT_JOIN')
+    full = build.get('source_files')
+    require(type(full) is dict and 1 <= len(full) <= 1024
+            and full == driver.get('source_sha256') == network.get('source_sha256'),
+            'POSITIVE_FULL_SOURCE_JOIN')
+    selected = authority['source_sha256']
+    require(type(selected) is dict and set(selected) == positive_source_paths()
+            and all(S.hexdigest(pin) and full.get(name) == pin for name, pin in selected.items()),
+            'POSITIVE_SELECTED_SOURCE_JOIN')
+    runtime = {**S.PINS, **S.CONTRACT.extra_sources, S.SELF.name: BASE_SHA}
+    require(all(selected.get('scripts/' + name) == pin for name, pin in runtime.items()),
+            'POSITIVE_RUNTIME_SOURCE_JOIN')
+    require(authority['source_archive'] == {'path': build.get('source_archive'),
+                                            'sha256': build.get('source_archive_sha256')},
+            'POSITIVE_ARCHIVE_BINDING')
+    image = authority['helper_image']
+    require(type(image) is dict and set(image) == {'role', 'path', 'sha256', 'sidecar', 'observer'}
+            and image['role'] == 'n02_test_only_malformed_pressure'
+            and image['path'] == str(Path(plan['input']['run']) / 'bin/n02_malformed_pressure')
+            and S.hexdigest(image['sha256'])
+            and image['observer'] == network.get('binaries', {}).get('helper')
+            and image['observer']['sha256'] != image['sha256'], 'POSITIVE_HELPER_IMAGE_BINDING')
+    sidecar = S.parsed(positive_reference(image['sidecar']), 8 * 1024**2)
+    require(type(sidecar) is dict and set(sidecar) == {'schema', 'state', 'source_commit',
+            'helper_source_sha256', 'binary', 'build_freeze', 'network_freeze',
+            'compile_source_commit', 'compile_helper_source_sha256', 'compile_evidence'}
+            and sidecar.get('schema') == 'cec-n02-helper-runtime-image-v1'
+            and sidecar.get('state') == 'REVIEWED_LOCAL_BUILD'
+            and sidecar.get('source_commit') == authority['source_commit']
+            and sidecar.get('helper_source_sha256') == selected[POSITIVE_HELPER_SOURCE]
+            and S.hexdigest(sidecar.get('compile_source_commit'), 40)
+            and sidecar.get('compile_helper_source_sha256') == selected[POSITIVE_HELPER_SOURCE]
+            and sidecar.get('binary') == {'path': image['path'], 'sha256': image['sha256']}
+            and sidecar.get('build_freeze') == authority['build']
+            and sidecar.get('network_freeze') == authority['network'],
+            'POSITIVE_HELPER_SIDECAR_UNQUALIFIED')
+    positive_reference(sidecar['compile_evidence'])
+    return authority
+
+
+def positive_benchmark(raw, plan):
+    value = S.parsed(raw, 65536)
+    require(type(value) is dict and set(value) == {'schema', 'sequential', 'n02', 'source_authority'}
+            and value['schema'] == POSITIVE_SCHEMA
+            and plan['input']['mode'] == 'cec', 'POSITIVE_BENCHMARK_FIELDS')
+    sequential = benchmark(S.encoded(value['sequential']), plan)
+    require(sequential.get('execution') == 'sequential' and sequential['kind'] == 'real_wallet',
+            'POSITIVE_SEQUENTIAL_REQUIRED')
+    config = value['n02']
+    require(type(config) is dict and set(config) == {'schema', 'output_name', 'limits', 'resources'}
+            and config['schema'] == 'cec-ironwood-n02-positive-config-v1'
+            and type(config['output_name']) is str
+            and re.fullmatch('native-n02-positive-[a-z0-9][a-z0-9-]{0,31}', config['output_name']),
+            'POSITIVE_CONFIG_FIELDS')
+    positive_authority(value['source_authority'], plan, sequential)
+    return value
+
+
+def retain_positive_sources(value, *, create):
+    """Retain repository paths while keeping the ordinary runtime unchanged."""
+    global POSITIVE_AUTHORITY_SHA256
+    authority = positive_authority(value['source_authority'], S.PLAN, value['sequential'])
+    selected = authority['source_sha256']
+    source_root = S.DIRECTORY / 'positive-source-root'
+    if create:
+        # No unpacking or path inference: copy only the fixed selected paths.
+        positive_reference(authority['source_archive'], 64 * 1024**2)
+        source_root.mkdir(mode=0o700)
+        for relative, expected in sorted(selected.items()):
+            original = S.REPO / relative
+            raw = held_source(original, expected)
+            destination = source_root / relative
+            destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            S.new_file(destination, raw, 0o400)
+    for relative, expected in selected.items():
+        held_source(source_root / relative, expected)
+    POSITIVE_AUTHORITY_SHA256 = S.sha(S.encoded(authority))
+    loaded = {}
+    for label, relative in (('controller', POSITIVE_CONTROLLER), ('adapter', POSITIVE_ADAPTER),
+                            ('builder', POSITIVE_BUILDER)):
+        path = source_root / relative
+        raw = held_source(path, selected[relative])
+        spec = importlib.util.spec_from_file_location('cec_positive_' + label, path)
+        module = importlib.util.module_from_spec(spec)
+        exec(compile(raw, str(path), 'exec'), module.__dict__)
+        loaded[label] = module
+    return loaded
 
 
 def benchmark(raw, plan):
@@ -709,6 +837,197 @@ def execute(value, accounting):
     return 0 if result['status'] == 'PASS' else 1
 
 
+def positive_accounting_roles(accounting):
+    """This lifecycle retains the initial eight daemons and two restarts."""
+    expected = [(kind, index) for kind in ('node', 'engine') for index in range(4)]
+    expected += [('node', 3), ('engine', 3), ('driver', None)]
+    actual = [(row['role'], row['validator_index']) for row in accounting.rows
+              if row['role'] != 'supervisor_child']
+    require(sorted(actual, key=str) == sorted(expected, key=str),
+            'POSITIVE_ACCOUNTING_ROLE_CENSUS')
+
+
+def positive_topology_inputs(held, holders, net_fds, user_fd, client, accounting, value):
+    resources = S.PLAN['resources']
+    return {'held': held, 'holders': holders, 'net_fds': net_fds, 'user_fd': user_fd,
+            'client': client, 'accounting': accounting, 'service_cgroup': resources['cgroup'],
+            'service_resources': {'cpus': resources['cpus'],
+                                  'memory_max_bytes': resources['memory_max_bytes'],
+                                  'memory_swap_max_bytes': 0},
+            'host_netns_inode': S.PLAN['host_namespaces']['net'],
+            'host_userns_inode': S.PLAN['host_namespaces']['user'],
+            'python_image': S.PLAN['input']['tool_images']['python'],
+            'time_image': value['sequential']['time_image'], 'routes': S.PLAN['routes']}
+
+
+def execute_positive_runtime(value, accounting, modules):
+    """Compose the retained lifecycle; a collection result does not pass A4/A5."""
+    positive_authority(value['source_authority'], S.PLAN, value['sequential'])
+    require(type(modules) is dict and set(modules) == {'controller', 'adapter', 'builder'},
+            'POSITIVE_RUNTIME_MODULES')
+    lab = S.mod('lab')
+    measurement = value['sequential']
+    directory = Path(S.PLAN['input']['run']) / 'evidence' / ('positive-service-' + measurement['name'])
+    lab.new_directory(directory)
+    result = {'schema': 'cec-ironwood-positive-namespace-supervisor-v1', 'status': 'RUNNING',
+              'run_id': measurement['run_id'], 'mode': 'cec', 'kind': 'real_wallet',
+              'manifest_sha256': measurement['manifest_sha256'],
+              'source_authority_sha256': POSITIVE_AUTHORITY_SHA256,
+              'namespace_runtime_plan_sha256': S.PLAN['plan_sha256'],
+              'scope': 'Owned positive lifecycle collection; mixed native acceptance and A4/A5 remain separate.',
+              'mixed_traffic_native_acceptance': 'NOT_RUN', 'cleanup_failure_codes': []}
+    lab.write_new(directory / 'result.json', lab.encoded(result))
+    unit = 'cec-bench-concurrent-' + measurement['name'] + '.service'
+    holders, descriptors, native_items, forwarders = {}, [], [], {}
+    run = session = helper_launch = before_offloads = None
+    native_stopped, primary = False, None
+    try:
+        with S.lease(types.SimpleNamespace(path=Path(S.PLAN['input']['run']))) as held:
+            try:
+                result['cpu_topology'] = B.topology()
+                result['host_ram_before'] = B.host_ram_headroom()
+                result['resource_contract_before'] = B.resource_contract(unit, io_mode=measurement['cgroup_io_mode'])
+                require(result['resource_contract_before']['relative_path'] == S.PLAN['resources']['cgroup'],
+                        'SERVICE_CGROUP_CHANGED')
+                ops = operations(held)
+                run = lab.Run(held.path, context=lab.RunContext(ops))
+                S.RUN = run
+                require(run.manifest['resources'] == {**C.EXPECTED_RESOURCES, 'max_pending': 4},
+                        'MATCHED_NATIVE_RESOURCES')
+                require(os.statvfs(run.path).f_bavail * os.statvfs(run.path).f_frsize >= B.MIN_FREE,
+                        'DISK_RESOURCE_STOP')
+                accounting.phase = 'prepare'
+                S.fresh_run(run)
+                net_fds, user_fd = topology(holders, descriptors)
+                before_offloads = offloads_all(holders)
+                baseline = snapshot_all(holders)
+                S.save('topology-before-private.json', {'offloads': before_offloads, 'snapshots': baseline})
+                forwarders = S.forwarders_start(baseline, net_fds, user_fd)
+                client = T.Client(S, holders['client'], net_fds['client'], user_fd)
+                ops.client = client
+                generated_raw = S.read(run.path / 'generated-public.json', 4 * 1024**2)
+                require(S.sha(generated_raw) == run.manifest['immutable_files_sha256']['generated-public.json'],
+                        'POSITIVE_GENERATED_PUBLIC_PIN')
+                generated = S.parsed(generated_raw, 4 * 1024**2)
+                inputs = modules['builder'].build_positive_inputs(run=run, generated=generated,
+                    benchmark=value, source_authority=value['source_authority'],
+                    topology=positive_topology_inputs(held, holders, net_fds, user_fd, client, accounting, value),
+                    writer=lab, net_exec=S.mod('exec'), controller=modules['controller'])
+                # Retain the prepared descriptor owner before constructing any
+                # subsequent component that can fail, and before any daemon starts.
+                helper_launch = inputs['helper_launch']
+                session = modules['adapter'].prepare_positive_session(inputs['contract'], generated,
+                    helper_launch, inputs['runtime'], plain_run=run, namespace_runtime=S,
+                    namespace_controller=sys.modules[__name__], supervisor=B, held=held,
+                    holders=holders, net_fds=net_fds, user_fd=user_fd, client=client,
+                    accounting=accounting, common=C, lab=lab, sequential=V, summary=J,
+                    drain_validator=D, namespace_adapter=S.mod('exec'),
+                    n02_controller=modules['controller'], native_items=native_items)
+                os.sched_setaffinity(0, B.DRIVER_CPUS)
+                require(frozenset(os.sched_getaffinity(0)) == B.DRIVER_CPUS, 'AFFINITY_SET_FAILED')
+                accounting.phase = 'positive_lifecycle'
+                result['lifecycle'] = session.execute()
+                require(C.TERMINATION_REQUESTED is None, 'EXTERNAL_TERMINATION')
+                result['status'] = 'PASS'
+            except BaseException as error:
+                primary = error
+                result['status'], result['failure_code'] = 'FAIL', checked_failure(error)
+            finally:
+                @C.cleanup_guard
+                def cleanup():
+                    nonlocal primary, native_stopped
+                    accounting.phase = 'teardown'
+                    def attempt(action):
+                        nonlocal primary
+                        try:
+                            return action()
+                        except BaseException as error:
+                            primary = B.remember_failure(primary, error)
+                            result['cleanup_failure_codes'].append(checked_failure(error))
+                            return None
+                    attempt(S.begin_cleanup)
+                    if session is not None:
+                        stopped = attempt(lambda: session.close(S.PLAN['stop_deadline_ns']))
+                        if stopped is not None:
+                            result['stopped'], native_stopped = stopped, True
+                    elif run is not None and not native_items:
+                        # Preparation never launched a native child. Any failed
+                        # start retained only in S.OWNED is still closed below.
+                        native_stopped = True
+                    if helper_launch is not None and not getattr(helper_launch, 'closed', False):
+                        attempt(helper_launch.close)
+                    attempt(lambda: os.sched_setaffinity(0, B.ALL_CPUS))
+                    if forwarders:
+                        result['forwarders'] = attempt(lambda: S.forwarders_stop(forwarders))
+                    if len(holders) == 5 and native_stopped and before_offloads is not None:
+                        def finish_topology():
+                            after = offloads_all(holders)
+                            require(after == before_offloads, 'OFFLOAD_CONFIGURATION_CHANGED')
+                            S.save('topology-after-private.json', {'offloads': after, 'snapshots': snapshot_all(holders)})
+                        attempt(finish_topology)
+                    for item in holders.values():
+                        def stop_holder(item=item):
+                            require(S.call(item, 'stop', 3) == {'status': 'STOPPED'}, 'HOLDER_STOP')
+                            require(S.reap(item, time.monotonic() + S.remaining(3, True)) == 0, 'HOLDER_EXIT')
+                        attempt(stop_holder)
+                    rows = attempt(S.close_all)
+                    result['namespace_cleanup'] = rows
+                    if rows is None or any(not row.get('reaped') or not row.get('identity_absent')
+                                           or row.get('cleanup_error') for row in rows):
+                        result['cleanup_failure_codes'].append('OWNED_CLOSEOUT_INCOMPLETE')
+                    result['namespace_fds_closed'] = close_descriptors(descriptors, result['cleanup_failure_codes'])
+                    if run is not None:
+                        result['storage_after_stop'] = attempt(lambda: C.storage_snapshot(run))
+                    result['dedicated_cgroup_after'] = attempt(C.cgroup_snapshot)
+                    result['namespace_census'] = attempt(lambda: S.closed_census(os.getpid()))
+                cleanup()
+        result['namespace_lease_released'] = True
+    except BaseException as error:
+        primary = B.remember_failure(primary, error)
+        result['status'] = 'FAIL'
+        result.setdefault('failure_code', checked_failure(primary))
+        result['cleanup_failure_codes'].append(checked_failure(error))
+        result['namespace_lease_released'] = False
+    finally:
+        @C.cleanup_guard
+        def finalize():
+            nonlocal primary
+            try:
+                result['swap_after'] = B.load_ram_only().zero_swap_snapshot(S.PLAN['resources']['cgroup'])
+            except BaseException as error:
+                primary = B.remember_failure(primary, error)
+                result['swap_after'] = None
+                result['cleanup_failure_codes'].append('RAM_ONLY_FINAL_OBSERVATION_FAILED')
+            if C.TERMINATION_REQUESTED is not None:
+                result['termination_signal'] = C.TERMINATION_REQUESTED
+                result.setdefault('failure_code', 'EXTERNAL_TERMINATION')
+                result['status'] = 'FAIL'
+            if primary is not None or result['cleanup_failure_codes'] or not native_stopped:
+                result['status'] = 'FAIL'
+                if primary is not None:
+                    result.setdefault('failure_code', checked_failure(primary))
+            if result['status'] == 'PASS':
+                try:
+                    positive_accounting_roles(accounting)
+                except BaseException as error:
+                    primary = B.remember_failure(primary, error)
+                    result['status'], result['failure_code'] = 'FAIL', checked_failure(error)
+            try:
+                observed = accounting.finish()
+            except BaseException as error:
+                primary = B.remember_failure(primary, error)
+                result['status'] = 'FAIL'
+                result.setdefault('failure_code', 'FINAL_ACCOUNTING_UNAVAILABLE')
+                result['cleanup_failure_codes'].append('FINAL_ACCOUNTING_UNAVAILABLE')
+                lab.atomic_json(directory / 'result.json', result)
+            else:
+                B.persist_final_accounting(lab, directory, result, observed)
+        finalize()
+    print(lab.encoded({'status': result['status'], 'run_id': measurement['run_id'],
+                      'mode': 'cec', 'result': str(directory / 'result.json')}).decode().strip())
+    return 0 if result['status'] == 'PASS' else 1
+
+
 def replace_with_namespace(unshare_fd, python_fd, unshare_path, entrypoint, arguments):
     """Exec already-authenticated images; no fork or new accounting interval."""
     require(type(unshare_fd) is int and type(python_fd) is int
@@ -720,7 +1039,7 @@ def replace_with_namespace(unshare_fd, python_fd, unshare_path, entrypoint, argu
     raise Refused('NAMESPACE_EXEC_RETURNED')
 
 
-def enter(input_path, input_sha, source_sha, benchmark_path, benchmark_sha, contract):
+def enter(input_path, input_sha, source_sha, benchmark_path, benchmark_sha, contract, *, positive=False):
     """Prepare without children, then replace this same service MainPID."""
     require(SELF == S.REPO / 'scripts' / SELF.name
             and hashlib.sha256(held_source(SELF, source_sha)).hexdigest() == source_sha,
@@ -731,10 +1050,13 @@ def enter(input_path, input_sha, source_sha, benchmark_path, benchmark_sha, cont
     require(S.PLAN['resources']['cpus'] == sorted(B.ALL_CPUS), 'MATCHED_NAMESPACE_CPU_BUDGET')
     raw = S.read(benchmark_path, 65536)
     require(S.hexdigest(benchmark_sha) and S.sha(raw) == benchmark_sha, 'BENCHMARK_PIN')
-    value = benchmark(raw, S.PLAN)
+    value = positive_benchmark(raw, S.PLAN) if positive else benchmark(raw, S.PLAN)
+    measurement = value['sequential'] if positive else value
     require(Path(S.PLAN['resources']['cgroup']).name
-            == 'cec-bench-concurrent-' + value['name'] + '.service', 'ENTRY_SERVICE_NAME')
+            == 'cec-bench-concurrent-' + measurement['name'] + '.service', 'ENTRY_SERVICE_NAME')
     S.new_file(S.DIRECTORY / 'benchmark-input.json', raw, 0o400)
+    if positive:
+        retain_positive_sources(value, create=True)
     image, python = (S.PLAN['input']['tool_images'][name] for name in ('unshare', 'python'))
     unshare_fd, _ = S.mod('exec').verified_executable(Path(image['path']), image['sha256'],
                                                     time.monotonic() + S.remaining(5))
@@ -750,20 +1072,23 @@ def enter(input_path, input_sha, source_sha, benchmark_path, benchmark_sha, cont
                  'controller_sha256': source_sha, 'python_image': py_image,
                  'python_fd': py_fd, 'accounting_before': before,
                  'invocation_id': os.environ.get('INVOCATION_ID')}
+        if positive:
+            entry.update(schema='cec-ironwood-positive-service-namespace-entry-v1', execution='n02-positive')
         require(S.hexdigest(entry['invocation_id'], 32), 'ENTRY_INVOCATION_ID')
         raw_entry = S.encoded(entry)
         S.new_file(S.DIRECTORY / 'service-entry.json', raw_entry, 0o400)
         # A fork would change MainPID, lifecycle accounting and ownership.
         # The held executable descriptors survive only as explicitly needed.
         replace_with_namespace(unshare_fd, py_fd, image['path'], S.DIRECTORY / 'source' / SELF.name,
-            ['--bridge', str(S.DIRECTORY), S.PLAN['plan_sha256'], benchmark_sha, S.sha(raw_entry), str(py_fd)])
+            ['--bridge-n02-positive' if positive else '--bridge', str(S.DIRECTORY),
+             S.PLAN['plan_sha256'], benchmark_sha, S.sha(raw_entry), str(py_fd)])
     finally:
         os.close(unshare_fd)
         if py_fd is not None:
             os.close(py_fd)
 
 
-def bridge(arguments):
+def bridge(arguments, *, positive=False):
     require(len(arguments) == 3 and all(S.hexdigest(v) for v in arguments[:2])
             and re.fullmatch('[1-9][0-9]{0,9}', arguments[2]), 'BRIDGE_ARGUMENTS')
     benchmark_sha, entry_sha, descriptor = arguments
@@ -774,8 +1099,12 @@ def bridge(arguments):
     current = S.process(os.getpid())
     expected = ['schema', 'process', 'clock', 'cgroup', 'plan_sha256', 'benchmark_sha256',
                 'controller_sha256', 'python_image', 'python_fd', 'accounting_before', 'invocation_id']
+    if positive:
+        expected.append('execution')
+        require(entry.get('execution') == 'n02-positive', 'POSITIVE_ENTRY_EXECUTION')
     require(type(entry) is dict and set(entry) == set(expected)
-            and entry['schema'] == 'cec-ironwood-service-namespace-entry-v1'
+            and entry['schema'] == ('cec-ironwood-positive-service-namespace-entry-v1' if positive
+                                    else 'cec-ironwood-service-namespace-entry-v1')
             and entry['plan_sha256'] == S.PLAN['plan_sha256']
             and entry['benchmark_sha256'] == benchmark_sha
             and entry['controller_sha256'] == S.CONTRACT.extra_sources[SELF.name]
@@ -792,7 +1121,8 @@ def bridge(arguments):
             == (image['device'], image['inode'])
             and B.sha(Path(f'/proc/self/fd/{descriptor}')) == B.PYTHON_EXECUTABLE_SHA,
             'ENTRY_PYTHON_IMAGE')
-    wanted = [f'/proc/self/fd/{descriptor}', '-I', '-B', str(SELF), '--bridge', str(S.DIRECTORY),
+    wanted = [f'/proc/self/fd/{descriptor}', '-I', '-B', str(SELF),
+              '--bridge-n02-positive' if positive else '--bridge', str(S.DIRECTORY),
               S.PLAN['plan_sha256'], benchmark_sha, entry_sha, str(descriptor)]
     require(S.mod('exec').small('/proc/self/cmdline') == b'\0'.join(v.encode() for v in wanted) + b'\0',
             'ENTRY_ARGUMENTS_CHANGED')
@@ -800,7 +1130,8 @@ def bridge(arguments):
     require(not B.direct_children() and B.subreaper() == 0, 'FRESH_BRIDGE_ACCOUNTING')
     raw_bench = S.read(S.DIRECTORY / 'benchmark-input.json', 65536)
     require(S.sha(raw_bench) == benchmark_sha, 'RETAINED_BENCHMARK_PIN')
-    value = benchmark(raw_bench, S.PLAN)
+    value = positive_benchmark(raw_bench, S.PLAN) if positive else benchmark(raw_bench, S.PLAN)
+    positive_modules = retain_positive_sources(value, create=False) if positive else None
     # The same-PID exec preserves accumulated usage. Account preparation and
     # entry as well as all subsequent children; reject an unobserved pre-entry
     # wait instead of silently starting the resource interval later.
@@ -810,7 +1141,8 @@ def bridge(arguments):
                 and before['finished_ns'] <= accounting.before['started_ns'], 'ENTRY_ACCOUNTING_CONTINUITY')
         accounting.before = before
         with S.driver_signal_policy(C):
-            return execute(value, accounting)
+            return (execute_positive_runtime(value, accounting, positive_modules) if positive
+                    else execute(value, accounting))
 
 
 def main():
@@ -818,10 +1150,15 @@ def main():
     contract = bootstrap()
     S.install_signals()
     args = sys.argv[1:]
+    positive = args[:1] == ['--n02-positive']
+    if positive:
+        args = args[1:]
     if len(args) == 10 and args[::2] == ['--input', '--input-sha256', '--source-sha256',
                                        '--benchmark', '--benchmark-sha256']:
-        return enter(Path(args[1]), args[3], args[5], Path(args[7]), args[9], contract)
-    require(len(args) >= 3 and args[0] in ('--bridge', '--holder', '--tool', '--probe'), 'ENTRY_ARGUMENTS')
+        return enter(Path(args[1]), args[3], args[5], Path(args[7]), args[9], contract, positive=positive)
+    require(not positive and len(args) >= 3
+            and args[0] in ('--bridge', '--bridge-n02-positive', '--holder', '--tool', '--probe'),
+            'ENTRY_ARGUMENTS')
     mode, directory, expected, *rest = args
     deadline = None
     if len(rest) >= 2 and rest[-2] == '--work-deadline-ns':
@@ -832,11 +1169,12 @@ def main():
     storage = load('cec-bench-storage.py', PINS['cec-bench-storage.py'])
     S.MODULES['cec-bench-storage.py'] = storage
     if deadline is not None:
-        require(mode != '--bridge' and S.now_ns() < deadline <= S.PLAN['work_deadline_ns'],
+        require(mode not in ('--bridge', '--bridge-n02-positive')
+                and S.now_ns() < deadline <= S.PLAN['work_deadline_ns'],
                 'HELPER_ABSOLUTE_DEADLINE')
         S.CALL_DEADLINE_NS = deadline
-    if mode == '--bridge':
-        return bridge(rest)
+    if mode in ('--bridge', '--bridge-n02-positive'):
+        return bridge(rest, positive=mode == '--bridge-n02-positive')
     if mode == '--holder':
         require(len(rest) == 1, 'HOLDER_ARGUMENTS')
         S.holder(rest[0], client_server=(lambda: T.Server(S, storage)) if rest[0] == 'client' else None)
