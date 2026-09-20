@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 ROOT = Path(os.environ.get('CEC_LAB_REPOSITORY', str(Path(__file__).resolve().parents[1]))).resolve()
 SOURCE_DIRECTORY = Path(__file__).resolve().parent
@@ -39,7 +40,7 @@ TASK_IO_HEADER_SHA = '74b323a2c49899d7c1a50355909cb1178671a53854272f72ed9641ec77
 OWNERSHIP_SOURCE = 'crates/cec-lab/tests/native_history_faults.py'
 OWNERSHIP_SHA = 'fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c'
 RAM_ONLY_SHA = '02e195c7c7c73809277ff6ebbda04a5ac59ef3b06a69301e4788292575f06228'
-STORAGE_SAMPLER_SHA = '7063874cf37d6db1a1fdc2e66b38fd33d9911739d32b80c2711f2a59bb70b739'
+STORAGE_SAMPLER_SHA = '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7'
 NETWORK_ACCOUNTING_SOURCE = 'scripts/cec-bench-network.py'
 NETWORK_ACCOUNTING_SHA = '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec'
 NETWORK_ROUTING_SOURCE = 'scripts/cec-net-routing.py'
@@ -66,6 +67,25 @@ DRIVER_SECONDS = 1000
 MIN_FREE = 100 * 1024**3
 MAX_PUBLIC_JSON = 16 * 1024**2
 MAX_RESOURCE_JSON = 64 * 1024**2
+
+
+def resource_bytes(value):
+    """Compact v7 telemetry keeps all 204 full rings inside existing bounds."""
+    options = {'separators': (',', ':')} if value.get('schema') == 'cec-concurrent-resource-observations-v7' else {'indent': 2}
+    return (json.dumps(value, sort_keys=True, allow_nan=False, **options) + '\n').encode('ascii')
+
+
+def atomic_resource(lab, path, value, bound_code):
+    raw = resource_bytes(value)
+    require(len(raw) <= MAX_RESOURCE_JSON, bound_code)
+    temporary = path.with_name(path.name + '.tmp-' + uuid.uuid4().hex)
+    lab.write_new(temporary, raw)
+    os.replace(temporary, path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 IO_NAMES = ('rchar', 'wchar', 'syscr', 'syscw', 'read_bytes', 'write_bytes', 'cancelled_write_bytes')
 USAGE_NAMES = ('user_cpu_usec', 'system_cpu_usec', 'input_512b_units', 'output_512b_units')
 MAX_ACCOUNTED_CHILDREN = 4096
@@ -1969,7 +1989,7 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
             # manufactured counter scope. Original request/response remain.
             network_accounting = None
         try:
-            resource = {'schema': 'cec-concurrent-resource-observations-v6', 'cgroup_io_mode': io_mode,
+            resource = {'schema': 'cec-concurrent-resource-observations-v7', 'cgroup_io_mode': io_mode,
                 'run_id': run.manifest['run_id'], 'scope': 'whole driver including setup/warmup; supervisor origin separate from Rust clocks',
                 'process_observations': snapshots, 'node_metric_observations': metrics,
                 'storage_observations': None if sampler is None else sampler.value,
@@ -1984,8 +2004,7 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
                     'Owned-veth counters are separate from logical CEC frames; physical WAN and unique payload bytes remain null.',
                     sampler_module.SCOPE, sampler_module.NATIVE_SCOPE,
                     'CEC test cgroup forbids swapping; swap denial events are distinct from swap usage.']}
-            require(len(lab.encoded(resource)) <= MAX_RESOURCE_JSON, 'RESOURCE_OUTPUT_BOUND')
-            lab.atomic_json(directory / 'resources.json', resource)
+            atomic_resource(lab, directory / 'resources.json', resource, 'RESOURCE_OUTPUT_BOUND')
         except BaseException as error:
             primary_error = remember_failure(primary_error, error)
     if primary_error is not None:
@@ -2101,7 +2120,8 @@ def verify_stopped(common, args, *, execution='concurrent'):
             identities.add((process['pid'], int(process['start_ticks'])))
     if resource_path.exists():
         resources = read_json(resource_path, MAX_RESOURCE_JSON, True)
-        require(resources['schema'] in ('cec-concurrent-resource-observations-v5', 'cec-concurrent-resource-observations-v6')
+        require(resources['schema'] in ('cec-concurrent-resource-observations-v5', 'cec-concurrent-resource-observations-v6',
+                'cec-concurrent-resource-observations-v7')
                 and resources['cgroup_io_mode'] == args.cgroup_io_mode
                 and resources['run_id'] == run.manifest['run_id'], 'RESOURCE_RUN_IDENTITY')
         if resources.get('lifecycle_task_io') == result['lifecycle_task_io']:
@@ -2166,10 +2186,9 @@ def persist_final_accounting(lab, directory, result, observed):
             resource_value = read_json(resource_path, MAX_RESOURCE_JSON, True)
             original_resource_hash = sha(resource_path)
             require(resource_value['schema'] in ('cec-concurrent-resource-observations-v5',
-                    'cec-concurrent-resource-observations-v6'), 'RESOURCE_ACCOUNTING_VERSION')
+                    'cec-concurrent-resource-observations-v6', 'cec-concurrent-resource-observations-v7'), 'RESOURCE_ACCOUNTING_VERSION')
             resource_value['lifecycle_task_io'] = observed
-            require(len(lab.encoded(resource_value)) <= MAX_RESOURCE_JSON, 'RESOURCE_SNAPSHOT_BOUND')
-            lab.atomic_json(resource_path, resource_value)
+            atomic_resource(lab, resource_path, resource_value, 'RESOURCE_SNAPSHOT_BOUND')
     except (Failure, OSError, ValueError, KeyError, TypeError) as error:
         code = str(error) if isinstance(error, Failure) else 'RESOURCE_ACCOUNTING_PERSISTENCE_FAILED'
         result['status'] = 'FAIL'

@@ -48,6 +48,22 @@ HEALTH_COUNTERS = ('height', 'reserve_count', 'reserve_budget', 'durable_sequenc
     'backlog', 'verification_active', 'verification_queued')
 METRIC_COUNTERS = ('submitted', 'rejected', 'collector_completed', 'collector_unresolved')
 TRANSPORT_COUNTERS = ('logical_frame_bytes_sent', 'logical_frame_bytes_received', 'rejected')
+DIAGNOSTIC_CAPACITY = 128
+DIAGNOSTIC_FIXED = {
+    'schema_version': 'cec-node-diagnostics-v1',
+    'scope': 'rolling local observations since node metrics creation; snapshot does not drain; missing/cancelled/evicted observations are unknown; no wallet finality or cross-node clock inference',
+    'admission_scope': 'Node SubmitPayment only; pre-handler HTTP capacity rejection unavailable; null tx when bounded decoding unavailable; attempted hash is not proof of validity',
+    'outcome_scope': 'SUCCESS is method success, not wallet finality; publication relay SUCCESS completes a scan, not a quorum',
+    'vote_scope': 'reserve/publish counts unique checked phase votes; publication relay counts remote checked replies within one scan only; no accumulation across attempts',
+    'attempt_scope': 'collector and receipt retries are zero-based 0..2; publication scans have no per-transaction attempt counter',
+}
+DIAGNOSTIC_STAGES = frozenset('ADMISSION RETAINED_RESERVATION RETAINED_RECEIPT RESERVE PUBLISH RECEIPT_RETENTION RECEIPT_RELAY ENGINE_SUBMIT COLLECTOR PUBLICATION_RELAY'.split())
+DIAGNOSTIC_ORIGINS = frozenset('READINESS_FLAG ANCHOR_SYNC_PAUSED DECODE STORAGE_READ_PERMIT STORAGE_READ VERIFICATION_PERMIT VALIDATION PAYMENT_QUEUE PENDING_LOCK LOCAL REMOTE TRANSPORT COLLECTOR OTHER_FIXED'.split())
+DIAGNOSTIC_OUTCOMES = frozenset('STARTED SUCCESS ERROR CANDIDATE INVALID_ARTIFACT EXHAUSTED DEADLINE'.split())
+# cec_api::Code, not an arbitrary uppercase-text pattern.
+DIAGNOSTIC_CODES = frozenset('MALFORMED WRONG_NETWORK WRONG_PROFILE WRONG_EPOCH INVALID_PROOF INVALID_AUTHORIZATION INVALID_FEE DUPLICATE_NULLIFIER UNKNOWN_ANCHOR ALREADY_CHECKPOINTED RESERVATION_CONFLICT CERTIFIED_CONFLICT BUSY CAPACITY_EXHAUSTED STORAGE_FAILURE SAFETY_HALT INVALID_CERTIFICATE NOT_FOUND UNAVAILABLE NOT_READY FAST_PATH_DISABLED LOCAL_AUTH_REQUIRED'.split())
+DIAGNOSTIC_EVENT_FIELDS = ('sequence', 'elapsed_ns', 'tx_id_hex', 'stage', 'origin',
+    'outcome', 'code', 'attempt', 'peer_index', 'verified_votes', 'quorum')
 
 
 class Invalid(ValueError):
@@ -57,6 +73,65 @@ class Invalid(ValueError):
 def require(ok, code):
     if not ok:
         raise Invalid(code)
+
+
+def project_diagnostics(value, storage, projection):
+    """Validate one bounded ring against already authenticated storage context.
+
+    This preserves local observations only. The caller retains the same-process
+    request brackets; elapsed_ns is not a storage or transaction clock.
+    """
+    M = projection
+    require(type(value) is dict and type(value.get('available')) is bool,
+        'DIAGNOSTIC_SHAPE')
+    require(value.get('schema_version') == DIAGNOSTIC_FIXED['schema_version'],
+        'DIAGNOSTIC_VERSION')
+    context = M.context(value.get('context'))
+    epoch = M.identifier(value.get('db_open_epoch_hex'), r'[0-9a-f]{32}')
+    require(context == storage['context'] and epoch == storage['db_open_epoch_hex'],
+        'DIAGNOSTIC_CONTEXT')
+    common = {'schema_version': DIAGNOSTIC_FIXED['schema_version'],
+        'available': value['available'], 'context': context, 'db_open_epoch_hex': epoch}
+    if not value['available']:
+        M.keys(value, (*common, 'unavailable_reason'))
+        require(value['unavailable_reason'] == 'LOCK_POISONED', 'DIAGNOSTIC_UNAVAILABLE')
+        return {**common, 'unavailable_reason': 'LOCK_POISONED'}
+    M.keys(value, (*DIAGNOSTIC_FIXED, 'available', 'context', 'db_open_epoch_hex',
+        'capacity', 'last_sequence', 'evicted', 'sequence_exhausted', 'lock_losses', 'events'))
+    require(all(value[name] == expected for name, expected in DIAGNOSTIC_FIXED.items()),
+        'DIAGNOSTIC_SCOPE')
+    require(type(value['capacity']) is int and value['capacity'] == DIAGNOSTIC_CAPACITY
+        and type(value['sequence_exhausted']) is bool, 'DIAGNOSTIC_BOUND')
+    last, evicted, losses = (M.u64(value[name]) for name in ('last_sequence', 'evicted', 'lock_losses'))
+    require(not value['sequence_exhausted'] or last == M.U64_MAX, 'DIAGNOSTIC_EXHAUSTION')
+    events = value['events']
+    require(type(events) is list and len(events) == min(last, DIAGNOSTIC_CAPACITY)
+        and evicted == max(0, last - DIAGNOSTIC_CAPACITY), 'DIAGNOSTIC_RING_CENSUS')
+    result, previous_ns = [], 0
+    for index, event in enumerate(events):
+        M.keys(event, DIAGNOSTIC_EVENT_FIELDS)
+        sequence, elapsed = M.u64(event['sequence']), M.u64(event['elapsed_ns'])
+        require(sequence == last - len(events) + index + 1 and elapsed >= previous_ns,
+            'DIAGNOSTIC_EVENT_ORDER')
+        previous_ns = elapsed
+        tx = None if event['tx_id_hex'] is None else M.identifier(event['tx_id_hex'], r'[0-9a-f]{64}')
+        for name, allowed in (('stage', DIAGNOSTIC_STAGES), ('origin', DIAGNOSTIC_ORIGINS),
+                              ('outcome', DIAGNOSTIC_OUTCOMES)):
+            require(type(event[name]) is str and event[name] in allowed, 'DIAGNOSTIC_FIXED_CODE')
+        code = event['code']
+        require(code is None or type(code) is str and code in DIAGNOSTIC_CODES, 'DIAGNOSTIC_FIXED_CODE')
+        require((code is not None if event['outcome'] == 'ERROR' else True)
+            and (code is None if event['outcome'] in ('STARTED', 'SUCCESS', 'CANDIDATE', 'INVALID_ARTIFACT', 'DEADLINE') else True),
+            'DIAGNOSTIC_OUTCOME_CODE')
+        for name, maximum in (('attempt', 2), ('peer_index', 3), ('verified_votes', 4), ('quorum', 4)):
+            item = event[name]
+            require(item is None or type(item) is int and 0 <= item <= maximum,
+                'DIAGNOSTIC_EVENT_BOUND')
+        require(event['quorum'] is None or event['quorum'] == 3, 'DIAGNOSTIC_N4_QUORUM')
+        result.append({**{name: event[name] for name in DIAGNOSTIC_EVENT_FIELDS}, 'tx_id_hex': tx})
+    return {**DIAGNOSTIC_FIXED, **common, 'capacity': DIAGNOSTIC_CAPACITY,
+        'last_sequence': str(last), 'evicted': str(evicted),
+        'sequence_exhausted': value['sequence_exhausted'], 'lock_losses': str(losses), 'events': result}
 
 
 def load_projection():
@@ -382,8 +457,10 @@ class Sampler:
             endpoint.update(request_started_ns=begin, request_finished_ns=end, process_before=before, process_after=after)
         if metric is not None:
             storage = self.M.project_storage(metric['storage'], context)
+            diagnostics = project_diagnostics(metric['diagnostics'], storage, self.M)
             metric = {**{key: integer(metric[key]) for key in METRIC_COUNTERS},
-                'transport': {key: integer(metric['transport'][key]) for key in TRANSPORT_COUNTERS}, 'storage': storage}
+                'transport': {key: integer(metric['transport'][key]) for key in TRANSPORT_COUNTERS},
+                'storage': storage, 'diagnostics': diagnostics}
             endpoint.update(storage=storage, unavailable_reason=None)
         elif reason in self.M.REQUEST_REASONS:
             endpoint['unavailable_reason'] = reason

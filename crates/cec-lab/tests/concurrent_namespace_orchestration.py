@@ -357,6 +357,7 @@ class Orchestration(unittest.TestCase):
                  patch.object(C, 'storage_snapshot', return_value=[]), patch.object(C, 'proc_snapshot', side_effect=proc), \
                  patch.object(C, 'descendants', side_effect=lambda pid: {pid} if pid >= 9000000 else actual_descendants(pid)), \
                  patch.object(S, 'load_storage_sampler', return_value=telemetry), \
+                 patch.object(S, 'atomic_resource', side_effect=lambda lab, path, value, code: save(path, value)), \
                  patch.object(S, 'load_network_accounting', return_value=Adapter()), \
                  patch.object(S, 'DRIVER_CPUS', frozenset(os.sched_getaffinity(0))), \
                  patch.object(S, 'thread_affinities', return_value={}), \

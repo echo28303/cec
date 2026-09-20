@@ -33,6 +33,20 @@ F = module('cec_storage_public_fixtures', ROOT / 'crates/cec-lab/tests/storage_m
 TOKEN = '0123456789abcdef' * 4  # Explicitly public synthetic token, never a run secret.
 
 
+def diagnostics(index=0, *, last=0, available=True):
+    result = {'schema_version': S.DIAGNOSTIC_FIXED['schema_version'], 'available': available,
+        'context': F.context(index), 'db_open_epoch_hex': 'e' * 32}
+    if not available:
+        return {**result, 'unavailable_reason': 'LOCK_POISONED'}
+    events = [{'sequence': str(n), 'elapsed_ns': str(n * 100), 'tx_id_hex': 'd' * 64,
+        'stage': 'ADMISSION', 'origin': 'PAYMENT_QUEUE', 'outcome': 'SUCCESS',
+        'code': None, 'attempt': None, 'peer_index': None, 'verified_votes': None, 'quorum': None}
+        for n in range(max(1, last - S.DIAGNOSTIC_CAPACITY + 1), last + 1)]
+    return {**S.DIAGNOSTIC_FIXED, **result, 'capacity': S.DIAGNOSTIC_CAPACITY,
+        'last_sequence': str(last), 'evicted': str(max(0, last - S.DIAGNOSTIC_CAPACITY)),
+        'sequence_exhausted': False, 'lock_losses': '0', 'events': events}
+
+
 @contextlib.contextmanager
 def server(payload, *, delay=0, pieces=1, headers=None):
     received = []
@@ -174,7 +188,7 @@ class SamplerTests(unittest.TestCase):
                 'config_hash_hex': F.context()['config_hash_hex'], 'profile_id_hex': F.context()['profile_id_hex']}, None
         return {**{key: self.value for key in S.METRIC_COUNTERS},
             'transport': {key: self.value for key in S.TRANSPORT_COUNTERS},
-            'storage': F.storage(index, self.value, self.native)}, None
+            'storage': F.storage(index, self.value, self.native), 'diagnostics': diagnostics(index)}, None
 
     def test_ready_false_does_not_hide_authenticated_storage(self):
         row, failed = self.sampler.sample('before_driver')

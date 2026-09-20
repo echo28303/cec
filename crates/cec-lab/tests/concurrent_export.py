@@ -847,7 +847,7 @@ class ConcurrentExport(unittest.TestCase):
     def test_storage_exact_raw_sweeps_and_recomputed_four_member_totals(self):
         fixture = self.fixture()
         result = self.project(fixture)
-        self.assertEqual(result['schema'], 'cec-concurrent-sanitized-resources-v6')
+        self.assertEqual(result['schema'], 'cec-concurrent-sanitized-resources-v7')
         self.assertEqual(result['storage_observations'], fixture[6]['storage_observations'])
         aggregate = result['compaction_activity']['cec_rocksdb']['aggregate']
         self.assertTrue(aggregate['all_counter_totals_available'])

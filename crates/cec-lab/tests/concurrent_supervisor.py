@@ -492,7 +492,8 @@ class FinalAccountingPersistence(Fixtures):
         path = self.put(directory / 'resources.json', original)
         observed = {'schema': 'PUBLIC_STRUCTURAL_SIZE_FIXTURE', 'complete': True,
                     'direct_children': [{'public_counter': 12345} for _ in range(4)]}
-        lab = SimpleNamespace(encoded=lambda value: (json.dumps(value, sort_keys=True) + '\n').encode(),
+        lab = SimpleNamespace(encoded=load.resource_bytes,
+            write_new=lambda path, value: self.put(path, value.decode('ascii')),
             atomic_json=lambda path, value: self.put(path, value))
         return directory, path, original, observed, lab
 
@@ -1371,6 +1372,7 @@ class TraceAndCleanup(Fixtures):
             overdue = (load.DRIVER_SECONDS + 1) * 1000000000
             ticks = iter([0, overdue])
             with patch.object(load.time, 'monotonic_ns', side_effect=lambda: next(ticks, overdue)), \
+                 patch.object(load, 'atomic_resource', side_effect=lambda lab, path, value, code: save(path, value)), \
                  patch.object(load, 'load_storage_sampler', return_value=telemetry):
                 if failure == 'evidence':
                     with self.assertRaisesRegex(OSError, '^PUBLIC_EVIDENCE_FAILURE$'):
@@ -2138,6 +2140,7 @@ class StorageLifecycleWiring(Fixtures):
             return {'relative_path': '/public.service', 'sample': {}, 'cgroup_io': {}, 'swap': {}}
         error = None
         with patch.object(load, 'load_storage_sampler', return_value=telemetry), \
+             patch.object(load, 'atomic_resource', side_effect=lambda lab, path, value, code: save(path, value)), \
              patch.object(load.time, 'monotonic_ns', side_effect=lambda: now[0]), \
              patch.object(load.time, 'sleep', side_effect=lambda _: now.__setitem__(0, now[0] + 6_000_000_000)), \
              patch.object(load.os, 'sched_getaffinity', return_value=load.DRIVER_CPUS), \
@@ -2203,7 +2206,7 @@ class StorageLifecycleWiring(Fixtures):
     def test_native_boundaries_share_cec_deadline_and_exact_driver_markers(self):
         error, _, saved, sampler = self.exercise('cadence')
         self.assertIsNone(error)
-        self.assertEqual(saved['resources.json']['schema'], 'cec-concurrent-resource-observations-v6')
+        self.assertEqual(saved['resources.json']['schema'], 'cec-concurrent-resource-observations-v7')
         self.assertIsNone(saved['resources.json']['network_accounting'])
         for marker in ('driver_started_ns', 'driver_finished_ns'):
             self.assertEqual(sampler.value[marker], sampler.native.value[marker])

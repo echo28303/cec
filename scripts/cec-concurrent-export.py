@@ -31,13 +31,13 @@ if len(_PROJECT_PARENTS) != 1:
 PROJECT_PARENT = _PROJECT_PARENTS[0]
 SUPPORT = PROJECT_PARENT / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', '827c35433708eba6b5acb820fce1e18a7fb9306e31bf2243b8cbafbe226254c7'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', 'ce22482dc8501f11c40c9287b43a16bd9e3d8625fd93110c98fd5dd0c9b32dd9'),
     'network': ('scripts/cec-bench-network.py', '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec'),
     'summary': ('scripts/cec-benchmark-summary.py', '4ea8e0935b0580beafc7280418241ee4be784abbf7f370e5eecd98f3458ecae2'),
     'load_summary': ('scripts/cec-load-summary.py', '04cbf612d8bf82986418025c37bae3db6fbc1a86f72e9a96c96fb6ea0f0f501c'),
     'load_export': ('scripts/cec-load-export.py', 'cfb7cf9b66ff0b223fb31dad055954f9af6a839eb067d6ea7fccc89933542c36'),
     'storage': ('scripts/cec-storage-metrics.py', 'd80ddff732912fc07801b5c3f9d3f318c97c317d3dc8633b9537ffb84b9dc784'),
-    'sampler': ('scripts/cec-bench-storage.py', '7063874cf37d6db1a1fdc2e66b38fd33d9911739d32b80c2711f2a59bb70b739'),
+    'sampler': ('scripts/cec-bench-storage.py', '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7'),
     'native_storage': ('scripts/cec-native-storage-metrics.py', '4f84e525ef0992e4b866371763699a4680cb19fe0ac0db84d7cfc74f5b959073'),
     'sequential': ('scripts/cec-bench-sequential.py', '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134'),
     # Reviewed f7140e8 component; native freezes remain separately required.
@@ -1055,12 +1055,80 @@ def native_storage_dataset(value, cec, supervisor, lifecycle, process_samples, m
         'driver_finished_ns': value['driver_finished_ns'], 'failure_codes': failures}, native_compaction(safe_members, endpoints)
 
 
+def diagnostic_history(metric_rounds, enabled):
+    """Index distinct observations; keep source snapshots and explicit gaps.
+
+    References point into node_metric_samples, avoiding a second copy of event
+    bodies. Sequence spaces are local to a member and DB-open epoch.
+    """
+    result = {'schema': 'cec-node-diagnostic-history-v1',
+        'status': 'OBSERVATIONS_RECORDED' if enabled else 'NOT_RECORDED',
+        'reason': None if enabled else 'HISTORICAL_SCHEMA_NODE_DIAGNOSTICS_NOT_RECORDED',
+        'scope': 'Bounded same-node local sequence observations only; gaps, unobserved tails, cancelled work and losses remain unknown. Method success is not payment finality.',
+        'streams': [], 'unavailable_samples': [], 'complete_recording_established': False}
+    if not enabled:
+        return result
+    streams = {}
+    for sample_index, sample in enumerate(metric_rounds):
+        for row in sample['nodes']:
+            member = row['validator_index']
+            if row['metrics'] is None:
+                result['unavailable_samples'].append({'sample_index': sample_index,
+                    'validator_index': member, 'reason': row['metrics_unavailable_reason']})
+                continue
+            snapshot = row['metrics']['diagnostics']
+            identity = (member, snapshot['db_open_epoch_hex'])
+            if not snapshot['available']:
+                result['unavailable_samples'].append({'sample_index': sample_index,
+                    'validator_index': member, 'reason': 'LOCK_POISONED'})
+                continue
+            if identity not in streams:
+                stream = {'validator_index': member, 'context': snapshot['context'],
+                    'db_open_epoch_hex': identity[1], 'sample_count': 0,
+                    'last_sequence': '0', 'observed_unique_event_count': 0,
+                    'event_references': [], 'unobserved_sequence_ranges': [],
+                    'lock_losses_max': '0', 'sequence_exhausted_observed': False}
+                streams[identity] = (stream, {}, 0)
+                result['streams'].append(stream)
+            stream, seen, last_elapsed = streams[identity]
+            previous, last = M.u64(stream['last_sequence']), M.u64(snapshot['last_sequence'])
+            require(last >= previous and M.u64(snapshot['lock_losses']) >= M.u64(stream['lock_losses_max']),
+                'DIAGNOSTIC_SNAPSHOT_REGRESSION')
+            events = snapshot['events']
+            first = M.u64(events[0]['sequence']) if events else 1
+            if first > previous + 1:
+                stream['unobserved_sequence_ranges'].append({'first': str(previous + 1),
+                    'last': str(first - 1), 'first_observed_sample_index': sample_index})
+            for event_index, event in enumerate(events):
+                seq, elapsed = M.u64(event['sequence']), M.u64(event['elapsed_ns'])
+                if seq in seen:
+                    require(event == seen[seq], 'DIAGNOSTIC_REPEATED_EVENT_CHANGED')
+                    continue
+                require(seq > previous and elapsed >= last_elapsed, 'DIAGNOSTIC_HISTORY_ORDER')
+                last_elapsed = elapsed
+                seen[seq] = event
+                stream['event_references'].append({'sequence': event['sequence'],
+                    'sample_index': sample_index, 'event_index': event_index})
+            stream.update(sample_count=stream['sample_count'] + 1, last_sequence=str(last),
+                observed_unique_event_count=len(seen), lock_losses_max=snapshot['lock_losses'],
+                sequence_exhausted_observed=stream['sequence_exhausted_observed'] or snapshot['sequence_exhausted'])
+            streams[identity] = (stream, seen, last_elapsed)
+    require(sum(item['observed_unique_event_count'] for item in result['streams'])
+        <= C.MAX_SAMPLES * 4 * C.DIAGNOSTIC_CAPACITY, 'DIAGNOSTIC_HISTORY_BOUND')
+    return result
+
+
+def resource_encoding(value):
+    return (json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('ascii')
+
+
 def resource_projection(value, supervisor, manifest, *, storage_inputs):
     version = value.get('schema')
+    diagnostics_enabled = version == 'cec-concurrent-resource-observations-v7'
     required = ('schema', 'run_id', 'scope', 'cgroup_io_mode', 'process_observations', 'node_metric_observations',
                 'clock_ticks_per_second', 'storage_before', 'limitations', 'lifecycle_task_io', 'storage_observations',
                 'native_storage_observations')
-    if version == 'cec-concurrent-resource-observations-v6':
+    if version in ('cec-concurrent-resource-observations-v6', 'cec-concurrent-resource-observations-v7'):
         keys(value, (*required, 'network_accounting'))
         network_accounting = A.sanitize(value['network_accounting'],
             expected_operators=[row['operator_id'] for row in manifest['validators']])
@@ -1176,12 +1244,15 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
                 row['health'].update({key: boolean(health[key]) for key in ('ready', 'signing_halted')})
             if item['metrics'] is not None:
                 metric = item['metrics']
-                keys(metric, ('submitted', 'rejected', 'collector_completed', 'collector_unresolved', 'transport', 'storage'))
+                keys(metric, ('submitted', 'rejected', 'collector_completed', 'collector_unresolved', 'transport', 'storage',
+                    *(('diagnostics',) if diagnostics_enabled else ())))
                 keys(metric['transport'], ('logical_frame_bytes_sent', 'logical_frame_bytes_received', 'rejected'))
                 row['metrics'] = {key: integer(metric[key]) for key in ('submitted', 'rejected', 'collector_completed', 'collector_unresolved')}
                 row['metrics']['logical_frame_attempts'] = {key: integer(metric['transport'][key]) for key in
                     ('logical_frame_bytes_sent', 'logical_frame_bytes_received', 'rejected')}
                 row['metrics']['storage'] = M.project_storage(metric['storage'], expected_contexts[row['validator_index']])
+                if diagnostics_enabled:
+                    row['metrics']['diagnostics'] = C.project_diagnostics(metric['diagnostics'], row['metrics']['storage'], M)
             rows.append(row)
         require(len(rows) == 4, 'METRIC_POPULATION')
         metrics.append({'elapsed_ns': sample['elapsed_ns'], 'sample_finished_elapsed_ns': sample['sample_finished_elapsed_ns'], 'nodes': rows})
@@ -1210,7 +1281,9 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
                 require(all(row['io'][name] >= endpoint['last']['counters'][name] for name in H.IO_NAMES), 'PROCESS_IO_REGRESSION')
                 endpoint['last'] = observation; endpoint['sample_count'] += 1
                 endpoint['delta'] = {name: row['io'][name] - endpoint['first']['counters'][name] for name in H.IO_NAMES}
-    return {'schema': 'cec-concurrent-sanitized-resources-v6', 'clock_ticks_per_second': integer(value['clock_ticks_per_second'], 1000000),
+    return {'schema': 'cec-concurrent-sanitized-resources-v7',
+        'node_diagnostic_history': diagnostic_history(metrics, diagnostics_enabled),
+        'clock_ticks_per_second': integer(value['clock_ticks_per_second'], 1000000),
         'lifecycle_task_io': lifecycle,
         'task_io_scopes': scopes,
         'ram_only': {'property_memory_swap_max': '0', 'before': swap_before, 'after_stop': None,
@@ -1436,7 +1509,7 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     require(all(C.native_config(run.manifest, run.path, member['operator_id']) == inputs['native_configs'][index]
                 for index, member in enumerate(run.manifest['validators'])), 'NATIVE_STORAGE_CONFIG_READBACK_CHANGED')
     bundle = {'benchmark-result.json': encode(result), 'companion.json': encode(companion), 'trace.json': encode(safe_trace),
-        'setup.json': encode(setup), 'resources.json': encode(resources), 'experiment-report.md': report(result, companion)}
+        'setup.json': encode(setup), 'resources.json': resource_encoding(resources), 'experiment-report.md': report(result, companion)}
     for role in ROLES:
         path = directory / ('driver/' + role + '.jsonl')
         hashes['journal/' + role] = S.sha(path)
@@ -1610,7 +1683,8 @@ def sequential_candidate_bundle(run, directory, supervisor, freezes, hashes):
         require(argv[0] == run.binary('engine_guard'), 'NATIVE_STORAGE_FROZEN_ENGINE_IMAGE')
         inputs['engine_launch_arguments'].append(argv)
     raw_resources, resource_digest = storage_input(resource_path, S.MAX_RESOURCE_JSON)
-    require(raw_resources.get('schema') == 'cec-concurrent-resource-observations-v6', 'SEQUENTIAL_NETWORK_ACCOUNTING_REQUIRED')
+    require(raw_resources.get('schema') in ('cec-concurrent-resource-observations-v6', 'cec-concurrent-resource-observations-v7'),
+        'SEQUENTIAL_NETWORK_ACCOUNTING_REQUIRED')
     resources = resource_projection(raw_resources, supervisor, run.manifest, storage_inputs=inputs)
     result, companion, safe = sequential_aggregate(trace, resources, run.manifest, drain=drain)
     H.validate_original(result)
@@ -1652,7 +1726,7 @@ def sequential_candidate_bundle(run, directory, supervisor, freezes, hashes):
                 if drain is not None else 'This closed loop does not measure a separate drain. ')
              + 'No open-loop queue growth, aggregate physical WAN/disk or A5 claim is made.\n').encode('ascii')
     bundle = {'benchmark-result.json': encode(result), 'companion.json': encode(companion), 'trace.json': encode(safe),
-        'resources.json': encode(resources), 'identity.json': encode(identity), 'experiment-report.md': text}
+        'resources.json': resource_encoding(resources), 'identity.json': encode(identity), 'experiment-report.md': text}
     if drain is not None:
         bundle['drain.json'] = encode(drain['public_drain'])
     require(set(bundle) == export_payloads('sequential', drain=drain is not None)
