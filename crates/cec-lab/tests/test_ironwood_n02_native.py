@@ -156,14 +156,31 @@ class N02OrchestrationComponent(unittest.TestCase):
         with self.assertRaisesRegex(N.Failure, "N02_SENDER_NOT_LIVE"): N.stop_sender(run)
 
     def test_survivor_census_requires_three_ready_and_sender_absent(self):
+        value = contract()
         nodes = [{"operator_id": f"v00{i}", "processes": {"node": i != 3, "engine": i != 3},
                   "health": None if i == 3 else {"ready": True, "signing_halted": False}}
                  for i in range(4)]
-        status = {"schema": "cec-lab-status-v0", "run_id": "1" * 32,
-                  "config_hash_hex": "4" * 64, "ready": False, "nodes": nodes}
-        self.assertTrue(N.validate_survivors(status))
+        status = {"schema": "cec-lab-status-v0", "run_id": value["run_id"],
+                  "config_hash_hex": value["config_hash_hex"], "ready": False, "nodes": nodes}
+        self.assertTrue(N.validate_survivors(status, value))
         nodes[1]["health"]["ready"] = False
-        with self.assertRaises(N.Failure): N.validate_survivors(status)
+        with self.assertRaises(N.Failure): N.validate_survivors(status, value)
+
+    def test_survivor_status_rejects_each_immutable_identity_mismatch(self):
+        value = contract()
+        nodes = [{"operator_id": f"v00{i}", "processes": {"node": i != 3, "engine": i != 3},
+                  "health": None if i == 3 else {"ready": True, "signing_halted": False}}
+                 for i in range(4)]
+        valid = {"schema": "cec-lab-status-v0", "run_id": value["run_id"],
+                 "config_hash_hex": value["config_hash_hex"], "ready": False, "nodes": nodes}
+        changes = [("schema", "cec-lab-status-v1"), ("run_id", "f" * 32),
+                   ("config_hash_hex", "f" * 64), ("ready", True)]
+        for field, replacement in changes:
+            status = copy.deepcopy(valid)
+            status[field] = replacement
+            with self.subTest(field=field), self.assertRaisesRegex(
+                    N.Failure, "^N02_STOPPED_STATUS_BINDING$"):
+                N.validate_survivors(status, value)
 
     def test_result_census_and_status_are_recomputed(self):
         value, actual = contract(), report()

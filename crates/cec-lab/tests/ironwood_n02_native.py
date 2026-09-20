@@ -231,9 +231,14 @@ def restart_sender(run, stopped):
     return status
 
 
-def validate_survivors(status):
+def validate_survivors(status, contract):
+    validate_contract(contract)
     exact(status, ("schema", "run_id", "config_hash_hex", "ready", "nodes"),
           "N02_STATUS_SCHEMA")
+    need(status["schema"] == "cec-lab-status-v0"
+         and status["run_id"] == contract["run_id"]
+         and status["config_hash_hex"] == contract["config_hash_hex"]
+         and status["ready"] is False, "N02_STOPPED_STATUS_BINDING")
     rows = {row.get("operator_id"): row for row in status["nodes"] if type(row) is dict}
     need(set(rows) == {"v000", "v001", "v002", "v003"}, "N02_STATUS_ROSTER")
     need(all(rows[name].get("processes") == {"node": True, "engine": True}
