@@ -1058,10 +1058,11 @@ def native_storage_dataset(value, cec, supervisor, lifecycle, process_samples, m
 def diagnostic_history(metric_rounds, enabled):
     """Index distinct observations; keep source snapshots and explicit gaps.
 
-    References point into node_metric_samples, avoiding a second copy of event
-    bodies. Sequence spaces are local to a member and DB-open epoch.
+    One range per contributing snapshot points into node_metric_samples,
+    avoiding both event copies and per-event reference expansion. Sequence
+    spaces are local to a member and DB-open epoch.
     """
-    result = {'schema': 'cec-node-diagnostic-history-v1',
+    result = {'schema': 'cec-node-diagnostic-history-v2',
         'status': 'OBSERVATIONS_RECORDED' if enabled else 'NOT_RECORDED',
         'reason': None if enabled else 'HISTORICAL_SCHEMA_NODE_DIAGNOSTICS_NOT_RECORDED',
         'scope': 'Bounded same-node local sequence observations only; gaps, unobserved tails, cancelled work and losses remain unknown. Method success is not payment finality.',
@@ -1086,19 +1087,21 @@ def diagnostic_history(metric_rounds, enabled):
                 stream = {'validator_index': member, 'context': snapshot['context'],
                     'db_open_epoch_hex': identity[1], 'sample_count': 0,
                     'last_sequence': '0', 'observed_unique_event_count': 0,
-                    'event_references': [], 'unobserved_sequence_ranges': [],
+                    'event_ranges': [], 'unobserved_sequence_ranges': [],
                     'lock_losses_max': '0', 'sequence_exhausted_observed': False}
                 streams[identity] = (stream, {}, 0)
                 result['streams'].append(stream)
             stream, seen, last_elapsed = streams[identity]
             previous, last = M.u64(stream['last_sequence']), M.u64(snapshot['last_sequence'])
-            require(last >= previous and M.u64(snapshot['lock_losses']) >= M.u64(stream['lock_losses_max']),
+            require(last >= previous and M.u64(snapshot['lock_losses']) >= M.u64(stream['lock_losses_max'])
+                and (not stream['sequence_exhausted_observed'] or snapshot['sequence_exhausted']),
                 'DIAGNOSTIC_SNAPSHOT_REGRESSION')
             events = snapshot['events']
             first = M.u64(events[0]['sequence']) if events else 1
             if first > previous + 1:
                 stream['unobserved_sequence_ranges'].append({'first': str(previous + 1),
                     'last': str(first - 1), 'first_observed_sample_index': sample_index})
+            first_new_event, new_count = None, 0
             for event_index, event in enumerate(events):
                 seq, elapsed = M.u64(event['sequence']), M.u64(event['elapsed_ns'])
                 if seq in seen:
@@ -1107,14 +1110,20 @@ def diagnostic_history(metric_rounds, enabled):
                 require(seq > previous and elapsed >= last_elapsed, 'DIAGNOSTIC_HISTORY_ORDER')
                 last_elapsed = elapsed
                 seen[seq] = event
-                stream['event_references'].append({'sequence': event['sequence'],
-                    'sample_index': sample_index, 'event_index': event_index})
+                if first_new_event is None:
+                    first_new_event = event_index
+                new_count += 1
+            if new_count:
+                stream['event_ranges'].append({'sample_index': sample_index,
+                    'first_event_index': first_new_event, 'event_count': new_count})
             stream.update(sample_count=stream['sample_count'] + 1, last_sequence=str(last),
                 observed_unique_event_count=len(seen), lock_losses_max=snapshot['lock_losses'],
                 sequence_exhausted_observed=stream['sequence_exhausted_observed'] or snapshot['sequence_exhausted'])
             streams[identity] = (stream, seen, last_elapsed)
     require(sum(item['observed_unique_event_count'] for item in result['streams'])
         <= C.MAX_SAMPLES * 4 * C.DIAGNOSTIC_CAPACITY, 'DIAGNOSTIC_HISTORY_BOUND')
+    require(sum(len(item['event_ranges']) for item in result['streams']) <= C.MAX_SAMPLES * 4,
+        'DIAGNOSTIC_REFERENCE_BOUND')
     return result
 
 

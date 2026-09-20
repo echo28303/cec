@@ -103,10 +103,10 @@ class DiagnosticContract(unittest.TestCase):
         history = X.diagnostic_history(rounds([B.diagnostics(last=2), B.diagnostics(last=3), B.diagnostics(last=3)]), True)
         stream = history['streams'][0]
         self.assertEqual(stream['observed_unique_event_count'], 3)
-        self.assertEqual(stream['event_references'], [
-            {'sequence': '1', 'sample_index': 0, 'event_index': 0},
-            {'sequence': '2', 'sample_index': 0, 'event_index': 1},
-            {'sequence': '3', 'sample_index': 1, 'event_index': 2}])
+        self.assertEqual(stream['event_ranges'], [
+            {'sample_index': 0, 'first_event_index': 0, 'event_count': 2},
+            {'sample_index': 1, 'first_event_index': 2, 'event_count': 1}])
+        self.assertEqual(history['schema'], 'cec-node-diagnostic-history-v2')
         self.assertFalse(history['complete_recording_established'])
 
     def test_history_records_evicted_unsampled_ranges_and_losses(self):
@@ -132,6 +132,20 @@ class DiagnosticContract(unittest.TestCase):
         history = X.diagnostic_history(values, True)
         self.assertEqual(len(history['streams']), 2)
         self.assertEqual([x['reason'] for x in history['unavailable_samples']], ['LOCK_POISONED', 'API_BUSY'])
+
+    def test_history_latches_exhaustion_only_within_same_epoch(self):
+        value = B.diagnostics(last=(1 << 64) - 1)
+        for event in value['events']:
+            event['elapsed_ns'] = event['sequence']
+        exhausted = copy.deepcopy(value); exhausted['sequence_exhausted'] = True
+        forward = X.diagnostic_history(rounds([value, exhausted]), True)
+        self.assertTrue(forward['streams'][0]['sequence_exhausted_observed'])
+        with self.assertRaisesRegex(X.Failure, '^DIAGNOSTIC_SNAPSHOT_REGRESSION$'):
+            X.diagnostic_history(rounds([exhausted, value]), True)
+        restart = rounds([exhausted, B.diagnostics(last=1)])
+        restart[1]['nodes'][0]['metrics']['diagnostics']['db_open_epoch_hex'] = 'f' * 32
+        history = X.diagnostic_history(restart, True)
+        self.assertEqual([item['sequence_exhausted_observed'] for item in history['streams']], [True, False])
 
     def test_historical_resources_explicitly_have_no_diagnostic_evidence(self):
         history = X.diagnostic_history([], False)
