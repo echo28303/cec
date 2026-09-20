@@ -36,6 +36,33 @@ MINIMUM_FREE_BYTES = 100 * 1024 * 1024 * 1024
 EXPECTED_RUN_ID = "b22910aa7339422c9a51958d47e5a07c"
 EXPECTED_MANIFEST_SHA256 = "e5fb5ed73d50842a14cc6695ae07c9dfb2a7a3ad0af0db18af6bdb026f058f50"
 KINDS = ("payment", "reservation_certificate", "publish_vote", "receipt")
+STORAGE_CONTEXT_FIELDS = ("run_id", "mode", "network_id_hex", "config_hash_hex", "profile_id_hex",
+                          "transport_peer_id", "native_engine_node_id")
+STORAGE_FIELDS = ("schema_version", "scope", "context", "db_open_epoch_hex", "sample_started_ns",
+                  "sample_finished_ns", "clock_scope", "statistics_available",
+                  "configured_statistics_level", "collection_scope", "counter_scope", "counter_units",
+                  "counters", "db_gauge_scope", "db_gauges", "column_family_gauge_units",
+                  "column_families")
+STORAGE_COUNTER_UNITS = {
+    "compact_file_read_bytes": "bytes", "compact_file_write_bytes": "bytes",
+    "flush_file_write_bytes": "bytes", "compaction_cpu_us": "microseconds",
+    "timed_compaction_runs": "recorded_runs", "compaction_run_us": "microseconds",
+    "timed_flush_runs": "recorded_runs", "flush_run_us": "microseconds",
+}
+STORAGE_CF_UNITS = {
+    "compaction_pending": "boolean_0_or_1", "mem_table_flush_pending": "boolean_0_or_1",
+    "immutable_memtables": "count",
+    "estimated_pending_compaction_bytes": "bytes_level_compaction_estimate",
+    "background_errors": "count",
+}
+STORAGE_CF_NAMES = ("default", "meta", "tx", "reserve_history", "reserve_votes", "certified_owner",
+                    "rc", "publish_votes", "receipts", "checkpoint_spends", "checkpoint_tx",
+                    "commitments", "tree_state", "checkpoint_blocks", "prepared", "outbox", "evidence")
+DIAGNOSTIC_FIELDS = ("schema_version", "available", "context", "db_open_epoch_hex", "scope",
+                     "admission_scope", "outcome_scope", "vote_scope", "attempt_scope", "capacity",
+                     "last_sequence", "evicted", "sequence_exhausted", "lock_losses", "events")
+DIAGNOSTIC_EVENT_FIELDS = ("sequence", "elapsed_ns", "tx_id_hex", "stage", "origin", "outcome",
+                           "code", "attempt", "peer_index", "verified_votes", "quorum")
 
 
 class MatrixError(Exception):
@@ -398,8 +425,10 @@ class Matrix:
         return block, commit
 
     def metrics_shape(self, metrics):
-        require(set(metrics) == {"submitted", "rejected", "collector_completed", "collector_unresolved",
-                                 "reserve", "publish", "collector", "verify", "timing_scope", "transport"},
+        require(type(metrics) is dict
+                and set(metrics) == {"submitted", "rejected", "collector_completed", "collector_unresolved",
+                                     "reserve", "publish", "collector", "verify", "timing_scope", "transport",
+                                     "storage", "diagnostics"},
                 "AGGREGATE_METRICS_KEYS")
         for name in ["submitted", "rejected", "collector_completed", "collector_unresolved"]:
             require(type(metrics[name]) is int and 0 <= metrics[name] < 2**64, "AGGREGATE_COUNTER_BOUND")
@@ -417,6 +446,120 @@ class Matrix:
                 "AGGREGATE_TRANSPORT_KEYS")
         for name in ["logical_frame_bytes_sent", "logical_frame_bytes_received", "rejected"]:
             require(type(transport[name]) is int and 0 <= transport[name] < 2**64, "AGGREGATE_TRANSPORT_BOUND")
+        storage = metrics["storage"]
+        require(type(storage) is dict and set(storage) == set(STORAGE_FIELDS), "AGGREGATE_STORAGE_KEYS")
+        context = storage["context"]
+        require(type(context) is dict and set(context) == set(STORAGE_CONTEXT_FIELDS),
+                "AGGREGATE_STORAGE_CONTEXT_KEYS")
+        require(self.canonical_hex(context["run_id"], 32)
+                and type(context["mode"]) is str and context["mode"] in {"cec", "bft-control"}
+                and all(self.canonical_hex(context[name], 64)
+                        for name in ["network_id_hex", "config_hash_hex", "profile_id_hex"])
+                and type(context["transport_peer_id"]) is str
+                and 32 <= len(context["transport_peer_id"]) <= 96
+                and all(character in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+                        for character in context["transport_peer_id"])
+                and self.canonical_hex(context["native_engine_node_id"], 40),
+                "AGGREGATE_STORAGE_CONTEXT")
+        require(storage["schema_version"] == "cec-storage-metrics-v1"
+                and type(storage["statistics_available"]) is bool
+                and storage["counter_units"] == STORAGE_COUNTER_UNITS
+                and storage["column_family_gauge_units"] == STORAGE_CF_UNITS,
+                "AGGREGATE_STORAGE_SCHEMA")
+        epoch = storage["db_open_epoch_hex"]
+        started = self.metric_decimal(storage["sample_started_ns"])
+        finished = self.metric_decimal(storage["sample_finished_ns"])
+        require(self.canonical_hex(epoch, 32) and started <= finished, "AGGREGATE_STORAGE_BRACKET")
+        require(type(storage["counters"]) is dict
+                and set(storage["counters"]) == set(STORAGE_COUNTER_UNITS), "AGGREGATE_STORAGE_COUNTER_KEYS")
+        counter_values = [self.storage_metric(value, {"STATISTICS_DISABLED"})
+                          for value in storage["counters"].values()]
+        require((all(value is not None for value in counter_values) if storage["statistics_available"]
+                 else all(value is None for value in counter_values)),
+                "AGGREGATE_STORAGE_STATISTICS")
+        require(type(storage["db_gauges"]) is dict
+                and set(storage["db_gauges"]) == {"running_compactions", "running_flushes"},
+                "AGGREGATE_STORAGE_GAUGE_KEYS")
+        for value in storage["db_gauges"].values():
+            self.storage_metric(value, {"UNSUPPORTED_PROPERTY", "PROPERTY_READ_FAILED"})
+        families = storage["column_families"]
+        require(type(families) is list and len(families) == len(STORAGE_CF_NAMES),
+                "AGGREGATE_STORAGE_CF_COUNT")
+        for family, expected in zip(families, STORAGE_CF_NAMES):
+            require(type(family) is dict and set(family) == {"name", *STORAGE_CF_UNITS}
+                    and family["name"] == expected, "AGGREGATE_STORAGE_CF_KEYS")
+            for name in STORAGE_CF_UNITS:
+                reasons = {"UNSUPPORTED_PROPERTY", "PROPERTY_READ_FAILED", "MISSING_COLUMN_FAMILY"}
+                if name in {"compaction_pending", "mem_table_flush_pending"}:
+                    reasons.add("INVALID_PROPERTY_VALUE")
+                value = self.storage_metric(family[name], reasons)
+                if name in {"compaction_pending", "mem_table_flush_pending"} and value is not None:
+                    require(value <= 1, "AGGREGATE_STORAGE_FLAG")
+        self.diagnostics_shape(metrics["diagnostics"], context, epoch)
+
+    @staticmethod
+    def canonical_hex(value, length):
+        return (type(value) is str and len(value) == length
+                and all(character in "0123456789abcdef" for character in value))
+
+    @staticmethod
+    def metric_decimal(value):
+        require(type(value) is str and len(value) <= 20 and value.isascii() and value.isdecimal()
+                and (value == "0" or not value.startswith("0")), "AGGREGATE_DECIMAL")
+        parsed = int(value)
+        require(parsed < 2**64, "AGGREGATE_DECIMAL_BOUND")
+        return parsed
+
+    def storage_metric(self, value, reasons):
+        require(type(value) is dict and set(value) == {"value", "unavailable_reason"},
+                "AGGREGATE_STORAGE_METRIC_KEYS")
+        if value["value"] is None:
+            require(type(value["unavailable_reason"]) is str and value["unavailable_reason"] in reasons,
+                    "AGGREGATE_STORAGE_UNAVAILABLE")
+            return None
+        require(value["unavailable_reason"] is None, "AGGREGATE_STORAGE_VALUE_REASON")
+        return self.metric_decimal(value["value"])
+
+    def diagnostics_shape(self, diagnostics, context, epoch):
+        require(type(diagnostics) is dict and diagnostics.get("schema_version") == "cec-node-diagnostics-v1"
+                and type(diagnostics.get("available")) is bool, "AGGREGATE_DIAGNOSTICS_SCHEMA")
+        expected = (set(DIAGNOSTIC_FIELDS) if diagnostics["available"]
+                    else {"schema_version", "available", "context", "db_open_epoch_hex", "unavailable_reason"})
+        require(set(diagnostics) == expected, "AGGREGATE_DIAGNOSTICS_KEYS")
+        require(diagnostics["context"] == context and diagnostics["db_open_epoch_hex"] == epoch,
+                "AGGREGATE_DIAGNOSTICS_CONTEXT")
+        if not diagnostics["available"]:
+            require(diagnostics["unavailable_reason"] == "LOCK_POISONED", "AGGREGATE_DIAGNOSTICS_UNAVAILABLE")
+            return
+        last = self.metric_decimal(diagnostics["last_sequence"])
+        evicted = self.metric_decimal(diagnostics["evicted"])
+        self.metric_decimal(diagnostics["lock_losses"])
+        events = diagnostics["events"]
+        require(type(diagnostics["capacity"]) is int and diagnostics["capacity"] == 128
+                and type(diagnostics["sequence_exhausted"]) is bool
+                and (not diagnostics["sequence_exhausted"] or last == 2**64 - 1)
+                and type(events) is list and len(events) == min(last, 128)
+                and evicted == max(0, last - 128), "AGGREGATE_DIAGNOSTICS_CENSUS")
+        require(all(type(diagnostics[name]) is str and diagnostics[name]
+                    for name in ["scope", "admission_scope", "outcome_scope", "vote_scope", "attempt_scope"]),
+                "AGGREGATE_DIAGNOSTICS_SCOPE")
+        previous_elapsed = 0
+        for index, event in enumerate(events):
+            require(type(event) is dict and set(event) == set(DIAGNOSTIC_EVENT_FIELDS),
+                    "AGGREGATE_DIAGNOSTIC_EVENT_KEYS")
+            sequence, elapsed = self.metric_decimal(event["sequence"]), self.metric_decimal(event["elapsed_ns"])
+            require(sequence == last - len(events) + index + 1 and elapsed >= previous_elapsed,
+                    "AGGREGATE_DIAGNOSTIC_EVENT_ORDER")
+            previous_elapsed = elapsed
+            require(event["tx_id_hex"] is None or self.canonical_hex(event["tx_id_hex"], 64),
+                    "AGGREGATE_DIAGNOSTIC_TX_ID")
+            require(all(type(event[name]) is str and event[name]
+                        for name in ["stage", "origin", "outcome"])
+                    and (event["code"] is None or type(event["code"]) is str and event["code"])
+                    and all(event[name] is None or type(event[name]) is int and 0 <= event[name] <= maximum
+                            for name, maximum in [("attempt", 2), ("peer_index", 3),
+                                                  ("verified_votes", 4), ("quorum", 4)]),
+                    "AGGREGATE_DIAGNOSTIC_EVENT_VALUE")
 
     def full_history(self):
         directory = self.directory / "api-history"
