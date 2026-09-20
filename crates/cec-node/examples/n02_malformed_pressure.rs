@@ -12,15 +12,16 @@ use libp2p::{
     request_response::{self, ProtocolSupport},
     swarm::SwarmEvent,
 };
+use rustix::fs::{Mode, OFlags, open};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     env, fs,
-    fs::OpenOptions,
+    fs::File,
     future::Future,
-    io::{self, Write},
-    os::unix::{fs::OpenOptionsExt, fs::PermissionsExt},
+    io::{self, Read, Seek, Write},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     pin::Pin,
     time::Duration,
@@ -28,7 +29,8 @@ use std::{
 use tokio::{sync::mpsc, time::Instant};
 
 const PLAN_SCHEMA: &str = "cec-n02-malformed-pressure-plan-v1";
-const RESULT_SCHEMA: &str = "cec-n02-malformed-pressure-result-v1";
+const RESULT_SCHEMA: &str = "cec-n02-malformed-pressure-result-v2";
+const RESERVATION_SCHEMA: &str = "cec-n02-malformed-pressure-output-reservation-v1";
 const ROLE: &str = "n02-test-only-raw-transport";
 const PROTOCOL: &str = "/cec/v0/1";
 const MAX_PLAN_BYTES: u64 = 64 * 1024;
@@ -56,7 +58,7 @@ struct AppError(&'static str);
 
 type AppResult<T> = Result<T, AppError>;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
     schema: String,
@@ -74,7 +76,7 @@ struct Plan {
     incomplete_prefix: IncompletePrefix,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "scope", rename_all = "snake_case", deny_unknown_fields)]
 enum Target {
     LoopbackFixture {
@@ -89,7 +91,7 @@ enum Target {
     },
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PlanContext {
     network_hex: String,
@@ -97,7 +99,7 @@ struct PlanContext {
     profile_hex: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct IncompletePrefix {
     count: usize,
@@ -141,7 +143,14 @@ struct RawRequest {
 struct RawCodec {
     context: Context,
     max_frame: usize,
-    written: mpsc::Sender<String>,
+    written: mpsc::Sender<WrittenNotice>,
+    origin: Instant,
+}
+
+#[derive(Debug)]
+struct WrittenNotice {
+    identity: String,
+    local_flush_elapsed_ns: u64,
 }
 
 impl request_response::Codec for RawCodec {
@@ -192,7 +201,10 @@ impl request_response::Codec for RawCodec {
         io.write_all(&request.bytes).await?;
         io.flush().await?;
         self.written
-            .try_send(request.identity)
+            .try_send(WrittenNotice {
+                identity: request.identity,
+                local_flush_elapsed_ns: elapsed_ns(self.origin),
+            })
             .map_err(|_| io::ErrorKind::Other)?;
         tokio::time::sleep(request.hold).await;
         io.close().await
@@ -233,10 +245,13 @@ struct Outcome {
     written: bool,
     terminal: Option<Terminal>,
     code: Option<&'static str>,
+    sender_offer_elapsed_ns: Option<u64>,
+    local_write_flush_elapsed_ns: Option<u64>,
+    sender_terminal_elapsed_ns: Option<u64>,
 }
 
 struct Accounting<'a> {
-    written_rx: &'a mut mpsc::Receiver<String>,
+    written_rx: &'a mut mpsc::Receiver<WrittenNotice>,
     indexes: &'a HashMap<String, usize>,
     pending: &'a mut HashMap<request_response::OutboundRequestId, usize>,
     outcomes: &'a mut [Outcome],
@@ -250,6 +265,16 @@ struct PublicOutcome {
     written: bool,
     terminal: Terminal,
     code: &'static str,
+    sender_offer_elapsed_ns: Option<u64>,
+    local_write_flush_elapsed_ns: Option<u64>,
+    sender_terminal_elapsed_ns: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct Clock {
+    kind: &'static str,
+    unit: &'static str,
+    origin: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -273,8 +298,14 @@ struct Report {
     sender_peer_id: String,
     target_peer_id: String,
     status: &'static str,
+    error_code: Option<&'static str>,
+    clock: Clock,
     counts: Counts,
     outcomes: Vec<PublicOutcome>,
+}
+
+struct ReservedOutput {
+    file: File,
 }
 
 fn parse_cli() -> AppResult<Cli> {
@@ -317,16 +348,43 @@ fn parse_cli() -> AppResult<Cli> {
     })
 }
 
-fn read_bounded(path: &Path, maximum: u64, code: &'static str) -> AppResult<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path).map_err(|_| AppError(code))?;
-    if !metadata.file_type().is_file() || metadata.len() > maximum {
+fn elapsed_ns(origin: Instant) -> u64 {
+    u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn open_bounded(path: &Path, maximum: u64, code: &'static str) -> AppResult<File> {
+    let descriptor = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| AppError(code))?;
+    let file = File::from(descriptor);
+    let metadata = file.metadata().map_err(|_| AppError(code))?;
+    if !metadata.is_file() || metadata.len() > maximum {
         return Err(AppError(code));
     }
-    let bytes = fs::read(path).map_err(|_| AppError(code))?;
-    if bytes.len() as u64 != metadata.len() || bytes.len() as u64 > maximum {
+    Ok(file)
+}
+
+fn read_opened_bounded(file: File, maximum: u64, code: &'static str) -> AppResult<Vec<u8>> {
+    let limit = maximum.checked_add(1).ok_or(AppError(code))?;
+    let capacity = usize::try_from(limit).map_err(|_| AppError(code))?;
+    let mut bytes = Vec::with_capacity(capacity);
+    if file.take(limit).read_to_end(&mut bytes).is_err() {
+        bytes.fill(0);
+        return Err(AppError(code));
+    }
+    if bytes.len() as u64 > maximum {
+        bytes.fill(0);
         return Err(AppError(code));
     }
     Ok(bytes)
+}
+
+fn read_bounded(path: &Path, maximum: u64, code: &'static str) -> AppResult<Vec<u8>> {
+    let file = open_bounded(path, maximum, code)?;
+    read_opened_bounded(file, maximum, code)
 }
 
 fn load_plan(path: &Path, expected: &str) -> AppResult<(Plan, String)> {
@@ -342,20 +400,32 @@ fn load_plan(path: &Path, expected: &str) -> AppResult<(Plan, String)> {
     Ok((plan, actual))
 }
 
-fn load_transport_key(path: &Path, expected: PeerId) -> AppResult<identity::Keypair> {
-    let metadata = fs::symlink_metadata(path).map_err(|_| AppError("KEY_READ"))?;
-    if !metadata.file_type().is_file()
-        || metadata.len() == 0
-        || metadata.len() > MAX_KEY_BYTES
+fn effective_uid() -> AppResult<u32> {
+    fs::metadata("/proc/self")
+        .map(|metadata| metadata.uid())
+        .map_err(|_| AppError("KEY_FILE_POLICY"))
+}
+
+fn open_transport_key(path: &Path, owner_uid: u32) -> AppResult<File> {
+    let file = open_bounded(path, MAX_KEY_BYTES, "KEY_FILE_POLICY")?;
+    let metadata = file.metadata().map_err(|_| AppError("KEY_FILE_POLICY"))?;
+    if metadata.len() == 0
+        || metadata.uid() != owner_uid
+        || metadata.nlink() != 1
         || metadata.permissions().mode() & 0o077 != 0
     {
         return Err(AppError("KEY_FILE_POLICY"));
     }
-    let mut bytes = fs::read(path).map_err(|_| AppError("KEY_READ"))?;
-    if bytes.len() as u64 != metadata.len() {
-        bytes.fill(0);
-        return Err(AppError("KEY_READ"));
-    }
+    Ok(file)
+}
+
+fn load_transport_key_for_owner(
+    path: &Path,
+    expected: PeerId,
+    owner_uid: u32,
+) -> AppResult<identity::Keypair> {
+    let file = open_transport_key(path, owner_uid)?;
+    let mut bytes = read_opened_bounded(file, MAX_KEY_BYTES, "KEY_READ")?;
     let decoded = identity::Keypair::from_protobuf_encoding(&bytes);
     bytes.fill(0);
     let key = decoded.map_err(|_| AppError("KEY_ENCODING"))?;
@@ -363,6 +433,10 @@ fn load_transport_key(path: &Path, expected: PeerId) -> AppResult<identity::Keyp
         return Err(AppError("KEY_IDENTITY_MISMATCH"));
     }
     Ok(key)
+}
+
+fn load_transport_key(path: &Path, expected: PeerId) -> AppResult<identity::Keypair> {
+    load_transport_key_for_owner(path, expected, effective_uid()?)
 }
 
 fn lower_hex(value: &str, bytes: usize) -> bool {
@@ -381,11 +455,7 @@ fn decode_id(value: &str) -> AppResult<[u8; 32]> {
 }
 
 fn valid_run_id(value: &str) -> bool {
-    (1..=64).contains(&value.len())
-        && value.as_bytes()[0].is_ascii_lowercase()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    lower_hex(value, 16)
 }
 
 fn namespace_inode(path: &str) -> AppResult<u64> {
@@ -581,7 +651,8 @@ fn named_cases(context: &Context, max_frame: usize) -> AppResult<Vec<(&'static s
 fn build_swarm(
     key: &identity::Keypair,
     plan: &ValidatedPlan,
-    written: mpsc::Sender<String>,
+    written: mpsc::Sender<WrittenNotice>,
+    origin: Instant,
 ) -> AppResult<RawSwarm> {
     let transport = cec_network::transport(key).map_err(|_| AppError("TRANSPORT_INIT"))?;
     let behaviour = request_response::Behaviour::with_codec(
@@ -589,6 +660,7 @@ fn build_swarm(
             context: plan.context,
             max_frame: plan.source.max_frame,
             written,
+            origin,
         },
         [(StreamProtocol::new(PROTOCOL), ProtocolSupport::Outbound)],
         request_response::Config::default()
@@ -614,6 +686,9 @@ fn planned_outcomes(plan: &ValidatedPlan) -> Vec<Outcome> {
             written: false,
             terminal: None,
             code: None,
+            sender_offer_elapsed_ns: None,
+            local_write_flush_elapsed_ns: None,
+            sender_terminal_elapsed_ns: None,
         })
         .collect::<Vec<_>>();
     outcomes.extend(
@@ -624,23 +699,31 @@ fn planned_outcomes(plan: &ValidatedPlan) -> Vec<Outcome> {
             written: false,
             terminal: None,
             code: None,
+            sender_offer_elapsed_ns: None,
+            local_write_flush_elapsed_ns: None,
+            sender_terminal_elapsed_ns: None,
         }),
     );
     outcomes
 }
 
 fn record_written(
-    identity: String,
+    notice: WrittenNotice,
     indexes: &HashMap<String, usize>,
     outcomes: &mut [Outcome],
 ) -> AppResult<()> {
     let index = *indexes
-        .get(&identity)
+        .get(&notice.identity)
         .ok_or(AppError("INTERNAL_WRITTEN_ID"))?;
-    if outcomes[index].written {
+    if outcomes[index].written
+        || outcomes[index]
+            .sender_offer_elapsed_ns
+            .is_none_or(|offered| offered > notice.local_flush_elapsed_ns)
+    {
         return Err(AppError("INTERNAL_WRITTEN_DUPLICATE"));
     }
     outcomes[index].written = true;
+    outcomes[index].local_write_flush_elapsed_ns = Some(notice.local_flush_elapsed_ns);
     Ok(())
 }
 
@@ -648,6 +731,7 @@ fn record_terminal(
     request_id: request_response::OutboundRequestId,
     terminal: Terminal,
     code: &'static str,
+    terminal_elapsed_ns: u64,
     pending: &mut HashMap<request_response::OutboundRequestId, usize>,
     outcomes: &mut [Outcome],
 ) -> AppResult<()> {
@@ -659,6 +743,7 @@ fn record_terminal(
     }
     outcomes[index].terminal = Some(terminal);
     outcomes[index].code = Some(code);
+    outcomes[index].sender_terminal_elapsed_ns = Some(terminal_elapsed_ns);
     Ok(())
 }
 
@@ -679,6 +764,7 @@ fn failure_class(error: request_response::OutboundFailure) -> (Terminal, &'stati
 fn handle_swarm_event(
     event: SwarmEvent<request_response::Event<RawRequest, Vec<u8>>>,
     expected_target: PeerId,
+    origin: Instant,
     pending: &mut HashMap<request_response::OutboundRequestId, usize>,
     outcomes: &mut [Outcome],
 ) -> AppResult<()> {
@@ -695,6 +781,7 @@ fn handle_swarm_event(
                 request_id,
                 Terminal::Completed,
                 "UNEXPECTED_RESPONSE",
+                elapsed_ns(origin),
                 pending,
                 outcomes,
             )?;
@@ -709,7 +796,14 @@ fn handle_swarm_event(
                 return Err(AppError("UNEXPECTED_PEER"));
             }
             let (terminal, code) = failure_class(error);
-            record_terminal(request_id, terminal, code, pending, outcomes)?;
+            record_terminal(
+                request_id,
+                terminal,
+                code,
+                elapsed_ns(origin),
+                pending,
+                outcomes,
+            )?;
         }
         SwarmEvent::Behaviour(request_response::Event::Message {
             message: request_response::Message::Request { .. },
@@ -730,13 +824,13 @@ fn offer(
     index: usize,
     bytes: Vec<u8>,
     hold: Duration,
-    outcomes: &mut [Outcome],
-    pending: &mut HashMap<request_response::OutboundRequestId, usize>,
+    origin: Instant,
+    accounting: &mut Accounting<'_>,
 ) -> AppResult<()> {
-    if outcomes[index].offered || outcomes[index].terminal.is_some() {
+    if accounting.outcomes[index].offered || accounting.outcomes[index].terminal.is_some() {
         return Err(AppError("INTERNAL_OFFER_STATE"));
     }
-    let identity = outcomes[index].request_identity.clone();
+    let identity = accounting.outcomes[index].request_identity.clone();
     let request_id = swarm.behaviour_mut().send_request_with_addresses(
         &plan.target,
         RawRequest {
@@ -746,8 +840,9 @@ fn offer(
         },
         vec![plan.address.clone()],
     );
-    outcomes[index].offered = true;
-    if pending.insert(request_id, index).is_some() {
+    accounting.outcomes[index].offered = true;
+    accounting.outcomes[index].sender_offer_elapsed_ns = Some(elapsed_ns(origin));
+    if accounting.pending.insert(request_id, index).is_some() {
         return Err(AppError("INTERNAL_REQUEST_ID"));
     }
     Ok(())
@@ -758,6 +853,7 @@ async fn poll_pending(
     plan: &ValidatedPlan,
     accounting: &mut Accounting<'_>,
     deadline: Instant,
+    origin: Instant,
     shutdown: &mut Pin<Box<dyn Future<Output = io::Result<()>> + Send>>,
 ) -> AppResult<PollEnd> {
     while !accounting.pending.is_empty() {
@@ -767,7 +863,7 @@ async fn poll_pending(
                 record_written(value.ok_or(AppError("WRITTEN_CHANNEL_CLOSED"))?, accounting.indexes, accounting.outcomes)?;
             }
             event = swarm.select_next_some() => {
-                handle_swarm_event(event, plan.target, accounting.pending, accounting.outcomes)?;
+                handle_swarm_event(event, plan.target, origin, accounting.pending, accounting.outcomes)?;
             }
             _ = shutdown.as_mut() => return Ok(PollEnd::Cancelled),
             _ = tokio::time::sleep_until(deadline) => return Ok(PollEnd::Cancelled),
@@ -783,6 +879,7 @@ async fn drain_after_cancellation(
     swarm: &mut RawSwarm,
     plan: &ValidatedPlan,
     accounting: &mut Accounting<'_>,
+    origin: Instant,
 ) -> AppResult<()> {
     let drain = Instant::now() + Duration::from_millis(plan.source.drain_timeout_ms);
     while !accounting.pending.is_empty() && Instant::now() < drain {
@@ -792,7 +889,7 @@ async fn drain_after_cancellation(
                 record_written(value.ok_or(AppError("WRITTEN_CHANNEL_CLOSED"))?, accounting.indexes, accounting.outcomes)?;
             }
             event = swarm.select_next_some() => {
-                handle_swarm_event(event, plan.target, accounting.pending, accounting.outcomes)?;
+                handle_swarm_event(event, plan.target, origin, accounting.pending, accounting.outcomes)?;
             }
             _ = tokio::time::sleep_until(drain) => break,
         }
@@ -800,40 +897,104 @@ async fn drain_after_cancellation(
     while let Ok(identity) = accounting.written_rx.try_recv() {
         record_written(identity, accounting.indexes, accounting.outcomes)?;
     }
-    for (_, index) in accounting.pending.drain() {
-        accounting.outcomes[index].terminal = Some(Terminal::Cancelled);
-        accounting.outcomes[index].code = Some("OUTSTANDING_CANCELLED");
-    }
-    for outcome in accounting
-        .outcomes
-        .iter_mut()
-        .filter(|outcome| !outcome.offered)
-    {
-        outcome.terminal = Some(Terminal::Cancelled);
-        outcome.code = Some("CANCELLED_BEFORE_OFFER");
-    }
+    mark_remaining(
+        accounting.pending,
+        accounting.outcomes,
+        origin,
+        "OUTSTANDING_CANCELLED",
+        "CANCELLED_BEFORE_OFFER",
+    );
     Ok(())
+}
+
+fn mark_remaining(
+    pending: &mut HashMap<request_response::OutboundRequestId, usize>,
+    outcomes: &mut [Outcome],
+    origin: Instant,
+    offered_code: &'static str,
+    unoffered_code: &'static str,
+) {
+    let terminal_elapsed_ns = elapsed_ns(origin);
+    for (_, index) in pending.drain() {
+        if outcomes[index].terminal.is_none() {
+            outcomes[index].terminal = Some(Terminal::Cancelled);
+            outcomes[index].code = Some(offered_code);
+            outcomes[index].sender_terminal_elapsed_ns = Some(terminal_elapsed_ns);
+        }
+    }
+    for outcome in outcomes.iter_mut().filter(|outcome| !outcome.offered) {
+        outcome.terminal = Some(Terminal::Cancelled);
+        outcome.code = Some(unoffered_code);
+        outcome.sender_terminal_elapsed_ns = Some(terminal_elapsed_ns);
+    }
+}
+
+fn settle_after_error(accounting: &mut Accounting<'_>, origin: Instant) {
+    while let Ok(notice) = accounting.written_rx.try_recv() {
+        if let Some(index) = accounting.indexes.get(&notice.identity).copied()
+            && !accounting.outcomes[index].written
+            && accounting.outcomes[index]
+                .sender_offer_elapsed_ns
+                .is_some_and(|offered| offered <= notice.local_flush_elapsed_ns)
+        {
+            accounting.outcomes[index].written = true;
+            accounting.outcomes[index].local_write_flush_elapsed_ns =
+                Some(notice.local_flush_elapsed_ns);
+        }
+    }
+    mark_remaining(
+        accounting.pending,
+        accounting.outcomes,
+        origin,
+        "POST_START_ERROR_CANCELLED",
+        "POST_START_ERROR_BEFORE_OFFER",
+    );
+}
+
+#[derive(Clone, Copy)]
+enum Lifecycle {
+    Finished,
+    Cancelled,
+    Incomplete(&'static str),
 }
 
 fn finalize_report(
     plan: &ValidatedPlan,
     plan_hash: String,
-    outcomes: Vec<Outcome>,
-    cancelled: bool,
-) -> AppResult<Report> {
+    mut outcomes: Vec<Outcome>,
+    mut lifecycle: Lifecycle,
+    origin: Instant,
+) -> Report {
+    if outcomes
+        .iter()
+        .any(|outcome| outcome.terminal.is_none() || outcome.code.is_none())
+    {
+        let terminal_elapsed_ns = elapsed_ns(origin);
+        for outcome in outcomes.iter_mut() {
+            if outcome.terminal.is_none() || outcome.code.is_none() {
+                outcome.terminal = Some(Terminal::Cancelled);
+                outcome.code = Some("INTERNAL_UNACCOUNTED");
+                outcome.sender_terminal_elapsed_ns = Some(terminal_elapsed_ns);
+            }
+        }
+        lifecycle = Lifecycle::Incomplete("INTERNAL_UNACCOUNTED");
+    }
     let outcomes = outcomes
         .into_iter()
-        .map(|outcome| {
-            Ok(PublicOutcome {
-                request_identity: outcome.request_identity,
-                case: outcome.case,
-                offered: outcome.offered,
-                written: outcome.written,
-                terminal: outcome.terminal.ok_or(AppError("INTERNAL_UNACCOUNTED"))?,
-                code: outcome.code.ok_or(AppError("INTERNAL_UNACCOUNTED"))?,
-            })
+        .map(|outcome| PublicOutcome {
+            request_identity: outcome.request_identity,
+            case: outcome.case,
+            offered: outcome.offered,
+            written: outcome.written,
+            terminal: outcome.terminal.expect("accounted above"),
+            code: outcome.code.expect("accounted above"),
+            sender_offer_elapsed_ns: outcome.sender_offer_elapsed_ns,
+            local_write_flush_elapsed_ns: outcome.local_write_flush_elapsed_ns,
+            sender_terminal_elapsed_ns: outcome
+                .sender_terminal_elapsed_ns
+                .expect("accounted above"),
         })
-        .collect::<AppResult<Vec<_>>>()?;
+        .collect::<Vec<_>>();
     let counts = Counts {
         planned: outcomes.len(),
         offered: outcomes.iter().filter(|outcome| outcome.offered).count(),
@@ -864,14 +1025,15 @@ fn finalize_report(
     let expected_terminals = outcomes
         .iter()
         .all(|outcome| matches!(outcome.terminal, Terminal::Refused | Terminal::TimedOut));
-    let status = if cancelled {
-        "cancelled"
-    } else if named_written && pressure_written && expected_terminals {
-        "completed"
-    } else {
-        "completed_with_failures"
+    let (status, error_code) = match lifecycle {
+        Lifecycle::Incomplete(code) => ("incomplete_error", Some(code)),
+        Lifecycle::Cancelled => ("cancelled", None),
+        Lifecycle::Finished if named_written && pressure_written && expected_terminals => {
+            ("completed", None)
+        }
+        Lifecycle::Finished => ("completed_with_failures", None),
     };
-    Ok(Report {
+    Report {
         schema: RESULT_SCHEMA,
         plan_sha256: plan_hash,
         run_id: plan.source.run_id.clone(),
@@ -880,27 +1042,80 @@ fn finalize_report(
         sender_peer_id: plan.sender.to_string(),
         target_peer_id: plan.target.to_string(),
         status,
+        error_code,
+        clock: Clock {
+            kind: "monotonic_elapsed",
+            unit: "nanoseconds",
+            origin: "helper_execution_start",
+        },
         counts,
         outcomes,
-    })
+    }
 }
 
-async fn execute(
-    plan: &ValidatedPlan,
-    key: &identity::Keypair,
+async fn execute_inner(
+    plan: ValidatedPlan,
+    key: identity::Keypair,
     plan_hash: String,
-) -> AppResult<Report> {
-    let mut outcomes = planned_outcomes(plan);
+    #[cfg(test)] fail_after_named: Option<usize>,
+) -> Report {
+    let origin = Instant::now();
+    let mut outcomes = planned_outcomes(&plan);
     let indexes = outcomes
         .iter()
         .enumerate()
         .map(|(index, outcome)| (outcome.request_identity.clone(), index))
         .collect::<HashMap<_, _>>();
     if indexes.len() != outcomes.len() {
-        return Err(AppError("INTERNAL_IDENTITY_COLLISION"));
+        return finalize_report(
+            &plan,
+            plan_hash,
+            outcomes,
+            Lifecycle::Incomplete("INTERNAL_IDENTITY_COLLISION"),
+            origin,
+        );
     }
+    let cases = match named_cases(&plan.context, plan.source.max_frame) {
+        Ok(cases) => cases,
+        Err(error) => {
+            let mut pending = HashMap::new();
+            mark_remaining(
+                &mut pending,
+                &mut outcomes,
+                origin,
+                "PRE_START_ERROR_CANCELLED",
+                "PRE_START_ERROR_BEFORE_OFFER",
+            );
+            return finalize_report(
+                &plan,
+                plan_hash,
+                outcomes,
+                Lifecycle::Incomplete(error.0),
+                origin,
+            );
+        }
+    };
     let (written_tx, mut written_rx) = mpsc::channel(outcomes.len() + 1);
-    let mut swarm = build_swarm(key, plan, written_tx)?;
+    let mut swarm = match build_swarm(&key, &plan, written_tx, origin) {
+        Ok(swarm) => swarm,
+        Err(error) => {
+            let mut pending = HashMap::new();
+            mark_remaining(
+                &mut pending,
+                &mut outcomes,
+                origin,
+                "PRE_START_ERROR_CANCELLED",
+                "PRE_START_ERROR_BEFORE_OFFER",
+            );
+            return finalize_report(
+                &plan,
+                plan_hash,
+                outcomes,
+                Lifecycle::Incomplete(error.0),
+                origin,
+            );
+        }
+    };
     let mut pending = HashMap::new();
     let mut accounting = Accounting {
         written_rx: &mut written_rx,
@@ -912,93 +1127,215 @@ async fn execute(
     let mut shutdown: Pin<Box<dyn Future<Output = io::Result<()>> + Send>> =
         Box::pin(tokio::signal::ctrl_c());
     let mut cancelled = false;
+    let mut failure = None;
 
-    for (index, (_, bytes)) in named_cases(&plan.context, plan.source.max_frame)?
-        .into_iter()
-        .enumerate()
-    {
-        offer(
+    for (index, (_, bytes)) in cases.into_iter().enumerate() {
+        if let Err(error) = offer(
             &mut swarm,
-            plan,
+            &plan,
             index,
             bytes,
             Duration::ZERO,
-            accounting.outcomes,
-            accounting.pending,
-        )?;
-        if poll_pending(&mut swarm, plan, &mut accounting, deadline, &mut shutdown).await?
-            == PollEnd::Cancelled
+            origin,
+            &mut accounting,
+        ) {
+            failure = Some(error.0);
+            break;
+        }
+        match poll_pending(
+            &mut swarm,
+            &plan,
+            &mut accounting,
+            deadline,
+            origin,
+            &mut shutdown,
+        )
+        .await
         {
-            cancelled = true;
+            Ok(PollEnd::Cancelled) => {
+                cancelled = true;
+                break;
+            }
+            Ok(PollEnd::Terminal) => {}
+            Err(error) => {
+                failure = Some(error.0);
+                break;
+            }
+        }
+        #[cfg(test)]
+        if fail_after_named == Some(index + 1) {
+            failure = Some("INJECTED_POST_START");
             break;
         }
     }
 
-    if !cancelled {
-        let mut incomplete = u32::try_from(plan.source.max_frame)
-            .map_err(|_| AppError("CASE_GENERATION"))?
-            .to_le_bytes()
-            .to_vec();
-        incomplete.push(0);
-        for offset in 0..plan.source.incomplete_prefix.count {
-            offer(
-                &mut swarm,
-                plan,
-                CASES.len() + offset,
-                incomplete.clone(),
-                Duration::from_millis(plan.source.incomplete_prefix.hold_ms),
-                accounting.outcomes,
-                accounting.pending,
-            )?;
+    if !cancelled && failure.is_none() {
+        match u32::try_from(plan.source.max_frame) {
+            Ok(length) => {
+                let mut incomplete = length.to_le_bytes().to_vec();
+                incomplete.push(0);
+                for offset in 0..plan.source.incomplete_prefix.count {
+                    if let Err(error) = offer(
+                        &mut swarm,
+                        &plan,
+                        CASES.len() + offset,
+                        incomplete.clone(),
+                        Duration::from_millis(plan.source.incomplete_prefix.hold_ms),
+                        origin,
+                        &mut accounting,
+                    ) {
+                        failure = Some(error.0);
+                        break;
+                    }
+                }
+            }
+            Err(_) => failure = Some("CASE_GENERATION"),
         }
-        if poll_pending(&mut swarm, plan, &mut accounting, deadline, &mut shutdown).await?
-            == PollEnd::Cancelled
-        {
-            cancelled = true;
+        if failure.is_none() {
+            match poll_pending(
+                &mut swarm,
+                &plan,
+                &mut accounting,
+                deadline,
+                origin,
+                &mut shutdown,
+            )
+            .await
+            {
+                Ok(PollEnd::Cancelled) => cancelled = true,
+                Ok(PollEnd::Terminal) => {}
+                Err(error) => failure = Some(error.0),
+            }
         }
     }
 
-    if cancelled {
-        drain_after_cancellation(&mut swarm, plan, &mut accounting).await?;
+    if let Some(code) = failure {
+        settle_after_error(&mut accounting, origin);
+        drop(swarm);
+        return finalize_report(
+            &plan,
+            plan_hash,
+            outcomes,
+            Lifecycle::Incomplete(code),
+            origin,
+        );
+    }
+    if cancelled
+        && let Err(error) =
+            drain_after_cancellation(&mut swarm, &plan, &mut accounting, origin).await
+    {
+        settle_after_error(&mut accounting, origin);
+        drop(swarm);
+        return finalize_report(
+            &plan,
+            plan_hash,
+            outcomes,
+            Lifecycle::Incomplete(error.0),
+            origin,
+        );
     }
     drop(swarm);
-    finalize_report(plan, plan_hash, outcomes, cancelled)
+    finalize_report(
+        &plan,
+        plan_hash,
+        outcomes,
+        if cancelled {
+            Lifecycle::Cancelled
+        } else {
+            Lifecycle::Finished
+        },
+        origin,
+    )
 }
 
-fn write_report(path: &Path, report: &Report) -> AppResult<()> {
+async fn execute(plan: ValidatedPlan, key: identity::Keypair, plan_hash: String) -> Report {
+    execute_inner(
+        plan,
+        key,
+        plan_hash,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+fn reserve_output(path: &Path, plan: &ValidatedPlan, plan_hash: &str) -> AppResult<ReservedOutput> {
+    let owner_uid = effective_uid()?;
+    let mut marker = serde_json::to_vec_pretty(&serde_json::json!({
+        "schema": RESERVATION_SCHEMA,
+        "status": "reserved_before_traffic",
+        "run_id": plan.source.run_id,
+        "plan_sha256": plan_hash,
+    }))
+    .map_err(|_| AppError("OUTPUT_JSON"))?;
+    marker.push(b'\n');
+    let descriptor = open(
+        path,
+        OFlags::WRONLY
+            | OFlags::CREATE
+            | OFlags::EXCL
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|_| AppError("OUTPUT_CREATE"))?;
+    let mut file = File::from(descriptor);
+    let metadata = file.metadata().map_err(|_| AppError("OUTPUT_CREATE"))?;
+    if !metadata.is_file()
+        || metadata.uid() != owner_uid
+        || metadata.nlink() != 1
+        || metadata.permissions().mode() & 0o077 != 0
+    {
+        return Err(AppError("OUTPUT_CREATE"));
+    }
+    file.write_all(&marker)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| AppError("OUTPUT_WRITE"))?;
+    Ok(ReservedOutput { file })
+}
+
+fn write_report(output: &mut ReservedOutput, report: &Report) -> AppResult<()> {
     let mut bytes = serde_json::to_vec_pretty(report).map_err(|_| AppError("OUTPUT_JSON"))?;
     bytes.push(b'\n');
     if bytes.len() > MAX_OUTPUT_BYTES {
         return Err(AppError("OUTPUT_BOUNDS"));
     }
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|_| AppError("OUTPUT_CREATE"))?;
     output
-        .write_all(&bytes)
-        .and_then(|_| output.sync_all())
+        .file
+        .rewind()
+        .and_then(|_| output.file.write_all(&bytes))
+        .and_then(|_| output.file.set_len(bytes.len() as u64))
+        .and_then(|_| output.file.sync_all())
         .map_err(|_| AppError("OUTPUT_WRITE"))
 }
 
-async fn run() -> AppResult<i32> {
-    let cli = parse_cli()?;
+async fn run_with_executor<F, Fut>(
+    cli: Cli,
+    snapshot: NamespaceSnapshot,
+    executor: F,
+) -> AppResult<i32>
+where
+    F: FnOnce(ValidatedPlan, identity::Keypair, String) -> Fut,
+    Fut: Future<Output = Report>,
+{
     let (plan, plan_hash) = load_plan(&cli.plan, &cli.expected_hash)?;
-    let plan = validate_plan(plan, namespace_snapshot()?)?;
+    let plan = validate_plan(plan, snapshot)?;
     let key = load_transport_key(&cli.transport_key, plan.sender)?;
-    let report = execute(&plan, &key, plan_hash).await?;
+    let mut output = reserve_output(&cli.output, &plan, &plan_hash)?;
+    let report = executor(plan, key, plan_hash).await;
     let exit = match report.status {
         "completed" => 0,
         "completed_with_failures" => 3,
         "cancelled" => 124,
+        "incomplete_error" => 2,
         _ => return Err(AppError("INTERNAL_STATUS")),
     };
-    write_report(&cli.output, &report)?;
+    write_report(&mut output, &report)?;
     println!(
-        "N02_RESULT status={} planned={} offered={} written={} completed={} refused={} timed_out={} cancelled={}",
+        "N02_RESULT status={} error_code={} planned={} offered={} written={} completed={} refused={} timed_out={} cancelled={}",
         report.status,
+        report.error_code.unwrap_or("NONE"),
         report.counts.planned,
         report.counts.offered,
         report.counts.written,
@@ -1008,6 +1345,14 @@ async fn run() -> AppResult<i32> {
         report.counts.cancelled
     );
     Ok(exit)
+}
+
+async fn run() -> AppResult<i32> {
+    let cli = parse_cli()?;
+    run_with_executor(cli, namespace_snapshot()?, |plan, key, plan_hash| {
+        execute(plan, key, plan_hash)
+    })
+    .await
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -1025,8 +1370,50 @@ async fn main() {
 mod tests {
     use super::*;
     use cec_network::fixed::{self, NetworkConfig, RunningNetwork};
-    use std::collections::BTreeMap;
+    use std::{
+        collections::BTreeMap,
+        fs::OpenOptions,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt, symlink},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
+    };
     use tokio::time::timeout;
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new(label: &str) -> Self {
+            let path = env::temp_dir().join(format!(
+                "cec-n02-{label}-{}-{}",
+                std::process::id(),
+                TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn write_private(path: &Path, bytes: &[u8]) {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     fn context() -> Context {
         Context {
@@ -1048,7 +1435,7 @@ mod tests {
     fn plan(sender: PeerId, target: PeerId, address: Multiaddr) -> Plan {
         Plan {
             schema: PLAN_SCHEMA.to_owned(),
-            run_id: "public-fixture-01".to_owned(),
+            run_id: "11".repeat(16),
             role: ROLE.to_owned(),
             sender_peer_id: sender.to_string(),
             target_peer_id: target.to_string(),
@@ -1116,6 +1503,89 @@ mod tests {
                 .iter()
                 .all(|(_, bytes)| Frame::decode(bytes, &context(), 4096).is_err())
         );
+    }
+
+    #[test]
+    fn stable_bounded_descriptor_survives_replacement_and_rejects_growth() {
+        let directory = TestDirectory::new("stable-read");
+        let path = directory.0.join("input");
+        let moved = directory.0.join("opened-object");
+        write_private(&path, b"original");
+        let opened = open_bounded(&path, 16, "TEST_READ").unwrap();
+        fs::rename(&path, &moved).unwrap();
+        write_private(&path, b"replacement");
+        assert_eq!(
+            read_opened_bounded(opened, 16, "TEST_READ").unwrap(),
+            b"original"
+        );
+
+        let growing = directory.0.join("growing");
+        write_private(&growing, b"1234");
+        let opened = open_bounded(&growing, 4, "TEST_READ").unwrap();
+        let mut writer = OpenOptions::new().append(true).open(&growing).unwrap();
+        writer.write_all(&[0x5a; 4096]).unwrap();
+        assert_eq!(
+            read_opened_bounded(opened, 4, "TEST_READ").unwrap_err().0,
+            "TEST_READ"
+        );
+    }
+
+    #[test]
+    fn transport_key_rejects_symlink_hardlink_wrong_owner_and_replacement() {
+        let directory = TestDirectory::new("key-policy");
+        let key = identity::Keypair::generate_ed25519();
+        let expected = key.public().to_peer_id();
+        let encoded = key.to_protobuf_encoding().unwrap();
+        let path = directory.0.join("key");
+        write_private(&path, &encoded);
+
+        let wrong_owner = effective_uid().unwrap().wrapping_add(1);
+        assert_eq!(
+            load_transport_key_for_owner(&path, expected, wrong_owner)
+                .unwrap_err()
+                .0,
+            "KEY_FILE_POLICY"
+        );
+
+        let link = directory.0.join("key-link");
+        fs::hard_link(&path, &link).unwrap();
+        assert_eq!(
+            load_transport_key(&path, expected).unwrap_err().0,
+            "KEY_FILE_POLICY"
+        );
+        fs::remove_file(&link).unwrap();
+
+        let symbolic = directory.0.join("key-symlink");
+        symlink(&path, &symbolic).unwrap();
+        assert_eq!(
+            load_transport_key(&symbolic, expected).unwrap_err().0,
+            "KEY_FILE_POLICY"
+        );
+
+        let opened = open_transport_key(&path, effective_uid().unwrap()).unwrap();
+        let retained = directory.0.join("retained-key");
+        fs::rename(&path, &retained).unwrap();
+        let replacement = identity::Keypair::generate_ed25519()
+            .to_protobuf_encoding()
+            .unwrap();
+        write_private(&path, &replacement);
+        assert_eq!(
+            read_opened_bounded(opened, MAX_KEY_BYTES, "KEY_READ").unwrap(),
+            encoded
+        );
+    }
+
+    #[test]
+    fn real_run_identity_is_exact_lowercase_hex() {
+        assert!(valid_run_id(&"01".repeat(16)));
+        for invalid in [
+            "public-fixture-01".to_owned(),
+            "AA".repeat(16),
+            "0".repeat(31),
+            "0".repeat(33),
+        ] {
+            assert!(!valid_run_id(&invalid), "accepted {invalid}");
+        }
     }
 
     #[test]
@@ -1227,6 +1697,123 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn preexisting_output_prevents_executor_and_preserves_existing_bytes() {
+        let directory = TestDirectory::new("output-reservation");
+        let sender = identity::Keypair::generate_ed25519();
+        let target = identity::Keypair::generate_ed25519();
+        let plan = plan(
+            sender.public().to_peer_id(),
+            target.public().to_peer_id(),
+            "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
+        );
+        let plan_bytes = serde_json::to_vec(&plan).unwrap();
+        let plan_path = directory.0.join("plan.json");
+        write_private(&plan_path, &plan_bytes);
+        let key_path = directory.0.join("transport.key");
+        write_private(&key_path, &sender.to_protobuf_encoding().unwrap());
+        let output_path = directory.0.join("result.json");
+        write_private(&output_path, b"retained existing evidence\n");
+        let called = Arc::new(AtomicBool::new(false));
+        let called_by_executor = called.clone();
+        let result = run_with_executor(
+            Cli {
+                plan: plan_path,
+                expected_hash: hex::encode(Sha256::digest(&plan_bytes)),
+                transport_key: key_path,
+                output: output_path.clone(),
+            },
+            loopback_snapshot(),
+            move |plan, _, plan_hash| {
+                called_by_executor.store(true, Ordering::SeqCst);
+                async move {
+                    let origin = Instant::now();
+                    let mut outcomes = planned_outcomes(&plan);
+                    let mut pending = HashMap::new();
+                    mark_remaining(
+                        &mut pending,
+                        &mut outcomes,
+                        origin,
+                        "TEST_CANCELLED",
+                        "TEST_CANCELLED_BEFORE_OFFER",
+                    );
+                    finalize_report(
+                        &plan,
+                        plan_hash,
+                        outcomes,
+                        Lifecycle::Incomplete("TEST_EXECUTOR_CALLED"),
+                        origin,
+                    )
+                }
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().0, "OUTPUT_CREATE");
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(
+            fs::read(output_path).unwrap(),
+            b"retained existing evidence\n"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forced_post_start_error_retains_incomplete_partial_census() {
+        let receiver_key = identity::Keypair::generate_ed25519();
+        let raw_key = identity::Keypair::generate_ed25519();
+        let receiver_id = receiver_key.public().to_peer_id();
+        let raw_id = raw_key.public().to_peer_id();
+        let wildcard: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().unwrap();
+        let mut receiver = fixed::start(
+            receiver_key,
+            network_config(BTreeMap::from([
+                (receiver_id, wildcard.clone()),
+                (raw_id, wildcard),
+            ])),
+        )
+        .await
+        .unwrap();
+        let validated = validate_plan(
+            plan(raw_id, receiver_id, receiver.listen_address.clone()),
+            loopback_snapshot(),
+        )
+        .unwrap();
+        let report = execute_inner(validated, raw_key, "00".repeat(32), Some(1)).await;
+        assert_eq!(report.status, "incomplete_error");
+        assert_eq!(report.error_code, Some("INJECTED_POST_START"));
+        assert_eq!(report.counts.planned, 12);
+        assert_eq!(report.counts.offered, 1);
+        assert_eq!(report.counts.written, 1);
+        assert_eq!(report.counts.cancelled, 11);
+        assert!(matches!(
+            report.outcomes[0].terminal,
+            Terminal::Refused | Terminal::TimedOut
+        ));
+        assert!(report.outcomes[0].sender_offer_elapsed_ns.is_some());
+        assert!(report.outcomes[0].local_write_flush_elapsed_ns.is_some());
+        assert!(
+            report.outcomes[0].sender_offer_elapsed_ns
+                <= report.outcomes[0].local_write_flush_elapsed_ns
+        );
+        assert!(
+            report.outcomes[0].local_write_flush_elapsed_ns
+                <= Some(report.outcomes[0].sender_terminal_elapsed_ns)
+        );
+        assert!(report.outcomes[1..].iter().all(|outcome| {
+            !outcome.offered
+                && !outcome.written
+                && outcome.terminal == Terminal::Cancelled
+                && outcome.code == "POST_START_ERROR_BEFORE_OFFER"
+        }));
+        assert!(
+            timeout(Duration::from_millis(100), receiver.incoming.recv())
+                .await
+                .is_err()
+        );
+        timeout(Duration::from_secs(3), receiver.shutdown())
+            .await
+            .unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn public_fixture_hits_production_receiver_and_honest_before_after_succeeds() {
         let receiver_key = identity::Keypair::generate_ed25519();
@@ -1263,9 +1850,7 @@ mod tests {
             loopback_snapshot(),
         )
         .unwrap();
-        let report = execute(&validated, &raw_key, "00".repeat(32))
-            .await
-            .unwrap();
+        let report = execute(validated, raw_key, "00".repeat(32)).await;
         assert_eq!(report.status, "completed");
         assert_eq!(report.counts.planned, 12);
         assert_eq!(report.counts.offered, 12);
@@ -1283,6 +1868,20 @@ mod tests {
         assert_eq!(report.counts.completed, 0);
         assert_eq!(report.counts.cancelled, 0);
         assert_eq!(report.counts.refused + report.counts.timed_out, 12);
+        for outcome in &report.outcomes {
+            assert!(outcome.sender_offer_elapsed_ns.is_some());
+            assert!(outcome.sender_offer_elapsed_ns <= Some(outcome.sender_terminal_elapsed_ns));
+            if outcome.written {
+                assert!(outcome.local_write_flush_elapsed_ns.is_some());
+                assert!(outcome.sender_offer_elapsed_ns <= outcome.local_write_flush_elapsed_ns);
+                assert!(
+                    outcome.local_write_flush_elapsed_ns
+                        <= Some(outcome.sender_terminal_elapsed_ns)
+                );
+            } else {
+                assert!(outcome.local_write_flush_elapsed_ns.is_none());
+            }
+        }
         assert!(
             timeout(Duration::from_millis(100), receiver.incoming.recv())
                 .await
