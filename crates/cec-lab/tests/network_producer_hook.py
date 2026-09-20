@@ -517,8 +517,17 @@ class Hook(unittest.TestCase):
                 return False
         telemetry = SimpleNamespace(Sampler=Sampler, NativeSampler=NativeSampler, PERIOD_NS=5 * 10**9,
             SWEEP_NS=30 * 10**9, FINAL_GRACE_NS=32 * 10**9, SCOPE='PUBLIC_FIXTURE', NATIVE_SCOPE='PUBLIC_FIXTURE')
-        def save(path, value): saved[path.name] = json.loads(value) if isinstance(value, bytes) else value
-        lab = SimpleNamespace(encoded=lambda v: json.dumps(v).encode(), write_new=save,
+        def save(path, value):
+            raw = value if isinstance(value, bytes) else json.dumps(value).encode()
+            path.write_bytes(raw)
+            saved[path.name] = json.loads(raw)
+        def write_new(path, raw):
+            # The real supervisor writes resources through an exclusive temporary
+            # file followed by os.replace. Preserve that filesystem contract.
+            with path.open('xb') as stream:
+                stream.write(raw)
+            saved[path.name] = json.loads(raw)
+        lab = SimpleNamespace(encoded=lambda v: json.dumps(v).encode(), write_new=write_new,
                               atomic_json=save, LabError=ValueError)
         owned, proc, descendants = C.owned_child, C.proc_snapshot, C.descendants
         child_handles = []
@@ -546,9 +555,10 @@ class Hook(unittest.TestCase):
                 network_hook=hook, driver_work_deadline_ns=producer.whole_deadline_ns)
         self.assertEqual(code, 7)
         self.assertIs(hook.child, child_handles[0])
-        network = saved['resources.json']['network_accounting']
+        network = json.loads((directory / 'resources.json').read_bytes())['network_accounting']
         self.assertEqual(network['status'], 'COMPLETE')
         self.assertEqual(network['whole_participant_veth']['tx_bytes'], 1500)
+        self.assertEqual(list(directory.glob('resources.json.tmp-*')), [])
         self.assertEqual(saved['process.json']['cleanup']['live_members_after'], [])
         self.assertFalse(saved['process.json']['cleanup']['forced_termination'])
 
