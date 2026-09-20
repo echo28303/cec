@@ -1,6 +1,10 @@
 //! Bounded collector takeover: exact payment bytes, independently verified
 //! votes/certificates, retained artifacts and finite jittered retransmission.
-use crate::{Node, error, peer};
+use crate::{
+    Node, error,
+    metrics::{Diagnostic, Origin, Outcome, Stage},
+    peer,
+};
 use cec_api::{Code, Result};
 use cec_core::{
     Id,
@@ -22,19 +26,29 @@ pub fn request_id() -> Result<[u8; 16]> {
     getrandom::fill(&mut id).map_err(|_| Code::Unavailable)?;
     Ok(id)
 }
-async fn request(node: &Node, peer: PeerId, kind: u8, body: &[u8]) -> Result<Vec<u8>> {
+async fn request_observed(
+    node: &Node,
+    peer: PeerId,
+    kind: u8,
+    body: &[u8],
+) -> std::result::Result<Vec<u8>, (Code, Origin)> {
     let packet = fixed::encode(
         &node.context,
         kind,
-        request_id()?,
+        request_id().map_err(|code| (code, Origin::Local))?,
         body,
         node.descriptor.limits().max_frame_bytes,
     )
-    .map_err(error::network)?;
+    .map_err(|error| (error::network(error), Origin::Local))?;
     node.network
         .request(peer, packet)
         .await
-        .map_err(error::network)
+        .map_err(|error| (error::network(error), Origin::Transport))
+}
+async fn request(node: &Node, peer: PeerId, kind: u8, body: &[u8]) -> Result<Vec<u8>> {
+    request_observed(node, peer, kind, body)
+        .await
+        .map_err(|(code, _)| code)
 }
 async fn fetch(node: &Node, peer: PeerId, tx: Id, kind: u8) -> Result<Vec<u8>> {
     let mut body = tx.to_vec();
@@ -67,28 +81,47 @@ async fn retained(node: Arc<Node>, tx: Id, kind: u8) -> Option<Vec<u8>> {
     } else {
         ArtifactKind::Receipt
     };
-    if let Ok(mut found) = node
+    let stage = if kind == 2 {
+        Stage::RetainedReservation
+    } else {
+        Stage::RetainedReceipt
+    };
+    let local = node
         .read(move |node| {
             node.writer
                 .artifacts(local_kind, tx, 1)
                 .map_err(error::store)
         })
-        .await
+        .await;
+    node.metrics.diagnostic(
+        Diagnostic::new(Some(tx), stage, Origin::Local, Outcome::Started).result(&local),
+    );
+    if let Ok(mut found) = local
         && let Some(bytes) = found.pop()
     {
+        node.metrics.diagnostic(Diagnostic::new(
+            Some(tx),
+            stage,
+            Origin::Local,
+            Outcome::Candidate,
+        ));
         return Some(bytes);
     }
     let mut jobs = FuturesUnordered::new();
-    for member in node.descriptor.members() {
+    for (index, member) in node.descriptor.members().iter().enumerate() {
         let peer = member.transport_peer_id;
         if peer == node.own_peer {
             continue;
         }
         let node = node.clone();
-        jobs.push(async move { fetch(&node, peer, tx, kind).await });
+        jobs.push(async move { (index as u32, fetch(&node, peer, tx, kind).await) });
     }
-    while let Some(result) = jobs.next().await {
+    while let Some((index, result)) = jobs.next().await {
+        let mut diagnostic =
+            Diagnostic::new(Some(tx), stage, Origin::Remote, Outcome::Started).result(&result);
+        diagnostic.peer_index = Some(index);
         let Ok(raw) = result else {
+            node.metrics.diagnostic(diagnostic);
             continue;
         };
         // Wrong artifacts never poison a cache or preclude a later valid variant.
@@ -105,10 +138,22 @@ async fn retained(node: Arc<Node>, tx: Id, kind: u8) -> Option<Vec<u8>> {
             )
             .is_ok_and(|r| cec_crypto::transaction_id(r.payment) == tx)
         };
+        diagnostic.outcome = if valid {
+            Outcome::Success
+        } else {
+            Outcome::InvalidArtifact
+        };
+        node.metrics.diagnostic(diagnostic);
         if valid {
             return Some(raw);
         }
     }
+    node.metrics.diagnostic(Diagnostic::new(
+        Some(tx),
+        stage,
+        Origin::Collector,
+        Outcome::Exhausted,
+    ));
     None
 }
 async fn phase(
@@ -116,9 +161,20 @@ async fn phase(
     payment: Arc<Vec<u8>>,
     rc: Option<Arc<Vec<u8>>>,
     phase: Phase,
+    attempt: u8,
 ) -> Result<Certificate> {
     let started = Instant::now();
     let tx = cec_crypto::transaction_id(&payment);
+    let stage = if phase == Phase::Reserve {
+        Stage::Reserve
+    } else {
+        Stage::Publish
+    };
+    let mut summary = Diagnostic::new(Some(tx), stage, Origin::Collector, Outcome::Started);
+    summary.attempt = Some(attempt);
+    summary.verified_votes = Some(0);
+    summary.quorum = Some(node.descriptor.roster().quorum() as u32);
+    node.metrics.diagnostic(summary);
     let mut body = Vec::new();
     put_bytes(&mut body, &payment).map_err(error::core)?;
     if let Some(rc) = &rc {
@@ -133,82 +189,103 @@ async fn phase(
         let payment = payment.clone();
         let rc = rc.clone();
         jobs.push(async move {
-            if target == node.own_peer {
-                let writer = node.writer.clone();
-                let admission = node.clone();
-                let outcome = node
-                    .collector_blocking(move || {
-                        admission.require_ready()?;
-                        if rc.is_none() {
-                            admission.reservation_space()?;
-                        }
-                        let result = match rc {
-                            Some(rc) => writer.publish(&payment, &rc),
-                            None => writer.reserve(&payment),
-                        }
-                        .map_err(error::store);
-                        Ok(admission.anchor_result(&payment, result))
-                    })
-                    .await?;
-                let outcome = node.finish_validation(outcome)?;
-                match outcome {
-                    VoteOutcome::Vote(pending) => {
-                        if pending.vote.signer != index as u32
-                            || pending.vote.phase != phase
-                            || pending.vote.tx != tx
-                        {
-                            return Err(Code::SafetyHalt);
-                        }
-                        node.descriptor
-                            .roster()
-                            .verify_vote(&node.context, &pending.vote)
-                            .map_err(error::core)?;
-                        let writer = node.writer.clone();
-                        let id = pending.id;
-                        node.collector_blocking(move || {
-                            writer.mark_delivered(id).map_err(error::store)
+            let local = target == node.own_peer;
+            let mut origin = if local {
+                Origin::Local
+            } else {
+                Origin::Transport
+            };
+            let result = async {
+                if local {
+                    let writer = node.writer.clone();
+                    let admission = node.clone();
+                    let outcome = node
+                        .collector_blocking(move || {
+                            admission.require_ready()?;
+                            if rc.is_none() {
+                                admission.reservation_space()?;
+                            }
+                            let result = match rc {
+                                Some(rc) => writer.publish(&payment, &rc),
+                                None => writer.reserve(&payment),
+                            }
+                            .map_err(error::store);
+                            Ok(admission.anchor_result(&payment, result))
                         })
                         .await?;
-                        Ok(pending.vote)
+                    let outcome = node.finish_validation(outcome)?;
+                    match outcome {
+                        VoteOutcome::Vote(pending) => {
+                            if pending.vote.signer != index as u32
+                                || pending.vote.phase != phase
+                                || pending.vote.tx != tx
+                            {
+                                return Err(Code::SafetyHalt);
+                            }
+                            node.descriptor
+                                .roster()
+                                .verify_vote(&node.context, &pending.vote)
+                                .map_err(error::core)?;
+                            let writer = node.writer.clone();
+                            let id = pending.id;
+                            node.collector_blocking(move || {
+                                writer.mark_delivered(id).map_err(error::store)
+                            })
+                            .await?;
+                            Ok(pending.vote)
+                        }
+                        VoteOutcome::AlreadyCheckpointed => Err(Code::AlreadyCheckpointed),
+                        VoteOutcome::SafetyHalt => Err(Code::SafetyHalt),
                     }
-                    VoteOutcome::AlreadyCheckpointed => Err(Code::AlreadyCheckpointed),
-                    VoteOutcome::SafetyHalt => Err(Code::SafetyHalt),
+                } else {
+                    let raw = request_observed(
+                        &node,
+                        target,
+                        if phase == Phase::Reserve { 1 } else { 3 },
+                        &body,
+                    )
+                    .await
+                    .map_err(|(code, source)| {
+                        origin = source;
+                        code
+                    })?;
+                    origin = Origin::Remote;
+                    peer::parse_vote(&node, &raw, index as u32, phase, tx)
                 }
-            } else {
-                let raw = request(
-                    &node,
-                    target,
-                    if phase == Phase::Reserve { 1 } else { 3 },
-                    &body,
-                )
-                .await?;
-                peer::parse_vote(&node, &raw, index as u32, phase, tx)
             }
+            .await;
+            (index as u32, origin, result)
         });
     }
     let mut votes: Vec<Vote> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    while let Some(result) = jobs.next().await {
+    while let Some((index, origin, result)) = jobs.next().await {
+        let mut diagnostic = summary.result(&result);
+        diagnostic.peer_index = Some(index);
+        diagnostic.origin = origin;
         if let Ok(vote) = result
             && seen.insert(vote.signer)
         {
             votes.push(vote);
         }
+        summary.verified_votes = Some(votes.len() as u32);
+        diagnostic.verified_votes = summary.verified_votes;
+        node.metrics.diagnostic(diagnostic);
         if votes.len() >= node.descriptor.roster().quorum() {
             node.metrics.phase(phase, started.elapsed());
-            return Certificate::collect(
-                &node.context,
-                node.descriptor.roster(),
-                phase,
-                tx,
-                &votes,
-            )
-            .map_err(error::core);
+            let result =
+                Certificate::collect(&node.context, node.descriptor.roster(), phase, tx, &votes)
+                    .map_err(error::core);
+            node.metrics.diagnostic(summary.result(&result));
+            return result;
         }
     }
+    summary.outcome = Outcome::Exhausted;
+    summary.code = Some(Code::Unavailable);
+    node.metrics.diagnostic(summary);
     Err(Code::Unavailable)
 }
-async fn publish_receipt(node: Arc<Node>, receipt: Vec<u8>) -> Result<()> {
+async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()> {
     let writer = node.writer.clone();
     let retained = receipt.clone();
     let admission = node.clone();
@@ -234,13 +311,23 @@ async fn publish_receipt(node: Arc<Node>, receipt: Vec<u8>) -> Result<()> {
             };
             Ok((result, hint))
         })
-        .await?;
-    node.finish_validation(checked)?;
+        .await;
+    let checked = checked.and_then(|checked| node.finish_validation(checked));
+    node.metrics.diagnostic(
+        Diagnostic::new(
+            Some(tx),
+            Stage::ReceiptRetention,
+            Origin::Local,
+            Outcome::Started,
+        )
+        .result(&checked),
+    );
+    checked?;
     let mut entry = Vec::new();
     put_bytes(&mut entry, &receipt).map_err(error::core)?;
     let receipt = Arc::new(receipt);
     let mut jobs = FuturesUnordered::new();
-    for member in node.descriptor.members() {
+    for (index, member) in node.descriptor.members().iter().enumerate() {
         if member.transport_peer_id == node.own_peer {
             continue;
         }
@@ -249,10 +336,16 @@ async fn publish_receipt(node: Arc<Node>, receipt: Vec<u8>) -> Result<()> {
         let target = member.transport_peer_id;
         jobs.push(async move {
             for attempt in 0..3 {
-                let result = match request(&node, target, 5, &receipt).await {
-                    Ok(raw) => receipt_ack(&node, &raw, &receipt),
-                    Err(code) => Err(code),
+                let (origin, result) = match request_observed(&node, target, 5, &receipt).await {
+                    Ok(raw) => (Origin::Remote, receipt_ack(&node, &raw, &receipt)),
+                    Err((code, origin)) => (origin, Err(code)),
                 };
+                let mut diagnostic =
+                    Diagnostic::new(Some(tx), Stage::ReceiptRelay, origin, Outcome::Started)
+                        .result(&result);
+                diagnostic.attempt = Some(attempt);
+                diagnostic.peer_index = Some(index as u32);
+                node.metrics.diagnostic(diagnostic);
                 match result {
                     Err(Code::Busy | Code::NotReady | Code::Unavailable) if attempt < 2 => {
                         let mut jitter = [0];
@@ -269,9 +362,21 @@ async fn publish_receipt(node: Arc<Node>, receipt: Vec<u8>) -> Result<()> {
         });
     }
     // Receipt is already durably available regardless of relay or engine liveness.
-    let _ = tokio::join!(node.engine.submit(&entry), async {
-        while jobs.next().await.is_some() {}
-    });
+    let _ = tokio::join!(
+        async {
+            let result = node.engine.submit(&entry).await;
+            node.metrics.diagnostic(
+                Diagnostic::new(
+                    Some(tx),
+                    Stage::EngineSubmit,
+                    Origin::Local,
+                    Outcome::Started,
+                )
+                .result(&result),
+            );
+        },
+        async { while jobs.next().await.is_some() {} }
+    );
     Ok(())
 }
 fn receipt_ack(node: &Node, raw: &[u8], receipt: &[u8]) -> Result<()> {
@@ -302,11 +407,21 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
     if node.descriptor.mode() == Mode::BftControl {
         let mut entry = Vec::new();
         put_bytes(&mut entry, &payment).map_err(error::core)?;
-        return node.engine.submit(&entry).await;
+        let result = node.engine.submit(&entry).await;
+        node.metrics.diagnostic(
+            Diagnostic::new(
+                Some(tx),
+                Stage::EngineSubmit,
+                Origin::Local,
+                Outcome::Started,
+            )
+            .result(&result),
+        );
+        return result;
     }
     if let Some(receipt) = retained(node.clone(), tx, 4).await {
         // Native proof validation is still mandatory even for a certified object.
-        if publish_receipt(node.clone(), receipt).await.is_ok() {
+        if publish_receipt(node.clone(), tx, receipt).await.is_ok() {
             return Ok(());
         }
     }
@@ -315,7 +430,8 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
     for attempt in 0..3 {
         node.require_ready()?;
         if reservation.is_none()
-            && let Ok(rc) = phase(node.clone(), payment.clone(), None, Phase::Reserve).await
+            && let Ok(rc) =
+                phase(node.clone(), payment.clone(), None, Phase::Reserve, attempt).await
         {
             reservation = Some(rc.encode().map_err(error::core)?);
         }
@@ -325,12 +441,13 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
                 payment.clone(),
                 Some(Arc::new(rc.clone())),
                 Phase::Publish,
+                attempt,
             )
             .await
         {
             let rc = Certificate::decode(rc, node.descriptor.roster()).map_err(error::core)?;
             let receipt = Receipt::encode(&payment, &rc, &pc).map_err(error::core)?;
-            publish_receipt(node.clone(), receipt).await?;
+            publish_receipt(node.clone(), tx, receipt).await?;
             return Ok(());
         }
         if attempt < 2 {
@@ -346,7 +463,16 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
 }
 pub async fn collect(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
     let started = Instant::now();
+    let tx = cec_crypto::transaction_id(&payment);
+    let diagnostic = Diagnostic::new(
+        Some(tx),
+        Stage::Collector,
+        Origin::Collector,
+        Outcome::Started,
+    );
+    node.metrics.diagnostic(diagnostic);
     let result = collect_inner(node.clone(), payment).await;
+    node.metrics.diagnostic(diagnostic.result(&result));
     // All terminal paths, including readiness, admission and persistence
     // failures, receive exactly one outcome and one measured duration.
     node.metrics.collect(started.elapsed(), result.is_ok());

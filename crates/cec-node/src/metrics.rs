@@ -1,6 +1,8 @@
-//! Aggregate bounded metrics; never label by transaction, peer, or wallet.
-use cec_core::wire::Phase;
+//! Aggregate metrics plus a bounded authenticated public-identity diagnostic ring.
+use cec_api::Code;
+use cec_core::{Id, wire::Phase};
 use cec_store::{StorageMetric, StorageMetricsSnapshot};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -8,10 +10,12 @@ use std::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 #[derive(Default)]
 pub struct Metrics {
+    diagnostics: Mutex<Diagnostics>,
+    diagnostic_lock_losses: AtomicU64,
     pub submitted: AtomicU64,
     pub rejected: AtomicU64,
     pub complete: AtomicU64,
@@ -20,6 +24,121 @@ pub struct Metrics {
     publish_us: Mutex<VecDeque<u64>>,
     collect_us: Mutex<VecDeque<u64>>,
     verify_us: Mutex<VecDeque<u64>>,
+}
+/// Fixed-size rolling evidence, never a transaction-indexed cache or protocol state.
+const DIAGNOSTIC_CAPACITY: usize = 128;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum Stage {
+    Admission,
+    RetainedReservation,
+    RetainedReceipt,
+    Reserve,
+    Publish,
+    ReceiptRetention,
+    ReceiptRelay,
+    EngineSubmit,
+    Collector,
+    PublicationRelay,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum Origin {
+    ReadinessFlag,
+    AnchorSyncPaused,
+    Decode,
+    StorageReadPermit,
+    StorageRead,
+    VerificationPermit,
+    Validation,
+    PaymentQueue,
+    PendingLock,
+    Local,
+    Remote,
+    Transport,
+    Collector,
+    OtherFixed,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum Outcome {
+    Started,
+    Success,
+    Error,
+    Candidate,
+    InvalidArtifact,
+    Exhausted,
+    Deadline,
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Diagnostic {
+    pub tx: Option<Id>,
+    pub stage: Stage,
+    pub origin: Origin,
+    pub outcome: Outcome,
+    pub code: Option<Code>,
+    pub attempt: Option<u8>,
+    pub peer_index: Option<u32>,
+    pub verified_votes: Option<u32>,
+    pub quorum: Option<u32>,
+}
+impl Diagnostic {
+    pub fn new(tx: Option<Id>, stage: Stage, origin: Origin, outcome: Outcome) -> Self {
+        Self {
+            tx,
+            stage,
+            origin,
+            outcome,
+            code: None,
+            attempt: None,
+            peer_index: None,
+            verified_votes: None,
+            quorum: None,
+        }
+    }
+    pub fn result<T>(mut self, result: &cec_api::Result<T>) -> Self {
+        self.outcome = if result.is_ok() {
+            Outcome::Success
+        } else {
+            Outcome::Error
+        };
+        self.code = result.as_ref().err().copied();
+        self
+    }
+}
+#[derive(Clone, Copy)]
+struct Observation {
+    sequence: u64,
+    elapsed_ns: u64,
+    diagnostic: Diagnostic,
+}
+struct Diagnostics {
+    epoch: Instant,
+    sequence: u64,
+    evicted: u64,
+    sequence_exhausted: bool,
+    events: VecDeque<Observation>,
+}
+impl Default for Diagnostics {
+    fn default() -> Self {
+        Self {
+            epoch: Instant::now(),
+            sequence: 0,
+            evicted: 0,
+            sequence_exhausted: false,
+            events: VecDeque::new(),
+        }
+    }
+}
+/// Exact readiness branch order; the second flag is lazily read as before.
+pub(crate) fn readiness(ready: bool, paused: impl FnOnce() -> bool) -> Result<(), Origin> {
+    if !ready {
+        Err(Origin::ReadinessFlag)
+    } else if paused() {
+        Err(Origin::AnchorSyncPaused)
+    } else {
+        Ok(())
+    }
 }
 fn record(target: &Mutex<VecDeque<u64>>, duration: Duration) {
     if let Ok(mut q) = target.lock() {
@@ -47,6 +166,58 @@ fn summary(target: &Mutex<VecDeque<u64>>) -> Value {
     json!({"samples":values.len(),"p50_us":p(50),"p95_us":p(95),"p99_us":p(99)})
 }
 impl Metrics {
+    pub(crate) fn diagnostic(&self, diagnostic: Diagnostic) {
+        let Ok(mut state) = self.diagnostics.lock() else {
+            self.diagnostic_lock_losses.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let Some(sequence) = state.sequence.checked_add(1) else {
+            state.sequence_exhausted = true;
+            return;
+        };
+        state.sequence = sequence;
+        if state.events.len() == DIAGNOSTIC_CAPACITY {
+            state.events.pop_front();
+            state.evicted = state.evicted.saturating_add(1);
+        }
+        let elapsed_ns = state.epoch.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        state.events.push_back(Observation {
+            sequence,
+            elapsed_ns,
+            diagnostic,
+        });
+    }
+    fn diagnostic_snapshot(&self) -> Value {
+        let Ok(state) = self.diagnostics.lock() else {
+            return json!({"schema_version":"cec-node-diagnostics-v1", "available":false,
+                "unavailable_reason":"LOCK_POISONED"});
+        };
+        let (events, sequence, evicted, exhausted) = (
+            state.events.clone(),
+            state.sequence,
+            state.evicted,
+            state.sequence_exhausted,
+        );
+        drop(state);
+        let events = events.into_iter().map(|entry| {
+            let d = entry.diagnostic;
+            json!({"sequence":entry.sequence.to_string(), "elapsed_ns":entry.elapsed_ns.to_string(),
+                "tx_id_hex":d.tx.map(hex::encode), "stage":d.stage, "origin":d.origin,
+                "outcome":d.outcome, "code":d.code, "attempt":d.attempt, "peer_index":d.peer_index,
+                "verified_votes":d.verified_votes, "quorum":d.quorum})
+        }).collect::<Vec<_>>();
+        json!({"schema_version":"cec-node-diagnostics-v1", "available":true,
+            "capacity":DIAGNOSTIC_CAPACITY, "last_sequence":sequence.to_string(),
+            "evicted":evicted.to_string(), "sequence_exhausted":exhausted,
+            "lock_losses":self.diagnostic_lock_losses.load(Ordering::Relaxed).to_string(),
+            "scope":"rolling local observations since node metrics creation; snapshot does not drain; missing/cancelled/evicted observations are unknown; no wallet finality or cross-node clock inference",
+            "admission_scope":"Node SubmitPayment only; pre-handler HTTP capacity rejection unavailable; null tx when bounded decoding unavailable; attempted hash is not proof of validity",
+            "outcome_scope":"SUCCESS is method success, not wallet finality; publication relay SUCCESS completes a scan, not a quorum",
+            "vote_scope":"reserve/publish counts unique checked phase votes; publication relay counts remote checked replies within one scan only; no accumulation across attempts",
+            "attempt_scope":"collector and receipt retries are zero-based 0..2; publication scans have no per-transaction attempt counter",
+            "events":events})
+    }
+
     pub fn phase(&self, phase: Phase, d: Duration) {
         record(
             if phase == Phase::Reserve {
@@ -69,7 +240,7 @@ impl Metrics {
         }
     }
     pub fn snapshot(&self) -> Value {
-        json!({"submitted":self.submitted.load(Ordering::Relaxed),"rejected":self.rejected.load(Ordering::Relaxed),"collector_completed":self.complete.load(Ordering::Relaxed),"collector_unresolved":self.unresolved.load(Ordering::Relaxed),"reserve":summary(&self.reserve_us),"publish":summary(&self.publish_us),"collector":summary(&self.collect_us),"verify":summary(&self.verify_us),"timing_scope":"monotonic within this node; bounded last1024 samples; collector completion is not wallet finality"})
+        json!({"diagnostics":self.diagnostic_snapshot(),"submitted":self.submitted.load(Ordering::Relaxed),"rejected":self.rejected.load(Ordering::Relaxed),"collector_completed":self.complete.load(Ordering::Relaxed),"collector_unresolved":self.unresolved.load(Ordering::Relaxed),"reserve":summary(&self.reserve_us),"publish":summary(&self.publish_us),"collector":summary(&self.collect_us),"verify":summary(&self.verify_us),"timing_scope":"monotonic within this node; bounded last1024 samples; collector completion is not wallet finality"})
     }
 }
 

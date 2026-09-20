@@ -471,6 +471,79 @@ async fn run_case() -> Check {
         minimum_free_disk_bytes: 0,
         anchor_sync: checked(crate::anchor_sync::Shared::new(), "ANCHOR_SYNC_STATE")?,
     });
+    // Admission diagnostics are observed at actual API boundaries, with no
+    // additional native proofs and no retained state changes on rejection.
+    node.ready.store(false, Ordering::Release);
+    error_response(
+        &node,
+        &mut scan,
+        Request::SubmitPayment {
+            payment_b64: cec_api::encode(&payment),
+        },
+        Code::NotReady,
+    )
+    .await?;
+    node.ready.store(true, Ordering::Release);
+    error_response(
+        &node,
+        &mut scan,
+        Request::SubmitPayment {
+            payment_b64: "?".into(),
+        },
+        Code::Malformed,
+    )
+    .await?;
+    let held = checked(node.readers.clone().try_acquire_owned(), "DIAG_READ_HOLD")?;
+    error_response(
+        &node,
+        &mut scan,
+        Request::SubmitPayment {
+            payment_b64: cec_api::encode(&payment),
+        },
+        Code::Busy,
+    )
+    .await?;
+    drop(held);
+    let held = checked(node.workers.clone().try_acquire_owned(), "DIAG_VERIFY_HOLD")?;
+    error_response(
+        &node,
+        &mut scan,
+        Request::SubmitPayment {
+            payment_b64: cec_api::encode(&payment),
+        },
+        Code::Busy,
+    )
+    .await?;
+    drop(held);
+    let diagnostics = node.metrics.snapshot();
+    let events = diagnostics["diagnostics"]["events"]
+        .as_array()
+        .ok_or("DIAG_EVENTS")?;
+    need(events.len() == 4, "DIAG_COUNT")?;
+    for (index, origin) in [
+        "READINESS_FLAG",
+        "DECODE",
+        "STORAGE_READ_PERMIT",
+        "VERIFICATION_PERMIT",
+    ]
+    .iter()
+    .enumerate()
+    {
+        need(
+            events[index]["origin"] == *origin
+                && events[index]["stage"] == "ADMISSION"
+                && events[index]["outcome"] == "ERROR",
+            "DIAG_ORIGIN",
+        )?;
+        need(
+            if index == 1 {
+                events[index]["tx_id_hex"].is_null()
+            } else {
+                events[index]["tx_id_hex"] == hex::encode(tx)
+            },
+            "DIAG_ID",
+        )?;
+    }
     let network = success(
         &node,
         &mut scan,
@@ -577,6 +650,40 @@ async fn run_case() -> Check {
         queued["status"] == "PENDING_UNKNOWN"
             && checked(submitted.try_recv(), "QUEUED_BYTES")? == payment,
         "QUEUED_EXACT_BYTES",
+    )?;
+    // The real one-member collector exercises reserve and publish diagnostics
+    // with genuine checked votes. The fixture has no live transport or engine.
+    checked(
+        collector::collect(node.clone(), payment.clone()).await,
+        "DIAG_COLLECTOR",
+    )?;
+    let collector_metrics = node.metrics.snapshot();
+    let events = collector_metrics["diagnostics"]["events"]
+        .as_array()
+        .ok_or("DIAG_COLLECTOR_EVENTS")?;
+    for stage in ["RESERVE", "PUBLISH"] {
+        need(
+            events.iter().any(|event| {
+                event["tx_id_hex"] == hex::encode(tx)
+                    && event["stage"] == stage
+                    && event["origin"] == "COLLECTOR"
+                    && event["outcome"] == "SUCCESS"
+                    && event["verified_votes"] == 1
+                    && event["quorum"] == 1
+                    && event["attempt"] == 0
+            }),
+            "DIAG_QUORUM",
+        )?;
+    }
+    need(
+        collector_metrics["collector_completed"] == 1
+            && events.iter().any(|event| {
+                event["stage"] == "RECEIPT_RETENTION" && event["outcome"] == "SUCCESS"
+            })
+            && events
+                .iter()
+                .any(|event| event["stage"] == "ENGINE_SUBMIT" && event["outcome"] == "ERROR"),
+        "DIAG_COLLECTOR_LIMITS",
     )?;
     let context = ledger.context();
     let roster = descriptor.roster();
@@ -686,6 +793,7 @@ async fn run_case() -> Check {
     let before_metrics_sequence =
         checked(writer.status(), "METRICS_STATUS_BEFORE")?.durable_sequence;
     let metric_fields = &[
+        "diagnostics",
         "submitted",
         "rejected",
         "collector_completed",
@@ -717,6 +825,14 @@ async fn run_case() -> Check {
             "rejected",
             "scope",
         ],
+    )?;
+    let diagnostics = &metrics["diagnostics"];
+    need(
+        diagnostics["schema_version"] == "cec-node-diagnostics-v1"
+            && diagnostics["available"] == true
+            && diagnostics["context"] == metrics["storage"]["context"]
+            && diagnostics["db_open_epoch_hex"] == metrics["storage"]["db_open_epoch_hex"],
+        "DIAG_CONTEXT",
     )?;
     let storage = &metrics["storage"];
     shape(
@@ -984,11 +1100,11 @@ async fn run_case() -> Check {
         "NO_PEER_TRAFFIC",
     )?;
     need(
-        scan.responses == 27 && started.elapsed().as_secs() < 180,
+        scan.responses == 31 && started.elapsed().as_secs() < 180,
         "CASE_BOUND",
     )?;
     println!(
-        "NODE_PRIVATE_OUTPUT_NATIVE_PASS proofs=2 response_bodies=27 api_operations=9 unknown_anchor_rejections=2 coalesced_hint=1 unknown_anchor_admission=0 durable_receipt=1 actual_input_path=1 ovk_scopes=4 storage_samples=2 metrics_auth_rejections=2 metrics_reader_busy=1 metrics_durable_mutations=0 application_checkpoint=1 live_http=0 native_signed_blocks=0"
+        "NODE_PRIVATE_OUTPUT_NATIVE_PASS proofs=2 response_bodies=31 admission_origin_cases=4 api_operations=9 unknown_anchor_rejections=2 coalesced_hint=1 unknown_anchor_admission=0 durable_receipt=1 actual_input_path=1 ovk_scopes=4 storage_samples=2 metrics_auth_rejections=2 metrics_reader_busy=1 metrics_durable_mutations=0 application_checkpoint=1 live_http=0 native_signed_blocks=0"
     );
     Ok(())
 }

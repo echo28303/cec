@@ -21,6 +21,7 @@ use cec_api::{Code, Request, Response, Result};
 use cec_core::{Id, wire::Context};
 use cec_ledger::{Mode, NetworkDescriptor};
 use cec_store::{ArtifactKind, DurableWriter};
+use metrics::{Diagnostic, Origin, Outcome, Stage};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -61,9 +62,10 @@ impl Node {
         health::reservation_space(&self.database, self.minimum_free_disk_bytes)
     }
     pub fn require_ready(&self) -> Result<()> {
-        if !self.ready.load(Ordering::Acquire) || self.anchor_sync.admission.paused() {
-            return Err(Code::NotReady);
-        }
+        metrics::readiness(self.ready.load(Ordering::Acquire), || {
+            self.anchor_sync.admission.paused()
+        })
+        .map_err(|_| Code::NotReady)?;
         // The writer independently checks its durable halt state at every
         // signing transition. This quick readiness check never blocks I/O.
         Ok(())
@@ -116,13 +118,23 @@ impl Node {
         work::wait_and_run(self.workers.clone(), Duration::from_secs(30), f).await
     }
     async fn validate(self: &Arc<Self>, payment: Vec<u8>) -> Result<Id> {
-        peer::cheap_payment(self, &payment)?;
+        self.validate_observed(payment)
+            .await
+            .map_err(|(code, _)| code)
+    }
+    async fn validate_observed(
+        self: &Arc<Self>,
+        payment: Vec<u8>,
+    ) -> std::result::Result<Id, (Code, Origin)> {
+        peer::cheap_payment(self, &payment).map_err(|code| (code, Origin::Validation))?;
         let node = self.clone();
         let started = Instant::now();
         let result = self
             .blocking(move || {
+                let mut origin = Origin::StorageRead;
                 let result = (|| {
                     let ledger = node.writer.snapshot().map_err(error::store)?;
+                    origin = Origin::Validation;
                     let verified = node
                         .genesis
                         .crypto()
@@ -141,11 +153,105 @@ impl Node {
                     }
                     Ok(*verified.tx_id())
                 })();
-                Ok(node.anchor_result(&payment, result))
+                Ok((node.anchor_result(&payment, result), origin))
             })
             .await;
         self.metrics.verify(started.elapsed());
-        self.finish_validation(result?)
+        let (checked, origin) = result.map_err(|code| {
+            (
+                code,
+                if code == Code::Busy {
+                    Origin::VerificationPermit
+                } else {
+                    Origin::OtherFixed
+                },
+            )
+        })?;
+        self.finish_validation(checked)
+            .map_err(|code| (code, origin))
+    }
+    async fn submit_payment(self: &Arc<Self>, payment_b64: String) -> Result<Value> {
+        let mut tx = None;
+        let result = async {
+            metrics::readiness(self.ready.load(Ordering::Acquire), || {
+                self.anchor_sync.admission.paused()
+            })
+            .map_err(|origin| (Code::NotReady, origin))?;
+            let payment =
+                cec_api::decode(&payment_b64, self.descriptor.limits().max_transaction_bytes)
+                    .map_err(|code| (code, Origin::Decode))?;
+            let id = cec_crypto::transaction_id(&payment);
+            tx = Some(id);
+            // Nested result keeps permit rejection distinct from the closure's storage error.
+            let checkpointed = self
+                .read(move |node| {
+                    Ok(node
+                        .writer
+                        .artifact("checkpoint_tx", &id)
+                        .map(|found| found.is_some())
+                        .map_err(error::store))
+                })
+                .await
+                .map_err(|code| {
+                    (
+                        code,
+                        if code == Code::Busy {
+                            Origin::StorageReadPermit
+                        } else {
+                            Origin::OtherFixed
+                        },
+                    )
+                })?
+                .map_err(|code| (code, Origin::StorageRead))?;
+            if checkpointed {
+                return self
+                    .read(move |node| Ok(node.local_status(id)))
+                    .await
+                    .map_err(|code| {
+                        (
+                            code,
+                            if code == Code::Busy {
+                                Origin::StorageReadPermit
+                            } else {
+                                Origin::OtherFixed
+                            },
+                        )
+                    })?
+                    .map_err(|code| (code, Origin::StorageRead));
+            }
+            self.validate_observed(payment.clone()).await?;
+            let mut pending = self
+                .collecting
+                .lock()
+                .map_err(|_| (Code::SafetyHalt, Origin::PendingLock))?;
+            if pending.insert(id) {
+                if self.queue.try_send(payment).is_err() {
+                    pending.remove(&id);
+                    return Err((Code::Busy, Origin::PaymentQueue));
+                }
+                self.metrics.submitted.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(json!({"tx_id_hex":hex::encode(id),"status":"PENDING_UNKNOWN"}))
+        }
+        .await;
+        // A readiness rejection still needs the public attempted transaction
+        // identity. Decode only for this diagnostic, after deciding the original
+        // response; failure never changes admission or reaches validation.
+        if matches!(&result, Err((Code::NotReady, _))) {
+            tx = cec_api::decode(&payment_b64, self.descriptor.limits().max_transaction_bytes)
+                .ok()
+                .map(|payment| cec_crypto::transaction_id(&payment));
+        }
+        let origin = result
+            .as_ref()
+            .err()
+            .map(|(_, origin)| *origin)
+            .unwrap_or(Origin::Local);
+        let result = result.map_err(|(code, _)| code);
+        self.metrics.diagnostic(
+            Diagnostic::new(tx, Stage::Admission, origin, Outcome::Started).result(&result),
+        );
+        result
     }
     fn local_status(&self, tx: Id) -> Result<Value> {
         let (status, receipt) = peer::status(self, tx)?;
@@ -220,25 +326,7 @@ impl Node {
                 let tx = self.validate(payment).await?;
                 Ok(json!({"tx_id_hex":hex::encode(tx),"status":"VALID_NOT_RESERVED"}))
             }
-            Request::SubmitPayment { payment_b64 } => {
-                self.require_ready()?;
-                let payment =
-                    cec_api::decode(&payment_b64, self.descriptor.limits().max_transaction_bytes)?;
-                let tx = cec_crypto::transaction_id(&payment);
-                if self.read(move |node| Ok(node.writer.artifact("checkpoint_tx", &tx).map_err(error::store)?.is_some())).await? {
-                    return self.read(move |node| node.local_status(tx)).await;
-                }
-                self.validate(payment.clone()).await?;
-                let mut pending = self.collecting.lock().map_err(|_| Code::SafetyHalt)?;
-                if pending.insert(tx) {
-                    if self.queue.try_send(payment).is_err() {
-                        pending.remove(&tx);
-                        return Err(Code::Busy);
-                    }
-                    self.metrics.submitted.fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(json!({"tx_id_hex":hex::encode(tx),"status":"PENDING_UNKNOWN"}))
-            }
+            Request::SubmitPayment { payment_b64 } => self.submit_payment(payment_b64).await,
             Request::GetPaymentStatus { tx_id_hex } => {
                 let tx = cec_api::id(&tx_id_hex)?;
                 self.read(move |node| node.local_status(tx)).await
@@ -315,6 +403,8 @@ impl Node {
                     });
                     Ok(storage)
                 }).await?;
+                value["diagnostics"]["context"] = value["storage"]["context"].clone();
+                value["diagnostics"]["db_open_epoch_hex"] = value["storage"]["db_open_epoch_hex"].clone();
                 Ok(value)
             }
         }

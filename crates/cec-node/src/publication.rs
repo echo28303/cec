@@ -4,7 +4,11 @@
 //! exact T and one retained valid RC using the existing PUBLISH_REQUEST; the
 //! receiver performs its normal complete native validation and durable publish.
 //! No new wire type, timeout unlock, certificate import or history pruning.
-use crate::{Node, collector, error, peer};
+use crate::{
+    Node, collector, error,
+    metrics::{Diagnostic, Origin, Outcome, Stage},
+    peer,
+};
 use cec_api::Result;
 use cec_core::wire::{Phase, put_bytes};
 use cec_ledger::Mode;
@@ -61,33 +65,47 @@ pub(crate) async fn relay_one(
             let node = node.clone();
             let body = body.clone();
             async move {
-                node.require_ready()?;
-                let packet = fixed::encode(
-                    &node.context,
-                    3,
-                    collector::request_id()?,
-                    &body,
-                    node.descriptor.limits().max_frame_bytes,
-                )
-                .map_err(error::network)?;
-                let reply = node
-                    .network
-                    .request(target, packet)
-                    .await
+                let mut origin = Origin::Local;
+                let result = async {
+                    node.require_ready()?;
+                    let packet = fixed::encode(
+                        &node.context,
+                        3,
+                        collector::request_id()?,
+                        &body,
+                        node.descriptor.limits().max_frame_bytes,
+                    )
                     .map_err(error::network)?;
-                peer::parse_vote(&node, &reply, index, Phase::Publish, tx)?;
-                Ok::<(), cec_api::Code>(())
+                    origin = Origin::Transport;
+                    let reply = node
+                        .network
+                        .request(target, packet)
+                        .await
+                        .map_err(error::network)?;
+                    origin = Origin::Remote;
+                    peer::parse_vote(&node, &reply, index, Phase::Publish, tx)?;
+                    Ok::<(), cec_api::Code>(())
+                }
+                .await;
+                (index, origin, result)
             }
         })
         .buffer_unordered(PEER_CONCURRENCY);
     let mut accepted = 0;
-    while let Some(reply) = replies.next().await {
+    while let Some((index, origin, reply)) = replies.next().await {
         // A failed response does not abort this attempt. A withholding prefix
         // cannot starve later peers across complete scans because their first
         // position rotates. No reply counts before exact signature checks.
         if reply.is_ok() {
             accepted += 1;
         }
+        let mut diagnostic =
+            Diagnostic::new(Some(tx), Stage::PublicationRelay, origin, Outcome::Started)
+                .result(&reply);
+        diagnostic.peer_index = Some(index);
+        diagnostic.verified_votes = Some(accepted as u32);
+        diagnostic.quorum = Some(node.descriptor.roster().quorum() as u32);
+        node.metrics.diagnostic(diagnostic);
     }
     Ok(accepted)
 }
@@ -156,7 +174,17 @@ async fn run_loop(node: LoopSource) {
             for artifact in page.entries {
                 // Cancellation leaves durable T/RC/vote/history intact;
                 // the next bounded pass can retry the same exact bytes.
-                let _ = tokio::time::timeout(PUBLICATION_DEADLINE, async {
+                loop_source!(
+                    &node,
+                    |node| node.metrics.diagnostic(Diagnostic::new(
+                        Some(artifact.tx),
+                        Stage::PublicationRelay,
+                        Origin::Collector,
+                        Outcome::Started
+                    )),
+                    |_script| ()
+                );
+                let result = tokio::time::timeout(PUBLICATION_DEADLINE, async {
                     loop_source!(
                         &node,
                         |node| relay_one(Arc::clone(node), &artifact, peer_cursor).await,
@@ -164,6 +192,27 @@ async fn run_loop(node: LoopSource) {
                     )
                 })
                 .await;
+                loop_source!(
+                    &node,
+                    |node| {
+                        let mut diagnostic = Diagnostic::new(
+                            Some(artifact.tx),
+                            Stage::PublicationRelay,
+                            Origin::Collector,
+                            Outcome::Deadline,
+                        );
+                        if let Ok(result) = &result {
+                            diagnostic = diagnostic.result(result);
+                            diagnostic.verified_votes =
+                                result.as_ref().ok().map(|count| *count as u32);
+                        }
+                        diagnostic.quorum = Some(node.descriptor.roster().quorum() as u32);
+                        node.metrics.diagnostic(diagnostic);
+                    },
+                    |_script| {
+                        let _ = result;
+                    }
+                );
             }
             if after.is_some() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
