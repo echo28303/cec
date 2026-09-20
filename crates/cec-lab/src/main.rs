@@ -1,10 +1,11 @@
 use cec_lab::{Plan, Result};
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::OsString,
     fs::File,
     io::{self, Read},
     os::fd::AsRawFd,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
 };
 fn internal(args: &[String]) -> Result<serde_json::Value> {
@@ -108,6 +109,29 @@ fn reference_driver(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+fn repository_root(explicit: Option<OsString>) -> io::Result<PathBuf> {
+    let selected = match explicit {
+        Some(path) if path.is_empty() => {
+            return Err(io::Error::other("LAB_REPOSITORY_INVALID"));
+        }
+        Some(path) => {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                return Err(io::Error::other("LAB_REPOSITORY_INVALID"));
+            }
+            path
+        }
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    };
+    let repository = selected
+        .canonicalize()
+        .map_err(|_| io::Error::other("LAB_REPOSITORY_INVALID"))?;
+    if !repository.is_dir() {
+        return Err(io::Error::other("LAB_REPOSITORY_INVALID"));
+    }
+    Ok(repository)
+}
+
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.first().is_some_and(|a| a.starts_with("__")) {
@@ -119,39 +143,40 @@ fn main() {
             }
         }
     } else {
-        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let result = std::env::current_exe().and_then(|executable| {
-            let pinned = executable
-                .parent()
-                .unwrap_or(Path::new("."))
-                .join("cec-lab-driver.py");
-            let script = if pinned.is_file() {
-                pinned
-            } else {
-                repository.join("scripts/cec-lab")
-            };
-            let held_driver = if requires_reference_driver(&args) {
-                cec_lab::profile_identity()
-                    .map_err(|_| io::Error::other("LAB_ACTIVE_PROFILE_REQUIRED"))?;
-                Some(reference_driver(&script)?)
-            } else {
-                None
-            };
-            // The parent holds this descriptor while Python runs. Referring to
-            // the parent's FD avoids CLOEXEC and pathname-replacement races.
-            let script_argument = held_driver.as_ref().map_or_else(
-                || script.clone(),
-                |file| format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd()).into(),
-            );
-            let status = Command::new("python3")
-                .arg(script_argument)
-                .args(args)
-                .env("CEC_LAB_GENERATOR", executable)
-                .env("CEC_LAB_REPOSITORY", repository.canonicalize()?)
-                .status();
-            drop(held_driver);
-            status
-        });
+        let result =
+            repository_root(std::env::var_os("CEC_LAB_REPOSITORY")).and_then(|repository| {
+                let executable = std::env::current_exe()?;
+                let pinned = executable
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join("cec-lab-driver.py");
+                let script = if pinned.is_file() {
+                    pinned
+                } else {
+                    repository.join("scripts/cec-lab")
+                };
+                let held_driver = if requires_reference_driver(&args) {
+                    cec_lab::profile_identity()
+                        .map_err(|_| io::Error::other("LAB_ACTIVE_PROFILE_REQUIRED"))?;
+                    Some(reference_driver(&script)?)
+                } else {
+                    None
+                };
+                // The parent holds this descriptor while Python runs. Referring to
+                // the parent's FD avoids CLOEXEC and pathname-replacement races.
+                let script_argument = held_driver.as_ref().map_or_else(
+                    || script.clone(),
+                    |file| format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd()).into(),
+                );
+                let status = Command::new("python3")
+                    .arg(script_argument)
+                    .args(args)
+                    .env("CEC_LAB_GENERATOR", executable)
+                    .env("CEC_LAB_REPOSITORY", repository)
+                    .status();
+                drop(held_driver);
+                status
+            });
         match result {
             Ok(status) => std::process::exit(status.code().unwrap_or(1)),
             Err(_) => {
@@ -209,5 +234,48 @@ mod tests {
         assert!(!matches_reference_driver(&edited));
         assert!(!matches_reference_driver(b"public synthetic old driver"));
         assert!(!matches_reference_driver(&[]));
+    }
+
+    #[test]
+    fn repository_selection_preserves_explicit_absolute_root() {
+        let expected = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .canonicalize()
+            .unwrap();
+        assert_ne!(expected, repository_root(None).unwrap());
+        assert_eq!(
+            repository_root(Some(expected.clone().into_os_string())).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn repository_selection_retains_compile_time_default() {
+        let expected = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        assert_eq!(repository_root(None).unwrap(), expected);
+    }
+
+    #[test]
+    fn repository_selection_rejects_invalid_explicit_roots() {
+        assert!(repository_root(Some(OsString::new())).is_err());
+        assert!(repository_root(Some(OsString::from("relative/repository"))).is_err());
+        assert!(
+            repository_root(Some(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("Cargo.toml")
+                    .into_os_string()
+            ))
+            .is_err()
+        );
+        assert!(
+            repository_root(Some(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join(format!("missing-repository-{}", std::process::id()))
+                    .into_os_string()
+            ))
+            .is_err()
+        );
     }
 }
