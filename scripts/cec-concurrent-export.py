@@ -9,6 +9,7 @@ Wallet-derived scans remain separate. No historical exporter is modified.
 """
 from __future__ import annotations
 import argparse
+import copy
 import hashlib
 import importlib.util
 import json
@@ -31,7 +32,7 @@ if len(_PROJECT_PARENTS) != 1:
 PROJECT_PARENT = _PROJECT_PARENTS[0]
 SUPPORT = PROJECT_PARENT / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', 'fa2af7ae4697dfd3470bd9e07d7577b890072f2eb4092af5d6835aa47a3e767b'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', '4e87aa66f6f4739cc187de564f7554703534a5ea23d5053fedecfba3f3d8e5d3'),
     'network': ('scripts/cec-bench-network.py', '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec'),
     'summary': ('scripts/cec-benchmark-summary.py', '4ea8e0935b0580beafc7280418241ee4be784abbf7f370e5eecd98f3458ecae2'),
     'load_summary': ('scripts/cec-load-summary.py', '04cbf612d8bf82986418025c37bae3db6fbc1a86f72e9a96c96fb6ea0f0f501c'),
@@ -141,6 +142,7 @@ PAYLOADS = {'benchmark-result.json', 'companion.json', 'identity.json', 'experim
 SEQUENTIAL_PAYLOADS = {'benchmark-result.json', 'companion.json', 'identity.json',
                        'experiment-report.md', 'trace.json', 'resources.json'}
 SEQUENTIAL_DRAIN_PAYLOADS = SEQUENTIAL_PAYLOADS | {'drain.json'}
+W07_PAYLOADS = PAYLOADS | {'w07.json'}
 MAX_TOTAL = 512 * 1024**2
 MAX_FILE = 64 * 1024**2
 OUTCOMES = L.OUTCOMES | {'CLIENT_QUEUE_FULL'}
@@ -547,12 +549,12 @@ def clock_bridge(value):
     return result
 
 
-def setup_projection(value, trace):
+def setup_projection(value, trace, *, w07=None):
     population = len(trace['actions'])
     version = experiment_version(trace)
     require(1 <= population <= (61 if version == 'cec-concurrent-load-trace-v3' else 15), 'SETUP_POPULATION')
     if version == 'cec-concurrent-load-trace-v3':
-        return setup_projection_v3(value, trace)
+        return setup_projection_v3(value, trace, w07=w07)
     keys(value, ('schema', 'state', 'clock', 'run_id', 'run_manifest_sha256', 'mode', 'provenance', 'bounds',
                  'setup_commands', 'initial_empty_wallet_checks', 'actions', 'summary'))
     require(value['schema'] == 'cec-concurrent-load-setup-v1' and value['state'] == 'PASS'
@@ -591,7 +593,7 @@ def setup_projection(value, trace):
         'consensus_only_preparation': prepared, 'scope': 'Excluded from measured arrivals; no addresses, amounts or request/config paths.'}
 
 
-def setup_projection_v3(value, trace):
+def setup_projection_v3(value, trace, *, w07=None):
     population = len(trace['actions'])
     keys(value, ('schema', 'state', 'clock', 'run_id', 'run_manifest_sha256', 'mode', 'provenance', 'bounds',
                  'setup_commands', 'recipient_empty_checks', 'actions', 'summary'))
@@ -600,6 +602,11 @@ def setup_projection_v3(value, trace):
         {'phase': 'before_warmup', 'representative_index': 1},
         {'phase': 'after_warmup', 'representative_index': 1},
     ]
+    if w07 is not None:
+        w07_context(w07)
+        require(population == 6, 'W07_ACTION_POPULATION')
+        checks = ([{'phase': 'before_warmup', 'representative_index': i} for i in range(7)]
+            + [{'phase': 'after_warmup', 'representative_index': i} for i in range(1, 7)])
     require(value['schema'] == 'cec-concurrent-load-setup-v2' and value['state'] == 'PASS'
             and value['recipient_empty_checks'] == checks, 'COMPLETE_SETUP_REQUIRED')
     for key in ('clock', 'run_id', 'run_manifest_sha256', 'mode'):
@@ -860,10 +867,36 @@ def lifecycle_projection(value):
         'cpu_sum_rounding_allowance_usec': len(waited_rows), 'scope': S.LIFECYCLE_SCOPE, 'semantics': S.LIFECYCLE_SEMANTICS}
 
 
-def task_io_scopes(lifecycle, supervisor):
+def w07_context(value, lifecycle=None):
+    require(type(value) is S.W07VerifiedEvidence, 'W07_EXPORT_CONTEXT')
+    if lifecycle is not None:
+        require(value.lifecycle == lifecycle, 'W07_EXPORT_LIFECYCLE_CHANGED')
+    return value.value
+
+
+def w07_original_rows(context, lifecycle, kind):
+    projection = w07_context(context, lifecycle)
+    selected = [row for row in projection['generations']
+                if row['generation'] == 0 and row['kind'] == kind]
+    require(len(selected) == 4 and sorted(row['validator_index'] for row in selected) == list(range(4)),
+            'W07_EXPORT_ORIGINAL_CENSUS')
+    rows = []
+    for generation in selected:
+        row = lifecycle['direct_children'][generation['lifecycle_index']]
+        require((row['pid'], row['start_ticks'], row['role'], row['validator_index']) ==
+                (generation['pid'], generation['start_ticks'], kind, generation['validator_index']),
+                'W07_EXPORT_ORIGINAL_IDENTITY')
+        rows.append(row)
+    return rows
+
+
+def task_io_scopes(lifecycle, supervisor, *, w07=None):
     rows = lifecycle['direct_children']
     primary = [(row['role'], row['validator_index']) for row in rows if row['role'] != 'supervisor_child']
     expected = [(kind, index) for kind in ('node', 'engine') for index in range(4)] + [('driver', None)]
+    if w07 is not None:
+        w07_context(w07, lifecycle)
+        expected += [('node', 3), ('engine', 3)]
     primary_complete = sorted(primary, key=str) == sorted(expected, key=str)
     if supervisor['status'] == 'PASS':
         require(primary_complete, 'ACCOUNTING_PRIMARY_BRANCH_CENSUS')
@@ -875,7 +908,8 @@ def task_io_scopes(lifecycle, supervisor):
             sequential_driver_terminal(supervisor['driver'], driver['exit_code'])
         else:
             require(driver['exit_code'] == 0, 'ACCOUNTING_DRIVER_EXIT_BINDING')
-        held = sequence(supervisor['owned_network_children'], 8)
+        native_count = 10 if w07 is not None else 8
+        held = sequence(supervisor['owned_network_children'], native_count)
         network = [row for row in rows if row['role'] in {'node', 'engine'}]
         def held_identity(row):
             keys(row, ('pid', 'start_ticks', 'kind', 'terminal', 'exit_code'))
@@ -887,20 +921,20 @@ def task_io_scopes(lifecycle, supervisor):
                     and row['terminal'] in {'OWNED_CHILD_REAPED', 'OWNED_CHILD_REAPED_AFTER_FAILURE'},
                     'ACCOUNTING_HANDLE_TERMINAL')
             return integer(row['pid']), integer(ticks), row['exit_code'], label(row['kind'], {'node', 'engine'})
-        require(len(held) == 8 and sorted((row['pid'], row['start_ticks'], row['exit_code'], row['role']) for row in network)
+        require(len(held) == native_count and sorted((row['pid'], row['start_ticks'], row['exit_code'], row['role']) for row in network)
                 == sorted(held_identity(row) for row in held),
                 'ACCOUNTING_PRIMARY_HANDLE_BINDING')
     def total(selected):
         return {name: sum(row['rusage'][name] for row in selected) for name in S.USAGE_NAMES}
     usable = lifecycle['complete'] and primary_complete
-    return {'schema': 'cec-task-io-scope-totals-v1', 'complete': usable, 'input_output_unit_bytes': 512,
+    return {'schema': ('cec-w07-task-io-scope-totals-v1' if w07 is not None else 'cec-task-io-scope-totals-v1'), 'complete': usable, 'input_output_unit_bytes': 512,
         'whole_network_rusage': total([row for row in rows if row['role'] in {'node', 'engine'}]) if usable else None,
         'driver_branch_rusage': total([row for row in rows if row['role'] == 'driver']) if usable else None,
         'per_validator': [{'validator_index': index,
             'node_rusage': total([row for row in rows if row['role'] == 'node' and row['validator_index'] == index]) if usable else None,
             'engine_rusage': total([row for row in rows if row['role'] == 'engine' and row['validator_index'] == index]) if usable else None}
             for index in range(4)],
-        'scope': 'Whole network is the eight disjoint node/engine lifetime branches, including waited helpers. Driver branch includes its time wrapper and waited observers. Whole execution additionally includes supervisor and setup/replay tools. These scopes overlap; never add network or driver subtotals to whole execution.',
+        'scope': ('Whole network is all ten authenticated original/restarted node/engine lifetime branches, including waited helpers. This includes post-measurement restart; it is not measured-only cost.' if w07 is not None else 'Whole network is the eight disjoint node/engine lifetime branches, including waited helpers. Driver branch includes its time wrapper and waited observers. Whole execution additionally includes supervisor and setup/replay tools. These scopes overlap; never add network or driver subtotals to whole execution.'),
         'semantics': 'Raw rusage input/output units approximate 512 task-accounted bytes each. They are not physical device or SSD writes, and are not a measured-payment interval.'}
 
 
@@ -919,7 +953,7 @@ def storage_contexts(manifest, generated):
         'native_engine_node_id': member['engine_node_id']}) for member, peer in zip(roster, public)]
 
 
-def storage_process_binding(supervisor, lifecycle, samples, manifest, inputs, kind='node'):
+def storage_process_binding(supervisor, lifecycle, samples, manifest, inputs, kind='node', *, w07=None):
     """Join telemetry to the retained service, process history and wait census."""
     process = inputs['driver_process']
     driver = next(row for row in lifecycle['direct_children'] if row['role'] == 'driver')
@@ -931,13 +965,15 @@ def storage_process_binding(supervisor, lifecycle, samples, manifest, inputs, ki
     boot = M.identifier(process['boot_id'], r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
     history = sequence(inputs['process_history'], 10000)
     require(kind in ('node', 'engine'), 'STORAGE_PROCESS_ROLE')
-    nodes = [row for row in lifecycle['direct_children'] if row['role'] == kind]
+    nodes = (w07_original_rows(w07, lifecycle, kind) if w07 is not None else
+             [row for row in lifecycle['direct_children'] if row['role'] == kind])
     require(len(nodes) == 4 and sorted(row['validator_index'] for row in nodes) == list(range(4)),
             'STORAGE_' + kind.upper() + '_LIFECYCLE_CENSUS')
     owners = []
     for index, member in enumerate(manifest['validators']):
         node = next(row for row in nodes if row['validator_index'] == index)
-        matching = [row for row in history if row['kind'] == kind and row['operator'] == member['operator_id']]
+        matching = [row for row in history if row['kind'] == kind and row['operator'] == member['operator_id']
+                    and (w07 is None or (row['pid'], int(row['start_ticks'])) == (node['pid'], node['start_ticks']))]
         require(len(matching) == 1, 'STORAGE_' + kind.upper() + '_PROCESS_CENSUS')
         held = matching[0]
         owner = M.process({'pid': str(integer(held['pid'])), 'start_ticks': held['start_ticks'], 'boot_id': held['boot_id']})
@@ -968,14 +1004,15 @@ def storage_process_binding(supervisor, lifecycle, samples, manifest, inputs, ki
     return owners, observer, driver
 
 
-def storage_dataset(value, metric_rounds, supervisor, lifecycle, process_samples, manifest, inputs):
+def storage_dataset(value, metric_rounds, supervisor, lifecycle, process_samples, manifest, inputs, *, w07=None):
     keys(inputs, ('generated_public', 'process_history', 'driver_process', 'native_configs', 'engine_launch_arguments'))
     keys(value, ('schema', 'clock', 'scope', 'members', 'samples', 'driver_started_ns',
                  'driver_finished_ns', 'failure_codes'))
-    require(value['schema'] == 'cec-benchmark-storage-observations-v1' and value['scope'] == STORAGE_SCOPE,
+    expected_schema = 'cec-w07-storage-observations-v1' if w07 is not None else 'cec-benchmark-storage-observations-v1'
+    require(value['schema'] == expected_schema and value['scope'] == STORAGE_SCOPE,
             'STORAGE_DATASET_SCHEMA')
     contexts = storage_contexts(manifest, inputs['generated_public'])
-    owners, observer, driver = storage_process_binding(supervisor, lifecycle, process_samples, manifest, inputs)
+    owners, observer, driver = storage_process_binding(supervisor, lifecycle, process_samples, manifest, inputs, w07=w07)
     observed_clock = M.clock(value['clock'])
     require(observed_clock['process'] == observer, 'STORAGE_CLOCK_PROCESS_BINDING')
     origin = M.u64(observed_clock['origin_monotonic_ns'])
@@ -1050,15 +1087,29 @@ def storage_dataset(value, metric_rounds, supervisor, lifecycle, process_samples
             require(started is not None and finished is not None
                     and M.u64(started) <= begin <= end <= M.u64(finished)
                     and end <= S.DRIVER_SECONDS * 1000000000, 'STORAGE_PERIODIC_DRIVER_BINDING')
-        keys(metric_round, ('elapsed_ns', 'nodes', 'sample_finished_elapsed_ns'))
+        keys(metric_round, ('elapsed_ns', 'nodes', 'sample_finished_elapsed_ns'),
+             ('sequence', 'scheduled_elapsed_ns') if w07 is not None else ())
         require(integer(metric_round['elapsed_ns']) == begin
                 and integer(metric_round['sample_finished_elapsed_ns']) == end, 'STORAGE_METRIC_ROUND_CLOCK')
         raw_endpoints, raw_rows = sequence(sweep['endpoints'], 4), sequence(metric_round['nodes'], 4)
         require(len(raw_endpoints) == len(raw_rows) == 4, 'STORAGE_ENDPOINT_CENSUS')
         projected_endpoints, request_end = [], begin
         for index, (endpoint, row) in enumerate(zip(raw_endpoints, raw_rows)):
-            keys(row, ('operator_id', 'health', 'metrics', 'health_unavailable_reason', 'metrics_unavailable_reason'))
+            keys(row, ('operator_id', 'health', 'metrics', 'health_unavailable_reason', 'metrics_unavailable_reason'),
+                 ('terminal_generation',) if w07 is not None else ())
             require(row['operator_id'] == manifest['validators'][index]['operator_id'], 'STORAGE_METRIC_MEMBER_ORDER')
+            if w07 is not None and 'terminal_generation' in endpoint:
+                keys(endpoint, ('endpoint', 'unavailable_reason', 'terminal_generation'))
+                require(index == 3 and phase_name != 'before_driver' and endpoint['endpoint'] is None
+                        and endpoint['unavailable_reason'] == 'INTENTIONALLY_TERMINAL_WAIT4_REAPED'
+                        and row['health'] is row['metrics'] is None
+                        and row['health_unavailable_reason'] == row['metrics_unavailable_reason'] == endpoint['unavailable_reason']
+                        and row['terminal_generation'] == endpoint['terminal_generation'], 'W07_STORAGE_TERMINAL_JOIN')
+                terminal = S.validate_w07_terminal(endpoint['terminal_generation'], w07, 'node', absolute_begin)
+                projected_endpoints.append({'endpoint': None, 'unavailable_reason': endpoint['unavailable_reason'],
+                                            'terminal_generation': terminal})
+                continue
+            require('terminal_generation' not in row, 'W07_STORAGE_TERMINAL_JOIN')
             for name in ('health', 'metrics'):
                 reason = row[name + '_unavailable_reason']
                 require((row[name] is not None and reason is None)
@@ -1070,7 +1121,8 @@ def storage_dataset(value, metric_rounds, supervisor, lifecycle, process_samples
             require(request_end <= request_begin <= request_finish <= end, 'STORAGE_REQUEST_SWEEP_BINDING')
             request_end = request_finish
             node = next(node for node in lifecycle['direct_children']
-                        if node['role'] == 'node' and node['validator_index'] == index)
+                        if node['role'] == 'node' and node['validator_index'] == index
+                        and (w07 is None or (str(node['pid']), str(node['start_ticks'])) == (owners[index]['pid'], owners[index]['start_ticks'])))
             if projected['status'] == 'OBSERVED':
                 require(node['launch_observed_ns'] <= absolute(projected['request_started_ns'])
                         and absolute(projected['request_finished_ns']) <= node['terminal_observed_ns'],
@@ -1094,9 +1146,10 @@ def storage_dataset(value, metric_rounds, supervisor, lifecycle, process_samples
             endpoints_by_phase[phase_name] = projected_endpoints
     before = endpoints_by_phase.get('before_driver', [None] * 4)
     after = endpoints_by_phase.get('after_driver', [None] * 4)
-    aggregate = M.aggregate_four([{**member, 'before': before[index], 'after': after[index]}
+    aggregate = M.aggregate_four([{**member, 'before': before[index],
+        'after': None if w07 is not None and after[index] is not None and 'terminal_generation' in after[index] else after[index]}
                                  for index, member in enumerate(safe_members)], observed_clock)
-    return {'schema': 'cec-benchmark-storage-observations-v1', 'clock': observed_clock, 'scope': STORAGE_SCOPE,
+    return {'schema': expected_schema, 'clock': observed_clock, 'scope': STORAGE_SCOPE,
         'members': safe_members, 'samples': safe, 'driver_started_ns': started, 'driver_finished_ns': finished,
         'failure_codes': failures}, {'schema': 'cec-concurrent-compaction-activity-v1',
         'source': 'storage_observations', 'scope': M.NETWORK_SCOPE, 'aggregate': aggregate}
@@ -1135,9 +1188,10 @@ def native_compaction(members, endpoints):
         'byte_total_unavailable_reason': 'NO_UNCONDITIONAL_NATIVE_BYTE_TOTAL'}
 
 
-def native_storage_dataset(value, cec, supervisor, lifecycle, process_samples, manifest, inputs):
+def native_storage_dataset(value, cec, supervisor, lifecycle, process_samples, manifest, inputs, *, w07=None):
     keys(value, ('schema', 'clock', 'scope', 'members', 'samples', 'driver_started_ns', 'driver_finished_ns', 'failure_codes'))
-    require(value['schema'] == 'cec-benchmark-native-storage-observations-v1'
+    expected_schema = 'cec-w07-native-storage-observations-v1' if w07 is not None else 'cec-benchmark-native-storage-observations-v1'
+    require(value['schema'] == expected_schema
             and value['scope'] == NATIVE_STORAGE_SCOPE, 'NATIVE_STORAGE_DATASET_SCHEMA')
     observed_clock = M.clock(value['clock'])
     require(observed_clock == cec['clock'] and all(value[name] == cec[name]
@@ -1145,7 +1199,7 @@ def native_storage_dataset(value, cec, supervisor, lifecycle, process_samples, m
     declared, configurations = sequence(value['members'], 4), sequence(inputs['native_configs'], 4)
     require(len(declared) == len(configurations) == len(sequence(inputs['engine_launch_arguments'], 4)) == 4,
             'NATIVE_STORAGE_MEMBER_CENSUS')
-    owners, observer, driver = storage_process_binding(supervisor, lifecycle, process_samples, manifest, inputs, 'engine')
+    owners, observer, driver = storage_process_binding(supervisor, lifecycle, process_samples, manifest, inputs, 'engine', w07=w07)
     require(observed_clock['process'] == observer, 'NATIVE_STORAGE_OBSERVER_BINDING')
     origin = M.u64(observed_clock['origin_monotonic_ns'])
     def absolute(offset):
@@ -1218,6 +1272,16 @@ def native_storage_dataset(value, cec, supervisor, lifecycle, process_samples, m
         require(len(raw) == 4, 'NATIVE_STORAGE_ENDPOINT_CENSUS')
         wrappers, projected, previous, skipped = [], [], absolute(str(begin)), False
         for index, (wrapper, member) in enumerate(zip(raw, safe_members)):
+            if w07 is not None and 'terminal_generation' in wrapper:
+                keys(wrapper, ('endpoint', 'unavailable_reason', 'terminal_generation'))
+                require(index == 3 and phase_name == 'after_driver' and wrapper['endpoint'] is None
+                        and wrapper['unavailable_reason'] == 'INTENTIONALLY_TERMINAL_WAIT4_REAPED',
+                        'W07_NATIVE_STORAGE_TERMINAL_JOIN')
+                terminal = S.validate_w07_terminal(wrapper['terminal_generation'], w07, 'engine', absolute(str(begin)))
+                projected.append(None)
+                wrappers.append({'endpoint': None, 'unavailable_reason': wrapper['unavailable_reason'],
+                                 'terminal_generation': terminal})
+                continue
             keys(wrapper, ('endpoint', 'unavailable_reason'))
             endpoint, why = wrapper['endpoint'], wrapper['unavailable_reason']
             if endpoint is None:
@@ -1239,7 +1303,8 @@ def native_storage_dataset(value, cec, supervisor, lifecycle, process_samples, m
                     and N.number(item['request_deadline_ns']) <= absolute(str(common_deadline)),
                     'NATIVE_STORAGE_REQUEST_SWEEP_BOUND')
             previous = request_end
-            engine = next(row for row in lifecycle['direct_children'] if row['role'] == 'engine' and row['validator_index'] == index)
+            engine = next(row for row in lifecycle['direct_children'] if row['role'] == 'engine' and row['validator_index'] == index
+                          and (w07 is None or (str(row['pid']), str(row['start_ticks'])) == (owners[index]['pid'], owners[index]['start_ticks'])))
             require(engine['launch_observed_ns'] <= request_start and request_end <= engine['terminal_observed_ns'],
                     'NATIVE_STORAGE_REQUEST_ENGINE_LIFETIME')
             invalid = item['unavailable_reason'] in NATIVE_INVALID_REASONS or (
@@ -1250,7 +1315,7 @@ def native_storage_dataset(value, cec, supervisor, lifecycle, process_samples, m
             projected.append(item); wrappers.append({'endpoint': item, 'unavailable_reason': None})
         safe.append({'phase': phase_name, 'started_ns': str(begin), 'finished_ns': str(end), 'endpoints': wrappers})
         endpoints[phase_name] = projected
-    return {'schema': 'cec-benchmark-native-storage-observations-v1', 'clock': observed_clock, 'scope': NATIVE_STORAGE_SCOPE,
+    return {'schema': expected_schema, 'clock': observed_clock, 'scope': NATIVE_STORAGE_SCOPE,
         'members': safe_members, 'samples': safe, 'driver_started_ns': value['driver_started_ns'],
         'driver_finished_ns': value['driver_finished_ns'], 'failure_codes': failures}, native_compaction(safe_members, endpoints)
 
@@ -1331,16 +1396,20 @@ def resource_encoding(value):
     return (json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('ascii')
 
 
-def resource_projection(value, supervisor, manifest, *, storage_inputs):
+def resource_projection(value, supervisor, manifest, *, storage_inputs, w07=None):
     version = value.get('schema')
+    if w07 is not None:
+        w07_context(w07, value['lifecycle_task_io'])
+        require(version == 'cec-w07-resource-observations-v1', 'W07_RESOURCE_SCHEMA')
+    common_clock_enabled = version == 'cec-concurrent-resource-observations-v8' or w07 is not None
     diagnostics_enabled = version in ('cec-concurrent-resource-observations-v7',
-                                      'cec-concurrent-resource-observations-v8')
+                                      'cec-concurrent-resource-observations-v8') or w07 is not None
     required = ('schema', 'run_id', 'scope', 'cgroup_io_mode', 'process_observations', 'node_metric_observations',
                 'clock_ticks_per_second', 'storage_before', 'limitations', 'lifecycle_task_io', 'storage_observations',
                 'native_storage_observations')
     if version in ('cec-concurrent-resource-observations-v6', 'cec-concurrent-resource-observations-v7',
-                   'cec-concurrent-resource-observations-v8'):
-        extra = ('boot_id', 'time_namespace_inode', 'monotonic_origin_ns') if version.endswith('v8') else ()
+                   'cec-concurrent-resource-observations-v8') or w07 is not None:
+        extra = ('boot_id', 'time_namespace_inode', 'monotonic_origin_ns') if common_clock_enabled else ()
         keys(value, (*required, 'network_accounting', *extra))
         network_accounting = A.sanitize(value['network_accounting'],
             expected_operators=[row['operator_id'] for row in manifest['validators']])
@@ -1368,7 +1437,7 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
     lifecycle = lifecycle_projection(value['lifecycle_task_io'])
     require(value['lifecycle_task_io'] == supervisor['lifecycle_task_io'], 'ACCOUNTING_RESULT_RESOURCE_MISMATCH')
     require(supervisor['status'] != 'PASS' or lifecycle['complete'], 'SUCCESS_REQUIRES_COMPLETE_TASK_ACCOUNTING')
-    scopes = task_io_scopes(lifecycle, supervisor)
+    scopes = task_io_scopes(lifecycle, supervisor, w07=w07)
     io_mode = value['cgroup_io_mode']
     io_before = io_declaration(supervisor['resource_contract_before']['cgroup_io'], io_mode)
     require(supervisor['resource_contract_before']['properties'].get('MemorySwapMax') == '0', 'RAM_ONLY_SERVICE_PROPERTY')
@@ -1391,7 +1460,8 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
     previous = 0
     for sample in sequence(value['process_observations'], 1008):
         keys(sample, ('elapsed_ns', 'nodes', 'driver_processes', 'supervisor_process', 'affinity_observations', 'cgroup_io',
-                     'service_sample', 'sample_finished_elapsed_ns', 'swap'))
+                     'service_sample', 'sample_finished_elapsed_ns', 'swap',
+                     *(('terminal_generations',) if w07 is not None else ())))
         begin, end = integer(sample['elapsed_ns']), integer(sample['sample_finished_elapsed_ns'])
         require(previous <= begin <= end, 'RESOURCE_SAMPLE_CLOCK'); previous = begin
         row = {'elapsed_ns': begin, 'sample_finished_elapsed_ns': end,
@@ -1411,9 +1481,17 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
                 require(cpus and len(set(cpus)) == len(cpus), 'AFFINITY_CPUS')
                 threads.append({'tid': integer(thread['tid']), 'allowed': cpus})
             row['affinity_observations'].append({'pid': integer(item['pid']), 'start_ticks': integer(item['start_ticks']), 'threads': threads})
+        if w07 is not None:
+            terminals = sequence(sample['terminal_generations'], 2)
+            require(len(terminals) in (0, 2), 'W07_PROCESS_TERMINAL_CENSUS')
+            absolute = checked_add(integer(value['monotonic_origin_ns']), begin)
+            row['terminal_generations'] = [S.validate_w07_terminal(item, w07, item['kind'], absolute)
+                                           for item in terminals]
+            require(not terminals or {item['kind'] for item in terminals} == {'node', 'engine'},
+                    'W07_PROCESS_TERMINAL_CENSUS')
         samples.append(row)
     storage_observations, compaction = storage_dataset(value['storage_observations'], value['node_metric_observations'],
-        supervisor, lifecycle, samples, manifest, storage_inputs)
+        supervisor, lifecycle, samples, manifest, storage_inputs, w07=w07)
     if network_accounting['interface_interval'] is not None:
         # The network uses absolute CLOCK_MONOTONIC readings; the validated
         # storage stream retains this supervisor's origin and driver markers.
@@ -1432,16 +1510,16 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
                      == storage_observations['clock']['process']['boot_id']),
                 'NETWORK_ACCOUNTING_DRIVER_CLOCK_BINDING')
     native_observations, native_activity = native_storage_dataset(value['native_storage_observations'], storage_observations,
-        supervisor, lifecycle, samples, manifest, storage_inputs)
+        supervisor, lifecycle, samples, manifest, storage_inputs, w07=w07)
     expected_contexts = storage_contexts(manifest, storage_inputs['generated_public'])
     metrics, periodic_sequence, previous_periodic_finish = [], 0, None
     for sample in sequence(value['node_metric_observations'], 1008):
-        periodic = version.endswith('v8') and 'sequence' in sample
+        periodic = common_clock_enabled and 'sequence' in sample
         keys(sample, ('elapsed_ns', 'nodes', 'sample_finished_elapsed_ns',
                       *(('sequence', 'scheduled_elapsed_ns') if periodic else ())))
         begin, finish = integer(sample['elapsed_ns']), integer(sample['sample_finished_elapsed_ns'])
         require(begin <= finish, 'METRIC_SAMPLE_CLOCK')
-        if version.endswith('v8'):
+        if common_clock_enabled:
             require(('sequence' in sample) == ('scheduled_elapsed_ns' in sample), 'METRIC_PERIODIC_FIELDS')
             if periodic:
                 periodic_sequence += 1
@@ -1454,12 +1532,19 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
                 previous_periodic_finish = finish
         rows, seen = [], set()
         for item in sequence(sample['nodes'], 4):
-            keys(item, ('operator_id', 'health', 'metrics', 'health_unavailable_reason', 'metrics_unavailable_reason'))
+            keys(item, ('operator_id', 'health', 'metrics', 'health_unavailable_reason', 'metrics_unavailable_reason'),
+                 ('terminal_generation',) if w07 is not None else ())
             require(item['operator_id'] in members and item['operator_id'] not in seen, 'METRIC_ROSTER')
             seen.add(item['operator_id'])
             row = {'validator_index': members.index(item['operator_id']), 'health': None, 'metrics': None,
                 'health_unavailable_reason': item['health_unavailable_reason'],
                 'metrics_unavailable_reason': item['metrics_unavailable_reason']}
+            if w07 is not None and 'terminal_generation' in item:
+                require(item['operator_id'] == 'v003' and item['health'] is item['metrics'] is None
+                        and item['health_unavailable_reason'] == item['metrics_unavailable_reason']
+                        == 'INTENTIONALLY_TERMINAL_WAIT4_REAPED', 'W07_METRIC_TERMINAL_JOIN')
+                row['terminal_generation'] = S.validate_w07_terminal(item['terminal_generation'], w07, 'node',
+                    checked_add(integer(value['monotonic_origin_ns']), begin))
             if item['health'] is not None:
                 health = item['health']
                 keys(health, ('height', 'reserve_count', 'reserve_budget', 'durable_sequence', 'backlog',
@@ -1512,12 +1597,12 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
                 endpoint['last'] = observation; endpoint['sample_count'] += 1
                 endpoint['delta'] = {name: row['io'][name] - endpoint['first']['counters'][name] for name in H.IO_NAMES}
     diagnostic = diagnostic_history(metrics, diagnostics_enabled)
-    if version.endswith('v8'):
+    if common_clock_enabled:
         diagnostic['complete_recording_established'] = (len(diagnostic['streams']) == 4
             and not diagnostic['unavailable_samples']
             and all(not stream['unobserved_sequence_ranges'] and stream['lock_losses_max'] == '0'
                     and not stream['sequence_exhausted_observed'] for stream in diagnostic['streams']))
-    result = {'schema': ('cec-concurrent-sanitized-resources-v8' if version.endswith('v8')
+    result = {'schema': ('cec-w07-sanitized-resources-v1' if w07 is not None else 'cec-concurrent-sanitized-resources-v8' if common_clock_enabled
                          else 'cec-concurrent-sanitized-resources-v7'),
         'node_diagnostic_history': diagnostic,
         'clock_ticks_per_second': integer(value['clock_ticks_per_second'], 1000000),
@@ -1537,7 +1622,7 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs):
         'scope': 'Separate supervisor origin; complete driver including setup/warmup. Whole-service and lifecycle task counters also include startup/replay/teardown. Lifecycle excludes initialization and final telemetry/export writes. File blocks, kernel task writes and device IO are not per-note physical writes.',
         'exact_simultaneous_peak_rss_bytes': None, 'physical_wire_bytes': None, 'compaction_activity': {
             'schema': 'cec-concurrent-compaction-activity-v2', 'cec_rocksdb': compaction, 'native_goleveldb': native_activity}}
-    if version.endswith('v8'):
+    if common_clock_enabled:
         require(type(value['boot_id']) is str and re.fullmatch('[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', value['boot_id'])
                 and type(value['time_namespace_inode']) is int and 1 <= value['time_namespace_inode'] <= U64_MAX,
                 'RESOURCE_CLOCK_IDENTITY')
@@ -1892,11 +1977,28 @@ def drain_classification(trace, resources):
         'scope': 'Three independent endpoints; null means unreached within the predeclared drain and is retained as censored.'}
 
 
-def aggregate(trace, setup, resources, manifest):
-    if experiment_version(trace) == 'cec-concurrent-load-trace-v3':
+def w07_limitations():
+    values = list(LIMITATIONS)
+    values[0] = 'Selected W07 validator-outage experiment: six independent measured payments, one excluded genuine warmup, 30-second arrivals and 120-second drain; no A5 or repeated-comparison verdict.'
+    values[1] = 'PASS means complete authenticated evidence collection. Pending, censored and late outcomes remain distinct from successful payments.'
+    values[5] = 'Nearest-rank transaction quantiles are descriptive; small-sample tails may be maxima. Observer turns are not independent payments.'
+    values[7] = 'Existing ClockBridge brackets map the fixed arm-selected absolute interval. Release lag is retained; clock uncertainty narrows eligible edges instead of extending cutoff.'
+    values[10] = 'Original v003 terminal endpoints remain null with exact stop/wait4 evidence. Surviving observed endpoints retain ordinary authentication. Missing coverage forbids a four-node compaction total; restart generations remain outside measured evidence.'
+    values[-1] = 'Candidate preparation performs no secret scan. Existing same-run non-wallet and all declared wallet-derived scans remain separate requirements.'
+    values.append('Whole-service and all-ten-generation lifecycle costs include post-measurement restart, replay and cleanup. Measured-only resource cost and sustained saturation are unmeasured and remain null.')
+    values.append('The bounded issuer-census grace does not extend the fixed 150-second measured cutoff. Already-running genuine work may finish late and remains censored.')
+    return values
+
+
+def aggregate(trace, setup, resources, manifest, *, w07=None):
+    if w07 is not None:
+        w07_context(w07, resources['lifecycle_task_io'])
+        require(experiment_version(trace) == 'cec-concurrent-load-trace-v3'
+                and trace.get('w07_release') is not None, 'W07_SUMMARY_CONTEXT')
+    if w07 is None and experiment_version(trace) == 'cec-concurrent-load-trace-v3':
         return aggregate_v3(trace, setup, resources, manifest)
     rows = trace['actions']; start = trace['arrival_start_ns']; end = min(trace['finished_ns'], trace['global_drain_deadline_ns'])
-    limitations = experiment_limitations(trace)
+    limitations = w07_limitations() if w07 is not None else experiment_limitations(trace)
     require(end > start, 'MEASUREMENT_INTERVAL')
     def timely(row, mark):
         return mark in row['marks'] and row['marks'][mark] <= row['deadline_ns']
@@ -1937,22 +2039,25 @@ def aggregate(trace, setup, resources, manifest):
     result = {'schema_version': 'cec-benchmark-result-v0', 'status': 'PASS', 'run_id': manifest['run_id'], 'mode': manifest['mode'],
         'config_hash_hex': manifest['config_hash_hex'], 'code_commit': manifest.get('code_commit'), 'measurement_seconds': (end-start)/1e9,
         'counts': counts, 'latencies': {name: H.schema_latency(quantiles[source]) for name, source in latencies.items()},
-        'resources': {'cpu_seconds': resources['whole_service_cpu_seconds_delta'], 'peak_rss_bytes': None,
+        'resources': {'cpu_seconds': (None if w07 is not None else resources['whole_service_cpu_seconds_delta']), 'peak_rss_bytes': None,
             'wire_bytes': None, 'logical_retained_bytes': None, 'physical_storage_bytes': None},
-        'limitations': limitations, 'evidence_paths': sorted(PAYLOADS - {'benchmark-result.json'})}
+        'limitations': limitations, 'evidence_paths': sorted((W07_PAYLOADS if w07 is not None else PAYLOADS) - {'benchmark-result.json'})}
     for name in ['receiver_verification', 'dependent_respend']:
         result['latencies'][name] = H.schema_latency(H.quantiles([]))
     observations = []
     for row in rows:
-        observations.append((row['offered_ns'], 1))
-        if row['dequeued_ns'] is not None:
+        if w07 is None or row['offered_ns'] is not None:
+            observations.append((row['offered_ns'], 1))
+        if w07 is not None and row['enqueue_bracket'] is not None and row['enqueue_bracket'][2] is False:
+            observations.append((row['enqueue_bracket'][1], -1))
+        elif row['dequeued_ns'] is not None:
             observations.append((row['dequeued_ns'], -1))
     backlog, series = 0, []
     for at in sorted({at for at, _ in observations}):
         backlog += sum(change for stamp, change in observations if stamp == at)
         require(backlog >= 0, 'CLIENT_BACKLOG_ORDER')
         series.append({'at_ns': at, 'offered_not_dequeued': backlog})
-    companion = {'schema': ('cec-concurrent-calibration-summary-v1' if experiment_version(trace) == 'cec-concurrent-load-trace-v1'
+    companion = {'schema': ('cec-w07-experiment-summary-v1' if w07 is not None else 'cec-concurrent-calibration-summary-v1' if experiment_version(trace) == 'cec-concurrent-load-trace-v1'
                             else 'cec-concurrent-experiment-summary-v2'), 'status': 'PASS', 'kind': trace['kind'],
         **{key: manifest[key] for key in ('run_id', 'mode', 'config_hash_hex', 'profile_id_hex', 'engine_genesis_sha256')},
         'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING', 'planned': len(rows), 'warmup': 1,
@@ -1963,12 +2068,14 @@ def aggregate(trace, setup, resources, manifest):
             'eligible_observation_end_ns': end, 'eligible_observation_seconds': (end-start)/1e9,
             'actual_first_http_ns': min((h['started_ns'] for row in rows for h in row['http'].values()), default=None),
             'actual_last_http_ns': max((h['started_ns'] for row in rows for h in row['http'].values()), default=None)},
-        'arrivals': {'offered': len(rows), 'offered_within_scheduled_window': sum(row['offered_ns'] < trace['arrival_window_end_ns'] for row in rows),
-            'accepted_enqueues': sum(row['enqueue_bracket'][2] for row in rows), 'issuer_dequeued': sum(row['dequeued_ns'] is not None for row in rows),
+        'arrivals': {'offered': len(rows), 'offered_within_scheduled_window': sum(row['offered_ns'] < trace['arrival_window_end_ns'] for row in rows
+                if w07 is None or row['offered_ns'] is not None),
+            'accepted_enqueues': sum(row['enqueue_bracket'][2] for row in rows if w07 is None or row['enqueue_bracket'] is not None), 'issuer_dequeued': sum(row['dequeued_ns'] is not None for row in rows),
             'logical_http_submissions': len(submitted), 'http_attempts': sum(len(row['http']) for row in rows),
             'exact_retries': sum(int(attempt) > 0 for row in rows for attempt in row['http']),
             'http_started_after_action_cutoff': sum(h['started_ns'] > row['deadline_ns'] for row in rows for h in row['http'].values()),
-            'http_finished_after_action_cutoff': sum(h['finished_ns'] > row['deadline_ns'] for row in rows for h in row['http'].values()),
+            'http_finished_after_action_cutoff': sum(h['finished_ns'] > row['deadline_ns'] for row in rows for h in row['http'].values()
+                if w07 is None or h['finished_ns'] is not None),
             'actual_never_submitted': len(rows)-len(submitted), 'prepared_never_submitted': sum(row['prepared'] is not None and not row['http'] for row in rows)},
         'drain': {'selected_population': 'known logical submissions without timely verified inclusion; not all network work',
             'unresolved': pending, 'censored': pending != 0, 'empty_submitted_population': not submitted,
@@ -1981,12 +2088,18 @@ def aggregate(trace, setup, resources, manifest):
         'consensus_only_preparation_count': len(setup['consensus_only_preparation']),
         'storage_compaction_resource': 'resources.json#/compaction_activity',
         'sustained_throughput': None, 'limitations': limitations}
-    if experiment_version(trace) == 'cec-concurrent-load-trace-v2':
+    if w07 is not None or experiment_version(trace) == 'cec-concurrent-load-trace-v2':
         companion['census_closeout'] = {
             'issuer_wait_deadline_ns': trace['global_drain_deadline_ns'] + 120000000000,
             'actual_driver_finish_ns': trace['finished_ns'],
             'observed_after_eligible_end_ns': max(0, trace['finished_ns'] - trace['global_drain_deadline_ns']),
             'scope': 'Issuer handoff wait only; no extension to eligible action clocks. Whole-driver resources include closeout.'}
+    if w07 is not None:
+        companion['w07_release'] = trace['w07_release']
+        companion['producer_recipient_census'] = trace['producer_recipient_census']
+        companion['sampled_saturation'] = None
+        companion['measured_resource_cost'] = None
+        companion['client_backlog_scope'] = 'Offers without terminal queue rejection or issuer dequeue; includes retained late observations.'
     return result, companion
 
 
@@ -2114,10 +2227,13 @@ def aggregate_v3(trace, setup, resources, manifest):
 def report(result, companion):
     calibration = companion['schema'] == 'cec-concurrent-calibration-summary-v1'
     w05 = companion['schema'] == 'cec-concurrent-experiment-summary-v3'
+    w07 = companion['schema'] == 'cec-w07-experiment-summary-v1'
     count = companion['planned']
     question = ('Excluded calibration of concurrent native observations during twelve finite five-second arrivals; no superiority or capacity target.'
         if calibration else 'Measure the predeclared W05 fixed-load admission probe with exact populations, sampled saturation and three drain endpoints.'
         if w05 else 'Execute the declared bounded independent arrivals with complete submission, rejection and drain accounting. A collected run alone does not establish capacity or a repeated mode comparison.')
+    if w07:
+        question = 'Measure the selected W07 allowed validator outage with authenticated original/restart generations and a fixed arm-selected cutoff.'
     execution = ('One warmup precedes the Rust arrival origin. Each action has its own120s deadline.' if calibration else
         'One genuine warmup precedes ' + str(count) + ' measured arrivals over ' + str(companion['intervals']['scheduled_seconds'])
         + ' scheduled seconds. Each cutoff is the earlier of its scheduled arrival plus120 seconds and the declared drain stop.')
@@ -2125,11 +2241,18 @@ def report(result, companion):
         execution += (' After cutoff, a bounded120-second issuer handoff wait retains late results from an already-running CLI. '
             'Those results remain censored; queued sends, retries and recipient checks do not begin after their cutoff. '
             'Whole-driver resource observations include this closeout.')
+    if w07:
+        execution += (' The driver remained held after genuine warmup/pregeneration until authenticated supervisor release. '
+            'The arm-selected absolute cutoff is retained in w07.json; release lag is ' + str(companion['w07_release']['release_lag_ns'])
+            + ' nanoseconds. Clock-bracket uncertainty narrows eligible edges. Restart is excluded from measured evidence.')
     privacy = ('both13-wallet scans' if calibration else 'the exact four W05 wallet-derived scan groups' if w05
                else 'all wallet-derived scan groups')
     interpretation = ('Finite calibration only.' if calibration else
         'Predeclared W05 fixed-load probe; sampled saturation and instantaneous attributed pressure remain distinct.'
         if w05 else 'Bounded independent-arrival experiment.')
+    if w07:
+        interpretation = ('Selected W07 collection only. Original v003 terminal endpoints remain null with exact wait4 evidence. '
+            'All-ten-generation lifecycle totals include restart; measured-only cost and sustained saturation remain null.')
     return ('# CEC-v0 experiment report\n\nStatus: PASS (evidence collection only)\n\n'
         '## Identity and reproducibility\n\nRun `' + result['run_id'] + '`, mode `' + result['mode'] + '`, class `' + companion['kind'] + '`. '
         'Exact input/build/profile/source hashes are in identity.json. Workload values and paths remain private.\n\n'
@@ -2143,7 +2266,7 @@ def report(result, companion):
         'This projection performs no native verification. Private candidate: actual non-wallet and ' + privacy + ' remain separate requirements.\n\n'
         '## Interpretation\n\n' + interpretation + ' No steady-state throughput, formal comparison, physical network cost, per-note disk-write or A5 conclusion. '
         'Shared observation phases are not a matched recipient-verification primitive. All explicit limitations remain in the result and companion.\n\n'
-        '## Artifacts\n\nThe exact11 payload files are hashed in files-sha256.json. Sanitized journals retain every recorded role event; source-pinned fixed CLI codes and the last observed pre-terminal command stage are retained, while arbitrary diagnostic text is represented only by occurrence and a redaction classification. '
+        '## Artifacts\n\nThe exact' + str(12 if w07 else 11) + ' payload files are hashed in files-sha256.json. Sanitized journals retain every recorded role event; source-pinned fixed CLI codes and the last observed pre-terminal command stage are retained, while arbitrary diagnostic text is represented only by occurrence and a redaction classification. '
         'No wallet key, request, address, amount, memo, plaintext note or private witness is selected. Originals and earlier candidates remain unchanged.\n').encode('ascii')
 
 
@@ -2164,11 +2287,133 @@ def storage_input(path, maximum):
     return H.parse(raw), sha(raw)
 
 
+def w07_wallet_scan_groups(roster, population):
+    require(type(population) is int and population == 6 and type(roster) is list
+            and len(roster) == 2 * (population + 1) and all(type(name) is str for name in roster)
+            and len(set(roster)) == len(roster)
+            and set(roster) == {f'{role}{i:02}' for role in ('s', 'r') for i in range(population + 1)},
+            'W07_WALLET_SCAN_ROSTER')
+    return [min(16, len(roster) - offset) for offset in range(0, len(roster), 16)]
+
+
+def w07_event_projection(event):
+    common = ('sequence', 'event', 'at_ns', 'run_id', 'mode')
+    extras = {
+        'STOP_INTENT': ('warmup', 'converged_heads', 'victim_operator', 'affected_processes'),
+        'PROCESS_STOPPED': ('label', 'exit_code'),
+        'MEASUREMENT_READY': ('start_ns', 'cutoff_ns', 'survivor_heads'),
+        'MEASURED_EVIDENCE_CLOSED': ('cutoff_ns', 'census', 'terminal_resources'),
+        'RESTART_INTENT': ('excluded_from_measurement',),
+        'PROCESS_RESTARTED': ('label', 'excluded_from_measurement'),
+        'RESTART_READY': ('converged_heads', 'excluded_from_measurement'),
+    }
+    name = label(event['event'], set(extras))
+    keys(event, (*common, *extras[name]))
+    public = {key: event[key] for key in common}
+    integer(public['sequence'], 8); integer(public['at_ns'])
+    for key in extras[name]:
+        value = event[key]
+        if key in ('warmup', 'census', 'terminal_resources'):
+            keys(value, ('path', 'sha256'))
+            public[key] = {'sha256': digest_value(value['sha256'])}
+        elif key in ('converged_heads', 'survivor_heads'):
+            expected = [f'v{index:03}' for index in range(3 if key == 'survivor_heads' else 4)]
+            keys(value, expected)
+            public[key] = {}
+            for member in expected:
+                keys(value[member], ('height', 'app_hash'))
+                height = integer(value[member]['height'], 4096)
+                require(height > 0, 'W07_EXPORTED_HEAD')
+                public[key][member] = {'height': height, 'app_hash': digest_value(value[member]['app_hash'])}
+            require(key != 'converged_heads' or len({(v['height'], v['app_hash']) for v in public[key].values()}) == 1,
+                    'W07_EXPORTED_HEAD_CONVERGENCE')
+        elif key in ('start_ns', 'cutoff_ns'):
+            public[key] = integer(value)
+        elif key == 'excluded_from_measurement':
+            require(value is True, 'W07_EXPORTED_RESTART_MEASURED'); public[key] = True
+        elif key == 'label':
+            public[key] = label(value, {'v003-node', 'v003-engine'})
+        elif key == 'exit_code':
+            require(type(value) is int and value == 0, 'W07_EXPORTED_STOP_EXIT'); public[key] = value
+        elif key == 'victim_operator':
+            public[key] = label(value, {'v003'})
+        else:
+            require(value == ['engine', 'node'], 'W07_EXPORTED_VICTIM_SCOPE'); public[key] = list(value)
+    return public
+
+
+def w07_evidence_projection(directory, supervisor, trace, freezes, context, checked, hashes, input_paths):
+    value = w07_context(context, supervisor['lifecycle_task_io'])
+    join = checked['v3']['w07']
+    def read(name, path, maximum=65536):
+        data, digest = storage_input(path, maximum)
+        hashes[name] = digest
+        input_paths[name] = (path, maximum)
+        return data, digest
+    ready, ready_hash = read('w07_ready', directory / 'driver/warmup-terminal.json')
+    release, release_hash = read('w07_release', directory / 'driver/w07-release.json')
+    dispatch, dispatch_hash = read('w07_dispatch', directory / 'w07-dispatch.json')
+    require(dispatch_hash == join['dispatch_sha256'], 'W07_EXPORT_DISPATCH_READBACK')
+    require(ready_hash == join['ready_sha256'] and release_hash == join['release_sha256']
+            and release == join['release'] == trace['w07_release'], 'W07_EXPORT_RELEASE_READBACK')
+    require(ready['run_id'] == value['run_id'] and ready['mode'] == value['mode']
+            and ready['run_manifest_sha256'] == supervisor['manifest_sha256']
+            and ready['concurrent_plan_sha256'] == supervisor['plans']['wrapper_sha256']
+            and ready['driver']['executable_sha256'] == freezes['driver_sha256'], 'W07_EXPORT_READY_BINDING')
+    events = []
+    references = {}
+    closure = None
+    for index, wrapped in enumerate(value['events']):
+        event, digest = read('w07_event/' + str(index), directory / f'w07-fault-event-{index:02d}.json')
+        require(event == wrapped['event'] and digest == wrapped['sha256'], 'W07_EXPORT_EVENT_READBACK')
+        events.append({'event': w07_event_projection(event), 'sha256': digest})
+        for name in ('warmup', 'census', 'terminal_resources'):
+            if name in event:
+                reference = event[name]
+                path = S.canonical(directory / reference['path'], directory, True)
+                artifact, observed = read('w07_reference/' + name, path, S.MAX_RESOURCE_JSON)
+                require(observed == reference['sha256'], 'W07_EXPORT_REFERENCE_READBACK')
+                references[name] = {'sha256': observed}
+                if name == 'census':
+                    require(artifact == S.validate_w07_closure(directory, checked, context),
+                            'W07_EXPORT_CLOSURE_READBACK')
+                    closure = {key: artifact[key] for key in ('schema', 'run_id', 'mode',
+                        'measurement_cutoff_ns', 'trace_sha256', 'summary_sha256', 'resources_sha256')}
+                    closure['validation_sha256'] = sha(encode(artifact['validation']))
+                elif name == 'terminal_resources':
+                    require(observed == checked['v3']['resources_sha256'], 'W07_EXPORT_CLOSURE_READBACK')
+    require(closure is not None, 'W07_EXPORT_CLOSURE_READBACK')
+    # Semantic admission/closure validation is supplied by the same shared
+    # validator as the live coordinator; the following joins never authorize a
+    # release solely from a field or artifact hash.
+    return {'schema': 'cec-w07-offline-evidence-v1', 'run_id': value['run_id'], 'mode': value['mode'],
+        'kind': trace['kind'], 'run_manifest_sha256': supervisor['manifest_sha256'],
+        'workload_sha256': digest_value(supervisor['workload_sha256']),
+        'plan_sha256': supervisor['plans']['wrapper_sha256'],
+        'generation_projection_sha256': hashes['w07_generations'],
+        'measurement_start_ns': value['measurement_start_ns'], 'measurement_cutoff_ns': value['measurement_cutoff_ns'],
+        'generations': copy.deepcopy(value['generations']), 'events': events, 'references': references,
+        'ready': ready, 'release': release, 'dispatch': dispatch, 'measured_closure': closure,
+        'measured_resource_cost': None, 'native_qualification': None,
+        'scope': 'Same shared source-pinned validator as live collection; original/restart generations and fixed absolute cutoff retained. Offline validation executes no native verifier.'}
+
+
 def candidate_bundle(run, directory, supervisor, freezes, hashes):
     trace_path = directory / 'driver/trace.json'
     trace = S.read_json(trace_path, private=True)
+    wrapper = S.read_json(directory / 'private/concurrent-plan.json', private=True)
+    w07 = None
+    w07_paths = {}
+    if 'w07_barrier' in wrapper:
+        projection_path = directory / 'w07-generations.json'
+        generations, hashes['w07_generations'] = storage_input(projection_path, S.MAX_PUBLIC_JSON)
+        w07_paths['w07_generations'] = (projection_path, S.MAX_PUBLIC_JSON)
+        lifecycle = lifecycle_projection(supervisor['lifecycle_task_io'])
+        w07 = S.validate_w07_generations(generations, run_id=run.manifest['run_id'], mode=run.manifest['mode'],
+            lifecycle=lifecycle, retained=supervisor['owned_network_children'], event_directory=directory)
     checked = S.validate_trace(directory, run.manifest['run_id'], run.manifest_hash, run.manifest['mode'],
-        supervisor['kind'], supervisor['plans']['wrapper_sha256'], freezes['expected_trace_provenance'])
+        supervisor['kind'], supervisor['plans']['wrapper_sha256'], freezes['expected_trace_provenance'],
+        **({'w07': w07} if w07 is not None else {}))
     require(checked == supervisor['driver'], 'SUPERVISOR_DRIVER_READBACK_CHANGED')
     version = experiment_version(trace)
     v3 = version == 'cec-concurrent-load-trace-v3'
@@ -2181,7 +2426,12 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     safe_trace['source_schema'] = trace['schema']
     population = len(trace['actions'])
     if v3:
-        require(population == W05_COUNT, 'W05_ACTION_POPULATION')
+        if w07 is None:
+            require(population == W05_COUNT, 'W05_ACTION_POPULATION')
+        else:
+            require(population == wrapper['measured_actions'] == 6, 'W07_ACTION_POPULATION')
+            safe_trace['w07_release'] = trace['w07_release']
+            safe_trace['schema'] = 'cec-w07-sanitized-trace-v1'
         safe_trace['bounds'] = trace['bounds']
         safe_trace['clock_bridge'] = clock_bridge(trace['clock_bridge'])
         safe_trace['producer_recipient_census'] = recipient_census(trace['producer_recipient_census'], population)
@@ -2196,8 +2446,8 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     safe_trace['scope'] = 'Sanitized complete collection. Original bounds/input JSON retained privately and bound by digest; raw outcomes/clocks are not rewritten.'
     setup_path = directory / 'driver/setup/trace.json'
     resource_path = directory / 'resources.json'
-    setup = setup_projection(S.read_json(setup_path, private=True), trace)
-    inputs, input_paths = {}, {}
+    setup = setup_projection(S.read_json(setup_path, private=True), trace, w07=w07)
+    inputs, input_paths = {}, dict(w07_paths)
     for name, path in [('generated_public', run.path / 'generated-public.json'),
                        ('process_history', run.path / 'processes.json'), ('driver_process', directory / 'process.json')]:
         maximum = C.MAX_GENERATED if name == 'generated_public' else S.MAX_PUBLIC_JSON
@@ -2207,7 +2457,7 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
             'STORAGE_GENERATED_FILE_CHANGED')
     roster = inputs['generated_public'].get('wallet_names')
     if v3:
-        groups = w05_wallet_scan_groups(roster)
+        groups = (w05_wallet_scan_groups(roster) if w07 is None else w07_wallet_scan_groups(roster, population))
     else:
         require(type(roster) is list and len(roster) == 2 * (population + 1)
                 and all(type(name) is str for name in roster) and len(set(roster)) == len(roster),
@@ -2218,6 +2468,17 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     require(history['run_id'] == run.manifest['run_id'] and history['manifest_sha256'] == run.manifest_hash,
             'STORAGE_PROCESS_HISTORY_CONTEXT')
     inputs['process_history'] = history['processes']
+    if w07 is not None:
+        expected = {(e['pid'], e['start_ticks'], e['kind'], e['validator_index']) for e in w07.value['generations']}
+        actual = {(r['pid'], int(r['start_ticks']), r['kind'], int(r['operator'][1:])) for r in history['processes']}
+        require(len(history['processes']) == 10 and actual == expected
+                and all(r.get('terminal') == 'EXIT_OBSERVED' and type(r.get('exit_code')) is int
+                        for r in history['processes']), 'W07_EXPORT_PROCESS_HISTORY')
+        for generation in w07.value['generations']:
+            row = next(r for r in history['processes'] if (r['pid'], int(r['start_ticks']))
+                       == (generation['pid'], generation['start_ticks']))
+            require(row['exit_code'] == w07.lifecycle['direct_children'][generation['lifecycle_index']]['exit_code'],
+                    'W07_EXPORT_PROCESS_HISTORY')
     inputs['native_configs'], inputs['engine_launch_arguments'] = [], []
     for member in sequence(run.manifest['validators'], 4):
         name = member['operator_id']
@@ -2228,12 +2489,15 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
         require(argv[0] == run.binary('engine_guard'), 'NATIVE_STORAGE_FROZEN_ENGINE_IMAGE')
         inputs['engine_launch_arguments'].append(argv)
     raw_resources = S.read_json(resource_path, S.MAX_RESOURCE_JSON, True)
-    require(not v3 or raw_resources.get('schema') == 'cec-concurrent-resource-observations-v8',
+    require(not v3 or raw_resources.get('schema') == ('cec-w07-resource-observations-v1' if w07 is not None
+                                                   else 'cec-concurrent-resource-observations-v8'),
             'W05_RESOURCE_VERSION')
     resources = resource_projection(raw_resources, supervisor, run.manifest,
-        storage_inputs=inputs)
+        storage_inputs=inputs, w07=w07)
+    outage = (w07_evidence_projection(directory, supervisor, trace, freezes, w07, checked, hashes, input_paths)
+              if w07 is not None else None)
     result, companion = aggregate(safe_trace, setup, resources,
-        {**run.manifest, 'workload_sha256': supervisor['workload_sha256']} if v3 else run.manifest)
+        {**run.manifest, 'workload_sha256': supervisor['workload_sha256']} if v3 else run.manifest, w07=w07)
     H.validate_original(result)
     template = PROJECT_PARENT / 'CEC-v0-Specification-Pack/templates/experiment-report.md'
     require(S.sha(template) == TEMPLATE_SHA, 'ORIGINAL_TEMPLATE_CHANGED')
@@ -2245,6 +2509,8 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
                 for index, member in enumerate(run.manifest['validators'])), 'NATIVE_STORAGE_CONFIG_READBACK_CHANGED')
     bundle = {'benchmark-result.json': encode(result), 'companion.json': encode(companion), 'trace.json': encode(safe_trace),
         'setup.json': encode(setup), 'resources.json': resource_encoding(resources), 'experiment-report.md': report(result, companion)}
+    if w07 is not None:
+        bundle['w07.json'] = encode(outage)
     journal_rows = {}
     for role in ROLES:
         path = directory / ('driver/' + role + '.jsonl')
@@ -2256,7 +2522,7 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
         bundle[role + '.jsonl'] = b''.join(json.dumps(row, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('ascii') + b'\n' for row in rows)
     if v3:
         v3_journal_consistency(safe_trace, journal_rows)
-    identity = {'schema': ('cec-concurrent-calibration-identity-v1' if version == 'cec-concurrent-load-trace-v1'
+    identity = {'schema': ('cec-w07-experiment-identity-v1' if w07 is not None else 'cec-concurrent-calibration-identity-v1' if version == 'cec-concurrent-load-trace-v1'
                           else 'cec-concurrent-experiment-identity-v3' if v3
                           else 'cec-concurrent-experiment-identity-v2'), 'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING',
         **{key: run.manifest[key] for key in ('run_id', 'mode', 'config_hash_hex', 'profile_id_hex', 'engine_genesis_sha256')},
@@ -2269,10 +2535,11 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
         'original_template_sha256': TEMPLATE_SHA, 'source_tree_dirty': bool(run.manifest.get('dirty_tree')),
         'required_wallet_scan_groups': groups}
     if v3:
-        identity['wallet_scan_grouping'] = ('Exact unique public W05 wallet roster in generated-public order, '
+        identity['wallet_scan_grouping'] = ('Exact unique selected W07 wallet roster in generated-public order, consecutive groups of at most16.'
+            if w07 is not None else 'Exact unique public W05 wallet roster in generated-public order, '
             'consecutive groups of at most16; fixed roster count63.')
     bundle['identity.json'] = encode(identity)
-    require(set(bundle) == PAYLOADS and all(len(raw) <= MAX_FILE for raw in bundle.values())
+    require(set(bundle) == (W07_PAYLOADS if w07 is not None else PAYLOADS) and all(len(raw) <= MAX_FILE for raw in bundle.values())
             and sum(map(len, bundle.values())) <= MAX_TOTAL, 'CANDIDATE_OUTPUT_BOUND')
     return bundle
 
@@ -2479,16 +2746,19 @@ def sequential_candidate_bundle(run, directory, supervisor, freezes, hashes):
     return bundle
 
 
-def export_payloads(execution, *, drain=False):
+def export_payloads(execution, *, drain=False, w07=False):
     require(execution in ('concurrent', 'sequential'), 'EXPORT_EXECUTION_KIND')
     require(type(drain) is bool and (not drain or execution == 'sequential'), 'EXPORT_DRAIN_KIND')
+    require(type(w07) is bool and (not w07 or execution == 'concurrent' and not drain), 'EXPORT_W07_KIND')
+    if w07:
+        return W07_PAYLOADS
     if drain:
         return SEQUENTIAL_DRAIN_PAYLOADS
     return SEQUENTIAL_PAYLOADS if execution == 'sequential' else PAYLOADS
 
 
 def write_candidate(path, bundle, *, execution='concurrent'):
-    require(set(bundle) == export_payloads(execution, drain='drain.json' in bundle), 'CANDIDATE_ALLOWLIST')
+    require(set(bundle) == export_payloads(execution, drain='drain.json' in bundle, w07='w07.json' in bundle), 'CANDIDATE_ALLOWLIST')
     path.mkdir(mode=0o700)
     for name, raw in bundle.items():
         H.write_new(path / name, raw)
@@ -2551,11 +2821,12 @@ def collection_inputs(run, directory, execution):
 
 def combine(lab, run, directory, candidate, bundle, base, *, execution='concurrent', context_inputs=None):
     identity = H.parse(bundle['identity.json'])
-    payloads = export_payloads(execution, drain=identity.get('schema') == 'cec-sequential-namespace-identity-v2')
+    payloads = export_payloads(execution, drain=identity.get('schema') == 'cec-sequential-namespace-identity-v2',
+                               w07=identity.get('schema') == 'cec-w07-experiment-identity-v1')
     require(set(bundle) == payloads, 'CANDIDATE_ALLOWLIST')
     require(identity['schema'] in ({'cec-sequential-namespace-identity-v1', 'cec-sequential-namespace-identity-v2'} if execution == 'sequential' else
             {'cec-concurrent-calibration-identity-v1', 'cec-concurrent-experiment-identity-v2',
-             'cec-concurrent-experiment-identity-v3'}), 'EXPORT_IDENTITY_KIND')
+             'cec-concurrent-experiment-identity-v3', 'cec-w07-experiment-identity-v1'}), 'EXPORT_IDENTITY_KIND')
     if context_inputs is not None:
         context_inputs.check()
     inputs, supervisor, collection_hashes = collection_inputs(run, directory, execution)
@@ -2708,7 +2979,8 @@ def main():
             wrapper = S.read_json(directory / 'private/concurrent-plan.json', private=True)
             S.validate_concurrent_plan(wrapper)
             require(S.sha(directory / 'private/concurrent-plan.json') == supervisor['plans']['wrapper_sha256'], 'PRIVATE_PLAN_CHANGED')
-            _, freezes = S.load_freezes(args, run, wrapper['schema'])
+            _, freezes = S.load_freezes(args, run, wrapper['schema'],
+                **({'concurrent_plan': wrapper} if 'w07_barrier' in wrapper else {}))
         require(freezes == supervisor['freezes'] and supervisor['supervisor_sha256'] == PINS['supervisor'][1]
             and supervisor['validated_resource_settings'] == run.manifest['resources'], 'FROZEN_SUPERVISOR_CONTEXT')
         for field in ('driver_freeze', 'network_freeze'):

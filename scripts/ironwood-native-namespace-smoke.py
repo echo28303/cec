@@ -106,7 +106,8 @@ class RuntimeContract:
         'cec-bench-network.py', 'cec-bench-network-producer.py', 'cec-bench-network-hook.py',
         'cec-bench-client-transport.py', 'cec-storage-metrics.py',
         'cec-native-storage-metrics.py', 'cec-ram-only.py',
-        'cec-bench-sequential.py', 'cec-sequential-drain.py', 'cec-benchmark-summary.py'))
+        'cec-bench-sequential.py', 'cec-sequential-drain.py', 'cec-benchmark-summary.py',
+        'cec-benchmark-outage.py'))
 
     PUBLICATION_SOURCES = frozenset(('ironwood-publication-namespace.py',
         'cec-publication-artifact-transport.py', 'cec-net-delivery-gate.py',
@@ -2193,6 +2194,462 @@ def daemon_stop(run, daemon_items, strict):
     run.save_processes([item['native_record'] for item in daemon_items])
     need(all(item['record']['reaped'] for item in items), 'NATIVE_TEARDOWN_INCOMPLETE')
     need(not errors, 'NATIVE_ORDINARY_SHUTDOWN_FAILED')
+
+
+class W07DaemonCleanup:
+    """Opt-in, single-use cleanup for initial n4 plus one v003 restart.
+
+    Caller contract: construct under the continuous run lease with the original
+    eight live handles, before Outage.arm. After Outage's durable STOP_INTENT,
+    call begin_scheduled_stop(intent), then replace its two SIGTERM dispatches
+    with signal_scheduled_stop(exact_item). Only successful dispatches with
+    durable receipts can explain an early terminal. After measured evidence closes,
+    Outage.restart calls authorize_restart before launching either replacement;
+    the coordinator must not call authorize_restart separately. Authorization
+    freezes the original terminal observations. Call stop under begin_cleanup
+    even if arm/restart/history publication failed; do not retry the adapter.
+
+    The only additional owned native handles admitted are the exact v003-node,
+    then v003-engine prefix appended by that authorized restart. A failed exec
+    may have only its runtime-owned child and no native history row. Such a
+    child is cleanup authority, never a successful process-history entry.
+
+    stop returns INCOMPLETE on any cancellation, publication/guard/census error,
+    even if its independent retained-handle fallback reaps every child. Caller
+    must still run close_all in a separate finally/attempt, retain both results,
+    and refuse complete teardown/history/accounting claims on either failure.
+    This API neither changes daemon_stop nor qualifies W07/A5 accounting.
+    """
+    labels = frozenset(f'v{index:03}-{kind}' for index in range(4)
+                       for kind in ('node', 'engine'))
+    victims = ('v003-engine', 'v003-node')
+    restart_labels = ('v003-node', 'v003-engine')
+
+    def __init__(self, run, held, daemon_items):
+        self.run, self.held = run, held
+        self.initial = tuple(daemon_items)
+        self.bindings, self.restarts, self.frozen = [], [], {}
+        self.authorized = self.used = False
+        self.stop_started = self.transition_failed = False
+        self.scheduled = []
+        self.intent_raw = self.stop_binding_raw = None
+        self.directory, self.created_ns = DIRECTORY, now_ns()
+        self.restart_owned_index = None
+        self.context = (run.path, run.manifest_hash, encoded(run.manifest), encoded(PLAN))
+        self._context()
+        need(run.manifest['mode'] in ('cec', 'bft-control')
+             and [row['operator_id'] for row in run.manifest['validators']]
+                 == [f'v{index:03}' for index in range(4)], 'W07_CLEANUP_N4_MODE')
+        native = [item for item in OWNED if item['record']['label'] in self.labels]
+        need(len(self.initial) == 8 and len({id(item) for item in self.initial}) == 8
+             and len(native) == 8 and all(a is b for a, b in zip(native, self.initial)),
+             'W07_CLEANUP_INITIAL_CENSUS')
+        for item in self.initial:
+            binding = self._bind(item, partial=False)
+            self._live(binding)
+            need(item['native_record'].get('terminal') is None
+                 and 'native_signing_state_after_stop' not in item['native_record'],
+                 'W07_CLEANUP_INITIAL_LIVE_HISTORY')
+            self.bindings.append(binding)
+        need({b['label'] for b in self.bindings} == self.labels, 'W07_CLEANUP_INITIAL_LABELS')
+        persisted_owned(run, daemon_items)
+
+    def _context(self):
+        self.held.assert_held(self.run)
+        need(RUN is self.run and self.context == (self.run.path, self.run.manifest_hash,
+             encoded(self.run.manifest), encoded(PLAN)), 'W07_CLEANUP_CONTEXT_CHANGED')
+        need(DIRECTORY == self.directory, 'W07_CLEANUP_EVIDENCE_DIRECTORY_CHANGED')
+        need(str(self.run.path) == PLAN['input']['run']
+             and self.run.manifest_hash == PLAN['input']['manifest_sha256']
+             and self.run.manifest['run_id'] == PLAN['input']['run_id'], 'W07_CLEANUP_RUN_BINDING')
+
+    @staticmethod
+    def _native_identity(record):
+        return encoded({key: value for key, value in record.items()
+                        if key not in ('terminal', 'exit_code', 'native_signing_state_after_stop')})
+
+    @staticmethod
+    def _row_identity(row):
+        return encoded({key: row.get(key) for key in
+                        ('label', 'pid', 'start_ticks', 'parent_pid', 'boot_id', 'argv')})
+
+    @staticmethod
+    def _fd_identity(fd):
+        if fd is None:
+            return None
+        info = os.fstat(fd)
+        return info.st_dev, info.st_ino, info.st_mode
+
+    def _bind(self, item, *, partial):
+        row, child = item['record'], item['child']
+        need(sum(item is candidate for candidate in OWNED) == 1
+             and row['label'] in self.labels and type(row['pid']) is int and row['pid'] > 0
+             and child.pid == row['pid'] and row['boot_id'] == PLAN['clock']['boot_id'],
+             'W07_CLEANUP_RETAINED_HANDLE')
+        need((type(row.get('start_ticks')) is int and row['start_ticks'] > 0
+              and type(item['pidfd']) is int and item['pidfd'] >= 0)
+             or (partial and 'native_record' not in item), 'W07_CLEANUP_ACQUISITION_STATE')
+        native = item.get('native_record')
+        if native is not None:
+            need(native['operator'] + '-' + native['kind'] == row['label']
+                 and native['pid'] == row['pid'] and native['start_ticks'] == str(row['start_ticks'])
+                 and native['boot_id'] == row['boot_id'], 'W07_CLEANUP_NATIVE_BINDING')
+        else:
+            need(partial, 'W07_CLEANUP_MISSING_NATIVE_HISTORY')
+        return {'item': item, 'child': child, 'row': row, 'pidfd': item['pidfd'],
+                'fd_identity': self._fd_identity(item['pidfd']),
+                'label': row['label'], 'row_identity': self._row_identity(row),
+                'native': native, 'native_identity': None if native is None else self._native_identity(native)}
+
+    def _handle(self, binding):
+        item, child, row = binding['item'], binding['child'], binding['row']
+        need(sum(item is candidate for candidate in OWNED) == 1
+             and item['child'] is child and item['record'] is row and item['pidfd'] == binding['pidfd']
+             and self._fd_identity(item['pidfd']) == binding['fd_identity']
+             and child.pid == row['pid'] and self._row_identity(row) == binding['row_identity'],
+             'W07_CLEANUP_HANDLE_CHANGED')
+        return item
+
+    def _native(self, binding):
+        item = self._handle(binding)
+        native = binding['native']
+        need(native is not None and item.get('native_record') is native
+             and self._native_identity(native) == binding['native_identity'],
+             'W07_CLEANUP_NATIVE_CHANGED')
+        return native
+
+    def _live(self, binding):
+        item = self._handle(binding)
+        need(item['record'].get('reaped') is False and item['child'].returncode is None
+             and not exit_observed(item), 'W07_CLEANUP_INITIAL_NOT_LIVE')
+        actual = owned_identity(item, True)
+        need(actual['pid'] == item['record']['pid']
+             and actual['start_ticks'] == item['record']['start_ticks'], 'W07_CLEANUP_LIVE_IDENTITY')
+
+    def _terminal(self, binding):
+        item = self._handle(binding)
+        row = item['record']
+        need(row.get('reaped') is True and row.get('identity_absent') is True
+             and type(row.get('exit_code')) is int and row['exit_code'] == 0
+             and item['child'].returncode == 0, 'W07_CLEANUP_TERMINAL_REQUIRED')
+
+    def _freeze(self, binding):
+        need(self._planned(binding), 'W07_CLEANUP_UNSCHEDULED_ORIGINAL_STOP')
+        self._terminal(binding)
+        native = self._native(binding)
+        need(native.get('terminal') == 'EXIT_OBSERVED' and type(native.get('exit_code')) is int
+             and native['exit_code'] == 0,
+             'W07_CLEANUP_TERMINAL_HISTORY')
+        if binding['label'].endswith('-engine'):
+            need(type(native.get('native_signing_state_after_stop')) is dict,
+                 'W07_CLEANUP_STOPPED_OBSERVATION_REQUIRED')
+        self.frozen[binding['label']] = (encoded(native), encoded(binding['row']))
+
+    def _public_identity(self, binding):
+        self._handle(binding)
+        return {key: binding['row'][key] for key in ('label', 'pid', 'start_ticks', 'boot_id')}
+
+    def _stop_evidence(self):
+        need(self.intent_raw is not None and self.stop_binding_raw is not None,
+             'W07_CLEANUP_STOP_BINDING_REQUIRED')
+        need(read(self.directory / 'w07-fault-event-00.json', 65536) == self.intent_raw
+             and read(self.directory / 'w07-scheduled-stop-binding.json', 65536) == self.stop_binding_raw,
+             'W07_CLEANUP_STOP_BINDING_CHANGED')
+
+    def begin_scheduled_stop(self, intent):
+        """After durable STOP_INTENT, before either signal; no dispatch occurs."""
+        need(not self.used and not self.stop_started and not CLEANING, 'W07_CLEANUP_STOP_TRANSITION_ONCE')
+        self.stop_started = True
+        try:
+            self._context()
+            need(type(intent) is dict and set(intent) == {'sequence', 'event', 'at_ns', 'run_id', 'mode',
+                 'warmup', 'converged_heads', 'victim_operator', 'affected_processes'}
+                 and type(intent['sequence']) is int and intent['sequence'] == 0
+                 and intent['event'] == 'STOP_INTENT' and intent['run_id'] == self.run.manifest['run_id']
+                 and intent['mode'] == self.run.manifest['mode']
+                 and intent['victim_operator'] == 'v003' and intent['affected_processes'] == ['engine', 'node']
+                 and type(intent['at_ns']) is int and self.created_ns <= intent['at_ns'] <= now_ns(),
+                 'W07_CLEANUP_STOP_INTENT')
+            raw = encoded(intent)
+            need(read(self.directory / 'w07-fault-event-00.json', 65536) == raw,
+                 'W07_CLEANUP_STOP_INTENT_NOT_DURABLE')
+            persisted_owned(self.run, list(self.initial))
+            for binding in self.bindings:
+                self._native(binding)
+                self._live(binding)
+            record = {'schema': 'cec-w07-scheduled-stop-binding-v1',
+                'run_id': self.run.manifest['run_id'], 'mode': self.run.manifest['mode'],
+                'manifest_sha256': self.run.manifest_hash, 'stop_intent_sha256': sha(raw),
+                'live_before_stop_ns': now_ns(),
+                'original_processes': [self._public_identity(binding) for binding in self.bindings]}
+            save('w07-scheduled-stop-binding.json', record)
+            self.intent_raw, self.stop_binding_raw = raw, encoded(record)
+            self._stop_evidence()
+        except BaseException:
+            self.transition_failed = True
+            raise
+
+    def _planned(self, binding):
+        entries = [entry for entry in self.scheduled if entry['binding'] is binding]
+        if not entries:
+            return False
+        need(len(entries) == 1, 'W07_CLEANUP_STOP_TRANSITION_DUPLICATE')
+        self._handle(binding)
+        self._stop_evidence()
+        entry = entries[0]
+        signals = binding['row'].get('signals')
+        need(type(signals) is list and len(signals) >= entry['signal_count']
+             and encoded(signals[:entry['signal_count']]) == entry['signals_raw']
+             and read(self.directory / entry['filename'], 65536) == entry['receipt_raw'],
+             'W07_CLEANUP_DISPATCH_EVIDENCE_CHANGED')
+        return True
+
+    def _stopped_event(self, binding, sequence):
+        need(self._planned(binding), 'W07_CLEANUP_STOP_DISPATCH_REQUIRED')
+        self._terminal(binding)
+        native = self._native(binding)
+        need(native.get('terminal') == 'EXIT_OBSERVED' and type(native.get('exit_code')) is int
+             and native['exit_code'] == 0, 'W07_CLEANUP_TERMINAL_HISTORY')
+        entry = next(entry for entry in self.scheduled if entry['binding'] is binding)
+        event = parsed(read(self.directory / f'w07-fault-event-{sequence:02d}.json', 65536), 65536)
+        need(type(event) is dict and set(event) == {'sequence', 'event', 'at_ns', 'run_id', 'mode', 'label', 'exit_code'}
+             and type(event['sequence']) is int and event['sequence'] == sequence
+             and event['event'] == 'PROCESS_STOPPED' and event['run_id'] == self.run.manifest['run_id']
+             and event['mode'] == self.run.manifest['mode']
+             and event['label'] == binding['label'] and type(event['exit_code']) is int and event['exit_code'] == 0
+             and type(event['at_ns']) is int and entry['dispatch_ns'] <= event['at_ns'] <= now_ns(),
+             'W07_CLEANUP_PROCESS_STOPPED_EVENT')
+
+    def signal_scheduled_stop(self, item):
+        """Dispatch exact engine then node; durable success receipt is mandatory."""
+        try:
+            need(not self.used and not CLEANING and not self.transition_failed
+                 and self.stop_started and len(self.scheduled) < 2, 'W07_CLEANUP_STOP_DISPATCH_STATE')
+            self._context()
+            self._stop_evidence()
+            label = self.victims[len(self.scheduled)]
+            binding = next(binding for binding in self.bindings if binding['label'] == label)
+            need(item is binding['item'], 'W07_CLEANUP_STOP_DISPATCH_HANDLE')
+            if self.scheduled:
+                self._stopped_event(self.scheduled[0]['binding'], 1)
+            self._live(binding)
+            before = now_ns()
+            signals = item['record'].get('signals')
+            need(type(signals) is list, 'W07_CLEANUP_SIGNAL_HISTORY_REQUIRED')
+            prior = encoded(signals)
+            count = len(signals)
+            send_signal(item, int(signal.SIGTERM))
+            signals = item['record'].get('signals')
+            need(type(signals) is list and len(signals) == count + 1 and encoded(signals[:-1]) == prior
+                 and type(signals[-1]) is dict and set(signals[-1]) == {'signal', 'at_ns'}
+                 and type(signals[-1]['signal']) is int and signals[-1]['signal'] == signal.SIGTERM
+                 and type(signals[-1]['at_ns']) is int and before <= signals[-1]['at_ns'] <= now_ns(),
+                 'W07_CLEANUP_SUCCESSFUL_DISPATCH_REQUIRED')
+            observed = now_ns()
+            receipt = {'schema': 'cec-w07-scheduled-stop-dispatch-v1',
+                'run_id': self.run.manifest['run_id'], 'mode': self.run.manifest['mode'],
+                'manifest_sha256': self.run.manifest_hash, 'binding_sha256': sha(self.stop_binding_raw),
+                'original_process': self._public_identity(binding), 'live_before_dispatch_ns': before,
+                'dispatch_observed_ns': observed, 'signal': int(signal.SIGTERM)}
+            filename = f'w07-scheduled-dispatch-{len(self.scheduled):02d}.json'
+            raw = encoded(receipt)
+            save(filename, receipt)
+            need(read(self.directory / filename, 65536) == raw, 'W07_CLEANUP_DISPATCH_NOT_DURABLE')
+            self.scheduled.append({'binding': binding, 'signal_count': len(signals), 'signals_raw': encoded(signals),
+                                   'dispatch_ns': observed, 'filename': filename, 'receipt_raw': raw})
+        except BaseException:
+            self.transition_failed = True
+            raise
+
+    def authorize_restart(self):
+        need(not self.used and not self.authorized and not CLEANING, 'W07_CLEANUP_RESTART_ONCE')
+        self._context()
+        need(not self.transition_failed and len(self.scheduled) == 2, 'W07_CLEANUP_SCHEDULED_STOPS_REQUIRED')
+        need([item for item in OWNED if item['record']['label'] in self.labels] == list(self.initial),
+             'W07_CLEANUP_RESTART_ALREADY_STARTED')
+        persisted_owned(self.run, list(self.initial))
+        for binding in self.bindings:
+            if binding['label'] in self.victims:
+                self._stopped_event(binding, 1 if binding['label'].endswith('-engine') else 2)
+                self._freeze(binding)
+            else:
+                self._live(binding)
+        self.restart_owned_index = len(OWNED)
+        self.authorized = True
+
+    def _capture_restarts(self):
+        native = [item for item in OWNED if item['record']['label'] in self.labels]
+        need(len(native) >= 8 and all(a is b for a, b in zip(native[:8], self.initial)),
+             'W07_CLEANUP_ORIGINAL_ROSTER_CHANGED')
+        additions = native[8:]
+        need(not additions or self.authorized, 'W07_CLEANUP_RESTART_NOT_AUTHORIZED')
+        need(len(additions) <= 2, 'W07_CLEANUP_RESTART_BOUND')
+        for index, item in enumerate(additions):
+            need(item['record']['label'] == self.restart_labels[index]
+                 and any(item is row for row in OWNED[self.restart_owned_index:]),
+                 'W07_CLEANUP_RESTART_GENERATION')
+            self.restarts.append(self._bind(item, partial=True))
+
+    def stop(self, daemon_items):
+        """Best effort within cleanup deadline; callers must inspect the result."""
+        need(not self.used, 'W07_CLEANUP_ONCE')
+        self.used = True
+        errors = []
+        if self.transition_failed:
+            errors.append('W07_CLEANUP_SCHEDULE_TRANSITION_INCOMPLETE')
+        can_publish = False
+        can_guard = False
+        published = None
+
+        def attempt(action):
+            try:
+                return action()
+            except BaseException as error:
+                errors.append('W07_CLEANUP_CANCELLED' if isinstance(error, KeyboardInterrupt)
+                              else failure_code(error))
+                return None
+
+        def validate():
+            nonlocal can_publish, can_guard, published
+            need(CLEANING, 'W07_CLEANUP_PHASE_REQUIRED')
+            self._context()
+            self._capture_restarts()
+            if not self.authorized:
+                # No later generation exists. Retain a completed arm's original
+                # observations; a partial arm without a guard is finished below.
+                for binding in self.bindings:
+                    native = binding['native']
+                    if (binding['label'] in self.victims and binding['row'].get('reaped') is True
+                            and native.get('terminal') == 'EXIT_OBSERVED'
+                            and (binding['label'].endswith('-node') or
+                                 type(native.get('native_signing_state_after_stop')) is dict)):
+                        self._freeze(binding)
+            expected = self.initial + tuple(b['item'] for b in self.restarts if b['native'] is not None)
+            need(len(daemon_items) == len(expected)
+                 and all(a is b for a, b in zip(daemon_items, expected)), 'W07_CLEANUP_HISTORY_CENSUS')
+            for binding in self.bindings + self.restarts:
+                self._native(binding)
+                if binding['label'] in self.frozen and binding in self.bindings:
+                    need(self._planned(binding), 'W07_CLEANUP_SCHEDULED_STOPS_REQUIRED')
+                    self._terminal(binding)
+                    need(self.frozen[binding['label']] ==
+                         (encoded(binding['native']), encoded(binding['row'])), 'W07_CLEANUP_ORIGINAL_OBSERVATION_CHANGED')
+                elif binding['row'].get('reaped') is True:
+                    need(self._planned(binding),
+                         'W07_CLEANUP_UNEXPECTED_EARLY_EXIT')
+                    self._terminal(binding)
+                else:
+                    need('native_signing_state_after_stop' not in binding['native'],
+                         'W07_CLEANUP_LIVE_STOPPED_OBSERVATION')
+                    need(binding['native'].get('terminal') is None
+                         and 'exit_code' not in binding['native'], 'W07_CLEANUP_LIVE_TERMINAL_HISTORY')
+                    if not (self._planned(binding) and exit_observed(binding['item'])):
+                        self._live(binding)
+            can_guard = True
+            persisted_owned(self.run, daemon_items)
+            published = encoded(self.run.processes())
+            can_publish = True
+
+        attempt(validate)
+        all_bindings = self.bindings + self.restarts
+
+        def mirror():
+            for binding in all_bindings:
+                if binding in self.bindings and binding['label'] in self.frozen:
+                    continue
+                item = self._handle(binding)
+                if item['record'].get('reaped') is True and binding['native'] is not None:
+                    native = self._native(binding)
+                    native.update(terminal='EXIT_OBSERVED', exit_code=item['record']['exit_code'])
+
+        def publish():
+            nonlocal can_publish, published
+            if not can_publish:
+                return
+            # Never replace changed or foreign disk history, even during cleanup.
+            try:
+                self._context()
+                need(encoded(self.run.processes()) == published, 'W07_CLEANUP_PERSISTED_HISTORY_CHANGED')
+                rows = [self._native(binding) for binding in all_bindings]
+                candidate = encoded(rows)
+                self.run.save_processes(rows)
+                need(encoded(self.run.processes()) == candidate, 'W07_CLEANUP_HISTORY_READBACK')
+                published = candidate
+            except BaseException:
+                can_publish = False
+                raise
+
+        # Exact-handle closeout does not depend on readable/published native rows.
+        for kind in ('engine', 'node'):
+            for binding in all_bindings:
+                if not binding['label'].endswith('-' + kind):
+                    continue
+                def stop_one(binding=binding):
+                    item = self._handle(binding)
+                    if item['record'].get('reaped') is True:
+                        need(self._planned(binding),
+                             'W07_CLEANUP_UNEXPECTED_EARLY_EXIT')
+                        self._terminal(binding)
+                        return
+                    need(not exit_observed(item) or self._planned(binding),
+                         'W07_CLEANUP_UNEXPECTED_EARLY_EXIT')
+                    send_signal(item, signal.SIGTERM)
+                    need(reap(item, time.monotonic() + remaining(12, True)) == 0,
+                         'W07_CLEANUP_NONZERO_EXIT')
+                    self._terminal(binding)
+                attempt(stop_one)
+            attempt(mirror)
+            attempt(publish)
+
+        # Independent fallback: publication failure/cancellation above cannot
+        # prevent attempts on every exact original/authorized restart handle.
+        for binding in all_bindings:
+            def fallback(binding=binding):
+                item = self._handle(binding)
+                if not item['record'].get('reaped'):
+                    send_signal(item, signal.SIGKILL)
+                    reap(item, time.monotonic() + remaining(1, True))
+                    errors.append('W07_CLEANUP_FORCED_REAP')
+                self._terminal(binding)
+            attempt(fallback)
+        attempt(mirror)
+
+        # Only each current engine generation may update its stopped guard.
+        # Frozen original v003 observations are immutable, including on failure.
+        for binding in all_bindings:
+            if not can_guard or not binding['label'].endswith('-engine') or binding['native'] is None:
+                continue
+            if binding in self.bindings and binding['label'] in self.frozen:
+                continue
+            def guard(binding=binding):
+                self._context()
+                self._terminal(binding)
+                native = self._native(binding)
+                peers = [b for b in (self.restarts if binding in self.restarts else self.bindings)
+                         if b['label'] == binding['label'].replace('-engine', '-node')]
+                need(len(peers) == 1, 'W07_CLEANUP_GENERATION_NODE_MISSING')
+                self._terminal(peers[0])
+                if 'native_signing_state_after_stop' not in native:
+                    self.run.guard_stopped(native)
+                need(type(native.get('native_signing_state_after_stop')) is dict,
+                     'W07_CLEANUP_STOPPED_OBSERVATION_REQUIRED')
+            attempt(guard)
+        attempt(publish)
+        terminal = []
+        for binding in all_bindings:
+            if attempt(lambda binding=binding: (self._terminal(binding), True)[1]):
+                terminal.append(binding['label'])
+        def preserved():
+            return all((encoded(self._native(binding)), encoded(binding['row'])) == self.frozen[binding['label']]
+                       for binding in self.bindings if binding['label'] in self.frozen)
+        original_preserved = attempt(preserved)
+        if original_preserved is not True:
+            errors.append('W07_CLEANUP_ORIGINAL_OBSERVATION_CHANGED')
+        complete = not errors and can_publish and len(terminal) == len(all_bindings)
+        return {'schema': 'cec-w07-daemon-cleanup-v1', 'status': 'COMPLETE' if complete else 'INCOMPLETE',
+                'errors': errors, 'retained_handles': len(all_bindings), 'terminal_handles': len(terminal),
+                'history_complete': complete, 'original_observations_preserved': original_preserved,
+                'independent_close_all_required': True}
 
 
 def all_snapshots(holders):

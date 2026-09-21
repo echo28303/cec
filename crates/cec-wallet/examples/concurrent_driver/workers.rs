@@ -1103,6 +1103,25 @@ pub(super) fn consume(
     }
 }
 
+// One wallet owner per distinct measured recipient, all driven by the same
+// recipient observer role. Ordering also binds the public owner ordinals.
+pub(super) fn recipient_representatives(
+    actions: &[Action],
+    count: usize,
+) -> Result<BTreeMap<PathBuf, usize>> {
+    require(
+        count > 0 && count <= MAX_V3_MEASURED_ACTIONS && actions.len() == count + 1,
+        "V3_RECIPIENT_OWNER_BOUND",
+    )?;
+    let mut representatives = BTreeMap::new();
+    for (index, action) in actions.iter().enumerate().skip(1) {
+        representatives
+            .entry(action.recipient_config.clone())
+            .or_insert(index);
+    }
+    Ok(representatives)
+}
+
 struct RecipientOwner {
     ordinal: u8,
     config: PathBuf,
@@ -1131,15 +1150,7 @@ impl V3Consumer {
     ) -> Result<Self> {
         require(window.version == 3, "V3_CONSUMER_VERSION")?;
         let assigned_indices = (1..=window.count).collect::<BTreeSet<_>>();
-        let mut representatives = BTreeMap::<PathBuf, usize>::new();
-        for index in &assigned_indices {
-            let config = run.plan.actions[*index].recipient_config.clone();
-            representatives.entry(config).or_insert(*index);
-        }
-        require(
-            !representatives.is_empty() && representatives.len() <= window.count,
-            "V3_RECIPIENT_OWNER_BOUND",
-        )?;
+        let representatives = recipient_representatives(&run.plan.actions, window.count)?;
         let mut owners = BTreeMap::new();
         for (ordinal, (path, representative_index)) in representatives.into_iter().enumerate() {
             let ordinal = u8::try_from(ordinal).map_err(|_| Failure("V3_RECIPIENT_OWNER_BOUND"))?;

@@ -527,6 +527,8 @@ pub(super) struct Reducer {
     clock_bridge: Option<ClockBridge>,
     #[serde(skip_serializing_if = "Option::is_none")]
     producer_recipient_census: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    w07_release: Option<Value>,
     arrival_start_ns: u64,
     arrival_window_end_ns: u64,
     global_drain_deadline_ns: u64,
@@ -542,8 +544,33 @@ pub(super) struct Reducer {
     journal_deliveries: Vec<Value>,
     #[serde(skip)]
     recipient_owners: BTreeMap<u8, RecipientOwnerRecord>,
+    #[serde(skip)]
+    w07_recipient_owners: Option<BTreeMap<u8, usize>>,
 }
 impl Reducer {
+    pub(super) fn configure_w07_owners(&mut self, plan: &Plan) -> Result<()> {
+        let representatives = recipient_representatives(&plan.actions, self.actions.len())?;
+        require(
+            self.actions.len() == 6 && representatives.len() == 6,
+            "W07_RECIPIENT_OWNER_LAYOUT",
+        )?;
+        self.w07_recipient_owners = Some(
+            representatives
+                .into_values()
+                .enumerate()
+                .map(|(owner, index)| (owner as u8, index))
+                .collect(),
+        );
+        Ok(())
+    }
+    pub(super) fn set_w07_release(&mut self, release: barrier::Release) -> Result<()> {
+        self.w07_release = Some(checked(
+            serde_json::to_value(release),
+            "W07_RELEASE_ENCODING",
+        )?);
+        self.provenance["concurrent_barrier_sha256"] = json!(sha(include_bytes!("barrier.rs")));
+        Ok(())
+    }
     #[cfg(test)]
     pub(super) fn set_mode_for_test(&mut self, mode: &'static str) {
         assert!(matches!(mode, "cec" | "bft"), "SYNTHETIC_MODE");
@@ -565,6 +592,9 @@ impl Reducer {
         )?;
         if let Some(bridge) = &clock_bridge {
             bridge.validate()?;
+        }
+        if plan.is_w07() {
+            value.configure_w07_owners(&run.plan)?;
         }
         value.clock_bridge = clock_bridge;
         value.run_id = run.plan.run_id.clone();
@@ -627,6 +657,7 @@ impl Reducer {
                 "status_is_finality":false,"capacity_or_steady_state_claim":false}),
             clock_bridge: None,
             producer_recipient_census: initial_v3_census,
+            w07_release: None,
             arrival_start_ns: window.start,
             arrival_window_end_ns: window.end,
             global_drain_deadline_ns: window.stop,
@@ -643,6 +674,7 @@ impl Reducer {
             journal_event_count: 0,
             journal_deliveries: Vec::new(),
             recipient_owners: BTreeMap::new(),
+            w07_recipient_owners: None,
         })
     }
     pub fn delivered(&mut self, delivery: Delivery, received_ns: u64) -> Result<()> {
@@ -1256,6 +1288,27 @@ impl Reducer {
                 && self.recipient_owners.values().all(|owner| owner.closed),
             "V3_RECIPIENT_OWNER_CLOSE_CENSUS",
         )?;
+        require(
+            self.w07_release.is_some() == self.w07_recipient_owners.is_some(),
+            "W07_RECIPIENT_OWNER_LAYOUT",
+        )?;
+        if let Some(expected) = &self.w07_recipient_owners {
+            let actual = self
+                .recipient_owners
+                .iter()
+                .map(|(id, owner)| (*id, owner.representative_index))
+                .collect::<BTreeMap<_, _>>();
+            require(
+                &actual == expected
+                    && self.recipient_owners.values().all(|owner| {
+                        owner
+                            .activated_indices
+                            .iter()
+                            .all(|index| *index == owner.representative_index)
+                    }),
+                "W07_RECIPIENT_OWNER_LAYOUT",
+            )?;
+        }
         let mut owner_activated = BTreeSet::new();
         let mut owner_receipts = BTreeSet::new();
         let mut representatives = BTreeSet::new();
@@ -1465,6 +1518,13 @@ impl Reducer {
                 .clone()
                 .unwrap_or(Value::Null);
         }
+        if let Some(release) = &self.w07_release {
+            summary["w07_release"] = release.clone();
+        }
         summary
     }
 }
+
+#[cfg(test)]
+#[path = "w07_tests.rs"]
+mod w07_tests;

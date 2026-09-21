@@ -7,6 +7,7 @@ use std::sync::{
     mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
 };
 
+mod barrier;
 mod records;
 mod workers;
 use records::*;
@@ -51,6 +52,8 @@ struct ConcurrentPlan {
     history_poll_interval_ms: u64,
     observer_roles: usize,
     retry_rounds: u8,
+    #[serde(default, deserialize_with = "barrier::present_plan")]
+    w07_barrier: Option<barrier::BarrierPlan>,
 }
 fn present_offered_interval_ms<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -62,7 +65,30 @@ impl ConcurrentPlan {
         self.schema == "cec-concurrent-load-plan-v3"
     }
 
+    fn is_w07(&self) -> bool {
+        self.is_v3() && self.w07_barrier.is_some()
+    }
+
+    fn recipient_check_indices(&self, after_warmup: bool) -> Vec<usize> {
+        if after_warmup {
+            if self.is_w07() {
+                (1..=self.measured_actions).collect()
+            } else if self.is_v3() {
+                vec![1]
+            } else {
+                vec![]
+            }
+        } else if self.is_v3() && !self.is_w07() {
+            vec![0, 1]
+        } else {
+            (0..=self.measured_actions).collect()
+        }
+    }
+
     fn shape(&self) -> Result<()> {
+        if let Some(barrier) = &self.w07_barrier {
+            barrier.validate(self)?;
+        }
         let common = self.artifact_poll_interval_ms == 1000
             && self.history_poll_interval_ms == 1000
             && self.observer_roles == 2
@@ -123,27 +149,21 @@ impl ConcurrentPlan {
             "CONCURRENT_POPULATION",
         )
     }
-    fn validate(&self, run: &Run) -> Result<()> {
-        self.validate_reference_plan(&run.plan)?;
-        let mut wallets = BTreeSet::new();
-        let mut keyrings = BTreeSet::new();
-        let mut caches = BTreeSet::new();
-        if self.is_v3() {
-            let senders = run
-                .plan
+    fn validate_wallet_layout(&self, plan: &Plan, config_paths: &BTreeSet<PathBuf>) -> Result<()> {
+        self.validate_reference_plan(plan)?;
+        if self.is_v3() && !self.is_w07() {
+            let senders = plan
                 .actions
                 .iter()
                 .map(|action| action.sender_config.clone())
                 .collect::<BTreeSet<_>>();
-            let measured_recipient = &run.plan.actions[1].recipient_config;
-            let recipients = run
-                .plan
+            let measured_recipient = &plan.actions[1].recipient_config;
+            let recipients = plan
                 .actions
                 .iter()
                 .map(|action| action.recipient_config.clone())
                 .collect::<BTreeSet<_>>();
-            let configs = run
-                .plan
+            let configs = plan
                 .actions
                 .iter()
                 .flat_map(|action| {
@@ -156,27 +176,54 @@ impl ConcurrentPlan {
             require(
                 senders.len() == self.measured_actions + 1
                     && recipients.len() == 2
-                    && run.plan.actions[1..]
+                    && plan.actions[1..]
                         .iter()
                         .all(|action| &action.recipient_config == measured_recipient)
-                    && &run.plan.actions[0].recipient_config != measured_recipient
-                    && !senders.contains(&run.plan.actions[0].recipient_config)
+                    && &plan.actions[0].recipient_config != measured_recipient
+                    && !senders.contains(&plan.actions[0].recipient_config)
                     && !senders.contains(measured_recipient)
                     && configs.len() == self.measured_actions + 3
-                    && run.configs.len() == configs.len()
-                    && run.configs.keys().all(|path| configs.contains(path)),
+                    && config_paths.len() == configs.len()
+                    && config_paths.iter().all(|path| configs.contains(path)),
                 "CONCURRENT_SHARED_RECIPIENT_LAYOUT",
             )?;
         }
+        if self.is_w07() {
+            let senders = plan
+                .actions
+                .iter()
+                .map(|a| a.sender_config.clone())
+                .collect::<BTreeSet<_>>();
+            let recipients = plan
+                .actions
+                .iter()
+                .map(|a| a.recipient_config.clone())
+                .collect::<BTreeSet<_>>();
+            let expected = senders.union(&recipients).cloned().collect::<BTreeSet<_>>();
+            require(
+                senders.len() == self.measured_actions + 1
+                    && recipients.len() == self.measured_actions + 1
+                    && senders.is_disjoint(&recipients)
+                    && config_paths == &expected,
+                "W07_INDEPENDENT_RECIPIENT_LAYOUT",
+            )?;
+        }
         require(
-            run.configs.len()
-                == if self.is_v3() {
+            config_paths.len()
+                == if self.is_v3() && !self.is_w07() {
                     self.measured_actions + 3
                 } else {
                     2 * (self.measured_actions + 1)
                 },
             "CONCURRENT_DISTINCT_CONFIGS",
-        )?;
+        )
+    }
+
+    fn validate(&self, run: &Run) -> Result<()> {
+        self.validate_wallet_layout(&run.plan, &run.configs.keys().cloned().collect())?;
+        let mut wallets = BTreeSet::new();
+        let mut keyrings = BTreeSet::new();
+        let mut caches = BTreeSet::new();
         for config in run.configs.values() {
             require(
                 config.proof_threads == 2
@@ -511,21 +558,15 @@ fn initial_setup(
         summary: None,
     };
     setup_writer.save(&trace)?;
-    if plan.is_v3() {
-        for index in [0, 1] {
-            recipient_empty_check(
-                run,
-                &mut trace,
-                &setup_writer,
-                origin,
-                index,
-                Some("before_warmup"),
-            )?;
-        }
-    } else {
-        for index in 0..run.plan.actions.len() {
-            recipient_empty_check(run, &mut trace, &setup_writer, origin, index, None)?;
-        }
+    for index in plan.recipient_check_indices(false) {
+        recipient_empty_check(
+            run,
+            &mut trace,
+            &setup_writer,
+            origin,
+            index,
+            plan.is_v3().then_some("before_warmup"),
+        )?;
     }
     let started = ns(origin);
     trace.actions[0].started_ns = Some(started);
@@ -551,13 +592,13 @@ fn initial_setup(
         replay: Arc::from(replay),
         verified_ns: ns(origin),
     };
-    if plan.is_v3() {
+    for index in plan.recipient_check_indices(true) {
         recipient_empty_check(
             run,
             &mut trace,
             &setup_writer,
             origin,
-            1,
+            index,
             Some("after_warmup"),
         )?;
     }
@@ -658,13 +699,46 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
     } else {
         None
     };
-    let window = Window::from_plan(
-        ns(origin)
-            .checked_add(100_000_000)
-            .ok_or(Failure("CLOCK_BOUND"))?,
-        &plan,
-    )?;
+    let released = if let Some(barrier) = &plan.w07_barrier {
+        match barrier::hold(
+            barrier,
+            &run,
+            &writer,
+            origin,
+            &plan,
+            &sha(&raw),
+            &initial,
+            prepared.len(),
+            clock_bridge.as_ref().ok_or(Failure("W07_CLOCK_REQUIRED"))?,
+        ) {
+            Ok(release) => Some(release),
+            Err(error) => {
+                save_json(
+                    &writer.directory,
+                    "failure.json",
+                    &json!({"schema":"cec-concurrent-load-failure-v1","state":"FAIL",
+                        "phase":"w07_barrier","code":error.0,"measured_admissions":0}),
+                )?;
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+    let window = if let Some(release) = &released {
+        release.window(&plan)?
+    } else {
+        Window::from_plan(
+            ns(origin)
+                .checked_add(100_000_000)
+                .ok_or(Failure("CLOCK_BOUND"))?,
+            &plan,
+        )?
+    };
     let mut reducer = Reducer::new(&run, &plan, &sha(&raw), window, &initial, clock_bridge)?;
+    if let Some(release) = released {
+        reducer.set_w07_release(release)?;
+    }
     save_json(&writer.directory, "trace.json", &reducer)?;
     let (events_tx, events_rx) = mpsc::sync_channel(EVENT_QUEUE);
     let cancelled = AtomicBool::new(false);

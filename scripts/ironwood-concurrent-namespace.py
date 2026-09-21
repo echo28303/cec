@@ -9,26 +9,31 @@ producer and independent consumer. A successful collection is not an A5 verdict.
 from __future__ import annotations
 
 import contextlib
+import base64
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import socket
 import stat
+import struct
 import sys
 import time
 import types
 
 SELF = Path(__file__).resolve()
-BASE_SHA = '46a206e1c68a7dc1721c082e43d722da2b436eb1d87f55808248f289835a974e'
+BASE_SHA = '6bd6b964bfb9936c74c0f231354efabaeedf367610b45dfa7dada401e5c46591'
 PINS = {
     # Reviewed f7140e8 component; native freezes remain separately required.
     'cec-sequential-drain.py': '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321',
     'cec-bench-sequential.py': '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134',
     'cec-benchmark-summary.py': '4ea8e0935b0580beafc7280418241ee4be784abbf7f370e5eecd98f3458ecae2',
-    'cec-bench-concurrent.py': 'fa2af7ae4697dfd3470bd9e07d7577b890072f2eb4092af5d6835aa47a3e767b',
+    'cec-bench-concurrent.py': '4e87aa66f6f4739cc187de564f7554703534a5ea23d5053fedecfba3f3d8e5d3',
+    'cec-benchmark-outage.py': '3e1faf1093d9f8172b0ba3cbc7bb8776c563630fa19dc08e8fa28e8c831fbbb6',
     'cec-bench-closed-loop.py': 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8',
     'cec-bench-storage.py': '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7',
     'cec-bench-network.py': '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec',
@@ -50,6 +55,7 @@ POSITIVE_ADAPTER = 'crates/cec-lab/tests/ironwood_n02_positive_adapter.py'
 POSITIVE_BUILDER = 'scripts/cec-n02-positive-inputs.py'
 POSITIVE_HELPER_SOURCE = 'crates/cec-node/examples/n02_malformed_pressure.rs'
 POSITIVE_AUTHORITY_SHA256 = None
+W07_SCHEMA = 'cec-ironwood-w07-namespace-benchmark-v1'
 
 
 class Refused(Exception):
@@ -255,7 +261,10 @@ def benchmark(raw, plan):
               'driver', 'driver_sha256', 'driver_freeze', 'driver_freeze_sha256',
               'network_freeze', 'network_freeze_sha256', 'cgroup_io_mode', 'time_image'}
     require(type(value) is dict, 'BENCHMARK_FIELDS')
-    if value.get('schema') == 'cec-ironwood-sequential-namespace-benchmark-v1':
+    if value.get('schema') == W07_SCHEMA:
+        require(set(value) == fields | {'workload_id'} and value['workload_id'] == 'W07',
+                'W07_SELECTED_BENCHMARK')
+    elif value.get('schema') == 'cec-ironwood-sequential-namespace-benchmark-v1':
         require(set(value) == fields | {'execution'} and value['execution'] == 'sequential'
                 and value['kind'] == 'real_wallet', 'SEQUENTIAL_BENCHMARK_FIELDS')
     else:
@@ -371,6 +380,7 @@ class OwnedRun:
     """Sampler facade around one plain Run and the base's retained handles."""
     def __init__(self, run, held, daemon_items, accounting):
         self.run, self.held, self.items, self.accounting = run, held, daemon_items, accounting
+        self.w07 = None
 
     def __getattr__(self, name):
         return getattr(self.run, name)
@@ -399,8 +409,23 @@ class OwnedRun:
     def assert_owned_records(self):
         self.held.assert_held(self.run)
         S.persisted_owned(self.run, self.items)
-        require(len(self.items) == 8 and all(self.observe(item['child']) for item in self.items),
+        live = self.live_items()
+        require(all(self.observe(item['child']) for item in live),
                 'EIGHT_LIVE_NATIVE_CHILDREN')
+
+    def live_items(self):
+        if self.w07 is None or len(self.w07.events) < 4:
+            require(len(self.items) == 8, 'EIGHT_LIVE_NATIVE_CHILDREN')
+            return self.items
+        if len(self.w07.events) in (4, 5):
+            census = self.w07.measurement_census([b['record'] for b in self.w07.original], self.check_process)
+            return [item for item in self.items
+                    if any(item['native_record'] is record for record in census['live_records'])]
+        self.w07.require_primary_roles()
+        stopped = [b['record'] for b in self.w07.original if b['validator_index'] == 3]
+        live = [item for item in self.items if not any(item['native_record'] is row for row in stopped)]
+        require(len(live) == 8 and len(self.items) == 10, 'W07_RESTART_LIVE_CENSUS')
+        return live
 
     def check_process(self, record):
         found = [item for item in self.items
@@ -428,6 +453,196 @@ class OwnedRun:
             values.append({'pid': child.pid, 'start_ticks': native['start_ticks'], 'kind': native['kind'],
                            'terminal': 'OWNED_CHILD_REAPED', 'exit_code': child.returncode})
         return values
+
+
+def w07_barrier_plan(run):
+    """Publish an exact selected plan with the actual live supervisor identity."""
+    path = run.path / 'w07.sock'
+    require(len(os.fsencode(path)) < 108 and not path.exists() and not path.is_symlink(),
+            'W07_FRESH_SOCKET_PATH')
+    supervisor = S.process(os.getpid())
+    executable = B.sha(Path('/proc/self/exe'))
+    require(S.process(os.getpid()) == supervisor and supervisor['state'] not in ('Z', 'X'),
+            'W07_SUPERVISOR_CHANGED')
+    return {'schema': 'cec-w07-driver-barrier-v1', 'socket_path': str(path),
+        'supervisor_pid': supervisor['pid'], 'supervisor_start_ticks': supervisor['start_ticks'],
+        'supervisor_executable_sha256': executable, 'hold_timeout_seconds': 120}
+
+
+def w07_descendant_chain(driver, leader, process, observe):
+    """Check the actual descendant chain, not equality with the time wrapper."""
+    require(driver['pid'] != leader.pid and leader.returncode is None
+            and process['pid'] == leader.pid, 'W07_RETAINED_DRIVER_LEADER')
+    root = observe(leader.pid)
+    require(root['start_ticks'] == process['start_ticks'] and root['state'] not in ('Z', 'X'),
+            'W07_RETAINED_DRIVER_LEADER')
+    actual, seen, ancestry = observe(driver['pid']), set(), []
+    require(actual['start_ticks'] == driver['start_ticks'], 'W07_RUST_DRIVER_IDENTITY')
+    while actual['pid'] != leader.pid:
+        require(actual['pid'] not in seen and len(seen) < 32 and actual['state'] not in ('Z', 'X'),
+                'W07_RUST_DRIVER_DESCENDANT')
+        seen.add(actual['pid'])
+        ancestry.append({key:actual[key] for key in ('pid','start_ticks','parent_pid')})
+        require(actual['parent_pid'] > 1, 'W07_RUST_DRIVER_DESCENDANT')
+        actual = observe(actual['parent_pid'])
+    after = observe(leader.pid)
+    require(actual['start_ticks'] == root['start_ticks']
+            and all(after[key] == root[key] for key in ('pid', 'start_ticks', 'parent_pid'))
+            and after['state'] not in ('Z', 'X'),
+            'W07_RETAINED_DRIVER_LEADER_CHANGED')
+    ancestry.append({key:actual[key] for key in ('pid','start_ticks','parent_pid')})
+    return ancestry
+
+
+def w07_socket_peer(peer, driver):
+    require(type(peer) is tuple and len(peer) == 3
+            and peer[:2] == (driver['pid'], os.geteuid()) and driver['uid'] == os.geteuid(),
+            'W07_SOCKET_PEER')
+
+
+class W07Coordinator:
+    """One retained warmup/stop/release/close/restart transition; no CLI authority."""
+    def __init__(self, owned, directory, plan, freezes, launch, outage, generations, deadline_ns):
+        self.owned, self.directory, self.plan, self.freezes = owned, directory, plan, freezes
+        self.launch, self.outage, self.accounting = launch, outage, generations
+        self.deadline_ns, self.leader, self.process = deadline_ns, None, None
+        self.driver_fd, self.stream, self.ready, self.ready_sha = None, None, None, None
+        self.released = False
+
+    def continuity(self):
+        self.outage.continuity()
+
+    def authenticate(self, peer=None):
+        self.launch.check_holder()
+        driver = self.ready['driver']
+        require(any(row['child'] is self.leader for row in self.launch.children), 'W07_RETAINED_LAUNCH')
+        w07_descendant_chain(driver, self.leader, self.process, S.process)
+        pid = driver['pid']
+        require(driver['uid'] == os.geteuid() and os.stat(f'/proc/{pid}').st_uid == os.geteuid()
+                and os.getsid(pid) == self.leader.pid
+                and B.unified_cgroup(Path(f'/proc/{pid}/cgroup')) == S.PLAN['resources']['cgroup']
+                and B.sha(Path(f'/proc/{pid}/exe')) == driver['executable_sha256']
+                    == self.freezes['expected_trace_provenance']['executing_binary_sha256'],
+                'W07_RUST_DRIVER_EXEC_CONTEXT')
+        for field, name in (('pid_namespace_inode', 'pid'), ('time_namespace_inode', 'time')):
+            require(os.stat(f'/proc/{pid}/ns/{name}').st_ino == driver[field]
+                    == os.stat(f'/proc/self/ns/{name}').st_ino, 'W07_DRIVER_NAMESPACE')
+        if peer is not None:
+            w07_socket_peer(peer, driver)
+        if self.driver_fd is not None:
+            poll = select.poll()
+            poll.register(self.driver_fd, select.POLLIN)
+            require(not poll.poll(0), 'W07_RUST_DRIVER_EXITED')
+        return w07_descendant_chain(driver, self.leader, self.process, S.process)
+
+    def remaining(self):
+        require(C.TERMINATION_REQUESTED is None, 'EXTERNAL_TERMINATION')
+        left = (self.deadline_ns - S.now_ns()) / 10**9
+        require(left > 0, 'W07_BARRIER_DEADLINE')
+        return min(left, S.remaining())
+
+    def after_driver_start(self, child, process):
+        require(self.leader is None, 'W07_BARRIER_ONCE')
+        self.leader, self.process = child, process
+        ready_path = self.directory / 'driver/warmup-terminal.json'
+        while not ready_path.exists():
+            self.continuity()
+            require(child.returncode is None and not C.child_exited(child), 'W07_DRIVER_EXIT_BEFORE_READY')
+            time.sleep(min(0.05, self.remaining()))
+        self.ready, self.ready_sha = B.validate_w07_ready(self.directory, self.plan,
+            self.owned.manifest['run_id'], self.owned.manifest_hash, self.owned.manifest['mode'],
+            self.freezes['expected_trace_provenance'])
+        bridge = self.ready['clock_bridge']
+        clock = S.clock()
+        require(clock == S.PLAN['clock'] and bridge['clock_name'] == clock['clock_name']
+                and bridge['boot_id'] == clock['boot_id']
+                and bridge['time_namespace_inode'] == clock['time_namespace']
+                and bridge['monotonic_after_ns'] <= S.now_ns(), 'W07_LIVE_CLOCK_JOIN')
+        self.deadline_ns = min(self.deadline_ns, bridge['monotonic_before_ns']
+            + self.ready['hold_deadline_relative_ns'] - bridge['rust_relative_marker_ns'])
+        self.authenticate()
+        self.driver_fd = os.pidfd_open(self.ready['driver']['pid'])
+        self.authenticate()
+        path = Path(self.plan['w07_barrier']['socket_path'])
+        info = path.lstat()
+        require(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid()
+                and stat.S_IMODE(info.st_mode) == 0o600, 'W07_SOCKET_CONTEXT')
+        self.stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.stream.settimeout(self.remaining())
+        self.stream.connect(str(path))
+        peer = struct.unpack('3i', self.stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        self.authenticate(peer)
+        notice = bytearray()
+        while not notice.endswith(b'\n'):
+            self.stream.settimeout(self.remaining())
+            block = self.stream.recv(4097-len(notice))
+            require(block and len(notice)+len(block) <= 4096, 'W07_NOTICE_FRAME')
+            notice.extend(block)
+        require(bytes(notice).count(b'\n') == 1 and S.parsed(bytes(notice), 4096) == {
+            'schema':'cec-w07-driver-ready-notice-v1','ready_sha256':self.ready_sha}, 'W07_READY_NOTICE')
+        self.authenticate(peer)
+        # Adapter evidence references are relative to the retained runtime directory.
+        raw = S.read(ready_path, 65536)
+        require(S.sha(raw) == self.ready_sha, 'W07_READY_CHANGED')
+        S.new_file(S.DIRECTORY / 'w07-warmup-terminal.json', raw)
+        armed = self.outage.arm({'path':'w07-warmup-terminal.json','sha256':self.ready_sha}, self.deadline_ns)
+        ancestry = self.authenticate(peer)
+        command = {'schema':'cec-w07-driver-barrier-v1','command':'release',
+                   'ready_sha256':self.ready_sha,'start_monotonic_ns':armed['start_ns']}
+        self.stream.settimeout(self.remaining())
+        sent_ns = S.now_ns()
+        self.stream.sendall(json.dumps(command, separators=(',', ':')).encode()+b'\n')
+        self.stream.shutdown(socket.SHUT_WR)
+        finished_ns = S.now_ns()
+        self.released = True
+        barrier = self.plan['w07_barrier']
+        S.new_file(self.directory/'w07-dispatch.json', S.encoded({
+            'schema':'cec-w07-dispatch-v1','run_id':self.owned.manifest['run_id'],
+            'mode':self.owned.manifest['mode'],'ready_sha256':self.ready_sha,
+            'plan_sha256':self.ready['concurrent_plan_sha256'],'driver':self.ready['driver'],
+            'retained_parent':{'pid':child.pid,'start_ticks':process['start_ticks'],
+                               'lifecycle_index':child.cec_accounting_index},
+            'supervisor':{'pid':barrier['supervisor_pid'],'start_ticks':barrier['supervisor_start_ticks'],
+                          'executable_sha256':barrier['supervisor_executable_sha256']},
+            'ancestry':ancestry,'command':command,'sent_monotonic_ns':sent_ns,
+            'finished_monotonic_ns':finished_ns}))
+        # Keep the authenticated Rust pidfd through measurement and terminal
+        # closeout. The retained /usr/bin/time session owns child cleanup.
+        self.stream.close()
+        self.stream = None
+
+    def finish_measurement(self, resource, observation):
+        require(self.released and resource['network_accounting']['status'] == 'COMPLETE'
+                and self.leader.returncode == 0, 'W07_MEASURED_COLLECTION_INCOMPLETE')
+        for filename in ('driver/trace.json', 'driver/summary.json', 'resources.json'):
+            require((self.directory / filename).is_file(), 'W07_TERMINAL_EVIDENCE_REQUIRED')
+        # The strict B validator has consumed the actual cutoff census, traces,
+        # release and resource evidence. Retain its public observation and exact
+        # bytes in the adapter's runtime evidence domain before any restart.
+        raw = S.read(self.directory/'resources.json', 8 * 1024**2)
+        S.new_file(S.DIRECTORY/'w07-measured-resources.json', raw, maximum=8 * 1024**2)
+        S.save('w07-measured-census.json', {'schema':'cec-w07-measured-census-v1',
+            'run_id':self.owned.manifest['run_id'], 'mode':self.owned.manifest['mode'],
+            'measurement_cutoff_ns':self.accounting.cutoff_ns,'validation':observation,
+            'trace_sha256':B.sha(self.directory/'driver/trace.json'),
+            'summary_sha256':B.sha(self.directory/'driver/summary.json'),'resources_sha256':S.sha(raw)})
+        self.outage.close_measurement(self.accounting.cutoff_ns,
+            {'path':'w07-measured-census.json','sha256':B.sha(S.DIRECTORY/'w07-measured-census.json')},
+            {'path':'w07-measured-resources.json','sha256':S.sha(raw)})
+
+    def close(self):
+        # Socket pathname remains as immutable run evidence. Never unlink/reuse it.
+        stream, descriptor = self.stream, self.driver_fd
+        self.stream = self.driver_fd = None
+        primary = None
+        for action in (lambda: stream.close() if stream is not None else None,
+                       lambda: os.close(descriptor) if descriptor is not None else None):
+            try:
+                action()
+            except BaseException as error:
+                primary = B.remember_failure(primary, error)
+        if primary is not None:
+            raise primary
 
 
 class Preparation:
@@ -482,7 +697,7 @@ class CounterOwner:
                 image = os.stat(f'/proc/{item["child"].pid}/exe')
                 expected = Path(S.PLAN['input']['tool_images']['python']['path']).stat()
                 require(os.path.samestat(image, expected), 'FORWARDER_IMAGE_CHANGED')
-            for item in self.run.items:
+            for item in self.run.live_items():
                 require(S.namespaces(item['child'].pid) == namespaces[item['native_record']['operator']],
                         'NATIVE_NAMESPACE_CHANGED')
             terminal = None
@@ -563,6 +778,79 @@ def h2_request(client, address, body, until):
     return value
 
 
+class W07SignedHeads:
+    """Existing genuine full-history replay, restricted to requested live roles."""
+    def __init__(self, run):
+        self.run, self.sequence = run, 0
+
+    def __call__(self, roles, deadline_ns):
+        require(roles in (('v000', 'v001', 'v002', 'v003'), ('v000', 'v001', 'v002')),
+                'W07_SIGNED_HEAD_ROLES')
+        run, heads = self.run, {}
+        selected = [v for v in run.manifest['validators'] if v['operator_id'] in roles]
+        with S.deadline_scope(deadline_ns):
+            # A common committed height is checked independently on every live
+            # role. This does not reinterpret health labels as a signed head.
+            while True:
+                heights = []
+                for operator in selected:
+                    try:
+                        health = run.public_request(operator['api_address'], {'operation':'get_health'}, timeout=2)
+                    except T.TransportFailure as error:
+                        require(str(error) in {'CLIENT_REQUEST_TIMEOUT', 'CLIENT_API_BUSY',
+                            'CLIENT_REQUEST_UNAVAILABLE', 'CLIENT_API_NOT_READY'},
+                            'W07_HEAD_TRANSPORT_FAILURE')
+                        break
+                    good = S.health_context(health, run.manifest, S.PLAN['input']['profile_identity'])
+                    if not good:
+                        break
+                    require(1 <= health['height'] <= 4096, 'W07_HEAD_HEIGHT_BOUND')
+                    heights.append(health['height'])
+                if len(heights) == len(roles) and (len(roles) == 3 or len(set(heights)) == 1):
+                    break
+                time.sleep(min(0.2, S.remaining()))
+            height = min(heights)
+            sequence = self.sequence
+            self.sequence += 1
+            for operator in selected:
+                role = operator['operator_id']
+                directory = S.DIRECTORY / f'w07-signed-{sequence:02d}-{role}'
+                directory.mkdir(mode=0o700)
+                size, checkpoint = 0, None
+                for current in range(1, height+1):
+                    S.remaining()
+                    checkpoint = run.public_request(operator['api_address'],
+                        {'operation':'get_checkpoint','height':current}, timeout=2)
+                    require(checkpoint['height'] == current, 'W07_CHECKPOINT_SEQUENCE')
+                    for field, name, limit in (('block_json_b64', f'block-{current}.json', 16*1024**2),
+                                               ('commit_json_b64', f'commit-{current}.json', 4*1024**2)):
+                        text = checkpoint[field]
+                        require(type(text) is str and len(text) <= 2*limit, 'W07_CHECKPOINT_BOUND')
+                        raw = base64.b64decode(text, validate=True)
+                        size += len(raw)
+                        require(0 < len(raw) <= limit and size <= 256*1024**2
+                                and base64.b64encode(raw).decode() == text, 'W07_CHECKPOINT_BOUND')
+                        S.new_file(directory/name, raw, maximum=limit)
+                raw, _ = S.command(f'w07-replay-{sequence:02d}-{role}',
+                    [run.binary('generator'),'__replay',str(run.path),str(directory),str(height)],
+                    S.PLAN['input']['binary_sha256']['generator'], S.remaining(120), 65536,
+                    workers=run.manifest['resources']['proof_workers'])
+                replay = S.parsed(raw, 65536)
+                require(replay['status'] == 'VERIFIED_SIGNED_FULL_REPLAY'
+                        and replay['height'] == replay['verified_blocks'] == height
+                        and replay['engine_genesis_sha256'] == run.manifest['engine_genesis_sha256'],
+                        'W07_SIGNED_REPLAY_SCOPE')
+                require(all(replay[field] == checkpoint['replay'][field]
+                            for field in ('state_hash_hex','root_hex','tree_size'))
+                        and replay['native_tip_hex'] == checkpoint['replay']['engine_block_hash_hex']
+                        and S.hexdigest(replay['state_hash_hex']), 'W07_SIGNED_REPLAY_JOIN')
+                S.new_file(directory/'verified-replay.json', raw)
+                heads[role] = {'height':height,'app_hash':replay['state_hash_hex']}
+            require(len({(h['height'],h['app_hash']) for h in heads.values()}) == 1,
+                    'W07_SIGNED_HEAD_DISAGREEMENT')
+        return heads
+
+
 def checked_failure(error):
     classes = (Refused, S.Failure, B.Failure, C.Failure, C.Termination)
     if V is not None:
@@ -601,6 +889,7 @@ def sequential_exit(observation, exit_code):
 def execute(value, accounting):
     lab = S.mod('lab')
     sequential = value.get('execution') == 'sequential'
+    selected_w07 = value.get('schema') == W07_SCHEMA
     directory = Path(S.PLAN['input']['run']) / 'evidence' / (
         ('sequential-' if sequential else 'concurrent-') + value['name'])
     lab.new_directory(directory)
@@ -619,6 +908,7 @@ def execute(value, accounting):
     unit = 'cec-bench-concurrent-' + value['name'] + '.service'
     holders, descriptors, items, forwarders = {}, [], [], {}
     launch = hook = producer = owned = run = None
+    w07 = generations = outage = daemon_cleanup = None
     native_stopped, primary = False, None
     try:
         with S.lease(types.SimpleNamespace(path=Path(S.PLAN['input']['run']))) as held:
@@ -638,14 +928,16 @@ def execute(value, accounting):
                 workload_raw = S.read(workload_path, 65536)
                 require(S.sha(workload_raw) == value['workload_sha256'], 'WORKLOAD_PIN')
                 workload = S.parsed(workload_raw, 65536)
+                require((workload.get('schema') == 'cec-w07-workload-v1') == selected_w07,
+                        'W07_EXPLICIT_WORKLOAD_SELECTION')
                 schedule = V.validate_workload(workload) if sequential else B.validate_workload(workload)
                 args = types.SimpleNamespace(**{name: Path(value[name]) if name in
                     ('driver', 'driver_freeze', 'network_freeze') else value[name] for name in
                     ('driver', 'driver_freeze', 'network_freeze', 'driver_sha256',
                      'driver_freeze_sha256', 'network_freeze_sha256')})
-                executable, freezes = (V.load_freezes(args, run, B) if sequential else
-                                       B.load_freezes(args, run, schedule['schema']))
-                result['freezes'] = freezes
+                if not selected_w07:
+                    executable, freezes = (V.load_freezes(args, run, B) if sequential else
+                                           B.load_freezes(args, run, schedule['schema']))
                 require(os.statvfs(run.path).f_bavail * os.statvfs(run.path).f_frsize >= B.MIN_FREE,
                         'DISK_RESOURCE_STOP')
                 accounting.phase = 'prepare'
@@ -657,7 +949,16 @@ def execute(value, accounting):
                     result['warmup_actions'] = counts['warmup_actions']
                     result['measured_actions'] = counts['measured_actions']
                 else:
-                    plan, hashes = B.prepare(Preparation(run), lab, run, directory, workload, value['kind'])
+                    plan, hashes = B.prepare(Preparation(run), lab, run, directory, workload, value['kind'],
+                        **({'w07_barrier':w07_barrier_plan(run)} if selected_w07 else {}))
+                if selected_w07:
+                    # New component pins are supplied only by the primary's
+                    # reviewed final freeze; this integration never guesses them.
+                    require(S.hexdigest(PINS.get('cec-benchmark-outage.py')), 'W07_REVIEWED_ADAPTER_PIN_REQUIRED')
+                    outage_module = load('cec-benchmark-outage.py', PINS['cec-benchmark-outage.py'])
+                    selected_plan = B.read_json(plan, 65536, True)
+                    executable, freezes = B.load_freezes(args, run, schedule['schema'], concurrent_plan=selected_plan)
+                result['freezes'] = freezes
                 result['plans'] = hashes
                 lab.atomic_json(directory / 'result.json', result)
                 accounting.phase = 'startup'
@@ -680,6 +981,16 @@ def execute(value, accounting):
                 result['signed_h2'] = S.signed_h2(run, items,
                     api_request=lambda address, body, until: h2_request(client, address, body, until))
                 owned = OwnedRun(run, held, items, accounting)
+                if selected_w07:
+                    daemon_cleanup = S.W07DaemonCleanup(run, held, items)
+                    generations = B.W07ExpectedGenerations(accounting, run_id=value['run_id'],
+                        mode=run.manifest['mode'], workload='W07', plan_version=selected_plan['schema'],
+                        original=[(item['native_record'], item['child']) for item in items],
+                        event_directory=S.DIRECTORY)
+                    owned.w07 = generations
+                    outage = outage_module.Outage(S, B, run, held, items, accounting, net_fds, user_fd,
+                        W07SignedHeads(run), cleanup=daemon_cleanup, event_observer=generations.accept_event,
+                        restart_observer=generations.bind_restart)
                 os.sched_setaffinity(0, B.DRIVER_CPUS)
                 py = S.PLAN['input']['tool_images']['python']
                 image = value['time_image']
@@ -698,6 +1009,9 @@ def execute(value, accounting):
                 generated_sha = B.sha(run.path / 'generated-public.json')
                 work_deadline = S.PLAN['work_deadline_ns'] - FINAL_WORK_RESERVE_NS
                 require(S.now_ns() + 60 * 10**9 < work_deadline, 'DRIVER_AND_FINAL_COLLECTION_BUDGET')
+                if selected_w07:
+                    w07 = W07Coordinator(owned, directory, selected_plan, freezes, launch, outage,
+                                         generations, work_deadline)
                 producer = P.Producer(directory / 'private', adapter=N, route_plan=S.PLAN['routes'],
                     binding_without_route=N.expected_binding(run, freezes, generated_sha),
                     processes=N.expected_processes(run.processes(), freezes['binary_sha256']),
@@ -712,20 +1026,29 @@ def execute(value, accounting):
                     {'freezes': freezes, 'generated_public_sha256': generated_sha,
                      'route_plan': S.PLAN['routes'], 'namespaces': namespaces},
                     network_hook=hook, launch_context=launch, driver_work_deadline_ns=work_deadline,
-                    storage_requester=client.sample_request, child_observer=owned.observe)
+                    storage_requester=client.sample_request, child_observer=owned.observe,
+                    **({'w07_hook':w07, 'plan_version':selected_plan['schema']} if selected_w07 else {}))
                 require(C.TERMINATION_REQUESTED is None, 'EXTERNAL_TERMINATION')
                 resource = B.read_json(directory / 'resources.json', B.MAX_RESOURCE_JSON, True)
                 require(resource['network_accounting']['status'] == 'COMPLETE', 'NETWORK_COUNTERS_INCOMPLETE')
                 hook.close()
+                if selected_w07:
+                    result['driver'] = B.validate_trace(directory, value['run_id'], value['manifest_sha256'],
+                        run.manifest['mode'], value['kind'], hashes['wrapper_sha256'],
+                        freezes['expected_trace_provenance'], w07=generations)
+                    w07.finish_measurement(resource, result['driver'])
+                    result['w07_fault_events'] = outage.restart(S.PLAN['work_deadline_ns'])
                 accounting.phase = 'replay'
                 result['verified_replay'] = run.verify()
                 if sequential:
                     result['driver'] = V.validate_trace(directory, run, hashes, freezes, B, J,
                                                         drain_validator=D)
                     result['status'] = sequential_exit(result['driver'], result['driver_exit_code'])
-                else:
+                elif not selected_w07:
                     result['driver'] = B.validate_trace(directory, value['run_id'], value['manifest_sha256'],
                         run.manifest['mode'], value['kind'], hashes['wrapper_sha256'], freezes['expected_trace_provenance'])
+                    result['status'] = 'PASS' if result['driver_exit_code'] == 0 else 'FAIL'
+                else:
                     result['status'] = 'PASS' if result['driver_exit_code'] == 0 else 'FAIL'
             except BaseException as error:
                 primary = error
@@ -746,6 +1069,8 @@ def execute(value, accounting):
                             result['cleanup_failure_codes'].append(checked_failure(error))
                             return None
                     attempt(S.begin_cleanup)
+                    if w07 is not None:
+                        attempt(w07.close)
                     if hook is not None:
                         attempt(lambda: hook.close(primary))
                     elif producer is not None:
@@ -762,7 +1087,11 @@ def execute(value, accounting):
                     if run is not None:
                         def stop_native():
                             nonlocal native_stopped
-                            S.daemon_stop(run, items, strict=primary is None)
+                            if daemon_cleanup is None:
+                                S.daemon_stop(run, items, strict=primary is None)
+                            else:
+                                result['w07_cleanup'] = daemon_cleanup.stop(items)
+                                require(result['w07_cleanup']['status'] == 'COMPLETE', 'W07_CLEANUP_INCOMPLETE')
                             native_stopped = True
                             result['stopped'] = {'status': 'STOPPED', 'process_records': len(items),
                                                  'history_preserved': True, 'already_stopped': False}
@@ -821,7 +1150,10 @@ def execute(value, accounting):
                     result.setdefault('failure_code', checked_failure(primary))
             try:
                 if result['status'] == 'PASS':
-                    accounting.require_primary_roles()
+                    if generations is None:
+                        accounting.require_primary_roles()
+                    else:
+                        accounting.require_primary_roles(w07=generations)
                 observed = accounting.finish()
             except BaseException as error:
                 primary = B.remember_failure(primary, error)
@@ -830,6 +1162,27 @@ def execute(value, accounting):
                 result['cleanup_failure_codes'].append('FINAL_ACCOUNTING_UNAVAILABLE')
                 lab.atomic_json(directory / 'result.json', result)
             else:
+                if generations is not None:
+                    try:
+                        projection = B.w07_generation_projection(generations)
+                        # Public exact event copies support an independent offline
+                        # join without exposing the private runtime directory.
+                        for entry in generations.events:
+                            event, digest = entry['event'], entry['sha256']
+                            raw = S.read(S.DIRECTORY / f'w07-fault-event-{event["sequence"]:02d}.json', 65536)
+                            require(S.sha(raw) == digest, 'W07_FINAL_EVENT_CHANGED')
+                            lab.write_new(directory / f'w07-fault-event-{event["sequence"]:02d}.json', raw)
+                        for name in ('w07-warmup-terminal.json', 'w07-measured-census.json',
+                                     'w07-measured-resources.json', 'fault-events.json'):
+                            lab.write_new(directory/name, S.read(S.DIRECTORY/name, 8*1024**2))
+                        B.validate_w07_generations(projection, run_id=value['run_id'], mode=result['mode'],
+                            lifecycle=observed, retained=result['owned_network_children'], event_directory=S.DIRECTORY)
+                        lab.write_new(directory/'w07-generations.json', lab.encoded(projection))
+                        result['w07_generations_sha256'] = B.sha(directory/'w07-generations.json')
+                    except BaseException as error:
+                        primary = B.remember_failure(primary, error)
+                        result['status'] = 'FAIL'
+                        result['cleanup_failure_codes'].append('W07_PUBLIC_PROJECTION_INCOMPLETE')
                 B.persist_final_accounting(lab, directory, result, observed)
         finalize()
     print(lab.encoded({'status': result['status'], 'run_id': value['run_id'],
