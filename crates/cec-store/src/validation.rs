@@ -132,3 +132,7 @@ impl Drop for Permit<'_> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "validation_tests.rs"]
+mod tests;
