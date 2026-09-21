@@ -1,0 +1,84 @@
+{
+  "historical_scope": {
+    "contract": "Preserve the original run02, path, byte and graph bindings; this directory is not a portable current-checkout runner.",
+    "operational_graph_source_count": 500,
+    "run": "ironwood-n4-api-ordinary-02"
+  },
+  "original_evidence_and_manifest_pins_changed": false,
+  "original_paths_retained": true,
+  "preservation_base": {
+    "commit": "36caf1925039366cbb9e7dd133b85667da391312",
+    "tracked_files": 505,
+    "tree": "ebdccbe63c731424da4eaa877821b16596a4f62f"
+  },
+  "proposal": {
+    "path": "/media/echo/WD4TB1/privacy_coin/cec-support/evidence/a4-final-integration-review-astra-20260921/EXTERNAL-SOURCE-PROPOSAL.json",
+    "sha256": "00e2c239f3707b81be2eee54c969f51610cf184854c5e8f0c8edae8e4441a7a9"
+  },
+  "purpose": "Historical public source preservation only; no activation, evidence repinning, or current-source qualification.",
+  "schema": "cec-api-ordinary02-preserved-source-v1",
+  "sources": [
+    {
+      "bytes": 12833,
+      "copy": "EXACT_BYTES",
+      "destination_path": "scripts/qualification/api-ordinary-02/create_api_plan.py",
+      "original_path": "/media/echo/WD4TB1/privacy_coin/cec_subagents/a4-api-plan-builder-astra-20260920/create_api_plan.py",
+      "sha256": "2f29b888c5560a94fec2b0f1865f2f2d745d728cb90dfe532e98a4d1a19d20a7",
+      "syntax": "PASS_AST_PARSE_NO_IMPORT"
+    },
+    {
+      "bytes": 7585,
+      "copy": "EXACT_BYTES",
+      "destination_path": "scripts/qualification/api-ordinary-02/test_create_api_plan.py",
+      "original_path": "/media/echo/WD4TB1/privacy_coin/cec_subagents/a4-api-plan-builder-astra-20260920/test_create_api_plan.py",
+      "sha256": "0e352ebb15dce23c88f06c2677cf7bf65c5b3ff7f085233aaae411d8a668dadd",
+      "syntax": "PASS_AST_PARSE_NO_IMPORT"
+    },
+    {
+      "bytes": 8473,
+      "copy": "EXACT_BYTES",
+      "destination_path": "scripts/qualification/api-ordinary-02/bootstrap-lifecycle-02.py",
+      "original_path": "/media/echo/WD4TB1/privacy_coin/cec_subagents/w05-artifact-closeout-astra-20260920/api-bootstrap/bootstrap-lifecycle-02.py",
+      "sha256": "57d7d8fafce9fdfecfe7aa248e97ffa96e0d3bbdff1d7cbe6cd5bee00ca4bff3",
+      "syntax": "PASS_AST_PARSE_NO_IMPORT"
+    },
+    {
+      "bytes": 7507,
+      "copy": "EXACT_BYTES",
+      "destination_path": "scripts/qualification/api-ordinary-02/test-bootstrap-lifecycle-02.py",
+      "original_path": "/media/echo/WD4TB1/privacy_coin/cec_subagents/w05-artifact-closeout-astra-20260920/api-bootstrap/test-bootstrap-lifecycle-02.py",
+      "sha256": "bba57674623efebc1f8bf2210b1226182c9b2e203f815c69be1887f82264a7df",
+      "syntax": "PASS_AST_PARSE_NO_IMPORT"
+    }
+  ],
+  "test_dependencies": {
+    "bootstrap_lifecycle_02": {
+      "additional_historical_siblings_not_copied": [
+        {
+          "name": "bootstrap-lifecycle.py",
+          "sha256": "cc5551b5bdd447e2506a26cb1d56673a0625c9b14d50996700ec587d80a6b321"
+        },
+        {
+          "name": "test-bootstrap-lifecycle.py",
+          "sha256": "7174c9bedde56f3a55f66ac41dc9a8169766a94bc2b946f28daae9c9e1ce7235"
+        }
+      ],
+      "sibling": "bootstrap-lifecycle-02.py"
+    },
+    "create_api_plan": {
+      "graph_path": "/media/echo/WD4TB1/privacy_coin/cec-support/evidence/a4-api-ordinary-harness-astra-20260920/actual-graph-plan.json",
+      "graph_source_count": 500,
+      "harness_path": "/media/echo/WD4TB1/privacy_coin/cec_subagents/a4-api-ordinary-harness-astra-20260920/scripts/cec-api-ordinary.py",
+      "harness_sha256": "8874f22178dd8d17e47668d8beb8a2bfa78ff1745b34c3acab7708d639022cc8",
+      "repository_root": "/media/echo/WD4TB1/privacy_coin/cec",
+      "sibling": "create_api_plan.py"
+    }
+  },
+  "validation": {
+    "behavioral_suites": "NOT_RUN",
+    "exact_bytes_and_ast_syntax": "PASS",
+    "module_imports": "NOT_RUN",
+    "native_execution": "NOT_RUN",
+    "reason": "Archival relocation; the behavioral suites retain historical external and sibling dependencies."
+  }
+}
