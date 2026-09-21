@@ -64,6 +64,19 @@ def checkpoint(height):
         'replay': {'state_hash_hex': '7' * 64, 'root_hex': '8' * 64, 'tree_size': 2, 'engine_block_hash_hex': '9' * 64}}
 
 
+def payment_backlog(state='complete'):
+    value = {'schema': 'cec-local-payment-backlog-v1', 'scope': 'local_retained_cec_payments',
+        'state': state, 'pending_total': 0, 'final_total': 0, 'pending_observed': 0,
+        'final_observed': 0, 'examined': 0, 'limit': 64, 'unavailable_reason': None}
+    if state == 'truncated':
+        value.update(pending_total=None, final_total=None, examined=64)
+    elif state in ('unavailable', 'not_applicable'):
+        value.update(pending_total=None, final_total=None, pending_observed=None, final_observed=None,
+            examined=None if state == 'unavailable' else 0,
+            unavailable_reason='STORAGE_FAILURE' if state == 'unavailable' else 'BFT_CONTROL_NO_CEC_FAST_PATH')
+    return value
+
+
 def ready_baseline():
     p = plan()
     for name in ('Cargo.lock', 'artifacts/crypto-lock.json', 'artifacts/crypto-profile.json', 'artifacts/abci-observer-lock.json'):
@@ -75,7 +88,8 @@ def ready_baseline():
     health = {'ready': True, 'height': 1, 'state_hash_hex': '7' * 64, 'config_hash_hex': manifest['config_hash_hex'],
         'profile_id_hex': p['profile_id_hex'], 'signing_halted': False, 'reserve_count': 0, 'reserve_budget': 100,
         'durable_sequence': 2, 'backlog': 0, 'verification_active': 0, 'verification_queued': 0,
-        'version': '0.1.0', 'version_hashes': hashes, 'disk': {'status': 'AVAILABLE'}, 'minimum_free_disk_bytes': 1}
+        'version': '0.1.0', 'version_hashes': hashes, 'disk': {'status': 'AVAILABLE'}, 'minimum_free_disk_bytes': 1,
+        'payment_backlog': payment_backlog()}
     status = {'schema': 'cec-lab-status-v0', 'run_id': p['run_id'], 'config_hash_hex': manifest['config_hash_hex'],
         'ready': True, 'nodes': [{'operator_id': row['operator_id'], 'processes': {'node': True, 'engine': True},
                                'health': copy.deepcopy(health)} for row in manifest['validators']]}
@@ -83,6 +97,143 @@ def ready_baseline():
 
 
 class PublicContracts(unittest.TestCase):
+    def test_payment_backlog_complete_counts_are_exact_local_observations(self):
+        for pending, final, examined in ((0, 0, 0), (2, 1, 7), (31, 33, 64)):
+            with self.subTest(pending=pending, final=final, examined=examined):
+                value = payment_backlog()
+                value.update(pending_total=pending, pending_observed=pending,
+                             final_total=final, final_observed=final, examined=examined)
+                self.assertIs(A.validate_payment_backlog(value), value)
+
+    def test_payment_backlog_truncation_preserves_unknown_totals(self):
+        for pending, final in ((0, 0), (7, 2), (64, 0)):
+            value = payment_backlog('truncated')
+            value.update(pending_observed=pending, final_observed=final)
+            before = copy.deepcopy(value)
+            self.assertIs(A.validate_payment_backlog(value), value)
+            self.assertEqual(value, before)
+            self.assertIsNone(value['pending_total'])
+            self.assertIsNone(value['final_total'])
+
+    def test_payment_backlog_unavailable_has_no_partial_counts(self):
+        for reason in ('SIGNING_HALTED', 'STORAGE_FAILURE', 'STORE_INTEGRITY_FAILURE'):
+            value = payment_backlog('unavailable'); value['unavailable_reason'] = reason
+            self.assertIs(A.validate_payment_backlog(value), value)
+            self.assertTrue(all(value[name] is None for name in
+                ('pending_total', 'final_total', 'pending_observed', 'final_observed', 'examined')))
+
+    def test_payment_backlog_bft_shape_is_not_cec_finality(self):
+        value = payment_backlog('not_applicable')
+        self.assertIs(A.validate_payment_backlog(value, mode='bft-control'), value)
+        with self.assertRaisesRegex(A.OrdinaryError, '^PAYMENT_BACKLOG_NOT_APPLICABLE$'):
+            A.validate_payment_backlog(value)
+        with self.assertRaisesRegex(A.OrdinaryError, '^PAYMENT_BACKLOG_OBSERVATION$'):
+            A.validate_payment_backlog(payment_backlog(), mode='bft-control')
+
+    def test_payment_backlog_requires_every_closed_field(self):
+        for name in payment_backlog():
+            value = payment_backlog(); value.pop(name)
+            with self.subTest(missing=name), self.assertRaisesRegex(A.OrdinaryError, '^PAYMENT_BACKLOG_FIELDS$'):
+                A.validate_payment_backlog(value)
+        value = payment_backlog(); value['extra_count'] = 0
+        with self.assertRaisesRegex(A.OrdinaryError, '^PAYMENT_BACKLOG_FIELDS$'):
+            A.validate_payment_backlog(value)
+
+    def test_payment_backlog_counts_require_integers_and_fixed_limit(self):
+        for name in ('pending_total', 'final_total', 'pending_observed', 'final_observed', 'examined', 'limit'):
+            for bad in (False, True, 0.0, '0', -1, 65):
+                value = payment_backlog(); value[name] = bad
+                with self.subTest(field=name, value=bad), self.assertRaises(A.OrdinaryError):
+                    A.validate_payment_backlog(value)
+        value = payment_backlog(); value['limit'] = 63
+        with self.assertRaisesRegex(A.OrdinaryError, '^PAYMENT_BACKLOG_LIMIT$'):
+            A.validate_payment_backlog(value)
+
+    def test_payment_backlog_complete_requires_matching_totals_and_population(self):
+        for updates, code in (({'pending_total': None}, 'PAYMENT_BACKLOG_EXACT_TOTALS'),
+                              ({'final_total': 1}, 'PAYMENT_BACKLOG_EXACT_TOTALS'),
+                              ({'pending_observed': None}, 'PAYMENT_BACKLOG_OBSERVATION'),
+                              ({'examined': None}, 'PAYMENT_BACKLOG_OBSERVATION'),
+                              ({'pending_total': 2, 'pending_observed': 2, 'examined': 1}, 'PAYMENT_BACKLOG_POPULATION')):
+            value = payment_backlog(); value.update(updates)
+            with self.subTest(updates=updates), self.assertRaisesRegex(A.OrdinaryError, '^' + code + '$'):
+                A.validate_payment_backlog(value)
+
+    def test_payment_backlog_truncated_does_not_claim_zero_total_or_short_scan(self):
+        for updates in ({'pending_total': 0}, {'final_total': 0}, {'examined': 63}):
+            value = payment_backlog('truncated'); value.update(updates)
+            with self.subTest(updates=updates), self.assertRaisesRegex(A.OrdinaryError, '^PAYMENT_BACKLOG_TRUNCATED_TOTALS$'):
+                A.validate_payment_backlog(value)
+        value = payment_backlog('truncated'); value.update(pending_observed=64, final_observed=1)
+        with self.assertRaisesRegex(A.OrdinaryError, '^PAYMENT_BACKLOG_POPULATION$'):
+            A.validate_payment_backlog(value)
+
+    def test_payment_backlog_unavailable_and_not_applicable_null_relationships(self):
+        for state in ('unavailable', 'not_applicable'):
+            for name in ('pending_total', 'final_total', 'pending_observed', 'final_observed'):
+                value = payment_backlog(state); value[name] = 0
+                with self.subTest(state=state, field=name), self.assertRaises(A.OrdinaryError):
+                    A.validate_payment_backlog(value, mode='bft-control' if state == 'not_applicable' else 'cec')
+        value = payment_backlog('unavailable'); value['examined'] = 0
+        with self.assertRaisesRegex(A.OrdinaryError, '^PAYMENT_BACKLOG_UNAVAILABLE$'):
+            A.validate_payment_backlog(value)
+        value = payment_backlog('not_applicable'); value['examined'] = None
+        with self.assertRaisesRegex(A.OrdinaryError, '^PAYMENT_BACKLOG_NOT_APPLICABLE$'):
+            A.validate_payment_backlog(value, mode='bft-control')
+
+    def test_payment_backlog_requires_fixed_context_state_and_reason(self):
+        for field, bad in (('schema', 'legacy'), ('scope', 'all_network_payments'), ('state', 'estimated')):
+            value = payment_backlog(); value[field] = bad
+            with self.subTest(field=field), self.assertRaises(A.OrdinaryError):
+                A.validate_payment_backlog(value)
+        for state, reason in (('complete', 'STORAGE_FAILURE'), ('truncated', 'STORAGE_FAILURE'),
+                              ('unavailable', None), ('unavailable', 'OTHER'),
+                              ('not_applicable', 'STORAGE_FAILURE')):
+            value = payment_backlog(state); value['unavailable_reason'] = reason
+            with self.subTest(state=state, reason=reason), self.assertRaises(A.OrdinaryError):
+                A.validate_payment_backlog(value, mode='bft-control' if state == 'not_applicable' else 'cec')
+
+    def test_captured_health_accepts_unknown_census_without_zero_substitution(self):
+        for state in ('truncated', 'unavailable'):
+            p, manifest, status = ready_baseline()
+            status['nodes'][0]['health']['payment_backlog'] = payment_backlog(state)
+            before = copy.deepcopy(status)
+            A.validate_baseline_status(status, manifest, p)
+            self.assertEqual(status, before)
+
+    def test_captured_health_requires_census_and_integer_collector_backlog(self):
+        p, manifest, status = ready_baseline()
+        status['nodes'][0]['health'].pop('payment_backlog')
+        with self.assertRaisesRegex(A.OrdinaryError, '^BASELINE_HEALTH_FIELDS$'):
+            A.validate_baseline_status(status, manifest, p)
+        p, manifest, status = ready_baseline(); status['nodes'][0]['health']['backlog'] = False
+        with self.assertRaisesRegex(A.OrdinaryError, '^COLLECTOR_BACKLOG_COUNT$'):
+            A.validate_baseline_status(status, manifest, p)
+
+    def test_health_census_halt_reason_matches_writer_flag(self):
+        _, _, status = ready_baseline(); health = status['nodes'][0]['health']
+        health['payment_backlog'] = payment_backlog('unavailable')
+        health['payment_backlog']['unavailable_reason'] = 'SIGNING_HALTED'
+        with self.assertRaisesRegex(A.OrdinaryError, '^PAYMENT_BACKLOG_HALT_JOIN$'):
+            A.validate_health_backlogs(health)
+        health['signing_halted'] = True
+        A.validate_health_backlogs(health)
+
+    def test_live_health_validates_census_and_keeps_collector_count_separate(self):
+        p, manifest, status = ready_baseline()
+        o = object.__new__(O); o.plan = p; o.run = types.SimpleNamespace(manifest=manifest)
+        o.saved_status = copy.deepcopy(status)
+        metrics = F.aggregate(); o.metric_contexts = [copy.deepcopy(metrics['storage']['context']) for _ in range(4)]
+        health = status['nodes'][0]['health']
+        health['payment_backlog'].update(pending_total=2, pending_observed=2, final_total=1, final_observed=1, examined=3)
+        o.success = lambda index, operation: copy.deepcopy(health if operation == 'get_health' else metrics)
+        values, _ = o.observations()
+        self.assertEqual(values[0]['backlog'], 0)
+        self.assertEqual(values[0]['payment_backlog']['pending_total'], 2)
+        health['payment_backlog']['pending_total'] = None
+        with self.assertRaisesRegex(A.OrdinaryError, '^PAYMENT_BACKLOG_EXACT_TOTALS$'):
+            o.observations()
+
     def test_captured_ready_baseline_validates_before_execution(self):
         p, manifest, status = ready_baseline()
         self.assertIs(A.validate_baseline_status(status, manifest, p), status)

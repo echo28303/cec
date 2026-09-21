@@ -1,4 +1,4 @@
-//! Public runtime provenance and filesystem capacity, with no private paths.
+//! Public runtime provenance, bounded backlog and filesystem capacity.
 use cec_api::{Code, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -45,6 +45,23 @@ pub fn provenance() -> Result<Value> {
         "native_observer_lock_sha256": hex::encode(Sha256::digest(include_bytes!("../../../artifacts/abci-observer-lock.json"))),
         "version": env!("CARGO_PKG_VERSION")
     }))
+}
+
+/// Aggregate local observations only. Unknown totals stay null, and a retained
+/// receipt is final before checkpointing, not necessarily wallet-spendable.
+pub fn payment_backlog(snapshot: cec_store::PaymentBacklogSnapshot) -> Value {
+    json!({
+        "schema": cec_store::PAYMENT_BACKLOG_SCHEMA,
+        "scope": cec_store::PAYMENT_BACKLOG_SCOPE,
+        "state": snapshot.state.code(),
+        "pending_total": snapshot.pending_total,
+        "final_total": snapshot.final_total,
+        "pending_observed": snapshot.pending_observed,
+        "final_observed": snapshot.final_observed,
+        "examined": snapshot.examined,
+        "limit": snapshot.limit,
+        "unavailable_reason": snapshot.unavailable_reason.map(|reason| reason.code()),
+    })
 }
 
 pub fn disk(path: &Path) -> Value {

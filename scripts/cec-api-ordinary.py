@@ -53,6 +53,54 @@ def integer(value, low, high, code):
     need(type(value) is int and low <= value <= high, code)
 
 
+def validate_payment_backlog(value, *, mode='cec'):
+    """Validate one local retained census; unknown totals never become zero."""
+    keys(value, ('schema', 'scope', 'state', 'pending_total', 'final_total',
+                 'pending_observed', 'final_observed', 'examined', 'limit',
+                 'unavailable_reason'), 'PAYMENT_BACKLOG_FIELDS')
+    need(value['schema'] == 'cec-local-payment-backlog-v1'
+         and value['scope'] == 'local_retained_cec_payments'
+         and mode in ('cec', 'bft-control'), 'PAYMENT_BACKLOG_CONTEXT')
+    integer(value['limit'], 64, 64, 'PAYMENT_BACKLOG_LIMIT')
+    counts = ('pending_total', 'final_total', 'pending_observed', 'final_observed')
+    for name in (*counts, 'examined'):
+        if value[name] is not None:
+            integer(value[name], 0, 64, 'PAYMENT_BACKLOG_COUNT')
+    state, reason = value['state'], value['unavailable_reason']
+    if state in ('complete', 'truncated'):
+        need(mode == 'cec' and reason is None
+             and all(value[name] is not None for name in ('pending_observed', 'final_observed', 'examined')),
+             'PAYMENT_BACKLOG_OBSERVATION')
+        need(value['pending_observed'] + value['final_observed'] <= value['examined'],
+             'PAYMENT_BACKLOG_POPULATION')
+        if state == 'complete':
+            need(value['pending_total'] == value['pending_observed']
+                 and value['final_total'] == value['final_observed'], 'PAYMENT_BACKLOG_EXACT_TOTALS')
+        else:
+            need(value['pending_total'] is None and value['final_total'] is None
+                 and value['examined'] == value['limit'], 'PAYMENT_BACKLOG_TRUNCATED_TOTALS')
+    elif state == 'unavailable':
+        need(all(value[name] is None for name in (*counts, 'examined'))
+             and reason in ('SIGNING_HALTED', 'STORAGE_FAILURE', 'STORE_INTEGRITY_FAILURE'),
+             'PAYMENT_BACKLOG_UNAVAILABLE')
+    elif state == 'not_applicable':
+        need(mode == 'bft-control' and all(value[name] is None for name in counts)
+             and value['examined'] == 0 and reason == 'BFT_CONTROL_NO_CEC_FAST_PATH',
+             'PAYMENT_BACKLOG_NOT_APPLICABLE')
+    else:
+        need(False, 'PAYMENT_BACKLOG_STATE')
+    return value
+
+
+def validate_health_backlogs(health):
+    # The old field remains the independent volatile collector count. It may
+    # overlap retained payments and must never be summed with the new census.
+    integer(health['backlog'], 0, (1 << 64) - 1, 'COLLECTOR_BACKLOG_COUNT')
+    value = validate_payment_backlog(health['payment_backlog'], mode='cec')
+    need((value['unavailable_reason'] == 'SIGNING_HALTED') == (health['signing_halted'] is True),
+         'PAYMENT_BACKLOG_HALT_JOIN')
+
+
 def hexid(value, size=64):
     need(type(value) is str and re.fullmatch('[0-9a-f]{' + str(size) + '}', value) is not None,
          'HEX_ID_ENCODING')
@@ -316,8 +364,10 @@ def validate_baseline_status(status, manifest, plan):
         need(type(health) is dict, 'BASELINE_CAPTURED_HEALTH_REQUIRED')
         keys(health, ('ready', 'height', 'state_hash_hex', 'config_hash_hex', 'profile_id_hex', 'signing_halted',
                       'reserve_count', 'reserve_budget', 'durable_sequence', 'backlog', 'verification_active',
-                      'verification_queued', 'version', 'version_hashes', 'disk', 'minimum_free_disk_bytes'),
+                      'verification_queued', 'version', 'version_hashes', 'disk', 'minimum_free_disk_bytes',
+                      'payment_backlog'),
              'BASELINE_HEALTH_FIELDS')
+        validate_health_backlogs(health)
         need(health['ready'] is True and health['signing_halted'] is False
              and health['config_hash_hex'] == manifest['config_hash_hex']
              and health['profile_id_hex'] == plan['profile_id_hex'], 'BASELINE_HEALTH_CONTEXT')
@@ -530,7 +580,9 @@ def ordinary_class(common):
                 value = self.success(index, 'get_health')
                 keys(value, ('ready', 'height', 'state_hash_hex', 'config_hash_hex', 'profile_id_hex', 'signing_halted',
                              'reserve_count', 'reserve_budget', 'durable_sequence', 'backlog', 'verification_active',
-                             'verification_queued', 'version', 'version_hashes', 'disk', 'minimum_free_disk_bytes'), 'HEALTH_FIELDS')
+                             'verification_queued', 'version', 'version_hashes', 'disk', 'minimum_free_disk_bytes',
+                             'payment_backlog'), 'HEALTH_FIELDS')
+                validate_health_backlogs(value)
                 need(value['version_hashes'] == self.saved_status['nodes'][index]['health']['version_hashes'], 'HEALTH_VERSION_HASHES')
                 need(value['ready'] is True and value['signing_halted'] is False and value['backlog'] == 0
                      and value['config_hash_hex'] == self.run.manifest['config_hash_hex']

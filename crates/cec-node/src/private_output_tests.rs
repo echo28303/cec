@@ -171,6 +171,114 @@ fn shape(value: &Value, fields: &[&str]) -> Check {
         "OUTPUT_FIELDS",
     )
 }
+const HEALTH_FIELDS: &[&str] = &[
+    "ready",
+    "height",
+    "state_hash_hex",
+    "config_hash_hex",
+    "profile_id_hex",
+    "signing_halted",
+    "reserve_count",
+    "reserve_budget",
+    "durable_sequence",
+    "backlog",
+    "payment_backlog",
+    "verification_active",
+    "verification_queued",
+    "version",
+    "version_hashes",
+    "disk",
+    "minimum_free_disk_bytes",
+];
+fn payment_backlog(value: &Value) -> Check {
+    shape(
+        value,
+        &[
+            "schema",
+            "scope",
+            "state",
+            "pending_total",
+            "final_total",
+            "pending_observed",
+            "final_observed",
+            "examined",
+            "limit",
+            "unavailable_reason",
+        ],
+    )?;
+    need(
+        value["schema"] == "cec-local-payment-backlog-v1"
+            && value["scope"] == "local_retained_cec_payments"
+            && value["limit"] == 64,
+        "PAYMENT_BACKLOG_IDENTITY",
+    )?;
+    let count = |name: &str| value[name].as_u64();
+    match value["state"].as_str() {
+        Some("complete") => {
+            let pending = count("pending_total").ok_or("PAYMENT_BACKLOG_COUNT")?;
+            let final_count = count("final_total").ok_or("PAYMENT_BACKLOG_COUNT")?;
+            let examined = count("examined").ok_or("PAYMENT_BACKLOG_COUNT")?;
+            need(
+                count("pending_observed") == Some(pending)
+                    && count("final_observed") == Some(final_count)
+                    && pending
+                        .checked_add(final_count)
+                        .is_some_and(|total| total <= examined)
+                    && examined <= 64
+                    && value["unavailable_reason"].is_null(),
+                "PAYMENT_BACKLOG_COMPLETE",
+            )
+        }
+        Some("truncated") => {
+            let pending = count("pending_observed").ok_or("PAYMENT_BACKLOG_COUNT")?;
+            let final_count = count("final_observed").ok_or("PAYMENT_BACKLOG_COUNT")?;
+            need(
+                value["pending_total"].is_null()
+                    && value["final_total"].is_null()
+                    && count("examined") == Some(64)
+                    && pending
+                        .checked_add(final_count)
+                        .is_some_and(|total| total <= 64)
+                    && value["unavailable_reason"].is_null(),
+                "PAYMENT_BACKLOG_TRUNCATED",
+            )
+        }
+        Some("unavailable") => need(
+            value["pending_total"].is_null()
+                && value["final_total"].is_null()
+                && value["pending_observed"].is_null()
+                && value["final_observed"].is_null()
+                && value["examined"].is_null()
+                && matches!(
+                    value["unavailable_reason"].as_str(),
+                    Some("SIGNING_HALTED" | "STORAGE_FAILURE" | "STORE_INTEGRITY_FAILURE")
+                ),
+            "PAYMENT_BACKLOG_UNAVAILABLE",
+        ),
+        Some("not_applicable") => need(
+            value["pending_total"].is_null()
+                && value["final_total"].is_null()
+                && value["pending_observed"].is_null()
+                && value["final_observed"].is_null()
+                && count("examined") == Some(0)
+                && value["unavailable_reason"] == "BFT_CONTROL_NO_CEC_FAST_PATH",
+            "PAYMENT_BACKLOG_BFT_SCOPE",
+        ),
+        _ => Err("PAYMENT_BACKLOG_STATE"),
+    }
+}
+fn complete_payment_backlog(value: &Value, pending: u64, final_count: u64, examined: u64) -> Check {
+    payment_backlog(value)?;
+    need(
+        value["state"] == "complete"
+            && value["pending_total"] == pending
+            && value["final_total"] == final_count
+            && value["pending_observed"] == pending
+            && value["final_observed"] == final_count
+            && value["examined"] == examined,
+        "PAYMENT_BACKLOG_LIFECYCLE",
+    )
+}
 async fn success(
     node: &Arc<Node>,
     scan: &mut Scan,
@@ -184,6 +292,9 @@ async fn success(
     let value = response.data.ok_or("EXPECTED_DATA")?;
     shape(&value, fields)?;
     Ok(value)
+}
+async fn get_health(node: &Arc<Node>, scan: &mut Scan) -> Check<Value> {
+    success(node, scan, Request::GetHealth, None, HEALTH_FIELDS).await
 }
 async fn error_response(node: &Arc<Node>, scan: &mut Scan, request: Request, code: Code) -> Check {
     let response = node.clone().api(request, None).await;
@@ -594,6 +705,8 @@ async fn run_case() -> Check {
         initial["status"] == "UNKNOWN" && initial["receipt_b64"].is_null(),
         "INITIAL_STATUS",
     )?;
+    let initial_health = get_health(&node, &mut scan).await?;
+    complete_payment_backlog(&initial_health["payment_backlog"], 0, 0, 0)?;
     // Operational hint regression on the real API and native parser. Mutating
     // an anchor does not create a valid proof: it must remain rejected, cause
     // no writer/queue change, and retain only one coalesced advisory root.
@@ -651,6 +764,9 @@ async fn run_case() -> Check {
             && checked(submitted.try_recv(), "QUEUED_BYTES")? == payment,
         "QUEUED_EXACT_BYTES",
     )?;
+    let reserve = vote(checked(writer.reserve(&payment), "DURABLE_RESERVE")?)?;
+    let pending_health = get_health(&node, &mut scan).await?;
+    complete_payment_backlog(&pending_health["payment_backlog"], 1, 0, 1)?;
     // The real one-member collector exercises reserve and publish diagnostics
     // with genuine checked votes. The fixture has no live transport or engine.
     checked(
@@ -687,7 +803,6 @@ async fn run_case() -> Check {
     )?;
     let context = ledger.context();
     let roster = descriptor.roster();
-    let reserve = vote(checked(writer.reserve(&payment), "DURABLE_RESERVE")?)?;
     let rc = checked(
         Certificate::collect(&context, roster, Phase::Reserve, tx, &[reserve]),
         "RC_VERIFY",
@@ -760,35 +875,12 @@ async fn run_case() -> Check {
             "ARTIFACT_EXACT_BYTES",
         )?;
     }
-    let health = success(
-        &node,
-        &mut scan,
-        Request::GetHealth,
-        None,
-        &[
-            "ready",
-            "height",
-            "state_hash_hex",
-            "config_hash_hex",
-            "profile_id_hex",
-            "signing_halted",
-            "reserve_count",
-            "reserve_budget",
-            "durable_sequence",
-            "backlog",
-            "verification_active",
-            "verification_queued",
-            "version",
-            "version_hashes",
-            "disk",
-            "minimum_free_disk_bytes",
-        ],
-    )
-    .await?;
+    let health = get_health(&node, &mut scan).await?;
     need(
         health["height"] == 0 && health["ready"] == true,
         "HEALTH_STATE",
     )?;
+    complete_payment_backlog(&health["payment_backlog"], 0, 1, 1)?;
     let before_metrics_head = checked(writer.committed_head(), "METRICS_HEAD_BEFORE")?;
     let before_metrics_sequence =
         checked(writer.status(), "METRICS_STATUS_BEFORE")?.durable_sequence;
@@ -1073,6 +1165,8 @@ async fn run_case() -> Check {
         included["status"] == "CHECKPOINTED" && included["checkpoint_height"] == 1,
         "APPLICATION_INCLUDED",
     )?;
+    let checkpointed_health = get_health(&node, &mut scan).await?;
+    complete_payment_backlog(&checkpointed_health["payment_backlog"], 0, 0, 1)?;
     let retry = success(
         &node,
         &mut scan,
@@ -1100,13 +1194,138 @@ async fn run_case() -> Check {
         "NO_PEER_TRAFFIC",
     )?;
     need(
-        scan.responses == 31 && started.elapsed().as_secs() < 180,
+        scan.responses == 34 && started.elapsed().as_secs() < 180,
         "CASE_BOUND",
     )?;
     println!(
-        "NODE_PRIVATE_OUTPUT_NATIVE_PASS proofs=2 response_bodies=31 admission_origin_cases=4 api_operations=9 unknown_anchor_rejections=2 coalesced_hint=1 unknown_anchor_admission=0 durable_receipt=1 actual_input_path=1 ovk_scopes=4 storage_samples=2 metrics_auth_rejections=2 metrics_reader_busy=1 metrics_durable_mutations=0 application_checkpoint=1 live_http=0 native_signed_blocks=0"
+        "NODE_PRIVATE_OUTPUT_NATIVE_PASS proofs=2 response_bodies=34 admission_origin_cases=4 api_operations=9 unknown_anchor_rejections=2 coalesced_hint=1 unknown_anchor_admission=0 durable_receipt=1 actual_input_path=1 ovk_scopes=4 payment_backlog_snapshots=4 payment_backlog_pending=1 payment_backlog_final=1 payment_backlog_checkpointed=1 storage_samples=2 metrics_auth_rejections=2 metrics_reader_busy=1 metrics_durable_mutations=0 application_checkpoint=1 live_http=0 native_signed_blocks=0"
     );
     Ok(())
+}
+
+#[test]
+fn payment_backlog_public_shape_contract() {
+    let backlog = |state: &str,
+                   pending_total: Value,
+                   final_total: Value,
+                   pending_observed: Value,
+                   final_observed: Value,
+                   examined: Value,
+                   unavailable_reason: Value| {
+        json!({
+            "schema":"cec-local-payment-backlog-v1",
+            "scope":"local_retained_cec_payments",
+            "state":state,
+            "pending_total":pending_total,
+            "final_total":final_total,
+            "pending_observed":pending_observed,
+            "final_observed":final_observed,
+            "examined":examined,
+            "limit":64,
+            "unavailable_reason":unavailable_reason,
+        })
+    };
+    for value in [
+        backlog(
+            "complete",
+            json!(2),
+            json!(1),
+            json!(2),
+            json!(1),
+            json!(7),
+            Value::Null,
+        ),
+        backlog(
+            "complete",
+            json!(0),
+            json!(0),
+            json!(0),
+            json!(0),
+            json!(64),
+            Value::Null,
+        ),
+        backlog(
+            "truncated",
+            Value::Null,
+            Value::Null,
+            json!(0),
+            json!(0),
+            json!(64),
+            Value::Null,
+        ),
+        backlog(
+            "unavailable",
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            json!("SIGNING_HALTED"),
+        ),
+        backlog(
+            "unavailable",
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            json!("STORAGE_FAILURE"),
+        ),
+        backlog(
+            "unavailable",
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            json!("STORE_INTEGRITY_FAILURE"),
+        ),
+        backlog(
+            "not_applicable",
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            json!(0),
+            json!("BFT_CONTROL_NO_CEC_FAST_PATH"),
+        ),
+    ] {
+        payment_backlog(&value).expect("approved aggregate shape");
+    }
+    let mut extra = backlog(
+        "complete",
+        json!(0),
+        json!(0),
+        json!(0),
+        json!(0),
+        json!(0),
+        Value::Null,
+    );
+    extra["payments"] = json!([]);
+    assert_eq!(payment_backlog(&extra), Err("OUTPUT_FIELDS"));
+    let unknown = backlog(
+        "unknown",
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    );
+    assert_eq!(payment_backlog(&unknown), Err("PAYMENT_BACKLOG_STATE"));
+    let over_limit = backlog(
+        "complete",
+        json!(0),
+        json!(0),
+        json!(0),
+        json!(0),
+        json!(65),
+        Value::Null,
+    );
+    assert_eq!(
+        payment_backlog(&over_limit),
+        Err("PAYMENT_BACKLOG_COMPLETE")
+    );
 }
 
 #[test]

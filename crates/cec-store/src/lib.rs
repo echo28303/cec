@@ -17,9 +17,11 @@ pub use storage_metrics::{
     StorageCounters, StorageMetric, StorageMetricUnavailable, StorageMetricsSnapshot,
 };
 pub use writer::{
-    ArtifactKind, CheckpointRecord, CommittedHead, DurableWriter, PendingCheckpointPage,
-    PendingPublicationPage, PendingVote, PublicationArtifact, VoteOutcome, WriterConfig,
-    WriterResourceLimits, WriterStatus,
+    ArtifactKind, CheckpointRecord, CommittedHead, DurableWriter, PAYMENT_BACKLOG_LIMIT,
+    PAYMENT_BACKLOG_SCHEMA, PAYMENT_BACKLOG_SCOPE, PaymentBacklogSnapshot, PaymentBacklogState,
+    PaymentBacklogUnavailable, PendingCheckpointPage, PendingPublicationPage, PendingVote,
+    PublicationArtifact, VoteOutcome, WriterConfig, WriterHealthSnapshot, WriterResourceLimits,
+    WriterStatus,
 };
 
 type DatabaseImage = std::collections::BTreeMap<(u8, Vec<u8>), Vec<u8>>;
@@ -102,6 +104,59 @@ fn options() -> Options {
 }
 
 impl Store {
+    /// Examine at most 64 retained transaction keys, including committed IDs.
+    /// No transaction or receipt values are read/copied by this census. RocksDB
+    /// can still read physical blocks containing values while navigating keys.
+    fn payment_backlog(
+        &self,
+        applied: &std::collections::BTreeMap<cec_core::Id, (u64, u32)>,
+    ) -> Result<PaymentBacklogSnapshot, StoreError> {
+        let tx = self.db.cf_handle("tx").ok_or(StoreError::Layout)?;
+        let receipts = self.db.cf_handle("receipts").ok_or(StoreError::Layout)?;
+        let mut iter = self.db.raw_iterator_cf(tx);
+        let mut receipt = self.db.raw_iterator_cf(receipts);
+        let (mut examined, mut pending, mut finalized) = (0, 0, 0);
+        iter.seek_to_first();
+        while iter.valid() && examined < PAYMENT_BACKLOG_LIMIT {
+            let id: cec_core::Id = iter
+                .key()
+                .ok_or(StoreError::Integrity)?
+                .try_into()
+                .map_err(|_| StoreError::Integrity)?;
+            examined += 1;
+            if !applied.contains_key(&id) {
+                receipt.seek(id);
+                let has_receipt = if receipt.valid() {
+                    let key = receipt.key().ok_or(StoreError::Integrity)?;
+                    if key.starts_with(&id) {
+                        if key.len() != 64 {
+                            return Err(StoreError::Integrity);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                // Exhaustion alone is not evidence of absence after an I/O error.
+                receipt.status()?;
+                if has_receipt {
+                    finalized += 1;
+                } else {
+                    pending += 1;
+                }
+            }
+            iter.next();
+        }
+        iter.status()?;
+        Ok(PaymentBacklogSnapshot::observed(
+            pending,
+            finalized,
+            examined,
+            iter.valid(),
+        ))
+    }
     fn receipt_page(
         &self,
         after: Option<cec_core::Id>,

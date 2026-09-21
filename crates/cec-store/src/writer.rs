@@ -103,6 +103,110 @@ pub struct WriterStatus {
     pub active_verifications: usize,
     pub queued_verifications: usize,
 }
+pub const PAYMENT_BACKLOG_SCHEMA: &str = "cec-local-payment-backlog-v1";
+pub const PAYMENT_BACKLOG_SCOPE: &str = "local_retained_cec_payments";
+pub const PAYMENT_BACKLOG_LIMIT: u64 = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaymentBacklogState {
+    Complete,
+    Truncated,
+    Unavailable,
+    NotApplicable,
+}
+impl PaymentBacklogState {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Truncated => "truncated",
+            Self::Unavailable => "unavailable",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaymentBacklogUnavailable {
+    SigningHalted,
+    StorageFailure,
+    StoreIntegrityFailure,
+    BftControlNoCecFastPath,
+}
+impl PaymentBacklogUnavailable {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::SigningHalted => "SIGNING_HALTED",
+            Self::StorageFailure => "STORAGE_FAILURE",
+            Self::StoreIntegrityFailure => "STORE_INTEGRITY_FAILURE",
+            Self::BftControlNoCecFastPath => "BFT_CONTROL_NO_CEC_FAST_PATH",
+        }
+    }
+}
+/// Local retained IDs only. Observations in a truncated prefix are lower bounds;
+/// totals are exact only when the entire retained transaction keyspace fits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaymentBacklogSnapshot {
+    pub state: PaymentBacklogState,
+    pub pending_total: Option<u64>,
+    pub final_total: Option<u64>,
+    pub pending_observed: Option<u64>,
+    pub final_observed: Option<u64>,
+    pub examined: Option<u64>,
+    pub limit: u64,
+    pub unavailable_reason: Option<PaymentBacklogUnavailable>,
+}
+impl PaymentBacklogSnapshot {
+    pub(crate) fn observed(pending: u64, finalized: u64, examined: u64, more: bool) -> Self {
+        Self {
+            state: if more {
+                PaymentBacklogState::Truncated
+            } else {
+                PaymentBacklogState::Complete
+            },
+            pending_total: (!more).then_some(pending),
+            final_total: (!more).then_some(finalized),
+            pending_observed: Some(pending),
+            final_observed: Some(finalized),
+            examined: Some(examined),
+            limit: PAYMENT_BACKLOG_LIMIT,
+            unavailable_reason: None,
+        }
+    }
+    fn unavailable(reason: PaymentBacklogUnavailable) -> Self {
+        Self {
+            state: PaymentBacklogState::Unavailable,
+            pending_total: None,
+            final_total: None,
+            pending_observed: None,
+            final_observed: None,
+            examined: None,
+            limit: PAYMENT_BACKLOG_LIMIT,
+            unavailable_reason: Some(reason),
+        }
+    }
+    fn not_applicable() -> Self {
+        Self {
+            state: PaymentBacklogState::NotApplicable,
+            examined: Some(0),
+            ..Self::unavailable(PaymentBacklogUnavailable::BftControlNoCecFastPath)
+        }
+    }
+    fn from_census(result: Result<Self, StoreError>) -> Self {
+        result.unwrap_or_else(|error| {
+            Self::unavailable(match error {
+                StoreError::Storage(_) => PaymentBacklogUnavailable::StorageFailure,
+                _ => PaymentBacklogUnavailable::StoreIntegrityFailure,
+            })
+        })
+    }
+}
+/// Head, durable writer status and retained-payment census share one writer lock.
+/// Verification counters are a separate live observation captured once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriterHealthSnapshot {
+    pub head: CommittedHead,
+    pub status: WriterStatus,
+    pub payment_backlog: PaymentBacklogSnapshot,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtifactKind {
     Payment,
@@ -1133,14 +1237,43 @@ impl DurableWriter {
     }
     pub fn status(&self) -> Result<WriterStatus, StoreError> {
         let g = self.lock()?;
+        self.status_locked(&g)
+    }
+    fn status_locked(&self, g: &Inner) -> Result<WriterStatus, StoreError> {
+        let (active_verifications, queued_verifications) = self.verification.stats()?;
         Ok(WriterStatus {
             reserve_count: g.state.local.reserve_count(),
             reserve_budget: g.state.local.budget(),
             signing_halted: g.failed || g.state.integrity_halt || g.state.local.halted(),
             durable_sequence: g.guard.committed_seq,
             resources: self.resources,
-            active_verifications: self.verification.stats()?.0,
-            queued_verifications: self.verification.stats()?.1,
+            active_verifications,
+            queued_verifications,
+        })
+    }
+    /// Read-only, bounded local census. A census failure affects its availability,
+    /// never signing authority, persistence, or the node's readiness decision.
+    pub fn health_snapshot(&self) -> Result<WriterHealthSnapshot, StoreError> {
+        let g = self.lock()?;
+        let status = self.status_locked(&g)?;
+        let ledger = &g.state.ledger;
+        let payment_backlog = if status.signing_halted {
+            PaymentBacklogSnapshot::unavailable(PaymentBacklogUnavailable::SigningHalted)
+        } else if ledger.descriptor().mode() != Mode::Cec {
+            PaymentBacklogSnapshot::not_applicable()
+        } else {
+            PaymentBacklogSnapshot::from_census(g.store.payment_backlog(ledger.applied()))
+        };
+        Ok(WriterHealthSnapshot {
+            head: CommittedHead {
+                height: ledger.height(),
+                state_hash: ledger.state_hash(),
+                root: ledger.root(),
+                tree_size: ledger.tree_size(),
+                history: ledger.history(),
+            },
+            status,
+            payment_backlog,
         })
     }
     /// Read-only, bounded storage accounting under the ordinary writer lock.
@@ -1523,3 +1656,7 @@ impl DurableWriter {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "backlog_tests.rs"]
+mod backlog_tests;
