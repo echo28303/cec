@@ -9,6 +9,8 @@ use std::sync::{
 
 mod barrier;
 mod records;
+mod release;
+mod w08;
 mod workers;
 use records::*;
 use workers::*;
@@ -61,6 +63,9 @@ fn present_offered_interval_ms<'de, D: serde::Deserializer<'de>>(
     u64::deserialize(deserializer).map(Some)
 }
 impl ConcurrentPlan {
+    fn is_w08(&self) -> bool {
+        self.schema == "cec-concurrent-load-plan-v4"
+    }
     fn is_v3(&self) -> bool {
         self.schema == "cec-concurrent-load-plan-v3"
     }
@@ -93,6 +98,19 @@ impl ConcurrentPlan {
             && self.history_poll_interval_ms == 1000
             && self.observer_roles == 2
             && self.retry_rounds == 2;
+        if self.is_w08() {
+            return require(
+                common
+                    && self.w07_barrier.is_none()
+                    && release::valid_schedule(
+                        self.measured_actions,
+                        self.arrival_interval_ms,
+                        self.offered_interval_ms,
+                        self.drain_seconds,
+                    ),
+                "W08_PLAN",
+            );
+        }
         if self.schema == "cec-concurrent-load-plan-v2" {
             return require(
                 common
@@ -247,6 +265,7 @@ struct Window {
     drain_ns: u64,
     calibration: bool,
     version: u8,
+    deadline_skew_ns: u64,
 }
 impl Window {
     fn new(start: u64) -> Result<Self> {
@@ -263,6 +282,15 @@ impl Window {
                 plan.measured_actions,
                 plan.arrival_interval_ms * 1_000_000,
                 plan.drain_seconds * 1_000_000_000,
+            );
+        }
+        if plan.is_w08() {
+            return Self::bounded_version(
+                start,
+                release::COUNT,
+                release::SPACING_NS,
+                release::DRAIN_NS,
+                4,
             );
         }
         Self::bounded(
@@ -307,7 +335,12 @@ impl Window {
         };
         require(
             (1..=count_limit).contains(&count)
-                && (1..=SPACING_NS).contains(&spacing_ns)
+                && (1..=if version == 4 {
+                    release::SPACING_NS
+                } else {
+                    SPACING_NS
+                })
+                    .contains(&spacing_ns)
                 && (1..=DRAIN_NS).contains(&drain_ns),
             if version == 3 {
                 "CONCURRENT_SUSTAINED_PLAN"
@@ -327,6 +360,7 @@ impl Window {
             drain_ns,
             calibration: version == 1,
             version,
+            deadline_skew_ns: 0,
         };
         window.census_deadline()?;
         Ok(window)
@@ -341,6 +375,8 @@ impl Window {
         Ok(self
             .scheduled(index)?
             .checked_add(ACTION_NS)
+            .ok_or(Failure("CLOCK_BOUND"))?
+            .checked_sub(self.deadline_skew_ns)
             .ok_or(Failure("CLOCK_BOUND"))?
             .min(self.stop))
     }
@@ -537,6 +573,7 @@ fn initial_setup(
     writer: &Writer,
     origin: Instant,
     plan: &ConcurrentPlan,
+    gate: Option<&w08::Gate>,
 ) -> Result<(Snapshot, BTreeMap<usize, Pending>)> {
     let setup_writer = Writer::new(&writer.directory.join("setup"))?;
     let mut trace = Trace {
@@ -576,7 +613,11 @@ fn initial_setup(
             .ok_or(Failure("CLOCK_BOUND"))?,
     );
     trace.actions[0].outcome = "RUNNING";
-    perform(run, &mut trace, &setup_writer, origin, 0)?;
+    if let Some(gate) = gate {
+        w08::warmup(run, &mut trace, &setup_writer, origin, gate)?;
+    } else {
+        perform(run, &mut trace, &setup_writer, origin, 0)?;
+    }
     trace.actions[0].finished_ns = Some(ns(origin));
     let warm_height = trace.actions[0]
         .checkpoint
@@ -679,22 +720,31 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
     let raw = Zeroizing::new(read(path, MAX_PLAN, true)?);
     let plan: ConcurrentPlan = checked(serde_json::from_slice(&raw), "CONCURRENT_PLAN_ENCODING")?;
     plan.shape()?;
+    // Python admission authenticates the qualified build graph; native plan,
+    // run and typed gate checks below remain independently mandatory.
     let run = Run::load(&plan.reference_plan_file)?;
     inside(&run.plan.run_directory, path, true)?;
     plan.validate(&run)?;
     let writer = Writer::new(&run.plan.output_directory)?;
-    let (initial, prepared) = match initial_setup(&run, &writer, origin, &plan) {
+    let gate = if plan.is_w08() {
+        Some(w08::Gate::open(&run, &plan, origin)?)
+    } else {
+        None
+    };
+    let (initial, prepared) = match initial_setup(&run, &writer, origin, &plan, gate.as_ref()) {
         Ok(value) => value,
         Err(error) => {
+            let cleanup_error = gate.as_ref().and_then(|gate| gate.cancel_all().err());
             save_json(
                 &writer.directory,
                 "failure.json",
-                &json!({"schema":"cec-concurrent-load-failure-v1","state":"FAIL","phase":"setup","code":error.0}),
+                &json!({"schema":"cec-concurrent-load-failure-v1","state":"FAIL","phase":"setup","code":error.0,
+                    "cleanup_error":cleanup_error.map(|e|e.0)}),
             )?;
             return Err(error);
         }
     };
-    let clock_bridge = if plan.is_v3() {
+    let clock_bridge = if plan.is_v3() || plan.is_w08() {
         Some(ClockBridge::capture(origin)?)
     } else {
         None
@@ -725,7 +775,10 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
     } else {
         None
     };
-    let window = if let Some(release) = &released {
+    let w08_session = gate.map(|gate| gate.arm(&writer, origin)).transpose()?;
+    let window = if let Some(session) = &w08_session {
+        session.window(&plan)?
+    } else if let Some(release) = &released {
         release.window(&plan)?
     } else {
         Window::from_plan(
@@ -738,6 +791,9 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
     let mut reducer = Reducer::new(&run, &plan, &sha(&raw), window, &initial, clock_bridge)?;
     if let Some(release) = released {
         reducer.set_w07_release(release)?;
+    }
+    if let Some(session) = &w08_session {
+        reducer.set_w08_context(session.context())?;
     }
     save_json(&writer.directory, "trace.json", &reducer)?;
     let (events_tx, events_rx) = mpsc::sync_channel(EVENT_QUEUE);
@@ -772,6 +828,7 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
         let cancelled = &cancelled;
         let observation_done = &observation_done;
         let complete = &complete;
+        let w08_session = w08_session.as_ref();
         let mut js = journals.into_iter();
         let scheduler_journal = js.next().ok_or(Failure("JOURNAL_COUNT"))?;
         let issuer_journal = js.next().ok_or(Failure("JOURNAL_COUNT"))?;
@@ -780,23 +837,43 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
         let jobs = [
             scope.spawn(move || {
                 role_run(scheduler_journal, |j| {
-                    schedule(j, arrivals_tx, window, origin, cancelled)
+                    if let Some(session) = w08_session {
+                        w08::schedule(session, j, arrivals_tx, window, origin, cancelled)
+                    } else {
+                        schedule(j, arrivals_tx, window, origin, cancelled)
+                    }
                 })
             }),
             scope.spawn(move || {
                 role_run(issuer_journal, |j| {
-                    issue(
-                        run,
-                        plan,
-                        j,
-                        arrivals_rx,
-                        pending_tx,
-                        prepared,
-                        window,
-                        origin,
-                        cancelled,
-                        complete,
-                    )
+                    if let Some(session) = w08_session {
+                        w08::issue(
+                            run,
+                            plan,
+                            session,
+                            j,
+                            arrivals_rx,
+                            pending_tx,
+                            prepared,
+                            window,
+                            origin,
+                            cancelled,
+                            complete,
+                        )
+                    } else {
+                        issue(
+                            run,
+                            plan,
+                            j,
+                            arrivals_rx,
+                            pending_tx,
+                            prepared,
+                            window,
+                            origin,
+                            cancelled,
+                            complete,
+                        )
+                    }
                 })
             }),
             scope.spawn(move || {

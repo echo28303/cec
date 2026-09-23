@@ -32,7 +32,7 @@ if len(_PROJECT_PARENTS) != 1:
 PROJECT_PARENT = _PROJECT_PARENTS[0]
 SUPPORT = PROJECT_PARENT / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', '4e87aa66f6f4739cc187de564f7554703534a5ea23d5053fedecfba3f3d8e5d3'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', 'e58d3313a78e0c465120a3b532581d3d6b98c9bb8ac838f4edf322a6e57e4717'),
     'network': ('scripts/cec-bench-network.py', '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec'),
     'summary': ('scripts/cec-benchmark-summary.py', '4ea8e0935b0580beafc7280418241ee4be784abbf7f370e5eecd98f3458ecae2'),
     'load_summary': ('scripts/cec-load-summary.py', '04cbf612d8bf82986418025c37bae3db6fbc1a86f72e9a96c96fb6ea0f0f501c'),
@@ -137,6 +137,7 @@ NOT_READY FAST_PATH_DISABLED LOCAL_AUTH_REQUIRED
 DIAGNOSTIC_CLASSIFICATIONS = frozenset(
     ('NONE', 'VERIFIED_FIXED_CODE', 'REDACTED_UNRECOGNIZED', 'MISSING_FIXED_CODE'))
 ROLES = ('scheduler', 'issuer', 'history', 'recipient')
+NS = 1_000_000_000
 PAYLOADS = {'benchmark-result.json', 'companion.json', 'identity.json', 'experiment-report.md',
             'trace.json', 'setup.json', 'resources.json', *(role + '.jsonl' for role in ROLES)}
 SEQUENTIAL_PAYLOADS = {'benchmark-result.json', 'companion.json', 'identity.json',
@@ -198,7 +199,7 @@ LIMITATIONS = [
 def experiment_version(trace):
     version = trace.get('source_schema', trace.get('schema'))
     require(version in ('cec-concurrent-load-trace-v1', 'cec-concurrent-load-trace-v2',
-                        'cec-concurrent-load-trace-v3'), 'CONCURRENT_TRACE_VERSION')
+                        'cec-concurrent-load-trace-v3', 'cec-concurrent-load-trace-v4'), 'CONCURRENT_TRACE_VERSION')
     return version
 
 
@@ -211,6 +212,8 @@ def experiment_limitations(trace):
     values[5] = 'Raw nearest-rank transaction quantiles are descriptive; small-sample tails may be maxima. Repeated observer turns are not independent payment samples.'
     values[-1] = 'Candidate preparation performs no secret scan. Combined export checks actual non-wallet secrets; all declared wallet-derived scan groups remain mandatory and separate.'
     values.append('After the eligible observation cutoff, the recipient waits at most120 additional seconds for issuer census handoff. An already-running genuine CLI may finish or dispatch HTTP late; those clocks are retained and censored. No new queued send, retry or recipient work is started during this wait. Whole-driver resources include this closeout; the outer driver watchdog still bounds a stuck synchronous command.')
+    if experiment_version(trace) == 'cec-concurrent-load-trace-v4':
+        values.append('W08 uses six independent measured recipients, three acquisition slots and a30-second valid-byte hold. Policy slot occupancy is distinct from actual local work. CEC publication intents are not calls; observed invocation clocks are not first-wire-byte timestamps. Node return observations never replace owned PID and wait4 closure. Genuine preparation is reported separately from ordinary submission.')
     if experiment_version(trace) == 'cec-concurrent-load-trace-v3':
         values[0] = ('Predeclared W05 open-loop probe: one excluded warmup and60 measured offers at500ms spacing, '
             'with a20-second steady classification window and120-second drain. A collected or unsaturated run alone is not an A5 verdict.')
@@ -245,7 +248,33 @@ def label(value, choices):
     return value
 
 
-def command(value):
+def w08_preparation(value):
+    keys(value, ('schema', 'action', 'scope', 'started_ns', 'finished_ns', 'scan', 'offsets_ns', 'tx_id_hex', 'error'))
+    require(value['schema'] == 'cec-w08-native-preparation-observation-v1'
+            and value['scope'] == 'genuine wallet preparation and signed scan, not a CLI send or HTTP submission',
+            'W08_PREPARATION_SCOPE')
+    index = integer(value['action'], 6)
+    begin, finish = integer(value['started_ns']), integer(value['finished_ns'])
+    require(begin <= finish, 'W08_PREPARATION_CLOCK')
+    offsets = H.offsets(value['offsets_ns'], L.WALLET_STAGES)
+    require(all(at is None or begin <= at <= finish for at in offsets.values()), 'W08_PREPARATION_OFFSETS')
+    for first, last in H.PRIMITIVES.values():
+        require(offsets[first] is None or offsets[last] is None or offsets[first] <= offsets[last],
+                'W08_PREPARATION_STAGE_ORDER')
+    tx = digest_value(value['tx_id_hex'], nullable=True)
+    scan = command(value['scan'])
+    require(scan['command'] == 'scan' and begin <= scan['offsets_ns']['command_started']
+            <= scan['offsets_ns']['command_finished'] <= finish, 'W08_PREPARATION_SCAN')
+    require(value['error'] is None or type(value['error']) is str and re.fullmatch('[A-Z][A-Z0-9_]{0,127}', value['error']),
+            'W08_PREPARATION_ERROR')
+    return {'schema': 'cec-w08-sanitized-preparation-v1', 'action': index, 'scope': value['scope'],
+        'started_ns': begin, 'finished_ns': finish, 'scan': scan, 'offsets_ns': offsets,
+        'tx_id_hex': tx, 'error_recorded': value['error'] is not None}
+
+
+def command(value, *, w08=False):
+    if w08 and value.get('schema') == 'cec-w08-native-preparation-observation-v1':
+        return w08_preparation(value)
     H.validate_command(value)
     error = value['error_code']
     require(not value['succeeded'] or error is None, 'COMMAND_SUCCESS_ERROR_MISMATCH')
@@ -278,12 +307,20 @@ def command(value):
     }
 
 
-def safe_actions(actions):
+def safe_actions(actions, *, w08=False):
     """Retain the existing sequential projection plus bounded commands."""
-    projected = H.safe_actions(actions)
+    if w08:
+        projected = [{key: row[key] for key in ('sample', 'depends_on', 'started_ns', 'deadline_ns', 'finished_ns',
+            'outcome', 'tx_id_hex', 'attempted', 'exact_retries', 'poll_count', 'in_flight_command', 'offsets_ns',
+            'artifact_sha256', 'artifact_bytes', 'checkpoint')} | {'failure_recorded': row['failure_code'] is not None,
+            'polls': row['polls'], 'censored_stages': [key for key, at in row['offsets_ns'].items()
+                if at is not None and row['deadline_ns'] is not None and at > row['deadline_ns']]}
+            for row in actions]
+    else:
+        projected = H.safe_actions(actions)
     require(len(projected) == len(actions), 'SAFE_ACTION_CENSUS')
     for source, target in zip(actions, projected, strict=True):
-        target['commands'] = [command(item) for item in sequence(source['commands'], 8)]
+        target['commands'] = [command(item, w08=w08) for item in sequence(source['commands'], 400 if w08 else 8)]
     return projected
 
 
@@ -353,12 +390,12 @@ def action(value, mode, population=12, *, version=2):
         result[key] = integer(value[key], nullable=key not in {'index', 'scheduled_ns', 'deadline_ns'})
     result.update(command_in_flight=boolean(value['command_in_flight']), tx_id_hex=digest_value(value['tx_id_hex'], nullable=True),
         enqueue_bracket=bracket(value['enqueue_bracket']), observation_enqueue_bracket=bracket(value['observation_enqueue_bracket']),
-        commands=[command(item) for item in sequence(value['commands'], 1)],
+        commands=[command(item, w08=version == 4) for item in sequence(value['commands'], 1)],
         prepared=None if value['prepared'] is None else artifact(value['prepared'], True),
         outcome=label(value['outcome'], OUTCOMES), failure_code=code(value['failure_code']),
         checkpoint=checkpoint(value['checkpoint']), phases=[phase(item) for item in sequence(value['phases'], 2048)])
     keys(value['http'], (), ('0', '1', '2')); keys(value['direct_http_intents'], (), ('0', '1', '2'))
-    result['http'] = {key: http(item, incomplete=version == 3) for key, item in value['http'].items()}
+    result['http'] = {key: http(item, incomplete=version in (3, 4)) for key, item in value['http'].items()}
     result['direct_http_intents'] = {key: integer(item) for key, item in value['direct_http_intents'].items()}
     keys(value['marks'], (), H.OBS)
     result['marks'] = {key: integer(item) for key, item in value['marks'].items()}
@@ -390,6 +427,14 @@ def journal_record(value, population=12, *, version=2):
     keys(value, ('role', 'sequence', 'recorded_ns', 'event'))
     role = label(value['role'], ROLES)
     event = value['event']; kind = event.get('event')
+    if version == 4 and kind == 'w08':
+        keys(event, ('event', 'observation'))
+        observation = w08_observation(event['observation'])
+        owner = ('scheduler' if observation['kind'] in {'intent', 'persisted'} and observation['operation'] == 'offer'
+                 else 'recipient' if observation['kind'] == 'recipient_closeout' else 'issuer')
+        require(role == owner, 'W08_JOURNAL_OWNER')
+        return {'role': role, 'sequence': integer(value['sequence']), 'recorded_ns': integer(value['recorded_ns']),
+                'event': {'event': 'w08', 'observation': observation}}
     fields = {
         'offered': ('index', 'scheduled_ns'), 'enqueued': ('index', 'started_ns', 'finished_ns', 'accepted'),
         'dequeued': ('index',), 'command_started': ('index',),
@@ -436,9 +481,9 @@ def journal_record(value, population=12, *, version=2):
         elif key == 'accepted':
             out[key] = boolean(item)
         elif key == 'timings':
-            out[key] = command(item)
+            out[key] = command(item, w08=version == 4)
         elif key in {'http', 'observation'}:
-            out[key] = None if item is None and key == 'http' else http(item, incomplete=version == 3)
+            out[key] = None if item is None and key == 'http' else http(item, incomplete=version in (3, 4))
         elif key == 'evidence':
             out[key] = checkpoint(item)
         else:
@@ -549,12 +594,83 @@ def clock_bridge(value):
     return result
 
 
+def w08_setup_action(value, trace, slot):
+    """Validate the new preparation prefix and the unchanged genuine CLI tail."""
+    keys(value, ('sample', 'depends_on', 'started_ns', 'deadline_ns', 'finished_ns', 'outcome', 'failure_code',
+        'tx_id_hex', 'attempted', 'exact_retries', 'poll_count', 'in_flight_command', 'offsets_ns', 'commands',
+        'polls', 'artifact_sha256', 'artifact_bytes', 'checkpoint'))
+    require(value['sample'] == 'warmup' and value['depends_on'] is None and value['outcome'] == 'PASS'
+            and value['failure_code'] is None and value['attempted'] is True
+            and value['in_flight_command'] is None, 'W08_COMPLETE_WARMUP')
+    begin, deadline, finish = [integer(value[name]) for name in ('started_ns', 'deadline_ns', 'finished_ns')]
+    require(begin <= finish <= deadline and finish <= trace['arrival_start_ns'], 'W08_WARMUP_CLOCK')
+    bridge = S.w08_bridge(trace['w08_context']['clock_bridge'])
+    keys(slot, ('schema', 'context_sha256', 'action', 'scheduled_mono_ns', 'deadline_mono_ns', 'admitted_mono_ns'))
+    require(type(slot['action']) is int and slot['action'] == 0
+            and integer(slot['scheduled_mono_ns']) <= integer(slot['admitted_mono_ns']) < integer(slot['deadline_mono_ns'])
+            and slot['deadline_mono_ns'] == slot['scheduled_mono_ns'] + 120 * NS, 'W08_WARMUP_SLOT_BOUND')
+    if trace['mode'] == 'cec':
+        S.w08_node_record(slot, 'slot')
+        require(slot['context_sha256'] == trace['w08_context']['node_context_sha256'], 'W08_WARMUP_GATE_CONTEXT')
+    else:
+        require(slot['schema'] == 'cec-w08-driver-warmup-slot-v1' and slot['context_sha256'] == '', 'W08_CONTROL_WARMUP_SLOT')
+    slot_lower = slot['scheduled_mono_ns'] - bridge['monotonic_after_ns'] + bridge['rust_relative_marker_ns']
+    require(slot_lower >= 0 and deadline == slot_lower + 120 * NS, 'W08_WARMUP_CONSERVATIVE_CUTOFF')
+    digest_value(value['tx_id_hex']); integer(value['exact_retries'], 2); integer(value['poll_count'], 120)
+    commands = sequence(value['commands'], 400)
+    require(len(commands) >= 2, 'W08_WARMUP_PREPARATION_AND_SUBMISSION')
+    prepared = w08_preparation(commands[0])
+    require(prepared['action'] == 0 and not prepared['error_recorded']
+            and prepared['tx_id_hex'] == value['tx_id_hex']
+            and max(begin, slot_lower) <= prepared['started_ns'] <= prepared['finished_ns'] <= finish,
+            'W08_WARMUP_PREPARATION')
+    offsets = H.offsets(value['offsets_ns'], H.OBS)
+    require(offsets['dependent_input_consumption_verified'] is None
+            and all(at is None or begin <= at <= finish for at in offsets.values()), 'W08_WARMUP_OFFSETS')
+    pending = offsets['pending_journal_complete']
+    require(pending is None or pending == prepared['offsets_ns']['wallet_journal_sync_complete'],
+            'W08_PREPARATION_DURABILITY_CLOCK')
+    previous = prepared['finished_ns']
+    ordinary = []
+    for source in commands[1:]:
+        row = command(source); ordinary.append(row)
+        require(row['command'] != 'send' and previous <= row['offsets_ns']['command_started']
+                <= row['offsets_ns']['command_finished'] <= finish
+                and row['tx_id_hex'] in (None, value['tx_id_hex']), 'W08_WARMUP_CLI_TAIL')
+        previous = row['offsets_ns']['command_finished']
+    require(any(row['command'] == 'retry' and row['offsets_ns']['submit_request_started'] is not None for row in ordinary),
+            'W08_WARMUP_GENUINE_SUBMISSION')
+    # The common checker owns polling/artifact/native/checkpoint obligations.
+    # Its tail interval starts at the authenticated conservative slot bound,
+    # not the earlier setup marker. This is a validation bound, not a newly
+    # observed timestamp. Original source/projection clocks remain untouched.
+    view = copy.deepcopy(value)
+    view['commands'] = commands[1:]
+    view['offsets_ns']['pending_journal_complete'] = None
+    view['started_ns'] = max(begin, slot_lower)
+    L.action_check(view, 0, trace['mode'], trace['kind'])
+
+
+def w08_observation(value):
+    S.validate_w08_observation(value)
+    result = copy.deepcopy(value)
+    if value['kind'] == 'node':
+        result['event']['code_recorded'] = result['event'].pop('code') is not None
+    elif value['kind'] == 'policy':
+        for action in result['actions']:
+            action['cancel_recorded'] = action.pop('cancel_reason') is not None
+            for attempt in action['attempts']:
+                attempt['error_recorded'] = attempt.pop('error') is not None
+    return result
+
+
 def setup_projection(value, trace, *, w07=None):
     population = len(trace['actions'])
     version = experiment_version(trace)
     require(1 <= population <= (61 if version == 'cec-concurrent-load-trace-v3' else 15), 'SETUP_POPULATION')
     if version == 'cec-concurrent-load-trace-v3':
         return setup_projection_v3(value, trace, w07=w07)
+    selected_w08 = version == 'cec-concurrent-load-trace-v4'
     keys(value, ('schema', 'state', 'clock', 'run_id', 'run_manifest_sha256', 'mode', 'provenance', 'bounds',
                  'setup_commands', 'initial_empty_wallet_checks', 'actions', 'summary'))
     require(value['schema'] == 'cec-concurrent-load-setup-v1' and value['state'] == 'PASS'
@@ -567,19 +683,55 @@ def setup_projection(value, trace, *, w07=None):
         ('executing_binary_sha256', 'embedded_source_sha256', 'compiler_and_features')}, 'SETUP_BUILD_IDENTITY')
     actions = sequence(value['actions'], population + 1)
     require(len(actions) == population + 1 and actions[0]['outcome'] == 'PASS', 'WARMUP_REQUIRED')
+    if selected_w08:
+        slots = [row.get('slot') for row in sequence(value['setup_commands'], 40) if row.get('kind') == 'w08_warmup_slot']
+        require(len(slots) == 1, 'W08_WARMUP_SLOT_ONCE')
     for index, item in enumerate(actions):
-        L.action_check(item, index, trace['mode'], trace['kind'])
+        if selected_w08 and index == 0:
+            w08_setup_action(item, trace, slots[0])
+        else:
+            L.action_check(item, index, trace['mode'], trace['kind'])
         require(index == 0 or item['outcome'] == 'NOT_STARTED', 'SETUP_MEASURED_ACTION')
-    rows, prepared = [], []
+    rows, prepared, warmup_events = [], [], []
     for item in sequence(value['setup_commands'], 40):
-        if item.get('kind') == 'genuine_pregeneration':
+        if selected_w08 and item.get('kind') == 'w08_warmup_offer_intent':
+            keys(item, ('kind', 'recorded_ns'))
+            require(not warmup_events and integer(item['recorded_ns']) <= trace['arrival_start_ns'], 'W08_WARMUP_OFFER')
+            warmup_events.append(dict(item))
+        elif selected_w08 and item.get('kind') == 'w08_warmup_slot':
+            keys(item, ('kind', 'slot'))
+            require(len(warmup_events) == 1, 'W08_WARMUP_SLOT_ORDER')
+            slot = item['slot']
+            if trace['mode'] == 'cec':
+                S.w08_node_record(slot, 'slot')
+                require(slot['context_sha256'] == trace['w08_context']['node_context_sha256'], 'W08_WARMUP_GATE_CONTEXT')
+            else:
+                keys(slot, ('schema', 'context_sha256', 'action', 'scheduled_mono_ns', 'deadline_mono_ns', 'admitted_mono_ns'))
+                require(slot['schema'] == 'cec-w08-driver-warmup-slot-v1' and slot['context_sha256'] == ''
+                        and integer(slot['scheduled_mono_ns']) == integer(slot['admitted_mono_ns'])
+                        and integer(slot['deadline_mono_ns']) == slot['scheduled_mono_ns'] + 120 * NS, 'W08_CONTROL_WARMUP_SLOT')
+            require(type(slot['action']) is int and slot['action'] == 0, 'W08_WARMUP_SLOT_INDEX')
+            warmup_events.append(copy.deepcopy(item))
+        elif item.get('kind') == 'genuine_pregeneration':
             keys(item, ('kind', 'action', 'timings', 'scope'))
             require(trace['kind'] == 'consensus_only' and item['scope'] == 'native proof and durable bytes before arrivals, consensus-only preparation', 'PREGENERATION_CLASS')
             index = integer(item['action'], population)
             require(index == len(prepared) + 1, 'PREGENERATION_POPULATION')
             timing = keys(item['timings'], ('schema', 'clock', 'tx_id_hex', 'offsets_ns'))
-            require(timing['schema'] == 'cec-wallet-preparation-timings-v1' and timing['clock'] == 'shared-process-monotonic-offsets'
-                    and digest_value(timing['tx_id_hex']) == trace['actions'][index - 1]['tx_id_hex'], 'PREGENERATION_IDENTITY')
+            setup_tx = digest_value(timing['tx_id_hex'])
+            require(timing['schema'] == 'cec-wallet-preparation-timings-v1'
+                    and timing['clock'] == 'shared-process-monotonic-offsets', 'PREGENERATION_IDENTITY')
+            measured = trace['actions'][index - 1]
+            if selected_w08 and measured['tx_id_hex'] is None:
+                # Pre-generation precedes slot acquisition. Expiry can leave a
+                # genuine setup payment unused, with no measured preparation or
+                # submission. Retain both observations without inventing an ID.
+                require(measured.get('outcome') == 'NOT_DISPATCHED_BEFORE_DEADLINE'
+                        and 'prepared' in measured and measured['prepared'] is None
+                        and measured.get('http') == {} and measured.get('direct_http_intents') == {},
+                        'PREGENERATION_UNUSED_ACTION')
+            else:
+                require(setup_tx == measured['tx_id_hex'], 'PREGENERATION_IDENTITY')
             offsets = H.offsets(timing['offsets_ns'], L.WALLET_STAGES)
             require(all(at is not None and at < trace['arrival_start_ns'] for at in offsets.values()), 'PREGENERATION_BEFORE_ARRIVALS')
             for first, last in H.PRIMITIVES.values():
@@ -588,9 +740,12 @@ def setup_projection(value, trace, *, w07=None):
         else:
             rows.append(command(item))
     require(len(prepared) == (population if trace['kind'] == 'consensus_only' else 0), 'PREGENERATION_POPULATION')
-    return {'schema': 'cec-concurrent-sanitized-setup-v2', 'clock': value['clock'], 'warmup_actions': safe_actions(actions[:1]),
+    require(not selected_w08 or len(warmup_events) == 2, 'W08_WARMUP_RENDEZVOUS')
+    return {'schema': 'cec-w08-sanitized-setup-v1' if selected_w08 else 'cec-concurrent-sanitized-setup-v2',
+        'clock': value['clock'], 'warmup_actions': safe_actions(actions[:1], w08=selected_w08),
         'unstarted_measured_count': population, 'initial_empty_recipient_count': population + 1, 'setup_commands': rows,
-        'consensus_only_preparation': prepared, 'scope': 'Excluded from measured arrivals; no addresses, amounts or request/config paths.'}
+        'consensus_only_preparation': prepared, **({'w08_warmup': warmup_events} if selected_w08 else {}),
+        'scope': 'Excluded from measured arrivals; no addresses, amounts or request/config paths.'}
 
 
 def setup_projection_v3(value, trace, *, w07=None):
@@ -2075,7 +2230,7 @@ def aggregate(trace, setup, resources, manifest, *, w07=None):
             'exact_retries': sum(int(attempt) > 0 for row in rows for attempt in row['http']),
             'http_started_after_action_cutoff': sum(h['started_ns'] > row['deadline_ns'] for row in rows for h in row['http'].values()),
             'http_finished_after_action_cutoff': sum(h['finished_ns'] > row['deadline_ns'] for row in rows for h in row['http'].values()
-                if w07 is None or h['finished_ns'] is not None),
+                if h['finished_ns'] is not None),
             'actual_never_submitted': len(rows)-len(submitted), 'prepared_never_submitted': sum(row['prepared'] is not None and not row['http'] for row in rows)},
         'drain': {'selected_population': 'known logical submissions without timely verified inclusion; not all network work',
             'unresolved': pending, 'censored': pending != 0, 'empty_submitted_population': not submitted,
@@ -2088,7 +2243,7 @@ def aggregate(trace, setup, resources, manifest, *, w07=None):
         'consensus_only_preparation_count': len(setup['consensus_only_preparation']),
         'storage_compaction_resource': 'resources.json#/compaction_activity',
         'sustained_throughput': None, 'limitations': limitations}
-    if w07 is not None or experiment_version(trace) == 'cec-concurrent-load-trace-v2':
+    if w07 is not None or experiment_version(trace) in ('cec-concurrent-load-trace-v2', 'cec-concurrent-load-trace-v4'):
         companion['census_closeout'] = {
             'issuer_wait_deadline_ns': trace['global_drain_deadline_ns'] + 120000000000,
             'actual_driver_finish_ns': trace['finished_ns'],
@@ -2100,6 +2255,12 @@ def aggregate(trace, setup, resources, manifest, *, w07=None):
         companion['sampled_saturation'] = None
         companion['measured_resource_cost'] = None
         companion['client_backlog_scope'] = 'Offers without terminal queue rejection or issuer dequeue; includes retained late observations.'
+    if experiment_version(trace) == 'cec-concurrent-load-trace-v4':
+        companion['schema'] = 'cec-w08-experiment-summary-v1'
+        companion['w08_context'] = trace['w08_context']
+        companion['producer_recipient_census'] = trace['producer_recipient_census']
+        companion['w08_process_closeout'] = trace['w08_process_closeout']
+        companion['sampled_saturation'] = None
     return result, companion
 
 
@@ -2398,6 +2559,85 @@ def w07_evidence_projection(directory, supervisor, trace, freezes, context, chec
         'scope': 'Same shared source-pinned validator as live collection; original/restart generations and fixed absolute cutoff retained. Offline validation executes no native verifier.'}
 
 
+def w08_runtime_projection(run, supervisor, trace, generated, history, hashes, input_paths):
+    projection = supervisor.get('w08_runtime_contexts')
+    keys(projection, ('schema', 'run_id', 'manifest_sha256', 'mode', 'kind', 'gate_context_sha256', 'contexts'))
+    require(projection['schema'] == 'cec-w08-runtime-context-projection-v1'
+            and projection['run_id'] == trace['run_id'] == run.manifest['run_id']
+            and projection['manifest_sha256'] == trace['run_manifest_sha256'] == run.manifest_hash
+            and projection['mode'] == trace['mode'] == run.manifest['mode']
+            and projection['kind'] == trace['kind'] == supervisor['kind']
+            and projection['gate_context_sha256'] == trace['w08_context']['node_context_sha256'], 'W08_RUNTIME_PROJECTION')
+    roles = [f'v{i:03}' for i in range(4)]
+    keys(projection['contexts'], roles)
+    require([row['operator_id'] for row in run.manifest['validators']] == roles
+            and [row['operator_id'] for row in generated['validators']] == roles
+            and len(history) == 8 and supervisor['stopped']['status'] == 'STOPPED'
+            and supervisor['stopped']['process_records'] == 8, 'W08_STOPPED_FOUR_ROLES')
+    public = []
+    for index, (operator, member) in enumerate(zip(run.manifest['validators'], generated['validators'], strict=True)):
+        role = operator['operator_id']; row = projection['contexts'][role]
+        keys(row, ('path', 'sha256', 'node_image_sha256', 'argv'))
+        require(row['path'] == f'w08-runtime/{role}/context.json'
+                and row['node_image_sha256'] == run.manifest['binaries']['node']['sha256']
+                == supervisor['freezes']['binary_sha256']['node'], 'W08_SAME_QUALIFIED_NODE_IMAGE')
+        path = S.canonical(run.path / row['path'], run.path, True)
+        context, pin = storage_input(path, 16384)
+        require(pin == digest_value(row['sha256']), 'W08_RUNTIME_CONTEXT_CHANGED')
+        name = 'w08/runtime/' + role; hashes[name] = pin; input_paths[name] = (path, 16384)
+        config = run.path / operator['node_config']
+        common = {'run_directory': str(run.path), 'run_id': run.manifest['run_id'], 'manifest_sha256': run.manifest_hash,
+            'node_config': str(config), 'node_config_sha256': run.manifest['immutable_files_sha256'][operator['node_config']],
+            'node_image_sha256': row['node_image_sha256'], 'network_id_hex': run.manifest['network_id_hex'],
+            'config_hash_hex': run.manifest['config_hash_hex'], 'profile_id_hex': run.manifest['profile_id_hex'],
+            'engine_genesis_sha256_hex': run.manifest['engine_genesis_sha256'], 'transport_peer_id': member['libp2p_peer_id'],
+            'kind': trace['kind'], 'mode': trace['mode'], 'operator_id': role, 'signer_index': index}
+        gate_pin = projection['gate_context_sha256'] if trace['mode'] == 'cec' and index == 0 else None
+        require(context == {'schema': 'cec-w08-test-runtime-context-v1', **common, 'gate_context_sha256': gate_pin}
+                and type(context['signer_index']) is int and S.sha(config) == common['node_config_sha256'],
+                'W08_RUNTIME_CONTEXT_BINDING')
+        argv = [run.binary('node'), '--ignored', '--exact', S.W08_NODE_ENTRY, '--nocapture', '--test-threads=1']
+        require(row['argv'] == argv, 'W08_FIXED_NODE_COMMAND')
+        nodes = [r for r in history if r['operator'] == role and r['kind'] == 'node']
+        engines = [r for r in history if r['operator'] == role and r['kind'] == 'engine']
+        require(len(nodes) == len(engines) == 1 and nodes[0]['argv'] == argv
+                and nodes[0]['executable'] == argv[0]
+                and all(r.get('terminal') == 'EXIT_OBSERVED' and type(r.get('exit_code')) is int
+                        for r in [*nodes, *engines]), 'W08_RETAINED_PROCESS_CLOSEOUT')
+        if gate_pin is not None:
+            gate_path = run.path / 'w08-node-gate/v000/context.json'
+            gate, actual_pin = storage_input(gate_path, 16384)
+            require(actual_pin == gate_pin and gate == {'schema': 'cec-w08-node-gate-context-v1', **common},
+                    'W08_GATE_RUNTIME_JOIN')
+            hashes['w08/gate'] = actual_pin; input_paths['w08/gate'] = (gate_path, 16384)
+            ready = trace['w08_context']['node_ready']
+            require(ready['pid'] == nodes[0]['pid'] and ready['process_start_ticks'] == int(nodes[0]['start_ticks']),
+                    'W08_ACTUAL_GATE_NODE_PROCESS')
+        public.append({'operator_id': role, 'context_sha256': pin, 'node_image_sha256': row['node_image_sha256'],
+                       'gate_installed': gate_pin is not None, 'pid': nodes[0]['pid'],
+                       'start_ticks': int(nodes[0]['start_ticks']), 'exit_code': nodes[0]['exit_code']})
+    closed = S.w08_gate_closeout(run.path, projection['gate_context_sha256'])
+    require(closed == supervisor.get('w08_node_closeout'), 'W08_STOPPED_GATE_CHANGED')
+    event_rows = []
+    for index, row in enumerate(closed['events']):
+        path = run.path / row['path']; event, pin = storage_input(path, 65536)
+        require(pin == row['sha256'], 'W08_STOPPED_EVENT_CHANGED')
+        name = f'w08/event/{index:04}'; hashes[name] = pin; input_paths[name] = (path, 65536)
+        event_rows.append(w08_observation({'kind': 'node', 'sha256': pin, 'event': event}))
+    observed = [row for row in trace['w08_observations'] if row['kind'] == 'node']
+    require(event_rows[:len(observed)] == [w08_observation(row) for row in observed], 'W08_FINAL_EVENT_PREFIX')
+    returned = None
+    if closed['node_return'] is not None:
+        row = closed['node_return']; value = row['observation']; path = run.path / row['path']
+        hashes['w08/node-return'] = row['sha256']; input_paths['w08/node-return'] = (path, 65536)
+        returned = {'sha256': row['sha256'], 'closed_mono_ns': value['closed_mono_ns'],
+            'runtime_error_recorded': value['runtime_code'] is not None, 'primary_error_recorded': value['primary_error'] is not None,
+            'cleanup_scope': value['cleanup_scope']}
+    return {'schema': 'cec-w08-stopped-runtime-projection-v1', 'roles': public, 'node_return': returned,
+        'node_events_after_stop': event_rows, 'driver_observed_event_count': len(observed),
+        'process_closure_authority': 'OWNED_PID_WAIT4_CENSUS', 'node_return_is_shutdown_proof': False}
+
+
 def candidate_bundle(run, directory, supervisor, freezes, hashes):
     trace_path = directory / 'driver/trace.json'
     trace = S.read_json(trace_path, private=True)
@@ -2417,6 +2657,7 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     require(checked == supervisor['driver'], 'SUPERVISOR_DRIVER_READBACK_CHANGED')
     version = experiment_version(trace)
     v3 = version == 'cec-concurrent-load-trace-v3'
+    selected_w08 = version == 'cec-concurrent-load-trace-v4'
     safe_trace = {key: trace[key] for key in ('schema', 'state', 'clock', 'run_id', 'run_manifest_sha256', 'mode', 'kind', 'plan_sha256',
         'provenance', 'arrival_start_ns', 'arrival_window_end_ns', 'global_drain_deadline_ns', 'finished_ns',
         'role_sequences', 'completed_roles', 'journal_event_count', 'journal_deliveries')}
@@ -2435,7 +2676,16 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
         safe_trace['bounds'] = trace['bounds']
         safe_trace['clock_bridge'] = clock_bridge(trace['clock_bridge'])
         safe_trace['producer_recipient_census'] = recipient_census(trace['producer_recipient_census'], population)
-    safe_trace['actions'] = [action(row, trace['mode'], population, version=3 if v3 else 2)
+    if selected_w08:
+        require(population == 6 and 'w08' in checked, 'W08_CHECKED_COLLECTION')
+        hashes['w08_node_build'] = digest_value(supervisor['w08_node_build']['sha256'])
+        safe_trace['schema'] = 'cec-w08-sanitized-trace-v1'
+        safe_trace['bounds'] = trace['bounds']
+        safe_trace['clock_bridge'] = clock_bridge(trace['clock_bridge'])
+        safe_trace['producer_recipient_census'] = copy.deepcopy(trace['producer_recipient_census'])
+        safe_trace['w08_context'] = copy.deepcopy(trace['w08_context'])
+        safe_trace['w08_observations'] = [w08_observation(row) for row in sequence(trace['w08_observations'], 65536)]
+    safe_trace['actions'] = [action(row, trace['mode'], population, version=4 if selected_w08 else 3 if v3 else 2)
         for row in trace['actions']]
     safe_trace['role_phases'] = [phase(item) for item in sequence(trace['role_phases'], 2048)]
     safe_trace['history'] = []
@@ -2463,11 +2713,17 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
                 and all(type(name) is str for name in roster) and len(set(roster)) == len(roster),
                 'COMPLETE_WALLET_SCAN_ROSTER')
         groups = wallet_scan_groups(population)
+        if selected_w08:
+            require(set(roster) == {*(f's{i:02}' for i in range(7)), *(f'r{i:02}' for i in range(7))}
+                    and groups == [7, 7], 'W08_ALL_WALLET_SCAN_GROUPS')
     history = inputs['process_history']
     keys(history, ('run_id', 'manifest_sha256', 'processes'))
     require(history['run_id'] == run.manifest['run_id'] and history['manifest_sha256'] == run.manifest_hash,
             'STORAGE_PROCESS_HISTORY_CONTEXT')
     inputs['process_history'] = history['processes']
+    if selected_w08:
+        safe_trace['w08_process_closeout'] = w08_runtime_projection(run, supervisor, trace,
+            inputs['generated_public'], history['processes'], hashes, input_paths)
     if w07 is not None:
         expected = {(e['pid'], e['start_ticks'], e['kind'], e['validator_index']) for e in w07.value['generations']}
         actual = {(r['pid'], int(r['start_ticks']), r['kind'], int(r['operator'][1:])) for r in history['processes']}
@@ -2489,7 +2745,7 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
         require(argv[0] == run.binary('engine_guard'), 'NATIVE_STORAGE_FROZEN_ENGINE_IMAGE')
         inputs['engine_launch_arguments'].append(argv)
     raw_resources = S.read_json(resource_path, S.MAX_RESOURCE_JSON, True)
-    require(not v3 or raw_resources.get('schema') == ('cec-w07-resource-observations-v1' if w07 is not None
+    require(not (v3 or selected_w08) or raw_resources.get('schema') == ('cec-w07-resource-observations-v1' if w07 is not None
                                                    else 'cec-concurrent-resource-observations-v8'),
             'W05_RESOURCE_VERSION')
     resources = resource_projection(raw_resources, supervisor, run.manifest,
@@ -2515,14 +2771,14 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     for role in ROLES:
         path = directory / ('driver/' + role + '.jsonl')
         hashes['journal/' + role] = S.sha(path)
-        rows = [journal_record(H.parse(raw), population, version=3 if v3 else 2)
+        rows = [journal_record(H.parse(raw), population, version=4 if selected_w08 else 3 if v3 else 2)
             for raw in path.read_bytes().splitlines()]
         require(len(rows) == checked['journal_records'][role], 'SANITIZED_JOURNAL_CENSUS')
         journal_rows[role] = rows
         bundle[role + '.jsonl'] = b''.join(json.dumps(row, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('ascii') + b'\n' for row in rows)
     if v3:
         v3_journal_consistency(safe_trace, journal_rows)
-    identity = {'schema': ('cec-w07-experiment-identity-v1' if w07 is not None else 'cec-concurrent-calibration-identity-v1' if version == 'cec-concurrent-load-trace-v1'
+    identity = {'schema': ('cec-w08-experiment-identity-v1' if selected_w08 else 'cec-w07-experiment-identity-v1' if w07 is not None else 'cec-concurrent-calibration-identity-v1' if version == 'cec-concurrent-load-trace-v1'
                           else 'cec-concurrent-experiment-identity-v3' if v3
                           else 'cec-concurrent-experiment-identity-v2'), 'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING',
         **{key: run.manifest[key] for key in ('run_id', 'mode', 'config_hash_hex', 'profile_id_hex', 'engine_genesis_sha256')},
@@ -2538,6 +2794,11 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
         identity['wallet_scan_grouping'] = ('Exact unique selected W07 wallet roster in generated-public order, consecutive groups of at most16.'
             if w07 is not None else 'Exact unique public W05 wallet roster in generated-public order, '
             'consecutive groups of at most16; fixed roster count63.')
+    if selected_w08:
+        identity['w08_node_qualification'] = {'descriptor_sha256': hashes['w08_node_build'],
+            'node_image_sha256': freezes['binary_sha256']['node'], 'contract_sha256': S.W08_NODE_CONTRACT_SHA,
+            'test_entry': S.W08_NODE_ENTRY, 'same_image_all_four_roles_both_modes_required': True}
+        identity['wallet_scan_grouping'] = 'All seven independent senders and all seven independent recipients; both disjoint groups remain mandatory.'
     bundle['identity.json'] = encode(identity)
     require(set(bundle) == (W07_PAYLOADS if w07 is not None else PAYLOADS) and all(len(raw) <= MAX_FILE for raw in bundle.values())
             and sum(map(len, bundle.values())) <= MAX_TOTAL, 'CANDIDATE_OUTPUT_BOUND')
@@ -2826,7 +3087,8 @@ def combine(lab, run, directory, candidate, bundle, base, *, execution='concurre
     require(set(bundle) == payloads, 'CANDIDATE_ALLOWLIST')
     require(identity['schema'] in ({'cec-sequential-namespace-identity-v1', 'cec-sequential-namespace-identity-v2'} if execution == 'sequential' else
             {'cec-concurrent-calibration-identity-v1', 'cec-concurrent-experiment-identity-v2',
-             'cec-concurrent-experiment-identity-v3', 'cec-w07-experiment-identity-v1'}), 'EXPORT_IDENTITY_KIND')
+             'cec-concurrent-experiment-identity-v3', 'cec-w07-experiment-identity-v1',
+             'cec-w08-experiment-identity-v1'}), 'EXPORT_IDENTITY_KIND')
     if context_inputs is not None:
         context_inputs.check()
     inputs, supervisor, collection_hashes = collection_inputs(run, directory, execution)
@@ -2981,6 +3243,13 @@ def main():
             require(S.sha(directory / 'private/concurrent-plan.json') == supervisor['plans']['wrapper_sha256'], 'PRIVATE_PLAN_CHANGED')
             _, freezes = S.load_freezes(args, run, wrapper['schema'],
                 **({'concurrent_plan': wrapper} if 'w07_barrier' in wrapper else {}))
+            if wrapper['schema'] == 'cec-concurrent-load-plan-v4':
+                ref = keys(supervisor.get('w08_node_build'), ('path', 'sha256'))
+                node_path = S.canonical(Path(ref['path']), SUPPORT / 'evidence')
+                node_build, node_pin = inputs.read(node_path, private=False)
+                require(node_pin == digest_value(ref['sha256']), 'W08_NODE_BUILD_CHANGED')
+                network = S.read_json(S.canonical(args.network_freeze, SUPPORT / 'evidence'))
+                S.validate_w08_node_build(node_build, driver, network)
         require(freezes == supervisor['freezes'] and supervisor['supervisor_sha256'] == PINS['supervisor'][1]
             and supervisor['validated_resource_settings'] == run.manifest['resources'], 'FROZEN_SUPERVISOR_CONTEXT')
         for field in ('driver_freeze', 'network_freeze'):

@@ -26,13 +26,13 @@ import time
 import types
 
 SELF = Path(__file__).resolve()
-BASE_SHA = '6bd6b964bfb9936c74c0f231354efabaeedf367610b45dfa7dada401e5c46591'
+BASE_SHA = 'a292d81cd9f2ee98c03328eebec6626c407c975cd0478e8f3b8b12fdb04de324'
 PINS = {
     # Reviewed f7140e8 component; native freezes remain separately required.
     'cec-sequential-drain.py': '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321',
     'cec-bench-sequential.py': '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134',
     'cec-benchmark-summary.py': '4ea8e0935b0580beafc7280418241ee4be784abbf7f370e5eecd98f3458ecae2',
-    'cec-bench-concurrent.py': '4e87aa66f6f4739cc187de564f7554703534a5ea23d5053fedecfba3f3d8e5d3',
+    'cec-bench-concurrent.py': 'e58d3313a78e0c465120a3b532581d3d6b98c9bb8ac838f4edf322a6e57e4717',
     'cec-benchmark-outage.py': '3e1faf1093d9f8172b0ba3cbc7bb8776c563630fa19dc08e8fa28e8c831fbbb6',
     'cec-bench-closed-loop.py': 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8',
     'cec-bench-storage.py': '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7',
@@ -56,6 +56,7 @@ POSITIVE_BUILDER = 'scripts/cec-n02-positive-inputs.py'
 POSITIVE_HELPER_SOURCE = 'crates/cec-node/examples/n02_malformed_pressure.rs'
 POSITIVE_AUTHORITY_SHA256 = None
 W07_SCHEMA = 'cec-ironwood-w07-namespace-benchmark-v1'
+W08_SCHEMA = 'cec-ironwood-w08-namespace-benchmark-v1'
 
 
 class Refused(Exception):
@@ -264,6 +265,14 @@ def benchmark(raw, plan):
     if value.get('schema') == W07_SCHEMA:
         require(set(value) == fields | {'workload_id'} and value['workload_id'] == 'W07',
                 'W07_SELECTED_BENCHMARK')
+    elif value.get('schema') == W08_SCHEMA:
+        require(set(value) == fields | {'workload_id', 'w08_node_build'} and value['workload_id'] == 'W08',
+                'W08_SELECTED_BENCHMARK')
+        selected = value['w08_node_build']
+        require(type(selected) is dict and set(selected) == {'path', 'sha256'}
+                and type(selected['path']) is str and Path(selected['path']).is_absolute()
+                and '..' not in Path(selected['path']).parts and S.hexdigest(selected['sha256']),
+                'W08_NODE_BUILD_REFERENCE')
     elif value.get('schema') == 'cec-ironwood-sequential-namespace-benchmark-v1':
         require(set(value) == fields | {'execution'} and value['execution'] == 'sequential'
                 and value['kind'] == 'real_wallet', 'SEQUENTIAL_BENCHMARK_FIELDS')
@@ -374,6 +383,88 @@ def operations(held):
                 self.check(run)
                 return result
     return Operations(held)
+
+
+class W08RuntimeContexts:
+    """Create the fixed four-role test contexts after image/run qualification.
+
+    Context creation neither changes the initialized manifest nor touches keys.
+    The base still owns every node/engine process, signal and wait4 observation.
+    """
+    def __init__(self, run, held, kind, schedule, node_build, driver, network):
+        require(schedule['schema'] == 'cec-concurrent-load-plan-v4'
+                and kind in ('real_wallet', 'consensus_only'), 'W08_CONTEXT_SELECTION')
+        B.validate_w08_node_build(node_build, driver, network)
+        held.assert_held(run)
+        require(node_build['binary']['sha256'] == run.manifest['binaries']['node']['sha256']
+                == S.PLAN['input']['binary_sha256']['node'], 'W08_INITIALIZED_NODE_IMAGE')
+        self.run, self.held, self.kind, self.bindings = run, held, kind, {}
+        self.gate_pin = None
+        runtime_root = run.path / 'w08-runtime'
+        gate_root = run.path / 'w08-node-gate'
+        require(not os.path.lexists(runtime_root) and not os.path.lexists(gate_root),
+                'W08_FRESH_RUNTIME_CONTEXTS')
+        lab = S.mod('lab')
+        lab.new_directory(runtime_root)
+        if run.manifest['mode'] == 'cec':
+            lab.new_directory(gate_root)
+            lab.new_directory(gate_root / 'v000')
+        require([row['operator_id'] for row in run.manifest['validators']] == list(S.VALIDATORS),
+                'W08_FOUR_MATCHED_NODE_ROLES')
+        for index, operator in enumerate(run.manifest['validators']):
+            role = operator['operator_id']
+            config = run.path / operator['node_config']
+            config_pin = run.manifest['immutable_files_sha256'][operator['node_config']]
+            require(S.sha(S.read(config, 1024**2)) == config_pin, 'W08_NODE_CONFIG_CHANGED')
+            peers = [row for row in S.PLAN['routes']['roster'] if row['operator_id'] == role]
+            require(len(peers) == 1, 'W08_CONTEXT_ROSTER')
+            common = {'run_directory': str(run.path), 'run_id': run.manifest['run_id'],
+                'manifest_sha256': run.manifest_hash, 'node_config': str(config),
+                'node_config_sha256': config_pin, 'node_image_sha256': node_build['binary']['sha256'],
+                'network_id_hex': run.manifest['network_id_hex'], 'config_hash_hex': run.manifest['config_hash_hex'],
+                'profile_id_hex': run.manifest['profile_id_hex'],
+                'engine_genesis_sha256_hex': run.manifest['engine_genesis_sha256'],
+                'transport_peer_id': peers[0]['cec_peer_id'], 'kind': kind, 'mode': run.manifest['mode'],
+                'operator_id': role, 'signer_index': index}
+            gate_pin = None
+            if run.manifest['mode'] == 'cec' and role == 'v000':
+                raw = lab.encoded({'schema': 'cec-w08-node-gate-context-v1', **common})
+                lab.write_new(gate_root / role / 'context.json', raw)
+                gate_pin = self.gate_pin = S.sha(raw)
+            directory = runtime_root / role
+            lab.new_directory(directory)
+            path = directory / 'context.json'
+            raw = lab.encoded({'schema': 'cec-w08-test-runtime-context-v1', **common,
+                               'gate_context_sha256': gate_pin})
+            lab.write_new(path, raw)
+            self.bindings[role] = S.W08NodeRuntime(run, operator, held, path, S.sha(raw),
+                                                  plan_version=schedule['schema'], kind=kind)
+
+    def projection(self):
+        for binding in self.bindings.values():
+            binding.check()
+        return {'schema': 'cec-w08-runtime-context-projection-v1',
+            'run_id': self.run.manifest['run_id'], 'manifest_sha256': self.run.manifest_hash,
+            'mode': self.run.manifest['mode'], 'kind': self.kind, 'gate_context_sha256': self.gate_pin,
+            'contexts': {role: {'path': str(b.path.relative_to(self.run.path)), 'sha256': b.pin,
+                               'node_image_sha256': b.image_sha256, 'argv': b.argv}
+                         for role, b in self.bindings.items()}}
+
+    def cancel(self):
+        # Driver cleanup has already joined retained children before this call.
+        # An expiry does not prevent best-effort cancellation under the real lease.
+        self.held.assert_held(self.run, check_deadline=False)
+        if self.gate_pin is None:
+            return
+        path = self.run.path / 'w08-node-gate/v000/cancel-all.json'
+        value = {'schema': 'cec-w08-node-cancel-all-v1', 'context_sha256': self.gate_pin,
+                 'reason': 'driver_cleanup'}
+        if os.path.lexists(path):
+            require(S.parsed(S.read(path, 16384), 16384) == value, 'W08_CANCEL_CHANGED')
+        else:
+            # Match serde_json's pretty Value encoding; never overwrite an intent.
+            S.mod('lab').write_new(path, json.dumps(value, sort_keys=True, indent=2).encode())
+        require(S.parsed(S.read(path, 16384), 16384) == value, 'W08_CANCEL_READBACK')
 
 
 class OwnedRun:
@@ -890,6 +981,7 @@ def execute(value, accounting):
     lab = S.mod('lab')
     sequential = value.get('execution') == 'sequential'
     selected_w07 = value.get('schema') == W07_SCHEMA
+    selected_w08 = value.get('schema') == W08_SCHEMA
     directory = Path(S.PLAN['input']['run']) / 'evidence' / (
         ('sequential-' if sequential else 'concurrent-') + value['name'])
     lab.new_directory(directory)
@@ -909,6 +1001,7 @@ def execute(value, accounting):
     holders, descriptors, items, forwarders = {}, [], [], {}
     launch = hook = producer = owned = run = None
     w07 = generations = outage = daemon_cleanup = None
+    w08_runtime = None
     native_stopped, primary = False, None
     try:
         with S.lease(types.SimpleNamespace(path=Path(S.PLAN['input']['run']))) as held:
@@ -930,6 +1023,8 @@ def execute(value, accounting):
                 workload = S.parsed(workload_raw, 65536)
                 require((workload.get('schema') == 'cec-w07-workload-v1') == selected_w07,
                         'W07_EXPLICIT_WORKLOAD_SELECTION')
+                require((workload.get('schema') == 'cec-w08-workload-v1') == selected_w08,
+                        'W08_EXPLICIT_WORKLOAD_SELECTION')
                 schedule = V.validate_workload(workload) if sequential else B.validate_workload(workload)
                 args = types.SimpleNamespace(**{name: Path(value[name]) if name in
                     ('driver', 'driver_freeze', 'network_freeze') else value[name] for name in
@@ -938,6 +1033,14 @@ def execute(value, accounting):
                 if not selected_w07:
                     executable, freezes = (V.load_freezes(args, run, B) if sequential else
                                            B.load_freezes(args, run, schedule['schema']))
+                if selected_w08:
+                    node_ref = value['w08_node_build']
+                    node_path = B.canonical(Path(node_ref['path']), B.SUPPORT / 'evidence')
+                    require(B.sha(node_path) == node_ref['sha256'], 'W08_NODE_BUILD_CHANGED')
+                    node_build = B.read_json(node_path)
+                    driver_build, _, _ = B.resolve_driver_freeze(args.driver_freeze, args.driver_freeze_sha256)
+                    network_build = B.read_json(args.network_freeze)
+                    B.validate_w08_node_build(node_build, driver_build, network_build)
                 require(os.statvfs(run.path).f_bavail * os.statvfs(run.path).f_frsize >= B.MIN_FREE,
                         'DISK_RESOURCE_STOP')
                 accounting.phase = 'prepare'
@@ -950,7 +1053,16 @@ def execute(value, accounting):
                     result['measured_actions'] = counts['measured_actions']
                 else:
                     plan, hashes = B.prepare(Preparation(run), lab, run, directory, workload, value['kind'],
-                        **({'w07_barrier':w07_barrier_plan(run)} if selected_w07 else {}))
+                        **({'w07_barrier':w07_barrier_plan(run)} if selected_w07 else {}),
+                        **({'w08_qualification': {
+                            'schema': 'cec-w08-preparation-qualification-v1',
+                            'run_directory': str(run.path), 'run_id': run.manifest['run_id'],
+                            'manifest_sha256': run.manifest_hash, 'mode': run.manifest['mode'], 'kind': value['kind'],
+                            'node_build': node_build, 'driver_build': driver_build, 'network_build': network_build,
+                            'references': {'node_build': value['w08_node_build'],
+                                'driver_build': {'path': str(args.driver_freeze), 'sha256': args.driver_freeze_sha256},
+                                'network_build': {'path': str(args.network_freeze), 'sha256': args.network_freeze_sha256}}}}
+                           if selected_w08 else {}))
                 if selected_w07:
                     # New component pins are supplied only by the primary's
                     # reviewed final freeze; this integration never guesses them.
@@ -960,6 +1072,11 @@ def execute(value, accounting):
                     executable, freezes = B.load_freezes(args, run, schedule['schema'], concurrent_plan=selected_plan)
                 result['freezes'] = freezes
                 result['plans'] = hashes
+                if selected_w08:
+                    w08_runtime = W08RuntimeContexts(run, held, value['kind'], schedule,
+                        node_build, driver_build, network_build)
+                    result['w08_runtime_contexts'] = w08_runtime.projection()
+                    result['w08_node_build'] = value['w08_node_build']
                 lab.atomic_json(directory / 'result.json', result)
                 accounting.phase = 'startup'
                 net_fds, user_fd = topology(holders, descriptors)
@@ -971,7 +1088,9 @@ def execute(value, accounting):
                 ops.client = client
                 with B.launch_affinity(B.NETWORK_CPUS, restore=B.ALL_CPUS):
                     for index, operator in enumerate(run.manifest['validators']):
-                        item = S.start_daemon(run, operator, 'node', net_fds[operator['operator_id']], user_fd, items)
+                        item = S.start_daemon(run, operator, 'node', net_fds[operator['operator_id']], user_fd, items,
+                            **({'w08_runtime': w08_runtime.bindings[operator['operator_id']]}
+                               if w08_runtime is not None else {}))
                         accounting.tag(item['child'], 'node', index)
                 result['abci_probes'] = pre_engine(run, items, holders, net_fds, user_fd, client)
                 with B.launch_affinity(B.NETWORK_CPUS, restore=B.ALL_CPUS):
@@ -1083,6 +1202,8 @@ def execute(value, accounting):
                             if row['child'].returncode is None or row['cleanup'].get('live_members_after') != []:
                                 attempt(lambda row=row: C.cleanup_child(row['child'], row['cleanup']))
                         attempt(launch.close)
+                    if w08_runtime is not None:
+                        attempt(w08_runtime.cancel)
                     attempt(lambda: os.sched_setaffinity(0, B.ALL_CPUS))
                     if run is not None:
                         def stop_native():
@@ -1095,6 +1216,8 @@ def execute(value, accounting):
                             native_stopped = True
                             result['stopped'] = {'status': 'STOPPED', 'process_records': len(items),
                                                  'history_preserved': True, 'already_stopped': False}
+                            if w08_runtime is not None:
+                                result['w08_node_closeout'] = B.w08_gate_closeout(run.path, w08_runtime.gate_pin)
                         attempt(stop_native)
                     if forwarders:
                         result['forwarders'] = attempt(lambda: S.forwarders_stop(forwarders))

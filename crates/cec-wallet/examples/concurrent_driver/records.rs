@@ -57,6 +57,9 @@ impl HttpObservation {
 #[derive(Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub(super) enum Event {
+    W08 {
+        observation: w08::Observation,
+    },
     Offered {
         index: usize,
         scheduled_ns: u64,
@@ -183,6 +186,7 @@ pub(super) enum Event {
 impl Event {
     fn permitted(&self, role: Role) -> bool {
         match self {
+            Self::W08 { observation } => observation.permitted(role),
             Self::Offered { .. } | Self::Enqueued { .. } => role == Role::Scheduler,
             Self::Dequeued { .. }
             | Self::CommandStarted { .. }
@@ -529,6 +533,14 @@ pub(super) struct Reducer {
     producer_recipient_census: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     w07_release: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    w08_context: Option<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    w08_observations: Vec<w08::Observation>,
+    #[serde(skip)]
+    w08_actual_work: BTreeSet<usize>,
+    #[serde(skip)]
+    w08_closeout: Option<usize>,
     arrival_start_ns: u64,
     arrival_window_end_ns: u64,
     global_drain_deadline_ns: u64,
@@ -548,6 +560,14 @@ pub(super) struct Reducer {
     w07_recipient_owners: Option<BTreeMap<u8, usize>>,
 }
 impl Reducer {
+    pub(super) fn set_w08_context(&mut self, context: Value) -> Result<()> {
+        require(
+            self.schema == "cec-concurrent-load-trace-v4" && self.w08_context.is_none(),
+            "W08_CONTEXT_ONCE",
+        )?;
+        self.w08_context = Some(context);
+        Ok(())
+    }
     pub(super) fn configure_w07_owners(&mut self, plan: &Plan) -> Result<()> {
         let representatives = recipient_representatives(&plan.actions, self.actions.len())?;
         require(
@@ -587,7 +607,7 @@ impl Reducer {
     ) -> Result<Self> {
         let mut value = Self::base(window, plan.kind)?;
         require(
-            clock_bridge.is_some() == plan.is_v3(),
+            clock_bridge.is_some() == (plan.is_v3() || plan.is_w08()),
             "CLOCK_BRIDGE_VERSION",
         )?;
         if let Some(bridge) = &clock_bridge {
@@ -614,8 +634,13 @@ impl Reducer {
             1 => json!(sha(include_bytes!("plan.schema.json"))),
             2 => json!(sha(include_bytes!("plan-v2.schema.json"))),
             3 => json!(sha(include_bytes!("plan-v3.schema.json"))),
+            4 => json!(sha(include_bytes!("plan-v4.schema.json"))),
             _ => return Err(Failure("CONCURRENT_PLAN_VERSION")),
         };
+        if plan.is_w08() {
+            value.provenance["w08_driver_sha256"] = json!(sha(include_bytes!("w08.rs")));
+            value.provenance["w08_policy_sha256"] = json!(sha(include_bytes!("release.rs")));
+        }
         Ok(value)
     }
     pub(super) fn base(window: Window, kind: Kind) -> Result<Self> {
@@ -635,6 +660,7 @@ impl Reducer {
                 1 => "cec-concurrent-load-trace-v1",
                 2 => "cec-concurrent-load-trace-v2",
                 3 => "cec-concurrent-load-trace-v3",
+                4 => "cec-concurrent-load-trace-v4",
                 _ => return Err(Failure("CONCURRENT_PLAN_VERSION")),
             },
             state: "RUNNING",
@@ -658,6 +684,10 @@ impl Reducer {
             clock_bridge: None,
             producer_recipient_census: initial_v3_census,
             w07_release: None,
+            w08_context: None,
+            w08_observations: Vec::new(),
+            w08_actual_work: BTreeSet::new(),
+            w08_closeout: None,
             arrival_start_ns: window.start,
             arrival_window_end_ns: window.end,
             global_drain_deadline_ns: window.stop,
@@ -710,6 +740,44 @@ impl Reducer {
         )?;
         let now = record.recorded_ns;
         match record.event {
+            Event::W08 { observation } => {
+                require(
+                    self.schema == "cec-concurrent-load-trace-v4" && self.w08_context.is_some(),
+                    "W08_EVENT_CONTEXT",
+                )?;
+                observation.validate()?;
+                match &observation {
+                    w08::Observation::Work {
+                        action, started, ..
+                    } => {
+                        require(
+                            self.w08_closeout.is_none()
+                                && if *started {
+                                    self.w08_actual_work.len() < release::CAPACITY
+                                        && self.w08_actual_work.insert(*action)
+                                } else {
+                                    self.w08_actual_work.remove(action)
+                                },
+                            "W08_ACTUAL_WORK_CENSUS",
+                        )?;
+                    }
+                    w08::Observation::Closeout {
+                        unresolved_node_calls,
+                        ..
+                    } => {
+                        require(
+                            self.w08_closeout.is_none() && self.w08_actual_work.is_empty(),
+                            "W08_ACTUAL_WORK_NOT_JOINED",
+                        )?;
+                        self.w08_closeout = Some(*unresolved_node_calls);
+                    }
+                    w08::Observation::CleanupError { code } => {
+                        self.failures.push(json!({"role":record.role,"code":code,"phase":"w08_cleanup","recorded_ns":now}));
+                    }
+                    _ => {}
+                }
+                self.w08_observations.push(observation);
+            }
             Event::Offered {
                 index,
                 scheduled_ns,
@@ -1393,12 +1461,112 @@ impl Reducer {
         }))
     }
 
+    fn w08_census(&self) -> Result<Value> {
+        let closeouts = self
+            .w08_observations
+            .iter()
+            .filter_map(|event| match event {
+                w08::Observation::RecipientCloseout {
+                    received,
+                    late_nonactivated,
+                    activated,
+                    terminal,
+                } => Some((received, late_nonactivated, activated, terminal)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        require(closeouts.len() == 1, "W08_RECIPIENT_CLOSEOUT_ONCE")?;
+        let (received, late, activated, terminal) = closeouts[0];
+        let mut issuer_only = BTreeSet::new();
+        let mut observed = BTreeSet::new();
+        let mut observed_late = BTreeSet::new();
+        for action in &self.actions {
+            require(
+                action.offered_ns.is_some()
+                    && action.dequeued_ns.is_some()
+                    && action
+                        .enqueue_bracket
+                        .is_some_and(|(_, _, accepted)| accepted)
+                    && action.finished_ns.is_some(),
+                "W08_OFFER_TERMINAL_CENSUS",
+            )?;
+            match action.observation_enqueue_bracket {
+                Some((_, _, true)) => {
+                    require(
+                        action.prepared.is_some()
+                            && action.observation_queue_intent_ns.is_some()
+                            && action.observation_dequeued_ns.is_some()
+                            && matches!(action.outcome, "PASS" | "TIMED_OUT" | "POLL_LIMIT"),
+                        "W08_RECEIVED_TERMINAL_LEAF",
+                    )?;
+                    observed.insert(action.index);
+                    if action.observation_dequeued_ns >= Some(action.deadline_ns) {
+                        require(
+                            action.outcome == "TIMED_OUT" && action.observer_turns.is_empty(),
+                            "W08_LATE_NONACTIVATED_LEAF",
+                        )?;
+                        observed_late.insert(action.index);
+                    }
+                }
+                Some((_, _, false)) => return Err(Failure("W08_OBSERVATION_QUEUE_FAILURE")),
+                None => {
+                    require(
+                        action.observation_queue_intent_ns.is_none()
+                            && action.observation_dequeued_ns.is_none()
+                            && match action.outcome {
+                                "PREPARED_NOT_SUBMITTED" => action.prepared.is_some(),
+                                "NOT_DISPATCHED_BEFORE_DEADLINE" => action.prepared.is_none(),
+                                _ => false,
+                            },
+                        "W08_ISSUER_TERMINAL_LEAF",
+                    )?;
+                    issuer_only.insert(action.index);
+                }
+            }
+        }
+        let assigned = (1..=release::COUNT).collect::<BTreeSet<_>>();
+        require(
+            &observed == received
+                && &observed_late == late
+                && activated == terminal
+                && *activated == observed.difference(late).copied().collect()
+                && issuer_only.is_disjoint(received)
+                && assigned == issuer_only.union(received).copied().collect(),
+            "W08_CENSUS_JOIN",
+        )?;
+        Ok(
+            json!({"schema":"cec-w08-independent-recipient-census-v1", "assigned_indices":assigned,
+            "scheduler_rejected":[], "issuer_terminal_without_task":issuer_only,
+            "task_received_indices":received,"task_received_late_nonactivated":late,
+            "activated_indices":activated,"task_received_activated_terminal":terminal,
+            "recipient_layout":"independent action recipients; wallet dropped before recipient closeout"}),
+        )
+    }
+
     pub fn finish(&mut self, now: u64, error: Option<&'static str>) -> Result<()> {
         self.finished_ns = Some(now);
         if let Some(code) = error {
             self.failures.push(json!({"code":code,"recorded_ns":now}));
         }
         let mut complete = self.completed_roles.len() == 4 && self.failures.is_empty();
+        if self.schema == "cec-concurrent-load-trace-v4"
+            && (self.w08_context.is_none()
+                || !self.w08_actual_work.is_empty()
+                || self.w08_closeout != Some(0))
+        {
+            self.failures
+                .push(json!({"code":"W08_WORK_OR_NODE_CALL_CENSUS_INCOMPLETE","recorded_ns":now}));
+            complete = false;
+        }
+        if complete && self.schema == "cec-concurrent-load-trace-v4" {
+            match self.w08_census() {
+                Ok(census) => self.producer_recipient_census = Some(census),
+                Err(error) => {
+                    self.failures.push(json!({"code":error.0,"phase":"producer_recipient_census","recorded_ns":now}));
+                    complete = false;
+                }
+            }
+        }
         for a in &mut self.actions {
             if matches!(a.outcome, "RUNNING" | "NOT_STARTED") {
                 a.outcome = if complete {
@@ -1484,6 +1652,7 @@ impl Reducer {
             "cec-concurrent-load-trace-v1" => "cec-concurrent-load-summary-v1",
             "cec-concurrent-load-trace-v2" => "cec-concurrent-load-summary-v2",
             "cec-concurrent-load-trace-v3" => "cec-concurrent-load-summary-v3",
+            "cec-concurrent-load-trace-v4" => "cec-concurrent-load-summary-v4",
             _ => "cec-concurrent-load-summary-invalid",
         };
         let mut summary = json!({"schema":summary_schema,"state":self.state,"kind":self.kind,
@@ -1512,7 +1681,10 @@ impl Reducer {
             "sustained_throughput":null,"physical_network_bytes":null,"disk_writes":null,
             "scope":if calibration {"Finite 60s calibration. PASS means bounded evidence collection completed, not all actions succeeded or steady/capacity evidence. Real-wallet and pre-generated consensus-only classes are distinct; shared observer costs are not CLI primitive timings."}
                 else {"Bounded independent arrivals with declared count, spacing and drain. PASS means evidence collection completed, not all actions succeeded or a capacity/comparison gate passed. Real-wallet and pre-generated consensus-only classes are distinct; shared observer costs are not CLI primitive timings."}});
-        if self.schema == "cec-concurrent-load-trace-v3" {
+        if matches!(
+            self.schema,
+            "cec-concurrent-load-trace-v3" | "cec-concurrent-load-trace-v4"
+        ) {
             summary["producer_recipient_census"] = self
                 .producer_recipient_census
                 .clone()
@@ -1520,6 +1692,13 @@ impl Reducer {
         }
         if let Some(release) = &self.w07_release {
             summary["w07_release"] = release.clone();
+        }
+        if let Some(context) = &self.w08_context {
+            summary["w08_context"] = context.clone();
+            summary["w08_observations"] = json!(self.w08_observations);
+            summary["w08_scope"] = json!(
+                "Policy slot occupancy is not an assertion that cryptographic/network work has stopped. Monotonic node/driver call observations are not first-wire-byte timestamps; original deadlines and unknown completion remain retained."
+            );
         }
         summary
     }

@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cec-concurrent-load-plan-v4",
+  "title": "W08 fixed root-selected release procedure; native NOT_READY",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "reference_plan_file",
+    "kind",
+    "measured_actions",
+    "arrival_interval_ms",
+    "offered_interval_ms",
+    "drain_seconds",
+    "artifact_poll_interval_ms",
+    "history_poll_interval_ms",
+    "observer_roles",
+    "retry_rounds"
+  ],
+  "properties": {
+    "schema": {
+      "const": "cec-concurrent-load-plan-v4"
+    },
+    "reference_plan_file": {
+      "type": "string",
+      "pattern": "^/",
+      "minLength": 2
+    },
+    "kind": {
+      "enum": [
+        "real_wallet",
+        "consensus_only"
+      ]
+    },
+    "measured_actions": {
+      "type": "integer",
+      "const": 6
+    },
+    "arrival_interval_ms": {
+      "type": "integer",
+      "const": 10000
+    },
+    "offered_interval_ms": {
+      "type": "integer",
+      "const": 60000
+    },
+    "drain_seconds": {
+      "type": "integer",
+      "const": 120
+    },
+    "artifact_poll_interval_ms": {
+      "type": "integer",
+      "const": 1000
+    },
+    "history_poll_interval_ms": {
+      "type": "integer",
+      "const": 1000
+    },
+    "observer_roles": {
+      "type": "integer",
+      "const": 2
+    },
+    "retry_rounds": {
+      "type": "integer",
+      "const": 2
+    }
+  },
+  "$comment": "v4 selects only W08: one zero-hold warmup, six independent measured actions, pre-acquisition slots 3, valid-byte hold 30000ms, action-index release after own target and earlier released/expired/cancelled indices, fixed original 120s cutoffs and drain. Exact retries do not restart target. Closed source policy is experimental procedure, not a protocol revision. Current native entrypoints refuse W08_NATIVE_NOT_READY before private run access/creation; transport and output integration are absent."
+}

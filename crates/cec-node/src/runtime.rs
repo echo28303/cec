@@ -215,6 +215,8 @@ pub async fn run(config: Config, create: bool) -> Result<()> {
         )
         .map_err(|_| Code::SafetyHalt)?,
     );
+    #[cfg(test)]
+    crate::w08_gate::check_loaded(&config, &genesis, create)?;
     let resources = WriterResourceLimits {
         proof_workers: config.verification_workers,
         queued_verifications: config.max_pending,
@@ -403,6 +405,8 @@ pub async fn run(config: Config, create: bool) -> Result<()> {
         minimum_free_disk_bytes: config.minimum_free_disk_bytes,
         anchor_sync: shared_sync,
     });
+    #[cfg(test)]
+    let _w08_monitor = crate::w08_gate::attach(&node).await?;
     let api_node = node.clone();
     let max_request = node
         .descriptor

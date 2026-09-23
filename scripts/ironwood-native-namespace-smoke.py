@@ -584,7 +584,7 @@ def child_preexec(drop_caps, *, drop_bounding_caps=False):
     return execute
 
 
-def retain(label, argv, *, pass_fds=(), image_fd=None, interactive=False, drop_caps=False, workers=None, daemon_logs=False, drop_bounding_caps=False):
+def retain(label, argv, *, pass_fds=(), image_fd=None, interactive=False, drop_caps=False, workers=None, daemon_logs=False, drop_bounding_caps=False, w08_runtime=None):
     """Popen ownership is appended before *any* fallible identity/pidfd/save work."""
     need(type(drop_bounding_caps) is bool and (not drop_bounding_caps or drop_caps is True),
          'CHILD_CAPABILITY_BOUND_FLAG')
@@ -606,6 +606,12 @@ def retain(label, argv, *, pass_fds=(), image_fd=None, interactive=False, drop_c
                    'PYTHONDONTWRITEBYTECODE': '1', 'GOMAXPROCS': '2', 'RAYON_NUM_THREADS': '1'}
     if workers is not None:
         environment.update(GOMAXPROCS=str(workers), RAYON_NUM_THREADS=str(workers))
+    if w08_runtime is not None:
+        need(type(w08_runtime) is W08NodeRuntime and daemon_logs and not interactive
+             and label == w08_runtime.role + '-node', 'W08_RETAINED_NODE_ONLY')
+        w08_runtime.check()
+        environment.update(CEC_W08_NODE_CONTEXT=str(w08_runtime.path),
+                           CEC_W08_NODE_CONTEXT_SHA256=w08_runtime.pin)
     def create_retained():
         try:
             child = subprocess.Popen(argv, executable=None if image_fd is None else f'/proc/self/fd/{image_fd}',
@@ -1017,7 +1023,15 @@ def persisted_owned(run, daemon_items):
     need(actual == expected, 'FOREIGN_OR_CHANGED_PROCESS_RECORD')
 
 
-def start_exec(label, net_fd, user_fd, argv, expected_sha, interactive=False, witness_fds=(), *, workers=None, daemon_logs=False):
+def start_exec(label, net_fd, user_fd, argv, expected_sha, interactive=False, witness_fds=(), *, workers=None, daemon_logs=False, w08_runtime=None):
+    if w08_runtime is not None:
+        need(type(w08_runtime) is W08NodeRuntime and label == w08_runtime.role + '-node'
+             and daemon_logs and not interactive and not witness_fds
+             and workers == w08_runtime.run.manifest['resources']['node_proof_threads'],
+             'W08_EXEC_NODE_ONLY')
+        w08_runtime.check()
+        need(argv == w08_runtime.argv and expected_sha == w08_runtime.image_sha256,
+             'W08_FIXED_ENTRY_IMAGE')
     witness_argv = argv[:-2] if CONTRACT.kind in ('publication', 'formed-withholding') and len(argv) >= 2 and argv[-2] == '--work-deadline-ns' else argv
     probe_witness = (label in ('abci-probe-' + role for role in VALIDATORS)
                      and witness_argv[-4:-1] == [label.removeprefix('abci-probe-'), *map(str, witness_fds)])
@@ -1064,7 +1078,8 @@ def start_exec(label, net_fd, user_fd, argv, expected_sha, interactive=False, wi
         helper = [python['path'], '-I', '-B', '-c', bootstrap, *launch.argv[3:]]
         item = retain(label, helper, image_fd=python_fd,
                       pass_fds=(python_fd, *launch.pass_fds, *witness_fds),
-                      interactive=interactive, workers=workers, daemon_logs=daemon_logs)
+                      interactive=interactive, workers=workers, daemon_logs=daemon_logs,
+                      **({'w08_runtime': w08_runtime} if w08_runtime is not None else {}))
         item['record']['held_interpreter_image'] = python_image
         ready = launch.wait_exec(item['child'], timeout=remaining(10))
         actual = owned_identity(item, True)
@@ -2033,9 +2048,88 @@ def replay_summary(summary, checkpoint, genesis):
                                          'root_hex', 'native_tip_hex', 'engine_genesis_sha256')}
 
 
-def start_daemon(run, operator, kind, net_fd, user_fd, daemon_items):
+class W08NodeRuntime:
+    """Closed test-only node launch binding, held by the existing run lease.
+
+    The coordinator must first authenticate the W08 image/build graph. This
+    binding independently fixes the selected role, run, context bytes and argv;
+    it cannot add arbitrary environment variables or launch commands.
+    """
+    SELECTOR = ('--ignored', '--exact', 'w08_gate::native_entry', '--nocapture', '--test-threads=1')
+    FIELDS = {'schema', 'run_directory', 'run_id', 'manifest_sha256', 'node_config',
+        'node_config_sha256', 'node_image_sha256', 'network_id_hex', 'config_hash_hex',
+        'profile_id_hex', 'engine_genesis_sha256_hex', 'transport_peer_id', 'kind',
+        'mode', 'operator_id', 'signer_index', 'gate_context_sha256'}
+
+    def __init__(self, run, operator, held, path, pin, *, plan_version, kind):
+        need(plan_version == 'cec-concurrent-load-plan-v4' and CONTRACT.kind == 'concurrent'
+             and type(held) is HeldRunLease and kind in ('real_wallet', 'consensus_only'),
+             'W08_TYPED_RUNTIME_CONTEXT')
+        need(operator in run.manifest['validators'] and operator['operator_id'] in VALIDATORS,
+             'W08_RUNTIME_ROLE')
+        self.run, self.held, self.plan, self.contract = run, held, PLAN, CONTRACT
+        self.role, self.kind = operator['operator_id'], kind
+        self.path, self.pin = Path(path), pin
+        self.config = run.path / operator['node_config']
+        self.image_sha256 = PLAN['input']['binary_sha256']['node']
+        self.argv = [run.binary('node'), *self.SELECTOR]
+        self.check()
+
+    def check(self):
+        need(PLAN is self.plan and CONTRACT is self.contract, 'W08_RUNTIME_OWNER_CHANGED')
+        self.held.assert_held(self.run)
+        value, run = PLAN['input'], self.run
+        need(self.role in VALIDATORS and self.kind in ('real_wallet', 'consensus_only')
+             and self.argv == [run.binary('node'), *self.SELECTOR]
+             and self.image_sha256 == value['binary_sha256']['node'], 'W08_FIXED_RUNTIME_ENTRY')
+        need(run.path == Path(value['run']) and run.manifest_hash == value['manifest_sha256']
+             and run.manifest['run_id'] == value['run_id'] and run.manifest['mode'] == value['mode']
+             and self.image_sha256 == run.manifest['binaries']['node']['sha256'], 'W08_RUNTIME_RUN')
+        need(self.path == run.path / 'w08-runtime' / self.role / 'context.json'
+             and self.path.resolve(strict=True) == self.path and hexdigest(self.pin), 'W08_RUNTIME_PATH')
+        for directory in (run.path / 'w08-runtime', self.path.parent):
+            private_dir(directory)
+            need(stat.S_IMODE(directory.stat().st_mode) == 0o700, 'W08_RUNTIME_DIRECTORY_MODE')
+        raw = read(self.path, 16384)
+        need(sha(raw) == self.pin, 'W08_RUNTIME_CONTEXT_CHANGED')
+        context = parsed(raw, 16384)
+        need(type(context) is dict and set(context) == self.FIELDS
+             and context['schema'] == 'cec-w08-test-runtime-context-v1', 'W08_RUNTIME_FIELDS')
+        index = int(self.role[1:])
+        peers = [row for row in PLAN['routes']['roster'] if row['operator_id'] == self.role]
+        need(len(peers) == 1, 'W08_RUNTIME_ROSTER')
+        expected = {'run_directory': str(run.path), 'run_id': run.manifest['run_id'],
+            'manifest_sha256': run.manifest_hash, 'node_config': str(self.config),
+            'node_config_sha256': run.manifest['immutable_files_sha256'][str(self.config.relative_to(run.path))],
+            'node_image_sha256': self.image_sha256, 'network_id_hex': run.manifest['network_id_hex'],
+            'config_hash_hex': run.manifest['config_hash_hex'], 'profile_id_hex': run.manifest['profile_id_hex'],
+            'engine_genesis_sha256_hex': run.manifest['engine_genesis_sha256'],
+            'transport_peer_id': peers[0]['cec_peer_id'], 'kind': self.kind,
+            'mode': run.manifest['mode'], 'operator_id': self.role, 'signer_index': index}
+        need(all(type(context[k]) is type(v) and context[k] == v for k, v in expected.items()),
+             'W08_RUNTIME_IDENTITY')
+        need(sha(read(self.config, 1024**2)) == expected['node_config_sha256'], 'W08_NODE_CONFIG_CHANGED')
+        if run.manifest['mode'] == 'cec' and self.role == 'v000':
+            gate_path = run.path / 'w08-node-gate/v000/context.json'
+            need(gate_path.resolve(strict=True) == gate_path and hexdigest(context['gate_context_sha256']),
+                 'W08_GATE_CONTEXT_PATH')
+            gate_raw = read(gate_path, 16384)
+            need(sha(gate_raw) == context['gate_context_sha256']
+                 and parsed(gate_raw, 16384) == {'schema': 'cec-w08-node-gate-context-v1', **expected},
+                 'W08_GATE_CONTEXT_JOIN')
+        else:
+            need(context['gate_context_sha256'] is None, 'W08_NONGATED_ROLE')
+
+
+def start_daemon(run, operator, kind, net_fd, user_fd, daemon_items, *, w08_runtime=None):
     persisted_owned(run, daemon_items)
     argv = run.launch_arguments(operator, kind)  # Includes genuine active-profile query, every time.
+    if w08_runtime is not None:
+        need(type(w08_runtime) is W08NodeRuntime and w08_runtime.run is run
+             and w08_runtime.role == operator['operator_id'] and kind == 'node', 'W08_NODE_LAUNCH_BINDING')
+        w08_runtime.check()
+        need(argv == [run.binary('node'), '--config', str(w08_runtime.config)], 'W08_ORDINARY_NODE_COMMAND')
+        argv = list(w08_runtime.argv)
     state = None
     if kind == 'engine':
         state = run.native_preflight(operator)
@@ -2045,7 +2139,8 @@ def start_daemon(run, operator, kind, net_fd, user_fd, daemon_items):
         'node_proof_threads' if kind == 'node' else 'engine_workers']
     item = start_exec(operator['operator_id'] + '-' + kind, net_fd, user_fd, argv,
                       PLAN['input']['binary_sha256']['node' if kind == 'node' else 'engine_guard'],
-                      workers=workers, daemon_logs=True)
+                      workers=workers, daemon_logs=True,
+                      **({'w08_runtime': w08_runtime} if w08_runtime is not None else {}))
     record = {'operator': operator['operator_id'], 'kind': kind, 'pid': item['child'].pid,
               'start_ticks': str(item['record']['start_ticks']), 'boot_id': PLAN['clock']['boot_id'],
               'executable': argv[0], 'argv': argv,

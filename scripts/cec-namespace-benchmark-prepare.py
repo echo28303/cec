@@ -20,7 +20,13 @@ import tomllib
 import types
 
 ROOT = Path(__file__).resolve().parents[1]
-SUPPORT = ROOT.parent / 'cec-support'
+_PROJECT_PARENTS = [parent for parent in (ROOT.parent, ROOT.parents[1])
+                    if (parent / 'CEC-v0-Specification-Pack').is_dir()
+                    and (parent / 'cec-support').is_dir()
+                    and (parent / 'IMPLEMENTATION_PROMPT.md').is_file()]
+if len(_PROJECT_PARENTS) != 1:
+    raise ValueError('CEC_PROJECT_PARENT')
+SUPPORT = _PROJECT_PARENTS[0] / 'cec-support'
 TOOLS = {
     'python': ('/usr/bin/python3.12', 'e50d468e8b0adfb05733f5b87b3cff34829c4a8c1aea50c865aa8bdfe4bb150f'),
     'unshare': ('/usr/bin/unshare', 'a23c8863860669003dc4660039fe642f5795c8c2195898ebc5d01afa1ac3d11c'),
@@ -40,6 +46,8 @@ REFS = {'initializer', 'initializer_plan', 'freeze_command', 'freeze_producer',
 POSITIVE_PLAN_SCHEMA = 'cec-namespace-benchmark-positive-preparation-plan-v1'
 POSITIVE_EXECUTION = 'n02-positive'
 POSITIVE_REFS = REFS | {'n02_helper_sidecar'}
+W08_PLAN_SCHEMA = 'cec-namespace-w08-preparation-plan-v1'
+W08_REFS = REFS | {'w08_node_build'}
 POSITIVE_BENCHMARK_SCHEMA = 'cec-ironwood-n02-positive-namespace-benchmark-v1'
 POSITIVE_AUTHORITY_SCHEMA = 'cec-ironwood-n02-positive-source-authority-v1'
 POSITIVE_CONFIG_SCHEMA = 'cec-ironwood-n02-positive-config-v1'
@@ -192,6 +200,7 @@ def plan_shape(p):
               'prepared_output', 'initializer_label', 'initializer_cpus', 'freeze_label',
               'freeze_timeout', 'freeze_cpus', 'references'}
     positive = p.get('schema') == POSITIVE_PLAN_SCHEMA
+    selected_w08 = p.get('schema') == W08_PLAN_SCHEMA
     fields(p, common | ({'n02'} if positive else set()))
     if positive:
         need(p['execution'] == POSITIVE_EXECUTION and p['kind'] == 'real_wallet', 'EXECUTION_KIND')
@@ -201,10 +210,11 @@ def plan_shape(p):
              'memory_max_bytes': 32*1024**3, 'memory_swap_max_bytes': 0},
              'POSITIVE_SERVICE_RESOURCES')
     else:
-        need(p['schema'] == 'cec-namespace-benchmark-preparation-plan-v1', 'PLAN_SCHEMA')
+        need(p['schema'] in ('cec-namespace-benchmark-preparation-plan-v1', W08_PLAN_SCHEMA), 'PLAN_SCHEMA')
         need(p['execution'] in ('concurrent', 'sequential') and p['kind'] in ('real_wallet', 'consensus_only')
              and (p['execution'] != 'sequential' or p['kind'] == 'real_wallet'), 'EXECUTION_KIND')
         need(p['mode'] in ('cec', 'bft-control'), 'MODE')
+        need(not selected_w08 or p['execution'] == 'concurrent', 'W08_CONCURRENT_REQUIRED')
     for k in ('manifest_sha256', 'controller_sha256', 'self_sha256'):
         digest(p[k])
     need(type(p['run_id']) is str and re.fullmatch('[a-f0-9]{32}', p['run_id']), 'RUN_ID')
@@ -217,13 +227,14 @@ def plan_shape(p):
     dest = under(p['destination'], ROOT / '.local', True)
     out = under(p['prepared_output'], SUPPORT / 'evidence')
     need(dest != run.parent and dest.name not in ('runs', 'bin') and out.suffix == '.json', 'OUTPUT_SCOPE')
-    fields(p['references'], POSITIVE_REFS if positive else REFS)
+    selected_refs = POSITIVE_REFS if positive else W08_REFS if selected_w08 else REFS
+    fields(p['references'], selected_refs)
     for v in p['references'].values():
         fields(v, {'path', 'sha256'})
         under(v['path'], SUPPORT / 'evidence')
         digest(v['sha256'])
     need(Path(p['references']['freeze_producer']['path']).suffix == '.py', 'FREEZE_PRODUCER_PATH')
-    need(len({v['path'] for v in p['references'].values()}) == len(POSITIVE_REFS if positive else REFS)
+    need(len({v['path'] for v in p['references'].values()}) == len(selected_refs)
          and p['prepared_output'] not in {v['path'] for v in p['references'].values()}, 'REFERENCE_ALIAS')
     return run, dest, out
 
@@ -527,6 +538,11 @@ def execute(plan_path, pin):
             V.validate_driver_build(driver, B); schedule = V.validate_workload(workload)
         else:
             B.validate_driver_build(driver); schedule = B.validate_workload(workload)
+        selected_w08 = p['schema'] == W08_PLAN_SCHEMA
+        need(selected_w08 == (schedule['schema'] == 'cec-concurrent-load-plan-v4'), 'W08_EXPLICIT_WORKLOAD_SELECTION')
+        if selected_w08:
+            need(schedule['schema'] == 'cec-concurrent-load-plan-v4', 'W08_EXPLICIT_WORKLOAD_SELECTION')
+            B.validate_w08_node_build(parsed(refs['w08_node_build']), driver, network)
         S.private_dir(run)
         with lease(run) as lease_check:
             pristine(run, contract)
@@ -605,6 +621,8 @@ def execute(plan_path, pin):
             if workload.get('schema') == 'cec-w07-workload-v1':
                 need(p['execution'] == 'concurrent', 'W07_CONCURRENT_REQUIRED')
                 bench.update(schema=K.W07_SCHEMA, workload_id='W07')
+            if selected_w08:
+                bench.update(schema=K.W08_SCHEMA, workload_id='W08', w08_node_build=p['references']['w08_node_build'])
             if p['execution'] in ('sequential', POSITIVE_EXECUTION):
                 bench.update(schema='cec-ironwood-sequential-namespace-benchmark-v1', execution='sequential')
             if p['execution'] == POSITIVE_EXECUTION:

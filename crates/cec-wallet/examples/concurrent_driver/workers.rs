@@ -129,7 +129,7 @@ pub(super) fn schedule(
     Ok(())
 }
 
-fn exact_submit(
+pub(super) fn exact_submit(
     run: &Run,
     pending: &Pending,
     attempt: u8,
@@ -137,10 +137,35 @@ fn exact_submit(
     window: Window,
     origin: Instant,
 ) -> Result<(bool, bool)> {
+    let result = submit_observed(run, pending, attempt, journal, window, origin, None)?;
+    Ok((result.sent, result.admitted))
+}
+
+pub(super) struct SubmitObservation {
+    pub sent: bool,
+    pub admitted: bool,
+    pub invocation_mono_ns: Option<u64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn submit_observed(
+    run: &Run,
+    pending: &Pending,
+    attempt: u8,
+    journal: &mut Journal<'_>,
+    window: Window,
+    origin: Instant,
+    absolute_deadline: Option<u64>,
+) -> Result<SubmitObservation> {
+    let not_sent = || SubmitObservation {
+        sent: false,
+        admitted: false,
+        invocation_mono_ns: None,
+    };
     run.stable_inputs(pending.index)?;
     let deadline = window.deadline(pending.index)?;
     if ns(origin) >= deadline {
-        return Ok((false, false));
+        return Ok(not_sent());
     }
     let source = &run.configs[&run.plan.actions[pending.index].sender_config];
     require(
@@ -148,7 +173,7 @@ fn exact_submit(
         "PREPARED_BYTES_CHANGED",
     )?;
     if ns(origin) >= deadline {
-        return Ok((false, false));
+        return Ok(not_sent());
     }
     journal.emit(Event::HttpIntent {
         index: pending.index,
@@ -159,20 +184,27 @@ fn exact_submit(
             index: pending.index,
             attempt,
         })?;
-        return Ok((false, false));
+        return Ok(not_sent());
     }
     let started_ns = ns(origin);
     let timeout = Duration::from_nanos(deadline.saturating_sub(started_ns))
         .min(Duration::from_millis(run.plan.artifact_timeout_ms));
-    let result = post_blocking(
-        source.api_address,
-        &Request::SubmitPayment {
-            payment_b64: cec_api::encode(&pending.bytes),
-        },
-        MAX_RESPONSE,
-        timeout,
-    )
-    .and_then(|r| r.into_result());
+    let request = Request::SubmitPayment {
+        payment_b64: cec_api::encode(&pending.bytes),
+    };
+    let invocation_mono_ns = absolute_deadline.map(|_| monotonic_ns()).transpose()?;
+    if invocation_mono_ns
+        .zip(absolute_deadline)
+        .is_some_and(|(now, deadline)| now >= deadline)
+    {
+        journal.emit(Event::HttpNotDispatched {
+            index: pending.index,
+            attempt,
+        })?;
+        return Ok(not_sent());
+    }
+    let result = post_blocking(source.api_address, &request, MAX_RESPONSE, timeout)
+        .and_then(|r| r.into_result());
     let (admitted, code, invalid) = match result {
         Ok(value) => {
             let valid = value["tx_id_hex"].as_str() == Some(hex::encode(pending.tx).as_str())
@@ -197,7 +229,11 @@ fn exact_submit(
         observation: observation.clone(),
     })?;
     observation.validate()?;
-    Ok((true, admitted))
+    Ok(SubmitObservation {
+        sent: true,
+        admitted,
+        invocation_mono_ns,
+    })
 }
 
 pub(super) fn http_from_command(
@@ -973,6 +1009,8 @@ pub(super) fn consume(
     let mut active = BTreeMap::<usize, Recipient>::new();
     let mut order = VecDeque::new();
     let mut census = PendingCensus::new();
+    let mut activated = BTreeSet::new();
+    let mut terminal = BTreeSet::new();
     loop {
         if cancelled.load(Ordering::SeqCst) {
             return Err(Failure("ROLE_CANCELLED"));
@@ -1003,6 +1041,7 @@ pub(super) fn consume(
                         applied_height: None,
                     },
                 );
+                activated.insert(index);
                 order.push_back(index);
             }
         }
@@ -1023,6 +1062,16 @@ pub(super) fn consume(
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
         }
         if census.issuer_done && active.is_empty() {
+            if window.version == 4 {
+                journal.emit(Event::W08 {
+                    observation: w08::Observation::RecipientCloseout {
+                        received: census.seen.clone(),
+                        late_nonactivated: census.late.clone(),
+                        activated,
+                        terminal,
+                    },
+                })?;
+            }
             done.store(true, Ordering::SeqCst);
             journal.active = None;
             return Ok(());
@@ -1093,6 +1142,7 @@ pub(super) fn consume(
                     code: None,
                 })?;
                 active.remove(&index);
+                terminal.insert(index);
             } else {
                 order.push_back(index);
             }

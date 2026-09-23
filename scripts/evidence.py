@@ -16,7 +16,13 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-SUPPORT = ROOT.parent / "cec-support" / "evidence"
+_PROJECT_PARENTS = [parent for parent in (ROOT.parent, ROOT.parents[1])
+                    if (parent / 'CEC-v0-Specification-Pack').is_dir()
+                    and (parent / 'cec-support').is_dir()
+                    and (parent / 'IMPLEMENTATION_PROMPT.md').is_file()]
+if len(_PROJECT_PARENTS) != 1:
+    raise ValueError('CEC_PROJECT_PARENT')
+SUPPORT = _PROJECT_PARENTS[0] / 'cec-support' / 'evidence'
 
 
 def main():

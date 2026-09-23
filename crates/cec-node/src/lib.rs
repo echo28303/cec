@@ -11,6 +11,9 @@ pub mod runtime;
 mod work;
 
 #[cfg(test)]
+mod w08_gate;
+
+#[cfg(test)]
 mod low_disk_tests;
 #[cfg(test)]
 mod never_committed_root_tests;

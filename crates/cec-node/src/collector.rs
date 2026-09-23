@@ -40,6 +40,15 @@ async fn request_observed(
         node.descriptor.limits().max_frame_bytes,
     )
     .map_err(|error| (error::network(error), Origin::Local))?;
+    #[cfg(test)]
+    if kind == 1 {
+        crate::w08_gate::remote_reserve_call(node, body).map_err(|code| (code, Origin::Local))?;
+    }
+    #[cfg(test)]
+    if kind == 3 {
+        crate::w08_gate::remote_publish_call(node, peer, body)
+            .map_err(|code| (code, Origin::Local))?;
+    }
     node.network
         .request(peer, packet)
         .await
@@ -206,8 +215,22 @@ async fn phase(
                                 admission.reservation_space()?;
                             }
                             let result = match rc {
-                                Some(rc) => writer.publish(&payment, &rc),
-                                None => writer.reserve(&payment),
+                                Some(rc) => {
+                                    #[cfg(test)]
+                                    crate::w08_gate::publish_call(
+                                        &admission,
+                                        &payment,
+                                        &rc,
+                                        index as u32,
+                                        true,
+                                    )?;
+                                    writer.publish(&payment, &rc)
+                                }
+                                None => {
+                                    #[cfg(test)]
+                                    crate::w08_gate::acquire_call(&admission, &payment)?;
+                                    writer.reserve(&payment)
+                                }
                             }
                             .map_err(error::store);
                             Ok(admission.anchor_result(&payment, result))
@@ -254,6 +277,22 @@ async fn phase(
                 }
             }
             .await;
+            #[cfg(test)]
+            let result = if phase == Phase::Publish {
+                let observed = crate::w08_gate::publish_result(
+                    &node,
+                    &tx,
+                    result.as_ref().map(|_| ()).map_err(|e| *e),
+                    index as u32,
+                    local,
+                );
+                match result {
+                    Err(primary) => Err(primary),
+                    Ok(vote) => observed.map(|_| vote),
+                }
+            } else {
+                result
+            };
             (index as u32, origin, result)
         });
     }
@@ -277,6 +316,18 @@ async fn phase(
                 Certificate::collect(&node.context, node.descriptor.roster(), phase, tx, &votes)
                     .map_err(error::core);
             node.metrics.diagnostic(summary.result(&result));
+            #[cfg(test)]
+            if crate::w08_gate::joins_phase_jobs(&node) {
+                // A quorum is genuine, but a dropped future is not a joined
+                // acquisition. Only the selected measurement gate waits for
+                // already-started ordinary jobs before releasing its slot.
+                while let Some((peer_index, origin, remaining)) = jobs.next().await {
+                    let mut observed = summary.result(&remaining);
+                    observed.peer_index = Some(peer_index);
+                    observed.origin = origin;
+                    node.metrics.diagnostic(observed);
+                }
+            }
             return result;
         }
     }
@@ -420,6 +471,8 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
         return result;
     }
     if let Some(receipt) = retained(node.clone(), tx, 4).await {
+        #[cfg(test)]
+        crate::w08_gate::reject_receipt_shortcut(&node, &tx)?;
         // Native proof validation is still mandatory even for a certified object.
         if publish_receipt(node.clone(), tx, receipt).await.is_ok() {
             return Ok(());
@@ -435,20 +488,27 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
         {
             reservation = Some(rc.encode().map_err(error::core)?);
         }
-        if let Some(rc) = &reservation
-            && let Ok(pc) = phase(
+        if let Some(rc) = &reservation {
+            #[cfg(test)]
+            let selected_rc = crate::w08_gate::before_publish(&node, &payment, rc).await?;
+            #[cfg(test)]
+            let rc = &selected_rc;
+            let publication = phase(
                 node.clone(),
                 payment.clone(),
                 Some(Arc::new(rc.clone())),
                 Phase::Publish,
                 attempt,
             )
-            .await
-        {
-            let rc = Certificate::decode(rc, node.descriptor.roster()).map_err(error::core)?;
-            let receipt = Receipt::encode(&payment, &rc, &pc).map_err(error::core)?;
-            publish_receipt(node.clone(), tx, receipt).await?;
-            return Ok(());
+            .await;
+            #[cfg(test)]
+            crate::w08_gate::phase_result(&node, &tx, &publication)?;
+            if let Ok(pc) = publication {
+                let rc = Certificate::decode(rc, node.descriptor.roster()).map_err(error::core)?;
+                let receipt = Receipt::encode(&payment, &rc, &pc).map_err(error::core)?;
+                publish_receipt(node.clone(), tx, receipt).await?;
+                return Ok(());
+            }
         }
         if attempt < 2 {
             let mut jitter = [0];
@@ -471,6 +531,21 @@ pub async fn collect(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
         Outcome::Started,
     );
     node.metrics.diagnostic(diagnostic);
+    #[cfg(test)]
+    let admitted = crate::w08_gate::before_collect(&node, &payment).await;
+    #[cfg(test)]
+    let result = match admitted {
+        Err(primary) => Err(primary),
+        Ok(()) => {
+            let result = collect_inner(node.clone(), payment).await;
+            let observed = crate::w08_gate::after_collect(&node, &tx, &result);
+            match result {
+                Err(primary) => Err(primary),
+                Ok(()) => observed,
+            }
+        }
+    };
+    #[cfg(not(test))]
     let result = collect_inner(node.clone(), payment).await;
     node.metrics.diagnostic(diagnostic.result(&result));
     // All terminal paths, including readiness, admission and persistence

@@ -28,7 +28,13 @@ import uuid
 
 ROOT = Path(os.environ.get('CEC_LAB_REPOSITORY', str(Path(__file__).resolve().parents[1]))).resolve()
 SOURCE_DIRECTORY = Path(__file__).resolve().parent
-SUPPORT = ROOT.parent / 'cec-support'
+_PROJECT_PARENTS = [parent for parent in (ROOT.parent, ROOT.parents[1])
+                    if (parent / 'CEC-v0-Specification-Pack').is_dir()
+                    and (parent / 'cec-support').is_dir()
+                    and (parent / 'IMPLEMENTATION_PROMPT.md').is_file()]
+if len(_PROJECT_PARENTS) != 1:
+    raise ValueError('CEC_PROJECT_PARENT')
+SUPPORT = _PROJECT_PARENTS[0] / 'cec-support'
 LIFECYCLE_SHA = 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8'
 SCENARIO_SHA = 'bff97a0e7235a5653427943af59d3997d6ec3da088446a7d42d8e605309c9f06'
 LAB_SHA = 'e85598e6d068c0de0758925863594b0c381badb94f25a8a1186e3eb127c0dd04'
@@ -1710,6 +1716,9 @@ def concurrent_schedule(schema, count, interval_ms, drain_seconds, offered_inter
     elif schema == 'cec-concurrent-load-plan-v2':
         require(offered_interval_ms is None and 1 <= count <= 15
                 and 1 <= interval_ms <= 5000 and 1 <= drain_seconds <= 120, 'CONCURRENT_EXPERIMENT_PLAN')
+    elif schema == 'cec-concurrent-load-plan-v4':
+        require((count, interval_ms, drain_seconds) == (6, 10000, 120)
+                and type(offered_interval_ms) is int and offered_interval_ms == 60000, 'W08_SCHEDULE')
     else:
         require(schema == 'cec-concurrent-load-plan-v3' and 1 <= count <= 61
                 and 1 <= interval_ms <= 5000 and 1 <= drain_seconds <= 120
@@ -1718,7 +1727,7 @@ def concurrent_schedule(schema, count, interval_ms, drain_seconds, offered_inter
                 'CONCURRENT_SUSTAINED_PLAN')
     result = {'schema': schema, 'measured_actions': count,
               'arrival_interval_ms': interval_ms, 'drain_seconds': drain_seconds}
-    if schema == 'cec-concurrent-load-plan-v3':
+    if schema in ('cec-concurrent-load-plan-v3', 'cec-concurrent-load-plan-v4'):
         result['offered_interval_ms'] = offered_interval_ms
     return result
 
@@ -1742,6 +1751,8 @@ def validate_w07_plan(value):
 def validate_concurrent_plan(plan):
     fields = {'schema', 'reference_plan_file', 'kind', 'measured_actions', 'arrival_interval_ms',
         'drain_seconds', 'artifact_poll_interval_ms', 'history_poll_interval_ms', 'observer_roles', 'retry_rounds'}
+    if type(plan) is dict and plan.get('schema') == 'cec-concurrent-load-plan-v4':
+        fields.add('offered_interval_ms')
     if type(plan) is dict and plan.get('schema') == 'cec-concurrent-load-plan-v3':
         fields.add('offered_interval_ms')
         if 'w07_barrier' in plan:
@@ -1761,10 +1772,31 @@ def validate_concurrent_plan(plan):
                                plan['drain_seconds'], plan.get('offered_interval_ms'))
 
 
+W08_POLICY = {'schema': 'cec-w08-root-release-policy-v1', 'slot_capacity': 3,
+    'hold_ms': 30000, 'action_cutoff_seconds': 120, 'release_order': 'action_index',
+    'admit_before_acquisition': True, 'expired_index_advances_order': True,
+    'retry_preserves_bytes_and_target': True, 'native_status': 'NOT_READY'}
+W08_ECONOMICS = {'sender_allocation': 100, 'transfer_amount': 40, 'fee': 1,
+    'genesis_notes': 7, 'genesis_supply': 700, 'wallets': 14, 'native_actions_per_payment': 2}
+
+
 def validate_workload(workload):
     require(type(workload) is dict and type(workload.get('actions')) is list, 'CONCURRENT_WORKLOAD_SHAPE')
     selected_w07 = workload.get('schema') == 'cec-w07-workload-v1'
-    if selected_w07:
+    selected_w08 = workload.get('schema') == 'cec-w08-workload-v1'
+    if selected_w08:
+        require(set(workload) == {'schema', 'actions', 'schedule', 'economics', 'release_policy'}
+                and len(workload['actions']) == 7
+                and workload['schedule'] == {'arrival_interval_ms': 10000, 'offered_interval_ms': 60000, 'drain_seconds': 120}
+                and all(type(v) is int for v in workload['schedule'].values())
+                and type(workload['economics']) is dict and workload['economics'] == W08_ECONOMICS
+                and all(type(v) is int for v in workload['economics'].values())
+                and type(workload['release_policy']) is dict
+                and workload['release_policy'] == W08_POLICY
+                and all(type(workload['release_policy'][k]) is type(v) for k, v in W08_POLICY.items()),
+                'W08_WORKLOAD_SHAPE')
+        schedule = concurrent_schedule('cec-concurrent-load-plan-v4', 6, 10000, 120, 60000)
+    elif selected_w07:
         require(set(workload) == {'schema', 'actions', 'schedule'} and len(workload['actions']) == 7
                 and workload['schedule'] == {'arrival_interval_ms': 5000, 'offered_interval_ms': 30000,
                                              'drain_seconds': 120}
@@ -1794,11 +1826,15 @@ def validate_workload(workload):
             'CONCURRENT_SUSTAINED_WORKLOAD')
     names = set()
     for index, action in enumerate(workload['actions']):
-        require(isinstance(action, dict) and set(action) == {'sample', 'sender', 'recipient', 'amount', 'depends_on'}
+        require(isinstance(action, dict) and set(action) == ({'sample', 'sender', 'recipient', 'amount', 'depends_on'}
+                    | ({'release_delay_ms'} if selected_w08 else set()))
                 and action['sample'] == ('warmup' if index == 0 else 'measured')
                 and action['depends_on'] is None and type(action['amount']) is int
                 and 0 < action['amount'] <= 2**63 - 1, 'INDEPENDENT_WORKLOAD_REQUIRED')
-        if selected_w07:
+        if selected_w08:
+            require(type(action['release_delay_ms']) is int
+                    and action['release_delay_ms'] == (0 if index == 0 else 30000), 'W08_ACTION_HOLD')
+        if selected_w07 or selected_w08:
             require(action['amount'] == 40 and action['sender'] == f's{index:02}'
                     and action['recipient'] == f'r{index:02}', 'W07_WORKLOAD_LAYOUT')
             require(not names.intersection({action['sender'], action['recipient']}), 'DISTINCT_PRIVATE_WALLETS_REQUIRED')
@@ -1851,6 +1887,80 @@ def validate_driver_build(driver):
             and driver['results']['pure_tests']['failed'] == 0
             and driver['results']['clippy'] == driver['results']['release_link'] == 'PASS', 'CORRECTED_DRIVER_BUILD_REQUIRED')
     pinned_evidence(driver['required_evidence_sha256'])
+
+
+W08_NODE_CONTRACT_SHA = 'e7de3947adcef83e1da87c004738351377192557f97f1a98faf342a4096a39d8'
+W08_NODE_ENTRY = 'w08_gate::native_entry'
+
+
+def validate_w08_node_build(value, driver, network):
+    """Require explicit reviewed test-image evidence in addition to ordinary freezes.
+
+    An authenticated caller supplies this separately reviewed descriptor. A
+    production node ELF, source-only approval or pending build cannot substitute
+    for the actual Cargo lib-test image used by every role in both modes.
+    """
+    fields = {'schema', 'state', 'source_commit', 'source_sha256', 'profile', 'binary',
+        'test_entry', 'runtime_context_schema', 'gate_context_schema', 'contract_sha256',
+        'cargo_artifact', 'original_image', 'cargo_record', 'build_evidence_sha256'}
+    require(type(value) is dict and set(value) == fields
+            and value['schema'] == 'cec-w08-node-test-build-v1'
+            and value['state'] == 'REVIEWED_LOCAL_BUILD'
+            and value['test_entry'] == W08_NODE_ENTRY
+            and value['runtime_context_schema'] == 'cec-w08-test-runtime-context-v1'
+            and value['gate_context_schema'] == 'cec-w08-node-gate-context-v1'
+            and value['contract_sha256'] == W08_NODE_CONTRACT_SHA, 'W08_QUALIFIED_NODE_REQUIRED')
+    require(value['source_commit'] == driver['git_head']
+            and value['source_sha256'] == driver['source_sha256'] == network['source_sha256']
+            and value['profile'] == driver['profile'] == network['profile'], 'W08_NODE_FULL_SOURCE_JOIN')
+    source_map_shape(value['source_sha256'])
+    for name in ('crates/cec-node/src/w08_gate.rs', 'crates/cec-node/src/lib.rs',
+                 'scripts/ironwood-native-namespace-smoke.py',
+                 'crates/cec-wallet/examples/concurrent_driver/release.rs'):
+        require(name in value['source_sha256'], 'W08_NODE_SOURCE_REQUIRED')
+    image, original, row, record_ref = [value[k] for k in
+        ('binary', 'original_image', 'cargo_artifact', 'cargo_record')]
+    for item in (image, original):
+        require(type(item) is dict and set(item) == {'path', 'sha256', 'bytes'}
+                and type(item['path']) is str and Path(item['path']).is_absolute()
+                and '..' not in Path(item['path']).parts
+                and type(item['bytes']) is int and 4 <= item['bytes'] <= 1024**3, 'W08_NODE_IMAGE_FIELDS')
+        identity(item['sha256'])
+    require(image['sha256'] == original['sha256']
+            and image['bytes'] == original['bytes']
+            and {k: image[k] for k in ('path', 'sha256')} == network['binaries']['node'], 'W08_MATCHED_NODE_IMAGE')
+    require(type(row) is dict and row.get('reason') == 'compiler-artifact'
+            and row.get('target', {}).get('name') == 'cec_node'
+            and row['target'].get('kind') == ['lib']
+            and row['target'].get('src_path') == str(ROOT / 'crates/cec-node/src/lib.rs')
+            and row.get('manifest_path') == str(ROOT / 'crates/cec-node/Cargo.toml')
+            and row.get('profile', {}).get('test') is True
+            and row['profile'].get('opt_level') == '3' and row.get('features') == []
+            and type(row.get('fresh')) is bool and row.get('executable') == original['path'],
+            'W08_ACTUAL_NODE_TEST_TARGET')
+    require(type(record_ref) is dict and set(record_ref) == {'path', 'sha256'}
+            and value['build_evidence_sha256'].get(record_ref['path']) == record_ref['sha256'],
+            'W08_CARGO_RECORD_REFERENCE')
+    pinned_evidence(value['build_evidence_sha256'])
+    record_path = canonical(Path(record_ref['path']), SUPPORT / 'evidence')
+    record = read_json(record_path)
+    require(record['cwd'] == str(ROOT), 'W08_CARGO_CWD')
+    log_text = reviewed_source(record_path.with_suffix('.log'), record['log_sha256']).decode()
+    rows = [json.loads(line, object_pairs_hook=pairs) for line in log_text.splitlines() if line.startswith('{')]
+    require(sum(item == row for item in rows) == 1
+            and [item for item in rows if item.get('reason') == 'build-finished']
+                == [{'reason': 'build-finished', 'success': True}], 'W08_ACTUAL_CARGO_RECORD')
+    guards = [item for item in rows if item.get('schema') == 'cec-zero-swap-command-v1']
+    require(len(guards) == 2 and [item.get('stage') for item in guards] == ['before', 'after']
+            and guards[1].get('exit_code') == 0 and all(item.get('swap', {}).get(k) == 0
+                for item in guards for k in ('max_bytes', 'current_bytes', 'peak_bytes'))
+            and type(guards[0].get('unit')) is str and guards[0]['unit'].startswith('cec-')
+            and guards[0]['unit'].endswith('.service'),
+            'W08_NODE_BUILD_ZERO_SWAP')
+    closed = systemd_properties(guards[0]['unit'], ['MainPID', 'ActiveState', 'ControlGroup'])
+    require(closed == {'MainPID': '0', 'ActiveState': 'inactive', 'ControlGroup': ''},
+            'W08_NODE_BUILD_UNIT_NOT_CLOSED')
+    return value
 
 
 def source_map_shape(mapping):
@@ -2011,7 +2121,7 @@ def load_freezes(args, run, plan_version='cec-concurrent-load-plan-v1', *, concu
 
 def expected_provenance(driver, network, plan_version='cec-concurrent-load-plan-v1', *, concurrent_plan=None):
     require(plan_version in ('cec-concurrent-load-plan-v1', 'cec-concurrent-load-plan-v2',
-                             'cec-concurrent-load-plan-v3'), 'CONCURRENT_PLAN_VERSION')
+                             'cec-concurrent-load-plan-v3', 'cec-concurrent-load-plan-v4'), 'CONCURRENT_PLAN_VERSION')
     def frozen(name):
         values = [mapping[name] for mapping in [driver['source_sha256'], network['source_sha256'],
                   driver['profile'], network['profile']] if name in mapping]
@@ -2032,8 +2142,17 @@ def expected_provenance(driver, network, plan_version='cec-concurrent-load-plan-
                         ('workers', 'concurrent_driver/workers.rs'), ('entry', 'concurrent_load.rs'),
                         ('plan_schema', 'concurrent_driver/' + ({'cec-concurrent-load-plan-v1': 'plan.schema.json',
                             'cec-concurrent-load-plan-v2': 'plan-v2.schema.json',
-                            'cec-concurrent-load-plan-v3': 'plan-v3.schema.json'}[plan_version]))]:
+                            'cec-concurrent-load-plan-v3': 'plan-v3.schema.json',
+                            'cec-concurrent-load-plan-v4': 'plan-v4.schema.json'}[plan_version]))]:
         value['concurrent_' + field + '_sha256'] = frozen('crates/cec-wallet/examples/' + path)
+    if plan_version == 'cec-concurrent-load-plan-v4':
+        # Match the explicit Rust v4 projection; this is source identity only,
+        # never permission to run an unqualified W08 node or driver image.
+        for field, leaf in [('w08_driver_sha256', 'w08.rs'), ('w08_policy_sha256', 'release.rs')]:
+            name = 'crates/cec-wallet/examples/concurrent_driver/' + leaf
+            require(name in driver['source_sha256'] and name in network['source_sha256'],
+                    'W08_FULL_SOURCE_PROVENANCE')
+            value[field] = frozen(name)
     if concurrent_plan is not None:
         validate_concurrent_plan(concurrent_plan)
         require(concurrent_plan['schema'] == plan_version, 'W07_PROVENANCE_PLAN_VERSION')
@@ -2042,8 +2161,68 @@ def expected_provenance(driver, network, plan_version='cec-concurrent-load-plan-
     return value
 
 
-def prepare(common, lab, run, directory, workload, kind, *, w07_barrier=None):
+def validate_w08_preparation_qualification(run, kind, value):
+    """Reauthenticate named build evidence and the current pristine run.
+
+    This explicit input is not an unlock flag or a cached review result. The
+    shared preparer repeats descriptor, source/profile/image and receipt checks
+    before creating private output or asking a wallet for an address.
+    """
+    fields = {'schema', 'run_directory', 'run_id', 'manifest_sha256', 'mode', 'kind',
+              'node_build', 'driver_build', 'network_build', 'references'}
+    require(type(value) is dict and set(value) == fields
+            and value['schema'] == 'cec-w08-preparation-qualification-v1', 'W08_QUALIFICATION_REQUIRED')
+    require(kind in ('real_wallet', 'consensus_only') and value['kind'] == kind
+            and value['mode'] in ('cec', 'bft-control')
+            and type(value['run_directory']) is str
+            and Path(value['run_directory']).is_absolute() and '..' not in Path(value['run_directory']).parts
+            and type(value['run_id']) is str and re.fullmatch('[0-9a-f]{32}', value['run_id']),
+            'W08_QUALIFICATION_RUN_FIELDS')
+    identity(value['manifest_sha256'])
+    require(run is not None and value['run_directory'] == str(run.path)
+            == run.manifest['canonical_path'] and value['run_id'] == run.manifest['run_id']
+            and value['manifest_sha256'] == run.manifest_hash and value['mode'] == run.manifest['mode'],
+            'W08_QUALIFICATION_RUN_BINDING')
+    refs = value['references']
+    require(type(refs) is dict and set(refs) == {'node_build', 'driver_build', 'network_build'},
+            'W08_QUALIFICATION_REFERENCES')
+    paths = {}
+    for name, ref in refs.items():
+        require(type(ref) is dict and set(ref) == {'path', 'sha256'} and type(ref['path']) is str,
+                'W08_QUALIFICATION_REFERENCE_FIELDS')
+        path = canonical(Path(ref['path']), SUPPORT / 'evidence')
+        require(sha(path) == identity(ref['sha256']) and read_json(path) == value[name],
+                'W08_QUALIFICATION_DESCRIPTOR_CHANGED')
+        paths[name] = path
+    require(len(set(paths.values())) == 3, 'W08_QUALIFICATION_REFERENCE_ALIAS')
+    node, driver, network = (value[name] for name in ('node_build', 'driver_build', 'network_build'))
+    validate_driver_build(driver)
+    validate_w08_node_build(node, driver, network)
+    require(sha(run.path / 'manifest.json') == run.manifest_hash
+            and read_json(run.path / 'manifest.json', private=True) == run.manifest
+            and read_json(run.path / 'processes.json', private=True) == {
+                'run_id': run.manifest['run_id'], 'manifest_sha256': run.manifest_hash, 'processes': []},
+            'W08_PRISTINE_RUN_BINDING')
+    require(node['binary']['sha256'] == run.manifest['binaries']['node']['sha256'],
+            'W08_INITIALIZED_NODE_IMAGE')
+    args = argparse.Namespace(driver_freeze=paths['driver_build'],
+        driver_freeze_sha256=refs['driver_build']['sha256'], network_freeze=paths['network_build'],
+        network_freeze_sha256=refs['network_build']['sha256'], driver=Path(driver['binaries']['driver']['path']),
+        driver_sha256=driver['binaries']['driver']['sha256'])
+    # Existing validator authenticates every network image against the frozen
+    # image and this run's actual copy, the full current source and run profile.
+    load_freezes(args, run, 'cec-concurrent-load-plan-v4')
+    for name, path in paths.items():
+        require(sha(path) == refs[name]['sha256'], 'W08_QUALIFICATION_DESCRIPTOR_CHANGED')
+
+
+def prepare(common, lab, run, directory, workload, kind, *, w07_barrier=None, w08_qualification=None):
     schedule = validate_workload(workload)
+    if schedule['schema'] == 'cec-concurrent-load-plan-v4':
+        validate_w08_preparation_qualification(run, kind, w08_qualification)
+        require(canonical(Path(directory), run.path / 'evidence') == directory, 'W08_PREPARATION_OUTPUT_RUN')
+    else:
+        require(w08_qualification is None, 'W08_UNEXPECTED_QUALIFICATION')
     if w07_barrier is not None:
         validate_w07_plan(w07_barrier)
         require(workload['schema'] == 'cec-w07-workload-v1', 'W07_SELECTED_WORKLOAD_REQUIRED')
@@ -2090,7 +2269,7 @@ def journal_census(records, actions, finished_ns, version='v2'):
     # A bounded non-cryptographic projection checks that summary populations
     # and timestamps exist in the fsynced role records. Native money/history
     # verification remains the frozen Rust driver's responsibility.
-    require(version in ('v1', 'v2', 'v3'), 'CONCURRENT_PLAN_VERSION')
+    require(version in ('v1', 'v2', 'v3', 'v4'), 'CONCURRENT_PLAN_VERSION')
     expected = {index: {'offered_ns': None, 'enqueue_bracket': None, 'dequeued_ns': None,
         'command_in_flight': False, 'commands': [], 'http': {}, 'direct_http_intents': {},
         'tx_id_hex': None, 'prepared': None, 'marks': {}, 'outcome': 'NOT_STARTED',
@@ -2108,6 +2287,9 @@ def journal_census(records, actions, finished_ns, version='v2'):
             ['recipient_owner_opened', 'recipient_snapshot_applied', 'recipient_owner_closed']})
     roles.update({'history': {'history'}, 'phase': {'history', 'recipient'}, 'outcome': {'issuer', 'recipient'},
         'complete': {'scheduler', 'issuer', 'history', 'recipient'}, 'failed': {'scheduler', 'issuer', 'history', 'recipient'}})
+    w08_observations = []
+    if version == 'v4':
+        roles['w08'] = {'scheduler', 'issuer', 'recipient'}
     for record in records:
         event, now = record['event'], record['recorded_ns']
         kind = event['event']
@@ -2116,6 +2298,16 @@ def journal_census(records, actions, finished_ns, version='v2'):
         # Failed event collection-fatal, including a role-wide index=None.
         # Never let an edited trace erase that record or promote it to PASS.
         require(kind != 'failed', 'RAW_FAILURE_IN_PASS_COLLECTION')
+        if kind == 'w08':
+            require(set(event) == {'event', 'observation'}, 'W08_JOURNAL_FIELDS')
+            observation = event['observation']
+            validate_w08_observation(observation)
+            owner = ('scheduler' if observation['kind'] in {'intent', 'persisted'}
+                     and observation['operation'] == 'offer' else
+                     'recipient' if observation['kind'] == 'recipient_closeout' else 'issuer')
+            require(record['role'] == owner, 'W08_JOURNAL_OWNER')
+            w08_observations.append(observation)
+            continue
         index = event.get('index')
         if index is None:
             require(kind in ['history', 'phase', 'complete', 'failed',
@@ -2245,10 +2437,10 @@ def journal_census(records, actions, finished_ns, version='v2'):
         if projection['outcome'] in ['RUNNING', 'NOT_STARTED']:
             projection['outcome'], projection['finished_ns'] = 'TIMED_OUT', finished_ns
         require(all(action[key] == value for key, value in projection.items()), 'TRACE_JOURNAL_CENSUS_MISMATCH')
-        if version == 'v3':
+        if version in ('v3', 'v4'):
             require(all(action.get(key) == value for key, value in observations[action['index']].items()),
                     'TRACE_JOURNAL_CENSUS_MISMATCH')
-    return {'observations': observations, 'owners': owner_events}
+    return {'observations': observations, 'owners': owner_events, **({'w08': w08_observations} if version == 'v4' else {})}
 
 
 def index_array(value, count, code='CONCURRENT_ACTION_CENSUS'):
@@ -2373,7 +2565,7 @@ def validate_v3_inputs(directory, plan, schedule, run_id, manifest_hash, mode, p
             'setup': setup, 'setup_sha256': sha(directory / 'driver/setup/trace.json')}
 
 
-def validate_v3_resource(directory, bridge, run_id, *, w07=None):
+def validate_v3_resource(directory, bridge, run_id, *, w07=None, w08=False):
     resource = read_json(directory / 'resources.json', MAX_RESOURCE_JSON, True)
     fields = {'schema', 'cgroup_io_mode', 'run_id', 'scope', 'process_observations',
             'node_metric_observations', 'storage_observations', 'native_storage_observations',
@@ -2382,6 +2574,12 @@ def validate_v3_resource(directory, bridge, run_id, *, w07=None):
     if w07 is not None and type(w07) is W07VerifiedEvidence:
         fields.add('lifecycle_task_io')
         require(resource.get('lifecycle_task_io') == w07.lifecycle, 'W07_RESOURCE_LIFECYCLE_JOIN')
+    if w08:
+        require(w07 is None, 'W08_RESOURCE_SCOPE')
+        if 'lifecycle_task_io' in resource:
+            fields.add('lifecycle_task_io')
+            require(type(resource['lifecycle_task_io']) is dict and resource['lifecycle_task_io'].get('complete') is True,
+                    'W08_RESOURCE_LIFECYCLE_INCOMPLETE')
     require(set(resource) == fields
             and resource['schema'] == ('cec-concurrent-resource-observations-v8' if w07 is None else W07_RESOURCE_SCHEMA)
             and resource['run_id'] == run_id and type(resource['boot_id']) is str and resource['boot_id']
@@ -2411,6 +2609,12 @@ def validate_v3_resource(directory, bridge, run_id, *, w07=None):
     if w07 is not None:
         validate_w07_resource(resource, bridge, w07)
     resource_hash = sha(directory / 'resources.json')
+    if w08:
+        # The coordinator appends its actual terminal wait4 accounting later.
+        # Bind unchanged sampled observations across that owned finalization;
+        # the exporter separately authenticates the complete final file/ledger.
+        resource_hash = hashlib.sha256(resource_bytes({k: v for k, v in resource.items()
+                                                       if k != 'lifecycle_task_io'})).hexdigest()
     if type(w07) is W07VerifiedEvidence:
         closed = w07.events[4]['event']
         measured_path = canonical(Path(w07.event_directory) / closed['terminal_resources']['path'],
@@ -2531,6 +2735,384 @@ def validate_v3_census(census, actions, summary_census, journals, mode, referenc
     return {name: len(values) for name, values in sets.items()}
 
 
+def w08_uint(value, maximum=2**64 - 1, *, nullable=False):
+    require(nullable and value is None or type(value) is int and 0 <= value <= maximum, 'W08_INTEGER')
+    return value
+
+
+def w08_bridge(value):
+    fields = {'clock_name', 'boot_id', 'time_namespace_inode', 'rust_relative_marker_ns',
+              'monotonic_before_ns', 'monotonic_after_ns', 'bracket_width_ns'}
+    require(type(value) is dict and set(value) == fields and value['clock_name'] == 'CLOCK_MONOTONIC'
+            and type(value['boot_id']) is str and re.fullmatch('[0-9a-f-]{36}', value['boot_id']),
+            'W08_CLOCK_BRIDGE')
+    for name in fields - {'clock_name', 'boot_id'}:
+        w08_uint(value[name])
+    require(value['time_namespace_inode'] > 0
+            and value['monotonic_before_ns'] >= value['rust_relative_marker_ns']
+            and value['monotonic_after_ns'] >= value['monotonic_before_ns']
+            and value['bracket_width_ns'] == value['monotonic_after_ns'] - value['monotonic_before_ns'],
+            'W08_CLOCK_BRIDGE')
+    return value
+
+
+def w08_node_record(value, kind):
+    fields = {
+        'slot': {'scheduled_mono_ns', 'deadline_mono_ns', 'admitted_mono_ns'},
+        'enrolled': {'tx_id_hex', 'payment_sha256', 'enrollment_sha256', 'enrolled_mono_ns',
+                     'scheduled_mono_ns', 'deadline_mono_ns'},
+        'ready-action': {'tx_id_hex', 'payment_sha256', 'rc_sha256', 'publication_body_sha256',
+                         'ready_mono_ns', 'target_mono_ns', 'deadline_mono_ns'},
+        'event': {'sequence', 'tx_id_hex', 'kind', 'monotonic_ns', 'invocation_mono_ns', 'phase_attempt',
+                  'peer_index', 'local', 'code', 'action_phase', 'reference_sha256', 'slot_occupancy',
+                  'ready_waiting', 'held'},
+    }
+    require(kind in fields and type(value) is dict
+            and set(value) == fields[kind] | {'schema', 'context_sha256', 'action'}
+            and value['schema'] == 'cec-w08-node-' + kind + '-v1', 'W08_NODE_RECORD_FIELDS')
+    identity(value['context_sha256']); w08_uint(value['action'], 6, nullable=kind == 'event')
+    for name in fields[kind]:
+        item = value[name]
+        if name.endswith(('_sha256', '_hex')):
+            require(kind == 'event' and item is None or identity(item) == item, 'W08_NODE_DIGEST')
+        elif name.endswith('_ns'):
+            w08_uint(item, nullable=kind == 'event' and name == 'invocation_mono_ns')
+    if kind == 'slot':
+        require(value['scheduled_mono_ns'] <= value['admitted_mono_ns'] < value['deadline_mono_ns']
+                and value['deadline_mono_ns'] == value['scheduled_mono_ns'] + 120_000_000_000, 'W08_SLOT_CLOCK')
+    elif kind == 'enrolled':
+        require(value['scheduled_mono_ns'] <= value['enrolled_mono_ns'] < value['deadline_mono_ns'],
+                'W08_ENROLLMENT_CLOCK')
+    elif kind == 'ready-action':
+        require(value['target_mono_ns'] == value['ready_mono_ns']
+                + (0 if value['action'] == 0 else 30_000_000_000), 'W08_HOLD_CLOCK')
+    else:
+        w08_uint(value['sequence'], 1023)
+        for name, maximum in [('phase_attempt', 2), ('peer_index', 3), ('slot_occupancy', 3), ('ready_waiting', 3), ('held', 3)]:
+            w08_uint(value[name], maximum, nullable=True)
+        require(value['local'] is None or type(value['local']) is bool, 'W08_NODE_LOCAL')
+        require(value['code'] is None or type(value['code']) is str
+                and re.fullmatch('[A-Z0-9_]{1,128}', value['code']), 'W08_NODE_CODE')
+        require(value['kind'] in {'ADMITTED', 'ENROLLED', 'READY', 'RELEASE_REQUEST', 'PUBLISH_INTENT',
+            'PUBLISH_CALL', 'PUBLISH_RESULT', 'PHASE_RESULT', 'COLLECTOR_START', 'COLLECTOR_RESULT',
+            'EXPIRED', 'CANCELLED', 'SETTLED', 'FAULT'} and value['action_phase'] in
+            {None, 'scheduled', 'queued', 'acquiring', 'ready_waiting', 'held', 'dispatching', 'released', 'expired', 'cancelled'},
+            'W08_NODE_EVENT_KIND')
+        require(value['invocation_mono_ns'] is None or value['kind'] in {'PUBLISH_CALL', 'PUBLISH_RESULT'}
+                and value['invocation_mono_ns'] <= value['monotonic_ns'], 'W08_INVOCATION_CLOCK')
+    return value
+
+
+def validate_w08_observation(value):
+    fields = {
+        'intent': {'action', 'operation', 'sha256'},
+        'persisted': {'action', 'operation', 'sha256', 'monotonic_ns'},
+        'node': {'sha256', 'event'}, 'granted': {'slot'},
+        'ready_observed': {'ready', 'sha256'}, 'enrolled_observed': {'enrolled', 'sha256'},
+        'work': {'action', 'started', 'monotonic_ns'},
+        'policy': {'monotonic_ns', 'occupancy', 'held', 'ready_waiting', 'actions'},
+        'closeout': {'actual_local_work_inflight', 'node_process_closeout_required', 'unresolved_node_calls'},
+        'recipient_closeout': {'received', 'late_nonactivated', 'activated', 'terminal'},
+    }
+    require(type(value) is dict and value.get('kind') in fields
+            and set(value) == fields[value['kind']] | {'kind'}, 'W08_OBSERVATION_FIELDS')
+    kind = value['kind']
+    if 'sha256' in value:
+        identity(value['sha256'])
+    if 'monotonic_ns' in value:
+        w08_uint(value['monotonic_ns'])
+    if kind in {'intent', 'persisted'}:
+        w08_uint(value['action'], 6, nullable=True)
+        require(value['operation'] in {'offer', 'enrollment', 'release', 'cancel', 'cancel_all', 'settled'}
+                and (value['action'] is None) == (value['operation'] == 'cancel_all'), 'W08_REQUEST_KIND')
+    elif kind == 'node':
+        w08_node_record(value['event'], 'event')
+    elif kind in {'granted', 'ready_observed', 'enrolled_observed'}:
+        name, record_kind = {'granted': ('slot', 'slot'), 'ready_observed': ('ready', 'ready-action'),
+                             'enrolled_observed': ('enrolled', 'enrolled')}[kind]
+        w08_node_record(value[name], record_kind)
+    elif kind == 'work':
+        require(w08_uint(value['action'], 6) > 0 and type(value['started']) is bool, 'W08_WORK_FIELDS')
+    elif kind == 'policy':
+        for name in ('occupancy', 'held', 'ready_waiting'):
+            w08_uint(value[name], 3)
+        require(value['held'] + value['ready_waiting'] <= value['occupancy']
+                and type(value['actions']) is list and len(value['actions']) == 6, 'W08_POLICY_CENSUS')
+        clocks = {'scheduled_mono_ns', 'deadline_mono_ns', 'offered_mono_ns', 'slot_mono_ns',
+                  'ready_mono_ns', 'hold_mono_ns', 'target_mono_ns', 'expired_mono_ns',
+                  'cancelled_mono_ns', 'released_mono_ns'}
+        for index, row in enumerate(value['actions'], 1):
+            require(type(row) is dict and set(row) == clocks | {'action', 'phase', 'cancel_reason', 'attempts'}
+                    and type(row['action']) is int and row['action'] == index
+                    and row['phase'] in {'Scheduled', 'Queued', 'Acquiring', 'ReadyWaiting', 'Held',
+                        'Dispatching', 'Released', 'Expired', 'Cancelled'}
+                    and type(row['attempts']) is list and len(row['attempts']) <= 3, 'W08_POLICY_ACTIONS')
+            for name in clocks:
+                w08_uint(row[name], nullable=name not in {'scheduled_mono_ns', 'deadline_mono_ns'})
+            require(row['deadline_mono_ns'] == row['scheduled_mono_ns'] + 120_000_000_000,
+                    'W08_POLICY_DEADLINE')
+            require(row['cancel_reason'] is None or type(row['cancel_reason']) is str
+                    and re.fullmatch('[A-Z][A-Z0-9_]{0,127}', row['cancel_reason']), 'W08_POLICY_CODE')
+            for attempt in row['attempts']:
+                require(type(attempt) is dict and set(attempt) == {'intent_mono_ns', 'finished_mono_ns',
+                    'dispatched_mono_ns', 'error'}, 'W08_POLICY_ATTEMPT')
+                for name in ('intent_mono_ns', 'finished_mono_ns', 'dispatched_mono_ns'):
+                    w08_uint(attempt[name], nullable=name != 'intent_mono_ns')
+                require(attempt['error'] is None or type(attempt['error']) is str
+                        and re.fullmatch('[A-Z][A-Z0-9_]{0,127}', attempt['error']), 'W08_POLICY_CODE')
+    elif kind == 'closeout':
+        require(value['actual_local_work_inflight'] is False
+                and type(value['node_process_closeout_required']) is bool
+                and w08_uint(value['unresolved_node_calls'], 1024) == 0, 'W08_WORK_CLOSEOUT')
+    elif kind == 'recipient_closeout':
+        sets = {name: index_array(value[name], 6) for name in fields[kind]}
+        require(sets['received'] == sets['late_nonactivated'] | sets['activated']
+                and not sets['late_nonactivated'] & sets['activated']
+                and sets['activated'] == sets['terminal'], 'W08_RECIPIENT_CLOSEOUT')
+    return value
+
+
+def validate_w08_census(census, actions, summary_census, journals):
+    names = {'assigned_indices', 'scheduler_rejected', 'issuer_terminal_without_task', 'task_received_indices',
+             'task_received_late_nonactivated', 'activated_indices', 'task_received_activated_terminal'}
+    require(type(census) is dict and set(census) == names | {'schema', 'recipient_layout'}
+            and census['schema'] == 'cec-w08-independent-recipient-census-v1'
+            and census['recipient_layout'] == 'independent action recipients; wallet dropped before recipient closeout'
+            and census == summary_census and len(actions) == 6, 'W08_CENSUS_FIELDS')
+    sets = {name: index_array(census[name], 6) for name in names}
+    derived = {name: set() for name in names}
+    derived['assigned_indices'] = set(range(1, 7))
+    for action in actions:
+        index = action['index']; observation = journals['observations'][index]
+        require(action['offered_ns'] is not None and action['dequeued_ns'] is not None
+                and action['enqueue_bracket'][2] is True and action['finished_ns'] is not None, 'W08_TERMINAL_OFFER')
+        queued = observation['observation_enqueue_bracket']; dequeued = observation['observation_dequeued_ns']
+        if queued is None:
+            require(observation['observation_queue_intent_ns'] is None and dequeued is None
+                    and ((action['outcome'] == 'PREPARED_NOT_SUBMITTED' and action['prepared'] is not None)
+                         or (action['outcome'] == 'NOT_DISPATCHED_BEFORE_DEADLINE' and action['prepared'] is None)),
+                    'W08_ISSUER_TERMINAL')
+            derived['issuer_terminal_without_task'].add(index)
+        else:
+            require(queued[2] is True and dequeued is not None and action['prepared'] is not None
+                    and observation['observation_queue_intent_ns'] is not None
+                    and action['outcome'] in {'PASS', 'TIMED_OUT', 'POLL_LIMIT'}, 'W08_RECIPIENT_TERMINAL')
+            derived['task_received_indices'].add(index)
+            if dequeued >= action['deadline_ns']:
+                require(action['outcome'] == 'TIMED_OUT' and action['observer_turns'] == [], 'W08_LATE_RECIPIENT')
+                derived['task_received_late_nonactivated'].add(index)
+            else:
+                derived['activated_indices'].add(index); derived['task_received_activated_terminal'].add(index)
+    require(sets == derived, 'W08_CENSUS_JOIN')
+    closeouts = [row for row in journals['w08'] if row['kind'] == 'recipient_closeout']
+    require(len(closeouts) == 1 and all(set(closeouts[0][key]) == sets[name] for key, name in
+        [('received', 'task_received_indices'), ('late_nonactivated', 'task_received_late_nonactivated'),
+         ('activated', 'activated_indices'), ('terminal', 'task_received_activated_terminal')]), 'W08_RECIPIENT_JOURNAL_JOIN')
+    return {name: len(values) for name, values in sets.items()}
+
+
+def validate_w08_join(directory, plan, trace, summary, journals):
+    context = trace['w08_context']
+    require(type(context) is dict and set(context) == {'schema', 'node_context_sha256', 'node_ready',
+        'node_started', 'clock_bridge', 'arrival_start_mono_ns', 'authority', 'slot_capacity', 'hold_ns',
+        'max_attempts', 'slot_occupancy_is_actual_work_stopped', 'dispatch_boundary'}
+        and context['schema'] == 'cec-w08-driver-context-v1'
+        and context['slot_capacity'] == 3 and context['hold_ns'] == 30_000_000_000
+        and context['max_attempts'] == 3 and context['slot_occupancy_is_actual_work_stopped'] is False
+        and context['dispatch_boundary'] == 'ordinary request invocation, not first wire byte'
+        and summary.get('w08_context') == context and summary.get('w08_observations') == trace['w08_observations']
+        and trace['w08_observations'] == journals['w08'], 'W08_CONTEXT_JOIN')
+    for name in ('slot_capacity', 'hold_ns', 'max_attempts'):
+        w08_uint(context[name])
+    bridge = w08_bridge(context['clock_bridge']); later = w08_bridge(trace['clock_bridge'])
+    require(bridge['boot_id'] == later['boot_id'] and bridge['time_namespace_inode'] == later['time_namespace_inode']
+            and bridge['monotonic_after_ns'] <= later['monotonic_before_ns']
+            and bridge['rust_relative_marker_ns'] <= later['rust_relative_marker_ns']
+            and max(b['monotonic_before_ns'] - b['rust_relative_marker_ns'] for b in (bridge, later))
+                <= min(b['monotonic_after_ns'] - b['rust_relative_marker_ns'] for b in (bridge, later)),
+            'W08_COMMON_CLOCK_ORIGIN')
+    epoch = w08_uint(context['arrival_start_mono_ns'])
+    upper = epoch - bridge['monotonic_before_ns'] + bridge['rust_relative_marker_ns']
+    lower = epoch - bridge['monotonic_after_ns'] + bridge['rust_relative_marker_ns']
+    require(0 <= lower <= upper and trace['arrival_start_ns'] == upper
+            and trace['arrival_window_end_ns'] == lower + 60_000_000_000
+            and trace['global_drain_deadline_ns'] == lower + 180_000_000_000, 'W08_CONSERVATIVE_WINDOW')
+    reference_path = canonical(Path(plan['reference_plan_file']), directory / 'private', True)
+    require(reference_path == directory / 'private/reference-plan.json', 'W08_REFERENCE_PATH')
+    reference = read_json(reference_path, 65536, True)
+    require(set(reference) == {'schema', 'run_directory', 'run_id', 'run_manifest_sha256', 'output_directory',
+        'poll_interval_ms', 'max_polls_per_action', 'artifact_timeout_ms', 'max_exact_retries', 'actions'}
+        and reference['schema'] == 'cec-wallet-end-to-end-plan-v1'
+        and reference['run_id'] == trace['run_id'] and reference['run_manifest_sha256'] == trace['run_manifest_sha256']
+        and reference['output_directory'] == str(directory / 'driver')
+        and (reference['poll_interval_ms'], reference['max_polls_per_action'], reference['artifact_timeout_ms'],
+             reference['max_exact_retries']) == (1000, 120, 2000, 2)
+        and type(reference['actions']) is list and len(reference['actions']) == 7, 'W08_REFERENCE_FIELDS')
+    run_path = canonical(Path(reference['run_directory']), ROOT / '.local')
+    for index, action in enumerate(reference['actions']):
+        require(set(action) == {'sample', 'sender_config', 'recipient_config', 'request_file', 'deadline_seconds', 'depends_on'}
+                and action['sample'] == ('warmup' if index == 0 else 'measured')
+                and type(action['deadline_seconds']) is int and action['deadline_seconds'] == 120
+                and action['depends_on'] is None, 'W08_REFERENCE_ACTION')
+        for role, field in [('s', 'sender_config'), ('r', 'recipient_config')]:
+            require(canonical(Path(action[field]), run_path / 'wallet-configs', True)
+                    == run_path / f'wallet-configs/{role}{index:02}.json', 'W08_INDEPENDENT_WALLETS')
+        request = canonical(Path(action['request_file']), directory / 'private', True)
+        require(request == directory / f'private/request-{index}.json', 'W08_REQUEST_PATH')
+        value = read_json(request, 65536, True)
+        require(set(value) == {'address', 'amount'} and type(value['address']) is str and value['address']
+                and type(value['amount']) is int and value['amount'] == 40, 'W08_REQUEST_SHAPE')
+    cec = trace['mode'] == 'cec'; gate = run_path / 'w08-node-gate/v000'
+    require(context['authority'] == ('CEC_NODE_PURE_POLICY' if cec else 'BFT_DRIVER_PURE_POLICY'), 'W08_AUTHORITY')
+    def read_gate(name, expected=None, digest=None):
+        path = canonical(gate / name, gate, True); value = read_json(path, 1024**2, True)
+        require(expected is None or value == expected, 'W08_GATE_RECORD_CHANGED')
+        require(digest is None or sha(path) == digest, 'W08_GATE_RECORD_DIGEST')
+        return value
+    if cec:
+        gate_context = read_gate('context.json', digest=identity(context['node_context_sha256']))
+        require(gate_context['run_directory'] == str(run_path) and gate_context['run_id'] == trace['run_id']
+                and gate_context['manifest_sha256'] == trace['run_manifest_sha256']
+                and gate_context['kind'] == trace['kind'] and gate_context['mode'] == 'cec'
+                and gate_context['operator_id'] == 'v000' and gate_context['signer_index'] == 0, 'W08_GATE_RUN_JOIN')
+        ready = read_gate('node-ready.json', context['node_ready'])
+        require(set(ready) == {'schema', 'context_sha256', 'pid', 'process_start_ticks', 'clock_name', 'monotonic_ns', 'pure_policy_sha256'}
+                and ready['schema'] == 'cec-w08-node-ready-v1' and ready['context_sha256'] == context['node_context_sha256']
+                and ready['clock_name'] == 'CLOCK_MONOTONIC'
+                and ready['pure_policy_sha256'] == trace['provenance']['w08_policy_sha256']
+                and w08_uint(ready['pid'], 2**32 - 1) > 0 and w08_uint(ready['process_start_ticks']) > 0
+                and w08_uint(ready['monotonic_ns']) <= epoch, 'W08_NODE_READY_JOIN')
+        started = read_gate('started.json', context['node_started'])
+        require(set(started) == {'schema', 'context_sha256', 'setup_sha256', 'warmup_complete_sha256',
+            'started_mono_ns', 'arrival_start_mono_ns', 'arrival_end_mono_ns', 'drain_deadline_mono_ns'}
+            and started['schema'] == 'cec-w08-node-started-v1' and started['context_sha256'] == context['node_context_sha256']
+            and started['setup_sha256'] == sha(directory / 'driver/setup/trace.json')
+            and started['warmup_complete_sha256'] == sha(gate / 'completed-00.json')
+            and w08_uint(started['started_mono_ns']) + 100_000_000 == epoch
+            and started['arrival_start_mono_ns'] == epoch and started['arrival_end_mono_ns'] == epoch + 60_000_000_000
+            and started['drain_deadline_mono_ns'] == epoch + 180_000_000_000, 'W08_NODE_STARTED_JOIN')
+    else:
+        require(context['node_context_sha256'] is None and context['node_ready'] is None
+                and context['node_started'] is None and not gate.exists(), 'W08_CONTROL_NO_GATE')
+    active, requests, node_count, closeouts = set(), {}, 0, 0
+    calls, collectors = {}, set()
+    for observation in journals['w08']:
+        kind = observation['kind']
+        if kind == 'work':
+            index = observation['action']
+            if observation['started']:
+                require(not closeouts and index not in active and len(active) < 3, 'W08_ACTUAL_WORK_CENSUS'); active.add(index)
+            else:
+                require(index in active, 'W08_ACTUAL_WORK_CENSUS'); active.remove(index)
+        elif kind in {'intent', 'persisted'}:
+            require(cec, 'W08_CONTROL_NODE_REQUEST')
+            key = (observation['operation'], observation['action'])
+            if kind == 'intent':
+                require(key not in requests, 'W08_DUPLICATE_REQUEST'); requests[key] = observation['sha256']
+            else:
+                require(requests.pop(key, None) == observation['sha256'], 'W08_REQUEST_WITHOUT_INTENT')
+                prefix = {'offer': 'offer', 'enrollment': 'action', 'release': 'release', 'cancel': 'cancel',
+                          'cancel_all': 'cancel-all', 'settled': 'settled'}[key[0]]
+                name = prefix + ('' if key[1] is None else f'-{key[1]:02}') + '.json'
+                value = read_gate(name, digest=observation['sha256'])
+                require(value['context_sha256'] == context['node_context_sha256']
+                        and (key[1] is None or value.get('action') == key[1]), 'W08_REQUEST_CONTEXT')
+        elif kind in {'node', 'granted', 'ready_observed', 'enrolled_observed'}:
+            require(cec, 'W08_CONTROL_NODE_OBSERVATION')
+            key = {'node': 'event', 'granted': 'slot', 'ready_observed': 'ready', 'enrolled_observed': 'enrolled'}[kind]
+            value = observation[key]
+            require(value['context_sha256'] == context['node_context_sha256'], 'W08_OBSERVATION_CONTEXT')
+            if kind != 'node' and value['action'] > 0:
+                action = trace['actions'][value['action'] - 1]
+                scheduled = epoch + (value['action'] - 1) * 10_000_000_000
+                require(value['deadline_mono_ns'] == scheduled + 120_000_000_000, 'W08_ORIGINAL_NODE_CUTOFF')
+                if kind == 'granted':
+                    require(value['scheduled_mono_ns'] == scheduled, 'W08_SLOT_ORIGINAL_OFFER')
+                else:
+                    require(value['tx_id_hex'] == action['tx_id_hex'] and type(action['prepared']) is dict
+                            and value['payment_sha256'] == action['prepared']['sha256'], 'W08_PREPARED_PAYMENT_JOIN')
+            if kind == 'ready_observed':
+                for prefix, field in [('payment', 'payment_sha256'), ('rc', 'rc_sha256'), ('publish', 'publication_body_sha256')]:
+                    artifact = canonical(gate / f'{prefix}-{value["action"]:02}.bin', gate, True)
+                    require(0 < regular(artifact, True).st_size <= 16 * 1024**2
+                            and sha(artifact) == value[field], 'W08_EXACT_READY_ARTIFACT_BYTES')
+            if kind == 'node':
+                require(value['sequence'] == node_count, 'W08_NODE_EVENT_SEQUENCE')
+                require(value['kind'] != 'FAULT', 'W08_NODE_FAULT_IN_COMPLETE_COLLECTION')
+                name = f'event-{node_count:04}.json'; node_count += 1
+                action_key = (value['action'], value['tx_id_hex'])
+                call_key = (*action_key, value['phase_attempt'], value['peer_index'], value['local'])
+                if value['kind'] in {'COLLECTOR_START', 'COLLECTOR_RESULT', 'PUBLISH_INTENT', 'PUBLISH_CALL', 'PUBLISH_RESULT'}:
+                    require(value['action'] is not None and value['tx_id_hex'] is not None, 'W08_NODE_WORK_IDENTITY')
+                    if value['kind'].startswith('COLLECTOR_'):
+                        require(all(value[name] is None for name in ('phase_attempt', 'peer_index', 'local', 'invocation_mono_ns')),
+                                'W08_COLLECTOR_IDENTITY')
+                    else:
+                        require(all(value[name] is not None for name in ('phase_attempt', 'peer_index', 'local')),
+                                'W08_PUBLICATION_IDENTITY')
+                if value['kind'] == 'COLLECTOR_START':
+                    require(action_key not in collectors, 'W08_COLLECTOR_REENTRY'); collectors.add(action_key)
+                elif value['kind'] == 'COLLECTOR_RESULT':
+                    require(action_key in collectors, 'W08_COLLECTOR_RESULT_WITHOUT_START'); collectors.remove(action_key)
+                elif value['kind'] == 'PUBLISH_INTENT':
+                    require(call_key not in calls, 'W08_PUBLICATION_REENTRY'); calls[call_key] = None
+                elif value['kind'] == 'PUBLISH_CALL':
+                    require(call_key in calls and calls[call_key] is None and value['invocation_mono_ns'] is not None,
+                            'W08_PUBLICATION_WITHOUT_INTENT'); calls[call_key] = value['invocation_mono_ns']
+                elif value['kind'] == 'PUBLISH_RESULT':
+                    require(call_key in calls and calls[call_key] == value['invocation_mono_ns'], 'W08_PUBLICATION_RESULT')
+                    del calls[call_key]
+            else:
+                name = f'{key}-{value["action"]:02}.json'
+            read_gate(name, value, observation.get('sha256'))
+        elif kind == 'policy':
+            require(not cec, 'W08_CEC_DRIVER_POLICY')
+        elif kind == 'closeout':
+            require(not closeouts and not active and not requests and not calls and not collectors
+                    and observation['node_process_closeout_required'] is cec, 'W08_COLLECTION_CLOSEOUT')
+            closeouts += 1
+    require(closeouts == 1 and not active and not requests and not calls and not collectors, 'W08_COLLECTION_INCOMPLETE')
+    counts = validate_w08_census(trace['producer_recipient_census'], trace['actions'],
+                               summary.get('producer_recipient_census'), journals)
+    resources = validate_v3_resource(directory, later, trace['run_id'], w08=True)
+    return {'reference_sha256': sha(reference_path), 'setup_sha256': sha(directory / 'driver/setup/trace.json'),
+        'resource_observations_sha256': resources['resources_sha256'], 'periodic_samples': resources['periodic_samples'],
+        'producer_recipient_counts': counts, 'node_events_observed': node_count,
+        'node_context_sha256': context['node_context_sha256'], 'process_closeout': 'EXTERNAL_CENSUS_REQUIRED'}
+
+
+def w08_gate_closeout(run_path, context_sha256):
+    """Recorded node return is not process closure; callers retain wait4 authority."""
+    gate = run_path / 'w08-node-gate/v000'
+    if context_sha256 is None:
+        require(not (run_path / 'w08-node-gate').exists(), 'W08_CONTROL_NO_GATE')
+        return {'schema': 'cec-w08-node-closeout-observation-v1', 'gate_context_sha256': None,
+                'node_return': None, 'events': [], 'process_closure_authority': 'OWNED_PID_WAIT4_CENSUS'}
+    identity(context_sha256)
+    require(sha(canonical(gate / 'context.json', gate, True)) == context_sha256, 'W08_CLOSEOUT_CONTEXT')
+    events = []
+    for path in sorted(gate.glob('event-*.json')):
+        require(path.name == f'event-{len(events):04}.json' and len(events) < 1024, 'W08_FINAL_EVENT_SEQUENCE')
+        event = w08_node_record(read_json(canonical(path, gate, True), 65536, True), 'event')
+        require(event['sequence'] == len(events) and event['context_sha256'] == context_sha256, 'W08_FINAL_EVENT_CONTEXT')
+        events.append({'path': str(path.relative_to(run_path)), 'sha256': sha(path)})
+    node_return = None
+    path = gate / 'closed.json'
+    if os.path.lexists(path):
+        value = read_json(canonical(path, gate, True), 65536, True)
+        require(type(value) is dict and set(value) == {'schema', 'context_sha256', 'closed_mono_ns',
+            'runtime_code', 'cleanup_scope', 'primary_error'}
+            and value['schema'] == 'cec-w08-node-closed-v1' and value['context_sha256'] == context_sha256
+            and value['cleanup_scope'] == 'RUNTIME_RETURNED_EXTERNAL_CENSUS_REQUIRED', 'W08_NODE_RETURN_FIELDS')
+        w08_uint(value['closed_mono_ns'])
+        for name in ('runtime_code', 'primary_error'):
+            require(value[name] is None or type(value[name]) is str
+                    and len(value[name].encode()) <= 4096, 'W08_NODE_RETURN_CODE')
+        node_return = {'path': str(path.relative_to(run_path)), 'sha256': sha(path), 'observation': value}
+    return {'schema': 'cec-w08-node-closeout-observation-v1', 'gate_context_sha256': context_sha256,
+            'node_return': node_return, 'events': events, 'process_closure_authority': 'OWNED_PID_WAIT4_CENSUS'}
+
+
 def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, provenance, *, w07=None):
     plan_path = directory / 'private/concurrent-plan.json'
     plan = read_json(plan_path, private=True)
@@ -2541,7 +3123,7 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
     if enabled_w07:
         w07_context(w07, run_id, mode)
     version = {'cec-concurrent-load-plan-v1': 'v1', 'cec-concurrent-load-plan-v2': 'v2',
-               'cec-concurrent-load-plan-v3': 'v3'}[schedule['schema']]
+               'cec-concurrent-load-plan-v3': 'v3', 'cec-concurrent-load-plan-v4': 'v4'}[schedule['schema']]
     count, spacing, drain = schedule['measured_actions'], schedule['arrival_interval_ms'] * 1000000, schedule['drain_seconds'] * 1000000000
     trace = read_json(directory / 'driver/trace.json', private=True)
     summary = read_json(directory / 'driver/summary.json', private=True)
@@ -2549,8 +3131,10 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
             'plan_sha256', 'provenance', 'bounds', 'arrival_start_ns', 'arrival_window_end_ns',
             'global_drain_deadline_ns', 'finished_ns', 'role_sequences', 'role_recorded_ns', 'completed_roles',
             'actions', 'history', 'role_phases', 'failures', 'journal_event_count', 'journal_deliveries'}
-    if version == 'v3':
+    if version in ('v3', 'v4'):
         trace_fields |= {'clock_bridge', 'producer_recipient_census'}
+    if version == 'v4':
+        trace_fields |= {'w08_context', 'w08_observations'}
     if enabled_w07:
         trace_fields.add('w07_release')
     require(enabled_w07 or 'w07_release' not in summary, 'W07_UNEXPECTED_RELEASE')
@@ -2566,7 +3150,7 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
         'arrival_queue': count, 'observation_queue': count + 1}
     require(type(trace['bounds']) is dict and all(type(trace['bounds'].get(key)) is type(value)
             and trace['bounds'][key] == value for key, value in expected_bounds.items()), 'TRACE_PLAN_BOUNDS')
-    if version == 'v3':
+    if version in ('v3', 'v4'):
         required_bounds = {'calibration_only', 'measured_actions', 'spacing_ns', 'per_action_limit_ns',
             'drain_limit_ns', 'issuer_census_grace_ns', 'issuer_census_deadline_ns', 'observer_roles',
             'issuer_roles', 'arrival_roles', 'reducer_roles', 'rayon_threads', 'history_helpers_from_history_role',
@@ -2576,6 +3160,8 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
             'role_journal_max_bytes', 'event_max_bytes', 'trace_max_bytes', 'history_max_height',
             'history_max_bytes', 'status_is_finality', 'capacity_or_steady_state_claim',
             'artifact_timeout_ms', 'initial_shared_history'}
+        if version == 'v4':
+            required_bounds -= {'artifact_timeout_ms', 'initial_shared_history'}
         require(set(trace['bounds']) == required_bounds, 'TRACE_PLAN_BOUNDS')
         bridge = trace['clock_bridge']
         require(type(bridge) is dict and set(bridge) == {'clock_name', 'boot_id', 'time_namespace_inode',
@@ -2637,11 +3223,11 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
     start = trace['arrival_start_ns']
     require(all(type(trace[key]) is int and 0 <= trace[key] < 2**64 for key in
                 ('arrival_start_ns', 'arrival_window_end_ns', 'global_drain_deadline_ns', 'finished_ns'))
-            and (enabled_w07 or (trace['arrival_window_end_ns'] == start + count * spacing
+            and (enabled_w07 or version == 'v4' or (trace['arrival_window_end_ns'] == start + count * spacing
                  and trace['global_drain_deadline_ns'] == start + count * spacing + drain))
             and trace['finished_ns'] >= start,
             'ARRIVAL_WINDOW_MISMATCH')
-    if version in ('v2', 'v3'):
+    if version in ('v2', 'v3', 'v4'):
         require(type(trace['bounds'].get('issuer_census_grace_ns')) is int
                 and trace['bounds']['issuer_census_grace_ns'] == 120000000000
                 and type(trace['bounds'].get('issuer_census_deadline_ns')) is int
@@ -2651,13 +3237,15 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
     for index, action in enumerate(actions, 1):
         require(type(action['index']) is int and action['index'] == index
                 and action['scheduled_ns'] == start + (index - 1) * spacing
-                and action['deadline_ns'] == min(action['scheduled_ns'] + 120000000000, trace['global_drain_deadline_ns'])
+                and action['deadline_ns'] == min(action['scheduled_ns'] + 120000000000
+                    - (w08_bridge(trace['w08_context']['clock_bridge'])['bracket_width_ns'] if version == 'v4' else 0),
+                    trace['global_drain_deadline_ns'])
                 and action['command_in_flight'] is False and not action['direct_http_intents'], 'ACTION_CENSUS_OR_DEADLINE')
         for attempt, http in action['http'].items():
             finished = http['finished_ns']
             finished_valid = (type(finished) is int
                 and http['started_ns'] <= finished <= trace['finished_ns'])
-            if version == 'v3':
+            if version in ('v3', 'v4'):
                 finished_valid = finished_valid or finished is None and http['admitted'] is False
             require(attempt in ['0', '1', '2'] and http['attempt'] == int(attempt)
                     and type(http['started_ns']) is int and 0 <= http['started_ns'] <= trace['finished_ns']
@@ -2710,6 +3298,8 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
               'locally_rejected', 'timed_out', 'stalled_poll_limit', 'known_unresolved_submitted']}}
     if v3 is not None:
         result['v3'] = v3
+    if version == 'v4':
+        result['w08'] = validate_w08_join(directory, plan, trace, summary, journals)
     if type(w07) is W07VerifiedEvidence:
         validate_w07_closure(directory, result, w07)
     return result
@@ -2991,8 +3581,8 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
     require(storage_requester is None or callable(storage_requester), 'TRUSTED_STORAGE_REQUESTER_REQUIRED')
     require(child_observer is None or callable(child_observer), 'TRUSTED_CHILD_OBSERVER_REQUIRED')
     require(plan_version in ('cec-concurrent-load-plan-v1', 'cec-concurrent-load-plan-v2',
-                             'cec-concurrent-load-plan-v3'), 'CONCURRENT_PLAN_VERSION')
-    resource_v8 = plan_version == 'cec-concurrent-load-plan-v3'
+                             'cec-concurrent-load-plan-v3', 'cec-concurrent-load-plan-v4'), 'CONCURRENT_PLAN_VERSION')
+    resource_v8 = plan_version in ('cec-concurrent-load-plan-v3', 'cec-concurrent-load-plan-v4')
     private_plan = read_json(plan, private=True) if resource_v8 else {}
     if resource_v8:
         validate_concurrent_plan(private_plan)
