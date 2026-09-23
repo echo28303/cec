@@ -400,17 +400,22 @@ fn private_create_only_and_held_directory_identity_preserve_first_bytes() {
 }
 
 #[test]
-fn native_readiness_refusal_precedes_reference_or_wallet_open() {
+fn w08_reference_validation_precedes_runtime_outputs() {
     let fixture = Fixture::new();
     let path = fixture.0.join("plan.json");
+    let reference = fixture.0.join("reference.json");
     let raw = serde_json::to_vec(&json!({"schema":"cec-concurrent-load-plan-v4",
-        "reference_plan_file":fixture.0.join("DOES-NOT-EXIST"),"kind":"consensus_only",
+        "reference_plan_file":reference,"kind":"consensus_only",
         "measured_actions":6,"arrival_interval_ms":10000,"offered_interval_ms":60000,
         "drain_seconds":120,"artifact_poll_interval_ms":1000,"history_poll_interval_ms":1000,
         "observer_roles":2,"retry_rounds":2}))
     .unwrap();
     fs::write(&path, raw).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    rejects(execute(&path, Instant::now()), "W08_NATIVE_NOT_READY");
+    rejects(execute(&path, Instant::now()), "PRIVATE_PATH_IO");
     assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+    fs::write(&reference, b"{}").unwrap();
+    fs::set_permissions(&reference, fs::Permissions::from_mode(0o600)).unwrap();
+    rejects(execute(&path, Instant::now()), "PLAN_ENCODING");
+    assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
 }
