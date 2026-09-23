@@ -602,6 +602,9 @@ def execute(plan_path, pin):
                 'driver_sha256':driver['binaries']['driver']['sha256'], 'driver_freeze':str(args.driver_freeze),
                 'driver_freeze_sha256':args.driver_freeze_sha256, 'network_freeze':str(args.network_freeze),
                 'network_freeze_sha256':args.network_freeze_sha256, 'cgroup_io_mode':'unavailable', 'time_image':tools['time']}
+            if workload.get('schema') == 'cec-w07-workload-v1':
+                need(p['execution'] == 'concurrent', 'W07_CONCURRENT_REQUIRED')
+                bench.update(schema=K.W07_SCHEMA, workload_id='W07')
             if p['execution'] in ('sequential', POSITIVE_EXECUTION):
                 bench.update(schema='cec-ironwood-sequential-namespace-benchmark-v1', execution='sequential')
             if p['execution'] == POSITIVE_EXECUTION:
