@@ -43,6 +43,29 @@ fn accept(state: &mut Events, value: &NodeEvent) {
 }
 
 #[test]
+fn boxed_node_event_preserves_journal_representation() {
+    let node = event(0, "ADMITTED");
+    let expected = json!({
+        "event": "w08",
+        "observation": {
+            "kind": "node",
+            "sha256": "33".repeat(32),
+            "event": serde_json::to_value(&node).expect("public node event"),
+        },
+    });
+    let journal = Event::W08 {
+        observation: Observation::Node {
+            sha256: "33".repeat(32),
+            event: Box::new(node),
+        },
+    };
+    assert_eq!(
+        serde_json::to_value(journal).expect("public journal event"),
+        expected
+    );
+}
+
+#[test]
 fn closed_event_requires_null_fields_and_rejects_unknown_duplicate_fields() {
     let value = serde_json::to_value(event(0, "ADMITTED")).expect("encoding");
     let mut missing = value.clone();

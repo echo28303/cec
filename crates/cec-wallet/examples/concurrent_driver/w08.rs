@@ -10,7 +10,6 @@ pub(super) enum IntentKind {
     Offer,
     Enrollment,
     Release,
-    Cancel,
     CancelAll,
     Settled,
 }
@@ -31,7 +30,7 @@ pub(super) enum Observation {
     },
     Node {
         sha256: String,
-        event: NodeEvent,
+        event: Box<NodeEvent>,
     },
     Granted {
         slot: Slot,
@@ -1378,7 +1377,7 @@ impl Events {
             journal.emit(Event::W08 {
                 observation: Observation::Node {
                     sha256: pin,
-                    event: event.clone(),
+                    event: Box::new(event.clone()),
                 },
             })?;
             self.accept(

@@ -9,6 +9,9 @@ use std::sync::{
 
 mod barrier;
 mod records;
+// The node collector and this driver share the policy; each uses one mode and
+// a different subset of its lifecycle API.
+#[allow(dead_code)]
 mod release;
 mod w08;
 mod workers;
