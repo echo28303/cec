@@ -1146,7 +1146,8 @@ def execute(value, accounting):
                      'route_plan': S.PLAN['routes'], 'namespaces': namespaces},
                     network_hook=hook, launch_context=launch, driver_work_deadline_ns=work_deadline,
                     storage_requester=client.sample_request, child_observer=owned.observe,
-                    **({'w07_hook':w07, 'plan_version':selected_plan['schema']} if selected_w07 else {}))
+                    plan_version='cec-concurrent-load-plan-v1' if sequential else schedule['schema'],
+                    **({'w07_hook':w07} if selected_w07 else {}))
                 require(C.TERMINATION_REQUESTED is None, 'EXTERNAL_TERMINATION')
                 resource = B.read_json(directory / 'resources.json', B.MAX_RESOURCE_JSON, True)
                 require(resource['network_accounting']['status'] == 'COMPLETE', 'NETWORK_COUNTERS_INCOMPLETE')
