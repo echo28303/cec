@@ -22,10 +22,10 @@ import time
 import types
 
 SELF = Path(__file__).resolve()
-BASE_SHA = '46a206e1c68a7dc1721c082e43d722da2b436eb1d87f55808248f289835a974e'
+BASE_SHA = 'a292d81cd9f2ee98c03328eebec6626c407c975cd0478e8f3b8b12fdb04de324'
 PINS = {'cec-net-delivery-gate.py': '99b2904bbb580c45508df1cb6908e570895c75a2a83374c96ae9f02be7326cda',
-        'cec-publication-delivery-adapter.py': '1118d77c26544ab80741d4f6182e62aa4410a0e5a2065ee30d6f74e9e519d9c4',
-        'cec-publication-recovery-observer.py': 'f51bdbb2cc04d9a6ab787cd3e4aaefaf98e042fb4a38a847d624964616b59aa0',
+        'cec-publication-delivery-adapter.py': '448797f0d4097ce42e816ee808f4c073b3a4b30b4dfd08039c4710092f3de8d1',
+        'cec-publication-recovery-observer.py': '338af44c866ebae4c0a77a360d2b9214a2c9c3be0309d408b98dbcfb7543d741',
         'cec-publication-artifact-transport.py': 'a865e426631e79ed1f4fff9f61fcaafc866e73ed00037751bacff7b0e42fbbf7'}
 ORIGINAL = 'crates/cec-lab/tests/publication_availability.py'
 FIXTURE_VALIDATOR = 'crates/cec-lab/tests/ironwood_publication_conflict.py'
