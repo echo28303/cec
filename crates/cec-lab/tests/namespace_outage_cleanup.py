@@ -350,13 +350,15 @@ class W07CleanupCases(unittest.TestCase):
         self.assertEqual(bft.items[7]['native_record']['native_signing_state_after_stop'], {'height': 5})
         self.assertEqual(bft.items[9]['native_record']['native_signing_state_after_stop'], {'height': 6})
 
-    def test_existing_runtime_bytes_are_unchanged_outside_new_opt_in_class(self):
+    def test_runtime_outside_cleanup_matches_reviewed_combined_baseline(self):
         raw = (ROOT / 'scripts/ironwood-native-namespace-smoke.py').read_bytes()
         begin = raw.index(b'class W07DaemonCleanup:')
         end = raw.index(b'def all_snapshots(holders):', begin)
         prior = raw[:begin] + raw[end:]
+        # Combined baseline at 2110e321 includes the reviewed W07 source allowlist
+        # and W08 typed node launch additions outside the cleanup class.
         self.assertEqual(hashlib.sha256(prior).hexdigest(),
-                         '46a206e1c68a7dc1721c082e43d722da2b436eb1d87f55808248f289835a974e')
+                         '6feeb6de4c1a8dc202fd7b0fc8cb5b91c052fb63a48f032a4a8a282b5afd6402')
 
     def test_unplanned_original_v003_zero_exit_before_arm_is_incomplete(self):
         for kind in ('engine', 'node'):
