@@ -26,13 +26,13 @@ import time
 import types
 
 SELF = Path(__file__).resolve()
-BASE_SHA = 'a292d81cd9f2ee98c03328eebec6626c407c975cd0478e8f3b8b12fdb04de324'
+BASE_SHA = 'd167da428506d278027393187c20ff9809fe6bcbd470005bd68468e4ad8059f0'
 PINS = {
     # Reviewed f7140e8 component; native freezes remain separately required.
     'cec-sequential-drain.py': '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321',
     'cec-bench-sequential.py': '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134',
     'cec-benchmark-summary.py': '4ea8e0935b0580beafc7280418241ee4be784abbf7f370e5eecd98f3458ecae2',
-    'cec-bench-concurrent.py': 'e58d3313a78e0c465120a3b532581d3d6b98c9bb8ac838f4edf322a6e57e4717',
+    'cec-bench-concurrent.py': '750992dbee387260b815911be8f2a21d5f992a43f0212a37985895025545e8c5',
     'cec-benchmark-outage.py': '3e1faf1093d9f8172b0ba3cbc7bb8776c563630fa19dc08e8fa28e8c831fbbb6',
     'cec-bench-closed-loop.py': 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8',
     'cec-bench-storage.py': '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7',
