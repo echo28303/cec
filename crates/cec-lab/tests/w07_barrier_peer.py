@@ -5,7 +5,7 @@ from pathlib import Path
 import time
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / 'scripts/cec-w07-barrier-peer.py'
@@ -227,6 +227,34 @@ class FrameAndOrderContract(unittest.TestCase):
 
 
 class CloseoutContract(unittest.TestCase):
+    def already_reaped_peer(self, code):
+        value = object.__new__(M.Peer)
+        value.S = fake_state()
+        value.S.reap = Mock(side_effect=AssertionError('already reaped'))
+        value.item = {'child': NS(returncode=code, stdin=None, stdout=None),
+                      'record': {'reaped': True, 'exit_code': code},
+                      'stderr': NS(fileno=lambda: 99), 'line': None}
+        value.line, value.closed, value.ready_sha = None, False, None
+        return value
+
+    def test_already_reaped_child_must_have_zero_exit_and_empty_stderr(self):
+        with patch.object(M.os, 'fstat', return_value=NS(st_size=0)):
+            good = self.already_reaped_peer(0)
+            good.close()
+            good.close()
+            good.S.reap.assert_not_called()
+            with self.assertRaisesRegex(M.Failure, 'W07_PEER_EXIT'):
+                self.already_reaped_peer(7).close()
+        with patch.object(M.os, 'fstat', return_value=NS(st_size=1)):
+            with self.assertRaisesRegex(M.Failure, 'W07_PEER_STDERR'):
+                self.already_reaped_peer(0).close()
+
+    def test_reaped_record_cannot_disagree_with_observed_returncode(self):
+        value = self.already_reaped_peer(0)
+        value.item['record']['exit_code'] = 3
+        with self.assertRaisesRegex(M.Failure, 'W07_PEER_EXIT'):
+            value.close()
+
     def test_detaches_pipe_ownership_before_closing_and_does_not_retry(self):
         events = []
         child = NS(stdin=None, stdout=None)

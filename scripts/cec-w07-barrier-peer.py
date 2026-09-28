@@ -319,16 +319,20 @@ class Peer:
                     _need(reply['schema'] == CONTROL and reply['status'] == 'CLOSED', 'W07_PEER_CLOSE_FRAME')
                 except BaseException as error:
                     primary = error
-                if item['child'].returncode is None:
-                    try:
-                        _need(self.S.reap(item, time.monotonic() + self.S.remaining(3, True)) == 0,
-                              'W07_PEER_EXIT')
-                        _need(os.fstat(item['stderr'].fileno()).st_size == 0, 'W07_PEER_STDERR')
-                    except BaseException as error:
-                        if primary is None:
-                            primary = error
-                        elif primary is not error:
-                            primary.cec_secondary_errors = (*getattr(primary, 'cec_secondary_errors', ()), error)[:8]
+            try:
+                if not item['record']['reaped']:
+                    self.S.reap(item, time.monotonic() + self.S.remaining(3, True))
+                _need(item['record']['reaped'] is True
+                      and type(item['record'].get('exit_code')) is int
+                      and type(item['child'].returncode) is int
+                      and item['record'].get('exit_code') == item['child'].returncode == 0,
+                      'W07_PEER_EXIT')
+                _need(os.fstat(item['stderr'].fileno()).st_size == 0, 'W07_PEER_STDERR')
+            except BaseException as error:
+                if primary is None:
+                    primary = error
+                elif primary is not error:
+                    primary.cec_secondary_errors = (*getattr(primary, 'cec_secondary_errors', ()), error)[:8]
         finally:
             close_error = _close_once(item)
             if primary is None:

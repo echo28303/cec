@@ -27,7 +27,7 @@ import types
 SELF = Path(__file__).resolve()
 BASE_SHA = '53807568712d457982dc1dec41ea05d6f419c7a7d7160f4b31d73f20cb0c9fba'
 PINS = {
-    'cec-w07-barrier-peer.py': 'a996d31756419da744e2f52ea1967317402033d8b41700506667b31a46cf75bc',
+    'cec-w07-barrier-peer.py': '9a1f0756e46fef90693ae243587bfe9ce5957d052f83fd22f17cae2afe088151',
     # Reviewed f7140e8 component; native freezes remain separately required.
     'cec-sequential-drain.py': '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321',
     'cec-bench-sequential.py': '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134',
