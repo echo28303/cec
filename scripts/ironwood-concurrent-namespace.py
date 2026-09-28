@@ -20,14 +20,14 @@ import select
 import signal
 import socket
 import stat
-import struct
 import sys
 import time
 import types
 
 SELF = Path(__file__).resolve()
-BASE_SHA = 'd167da428506d278027393187c20ff9809fe6bcbd470005bd68468e4ad8059f0'
+BASE_SHA = '53807568712d457982dc1dec41ea05d6f419c7a7d7160f4b31d73f20cb0c9fba'
 PINS = {
+    'cec-w07-barrier-peer.py': 'a996d31756419da744e2f52ea1967317402033d8b41700506667b31a46cf75bc',
     # Reviewed f7140e8 component; native freezes remain separately required.
     'cec-sequential-drain.py': '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321',
     'cec-bench-sequential.py': '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134',
@@ -47,7 +47,7 @@ PINS = {
 FINAL_WORK_RESERVE_NS = 200 * 10**9
 SNAPSHOT_NS = 30 * 10**9
 MODULES = {}
-S = B = C = T = N = P = H = V = J = D = None
+S = B = C = T = N = P = H = V = J = D = Q = None
 POSITIVE_SCHEMA = 'cec-ironwood-n02-positive-namespace-benchmark-v1'
 POSITIVE_AUTHORITY_SCHEMA = 'cec-ironwood-n02-positive-source-authority-v1'
 POSITIVE_CONTROLLER = 'crates/cec-lab/tests/ironwood_n02_native.py'
@@ -118,7 +118,7 @@ def load(name, expected):
 
 
 def bootstrap():
-    global S, B, C, T, N, P, H, V, J, D
+    global S, B, C, T, N, P, H, V, J, D, Q
     S = load('ironwood-native-namespace-smoke.py', BASE_SHA)
     os.environ['CEC_LAB_REPOSITORY'] = str(S.REPO)
     B, C, T, N, P, H = [load(name, PINS[name]) for name in (
@@ -127,6 +127,7 @@ def bootstrap():
     V = load('cec-bench-sequential.py', PINS['cec-bench-sequential.py'])
     J = load('cec-benchmark-summary.py', PINS['cec-benchmark-summary.py'])
     D = load('cec-sequential-drain.py', PINS['cec-sequential-drain.py'])
+    Q = load('cec-w07-barrier-peer.py', PINS['cec-w07-barrier-peer.py'])
     require(B.LIFECYCLE_SHA == PINS['cec-bench-closed-loop.py']
             and B.STORAGE_SAMPLER_SHA == PINS['cec-bench-storage.py']
             and B.NETWORK_ACCOUNTING_SHA == PINS['cec-bench-network.py']
@@ -547,18 +548,16 @@ class OwnedRun:
         return values
 
 
-def w07_barrier_plan(run):
-    """Publish an exact selected plan with the actual live supervisor identity."""
+def w07_barrier_plan(run, peer):
+    """Bind the retained capability-free socket peer before preparation."""
     path = run.path / 'w07.sock'
     require(len(os.fsencode(path)) < 108 and not path.exists() and not path.is_symlink(),
             'W07_FRESH_SOCKET_PATH')
-    supervisor = S.process(os.getpid())
-    executable = B.sha(Path('/proc/self/exe'))
-    require(S.process(os.getpid()) == supervisor and supervisor['state'] not in ('Z', 'X'),
-            'W07_SUPERVISOR_CHANGED')
+    peer.check()
+    supervisor = peer.identity
     return {'schema': 'cec-w07-driver-barrier-v1', 'socket_path': str(path),
         'supervisor_pid': supervisor['pid'], 'supervisor_start_ticks': supervisor['start_ticks'],
-        'supervisor_executable_sha256': executable, 'hold_timeout_seconds': 120}
+        'supervisor_executable_sha256': supervisor['executable_sha256'], 'hold_timeout_seconds': 120}
 
 
 def w07_descendant_chain(driver, leader, process, observe):
@@ -594,17 +593,19 @@ def w07_socket_peer(peer, driver):
 
 class W07Coordinator:
     """One retained warmup/stop/release/close/restart transition; no CLI authority."""
-    def __init__(self, owned, directory, plan, freezes, launch, outage, generations, deadline_ns):
+    def __init__(self, owned, directory, plan, freezes, launch, outage, generations, deadline_ns, peer):
         self.owned, self.directory, self.plan, self.freezes = owned, directory, plan, freezes
         self.launch, self.outage, self.accounting = launch, outage, generations
         self.deadline_ns, self.leader, self.process = deadline_ns, None, None
         self.driver_fd, self.stream, self.ready, self.ready_sha = None, None, None, None
         self.released = False
+        self.peer = peer
 
     def continuity(self):
         self.outage.continuity()
 
     def authenticate(self, peer=None):
+        self.peer.check()
         self.launch.check_holder()
         driver = self.ready['driver']
         require(any(row['child'] is self.leader for row in self.launch.children), 'W07_RETAINED_LAUNCH')
@@ -659,19 +660,9 @@ class W07Coordinator:
         info = path.lstat()
         require(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid()
                 and stat.S_IMODE(info.st_mode) == 0o600, 'W07_SOCKET_CONTEXT')
-        self.stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.stream.settimeout(self.remaining())
-        self.stream.connect(str(path))
-        peer = struct.unpack('3i', self.stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        self.stream = self.peer
+        peer = self.peer.connect(self.ready['driver'], self.ready_sha, self.remaining())
         self.authenticate(peer)
-        notice = bytearray()
-        while not notice.endswith(b'\n'):
-            self.stream.settimeout(self.remaining())
-            block = self.stream.recv(4097-len(notice))
-            require(block and len(notice)+len(block) <= 4096, 'W07_NOTICE_FRAME')
-            notice.extend(block)
-        require(bytes(notice).count(b'\n') == 1 and S.parsed(bytes(notice), 4096) == {
-            'schema':'cec-w07-driver-ready-notice-v1','ready_sha256':self.ready_sha}, 'W07_READY_NOTICE')
         self.authenticate(peer)
         # Adapter evidence references are relative to the retained runtime directory.
         raw = S.read(ready_path, 65536)
@@ -681,11 +672,11 @@ class W07Coordinator:
         ancestry = self.authenticate(peer)
         command = {'schema':'cec-w07-driver-barrier-v1','command':'release',
                    'ready_sha256':self.ready_sha,'start_monotonic_ns':armed['start_ns']}
-        self.stream.settimeout(self.remaining())
-        sent_ns = S.now_ns()
-        self.stream.sendall(json.dumps(command, separators=(',', ':')).encode()+b'\n')
-        self.stream.shutdown(socket.SHUT_WR)
-        finished_ns = S.now_ns()
+        before_send = S.now_ns()
+        timing = self.peer.release(command, self.remaining())
+        sent_ns, finished_ns = timing['sent_monotonic_ns'], timing['finished_monotonic_ns']
+        require(type(sent_ns) is int and type(finished_ns) is int
+                and before_send <= sent_ns <= finished_ns <= S.now_ns(), 'W07_PEER_SEND_CLOCK')
         self.released = True
         barrier = self.plan['w07_barrier']
         S.new_file(self.directory/'w07-dispatch.json', S.encoded({
@@ -700,8 +691,8 @@ class W07Coordinator:
             'finished_monotonic_ns':finished_ns}))
         # Keep the authenticated Rust pidfd through measurement and terminal
         # closeout. The retained /usr/bin/time session owns child cleanup.
-        self.stream.close()
-        self.stream = None
+        # Rust authenticates its live peer again after receiving the release.
+        # Retain the capability-free peer until the driver has terminated.
 
     def finish_measurement(self, resource, observation):
         require(self.released and resource['network_accounting']['status'] == 'COMPLETE'
@@ -945,6 +936,8 @@ class W07SignedHeads:
 
 def checked_failure(error):
     classes = (Refused, S.Failure, B.Failure, C.Failure, C.Termination)
+    if Q is not None:
+        classes += (Q.Failure,)
     if V is not None:
         classes += (V.Failure,)
     if J is not None:
@@ -1001,7 +994,7 @@ def execute(value, accounting):
     unit = 'cec-bench-concurrent-' + value['name'] + '.service'
     holders, descriptors, items, forwarders = {}, [], [], {}
     launch = hook = producer = owned = run = None
-    w07 = generations = outage = daemon_cleanup = None
+    w07 = w07_peer = generations = outage = daemon_cleanup = None
     w08_runtime = None
     native_stopped, primary = False, None
     try:
@@ -1053,8 +1046,10 @@ def execute(value, accounting):
                     result['warmup_actions'] = counts['warmup_actions']
                     result['measured_actions'] = counts['measured_actions']
                 else:
+                    if selected_w07:
+                        w07_peer = Q.Peer(S, B, run, S.PLAN['work_deadline_ns'])
                     plan, hashes = B.prepare(Preparation(run), lab, run, directory, workload, value['kind'],
-                        **({'w07_barrier':w07_barrier_plan(run)} if selected_w07 else {}),
+                        **({'w07_barrier':w07_barrier_plan(run, w07_peer)} if selected_w07 else {}),
                         **({'w08_qualification': {
                             'schema': 'cec-w08-preparation-qualification-v1',
                             'run_directory': str(run.path), 'run_id': run.manifest['run_id'],
@@ -1131,7 +1126,7 @@ def execute(value, accounting):
                 require(S.now_ns() + 60 * 10**9 < work_deadline, 'DRIVER_AND_FINAL_COLLECTION_BUDGET')
                 if selected_w07:
                     w07 = W07Coordinator(owned, directory, selected_plan, freezes, launch, outage,
-                                         generations, work_deadline)
+                                         generations, work_deadline, w07_peer)
                 producer = P.Producer(directory / 'private', adapter=N, route_plan=S.PLAN['routes'],
                     binding_without_route=N.expected_binding(run, freezes, generated_sha),
                     processes=N.expected_processes(run.processes(), freezes['binary_sha256']),
@@ -1192,6 +1187,8 @@ def execute(value, accounting):
                     attempt(S.begin_cleanup)
                     if w07 is not None:
                         attempt(w07.close)
+                    if w07_peer is not None:
+                        attempt(w07_peer.close)
                     if hook is not None:
                         attempt(lambda: hook.close(primary))
                     elif producer is not None:
@@ -1635,14 +1632,15 @@ def main():
                                        '--benchmark', '--benchmark-sha256']:
         return enter(Path(args[1]), args[3], args[5], Path(args[7]), args[9], contract, positive=positive)
     require(not positive and len(args) >= 3
-            and args[0] in ('--bridge', '--bridge-n02-positive', '--holder', '--tool', '--probe'),
+            and args[0] in ('--bridge', '--bridge-n02-positive', '--holder', '--tool', '--probe',
+                           '--w07-barrier-peer'),
             'ENTRY_ARGUMENTS')
     mode, directory, expected, *rest = args
     deadline = None
     if len(rest) >= 2 and rest[-2] == '--work-deadline-ns':
         require(re.fullmatch('[1-9][0-9]{0,19}', rest[-1]), 'HELPER_DEADLINE_ARGUMENT')
         deadline, rest = int(rest[-1]), rest[:-2]
-    S.AUXILIARY = mode in ('--holder', '--tool')
+    S.AUXILIARY = mode in ('--holder', '--tool', '--w07-barrier-peer')
     S.context_from_plan(Path(directory), expected, contract=contract)
     storage = load('cec-bench-storage.py', PINS['cec-bench-storage.py'])
     S.MODULES['cec-bench-storage.py'] = storage
@@ -1653,6 +1651,9 @@ def main():
         S.CALL_DEADLINE_NS = deadline
     if mode in ('--bridge', '--bridge-n02-positive'):
         return bridge(rest, positive=mode == '--bridge-n02-positive')
+    if mode == '--w07-barrier-peer':
+        require(not rest, 'W07_PEER_ARGUMENTS')
+        return Q.serve(S, B)
     if mode == '--holder':
         require(len(rest) == 1, 'HOLDER_ARGUMENTS')
         S.holder(rest[0], client_server=(lambda: T.Server(S, storage)) if rest[0] == 'client' else None)

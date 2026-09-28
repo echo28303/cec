@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import struct
 import tempfile
 import types
 import unittest
@@ -39,7 +40,7 @@ class FakeSocket:
     def connect(self, path):
         self.events.append('connect')
     def getsockopt(self, *args):
-        return M.struct.pack('3i', 321, os.geteuid(), os.getegid())
+        return struct.pack('3i', 321, os.geteuid(), os.getegid())
     def recv(self, limit):
         raw, self.notice = self.notice[:limit], self.notice[limit:]
         return raw
@@ -50,6 +51,22 @@ class FakeSocket:
         self.events.append('half_close')
     def close(self):
         self.closed = True
+
+
+class FakePeer(FakeSocket):
+    def check(self):
+        self.events.append('peer_check')
+    def connect(self, driver, ready_sha, remaining):
+        assert remaining > 0
+        self.events.append('connect')
+        M.require(json.loads(self.notice) == {
+            'schema': 'cec-w07-driver-ready-notice-v1', 'ready_sha256': ready_sha}, 'W07_READY_NOTICE')
+        return (driver['pid'], os.geteuid(), os.getegid())
+    def release(self, command, remaining):
+        assert remaining > 0
+        self.sendall(json.dumps(command).encode()+b'\n')
+        self.shutdown(M.socket.SHUT_WR)
+        return {'sent_monotonic_ns': 1000, 'finished_monotonic_ns': 1000}
 
 
 class CoordinatorTests(unittest.TestCase):
@@ -99,15 +116,14 @@ class CoordinatorTests(unittest.TestCase):
             return {'start_ns':500,'cutoff_ns':self.cap.cutoff_ns}
         self.outage=NS(continuity=lambda:self.events.append('continuity'),arm=arm,
             close_measurement=lambda *args:self.events.append(('closed',args)))
+        self.sock=FakePeer(self.events,self.ready_sha)
         self.hook=M.W07Coordinator(self.owned,self.directory,self.plan,
-            {'expected_trace_provenance':{}},NS(),self.outage,self.cap,10**12)
+            {'expected_trace_provenance':{}},NS(),self.outage,self.cap,10**12,self.sock)
         self.hook.authenticate=lambda peer=None:[{'pid':321,'start_ticks':46,'parent_pid':300},
                                                 {'pid':300,'start_ticks':45,'parent_pid':123}]
-        self.sock=FakeSocket(self.events,self.ready_sha)
 
     def start(self):
         with patch.object(M.os,'pidfd_open',return_value=70),patch.object(M.os,'close'), \
-             patch.object(M.socket,'socket',return_value=self.sock), \
              patch.object(Path,'lstat',return_value=NS(st_mode=stat.S_IFSOCK|0o600,st_uid=os.geteuid())):
             self.hook.after_driver_start(self.leader,self.process)
 
@@ -123,9 +139,10 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(dispatch['command'],command)
         self.assertEqual(dispatch['retained_parent']['pid'],300)
         self.assertEqual(dispatch['ancestry'][0]['pid'],321)
-        self.assertTrue(self.sock.closed)
+        self.assertFalse(self.sock.closed) # Remains live for Rust's second peer authentication.
         self.assertEqual(self.hook.driver_fd,70)
         with patch.object(M.os,'close'):self.hook.close()
+        self.assertTrue(self.sock.closed)
 
     def test_bad_ready_never_arms(self):
         self.B.validate_w07_ready=lambda *args:(_ for _ in ()).throw(M.Refused('BAD_READY'))
@@ -220,11 +237,11 @@ class CoordinatorTests(unittest.TestCase):
         self.assertIn('rows = attempt(S.close_all)',text)
         self.assertIn('result[\'w07_generations_sha256\']',text)
 
-    def test_actual_supervisor_identity_is_bound_before_prepare(self):
-        self.S.process=lambda pid:{'pid':pid,'start_ticks':567,'parent_pid':1,'state':'R'}
-        self.B.sha=lambda path:'f'*64
-        barrier=M.w07_barrier_plan(NS(path=self.root))
-        self.assertEqual(barrier['supervisor_pid'],os.getpid())
+    def test_retained_socket_peer_identity_is_bound_before_prepare(self):
+        self.sock.identity={'pid':123,'start_ticks':567,'executable_sha256':'f'*64}
+        barrier=M.w07_barrier_plan(NS(path=self.root),self.sock)
+        self.assertIn('peer_check',self.events)
+        self.assertEqual(barrier['supervisor_pid'],123)
         self.assertEqual(barrier['supervisor_start_ticks'],567)
         self.assertEqual(barrier['supervisor_executable_sha256'],'f'*64)
         self.assertEqual(barrier['socket_path'],str(self.root/'w07.sock'))

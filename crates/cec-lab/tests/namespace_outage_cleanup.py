@@ -355,10 +355,10 @@ class W07CleanupCases(unittest.TestCase):
         begin = raw.index(b'class W07DaemonCleanup:')
         end = raw.index(b'def all_snapshots(holders):', begin)
         prior = raw[:begin] + raw[end:]
-        # Reviewed 04d67759 retains the combined runtime baseline and changes
-        # only the cec-lab source pin to the repaired initializer outside cleanup.
+        # The reviewed successor adds only the source-pinned W07 socket peer
+        # to the concurrent source census; cleanup behavior is unchanged.
         self.assertEqual(hashlib.sha256(prior).hexdigest(),
-                         '2c00f9fa35151543f4585e9cbf090dc6dadb7a0ab01cd6a39044733889a1ef3f')
+                         'a625e0c0111b144e674bacc0928afaebb76abfa707255d9d7b4648c1a67d201f')
 
     def test_unplanned_original_v003_zero_exit_before_arm_is_incomplete(self):
         for kind in ('engine', 'node'):
