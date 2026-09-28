@@ -536,7 +536,7 @@ fn recipient_empty_check(
     origin: Instant,
     index: usize,
     phase: Option<&'static str>,
-) -> Result<()> {
+) -> Result<u64> {
     let action = run.plan.actions.get(index).ok_or(Failure("ACTION_INDEX"))?;
     let mut timings = CommandTimings::new(origin);
     let outcome = cli::run_with_timings(
@@ -575,10 +575,54 @@ fn recipient_empty_check(
         representative_index: index,
     });
     if record_phase {
-        setup_writer.save(trace)
-    } else {
-        Ok(())
+        setup_writer.save(trace)?;
     }
+    height(&outcome)
+}
+
+fn after_warmup_snapshot(
+    run: &Run,
+    trace: &mut Trace,
+    setup_writer: &Writer,
+    origin: Instant,
+    plan: &ConcurrentPlan,
+    initial: Snapshot,
+) -> Result<Snapshot> {
+    let mut newest = None;
+    let mut newest_height = initial.height();
+    for index in plan.recipient_check_indices(true) {
+        // Status independently verifies and persists history. Retain its height
+        // and exact cache so the owner cannot later be handed an older replay.
+        let height = recipient_empty_check(
+            run,
+            trace,
+            setup_writer,
+            origin,
+            index,
+            Some("after_warmup"),
+        )?;
+        if plan.is_w07() && height > newest_height {
+            newest_height = height;
+            newest = Some(&run.configs[&run.plan.actions[index].recipient_config]);
+        }
+    }
+    let Some(config) = newest else {
+        return Ok(initial);
+    };
+    let (verified, _lock) = history(config, &run.genesis, newest_height)?;
+    let History::Checkpoints(replay) = verified else {
+        return Err(Failure("WARMUP_SIGNED_HISTORY_REQUIRED"));
+    };
+    require(
+        replay.blocks().iter().any(|block| {
+            block.height == initial.height() && block.block_hash == initial.replay.native_tip()
+        }),
+        "SHARED_HISTORY_PREFIX_CHANGED",
+    )?;
+    Ok(Snapshot {
+        replay: Arc::from(replay),
+        verified_ns: ns(origin),
+    })
 }
 
 fn initial_setup(
@@ -638,7 +682,7 @@ fn initial_setup(
         .and_then(|v| v["verified_tip_height"].as_u64())
         .ok_or(Failure("WARMUP_SIGNED_HISTORY_REQUIRED"))?;
     let config = &run.configs[&run.plan.actions[0].recipient_config];
-    let (warm_history, _lock) = history(config, &run.genesis, warm_height)?;
+    let (warm_history, lock) = history(config, &run.genesis, warm_height)?;
     let History::Checkpoints(replay) = warm_history else {
         return Err(Failure("WARMUP_SIGNED_HISTORY_REQUIRED"));
     };
@@ -646,16 +690,8 @@ fn initial_setup(
         replay: Arc::from(replay),
         verified_ns: ns(origin),
     };
-    for index in plan.recipient_check_indices(true) {
-        recipient_empty_check(
-            run,
-            &mut trace,
-            &setup_writer,
-            origin,
-            index,
-            Some("after_warmup"),
-        )?;
-    }
+    drop(lock);
+    let snapshot = after_warmup_snapshot(run, &mut trace, &setup_writer, origin, plan, snapshot)?;
     let mut prepared = BTreeMap::new();
     if plan.kind == Kind::ConsensusOnly {
         let deadline = ns(origin)

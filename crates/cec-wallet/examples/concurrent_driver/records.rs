@@ -324,6 +324,9 @@ impl<'a> Journal<'a> {
     pub fn emit(&mut self, event: Event) -> Result<()> {
         self.emit_recorded(event).map(|_| ())
     }
+    pub fn now(&self) -> u64 {
+        ns(self.origin)
+    }
     pub fn emit_recorded(&mut self, event: Event) -> Result<u64> {
         let record = self.append(event)?;
         let recorded_ns = record.recorded_ns;

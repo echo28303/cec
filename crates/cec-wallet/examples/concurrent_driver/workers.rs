@@ -1,5 +1,66 @@
 use super::*;
 
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;
+
+#[derive(Clone, Copy)]
+enum RecipientScanStage {
+    InitialOwner,
+    SharedSnapshot,
+}
+
+// Exhaustive, fixed labels only: never format a wallet error or private data.
+fn wallet_scan_code(error: &cec_wallet::WalletError) -> &'static str {
+    use cec_wallet::WalletError;
+    match error {
+        WalletError::Address => "INVALID_CEC_ADDRESS",
+        WalletError::Network => "WRONG_NETWORK_OR_PROFILE",
+        WalletError::Artifact => "INVALID_WALLET_ARTIFACT",
+        WalletError::NotSynchronized => "WALLET_NOT_SYNCHRONIZED",
+        WalletError::History => "UNVERIFIED_OR_REWOUND_HISTORY",
+        WalletError::Receipt => "INVALID_RECEIPT",
+        WalletError::Request => "RECIPIENT_OR_AMOUNT_MISMATCH",
+        WalletError::Crypto => "NATIVE_CRYPTOGRAPHY_FAILED",
+        WalletError::Note => "INVALID_NOTE_COMMITMENT_OR_OWNERSHIP",
+        WalletError::Insufficient => "INSUFFICIENT_SPENDABLE_NOTES",
+        WalletError::Consolidation => "CHECKPOINTED_CONSOLIDATION_REQUIRED",
+        WalletError::Arithmetic => "ARITHMETIC_OVERFLOW",
+        WalletError::Limit => "LOCAL_WALLET_RESOURCE_LIMIT",
+        WalletError::Io => "WALLET_IO_ERROR",
+        WalletError::Permissions => "PRIVATE_FILE_PERMISSIONS_REQUIRED",
+        WalletError::Busy => "WALLET_ALREADY_OPEN",
+        WalletError::Encryption => "AGE_ENCRYPTION_ERROR",
+        WalletError::JournalRollback => "MISSING_OR_STALE_OPERATION_JOURNAL",
+        WalletError::PersistenceUncertain => "PERSISTENCE_UNCERTAIN_REOPEN_REQUIRED",
+        WalletError::Entropy => "OS_ENTROPY_UNAVAILABLE",
+        WalletError::UnknownOperation => "UNKNOWN_OUTGOING_OPERATION",
+    }
+}
+
+fn recipient_scan_result(
+    scan: impl FnOnce() -> cec_wallet::Result<()>,
+    journal: &mut Journal<'_>,
+    stage: RecipientScanStage,
+) -> Result<()> {
+    let started_ns = journal.now();
+    scan().map_err(|error| {
+        // Preserve the scan failure even if the diagnostic journal also fails.
+        // Existing role closeout still records the terminal failure and cancels.
+        let _ = journal.emit(Event::Phase {
+            index: journal.active,
+            kind: match stage {
+                RecipientScanStage::InitialOwner => "recipient_owner_initial_scan",
+                RecipientScanStage::SharedSnapshot => "recipient_shared_snapshot_apply",
+            },
+            started_ns,
+            finished_ns: journal.now(),
+            code: wallet_scan_code(&error),
+        });
+        Failure("RECIPIENT_SIGNED_SCAN_REJECTED")
+    })
+}
+
 pub(super) struct Pending {
     pub index: usize,
     pub tx: Id,
@@ -1210,9 +1271,10 @@ impl V3Consumer {
                 Wallet::open(&config.wallet_dir, &config.keyring_dir),
                 "RECIPIENT_WALLET_OPEN",
             )?;
-            checked(
-                wallet.scan(&run.genesis.crypto(), &snapshot.replay),
-                "RECIPIENT_SIGNED_SCAN_REJECTED",
+            recipient_scan_result(
+                || wallet.scan(&run.genesis.crypto(), &snapshot.replay),
+                journal,
+                RecipientScanStage::InitialOwner,
             )?;
             journal.emit(Event::RecipientOwnerOpened {
                 owner: ordinal,
@@ -1306,9 +1368,10 @@ impl V3Consumer {
                 snapshot.height() > owner.applied_height,
                 "RECIPIENT_OWNER_SNAPSHOT_ORDER",
             )?;
-            checked(
-                owner.wallet.scan(&run.genesis.crypto(), &snapshot.replay),
-                "RECIPIENT_SIGNED_SCAN_REJECTED",
+            recipient_scan_result(
+                || owner.wallet.scan(&run.genesis.crypto(), &snapshot.replay),
+                journal,
+                RecipientScanStage::SharedSnapshot,
             )?;
             owner.applied_height = snapshot.height();
             journal.emit(Event::RecipientSnapshotApplied {
