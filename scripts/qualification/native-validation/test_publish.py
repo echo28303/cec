@@ -11,6 +11,9 @@ HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location('native_validation_publish', HERE / 'publish.py')
 P = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(P)
+BUILD_SPEC = importlib.util.spec_from_file_location('native_validation_contract_build', HERE / 'build.py')
+BUILD = importlib.util.module_from_spec(BUILD_SPEC)
+BUILD_SPEC.loader.exec_module(BUILD)
 
 
 def adoption_fixture():
@@ -97,16 +100,25 @@ class PublisherBoundaryTests(unittest.TestCase):
 
     def test_w08_contract_digest_follows_route_pinned_source(self):
         paths = {'crates/cec-node/src/w08_gate.rs', 'crates/cec-node/src/lib.rs'}
-        P.B = SimpleNamespace(REQUIRED_W08_PATHS=paths)
+        P.B = SimpleNamespace(REQUIRED_W08_PATHS=paths, encoded=BUILD.encoded)
         source_map = {path: 'a' * 64 for path in paths}
         digest = P.expected_w08_contract_sha256(source_map)
-        self.assertEqual(digest, hashlib.sha256(P.encoded({path: source_map[path]
+        self.assertEqual(digest, hashlib.sha256(BUILD.encoded({path: source_map[path]
             for path in sorted(paths)})).hexdigest())
         changed = dict(source_map)
         changed['crates/cec-node/src/w08_gate.rs'] = 'b' * 64
         self.assertNotEqual(digest, P.expected_w08_contract_sha256(changed))
         with self.assertRaisesRegex(P.Refused, 'W08_CONTRACT_SOURCE_MAP'):
             P.expected_w08_contract_sha256({})
+
+    def test_w08_contract_digest_uses_exact_producer_encoding(self):
+        source_map = {path: hashlib.sha256((BUILD.R / path).read_bytes()).hexdigest()
+                      for path in sorted(BUILD.REQUIRED_W08_PATHS)}
+        producer_digest = hashlib.sha256(BUILD.encoded(source_map)).hexdigest()
+        compact_digest = hashlib.sha256(P.encoded(source_map)).hexdigest()
+        self.assertNotEqual(producer_digest, compact_digest)
+        with patch.object(P, 'B', BUILD):
+            self.assertEqual(P.expected_w08_contract_sha256(source_map), producer_digest)
 
     def test_runtime_image_source_must_match_selected_variant_origin(self):
         P.B = SimpleNamespace(LEAVES={'generator': 'cec-lab', 'node': 'cec-node',

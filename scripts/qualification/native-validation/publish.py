@@ -246,7 +246,8 @@ def expected_w08_contract_sha256(source_map: dict) -> str:
          and all(type(source_map[path]) is str
                  and re.fullmatch(r'[0-9a-f]{64}', source_map[path]) is not None
                  for path in required), 'W08_CONTRACT_SOURCE_MAP')
-    return sha(encoded({path: source_map[path] for path in sorted(required)}))
+    # The frozen contract digest belongs to the source-pinned producer format.
+    return sha(B.encoded({path: source_map[path] for path in sorted(required)}))
 
 
 def validate_runtime_binary_origins(runtime: dict, images: dict, bundle_sources: dict) -> None:
