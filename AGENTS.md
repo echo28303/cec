@@ -25,7 +25,8 @@ and independent reviews. Skip delegation when coordination outweighs its value.
 When the primary is also Sol/High, delegate for parallelism, context isolation,
 or independent review—not assumed model-price savings.
 
-- Preserve the user's primary model, reasoning effort, and mode. Default to Astra/High reasoning for all subagents.
+- Preserve the user's primary model, reasoning effort, and mode. Default to latest
+  model of Luna/Max reasoning for all subagents.
 - Follow the effective `agents.max_concurrent_threads_per_session`: currently
   **32 open children, excluding the primary**. Config controls this ceiling;
   do not impose a fixed smaller cap or spawn to fill a quota. Schedule ready,
