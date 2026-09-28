@@ -25,10 +25,7 @@ and independent reviews. Skip delegation when coordination outweighs its value.
 When the primary is also Sol/High, delegate for parallelism, context isolation,
 or independent review—not assumed model-price savings.
 
-- Preserve the user's primary model, reasoning effort, and mode. Defaults are
-  Sol/High and Plan-mode XHigh; explicit session choices remain authoritative.
-- Every child must use `gpt-5.6-sol` / `high`, matching `[agents]` defaults.
-  Never inherit Astra or a different effort, including Plan-mode XHigh.
+- Preserve the user's primary model, reasoning effort, and mode. Default to Astra/High reasoning for all subagents.
 - Follow the effective `agents.max_concurrent_threads_per_session`: currently
   **32 open children, excluding the primary**. Config controls this ceiling;
   do not impose a fixed smaller cap or spawn to fill a quota. Schedule ready,
