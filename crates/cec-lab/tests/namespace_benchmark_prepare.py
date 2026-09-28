@@ -35,6 +35,11 @@ def command_evidence():
 
 
 class Preparation(unittest.TestCase):
+    def test_live_resource_guard_still_refuses_an_unowned_group(self):
+        with patch.object(Path, 'read_text', return_value='0::/ordinary-development\n'):
+            with self.assertRaisesRegex(P.Refused, 'CEC_CGROUP'):
+                P.zero_swap()
+
     def test_three_execution_kind_combinations(self):
         for execution,kind in [('concurrent','real_wallet'),('concurrent','consensus_only'),('sequential','real_wallet')]:
             p=plan();p.update(execution=execution,kind=kind);P.plan_shape(p)
@@ -203,6 +208,7 @@ class StructuralComposition(unittest.TestCase):
         support=root.parent/'public-support'
         (support/'evidence').mkdir(parents=True, mode=0o700)
         (root/'scripts').mkdir(parents=True, mode=0o700)
+        (root/'.local').mkdir(mode=0o700)
         run=root/'.local/runs/fresh-run';run.mkdir(parents=True,mode=0o700)
         (run/'operation.lock').touch(mode=0o600)
         def write(p,raw):
@@ -261,7 +267,7 @@ class StructuralComposition(unittest.TestCase):
             def method(*args):calls.append(name)
             return method
         B=types.SimpleNamespace(validate_driver_build=record('concurrent-build'),validate_workload=lambda _: {'schema':'cec-concurrent-load-plan-v2'},load_freezes=record('concurrent-freezes'))
-        V=types.SimpleNamespace(validate_driver_build=record('sequential-build'),validate_workload=lambda _: {},load_freezes=record('sequential-freezes'))
+        V=types.SimpleNamespace(validate_driver_build=record('sequential-build'),validate_workload=lambda _: {'schema':'cec-wallet-end-to-end-plan-v1'},load_freezes=record('sequential-freezes'))
         public_profile={Path(k).name:v for k,v in profiles.items()}
         modules={'routing':types.SimpleNamespace(build_route_plan=lambda *args:{'public_routes':True}),
                  'lab':types.SimpleNamespace(profile_artifact_hashes=lambda *args:public_profile)}
@@ -283,7 +289,7 @@ class StructuralComposition(unittest.TestCase):
                 root=Path(tmp)/'repo';support=Path(tmp)/'public-support'
                 with patch.object(P,'ROOT',root),patch.object(P,'SUPPORT',support):
                     p,job,k,c,tools,calls=self.fixture(root,execution,kind)
-                    with patch.object(P,'load_runtime',return_value=(k,c)),patch.object(P,'TOOLS',tools):
+                    with patch.object(P,'zero_swap'),patch.object(P,'load_runtime',return_value=(k,c)),patch.object(P,'TOOLS',tools):
                         result=P.execute(job,P.sha(job.read_bytes()))
                         self.assertEqual(result['status'],'PREPARED_NATIVE_NOT_RUN')
                         prepared=P.parsed(Path(p['prepared_output']).read_bytes())
@@ -320,7 +326,7 @@ class StructuralComposition(unittest.TestCase):
                     else:
                         change_ref('driver_freeze',lambda v:v.update(git_head='0'*40))
                     job.write_bytes(P.encoded(p))
-                    with patch.object(P,'load_runtime',return_value=(k,c)),patch.object(P,'TOOLS',tools):
+                    with patch.object(P,'zero_swap'),patch.object(P,'load_runtime',return_value=(k,c)),patch.object(P,'TOOLS',tools):
                         with self.assertRaises(P.Refused):P.execute(job,P.sha(job.read_bytes()))
                     self.assertFalse(Path(p['prepared_output']).exists())
                     self.assertFalse(Path(p['destination']).exists())
@@ -345,7 +351,7 @@ class StructuralComposition(unittest.TestCase):
                     (run/'processes.json').write_bytes(P.encoded({'run_id':p['run_id'],
                         'manifest_sha256':p['manifest_sha256'],'processes':[]}))
                     job.write_bytes(P.encoded(p))
-                    with patch.object(P,'load_runtime',return_value=(k,c)),patch.object(P,'TOOLS',tools):
+                    with patch.object(P,'zero_swap'),patch.object(P,'load_runtime',return_value=(k,c)),patch.object(P,'TOOLS',tools):
                         with self.assertRaises((P.Refused,OSError)):P.execute(job,P.sha(job.read_bytes()))
                     self.assertFalse(Path(p['prepared_output']).exists())
                     self.assertFalse(Path(p['destination']).exists())

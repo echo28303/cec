@@ -33,7 +33,7 @@ class Consumer(F.Fixtures):
 
     def test_w07_rust_producer_to_supervisor_recipient_phase_handoff(self):
         # Run the real Rust serializer and pass its bytes into the real
-        # supervisor validator. The enclosing command must use cec-ram-only.
+        # supervisor validator. Reuse the caller's selected Cargo target.
         output = self.base / 'rust-w07-setup.json'
         target = Path(os.environ.get('CARGO_TARGET_DIR',
             ROOT / 'target')).resolve()

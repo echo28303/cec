@@ -1,0 +1,59 @@
+{
+  "actions": [
+    {
+      "amount": 40,
+      "depends_on": null,
+      "recipient": "r00",
+      "sample": "warmup",
+      "sender": "s00"
+    },
+    {
+      "amount": 40,
+      "depends_on": null,
+      "recipient": "r01",
+      "sample": "measured",
+      "sender": "s01"
+    },
+    {
+      "amount": 40,
+      "depends_on": null,
+      "recipient": "r02",
+      "sample": "measured",
+      "sender": "s02"
+    },
+    {
+      "amount": 40,
+      "depends_on": null,
+      "recipient": "r03",
+      "sample": "measured",
+      "sender": "s03"
+    },
+    {
+      "amount": 40,
+      "depends_on": null,
+      "recipient": "r04",
+      "sample": "measured",
+      "sender": "s04"
+    },
+    {
+      "amount": 40,
+      "depends_on": null,
+      "recipient": "r05",
+      "sample": "measured",
+      "sender": "s05"
+    },
+    {
+      "amount": 40,
+      "depends_on": null,
+      "recipient": "r06",
+      "sample": "measured",
+      "sender": "s06"
+    }
+  ],
+  "schedule": {
+    "arrival_interval_ms": 5000,
+    "drain_seconds": 120,
+    "offered_interval_ms": 30000
+  },
+  "schema": "cec-w07-workload-v1"
+}

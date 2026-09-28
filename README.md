@@ -44,14 +44,10 @@ Historical corrected-Orchard A0–A3 passes, unfinished A4/A5 work and old runs 
 
 `cec-core` supplies canonical encoding, strict individual Ed25519 certificates and pure transitions. `cec-crypto` supplies the native Ironwood adapter using the upstream `orchard` library; `cec-ledger` supplies deterministic state and proof-checked genesis. `cec-store` provides durable signing history. `cec-abci` joins the pinned native engine and independently verifies signed replay. The network/node/API, [encrypted wallet](crates/cec-wallet/README.md) and [local lab](crates/cec-lab/README.md) retain their existing scope. A component test does not establish whole-network acceptance.
 
-All builds, tests, models, proof generation and benchmarks require the verified RAM-only wrapper or an equivalent dedicated CEC service. For example, from this directory:
+Routine local development runs from this checkout with measured CPU, memory and competing-workload budgets. It does not require `scripts/cec-ram-only.py`, zero-swap proofs or per-command cgroup receipts. Use the tracked [development entry point](scripts/cec-dev.py) for W07/W08 fixture generation, preflight and focused checks; the [operator guide](../cec-support/reports/LOCAL_OPERATOR_GUIDE.md) selects the exact qualified W07 observer and documents the current commands. Procedure details are in [build](scripts/qualification/native-validation/BUILD.md), [fixture](scripts/qualification/native-validation/FIXTURES.md), [smoke](scripts/qualification/native-validation/SMOKES.md) and [export](scripts/qualification/native-validation/EXPORT.md) instructions.
 
-```sh
-python3 -B scripts/cec-ram-only.py --label cec-format-check \
-  --timeout 120 --memory-gib 4 --cpus 0-1 -- \
-  cargo fmt --all -- --check
-```
+The existing 19-stage formal qualification still requires its scoped `cec-zero-swap-command-v1` receipts, and selected native service contracts retain their own resource controls. Keep the existing wrapper only for those documented contracts while they require it; do not nest it inside a service that already owns the command. The [current native-validation closeout](../cec-support/reports/NATIVE-VALIDATION-CLOSEOUT.md) records the actual W07/W08 results and limitations. The separate [A4/A5 remaining-requirement pointer](../cec-support/reports/A4-A5-REMAINING.md) preserves the original gate boundary.
 
-Use the [operator guide](../cec-support/reports/LOCAL_OPERATOR_GUIDE.md) and command evidence for bounded locked checks and fresh-run operation. Preserve whole-tree swap observations, exact exit statuses and source/build identities. A default workspace test skips required expensive tests; those need their separate genuine invocations. Do not blindly enable all features.
+Historical result paragraphs above retain the source and resource scope of their recorded runs. They do not make routine development subject to the historical zero-swap policy. A default workspace test skips required expensive tests; run those only through their explicit, applicable qualification contracts. Do not blindly enable all features.
 
 Private run data belongs in ignored `.local/`; reports and sanitized evidence belong in `../cec-support/`. Original specification files remain unchanged. Static membership, permanent contention stalls and checkpoint-based re-spending remain intentional limitations. Migration does not establish public-beta readiness or post-quantum recovery.

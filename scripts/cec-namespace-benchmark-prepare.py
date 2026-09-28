@@ -48,6 +48,10 @@ POSITIVE_EXECUTION = 'n02-positive'
 POSITIVE_REFS = REFS | {'n02_helper_sidecar'}
 W08_PLAN_SCHEMA = 'cec-namespace-w08-preparation-plan-v1'
 W08_REFS = REFS | {'w08_node_build'}
+VALIDATION_PLAN_SCHEMA = 'cec-namespace-native-validation-preparation-plan-v1'
+VALIDATION_W08_PLAN_SCHEMA = 'cec-namespace-native-validation-w08-preparation-plan-v1'
+VALIDATION_REFS = {'freeze_route', 'freeze_adoption', 'guard_candidate'}
+VALIDATION_PUBLISHER = 'scripts/qualification/native-validation/publish.py'
 POSITIVE_BENCHMARK_SCHEMA = 'cec-ironwood-n02-positive-namespace-benchmark-v1'
 POSITIVE_AUTHORITY_SCHEMA = 'cec-ironwood-n02-positive-source-authority-v1'
 POSITIVE_CONFIG_SCHEMA = 'cec-ironwood-n02-positive-config-v1'
@@ -200,8 +204,9 @@ def plan_shape(p):
               'prepared_output', 'initializer_label', 'initializer_cpus', 'freeze_label',
               'freeze_timeout', 'freeze_cpus', 'references'}
     positive = p.get('schema') == POSITIVE_PLAN_SCHEMA
-    selected_w08 = p.get('schema') == W08_PLAN_SCHEMA
-    fields(p, common | ({'n02'} if positive else set()))
+    selected_w08 = is_w08(p)
+    validation = is_validation(p)
+    fields(p, common | ({'n02'} if positive else set()) | ({'freeze_output'} if validation else set()))
     if positive:
         need(p['execution'] == POSITIVE_EXECUTION and p['kind'] == 'real_wallet', 'EXECUTION_KIND')
         need(p['mode'] == 'cec', 'MODE')
@@ -210,7 +215,8 @@ def plan_shape(p):
              'memory_max_bytes': 32*1024**3, 'memory_swap_max_bytes': 0},
              'POSITIVE_SERVICE_RESOURCES')
     else:
-        need(p['schema'] in ('cec-namespace-benchmark-preparation-plan-v1', W08_PLAN_SCHEMA), 'PLAN_SCHEMA')
+        need(p['schema'] in ('cec-namespace-benchmark-preparation-plan-v1', W08_PLAN_SCHEMA,
+                            VALIDATION_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA), 'PLAN_SCHEMA')
         need(p['execution'] in ('concurrent', 'sequential') and p['kind'] in ('real_wallet', 'consensus_only')
              and (p['execution'] != 'sequential' or p['kind'] == 'real_wallet'), 'EXECUTION_KIND')
         need(p['mode'] in ('cec', 'bft-control'), 'MODE')
@@ -228,15 +234,68 @@ def plan_shape(p):
     out = under(p['prepared_output'], SUPPORT / 'evidence')
     need(dest != run.parent and dest.name not in ('runs', 'bin') and out.suffix == '.json', 'OUTPUT_SCOPE')
     selected_refs = POSITIVE_REFS if positive else W08_REFS if selected_w08 else REFS
+    if validation:
+        need(p['execution'] == 'concurrent' and p['kind'] == 'real_wallet' and p['mode'] == 'cec',
+             'VALIDATION_SMOKE_SCOPE')
+        under(p['freeze_output'], SUPPORT / 'evidence')
+        selected_refs = selected_refs | VALIDATION_REFS
     fields(p['references'], selected_refs)
-    for v in p['references'].values():
+    for key, v in p['references'].items():
         fields(v, {'path', 'sha256'})
-        under(v['path'], SUPPORT / 'evidence')
+        if validation and key == 'freeze_producer':
+            need(v['path'] == str(ROOT / VALIDATION_PUBLISHER), 'VALIDATION_PUBLISHER_PATH')
+        else:
+            under(v['path'], SUPPORT / 'evidence')
         digest(v['sha256'])
     need(Path(p['references']['freeze_producer']['path']).suffix == '.py', 'FREEZE_PRODUCER_PATH')
     need(len({v['path'] for v in p['references'].values()}) == len(selected_refs)
          and p['prepared_output'] not in {v['path'] for v in p['references'].values()}, 'REFERENCE_ALIAS')
     return run, dest, out
+
+
+def is_validation(p):
+    return p.get('schema') in (VALIDATION_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA)
+
+
+def is_w08(p):
+    return p.get('schema') in (W08_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA)
+
+
+def freeze_argv(p):
+    """Closed command shape: new tracked publisher arguments are never arbitrary argv."""
+    command = wrapper(p['freeze_label'], p['freeze_timeout'], 4, p['freeze_cpus']) + [
+        'python3', '-I', '-B', p['references']['freeze_producer']['path']]
+    if is_validation(p):
+        refs = p['references']
+        command += ['--checkout', str(ROOT), '--support', str(SUPPORT),
+                    '--route', refs['freeze_route']['path'], '--route-sha256', refs['freeze_route']['sha256'],
+                    '--adoption', refs['freeze_adoption']['path'], '--adoption-sha256', refs['freeze_adoption']['sha256'],
+                    '--output', p['freeze_output']]
+    return command
+
+
+def validation_publication(p, build, driver, network, refs):
+    if not is_validation(p):
+        return
+    selected = build['source_files']
+    need(selected.get(VALIDATION_PUBLISHER) == p['references']['freeze_producer']['sha256'],
+         'VALIDATION_PUBLISHER_SOURCE')
+    route, adoption = parsed(refs['freeze_route']), parsed(refs['freeze_adoption'])
+    need(route.get('source_commit') == adoption.get('source_commit') == p['source_commit']
+         and adoption.get('route') == p['references']['freeze_route'], 'VALIDATION_SOURCE_ROUTE')
+    need(route.get('guard_candidate') == p['references']['guard_candidate']
+         and network.get('guard_candidate_sha256') == p['references']['guard_candidate']['sha256'],
+         'VALIDATION_GUARD_JOIN')
+    need(adoption.get('schema') == 'cec-current-source-artifact-adoption-v1'
+         and adoption.get('state') == 'APPROVED_BUILD_FOR_TWO_FRESH_SMOKES'
+         and adoption.get('native') == 'NOT_RUN' and adoption.get('requirements_promoted') == [],
+         'VALIDATION_ARTIFACT_ADOPTION')
+    case = 'w08' if is_w08(p) else 'w07'
+    directory = Path(p['freeze_output']) / case
+    need(all(Path(p['references'][name]['path']).parent == directory for name in
+             ('build_freeze', 'driver_freeze', 'network_freeze')), 'VALIDATION_OUTPUT_JOIN')
+    if is_w08(p):
+        need(Path(p['references']['w08_node_build']['path']).parent == directory, 'VALIDATION_W08_OUTPUT_JOIN')
 
 
 def integer(v, low, high):
@@ -310,7 +369,9 @@ def initializer_argv(p, network):
     for option, role in [('generator', 'generator'), ('node', 'node'), ('wallet', 'wallet'),
                          ('engine', 'engine'), ('helper', 'helper')]:
         argv += ['--'+option, images[role]]
-    return argv + ['--engine-guard-candidate', str(SUPPORT/'evidence/p6-native-storage/candidate-01/candidate-lock.json')]
+    guard = (p['references']['guard_candidate']['path'] if is_validation(p)
+             else str(SUPPORT/'evidence/p6-native-storage/candidate-01/candidate-lock.json'))
+    return argv + ['--engine-guard-candidate', guard]
 
 
 def image_layout(p, build, driver, network):
@@ -520,14 +581,13 @@ def execute(plan_path, pin):
             ('build_freeze', 'driver_freeze', 'network_freeze', 'workload', 'initializer_plan')]
         image_layout(p, build, driver, network)
         source_join(p, build, driver, network, reads)
+        validation_publication(p, build, driver, network, refs)
         reads.read(Path(build['source_archive']), 64*1024**2, build['source_archive_sha256'], True)
         for label, cpus, mem in [('initializer', p['initializer_cpus'], 32), ('freeze_command', p['freeze_cpus'], 4)]:
             rp = Path(p['references'][label]['path'])
             log = reads.read(rp.with_suffix('.log'), 16*1024**2)
             value = closed(refs[label], log, cpus, mem)
-            expected = initializer_argv(p, network) if label == 'initializer' else (
-                wrapper(p['freeze_label'], p['freeze_timeout'], 4, p['freeze_cpus']) +
-                ['python3', '-I', '-B', p['references']['freeze_producer']['path']])
+            expected = initializer_argv(p, network) if label == 'initializer' else freeze_argv(p)
             need(value['command'] == expected, 'EXACT_COMMAND_JOIN')
         # The authenticated plan's producer pin is the external review authority;
         # exact argv, successful command/log/swap and output/source joins are checked
@@ -538,7 +598,7 @@ def execute(plan_path, pin):
             V.validate_driver_build(driver, B); schedule = V.validate_workload(workload)
         else:
             B.validate_driver_build(driver); schedule = B.validate_workload(workload)
-        selected_w08 = p['schema'] == W08_PLAN_SCHEMA
+        selected_w08 = is_w08(p)
         need(selected_w08 == (schedule['schema'] == 'cec-concurrent-load-plan-v4'), 'W08_EXPLICIT_WORKLOAD_SELECTION')
         if selected_w08:
             need(schedule['schema'] == 'cec-concurrent-load-plan-v4', 'W08_EXPLICIT_WORKLOAD_SELECTION')

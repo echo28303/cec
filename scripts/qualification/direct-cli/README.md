@@ -17,25 +17,49 @@ controller exposes no arbitrary command or fixture switch.
 
 ## Public tests
 
-Use the canonical checkout's `scripts/cec-ram-only.py` wrapper. Set
-`CEC_DIRECT_CLI_TEST_EVIDENCE` inside the guarded command with `/usr/bin/env`:
-custom environment variables are not inherited by the outer wrapper. The value
-must be a preexisting absolute directory. Tests create and remove only their own
-unique fixture subdirectories beneath it. If unset, a new isolated temporary base
-is created and cleaned up with the test module's lifetime. An empty, relative or
+Run the synthetic public tests directly from the canonical checkout through the
+finite `scripts/evidence.py` recorder. Set `umask 077` before making either
+evidence path. The fixture base selected by `CEC_DIRECT_CLI_TEST_EVIDENCE` must be
+a new, preexisting absolute directory with mode 0700; the test creates and removes
+only its own unique fixture subdirectories beneath it. If the variable is unset,
+the test module creates and cleans up a temporary base. An empty, relative or
 missing selected directory is rejected. Keep all three Python files together so
 the sibling imports and fixture path resolve after relocation. No previous
 author's evidence folder is a runtime default.
 
-The actual preservation command, run from the canonical checkout, was:
+The following is the exact historical preservation command. Keep it as evidence
+of that run; it used the then-required wrapper and is not the current recipe:
 
 ```sh
 python3 -B scripts/evidence.py --label a4-direct-cli-source-integration-astra-20260921/public-tests-01 --timeout 660 -- python3 -B scripts/cec-ram-only.py --label a4-direct-cli-source-public-01 --timeout 600 --memory-gib 3 --cpus 20-21 -- /usr/bin/env CEC_DIRECT_CLI_TEST_EVIDENCE=/media/echo/WD4TB1/privacy_coin/cec-support/evidence/a4-direct-cli-source-integration-astra-20260921/test-fixtures python3 -B /media/echo/WD4TB1/privacy_coin/cec_subagents/a4-direct-cli-source-integration-astra-20260921/scripts/qualification/direct-cli/test_direct_cli.py
 ```
 
-For a later integrated check, select a new evidence label, a new preexisting test
-evidence directory and this checkout's `scripts/qualification/direct-cli/test_direct_cli.py`
-path. Retain the RAM-only guard and a primary-assigned resource budget.
+For a new synthetic public-test run, use a fresh timestamped evidence label and a
+fresh private fixture directory. `scripts/evidence.py` records the command and
+combined output from this checkout, imposes the 660-second timeout, and on timeout
+sends TERM to the child process group, then KILLs and reaps it after five seconds
+if needed. The test-specific evidence variable is injected into the direct child
+with `/usr/bin/env`:
+
+```sh
+set -eu
+cd /media/echo/WD4TB1/privacy_coin/cec
+umask 077
+run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+fixture_dir="$PWD/.local/direct-cli-public-tests-$run_id"
+mkdir -p .local
+mkdir -m 0700 -- "$fixture_dir"
+/usr/bin/env -i "PATH=$PATH" "LANG=${LANG-}" "LC_ALL=${LC_ALL-}" \
+  python3 -B scripts/evidence.py --label "direct-cli/public-tests-$run_id" --timeout 660 -- \
+  /usr/bin/env -i "PATH=$PATH" "LANG=${LANG-}" "LC_ALL=${LC_ALL-}" \
+  "CEC_DIRECT_CLI_TEST_EVIDENCE=$fixture_dir" \
+  python3 -B scripts/qualification/direct-cli/test_direct_cli.py
+```
+
+The clean environments retain only the interpreter search path, locale settings
+and the test-specific fixture path; no ambient secret or unrelated project
+setting is forwarded. `umask 077` keeps the recorder's new files private, while
+the explicitly created fixture base is owner-only.
 
 All 19 existing public tests passed in 1.952 seconds with CPUs 20–21, MemoryMax
 3 GiB and a 600-second service bound. Before/after swap maxima, current usage,

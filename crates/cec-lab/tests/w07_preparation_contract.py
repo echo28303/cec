@@ -122,7 +122,11 @@ class SelectedPreparation(unittest.TestCase):
                     return parsed
 
                 runtime.benchmark = benchmark
-                with patch.object(P, 'load_runtime', return_value=(runtime, contract)), \
+                # This public structural fixture executes no native images.
+                # The production guard and receipt-refusal tests stay intact;
+                # ordinary fixture execution does not require a host cgroup.
+                with patch.object(P, 'zero_swap'), \
+                     patch.object(P, 'load_runtime', return_value=(runtime, contract)), \
                      patch.object(P, 'TOOLS', tools), patch.object(K, 'S', parser_context), \
                      patch.object(K, 'B', types.SimpleNamespace(GNU_TIME_SHA=tools['time'][1])):
                     yield types.SimpleNamespace(p=p, job=job, workload=value, reference=reference,

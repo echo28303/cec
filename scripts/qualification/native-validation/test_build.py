@@ -1,0 +1,135 @@
+"""Focused tests for the reusable native qualification contract."""
+import argparse
+import contextlib
+import importlib.util
+import io
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+HERE=Path(__file__).resolve().parent
+SPEC=importlib.util.spec_from_file_location('native_validation_build',HERE/'build.py')
+BUILD=importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(BUILD)
+STAGE_SPEC=importlib.util.spec_from_file_location('native_validation_stages',HERE/'run_stages.py')
+STAGE_RUNNER=importlib.util.module_from_spec(STAGE_SPEC)
+STAGE_SPEC.loader.exec_module(STAGE_RUNNER)
+
+
+class NativeBuildTests(unittest.TestCase):
+    def test_fixed_graph_keeps_all_nineteen_stages_and_w07_public_rows(self):
+        self.assertEqual(len(BUILD.STAGES),19)
+        self.assertEqual(len(set(BUILD.STAGES)),19)
+        self.assertEqual(len(BUILD.W07_PUBLIC),8)
+        self.assertEqual(BUILD.STAGES[:11],('format','check','node-check','clippy','node-clippy',
+            'release','node-no-run','node-public','examples-public','python-release','python-namespace'))
+        self.assertEqual(BUILD.STAGES[11:],('w07-bootstrap','w07-preparation','w07-concurrent',
+            'w07-coordinator','w07-export','w07-outage','w07-accounting','w07-cleanup'))
+        self.assertEqual(set(BUILD.REQUIRED_COMBINED_PATHS),
+                         BUILD.REQUIRED_W08_PATHS|BUILD.REQUIRED_W07_PATHS|BUILD.REQUIRED_NAMESPACE_PATHS)
+
+    def test_actual_cargo_origins_keep_production_and_instrumented_node_separate(self):
+        origins={role:{'image':{'path':'/tmp/'+role}} for role in BUILD.LEAVES}
+        origins['production_node']={'image':{'path':'/tmp/production-node'}}
+        w07=BUILD.bundle_sources(origins,'W07')
+        w08=BUILD.bundle_sources(origins,'W08')
+        self.assertEqual(w07['node']['image']['path'],'/tmp/production-node')
+        self.assertEqual(w08['node']['image']['path'],'/tmp/node')
+        self.assertEqual(set(w07),set(BUILD.LEAVES))
+        self.assertEqual(set(w08),set(BUILD.LEAVES))
+        with self.assertRaisesRegex(ValueError,'DISTINCT_NODE_CARGO_ORIGINS'):
+            same=dict(origins,production_node=origins['node'])
+            BUILD.bundle_sources(same,'W08')
+
+    def test_source_identity_is_dynamic_but_rejects_dirty_or_divergent_sources(self):
+        agents=b'current owner-reviewed AGENTS bytes'
+        row=BUILD.source_identity_record(b'',agents,agents,agents,b'',b'')
+        self.assertEqual(row['committed_agents_sha256'],BUILD.sha(agents))
+        self.assertEqual(row['index_agents_sha256'],row['worktree_agents_sha256'])
+        cases=(
+            (b'M  AGENTS.md\n',agents,agents,agents,b'',b'','SOURCE_TREE_DIRTY'),
+            (b'',agents,agents,agents,b'patch',b'','SOURCE_PATCH_NONEMPTY'),
+            (b'',agents,b'index',agents,b'',b'','SOURCE_AGENTS_DIVERGED'),
+        )
+        for args in cases:
+            with self.subTest(code=args[-1]),self.assertRaisesRegex(ValueError,args[-1]):
+                BUILD.source_identity_record(*args[:-1])
+
+    def test_clean_source_maps_bind_their_current_digest_without_cross_commit_exception(self):
+        source={'AGENTS.md':'a'*64,'src/lib.rs':'b'*64}
+        digest=BUILD.sha(BUILD.encoded(source))
+        self.assertEqual(BUILD.validate_clean_source_maps(source,dict(source),digest),digest)
+        with self.assertRaisesRegex(ValueError,'CLEAN_SOURCE_MAP_REQUIRED'):
+            BUILD.validate_clean_source_maps(source,{'AGENTS.md':'a'*64},digest)
+        with self.assertRaisesRegex(ValueError,'SOURCE_MAP_DIGEST'):
+            BUILD.validate_clean_source_maps(source,dict(source),'0'*64)
+
+    def test_formal_operations_use_scoped_guard_and_explicit_selected_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            evidence=root/'evidence'
+            evidence.mkdir(mode=0o700)
+            route=evidence/'ROUTE.json'
+            route.write_text('{"reviewed":true}\n')
+            stage_root=evidence/'stages'
+            stage_root.mkdir(mode=0o700)
+            qualification=stage_root/'QUALIFICATION.json'
+            qualification.write_text('{"qualified":true}\n')
+            values={'R':root/'cec','SUPPORT_ROOT':root/'cec-support','ROUTE':root/'evidence'/'ROUTE.json',
+                'ROUTE_SHA256':BUILD.file_hash(route),'EVIDENCE':root/'evidence','STAGE_EVIDENCE':stage_root,
+                'TARGET':root/'target',
+                'ARTIFACT_W07':root/'w07-artifacts','ARTIFACT':root/'w08-artifacts',
+                'CANDIDATE_W07':root/'w07-candidate','CANDIDATE':root/'w08-candidate'}
+            with patch.multiple(BUILD,**values):
+                qualify=BUILD.operation_argv('qualify')
+                freeze=BUILD.operation_argv('freeze',qualification,BUILD.file_hash(qualification))
+            for command,label,timeout in ((qualify,'nv-qualify','300'),(freeze,'nv-freeze','600')):
+                self.assertIn('--label',command)
+                self.assertEqual(command[command.index('--label')+1],label)
+                self.assertEqual(command[command.index('--timeout')+1],timeout)
+                self.assertEqual(command[command.index('--memory-gib')+1],'16')
+                self.assertEqual(command[command.index('--cpus')+1],'0-3')
+                self.assertIn('--route-sha256',command)
+                self.assertIn('--candidate-w07',command)
+                self.assertIn('--candidate-w08',command)
+            self.assertEqual(freeze[freeze.index('freeze')+1:freeze.index('freeze')+3],
+                ['--qualification',str(qualification)])
+
+    def test_process_tree_zero_swap_requires_complete_census(self):
+        good={'process_count':2,'vm_swap_kib_by_process':[0,0],
+              'total_vm_swap_kib':0,'max_vm_swap_kib':0}
+        self.assertEqual(BUILD.validate_process_tree_observation(good),good)
+        nonzero=dict(good,vm_swap_kib_by_process=[0,1],total_vm_swap_kib=1,max_vm_swap_kib=1)
+        with self.assertRaisesRegex(ValueError,'PROCESS_TREE_SWAP_NONZERO_OR_INCOMPLETE'):
+            BUILD.validate_process_tree_observation(nonzero)
+        incomplete=dict(good,process_count=3)
+        with self.assertRaisesRegex(ValueError,'PROCESS_TREE_SWAP_NONZERO_OR_INCOMPLETE'):
+            BUILD.validate_process_tree_observation(incomplete)
+
+    def test_module_cli_requires_explicit_checkout_support_route_and_output_paths(self):
+        parser=argparse.ArgumentParser()
+        BUILD.add_common_arguments(parser)
+        args=parser.parse_args(['--checkout','/tmp/cec','--support','/tmp/cec-support',
+            '--route','/tmp/cec-support/evidence/run/ROUTE.json','--route-sha256','c'*64,
+            '--output','/tmp/cec-support/evidence/run','--target-dir','/tmp/cec/.local/cache/target',
+            '--artifact-w07','/tmp/cec/.local/run-w07','--artifact-w08','/tmp/cec/.local/run-w08',
+            '--candidate-w07','/tmp/cec-support/evidence/run/w07',
+            '--candidate-w08','/tmp/cec-support/evidence/run/w08'])
+        self.assertEqual(args.checkout,Path('/tmp/cec'))
+        self.assertEqual(args.support,Path('/tmp/cec-support'))
+        self.assertEqual(args.output,Path('/tmp/cec-support/evidence/run'))
+        with contextlib.redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
+            parser.parse_args([])
+
+    def test_stage_runner_timeout_terminates_its_owned_process_group(self):
+        command=[sys.executable,'-B','-c','import time; time.sleep(30)']
+        code,output,timed_out=STAGE_RUNNER.run_process_group(command,Path.cwd(),0.05)
+        self.assertTrue(timed_out)
+        self.assertNotEqual(code,0)
+        self.assertEqual(output,b'')
+
+
+if __name__=='__main__':
+    unittest.main()

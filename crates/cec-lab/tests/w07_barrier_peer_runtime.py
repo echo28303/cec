@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Finite real-process W07 IPC regression; no CEC genesis, keys or payments.
 
-Invoke inside the RAM-only service with unshare --user --net --map-current-user
---keep-caps. The fixture retains all process records under ignored .local/.
+Invoke through cec-dev.py fixtures barrier-command: a finite owned user service
+with unshare --user --net --map-current-user --keep-caps. The fixture retains
+all process records under ignored .local/ and asserts no zero-swap policy.
 """
 import hashlib
 import importlib.util

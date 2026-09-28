@@ -1,0 +1,39 @@
+{
+  "checkpoint_heights": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "expected_config_hash": "7e18889b77ec88c6647fe682b381342f5ce4444ea6d4257df11996df234d72bb",
+  "files": {
+    "Cargo.lock": "5893c9e049e3442332616ead725a868ad06c71280d8ec4ee209f393a5d537a46",
+    "crypto-lock.json": "3d71d19f5c5e885a3720ec182ddea6b7b660f498140165afe5e1ed6910d8e5ef",
+    "crypto-profile.json": "769f988852b66031d1bc13ae65692cb43b3e5bb56781b67ad9824e765bdee1ee",
+    "engine-genesis.json": "ead07677e5880b1617153bcf8bb3dcefbc281e357393bbd45051208189d1cd11",
+    "history/block-1.json": "82f0114262ee66fb2d98f0db686b139e08591f573452341fc9e4cd57f62307cd",
+    "history/block-2.json": "d046d773ab5c7bf4d0b711a8917b1302015829677f269c08bb4e46069b45adf2",
+    "history/block-3.json": "5c41e8a151565d615ca28171da3071528fe3fa5840e64aeed2209a7fc17371c8",
+    "history/block-4.json": "f8ba557d93fddf8b26c09226d4b56c07902e5c4abfca3bb51d7dc1dd9d820cbb",
+    "history/block-5.json": "dffcfe4fdb1a0cc3599e00e60a3900e39a6bebb67b9d2a151ba270f2aaeac8eb",
+    "history/block-6.json": "fea35be2ad2e71b7b5e663fbc532e7e47f10eb6e93547a045b3e2f377771be06",
+    "history/block-7.json": "f1a60282d1e916e0093fa5df4acfda19b7dd13459b3e27d14910e0b1e8a8a1e7",
+    "history/commit-1.json": "223699ac7b05a73292d54a80fff08f4f35c0a85f26434e58b40bdab4236c82b7",
+    "history/commit-2.json": "243059dfb8f6b1dddc5bc4bda1ccefa0a387d717f99ce54c6df35a14ceb05402",
+    "history/commit-3.json": "d0a31740067fea67885c678e4b9345bd032c29b109074523e971f1185c00c391",
+    "history/commit-4.json": "215f070882c3715e2ecae6da572decfd7222ce57ae9d80a2c57621c68c66d1cd",
+    "history/commit-5.json": "e75cf08edd9d9d8fde73ff573e4fe8efc2772d89226bc93e26ef11bdb2557286",
+    "history/commit-6.json": "eebf6b0b672e4b9e31610c96441d951056fca02388c729f66ad7198e0eee0bdd",
+    "history/commit-7.json": "36dca0901792a1440a064dc9642c82a07e28bfa7121ff15c0d4db3266c18ebc4",
+    "verification-key.bin": "c271fb29e25d3a16290593e93e3d8a5bb2c167ae4e0d087f4691429fb0a2f387"
+  },
+  "history_heights": [
+    5,
+    6,
+    7
+  ],
+  "schema": "cec-w07-snapshot-inputs-v1"
+}
