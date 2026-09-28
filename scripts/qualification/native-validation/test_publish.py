@@ -120,6 +120,16 @@ class PublisherBoundaryTests(unittest.TestCase):
         with patch.object(P, 'B', BUILD):
             self.assertEqual(P.expected_w08_contract_sha256(source_map), producer_digest)
 
+    def test_candidate_source_map_digest_uses_exact_producer_encoding(self):
+        source_map = {path: hashlib.sha256((BUILD.R / path).read_bytes()).hexdigest()
+                      for path in ('Cargo.lock', 'scripts/qualification/native-validation/build.py')}
+        producer_digest = hashlib.sha256(BUILD.encoded(source_map)).hexdigest()
+        self.assertNotEqual(producer_digest, hashlib.sha256(P.encoded(source_map)).hexdigest())
+        with patch.object(P, 'B', BUILD):
+            self.assertEqual(P.producer_map_sha256(source_map), producer_digest)
+            changed = {**source_map, 'Cargo.lock': '0' * 64}
+            self.assertNotEqual(P.producer_map_sha256(changed), producer_digest)
+
     def test_runtime_image_source_must_match_selected_variant_origin(self):
         P.B = SimpleNamespace(LEAVES={'generator': 'cec-lab', 'node': 'cec-node',
             'wallet': 'cec-wallet'})

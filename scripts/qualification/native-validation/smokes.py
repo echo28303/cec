@@ -1620,7 +1620,8 @@ def terminal_result(context: dict, values: dict) -> dict:
         'source': {'commit': context['route']['source_commit'], 'tree': context['route']['source_tree'],
             'route': {'path': str(context['producer'].ROUTE), 'sha256': context['producer'].ROUTE_SHA256},
             'producer': {'path': str(PRODUCER), 'sha256': context['producer_sha256']},
-            'source_map_sha256': sha(encode(context['source_map']))},
+            'source_map_sha256': context['route']['source_map_sha256'],
+            'operational_map_sha256': context['source_snapshot']['operational_map_sha256']},
         'descriptors': {key: d[key] for key in
             ('publication', 'runtime', 'network', 'driver', 'w08_node_build')},
         'workload': context['workload_ref'], 'initializer_plan': context['initializer_ref'],

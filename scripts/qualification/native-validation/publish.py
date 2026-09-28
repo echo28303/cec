@@ -239,6 +239,11 @@ def validate_descriptor_names(variant: str, descriptors: dict) -> None:
     need(type(descriptors) is dict and set(descriptors) == expected, 'EXACT_DESCRIPTOR_ROLES')
 
 
+def producer_map_sha256(source_map: dict) -> str:
+    # Producer-owned digests use its source-pinned serialization contract.
+    return sha(B.encoded(source_map))
+
+
 def expected_w08_contract_sha256(source_map: dict) -> str:
     required = B.REQUIRED_W08_PATHS
     need(type(source_map) is dict and type(required) is set
@@ -246,8 +251,7 @@ def expected_w08_contract_sha256(source_map: dict) -> str:
          and all(type(source_map[path]) is str
                  and re.fullmatch(r'[0-9a-f]{64}', source_map[path]) is not None
                  for path in required), 'W08_CONTRACT_SOURCE_MAP')
-    # The frozen contract digest belongs to the source-pinned producer format.
-    return sha(B.encoded({path: source_map[path] for path in sorted(required)}))
+    return producer_map_sha256({path: source_map[path] for path in sorted(required)})
 
 
 def validate_runtime_binary_origins(runtime: dict, images: dict, bundle_sources: dict) -> None:
@@ -431,7 +435,7 @@ def main(argv=None):
              and manifest['source_tree'] == route['source_tree']
              and manifest['source_count'] == route['source_count']
              and manifest['route'] == adoption['route']
-             and manifest['source_map_sha256'] == sha(encoded(route['source_sha256']))
+             and manifest['source_map_sha256'] == producer_map_sha256(route['source_sha256'])
              and manifest['source_identity'] == route['source_identity']
              and manifest['producer'] == B.ref(producer_path)
              and manifest['qualification'] == adoption['qualification']

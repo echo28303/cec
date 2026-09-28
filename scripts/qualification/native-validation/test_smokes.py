@@ -105,6 +105,28 @@ def w08_join_fixture(root):
 
 
 class SmokeGateTests(unittest.TestCase):
+    def test_terminal_result_retains_verified_source_map_digests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            write_json(output / 'ATTEMPT.json', {'case': 'W07'})
+            source_map = {'Cargo.lock': 'a' * 64}
+            producer_digest = hashlib.sha256((json.dumps(source_map, sort_keys=True,
+                indent=2) + '\n').encode()).hexdigest()
+            self.assertNotEqual(producer_digest, S.sha(S.encode(source_map)))
+            context = {'case': 'W07', 'run_name': 'fixture', 'output': output,
+                'route': {'source_commit': '1' * 40, 'source_tree': '2' * 40,
+                    'source_map_sha256': producer_digest},
+                'source_snapshot': {'operational_map_sha256': producer_digest},
+                'source_map': source_map, 'producer_sha256': '3' * 64,
+                'producer': SimpleNamespace(ROUTE=Path('/support/ROUTE.json'),
+                    ROUTE_SHA256='4' * 64),
+                'descriptor': {key: None for key in
+                    ('publication', 'runtime', 'network', 'driver', 'w08_node_build')},
+                'workload_ref': {}, 'initializer_ref': {}}
+            result = S.terminal_result(context, {'functional_status': 'NOT_RUN'})
+            self.assertEqual(result['source']['source_map_sha256'], producer_digest)
+            self.assertEqual(result['source']['operational_map_sha256'], producer_digest)
+
     @staticmethod
     def setup_record(case):
         return {'state': 'PASS', 'bounds': {'warmup': 1, 'measured': 6,
