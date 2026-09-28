@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tomllib
+import types
 
 HERE = Path(__file__).resolve().parent
 R = HERE.parents[2]
@@ -80,6 +81,16 @@ REQUIRED_W07_PATHS = set(W07_PUBLIC.values()) | {
     'crates/cec-lab/tests/w07_barrier_peer.py',
     'crates/cec-lab/tests/w07_barrier_peer_runtime.py'}
 REQUIRED_COMBINED_PATHS = REQUIRED_W08_PATHS | REQUIRED_W07_PATHS | REQUIRED_NAMESPACE_PATHS
+PUBLIC_FIXTURE_MODULE = 'scripts/qualification/native-validation/fixtures.py'
+PUBLIC_FIXTURE_PARENT = '.local/native-validation-public-fixtures'
+PUBLIC_FIXTURE_NAME = 'w07-snapshot.json'
+PUBLIC_FIXTURE_SCHEMA = 'cec-w07-explicit-snapshot-fixture-binding-v1'
+PUBLIC_FIXTURE_INPUT_SCHEMA = 'cec-w07-explicit-snapshot-fixture-inputs-v1'
+SNAPSHOT_LIFECYCLE_TEST = 'w07_after_warmup_checks_replace_stale_snapshot_and_allow_monotonic_replay'
+SNAPSHOT_LIFECYCLE_SOURCE = 'crates/cec-wallet/examples/concurrent_driver/snapshot_tests.rs'
+SNAPSHOT_LIFECYCLE_CENSUS_SCHEMA = 'cec-w07-example-ignored-test-census-v1'
+EXAMPLE_IGNORED_ATTRIBUTE = re.compile(r'#\s*\[\s*ignore\b[^\]]*\]')
+EXAMPLE_FUNCTION = re.compile(r'\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(')
 NAMESPACE_SUITE_RUNNER = (
     'import importlib.util, pathlib, unittest\n'
     'root=pathlib.Path.cwd(); suite=unittest.TestSuite()\n'
@@ -435,6 +446,166 @@ def source_check(route):
             'worktree_patch_sha256':sha(worktree_patch)}
 
 
+def public_snapshot_fixture_path(route):
+    need(re.fullmatch(r'[0-9a-f]{40}',route.get('source_commit','')) is not None,
+         'PUBLIC_FIXTURE_SOURCE_COMMIT')
+    return R/PUBLIC_FIXTURE_PARENT/route['source_commit']/PUBLIC_FIXTURE_NAME
+
+
+def load_public_fixture_module(route):
+    path=R/PUBLIC_FIXTURE_MODULE
+    expected=route['source_sha256'].get(PUBLIC_FIXTURE_MODULE)
+    need(digest(expected) and path.resolve(strict=True)==path and not path.is_symlink(),
+         'PUBLIC_FIXTURE_SOURCE_PATH')
+    try:
+        raw=path.read_bytes()
+    except OSError as error:
+        raise ValueError('PUBLIC_FIXTURE_SOURCE_READ') from error
+    need(sha(raw)==expected,'PUBLIC_FIXTURE_SOURCE_HASH')
+    module=types.ModuleType('cec_native_validation_public_fixtures')
+    module.__file__=str(path)
+    module.__package__=''
+    try:
+        exec(compile(raw,str(path),'exec'),module.__dict__)
+    except Exception as error:
+        raise ValueError('PUBLIC_FIXTURE_SOURCE_IMPORT') from error
+    need(file_hash(path)==expected,'PUBLIC_FIXTURE_SOURCE_CHANGED_DURING_IMPORT')
+    return module,ref(path)
+
+
+def bound_source_ref(route,path,expected_sha,code):
+    path=Path(path)
+    need(path.is_absolute() and path.is_relative_to(R) and path.resolve(strict=True)==path
+         and not path.is_symlink(),code+'_PATH')
+    relative=path.relative_to(R).as_posix()
+    need(digest(expected_sha) and route['source_sha256'].get(relative)==expected_sha
+         and file_hash(path)==expected_sha,code+'_SOURCE_JOIN')
+    return ref(path)
+
+
+def example_ignored_census_from_bytes(source_data):
+    source_files={}
+    ignored=[]
+    for relative,raw in sorted(source_data.items()):
+        need(type(raw) is bytes and len(raw)<=16*1024**2,
+             'EXAMPLE_SOURCE_CENSUS_BOUND')
+        source_files[relative]=sha(raw)
+        try:
+            text=raw.decode('utf-8')
+        except UnicodeDecodeError:
+            raise ValueError('EXAMPLE_SOURCE_CENSUS_ENCODING') from None
+        for match in EXAMPLE_IGNORED_ATTRIBUTE.finditer(text):
+            function=EXAMPLE_FUNCTION.search(text,match.end())
+            need(function is not None,'EXAMPLE_IGNORED_TEST_CENSUS_PARSE')
+            ignored.append({'path':relative,'test':function.group(1),
+                            'attribute_sha256':sha(match.group(0).encode())})
+    expected=[{'path':SNAPSHOT_LIFECYCLE_SOURCE,'test':SNAPSHOT_LIFECYCLE_TEST,
+               'attribute_sha256':ignored[0]['attribute_sha256'] if len(ignored)==1 else None}]
+    need(ignored==expected,'EXAMPLE_IGNORED_TEST_CENSUS')
+    test_names={
+        'concurrent_load':'reference::concurrent_driver::workers::snapshot_tests::'+SNAPSHOT_LIFECYCLE_TEST,
+        'end_to_end':'concurrent_driver::workers::snapshot_tests::'+SNAPSHOT_LIFECYCLE_TEST,
+    }
+    return {'schema':SNAPSHOT_LIFECYCLE_CENSUS_SCHEMA,'source_files':source_files,
+            'source_map_sha256':sha(encoded(source_files)),'ignored':ignored,
+            'test_names':test_names}
+
+
+def example_ignored_test_census(route):
+    prefix='crates/cec-wallet/examples/'
+    paths=sorted(path for path in route['source_sha256']
+                 if path.startswith(prefix) and path.endswith('.rs'))
+    need(paths,'EXAMPLE_SOURCE_CENSUS_EMPTY')
+    source_data={}
+    for relative in paths:
+        path=R/relative
+        raw=path.read_bytes()
+        need(len(raw)<=16*1024**2 and sha(raw)==route['source_sha256'][relative],
+             'EXAMPLE_SOURCE_CENSUS_HASH')
+        source_data[relative]=raw
+    return example_ignored_census_from_bytes(source_data)
+
+
+def _private_fixture_directories(path,create):
+    local=R/'.local'
+    private_parent(local)
+    for directory in (path.parent.parent,path.parent):
+        if not directory.exists() and create:
+            directory.mkdir(mode=0o700)
+        need(directory.is_dir(),'PUBLIC_FIXTURE_REQUIRED')
+        private_parent(directory)
+
+
+def public_fixture_source_inputs(route,module,descriptor):
+    inputs={}
+    fields=(('engine_genesis','engine_genesis_file','engine_genesis_sha256'),
+            ('crypto_profile','crypto_profile','crypto_profile_sha256'),
+            ('crypto_lock','crypto_lock','crypto_lock_sha256'),
+            ('verification_key','verification_key','verification_key_sha256'),
+            ('cargo_lock','cargo_lock','cargo_lock_sha256'))
+    for name,path_field,hash_field in fields:
+        inputs[name]=bound_source_ref(route,descriptor[path_field],descriptor[hash_field],
+                                      'PUBLIC_FIXTURE_'+name.upper())
+    manifest_path=module.INPUTS/'manifest.json'
+    inputs['manifest']=bound_source_ref(route,manifest_path,module.MANIFEST_SHA256,
+                                        'PUBLIC_FIXTURE_INPUT_MANIFEST')
+    history=Path(descriptor['history_dir'])
+    need(history.is_absolute() and history.resolve(strict=True)==history
+         and history.is_relative_to(R),'PUBLIC_FIXTURE_HISTORY_PATH')
+    rows=[]
+    for checkpoint in descriptor['checkpoints']:
+        height=checkpoint['height']
+        block=history/f'block-{height}.json'
+        commit=history/f'commit-{height}.json'
+        rows.append({'height':height,
+            'block':bound_source_ref(route,block,checkpoint['block_sha256'],
+                                     'PUBLIC_FIXTURE_HISTORY_BLOCK'),
+            'commit':bound_source_ref(route,commit,checkpoint['commit_sha256'],
+                                      'PUBLIC_FIXTURE_HISTORY_COMMIT')})
+    inputs['history']={'directory':str(history),'heights':descriptor['history_heights'],
+                       'checkpoints':rows}
+    need(descriptor['history_heights']==module.HISTORY_HEIGHTS
+         and [row['height'] for row in rows]==module.CHECKPOINT_HEIGHTS,
+         'PUBLIC_FIXTURE_HISTORY_HEIGHTS')
+    return {'schema':PUBLIC_FIXTURE_INPUT_SCHEMA,
+            'expected_config_hash':descriptor['expected_config_hash'],'files':inputs}
+
+
+def public_snapshot_fixture(route,*,create=False):
+    """Generate/read the deterministic public fixture and bind every input to source."""
+    module,producer=load_public_fixture_module(route)
+    helper=route.get('external_images',{}).get('helper')
+    need(type(helper) is dict and set(helper)=={'path','sha256','bytes'}
+         and ref(Path(helper['path']))==helper and Path(helper['path']).stat().st_mode&0o111,
+         'PUBLIC_FIXTURE_HELPER_JOIN')
+    path=public_snapshot_fixture_path(route)
+    _private_fixture_directories(path,create)
+    try:
+        if create:
+            module.create_snapshot_descriptor(str(helper['path']),str(path))
+        descriptor=module.validate_descriptor(str(path))
+    except module.FixtureError as error:
+        code=error.args[0] if error.args and type(error.args[0]) is str else 'PUBLIC_FIXTURE_INVALID'
+        raise ValueError(code) from None
+    need(file_hash(R/PUBLIC_FIXTURE_MODULE)==producer['sha256'],
+         'PUBLIC_FIXTURE_SOURCE_CHANGED_DURING_USE')
+    fixture_ref=ref(path)
+    need(stat.S_IMODE(path.stat().st_mode)==0o600 and path.stat().st_uid==os.getuid(),
+         'PUBLIC_FIXTURE_FILE_MODE')
+    inputs=public_fixture_source_inputs(route,module,descriptor)
+    census=example_ignored_test_census(route)
+    return {'schema':PUBLIC_FIXTURE_SCHEMA,'source_commit':route['source_commit'],
+            'fixture':fixture_ref,'producer':producer,
+            'helper':helper,'descriptor':descriptor,'source_inputs':inputs,
+            'ignored_test_census':census}
+
+
+def validate_public_snapshot_fixture(route,binding):
+    current=public_snapshot_fixture(route,create=False)
+    need(binding==current,'PUBLIC_FIXTURE_BINDING')
+    return current
+
+
 def vm_swap_kib(status_text):
     matches=re.findall(r'(?m)^VmSwap:\s+([0-9]+)\s+kB\s*$',status_text)
     need(len(matches)==1,'PROC_VMSWAP_FIELD')
@@ -522,7 +693,15 @@ def tool_snapshot(route):
     return result
 
 
-def cargo_argv(route,stage):
+def cargo_argv(route,stage,public_fixture_path=None):
+    if stage=='examples-public':
+        expected=public_snapshot_fixture_path(route)
+        selected_path=expected if public_fixture_path is None else Path(public_fixture_path)
+        need(selected_path==expected and selected_path.is_absolute(),
+             'PUBLIC_FIXTURE_COMMAND_PATH')
+    else:
+        need(public_fixture_path is None,'PUBLIC_FIXTURE_COMMAND_SCOPE')
+        selected_path=None
     packages=['-p','cec-node','-p','cec-wallet','-p','cec-lab']
     selected=['--bins','--example','concurrent_load','--example','end_to_end']
     examples=['-p','cec-wallet','--example','concurrent_load','--example','end_to_end']
@@ -536,12 +715,13 @@ def cargo_argv(route,stage):
       'release':[str(CARGO),'build','--release',*common,'--message-format=json-render-diagnostics',*packages,*selected],
       'node-no-run':[str(CARGO),'test','--release',*common,'--message-format=json-render-diagnostics','-p','cec-node','--lib','--no-run'],
       'node-public':[str(CARGO),'test','--release',*common,'-p','cec-node','--lib','w08_gate::','--','--test-threads=1','--skip','w08_gate::native_entry'],
-      'examples-public':[str(CARGO),'test','--release',*common,'--message-format=json-render-diagnostics',*examples,'--','--test-threads=1'],
+      'examples-public':[str(CARGO),'test','--release',*common,'--message-format=json-render-diagnostics',*examples,'--','--test-threads=1','--include-ignored'],
       'python-release':[str(SCHEMA_PYTHON),'-B','crates/cec-lab/tests/w08_release_contract.py'],
       'python-namespace':[str(SCHEMA_PYTHON),'-B','-c',NAMESPACE_SUITE_RUNNER],
       **{stage:[str(SCHEMA_PYTHON),'-B',path] for stage,path in W07_PUBLIC.items()}}
     need(stage in commands,'STAGE_NAME')
-    env=['env','PATH='+str(TOOLROOT)+':/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+    env=['env','CEC_W07_SNAPSHOT_FIXTURE='+str(selected_path or ''),
+         'PATH='+str(TOOLROOT)+':/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
          'RUSTC='+str(TOOLROOT/'rustc'),'RUSTDOC='+str(TOOLROOT/'rustdoc'),'RUSTFLAGS=',
          'CARGO_ENCODED_RUSTFLAGS=','RUSTUP_TOOLCHAIN='+TOOLCHAIN_VERSION,'CARGO_BUILD_JOBS=4',
          'RAYON_NUM_THREADS=2','CARGO_NET_OFFLINE=true','CARGO_TARGET_DIR='+route['target'],
@@ -619,9 +799,12 @@ def stage(route,name):
     before_guard=guard(route);before=source_check(route);tools=tool_snapshot(route)
     runner=ref(Path(__file__))
     private_parent(Path(route['target']).parent)
-    command=cargo_argv(route,name)
+    public_fixture=public_snapshot_fixture(route,create=True) if name=='examples-public' else None
+    fixture_path=public_fixture['fixture']['path'] if public_fixture is not None else None
+    command=cargo_argv(route,name,fixture_path)
     print(json.dumps({'schema':'cec-w07-w08-direct-stage-v1','phase':'before','stage':name,'source':before,
-                      'tools':tools,'runner':runner,'command':command,'guard':before_guard},sort_keys=True),flush=True)
+                      'tools':tools,'runner':runner,'command':command,'public_fixture':public_fixture,
+                      'guard':before_guard},sort_keys=True),flush=True)
     proc=subprocess.Popen(command,cwd=R,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
     output=bytearray()
     try:
@@ -635,11 +818,13 @@ def stage(route,name):
     need(code==0,'STAGE_EXIT_'+str(code))
     selected=select_rows(output.decode(),name,route)
     after=source_check(route)
+    after_fixture=validate_public_snapshot_fixture(route,public_fixture) if name=='examples-public' else None
     need(before==after and tools==tool_snapshot(route) and runner==ref(Path(__file__)),'STAGE_SOURCE_TOOL_DRIFT')
+    need(public_fixture==after_fixture,'PUBLIC_FIXTURE_STAGE_DRIFT')
     after_guard=guard(route)
     print(json.dumps({'schema':'cec-w07-w08-direct-stage-v1','phase':'after','stage':name,'source':after,
                       'tools':tools,'runner':runner,'selected':selected,'cargo_output_sha256':sha(bytes(output)),
-                      'exit_code':0,'guard':after_guard},sort_keys=True),flush=True)
+                      'exit_code':0,'public_fixture':after_fixture,'guard':after_guard},sort_keys=True),flush=True)
 
 
 def closed_unit(unit,stage):
@@ -658,7 +843,7 @@ def summary_rows(text):
     return [tuple(map(int,m.groups())) for m in re.finditer(regex,text)]
 
 
-def public_results(name,text,selected):
+def public_results(name,text,selected,public_fixture=None):
     if name=='node-public':
         names=re.findall(r'^test (w08_gate::[^ ]+) \.\.\. ok$',text,re.MULTILINE)
         summaries=summary_rows(text)
@@ -667,6 +852,34 @@ def public_results(name,text,selected):
              and 'w08_gate::native_entry' not in names,'NODE_PUBLIC_TESTS')
         return {'passed':len(names),'names':names,'summary':summaries[0]}
     if name=='examples-public':
+        fixture_ref=public_fixture.get('fixture') if type(public_fixture) is dict else None
+        census=public_fixture.get('ignored_test_census') if type(public_fixture) is dict else None
+        ignored_rows=census.get('ignored') if type(census) is dict else None
+        ignored_row=ignored_rows[0] if type(ignored_rows) is list and len(ignored_rows)==1 else None
+        expected_test_names={
+            'concurrent_load':'reference::concurrent_driver::workers::snapshot_tests::'+SNAPSHOT_LIFECYCLE_TEST,
+            'end_to_end':'concurrent_driver::workers::snapshot_tests::'+SNAPSHOT_LIFECYCLE_TEST}
+        need(type(public_fixture) is dict and set(public_fixture)=={
+                'schema','source_commit','fixture','producer','helper','descriptor',
+                'source_inputs','ignored_test_census'}
+             and public_fixture.get('schema')==PUBLIC_FIXTURE_SCHEMA
+             and re.fullmatch(r'[0-9a-f]{40}',public_fixture['source_commit']) is not None
+             and type(fixture_ref) is dict and set(fixture_ref)=={'path','sha256','bytes'}
+             and fixture_ref.get('path')==str(
+                 public_snapshot_fixture_path({'source_commit':public_fixture['source_commit']}))
+             and digest(fixture_ref.get('sha256'))
+             and type(fixture_ref.get('bytes')) is int and fixture_ref['bytes']>0
+             and type(census) is dict and census.get('schema')==SNAPSHOT_LIFECYCLE_CENSUS_SCHEMA
+             and census.get('test_names')==expected_test_names
+             and type(census.get('source_files')) is dict
+             and digest(census.get('source_map_sha256'))
+             and census['source_map_sha256']==sha(encoded(census['source_files']))
+             and type(ignored_row) is dict and set(ignored_row)=={
+                 'path','test','attribute_sha256'}
+             and ignored_row.get('path')==SNAPSHOT_LIFECYCLE_SOURCE
+             and ignored_row.get('test')==SNAPSHOT_LIFECYCLE_TEST
+             and digest(ignored_row.get('attribute_sha256')),
+             'PUBLIC_FIXTURE_RESULT_JOIN')
         result={}
         for example,role in [('concurrent_load','concurrent_tests'),('end_to_end','sequential_tests')]:
             regex=r'Running unittests examples/'+example+r'\.rs \(([^)]+)\)(.*?)test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;'
@@ -676,10 +889,18 @@ def public_results(name,text,selected):
             image_path=Path(image)
             need('..' not in image_path.parts,'EXAMPLE_IMAGE_PATH')
             image=str(image_path if image_path.is_absolute() else R/image_path)
+            lifecycle_name=public_fixture['ignored_test_census']['test_names'][example]
+            lifecycle_successes=re.findall(
+                r'^test ([A-Za-z0-9_:]+) \.\.\. ok$',body,re.MULTILINE)
+            need(lifecycle_successes.count(lifecycle_name)==1
+                 and sum(name.endswith('::'+SNAPSHOT_LIFECYCLE_TEST)
+                         for name in lifecycle_successes)==1,
+                 'EXAMPLE_SNAPSHOT_LIFECYCLE_SUCCESS_'+example)
             need(image==selected[role]['image']['path'] and passed>=(24 if example=='concurrent_load' else 55)
                  and (failed,ignored,measured,filtered)==(0,0,0,0),'EXAMPLE_TESTS_'+example)
             result[example]={'passed':passed,'failed':failed,'ignored':ignored,'measured':measured,
                              'filtered':filtered,'executable':image}
+        result['public_fixture']=public_fixture
         return result
     if name in ('python-release','python-namespace',*W07_PUBLIC):
         summaries=re.findall(r'^Ran (\d+) tests? in ([0-9]+(?:\.[0-9]+)?)s$',text,re.MULTILINE)
@@ -749,12 +970,22 @@ def validate_stage_receipt(route,name,ref_row,snapshot,runner):
              and stage_guard.get('memory_max_bytes')==16*1024**3
              and stage_guard.get('swap_bytes')==0,'STAGE_RESOURCE_GUARD_'+name)
         validate_process_tree_observation(stage_guard.get('process_tree_swap'))
-    need(s0.get('tools')==s1.get('tools') and s0.get('command')==cargo_argv(route,name)
+    public_fixture=s0.get('public_fixture')
+    need(public_fixture==s1.get('public_fixture'),'PUBLIC_FIXTURE_BEFORE_AFTER')
+    if name=='examples-public':
+        current_fixture=validate_public_snapshot_fixture(route,public_fixture)
+        fixture_path=public_fixture['fixture']['path']
+    else:
+        need(public_fixture is None,'PUBLIC_FIXTURE_STAGE_SCOPE')
+        fixture_path=None
+    need(s0.get('tools')==s1.get('tools')
+         and s0.get('command')==cargo_argv(route,name,fixture_path)
          and s1.get('exit_code')==0,'STAGE_CARGO_COMMAND_'+name)
     cargo=''.join(lines[b+1:c]);need(s1.get('cargo_output_sha256')==sha(cargo.encode()),'CARGO_PAYLOAD_HASH')
     selected=select_rows(cargo,name,route)
     need(s1.get('selected')==selected,'SELECTED_CARGO_ROWS')
-    return {'tools':s0['tools'],'selected':selected,'public':public_results(name,cargo,selected),
+    return {'tools':s0['tools'],'selected':selected,
+            'public':public_results(name,cargo,selected,public_fixture),
             'closure':closed_unit(g0['unit'],name),'fresh':{k:v['compiler_artifact']['fresh'] for k,v in selected.items()}}
 
 

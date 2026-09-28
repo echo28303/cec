@@ -91,6 +91,24 @@ stage's inner guard checks the actual cgroup and swap observations. The
 ordinary `doctor` and focused `check` paths run directly and do not need that
 wrapper. `run_stages.py` itself is not placed inside a second RAM-only service.
 
+The `examples-public` stage hash-checks the tracked `fixtures.py` source against
+the selected route before compiling and executing those exact verified bytes.
+It creates or verifies the public signed-history descriptor at
+`.local/native-validation-public-fixtures/<source-commit>/w07-snapshot.json`,
+using the route-pinned helper image only as a hash-pinned observer input. The
+descriptor binds tracked public genesis, profile, lock, verification key, and
+history files; it does not use wallet state. The fixture file, generator, helper,
+input hashes, and ignored-test census are recorded in both stage observations
+and rechecked when qualification and freeze read the stage receipt.
+
+Only `examples-public` receives a nonempty `CEC_W07_SNAPSHOT_FIXTURE` value and
+the Cargo `--include-ignored` flag. Before the command runs, the builder hashes
+the tracked Rust example-source census and requires exactly one ignored test
+declaration: the reviewed W07 snapshot lifecycle test. Its two compiled names
+are pinned, including the `reference::` prefix used by `concurrent_load`. Both
+example summaries must show that exact test passing and still report zero
+ignored tests; a future unrelated ignored test stops the stage before execution.
+
 The unchanged ordered stages are `format`, `check`, `node-check`, `clippy`,
 `node-clippy`, `release`, `node-no-run`, `node-public`, `examples-public`,
 `python-release`, `python-namespace`, and the eight `w07-*` public suites in

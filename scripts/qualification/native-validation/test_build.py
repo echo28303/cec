@@ -1,6 +1,7 @@
 """Focused tests for the reusable native qualification contract."""
 import argparse
 import contextlib
+import copy
 import importlib.util
 import io
 from pathlib import Path
@@ -129,6 +130,100 @@ class NativeBuildTests(unittest.TestCase):
         self.assertTrue(timed_out)
         self.assertNotEqual(code,0)
         self.assertEqual(output,b'')
+
+    def test_ignored_test_census_allows_only_reviewed_snapshot_lifecycle(self):
+        expected=(b'#[test]\n#[ignore = "requires a public fixture"]\n'
+                  b'fn '+BUILD.SNAPSHOT_LIFECYCLE_TEST.encode()+b'() {}\n')
+        census=BUILD.example_ignored_census_from_bytes({BUILD.SNAPSHOT_LIFECYCLE_SOURCE:expected})
+        self.assertEqual(census['ignored'][0]['path'],BUILD.SNAPSHOT_LIFECYCLE_SOURCE)
+        self.assertEqual(census['ignored'][0]['test'],BUILD.SNAPSHOT_LIFECYCLE_TEST)
+        self.assertEqual(set(census['test_names']),{'concurrent_load','end_to_end'})
+        unrelated=b'#[test]\n#[ignore]\nfn unrelated_native_test() {}\n'
+        with self.assertRaisesRegex(ValueError,'EXAMPLE_IGNORED_TEST_CENSUS'):
+            BUILD.example_ignored_census_from_bytes({
+                BUILD.SNAPSHOT_LIFECYCLE_SOURCE:expected,
+                'crates/cec-wallet/examples/other.rs':unrelated})
+        wrong=b'#[test]\n#[ignore]\nfn w07_other_ignored_test() {}\n'
+        with self.assertRaisesRegex(ValueError,'EXAMPLE_IGNORED_TEST_CENSUS'):
+            BUILD.example_ignored_census_from_bytes({BUILD.SNAPSHOT_LIFECYCLE_SOURCE:wrong})
+
+    def test_fixture_module_bytes_are_source_pinned_before_execution(self):
+        route={'source_sha256':{BUILD.PUBLIC_FIXTURE_MODULE:'0'*64}}
+        with patch.object(BUILD.types,'ModuleType') as module_type:
+            with self.assertRaisesRegex(ValueError,'PUBLIC_FIXTURE_SOURCE_HASH'):
+                BUILD.load_public_fixture_module(route)
+            module_type.assert_not_called()
+
+    def test_fixture_cargo_environment_is_one_assignment_and_scoped_to_example_stage(self):
+        cargo=Path('/tmp/rust-toolchain/bin/cargo')
+        route={'source_commit':'e'*40,'target':'/tmp/target',
+               'toolchain':{'clang':'/tmp/clang'}}
+        with patch.multiple(BUILD,CARGO=cargo,TOOLROOT=Path('/tmp/rust-toolchain'),
+                            LIBCLANG=Path('/tmp/libclang'),TOOLCHAIN_VERSION='1.98.1'):
+            example=BUILD.cargo_argv(route,'examples-public')
+            regular=BUILD.cargo_argv(route,'check')
+        fixture_path=str(BUILD.R/BUILD.PUBLIC_FIXTURE_PARENT/('e'*40)/BUILD.PUBLIC_FIXTURE_NAME)
+        self.assertFalse(Path(fixture_path).exists())
+        for command,expected in ((example,fixture_path),(regular,'')):
+            cargo_index=command.index(str(cargo))
+            prefix=command[1:cargo_index]
+            self.assertTrue(all('=' in item for item in prefix))
+            fixture=[item for item in prefix if item.startswith('CEC_W07_SNAPSHOT_FIXTURE=')]
+            self.assertEqual(fixture,['CEC_W07_SNAPSHOT_FIXTURE='+expected])
+        self.assertIn('--include-ignored',example)
+        self.assertNotIn('--include-ignored',regular)
+
+    def test_tracked_public_snapshot_binds_fixture_helper_inputs_and_result_names(self):
+        local=BUILD.R/'.local'
+        with tempfile.TemporaryDirectory(prefix='qualification-fixture-test-',dir=local) as temp:
+            scratch=Path(temp)
+            observer=scratch/'public-observer'
+            observer.write_bytes(b'inert public observer used only for descriptor hashing\n')
+            observer.chmod(0o500)
+            input_root=Path(__file__).with_name('fixture-inputs')/'w07-signed-history-v1'
+            source_paths={BUILD.R/'Cargo.lock',BUILD.R/BUILD.PUBLIC_FIXTURE_MODULE,
+                          input_root/'manifest.json',*input_root.rglob('*')}
+            examples_root=BUILD.R/'crates/cec-wallet/examples'
+            source_paths.update(path for path in examples_root.rglob('*.rs') if path.is_file())
+            source_map={path.relative_to(BUILD.R).as_posix():BUILD.file_hash(path)
+                        for path in source_paths if path.is_file()}
+            route={'source_commit':'d'*40,'source_sha256':source_map,
+                   'external_images':{'helper':BUILD.ref(observer)}}
+            fixture_path=scratch/'w07-snapshot.json'
+            with patch.object(BUILD,'public_snapshot_fixture_path',return_value=fixture_path):
+                binding=BUILD.public_snapshot_fixture(route,create=True)
+                self.assertEqual(BUILD.validate_public_snapshot_fixture(route,binding),binding)
+                self.assertEqual(binding['helper'],route['external_images']['helper'])
+                self.assertEqual(binding['descriptor']['native_observer'],str(observer))
+                self.assertEqual(binding['source_inputs']['files']['cargo_lock']['sha256'],
+                                 source_map['Cargo.lock'])
+                self.assertEqual(binding['source_inputs']['files']['history']['heights'],[5,6,7])
+                self.assertEqual([row['height'] for row in
+                                  binding['source_inputs']['files']['history']['checkpoints']],
+                                 list(range(1,8)))
+
+                selected={'concurrent_tests':{'image':{'path':'/tmp/concurrent-test-image'}},
+                          'sequential_tests':{'image':{'path':'/tmp/sequential-test-image'}}}
+                lines=[]
+                for example,image_role in (('concurrent_load','concurrent_tests'),
+                                           ('end_to_end','sequential_tests')):
+                    lines.extend((f'Running unittests examples/{example}.rs ({selected[image_role]["image"]["path"]})',
+                        f'test {binding["ignored_test_census"]["test_names"][example]} ... ok',
+                        'test result: ok. 126 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.0s'))
+                result=BUILD.public_results('examples-public','\n'.join(lines),selected,binding)
+                self.assertEqual(result['public_fixture'],binding)
+                self.assertEqual(result['concurrent_load']['passed'],126)
+                self.assertEqual(result['end_to_end']['passed'],126)
+                missing='\n'.join(line for line in lines if BUILD.SNAPSHOT_LIFECYCLE_TEST not in line)
+                with self.assertRaisesRegex(ValueError,'EXAMPLE_SNAPSHOT_LIFECYCLE_SUCCESS_concurrent_load'):
+                    BUILD.public_results('examples-public',missing,selected,binding)
+                failed='\n'.join(lines).replace('... ok\ntest result','... FAILED\ntest result',1)
+                with self.assertRaisesRegex(ValueError,'EXAMPLE_SNAPSHOT_LIFECYCLE_SUCCESS_concurrent_load'):
+                    BUILD.public_results('examples-public',failed,selected,binding)
+                changed=copy.deepcopy(binding)
+                changed['source_inputs']['files']['crypto_lock']['sha256']='0'*64
+                with self.assertRaisesRegex(ValueError,'PUBLIC_FIXTURE_BINDING'):
+                    BUILD.validate_public_snapshot_fixture(route,changed)
 
 
 if __name__=='__main__':
