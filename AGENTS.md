@@ -112,6 +112,12 @@ Pushes, PRs, branch merges, publication, and releases need current-task authoriz
 Avoid destructive reset/clean/stash operations. Review the integrated diff and
 validate its exact state before acceptance.
 
+Use SSH for this repository's GitHub `origin` for both fetches and pushes:
+`git@github.com:echo28303/cec.git`. Check `git remote get-url origin` before
+network Git operations; if it is an HTTPS URL, change it with
+`git remote set-url origin git@github.com:echo28303/cec.git`. Verify the current
+branch and remote tip before pushing; publish to `main` only when authorized.
+
 ## 5. Protocol and security invariants
 
 - Preserve immutable reservation/signing history, atomic multi-input reservation,
