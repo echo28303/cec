@@ -185,6 +185,27 @@ def require_generated_profile(run: Path, identity: dict) -> dict:
     return generated
 
 
+def generated_network_identity(run: Path, manifest: dict) -> str:
+    """Read the generator's network identity from the exact pinned public bytes."""
+    raw = profile_file(immutable_file(run, "generated-public.json"))
+    require(len(raw) <= 1024 * 1024
+            and hashlib.sha256(raw).hexdigest()
+                == manifest["immutable_files_sha256"].get("generated-public.json"),
+            "NETWORK_IDENTITY_ARTIFACT_CHANGED")
+    generated = json.loads(raw, object_pairs_hook=pairs,
+                           parse_constant=lambda _: (_ for _ in ()).throw(LabError("JSON_NUMBER")))
+    require(type(generated) is dict and generated.get("schema") == "cec-lab-generated-v0"
+            and all(generated.get(key) == manifest[key]
+                    for key in ("mode", "config_hash_hex", "profile_id_hex")),
+            "NETWORK_IDENTITY_CONTEXT_MISMATCH")
+    network = generated.get("network_id_hex")
+    require(type(network) is str and re.fullmatch("[0-9a-f]{64}", network) is not None,
+            "NETWORK_IDENTITY_ENCODING")
+    require("network_id_hex" not in manifest or manifest["network_id_hex"] == network,
+            "NETWORK_IDENTITY_MISMATCH")
+    return network
+
+
 def encoded(value) -> bytes:
     return (json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
 
@@ -602,6 +623,10 @@ class Run:
                 "MANIFEST_IDENTITY_MISMATCH")
         for relative, expected in self.manifest["immutable_files_sha256"].items():
             require(digest(immutable_file(self.path, relative)) == expected, "IMMUTABLE_ARTIFACT_CHANGED")
+        # Historical manifests remain readable/stoppable without acquiring a
+        # new field. A present identity must agree with the pinned generator.
+        if "network_id_hex" in self.manifest:
+            self.require_network_identity()
         for entry in self.manifest["binaries"].values():
             require(digest(immutable_file(self.path, entry["file"])) == entry["sha256"], "RUN_BINARY_CHANGED")
         guard = self.manifest.get("guarded_engine")
@@ -626,6 +651,10 @@ class Run:
                     "RUN_ENGINE_GUARD_DOWNGRADE")
         if context is not None:
             context.bind(self)
+
+    def require_network_identity(self) -> str:
+        require("network_id_hex" in self.manifest, "NETWORK_IDENTITY_REQUIRED")
+        return generated_network_identity(self.path, self.manifest)
 
     def public_request(self, address: str, body: dict, *, timeout: int = 5) -> dict:
         context = getattr(self, "_context", None)
@@ -1384,6 +1413,7 @@ def initialize(args) -> dict:
             "code_commit": git.stdout.strip(), "dirty_tree": dirty.stdout.splitlines(), "commands": commands,
             "wallet_protection": "age-encrypted seeds/journal; separate plaintext owner-only wrapping identities excluded from reports",
             "schema_source_sha256": provenance["sha256"], "driver_sha256": digest(Path(__file__))}
+        manifest["network_id_hex"] = generated_network_identity(run, manifest)
         manifest["native_signing_guard_version"] = 1
         manifest["guarded_engine"] = guarded_engine_provenance()
         if native_proxies is not None:

@@ -396,6 +396,7 @@ class W08RuntimeContexts:
                 and kind in ('real_wallet', 'consensus_only'), 'W08_CONTEXT_SELECTION')
         B.validate_w08_node_build(node_build, driver, network)
         held.assert_held(run)
+        run.require_network_identity()
         require(node_build['binary']['sha256'] == run.manifest['binaries']['node']['sha256']
                 == S.PLAN['input']['binary_sha256']['node'], 'W08_INITIALIZED_NODE_IMAGE')
         self.run, self.held, self.kind, self.bindings = run, held, kind, {}

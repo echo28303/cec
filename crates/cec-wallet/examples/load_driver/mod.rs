@@ -325,7 +325,10 @@ fn check_empty_recipients(
                     .is_some_and(Vec::is_empty),
             "RECIPIENT_NOT_INITIALLY_EMPTY",
         )?;
-        trace.initial_empty_wallet_checks.push(index);
+        trace.initial_empty_wallet_checks.push(RecipientEmptyCheck {
+            phase: RecipientEmptyCheckPhase::Legacy,
+            representative_index: index,
+        });
         writer.save(trace)?;
     }
     Ok(())

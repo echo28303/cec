@@ -563,8 +563,18 @@ fn recipient_empty_check(
                 .is_some_and(Vec::is_empty),
         "RECIPIENT_NOT_EMPTY",
     )?;
-    trace.initial_empty_wallet_checks.push(index);
-    if phase.is_some() {
+    let record_phase = phase.is_some();
+    let phase = match phase {
+        Some("before_warmup") => RecipientEmptyCheckPhase::BeforeWarmup,
+        Some("after_warmup") => RecipientEmptyCheckPhase::AfterWarmup,
+        None => RecipientEmptyCheckPhase::Legacy,
+        Some(_) => return Err(Failure("RECIPIENT_PHASE_INVALID")),
+    };
+    trace.initial_empty_wallet_checks.push(RecipientEmptyCheck {
+        phase,
+        representative_index: index,
+    });
+    if record_phase {
         setup_writer.save(trace)
     } else {
         Ok(())

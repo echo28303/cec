@@ -12,6 +12,32 @@ fn okay<T>(value: Result<T>) -> T {
 fn rejects<T>(value: Result<T>, code: &'static str) {
     assert!(matches!(value, Err(Failure(actual)) if actual == code));
 }
+
+#[test]
+fn manifest_network_identity_matches_bootstrapped_network_in_both_modes() {
+    let network = [0xab; 32];
+    for mode in ["cec", "bft-control"] {
+        okay(manifest_network_identity(
+            &json!({"mode": mode, "network_id_hex": hex::encode(network)}),
+            &network,
+        ));
+        for identity in [
+            json!("00".repeat(32)),
+            json!("AB".repeat(32)),
+            json!("ab"),
+            json!(null),
+        ] {
+            assert!(
+                manifest_network_identity(
+                    &json!({"mode": mode, "network_id_hex": identity}),
+                    &network
+                )
+                .is_err()
+            );
+        }
+        assert!(manifest_network_identity(&json!({"mode": mode}), &network).is_err());
+    }
+}
 fn plan() -> ConcurrentPlan {
     serde_json::from_value(json!({"schema":"cec-concurrent-load-plan-v4",
         "reference_plan_file":"/public-fixture-absent/reference.json","kind":"real_wallet",

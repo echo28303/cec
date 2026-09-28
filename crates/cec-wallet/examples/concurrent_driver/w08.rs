@@ -548,8 +548,16 @@ fn wait<T>(until: u64, mut read: impl FnMut() -> Result<Option<T>>) -> Result<T>
         thread::sleep(TICK);
     }
 }
+fn manifest_network_identity(manifest: &Value, network: &Id) -> Result<()> {
+    require(
+        field(manifest, "network_id_hex")? == hex::encode(network),
+        "W08_NETWORK_IDENTITY_MISMATCH",
+    )
+}
+
 impl Gate {
     pub(super) fn open(run: &Run, plan: &ConcurrentPlan, origin: Instant) -> Result<Self> {
+        manifest_network_identity(&run.manifest, &run.genesis.ledger().context().network)?;
         let bridge = ClockBridge::capture(origin)?;
         if run.genesis.ledger().descriptor().mode() == Mode::BftControl {
             return Ok(Self {

@@ -7,7 +7,9 @@ No daemon, namespace, native cryptography, trusted pin change or network request
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -28,6 +30,53 @@ def barrier():
 
 class Consumer(F.Fixtures):
     trace = F.TraceAndCleanup.trace
+
+    def test_w07_rust_producer_to_supervisor_recipient_phase_handoff(self):
+        # Run the real Rust serializer and pass its bytes into the real
+        # supervisor validator. The enclosing command must use cec-ram-only.
+        output = self.base / 'rust-w07-setup.json'
+        target = Path(os.environ.get('CARGO_TARGET_DIR',
+            ROOT / 'target')).resolve()
+        environment = {
+            **os.environ,
+            'CEC_W07_HANDOFF_FIXTURE': str(output),
+            'CARGO_TARGET_DIR': str(target),
+            'CARGO_BUILD_JOBS': '4',
+            'RAYON_NUM_THREADS': '2',
+        }
+        command = [
+            'cargo', 'test', '--release', '--locked', '--offline', '-p', 'cec-wallet', '--example', 'concurrent_load',
+            'reference::concurrent_driver::tests::w07_setup_serializer_preserves_recorded_recipient_phases_for_consumer_handoff',
+            '--', '--exact',
+        ]
+        completed = subprocess.run(command, cwd=ROOT, env=environment, check=False,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1800)
+        self.assertEqual(completed.returncode, 0, completed.stdout[-4000:])
+        producer = json.loads(output.read_text())
+        produced_checks = producer['recipient_empty_checks']
+        self.assertEqual(len(produced_checks), 13)
+
+        args = self.selected_trace()
+        directory = args[0]
+        plan_path = directory / 'private/concurrent-plan.json'
+        plan = load.read_json(plan_path, private=True)
+        schedule = load.validate_concurrent_plan(plan)
+        setup_path = directory / 'driver/setup/trace.json'
+        setup = load.read_json(setup_path, private=True)
+        setup['recipient_empty_checks'] = produced_checks
+        self.put('result/driver/setup/trace.json', setup)
+        checked = load.validate_v3_inputs(directory, plan, schedule, args[1], args[2], args[3], args[6])
+        self.assertEqual(checked['reference_sha256'], load.sha(directory / 'private/reference-plan.json'))
+
+        old_position_contract = copy.deepcopy(setup)
+        old_position_contract['recipient_empty_checks'] = [
+            {'phase': 'before_warmup' if index < 2 else 'after_warmup',
+             'representative_index': row['representative_index']}
+            for index, row in enumerate(produced_checks)
+        ]
+        self.put('result/driver/setup/trace.json', old_position_contract)
+        with self.assertRaisesRegex(load.Failure, '^CONCURRENT_SETUP_V2$'):
+            load.validate_v3_inputs(directory, plan, schedule, args[1], args[2], args[3], args[6])
 
     def selected_trace(self):
         args, trace, summary = self.trace(bounded=(6, 5000, 120))

@@ -2168,7 +2168,11 @@ fn setup_v2_serialization_replaces_only_the_legacy_recipient_census_field() {
         deadline_seconds: 120,
         depends_on: None,
     };
-    let encode = |schema, checks| {
+    let check = |phase, representative_index| RecipientEmptyCheck {
+        phase,
+        representative_index,
+    };
+    let encode = |schema, checks: Vec<RecipientEmptyCheck>| {
         serde_json::to_value(Trace {
             schema,
             state: "SETUP",
@@ -2185,11 +2189,21 @@ fn setup_v2_serialization_replaces_only_the_legacy_recipient_census_field() {
         })
         .expect("SYNTHETIC_SETUP")
     };
-    let legacy = encode("cec-concurrent-load-setup-v1", vec![0]);
+    let legacy = encode(
+        "cec-concurrent-load-setup-v1",
+        vec![check(RecipientEmptyCheckPhase::Legacy, 0)],
+    );
     assert_eq!(legacy["initial_empty_wallet_checks"], json!([0]));
     assert!(legacy.get("recipient_empty_checks").is_none());
 
-    let v3 = encode("cec-concurrent-load-setup-v2", vec![0, 1, 1]);
+    let v3 = encode(
+        "cec-concurrent-load-setup-v2",
+        vec![
+            check(RecipientEmptyCheckPhase::BeforeWarmup, 0),
+            check(RecipientEmptyCheckPhase::BeforeWarmup, 1),
+            check(RecipientEmptyCheckPhase::AfterWarmup, 1),
+        ],
+    );
     assert!(v3.get("initial_empty_wallet_checks").is_none());
     assert_eq!(
         v3["recipient_empty_checks"],
@@ -2199,6 +2213,71 @@ fn setup_v2_serialization_replaces_only_the_legacy_recipient_census_field() {
             {"phase":"after_warmup","representative_index":1},
         ])
     );
+}
+
+#[test]
+fn w07_setup_serializer_preserves_recorded_recipient_phases_for_consumer_handoff() {
+    let action = Action {
+        sample: Sample::Warmup,
+        sender_config: "/public-synthetic/sender.json".into(),
+        recipient_config: "/public-synthetic/recipient.json".into(),
+        request_file: "/public-synthetic/request.json".into(),
+        deadline_seconds: 120,
+        depends_on: None,
+    };
+    let checks = (0..=6)
+        .map(|index| RecipientEmptyCheck {
+            phase: RecipientEmptyCheckPhase::BeforeWarmup,
+            representative_index: index,
+        })
+        .chain((1..=6).map(|index| RecipientEmptyCheck {
+            phase: RecipientEmptyCheckPhase::AfterWarmup,
+            representative_index: index,
+        }))
+        .collect();
+    let setup = serde_json::to_value(Trace {
+        schema: "cec-concurrent-load-setup-v2",
+        state: "PASS",
+        clock: "single-process-Instant-origin-nanoseconds",
+        run_id: "a".repeat(32),
+        run_manifest_sha256: "b".repeat(64),
+        mode: "cec",
+        provenance: json!({}),
+        bounds: json!({"warmup":1,"measured":6,"setup_is_measured":false}),
+        setup_commands: vec![],
+        initial_empty_wallet_checks: checks,
+        actions: vec![Observation::new(&action)],
+        summary: None,
+    })
+    .expect("W07_SETUP_SERIALIZATION");
+    let checks = setup["recipient_empty_checks"]
+        .as_array()
+        .expect("W07_PHASES");
+    assert_eq!(checks.len(), 13);
+    assert_eq!(
+        checks[0],
+        json!({"phase":"before_warmup","representative_index":0})
+    );
+    assert_eq!(
+        checks[6],
+        json!({"phase":"before_warmup","representative_index":6})
+    );
+    assert_eq!(
+        checks[7],
+        json!({"phase":"after_warmup","representative_index":1})
+    );
+    assert_eq!(
+        checks[12],
+        json!({"phase":"after_warmup","representative_index":6})
+    );
+
+    if let Some(path) = std::env::var_os("CEC_W07_HANDOFF_FIXTURE") {
+        std::fs::write(
+            path,
+            serde_json::to_vec(&setup).expect("W07_FIXTURE_ENCODING"),
+        )
+        .expect("W07_FIXTURE_WRITE");
+    }
 }
 
 #[test]

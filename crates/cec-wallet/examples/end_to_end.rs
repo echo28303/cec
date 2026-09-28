@@ -653,9 +653,17 @@ impl Observation {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RecipientEmptyCheckPhase {
+    Legacy,
+    BeforeWarmup,
+    AfterWarmup,
+}
+
+#[derive(Clone, Copy, Serialize)]
 struct RecipientEmptyCheck {
-    phase: &'static str,
+    phase: RecipientEmptyCheckPhase,
     representative_index: usize,
 }
 
@@ -669,7 +677,7 @@ struct Trace {
     provenance: Value,
     bounds: Value,
     setup_commands: Vec<Value>,
-    initial_empty_wallet_checks: Vec<usize>,
+    initial_empty_wallet_checks: Vec<RecipientEmptyCheck>,
     actions: Vec<Observation>,
     summary: Option<Value>,
 }
@@ -690,25 +698,21 @@ impl Serialize for Trace {
         trace.serialize_field("bounds", &self.bounds)?;
         trace.serialize_field("setup_commands", &self.setup_commands)?;
         if self.schema == "cec-concurrent-load-setup-v2" {
+            if self
+                .initial_empty_wallet_checks
+                .iter()
+                .any(|check| matches!(check.phase, RecipientEmptyCheckPhase::Legacy))
+            {
+                return Err(serde::ser::Error::custom("RECIPIENT_PHASE_REQUIRED"));
+            }
+            trace.serialize_field("recipient_empty_checks", &self.initial_empty_wallet_checks)?;
+        } else {
             let checks = self
                 .initial_empty_wallet_checks
                 .iter()
-                .enumerate()
-                .map(|(position, representative_index)| RecipientEmptyCheck {
-                    phase: if position < 2 {
-                        "before_warmup"
-                    } else {
-                        "after_warmup"
-                    },
-                    representative_index: *representative_index,
-                })
+                .map(|check| check.representative_index)
                 .collect::<Vec<_>>();
-            trace.serialize_field("recipient_empty_checks", &checks)?;
-        } else {
-            trace.serialize_field(
-                "initial_empty_wallet_checks",
-                &self.initial_empty_wallet_checks,
-            )?;
+            trace.serialize_field("initial_empty_wallet_checks", &checks)?;
         }
         trace.serialize_field("actions", &self.actions)?;
         trace.serialize_field("summary", &self.summary)?;
@@ -1257,7 +1261,10 @@ fn setup(run: &Run, trace: &mut Trace, writer: &Writer, origin: Instant) -> Resu
                     .is_some_and(Vec::is_empty),
             "DEPENDENT_WALLET_NOT_INITIALLY_EMPTY",
         )?;
-        trace.initial_empty_wallet_checks.push(index);
+        trace.initial_empty_wallet_checks.push(RecipientEmptyCheck {
+            phase: RecipientEmptyCheckPhase::Legacy,
+            representative_index: index,
+        });
         writer.save(trace)?;
     }
     Ok(())
