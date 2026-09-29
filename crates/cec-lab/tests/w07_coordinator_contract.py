@@ -122,6 +122,18 @@ class CoordinatorTests(unittest.TestCase):
         self.hook.authenticate=lambda peer=None:[{'pid':321,'start_ticks':46,'parent_pid':300},
                                                 {'pid':300,'start_ticks':45,'parent_pid':123}]
 
+    def test_safe_failure_mapping_preserves_fixed_outage_code(self):
+        class OutageFailure(Exception):
+            pass
+        with patch.object(M, 'S', NS(Failure=RuntimeError)), \
+             patch.object(M, 'B', NS(Failure=RuntimeError)), \
+             patch.object(M, 'C', NS(Failure=RuntimeError, Termination=RuntimeError)), \
+             patch.dict(M.MODULES, {'cec-benchmark-outage.py': NS(Failure=OutageFailure)}):
+            self.assertEqual(M.checked_failure(OutageFailure('W07_FIXED_DRAIN_CUTOFF')),
+                             'W07_FIXED_DRAIN_CUTOFF')
+            self.assertEqual(M.checked_failure(OutageFailure('PUBLIC_UNSAFE MESSAGE')),
+                             'NAMESPACE_MEASUREMENT_FAILED')
+
     def start(self):
         with patch.object(M.os,'pidfd_open',return_value=70),patch.object(M.os,'close'), \
              patch.object(Path,'lstat',return_value=NS(st_mode=stat.S_IFSOCK|0o600,st_uid=os.geteuid())):

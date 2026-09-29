@@ -32,7 +32,7 @@ PINS = {
     'cec-sequential-drain.py': '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321',
     'cec-bench-sequential.py': '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134',
     'cec-benchmark-summary.py': '4ea8e0935b0580beafc7280418241ee4be784abbf7f370e5eecd98f3458ecae2',
-    'cec-bench-concurrent.py': '750992dbee387260b815911be8f2a21d5f992a43f0212a37985895025545e8c5',
+    'cec-bench-concurrent.py': 'e2a5e122be63794edfae14d22ef9e4edb92c235149a90b373913911dd31e292c',
     'cec-benchmark-outage.py': '3e1faf1093d9f8172b0ba3cbc7bb8776c563630fa19dc08e8fa28e8c831fbbb6',
     'cec-bench-closed-loop.py': 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8',
     'cec-bench-storage.py': '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7',
@@ -944,6 +944,10 @@ def checked_failure(error):
         classes += (J.Invalid,)
     if D is not None:
         classes += (D.Invalid,)
+    outage_module = MODULES.get('cec-benchmark-outage.py')
+    outage_failure = None if outage_module is None else getattr(outage_module, 'Failure', None)
+    if isinstance(outage_failure, type) and issubclass(outage_failure, BaseException):
+        classes += (outage_failure,)
     if isinstance(error, classes) \
             and re.fullmatch('[A-Z][A-Z0-9_]{1,79}', str(error)):
         return str(error)

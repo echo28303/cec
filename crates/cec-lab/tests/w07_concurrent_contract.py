@@ -291,7 +291,10 @@ class Consumer(F.Fixtures):
             nodes=[dict(pid=b['pid'],start_ticks=b['start_ticks'],kind=b['kind'],operator_id=f"v{b['validator_index']:03}",recorded_primary=True)
                 for b in cap.original if b['validator_index']!=3],driver_processes=[],
             terminal_generations=[load.w07_terminal(cap,k) for k in ('node','engine')])
-        resource['process_observations']=[sample]
+        cutoff_sample=copy.deepcopy(sample)
+        cutoff_sample.update(elapsed_ns=cap.cutoff_ns-resource['monotonic_origin_ns'],
+            sample_finished_elapsed_ns=cap.cutoff_ns-resource['monotonic_origin_ns']+1)
+        resource['process_observations']=[sample,cutoff_sample]
         times=[('before_driver',10,20),('periodic',1500,1600),('after_driver',150*NS+3000,150*NS+3010)]
         for key,kind,schema in [('storage_observations','node',load.W07_STORAGE_SCHEMA),
                 ('native_storage_observations','engine',load.W07_NATIVE_STORAGE_SCHEMA)]:
@@ -374,6 +377,14 @@ class Consumer(F.Fixtures):
         for field,value in [('supervisor_pid',True),('socket_path','/public/../socket'),('allow_extra',True)]:
             p=copy.deepcopy(f.plan);p['w07_barrier'][field]=value
             with self.subTest(field=field),self.assertRaises(load.Failure):load.validate_concurrent_plan(p)
+
+    def test_complete_payments_cannot_replace_fixed_cutoff_resource_coverage(self):
+        f=self.fixture()
+        self.assertTrue(load.validate_trace(*f.args,w07=f.cap)['all_measured_complete'])
+        f.resource['process_observations']=f.resource['process_observations'][:1]
+        self.put('result/resources.json',f.resource)
+        with self.assertRaisesRegex(load.Failure,'^W07_FIXED_DRAIN_CUTOFF$'):
+            load.validate_trace(*f.args,w07=f.cap)
 
     def test_ready_setup_preparation_and_source_joins(self):
         f=self.fixture()

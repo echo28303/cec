@@ -2687,5 +2687,122 @@ class StorageLifecycleWiring(Fixtures):
                 self.assertEqual(len(sampler.value['samples']), 1)
 
 
+class W07PostDriverDrain(unittest.TestCase):
+    WINDOW_NS = 150_000_000_000
+
+    def fixture(self, *, start_ns=0, measurement_start_ns=30_000_000_000,
+                initial_ns=42_300_000_000, failure=None, confirmation_advance_ns=0):
+        now, events, observations = [initial_ns], [], []
+        live = [{'pid': 200+i, 'start_ticks': 1000+i, 'kind': 'node' if i < 3 else 'engine',
+                 'operator': f'v{i:03}'} for i in range(6)]
+        terminal = [{'pid': 300+i, 'start_ticks': 2000+i, 'kind': kind, 'generation': 0}
+                    for i, kind in enumerate(('node', 'engine'))]
+        census = {'live_records': live, 'terminal_records': terminal}
+
+        class Generations:
+            calls = 0
+
+            def measurement_census(self, _records, _check_process):
+                self.calls += 1
+                events.append('census')
+                if failure == 'survivor' and self.calls == 2:
+                    raise load.Failure('OWNED_NODE_EXITED')
+                return census
+
+        class Hook:
+            calls = 0
+
+            def continuity(self):
+                self.calls += 1
+                events.append('continuity')
+                if self.calls == 2:
+                    now[0] += confirmation_advance_ns
+                if failure == 'continuity' and self.calls == 2:
+                    raise load.Failure('W07_OUTAGE_CONTINUITY')
+
+        cap, hook = Generations(), Hook()
+        cap.start_ns = measurement_start_ns
+        cap.cutoff_ns = measurement_start_ns + self.WINDOW_NS
+
+        def observe(value, began):
+            events.append('sample')
+            row = {'elapsed_ns': began-start_ns,
+                   'sample_finished_elapsed_ns': began-start_ns,
+                   'live': tuple(sorted(item['pid'] for item in value['live_records']))}
+            observations.append(row)
+            return row
+
+        def fake_sleep(seconds):
+            events.append('sleep')
+            now[0] += int(seconds * 1_000_000_000)
+
+        def fake_cancelled():
+            return 15 if failure == 'cancel' and now[0] >= initial_ns + 1_000_000_000 else None
+
+        return cap, hook, events, observations, now, observe, fake_sleep, fake_cancelled, start_ns
+
+    def run_drain(self, fixture, *, deadline_ns=None):
+        cap, hook, events, observations, now, observe, fake_sleep, cancelled, start_ns = fixture
+        return load.w07_post_driver_drain(cap, hook, [], lambda _: True,
+            start_ns=start_ns,
+            work_deadline_ns=cap.cutoff_ns + 10_000_000_000 if deadline_ns is None else deadline_ns,
+            observe=observe, cancelled=cancelled, now_ns=lambda: now[0], sleep=fake_sleep)
+
+    def test_early_driver_completion_samples_ownership_through_exact_fixed_window(self):
+        fixture = self.fixture()
+        cutoff = self.run_drain(fixture)
+        cap, _, events, rows, _, _, _, _, _ = fixture
+        self.assertEqual(cutoff, cap.cutoff_ns)
+        self.assertEqual(rows[0]['elapsed_ns'], 42_300_000_000)
+        self.assertGreater(len(rows), 100)
+        self.assertEqual(rows[-1]['sample_finished_elapsed_ns'], cap.cutoff_ns)
+        self.assertEqual(rows[-1]['live'], tuple(range(200, 206)))
+        self.assertGreaterEqual(events.count('continuity'), 2 * len(rows))
+
+    def test_cutoff_confirmation_cannot_relabel_pre_cutoff_observation(self):
+        fixture = self.fixture(initial_ns=180_000_000_000-5, confirmation_advance_ns=10)
+        cutoff = self.run_drain(fixture)
+        cap, _, events, rows, _, _, _, _, _ = fixture
+        self.assertGreaterEqual(cutoff, cap.cutoff_ns)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]['sample_finished_elapsed_ns'], cap.cutoff_ns-5)
+        self.assertGreaterEqual(rows[1]['sample_finished_elapsed_ns'], cap.cutoff_ns)
+        self.assertNotIn('sleep', events)
+
+    def test_survivor_exit_or_continuity_failure_blocks_cutoff(self):
+        for failure, code in (('survivor', 'OWNED_NODE_EXITED'), ('continuity', 'W07_OUTAGE_CONTINUITY')):
+            with self.subTest(failure=failure):
+                fixture = self.fixture(failure=failure)
+                with self.assertRaisesRegex(load.Failure, '^' + code + '$'):
+                    self.run_drain(fixture)
+                self.assertLess(fixture[4][0], fixture[0].cutoff_ns)
+
+    def test_external_cancellation_blocks_cutoff_without_more_sampling(self):
+        fixture = self.fixture(failure='cancel')
+        with self.assertRaisesRegex(load.Failure, '^EXTERNAL_TERMINATION$'):
+            self.run_drain(fixture)
+        self.assertEqual(len(fixture[3]), 1)
+        self.assertLess(fixture[4][0], fixture[0].cutoff_ns)
+
+    def test_whole_run_deadline_blocks_cutoff(self):
+        fixture = list(self.fixture(initial_ns=0))
+        cap, _, _, _, now, observe, _, _, _ = fixture
+        def over_deadline(value, began):
+            row = observe(value, began)
+            now[0] = cap.cutoff_ns + 10_000_000_001
+            return row
+        fixture[5] = over_deadline
+        with self.assertRaisesRegex(load.Failure, '^WHOLE_DRIVER_TIMEOUT$'):
+            self.run_drain(fixture)
+        self.assertGreater(fixture[4][0], fixture[0].cutoff_ns + 10_000_000_000)
+
+    def test_published_resource_must_reach_cutoff_in_monotonic_order(self):
+        boundary = load.validate_w07_drain_boundary
+        boundary([10, 20, 150], 100, 250)
+        for finishes in ([], [10, 149], [20, 10, 150]):
+            with self.subTest(finishes=finishes):
+                with self.assertRaisesRegex(load.Failure, '^W07_FIXED_DRAIN_CUTOFF$'):
+                    boundary(finishes, 100, 250)
+
 if __name__ == '__main__':
     unittest.main()

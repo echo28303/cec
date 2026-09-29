@@ -1201,6 +1201,72 @@ def w07_sample(sampler, phase, deadline_ns, cap, *, native=False, prior_failed=F
     return result
 
 
+def w07_census_identity(census):
+    require(type(census) is dict and set(census) == {'live_records', 'terminal_records'},
+            'W07_MEASUREMENT_CENSUS')
+    live = tuple(sorted((row['pid'], int(row['start_ticks']), row['kind'], row['operator'])
+                        for row in census['live_records']))
+    terminal = tuple(sorted((row['pid'], int(row['start_ticks']), row['kind'], row['generation'])
+                            for row in census['terminal_records']))
+    return live, terminal
+
+
+def w07_post_driver_drain(w07, w07_hook, records, check_process, *, start_ns, work_deadline_ns,
+                          observe, cancelled, now_ns=None, sleep=None):
+    """Keep the authenticated W07 measurement lifecycle sampled through its fixed cutoff.
+
+    The driver's final storage/native boundary remains tied to its real exit and
+    FINAL_GRACE. This loop samples survivor ownership and service resources until
+    the already-armed cutoff, then lets the caller collect network counters.
+    """
+    now_ns = time.monotonic_ns if now_ns is None else now_ns
+    sleep = time.sleep if sleep is None else sleep
+    require(type(getattr(w07, 'start_ns', None)) is int and type(w07.cutoff_ns) is int
+            and type(start_ns) is int and 0 <= start_ns <= w07.start_ns
+            and w07.cutoff_ns == w07.start_ns + 150_000_000_000
+            and type(work_deadline_ns) is int and w07.cutoff_ns < work_deadline_ns,
+            'W07_DRAIN_DEADLINE')
+    require(callable(getattr(w07_hook, 'continuity', None)) and callable(observe)
+            and callable(cancelled), 'W07_DRAIN_CAPABILITY')
+    while True:
+        require(cancelled() is None, 'EXTERNAL_TERMINATION')
+        began = now_ns()
+        require(start_ns <= began <= work_deadline_ns, 'WHOLE_DRIVER_TIMEOUT')
+        w07_hook.continuity()
+        census = w07.measurement_census(records, check_process)
+        row = observe(census, began)
+        require(type(row) is dict and type(row.get('sample_finished_elapsed_ns')) is int,
+                'W07_DRAIN_SAMPLE')
+        observed = now_ns()
+        require(began <= observed
+                and began - start_ns <= row['sample_finished_elapsed_ns'] <= observed - start_ns,
+                'W07_DRAIN_SAMPLE_CLOCK')
+        require(observed <= work_deadline_ns, 'WHOLE_DRIVER_TIMEOUT')
+        w07_hook.continuity()
+        confirmed = w07.measurement_census(records, check_process)
+        require(w07_census_identity(confirmed) == w07_census_identity(census),
+                'W07_MEASUREMENT_CENSUS_CHANGED')
+        finished = now_ns()
+        require(cancelled() is None, 'EXTERNAL_TERMINATION')
+        require(finished <= work_deadline_ns, 'WHOLE_DRIVER_TIMEOUT')
+        if start_ns + row['sample_finished_elapsed_ns'] >= w07.cutoff_ns:
+            return finished
+        require(finished < work_deadline_ns, 'WHOLE_DRIVER_TIMEOUT')
+        remaining_ns = min(w07.cutoff_ns, work_deadline_ns) - finished
+        if remaining_ns > 0:
+            sleep(min(1.0, remaining_ns / 1_000_000_000))
+
+
+def validate_w07_drain_boundary(process_finishes, origin_ns, cutoff_ns):
+    require(type(process_finishes) is list and process_finishes
+            and all(type(at) is int and 0 <= at < 2**64 for at in process_finishes)
+            and type(origin_ns) is int and 0 <= origin_ns < 2**64
+            and type(cutoff_ns) is int and 0 <= cutoff_ns < 2**64
+            and process_finishes == sorted(process_finishes)
+            and origin_ns + process_finishes[-1] >= cutoff_ns,
+            'W07_FIXED_DRAIN_CUTOFF')
+
+
 def validate_w07_resource(resource, bridge, w07):
     w07_context(w07, resource['run_id'])
     require(resource['schema'] == W07_RESOURCE_SCHEMA, 'W07_RESOURCE_SCHEMA')
@@ -1212,6 +1278,7 @@ def validate_w07_resource(resource, bridge, w07):
         [(b['pid'], b['start_ticks'], b['kind'], b['validator_index']) for b in w07.value['generations'][:8]])
     survivors = {(p, t, k, f'v{i:03}') for p, t, k, i in originals if i != 3}
     require(type(resource['process_observations']) is list and resource['process_observations'], 'W07_RESOURCE_SAMPLES')
+    process_finishes = []
     for sample in resource['process_observations']:
         require(type(sample) is dict and type(sample.get('nodes')) is list
                 and type(sample.get('terminal_generations')) is list and len(sample['terminal_generations']) == 2,
@@ -1220,6 +1287,7 @@ def validate_w07_resource(resource, bridge, w07):
         finish = w07_uint(sample.get('sample_finished_elapsed_ns'), 'W07_RESOURCE_CLOCK')
         require(begin <= finish and origin + finish < 2**64 and origin + begin >= w07.start_ns,
                 'W07_RESOURCE_CLOCK')
+        process_finishes.append(finish)
         primaries = [r for r in sample['nodes'] if r.get('recorded_primary') is True]
         require(len(primaries) == 6 and {(r['pid'], r['start_ticks'], r['kind'], r['operator_id']) for r in primaries}
                 == survivors and all(r.get('operator_id') != 'v003' for r in sample['nodes']), 'W07_RESOURCE_LIVE_CENSUS')
@@ -1227,6 +1295,7 @@ def validate_w07_resource(resource, bridge, w07):
             rows = [r for r in sample['terminal_generations'] if r.get('kind') == kind]
             require(len(rows) == 1, 'W07_RESOURCE_TERMINAL_CENSUS')
             validate_w07_terminal(rows[0], w07, kind, origin + begin)
+    validate_w07_drain_boundary(process_finishes, origin, w07.cutoff_ns)
     for key, schema, kind in (('storage_observations', W07_STORAGE_SCHEMA, 'node'),
                                ('native_storage_observations', W07_NATIVE_STORAGE_SCHEMA, 'engine')):
         value = resource[key]
@@ -3655,6 +3724,47 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
             last_metric_finished = int(native_sampler.value['samples'][-1]['finished_ns'])
             failed = failed or native_failed
         return failed
+    def capture_w07_drain_snapshot(census, began_ns):
+        node_samples, affinity = [], []
+        require(frozenset(os.sched_getaffinity(0)) == DRIVER_CPUS, 'SUPERVISOR_AFFINITY_ESCAPE')
+        own = common.proc_snapshot(os.getpid())
+        require(own is not None, 'SUPERVISOR_IDENTITY_MISSING')
+        affinity.append(thread_affinities(os.getpid(), own['start_ticks'], DRIVER_CPUS, cgroup))
+        seen_network = set()
+        for item in census['live_records']:
+            require(run.check_process(item), 'OWNED_NODE_EXITED')
+            for pid in common.descendants(item['pid']):
+                require(pid not in seen_network, 'OVERLAPPING_NETWORK_DESCENDANTS')
+                seen_network.add(pid)
+                sample = common.proc_snapshot(pid)
+                if pid == item['pid']:
+                    require(sample is not None and sample['start_ticks'] == int(item['start_ticks']),
+                            'OWNED_NODE_IDENTITY')
+                if sample is None:
+                    continue
+                try:
+                    affinity.append(thread_affinities(pid, sample['start_ticks'], NETWORK_CPUS, cgroup))
+                except FileNotFoundError:
+                    require(pid != item['pid'], 'OWNED_NODE_EXITED')
+                    continue
+                node_samples.append({'operator_id': item['operator'], 'kind': item['kind'],
+                                     'recorded_primary': pid == item['pid'], **sample})
+        contract = resource_contract(unit, io_mode=io_mode)
+        require(contract['relative_path'] == cgroup, 'SERVICE_CGROUP_CHANGED')
+        row = {'elapsed_ns': began_ns - start, 'nodes': node_samples, 'driver_processes': [],
+               'supervisor_process': own, 'affinity_observations': affinity,
+               'service_sample': contract['sample'], 'cgroup_io': contract['cgroup_io'],
+               'swap': contract['swap'], 'sample_finished_elapsed_ns': time.monotonic_ns() - start,
+               'terminal_generations': census['terminal_records']}
+        snapshots.append(row)
+        require(len(snapshots) <= DRIVER_SECONDS + 8, 'RESOURCE_SAMPLE_BOUND')
+        statvfs = os.statvfs(run.path)
+        require(statvfs.f_bavail * statvfs.f_frsize >= MIN_FREE, 'DISK_RESOURCE_STOP')
+        require(sum(item['rss_bytes'] or 0 for item in node_samples + [own]) <= MEMORY,
+                'MEMORY_RESOURCE_STOP')
+        require(time.monotonic_ns() <= work_deadline, 'WHOLE_DRIVER_TIMEOUT')
+        require(stdout.stat().st_size + stderr.stat().st_size <= MAX_PUBLIC_JSON, 'DRIVER_LOG_BOUND')
+        return row
     try:
         storage_options, native_options = {}, {}
         if storage_requester is not None:
@@ -3807,6 +3917,18 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
                 if 'NATIVE_STORAGE_FINAL_COLLECTION_INVALID' not in codes:
                     codes.append('NATIVE_STORAGE_FINAL_COLLECTION_INVALID')
             primary_error = remember_failure(primary_error, error)
+        cleanup = None if child is None else getattr(child, 'cec_cleanup', None)
+        cleanup_complete = (type(cleanup) is dict and cleanup.get('live_members_after') == []
+            and cleanup.get('errors') == [] and cleanup.get('forced_termination') is False)
+        if (w07 is not None and primary_error is None and child is not None and child.returncode == 0
+                and cleanup_complete and common.TERMINATION_REQUESTED is None):
+            try:
+                w07_post_driver_drain(w07, w07_hook, records, run.check_process, start_ns=start,
+                    work_deadline_ns=work_deadline,
+                    observe=capture_w07_drain_snapshot,
+                    cancelled=lambda: common.TERMINATION_REQUESTED)
+            except BaseException as error:
+                primary_error = remember_failure(primary_error, error)
         if common.TERMINATION_REQUESTED is not None and primary_error is None:
             primary_error = Failure('EXTERNAL_TERMINATION')
         network_accounting = None
