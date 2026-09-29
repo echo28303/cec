@@ -1958,8 +1958,27 @@ def validate_driver_build(driver):
     pinned_evidence(driver['required_evidence_sha256'])
 
 
-W08_NODE_CONTRACT_SHA = 'e7de3947adcef83e1da87c004738351377192557f97f1a98faf342a4096a39d8'
+W08_NODE_CONTRACT_PATHS = frozenset({
+    'crates/cec-node/src/w08_gate.rs',
+    'crates/cec-node/src/w08_gate/files.rs',
+    'crates/cec-node/src/w08_gate/tests.rs',
+    'crates/cec-wallet/examples/concurrent_driver/release.rs',
+    'crates/cec-wallet/examples/concurrent_driver/w08.rs',
+    'crates/cec-lab/tests/w08_release_contract.py',
+    'crates/cec-lab/tests/w08_namespace_contract.py',
+})
 W08_NODE_ENTRY = 'w08_gate::native_entry'
+
+
+def w08_node_contract_sha256(source_map):
+    """Match the producer's exact digest of the reviewed contract source map."""
+    require(type(source_map) is dict and W08_NODE_CONTRACT_PATHS.issubset(source_map)
+            and all(type(source_map[path]) is str
+                    and re.fullmatch(r'[0-9a-f]{64}', source_map[path]) is not None
+                    for path in W08_NODE_CONTRACT_PATHS), 'W08_CONTRACT_SOURCE_MAP')
+    contract = {path: source_map[path] for path in sorted(W08_NODE_CONTRACT_PATHS)}
+    encoded = (json.dumps(contract, sort_keys=True, indent=2) + '\n').encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def validate_w08_node_build(value, driver, network):
@@ -1977,12 +1996,13 @@ def validate_w08_node_build(value, driver, network):
             and value['state'] == 'REVIEWED_LOCAL_BUILD'
             and value['test_entry'] == W08_NODE_ENTRY
             and value['runtime_context_schema'] == 'cec-w08-test-runtime-context-v1'
-            and value['gate_context_schema'] == 'cec-w08-node-gate-context-v1'
-            and value['contract_sha256'] == W08_NODE_CONTRACT_SHA, 'W08_QUALIFIED_NODE_REQUIRED')
+            and value['gate_context_schema'] == 'cec-w08-node-gate-context-v1', 'W08_QUALIFIED_NODE_REQUIRED')
     require(value['source_commit'] == driver['git_head']
             and value['source_sha256'] == driver['source_sha256'] == network['source_sha256']
             and value['profile'] == driver['profile'] == network['profile'], 'W08_NODE_FULL_SOURCE_JOIN')
     source_map_shape(value['source_sha256'])
+    require(value['contract_sha256'] == w08_node_contract_sha256(value['source_sha256']),
+            'W08_NODE_CONTRACT_SOURCE_JOIN')
     for name in ('crates/cec-node/src/w08_gate.rs', 'crates/cec-node/src/lib.rs',
                  'scripts/ironwood-native-namespace-smoke.py',
                  'crates/cec-wallet/examples/concurrent_driver/release.rs'):

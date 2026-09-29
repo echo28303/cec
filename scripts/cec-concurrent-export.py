@@ -32,7 +32,7 @@ if len(_PROJECT_PARENTS) != 1:
 PROJECT_PARENT = _PROJECT_PARENTS[0]
 SUPPORT = PROJECT_PARENT / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', 'e2a5e122be63794edfae14d22ef9e4edb92c235149a90b373913911dd31e292c'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', 'a8a13054d33cfb3449ed58b096fbbf3fed3fb97a10a1ef0adf397471cc7a2a05'),
     'network': ('scripts/cec-bench-network.py', '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec'),
     'summary': ('scripts/cec-benchmark-summary.py', '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f'),
     'load_summary': ('scripts/cec-load-summary.py', '5079eb663521ee6b6233ce9f63be022aa19e4b2f0d753ff81f4b3deddd0d2a15'),
@@ -2706,6 +2706,14 @@ def w08_runtime_projection(run, supervisor, trace, generated, history, hashes, i
         'process_closure_authority': 'OWNED_PID_WAIT4_CENSUS', 'node_return_is_shutdown_proof': False}
 
 
+def w08_qualification_projection(descriptor_sha256, freezes):
+    """Project the same contract digest already validated against these freezes."""
+    return {'descriptor_sha256': digest_value(descriptor_sha256),
+        'node_image_sha256': digest_value(freezes['binary_sha256']['node']),
+        'contract_sha256': S.w08_node_contract_sha256(freezes['source_sha256']),
+        'test_entry': S.W08_NODE_ENTRY, 'same_image_all_four_roles_both_modes_required': True}
+
+
 def candidate_bundle(run, directory, supervisor, freezes, hashes):
     trace_path = directory / 'driver/trace.json'
     trace = S.read_json(trace_path, private=True)
@@ -2863,9 +2871,7 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
             if w07 is not None else 'Exact unique public W05 wallet roster in generated-public order, '
             'consecutive groups of at most16; fixed roster count63.')
     if selected_w08:
-        identity['w08_node_qualification'] = {'descriptor_sha256': hashes['w08_node_build'],
-            'node_image_sha256': freezes['binary_sha256']['node'], 'contract_sha256': S.W08_NODE_CONTRACT_SHA,
-            'test_entry': S.W08_NODE_ENTRY, 'same_image_all_four_roles_both_modes_required': True}
+        identity['w08_node_qualification'] = w08_qualification_projection(hashes['w08_node_build'], freezes)
         identity['wallet_scan_grouping'] = 'All seven independent senders and all seven independent recipients; both disjoint groups remain mandatory.'
     bundle['identity.json'] = encode(identity)
     require(set(bundle) == (W07_PAYLOADS if w07 is not None else PAYLOADS) and all(len(raw) <= MAX_FILE for raw in bundle.values())

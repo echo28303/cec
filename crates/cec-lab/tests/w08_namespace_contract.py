@@ -22,6 +22,8 @@ def module(name, relative):
 
 B = module('w08_namespace_supervisor', 'scripts/cec-bench-concurrent.py')
 S = module('w08_namespace_runtime', 'scripts/ironwood-native-namespace-smoke.py')
+BUILD = module('w08_namespace_build_producer', 'scripts/qualification/native-validation/build.py')
+PUBLISH = module('w08_namespace_build_publisher', 'scripts/qualification/native-validation/publish.py')
 
 
 def exporter_fixture():
@@ -45,6 +47,64 @@ def public_source_fixture():
     driver = {'binaries': {'driver': {'sha256': 'a' * 64}}, 'source_sha256': source, 'profile': {}}
     network = {'source_sha256': dict(source), 'profile': {}}
     return driver, network
+
+
+def public_w08_build_documents():
+    """Exercise the real descriptor producer with inert, public-only inputs.
+
+    This intentionally constructs no image, receipt, wallet, or native result.
+    The generated descriptor remains a synthetic candidate; its source map uses
+    the real current public source bytes so producer/consumer digest drift is
+    observable.
+    """
+    source_paths = set(BUILD.REQUIRED_W08_PATHS) | set(BUILD.PROFILE) | {
+        'artifacts/abci-engine-lock.json',
+        'crates/cec-node/src/lib.rs',
+        'scripts/ironwood-native-namespace-smoke.py',
+    }
+    source = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
+              for name in sorted(source_paths)}
+    image_names = ('generator', 'node', 'wallet', 'engine', 'helper', 'engine_guard',
+                   'driver', 'concurrent_driver', 'concurrent_tests',
+                   'sequential_driver', 'sequential_tests')
+    images = {name: {'path': f'/public/frozen/{name}',
+                     'sha256': f'{index:x}' * 64, 'bytes': 128}
+              for index, name in enumerate(image_names, 1)}
+    original_node = {**images['node'], 'path': '/public/cargo/cec_node'}
+    cargo = {'reason': 'compiler-artifact',
+        'target': {'name': 'cec_node', 'kind': ['lib'],
+                   'src_path': str(ROOT / 'crates/cec-node/src/lib.rs')},
+        'manifest_path': str(ROOT / 'crates/cec-node/Cargo.toml'),
+        'profile': {'test': True, 'opt_level': '3'}, 'features': [], 'fresh': False,
+        'executable': original_node['path']}
+    stage_refs = {
+        'release': {'path': '/public/evidence/release.json', 'sha256': 'd' * 64},
+        'node-no-run': {'path': '/public/evidence/node-no-run.json', 'sha256': 'e' * 64},
+    }
+    stages = {
+        'release': {'selected': {name: {'image': images[name]}
+                                for name in ('generator', 'wallet')},
+                    'tools': {'toolchain': 'public-synthetic'}},
+        'node-no-run': {'selected': {'node': {'compiler_artifact': cargo,
+                                               'image': original_node}}},
+        'examples-public': {'public': {
+            'concurrent_load': {'passed': 24, 'failed': 0, 'executable': '/public/tests/concurrent'},
+            'end_to_end': {'passed': 1, 'failed': 0, 'executable': '/public/tests/sequential'}}},
+        'python-release': {'public': {'status': 'SYNTHETIC_PUBLIC_FIXTURE'}},
+        'python-namespace': {'public': {'status': 'SYNTHETIC_PUBLIC_FIXTURE'}},
+    }
+    route = {'operational_source_sha256': source, 'source_commit': 'c' * 40,
+        'source_review': {'sha256': 'a' * 64}, 'guard_candidate': {'sha256': 'b' * 64}}
+    archive = {'path': '/public/source.tar', 'sha256': '1' * 64}
+    operational_archive = {'path': '/public/operational-source.tar', 'sha256': '2' * 64}
+    disposition = {'path': '/public/SOURCE-DISPOSITION.json', 'sha256': '3' * 64,
+                   'state': 'SYNTHETIC_PUBLIC_FIXTURE'}
+    origin = {'path': '/public/ORIGIN-BINDING.json', 'sha256': '4' * 64,
+              'state': 'SYNTHETIC_PUBLIC_FIXTURE'}
+    producer = {'path': '/public/freeze-producer.py', 'sha256': '5' * 64}
+    documents = BUILD.documents(route, stage_refs, stages, images, archive,
+        operational_archive, disposition, origin, producer, 'W08')
+    return documents, source, images
 
 
 class W08Namespace(unittest.TestCase):
@@ -262,38 +322,103 @@ class W08PublicMetadata(unittest.TestCase):
             self.assertEqual(action,original)
             with self.assertRaises(E.Failure): E.w08_setup_action(dict(action,deadline_ns=action['deadline_ns']+1),trace,slot)
 
-    def test_qualified_node_descriptor_requires_actual_test_target_and_closed_receipt(self):
-        sources={name:'a'*64 for name in ('crates/cec-node/src/w08_gate.rs','crates/cec-node/src/lib.rs',
-            'scripts/ironwood-native-namespace-smoke.py','crates/cec-wallet/examples/concurrent_driver/release.rs')}
-        image={'path':'/public/frozen/node-test','sha256':'b'*64,'bytes':100}
-        original={**image,'path':'/public/cargo/cec_node'}
-        cargo={'reason':'compiler-artifact','target':{'name':'cec_node','kind':['lib'],
-            'src_path':str(ROOT/'crates/cec-node/src/lib.rs')},'manifest_path':str(ROOT/'crates/cec-node/Cargo.toml'),
-            'profile':{'test':True,'opt_level':'3'},'features':[],'fresh':False,'executable':original['path']}
-        receipt='/public/evidence/node.json'
-        value={'schema':'cec-w08-node-test-build-v1','state':'REVIEWED_LOCAL_BUILD','source_commit':'c'*40,
-            'source_sha256':sources,'profile':{},'binary':image,'test_entry':B.W08_NODE_ENTRY,
-            'runtime_context_schema':'cec-w08-test-runtime-context-v1','gate_context_schema':'cec-w08-node-gate-context-v1',
-            'contract_sha256':B.W08_NODE_CONTRACT_SHA,'cargo_artifact':cargo,'original_image':original,
-            'cargo_record':{'path':receipt,'sha256':'d'*64},'build_evidence_sha256':{receipt:'d'*64}}
-        driver={'git_head':'c'*40,'source_sha256':sources,'profile':{}}
-        network={'source_sha256':sources,'profile':{},'binaries':{'node':{k:image[k] for k in ('path','sha256')}}}
+    def test_node_contract_connects_producer_publisher_runtime_and_exporter(self):
+        # This is one synthetic public descriptor path. BUILD.documents,
+        # publisher digest validation, supervisor validation, and exporter
+        # identity projection are production functions; build receipts and
+        # images below remain inert synthetic fixtures, not native acceptance.
+        self.assertEqual(B.W08_NODE_CONTRACT_PATHS, frozenset(BUILD.REQUIRED_W08_PATHS))
+        E = exporter_fixture()
+        self.assertEqual(E.S.W08_NODE_CONTRACT_PATHS, B.W08_NODE_CONTRACT_PATHS)
+        documents, sources, _images = public_w08_build_documents()
+        candidate = documents['w08-node-build.candidate.json']
+        producer_bytes = BUILD.encoded(candidate)
+        value = json.loads(producer_bytes)
+        self.assertEqual(BUILD.encoded(value), producer_bytes)
+
+        # The publisher checks the producer's exact seven-path source map and
+        # encoding. Its reviewed-state transition is modeled after that check.
+        with patch.object(PUBLISH, 'B', BUILD):
+            self.assertEqual(PUBLISH.expected_w08_contract_sha256(value['source_sha256']),
+                             value['contract_sha256'])
+            for malformed in (
+                    {path: digest for path, digest in value['source_sha256'].items()
+                     if path != sorted(B.W08_NODE_CONTRACT_PATHS)[0]},
+                    {**value['source_sha256'], sorted(B.W08_NODE_CONTRACT_PATHS)[0]: 'G' * 64}):
+                with self.subTest(source_map='malformed'), self.assertRaisesRegex(
+                        PUBLISH.Refused, 'W08_CONTRACT_SOURCE_MAP'):
+                    PUBLISH.expected_w08_contract_sha256(malformed)
+                with self.subTest(source_map='malformed-runtime'), self.assertRaisesRegex(
+                        B.Failure, 'W08_CONTRACT_SOURCE_MAP'):
+                    B.w08_node_contract_sha256(malformed)
+        value['state'] = 'REVIEWED_LOCAL_BUILD'
+        reviewed_bytes = BUILD.encoded(value)
+        value = json.loads(reviewed_bytes)
+
+        driver = copy.deepcopy(documents['concurrent-driver-freeze.candidate.json'])
+        network = copy.deepcopy(documents['network-build-freeze.candidate.json'])
+        self.assertEqual(driver['git_head'], value['source_commit'])
+        self.assertEqual(driver['source_sha256'], network['source_sha256'])
+        self.assertEqual(driver['source_sha256'], value['source_sha256'])
+        self.assertEqual(value['contract_sha256'],
+                         B.w08_node_contract_sha256(value['source_sha256']))
+
+        projection = E.w08_qualification_projection(
+            hashlib.sha256(reviewed_bytes).hexdigest(),
+            {'source_sha256': value['source_sha256'],
+             'binary_sha256': {'node': value['binary']['sha256']}})
+        self.assertEqual(projection, {
+            'descriptor_sha256': hashlib.sha256(reviewed_bytes).hexdigest(),
+            'node_image_sha256': value['binary']['sha256'],
+            'contract_sha256': value['contract_sha256'],
+            'test_entry': B.W08_NODE_ENTRY,
+            'same_image_all_four_roles_both_modes_required': True})
+
         guards=[{'schema':'cec-zero-swap-command-v1','stage':'before','unit':'cec-public-fixture.service',
                  'swap':dict.fromkeys(('max_bytes','current_bytes','peak_bytes'),0)},
                 {'schema':'cec-zero-swap-command-v1','stage':'after','exit_code':0,
                  'swap':dict.fromkeys(('max_bytes','current_bytes','peak_bytes'),0)}]
-        log='\n'.join(json.dumps(row) for row in [guards[0],cargo,{'reason':'build-finished','success':True},guards[1]]).encode()
+        log='\n'.join(json.dumps(row) for row in [guards[0],value['cargo_artifact'],
+            {'reason':'build-finished','success':True},guards[1]]).encode()
         with patch.object(B,'pinned_evidence'),patch.object(B,'canonical',side_effect=lambda path,*args:path), \
              patch.object(B,'read_json',return_value={'cwd':str(ROOT),'log_sha256':'e'*64}), \
              patch.object(B,'reviewed_source',return_value=log), \
              patch.object(B,'systemd_properties',return_value={'MainPID':'0','ActiveState':'inactive','ControlGroup':''}) as closed:
             self.assertEqual(B.validate_w08_node_build(value,driver,network),value)
-            for field,changed in [('test_entry','other'),('contract_sha256','f'*64),('source_commit','f'*40),('state','PENDING')]:
+            for field,changed in [('test_entry','other'),('contract_sha256','f'*64),
+                                  ('source_commit','f'*40),('state','PENDING')]:
                 with self.subTest(field=field),self.assertRaises(B.Failure):
                     B.validate_w08_node_build(dict(value,**{field:changed}),driver,network)
-            for changed in (dict(cargo,features=['unqualified']),dict(cargo,profile={'test':False,'opt_level':'3'}),
-                            dict(cargo,profile={'test':True,'opt_level':'0'})):
+            for changed in (dict(value['cargo_artifact'],features=['unqualified']),
+                            dict(value['cargo_artifact'],profile={'test':False,'opt_level':'3'}),
+                            dict(value['cargo_artifact'],profile={'test':True,'opt_level':'0'})):
                 with self.assertRaises(B.Failure): B.validate_w08_node_build(dict(value,cargo_artifact=changed),driver,network)
+
+            drifted_source = dict(value['source_sha256'])
+            drifted_source[sorted(B.W08_NODE_CONTRACT_PATHS)[0]] = 'f' * 64
+            with self.assertRaisesRegex(B.Failure, 'W08_NODE_FULL_SOURCE_JOIN'):
+                B.validate_w08_node_build(dict(value,source_sha256=drifted_source),driver,network)
+
+            changed_source = dict(value['source_sha256'])
+            changed_path = sorted(B.W08_NODE_CONTRACT_PATHS)[0]
+            changed_source[changed_path] = hashlib.sha256(b'public synthetic source revision').hexdigest()
+            changed_commit = 'd' * 40
+            changed_driver = dict(driver, git_head=changed_commit, source_sha256=changed_source)
+            changed_network = dict(network, source_sha256=changed_source)
+            stale = dict(value, source_commit=changed_commit, source_sha256=changed_source)
+            with self.assertRaisesRegex(B.Failure, 'W08_NODE_CONTRACT_SOURCE_JOIN'):
+                B.validate_w08_node_build(stale,changed_driver,changed_network)
+            fresh_digest = B.w08_node_contract_sha256(changed_source)
+            with patch.object(PUBLISH, 'B', BUILD):
+                self.assertEqual(PUBLISH.expected_w08_contract_sha256(changed_source),fresh_digest)
+            corrected = dict(stale,contract_sha256=fresh_digest)
+            self.assertEqual(B.validate_w08_node_build(corrected,changed_driver,changed_network),corrected)
+            updated_projection = E.w08_qualification_projection(
+                hashlib.sha256(BUILD.encoded(corrected)).hexdigest(),
+                {'source_sha256': changed_source,
+                 'binary_sha256': {'node': corrected['binary']['sha256']}})
+            self.assertEqual(updated_projection['contract_sha256'],fresh_digest)
+
             closed.return_value={'MainPID':'123','ActiveState':'active','ControlGroup':'public-fixture'}
             with self.assertRaisesRegex(B.Failure,'W08_NODE_BUILD_UNIT_NOT_CLOSED'): B.validate_w08_node_build(value,driver,network)
 

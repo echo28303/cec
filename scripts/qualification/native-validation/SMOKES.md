@@ -29,11 +29,16 @@ Before native work, run the deterministic public evidence-processing contract:
 ```sh
 .local/schema-venv/bin/python -B -m unittest discover \
   -s scripts/qualification/native-validation -p 'test_harness_contract.py' -v
+.local/schema-venv/bin/python -B crates/cec-lab/tests/w08_namespace_contract.py -v
 ```
 
 This checks producer/reader/serialization, fixed-cutoff timing, stopped-run and
 export joins without initializing a network. Use the existing schema-qualified
 Python environment, which supplies `jsonschema`. It does not establish native PASS.
+The W08 tests connect the actual descriptor producer, persisted JSON, publisher,
+runtime validator and export projection. They require the contract digest to
+follow the exact reviewed source map; an older fixed digest cannot authorize a
+new source revision.
 
 ## Review and publish the descriptors
 
