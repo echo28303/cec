@@ -125,6 +125,48 @@ class W07ExportContract(legacy.ConcurrentExport):
         return X.S.validate_w07_generations(value, run_id=RUN_ID, mode='cec', lifecycle=lifecycle,
             retained=retained, event_directory=self.base)
 
+    def test_w07_storage_process_drain_uses_cutoff_after_driver(self):
+        value, lifecycle, retained = self.generation_fixture()
+        driver = next(row for row in lifecycle['direct_children'] if row['role'] == 'driver')
+        # Public C06 timing deltas only, translated to a synthetic 500s W07 start.
+        # The real final sample begins 27,382ns after cutoff and ends 11,622,069ns after it.
+        driver.update(terminal_observed_ns=540_502_783_028, wait_finished_ns=540_502_783_029)
+        closed = value['events'][4]['event']
+        closed['at_ns'] = 650 * NS + 20_000_000
+        event_path = self.put('w07-fault-event-04.json', closed)
+        value['events'][4]['sha256'] = X.S.sha(event_path)
+        cap = self.context(value, lifecycle, retained)
+
+        origin = 300 * NS
+        samples = [
+            {'elapsed_ns': 200 * NS + 442_687_262, 'sample_finished_elapsed_ns': 200 * NS + 455_275_232},
+            {'elapsed_ns': 200 * NS + 40_478_600_843, 'sample_finished_elapsed_ns': 200 * NS + 40_490_411_954},
+            {'elapsed_ns': 350 * NS + 27_382, 'sample_finished_elapsed_ns': 350 * NS + 11_622_069},
+        ]
+        X.storage_process_observation_binding(samples, driver, origin, lifecycle, w07=cap)
+        # More than one observation may finish after cutoff before closure.
+        extended = samples + [{'elapsed_ns': 350 * NS + 12_000_000,
+            'sample_finished_elapsed_ns': 350 * NS + 13_000_000}]
+        X.storage_process_observation_binding(extended, driver, origin, lifecycle, w07=cap)
+        with self.assertRaisesRegex(X.Failure, '^STORAGE_PROCESS_ORIGIN_BINDING$'):
+            X.storage_process_observation_binding(samples, driver, origin, lifecycle)
+        with self.assertRaisesRegex(X.Failure, '^STORAGE_W07_PROCESS_ORIGIN_BINDING$'):
+            X.storage_process_observation_binding(samples, driver, origin - NS, lifecycle, w07=cap)
+
+        truncated = copy.deepcopy(samples)
+        truncated[-1] = {'elapsed_ns': 350 * NS - 1_000_000,
+            'sample_finished_elapsed_ns': 350 * NS - 1}
+        with self.assertRaisesRegex(X.Failure, '^STORAGE_W07_FIXED_CUTOFF$'):
+            X.storage_process_observation_binding(truncated, driver, origin, lifecycle, w07=cap)
+
+        early = copy.deepcopy(value)
+        early['events'][4]['event']['at_ns'] = 650 * NS + 10_000_000
+        event_path = self.put('w07-fault-event-04.json', early['events'][4]['event'])
+        early['events'][4]['sha256'] = X.S.sha(event_path)
+        early_cap = self.context(early, lifecycle, retained)
+        with self.assertRaisesRegex(X.Failure, '^STORAGE_W07_PROCESS_ORIGIN_BINDING$'):
+            X.storage_process_observation_binding(samples, driver, origin, lifecycle, w07=early_cap)
+
     def test_w07_authentic_generations_select_originals_and_include_restart_cost(self):
         value, lifecycle, retained = self.generation_fixture()
         cap = self.context(value, lifecycle, retained)

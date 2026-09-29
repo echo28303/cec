@@ -1330,7 +1330,7 @@ def validate_w07_recovery_join(context: dict, result: dict, evidence: Path,
              for key in digest_fields), 'W07_READY_RELEASE_DISPATCH_DIGESTS')
     ready_path = evidence / 'driver/warmup-terminal.json'
     release_path = evidence / 'driver/w07-release.json'
-    dispatch_path = evidence / 'driver/w07-dispatch.json'
+    dispatch_path = evidence / 'w07-dispatch.json'
     ready = read_json(ready_path, dispatch['ready_sha256'], 65536)
     release = read_json(release_path, dispatch['release_sha256'], 65536)
     dispatch_doc = read_json(dispatch_path, dispatch['dispatch_sha256'], 65536)

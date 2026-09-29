@@ -104,6 +104,59 @@ def w08_join_fixture(root):
         'trace_path': trace_path, 'summary_path': summary_path}
 
 
+def w07_recovery_join_fixture(evidence):
+    """Public fixture mirrors W07Coordinator's root-level dispatch output."""
+    evidence = Path(evidence)
+    driver_dir = evidence / 'driver'
+    run_id, mode = 'a' * 32, 'cec'
+    start, cutoff = 1_000_000_000, 151_000_000_000
+    names = ('STOP_INTENT', 'PROCESS_STOPPED', 'PROCESS_STOPPED',
+        'MEASUREMENT_READY', 'MEASURED_EVIDENCE_CLOSED', 'RESTART_INTENT',
+        'PROCESS_RESTARTED', 'PROCESS_RESTARTED', 'RESTART_READY')
+    events, generation_events = [], []
+    for sequence, name in enumerate(names):
+        at_ns = (100 + sequence if sequence < 3 else start if sequence == 3
+                 else cutoff if sequence == 4 else cutoff + sequence - 4)
+        event = {'sequence': sequence, 'event': name, 'run_id': run_id,
+            'mode': mode, 'at_ns': at_ns}
+        if sequence == 3:
+            event.update(start_ns=start, cutoff_ns=cutoff)
+        elif sequence == 4:
+            event['cutoff_ns'] = cutoff
+        elif sequence >= 5:
+            event['excluded_from_measurement'] = True
+        event_path = write_json(evidence / f'w07-fault-event-{sequence:02d}.json', event)
+        events.append(event)
+        generation_events.append({'event': event, 'sha256': S.file_sha(event_path)})
+    fault = {'schema': 'cec-w07-fault-events-v1', 'status': 'COLLECTION_COMPLETE',
+        'run_id': run_id, 'mode': mode, 'measurement_start_ns': start,
+        'measurement_cutoff_ns': cutoff, 'events': events}
+    write_json(evidence / 'fault-events.json', fault)
+    write_json(evidence / 'w07-generations.json', {
+        'schema': 'cec-w07-generations-v1', 'run_id': run_id, 'mode': mode,
+        'measurement_start_ns': start, 'measurement_cutoff_ns': cutoff,
+        'events': generation_events, 'generations': [{} for _ in range(10)]})
+    ready_path = write_json(driver_dir / 'warmup-terminal.json',
+        {'run_id': run_id, 'mode': mode})
+    release = {'schema': 'cec-w07-driver-release-v1',
+        'start_monotonic_ns': start, 'arrival_end_monotonic_ns': start + 30_000_000_000,
+        'cutoff_monotonic_ns': cutoff}
+    release_path = write_json(driver_dir / 'w07-release.json', release)
+    write_json(driver_dir / 'trace.json', {'w07_release': release})
+    write_json(driver_dir / 'summary.json', {'w07_release': release})
+    # The producer creates this record at the evidence root, alongside generations.
+    dispatch_path = write_json(evidence / 'w07-dispatch.json', {
+        'schema': 'cec-w07-dispatch-v1', 'run_id': run_id, 'mode': mode,
+        'ready_sha256': S.file_sha(ready_path)})
+    driver = {'v3': {'w07': {
+        'ready_sha256': S.file_sha(ready_path),
+        'release_sha256': S.file_sha(release_path),
+        'dispatch_sha256': S.file_sha(dispatch_path), 'release': release}}}
+    result = {'run_id': run_id, 'mode': mode, 'w07_fault_events': fault}
+    return {'evidence': evidence, 'trace': {'w07_release': release},
+        'driver': driver, 'result': result}
+
+
 class SmokeGateTests(unittest.TestCase):
     def test_terminal_result_retains_verified_source_map_digests(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -145,6 +198,23 @@ class SmokeGateTests(unittest.TestCase):
         invalid['recipient_empty_checks'] = invalid['recipient_empty_checks'][:7]
         with self.assertRaisesRegex(S.Refused, 'W07_RECIPIENT_CHECK_CONTRACT'):
             S.recipient_setup_contract('W07', invalid)
+
+    def test_w07_recovery_join_uses_root_dispatch_and_checks_its_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = w07_recovery_join_fixture(Path(tmp) / 'evidence')
+            evidence = fixture['evidence']
+            joined = S.validate_w07_recovery_join({}, fixture['result'], evidence,
+                fixture['trace'], fixture['driver'])
+            self.assertTrue(joined['joined'])
+            dispatch_path = evidence / 'w07-dispatch.json'
+            self.assertTrue(dispatch_path.is_file())
+            self.assertFalse((evidence / 'driver/w07-dispatch.json').exists())
+            self.assertEqual(joined['dispatch_sha256'], S.file_sha(dispatch_path))
+            bad_w07 = {**fixture['driver']['v3']['w07'], 'dispatch_sha256': '0' * 64}
+            bad_driver = {'v3': {'w07': bad_w07}}
+            with self.assertRaisesRegex(S.Refused, '^PINNED_FILE_HASH$'):
+                S.validate_w07_recovery_join({}, fixture['result'], evidence,
+                    fixture['trace'], bad_driver)
 
     def test_w08_contract_requires_all_seven_legacy_wallet_checks(self):
         self.assertEqual(S.recipient_setup_contract('W08', self.setup_record('W08')),

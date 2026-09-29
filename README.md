@@ -2,7 +2,14 @@
 
 Experimental local implementation of the original [specification](../CEC-v0-Specification-Pack/README.md) plus the owner-authorized [Ironwood revision](../cec-support/decisions/IRONWOOD-V3-PROFILE-REVISION.md), under the [full-build contract](../IMPLEMENTATION_PROMPT.md). The existing goal remains P0–P6 and all required A0–A5 evidence. No real funds or public deployment.
 
-The active implementation uses **CEC-IRONWOOD-V3** with `BundleVersion::ironwood_v3()`, V3 notes, the derived PostNu6_3 circuit, ordinary flags7 and genesis flags6. **A0–A3 retain their accepted Ironwood scopes. A4 remains incomplete/BLOCKED; A5 remains incomplete/NOT_RUN, with 0/32 current first-batch formal matched runs accepted.** The accepted ordinary lifecycle covers payment, recipient verification, change, witness update, re-spend, pending-wallet restoration, exact-byte retry, restart and signed replay. Later API, outage and independent supply-audit evidence retain their own source/run identities. [Current status and remaining work](../cec-support/reports/IMPLEMENTATION_STATUS.md).
+The active implementation uses **CEC-IRONWOOD-V3** with `BundleVersion::ironwood_v3()`, V3 notes, the derived PostNu6_3 circuit, ordinary flags7 and genesis flags6. **A0–A3 retain their accepted Ironwood scopes. A4 remains incomplete/BLOCKED; A5 remains incomplete/NOT_RUN.** The accepted ordinary lifecycle covers payment, recipient verification, change, witness update, re-spend, pending-wallet restoration, exact-byte retry, restart and signed replay. Later API, outage and independent supply-audit evidence retain their own source/run identities. [Current status and remaining work](../cec-support/reports/IMPLEMENTATION_STATUS.md).
+
+The bounded native-validation goal has consumed both permitted W07 attempts.
+The second completed all six measured payments, outage recovery, collection,
+signed replay and physical cleanup, but its smoke acceptance and combined export
+failed post-run evidence checks. W08 remains blocked and uninitialized. The
+[native-validation closeout](../cec-support/reports/NATIVE-VALIDATION-CLOSEOUT.md)
+records the separate outcomes, source repairs and remaining authorization bound.
 
 The source now reports a bounded local payment backlog alongside the existing collector count. Pending means a retained payment without a local full receipt; final means a retained receipt not yet checkpointed. The census inspects at most64 retained transaction keys. Truncated or unavailable totals remain null; a committed prefix can keep a larger history truncated. These observations do not establish remote finality, unlock inputs, or imply wallet spendability. BFT native pending inventory remains unknown.
 

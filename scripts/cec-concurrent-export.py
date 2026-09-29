@@ -1159,6 +1159,52 @@ def storage_process_binding(supervisor, lifecycle, samples, manifest, inputs, ki
     return owners, observer, driver
 
 
+def storage_process_observation_binding(process_samples, driver, origin, lifecycle, *, w07=None):
+    """Bind process-sample clocks to the driver lifetime or verified W07 closure."""
+    origin = M.u64(str(origin))
+
+    def absolute(offset):
+        total = origin + M.u64(str(offset))
+        require(total <= M.U64_MAX, 'STORAGE_ABSOLUTE_CLOCK_OVERFLOW')
+        return total
+
+    if w07 is None:
+        for sample in process_samples:
+            require(driver['launch_started_ns'] <= absolute(str(sample['elapsed_ns']))
+                    <= absolute(str(sample['sample_finished_elapsed_ns'])) <= driver['wait_finished_ns'],
+                    'STORAGE_PROCESS_ORIGIN_BINDING')
+            require(sample['sample_finished_elapsed_ns'] <= S.DRIVER_SECONDS * 1000000000,
+                    'STORAGE_DRIVER_BUDGET')
+        return
+
+    projection = w07_context(w07, lifecycle)
+    events = sequence(projection['events'], 9)
+    ready, closed = events[3]['event'], events[4]['event']
+    start = M.u64(str(projection['measurement_start_ns']))
+    cutoff = M.u64(str(projection['measurement_cutoff_ns']))
+    closed_at = M.u64(str(closed['at_ns']))
+    after_started = M.u64(str(lifecycle['after']['started_ns']))
+    require(ready['start_ns'] == start and ready['cutoff_ns'] == cutoff
+            and cutoff == start + 150000000000 and closed['cutoff_ns'] == cutoff
+            and cutoff <= closed_at <= after_started, 'STORAGE_W07_WINDOW_BINDING')
+    require(type(process_samples) is list and process_samples,
+            'STORAGE_SUPERVISOR_OBSERVATIONS_REQUIRED')
+    previous_begin = previous_finish = 0
+    for index, sample in enumerate(process_samples):
+        begin_offset = M.u64(str(sample['elapsed_ns']))
+        finish_offset = M.u64(str(sample['sample_finished_elapsed_ns']))
+        require(previous_begin <= begin_offset <= finish_offset and previous_finish <= finish_offset,
+                'STORAGE_W07_PROCESS_CLOCK')
+        begin, finish = absolute(begin_offset), absolute(finish_offset)
+        require(driver['launch_started_ns'] <= begin and start <= begin <= finish
+                and finish <= closed_at and finish <= after_started,
+                'STORAGE_W07_PROCESS_ORIGIN_BINDING')
+        if index == len(process_samples) - 1:
+            require(finish >= cutoff, 'STORAGE_W07_FIXED_CUTOFF')
+        require(finish_offset <= S.DRIVER_SECONDS * 1000000000, 'STORAGE_DRIVER_BUDGET')
+        previous_begin, previous_finish = begin_offset, finish_offset
+
+
 def storage_dataset(value, metric_rounds, supervisor, lifecycle, process_samples, manifest, inputs, *, w07=None):
     keys(inputs, ('generated_public', 'process_history', 'driver_process', 'native_configs', 'engine_launch_arguments'))
     keys(value, ('schema', 'clock', 'scope', 'members', 'samples', 'driver_started_ns',
@@ -1185,11 +1231,7 @@ def storage_dataset(value, metric_rounds, supervisor, lifecycle, process_samples
                 and driver['wait_finished_ns'] <= absolute(finished), 'STORAGE_DRIVER_FINISH_BINDING')
         require(M.u64(finished) <= (S.DRIVER_SECONDS + S.CLEANUP_SECONDS) * 1000000000,
                 'STORAGE_DRIVER_BUDGET')
-    for sample in process_samples:
-        require(driver['launch_started_ns'] <= absolute(str(sample['elapsed_ns']))
-                <= absolute(str(sample['sample_finished_elapsed_ns'])) <= driver['wait_finished_ns'],
-                'STORAGE_PROCESS_ORIGIN_BINDING')
-        require(sample['sample_finished_elapsed_ns'] <= S.DRIVER_SECONDS * 1000000000, 'STORAGE_DRIVER_BUDGET')
+    storage_process_observation_binding(process_samples, driver, origin, lifecycle, w07=w07)
     declared = sequence(value['members'], 4)
     require(len(declared) == 4, 'STORAGE_MEMBER_CENSUS')
     safe_members = []

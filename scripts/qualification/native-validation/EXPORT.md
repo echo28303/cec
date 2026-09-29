@@ -59,6 +59,49 @@ order, or the W07/W08 candidate descriptors. The final source route must
 include `export.py`, its public tests and this operator recipe before the
 nineteen-stage graph is frozen.
 
+## Verify the stopped supervisor result
+
+Before generating the core report or preparing the export, run the supervisor's
+non-launching `--verify-stopped` check. `cec-concurrent-export.py prepare`
+requires the existing supervisor `result.json` and its `closeout.json`; this
+check creates the latter after verifying the service/cgroup is stopped and
+checking every available PID/start-time identity. Failed runs can contain
+reaped children without a recorded start identity; the closeout preserves those
+explicit identity limitations. Export separately requires supervisor PASS and
+complete lifecycle accounting. The check does not start or signal the service
+or change the supervisor's recorded run status. Preserve any earlier failed
+prepare evidence; a later successful prepare does not relabel that attempt.
+
+Set `PREPARED` to the matching preparation record under
+`$SUPPORT/evidence/<run-preparation>/prepared.json`. Its `benchmark` and
+`benchmark_sha256` fields name and hash the exact benchmark JSON. Verify that
+hash, then take `name`, `kind`, `workload`, `driver`, `driver_sha256`,
+`driver_freeze`, `driver_freeze_sha256`, `network_freeze`,
+`network_freeze_sha256`, and `cgroup_io_mode` from that benchmark JSON. Confirm
+that the prepared record's `run_id` matches `RUN_ID`, its `execution` is
+`concurrent`, and the benchmark's `name` equals `NAME`.
+
+Pass every required argument from those recorded values; the stopped verifier
+still requires workload, driver, kind and resource-mode arguments even though it
+does not launch them:
+
+```sh
+NAME="$(basename "$RUN")"
+python3 -B scripts/cec-bench-concurrent.py \
+  --run-dir "$RUN" \
+  --workload "$WORKLOAD" \
+  --driver "$DRIVER" --driver-sha256 "$DRIVER_SHA256" \
+  --driver-freeze "$DRIVER_FREEZE" --driver-freeze-sha256 "$DRIVER_FREEZE_SHA256" \
+  --network-freeze "$NETWORK_FREEZE" --network-freeze-sha256 "$NETWORK_FREEZE_SHA256" \
+  --name "$NAME" --kind "$KIND" --cgroup-io-mode "$CGROUP_IO_MODE" \
+  --verify-stopped --execution concurrent
+```
+
+Continue only after the command reports `STOPPED_VERIFIED` and creates
+`$RUN/evidence/concurrent-$NAME/closeout.json`. This output is create-only; if
+the closeout already exists, preserve it and do not rerun this command. Then
+run `cec-lab report`, `prepare`, and `combine` below with a fresh `CANDIDATE`.
+
 ## Produce the core and combined export
 
 Use the exact explicit descriptor paths selected for this run. The existing
