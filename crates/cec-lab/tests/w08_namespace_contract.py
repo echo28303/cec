@@ -3,6 +3,7 @@ import copy
 import hashlib
 import contextlib
 import json
+import io
 import os
 import tempfile
 import types
@@ -153,8 +154,10 @@ class W08Namespace(unittest.TestCase):
                      patch.object(B, 'topology', return_value={}), patch.object(B, 'host_ram_headroom', return_value={}), \
                      patch.object(B, 'resource_contract', return_value={'relative_path': '/public.service'}), \
                      patch.object(B, 'canonical', side_effect=stopped), \
-                     patch.object(coordinator, 'checked_failure', wraps=coordinator.checked_failure) as failures:
+                     patch.object(coordinator, 'checked_failure', wraps=coordinator.checked_failure) as failures, \
+                     contextlib.redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(coordinator.execute(value, types.SimpleNamespace()), 1)
+                self.assertEqual(json.loads(output.getvalue())['status'], 'FAIL')
                 self.assertEqual(stopped.call_count, int(accepted))
                 self.assertEqual(str(failures.call_args_list[0].args[0]),
                     'PUBLIC_RESOURCE_GUARD_PASSED' if accepted else 'MATCHED_NATIVE_RESOURCES')
