@@ -32,7 +32,7 @@ if len(_PROJECT_PARENTS) != 1:
 PROJECT_PARENT = _PROJECT_PARENTS[0]
 SUPPORT = PROJECT_PARENT / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', 'ee534851913163316589b3e335eee17d02d0f1354768bc5aa0e7ecf42481f6b6'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', '72e24dd948fc21fa934f3aab7e4a2028f7169f34a6d1f9c70b66b2dd8ccc6639'),
     'network': ('scripts/cec-bench-network.py', '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec'),
     'summary': ('scripts/cec-benchmark-summary.py', '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f'),
     'load_summary': ('scripts/cec-load-summary.py', '5079eb663521ee6b6233ce9f63be022aa19e4b2f0d753ff81f4b3deddd0d2a15'),
@@ -1231,7 +1231,8 @@ def storage_process_observation_binding(process_samples, driver, origin, lifecyc
         previous_begin, previous_finish = begin_offset, finish_offset
 
 
-def storage_dataset(value, metric_rounds, supervisor, lifecycle, process_samples, manifest, inputs, *, w07=None):
+def storage_dataset(value, metric_rounds, supervisor, lifecycle, process_samples, manifest, inputs, *, w07=None,
+                    resource_v8=False):
     keys(inputs, ('generated_public', 'process_history', 'driver_process', 'native_configs', 'engine_launch_arguments'))
     keys(value, ('schema', 'clock', 'scope', 'members', 'samples', 'driver_started_ns',
                  'driver_finished_ns', 'failure_codes'))
@@ -1310,7 +1311,8 @@ def storage_dataset(value, metric_rounds, supervisor, lifecycle, process_samples
             require(started is not None and finished is not None
                     and M.u64(started) <= begin <= end <= M.u64(finished)
                     and end <= S.DRIVER_SECONDS * 1000000000, 'STORAGE_PERIODIC_DRIVER_BINDING')
-        keys(metric_round, ('elapsed_ns', 'nodes', 'sample_finished_elapsed_ns'),
+        keys(metric_round, ('elapsed_ns', 'nodes', 'sample_finished_elapsed_ns',
+                           *(('sequence', 'scheduled_elapsed_ns') if resource_v8 and phase_name == 'periodic' else ())),
              ('sequence', 'scheduled_elapsed_ns') if w07 is not None else ())
         require(integer(metric_round['elapsed_ns']) == begin
                 and integer(metric_round['sample_finished_elapsed_ns']) == end, 'STORAGE_METRIC_ROUND_CLOCK')
@@ -1714,7 +1716,8 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs, w07=None
                     'W07_PROCESS_TERMINAL_CENSUS')
         samples.append(row)
     storage_observations, compaction = storage_dataset(value['storage_observations'], value['node_metric_observations'],
-        supervisor, lifecycle, samples, manifest, storage_inputs, w07=w07)
+        supervisor, lifecycle, samples, manifest, storage_inputs, w07=w07,
+        resource_v8=version == 'cec-concurrent-resource-observations-v8')
     if network_accounting['interface_interval'] is not None:
         # The network uses absolute CLOCK_MONOTONIC readings; the validated
         # storage stream retains this supervisor's origin and driver markers.

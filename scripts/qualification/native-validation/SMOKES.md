@@ -231,6 +231,13 @@ hold/release observations,
 complete declared outcomes, recipient/signed-history verification, export and
 teardown. This instrumented-node smoke makes no production-performance claim.
 
+W08 preparation writes `private/reference-plan.json` and `private/request-*.json`
+at the native evidence root; driver observations remain under `driver/`. The v4
+trace includes the emitted artifact timeout and initial shared-history metadata.
+Warmup accounting records an attempt at the guarded first prepared-retry dispatch;
+preparation alone remains unattempted. Export preserves the validated v8 periodic
+telemetry sequence and scheduled-clock fields.
+
 Forwarder teardown reads each retained child's authenticated terminal frame,
 including a fixed failure code and actual counters after an early exit. It still
 signals and reaps the other owned roles and preserves an earlier primary error.

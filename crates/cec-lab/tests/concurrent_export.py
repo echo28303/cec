@@ -1155,6 +1155,56 @@ class ConcurrentExport(unittest.TestCase):
             self.assertEqual(len(gauges['column_families']), 17)
             self.assertEqual(gauges['db_gauges']['running_compactions'], T.available(0))
 
+    def test_persisted_resource_v8_storage_joins_exact_periodic_metric_fields(self):
+        fixture = self.fixture()
+        run, directory, supervisor, freezes = fixture[:4]
+        resources = copy.deepcopy(fixture[6])
+        supervisor['manifest_sha256'], supervisor['freezes'] = run.manifest_hash, copy.deepcopy(freezes)
+        manifest = run.manifest
+        binding = {'run_id': manifest['run_id'], 'mode': manifest['mode'],
+            'manifest_sha256': run.manifest_hash,
+            'generated_public_sha256': manifest['immutable_files_sha256']['generated-public.json'],
+            'config_sha256': manifest['config_hash_hex'], 'profile_id_hex': manifest['profile_id_hex'],
+            'engine_genesis_sha256': manifest['engine_genesis_sha256'], 'freeze_sha256': X.A.digest(freezes)}
+        resources.update(schema='cec-concurrent-resource-observations-v8', boot_id=BOOT,
+            time_namespace_inode=91, monotonic_origin_ns=2*NS,
+            network_accounting=X.A.incomplete(binding, 'NETWORK_ACCOUNTING_REQUEST_ABSENT'))
+        for sample in resources['node_metric_observations']:
+            for row in sample['nodes']:
+                storage = row['metrics']['storage']
+                row['metrics']['diagnostics'] = {'schema_version': X.C.DIAGNOSTIC_FIXED['schema_version'],
+                    'available': False, 'context': copy.deepcopy(storage['context']),
+                    'db_open_epoch_hex': storage['db_open_epoch_hex'], 'unavailable_reason': 'LOCK_POISONED'}
+        periodic = resources['node_metric_observations'][1]
+        periodic.update(sequence=1, scheduled_elapsed_ns=periodic['elapsed_ns'])
+        path = directory / 'resources.json'
+        def project(value):
+            self.put(path, value)
+            return self.project(fixture, X.S.read_json(path, X.S.MAX_RESOURCE_JSON, True), supervisor)
+        result = project(resources)
+        observed = result['node_metric_samples'][1]
+        self.assertEqual(observed['sequence'], 1)
+        self.assertEqual(observed['scheduled_elapsed_ns'], periodic['scheduled_elapsed_ns'])
+        self.assertEqual(result['storage_observations'], resources['storage_observations'])
+        for field in ('sequence', 'scheduled_elapsed_ns'):
+            missing = copy.deepcopy(resources); del missing['node_metric_observations'][1][field]
+            with self.subTest(missing=field): self.expect('OBJECT_FIELDS', project, missing)
+        cases = [('sequence', 2, 'METRIC_PERIODIC_CADENCE'),
+                 ('sequence', True, 'BOUNDED_INTEGER'),
+                 ('scheduled_elapsed_ns', periodic['elapsed_ns']+1, 'METRIC_PERIODIC_CADENCE'),
+                 ('scheduled_elapsed_ns', '7000000000', 'BOUNDED_INTEGER'),
+                 ('unexpected', 1, 'OBJECT_FIELDS')]
+        for field, value, code in cases:
+            changed = copy.deepcopy(resources); changed['node_metric_observations'][1][field] = value
+            with self.subTest(field=field, value=value): self.expect(code, project, changed)
+        legacy = copy.deepcopy(resources)
+        legacy['schema'] = 'cec-concurrent-resource-observations-v7'
+        for field in ('boot_id', 'time_namespace_inode', 'monotonic_origin_ns'): del legacy[field]
+        self.expect('OBJECT_FIELDS', project, legacy)
+        boundary = copy.deepcopy(resources)
+        boundary['node_metric_observations'][0].update(sequence=1, scheduled_elapsed_ns=NS)
+        self.expect('OBJECT_FIELDS', project, boundary)
+
     def test_v6_network_accounting_is_sanitized_and_context_bound(self):
         fixture = self.fixture()
         resources, supervisor = copy.deepcopy(fixture[6]), copy.deepcopy(fixture[2])

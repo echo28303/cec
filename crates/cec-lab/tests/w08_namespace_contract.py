@@ -578,6 +578,37 @@ class W08PublicMetadata(unittest.TestCase):
             f.write(f.directory/'resources.json',f.resource)
             self.assertNotEqual(before['w08']['resource_observations_sha256'],f.validate()['w08']['resource_observations_sha256'])
 
+    def test_v4_persisted_producer_bounds_are_required_and_typed(self):
+        with public_trace_fixture() as f:
+            before = f.validate()
+            path = f.directory / 'driver/trace.json'
+            persisted = B.read_json(path, private=True)
+            self.assertEqual(persisted['bounds']['artifact_timeout_ms'], 2000)
+            self.assertEqual(set(persisted['bounds']['initial_shared_history']),
+                {'height', 'verified_ns', 'state_hash_hex', 'native_tip_hex'})
+            original = copy.deepcopy(persisted['bounds'])
+            mutations = []
+            for key in ('artifact_timeout_ms', 'initial_shared_history'):
+                changed = copy.deepcopy(original); del changed[key]; mutations.append(changed)
+            mutations.append({**original, 'unrecognized_bound': 1})
+            mutations.extend({**original, 'artifact_timeout_ms': value} for value in (None, True, '2000', 1000))
+            mutations.extend({**original, 'initial_shared_history': value} for value in (None, {}, []))
+            history = original['initial_shared_history']
+            for key, value in [('height', True), ('height', '1'), ('height', -1), ('height', 4097),
+                    ('verified_ns', True), ('verified_ns', -1), ('verified_ns', f.trace['arrival_start_ns'] + 1),
+                    ('state_hash_hex', 'A'*64), ('native_tip_hex', 'bad')]:
+                mutations.append({**original, 'initial_shared_history': {**history, key: value}})
+            for key in history:
+                changed = dict(history); del changed[key]
+                mutations.append({**original, 'initial_shared_history': changed})
+            mutations.append({**original, 'initial_shared_history': {**history, 'unrecognized': 1}})
+            for index, bounds in enumerate(mutations):
+                with self.subTest(mutation=index):
+                    f.trace['bounds'] = bounds; f.write(path, f.trace)
+                    with self.assertRaisesRegex(B.Failure, '^TRACE_PLAN_BOUNDS$'): f.validate()
+            f.trace['bounds'] = original; f.write(path, f.trace)
+            self.assertEqual(f.validate(), before)
+
     def test_gate_bridge_not_later_bridge_controls_deadlines(self):
         with public_trace_fixture() as f:
             f.trace['actions'][0]['deadline_ns']+=10
@@ -661,7 +692,8 @@ def public_trace_fixture():
             'max_polls_per_action':120,'max_history_polls':240,'artifact_poll_interval_ms':1000,'history_poll_interval_ms':1000,
             'max_retained_snapshots':2,'event_queue':1024,'arrival_queue':6,'observation_queue':7,'role_journal_max_bytes':4*1024**2,
             'event_max_bytes':65536,'trace_max_bytes':16*1024**2,'history_max_height':4096,'history_max_bytes':16*1024**2,
-            'status_is_finality':False,'capacity_or_steady_state_claim':False}
+            'status_is_finality':False,'capacity_or_steady_state_claim':False,'artifact_timeout_ms':2000,
+            'initial_shared_history':{'height':1,'verified_ns':100,'state_hash_hex':'a'*64,'native_tip_hex':'b'*64}}
         trace={'schema':'cec-concurrent-load-trace-v4','state':'PASS','clock':'single-process-Instant-origin-nanoseconds',
             'run_id':'1'*32,'run_manifest_sha256':'2'*64,'mode':'bft-control','kind':'real_wallet','plan_sha256':plan_hash,
             'provenance':{'w08_policy_sha256':'3'*64},'bounds':bounds,'arrival_start_ns':start,'arrival_window_end_ns':start-10+60_000_000_000,

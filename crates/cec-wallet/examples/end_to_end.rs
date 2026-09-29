@@ -872,15 +872,54 @@ fn command(
     name: &'static str,
     values: &[String],
 ) -> Result<std::result::Result<cli::Outcome, cli::CliError>> {
-    run.stable_inputs(index)?;
+    command_dispatch(
+        trace,
+        writer,
+        origin,
+        index,
+        CommandInvocation {
+            name,
+            values,
+            initial_submission: false,
+        },
+        || run.stable_inputs(index),
+        cli::run_with_timings,
+    )
+}
+
+struct CommandInvocation<'a> {
+    name: &'static str,
+    values: &'a [String],
+    // W08 prepares its journal first, then submits those bytes through retry.
+    initial_submission: bool,
+}
+
+fn command_dispatch(
+    trace: &mut Trace,
+    writer: &Writer,
+    origin: Instant,
+    index: usize,
+    invocation: CommandInvocation<'_>,
+    stable_inputs: impl FnOnce() -> Result<()>,
+    invoke: impl FnOnce(
+        &[String],
+        &mut CommandTimings,
+    ) -> std::result::Result<cli::Outcome, cli::CliError>,
+) -> Result<std::result::Result<cli::Outcome, cli::CliError>> {
+    stable_inputs()?;
     trace.actions[index].remaining(origin)?;
+    let CommandInvocation {
+        name,
+        values,
+        initial_submission,
+    } = invocation;
     trace.actions[index].in_flight_command = Some(name);
-    if name == "send" {
+    if name == "send" || initial_submission {
         trace.actions[index].attempted = true;
     }
     writer.save(trace)?;
     let mut timings = CommandTimings::new(origin);
-    let result = cli::run_with_timings(values, &mut timings);
+    let result = invoke(values, &mut timings);
     let observation = &mut trace.actions[index];
     observation.in_flight_command = None;
     if let Some(tx) = timings.tx_id() {

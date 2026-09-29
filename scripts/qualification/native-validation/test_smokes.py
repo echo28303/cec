@@ -36,7 +36,7 @@ def w08_join_fixture(root):
     evidence = run / 'evidence' / 'concurrent-test'
     driver_dir = evidence / 'driver'
     setup_path = driver_dir / 'setup/trace.json'
-    reference_path = driver_dir / 'private/reference-plan.json'
+    reference_path = evidence / 'private/reference-plan.json'
     trace_path = driver_dir / 'trace.json'
     summary_path = driver_dir / 'summary.json'
     run_id, manifest_sha, node_sha = 'a' * 32, 'b' * 64, 'c' * 64
@@ -45,7 +45,7 @@ def w08_join_fixture(root):
         actions.append({'sample': 'warmup' if index == 0 else 'measured',
             'sender_config': str(run / f'wallet-configs/s{index:02}.json'),
             'recipient_config': str(run / f'wallet-configs/r{index:02}.json'),
-            'request_file': str(evidence / f'driver/private/request-{index}.json'),
+            'request_file': str(evidence / f'private/request-{index}.json'),
             'deadline_seconds': 120, 'depends_on': None})
     reference = {'schema': 'cec-wallet-end-to-end-plan-v1', 'run_directory': str(run),
         'run_id': run_id, 'run_manifest_sha256': manifest_sha,
@@ -636,6 +636,35 @@ class SmokeGateTests(unittest.TestCase):
             self.assertEqual(joined['ready_actions'], [1, 2, 3, 4, 5, 6])
             self.assertEqual(joined['expected_recipient_checks'], 7)
 
+    def test_w08_hold_release_uses_canonical_preparation_paths_and_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = w08_join_fixture(Path(tmp))
+            evidence = fixture['evidence']
+            reference = evidence / 'private/reference-plan.json'
+            legacy = evidence / 'driver/private/reference-plan.json'
+            original = reference.read_bytes()
+            write_json(legacy, {'decoy': True})
+            joined = S.validate_w08_hold_release_join(fixture['context'], fixture['result'],
+                evidence, fixture['driver'])
+            self.assertTrue(joined['joined'])
+            self.assertEqual(joined['reference_sha256'], S.file_sha(reference))
+            reference.unlink()
+            with self.assertRaisesRegex(S.Refused, '^PINNED_FILE_MISSING$'):
+                S.validate_w08_hold_release_join(fixture['context'], fixture['result'],
+                    evidence, fixture['driver'])
+            reference.write_bytes(original)
+            changed = json.loads(original)
+            changed['actions'][1]['request_file'] = str(evidence / 'driver/private/request-1.json')
+            write_json(reference, changed)
+            fixture['driver']['w08']['reference_sha256'] = S.file_sha(reference)
+            with self.assertRaisesRegex(S.Refused, '^W08_INDEPENDENT_WALLET_REFERENCE$'):
+                S.validate_w08_hold_release_join(fixture['context'], fixture['result'],
+                    evidence, fixture['driver'])
+            reference.write_bytes(original)
+            with self.assertRaisesRegex(S.Refused, '^W08_TRACE_SUMMARY_REFERENCE_JOIN$'):
+                S.validate_w08_hold_release_join(fixture['context'], fixture['result'],
+                    evidence, fixture['driver'])
+
     def test_w08_hold_release_join_rejects_out_of_order_or_duplicate_release(self):
         for case in ('inverted', 'duplicate'):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
@@ -668,6 +697,43 @@ class SmokeGateTests(unittest.TestCase):
                 with self.assertRaisesRegex(S.Refused, '^W08_RELEASE_ACTION_ORDER$'):
                     S.validate_w08_hold_release_join(fixture['context'], fixture['result'],
                         fixture['evidence'], fixture['driver'])
+
+    def test_w08_warmup_publications_keep_identity_and_pairing_without_measured_hold(self):
+        for invalid, code in ((None, None), ('unknown', 'W08_PUBLICATION_ACTION'),
+                ('boolean', 'W08_PUBLICATION_ACTION'), ('txid', 'W08_PUBLICATION_CONTEXT'),
+                ('pair', 'W08_PUBLICATION_RESULT_JOIN'),
+                ('missing', 'W08_PUBLICATION_CALL_RESULT_SET')):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as tmp:
+                fixture = w08_join_fixture(Path(tmp))
+                setup_path = fixture['evidence'] / 'driver/setup/trace.json'
+                setup = json.loads(setup_path.read_bytes())
+                setup['actions'][0]['tx_id_hex'] = 'f' * 64
+                write_json(setup_path, setup)
+                fixture['driver']['w08']['setup_sha256'] = S.file_sha(setup_path)
+                observations = fixture['trace']['w08_observations']
+                warmup = copy.deepcopy(observations[7:9])
+                for row in warmup:
+                    row['event'].update(action=0, tx_id_hex='f' * 64,
+                        invocation_mono_ns=1, monotonic_ns=2)
+                if invalid == 'unknown': warmup[0]['event']['action'] = 7
+                elif invalid == 'boolean': warmup[0]['event']['action'] = False
+                elif invalid == 'txid': warmup[0]['event']['tx_id_hex'] = 'e' * 64
+                elif invalid == 'pair': warmup[1]['event']['phase_attempt'] = 1
+                elif invalid == 'missing': warmup.pop()
+                observations[6:6] = warmup
+                for sequence, row in enumerate(observations[6:]):
+                    row['event']['sequence'] = sequence
+                fixture['summary']['w08_observations'] = observations
+                fixture['driver']['w08']['node_events_observed'] = len(observations) - 6
+                write_json(fixture['trace_path'], fixture['trace'])
+                write_json(fixture['summary_path'], fixture['summary'])
+                args = (fixture['context'], fixture['result'], fixture['evidence'], fixture['driver'])
+                if code is None:
+                    joined = S.validate_w08_hold_release_join(*args)
+                    self.assertEqual(joined['publication_actions'], [1, 2, 3, 4, 5, 6])
+                else:
+                    with self.assertRaisesRegex(S.Refused, '^' + code + '$'):
+                        S.validate_w08_hold_release_join(*args)
 
     def test_w08_publication_must_follow_its_actual_release_not_only_hold_target(self):
         with tempfile.TemporaryDirectory() as tmp:

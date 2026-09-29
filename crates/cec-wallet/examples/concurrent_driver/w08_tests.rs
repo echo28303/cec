@@ -395,6 +395,202 @@ impl Drop for Fixture {
     }
 }
 
+fn prepared_trace(origin: Instant) -> Trace {
+    let action = Action {
+        sample: Sample::Warmup,
+        sender_config: PathBuf::from("/public-synthetic/sender.json"),
+        recipient_config: PathBuf::from("/public-synthetic/recipient.json"),
+        request_file: PathBuf::from("/public-synthetic/request.json"),
+        deadline_seconds: 120,
+        depends_on: None,
+    };
+    let mut observation = super::super::super::Observation::new(&action);
+    observation.deadline_ns = Some(ns(origin) + 120_000_000_000);
+    observation.tx_id_hex = Some("22".repeat(32));
+    observation.commands.push(json!({"command":"prepare"}));
+    Trace {
+        schema: "cec-concurrent-load-setup-v2",
+        state: "SETUP",
+        clock: "single-process-Instant-origin-nanoseconds",
+        run_id: "00".repeat(16),
+        run_manifest_sha256: "11".repeat(32),
+        mode: "cec",
+        provenance: json!({"public_synthetic":true}),
+        bounds: json!({"warmup":1,"setup_is_measured":false}),
+        setup_commands: Vec::new(),
+        initial_empty_wallet_checks: Vec::new(),
+        actions: vec![observation],
+        summary: None,
+    }
+}
+
+fn saved_trace(writer: &Writer) -> Value {
+    serde_json::from_slice(&fs::read(writer.directory.join("trace.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn w08_initial_prepared_retry_persists_attempt_before_cli_dispatch() {
+    let fixture = Fixture::new();
+    let writer = okay(Writer::new(&fixture.0.join("trace")));
+    let origin = Instant::now();
+    let mut trace = prepared_trace(origin);
+    okay(writer.save(&trace));
+    let values = vec!["retry".to_owned()];
+    let dispatched = std::cell::Cell::new(false);
+    let result = okay(command_dispatch(
+        &mut trace,
+        &writer,
+        origin,
+        0,
+        warmup_invocation(&values, 0),
+        || {
+            let before = saved_trace(&writer);
+            assert_eq!(before["actions"][0]["attempted"], false);
+            assert_eq!(before["actions"][0]["in_flight_command"], Value::Null);
+            Ok(())
+        },
+        |args, timings| {
+            let intent = saved_trace(&writer);
+            assert_eq!(intent["actions"][0]["attempted"], true);
+            assert_eq!(intent["actions"][0]["in_flight_command"], "retry");
+            assert_eq!(intent["actions"][0]["exact_retries"], 0);
+            assert_eq!(
+                intent["actions"][0]["commands"].as_array().unwrap().len(),
+                1
+            );
+            dispatched.set(true);
+            // Execute the real CLI parser without configurations, secrets or HTTP.
+            cli::run_with_timings(args, timings)
+        },
+    ));
+    assert!(dispatched.get());
+    assert!(matches!(result, Err(cli::CliError::Command)));
+    let completed = saved_trace(&writer);
+    assert_eq!(completed["actions"][0]["attempted"], true);
+    assert_eq!(completed["actions"][0]["in_flight_command"], Value::Null);
+    assert_eq!(completed["actions"][0]["commands"][1]["command"], "retry");
+    assert_eq!(completed["actions"][0]["commands"][1]["succeeded"], false);
+    assert_eq!(completed["actions"][0]["exact_retries"], 0);
+}
+
+#[test]
+fn w08_preparation_and_predispatch_refusals_remain_unattempted() {
+    let fixture = Fixture::new();
+    let writer = okay(Writer::new(&fixture.0.join("trace")));
+    let origin = Instant::now();
+    let values = vec!["retry".to_owned()];
+    for refusal in ["PINNED_TRUST_INPUT_CHANGED", "OBSERVATION_DEADLINE"] {
+        let mut trace = prepared_trace(origin);
+        if refusal == "OBSERVATION_DEADLINE" {
+            trace.actions[0].deadline_ns = Some(0);
+        }
+        okay(writer.save(&trace));
+        let before = fs::read(writer.directory.join("trace.json")).unwrap();
+        assert_eq!(saved_trace(&writer)["actions"][0]["attempted"], false);
+        rejects(
+            command_dispatch(
+                &mut trace,
+                &writer,
+                origin,
+                0,
+                warmup_invocation(&values, 0),
+                || {
+                    if refusal == "PINNED_TRUST_INPUT_CHANGED" {
+                        Err(Failure(refusal))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_, _| panic!("pre-dispatch refusal must not invoke CLI"),
+            ),
+            refusal,
+        );
+        assert!(!trace.actions[0].attempted);
+        assert!(trace.actions[0].in_flight_command.is_none());
+        assert_eq!(
+            fs::read(writer.directory.join("trace.json")).unwrap(),
+            before
+        );
+    }
+}
+
+#[test]
+fn w08_dispatch_preserves_ordinary_commands_and_later_retry_markers() {
+    let fixture = Fixture::new();
+    let writer = okay(Writer::new(&fixture.0.join("trace")));
+    let origin = Instant::now();
+    for (name, w08_attempt, attempted_before, expected) in [
+        ("send", None, false, true),
+        ("retry", None, false, false),
+        ("scan", None, false, false),
+        ("retry", Some(1), false, false),
+        ("retry", Some(2), false, false),
+        ("retry", Some(1), true, true),
+    ] {
+        let mut trace = prepared_trace(origin);
+        trace.actions[0].attempted = attempted_before;
+        let exact_retries = w08_attempt.unwrap_or(0) as u8;
+        trace.actions[0].exact_retries = exact_retries;
+        let values = vec![name.to_owned()];
+        let invocation = if let Some(attempt) = w08_attempt {
+            warmup_invocation(&values, attempt)
+        } else {
+            CommandInvocation {
+                name,
+                values: &values,
+                initial_submission: false,
+            }
+        };
+        let result = okay(command_dispatch(
+            &mut trace,
+            &writer,
+            origin,
+            0,
+            invocation,
+            || Ok(()),
+            |args, timings| {
+                assert_eq!(saved_trace(&writer)["actions"][0]["attempted"], expected);
+                cli::run_with_timings(args, timings)
+            },
+        ));
+        assert!(matches!(result, Err(cli::CliError::Command)));
+        assert_eq!(trace.actions[0].attempted, expected);
+        assert_eq!(trace.actions[0].exact_retries, exact_retries);
+    }
+}
+
+#[test]
+fn w08_trace_persistence_failure_prevents_cli_dispatch() {
+    let fixture = Fixture::new();
+    let writer = okay(Writer::new(&fixture.0.join("trace")));
+    let origin = Instant::now();
+    let mut trace = prepared_trace(origin);
+    okay(writer.save(&trace));
+    let before = fs::read(writer.directory.join("trace.json")).unwrap();
+    fs::write(writer.directory.join("trace.next"), b"public retained file").unwrap();
+    let values = vec!["retry".to_owned()];
+    rejects(
+        command_dispatch(
+            &mut trace,
+            &writer,
+            origin,
+            0,
+            warmup_invocation(&values, 0),
+            || Ok(()),
+            |_, _| panic!("failed trace persistence must not invoke CLI"),
+        ),
+        "TRACE_IO",
+    );
+    assert_eq!(
+        fs::read(writer.directory.join("trace.json")).unwrap(),
+        before
+    );
+    assert_eq!(
+        fs::read(writer.directory.join("trace.next")).unwrap(),
+        b"public retained file"
+    );
+}
+
 #[test]
 fn private_create_only_and_held_directory_identity_preserve_first_bytes() {
     let fixture = Fixture::new();

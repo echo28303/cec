@@ -1662,7 +1662,7 @@ def validate_w08_hold_release_join(context: dict, result: dict, evidence: Path,
     trace_path = evidence / 'driver/trace.json'
     setup_path = evidence / 'driver/setup/trace.json'
     summary_path = evidence / 'driver/summary.json'
-    reference_path = evidence / 'driver/private/reference-plan.json'
+    reference_path = evidence / 'private/reference-plan.json'
     trace = read_json(trace_path, maximum=32 * 1024**2)
     summary = read_json(summary_path, maximum=16 * 1024**2)
     reference = read_json(reference_path, maximum=2 * 1024**2)
@@ -1702,7 +1702,7 @@ def validate_w08_hold_release_join(context: dict, result: dict, evidence: Path,
              and action.get('deadline_seconds') == 120 and action.get('depends_on') is None
              and Path(action['sender_config']) == run_directory / f'wallet-configs/s{index:02}.json'
              and Path(action['recipient_config']) == run_directory / f'wallet-configs/r{index:02}.json'
-             and Path(action['request_file']) == evidence / f'driver/private/request-{index}.json',
+             and Path(action['request_file']) == evidence / f'private/request-{index}.json',
              'W08_INDEPENDENT_WALLET_REFERENCE')
     setup = read_json(setup_path, maximum=8 * 1024**2)
     recipient_setup_contract('W08', setup)
@@ -1752,6 +1752,19 @@ def validate_w08_hold_release_join(context: dict, result: dict, evidence: Path,
     for label, rows in (('release', releases), ('call', calls), ('result', results)):
         covered = {row.get('action') for row in rows}
         need(set(range(1, 7)).issubset(covered), 'W08_' + label.upper() + '_ACTIONS')
+    # The authenticated node journal also contains the completed setup warmup.
+    # Action zero has no measured hold; keep its identity and call/result joins.
+    for row in calls + results:
+        action = row.get('action')
+        need(type(action) is int and 0 <= action <= 6, 'W08_PUBLICATION_ACTION')
+        txid = (setup['actions'][0].get('tx_id_hex') if action == 0
+                else ready[action].get('tx_id_hex'))
+        need(type(txid) is str and re.fullmatch('[0-9a-f]{64}', txid)
+             and row.get('tx_id_hex') == txid
+             and type(row.get('invocation_mono_ns')) is int
+             and type(row.get('monotonic_ns')) is int
+             and 0 <= row['invocation_mono_ns'] <= row['monotonic_ns'],
+             'W08_PUBLICATION_CONTEXT')
     for row in releases:
         action = row.get('action')
         need(action in ready and type(row.get('monotonic_ns')) is int
@@ -1760,14 +1773,11 @@ def validate_w08_hold_release_join(context: dict, result: dict, evidence: Path,
     call_keys = set()
     for row in calls:
         action = row.get('action')
-        need(action in ready and type(row.get('invocation_mono_ns')) is int
-             and type(row.get('monotonic_ns')) is int
-             and row.get('tx_id_hex') == ready[action].get('tx_id_hex')
-             and row['monotonic_ns'] >= ready[action]['target_mono_ns']
-             and row['invocation_mono_ns'] >= ready[action]['target_mono_ns'],
+        need(action == 0 or (row['monotonic_ns'] >= ready[action]['target_mono_ns']
+             and row['invocation_mono_ns'] >= ready[action]['target_mono_ns']),
              'W08_PUBLICATION_AFTER_HOLD')
-        need(row['sequence'] > release_by_action[action]['sequence']
-             and row['invocation_mono_ns'] >= release_by_action[action]['monotonic_ns'],
+        need(action == 0 or (row['sequence'] > release_by_action[action]['sequence']
+             and row['invocation_mono_ns'] >= release_by_action[action]['monotonic_ns']),
              'W08_PUBLICATION_AFTER_RELEASE')
         key = (action, row.get('tx_id_hex'), row.get('phase_attempt'), row.get('peer_index'),
                row.get('local'), row.get('invocation_mono_ns'))
@@ -1776,10 +1786,7 @@ def validate_w08_hold_release_join(context: dict, result: dict, evidence: Path,
     result_keys = set()
     for row in results:
         action = row.get('action')
-        need(action in ready and type(row.get('invocation_mono_ns')) is int
-             and type(row.get('monotonic_ns')) is int
-             and row.get('tx_id_hex') == ready[action].get('tx_id_hex')
-             and row['monotonic_ns'] >= ready[action]['target_mono_ns'],
+        need(action == 0 or row['monotonic_ns'] >= ready[action]['target_mono_ns'],
              'W08_PUBLICATION_RESULT_AFTER_HOLD')
         key = (action, row.get('tx_id_hex'), row.get('phase_attempt'), row.get('peer_index'),
                row.get('local'), row.get('invocation_mono_ns'))
@@ -1794,7 +1801,7 @@ def validate_w08_hold_release_join(context: dict, result: dict, evidence: Path,
         'setup_sha256': w08['setup_sha256'], 'node_context_sha256': node_hash,
         'node_events_observed': w08['node_events_observed'], 'ready_actions': sorted(ready),
         'release_actions': sorted({row['action'] for row in releases}),
-        'publication_actions': sorted({row['action'] for row in calls}),
+        'publication_actions': sorted({row['action'] for row in calls if row['action'] != 0}),
         'expected_recipient_checks': 7, 'slot_capacity': 3,
         'hold_ns': 30_000_000_000, 'max_attempts': 3}
 

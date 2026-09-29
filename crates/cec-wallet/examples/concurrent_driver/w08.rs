@@ -1069,6 +1069,14 @@ fn authentic_ready(
     Ok(Some((ready, pin)))
 }
 
+fn warmup_invocation(values: &[String], attempt: usize) -> CommandInvocation<'_> {
+    CommandInvocation {
+        name: "retry",
+        values,
+        initial_submission: attempt == 0,
+    }
+}
+
 pub(super) fn warmup(
     run: &Run,
     trace: &mut Trace,
@@ -1135,19 +1143,20 @@ pub(super) fn warmup(
         if attempt > 0 {
             trace.actions[0].exact_retries += 1;
         }
-        let _ = command(
-            run,
+        let values = args(
+            "retry",
+            &run.plan.actions[0].sender_config,
+            None,
+            Some(&payment.tx),
+        )?;
+        let _ = command_dispatch(
             trace,
             writer,
             origin,
             0,
-            "retry",
-            &args(
-                "retry",
-                &run.plan.actions[0].sender_config,
-                None,
-                Some(&payment.tx),
-            )?,
+            warmup_invocation(&values, attempt),
+            || run.stable_inputs(0),
+            cli::run_with_timings,
         )?;
         if trace.actions[0].at("admission_reported").is_some() {
             break;

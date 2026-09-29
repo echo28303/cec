@@ -3249,9 +3249,21 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
             'role_journal_max_bytes', 'event_max_bytes', 'trace_max_bytes', 'history_max_height',
             'history_max_bytes', 'status_is_finality', 'capacity_or_steady_state_claim',
             'artifact_timeout_ms', 'initial_shared_history'}
-        if version == 'v4':
-            required_bounds -= {'artifact_timeout_ms', 'initial_shared_history'}
         require(set(trace['bounds']) == required_bounds, 'TRACE_PLAN_BOUNDS')
+        if version == 'v4':
+            # TraceState::new persists both fields for W08 as well as v3.
+            # W08's validated reference plan fixes the artifact timeout at 2000ms.
+            initial = trace['bounds']['initial_shared_history']
+            require(type(trace['bounds']['artifact_timeout_ms']) is int
+                    and trace['bounds']['artifact_timeout_ms'] == 2000
+                    and type(initial) is dict and set(initial) == {
+                        'height', 'verified_ns', 'state_hash_hex', 'native_tip_hex'}
+                    and type(initial['height']) is int and 0 <= initial['height'] <= 4096
+                    and type(initial['verified_ns']) is int
+                    and type(trace['arrival_start_ns']) is int
+                    and 0 <= initial['verified_ns'] <= trace['arrival_start_ns'] < 2**64
+                    and all(type(initial[key]) is str and re.fullmatch('[0-9a-f]{64}', initial[key])
+                            for key in ('state_hash_hex', 'native_tip_hex')), 'TRACE_PLAN_BOUNDS')
         bridge = trace['clock_bridge']
         require(type(bridge) is dict and set(bridge) == {'clock_name', 'boot_id', 'time_namespace_inode',
                 'rust_relative_marker_ns', 'monotonic_before_ns', 'monotonic_after_ns', 'bracket_width_ns'}
