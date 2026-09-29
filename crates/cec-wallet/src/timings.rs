@@ -9,6 +9,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+const HISTORY_READ_RETRY_LIMIT: u8 = 8;
+const HISTORY_READ_RETRY_MAX_BUSY: usize = HISTORY_READ_RETRY_LIMIT as usize + 1;
+
+#[derive(Clone, Debug)]
+struct HistoryReadBusy {
+    attempt: u64,
+    from_height: u64,
+    started_ns: u64,
+    finished_ns: u64,
+    retry_started_ns: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct HistoryReadRetry {
+    deadline: Instant,
+    deadline_ns: u64,
+    retries_used: u8,
+    busy: Vec<HistoryReadBusy>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum WalletStage {
@@ -175,6 +195,7 @@ pub struct CommandTimings {
     command: Option<&'static str>,
     succeeded: Option<bool>,
     error_code: Option<String>,
+    history_read_retry: Option<HistoryReadRetry>,
 }
 impl CommandTimings {
     pub fn new(origin: Instant) -> Self {
@@ -186,6 +207,7 @@ impl CommandTimings {
             command: None,
             succeeded: None,
             error_code: None,
+            history_read_retry: None,
         }
     }
     pub fn offset(&self, stage: CommandStage) -> Option<Duration> {
@@ -203,6 +225,71 @@ impl CommandTimings {
     pub(crate) fn begin(&mut self) {
         *self = Self::new(self.origin);
         self.mark(CommandStage::Started);
+    }
+    pub(crate) fn begin_with_history_read_retry(
+        &mut self,
+        deadline: Instant,
+    ) -> std::result::Result<(), WalletError> {
+        self.begin();
+        let deadline_ns = u64::try_from(
+            deadline
+                .checked_duration_since(self.origin)
+                .unwrap_or_default()
+                .as_nanos(),
+        )
+        .map_err(|_| WalletError::Limit)?;
+        self.history_read_retry = Some(HistoryReadRetry {
+            deadline,
+            deadline_ns,
+            retries_used: 0,
+            busy: Vec::new(),
+        });
+        Ok(())
+    }
+    pub(crate) fn history_read_retry_deadline(&self) -> Option<Instant> {
+        self.history_read_retry.as_ref().map(|retry| retry.deadline)
+    }
+    pub(crate) fn history_read_retries_remaining(&self) -> Option<u8> {
+        self.history_read_retry
+            .as_ref()
+            .map(|retry| HISTORY_READ_RETRY_LIMIT.saturating_sub(retry.retries_used))
+    }
+    pub(crate) fn record_history_read_busy(
+        &mut self,
+        from_height: u64,
+        started: Instant,
+        finished: Instant,
+        retry_started: Option<Instant>,
+    ) -> std::result::Result<(), WalletError> {
+        let relative_ns = |at: Instant| {
+            u64::try_from(
+                at.checked_duration_since(self.origin)
+                    .unwrap_or_default()
+                    .as_nanos(),
+            )
+            .map_err(|_| WalletError::Limit)
+        };
+        let started_ns = relative_ns(started)?;
+        let finished_ns = relative_ns(finished)?;
+        let retry_started_ns = retry_started.map(relative_ns).transpose()?;
+        let retry = self.history_read_retry.as_mut().ok_or(WalletError::Limit)?;
+        if retry.busy.len() >= HISTORY_READ_RETRY_MAX_BUSY
+            || retry_started.is_some() && retry.retries_used >= HISTORY_READ_RETRY_LIMIT
+        {
+            return Err(WalletError::Limit);
+        }
+        let attempt = u64::try_from(retry.busy.len() + 1).map_err(|_| WalletError::Limit)?;
+        retry.busy.push(HistoryReadBusy {
+            attempt,
+            from_height,
+            started_ns,
+            finished_ns,
+            retry_started_ns,
+        });
+        if retry_started.is_some() {
+            retry.retries_used += 1;
+        }
+        Ok(())
     }
     pub(crate) fn command(&mut self, value: &str) {
         self.command = Some(match value {
@@ -235,11 +322,49 @@ impl CommandTimings {
             values.insert(stage.name(), ns(self.offset(stage))?);
         }
         self.preparation.values(&mut values)?;
-        Ok(
-            json!({"schema": "cec-wallet-command-timings-v1", "clock": "shared-process-monotonic-offsets",
-            "command": self.command, "succeeded": self.succeeded, "error_code": self.error_code,
-            "tx_id_hex": self.tx_id().map(hex::encode), "offsets_ns": values}),
-        )
+        if let Some(retry) = &self.history_read_retry {
+            let busy = retry
+                .busy
+                .iter()
+                .map(|row| {
+                    json!({
+                        "attempt": row.attempt,
+                        "from_height": row.from_height,
+                        "started_ns": row.started_ns,
+                        "finished_ns": row.finished_ns,
+                        "retry_started_ns": row.retry_started_ns,
+                        "code": "BUSY"
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(json!({
+                "schema": "cec-wallet-command-timings-v2",
+                "clock": "shared-process-monotonic-offsets",
+                "command": self.command,
+                "succeeded": self.succeeded,
+                "error_code": self.error_code,
+                "tx_id_hex": self.tx_id().map(hex::encode),
+                "offsets_ns": values,
+                "history_read_retry": {
+                    "schema": "cec-wallet-history-read-retry-v1",
+                    "request": "stream_checkpoints",
+                    "page_limit": 1,
+                    "deadline_ns": retry.deadline_ns,
+                    "retry_limit": HISTORY_READ_RETRY_LIMIT,
+                    "busy": busy
+                }
+            }))
+        } else {
+            Ok(json!({
+                "schema": "cec-wallet-command-timings-v1",
+                "clock": "shared-process-monotonic-offsets",
+                "command": self.command,
+                "succeeded": self.succeeded,
+                "error_code": self.error_code,
+                "tx_id_hex": self.tx_id().map(hex::encode),
+                "offsets_ns": values
+            }))
+        }
     }
 }
 

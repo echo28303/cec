@@ -8,6 +8,7 @@ with declared public test bytes. Temporary files remain within ignored .local.
 import contextlib
 import copy
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -52,6 +53,115 @@ class ConcurrentExport(unittest.TestCase):
     def expect(self, code, function, *args):
         with self.assertRaisesRegex((X.Failure, X.S.Failure, X.E.Failure, X.M.Invalid, X.N.Invalid, X.C.Invalid), '^' + code + '$'):
             function(*args)
+
+    def test_schema_validator_preflight_uses_real_draft_2020_validator(self):
+        validator = X.require_schema_validator()
+        self.assertEqual(validator.__name__, 'Draft202012Validator')
+        fixture = self.fixture(mode='cec', kind='real_wallet', bounded=(1, 100, 2))
+        bundle = self.bundle(fixture)
+        X.H.validate_original(X.H.parse(bundle['benchmark-result.json']))
+
+    def test_command_v1_projection_remains_unchanged(self):
+        raw = F.command('scan', 100, 'c' * 64)
+        projected = X.command(raw)
+        self.assertEqual(projected['schema'], 'cec-sanitized-wallet-command-timings-v1')
+        self.assertNotIn('history_read_retry', projected)
+
+    def test_v2_history_retry_survives_action_projection_without_raw_diagnostics(self):
+        raw = F.command('send', 100, 'c' * 64)
+        raw.update(schema='cec-wallet-command-timings-v2', succeeded=False,
+            error_code='UNTRUSTED_PRIVATE_DIAGNOSTIC_SENTINEL', history_read_retry={
+                'schema': 'cec-wallet-history-read-retry-v1', 'request': 'stream_checkpoints',
+                'page_limit': 1, 'deadline_ns': 150, 'retry_limit': 8,
+                'busy': [{'attempt': 1, 'from_height': 7, 'started_ns': 106, 'finished_ns': 107,
+                    'retry_started_ns': 108, 'code': 'BUSY'}],
+            })
+        row = {'sample': 1, 'depends_on': [], 'started_ns': 100, 'deadline_ns': 200,
+            'finished_ns': 150, 'outcome': 'FAILED', 'tx_id_hex': 'c' * 64,
+            'attempted': True, 'exact_retries': 0, 'poll_count': 0, 'in_flight_command': None,
+            'offsets_ns': {}, 'artifact_sha256': None, 'artifact_bytes': None, 'checkpoint': None,
+            'failure_code': 'SYNTHETIC_FAILURE', 'commands': [raw], 'polls': []}
+        # Exercise the real nested validator and the action projection path.
+        projected = X.safe_actions([row])[0]['commands'][0]
+        self.assertEqual(projected['schema'], 'cec-sanitized-wallet-command-timings-v2')
+        self.assertEqual(projected['history_read_retry'], raw['history_read_retry'])
+        self.assertEqual(projected['failure_diagnostic']['classification'], 'REDACTED_UNRECOGNIZED')
+        self.assertNotIn('error_code', projected)
+        self.assertNotIn('UNTRUSTED_PRIVATE_DIAGNOSTIC_SENTINEL', X.encode(projected).decode('ascii'))
+        raw['history_read_retry']['deadline_ns'] = row['deadline_ns'] + 1
+        self.expect('HISTORY_RETRY_ACTION_DEADLINE', X.safe_actions, [row])
+
+    def test_w08_nested_scan_retry_cap_and_fixed_deadline_diagnostic(self):
+        scan = F.command('scan', 100, None)
+        scan.update(schema='cec-wallet-command-timings-v2', succeeded=False,
+            error_code='HISTORY_SYNC_DEADLINE_REACHED', history_read_retry={
+                'schema': 'cec-wallet-history-read-retry-v1', 'request': 'stream_checkpoints',
+                'page_limit': 1, 'deadline_ns': 150, 'retry_limit': 8, 'busy': []})
+        value = {'schema': 'cec-w08-native-preparation-observation-v1', 'action': 1,
+                 'scope': 'genuine wallet preparation and signed scan, not a CLI send or HTTP submission',
+                 'started_ns': 100, 'finished_ns': 180, 'scan': scan,
+                 'offsets_ns': dict.fromkeys(X.L.WALLET_STAGES), 'tx_id_hex': None,
+                 'error': 'W08_SIGNED_SCAN'}
+        projected = X.w08_preparation(value, deadline=150)
+        self.assertEqual(projected['scan']['history_read_retry'], scan['history_read_retry'])
+        self.assertEqual(projected['scan']['failure_diagnostic']['classification'], 'VERIFIED_FIXED_CODE')
+        self.assertEqual(projected['scan']['failure_diagnostic']['error_code'], 'HISTORY_SYNC_DEADLINE_REACHED')
+        row = {'sample': 'measured', 'depends_on': None, 'started_ns': 100, 'deadline_ns': 150,
+               'finished_ns': 180, 'outcome': 'FAILED', 'tx_id_hex': None,
+               'attempted': True, 'exact_retries': 0, 'poll_count': 0, 'in_flight_command': None,
+               'offsets_ns': {}, 'artifact_sha256': {}, 'artifact_bytes': {}, 'checkpoint': None,
+               'failure_code': 'W08_SIGNED_SCAN', 'commands': [value], 'polls': []}
+        exported = X.safe_actions([row], w08=True)[0]['commands'][0]
+        self.assertEqual(exported['scan']['history_read_retry'], scan['history_read_retry'])
+        row['deadline_ns'] = 149
+        with self.assertRaisesRegex(X.Failure, '^HISTORY_RETRY_ACTION_DEADLINE$'):
+            X.safe_actions([row], w08=True)
+        with self.assertRaisesRegex(X.Failure, '^HISTORY_RETRY_ACTION_DEADLINE$'):
+            X.w08_preparation(value, deadline=149)
+
+    def test_missing_schema_validator_fails_before_run_or_candidate_work(self):
+        run_dir = self.base / 'missing-run'
+        candidate = run_dir / 'evidence/concurrent-missing-run/candidate-summary-public'
+        argv = ['cec-concurrent-export.py', 'prepare', '--run-dir', str(run_dir),
+            '--driver-freeze', str(self.base / 'driver-freeze.json'),
+            '--network-freeze', str(self.base / 'network-freeze.json'),
+            '--name', 'missing-run', '--candidate-name', 'public', '--execution', 'concurrent']
+        stderr = io.StringIO()
+        with patch.dict(X.sys.modules, {'jsonschema': None}), \
+             patch.object(X.sys, 'argv', argv), \
+             patch.object(X.S, 'load_lifecycle', side_effect=AssertionError('run read reached')) as load_lifecycle, \
+             patch.object(X.S, 'load_reviewed_run', side_effect=AssertionError('run read reached')) as load_run, \
+             patch.object(X, 'write_candidate', side_effect=AssertionError('candidate write reached')) as write_candidate, \
+             patch.object(X, 'combine', side_effect=AssertionError('combine reached')) as combine, \
+             contextlib.redirect_stderr(stderr):
+            result = X.cli_main()
+        self.assertEqual(result, 1)
+        self.assertEqual(stderr.getvalue(), X.SCHEMA_VALIDATOR_UNAVAILABLE + '\n')
+        load_lifecycle.assert_not_called()
+        load_run.assert_not_called()
+        write_candidate.assert_not_called()
+        combine.assert_not_called()
+        self.assertFalse(candidate.exists())
+        self.assertEqual(sorted(path.name for path in self.base.iterdir()), ['RUN-SENTINEL.json'])
+
+    def test_other_cli_refusals_keep_the_generic_private_marker(self):
+        argv = ['cec-concurrent-export.py', 'prepare', '--run-dir', str(self.base / 'run'),
+            '--driver-freeze', str(self.base / 'driver-freeze.json'),
+            '--network-freeze', str(self.base / 'network-freeze.json'),
+            '--name', 'public-run', '--candidate-name', 'public', '--execution', 'concurrent']
+        stderr = io.StringIO()
+        old_umask = os.umask(0o077)
+        try:
+            with patch.object(X.sys, 'argv', argv), \
+                 patch.object(X.S, 'load_lifecycle', side_effect=X.S.Failure('SYNTHETIC_PRIVATE_REFUSAL')) as load_lifecycle, \
+                 contextlib.redirect_stderr(stderr):
+                result = X.cli_main()
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(result, 1)
+        self.assertEqual(stderr.getvalue(), X.PRIVATE_FAILURE + '\n')
+        self.assertNotIn('SYNTHETIC_PRIVATE_REFUSAL', stderr.getvalue())
+        load_lifecycle.assert_called_once_with()
 
     def sample(self, cpu=1000000):
         return {'cpu.stat': f'usage_usec {cpu}\nuser_usec {cpu}\nsystem_usec 0\nnr_throttled 0',

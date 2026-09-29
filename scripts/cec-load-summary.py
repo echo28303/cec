@@ -19,7 +19,7 @@ import stat
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-HELPER_SHA = '4ea8e0935b0580beafc7280418241ee4be784abbf7f370e5eecd98f3458ecae2'
+HELPER_SHA = '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f'
 LIFECYCLE_SHA = 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8'
 PLAN_SHA = '625ddbe6ab5763ed7e65de4a0b64009a8c6f48523b531d480aa6e86b982e2e42'
 PLAN_REVISION_SHA = '29530799a95d444ae5296d9299dc59a5829b1627f95a20fe54ffeb4847643779'
@@ -206,6 +206,7 @@ def action_check(action, index, mode, kind):
     commands = [H.validate_command(v) for v in sequence(action['commands'], 400)]
     previous = start
     for cmd in commands:
+        H.validate_command_deadline(cmd, deadline)
         times = cmd['offsets_ns']
         require(previous is not None and times['command_started'] >= previous
                 and (finish is None or times['command_finished'] <= finish), 'COMMAND_ACTION_INTERVAL')

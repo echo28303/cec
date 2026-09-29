@@ -128,6 +128,16 @@ intended outage and recovery, all declared payment outcomes, independent signed
 replay, collection, export and physical cleanup. Preserve unknown outcomes as
 unknown. The runner's `PASS_NATIVE_PRE_EXPORT` is an intermediate result.
 
+W07 measured sends and W08 preparation scans opt into bounded retries of explicit
+API `BUSY` responses while reading public checkpoint history. Only the same
+read-only `StreamCheckpoints` page is retried: at most eight retries across the
+command, with the original per-page 90-second timeout and action deadline still
+bounding requests. Wallet preparation and submission are not repeated by this
+mechanism. Default CLI commands retain their existing behavior. Timing-v2
+records preserve every BUSY response, its page height and request clocks, and
+the next invocation clock only when a retry actually starts. Exports validate
+and retain that public metadata; these reads do not count as payment retries.
+
 ## Export, close out, then run W08
 
 Follow [EXPORT.md](EXPORT.md) on the stopped run, including every required wallet

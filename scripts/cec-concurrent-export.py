@@ -34,8 +34,8 @@ SUPPORT = PROJECT_PARENT / 'cec-support'
 PINS = {
     'supervisor': ('scripts/cec-bench-concurrent.py', 'e2a5e122be63794edfae14d22ef9e4edb92c235149a90b373913911dd31e292c'),
     'network': ('scripts/cec-bench-network.py', '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec'),
-    'summary': ('scripts/cec-benchmark-summary.py', '4ea8e0935b0580beafc7280418241ee4be784abbf7f370e5eecd98f3458ecae2'),
-    'load_summary': ('scripts/cec-load-summary.py', '04cbf612d8bf82986418025c37bae3db6fbc1a86f72e9a96c96fb6ea0f0f501c'),
+    'summary': ('scripts/cec-benchmark-summary.py', '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f'),
+    'load_summary': ('scripts/cec-load-summary.py', '5079eb663521ee6b6233ce9f63be022aa19e4b2f0d753ff81f4b3deddd0d2a15'),
     'load_export': ('scripts/cec-load-export.py', 'cfb7cf9b66ff0b223fb31dad055954f9af6a839eb067d6ea7fccc89933542c36'),
     'storage': ('scripts/cec-storage-metrics.py', 'd80ddff732912fc07801b5c3f9d3f318c97c317d3dc8633b9537ffb84b9dc784'),
     'sampler': ('scripts/cec-bench-storage.py', '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7'),
@@ -104,13 +104,29 @@ S, A, H, L, E, M, C, N, V, D = [module(name) for name in PINS]
 require, Failure = H.require, H.Invalid
 keys, integer, boolean, digest_value, sequence = H.keys, H.integer, H.boolean, H.digest_value, H.sequence
 encode, sha = H.encode, H.sha
+# The supported schema environment supplies this dependency. Check it before
+# opening any run evidence so a mismatched interpreter fails before preparation
+# or combine reaches candidate/staging work.
+SCHEMA_VALIDATOR_UNAVAILABLE = 'EXPORT_SCHEMA_VALIDATOR_UNAVAILABLE'
+PRIVATE_FAILURE = 'CONCURRENT_EXPORT_FAILED_PRIVATE_DETAILS_SUPPRESSED'
+
+
+def require_schema_validator():
+    try:
+        from jsonschema import Draft202012Validator
+    except ImportError:
+        raise Failure(SCHEMA_VALIDATOR_UNAVAILABLE) from None
+    require(callable(Draft202012Validator), SCHEMA_VALIDATOR_UNAVAILABLE)
+    return Draft202012Validator
+
+
 # Imported helpers resolve their repository source from this worktree, while
 # non-build inputs and outputs remain in the canonical project parent.
 S.SUPPORT = SUPPORT
 E.SUPPORT = SUPPORT
 H.SCHEMA = PROJECT_PARENT / 'CEC-v0-Specification-Pack/schemas/benchmark-result.schema.json'
 FIXED_CODE_SOURCE_PINS = {
-    'crates/cec-wallet/src/cli.rs': 'd6e068df321785e90cb5d27b9497f0902b3cb8ca28bd6dc491aa6d6b9f372e41',
+    'crates/cec-wallet/src/cli.rs': 'd44840351841e163df0330dfc172d3e5c9607a2e99b4c0e36a66d24ac48b09ea',
     'crates/cec-wallet/src/lib.rs': 'e6505bccfe4ba0e577ba61035ad5ee1eb9c4ff6503cf83a1bbab54b8c9490c52',
     'crates/cec-api/src/lib.rs': '160503567c4499c0488405b27e6deb415bacd7bb0744495b294f5cc3600c3df8',
 }
@@ -121,7 +137,7 @@ for relative, wanted in FIXED_CODE_SOURCE_PINS.items():
 # enums above. This is intentionally not an uppercase-pattern allowlist.
 FIXED_WALLET_ERROR_CODES = frozenset('''
 INVALID_WALLET_COMMAND INVALID_WALLET_CONFIGURATION INVALID_TRUSTED_GENESIS_OR_PROFILE
-INVALID_SIGNED_CHECKPOINT_HISTORY INVALID_REMOTE_EVIDENCE LOCAL_WALLET_RESOURCE_LIMIT
+INVALID_SIGNED_CHECKPOINT_HISTORY INVALID_REMOTE_EVIDENCE LOCAL_WALLET_RESOURCE_LIMIT HISTORY_SYNC_DEADLINE_REACHED
 WALLET_IO_ERROR INVALID_CEC_ADDRESS WRONG_NETWORK_OR_PROFILE INVALID_WALLET_ARTIFACT
 WALLET_NOT_SYNCHRONIZED UNVERIFIED_OR_REWOUND_HISTORY INVALID_RECEIPT
 RECIPIENT_OR_AMOUNT_MISMATCH NATIVE_CRYPTOGRAPHY_FAILED INVALID_NOTE_COMMITMENT_OR_OWNERSHIP
@@ -248,7 +264,7 @@ def label(value, choices):
     return value
 
 
-def w08_preparation(value):
+def w08_preparation(value, *, deadline=None):
     keys(value, ('schema', 'action', 'scope', 'started_ns', 'finished_ns', 'scan', 'offsets_ns', 'tx_id_hex', 'error'))
     require(value['schema'] == 'cec-w08-native-preparation-observation-v1'
             and value['scope'] == 'genuine wallet preparation and signed scan, not a CLI send or HTTP submission',
@@ -262,7 +278,7 @@ def w08_preparation(value):
         require(offsets[first] is None or offsets[last] is None or offsets[first] <= offsets[last],
                 'W08_PREPARATION_STAGE_ORDER')
     tx = digest_value(value['tx_id_hex'], nullable=True)
-    scan = command(value['scan'])
+    scan = command(value['scan'], deadline=deadline)
     require(scan['command'] == 'scan' and begin <= scan['offsets_ns']['command_started']
             <= scan['offsets_ns']['command_finished'] <= finish, 'W08_PREPARATION_SCAN')
     require(value['error'] is None or type(value['error']) is str and re.fullmatch('[A-Z][A-Z0-9_]{0,127}', value['error']),
@@ -272,10 +288,13 @@ def w08_preparation(value):
         'tx_id_hex': tx, 'error_recorded': value['error'] is not None}
 
 
-def command(value, *, w08=False):
+def command(value, *, w08=False, deadline=None):
     if w08 and value.get('schema') == 'cec-w08-native-preparation-observation-v1':
-        return w08_preparation(value)
+        return w08_preparation(value, deadline=deadline)
     H.validate_command(value)
+    if deadline is not None:
+        H.validate_command_deadline(value, deadline)
+    timing_v2 = value['schema'] == 'cec-wallet-command-timings-v2'
     error = value['error_code']
     require(not value['succeeded'] or error is None, 'COMMAND_SUCCESS_ERROR_MISMATCH')
     if value['succeeded']:
@@ -296,8 +315,8 @@ def command(value, *, w08=False):
         at, _, name = max(observed)
         last = {'name': name, 'offset_ns': at}
     require(classification in DIAGNOSTIC_CLASSIFICATIONS, 'COMMAND_DIAGNOSTIC_CLASSIFICATION')
-    return {key: value[key] for key in ('clock', 'command', 'succeeded', 'tx_id_hex', 'offsets_ns')} | {
-        'schema': 'cec-sanitized-wallet-command-timings-v1',
+    projected = {key: value[key] for key in ('clock', 'command', 'succeeded', 'tx_id_hex', 'offsets_ns')} | {
+        'schema': 'cec-sanitized-wallet-command-timings-v2' if timing_v2 else 'cec-sanitized-wallet-command-timings-v1',
         'error_recorded': error is not None,
         'failure_diagnostic': {
             'classification': classification,
@@ -305,6 +324,11 @@ def command(value, *, w08=False):
             'last_stage': last,
         },
     }
+    if timing_v2:
+        # validate_command owns the nested schema, bounds and monotonic-order
+        # checks. Carry only that explicitly public object through the export.
+        projected['history_read_retry'] = copy.deepcopy(value['history_read_retry'])
+    return projected
 
 
 def safe_actions(actions, *, w08=False):
@@ -320,7 +344,8 @@ def safe_actions(actions, *, w08=False):
         projected = H.safe_actions(actions)
     require(len(projected) == len(actions), 'SAFE_ACTION_CENSUS')
     for source, target in zip(actions, projected, strict=True):
-        target['commands'] = [command(item, w08=w08) for item in sequence(source['commands'], 400 if w08 else 8)]
+        target['commands'] = [command(item, w08=w08, deadline=source['deadline_ns'])
+                              for item in sequence(source['commands'], 400 if w08 else 8)]
     return projected
 
 
@@ -390,7 +415,8 @@ def action(value, mode, population=12, *, version=2):
         result[key] = integer(value[key], nullable=key not in {'index', 'scheduled_ns', 'deadline_ns'})
     result.update(command_in_flight=boolean(value['command_in_flight']), tx_id_hex=digest_value(value['tx_id_hex'], nullable=True),
         enqueue_bracket=bracket(value['enqueue_bracket']), observation_enqueue_bracket=bracket(value['observation_enqueue_bracket']),
-        commands=[command(item, w08=version == 4) for item in sequence(value['commands'], 1)],
+        commands=[command(item, w08=version == 4, deadline=value['deadline_ns'])
+                  for item in sequence(value['commands'], 1)],
         prepared=None if value['prepared'] is None else artifact(value['prepared'], True),
         outcome=label(value['outcome'], OUTCOMES), failure_code=code(value['failure_code']),
         checkpoint=checkpoint(value['checkpoint']), phases=[phase(item) for item in sequence(value['phases'], 2048)])
@@ -619,7 +645,7 @@ def w08_setup_action(value, trace, slot):
     digest_value(value['tx_id_hex']); integer(value['exact_retries'], 2); integer(value['poll_count'], 120)
     commands = sequence(value['commands'], 400)
     require(len(commands) >= 2, 'W08_WARMUP_PREPARATION_AND_SUBMISSION')
-    prepared = w08_preparation(commands[0])
+    prepared = w08_preparation(commands[0], deadline=deadline)
     require(prepared['action'] == 0 and not prepared['error_recorded']
             and prepared['tx_id_hex'] == value['tx_id_hex']
             and max(begin, slot_lower) <= prepared['started_ns'] <= prepared['finished_ns'] <= finish,
@@ -3258,6 +3284,7 @@ def main():
     parser.add_argument('--base-report', type=Path)
     parser.add_argument('--execution', choices=['concurrent', 'sequential'], default='concurrent')
     args = parser.parse_args()
+    require_schema_validator()
     os.umask(0o077)
     for name in (args.name, args.candidate_name):
         require(re.fullmatch('[a-z0-9][a-z0-9-]{0,47}', name), 'BOUNDED_NAME')
@@ -3327,9 +3354,19 @@ def main():
     return 0
 
 
-if __name__ == '__main__':
+def cli_main() -> int:
     try:
-        raise SystemExit(main())
+        return main()
+    except Failure as error:
+        if error.args == (SCHEMA_VALIDATOR_UNAVAILABLE,):
+            print(SCHEMA_VALIDATOR_UNAVAILABLE, file=sys.stderr)
+        else:
+            print(PRIVATE_FAILURE, file=sys.stderr)
+        return 1
     except Exception:
-        print('CONCURRENT_EXPORT_FAILED_PRIVATE_DETAILS_SUPPRESSED', file=sys.stderr)
-        raise SystemExit(1)
+        print(PRIVATE_FAILURE, file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(cli_main())

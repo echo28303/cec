@@ -934,7 +934,13 @@ struct Preparation {
     payment: Result<Pending>,
     record: Value,
 }
-fn prepare(run: &Run, index: usize, origin: Instant, deadline: u64) -> Result<Preparation> {
+fn prepare(
+    run: &Run,
+    index: usize,
+    origin: Instant,
+    deadline: u64,
+    history_deadline: Instant,
+) -> Result<Preparation> {
     let started = ns(origin);
     let mut scan = CommandTimings::new(origin);
     let mut timings = cec_wallet::WalletTimings::new(origin);
@@ -943,8 +949,11 @@ fn prepare(run: &Run, index: usize, origin: Instant, deadline: u64) -> Result<Pr
         run.stable_inputs(index)?;
         let action = &run.plan.actions[index];
         let config = &run.configs[&action.sender_config];
-        let outcome =
-            cli::run_with_timings(&args("scan", &action.sender_config, None, None)?, &mut scan);
+        let outcome = cli::run_with_timings_history_retry(
+            &args("scan", &action.sender_config, None, None)?,
+            &mut scan,
+            history_deadline,
+        );
         let (verified, _lock) = history(
             config,
             &run.genesis,
@@ -1096,7 +1105,13 @@ pub(super) fn warmup(
         .setup_commands
         .push(json!({"kind":"w08_warmup_slot","slot":slot}));
     writer.save(trace)?;
-    let prepared = prepare(run, 0, origin, slot.deadline_mono_ns)?;
+    let history_deadline = origin
+        .checked_add(Duration::from_nanos(lower(
+            &gate.bridge,
+            slot.deadline_mono_ns,
+        )?))
+        .ok_or(Failure("CLOCK_BOUND"))?;
+    let prepared = prepare(run, 0, origin, slot.deadline_mono_ns, history_deadline)?;
     trace.actions[0].commands.push(prepared.record);
     writer.save(trace)?;
     let payment = prepared.payment?;
@@ -1531,7 +1546,10 @@ pub(super) fn issue(
                         },
                     })?;
                     journal.emit(Event::CommandStarted { index })?;
-                    let prepared = prepare(run, index, origin, deadline);
+                    let history_deadline = origin
+                        .checked_add(Duration::from_nanos(window.deadline(index)?))
+                        .ok_or(Failure("CLOCK_BOUND"))?;
+                    let prepared = prepare(run, index, origin, deadline, history_deadline);
                     journal.emit(Event::W08 {
                         observation: Observation::Work {
                             action: index,

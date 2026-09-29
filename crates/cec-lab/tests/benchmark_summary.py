@@ -138,6 +138,128 @@ def bft_fallback_fixture(index=1):
     return values
 
 
+def history_retry_command(count=1, terminal=False):
+    value = command('send', 100, HASH)
+    value['offsets_ns'] = {key: offset * 100 if offset is not None else None
+                           for key, offset in value['offsets_ns'].items()}
+    value['schema'] = 'cec-wallet-command-timings-v2'
+    busy = [{'attempt': i + 1, 'from_height': 4, 'started_ns': 10610 + 20 * i,
+             'finished_ns': 10620 + 20 * i, 'retry_started_ns': 10630 + 20 * i,
+             'code': 'BUSY'} for i in range(count)]
+    value['history_read_retry'] = {'schema': 'cec-wallet-history-read-retry-v1',
+                                  'request': 'stream_checkpoints', 'page_limit': 1,
+                                  'deadline_ns': 20000, 'retry_limit': 8, 'busy': busy}
+    if terminal:
+        busy[-1]['retry_started_ns'] = None
+        value.update(succeeded=False, error_code='BUSY' if count == 9 else 'HISTORY_SYNC_DEADLINE_REACHED',
+                     tx_id_hex=None)
+        value['offsets_ns'] = {key: offset if offset is not None and offset <= 10600 else None
+                               for key, offset in value['offsets_ns'].items()}
+        value['offsets_ns']['command_finished'] = busy[-1]['finished_ns']
+    return value
+
+
+class HistoryReadRetryEvidence(unittest.TestCase):
+    def test_v1_unchanged_and_v2_busy_success_preserved(self):
+        original = command('send', 100, HASH)
+        self.assertIs(summary.validate_command(original), original)
+        for count in (0, 1, 8):
+            with self.subTest(count=count):
+                value = history_retry_command(count)
+                saved = copy.deepcopy(value)
+                self.assertIs(summary.validate_command(value), value)
+                self.assertEqual(value, saved)
+
+    def test_scan_success_later_page_and_pre_history_failure(self):
+        value = history_retry_command(2)
+        value['command'] = 'scan'
+        value['history_read_retry']['busy'][1]['from_height'] = 5
+        summary.validate_command(value)
+        value = history_retry_command(0)
+        value.update(succeeded=False, error_code='HISTORY_SYNC_DEADLINE_REACHED', tx_id_hex=None)
+        value['offsets_ns'] = dict.fromkeys(summary.COMMAND_STAGES)
+        value['offsets_ns'].update(command_started=20, command_finished=30)
+        value['history_read_retry']['deadline_ns'] = 10
+        summary.validate_command(value)
+
+    def test_budget_exhaustion_retains_ninth_busy_without_retry(self):
+        value = history_retry_command(9, terminal=True)
+        summary.validate_command(value)
+        self.assertEqual(len(value['history_read_retry']['busy']), 9)
+        self.assertEqual(sum(row['retry_started_ns'] is not None
+                             for row in value['history_read_retry']['busy']), 8)
+
+    def test_late_busy_response_is_retained_without_inventing_retry(self):
+        value = history_retry_command(1, terminal=True)
+        value['history_read_retry']['deadline_ns'] = 10615
+        summary.validate_command(value)
+        value['error_code'] = 'HISTORY_SYNC_DEADLINE_REACHED'
+        summary.validate_command(value)
+        for error in ('BUSY', 'INVALID_WALLET_COMMAND', 'UNAVAILABLE'):
+            value['error_code'] = error
+            with self.assertRaisesRegex(summary.Invalid, '^HISTORY_BUSY_TERMINAL_CODE$'):
+                summary.validate_command(value)
+
+    def test_retry_cap_must_fit_the_owning_action(self):
+        values = fixture()
+        item = values[3]['actions'][1]
+        cmd = summary.first_command(item, 'send')
+        cmd.update(schema='cec-wallet-command-timings-v2', history_read_retry={
+            'schema': 'cec-wallet-history-read-retry-v1', 'request': 'stream_checkpoints',
+            'page_limit': 1, 'deadline_ns': item['deadline_ns'], 'retry_limit': 8, 'busy': []})
+        summary.aggregate(*values)
+        cmd['history_read_retry']['deadline_ns'] += 1
+        with self.assertRaisesRegex(summary.Invalid, '^HISTORY_RETRY_ACTION_DEADLINE$'):
+            summary.aggregate(*values)
+
+    def test_schema_and_private_field_injection_rejected(self):
+        mutations = (
+            lambda v: v.update(schema='cec-wallet-command-timings-v1'),
+            lambda v: v.update(command='retry'),
+            lambda v: v.update(command='receive'),
+            lambda v: v['history_read_retry'].update(wallet_secret='private'),
+            lambda v: v['history_read_retry'].update(request='submit_transaction'),
+            lambda v: v['history_read_retry'].update(page_limit=True),
+            lambda v: v['history_read_retry'].update(page_limit=2),
+            lambda v: v['history_read_retry'].update(retry_limit=9),
+            lambda v: v['history_read_retry'].update(deadline_ns=True),
+            lambda v: v['history_read_retry']['busy'][0].update(raw_response='private'),
+            lambda v: v['history_read_retry']['busy'][0].update(code='UNAVAILABLE'),
+            lambda v: v['history_read_retry']['busy'][0].update(from_height=0),
+            lambda v: v['history_read_retry']['busy'][0].update(from_height=4097),
+            lambda v: v['history_read_retry']['busy'][0].update(attempt=True),
+        )
+        for index, mutate in enumerate(mutations):
+            with self.subTest(mutation=index):
+                value = history_retry_command()
+                mutate(value)
+                with self.assertRaises(summary.Invalid):
+                    summary.validate_command(value)
+
+    def test_impossible_retry_clocks_order_and_terminal_success_rejected(self):
+        mutations = (
+            lambda v: v['history_read_retry']['busy'][0].update(started_ns=10599),
+            lambda v: v['history_read_retry']['busy'][0].update(finished_ns=10801),
+            lambda v: v['history_read_retry']['busy'][0].update(retry_started_ns=10619),
+            lambda v: v['history_read_retry'].update(deadline_ns=10630),
+            lambda v: v['history_read_retry']['busy'][0].update(retry_started_ns=None),
+            lambda v: v['history_read_retry']['busy'][1].update(attempt=3),
+            lambda v: v['history_read_retry']['busy'][1].update(from_height=3),
+            lambda v: v['history_read_retry']['busy'][1].update(started_ns=10629),
+            lambda v: v['offsets_ns'].update(verified_history_sync_started=None),
+        )
+        for index, mutate in enumerate(mutations):
+            with self.subTest(mutation=index):
+                value = history_retry_command(2)
+                mutate(value)
+                with self.assertRaises(summary.Invalid):
+                    summary.validate_command(value)
+        for count in (9, 10):
+            with self.subTest(nonterminal_count=count):
+                with self.assertRaises(summary.Invalid):
+                    summary.validate_command(history_retry_command(count))
+
+
 class BenchmarkSummary(unittest.TestCase):
     def test_bft_replay_fallback_without_successful_receive(self):
         values = bft_fallback_fixture()

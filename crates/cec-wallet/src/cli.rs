@@ -19,7 +19,8 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::ExitCode,
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
@@ -30,6 +31,7 @@ const MAX_COMMIT: usize = 4 * 1024 * 1024;
 const MAX_HISTORY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_HEIGHT: u64 = 4096;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+const HISTORY_SYNC_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
@@ -47,6 +49,8 @@ pub enum CliError {
     Limit,
     #[error("WALLET_IO_ERROR")]
     Io,
+    #[error("HISTORY_SYNC_DEADLINE_REACHED")]
+    HistorySyncDeadline,
     #[error(transparent)]
     Api(#[from] Code),
     #[error(transparent)]
@@ -127,13 +131,16 @@ impl Config {
         .map_err(|_| CliError::Bootstrap)
     }
     fn request(&self, request: &Request) -> Result<Value> {
-        Ok(
-            post_blocking(self.api_address, request, MAX_RESPONSE, REQUEST_TIMEOUT)?
-                .into_result()?,
-        )
+        self.request_with_timeout(request, REQUEST_TIMEOUT)
+    }
+    fn request_with_timeout(&self, request: &Request, timeout: Duration) -> Result<Value> {
+        Ok(post_blocking(self.api_address, request, MAX_RESPONSE, timeout)?.into_result()?)
     }
     fn network(&self, genesis: &ApplicationGenesis) -> Result<()> {
-        let remote = self.request(&Request::GetNetwork)?;
+        self.network_with_timeout(genesis, REQUEST_TIMEOUT)
+    }
+    fn network_with_timeout(&self, genesis: &ApplicationGenesis, timeout: Duration) -> Result<()> {
+        let remote = self.request_with_timeout(&Request::GetNetwork, timeout)?;
         let ledger = genesis.ledger();
         for (field, wanted) in [
             ("network_id_hex", ledger.context().network),
@@ -264,17 +271,110 @@ struct Page {
     tip_height: u64,
 }
 
-fn download_history(config: &Config) -> Result<u64> {
+fn request_stream_checkpoint_with_retry<F>(
+    from_height: u64,
+    action_deadline: Instant,
+    timings: &mut CommandTimings,
+    backoff: Duration,
+    mut request: F,
+) -> Result<Value>
+where
+    F: FnMut(Duration) -> Result<Value>,
+{
+    let started = Instant::now();
+    if started >= action_deadline {
+        return Err(CliError::HistorySyncDeadline);
+    }
+    let request_deadline = started
+        .checked_add(REQUEST_TIMEOUT)
+        .unwrap_or(action_deadline)
+        .min(action_deadline);
+    let mut pending_busy: Option<(Instant, Instant)> = None;
+
+    loop {
+        // Sample at the last possible point before invoking the request. A
+        // retry whose backoff crossed the deadline is not counted as started.
+        let request_started = Instant::now();
+        let Some(remaining) = request_deadline
+            .checked_duration_since(request_started)
+            .filter(|duration| !duration.is_zero())
+        else {
+            if let Some((busy_started, busy_finished)) = pending_busy.take() {
+                timings.record_history_read_busy(from_height, busy_started, busy_finished, None)?;
+            }
+            return Err(CliError::HistorySyncDeadline);
+        };
+        let result = request(remaining);
+        if let Some((busy_started, busy_finished)) = pending_busy.take() {
+            // The next request really started, so retain this BUSY with the
+            // exact beginning of its retry even though it has now returned.
+            timings.record_history_read_busy(
+                from_height,
+                busy_started,
+                busy_finished,
+                Some(request_started),
+            )?;
+        }
+        match result {
+            Ok(value) => return Ok(value),
+            Err(CliError::Api(Code::Busy)) => {
+                let finished = Instant::now();
+                if timings.history_read_retries_remaining().unwrap_or(0) == 0 {
+                    timings.record_history_read_busy(
+                        from_height,
+                        request_started,
+                        finished,
+                        None,
+                    )?;
+                    return Err(CliError::Api(Code::Busy));
+                }
+                let remaining = request_deadline
+                    .checked_duration_since(finished)
+                    .unwrap_or_default();
+                if remaining.is_zero() || remaining <= backoff {
+                    timings.record_history_read_busy(
+                        from_height,
+                        request_started,
+                        finished,
+                        None,
+                    )?;
+                    return Err(CliError::HistorySyncDeadline);
+                }
+
+                pending_busy = Some((request_started, finished));
+                thread::sleep(backoff);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn download_history(config: &Config, mut timings: Option<&mut CommandTimings>) -> Result<u64> {
     let mut next = 1;
     let mut target = None;
     let mut total = 0usize;
     loop {
         // A single entry keeps two base64-encoded bounded native JSON objects
         // below the shared HTTP client limit regardless of page aggregation.
-        let value = config.request(&Request::StreamCheckpoints {
+        let request = Request::StreamCheckpoints {
             from_height: next,
             limit: 1,
-        })?;
+        };
+        let value = if let Some(timings) = timings.as_deref_mut() {
+            if let Some(deadline) = timings.history_read_retry_deadline() {
+                request_stream_checkpoint_with_retry(
+                    next,
+                    deadline,
+                    timings,
+                    HISTORY_SYNC_RETRY_BACKOFF,
+                    |timeout| config.request_with_timeout(&request, timeout),
+                )?
+            } else {
+                config.request(&request)?
+            }
+        } else {
+            config.request(&request)?
+        };
         let page: Page = serde_json::from_value(value).map_err(|_| CliError::Evidence)?;
         if page.tip_height > MAX_HEIGHT || page.checkpoints.len() > 1 {
             return Err(CliError::Limit);
@@ -323,8 +423,12 @@ fn synchronize(
     config: &Config,
     genesis: &ApplicationGenesis,
     offline: Option<u64>,
+    mut timings: Option<&mut CommandTimings>,
 ) -> Result<u64> {
     let _cache = CacheLock::open(config)?;
+    let retry_deadline = timings
+        .as_deref()
+        .and_then(CommandTimings::history_read_retry_deadline);
     let height = if let Some(height) = offline {
         if height > MAX_HEIGHT {
             return Err(CliError::Limit);
@@ -346,8 +450,17 @@ fn synchronize(
         }
         height
     } else {
-        config.network(genesis)?;
-        download_history(config)?
+        if let Some(deadline) = retry_deadline {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|duration| !duration.is_zero())
+                .ok_or(CliError::HistorySyncDeadline)?;
+            config.network_with_timeout(genesis, remaining.min(REQUEST_TIMEOUT))?;
+            download_history(config, timings.as_deref_mut())?
+        } else {
+            config.network(genesis)?;
+            download_history(config, None)?
+        }
     };
     let crypto = genesis.crypto();
     if height == 0 {
@@ -452,6 +565,30 @@ pub fn run(args: &[String]) -> Result<Outcome> {
 pub fn run_with_timings(args: &[String], timings: &mut CommandTimings) -> Result<Outcome> {
     timings.begin();
     let result = run_inner(args, Some(timings));
+    finish_timed_run(result, timings)
+}
+
+/// Execute send/scan with bounded retry of read-only checkpoint history BUSY
+/// responses. The deadline is absolute in the caller's monotonic clock domain.
+/// Ordinary callers should keep using `run_with_timings`, which retains v1.
+pub fn run_with_timings_history_retry(
+    args: &[String],
+    timings: &mut CommandTimings,
+    deadline: Instant,
+) -> Result<Outcome> {
+    timings.begin_with_history_read_retry(deadline)?;
+    let result = if args
+        .first()
+        .is_some_and(|command| matches!(command.as_str(), "send" | "scan"))
+    {
+        run_inner(args, Some(timings))
+    } else {
+        Err(CliError::Command)
+    };
+    finish_timed_run(result, timings)
+}
+
+fn finish_timed_run(result: Result<Outcome>, timings: &mut CommandTimings) -> Result<Outcome> {
     let (succeeded, error) = match &result {
         Ok(outcome) => (
             outcome.exit_code == 0,
@@ -589,7 +726,13 @@ fn configured(
         .map(|path| payment_request(path, &genesis.ledger().context().network))
         .transpose()?;
     command_mark(&mut timings, CommandStage::HistorySyncStarted);
-    let height = synchronize(&mut wallet, config, &genesis, offline)?;
+    let height = synchronize(
+        &mut wallet,
+        config,
+        &genesis,
+        offline,
+        timings.as_deref_mut(),
+    )?;
     command_mark(&mut timings, CommandStage::HistorySyncComplete);
     let crypto = genesis.crypto();
     match command {
@@ -736,6 +879,20 @@ mod tests {
         assert!(trace.offset(CommandStage::Finished) >= trace.offset(CommandStage::Started));
         assert!(trace.offset(CommandStage::SubmitRequestStarted).is_none());
         let value = trace.public_json().unwrap();
+        assert_eq!(value["schema"], "cec-wallet-command-timings-v1");
+        assert!(value.get("history_read_retry").is_none());
+        assert_eq!(value.as_object().unwrap().len(), 7);
+        for key in [
+            "schema",
+            "clock",
+            "command",
+            "succeeded",
+            "error_code",
+            "tx_id_hex",
+            "offsets_ns",
+        ] {
+            assert!(value.as_object().unwrap().contains_key(key));
+        }
         assert!(value["command"] == "invalid");
         assert!(value["tx_id_hex"].is_null());
         assert!(value["offsets_ns"]["native_proof_complete"].is_null());
@@ -745,6 +902,265 @@ mod tests {
         assert!(run_with_timings(&[], &mut trace).is_err());
         assert!(trace.tx_id().is_none());
         assert!(trace.offset(CommandStage::SubmitRequestComplete).is_none());
-        assert!(trace.public_json().unwrap()["command"].is_null());
+        let reset = trace.public_json().unwrap();
+        assert_eq!(reset["schema"], "cec-wallet-command-timings-v1");
+        assert!(reset.get("history_read_retry").is_none());
+        assert_eq!(reset.as_object().unwrap().len(), 7);
+        assert!(reset["command"].is_null());
+    }
+
+    fn retry_test_timings(deadline: Instant) -> CommandTimings {
+        let mut timings = CommandTimings::new(Instant::now());
+        timings.begin_with_history_read_retry(deadline).unwrap();
+        timings
+    }
+
+    #[test]
+    fn history_busy_retry_succeeds_once_and_records_busy_before_read_only_completion() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut timings = retry_test_timings(deadline);
+        let mut calls = 0;
+        let value =
+            request_stream_checkpoint_with_retry(7, deadline, &mut timings, Duration::ZERO, |_| {
+                calls += 1;
+                if calls == 1 {
+                    Err(CliError::Api(Code::Busy))
+                } else {
+                    Ok(json!({"height": 7}))
+                }
+            })
+            .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(value["height"], 7);
+        let public = timings.public_json().unwrap();
+        assert_eq!(public["schema"], "cec-wallet-command-timings-v2");
+        assert_eq!(
+            public["history_read_retry"]["schema"],
+            "cec-wallet-history-read-retry-v1"
+        );
+        assert_eq!(public["history_read_retry"].as_object().unwrap().len(), 6);
+        assert_eq!(public["history_read_retry"]["retry_limit"], 8);
+        let busy = &public["history_read_retry"]["busy"];
+        assert_eq!(busy.as_array().unwrap().len(), 1);
+        assert_eq!(busy[0].as_object().unwrap().len(), 6);
+        assert_eq!(busy[0]["attempt"], 1);
+        assert_eq!(busy[0]["from_height"], 7);
+        assert_eq!(busy[0]["code"], "BUSY");
+        assert!(
+            busy[0]["started_ns"].as_u64().unwrap() <= busy[0]["finished_ns"].as_u64().unwrap()
+        );
+        assert!(
+            busy[0]["retry_started_ns"].as_u64().unwrap()
+                >= busy[0]["finished_ns"].as_u64().unwrap()
+        );
+        assert!(timings.offset(CommandStage::SubmitRequestStarted).is_none());
+        assert!(
+            timings
+                .preparation()
+                .offset(crate::WalletStage::PrepareStarted)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn history_busy_retry_exhaustion_retains_ninth_busy_without_retry() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut timings = retry_test_timings(deadline);
+        let mut calls = 0;
+        let error = request_stream_checkpoint_with_retry(
+            11,
+            deadline,
+            &mut timings,
+            Duration::ZERO,
+            |_| {
+                calls += 1;
+                Err(CliError::Api(Code::Busy))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, CliError::Api(Code::Busy)));
+        assert_eq!(calls, 9);
+        let busy = timings.public_json().unwrap()["history_read_retry"]["busy"].clone();
+        let rows = busy.as_array().unwrap();
+        assert_eq!(rows.len(), 9);
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row["attempt"], index as u64 + 1);
+            assert_eq!(row["from_height"], 11);
+            assert_eq!(row["code"], "BUSY");
+            assert_eq!(row["retry_started_ns"].is_u64(), index < 8);
+        }
+    }
+
+    #[test]
+    fn history_retry_budget_is_shared_across_pages_and_page_timeout_only_decreases() {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut timings = retry_test_timings(deadline);
+        for height in 1..=8 {
+            let mut calls = 0;
+            let result = request_stream_checkpoint_with_retry(
+                height,
+                deadline,
+                &mut timings,
+                Duration::ZERO,
+                |_| {
+                    calls += 1;
+                    if calls == 1 {
+                        Err(CliError::Api(Code::Busy))
+                    } else {
+                        Ok(json!({"height": height}))
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(result["height"], height);
+            assert_eq!(calls, 2);
+        }
+
+        let mut calls = 0;
+        let error =
+            request_stream_checkpoint_with_retry(9, deadline, &mut timings, Duration::ZERO, |_| {
+                calls += 1;
+                Err(CliError::Api(Code::Busy))
+            })
+            .unwrap_err();
+        assert!(matches!(error, CliError::Api(Code::Busy)));
+        assert_eq!(calls, 1);
+        let rows = timings.public_json().unwrap()["history_read_retry"]["busy"].clone();
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 9);
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row["attempt"], index as u64 + 1);
+            assert_eq!(row["from_height"], index as u64 + 1);
+            assert_eq!(row["retry_started_ns"].is_u64(), index < 8);
+        }
+
+        // Each page has one original 90-second budget. A retry within the page
+        // receives only the remainder; it does not get a fresh 90 seconds.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut timings = retry_test_timings(deadline);
+        let mut timeouts = Vec::new();
+        let _ = request_stream_checkpoint_with_retry(
+            10,
+            deadline,
+            &mut timings,
+            Duration::from_millis(5),
+            |timeout| {
+                timeouts.push(timeout);
+                if timeouts.len() == 1 {
+                    Err(CliError::Api(Code::Busy))
+                } else {
+                    Ok(json!({}))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(timeouts.len(), 2);
+        assert!(timeouts[0] <= REQUEST_TIMEOUT);
+        assert!(timeouts[1] < timeouts[0]);
+    }
+
+    #[test]
+    fn history_busy_retry_deadline_and_nonbusy_are_not_retried() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut timings = retry_test_timings(deadline);
+        let mut calls = 0;
+        let error = request_stream_checkpoint_with_retry(
+            1,
+            deadline,
+            &mut timings,
+            Duration::from_secs(10),
+            |_| {
+                calls += 1;
+                Err(CliError::Api(Code::Busy))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, CliError::HistorySyncDeadline));
+        assert_eq!(calls, 1);
+        let public = timings.public_json().unwrap();
+        let busy = &public["history_read_retry"]["busy"];
+        assert_eq!(busy.as_array().unwrap().len(), 1);
+        assert!(busy[0]["retry_started_ns"].is_null());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut timings = retry_test_timings(deadline);
+        let mut calls = 0;
+        let error =
+            request_stream_checkpoint_with_retry(2, deadline, &mut timings, Duration::ZERO, |_| {
+                calls += 1;
+                Err(CliError::Api(Code::Unavailable))
+            })
+            .unwrap_err();
+        assert!(matches!(error, CliError::Api(Code::Unavailable)));
+        assert_eq!(calls, 1);
+        assert!(
+            timings.public_json().unwrap()["history_read_retry"]["busy"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut timings = retry_test_timings(deadline);
+        let mut calls = 0;
+        let error =
+            request_stream_checkpoint_with_retry(3, deadline, &mut timings, Duration::ZERO, |_| {
+                calls += 1;
+                Err(CliError::Wallet(WalletError::Busy))
+            })
+            .unwrap_err();
+        assert!(matches!(error, CliError::Wallet(WalletError::Busy)));
+        assert_eq!(calls, 1);
+        assert!(
+            timings.public_json().unwrap()["history_read_retry"]["busy"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn history_retry_does_not_invoke_a_request_after_deadline() {
+        let deadline = Instant::now() - Duration::from_millis(1);
+        let mut timings = retry_test_timings(deadline);
+        let mut calls = 0;
+        let error =
+            request_stream_checkpoint_with_retry(1, deadline, &mut timings, Duration::ZERO, |_| {
+                calls += 1;
+                Ok(json!({}))
+            })
+            .unwrap_err();
+        assert!(matches!(error, CliError::HistorySyncDeadline));
+        assert_eq!(calls, 0);
+        assert!(
+            timings.public_json().unwrap()["history_read_retry"]["busy"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn history_retry_opt_in_refuses_non_send_scan_commands() {
+        for command in ["create", "address", "receive", "status", "retry"] {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut timings = CommandTimings::new(Instant::now());
+            let error =
+                match run_with_timings_history_retry(&[command.to_owned()], &mut timings, deadline)
+                {
+                    Err(error) => error,
+                    Ok(_) => panic!("unsupported command unexpectedly succeeded"),
+                };
+            assert!(matches!(error, CliError::Command), "{command}");
+            let public = timings.public_json().unwrap();
+            assert_eq!(public["schema"], "cec-wallet-command-timings-v2");
+            assert!(
+                public["history_read_retry"]["busy"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(timings.offset(CommandStage::WalletOpenStarted).is_none());
+        }
     }
 }

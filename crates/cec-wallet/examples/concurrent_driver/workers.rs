@@ -321,20 +321,27 @@ fn real_send(
     index: usize,
     journal: &mut Journal<'_>,
     origin: Instant,
+    window: Window,
+    history_retry: bool,
 ) -> Result<Option<(Pending, bool)>> {
     run.stable_inputs(index)?;
     journal.emit(Event::CommandStarted { index })?;
     let action = &run.plan.actions[index];
     let mut timing = CommandTimings::new(origin);
-    let result = cli::run_with_timings(
-        &args(
-            "send",
-            &action.sender_config,
-            Some(&action.request_file),
-            None,
-        )?,
-        &mut timing,
-    );
+    let command = args(
+        "send",
+        &action.sender_config,
+        Some(&action.request_file),
+        None,
+    )?;
+    let result = if history_retry {
+        let deadline = origin
+            .checked_add(Duration::from_nanos(window.deadline(index)?))
+            .ok_or(Failure("CLOCK_BOUND"))?;
+        cli::run_with_timings_history_retry(&command, &mut timing, deadline)
+    } else {
+        cli::run_with_timings(&command, &mut timing)
+    };
     let tx = timing.tx_id().copied();
     let value = checked(timing.public_json(), "SAFE_TIMING_ENCODING")?;
     let admitted = result
@@ -424,10 +431,12 @@ pub(super) fn issue(
             continue;
         }
         let (payment, admitted) = match plan.kind {
-            Kind::RealWallet => match real_send(run, index, journal, origin)? {
-                Some(value) => value,
-                None => continue,
-            },
+            Kind::RealWallet => {
+                match real_send(run, index, journal, origin, window, plan.is_w07())? {
+                    Some(value) => value,
+                    None => continue,
+                }
+            }
             Kind::ConsensusOnly => {
                 let payment = prebuilt.remove(&index).ok_or(Failure("PREGEN_MISSING"))?;
                 journal.emit(Event::Prepared {

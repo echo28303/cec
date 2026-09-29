@@ -179,11 +179,55 @@ def offsets(value, names):
     return value
 
 
+def validate_history_read_retry(command, values):
+    retry = keys(command['history_read_retry'],
+                 ('schema', 'request', 'page_limit', 'deadline_ns', 'retry_limit', 'busy'))
+    require(retry['schema'] == 'cec-wallet-history-read-retry-v1'
+            and retry['request'] == 'stream_checkpoints'
+            and integer(retry['page_limit'], 1) == 1
+            and integer(retry['retry_limit'], 8) == 8, 'HISTORY_RETRY_SCHEMA')
+    deadline = integer(retry['deadline_ns'])
+    busy = sequence(retry['busy'], 9)
+    history_start = values['verified_history_sync_started']
+    history_finish = values['verified_history_sync_complete']
+    end = history_finish if history_finish is not None else values['command_finished']
+    previous, retries = None, 0
+    for ordinal, item in enumerate(busy, 1):
+        keys(item, ('attempt', 'from_height', 'started_ns', 'finished_ns', 'retry_started_ns', 'code'))
+        # attempt numbers count retained BUSY observations, not successful pages.
+        require(integer(item['attempt'], 9) == ordinal, 'HISTORY_BUSY_ORDINAL')
+        height = integer(item['from_height'], 4096)
+        require(height >= 1 and item['code'] == 'BUSY', 'HISTORY_BUSY_RESPONSE')
+        started, finished = integer(item['started_ns']), integer(item['finished_ns'])
+        next_started = integer(item['retry_started_ns'], nullable=True)
+        require(history_start is not None and history_start <= started <= finished <= end
+                and started < deadline, 'HISTORY_BUSY_INTERVAL')
+        if previous is not None:
+            require(previous['retry_started_ns'] is not None
+                    and previous['retry_started_ns'] <= started
+                    and previous['from_height'] <= height, 'HISTORY_BUSY_ORDER')
+        if next_started is not None:
+            require(finished <= next_started <= end and next_started < deadline, 'HISTORY_RETRY_INTERVAL')
+            retries += 1
+        else:
+            require(ordinal == len(busy) and not command['succeeded'] and history_finish is None,
+                    'HISTORY_BUSY_TERMINAL')
+            require(command['error_code'] in {'BUSY', 'HISTORY_SYNC_DEADLINE_REACHED'}
+                    and (command['error_code'] == 'BUSY') == (ordinal == 9),
+                    'HISTORY_BUSY_TERMINAL_CODE')
+        previous = item
+    require(retries <= 8, 'HISTORY_RETRY_LIMIT')
+
+
 def validate_command(command):
-    keys(command, ('schema', 'clock', 'command', 'succeeded', 'error_code', 'tx_id_hex', 'offsets_ns'))
-    require(command['schema'] == 'cec-wallet-command-timings-v1'
+    require(type(command) is dict, 'OBJECT_FIELDS')
+    extended = command.get('schema') == 'cec-wallet-command-timings-v2'
+    keys(command, ('schema', 'clock', 'command', 'succeeded', 'error_code', 'tx_id_hex', 'offsets_ns')
+         + (('history_read_retry',) if extended else ()))
+    require(command['schema'] in {'cec-wallet-command-timings-v1', 'cec-wallet-command-timings-v2'}
             and command['clock'] == 'shared-process-monotonic-offsets', 'COMMAND_CLOCK_SCHEMA')
     require(command['command'] in {'send', 'retry', 'receive', 'scan', 'status'}, 'COMMAND_LABEL')
+    require(not extended or command['command'] in {'send', 'scan'}, 'HISTORY_RETRY_COMMAND')
     boolean(command['succeeded'])
     diagnostic(command['error_code'])
     digest_value(command['tx_id_hex'], nullable=True)
@@ -200,7 +244,15 @@ def validate_command(command):
              'native_authorization_complete', 'native_build_complete')
     observed = [values[key] for key in chain if values[key] is not None]
     require(observed == sorted(observed), 'NATIVE_STAGE_ORDER')
+    if extended:
+        validate_history_read_retry(command, values)
     return command
+
+
+def validate_command_deadline(command, deadline):
+    if command['schema'] == 'cec-wallet-command-timings-v2':
+        require(command['history_read_retry']['deadline_ns'] <= integer(deadline),
+                'HISTORY_RETRY_ACTION_DEADLINE')
 
 
 def timely(action, stage):
@@ -327,6 +379,7 @@ def validate_trace(trace, manifest, manifest_hash, supervisor, build):
         commands = [validate_command(item) for item in sequence(action['commands'], 400)]
         previous_command_finish = start
         for command in commands:
+            validate_command_deadline(command, deadline)
             times = command['offsets_ns']
             require(start is not None and times['command_started'] >= previous_command_finish
                     and (finish is None or times['command_finished'] <= finish), 'COMMAND_ACTION_INTERVAL')

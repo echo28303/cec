@@ -107,20 +107,26 @@ run `cec-lab report`, `prepare`, and `combine` below with a fresh `CANDIDATE`.
 Use the exact explicit descriptor paths selected for this run. The existing
 exporter validates them against the run supervisor's recorded freeze refs.
 These commands do not accept a weaker metadata-only replay substitute:
+`prepare` and `combine` validate the original benchmark-result schema through
+`jsonschema`, so invoke them with the checkout's schema environment rather than
+assuming system `python3` has that dependency. Set and check its interpreter
+once:
 
 ```sh
 NAME="$(basename "$RUN")"
 CORE="$SUPPORT/evidence/lab/$RUN_ID/core-$CANDIDATE"
+SCHEMA_PYTHON="$CEC/.local/schema-venv/bin/python"
+test -x "$SCHEMA_PYTHON"
 
 scripts/cec-lab report --run-dir "$RUN" --output "$CORE"
 
-python3 -B scripts/cec-concurrent-export.py prepare \
+"$SCHEMA_PYTHON" -B scripts/cec-concurrent-export.py prepare \
   --run-dir "$RUN" \
   --driver-freeze "$DRIVER_FREEZE" \
   --network-freeze "$NETWORK_FREEZE" \
   --name "$NAME" --candidate-name "$CANDIDATE" --execution concurrent
 
-python3 -B scripts/cec-concurrent-export.py combine \
+"$SCHEMA_PYTHON" -B scripts/cec-concurrent-export.py combine \
   --run-dir "$RUN" \
   --driver-freeze "$DRIVER_FREEZE" \
   --network-freeze "$NETWORK_FREEZE" \
@@ -134,6 +140,9 @@ the new combined export path; retain that exact path as `EXPORT`. The core scan
 and combine must both report `PASS`. The combined report deliberately retains
 `wallet_derived_scan: NOT_RUN_FOR_THIS_EXPORT` and declares every required scan
 group. The export helper below never rewrites that immutable report.
+If an alternate interpreter is used without `jsonschema`, the exporter fails
+before reading run evidence and prints the fixed
+`EXPORT_SCHEMA_VALIDATOR_UNAVAILABLE` code.
 
 ## Scan every wallet-derived group
 
