@@ -169,6 +169,33 @@ class ExportContractTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(X.Refused):
                 X.checked_relative(path)
 
+    def test_stopped_run_manifest_must_match_the_reviewed_source_commit(self):
+        source_commit = 'a' * 40
+        run_id = 'b' * 32
+
+        def read_manifest(code_commit_marker):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                manifest = {'schema': 'cec-lab-manifest-v0', 'run_id': run_id,
+                    'mode': 'cec'}
+                if code_commit_marker is not None:
+                    manifest['code_commit'] = code_commit_marker
+                raw = X.encoded(manifest)
+                manifest_path = root / 'manifest.json'
+                manifest_path.write_bytes(raw)
+                manifest_path.chmod(0o600)
+                run = SimpleNamespace(path=root, manifest_hash=X.sha(raw),
+                    manifest={'run_id': run_id})
+                return X.read_bound_run_manifest(run, {'source_commit': source_commit})
+
+        manifest, raw = read_manifest(source_commit)
+        self.assertEqual(manifest['code_commit'], source_commit)
+        self.assertEqual(X.sha(raw), X.sha(X.encoded(manifest)))
+        for code_commit_marker in ('c' * 40, None):
+            with self.subTest(code_commit=code_commit_marker):
+                with self.assertRaisesRegex(X.Refused, '^RUN_MANIFEST_IDENTITY$'):
+                    read_manifest(code_commit_marker)
+
 
 if __name__ == '__main__':
     unittest.main()

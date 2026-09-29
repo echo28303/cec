@@ -1,5 +1,6 @@
 """Focused regression checks for source-bound W07/W08 smoke gates."""
 import ast
+import copy
 import hashlib
 import importlib.util
 import json
@@ -157,7 +158,364 @@ def w07_recovery_join_fixture(evidence):
         'driver': driver, 'result': result}
 
 
+def w07_closeout_fixture(root, recovery=None):
+    """Public serialized evidence; no native/crypto/privacy execution is claimed."""
+    root = Path(root)
+    support = root / 'cec-support'
+    run = root / '.local/runs/nv-w07-fixture'
+    evidence = run / 'evidence/concurrent-nv-w07-fixture'
+    if recovery is None:
+        recovery = w07_recovery_join_fixture(evidence)
+    else:
+        evidence = recovery['evidence']
+        run = evidence.parent.parent
+    name = run.name
+    output = support / 'evidence/fixture'
+    output.mkdir(parents=True, exist_ok=True)
+    route_path = write_json(output / 'ROUTE.json', {'public_fixture': True})
+    route = {'source_commit': '1' * 40, 'source_tree': '2' * 40, 'source_map_sha256': '3' * 64,
+        'source_sha256': {'crates/cec-wallet/src/privacy_scan_tests.rs': 'a' * 64,
+                          'scripts/cec-dev.py': 'b' * 64,
+                          'scripts/qualification/native-validation/export.py': S.file_sha(HERE / 'export.py'),
+                          'scripts/qualification/native-validation/physical.py': S.file_sha(HERE / 'physical.py')}}
+    route_ref = S.ref(route_path)
+    images = {role: {'sha256': '4' * 64} for role in
+              ('node', 'wallet', 'generator', 'engine', 'helper', 'engine_guard', 'driver')}
+    network = write_json(output / 'network-build-freeze.json', {'binaries': images})
+    driver_descriptor = write_json(output / 'concurrent-driver-freeze.json', {'public_fixture': True})
+    runtime = write_json(output / 'runtime-build-freeze.json', {'public_fixture': True})
+    publication = write_json(output / 'PUBLICATION.json', {'descriptors': {
+        'network-build-freeze.json': S.ref(network),
+        'concurrent-driver-freeze.json': S.ref(driver_descriptor),
+        'runtime-build-freeze.json': S.ref(runtime)}})
+    generated = write_json(run / 'generated-public.json', {'network_id_hex': '5' * 64,
+        'mode': 'cec', 'config_hash_hex': '6' * 64, 'profile_id_hex': '7' * 64,
+        'wallet_names': [f'{role}{index:02}' for role in ('s', 'r') for index in range(7)]})
+    run_id = recovery['result']['run_id']
+    manifest = {'schema': 'cec-lab-manifest-v0', 'run_id': run_id, 'mode': 'cec',
+        'canonical_path': str(run), 'code_commit': route['source_commit'],
+        'validators': [{'operator_id': f'v{i:03}'} for i in range(4)],
+        'network_id_hex': '5' * 64, 'config_hash_hex': '6' * 64, 'profile_id_hex': '7' * 64,
+        'immutable_files_sha256': {'generated-public.json': S.file_sha(generated)}, 'binaries': images}
+    manifest_path = write_json(run / 'manifest.json', manifest)
+    manifest_sha = S.file_sha(manifest_path)
+    trace_path = evidence / 'driver/trace.json'
+    trace = S.read_json(trace_path)
+    trace.update(run_id=run_id, run_manifest_sha256=manifest_sha, mode='cec', kind='real_wallet')
+    write_json(trace_path, trace)
+    setup = SmokeGateTests.setup_record('W07')
+    setup['actions'] = [{'outcome': 'PASS'}]
+    write_json(evidence / 'driver/setup/trace.json', setup)
+    counts = {key: 6 for key in S.ACTION_COUNTS}
+    counts.update({key: 0 for key in ('known_retry_attempts', 'invalid_evidence', 'locally_rejected',
+                                    'timed_out', 'stalled_poll_limit', 'known_unresolved_submitted')})
+    driver = recovery['driver']
+    driver.update(counts=counts, all_measured_complete=True, trace_sha256=S.file_sha(trace_path))
+    native = {**recovery['result'], 'schema': 'cec-concurrent-supervisor-v1', 'status': 'PASS',
+        'manifest_sha256': manifest_sha, 'driver': driver, 'driver_exit_code': 0,
+        'kind': 'real_wallet', 'lifecycle_task_io': {'complete': True}, 'cleanup_failure_codes': [],
+        'cgroup_io_mode': 'unavailable', 'verified_replay': {'status': 'PASS', 'validators': 4,
+            'height': 18, 'verified': {'status': 'VERIFIED_SIGNED_FULL_REPLAY', 'height': 18}}}
+    native_path = write_json(evidence / 'result.json', native)
+    workload = S.read_json(S.W07_WORKLOAD, S.EXPECTED_INPUTS['W07']['workload'][1])
+    context = {'case': 'W07', 'run': run, 'run_name': name, 'workload': workload}
+    functional = {'schema': 'cec-current-source-native-smoke-result-v1', 'case': 'W07',
+        'stage_status': {'initializer': 'PASS', 'preparation': 'PASS', 'native': 'PASS'},
+        'functional_status': 'PASS_NATIVE_PRE_EXPORT', 'collection_status': 'PASS',
+        'run_id': run_id, 'run_name': name, 'private_run': str(run), 'manifest_sha256': manifest_sha,
+        'source': {'commit': route['source_commit'], 'tree': route['source_tree'], 'route': route_ref,
+            'source_map_sha256': route['source_map_sha256'], 'operational_map_sha256': route['source_map_sha256']},
+        'descriptors': {'publication': S.ref(publication), 'network': S.ref(network),
+            'driver': S.ref(driver_descriptor), 'runtime': S.ref(runtime)},
+        'functional': S.combine_native_functional(S.inspect_functional_evidence(
+            context, native, native_path, manifest, manifest_sha), 'PASS')}
+    functional_path = write_json(output / 'RESULT.json', functional)
+    stopped = {'schema': 'cec-concurrent-closeout-v1', 'status': 'PASS',
+        'supervisor_result_status': 'PASS', 'run_id': run_id, 'result_sha256': S.file_sha(native_path),
+        'lifecycle_accounting_complete': True, 'resource_accounting_disposition': 'MATCHING_LIFECYCLE_ACCOUNTING',
+        'cgroup_io_mode': 'unavailable'}
+    write_json(evidence / 'closeout.json', stopped)
+    privacy = {'schema': 'cec-native-validation-wallet-privacy-export-v1', 'status': 'PASS',
+        'run_id': run_id, 'run_manifest_sha256': manifest_sha, 'mode': 'cec', **route,
+        'route_sha256': route_ref['sha256'], 'driver_freeze_sha256': S.file_sha(driver_descriptor),
+        'network_freeze_sha256': S.file_sha(network),
+        'nonwallet_scan': {'status': 'PASS', 'private_key_scan': 'PASS',
+            'wallet_derived_scan_at_combine': 'NOT_RUN_FOR_THIS_EXPORT'},
+        'wallet_histories_unchanged': True, 'private_values_exported': False,
+        'signed_replay': {'status': 'PASS', 'validators': 4, 'height': 18,
+            'verification': 'VERIFIED_SIGNED_FULL_REPLAY'},
+        'wallet_derived_scan': {'status': 'PASS', 'required_group_sizes': [14],
+            'groups': [{'group': 'all', 'wallet_count': 14, 'status': 'PASS', 'exit_code': 0,
+                'timed_out_or_interrupted': False, 'output_limit_exceeded': False,
+                'scanner_result': {'wallet_histories_unchanged': True}}]}}
+    image_path = root / '.local/native-validation-wallet-scanners/fixture/scanner'
+    image_path.parent.mkdir(parents=True)
+    image_path.write_bytes(b'public fixture, never executed')
+    entry = 'privacy_scan_tests::actual_stopped_synthetic_run_wallet_privacy_scan'
+    scanner = {**route, 'schema': 'cec-native-validation-wallet-scanner-freeze-v1',
+        'status': 'QUALIFIED_PUBLIC_WALLET_TEST_IMAGE_ACTUAL_SCAN_NOT_RUN', 'route': route_ref,
+        'source_sha256': {name: route['source_sha256'][name] for name in
+                         ('crates/cec-wallet/src/privacy_scan_tests.rs', 'scripts/cec-dev.py')},
+        'image': {**S.ref(image_path), 'bytes': image_path.stat().st_size},
+        'cargo': {'fresh': True}, 'qualification_graph': {
+            'schema': 'cec-w07-w08-combined-qualification-v1', 'stage_count': 19,
+            'scanner_is_graph_stage': False},
+        'test_evidence': {'scanner_entry': entry, 'scanner_entry_state': 'IGNORED_NOT_RUN',
+            'runner': {'path': str(root / 'scripts/cec-dev.py'), 'sha256': 'b' * 64,
+                'entrypoint': 'bounded_command', 'record_schema': 'cec-dev-bounded-command-record-v1'},
+            'result': 'PASS', 'exit_code': 0, 'timed_out_or_interrupted': False,
+            'output_limit_exceeded': False,
+            'public_test_result': {'passed': 174, 'failed': 0, 'ignored': 13}}}
+    scanner_path = write_json(output / 'wallet-scanner.json', scanner)
+    privacy['wallet_scanner'] = {
+        'descriptor': {**S.ref(scanner_path), 'bytes': scanner_path.stat().st_size},
+        'descriptor_sha256': S.file_sha(scanner_path), 'image_sha256': S.file_sha(image_path),
+        'cargo_fresh': True, 'scan_entry': entry, 'bounded_runner_source_sha256': 'b' * 64}
+    privacy.update(dict.fromkeys(('core_report_sha256', 'candidate_manifest_sha256',
+        'candidate_identity_sha256', 'combined_export_report_sha256'), 'c' * 64))
+    export_dir = support / 'evidence/lab' / run_id / 'combined-fixture'
+    export_report = write_json(export_dir / 'report.json', {'schema': 'public-export-fixture'})
+    privacy['combined_export_report_sha256'] = S.file_sha(export_report)
+    history = {'verified-history/result.json': 'd' * 64}
+    for row in manifest['validators']:
+        operator = row['operator_id']
+        history[f'verified-history/{operator}-observer.log'] = 'd' * 64
+        for height in range(1, 19):
+            for kind in ('block', 'commit'):
+                history[f'verified-history/{operator}/{kind}-{height}.json'] = 'd' * 64
+    privacy['signed_replay'].update(verified_history_file_count=len(history),
+        verified_history_files_sha256=history, verified_history_map_sha256=S.sha(
+            (json.dumps(history, sort_keys=True, indent=2) + '\n').encode()))
+    group = privacy['wallet_derived_scan']['groups'][0]
+    group.update(dict.fromkeys(('plan_sha256', 'result_sha256',
+        'command_record_sha256', 'command_log_sha256'), 'e' * 64))
+    group.update(result_bytes=1200, command_log_bytes=300)
+    group['scanner_result'].update(scanned_files=len(history) + 10, scanned_bytes=40000,
+        matched=False, history_kind='native_signed_history', verified_height=18)
+    scanner_result = {'schema': 'cec-wallet-privacy-scan-result-v1', 'status': 'PASS',
+        'run_id': run_id, 'export_report_sha256': privacy['combined_export_report_sha256'],
+        **group['scanner_result'], 'failed_public_file_index': None, 'unique_matchers': 70,
+        'coverage_counts': {'wallet_zip32_seed': 14, 'native_spending_key': 14,
+            'native_full_viewing_key': 14, 'native_incoming_viewing_key': 28}}
+    result_path = write_json(output / 'all.json', scanner_result)
+    group.update(result_sha256=S.file_sha(result_path), result_bytes=result_path.stat().st_size)
+    log_path = output / 'wallet-scan-command-all.log'
+    log_path.write_bytes(b'public fixture scanner PASS\n')
+    command_path = write_json(output / 'wallet-scan-command-all.json', {
+        'command': [str(image_path), '--ignored', '--exact', entry, '--test-threads=1'],
+        'cwd': str(root), 'timeout_seconds': 600, 'result': 'PASS', 'exit_code': 0,
+        'timed_out_or_interrupted': False, 'output_limit_exceeded': False,
+        'output_limit_bytes': 64 * 1024**2, 'log': str(log_path)})
+    group.update(command_record_sha256=S.file_sha(command_path),
+        command_log_sha256=S.file_sha(log_path), command_log_bytes=log_path.stat().st_size)
+    plan_path = write_json(evidence / 'privacy-scan-fixture/all-plan.json', {
+        'schema': 'cec-wallet-privacy-scan-plan-v1', 'run_directory': str(run),
+        'run_manifest_sha256': manifest_sha, 'export_directory': str(export_dir),
+        'export_report_sha256': privacy['combined_export_report_sha256'],
+        'history': {'kind': 'signed', 'height': 18,
+            'directory': str(export_dir / 'verified-history/v000')},
+        'output_file': str(result_path),
+        'wallets': [{'wallet_directory': str(run / 'wallets' / name),
+            'keyring_directory': str(run / 'keyrings' / name)}
+            for name in S.read_json(generated)['wallet_names']]})
+    group.update(plan={**S.ref(plan_path), 'bytes': plan_path.stat().st_size},
+        plan_sha256=S.file_sha(plan_path))
+    privacy_path = write_json(output / 'wallet-privacy-export.json', privacy)
+    checks = ('full_launch_terminal_census_join current_identities_absent original_census_closed '
+        'cleanup_rows_complete waited_children_terminal wait4_census_complete remaining_direct_children_empty '
+        'no_unexpected_adopted_children native_daemons_zero_exit_joined barrier_peer_zero_exit_joined '
+        'forwarders_closed namespace_fds_closed namespace_lease_released native_stopped_history_preserved '
+        'daemon_handles_terminal all_three_services_closed exact_cgroup_absent zero_swap_before_after').split()
+    physical_path = write_json(output / 'PHYSICAL-CLEANUP.json', {
+        'schema': 'cec-native-validation-physical-cleanup-v1', 'case': 'W07', 'status': 'PASS',
+        'source_commit': route['source_commit'], 'run_name': name, 'runner_result': S.ref(functional_path),
+        'native_result': S.ref(native_path), 'signing_history_preserved': True,
+        'readback_source': {'path': str(root / 'scripts/qualification/native-validation/physical.py'),
+            'sha256': route['source_sha256']['scripts/qualification/native-validation/physical.py']},
+        'lifecycle_accounting_complete': True, 'checks': dict.fromkeys(checks, True)})
+    closeout = {'schema': 'cec-native-validation-smoke-closeout-v1', 'case': 'W07', 'state': 'PASS',
+        'source_commit': route['source_commit'], 'source_tree': route['source_tree'],
+        'route': route_ref, 'publication': S.ref(publication), 'run_id': run_id, 'run_name': name,
+        **dict.fromkeys(('functional_status', 'collection_status', 'replay_status',
+                         'export_status', 'physical_cleanup_status'), 'PASS'),
+        'evidence': {'functional': S.ref(functional_path), 'collection': S.ref(native_path),
+            'replay': S.ref(native_path), 'export': S.ref(privacy_path), 'physical_cleanup': S.ref(physical_path)}}
+    closeout_path = write_json(output / 'CLOSEOUT.json', closeout)
+    return {'root': root, 'support': support, 'run': run, 'evidence': evidence, 'route': route,
+        'route_path': route_path, 'route_sha256': route_ref['sha256'], 'publication': S.ref(publication),
+        'closeout': closeout, 'closeout_path': closeout_path, 'native': native,
+        'functional': functional, 'privacy': privacy, 'context': context}
+
+
 class SmokeGateTests(unittest.TestCase):
+    def check_closeout(self, fixture):
+        with patch.multiple(S, R=fixture['root'], S=fixture['support'],
+                ROUTE_PATH=fixture['route_path'], ROUTE_SHA256=fixture['route_sha256'],
+                W07_CLOSEOUT=fixture['closeout_path'],
+                W07_CLOSEOUT_SHA256=S.file_sha(fixture['closeout_path'])):
+            return S.validate_w07_closeout(fixture['route'], fixture['publication'])
+
+    def test_w07_closeout_reads_complete_semantic_evidence_chain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = w07_closeout_fixture(Path(tmp))
+            self.assertEqual(self.check_closeout(fixture)['state'], 'PASS')
+
+    def test_functional_reader_retains_specific_missing_dispatch_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = w07_closeout_fixture(Path(tmp))
+            (fixture['evidence'] / 'w07-dispatch.json').unlink()
+            manifest_path = fixture['run'] / 'manifest.json'
+            result = S.inspect_functional_evidence(fixture['context'], fixture['native'],
+                fixture['evidence'] / 'result.json', S.read_json(manifest_path), S.file_sha(manifest_path))
+            self.assertEqual(result['w07'], {'joined': False, 'failure_code': 'PINNED_FILE_MISSING'})
+            self.assertNotEqual(result['functional_status'], 'PASS_NATIVE_PRE_EXPORT')
+
+    def test_w07_closeout_rejects_hash_valid_but_failed_or_unrelated_results(self):
+        cases = (('functional', 'functional_status', 'NOT_ESTABLISHED'),
+                 ('functional', 'case', 'W08'),
+                 ('export', 'status', 'FAIL'),
+                 ('export', 'run_id', 'b' * 32),
+                 ('export', 'source_commit', '9' * 40),
+                 ('physical_cleanup', 'status', 'FAIL'),
+                 ('physical_cleanup', 'readback_source', {'path': '/unrelated/physical.py', 'sha256': '0' * 64}),
+                 ('physical_cleanup', 'source_commit', '9' * 40))
+        for name, field, value in cases:
+            with self.subTest(name=name, field=field), tempfile.TemporaryDirectory() as tmp:
+                fixture = w07_closeout_fixture(Path(tmp))
+                closeout = fixture['closeout']
+                path = Path(closeout['evidence'][name]['path'])
+                document = S.read_json(path)
+                document[field] = value
+                write_json(path, document)
+                closeout['evidence'][name] = S.ref(path)
+                write_json(fixture['closeout_path'], closeout)
+                with self.assertRaises(S.Refused):
+                    self.check_closeout(fixture)
+
+    def test_w07_closeout_rejects_missing_stopped_check_and_changed_source_or_artifact(self):
+        for case in ('stopped', 'source', 'artifact', 'replay-ref', 'aliased-refs', 'privacy-group'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                fixture = w07_closeout_fixture(Path(tmp))
+                closeout = fixture['closeout']
+                if case == 'stopped':
+                    (fixture['evidence'] / 'closeout.json').unlink()
+                elif case == 'source':
+                    fixture['route']['source_map_sha256'] = '0' * 64
+                elif case == 'artifact':
+                    network_path = Path(fixture['functional']['descriptors']['network']['path'])
+                    write_json(network_path, {'binaries': {}})
+                elif case == 'replay-ref':
+                    closeout['evidence']['replay'] = closeout['evidence']['functional']
+                elif case == 'aliased-refs':
+                    closeout['evidence'] = dict.fromkeys(closeout['evidence'], closeout['evidence']['functional'])
+                else:
+                    path = Path(closeout['evidence']['export']['path'])
+                    privacy = S.read_json(path)
+                    privacy['wallet_derived_scan']['groups'] = []
+                    write_json(path, privacy)
+                    closeout['evidence']['export'] = S.ref(path)
+                write_json(fixture['closeout_path'], closeout)
+                with self.assertRaises(S.Refused):
+                    self.check_closeout(fixture)
+
+    def test_w07_closeout_rechecks_failed_collection_and_replay_despite_pass_attestation(self):
+        for case in ('collection', 'replay'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                fixture = w07_closeout_fixture(Path(tmp))
+                refs = fixture['closeout']['evidence']
+                native_path = Path(refs['collection']['path'])
+                native = S.read_json(native_path)
+                if case == 'collection':
+                    native['status'] = 'FAIL'
+                else:
+                    native['verified_replay']['status'] = 'FAIL'
+                write_json(native_path, native)
+                refs['collection'] = refs['replay'] = S.ref(native_path)
+                functional_path = Path(refs['functional']['path'])
+                functional = S.read_json(functional_path)
+                functional['functional']['native_result'] = S.ref(native_path)
+                write_json(functional_path, functional)
+                refs['functional'] = S.ref(functional_path)
+                write_json(fixture['closeout_path'], fixture['closeout'])
+                code = ('W07_CLOSEOUT_COLLECTION_RESULT' if case == 'collection'
+                        else 'W07_CLOSEOUT_FUNCTIONAL_RECHECK')
+                with self.assertRaisesRegex(S.Refused, '^' + code + '$'):
+                    self.check_closeout(fixture)
+
+    def test_w07_closeout_requires_scanner_provenance_and_complete_results(self):
+        for case in ('missing-scanner', 'wrong-runner-source', 'changed-image', 'missing-group-hash',
+                     'no-scanned-bytes', 'positive-match', 'wrong-height', 'changed-history-map',
+                     'wrong-key-coverage', 'failed-command', 'changed-log', 'wrong-plan-wallets'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                fixture = w07_closeout_fixture(Path(tmp))
+                privacy = fixture['privacy']
+                scanner = privacy['wallet_scanner']
+                group = privacy['wallet_derived_scan']['groups'][0]
+                if case == 'missing-scanner':
+                    del privacy['wallet_scanner']
+                elif case == 'wrong-runner-source':
+                    scanner['bounded_runner_source_sha256'] = '0' * 64
+                elif case == 'changed-image':
+                    descriptor = S.read_json(Path(scanner['descriptor']['path']))
+                    Path(descriptor['image']['path']).write_bytes(b'changed image')
+                elif case == 'missing-group-hash':
+                    del group['result_sha256']
+                elif case == 'no-scanned-bytes':
+                    group['scanner_result']['scanned_bytes'] = 0
+                elif case == 'positive-match':
+                    group['scanner_result']['matched'] = True
+                elif case == 'wrong-height':
+                    group['scanner_result']['verified_height'] = 17
+                elif case == 'wrong-key-coverage':
+                    path = Path(fixture['closeout']['evidence']['export']['path']).parent / 'all.json'
+                    result = S.read_json(path)
+                    result['coverage_counts']['native_spending_key'] = 13
+                    write_json(path, result)
+                    group.update(result_sha256=S.file_sha(path), result_bytes=path.stat().st_size)
+                elif case == 'failed-command':
+                    path = Path(fixture['closeout']['evidence']['export']['path']).parent / 'wallet-scan-command-all.json'
+                    command = S.read_json(path)
+                    command['result'] = 'FAIL'
+                    write_json(path, command)
+                    group['command_record_sha256'] = S.file_sha(path)
+                elif case == 'changed-log':
+                    path = Path(fixture['closeout']['evidence']['export']['path']).parent / 'wallet-scan-command-all.log'
+                    path.write_bytes(b'changed fixture log')
+                elif case == 'wrong-plan-wallets':
+                    path = Path(group['plan']['path'])
+                    plan = S.read_json(path)
+                    plan['wallets'][0] = plan['wallets'][1]
+                    write_json(path, plan)
+                    group.update(plan={**S.ref(path), 'bytes': path.stat().st_size},
+                        plan_sha256=S.file_sha(path))
+                else:
+                    privacy['signed_replay']['verified_history_files_sha256'][
+                        'verified-history/result.json'] = '0' * 64
+                path = Path(fixture['closeout']['evidence']['export']['path'])
+                write_json(path, privacy)
+                fixture['closeout']['evidence']['export'] = S.ref(path)
+                write_json(fixture['closeout_path'], fixture['closeout'])
+                with self.assertRaises(S.Refused):
+                    self.check_closeout(fixture)
+
+    def test_missing_truncated_and_unreadable_evidence_preserve_safe_failure_codes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'public.json'
+            for reader in (S.read_json, S.file_sha):
+                with self.assertRaisesRegex(S.Refused, '^PINNED_FILE_MISSING$'):
+                    reader(path)
+            path.write_bytes(b'{"schema":')
+            with self.assertRaisesRegex(S.Refused, '^PINNED_JSON_INVALID$'):
+                S.read_json(path)
+            with patch.object(S.os, 'open', side_effect=PermissionError('private detail')):
+                with self.assertRaisesRegex(S.Refused, '^PINNED_FILE_OPEN_FAILED$'):
+                    S.read_json(path)
+            with self.assertRaisesRegex(S.Refused, '^PINNED_FILE_HASH$'):
+                S.read_json(path, '0' * 64)
+            path.write_bytes(b'{"schema":1,"schema":2}')
+            with self.assertRaisesRegex(S.Refused, '^DUPLICATE_JSON_KEY$'):
+                S.read_json(path)
+
     def test_terminal_result_retains_verified_source_map_digests(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
@@ -238,6 +596,50 @@ class SmokeGateTests(unittest.TestCase):
             self.assertEqual(joined['ready_actions'], [1, 2, 3, 4, 5, 6])
             self.assertEqual(joined['expected_recipient_checks'], 7)
 
+    def test_w08_hold_release_join_rejects_out_of_order_or_duplicate_release(self):
+        for case in ('inverted', 'duplicate'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                fixture = w08_join_fixture(Path(tmp))
+                observations = fixture['trace']['w08_observations']
+                if case == 'inverted':
+                    for row in observations[:2]:
+                        ready = row['ready']
+                        ready['ready_mono_ns'] = (3 - ready['action']) * 1_000_000_000
+                        ready['target_mono_ns'] = ready['ready_mono_ns'] + 30_000_000_000
+                        ready['deadline_mono_ns'] = ready['target_mono_ns'] + 90_000_000_000
+                    groups = [observations[6 + index * 3:9 + index * 3] for index in range(6)]
+                    groups[0], groups[1] = groups[1], groups[0]
+                    observations[6:] = [row for group in groups for row in group]
+                    for index, row in enumerate(observations[6:]):
+                        event = row['event']
+                        event['sequence'] = index
+                        target = observations[event['action'] - 1]['ready']['target_mono_ns']
+                        event['monotonic_ns'] = target if event['kind'] == 'RELEASE_REQUEST' else target + 2
+                        if event['kind'] != 'RELEASE_REQUEST':
+                            event['invocation_mono_ns'] = target + 1
+                else:
+                    repeated = copy.deepcopy(observations[6])
+                    repeated['event']['sequence'] = len(observations)
+                    observations.append(repeated)
+                fixture['summary']['w08_observations'] = observations
+                fixture['driver']['w08']['node_events_observed'] = len(observations) - 6
+                write_json(fixture['trace_path'], fixture['trace'])
+                write_json(fixture['summary_path'], fixture['summary'])
+                with self.assertRaisesRegex(S.Refused, '^W08_RELEASE_ACTION_ORDER$'):
+                    S.validate_w08_hold_release_join(fixture['context'], fixture['result'],
+                        fixture['evidence'], fixture['driver'])
+
+    def test_w08_publication_must_follow_its_actual_release_not_only_hold_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = w08_join_fixture(Path(tmp))
+            observations = fixture['trace']['w08_observations']
+            observations[6]['event']['monotonic_ns'] += 10
+            write_json(fixture['trace_path'], fixture['trace'])
+            write_json(fixture['summary_path'], fixture['summary'])
+            with self.assertRaisesRegex(S.Refused, '^W08_PUBLICATION_AFTER_RELEASE$'):
+                S.validate_w08_hold_release_join(fixture['context'], fixture['result'],
+                    fixture['evidence'], fixture['driver'])
+
     def test_w08_hold_release_join_rejects_publication_before_hold_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             fixture = w08_join_fixture(Path(tmp))
@@ -309,7 +711,7 @@ class SmokeGateTests(unittest.TestCase):
                     'sha256': '4' * 64}},
                 'workload_ref': {'path': '/support/evidence/workload.json', 'sha256': '5' * 64},
                 'initializer_ref': {'path': '/support/evidence/initializer.json', 'sha256': '6' * 64}}
-            with patch.object(S, 'ATTEMPT_DIR', attempts), \
+            with patch.object(S, 'R', root), patch.object(S, 'ATTEMPT_DIR', attempts), \
                  patch.object(S, 'ATTEMPT_NUMBER', 1), \
                  patch.object(S, 'ROUTE_PATH', Path('/support/evidence/ROUTE.json')), \
                  patch.object(S, 'ROUTE_SHA256', '7' * 64), \
@@ -319,8 +721,64 @@ class SmokeGateTests(unittest.TestCase):
                 marker = S.read_json(marker_path)
                 self.assertTrue(marker['attempt_consumed_before_initialization'])
                 self.assertEqual(marker['attempt_number'], 1)
-                with self.assertRaisesRegex(S.Refused, 'CREATE_ONLY_OUTPUT'):
+                with self.assertRaisesRegex(S.Refused, 'NATIVE_ATTEMPT_SLOT_CONSUMED'):
                     S.consume_attempt(context)
+
+    def test_explicit_case_budget_survives_candidate_changes_and_stops_at_ceiling(self):
+        for case, limit in (('W07', 6), ('W08', 4)):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / '.local').mkdir(mode=0o700)
+                attempts = root / '.local/attempts'
+                attempts.mkdir(mode=0o700)
+                with patch.object(S, 'R', root), patch.object(S, 'ATTEMPT_DIR', attempts), \
+                     patch.object(S, 'ATTEMPT_LIMIT', limit):
+                    for number in range(1, limit + 1):
+                        with patch.object(S, 'ATTEMPT_NUMBER', number):
+                            path = S.validate_attempt_budget(case)
+                            self.assertFalse(path.exists())  # Preflight consumes nothing.
+                            write_json(path, {'schema': 'cec-native-validation-attempt-marker-v1',
+                                'case': case, 'attempt_number': number, 'attempt_limit': limit,
+                                'source_commit': f'{number:040x}',
+                                'attempt_consumed_before_initialization': True})
+                            with self.assertRaisesRegex(S.Refused, 'NATIVE_ATTEMPT_SLOT_CONSUMED'):
+                                S.validate_attempt_budget(case)
+                    with patch.object(S, 'ATTEMPT_NUMBER', limit + 1):
+                        with self.assertRaisesRegex(S.Refused, 'NATIVE_ATTEMPT_BUDGET_EXHAUSTED'):
+                            S.validate_attempt_budget(case)
+
+    def test_budget_cannot_expand_existing_or_historical_task(self):
+        for recorded_limit in (None, 2):
+            with self.subTest(recorded_limit=recorded_limit), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / '.local').mkdir(mode=0o700)
+                attempts = root / '.local/attempts'
+                attempts.mkdir(mode=0o700)
+                marker = {'schema': 'cec-native-validation-attempt-marker-v1', 'case': 'W07',
+                    'attempt_number': 1, 'attempt_consumed_before_initialization': True}
+                if recorded_limit is not None:
+                    marker['attempt_limit'] = recorded_limit
+                write_json(attempts / 'W07-attempt-1.json', marker)
+                with patch.object(S, 'R', root), patch.object(S, 'ATTEMPT_DIR', attempts), \
+                     patch.object(S, 'ATTEMPT_NUMBER', 2), patch.object(S, 'ATTEMPT_LIMIT', 6):
+                    with self.assertRaisesRegex(S.Refused, 'NATIVE_ATTEMPT_LIMIT_CHANGED'):
+                        S.validate_attempt_budget('W07')
+
+    def test_budget_refuses_skipped_slots_and_out_of_scope_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.local').mkdir(mode=0o700)
+            attempts = root / '.local/attempts'
+            with patch.object(S, 'R', root), patch.object(S, 'ATTEMPT_DIR', attempts), \
+                 patch.object(S, 'ATTEMPT_NUMBER', 2), patch.object(S, 'ATTEMPT_LIMIT', 6):
+                with self.assertRaisesRegex(S.Refused, 'NATIVE_ATTEMPT_SEQUENCE'):
+                    S.validate_attempt_budget('W07')
+                for invalid in (0, -1, True, 7):
+                    with patch.object(S, 'ATTEMPT_LIMIT', invalid):
+                        with self.assertRaisesRegex(S.Refused, 'NATIVE_ATTEMPT_LIMIT_INVALID'):
+                            S.validate_attempt_budget('W07')
+                with self.assertRaisesRegex(S.Refused, 'NATIVE_ATTEMPT_LIMIT_INVALID'):
+                    S.validate_attempt_budget('W08')
 
     def test_attempt_budget_rejects_misnamed_or_duplicate_slot_markers(self):
         with tempfile.TemporaryDirectory() as tmp:

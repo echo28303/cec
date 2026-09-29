@@ -631,15 +631,23 @@ def checked_relative(name: str) -> PurePosixPath:
     return path
 
 
+def read_bound_run_manifest(run, route: dict) -> tuple[dict, bytes]:
+    """Read the exact stopped run manifest and bind its source to the route."""
+    run_path = canonical(run.path)
+    manifest, raw = parse_sha_ref(run_path / 'manifest.json', run.manifest_hash,
+        maximum=4 * 1024 * 1024, private=True)
+    need(manifest.get('schema') == 'cec-lab-manifest-v0'
+         and manifest.get('run_id') == run.manifest['run_id']
+         and manifest.get('code_commit') == route.get('source_commit'),
+         'RUN_MANIFEST_IDENTITY')
+    return manifest, raw
+
+
 def run_checked_inputs(run, candidate_dir: Path, core_dir: Path, export_dir: Path,
                        driver_ref: tuple[str, str], network_ref: tuple[str, str], route: dict,
                        scanner: dict, exporter):
     run_path = canonical(run.path)
-    manifest_path = run_path / 'manifest.json'
-    manifest, manifest_raw = parse_sha_ref(manifest_path, run.manifest_hash,
-        maximum=4 * 1024 * 1024, private=True)
-    need(manifest.get('schema') == 'cec-lab-manifest-v0' and manifest.get('run_id') == run.manifest['run_id'],
-         'RUN_MANIFEST_IDENTITY')
+    manifest, manifest_raw = read_bound_run_manifest(run, route)
     need(manifest.get('mode') in ('cec', 'bft-control'), 'W07_W08_RUN_MODE_REQUIRED')
     candidate_dir = canonical(candidate_dir)
     core_dir = canonical(core_dir)
@@ -866,7 +874,8 @@ def scan_one(args, B, route, run, context, scanner, scanner_ref, group_label, wa
         height=history_height, scanned_files=len(context['export_allowlist']),
         scanned_bytes=allowlist_bytes, wallet_count=len(wallet_names)))
     row = {'group': group_label, 'wallet_count': len(wallet_names),
-        'status': 'PASS' if valid else 'FAIL', 'plan_sha256': plan_ref['sha256'],
+        'status': 'PASS' if valid else 'FAIL', 'plan': plan_ref,
+        'plan_sha256': plan_ref['sha256'],
         'result_sha256': result_hash, 'result_bytes': result_bytes,
         'command_record_sha256': sha(record_raw) if record_raw is not None else None,
         'command_log_sha256': log_hash,
@@ -965,7 +974,8 @@ def privacy_scan(args) -> dict:
             'verified_history_file_count': len(history_hashes),
             'verified_history_files_sha256': history_hashes,
             'verified_history_map_sha256': context['history_hashes_sha256']},
-        'wallet_scanner': {'descriptor_sha256': scanner_ref['sha256'],
+        'wallet_scanner': {'descriptor': scanner_ref,
+            'descriptor_sha256': scanner_ref['sha256'],
             'image_sha256': scanner['image']['sha256'],
             'cargo_fresh': scanner['cargo']['fresh'], 'scan_entry': ENTRY,
             'bounded_runner_source_sha256': runner_ref['sha256']},

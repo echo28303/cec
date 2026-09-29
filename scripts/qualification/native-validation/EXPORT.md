@@ -188,11 +188,17 @@ create-only aggregate
 `$SUPPORT/evidence/p5-wallet-privacy/native-validation-$RUN_ID-$ATTEMPT/` with
 mode `0400`. It contains the nonwallet scan result, exact signed replay height,
 the complete preserved `verified-history/` path-to-hash map and its digest,
-scanner image/descriptor hashes, each group size and result, and
+scanner image/descriptor hashes and the exact descriptor reference, each group's
+private plan reference, size and result, and
 `private_values_exported: false`. It contains no wallet names, wallet paths,
 key material, canaries, matcher bytes, or history contents. A `PASS` applies
 only to this stopped-run export privacy scope; it does not promote A0–A5 or
 change native acceptance status.
+
+The W07 closeout reader privately verifies the referenced scan plan against the
+manifest-pinned roster, run, export report and signed height. It also reads the
+retained scanner result and bounded command/log evidence. These checks do not
+open wallet files or rerun the scan.
 
 If a command fails, preserve its evidence directory and use a new attempt name.
 Do not rerun over an existing plan, result, command record, descriptor, or

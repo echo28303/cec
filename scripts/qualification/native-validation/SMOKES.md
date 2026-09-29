@@ -6,11 +6,34 @@ and separate [wallet-scanner qualification](EXPORT.md) first. A candidate requir
 an independent review of source, profile, toolchain, image origins and roles.
 W07 uses the production node; W08 uses the separate instrumented test-node image.
 
-The native budget belongs to the task: at most two fresh W07 initializations and
-two fresh W08 initializations. Partial initialization consumes an attempt. Keep
-one fixed attempt directory across candidates; choosing another directory does
-not reset the budget. Retain failures and use a new hypothesis or correction
-before a successor. A consumed run is never initialized or executed again.
+The native budget belongs to the task. The runner defaults to two fresh
+initializations per case. An explicitly authorized continuation may pass
+`--attempt-limit 6` for W07 and `--attempt-limit 4` for W08; these are the maximum
+supported ceilings, not permission to retry. Partial initialization consumes an
+attempt. Keep one fixed attempt directory across candidates. Each case's first
+marker fixes its limit; the runner rejects changed limits, skipped slots and
+consumed slots. Historical markers without a limit retain their two-attempt
+budget. A separately authorized goal uses a new task directory and preserves
+the old one; changing directories within a goal does not reset its budget.
+
+Before another initialization, retain the failed attempt and diagnosis, verify
+physical teardown, make a meaningful repair or identify a materially new
+hypothesis, review downstream producer/consumer impact, and pass focused
+regressions. Requalify and independently review changed source, then regenerate
+matching descriptors. Use fresh identities, wallets and paths; never initialize
+or execute a consumed run again. Stop after complete acceptance or the authorized
+ceiling, preserving every failure and any unresolved prerequisite.
+
+Before native work, run the deterministic public evidence-processing contract:
+
+```sh
+.local/schema-venv/bin/python -B -m unittest discover \
+  -s scripts/qualification/native-validation -p 'test_harness_contract.py' -v
+```
+
+This checks producer/reader/serialization, fixed-cutoff timing, stopped-run and
+export joins without initializing a network. Use the existing schema-qualified
+Python environment, which supplies `jsonschema`. It does not establish native PASS.
 
 ## Review and publish the descriptors
 
@@ -84,6 +107,8 @@ CEC_SMOKE_ARGS=(
   --private-output "$CEC_TASK_PRIVATE/w07-a01-logs"
   --attempt-dir "$CEC_ATTEMPTS" --attempt-number 1
 )
+# For the separately authorized 6/4 continuation, append to each case's array:
+# CEC_SMOKE_ARGS+=(--attempt-limit 6)
 python3 -B scripts/cec-dev.py --support "$CEC_SUPPORT" \
   smoke w07 "${CEC_SMOKE_ARGS[@]}" --preflight-only
 python3 -B scripts/cec-dev.py --support "$CEC_SUPPORT" \
@@ -116,9 +141,39 @@ Only after all five results pass, write the hash-bound W07 closeout with:
 - `functional_status`, `collection_status`, `replay_status`, `export_status` and
   `physical_cleanup_status`, each `PASS` based on actual evidence.
 - The exact source commit/tree, route reference and W07 `PUBLICATION.json`
-  reference as `publication`.
+  reference as `publication`, plus the actual `run_id` and `run_name`.
 - `evidence` containing five exact references named `functional`, `collection`,
   `replay`, `export` and `physical_cleanup`.
+
+These references have concrete producer contracts. `functional` names the smoke
+runner's `RESULT.json`; `collection` and `replay` both name the retained native
+supervisor `result.json`; `export` names the successful
+`wallet-privacy-export.json` aggregate; and `physical_cleanup` names the physical
+audit record. The W08 prerequisite reader checks their schemas, outcomes,
+run/source/artifact joins, stopped verifier, privacy groups and cleanup checks.
+It rechecks the persisted W07 functional evidence through the smoke reader.
+The privacy join also reads the exact scanner descriptor, checks its current
+image, source and qualification fields, and requires the complete group result,
+private plan binding, command/log hashes and signed-history map emitted by the
+privacy producer. It joins the physical auditor's source hash to the route.
+Hashing an unrelated file or writing `PASS` into an attestation cannot satisfy
+these joins. Collection and replay intentionally share the same native result.
+
+Produce the physical audit after the native controller and stopped verification
+have finished. The command reads retained launch/terminal/wait4 records and
+current PID/start/boot, service and cgroup identities; it never starts or signals
+processes. Use a new output path for every readback:
+
+```sh
+CEC_RUN_NAME=nv-w07-UNIQUE_ID-a01
+python3 -B scripts/qualification/native-validation/physical.py \
+  --checkout "$CEC_CHECKOUT" --support "$CEC_SUPPORT" --run-name "$CEC_RUN_NAME" \
+  --output "$CEC_SUPPORT/evidence/$CEC_RUN_NAME/PHYSICAL-CLEANUP.json"
+```
+
+Require every applicable check to pass. The report preserves unavailable
+terminal process-I/O measurements as unknown; they are not zero measurements.
+W08 additionally checks the retained instrumented-node gate closeout.
 
 For W08, construct a new argument array using fresh W08 paths and its own
 attempt number, while retaining the same candidate and task attempt directory.
@@ -138,6 +193,7 @@ CEC_W08_ARGS=(
   --private-output "$CEC_TASK_PRIVATE/w08-a01-logs"
   --attempt-dir "$CEC_ATTEMPTS" --attempt-number 1
 )
+# For that same continuation: CEC_W08_ARGS+=(--attempt-limit 4)
 python3 -B scripts/cec-dev.py --support "$CEC_SUPPORT" smoke w08 \
   "${CEC_W08_ARGS[@]}" --w07-closeout "$CEC_W07_CLOSEOUT" \
   --w07-closeout-sha256 "$CEC_W07_CLOSEOUT_SHA" --preflight-only
@@ -153,6 +209,14 @@ retries retain their original bytes and target. Its v4 setup records seven
 initial independent-recipient checks. Require actual hold/release observations,
 complete declared outcomes, recipient/signed-history verification, export and
 teardown. This instrumented-node smoke makes no production-performance claim.
+
+Final W08 closeout uses the same `cec-native-validation-smoke-closeout-v1`
+schema and five status/reference fields, with `case: W08`, its actual run
+identity, and its own source-matched W08 publication. Retain the functional
+runner result, native collection/replay, passing two-group wallet privacy
+aggregate and physical audit. Mark `state: PASS` only after primary verification
+and independent review of that complete chain; the pre-export runner result is
+not final acceptance. Preserve each failed attempt's separate closeout.
 
 The initializer and preparer retain their scoped 600-second services. The native
 service retains its approved 32 GiB, zero-swap, 12-CPU, 1,250-second contract with

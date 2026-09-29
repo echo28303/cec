@@ -50,6 +50,8 @@ OUTPUT = None
 PRIVATE = None
 ATTEMPT_DIR = None
 ATTEMPT_NUMBER = None
+ATTEMPT_LIMIT = 2
+ATTEMPT_CEILINGS = {'W07': 6, 'W08': 4}
 W07_CLOSEOUT = None
 W07_CLOSEOUT_SHA256 = None
 EXPECTED_INPUTS = {
@@ -99,9 +101,19 @@ def sha(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def open_pinned(path: Path) -> int:
+    """Keep missing/unreadable evidence distinct without logging its contents."""
+    try:
+        need(path.is_absolute() and path.resolve(strict=True) == path, 'PINNED_PATH_CANONICAL')
+        return os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except FileNotFoundError as error:
+        raise Refused('PINNED_FILE_MISSING') from error
+    except OSError as error:
+        raise Refused('PINNED_FILE_OPEN_FAILED') from error
+
+
 def file_sha(path: Path, maximum: int = 64 * 1024**2) -> str:
-    need(path.is_absolute() and path.resolve(strict=True) == path, 'PINNED_PATH_CANONICAL')
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    fd = open_pinned(path)
     try:
         before = os.fstat(fd)
         need(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
@@ -124,8 +136,7 @@ def file_sha(path: Path, maximum: int = 64 * 1024**2) -> str:
 
 
 def read_bytes(path: Path, expected: str | None = None, maximum: int = 4 * 1024**2) -> bytes:
-    need(path.is_absolute() and path.resolve(strict=True) == path, 'PINNED_PATH_CANONICAL')
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    fd = open_pinned(path)
     try:
         before = os.fstat(fd)
         need(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and 0 < before.st_size <= maximum,
@@ -158,8 +169,11 @@ def object_json(raw: bytes) -> dict:
             need(key not in out, 'DUPLICATE_JSON_KEY')
             out[key] = value
         return out
-    value = json.loads(raw, object_pairs_hook=unique,
-                       parse_constant=lambda _: (_ for _ in ()).throw(Refused('JSON_NUMBER')))
+    try:
+        value = json.loads(raw, object_pairs_hook=unique,
+                           parse_constant=lambda _: (_ for _ in ()).throw(Refused('JSON_NUMBER')))
+    except (ValueError, UnicodeDecodeError) as error:
+        raise Refused('PINNED_JSON_INVALID') from error
     need(type(value) is dict, 'JSON_OBJECT_REQUIRED')
     return value
 
@@ -795,7 +809,7 @@ def namespace_probe(unshare_path: Path, expected_sha256: str) -> dict:
 def configure_arguments(args) -> None:
     global P, R, S, BASE, ADOPTION, ADOPTION_SHA256, ROUTE_PATH, ROUTE_SHA256
     global RUN_NAME, RUN_PATH, DESTINATION, OUTPUT, PRIVATE
-    global ATTEMPT_DIR, ATTEMPT_NUMBER, W07_CLOSEOUT, W07_CLOSEOUT_SHA256
+    global ATTEMPT_DIR, ATTEMPT_NUMBER, ATTEMPT_LIMIT, W07_CLOSEOUT, W07_CLOSEOUT_SHA256
     global PUBLISH_RECEIPT, DESCRIPTOR_RECEIPT
     R = Path(args.checkout).resolve(strict=True)
     need(R == DEFAULT_CHECKOUT and (R / 'Cargo.toml').is_file(), 'CHECKOUT_SCRIPT_IDENTITY')
@@ -816,6 +830,7 @@ def configure_arguments(args) -> None:
     PRIVATE = Path(args.private_output).absolute()
     ATTEMPT_DIR = Path(args.attempt_dir).absolute()
     ATTEMPT_NUMBER = args.attempt_number
+    ATTEMPT_LIMIT = args.attempt_limit
     W07_CLOSEOUT = Path(args.w07_closeout).resolve(strict=True) if args.w07_closeout else None
     W07_CLOSEOUT_SHA256 = args.w07_closeout_sha256
     RUN_NAME = RUN_PATH.name
@@ -843,6 +858,10 @@ def configure_arguments(args) -> None:
 
 
 def validate_attempt_budget(case: str) -> Path:
+    need(type(ATTEMPT_LIMIT) is int and 1 <= ATTEMPT_LIMIT <= ATTEMPT_CEILINGS[case],
+         'NATIVE_ATTEMPT_LIMIT_INVALID')
+    need(type(ATTEMPT_NUMBER) is int and 1 <= ATTEMPT_NUMBER <= ATTEMPT_LIMIT,
+         'NATIVE_ATTEMPT_BUDGET_EXHAUSTED')
     need(ATTEMPT_DIR.is_absolute() and ATTEMPT_DIR.is_relative_to(R / '.local')
          and ATTEMPT_DIR.resolve(strict=False) == ATTEMPT_DIR, 'ATTEMPT_DIRECTORY_SCOPE')
     if ATTEMPT_DIR.exists():
@@ -861,11 +880,18 @@ def validate_attempt_budget(case: str) -> Path:
              and marker.get('case') == case and marker.get('attempt_consumed_before_initialization') is True,
              'ATTEMPT_MARKER_SCHEMA')
         number = marker.get('attempt_number')
-        need(type(number) is int and number in (1, 2)
+        need(type(number) is int and 1 <= number <= ATTEMPT_LIMIT
              and path.name == f'{case}-attempt-{number}.json', 'ATTEMPT_MARKER_NUMBER')
+        # Historical markers predate configurable limits and retain their two slots.
+        # Changing a candidate or a CLI value must not expand a consumed task budget.
+        need(type(marker.get('attempt_limit', 2)) is int
+             and marker.get('attempt_limit', 2) == ATTEMPT_LIMIT,
+             'NATIVE_ATTEMPT_LIMIT_CHANGED')
         seen.append(number)
-    need(len(seen) <= 2 and len(set(seen)) == len(seen), 'NATIVE_ATTEMPT_BUDGET_EXHAUSTED')
+    need(len(seen) <= ATTEMPT_LIMIT and len(set(seen)) == len(seen),
+         'NATIVE_ATTEMPT_BUDGET_EXHAUSTED')
     need(ATTEMPT_NUMBER not in seen, 'NATIVE_ATTEMPT_SLOT_CONSUMED')
+    need(sorted(seen) == list(range(1, ATTEMPT_NUMBER)), 'NATIVE_ATTEMPT_SEQUENCE')
     return ATTEMPT_DIR / f'{case}-attempt-{ATTEMPT_NUMBER}.json'
 
 
@@ -889,6 +915,7 @@ def validate_w07_closeout(route: dict, w07_publication: dict) -> dict:
     details = closeout.get('evidence')
     required = {'functional', 'collection', 'replay', 'export', 'physical_cleanup'}
     need(type(details) is dict and set(details) == required, 'W07_CLOSEOUT_EVIDENCE_SET')
+    documents = {}
     for name, row in details.items():
         need(type(row) is dict and set(row) in ({'path', 'sha256'}, {'path', 'sha256', 'bytes'}),
              'W07_CLOSEOUT_EVIDENCE_REF')
@@ -898,7 +925,277 @@ def validate_w07_closeout(route: dict, w07_publication: dict) -> dict:
         raw = read_bytes(path, row['sha256'], 32 * 1024**2)
         if 'bytes' in row:
             need(len(raw) == row['bytes'], 'W07_CLOSEOUT_EVIDENCE_SIZE')
+        documents[name] = object_json(raw)
+    validate_w07_closeout_evidence(closeout, route, w07_publication, documents)
     return closeout
+
+
+def same_reference(left, right) -> bool:
+    return (type(left) is dict and type(right) is dict
+            and all(left.get(key) == right.get(key) and type(left.get(key)) is str
+                    for key in ('path', 'sha256')))
+
+
+def validate_w07_privacy_provenance(privacy, route, manifest, signed, group, aggregate_path):
+    """Check the scanner's source/image identity and complete public result fields."""
+    def digest(value):
+        return type(value) is str and re.fullmatch('[0-9a-f]{64}', value) is not None
+
+    scanner = privacy.get('wallet_scanner', {})
+    descriptor_ref = scanner.get('descriptor', {})
+    need(type(descriptor_ref) is dict and type(descriptor_ref.get('path')) is str
+         and digest(descriptor_ref.get('sha256'))
+         and descriptor_ref['sha256'] == scanner.get('descriptor_sha256')
+         and Path(descriptor_ref['path']).is_relative_to(S / 'evidence'),
+         'W07_CLOSEOUT_SCANNER_REFERENCE')
+    raw = read_bytes(Path(descriptor_ref['path']), descriptor_ref['sha256'])
+    need(descriptor_ref.get('bytes') == len(raw), 'W07_CLOSEOUT_SCANNER_REFERENCE')
+    descriptor = object_json(raw)
+    entry = 'privacy_scan_tests::actual_stopped_synthetic_run_wallet_privacy_scan'
+    source_files = ('crates/cec-wallet/src/privacy_scan_tests.rs', 'scripts/cec-dev.py')
+    sources = route.get('source_sha256', {})
+    need(descriptor.get('schema') == 'cec-native-validation-wallet-scanner-freeze-v1'
+         and descriptor.get('status') == 'QUALIFIED_PUBLIC_WALLET_TEST_IMAGE_ACTUAL_SCAN_NOT_RUN'
+         and all(descriptor.get(key) == route[key] for key in
+                 ('source_commit', 'source_tree', 'source_map_sha256'))
+         and descriptor.get('route') == {'path': str(ROUTE_PATH), 'sha256': ROUTE_SHA256}
+         and all(digest(sources.get(name)) for name in source_files)
+         and descriptor.get('source_sha256') == {name: sources[name] for name in source_files}
+         and descriptor.get('qualification_graph') == {
+             'schema': 'cec-w07-w08-combined-qualification-v1',
+             'stage_count': 19, 'scanner_is_graph_stage': False}
+         and scanner.get('scan_entry') == entry
+         and scanner.get('bounded_runner_source_sha256') == sources['scripts/cec-dev.py']
+         and type(scanner.get('cargo_fresh')) is bool
+         and descriptor.get('cargo', {}).get('fresh') is scanner['cargo_fresh'],
+         'W07_CLOSEOUT_SCANNER_SOURCE')
+    image = descriptor.get('image', {})
+    need(type(image.get('path')) is str
+         and Path(image['path']).is_relative_to(R / '.local/native-validation-wallet-scanners')
+         and digest(image.get('sha256')) and image['sha256'] == scanner.get('image_sha256')
+         and type(image.get('bytes')) is int and image['bytes'] > 0,
+         'W07_CLOSEOUT_SCANNER_IMAGE')
+    image_path = Path(image['path'])
+    need(file_sha(image_path, 1024**3) == image['sha256']
+         and image_path.stat().st_size == image['bytes'], 'W07_CLOSEOUT_SCANNER_IMAGE')
+    test_evidence = descriptor.get('test_evidence', {})
+    tests = test_evidence.get('public_test_result', {})
+    expected_runner = {'path': str(R / 'scripts/cec-dev.py'),
+        'sha256': sources['scripts/cec-dev.py'], 'entrypoint': 'bounded_command',
+        'record_schema': 'cec-dev-bounded-command-record-v1'}
+    need(test_evidence.get('scanner_entry') == entry
+         and test_evidence.get('scanner_entry_state') == 'IGNORED_NOT_RUN'
+         and test_evidence.get('runner') == expected_runner
+         and test_evidence.get('result') == 'PASS' and test_evidence.get('exit_code') == 0
+         and test_evidence.get('timed_out_or_interrupted') is False
+         and test_evidence.get('output_limit_exceeded') is False
+         and type(tests.get('passed')) is int and tests['passed'] > 0
+         and tests.get('failed') == 0 and type(tests.get('ignored')) is int and tests['ignored'] >= 1,
+         'W07_CLOSEOUT_SCANNER_QUALIFICATION')
+    hashes = ('core_report_sha256', 'candidate_manifest_sha256', 'candidate_identity_sha256',
+              'combined_export_report_sha256')
+    group_hashes = ('plan_sha256', 'result_sha256', 'command_record_sha256', 'command_log_sha256')
+    result = group.get('scanner_result', {})
+    history = signed.get('verified_history_files_sha256')
+    need(all(digest(privacy.get(key)) for key in hashes)
+         and all(digest(group.get(key)) for key in group_hashes)
+         and type(group.get('result_bytes')) is int and group['result_bytes'] > 0
+         and type(group.get('command_log_bytes')) is int and group['command_log_bytes'] > 0
+         and type(result.get('scanned_files')) is int and result['scanned_files'] > 0
+         and type(result.get('scanned_bytes')) is int and result['scanned_bytes'] > 0
+         and result.get('matched') is False and result.get('history_kind') == 'native_signed_history'
+         and result.get('verified_height') == signed['height']
+         and type(history) is dict and history
+         and all(type(name) is str and name.startswith('verified-history/') and digest(value)
+                 for name, value in history.items())
+         and digest(history.get('verified-history/result.json'))
+         and signed.get('verified_history_file_count') == len(history)
+         and result['scanned_files'] >= len(history)
+         and signed.get('verified_history_map_sha256') == sha(
+             (json.dumps(history, sort_keys=True, indent=2, allow_nan=False) + '\n').encode()),
+         'W07_CLOSEOUT_SCANNER_RESULT')
+    operators = [row.get('operator_id') for row in manifest.get('validators', [])]
+    need(len(operators) == 4 and len(set(operators)) == 4
+         and all(type(name) is str and re.fullmatch(r'v[0-9]{3}', name) for name in operators)
+         and 1 <= signed['height'] <= 4096, 'W07_CLOSEOUT_SCANNER_HISTORY')
+    required_history = {'verified-history/result.json'}
+    for operator in operators:
+        required_history.add(f'verified-history/{operator}-observer.log')
+        for height in range(1, signed['height'] + 1):
+            required_history.update(f'verified-history/{operator}/{kind}-{height}.json'
+                                    for kind in ('block', 'commit'))
+    need(required_history <= set(history), 'W07_CLOSEOUT_SCANNER_HISTORY')
+    # Read the actual bounded command and Rust result retained beside the public
+    # aggregate. No wallet state is opened and the ignored scan is never rerun.
+    directory = aggregate_path.parent
+    run = Path(manifest['canonical_path'])
+    plan_ref = group.get('plan', {})
+    need(type(plan_ref) is dict and type(plan_ref.get('path')) is str
+         and plan_ref.get('sha256') == group['plan_sha256']
+         and Path(plan_ref['path']).is_relative_to(run / 'evidence'),
+         'W07_CLOSEOUT_SCANNER_PLAN')
+    plan_raw = read_bytes(Path(plan_ref['path']), plan_ref['sha256'])
+    need(len(plan_raw) == plan_ref.get('bytes'), 'W07_CLOSEOUT_SCANNER_PLAN')
+    plan = object_json(plan_raw)
+    roster = read_json(run / 'generated-public.json',
+        manifest['immutable_files_sha256']['generated-public.json']).get('wallet_names')
+    need(type(roster) is list and len(roster) == 14
+         and all(type(name) is str for name in roster)
+         and set(roster) == {f'{role}{index:02}' for role in ('s', 'r') for index in range(7)},
+         'W07_CLOSEOUT_SCANNER_PLAN')
+    export_dir = Path(plan.get('export_directory', ''))
+    need(export_dir.is_absolute() and export_dir.parent == S / 'evidence/lab' / privacy['run_id']
+         and plan.get('schema') == 'cec-wallet-privacy-scan-plan-v1'
+         and plan.get('run_directory') == str(run)
+         and plan.get('run_manifest_sha256') == privacy['run_manifest_sha256']
+         and plan.get('export_report_sha256') == privacy['combined_export_report_sha256']
+         and plan.get('history') == {'kind': 'signed', 'height': signed['height'],
+             'directory': str(export_dir / 'verified-history/v000')}
+         and plan.get('output_file') == str(directory / 'all.json')
+         and plan.get('wallets') == [{'wallet_directory': str(run / 'wallets' / name),
+             'keyring_directory': str(run / 'keyrings' / name)} for name in roster],
+         'W07_CLOSEOUT_SCANNER_PLAN')
+    read_bytes(export_dir / 'report.json', privacy['combined_export_report_sha256'], 16 * 1024**2)
+    raw_result = read_bytes(directory / 'all.json', group['result_sha256'])
+    need(len(raw_result) == group['result_bytes'], 'W07_CLOSEOUT_SCANNER_RESULT')
+    result_document = object_json(raw_result)
+    export_path = HERE / 'export.py'
+    need(digest(sources.get('scripts/qualification/native-validation/export.py')),
+         'W07_CLOSEOUT_SCANNER_SOURCE')
+    export_source = read_bytes(export_path, sources['scripts/qualification/native-validation/export.py'])
+    validator = types.ModuleType('cec_smoke_privacy_validator')
+    validator.__file__ = str(export_path)
+    exec(compile(export_source, str(export_path), 'exec'), validator.__dict__)
+    need(validator.scan_result_valid(result_document, run_id=privacy['run_id'],
+         report_sha256=privacy['combined_export_report_sha256'], height=signed['height'],
+         scanned_files=result['scanned_files'], scanned_bytes=result['scanned_bytes'], wallet_count=14),
+         'W07_CLOSEOUT_SCANNER_RESULT')
+    command_path = directory / 'wallet-scan-command-all.json'
+    log_path = directory / 'wallet-scan-command-all.log'
+    command = read_json(command_path, group['command_record_sha256'])
+    need(command.get('command') == [image['path'], '--ignored', '--exact', entry, '--test-threads=1']
+         and command.get('cwd') == str(R) and command.get('timeout_seconds') == 600
+         and command.get('result') == 'PASS' and command.get('exit_code') == 0
+         and command.get('timed_out_or_interrupted') is False
+         and command.get('output_limit_exceeded') is False
+         and command.get('output_limit_bytes') == 64 * 1024**2
+         and command.get('log') == str(log_path)
+         and file_sha(log_path) == group['command_log_sha256']
+         and log_path.stat().st_size == group['command_log_bytes'],
+         'W07_CLOSEOUT_SCANNER_COMMAND')
+
+
+def validate_w07_closeout_evidence(closeout, route, publication_ref, documents):
+    """Join actual producer results, rather than treating hashes as PASS evidence."""
+    refs = closeout['evidence']
+    functional, native = documents['functional'], documents['collection']
+    source = functional.get('source', {})
+    need(functional.get('schema') == 'cec-current-source-native-smoke-result-v1'
+         and functional.get('case') == 'W07'
+         and functional.get('stage_status') == {'initializer': 'PASS', 'preparation': 'PASS', 'native': 'PASS'}
+         and functional.get('functional_status') == 'PASS_NATIVE_PRE_EXPORT'
+         and functional.get('collection_status') == 'PASS', 'W07_CLOSEOUT_FUNCTIONAL_RESULT')
+    need(source.get('commit') == route['source_commit'] and source.get('tree') == route['source_tree']
+         and source.get('source_map_sha256') == route['source_map_sha256']
+         and source.get('operational_map_sha256') == route['source_map_sha256']
+         and source.get('route') == closeout['route'], 'W07_CLOSEOUT_FUNCTIONAL_SOURCE')
+    run_id, name = functional.get('run_id'), functional.get('run_name')
+    need(type(run_id) is str and re.fullmatch('[0-9a-f]{32}', run_id)
+         and type(name) is str and re.fullmatch('[a-z0-9][a-z0-9-]{0,47}', name)
+         and closeout.get('run_id') == run_id and closeout.get('run_name') == name,
+         'W07_CLOSEOUT_RUN_IDENTITY')
+    run = R / '.local/runs' / name
+    directory = run / 'evidence' / ('concurrent-' + name)
+    need(functional.get('private_run') == str(run)
+         and refs['collection']['path'] == str(directory / 'result.json')
+         and same_reference(functional.get('functional', {}).get('native_result'), refs['collection'])
+         and same_reference(refs['replay'], refs['collection']), 'W07_CLOSEOUT_NATIVE_REFERENCE')
+    publication = read_json(Path(publication_ref['path']), publication_ref['sha256'])
+    descriptors = functional.get('descriptors', {})
+    need(same_reference(descriptors.get('publication'), publication_ref)
+         and all(same_reference(descriptors.get(role), publication.get('descriptors', {}).get(filename))
+                 for role, filename in (('driver', 'concurrent-driver-freeze.json'),
+                                        ('network', 'network-build-freeze.json'),
+                                        ('runtime', 'runtime-build-freeze.json'))),
+         'W07_CLOSEOUT_ARTIFACT_REFERENCE')
+    network = read_json(Path(descriptors['network']['path']), descriptors['network']['sha256'])
+    context = {'case': 'W07', 'run': run, 'run_name': name, 'route': route,
+               'descriptor': {'network_descriptor': network},
+               'workload': read_json(W07_WORKLOAD, EXPECTED_INPUTS['W07']['workload'][1])}
+    manifest, manifest_sha = check_initialized_run(context)
+    need(manifest_sha == functional.get('manifest_sha256') and manifest.get('run_id') == run_id
+         and native.get('schema') == 'cec-concurrent-supervisor-v1'
+         and native.get('status') == 'PASS' and native.get('run_id') == run_id
+         and native.get('manifest_sha256') == manifest_sha
+         and native.get('lifecycle_task_io', {}).get('complete') is True
+         and native.get('cleanup_failure_codes') == [], 'W07_CLOSEOUT_COLLECTION_RESULT')
+    recalculated = combine_native_functional(inspect_functional_evidence(
+        context, native, Path(refs['collection']['path']), manifest, manifest_sha), 'PASS')
+    need(recalculated == functional.get('functional')
+         and recalculated['functional_status'] == 'PASS_NATIVE_PRE_EXPORT',
+         'W07_CLOSEOUT_FUNCTIONAL_RECHECK')
+    stopped = read_json(directory / 'closeout.json')
+    need(stopped.get('schema') == 'cec-concurrent-closeout-v1' and stopped.get('status') == 'PASS'
+         and stopped.get('supervisor_result_status') == 'PASS' and stopped.get('run_id') == run_id
+         and stopped.get('result_sha256') == refs['collection']['sha256']
+         and stopped.get('lifecycle_accounting_complete') is True
+         and stopped.get('resource_accounting_disposition') == 'MATCHING_LIFECYCLE_ACCOUNTING'
+         and stopped.get('cgroup_io_mode') == native.get('cgroup_io_mode'),
+         'W07_CLOSEOUT_STOPPED_RESULT')
+    replay = native['verified_replay']
+    privacy = documents['export']
+    need(privacy.get('schema') == 'cec-native-validation-wallet-privacy-export-v1'
+         and privacy.get('status') == 'PASS' and privacy.get('run_id') == run_id
+         and privacy.get('run_manifest_sha256') == manifest_sha and privacy.get('mode') == 'cec'
+         and privacy.get('source_commit') == route['source_commit']
+         and privacy.get('source_tree') == route['source_tree']
+         and privacy.get('source_map_sha256') == route['source_map_sha256']
+         and privacy.get('route_sha256') == ROUTE_SHA256
+         and privacy.get('driver_freeze_sha256') == descriptors['driver']['sha256']
+         and privacy.get('network_freeze_sha256') == descriptors['network']['sha256'],
+         'W07_CLOSEOUT_EXPORT_SOURCE_JOIN')
+    signed = privacy.get('signed_replay', {})
+    scans = privacy.get('wallet_derived_scan', {})
+    groups = scans.get('groups')
+    need(privacy.get('nonwallet_scan') == {'status': 'PASS', 'private_key_scan': 'PASS',
+             'wallet_derived_scan_at_combine': 'NOT_RUN_FOR_THIS_EXPORT'}
+         and privacy.get('wallet_histories_unchanged') is True
+         and privacy.get('private_values_exported') is False
+         and signed.get('status') == 'PASS' and signed.get('validators') == 4
+         and signed.get('verification') == 'VERIFIED_SIGNED_FULL_REPLAY'
+         and signed.get('height') == replay.get('height')
+         and type(signed.get('height')) is int and signed['height'] >= 1
+         and scans.get('status') == 'PASS' and scans.get('required_group_sizes') == [14]
+         and type(groups) is list and len(groups) == 1
+         and groups[0].get('group') == 'all' and groups[0].get('wallet_count') == 14
+         and groups[0].get('status') == 'PASS' and groups[0].get('exit_code') == 0
+         and groups[0].get('timed_out_or_interrupted') is False
+         and groups[0].get('output_limit_exceeded') is False
+         and groups[0].get('scanner_result', {}).get('wallet_histories_unchanged') is True,
+         'W07_CLOSEOUT_EXPORT_PRIVACY_RESULT')
+    validate_w07_privacy_provenance(privacy, route, manifest, signed, groups[0],
+                                  Path(refs['export']['path']))
+    physical = documents['physical_cleanup']
+    checks = physical.get('checks', {})
+    required_checks = {'full_launch_terminal_census_join', 'current_identities_absent',
+        'original_census_closed', 'cleanup_rows_complete', 'waited_children_terminal',
+        'wait4_census_complete', 'remaining_direct_children_empty', 'no_unexpected_adopted_children',
+        'native_daemons_zero_exit_joined', 'barrier_peer_zero_exit_joined', 'forwarders_closed',
+        'namespace_fds_closed', 'namespace_lease_released', 'native_stopped_history_preserved',
+        'daemon_handles_terminal', 'all_three_services_closed', 'exact_cgroup_absent',
+        'zero_swap_before_after'}
+    need(physical.get('schema') == 'cec-native-validation-physical-cleanup-v1'
+         and physical.get('case') == 'W07' and physical.get('status') == 'PASS'
+         and physical.get('source_commit') == route['source_commit'] and physical.get('run_name') == name
+         and same_reference(physical.get('runner_result'), refs['functional'])
+         and same_reference(physical.get('native_result'), refs['collection'])
+         and same_reference(physical.get('readback_source'), {
+             'path': str(R / 'scripts/qualification/native-validation/physical.py'),
+             'sha256': route.get('source_sha256', {}).get('scripts/qualification/native-validation/physical.py')})
+         and physical.get('signing_history_preserved') is True
+         and physical.get('lifecycle_accounting_complete') is True
+         and all(checks.get(key) is True for key in required_checks),
+         'W07_CLOSEOUT_PHYSICAL_RESULT')
 
 
 def preflight(case: str) -> dict:
@@ -1440,6 +1737,13 @@ def validate_w08_hold_release_join(context: dict, result: dict, evidence: Path,
     releases = [row for row in node_events if row.get('kind') == 'RELEASE_REQUEST']
     calls = [row for row in node_events if row.get('kind') == 'PUBLISH_CALL']
     results = [row for row in node_events if row.get('kind') == 'PUBLISH_RESULT']
+    sequences = [row.get('sequence') for row in node_events]
+    need(all(type(sequence) is int and sequence >= 0 for sequence in sequences)
+         and len(set(sequences)) == len(sequences), 'W08_NODE_EVENT_SEQUENCE')
+    releases.sort(key=lambda row: row['sequence'])
+    need([row.get('action') for row in releases] == list(range(1, 7)),
+         'W08_RELEASE_ACTION_ORDER')
+    release_by_action = {row['action']: row for row in releases}
     for label, rows in (('release', releases), ('call', calls), ('result', results)):
         covered = {row.get('action') for row in rows}
         need(set(range(1, 7)).issubset(covered), 'W08_' + label.upper() + '_ACTIONS')
@@ -1457,6 +1761,9 @@ def validate_w08_hold_release_join(context: dict, result: dict, evidence: Path,
              and row['monotonic_ns'] >= ready[action]['target_mono_ns']
              and row['invocation_mono_ns'] >= ready[action]['target_mono_ns'],
              'W08_PUBLICATION_AFTER_HOLD')
+        need(row['sequence'] > release_by_action[action]['sequence']
+             and row['invocation_mono_ns'] >= release_by_action[action]['monotonic_ns'],
+             'W08_PUBLICATION_AFTER_RELEASE')
         key = (action, row.get('tx_id_hex'), row.get('phase_attempt'), row.get('peer_index'),
                row.get('local'), row.get('invocation_mono_ns'))
         need(key not in call_keys, 'W08_DUPLICATE_PUBLICATION_CALL')
@@ -1538,14 +1845,16 @@ def inspect_functional_evidence(context: dict, result: dict, native_result_path:
         try:
             w07 = validate_w07_recovery_join(context, result, evidence, trace_doc,
                 driver if type(driver) is dict else {})
-        except (Refused, OSError, ValueError, TypeError, KeyError, IndexError):
-            w07 = {'joined': False}
+        except (Refused, OSError, ValueError, TypeError, KeyError, IndexError) as error:
+            code = str(error) if isinstance(error, Refused) else 'W07_EVIDENCE_INVALID'
+            w07 = {'joined': False, 'failure_code': code}
     else:
         try:
             w08 = validate_w08_hold_release_join(context, result,
                 evidence, driver if type(driver) is dict else {})
-        except (Refused, OSError, ValueError, TypeError, KeyError, IndexError):
-            w08 = {'joined': False}
+        except (Refused, OSError, ValueError, TypeError, KeyError, IndexError) as error:
+            code = str(error) if isinstance(error, Refused) else 'W08_EVIDENCE_INVALID'
+            w08 = {'joined': False, 'failure_code': code}
     workload_counts_ok = (counts.get('offers_recorded') == 6
         and counts.get('known_logical_submissions') == 6
         and counts.get('final') == 6 and counts.get('checkpointed') == 6
@@ -1636,6 +1945,8 @@ def terminal_result(context: dict, values: dict) -> dict:
 
 
 def consume_attempt(context: dict) -> dict:
+    need(validate_attempt_budget(context['case']) == context['attempt_marker'],
+         'ATTEMPT_MARKER_PATH')
     directory = ATTEMPT_DIR
     if not directory.exists():
         directory.mkdir(mode=0o700)
@@ -1645,6 +1956,7 @@ def consume_attempt(context: dict) -> dict:
          'ATTEMPT_DIRECTORY_PRIVATE_REQUIRED')
     marker = {'schema': 'cec-native-validation-attempt-marker-v1',
         'case': context['case'], 'attempt_number': ATTEMPT_NUMBER,
+        'attempt_limit': ATTEMPT_LIMIT,
         'attempt_consumed_before_initialization': True,
         'run_name': context['run_name'],
         'recorded_utc': dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -1673,6 +1985,7 @@ def run_case(context: dict) -> int:
     attempt = {'schema': 'cec-current-source-smoke-attempt-v1',
         'case': context['case'], 'run_name': context['run_name'],
         'attempt_number': ATTEMPT_NUMBER,
+        'attempt_limit': ATTEMPT_LIMIT,
         'attempt_marker': str(context['attempt_marker']),
         'attempt_consumed_before_initialization': True,
         'recorded_utc': dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -1814,7 +2127,10 @@ def main(argv=None) -> int:
     parser.add_argument('--output', required=True)
     parser.add_argument('--private-output', required=True)
     parser.add_argument('--attempt-dir', required=True)
-    parser.add_argument('--attempt-number', type=int, choices=(1, 2), required=True)
+    parser.add_argument('--attempt-number', type=int, required=True)
+    parser.add_argument('--attempt-limit', type=int, default=2,
+        help='Explicit task-authorized case budget (default 2; ceilings W07=6, W08=4). '
+             'Fixed by the first consumed marker; does not itself grant retry authority.')
     parser.add_argument('--w07-closeout')
     parser.add_argument('--w07-closeout-sha256')
     parser.add_argument('--preflight-only', action='store_true', help='Read-only joins; no initialization or output creation.')
