@@ -4,6 +4,7 @@ import contextlib
 import copy
 import importlib.util
 import io
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -20,6 +21,19 @@ STAGE_SPEC.loader.exec_module(STAGE_RUNNER)
 
 
 class NativeBuildTests(unittest.TestCase):
+    def test_node_public_results_match_their_persisted_json_shape(self):
+        text=('test w08_gate::first ... ok\n'
+              'test w08_gate::second ... ok\n'
+              'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; '
+              '55 filtered out; finished in 0.02s\n')
+        result=BUILD.public_results('node-public',text,{})
+        self.assertEqual(result,json.loads(BUILD.encoded(result)))
+        self.assertEqual(result['summary'],[2,0,0,0,55])
+        for broken in (text.replace('0 ignored','1 ignored'),
+                       text.replace('w08_gate::second','w08_gate::native_entry')):
+            with self.subTest(broken=broken),self.assertRaisesRegex(ValueError,'NODE_PUBLIC_TESTS'):
+                BUILD.public_results('node-public',broken,{})
+
     def test_fixed_graph_keeps_all_nineteen_stages_and_w07_public_rows(self):
         self.assertEqual(len(BUILD.STAGES),19)
         self.assertEqual(len(set(BUILD.STAGES)),19)

@@ -850,7 +850,7 @@ def public_results(name,text,selected,public_fixture=None):
         need(len(summaries)==1 and summaries[0][0]==len(names)>0
              and summaries[0][1:4]==(0,0,0) and len(names)==len(set(names))
              and 'w08_gate::native_entry' not in names,'NODE_PUBLIC_TESTS')
-        return {'passed':len(names),'names':names,'summary':summaries[0]}
+        return {'passed':len(names),'names':names,'summary':list(summaries[0])}
     if name=='examples-public':
         fixture_ref=public_fixture.get('fixture') if type(public_fixture) is dict else None
         census=public_fixture.get('ignored_test_census') if type(public_fixture) is dict else None
