@@ -39,6 +39,7 @@ LIMITS = {'live_pairs_per_forwarder': 64, 'pending_bytes_per_direction': 65536,
 LOCAL = {'checkpoint_interval_ms': 15000, 'proof_workers': 2, 'verification_workers': 1,
          'node_proof_threads': 1, 'collector_workers': 1, 'max_pending': 4,
          'max_per_peer': 4, 'request_timeout_ms': 2000, 'engine_workers': 1}
+W08_LOCAL = {**LOCAL, 'collector_workers': 3}
 ZERO = {'max_bytes': 0, 'current_bytes': 0, 'peak_bytes': 0,
         'events': {'high': 0, 'max': 0, 'fail': 0}}
 REFS = {'initializer', 'initializer_plan', 'freeze_command', 'freeze_producer',
@@ -259,6 +260,13 @@ def is_validation(p):
 
 def is_w08(p):
     return p.get('schema') in (W08_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA)
+
+
+def validate_initializer_plan(p, init_plan):
+    need(init_plan['mode'] == p['mode'] and init_plan['validator_count'] == 4
+         and init_plan['local'] == (W08_LOCAL if is_w08(p) else LOCAL)
+         and (not is_w08(p) or type(init_plan['local']['collector_workers']) is int),
+         'INITIALIZER_PLAN_JOIN')
 
 
 def freeze_argv(p):
@@ -603,6 +611,7 @@ def execute(plan_path, pin):
         if selected_w08:
             need(schedule['schema'] == 'cec-concurrent-load-plan-v4', 'W08_EXPLICIT_WORKLOAD_SELECTION')
             B.validate_w08_node_build(parsed(refs['w08_node_build']), driver, network)
+        validate_initializer_plan(p, init_plan)
         S.private_dir(run)
         with lease(run) as lease_check:
             pristine(run, contract)
@@ -616,14 +625,21 @@ def execute(plan_path, pin):
             def immutable(name, maximum=4*1024**2):
                 return read_json(name, manifest['immutable_files_sha256'][name], maximum)
             generated, request, descriptor = [immutable(n) for n in ('generated-public.json', 'generation-request.json', 'network-descriptor.json')]
-            need(request['plan'] == init_plan and init_plan['mode'] == p['mode']
-                 and init_plan['validator_count'] == 4 and init_plan['local'] == LOCAL, 'INITIALIZER_PLAN_JOIN')
+            need(request['plan'] == init_plan, 'INITIALIZER_PLAN_JOIN')
+            if selected_w08:
+                collectors = manifest.get('resources', {}).get('collector_workers')
+                need(type(collectors) is int and collectors == W08_LOCAL['collector_workers'],
+                     'W08_MANIFEST_COLLECTOR_WORKERS')
             configs, settings = {}, {}
             need([r['operator_id'] for r in manifest['validators']] == ['v000','v001','v002','v003'], 'N4_ROSTER')
             for row in manifest['validators']:
                 role = row['operator_id']; name = f'validators/{role}/node.json'
                 need(row['node_config'] == name, 'NODE_PATH')
                 configs[role] = immutable(name, 1024**2)
+                if selected_w08:
+                    collectors = configs[role].get('collector_workers')
+                    need(type(collectors) is int and collectors == W08_LOCAL['collector_workers'],
+                         'W08_NODE_COLLECTOR_WORKERS')
                 name = f'validators/{role}/comet-home/config/config.toml'
                 settings[role] = tomllib.loads(reads.read(run/name, 1024**2, manifest['immutable_files_sha256'][name], True).decode())
             roster = S.derive_roster(manifest, generated, request, descriptor, configs, settings)

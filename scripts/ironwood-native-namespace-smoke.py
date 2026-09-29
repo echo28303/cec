@@ -38,7 +38,7 @@ PINS = {
     'cec-net-topology.py': '1b4cf72e020f7201b8d086f065336539df1fb3ea1c938f4d69af2022f07b92fb',
     'cec-net-routing.py': '4c430aed5a380acdcdc482ae1a8064b437bafe5eff816813bf9fc40a549418d1',
     'cec-net-exec.py': '8d6c92bbb549c59b3739045389a19418f52b3b03f3d4bd1c320b96d347f4a567',
-    'cec-net-forwarder.py': '71260d5f5645c6fe4533926f85246f960e09defaad222813352ee81d597ebc9e',
+    'cec-net-forwarder.py': 'fae80f72b5948034e75f364b9cced932a529ae9b8ed3cf87a6f9f2f77b30d9ad',
 }
 CANDIDATE = '0e30afedccc3c8f1fd22ecb2d902d11aa2b51d2486a829d6de42c870b68c71e1'
 GUARD = 'ccd6952ddffccb2799f82ff2fea4c289349db2d4a0a1217725351fe97bce6e4a'
@@ -518,6 +518,14 @@ class Line:
         need(time.monotonic() < until, 'CONTROL_SEND_DEADLINE')
 
     def receive(self, seconds=3):
+        return self._receive(seconds, terminal=False)
+
+    def receive_terminal(self, seconds=3):
+        # Only terminal evidence consumers may retain a FAIL frame. Readiness
+        # and control messages continue to reject it before returning.
+        return self._receive(seconds, terminal=True)
+
+    def _receive(self, seconds, *, terminal):
         until = time.monotonic() + remaining(seconds)
         while b'\n' not in self.raw:
             check_logs()
@@ -536,7 +544,7 @@ class Line:
         raw, _, self.raw = self.raw.partition(b'\n')
         self.raw = bytearray(self.raw)
         result = parsed(bytes(raw), MESSAGE_LIMIT)
-        need(type(result) is dict and result.get('status') != 'FAIL', 'CHILD_CONTROL_FAILURE')
+        need(type(result) is dict and (terminal or result.get('status') != 'FAIL'), 'CHILD_CONTROL_FAILURE')
         need(time.monotonic() < until, 'CONTROL_RECEIVE_DEADLINE')
         return result
 
@@ -2829,26 +2837,131 @@ def forwarders_start(before, net_fds, user_fd):
         item = start_exec('forwarder-' + role, net_fds[role], user_fd, argv,
                           PLAN['input']['tool_images']['python']['sha256'], interactive=True)
         result[role] = item
+        item['forwarder_input'] = source
+        item['forwarder_input_sha256'] = sha(raw)
         need(item['line'].receive(10) == {'schema': 'cec-fixed-tcp-forwarder-ready-v1', 'input_sha256': sha(raw),
              'participant': role, 'pid': item['child'].pid, 'namespace': before[role]['namespace'],
              'listeners': 12 if role == 'client' else 14}, 'EXACT_FORWARDER_READY')
     return result
 
 
+def forwarder_terminal(row, role, item):
+    """Authenticate a retained pipe's terminal report without promoting FAIL."""
+    source = item.get('forwarder_input')
+    need(type(source) is dict and source['participant'] == role
+         and source['parent'] == {'pid': os.getpid(), 'start_ticks': process(os.getpid())['start_ticks'],
+                                 'boot_id': PLAN['clock']['boot_id']}
+         and source['plan'] == PLAN['routes']
+         and sha(encoded(source)) == item.get('forwarder_input_sha256'), 'FORWARDER_INPUT_CHANGED')
+    fields = {'schema', 'status', 'error', 'signal_requests', 'duration_ns', 'totals', 'peak_live_pairs',
+              'peak_pending_userspace_bytes', 'kernel_socket_buffer_max', 'routes', 'all_owned_sockets_closed',
+              'payload_logged', 'kernel_interface_bytes', 'scope', 'input_sha256', 'participant', 'context',
+              'namespace', 'swap_before', 'swap_after', 'additional_signal_count', 'external_process_closeout'}
+    need(type(row) is dict and set(row) == fields and row['schema'] == 'cec-fixed-tcp-forwarder-result-v1'
+         and row['status'] in ('STOPPED', 'FAIL') and row['input_sha256'] == item['forwarder_input_sha256']
+         and row['participant'] == role and row['context'] == PLAN['routes']['context']
+         and row['namespace'] == source['namespace'] and row['all_owned_sockets_closed'] is True
+         and row['payload_logged'] is False and row['kernel_interface_bytes'] is None
+         and row['external_process_closeout'] == 'CALLER_REQUIRED'
+         and row['scope'] == ('Forwarded application stream bytes and owned proxy sockets; not kernel TX/RX, '
+                              'unique traffic or delivery/finality evidence.'), 'FORWARDER_STOP_RESULT')
+    limits = source['plan']['limits']
+    for key in ('signal_requests', 'duration_ns', 'additional_signal_count'):
+        need(integer(row[key], 0, 2**64 - 1), 'FORWARDER_TERMINAL_COUNTER')
+    need((row['status'] == 'STOPPED' and row['error'] is None and row['signal_requests'] >= 1)
+         or (row['status'] == 'FAIL' and type(row['error']) is str
+             and re.fullmatch('[A-Z][A-Z0-9_]{0,95}', row['error'])), 'FORWARDER_TERMINAL_STATUS')
+    need(integer(row['peak_live_pairs'], 0, limits['live_pairs_per_forwarder'])
+         and integer(row['peak_pending_userspace_bytes'], 0,
+                     2 * limits['live_pairs_per_forwarder'] * limits['pending_bytes_per_direction'])
+         and type(row['kernel_socket_buffer_max']) is dict
+         and set(row['kernel_socket_buffer_max']) == {'send', 'receive'}
+         and all(integer(n, 0, 1024**2) for n in row['kernel_socket_buffer_max'].values()),
+         'FORWARDER_TERMINAL_COUNTER')
+    counters = set(mod('forwarder').COUNTERS)
+    expected_routes = [{'index': index, **{key: route[key] for key in ('direction', 'service', 'target_operator')}}
+                       for index, route in enumerate(source['plan']['routes']) if route['namespace'] == role]
+    need(type(row['routes']) is list and len(row['routes']) == len(expected_routes), 'FORWARDER_TERMINAL_ROUTES')
+    def checked_counts(value):
+        need(type(value) is dict and set(value) == counters
+             and all(integer(n, 0, 2**64 - 1) for n in value.values()), 'FORWARDER_TERMINAL_COUNTER')
+        need(value['read_bytes'] == value['forwarded_bytes'] + value['discarded_bytes']
+             and value['completed'] <= value['closed_pairs'] <= value['accepted'] <= value['accept_attempts']
+             and value['connected'] <= value['accepted'] and value['peer_rejected'] <= value['accepted'],
+             'FORWARDER_TERMINAL_ACCOUNTING')
+    checked_counts(row['totals'])
+    for expected, actual in zip(expected_routes, row['routes']):
+        need(type(actual) is dict and set(actual) == {*expected, 'counters'}
+             and all(type(actual[key]) is type(value) and actual[key] == value for key, value in expected.items()),
+             'FORWARDER_TERMINAL_ROUTES')
+        checked_counts(actual['counters'])
+    need(all(row['totals'][key] == sum(route['counters'][key] for route in row['routes']) for key in counters)
+         and row['totals']['accept_attempts'] <= limits['accept_attempts_per_forwarder']
+         and row['totals']['read_bytes'] <= limits['forwarded_bytes_per_forwarder'], 'FORWARDER_TERMINAL_ACCOUNTING')
+    for swap in (row['swap_before'], row['swap_after']):
+        if swap is None:
+            need(row['status'] == 'FAIL', 'FORWARDER_TERMINAL_SWAP')
+            continue
+        need(type(swap) is dict and set(swap) == {'max_bytes', 'current_bytes', 'peak_bytes', 'events'}
+             and all(integer(swap[key], 0, 2**64 - 1) for key in ('max_bytes', 'current_bytes'))
+             and (swap['peak_bytes'] is None or integer(swap['peak_bytes'], 0, 2**64 - 1))
+             and type(swap['events']) is dict and set(swap['events']) == {'high', 'max', 'fail'}
+             and all(integer(n, 0, 2**64 - 1) for n in swap['events'].values()), 'FORWARDER_TERMINAL_SWAP')
+        if row['status'] == 'STOPPED':
+            need(swap['max_bytes'] == swap['current_bytes'] == 0 and swap['peak_bytes'] in (None, 0)
+                 and all(n == 0 for n in swap['events'].values()), 'FORWARDER_TERMINAL_SWAP')
+    return row
+
+
 def forwarders_stop(forwarders):
+    """Drain and reap every retained role, preserving authenticated failures."""
     until = time.monotonic() + remaining(6, True)
-    for item in forwarders.values():
-        owned_identity(item, True)
-    for item in forwarders.values():
-        send_signal(item, signal.SIGTERM)
-    rows = {}
+    rows, errors, owned = {}, [], []
+    def attempt(action):
+        try:
+            return action()
+        except BaseException as error:
+            errors.append(error)
+            return None
     for role, item in forwarders.items():
-        row = item['line'].receive(max(0.001, until - time.monotonic()))
-        need(row['schema'] == 'cec-fixed-tcp-forwarder-result-v1' and row['status'] == 'STOPPED'
-             and row['error'] is None and row['all_owned_sockets_closed'] is True
-             and row['participant'] == role and row['context'] == PLAN['routes']['context'], 'FORWARDER_STOP_RESULT')
-        need(reap(item, until) == 0, 'FORWARDER_EXIT_NOT_ZERO')
-        rows[role] = row  # Reconnect/refusal/discard counters are retained, never assumed zero.
+        def check(item=item, role=role):
+            need(any(retained is item for retained in OWNED) and item['record']['label'] == 'forwarder-' + role,
+                 'FORWARDER_RETAINED_CHILD_REQUIRED')
+            return owned_identity(item)
+        actual = attempt(check)
+        if actual is not None:
+            owned.append((role, item))
+            def context(item=item, actual=actual):
+                if actual['state'] in ('Z', 'X'):
+                    raise Failure('OWNED_CHILD_NOT_LIVE')
+                need(namespaces(item['child'].pid) == item['forwarder_input']['namespace'], 'FORWARDER_NAMESPACE_CHANGED')
+                image = os.stat(f'/proc/{item["child"].pid}/exe')
+                pinned = item['record']['held_interpreter_image']
+                need((image.st_dev, image.st_ino) == (pinned['device'], pinned['inode']), 'FORWARDER_IMAGE_CHANGED')
+            attempt(context)
+    # A broken role never prevents the other retained roles receiving STOP.
+    for role, item in owned:
+        attempt(lambda item=item: send_signal(item, signal.SIGTERM))
+    for role, item in owned:
+        def drain(role=role, item=item):
+            row = item['line'].receive_terminal(max(0.001, until - time.monotonic()))
+            rows[role] = forwarder_terminal(row, role, item)
+            if row['status'] == 'FAIL':
+                errors.append(Failure('FORWARDER_TERMINAL_FAILURE'))
+        attempt(drain)
+        def finish(item=item, role=role):
+            code = reap(item, until)
+            if role in rows:
+                need(code == (0 if rows[role]['status'] == 'STOPPED' else 1), 'FORWARDER_EXIT_NOT_ZERO')
+        if attempt(finish) is None and not item['record']['reaped']:
+            # A frame timeout or a hung producer must still close this exact
+            # handle. Never retry a consumed descriptor or select a PID anew.
+            attempt(lambda item=item: send_signal(item, signal.SIGKILL))
+            attempt(lambda item=item: reap(item, time.monotonic() + remaining(1, True)))
+    if errors:
+        primary = errors[0]
+        primary.forwarder_evidence = rows
+        raise primary
     return rows
 
 
@@ -2960,6 +3073,8 @@ def coordinator():
                 need(reap(item, time.monotonic() + remaining(3)) == 0, 'HOLDER_EXIT')
             body_pass = True
         except BaseException as error:
+            if type(getattr(error, 'forwarder_evidence', None)) is dict:
+                result['forwarders'] = error.forwarder_evidence
             result['failure_codes'].append(failure_code(error))
         finally:
             begin_cleanup()

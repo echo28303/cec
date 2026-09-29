@@ -355,10 +355,11 @@ class W07CleanupCases(unittest.TestCase):
         begin = raw.index(b'class W07DaemonCleanup:')
         end = raw.index(b'def all_snapshots(holders):', begin)
         prior = raw[:begin] + raw[end:]
-        # The reviewed successor adds only the source-pinned W07 socket peer
-        # to the concurrent source census; cleanup behavior is unchanged.
+        # The reviewed C11 successor adds authenticated forwarder terminal
+        # evidence and per-role drain/reap. The W07 cleanup class is unchanged;
+        # its lifecycle assertions above remain the behavior contract.
         self.assertEqual(hashlib.sha256(prior).hexdigest(),
-                         'a625e0c0111b144e674bacc0928afaebb76abfa707255d9d7b4648c1a67d201f')
+                         '9529bb40c00217f4d5b1685ddb331d40b77f86a2026765edcf30b3bfccaecea9')
 
     def test_unplanned_original_v003_zero_exit_before_arm_is_incomplete(self):
         for kind in ('engine', 'node'):

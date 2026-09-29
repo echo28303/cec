@@ -348,6 +348,46 @@ def w07_closeout_fixture(root, recovery=None):
 
 
 class SmokeGateTests(unittest.TestCase):
+    def test_cases_select_separate_hash_pinned_initializer_sources(self):
+        w07, _, w07_ref, _ = S.validate_input_case('W07')
+        w08, workload, w08_ref, _ = S.validate_input_case('W08')
+        self.assertEqual(w07['local']['collector_workers'], 1)
+        self.assertEqual(w08['local']['collector_workers'], 3)
+        self.assertNotEqual(w07_ref['path'], w08_ref['path'])
+        self.assertEqual(w07_ref['sha256'],
+            '3c61505cdfe2d152fb1e435a8f60c9ae5cf9f5d3d9e0cda264eb697536616ccd')
+        self.assertEqual(Path(w08_ref['path']).read_bytes(), S.W08_INIT.read_bytes())
+        self.assertEqual(Path(w08_ref['path']).stat().st_mode & 0o777, 0o400)
+        ordinary = copy.deepcopy(w08)
+        ordinary['local']['collector_workers'] = 1
+        self.assertEqual(ordinary, w07)
+        self.assertEqual(workload['release_policy']['slot_capacity'], 3)
+        self.assertEqual(workload['release_policy']['hold_ms'], 30000)
+        self.assertEqual(workload['release_policy']['action_cutoff_seconds'], 120)
+        images = {role: {'path': '/public/' + role} for role in
+                  ('generator', 'node', 'wallet', 'engine', 'helper')}
+        context = {'descriptor': {'network_descriptor': {'binaries': images}},
+            'run_name': 'public-w08', 'run': Path('/public/run'),
+            'initializer_ref': w08_ref, 'guard_candidate': {'path': '/public/guard.json'}}
+        argv = S.initializer_command(context, Path('/public/receipt.json'))
+        self.assertEqual(argv[argv.index('--input') + 1], w08_ref['path'])
+
+    def test_smoke_input_contract_rejects_wrong_collector_count(self):
+        real_reader = S.read_json
+        for case, wrong in (('W07', 3), ('W08', 1), ('W08', True)):
+            selected = S.EXPECTED_INPUTS[case]['initializer'][0]
+            def wrong_initializer(path, *args, **kwargs):
+                value = real_reader(path, *args, **kwargs)
+                if path == selected:
+                    value['local']['collector_workers'] = wrong
+                return value
+            # The real public byte/source joins run first; this isolates the
+            # independent fixed resource contract after its pinned reader.
+            with self.subTest(case=case, wrong=wrong), \
+                 patch.object(S, 'read_json', side_effect=wrong_initializer), \
+                 self.assertRaisesRegex(S.Refused, '^CEC_INITIALIZER_COLLECTOR_WORKERS$'):
+                S.validate_input_case(case)
+
     def check_closeout(self, fixture):
         with patch.multiple(S, R=fixture['root'], S=fixture['support'],
                 ROUTE_PATH=fixture['route_path'], ROUTE_SHA256=fixture['route_sha256'],

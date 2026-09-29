@@ -537,5 +537,37 @@ class Transport(RamOnly):
         self.assertIsNone(json.loads(raw)['kernel_interface_bytes'])
 
 
+class TerminalSerialization(unittest.TestCase):
+    """Direct public component checks; no namespace or resource service needed."""
+    def test_failed_transport_keeps_validated_binding_and_actual_counters(self):
+        ticks = [1.0]
+        route = F.Route(0, 'egress', 'api', 'v000', ('127.0.0.1', 22000),
+                        ('127.0.0.1', 22001), '127.0.0.1', ('127.0.0.1',))
+        pump = F.Forwarder([route], plan_inputs()[2], 2.0, clock=lambda: ticks[0])
+        ticks[0] = 2.0
+        with self.assertRaisesRegex(F.ForwarderFailure, '^WORK_DEADLINE$'):
+            pump.step(0)
+        binding = {'input_sha256': 'ab' * 32, 'participant': 'client',
+                   'context': plan_inputs()[0], 'namespace': {'net': 1, 'user': 2}}
+        raw = F.terminal_output(pump.result(), binding, None, None, 0)
+        value = json.loads(raw)
+        self.assertEqual(value['status'], 'FAIL')
+        self.assertEqual(value['error'], 'WORK_DEADLINE')
+        for key, expected in binding.items():
+            self.assertEqual(value[key], expected)
+        self.assertEqual(value['totals'], pump.totals)
+        self.assertTrue(value['all_owned_sockets_closed'])
+        self.assertIsNone(value['swap_after'])
+        self.assertLessEqual(len(raw), F.MAX_OUTPUT)
+
+    def test_unvalidated_startup_has_no_asserted_binding(self):
+        value = json.loads(F.terminal_output({'schema': 'cec-fixed-tcp-forwarder-result-v1',
+                                             'status': 'FAIL', 'error': 'COMMAND_ARGUMENTS'},
+                                            None, None, None, 0))
+        self.assertNotIn('context', value)
+        self.assertNotIn('input_sha256', value)
+        self.assertEqual(value['error'], 'COMMAND_ARGUMENTS')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

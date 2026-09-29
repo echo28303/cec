@@ -28,7 +28,53 @@ def load(name, relative):
 
 F = load('w08_w07_existing_fixture', 'crates/cec-lab/tests/w07_preparation_contract.py')
 B = F.B
+SMOKES = load('w08_native_smoke_inputs', 'scripts/qualification/native-validation/smokes.py')
 WORKLOAD = json.loads((ROOT / 'crates/cec-lab/tests/w08_workload.json').read_text())
+
+
+def persist_initializer(fixture, initializer, *, manifest_collectors=None, node_collectors=None):
+    """Real persisted public joins; no initializer or native image is executed."""
+    initializer = copy.deepcopy(initializer)
+    initializer['mode'] = fixture.p['mode']
+    fixture.reference('initializer_plan', initializer)
+    run = Path(fixture.p['run'])
+    request = run / 'generation-request.json'
+    request.write_bytes(F.P.encoded({'plan': initializer}))
+    manifest_path = run / 'manifest.json'
+    manifest = F.P.parsed(manifest_path.read_bytes())
+    manifest['resources'] = dict(initializer['local'])
+    if manifest_collectors is not None:
+        manifest['resources']['collector_workers'] = manifest_collectors
+    manifest['immutable_files_sha256']['generation-request.json'] = F.P.sha(request.read_bytes())
+    for row in manifest['validators']:
+        node_path = run / row['node_config']
+        node = F.P.parsed(node_path.read_bytes())
+        node['collector_workers'] = (initializer['local']['collector_workers']
+                                     if node_collectors is None else node_collectors)
+        node_path.write_bytes(F.P.encoded(node))
+        manifest['immutable_files_sha256'][row['node_config']] = F.P.sha(node_path.read_bytes())
+    manifest_path.write_bytes(F.P.encoded(manifest))
+    fixture.p['manifest_sha256'] = F.P.sha(manifest_path.read_bytes())
+    (run / 'processes.json').write_bytes(F.P.encoded({'run_id': fixture.p['run_id'],
+        'manifest_sha256': fixture.p['manifest_sha256'], 'processes': []}))
+    fixture.job.write_bytes(F.P.encoded(fixture.p))
+
+
+def select_w08_fixture(fixture):
+    runtime, _ = F.P.load_runtime(None, fixture.p)
+    runtime.W08_SCHEMA = F.K.W08_SCHEMA
+    # Image qualification remains an explicit inert double in this existing
+    # public fixture. The selector, persisted resource joins and preparer run.
+    calls = []
+    runtime.B.validate_w08_node_build = lambda *args: calls.append(args)
+    fixture.p['schema'] = F.P.W08_PLAN_SCHEMA
+    node = Path(fixture.p['references']['driver_freeze']['path']).with_name('node-test.json')
+    node.write_bytes(F.P.encoded({'public_fixture_only': True}))
+    fixture.p['references']['w08_node_build'] = {'path': str(node), 'sha256': F.P.sha(node.read_bytes())}
+    fixture.reference('workload', WORKLOAD)
+    initializer, _, _, _ = SMOKES.validate_input_case('W08')
+    persist_initializer(fixture, initializer)
+    return calls
 
 
 def plan(kind='real_wallet'):
@@ -118,23 +164,40 @@ class W08Contract(unittest.TestCase):
         for mode in ('cec', 'bft-control'):
             for kind in ('real_wallet', 'consensus_only'):
                 with self.subTest(mode=mode, kind=kind), fixture.fixture('W01', kind, mode) as f:
-                    runtime, _ = F.P.load_runtime(None, f.p)
-                    runtime.W08_SCHEMA = F.K.W08_SCHEMA
-                    # Existing structural fixture isolates real image qualification;
-                    # node metadata forwarding is checked here without granting it.
-                    calls = []
-                    runtime.B.validate_w08_node_build = lambda *args: calls.append(args)
-                    f.p['schema'] = F.P.W08_PLAN_SCHEMA
-                    node = Path(f.p['references']['driver_freeze']['path']).with_name('node-test.json')
-                    node.write_bytes(F.P.encoded({'public_fixture_only': True}))
-                    f.p['references']['w08_node_build'] = {'path': str(node), 'sha256': F.P.sha(node.read_bytes())}
-                    f.reference('workload', WORKLOAD)
+                    calls = select_w08_fixture(f)
                     value = fixture.execute(f)
                     self.assertEqual(value['schema'], F.K.W08_SCHEMA)
                     self.assertEqual(value['workload_id'], 'W08')
                     self.assertEqual(value['w08_node_build'], f.p['references']['w08_node_build'])
                     self.assertEqual(len(calls), 1)
                     self.assertEqual(calls[0][0], {'public_fixture_only': True})
+                    run = Path(f.p['run'])
+                    manifest = F.P.parsed((run / 'manifest.json').read_bytes())
+                    self.assertEqual(manifest['resources']['collector_workers'], 3)
+                    self.assertTrue(all(F.P.parsed((run / row['node_config']).read_bytes())[
+                        'collector_workers'] == 3 for row in manifest['validators']))
+
+    def test_selected_w08_refuses_worker_mismatches_before_publish(self):
+        fixture = F.SelectedPreparation()
+        for mode in ('cec', 'bft-control'):
+            for kind in ('real_wallet', 'consensus_only'):
+                for defect, code in (('initializer', 'INITIALIZER_PLAN_JOIN'),
+                                     ('manifest', 'W08_MANIFEST_COLLECTOR_WORKERS'),
+                                     ('node', 'W08_NODE_COLLECTOR_WORKERS')):
+                    with self.subTest(mode=mode, kind=kind, defect=defect), \
+                         fixture.fixture('W01', kind, mode) as f:
+                        select_w08_fixture(f)
+                        init = F.P.parsed(Path(f.p['references']['initializer_plan']['path']).read_bytes())
+                        if defect == 'initializer':
+                            init['local']['collector_workers'] = 1
+                        persist_initializer(f, init,
+                            manifest_collectors=1 if defect == 'manifest' else None,
+                            node_collectors=1 if defect == 'node' else None)
+                        with self.assertRaisesRegex(F.P.Refused, '^' + code + '$'):
+                            F.P.execute(f.job, F.P.sha(f.job.read_bytes()))
+                        self.assertFalse(Path(f.p['prepared_output']).exists())
+                        self.assertFalse(Path(f.p['destination']).exists())
+                        self.assertFalse((Path(f.p['run']) / 'namespace-routes.json').exists())
 
     def test_standalone_std_release_state(self):
         rustc = shutil.which('rustc')

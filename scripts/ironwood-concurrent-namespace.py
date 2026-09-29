@@ -25,7 +25,7 @@ import time
 import types
 
 SELF = Path(__file__).resolve()
-BASE_SHA = '53807568712d457982dc1dec41ea05d6f419c7a7d7160f4b31d73f20cb0c9fba'
+BASE_SHA = 'd16e860ae98c569228dc139624b50a2949605922efdaa653899b5962773bfd42'
 PINS = {
     'cec-w07-barrier-peer.py': '9a1f0756e46fef90693ae243587bfe9ce5957d052f83fd22f17cae2afe088151',
     # Reviewed f7140e8 component; native freezes remain separately required.
@@ -312,6 +312,16 @@ def close_descriptors(descriptors, errors):
             complete = False
             errors.append('NAMESPACE_DESCRIPTOR_CLOSE_FAILED')
     return complete
+
+
+def forwarders_closeout(result, forwarders):
+    """Publish authenticated partial terminal evidence before propagating failure."""
+    try:
+        result['forwarders'] = S.forwarders_stop(forwarders)
+    except BaseException as error:
+        if type(getattr(error, 'forwarder_evidence', None)) is dict:
+            result['forwarders'] = error.forwarder_evidence
+        raise
 
 
 def topology(holders, descriptors):
@@ -1223,7 +1233,7 @@ def execute(value, accounting):
                                 result['w08_node_closeout'] = B.w08_gate_closeout(run.path, w08_runtime.gate_pin)
                         attempt(stop_native)
                     if forwarders:
-                        result['forwarders'] = attempt(lambda: S.forwarders_stop(forwarders))
+                        attempt(lambda: forwarders_closeout(result, forwarders))
                     if len(holders) == 5 and native_stopped:
                         def finish_topology():
                             after = offloads_all(holders)
@@ -1437,7 +1447,7 @@ def execute_positive_runtime(value, accounting, modules):
                         attempt(helper_launch.close)
                     attempt(lambda: os.sched_setaffinity(0, B.ALL_CPUS))
                     if forwarders:
-                        result['forwarders'] = attempt(lambda: S.forwarders_stop(forwarders))
+                        attempt(lambda: forwarders_closeout(result, forwarders))
                     if len(holders) == 5 and native_stopped and before_offloads is not None:
                         def finish_topology():
                             after = offloads_all(holders)

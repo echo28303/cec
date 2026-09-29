@@ -221,9 +221,20 @@ W08 keeps one warmup and six measured actions, 10,000 ms spacing, a 60,000 ms
 offered interval and 120-second drain. Its unchanged release policy has capacity
 3, a 30,000 ms hold, a 120-second action cutoff and action-index release order;
 retries retain their original bytes and target. Its v4 setup records seven
-initial independent-recipient checks. Require actual hold/release observations,
+initial independent-recipient checks. The separately pinned W08 initializer uses
+three collector workers to serve its three held acquisition slots; the W07
+initializer retains one worker. Preflight and preparation check the selected
+initializer and the resulting manifest and node configurations. Require actual
+hold/release observations,
 complete declared outcomes, recipient/signed-history verification, export and
 teardown. This instrumented-node smoke makes no production-performance claim.
+
+Forwarder teardown reads each retained child's authenticated terminal frame,
+including a fixed failure code and actual counters after an early exit. It still
+signals and reaps the other owned roles and preserves an earlier primary error.
+A retained `FAIL` frame is diagnostic evidence; successful smoke and physical
+closeout still require every forwarder to report `STOPPED` with no error. Missing,
+foreign, malformed or incomplete terminal evidence cannot establish acceptance.
 
 Final W08 closeout uses the same `cec-native-validation-smoke-closeout-v1`
 schema and five status/reference fields, with `case: W08`, its actual run

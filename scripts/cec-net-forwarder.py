@@ -713,11 +713,21 @@ def input_contract(raw, expected_hash, routing):
     return value, routes
 
 
+def terminal_output(result, binding, before, after, additional_signals):
+    """Serialize fixed diagnostics with the already validated input binding."""
+    value = dict(result)
+    if binding is not None:
+        value.update(binding)
+    value.update(swap_before=before, swap_after=after, additional_signal_count=additional_signals,
+                 external_process_closeout='CALLER_REQUIRED')
+    return encoded(value)
+
+
 def main():
     os.umask(0o077)
     started, forwarder = time.monotonic(), None
     result = {'schema': 'cec-fixed-tcp-forwarder-result-v1', 'status': 'FAIL', 'error': None}
-    before = after = None
+    before = after = binding = None
     pending_signals = []
     additional_signals = 0
 
@@ -740,6 +750,8 @@ def main():
         routing = routing_module()
         raw = file_bytes(input_path.absolute(), MAX_JSON, True)
         value, routes = input_contract(raw, input_sha256, routing)
+        binding = {'input_sha256': input_sha256, 'participant': value['participant'],
+                   'context': value['plan']['context'], 'namespace': value['namespace']}
         until = started + value['work_seconds']
         parent_identity(value['parent'])
         before = checked_resources(value['resources'])
@@ -774,8 +786,6 @@ def main():
         after = checked_resources(value['resources'])
         need(after['events'] == before['events'], 'SWAP_EVENTS_CHANGED')
         result = forwarder.result()
-        result.update(input_sha256=input_sha256, participant=value['participant'],
-                      context=value['plan']['context'], namespace=value['namespace'])
     except BaseException as error:
         code = str(error) if type(error) is ForwarderFailure else 'FORWARDER_INTERNAL_FAILURE'
         if forwarder is not None:
@@ -786,9 +796,7 @@ def main():
     finally:
         if forwarder is not None:
             forwarder.close()
-        result.update(swap_before=before, swap_after=after, additional_signal_count=additional_signals,
-                      external_process_closeout='CALLER_REQUIRED')
-        print(encoded(result).decode(), end='', flush=True)
+        print(terminal_output(result, binding, before, after, additional_signals).decode(), end='', flush=True)
     return 0 if result['status'] == 'STOPPED' else 1
 
 

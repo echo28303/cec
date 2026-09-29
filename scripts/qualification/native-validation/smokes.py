@@ -39,7 +39,7 @@ PUBLISH_RECEIPT = None
 GUARD = None
 W07_INIT = INPUTS / 'cec-initializer-plan.json'
 W07_WORKLOAD = INPUTS / 'w07-slot-41-workload.json'
-W08_INIT = INPUTS / 'cec-initializer-plan.json'
+W08_INIT = INPUTS / 'w08-initializer-plan.json'
 W08_WORKLOAD = INPUTS / 'w08-delayed-publication-workload.json'
 ROUTE_PATH = None
 ROUTE_SHA256 = None
@@ -61,7 +61,7 @@ EXPECTED_INPUTS = {
         'workload': (W07_WORKLOAD, 'e35cf0a30142fff16894eb508a3a77433a5cf37a30b8c621287acc90600bcc84'),
     },
     'W08': {
-        'initializer': (W08_INIT, '3c61505cdfe2d152fb1e435a8f60c9ae5cf9f5d3d9e0cda264eb697536616ccd'),
+        'initializer': (W08_INIT, '877931660117f89b820f30c67c8ba84bced26cf2ff410f2d024038c4b19a5847'),
         'workload': (W08_WORKLOAD, 'e6baffc77c22fa23412fd40d63099e70b71897fc2e4d09938601fbe1f2083bd3'),
     },
 }
@@ -518,10 +518,11 @@ def validate_input_case(case: str) -> tuple[dict, dict, dict, dict]:
          'PUBLIC_INPUT_SOURCE_SCHEMA')
     rows = sources.get('inputs')
     need(type(rows) is dict and set(rows) == {
-        'cec-initializer-plan.json', 'w07-slot-41-workload.json',
+        'cec-initializer-plan.json', 'w08-initializer-plan.json', 'w07-slot-41-workload.json',
         'w08-delayed-publication-workload.json'}, 'PUBLIC_INPUT_SOURCE_SET')
     selected_workload = 'w07-slot-41-workload.json' if case == 'W07' else 'w08-delayed-publication-workload.json'
-    for name, path in [('cec-initializer-plan.json', W07_INIT), (selected_workload, spec['workload'][0])]:
+    selected_initializer = 'cec-initializer-plan.json' if case == 'W07' else 'w08-initializer-plan.json'
+    for name, path in [(selected_initializer, spec['initializer'][0]), (selected_workload, spec['workload'][0])]:
         raw = read_bytes(path, rows[name].get('sha256'))
         support_rel = Path(rows[name].get('support_path', ''))
         need(not support_rel.is_absolute() and '..' not in support_rel.parts,
@@ -555,7 +556,7 @@ def validate_input_case(case: str) -> tuple[dict, dict, dict, dict]:
               'sha256': spec['initializer'][1]}, 'W07_QUEUE_INITIALIZER')
     init_path, init_sha = spec['initializer']
     workload_path, workload_sha = spec['workload']
-    init_source = S / sources['inputs']['cec-initializer-plan.json']['support_path']
+    init_source = S / sources['inputs'][selected_initializer]['support_path']
     workload_source = S / sources['inputs'][selected_workload]['support_path']
     need(init_source.is_relative_to(S / 'evidence') and init_source.resolve(strict=True) == init_source
          and workload_source.is_relative_to(S / 'evidence') and workload_source.resolve(strict=True) == workload_source,
@@ -565,6 +566,9 @@ def validate_input_case(case: str) -> tuple[dict, dict, dict, dict]:
     need(init.get('schema') == 'cec-lab-plan-v0' and init.get('mode') == 'cec'
          and init.get('validator_count') == 4 and init.get('fixed_fee_atomic') == '1',
          'CEC_INITIALIZER_CONTRACT')
+    collectors = init.get('local', {}).get('collector_workers')
+    need(type(collectors) is int and collectors == (3 if case == 'W08' else 1),
+         'CEC_INITIALIZER_COLLECTOR_WORKERS')
     aliases = sorted(row.get('name') for row in init.get('wallets', []) if type(row) is dict)
     expected_aliases = [f'{side}{index:02}' for side in ('r', 's') for index in range(7)]
     need(aliases == expected_aliases and len(set(aliases)) == 14, 'CEC_INITIALIZER_WALLETS')
@@ -1396,6 +1400,7 @@ def preflight_plan_shape(context: dict):
             need(closed.get('command') == expected_freeze, 'PREPARER_FREEZE_COMMAND_JOIN')
             build, driver, network, workload = [module.parsed(refs[key]) for key in
                 ('build_freeze', 'driver_freeze', 'network_freeze', 'workload')]
+            module.validate_initializer_plan(plan, module.parsed(refs['initializer_plan']))
             controller, loaded_contract = module.load_runtime(reads, plan)
             need(loaded_contract is not None, 'PREPARER_RUNTIME_CONTRACT')
             B = controller.B

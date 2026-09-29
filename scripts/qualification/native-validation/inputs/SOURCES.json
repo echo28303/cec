@@ -24,6 +24,12 @@
       "sha256": "e6baffc77c22fa23412fd40d63099e70b71897fc2e4d09938601fbe1f2083bd3",
       "support_path": "evidence/q09-w08-preparation-luna-20260927/w08_workload.json",
       "support_sha256": "e6baffc77c22fa23412fd40d63099e70b71897fc2e4d09938601fbe1f2083bd3"
+    },
+    "w08-initializer-plan.json": {
+      "declaration": "W08 uses three genuine collector workers for its three measured acquisition slots; all other initializer fields match the retained W07 input.",
+      "sha256": "877931660117f89b820f30c67c8ba84bced26cf2ff410f2d024038c4b19a5847",
+      "support_path": "evidence/native-validation-continuation-20260929/w08-initializer-plan.json",
+      "support_sha256": "877931660117f89b820f30c67c8ba84bced26cf2ff410f2d024038c4b19a5847"
     }
   },
   "schema": "cec-native-validation-public-input-sources-v1",

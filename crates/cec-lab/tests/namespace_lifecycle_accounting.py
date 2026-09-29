@@ -43,7 +43,7 @@ def until(check, seconds=3):
 
 
 class PublicJoin:
-    def __init__(self, directory):
+    def __init__(self, directory, *, component_cgroup=None):
         self.directory = directory
         self.A = load('join_accounting', ROOT / 'scripts/cec-bench-concurrent.py')
         self.S = load('join_namespace', ROOT / 'scripts/ironwood-native-namespace-smoke.py')
@@ -63,7 +63,10 @@ class PublicJoin:
         self.S.REPO, self.S.DIRECTORY = ROOT, directory
         self.S.MODULES = {'cec-net-exec.py': self.E}
         deadline = time.monotonic_ns() + 20 * 10**9
-        self.S.PLAN = {'clock': self.S.clock(), 'resources': {'cgroup': self.E.cgroup()},
+        # Ordinary public-process components may bind their actual current
+        # cgroup; the existing service fixtures keep the strict service reader.
+        group = self.E.cgroup() if component_cgroup is None else component_cgroup
+        self.S.PLAN = {'clock': self.S.clock(), 'resources': {'cgroup': group},
                        'work_deadline_ns': deadline, 'stop_deadline_ns': deadline + 10 * 10**9}
         self.S.install_signals()
         self.serial = 0

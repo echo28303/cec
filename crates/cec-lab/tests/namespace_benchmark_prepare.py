@@ -35,6 +35,21 @@ def command_evidence():
 
 
 class Preparation(unittest.TestCase):
+    def test_explicit_w08_initializer_resources_and_ordinary_unchanged(self):
+        for schema in ('cec-namespace-benchmark-preparation-plan-v1', P.VALIDATION_PLAN_SCHEMA,
+                       P.W08_PLAN_SCHEMA, P.VALIDATION_W08_PLAN_SCHEMA):
+            p = plan(); p['schema'] = schema
+            expected = P.W08_LOCAL if P.is_w08(p) else P.LOCAL
+            init = {'mode': p['mode'], 'validator_count': 4, 'local': dict(expected)}
+            P.validate_initializer_plan(p, init)
+            self.assertEqual(expected['collector_workers'], 3 if P.is_w08(p) else 1)
+            other = copy.deepcopy(init)
+            other['local']['collector_workers'] = 1 if P.is_w08(p) else 3
+            with self.subTest(schema=schema), self.assertRaisesRegex(P.Refused, '^INITIALIZER_PLAN_JOIN$'):
+                P.validate_initializer_plan(p, other)
+        ordinary = dict(P.W08_LOCAL); ordinary['collector_workers'] = 1
+        self.assertEqual(ordinary, P.LOCAL)
+
     def test_live_resource_guard_still_refuses_an_unowned_group(self):
         with patch.object(Path, 'read_text', return_value='0::/ordinary-development\n'):
             with self.assertRaisesRegex(P.Refused, 'CEC_CGROUP'):
@@ -235,7 +250,7 @@ class StructuralComposition(unittest.TestCase):
         files={'generated-public.json':{},'generation-request.json':{'plan':init_plan},'network-descriptor.json':{}}
         rows=[]
         for role in ['v000','v001','v002','v003']:
-            name=f'validators/{role}/node.json';files[name]={};rows.append({'operator_id':role,'node_config':name})
+            name=f'validators/{role}/node.json';files[name]={'collector_workers': 1};rows.append({'operator_id':role,'node_config':name})
         immutable={k:write(run/k,P.encoded(v)) for k,v in files.items()}
         for role in ['v000','v001','v002','v003']:
             name=f'validators/{role}/comet-home/config/config.toml';immutable[name]=write(run/name,b'x = 1\n')
@@ -245,7 +260,7 @@ class StructuralComposition(unittest.TestCase):
         write(run/'logs/profile-identity.log',profile_raw)
         manifest={'run_id':p['run_id'],'mode':'cec','canonical_path':str(run),'sentinel_sha256':sentinel_sha,
                   'config_hash_hex':'5'*64,'engine_genesis_sha256':'6'*64,'immutable_files_sha256':immutable,
-                  'validators':rows,'commands':[{'log_sha256':P.sha(profile_raw),'exit_code':0}],
+                  'validators':rows,'resources':dict(P.LOCAL),'commands':[{'log_sha256':P.sha(profile_raw),'exit_code':0}],
                   'binaries':{k:{'file':'bin/'+v,'sha256':'1'*64} for k,v in names.items()}}
         # The genuine initializer carries eight run images, including scenario;
         # the measured network descriptor deliberately contains only seven.
