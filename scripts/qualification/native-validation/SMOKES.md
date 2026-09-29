@@ -224,7 +224,9 @@ retries retain their original bytes and target. Its v4 setup records seven
 initial independent-recipient checks. The separately pinned W08 initializer uses
 three collector workers to serve its three held acquisition slots; the W07
 initializer retains one worker. Preflight and preparation check the selected
-initializer and the resulting manifest and node configurations. Require actual
+initializer and the resulting manifest and node configurations. The selected
+W08 runtime requires those same three workers; ordinary and W07 runtime resource
+checks retain one. Require actual
 hold/release observations,
 complete declared outcomes, recipient/signed-history verification, export and
 teardown. This instrumented-node smoke makes no production-performance claim.

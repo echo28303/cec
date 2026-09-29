@@ -2205,6 +2205,39 @@ exec(program)
 
 
 class OwnershipLease(Fixtures):
+    def test_persisted_initializer_resources_reach_generic_runtime_guard(self):
+        common_spec = importlib.util.spec_from_file_location('resource_guard_common', ROOT / 'scripts/cec-bench-closed-loop.py')
+        common = importlib.util.module_from_spec(common_spec)
+        common_spec.loader.exec_module(common)
+        inputs = ROOT / 'scripts/qualification/native-validation/inputs'
+        cases = [('w08', 3, True), ('w08', 1, False), ('ordinary', 1, True), ('ordinary', 3, False)]
+        for selected, collectors, accepted in cases:
+            with self.subTest(selected=selected, collectors=collectors):
+                initializer = json.loads((inputs / ('w08-initializer-plan.json'
+                    if selected == 'w08' else 'cec-initializer-plan.json')).read_text())
+                initializer['local']['collector_workers'] = collectors
+                manifest = self.put('guard-manifest.json', {'resources': initializer['local'],
+                    'mode': 'cec', 'validators': [{}]*4, 'guarded_engine': {'public_fixture': True}})
+                selected_workload = (json.loads((ROOT / 'crates/cec-lab/tests/w08_workload.json').read_text())
+                    if selected == 'w08' else workload())
+                workload_path = self.put('guard-workload.json', selected_workload)
+                stop = Mock(side_effect=load.Failure('PUBLIC_RESOURCE_GUARD_PASSED'))
+                run = SimpleNamespace(manifest=json.loads(manifest.read_text()),
+                    lock=lambda: contextlib.nullcontext(), begin_ownership=stop)
+                args = SimpleNamespace(name='public-resource-guard', cgroup_io_mode='required',
+                    run_dir=self.base, workload=workload_path)
+                with patch.object(load, 'topology', return_value={}), \
+                     patch.object(load, 'host_ram_headroom', return_value={}), \
+                     patch.object(load, 'resource_contract', return_value={'relative_path': '/public.service'}), \
+                     patch.object(load.os, 'sched_setaffinity'), patch.object(load.os, 'sched_getaffinity', return_value=load.DRIVER_CPUS), \
+                     patch.object(load, 'canonical', side_effect=lambda path, *_: path), \
+                     patch.object(load, 'load_reviewed_run', return_value=(None, None)), \
+                     patch.object(load, 'load_ownership', return_value=None), patch.object(load, 'owned_run', return_value=run), \
+                     patch.object(load, 'load_freezes', return_value=(None, None)):
+                    self.expect('PUBLIC_RESOURCE_GUARD_PASSED' if accepted else 'PREDECLARED_GUARDED_N4_REQUIRED',
+                        load.execute, common, args, SimpleNamespace())
+                self.assertEqual(stop.call_count, int(accepted))
+
     def fixture(self):
         self.put('run/operation.lock', '')
         (self.base / 'run/logs').mkdir(mode=0o700, exist_ok=True)

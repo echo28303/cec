@@ -6,7 +6,7 @@ import json
 import os
 import tempfile
 import types
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import importlib.util
 from pathlib import Path
 import unittest
@@ -108,6 +108,57 @@ def public_w08_build_documents():
 
 
 class W08Namespace(unittest.TestCase):
+    def test_persisted_initializer_resources_reach_namespace_runtime_guard(self):
+        coordinator = module('w08_resource_namespace', 'scripts/ironwood-concurrent-namespace.py')
+        common = module('w08_resource_common', 'scripts/cec-bench-closed-loop.py')
+        inputs = ROOT / 'scripts/qualification/native-validation/inputs'
+        cases = [('w08', coordinator.W08_SCHEMA, 3, True),
+                 ('w08-one', coordinator.W08_SCHEMA, 1, False),
+                 ('w07', coordinator.W07_SCHEMA, 1, True),
+                 ('ordinary', 'ordinary', 1, True),
+                 ('ordinary-three', 'ordinary', 3, False)]
+        for name, schema, collectors, accepted in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory(dir=ROOT / '.local') as temporary:
+                root = Path(temporary)
+                initializer = json.loads((inputs / ('w08-initializer-plan.json'
+                    if schema == coordinator.W08_SCHEMA else 'cec-initializer-plan.json')).read_text())
+                initializer['local']['collector_workers'] = collectors
+                manifest_path = root / 'manifest.json'
+                manifest_path.write_text(json.dumps({'resources': initializer['local']}))
+                manifest_path.chmod(0o600)
+                workload_schema = ('cec-w08-workload-v1' if schema == coordinator.W08_SCHEMA else
+                    'cec-w07-workload-v1' if schema == coordinator.W07_SCHEMA else 'cec-closed-loop-workload-v0')
+                workload_path = root / 'workload.json'
+                workload_path.write_text(json.dumps({'schema': workload_schema}))
+                workload_path.chmod(0o600)
+                value = {'schema': schema, 'name': name, 'run_id': '1'*32, 'kind': 'real_wallet',
+                    'manifest_sha256': '2'*64, 'cgroup_io_mode': 'required',
+                    'workload_sha256': hashlib.sha256(workload_path.read_bytes()).hexdigest(),
+                    'workload': str(workload_path)}
+                lab = types.SimpleNamespace(new_directory=lambda path: path.mkdir(parents=True),
+                    encoded=lambda value: json.dumps(value).encode(), write_new=lambda *_: None,
+                    Run=lambda *_args, **_kwargs: types.SimpleNamespace(path=root,
+                        manifest=json.loads(manifest_path.read_text())), RunContext=lambda ops: ops)
+                runtime = types.SimpleNamespace(mod=lambda _: lab, REPO=ROOT,
+                    PLAN={'input': {'run': str(root), 'mode': 'cec'}, 'resources': {'cgroup': '/public.service'},
+                          'plan_sha256': '3'*64}, CONTRACT=types.SimpleNamespace(extra_sources={coordinator.SELF.name: '4'*64}),
+                    lease=lambda _: contextlib.nullcontext(types.SimpleNamespace(path=root)), Failure=common.Failure,
+                    read=lambda path, _: path.read_bytes(), parsed=lambda raw, _: json.loads(raw),
+                    sha=lambda raw: hashlib.sha256(raw).hexdigest())
+                # No process exists: bypass teardown/measurement, stop immediately after the real guard.
+                stopped = Mock(side_effect=coordinator.Refused('PUBLIC_RESOURCE_GUARD_PASSED'))
+                with patch.multiple(coordinator, S=runtime, B=B, C=common), \
+                     patch.object(coordinator, 'operations', return_value=None), \
+                     patch.object(common, 'cleanup_guard', side_effect=lambda _: lambda: None), \
+                     patch.object(B, 'topology', return_value={}), patch.object(B, 'host_ram_headroom', return_value={}), \
+                     patch.object(B, 'resource_contract', return_value={'relative_path': '/public.service'}), \
+                     patch.object(B, 'canonical', side_effect=stopped), \
+                     patch.object(coordinator, 'checked_failure', wraps=coordinator.checked_failure) as failures:
+                    self.assertEqual(coordinator.execute(value, types.SimpleNamespace()), 1)
+                self.assertEqual(stopped.call_count, int(accepted))
+                self.assertEqual(str(failures.call_args_list[0].args[0]),
+                    'PUBLIC_RESOURCE_GUARD_PASSED' if accepted else 'MATCHED_NATIVE_RESOURCES')
+
     def test_support_parent_and_explicit_w08_preparation_reference(self):
         P=module('w08_public_preparer','scripts/cec-namespace-benchmark-prepare.py')
         support=Path('/media/echo/WD4TB1/privacy_coin/cec-support')

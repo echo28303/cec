@@ -32,7 +32,7 @@ PINS = {
     'cec-sequential-drain.py': '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321',
     'cec-bench-sequential.py': '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134',
     'cec-benchmark-summary.py': '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f',
-    'cec-bench-concurrent.py': 'a8a13054d33cfb3449ed58b096fbbf3fed3fb97a10a1ef0adf397471cc7a2a05',
+    'cec-bench-concurrent.py': 'ee534851913163316589b3e335eee17d02d0f1354768bc5aa0e7ecf42481f6b6',
     'cec-benchmark-outage.py': '3e1faf1093d9f8172b0ba3cbc7bb8776c563630fa19dc08e8fa28e8c831fbbb6',
     'cec-bench-closed-loop.py': 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8',
     'cec-bench-storage.py': '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7',
@@ -1022,8 +1022,8 @@ def execute(value, accounting):
                 ops = operations(held)
                 run = lab.Run(held.path, context=lab.RunContext(ops))
                 S.RUN = run
-                resources = {**C.EXPECTED_RESOURCES, 'max_pending': 4}
-                require(run.manifest['resources'] == resources, 'MATCHED_NATIVE_RESOURCES')
+                resources = B.matched_native_resources(C, run.manifest['resources'],
+                    'cec-w08-workload-v1' if selected_w08 else None, 'MATCHED_NATIVE_RESOURCES')
                 result['validated_resource_settings'] = resources
                 workload_path = B.canonical(Path(value['workload']), S.REPO / '.local', True)
                 workload_raw = S.read(workload_path, 65536)

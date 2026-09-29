@@ -4252,6 +4252,17 @@ def persist_final_accounting(lab, directory, result, observed):
     lab.atomic_json(directory / 'result.json', result)
 
 
+def matched_native_resources(common, actual, workload_schema, code):
+    """Bind the explicit W08 selection to its three native collector slots."""
+    expected = {**common.EXPECTED_RESOURCES, 'max_pending': 4}
+    if workload_schema == 'cec-w08-workload-v1':
+        expected['collector_workers'] = W08_POLICY['slot_capacity']
+    require(actual == expected
+            and ('collector_workers' not in expected
+                 or type(actual.get('collector_workers')) is int), code)
+    return expected
+
+
 def execute(common, args, accounting):
     unit = 'cec-bench-concurrent-' + args.name + '.service'
     machine = topology()
@@ -4270,7 +4281,8 @@ def execute(common, args, accounting):
     # cleanup. Pinned start/verify and finalize->stop reuse this same lease.
     with run.lock():
         executable, freezes = load_freezes(args, run, schedule['schema'])
-        resources = {**common.EXPECTED_RESOURCES, 'max_pending': 4}
+        resources = matched_native_resources(common, run.manifest['resources'],
+            workload.get('schema'), 'PREDECLARED_GUARDED_N4_REQUIRED')
         require(len(run.manifest['validators']) == 4 and run.manifest['mode'] in ['cec', 'bft-control']
                 and run.manifest['resources'] == resources and run.manifest.get('guarded_engine') is not None,
                 'PREDECLARED_GUARDED_N4_REQUIRED')
