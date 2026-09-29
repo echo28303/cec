@@ -423,7 +423,7 @@ fn synchronize(
     config: &Config,
     genesis: &ApplicationGenesis,
     offline: Option<u64>,
-    mut timings: Option<&mut CommandTimings>,
+    timings: Option<&mut CommandTimings>,
 ) -> Result<u64> {
     let _cache = CacheLock::open(config)?;
     let retry_deadline = timings
@@ -456,7 +456,7 @@ fn synchronize(
                 .filter(|duration| !duration.is_zero())
                 .ok_or(CliError::HistorySyncDeadline)?;
             config.network_with_timeout(genesis, remaining.min(REQUEST_TIMEOUT))?;
-            download_history(config, timings.as_deref_mut())?
+            download_history(config, timings)?
         } else {
             config.network(genesis)?;
             download_history(config, None)?

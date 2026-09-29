@@ -126,7 +126,7 @@ S.SUPPORT = SUPPORT
 E.SUPPORT = SUPPORT
 H.SCHEMA = PROJECT_PARENT / 'CEC-v0-Specification-Pack/schemas/benchmark-result.schema.json'
 FIXED_CODE_SOURCE_PINS = {
-    'crates/cec-wallet/src/cli.rs': 'd44840351841e163df0330dfc172d3e5c9607a2e99b4c0e36a66d24ac48b09ea',
+    'crates/cec-wallet/src/cli.rs': '78f09657243d9b3929ec85d9196ac468bcecdcc80589b04bb3835cb78f55b771',
     'crates/cec-wallet/src/lib.rs': 'e6505bccfe4ba0e577ba61035ad5ee1eb9c4ff6503cf83a1bbab54b8c9490c52',
     'crates/cec-api/src/lib.rs': '160503567c4499c0488405b27e6deb415bacd7bb0744495b294f5cc3600c3df8',
 }
