@@ -113,6 +113,9 @@ class W08Namespace(unittest.TestCase):
         coordinator = module('w08_resource_namespace', 'scripts/ironwood-concurrent-namespace.py')
         common = module('w08_resource_common', 'scripts/cec-bench-closed-loop.py')
         inputs = ROOT / 'scripts/qualification/native-validation/inputs'
+        contract = S.RuntimeContract('concurrent', extra_sources={
+            name: hashlib.sha256((ROOT / 'scripts' / name).read_bytes()).hexdigest()
+            for name in S.RuntimeContract.CONCURRENT_SOURCES})
         cases = [('w08', coordinator.W08_SCHEMA, 3, True),
                  ('w08-one', coordinator.W08_SCHEMA, 1, False),
                  ('w07', coordinator.W07_SCHEMA, 1, True),
@@ -142,7 +145,7 @@ class W08Namespace(unittest.TestCase):
                         manifest=json.loads(manifest_path.read_text())), RunContext=lambda ops: ops)
                 runtime = types.SimpleNamespace(mod=lambda _: lab, REPO=ROOT,
                     PLAN={'input': {'run': str(root), 'mode': 'cec'}, 'resources': {'cgroup': '/public.service'},
-                          'plan_sha256': '3'*64}, CONTRACT=types.SimpleNamespace(extra_sources={coordinator.SELF.name: '4'*64}),
+                          'plan_sha256': '3'*64}, CONTRACT=contract,
                     lease=lambda _: contextlib.nullcontext(types.SimpleNamespace(path=root)), Failure=common.Failure,
                     read=lambda path, _: path.read_bytes(), parsed=lambda raw, _: json.loads(raw),
                     sha=lambda raw: hashlib.sha256(raw).hexdigest())
@@ -152,11 +155,14 @@ class W08Namespace(unittest.TestCase):
                      patch.object(coordinator, 'operations', return_value=None), \
                      patch.object(common, 'cleanup_guard', side_effect=lambda _: lambda: None), \
                      patch.object(B, 'topology', return_value={}), patch.object(B, 'host_ram_headroom', return_value={}), \
-                     patch.object(B, 'resource_contract', return_value={'relative_path': '/public.service'}), \
+                     patch.object(B, 'resource_contract', return_value={'relative_path': '/public.service'}) as resource, \
                      patch.object(B, 'canonical', side_effect=stopped), \
                      patch.object(coordinator, 'checked_failure', wraps=coordinator.checked_failure) as failures, \
                      contextlib.redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(coordinator.execute(value, types.SimpleNamespace()), 1)
+                resource.assert_called_once_with('cec-bench-concurrent-' + name + '.service',
+                    io_mode='required', expected_service_seconds=contract.service_seconds)
+                self.assertEqual(contract.service_seconds, 1250)
                 self.assertEqual(json.loads(output.getvalue())['status'], 'FAIL')
                 self.assertEqual(stopped.call_count, int(accepted))
                 self.assertEqual(str(failures.call_args_list[0].args[0]),

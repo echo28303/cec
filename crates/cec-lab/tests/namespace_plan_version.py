@@ -5,6 +5,7 @@ is replaced by a signature-bound recorder; no native process or runtime is used.
 This catches omitted version forwarding, including the supervisor's v1 default.
 """
 import ast
+import hashlib
 import importlib.util
 import inspect
 import json
@@ -24,6 +25,9 @@ def load(name, relative):
 
 B = load('namespace_plan_supervisor', 'scripts/cec-bench-concurrent.py')
 V = load('namespace_plan_sequential', 'scripts/cec-bench-sequential.py')
+S = load('namespace_plan_runtime', 'scripts/ironwood-native-namespace-smoke.py')
+PUBLIC_SOURCES = {name: hashlib.sha256((ROOT / 'scripts' / name).read_bytes()).hexdigest()
+                  for name in S.RuntimeContract.CONCURRENT_SOURCES}
 
 
 def actions(count):
@@ -56,6 +60,9 @@ class NamespacePlanVersion(unittest.TestCase):
         else:
             schedule = V.validate_workload(workload) if sequential else B.validate_workload(workload)
         captured = []
+        profile = 'w06-readiness' if selected_w06 else 'ordinary'
+        contract = S.RuntimeContract('concurrent', extra_sources=PUBLIC_SOURCES,
+            deadline_profile=profile, benchmark_sha256='0' * 64)
 
         def supervise(*args, **kwargs):
             bound = inspect.signature(B.supervise).bind(*args, **kwargs)
@@ -71,7 +78,8 @@ class NamespacePlanVersion(unittest.TestCase):
             'lab': object(), 'client': client, 'owned': owner,
             'directory': Path('/public/inert-evidence'), 'executable': Path('/public/inert-driver'),
             'plan': Path('/public/inert-plan'), 'unit': 'cec-public-inert.service',
-            'S': SimpleNamespace(PLAN={'resources': {'cgroup': '/public/inert-cgroup'}, 'routes': {}}),
+            'S': SimpleNamespace(CONTRACT=contract,
+                PLAN={'resources': {'cgroup': '/public/inert-cgroup'}, 'routes': {}}),
             'value': {'cgroup_io_mode': 'unavailable'}, 'freezes': {},
             'generated_sha': '0' * 64, 'namespaces': {}, 'hook': hook,
             'launch': launch, 'work_deadline': 123, 'schedule': schedule,
@@ -88,6 +96,8 @@ class NamespacePlanVersion(unittest.TestCase):
         self.assertIs(bound['storage_requester'], client.sample_request)
         self.assertIs(bound['child_observer'], owner.observe)
         self.assertIs(bound['w07_hook'], w07 if selected_w07 else None)
+        self.assertEqual(bound['expected_service_seconds'], contract.service_seconds)
+        self.assertEqual(bound['expected_service_seconds'], 600 if selected_w06 else 1250)
         return bound['plan_version']
 
     def test_original_concurrent_v1_remains_v1(self):
