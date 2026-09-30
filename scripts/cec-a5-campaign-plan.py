@@ -142,11 +142,12 @@ def pinned(reference,roots,maximum=16*1024**2,*,source_snapshot=False,schema_met
         need(stat.S_ISREG(original.st_mode) and original.st_uid in (0,os.getuid())
             and original.st_nlink==1 and original.st_mode&(0o002 if source_snapshot or schema_metadata else 0o022)==0
             and 0<original.st_size<=maximum,'REFERENCE_IDENTITY')
-        raw=b''
-        while len(raw)<=maximum:
-            chunk=os.read(fd,min(65536,maximum+1-len(raw)))
+        chunks=[];size=0
+        while size<=maximum:
+            chunk=os.read(fd,min(65536,maximum+1-size))
             if not chunk:break
-            raw+=chunk
+            chunks.append(chunk);size+=len(chunk)
+        raw=b''.join(chunks)
         after=os.fstat(fd);named=os.stat(path,follow_symlinks=False)
         identity=lambda m:(m.st_dev,m.st_ino,m.st_size,m.st_mtime_ns,m.st_ctime_ns)
         need(identity(original)==identity(after)==identity(named) and len(raw)==original.st_size
@@ -249,7 +250,7 @@ def validate_bindings(reference):
         'crates/cec-store/examples/durable_microbench.rs'}
     need(required<=sources.keys(),'CAMPAIGN_REQUIRED_SOURCE')
     for name,digest in sources.items():
-        need(type(name)is str and not name.startswith(('/','.')) and all(part not in ('','.','..') for part in name.split('/')),'SOURCE_NAME')
+        need(type(name)is str and not name.startswith('/') and all(part not in ('','.','..','.local','.git') for part in name.split('/')),'SOURCE_NAME')
         pinned({'path':str(R/name),'sha256':digest},[R],16*1024**2,source_snapshot=True)
     need(subprocess.check_output(['git','rev-parse','HEAD'],cwd=R,text=True).strip()==value['source_commit'],'CURRENT_SOURCE_HEAD')
     route=parsed(pinned(value['route'],[CANDIDATE]));adoption=parsed(pinned(value['adoption'],[CANDIDATE]))
@@ -259,15 +260,20 @@ def validate_bindings(reference):
         and json.dumps(adoption.get('campaign_scope'),sort_keys=True)==json.dumps(SCOPE,sort_keys=True) and adoption.get('native')=='NOT_RUN'
         and adoption.get('requirements_promoted')==[],'MEASURED_ADOPTION_REQUIRED')
     publisher=module('scripts/qualification/native-validation/publish.py')
+    publisher.B=module('scripts/qualification/native-validation/build.py')
     publisher.validate_adoption_scope(adoption,route,value['route'],adoption['producer'])
     review=parsed(pinned(adoption['independent_artifact_review'],[CANDIDATE]))
     publisher.validate_independent_review(review,adoption,route,value['route'],adoption['producer'])
     pinned(adoption['qualification'],[CANDIDATE]);pinned(adoption['actual_freeze'],[CANDIDATE])
-    pinned(value['freeze_command'],[CANDIDATE]);pinned(value['guard_candidate'],[CANDIDATE])
+    pinned(value['freeze_command'],[CANDIDATE])
+    need(value['guard_candidate']==route['guard_candidate'],'CAMPAIGN_QUALIFIED_GUARD_JOIN')
+    pinned(value['guard_candidate'],[S/'evidence'])
+    publication_root=Path(value['adoption']['path']).parent/'published'
     operation=value['freeze_operation'];need(type(operation)is dict and set(operation)=={'label','cpus','timeout','output'}
         and type(operation['label'])is str and re.fullmatch('[a-z0-9][a-z0-9-]{0,38}',operation['label'])
         and operation['cpus']in ('0-3','20-23') and type(operation['timeout'])is int and 1<=operation['timeout']<=600
-        and operation['output']==str(CANDIDATE),'FIXED_FREEZE_OPERATION')
+        and publication_root.is_relative_to(CANDIDATE)
+        and operation['output']==str(publication_root),'FIXED_FREEZE_OPERATION')
     need(type(value['base'])is dict and set(value['base'])=={'w07','w08'},'BASE_CASES')
     for rows in value['base'].values():
         need(type(rows)is dict and set(rows) in ({'build_freeze','driver_freeze','network_freeze'},
@@ -286,7 +292,7 @@ def validate_bindings(reference):
         and scanner.get('status')=='QUALIFIED_PUBLIC_WALLET_TEST_IMAGE_ACTUAL_SCAN_NOT_RUN'
         and scanner.get('source_commit')==value['source_commit']
         and scanner.get('source_map_sha256')==route['source_map_sha256'],'WALLET_SCANNER_BINDING')
-    pinned(scanner['image'],[R/'.local/native-validation-wallet-scanners'],256*1024**2)
+    pinned(scanner['image'],[R/'.local/native-validation-wallet-scanners'],1024**3)
     for name in ('w09_authority','w06_authority'):
         doc=parsed(pinned(supplemental[name],[CANDIDATE]))
         need(doc.get('source_commit')==value['source_commit'] and doc.get('source_sha256')==sources
@@ -300,7 +306,7 @@ def validate_bindings(reference):
             and doc.get('source_commit')==value['source_commit'] and doc.get('source_sha256')==sources
             and doc.get('source')==f'crates/{crate}/examples/{name}.rs'
             and doc.get('binary')==image['binary'],'MICROBENCH_IMAGE_BINDING')
-        need(pinned(image['binary'],[IMAGES],256*1024**2).startswith(b'\x7fELF'),'MICROBENCH_ELF')
+        need(pinned(image['binary'],[IMAGES],1024**3).startswith(b'\x7fELF'),'MICROBENCH_ELF')
     return value
 
 def commands(manifest,bindings):
@@ -326,7 +332,7 @@ def commands(manifest,bindings):
             'prepared_output':str(order/'prepared.json'),'initializer_label':f"a5-measured-init-{slot['ordinal']:02}",
             'initializer_cpus':'0-3','freeze_label':bindings['freeze_operation']['label'],
             'freeze_cpus':bindings['freeze_operation']['cpus'],'freeze_timeout':bindings['freeze_operation']['timeout'],
-            'freeze_output':str(CANDIDATE),'references':refs}
+            'freeze_output':bindings['freeze_operation']['output'],'references':refs}
         p['references']={key:{'path':row['path'],'sha256':row['sha256']} for key,row in p['references'].items()}
         initial=generator.initializer_argv(p,network)
         rows.append({'slot':slot['ordinal'],'name':slot['name'],'initializer_argv':initial,

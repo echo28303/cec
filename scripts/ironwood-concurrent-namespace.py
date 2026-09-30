@@ -32,7 +32,7 @@ PINS = {
     'cec-sequential-drain.py': '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321',
     'cec-bench-sequential.py': '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134',
     'cec-benchmark-summary.py': '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f',
-    'cec-bench-concurrent.py': 'f33ee51ddc9d116aed2e1976a712318de9701b81c24b3649c5f91cdfd14fc56d',
+    'cec-bench-concurrent.py': 'af927b36f7a43604b647f148375309d894d7c66aed3da6ab11c9c5930ab54282',
     'cec-benchmark-outage.py': '3e1faf1093d9f8172b0ba3cbc7bb8776c563630fa19dc08e8fa28e8c831fbbb6',
     'cec-bench-closed-loop.py': 'f5fdff4c0acba775b8b5bd7af0fb022416b262d72a33b2778bb55910d0074345',
     'cec-bench-storage.py': '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7',

@@ -23,6 +23,7 @@ import stat
 import subprocess
 import sys
 import threading
+import types
 import time
 import uuid
 
@@ -4293,7 +4294,204 @@ def accounting_closeout_identities(value, status):
     return identities, missing
 
 
+def recovery_backup_result_join(native, private_backup):
+    stage = native['stages']['fresh_encrypted_secret_backup_rescan']
+    fields = {'schema','outcome','tx_id_hex','fresh_wallet_directory','full_history_from_trusted_genesis',
+        'verified_height','checkpointed_payment_independently_owned','owned_values_match',
+        'seed_recovery_guard_preserved','backup_mode','backup_plaintext_exported','scope'}
+    require(type(stage) is dict and set(stage) == fields and type(private_backup) is dict
+            and all(private_backup.get(k) == v for k,v in stage.items()),
+            'RECOVERY_CLOSEOUT_BACKUP_NATIVE_STAGE_JOIN')
+
+
+def recovery_terminal_identities(result, process_rows):
+    """Check actual retained recovery waits; resource sampling has a distinct scope."""
+    require(result.get('schema') == 'cec-concurrent-supervisor-v1' and result.get('status') == 'PASS'
+            and result.get('mode') == 'cec' and result.get('kind') == 'real_wallet'
+            and result.get('driver_exit_code') == 0 and result.get('performance_population') is False
+            and result.get('scenario_actions') == 1 and result.get('warmup_actions') == 0
+            and result.get('measured_actions') == 0 and result.get('cleanup_failure_codes') == []
+            and not any(k in result for k in ('failure_code', 'termination_signal', 'cleanup_error')),
+            'RECOVERY_CLOSEOUT_TYPED_SUPERVISOR')
+    require(result.get('stopped') == {'status':'STOPPED', 'process_records':8,
+            'history_preserved':True, 'already_stopped':False}, 'RECOVERY_CLOSEOUT_STRICT_STOP')
+    lifecycle = result.get('lifecycle_task_io', {})
+    identities, missing = accounting_closeout_identities(lifecycle, 'PASS')
+    require(not missing and lifecycle.get('reason_codes') == []
+            and lifecycle.get('remaining_direct_children') == []
+            and lifecycle.get('subreaper_enabled') is True, 'RECOVERY_CLOSEOUT_ACCOUNTING_COMPLETE')
+    direct = lifecycle['direct_children']
+    expected = [(kind, i) for kind in ('node', 'engine') for i in range(4)] + [('driver', None)]
+    require(sorted([(r.get('role'), r.get('validator_index')) for r in direct
+            if r.get('role') != 'supervisor_child'], key=str) == sorted(expected, key=str)
+            and all(r.get('terminal') == 'WAIT4_REAPED' and type(r.get('exit_code')) is int
+                    for r in direct + lifecycle['adopted_children']), 'RECOVERY_CLOSEOUT_N4_ROLE_CENSUS')
+    require(type(process_rows) is list and len(process_rows) == 8
+            and {(r.get('operator'), r.get('kind')) for r in process_rows} ==
+                {(f'v{i:03}', k) for i in range(4) for k in ('node','engine')}
+            and all(r.get('terminal') == 'EXIT_OBSERVED' and r.get('exit_code') == 0
+                    for r in process_rows), 'RECOVERY_CLOSEOUT_NATIVE_RECORD_CENSUS')
+    retained = result.get('owned_network_children')
+    require(type(retained) is list and len(retained) == 8
+            and all(r.get('terminal') == 'OWNED_CHILD_REAPED' and r.get('exit_code') == 0 for r in retained)
+            and {(r['pid'], int(r['start_ticks']), r['kind']) for r in retained} ==
+                {(r['pid'], int(r['start_ticks']), r['kind']) for r in process_rows},
+            'RECOVERY_CLOSEOUT_RETAINED_NATIVE_JOIN')
+    rows = result.get('namespace_cleanup')
+    require(type(rows) is list and 1 <= len(rows) <= 1024
+            and all(r.get('reaped') is True and r.get('identity_absent') is True
+                    and not r.get('cleanup_error') for r in rows)
+            and result.get('namespace_fds_closed') is True
+            and result.get('namespace_lease_released') is True, 'RECOVERY_CLOSEOUT_NAMESPACE_CLEANUP')
+    census = result.get('namespace_census', {})
+    terminal = census.get('identities')
+    require(type(terminal) is list and 1 <= len(terminal) <= 1024
+            and census.get('identities_absent') == len(terminal)
+            and census.get('only_outer_and_wrapper_ancestors_live') is True
+            and census.get('external_unit_and_cgroup_absence') == 'REQUIRED_AFTER_WRAPPER_EXIT'
+            and all(r.get('identity_absent') is True for r in terminal), 'RECOVERY_CLOSEOUT_NAMESPACE_CENSUS')
+    terminal_ids = {(r['pid'], int(r['start_ticks'])) for r in terminal}
+    require(len(terminal_ids) == len(terminal)
+            and {(r['pid'], int(r['start_ticks'])) for r in rows} <= terminal_ids,
+            'RECOVERY_CLOSEOUT_TERMINAL_RECORD_JOIN')
+    forwarders = result.get('forwarders')
+    require(type(forwarders) is dict and set(forwarders) == {'client','v000','v001','v002','v003'}
+            and all(row.get('status') == 'STOPPED' for row in forwarders.values()),
+            'RECOVERY_CLOSEOUT_FORWARDERS_TERMINAL')
+    identities.update(terminal_ids)
+    native_ids, native_missing = network_closeout_identities(process_rows, result)
+    require(not native_missing and native_ids <= identities, 'RECOVERY_CLOSEOUT_NATIVE_ACCOUNTING_JOIN')
+    return identities
+
+
+def verify_recovery_stopped(common, args):
+    """Dedicated stopped recovery oracle; never emits benchmark samples or starts daemons."""
+    require(re.fullmatch(r'a4-recovery-0[1-4]', args.name), 'RECOVERY_CLOSEOUT_FIXED_NAME')
+    lab, run = load_reviewed_run(common, args.run_dir)
+    directory = run.path / 'evidence' / ('concurrent-' + args.name)
+    with run.lock(False):
+        result_path = directory / 'result.json'
+        result = read_json(result_path, private=True)
+        result_hash = sha(result_path)
+        require(result.get('run_id') == run.manifest['run_id']
+                and result.get('manifest_sha256') == run.manifest_hash
+                and run.manifest.get('dirty_tree') == [], 'RECOVERY_CLOSEOUT_RUN_SOURCE')
+        for field in ('driver_sha256', 'driver_freeze_sha256', 'network_freeze_sha256'):
+            require(result['freezes'][field] == identity(getattr(args, field)), 'RECOVERY_CLOSEOUT_FREEZE_IDENTITY')
+        network_path = canonical(args.network_freeze, SUPPORT / 'evidence')
+        driver_path = canonical(args.driver_freeze, SUPPORT / 'evidence')
+        require(sha(network_path) == args.network_freeze_sha256
+                and sha(driver_path) == args.driver_freeze_sha256, 'RECOVERY_CLOSEOUT_FREEZE_CHANGED')
+        source_map = read_json(network_path)['source_sha256']
+        builder_source = 'scripts/cec-a4-recovery-inputs.py'
+        require(source_map == result['freezes']['source_sha256']
+                and sha(ROOT / builder_source) == source_map.get(builder_source), 'RECOVERY_CLOSEOUT_BUILDER_SOURCE')
+        spec = importlib.util.spec_from_file_location('cec_recovery_stopped_inputs', ROOT / builder_source)
+        builder = importlib.util.module_from_spec(spec); spec.loader.exec_module(builder)
+        declaration_path = directory / 'private/recovery-declaration.json'
+        declaration = read_json(declaration_path, private=True)
+        require(sha(declaration_path) == result['plans']['wrapper_sha256'] == result['plans']['reference_sha256'],
+                'RECOVERY_CLOSEOUT_DECLARATION_HASH')
+        bench_api = types.SimpleNamespace(ROOT=ROOT, SUPPORT=SUPPORT, sha=sha, canonical=canonical,
+            read_json=read_json, resolve_driver_freeze=resolve_driver_freeze, pinned_evidence=pinned_evidence)
+        authority_path = Path(declaration['authority']['path'])
+        require(sha(authority_path) == declaration['authority']['sha256'], 'RECOVERY_CLOSEOUT_AUTHORITY_HASH')
+        authority = builder.qualified(authority_path, bench_api)
+        require(authority['source_commit'] == run.manifest['code_commit']
+                and authority['source_sha256'] == source_map
+                and authority['driver_freeze'] == {'path':str(driver_path),'sha256':args.driver_freeze_sha256}
+                and authority['network_freeze'] == {'path':str(network_path),'sha256':args.network_freeze_sha256}
+                and all(sha(ROOT / p) == h for p,h in source_map.items()), 'RECOVERY_CLOSEOUT_FULL_SOURCE_JOIN')
+        controller = builder.load(builder.CONTROLLER, 'cec_recovery_stopped_controller')
+        controller.shape(declaration)
+        controller.validate_authority(authority, {'input':{'build_freeze':authority['build_freeze']}},
+            result['freezes'], bench_api, run)
+        require(declaration['run_id'] == run.manifest['run_id']
+                and declaration['manifest_sha256'] == run.manifest_hash
+                and declaration['wallet_binary_sha256'] == run.manifest['binaries']['wallet']['sha256'],
+                'RECOVERY_CLOSEOUT_DECLARATION_CONTEXT')
+        for name in ('sender_config', 'recipient_config', 'payment_request'):
+            path = canonical(Path(declaration[name]['path']), run.path, True)
+            require(sha(path) == declaration[name]['sha256'], 'RECOVERY_CLOSEOUT_PRIVATE_INPUT_CHANGED')
+            if name != 'payment_request':
+                require(run.manifest['immutable_files_sha256'].get(str(path.relative_to(run.path))) == sha(path),
+                        'RECOVERY_CLOSEOUT_INITIALIZER_CONFIG')
+        native_path = directory / 'a4-recovery/result.json'
+        native = read_json(native_path, private=True)
+        native_hash = sha(native_path)
+        require(native == result.get('a4_recovery'), 'RECOVERY_CLOSEOUT_NATIVE_RESULT_JOIN')
+        # The exact production projection checks observed publication/disconnect/receipt order,
+        # actual PENDING_UNKNOWN, child exits, trusted full replay and guarded fresh backup scan.
+        builder.projection(native, result['verified_replay'])
+        identities = recovery_terminal_identities(result, run.processes())
+        before = result['resource_contract_before']
+        require(before['unit'] == 'cec-bench-concurrent-' + args.name + '.service'
+                and result['cgroup_io_mode'] == args.cgroup_io_mode, 'RECOVERY_CLOSEOUT_UNIT_CONTEXT')
+        props = systemd_properties(before['unit'], ['Id','LoadState','ActiveState','MainPID','InvocationID'])
+        unit = stopped_unit(props, before)
+        require(not any(same_identity_alive(pid,tick) for pid,tick in identities), 'OWNED_PROCESS_REMAINS')
+        process_rows = run.processes()
+        for row in process_rows:
+            if row['kind'] == 'engine':
+                operator = next(v for v in run.manifest['validators'] if v['operator_id'] == row['operator'])
+                require(run.native_preflight(operator) == row.get('native_signing_state_after_stop'),
+                        'RECOVERY_CLOSEOUT_DURABLE_SIGNING_HISTORY_CHANGED')
+        storage = common.storage_snapshot(run)
+        require(storage == result.get('storage_after_stop') and len(storage) == 8
+                and all(row.get('status') == 'OBSERVED' and row.get('files',0)>0 for row in storage),
+                'RECOVERY_CLOSEOUT_DURABLE_STORAGE_CHANGED')
+        require(not (directory/'process.json').exists() and not (directory/'resources.json').exists(),
+                'RECOVERY_CLOSEOUT_NO_BENCHMARK_ARTIFACTS')
+        backup = directory / 'a4-recovery/backup-rescan'
+        private_backup = read_json(backup/'result.json', private=True)
+        recovery_backup_result_join(native, private_backup)
+        encrypted = canonical(backup/'secret-backup.age', run.path, True)
+        require(regular(encrypted, True).st_mode & 0o777 == 0o600
+                and sha(encrypted) == private_backup.get('backup_sha256')
+                and private_backup.get('outcome') == 'PASS'
+                and private_backup.get('verified_height') == result['verified_replay']['height'],
+                'RECOVERY_CLOSEOUT_ENCRYPTED_BACKUP_CHANGED')
+        for name in ('restored-wallet','restored-keyring'):
+            path = canonical(backup/name, run.path)
+            require(path.is_dir() and path.stat().st_uid == os.getuid() and path.stat().st_mode & 0o077 == 0,
+                    'RECOVERY_CLOSEOUT_FRESH_RESTORED_PRIVATE_SURFACE')
+        # Recheck genuine signed history offline with the same frozen generator.
+        # This launches no validator, creates no signing identity, and never reads/restores private vote history.
+        replay_log = directory/'recovery-closeout-replay.log'
+        require(not replay_log.exists(), 'RECOVERY_CLOSEOUT_REPLAY_ALREADY_PRESENT')
+        history = canonical(backup/'signed-history', run.path)
+        argv = [run.binary('generator'),'__replay',str(run.path),str(history),str(result['verified_replay']['height'])]
+        require(sha(Path(argv[0])) == run.manifest['binaries']['generator']['sha256'], 'RECOVERY_CLOSEOUT_REPLAY_IMAGE')
+        runner_path = ROOT/'scripts/cec-dev.py'
+        require(sha(runner_path) == source_map.get('scripts/cec-dev.py'), 'RECOVERY_CLOSEOUT_BOUNDED_RUNNER_SOURCE')
+        spec = importlib.util.spec_from_file_location('cec_recovery_closeout_runner', runner_path)
+        runner = importlib.util.module_from_spec(spec); spec.loader.exec_module(runner)
+        replay_command = runner.bounded_command(argv, ROOT, directory, 'recovery-closeout-replay', 90,
+            {'PATH':os.defpath,'LANG':'C.UTF-8','RAYON_NUM_THREADS':'1','GOMAXPROCS':'1'})
+        require(replay_command['exit_code'] == 0 and replay_command['result'] == 'PASS'
+                and replay_command['timed_out_or_interrupted'] is False
+                and replay_command['output_limit_exceeded'] is False and read_json(replay_log, private=True) == result['verified_replay']['verified'],
+                'RECOVERY_CLOSEOUT_STRICT_SIGNED_REPLAY')
+        require(sha(result_path) == result_hash and sha(native_path) == native_hash
+                and all(sha(ROOT / p) == h for p,h in source_map.items())
+                and not any(same_identity_alive(pid,tick) for pid,tick in identities), 'RECOVERY_CLOSEOUT_INPUT_OR_IDENTITY_CHANGED')
+        closeout = {'schema':'cec-concurrent-closeout-v1','status':'PASS','run_id':run.manifest['run_id'],
+            'supervisor_result_status':'PASS','result_sha256':result_hash,'cgroup_io_mode':args.cgroup_io_mode,
+            'identities_checked':len(identities),'reaped_without_start_identity':[],
+            'accounting_reaped_without_start_identity':[],'unit':unit,'lifecycle_accounting_complete':True,
+            'resource_accounting_disposition':'RECOVERY_LIFECYCLE_ONLY_NO_RESOURCE_MEASUREMENT',
+            'recovery_native_result_sha256':sha(native_path),'recovery_authority_sha256':declaration['authority']['sha256'],
+            'recovery_replay_log_sha256':sha(replay_log),'recovery_replay_command':replay_command,
+            'scope':'Actual stopped recovery lifecycle, durable history and offline signed replay; no benchmark resources or native gate acceptance.'}
+        lab.write_new(directory/'closeout.json',lab.encoded(closeout))
+    print(json.dumps({'status':'STOPPED_VERIFIED','run_id':run.manifest['run_id'],'identities_checked':len(identities),
+                      'resource_measurements':'NOT_RUN_FOR_THIS_CASE'}))
+    return 0
+
+
 def verify_stopped(common, args, *, execution='concurrent'):
+    if execution == 'recovery':
+        return verify_recovery_stopped(common, args)
     require(execution in ('concurrent', 'sequential'), 'CLOSEOUT_EXECUTION_KIND')
     lab, run = load_reviewed_run(common, args.run_dir)
     directory = run.path / 'evidence' / (execution + '-' + args.name)
@@ -4380,12 +4578,13 @@ def main():
     parser.add_argument('--kind', required=True, choices=['real_wallet', 'consensus_only'])
     parser.add_argument('--cgroup-io-mode', required=True, choices=['required', 'unavailable'],
         help='Predeclare required device cgroup accounting or verified absence; unavailable preserves null device counters. Separate task I/O requires a complete wait census.')
-    parser.add_argument('--verify-stopped', action='store_true', help='After the owned service exits, read back its exact result/identities and empty cgroup; never launch or signal.')
-    parser.add_argument('--execution', choices=['concurrent', 'sequential'], default='concurrent',
+    parser.add_argument('--verify-stopped', action='store_true', help='After the owned service exits, verify exact result/identities and empty cgroup. Recovery also rechecks signed history with an owned bounded offline replay helper; no daemon or signing identity starts.')
+    parser.add_argument('--execution', choices=['concurrent', 'sequential', 'recovery'], default='concurrent',
         help='Sequential selects its distinct stopped-result schema; native sequential launch requires the namespace coordinator.')
     args = parser.parse_args()
     os.umask(0o077)
     require(re.fullmatch('[a-z0-9][a-z0-9-]{0,47}', args.name), 'CALIBRATION_NAME')
+    require(args.execution != 'recovery' or args.verify_stopped, 'RECOVERY_CLOSEOUT_ONLY')
     if args.verify_stopped:
         return verify_stopped(common, args, execution=args.execution)
     require(args.execution == 'concurrent', 'SEQUENTIAL_NAMESPACE_COORDINATOR_REQUIRED')

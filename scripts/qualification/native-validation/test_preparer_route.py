@@ -5,6 +5,7 @@ These tests use fake native images/runtime validators and execute no network.
 The real preparer plan, file, source, command-receipt and output guards execute.
 """
 import copy
+import hashlib
 import importlib.util
 from pathlib import Path
 import tempfile
@@ -18,6 +19,12 @@ F = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(F)
 P = F.P
 
+
+RECOVERY_SPEC = importlib.util.spec_from_file_location(
+    "preparer_recovery_authority", ROOT / "crates/cec-lab/tests/a4_successor_recovery_native.py"
+)
+R = importlib.util.module_from_spec(RECOVERY_SPEC)
+RECOVERY_SPEC.loader.exec_module(R)
 
 def extend_plan(p, w08=False):
     p['schema'] = P.VALIDATION_W08_PLAN_SCHEMA if w08 else P.VALIDATION_PLAN_SCHEMA
@@ -163,6 +170,68 @@ class CurrentPublisherPreparation(unittest.TestCase):
                 with self.assertRaisesRegex(P.Refused, 'VALIDATION_READINESS_ADOPTION_SCOPE'):
                     P.validation_publication(p, build, {}, network,
                         {**refs, 'freeze_adoption':P.encoded(wrong)})
+
+    def test_recovery_reader_accepts_exact_qualified_helper_and_refuses_mode_or_hash(self):
+        helper_bytes = 479_889_096
+        self.assertLess(P.READ_INPUT_TOTAL_MAX, helper_bytes)
+        self.assertLess(P.POSITIVE_READ_INPUT_TOTAL_MAX, helper_bytes)
+        self.assertLess(helper_bytes, 512 * 1024**2)
+        self.assertLess(helper_bytes + P.READ_INPUT_TOTAL_MAX,
+                        P.RECOVERY_READ_INPUT_TOTAL_MAX)
+        recovery = extend_plan(F.plan())
+        recovery.update(schema=P.RECOVERY_PLAN_SCHEMA, mode="cec",
+                        execution="concurrent", kind="real_wallet")
+        recovery["references"]["workload"] = {
+            "path": str(Path(recovery["run"]) / "evidence/a4-recovery-inputs/workload.json"),
+            "sha256": "1" * 64,
+        }
+        recovery["references"]["recovery_declaration"] = {
+            "path": str(Path(recovery["run"]) / "evidence/a4-recovery-inputs/recovery-declaration.json"),
+            "sha256": "2" * 64,
+        }
+        recovery["references"]["recovery_authority"] = {
+            "path": str(P.SUPPORT / "evidence/recovery-authority.json"),
+            "sha256": "3" * 64,
+        }
+        P.plan_shape(recovery)
+        with tempfile.TemporaryDirectory(prefix="cec-qualified-recovery-bound-") as temporary:
+            root = Path(temporary) / "repo"
+            image = root / ".local/qualified/a4_successor_wallet_recovery"
+            image.parent.mkdir(parents=True)
+            with image.open("wb") as stream:
+                stream.write(b"\x7fELF")
+                stream.truncate(helper_bytes)
+            image.chmod(0o500)
+
+            def file_sha(path):
+                with Path(path).open("rb") as stream:
+                    return hashlib.file_digest(stream, "sha256").hexdigest()
+
+            wanted = file_sha(image)
+            record = {"path": str(image), "sha256": wanted, "bytes": helper_bytes,
+                      "source": R.HELPER}
+            authority = types.SimpleNamespace(
+                ROOT=root, canonical=lambda path, _base: Path(path), sha=file_sha
+            )
+            self.assertEqual(R.image(record, image, {R.HELPER: "a" * 64}, authority), image)
+            reads = P.Reads()
+            reads.allow_recovery_inputs()
+            try:
+                raw = reads.read(image, 512 * 1024**2, wanted)
+                self.assertEqual(len(raw), helper_bytes)
+                del raw
+                self.assertEqual(reads.total, helper_bytes)
+                reads.recheck()
+            finally:
+                reads.close()
+
+            image.chmod(0o600)
+            with self.assertRaisesRegex(R.Failure, "RECOVERY_QUALIFIED_HELPER_CHANGED"):
+                R.image(record, image, {R.HELPER: "a" * 64}, authority)
+            image.chmod(0o500)
+            wrong = {**record, "sha256": "0" * 64}
+            with self.assertRaisesRegex(R.Failure, "RECOVERY_QUALIFIED_HELPER_CHANGED"):
+                R.image(wrong, image, {R.HELPER: "a" * 64}, authority)
 
     def test_recovery_placement_copies_only_qualified_helper_and_binds_declaration(self):
         with tempfile.TemporaryDirectory(prefix='cec-recovery-preparer-') as tmp:

@@ -90,6 +90,88 @@ class InputProjectionTests(unittest.TestCase):
         self.assertNotIn("argv",value)
 
 
+class RecoveryCloseoutTests(unittest.TestCase):
+    """Public typed component inputs only; these tests never claim native execution."""
+    @staticmethod
+    def case():
+        process_rows=[]; retained=[]; direct=[]; cleanup=[]; terminal=[]
+        for i,(kind,index) in enumerate([(k,j) for k in ('node','engine') for j in range(4)]+[('driver',None)]):
+            pid,tick=1000+i,500+i
+            direct.append({'pid':pid,'start_ticks':tick,'role':kind,'validator_index':index,
+                'terminal':'WAIT4_REAPED','exit_code':0})
+            cleanup.append({'pid':pid,'start_ticks':tick,'reaped':True,'identity_absent':True})
+            terminal.append({'pid':pid,'start_ticks':tick,'identity_absent':True})
+            if kind!='driver':
+                process_rows.append({'operator':f'v{index:03}','kind':kind,'pid':pid,'start_ticks':str(tick),
+                    'terminal':'EXIT_OBSERVED','exit_code':0})
+                retained.append({'pid':pid,'start_ticks':str(tick),'kind':kind,
+                    'terminal':'OWNED_CHILD_REAPED','exit_code':0})
+        result={'schema':'cec-concurrent-supervisor-v1','status':'PASS','kind':'real_wallet','mode':'cec',
+            'driver_exit_code':0,'performance_population':False,'scenario_actions':1,'warmup_actions':0,
+            'measured_actions':0,'cleanup_failure_codes':[],
+            'stopped':{'status':'STOPPED','process_records':8,'history_preserved':True,'already_stopped':False},
+            'lifecycle_task_io':{'schema':'cec-lifecycle-task-io-v1','complete':True,'reason_codes':[],
+                'remaining_direct_children':[],'subreaper_enabled':True,'direct_children':direct,'adopted_children':[]},
+            'owned_network_children':retained,'namespace_cleanup':cleanup,'namespace_fds_closed':True,
+            'namespace_lease_released':True,'namespace_census':{'identities':terminal,'identities_absent':len(terminal),
+                'only_outer_and_wrapper_ancestors_live':True,'external_unit_and_cgroup_absence':'REQUIRED_AFTER_WRAPPER_EXIT'},
+            'forwarders':{k:{'status':'STOPPED'} for k in ('client','v000','v001','v002','v003')}}
+        return result,process_rows
+
+    def test_recovery_terminal_actual_schema_census_and_refusals(self):
+        B=I.load('scripts/cec-bench-concurrent.py','a4_recovery_closeout_component')
+        result,rows=self.case()
+        identities=B.recovery_terminal_identities(result,rows)
+        self.assertEqual(identities,{(1000+i,500+i) for i in range(9)})
+        changes=[lambda r,p:r['lifecycle_task_io'].update(complete=False),
+            lambda r,p:r['lifecycle_task_io']['direct_children'][0].update(validator_index=1),
+            lambda r,p:p.pop(),lambda r,p:p[0].update(operator='v999'),
+            lambda r,p:r['owned_network_children'][0].update(start_ticks='9999'),
+            lambda r,p:r['namespace_cleanup'][0].update(reaped=False),
+            lambda r,p:r.update(namespace_fds_closed=False),lambda r,p:r.update(namespace_lease_released=False),
+            lambda r,p:r['namespace_census']['identities'][0].update(identity_absent=False),
+            lambda r,p:r['forwarders']['v000'].update(status='FAIL'),
+            lambda r,p:r['stopped'].update(history_preserved=False),
+            lambda r,p:r.update(measured_actions=1),lambda r,p:r.update(cleanup_failure_codes=['PUBLIC_FAILURE'])]
+        for index,change in enumerate(changes):
+            with self.subTest(index=index):
+                a,b=copy.deepcopy(result),copy.deepcopy(rows);change(a,b)
+                with self.assertRaises(B.Failure):B.recovery_terminal_identities(a,b)
+
+    def test_private_backup_result_cannot_swap_tx_or_guard_flags(self):
+        B=I.load('scripts/cec-bench-concurrent.py','a4_recovery_backup_join_component')
+        native,_=InputProjectionTests().case()
+        stage=native['stages']['fresh_encrypted_secret_backup_rescan']
+        stage.pop('backup_sha256',None)  # Actual native producer strips this private digest.
+        stage.update(schema='cec-a4-successor-wallet-backup-rescan-v1', scope='PUBLIC_STRUCTURAL_COMPONENT_ONLY')
+        private_backup={**stage,'backup_sha256':'b'*64}
+        self.assertIsNone(B.recovery_backup_result_join(native,private_backup))
+        for key,value in [('tx_id_hex','c'*64),('seed_recovery_guard_preserved',False),
+                ('owned_values_match',False),('backup_mode','0666'),('verified_height',5),
+                ('schema','cec-unrelated-result-v1'),('scope','PUBLIC_WRONG_SCOPE'),('outcome','FAIL')]:
+            with self.subTest(key=key):
+                changed={**private_backup,key:value}
+                with self.assertRaises(B.Failure):B.recovery_backup_result_join(native,changed)
+
+    def test_resource_exemption_requires_exact_recovery_consumer(self):
+        X=I.load('scripts/cec-concurrent-export.py','a4_recovery_closeout_consumer')
+        result,_=self.case();native,replay=InputProjectionTests().case()
+        result.update(run_id='public-run',manifest_sha256='a'*64,cgroup_io_mode='unavailable',a4_recovery=native)
+        manifest={'run_id':'public-run','mode':'cec'}
+        closeout={'schema':'cec-concurrent-closeout-v1','status':'PASS','supervisor_result_status':'PASS',
+            'run_id':'public-run','cgroup_io_mode':'unavailable','lifecycle_accounting_complete':True,
+            'resource_accounting_disposition':'RECOVERY_LIFECYCLE_ONLY_NO_RESOURCE_MEASUREMENT','result_sha256':'b'*64}
+        X.stopped_context(result,closeout,manifest,'a'*64,'b'*64,execution='recovery')
+        for execution in ('concurrent','w06','w09'):
+            with self.subTest(execution=execution):
+                with self.assertRaises(X.Failure):
+                    X.stopped_context(result,closeout,manifest,'a'*64,'b'*64,execution=execution)
+        for key,value in [('resource_accounting_disposition','MATCHING_LIFECYCLE_ACCOUNTING'),('result_sha256','c'*64)]:
+            changed=copy.deepcopy(closeout);changed[key]=value
+            with self.subTest(key=key):
+                with self.assertRaises(X.Failure):X.stopped_context(result,changed,manifest,'a'*64,'b'*64,execution='recovery')
+
+
 class AuthorityTests(unittest.TestCase):
     """Synthetic public authority documents; no compilation/native qualification claim."""
     def setUp(self):

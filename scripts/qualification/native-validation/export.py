@@ -972,6 +972,9 @@ def run_checked_inputs(run, candidate_dir: Path, core_dir: Path, export_dir: Pat
         run.manifest_hash, route, driver_ref, network_ref, exporter, core_dir)
         if measured or measured_core else None)
     if recovery:
+        exporter.stopped_context(supervisor, closeout, manifest, run.manifest_hash, supervisor_hash, execution='recovery')
+        native_hash, _ = hash_file(candidate_dir.parent/'a4-recovery/result.json', maximum=MAX_JSON, private=True)
+        need(closeout.get('recovery_native_result_sha256') == native_hash, 'RECOVERY_CLOSEOUT_NATIVE_DIGEST')
         workload_path = run_path / 'evidence/a4-recovery-inputs/workload.json'
         workload_hash, _ = hash_file(workload_path, maximum=MAX_JSON, private=True)
         need(workload_hash == identity['workload_sha256'] == supervisor.get('workload_sha256'),

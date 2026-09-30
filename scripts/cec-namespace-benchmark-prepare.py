@@ -112,6 +112,16 @@ POSITIVE_HELPER_ROLE = 'n02_test_only_malformed_pressure'
 POSITIVE_PROOF_SCHEMA = 'cec-a4-malformed-proof-runtime-image-v1'
 POSITIVE_PROOF_ROLE = 'n02_test_only_invalid_proof_generator'
 POSITIVE_SOURCE_COUNT = 27
+# Qualified supplemental ELF images are fixed, local inputs.  The per-image
+# limit admits the current 83,468,200-byte helper and 55,967,592-byte proof
+# generator while retaining a finite bound.  The aggregate also covers their
+# sidecars, compile receipts, freezes, and the remaining authenticated inputs.
+POSITIVE_SUPPLEMENTAL_IMAGE_MAX = 128 * 1024**2
+READ_INPUT_TOTAL_MAX = 128 * 1024**2
+POSITIVE_READ_INPUT_TOTAL_MAX = 384 * 1024**2
+# Recovery copies one authenticated helper bounded at 512 MiB in addition to
+# the existing 128 MiB ceiling for all metadata, receipts, tools, and freezes.
+RECOVERY_READ_INPUT_TOTAL_MAX = 640 * 1024**2
 RECOVERY_CONTROLLER = 'crates/cec-lab/tests/a4_successor_recovery_native.py'
 RECOVERY_HELPER_ROLE = 'a4_successor_wallet_recovery'
 W06_CONTROLLER = 'crates/cec-lab/tests/a5_malformed_native.py'
@@ -199,6 +209,17 @@ class Reads:
     def __init__(self):
         self.rows = []
         self.total = 0
+        self.maximum_total = READ_INPUT_TOTAL_MAX
+
+    def allow_positive_inputs(self):
+        need(self.total <= self.maximum_total == READ_INPUT_TOTAL_MAX,
+             'TOTAL_INPUT_BOUND')
+        self.maximum_total = POSITIVE_READ_INPUT_TOTAL_MAX
+
+    def allow_recovery_inputs(self):
+        need(self.total <= self.maximum_total == READ_INPUT_TOTAL_MAX,
+             'TOTAL_INPUT_BOUND')
+        self.maximum_total = RECOVERY_READ_INPUT_TOTAL_MAX
 
     def read(self, p, maximum=4*1024**2, wanted=None, private=False, system_tool=False):
         fd = open_path(p)
@@ -213,16 +234,20 @@ class Reads:
             need(stat.S_ISREG(m.st_mode) and m.st_uid in (0, os.getuid()) and (m.st_nlink == 1 or root_alias)
                  and (not private or m.st_uid == os.getuid() and not m.st_mode & 0o077)
                  and 0 < m.st_size <= maximum, 'FILE_IDENTITY_BOUND')
-            raw = b''
-            while len(raw) <= maximum:
-                b = os.read(fd, min(65536, maximum + 1-len(raw)))
+            chunks = []
+            read_bytes = 0
+            while read_bytes <= maximum:
+                b = os.read(fd, min(65536, maximum + 1-read_bytes))
                 if not b:
                     break
-                raw += b
+                chunks.append(b)
+                read_bytes += len(b)
+            raw = b''.join(chunks)
             need(len(raw) == m.st_size and identity(m) == identity(os.fstat(fd)), 'FILE_CHANGED')
             need(wanted is None or sha(raw) == digest(wanted), 'INPUT_PIN')
             self.total += len(raw)
-            need(self.total <= 128*1024**2 and len(self.rows) < 4096, 'TOTAL_INPUT_BOUND')
+            need(self.total <= self.maximum_total and len(self.rows) < 4096,
+                 'TOTAL_INPUT_BOUND')
             self.rows.append((p, fd, identity(m), sha(raw)))
             return raw
         except BaseException:
@@ -704,7 +729,8 @@ def positive_authority(p, build, driver, network, reads, runtime):
     binary = sidecar['binary']; fields(binary, {'path', 'sha256'})
     helper_path = path(binary['path'])
     need(helper_path == Path(p['run'])/'bin/n02_malformed_pressure', 'POSITIVE_HELPER_PATH')
-    helper_raw = reads.read(helper_path, 64*1024**2, digest(binary['sha256']), True)
+    helper_raw = reads.read(helper_path, POSITIVE_SUPPLEMENTAL_IMAGE_MAX,
+                            digest(binary['sha256']), True)
     helper_fd = open_path(helper_path)
     try:
         metadata = os.fstat(helper_fd)
@@ -742,7 +768,8 @@ def positive_authority(p, build, driver, network, reads, runtime):
     proof_path = path(proof_binary['path'])
     need(proof_path == Path(p['run'])/'bin/a4_malformed_proof'
          and proof_path != helper_path, 'POSITIVE_PROOF_PATH')
-    proof_raw = reads.read(proof_path, 64*1024**2, digest(proof_binary['sha256']), True)
+    proof_raw = reads.read(proof_path, POSITIVE_SUPPLEMENTAL_IMAGE_MAX,
+                           digest(proof_binary['sha256']), True)
     proof_fd = open_path(proof_path)
     try:
         metadata = os.fstat(proof_fd)
@@ -948,6 +975,10 @@ def execute(plan_path, pin):
         selected_plan = under(str(plan_path), SUPPORT/'evidence')
         raw_plan = reads.read(selected_plan, 65536, digest(pin))
         p = parsed(raw_plan); run, dest, output = plan_shape(p)
+        if p['schema'] == POSITIVE_PLAN_SCHEMA:
+            reads.allow_positive_inputs()
+        elif p['schema'] == RECOVERY_PLAN_SCHEMA:
+            reads.allow_recovery_inputs()
         need(not os.path.lexists(dest) and not os.path.lexists(output), 'FRESH_OUTPUT_REQUIRED')
         reads.read(Path(__file__).resolve(), 512*1024, p['self_sha256'])
         refs = {k: reads.read(path(v['path']), 4*1024**2, v['sha256'],

@@ -311,8 +311,18 @@ class ExportContractTests(unittest.TestCase):
         if recovery:
             recovery_args = self.recovery_fixture(root, height=1)
             supervisor.update(recovery_args[2])
+            supervisor.update(schema='cec-concurrent-supervisor-v1', driver_exit_code=0,
+                manifest_sha256=manifest_hash, mode='cec', kind='real_wallet', cgroup_io_mode='unavailable',
+                performance_population=False, measured_actions=0, cleanup_failure_codes=[],
+                lifecycle_task_io={'complete': True})
         supervisor_hash = put(case / 'result.json', supervisor)
-        closeout_hash = put(case / 'closeout.json', {'status': 'PASS', 'run_id': run_id})
+        closeout = {'status': 'PASS', 'run_id': run_id}
+        if recovery:
+            closeout.update(schema='cec-concurrent-closeout-v1', supervisor_result_status='PASS',
+                cgroup_io_mode='unavailable', lifecycle_accounting_complete=True, result_sha256=supervisor_hash,
+                resource_accounting_disposition='RECOVERY_LIFECYCLE_ONLY_NO_RESOURCE_MEASUREMENT',
+                recovery_native_result_sha256=X.hash_file(case/'a4-recovery/result.json', maximum=X.MAX_JSON, private=True)[0])
+        closeout_hash = put(case / 'closeout.json', closeout)
         route = {'source_commit': commit, 'source_sha256': {'public-source': value}}
         identity = self.w09_identity(mode, measured)
         identity.update(privacy_export_status='NOT_SCANNED_PRIVATE_STAGING', run_id=run_id,
@@ -640,7 +650,7 @@ class ExportContractTests(unittest.TestCase):
                 changed = (candidate.parent / 'a4-recovery/result.json' if recovery else Path(tmp) / 'workload.json')
                 changed.write_bytes(X.encoded({'public_changed': True}))
                 with patch.object(X, 'SUPPORT_EVIDENCE', evidence), self.assertRaisesRegex(X.Refused,
-                    'RECOVERY_NATIVE_SCANNER_BINDING' if recovery else 'W09_RETAINED_WORKLOAD_BINDING'):
+                    'RECOVERY_CLOSEOUT_NATIVE_DIGEST' if recovery else 'W09_RETAINED_WORKLOAD_BINDING'):
                     X.run_checked_inputs(*args)
 
     def test_recovery_scanner_requires_original_four_and_separate_bound_restored_surface(self):

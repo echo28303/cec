@@ -33,7 +33,7 @@ if len(_PROJECT_PARENTS) != 1:
 PROJECT_PARENT = _PROJECT_PARENTS[0]
 SUPPORT = PROJECT_PARENT / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', 'f33ee51ddc9d116aed2e1976a712318de9701b81c24b3649c5f91cdfd14fc56d'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', 'af927b36f7a43604b647f148375309d894d7c66aed3da6ab11c9c5930ab54282'),
     'network': ('scripts/cec-bench-network.py', '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec'),
     'summary': ('scripts/cec-benchmark-summary.py', '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f'),
     'load_summary': ('scripts/cec-load-summary.py', '4d0b5f89a7c4136afbd89917daa363d5b28a72eb7e4994822deed60fce9cbcd3'),
@@ -3781,7 +3781,7 @@ def collection_inputs(run, directory, execution):
     supervisor, result_hash = inputs.read(directory / 'result.json')
     closeout, closeout_hash = inputs.read(directory / 'closeout.json')
     stopped_context(supervisor, closeout, run.manifest, run.manifest_hash, result_hash,
-        execution='concurrent' if execution in ('w06', 'w09', 'recovery') else execution)
+        execution='concurrent' if execution in ('w06', 'w09') else execution)
     if execution == 'w06':
         require(supervisor.get('driver', {}).get('schema') in ('cec-a5-w06-readiness-result-v1', 'cec-a5-w06-measured-result-v1')
                 and supervisor['driver'].get('state') == 'PASS'
@@ -3791,6 +3791,9 @@ def collection_inputs(run, directory, execution):
         require(supervisor.get('driver',{}).get('schema')=='cec-a5-w09-driver-checked-v1'
                 and supervisor['driver']['state']=='PASS' and supervisor.get('cleanup_failure_codes')==[], 'W09_TYPED_STOPPED_CONTEXT')
     if execution == 'recovery':
+        native, native_hash = inputs.read(directory/'a4-recovery/result.json')
+        require(native == supervisor.get('a4_recovery')
+                and closeout.get('recovery_native_result_sha256') == native_hash, 'RECOVERY_CLOSEOUT_NATIVE_DIGEST')
         require(supervisor.get('kind') == 'real_wallet' and run.manifest['mode'] == 'cec'
                 and supervisor.get('cleanup_failure_codes') == []
                 and supervisor.get('stopped', {}).get('status') == 'STOPPED'
@@ -3939,12 +3942,20 @@ def stopped_context(supervisor, closeout, manifest, manifest_hash, result_hash, 
         and supervisor['mode'] == manifest['mode'] and supervisor['cgroup_io_mode'] in {'required', 'unavailable'}
         and supervisor.get('lifecycle_task_io', {}).get('complete') is True,
         'COMPLETE_COLLECTION_REQUIRED')
-    require(closeout['schema'] == 'cec-' + execution + '-closeout-v1' and closeout['status'] == 'PASS'
+    recovery = execution == 'recovery'
+    closeout_execution = 'concurrent' if recovery else execution
+    require(closeout['schema'] == 'cec-' + closeout_execution + '-closeout-v1' and closeout['status'] == 'PASS'
         and closeout['supervisor_result_status'] == 'PASS' and closeout['run_id'] == manifest['run_id']
         and closeout['cgroup_io_mode'] == supervisor['cgroup_io_mode']
         and closeout.get('lifecycle_accounting_complete') is True
-        and closeout.get('resource_accounting_disposition') == 'MATCHING_LIFECYCLE_ACCOUNTING'
+        and closeout.get('resource_accounting_disposition') ==
+            ('RECOVERY_LIFECYCLE_ONLY_NO_RESOURCE_MEASUREMENT' if recovery else 'MATCHING_LIFECYCLE_ACCOUNTING')
         and closeout['result_sha256'] == result_hash, 'STOPPED_CLOSEOUT_REQUIRED')
+    if recovery:
+        require(supervisor.get('kind') == 'real_wallet' and supervisor.get('mode') == 'cec'
+                and supervisor.get('performance_population') is False and supervisor.get('measured_actions') == 0
+                and supervisor.get('a4_recovery',{}).get('status') == 'PASS'
+                and supervisor.get('cleanup_failure_codes') == [], 'RECOVERY_CLOSEOUT_EXACT_SCOPE')
     if execution == 'sequential':
         require(supervisor.get('cleanup_failure_codes') == [] and supervisor.get('kind') == 'real_wallet'
             and not any(name in supervisor for name in ('failure_code', 'cleanup_error', 'evidence_error', 'termination_signal')),

@@ -2431,11 +2431,12 @@ class ConcurrentExport(unittest.TestCase):
             'run_id': RUN_ID, 'manifest_sha256': HASH, 'mode': 'cec', 'kind': 'real_wallet',
             'cgroup_io_mode': 'required', 'lifecycle_task_io': self.accounting(), 'cleanup_failure_codes': [],
             'stopped': {'status': 'STOPPED', 'history_preserved': True, 'process_records': 8},
-            'a4_recovery': native, 'verified_replay': replay, 'workload_sha256': workload_hash, 'freezes': freezes}
+            'performance_population': False, 'measured_actions': 0, 'a4_recovery': native, 'verified_replay': replay, 'workload_sha256': workload_hash, 'freezes': freezes}
         result_hash = X.S.sha(self.put(directory/'result.json', supervisor))
         closeout_hash = X.S.sha(self.put(directory/'closeout.json', {'schema': 'cec-concurrent-closeout-v1',
             'status': 'PASS', 'supervisor_result_status': 'PASS', 'run_id': RUN_ID, 'cgroup_io_mode': 'required',
-            'lifecycle_accounting_complete': True, 'resource_accounting_disposition': 'MATCHING_LIFECYCLE_ACCOUNTING',
+            'lifecycle_accounting_complete': True, 'resource_accounting_disposition': 'RECOVERY_LIFECYCLE_ONLY_NO_RESOURCE_MEASUREMENT',
+            'recovery_native_result_sha256': native_hash,
             'result_sha256': result_hash}))
         hashes = {'run_manifest': HASH, 'supervisor_result': result_hash, 'closeout': closeout_hash,
             'driver_freeze': HASH, 'network_freeze': HASH, 'recovery_native_result': native_hash,
@@ -2504,8 +2505,10 @@ class ConcurrentExport(unittest.TestCase):
             X.recovery_builder({'source_sha256': {'scripts/cec-a4-recovery-inputs.py': '0'*64}})
         supervisor = X.S.read_json(context[3]/'result.json', private=True)
         supervisor['a4_recovery']['schema'] = 'cec-a4-unrelated-native-result-v1'
+        native_hash = X.S.sha(self.put(context[3]/'a4-recovery/result.json', supervisor['a4_recovery']))
         result_hash = X.S.sha(self.put(context[3]/'result.json', supervisor))
         closeout = X.S.read_json(context[3]/'closeout.json', private=True); closeout['result_sha256'] = result_hash
+        closeout['recovery_native_result_sha256'] = native_hash
         self.put(context[3]/'closeout.json', closeout)
         with self.assertRaisesRegex(X.Failure, '^RECOVERY_TYPED_STOPPED_CONTEXT$'):
             self.run_combine(context, execution='recovery', recovery_authority=authority)

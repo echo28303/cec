@@ -1,5 +1,6 @@
 """Public positive-preparation component tests; no native process or private state."""
 import copy
+import hashlib
 import importlib.util
 from pathlib import Path
 import tempfile
@@ -22,7 +23,7 @@ def config():
         "output_name": "native-n02-positive-public",
         "limits": {
             "max_frame": 1024, "max_inflight": 4, "max_per_peer": 2,
-            "request_timeout_ms": 100, "overall_deadline_ms": 5000,
+            "request_timeout_ms": 100, "overall_deadline_ms": 10000,
             "drain_timeout_ms": 100, "hold_ms": 100,
         },
         "resources": {
@@ -135,7 +136,7 @@ class PositivePreparation(unittest.TestCase):
                 "scripts/ironwood-concurrent-namespace.py",
                 "scripts/cec-namespace-benchmark-prepare.py",
             }
-            paths = required | {f"public/source-{index}.txt" for index in range(21)}
+            paths = required | {f"public/source-{index}.txt" for index in range(23)}
             self.assertEqual(len(paths), P.POSITIVE_SOURCE_COUNT)
             full = {name: P.sha(("source:" + name).encode()) for name in paths}
             build = {"source_commit": plan["source_commit"], "source_files": full,
@@ -219,6 +220,36 @@ class PositivePreparation(unittest.TestCase):
                         P.positive_authority(plan, build, driver, network, rejected, runtime)
                 finally:
                     rejected.close()
+
+    def test_reader_accepts_exact_qualified_supplemental_image_sizes(self):
+        helper_bytes = 83_468_200
+        proof_bytes = 55_967_592
+        self.assertLess(helper_bytes, P.POSITIVE_SUPPLEMENTAL_IMAGE_MAX)
+        self.assertLess(proof_bytes, P.POSITIVE_SUPPLEMENTAL_IMAGE_MAX)
+        self.assertLess(128 * 1024**2, helper_bytes + proof_bytes)
+        self.assertLess(P.READ_INPUT_TOTAL_MAX, helper_bytes + proof_bytes)
+        self.assertLess(helper_bytes + proof_bytes, P.POSITIVE_READ_INPUT_TOTAL_MAX)
+        with tempfile.TemporaryDirectory(prefix="cec-qualified-image-bounds-") as temporary:
+            reads = P.Reads()
+            reads.allow_positive_inputs()
+            try:
+                for name, size in (("n02_malformed_pressure", helper_bytes),
+                                   ("a4_malformed_proof", proof_bytes)):
+                    image = Path(temporary) / name
+                    with image.open("wb") as stream:
+                        stream.write(b"\x7fELF")
+                        stream.truncate(size)
+                    image.chmod(0o500)
+                    with image.open("rb") as stream:
+                        wanted = hashlib.file_digest(stream, "sha256").hexdigest()
+                    raw = reads.read(image, P.POSITIVE_SUPPLEMENTAL_IMAGE_MAX,
+                                     wanted, private=True)
+                    self.assertEqual(len(raw), size)
+                    del raw
+                self.assertEqual(reads.total, helper_bytes + proof_bytes)
+                reads.recheck()
+            finally:
+                reads.close()
 
     def test_coordinator_cli_prefix_and_ordinary_argv_are_stable(self):
         with tempfile.TemporaryDirectory(prefix="cec-public-positive-command-") as temporary:

@@ -31,7 +31,8 @@ class Campaign(unittest.TestCase):
                 **({'w08_node_build':reference}if case=='w08'else{})}for case in ('w07','w08')},
             'toolchain':{name:{'path':'/usr/bin/'+name,'sha256':'a'*64}for name in ('python','env','timeout','cargo')},
             'freeze_command':reference,'route':reference,'adoption':reference,'guard_candidate':reference,
-            'freeze_operation':{'label':'a5-test-freeze','cpus':'20-23','timeout':600},
+            'freeze_operation':{'label':'a5-test-freeze','cpus':'20-23','timeout':600,
+                'output':str(self.directory/'published')},
             'supplemental':{name:reference for name in ('w09_authority','w06_authority')}}
         self.patches=[patch.object(M,'FUTURE',self.output),patch.object(M,'CANDIDATE',self.directory)]
         for item in self.patches:item.start()
@@ -74,6 +75,7 @@ class Campaign(unittest.TestCase):
             self.assertEqual(argv[argv.index('--engine-guard-candidate')+1],self.bindings['guard_candidate']['path'])
             self.assertFalse(any('DERIVE_'in x or '{'in x for x in argv))
             recipe=row['preparation_recipe']
+            self.assertEqual(recipe['freeze_output'],self.bindings['freeze_operation']['output'])
             self.assertNotIn('run_id',recipe);self.assertNotIn('manifest_sha256',recipe)
             self.assertNotIn('initializer',recipe['references'])
             self.assertTrue(all(len(recipe[k])<=39 for k in ('name','initializer_label','freeze_label')))

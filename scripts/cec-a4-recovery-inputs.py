@@ -209,7 +209,7 @@ def collect(run_path,name,authority_path,output):
     directory=run.path/"evidence"/("concurrent-"+name)
     with run.lock(False):
         need(not any(run.check_process(p) for p in run.processes()),"RECOVERY_COLLECT_REQUIRES_STOPPED_RUN")
-        inputs,supervisor,hashes=X.collection_inputs(run,directory,"concurrent")
+        inputs,supervisor,hashes=X.collection_inputs(run,directory,"recovery")
         before=supervisor["resource_contract_before"]
         X.S.stopped_unit(X.S.systemd_properties(before["unit"],["Id","LoadState","ActiveState","MainPID","InvocationID"]),before)
         native,native_hash=inputs.read(directory/"a4-recovery/result.json")

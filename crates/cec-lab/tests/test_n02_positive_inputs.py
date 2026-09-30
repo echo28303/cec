@@ -23,7 +23,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 CONTROLLER = ROOT / "crates/cec-lab/tests/ironwood_n02_native.py"
-CONTROLLER_SHA256 = "f85302dc5f27db8a7e8f8e000603819ff8c0381186c989c0130c894e28eed0bf"
+CONTROLLER_SHA256 = "a2ea4dee5e1b4d8a7cc834bdb17a94c8d417ac3630e911965e71114bd34de1a1"
 SIDECAR = Path("/media/echo/WD4TB1/privacy_coin/cec-support/evidence/"
                "n02-helper-image-provenance-20260920/"
                "N02-HELPER-IMAGE-SIDECAR.candidate.json")
@@ -396,6 +396,18 @@ class PositiveInputs(unittest.TestCase):
             self.build()
         self.assertEqual(len(PublicLaunch.instances), 1)
         self.assertTrue(PublicLaunch.instances[0].closed)
+
+    def test_refuses_superseded_proof_generator_image_pin(self):
+        self.assertEqual(
+            I.N02_PROOF_IMAGE_SHA256,
+            "7472188a4d8803afaa9f394db39495a2b7e5729f62f396cf89c17f5e9b793b2d",
+        )
+        self.authority["proof_generator_image"]["sha256"] = (
+            "24e61231fde5995bbc551d789c1790b74813c3af8dbd7d1b5ec54907d20751e1"
+        )
+        with self.assertRaisesRegex(I.Failure, "N02_PROOF_IMAGE_BINDING"):
+            self.build()
+        self.assertEqual(PublicLaunch.instances, [])
 
     def test_primary_controller_and_sidecar_inputs_are_exactly_pinned(self):
         self.assertEqual(sha(CONTROLLER), CONTROLLER_SHA256)
