@@ -364,9 +364,9 @@ async fn case(
         max_per_peer: 2,
         request_timeout: Duration::from_millis(750),
     };
-    for i in 0..3 {
+    for key in &transport {
         networks.push(Some(checked(
-            fixed::start(transport[i].clone(), config.clone()).await,
+            fixed::start(key.clone(), config.clone()).await,
             "CONTROLLED_NETWORK",
         )?));
     }
@@ -625,10 +625,10 @@ async fn case(
         write_new(&root.join("full-valid-receipt.bin"), &receipt)?;
         write_new(&root.join("same-tx-invalid-receipt.bin"), &invalid)?;
         for lookup in 0..2 {
-            for remote in 1..3 {
+            for (remote, network) in networks.iter_mut().enumerate().skip(1) {
                 let valid = lookup == 1 && remote == 2;
                 jobs.push(tokio::spawn(artifact_responder(
-                    take_receiver(networks[remote].as_mut().ok_or("ARTIFACT_REMOTE")?),
+                    take_receiver(network.as_mut().ok_or("ARTIFACT_REMOTE")?),
                     node.clone(),
                     tx,
                     if valid {

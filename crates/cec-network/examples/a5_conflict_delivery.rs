@@ -25,7 +25,7 @@ fn need(ok: bool, code: &'static str) -> Result<()> {
 fn id(value: &str) -> Result<Id> {
     need(value.len() == 64, "ID_BOUND")?;
     let mut result = [0; 32];
-    for (i, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (i, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let nibble = |v| match v {
             b'0'..=b'9' => Ok(v - b'0'),
             b'a'..=b'f' => Ok(v - b'a' + 10),

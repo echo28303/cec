@@ -483,7 +483,7 @@ fn run() -> Check {
     // Coordinator disappears after checkpointing unrelated work. A second
     // reopen must retain committed history plus every unresolved reservation.
     drop(writers);
-    for i in 0..4 {
+    for (i, original_vote) in original.iter().enumerate() {
         let w = checked(
             DurableWriter::open(
                 config(&root, i),
@@ -512,7 +512,7 @@ fn run() -> Check {
             )?;
         }
         need(
-            checked(w.pending_votes(), "FINAL_VOTES")?.contains(&original[i]),
+            checked(w.pending_votes(), "FINAL_VOTES")?.contains(original_vote),
             "FINAL_VOTE_RETAINED",
         )?;
     }

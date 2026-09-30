@@ -199,7 +199,7 @@ fn construct(args: &Args) -> Result<Vec<u8>> {
     )?;
     let no_spend_keys: [SpendAuthorizingKey; 0] = [];
     let mint_bundle = stage(
-        mint_proven.apply_signatures(&mut rng, [0; 32], &no_spend_keys),
+        mint_proven.apply_signatures(rng, [0; 32], &no_spend_keys),
         "MINT_AUTHORIZATION",
     )?;
     stage(
@@ -256,9 +256,7 @@ fn construct(args: &Args) -> Result<Vec<u8>> {
     )?;
     let signing_keys = [SpendAuthorizingKey::from(&sender)];
     let preview = stage(
-        proven
-            .clone()
-            .apply_signatures(&mut rng, [0; 32], &signing_keys),
+        proven.clone().apply_signatures(rng, [0; 32], &signing_keys),
         "PAYMENT_PREVIEW",
     )?;
     stage(
@@ -281,7 +279,7 @@ fn construct(args: &Args) -> Result<Vec<u8>> {
     bytes.extend_from_slice(&body);
     let digest = wallet_digest(&bytes);
     let authorized = stage(
-        proven.apply_signatures(&mut rng, digest, &signing_keys),
+        proven.apply_signatures(rng, digest, &signing_keys),
         "PAYMENT_AUTHORIZATION",
     )?;
     append_authorization(&mut bytes, &authorized);
