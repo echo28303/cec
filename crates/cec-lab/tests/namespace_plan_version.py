@@ -47,8 +47,14 @@ class NamespacePlanVersion(unittest.TestCase):
             raise AssertionError('Expected exactly one namespace supervision boundary')
         cls.expression = compile(ast.Expression(calls[0]), str(source), 'eval')
 
-    def capture(self, workload, *, sequential=False, selected_w07=False):
-        schedule = V.validate_workload(workload) if sequential else B.validate_workload(workload)
+    def capture(self, workload, *, sequential=False, selected_w07=False, selected_w06=False):
+        if selected_w06:
+            controller = load('namespace_w06_controller', 'crates/cec-lab/tests/a5_malformed_native.py')
+            controller.workload(workload)
+            controller.honest_workload(workload, 'consensus_only')
+            schedule = {'schema': 'cec-concurrent-load-plan-v3'}
+        else:
+            schedule = V.validate_workload(workload) if sequential else B.validate_workload(workload)
         captured = []
 
         def supervise(*args, **kwargs):
@@ -58,7 +64,7 @@ class NamespacePlanVersion(unittest.TestCase):
             return 0
 
         owner = SimpleNamespace(observe=object())
-        hook, launch, w07 = object(), object(), object()
+        hook, launch, w07, combined_hook = object(), object(), object(), object()
         client = SimpleNamespace(sample_request=object())
         context = {'B': SimpleNamespace(supervise=supervise), 'C': object(),
             'T': SimpleNamespace(LabFacade=lambda lab, client: (lab, client)),
@@ -69,14 +75,15 @@ class NamespacePlanVersion(unittest.TestCase):
             'value': {'cgroup_io_mode': 'unavailable'}, 'freezes': {},
             'generated_sha': '0' * 64, 'namespaces': {}, 'hook': hook,
             'launch': launch, 'work_deadline': 123, 'schedule': schedule,
-            'sequential': sequential, 'selected_w07': selected_w07}
+            'sequential': sequential, 'selected_w07': selected_w07,
+            'selected_w06': selected_w06, 'selected_w09': False, 'combined_hook': combined_hook}
         if selected_w07:
             context.update(w07=w07, selected_plan={'schema': schedule['schema']})
         self.assertEqual(eval(self.expression, context), 0)
         self.assertEqual(len(captured), 1)
         bound = captured[0]
         self.assertIs(bound['run'], owner)
-        self.assertIs(bound['network_hook'], hook)
+        self.assertIs(bound['network_hook'], combined_hook if selected_w06 else hook)
         self.assertIs(bound['launch_context'], launch)
         self.assertIs(bound['storage_requester'], client.sample_request)
         self.assertIs(bound['child_observer'], owner.observe)
@@ -106,6 +113,11 @@ class NamespacePlanVersion(unittest.TestCase):
                     'schedule': {'arrival_interval_ms': 5000, 'offered_interval_ms': 30000,
                                  'drain_seconds': 120}}
         self.assertEqual(self.capture(workload, selected_w07=True), 'cec-concurrent-load-plan-v3')
+
+    def test_w06_v3_forwards_actual_readiness_workload_and_composed_hook(self):
+        builder = load('namespace_w06_builder', 'scripts/cec-a5-w06-malformed-inputs.py')
+        self.assertEqual(self.capture(builder.workload('readiness'), selected_w06=True),
+                         'cec-concurrent-load-plan-v3')
 
     def test_w08_v4_is_forwarded_without_w07_context(self):
         workload = json.loads((ROOT / 'crates/cec-lab/tests/w08_workload.json').read_text())
