@@ -52,18 +52,40 @@ pub type Result<T> = std::result::Result<T, NetworkError>;
 #[derive(Default)]
 struct FrameBudget {
     used: AtomicUsize,
+    peak: AtomicUsize,
+    refused: AtomicU64,
+    readers: AtomicUsize,
+    readers_peak: AtomicUsize,
 }
 impl FrameBudget {
     fn acquire(self: &Arc<Self>, bytes: usize) -> Result<FrameCharge> {
-        self.used
+        let previous = self
+            .used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|n| *n <= MAX_QUEUED_BYTES)
             })
-            .map_err(|_| NetworkError::Busy)?;
+            .map_err(|_| {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                NetworkError::Busy
+            })?;
+        self.peak.fetch_max(previous + bytes, Ordering::Relaxed);
         Ok(FrameCharge {
             budget: self.clone(),
             bytes,
         })
+    }
+}
+struct ReadCharge(Arc<FrameBudget>);
+impl ReadCharge {
+    fn new(budget: &Arc<FrameBudget>) -> Self {
+        let active = budget.readers.fetch_add(1, Ordering::AcqRel) + 1;
+        budget.readers_peak.fetch_max(active, Ordering::Relaxed);
+        Self(budget.clone())
+    }
+}
+impl Drop for ReadCharge {
+    fn drop(&mut self) {
+        self.0.readers.fetch_sub(1, Ordering::AcqRel);
     }
 }
 struct FrameCharge {
@@ -201,6 +223,7 @@ struct Codec {
 }
 impl Codec {
     async fn read<T: AsyncRead + Unpin + Send>(&self, io: &mut T) -> io::Result<FrameBytes> {
+        let _reader = ReadCharge::new(&self.budget);
         let mut prefix = [0; 4];
         io.read_exact(&mut prefix).await?;
         let n = u32::from_le_bytes(prefix) as usize;
@@ -281,6 +304,9 @@ struct Counters {
     sent: AtomicU64,
     received: AtomicU64,
     rejected: AtomicU64,
+    requests: AtomicUsize,
+    requests_peak: AtomicUsize,
+    per_peer_peak: AtomicUsize,
 }
 /// Logical complete CEC frame bytes accepted by this transport; excludes
 /// TCP/Noise/Yamux overhead and the separate native engine peer network.
@@ -289,6 +315,18 @@ pub struct NetworkCounters {
     pub bytes_sent: u64,
     pub bytes_received: u64,
     pub rejected: u64,
+    pub queued_bytes: usize,
+    pub queued_bytes_peak: usize,
+    pub queued_bytes_limit: usize,
+    pub byte_budget_refused: u64,
+    pub active_read_streams: usize,
+    pub read_streams_peak: usize,
+    pub read_streams_limit: usize,
+    pub admitted_requests: usize,
+    pub admitted_requests_peak: usize,
+    pub admitted_requests_limit: usize,
+    pub per_peer_requests_peak: usize,
+    pub per_peer_requests_limit: usize,
 }
 
 enum Command {
@@ -350,6 +388,19 @@ impl NetworkHandle {
             bytes_sent: self.counters.sent.load(Ordering::Relaxed),
             bytes_received: self.counters.received.load(Ordering::Relaxed),
             rejected: self.counters.rejected.load(Ordering::Relaxed),
+            queued_bytes: self.budget.used.load(Ordering::Acquire),
+            queued_bytes_peak: self.budget.peak.load(Ordering::Relaxed),
+            queued_bytes_limit: MAX_QUEUED_BYTES,
+            byte_budget_refused: self.budget.refused.load(Ordering::Relaxed),
+            active_read_streams: self.budget.readers.load(Ordering::Acquire),
+            read_streams_peak: self.budget.readers_peak.load(Ordering::Relaxed),
+            read_streams_limit: resource_bounds(&self.config)
+                .map_or(0, |b| b.connections as usize * b.streams_per_connection),
+            admitted_requests: self.counters.requests.load(Ordering::Acquire),
+            admitted_requests_peak: self.counters.requests_peak.load(Ordering::Relaxed),
+            admitted_requests_limit: self.config.max_inflight,
+            per_peer_requests_peak: self.counters.per_peer_peak.load(Ordering::Relaxed),
+            per_peer_requests_limit: self.config.max_per_peer,
         }
     }
 }
@@ -581,7 +632,24 @@ pub async fn start(key: identity::Keypair, config: NetworkConfig) -> Result<Runn
                     _=>{},
                 }
             }
+            let admitted = pending.len() + inbound.len();
+            counters.requests.store(admitted, Ordering::Release);
+            counters
+                .requests_peak
+                .fetch_max(admitted, Ordering::Relaxed);
+            let mut peers = HashMap::<PeerId, usize>::new();
+            for (peer, _, _) in pending.values() {
+                *peers.entry(*peer).or_default() += 1;
+            }
+            for peer in inbound.values() {
+                *peers.entry(*peer).or_default() += 1;
+            }
+            counters.per_peer_peak.fetch_max(
+                peers.values().copied().max().unwrap_or(0),
+                Ordering::Relaxed,
+            );
         }
+        counters.requests.store(0, Ordering::Release);
         for (_, confirmation) in sent {
             let _ = confirmation.send(Err(NetworkError::Unavailable));
         }
@@ -608,6 +676,49 @@ mod tests {
             profile: [3; 32],
         }
     }
+    #[test]
+    fn admission_budget_high_water_survives_release_and_refusal() {
+        let budget = Arc::new(FrameBudget::default());
+        let first = budget.acquire(MAX_QUEUED_BYTES).unwrap();
+        assert_eq!(budget.used.load(Ordering::Acquire), MAX_QUEUED_BYTES);
+        assert!(matches!(budget.acquire(1), Err(NetworkError::Busy)));
+        assert_eq!(budget.refused.load(Ordering::Relaxed), 1);
+        drop(first);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        assert_eq!(budget.peak.load(Ordering::Relaxed), MAX_QUEUED_BYTES);
+        let second = budget.acquire(8).unwrap();
+        drop(second);
+        assert_eq!(budget.peak.load(Ordering::Relaxed), MAX_QUEUED_BYTES);
+    }
+
+    #[tokio::test]
+    async fn truncated_codec_releases_reader_and_bytes_but_retains_peaks() {
+        let budget = Arc::new(FrameBudget::default());
+        let codec = Codec {
+            context: context(),
+            max: 65536,
+            budget: budget.clone(),
+        };
+        let mut stream = Cursor::new(83u32.to_le_bytes().to_vec());
+        assert!(codec.read(&mut stream).await.is_err());
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        assert_eq!(budget.readers.load(Ordering::Acquire), 0);
+        assert_eq!(budget.peak.load(Ordering::Relaxed), 87);
+        assert_eq!(budget.readers_peak.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cancellation_releases_read_gauge_without_erasing_high_water() {
+        let budget = Arc::new(FrameBudget::default());
+        let first = ReadCharge::new(&budget);
+        let second = ReadCharge::new(&budget);
+        assert_eq!(budget.readers.load(Ordering::Acquire), 2);
+        drop(first);
+        drop(second);
+        assert_eq!(budget.readers.load(Ordering::Acquire), 0);
+        assert_eq!(budget.readers_peak.load(Ordering::Relaxed), 2);
+    }
+
     #[test]
     fn resource_configuration_accounts_for_combined_frame_storage() {
         let peers = (0..4)

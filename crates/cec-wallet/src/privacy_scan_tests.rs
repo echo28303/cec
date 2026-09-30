@@ -123,6 +123,39 @@ fn within(root: &Path, path: &Path) -> ScanResult<()> {
         "NONCANONICAL_PATH",
     )
 }
+
+fn recovery_wallet_pair(root: &Path, wallet: &Path, keyring: &Path) -> bool {
+    let Ok(relative) = wallet.strip_prefix(root) else {
+        return false;
+    };
+    let parts: Vec<_> = relative.components().collect();
+    if parts.len() != 5
+        || parts
+            .iter()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return false;
+    }
+    let Some(case) = parts[1].as_os_str().to_str() else {
+        return false;
+    };
+    let Some(name) = case.strip_prefix("concurrent-") else {
+        return false;
+    };
+    !name.is_empty()
+        && name.len() <= 48
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && parts[0].as_os_str() == "evidence"
+        && parts[2].as_os_str() == "a4-recovery"
+        && parts[3].as_os_str() == "backup-rescan"
+        && parts[4].as_os_str() == "restored-wallet"
+        && wallet
+            .parent()
+            .is_some_and(|parent| keyring == parent.join("restored-keyring"))
+}
 fn read(path: &Path, maximum: usize) -> ScanResult<Vec<u8>> {
     let file = check(
         OpenOptions::new()
@@ -316,6 +349,15 @@ impl Inputs {
             ));
         }
         for source in &plan.wallets {
+            let restored = recovery_wallet_pair(
+                &plan.run_directory,
+                &source.wallet_directory,
+                &source.keyring_directory,
+            );
+            need(
+                !restored || plan.wallets.len() == 1,
+                "RECOVERY_RESTORED_GROUP_MUST_BE_SEPARATE",
+            )?;
             for (directory, ordinary, retained) in [
                 (&source.wallet_directory, "wallets", "conflicting-wallet"),
                 (&source.keyring_directory, "keyrings", "conflicting-keyring"),
@@ -323,7 +365,8 @@ impl Inputs {
                 within(&plan.run_directory, directory)?;
                 private(directory, true)?;
                 need(
-                    directory.starts_with(plan.run_directory.join(ordinary))
+                    restored
+                        || directory.starts_with(plan.run_directory.join(ordinary))
                         || directory
                             == &plan
                                 .run_directory
@@ -1149,6 +1192,39 @@ fn matcher_length_bounds_and_duplicate_canaries_remain_bounded() {
             && matchers.bytes == bytes
             && matchers.coverage.get("duplicate_only") == Some(&2),
         "PRIVACY_CANARY_DEDUPLICATION_FAILED"
+    );
+}
+
+#[test]
+fn recovery_restored_scan_scope_requires_exact_case_and_paired_keyring() {
+    let root = Path::new("/public-synthetic-run");
+    let parent = root.join("evidence/concurrent-recovery-01/a4-recovery/backup-rescan");
+    let wallet = parent.join("restored-wallet");
+    let keyring = parent.join("restored-keyring");
+    assert!(recovery_wallet_pair(root, &wallet, &keyring));
+    for changed in [
+        root.join("keyrings/r00"),
+        parent.join("restored-keyring/child"),
+        root.join("evidence/concurrent-other/a4-recovery/backup-rescan/restored-keyring"),
+    ] {
+        assert!(!recovery_wallet_pair(root, &wallet, &changed));
+    }
+    for changed in [
+        root.join("evidence/concurrent-/a4-recovery/backup-rescan/restored-wallet"),
+        root.join("evidence/sequential-recovery-01/a4-recovery/backup-rescan/restored-wallet"),
+        parent.join("../restored-wallet"),
+        parent.join("restored-wallet/child"),
+    ] {
+        assert!(!recovery_wallet_pair(root, &changed, &keyring));
+    }
+    let canary = b"PUBLIC_RECOVERY_SCOPE_CANARY_32_BYTES_ONLY";
+    let mut matchers = Matchers::new();
+    assert!(matchers.add("restored_fixture_only", canary).is_ok());
+    let mut reader = std::io::Cursor::new(canary);
+    assert!(
+        matchers
+            .scan(&mut reader, canary.len() as u64)
+            .is_ok_and(|value| value.0)
     );
 }
 

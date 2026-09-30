@@ -428,7 +428,7 @@ class Matrix:
         require(type(metrics) is dict
                 and set(metrics) == {"submitted", "rejected", "collector_completed", "collector_unresolved",
                                      "reserve", "publish", "collector", "verify", "timing_scope", "transport",
-                                     "storage", "diagnostics"},
+                                     "storage", "diagnostics", "network_admission"},
                 "AGGREGATE_METRICS_KEYS")
         for name in ["submitted", "rejected", "collector_completed", "collector_unresolved"]:
             require(type(metrics[name]) is int and 0 <= metrics[name] < 2**64, "AGGREGATE_COUNTER_BOUND")
@@ -446,6 +446,26 @@ class Matrix:
                 "AGGREGATE_TRANSPORT_KEYS")
         for name in ["logical_frame_bytes_sent", "logical_frame_bytes_received", "rejected"]:
             require(type(transport[name]) is int and 0 <= transport[name] < 2**64, "AGGREGATE_TRANSPORT_BOUND")
+        admission = metrics["network_admission"]
+        counters = {"queued_bytes", "queued_bytes_peak", "queued_bytes_limit", "byte_budget_refused",
+                    "active_read_streams", "read_streams_peak", "read_streams_limit",
+                    "admitted_requests", "admitted_requests_peak", "admitted_requests_limit",
+                    "per_peer_requests_peak", "per_peer_requests_limit"}
+        require(type(admission) is dict and set(admission) == counters | {"schema", "scope"},
+                "AGGREGATE_ADMISSION_KEYS")
+        require(admission["schema"] == "cec-network-admission-v1"
+                and admission["scope"] == "aggregate CEC frame allocations and codec read streams since transport start; counters sampled independently; excludes kernel/Noise/Yamux buffers and caller-owned bytes",
+                "AGGREGATE_ADMISSION_SCOPE")
+        require(all(type(admission[name]) is int and 0 <= admission[name] < 2**64 for name in counters),
+                "AGGREGATE_ADMISSION_BOUND")
+        for current, peak, limit in [("queued_bytes", "queued_bytes_peak", "queued_bytes_limit"),
+                                     ("active_read_streams", "read_streams_peak", "read_streams_limit"),
+                                     ("admitted_requests", "admitted_requests_peak", "admitted_requests_limit")]:
+            require(admission[limit] > 0 and admission[current] <= admission[limit]
+                    and admission[peak] <= admission[limit], "AGGREGATE_ADMISSION_BOUND")
+        require(admission["per_peer_requests_limit"] > 0
+                and admission["per_peer_requests_peak"] <= admission["per_peer_requests_limit"],
+                "AGGREGATE_ADMISSION_BOUND")
         storage = metrics["storage"]
         require(type(storage) is dict and set(storage) == set(STORAGE_FIELDS), "AGGREGATE_STORAGE_KEYS")
         context = storage["context"]

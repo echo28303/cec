@@ -29,7 +29,19 @@ def aggregate(*, last=2, available=True):
         "timing_scope": "monotonic within this node; bounded last1024 samples; collector completion is not wallet finality",
         "transport": {"logical_frame_bytes_sent": 100, "logical_frame_bytes_received": 90,
                       "rejected": 0, "scope": "CEC frame attempts; excludes native engine,TCP,Noise,Yamux"},
+        "network_admission": admission(),
         "storage": storage, "diagnostics": B.diagnostics(last=last, available=available),
+    }
+
+
+def admission():
+    return {
+        "schema": "cec-network-admission-v1",
+        "scope": "aggregate CEC frame allocations and codec read streams since transport start; counters sampled independently; excludes kernel/Noise/Yamux buffers and caller-owned bytes",
+        "queued_bytes": 0, "queued_bytes_peak": 4096, "queued_bytes_limit": 32 * 1024**2,
+        "byte_budget_refused": 1, "active_read_streams": 0, "read_streams_peak": 4,
+        "read_streams_limit": 64, "admitted_requests": 0, "admitted_requests_peak": 4,
+        "admitted_requests_limit": 4, "per_peer_requests_peak": 2, "per_peer_requests_limit": 4,
     }
 
 
@@ -77,6 +89,21 @@ class ApiMetricsShape(unittest.TestCase):
                 target = target[component]
             target[CANARY] = None
             self.reject(code, value)
+
+    def test_admission_exact_public_scalar_shape_rejects_canaries_and_invalid_bounds(self):
+        value = aggregate()
+        value["network_admission"][CANARY] = 1
+        self.reject("AGGREGATE_ADMISSION_KEYS", value)
+        for field in ("schema", "scope"):
+            value = aggregate()
+            value["network_admission"][field] = CANARY
+            self.reject("AGGREGATE_ADMISSION_SCOPE", value)
+        for field, invalid in (("queued_bytes", True), ("queued_bytes_peak", 32 * 1024**2 + 1),
+                               ("active_read_streams", 65), ("admitted_requests", 5),
+                               ("per_peer_requests_peak", 5), ("admitted_requests_limit", 0)):
+            value = aggregate()
+            value["network_admission"][field] = invalid
+            self.reject("AGGREGATE_ADMISSION_BOUND", value)
 
     def test_storage_context_and_diagnostic_binding_are_enforced(self):
         value = aggregate()

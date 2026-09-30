@@ -94,7 +94,14 @@ def proc_snapshot(pid):
         raw = (path / 'stat').read_text()
         fields = raw[raw.rfind(')') + 1:].split()
         status = dict(line.split(':', 1) for line in (path / 'status').read_text().splitlines() if ':' in line)
-        io = dict((key, int(value)) for key, value in (line.split(':', 1) for line in (path / 'io').read_text().splitlines()))
+        try:
+            io = dict((key, int(value)) for key, value in (line.split(':', 1) for line in (path / 'io').read_text().splitlines()))
+        except PermissionError:
+            # Namespace children drop capabilities after entry. Their readable
+            # stat/status remain useful even when the kernel denies task IO;
+            # exact terminal wait4 and dedicated-cgroup accounting are separate
+            # evidence. An unreadable task counter is never an observed zero.
+            io = None
         size = lambda key: int(status[key].split()[0]) * 1024 if key in status else None
         return {'pid': pid, 'start_ticks': int(fields[19]), 'cpu_ticks': int(fields[11]) + int(fields[12]),
                 'rss_bytes': size('VmRSS'), 'lifetime_hwm_bytes': size('VmHWM'), 'io': io,

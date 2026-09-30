@@ -397,6 +397,22 @@ impl Node {
                 let mut value = self.metrics.snapshot();
                 let network = self.network.counters();
                 value["transport"] = json!({"logical_frame_bytes_sent":network.bytes_sent,"logical_frame_bytes_received":network.bytes_received,"rejected":network.rejected,"scope":"CEC frame attempts; excludes native engine,TCP,Noise,Yamux"});
+                value["network_admission"] = json!({
+                    "schema":"cec-network-admission-v1",
+                    "scope":"aggregate CEC frame allocations and codec read streams since transport start; counters sampled independently; excludes kernel/Noise/Yamux buffers and caller-owned bytes",
+                    "queued_bytes":network.queued_bytes,
+                    "queued_bytes_peak":network.queued_bytes_peak,
+                    "queued_bytes_limit":network.queued_bytes_limit,
+                    "byte_budget_refused":network.byte_budget_refused,
+                    "active_read_streams":network.active_read_streams,
+                    "read_streams_peak":network.read_streams_peak,
+                    "read_streams_limit":network.read_streams_limit,
+                    "admitted_requests":network.admitted_requests,
+                    "admitted_requests_peak":network.admitted_requests_peak,
+                    "admitted_requests_limit":network.admitted_requests_limit,
+                    "per_peer_requests_peak":network.per_peer_requests_peak,
+                    "per_peer_requests_limit":network.per_peer_requests_limit,
+                });
                 value["storage"] = self.read(|node| {
                     let snapshot = node.writer.storage_metrics().map_err(error::store)?;
                     let mut storage = metrics::storage(snapshot)?;

@@ -21,6 +21,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+#[path = "a4_successor_peer_tests.rs"]
+mod a4_successor_peer_tests;
+
 pub fn request_id() -> Result<[u8; 16]> {
     let mut id = [0; 16];
     getrandom::fill(&mut id).map_err(|_| Code::Unavailable)?;

@@ -55,6 +55,95 @@ def fixture_holder():
         raise RuntimeError('PUBLIC_HOLDER_STOP_FRAME')
 
 
+def telemetry_fixture(path):
+    """Harmless child using the actual namespace capability-drop boundary."""
+    adapter = module('public_telemetry_exec', 'scripts/cec-net-exec.py')
+    libc = ctypes.CDLL(None, use_errno=True)
+    adapter.drop_namespace_capabilities(libc)
+    # Capability dropping alone need not deny IO to this outer-namespace
+    # parent. Make only this disposable child non-dumpable to exercise the
+    # kernel's real proc-IO permission boundary without changing the adapter.
+    if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
+        raise RuntimeError('PUBLIC_TELEMETRY_DUMPABLE_BOUNDARY')
+    memory = bytearray(8 * 1024 * 1024)
+    for index in range(0, len(memory), 4096):
+        memory[index] = 1
+    deadline = time.monotonic() + 0.08
+    while time.monotonic() < deadline:
+        sum(memory[:4096])
+    with Path(path).open('xb') as stream:
+        stream.write(b'P' * 1024 * 1024)
+        stream.flush()
+        os.fsync(stream.fileno())
+    print('PUBLIC_TELEMETRY_READY', flush=True)
+    if sys.stdin.readline() != 'stop\n':
+        raise RuntimeError('PUBLIC_TELEMETRY_STOP_FRAME')
+
+
+class ProcessTelemetry(unittest.TestCase):
+    def test_permission_denied_io_preserves_readable_process_fields(self):
+        actual = Path.read_text
+        def read(path, *args, **kwargs):
+            if path == Path('/proc') / str(os.getpid()) / 'io':
+                raise PermissionError('PUBLIC_SYNTHETIC_PROC_IO_DENIAL')
+            return actual(path, *args, **kwargs)
+        baseline = C.proc_snapshot(os.getpid())
+        with patch.object(Path, 'read_text', read):
+            observed = C.proc_snapshot(os.getpid())
+        self.assertIsNotNone(observed)
+        self.assertEqual(observed['start_ticks'], baseline['start_ticks'])
+        self.assertGreaterEqual(observed['cpu_ticks'], baseline['cpu_ticks'])
+        self.assertGreater(observed['rss_bytes'], 0)
+        self.assertGreaterEqual(observed['lifetime_hwm_bytes'], observed['rss_bytes'])
+        self.assertIsNone(observed['io'])
+        self.assertEqual(set(observed), set(baseline))
+
+    def test_unreadable_identity_and_disappeared_io_remain_unavailable(self):
+        actual = Path.read_text
+        for name, error in [('stat', PermissionError), ('status', PermissionError), ('io', FileNotFoundError)]:
+            with self.subTest(name=name):
+                def read(path, *args, **kwargs):
+                    if path == Path('/proc') / str(os.getpid()) / name:
+                        raise error('PUBLIC_SYNTHETIC_PROC_READ_FAILURE')
+                    return actual(path, *args, **kwargs)
+                with patch.object(Path, 'read_text', read):
+                    self.assertIsNone(C.proc_snapshot(os.getpid()))
+
+    def test_actual_capability_drop_retains_samples_and_kernel_wait_usage(self):
+        # No CEC keys, sockets, daemon or native identity. The direct parent
+        # retains wait4 authority even when namespace task IO is inaccessible.
+        with tempfile.TemporaryDirectory(prefix='public-telemetry-', dir=ROOT / '.local') as directory:
+            target = Path(directory) / 'public-write'
+            child = subprocess.Popen(['unshare', '--user', '--map-current-user', '--keep-caps',
+                sys.executable, '-I', '-B', str(Path(__file__).resolve()), '--telemetry-fixture', str(target)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                ready, _, _ = select.select([child.stdout], [], [], 5)
+                self.assertTrue(ready, 'PUBLIC_TELEMETRY_READY_TIMEOUT')
+                self.assertEqual(child.stdout.readline(), 'PUBLIC_TELEMETRY_READY\n')
+                with self.assertRaises(PermissionError):
+                    (Path('/proc') / str(child.pid) / 'io').read_text()
+                observed = C.proc_snapshot(child.pid)
+                self.assertIsNotNone(observed)
+                self.assertGreater(observed['cpu_ticks'], 0)
+                self.assertGreater(observed['rss_bytes'], 0)
+                self.assertIsNone(observed['io'])
+                child.stdin.write('stop\n'); child.stdin.flush()
+                bounded_exit(child)
+                pid, status, usage = os.wait4(child.pid, 0)
+                child.returncode = os.waitstatus_to_exitcode(status)
+                self.assertEqual((pid, child.returncode), (child.pid, 0))
+                self.assertGreater(usage.ru_utime + usage.ru_stime, 0)
+                self.assertGreater(usage.ru_oublock, 0)
+                self.assertGreater(usage.ru_maxrss, 0)
+                self.assertEqual(target.stat().st_size, 1024 * 1024)
+            finally:
+                if child.returncode is None:
+                    child.kill(); child.wait(timeout=3)
+                for stream in (child.stdin, child.stdout, child.stderr):
+                    stream.close()
+
+
 def namespace_fixture(case, directory):
     """Executed only beneath this test's exact bounded unshare child."""
     directory = Path(directory)
@@ -552,6 +641,8 @@ class NamespaceEntry(unittest.TestCase):
 if __name__ == '__main__':
     if sys.argv[1:] == ['--holder']:
         fixture_holder()
+    elif len(sys.argv) == 3 and sys.argv[1] == '--telemetry-fixture':
+        telemetry_fixture(sys.argv[2])
     elif len(sys.argv) == 4 and sys.argv[1] == '--namespace-fixture':
         print(json.dumps(namespace_fixture(sys.argv[2], sys.argv[3]), sort_keys=True))
     else:

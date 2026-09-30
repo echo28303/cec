@@ -150,8 +150,8 @@ fn write_private(path: &Path, bytes: &[u8]) -> Check {
     checked(file.sync_all(), "PRIVATE_SYNC")
 }
 fn scratch() -> Check<PathBuf> {
-    let parent =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/private-output-wallet-tests");
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.local/a4-a5-successor-20260930/privacy/wallet-fixtures");
     checked(
         fs::DirBuilder::new()
             .recursive(true)
@@ -287,6 +287,16 @@ fn run_case() -> Check {
     let mut scan = Scan::new();
     scan.wallet(&sender)?;
     scan.wallet(&recipient)?;
+    for address in [&sender_address, &recipient_address] {
+        scan.add(address.as_bytes())?;
+        scan.add(
+            &checked(
+                address::decode_address(address, &network),
+                "PRIVATE_ADDRESS",
+            )?
+            .to_raw_address_bytes(),
+        )?;
+    }
     let mut random = Zeroizing::new([0; 64]);
     checked(OsRng.try_fill_bytes(random.as_mut()), "OS_RNG")?;
     let amount = 1_000_000_000_u64
@@ -482,6 +492,29 @@ fn run_case() -> Check {
         "NONZERO_MEMO_DECRYPT",
     )?;
     scan.add(decrypted[0].note.rseed().as_bytes())?;
+    // A locally computed witness for an unpublished output is private material,
+    // even though its sibling commitments are public. Never install this test
+    // tree in the ledger or treat its root as a spendable checkpoint anchor.
+    let mut uncommitted_tree = ledger.tree().clone();
+    let output_position = uncommitted_tree.len() + decrypted[0].action_index as u64;
+    checked(
+        uncommitted_tree.append(payment.commitments()),
+        "UNCOMMITTED_APPEND",
+    )?;
+    let uncommitted_path = checked(
+        uncommitted_tree.witness(output_position),
+        "UNCOMMITTED_OUTPUT_WITNESS",
+    )?;
+    need(
+        uncommitted_path.root(ExtractedNoteCommitment::from(
+            decrypted[0].note.commitment(),
+        )) == uncommitted_tree.root()
+            && !ledger
+                .accepted_roots()
+                .contains(&uncommitted_tree.root().to_bytes()),
+        "UNCOMMITTED_ROOT_NOT_ACCEPTED",
+    )?;
+    scan.witness(&uncommitted_path)?;
     drop(sender);
     let exported = checked(
         cli::run(&[
@@ -598,7 +631,7 @@ fn run_case() -> Check {
     scan.output(&cipher, "ENCRYPTED_BACKUP_SECRET")?;
     need(started.elapsed().as_secs() < 180, "WALL_BOUND")?;
     println!(
-        "WALLET_PRIVATE_OUTPUT_NATIVE_PASS proofs=2 wallets=2 receipt=1 nonzero_memo=1 actual_input_path=1 ovk_scopes=4 application_checkpoint=1 signed_network=0"
+        "WALLET_PRIVATE_OUTPUT_NATIVE_PASS proofs=2 wallets=2 receipt=1 nonzero_memo=1 actual_input_path=1 uncommitted_output_path=1 ovk_scopes=4 application_checkpoint=1 signed_network=0"
     );
     Ok(())
 }

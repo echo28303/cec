@@ -896,6 +896,7 @@ async fn run_case() -> Check {
         "verify",
         "timing_scope",
         "transport",
+        "network_admission",
         "storage",
     ];
     let metrics = success(
@@ -918,6 +919,48 @@ async fn run_case() -> Check {
             "scope",
         ],
     )?;
+    let admission = &metrics["network_admission"];
+    shape(
+        admission,
+        &[
+            "schema",
+            "scope",
+            "queued_bytes",
+            "queued_bytes_peak",
+            "queued_bytes_limit",
+            "byte_budget_refused",
+            "active_read_streams",
+            "read_streams_peak",
+            "read_streams_limit",
+            "admitted_requests",
+            "admitted_requests_peak",
+            "admitted_requests_limit",
+            "per_peer_requests_peak",
+            "per_peer_requests_limit",
+        ],
+    )?;
+    need(
+        admission["schema"] == "cec-network-admission-v1"
+            && admission["scope"]
+                == "aggregate CEC frame allocations and codec read streams since transport start; counters sampled independently; excludes kernel/Noise/Yamux buffers and caller-owned bytes"
+            && admission["queued_bytes_limit"] == 32 * 1024 * 1024
+            && admission["read_streams_limit"] == 2
+            && admission["admitted_requests_limit"] == 2
+            && admission["per_peer_requests_limit"] == 1,
+        "NETWORK_ADMISSION_CONFIG",
+    )?;
+    for field in [
+        "queued_bytes",
+        "queued_bytes_peak",
+        "byte_budget_refused",
+        "active_read_streams",
+        "read_streams_peak",
+        "admitted_requests",
+        "admitted_requests_peak",
+        "per_peer_requests_peak",
+    ] {
+        need(admission[field] == 0, "NETWORK_ADMISSION_STOPPED_IDLE")?;
+    }
     let diagnostics = &metrics["diagnostics"];
     need(
         diagnostics["schema_version"] == "cec-node-diagnostics-v1"
