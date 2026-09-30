@@ -656,8 +656,9 @@ def image_layout(p, build, driver, network):
              'engine':'engine', 'helper':'helper', 'engine_guard':'engine_guard', 'driver':'cec-lab-driver.py'}
     need(type(network.get('binaries')) is dict and set(network['binaries']) == set(names), 'NETWORK_IMAGES')
     root = path(network['binaries']['generator']['path']).parent.parent
-    under(str(root), ROOT/'.local', True)
-    need(root.name not in ('runs', 'bin'), 'BUILD_DIRECTORY')
+    under(str(root), ROOT/'.local')
+    need(not root.is_relative_to(ROOT/'.local/runs')
+         and root.name not in ('runs', 'bin'), 'BUILD_DIRECTORY')
     for role, leaf in names.items():
         row = network['binaries'][role]
         fields(row, {'path', 'sha256'}); digest(row['sha256'])

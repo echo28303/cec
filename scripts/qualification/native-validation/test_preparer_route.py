@@ -57,6 +57,51 @@ def n02_plan():
 
 
 class CurrentPublisherPreparation(unittest.TestCase):
+    @staticmethod
+    def image_layout_inputs(root, execution='concurrent'):
+        names = {'node': 'cec-node', 'wallet': 'cec-wallet', 'generator': 'cec-lab',
+                 'engine': 'engine', 'helper': 'helper', 'engine_guard': 'engine_guard',
+                 'driver': 'cec-lab-driver.py'}
+        network = {'binaries': {role: {'path': str(root/'bin'/leaf), 'sha256': 'a'*64}
+                                for role, leaf in names.items()}}
+        leaf = 'end_to_end' if execution in ('sequential', P.POSITIVE_EXECUTION) else 'concurrent_load'
+        driver = {'binaries': {role: {'path': str(root/'bin'/name), 'sha256': 'b'*64, 'bytes': 4}
+                              for role, name in [('driver', leaf), ('test_harness', leaf+'_tests')]}}
+        build = {'source_archive': str(root/'source.tar'), 'source_archive_sha256': 'c'*64}
+        return {'execution': execution}, build, driver, network
+
+    def test_image_layout_accepts_direct_and_nested_qualified_artifacts(self):
+        for root in (P.ROOT/'.local/public-build',
+                     P.ROOT/'.local/a4-a5-successor-20260930/freeze-artifacts-candidate-05/w07',
+                     P.ROOT/'.local/a4-a5-successor-20260930/freeze-artifacts-candidate-05/w08'):
+            for execution in ('concurrent', 'sequential', P.POSITIVE_EXECUTION):
+                with self.subTest(root=root, execution=execution):
+                    self.assertEqual(P.image_layout(*self.image_layout_inputs(root, execution)), root)
+
+    def test_image_layout_refuses_external_runtime_and_reserved_roots(self):
+        for root, code in ((P.ROOT.parent/'external-build', 'PATH_SCOPE'),
+                           (P.ROOT/'.local', 'PATH_SCOPE'),
+                           (P.ROOT/'.local/runs', 'BUILD_DIRECTORY'),
+                           (P.ROOT/'.local/runs/public-run/artifact/w07', 'BUILD_DIRECTORY'),
+                           (P.ROOT/'.local/public-artifacts/bin', 'BUILD_DIRECTORY'),
+                           (P.ROOT/'.local/public-artifacts/runs', 'BUILD_DIRECTORY')):
+            with self.subTest(root=root), self.assertRaisesRegex(P.Refused, '^'+code+'$'):
+                P.image_layout(*self.image_layout_inputs(root))
+
+    def test_nested_image_layout_keeps_exact_role_and_archive_bindings(self):
+        root = P.ROOT/'.local/public-artifacts/candidate/w07'
+        for index, key, value, code in (
+                (3, 'node', str(root/'bin/cec-wallet'), 'NETWORK_IMAGE_PATH'),
+                (2, 'driver', str(root/'bin/end_to_end'), 'DRIVER_IMAGE_PATH'),
+                (1, 'source_archive', str(root/'other-source.tar'), 'SOURCE_ARCHIVE_PATH')):
+            inputs = self.image_layout_inputs(root)
+            if index == 1:
+                inputs[index][key] = value
+            else:
+                inputs[index]['binaries'][key]['path'] = value
+            with self.subTest(code=code), self.assertRaisesRegex(P.Refused, '^'+code+'$'):
+                P.image_layout(*inputs)
+
     def test_recovery_w06_and_measured_plan_scopes_are_closed(self):
         recovery = extend_plan(F.plan())
         recovery.update(schema=P.RECOVERY_PLAN_SCHEMA, mode='cec', execution='concurrent',
