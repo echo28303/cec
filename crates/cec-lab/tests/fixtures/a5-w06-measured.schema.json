@@ -1,0 +1,340 @@
+{
+  "$defs": {
+    "bracket": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "maximum": 60,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "inside_pressure": {
+          "type": "boolean"
+        },
+        "lower_ns": {
+          "$ref": "#/$defs/ns"
+        },
+        "upper_ns": {
+          "$ref": "#/$defs/ns"
+        }
+      },
+      "required": [
+        "action",
+        "lower_ns",
+        "upper_ns",
+        "inside_pressure"
+      ],
+      "type": "object"
+    },
+    "digest": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "ns": {
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "architecture": {
+      "maxLength": 256,
+      "minLength": 32,
+      "type": "string"
+    },
+    "case": {
+      "const": "W06"
+    },
+    "honest": {
+      "additionalProperties": false,
+      "properties": {
+        "completed_actions": {
+          "maximum": 60,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "completed_actions_independently_finalized": {
+          "const": true
+        },
+        "driver_trace_sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "max_outstanding": {
+          "const": 2
+        },
+        "measured_actions": {
+          "const": 60
+        },
+        "not_dispatched_actions": {
+          "maximum": 60,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scheduled_offsets_ms": {
+          "const": [
+            0,
+            2000,
+            4000,
+            6000,
+            8000,
+            10000,
+            12000,
+            14000,
+            16000,
+            18000,
+            20000,
+            22000,
+            24000,
+            26000,
+            28000,
+            30000,
+            32000,
+            34000,
+            36000,
+            38000,
+            40000,
+            42000,
+            44000,
+            46000,
+            48000,
+            50000,
+            52000,
+            54000,
+            56000,
+            58000,
+            60000,
+            62000,
+            64000,
+            66000,
+            68000,
+            70000,
+            72000,
+            74000,
+            76000,
+            78000,
+            80000,
+            82000,
+            84000,
+            86000,
+            88000,
+            90000,
+            92000,
+            94000,
+            96000,
+            98000,
+            100000,
+            102000,
+            104000,
+            106000,
+            108000,
+            110000,
+            112000,
+            114000,
+            116000,
+            118000
+          ]
+        },
+        "submitted_unresolved_actions": {
+          "maximum": 60,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "warmup_actions": {
+          "const": 1
+        }
+      },
+      "required": [
+        "warmup_actions",
+        "measured_actions",
+        "scheduled_offsets_ms",
+        "max_outstanding",
+        "driver_trace_sha256",
+        "completed_actions",
+        "submitted_unresolved_actions",
+        "not_dispatched_actions",
+        "completed_actions_independently_finalized"
+      ],
+      "type": "object"
+    },
+    "kind": {
+      "enum": [
+        "real_wallet",
+        "consensus_only"
+      ]
+    },
+    "malformed": {
+      "additionalProperties": false,
+      "properties": {
+        "categories": {
+          "const": {
+            "invalid_envelope": 160,
+            "malformed_proof": 160,
+            "over_bound_frame": 160,
+            "truncated_interrupted": 160
+          }
+        },
+        "framing_entrypoint": {
+          "const": "production_cec_noise_tcp_yamux_fixed_request_transport"
+        },
+        "helper_report_sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "max_outstanding": {
+          "const": 4
+        },
+        "offered": {
+          "const": 640
+        },
+        "offered_duration_ms": {
+          "const": 100000
+        },
+        "planned": {
+          "const": 640
+        },
+        "proof_classification": {
+          "enum": [
+            "exact_fixed_response_type_10_invalid_proof",
+            "generator_native_crypto_invalid_proof_and_check_tx_code_1"
+          ]
+        },
+        "proof_entrypoint": {
+          "enum": [
+            "production_cec_noise_tcp_yamux_fixed_request_type_1",
+            "native_comet_broadcast_tx_sync_check_tx"
+          ]
+        },
+        "written": {
+          "const": 640
+        }
+      },
+      "required": [
+        "planned",
+        "offered",
+        "written",
+        "categories",
+        "max_outstanding",
+        "offered_duration_ms",
+        "helper_report_sha256",
+        "proof_entrypoint",
+        "proof_classification",
+        "framing_entrypoint"
+      ],
+      "type": "object"
+    },
+    "manifest_sha256": {
+      "$ref": "#/$defs/digest"
+    },
+    "mode": {
+      "enum": [
+        "cec",
+        "bft-control"
+      ]
+    },
+    "population": {
+      "const": "w06-successor-measured-v1-fresh-population"
+    },
+    "purpose": {
+      "const": "A5_MEASURED_POPULATION"
+    },
+    "replay": {
+      "additionalProperties": false,
+      "properties": {
+        "height": {
+          "maximum": 4096,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "status": {
+          "const": "VERIFIED_SIGNED_FULL_REPLAY"
+        }
+      },
+      "required": [
+        "height",
+        "status"
+      ],
+      "type": "object"
+    },
+    "run_id": {
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    },
+    "schema": {
+      "const": "cec-a5-w06-measured-result-v1"
+    },
+    "source": {
+      "additionalProperties": false,
+      "properties": {
+        "authority_sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "helper_plan_sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "honest_plan_sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "proof_report_sha256": {
+          "$ref": "#/$defs/digest"
+        }
+      },
+      "required": [
+        "authority_sha256",
+        "proof_report_sha256",
+        "helper_plan_sha256",
+        "honest_plan_sha256"
+      ],
+      "type": "object"
+    },
+    "state": {
+      "const": "PASS"
+    },
+    "timing": {
+      "additionalProperties": false,
+      "properties": {
+        "honest_submit_started_brackets": {
+          "items": {
+            "$ref": "#/$defs/bracket"
+          },
+          "maxItems": 60,
+          "minItems": 2,
+          "type": "array"
+        },
+        "pressure_last_offer_lower_ns": {
+          "$ref": "#/$defs/ns"
+        },
+        "pressure_marker_lower_ns": {
+          "$ref": "#/$defs/ns"
+        },
+        "pressure_marker_observed_ns": {
+          "$ref": "#/$defs/ns"
+        }
+      },
+      "required": [
+        "pressure_marker_lower_ns",
+        "pressure_marker_observed_ns",
+        "pressure_last_offer_lower_ns",
+        "honest_submit_started_brackets"
+      ],
+      "type": "object"
+    }
+  },
+  "required": [
+    "schema",
+    "state",
+    "purpose",
+    "case",
+    "mode",
+    "kind",
+    "run_id",
+    "manifest_sha256",
+    "population",
+    "honest",
+    "malformed",
+    "timing",
+    "replay",
+    "source",
+    "architecture"
+  ],
+  "type": "object"
+}

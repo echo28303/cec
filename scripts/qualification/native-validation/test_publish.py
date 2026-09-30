@@ -33,6 +33,66 @@ def adoption_fixture():
 
 
 class PublisherBoundaryTests(unittest.TestCase):
+    def test_successor_readiness_scope_cannot_reuse_legacy_smoke_authority(self):
+        route, route_ref, producer_ref, record = adoption_fixture()
+        record['readiness_scope'] = dict(P.READINESS_SCOPE)
+        with self.assertRaisesRegex(P.Refused, 'ADOPTION_READINESS_SCOPE'):
+            P.validate_adoption_scope(record, route, route_ref, producer_ref)
+        record['state'] = P.READINESS_STATE
+        P.validate_adoption_scope(record, route, route_ref, producer_ref)
+        for change in ({'performance_population': True}, {'maximum_initializations': 5},
+                       {'workload_id': 'W09'}, {'kind': 'real_wallet'}, {'modes': ['cec']}):
+            changed = {**record, 'readiness_scope': {**record['readiness_scope'], **change}}
+            with self.subTest(change=change), self.assertRaisesRegex(P.Refused, 'ADOPTION_READINESS_SCOPE'):
+                P.validate_adoption_scope(changed, route, route_ref, producer_ref)
+
+    def test_w09_readiness_does_not_authorize_performance_or_other_test_cases(self):
+        route, route_ref, producer_ref, record = adoption_fixture()
+        record.update(state=P.W09_READINESS_STATE, readiness_scope=dict(P.W09_READINESS_SCOPE))
+        P.validate_adoption_scope(record, route, route_ref, producer_ref)
+        for change in ({'kind':'consensus_only'}, {'maximum_initializations':5},
+                       {'modes':['cec']}, {'performance_population':True}, {'workload_id':'W06'}):
+            changed={**record, 'readiness_scope':{**record['readiness_scope'],**change}}
+            with self.subTest(change=change), self.assertRaisesRegex(P.Refused,'ADOPTION_READINESS_SCOPE'):
+                P.validate_adoption_scope(changed,route,route_ref,producer_ref)
+        with self.assertRaisesRegex(P.Refused,'ADOPTION_READINESS_SCOPE'):
+            P.validate_adoption_scope({**record,'state':P.READINESS_STATE},route,route_ref,producer_ref)
+
+    def test_n02_readiness_is_exact_and_cannot_broaden_w05_or_smoke_authority(self):
+        route, route_ref, producer_ref, record = adoption_fixture()
+        record.update(state=P.N02_READINESS_STATE,
+                      readiness_scope=dict(P.N02_READINESS_SCOPE))
+        P.validate_adoption_scope(record, route, route_ref, producer_ref)
+        for change in ({'performance_population': True}, {'maximum_initializations': 3},
+                       {'modes': ['cec', 'bft-control']}, {'kind': 'consensus_only'},
+                       {'test_images': P.N02_READINESS_SCOPE['test_images'][:1]}):
+            changed = {**record,
+                'readiness_scope': {**record['readiness_scope'], **change}}
+            with self.subTest(change=change), self.assertRaisesRegex(
+                    P.Refused, 'ADOPTION_READINESS_SCOPE'):
+                P.validate_adoption_scope(changed, route, route_ref, producer_ref)
+        changed = {**record, 'state': P.READINESS_STATE}
+        with self.assertRaisesRegex(P.Refused, 'ADOPTION_READINESS_SCOPE'):
+            P.validate_adoption_scope(changed, route, route_ref, producer_ref)
+
+    def test_recovery_w06_and_future_measured_scopes_are_distinct(self):
+        for state, key, scope in (
+                (P.RECOVERY_STATE, 'recovery_scope', P.RECOVERY_SCOPE),
+                (P.W06_READINESS_STATE, 'readiness_scope', P.W06_READINESS_SCOPE),
+                (P.A5_MEASURED_STATE, 'campaign_scope', P.A5_MEASURED_SCOPE)):
+            with self.subTest(state=state):
+                route, route_ref, producer_ref, record = adoption_fixture()
+                record.update(state=state, **{key: dict(scope)})
+                P.validate_adoption_scope(record, route, route_ref, producer_ref)
+                wrong_key = 'campaign_scope' if key != 'campaign_scope' else 'recovery_scope'
+                changed = dict(record); changed[wrong_key] = changed.pop(key)
+                with self.assertRaisesRegex(P.Refused, 'ADOPTION_READINESS_SCOPE'):
+                    P.validate_adoption_scope(changed, route, route_ref, producer_ref)
+                changed = {**record, key: {**record[key],
+                    'maximum_initializations': record[key]['maximum_initializations'] + 1}}
+                with self.assertRaisesRegex(P.Refused, 'ADOPTION_READINESS_SCOPE'):
+                    P.validate_adoption_scope(changed, route, route_ref, producer_ref)
+
     def test_pinned_public_reader_checks_hash_and_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'public.json'

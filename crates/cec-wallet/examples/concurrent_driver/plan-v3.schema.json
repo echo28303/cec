@@ -77,7 +77,10 @@
       ],
       "properties": {
         "schema": {
-          "const": "cec-w07-driver-barrier-v1"
+          "enum": [
+            "cec-w07-driver-barrier-v1",
+            "cec-w06-driver-barrier-v1"
+          ]
         },
         "socket_path": {
           "type": "string",
@@ -107,13 +110,26 @@
       }
     }
   },
-  "$comment": "Runtime requires offered_interval_ms to equal measured_actions times arrival_interval_ms with checked arithmetic, a strict v3 end-to-end reference plan, genuine proofs and durable exact-byte retries. Ordinary v3 uses unique measured senders, one shared measured recipient and an independent warmup pair. The frozen W05 workload is separately fixed at 60 measured actions, 500 ms spacing, a 30000 ms offered interval and 120 second drain. Generic bounds permit 1 through 61 measured actions for validation and sizing. The explicit optional W07 barrier preserves the ordinary v3 shape when absent. Enabled W07 uses six independent measured sender/recipient pairs and a separate warmup pair (14 distinct configurations), 5000 ms spacing, a 30000 ms offered interval and 120 second drain. It additionally requires a canonical owner-private pathname within the selected run, at most 107 UTF-8 pathname bytes, and an authenticated expected-generation capability; schema shape alone grants no outage authority.",
+  "$comment": "Runtime requires offered_interval_ms to equal measured_actions times arrival_interval_ms with checked arithmetic, a strict v3 end-to-end reference plan, genuine proofs and durable exact-byte retries. Ordinary v3 uses unique measured senders, one shared measured recipient and an independent warmup pair. The frozen W05 workload is separately fixed at 60 measured actions, 500 ms spacing, a 30000 ms offered interval and 120 second drain. Generic bounds permit 1 through 61 measured actions for validation and sizing. The explicit optional W07 barrier preserves the ordinary v3 shape when absent. Enabled W07 uses six independent measured sender/recipient pairs and a separate warmup pair (14 distinct configurations), 5000 ms spacing, a 30000 ms offered interval and 120 second drain. It additionally requires a canonical owner-private pathname within the selected run, at most 107 UTF-8 pathname bytes, and an authenticated expected-generation capability; schema shape alone grants no outage authority. The same source-bound release callback also accepts only W06 readiness 2/5s or future measured 60/2s under the distinct cec-w06-driver-barrier-v1 schema.",
   "allOf": [
     {
       "if": {
         "required": [
           "w07_barrier"
-        ]
+        ],
+        "properties": {
+          "w07_barrier": {
+            "type": "object",
+            "properties": {
+              "schema": {
+                "const": "cec-w07-driver-barrier-v1"
+              }
+            },
+            "required": [
+              "schema"
+            ]
+          }
+        }
       },
       "then": {
         "properties": {
@@ -130,6 +146,84 @@
             "const": 5000
           }
         }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "w07_barrier"
+        ],
+        "properties": {
+          "w07_barrier": {
+            "type": "object",
+            "properties": {
+              "schema": {
+                "const": "cec-w06-driver-barrier-v1"
+              }
+            },
+            "required": [
+              "schema"
+            ]
+          }
+        }
+      },
+      "then": {
+        "oneOf": [
+          {
+            "properties": {
+              "measured_actions": {
+                "const": 2
+              },
+              "arrival_interval_ms": {
+                "const": 5000
+              },
+              "offered_interval_ms": {
+                "const": 10000
+              },
+              "drain_seconds": {
+                "const": 120
+              },
+              "w07_barrier": {
+                "type": "object",
+                "properties": {
+                  "hold_timeout_seconds": {
+                    "const": 180
+                  }
+                },
+                "required": [
+                  "hold_timeout_seconds"
+                ]
+              }
+            }
+          },
+          {
+            "properties": {
+              "measured_actions": {
+                "const": 60
+              },
+              "arrival_interval_ms": {
+                "const": 2000
+              },
+              "offered_interval_ms": {
+                "const": 120000
+              },
+              "drain_seconds": {
+                "const": 120
+              },
+              "w07_barrier": {
+                "type": "object",
+                "properties": {
+                  "hold_timeout_seconds": {
+                    "const": 300
+                  }
+                },
+                "required": [
+                  "hold_timeout_seconds"
+                ]
+              }
+            }
+          }
+        ]
       }
     }
   ]

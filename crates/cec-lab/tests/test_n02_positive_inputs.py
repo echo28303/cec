@@ -13,6 +13,8 @@ import inspect
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import types
 import unittest
@@ -21,7 +23,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 CONTROLLER = ROOT / "crates/cec-lab/tests/ironwood_n02_native.py"
-CONTROLLER_SHA256 = "8d8e7974c23786e9df49cc37d22188e3d0eda53acc4fe694af67b73efe5613c2"
+CONTROLLER_SHA256 = "f85302dc5f27db8a7e8f8e000603819ff8c0381186c989c0130c894e28eed0bf"
 SIDECAR = Path("/media/echo/WD4TB1/privacy_coin/cec-support/evidence/"
                "n02-helper-image-provenance-20260920/"
                "N02-HELPER-IMAGE-SIDECAR.candidate.json")
@@ -108,6 +110,66 @@ class PublicLaunch:
         self.closed = True
 
 
+class PreinitializationWorkloadQualification(unittest.TestCase):
+    @staticmethod
+    def workload():
+        return {"schema": "cec-closed-loop-workload-v0", "actions": [
+            {"sample": "warmup", "sender": "s00", "recipient": "r00",
+             "amount": 2, "depends_on": None},
+            {"sample": "measured", "sender": "s01", "recipient": "r01",
+             "amount": 40, "depends_on": None},
+            {"sample": "measured", "sender": "r01", "recipient": "r02",
+             "amount": 20, "depends_on": 1},
+        ]}
+
+    def test_pure_gate_requires_exact_warmup_payment_and_respend(self):
+        result = I.validate_preinitialization_workload(self.workload())
+        self.assertEqual(result, {
+            "schema": I.PREINITIALIZATION_WORKLOAD_SCHEMA,
+            "status": "PASS", "workload_schema": "cec-closed-loop-workload-v0",
+            "actions": 3, "warmup_actions": 1, "measured_actions": 2,
+            "payment_index": 1, "dependent_respend_index": 2,
+            "dependencies": [None, None, 1],
+        })
+        for mutate in (
+                lambda value: value["actions"].append(copy.deepcopy(value["actions"][1])),
+                lambda value: value["actions"][2].update(depends_on=None),
+                lambda value: value["actions"][2].update(sender="foreign"),
+                lambda value: value["actions"][0].update(sample="measured")):
+            value = self.workload()
+            mutate(value)
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    I.Failure, "N02_PREINITIALIZATION_EXACT_PAYMENT_RESPEND"):
+                I.validate_preinitialization_workload(value)
+
+    def test_cli_binds_hash_and_create_only_public_record(self):
+        with tempfile.TemporaryDirectory(prefix="cec-n02-preinitialization-") as tmp:
+            directory = Path(tmp)
+            workload = directory / "workload.json"
+            output = directory / "qualification.json"
+            raw = (json.dumps(self.workload(), sort_keys=True,
+                              separators=(",", ":")) + "\n").encode()
+            workload.write_bytes(raw)
+            pin = hashlib.sha256(raw).hexdigest()
+            command = [sys.executable, "-I", "-B",
+                str(ROOT / "scripts/cec-n02-positive-inputs.py"),
+                "--qualify-workload", str(workload),
+                "--workload-sha256", pin, "--output", str(output)]
+            passed = subprocess.run(command, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, check=False)
+            self.assertEqual(passed.returncode, 0, passed.stderr)
+            record = json.loads(output.read_bytes())
+            self.assertEqual(record["status"], "PASS")
+            self.assertEqual(record["workload_sha256"], pin)
+            self.assertEqual(record["dependencies"], [None, None, 1])
+            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+            refused = subprocess.run(command, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, check=False)
+            self.assertEqual(refused.returncode, 1)
+            self.assertEqual(refused.stderr,
+                             b"N02_PREINITIALIZATION_WORKLOAD_REFUSED\n")
+
+
 class PositiveInputs(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="cec-n02-positive-inputs-")
@@ -136,6 +198,23 @@ class PositiveInputs(unittest.TestCase):
 
     def inputs(self):
         observer = self.run.manifest["binaries"]["helper"]["sha256"]
+        proof_payment = self.run_path / "evidence/native-n02/invalid-proof.bin"
+        proof_report = self.run_path / "evidence/native-n02/invalid-proof.json"
+        proof_payment.parent.mkdir(mode=0o700)
+        payment_raw = bytes(I.PAYMENT_BYTES)
+        proof_payment.write_bytes(payment_raw)
+        proof_payment.chmod(0o600)
+        proof_payment_sha = hashlib.sha256(payment_raw).hexdigest()
+        report_value = {"schema": "cec-a4-malformed-proof-v1", "status": "PASS",
+            "classification": "INVALID_PROOF", "payment_bytes": I.PAYMENT_BYTES,
+            "payment_sha256": proof_payment_sha, "network_id_hex": "8c" * 32,
+            "config_hash_hex": self.run.manifest["config_hash_hex"],
+            "profile_id_hex": self.run.manifest["profile_id_hex"],
+            "accepted_root_hex": "8e" * 32, "fee_atomic": 1,
+            "private_material_persisted": False}
+        report_raw = json.dumps(report_value, sort_keys=True).encode()
+        proof_report.write_bytes(report_raw)
+        proof_report.chmod(0o600)
         authority = {"schema": I.SOURCE_AUTHORITY_SCHEMA,
             "source_commit": "81" * 20,
             "build": {"path": str(self.repo / "public-build.json"), "sha256": "83" * 32},
@@ -148,7 +227,17 @@ class PositiveInputs(unittest.TestCase):
                 "path": str(self.run_path / "bin/n02_malformed_pressure"),
                 "sha256": I.N02_IMAGE_SHA256,
                 "sidecar": {"path": str(SIDECAR), "sha256": SIDECAR_SHA256},
-                "observer": {"path": str(self.repo / "public-observer"), "sha256": observer}}}
+                "observer": {"path": str(self.repo / "public-observer"), "sha256": observer}},
+            "proof_generator_image": {"role": I.N02_PROOF_IMAGE_ROLE,
+                "path": str(self.run_path / "bin/a4_malformed_proof"),
+                "sha256": I.N02_PROOF_IMAGE_SHA256,
+                "sidecar": {"path": str(self.repo / "public-proof-sidecar.json"),
+                            "sha256": "82" * 32}},
+            "invalid_proof": {"payment": {"path": str(proof_payment),
+                                            "sha256": proof_payment_sha},
+                "report": {"path": str(proof_report),
+                           "sha256": hashlib.sha256(report_raw).hexdigest()},
+                "accepted_root_hex": "8e" * 32, "fee_atomic": 1}}
         resources = {"cpus": [8, 9, 10, 11], "memory_max_bytes": 4 * I.GIB,
                      "memory_swap_max_bytes": 0}
         time_image = {"path": "/usr/bin/time", "sha256": "87" * 32, "bytes": 1}
@@ -164,12 +253,12 @@ class PositiveInputs(unittest.TestCase):
             "time_image": time_image}
         config = {"schema": I.CONFIG_SCHEMA, "output_name": "native-n02-positive-public",
             "limits": {"max_frame": 65536, "max_inflight": 32, "max_per_peer": 4,
-                "request_timeout_ms": 1000, "overall_deadline_ms": 15000,
+                "request_timeout_ms": 1000, "overall_deadline_ms": 120000,
                 "drain_timeout_ms": 1000, "hold_ms": 5000}, "resources": resources}
         benchmark = {"schema": I.BENCHMARK_SCHEMA, "sequential": sequential,
                      "n02": config, "source_authority": authority}
         generated = {"schema": "cec-lab-generated-v0", "mode": "cec",
-            "network_id_hex": "8c" * 32,
+            "network_id_hex": "8c" * 32, "genesis_root_hex": "8e" * 32,
             "validators": [{"operator_id": f"v00{index}",
                 "libp2p_peer_id": "12D3KooW" + chr(65 + index) * 44,
                 "engine_node_id": str(index + 1) * 40} for index in range(4)]}
@@ -249,7 +338,7 @@ class PositiveInputs(unittest.TestCase):
         with self.assertRaisesRegex(I.Failure, "N02_ROUTE_TARGET"):
             self.build()
         self.assertEqual(PublicLaunch.instances, [])
-        self.assertFalse((self.run.path / "evidence/native-n02").exists())
+        self.assertFalse((self.run.path / "evidence/native-n02/plan.json").exists())
 
     def test_controller_accepts_u16_boundary_and_rejects_next_port(self):
         self.topology["routes"]["routes"][0]["listen"] = "172.28.99.3:65535"
@@ -292,7 +381,7 @@ class PositiveInputs(unittest.TestCase):
         self.run.rows.append({"operator": "v000", "kind": "node"})
         with self.assertRaisesRegex(I.Failure, "N02_TOPOLOGY_FRESH_RUN"):
             self.build()
-        self.assertFalse((self.run.path / "evidence/native-n02").exists())
+        self.assertFalse((self.run.path / "evidence/native-n02/plan.json").exists())
 
     def test_create_only_plan_cannot_be_reused(self):
         result = self.build()

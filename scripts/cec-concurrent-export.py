@@ -20,6 +20,7 @@ import shutil
 import stat
 import sys
 import time
+import types
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,10 +33,10 @@ if len(_PROJECT_PARENTS) != 1:
 PROJECT_PARENT = _PROJECT_PARENTS[0]
 SUPPORT = PROJECT_PARENT / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', '72e24dd948fc21fa934f3aab7e4a2028f7169f34a6d1f9c70b66b2dd8ccc6639'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', 'f33ee51ddc9d116aed2e1976a712318de9701b81c24b3649c5f91cdfd14fc56d'),
     'network': ('scripts/cec-bench-network.py', '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec'),
     'summary': ('scripts/cec-benchmark-summary.py', '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f'),
-    'load_summary': ('scripts/cec-load-summary.py', '5079eb663521ee6b6233ce9f63be022aa19e4b2f0d753ff81f4b3deddd0d2a15'),
+    'load_summary': ('scripts/cec-load-summary.py', '4d0b5f89a7c4136afbd89917daa363d5b28a72eb7e4994822deed60fce9cbcd3'),
     'load_export': ('scripts/cec-load-export.py', 'cfb7cf9b66ff0b223fb31dad055954f9af6a839eb067d6ea7fccc89933542c36'),
     'storage': ('scripts/cec-storage-metrics.py', 'd80ddff732912fc07801b5c3f9d3f318c97c317d3dc8633b9537ffb84b9dc784'),
     'sampler': ('scripts/cec-bench-storage.py', '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7'),
@@ -160,6 +161,9 @@ SEQUENTIAL_PAYLOADS = {'benchmark-result.json', 'companion.json', 'identity.json
                        'experiment-report.md', 'trace.json', 'resources.json'}
 SEQUENTIAL_DRAIN_PAYLOADS = SEQUENTIAL_PAYLOADS | {'drain.json'}
 W07_PAYLOADS = PAYLOADS | {'w07.json'}
+W09_PAYLOADS = {'benchmark-result.json','companion.json','identity.json','experiment-report.md','w09.json','resources.json'}
+W06_PAYLOADS = PAYLOADS | {'w06.json'}
+RECOVERY_PAYLOADS = {'identity.json', 'recovery.json', 'stopped-replay.json', 'companion.json', 'experiment-report.md'}
 MAX_TOTAL = 512 * 1024**2
 MAX_FILE = 64 * 1024**2
 OUTCOMES = L.OUTCOMES | {'CLIENT_QUEUE_FULL'}
@@ -219,7 +223,7 @@ def experiment_version(trace):
     return version
 
 
-def experiment_limitations(trace):
+def experiment_limitations(trace, *, readiness=False):
     if experiment_version(trace) == 'cec-concurrent-load-trace-v1':
         return list(LIMITATIONS)
     values = list(LIMITATIONS)
@@ -230,7 +234,7 @@ def experiment_limitations(trace):
     values.append('After the eligible observation cutoff, the recipient waits at most120 additional seconds for issuer census handoff. An already-running genuine CLI may finish or dispatch HTTP late; those clocks are retained and censored. No new queued send, retry or recipient work is started during this wait. Whole-driver resources include this closeout; the outer driver watchdog still bounds a stuck synchronous command.')
     if experiment_version(trace) == 'cec-concurrent-load-trace-v4':
         values.append('W08 uses six independent measured recipients, three acquisition slots and a30-second valid-byte hold. Policy slot occupancy is distinct from actual local work. CEC publication intents are not calls; observed invocation clocks are not first-wire-byte timestamps. Node return observations never replace owned PID and wait4 closure. Genuine preparation is reported separately from ordinary submission.')
-    if experiment_version(trace) == 'cec-concurrent-load-trace-v3':
+    if not readiness and experiment_version(trace) == 'cec-concurrent-load-trace-v3':
         values[0] = ('Predeclared W05 open-loop probe: one excluded warmup and60 measured offers at500ms spacing, '
             'with a20-second steady classification window and120-second drain. A collected or unsaturated run alone is not an A5 verdict.')
         values[5] = ('Raw nearest-rank transaction quantiles are descriptive. W05 interval rates use exact integer '
@@ -802,7 +806,9 @@ def setup_projection_v3(value, trace, *, w07=None):
         L.action_check(item, index, trace['mode'], trace['kind'])
         require(index == 0 or item['outcome'] == 'NOT_STARTED', 'SETUP_MEASURED_ACTION')
     rows, prepared = [], []
-    for item in sequence(value['setup_commands'], population + 40):
+    # Each consensus-only action retains both its signed-history scan command
+    # and genuine proof preparation. Keep the finite population-derived bound.
+    for item in sequence(value['setup_commands'], 2 * population + 40):
         if item.get('kind') == 'genuine_pregeneration':
             keys(item, ('kind', 'action', 'timings', 'scope'))
             require(trace['kind'] == 'consensus_only'
@@ -1675,8 +1681,12 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs, w07=None
         row = {key: integer(item[key], nullable=key in {'rss_bytes', 'lifetime_hwm_bytes'}) for key in
                ('pid', 'start_ticks', 'cpu_ticks', 'rss_bytes', 'lifetime_hwm_bytes', 'threads')}
         label(item['state'], set('RSDZTWtXxKWPIN'))
-        row['state'] = item['state']; keys(item['io'], H.IO_NAMES)
-        row['io'] = {key: integer(item['io'][key]) for key in H.IO_NAMES}
+        row['state'] = item['state']
+        if item['io'] is None:
+            row['io'] = None
+        else:
+            keys(item['io'], H.IO_NAMES)
+            row['io'] = {key: integer(item['io'][key]) for key in H.IO_NAMES}
         if node:
             require(item['operator_id'] in members, 'PROCESS_ROSTER')
             row.update(validator_index=members.index(item['operator_id']), kind=label(item['kind'], {'node', 'engine'}),
@@ -1816,12 +1826,18 @@ def resource_projection(value, supervisor, manifest, *, storage_inputs, w07=None
             if key not in endpoints:
                 endpoints[key] = {'pid': row['pid'], 'start_ticks': row['start_ticks'], **scope,
                     'sample_count': 1, 'first': observation, 'last': observation, 'delta': None}
+                if row['io'] is None:
+                    endpoints[key]['unavailable_reason'] = 'OS_PROCESS_IO_PERMISSION_DENIED'
             else:
                 endpoint = endpoints[key]
                 require(all(endpoint[name] == item for name, item in scope.items()), 'PROCESS_SCOPE_CHANGED')
-                require(all(row['io'][name] >= endpoint['last']['counters'][name] for name in H.IO_NAMES), 'PROCESS_IO_REGRESSION')
+                if row['io'] is not None and endpoint['last']['counters'] is not None:
+                    require(all(row['io'][name] >= endpoint['last']['counters'][name] for name in H.IO_NAMES), 'PROCESS_IO_REGRESSION')
                 endpoint['last'] = observation; endpoint['sample_count'] += 1
-                endpoint['delta'] = {name: row['io'][name] - endpoint['first']['counters'][name] for name in H.IO_NAMES}
+                if row['io'] is None:
+                    endpoint['unavailable_reason'] = 'OS_PROCESS_IO_PERMISSION_DENIED'
+                endpoint['delta'] = (None if 'unavailable_reason' in endpoint else
+                    {name: row['io'][name] - endpoint['first']['counters'][name] for name in H.IO_NAMES})
     diagnostic = diagnostic_history(metrics, diagnostics_enabled)
     if common_clock_enabled:
         diagnostic['complete_recording_established'] = (len(diagnostic['streams']) == 4
@@ -2216,15 +2232,21 @@ def w07_limitations():
     return values
 
 
-def aggregate(trace, setup, resources, manifest, *, w07=None):
+def aggregate(trace, setup, resources, manifest, *, w07=None, readiness=False):
     if w07 is not None:
         w07_context(w07, resources['lifecycle_task_io'])
         require(experiment_version(trace) == 'cec-concurrent-load-trace-v3'
                 and trace.get('w07_release') is not None, 'W07_SUMMARY_CONTEXT')
-    if w07 is None and experiment_version(trace) == 'cec-concurrent-load-trace-v3':
+    if readiness:
+        require(w07 is None and experiment_version(trace) == 'cec-concurrent-load-trace-v3'
+                and trace['kind'] == 'consensus_only' and len(trace['actions']) == 2
+                and trace['arrival_window_end_ns'] == checked_add(trace['arrival_start_ns'], NS)
+                and trace['global_drain_deadline_ns'] == checked_add(trace['arrival_start_ns'], 121 * NS),
+                'W05_READINESS_INTERVAL_CONTRACT')
+    if not readiness and w07 is None and experiment_version(trace) == 'cec-concurrent-load-trace-v3':
         return aggregate_v3(trace, setup, resources, manifest)
     rows = trace['actions']; start = trace['arrival_start_ns']; end = min(trace['finished_ns'], trace['global_drain_deadline_ns'])
-    limitations = w07_limitations() if w07 is not None else experiment_limitations(trace)
+    limitations = w07_limitations() if w07 is not None else experiment_limitations(trace, readiness=readiness)
     require(end > start, 'MEASUREMENT_INTERVAL')
     def timely(row, mark):
         return mark in row['marks'] and row['marks'][mark] <= row['deadline_ns']
@@ -2314,7 +2336,7 @@ def aggregate(trace, setup, resources, manifest, *, w07=None):
         'consensus_only_preparation_count': len(setup['consensus_only_preparation']),
         'storage_compaction_resource': 'resources.json#/compaction_activity',
         'sustained_throughput': None, 'limitations': limitations}
-    if w07 is not None or experiment_version(trace) in ('cec-concurrent-load-trace-v2', 'cec-concurrent-load-trace-v4'):
+    if readiness or w07 is not None or experiment_version(trace) in ('cec-concurrent-load-trace-v2', 'cec-concurrent-load-trace-v4'):
         companion['census_closeout'] = {
             'issuer_wait_deadline_ns': trace['global_drain_deadline_ns'] + 120000000000,
             'actual_driver_finish_ns': trace['finished_ns'],
@@ -2332,6 +2354,14 @@ def aggregate(trace, setup, resources, manifest, *, w07=None):
         companion['producer_recipient_census'] = trace['producer_recipient_census']
         companion['w08_process_closeout'] = trace['w08_process_closeout']
         companion['sampled_saturation'] = None
+    if readiness:
+        companion.update(schema='cec-w05-readiness-summary-v1', performance_population=False,
+            workload_schema='cec-w05-readiness-workload-v1',
+            workload_sha256=digest_value(manifest.get('workload_sha256')),
+            producer_recipient_census=trace['producer_recipient_census'],
+            finite_completion_rates_per_second=None, admission_throughput=None, sampled_saturation=None,
+            warmup_scope='One genuine warmup and two genuine preparations; all readiness actions are excluded from the performance population.')
+        companion['limitations'].append('Independent readiness pilot only; excluded from W05 performance and capacity populations.')
     return result, companion
 
 
@@ -2460,12 +2490,15 @@ def report(result, companion):
     calibration = companion['schema'] == 'cec-concurrent-calibration-summary-v1'
     w05 = companion['schema'] == 'cec-concurrent-experiment-summary-v3'
     w07 = companion['schema'] == 'cec-w07-experiment-summary-v1'
+    readiness = companion['schema'] == 'cec-w05-readiness-summary-v1'
     count = companion['planned']
     question = ('Excluded calibration of concurrent native observations during twelve finite five-second arrivals; no superiority or capacity target.'
         if calibration else 'Measure the predeclared W05 fixed-load admission probe with exact populations, sampled saturation and three drain endpoints.'
         if w05 else 'Execute the declared bounded independent arrivals with complete submission, rejection and drain accounting. A collected run alone does not establish capacity or a repeated mode comparison.')
     if w07:
         question = 'Measure the selected W07 allowed validator outage with authenticated original/restart generations and a fixed arm-selected cutoff.'
+    if readiness:
+        question = 'Exercise genuine proof preparation, distinct durable payments, stopped replay and exact collection with one warmup and two readiness actions. Excluded from the W05 performance population.'
     execution = ('One warmup precedes the Rust arrival origin. Each action has its own120s deadline.' if calibration else
         'One genuine warmup precedes ' + str(count) + ' measured arrivals over ' + str(companion['intervals']['scheduled_seconds'])
         + ' scheduled seconds. Each cutoff is the earlier of its scheduled arrival plus120 seconds and the declared drain stop.')
@@ -2485,6 +2518,8 @@ def report(result, companion):
     if w07:
         interpretation = ('Selected W07 collection only. Original v003 terminal endpoints remain null with exact wait4 evidence. '
             'All-ten-generation lifecycle totals include restart; measured-only cost and sustained saturation remain null.')
+    if readiness:
+        interpretation = 'Fresh independent readiness pilot; no performance or capacity sample.'
     return ('# CEC-v0 experiment report\n\nStatus: PASS (evidence collection only)\n\n'
         '## Identity and reproducibility\n\nRun `' + result['run_id'] + '`, mode `' + result['mode'] + '`, class `' + companion['kind'] + '`. '
         'Exact input/build/profile/source hashes are in identity.json. Workload values and paths remain private.\n\n'
@@ -2717,13 +2752,256 @@ def w08_qualification_projection(descriptor_sha256, freezes):
         'test_entry': S.W08_NODE_ENTRY, 'same_image_all_four_roles_both_modes_required': True}
 
 
+def frozen_contract(relative, freezes):
+    path = ROOT / relative
+    wanted = freezes.get('source_sha256', {}).get(relative)
+    require(type(wanted) is str, 'FROZEN_COLLECTOR_CONTRACT_REQUIRED')
+    raw = S.reviewed_source(path, wanted)
+    spec = importlib.util.spec_from_file_location('cec_frozen_' + path.stem, path)
+    value = importlib.util.module_from_spec(spec)
+    exec(compile(raw, str(path), 'exec'), value.__dict__)
+    return value
+
+
+def contract_call(function, *args, **kwargs):
+    try:
+        return function(*args, **kwargs)
+    except Exception as error:
+        if type(error) is not function.__globals__.get('Failure') and not isinstance(error, (ValueError, RuntimeError)):
+            raise
+        code = str(error)
+        raise Failure(code if re.fullmatch(r'[A-Z0-9_]{1,96}', code) else 'FROZEN_COLLECTOR_CONTRACT_REFUSED') from None
+
+
+def attach_measured_context(run, directory, supervisor, freezes, identity, inputs):
+    """Authenticate the selected future plan before declaring a measured population."""
+    path = run.path / 'evidence/ironwood-concurrent-namespace-01/benchmark-input.json'
+    if not path.exists():
+        return None
+    benchmark, benchmark_hash = inputs.read(path)
+    fields = {'purpose', 'performance_population', 'source_commit', 'measured_preparation_plan'}
+    if not fields.intersection(benchmark):
+        return None
+    require(fields <= set(benchmark) and benchmark['purpose'] == 'A5_MEASURED_POPULATION'
+            and benchmark['performance_population'] is True
+            and benchmark['source_commit'] == run.manifest['code_commit']
+            and run.manifest.get('dirty_tree') == [], 'MEASURED_BENCHMARK_POPULATION')
+    reference = keys(benchmark['measured_preparation_plan'], ('path', 'sha256'))
+    preparation_path = S.canonical(Path(reference['path']), SUPPORT / 'evidence')
+    plan, plan_hash = inputs.read(preparation_path)
+    require(plan_hash == digest_value(reference['sha256']), 'MEASURED_PREPARATION_PIN')
+    refs = plan.get('references', {})
+    route_ref = keys(refs.get('freeze_route'), ('path', 'sha256'))
+    route_path = S.canonical(Path(route_ref['path']), SUPPORT / 'evidence')
+    route, route_hash = inputs.read(route_path, private=False)
+    require(route_hash == route_ref['sha256'] and route['source_sha256'] == freezes['source_sha256']
+            and route['source_commit'] == run.manifest['code_commit'], 'MEASURED_FULL_SOURCE_JOIN')
+    workload_path = S.canonical(Path(benchmark['workload']), ROOT / '.local', True)
+    workload, workload_hash = inputs.read(workload_path)
+    case = benchmark.get('workload_id')
+    require(case in ('W01', 'W02', 'W03-W04', 'W05', 'W06', 'W07', 'W08', 'W09')
+            and workload_hash == benchmark['workload_sha256'] == supervisor['workload_sha256'], 'MEASURED_WORKLOAD_PIN')
+    prefix = case.lower() if case in ('W06', 'W09') else 'measured'
+    proposed = {**identity, 'purpose': 'A5_MEASURED_POPULATION', 'performance_population': True,
+        'source_commit': run.manifest['code_commit'], 'source_sha256': freezes['source_sha256'],
+        'workload_id': case, 'workload_schema': workload['schema'],
+        'input_sha256': {**identity['input_sha256'], prefix + '_benchmark': benchmark_hash,
+            prefix + '_workload': workload_hash, 'measured_preparation_plan': plan_hash,
+            'generated_public': run.manifest['immutable_files_sha256']['generated-public.json']}}
+    qualifier = frozen_contract('scripts/qualification/native-validation/export.py', freezes)
+    qualifier.SUPPORT_EVIDENCE = SUPPORT / 'evidence'
+    try:
+        groups = qualifier.measured_scan_inputs(run.path, directory, supervisor, proposed,
+            run.manifest_hash, route,
+            (Path(refs['driver_freeze']['path']), freezes['driver_freeze_sha256']),
+            (Path(refs['network_freeze']['path']), freezes['network_freeze_sha256']),
+            types.SimpleNamespace(w07_wallet_scan_groups=w07_wallet_scan_groups), preparation_path.parent / 'core-export')
+    except qualifier.Refused as error:
+        raise Failure(str(error)) from error
+    require([len(names) for _, names in groups] == identity['required_wallet_scan_groups'], 'MEASURED_GROUP_CENSUS')
+    # Bind all files consumed by the side-effect-free qualifier to placement readback.
+    tracked = [('manifest.json', run.manifest_hash),
+               *[(name, run.manifest['immutable_files_sha256'][name]) for name in
+                 ('generation-request.json', 'generated-public.json')],
+               *[(name, digest) for name, digest in run.manifest['immutable_files_sha256'].items()
+                 if name.startswith('wallet-configs/')]]
+    for name, expected in tracked:
+        require(inputs.read(run.path / name)[1] == expected, 'MEASURED_IMMUTABLE_INPUT_CHANGED')
+    for label in ('workload', 'initializer_plan', 'freeze_adoption', 'driver_freeze', 'network_freeze'):
+        ref = keys(refs[label], ('path', 'sha256'))
+        source = S.canonical(Path(ref['path']), SUPPORT / 'evidence')
+        require(inputs.read(source, private=False)[1] == ref['sha256'], 'MEASURED_PUBLIC_INPUT_CHANGED')
+        if label == 'freeze_adoption':
+            adoption = S.read_json(source)
+            review_ref = keys(adoption['independent_artifact_review'], ('path', 'sha256'))
+            review_path = S.canonical(Path(review_ref['path']), SUPPORT / 'evidence')
+            require(inputs.read(review_path, private=False)[1] == review_ref['sha256'], 'MEASURED_REVIEW_CHANGED')
+    identity.update({name: proposed[name] for name in ('purpose', 'performance_population',
+        'source_commit', 'source_sha256', 'workload_id', 'workload_schema')})
+    identity['input_sha256'].update(proposed['input_sha256'])
+    inputs.check()
+    return preparation_path.parent / 'core-export'
+
+
+def w06_readback(run, directory, supervisor, freezes, hashes, inputs):
+    case = frozen_contract('crates/cec-lab/tests/a5_malformed_native.py', freezes)
+    native, hashes['w06_result'] = inputs.read(directory / 'w06-result.json')
+    purpose = supervisor.get('w06_purpose')
+    require(purpose in ('readiness', 'measured'), 'W06_TYPED_PURPOSE')
+    contract_call(case.validate_result, native, purpose=purpose)
+    require(native == supervisor['driver'] and native['run_id'] == run.manifest['run_id']
+            and native['manifest_sha256'] == run.manifest_hash and native['mode'] == run.manifest['mode']
+            and native['kind'] == supervisor['kind']
+            and native['replay'] == {'status': supervisor['verified_replay']['verified']['status'],
+                'height': supervisor['verified_replay']['height']}, 'W06_TYPED_RESULT_JOIN')
+    ref = keys(supervisor.get('w06_authority'), ('path', 'sha256'))
+    authority_path = S.canonical(Path(ref['path']), SUPPORT / 'evidence')
+    authority, hashes['w06_authority'] = inputs.read(authority_path, private=False)
+    require(hashes['w06_authority'] == ref['sha256'] and authority['source_sha256'] == freezes['source_sha256']
+            and authority['source_commit'] == run.manifest['code_commit'], 'W06_AUTHORITY_SOURCE_JOIN')
+    contract_call(case.validate_authority, authority, {'input': {'build_freeze': authority['build_freeze']}}, freezes, S, run, purpose=purpose)
+    helper_plan, hashes['w06_helper_plan'] = inputs.read(directory / 'private/w06/pressure-plan.json')
+    helper, hashes['w06_helper_report'] = inputs.read(directory / 'private/w06/pressure-result.json')
+    proof, hashes['w06_proof_report'] = inputs.read(directory / 'private/w06/malformed-proof.json')
+    payment, hashes['w06_malformed_payment'] = inputs.read(directory / 'private/w06/malformed-payment.bin', json_content=False)
+    generated, generated_hash = inputs.read(run.path / 'generated-public.json')
+    require(generated_hash == run.manifest['immutable_files_sha256']['generated-public.json'], 'W06_GENERATED_CONTEXT')
+    require(native['malformed']['helper_report_sha256'] == hashes['w06_helper_report']
+            and native['source']['helper_plan_sha256'] == hashes['w06_helper_plan']
+            and native['source']['proof_report_sha256'] == hashes['w06_proof_report']
+            and proof['payment_sha256'] == hashes['w06_malformed_payment']
+            and native['source']['honest_plan_sha256'] == supervisor['plans']['wrapper_sha256']
+            == S.sha(directory / 'private/concurrent-plan.json')
+            and native['source']['authority_sha256'] == sha(case.encoded(authority))
+            and native['honest']['driver_trace_sha256'] == S.sha(directory / 'driver/trace.json'), 'W06_NATIVE_PRIVATE_PINS')
+    require(helper_plan.get('schema') == (case.MEASURED_PLAN if purpose == 'measured' else case.PLAN)
+            and helper_plan.get('run_id') == run.manifest['run_id']
+            and proof == {'schema': 'cec-a4-malformed-proof-v1', 'status': 'PASS', 'classification': 'INVALID_PROOF',
+                'payment_bytes': len(payment), 'payment_sha256': hashes['w06_malformed_payment'],
+                **{name: generated[name] for name in ('network_id_hex', 'config_hash_hex', 'profile_id_hex')},
+                'accepted_root_hex': generated['genesis_root_hex'], 'fee_atomic': 1, 'private_material_persisted': False}
+            and helper_plan.get('invalid_proof') == {'path': str(directory / 'private/w06/malformed-payment.bin'),
+                'sha256': hashes['w06_malformed_payment'], 'accepted_root_hex': generated['genesis_root_hex'],
+                'fee_atomic': 1, 'attempts': 160 if purpose == 'measured' else 16, 'max_inflight': 4}, 'W06_PRIVATE_INPUT_TYPES')
+    contract_call(case.validate_helper_report, helper, mode=run.manifest['mode'], purpose=purpose,
+        plan_sha256=hashes['w06_helper_plan'], run_id=run.manifest['run_id'])
+    raw_trace, hashes['w06_honest_trace'] = inputs.read(directory / 'driver/trace.json')
+    ready, hashes['w06_ready'] = inputs.read(directory / 'driver/warmup-terminal.json')
+    release, hashes['w06_release'] = inputs.read(directory / 'driver/w06-release.json')
+    process, _ = inputs.read(directory / 'process.json')
+    setup_raw, setup_hash = inputs.read(directory / 'driver/setup/trace.json')
+    require(ready.get('schema') == 'cec-w06-driver-ready-v1' and ready.get('state') == 'HELD'
+            and ready.get('run_id') == run.manifest['run_id'] and ready.get('run_manifest_sha256') == run.manifest_hash
+            and ready.get('concurrent_plan_sha256') == supervisor['plans']['wrapper_sha256']
+            and ready.get('kind') == supervisor['kind'] and ready.get('mode') == run.manifest['mode']
+            and ready.get('warmup_outcome') == 'PASS' and ready.get('measured_admissions') == 0
+            and ready.get('prepared_count') == (len(raw_trace['actions']) if supervisor['kind'] == 'consensus_only' else 0)
+            and ready.get('setup_trace_sha256') == setup_hash
+            and release == raw_trace['w06_release'] and release['ready_sha256'] == hashes['w06_ready']
+            and ready.get('clock_bridge') == raw_trace['clock_bridge']
+            and ready.get('driver', {}).get('pid') == process['pid']
+            and ready['driver'].get('start_ticks') == process['start_ticks']
+            and ready['driver'].get('executable_sha256') == freezes['driver_sha256'], 'W06_READY_RETAINED_DRIVER_JOIN')
+    completed = sum(row['outcome'] == 'PASS' for row in raw_trace['actions'])
+    not_dispatched = sum(not row['http'] for row in raw_trace['actions'])
+    unresolved = len(raw_trace['actions']) - completed - not_dispatched
+    require(unresolved >= 0 and native['honest']['driver_trace_sha256'] == hashes['w06_honest_trace']
+            and ((native['honest'].get('completed_actions'), native['honest'].get('submitted_unresolved_actions'),
+                 native['honest'].get('not_dispatched_actions')) == (completed, unresolved, not_dispatched)
+                if purpose == 'measured' else completed == 2 and unresolved == not_dispatched == 0),
+            'W06_HONEST_ACTUAL_CENSUS')
+    contract_call(case.validate_honest_driver_result, supervisor['honest_driver'],
+        measured_actions=len(raw_trace['actions']), completed_actions=completed,
+        setup_sha256=setup_hash,
+        ready_sha256=raw_trace['w06_release']['ready_sha256'], trace_sha256=hashes['w06_honest_trace'])
+    timing = native['timing']
+    last_offer = timing['pressure_marker_lower_ns'] + max(row['sender_offer_elapsed_ns'] for row in helper['outcomes'])
+    bracket_owner = types.SimpleNamespace(measured=purpose == 'measured', honest_count=len(raw_trace['actions']),
+        marker_observed_ns=timing['pressure_marker_observed_ns'])
+    brackets = contract_call(case.W06DriverExecution._submit_brackets, bracket_owner, raw_trace, last_offer)
+    require(timing['pressure_last_offer_lower_ns'] == last_offer
+            and timing['honest_submit_started_brackets'] == brackets, 'W06_PRESSURE_ACTUAL_TRACE_JOIN')
+    benchmark, hashes['w06_benchmark'] = inputs.read(run.path / 'evidence/ironwood-concurrent-namespace-01/benchmark-input.json')
+    require(benchmark.get('schema') == 'cec-ironwood-w06-successor-namespace-benchmark-v1'
+            and benchmark.get('workload_id') == 'W06' and benchmark.get('run_id') == run.manifest['run_id']
+            and benchmark.get('manifest_sha256') == run.manifest_hash
+            and benchmark.get('name') == directory.name.removeprefix('concurrent-')
+            and benchmark.get('kind') == supervisor['kind']
+            and benchmark.get('w06_authority') == supervisor['w06_authority']
+            and benchmark.get('workload_sha256') == supervisor['workload_sha256'], 'W06_RETAINED_BENCHMARK_JOIN')
+    workload, hashes['w06_workload'] = inputs.read(S.canonical(Path(benchmark['workload']), ROOT / '.local', True))
+    contract_call(case.workload, workload, allow_measured=purpose == 'measured')
+    require(hashes['w06_workload'] == supervisor['workload_sha256'], 'W06_RETAINED_WORKLOAD_JOIN')
+    inputs.check()
+    return native
+
+
+def w06_aggregate(trace, setup, resources, manifest, native):
+    rows = trace['actions']
+    end = min(trace['finished_ns'], trace['global_drain_deadline_ns'])
+    start = trace['arrival_start_ns']
+    require(end > start and trace['arrival_window_end_ns'] > start, 'W06_ACTUAL_INTERVAL')
+    count = lambda mark: sum(row['marks'].get(mark, row['deadline_ns'] + 1) <= row['deadline_ns'] for row in rows)
+    counts = {'attempted': sum(bool(row['http']) for row in rows), 'admitted': count('admission_reported'),
+        'reserved': count('rc_strictly_verified'), 'final': count('final_verified'),
+        'receiver_verified': count('native_recipient_verified'), 'checkpointed': count('checkpoint_inclusion_verified'),
+        'respendable': count('target_notes_spendable'), 'rejected': sum(row['outcome'] == 'LOCAL_REJECTED' for row in rows),
+        'stalled': sum(row['outcome'] == 'POLL_LIMIT' for row in rows), 'timed_out': sum(row['outcome'] == 'TIMED_OUT' for row in rows)}
+    limitations = experiment_limitations(trace, readiness=True) + [
+        'W06 honest and malformed populations are separate. Whole-service resources cover both. No capacity or saturation inference.',
+        'Latency aggregates remain null; actual per-action timing values and censored nulls are retained in the trace and journals.']
+    result = {'schema_version': 'cec-benchmark-result-v0', 'status': 'PASS',
+        'run_id': manifest['run_id'], 'mode': manifest['mode'], 'config_hash_hex': manifest['config_hash_hex'],
+        'code_commit': manifest.get('code_commit'), 'measurement_seconds': (end - start) / NS, 'counts': counts,
+        'latencies': {name: H.schema_latency(H.quantiles([])) for name in ('proof', 'reservation', 'publication',
+            'receiver_verification', 'checkpoint_lag', 'dependent_respend')},
+        'resources': {'cpu_seconds': resources['whole_service_cpu_seconds_delta'], 'peak_rss_bytes': None,
+            'wire_bytes': None, 'logical_retained_bytes': None, 'physical_storage_bytes': None},
+        'limitations': limitations, 'evidence_paths': sorted(W06_PAYLOADS - {'benchmark-result.json'})}
+    companion = {'schema': 'cec-a5-w06-measured-summary-v1' if native['purpose'] == 'A5_MEASURED_POPULATION' else 'cec-a5-w06-readiness-summary-v1',
+        'status': 'PASS', 'purpose': native['purpose'], 'performance_population': native['purpose'] == 'A5_MEASURED_POPULATION',
+        'run_id': manifest['run_id'], 'mode': manifest['mode'], 'kind': trace['kind'], 'planned': len(rows), 'warmup': 1,
+        'counts': counts, 'honest_census': copy.deepcopy(native['honest']),
+        'offered': sum(row['offered_ns'] is not None for row in rows),
+        'prepared': sum(row['prepared'] is not None for row in rows),
+        'submitted': counts['attempted'], 'prepared_never_submitted': sum(row['prepared'] is not None and not row['http'] for row in rows),
+        'submitted_unresolved': sum(bool(row['http']) and row['outcome'] != 'PASS' for row in rows),
+        'not_dispatched': sum(not row['http'] for row in rows),
+        'unknown': sum(row['outcome'] == 'INTERRUPTED_UNKNOWN' for row in rows),
+        'outcomes': {name: sum(row['outcome'] == name for row in rows) for name in sorted(OUTCOMES)},
+        'malformed': copy.deepcopy(native['malformed']), 'intervals': {key: trace[key] for key in
+            ('arrival_start_ns', 'arrival_window_end_ns', 'global_drain_deadline_ns', 'finished_ns')},
+        'eligible_observation_end_ns': end, 'scheduled_seconds': (trace['arrival_window_end_ns'] - start) / NS,
+        'finite_completion_rates_per_second': None, 'sustained_throughput': None,
+        'consensus_only_preparation_count': len(setup['consensus_only_preparation']),
+        'scope': 'Honest clocks/outcomes are retained in trace/journals; malformed transport has its own count and timing population. Readiness is excluded. No capacity claim.'}
+    return result, companion
+
+
+def w06_report(result, companion):
+    return ('# CEC W06 mixed-load collection\n\nStatus: PASS (evidence collection only).\n\n'
+        + 'Purpose: ' + companion['purpose'] + '. Honest actions: ' + str(companion['planned'])
+        + '; warmup: 1. Actual scheduled window: ' + str(companion['scheduled_seconds']) + ' seconds.\n\n'
+        + 'Honest and malformed populations remain separate. trace.json and role journals retain actual outcomes and nullable clocks; '
+        + 'w06.json retains typed pressure, source and stopped signed-replay bindings. resources.json covers the whole service. '
+        + 'No population is merged into a completion rate. No capacity, superiority or A4/A5 acceptance claim. '
+        + 'Actual wallet-derived privacy scans remain mandatory for every declared group.\n').encode('ascii')
+
+
 def candidate_bundle(run, directory, supervisor, freezes, hashes):
     trace_path = directory / 'driver/trace.json'
     trace = S.read_json(trace_path, private=True)
     wrapper = S.read_json(directory / 'private/concurrent-plan.json', private=True)
     w07 = None
+    w06 = None
+    w06_inputs = ExportInputs()
     w07_paths = {}
-    if 'w07_barrier' in wrapper:
+    barrier_schema = wrapper.get('w07_barrier', {}).get('schema')
+    require('w07_barrier' not in wrapper or barrier_schema in ('cec-w07-driver-barrier-v1', 'cec-w06-driver-barrier-v1'),
+            'EXPORT_DRIVER_BARRIER_SCHEMA')
+    if barrier_schema == 'cec-w06-driver-barrier-v1':
+        w06 = w06_readback(run, directory, supervisor, freezes, hashes, w06_inputs)
+    if barrier_schema == 'cec-w07-driver-barrier-v1':
         projection_path = directory / 'w07-generations.json'
         generations, hashes['w07_generations'] = storage_input(projection_path, S.MAX_PUBLIC_JSON)
         w07_paths['w07_generations'] = (projection_path, S.MAX_PUBLIC_JSON)
@@ -2733,7 +3011,7 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     checked = S.validate_trace(directory, run.manifest['run_id'], run.manifest_hash, run.manifest['mode'],
         supervisor['kind'], supervisor['plans']['wrapper_sha256'], freezes['expected_trace_provenance'],
         **({'w07': w07} if w07 is not None else {}))
-    require(checked == supervisor['driver'], 'SUPERVISOR_DRIVER_READBACK_CHANGED')
+    require(checked == supervisor['honest_driver' if w06 is not None else 'driver'], 'SUPERVISOR_DRIVER_READBACK_CHANGED')
     version = experiment_version(trace)
     v3 = version == 'cec-concurrent-load-trace-v3'
     selected_w08 = version == 'cec-concurrent-load-trace-v4'
@@ -2745,9 +3023,23 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     safe_trace['schema'] = 'cec-concurrent-sanitized-trace-v3' if v3 else 'cec-concurrent-sanitized-trace-v2'
     safe_trace['source_schema'] = trace['schema']
     population = len(trace['actions'])
+    readiness = v3 and w07 is None and w06 is None and population == 2
     if v3:
-        if w07 is None:
-            require(population == W05_COUNT, 'W05_ACTION_POPULATION')
+        if w06 is not None:
+            measured_w06 = w06['purpose'] == 'A5_MEASURED_POPULATION'
+            require(population == wrapper['measured_actions'] == (60 if measured_w06 else 2)
+                    and wrapper['arrival_interval_ms'] == (2000 if measured_w06 else 5000)
+                    and wrapper['offered_interval_ms'] == (120000 if measured_w06 else 10000)
+                    and wrapper['drain_seconds'] == 120, 'W06_HONEST_SCHEDULE')
+            safe_trace['schema'] = 'cec-w06-sanitized-trace-v1'
+            safe_trace['w06_release'] = copy.deepcopy(trace['w06_release'])
+        elif w07 is None:
+            require(population == W05_COUNT or readiness, 'W05_ACTION_POPULATION')
+            if readiness:
+                require(trace['kind'] == wrapper['kind'] == 'consensus_only'
+                        and wrapper['measured_actions'] == 2 and wrapper['arrival_interval_ms'] == 500
+                        and wrapper['offered_interval_ms'] == 1000 and wrapper['drain_seconds'] == 120,
+                        'W05_READINESS_WORKLOAD_CONTRACT')
         else:
             require(population == wrapper['measured_actions'] == 6, 'W07_ACTION_POPULATION')
             safe_trace['w07_release'] = trace['w07_release']
@@ -2786,7 +3078,17 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
             'STORAGE_GENERATED_FILE_CHANGED')
     roster = inputs['generated_public'].get('wallet_names')
     if v3:
-        groups = (w05_wallet_scan_groups(roster) if w07 is None else w07_wallet_scan_groups(roster, population))
+        if w06 is not None:
+            expected = ['r00', 'r-measured'] + [f's{i:02}' for i in range(population + 1)]
+            require(roster == expected, 'W06_WALLET_SCAN_ROSTER')
+            groups = [5] if population == 2 else [16, 16, 16, 15]
+        elif readiness:
+            require(type(roster) is list and len(roster) == 5 and all(type(name) is str for name in roster)
+                    and len(set(roster)) == 5
+                    and set(roster) == {'s00', 's01', 's02', 'r00', 'r-measured'}, 'W05_READINESS_WALLET_SCAN_ROSTER')
+            groups = [5]
+        else:
+            groups = (w05_wallet_scan_groups(roster) if w07 is None else w07_wallet_scan_groups(roster, population))
     else:
         require(type(roster) is list and len(roster) == 2 * (population + 1)
                 and all(type(name) is str for name in roster) and len(set(roster)) == len(roster),
@@ -2831,8 +3133,9 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
         storage_inputs=inputs, w07=w07)
     outage = (w07_evidence_projection(directory, supervisor, trace, freezes, w07, checked, hashes, input_paths)
               if w07 is not None else None)
-    result, companion = aggregate(safe_trace, setup, resources,
-        {**run.manifest, 'workload_sha256': supervisor['workload_sha256']} if v3 else run.manifest, w07=w07)
+    result, companion = (w06_aggregate(safe_trace, setup, resources, run.manifest, w06) if w06 is not None else aggregate(safe_trace, setup, resources,
+        {**run.manifest, 'workload_sha256': supervisor['workload_sha256']} if v3 else run.manifest,
+        w07=w07, readiness=readiness))
     H.validate_original(result)
     template = PROJECT_PARENT / 'CEC-v0-Specification-Pack/templates/experiment-report.md'
     require(S.sha(template) == TEMPLATE_SHA, 'ORIGINAL_TEMPLATE_CHANGED')
@@ -2843,7 +3146,10 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
     require(all(C.native_config(run.manifest, run.path, member['operator_id']) == inputs['native_configs'][index]
                 for index, member in enumerate(run.manifest['validators'])), 'NATIVE_STORAGE_CONFIG_READBACK_CHANGED')
     bundle = {'benchmark-result.json': encode(result), 'companion.json': encode(companion), 'trace.json': encode(safe_trace),
-        'setup.json': encode(setup), 'resources.json': resource_encoding(resources), 'experiment-report.md': report(result, companion)}
+        'setup.json': encode(setup), 'resources.json': resource_encoding(resources),
+        'experiment-report.md': w06_report(result, companion) if w06 is not None else report(result, companion)}
+    if w06 is not None:
+        bundle['w06.json'] = encode(w06)
     if w07 is not None:
         bundle['w07.json'] = encode(outage)
     journal_rows = {}
@@ -2857,7 +3163,8 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
         bundle[role + '.jsonl'] = b''.join(json.dumps(row, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('ascii') + b'\n' for row in rows)
     if v3:
         v3_journal_consistency(safe_trace, journal_rows)
-    identity = {'schema': ('cec-w08-experiment-identity-v1' if selected_w08 else 'cec-w07-experiment-identity-v1' if w07 is not None else 'cec-concurrent-calibration-identity-v1' if version == 'cec-concurrent-load-trace-v1'
+    identity = {'schema': (('cec-a5-w06-measured-identity-v1' if w06['purpose'] == 'A5_MEASURED_POPULATION' else 'cec-a5-w06-readiness-identity-v1') if w06 is not None else 'cec-w08-experiment-identity-v1' if selected_w08 else 'cec-w07-experiment-identity-v1' if w07 is not None else 'cec-concurrent-calibration-identity-v1' if version == 'cec-concurrent-load-trace-v1'
+                          else 'cec-w05-readiness-identity-v1' if readiness
                           else 'cec-concurrent-experiment-identity-v3' if v3
                           else 'cec-concurrent-experiment-identity-v2'), 'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING',
         **{key: run.manifest[key] for key in ('run_id', 'mode', 'config_hash_hex', 'profile_id_hex', 'engine_genesis_sha256')},
@@ -2873,11 +3180,24 @@ def candidate_bundle(run, directory, supervisor, freezes, hashes):
         identity['wallet_scan_grouping'] = ('Exact unique selected W07 wallet roster in generated-public order, consecutive groups of at most16.'
             if w07 is not None else 'Exact unique public W05 wallet roster in generated-public order, '
             'consecutive groups of at most16; fixed roster count63.')
+    if readiness:
+        identity.update(performance_population=False, workload_schema='cec-w05-readiness-workload-v1',
+            wallet_scan_grouping='All three independent senders and both selected recipients; exact complete five-wallet readiness roster.')
     if selected_w08:
         identity['w08_node_qualification'] = w08_qualification_projection(hashes['w08_node_build'], freezes)
         identity['wallet_scan_grouping'] = 'All seven independent senders and all seven independent recipients; both disjoint groups remain mandatory.'
+    attach_measured_context(run, directory, supervisor, freezes, identity, w06_inputs)
+    if w06 is not None:
+        measured_w06 = w06['purpose'] == 'A5_MEASURED_POPULATION'
+        require(identity.get('performance_population') is True if measured_w06 else 'measured_preparation_plan' not in hashes,
+                'W06_MEASURED_PREPARATION_REQUIRED')
+        identity.update(purpose=w06['purpose'], performance_population=measured_w06, workload_id='W06',
+            workload_schema='cec-a5-w06-measured-workload-v1' if measured_w06 else 'cec-a5-w06-readiness-workload-v2',
+            source_commit=run.manifest['code_commit'], source_sha256=freezes['source_sha256'],
+            wallet_scan_grouping='Exact recipient-first W06 roster, every funded sender and both recipients; groups of at most16.')
+    w06_inputs.check()
     bundle['identity.json'] = encode(identity)
-    require(set(bundle) == (W07_PAYLOADS if w07 is not None else PAYLOADS) and all(len(raw) <= MAX_FILE for raw in bundle.values())
+    require(set(bundle) == (W06_PAYLOADS if w06 is not None else W07_PAYLOADS if w07 is not None else PAYLOADS) and all(len(raw) <= MAX_FILE for raw in bundle.values())
             and sum(map(len, bundle.values())) <= MAX_TOTAL, 'CANDIDATE_OUTPUT_BOUND')
     return bundle
 
@@ -3062,6 +3382,9 @@ def sequential_candidate_bundle(run, directory, supervisor, freezes, hashes):
         'original_template_sha256': TEMPLATE_SHA, 'source_tree_dirty': bool(run.manifest.get('dirty_tree')),
         'required_wallet_scan_groups': groups,
         'wallet_scan_grouping': 'Complete generated wallet roster in original order, consecutive groups of at most16.'}
+    measured_inputs = ExportInputs()
+    attach_measured_context(run, directory, supervisor, freezes, identity, measured_inputs)
+    measured_inputs.check()
     companion['supervisor'] = sequential_supervisor_projection(supervisor, run.manifest)
     text = H.report(result, companion, identity)
     if drain is not None:
@@ -3084,8 +3407,235 @@ def sequential_candidate_bundle(run, directory, supervisor, freezes, hashes):
     return bundle
 
 
+def w09_public_population(trace, oracle, manifest, plan_hash):
+    """Join the exact finite group census; no RPC response establishes finality."""
+    require(trace.get('schema') == 'cec-a5-w09-driver-trace-v1' and trace.get('state') == 'PASS'
+            and trace.get('purpose') in ('READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION','A5_MEASURED_POPULATION')
+            and trace.get('run_id') == oracle.get('run_id') == manifest['run_id']
+            and trace.get('manifest_sha256') == oracle.get('manifest_sha256')
+            and trace.get('plan_sha256') == plan_hash and trace.get('mode') == manifest['mode'],
+            'W09_COLLECTION_TRACE_CONTEXT')
+    require(oracle.get('schema') == 'cec-a5-w09-replay-oracle-v1' and oracle.get('state') == 'PASS'
+            and oracle.get('mode') == manifest['mode'] and len(sequence(oracle.get('validators'), 4)) == 4,
+            'W09_COLLECTION_SIGNED_ORACLE')
+    keys(oracle, ('schema','state','run_id','manifest_sha256','mode','validators','safety','scope'))
+    require(oracle['safety']=='AT_MOST_ONE_COMMITTED_BRANCH_PER_GROUP', 'W09_ORACLE_SAFETY_LABEL')
+    require([v.get('operator_id') for v in oracle['validators']]==['v000','v001','v002','v003'], 'W09_EXACT_REPLAY_ROSTER')
+    for validator in oracle['validators']:
+        keys(validator, ('operator_id','height','state_hash_hex','history_files','history_bytes','groups'))
+        integer(validator['height'],512);digest_value(validator['state_hash_hex'])
+        integer(validator['history_files'],1024);integer(validator['history_bytes'],64*1024**2)
+        for group in sequence(validator['groups'],2):
+            keys(group,('group','included_branches','branches'))
+            require(group['group'] in ('g01','g02'),'W09_ORACLE_GROUP')
+            integer(group['included_branches'],1)
+            require([b.get('branch') for b in group['branches']]==['a','b'],'W09_EXACT_ORACLE_BRANCHES')
+            for branch in group['branches']:
+                keys(branch,('branch','tx_id_hex','independently_committed','height','selected_reservation_retained','wallet_value'))
+                digest_value(branch['tx_id_hex']);boolean(branch['independently_committed']);integer(branch['height'],512,nullable=True)
+                require(branch['selected_reservation_retained'] in (None,True),'W09_RESERVATION_VALUE')
+                value=branch['wallet_value']
+                if validator['operator_id']=='v000':
+                    keys(value,('recipient_declared_value_matches','sender_value_consistent_with_signed_state','recipient_spendable_again','pending_journal_retained_before_scan','signed_history_scan','unresolved_input_still_locked','verified_conflict','retained_noncheckpointed_operation'))
+                    require(all(value[name] is True for name in ('recipient_declared_value_matches','sender_value_consistent_with_signed_state','pending_journal_retained_before_scan','signed_history_scan'))
+                            and value['recipient_spendable_again'] is branch['independently_committed']
+                            and type(value['unresolved_input_still_locked']) is type(value['verified_conflict']) is type(value['retained_noncheckpointed_operation']) is bool
+                            and value['retained_noncheckpointed_operation'] is (not branch['independently_committed']), 'W09_SCANNED_VALUES')
+                else:require(value is None,'W09_WALLET_SCAN_SCOPE')
+    # Helper scope text is not an arbitrary diagnostic channel.
+    oracle=dict(oracle);oracle['scope']='after-stop signed replay, durable selected CEC reservations and independently scanned owned values'
+    actions = sequence(trace.get('actions'), 4)
+    require([(a.get('index'), a.get('group'), a.get('branch')) for a in actions] ==
+            [(1,'g01','a'),(2,'g01','b'),(3,'g02','a'),(4,'g02','b')], 'W09_COLLECTION_EXACT_ACTIONS')
+    groups = oracle['validators'][0]['groups']
+    require([g.get('group') for g in groups] == ['g01','g02'], 'W09_COLLECTION_EXACT_GROUPS')
+    actual = {b['tx_id_hex']: b for g in groups for b in g['branches']}
+    require(len(actual) == 4 and set(actual) == {a['tx_id_hex'] for a in actions}, 'W09_COLLECTION_TX_JOIN')
+    expected_included = 0 if manifest['mode'] == 'cec' else 1
+    for validator in oracle['validators']:
+        require(validator['groups'] == groups if validator['operator_id'] == 'v000' else
+                [(g['group'],g['included_branches'],[(b['branch'],b['tx_id_hex'],b['independently_committed'],b['height']) for b in g['branches']]) for g in validator['groups']] ==
+                [(g['group'],g['included_branches'],[(b['branch'],b['tx_id_hex'],b['independently_committed'],b['height']) for b in g['branches']]) for g in groups],
+                'W09_FOUR_SIGNED_OUTCOME_CONVERGENCE')
+        require(all(g['included_branches'] == expected_included for g in validator['groups']), 'W09_SAFE_STALL_OR_CONTROL_LIVENESS')
+    measured_begin=integer(trace.get('measured_start_ns'));offered_end=integer(trace.get('offered_end_ns'))
+    cutoff=integer(trace.get('cutoff_ns'));finished=integer(trace.get('finished_ns'))
+    require(offered_end-measured_begin==60*NS and cutoff-offered_end==120*NS and finished>=cutoff, 'W09_COMPLETE_OBSERVATION_CLOCK')
+    safe=[]
+    for a in actions:
+        b=actual[a['tx_id_hex']]
+        require(a['prepared'] is True and a['independently_committed'] is b['independently_committed']
+                and a['verified_height'] == b['height'] and a['wallet_value'] == b['wallet_value'], 'W09_FINAL_VALUE_JOIN')
+        begin,deadline=integer(a['scheduled_ns']),integer(a['deadline_ns'])
+        require(deadline-begin==120*NS and integer(a['first_submission_ns'])>=begin, 'W09_ACTION_CLOCK_BOUND')
+        require(begin==measured_begin+(0 if a['group']=='g01' else 30*NS)
+                and a['first_submission_ns']<=finished,'W09_SCHEDULED_GROUP_CLOCK')
+        live={key:integer(a.get(key),nullable=True) for key in ('checkpoint_verified_ns','recipient_verification_started_ns','recipient_verification_complete_ns','recipient_respend_ready_ns')}
+        if b['independently_committed']:
+            stamps=[a['first_submission_ns']]+list(live.values())+[finished]
+            require(all(value is not None for value in stamps) and stamps==sorted(stamps),'W09_LIVE_VERIFIED_CLOCK_ORDER')
+        else:require(all(value is None for value in live.values()),'W09_CENSORED_UNVERIFIED_CLOCK')
+        timing=a['preparation_timings']; keys(timing, ('schema','clock','tx_id_hex','offsets_ns'))
+        require(timing['schema']=='cec-wallet-preparation-timings-v1' and timing['tx_id_hex']==a['tx_id_hex'], 'W09_GENUINE_PREPARATION_CLOCK')
+        offsets={key:integer(value,nullable=True) for key,value in timing['offsets_ns'].items()}
+        require(set(offsets)==set('wallet_prepare_started wallet_inputs_and_witnesses_ready wallet_native_build_returned wallet_local_verification_started wallet_local_verification_complete wallet_journal_sync_started wallet_journal_sync_complete wallet_pending_inputs_installed wallet_prepare_complete native_build_started native_unsigned_started native_unsigned_complete native_proof_started native_proof_complete native_authorization_started native_authorization_complete native_build_complete'.split()), 'W09_PREPARATION_STAGE')
+        safe.append({key:a[key] for key in ('index','group','branch','scheduled_ns','deadline_ns','tx_id_hex',
+            'outcome','verified_outcome','first_submission_ns','checkpoint_api_observed_ns','checkpoint_api_height','independently_committed','verified_height','wallet_value')}
+            | {'preparation_offsets_ns':offsets,
+               **live,
+               'timing_censor_reason': ('CEC_NO_QUORUM' if manifest['mode']=='cec' else
+                   'BFT_CONFLICT_LOSER' if not b['independently_committed'] else
+                   'AFTER_OBSERVATION_CUTOFF' if live['recipient_respend_ready_ns'] is not None and live['recipient_respend_ready_ns']>cutoff else
+                   'AFTER_ACTION_DEADLINE' if live['recipient_respend_ready_ns'] is not None and live['recipient_respend_ready_ns']>deadline else None)})
+    counts=trace['census']
+    keys(counts, ('offered','prepared','submitted','still_pending','checkpoint_candidates','stalled','timed_out','rejected','reserved','receipt_final','checkpoint_final','spendable_again','unknown','conflicted','retained_noncommitted','scope'))
+    for key,value in counts.items():
+        if key!='scope':integer(value,4,nullable=True)
+    counts={key:value for key,value in counts.items() if key!='scope'}
+    require(counts.get('offered')==counts.get('prepared')==counts.get('submitted')==4
+            and counts.get('checkpoint_final')==counts.get('spendable_again')==2*expected_included
+            and counts.get('still_pending')==(4 if manifest['mode']=='cec' else 0)
+            and counts.get('conflicted')==2*expected_included
+            and counts.get('retained_noncommitted')==4-2*expected_included, 'W09_ORTHOGONAL_CENSUS')
+    skews=sequence(trace['group_release_skew_ns'],2)
+    require([row.get('group') for row in skews]==['g01','g02'],'W09_RELEASE_CENSUS')
+    for row in skews:
+        keys(row,('group','scheduled_ns','actual_skew_ns'));integer(row['scheduled_ns']);integer(row['actual_skew_ns'])
+    measured=trace['purpose']=='A5_MEASURED_POPULATION'
+    return {'schema':'cec-a5-w09-measured-observations-v1' if measured else 'cec-a5-w09-public-observations-v1','status':'PASS',
+        'purpose':trace['purpose'],'run_id':manifest['run_id'],'mode':manifest['mode'],
+        'kind':trace['kind'],'planned_actions':5,'warmup_actions':1,'measured_actions':4,
+        'group_release_skew_ns':trace['group_release_skew_ns'],'actions':safe,
+        'orthogonal_counts':dict(counts),'signed_stopped_oracle':oracle,
+        'clocks':{'driver':'host CLOCK_MONOTONIC; independently observed scheduled/release/API clocks',
+            'proof':'helper process monotonic offsets; duration only, no cross-origin subtraction'},
+        'scope':('two predeclared conflicting groups; live signed/value/witness observations and strict stopped replay; censored losers/stalls retained' if measured else
+            'two genuine conflicting groups; strict signed replay after actual stop, durable selected CEC reservations and scanned wallet values; no performance population')}
+
+
+def w09_candidate_bundle(run, directory, supervisor, freezes, hashes, inputs):
+    measured=supervisor['driver'].get('purpose')=='A5_MEASURED_POPULATION'
+    output=run.path/('evidence/a5-w09-measured' if measured else 'evidence/a5-w09-readiness')
+    benchmark,hashes['w09_benchmark']=inputs.read(run.path/'evidence/ironwood-concurrent-namespace-01/benchmark-input.json')
+    require(benchmark.get('schema')=='cec-ironwood-w09-successor-namespace-benchmark-v1'
+            and benchmark.get('workload_id')=='W09' and benchmark.get('run_id')==run.manifest['run_id']
+            and benchmark.get('manifest_sha256')==run.manifest_hash and benchmark.get('name')==directory.name.removeprefix('concurrent-')
+            and benchmark.get('kind')==supervisor['kind']
+            and benchmark.get('w09_authority')==supervisor['w09_authority']
+            and benchmark.get('workload_sha256')==supervisor['workload_sha256'], 'W09_RETAINED_BENCHMARK_JOIN')
+    workload_path=Path(benchmark['workload'])
+    require(workload_path.is_absolute() and workload_path.is_relative_to(ROOT/'.local'), 'W09_WORKLOAD_PATH_SCOPE')
+    workload,hashes['w09_workload']=inputs.read(workload_path)
+    expected_workload_schema='cec-a5-w09-measured-workload-v1' if measured else 'cec-a5-w09-readiness-workload-v1'
+    require(hashes['w09_workload']==benchmark['workload_sha256']
+            and workload.get('schema')==expected_workload_schema
+            and workload.get('purpose')==('A5_MEASURED_POPULATION' if measured else 'READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION'),
+            'W09_RETAINED_WORKLOAD_PURPOSE')
+    trace,hashes['w09_trace']=inputs.read(output/'trace.json')
+    oracle,hashes['w09_signed_stopped_oracle']=inputs.read(output/'signed-stopped-oracle.json')
+    require(hashes['w09_trace']==supervisor['driver']['trace_sha256']
+            and hashes['w09_signed_stopped_oracle']==supervisor['driver']['signed_stopped_oracle_sha256']
+            ==trace['signed_stopped_oracle_sha256'], 'W09_RECORDED_ORACLE_PIN')
+    require(trace['manifest_sha256']==run.manifest_hash, 'W09_MANIFEST_JOIN')
+    public=w09_public_population(trace,oracle,run.manifest,supervisor['plans']['wrapper_sha256'])
+    schema_path=ROOT/('crates/cec-lab/tests/fixtures/a5-w09-measured.schema.json' if measured else
+                     'crates/cec-lab/tests/fixtures/a5-w09-readiness.schema.json')
+    require((public['purpose']=='A5_MEASURED_POPULATION') is measured,'W09_PURPOSE_COLLECTION_JOIN')
+    require(freezes['source_sha256'].get(str(schema_path.relative_to(ROOT)))==S.sha(schema_path),'W09_FROZEN_SCHEMA_REQUIRED')
+    validator=require_schema_validator()(S.read_json(schema_path))
+    require(not list(validator.iter_errors(public)), 'W09_STRICT_READINESS_SCHEMA')
+    storage_inputs={}
+    for name,path in [('generated_public',run.path/'generated-public.json'),
+                      ('process_history',run.path/'processes.json'),('driver_process',directory/'process.json')]:
+        storage_inputs[name],hashes[name]=inputs.read(path)
+    require(hashes['generated_public']==run.manifest['immutable_files_sha256']['generated-public.json'], 'W09_GENERATED_PIN')
+    storage_inputs['process_history']=storage_inputs['process_history']['processes']
+    storage_inputs['native_configs']=[];storage_inputs['engine_launch_arguments']=[]
+    for member in run.manifest['validators']:
+        config=C.native_config(run.manifest,run.path,member['operator_id'])
+        storage_inputs['native_configs'].append(config)
+        hashes['native_config/'+member['operator_id']]=digest_value(config['digest'])
+        storage_inputs['engine_launch_arguments'].append(run.launch_arguments(member,'engine'))
+    raw,hashes['resources']=inputs.read(directory/'resources.json')
+    require(raw.get('schema')=='cec-concurrent-resource-observations-v8','W09_REQUIRED_RESOURCE_SCHEMA')
+    resources=resource_projection(raw,supervisor,run.manifest,storage_inputs=storage_inputs)
+    require(resources['network_accounting']['status']=='COMPLETE'
+            and resources['lifecycle_task_io']['complete'] is True
+            and resources['whole_service_after']['memory.peak'] is not None
+            and resources['whole_service_cpu_seconds_delta'] is not None, 'W09_MANDATORY_RESOURCES')
+    census=public['orthogonal_counts'];completed=census['checkpoint_final']
+    limitations=[('Predeclared measured conflict population: one warmup/two groups/four offered. Per-run tail ranks on at most2 BFT completions are the observed maximum, with no stable-tail or pooled-pending inference.' if measured else
+        'Readiness only: one warmup and two genuine conflicting groups. Excluded from all measured performance repetitions.'),
+        'Counts are orthogonal. Pending, stalled, timed out and unknown do not sum to offered; failed attempts are retained.',
+        'CEC two/two reserve sets cannot form a quorum. Neither timeout nor replay unlocks the original pending journals.',
+        'BFT finality and recipient/change values require independent signed inclusion; API candidates alone are provisional.',
+        'Whole-service resources include setup/warmup/drain/replay/teardown. Owned-veth TX/RX, kernel task writes, retained files and compaction are separately scoped in resources.json.',
+        'Physical WAN/SSD bytes and exact simultaneous RSS are unmeasured. Scoped cgroup memory.peak is recorded separately.',
+        'Live checkpoint/recipient/re-spend clocks require independent signed replay, exact committed bytes, native owned value/witness validation, identical time namespace and parent brackets. After-stop scan times never become latency samples. Genuine proof offsets retain their own process duration clock.',
+        'Actual export secret scan and all8-wallet derived scan group remain separate mandatory joins; candidate PASS is not A4/A5 acceptance.']
+    proof=[]
+    if trace['kind']=='real_wallet':
+        for action in public['actions']:
+            offsets=action['preparation_offsets_ns'];start=offsets.get('native_proof_started');end=offsets.get('native_proof_complete')
+            require(start is not None and end is not None and end>=start,'W09_PROOF_DURATION_REQUIRED');proof.append((end-start)/1e6)
+    timing_samples={name:[] for name in ('proof','reservation','publication','receiver_verification','checkpoint_lag','dependent_respend')}
+    timing_samples['proof']=proof
+    for action in public['actions']:
+        if action['independently_committed'] and action['timing_censor_reason'] is None:
+            fields=['first_submission_ns','checkpoint_verified_ns','recipient_verification_started_ns','recipient_verification_complete_ns','recipient_respend_ready_ns']
+            stamps=[action.get(key) for key in fields]
+            require(all(type(value)is int for value in stamps) and stamps==sorted(stamps), 'W09_LIVE_LATENCY_REQUIRED')
+            timing_samples['checkpoint_lag'].append((stamps[1]-stamps[0])/1e6)
+            timing_samples['receiver_verification'].append((stamps[3]-stamps[2])/1e6)
+            timing_samples['dependent_respend'].append((stamps[4]-stamps[0])/1e6)
+    counts={'attempted':4,'admitted':None,'reserved':4 if run.manifest['mode']=='cec' else None,
+        'final':0 if run.manifest['mode']=='cec' else completed,'receiver_verified':completed,'checkpointed':completed,
+        'respendable':completed,'rejected':census['rejected'],'stalled':census['stalled'],'timed_out':census['timed_out']}
+    result={'schema_version':'cec-benchmark-result-v0','status':'PASS','run_id':run.manifest['run_id'],
+        'mode':run.manifest['mode'],'config_hash_hex':run.manifest['config_hash_hex'],'code_commit':run.manifest.get('code_commit'),
+        'measurement_seconds':(trace['cutoff_ns']-trace['measured_start_ns'])/NS,'counts':counts,
+        'latencies':{name:H.schema_latency(H.quantiles(timing_samples[name])) for name in
+            ('proof','reservation','publication','receiver_verification','checkpoint_lag','dependent_respend')},
+        'resources':{'cpu_seconds':resources['whole_service_cpu_seconds_delta'],'peak_rss_bytes':None,
+            'wire_bytes':resources['network_accounting']['whole_participant_veth']['tx_bytes'],
+            'logical_retained_bytes':None,'physical_storage_bytes':None},'limitations':limitations,
+        'evidence_paths':sorted(W09_PAYLOADS-{'benchmark-result.json'})}
+    H.validate_original(result)
+    roster=storage_inputs['generated_public']['wallet_names']
+    require(roster==['s00','r00','g01','g01a','g01b','g02','g02a','g02b'],'W09_FULL_WALLET_SCAN_ROSTER')
+    identity={'schema':'cec-a5-w09-measured-identity-v1' if measured else 'cec-a5-w09-readiness-identity-v1','privacy_export_status':'NOT_SCANNED_PRIVATE_STAGING',
+        'purpose':public['purpose'],'run_id':run.manifest['run_id'],'mode':run.manifest['mode'],
+        'source_commit':run.manifest['code_commit'],'config_hash_hex':run.manifest['config_hash_hex'],
+        'profile_id_hex':run.manifest['profile_id_hex'],'engine_genesis_sha256':run.manifest['engine_genesis_sha256'],
+        'source_tree_dirty':bool(run.manifest.get('dirty_tree')),'exporter_sha256':S.sha(Path(__file__)),
+        'performance_population':measured,'workload_schema':expected_workload_schema,
+        'workload_sha256':hashes['w09_workload'],
+        'kind':trace['kind'],'input_sha256':dict(hashes),'source_sha256':freezes['source_sha256'],
+        'required_wallet_scan_groups':[8],'wallet_scan_grouping':'all8 original wallets; malicious fork retains the exact original wrapping/spending identity'}
+    measured_base = attach_measured_context(run, directory, supervisor, freezes, identity, inputs)
+    require((measured_base is not None) is measured, 'W09_MEASURED_PREPARATION_REQUIRED')
+    companion={'schema':'cec-a5-w09-measured-summary-v1' if measured else 'cec-a5-w09-readiness-summary-v1','status':'PASS','purpose':public['purpose'],
+        'kind':trace['kind'],'run_id':run.manifest['run_id'],'orthogonal_counts':census,
+        'resource_scope':resources['scope'],'original_schema_sha256':H.SCHEMA_SHA,'limitations':limitations}
+    text=(('# W09 measured conflict collection\n\nPredeclared performance population; incomplete conflict outcomes remain censored and all4offered stay denominator. This report is not A5 acceptance.\n\n' if measured else
+        '# W09 readiness collection\n\nPASS means complete bounded safe conflict evidence. This population is excluded from performance results and is not A5 acceptance.\n\n')+
+        '\n'.join('- '+item for item in limitations)+'\n').encode('ascii')
+    bundle={'benchmark-result.json':encode(result),'companion.json':encode(companion),'identity.json':encode(identity),
+        'w09.json':encode(public),'resources.json':resource_encoding(resources),'experiment-report.md':text}
+    inputs.check();return bundle
+
+
 def export_payloads(execution, *, drain=False, w07=False):
-    require(execution in ('concurrent', 'sequential'), 'EXPORT_EXECUTION_KIND')
+    require(execution in ('concurrent', 'sequential', 'w06', 'w09', 'recovery'), 'EXPORT_EXECUTION_KIND')
+    if execution == 'w06':
+        require(not drain and not w07, 'W06_EXACT_EXPORT_KIND')
+        return W06_PAYLOADS
+    if execution == 'recovery':
+        require(not drain and not w07, 'RECOVERY_EXACT_EXPORT_KIND')
+        return RECOVERY_PAYLOADS
+    if execution == 'w09':
+        require(not drain and not w07, 'W09_EXACT_EXPORT_KIND')
+        return W09_PAYLOADS
     require(type(drain) is bool and (not drain or execution == 'sequential'), 'EXPORT_DRAIN_KIND')
     require(type(w07) is bool and (not w07 or execution == 'concurrent' and not drain), 'EXPORT_W07_KIND')
     if w07:
@@ -3096,6 +3646,7 @@ def export_payloads(execution, *, drain=False, w07=False):
 
 
 def write_candidate(path, bundle, *, execution='concurrent'):
+    require(execution != 'recovery', 'RECOVERY_PREPARED_CANDIDATE_REQUIRED')
     require(set(bundle) == export_payloads(execution, drain='drain.json' in bundle, w07='w07.json' in bundle), 'CANDIDATE_ALLOWLIST')
     path.mkdir(mode=0o700)
     for name, raw in bundle.items():
@@ -3120,7 +3671,7 @@ class ExportInputs:
         self.inputs = {}
 
     @staticmethod
-    def snapshot(path, private):
+    def snapshot(path, private, *, json_content=True):
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
             with os.fdopen(fd, 'rb') as stream:
@@ -3136,39 +3687,144 @@ class ExportInputs:
                             (os.fstat(stream.fileno()), path.stat(follow_symlinks=False))), 'EXPORT_INPUT_CHANGED')
         except OSError:
             raise Failure('EXPORT_INPUT_READ') from None
-        return H.parse(raw), sha(raw)
+        return (H.parse(raw) if json_content else raw), sha(raw)
 
-    def read(self, path, *, private=True):
-        value, digest = self.snapshot(path, private)
-        require(path not in self.inputs or self.inputs[path] == (private, digest), 'EXPORT_INPUT_CHANGED')
-        self.inputs[path] = (private, digest)
+    def read(self, path, *, private=True, json_content=True):
+        value, digest = self.snapshot(path, private, json_content=json_content)
+        require(path not in self.inputs or self.inputs[path] == (private, digest, json_content), 'EXPORT_INPUT_CHANGED')
+        self.inputs[path] = (private, digest, json_content)
         return value, digest
 
     def check(self):
-        for path, (private, digest) in self.inputs.items():
-            require(self.snapshot(path, private)[1] == digest, 'EXPORT_INPUT_CHANGED')
+        for path, (private, digest, json_content) in self.inputs.items():
+            require(self.snapshot(path, private, json_content=json_content)[1] == digest, 'EXPORT_INPUT_CHANGED')
+
+
+def recovery_builder(freezes):
+    relative = 'scripts/cec-a4-recovery-inputs.py'
+    require(relative in freezes['source_sha256'], 'RECOVERY_FROZEN_BUILDER_REQUIRED')
+    code = S.reviewed_source(ROOT / relative, freezes['source_sha256'][relative])
+    spec = importlib.util.spec_from_file_location('cec_frozen_recovery_builder', ROOT / relative)
+    case = importlib.util.module_from_spec(spec)
+    exec(compile(code, str(ROOT / relative), 'exec'), case.__dict__)
+    def frozen_module(relative, name):
+        require(relative in freezes['source_sha256'], 'RECOVERY_FROZEN_CHECKER_REQUIRED')
+        raw = S.reviewed_source(ROOT / relative, freezes['source_sha256'][relative])
+        selected = importlib.util.module_from_spec(importlib.util.spec_from_file_location(name, ROOT / relative))
+        exec(compile(raw, str(ROOT / relative), 'exec'), selected.__dict__)
+        return selected
+    case.load = frozen_module
+    return case
+
+
+def recovery_candidate_readback(run, directory, candidate, supervisor, freezes, inputs, authority, authority_hash):
+    """Read the already prepared recovery candidate against actual stopped state."""
+    require(directory == run.path / 'evidence' / directory.name
+            and re.fullmatch(r'concurrent-a4-recovery-0[1-4]', directory.name)
+            and candidate == directory / 'candidate-summary-a4-recovery', 'RECOVERY_FIXED_CANDIDATE_SCOPE')
+    case = recovery_builder(freezes)
+    require(authority.get('schema') == 'cec-a4-successor-recovery-authority-v1'
+            and authority.get('state') == 'REVIEWED_COMPONENT_PASS_NATIVE_NOT_RUN'
+            and authority.get('source_commit') == run.manifest['code_commit']
+            and authority.get('source_sha256') == freezes['source_sha256']
+            and authority['driver_freeze']['sha256'] == freezes['driver_freeze_sha256']
+            and authority['network_freeze']['sha256'] == freezes['network_freeze_sha256'], 'RECOVERY_QUALIFIED_SOURCE_BINDING')
+    require(type(run.manifest.get('dirty_tree')) is list and run.manifest['dirty_tree'] == []
+            and run.manifest['mode'] == 'cec' and supervisor.get('cleanup_failure_codes') == []
+            and supervisor.get('stopped', {}).get('process_records') == 8, 'RECOVERY_CLEAN_STOPPED_SOURCE')
+    native, native_hash = inputs.read(directory / 'a4-recovery/result.json')
+    require(native == supervisor.get('a4_recovery'), 'RECOVERY_NATIVE_RESULT_CHANGED')
+    replay = supervisor['verified_replay']
+    try:
+        public = case.projection(native, replay)
+    except (ValueError, KeyError, TypeError):
+        raise Failure('RECOVERY_TYPED_NATIVE_PROJECTION') from None
+    public['run_id'] = run.manifest['run_id']
+    generated, generated_hash = inputs.read(run.path / 'generated-public.json')
+    require(generated.get('wallet_names') == case.WALLETS
+            and generated_hash == run.manifest['immutable_files_sha256']['generated-public.json'], 'RECOVERY_COMPLETE_WALLET_ROSTER')
+    workload, workload_hash = inputs.read(run.path / 'evidence/a4-recovery-inputs/workload.json')
+    require(workload == case.workload() and workload_hash == supervisor['workload_sha256'], 'RECOVERY_ACTUAL_PLACEHOLDER_WORKLOAD')
+    hashes = {'supervisor_result': inputs.read(directory / 'result.json')[1],
+        'closeout': inputs.read(directory / 'closeout.json')[1], 'run_manifest': run.manifest_hash,
+        'driver_freeze': freezes['driver_freeze_sha256'], 'network_freeze': freezes['network_freeze_sha256'],
+        'recovery_native_result': native_hash, 'workload': workload_hash, 'recovery_authority': digest_value(authority_hash)}
+    identity = {'schema': 'cec-a4-recovery-identity-v1', 'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING',
+        **{key: run.manifest[key] for key in ('run_id', 'mode', 'config_hash_hex', 'profile_id_hex', 'engine_genesis_sha256')},
+        'kind': 'real_wallet', 'source_tree_dirty': False, 'source_commit': authority['source_commit'],
+        'source_sha256': freezes['source_sha256'], 'input_sha256': hashes,
+        'exporter_sha256': freezes['source_sha256']['scripts/cec-a4-recovery-inputs.py'],
+        'workload_sha256': workload_hash, 'profile': freezes['profile'], 'performance_population': False,
+        'required_wallet_scan_groups': [4, 1],
+        'wallet_scan_grouping': 'all4 original wallets, then independently restored wallet and keyring'}
+    stopped = {key: replay[key] for key in ('status', 'validators', 'height')}
+    stopped.update(schema='cec-a4-recovery-stopped-replay-v1', run_id=run.manifest['run_id'],
+        mode='cec', verified_signed_full_replay=True)
+    expected = {'identity.json': identity, 'recovery.json': public, 'stopped-replay.json': stopped,
+        'companion.json': {'schema': 'cec-a4-recovery-companion-v1', 'status': 'PASS_PRIVACY_SCANS_PENDING',
+            'run_id': run.manifest['run_id'], 'required_wallet_scan_groups': [4, 1], 'performance_population': False}}
+    require({path.name for path in candidate.iterdir()} == RECOVERY_PAYLOADS | {'files-sha256.json'}, 'RECOVERY_CANDIDATE_ALLOWLIST')
+    bundle = {}
+    for name in RECOVERY_PAYLOADS:
+        raw, _ = inputs.read(E.helper.source_file(candidate, name), json_content=False)
+        if name in expected:
+            require(H.parse(raw) == expected[name], 'RECOVERY_CANDIDATE_TYPED_BINDING')
+        bundle[name] = raw
+    inputs.check()
+    return bundle
 
 
 def collection_inputs(run, directory, execution):
     inputs = ExportInputs()
     supervisor, result_hash = inputs.read(directory / 'result.json')
     closeout, closeout_hash = inputs.read(directory / 'closeout.json')
-    stopped_context(supervisor, closeout, run.manifest, run.manifest_hash, result_hash, execution=execution)
+    stopped_context(supervisor, closeout, run.manifest, run.manifest_hash, result_hash,
+        execution='concurrent' if execution in ('w06', 'w09', 'recovery') else execution)
+    if execution == 'w06':
+        require(supervisor.get('driver', {}).get('schema') in ('cec-a5-w06-readiness-result-v1', 'cec-a5-w06-measured-result-v1')
+                and supervisor['driver'].get('state') == 'PASS'
+                and supervisor.get('honest_driver', {}).get('state') == 'PASS'
+                and supervisor.get('cleanup_failure_codes') == [], 'W06_TYPED_STOPPED_CONTEXT')
+    if execution=='w09':
+        require(supervisor.get('driver',{}).get('schema')=='cec-a5-w09-driver-checked-v1'
+                and supervisor['driver']['state']=='PASS' and supervisor.get('cleanup_failure_codes')==[], 'W09_TYPED_STOPPED_CONTEXT')
+    if execution == 'recovery':
+        require(supervisor.get('kind') == 'real_wallet' and run.manifest['mode'] == 'cec'
+                and supervisor.get('cleanup_failure_codes') == []
+                and supervisor.get('stopped', {}).get('status') == 'STOPPED'
+                and supervisor['stopped'].get('history_preserved') is True
+                and supervisor['stopped'].get('process_records') == 8
+                and supervisor.get('a4_recovery', {}).get('schema') == 'cec-a4-successor-recovery-native-result-v1'
+                and supervisor['a4_recovery'].get('status') == 'PASS', 'RECOVERY_TYPED_STOPPED_CONTEXT')
     return inputs, supervisor, {'supervisor_result': result_hash, 'closeout': closeout_hash}
 
 
-def combine(lab, run, directory, candidate, bundle, base, *, execution='concurrent', context_inputs=None):
+def combine(lab, run, directory, candidate, bundle, base, *, execution='concurrent', context_inputs=None,
+            recovery_authority=None):
     identity = H.parse(bundle['identity.json'])
     payloads = export_payloads(execution, drain=identity.get('schema') == 'cec-sequential-namespace-identity-v2',
                                w07=identity.get('schema') == 'cec-w07-experiment-identity-v1')
     require(set(bundle) == payloads, 'CANDIDATE_ALLOWLIST')
     require(identity['schema'] in ({'cec-sequential-namespace-identity-v1', 'cec-sequential-namespace-identity-v2'} if execution == 'sequential' else
+            ({'cec-a5-w06-readiness-identity-v1', 'cec-a5-w06-measured-identity-v1'} if execution == 'w06' else
+            ({'cec-a4-recovery-identity-v1'} if execution == 'recovery' else
+            ({'cec-a5-w09-readiness-identity-v1','cec-a5-w09-measured-identity-v1'} if execution == 'w09' else
             {'cec-concurrent-calibration-identity-v1', 'cec-concurrent-experiment-identity-v2',
-             'cec-concurrent-experiment-identity-v3', 'cec-w07-experiment-identity-v1',
-             'cec-w08-experiment-identity-v1'}), 'EXPORT_IDENTITY_KIND')
+             'cec-concurrent-experiment-identity-v3', 'cec-w05-readiness-identity-v1', 'cec-w07-experiment-identity-v1',
+             'cec-w08-experiment-identity-v1'})))), 'EXPORT_IDENTITY_KIND')
     if context_inputs is not None:
         context_inputs.check()
     inputs, supervisor, collection_hashes = collection_inputs(run, directory, execution)
+    if execution == 'w06':
+        checked_bundle = candidate_bundle(run, directory, supervisor, supervisor['freezes'],
+            {**identity['input_sha256'], **collection_hashes})
+        require(all(bundle[name] == checked_bundle[name] for name in payloads if name != 'experiment-report.md'),
+                'W06_CANDIDATE_READBACK_CHANGED')
+    if execution == 'recovery':
+        require(type(recovery_authority) is tuple and len(recovery_authority) == 2, 'RECOVERY_REVIEWED_AUTHORITY_REQUIRED')
+        authority, authority_hash = recovery_authority
+        require(recovery_candidate_readback(run, directory, candidate, supervisor, supervisor['freezes'],
+            inputs, authority, authority_hash) == bundle, 'RECOVERY_CANDIDATE_READBACK_CHANGED')
     require(all(identity['input_sha256'].get(name) == digest for name, digest in collection_hashes.items()),
             'EXPORT_COLLECTION_BINDING')
     def unchanged():
@@ -3176,15 +3832,23 @@ def combine(lab, run, directory, candidate, bundle, base, *, execution='concurre
         if context_inputs is not None:
             context_inputs.check()
     helper = E.helper
-    base = S.canonical(base, SUPPORT / 'evidence/lab')
+    authenticated_identity = copy.deepcopy(identity)
+    measured_base = attach_measured_context(run, directory, supervisor, supervisor.get('freezes', {}), authenticated_identity, inputs)
+    require(authenticated_identity == identity, 'MEASURED_IDENTITY_READBACK_CHANGED')
+    base = S.canonical(base, SUPPORT / 'evidence' if measured_base is not None else SUPPORT / 'evidence/lab')
+    if base.name == 'report.json' and base.is_file():
+        base = base.parent
     core, core_hash = inputs.read(helper.source_file(base, 'report.json'), private=False)
     require(core['status'] == core['private_key_scan'] == 'PASS' and core['run_id'] == run.manifest['run_id']
-        and core['output'] == str(base) and base.parent == SUPPORT / 'evidence/lab' / run.manifest['run_id'], 'BASE_CONTEXT')
+        and core['output'] == str(base)
+        and (base == measured_base if measured_base is not None else base.parent == SUPPORT / 'evidence/lab' / run.manifest['run_id']),
+        'BASE_CONTEXT')
     table_path = helper.source_file(candidate, 'files-sha256.json')
     require({path.name for path in candidate.iterdir()} == payloads | {'files-sha256.json'}, 'CANDIDATE_DIRECTORY_ALLOWLIST')
     table, table_hash = inputs.read(table_path)
     keys(table, ('schema', 'privacy_export_status', 'files_sha256'))
-    require(table['schema'] == 'cec-private-' + execution + '-files-v1' and table['privacy_export_status'] == 'NOT_SCANNED_PRIVATE_STAGING'
+    table_schema = 'cec-private-a4-recovery-files-v1' if execution == 'recovery' else 'cec-private-' + execution + '-files-v1'
+    require(table['schema'] == table_schema and table['privacy_export_status'] == 'NOT_SCANNED_PRIVATE_STAGING'
         and set(table['files_sha256']) == payloads, 'CANDIDATE_ALLOWLIST')
     for name in payloads:
         source = helper.source_file(candidate, name)
@@ -3216,7 +3880,9 @@ def combine(lab, run, directory, candidate, bundle, base, *, execution='concurre
         destination = SUPPORT / 'evidence/lab' / run.manifest['run_id'] / (
             time.strftime('%Y%m%dT%H%M%S', time.gmtime()) + '-' + execution + '-' + uuid.uuid4().hex[:8])
         result = {'status': 'PASS', 'run_id': run.manifest['run_id'], 'private_key_scan': 'PASS', 'files_sha256': hashes,
-            'scope': ('Scanned core plus bounded sequential E2E experiment; no A4/A5 verdict.' if execution == 'sequential' else
+            'scope': ('Scanned core plus typed sender disappearance and restored-wallet recovery; no benchmark or A4/A5 verdict.' if execution == 'recovery' else
+                      'Scanned core plus typed W06 mixed pressure and separate honest payments; no A4/A5 verdict.' if execution == 'w06' else
+                      'Scanned core plus bounded sequential E2E experiment; no A4/A5 verdict.' if execution == 'sequential' else
                       'Scanned core plus excluded concurrent calibration; no A4/A5 verdict.'
                       if H.parse(bundle['identity.json'])['schema'] == 'cec-concurrent-calibration-identity-v1' else
                       'Scanned core plus bounded independent arrival experiment; no A4/A5 verdict.'), 'replay_binding': replay_scope,
@@ -3291,15 +3957,23 @@ def main():
     for name in ('name', 'candidate-name'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--base-report', type=Path)
-    parser.add_argument('--execution', choices=['concurrent', 'sequential'], default='concurrent')
+    parser.add_argument('--execution', choices=['concurrent', 'sequential', 'w06', 'w09', 'recovery'], default='concurrent')
+    parser.add_argument('--recovery-authority', type=Path)
     args = parser.parse_args()
     require_schema_validator()
     os.umask(0o077)
     for name in (args.name, args.candidate_name):
         require(re.fullmatch('[a-z0-9][a-z0-9-]{0,47}', name), 'BOUNDED_NAME')
+    selected_recovery = args.execution == 'recovery'
+    require((selected_recovery and args.action == 'combine' and args.recovery_authority is not None
+             and re.fullmatch(r'a4-recovery-0[1-4]', args.name) and args.candidate_name == 'a4-recovery')
+            or (not selected_recovery and args.recovery_authority is None), 'RECOVERY_COMBINE_ONLY')
     lab, run = S.load_reviewed_run(S.load_lifecycle(), args.run_dir)
     sequential = args.execution == 'sequential'
-    directory = S.canonical(run.path / 'evidence' / (args.execution + '-' + args.name), run.path)
+    selected_w09 = args.execution == 'w09'
+    selected_w06 = args.execution == 'w06'
+    directory = S.canonical(run.path / 'evidence' / (('concurrent' if selected_w06 or selected_w09 or selected_recovery else args.execution) + '-' + args.name), run.path)
+    recovery_authority = None
     with run.lock(False):
         require(not any(run.check_process(record) for record in run.processes()), 'RUN_NOT_STOPPED')
         inputs, supervisor, collection_hashes = collection_inputs(run, directory, args.execution)
@@ -3315,8 +3989,38 @@ def main():
         args.driver = Path(driver['binaries']['driver']['path'])
         if sequential:
             _, freezes = V.load_freezes(args, run, S)
+        elif selected_recovery:
+            workload_path = run.path / 'evidence/a4-recovery-inputs/workload.json'
+            workload, workload_hash = inputs.read(workload_path)
+            require(workload_hash == supervisor['workload_sha256'], 'RECOVERY_WORKLOAD_FREEZE_SELECTION')
+            schedule = S.validate_workload(workload)
+            _, freezes = S.load_freezes(args, run, schedule['schema'])
+            case = recovery_builder(freezes)
+            authority_path = S.canonical(args.recovery_authority, SUPPORT / 'evidence')
+            authority, authority_hash = inputs.read(authority_path, private=False)
+            require(case.qualified(authority_path, S) == authority
+                    and authority['source_sha256'] == freezes['source_sha256'], 'RECOVERY_REVIEWED_AUTHORITY_CHANGED')
+            recovery_authority = (authority, authority_hash)
+        elif selected_w09:
+            wrapper = S.read_json(directory/'private/w09-plan.json',private=True)
+            require(wrapper.get('schema')=='cec-a5-w09-driver-plan-v1'
+                    and S.sha(directory/'private/w09-plan.json')==supervisor['plans']['wrapper_sha256'], 'W09_PRIVATE_PLAN_PIN')
+            _,freezes=S.load_freezes(args,run,'cec-concurrent-load-plan-v1')
+            authority_ref=supervisor['w09_authority']
+            authority_path=S.canonical(Path(authority_ref['path']),SUPPORT/'evidence')
+            authority,authority_pin=inputs.read(authority_path,private=False)
+            require(authority_pin==authority_ref['sha256'] and authority['source_sha256']==freezes['source_sha256'], 'W09_FROZEN_AUTHORITY')
+            controller=ROOT/'crates/cec-lab/tests/a5_conflict_native.py'
+            code=S.reviewed_source(controller,freezes['source_sha256']['crates/cec-lab/tests/a5_conflict_native.py'])
+            spec=importlib.util.spec_from_file_location('cec_w09_frozen_collector_contract',controller)
+            case=importlib.util.module_from_spec(spec)
+            exec(compile(code,str(controller),'exec'),case.__dict__)
+            case.authority(authority,{'input':{'build_freeze':authority['build_freeze']}},freezes,S,wrapper['purpose'])
+            require(authority['source_commit']==run.manifest['code_commit'],'W09_RUN_SOURCE_COMMIT_JOIN')
         else:
             wrapper = S.read_json(directory / 'private/concurrent-plan.json', private=True)
+            require((wrapper.get('w07_barrier', {}).get('schema') == 'cec-w06-driver-barrier-v1') is selected_w06,
+                    'W06_EXPLICIT_EXPORT_EXECUTION')
             S.validate_concurrent_plan(wrapper)
             require(S.sha(directory / 'private/concurrent-plan.json') == supervisor['plans']['wrapper_sha256'], 'PRIVATE_PLAN_CHANGED')
             _, freezes = S.load_freezes(args, run, wrapper['schema'],
@@ -3336,17 +4040,24 @@ def main():
         replay = supervisor['verified_replay']
         require(replay['status'] == 'PASS' and replay['validators'] == 4 and 1 <= integer(replay['height'], 4096)
             and replay['verified']['status'] == 'VERIFIED_SIGNED_FULL_REPLAY', 'COMPLETE_REPLAY_REQUIRED')
-        plan_names = ([('driver-plan.json', 'reference_sha256'), ('driver-plan.json', 'wrapper_sha256')] if sequential else
+        plan_names = ([] if selected_recovery else
+                     [('w09-plan.json','wrapper_sha256'),('warmup-plan.json','reference_sha256')] if selected_w09 else
+                     [('driver-plan.json', 'reference_sha256'), ('driver-plan.json', 'wrapper_sha256')] if sequential else
                       [('reference-plan.json', 'reference_sha256'), ('concurrent-plan.json', 'wrapper_sha256')])
         for filename, field in plan_names:
             plan = S.canonical(directory / 'private' / filename, run.path, True)
             require(inputs.read(plan)[1] == digest_value(supervisor['plans'][field]), 'PRIVATE_PLAN_CHANGED')
         hashes = {'run_manifest': run.manifest_hash, **collection_hashes, 'driver_freeze': args.driver_freeze_sha256,
-            'network_freeze': args.network_freeze_sha256, 'private_reference_plan': supervisor['plans']['reference_sha256'],
-            'private_wrapper_plan': supervisor['plans']['wrapper_sha256']}
-        bundle = (sequential_candidate_bundle if sequential else candidate_bundle)(run, directory, supervisor, freezes, hashes)
-        inputs.check()
+            'network_freeze': args.network_freeze_sha256}
+        if not selected_recovery:
+            hashes.update(private_reference_plan=supervisor['plans']['reference_sha256'],
+                private_wrapper_plan=supervisor['plans']['wrapper_sha256'])
         candidate = directory / ('candidate-summary-' + args.candidate_name)
+        bundle = (recovery_candidate_readback(run, directory, candidate, supervisor, freezes, inputs,
+                        *recovery_authority) if selected_recovery else
+                  w09_candidate_bundle(run,directory,supervisor,freezes,hashes,inputs) if selected_w09 else
+                  (sequential_candidate_bundle if sequential else candidate_bundle)(run, directory, supervisor, freezes, hashes))
+        inputs.check()
         if args.action == 'prepare':
             require(args.base_report is None, 'PREPARE_HAS_NO_PUBLIC_EXPORT')
             write_candidate(candidate, bundle, execution=args.execution)
@@ -3357,7 +4068,7 @@ def main():
             require(args.base_report is not None, 'BASE_REPORT_REQUIRED')
             S.canonical(candidate, run.path)
             result = combine(lab, run, directory, candidate, bundle, args.base_report, execution=args.execution,
-                             context_inputs=inputs)
+                             context_inputs=inputs, recovery_authority=recovery_authority)
             output = {key: result[key] for key in ('status', 'run_id', 'output', 'private_key_scan', 'wallet_derived_scan')}
     print(json.dumps(output, sort_keys=True))
     return 0

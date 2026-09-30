@@ -35,7 +35,7 @@ _PROJECT_PARENTS = [parent for parent in (ROOT.parent, ROOT.parents[1])
 if len(_PROJECT_PARENTS) != 1:
     raise ValueError('CEC_PROJECT_PARENT')
 SUPPORT = _PROJECT_PARENTS[0] / 'cec-support'
-LIFECYCLE_SHA = 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8'
+LIFECYCLE_SHA = 'f5fdff4c0acba775b8b5bd7af0fb022416b262d72a33b2778bb55910d0074345'
 SCENARIO_SHA = 'bff97a0e7235a5653427943af59d3997d6ec3da088446a7d42d8e605309c9f06'
 LAB_SHA = '9bb5a309900dcee4975db5cf48dd33d152b36ecb42a93ba0e59ff7cbaeaa0efa'
 GUARD_CANDIDATE_SHA = '0e30afedccc3c8f1fd22ecb2d902d11aa2b51d2486a829d6de42c870b68c71e1'
@@ -903,6 +903,43 @@ def validate_w07_release(release, bridge, ready_sha256):
     require(all(release[key] == value and 0 <= value < 2**64 for key, value in expected.items())
             and mapping(received, 'monotonic_after_ns') <= release['received_relative_ns'], 'W07_RELEASE_MAPPING')
     return copy.deepcopy(release)
+
+
+def validate_w06_release(directory, plan, trace, summary):
+    """Validate the W06 absolute release without granting W07 lifecycle authority."""
+    release = read_json(directory / 'driver/w06-release.json', 65536, True)
+    fields = {'schema', 'ready_sha256', 'start_monotonic_ns', 'arrival_end_monotonic_ns',
+        'cutoff_monotonic_ns', 'received_monotonic_ns', 'received_relative_ns', 'release_lag_ns',
+        'mapped_start_earliest_ns', 'mapped_start_latest_ns', 'mapped_arrival_end_earliest_ns',
+        'mapped_cutoff_earliest_ns', 'clock_bracket_width_ns'}
+    require(type(release) is dict and set(release) == fields
+            and release['schema'] == 'cec-w06-driver-release-v1'
+            and trace.get('w06_release') == summary.get('w06_release') == release,
+            'W06_RELEASE_BINDING')
+    bridge = validate_w07_clock(trace['clock_bridge'])
+    for key in fields - {'schema', 'ready_sha256'}:
+        w07_uint(release[key], 'W06_RELEASE_CLOCK')
+    identity(release['ready_sha256'])
+    offered = plan['offered_interval_ms'] * 1_000_000
+    drain = plan['drain_seconds'] * 1_000_000_000
+    start, received = release['start_monotonic_ns'], release['received_monotonic_ns']
+    end, cutoff = start + offered, start + offered + drain
+    mapping = lambda at, bound: bridge['rust_relative_marker_ns'] + at - bridge[bound]
+    expected = {'arrival_end_monotonic_ns': end, 'cutoff_monotonic_ns': cutoff,
+        'release_lag_ns': max(0, received - start),
+        'mapped_start_earliest_ns': mapping(start, 'monotonic_after_ns'),
+        'mapped_start_latest_ns': mapping(start, 'monotonic_before_ns'),
+        'mapped_arrival_end_earliest_ns': mapping(end, 'monotonic_after_ns'),
+        'mapped_cutoff_earliest_ns': mapping(cutoff, 'monotonic_after_ns'),
+        'clock_bracket_width_ns': bridge['bracket_width_ns']}
+    require(start >= bridge['monotonic_after_ns'] and start <= received + 5_000_000_000
+            and received >= bridge['monotonic_after_ns'] and cutoff < 2**64
+            and all(release[key] == value and 0 <= value < 2**64 for key, value in expected.items())
+            and mapping(received, 'monotonic_after_ns') <= release['received_relative_ns']
+            and (trace['arrival_start_ns'], trace['arrival_window_end_ns'], trace['global_drain_deadline_ns']) ==
+                (release['mapped_start_latest_ns'], release['mapped_arrival_end_earliest_ns'],
+                 release['mapped_cutoff_earliest_ns']), 'W06_RELEASE_MAPPING')
+    return {'release_sha256': sha(directory / 'driver/w06-release.json'), 'release': copy.deepcopy(release)}
 
 
 class W07VerifiedEvidence:
@@ -1817,6 +1854,22 @@ def validate_w07_plan(value):
     return value
 
 
+def validate_w06_barrier_plan(value):
+    fields = {'schema', 'socket_path', 'supervisor_pid', 'supervisor_start_ticks',
+              'supervisor_executable_sha256', 'hold_timeout_seconds'}
+    require(type(value) is dict and set(value) == fields
+            and value['schema'] == 'cec-w06-driver-barrier-v1', 'W06_BARRIER_PLAN')
+    path = value['socket_path']
+    require(type(path) is str and path.startswith('/') and '\x00' not in path
+            and Path(path).as_posix() == path and '..' not in Path(path).parts
+            and len(path.encode()) < 108 and len(path) > 1
+            and type(value['supervisor_pid']) is int and 1 < value['supervisor_pid'] <= 2**31 - 1
+            and type(value['supervisor_start_ticks']) is int and 0 < value['supervisor_start_ticks'] < 2**64
+            and value['hold_timeout_seconds'] in (180, 300), 'W06_BARRIER_PLAN')
+    identity(value['supervisor_executable_sha256'])
+    return value
+
+
 def validate_concurrent_plan(plan):
     fields = {'schema', 'reference_plan_file', 'kind', 'measured_actions', 'arrival_interval_ms',
         'drain_seconds', 'artifact_poll_interval_ms', 'history_poll_interval_ms', 'observer_roles', 'retry_rounds'}
@@ -1826,10 +1879,19 @@ def validate_concurrent_plan(plan):
         fields.add('offered_interval_ms')
         if 'w07_barrier' in plan:
             fields.add('w07_barrier')
-            validate_w07_plan(plan['w07_barrier'])
-            require(plan.get('offered_interval_ms') == 30000 and plan.get('drain_seconds') == 120
-                    and plan.get('measured_actions') == 6 and plan.get('arrival_interval_ms') == 5000,
-                    'W07_BARRIER_SCHEDULE')
+            barrier = plan['w07_barrier']
+            if type(barrier) is dict and barrier.get('schema') == 'cec-w06-driver-barrier-v1':
+                validate_w06_barrier_plan(barrier)
+                shape = (plan.get('measured_actions'), plan.get('arrival_interval_ms'),
+                         plan.get('offered_interval_ms'), plan.get('drain_seconds'),
+                         barrier['hold_timeout_seconds'])
+                require(shape in {(2, 5000, 10000, 120, 180),
+                                  (60, 2000, 120000, 120, 300)}, 'W06_BARRIER_SCHEDULE')
+            else:
+                validate_w07_plan(barrier)
+                require(plan.get('offered_interval_ms') == 30000 and plan.get('drain_seconds') == 120
+                        and plan.get('measured_actions') == 6 and plan.get('arrival_interval_ms') == 5000,
+                        'W07_BARRIER_SCHEDULE')
     require(type(plan) is dict and set(plan) == fields, 'CONCURRENT_PLAN_FIELDS')
     require(type(plan['reference_plan_file']) is str and len(plan['reference_plan_file']) >= 2
             and plan['reference_plan_file'].startswith('/')
@@ -1880,6 +1942,15 @@ def validate_workload(workload):
                 and set(workload['schedule']) == {'arrival_interval_ms', 'drain_seconds'}, 'CONCURRENT_WORKLOAD_SHAPE')
         schedule = concurrent_schedule('cec-concurrent-load-plan-v2', len(workload['actions']) - 1,
                                        workload['schedule']['arrival_interval_ms'], workload['schedule']['drain_seconds'])
+    elif workload.get('schema') == 'cec-w05-readiness-workload-v1':
+        require(set(workload) == {'schema', 'actions', 'schedule', 'layout'}
+                and workload['layout'] == 'unique_senders_shared_measured_recipient-v1'
+                and len(workload['actions']) == 3
+                and workload['schedule'] == {'arrival_interval_ms': 500,
+                    'offered_interval_ms': 1000, 'drain_seconds': 120}
+                and all(type(value) is int for value in workload['schedule'].values()),
+                'W05_READINESS_WORKLOAD')
+        schedule = concurrent_schedule('cec-concurrent-load-plan-v3', 2, 500, 120, 1000)
     else:
         require(set(workload) == {'schema', 'actions', 'schedule', 'layout'}
                 and workload['schema'] == 'cec-sustained-admission-workload-v1'
@@ -1924,7 +1995,8 @@ def validate_workload(workload):
     if selected_w07:
         require(len(names) == 14, 'W07_WORKLOAD_LAYOUT')
     elif schedule['schema'] == 'cec-concurrent-load-plan-v3':
-        require(len(names) == 61 and not names.intersection({'r00', 'r-measured'}),
+        require(len(names) == schedule['measured_actions'] + 1
+                and not names.intersection({'r00', 'r-measured'}),
                 'DISTINCT_PRIVATE_WALLETS_REQUIRED')
     return schedule
 
@@ -2540,7 +2612,7 @@ def index_array(value, count, code='CONCURRENT_ACTION_CENSUS'):
 
 def validate_v3_inputs(directory, plan, schedule, run_id, manifest_hash, mode, provenance):
     count = schedule['measured_actions']
-    selected_w07 = 'w07_barrier' in plan
+    selected_w07 = plan.get('w07_barrier', {}).get('schema') == 'cec-w07-driver-barrier-v1'
     if selected_w07:
         validate_concurrent_plan(plan)
     reference_path = canonical(Path(plan['reference_plan_file']), directory / 'private', True)
@@ -2669,6 +2741,13 @@ def validate_v3_resource(directory, bridge, run_id, *, w07=None, w08=False):
             fields.add('lifecycle_task_io')
             require(type(resource['lifecycle_task_io']) is dict and resource['lifecycle_task_io'].get('complete') is True,
                     'W08_RESOURCE_LIFECYCLE_INCOMPLETE')
+    elif w07 is None and 'lifecycle_task_io' in resource:
+        # Ordinary v3 shutdown appends the same actual terminal wait ledger.
+        # Sampled evidence remains bound independently; export authenticates
+        # this complete ledger against the supervisor's retained accounting.
+        fields.add('lifecycle_task_io')
+        require(type(resource['lifecycle_task_io']) is dict and resource['lifecycle_task_io'].get('complete') is True,
+                'RESOURCE_V3_LIFECYCLE_INCOMPLETE')
     require(set(resource) == fields
             and resource['schema'] == ('cec-concurrent-resource-observations-v8' if w07 is None else W07_RESOURCE_SCHEMA)
             and resource['run_id'] == run_id and type(resource['boot_id']) is str and resource['boot_id']
@@ -2698,7 +2777,7 @@ def validate_v3_resource(directory, bridge, run_id, *, w07=None, w08=False):
     if w07 is not None:
         validate_w07_resource(resource, bridge, w07)
     resource_hash = sha(directory / 'resources.json')
-    if w08:
+    if w08 or w07 is None:
         # The coordinator appends its actual terminal wait4 accounting later.
         # Bind unchanged sampled observations across that owned finalization;
         # the exporter separately authenticates the complete final file/ledger.
@@ -3207,7 +3286,10 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
     plan = read_json(plan_path, private=True)
     require(sha(plan_path) == plan_hash and plan.get('kind') == kind, 'CONCURRENT_PLAN_BINDING')
     schedule = validate_concurrent_plan(plan)
-    enabled_w07 = 'w07_barrier' in plan
+    barrier_schema = plan.get('w07_barrier', {}).get('schema') if type(plan.get('w07_barrier')) is dict else None
+    enabled_w07 = barrier_schema == 'cec-w07-driver-barrier-v1'
+    enabled_w06 = barrier_schema == 'cec-w06-driver-barrier-v1'
+    require('w07_barrier' not in plan or enabled_w07 or enabled_w06, 'DRIVER_BARRIER_SCHEMA')
     require(enabled_w07 == (w07 is not None), 'W07_TRACE_CONTEXT_REQUIRED')
     if enabled_w07:
         w07_context(w07, run_id, mode)
@@ -3226,7 +3308,10 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
         trace_fields |= {'w08_context', 'w08_observations'}
     if enabled_w07:
         trace_fields.add('w07_release')
+    if enabled_w06:
+        trace_fields.add('w06_release')
     require(enabled_w07 or 'w07_release' not in summary, 'W07_UNEXPECTED_RELEASE')
+    require(enabled_w06 or 'w06_release' not in summary, 'W06_UNEXPECTED_RELEASE')
     require(set(trace) == trace_fields, 'TRACE_SCHEMA_FIELDS')
     require(trace['schema'] == 'cec-concurrent-load-trace-' + version and summary['schema'] == 'cec-concurrent-load-summary-' + version
             and trace['run_id'] == run_id and trace['run_manifest_sha256'] == manifest_hash
@@ -3234,6 +3319,7 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
             and trace['plan_sha256'] == plan_hash, 'CONCURRENT_TRACE_IDENTITY')
     require(trace['provenance'] == provenance, 'TRACE_COMPILED_IDENTITY')
     w07_join = validate_w07_trace_join(directory, plan, trace, summary, provenance, w07) if enabled_w07 else None
+    w06_join = validate_w06_release(directory, plan, trace, summary) if enabled_w06 else None
     expected_bounds = {'calibration_only': version == 'v1', 'measured_actions': count,
         'spacing_ns': spacing, 'per_action_limit_ns': 120000000000, 'drain_limit_ns': drain,
         'arrival_queue': count, 'observation_queue': count + 1}
@@ -3324,7 +3410,7 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
     start = trace['arrival_start_ns']
     require(all(type(trace[key]) is int and 0 <= trace[key] < 2**64 for key in
                 ('arrival_start_ns', 'arrival_window_end_ns', 'global_drain_deadline_ns', 'finished_ns'))
-            and (enabled_w07 or version == 'v4' or (trace['arrival_window_end_ns'] == start + count * spacing
+            and (enabled_w07 or enabled_w06 or version == 'v4' or (trace['arrival_window_end_ns'] == start + count * spacing
                  and trace['global_drain_deadline_ns'] == start + count * spacing + drain))
             and trace['finished_ns'] >= start,
             'ARRIVAL_WINDOW_MISMATCH')
@@ -3368,6 +3454,8 @@ def validate_trace(directory, run_id, manifest_hash, mode, kind, plan_hash, prov
               'periodic_samples': resources['periodic_samples'], 'producer_recipient_counts': census_counts}
         if enabled_w07:
             v3['w07'] = w07_join
+        if enabled_w06:
+            v3['w06'] = w06_join
     timely = lambda action, mark: type(action['marks'].get(mark)) is int and action['marks'][mark] <= action['deadline_ns']
     expected_counts = {
         'offers_recorded': sum(action['offered_ns'] is not None for action in actions),
@@ -3668,9 +3756,49 @@ class RetainedNamespaceLaunch:
             raise primary
 
 
+W09_PLAN = 'cec-a5-w09-driver-plan-v1'
+W09_SOURCE = 'crates/cec-lab/tests/a5_conflict_native.py'
+
+
+class W09DriverExecution:
+    """Closed capability for the one reviewed W09 Python driver source.
+
+    Construction is local coordinator code after source-sidecar validation.
+    JSON cannot supply arbitrary argv or a different Python source path.
+    """
+    def __init__(self, *, python_image, driver_source, source_sha256, run_id, manifest_sha256,
+                 purpose='READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION'):
+        require(purpose in ('READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION', 'A5_MEASURED_POPULATION'),
+                'W09_CLOSED_PURPOSE')
+        self.purpose = purpose
+        require(set(python_image) == {'path', 'sha256', 'bytes'}, 'W09_PYTHON_IMAGE')
+        self.python = canonical(Path(python_image['path']), ROOT / '.local', True)
+        self.source = canonical(Path(driver_source), ROOT / '.local', True)
+        require(sha(self.python) == identity(python_image['sha256'])
+                and self.python.stat().st_size == python_image['bytes']
+                and sha(self.source) == identity(source_sha256[W09_SOURCE]), 'W09_FIXED_IMAGES')
+        self.run_id, self.manifest_sha256 = run_id, identity(manifest_sha256)
+        self.source_sha256 = dict(source_sha256)
+
+    def validate(self, plan, run):
+        require(type(plan) is dict and plan.get('schema') == W09_PLAN
+                and plan.get('purpose') == self.purpose
+                and (plan.get('run_id'), plan.get('manifest_sha256')) == (self.run_id, self.manifest_sha256)
+                == (run.manifest['run_id'], run.manifest_hash)
+                and plan.get('source_sha256') == self.source_sha256 and plan.get('repository') == str(ROOT)
+                and plan.get('roles', {}).get('driver_source', {}).get('path') == str(self.source)
+                and plan.get('group_arrival_interval_ms') == 30000
+                and plan.get('drain_seconds') == plan.get('action_cutoff_seconds') == 120,
+                'W09_EXACT_PLAN_CONTEXT')
+        require(sha(self.source) == self.source_sha256[W09_SOURCE], 'W09_FIXED_SOURCE_CHANGED')
+
+    def argv(self, plan):
+        return [str(self.python), '-I', '-B', str(self.source), '--plan', str(plan)]
+
+
 def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mode='required', network_context=None,
               *, network_hook=None, launch_context=None, driver_work_deadline_ns=None,
-              storage_requester=None, child_observer=None, plan_version='cec-concurrent-load-plan-v1', w07_hook=None):
+              storage_requester=None, child_observer=None, plan_version='cec-concurrent-load-plan-v1', w07_hook=None, w09_driver=None):
     # Optional trusted, source-frozen coordinator object; never constructed from
     # request JSON. before_driver publishes READY, retain_driver receives the
     # actual Popen, after_driver publishes COMPLETE, and cancel is idempotent.
@@ -3682,21 +3810,33 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
     require(storage_requester is None or callable(storage_requester), 'TRUSTED_STORAGE_REQUESTER_REQUIRED')
     require(child_observer is None or callable(child_observer), 'TRUSTED_CHILD_OBSERVER_REQUIRED')
     require(plan_version in ('cec-concurrent-load-plan-v1', 'cec-concurrent-load-plan-v2',
-                             'cec-concurrent-load-plan-v3', 'cec-concurrent-load-plan-v4'), 'CONCURRENT_PLAN_VERSION')
-    resource_v8 = plan_version in ('cec-concurrent-load-plan-v3', 'cec-concurrent-load-plan-v4')
+                             'cec-concurrent-load-plan-v3', 'cec-concurrent-load-plan-v4', W09_PLAN), 'CONCURRENT_PLAN_VERSION')
+    selected_w09 = plan_version == W09_PLAN
+    require((type(w09_driver) is W09DriverExecution) if selected_w09 else w09_driver is None,
+            'W09_CLOSED_DRIVER_CAPABILITY')
+    resource_v8 = selected_w09 or plan_version in ('cec-concurrent-load-plan-v3', 'cec-concurrent-load-plan-v4')
     private_plan = read_json(plan, private=True) if resource_v8 else {}
-    if resource_v8:
+    if selected_w09:
+        w09_driver.validate(private_plan, run)
+        require(Path(executable) == w09_driver.python, 'W09_FIXED_EXECUTABLE')
+    elif resource_v8:
         validate_concurrent_plan(private_plan)
     w07 = None
     if 'w07_barrier' in private_plan:
-        require(resource_v8 and w07_hook is not None
-                and type(getattr(w07_hook, 'accounting', None)) is W07ExpectedGenerations
-                and w07_hook.accounting.accounting is getattr(run, 'accounting', None)
-                and all(callable(getattr(w07_hook, name, None)) for name in ('after_driver_start', 'continuity')),
-                'W07_SUPERVISOR_CAPABILITY_REQUIRED')
-        w07 = w07_hook.accounting
-        require((w07.run_id, w07.mode) == (run.manifest['run_id'], run.manifest['mode'])
-                and not w07.events and not w07.failed, 'W07_SUPERVISOR_CONTEXT')
+        barrier_schema = private_plan['w07_barrier'].get('schema')
+        if barrier_schema == 'cec-w06-driver-barrier-v1':
+            require(resource_v8 and w07_hook is None and network_hook is not None
+                    and callable(getattr(network_hook, 'resource_children', None)),
+                    'W06_SUPERVISOR_CAPABILITY_REQUIRED')
+        else:
+            require(resource_v8 and w07_hook is not None
+                    and type(getattr(w07_hook, 'accounting', None)) is W07ExpectedGenerations
+                    and w07_hook.accounting.accounting is getattr(run, 'accounting', None)
+                    and all(callable(getattr(w07_hook, name, None)) for name in ('after_driver_start', 'continuity')),
+                    'W07_SUPERVISOR_CAPABILITY_REQUIRED')
+            w07 = w07_hook.accounting
+            require((w07.run_id, w07.mode) == (run.manifest['run_id'], run.manifest['mode'])
+                    and not w07.events and not w07.failed, 'W07_SUPERVISOR_CONTEXT')
     else:
         require(w07_hook is None, 'W07_UNEXPECTED_HOOK')
     records = [item for item in run.processes() if run.check_process(item)]
@@ -3716,7 +3856,8 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
     private = directory / 'private'
     stdout, stderr = private / 'driver.stdout', private / 'driver.stderr'
     argv = ['/usr/bin/time' if launch_context is None else str(launch_context.time_image),
-            '-v', '-o', str(private / 'driver-time.txt'), str(executable), '--plan', str(plan)]
+            '-v', '-o', str(private / 'driver-time.txt')] + (w09_driver.argv(plan) if selected_w09 else
+            [str(executable), '--plan', str(plan)])
     child, process, sampler, native_sampler, primary_error = None, None, None, None, None
     network_module, network_state = None, None
     if network_context is not None:
@@ -3876,15 +4017,28 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
                             continue
                         node_samples.append({'operator_id': item['operator'], 'kind': item['kind'],
                                              'recorded_primary': pid == item['pid'], **sample})
-                for pid in common.descendants(child.pid):
-                    sample = common.proc_snapshot(pid)
-                    if sample is None:
-                        continue
-                    try:
-                        affinity.append(thread_affinities(pid, sample['start_ticks'], DRIVER_CPUS, cgroup))
-                    except FileNotFoundError:
-                        continue  # A short-lived child can exit during sampling; it is never counted as validated.
-                    child_samples.append(sample)
+                driver_roots = [child]
+                if network_hook is not None and callable(getattr(network_hook, 'resource_children', None)):
+                    helpers = network_hook.resource_children()
+                    require(type(helpers) is list and len(helpers) <= 4
+                            and all(getattr(item, 'returncode', None) is None
+                                    and type(getattr(item, 'pid', None)) is int for item in helpers),
+                            'CONTROLLER_RESOURCE_CHILDREN')
+                    driver_roots.extend(helpers)
+                seen_driver = set()
+                for root in driver_roots:
+                    for pid in [root.pid, *common.descendants(root.pid)]:
+                        if pid in seen_driver:
+                            continue
+                        seen_driver.add(pid)
+                        sample = common.proc_snapshot(pid)
+                        if sample is None:
+                            continue
+                        try:
+                            affinity.append(thread_affinities(pid, sample['start_ticks'], DRIVER_CPUS, cgroup))
+                        except FileNotFoundError:
+                            continue  # A short-lived child can exit during sampling; it is never counted as validated.
+                        child_samples.append(sample)
                 contract = resource_contract(unit, io_mode=io_mode)
                 require(contract['relative_path'] == cgroup, 'SERVICE_CGROUP_CHANGED')
                 snapshots.append({'elapsed_ns': elapsed, 'nodes': node_samples, 'driver_processes': child_samples,
@@ -4161,7 +4315,8 @@ def verify_stopped(common, args, *, execution='concurrent'):
     plan_path = directory / 'private/concurrent-plan.json'
     if execution == 'concurrent' and plan_path.is_file():
         plan = read_json(plan_path, private=True)
-        if type(plan) is dict and 'w07_barrier' in plan:
+        if (type(plan) is dict and type(plan.get('w07_barrier')) is dict
+                and plan['w07_barrier'].get('schema') == 'cec-w07-driver-barrier-v1'):
             validate_concurrent_plan(plan)
             generation_path = directory / 'w07-generations.json'
             require(sha(generation_path) == identity(result.get('w07_generations_sha256')), 'W07_CLOSEOUT_PROJECTION')

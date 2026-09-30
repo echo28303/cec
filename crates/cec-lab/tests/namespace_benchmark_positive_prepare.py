@@ -33,10 +33,11 @@ def config():
 
 
 def base_plan(root, support, positive):
-    keys = P.POSITIVE_REFS if positive else P.REFS
+    keys = (P.POSITIVE_REFS | P.VALIDATION_REFS) if positive else P.REFS
     refs = {key: {"path": str(support / "evidence" / f"{key}.json"),
                   "sha256": "a" * 64} for key in keys}
-    refs["freeze_producer"]["path"] = str(support / "evidence" / "freeze-producer.py")
+    refs["freeze_producer"]["path"] = (str(root / P.VALIDATION_PUBLISHER) if positive
+        else str(support / "evidence" / "freeze-producer.py"))
     value = {
         "schema": P.POSITIVE_PLAN_SCHEMA if positive
                   else "cec-namespace-benchmark-preparation-plan-v1",
@@ -54,6 +55,7 @@ def base_plan(root, support, positive):
     }
     if positive:
         value["n02"] = config()
+        value["freeze_output"] = str(support / "evidence/n02-descriptors")
     return value
 
 
@@ -129,6 +131,7 @@ class PositivePreparation(unittest.TestCase):
 
             required = {
                 "crates/cec-node/examples/n02_malformed_pressure.rs",
+                "crates/cec-crypto/examples/a4_malformed_proof.rs",
                 "scripts/ironwood-concurrent-namespace.py",
                 "scripts/cec-namespace-benchmark-prepare.py",
             }
@@ -163,6 +166,25 @@ class PositivePreparation(unittest.TestCase):
             sidecar_path = Path(plan["references"]["n02_helper_sidecar"]["path"])
             sidecar_path.write_bytes(P.encoded(sidecar))
             plan["references"]["n02_helper_sidecar"]["sha256"] = P.sha(sidecar_path.read_bytes())
+            proof = run / "bin/a4_malformed_proof"
+            proof.write_bytes(b"\x7fELFpublic synthetic proof generator\n")
+            proof.chmod(0o500)
+            proof_sidecar = {
+                "schema": P.POSITIVE_PROOF_SCHEMA, "state": "REVIEWED_LOCAL_BUILD",
+                "source_commit": plan["source_commit"],
+                "proof_source_sha256": full["crates/cec-crypto/examples/a4_malformed_proof.rs"],
+                "binary": {"path": str(proof), "sha256": P.sha(proof.read_bytes())},
+                "build_freeze": plan["references"]["build_freeze"],
+                "network_freeze": plan["references"]["network_freeze"],
+                "compile_source_commit": "b" * 40,
+                "compile_proof_source_sha256": full[
+                    "crates/cec-crypto/examples/a4_malformed_proof.rs"],
+                "compile_evidence": compile_ref,
+            }
+            proof_sidecar_path = Path(plan["references"]["n02_proof_sidecar"]["path"])
+            proof_sidecar_path.write_bytes(P.encoded(proof_sidecar))
+            plan["references"]["n02_proof_sidecar"]["sha256"] = P.sha(
+                proof_sidecar_path.read_bytes())
             runtime = types.SimpleNamespace(positive_source_paths=lambda: set(paths))
             reads = P.Reads()
             try:
@@ -174,6 +196,8 @@ class PositivePreparation(unittest.TestCase):
                         "path": build["source_archive"], "sha256": build["source_archive_sha256"]})
                     self.assertEqual(authority["helper_image"]["observer"], observer)
                     self.assertNotEqual(authority["helper_image"]["sha256"], observer["sha256"])
+                    self.assertEqual(authority["proof_generator_image"]["role"],
+                                     P.POSITIVE_PROOF_ROLE)
                     reads.recheck()
             finally:
                 reads.close()

@@ -206,7 +206,7 @@ class ConcurrentExport(unittest.TestCase):
                 'final_parent_counters_observed': True, 'terminal_branch_proc_io_complete': False},
             'scope': X.S.LIFECYCLE_SCOPE, 'semantics': X.S.LIFECYCLE_SEMANTICS}
 
-    def fixture(self, mode='cec', kind='real_wallet', bounded=None):
+    def fixture(self, mode='cec', kind='real_wallet', bounded=None, constructing_v3=False):
         run_dir = self.base / ('run-' + mode + '-' + kind)
         directory = run_dir / 'evidence/concurrent-public'
         count, interval_ms, drain_seconds = (12, 5000, 120) if bounded is None else bounded
@@ -363,7 +363,10 @@ class ConcurrentExport(unittest.TestCase):
         self.add_storage_fixture(run, directory, supervisor, resources, count)
         self.add_native_fixture(run, directory, resources)
         self.put(directory / 'resources.json', resources)
-        supervisor['driver'] = X.S.validate_trace(directory, run.manifest['run_id'], HASH, mode, kind, plan_hash, provenance)
+        # The v3 constructor supplies its final shared-owner records before validation.
+        # No driver result is exposed until readiness_fixture validates that actual v3 trace.
+        supervisor['driver'] = (None if constructing_v3 else
+            X.S.validate_trace(directory, run.manifest['run_id'], HASH, mode, kind, plan_hash, provenance))
         self.put(directory / 'result.json', supervisor)
         freezes = {'expected_trace_provenance': provenance, 'driver_sha256': HASH, 'profile': {
             name: HASH for name in ['Cargo.lock', 'artifacts/crypto-lock.json', 'artifacts/crypto-profile.json', 'artifacts/verification-key.bin']}}
@@ -371,6 +374,108 @@ class ConcurrentExport(unittest.TestCase):
 
     def swap(self):
         return {'max_bytes': 0, 'current_bytes': 0, 'peak_bytes': 0, 'events': {'high': 0, 'max': 0, 'fail': 0}}
+
+    def readiness_fixture(self, mode='cec', count=2, interval_ms=500, kind='consensus_only'):
+        """Actual v3 collector input; public structural data, no native claim."""
+        fixture = self.fixture(mode=mode, kind=kind, bounded=(count, interval_ms, 120), constructing_v3=True)
+        run, directory, supervisor, freezes, trace, setup, resources = fixture
+        wrapper = X.S.read_json(directory / 'private/concurrent-plan.json', private=True)
+        wrapper.update(schema='cec-concurrent-load-plan-v3', offered_interval_ms=count * interval_ms)
+        plan_hash = X.S.sha(self.put(directory / 'private/concurrent-plan.json', wrapper))
+        reference_actions = []
+        for index in range(count + 1):
+            sender = self.put(run.path / f'wallet-configs/s{index:02}.json', {'public': True})
+            recipient = self.put(run.path / 'wallet-configs' / ('r00.json' if index == 0 else 'r-measured.json'), {'public': True})
+            request = self.put(directory / f'private/request-{index}.json', {'address': f'PUBLIC-{index}', 'amount': 40})
+            reference_actions.append({'sample': 'warmup' if index == 0 else 'measured',
+                'sender_config': str(sender), 'recipient_config': str(recipient), 'request_file': str(request),
+                'deadline_seconds': 120, 'depends_on': None})
+        self.put(directory / 'private/reference-plan.json', {'schema': 'cec-wallet-end-to-end-plan-v3',
+            'run_directory': str(run.path), 'run_id': RUN_ID, 'run_manifest_sha256': HASH,
+            'output_directory': str(directory / 'driver'), 'poll_interval_ms': 1000,
+            'max_polls_per_action': 120, 'artifact_timeout_ms': 2000, 'max_exact_retries': 2,
+            'drain_seconds': 120, 'actions': reference_actions})
+        setup['schema'] = 'cec-concurrent-load-setup-v2'
+        del setup['initial_empty_wallet_checks']
+        setup['recipient_empty_checks'] = [{'phase': 'before_warmup', 'representative_index': 0},
+            {'phase': 'before_warmup', 'representative_index': 1}, {'phase': 'after_warmup', 'representative_index': 1}]
+        self.put(directory / 'driver/setup/trace.json', setup)
+        records = {role: [json.loads(raw) for raw in (directory / f'driver/{role}.jsonl').read_text().splitlines()]
+            for role in X.ROLES}
+        for action in trace['actions']:
+            for role in X.ROLES:
+                for row in records[role]:
+                    event = row['event']
+                    if event.get('index') == action['index'] and event['event'] in {
+                            'observation_queue_intent', 'observation_enqueued', 'observation_dequeued'}:
+                        event['tx_id_hex'] = action['tx_id_hex']
+            if mode == 'cec':
+                for phase_kind in ('strict_receipt_certificates_and_exact_bytes', 'native_receipt_verify_and_encrypted_sync'):
+                    phase = {'role': 'recipient', 'kind': phase_kind, 'started_ns': action['scheduled_ns'] + 61,
+                        'finished_ns': action['scheduled_ns'] + 62, 'code': 'VERIFIED'}
+                    action['phases'].append(phase)
+                    records['recipient'].append({'role': 'recipient', 'sequence': 0, 'recorded_ns': phase['finished_ns'],
+                        'event': {'event': 'phase', 'index': action['index'],
+                            **{key: value for key, value in phase.items() if key != 'role'}}})
+        start = trace['arrival_start_ns']
+        records['recipient'].extend([
+            {'role': 'recipient', 'sequence': 0, 'recorded_ns': start - 10,
+                'event': {'event': 'recipient_owner_opened', 'owner': 0, 'representative_index': 1}},
+            {'role': 'recipient', 'sequence': 0, 'recorded_ns': start - 9,
+                'event': {'event': 'recipient_snapshot_applied', 'owner': 0, 'height': 1, 'verified_ns': start - 20}},
+            {'role': 'recipient', 'sequence': 0, 'recorded_ns': trace['finished_ns'] - 3,
+                'event': {'event': 'recipient_owner_closed', 'owner': 0, 'activated_indices': list(range(1, count + 1)),
+                    'receipts_retained': list(range(1, count + 1)) if mode == 'cec' else []}}])
+        deliveries = []
+        for role, rows in records.items():
+            rows.sort(key=lambda row: row['recorded_ns'])
+            for sequence, row in enumerate(rows, 1):
+                row['sequence'] = sequence
+                deliveries.append({key: value for key, value in row.items() if key != 'event'} |
+                    {'persisted_ns': row['recorded_ns'] + 1, 'reducer_received_ns': row['recorded_ns'] + 2})
+            self.put(directory / f'driver/{role}.jsonl', b''.join(X.encode(row).replace(b'\n', b'') + b'\n' for row in rows))
+        deliveries.sort(key=lambda row: row['reducer_received_ns'])
+        census = {name: list(range(1, count + 1)) for name in ('assigned_indices', 'task_received_indices', 'activated_indices', 'task_received_activated_terminal')}
+        census.update(scheduler_rejected=[], issuer_terminal_without_task=[], task_received_late_nonactivated=[])
+        trace.update(schema='cec-concurrent-load-trace-v3', plan_sha256=plan_hash,
+            producer_recipient_census=census, journal_deliveries=deliveries, journal_event_count=len(deliveries),
+            role_sequences={role: len(rows) for role, rows in records.items()},
+            role_recorded_ns={role: rows[-1]['recorded_ns'] for role, rows in records.items()},
+            clock_bridge={'clock_name': 'CLOCK_MONOTONIC', 'boot_id': BOOT, 'time_namespace_inode': 91,
+                'rust_relative_marker_ns': 100, 'monotonic_before_ns': 2*NS + 100,
+                'monotonic_after_ns': 2*NS + 102, 'bracket_width_ns': 2})
+        trace['bounds'].update(observer_roles=2, issuer_roles=1, arrival_roles=1, reducer_roles=1,
+            rayon_threads=2, history_helpers_from_history_role=1, native_helper_go_threads=2,
+            whole_descendant_cpu_enforcement='public fixture', max_polls_per_action=120, max_history_polls=240,
+            artifact_poll_interval_ms=1000, history_poll_interval_ms=1000, max_retained_snapshots=2,
+            event_queue=4 * count, role_journal_max_bytes=4*1024**2, event_max_bytes=65536, trace_max_bytes=8*1024**2,
+            history_max_height=1000, history_max_bytes=1024, status_is_finality=False,
+            capacity_or_steady_state_claim=False, artifact_timeout_ms=2000, initial_shared_history={'height': 1})
+        summary = X.S.read_json(directory / 'driver/summary.json', private=True)
+        summary.update(schema='cec-concurrent-load-summary-v3', producer_recipient_census=census)
+        self.put(directory / 'driver/trace.json', trace); self.put(directory / 'driver/summary.json', summary)
+        generated = X.S.read_json(run.path / 'generated-public.json', private=True)
+        generated['wallet_names'] = [f's{i:02}' for i in range(count + 1)] + ['r00', 'r-measured']
+        run.manifest['immutable_files_sha256']['generated-public.json'] = X.S.sha(self.put(run.path / 'generated-public.json', generated))
+        supervisor.update(manifest_sha256=HASH, freezes=copy.deepcopy(freezes))
+        binding = {'run_id': RUN_ID, 'mode': mode, 'manifest_sha256': HASH,
+            'generated_public_sha256': run.manifest['immutable_files_sha256']['generated-public.json'],
+            'config_sha256': HASH, 'profile_id_hex': HASH, 'engine_genesis_sha256': HASH, 'freeze_sha256': X.A.digest(freezes)}
+        resources.update(schema='cec-concurrent-resource-observations-v8', boot_id=BOOT,
+            time_namespace_inode=91, monotonic_origin_ns=2*NS,
+            network_accounting=X.A.incomplete(binding, 'NETWORK_ACCOUNTING_REQUEST_ABSENT'))
+        resources['node_metric_observations'][1].update(sequence=1, scheduled_elapsed_ns=resources['node_metric_observations'][1]['elapsed_ns'])
+        for sample in resources['node_metric_observations']:
+            for row in sample['nodes']:
+                storage = row['metrics']['storage']
+                row['metrics']['diagnostics'] = {'schema_version': X.C.DIAGNOSTIC_FIXED['schema_version'],
+                    'available': False, 'context': copy.deepcopy(storage['context']),
+                    'db_open_epoch_hex': storage['db_open_epoch_hex'], 'unavailable_reason': 'LOCK_POISONED'}
+        self.put(directory / 'resources.json', resources)
+        supervisor['plans']['wrapper_sha256'] = plan_hash
+        supervisor['driver'] = X.S.validate_trace(directory, RUN_ID, HASH, mode, kind, plan_hash, freezes['expected_trace_provenance'])
+        self.put(directory / 'result.json', supervisor)
+        return fixture
 
     def add_storage_fixture(self, run, directory, supervisor, resources, population=12):
         # An explicit second, supervisor-only clock. The Rust fixture clocks
@@ -961,6 +1066,43 @@ class ConcurrentExport(unittest.TestCase):
         setup = copy.deepcopy(fixture[5]); setup['mode'] = 'bft-control'
         self.expect('SETUP_CONTEXT', X.setup_projection, setup, fixture[4])
 
+    def test_full_w05_pregeneration_exports_all_scans_and_all_genuine_preparations(self):
+        # Native W05 emits one history command plus one preparation per action,
+        # in addition to the three shared-recipient checks. Exercise the full
+        # original population, independently of the smaller readiness pilot.
+        fixture = self.fixture(kind='consensus_only', bounded=(2, 500, 120))
+        trace, setup = copy.deepcopy(fixture[4]), copy.deepcopy(fixture[5])
+        prototype = copy.deepcopy(trace['actions'][0])
+        trace['actions'] = [{**prototype, 'tx_id_hex': f'{index:064x}'} for index in range(1, 61)]
+        setup['bounds']['measured'] = 60
+        setup['actions'] = setup['actions'][:1] + [copy.deepcopy(setup['actions'][1]) for _ in range(60)]
+        preparations = []
+        for index, action in enumerate(trace['actions'], 1):
+            timing = F.command('send', 2000000 + index * 1000, action['tx_id_hex'])['offsets_ns']
+            preparations.append({'kind':'genuine_pregeneration', 'action':index,
+                'scope':'native proof and durable bytes before arrivals, consensus-only preparation',
+                'timings': {'schema':'cec-wallet-preparation-timings-v1', 'clock':'shared-process-monotonic-offsets',
+                    'tx_id_hex':action['tx_id_hex'],
+                    'offsets_ns':{key:timing[key] for key in X.L.WALLET_STAGES}}})
+        setup['setup_commands'] = preparations
+        setup['schema'] = 'cec-concurrent-load-setup-v2'
+        del setup['initial_empty_wallet_checks']
+        setup['recipient_empty_checks'] = [
+            {'phase': 'before_warmup', 'representative_index': 0},
+            {'phase': 'before_warmup', 'representative_index': 1},
+            {'phase': 'after_warmup', 'representative_index': 1}]
+        scans = [F.command('scan', 1000 + index * 100, None) for index in range(60)]
+        checks = [F.command('status', 100, None) for _ in range(3)]
+        setup['setup_commands'] = checks + [item for pair in zip(scans, setup['setup_commands'], strict=True)
+                                            for item in pair]
+        self.assertEqual(len(setup['setup_commands']), 123)
+        projected = X.setup_projection_v3(setup, trace)
+        self.assertEqual(len(projected['setup_commands']), 63)
+        self.assertEqual(len(projected['consensus_only_preparation']), 60)
+        setup['setup_commands'].extend(checks * 13)
+        with self.assertRaises(X.Failure):
+            X.setup_projection_v3(setup, trace)
+
     def test_changed_driver_trace_and_private_candidate_bytes_are_rejected(self):
         fixture = self.fixture()
         trace = copy.deepcopy(fixture[4]); trace['actions'][0]['offered_ns'] += 1
@@ -1048,7 +1190,8 @@ class ConcurrentExport(unittest.TestCase):
             'lifecycle_accounting_complete': True, 'resource_accounting_disposition': 'MATCHING_LIFECYCLE_ACCOUNTING',
             'result_sha256': X.S.sha(directory / 'result.json')})
         args = SimpleNamespace(action='prepare', run_dir=run.path, driver_freeze=descriptor,
-            network_freeze=network, name='public', candidate_name='public', base_report=None, execution='concurrent')
+            network_freeze=network, name='public', candidate_name='public', base_report=None, execution='concurrent',
+            recovery_authority=None)
 
         def validated(received, same_run, schema):
             self.assertIs(received, args)
@@ -1912,8 +2055,8 @@ class ConcurrentExport(unittest.TestCase):
             with self.subTest(mutate=mutate), self.assertRaises(X.Failure):
                 X.swap_projection(value)
 
-    def lifecycle(self):
-        fixture = self.fixture()
+    def lifecycle(self, fixture=None):
+        fixture = self.fixture() if fixture is None else fixture
         run, directory, supervisor, *_ = fixture
         support = self.base / 'synthetic-support'
         base = support / 'evidence/lab' / run.manifest['run_id'] / 'baseline'
@@ -1938,19 +2081,529 @@ class ConcurrentExport(unittest.TestCase):
             'supervisor_result_status': 'PASS', 'run_id': run.manifest['run_id'], 'cgroup_io_mode': 'required',
             'lifecycle_accounting_complete': True, 'resource_accounting_disposition': 'MATCHING_LIFECYCLE_ACCOUNTING',
             'result_sha256': X.S.sha(directory / 'result.json')})
-        bundle = self.bundle(fixture, {'supervisor_result': X.S.sha(directory / 'result.json'),
-                                     'closeout': X.S.sha(directory / 'closeout.json')})
+        collection_hashes = {'supervisor_result': X.S.sha(directory / 'result.json'),
+                             'closeout': X.S.sha(directory / 'closeout.json')}
+        if supervisor.get('w06_purpose'):
+            with self.w06_authority_boundary(): bundle = self.bundle(fixture, collection_hashes)
+        else:
+            bundle = self.bundle(fixture, collection_hashes)
         candidate = directory / 'candidate-summary-public'
-        X.write_candidate(candidate, bundle)
+        X.write_candidate(candidate, bundle, execution='w06' if 'w06.json' in bundle else 'concurrent')
         lab = SimpleNamespace(new_directory=lambda path: path.mkdir(mode=0o700),
             write_new=lambda path, raw: self.put(path, raw), atomic_json=lambda path, value: self.put(path, value))
         return support, lab, run, directory, candidate, bundle, base
 
-    def run_combine(self, context):
+    @contextlib.contextmanager
+    def w06_authority_boundary(self):
+        """Only qualified native image/authority execution is mocked in public component data."""
+        original = X.frozen_contract
+        def contract(relative, freezes):
+            value = original(relative, freezes)
+            if relative == 'crates/cec-lab/tests/a5_malformed_native.py':
+                value.validate_authority = lambda authority, plan, pins, supervisor, run, purpose: X.require(
+                    authority['source_sha256'] == pins['source_sha256']
+                    and authority['source_commit'] == run.manifest['code_commit'], 'FIXTURE_AUTHORITY_SOURCE_JOIN')
+            return value
+        with patch.object(X, 'frozen_contract', side_effect=contract): yield
+
+    def w06_fixture(self, mode='cec', measured=False, kind='consensus_only'):
+        count, interval = (60, 2000) if measured else (2, 5000)
+        fixture = self.readiness_fixture(mode, count=count, interval_ms=interval, kind=kind)
+        run, directory, supervisor, freezes, trace, setup, resources = fixture
+        controller = 'crates/cec-lab/tests/a5_malformed_native.py'
+        freezes['source_sha256'] = {controller: X.S.sha(ROOT / controller)}
+        freezes.update(driver_freeze_sha256=HASH, network_freeze_sha256=HASH)
+        public = module('w06_public_controller_fixtures', 'crates/cec-lab/tests/a5_malformed_native_tests.py')
+        builder = module('w06_public_workload_fixtures', 'scripts/cec-a5-w06-malformed-inputs.py')
+        wrapper = X.S.read_json(directory / 'private/concurrent-plan.json', private=True)
+        wrapper['w07_barrier'] = {'schema': 'cec-w06-driver-barrier-v1', 'socket_path': '/public-component-w06.sock',
+            'supervisor_pid': 777, 'supervisor_start_ticks': 100, 'supervisor_executable_sha256': HASH, 'hold_timeout_seconds': 300 if measured else 180}
+        wrapper_hash = X.S.sha(self.put(directory / 'private/concurrent-plan.json', wrapper))
+        bridge = trace['clock_bridge']; mono = trace['arrival_start_ns'] - bridge['rust_relative_marker_ns'] + bridge['monotonic_before_ns']
+        process = X.S.read_json(directory / 'process.json', private=True)
+        ready = {'schema': 'cec-w06-driver-ready-v1', 'state': 'HELD', 'run_id': RUN_ID,
+            'run_manifest_sha256': HASH, 'concurrent_plan_sha256': wrapper_hash, 'kind': kind, 'mode': mode,
+            'warmup_outcome': 'PASS', 'measured_admissions': 0, 'prepared_count': count if kind == 'consensus_only' else 0,
+            'setup_trace_sha256': X.S.sha(directory / 'driver/setup/trace.json'), 'clock_bridge': bridge,
+            'driver': {'pid': process['pid'], 'start_ticks': process['start_ticks'], 'executable_sha256': freezes['driver_sha256']}}
+        ready_hash = X.S.sha(self.put(directory / 'driver/warmup-terminal.json', ready))
+        mapping = lambda at, bound: bridge['rust_relative_marker_ns'] + at - bridge[bound]
+        end, cutoff = mono + count * interval * 1_000_000, mono + count * interval * 1_000_000 + 120*NS
+        release = {'schema': 'cec-w06-driver-release-v1', 'ready_sha256': ready_hash,
+            'start_monotonic_ns': mono, 'arrival_end_monotonic_ns': end, 'cutoff_monotonic_ns': cutoff,
+            'received_monotonic_ns': mono, 'received_relative_ns': trace['arrival_start_ns'], 'release_lag_ns': 0,
+            'mapped_start_earliest_ns': mapping(mono, 'monotonic_after_ns'),
+            'mapped_start_latest_ns': mapping(mono, 'monotonic_before_ns'),
+            'mapped_arrival_end_earliest_ns': mapping(end, 'monotonic_after_ns'),
+            'mapped_cutoff_earliest_ns': mapping(cutoff, 'monotonic_after_ns'), 'clock_bracket_width_ns': 2}
+        self.put(directory / 'driver/w06-release.json', release)
+        trace.update(plan_sha256=wrapper_hash, w06_release=release,
+            arrival_window_end_ns=release['mapped_arrival_end_earliest_ns'],
+            global_drain_deadline_ns=release['mapped_cutoff_earliest_ns'])
+        trace['bounds']['issuer_census_deadline_ns'] = trace['global_drain_deadline_ns'] + 120*NS
+        for row in trace['actions']: row['deadline_ns'] = min(row['scheduled_ns'] + 120*NS, trace['global_drain_deadline_ns'])
+        trace_hash = X.S.sha(self.put(directory / 'driver/trace.json', trace))
+        summary = X.S.read_json(directory / 'driver/summary.json', private=True)
+        summary['w06_release'] = release; self.put(directory / 'driver/summary.json', summary)
+        generated = X.S.read_json(run.path / 'generated-public.json', private=True)
+        generated.update(wallet_names=['r00', 'r-measured'] + [f's{i:02}' for i in range(count + 1)], genesis_root_hex=HASH)
+        run.manifest['immutable_files_sha256']['generated-public.json'] = X.S.sha(self.put(run.path / 'generated-public.json', generated))
+        authority = {'source_sha256': freezes['source_sha256'], 'source_commit': run.manifest['code_commit'], 'build_freeze': {'path': 'PUBLIC', 'sha256': HASH}}
+        support = self.base / 'synthetic-support'; authority_path = support / 'evidence/w06-authority.json'
+        authority_hash = X.S.sha(self.put(authority_path, authority))
+        payment = b'PUBLIC_STRUCTURAL_MALFORMED_PAYMENT_NOT_NATIVE_PROOF'
+        payment_path = self.put(directory / 'private/w06/malformed-payment.bin', payment)
+        proof = {'schema': 'cec-a4-malformed-proof-v1', 'status': 'PASS', 'classification': 'INVALID_PROOF',
+            'payment_bytes': len(payment), 'payment_sha256': X.S.sha(payment_path),
+            **{name: generated[name] for name in ('network_id_hex', 'config_hash_hex', 'profile_id_hex')},
+            'accepted_root_hex': generated['genesis_root_hex'], 'fee_atomic': 1, 'private_material_persisted': False}
+        proof_hash = X.S.sha(self.put(directory / 'private/w06/malformed-proof.json', proof))
+        helper_plan = {'schema': public.M.MEASURED_PLAN if measured else public.M.PLAN, 'run_id': RUN_ID, 'invalid_proof': {'path': str(payment_path),
+            'sha256': X.S.sha(payment_path), 'accepted_root_hex': HASH, 'fee_atomic': 1, 'attempts': 160 if measured else 16, 'max_inflight': 4}}
+        plan_hash = X.S.sha(self.put(directory / 'private/w06/pressure-plan.json', helper_plan))
+        helper = public.helper_result(mode, measured); helper.update(run_id=RUN_ID, plan_sha256=plan_hash)
+        for row in helper['outcomes']:
+            at = int(row['request_identity'].rsplit(':', 1)[1]) * 625_000_000
+            row.update(sender_offer_elapsed_ns=at, local_write_flush_elapsed_ns=at + 1, sender_terminal_elapsed_ns=at + 2)
+        helper_hash = X.S.sha(self.put(directory / 'private/w06/pressure-result.json', helper))
+        value = public.result(mode, measured, kind); value.update(run_id=RUN_ID)
+        if measured: value['honest'].update(completed_actions=60, submitted_unresolved_actions=0, not_dispatched_actions=0)
+        value['source'].update(authority_sha256=X.sha(public.M.encoded(authority)), proof_report_sha256=proof_hash,
+            helper_plan_sha256=plan_hash, honest_plan_sha256=wrapper_hash)
+        value['honest']['driver_trace_sha256'] = trace_hash
+        value['malformed']['helper_report_sha256'] = helper_hash; value['replay']['height'] = 2
+        value['timing'].update(pressure_marker_lower_ns=10*NS, pressure_marker_observed_ns=10*NS,
+            pressure_last_offer_lower_ns=10*NS + max(row['sender_offer_elapsed_ns'] for row in helper['outcomes']))
+        value['timing']['honest_submit_started_brackets'] = public.M.W06DriverExecution._submit_brackets(
+            SimpleNamespace(measured=measured, honest_count=count, marker_observed_ns=10*NS), trace,
+            value['timing']['pressure_last_offer_lower_ns'])
+        self.put(directory / 'w06-result.json', value)
+        workload_path = self.put(self.base / 'retained-w06-workload.json', builder.workload('measured' if measured else 'readiness'))
+        supervisor.update(w06_purpose='measured' if measured else 'readiness', w06_authority={'path': str(authority_path), 'sha256': authority_hash},
+            workload_sha256=X.S.sha(workload_path), freezes=freezes, cleanup_failure_codes=[])
+        supervisor['plans']['wrapper_sha256'] = wrapper_hash
+        supervisor['honest_driver'] = X.S.validate_trace(directory, RUN_ID, HASH, mode, kind, wrapper_hash, freezes['expected_trace_provenance'])
+        supervisor['driver'] = value
+        self.put(run.path / 'evidence/ironwood-concurrent-namespace-01/benchmark-input.json',
+            {'schema': 'cec-ironwood-w06-successor-namespace-benchmark-v1', 'workload_id': 'W06', 'run_id': RUN_ID,
+             'manifest_sha256': HASH, 'name': 'public', 'kind': kind, 'w06_authority': supervisor['w06_authority'],
+             'workload': str(workload_path), 'workload_sha256': supervisor['workload_sha256']})
+        # Actual resource binding joins the newly authenticated generated roster/freeze.
+        resources['network_accounting']['binding']['generated_public_sha256'] = run.manifest['immutable_files_sha256']['generated-public.json']
+        resources['network_accounting']['binding']['freeze_sha256'] = X.A.digest(freezes)
+        self.put(directory / 'resources.json', resources)
+        supervisor['honest_driver'] = X.S.validate_trace(directory, RUN_ID, HASH, mode, kind, wrapper_hash, freezes['expected_trace_provenance'])
+        return fixture
+
+    def test_w06_actual_typed_candidate_prepare_combine_both_modes(self):
+        for mode in ('cec', 'bft-control'):
+            with self.subTest(mode=mode):
+                if mode == 'bft-control': self.tmp.cleanup(); self.setUp()
+                with patch.object(X, 'SUPPORT', self.base / 'synthetic-support'), self.w06_authority_boundary():
+                    context = self.lifecycle(self.w06_fixture(mode))
+                    bundle = context[5]
+                    identity = X.H.parse(bundle['identity.json']); companion = X.H.parse(bundle['companion.json'])
+                    self.assertEqual(identity['schema'], 'cec-a5-w06-readiness-identity-v1')
+                    self.assertEqual(identity['required_wallet_scan_groups'], [5])
+                    self.assertIs(identity['performance_population'], False)
+                    self.assertAlmostEqual(companion['scheduled_seconds'], 10, places=6)
+                    self.assertEqual(companion['malformed']['planned'], 64)
+                    self.assertEqual(companion['counts']['final'], 2)
+                    self.assertIsNone(companion['finite_completion_rates_per_second'])
+                    self.assertEqual(set(bundle), X.W06_PAYLOADS)
+                    self.assertEqual(X.S.read_json(context[4] / 'files-sha256.json')['schema'], 'cec-private-w06-files-v1')
+                    output = self.run_combine(context, execution='w06')
+                    self.assertEqual(output['required_wallet_scan_groups'], [5])
+
+    def test_w06_actual_stopped_closeout_does_not_request_w07_generations(self):
+        fixture = self.w06_fixture()
+        run, directory, supervisor, freezes, _, _, resources = fixture
+        support = self.base / 'synthetic-support'
+        driver = self.put(support / 'evidence/driver.json', {'public': 'fixed driver descriptor fixture'})
+        network = self.put(support / 'evidence/network.json', {'public': 'fixed network descriptor fixture'})
+        freezes.update(driver_freeze_sha256=X.S.sha(driver), network_freeze_sha256=X.S.sha(network))
+        supervisor.update(run_id=RUN_ID, manifest_sha256=HASH, mode='cec')
+        supervisor['resource_contract_before']['unit'] = 'cec-bench-concurrent-public.service'
+        self.put(directory / 'result.json', supervisor)
+        args = SimpleNamespace(run_dir=run.path, name='public', cgroup_io_mode='required',
+            driver_sha256=freezes['driver_sha256'], driver_freeze=driver, network_freeze=network,
+            driver_freeze_sha256=freezes['driver_freeze_sha256'], network_freeze_sha256=freezes['network_freeze_sha256'])
+        lab = SimpleNamespace(write_new=self.put, encoded=X.encode)
+        with patch.object(X.S, 'SUPPORT', support), patch.object(X.S, 'load_reviewed_run', return_value=(lab, run)), \
+             patch.object(X.S, 'systemd_properties', return_value={}), patch.object(X.S, 'stopped_unit', return_value={}), \
+             patch.object(X.S, 'same_identity_alive', return_value=False), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(X.S.verify_stopped(None, args), 0)
+        self.assertEqual(X.S.read_json(directory / 'closeout.json')['resource_accounting_disposition'], 'MATCHING_LIFECYCLE_ACCOUNTING')
+        self.assertFalse((directory / 'w07-generations.json').exists())
+
+    def test_w06_private_helper_and_typed_source_drift_refused(self):
+        for filename in ('private/w06/pressure-result.json', 'private/w06/malformed-proof.json', 'w06-result.json'):
+            with self.subTest(filename=filename):
+                self.tmp.cleanup(); self.setUp()
+                with patch.object(X, 'SUPPORT', self.base / 'synthetic-support'), self.w06_authority_boundary():
+                    context = self.lifecycle(self.w06_fixture())
+                    value = X.S.read_json(context[3] / filename, private=True); value['schema'] = 'WRONG_TYPED_SOURCE'
+                    self.put(context[3] / filename, value)
+                    with self.assertRaises((X.Failure, X.S.Failure)): self.run_combine(context, execution='w06')
+
+    def test_w06_full_measured_trace_requires_authenticated_future_plan_before_candidate(self):
+        for mode in ('cec', 'bft-control'):
+            for kind in ('real_wallet', 'consensus_only'):
+                with self.subTest(mode=mode, kind=kind):
+                    self.tmp.cleanup(); self.setUp()
+                    with patch.object(X, 'SUPPORT', self.base / 'synthetic-support'), self.w06_authority_boundary():
+                        fixture = self.w06_fixture(mode, measured=True, kind=kind)
+                        fixture[2]['verified_replay'] = {'status': 'PASS', 'validators': 4, 'height': 2,
+                            'verified': {'status': 'VERIFIED_SIGNED_FULL_REPLAY', 'height': 2}}
+                        self.expect('W06_MEASURED_PREPARATION_REQUIRED', self.bundle, fixture)
+
+    def test_w06_measured_censoring_uses_actual120s_window_and_nullable_clocks(self):
+        fixture = self.readiness_fixture(count=60, interval_ms=2000)
+        run, _, _, _, trace, setup, resources = fixture
+        safe = copy.deepcopy(trace)
+        safe['actions'] = [X.action(row, 'cec', 60, version=3) for row in trace['actions']]
+        pending, unstarted = safe['actions'][-2:]
+        pending.update(outcome='TIMED_OUT', marks={}, prepared=None)
+        pending['http']['0']['finished_ns'] = None
+        unstarted.update(outcome='NOT_DISPATCHED_BEFORE_DEADLINE', marks={}, http={}, prepared=None, offered_ns=None)
+        public = module('w06_measured_censoring_contract', 'crates/cec-lab/tests/a5_malformed_native_tests.py')
+        native = public.result(measured=True)
+        result, companion = X.w06_aggregate(safe, X.setup_projection(setup, trace),
+            self.project(fixture), run.manifest, native)
+        X.H.validate_original(result)
+        self.assertEqual(companion['scheduled_seconds'], 120)
+        self.assertEqual((companion['planned'], companion['counts']['attempted'], companion['counts']['timed_out']), (60, 59, 1))
+        self.assertIsNone(pending['http']['0']['finished_ns'])
+        self.assertEqual(companion['malformed']['planned'], 640)
+        self.assertEqual(companion['honest_census']['not_dispatched_actions'], 1)
+        self.assertIsNone(companion['finite_completion_rates_per_second'])
+        self.assertIsNone(companion['sustained_throughput'])
+
+    def test_w06_actual_canary_scan_retains_failed_private_staging(self):
+        with patch.object(X, 'SUPPORT', self.base / 'synthetic-support'), self.w06_authority_boundary():
+            context = self.lifecycle(self.w06_fixture())
+            altered = dict(context[5]); altered['experiment-report.md'] += CANARY
+            replacement = context[3] / 'candidate-w06-canary'
+            X.write_candidate(replacement, altered, execution='w06')
+            injected = (*context[:4], replacement, altered, context[6])
+            with self.assertRaisesRegex(X.E.Failure, '^PRIVATE_EXPORT_SCAN_FAILED$'):
+                self.run_combine(injected, execution='w06')
+            stages = list((context[2].path / 'evidence').glob('w06-export-staging-*'))
+            self.assertEqual(len(stages), 1)
+            self.assertEqual(X.S.read_json(stages[0] / 'EXPORT-FAILED.json')['retained_privately'], True)
+
+    def measured_binding_fixture(self, mode, case):
+        tests = module('cec_actual_measured_export_fixtures', 'scripts/qualification/native-validation/test_export.py')
+        fixture = tests.ExportContractTests(); fixture.setUp()
+        support, args = fixture.checked_measured_fixture(self.base / ('measured-'+case+'-'+mode), mode, case)
+        run, candidate, _, _, driver_ref, network_ref, route, _, _ = args
+        source = 'scripts/qualification/native-validation/export.py'
+        route['source_sha256'][source] = X.S.sha(ROOT / source)
+        route_pin = X.S.sha(self.put(support / 'route.json', route))
+        path = support / 'a5-measured-successor-plan-20260930/order-01/preparation-plan.json'
+        plan = X.S.read_json(path, private=True); plan['references']['freeze_route']['sha256'] = route_pin
+        adoption_path = support / 'adoption.json'; adoption = X.S.read_json(adoption_path)
+        adoption['route']['sha256'] = route_pin
+        review_path = support / 'review.json'; review = X.S.read_json(review_path); review['route']['sha256'] = route_pin
+        adoption['independent_artifact_review']['sha256'] = X.S.sha(self.put(review_path, review))
+        plan['references']['freeze_adoption']['sha256'] = X.S.sha(self.put(adoption_path, adoption))
+        plan_pin = X.S.sha(self.put(path, plan))
+        benchmark_path = run.path / 'evidence/ironwood-concurrent-namespace-01/benchmark-input.json'
+        benchmark = X.S.read_json(benchmark_path, private=True)
+        benchmark.update(source_commit=run.manifest['code_commit'], workload_id=case, purpose='A5_MEASURED_POPULATION',
+            performance_population=True, measured_preparation_plan={'path': str(path), 'sha256': plan_pin})
+        self.put(benchmark_path, benchmark)
+        run.manifest['dirty_tree'] = []
+        # The current clean manifest bytes, not an assumed False alias, are retained.
+        run.manifest_hash = X.S.sha(self.put(run.path / 'manifest.json', run.manifest))
+        plan['manifest_sha256'] = run.manifest_hash
+        benchmark['manifest_sha256'] = run.manifest_hash
+        benchmark['measured_preparation_plan']['sha256'] = X.S.sha(self.put(path, plan))
+        self.put(benchmark_path, benchmark)
+        identity = X.H.parse((candidate / 'identity.json').read_bytes())
+        identity['input_sha256']['run_manifest'] = run.manifest_hash
+        supervisor = X.S.read_json(candidate.parent / 'result.json', private=True)
+        freezes = {'source_sha256': route['source_sha256'], 'driver_freeze_sha256': driver_ref[1],
+            'network_freeze_sha256': network_ref[1]}
+        return support.parent, run, candidate.parent, supervisor, freezes, identity, benchmark_path
+
+    def test_future_measured_aliases_authenticate_actual_plan_inputs_and_publisher_review(self):
+        for case in ('W01', 'W02', 'W03-W04', 'W05', 'W06', 'W07', 'W08', 'W09'):
+            for mode in ('cec', 'bft-control'):
+                with self.subTest(case=case, mode=mode):
+                    support, run, directory, supervisor, freezes, identity, _ = self.measured_binding_fixture(mode, case)
+                    identity.pop('purpose'); identity.pop('performance_population')
+                    inputs = X.ExportInputs()
+                    with patch.object(X, 'SUPPORT', support):
+                        base = X.attach_measured_context(run, directory, supervisor, freezes, identity, inputs)
+                    self.assertEqual(base.name, 'core-export')
+                    self.assertEqual(identity['purpose'], 'A5_MEASURED_POPULATION')
+                    self.assertTrue(identity['performance_population'])
+                    self.assertIn('measured_preparation_plan', identity['input_sha256'])
+                    inputs.check()
+
+    def test_future_measured_wrong_purpose_actual_initializer_and_plan_drift_refuse(self):
+        for field, value in (('purpose', 'READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION'), ('source_commit', 'f'*40),
+                             ('performance_population', False)):
+            self.tmp.cleanup(); self.setUp()
+            support, run, directory, supervisor, freezes, identity, path = self.measured_binding_fixture('cec', 'W02')
+            benchmark = X.S.read_json(path, private=True); benchmark[field] = value; self.put(path, benchmark)
+            with patch.object(X, 'SUPPORT', support), self.assertRaisesRegex(X.Failure, '^MEASURED_BENCHMARK_POPULATION$'):
+                X.attach_measured_context(run, directory, supervisor, freezes, identity, X.ExportInputs())
+        self.tmp.cleanup(); self.setUp()
+        support, run, directory, supervisor, freezes, identity, _ = self.measured_binding_fixture('cec', 'W05')
+        inputs = X.ExportInputs()
+        with patch.object(X, 'SUPPORT', support): X.attach_measured_context(run, directory, supervisor, freezes, identity, inputs)
+        self.put(run.path / 'wallet-configs/s60.json', {'wrong': 'public fixture source'})
+        self.expect('EXPORT_INPUT_CHANGED', inputs.check)
+
+    def run_combine(self, context, *, execution='concurrent', recovery_authority=None):
         support, lab, run, directory, candidate, bundle, base = context
         with patch.object(X, 'SUPPORT', support), \
              patch.object(X.E.helper, 'actual_patterns', return_value=X.E.helper.patterns_for([CANARY])):
-            return X.combine(lab, run, directory, candidate, bundle, base)
+            return X.combine(lab, run, directory, candidate, bundle, base, execution=execution,
+                recovery_authority=recovery_authority)
+
+    def recovery_lifecycle(self):
+        """Typed stopped recovery and public replay structure; no driver trace."""
+        run_path = self.base / 'run-recovery'
+        directory = run_path / 'evidence/concurrent-a4-recovery-01'
+        manifest = {'run_id': RUN_ID, 'mode': 'cec', 'config_hash_hex': HASH, 'profile_id_hex': HASH,
+            'engine_genesis_sha256': HASH, 'code_commit': 'c'*40, 'dirty_tree': [],
+            'validators': [{'operator_id': f'v{i:03}'} for i in range(4)]}
+        run = SimpleNamespace(path=run_path, manifest=manifest, manifest_hash=HASH,
+            processes=lambda: [], check_process=lambda _: False)
+        generated_hash = X.S.sha(self.put(run_path/'generated-public.json', {'wallet_names': ['s00', 'r00', 's01', 'r01']}))
+        manifest['immutable_files_sha256'] = {'generated-public.json': generated_hash}
+        source_map = {name: X.S.sha(ROOT/name) for name in
+            ('scripts/cec-a4-recovery-inputs.py', 'crates/cec-lab/tests/a4_successor_recovery_native.py')}
+        freezes = {'source_sha256': source_map, 'driver_freeze_sha256': HASH,
+            'network_freeze_sha256': HASH, 'profile': {'public-profile': HASH}}
+        case = X.recovery_builder(freezes)
+        authority = {'schema': 'cec-a4-successor-recovery-authority-v1',
+            'state': 'REVIEWED_COMPONENT_PASS_NATIVE_NOT_RUN', 'source_commit': manifest['code_commit'],
+            'source_sha256': source_map, 'driver_freeze': {'sha256': HASH}, 'network_freeze': {'sha256': HASH}}
+        authority_hash = X.S.sha(self.put('public-structural-authority.json', authority))
+        child = {'exit_code': 0, 'reaped': True, 'identity_absent': True}
+        def receive(at):
+            return {'observed_ns': at, 'child': dict(child), 'receipt_fetched_from_validator': True,
+                'native_proof_and_receipt_verified': True, 'result': {'tx_id_hex': HASH,
+                    'receipt_independently_verified': True, 'checkpoint_height_verified': 1}}
+        backup = {'verified_height': 2, 'tx_id_hex': HASH, 'outcome': 'PASS', 'backup_mode': '0600',
+            'backup_plaintext_exported': False, **dict.fromkeys(('fresh_wallet_directory',
+                'full_history_from_trusted_genesis', 'checkpointed_payment_independently_owned',
+                'owned_values_match', 'seed_recovery_guard_preserved'), True)}
+        native = {'schema': 'cec-a4-successor-recovery-native-result-v1', 'status': 'PASS', 'tx_id_hex': HASH,
+            'stages': {'actual_sender_pending_unknown': {'state': 'PENDING_UNKNOWN', 'tx_id_hex': HASH,
+                'admission_reported': True, 'retry_exact_bytes': True}, 'publication_before_disconnect': receive(10),
+                'sender_after_publication_closed': {'observed_ns': 20, 'child': dict(child)},
+                'receipt_after_sender_disappearance': receive(30), 'fresh_encrypted_secret_backup_rescan': backup}}
+        native_hash = X.S.sha(self.put(directory/'a4-recovery/result.json', native))
+        workload_hash = X.S.sha(self.put(run_path/'evidence/a4-recovery-inputs/workload.json', case.workload()))
+        support = self.base / 'synthetic-support'
+        base = support / 'evidence/lab' / RUN_ID / 'baseline'
+        replay = {'status': 'PASS', 'height': 2, 'validators': 4, 'commands': [],
+            'verified': {'status': 'VERIFIED_SIGNED_FULL_REPLAY', 'height': 2, 'scope': 'PUBLIC_STRUCTURAL_FIXTURE_NO_CRYPTO'}}
+        for member in manifest['validators']:
+            operator = member['operator_id']
+            for height in (1, 2):
+                for kind in ('block', 'commit'):
+                    self.put(base/f'verified-history/{operator}/{kind}-{height}.json', {'public_structure_only': True})
+            log = self.put(base/f'verified-history/{operator}-observer.log', replay['verified'])
+            replay['commands'].append({'exit_code': 0, 'log_sha256': X.S.sha(log)})
+        self.put(base/'verified-history/result.json', replay)
+        core_files = {str(path.relative_to(base)): X.S.sha(path) for path in base.rglob('*') if path.is_file()}
+        self.put(base/'report.json', {'status': 'PASS', 'private_key_scan': 'PASS', 'run_id': RUN_ID,
+            'output': str(base), 'files_sha256': core_files})
+        supervisor = {'schema': 'cec-concurrent-supervisor-v1', 'status': 'PASS', 'driver_exit_code': 0,
+            'run_id': RUN_ID, 'manifest_sha256': HASH, 'mode': 'cec', 'kind': 'real_wallet',
+            'cgroup_io_mode': 'required', 'lifecycle_task_io': self.accounting(), 'cleanup_failure_codes': [],
+            'stopped': {'status': 'STOPPED', 'history_preserved': True, 'process_records': 8},
+            'a4_recovery': native, 'verified_replay': replay, 'workload_sha256': workload_hash, 'freezes': freezes}
+        result_hash = X.S.sha(self.put(directory/'result.json', supervisor))
+        closeout_hash = X.S.sha(self.put(directory/'closeout.json', {'schema': 'cec-concurrent-closeout-v1',
+            'status': 'PASS', 'supervisor_result_status': 'PASS', 'run_id': RUN_ID, 'cgroup_io_mode': 'required',
+            'lifecycle_accounting_complete': True, 'resource_accounting_disposition': 'MATCHING_LIFECYCLE_ACCOUNTING',
+            'result_sha256': result_hash}))
+        hashes = {'run_manifest': HASH, 'supervisor_result': result_hash, 'closeout': closeout_hash,
+            'driver_freeze': HASH, 'network_freeze': HASH, 'recovery_native_result': native_hash,
+            'workload': workload_hash, 'recovery_authority': authority_hash}
+        identity = {'schema': 'cec-a4-recovery-identity-v1', 'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING',
+            **{key: manifest[key] for key in ('run_id', 'mode', 'config_hash_hex', 'profile_id_hex', 'engine_genesis_sha256')},
+            'kind': 'real_wallet', 'source_tree_dirty': False, 'source_commit': manifest['code_commit'],
+            'source_sha256': source_map, 'input_sha256': hashes, 'exporter_sha256': source_map[case.SELF],
+            'workload_sha256': workload_hash, 'profile': freezes['profile'], 'performance_population': False,
+            'required_wallet_scan_groups': [4, 1],
+            'wallet_scan_grouping': 'all4 original wallets, then independently restored wallet and keyring'}
+        public = case.projection(native, replay); public['run_id'] = RUN_ID
+        stopped = {key: replay[key] for key in ('status', 'validators', 'height')}
+        stopped.update(schema='cec-a4-recovery-stopped-replay-v1', run_id=RUN_ID, mode='cec', verified_signed_full_replay=True)
+        bundle = {'identity.json': X.encode(identity), 'recovery.json': X.encode(public), 'stopped-replay.json': X.encode(stopped),
+            'companion.json': X.encode({'schema': 'cec-a4-recovery-companion-v1', 'status': 'PASS_PRIVACY_SCANS_PENDING',
+                'run_id': RUN_ID, 'required_wallet_scan_groups': [4, 1], 'performance_population': False}),
+            'experiment-report.md': b'PUBLIC_RECOVERY_COMPONENT_NO_NATIVE_ACCEPTANCE'}
+        candidate = directory / 'candidate-summary-a4-recovery'
+        self.recovery_candidate(candidate, bundle)
+        lab = SimpleNamespace(new_directory=lambda path: path.mkdir(mode=0o700),
+            write_new=lambda path, raw: self.put(path, raw), atomic_json=lambda path, value: self.put(path, value))
+        return (support, lab, run, directory, candidate, bundle, base), (authority, authority_hash)
+
+    def recovery_candidate(self, path, bundle):
+        for name, raw in bundle.items(): self.put(path/name, raw)
+        self.put(path/'files-sha256.json', {'schema': 'cec-private-a4-recovery-files-v1',
+            'privacy_export_status': 'NOT_SCANNED_PRIVATE_STAGING',
+            'files_sha256': {name: X.sha(raw) for name, raw in bundle.items()}})
+
+    def test_recovery_actual_core_combine_has_exact_five_payloads_and_separate_wallet_groups(self):
+        context, authority = self.recovery_lifecycle()
+        freezes = X.S.read_json(context[3]/'result.json', private=True)['freezes']
+        self.assertEqual(X.S.validate_workload(X.recovery_builder(freezes).workload())['schema'],
+                         'cec-concurrent-load-plan-v2')
+        originals = self.files(context[4]), self.files(context[6])
+        result = self.run_combine(context, execution='recovery', recovery_authority=authority)
+        self.assertEqual(result['required_wallet_scan_groups'], [4, 1])
+        self.assertEqual(result['wallet_derived_scan'], 'NOT_RUN_FOR_THIS_EXPORT')
+        destination = Path(result['output'])
+        selected = {Path(name).name for name in result['files_sha256'] if name.startswith('benchmarks/')}
+        self.assertEqual(selected, X.RECOVERY_PAYLOADS | {'files-sha256.json'})
+        self.assertEqual((self.files(context[4]), self.files(context[6])), originals)
+        for name, expected in result['files_sha256'].items(): self.assertEqual(X.S.sha(destination/name), expected)
+
+    def test_recovery_canary_blocks_placement_and_retains_failed_private_staging(self):
+        context, authority = self.recovery_lifecycle()
+        support, lab, run, directory, candidate, bundle, base = context
+        altered = dict(bundle); altered['experiment-report.md'] += CANARY
+        self.recovery_candidate(candidate, altered)
+        with self.assertRaisesRegex((X.Failure, X.E.Failure), '^PRIVATE_EXPORT_SCAN_FAILED$'):
+            self.run_combine((support, lab, run, directory, candidate, altered, base), execution='recovery', recovery_authority=authority)
+        self.assertEqual(list(base.parent.iterdir()), [base])
+        stages = list((run.path/'evidence').glob('recovery-export-staging-*'))
+        self.assertEqual(len(stages), 1)
+        self.assertEqual(X.E.helper.read_json(stages[0]/'EXPORT-FAILED.json'), {'status': 'FAIL', 'retained_privately': True})
+
+    def test_recovery_wrong_native_type_source_and_authority_are_rejected_before_staging(self):
+        context, authority = self.recovery_lifecycle()
+        with self.assertRaisesRegex(X.Failure, '^RECOVERY_REVIEWED_AUTHORITY_REQUIRED$'):
+            self.run_combine(context, execution='recovery')
+        changed = copy.deepcopy(authority[0]); changed['source_commit'] = 'd'*40
+        with self.assertRaisesRegex(X.Failure, '^RECOVERY_QUALIFIED_SOURCE_BINDING$'):
+            self.run_combine(context, execution='recovery', recovery_authority=(changed, authority[1]))
+        with self.assertRaises(X.S.Failure):
+            X.recovery_builder({'source_sha256': {'scripts/cec-a4-recovery-inputs.py': '0'*64}})
+        supervisor = X.S.read_json(context[3]/'result.json', private=True)
+        supervisor['a4_recovery']['schema'] = 'cec-a4-unrelated-native-result-v1'
+        result_hash = X.S.sha(self.put(context[3]/'result.json', supervisor))
+        closeout = X.S.read_json(context[3]/'closeout.json', private=True); closeout['result_sha256'] = result_hash
+        self.put(context[3]/'closeout.json', closeout)
+        with self.assertRaisesRegex(X.Failure, '^RECOVERY_TYPED_STOPPED_CONTEXT$'):
+            self.run_combine(context, execution='recovery', recovery_authority=authority)
+        self.assertFalse(list((context[2].path/'evidence').glob('recovery-export-staging-*')))
+
+    def test_recovery_cli_is_combine_only_and_selects_actual_placeholder_v2_freeze(self):
+        context, authority = self.recovery_lifecycle()
+        run, directory, base = context[2], context[3], context[6]
+        run.lock = lambda _: contextlib.nullcontext()
+        supervisor = X.S.read_json(directory/'result.json', private=True)
+        supervisor['freezes']['driver_sha256'] = HASH
+        supervisor['resource_contract_before'] = {'unit': 'cec-public-recovery-nonexistent.service'}
+        descriptor = self.put('public-recovery-driver-freeze.json', {'public': True})
+        network = self.put('public-recovery-network-freeze.json', {'public': True})
+        result_hash = X.S.sha(self.put(directory/'result.json', supervisor))
+        closeout = X.S.read_json(directory/'closeout.json', private=True); closeout['result_sha256'] = result_hash
+        self.put(directory/'closeout.json', closeout)
+        args = SimpleNamespace(action='combine', run_dir=run.path, driver_freeze=descriptor,
+            network_freeze=network, name='a4-recovery-01', candidate_name='a4-recovery', base_report=base,
+            execution='recovery', recovery_authority=self.base/'public-structural-authority.json')
+        def checked(received, same_run, schema):
+            self.assertIs(received, args); self.assertIs(same_run, run)
+            self.assertEqual(schema, 'cec-concurrent-load-plan-v2')
+            raise X.Failure('PUBLIC_STOP_AT_RECOVERY_SHARED_FREEZE_VALIDATION')
+        with patch.object(X.argparse.ArgumentParser, 'parse_args', return_value=args), \
+             patch.object(X.S, 'load_lifecycle', return_value=None), \
+             patch.object(X.S, 'load_reviewed_run', return_value=(None, run)), \
+             patch.object(X.S, 'systemd_properties', return_value={}), patch.object(X.S, 'stopped_unit'), \
+             patch.object(X.S, 'resolve_driver_freeze', return_value=({'binaries': {'driver': {'path': str(self.base/'PUBLIC_NEVER_EXECUTED')}}}, {}, {})), \
+             patch.object(X.S, 'load_freezes', side_effect=checked) as loader:
+            previous_umask = os.umask(0o077)
+            try:
+                self.expect('PUBLIC_STOP_AT_RECOVERY_SHARED_FREEZE_VALIDATION', X.main)
+                loader.assert_called_once()
+                args.action = 'prepare'; loader.reset_mock()
+                self.expect('RECOVERY_COMBINE_ONLY', X.main)
+                loader.assert_not_called()
+            finally: os.umask(previous_umask)
+
+    def test_readiness_actual_candidate_and_secret_export_preserve_exact_population(self):
+        for mode in ('cec', 'bft-control'):
+            with self.subTest(mode=mode):
+                if mode == 'bft-control':
+                    self.tmp.cleanup(); self.setUp()
+                fixture = self.readiness_fixture(mode)
+                context = self.lifecycle(fixture)
+                bundle = context[5]
+                identity, companion, setup = [X.H.parse(bundle[name]) for name in ('identity.json', 'companion.json', 'setup.json')]
+                self.assertEqual(identity['schema'], 'cec-w05-readiness-identity-v1')
+                self.assertEqual(identity['required_wallet_scan_groups'], [5])
+                scanner = module('cec_readiness_wallet_groups', 'scripts/qualification/native-validation/export.py')
+                roster = X.S.read_json(fixture[0].path / 'generated-public.json', private=True)['wallet_names']
+                self.assertEqual(scanner.public_wallet_groups(identity, roster, X), [('all', roster)])
+                self.assertIs(identity['performance_population'], False)
+                self.assertEqual(companion['schema'], 'cec-w05-readiness-summary-v1')
+                self.assertEqual((companion['planned'], companion['warmup'], companion['counts']['attempted']), (2, 1, 2))
+                self.assertIsNone(companion['finite_completion_rates_per_second'])
+                self.assertIsNone(companion['sustained_throughput'])
+                self.assertEqual(len(setup['consensus_only_preparation']), 2)
+                self.assertEqual(len({row['tx_id_hex'] for row in setup['consensus_only_preparation']}), 2)
+                self.assertIn(b'excluded', bundle['experiment-report.md'].lower())
+                result = self.run_combine(context)
+                self.assertEqual(result['required_wallet_scan_groups'], [5])
+                self.assertEqual(result['wallet_derived_scan'], 'NOT_RUN_FOR_THIS_EXPORT')
+                destination = Path(result['output'])
+                for name, digest in result['files_sha256'].items():
+                    self.assertEqual(X.S.sha(destination / name), digest)
+                self.assertNotIn(CANARY, b''.join(path.read_bytes() for path in destination.rglob('*') if path.is_file()))
+
+    def test_readiness_poststop_accounting_changes_do_not_rebind_sampled_trace(self):
+        fixture = self.readiness_fixture()
+        run, directory, supervisor, freezes, _, _, resources = fixture
+        args = (directory, RUN_ID, HASH, 'cec', 'consensus_only', supervisor['plans']['wrapper_sha256'], freezes['expected_trace_provenance'])
+        before = X.S.validate_trace(*args)
+        without = copy.deepcopy(resources); del without['lifecycle_task_io']
+        self.put(directory / 'resources.json', without)
+        self.assertEqual(X.S.validate_trace(*args), before)
+        incomplete = copy.deepcopy(resources); incomplete['lifecycle_task_io']['complete'] = False
+        self.put(directory / 'resources.json', incomplete)
+        self.expect('RESOURCE_V3_LIFECYCLE_INCOMPLETE', X.S.validate_trace, *args)
+        changed = copy.deepcopy(resources); changed['lifecycle_task_io']['direct_children'][0]['exit_code'] = 1
+        self.put(directory / 'resources.json', changed)
+        self.expect('ACCOUNTING_RESULT_RESOURCE_MISMATCH', self.bundle, fixture)
+
+    def test_readiness_actual_secret_canary_blocks_public_export_and_retains_failure(self):
+        context = self.lifecycle(self.readiness_fixture())
+        support, lab, run, directory, candidate, bundle, base = context
+        altered = dict(bundle); altered['experiment-report.md'] += CANARY
+        replacement = directory / 'candidate-readiness-injected'
+        X.write_candidate(replacement, altered)
+        originals = (self.files(replacement), self.files(base))
+        injected = (support, lab, run, directory, replacement, altered, base)
+        self.expect('PRIVATE_EXPORT_SCAN_FAILED', self.run_combine, injected)
+        self.assertEqual(list(base.parent.iterdir()), [base])
+        stages = list((run.path / 'evidence').glob('concurrent-export-staging-*'))
+        self.assertEqual(len(stages), 1)
+        self.assertEqual(X.E.helper.read_json(stages[0] / 'EXPORT-FAILED.json'), {'status': 'FAIL', 'retained_privately': True})
+        self.assertEqual((self.files(replacement), self.files(base)), originals)
+
+    def test_readiness_rejects_changed_wallet_roster_and_interval(self):
+        fixture = self.readiness_fixture()
+        run = fixture[0]
+        generated = X.S.read_json(run.path / 'generated-public.json', private=True)
+        generated['wallet_names'][-1] = 'r01'
+        run.manifest['immutable_files_sha256']['generated-public.json'] = X.S.sha(self.put(run.path / 'generated-public.json', generated))
+        self.expect('W05_READINESS_WALLET_SCAN_ROSTER', self.bundle, fixture)
+        fixture = self.readiness_fixture('bft-control')
+        trace = copy.deepcopy(fixture[4]); trace['arrival_window_end_ns'] += 1
+        with self.assertRaisesRegex(X.Failure, '^W05_READINESS_INTERVAL_CONTRACT$'):
+            X.aggregate(trace, {}, {}, fixture[0].manifest, readiness=True)
 
     def files(self, directory):
         return {str(path.relative_to(directory)): X.S.sha(path) for path in directory.rglob('*') if path.is_file()}

@@ -1,18 +1,133 @@
 //! Proof/durable work admission. External requests fail fast; the bounded
 //! collector set may wait for work already admitted by an earlier phase.
 use cec_api::{Code, Result};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-async fn run<T, F>(permit: OwnedSemaphorePermit, f: F) -> Result<T>
+struct PoolStats {
+    limit: usize,
+    active: AtomicUsize,
+    active_peak: AtomicUsize,
+    admission_refused: AtomicU64,
+}
+struct PoolEntry {
+    workers: Weak<Semaphore>,
+    stats: Arc<PoolStats>,
+}
+struct Active(Arc<PoolStats>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PoolSnapshot {
+    pub active: usize,
+    pub active_peak: usize,
+    pub available: usize,
+    pub limit: usize,
+    pub admission_refused: u64,
+}
+
+fn registry() -> &'static Mutex<Vec<PoolEntry>> {
+    static REGISTRY: OnceLock<Mutex<Vec<PoolEntry>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn stats(workers: &Arc<Semaphore>) -> Result<Arc<PoolStats>> {
+    let mut pools = registry().lock().map_err(|_| Code::SafetyHalt)?;
+    pools.retain(|entry| entry.workers.strong_count() != 0);
+    if let Some(entry) = pools.iter().find(|entry| {
+        entry
+            .workers
+            .upgrade()
+            .is_some_and(|candidate| Arc::ptr_eq(&candidate, workers))
+    }) {
+        return Ok(entry.stats.clone());
+    }
+    // Every production call registers before acquiring a permit, so the first
+    // available count is the configured capacity. Tests that hold the raw
+    // semaphore first must call register with their explicit fixed capacity.
+    let limit = workers.available_permits();
+    if limit == 0 {
+        return Err(Code::SafetyHalt);
+    }
+    let value = Arc::new(PoolStats {
+        limit,
+        active: AtomicUsize::new(0),
+        active_peak: AtomicUsize::new(0),
+        admission_refused: AtomicU64::new(0),
+    });
+    pools.push(PoolEntry {
+        workers: Arc::downgrade(workers),
+        stats: value.clone(),
+    });
+    Ok(value)
+}
+
+#[cfg(test)]
+pub(crate) fn register(workers: &Arc<Semaphore>, limit: usize) -> Result<()> {
+    if limit == 0 || workers.available_permits() > limit {
+        return Err(Code::SafetyHalt);
+    }
+    let value = stats(workers)?;
+    if value.limit != limit {
+        return Err(Code::SafetyHalt);
+    }
+    Ok(())
+}
+
+pub(crate) fn snapshot(workers: &Arc<Semaphore>) -> Result<PoolSnapshot> {
+    let value = stats(workers)?;
+    Ok(PoolSnapshot {
+        active: value.active.load(Ordering::Acquire),
+        active_peak: value.active_peak.load(Ordering::Acquire),
+        available: workers.available_permits(),
+        limit: value.limit,
+        admission_refused: value.admission_refused.load(Ordering::Acquire),
+    })
+}
+
+impl PoolStats {
+    fn refused(&self) {
+        let _ = self
+            .admission_refused
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                Some(value.saturating_add(1))
+            });
+    }
+}
+impl Active {
+    fn new(stats: Arc<PoolStats>) -> Result<Self> {
+        let active = stats.active.fetch_add(1, Ordering::AcqRel) + 1;
+        if active > stats.limit {
+            stats.active.fetch_sub(1, Ordering::AcqRel);
+            return Err(Code::SafetyHalt);
+        }
+        stats.active_peak.fetch_max(active, Ordering::AcqRel);
+        Ok(Self(stats))
+    }
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        let previous = self.0.active.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous > 0);
+    }
+}
+
+async fn run<T, F>(permit: OwnedSemaphorePermit, active: Active, f: F) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
     // A cancelled caller cannot stop spawn_blocking. Capacity must remain
-    // owned by that closure until the actual work, including fsync, ends.
+    // owned by that closure until the actual work, including fsync, ends. The
+    // aggregate active charge follows exactly the same lifetime.
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _active = active;
         f()
     })
     .await
@@ -24,8 +139,13 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
-    let permit = workers.try_acquire_owned().map_err(|_| Code::Busy)?;
-    run(permit, f).await
+    let stats = stats(&workers)?;
+    let permit = workers.try_acquire_owned().map_err(|_| {
+        stats.refused();
+        Code::Busy
+    })?;
+    let active = Active::new(stats)?;
+    run(permit, active, f).await
 }
 
 pub(crate) async fn wait_and_run<T, F>(
@@ -37,11 +157,16 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
+    let stats = stats(&workers)?;
     let permit = tokio::time::timeout(deadline, workers.acquire_owned())
         .await
-        .map_err(|_| Code::Busy)?
+        .map_err(|_| {
+            stats.refused();
+            Code::Busy
+        })?
         .map_err(|_| Code::SafetyHalt)?;
-    run(permit, f).await
+    let active = Active::new(stats)?;
+    run(permit, active, f).await
 }
 
 #[cfg(test)]
@@ -71,7 +196,9 @@ mod tests {
         phase.abort();
         assert!(phase.await.unwrap_err().is_cancelled());
         assert_eq!(workers.available_permits(), 0);
+        assert_eq!(snapshot(&workers).unwrap().active, 1);
         assert_eq!(try_run(workers.clone(), || Ok(())).await, Err(Code::Busy));
+        assert_eq!(snapshot(&workers).unwrap().admission_refused, 1);
         let retained = Arc::new(AtomicBool::new(false));
         let flag = retained.clone();
         let next_workers = workers.clone();
@@ -90,11 +217,22 @@ mod tests {
         assert_eq!(retention.await.unwrap(), Ok(()));
         assert!(retained.load(Ordering::Acquire));
         assert_eq!(workers.available_permits(), 1);
+        assert_eq!(
+            snapshot(&workers).unwrap(),
+            PoolSnapshot {
+                active: 0,
+                active_peak: 1,
+                available: 1,
+                limit: 1,
+                admission_refused: 1,
+            }
+        );
     }
 
     #[tokio::test]
     async fn admission_timeout_never_runs_or_releases_another_workers_permit() {
         let workers = Arc::new(Semaphore::new(1));
+        register(&workers, 1).unwrap();
         let held = workers.clone().acquire_owned().await.unwrap();
         let result = wait_and_run(workers.clone(), Duration::from_millis(5), || {
             panic!("work must not run without admission")
@@ -102,7 +240,26 @@ mod tests {
         .await;
         assert_eq!(result, Err::<(), _>(Code::Busy));
         assert_eq!(workers.available_permits(), 0);
+        assert_eq!(snapshot(&workers).unwrap().admission_refused, 1);
         drop(held);
         assert_eq!(workers.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn error_and_panic_release_the_exact_active_charge() {
+        let workers = Arc::new(Semaphore::new(1));
+        assert_eq!(
+            try_run(workers.clone(), || Err::<(), _>(Code::InvalidProof)).await,
+            Err(Code::InvalidProof)
+        );
+        assert_eq!(snapshot(&workers).unwrap().active, 0);
+        assert_eq!(snapshot(&workers).unwrap().available, 1);
+        assert_eq!(
+            try_run(workers.clone(), || -> Result<()> { panic!("test panic") }).await,
+            Err(Code::SafetyHalt)
+        );
+        assert_eq!(snapshot(&workers).unwrap().active, 0);
+        assert_eq!(snapshot(&workers).unwrap().active_peak, 1);
+        assert_eq!(snapshot(&workers).unwrap().available, 1);
     }
 }

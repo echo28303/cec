@@ -428,7 +428,8 @@ class Matrix:
         require(type(metrics) is dict
                 and set(metrics) == {"submitted", "rejected", "collector_completed", "collector_unresolved",
                                      "reserve", "publish", "collector", "verify", "timing_scope", "transport",
-                                     "storage", "diagnostics", "network_admission"},
+                                     "storage", "diagnostics", "network_admission",
+                                     "verification_work_pool"},
                 "AGGREGATE_METRICS_KEYS")
         for name in ["submitted", "rejected", "collector_completed", "collector_unresolved"]:
             require(type(metrics[name]) is int and 0 <= metrics[name] < 2**64, "AGGREGATE_COUNTER_BOUND")
@@ -466,6 +467,22 @@ class Matrix:
         require(admission["per_peer_requests_limit"] > 0
                 and admission["per_peer_requests_peak"] <= admission["per_peer_requests_limit"],
                 "AGGREGATE_ADMISSION_BOUND")
+        work_pool = metrics["verification_work_pool"]
+        work_counters = {"active", "active_peak", "available", "limit", "admission_refused"}
+        require(type(work_pool) is dict
+                and set(work_pool) == work_counters | {"schema", "scope"},
+                "AGGREGATE_WORK_POOL_KEYS")
+        require(work_pool["schema"] == "cec-node-verification-work-pool-v1"
+                and work_pool["scope"]
+                    == "bounded blocking proof and durable work submitted by this node; active, active_peak, and available are sampled independently; excludes the writer verification gate",
+                "AGGREGATE_WORK_POOL_SCOPE")
+        require(all(type(work_pool[name]) is int and 0 <= work_pool[name] < 2**64
+                    for name in work_counters)
+                and work_pool["limit"] > 0
+                and work_pool["active"] <= work_pool["limit"]
+                and work_pool["active_peak"] <= work_pool["limit"]
+                and work_pool["available"] <= work_pool["limit"],
+                "AGGREGATE_WORK_POOL_BOUND")
         storage = metrics["storage"]
         require(type(storage) is dict and set(storage) == set(STORAGE_FIELDS), "AGGREGATE_STORAGE_KEYS")
         context = storage["context"]

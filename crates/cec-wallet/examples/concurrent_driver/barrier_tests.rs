@@ -37,6 +37,25 @@ fn command(name: &str) -> Vec<u8> {
     }
     serde_json::to_vec(&value).expect("PUBLIC_FRAME")
 }
+fn decide_w07(
+    raw: &[u8],
+    ready_sha256: &str,
+    bridge: &ClockBridge,
+    received_monotonic_ns: u64,
+    received_relative_ns: u64,
+) -> Result<Release> {
+    let plan = plan();
+    let barrier = plan.w07_barrier.as_ref().expect("BARRIER");
+    decide(
+        raw,
+        ready_sha256,
+        bridge,
+        received_monotonic_ns,
+        received_relative_ns,
+        barrier,
+        &plan,
+    )
+}
 
 #[test]
 fn explicit_w07_contract_preserves_old_plans_and_both_kinds() {
@@ -107,6 +126,28 @@ fn explicit_w07_contract_preserves_old_plans_and_both_kinds() {
 }
 
 #[test]
+fn w06_barrier_accepts_only_readiness_and_future_measured_shapes() {
+    for (count, interval, offered, hold) in [(2, 5000, 10_000, 180), (60, 2000, 120_000, 300)] {
+        let mut value = plan_value("consensus_only");
+        value["measured_actions"] = json!(count);
+        value["arrival_interval_ms"] = json!(interval);
+        value["offered_interval_ms"] = json!(offered);
+        value["w07_barrier"]["schema"] = json!(W06_SCHEMA);
+        value["w07_barrier"]["hold_timeout_seconds"] = json!(hold);
+        let plan: ConcurrentPlan = serde_json::from_value(value.clone()).expect("W06_PLAN");
+        okay(plan.shape());
+        assert!(plan.is_w06());
+        value["measured_actions"] = json!(count + 1);
+        rejected(
+            serde_json::from_value::<ConcurrentPlan>(value)
+                .expect("W06_PLAN")
+                .shape(),
+            "W07_BARRIER_PLAN",
+        );
+    }
+}
+
+#[test]
 fn terminal_setup_requires_warmup_and_complete_mode_specific_preparation() {
     for kind in ["real_wallet", "consensus_only"] {
         let plan: ConcurrentPlan = serde_json::from_value(plan_value(kind)).expect("PUBLIC_PLAN");
@@ -149,7 +190,7 @@ fn terminal_setup_requires_warmup_and_complete_mode_specific_preparation() {
 fn release_preserves_arm_boundary_cutoff_uncertainty_and_late_censoring() {
     let clock = bridge();
     for received in [20_000, 25_000, 200_000_000_000] {
-        let release = okay(decide(
+        let release = okay(decide_w07(
             &command("release"),
             &"a".repeat(64),
             &clock,
@@ -165,7 +206,10 @@ fn release_preserves_arm_boundary_cutoff_uncertainty_and_late_censoring() {
         assert_eq!(window.end, 30_000_010_990);
         assert_eq!(window.stop, 150_000_010_990);
         assert_eq!(okay(window.deadline(6)), 145_000_011_000);
-        assert!(window.stop < window.start + CUTOFF_NS);
+        let selected = plan();
+        let full_window_ns = selected.offered_interval_ms.unwrap() * 1_000_000
+            + selected.drain_seconds * 1_000_000_000;
+        assert!(window.stop < window.start + full_window_ns);
     }
 }
 
@@ -173,11 +217,11 @@ fn release_preserves_arm_boundary_cutoff_uncertainty_and_late_censoring() {
 fn cancel_wrong_identity_or_clock_never_produces_a_measured_window() {
     let clock = bridge();
     rejected(
-        decide(&command("cancel"), &"a".repeat(64), &clock, 25_000, 16_000),
+        decide_w07(&command("cancel"), &"a".repeat(64), &clock, 25_000, 16_000),
         "W07_CANCELLED",
     );
     rejected(
-        decide(&command("release"), &"b".repeat(64), &clock, 25_000, 16_000),
+        decide_w07(&command("release"), &"b".repeat(64), &clock, 25_000, 16_000),
         "W07_RELEASE_BINDING",
     );
     let mut value: Value = serde_json::from_slice(&command("release")).expect("FRAME");
@@ -190,7 +234,7 @@ fn cancel_wrong_identity_or_clock_never_produces_a_measured_window() {
         let original = value.clone();
         value[field] = replacement;
         rejected(
-            decide(
+            decide_w07(
                 &serde_json::to_vec(&value).expect("FRAME"),
                 &"a".repeat(64),
                 &clock,
@@ -202,7 +246,7 @@ fn cancel_wrong_identity_or_clock_never_produces_a_measured_window() {
         value = original;
     }
     rejected(
-        decide(
+        decide_w07(
             &vec![b'x'; MAX_FRAME + 1],
             &"a".repeat(64),
             &clock,
@@ -333,7 +377,7 @@ fn legacy_traces_and_summaries_omit_barrier_and_w07_retains_exact_release() {
             assert!(reducer.summary().get("w07_release").is_none());
         }
     }
-    let release = okay(decide(
+    let release = okay(decide_w07(
         &command("release"),
         &"a".repeat(64),
         &bridge(),

@@ -602,6 +602,54 @@ def safe_public_name(value) -> bool:
 
 def public_wallet_groups(identity: dict, roster: list, exporter) -> list[tuple[str, list[str]]]:
     schema = identity.get('schema')
+    if (identity.get('performance_population') is True and schema != 'cec-a5-w09-measured-identity-v1'
+            and schema in {row[0] for row in MEASURED_IDENTITIES.values()}):
+        case = measured_identity_contract(identity)
+        if case == 'W01':
+            expected = [name for i in range(7) for name in (f'sender{i}', f'recipient{i}')]
+            groups = [('senders', [f'sender{i}' for i in range(7)]),
+                      ('recipients', [f'recipient{i}' for i in range(7)])]
+        elif case in ('W02', 'W03-W04'):
+            expected = ['warm_sender', 'warm_receiver', 'alice', 'bob', 'carol', 'dana', 'erin', 'frank']
+            groups = [('all', expected)]
+        elif case in ('W05', 'W06'):
+            expected = ([f's{i:02}' for i in range(61)] + ['r00', 'r-measured'] if case == 'W05'
+                        else ['r00', 'r-measured'] + [f's{i:02}' for i in range(61)])
+            groups = [(f'group-{i // 16 + 1:02}', expected[i:i + 16]) for i in range(0, 63, 16)]
+        else:
+            # Measured W07/W08 retain their original explicit group contracts.
+            return public_wallet_groups({**identity, 'performance_population': False}, roster, exporter)
+        need(roster == expected and identity.get('required_wallet_scan_groups') == [len(names) for _, names in groups],
+             'MEASURED_WALLET_ROSTER')
+        return groups
+    if schema == 'cec-a4-recovery-identity-v1':
+        need(identity.get('kind') == 'real_wallet' and identity.get('mode') == 'cec'
+             and identity.get('performance_population') is False
+             and identity.get('required_wallet_scan_groups') == [4, 1]
+             and roster == ['s00', 'r00', 's01', 'r01'], 'RECOVERY_WALLET_IDENTITY')
+        return [('original', list(roster)), ('restored', ['restored'])]
+    if schema in ('cec-a5-w09-readiness-identity-v1', 'cec-a5-w09-measured-identity-v1'):
+        w09_identity_contract(identity)
+        need(roster == ['s00', 'r00', 'g01', 'g01a', 'g01b', 'g02', 'g02a', 'g02b']
+             and identity.get('required_wallet_scan_groups') == [8], 'W09_WALLET_IDENTITY')
+        return [('all', list(roster))]
+    if schema == 'cec-a5-w06-readiness-identity-v1':
+        w06_readiness_identity_contract(identity)
+        expected = ['r00', 'r-measured', 's00', 's01', 's02']
+        need(roster == expected and identity.get('required_wallet_scan_groups') == [5],
+             'W06_READINESS_WALLET_IDENTITY')
+        return [('all', list(roster))]
+    if schema == 'cec-w05-readiness-identity-v1':
+        need(identity.get('kind') == 'consensus_only'
+             and identity.get('performance_population') is False
+             and identity.get('workload_schema') == 'cec-w05-readiness-workload-v1'
+             and identity.get('required_wallet_scan_groups') == [5]
+             and type(roster) is list and len(roster) == 5
+             and all(safe_public_name(name) for name in roster)
+             and len(set(roster)) == 5
+             and set(roster) == {'s00', 's01', 's02', 'r00', 'r-measured'},
+             'W05_READINESS_WALLET_IDENTITY')
+        return [('all', list(roster))]
     if schema == 'cec-w07-experiment-identity-v1':
         groups = exporter.w07_wallet_scan_groups(roster, 6)
         need(groups == identity.get('required_wallet_scan_groups') and sum(groups) == len(roster)
@@ -622,6 +670,73 @@ def public_wallet_groups(identity: dict, roster: list, exporter) -> list[tuple[s
     need([len(senders), len(recipients)] == identity.get('required_wallet_scan_groups') == [7, 7],
          'W08_WALLET_GROUP_IDENTITY')
     return [('senders', senders), ('recipients', recipients)]
+
+
+def w09_identity_contract(identity: dict) -> str:
+    measured = identity.get('schema') == 'cec-a5-w09-measured-identity-v1'
+    purpose = 'A5_MEASURED_POPULATION' if measured else 'READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION'
+    workload = 'cec-a5-w09-measured-workload-v1' if measured else 'cec-a5-w09-readiness-workload-v1'
+    need(identity.get('schema') in ('cec-a5-w09-readiness-identity-v1', 'cec-a5-w09-measured-identity-v1')
+         and identity.get('purpose') == purpose and identity.get('workload_schema') == workload
+         and identity.get('performance_population') is measured
+         and identity.get('mode') in ('cec', 'bft-control')
+         and identity.get('kind') in ('real_wallet', 'consensus_only')
+         and digest(identity.get('workload_sha256'))
+         and type(identity.get('input_sha256')) is dict
+         and identity['input_sha256'].get('w09_workload') == identity['workload_sha256']
+         and digest(identity['input_sha256'].get('w09_benchmark')), 'W09_IDENTITY_CONTRACT')
+    return purpose
+
+
+def w06_readiness_identity_contract(identity: dict) -> str:
+    purpose = 'READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION'
+    hashes = identity.get('input_sha256')
+    need(identity.get('schema') == 'cec-a5-w06-readiness-identity-v1'
+         and identity.get('purpose') == purpose
+         and identity.get('performance_population') is False
+         and identity.get('workload_id') == 'W06'
+         and identity.get('workload_schema') == 'cec-a5-w06-readiness-workload-v2'
+         and identity.get('mode') in ('cec', 'bft-control')
+         and identity.get('kind') == 'consensus_only'
+         and type(identity.get('source_sha256')) is dict
+         and all(type(name) is str and name and not Path(name).is_absolute()
+                 and '..' not in Path(name).parts and digest(pin)
+                 for name, pin in identity['source_sha256'].items())
+         and digest(identity.get('workload_sha256')) and type(hashes) is dict
+         and hashes.get('w06_workload') == identity['workload_sha256']
+         and all(digest(hashes.get(name)) for name in ('w06_benchmark', 'w06_result',
+             'w06_authority', 'w06_helper_plan', 'w06_helper_report', 'w06_proof_report',
+             'w06_malformed_payment', 'w06_honest_trace', 'generated_public')),
+         'W06_READINESS_IDENTITY_CONTRACT')
+    return purpose
+
+
+MEASURED_IDENTITIES = {
+    'W01': ('cec-concurrent-experiment-identity-v2', 'cec-concurrent-workload-v1', 'concurrent'),
+    'W02': ('cec-sequential-namespace-identity-v2', 'cec-closed-loop-workload-v1', 'sequential'),
+    'W03-W04': ('cec-sequential-namespace-identity-v2', 'cec-closed-loop-workload-v1', 'sequential'),
+    'W05': ('cec-concurrent-experiment-identity-v3', 'cec-sustained-admission-workload-v1', 'concurrent'),
+    'W06': ('cec-a5-w06-measured-identity-v1', 'cec-a5-w06-measured-workload-v1', 'concurrent'),
+    'W07': ('cec-w07-experiment-identity-v1', 'cec-w07-workload-v1', 'concurrent'),
+    'W08': ('cec-w08-experiment-identity-v1', 'cec-w08-workload-v1', 'concurrent'),
+    'W09': ('cec-a5-w09-measured-identity-v1', 'cec-a5-w09-measured-workload-v1', 'concurrent'),
+}
+
+
+def measured_identity_contract(identity: dict) -> str:
+    case = identity.get('workload_id')
+    need(case in MEASURED_IDENTITIES, 'MEASURED_IDENTITY_CASE')
+    schema, workload, _ = MEASURED_IDENTITIES[case]
+    need(identity.get('schema') == schema and identity.get('workload_schema') == workload
+         and identity.get('purpose') == 'A5_MEASURED_POPULATION'
+         and identity.get('performance_population') is True
+         and identity.get('mode') in ('cec', 'bft-control')
+         and identity.get('kind') in (('real_wallet',) if case in ('W02', 'W03-W04') else ('real_wallet', 'consensus_only'))
+         and digest(identity.get('workload_sha256')) and type(identity.get('input_sha256')) is dict
+         and identity['input_sha256'].get(f'{case.lower()}_workload' if case in ('W06', 'W09') else 'measured_workload') == identity['workload_sha256']
+         and digest(identity['input_sha256'].get(f'{case.lower()}_benchmark' if case in ('W06', 'W09') else 'measured_benchmark')),
+         'MEASURED_IDENTITY_CONTRACT')
+    return case
 
 
 def checked_relative(name: str) -> PurePosixPath:
@@ -653,12 +768,15 @@ def run_checked_inputs(run, candidate_dir: Path, core_dir: Path, export_dir: Pat
     core_dir = canonical(core_dir)
     export_dir = canonical(export_dir)
     need(candidate_dir.is_relative_to(run_path / 'evidence')
-         and re.fullmatch(r'concurrent-[a-z0-9][a-z0-9-]{0,47}', candidate_dir.parent.name) is not None,
+         and re.fullmatch(r'(?:concurrent|sequential)-[a-z0-9][a-z0-9-]{0,47}', candidate_dir.parent.name) is not None,
          'CANDIDATE_RUN_SCOPE')
     need(candidate_dir.name.startswith('candidate-summary-') and candidate_dir.parent.is_relative_to(run_path / 'evidence'),
          'CANDIDATE_PATH_SCOPE')
     run_id = run.manifest['run_id']
-    need(core_dir.parent == SUPPORT_EVIDENCE / 'lab' / run_id
+    measured_core = (core_dir.name == 'core-export'
+        and core_dir.parent.parent == SUPPORT_EVIDENCE / 'a5-measured-successor-plan-20260930'
+        and re.fullmatch(r'order-(?:0[1-9]|[1-4][0-9]|5[0-6])', core_dir.parent.name) is not None)
+    need((core_dir.parent == SUPPORT_EVIDENCE / 'lab' / run_id or measured_core)
          and export_dir.parent == SUPPORT_EVIDENCE / 'lab' / run_id,
          'CORE_AND_EXPORT_RUN_SCOPE')
     core_path = core_dir / 'report.json'
@@ -676,7 +794,9 @@ def run_checked_inputs(run, candidate_dir: Path, core_dir: Path, export_dir: Pat
     table_path = candidate_dir / 'files-sha256.json'
     table_hash, _ = hash_file(table_path, maximum=MAX_JSON, private=True)
     table = read_json(table_path, maximum=MAX_JSON, private=True)
-    need(table.get('schema') == 'cec-private-concurrent-files-v1'
+    need(table.get('schema') in ('cec-private-concurrent-files-v1', 'cec-private-w09-files-v1',
+                                'cec-private-sequential-files-v1', 'cec-private-w06-files-v1',
+                                'cec-private-a4-recovery-files-v1')
          and table.get('privacy_export_status') == 'NOT_SCANNED_PRIVATE_STAGING'
          and type(table.get('files_sha256')) is dict
          and report.get('source_candidate_manifest_sha256') == table_hash
@@ -691,8 +811,72 @@ def run_checked_inputs(run, candidate_dir: Path, core_dir: Path, export_dir: Pat
         need(candidate_hash == expected, 'CANDIDATE_FILE_CHANGED')
     identity_raw = read_bytes(candidate_dir / 'identity.json', maximum=MAX_JSON, private=True)
     identity = json.loads(identity_raw)
-    need(identity.get('schema') in {'cec-w07-experiment-identity-v1', 'cec-w08-experiment-identity-v1'}
-         and identity.get('kind') == 'real_wallet'
+    readiness = identity.get('schema') == 'cec-w05-readiness-identity-v1'
+    w06_readiness = identity.get('schema') == 'cec-a5-w06-readiness-identity-v1'
+    recovery = identity.get('schema') == 'cec-a4-recovery-identity-v1'
+    w09 = identity.get('schema') in ('cec-a5-w09-readiness-identity-v1', 'cec-a5-w09-measured-identity-v1')
+    measured = identity.get('performance_population') is True and not w09
+    measured_case = measured_identity_contract(identity) if measured else None
+    need(not measured_core or measured or w09 and identity.get('performance_population') is True,
+         'MEASURED_CORE_SCOPE')
+    sequential = measured_case in ('W02', 'W03-W04')
+    need(candidate_dir.parent.name.startswith('sequential-' if sequential else 'concurrent-'),
+         'CANDIDATE_EXECUTION_SCOPE')
+    if measured:
+        need(identity.get('source_sha256') == route.get('source_sha256')
+             and identity.get('source_commit') == route['source_commit'], 'MEASURED_SOURCE_MAP_BINDING')
+        if measured_case == 'W06':
+            public = read_json(candidate_dir / 'w06.json', maximum=MAX_JSON, private=True)
+            need(public.get('schema') == 'cec-a5-w06-measured-result-v1'
+                 and public.get('state') == 'PASS' and public.get('purpose') == 'A5_MEASURED_POPULATION'
+                 and public.get('case') == 'W06' and public.get('run_id') == run_id
+                 and public.get('mode') == manifest['mode'] and public.get('kind') == identity['kind'],
+                 'W06_PUBLIC_POPULATION_BINDING')
+    if w06_readiness:
+        purpose = w06_readiness_identity_contract(identity)
+        need(identity.get('source_sha256') == route.get('source_sha256')
+             and identity.get('source_commit') == route['source_commit'],
+             'W06_READINESS_SOURCE_MAP_BINDING')
+        public = read_json(candidate_dir / 'w06.json', maximum=MAX_JSON, private=True)
+        need(public.get('schema') == 'cec-a5-w06-readiness-result-v1'
+             and public.get('state') == 'PASS' and public.get('purpose') == purpose
+             and public.get('case') == 'W06' and public.get('run_id') == run_id
+             and public.get('manifest_sha256') == run.manifest_hash
+             and public.get('mode') == manifest['mode'] and public.get('kind') == 'consensus_only',
+             'W06_READINESS_PUBLIC_BINDING')
+    if w09:
+        purpose = w09_identity_contract(identity)
+        need(identity.get('source_sha256') == route.get('source_sha256')
+             and identity.get('source_commit') == route['source_commit'], 'W09_SOURCE_MAP_BINDING')
+        public = read_json(candidate_dir / 'w09.json', maximum=MAX_JSON, private=True)
+        expected_public = ('cec-a5-w09-measured-observations-v1' if identity['performance_population']
+                           else 'cec-a5-w09-public-observations-v1')
+        need(public.get('schema') == expected_public
+             and public.get('purpose') == purpose and public.get('run_id') == run_id
+             and public.get('mode') == manifest['mode'] and public.get('kind') == identity.get('kind'),
+             'W09_PUBLIC_POPULATION_BINDING')
+    if recovery:
+        need(identity.get('mode') == 'cec' and identity.get('kind') == 'real_wallet'
+             and identity.get('performance_population') is False
+             and identity.get('source_commit') == route['source_commit']
+             and identity.get('source_sha256') == route.get('source_sha256')
+             and digest(identity.get('workload_sha256'))
+             and identity.get('input_sha256', {}).get('workload') == identity['workload_sha256'],
+             'RECOVERY_IDENTITY_CONTRACT')
+    expected_table = ('cec-private-a4-recovery-files-v1' if recovery else
+                      'cec-private-w09-files-v1' if w09 else 'cec-private-w06-files-v1' if measured_case == 'W06' else
+                      'cec-private-w06-files-v1' if w06_readiness else
+                      'cec-private-sequential-files-v1' if sequential else 'cec-private-concurrent-files-v1')
+    need(table.get('schema') == expected_table,
+         'CANDIDATE_TABLE_KIND')
+    need((measured or identity.get('schema') in {'cec-w07-experiment-identity-v1', 'cec-w08-experiment-identity-v1',
+                                  'cec-w05-readiness-identity-v1', 'cec-a5-w09-readiness-identity-v1',
+                                  'cec-a5-w09-measured-identity-v1', 'cec-a5-w06-readiness-identity-v1',
+                                  'cec-a4-recovery-identity-v1'})
+         and (measured or w09 or w06_readiness
+              or identity.get('kind') == ('consensus_only' if readiness else 'real_wallet'))
+         and (not readiness or (identity.get('performance_population') is False
+              and identity.get('workload_schema') == 'cec-w05-readiness-workload-v1'))
          and identity.get('privacy_export_status') == 'NOT_SCANNED_PRIVATE_STAGING'
          and identity.get('source_tree_dirty') is False and identity.get('run_id') == run_id
          and identity.get('mode') == manifest.get('mode')
@@ -708,11 +892,16 @@ def run_checked_inputs(run, candidate_dir: Path, core_dir: Path, export_dir: Pat
          and hash_file(driver_ref[0], maximum=MAX_JSON)[0] == driver_ref[1]
          and hash_file(network_ref[0], maximum=MAX_JSON)[0] == network_ref[1],
          'BUILD_DESCRIPTOR_REFERENCE')
-    exporter_path = ROOT / 'scripts/cec-concurrent-export.py'
+    exporter_path = ROOT / ('scripts/cec-a4-recovery-inputs.py' if recovery else 'scripts/cec-concurrent-export.py')
     exporter_hash, _ = hash_file(exporter_path, maximum=MAX_JSON)
-    need(identity.get('exporter_sha256') == exporter_hash and report.get('scanner_sha256') == exporter_hash,
+    scanner_hash = (hash_file(ROOT / 'scripts/cec-concurrent-export.py', maximum=MAX_JSON)[0]
+                    if recovery else exporter_hash)
+    need(identity.get('exporter_sha256') == exporter_hash and report.get('scanner_sha256') == scanner_hash,
          'EXPORTER_SOURCE_BINDING')
-    required = exporter.export_payloads('concurrent', w07=identity.get('schema') == 'cec-w07-experiment-identity-v1')
+    required = ({'identity.json', 'recovery.json', 'stopped-replay.json', 'companion.json', 'experiment-report.md'}
+        if recovery else exporter.export_payloads('sequential', drain=True) if sequential else
+        exporter.export_payloads('w06' if measured_case == 'W06' or w06_readiness else 'w09' if w09 else 'concurrent',
+            w07=identity.get('schema') == 'cec-w07-experiment-identity-v1'))
     need(set(candidate_files) == required and type(report.get('required_wallet_scan_groups')) is list
          and report.get('required_wallet_scan_groups') == identity.get('required_wallet_scan_groups'),
          'CANDIDATE_PAYLOAD_SCHEMA')
@@ -776,9 +965,41 @@ def run_checked_inputs(run, candidate_dir: Path, core_dir: Path, export_dir: Pat
          and supervisor.get('stopped', {}).get('history_preserved') is True
          and supervisor.get('verified_replay') == replay,
          'INDEPENDENT_SUPERVISOR_REPLAY_JOIN')
+    if w09:
+        w09_scan_inputs(run_path, candidate_dir.parent, supervisor, identity, run.manifest_hash)
+    measured_groups = (measured_scan_inputs(run_path, candidate_dir.parent, supervisor,
+        {**identity, 'workload_id': 'W09'} if w09 else identity,
+        run.manifest_hash, route, driver_ref, network_ref, exporter, core_dir)
+        if measured or measured_core else None)
+    if recovery:
+        workload_path = run_path / 'evidence/a4-recovery-inputs/workload.json'
+        workload_hash, _ = hash_file(workload_path, maximum=MAX_JSON, private=True)
+        need(workload_hash == identity['workload_sha256'] == supervisor.get('workload_sha256'),
+             'RECOVERY_RETAINED_WORKLOAD_BINDING')
     need(report.get('required_wallet_scan_groups') == identity.get('required_wallet_scan_groups'),
          'REQUIRED_WALLET_GROUP_JOIN')
-    return {'manifest': manifest, 'manifest_sha256': sha(manifest_raw), 'identity': identity,
+    w06_groups = (w06_readiness_scan_inputs(run_path, candidate_dir, supervisor,
+        identity, manifest, run.manifest_hash, route, replay, exporter) if w06_readiness else None)
+    extra = recovery_scan_inputs(run_path, candidate_dir.parent, supervisor, identity, height) if recovery else {}
+    if recovery:
+        public = read_json(candidate_dir / 'recovery.json', maximum=MAX_JSON, private=True)
+        stopped_public = read_json(candidate_dir / 'stopped-replay.json', maximum=MAX_JSON, private=True)
+        need(public.get('schema') == 'cec-a4-recovery-public-result-v1' and public.get('status') == 'PASS'
+             and public.get('run_id') == run_id and public.get('mode') == 'cec'
+             and public.get('tx_id_hex') == extra['recovery_tx_id_hex']
+             and type(public.get('verified_height')) is int and public['verified_height'] == height
+             and public.get('backup_mode') == '0600' and public.get('performance_population') is False
+             and public.get('resource_measurements') == 'NOT_RUN_FOR_THIS_CASE'
+             and all(public.get(key) is True for key in ('actual_pending_unknown', 'sender_reaped_after_publication',
+                'independent_receipt_after_sender_disappearance', 'fresh_encrypted_backup_full_scan',
+                'owned_values_match', 'seed_recovery_guard_preserved')), 'RECOVERY_PUBLIC_RESULT_BINDING')
+        need(stopped_public.get('schema') == 'cec-a4-recovery-stopped-replay-v1'
+             and stopped_public.get('status') == 'PASS' and stopped_public.get('run_id') == run_id
+             and stopped_public.get('mode') == 'cec' and stopped_public.get('validators') == 4
+             and type(stopped_public.get('height')) is int and stopped_public['height'] == height
+             and stopped_public.get('verified_signed_full_replay') is True, 'RECOVERY_PUBLIC_REPLAY_BINDING')
+    return {**extra, 'measured_wallet_groups': w06_groups or measured_groups,
+        'manifest': manifest, 'manifest_sha256': sha(manifest_raw), 'identity': identity,
         'identity_sha256': sha(identity_raw), 'candidate_files': candidate_files,
         'candidate_manifest_sha256': table_hash, 'report': report, 'report_sha256': sha(report_raw),
         'core_sha256': sha(core_raw), 'history_hashes': dict(sorted(history_hashes.items())),
@@ -786,6 +1007,251 @@ def run_checked_inputs(run, candidate_dir: Path, core_dir: Path, export_dir: Pat
         'replay': replay, 'height': height, 'supervisor_sha256': supervisor_hash,
         'closeout_sha256': closeout_hash, 'export_allowlist': allowlist,
         'exporter_sha256': exporter_hash, 'export_file_sizes': export_file_sizes}
+
+
+def measured_scan_inputs(run_path: Path, case_directory: Path, supervisor: dict,
+                         identity: dict, manifest_hash: str, route: dict,
+                         driver_ref, network_ref, exporter, core_dir: Path):
+    """Bind measured scans to the actual fixed campaign plan and initialization."""
+    case = measured_identity_contract(identity)
+    _, workload_schema, execution = MEASURED_IDENTITIES[case]
+    hashes = identity['input_sha256']
+    benchmark_key = f'{case.lower()}_benchmark' if case in ('W06', 'W09') else 'measured_benchmark'
+    benchmark, _ = parse_sha_ref(run_path / 'evidence/ironwood-concurrent-namespace-01/benchmark-input.json',
+        hashes[benchmark_key], private=True)
+    benchmark_schema = ('cec-ironwood-sequential-namespace-benchmark-v1' if execution == 'sequential' else
+        'cec-ironwood-w06-successor-namespace-benchmark-v1' if case == 'W06' else
+        'cec-ironwood-w09-successor-namespace-benchmark-v1' if case == 'W09' else
+        'cec-ironwood-w07-namespace-benchmark-v1' if case == 'W07' else
+        'cec-ironwood-w08-namespace-benchmark-v1' if case == 'W08' else 'cec-ironwood-namespace-benchmark-v1')
+    need(benchmark.get('schema') == benchmark_schema
+         and benchmark.get('run_id') == identity['run_id'] and benchmark.get('manifest_sha256') == manifest_hash
+         and benchmark.get('kind') == identity['kind']
+         and benchmark.get('name') == case_directory.name.removeprefix(execution + '-')
+         and benchmark.get('workload_sha256') == identity['workload_sha256'] == supervisor.get('workload_sha256'),
+         'MEASURED_BENCHMARK_BINDING')
+    if case == 'W06':
+        need(type(benchmark.get('w06_authority')) is dict
+             and benchmark['w06_authority'] == supervisor.get('w06_authority'), 'W06_RETAINED_AUTHORITY_BINDING')
+    reference = benchmark.get('measured_preparation_plan')
+    need(type(reference) is dict and set(reference) == {'path', 'sha256'}
+         and reference['sha256'] == hashes.get('measured_preparation_plan'), 'MEASURED_PREPARATION_REFERENCE')
+    future = SUPPORT_EVIDENCE / 'a5-measured-successor-plan-20260930'
+    preparation_path = canonical(Path(reference['path']))
+    need(preparation_path.parent.parent == future
+         and re.fullmatch(r'order-(?:0[1-9]|[1-4][0-9]|5[0-6])', preparation_path.parent.name)
+         and preparation_path.name == 'preparation-plan.json', 'MEASURED_PREPARATION_SCOPE')
+    need(core_dir == preparation_path.parent / 'core-export', 'MEASURED_CORE_PREPARATION_JOIN')
+    plan, _ = parse_sha_ref(preparation_path, reference['sha256'], private=True)
+    need(plan.get('schema') == 'cec-namespace-a5-measured-preparation-plan-v1'
+         and plan.get('case') == case and plan.get('execution') == execution
+         and plan.get('run') == str(run_path) and plan.get('run_id') == identity['run_id']
+         and plan.get('manifest_sha256') == manifest_hash and plan.get('name') == benchmark['name']
+         and plan.get('mode') == identity['mode'] and plan.get('kind') == identity['kind']
+         and plan.get('source_commit') == route['source_commit'], 'MEASURED_PREPARATION_BINDING')
+    refs = plan.get('references', {})
+    need(refs.get('driver_freeze') == {'path': str(driver_ref[0]), 'sha256': driver_ref[1]}
+         and refs.get('network_freeze') == {'path': str(network_ref[0]), 'sha256': network_ref[1]},
+         'MEASURED_PREPARATION_FREEZES')
+    def public_ref(label):
+        ref = refs.get(label)
+        need(type(ref) is dict and set(ref) == {'path', 'sha256'}, 'MEASURED_PUBLIC_REFERENCE')
+        path = canonical(Path(ref['path']))
+        need(path.is_relative_to(SUPPORT_EVIDENCE), 'MEASURED_PUBLIC_REFERENCE_SCOPE')
+        return parse_sha_ref(path, ref['sha256'])[0]
+    frozen_route = public_ref('freeze_route')
+    adoption = public_ref('freeze_adoption')
+    need(frozen_route == route, 'MEASURED_ADOPTION_ROUTE')
+    planner_path = ROOT / 'scripts/cec-a5-campaign-plan.py'
+    publisher_path = ROOT / 'scripts/qualification/native-validation/publish.py'
+    build_path = HERE / 'build.py'
+    need(hash_file(planner_path, maximum=MAX_JSON)[0] == route['source_sha256'].get('scripts/cec-a5-campaign-plan.py')
+         and hash_file(publisher_path, maximum=MAX_JSON)[0] == route['source_sha256'].get('scripts/qualification/native-validation/publish.py')
+         and hash_file(build_path, maximum=MAX_JSON)[0] == route['source_sha256'].get('scripts/qualification/native-validation/build.py'),
+         'MEASURED_FIXED_SOURCE_BINDING')
+    planner = import_source('native_validation_measured_planner', planner_path)
+    publisher = import_source('native_validation_measured_publisher', publisher_path)
+    publisher.B = import_source('native_validation_measured_build', build_path)
+    need(adoption.get('state') == 'APPROVED_BUILD_FOR_A5_MEASURED_SUCCESSOR'
+         and adoption.get('campaign_scope') == planner.SCOPE, 'MEASURED_ADOPTION_SCOPE')
+    publisher.validate_adoption_scope(adoption, route, refs['freeze_route'], refs.get('freeze_producer'))
+    review_ref = adoption.get('independent_artifact_review', {})
+    need(type(review_ref) is dict and set(review_ref) == {'path', 'sha256'}, 'MEASURED_REVIEW_REFERENCE')
+    review_path = canonical(Path(review_ref['path']))
+    need(review_path.is_relative_to(SUPPORT_EVIDENCE), 'MEASURED_REVIEW_SCOPE')
+    review, _ = parse_sha_ref(review_path, review_ref['sha256'])
+    publisher.validate_independent_review(review, adoption, route, refs['freeze_route'], refs.get('freeze_producer'))
+    workload = public_ref('workload')
+    initializer = public_ref('initializer_plan')
+    expected_workload, expected_initializers, _ = planner.definitions()[case]
+    need(workload == expected_workload and initializer == expected_initializers[identity['mode']]
+         and workload.get('schema') == workload_schema
+         and refs['workload']['sha256'] == identity['workload_sha256'], 'MEASURED_FIXED_INPUTS')
+    retained_path = canonical(Path(benchmark.get('workload', '')))
+    need(retained_path.is_relative_to(ROOT / '.local'), 'MEASURED_RETAINED_WORKLOAD_SCOPE')
+    retained, _ = parse_sha_ref(retained_path, identity['workload_sha256'], private=True)
+    need(retained == workload, 'MEASURED_RETAINED_WORKLOAD_BINDING')
+    manifest, _ = parse_sha_ref(run_path / 'manifest.json', manifest_hash, private=True)
+    immutable = manifest.get('immutable_files_sha256', {})
+    request, _ = parse_sha_ref(run_path / 'generation-request.json', immutable.get('generation-request.json'), private=True)
+    generated, _ = parse_sha_ref(run_path / 'generated-public.json', immutable.get('generated-public.json'), private=True)
+    names = [row['name'] for row in initializer['wallets']]
+    need(request.get('plan') == initializer and generated.get('wallet_names') == names
+         and hashes.get('generated_public') == immutable['generated-public.json']
+         and {name for name in immutable if name.startswith('wallet-configs/')} ==
+             {f'wallet-configs/{name}.json' for name in names}, 'MEASURED_IMMUTABLE_INITIALIZER')
+    for name in names:
+        relative = f'wallet-configs/{name}.json'
+        config, _ = parse_sha_ref(run_path / relative, immutable[relative], private=True)
+        need(config.get('wallet_dir') == str(run_path / 'wallets' / name)
+             and config.get('keyring_dir') == str(run_path / 'keyrings' / name),
+             'MEASURED_WALLET_CONFIG_PATHS')
+    return public_wallet_groups(identity, names, exporter)
+
+
+def w06_readiness_scan_inputs(run_path: Path, candidate_dir: Path, supervisor: dict,
+                              identity: dict, manifest: dict, manifest_hash: str,
+                              route: dict, replay: dict, exporter):
+    """Rejoin readiness output to its fixed source, authority and fresh initializer."""
+    w06_readiness_identity_contract(identity)
+    case_directory = candidate_dir.parent
+    need(case_directory.parent == run_path / 'evidence'
+         and re.fullmatch(r'concurrent-[a-z0-9][a-z0-9-]{0,47}', case_directory.name) is not None,
+         'W06_READINESS_CASE_SCOPE')
+    sources = identity['source_sha256']
+    required_sources = ('scripts/cec-a5-w06-malformed-inputs.py',
+        'crates/cec-lab/tests/a5_malformed_native.py',
+        'crates/cec-node/examples/n02_malformed_pressure.rs',
+        'crates/cec-crypto/examples/a4_malformed_proof.rs',
+        'crates/cec-wallet/examples/concurrent_load.rs')
+    need(sources == route.get('source_sha256')
+         and all(sources.get(name) == hash_file(ROOT / name, maximum=MAX_JSON)[0]
+                 for name in required_sources), 'W06_READINESS_FIXED_SOURCE_BINDING')
+    builder = import_source('native_validation_w06_readiness_builder',
+        ROOT / 'scripts/cec-a5-w06-malformed-inputs.py')
+    controller = import_source('native_validation_w06_readiness_controller',
+        ROOT / 'crates/cec-lab/tests/a5_malformed_native.py')
+    benchmark_path = canonical(Path(run_path / 'evidence/ironwood-concurrent-namespace-01/benchmark-input.json'))
+    benchmark, _ = parse_sha_ref(benchmark_path, identity['input_sha256']['w06_benchmark'], private=True)
+    need(benchmark.get('schema') == 'cec-ironwood-w06-successor-namespace-benchmark-v1'
+         and benchmark.get('workload_id') == 'W06' and benchmark.get('run_id') == identity['run_id']
+         and benchmark.get('manifest_sha256') == manifest_hash
+         and benchmark.get('name') == case_directory.name.removeprefix('concurrent-')
+         and benchmark.get('kind') == 'consensus_only'
+         and benchmark.get('workload_sha256') == identity['workload_sha256']
+         == supervisor.get('workload_sha256')
+         and benchmark.get('w06_authority') == supervisor.get('w06_authority'),
+         'W06_READINESS_BENCHMARK_BINDING')
+    retained_path = canonical(Path(benchmark.get('workload', '')))
+    need(retained_path.is_relative_to(ROOT / '.local'), 'W06_READINESS_WORKLOAD_SCOPE')
+    retained, _ = parse_sha_ref(retained_path, identity['input_sha256']['w06_workload'], private=True)
+    need(retained == builder.workload('readiness')
+         and retained.get('schema') == identity['workload_schema']
+         and retained.get('purpose') == identity['purpose'], 'W06_READINESS_WORKLOAD_BINDING')
+    authority_ref = supervisor.get('w06_authority')
+    need(type(authority_ref) is dict and set(authority_ref) == {'path', 'sha256'}
+         and authority_ref.get('sha256') == identity['input_sha256']['w06_authority'],
+         'W06_READINESS_AUTHORITY_REFERENCE')
+    authority_path = canonical(Path(authority_ref['path']))
+    need(authority_path.is_relative_to(SUPPORT_EVIDENCE), 'W06_READINESS_AUTHORITY_SCOPE')
+    authority, _ = parse_sha_ref(authority_path, authority_ref['sha256'])
+    authority_fields = {'schema', 'state', 'source_commit', 'source_sha256', 'build_freeze',
+        'driver_freeze', 'network_freeze', 'roles', 'qualification', 'independent_review'}
+    need(set(authority) == authority_fields
+         and authority.get('schema') == controller.AUTHORITY
+         and authority.get('state') == 'REVIEWED_COMPONENT_PASS_NATIVE_NOT_RUN'
+         and authority.get('source_commit') == identity['source_commit'] == manifest['code_commit']
+         and authority.get('source_sha256') == sources
+         and type(authority.get('roles')) is dict and set(authority['roles']) == set(controller.ROLES)
+         and all(type(authority['roles'][role]) is dict
+                 and set(authority['roles'][role]) == {'path', 'sha256', 'bytes', 'source'}
+                 and authority['roles'][role].get('source') == source
+                 and digest(authority['roles'][role].get('sha256'))
+                 and type(authority['roles'][role].get('bytes')) is int
+                 and 1 <= authority['roles'][role]['bytes'] <= 1024**3
+                 for role, source in controller.ROLES.items()), 'W06_READINESS_AUTHORITY_BINDING')
+    result_path = case_directory / 'w06-result.json'
+    native, _ = parse_sha_ref(result_path, identity['input_sha256']['w06_result'], private=True)
+    public = read_json(candidate_dir / 'w06.json', maximum=MAX_JSON, private=True)
+    try:
+        controller.validate_result(public, purpose='readiness')
+    except Exception as error:
+        raise Refused('W06_READINESS_RESULT_CONTRACT') from error
+    need(native == public == supervisor.get('driver')
+         and public['source']['authority_sha256'] == sha(controller.encoded(authority))
+         and public['replay'] == {'status': replay['verified']['status'], 'height': replay['height']},
+         'W06_READINESS_RESULT_BINDING')
+    immutable = manifest.get('immutable_files_sha256')
+    need(type(immutable) is dict, 'W06_READINESS_INITIALIZER_BINDING')
+    request, _ = parse_sha_ref(run_path / 'generation-request.json',
+        immutable.get('generation-request.json'), private=True)
+    generated, _ = parse_sha_ref(run_path / 'generated-public.json',
+        immutable.get('generated-public.json'), private=True)
+    initializer = builder.initializer('readiness', identity['mode'])
+    names = [row['name'] for row in initializer['wallets']]
+    need(request.get('plan') == initializer
+         and generated.get('wallet_names') == names == ['r00', 'r-measured', 's00', 's01', 's02']
+         and identity['input_sha256']['generated_public'] == immutable.get('generated-public.json')
+         and {name for name in immutable if name.startswith('wallet-configs/')} ==
+             {f'wallet-configs/{name}.json' for name in names}, 'W06_READINESS_INITIALIZER_BINDING')
+    for name in names:
+        relative = f'wallet-configs/{name}.json'
+        config, _ = parse_sha_ref(run_path / relative, immutable[relative], private=True)
+        need(config.get('wallet_dir') == str(run_path / 'wallets' / name)
+             and config.get('keyring_dir') == str(run_path / 'keyrings' / name),
+             'W06_READINESS_WALLET_CONFIG_BINDING')
+    return public_wallet_groups(identity, names, exporter)
+
+
+def w09_scan_inputs(run_path: Path, case_directory: Path, supervisor: dict,
+                    identity: dict, manifest_hash: str):
+    benchmark_path = run_path / 'evidence/ironwood-concurrent-namespace-01/benchmark-input.json'
+    benchmark_hash, _ = hash_file(benchmark_path, maximum=MAX_JSON, private=True)
+    benchmark = read_json(benchmark_path, maximum=MAX_JSON, private=True)
+    need(benchmark_hash == identity['input_sha256']['w09_benchmark']
+         and benchmark.get('schema') == 'cec-ironwood-w09-successor-namespace-benchmark-v1'
+         and benchmark.get('workload_id') == 'W09' and benchmark.get('run_id') == identity['run_id']
+         and benchmark.get('manifest_sha256') == manifest_hash
+         and benchmark.get('name') == case_directory.name.removeprefix('concurrent-')
+         and benchmark.get('kind') == identity['kind']
+         and type(benchmark.get('w09_authority')) is dict
+         and benchmark['w09_authority'] == supervisor.get('w09_authority')
+         and benchmark.get('workload_sha256') == supervisor.get('workload_sha256') == identity['workload_sha256'],
+         'W09_RETAINED_BENCHMARK_BINDING')
+    workload_path = canonical(benchmark.get('workload', ''))
+    need(workload_path.is_relative_to(ROOT / '.local'), 'W09_RETAINED_WORKLOAD_SCOPE')
+    workload_hash, _ = hash_file(workload_path, maximum=MAX_JSON, private=True)
+    workload = read_json(workload_path, maximum=MAX_JSON, private=True)
+    need(workload_hash == identity['input_sha256']['w09_workload'] == identity['workload_sha256']
+         and workload.get('schema') == identity['workload_schema']
+         and workload.get('purpose') == identity['purpose'], 'W09_RETAINED_WORKLOAD_BINDING')
+
+
+def recovery_scan_inputs(run_path: Path, case_directory: Path, supervisor: dict,
+                         identity: dict, height: int) -> dict:
+    need(case_directory.parent == run_path / 'evidence'
+         and re.fullmatch(r'concurrent-a4-recovery-0[1-4]', case_directory.name) is not None,
+         'RECOVERY_CASE_SCOPE')
+    native_path = case_directory / 'a4-recovery/result.json'
+    native_hash, _ = hash_file(native_path, maximum=MAX_JSON, private=True)
+    native = read_json(native_path, maximum=MAX_JSON, private=True)
+    stage = native.get('stages', {}).get('fresh_encrypted_secret_backup_rescan', {})
+    need(identity.get('input_sha256', {}).get('recovery_native_result') == native_hash
+         and supervisor.get('a4_recovery') == native
+         and native.get('schema') == 'cec-a4-successor-recovery-native-result-v1'
+         and native.get('status') == 'PASS' and digest(native.get('tx_id_hex'))
+         and stage.get('schema') == 'cec-a4-successor-wallet-backup-rescan-v1'
+         and stage.get('outcome') == 'PASS' and stage.get('tx_id_hex') == native['tx_id_hex']
+         and type(stage.get('verified_height')) is int and stage['verified_height'] == height
+         and stage.get('backup_mode') == '0600' and stage.get('backup_plaintext_exported') is False
+         and all(stage.get(key) is True for key in ('fresh_wallet_directory', 'full_history_from_trusted_genesis',
+            'checkpointed_payment_independently_owned', 'owned_values_match', 'seed_recovery_guard_preserved')),
+         'RECOVERY_NATIVE_SCANNER_BINDING')
+    parent = case_directory / 'a4-recovery/backup-rescan'
+    wallets = [{'wallet_directory': str(private_directory(parent / 'restored-wallet')),
+                'keyring_directory': str(private_directory(parent / 'restored-keyring'))}]
+    return {'recovery_wallet_sources': wallets, 'recovery_native_result_sha256': native_hash,
+            'recovery_tx_id_hex': native['tx_id_hex']}
 
 
 def scan_result_valid(result: dict, *, run_id: str, report_sha256: str, height: int,
@@ -819,8 +1285,13 @@ def scan_one(args, B, route, run, context, scanner, scanner_ref, group_label, wa
     plan_path = plan_directory / (group_label + '-plan.json')
     result_path = output_root / (group_label + '.json')
     need(not plan_path.exists() and not result_path.exists(), 'SCAN_OUTPUT_CREATE_ONLY')
-    wallets = [{'wallet_directory': str(run_path / 'wallets' / name),
-                'keyring_directory': str(run_path / 'keyrings' / name)} for name in wallet_names]
+    if context['identity'].get('schema') == 'cec-a4-recovery-identity-v1' and group_label == 'restored':
+        need(wallet_names == ['restored'] and len(context.get('recovery_wallet_sources', [])) == 1,
+             'RECOVERY_RESTORED_GROUP_REQUIRED')
+        wallets = context['recovery_wallet_sources']
+    else:
+        wallets = [{'wallet_directory': str(run_path / 'wallets' / name),
+                    'keyring_directory': str(run_path / 'keyrings' / name)} for name in wallet_names]
     plan = {'schema': 'cec-wallet-privacy-scan-plan-v1', 'run_directory': str(run_path),
         'run_manifest_sha256': run.manifest_hash, 'export_directory': str(args.export_dir),
         'export_report_sha256': context['report_sha256'], 'wallets': wallets,
@@ -896,6 +1367,8 @@ def privacy_scan(args) -> dict:
     need(re.fullmatch(r'[a-z0-9][a-z0-9-]{0,47}', args.attempt) is not None, 'ATTEMPT_NAME')
     args.run_dir = canonical(args.run_dir)
     args.core_report = canonical(args.core_report)
+    if args.core_report.name == 'report.json' and args.core_report.is_file():
+        args.core_report = args.core_report.parent
     args.candidate_dir = canonical(args.candidate_dir)
     args.export_dir = canonical(args.export_dir)
     args.driver_freeze = canonical(args.driver_freeze)
@@ -921,7 +1394,7 @@ def privacy_scan(args) -> dict:
              'GENERATED_PUBLIC_HASH')
         generated = read_json(roster_path, maximum=MAX_JSON, private=True)
         roster = generated.get('wallet_names')
-        groups = public_wallet_groups(context['identity'], roster, exporter)
+        groups = context['measured_wallet_groups'] or public_wallet_groups(context['identity'], roster, exporter)
         need([len(wallets) for _, wallets in groups] == context['identity']['required_wallet_scan_groups'],
              'WALLET_GROUP_CENSUS')
         output_parent = SUPPORT_EVIDENCE / 'p5-wallet-privacy'
@@ -956,7 +1429,7 @@ def privacy_scan(args) -> dict:
                 and all(row['status'] == 'PASS' for row in groups_results))
     history_hashes = context['history_hashes']
     closeout = {'schema': RESULT_SCHEMA, 'status': 'PASS' if all_pass else 'FAIL',
-        'scope': 'Actual stopped W07/W08 combined export wallet scan only; no A4/A5 promotion.',
+        'scope': 'Actual stopped declared combined export wallet scans only; no A4/A5 promotion.',
         'source_commit': route['source_commit'], 'source_tree': route['source_tree'],
         'source_map_sha256': route['source_map_sha256'],
         'route_sha256': args.route_sha256,

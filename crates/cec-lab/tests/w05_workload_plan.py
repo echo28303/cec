@@ -25,6 +25,41 @@ S = module('cec_w05_supervisor_workload_test', 'scripts/cec-bench-concurrent.py'
 
 
 class W05PublicInputs(unittest.TestCase):
+    def test_readiness_population_uses_real_v3_contract_and_keeps_original_fixed(self):
+        value = W.readiness_workload()
+        self.assertEqual(S.validate_workload(value), {'schema': 'cec-concurrent-load-plan-v3',
+            'measured_actions': 2, 'arrival_interval_ms': 500,
+            'offered_interval_ms': 1000, 'drain_seconds': 120})
+        for mode in ('cec', 'bft-control'):
+            initial = W.readiness_initializer(mode)
+            names = {wallet['name'] for wallet in initial['wallets']}
+            self.assertEqual(names, {action['sender'] for action in value['actions']} |
+                             {action['recipient'] for action in value['actions']})
+            self.assertEqual(sum(len(wallet['allocations_atomic']) for wallet in initial['wallets']), 3)
+            self.assertEqual(initial['local'], W.initializer(mode)['local'])
+        for change in ('schema', 'count', 'sender', 'schedule'):
+            mutated = copy.deepcopy(value)
+            if change == 'schema':
+                mutated['schema'] = W.WORKLOAD_SCHEMA
+            elif change == 'count':
+                mutated['actions'].pop()
+            elif change == 'sender':
+                mutated['actions'][2]['sender'] = 's01'
+            else:
+                mutated['schedule']['drain_seconds'] = 30
+            with self.subTest(change=change), self.assertRaises(S.Failure):
+                S.validate_workload(mutated)
+        self.assertEqual(len(W.workload()['actions']), 61)
+
+    def test_readiness_generator_excludes_pilots_and_preserves_fresh_initializer_authority(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            index = W.generate_readiness(Path(tmp) / 'inputs')
+            self.assertEqual(index['purpose'], 'READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION')
+            self.assertEqual([(row['mode'], row['kind']) for row in index['runs']],
+                             [('bft-control', 'consensus_only'), ('cec', 'consensus_only')])
+            self.assertEqual(index['maximum_initializations'], 4)
+            self.assertNotIn('run_id', json.dumps(index))
+
     def expect(self, code, function, *args):
         with self.assertRaisesRegex(W.Refused, '^' + code + '$'):
             function(*args)

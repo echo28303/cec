@@ -537,6 +537,8 @@ pub(super) struct Reducer {
     #[serde(skip_serializing_if = "Option::is_none")]
     w07_release: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    w06_release: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     w08_context: Option<Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     w08_observations: Vec<w08::Observation>,
@@ -590,6 +592,18 @@ impl Reducer {
         self.w07_release = Some(checked(
             serde_json::to_value(release),
             "W07_RELEASE_ENCODING",
+        )?);
+        self.provenance["concurrent_barrier_sha256"] = json!(sha(include_bytes!("barrier.rs")));
+        Ok(())
+    }
+    pub(super) fn set_w06_release(&mut self, release: barrier::Release) -> Result<()> {
+        require(
+            self.w06_release.is_none() && self.w07_release.is_none(),
+            "W06_RELEASE_ONCE",
+        )?;
+        self.w06_release = Some(checked(
+            serde_json::to_value(release),
+            "W06_RELEASE_ENCODING",
         )?);
         self.provenance["concurrent_barrier_sha256"] = json!(sha(include_bytes!("barrier.rs")));
         Ok(())
@@ -687,6 +701,7 @@ impl Reducer {
             clock_bridge: None,
             producer_recipient_census: initial_v3_census,
             w07_release: None,
+            w06_release: None,
             w08_context: None,
             w08_observations: Vec::new(),
             w08_actual_work: BTreeSet::new(),
@@ -1360,7 +1375,8 @@ impl Reducer {
             "V3_RECIPIENT_OWNER_CLOSE_CENSUS",
         )?;
         require(
-            self.w07_release.is_some() == self.w07_recipient_owners.is_some(),
+            self.w07_release.is_some() == self.w07_recipient_owners.is_some()
+                && !(self.w07_release.is_some() && self.w06_release.is_some()),
             "W07_RECIPIENT_OWNER_LAYOUT",
         )?;
         if let Some(expected) = &self.w07_recipient_owners {
@@ -1695,6 +1711,9 @@ impl Reducer {
         }
         if let Some(release) = &self.w07_release {
             summary["w07_release"] = release.clone();
+        }
+        if let Some(release) = &self.w06_release {
+            summary["w06_release"] = release.clone();
         }
         if let Some(context) = &self.w08_context {
             summary["w08_context"] = context.clone();

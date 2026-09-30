@@ -46,11 +46,14 @@ def contract():
             "profile_id_hex": "03" * 32}
 
 
-def action(tx, height, tip, *, dependency=None):
+def action(tx, height, tip, *, dependency=None, submit_ns=20, recipient_ns=50):
     return {"sample": "measured", "depends_on": dependency, "outcome": "PASS",
         "tx_id_hex": tx, "checkpoint": {"height": height, "verified_tip_height": tip},
         "offsets_ns": {"dependent_input_consumption_verified":
-                       None if dependency is None else 99}}
+                       None if dependency is None else 99,
+                       "native_recipient_verified": recipient_ns},
+        "commands": [{"command": "send",
+            "offsets_ns": {"submit_request_started": submit_ns}}]}
 
 
 def trace():
@@ -58,7 +61,8 @@ def trace():
         {"sample": "warmup", "depends_on": None, "outcome": "PASS",
          "tx_id_hex": "09" * 32, "checkpoint": {"height": 1, "verified_tip_height": 1},
          "offsets_ns": {"dependent_input_consumption_verified": None}},
-        action("0a" * 32, 4, 5), action("0b" * 32, 7, 8, dependency=1)]}
+        action("0a" * 32, 4, 5),
+        action("0b" * 32, 7, 8, dependency=1, submit_ns=80, recipient_ns=100)]}
 
 
 def helper_contract(directory):
@@ -66,19 +70,27 @@ def helper_contract(directory):
         "expected_netns_inode": 11, "expected_userns_inode": 12,
         "host_netns_inode": 21, "host_userns_inode": 22}
     limits = {"max_frame": 65536, "max_inflight": 32, "max_per_peer": 4,
-        "request_timeout_ms": 2000, "overall_deadline_ms": 30000,
+        "request_timeout_ms": 2000, "overall_deadline_ms": 200000,
         "drain_timeout_ms": 1000, "hold_ms": 2000}
     value = {**contract(), "sender": {"peer_id": "12D3KooW" + "b" * 44},
         "target": target, "context": {"network_hex": "04" * 32,
-            "config_hex": "02" * 32, "profile_hex": "03" * 32}, "limits": limits}
+            "config_hex": "02" * 32, "profile_hex": "03" * 32}, "limits": limits,
+        "invalid_proof": {"payment": str(directory / "invalid-proof.bin"),
+            "payment_sha256": "05" * 32, "accepted_root_hex": "06" * 32,
+            "fee_atomic": 1}}
     plan = {"schema": "cec-n02-malformed-pressure-plan-v1", "run_id": value["run_id"],
         "role": "n02-test-only-raw-transport", "sender_peer_id": value["sender"]["peer_id"],
         "target_peer_id": target["peer_id"], "target": {"scope": "isolated_cec_lab_v1",
             "address": target["address"], "expected_netns_inode": 11,
             "expected_userns_inode": 12, "host_netns_inode": 21, "host_userns_inode": 22},
         "context": value["context"], "max_frame": 65536, "named_cases": list(A.N02_CASES),
-        "request_timeout_ms": 2000, "overall_deadline_ms": 30000,
-        "drain_timeout_ms": 1000, "incomplete_prefix": {"count": 4, "hold_ms": 2000}}
+        "request_timeout_ms": 2000, "overall_deadline_ms": 200000,
+        "drain_timeout_ms": 1000,
+        "incomplete_prefix": {"count": 4, "hold_ms": 2000, "rounds": 64},
+        "invalid_proof": {"path": value["invalid_proof"]["payment"],
+            "sha256": value["invalid_proof"]["payment_sha256"],
+            "accepted_root_hex": value["invalid_proof"]["accepted_root_hex"],
+            "fee_atomic": 1, "attempts": 16, "max_inflight": 4}}
     raw = (json.dumps(plan, sort_keys=True, separators=(",", ":")) + "\n").encode()
     plan_path, key, result = directory / "plan.json", directory / "key", directory / "result.json"
     plan_path.write_bytes(raw)
@@ -243,8 +255,12 @@ class PublicObservationComposition(unittest.TestCase):
         token = path / "validators/v001/metrics-token"
         token.parent.mkdir(parents=True)
         token.write_text("ab" * 32 + "\n")
-        health = {"backlog": 0, "verification_queued": 0}
-        metrics = {"public_fixture": 1}
+        health = {"backlog": 0, "verification_active": 0, "verification_queued": 0}
+        metrics = {"public_fixture": 1, "network_admission": {
+            "admitted_requests": 0, "per_peer_requests_peak": 0},
+            "verification_work_pool": {"schema": "cec-node-verification-work-pool-v1",
+                "scope": "public fixture", "active": 0, "active_peak": 1,
+                "available": 1, "limit": 1, "admission_refused": 0}}
         client = object.__new__(CT.Client)
         client.request = mock.Mock(side_effect=[health, metrics])
         held = types.SimpleNamespace(assert_held=mock.Mock(),
@@ -281,6 +297,8 @@ class PublicObservationComposition(unittest.TestCase):
         self.assertEqual(value["receiver_metrics"], metrics)
         self.assertEqual(value["queues"], {"pending": 0, "per_peer": 0,
                                            "verification": 0})
+        self.assertEqual(value["proof_pool"], {"active": 0, "queued": 0})
+        self.assertEqual(value["node_work_pool"], metrics["verification_work_pool"])
         self.assertEqual(value["resources"], {"rss_bytes": 1024, "fd_count": 0,
             "threads": 2, "sockets": 0, "cgroup_memory_current_bytes": 4096})
         self.assertEqual(client.request.call_count, 2)
@@ -350,7 +368,7 @@ class PublicExecuteJoin(unittest.TestCase):
                 drain_validator=object(), namespace_adapter=object(),
                 n02_controller=N)
         self.assertEqual(result["status"], "PASS")
-        self.assertEqual(result["mixed_traffic_native_acceptance"], "NOT_RUN")
+        self.assertEqual(result["mixed_traffic_native_acceptance"], "PASS")
         facade.assert_called_once()
         adapter.assert_called_once()
         self.assertLess(events.index("driver.prepare"), events.index("run.start"))

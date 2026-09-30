@@ -31,6 +31,47 @@ ADOPTION_SHA256 = None
 B = None
 ZERO = {'max_bytes': 0, 'current_bytes': 0, 'peak_bytes': 0,
         'events': {'high': 0, 'max': 0, 'fail': 0}}
+READINESS_STATE = 'APPROVED_BUILD_FOR_W05_SUCCESSOR_READINESS'
+READINESS_SCOPE = {'workload_id': 'W05', 'workload_schema': 'cec-w05-readiness-workload-v1',
+    'modes': ['bft-control', 'cec'], 'kind': 'consensus_only',
+    'maximum_initializations': 4, 'performance_population': False}
+W09_READINESS_STATE = 'APPROVED_BUILD_FOR_W09_SUCCESSOR_READINESS'
+W09_READINESS_SCOPE = {'workload_id':'W09', 'workload_schema':'cec-a5-w09-readiness-workload-v1',
+    'modes':['bft-control','cec'], 'kind':'real_wallet',
+    'maximum_initializations':4, 'performance_population':False}
+W06_READINESS_STATE = 'APPROVED_BUILD_FOR_W06_SUCCESSOR_READINESS'
+W06_READINESS_SCOPE = {'workload_id': 'W06',
+    'workload_schema': 'cec-a5-w06-readiness-workload-v2',
+    'purpose': 'READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION',
+    'modes': ['bft-control', 'cec'], 'kind': 'consensus_only',
+    'maximum_initializations': 4, 'performance_population': False}
+RECOVERY_STATE = 'APPROVED_BUILD_FOR_A4_SUCCESSOR_RECOVERY'
+RECOVERY_SCOPE = {'workload_id': 'NET_TESTS_RECOVERY',
+    'declaration_schema': 'cec-a4-successor-recovery-native-v1',
+    'modes': ['cec'], 'kind': 'real_wallet', 'maximum_initializations': 4,
+    'performance_population': False,
+    'test_images': [{'role': 'a4_successor_wallet_recovery',
+        'source': 'crates/cec-lab/examples/a4_successor_wallet_recovery.rs'}]}
+A5_MEASURED_STATE = 'APPROVED_BUILD_FOR_A5_MEASURED_SUCCESSOR'
+A5_MEASURED_SCOPE = {
+    'workloads': ['W01', 'W02', 'W03-W04', 'W05', 'W06', 'W07', 'W08', 'W09'],
+    'modes': ['bft-control', 'cec'],
+    'kinds': ['real_wallet', 'consensus_only'],
+    'real_wallet_only': ['W02', 'W03-W04'],
+    'maximum_initializations': 56, 'microbench_runs': 4,
+    'performance_population': True, 'execution_requires_new_goal': True}
+N02_READINESS_STATE = 'APPROVED_BUILD_FOR_N02_SUCCESSOR_READINESS'
+N02_READINESS_SCOPE = {'workload_id': 'N02',
+    'workload_schema': 'cec-ironwood-n02-positive-namespace-benchmark-v1',
+    'modes': ['cec'], 'kind': 'real_wallet', 'maximum_initializations': 2,
+    'performance_population': False,
+    'test_images': [
+        {'role': 'n02_test_only_malformed_pressure',
+         'source': 'crates/cec-node/examples/n02_malformed_pressure.rs',
+         'sidecar_schema': 'cec-n02-helper-runtime-image-v1'},
+        {'role': 'n02_test_only_invalid_proof_generator',
+         'source': 'crates/cec-crypto/examples/a4_malformed_proof.rs',
+         'sidecar_schema': 'cec-a4-malformed-proof-runtime-image-v1'}]}
 
 class Refused(Exception):
     pass
@@ -183,13 +224,37 @@ def load_ref(row, expected_path, maximum=16 * 1024**2):
     return value
 
 
+def expected_adoption_scope(state: str):
+    if state == RECOVERY_STATE:
+        return 'recovery_scope', RECOVERY_SCOPE
+    if state == A5_MEASURED_STATE:
+        return 'campaign_scope', A5_MEASURED_SCOPE
+    scopes = {READINESS_STATE: READINESS_SCOPE, W09_READINESS_STATE: W09_READINESS_SCOPE,
+              W06_READINESS_STATE: W06_READINESS_SCOPE,
+              N02_READINESS_STATE: N02_READINESS_SCOPE}
+    return ('readiness_scope', scopes[state]) if state in scopes else (None, None)
+
+
 def validate_adoption_scope(adoption: dict, route: dict, route_ref: dict,
                             producer_ref: dict) -> None:
     need(type(adoption) is dict
          and adoption.get('schema') == 'cec-current-source-artifact-adoption-v1'
-         and adoption.get('state') == 'APPROVED_BUILD_FOR_TWO_FRESH_SMOKES'
+         and adoption.get('state') in ('APPROVED_BUILD_FOR_TWO_FRESH_SMOKES',
+                                       READINESS_STATE, N02_READINESS_STATE,
+                                       W09_READINESS_STATE, W06_READINESS_STATE,
+                                       RECOVERY_STATE, A5_MEASURED_STATE)
          and adoption.get('native') == 'NOT_RUN'
          and adoption.get('requirements_promoted') == [], 'ADOPTION_SCOPE')
+    scope_key, scope = expected_adoption_scope(adoption['state'])
+    scope_keys = {'readiness_scope', 'recovery_scope', 'campaign_scope'}
+    need((adoption.get(scope_key) == scope and not (scope_keys - {scope_key}) & set(adoption)
+          if scope_key is not None else not scope_keys & set(adoption)),
+         'ADOPTION_READINESS_SCOPE')
+    if scope is not None:
+        need(type(scope['maximum_initializations']) is int
+             and adoption[scope_key]['performance_population']
+                 is (adoption['state'] == A5_MEASURED_STATE),
+             'ADOPTION_READINESS_SCOPE')
     need(adoption.get('source_commit') == route['source_commit']
          and adoption.get('source_tree') == route['source_tree']
          and adoption.get('route') == route_ref
@@ -228,6 +293,13 @@ def validate_independent_review(review: dict, adoption: dict, route: dict,
          and review.get('qualification_stages') == list(B.STAGES)
          and review.get('bundles') == expected_bundles,
          'INDEPENDENT_ARTIFACT_REVIEW_JOIN')
+    scope_key, scope = expected_adoption_scope(adoption['state'])
+    scope_keys = {'readiness_scope', 'recovery_scope', 'campaign_scope'}
+    need((type(review.get(scope_key)) is dict
+          and encoded(review[scope_key]) == encoded(scope)
+          and not (scope_keys - {scope_key}) & set(review)
+          if scope_key is not None else not scope_keys & set(review)),
+         'INDEPENDENT_READINESS_REVIEW_JOIN')
 
 
 def validate_descriptor_names(variant: str, descriptors: dict) -> None:
@@ -568,7 +640,15 @@ def main(argv=None):
                  'INSTRUMENTED_NODE_JOIN')
             node['state'] = 'REVIEWED_LOCAL_BUILD'
         network['state'] = 'REVIEWED_LOCAL_BUILD'
-        runtime['scope'] = variant + ' reviewed current-source build; two-smoke goal only; native NOT_RUN.'
+        readiness = {
+            READINESS_STATE: ' W05 successor readiness only; native NOT_RUN.',
+            W09_READINESS_STATE: ' W09 successor readiness only; native NOT_RUN.',
+            W06_READINESS_STATE: ' W06 successor readiness only; native NOT_RUN.',
+            N02_READINESS_STATE: ' N02 successor readiness only; native NOT_RUN.',
+            RECOVERY_STATE: ' A4 successor recovery only; native NOT_RUN.',
+            A5_MEASURED_STATE: ' future A5 measured campaign only; native NOT_RUN.',
+        }.get(adoption['state'], ' two-smoke goal only; native NOT_RUN.')
+        runtime['scope'] = variant + ' reviewed current-source build;' + readiness
         outputs.append((out, docs, manifest_ref, images))
     need(B.source_check(route) == source, 'SOURCE_DRIFT')
     BASE.mkdir(mode=0o700)

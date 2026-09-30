@@ -582,6 +582,7 @@ async fn run_case() -> Check {
         minimum_free_disk_bytes: 0,
         anchor_sync: checked(crate::anchor_sync::Shared::new(), "ANCHOR_SYNC_STATE")?,
     });
+    checked(work::register(&node.workers, 1), "VERIFY_POOL_REGISTER")?;
     // Admission diagnostics are observed at actual API boundaries, with no
     // additional native proofs and no retained state changes on rejection.
     node.ready.store(false, Ordering::Release);
@@ -897,6 +898,7 @@ async fn run_case() -> Check {
         "timing_scope",
         "transport",
         "network_admission",
+        "verification_work_pool",
         "storage",
     ];
     let metrics = success(
@@ -961,6 +963,30 @@ async fn run_case() -> Check {
     ] {
         need(admission[field] == 0, "NETWORK_ADMISSION_STOPPED_IDLE")?;
     }
+    let work_pool = &metrics["verification_work_pool"];
+    shape(
+        work_pool,
+        &[
+            "schema",
+            "scope",
+            "active",
+            "active_peak",
+            "available",
+            "limit",
+            "admission_refused",
+        ],
+    )?;
+    need(
+        work_pool["schema"] == "cec-node-verification-work-pool-v1"
+            && work_pool["scope"]
+                == "bounded blocking proof and durable work submitted by this node; active, active_peak, and available are sampled independently; excludes the writer verification gate"
+            && work_pool["active"] == 0
+            && work_pool["active_peak"] == 1
+            && work_pool["available"] == 1
+            && work_pool["limit"] == 1
+            && work_pool["admission_refused"] == 1,
+        "VERIFICATION_WORK_POOL_OBSERVATION",
+    )?;
     let diagnostics = &metrics["diagnostics"];
     need(
         diagnostics["schema_version"] == "cec-node-diagnostics-v1"

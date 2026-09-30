@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import tomllib
 import types
 
@@ -46,11 +47,61 @@ REFS = {'initializer', 'initializer_plan', 'freeze_command', 'freeze_producer',
         'build_freeze', 'driver_freeze', 'network_freeze', 'workload'}
 POSITIVE_PLAN_SCHEMA = 'cec-namespace-benchmark-positive-preparation-plan-v1'
 POSITIVE_EXECUTION = 'n02-positive'
-POSITIVE_REFS = REFS | {'n02_helper_sidecar'}
+POSITIVE_REFS = REFS | {'n02_helper_sidecar', 'n02_proof_sidecar'}
 W08_PLAN_SCHEMA = 'cec-namespace-w08-preparation-plan-v1'
 W08_REFS = REFS | {'w08_node_build'}
 VALIDATION_PLAN_SCHEMA = 'cec-namespace-native-validation-preparation-plan-v1'
 VALIDATION_W08_PLAN_SCHEMA = 'cec-namespace-native-validation-w08-preparation-plan-v1'
+READINESS_PLAN_SCHEMA = 'cec-namespace-w05-readiness-preparation-plan-v1'
+READINESS_STATE = 'APPROVED_BUILD_FOR_W05_SUCCESSOR_READINESS'
+READINESS_SCOPE = {'workload_id': 'W05', 'workload_schema': 'cec-w05-readiness-workload-v1',
+    'modes': ['bft-control', 'cec'], 'kind': 'consensus_only',
+    'maximum_initializations': 4, 'performance_population': False}
+W09_PLAN_SCHEMA = 'cec-namespace-w09-readiness-preparation-plan-v1'
+W09_REFS = REFS | {'w09_authority'}
+W09_READINESS_STATE = 'APPROVED_BUILD_FOR_W09_SUCCESSOR_READINESS'
+W09_READINESS_SCOPE = {'workload_id':'W09', 'workload_schema':'cec-a5-w09-readiness-workload-v1',
+    'modes':['bft-control','cec'], 'kind':'real_wallet',
+    'maximum_initializations':4, 'performance_population':False}
+A5_MEASURED_PLAN_SCHEMA = 'cec-namespace-a5-measured-preparation-plan-v1'
+A5_CASES = {'W01', 'W02', 'W03-W04', 'W05', 'W06', 'W07', 'W08', 'W09'}
+A5_MEASURED_STATE = 'APPROVED_BUILD_FOR_A5_MEASURED_SUCCESSOR'
+A5_MEASURED_SCOPE = {
+    'workloads': ['W01', 'W02', 'W03-W04', 'W05', 'W06', 'W07', 'W08', 'W09'],
+    'modes': ['bft-control', 'cec'],
+    'kinds': ['real_wallet', 'consensus_only'],
+    'real_wallet_only': ['W02', 'W03-W04'],
+    'maximum_initializations': 56, 'microbench_runs': 4,
+    'performance_population': True, 'execution_requires_new_goal': True}
+W06_PLAN_SCHEMA = 'cec-namespace-w06-readiness-preparation-plan-v1'
+W06_REFS = REFS | {'w06_authority'}
+W06_READINESS_STATE = 'APPROVED_BUILD_FOR_W06_SUCCESSOR_READINESS'
+W06_READINESS_SCOPE = {'workload_id': 'W06',
+    'workload_schema': 'cec-a5-w06-readiness-workload-v2',
+    'purpose': 'READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION',
+    'modes': ['bft-control', 'cec'], 'kind': 'consensus_only',
+    'maximum_initializations': 4, 'performance_population': False}
+RECOVERY_PLAN_SCHEMA = 'cec-namespace-a4-recovery-preparation-plan-v1'
+RECOVERY_REFS = REFS | {'recovery_authority', 'recovery_declaration'}
+RECOVERY_STATE = 'APPROVED_BUILD_FOR_A4_SUCCESSOR_RECOVERY'
+RECOVERY_SCOPE = {'workload_id': 'NET_TESTS_RECOVERY',
+    'declaration_schema': 'cec-a4-successor-recovery-native-v1',
+    'modes': ['cec'], 'kind': 'real_wallet', 'maximum_initializations': 4,
+    'performance_population': False,
+    'test_images': [{'role': 'a4_successor_wallet_recovery',
+        'source': 'crates/cec-lab/examples/a4_successor_wallet_recovery.rs'}]}
+N02_READINESS_STATE = 'APPROVED_BUILD_FOR_N02_SUCCESSOR_READINESS'
+N02_READINESS_SCOPE = {'workload_id': 'N02',
+    'workload_schema': 'cec-ironwood-n02-positive-namespace-benchmark-v1',
+    'modes': ['cec'], 'kind': 'real_wallet', 'maximum_initializations': 2,
+    'performance_population': False,
+    'test_images': [
+        {'role': 'n02_test_only_malformed_pressure',
+         'source': 'crates/cec-node/examples/n02_malformed_pressure.rs',
+         'sidecar_schema': 'cec-n02-helper-runtime-image-v1'},
+        {'role': 'n02_test_only_invalid_proof_generator',
+         'source': 'crates/cec-crypto/examples/a4_malformed_proof.rs',
+         'sidecar_schema': 'cec-a4-malformed-proof-runtime-image-v1'}]}
 VALIDATION_REFS = {'freeze_route', 'freeze_adoption', 'guard_candidate'}
 VALIDATION_PUBLISHER = 'scripts/qualification/native-validation/publish.py'
 POSITIVE_BENCHMARK_SCHEMA = 'cec-ironwood-n02-positive-namespace-benchmark-v1'
@@ -58,7 +109,12 @@ POSITIVE_AUTHORITY_SCHEMA = 'cec-ironwood-n02-positive-source-authority-v1'
 POSITIVE_CONFIG_SCHEMA = 'cec-ironwood-n02-positive-config-v1'
 POSITIVE_HELPER_SCHEMA = 'cec-n02-helper-runtime-image-v1'
 POSITIVE_HELPER_ROLE = 'n02_test_only_malformed_pressure'
-POSITIVE_SOURCE_COUNT = 24
+POSITIVE_PROOF_SCHEMA = 'cec-a4-malformed-proof-runtime-image-v1'
+POSITIVE_PROOF_ROLE = 'n02_test_only_invalid_proof_generator'
+POSITIVE_SOURCE_COUNT = 27
+RECOVERY_CONTROLLER = 'crates/cec-lab/tests/a4_successor_recovery_native.py'
+RECOVERY_HELPER_ROLE = 'a4_successor_wallet_recovery'
+W06_CONTROLLER = 'crates/cec-lab/tests/a5_malformed_native.py'
 
 
 class Refused(Exception):
@@ -207,7 +263,9 @@ def plan_shape(p):
     positive = p.get('schema') == POSITIVE_PLAN_SCHEMA
     selected_w08 = is_w08(p)
     validation = is_validation(p)
-    fields(p, common | ({'n02'} if positive else set()) | ({'freeze_output'} if validation else set()))
+    fields(p, common | ({'n02'} if positive else set())
+           | ({'case'} if p.get('schema') == A5_MEASURED_PLAN_SCHEMA else set())
+           | ({'freeze_output'} if validation else set()))
     if positive:
         need(p['execution'] == POSITIVE_EXECUTION and p['kind'] == 'real_wallet', 'EXECUTION_KIND')
         need(p['mode'] == 'cec', 'MODE')
@@ -217,11 +275,21 @@ def plan_shape(p):
              'POSITIVE_SERVICE_RESOURCES')
     else:
         need(p['schema'] in ('cec-namespace-benchmark-preparation-plan-v1', W08_PLAN_SCHEMA,
-                            VALIDATION_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA), 'PLAN_SCHEMA')
+                            VALIDATION_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA,
+                            READINESS_PLAN_SCHEMA, W09_PLAN_SCHEMA,
+                            W06_PLAN_SCHEMA, A5_MEASURED_PLAN_SCHEMA,
+                            RECOVERY_PLAN_SCHEMA), 'PLAN_SCHEMA')
         need(p['execution'] in ('concurrent', 'sequential') and p['kind'] in ('real_wallet', 'consensus_only')
              and (p['execution'] != 'sequential' or p['kind'] == 'real_wallet'), 'EXECUTION_KIND')
         need(p['mode'] in ('cec', 'bft-control'), 'MODE')
         need(not selected_w08 or p['execution'] == 'concurrent', 'W08_CONCURRENT_REQUIRED')
+        if is_a5_measured(p):
+            need(p.get('case') in A5_CASES
+                 and (p['case'] not in A5_MEASURED_SCOPE['real_wallet_only']
+                      or p['kind'] == 'real_wallet')
+                 and (p['execution'] == 'sequential')
+                     == (p['case'] in A5_MEASURED_SCOPE['real_wallet_only']),
+                 'A5_MEASURED_CASE_SCOPE')
     for k in ('manifest_sha256', 'controller_sha256', 'self_sha256'):
         digest(p[k])
     need(type(p['run_id']) is str and re.fullmatch('[a-f0-9]{32}', p['run_id']), 'RUN_ID')
@@ -234,10 +302,35 @@ def plan_shape(p):
     dest = under(p['destination'], ROOT / '.local', True)
     out = under(p['prepared_output'], SUPPORT / 'evidence')
     need(dest != run.parent and dest.name not in ('runs', 'bin') and out.suffix == '.json', 'OUTPUT_SCOPE')
-    selected_refs = POSITIVE_REFS if positive else W08_REFS if selected_w08 else REFS
+    selected_refs = (POSITIVE_REFS if positive else W08_REFS if selected_w08 else
+                     W09_REFS if is_w09(p) else W06_REFS if is_w06(p) else
+                     RECOVERY_REFS if is_recovery(p) else REFS)
     if validation:
-        need(p['execution'] == 'concurrent' and p['kind'] == 'real_wallet' and p['mode'] == 'cec',
-             'VALIDATION_SMOKE_SCOPE')
+        if is_readiness(p):
+            need(p['execution'] == 'concurrent' and p['kind'] == 'consensus_only'
+                 and p['mode'] in READINESS_SCOPE['modes'], 'READINESS_PILOT_SCOPE')
+        elif is_w09_readiness(p):
+            need(p['execution'] == 'concurrent' and p['kind'] == W09_READINESS_SCOPE['kind']
+                 and p['mode'] in W09_READINESS_SCOPE['modes'], 'W09_READINESS_SCOPE')
+        elif is_a5_measured(p):
+            need(p['execution'] == 'concurrent' and p['kind'] in A5_MEASURED_SCOPE['kinds']
+                 and p['mode'] in A5_MEASURED_SCOPE['modes']
+                 or p['case'] in A5_MEASURED_SCOPE['real_wallet_only']
+                 and p['execution'] == 'sequential' and p['kind'] == 'real_wallet'
+                 and p['mode'] in A5_MEASURED_SCOPE['modes'], 'A5_MEASURED_SCOPE')
+        elif is_w06_readiness(p):
+            need(p['execution'] == 'concurrent' and p['kind'] == W06_READINESS_SCOPE['kind']
+                 and p['mode'] in W06_READINESS_SCOPE['modes'], 'W06_READINESS_SCOPE')
+        elif is_recovery(p):
+            need(p['execution'] == 'concurrent' and p['kind'] == RECOVERY_SCOPE['kind']
+                 and p['mode'] == 'cec', 'RECOVERY_SCOPE')
+        elif is_n02_readiness(p):
+            need(positive and p['execution'] == POSITIVE_EXECUTION
+                 and p['kind'] == 'real_wallet' and p['mode'] == 'cec',
+                 'N02_READINESS_SCOPE')
+        else:
+            need(p['execution'] == 'concurrent' and p['kind'] == 'real_wallet' and p['mode'] == 'cec',
+                 'VALIDATION_SMOKE_SCOPE')
         under(p['freeze_output'], SUPPORT / 'evidence')
         selected_refs = selected_refs | VALIDATION_REFS
     fields(p['references'], selected_refs)
@@ -245,6 +338,8 @@ def plan_shape(p):
         fields(v, {'path', 'sha256'})
         if validation and key == 'freeze_producer':
             need(v['path'] == str(ROOT / VALIDATION_PUBLISHER), 'VALIDATION_PUBLISHER_PATH')
+        elif is_recovery(p) and key in ('workload', 'recovery_declaration'):
+            under(v['path'], run / 'evidence')
         else:
             under(v['path'], SUPPORT / 'evidence')
         digest(v['sha256'])
@@ -255,11 +350,60 @@ def plan_shape(p):
 
 
 def is_validation(p):
-    return p.get('schema') in (VALIDATION_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA)
+    return p.get('schema') in (VALIDATION_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA,
+                               READINESS_PLAN_SCHEMA, POSITIVE_PLAN_SCHEMA, W09_PLAN_SCHEMA,
+                               W06_PLAN_SCHEMA, A5_MEASURED_PLAN_SCHEMA,
+                               RECOVERY_PLAN_SCHEMA)
+
+
+def is_readiness(p):
+    return p.get('schema') == READINESS_PLAN_SCHEMA
+
+
+def is_w09_readiness(p):
+    return p.get('schema') == W09_PLAN_SCHEMA
+
+
+def is_w09_measured(p):
+    return p.get('schema') == A5_MEASURED_PLAN_SCHEMA and p.get('case') == 'W09'
+
+
+def is_w09(p):
+    return is_w09_readiness(p) or is_w09_measured(p)
+
+
+def is_w06_readiness(p):
+    return p.get('schema') == W06_PLAN_SCHEMA
+
+
+def is_w06_measured(p):
+    return p.get('schema') == A5_MEASURED_PLAN_SCHEMA and p.get('case') == 'W06'
+
+
+def is_w06(p):
+    return is_w06_readiness(p) or is_w06_measured(p)
+
+
+def w06_purpose(p):
+    need(is_w06(p), 'W06_PLAN_PURPOSE')
+    return 'measured' if is_w06_measured(p) else 'readiness'
+
+
+def is_a5_measured(p):
+    return p.get('schema') == A5_MEASURED_PLAN_SCHEMA
+
+
+def is_recovery(p):
+    return p.get('schema') == RECOVERY_PLAN_SCHEMA
+
+
+def is_n02_readiness(p):
+    return p.get('schema') == POSITIVE_PLAN_SCHEMA
 
 
 def is_w08(p):
-    return p.get('schema') in (W08_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA)
+    return (p.get('schema') in (W08_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA)
+            or p.get('schema') == A5_MEASURED_PLAN_SCHEMA and p.get('case') == 'W08')
 
 
 def validate_initializer_plan(p, init_plan):
@@ -267,6 +411,45 @@ def validate_initializer_plan(p, init_plan):
          and init_plan['local'] == (W08_LOCAL if is_w08(p) else LOCAL)
          and (not is_w08(p) or type(init_plan['local']['collector_workers']) is int),
          'INITIALIZER_PLAN_JOIN')
+
+
+def validate_n02_preinitialization_workload(value):
+    """Repeat the standalone builder's exact public workload check."""
+    need(type(value) is dict and type(value.get('actions')) is list,
+         'N02_PREINITIALIZATION_WORKLOAD_SCHEMA')
+    if value.get('schema') == 'cec-closed-loop-workload-v0':
+        fields(value, {'schema', 'actions'})
+    elif value.get('schema') == 'cec-closed-loop-workload-v1':
+        fields(value, {'schema', 'actions', 'drain_seconds'})
+        need(type(value['drain_seconds']) is int
+             and not isinstance(value['drain_seconds'], bool)
+             and 1 <= value['drain_seconds'] <= 120,
+             'N02_PREINITIALIZATION_WORKLOAD_SCHEMA')
+    else:
+        raise Refused('N02_PREINITIALIZATION_WORKLOAD_SCHEMA')
+    actions = value['actions']
+    need(len(actions) == 3, 'N02_PREINITIALIZATION_EXACT_PAYMENT_RESPEND')
+    for index, action in enumerate(actions):
+        fields(action, {'sample', 'sender', 'recipient', 'amount', 'depends_on'})
+        need(type(action['amount']) is int and not isinstance(action['amount'], bool)
+             and 0 < action['amount'] <= 2**63 - 1,
+             'N02_PREINITIALIZATION_AMOUNT')
+        for role in ('sender', 'recipient'):
+            need(type(action[role]) is str
+                 and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', action[role]),
+                 'N02_PREINITIALIZATION_WALLET')
+        need(action['sender'] != action['recipient'],
+             'N02_PREINITIALIZATION_SELF_PAYMENT')
+        prior = action['depends_on']
+        need(prior is None or type(prior) is int and not isinstance(prior, bool)
+             and 0 <= prior < index, 'N02_PREINITIALIZATION_DEPENDENCY')
+    need([action['sample'] for action in actions]
+         == ['warmup', 'measured', 'measured']
+         and [action['depends_on'] for action in actions] == [None, None, 1]
+         and actions[2]['sender'] == actions[1]['recipient'],
+         'N02_PREINITIALIZATION_EXACT_PAYMENT_RESPEND')
+    return {'planned_actions': 3, 'warmup_actions': 1, 'measured_actions': 2,
+            'dependencies': [None, None, 1]}
 
 
 def freeze_argv(p):
@@ -294,10 +477,70 @@ def validation_publication(p, build, driver, network, refs):
     need(route.get('guard_candidate') == p['references']['guard_candidate']
          and network.get('guard_candidate_sha256') == p['references']['guard_candidate']['sha256'],
          'VALIDATION_GUARD_JOIN')
+    readiness = is_readiness(p)
+    n02_readiness = is_n02_readiness(p)
+    expected_state = (READINESS_STATE if readiness else
+                      N02_READINESS_STATE if n02_readiness else
+                      W09_READINESS_STATE if is_w09_readiness(p) else
+                      W06_READINESS_STATE if is_w06_readiness(p) else
+                      RECOVERY_STATE if is_recovery(p) else
+                      A5_MEASURED_STATE if is_a5_measured(p) else
+                      'APPROVED_BUILD_FOR_TWO_FRESH_SMOKES')
+    expected_scope = (READINESS_SCOPE if readiness else
+                      N02_READINESS_SCOPE if n02_readiness else
+                      W09_READINESS_SCOPE if is_w09_readiness(p) else
+                      W06_READINESS_SCOPE if is_w06_readiness(p) else
+                      RECOVERY_SCOPE if is_recovery(p) else
+                      A5_MEASURED_SCOPE if is_a5_measured(p) else None)
+    scope_key = ('recovery_scope' if is_recovery(p) else
+                 'campaign_scope' if is_a5_measured(p) else
+                 'readiness_scope' if expected_scope is not None else None)
     need(adoption.get('schema') == 'cec-current-source-artifact-adoption-v1'
-         and adoption.get('state') == 'APPROVED_BUILD_FOR_TWO_FRESH_SMOKES'
+         and adoption.get('state') == expected_state
          and adoption.get('native') == 'NOT_RUN' and adoption.get('requirements_promoted') == [],
          'VALIDATION_ARTIFACT_ADOPTION')
+    scope_keys = {'readiness_scope', 'recovery_scope', 'campaign_scope'}
+    need((adoption.get(scope_key) == expected_scope
+          and not (scope_keys - {scope_key}) & set(adoption)
+          if scope_key is not None else not scope_keys & set(adoption)),
+         'VALIDATION_READINESS_ADOPTION_SCOPE')
+    if expected_scope is not None:
+        scope = adoption[scope_key]
+        need(type(scope['maximum_initializations']) is int
+             and scope['performance_population'] is is_a5_measured(p),
+             'VALIDATION_READINESS_ADOPTION_SCOPE')
+    if readiness:
+        workload = parsed(refs['workload'])
+        need(workload.get('schema') == READINESS_SCOPE['workload_schema'], 'READINESS_WORKLOAD_SELECTION')
+    if is_w09_readiness(p):
+        workload = parsed(refs['workload'])
+        need(workload.get('schema') == W09_READINESS_SCOPE['workload_schema']
+             and workload.get('purpose') == 'READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION',
+             'W09_READINESS_WORKLOAD_SELECTION')
+    if is_w09_measured(p):
+        workload = parsed(refs['workload'])
+        need(workload.get('schema') == 'cec-a5-w09-measured-workload-v1'
+             and workload.get('purpose') == 'A5_MEASURED_POPULATION',
+             'W09_MEASURED_WORKLOAD_SELECTION')
+    if is_w06_readiness(p):
+        workload = parsed(refs['workload'])
+        need(workload.get('schema') == W06_READINESS_SCOPE['workload_schema']
+             and workload.get('purpose') == W06_READINESS_SCOPE['purpose'],
+             'W06_READINESS_WORKLOAD_SELECTION')
+    if is_w06_measured(p):
+        workload = parsed(refs['workload'])
+        need(workload.get('schema') == 'cec-a5-w06-measured-workload-v1'
+             and workload.get('purpose') ==
+                 'FUTURE_MEASURED_POPULATION_NOT_AUTHORIZED_IN_THIS_GOAL',
+             'W06_MEASURED_WORKLOAD_SELECTION')
+    if is_recovery(p):
+        declaration = parsed(refs['recovery_declaration'])
+        need(declaration.get('schema') == RECOVERY_SCOPE['declaration_schema'],
+             'RECOVERY_DECLARATION_SELECTION')
+    if n02_readiness:
+        need(p['n02']['schema'] == POSITIVE_CONFIG_SCHEMA
+             and expected_scope['workload_schema'] == POSITIVE_BENCHMARK_SCHEMA,
+             'N02_READINESS_WORKLOAD_SELECTION')
     case = 'w08' if is_w08(p) else 'w07'
     directory = Path(p['freeze_output']) / case
     need(all(Path(p['references'][name]['path']).parent == directory for name in
@@ -326,7 +569,8 @@ def positive_config(value):
          and integer(limits['drain_timeout_ms'], 1, 10000)
          and integer(limits['hold_ms'], limits['request_timeout_ms'], 120000)
          and integer(limits['overall_deadline_ms'],
-                     limits['request_timeout_ms']*12 + limits['drain_timeout_ms'], 300000)
+                     limits['request_timeout_ms']*(10 + 64 + 16 + 1)
+                     + limits['drain_timeout_ms'], 300000)
          and min(4, limits['max_per_peer'])*limits['max_frame'] <= 32*1024**2,
          'POSITIVE_LIMITS')
     resources = value['resources']
@@ -472,12 +716,111 @@ def positive_authority(p, build, driver, network, reads, runtime):
     observer = network.get('binaries', {}).get('helper')
     need(type(observer) is dict and set(observer) == {'path', 'sha256'}
          and observer['sha256'] != binary['sha256'], 'POSITIVE_OBSERVER_DISTINCT')
+    proof_sidecar_ref = reference(p['references']['n02_proof_sidecar'])
+    proof_sidecar = parsed(reads.read(path(proof_sidecar_ref['path']), 8*1024**2,
+                                      proof_sidecar_ref['sha256']))
+    fields(proof_sidecar, {'schema', 'state', 'source_commit', 'proof_source_sha256',
+                           'binary', 'build_freeze', 'network_freeze',
+                           'compile_source_commit', 'compile_proof_source_sha256',
+                           'compile_evidence'})
+    proof_source = 'crates/cec-crypto/examples/a4_malformed_proof.rs'
+    need(proof_sidecar['schema'] == POSITIVE_PROOF_SCHEMA
+         and proof_sidecar['state'] == 'REVIEWED_LOCAL_BUILD'
+         and proof_sidecar['source_commit'] == p['source_commit']
+         and type(proof_sidecar['compile_source_commit']) is str
+         and re.fullmatch('[a-f0-9]{40}', proof_sidecar['compile_source_commit'])
+         and proof_sidecar['proof_source_sha256'] == selected.get(proof_source)
+         and proof_sidecar['compile_proof_source_sha256'] == selected.get(proof_source),
+         'POSITIVE_PROOF_SOURCE')
+    need(proof_sidecar['build_freeze'] == p['references']['build_freeze']
+         and proof_sidecar['network_freeze'] == p['references']['network_freeze'],
+         'POSITIVE_PROOF_FREEZES')
+    proof_compile_ref = reference(proof_sidecar['compile_evidence'])
+    reads.read(under(proof_compile_ref['path'], SUPPORT/'evidence'), 8*1024**2,
+               proof_compile_ref['sha256'])
+    proof_binary = proof_sidecar['binary']; fields(proof_binary, {'path', 'sha256'})
+    proof_path = path(proof_binary['path'])
+    need(proof_path == Path(p['run'])/'bin/a4_malformed_proof'
+         and proof_path != helper_path, 'POSITIVE_PROOF_PATH')
+    proof_raw = reads.read(proof_path, 64*1024**2, digest(proof_binary['sha256']), True)
+    proof_fd = open_path(proof_path)
+    try:
+        metadata = os.fstat(proof_fd)
+        need(proof_raw.startswith(b'\x7fELF') and stat.S_IMODE(metadata.st_mode) == 0o500
+             and metadata.st_uid == os.getuid() and metadata.st_nlink == 1,
+             'POSITIVE_PROOF_IMAGE')
+    finally:
+        os.close(proof_fd)
     archive = {'path': build['source_archive'], 'sha256': build['source_archive_sha256']}
     return {'schema':POSITIVE_AUTHORITY_SCHEMA, 'source_commit':p['source_commit'],
             'build':p['references']['build_freeze'], 'source_archive':archive,
             'network':p['references']['network_freeze'], 'driver':p['references']['driver_freeze'],
             'source_sha256':selected, 'helper_image':{'role':POSITIVE_HELPER_ROLE,
-            **binary, 'sidecar':sidecar_ref, 'observer':observer}}
+            **binary, 'sidecar':sidecar_ref, 'observer':observer},
+            'proof_generator_image': {'role': POSITIVE_PROOF_ROLE, **proof_binary,
+                                      'sidecar': proof_sidecar_ref}}
+
+
+def positive_invalid_proof(p, authority, generated, descriptor, manifest, reads):
+    """Create and pin one test-only invalid-proof fixture before benchmark encoding."""
+    need(type(authority) is dict and set(authority) == {'schema', 'source_commit',
+         'build', 'source_archive', 'network', 'driver', 'source_sha256',
+         'helper_image', 'proof_generator_image'}, 'POSITIVE_PROOF_AUTHORITY_INPUT')
+    fee_text = descriptor.get('fixed_fee_atomic')
+    need(type(fee_text) is str and re.fullmatch('[1-9][0-9]{0,18}', fee_text),
+         'POSITIVE_PROOF_FEE')
+    fee = int(fee_text)
+    need(fee <= 2**63 - 1
+         and generated.get('config_hash_hex') == manifest.get('config_hash_hex')
+         and generated.get('profile_id_hex') == manifest.get('profile_id_hex')
+         and all(type(generated.get(name)) is str
+                 and re.fullmatch('[a-f0-9]{64}', generated[name])
+                 for name in ('network_id_hex', 'config_hash_hex', 'profile_id_hex',
+                              'genesis_root_hex')), 'POSITIVE_PROOF_CONTEXT')
+    directory = Path(p['run']) / 'evidence/native-n02'
+    need(not os.path.lexists(directory), 'POSITIVE_PROOF_OUTPUT_EXISTS')
+    mkdir(directory)
+    payment = directory / 'invalid-proof.bin'
+    report = directory / 'invalid-proof.json'
+    generator = path(authority['proof_generator_image']['path'])
+    argv = [str(generator), '--network-id-hex', generated['network_id_hex'],
+            '--config-hash-hex', generated['config_hash_hex'],
+            '--profile-id-hex', generated['profile_id_hex'],
+            '--accepted-root-hex', generated['genesis_root_hex'],
+            '--fee-atomic', fee_text, '--output', str(payment), '--report', str(report)]
+    try:
+        completed = subprocess.run(argv, cwd=ROOT, env={'LANG': 'C.UTF-8',
+            'RUST_BACKTRACE': '0'}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, timeout=120, check=False, start_new_session=True)
+    except (OSError, subprocess.SubprocessError):
+        raise Refused('POSITIVE_PROOF_GENERATOR_EXEC') from None
+    need(completed.returncode == 0 and completed.stdout == b'A4_MALFORMED_PROOF_PASS\n'
+         and completed.stderr == b'', 'POSITIVE_PROOF_GENERATOR_RESULT')
+    need(stat.S_IMODE(directory.stat().st_mode) == 0o700
+         and all(stat.S_IMODE(item.lstat().st_mode) == 0o600
+                 for item in (payment, report)), 'POSITIVE_PROOF_OUTPUT_MODE')
+    payment_raw = reads.read(payment, 9257, private=True)
+    report_raw = reads.read(report, 65536, private=True)
+    proof_sha = sha(payment_raw)
+    proof_report_sha = sha(report_raw)
+    proof_report = parsed(report_raw)
+    fields(proof_report, {'schema', 'status', 'classification', 'payment_bytes',
+        'payment_sha256', 'network_id_hex', 'config_hash_hex', 'profile_id_hex',
+        'accepted_root_hex', 'fee_atomic', 'private_material_persisted'})
+    need(len(payment_raw) == 9257
+         and proof_report == {'schema': 'cec-a4-malformed-proof-v1', 'status': 'PASS',
+             'classification': 'INVALID_PROOF', 'payment_bytes': 9257,
+             'payment_sha256': proof_sha,
+             'network_id_hex': generated['network_id_hex'],
+             'config_hash_hex': generated['config_hash_hex'],
+             'profile_id_hex': generated['profile_id_hex'],
+             'accepted_root_hex': generated['genesis_root_hex'],
+             'fee_atomic': fee, 'private_material_persisted': False},
+         'POSITIVE_PROOF_GENERATOR_BINDING')
+    return {**authority, 'invalid_proof': {
+        'payment': {'path': str(payment), 'sha256': proof_sha},
+        'report': {'path': str(report), 'sha256': proof_report_sha},
+        'accepted_root_hex': generated['genesis_root_hex'], 'fee_atomic': fee}}
 
 
 def positive_benchmark(sequential, config, authority):
@@ -493,6 +836,19 @@ def positive_benchmark(sequential, config, authority):
          'POSITIVE_AUTHORITY')
     return {'schema':POSITIVE_BENCHMARK_SCHEMA, 'sequential':sequential,
             'n02':config, 'source_authority':authority}
+
+
+def measured_benchmark_binding(p, plan_path, pin):
+    """Bind a future measured benchmark to its authenticated preparation plan."""
+    need(is_a5_measured(p), 'A5_MEASURED_BENCHMARK_SCOPE')
+    selected = under(str(plan_path), SUPPORT / 'evidence')
+    return {
+        'workload_id': p['case'],
+        'source_commit': p['source_commit'],
+        'purpose': 'A5_MEASURED_POPULATION',
+        'performance_population': True,
+        'measured_preparation_plan': {'path': str(selected), 'sha256': digest(pin)},
+    }
 
 
 def pristine(run, contract):
@@ -549,13 +905,22 @@ def mkdir(p):
         os.close(parent)
 
 
+def runtime_max_seconds(p):
+    if p.get('schema') == POSITIVE_PLAN_SCHEMA or is_w09(p):
+        return 900
+    if is_recovery(p) or is_w06_readiness(p):
+        return 600
+    return 1250
+
+
 def command(p, dest, input_raw, bench_raw):
     unit = 'cec-bench-concurrent-'+p['name']+'.service'
     argv = ['systemd-run', '--user', '--wait', '--pipe', '--collect', '--quiet', '--unit='+unit,
             '--working-directory='+str(ROOT), '--property=CPUAccounting=yes', '--property=MemoryAccounting=yes',
             '--property=IOAccounting=yes', '--property=MemoryMax=34359738368', '--property=MemorySwapMax=0',
             '--property=TasksMax=256', '--property=CPUQuota=1200%', '--property=CPUAffinity=0 1 2 3 4 5 6 7 8 9 10 11',
-            '--property=RuntimeMaxSec=1250', '--property=TimeoutStopSec=45', '--property=KillMode=control-group',
+            '--property=RuntimeMaxSec='+str(runtime_max_seconds(p)),
+            '--property=TimeoutStopSec=45', '--property=KillMode=control-group',
             '--property=SendSIGKILL=yes', '--setenv=CEC_LAB_REPOSITORY='+str(ROOT),
             '--setenv=RAYON_NUM_THREADS=2', '--setenv=GOMAXPROCS=1',
             str(dest/'bin/python'), '-I', '-B', str(ROOT/'scripts/ironwood-concurrent-namespace.py'),
@@ -580,11 +945,15 @@ def execute(plan_path, pin):
     zero_swap()
     reads = Reads()
     try:
-        raw_plan = reads.read(under(str(plan_path), SUPPORT/'evidence'), 65536, digest(pin))
+        selected_plan = under(str(plan_path), SUPPORT/'evidence')
+        raw_plan = reads.read(selected_plan, 65536, digest(pin))
         p = parsed(raw_plan); run, dest, output = plan_shape(p)
         need(not os.path.lexists(dest) and not os.path.lexists(output), 'FRESH_OUTPUT_REQUIRED')
         reads.read(Path(__file__).resolve(), 512*1024, p['self_sha256'])
-        refs = {k: reads.read(path(v['path']), 4*1024**2, v['sha256']) for k, v in p['references'].items()}
+        refs = {k: reads.read(path(v['path']), 4*1024**2, v['sha256'],
+                              private=is_recovery(p)
+                                  and k in ('workload', 'recovery_declaration'))
+                for k, v in p['references'].items()}
         build, driver, network, workload, init_plan = [parsed(refs[k]) for k in
             ('build_freeze', 'driver_freeze', 'network_freeze', 'workload', 'initializer_plan')]
         image_layout(p, build, driver, network)
@@ -602,7 +971,20 @@ def execute(plan_path, pin):
         # here. This is not proof that arbitrary exit0 Python performed a review.
         K, contract = load_runtime(reads, p)
         S, B, V = K.S, K.B, K.V
-        if p['execution'] in ('sequential', POSITIVE_EXECUTION):
+        w09 = K.successor_module(K.W09_CONTROLLER, build['source_files']) if is_w09(p) else None
+        w06 = K.successor_module(W06_CONTROLLER, build['source_files']) if is_w06(p) else None
+        recovery = K.successor_module(RECOVERY_CONTROLLER, build['source_files']) if is_recovery(p) else None
+        if w09 is not None:
+            B.validate_driver_build(driver); schedule = w09.validate_workload(workload)
+        elif w06 is not None:
+            B.validate_driver_build(driver)
+            w06.workload(workload, allow_measured=is_w06_measured(p))
+            schedule = {'schema': 'cec-concurrent-load-plan-v3'}
+        elif recovery is not None:
+            B.validate_driver_build(driver); schedule = B.validate_workload(workload)
+        elif p['execution'] in ('sequential', POSITIVE_EXECUTION):
+            if p['execution'] == POSITIVE_EXECUTION:
+                validate_n02_preinitialization_workload(workload)
             V.validate_driver_build(driver, B); schedule = V.validate_workload(workload)
         else:
             B.validate_driver_build(driver); schedule = B.validate_workload(workload)
@@ -665,10 +1047,72 @@ def execute(plan_path, pin):
             reads.read(run/'bin/cec-scenarios.py', 8*1024**2, scenario_sha, True)
             run_view = types.SimpleNamespace(path=run, manifest=manifest,
                 binary=lambda role: str(run/manifest['binaries'][role]['file']))
+            qualified_freezes = None
             if p['execution'] in ('sequential', POSITIVE_EXECUTION):
                 V.load_freezes(args, run_view, B)
             else:
-                B.load_freezes(args, run_view, schedule['schema'])
+                loaded_freezes = B.load_freezes(args, run_view,
+                    'cec-concurrent-load-plan-v1' if w09 is not None else schedule['schema'])
+                if any(module is not None for module in (w09, w06, recovery)):
+                    need(type(loaded_freezes) is tuple and len(loaded_freezes) == 2,
+                         'SUCCESSOR_FREEZE_BINDING')
+                    _, qualified_freezes = loaded_freezes
+                if w09 is not None:
+                    authority_value = parsed(refs['w09_authority'])
+                    w09.authority(authority_value, {'input': {'build_freeze': p['references']['build_freeze']}},
+                                  qualified_freezes, B, w09.workload_purpose(workload))
+                    need(authority_value['source_commit'] == p['source_commit'] == manifest['code_commit'],
+                         'W09_AUTHORITY_RUN_SOURCE_JOIN')
+                if w06 is not None:
+                    authority_value = parsed(refs['w06_authority'])
+                    w06.validate_authority(authority_value,
+                        {'input': {'build_freeze': p['references']['build_freeze']}},
+                        qualified_freezes, B, run_view, purpose=w06_purpose(p))
+                    need(authority_value['source_commit'] == p['source_commit'] == manifest['code_commit'],
+                         'W06_AUTHORITY_RUN_SOURCE_JOIN')
+                if recovery is not None:
+                    declaration = recovery.shape(parsed(refs['recovery_declaration']))
+                    authority_value = parsed(refs['recovery_authority'])
+                    need(declaration['authority'] == p['references']['recovery_authority']
+                         and declaration['run_id'] == p['run_id']
+                         and declaration['manifest_sha256'] == p['manifest_sha256']
+                         and declaration['wallet_binary_sha256']
+                             == manifest['binaries']['wallet']['sha256'],
+                         'RECOVERY_DECLARATION_RUN_BINDING')
+                    for key in ('sender_config', 'recipient_config'):
+                        reference = declaration[key]
+                        config_path = path(reference['path'])
+                        try:
+                            relative = str(config_path.relative_to(run))
+                        except ValueError:
+                            raise Refused('RECOVERY_CONFIG_SCOPE') from None
+                        need(manifest['immutable_files_sha256'].get(relative)
+                             == reference['sha256'], 'RECOVERY_CONFIG_IMMUTABLE_BINDING')
+                        reads.read(config_path, 65536, reference['sha256'], private=True)
+                    payment = declaration['payment_request']
+                    payment_path = under(payment['path'], run / 'evidence')
+                    payment_raw = reads.read(payment_path, 65536, payment['sha256'], private=True)
+                    payment_value = parsed(payment_raw)
+                    need(type(payment_value) is dict and set(payment_value) == {'address', 'amount'}
+                         and type(payment_value['address']) is str
+                         and 1 <= len(payment_value['address']) <= 2048
+                         and payment_value['amount'] == 40,
+                         'RECOVERY_PAYMENT_REQUEST')
+                    need(authority_value.get('source_commit') == p['source_commit']
+                         == manifest['code_commit'], 'RECOVERY_AUTHORITY_RUN_SOURCE_JOIN')
+                    helper_paths = recovery.validate_authority(authority_value,
+                        {'input': {'build_freeze': p['references']['build_freeze']}},
+                        qualified_freezes, B)
+                    helper_record = authority_value['roles'][RECOVERY_HELPER_ROLE]
+                    helper_raw = reads.read(helper_paths[RECOVERY_HELPER_ROLE],
+                        512*1024**2, helper_record['sha256'])
+                    helper_target = run / 'bin' / RECOVERY_HELPER_ROLE
+                    create(helper_target, helper_raw, 0o500)
+                    recovery.validate_authority(authority_value,
+                        {'input': {'build_freeze': p['references']['build_freeze']}},
+                        qualified_freezes, B, run_view)
+                    need(authority_value['source_commit'] == p['source_commit']
+                         == manifest['code_commit'], 'RECOVERY_AUTHORITY_RUN_SOURCE_JOIN')
             context = {'run_id':p['run_id'], 'manifest_sha256':p['manifest_sha256'],
                 'generated_public_sha256':manifest['immutable_files_sha256']['generated-public.json'],
                 'config_sha256':manifest['config_hash_hex'], 'engine_genesis_sha256':manifest['engine_genesis_sha256'], 'mode':p['mode']}
@@ -697,12 +1141,27 @@ def execute(plan_path, pin):
             if workload.get('schema') == 'cec-w07-workload-v1':
                 need(p['execution'] == 'concurrent', 'W07_CONCURRENT_REQUIRED')
                 bench.update(schema=K.W07_SCHEMA, workload_id='W07')
+            if w09 is not None:
+                bench.update(schema=K.W09_SCHEMA, workload_id='W09',
+                             w09_authority=p['references']['w09_authority'])
+            if w06 is not None:
+                bench.update(schema=K.W06_SCHEMA, workload_id='W06',
+                             w06_authority=p['references']['w06_authority'])
+            if recovery is not None:
+                bench.update(schema=K.RECOVERY_SCHEMA, workload_id='NET_TESTS_RECOVERY',
+                             a4_recovery=declaration)
             if selected_w08:
                 bench.update(schema=K.W08_SCHEMA, workload_id='W08', w08_node_build=p['references']['w08_node_build'])
+            if is_a5_measured(p):
+                # validation_publication above has already authenticated the
+                # measured adoption and its performance-population scope.
+                bench.update(measured_benchmark_binding(p, selected_plan, pin))
             if p['execution'] in ('sequential', POSITIVE_EXECUTION):
                 bench.update(schema='cec-ironwood-sequential-namespace-benchmark-v1', execution='sequential')
             if p['execution'] == POSITIVE_EXECUTION:
                 authority = positive_authority(p, build, driver, network, reads, K)
+                authority = positive_invalid_proof(
+                    p, authority, generated, descriptor, manifest, reads)
                 bench = positive_benchmark(bench, p['n02'], authority)
             input_raw, bench_raw = S.encoded(value), S.encoded(bench)
             if p['execution'] == POSITIVE_EXECUTION:

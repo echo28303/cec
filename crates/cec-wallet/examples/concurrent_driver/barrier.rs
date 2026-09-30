@@ -4,9 +4,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
 
-const SCHEMA: &str = "cec-w07-driver-barrier-v1";
-const ARRIVAL_NS: u64 = 30_000_000_000;
-const CUTOFF_NS: u64 = 150_000_000_000;
+const W07_SCHEMA: &str = "cec-w07-driver-barrier-v1";
+const W06_SCHEMA: &str = "cec-w06-driver-barrier-v1";
+#[cfg(test)]
+const SCHEMA: &str = W07_SCHEMA;
 const MAX_FRAME: usize = 4096;
 const MAX_READY: usize = 64 * 1024;
 
@@ -35,23 +36,44 @@ fn digest(value: &str) -> bool {
 }
 
 impl BarrierPlan {
+    pub(super) fn is_w06(&self) -> bool {
+        self.schema == W06_SCHEMA
+    }
+
     pub(super) fn validate(&self, plan: &ConcurrentPlan) -> Result<()> {
-        require(
-            self.schema == SCHEMA
-                && plan.is_v3()
-                && plan.measured_actions == 6
-                && plan.arrival_interval_ms == 5000
-                && plan.offered_interval_ms == Some(30_000)
-                && plan.drain_seconds == 120
-                && self.socket_path.is_absolute()
-                && !self.socket_path.as_os_str().as_bytes().contains(&0)
-                && self.socket_path.as_os_str().as_bytes().len() < 108
-                && (1..=i32::MAX as u32).contains(&self.supervisor_pid)
-                && self.supervisor_start_ticks > 0
-                && digest(&self.supervisor_executable_sha256)
-                && (1..=300).contains(&self.hold_timeout_seconds),
-            "W07_BARRIER_PLAN",
-        )
+        let common = plan.is_v3()
+            && self.socket_path.is_absolute()
+            && !self.socket_path.as_os_str().as_bytes().contains(&0)
+            && self.socket_path.as_os_str().as_bytes().len() < 108
+            && (1..=i32::MAX as u32).contains(&self.supervisor_pid)
+            && self.supervisor_start_ticks > 0
+            && digest(&self.supervisor_executable_sha256);
+        let w07 = self.schema == W07_SCHEMA
+            && plan.measured_actions == 6
+            && plan.arrival_interval_ms == 5000
+            && plan.offered_interval_ms == Some(30_000)
+            && plan.drain_seconds == 120
+            && (1..=300).contains(&self.hold_timeout_seconds);
+        let w06 = self.schema == W06_SCHEMA
+            && matches!(
+                (
+                    plan.measured_actions,
+                    plan.arrival_interval_ms,
+                    plan.offered_interval_ms,
+                    plan.drain_seconds,
+                    self.hold_timeout_seconds,
+                ),
+                (2, 5000, Some(10_000), 120, 180) | (60, 2000, Some(120_000), 120, 300)
+            );
+        require(common && (w07 || w06), "W07_BARRIER_PLAN")
+    }
+
+    fn schema(&self) -> &'static str {
+        if self.is_w06() {
+            W06_SCHEMA
+        } else {
+            W07_SCHEMA
+        }
     }
 }
 
@@ -218,6 +240,8 @@ fn decide(
     bridge: &ClockBridge,
     received_monotonic_ns: u64,
     received_relative_ns: u64,
+    barrier: &BarrierPlan,
+    plan: &ConcurrentPlan,
 ) -> Result<Release> {
     require(raw.len() <= MAX_FRAME, "W07_FRAME_BOUND")?;
     let command: Command = checked(serde_json::from_slice(raw), "W07_COMMAND_ENCODING")?;
@@ -233,7 +257,7 @@ fn decide(
         } => (schema, ready_sha256),
     };
     require(
-        schema == SCHEMA && binding == ready_sha256,
+        schema == barrier.schema() && binding == ready_sha256,
         "W07_RELEASE_BINDING",
     )?;
     let Command::Release {
@@ -252,14 +276,26 @@ fn decide(
                     .ok_or(Failure("W07_CLOCK_RANGE"))?,
         "W07_RELEASE_TIME",
     )?;
-    let end = start
-        .checked_add(ARRIVAL_NS)
+    let arrival_ns = plan
+        .offered_interval_ms
+        .and_then(|value| value.checked_mul(1_000_000))
         .ok_or(Failure("W07_CLOCK_RANGE"))?;
-    let cutoff = start
-        .checked_add(CUTOFF_NS)
+    let drain_ns = plan
+        .drain_seconds
+        .checked_mul(1_000_000_000)
+        .ok_or(Failure("W07_CLOCK_RANGE"))?;
+    let end = start
+        .checked_add(arrival_ns)
+        .ok_or(Failure("W07_CLOCK_RANGE"))?;
+    let cutoff = end
+        .checked_add(drain_ns)
         .ok_or(Failure("W07_CLOCK_RANGE"))?;
     Ok(Release {
-        schema: "cec-w07-driver-release-v1",
+        schema: if barrier.is_w06() {
+            "cec-w06-driver-release-v1"
+        } else {
+            "cec-w07-driver-release-v1"
+        },
         ready_sha256: ready_sha256.into(),
         start_monotonic_ns: start,
         arrival_end_monotonic_ns: end,
@@ -425,7 +461,7 @@ pub(super) fn hold(
         prepared_count,
         mode_name(run.genesis.ledger().descriptor().mode()),
     )?;
-    let ready = json!({"schema":"cec-w07-driver-ready-v1","state":"HELD",
+    let ready = json!({"schema":if plan.is_w06() {"cec-w06-driver-ready-v1"} else {"cec-w07-driver-ready-v1"},"state":"HELD",
         "run_id":run.plan.run_id,"run_manifest_sha256":run.plan.run_manifest_sha256,
         "concurrent_plan_sha256":plan_sha256,"kind":concurrent.kind,
         "mode":mode_name(run.genesis.ledger().descriptor().mode()),"driver":driver,
@@ -438,7 +474,10 @@ pub(super) fn hold(
             "module":sha(include_bytes!("mod.rs")),"records":sha(include_bytes!("records.rs")),
             "workers":sha(include_bytes!("workers.rs")),"barrier":sha(include_bytes!("barrier.rs"))},
         "held_at_relative_ns":ns(origin),"hold_deadline_relative_ns":deadline,
-        "offered_interval_ns":ARRIVAL_NS,"drain_ns":DRAIN_NS,"cutoff_offset_ns":CUTOFF_NS});
+        "offered_interval_ns":concurrent.offered_interval_ms.ok_or(Failure("W07_CLOCK_RANGE"))? * 1_000_000,
+        "drain_ns":concurrent.drain_seconds * 1_000_000_000,
+        "cutoff_offset_ns":concurrent.offered_interval_ms.ok_or(Failure("W07_CLOCK_RANGE"))? * 1_000_000
+            + concurrent.drain_seconds * 1_000_000_000});
     check_deadline(origin, deadline)?;
     let ready_sha256 = create_ready(&writer.directory, &ready)?;
     let mut stream = loop {
@@ -452,16 +491,35 @@ pub(super) fn hold(
     };
     authenticate(&stream, plan, &driver)?;
     let mut notice = checked(
-        serde_json::to_vec(&json!({"schema":"cec-w07-driver-ready-notice-v1",
-        "ready_sha256":ready_sha256})),
+        serde_json::to_vec(&json!({"schema":if plan.is_w06() {
+            "cec-w06-driver-ready-notice-v1"
+        } else {
+            "cec-w07-driver-ready-notice-v1"
+        }, "ready_sha256":ready_sha256})),
         "W07_READY_ENCODING",
     )?;
     notice.push(b'\n');
     let raw = exchange(&mut stream, &notice, origin, deadline)?;
     authenticate(&stream, plan, &driver)?;
     check_deadline(origin, deadline)?;
-    let release = decide(&raw, &ready_sha256, bridge, monotonic_ns()?, ns(origin))?;
-    save_json(&writer.directory, "w07-release.json", &release)?;
+    let release = decide(
+        &raw,
+        &ready_sha256,
+        bridge,
+        monotonic_ns()?,
+        ns(origin),
+        plan,
+        concurrent,
+    )?;
+    save_json(
+        &writer.directory,
+        if plan.is_w06() {
+            "w06-release.json"
+        } else {
+            "w07-release.json"
+        },
+        &release,
+    )?;
     Ok(release)
 }
 

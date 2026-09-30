@@ -267,11 +267,29 @@ class CpuAndDriverRoleBinding(unittest.TestCase):
         self.assertIs(adapter.wallet_launch, supervisor.launches[0])
         self.assertFalse(supervisor.inside)
 
+    def test_prepare_rejects_actions_after_the_required_respend(self):
+        adapter = object.__new__(A.PositiveLifecycleAdapter)
+        adapter.state = "NEW"
+        workload = {"actions": [
+            {"sample": "warmup", "depends_on": None},
+            {"sample": "measured", "depends_on": None},
+            {"sample": "measured", "depends_on": 1},
+            {"sample": "measured", "depends_on": None},
+        ]}
+        raw = encoded(workload)
+        adapter._runtime = mock.Mock(return_value={
+            "workload": "/public/workload.json", "workload_sha256": digest(raw)})
+        adapter.V = types.SimpleNamespace(validate_workload=mock.Mock(return_value={}))
+        run = types.SimpleNamespace(processes=lambda: [])
+        with mock.patch.object(A, "stable_bytes", return_value=raw):
+            with self.assertRaisesRegex(A.Failure, "POSITIVE_EXACT_PAYMENT_RESPEND_WORKLOAD"):
+                adapter.prepare(run, object(), object(), time.monotonic_ns() + 1_000_000_000)
+
     def test_wallet_child_is_tagged_driver_before_observation(self):
         with tempfile.TemporaryDirectory(prefix="cec-positive-driver-public-") as directory:
             directory = Path(directory)
             (directory / "private").mkdir()
-            helper, child = object(), types.SimpleNamespace(
+            helper, child = types.SimpleNamespace(poll=lambda: None), types.SimpleNamespace(
                 cec_launch={"schema": "cec-retained-namespace-launch-v1"}, returncode=0,
                 cec_cleanup={"live_members_after": [], "errors": [],
                              "forced_termination": False})
@@ -284,15 +302,25 @@ class CpuAndDriverRoleBinding(unittest.TestCase):
                 {"sample": "warmup", "depends_on": None},
                 {"sample": "measured", "depends_on": None, "outcome": "PASS",
                  "tx_id_hex": "12" * 32, "checkpoint": {"height": 3, "verified_tip_height": 4},
-                 "offsets_ns": {"dependent_input_consumption_verified": None}},
+                 "offsets_ns": {"dependent_input_consumption_verified": None,
+                                "native_recipient_verified": 50},
+                 "commands": [{"command": "send",
+                     "offsets_ns": {"submit_request_started": 20}}]},
                 {"sample": "measured", "depends_on": 1, "outcome": "PASS",
                  "tx_id_hex": "34" * 32, "checkpoint": {"height": 5, "verified_tip_height": 5},
-                 "offsets_ns": {"dependent_input_consumption_verified": 1}},
+                 "offsets_ns": {"dependent_input_consumption_verified": 1,
+                                "native_recipient_verified": 100},
+                 "commands": [{"command": "send",
+                     "offsets_ns": {"submit_request_started": 80}}]},
             ]}
+            (directory / "private/n02-helper.stdout").write_text(
+                "N02_PRESSURE_ACTIVE elapsed_ns=1\n")
 
             @contextlib.contextmanager
             def retained_driver_child(_common, _argv, _out, _err, **kwargs):
                 self.assertIs(kwargs["launch_context"], adapter.wallet_launch)
+                (directory / "driver").mkdir()
+                (directory / "driver/trace.json").write_text("{}")
                 yield child
 
             adapter = object.__new__(A.PositiveLifecycleAdapter)

@@ -17,7 +17,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-LIFECYCLE_SHA256 = 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8'
+LIFECYCLE_SHA256 = 'f5fdff4c0acba775b8b5bd7af0fb022416b262d72a33b2778bb55910d0074345'
 
 
 def lifecycle():

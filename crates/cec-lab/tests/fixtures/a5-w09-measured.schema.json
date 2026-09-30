@@ -1,0 +1,384 @@
+{
+  "$defs": {
+    "count": {
+      "maximum": 4,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "id": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "ns": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "nullable_ns": {
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "actions": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "branch": {
+            "enum": [
+              "a",
+              "b"
+            ]
+          },
+          "checkpoint_api_height": {
+            "$ref": "#/$defs/nullable_ns"
+          },
+          "checkpoint_api_observed_ns": {
+            "$ref": "#/$defs/nullable_ns"
+          },
+          "checkpoint_verified_ns": {
+            "$ref": "#/$defs/nullable_ns"
+          },
+          "deadline_ns": {
+            "$ref": "#/$defs/ns"
+          },
+          "first_submission_ns": {
+            "$ref": "#/$defs/ns"
+          },
+          "group": {
+            "enum": [
+              "g01",
+              "g02"
+            ]
+          },
+          "independently_committed": {
+            "type": "boolean"
+          },
+          "index": {
+            "maximum": 4,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "outcome": {
+            "enum": [
+              "PENDING_UNKNOWN",
+              "STALLED_UNRESOLVED",
+              "CHECKPOINT_CANDIDATE_REPLAY_REQUIRED",
+              "LATE_CHECKPOINT_CANDIDATE_REPLAY_REQUIRED"
+            ]
+          },
+          "preparation_offsets_ns": {
+            "additionalProperties": {
+              "$ref": "#/$defs/nullable_ns"
+            },
+            "maxProperties": 17,
+            "minProperties": 17,
+            "propertyNames": {
+              "enum": [
+                "wallet_prepare_started",
+                "wallet_inputs_and_witnesses_ready",
+                "wallet_native_build_returned",
+                "wallet_local_verification_started",
+                "wallet_local_verification_complete",
+                "wallet_journal_sync_started",
+                "wallet_journal_sync_complete",
+                "wallet_pending_inputs_installed",
+                "wallet_prepare_complete",
+                "native_build_started",
+                "native_unsigned_started",
+                "native_unsigned_complete",
+                "native_proof_started",
+                "native_proof_complete",
+                "native_authorization_started",
+                "native_authorization_complete",
+                "native_build_complete"
+              ]
+            },
+            "type": "object"
+          },
+          "recipient_respend_ready_ns": {
+            "$ref": "#/$defs/nullable_ns"
+          },
+          "recipient_verification_complete_ns": {
+            "$ref": "#/$defs/nullable_ns"
+          },
+          "recipient_verification_started_ns": {
+            "$ref": "#/$defs/nullable_ns"
+          },
+          "scheduled_ns": {
+            "$ref": "#/$defs/ns"
+          },
+          "timing_censor_reason": {
+            "enum": [
+              null,
+              "CEC_NO_QUORUM",
+              "BFT_CONFLICT_LOSER",
+              "AFTER_ACTION_DEADLINE",
+              "AFTER_OBSERVATION_CUTOFF"
+            ]
+          },
+          "tx_id_hex": {
+            "$ref": "#/$defs/id"
+          },
+          "verified_height": {
+            "$ref": "#/$defs/nullable_ns"
+          },
+          "verified_outcome": {
+            "enum": [
+              "CHECKPOINT_FINAL",
+              "STALLED_UNRESOLVED",
+              "CONFLICT_LOSER_RETAINED"
+            ]
+          },
+          "wallet_value": {
+            "additionalProperties": false,
+            "properties": {
+              "pending_journal_retained_before_scan": {
+                "const": true
+              },
+              "recipient_declared_value_matches": {
+                "const": true
+              },
+              "recipient_spendable_again": {
+                "type": "boolean"
+              },
+              "retained_noncheckpointed_operation": {
+                "type": "boolean"
+              },
+              "sender_value_consistent_with_signed_state": {
+                "const": true
+              },
+              "signed_history_scan": {
+                "const": true
+              },
+              "unresolved_input_still_locked": {
+                "type": "boolean"
+              },
+              "verified_conflict": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "recipient_declared_value_matches",
+              "sender_value_consistent_with_signed_state",
+              "recipient_spendable_again",
+              "pending_journal_retained_before_scan",
+              "signed_history_scan",
+              "unresolved_input_still_locked",
+              "verified_conflict",
+              "retained_noncheckpointed_operation"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "index",
+          "group",
+          "branch",
+          "scheduled_ns",
+          "deadline_ns",
+          "tx_id_hex",
+          "outcome",
+          "verified_outcome",
+          "first_submission_ns",
+          "checkpoint_api_observed_ns",
+          "checkpoint_api_height",
+          "independently_committed",
+          "verified_height",
+          "wallet_value",
+          "preparation_offsets_ns",
+          "checkpoint_verified_ns",
+          "recipient_verification_started_ns",
+          "recipient_verification_complete_ns",
+          "recipient_respend_ready_ns",
+          "timing_censor_reason"
+        ],
+        "type": "object"
+      },
+      "maxItems": 4,
+      "minItems": 4,
+      "type": "array"
+    },
+    "clocks": {
+      "additionalProperties": false,
+      "properties": {
+        "driver": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "proof": {
+          "maxLength": 256,
+          "type": "string"
+        }
+      },
+      "required": [
+        "driver",
+        "proof"
+      ],
+      "type": "object"
+    },
+    "group_release_skew_ns": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "actual_skew_ns": {
+            "$ref": "#/$defs/ns"
+          },
+          "group": {
+            "enum": [
+              "g01",
+              "g02"
+            ]
+          },
+          "scheduled_ns": {
+            "$ref": "#/$defs/ns"
+          }
+        },
+        "required": [
+          "group",
+          "scheduled_ns",
+          "actual_skew_ns"
+        ],
+        "type": "object"
+      },
+      "maxItems": 2,
+      "minItems": 2,
+      "type": "array"
+    },
+    "kind": {
+      "enum": [
+        "real_wallet",
+        "consensus_only"
+      ]
+    },
+    "measured_actions": {
+      "const": 4
+    },
+    "mode": {
+      "enum": [
+        "cec",
+        "bft-control"
+      ]
+    },
+    "orthogonal_counts": {
+      "additionalProperties": false,
+      "properties": {
+        "checkpoint_candidates": {
+          "$ref": "#/$defs/count"
+        },
+        "checkpoint_final": {
+          "$ref": "#/$defs/count"
+        },
+        "conflicted": {
+          "$ref": "#/$defs/count"
+        },
+        "offered": {
+          "const": 4
+        },
+        "prepared": {
+          "const": 4
+        },
+        "receipt_final": {
+          "$ref": "#/$defs/count"
+        },
+        "rejected": {
+          "$ref": "#/$defs/count"
+        },
+        "reserved": {
+          "$ref": "#/$defs/count"
+        },
+        "retained_noncommitted": {
+          "$ref": "#/$defs/count"
+        },
+        "spendable_again": {
+          "$ref": "#/$defs/count"
+        },
+        "stalled": {
+          "$ref": "#/$defs/count"
+        },
+        "still_pending": {
+          "$ref": "#/$defs/count"
+        },
+        "submitted": {
+          "const": 4
+        },
+        "timed_out": {
+          "$ref": "#/$defs/count"
+        },
+        "unknown": {
+          "$ref": "#/$defs/count"
+        }
+      },
+      "required": [
+        "offered",
+        "prepared",
+        "submitted",
+        "still_pending",
+        "checkpoint_candidates",
+        "stalled",
+        "timed_out",
+        "rejected",
+        "reserved",
+        "receipt_final",
+        "checkpoint_final",
+        "spendable_again",
+        "unknown",
+        "conflicted",
+        "retained_noncommitted"
+      ],
+      "type": "object"
+    },
+    "planned_actions": {
+      "const": 5
+    },
+    "purpose": {
+      "const": "A5_MEASURED_POPULATION"
+    },
+    "run_id": {
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    },
+    "schema": {
+      "const": "cec-a5-w09-measured-observations-v1"
+    },
+    "scope": {
+      "maxLength": 512,
+      "type": "string"
+    },
+    "signed_stopped_oracle": {
+      "type": "object"
+    },
+    "status": {
+      "const": "PASS"
+    },
+    "warmup_actions": {
+      "const": 1
+    }
+  },
+  "required": [
+    "schema",
+    "status",
+    "purpose",
+    "run_id",
+    "mode",
+    "kind",
+    "planned_actions",
+    "warmup_actions",
+    "measured_actions",
+    "group_release_skew_ns",
+    "actions",
+    "orthogonal_counts",
+    "signed_stopped_oracle",
+    "clocks",
+    "scope"
+  ],
+  "title": "CEC W09 predeclared measured conflict observations",
+  "type": "object"
+}

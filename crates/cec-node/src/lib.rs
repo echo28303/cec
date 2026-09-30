@@ -395,6 +395,16 @@ impl Node {
                     return Err(Code::LocalAuthRequired);
                 }
                 let mut value = self.metrics.snapshot();
+                let work_pool = work::snapshot(&self.workers)?;
+                value["verification_work_pool"] = json!({
+                    "schema":"cec-node-verification-work-pool-v1",
+                    "scope":"bounded blocking proof and durable work submitted by this node; active, active_peak, and available are sampled independently; excludes the writer verification gate",
+                    "active":work_pool.active,
+                    "active_peak":work_pool.active_peak,
+                    "available":work_pool.available,
+                    "limit":work_pool.limit,
+                    "admission_refused":work_pool.admission_refused,
+                });
                 let network = self.network.counters();
                 value["transport"] = json!({"logical_frame_bytes_sent":network.bytes_sent,"logical_frame_bytes_received":network.bytes_received,"rejected":network.rejected,"scope":"CEC frame attempts; excludes native engine,TCP,Noise,Yamux"});
                 value["network_admission"] = json!({

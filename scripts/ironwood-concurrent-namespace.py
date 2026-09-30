@@ -32,9 +32,9 @@ PINS = {
     'cec-sequential-drain.py': '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321',
     'cec-bench-sequential.py': '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134',
     'cec-benchmark-summary.py': '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f',
-    'cec-bench-concurrent.py': '72e24dd948fc21fa934f3aab7e4a2028f7169f34a6d1f9c70b66b2dd8ccc6639',
+    'cec-bench-concurrent.py': 'f33ee51ddc9d116aed2e1976a712318de9701b81c24b3649c5f91cdfd14fc56d',
     'cec-benchmark-outage.py': '3e1faf1093d9f8172b0ba3cbc7bb8776c563630fa19dc08e8fa28e8c831fbbb6',
-    'cec-bench-closed-loop.py': 'c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8',
+    'cec-bench-closed-loop.py': 'f5fdff4c0acba775b8b5bd7af0fb022416b262d72a33b2778bb55910d0074345',
     'cec-bench-storage.py': '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7',
     'cec-bench-network.py': '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec',
     'cec-bench-network-producer.py': '669f5fe523b629f80f1a884c3b14bfbd4b053a879fd1c0506e5ad11c70b6d67a',
@@ -54,9 +54,23 @@ POSITIVE_CONTROLLER = 'crates/cec-lab/tests/ironwood_n02_native.py'
 POSITIVE_ADAPTER = 'crates/cec-lab/tests/ironwood_n02_positive_adapter.py'
 POSITIVE_BUILDER = 'scripts/cec-n02-positive-inputs.py'
 POSITIVE_HELPER_SOURCE = 'crates/cec-node/examples/n02_malformed_pressure.rs'
+POSITIVE_PROOF_SOURCE = 'crates/cec-crypto/examples/a4_malformed_proof.rs'
 POSITIVE_AUTHORITY_SHA256 = None
 W07_SCHEMA = 'cec-ironwood-w07-namespace-benchmark-v1'
 W08_SCHEMA = 'cec-ironwood-w08-namespace-benchmark-v1'
+W09_SCHEMA = 'cec-ironwood-w09-successor-namespace-benchmark-v1'
+W06_SCHEMA = 'cec-ironwood-w06-successor-namespace-benchmark-v1'
+RECOVERY_SCHEMA = 'cec-ironwood-a4-recovery-namespace-benchmark-v1'
+W09_CONTROLLER = 'crates/cec-lab/tests/a5_conflict_native.py'
+W06_CONTROLLER = 'crates/cec-lab/tests/a5_malformed_native.py'
+RECOVERY_CONTROLLER = 'crates/cec-lab/tests/a4_successor_recovery_native.py'
+MEASURED_PREPARER = 'scripts/cec-namespace-benchmark-prepare.py'
+MEASURED_PUBLISHER = 'scripts/qualification/native-validation/publish.py'
+MEASURED_BUILD = 'scripts/qualification/native-validation/build.py'
+MEASURED_PLANNER = 'scripts/cec-a5-campaign-plan.py'
+MEASURED_CONTROLLER = 'scripts/ironwood-concurrent-namespace.py'
+MEASURED_FIELDS = {'source_commit', 'workload_id', 'purpose', 'performance_population',
+                   'measured_preparation_plan'}
 
 
 class Refused(Exception):
@@ -140,7 +154,8 @@ def positive_source_paths():
     # Path names, never hashes of a consumer that itself pins this coordinator.
     # The independently qualified full source map supplies those hashes.
     return {*(('scripts/' + name) for name in {*S.PINS, *PINS, SELF.name, S.SELF.name}),
-            POSITIVE_CONTROLLER, POSITIVE_ADAPTER, POSITIVE_BUILDER, POSITIVE_HELPER_SOURCE}
+            POSITIVE_CONTROLLER, POSITIVE_ADAPTER, POSITIVE_BUILDER,
+            POSITIVE_HELPER_SOURCE, POSITIVE_PROOF_SOURCE}
 
 
 def positive_reference(reference, maximum=8 * 1024**2):
@@ -155,7 +170,7 @@ def positive_reference(reference, maximum=8 * 1024**2):
 def positive_authority(authority, plan, sequential):
     """Recheck external qualified identities before accepting selected code."""
     fields = {'schema', 'source_commit', 'build', 'source_archive', 'network', 'driver',
-              'source_sha256', 'helper_image'}
+              'source_sha256', 'helper_image', 'proof_generator_image', 'invalid_proof'}
     require(type(authority) is dict and set(authority) == fields
             and authority['schema'] == POSITIVE_AUTHORITY_SCHEMA
             and S.hexdigest(authority['source_commit'], 40), 'POSITIVE_AUTHORITY_FIELDS')
@@ -198,13 +213,72 @@ def positive_authority(authority, plan, sequential):
             and sidecar.get('state') == 'REVIEWED_LOCAL_BUILD'
             and sidecar.get('source_commit') == authority['source_commit']
             and sidecar.get('helper_source_sha256') == selected[POSITIVE_HELPER_SOURCE]
-            and S.hexdigest(sidecar.get('compile_source_commit'), 40)
+            and sidecar.get('compile_source_commit') == authority['source_commit']
             and sidecar.get('compile_helper_source_sha256') == selected[POSITIVE_HELPER_SOURCE]
             and sidecar.get('binary') == {'path': image['path'], 'sha256': image['sha256']}
             and sidecar.get('build_freeze') == authority['build']
             and sidecar.get('network_freeze') == authority['network'],
             'POSITIVE_HELPER_SIDECAR_UNQUALIFIED')
     positive_reference(sidecar['compile_evidence'])
+    generator = authority['proof_generator_image']
+    require(type(generator) is dict and set(generator) == {'role', 'path', 'sha256', 'sidecar'}
+            and generator['role'] == 'n02_test_only_invalid_proof_generator'
+            and generator['path'] == str(Path(plan['input']['run']) / 'bin/a4_malformed_proof')
+            and S.hexdigest(generator['sha256'])
+            and generator['sha256'] not in (image['sha256'], image['observer']['sha256']),
+            'POSITIVE_PROOF_IMAGE_BINDING')
+    proof_sidecar = S.parsed(positive_reference(generator['sidecar']), 8 * 1024**2)
+    require(type(proof_sidecar) is dict and set(proof_sidecar) == {
+            'schema', 'state', 'source_commit', 'proof_source_sha256', 'binary',
+            'build_freeze', 'network_freeze', 'compile_source_commit',
+            'compile_proof_source_sha256', 'compile_evidence'}
+            and proof_sidecar.get('schema') == 'cec-a4-malformed-proof-runtime-image-v1'
+            and proof_sidecar.get('state') == 'REVIEWED_LOCAL_BUILD'
+            and proof_sidecar.get('source_commit') == authority['source_commit']
+            and proof_sidecar.get('compile_source_commit') == authority['source_commit']
+            and proof_sidecar.get('proof_source_sha256') == selected[POSITIVE_PROOF_SOURCE]
+            and proof_sidecar.get('compile_proof_source_sha256') == selected[POSITIVE_PROOF_SOURCE]
+            and proof_sidecar.get('binary') == {'path': generator['path'], 'sha256': generator['sha256']}
+            and proof_sidecar.get('build_freeze') == authority['build']
+            and proof_sidecar.get('network_freeze') == authority['network'],
+            'POSITIVE_PROOF_SIDECAR_UNQUALIFIED')
+    positive_reference(proof_sidecar['compile_evidence'])
+    proof = authority['invalid_proof']
+    require(type(proof) is dict and set(proof) == {'payment', 'report', 'accepted_root_hex', 'fee_atomic'}
+            and S.hexdigest(proof.get('accepted_root_hex'))
+            and type(proof.get('fee_atomic')) is int and 0 < proof['fee_atomic'] <= 2**63 - 1,
+            'POSITIVE_INVALID_PROOF_DECLARATION')
+    generated_raw = S.read(Path(plan['input']['run']) / 'generated-public.json', 4 * 1024**2)
+    require(S.sha(generated_raw) == plan['input']['generated_public_sha256'],
+            'POSITIVE_INVALID_PROOF_GENERATED_BINDING')
+    generated = S.parsed(generated_raw, 4 * 1024**2)
+    require(generated.get('config_hash_hex') == plan['input']['config_hash_hex']
+            and proof['accepted_root_hex'] == generated.get('genesis_root_hex'),
+            'POSITIVE_INVALID_PROOF_CONTEXT')
+    for name, leaf, maximum in (('payment', 'invalid-proof.bin', 9257),
+                              ('report', 'invalid-proof.json', 65536)):
+        require(type(proof[name]) is dict
+                and proof[name].get('path') == str(Path(plan['input']['run']) / 'evidence/native-n02' / leaf),
+                'POSITIVE_INVALID_PROOF_PATH')
+        metadata = Path(proof[name]['path']).lstat()
+        require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid()
+                and metadata.st_nlink == 1 and stat.S_IMODE(metadata.st_mode) == 0o600,
+                'POSITIVE_INVALID_PROOF_PRIVATE_FILE')
+        raw = positive_reference(proof[name], maximum)
+        if name == 'payment':
+            require(len(raw) == 9257, 'POSITIVE_INVALID_PROOF_LENGTH')
+        else:
+            report = S.parsed(raw, maximum)
+            expected_report = {
+                'schema': 'cec-a4-malformed-proof-v1', 'status': 'PASS',
+                'classification': 'INVALID_PROOF', 'payment_bytes': 9257,
+                'payment_sha256': proof['payment']['sha256'],
+                'network_id_hex': generated['network_id_hex'],
+                'config_hash_hex': plan['input']['config_hash_hex'],
+                'profile_id_hex': generated['profile_id_hex'],
+                'accepted_root_hex': proof['accepted_root_hex'], 'fee_atomic': proof['fee_atomic'],
+                'private_material_persisted': False}
+            require(S.encoded(report) == S.encoded(expected_report), 'POSITIVE_INVALID_PROOF_REPORT')
     return authority
 
 
@@ -257,12 +331,40 @@ def retain_positive_sources(value, *, create):
     return loaded
 
 
+def successor_module(relative, sources):
+    require(relative in (W06_CONTROLLER, W09_CONTROLLER, RECOVERY_CONTROLLER,
+                         MEASURED_PREPARER, MEASURED_PUBLISHER, MEASURED_BUILD, MEASURED_PLANNER)
+            and type(sources) is dict
+            and S.hexdigest(sources.get(relative)), 'SUCCESSOR_FIXED_SOURCE_REFERENCE')
+    path = S.REPO / relative
+    raw = held_source(path, sources[relative])
+    spec = importlib.util.spec_from_file_location('cec_successor_' + path.stem, path)
+    value = importlib.util.module_from_spec(spec)
+    exec(compile(raw, str(path), 'exec'), value.__dict__)
+    return value
+
+
 def benchmark(raw, plan):
     value = S.parsed(raw, 65536)
     fields = {'schema', 'name', 'kind', 'run_id', 'manifest_sha256', 'workload', 'workload_sha256',
               'driver', 'driver_sha256', 'driver_freeze', 'driver_freeze_sha256',
               'network_freeze', 'network_freeze_sha256', 'cgroup_io_mode', 'time_image'}
     require(type(value) is dict, 'BENCHMARK_FIELDS')
+    marked = bool((MEASURED_FIELDS - {'workload_id'}) & set(value))
+    if marked:
+        require(MEASURED_FIELDS <= set(value)
+                and value.get('purpose') == 'A5_MEASURED_POPULATION'
+                and value.get('performance_population') is True
+                and type(value.get('source_commit')) is str
+                and re.fullmatch('[0-9a-f]{40}', value['source_commit'])
+                and value.get('workload_id') in ('W01', 'W02', 'W03-W04', 'W05', 'W06', 'W07', 'W08', 'W09'),
+                'MEASURED_BENCHMARK_METADATA')
+        ref = value['measured_preparation_plan']
+        require(type(ref) is dict and set(ref) == {'path', 'sha256'}
+                and type(ref['path']) is str and Path(ref['path']).is_absolute()
+                and '..' not in Path(ref['path']).parts and S.hexdigest(ref['sha256']),
+                'MEASURED_PREPARATION_REFERENCE')
+        fields |= MEASURED_FIELDS
     if value.get('schema') == W07_SCHEMA:
         require(set(value) == fields | {'workload_id'} and value['workload_id'] == 'W07',
                 'W07_SELECTED_BENCHMARK')
@@ -274,6 +376,23 @@ def benchmark(raw, plan):
                 and type(selected['path']) is str and Path(selected['path']).is_absolute()
                 and '..' not in Path(selected['path']).parts and S.hexdigest(selected['sha256']),
                 'W08_NODE_BUILD_REFERENCE')
+    elif value.get('schema') == W09_SCHEMA:
+        require(set(value) == fields | {'workload_id', 'w09_authority'} and value['workload_id'] == 'W09', 'W09_SELECTED_BENCHMARK')
+        ref = value['w09_authority']
+        require(type(ref) is dict and set(ref) == {'path', 'sha256'} and type(ref['path']) is str
+                and Path(ref['path']).is_absolute() and '..' not in Path(ref['path']).parts
+                and S.hexdigest(ref['sha256']), 'W09_AUTHORITY_REFERENCE')
+    elif value.get('schema') == W06_SCHEMA:
+        require(set(value) == fields | {'workload_id', 'w06_authority'} and value['workload_id'] == 'W06',
+                'W06_SELECTED_BENCHMARK')
+        ref = value['w06_authority']
+        require(type(ref) is dict and set(ref) == {'path', 'sha256'} and type(ref['path']) is str
+                and Path(ref['path']).is_absolute() and '..' not in Path(ref['path']).parts
+                and S.hexdigest(ref['sha256']), 'W06_AUTHORITY_REFERENCE')
+    elif value.get('schema') == RECOVERY_SCHEMA:
+        require(set(value) == fields | {'a4_recovery'} and value['kind'] == 'real_wallet'
+                and plan['input']['mode'] == 'cec', 'RECOVERY_SELECTED_BENCHMARK')
+        require(type(value['a4_recovery']) is dict, 'RECOVERY_DECLARATION')
     elif value.get('schema') == 'cec-ironwood-sequential-namespace-benchmark-v1':
         require(set(value) == fields | {'execution'} and value['execution'] == 'sequential'
                 and value['kind'] == 'real_wallet', 'SEQUENTIAL_BENCHMARK_FIELDS')
@@ -296,6 +415,70 @@ def benchmark(raw, plan):
             and image['sha256'] == B.GNU_TIME_SHA and S.integer(image['bytes'], 4, 1024**3),
             'BENCHMARK_TIME_IMAGE')
     return value
+
+
+def validate_measured_context(value, run, freezes):
+    """Recheck the actual measured declaration before any native startup."""
+    if 'measured_preparation_plan' not in value:
+        return None
+    sources = freezes['source_sha256']
+    preparer = successor_module(MEASURED_PREPARER, sources)
+    publisher = successor_module(MEASURED_PUBLISHER, sources)
+    publisher.B = successor_module(MEASURED_BUILD, sources)
+    planner = successor_module(MEASURED_PLANNER, sources)
+
+    def held_reference(reference):
+        require(type(reference) is dict and set(reference) == {'path', 'sha256'}
+                and S.hexdigest(reference['sha256']), 'MEASURED_PINNED_REFERENCE')
+        path = Path(reference['path'])
+        selected_source = path == S.REPO / MEASURED_PUBLISHER
+        path = B.canonical(path, S.REPO if selected_source else B.SUPPORT / 'evidence')
+        raw = (held_source(path, reference['sha256']) if selected_source
+               else S.read(path, 4 * 1024**2, False))
+        require(S.sha(raw) == reference['sha256'], 'MEASURED_INPUT_CHANGED')
+        return raw
+
+    preparation_ref = value['measured_preparation_plan']
+    p = preparer.parsed(held_reference(preparation_ref))
+    preparer.plan_shape(p)
+    require(preparer.is_a5_measured(p) and p['case'] == value['workload_id']
+            and p['source_commit'] == value['source_commit'] == run.manifest['code_commit']
+            and p['run'] == str(run.path) and p['run_id'] == value['run_id'] == run.manifest['run_id']
+            and p['manifest_sha256'] == value['manifest_sha256'] == run.manifest_hash
+            and p['mode'] == run.manifest['mode'] and p['kind'] == value['kind']
+            and p['name'] == value['name'] and p['self_sha256'] == sources[MEASURED_PREPARER]
+            and p['controller_sha256'] == sources[MEASURED_CONTROLLER]
+            and (p['execution'] == 'sequential') == (value.get('execution') == 'sequential'),
+            'MEASURED_RUN_CONTEXT')
+    refs = {name: held_reference(reference) for name, reference in p['references'].items()}
+    build, driver, network = [preparer.parsed(refs[name]) for name in
+                               ('build_freeze', 'driver_freeze', 'network_freeze')]
+    require(p['references']['build_freeze'] == S.PLAN['input']['build_freeze']
+            and p['references']['driver_freeze']['sha256'] == freezes['driver_freeze_sha256']
+            and p['references']['network_freeze']['sha256'] == freezes['network_freeze_sha256']
+            and build['source_commit'] == driver['git_head'] == p['source_commit']
+            and build['source_files'] == network['source_sha256'] == sources
+            and p['references']['workload']['sha256'] == value['workload_sha256'],
+            'MEASURED_FREEZE_CONTEXT')
+    preparer.validation_publication(p, build, driver, network, refs)
+    route, adoption = [preparer.parsed(refs[name]) for name in ('freeze_route', 'freeze_adoption')]
+    publisher.validate_adoption_scope(adoption, route, p['references']['freeze_route'],
+                                     p['references']['freeze_producer'])
+    review = preparer.parsed(held_reference(adoption['independent_artifact_review']))
+    publisher.validate_independent_review(review, adoption, route, p['references']['freeze_route'],
+                                         p['references']['freeze_producer'])
+    for name in ('qualification', 'actual_freeze'):
+        held_reference(adoption[name])
+    expected_workload, initializers, _ = planner.definitions()[p['case']]
+    workload, initializer = [preparer.parsed(refs[name]) for name in ('workload', 'initializer_plan')]
+    require(workload == expected_workload and initializer == initializers[p['mode']],
+            'MEASURED_FIXED_PUBLIC_INPUTS')
+    request_path = run.path / 'generation-request.json'
+    request_raw = S.read(request_path, 4 * 1024**2)
+    require(S.sha(request_raw) == run.manifest['immutable_files_sha256']['generation-request.json']
+            and preparer.parsed(request_raw).get('plan') == initializer,
+            'MEASURED_IMMUTABLE_INITIALIZER')
+    return {key: value[key] for key in MEASURED_FIELDS}
 
 
 def close_descriptors(descriptors, errors):
@@ -761,6 +944,60 @@ class Preparation:
         return 0
 
 
+class W06NetworkHook:
+    """Compose counter collection with the fixed W06 pressure capability."""
+    def __init__(self, transport, pressure):
+        require(all(callable(getattr(transport, name, None)) for name in
+                    ('before_driver', 'retain_driver', 'after_driver', 'cancel', 'close'))
+                and all(callable(getattr(pressure, name, None)) for name in
+                    ('before_driver', 'retain_driver', 'after_driver', 'cancel', 'resource_children')),
+                'W06_HOOK_CAPABILITY')
+        self.transport, self.pressure = transport, pressure
+        self.closed = False
+
+    def before_driver(self):
+        result = self.transport.before_driver()
+        self.pressure.before_driver()
+        return result
+
+    def retain_driver(self, child, process, started_ns):
+        self.transport.retain_driver(child, process, started_ns)
+        self.pressure.retain_driver(child, process, started_ns)
+
+    def after_driver(self, child, started_ns, finished_ns):
+        self.pressure.after_driver(child, started_ns, finished_ns)
+        return self.transport.after_driver(child, started_ns, finished_ns)
+
+    def resource_children(self):
+        return self.pressure.resource_children()
+
+    def cancel(self):
+        primary = None
+        for action in (self.pressure.cancel, self.transport.cancel):
+            try:
+                action()
+            except BaseException as error:
+                primary = B.remember_failure(primary, error)
+        if primary is not None:
+            raise primary
+
+    def close(self, primary=None):
+        error = primary
+        if not self.closed:
+            if not self.pressure.finished:
+                try:
+                    self.pressure.cancel()
+                except BaseException as secondary:
+                    error = B.remember_failure(error, secondary)
+            try:
+                self.transport.close(error)
+            except BaseException as secondary:
+                error = B.remember_failure(error, secondary)
+            self.closed = True
+        if primary is None and error is not None:
+            raise error
+
+
 class CounterOwner:
     def __init__(self, run, holders, net_fds, user_fd, forwarders, launch, freezes):
         self.run, self.holders, self.net_fds, self.user_fd = run, holders, net_fds, user_fd
@@ -990,6 +1227,11 @@ def execute(value, accounting):
     sequential = value.get('execution') == 'sequential'
     selected_w07 = value.get('schema') == W07_SCHEMA
     selected_w08 = value.get('schema') == W08_SCHEMA
+    selected_w06 = value.get('schema') == W06_SCHEMA
+    selected_w09 = value.get('schema') == W09_SCHEMA
+    selected_recovery = value.get('schema') == RECOVERY_SCHEMA
+    recovery_session = w09_module = w09_execution = None
+    w06_module = w06_execution = w06_authority = w06_paths = combined_hook = None
     directory = Path(S.PLAN['input']['run']) / 'evidence' / (
         ('sequential-' if sequential else 'concurrent-') + value['name'])
     lab.new_directory(directory)
@@ -1033,14 +1275,36 @@ def execute(value, accounting):
                         'W07_EXPLICIT_WORKLOAD_SELECTION')
                 require((workload.get('schema') == 'cec-w08-workload-v1') == selected_w08,
                         'W08_EXPLICIT_WORKLOAD_SELECTION')
-                schedule = V.validate_workload(workload) if sequential else B.validate_workload(workload)
+                if selected_w06:
+                    ref = value['w06_authority']
+                    path = B.canonical(Path(ref['path']), B.SUPPORT / 'evidence')
+                    require(B.sha(path) == ref['sha256'], 'W06_AUTHORITY_CHANGED')
+                    w06_authority = B.read_json(path)
+                    w06_module = successor_module(W06_CONTROLLER, w06_authority.get('source_sha256'))
+                    purpose = ('measured' if workload.get('schema') == w06_module.MEASURED else 'readiness')
+                    w06_module.workload(workload, allow_measured=purpose == 'measured')
+                    w06_module.honest_workload(workload, value['kind'], allow_measured=purpose == 'measured')
+                    schedule = {'schema': 'cec-concurrent-load-plan-v3'}
+                elif selected_w09:
+                    ref = value['w09_authority']
+                    path = B.canonical(Path(ref['path']), B.SUPPORT / 'evidence')
+                    require(B.sha(path) == ref['sha256'], 'W09_AUTHORITY_CHANGED')
+                    w09_authority = B.read_json(path)
+                    w09_module = successor_module(W09_CONTROLLER, w09_authority.get('source_sha256'))
+                    schedule = w09_module.validate_workload(workload)
+                else:
+                    schedule = V.validate_workload(workload) if sequential else B.validate_workload(workload)
                 args = types.SimpleNamespace(**{name: Path(value[name]) if name in
                     ('driver', 'driver_freeze', 'network_freeze') else value[name] for name in
                     ('driver', 'driver_freeze', 'network_freeze', 'driver_sha256',
                      'driver_freeze_sha256', 'network_freeze_sha256')})
                 if not selected_w07:
                     executable, freezes = (V.load_freezes(args, run, B) if sequential else
-                                           B.load_freezes(args, run, schedule['schema']))
+                                           B.load_freezes(args, run, 'cec-concurrent-load-plan-v1' if selected_w09
+                                                          else schedule['schema']))
+                    measured_context = validate_measured_context(value, run, freezes)
+                    if measured_context is not None:
+                        result.update(measured_context)
                 if selected_w08:
                     node_ref = value['w08_node_build']
                     node_path = B.canonical(Path(node_ref['path']), B.SUPPORT / 'evidence')
@@ -1053,7 +1317,55 @@ def execute(value, accounting):
                         'DISK_RESOURCE_STOP')
                 accounting.phase = 'prepare'
                 S.fresh_run(run)
-                if sequential:
+                if selected_w06:
+                    w06_module.validate_authority(w06_authority, S.PLAN, freezes, B, run, purpose=purpose)
+                    plan, hashes, w06_paths, w06_execution = w06_module.prepare(S=S, B=B, common=Preparation(run),
+                        lab=lab, run=run, held=held, directory=directory, workload_value=workload,
+                        freezes=freezes, authority_value=w06_authority, purpose=purpose, kind=value['kind'])
+                    selected_plan = B.read_json(plan, 65536, True)
+                    executable, freezes = B.load_freezes(args, run, selected_plan['schema'],
+                                                          concurrent_plan=selected_plan)
+                    # The second load adds exact barrier provenance only; every source, image and descriptor
+                    # already authenticated before proof generation must remain identical.
+                    w06_module.validate_authority(w06_authority, S.PLAN, freezes, B, run, purpose=purpose)
+                    result['w06_authority'] = value['w06_authority']
+                    result['w06_purpose'] = w06_module.MEASURED_SCOPE if purpose == 'measured' else w06_module.SCOPE
+                    result['planned_actions'] = workload['honest']['measured_actions'] + 1
+                    result['warmup_actions'] = 1
+                    result['measured_actions'] = workload['honest']['measured_actions']
+                elif selected_w09:
+                    w09_module.authority(w09_authority, S.PLAN, freezes, B,
+                                         expected_purpose=w09_module.workload_purpose(workload))
+                    plan, hashes, w09_paths = w09_module.prepare(S, B, lab, run, held, directory, value, workload, freezes, w09_authority)
+                    result['w09_authority'] = value['w09_authority']
+                    result['planned_actions'], result['warmup_actions'], result['measured_actions'] = 5, 1, 4
+                elif selected_recovery:
+                    recovery_module = successor_module(RECOVERY_CONTROLLER, freezes['source_sha256'])
+                    declaration = recovery_module.shape(value['a4_recovery'])
+                    recovery_authority = recovery_module.authority_record(declaration['authority'], B)
+                    recovery_module.validate_authority(recovery_authority, S.PLAN, freezes, B, run)
+                    require(declaration['run_id'] == run.manifest['run_id']
+                            and declaration['manifest_sha256'] == run.manifest_hash
+                            and declaration['wallet_binary_sha256'] == run.manifest['binaries']['wallet']['sha256'],
+                            'RECOVERY_RUN_BINDING')
+                    for name in ('sender_config', 'recipient_config', 'payment_request'):
+                        ref = declaration[name]
+                        original = Path(ref['path'])
+                        require(original.is_relative_to(run.path), 'RECOVERY_PRIVATE_INPUT_SCOPE')
+                        require(S.sha(S.read(original, recovery_module.MAX_JSON)) == ref['sha256'],
+                                'RECOVERY_PRIVATE_INPUT_CHANGED')
+                        if name != 'payment_request':
+                            require(run.manifest['immutable_files_sha256'].get(str(original.relative_to(run.path)))
+                                    == ref['sha256'], 'RECOVERY_INITIALIZER_PIN')
+                    lab.new_directory(directory / 'private')
+                    plan = directory / 'private/recovery-declaration.json'
+                    declaration_raw = S.encoded(declaration)
+                    lab.write_new(plan, declaration_raw)
+                    hashes = {'wrapper_sha256': S.sha(declaration_raw),
+                              'reference_sha256': S.sha(declaration_raw)}
+                    result.update(planned_actions=1, warmup_actions=0, measured_actions=0,
+                                  scenario_actions=1, performance_population=False)
+                elif sequential:
                     plan, counts = V.prepare(Preparation(run), lab, run, directory, workload, value['kind'])
                     hashes = {'wrapper_sha256': B.sha(plan), 'reference_sha256': B.sha(plan)}
                     result['planned_actions'] = counts['planned_actions']
@@ -1080,6 +1392,9 @@ def execute(value, accounting):
                     outage_module = load('cec-benchmark-outage.py', PINS['cec-benchmark-outage.py'])
                     selected_plan = B.read_json(plan, 65536, True)
                     executable, freezes = B.load_freezes(args, run, schedule['schema'], concurrent_plan=selected_plan)
+                    measured_context = validate_measured_context(value, run, freezes)
+                    if measured_context is not None:
+                        result.update(measured_context)
                 result['freezes'] = freezes
                 result['plans'] = hashes
                 if selected_w08:
@@ -1129,10 +1444,18 @@ def execute(value, accounting):
                     require(os.fstat(fd).st_size == image['bytes'], 'TIME_IMAGE_SIZE')
                 finally:
                     os.close(fd)
+                if selected_w09:
+                    executable = Path(py['path'])
+                    w09_execution = B.W09DriverExecution(python_image=py, driver_source=w09_paths['driver_source'],
+                        source_sha256=w09_authority['source_sha256'], run_id=run.manifest['run_id'], manifest_sha256=run.manifest_hash,
+                        purpose=w09_module.workload_purpose(workload))
                 launch = B.RetainedNamespaceLaunch(holders['client']['child'],
                     service_cgroup=S.PLAN['resources']['cgroup'], python_image=py['path'], time_image=image['path'],
                     executable_hashes={py['path']: py['sha256'], image['path']: image['sha256'],
-                                       str(executable): value['driver_sha256']})
+                                       str(executable): py['sha256'] if selected_w09 else value['driver_sha256'],
+                                       **({str(w06_paths['malformed_helper']):
+                                           w06_authority['roles']['malformed_helper']['sha256']}
+                                          if selected_w06 else {})})
                 counter = CounterOwner(owned, holders, net_fds, user_fd, forwarders, launch, freezes)
                 namespaces = counter.namespaces()
                 generated_sha = B.sha(run.path / 'generated-public.json')
@@ -1147,21 +1470,40 @@ def execute(value, accounting):
                     clock=S.clock(), namespaces=namespaces, collect=counter.collect, check_owned=counter.check,
                     whole_deadline_ns=work_deadline, snapshot_budget_ns=SNAPSHOT_NS)
                 hook = H.NetworkHook(producer, whole_deadline_ns=work_deadline,
-                                     driver_sha256=value['driver_sha256'])
+                                     driver_sha256=py['sha256'] if selected_w09 else value['driver_sha256'])
                 counter.hook = hook
+                if selected_w06:
+                    w06_execution.configure_live(route_plan=S.PLAN['routes'], launch=launch)
+                    combined_hook = W06NetworkHook(hook, w06_execution)
                 accounting.phase = 'driver'
-                result['driver_exit_code'] = B.supervise(C, T.LabFacade(lab, client), owned,
-                    directory, executable, plan, unit, S.PLAN['resources']['cgroup'], value['cgroup_io_mode'],
-                    {'freezes': freezes, 'generated_public_sha256': generated_sha,
-                     'route_plan': S.PLAN['routes'], 'namespaces': namespaces},
-                    network_hook=hook, launch_context=launch, driver_work_deadline_ns=work_deadline,
-                    storage_requester=client.sample_request, child_observer=owned.observe,
-                    plan_version='cec-concurrent-load-plan-v1' if sequential else schedule['schema'],
-                    **({'w07_hook':w07} if selected_w07 else {}))
-                require(C.TERMINATION_REQUESTED is None, 'EXTERNAL_TERMINATION')
-                resource = B.read_json(directory / 'resources.json', B.MAX_RESOURCE_JSON, True)
-                require(resource['network_accounting']['status'] == 'COMPLETE', 'NETWORK_COUNTERS_INCOMPLETE')
-                hook.close()
+                if selected_recovery:
+                    recovery_module = successor_module(RECOVERY_CONTROLLER, freezes['source_sha256'])
+                    recovery_session = recovery_module.prepare_native(S=S, B=B, C=C, lab=lab, run=run, held=held,
+                        holders=holders, net_fds=net_fds, user_fd=user_fd, items=items, accounting=accounting,
+                        client=client, owned=owned, launch=launch, directory=directory,
+                        declaration=value['a4_recovery'], work_deadline=work_deadline, freezes=freezes)
+                    result['a4_recovery'] = recovery_session.execute()
+                    result['driver_exit_code'] = 0
+                    hook.close()
+                else:
+                    result['driver_exit_code'] = B.supervise(C, T.LabFacade(lab, client), owned,
+                        directory, executable, plan, unit, S.PLAN['resources']['cgroup'], value['cgroup_io_mode'],
+                        {'freezes': freezes, 'generated_public_sha256': generated_sha,
+                         'route_plan': S.PLAN['routes'], 'namespaces': namespaces},
+                        network_hook=combined_hook if selected_w06 else hook,
+                        launch_context=launch, driver_work_deadline_ns=work_deadline,
+                        storage_requester=client.sample_request, child_observer=owned.observe,
+                        plan_version='cec-concurrent-load-plan-v1' if sequential else schedule['schema'],
+                        **({'w07_hook':w07} if selected_w07 else {}),
+                        **({'w09_driver':w09_execution} if selected_w09 else {}))
+                    require(C.TERMINATION_REQUESTED is None, 'EXTERNAL_TERMINATION')
+                    resource = B.read_json(directory / 'resources.json', B.MAX_RESOURCE_JSON, True)
+                    require(resource['network_accounting']['status'] == 'COMPLETE', 'NETWORK_COUNTERS_INCOMPLETE')
+                    (combined_hook if selected_w06 else hook).close()
+                if selected_w06:
+                    result['honest_driver'] = B.validate_trace(directory, value['run_id'], value['manifest_sha256'],
+                        run.manifest['mode'], value['kind'], hashes['wrapper_sha256'],
+                        freezes['expected_trace_provenance'])
                 if selected_w07:
                     result['driver'] = B.validate_trace(directory, value['run_id'], value['manifest_sha256'],
                         run.manifest['mode'], value['kind'], hashes['wrapper_sha256'],
@@ -1170,7 +1512,21 @@ def execute(value, accounting):
                     result['w07_fault_events'] = outage.restart(S.PLAN['work_deadline_ns'])
                 accounting.phase = 'replay'
                 result['verified_replay'] = run.verify()
-                if sequential:
+                if selected_w06 or selected_w09 or selected_recovery:
+                    S.daemon_stop(run, items, strict=True)
+                    native_stopped = True
+                    result['stopped'] = {'status':'STOPPED','process_records':len(items),'history_preserved':True,'already_stopped':False}
+                    if selected_recovery:
+                        result['a4_recovery'] = recovery_session.after_stopped(result['verified_replay'])
+                        result['status'] = 'PASS'
+                    elif selected_w06:
+                        result['driver'] = w06_execution.after_stopped(result['verified_replay'], result['honest_driver'])
+                        result['status'] = 'PASS' if result['driver_exit_code'] == 0 else 'FAIL'
+                    else:
+                        result['driver'] = w09_module.after_stopped(S=S, B=B, run=run, directory=directory,
+                            authority_value=w09_authority, replay=result['verified_replay'], plan_hash=hashes['wrapper_sha256'])
+                        result['status'] = 'PASS' if result['driver_exit_code'] == 0 else 'FAIL'
+                elif sequential:
                     result['driver'] = V.validate_trace(directory, run, hashes, freezes, B, J,
                                                         drain_validator=D)
                     result['status'] = sequential_exit(result['driver'], result['driver_exit_code'])
@@ -1198,12 +1554,16 @@ def execute(value, accounting):
                             primary = B.remember_failure(primary, error)
                             result['cleanup_failure_codes'].append(checked_failure(error))
                             return None
+                    if recovery_session is not None:
+                        attempt(lambda: recovery_session.close(S.PLAN['stop_deadline_ns']))
                     attempt(S.begin_cleanup)
                     if w07 is not None:
                         attempt(w07.close)
                     if w07_peer is not None:
                         attempt(w07_peer.close)
-                    if hook is not None:
+                    if combined_hook is not None:
+                        attempt(lambda: combined_hook.close(primary))
+                    elif hook is not None:
                         attempt(lambda: hook.close(primary))
                     elif producer is not None:
                         attempt(producer.close)
@@ -1218,7 +1578,7 @@ def execute(value, accounting):
                     if w08_runtime is not None:
                         attempt(w08_runtime.cancel)
                     attempt(lambda: os.sched_setaffinity(0, B.ALL_CPUS))
-                    if run is not None:
+                    if run is not None and not native_stopped:
                         def stop_native():
                             nonlocal native_stopped
                             if daemon_cleanup is None:

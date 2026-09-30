@@ -71,6 +71,58 @@ def initializer(mode):
         'local': dict(LOCAL)}
 
 
+def readiness_workload():
+    """Exercise the v3 shared-recipient/proof path, outside performance samples."""
+    value = workload()
+    value['schema'] = 'cec-w05-readiness-workload-v1'
+    value['actions'] = value['actions'][:3]
+    value['schedule']['offered_interval_ms'] = 1000
+    return value
+
+
+def readiness_initializer(mode):
+    value = initializer(mode)
+    value['wallets'] = value['wallets'][:3] + value['wallets'][-2:]
+    return value
+
+
+def generate_readiness(output):
+    require(output.is_absolute() and output.parent.resolve(strict=True) == output.parent
+            and not output.exists() and not output.is_relative_to(ROOT / '.local'),
+            'PUBLIC_OUTPUT_REQUIRED')
+    output.mkdir(mode=0o755)
+    document = readiness_workload()
+    raw = encoded(document)
+    write_new(output / 'workload.json', raw)
+    runs = []
+    for ordinal, mode in enumerate(('bft-control', 'cec'), 1):
+        directory = output / f'order-{ordinal:02}'
+        directory.mkdir(mode=0o755)
+        plan = readiness_initializer(mode)
+        plan_raw = encoded(plan)
+        write_new(directory / 'initializer-plan.json', plan_raw)
+        runs.append({'order': ordinal, 'kind': 'consensus_only', 'mode': mode,
+            'initializer_plan': {'path': f'order-{ordinal:02}/initializer-plan.json',
+                                 'sha256': sha(plan_raw)}})
+    index = {'schema': 'cec-w05-readiness-public-inputs-v1', 'state': 'PUBLIC_INPUTS_ONLY',
+        'purpose': 'READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION',
+        'workload': {'path': 'workload.json', 'sha256': sha(raw)}, 'runs': runs,
+        'required_pilots': 2, 'maximum_initializations': 4,
+        'retry_rule': 'Two additional fresh identities only after diagnosed defects; retain failures.',
+        'native_outer_timeout_seconds': 900, 'preparation_timeout_seconds': 180,
+        'export_stage_timeout_seconds': 180,
+        'fixed_contract': {'warmup_actions': 1, 'measured_actions': 2,
+            'arrival_interval_ms': 500, 'offered_interval_ms': 1000, 'drain_seconds': 120,
+            'genuine_proofs': True, 'reference_durability': True}}
+    write_new(output / 'campaign.json', encoded(index))
+    descriptor = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    return index
+
+
 def validate_workload(value):
     require(type(value) is dict and set(value) == {'schema', 'schedule', 'layout', 'actions'}
             and value['schema'] == WORKLOAD_SCHEMA
@@ -182,9 +234,11 @@ def generate(output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-dir', required=True, type=Path)
+    parser.add_argument('--readiness', action='store_true',
+                        help='Two fresh consensus-only pilots; excluded from performance population.')
     args = parser.parse_args()
     os.umask(0o022)
-    result = generate(args.output_dir)
+    result = generate_readiness(args.output_dir) if args.readiness else generate(args.output_dir)
     print(json.dumps({'status': 'PUBLIC_INPUTS_CREATED', 'schema': result['schema'],
                       'runs': len(result['runs']), 'output': str(args.output_dir)}))
     return 0

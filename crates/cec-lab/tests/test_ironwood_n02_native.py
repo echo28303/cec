@@ -25,9 +25,11 @@ def contract():
         "manifest_sha256": "2" * 64, "sentinel_sha256": "3" * 64,
         "config_hash_hex": "4" * 64, "profile_id_hex": "5" * 64,
         "sources": {N.SELF: "6" * 64, N.HELPER_SOURCE: N.HELPER_SOURCE_SHA256,
+                    N.PROOF_SOURCE: N.PROOF_SOURCE_SHA256,
                     "scripts/cec-lab": "7" * 64, "scripts/cec-net-exec.py": "8" * 64},
         "binaries": {name: str(i) * 64 for i, name in enumerate(
-            ("helper", "node", "wallet", "generator", "engine", "engine_guard"), 1)},
+            ("helper", "node", "wallet", "generator", "engine", "engine_guard",
+             "proof_generator"), 1)},
         "helper": {"binary": str(run / "bin/n02_malformed_pressure"),
             "plan": str(run / "evidence/native-n02/plan.json"), "plan_sha256": "9" * 64,
             "result": str(run / "evidence/native-n02/result.json"),
@@ -40,8 +42,15 @@ def contract():
             "expected_userns_inode": 11, "host_netns_inode": 20, "host_userns_inode": 21},
         "context": {"network_hex": "a" * 64, "config_hex": "4" * 64,
                     "profile_hex": "5" * 64},
+        "invalid_proof": {"generator": str(run / "bin/a4_malformed_proof"),
+            "payment": str(run / "evidence/native-n02/invalid-proof.bin"),
+            "payment_sha256": "c" * 64,
+            "report": str(run / "evidence/native-n02/invalid-proof.json"),
+            "report_sha256": "d" * 64, "accepted_root_hex": "b" * 64,
+            "fee_atomic": 1, "attempts": N.PROOF_ATTEMPTS,
+            "max_inflight": N.PROOF_MAX_INFLIGHT},
         "limits": {"max_frame": 65536, "max_inflight": 32, "max_per_peer": 4,
-            "request_timeout_ms": 1000, "overall_deadline_ms": 15000,
+            "request_timeout_ms": 1000, "overall_deadline_ms": 120000,
             "drain_timeout_ms": 1000, "hold_ms": 5000},
         "resources": {"cpus": list(range(12)), "memory_max_bytes": 32 * 1024**3,
                       "memory_swap_max_bytes": 0}}
@@ -50,15 +59,35 @@ def contract():
 def report(value=None):
     value = contract() if value is None else value
     plan = N.helper_plan(value)
+    timing, now = {}, 0
+
+    def group(identities):
+        nonlocal now
+        for offset, identity in enumerate(identities):
+            timing[identity] = (now + offset, now + offset + 1, now + 8)
+        now += 10
+
+    for case in N.CASES:
+        group([f"named:{case}"])
+    count = plan["incomplete_prefix"]["count"]
+    for round_index in range(N.PRESSURE_ROUNDS):
+        group([f"incomplete:{round_index * count + offset:02}" for offset in range(count)])
+        if round_index in N.PROOF_ROUNDS:
+            batch = N.PROOF_ROUNDS.index(round_index)
+            group([f"invalid-proof:{batch * N.PROOF_MAX_INFLIGHT + offset:02}"
+                   for offset in range(N.PROOF_MAX_INFLIGHT)])
     rows = []
-    identities = [(f"named:{case}", case) for case in N.CASES] + [
+    identities = ([(f"named:{case}", case) for case in N.CASES]
+        + [(f"invalid-proof:{i:02}", "invalid_proof") for i in range(N.PROOF_ATTEMPTS)] + [
         (f"incomplete:{i:02}", "incomplete_prefix")
-        for i in range(plan["incomplete_prefix"]["count"])]
+        for i in range(plan["incomplete_prefix"]["count"] * plan["incomplete_prefix"]["rounds"])])
     for i, (identity, case) in enumerate(identities):
+        offered, flushed, terminal = timing[identity]
         rows.append({"request_identity": identity, "case": case, "offered": True,
-            "written": True, "terminal": "timed_out", "code": "REQUEST_TIMEOUT",
-            "sender_offer_elapsed_ns": i * 10, "local_write_flush_elapsed_ns": i * 10 + 1,
-            "sender_terminal_elapsed_ns": 1000 + i * 10})
+            "written": True, "terminal": "completed" if case == "invalid_proof" else "timed_out",
+            "code": "INVALID_PROOF" if case == "invalid_proof" else "REQUEST_TIMEOUT",
+            "sender_offer_elapsed_ns": offered, "local_write_flush_elapsed_ns": flushed,
+            "sender_terminal_elapsed_ns": terminal})
     return {"schema": N.RESULT_SCHEMA, "plan_sha256": value["helper"]["plan_sha256"],
         "run_id": value["run_id"], "role": N.ROLE, "target_scope": "isolated_cec_lab_v1",
         "sender_peer_id": value["sender"]["peer_id"], "target_peer_id": value["target"]["peer_id"],
@@ -66,8 +95,28 @@ def report(value=None):
         "clock": {"kind": "monotonic_elapsed", "unit": "nanoseconds",
                   "origin": "helper_execution_start"},
         "counts": {"planned": len(rows), "offered": len(rows), "written": len(rows),
-                   "completed": 0, "refused": 0, "timed_out": len(rows), "cancelled": 0},
+                   "completed": N.PROOF_ATTEMPTS, "refused": 0,
+                   "timed_out": len(rows) - N.PROOF_ATTEMPTS, "cancelled": 0},
         "outcomes": rows}
+
+
+def admission(value):
+    return {"schema": "cec-network-admission-v1", "scope": "public component",
+        "queued_bytes": 0, "queued_bytes_peak": value["limits"]["max_frame"] + 4,
+        "queued_bytes_limit": N.MAX_PRESSURE_BYTES,
+        "byte_budget_refused": 0, "active_read_streams": 0, "read_streams_peak": 1,
+        "read_streams_limit": 4, "admitted_requests": 0, "admitted_requests_peak": 1,
+        "admitted_requests_limit": value["limits"]["max_inflight"],
+        "per_peer_requests_peak": 1, "per_peer_requests_limit": value["limits"]["max_per_peer"]}
+
+
+def work_pool():
+    return {"schema": "cec-node-verification-work-pool-v1",
+        "scope": ("bounded blocking proof and durable work submitted by this node; active, "
+                  "active_peak, and available are sampled independently; excludes the writer "
+                  "verification gate"),
+        "active": 0, "active_peak": 1, "available": 1, "limit": 1,
+        "admission_refused": 0}
 
 
 class FakeRun:
@@ -221,6 +270,8 @@ class FakePositiveDriver:
             "receiver_metrics": {"transport": {"logical_frame_bytes_sent": 1,
                 "logical_frame_bytes_received": 2, "rejected": 0,
                 "scope": "CEC frame attempts; excludes native engine,TCP,Noise,Yamux"},
+                "network_admission": admission(self.value),
+                "verification_work_pool": work_pool(),
                 "storage": {"context": {"run_id": self.value["run_id"], "mode": "cec",
                     "network_id_hex": self.value["context"]["network_hex"],
                     "config_hash_hex": self.value["config_hash_hex"],
@@ -228,6 +279,8 @@ class FakePositiveDriver:
                     "transport_peer_id": self.value["target"]["peer_id"],
                     "native_engine_node_id": self.value["target"]["engine_node_id"]}}},
             "queues": {"pending": 0, "per_peer": 0, "verification": 0},
+            "proof_pool": {"active": 0, "queued": 0},
+            "node_work_pool": work_pool(),
             "resources": {"rss_bytes": 1024, "fd_count": 4, "threads": 2,
                           "sockets": 1, "cgroup_memory_current_bytes": 2048}}
         if self.snapshot_change:
@@ -245,10 +298,28 @@ class FakePositiveDriver:
             "ordinary_payment": True, "payment_tx_id_hex": "a" * 64,
             "respend_tx_id_hex": "b" * 64, "payment_committed_height": 2,
             "recipient_verified_height": 2, "respend_committed_height": 3,
-            "received_output_respended": True, "during_observations": 1}
+            "received_output_respended": True, "during_observations": 1,
+            "event_offsets_ns": {"payment_submit": 200,
+                "recipient_verified": 400, "respend_submit": 600}}
         if self.payment_change:
             self.payment_change(value)
         return value
+
+    def mixed_evidence(self):
+        return {"helper_report": report(self.value), "helper_origin_before_ns": 10000,
+            "helper_origin_after_ns": 10001, "payment_before_ns": 10200,
+            "payment_after_ns": 10720,
+            "honest_network_events": {
+                "payment_submit": {"minimum_ns": 10300, "maximum_ns": 10301},
+                "recipient_verified": {"minimum_ns": 10500, "maximum_ns": 10501},
+                "respend_submit": {"minimum_ns": 10700, "maximum_ns": 10701}},
+            "proof_live_binding": {"height": 1,
+                "accepted_root_hex": self.value["invalid_proof"]["accepted_root_hex"],
+                "network_id_hex": self.value["context"]["network_hex"],
+                "config_hash_hex": self.value["config_hash_hex"],
+                "profile_id_hex": self.value["profile_id_hex"],
+                "classification": "INVALID_PROOF",
+                "payment_sha256": self.value["invalid_proof"]["payment_sha256"]}}
 
     def stop(self, child, _deadline):
         self.events.append("driver.stop")
@@ -295,7 +366,7 @@ class N02OrchestrationComponent(unittest.TestCase):
         self.assertIs(N.validate_contract(value), value)
         plan = N.helper_plan(value)
         self.assertEqual(plan["named_cases"], list(N.CASES))
-        self.assertEqual(plan["incomplete_prefix"], {"count": 4, "hold_ms": 5000})
+        self.assertEqual(plan["incomplete_prefix"], {"count": 4, "hold_ms": 5000, "rounds": 64})
         self.assertEqual(N.helper_argv(value), [value["helper"]["binary"], "--plan",
             value["helper"]["plan"], "--expected-plan-sha256", value["helper"]["plan_sha256"],
             "--transport-key-file", value["helper"]["transport_key"], "--output",
@@ -318,6 +389,11 @@ class N02OrchestrationComponent(unittest.TestCase):
         for change in changes:
             value = contract(); change(value)
             with self.assertRaises(N.Failure): N.validate_contract(value)
+
+        value = contract()
+        value["limits"]["overall_deadline_ms"] = 91_999
+        with self.assertRaisesRegex(N.Failure, "N02_PRESSURE_BOUND"):
+            N.validate_contract(value)
 
     def test_run_and_transport_peer_binding(self):
         value, run = contract(), None
@@ -420,13 +496,42 @@ class N02OrchestrationComponent(unittest.TestCase):
         for row in actual["outcomes"]:
             if row["case"] == "incomplete_prefix":
                 row["written"] = False; row["local_write_flush_elapsed_ns"] = None
-        actual["counts"]["written"] -= 4
+        actual["counts"]["written"] -= 4 * N.PRESSURE_ROUNDS
         with self.assertRaisesRegex(N.Failure, "N02_NO_PRESSURE_WRITE"):
             N.pressure_window(actual, value, 0, 1)
 
+    def test_observed_schedule_rejects_cross_group_overlap(self):
+        value, actual = contract(), report()
+        wave = next(row for row in actual["outcomes"]
+                    if row["request_identity"] == "incomplete:00")
+        proof = next(row for row in actual["outcomes"]
+                     if row["request_identity"] == "invalid-proof:00")
+        proof["sender_offer_elapsed_ns"] = wave["sender_terminal_elapsed_ns"] - 1
+        proof["local_write_flush_elapsed_ns"] = wave["sender_terminal_elapsed_ns"]
+        with self.assertRaisesRegex(N.Failure, "N02_MALFORMED_SCHEDULE_OVERLAP"):
+            N.proof_window(actual, value, 0, 1)
+
+    def test_trace_derived_honest_events_are_wholly_inside_both_load_windows(self):
+        value, actual = contract(), report()
+        pressure = N.pressure_window(actual, value, 10_000, 10_001)
+        proof = N.proof_window(actual, value, 10_000, 10_001)
+        payment = {"event_offsets_ns": {"payment_submit": 200,
+            "recipient_verified": 400, "respend_submit": 600}}
+        events = {"payment_submit": {"minimum_ns": 10_300, "maximum_ns": 10_301},
+            "recipient_verified": {"minimum_ns": 10_500, "maximum_ns": 10_501},
+            "respend_submit": {"minimum_ns": 10_700, "maximum_ns": 10_701}}
+        self.assertIs(N.require_honest_event_windows(
+            events, payment, pressure, proof), events)
+        events["respend_submit"]["maximum_ns"] = proof[
+            "earliest_possible_proof_terminal_ns"]
+        with self.assertRaisesRegex(
+                N.Failure, "N02_HONEST_EVENT_NOT_PROVEN_DURING_MIXED_LOAD"):
+            N.require_honest_event_windows(events, payment, pressure, proof)
+
     def test_receiver_metrics_are_bound_to_fixed_receiver_context(self):
         value = contract()
-        metrics = {"transport": {"logical_frame_bytes_sent": 1,
+        metrics = {"network_admission": admission(value), "verification_work_pool": work_pool(),
+            "transport": {"logical_frame_bytes_sent": 1,
             "logical_frame_bytes_received": 2, "rejected": 3,
             "scope": "CEC frame attempts; excludes native engine,TCP,Noise,Yamux"},
             "storage": {"context": {"run_id": value["run_id"], "mode": "cec",
@@ -435,6 +540,9 @@ class N02OrchestrationComponent(unittest.TestCase):
                 "profile_id_hex": value["profile_id_hex"],
                 "transport_peer_id": value["target"]["peer_id"],
                 "native_engine_node_id": value["target"]["engine_node_id"]}}}
+        self.assertIs(N.validate_receiver_metrics(metrics, value), metrics)
+        metrics["network_admission"].update(active_read_streams=1, read_streams_peak=0)
+        metrics["verification_work_pool"].update(active=1, active_peak=0)
         self.assertIs(N.validate_receiver_metrics(metrics, value), metrics)
         metrics["storage"]["context"]["transport_peer_id"] = value["sender"]["peer_id"]
         with self.assertRaises(N.Failure): N.validate_receiver_metrics(metrics, value)
@@ -458,7 +566,7 @@ class N02OrchestrationComponent(unittest.TestCase):
         self.assertEqual(result["payment"]["validation"], "VALID")
         self.assertTrue(result["payment"]["received_output_respended"])
         self.assertEqual(result["signed_replay"]["validators"], 4)
-        self.assertEqual(result["mixed_traffic_native_acceptance"], "NOT_RUN")
+        self.assertEqual(result["mixed_traffic_native_acceptance"], "PASS")
         self.assertTrue(run.stopped and launch.closed)
         self.assertLess(events.index("driver.start"), events.index(("launch.wait_exec", 10)))
         self.assertLess(events.index(("launch.wait_exec", 10)),

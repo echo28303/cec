@@ -74,7 +74,18 @@ impl ConcurrentPlan {
     }
 
     fn is_w07(&self) -> bool {
-        self.is_v3() && self.w07_barrier.is_some()
+        self.is_v3()
+            && self
+                .w07_barrier
+                .as_ref()
+                .is_some_and(|barrier| !barrier.is_w06())
+    }
+    fn is_w06(&self) -> bool {
+        self.is_v3()
+            && self
+                .w07_barrier
+                .as_ref()
+                .is_some_and(barrier::BarrierPlan::is_w06)
     }
 
     fn recipient_check_indices(&self, after_warmup: bool) -> Vec<usize> {
@@ -704,9 +715,15 @@ fn initial_setup(
             let action = &run.plan.actions[index];
             let config = &run.configs[&action.sender_config];
             let mut timings = CommandTimings::new(origin);
-            let outcome = cli::run_with_timings(
+            // Preparation fetches only signed checkpoint history. Bound BUSY
+            // backoff to the existing preparation deadline; never retry a
+            // wallet operation or discard its durable pending state.
+            let outcome = cli::run_with_timings_history_retry(
                 &args("scan", &action.sender_config, None, None)?,
                 &mut timings,
+                origin
+                    .checked_add(Duration::from_nanos(deadline))
+                    .ok_or(Failure("CLOCK_BOUND"))?,
             );
             trace
                 .setup_commands
@@ -816,7 +833,8 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
                     &writer.directory,
                     "failure.json",
                     &json!({"schema":"cec-concurrent-load-failure-v1","state":"FAIL",
-                        "phase":"w07_barrier","code":error.0,"measured_admissions":0}),
+                        "phase":if plan.is_w06() {"w06_barrier"} else {"w07_barrier"},
+                        "code":error.0,"measured_admissions":0}),
                 )?;
                 return Err(error);
             }
@@ -839,7 +857,11 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
     };
     let mut reducer = Reducer::new(&run, &plan, &sha(&raw), window, &initial, clock_bridge)?;
     if let Some(release) = released {
-        reducer.set_w07_release(release)?;
+        if plan.is_w06() {
+            reducer.set_w06_release(release)?;
+        } else {
+            reducer.set_w07_release(release)?;
+        }
     }
     if let Some(session) = &w08_session {
         reducer.set_w08_context(session.context())?;

@@ -10,6 +10,7 @@ protocol or synthetic success path is provided.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -24,15 +25,15 @@ import types
 
 ROOT = Path(__file__).resolve().parents[3]
 PINS = {
-    "crates/cec-lab/tests/ironwood_n02_native.py": "8d8e7974c23786e9df49cc37d22188e3d0eda53acc4fe694af67b73efe5613c2",
-    "scripts/cec-bench-closed-loop.py": "c8af24d756896f0e5fde2ac1d36eb6ef9127d8d6ddba0e1871e908c3f3f2c5c8",
-    "scripts/cec-bench-concurrent.py": "fa2af7ae4697dfd3470bd9e07d7577b890072f2eb4092af5d6835aa47a3e767b",
+    "crates/cec-lab/tests/ironwood_n02_native.py": "f85302dc5f27db8a7e8f8e000603819ff8c0381186c989c0130c894e28eed0bf",
+    "scripts/cec-bench-closed-loop.py": "f5fdff4c0acba775b8b5bd7af0fb022416b262d72a33b2778bb55910d0074345",
+    "scripts/cec-bench-concurrent.py": "f33ee51ddc9d116aed2e1976a712318de9701b81c24b3649c5f91cdfd14fc56d",
     "scripts/cec-bench-sequential.py": "0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134",
     "scripts/cec-benchmark-summary.py": "42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f",
     "scripts/cec-sequential-drain.py": "4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321",
     "scripts/cec-net-exec.py": "8d6c92bbb549c59b3739045389a19418f52b3b03f3d4bd1c320b96d347f4a567",
-    "scripts/ironwood-concurrent-namespace.py": "6035e170d365615edddee84d6fb1d87f99e74a6113952592554002f7f0d02576",
-    "scripts/ironwood-native-namespace-smoke.py": "46a206e1c68a7dc1721c082e43d722da2b436eb1d87f55808248f289835a974e",
+    "scripts/ironwood-concurrent-namespace.py": "34422ba767431e049282be7b59ab9e609cbf87771e2ae4a4681b3986b94f6aca",
+    "scripts/ironwood-native-namespace-smoke.py": "d16e860ae98c569228dc139624b50a2949605922efdaa653899b5962773bfd42",
 }
 PREPARATION_SCHEMA = "cec-ironwood-n02-positive-preparation-v1"
 PAYMENT_SCHEMA = "cec-ironwood-n02-valid-payment-lifecycle-v1"
@@ -156,6 +157,20 @@ def payment_receipt(trace, contract, dependent):
              (first_height, verified_height, respend_height))
          and first_height <= verified_height < respend_height,
          "POSITIVE_PAYMENT_HEIGHT_ORDER")
+    def send_started(action):
+        rows = [row for row in action.get("commands", [])
+                if type(row) is dict and row.get("command") == "send"]
+        need(len(rows) == 1 and type(rows[0].get("offsets_ns")) is dict,
+             "POSITIVE_PAYMENT_SEND_CLOCK")
+        return rows[0]["offsets_ns"].get("submit_request_started")
+
+    event_offsets = {"payment_submit": send_started(payment),
+        "recipient_verified": payment.get("offsets_ns", {}).get("native_recipient_verified"),
+        "respend_submit": send_started(respend)}
+    need(all(type(value) is int and not isinstance(value, bool) and value >= 0
+             for value in event_offsets.values())
+         and event_offsets["payment_submit"] < event_offsets["recipient_verified"]
+         <= event_offsets["respend_submit"], "POSITIVE_PAYMENT_EVENT_CLOCK")
     return {"schema": PAYMENT_SCHEMA, "run_id": contract["run_id"],
         "config_hash_hex": contract["config_hash_hex"],
         "profile_id_hex": contract["profile_id_hex"], "validation": "VALID",
@@ -164,7 +179,8 @@ def payment_receipt(trace, contract, dependent):
         "payment_committed_height": first_height,
         "recipient_verified_height": verified_height,
         "respend_committed_height": respend_height,
-        "received_output_respended": True, "during_observations": 1}
+        "received_output_respended": True, "during_observations": 1,
+        "event_offsets_ns": event_offsets}
 
 
 def helper_plan_bytes(contract):
@@ -176,7 +192,8 @@ def helper_plan_bytes(contract):
         raise Failure("POSITIVE_HELPER_PLAN_JSON") from None
     fields = {"schema", "run_id", "role", "sender_peer_id", "target_peer_id",
               "target", "context", "max_frame", "named_cases", "request_timeout_ms",
-              "overall_deadline_ms", "drain_timeout_ms", "incomplete_prefix"}
+              "overall_deadline_ms", "drain_timeout_ms", "incomplete_prefix",
+              "invalid_proof"}
     limits, target = contract["limits"], contract["target"]
     expected_target = {"scope": "isolated_cec_lab_v1", "address": target["address"],
         "expected_netns_inode": target["expected_netns_inode"],
@@ -196,7 +213,14 @@ def helper_plan_bytes(contract):
          and value["overall_deadline_ms"] == limits["overall_deadline_ms"]
          and value["drain_timeout_ms"] == limits["drain_timeout_ms"]
          and value["incomplete_prefix"] == {
-             "count": min(4, limits["max_per_peer"]), "hold_ms": limits["hold_ms"]},
+             "count": min(4, limits["max_per_peer"]), "hold_ms": limits["hold_ms"],
+             "rounds": 64}
+         and value["invalid_proof"] == {
+             "path": contract["invalid_proof"]["payment"],
+             "sha256": contract["invalid_proof"]["payment_sha256"],
+             "accepted_root_hex": contract["invalid_proof"]["accepted_root_hex"],
+             "fee_atomic": contract["invalid_proof"]["fee_atomic"],
+             "attempts": 16, "max_inflight": 4},
          "POSITIVE_HELPER_PLAN_BINDING")
     need(not Path(helper["result"]).exists(), "POSITIVE_HELPER_RESULT_ALREADY_EXISTS")
     key = Path(helper["transport_key"])
@@ -464,6 +488,8 @@ class PositiveLifecycleAdapter:
         self.state, self.helper, self.wallet_launch = "NEW", None, None
         self.plan = self.hashes = self.freezes = self.executable = self.workload = None
         self.run = self.contract = self.launch = None
+        self.proof_live_binding = None
+        self.honest_network_events = None
         self.directory = Path(runtime.get("directory", ""))
         self.holder = runtime.get("holder")
         self.closed = False
@@ -526,6 +552,12 @@ class PositiveLifecycleAdapter:
         except (ValueError, UnicodeError):
             raise Failure("POSITIVE_WORKLOAD_JSON") from None
         counts = self.V.validate_workload(workload)
+        need(len(workload["actions"]) == 3
+             and [action["sample"] for action in workload["actions"]]
+                 == ["warmup", "measured", "measured"]
+             and [action["depends_on"] for action in workload["actions"]]
+                 == [None, None, 1],
+             "POSITIVE_EXACT_PAYMENT_RESPEND_WORKLOAD")
         measured = [(index, action) for index, action in enumerate(workload["actions"])
                     if action["sample"] == "measured"]
         dependent = [(index, action) for index, action in measured if action["depends_on"] is not None]
@@ -572,6 +604,70 @@ class PositiveLifecycleAdapter:
         before(deadline, "POSITIVE_HELPER_START_DEADLINE")
         need(self.state == "PREPARED" and run is self.run and launch is self.launch
              and self.helper is None, "POSITIVE_HELPER_START_ORDER")
+        proof = self.contract["invalid_proof"]
+        stable_bytes(Path(proof["payment"]), proof["payment_sha256"], 65536)
+        report_raw = stable_bytes(Path(proof["report"]), proof["report_sha256"], 65536)
+        try:
+            report = json.loads(report_raw)
+        except (ValueError, UnicodeError):
+            raise Failure("POSITIVE_INVALID_PROOF_REPORT_JSON") from None
+        need(type(report) is dict and report.get("schema") == "cec-a4-malformed-proof-v1"
+             and report.get("status") == "PASS"
+             and report.get("classification") == "INVALID_PROOF"
+             and report.get("payment_sha256") == proof["payment_sha256"]
+             and report.get("accepted_root_hex") == proof["accepted_root_hex"]
+             and report.get("network_id_hex") == self.contract["context"]["network_hex"]
+             and report.get("config_hash_hex") == self.contract["config_hash_hex"]
+             and report.get("profile_id_hex") == self.contract["profile_id_hex"]
+             and report.get("fee_atomic") == proof["fee_atomic"]
+             and report.get("private_material_persisted") is False,
+             "POSITIVE_INVALID_PROOF_REPORT_BINDING")
+        client = getattr(run, "client", None)
+        need(type(client) is self.K.T.Client, "POSITIVE_RETAINED_CLIENT_REQUIRED")
+        held = methods(getattr(run, "held", None), ("assert_held",),
+                       "POSITIVE_LIVE_BINDING_LEASE")
+        plain_run = getattr(run, "run", run)
+        lease_deadline = getattr(held, "deadline_ns", None)
+        request_deadline = deadline
+        if type(lease_deadline) is int and not isinstance(lease_deadline, bool):
+            request_deadline = min(request_deadline, lease_deadline)
+
+        def request(body):
+            held.assert_held(plain_run)
+            need(time.monotonic_ns() + 2_000_000_000 < request_deadline,
+                 "POSITIVE_LIVE_BINDING_DEADLINE")
+            value = client.request(target["api_address"], body, timeout=2)
+            held.assert_held(plain_run)
+            before(request_deadline, "POSITIVE_LIVE_BINDING_DEADLINE")
+            return value
+
+        target = next(row for row in run.manifest["validators"]
+                      if row["operator_id"] == "v001")
+        network = request({"operation": "get_network"})
+        health = request({"operation": "get_health"})
+        need(type(health.get("height")) is int and not isinstance(health["height"], bool)
+             and health["height"] > 0 and health.get("ready") is True,
+             "POSITIVE_INVALID_PROOF_LIVE_HEALTH")
+        checkpoint = request({"operation": "get_checkpoint", "height": health["height"]})
+        try:
+            descriptor = json.loads(base64.b64decode(
+                network["network_descriptor_b64"], validate=True))
+        except (KeyError, ValueError, TypeError, UnicodeError):
+            raise Failure("POSITIVE_INVALID_PROOF_DESCRIPTOR") from None
+        need(network.get("network_id_hex") == self.contract["context"]["network_hex"]
+             and network.get("config_hash_hex") == self.contract["config_hash_hex"]
+             and network.get("profile_id_hex") == self.contract["profile_id_hex"]
+             and network.get("mode") == "cec"
+             and descriptor.get("fixed_fee_atomic") == str(proof["fee_atomic"])
+             and checkpoint.get("replay", {}).get("root_hex") == proof["accepted_root_hex"],
+             "POSITIVE_INVALID_PROOF_LIVE_BINDING")
+        self.proof_live_binding = {"height": health["height"],
+            "accepted_root_hex": proof["accepted_root_hex"],
+            "network_id_hex": network["network_id_hex"],
+            "config_hash_hex": network["config_hash_hex"],
+            "profile_id_hex": network["profile_id_hex"],
+            "classification": report["classification"],
+            "payment_sha256": proof["payment_sha256"]}
         private = self.directory / "private"
         stdout, stderr = private / "n02-helper.stdout", private / "n02-helper.stderr"
         out = err = python_fd = child = None
@@ -588,11 +684,13 @@ class PositiveLifecycleAdapter:
             argv = [image["path"], "-I", "-B", "-c", bootstrap, *launch.argv[3:]]
             cleanup = {"forced_termination": False, "members_signaled": [],
                        "live_members_after": None, "errors": []}
+            self.helper_spawn_before_ns = time.monotonic_ns()
             child = subprocess.Popen(argv, executable=f"/proc/self/fd/{python_fd}", cwd=self.K.S.REPO,
                 env={"PATH": os.defpath, "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1",
                      "RAYON_NUM_THREADS": "2", "GOMAXPROCS": "1", "CEC_LAB_REPOSITORY": str(self.K.S.REPO)},
                 stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                 pass_fds=(python_fd, *launch.pass_fds), start_new_session=True)
+            self.helper_spawn_after_ns = time.monotonic_ns()
             child.cec_cleanup = cleanup
             identity = proc_identity(child.pid)
             need(identity["parent_pid"] == os.getpid() and identity["session"] == child.pid,
@@ -687,16 +785,19 @@ class PositiveLifecycleAdapter:
                 pass
         cgroup = Path("/sys/fs/cgroup") / self.runtime["service_cgroup"].lstrip("/")
         memory = int((cgroup / "memory.current").read_text().strip())
-        # Node health exposes aggregate backlog, not a per-peer gauge.  Using
-        # aggregate backlog for the per-peer ceiling is a conservative upper
-        # bound: it can reject a healthy distribution, but cannot hide excess.
-        queues = {"pending": health["backlog"], "per_peer": health["backlog"],
+        # Transport admission gauges and retained high-water counts are actual
+        # transport observations; node verification backlog remains separate.
+        queues = {"pending": metrics["network_admission"]["admitted_requests"],
+                  "per_peer": metrics["network_admission"]["per_peer_requests_peak"],
                   "verification": health["verification_queued"]}
         need(time.monotonic_ns() < deadline, "POSITIVE_SNAPSHOT_DEADLINE")
         return {"schema": SNAPSHOT_SCHEMA, "phase": phase, "run_id": self.contract["run_id"],
             "config_hash_hex": self.contract["config_hash_hex"],
             "profile_id_hex": self.contract["profile_id_hex"], "status": run.status(),
             "receiver_metrics": metrics, "queues": queues,
+            "proof_pool": {"active": health["verification_active"],
+                           "queued": health["verification_queued"]},
+            "node_work_pool": metrics["verification_work_pool"],
             "resources": {"rss_bytes": proc["rss_bytes"], "fd_count": fd_count,
                 "threads": proc["threads"], "sockets": sockets,
                 "cgroup_memory_current_bytes": memory}}
@@ -708,11 +809,28 @@ class PositiveLifecycleAdapter:
              "POSITIVE_PAYMENT_ORDER")
         need(self.run.check_process(self.run.latest(self.run.processes(), "v001", "node")),
              "POSITIVE_RECEIVER_NOT_LIVE")
+        # This marker follows the real raw-prefix write flush, not process startup.
+        helper_stdout = self.directory / "private/n02-helper.stdout"
+        while True:
+            before(deadline, "POSITIVE_PRESSURE_START_DEADLINE")
+            need(helper_child.poll() is None, "POSITIVE_HELPER_ENDED_BEFORE_PAYMENT")
+            raw = helper_stdout.read_bytes()
+            need(len(raw) <= MAX_JSON, "POSITIVE_HELPER_LOG_BOUND")
+            notices = re.findall(rb"N02_PRESSURE_ACTIVE elapsed_ns=([0-9]+)\n", raw)
+            if notices:
+                self.pressure_observed_ns = time.monotonic_ns()
+                self.pressure_first_flush_ns = int(notices[0])
+                break
+            time.sleep(0.01)
+        self.payment_before_ns = time.monotonic_ns()
         private = self.directory / "private"
         stdout, stderr = private / "driver.stdout", private / "driver.stderr"
+        trace_path = self.directory / "driver/trace.json"
+        need(not trace_path.exists(), "POSITIVE_WALLET_TRACE_ALREADY_EXISTS")
         argv = [str(self.wallet_launch.time_image), "-v", "-o", str(private / "driver-time.txt"),
                 str(self.executable), "--plan", str(self.plan)]
         child = None
+        wallet_origin_before_ns = time.monotonic_ns()
         with stdout.open("xb") as out, stderr.open("xb") as err, self.B.retained_driver_child(
                 self.C, argv, out, err, launch_context=self.wallet_launch,
                 deadline_ns=deadline) as child:
@@ -720,6 +838,17 @@ class PositiveLifecycleAdapter:
                  and child.cec_launch.get("schema") == "cec-retained-namespace-launch-v1",
                  "POSITIVE_WALLET_HANDSHAKE")
             self.run.accounting.tag(child, "driver")
+            # GNU time is the retained direct child and starts the Rust wallet
+            # below it. The Rust Instant origin is after the pre-launch bound
+            # and before its first trace write, so first observed trace
+            # existence supplies the conservative upper bound.
+            while not trace_path.exists():
+                before(deadline, "POSITIVE_WALLET_ORIGIN_DEADLINE")
+                need(not self.C.child_exited(child)
+                     and stdout.stat().st_size + stderr.stat().st_size <= MAX_JSON,
+                     "POSITIVE_WALLET_ORIGIN_UNOBSERVED")
+                time.sleep(0.005)
+            wallet_origin_after_ns = time.monotonic_ns()
             observe_during()
             while not self.C.child_exited(child):
                 before(deadline, "POSITIVE_PAYMENT_DEADLINE")
@@ -735,9 +864,15 @@ class PositiveLifecycleAdapter:
         observation = self.V.validate_trace(self.directory, run, self.hashes, self.freezes,
             self.B, self.J, drain_validator=self.D)
         self.K.sequential_exit(observation, child.returncode)
-        trace = self.B.read_json(self.directory / "driver/trace.json", MAX_JSON, True)
+        trace = self.B.read_json(trace_path, MAX_JSON, True)
+        self.payment_after_ns = time.monotonic_ns()
+        receipt = payment_receipt(trace, self.contract, self.dependent)
+        self.honest_network_events = {
+            name: {"minimum_ns": wallet_origin_before_ns + offset,
+                   "maximum_ns": wallet_origin_after_ns + offset}
+            for name, offset in receipt["event_offsets_ns"].items()}
         self.state = "VALID_COMPLETE"
-        return payment_receipt(trace, self.contract, self.dependent)
+        return receipt
 
     def stop(self, child, deadline):
         before(deadline, "POSITIVE_HELPER_STOP_DEADLINE")
@@ -759,6 +894,22 @@ class PositiveLifecycleAdapter:
         return {"schema": STOP_SCHEMA, "pid": child.pid,
             "start_ticks": self.helper["start_ticks"], "exit_code": 0,
             "drained": True, "descendants_remaining": 0}
+
+    def mixed_evidence(self):
+        need(self.helper is not None and self.helper["stopped"], "POSITIVE_EVIDENCE_BEFORE_STOP")
+        raw = Path(self.contract["helper"]["result"]).read_bytes()
+        need(0 < len(raw) <= 1024 * 1024, "POSITIVE_HELPER_RESULT_BOUND")
+        try:
+            report = json.loads(raw)
+        except (ValueError, UnicodeError):
+            raise Failure("POSITIVE_HELPER_RESULT_JSON") from None
+        return {"helper_report": report,
+            "helper_origin_before_ns": self.helper_spawn_before_ns,
+            "helper_origin_after_ns": self.pressure_observed_ns - self.pressure_first_flush_ns,
+            "payment_before_ns": self.payment_before_ns,
+            "payment_after_ns": self.payment_after_ns,
+            "honest_network_events": self.honest_network_events,
+            "proof_live_binding": self.proof_live_binding}
 
     def close(self, deadline):
         before(deadline, "POSITIVE_CLOSE_DEADLINE")
@@ -802,7 +953,7 @@ class PositiveSession:
     def execute(self):
         result = self.controller.execute()
         need(type(result) is dict and result.get("status") == "PASS"
-             and result.get("mixed_traffic_native_acceptance") == "NOT_RUN",
+             and result.get("mixed_traffic_native_acceptance") == "PASS",
              "POSITIVE_EXECUTION_RESULT")
         return result
 

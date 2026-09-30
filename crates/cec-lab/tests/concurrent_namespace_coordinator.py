@@ -343,6 +343,56 @@ class Boundaries(unittest.TestCase):
         with self.assertRaises(K.Refused):
             K.benchmark(K.S.encoded({k: v for k, v in sequential.items() if k != 'execution'}), plan)
 
+        w06 = {**value, 'schema': 'cec-ironwood-w06-successor-namespace-benchmark-v1',
+               'workload_id': 'W06',
+               'w06_authority': {'path': str(self.base / 'w06-authority.json'), 'sha256': digest}}
+        self.assertEqual(K.benchmark(K.S.encoded(w06), plan), w06)
+        for changed in ({**w06, 'workload_id': 'W09'},
+                        {**w06, 'w06_authority': {'path': '../escape', 'sha256': digest}},
+                        {key: item for key, item in w06.items() if key != 'w06_authority'}):
+            with self.assertRaises(K.Refused):
+                K.benchmark(K.S.encoded(changed), plan)
+
+        measured = {**value, 'workload_id': 'W01', 'source_commit': '4' * 40,
+                    'purpose': 'A5_MEASURED_POPULATION', 'performance_population': True,
+                    'measured_preparation_plan': {'path': str(self.base / 'preparation-plan.json'),
+                                                  'sha256': digest}}
+        self.assertEqual(K.benchmark(K.S.encoded(measured), plan), measured)
+        for field, wrong in (('purpose', 'READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION'),
+                             ('performance_population', False), ('performance_population', 1),
+                             ('source_commit', '4' * 39), ('workload_id', 'unchecked'),
+                             ('measured_preparation_plan', {'path': '../escape', 'sha256': digest})):
+            with self.subTest(measured_field=field), self.assertRaises(K.Refused):
+                K.benchmark(K.S.encoded({**measured, field: wrong}), plan)
+        for field in K.MEASURED_FIELDS:
+            with self.subTest(missing=field), self.assertRaises(K.Refused):
+                K.benchmark(K.S.encoded({key: item for key, item in measured.items() if key != field}), plan)
+        self.assertIsNone(K.validate_measured_context(value, None, None))
+
+    def test_w06_hook_orders_pressure_before_counter_closeout_and_preserves_helper_census(self):
+        events = []
+        class Transport:
+            def before_driver(self): events.append('counter-before'); return {'status': 'READY'}
+            def retain_driver(self, *_args): events.append('counter-retain')
+            def after_driver(self, *_args): events.append('counter-after'); return {'status': 'COMPLETE'}
+            def cancel(self): events.append('counter-cancel')
+            def close(self, _primary=None): events.append('counter-close')
+        class Pressure:
+            finished = True
+            def before_driver(self): events.append('pressure-before'); return {'status': 'READY'}
+            def retain_driver(self, *_args): events.append('pressure-retain')
+            def after_driver(self, *_args): events.append('pressure-after'); return {'status': 'COMPLETE'}
+            def cancel(self): events.append('pressure-cancel')
+            def resource_children(self): return ['helper']
+        hook = K.W06NetworkHook(Transport(), Pressure())
+        self.assertEqual(hook.before_driver(), {'status': 'READY'})
+        hook.retain_driver(object(), {}, 1)
+        self.assertEqual(hook.resource_children(), ['helper'])
+        self.assertEqual(hook.after_driver(object(), 1, 2), {'status': 'COMPLETE'})
+        hook.close()
+        self.assertEqual(events, ['counter-before', 'pressure-before', 'counter-retain', 'pressure-retain',
+                                  'pressure-after', 'counter-after', 'counter-close'])
+
 
 if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == '--observe-worker':

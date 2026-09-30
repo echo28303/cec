@@ -4,7 +4,7 @@
 //! The remote endpoint remains the ordinary authenticated CEC Noise/TCP/Yamux
 //! receiver. It has no validator-signing, wallet, or monetary authority.
 
-use cec_core::wire::{Context, Frame};
+use cec_core::wire::{Context, Frame, put_bytes};
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
 use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, identity,
@@ -14,6 +14,7 @@ use libp2p::{
 };
 use rustix::fs::{Mode, OFlags, open};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -30,7 +31,11 @@ use std::{
 use tokio::{sync::mpsc, time::Instant};
 
 const PLAN_SCHEMA: &str = "cec-n02-malformed-pressure-plan-v1";
-const RESULT_SCHEMA: &str = "cec-n02-malformed-pressure-result-v2";
+const W06_PLAN_SCHEMA: &str = "cec-w06-malformed-pressure-plan-v2";
+const W06_MEASURED_PLAN_SCHEMA: &str = "cec-w06-malformed-pressure-plan-v3";
+const RESULT_SCHEMA: &str = "cec-n02-malformed-pressure-result-v3";
+const W06_RESULT_SCHEMA: &str = "cec-w06-malformed-pressure-result-v4";
+const W06_MEASURED_RESULT_SCHEMA: &str = "cec-w06-malformed-pressure-result-v5";
 const RESERVATION_SCHEMA: &str = "cec-n02-malformed-pressure-output-reservation-v1";
 const ROLE: &str = "n02-test-only-raw-transport";
 const PROTOCOL: &str = "/cec/v0/1";
@@ -76,6 +81,10 @@ struct Plan {
     overall_deadline_ms: u64,
     drain_timeout_ms: u64,
     incomplete_prefix: IncompletePrefix,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invalid_proof: Option<InvalidProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    w06: Option<W06Profile>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -106,6 +115,45 @@ struct PlanContext {
 struct IncompletePrefix {
     count: usize,
     hold_ms: u64,
+    #[serde(default = "one_round")]
+    rounds: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct InvalidProof {
+    path: String,
+    sha256: String,
+    accepted_root_hex: String,
+    fee_atomic: u64,
+    attempts: usize,
+    max_inflight: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct W06Profile {
+    mode: String,
+    seed: u64,
+    offered_duration_ms: u64,
+    max_malformed_outstanding: usize,
+    engine_rpc_address: String,
+    engine_node_id: String,
+    chain_id: String,
+    categories: W06Categories,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct W06Categories {
+    invalid_envelope: usize,
+    over_bound_frame: usize,
+    truncated_interrupted: usize,
+    malformed_proof: usize,
+}
+
+fn one_round() -> usize {
+    1
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -124,6 +172,7 @@ struct ValidatedPlan {
     address: Multiaddr,
     context: Context,
     scope: &'static str,
+    invalid_proof: Option<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -310,6 +359,28 @@ struct Report {
     clock: Clock,
     counts: Counts,
     outcomes: Vec<PublicOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    w06: Option<W06Report>,
+}
+
+#[derive(Debug, Serialize)]
+struct W06Report {
+    mode: String,
+    seed: u64,
+    offered_duration_ms: u64,
+    max_malformed_outstanding: usize,
+    proof_entrypoint: &'static str,
+    proof_rejection: &'static str,
+    framing_scope: &'static str,
+    categories: W06CategoriesReport,
+}
+
+#[derive(Debug, Serialize)]
+struct W06CategoriesReport {
+    invalid_envelope: usize,
+    over_bound_frame: usize,
+    truncated_interrupted: usize,
+    malformed_proof: usize,
 }
 
 #[derive(Debug)]
@@ -499,6 +570,59 @@ fn decode_id(value: &str) -> AppResult<[u8; 32]> {
     bytes.try_into().map_err(|_| AppError("CONTEXT_ENCODING"))
 }
 
+fn load_invalid_proof(
+    value: &InvalidProof,
+    context: &Context,
+    owner_uid: u32,
+) -> AppResult<Vec<u8>> {
+    let path = Path::new(&value.path);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        || !lower_hex(&value.sha256, 32)
+        || !lower_hex(&value.accepted_root_hex, 32)
+        || value.max_inflight != 4
+    {
+        return Err(AppError("INVALID_PROOF_PLAN"));
+    }
+    let file = open_bounded(
+        path,
+        cec_crypto::PAYMENT_BYTES as u64,
+        "INVALID_PROOF_FILE_POLICY",
+    )?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| AppError("INVALID_PROOF_FILE_POLICY"))?;
+    if metadata.len() != cec_crypto::PAYMENT_BYTES as u64
+        || metadata.uid() != owner_uid
+        || metadata.nlink() != 1
+        || metadata.permissions().mode() & 0o077 != 0
+    {
+        return Err(AppError("INVALID_PROOF_FILE_POLICY"));
+    }
+    let bytes = read_opened_bounded(file, cec_crypto::PAYMENT_BYTES as u64, "INVALID_PROOF_READ")?;
+    if hex::encode(Sha256::digest(&bytes)) != value.sha256 {
+        return Err(AppError("INVALID_PROOF_HASH"));
+    }
+    let payment_context = cec_crypto::PaymentContext {
+        network_id: context.network,
+        config_hash: context.config,
+        profile_id: context.profile,
+        fee: value.fee_atomic,
+    };
+    let accepted_root = decode_id(&value.accepted_root_hex)?;
+    if !payment_context
+        .header_bytes()
+        .is_ok_and(|header| bytes.get(..cec_crypto::HEADER_BYTES) == Some(header.as_slice()))
+        || !cec_crypto::unverified_anchor_hint(&bytes, &payment_context)
+            .is_ok_and(|hint| hint.root() == accepted_root)
+    {
+        return Err(AppError("INVALID_PROOF_CONTEXT"));
+    }
+    Ok(bytes)
+}
+
 fn valid_run_id(value: &str) -> bool {
     lower_hex(value, 16)
 }
@@ -586,7 +710,16 @@ fn validate_address(
 }
 
 fn validate_plan(plan: Plan, snapshot: NamespaceSnapshot) -> AppResult<ValidatedPlan> {
-    if plan.schema != PLAN_SCHEMA || plan.role != ROLE || !valid_run_id(&plan.run_id) {
+    let w06 = matches!(
+        plan.schema.as_str(),
+        W06_PLAN_SCHEMA | W06_MEASURED_PLAN_SCHEMA
+    );
+    if !matches!(
+        plan.schema.as_str(),
+        PLAN_SCHEMA | W06_PLAN_SCHEMA | W06_MEASURED_PLAN_SCHEMA
+    ) || plan.role != ROLE
+        || !valid_run_id(&plan.run_id)
+    {
         return Err(AppError("PLAN_IDENTITY"));
     }
     if plan.named_cases != CASES.map(String::from) {
@@ -597,8 +730,14 @@ fn validate_plan(plan: Plan, snapshot: NamespaceSnapshot) -> AppResult<Validated
         || !(1..=10_000).contains(&plan.drain_timeout_ms)
         || plan.incomplete_prefix.count == 0
         || plan.incomplete_prefix.count > MAX_INCOMPLETE
+        || !(1..=64).contains(&plan.incomplete_prefix.rounds)
+        || plan.incomplete_prefix.count * plan.incomplete_prefix.rounds > 4096
         || plan.incomplete_prefix.hold_ms < plan.request_timeout_ms
         || plan.incomplete_prefix.hold_ms > 120_000
+        || plan
+            .invalid_proof
+            .as_ref()
+            .is_some_and(|proof| proof.max_inflight != 4)
         || plan
             .max_frame
             .checked_mul(plan.incomplete_prefix.count)
@@ -607,11 +746,58 @@ fn validate_plan(plan: Plan, snapshot: NamespaceSnapshot) -> AppResult<Validated
     {
         return Err(AppError("PLAN_BOUNDS"));
     }
-    let minimum_deadline = plan
-        .request_timeout_ms
-        .checked_mul((CASES.len() + 2) as u64)
-        .and_then(|value| value.checked_add(plan.drain_timeout_ms))
-        .ok_or(AppError("PLAN_BOUNDS"))?;
+    match (&plan.w06, w06) {
+        (None, false)
+            if plan
+                .invalid_proof
+                .as_ref()
+                .is_none_or(|proof| proof.attempts == 16 && proof.max_inflight == 4) => {}
+        (Some(profile), true)
+            if w06_shape(&plan.schema, profile).is_some()
+                && profile.seed == 20_260_930
+                && profile.max_malformed_outstanding == 4
+                && matches!(profile.mode.as_str(), "cec" | "bft-control")
+                && profile.engine_node_id.len() == 40
+                && profile
+                    .engine_node_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                && lower_hex(&plan.context.config_hex, 32)
+                && profile.chain_id == format!("cec0-{}", &plan.context.config_hex[..40])
+                && profile
+                    .engine_rpc_address
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|address| address.ip().is_loopback() && address.port() != 0)
+                && plan.incomplete_prefix.count == 4
+                && plan.incomplete_prefix.rounds == 4
+                && plan.request_timeout_ms <= 500
+                && plan.invalid_proof.as_ref().is_some_and(|proof| {
+                    w06_shape(&plan.schema, profile)
+                        .is_some_and(|(count, _)| proof.attempts == count)
+                }) => {}
+        _ => return Err(AppError("W06_PROFILE")),
+    }
+    let proof_attempts = plan
+        .invalid_proof
+        .as_ref()
+        .map_or(0, |proof| proof.attempts);
+    let minimum_deadline = if w06 {
+        plan.w06
+            .as_ref()
+            .ok_or(AppError("W06_PROFILE"))?
+            .offered_duration_ms
+            .checked_add(plan.request_timeout_ms)
+            .and_then(|value| value.checked_add(plan.drain_timeout_ms))
+            .ok_or(AppError("PLAN_BOUNDS"))?
+    } else {
+        plan.request_timeout_ms
+            .checked_mul(
+                u64::try_from(CASES.len() + plan.incomplete_prefix.rounds + proof_attempts + 1)
+                    .map_err(|_| AppError("PLAN_BOUNDS"))?,
+            )
+            .and_then(|value| value.checked_add(plan.drain_timeout_ms))
+            .ok_or(AppError("PLAN_BOUNDS"))?
+    };
     if plan.overall_deadline_ms < minimum_deadline || plan.overall_deadline_ms > 300_000 {
         return Err(AppError("PLAN_BOUNDS"));
     }
@@ -632,6 +818,13 @@ fn validate_plan(plan: Plan, snapshot: NamespaceSnapshot) -> AppResult<Validated
         config: decode_id(&plan.context.config_hex)?,
         profile: decode_id(&plan.context.profile_hex)?,
     };
+    let invalid_proof = match (&plan.target, &plan.invalid_proof) {
+        (Target::LoopbackFixture { .. }, None) => None,
+        (Target::IsolatedCecLabV1 { .. }, Some(value)) => {
+            Some(load_invalid_proof(value, &context, effective_uid()?)?)
+        }
+        _ => return Err(AppError("INVALID_PROOF_PLAN")),
+    };
     Ok(ValidatedPlan {
         source: plan,
         sender,
@@ -639,7 +832,36 @@ fn validate_plan(plan: Plan, snapshot: NamespaceSnapshot) -> AppResult<Validated
         address,
         context,
         scope,
+        invalid_proof,
     })
+}
+
+fn w06_shape(schema: &str, profile: &W06Profile) -> Option<(usize, u64)> {
+    let (count, duration) = match schema {
+        W06_PLAN_SCHEMA => (16, 10_000),
+        W06_MEASURED_PLAN_SCHEMA => (160, 100_000),
+        _ => return None,
+    };
+    (profile.offered_duration_ms == duration
+        && profile.categories.invalid_envelope == count
+        && profile.categories.over_bound_frame == count
+        && profile.categories.truncated_interrupted == count
+        && profile.categories.malformed_proof == count)
+        .then_some((count, duration))
+}
+
+fn w06_proof_entrypoint(mode: &str) -> AppResult<(&'static str, &'static str)> {
+    match mode {
+        "cec" => Ok((
+            "production_cec_noise_tcp_yamux_fixed_request_type_1",
+            "exact_fixed_response_type_10_invalid_proof",
+        )),
+        "bft-control" => Ok((
+            "native_comet_broadcast_tx_sync_check_tx",
+            "check_tx_code_1_and_generator_native_crypto_invalid_proof",
+        )),
+        _ => Err(AppError("W06_MODE")),
+    }
 }
 
 fn valid_packet(context: &Context, max_frame: usize) -> AppResult<Vec<u8>> {
@@ -693,6 +915,148 @@ fn named_cases(context: &Context, max_frame: usize) -> AppResult<Vec<(&'static s
     Ok(cases)
 }
 
+fn w06_raw_packet(
+    category: usize,
+    index: usize,
+    cases: &[(&'static str, Vec<u8>)],
+    seed: u64,
+) -> AppResult<(Vec<u8>, Duration)> {
+    let shift = usize::try_from(seed % 16).map_err(|_| AppError("W06_SCHEDULE"))?;
+    let selected = (index + shift) % 16;
+    match category {
+        // Fully framed but invalid envelope/context variants.
+        0 => {
+            let variants = [5_usize, 6, 7, 8, 9];
+            Ok((
+                cases[variants[selected % variants.len()]].1.clone(),
+                Duration::ZERO,
+            ))
+        }
+        // Length declarations strictly exceed the configured receiver bound.
+        1 => {
+            let variants = [0_usize, 2];
+            Ok((
+                cases[variants[selected % variants.len()]].1.clone(),
+                Duration::ZERO,
+            ))
+        }
+        // Both short-input forms and an interrupted, held body are retained.
+        2 if selected % 3 == 2 => Ok((cases[4].1.clone(), Duration::from_millis(500))),
+        2 => {
+            let variants = [3_usize, 4];
+            Ok((
+                cases[variants[selected % variants.len()]].1.clone(),
+                Duration::ZERO,
+            ))
+        }
+        _ => Err(AppError("W06_SCHEDULE")),
+    }
+}
+
+async fn w06_invalid_proof(
+    plan: &ValidatedPlan,
+    index: usize,
+    origin: Instant,
+) -> AppResult<(u64, u64, u64)> {
+    let payment = plan
+        .invalid_proof
+        .as_ref()
+        .ok_or(AppError("INVALID_PROOF_PLAN"))?;
+    let mut entry = Vec::with_capacity(payment.len() + 4);
+    put_bytes(&mut entry, payment).map_err(|_| AppError("INVALID_PROOF_FRAME"))?;
+    let offered = elapsed_ns(origin);
+    let response = w06_rpc(
+        plan,
+        u64::try_from(index + 1).map_err(|_| AppError("W06_ENGINE_RPC"))?,
+        "broadcast_tx_sync",
+        json!({"tx":cec_api::encode(&entry)}),
+    )
+    .await?;
+    let written = offered;
+    let hash = response["hash"].as_str();
+    if response["code"].as_u64() != Some(1)
+        || !hash.is_some_and(|value| {
+            value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    {
+        return Err(AppError("W06_CHECK_TX_NOT_INVALID"));
+    }
+    Ok((offered, written, elapsed_ns(origin)))
+}
+
+async fn w06_rpc(
+    plan: &ValidatedPlan,
+    id: u64,
+    method: &'static str,
+    params: serde_json::Value,
+) -> AppResult<serde_json::Value> {
+    let profile = plan.source.w06.as_ref().ok_or(AppError("W06_PROFILE"))?;
+    let request = serde_json::to_vec(&json!({
+        "jsonrpc":"2.0", "id":id, "method":method, "params":params
+    }))
+    .map_err(|_| AppError("W06_ENGINE_RPC"))?;
+    let address = profile
+        .engine_rpc_address
+        .parse()
+        .map_err(|_| AppError("W06_ENGINE_RPC"))?;
+    let response = cec_api::http::post_raw(
+        address,
+        "/",
+        request,
+        MAX_OUTPUT_BYTES,
+        Duration::from_millis(plan.source.request_timeout_ms),
+        None,
+    )
+    .await
+    .map_err(|_| AppError("W06_ENGINE_RPC"))?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&response).map_err(|_| AppError("W06_ENGINE_RESPONSE"))?;
+    if value["jsonrpc"].as_str() != Some("2.0")
+        || value["id"].as_u64() != Some(id)
+        || !value["error"].is_null()
+        || !value["result"].is_object()
+    {
+        return Err(AppError("W06_ENGINE_RESPONSE"));
+    }
+    Ok(value["result"].clone())
+}
+
+async fn w06_engine_context(plan: &ValidatedPlan) -> AppResult<()> {
+    let profile = plan.source.w06.as_ref().ok_or(AppError("W06_PROFILE"))?;
+    let status = w06_rpc(plan, 0, "status", json!({})).await?;
+    if status["node_info"]["id"].as_str() != Some(profile.engine_node_id.as_str())
+        || status["node_info"]["network"].as_str() != Some(profile.chain_id.as_str())
+    {
+        return Err(AppError("W06_ENGINE_CONTEXT"));
+    }
+    Ok(())
+}
+
+fn invalid_proof_packet(
+    context: &Context,
+    max_frame: usize,
+    payment: &[u8],
+    index: usize,
+) -> AppResult<Vec<u8>> {
+    let mut body = Vec::with_capacity(payment.len() + 4);
+    put_bytes(&mut body, payment).map_err(|_| AppError("INVALID_PROOF_FRAME"))?;
+    let mut request_id = [0u8; 16];
+    request_id[..8].copy_from_slice(b"N02PROOF");
+    request_id[8..].copy_from_slice(
+        &u64::try_from(index)
+            .map_err(|_| AppError("INVALID_PROOF_FRAME"))?
+            .to_le_bytes(),
+    );
+    cec_network::fixed::encode(context, 1, request_id, &body, max_frame)
+        .map_err(|_| AppError("INVALID_PROOF_FRAME"))
+}
+
+fn n02_proof_batch(round: usize) -> Option<usize> {
+    [0_usize, 21, 42, 63]
+        .into_iter()
+        .position(|selected| round == selected)
+}
+
 fn build_swarm(
     key: &identity::Keypair,
     plan: &ValidatedPlan,
@@ -710,7 +1074,14 @@ fn build_swarm(
         [(StreamProtocol::new(PROTOCOL), ProtocolSupport::Outbound)],
         request_response::Config::default()
             .with_request_timeout(Duration::from_millis(plan.source.request_timeout_ms))
-            .with_max_concurrent_streams(plan.source.incomplete_prefix.count.max(1)),
+            .with_max_concurrent_streams(
+                plan.source
+                    .w06
+                    .as_ref()
+                    .map_or(plan.source.incomplete_prefix.count.max(1), |profile| {
+                        profile.max_malformed_outstanding
+                    }),
+            ),
     );
     Ok(Swarm::new(
         transport,
@@ -722,6 +1093,32 @@ fn build_swarm(
 }
 
 fn planned_outcomes(plan: &ValidatedPlan) -> Vec<Outcome> {
+    if let Some(profile) = &plan.source.w06 {
+        let count = w06_shape(&plan.source.schema, profile)
+            .map(|(count, _)| count)
+            .unwrap_or(0);
+        return [
+            ("invalid-envelope", "invalid_envelope"),
+            ("over-bound-frame", "over_bound_frame"),
+            ("truncated-interrupted", "truncated_interrupted"),
+            ("malformed-proof", "malformed_proof"),
+        ]
+        .into_iter()
+        .flat_map(|(identity, case)| {
+            (0..count).map(move |index| Outcome {
+                request_identity: format!("{identity}:{index:03}"),
+                case: case.to_owned(),
+                offered: false,
+                written: false,
+                terminal: None,
+                code: None,
+                sender_offer_elapsed_ns: None,
+                local_write_flush_elapsed_ns: None,
+                sender_terminal_elapsed_ns: None,
+            })
+        })
+        .collect();
+    }
     let mut outcomes = CASES
         .iter()
         .map(|case| Outcome {
@@ -736,10 +1133,10 @@ fn planned_outcomes(plan: &ValidatedPlan) -> Vec<Outcome> {
             sender_terminal_elapsed_ns: None,
         })
         .collect::<Vec<_>>();
-    outcomes.extend(
-        (0..plan.source.incomplete_prefix.count).map(|index| Outcome {
-            request_identity: format!("incomplete:{index:02}"),
-            case: "incomplete_prefix".to_owned(),
+    if let Some(proof) = plan.source.invalid_proof.as_ref() {
+        outcomes.extend((0..proof.attempts).map(|index| Outcome {
+            request_identity: format!("invalid-proof:{index:02}"),
+            case: "invalid_proof".to_owned(),
             offered: false,
             written: false,
             terminal: None,
@@ -747,7 +1144,22 @@ fn planned_outcomes(plan: &ValidatedPlan) -> Vec<Outcome> {
             sender_offer_elapsed_ns: None,
             local_write_flush_elapsed_ns: None,
             sender_terminal_elapsed_ns: None,
-        }),
+        }));
+    }
+    outcomes.extend(
+        (0..plan.source.incomplete_prefix.count * plan.source.incomplete_prefix.rounds).map(
+            |index| Outcome {
+                request_identity: format!("incomplete:{index:02}"),
+                case: "incomplete_prefix".to_owned(),
+                offered: false,
+                written: false,
+                terminal: None,
+                code: None,
+                sender_offer_elapsed_ns: None,
+                local_write_flush_elapsed_ns: None,
+                sender_terminal_elapsed_ns: None,
+            },
+        ),
     );
     outcomes
 }
@@ -769,6 +1181,13 @@ fn record_written(
     }
     outcomes[index].written = true;
     outcomes[index].local_write_flush_elapsed_ns = Some(notice.local_flush_elapsed_ns);
+    if outcomes[index].case == "incomplete_prefix" {
+        println!(
+            "N02_PRESSURE_ACTIVE elapsed_ns={}",
+            notice.local_flush_elapsed_ns
+        );
+        let _ = io::stdout().flush();
+    }
     Ok(())
 }
 
@@ -808,7 +1227,7 @@ fn failure_class(error: request_response::OutboundFailure) -> (Terminal, &'stati
 
 fn handle_swarm_event(
     event: SwarmEvent<request_response::Event<RawRequest, Vec<u8>>>,
-    expected_target: PeerId,
+    plan: &ValidatedPlan,
     origin: Instant,
     pending: &mut HashMap<request_response::OutboundRequestId, usize>,
     outcomes: &mut [Outcome],
@@ -816,16 +1235,41 @@ fn handle_swarm_event(
     match event {
         SwarmEvent::Behaviour(request_response::Event::Message {
             peer,
-            message: request_response::Message::Response { request_id, .. },
+            message:
+                request_response::Message::Response {
+                    request_id,
+                    response,
+                },
             ..
         }) => {
-            if peer != expected_target {
+            if peer != plan.target {
                 return Err(AppError("UNEXPECTED_PEER"));
             }
+            let index = *pending
+                .get(&request_id)
+                .ok_or(AppError("INTERNAL_TERMINAL_ID"))?;
+            let exact_invalid_proof = matches!(
+                outcomes[index].case.as_str(),
+                "invalid_proof" | "malformed_proof"
+            ) && Frame::decode(
+                &response,
+                &plan.context,
+                plan.source.max_frame,
+            )
+            .is_ok_and(|frame| {
+                frame.message_type == 10
+                    && frame.body.len() == 2
+                    && cec_api::Code::try_from(u16::from_le_bytes([frame.body[0], frame.body[1]]))
+                        == Ok(cec_api::Code::InvalidProof)
+            });
             record_terminal(
                 request_id,
                 Terminal::Completed,
-                "UNEXPECTED_RESPONSE",
+                if exact_invalid_proof {
+                    "INVALID_PROOF"
+                } else {
+                    "UNEXPECTED_RESPONSE"
+                },
                 elapsed_ns(origin),
                 pending,
                 outcomes,
@@ -837,7 +1281,7 @@ fn handle_swarm_event(
             error,
             ..
         }) => {
-            if peer != expected_target {
+            if peer != plan.target {
                 return Err(AppError("UNEXPECTED_PEER"));
             }
             let (terminal, code) = failure_class(error);
@@ -908,7 +1352,7 @@ async fn poll_pending(
                 record_written(value.ok_or(AppError("WRITTEN_CHANNEL_CLOSED"))?, accounting.indexes, accounting.outcomes)?;
             }
             event = swarm.select_next_some() => {
-                handle_swarm_event(event, plan.target, origin, accounting.pending, accounting.outcomes)?;
+                handle_swarm_event(event, plan, origin, accounting.pending, accounting.outcomes)?;
             }
             _ = shutdown.as_mut() => return Ok(PollEnd::Cancelled),
             _ = tokio::time::sleep_until(deadline) => return Ok(PollEnd::Cancelled),
@@ -934,7 +1378,7 @@ async fn drain_after_cancellation(
                 record_written(value.ok_or(AppError("WRITTEN_CHANNEL_CLOSED"))?, accounting.indexes, accounting.outcomes)?;
             }
             event = swarm.select_next_some() => {
-                handle_swarm_event(event, plan.target, origin, accounting.pending, accounting.outcomes)?;
+                handle_swarm_event(event, plan, origin, accounting.pending, accounting.outcomes)?;
             }
             _ = tokio::time::sleep_until(drain) => break,
         }
@@ -1009,6 +1453,89 @@ enum Lifecycle {
     Incomplete(&'static str),
 }
 
+async fn execute_w06_schedule(
+    swarm: &mut RawSwarm,
+    plan: &ValidatedPlan,
+    cases: &[(&'static str, Vec<u8>)],
+    accounting: &mut Accounting<'_>,
+    deadline: Instant,
+    origin: Instant,
+    shutdown: &mut Pin<Box<dyn Future<Output = io::Result<()>> + Send>>,
+) -> AppResult<PollEnd> {
+    let profile = plan.source.w06.as_ref().ok_or(AppError("W06_PROFILE"))?;
+    let (count, _) = w06_shape(&plan.source.schema, profile).ok_or(AppError("W06_PROFILE"))?;
+    let count_u64 = u64::try_from(count).map_err(|_| AppError("W06_SCHEDULE"))?;
+    w06_engine_context(plan).await?;
+    println!(
+        "W06_PRESSURE_STARTED seed={} elapsed_ns={}",
+        profile.seed,
+        elapsed_ns(origin)
+    );
+    io::stdout().flush().map_err(|_| AppError("W06_MARKER"))?;
+    for wave in 0..count {
+        let offset_ms = profile
+            .offered_duration_ms
+            .checked_mul(u64::try_from(wave).map_err(|_| AppError("W06_SCHEDULE"))?)
+            .and_then(|value| value.checked_div(count_u64))
+            .ok_or(AppError("W06_SCHEDULE"))?;
+        tokio::time::sleep_until(origin + Duration::from_millis(offset_ms)).await;
+        if Instant::now() >= deadline {
+            return Err(AppError("W06_DEADLINE"));
+        }
+        for category in 0..3 {
+            let outcome_index = category * count + wave;
+            let (packet, hold) = w06_raw_packet(category, wave, cases, profile.seed)?;
+            offer(swarm, plan, outcome_index, packet, hold, origin, accounting)?;
+        }
+        let proof_index = 3 * count + wave;
+        let transport = if profile.mode == "cec" {
+            let packet = invalid_proof_packet(
+                &plan.context,
+                plan.source.max_frame,
+                plan.invalid_proof
+                    .as_deref()
+                    .ok_or(AppError("INVALID_PROOF_PLAN"))?,
+                wave,
+            )?;
+            offer(
+                swarm,
+                plan,
+                proof_index,
+                packet,
+                Duration::ZERO,
+                origin,
+                accounting,
+            )?;
+            poll_pending(swarm, plan, accounting, deadline, origin, shutdown).await?
+        } else {
+            let (proof, transport) = tokio::join!(
+                w06_invalid_proof(plan, wave, origin),
+                poll_pending(swarm, plan, accounting, deadline, origin, shutdown),
+            );
+            let (offered, written, terminal) = proof?;
+            let outcome = &mut accounting.outcomes[proof_index];
+            outcome.offered = true;
+            outcome.written = true;
+            outcome.terminal = Some(Terminal::Completed);
+            outcome.code = Some("INVALID_PROOF");
+            outcome.sender_offer_elapsed_ns = Some(offered);
+            outcome.local_write_flush_elapsed_ns = Some(written);
+            outcome.sender_terminal_elapsed_ns = Some(terminal);
+            transport?
+        };
+        match transport {
+            PollEnd::Terminal => {}
+            PollEnd::Cancelled => return Ok(PollEnd::Cancelled),
+        }
+    }
+    println!(
+        "W06_PRESSURE_OFFER_COMPLETE elapsed_ns={}",
+        elapsed_ns(origin)
+    );
+    io::stdout().flush().map_err(|_| AppError("W06_MARKER"))?;
+    Ok(PollEnd::Terminal)
+}
+
 fn finalize_report(
     plan: &ValidatedPlan,
     plan_hash: String,
@@ -1067,25 +1594,70 @@ fn finalize_report(
             .filter(|outcome| outcome.terminal == Terminal::Cancelled)
             .count(),
     };
-    let named_written = outcomes[..CASES.len()]
-        .iter()
-        .all(|outcome| outcome.written);
-    let pressure_written = outcomes[CASES.len()..]
-        .iter()
-        .any(|outcome| outcome.written);
-    let expected_terminals = outcomes
-        .iter()
-        .all(|outcome| matches!(outcome.terminal, Terminal::Refused | Terminal::TimedOut));
+    let (named_written, proof_expected, pressure_written, expected_terminals) =
+        if let Some(profile) = &plan.source.w06 {
+            let count = w06_shape(&plan.source.schema, profile)
+                .map(|(count, _)| count)
+                .unwrap_or(0);
+            let raw = &outcomes[..3 * count];
+            let proof = &outcomes[3 * count..];
+            (
+                raw.iter().all(|outcome| outcome.written),
+                proof.iter().all(|outcome| {
+                    outcome.offered
+                        && outcome.written
+                        && outcome.terminal == Terminal::Completed
+                        && outcome.code == "INVALID_PROOF"
+                }),
+                raw.iter().any(|outcome| outcome.written),
+                raw.iter().all(|outcome| {
+                    matches!(outcome.terminal, Terminal::Refused | Terminal::TimedOut)
+                }),
+            )
+        } else {
+            let proof_count = plan
+                .source
+                .invalid_proof
+                .as_ref()
+                .map_or(0, |proof| proof.attempts);
+            let pressure_start = CASES.len() + proof_count;
+            (
+                outcomes[..CASES.len()]
+                    .iter()
+                    .all(|outcome| outcome.written),
+                outcomes[CASES.len()..pressure_start].iter().all(|outcome| {
+                    outcome.offered
+                        && outcome.written
+                        && outcome.terminal == Terminal::Completed
+                        && outcome.code == "INVALID_PROOF"
+                }),
+                outcomes[pressure_start..]
+                    .iter()
+                    .any(|outcome| outcome.written),
+                outcomes.iter().enumerate().all(|(index, outcome)| {
+                    (CASES.len()..pressure_start).contains(&index)
+                        || matches!(outcome.terminal, Terminal::Refused | Terminal::TimedOut)
+                }),
+            )
+        };
     let (status, error_code) = match lifecycle {
         Lifecycle::Incomplete(code) => ("incomplete_error", Some(code)),
         Lifecycle::Cancelled => ("cancelled", None),
-        Lifecycle::Finished if named_written && pressure_written && expected_terminals => {
+        Lifecycle::Finished
+            if named_written && proof_expected && pressure_written && expected_terminals =>
+        {
             ("completed", None)
         }
         Lifecycle::Finished => ("completed_with_failures", None),
     };
     Report {
-        schema: RESULT_SCHEMA,
+        schema: if plan.source.schema == W06_MEASURED_PLAN_SCHEMA {
+            W06_MEASURED_RESULT_SCHEMA
+        } else if plan.source.w06.is_some() {
+            W06_RESULT_SCHEMA
+        } else {
+            RESULT_SCHEMA
+        },
         plan_sha256: plan_hash,
         run_id: plan.source.run_id.clone(),
         role: ROLE,
@@ -1101,6 +1673,26 @@ fn finalize_report(
         },
         counts,
         outcomes,
+        w06: plan.source.w06.as_ref().map(|profile| {
+            let (count, _) = w06_shape(&plan.source.schema, profile).unwrap_or((0, 0));
+            let (proof_entrypoint, proof_rejection) =
+                w06_proof_entrypoint(&profile.mode).unwrap_or(("invalid", "invalid"));
+            W06Report {
+                mode: profile.mode.clone(),
+                seed: profile.seed,
+                offered_duration_ms: profile.offered_duration_ms,
+                max_malformed_outstanding: profile.max_malformed_outstanding,
+                proof_entrypoint,
+                proof_rejection,
+                framing_scope: "production_cec_noise_tcp_yamux_fixed_request_transport",
+                categories: W06CategoriesReport {
+                    invalid_envelope: count,
+                    over_bound_frame: count,
+                    truncated_interrupted: count,
+                    malformed_proof: count,
+                },
+            }
+        }),
     }
 }
 
@@ -1180,22 +1772,11 @@ async fn execute_inner(
     let mut cancelled = false;
     let mut failure = None;
 
-    for (index, (_, bytes)) in cases.into_iter().enumerate() {
-        if let Err(error) = offer(
+    if plan.source.w06.is_some() {
+        match execute_w06_schedule(
             &mut swarm,
             &plan,
-            index,
-            bytes,
-            Duration::ZERO,
-            origin,
-            &mut accounting,
-        ) {
-            failure = Some(error.0);
-            break;
-        }
-        match poll_pending(
-            &mut swarm,
-            &plan,
+            &cases,
             &mut accounting,
             deadline,
             origin,
@@ -1203,46 +1784,24 @@ async fn execute_inner(
         )
         .await
         {
-            Ok(PollEnd::Cancelled) => {
-                cancelled = true;
-                break;
-            }
             Ok(PollEnd::Terminal) => {}
-            Err(error) => {
+            Ok(PollEnd::Cancelled) => cancelled = true,
+            Err(error) => failure = Some(error.0),
+        }
+    } else {
+        for (index, (_, bytes)) in cases.into_iter().enumerate() {
+            if let Err(error) = offer(
+                &mut swarm,
+                &plan,
+                index,
+                bytes,
+                Duration::ZERO,
+                origin,
+                &mut accounting,
+            ) {
                 failure = Some(error.0);
                 break;
             }
-        }
-        #[cfg(test)]
-        if fail_after_named == Some(index + 1) {
-            failure = Some("INJECTED_POST_START");
-            break;
-        }
-    }
-
-    if !cancelled && failure.is_none() {
-        match u32::try_from(plan.source.max_frame) {
-            Ok(length) => {
-                let mut incomplete = length.to_le_bytes().to_vec();
-                incomplete.push(0);
-                for offset in 0..plan.source.incomplete_prefix.count {
-                    if let Err(error) = offer(
-                        &mut swarm,
-                        &plan,
-                        CASES.len() + offset,
-                        incomplete.clone(),
-                        Duration::from_millis(plan.source.incomplete_prefix.hold_ms),
-                        origin,
-                        &mut accounting,
-                    ) {
-                        failure = Some(error.0);
-                        break;
-                    }
-                }
-            }
-            Err(_) => failure = Some("CASE_GENERATION"),
-        }
-        if failure.is_none() {
             match poll_pending(
                 &mut swarm,
                 &plan,
@@ -1253,9 +1812,141 @@ async fn execute_inner(
             )
             .await
             {
-                Ok(PollEnd::Cancelled) => cancelled = true,
+                Ok(PollEnd::Cancelled) => {
+                    cancelled = true;
+                    break;
+                }
                 Ok(PollEnd::Terminal) => {}
-                Err(error) => failure = Some(error.0),
+                Err(error) => {
+                    failure = Some(error.0);
+                    break;
+                }
+            }
+            #[cfg(test)]
+            if fail_after_named == Some(index + 1) {
+                failure = Some("INJECTED_POST_START");
+                break;
+            }
+        }
+
+        let proof_count = plan
+            .source
+            .invalid_proof
+            .as_ref()
+            .map_or(0, |proof| proof.attempts);
+        let pressure_start = CASES.len() + proof_count;
+        for round in 0..plan.source.incomplete_prefix.rounds {
+            if cancelled || failure.is_some() {
+                break;
+            }
+            match u32::try_from(plan.source.max_frame) {
+                Ok(length) => {
+                    let mut incomplete = length.to_le_bytes().to_vec();
+                    incomplete.push(0);
+                    for offset in 0..plan.source.incomplete_prefix.count {
+                        if let Err(error) = offer(
+                            &mut swarm,
+                            &plan,
+                            pressure_start + round * plan.source.incomplete_prefix.count + offset,
+                            incomplete.clone(),
+                            Duration::from_millis(plan.source.incomplete_prefix.hold_ms),
+                            origin,
+                            &mut accounting,
+                        ) {
+                            failure = Some(error.0);
+                            break;
+                        }
+                    }
+                }
+                Err(_) => failure = Some("CASE_GENERATION"),
+            }
+            if failure.is_none() {
+                match poll_pending(
+                    &mut swarm,
+                    &plan,
+                    &mut accounting,
+                    deadline,
+                    origin,
+                    &mut shutdown,
+                )
+                .await
+                {
+                    Ok(PollEnd::Cancelled) => cancelled = true,
+                    Ok(PollEnd::Terminal) => {}
+                    Err(error) => failure = Some(error.0),
+                }
+            }
+            // The first flushed slow-prefix wave releases the controller's honest
+            // payment. Pace four proof batches across the full repeated-prefix
+            // schedule so actual submit/recipient/respend events can be bracketed
+            // inside proof load without exceeding four malformed requests in flight.
+            if let Some(proof_batch) = n02_proof_batch(round)
+                && !cancelled
+                && failure.is_none()
+                && let (Some(config), Some(payment)) = (
+                    plan.source.invalid_proof.as_ref(),
+                    plan.invalid_proof.as_ref(),
+                )
+            {
+                let batch_start = proof_batch * config.max_inflight;
+                if batch_start < config.attempts {
+                    for offset in 0..config
+                        .max_inflight
+                        .min(config.attempts.saturating_sub(batch_start))
+                    {
+                        let proof_index = batch_start + offset;
+                        match invalid_proof_packet(
+                            &plan.context,
+                            plan.source.max_frame,
+                            payment,
+                            proof_index,
+                        ) {
+                            Ok(packet) => {
+                                if let Err(error) = offer(
+                                    &mut swarm,
+                                    &plan,
+                                    CASES.len() + proof_index,
+                                    packet,
+                                    Duration::ZERO,
+                                    origin,
+                                    &mut accounting,
+                                ) {
+                                    failure = Some(error.0);
+                                    break;
+                                }
+                                // The receiver deliberately has one bounded
+                                // verification worker. Wait for this exact
+                                // proof verdict before offering the next one,
+                                // so permit pressure cannot turn a required
+                                // InvalidProof classification into Busy.
+                                match poll_pending(
+                                    &mut swarm,
+                                    &plan,
+                                    &mut accounting,
+                                    deadline,
+                                    origin,
+                                    &mut shutdown,
+                                )
+                                .await
+                                {
+                                    Ok(PollEnd::Cancelled) => {
+                                        cancelled = true;
+                                        break;
+                                    }
+                                    Ok(PollEnd::Terminal) => {}
+                                    Err(error) => {
+                                        failure = Some(error.0);
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                failure = Some(error.0);
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1665,7 +2356,10 @@ mod tests {
             incomplete_prefix: IncompletePrefix {
                 count: 2,
                 hold_ms: 450,
+                rounds: 1,
             },
+            invalid_proof: None,
+            w06: None,
         }
     }
 
@@ -1713,6 +2407,88 @@ mod tests {
                 .iter()
                 .all(|(_, bytes)| Frame::decode(bytes, &context(), 4096).is_err())
         );
+    }
+
+    #[test]
+    fn n02_proof_batches_span_the_full_fixed_pressure_schedule() {
+        assert_eq!(
+            (0..64)
+                .filter_map(|round| n02_proof_batch(round).map(|batch| (round, batch)))
+                .collect::<Vec<_>>(),
+            [(0, 0), (21, 1), (42, 2), (63, 3)]
+        );
+    }
+
+    #[test]
+    fn n02_deadline_covers_each_sequential_proof_verdict() {
+        let key_a = identity::Keypair::generate_ed25519();
+        let key_b = identity::Keypair::generate_ed25519();
+        let mut candidate = plan(
+            key_a.public().to_peer_id(),
+            key_b.public().to_peer_id(),
+            "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
+        );
+        candidate.request_timeout_ms = 1_000;
+        candidate.drain_timeout_ms = 1_000;
+        candidate.incomplete_prefix.rounds = 64;
+        candidate.invalid_proof = Some(InvalidProof {
+            path: "/tmp/not-read.json".into(),
+            sha256: "00".repeat(32),
+            accepted_root_hex: "00".repeat(32),
+            fee_atomic: 1,
+            attempts: 16,
+            max_inflight: 4,
+        });
+        candidate.overall_deadline_ms = 91_999;
+        assert_eq!(
+            validate_plan(candidate, loopback_snapshot()).unwrap_err().0,
+            "PLAN_BOUNDS"
+        );
+    }
+
+    #[test]
+    fn w06_shapes_and_proof_frontends_are_closed_and_distinct() {
+        let readiness = W06Profile {
+            mode: "cec".into(),
+            seed: 20_260_930,
+            offered_duration_ms: 10_000,
+            max_malformed_outstanding: 4,
+            engine_rpc_address: "127.0.0.1:1".into(),
+            engine_node_id: "0".repeat(40),
+            chain_id: "cec0-test".into(),
+            categories: W06Categories {
+                invalid_envelope: 16,
+                over_bound_frame: 16,
+                truncated_interrupted: 16,
+                malformed_proof: 16,
+            },
+        };
+        let mut measured = readiness.clone();
+        measured.offered_duration_ms = 100_000;
+        measured.categories = W06Categories {
+            invalid_envelope: 160,
+            over_bound_frame: 160,
+            truncated_interrupted: 160,
+            malformed_proof: 160,
+        };
+        assert_eq!(w06_shape(W06_PLAN_SCHEMA, &readiness), Some((16, 10_000)));
+        assert_eq!(
+            w06_shape(W06_MEASURED_PLAN_SCHEMA, &measured),
+            Some((160, 100_000))
+        );
+        assert_eq!(w06_shape(W06_PLAN_SCHEMA, &measured), None);
+        assert_eq!(
+            w06_proof_entrypoint("cec").unwrap(),
+            (
+                "production_cec_noise_tcp_yamux_fixed_request_type_1",
+                "exact_fixed_response_type_10_invalid_proof"
+            )
+        );
+        assert_eq!(
+            w06_proof_entrypoint("bft-control").unwrap().0,
+            "native_comet_broadcast_tx_sync_check_tx"
+        );
+        assert_eq!(w06_proof_entrypoint("other").unwrap_err().0, "W06_MODE");
     }
 
     #[test]
@@ -2147,7 +2923,7 @@ mod tests {
             host_user: 11,
         };
         assert_eq!(
-            validate_plan(candidate.clone(), wrong).unwrap_err().0,
+            validate_address(&candidate.target, wrong).unwrap_err().0,
             "TARGET_NAMESPACE"
         );
         let equal_host = NamespaceSnapshot {
@@ -2157,7 +2933,9 @@ mod tests {
             host_user: 11,
         };
         assert_eq!(
-            validate_plan(candidate.clone(), equal_host).unwrap_err().0,
+            validate_address(&candidate.target, equal_host)
+                .unwrap_err()
+                .0,
             "TARGET_NAMESPACE"
         );
         let isolated = NamespaceSnapshot {
@@ -2167,7 +2945,7 @@ mod tests {
             host_user: 11,
         };
         assert_eq!(
-            validate_plan(candidate, isolated).unwrap().scope,
+            validate_address(&candidate.target, isolated).unwrap().1,
             "isolated_cec_lab_v1"
         );
     }
