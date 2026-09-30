@@ -2179,7 +2179,7 @@ class ConcurrentExport(unittest.TestCase):
             value['timing']['pressure_last_offer_lower_ns'])
         self.put(directory / 'w06-result.json', value)
         workload_path = self.put(self.base / 'retained-w06-workload.json', builder.workload('measured' if measured else 'readiness'))
-        supervisor.update(w06_purpose='measured' if measured else 'readiness', w06_authority={'path': str(authority_path), 'sha256': authority_hash},
+        supervisor.update(w06_purpose=public.M.MEASURED_SCOPE if measured else public.M.SCOPE, w06_authority={'path': str(authority_path), 'sha256': authority_hash},
             workload_sha256=X.S.sha(workload_path), freezes=freezes, cleanup_failure_codes=[])
         supervisor['plans']['wrapper_sha256'] = wrapper_hash
         supervisor['honest_driver'] = X.S.validate_trace(directory, RUN_ID, HASH, mode, kind, wrapper_hash, freezes['expected_trace_provenance'])
@@ -2246,6 +2246,16 @@ class ConcurrentExport(unittest.TestCase):
                     self.put(context[3] / filename, value)
                     with self.assertRaises((X.Failure, X.S.Failure)): self.run_combine(context, execution='w06')
 
+    def test_w06_population_scope_requires_actual_producer_value_and_native_join(self):
+        for value, code in [('readiness', 'W06_TYPED_PURPOSE'),
+                            ('A5_MEASURED_POPULATION', 'W06_TYPED_PURPOSE_JOIN')]:
+            with self.subTest(value=value):
+                self.tmp.cleanup(); self.setUp()
+                with patch.object(X, 'SUPPORT', self.base / 'synthetic-support'), self.w06_authority_boundary():
+                    fixture = self.w06_fixture()
+                    fixture[2]['w06_purpose'] = value
+                    self.expect(code, self.bundle, fixture)
+
     def test_w06_full_measured_trace_requires_authenticated_future_plan_before_candidate(self):
         for mode in ('cec', 'bft-control'):
             for kind in ('real_wallet', 'consensus_only'):
@@ -2278,6 +2288,8 @@ class ConcurrentExport(unittest.TestCase):
         self.assertEqual(companion['honest_census']['not_dispatched_actions'], 1)
         self.assertIsNone(companion['finite_completion_rates_per_second'])
         self.assertIsNone(companion['sustained_throughput'])
+        self.assertIn('a later helper tail is unsampled', ' '.join(result['limitations']))
+        self.assertIn(b'a later helper tail is unsampled', X.w06_report(result, companion))
 
     def test_w06_actual_canary_scan_retains_failed_private_staging(self):
         with patch.object(X, 'SUPPORT', self.base / 'synthetic-support'), self.w06_authority_boundary():

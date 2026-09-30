@@ -2846,8 +2846,10 @@ def attach_measured_context(run, directory, supervisor, freezes, identity, input
 def w06_readback(run, directory, supervisor, freezes, hashes, inputs):
     case = frozen_contract('crates/cec-lab/tests/a5_malformed_native.py', freezes)
     native, hashes['w06_result'] = inputs.read(directory / 'w06-result.json')
-    purpose = supervisor.get('w06_purpose')
-    require(purpose in ('readiness', 'measured'), 'W06_TYPED_PURPOSE')
+    population_scope = supervisor.get('w06_purpose')
+    require(population_scope in (case.SCOPE, case.MEASURED_SCOPE), 'W06_TYPED_PURPOSE')
+    purpose = 'measured' if population_scope == case.MEASURED_SCOPE else 'readiness'
+    require(native.get('purpose') == population_scope, 'W06_TYPED_PURPOSE_JOIN')
     contract_call(case.validate_result, native, purpose=purpose)
     require(native == supervisor['driver'] and native['run_id'] == run.manifest['run_id']
             and native['manifest_sha256'] == run.manifest_hash and native['mode'] == run.manifest['mode']
@@ -2948,7 +2950,7 @@ def w06_aggregate(trace, setup, resources, manifest, native):
         'respendable': count('target_notes_spendable'), 'rejected': sum(row['outcome'] == 'LOCAL_REJECTED' for row in rows),
         'stalled': sum(row['outcome'] == 'POLL_LIMIT' for row in rows), 'timed_out': sum(row['outcome'] == 'TIMED_OUT' for row in rows)}
     limitations = experiment_limitations(trace, readiness=True) + [
-        'W06 honest and malformed populations are separate. Whole-service resources cover both. No capacity or saturation inference.',
+        'W06 honest and malformed populations are separate. Periodic and storage samples stop at honest-driver terminal; a later helper tail is unsampled. Lifecycle, whole-service kernel counters and network accounting retain their separate recorded scopes. No capacity or saturation inference.',
         'Latency aggregates remain null; actual per-action timing values and censored nulls are retained in the trace and journals.']
     result = {'schema_version': 'cec-benchmark-result-v0', 'status': 'PASS',
         'run_id': manifest['run_id'], 'mode': manifest['mode'], 'config_hash_hex': manifest['config_hash_hex'],
@@ -2983,7 +2985,7 @@ def w06_report(result, companion):
         + 'Purpose: ' + companion['purpose'] + '. Honest actions: ' + str(companion['planned'])
         + '; warmup: 1. Actual scheduled window: ' + str(companion['scheduled_seconds']) + ' seconds.\n\n'
         + 'Honest and malformed populations remain separate. trace.json and role journals retain actual outcomes and nullable clocks; '
-        + 'w06.json retains typed pressure, source and stopped signed-replay bindings. resources.json covers the whole service. '
+        + 'w06.json retains typed pressure, source and stopped signed-replay bindings. Periodic and storage samples stop at honest-driver terminal; a later helper tail is unsampled. resources.json retains the separate lifecycle, whole-service kernel and network accounting scopes. '
         + 'No population is merged into a completion rate. No capacity, superiority or A4/A5 acceptance claim. '
         + 'Actual wallet-derived privacy scans remain mandatory for every declared group.\n').encode('ascii')
 
