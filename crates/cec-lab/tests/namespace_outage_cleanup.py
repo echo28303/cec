@@ -358,8 +358,10 @@ class W07CleanupCases(unittest.TestCase):
         # The reviewed C11 successor adds authenticated forwarder terminal
         # evidence and per-role drain/reap. The W07 cleanup class is unchanged;
         # its lifecycle assertions above remain the behavior contract.
+        # Reviewed source06 (25e185b9) adds closed service deadline profiles
+        # outside this class; bind that reviewed runtime baseline exactly.
         self.assertEqual(hashlib.sha256(prior).hexdigest(),
-                         '9529bb40c00217f4d5b1685ddb331d40b77f86a2026765edcf30b3bfccaecea9')
+                         '0efadb1118632ecf36d3500e97d553c9dc18fce151ff411cf3930e931a311a2b')
 
     def test_unplanned_original_v003_zero_exit_before_arm_is_incomplete(self):
         for kind in ('engine', 'node'):
