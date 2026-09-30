@@ -100,7 +100,8 @@ class RuntimeContract:
     entry authority. That separate coordinator remains required.
     """
     __slots__ = ('kind', 'input_schema', 'schema', 'directory_name', 'scope',
-                 'entrypoint', 'extra_sources', 'checkpoint_limit', 'child_limit')
+                 'entrypoint', 'extra_sources', 'checkpoint_limit', 'child_limit',
+                 'deadline_profile', 'service_seconds', 'work_seconds', 'benchmark_sha256')
     CONCURRENT_SOURCES = frozenset(('ironwood-concurrent-namespace.py',
         'cec-bench-concurrent.py', 'cec-bench-closed-loop.py', 'cec-bench-storage.py',
         'cec-bench-network.py', 'cec-bench-network-producer.py', 'cec-bench-network-hook.py',
@@ -115,14 +116,28 @@ class RuntimeContract:
     FORMED_WITHHOLDING_SOURCES = frozenset(('ironwood-formed-withholding.py',
         'cec-formed-withholding-client.py'))
 
-    def __init__(self, kind='smoke', *, extra_sources=None):
+    # Short service profiles reserve 135s after the 45s retained cleanup.
+    # Preparation (90s) and final collection (200s) are inside the work bound.
+    DEADLINE_PROFILES = types.MappingProxyType({
+        'ordinary': (1250, 1000), 'n02-positive': (900, 720), 'w09': (900, 720),
+        'recovery': (600, 420), 'w06-readiness': (600, 420), 'w06-measured': (1250, 1000)})
+
+    def __init__(self, kind='smoke', *, extra_sources=None, deadline_profile='ordinary',
+                 benchmark_sha256=None):
         need(kind in ('smoke', 'concurrent', 'publication', 'formed-withholding'), 'RUNTIME_CONTRACT_KIND')
+        need(type(deadline_profile) is str and deadline_profile in self.DEADLINE_PROFILES
+             and (kind == 'concurrent' or deadline_profile == 'ordinary')
+             and (benchmark_sha256 is None or kind == 'concurrent' and hexdigest(benchmark_sha256))
+             and (deadline_profile == 'ordinary' or benchmark_sha256 is not None), 'RUNTIME_DEADLINE_PROFILE')
+        service_seconds, work_seconds = self.DEADLINE_PROFILES[deadline_profile]
         extras = {} if extra_sources is None else extra_sources
         need(type(extras) is dict and set(extras) == (set() if kind == 'smoke' else
              self.CONCURRENT_SOURCES if kind == 'concurrent' else
              self.FORMED_WITHHOLDING_SOURCES if kind == 'formed-withholding' else self.PUBLICATION_SOURCES)
              and all(hexdigest(value) for value in extras.values()), 'RUNTIME_CONTRACT_SOURCES')
-        values = {'kind': kind, 'extra_sources': types.MappingProxyType(dict(extras)),
+        values = {'kind': kind, 'deadline_profile': deadline_profile,
+            'service_seconds': service_seconds, 'work_seconds': work_seconds,
+            'benchmark_sha256': benchmark_sha256, 'extra_sources': types.MappingProxyType(dict(extras)),
             'input_schema': 'cec-ironwood-namespace-smoke-input-v1' if kind == 'smoke'
                 else 'cec-ironwood-concurrent-namespace-input-v1',
             'schema': 'cec-ironwood-namespace-runtime-v1' if kind == 'smoke'
@@ -3222,9 +3237,11 @@ def prepare(input_path, input_sha256, source_sha256, *, contract=SMOKE_CONTRACT)
     plan = {'schema': contract.schema, 'directory': str(DIRECTORY),
             'input': value, 'input_sha256': input_sha256, 'routes': routes,
             'uid': os.getuid(), 'gid': os.getgid(), 'clock': clock(), 'host_namespaces': namespaces(),
-            'resources': resources, 'origin_ns': origin, 'work_deadline_ns': origin + WORK_SECONDS * 10**9,
-            'stop_deadline_ns': origin + (WORK_SECONDS + STOP_SECONDS) * 10**9,
+            'resources': resources, 'origin_ns': origin, 'work_deadline_ns': origin + contract.work_seconds * 10**9,
+            'stop_deadline_ns': origin + (contract.work_seconds + STOP_SECONDS) * 10**9,
             'scope': contract.scope, 'host_ram_before': ram}
+    if contract.benchmark_sha256 is not None:
+        plan['benchmark_sha256'] = contract.benchmark_sha256
     raw_plan = encoded(plan)
     new_file(DIRECTORY / 'runtime-plan.json', raw_plan)
     PLAN, CONTRACT = {**plan, 'plan_sha256': sha(raw_plan)}, contract
@@ -3243,16 +3260,22 @@ def read_runtime_plan(directory, expected, *, contract=SMOKE_CONTRACT):
     raw = read(directory / 'runtime-plan.json', RESULT_LIMIT)
     need(sha(raw) == expected, 'RUNTIME_PLAN_PIN')
     plan = parsed(raw, RESULT_LIMIT)
+    need(type(plan) is dict, 'RUNTIME_PLAN_FIELDS')
     fields = {'schema', 'directory', 'input', 'input_sha256', 'routes', 'uid', 'gid', 'clock', 'host_namespaces',
               'resources', 'origin_ns', 'work_deadline_ns', 'stop_deadline_ns', 'scope', 'host_ram_before'}
+    if contract.benchmark_sha256 is not None:
+        fields.add('benchmark_sha256')
+        need(plan.get('benchmark_sha256') == contract.benchmark_sha256
+             and sha(read(directory / 'benchmark-input.json', 65536)) == contract.benchmark_sha256,
+             'RETAINED_BENCHMARK_PIN')
     need(type(plan) is dict and set(plan) == fields and plan['schema'] == contract.schema
          and plan['directory'] == str(directory) and plan['scope'] == contract.scope, 'RUNTIME_PLAN_FIELDS')
     value = plan['input']
     input_shape(value, contract)
     need(all(integer(plan[name], 1, 2**64 - 1) for name in ('origin_ns', 'work_deadline_ns', 'stop_deadline_ns'))
          and plan['origin_ns'] <= now_ns()
-         and plan['work_deadline_ns'] == plan['origin_ns'] + WORK_SECONDS * 10**9
-         and plan['stop_deadline_ns'] == plan['origin_ns'] + (WORK_SECONDS + STOP_SECONDS) * 10**9
+         and plan['work_deadline_ns'] == plan['origin_ns'] + contract.work_seconds * 10**9
+         and plan['stop_deadline_ns'] == plan['origin_ns'] + (contract.work_seconds + STOP_SECONDS) * 10**9
          and clock() == plan['clock'], 'RUNTIME_CLOCK')
     need(str(directory.parent.parent) == value['run'], 'RUNTIME_RUN_CONTEXT')
     input_raw = read(directory / 'input.json', 2 * 1024**2)

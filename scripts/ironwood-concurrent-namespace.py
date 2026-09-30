@@ -25,14 +25,14 @@ import time
 import types
 
 SELF = Path(__file__).resolve()
-BASE_SHA = 'd16e860ae98c569228dc139624b50a2949605922efdaa653899b5962773bfd42'
+BASE_SHA = '7ee5ebf7d61a19c571f24de514a867c611b955efe5549885698d52d487e3f4ef'
 PINS = {
     'cec-w07-barrier-peer.py': '9a1f0756e46fef90693ae243587bfe9ce5957d052f83fd22f17cae2afe088151',
     # Reviewed f7140e8 component; native freezes remain separately required.
     'cec-sequential-drain.py': '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321',
     'cec-bench-sequential.py': '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134',
     'cec-benchmark-summary.py': '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f',
-    'cec-bench-concurrent.py': 'af927b36f7a43604b647f148375309d894d7c66aed3da6ab11c9c5930ab54282',
+    'cec-bench-concurrent.py': '99f7f6edbce1d649214705a9ca3be4f303134daf89b8c44ad82115943005df30',
     'cec-benchmark-outage.py': '3e1faf1093d9f8172b0ba3cbc7bb8776c563630fa19dc08e8fa28e8c831fbbb6',
     'cec-bench-closed-loop.py': 'f5fdff4c0acba775b8b5bd7af0fb022416b262d72a33b2778bb55910d0074345',
     'cec-bench-storage.py': '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7',
@@ -390,7 +390,8 @@ def benchmark(raw, plan):
                 and Path(ref['path']).is_absolute() and '..' not in Path(ref['path']).parts
                 and S.hexdigest(ref['sha256']), 'W06_AUTHORITY_REFERENCE')
     elif value.get('schema') == RECOVERY_SCHEMA:
-        require(set(value) == fields | {'a4_recovery'} and value['kind'] == 'real_wallet'
+        require(set(value) == fields | {'a4_recovery', 'workload_id'}
+                and value['workload_id'] == 'NET_TESTS_RECOVERY' and value['kind'] == 'real_wallet'
                 and plan['input']['mode'] == 'cec', 'RECOVERY_SELECTED_BENCHMARK')
         require(type(value['a4_recovery']) is dict, 'RECOVERY_DECLARATION')
     elif value.get('schema') == 'cec-ironwood-sequential-namespace-benchmark-v1':
@@ -1258,7 +1259,8 @@ def execute(value, accounting):
             try:
                 result['cpu_topology'] = B.topology()
                 result['host_ram_before'] = B.host_ram_headroom()
-                result['resource_contract_before'] = B.resource_contract(unit, io_mode=value['cgroup_io_mode'])
+                result['resource_contract_before'] = B.resource_contract(unit, io_mode=value['cgroup_io_mode'],
+                    expected_service_seconds=S.CONTRACT.service_seconds)
                 require(result['resource_contract_before']['relative_path'] == S.PLAN['resources']['cgroup'],
                         'SERVICE_CGROUP_CHANGED')
                 ops = operations(held)
@@ -1493,6 +1495,7 @@ def execute(value, accounting):
                         network_hook=combined_hook if selected_w06 else hook,
                         launch_context=launch, driver_work_deadline_ns=work_deadline,
                         storage_requester=client.sample_request, child_observer=owned.observe,
+                        expected_service_seconds=S.CONTRACT.service_seconds,
                         plan_version='cec-concurrent-load-plan-v1' if sequential else schedule['schema'],
                         **({'w07_hook':w07} if selected_w07 else {}),
                         **({'w09_driver':w09_execution} if selected_w09 else {}))
@@ -1735,7 +1738,8 @@ def execute_positive_runtime(value, accounting, modules):
             try:
                 result['cpu_topology'] = B.topology()
                 result['host_ram_before'] = B.host_ram_headroom()
-                result['resource_contract_before'] = B.resource_contract(unit, io_mode=measurement['cgroup_io_mode'])
+                result['resource_contract_before'] = B.resource_contract(unit, io_mode=measurement['cgroup_io_mode'],
+                    expected_service_seconds=S.CONTRACT.service_seconds)
                 require(result['resource_contract_before']['relative_path'] == S.PLAN['resources']['cgroup'],
                         'SERVICE_CGROUP_CHANGED')
                 ops = operations(held)
@@ -1888,6 +1892,66 @@ def replace_with_namespace(unshare_fd, python_fd, unshare_path, entrypoint, argu
     raise Refused('NAMESPACE_EXEC_RETURNED')
 
 
+def deadline_contract(contract, value, benchmark_sha, *, positive=False):
+    """Select fixed deadlines only after benchmark/input hashes and shape join.
+
+    Schema, case and authenticated workload purpose distinguish readiness from
+    measured W06. JSON and environment never supply a numeric runtime budget.
+    """
+    profile = 'ordinary'
+    require(type(value) is dict and value.get('schema') in (POSITIVE_SCHEMA, W06_SCHEMA, W09_SCHEMA,
+            RECOVERY_SCHEMA, W07_SCHEMA, W08_SCHEMA, 'cec-ironwood-namespace-benchmark-v1',
+            'cec-ironwood-sequential-namespace-benchmark-v1')
+            and (value['schema'] == POSITIVE_SCHEMA) == positive, 'DEADLINE_PROFILE_BENCHMARK')
+    if positive:
+        require(value.get('schema') == POSITIVE_SCHEMA, 'DEADLINE_PROFILE_BENCHMARK')
+        profile = 'n02-positive'
+    elif value.get('schema') in (W06_SCHEMA, W09_SCHEMA):
+        require(value.get('workload_id') == ('W06' if value['schema'] == W06_SCHEMA else 'W09'),
+                'DEADLINE_PROFILE_CASE')
+        measured = value.get('purpose') == 'A5_MEASURED_POPULATION'
+        require(('purpose' not in value or measured) and (value.get('performance_population') is True) == measured,
+                'DEADLINE_PROFILE_PURPOSE')
+        raw = S.read(Path(value['workload']), 65536)
+        require(S.sha(raw) == value['workload_sha256'], 'DEADLINE_PROFILE_WORKLOAD_PIN')
+        workload = S.parsed(raw, 65536)
+        if value['schema'] == W06_SCHEMA:
+            expected = ('cec-a5-w06-measured-workload-v1',
+                        'FUTURE_MEASURED_POPULATION_NOT_AUTHORIZED_IN_THIS_GOAL') if measured else (
+                        'cec-a5-w06-readiness-workload-v2', 'READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION')
+            profile = 'w06-measured' if measured else 'w06-readiness'
+        else:
+            expected = ('cec-a5-w09-measured-workload-v1', 'A5_MEASURED_POPULATION') if measured else (
+                        'cec-a5-w09-readiness-workload-v1', 'READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION')
+            profile = 'w09'
+        require(type(workload) is dict and (workload.get('schema'), workload.get('purpose')) == expected,
+                'DEADLINE_PROFILE_WORKLOAD_PURPOSE')
+    elif value.get('schema') == RECOVERY_SCHEMA:
+        require(value.get('workload_id') == 'NET_TESTS_RECOVERY', 'DEADLINE_PROFILE_CASE')
+        require(value['a4_recovery'].get('schema') == 'cec-a4-successor-recovery-native-v1',
+                'DEADLINE_PROFILE_RECOVERY')
+        profile = 'recovery'
+    return S.RuntimeContract('concurrent', extra_sources=dict(contract.extra_sources),
+                             deadline_profile=profile, benchmark_sha256=benchmark_sha)
+
+
+def retained_deadline_contract(directory, expected, contract):
+    # The child receives the exact plan hash in its authenticated launch argv.
+    raw = S.read(directory / 'runtime-plan.json', S.RESULT_LIMIT)
+    require(S.hexdigest(expected) and S.sha(raw) == expected, 'RUNTIME_PLAN_PIN')
+    plan = S.parsed(raw, S.RESULT_LIMIT)
+    require(type(plan) is dict, 'RUNTIME_PLAN_FIELDS')
+    benchmark_sha = plan.get('benchmark_sha256')
+    require(S.hexdigest(benchmark_sha), 'RETAINED_BENCHMARK_PIN')
+    raw_bench = S.read(directory / 'benchmark-input.json', 65536)
+    require(S.sha(raw_bench) == benchmark_sha, 'RETAINED_BENCHMARK_PIN')
+    bench_value = S.parsed(raw_bench, 65536)
+    require(type(bench_value) is dict, 'BENCHMARK_FIELDS')
+    positive = bench_value.get('schema') == POSITIVE_SCHEMA
+    value = positive_benchmark(raw_bench, plan) if positive else benchmark(raw_bench, plan)
+    return deadline_contract(contract, value, benchmark_sha, positive=positive)
+
+
 def enter(input_path, input_sha, source_sha, benchmark_path, benchmark_sha, contract, *, positive=False):
     """Prepare without children, then replace this same service MainPID."""
     require(SELF == S.REPO / 'scripts' / SELF.name
@@ -1895,6 +1959,14 @@ def enter(input_path, input_sha, source_sha, benchmark_path, benchmark_sha, cont
             'COORDINATOR_SOURCE_PIN')
     require(not B.direct_children() and B.subreaper() == 0, 'FRESH_ENTRY_PROCESS')
     before = B.accounting_snapshot()
+    input_raw = S.read(input_path, 2 * 1024**2)
+    require(S.hexdigest(input_sha) and S.sha(input_raw) == input_sha, 'INPUT_PIN')
+    input_value = S.parsed(input_raw, 2 * 1024**2)
+    S.input_shape(input_value, contract)
+    raw = S.read(benchmark_path, 65536)
+    require(S.hexdigest(benchmark_sha) and S.sha(raw) == benchmark_sha, 'BENCHMARK_PIN')
+    value = positive_benchmark(raw, {'input': input_value}) if positive else benchmark(raw, {'input': input_value})
+    contract = deadline_contract(contract, value, benchmark_sha, positive=positive)
     S.prepare(input_path, input_sha, BASE_SHA, contract=contract)
     require(S.PLAN['resources']['cpus'] == sorted(B.ALL_CPUS), 'MATCHED_NAMESPACE_CPU_BUDGET')
     raw = S.read(benchmark_path, 65536)
@@ -2015,6 +2087,7 @@ def main():
         require(re.fullmatch('[1-9][0-9]{0,19}', rest[-1]), 'HELPER_DEADLINE_ARGUMENT')
         deadline, rest = int(rest[-1]), rest[:-2]
     S.AUXILIARY = mode in ('--holder', '--tool', '--w07-barrier-peer')
+    contract = retained_deadline_contract(Path(directory), expected, contract)
     S.context_from_plan(Path(directory), expected, contract=contract)
     storage = load('cec-bench-storage.py', PINS['cec-bench-storage.py'])
     S.MODULES['cec-bench-storage.py'] = storage

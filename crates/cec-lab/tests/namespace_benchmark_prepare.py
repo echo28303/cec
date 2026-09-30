@@ -291,6 +291,15 @@ class StructuralComposition(unittest.TestCase):
             mod=lambda name:modules[name],input_shape=record('input-shape'),qualified_build=record('qualified-build'),
             route_join=record('route-join'),joined_public_run=record('joined-run'),profile_shape=record('profile-shape'))
         K=types.SimpleNamespace(S=S,B=B,V=V,BASE_SHA='8'*64,benchmark=record('benchmark'))
+        # Exercise the actual fixed-profile selector while the placement
+        # fixture keeps its explicit fake image/runtime validation scope.
+        runtime_spec=importlib.util.spec_from_file_location(
+            'structural_deadline_coordinator', ROOT/'scripts/ironwood-concurrent-namespace.py')
+        actual_runtime=importlib.util.module_from_spec(runtime_spec)
+        runtime_spec.loader.exec_module(actual_runtime)
+        actual_contract=actual_runtime.bootstrap()
+        K.deadline_contract=lambda _contract, value, pin, *, positive=False: actual_runtime.deadline_contract(
+            actual_contract,value,pin,positive=positive)
         contract=types.SimpleNamespace(input_schema='public-structural-input',directory_name='runtime',extra_sources={})
         tools={}
         for name in P.TOOLS:

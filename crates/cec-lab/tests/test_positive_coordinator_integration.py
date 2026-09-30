@@ -192,7 +192,9 @@ class RuntimeHarness:
                 return {"available_bytes": 8 * 1024**3}
 
             @staticmethod
-            def resource_contract(unit, io_mode):
+            def resource_contract(unit, io_mode, *, expected_service_seconds):
+                if expected_service_seconds != 900:
+                    raise AssertionError("FIXED_N02_SERVICE_SECONDS")
                 return {"unit": unit, "io_mode": io_mode,
                         "relative_path": "/cec.slice/cec-bench-concurrent-fixture.service"}
 
@@ -244,6 +246,7 @@ class RuntimeHarness:
         self.C = StubC
 
         class StubS:
+            CONTRACT = types.SimpleNamespace(service_seconds=900)
             Failure = StubFailure
             RUN = None
             OWNED = []
@@ -601,9 +604,11 @@ class MainRoutingTests(unittest.TestCase):
                 with mock.patch.object(K, "S", runtime), \
                         mock.patch.object(K, "bootstrap", return_value=object()), \
                         mock.patch.object(K, "load", return_value=object()), \
+                        mock.patch.object(K, "retained_deadline_contract", return_value=object()) as deadline, \
                         mock.patch.object(K, "bridge", return_value=23) as bridge, \
                         mock.patch.object(K.sys, "argv", argv):
                     self.assertEqual(K.main(), 23)
+                self.assertEqual(deadline.call_args.args[:2], (Path("/public/context"), "a" * 64))
                 self.assertEqual(bridge.call_args.args, (["b" * 64, "c" * 64, "3"],))
                 self.assertEqual(bridge.call_args.kwargs, {"positive": positive})
 
@@ -628,7 +633,7 @@ class OrdinarySourceRegressionTests(unittest.TestCase):
                     if isinstance(item, ast.FunctionDef) and item.name == "execute")
         raw = ast.get_source_segment(source, node).encode()
         self.assertEqual(hashlib.sha256(raw).hexdigest(),
-                         "bbee13b6d0eb2e81fc1aaf5bbf51e3032c95bdf6b242c171ea6ca85abb24b4b0")
+                         "4826aa019eb3726aad20574c192d93469b5ecf9d3d91fa0983d8fab40cda31bf")
 
 
 if __name__ == "__main__":

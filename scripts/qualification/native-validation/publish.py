@@ -63,7 +63,7 @@ A5_MEASURED_SCOPE = {
 N02_READINESS_STATE = 'APPROVED_BUILD_FOR_N02_SUCCESSOR_READINESS'
 N02_READINESS_SCOPE = {'workload_id': 'N02',
     'workload_schema': 'cec-ironwood-n02-positive-namespace-benchmark-v1',
-    'modes': ['cec'], 'kind': 'real_wallet', 'maximum_initializations': 2,
+    'modes': ['cec'], 'kind': 'real_wallet', 'maximum_initializations': 3,
     'performance_population': False,
     'test_images': [
         {'role': 'n02_test_only_malformed_pressure',

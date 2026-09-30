@@ -436,7 +436,7 @@ class CurrentPublisherPreparation(unittest.TestCase):
         argv = P.freeze_argv(p)
         self.assertEqual(argv[-2:], ['--output', p['freeze_output']])
         self.assertEqual(set(p['references']), P.POSITIVE_REFS | P.VALIDATION_REFS)
-        self.assertEqual(P.N02_READINESS_SCOPE['maximum_initializations'], 2)
+        self.assertEqual(P.N02_READINESS_SCOPE['maximum_initializations'], 3)
         self.assertFalse(P.N02_READINESS_SCOPE['performance_population'])
         self.assertEqual([row['role'] for row in P.N02_READINESS_SCOPE['test_images']],
             [P.POSITIVE_HELPER_ROLE, P.POSITIVE_PROOF_ROLE])
@@ -457,7 +457,7 @@ class CurrentPublisherPreparation(unittest.TestCase):
                 'freeze_adoption': P.encoded(adoption),
                 'workload': P.encoded({'schema': 'cec-sequential-load-plan-v3'})}
         P.validation_publication(p, build, {}, network, refs)
-        for change in ({'maximum_initializations': 3}, {'modes': ['cec', 'bft-control']},
+        for change in ({'maximum_initializations': 2}, {'maximum_initializations': 4}, {'modes': ['cec', 'bft-control']},
                        {'test_images': P.N02_READINESS_SCOPE['test_images'][:1]}):
             altered = {**adoption,
                 'readiness_scope': {**adoption['readiness_scope'], **change}}

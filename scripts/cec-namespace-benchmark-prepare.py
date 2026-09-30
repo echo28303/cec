@@ -93,7 +93,7 @@ RECOVERY_SCOPE = {'workload_id': 'NET_TESTS_RECOVERY',
 N02_READINESS_STATE = 'APPROVED_BUILD_FOR_N02_SUCCESSOR_READINESS'
 N02_READINESS_SCOPE = {'workload_id': 'N02',
     'workload_schema': 'cec-ironwood-n02-positive-namespace-benchmark-v1',
-    'modes': ['cec'], 'kind': 'real_wallet', 'maximum_initializations': 2,
+    'modes': ['cec'], 'kind': 'real_wallet', 'maximum_initializations': 3,
     'performance_population': False,
     'test_images': [
         {'role': 'n02_test_only_malformed_pressure',
@@ -933,12 +933,30 @@ def mkdir(p):
         os.close(parent)
 
 
+def runtime_deadline_profile(p):
+    schema = p.get('schema')
+    if schema == POSITIVE_PLAN_SCHEMA:
+        need(p.get('execution') == POSITIVE_EXECUTION, 'DEADLINE_PROFILE_SCOPE')
+        return 'n02-positive'
+    if is_w09(p):
+        return 'w09'
+    if is_recovery(p):
+        return 'recovery'
+    if is_w06_readiness(p):
+        return 'w06-readiness'
+    if is_w06_measured(p):
+        return 'w06-measured'
+    need(schema in ('cec-namespace-benchmark-preparation-plan-v1', W08_PLAN_SCHEMA,
+         VALIDATION_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA, READINESS_PLAN_SCHEMA,
+         A5_MEASURED_PLAN_SCHEMA)
+         and (schema != A5_MEASURED_PLAN_SCHEMA or p.get('case') in A5_CASES),
+         'DEADLINE_PROFILE_SCOPE')
+    return 'ordinary'
+
+
 def runtime_max_seconds(p):
-    if p.get('schema') == POSITIVE_PLAN_SCHEMA or is_w09(p):
-        return 900
-    if is_recovery(p) or is_w06_readiness(p):
-        return 600
-    return 1250
+    return {'ordinary':1250, 'n02-positive':900, 'w09':900,
+            'recovery':600, 'w06-readiness':600, 'w06-measured':1250}[runtime_deadline_profile(p)]
 
 
 def command(p, dest, input_raw, bench_raw):
@@ -1218,6 +1236,11 @@ def execute(plan_path, pin):
             create(run/'namespace-routes.json', routes_raw)
             S.joined_public_run(value)
             create(dest/'input.json', input_raw); create(dest/'benchmark.json', bench_raw)
+            selected_contract = K.deadline_contract(contract, bench, sha(bench_raw),
+                positive=p['execution'] == POSITIVE_EXECUTION)
+            need(selected_contract.deadline_profile == runtime_deadline_profile(p)
+                 and selected_contract.service_seconds == runtime_max_seconds(p),
+                 'PREPARER_COORDINATOR_DEADLINE_JOIN')
             for name, b in tool_raw.items():
                 reads.read(dest/'bin'/name, 16*1024**2, sha(b), True)
             for path_, b in [(dest/'workload.json', refs['workload']), (run/'namespace-routes.json', routes_raw),

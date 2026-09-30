@@ -1698,7 +1698,9 @@ def host_ram_headroom(meminfo=Path('/proc/meminfo')):
 
 
 def resource_contract(unit, *, properties=None, proc=Path('/proc'), cgroups=Path('/sys/fs/cgroup'),
-                      pid=None, invocation=None, io_mode='required'):
+                      pid=None, invocation=None, io_mode='required', expected_service_seconds=SERVICE_SECONDS):
+    require(type(expected_service_seconds) is int and expected_service_seconds in (600, 900, SERVICE_SECONDS),
+            'SERVICE_DURATION_PROFILE')
     require(io_mode in ['required', 'unavailable'], 'CGROUP_IO_MODE_REQUIRED')
     pid = os.getpid() if pid is None else pid
     invocation = os.environ.get('INVOCATION_ID') if invocation is None else invocation
@@ -1713,7 +1715,7 @@ def resource_contract(unit, *, properties=None, proc=Path('/proc'), cgroups=Path
             and properties['InvocationID'] == invocation, 'SERVICE_INVOCATION_IDENTITY')
     require(properties['MemoryMax'] == str(MEMORY) and properties.get('MemorySwapMax') == '0'
             and properties['TasksMax'] == str(TASKS)
-            and duration_us(properties['RuntimeMaxUSec']) == SERVICE_SECONDS * 1000000
+            and duration_us(properties['RuntimeMaxUSec']) == expected_service_seconds * 1000000
             and duration_us(properties['TimeoutStopUSec']) == CLEANUP_SECONDS * 1000000
             and duration_us(properties['CPUQuotaPerSecUSec']) == 12 * 1000000
             and properties['KillMode'] == 'control-group'
@@ -3799,7 +3801,10 @@ class W09DriverExecution:
 
 def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mode='required', network_context=None,
               *, network_hook=None, launch_context=None, driver_work_deadline_ns=None,
-              storage_requester=None, child_observer=None, plan_version='cec-concurrent-load-plan-v1', w07_hook=None, w09_driver=None):
+              storage_requester=None, child_observer=None, plan_version='cec-concurrent-load-plan-v1', w07_hook=None, w09_driver=None,
+              expected_service_seconds=SERVICE_SECONDS):
+    require(type(expected_service_seconds) is int and expected_service_seconds in (600, 900, SERVICE_SECONDS),
+            'SERVICE_DURATION_PROFILE')
     # Optional trusted, source-frozen coordinator object; never constructed from
     # request JSON. before_driver publishes READY, retain_driver receives the
     # actual Popen, after_driver publishes COMPLETE, and cancel is idempotent.
@@ -3923,7 +3928,7 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
                     continue
                 node_samples.append({'operator_id': item['operator'], 'kind': item['kind'],
                                      'recorded_primary': pid == item['pid'], **sample})
-        contract = resource_contract(unit, io_mode=io_mode)
+        contract = resource_contract(unit, io_mode=io_mode, expected_service_seconds=expected_service_seconds)
         require(contract['relative_path'] == cgroup, 'SERVICE_CGROUP_CHANGED')
         row = {'elapsed_ns': began_ns - start, 'nodes': node_samples, 'driver_processes': [],
                'supervisor_process': own, 'affinity_observations': affinity,
@@ -4040,7 +4045,7 @@ def supervise(common, lab, run, directory, executable, plan, unit, cgroup, io_mo
                         except FileNotFoundError:
                             continue  # A short-lived child can exit during sampling; it is never counted as validated.
                         child_samples.append(sample)
-                contract = resource_contract(unit, io_mode=io_mode)
+                contract = resource_contract(unit, io_mode=io_mode, expected_service_seconds=expected_service_seconds)
                 require(contract['relative_path'] == cgroup, 'SERVICE_CGROUP_CHANGED')
                 snapshots.append({'elapsed_ns': elapsed, 'nodes': node_samples, 'driver_processes': child_samples,
                                   'supervisor_process': own,
