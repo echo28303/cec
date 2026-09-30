@@ -137,7 +137,7 @@ policy. Never report an unmeasured zero or silently change acceptance criteria.
 
 Proactively delegate useful bounded work to native Codex subagents. Preserve the
 user-selected primary model/effort and the current ordinary subagent preference:
-latest available Luna/Max. Use the effective configured concurrency limit, not a
+latest available Sol/High. Use the effective configured concurrency limit, not a
 quota to fill. Check supported routing once and after changes; distinguish requested
 settings from verified runtime metadata. Skip delegation when coordination costs
 more than it helps; agent count is not a heavy-job budget.
