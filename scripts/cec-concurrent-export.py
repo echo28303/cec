@@ -33,7 +33,7 @@ if len(_PROJECT_PARENTS) != 1:
 PROJECT_PARENT = _PROJECT_PARENTS[0]
 SUPPORT = PROJECT_PARENT / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', 'a220d97aef012285e30eb66b7023abf62ca54462670cc579c61b2a1ffdb6b67f'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', '936edc564b5aef8d389be10cf84bdcc0be491266903932d8069a192d379f0ce2'),
     'network': ('scripts/cec-bench-network.py', '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec'),
     'summary': ('scripts/cec-benchmark-summary.py', '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f'),
     'load_summary': ('scripts/cec-load-summary.py', '4d0b5f89a7c4136afbd89917daa363d5b28a72eb7e4994822deed60fce9cbcd3'),

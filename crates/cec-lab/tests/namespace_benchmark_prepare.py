@@ -403,4 +403,143 @@ class StructuralComposition(unittest.TestCase):
         with self.assertRaises(v.Failure):v.validate_workload(chain)
 
 
+
+class RecoverySourceDelivery(unittest.TestCase):
+    """Public synthetic joins only; no namespaces, native images or signing."""
+    def setUp(self):
+        import copy
+        from unittest.mock import patch
+        self.copy = copy.deepcopy
+        spec = importlib.util.spec_from_file_location('recovery_view_wrapper', ROOT/'scripts/cec-ram-only.py')
+        self.W = importlib.util.module_from_spec(spec); spec.loader.exec_module(self.W)
+        self.documents = {}
+        dependency_root = Path(os.environ.get('CEC_RECOVERY_PUBLIC_DEPENDENCY_CHECKOUT', str(ROOT)))
+        self.checkout = P.ROOT/'.local/a4-a5-successor-20260930/public-recovery-checkout'
+        sources = {'public/%03d' % n:'a'*64 for n in range(618)}
+        for name in ('scripts/cec-namespace-benchmark-prepare.py', 'scripts/ironwood-concurrent-namespace.py',
+                     'scripts/qualification/native-validation/build.py', 'scripts/qualification/native-validation/publish.py'):
+            raw = ((ROOT/name) if (ROOT/name).exists() else (dependency_root/name)).read_bytes(); sources[name] = P.sha(raw)
+            self.documents[str(self.checkout/name)] = raw
+        self.binding = {'schema':self.W.RECOVERY_VIEW_SCHEMA,
+            'state':'REVIEWED_A4_SUCCESSOR_RECOVERY_SOURCE_DELIVERY','purpose':'NET_TESTS_RECOVERY',
+            'source_commit':'c'*40,'source_tree':'d'*40,'source_count':622,'source_sha256':sources,
+            'source_map_sha256':P.sha((json.dumps(sources,sort_keys=True,indent=2)+'\n').encode()),
+            'operational_source_archive':{'path':str(P.ROOT/'.local/public-source.tar'),'sha256':'e'*64},
+            'operational_source_view':{'canonical_repo':str(P.ROOT),'state_directory':str(P.ROOT/'.local'),
+                'source_checkout':str(self.checkout),'source_checkout_identity':{'device':1,'inode':2},
+                'state_directory_identity':{'device':1,'inode':3},'system_tool_origins':{'public':'proof'}}}
+        self.route = {'source_commit':'c'*40,'source_tree':'d'*40,'operational_source_sha256':sources}
+        self.route_ref = self.put('route',self.route)
+        build_spec = importlib.util.spec_from_file_location('recovery_delivery_test_build',dependency_root/'scripts/qualification/native-validation/build.py')
+        build = importlib.util.module_from_spec(build_spec);build_spec.loader.exec_module(build)
+        producer = {'path':str(self.W.CANONICAL_REPO/'scripts/qualification/native-validation/build.py'),
+                    'sha256':sources['scripts/qualification/native-validation/build.py'],
+                    'bytes':len(self.documents[str(self.checkout/'scripts/qualification/native-validation/build.py')])}
+        bundles = {name:{'candidate':{},'retained_images':{}} for name in ('w07','w08')}
+        delivery = {key:self.binding[key] for key in ('source_map_sha256','operational_source_archive','operational_source_view')}
+        self.adoption = {'schema':'cec-current-source-artifact-adoption-v1','state':P.RECOVERY_STATE,
+            'native':'NOT_RUN','requirements_promoted':[],'recovery_scope':self.copy(P.RECOVERY_SCOPE),
+            'source_commit':'c'*40,'source_tree':'d'*40,'route':self.route_ref,'producer':producer,
+            'qualification':{'path':str(P.SUPPORT/'evidence/public-qualification.json'),'sha256':'f'*64},
+            'actual_freeze':{},'bundles':bundles,'source_delivery':delivery}
+        self.review = {'schema':'cec-current-source-artifact-review-v1','state':'ACCEPT','review_result':'PASS: public',
+            'source_commit':'c'*40,'source_tree':'d'*40,'route':self.route_ref,'producer':producer,
+            'qualification':self.adoption['qualification'],'actual_freeze':{},'bundles':bundles,
+            'qualification_stage_count':19,'qualification_stages':list(build.STAGES),
+            'recovery_scope':self.copy(P.RECOVERY_SCOPE),'source_delivery':delivery}
+        self.refresh()
+        def read(path, maximum, expected=None):
+            raw=self.documents[str(path)]
+            self.W.require(len(raw)<=maximum and (expected is None or P.sha(raw)==expected),'PUBLIC_INPUT_PIN')
+            return raw
+        self.patch = patch.object(self.W,'source_view_file',side_effect=read);self.patch.start();self.addCleanup(self.patch.stop)
+
+    def put(self,name,value):
+        target=str(P.SUPPORT/'evidence'/('public-recovery-'+name+'.json'));raw=P.encoded(value)
+        self.documents[target]=raw
+        return {'path':target,'sha256':P.sha(raw)}
+
+    def refresh(self):
+        self.adoption['independent_artifact_review']=self.put('review',self.review)
+        self.binding['issuer']=self.put('adoption',self.adoption)
+        self.reference=self.put('delivery',self.binding)
+
+    def validate(self):
+        self.W.validate_recovery_source_view_authority(self.binding,P.SUPPORT/'evidence')
+
+    def test_approved_recovery_reaches_actual_child_and_outer_wrappers(self):
+        from unittest.mock import patch
+        self.validate()
+        p=plan();p.update(schema=P.RECOVERY_PLAN_SCHEMA,source_commit=self.binding['source_commit'],
+            self_sha256=self.binding['source_sha256']['scripts/cec-namespace-benchmark-prepare.py'],
+            controller_sha256=self.binding['source_sha256']['scripts/ironwood-concurrent-namespace.py'])
+        p['references'].update(recovery_source_delivery=self.reference,freeze_adoption=self.binding['issuer'],freeze_route=self.route_ref,guard_candidate={'path':str(P.SUPPORT/'evidence/public-guard.json'),'sha256':'a'*64})
+        with patch.object(P,'ReadsBound',side_effect=lambda ref:self.documents[ref['path']]), \
+             patch.object(P,'source_view_wrapper',return_value=self.W):
+            _,argv=P.command(p,Path(p['destination']),b'input',b'benchmark')
+            properties=self.W.source_view_properties(self.binding)
+            self.assertEqual(len(properties),4)
+            self.assertTrue(all(argv.count(prop)==1 for prop in properties))
+            self.assertIn('--property=RuntimeMaxSec=600',argv)
+            prep=P.preparation_argv(p,'public-plan.json','a'*64,label='public-prep')
+            init=P.initializer_argv(p,{'binaries':{role:{'path':'public/'+role} for role in ('generator','node','wallet','engine','helper')}})
+            self.assertIn(self.reference['path'],prep);self.assertIn(self.reference['path'],init)
+
+    def test_source_only_wrong_purpose_scope_budget_source_and_review_refused(self):
+        for mutate in (
+            lambda b,a,r:a.update(state='SOURCE_QUALIFICATION_ONLY'),
+            lambda b,a,r:b.update(purpose='fixed-nineteen-stage-public-qualification'),
+            lambda b,a,r:a['recovery_scope'].update(workload_id='W06'),
+            lambda b,a,r:a['recovery_scope'].update(maximum_initializations=56),
+            lambda b,a,r:a.update(source_commit='b'*40),
+            lambda b,a,r:r.update(qualification_stage_count=18),
+            lambda b,a,r:r.update(source_delivery={}),
+            lambda b,a,r:a.update(producer={'path':'/tmp/build.py','sha256':'a'*64,'bytes':1}),
+            lambda b,a,r:a['producer'].pop('bytes'),
+            lambda b,a,r:a['producer'].update(bytes=a['producer']['bytes']+1),
+            lambda b,a,r:a['producer'].update(bytes=True),
+        ):
+            old=self.copy((self.binding,self.adoption,self.review))
+            mutate(self.binding,self.adoption,self.review);self.refresh()
+            with self.assertRaises(ValueError):self.validate()
+            self.binding,self.adoption,self.review=old;self.refresh()
+
+    def test_cross_parent_independent_review_refused(self):
+        reference=self.adoption['independent_artifact_review']
+        raw=self.documents[reference['path']]
+        reference={'path':str(P.SUPPORT/'evidence/public-other-parent/review.json'),'sha256':P.sha(raw)}
+        self.documents[reference['path']]=raw
+        self.adoption['independent_artifact_review']=reference
+        self.binding['issuer']=self.put('adoption',self.adoption)
+        with self.assertRaisesRegex(ValueError,'RECOVERY_SOURCE_VIEW_REVIEW_PATH'):self.validate()
+
+    def test_wrong_source_map_and_pinned_code_refused(self):
+        self.binding['source_map_sha256']='0'*64
+        with self.assertRaisesRegex(ValueError,'RECOVERY_SOURCE_VIEW_MAP'):self.validate()
+        self.binding['source_map_sha256']=P.sha((json.dumps(self.binding['source_sha256'],sort_keys=True,indent=2)+'\n').encode())
+        name='scripts/qualification/native-validation/publish.py'
+        self.documents[str(self.checkout/name)]+=b'\n'
+        with self.assertRaisesRegex(ValueError,'PUBLIC_INPUT_PIN'):self.validate()
+
+    def test_wrong_tool_pin_uses_unchanged_origin_validator(self):
+        from unittest.mock import patch
+        W=self.W;origin,pin=W.SYSTEM_TOOLS['python'];info=Path(origin).stat()
+        tools={name:W.system_tool_identity(Path(path),sha,Path(path).stat()) for name,(path,sha) in W.SYSTEM_TOOLS.items()}
+        proof={'schema':W.SYSTEM_TOOL_ORIGINS_SCHEMA,'host_uid_map':W.HOST_UID_MAP,'host_owner_uid':1000,'tools':tools}
+        proof['tools']['python']['sha256']='0'*64
+        with patch.object(W,'system_tool_mapping',return_value=0):
+            with self.assertRaisesRegex(ValueError,'SOURCE_VIEW_TOOL_ORIGIN'):
+                W.validate_system_tool_identity(Path(origin),pin,info,proof,inside=False)
+
+    def test_legacy_ordinary_and_owner_paths_unchanged(self):
+        from unittest.mock import patch
+        p=plan();self.assertIsNone(P.preparation_source_view(p))
+        with patch.object(P,'owner_source_view',return_value=('owner','binding','reference')):
+            self.assertEqual(P.preparation_source_view(p),('owner','binding','reference'))
+        p['references']['recovery_source_delivery']=self.reference
+        with self.assertRaisesRegex(P.Refused,'RECOVERY_SOURCE_DELIVERY_SCOPE'):P.preparation_source_view(p)
+        self.binding['schema']=self.W.FORMAL_VIEW_SCHEMA;self.refresh();p['schema']=P.RECOVERY_PLAN_SCHEMA
+        with patch.object(P,'ReadsBound',side_effect=lambda ref:self.documents[ref['path']]):
+            with self.assertRaisesRegex(P.Refused,'RECOVERY_SOURCE_DELIVERY_PURPOSE'):P.preparation_source_view(p)
+
 if __name__=='__main__':unittest.main()

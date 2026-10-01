@@ -336,9 +336,29 @@ def owner_source_view(p):
     return module, binding, reference
 
 
+def preparation_source_view(p):
+    """Recovery delivery is explicit and joined to the existing native adoption."""
+    reference = p.get('references', {}).get('recovery_source_delivery')
+    if reference is None:
+        return owner_source_view(p)
+    need(is_recovery(p), 'RECOVERY_SOURCE_DELIVERY_SCOPE')
+    binding = parsed(ReadsBound(reference))
+    need(binding.get('schema') == 'cec-a4-recovery-source-view-binding-v1'
+         and binding.get('purpose') == 'NET_TESTS_RECOVERY', 'RECOVERY_SOURCE_DELIVERY_PURPOSE')
+    need(binding.get('issuer') == p['references']['freeze_adoption']
+         and binding.get('source_commit') == p['source_commit']
+         and binding.get('source_sha256', {}).get('scripts/cec-namespace-benchmark-prepare.py') == p['self_sha256']
+         and binding['source_sha256'].get('scripts/ironwood-concurrent-namespace.py') == p['controller_sha256'],
+         'RECOVERY_SOURCE_DELIVERY_PLAN_JOIN')
+    adoption = parsed(ReadsBound(binding['issuer']))
+    need(adoption.get('route') == p['references']['freeze_route'], 'RECOVERY_SOURCE_DELIVERY_ROUTE_JOIN')
+    module = source_view_wrapper(binding, reference)
+    return module, binding, reference
+
+
 def owner_wrapper(p, label, timeout, memory, cpus):
     argv = wrapper(label, timeout, memory, cpus)
-    view = owner_source_view(p)
+    view = preparation_source_view(p)
     if view is not None:
         _, _, reference = view
         argv[-1:-1] = ['--source-view-binding', reference['path'],
@@ -595,6 +615,8 @@ def plan_shape(p):
                  'VALIDATION_SMOKE_SCOPE')
         under(p['freeze_output'], SUPPORT / 'evidence')
         selected_refs = selected_refs | VALIDATION_REFS
+    if is_recovery(p) and 'recovery_source_delivery' in p['references']:
+        selected_refs = selected_refs | {'recovery_source_delivery'}
     fields(p['references'], selected_refs)
     for key, v in p['references'].items():
         fields(v, {'path', 'sha256'})
@@ -1244,7 +1266,7 @@ def runtime_max_seconds(p):
 
 def command(p, dest, input_raw, bench_raw):
     unit = 'cec-bench-concurrent-'+p['name']+'.service'
-    view = owner_source_view(p)
+    view = preparation_source_view(p)
     view_properties = view[0].source_view_properties(view[1]) if view is not None else []
     argv = ['systemd-run', '--user', '--wait', '--pipe', '--collect', '--quiet', '--unit='+unit,
             '--working-directory='+str(ROOT), '--property=CPUAccounting=yes', '--property=MemoryAccounting=yes',
@@ -1280,7 +1302,7 @@ def execute(plan_path, pin):
         selected_plan = under(str(plan_path), SUPPORT/'evidence')
         raw_plan = reads.read(selected_plan, 65536, digest(pin))
         p = parsed(raw_plan); run, dest, output = plan_shape(p)
-        view = owner_source_view(p)
+        view = preparation_source_view(p)
         if view is not None and 'system_tool_origins' in view[1]['operational_source_view']:
             helper, binding, _reference = view
             proof = binding['operational_source_view']['system_tool_origins']

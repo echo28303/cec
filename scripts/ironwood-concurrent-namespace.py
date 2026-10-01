@@ -32,7 +32,7 @@ PINS = {
     'cec-sequential-drain.py': '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321',
     'cec-bench-sequential.py': '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134',
     'cec-benchmark-summary.py': '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f',
-    'cec-bench-concurrent.py': 'a220d97aef012285e30eb66b7023abf62ca54462670cc579c61b2a1ffdb6b67f',
+    'cec-bench-concurrent.py': '936edc564b5aef8d389be10cf84bdcc0be491266903932d8069a192d379f0ce2',
     'cec-benchmark-outage.py': '3e1faf1093d9f8172b0ba3cbc7bb8776c563630fa19dc08e8fa28e8c831fbbb6',
     'cec-bench-closed-loop.py': 'f5fdff4c0acba775b8b5bd7af0fb022416b262d72a33b2778bb55910d0074345',
     'cec-bench-storage.py': '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7',
@@ -42,7 +42,7 @@ PINS = {
     'cec-bench-client-transport.py': '1421e7cb80ee91f7a718f251af78fe19329f1d96bbb36e53ffd2eee010b47acd',
     'cec-storage-metrics.py': 'd80ddff732912fc07801b5c3f9d3f318c97c317d3dc8633b9537ffb84b9dc784',
     'cec-native-storage-metrics.py': '4f84e525ef0992e4b866371763699a4680cb19fe0ac0db84d7cfc74f5b959073',
-    'cec-ram-only.py': 'e5c22058bddd5c19e02ecaf502a544a989971ee7fb84a27a56f2684d3759659b',
+    'cec-ram-only.py': '953e7de972a48b28a10a9335cbc975d50c3bb74966fac898b1fcae34b632f305',
 }
 FINAL_WORK_RESERVE_NS = 200 * 10**9
 SNAPSHOT_NS = 30 * 10**9

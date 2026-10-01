@@ -19,11 +19,13 @@ import stat
 import subprocess
 import sys
 import uuid
+import types
 
 ROOT = Path(__file__).resolve().parents[1]
 ENVIRONMENT = ('PATH', 'LANG', 'LC_ALL', 'CARGO_BUILD_JOBS', 'RAYON_NUM_THREADS',
     'PROPTEST_RNG_SEED', 'GOMAXPROCS', 'CEC_LEDGER_VECTOR_DIR', 'CEC_LAB_REPOSITORY')
 CANONICAL_REPO = Path('/media/echo/WD4TB1/privacy_coin/cec')
+RECOVERY_VIEW_SCHEMA = 'cec-a4-recovery-source-view-binding-v1'
 OWNER_BINDING_V2 = 'cec-owner-direct-measurement-operational-binding-v2'
 FORMAL_VIEW_SCHEMA = 'cec-formal-qualification-source-view-binding-v1'
 FORMAL_VIEW_FIELDS = frozenset(('schema', 'state', 'purpose', 'issuer', 'source_commit',
@@ -243,6 +245,67 @@ def validate_formal_source_view_authority(binding, support):
             'SOURCE_VIEW_FORMAL_TOOL_PROOF_REQUIRED')
 
 
+def validate_recovery_source_view_authority(binding, support):
+    """Deliver an already approved recovery action; never promote a formal issuer."""
+    require(type(binding) is dict and set(binding) == FORMAL_VIEW_FIELDS
+            and binding['schema'] == RECOVERY_VIEW_SCHEMA
+            and binding['state'] == 'REVIEWED_A4_SUCCESSOR_RECOVERY_SOURCE_DELIVERY'
+            and binding['purpose'] == 'NET_TESTS_RECOVERY', 'RECOVERY_SOURCE_VIEW_SCHEMA')
+    sources = binding['source_sha256']
+    canonical = (json.dumps(sources, sort_keys=True, indent=2, allow_nan=False) + '\n').encode()
+    require(type(binding['source_count']) is int and binding['source_count'] == len(sources) == 622
+            and hashlib.sha256(canonical).hexdigest() == binding['source_map_sha256'],
+            'RECOVERY_SOURCE_VIEW_MAP')
+    def document(ref):
+        require(type(ref) is dict and set(ref) in ({'path', 'sha256'}, {'path', 'sha256', 'bytes'})
+                and type(ref['path']) is str and Path(ref['path']).is_relative_to(support)
+                and type(ref['sha256']) is str and re.fullmatch('[0-9a-f]{64}', ref['sha256']),
+                'RECOVERY_SOURCE_VIEW_REFERENCE')
+        raw = source_view_file(Path(ref['path']), 4 * 1024**2, ref['sha256'])
+        require('bytes' not in ref or type(ref['bytes']) is int and ref['bytes'] == len(raw),
+                'RECOVERY_SOURCE_VIEW_REFERENCE_SIZE')
+        return source_view_json(raw)
+    adoption = document(binding['issuer'])
+    require(adoption.get('state') == 'APPROVED_BUILD_FOR_A4_SUCCESSOR_RECOVERY',
+            'RECOVERY_SOURCE_VIEW_ADOPTION_PURPOSE')
+    route = document(adoption['route'])
+    require(Path(adoption['independent_artifact_review']['path']).parent
+            == Path(binding['issuer']['path']).parent, 'RECOVERY_SOURCE_VIEW_REVIEW_PATH')
+    review = document(adoption['independent_artifact_review'])
+    checkout = Path(binding['operational_source_view']['source_checkout'])
+    def module(relative, name):
+        raw = source_view_file(checkout / relative, 512 * 1024, sources[relative])
+        value = types.ModuleType(name)
+        value.__file__ = str(checkout / relative)
+        exec(compile(raw, value.__file__, 'exec'), value.__dict__)
+        return value
+    producer_relative = 'scripts/qualification/native-validation/build.py'
+    publisher_relative = 'scripts/qualification/native-validation/publish.py'
+    producer = adoption['producer']
+    require(type(producer) is dict and set(producer) == {'path', 'sha256', 'bytes'}
+            and type(producer['bytes']) is int and producer['bytes'] > 0
+            and producer['path'] == str(CANONICAL_REPO / producer_relative)
+            and producer['sha256'] == sources[producer_relative], 'RECOVERY_SOURCE_VIEW_PRODUCER')
+    producer_raw = source_view_file(checkout / producer_relative, 512 * 1024, producer['sha256'])
+    require(len(producer_raw) == producer['bytes'], 'RECOVERY_SOURCE_VIEW_PRODUCER_SIZE')
+    publisher = module(publisher_relative, 'cec_recovery_view_publisher')
+    publisher.B = module(producer_relative, 'cec_recovery_view_build')
+    try:
+        publisher.validate_adoption_scope(adoption, route, adoption['route'], producer)
+        publisher.validate_independent_review(review, adoption, route, adoption['route'], producer)
+    except publisher.Refused:
+        require(False, 'RECOVERY_SOURCE_VIEW_ARTIFACT_REVIEW')
+    delivery = {key: binding[key] for key in ('source_map_sha256',
+                 'operational_source_archive', 'operational_source_view')}
+    require(adoption.get('source_delivery') == review.get('source_delivery') == delivery,
+            'RECOVERY_SOURCE_VIEW_REVIEW_DELIVERY')
+    require(adoption['source_commit'] == binding['source_commit']
+            and adoption['source_tree'] == binding['source_tree']
+            and route['operational_source_sha256'] == sources
+            and 'system_tool_origins' in binding['operational_source_view'],
+            'RECOVERY_SOURCE_VIEW_SOURCE_JOIN')
+
+
 def validate_source_view(reference, expected, *, inside=False):
     """A closed source-only view; state stays at its original canonical inode."""
     state = CANONICAL_REPO / '.local'
@@ -255,7 +318,12 @@ def validate_source_view(reference, expected, *, inside=False):
     require(reference.is_relative_to(state) or reference.is_relative_to(support),
             'SOURCE_VIEW_BINDING_SCOPE')
     binding = source_view_json(source_view_file(reference, 4 * 1024**2, expected))
-    if type(binding) is dict and binding.get('schema') == FORMAL_VIEW_SCHEMA:
+    recovery = type(binding) is dict and binding.get('schema') == RECOVERY_VIEW_SCHEMA
+    if recovery:
+        require(set(binding) == FORMAL_VIEW_FIELDS
+                and binding['state'] == 'REVIEWED_A4_SUCCESSOR_RECOVERY_SOURCE_DELIVERY'
+                and binding['purpose'] == 'NET_TESTS_RECOVERY', 'RECOVERY_SOURCE_VIEW_SCHEMA')
+    elif type(binding) is dict and binding.get('schema') == FORMAL_VIEW_SCHEMA:
         validate_formal_source_view_authority(binding, support)
     else:
         require(type(binding) is dict and set(binding) == OWNER_BINDING_FIELDS
@@ -351,6 +419,8 @@ def validate_source_view(reference, expected, *, inside=False):
                 == archive['sha256'], 'SOURCE_VIEW_COMMITTED_ARCHIVE')
     require(hashlib.sha256(source_view_file(Path(__file__).resolve(), 512 * 1024)).hexdigest()
             == sources['scripts/cec-ram-only.py'], 'SOURCE_VIEW_WRAPPER_SELF_PIN')
+    if recovery:
+        validate_recovery_source_view_authority(binding, support)
     return binding
 
 
