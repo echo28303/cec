@@ -379,6 +379,43 @@ def authority_record(reference, B):
     return B.read_json(path)
 
 
+def shared_image(path, expected, size, root, source_map):
+    """Only source-authenticated canonical Store objects may share native roles."""
+    import types
+    helper = "scripts/cec_artifacts.py"
+    helper_pin = source_map.get(helper)
+    need(digest(helper_pin), "W06_ARTIFACT_HELPER_SOURCE_PIN")
+    source_path = root / helper
+    raw = stable(source_path, 1024**2, False)
+    need(sha_bytes(raw) == helper_pin, "W06_ARTIFACT_HELPER_SOURCE_CHANGED")
+    module = types.ModuleType("cec_w06_role_artifacts")
+    module.__file__ = str(source_path)
+    exec(compile(raw, str(source_path), "exec"), module.__dict__)
+    store = module.Store(root=os.environ.get("CEC_ARTIFACT_STORE",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store"), create=False)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    def version(info):
+        return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    try:
+        before = os.fstat(fd)
+        need(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+             and stat.S_IMODE(before.st_mode) == 0o500 and before.st_size == size,
+             "W06_SHARED_IMAGE_METADATA")
+        obj = store.verify(expected, size=size)
+        need(os.path.samestat(before, obj.lstat()), "W06_SHARED_IMAGE_BINDING")
+        hashed = hashlib.sha256(); remaining = size
+        while remaining:
+            chunk = os.read(fd, min(1024**2, remaining))
+            need(bool(chunk), "W06_SHARED_IMAGE_TRUNCATED")
+            hashed.update(chunk); remaining -= len(chunk)
+        need(hashed.hexdigest() == expected and version(before) == version(os.fstat(fd))
+             == version(path.lstat()) == version(obj.lstat())
+             and path.resolve(strict=True) == path, "W06_SHARED_IMAGE_CHANGED")
+    finally:
+        os.close(fd)
+
+
 def image(record, root, source_map, source, *, executable):
     need(type(record) is dict and set(record) == {"path", "sha256", "bytes", "source"}
          and record["source"] == source and digest(record["sha256"])
@@ -386,12 +423,16 @@ def image(record, root, source_map, source, *, executable):
          "W06_ROLE_FIELDS")
     path = Path(record["path"])
     need(path.is_absolute() and path.resolve(strict=True) == path and path.is_relative_to(root / ".local")
-         and path.is_file() and path.stat().st_uid == os.getuid() and path.stat().st_nlink == 1
+         and path.is_file() and path.stat().st_uid == os.getuid()
+         and (path.stat().st_nlink == 1 or executable)
          and path.stat().st_mode & 0o022 == 0 and path.stat().st_size == record["bytes"]
          and (not executable or path.stat().st_mode & 0o111 != 0)
-         and sha_bytes(stable(path, 1024**3, False)) == record["sha256"]
          and source_map.get(source) == sha_bytes(stable(root / source, MAX_JSON, False)),
          "W06_QUALIFIED_ROLE_CHANGED")
+    if path.stat().st_nlink == 1:
+        need(sha_bytes(stable(path, 1024**3, False)) == record["sha256"], "W06_QUALIFIED_ROLE_CHANGED")
+    else:
+        shared_image(path, record["sha256"], record["bytes"], root, source_map)
     return path
 
 

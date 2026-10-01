@@ -21,7 +21,6 @@ SELF = "scripts/cec-a4-recovery-inputs.py"
 CONTROLLER = "crates/cec-lab/tests/a4_successor_recovery_native.py"
 SUPPORT = ROOT.parent / "cec-support"
 CANDIDATE = SUPPORT / "evidence/native-validation-successor-a4-a5-20260930-candidate-01"
-IMAGES = ROOT / ".local/a4-a5-successor-20260930/qualified-images-candidate-01"
 ROLE = "a4_successor_wallet_recovery"
 WALLETS = ["s00", "r00", "s01", "r01"]
 SCHEDULE = {"whole_seconds":600,"sender_seconds":120,"receive_seconds":90,
@@ -101,8 +100,10 @@ def qualified(authority_path, B):
     authority_path=canonical(authority_path,CANDIDATE)
     value=parsed(read(authority_path,private=False))
     M=load(CONTROLLER,"cec_recovery_authority")
-    need(type(value.get("roles")) is dict and set(value["roles"])=={ROLE}
-        and value["roles"][ROLE]["path"]==str(IMAGES/ROLE),"RECOVERY_FIXED_CANDIDATE_IMAGE")
+    need(type(value.get("roles")) is dict and set(value["roles"])=={ROLE},
+        "RECOVERY_EXACT_QUALIFIED_ROLE")
+    # validate_authority authenticates the reviewed alias under ROOT/.local,
+    # including its source binding and canonical Store object for shared images.
     for name in ("build_freeze","driver_freeze","network_freeze","qualification","independent_review"):
         canonical(value[name]["path"],CANDIDATE)
     freezes={"source_sha256":value["source_sha256"],"driver_freeze_sha256":value["driver_freeze"]["sha256"],

@@ -372,5 +372,78 @@ class Contract(unittest.TestCase):
                                       image.resolve())
 
 
+class ImmutableArtifactRoles(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        self.temporary=tempfile.TemporaryDirectory(prefix='w06-real-artifact-')
+        self.addCleanup(self.temporary.cleanup);self.root=Path(self.temporary.name)
+        self.store_module=load(ROOT/'scripts/cec_artifacts.py','w06_real_store_fixture')
+        self.store=self.store_module.Store(root=self.root/'store',free_margin=0)
+        self.environment=patch.dict(os.environ,{'CEC_ARTIFACT_STORE':str(self.store.root)})
+        self.environment.start();self.addCleanup(self.environment.stop)
+        self.source='crates/cec-node/examples/n02_malformed_pressure.rs'
+        role_source=self.root/self.source;role_source.parent.mkdir(parents=True,mode=0o700)
+        role_source.write_bytes((ROOT/self.source).read_bytes());role_source.chmod(0o600)
+        helper=self.root/'scripts/cec_artifacts.py';helper.parent.mkdir(mode=0o700)
+        helper.write_bytes((ROOT/'scripts/cec_artifacts.py').read_bytes());helper.chmod(0o600)
+        self.mapping={self.source:M.sha_bytes(role_source.read_bytes()),'scripts/cec_artifacts.py':M.sha_bytes(helper.read_bytes())}
+        compiler=self.root/'cargo';compiler.write_bytes(b'\x7fELFpublic W06 synthetic native image');compiler.chmod(0o700)
+        self.pin=self.store.import_file(compiler);self.compiler=compiler
+        self.alias=self.root/'.local/image';self.alias.parent.mkdir(mode=0o700)
+        self.store.materialize(self.pin,self.alias)
+        self.record={'path':str(self.alias),'sha256':self.pin,'bytes':self.alias.stat().st_size,'source':self.source}
+    def verify(self,record=None,path_source=None,executable=True):
+        return M.image(self.record if record is None else record,self.root,self.mapping,
+            self.source if path_source is None else path_source,executable=executable)
+    def test_real_canonical_alias_preserves_independent_compiler_and_legacy_role(self):
+        self.assertEqual(self.verify(),self.alias)
+        self.assertTrue(os.path.samestat(self.alias.stat(),self.store.verify(self.pin).stat()))
+        self.assertFalse(os.path.samestat(self.alias.stat(),self.compiler.stat()))
+        self.compiler.write_bytes(b'changed mutable compiler output')
+        self.assertEqual(self.verify(),self.alias)
+        legacy=self.root/'.local/legacy';legacy.write_bytes(self.alias.read_bytes());legacy.chmod(0o500)
+        self.assertEqual(self.verify({**self.record,'path':str(legacy)}),legacy)
+    def test_noncanonical_same_byte_hardlink_and_symlink_refuse(self):
+        rogue=self.root/'.local/rogue';rogue.write_bytes(self.alias.read_bytes());rogue.chmod(0o500)
+        os.link(rogue,rogue.with_name('rogue-hardlink'))
+        with self.assertRaisesRegex(M.Failure,'W06_SHARED_IMAGE_BINDING'):
+            self.verify({**self.record,'path':str(rogue)})
+        alias=self.root/'.local/symlink';alias.symlink_to(self.alias)
+        with self.assertRaisesRegex(M.Failure,'W06_QUALIFIED_ROLE_CHANGED'):
+            self.verify({**self.record,'path':str(alias)})
+    def test_hash_size_mode_missing_helper_and_corrupt_object_refuse(self):
+        with self.assertRaises(Exception):self.verify({**self.record,'sha256':'0'*64})
+        with self.assertRaisesRegex(M.Failure,'W06_QUALIFIED_ROLE_CHANGED'):
+            self.verify({**self.record,'bytes':self.record['bytes']+1})
+        self.alias.chmod(0o700)
+        with self.assertRaisesRegex(M.Failure,'W06_SHARED_IMAGE_METADATA'):self.verify()
+        self.alias.chmod(0o500)
+        pin=self.mapping.pop('scripts/cec_artifacts.py')
+        with self.assertRaisesRegex(M.Failure,'W06_ARTIFACT_HELPER_SOURCE_PIN'):self.verify()
+        self.mapping['scripts/cec_artifacts.py']='0'*64
+        with self.assertRaisesRegex(M.Failure,'W06_ARTIFACT_HELPER_SOURCE_CHANGED'):self.verify()
+        self.mapping['scripts/cec_artifacts.py']=pin
+        self.alias.chmod(0o700);self.alias.write_bytes(b'x'*self.record['bytes']);self.alias.chmod(0o500)
+        with self.assertRaisesRegex(ValueError,'EXECUTABLE_HASH_MISMATCH'):self.verify()
+    def test_linked_python_role_and_metadata_remain_strict(self):
+        with self.assertRaisesRegex(M.Failure,'W06_QUALIFIED_ROLE_CHANGED'):self.verify(executable=False)
+        with self.assertRaisesRegex(M.Failure,'W06_STABLE_INPUT'):M.stable(self.alias,private=False)
+        source=self.root/self.source;os.link(source,source.with_name('source-alias'))
+        with self.assertRaisesRegex(M.Failure,'W06_STABLE_INPUT'):self.verify()
+    def test_mutation_after_store_hash_is_detected_and_descriptor_closed(self):
+        from unittest.mock import patch
+        original_read=os.read;owned=[]
+        def mutate(fd,maximum):
+            raw=original_read(fd,maximum)
+            if raw and os.path.samestat(os.fstat(fd),self.alias.stat()):
+                owned.append(fd);self.alias.chmod(0o700);self.alias.write_bytes(b'x'*self.record['bytes']);self.alias.chmod(0o500)
+            return raw
+        with patch.object(M.os,'read',side_effect=mutate):
+            with self.assertRaisesRegex(M.Failure,'W06_SHARED_IMAGE_CHANGED'):self.verify()
+        self.assertTrue(owned)
+        for fd in set(owned):
+            with self.assertRaises(OSError):os.fstat(fd)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ import importlib.util
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -11,6 +12,7 @@ import sys
 import time
 import types
 import unittest
+from unittest import mock
 import tempfile
 
 path = Path(__file__).with_name("a4_successor_recovery_native.py")
@@ -243,6 +245,7 @@ class AuthorityTests(unittest.TestCase):
     def doc(self, name, value):
         path = self.evidence / name
         path.write_text(json.dumps(value))
+        path.chmod(0o600)
         return {"path":str(path), "sha256":self.sha(path)}
 
     @staticmethod
@@ -260,6 +263,103 @@ class AuthorityTests(unittest.TestCase):
 
     def validate(self, value=None):
         return M.validate_authority(self.value if value is None else value, self.plan, self.freezes, self.B, self.run)
+
+    def qualified_alias_fixture(self):
+        """Exercise the real builder/controller with a disposable Store layout."""
+        checkout = Path(__file__).resolve().parents[3]
+        for relative in (M.SELF, I.SELF, "scripts/cec_artifacts.py"):
+            target = self.repo / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((checkout / relative).read_bytes())
+            target.chmod(0o600)
+            self.source_map[relative] = self.sha(target)
+        self.store = self.repo / ".local/unit-artifact-store"
+        for relative in (".", "objects", "objects/sha256", "builds", "refs", "journals"):
+            (self.store / relative).mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.aliases = []
+        for name in ("historical", "current"):
+            payload = b"PUBLIC_SYNTHETIC_UNIT_IMAGE_" + name.encode()
+            digest = hashlib.sha256(payload).hexdigest()
+            obj = self.store / "objects/sha256" / digest
+            obj.write_bytes(payload)
+            obj.chmod(0o500)
+            alias = self.repo / ".local" / name / M.ROLE
+            alias.parent.mkdir()
+            os.link(obj, alias)
+            self.aliases.append(alias)
+        for patcher in (mock.patch.object(I, "ROOT", self.repo),
+                        mock.patch.object(I, "CANDIDATE", self.evidence),
+                        mock.patch.dict(os.environ, {"CEC_ARTIFACT_STORE":str(self.store)})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def qualified_alias_authority(self, alias):
+        value = copy.deepcopy(self.value)
+        value["source_sha256"] = dict(self.source_map)
+        value["build_freeze"] = self.doc("alias-build.json", {
+            "source_commit":value["source_commit"], "source_files":self.source_map})
+        value["network_freeze"] = self.doc("alias-network.json", {"source_sha256":self.source_map})
+        value["roles"][M.ROLE] = {"path":str(alias), "sha256":self.sha(alias),
+                                  "bytes":alias.stat().st_size, "source":M.HELPER}
+        bindings = {key:value[key] for key in ("source_commit", "source_sha256", "build_freeze",
+                                               "driver_freeze", "network_freeze")}
+        bindings["role_sha256"] = {M.ROLE:value["roles"][M.ROLE]["sha256"]}
+        prior = json.loads(Path(self.value["qualification"]["path"]).read_bytes())
+        value["qualification"] = self.doc("alias-qualification.json", {
+            **bindings, "schema":prior["schema"], "state":"PASS", "scope":M.SCOPE,
+            "commands":prior["commands"]})
+        prior = json.loads(Path(self.value["independent_review"]["path"]).read_bytes())
+        value["independent_review"] = self.doc("alias-review.json", {
+            **bindings, "schema":prior["schema"], "state":"ACCEPT", "scope":M.SCOPE,
+            "qualification":value["qualification"], "findings":[], "review_evidence":prior["review_evidence"]})
+        return value
+
+    def test_builder_accepts_two_independently_bound_readonly_store_aliases(self):
+        self.qualified_alias_fixture()
+        pins = []
+        for alias in self.aliases:
+            with self.subTest(alias=alias.parent.name):
+                value = self.qualified_alias_authority(alias)
+                authority = self.doc("alias-authority.json", value)
+                self.assertEqual(I.qualified(Path(authority["path"]), self.B), value)
+                self.assertEqual(alias.stat().st_mode & 0o777, 0o500)
+                self.assertGreater(alias.stat().st_nlink, 1)
+                pins.append(value["roles"][M.ROLE]["sha256"])
+        self.assertNotEqual(*pins)
+
+    def test_builder_rejects_wrong_role_outside_and_symlink_aliases(self):
+        self.qualified_alias_fixture()
+        outside = self.root / "outside-image"
+        outside.write_bytes(self.aliases[0].read_bytes())
+        outside.chmod(0o500)
+        symlink = self.repo / ".local/symlink-image"
+        symlink.symlink_to(self.aliases[0])
+        for case in ("wrong-role", "outside", "symlink"):
+            with self.subTest(case=case):
+                value = self.qualified_alias_authority(self.aliases[0])
+                if case == "wrong-role":
+                    value["roles"]["unrelated"] = value["roles"].pop(M.ROLE)
+                else:
+                    value["roles"][M.ROLE]["path"] = str(outside if case == "outside" else symlink)
+                authority = self.doc("bad-alias-authority.json", value)
+                with self.assertRaises((I.Refused, M.Failure)):
+                    I.qualified(Path(authority["path"]), self.B)
+
+    def test_builder_rejects_changed_store_bytes_and_unreviewed_role_source(self):
+        self.qualified_alias_fixture()
+        alias = self.aliases[0]
+        value = self.qualified_alias_authority(alias)
+        value["roles"][M.ROLE]["source"] = M.SELF
+        authority = self.doc("bad-source-authority.json", value)
+        with self.assertRaisesRegex(Exception, "RECOVERY_HELPER_ROLE"):
+            I.qualified(Path(authority["path"]), self.B)
+        value = self.qualified_alias_authority(alias)
+        authority = self.doc("changed-alias-authority.json", value)
+        alias.chmod(0o700)
+        alias.write_bytes(b"x" * alias.stat().st_size)
+        alias.chmod(0o500)
+        with self.assertRaisesRegex(Exception, "IMAGE_HASH|IMAGE_DIGEST|OBJECT|HASH|DIGEST"):
+            I.qualified(Path(authority["path"]), self.B)
 
     def test_exact_authority_returns_fixed_runtime_copy(self):
         self.assertEqual(self.validate(), {M.ROLE:self.runtime})
