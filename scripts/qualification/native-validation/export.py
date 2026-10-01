@@ -250,7 +250,17 @@ def route_context(route_path: Path, route_sha256: str, support_path: Path):
     B.configure(route_value['source_root'], SUPPORT, route_path.parent,
         route_value['target'], route_value['artifact_root_w07'], route_value['artifact_root'],
         route_value['candidate_root_w07'], route_value['candidate_root'],
-        route_path=route_path, route_sha256=route_sha256, cargo=route_value['toolchain']['cargo'])
+        route_path=route_path, route_sha256=route_sha256,
+        source_review=route_value['source_review']['path'],
+        source_review_sha256=route_value['source_review']['sha256'],
+        external_manifest=route_value['external_manifest']['path'],
+        external_manifest_sha256=route_value['external_manifest']['sha256'],
+        guard_candidate=route_value['guard_candidate']['path'],
+        guard_candidate_sha256=route_value['guard_candidate']['sha256'],
+        cargo=route_value['toolchain']['cargo'],
+        **({'source_view_binding':route_value['source_view']['path'],
+            'source_view_binding_sha256':route_value['source_view']['sha256']}
+           if route_value['schema']=='cec-w07-w08-successor-route-v2' else {}))
     loaded = B.load_route()
     B.need(loaded == route_value, 'ROUTE_CONTENT_CHANGED')
     return B, route_value, B.source_check(route_value), B.tool_snapshot(route_value)

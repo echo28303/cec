@@ -20,6 +20,55 @@ X = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(X)
 
 
+class ExportRouteContextTests(unittest.TestCase):
+    """Public route metadata; real digest/path reader with a recording producer."""
+    def invoke(self, version='v2', *, missing_view=False, wrong_pin=False, changed_source=False):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);support=root/'cec-support';evidence=support/'evidence/case'
+            evidence.mkdir(parents=True)
+            ref=lambda name: {'path':str(evidence/name),'sha256':'a'*64}
+            route={'schema':'cec-w07-w08-successor-route-'+version,
+                'source_root':str(root/'checkout'),'source_commit':'b'*40,
+                'target':str(root/'target'),'artifact_root_w07':str(root/'images/w07'),
+                'artifact_root':str(root/'images/w08'),'candidate_root_w07':str(evidence/'w07'),
+                'candidate_root':str(evidence/'w08'),'toolchain':{'cargo':str(root/'cargo')},
+                'source_review':ref('SOURCE-REVIEW.json'),'external_manifest':ref('EXTERNAL.json'),
+                'guard_candidate':ref('GUARD.json')}
+            if version=='v2' and not missing_view:route['source_view']=ref('BINDING.json')
+            path=evidence/'ROUTE.json';data=X.encoded(route);path.write_bytes(data)
+            digest='0'*64 if wrong_pin else X.sha(data);calls=[]
+            loaded=copy.deepcopy(route)
+            if changed_source:loaded['source_commit']='c'*40
+            def need(ok,code):
+                if not ok:raise ValueError(code)
+            builder=SimpleNamespace(configure=lambda *a,**k:calls.append((a,k)),
+                load_route=lambda:loaded,need=need,source_check=lambda r:'source',tool_snapshot=lambda r:'tools')
+            with patch.object(X,'import_source',return_value=builder):
+                result=X.route_context(path,digest,support)
+            return route,result,calls,path,digest,support
+    def test_v2_configure_receives_exact_source_view_issuer_and_external_refs(self):
+        route,result,calls,path,digest,support=self.invoke();self.assertEqual(len(calls),1)
+        args,kwargs=calls[0]
+        self.assertEqual(args,(route['source_root'],support,path.parent,route['target'],
+            route['artifact_root_w07'],route['artifact_root'],route['candidate_root_w07'],route['candidate_root']))
+        self.assertEqual(kwargs,{'route_path':path,'route_sha256':digest,
+            'source_review':route['source_review']['path'],'source_review_sha256':route['source_review']['sha256'],
+            'external_manifest':route['external_manifest']['path'],'external_manifest_sha256':route['external_manifest']['sha256'],
+            'guard_candidate':route['guard_candidate']['path'],'guard_candidate_sha256':route['guard_candidate']['sha256'],
+            'cargo':route['toolchain']['cargo'],'source_view_binding':route['source_view']['path'],
+            'source_view_binding_sha256':route['source_view']['sha256']})
+        self.assertEqual(result[1],route)
+    def test_v1_does_not_inject_a_source_view(self):
+        _,_,calls,_,_,_=self.invoke('v1')
+        self.assertNotIn('source_view_binding',calls[0][1]);self.assertNotIn('source_view_binding_sha256',calls[0][1])
+    def test_v2_missing_view_fails_closed(self):
+        with self.assertRaises(KeyError):self.invoke(missing_view=True)
+    def test_wrong_route_digest_is_rejected(self):
+        with self.assertRaisesRegex(X.Refused,'ROUTE_HASH_MISMATCH'):self.invoke(wrong_pin=True)
+    def test_producer_route_source_mismatch_is_rejected(self):
+        with self.assertRaisesRegex(ValueError,'ROUTE_CONTENT_CHANGED'):self.invoke(changed_source=True)
+
+
 class ExportContractTests(unittest.TestCase):
     def test_w05_readiness_requires_all_five_actual_wallets_and_excluded_population(self):
         roster = ['s00', 's01', 's02', 'r00', 'r-measured']
