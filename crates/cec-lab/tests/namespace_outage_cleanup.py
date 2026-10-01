@@ -354,12 +354,25 @@ class W07CleanupCases(unittest.TestCase):
         raw = (ROOT / 'scripts/ironwood-native-namespace-smoke.py').read_bytes()
         begin = raw.index(b'class W07DaemonCleanup:')
         end = raw.index(b'def all_snapshots(holders):', begin)
+        # Pin the original W07 cleanup class separately from its surrounding
+        # runtime. Only the reviewed privacy deadline entry may normalize away.
+        self.assertEqual(hashlib.sha256(raw[begin:end]).hexdigest(),
+                         'c06315f3256138a5913f33825ff71cba3d8335345c2856eea69f7bf33bc9d278')
+        runtime = load('w07_cleanup_reviewed_deadline_profile',
+                       ROOT / 'scripts/ironwood-native-namespace-smoke.py')
+        self.assertEqual(runtime.RuntimeContract.DEADLINE_PROFILES['privacy-memo'], (600, 420))
+        approved_line = (b"        'recovery': (600, 420), 'privacy-memo': (600, 420), "
+                         b"'w06-readiness': (600, 420), 'w06-measured': (1250, 1000)})\n")
+        original_line = (b"        'recovery': (600, 420), 'w06-readiness': (600, 420), "
+                         b"'w06-measured': (1250, 1000)})\n")
+        self.assertEqual(raw.count(approved_line), 1)
+        self.assertEqual(raw.count(b"'privacy-memo': (600, 420)"), 1)
         prior = raw[:begin] + raw[end:]
-        # The reviewed C11 successor adds authenticated forwarder terminal
-        # evidence and per-role drain/reap. The W07 cleanup class is unchanged;
-        # its lifecycle assertions above remain the behavior contract.
-        # Reviewed source06 (25e185b9) adds closed service deadline profiles
-        # outside this class; bind that reviewed runtime baseline exactly.
+        self.assertEqual(hashlib.sha256(prior).hexdigest(),
+                         '85769b199afad38e8b57b1bb03d3154784863f773a3db79276dcb5635fa3d7a4')
+        # Preserve the exact source06 outside-class baseline after replacing
+        # only its one approved whole line; unrelated runtime changes still fail.
+        prior = prior.replace(approved_line, original_line, 1)
         self.assertEqual(hashlib.sha256(prior).hexdigest(),
                          '0efadb1118632ecf36d3500e97d553c9dc18fce151ff411cf3930e931a311a2b')
 
