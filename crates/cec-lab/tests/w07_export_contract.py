@@ -246,7 +246,7 @@ class W07ExportContract(legacy.ConcurrentExport):
                     result_sha256=X.S.sha(directory / 'result.json')))
                 args = SimpleNamespace(action='prepare', run_dir=run.path, driver_freeze=descriptor,
                     network_freeze=network, name='public', candidate_name='public', base_report=None,
-                    execution='concurrent', recovery_authority=None)
+                    execution='concurrent', recovery_authority=None, privacy_authority=None)
                 def freeze_boundary(received, same_run, schema, **kwargs):
                     self.assertIs(received, args); self.assertIs(same_run, run)
                     self.assertEqual(schema, 'cec-concurrent-load-plan-v3')

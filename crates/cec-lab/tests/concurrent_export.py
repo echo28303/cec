@@ -1191,7 +1191,7 @@ class ConcurrentExport(unittest.TestCase):
             'result_sha256': X.S.sha(directory / 'result.json')})
         args = SimpleNamespace(action='prepare', run_dir=run.path, driver_freeze=descriptor,
             network_freeze=network, name='public', candidate_name='public', base_report=None, execution='concurrent',
-            recovery_authority=None)
+            recovery_authority=None, privacy_authority=None)
 
         def validated(received, same_run, schema):
             self.assertIs(received, args)
@@ -2528,7 +2528,7 @@ class ConcurrentExport(unittest.TestCase):
         self.put(directory/'closeout.json', closeout)
         args = SimpleNamespace(action='combine', run_dir=run.path, driver_freeze=descriptor,
             network_freeze=network, name='a4-recovery-01', candidate_name='a4-recovery', base_report=base,
-            execution='recovery', recovery_authority=self.base/'public-structural-authority.json')
+            execution='recovery', recovery_authority=self.base/'public-structural-authority.json', privacy_authority=None)
         def checked(received, same_run, schema):
             self.assertIs(received, args); self.assertIs(same_run, run)
             self.assertEqual(schema, 'cec-concurrent-load-plan-v2')
