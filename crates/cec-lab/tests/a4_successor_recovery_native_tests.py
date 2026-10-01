@@ -28,7 +28,7 @@ class InputProjectionTests(unittest.TestCase):
         def receive(at):
             return {"observed_ns":at,"child":dict(child),"receipt_fetched_from_validator":True,
                 "native_proof_and_receipt_verified":True,"result":{"tx_id_hex":tx,
-                "receipt_independently_verified":True,"checkpoint_height_verified":3,"private_value":"PUBLIC_SUPPRESSED_FIELD"}}
+                "receipt_independently_verified":True,"state":"FINAL_NOT_YET_SPENDABLE","checkpoint_height_verified":3,"private_value":"PUBLIC_SUPPRESSED_FIELD"}}
         backup={"verified_height":4,"tx_id_hex":tx,"outcome":"PASS","backup_mode":"0600","backup_plaintext_exported":False,
             "fresh_wallet_directory":True,"full_history_from_trusted_genesis":True,
             "checkpointed_payment_independently_owned":True,"owned_values_match":True,"seed_recovery_guard_preserved":True,
@@ -38,12 +38,15 @@ class InputProjectionTests(unittest.TestCase):
                 "tx_id_hex":tx,"admission_reported":True,"retry_exact_bytes":True},
                 "publication_before_disconnect":receive(10),"sender_after_publication_closed":{"observed_ns":20,"child":dict(child)},
                 "receipt_after_sender_disappearance":receive(30),"fresh_encrypted_secret_backup_rescan":backup}}
+        included=receive(40);included["result"].update(state="CHECKPOINTED",checkpoint_height_verified=4)
+        native["stages"]["checkpoint_inclusion_after_sender_disappearance"]=included
         replay={"status":"PASS","validators":4,"height":4,"verified":{"status":"VERIFIED_SIGNED_FULL_REPLAY"}}
         return native,replay
 
     def test_projection_excludes_private_values_paths_and_backup_digest(self):
         native,replay=self.case();value=I.projection(native,replay);raw=json.dumps(value)
         self.assertEqual(value["verified_height"],4)
+        self.assertTrue(value["authenticated_checkpoint_inclusion_after_sender_disappearance"])
         self.assertEqual(value["resource_measurements"],"NOT_RUN_FOR_THIS_CASE")
         for private in ("backup_sha256","private_value","recipient_config","PUBLIC_SUPPRESSED_FIELD","PUBLIC_PRIVATE_PATH"):
             self.assertNotIn(private,raw)
@@ -55,7 +58,12 @@ class InputProjectionTests(unittest.TestCase):
             lambda n,r:n["stages"]["receipt_after_sender_disappearance"]["result"].update(tx_id_hex="c"*64),
             lambda n,r:n["stages"]["fresh_encrypted_secret_backup_rescan"].update(verified_height=5),
             lambda n,r:n["stages"]["fresh_encrypted_secret_backup_rescan"].update(seed_recovery_guard_preserved=False),
-            lambda n,r:r.update(validators=3)]
+            lambda n,r:r.update(validators=3),
+            lambda n,r:n["stages"]["checkpoint_inclusion_after_sender_disappearance"]["result"].update(state="FINAL_NOT_YET_SPENDABLE"),
+            lambda n,r:n["stages"]["checkpoint_inclusion_after_sender_disappearance"]["result"].update(tx_id_hex="c"*64),
+            lambda n,r:n["stages"]["checkpoint_inclusion_after_sender_disappearance"].update(observed_ns=25),
+            lambda n,r:n["stages"]["checkpoint_inclusion_after_sender_disappearance"]["result"].update(checkpoint_height_verified=5),
+            lambda n,r:n["stages"].pop("checkpoint_inclusion_after_sender_disappearance")]
         for index,change in enumerate(changes):
             with self.subTest(index=index):
                 n,r=copy.deepcopy(native),copy.deepcopy(replay);change(n,r)
@@ -322,6 +330,92 @@ class Tests(unittest.TestCase):
             session.close(time.monotonic_ns()+2*10**9)
         self.assertEqual(attempted, ["first", "second"])
         self.assertTrue(second["record"]["reaped"])
+
+
+class CheckpointPrerequisiteTests(unittest.TestCase):
+    """Retained public production result shape, with synthetic transaction IDs.
+
+    FIRSTSOURCE15 produced independently verified receipt-only observations at
+    height3. These regressions preserve that observation and model an ordinary
+    authenticated checkpoint at height4; no native wallet/API is invoked.
+    """
+    def fixture(self, *, checkpoint=True):
+        from contextlib import nullcontext
+        from unittest.mock import patch
+        tx="a"*64; clock=[30*M.NS]; launched=[]; continuity=[]
+        native,_=InputProjectionTests().case()
+        first=native["stages"]["receipt_after_sender_disappearance"]
+        session=object.__new__(M.NativeRecoverySession)
+        session.result={"stages":{}}
+        session.sender={"record":{"reaped":True,"identity_absent":True}}
+        session.work_deadline=220*M.NS
+        session.directory=Path("/PUBLIC/PRIVATE_EVIDENCE")
+        session.retained_observations=[]
+        session.S=types.SimpleNamespace(now_ns=lambda:clock[0],PLAN={"work_deadline_ns":420*M.NS},
+            deadline_scope=lambda until:nullcontext(),remaining=lambda cap:min(cap,(120*M.NS-clock[0])/M.NS),
+            encoded=lambda value,bound:copy.deepcopy(value),
+            new_file=lambda path,value:session.retained_observations.append((path,value)))
+        session.continuity=lambda **kwargs:continuity.append(clock[0])
+        def receive(config,observed_tx,label,until):
+            self.assertEqual(observed_tx,tx);self.assertEqual(until,120*M.NS)
+            launched.append(label)
+            session.children.append({"label":label,"record":{"reaped":True,"identity_absent":True}})
+            value=copy.deepcopy(first);value["observed_ns"]=clock[0]
+            if checkpoint:value["result"].update(state="CHECKPOINTED",checkpoint_height_verified=4)
+            return value
+        session.children=[]
+        session.receive=receive
+        def sleep(seconds):clock[0]+=int(seconds*M.NS)
+        return session,tx,first,clock,launched,continuity,patch.object(M.time,"sleep",sleep)
+
+    def test_receipt_only_then_exact_checkpoint_retains_both_observations(self):
+        s,tx,first,clock,launched,live,wait=self.fixture()
+        with wait:included=s.checkpoint_after_sender("PUBLIC_CONFIG",tx,first,120*M.NS)
+        self.assertEqual(first["result"]["state"],"FINAL_NOT_YET_SPENDABLE")
+        self.assertEqual(included["result"]["state"],"CHECKPOINTED")
+        self.assertEqual(included["result"]["checkpoint_height_verified"],4)
+        self.assertEqual(s.result["stages"]["checkpoint_inclusion_attempts"],[first,included])
+        self.assertEqual(launched,["a4-recovery-checkpoint-receive-01"])
+        self.assertEqual(len(live),2)
+
+    def test_timeout_preserves_receipt_state_and_retained_clients(self):
+        s,tx,first,clock,launched,live,wait=self.fixture(checkpoint=False)
+        s.children=[{"record":{"reaped":True,"identity_absent":True}}]
+        children=copy.deepcopy(s.children)
+        with wait,self.assertRaisesRegex(M.Failure,"RECOVERY_CHECKPOINT_INCLUSION_NOT_OBSERVED"):
+            s.checkpoint_after_sender("PUBLIC_CONFIG",tx,first,120*M.NS)
+        observations=s.result["stages"]["checkpoint_inclusion_attempts"]
+        self.assertGreater(len(observations),1);self.assertLessEqual(len(observations),19)
+        self.assertTrue(all(v["result"]["state"]=="FINAL_NOT_YET_SPENDABLE" for v in observations))
+        self.assertEqual(len(s.retained_observations),len(observations))
+        self.assertEqual(s.children[0],children[0])
+        self.assertEqual(len(s.children),1+len(launched))
+        self.assertTrue(all(v["record"]["reaped"] and v["record"]["identity_absent"] for v in s.children))
+        self.assertEqual(first["result"]["checkpoint_height_verified"],3)
+        self.assertLessEqual(clock[0],120*M.NS)
+
+    def test_sender_must_remain_closed_before_inclusion_wait(self):
+        s,tx,first,_,launched,_,wait=self.fixture();s.sender["record"]["identity_absent"]=False
+        with wait,self.assertRaisesRegex(M.Failure,"RECOVERY_CHECKPOINT_SENDER_NOT_CLOSED"):
+            s.checkpoint_after_sender("PUBLIC_CONFIG",tx,first,120*M.NS)
+        self.assertEqual(launched,[])
+
+    def test_height_alone_wrong_transaction_or_unverified_receipt_cannot_pass(self):
+        for replacement in ({"tx_id_hex":"b"*64},{"receipt_independently_verified":False},
+                            {"checkpoint_height_verified":True},{"state":"UNKNOWN"}):
+            with self.subTest(replacement=replacement):
+                s,tx,first,_,launched,_,wait=self.fixture()
+                first=copy.deepcopy(first);first["result"].update(replacement)
+                with wait,self.assertRaisesRegex(M.Failure,"RECOVERY_CHECKPOINT_OBSERVATION"):
+                    s.checkpoint_after_sender("PUBLIC_CONFIG",tx,first,120*M.NS)
+                self.assertEqual(launched,[])
+
+    def test_final_backup_budget_uses_existing_reserve_without_extending_work(self):
+        s,_,_,clock,_,_,_=self.fixture();clock[0]=210*M.NS
+        self.assertEqual(s.until(90),220*M.NS)
+        self.assertEqual(s.until(90,final=True),300*M.NS)
+        clock[0]=410*M.NS
+        self.assertEqual(s.until(90,final=True),420*M.NS)
 
 
 if __name__ == "__main__":

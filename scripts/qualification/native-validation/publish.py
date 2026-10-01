@@ -45,6 +45,8 @@ W06_READINESS_SCOPE = {'workload_id': 'W06',
     'purpose': 'READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION',
     'modes': ['bft-control', 'cec'], 'kind': 'consensus_only',
     'maximum_initializations': 4, 'performance_population': False}
+PRIVACY_STATE = 'APPROVED_BUILD_FOR_A4_PRIVACY_MEMO_NATIVE'
+PRIVACY_SCOPE = {'workload_id':'A4_PRIVACY_MEMO','declaration_schema':'cec-a4-privacy-memo-native-v1','modes':['cec'],'kind':'real_wallet','maximum_initializations':1,'actual_payments':1,'case':'a4-privacy-memo-01','performance_population':False,'test_images':[{'role':'privacy_wallet_lib_test','source':'crates/cec-wallet/src/private_output_tests.rs'}]}
 RECOVERY_STATE = 'APPROVED_BUILD_FOR_A4_SUCCESSOR_RECOVERY'
 RECOVERY_SCOPE = {'workload_id': 'NET_TESTS_RECOVERY',
     'declaration_schema': 'cec-a4-successor-recovery-native-v1',
@@ -63,7 +65,7 @@ A5_MEASURED_SCOPE = {
 N02_READINESS_STATE = 'APPROVED_BUILD_FOR_N02_SUCCESSOR_READINESS'
 N02_READINESS_SCOPE = {'workload_id': 'N02',
     'workload_schema': 'cec-ironwood-n02-positive-namespace-benchmark-v1',
-    'modes': ['cec'], 'kind': 'real_wallet', 'maximum_initializations': 3,
+    'modes': ['cec'], 'kind': 'real_wallet', 'maximum_initializations': 6,
     'performance_population': False,
     'test_images': [
         {'role': 'n02_test_only_malformed_pressure',
@@ -225,6 +227,8 @@ def load_ref(row, expected_path, maximum=16 * 1024**2):
 
 
 def expected_adoption_scope(state: str):
+    if state == PRIVACY_STATE:
+        return 'privacy_scope', PRIVACY_SCOPE
     if state == RECOVERY_STATE:
         return 'recovery_scope', RECOVERY_SCOPE
     if state == A5_MEASURED_STATE:
@@ -242,11 +246,12 @@ def validate_adoption_scope(adoption: dict, route: dict, route_ref: dict,
          and adoption.get('state') in ('APPROVED_BUILD_FOR_TWO_FRESH_SMOKES',
                                        READINESS_STATE, N02_READINESS_STATE,
                                        W09_READINESS_STATE, W06_READINESS_STATE,
-                                       RECOVERY_STATE, A5_MEASURED_STATE)
+                                       RECOVERY_STATE, PRIVACY_STATE, A5_MEASURED_STATE)
          and adoption.get('native') == 'NOT_RUN'
          and adoption.get('requirements_promoted') == [], 'ADOPTION_SCOPE')
     scope_key, scope = expected_adoption_scope(adoption['state'])
-    scope_keys = {'readiness_scope', 'recovery_scope', 'campaign_scope'}
+    scope_keys = {'readiness_scope', 'recovery_scope', 'privacy_scope', 'campaign_scope'}
+    need(adoption['state'] != N02_READINESS_STATE or type(adoption.get('readiness_scope', {}).get('maximum_initializations')) is int, 'ADOPTION_READINESS_SCOPE')
     need((adoption.get(scope_key) == scope and not (scope_keys - {scope_key}) & set(adoption)
           if scope_key is not None else not scope_keys & set(adoption)),
          'ADOPTION_READINESS_SCOPE')
@@ -294,7 +299,7 @@ def validate_independent_review(review: dict, adoption: dict, route: dict,
          and review.get('bundles') == expected_bundles,
          'INDEPENDENT_ARTIFACT_REVIEW_JOIN')
     scope_key, scope = expected_adoption_scope(adoption['state'])
-    scope_keys = {'readiness_scope', 'recovery_scope', 'campaign_scope'}
+    scope_keys = {'readiness_scope', 'recovery_scope', 'privacy_scope', 'campaign_scope'}
     need((type(review.get(scope_key)) is dict
           and encoded(review[scope_key]) == encoded(scope)
           and not (scope_keys - {scope_key}) & set(review)
@@ -656,6 +661,7 @@ def main(argv=None):
             W06_READINESS_STATE: ' W06 successor readiness only; native NOT_RUN.',
             N02_READINESS_STATE: ' N02 successor readiness only; native NOT_RUN.',
             RECOVERY_STATE: ' A4 successor recovery only; native NOT_RUN.',
+            PRIVACY_STATE: ' One fixed A4 privacy memo case only; native NOT_RUN.',
             A5_MEASURED_STATE: ' future A5 measured campaign only; native NOT_RUN.',
         }.get(adoption['state'], ' two-smoke goal only; native NOT_RUN.')
         runtime['scope'] = variant + ' reviewed current-source build;' + readiness

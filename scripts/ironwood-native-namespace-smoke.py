@@ -120,7 +120,7 @@ class RuntimeContract:
     # Preparation (90s) and final collection (200s) are inside the work bound.
     DEADLINE_PROFILES = types.MappingProxyType({
         'ordinary': (1250, 1000), 'n02-positive': (900, 720), 'w09': (900, 720),
-        'recovery': (600, 420), 'w06-readiness': (600, 420), 'w06-measured': (1250, 1000)})
+        'recovery': (600, 420), 'privacy-memo': (600, 420), 'w06-readiness': (600, 420), 'w06-measured': (1250, 1000)})
 
     def __init__(self, kind='smoke', *, extra_sources=None, deadline_profile='ordinary',
                  benchmark_sha256=None):

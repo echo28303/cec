@@ -47,7 +47,7 @@ GNU_TIME_SHA = '3b11dec50514a8473e9f6efa7a34d584d0657538c09988f61b72d38ad4991a10
 TASK_IO_HEADER_SHA = '74b323a2c49899d7c1a50355909cb1178671a53854272f72ed9641ec77464f01'
 OWNERSHIP_SOURCE = 'crates/cec-lab/tests/native_history_faults.py'
 OWNERSHIP_SHA = 'fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c'
-RAM_ONLY_SHA = '953e7de972a48b28a10a9335cbc975d50c3bb74966fac898b1fcae34b632f305'
+RAM_ONLY_SHA = '3d314c7f32c5f45c102434143c7e993c836dce3dc9447f04bcb778f795f062ff'
 STORAGE_SAMPLER_SHA = '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7'
 NETWORK_ACCOUNTING_SOURCE = 'scripts/cec-bench-network.py'
 NETWORK_ACCOUNTING_SHA = '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec'
@@ -4494,7 +4494,121 @@ def verify_recovery_stopped(common, args):
     return 0
 
 
+def verify_privacy_stopped(common, args):
+    """Dedicated stopped privacy oracle; never emits benchmark samples or starts daemons."""
+    require(args.name == 'a4-privacy-memo-01', 'PRIVACY_CLOSEOUT_FIXED_NAME')
+    lab, run = load_reviewed_run(common, args.run_dir)
+    directory = run.path / 'evidence' / ('concurrent-' + args.name)
+    with run.lock(False):
+        result_path = directory / 'result.json'
+        result = read_json(result_path, private=True)
+        result_hash = sha(result_path)
+        require(result.get('run_id') == run.manifest['run_id']
+                and result.get('manifest_sha256') == run.manifest_hash
+                and run.manifest.get('dirty_tree') == [], 'PRIVACY_CLOSEOUT_RUN_SOURCE')
+        for field in ('driver_sha256', 'driver_freeze_sha256', 'network_freeze_sha256'):
+            require(result['freezes'][field] == identity(getattr(args, field)), 'PRIVACY_CLOSEOUT_FREEZE_IDENTITY')
+        network_path = canonical(args.network_freeze, SUPPORT / 'evidence')
+        driver_path = canonical(args.driver_freeze, SUPPORT / 'evidence')
+        require(sha(network_path) == args.network_freeze_sha256
+                and sha(driver_path) == args.driver_freeze_sha256, 'PRIVACY_CLOSEOUT_FREEZE_CHANGED')
+        source_map = read_json(network_path)['source_sha256']
+        builder_source = 'scripts/cec-a4-privacy-inputs.py'
+        require(source_map == result['freezes']['source_sha256']
+                and sha(ROOT / builder_source) == source_map.get(builder_source), 'PRIVACY_CLOSEOUT_BUILDER_SOURCE')
+        spec = importlib.util.spec_from_file_location('cec_privacy_stopped_inputs', ROOT / builder_source)
+        builder = importlib.util.module_from_spec(spec); spec.loader.exec_module(builder)
+        declaration_path = directory / 'private/privacy-declaration.json'
+        declaration = read_json(declaration_path, private=True)
+        require(sha(declaration_path) == result['plans']['wrapper_sha256'] == result['plans']['reference_sha256'],
+                'PRIVACY_CLOSEOUT_DECLARATION_HASH')
+        bench_api = types.SimpleNamespace(ROOT=ROOT, SUPPORT=SUPPORT, sha=sha, canonical=canonical,
+            read_json=read_json, resolve_driver_freeze=resolve_driver_freeze, pinned_evidence=pinned_evidence)
+        authority_path = Path(declaration['authority']['path'])
+        require(sha(authority_path) == declaration['authority']['sha256'], 'PRIVACY_CLOSEOUT_AUTHORITY_HASH')
+        authority = builder.qualified(authority_path, bench_api)
+        require(authority['source_commit'] == run.manifest['code_commit']
+                and authority['source_sha256'] == source_map
+                and authority['driver_freeze'] == {'path':str(driver_path),'sha256':args.driver_freeze_sha256}
+                and authority['network_freeze'] == {'path':str(network_path),'sha256':args.network_freeze_sha256}
+                and all(sha(ROOT / p) == h for p,h in source_map.items()), 'PRIVACY_CLOSEOUT_FULL_SOURCE_JOIN')
+        controller = builder.load(builder.CONTROLLER, 'cec_privacy_stopped_controller')
+        controller.shape(declaration)
+        controller.validate_authority(authority, {'input':{'build_freeze':authority['build_freeze']}},
+            result['freezes'], bench_api, run)
+        require(declaration['run_id'] == run.manifest['run_id']
+                and declaration['manifest_sha256'] == run.manifest_hash
+                and declaration['wallet_binary_sha256'] == run.manifest['binaries']['wallet']['sha256'],
+                'PRIVACY_CLOSEOUT_DECLARATION_CONTEXT')
+        for name in ('sender_config', 'recipient_config', 'payment_request'):
+            path = canonical(Path(declaration[name]['path']), run.path, True)
+            require(sha(path) == declaration[name]['sha256'], 'PRIVACY_CLOSEOUT_PRIVATE_INPUT_CHANGED')
+            if name != 'payment_request':
+                require(run.manifest['immutable_files_sha256'].get(str(path.relative_to(run.path))) == sha(path),
+                        'PRIVACY_CLOSEOUT_INITIALIZER_CONFIG')
+        native_path = directory / 'privacy-native.json'
+        native = read_json(native_path, private=True)
+        native_hash = sha(native_path)
+        require(native == result.get('a4_privacy'), 'PRIVACY_CLOSEOUT_NATIVE_RESULT_JOIN')
+        # The dedicated privacy projection checks genuine prepared memo material,
+        # actual recipient inclusion, complete live surfaces and trusted signed replay.
+        builder.projection(native, result['verified_replay'])
+        identities = recovery_terminal_identities(result, run.processes())
+        before = result['resource_contract_before']
+        require(before['unit'] == 'cec-bench-concurrent-' + args.name + '.service'
+                and result['cgroup_io_mode'] == args.cgroup_io_mode, 'PRIVACY_CLOSEOUT_UNIT_CONTEXT')
+        props = systemd_properties(before['unit'], ['Id','LoadState','ActiveState','MainPID','InvocationID'])
+        unit = stopped_unit(props, before)
+        require(not any(same_identity_alive(pid,tick) for pid,tick in identities), 'OWNED_PROCESS_REMAINS')
+        process_rows = run.processes()
+        for row in process_rows:
+            if row['kind'] == 'engine':
+                operator = next(v for v in run.manifest['validators'] if v['operator_id'] == row['operator'])
+                require(run.native_preflight(operator) == row.get('native_signing_state_after_stop'),
+                        'PRIVACY_CLOSEOUT_DURABLE_SIGNING_HISTORY_CHANGED')
+        storage = common.storage_snapshot(run)
+        require(storage == result.get('storage_after_stop') and len(storage) == 8
+                and all(row.get('status') == 'OBSERVED' and row.get('files',0)>0 for row in storage),
+                'PRIVACY_CLOSEOUT_DURABLE_STORAGE_CHANGED')
+        require(not (directory/'process.json').exists() and not (directory/'resources.json').exists(),
+                'PRIVACY_CLOSEOUT_NO_BENCHMARK_ARTIFACTS')
+        # Recheck genuine signed history offline with the same frozen generator.
+        # This launches no validator, creates no signing identity, and never reads/restores private vote history.
+        replay_log = directory/'privacy-closeout-replay.log'
+        require(not replay_log.exists(), 'PRIVACY_CLOSEOUT_REPLAY_ALREADY_PRESENT')
+        history = canonical(run.path / result['verified_replay']['evidence'] / 'v002', run.path)
+        argv = [run.binary('generator'),'__replay',str(run.path),str(history),str(result['verified_replay']['height'])]
+        require(sha(Path(argv[0])) == run.manifest['binaries']['generator']['sha256'], 'PRIVACY_CLOSEOUT_REPLAY_IMAGE')
+        runner_path = ROOT/'scripts/cec-dev.py'
+        require(sha(runner_path) == source_map.get('scripts/cec-dev.py'), 'PRIVACY_CLOSEOUT_BOUNDED_RUNNER_SOURCE')
+        spec = importlib.util.spec_from_file_location('cec_privacy_closeout_runner', runner_path)
+        runner = importlib.util.module_from_spec(spec); spec.loader.exec_module(runner)
+        replay_command = runner.bounded_command(argv, ROOT, directory, 'privacy-closeout-replay', 90,
+            {'PATH':os.defpath,'LANG':'C.UTF-8','RAYON_NUM_THREADS':'1','GOMAXPROCS':'1'})
+        require(replay_command['exit_code'] == 0 and replay_command['result'] == 'PASS'
+                and replay_command['timed_out_or_interrupted'] is False
+                and replay_command['output_limit_exceeded'] is False and read_json(replay_log, private=True) == result['verified_replay']['verified'],
+                'PRIVACY_CLOSEOUT_STRICT_SIGNED_REPLAY')
+        require(sha(result_path) == result_hash and sha(native_path) == native_hash
+                and all(sha(ROOT / p) == h for p,h in source_map.items())
+                and not any(same_identity_alive(pid,tick) for pid,tick in identities), 'PRIVACY_CLOSEOUT_INPUT_OR_IDENTITY_CHANGED')
+        closeout = {'schema':'cec-concurrent-closeout-v1','status':'PASS','run_id':run.manifest['run_id'],
+            'supervisor_result_status':'PASS','result_sha256':result_hash,'cgroup_io_mode':args.cgroup_io_mode,
+            'identities_checked':len(identities),'reaped_without_start_identity':[],
+            'accounting_reaped_without_start_identity':[],'unit':unit,'lifecycle_accounting_complete':True,
+            'resource_accounting_disposition':'PRIVACY_LIFECYCLE_ONLY_NO_RESOURCE_MEASUREMENT',
+            'privacy_native_result_sha256':sha(native_path),'privacy_authority_sha256':declaration['authority']['sha256'],
+            'privacy_replay_log_sha256':sha(replay_log),'privacy_replay_command':replay_command,
+            'scope':'Actual stopped privacy lifecycle, durable history and offline signed replay; no benchmark resources or native gate acceptance.'}
+        lab.write_new(directory/'closeout.json',lab.encoded(closeout))
+    print(json.dumps({'status':'STOPPED_VERIFIED','run_id':run.manifest['run_id'],'identities_checked':len(identities),
+                      'resource_measurements':'NOT_RUN_FOR_THIS_CASE'}))
+    return 0
+
+
 def verify_stopped(common, args, *, execution='concurrent'):
+    if execution == 'privacy-memo':
+        return verify_privacy_stopped(common, args)
     if execution == 'recovery':
         return verify_recovery_stopped(common, args)
     require(execution in ('concurrent', 'sequential'), 'CLOSEOUT_EXECUTION_KIND')
@@ -4584,12 +4698,12 @@ def main():
     parser.add_argument('--cgroup-io-mode', required=True, choices=['required', 'unavailable'],
         help='Predeclare required device cgroup accounting or verified absence; unavailable preserves null device counters. Separate task I/O requires a complete wait census.')
     parser.add_argument('--verify-stopped', action='store_true', help='After the owned service exits, verify exact result/identities and empty cgroup. Recovery also rechecks signed history with an owned bounded offline replay helper; no daemon or signing identity starts.')
-    parser.add_argument('--execution', choices=['concurrent', 'sequential', 'recovery'], default='concurrent',
+    parser.add_argument('--execution', choices=['concurrent', 'sequential', 'recovery', 'privacy-memo'], default='concurrent',
         help='Sequential selects its distinct stopped-result schema; native sequential launch requires the namespace coordinator.')
     args = parser.parse_args()
     os.umask(0o077)
     require(re.fullmatch('[a-z0-9][a-z0-9-]{0,47}', args.name), 'CALIBRATION_NAME')
-    require(args.execution != 'recovery' or args.verify_stopped, 'RECOVERY_CLOSEOUT_ONLY')
+    require(args.execution not in ('recovery','privacy-memo') or args.verify_stopped, 'RECOVERY_CLOSEOUT_ONLY')
     if args.verify_stopped:
         return verify_stopped(common, args, execution=args.execution)
     require(args.execution == 'concurrent', 'SEQUENTIAL_NAMESPACE_COORDINATOR_REQUIRED')

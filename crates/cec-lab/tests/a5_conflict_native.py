@@ -469,7 +469,7 @@ def driver(plan_path):
             for action in trace['actions']:
                 if time.monotonic_ns()>=cutoff:break
                 observed=request(validators[0]['api_listen_address'],{'operation':'get_payment_status','tx_id_hex':action['tx_id_hex']})
-                response=observed['response'];data=response.get('data') if isinstance(response,dict) and response.get('ok') else None
+                data=validate_status_response(observed['response'],action['tx_id_hex'])
                 trace['polls'].append({'index':action['index'],**observed})
                 if isinstance(data,dict) and data.get('status')=='CHECKPOINTED' and action['checkpoint_api_observed_ns'] is None:
                     action['checkpoint_api_observed_ns']=observed['finished_ns'];action['checkpoint_api_height']=data.get('checkpoint_height')
@@ -501,6 +501,90 @@ def driver(plan_path):
     atomic(trace_path,trace)
     return trace
 
+PENDING_RESTORE_FLAGS=('post_remote_journal_restored','same_owner_wrapping_identity','restored_reopened',
+    'restored_exact_retry','restored_pending_intent','restored_full_original_input_locks',
+    'restored_signed_history_scan','restored_zero_spendable_full_pending',
+    'reselection_refused_insufficient','original_and_restored_journals_unchanged')
+
+def validate_status_response(response,tx):
+    if response is None:return None
+    need(type(response)is dict and set(response)=={'ok','code','data'} and type(response['ok'])is bool,
+         'W09_STATUS_ENVELOPE')
+    if response['ok'] is False:
+        need(type(response['code'])is str and re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}',response['code'])
+            and response['data'] is None,'W09_STATUS_ENVELOPE')
+        return None
+    data=response['data']
+    need(response['code'] is None and type(data)is dict
+        and set(data)=={'tx_id_hex','status','receipt_b64','checkpoint_height','last_error'}
+        and data['tx_id_hex']==tx and data['status'] in
+            ('UNKNOWN','PENDING_UNKNOWN','FINAL_NOT_YET_SPENDABLE','CHECKPOINTED')
+        and (data['receipt_b64'] is None or type(data['receipt_b64'])is str)
+        and (data['checkpoint_height'] is None or type(data['checkpoint_height'])is int
+            and data['checkpoint_height']>0)
+        and (data['last_error'] is None or type(data['last_error'])is str
+            and re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}',data['last_error'])),
+        'W09_STATUS_SHAPE_OR_VOCABULARY')
+    # UNKNOWN on v000 for branch b is the actual unselected-peer observation.
+    # It neither becomes PENDING nor replaces strict remote-vote/replay evidence.
+    return data
+
+def validate_stopped_oracle(oracle,trace,manifest_hash):
+    need(type(oracle)is dict and oracle.get('schema')=='cec-a5-w09-replay-oracle-v1'
+        and oracle.get('state')=='PASS' and oracle.get('mode')==trace.get('mode')
+        and trace.get('mode') in ('cec','bft-control')
+        and oracle.get('run_id')==trace['run_id'] and oracle.get('manifest_sha256')==manifest_hash
+        and type(oracle.get('validators'))is list and len(oracle['validators'])==4,
+        'W09_STOPPED_STRICT_ORACLE')
+    actions=trace['actions'];expected={(a['group'],a['branch']):a['tx_id_hex'] for a in actions}
+    need(len(actions)==4 and set(expected)=={(g,b) for g in GROUPS for b in ('a','b')}
+        and len(set(expected.values()))==4,'W09_REPLAY_ACTION_JOIN')
+    for index,row in enumerate(oracle['validators']):
+        need(type(row)is dict and row.get('operator_id')==f'v{index:03}'
+            and type(row.get('groups'))is list and [g.get('group') for g in row['groups']]==list(GROUPS),
+            'W09_REPLAY_GROUP_CENSUS')
+        for group in row['groups']:
+            need(type(group.get('branches'))is list and [b.get('branch') for b in group['branches']]==['a','b']
+                and type(group.get('included_branches'))is int
+                and group['included_branches']==(0 if trace['mode']=='cec' else 1),
+                'W09_CEC_SAFE_STALL' if trace['mode']=='cec' else 'W09_CONTROL_LIVE_WINNER_REQUIRED')
+            need(sum(b.get('independently_committed') is True for b in group['branches'])==group['included_branches'],
+                'W09_REPLAY_FINALITY_JOIN')
+            for branch in group['branches']:
+                tx=expected[(group['group'],branch['branch'])]
+                need(branch.get('tx_id_hex')==tx and type(branch.get('independently_committed'))is bool
+                    and (type(branch.get('height'))is int and branch['height']>0
+                        if branch['independently_committed'] else branch.get('height') is None),
+                    'W09_REPLAY_ACTION_JOIN')
+                selected=(index in (0,1) if branch['branch']=='a' else index in (2,3))
+                need(branch.get('selected_reservation_retained') is (True if trace['mode']=='cec' and selected else None),
+                    'W09_SELECTED_RESERVATION_JOIN')
+                wallet=branch.get('wallet_value')
+                if index!=0:
+                    need(wallet is None,'W09_WALLET_OWNER_JOIN');continue
+                need(type(wallet)is dict and all(wallet.get(k) is True for k in
+                    ('recipient_declared_value_matches','sender_value_consistent_with_signed_state',
+                     'pending_journal_retained_before_scan','signed_history_scan')),
+                    'W09_STOPPED_WALLET_EVIDENCE')
+                committed=branch['independently_committed'];cec=trace['mode']=='cec'
+                need(wallet.get('recipient_spendable_again') is committed
+                    and wallet.get('unresolved_input_still_locked') is cec
+                    and wallet.get('verified_conflict') is (not cec and not committed)
+                    and wallet.get('retained_noncheckpointed_operation') is (not committed),
+                    'W09_STOPPED_WALLET_STATE')
+                pending=wallet.get('pending_restore_oracle')
+                basic={'schema','state','tx_id_hex'}
+                need(type(pending)is dict and pending.get('schema')=='cec-a5-w09-pending-restore-oracle-v1'
+                    and pending.get('tx_id_hex')==tx and pending.get('state')==('PASS' if cec else 'NOT_APPLICABLE')
+                    and set(pending)==(basic|set(PENDING_RESTORE_FLAGS) if cec else basic)
+                    and (not cec or all(pending[k] is True for k in PENDING_RESTORE_FLAGS)),
+                    'W09_PENDING_RESTORE_ORACLE')
+    by_index={a['index']:a for a in actions}
+    for poll in trace.get('polls',[]):
+        need(poll.get('index') in by_index,'W09_STATUS_ACTION_JOIN')
+        validate_status_response(poll.get('response'),by_index[poll['index']]['tx_id_hex'])
+    return {b['tx_id_hex']:b for g in oracle['validators'][0]['groups'] for b in g['branches']}
+
 def after_stopped(*,S,B,run,directory,authority_value,replay,plan_hash):
     need(type(replay)is dict and replay.get('status')=='PASS' and replay.get('validators')==4
         and replay.get('verified',{}).get('status')=='VERIFIED_SIGNED_FULL_REPLAY'
@@ -517,15 +601,8 @@ def after_stopped(*,S,B,run,directory,authority_value,replay,plan_hash):
     raw,_=S.command('w09-stopped-strict-oracle',[role['path'],'--verify-replay',str(run.path),
         str(run.path/relative),str(replay['height']),str(oracle_path)],role['sha256'],S.remaining(120),65536,workers=2)
     oracle=S.parsed(raw,65536)
-    need(document(oracle_path)==oracle and oracle.get('state')=='PASS'
-        and oracle.get('run_id')==trace['run_id'] and oracle.get('manifest_sha256')==run.manifest_hash
-        and len(oracle.get('validators',[]))==4,'W09_STOPPED_STRICT_ORACLE')
-    group_rows=oracle['validators'][0]['groups']
-    need([g['group'] for g in group_rows]==list(GROUPS),'W09_REPLAY_GROUP_CENSUS')
-    actual={b['tx_id_hex']:b for g in group_rows for b in g['branches']}
-    need(set(actual)=={a['tx_id_hex'] for a in trace['actions']},'W09_REPLAY_ACTION_JOIN')
-    if trace['mode']=='cec':need(all(g['included_branches']==0 for g in group_rows),'W09_CEC_SAFE_STALL')
-    else:need(all(g['included_branches']==1 for g in group_rows),'W09_CONTROL_LIVE_WINNER_REQUIRED')
+    need(document(oracle_path)==oracle,'W09_STOPPED_STRICT_ORACLE')
+    actual=validate_stopped_oracle(oracle,trace,run.manifest_hash)
     for action in trace['actions']:
         evidence=actual[action['tx_id_hex']]
         action['independently_committed']=evidence['independently_committed']

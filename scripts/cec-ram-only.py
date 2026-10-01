@@ -25,7 +25,15 @@ ROOT = Path(__file__).resolve().parents[1]
 ENVIRONMENT = ('PATH', 'LANG', 'LC_ALL', 'CARGO_BUILD_JOBS', 'RAYON_NUM_THREADS',
     'PROPTEST_RNG_SEED', 'GOMAXPROCS', 'CEC_LEDGER_VECTOR_DIR', 'CEC_LAB_REPOSITORY')
 CANONICAL_REPO = Path('/media/echo/WD4TB1/privacy_coin/cec')
+PRIVACY_VIEW_SCHEMA = 'cec-a4-privacy-memo-source-view-binding-v1'
 RECOVERY_VIEW_SCHEMA = 'cec-a4-recovery-source-view-binding-v1'
+N02_VIEW_SCHEMA = 'cec-n02-readiness-source-view-binding-v1'
+READINESS_VIEW_SCHEMA = 'cec-w05-w06-w09-readiness-source-view-binding-v1'
+READINESS_VIEW_STATES = {
+    'W05': 'APPROVED_BUILD_FOR_W05_SUCCESSOR_READINESS',
+    'W06': 'APPROVED_BUILD_FOR_W06_SUCCESSOR_READINESS',
+    'W09': 'APPROVED_BUILD_FOR_W09_SUCCESSOR_READINESS',
+}
 OWNER_BINDING_V2 = 'cec-owner-direct-measurement-operational-binding-v2'
 FORMAL_VIEW_SCHEMA = 'cec-formal-qualification-source-view-binding-v1'
 FORMAL_VIEW_FIELDS = frozenset(('schema', 'state', 'purpose', 'issuer', 'source_commit',
@@ -208,6 +216,26 @@ def source_view_json(raw):
         raise ValueError('SOURCE_VIEW_JSON_DEPTH') from None
 
 
+def source_census(sources, count):
+    require(type(sources) is dict and type(count) is int
+            and 1 <= count <= 1024 and count == len(sources), 'SOURCE_VIEW_EXACT_CENSUS')
+    return count
+
+
+def source_view_census(binding):
+    # Owner-v2 predates source_count and has an exact closed 622-file schema.
+    # New formal and typed deliveries carry their own explicit bounded count.
+    count = 622 if binding['schema'] == OWNER_BINDING_V2 else binding['source_count']
+    source_census(binding['source_sha256'], count)
+    return count
+
+
+def tracked_source_census(names, sources, count):
+    source_census(sources, count)
+    require(len(names) == count and len(set(names)) == count
+            and set(names) == set(sources), 'SOURCE_VIEW_TRACKED_COMPLETE_SET')
+
+
 def validate_formal_source_view_authority(binding, support):
     require(type(binding) is dict and set(binding) == FORMAL_VIEW_FIELDS
             and binding['schema'] == FORMAL_VIEW_SCHEMA
@@ -215,9 +243,7 @@ def validate_formal_source_view_authority(binding, support):
             and binding['purpose'] == 'fixed-nineteen-stage-public-qualification',
             'SOURCE_VIEW_FORMAL_SCHEMA')
     sources = binding['source_sha256']
-    require(type(sources) is dict and type(binding['source_count']) is int
-            and binding['source_count'] == len(sources) == 622,
-            'SOURCE_VIEW_FORMAL_CENSUS')
+    source_census(sources, binding['source_count'])
     canonical = (json.dumps(sources, sort_keys=True, indent=2, allow_nan=False) + '\n').encode()
     require(type(binding['source_map_sha256']) is str
             and re.fullmatch('[0-9a-f]{64}', binding['source_map_sha256']) is not None
@@ -251,10 +277,34 @@ def validate_recovery_source_view_authority(binding, support):
             and binding['schema'] == RECOVERY_VIEW_SCHEMA
             and binding['state'] == 'REVIEWED_A4_SUCCESSOR_RECOVERY_SOURCE_DELIVERY'
             and binding['purpose'] == 'NET_TESTS_RECOVERY', 'RECOVERY_SOURCE_VIEW_SCHEMA')
+    validate_approved_source_delivery(binding, support, 'APPROVED_BUILD_FOR_A4_SUCCESSOR_RECOVERY')
+
+
+def validate_readiness_source_view_authority(binding, support):
+    """Only the existing W05/W06/W09 bounded readiness approvals are admitted."""
+    require(type(binding) is dict and set(binding) == FORMAL_VIEW_FIELDS
+            and binding['schema'] == READINESS_VIEW_SCHEMA
+            and binding['state'] == 'REVIEWED_W05_W06_W09_READINESS_SOURCE_DELIVERY'
+            and type(binding['purpose']) is str and binding['purpose'] in READINESS_VIEW_STATES,
+            'READINESS_SOURCE_VIEW_SCHEMA')
+    validate_approved_source_delivery(binding, support, READINESS_VIEW_STATES[binding['purpose']])
+
+
+def validate_n02_source_view_authority(binding, support):
+    """The existing cumulative N02 cap is metadata; no new execution grant."""
+    require(type(binding) is dict and set(binding) == FORMAL_VIEW_FIELDS
+            and binding['schema'] == N02_VIEW_SCHEMA
+            and binding['state'] == 'REVIEWED_N02_READINESS_SOURCE_DELIVERY'
+            and binding['purpose'] == 'N02', 'N02_SOURCE_VIEW_SCHEMA')
+    validate_approved_source_delivery(binding, support, 'APPROVED_BUILD_FOR_N02_SUCCESSOR_READINESS')
+
+
+def validate_approved_source_delivery(binding, support, approved_state):
+    """Shared exact artifact joins; callers select closed existing approval states."""
     sources = binding['source_sha256']
     canonical = (json.dumps(sources, sort_keys=True, indent=2, allow_nan=False) + '\n').encode()
-    require(type(binding['source_count']) is int and binding['source_count'] == len(sources) == 622
-            and hashlib.sha256(canonical).hexdigest() == binding['source_map_sha256'],
+    source_census(sources, binding['source_count'])
+    require(hashlib.sha256(canonical).hexdigest() == binding['source_map_sha256'],
             'RECOVERY_SOURCE_VIEW_MAP')
     def document(ref):
         require(type(ref) is dict and set(ref) in ({'path', 'sha256'}, {'path', 'sha256', 'bytes'})
@@ -266,7 +316,7 @@ def validate_recovery_source_view_authority(binding, support):
                 'RECOVERY_SOURCE_VIEW_REFERENCE_SIZE')
         return source_view_json(raw)
     adoption = document(binding['issuer'])
-    require(adoption.get('state') == 'APPROVED_BUILD_FOR_A4_SUCCESSOR_RECOVERY',
+    require(adoption.get('state') == approved_state,
             'RECOVERY_SOURCE_VIEW_ADOPTION_PURPOSE')
     route = document(adoption['route'])
     require(Path(adoption['independent_artifact_review']['path']).parent
@@ -318,8 +368,24 @@ def validate_source_view(reference, expected, *, inside=False):
     require(reference.is_relative_to(state) or reference.is_relative_to(support),
             'SOURCE_VIEW_BINDING_SCOPE')
     binding = source_view_json(source_view_file(reference, 4 * 1024**2, expected))
+    privacy = type(binding) is dict and binding.get('schema') == PRIVACY_VIEW_SCHEMA
     recovery = type(binding) is dict and binding.get('schema') == RECOVERY_VIEW_SCHEMA
-    if recovery:
+    readiness = type(binding) is dict and binding.get('schema') == READINESS_VIEW_SCHEMA
+    n02 = type(binding) is dict and binding.get('schema') == N02_VIEW_SCHEMA
+    if privacy:
+        require(set(binding) == FORMAL_VIEW_FIELDS
+                and binding['state'] == 'REVIEWED_A4_PRIVACY_MEMO_SOURCE_DELIVERY'
+                and binding['purpose'] == 'A4_PRIVACY_MEMO', 'PRIVACY_SOURCE_VIEW_SCHEMA')
+    elif n02:
+        require(set(binding) == FORMAL_VIEW_FIELDS
+                and binding['state'] == 'REVIEWED_N02_READINESS_SOURCE_DELIVERY'
+                and binding['purpose'] == 'N02', 'N02_SOURCE_VIEW_SCHEMA')
+    elif readiness:
+        require(set(binding) == FORMAL_VIEW_FIELDS
+                and binding['state'] == 'REVIEWED_W05_W06_W09_READINESS_SOURCE_DELIVERY'
+                and type(binding['purpose']) is str and binding['purpose'] in READINESS_VIEW_STATES,
+                'READINESS_SOURCE_VIEW_SCHEMA')
+    elif recovery:
         require(set(binding) == FORMAL_VIEW_FIELDS
                 and binding['state'] == 'REVIEWED_A4_SUCCESSOR_RECOVERY_SOURCE_DELIVERY'
                 and binding['purpose'] == 'NET_TESTS_RECOVERY', 'RECOVERY_SOURCE_VIEW_SCHEMA')
@@ -372,7 +438,7 @@ def validate_source_view(reference, expected, *, inside=False):
             and re.fullmatch('[0-9a-f]{40}', binding['source_tree']) is not None,
             'SOURCE_VIEW_COMMIT_SHAPE')
     sources = binding['source_sha256']
-    require(type(sources) is dict and len(sources) == 622, 'SOURCE_VIEW_FULL_CENSUS')
+    count = source_view_census(binding)
     total = 0
     for name, pin in sources.items():
         require(type(name) is str and not name.startswith(('/', '.local/', '.git/'))
@@ -402,8 +468,8 @@ def validate_source_view(reference, expected, *, inside=False):
     common = common if common.is_absolute() else checkout / common
     require(common.resolve(strict=True) == checkout / '.git', 'SOURCE_VIEW_STANDALONE_GIT')
     names = git('ls-files', '-z').decode().rstrip('\0').split('\0')
-    require(len(names) == 622 and set(names) == set(sources)
-            and not git('diff', '--name-only', 'HEAD', '--').strip(),
+    tracked_source_census(names, sources, count)
+    require(not git('diff', '--name-only', 'HEAD', '--').strip(),
             'SOURCE_VIEW_CLEAN_TRACKED_SOURCE')
     archive = binding['operational_source_archive']
     require(type(archive) is dict and set(archive) in ({'path', 'sha256'},
@@ -419,8 +485,14 @@ def validate_source_view(reference, expected, *, inside=False):
                 == archive['sha256'], 'SOURCE_VIEW_COMMITTED_ARCHIVE')
     require(hashlib.sha256(source_view_file(Path(__file__).resolve(), 512 * 1024)).hexdigest()
             == sources['scripts/cec-ram-only.py'], 'SOURCE_VIEW_WRAPPER_SELF_PIN')
-    if recovery:
+    if privacy:
+        validate_approved_source_delivery(binding, support, 'APPROVED_BUILD_FOR_A4_PRIVACY_MEMO_NATIVE')
+    elif recovery:
         validate_recovery_source_view_authority(binding, support)
+    elif readiness:
+        validate_readiness_source_view_authority(binding, support)
+    elif n02:
+        validate_n02_source_view_authority(binding, support)
     return binding
 
 

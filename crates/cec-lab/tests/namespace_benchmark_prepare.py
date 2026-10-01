@@ -542,4 +542,175 @@ class RecoverySourceDelivery(unittest.TestCase):
         with patch.object(P,'ReadsBound',side_effect=lambda ref:self.documents[ref['path']]):
             with self.assertRaisesRegex(P.Refused,'RECOVERY_SOURCE_DELIVERY_PURPOSE'):P.preparation_source_view(p)
 
+
+
+class ReadinessSourceDelivery(unittest.TestCase):
+    """Only the three already typed bounded readiness actions receive a view."""
+    setUp = RecoverySourceDelivery.setUp
+    put = RecoverySourceDelivery.put
+    refresh = RecoverySourceDelivery.refresh
+
+    def readiness(self, purpose):
+        scope, state, schema = {
+            'W05': (P.READINESS_SCOPE, P.READINESS_STATE, P.READINESS_PLAN_SCHEMA),
+            'W06': (P.W06_READINESS_SCOPE, P.W06_READINESS_STATE, P.W06_PLAN_SCHEMA),
+            'W09': (P.W09_READINESS_SCOPE, P.W09_READINESS_STATE, P.W09_PLAN_SCHEMA),
+        }[purpose]
+        self.binding.update(schema=self.W.READINESS_VIEW_SCHEMA,
+            state='REVIEWED_W05_W06_W09_READINESS_SOURCE_DELIVERY',purpose=purpose)
+        for value in (self.adoption,self.review):
+            value.pop('recovery_scope',None);value['readiness_scope']=self.copy(scope)
+        self.adoption['state']=state;self.refresh()
+        p=plan();p.update(schema=schema,kind=scope['kind'],source_commit=self.binding['source_commit'],
+            self_sha256=self.binding['source_sha256']['scripts/cec-namespace-benchmark-prepare.py'],
+            controller_sha256=self.binding['source_sha256']['scripts/ironwood-concurrent-namespace.py'],
+            freeze_output=str(P.SUPPORT/'evidence/public-readiness-freeze'))
+        selected=(P.W06_REFS if purpose=='W06' else P.W09_REFS if purpose=='W09' else P.REFS)|P.VALIDATION_REFS
+        p['references']={name:{'path':str(P.SUPPORT/'evidence'/('public-'+name+'.json')),'sha256':'a'*64} for name in selected}
+        p['references'].update(readiness_source_delivery=self.reference,
+            freeze_adoption=self.binding['issuer'],freeze_route=self.route_ref,
+            freeze_producer={'path':str(P.ROOT/P.VALIDATION_PUBLISHER),'sha256':'a'*64})
+        return p
+
+    def validate(self):
+        self.W.validate_readiness_source_view_authority(self.binding,P.SUPPORT/'evidence')
+
+    def test_three_approved_readiness_actions_reach_actual_child_and_wrappers(self):
+        for purpose in ('W05','W06','W09'):
+            p=self.readiness(purpose);self.validate();P.plan_shape(p)
+            with patch.object(P,'ReadsBound',side_effect=lambda ref:self.documents[ref['path']]), \
+                 patch.object(P,'source_view_wrapper',return_value=self.W):
+                for mode in ('cec','bft-control'):
+                    p['mode']=mode;P.plan_shape(p)
+                    _,argv=P.command(p,Path(p['destination']),b'input',b'benchmark')
+                    properties=self.W.source_view_properties(self.binding)
+                    self.assertEqual(len(properties),4)
+                    self.assertTrue(all(argv.count(prop)==1 for prop in properties))
+                prep=P.preparation_argv(p,'public-plan.json','a'*64,label='public-prep')
+                init=P.initializer_argv(p,{'binaries':{role:{'path':'public/'+role} for role in ('generator','node','wallet','engine','helper')}})
+                self.assertIn(self.reference['path'],prep);self.assertIn(self.reference['path'],init)
+
+    def test_source_only_other_approval_wrong_purpose_scope_and_delivery_refused(self):
+        self.readiness('W05')
+        for mutate in (
+            lambda b,a,r:a.update(state='SOURCE_QUALIFICATION_ONLY'),
+            lambda b,a,r:a.update(state=P.RECOVERY_STATE),
+            lambda b,a,r:a.update(state=P.A5_MEASURED_STATE),
+            lambda b,a,r:b.update(purpose='W07'),
+            lambda b,a,r:b.update(purpose='W06'),
+            lambda b,a,r:a['readiness_scope'].update(maximum_initializations=56),
+            lambda b,a,r:a['readiness_scope'].update(performance_population=True),
+            lambda b,a,r:r.update(source_delivery={}),
+            lambda b,a,r:a['producer'].update(bytes=a['producer']['bytes']+1),
+        ):
+            old=self.copy((self.binding,self.adoption,self.review))
+            mutate(self.binding,self.adoption,self.review);self.refresh()
+            with self.assertRaises(ValueError):self.validate()
+            self.binding,self.adoption,self.review=old;self.refresh()
+
+    def test_readiness_reference_plan_and_source_joins_fail_closed(self):
+        p=self.readiness('W05')
+        with patch.object(P,'ReadsBound',side_effect=lambda ref:self.documents[ref['path']]), \
+             patch.object(P,'source_view_wrapper',return_value=self.W):
+            for mutation in (
+                {'schema':P.RECOVERY_PLAN_SCHEMA},
+                {'schema':P.W06_PLAN_SCHEMA},
+                {'schema':P.OWNER_MEASURED_PLAN_SCHEMA},
+                {'self_sha256':'0'*64},
+                {'controller_sha256':'0'*64},
+                {'source_commit':'0'*40},
+            ):
+                with self.assertRaises(P.Refused):P.preparation_source_view({**p,**mutation})
+            mixed=self.copy(p);mixed['references']['recovery_source_delivery']=self.reference
+            with self.assertRaises(P.Refused):P.preparation_source_view(mixed)
+            with self.assertRaises(P.Refused):P.plan_shape(mixed)
+        p['schema']='cec-namespace-benchmark-preparation-plan-v1'
+        with self.assertRaises(P.Refused):P.plan_shape(p)
+
+
+
+class N02SourceDelivery(unittest.TestCase):
+    """Distinct typed N02 delivery, cumulative cap metadata, no attempt authority."""
+    setUp = RecoverySourceDelivery.setUp
+    put = RecoverySourceDelivery.put
+    refresh = RecoverySourceDelivery.refresh
+
+    def n02(self):
+        self.binding.update(schema=self.W.N02_VIEW_SCHEMA,
+            state='REVIEWED_N02_READINESS_SOURCE_DELIVERY',purpose='N02')
+        for value in (self.adoption,self.review):
+            value.pop('recovery_scope',None);value['readiness_scope']=self.copy(P.N02_READINESS_SCOPE)
+        self.adoption['state']=P.N02_READINESS_STATE;self.refresh()
+        p=plan();p.update(schema=P.POSITIVE_PLAN_SCHEMA,execution=P.POSITIVE_EXECUTION,
+            source_commit=self.binding['source_commit'],self_sha256=self.binding['source_sha256']['scripts/cec-namespace-benchmark-prepare.py'],
+            controller_sha256=self.binding['source_sha256']['scripts/ironwood-concurrent-namespace.py'],
+            freeze_output=str(P.SUPPORT/'evidence/public-n02-freeze'),n02={
+                'schema':P.POSITIVE_CONFIG_SCHEMA,'output_name':'native-n02-positive-public',
+                'limits':{'max_frame':1024,'max_inflight':4,'max_per_peer':2,'request_timeout_ms':100,
+                    'overall_deadline_ms':10000,'drain_timeout_ms':100,'hold_ms':100},
+                'resources':{'cpus':list(range(12)),'memory_max_bytes':32*1024**3,'memory_swap_max_bytes':0}})
+        selected=P.POSITIVE_REFS|P.VALIDATION_REFS
+        p['references']={name:{'path':str(P.SUPPORT/'evidence'/('public-'+name+'.json')),'sha256':'a'*64} for name in selected}
+        p['references'].update(readiness_source_delivery=self.reference,
+            freeze_adoption=self.binding['issuer'],freeze_route=self.route_ref,
+            freeze_producer={'path':str(P.ROOT/P.VALIDATION_PUBLISHER),'sha256':'a'*64})
+        return p
+
+    def validate(self):
+        self.W.validate_n02_source_view_authority(self.binding,P.SUPPORT/'evidence')
+
+    def test_distinct_n02_delivery_reaches_child_and_both_wrappers(self):
+        p=self.n02();self.validate();P.plan_shape(p)
+        self.assertEqual(P.N02_READINESS_SCOPE['maximum_initializations'],6)
+        with patch.object(P,'ReadsBound',side_effect=lambda ref:self.documents[ref['path']]), \
+             patch.object(P,'source_view_wrapper',return_value=self.W):
+            _,argv=P.command(p,Path(p['destination']),b'input',b'benchmark')
+            props=self.W.source_view_properties(self.binding)
+            self.assertEqual(len(props),4);self.assertTrue(all(argv.count(prop)==1 for prop in props))
+            self.assertIn('--n02-positive',argv)
+            self.assertIn(self.reference['path'],P.preparation_argv(p,'public-plan.json','a'*64,label='public-prep'))
+            self.assertIn(self.reference['path'],P.initializer_argv(p,{'binaries':{role:{'path':'public/'+role} for role in ('generator','node','wallet','engine','helper')}}))
+            wrong=self.copy(p);wrong['mode']='bft-control'
+            with self.assertRaises(P.Refused):P.plan_shape(wrong)
+
+    def test_n02_cap_native_source_only_schema_and_plan_mismatches_refused(self):
+        p=self.n02()
+        for mutate in (
+            lambda b,a,r:a['readiness_scope'].update(maximum_initializations=3),
+            lambda b,a,r:a['readiness_scope'].update(maximum_initializations=7),
+            lambda b,a,r:a['readiness_scope'].update(maximum_initializations=6.0),
+            lambda b,a,r:a['readiness_scope'].update(maximum_initializations='6'),
+            lambda b,a,r:a['readiness_scope'].update(maximum_initializations=True),
+            lambda b,a,r:a.update(native='PASS'),
+            lambda b,a,r:a.update(state='SOURCE_QUALIFICATION_ONLY'),
+            lambda b,a,r:b.update(schema=self.W.READINESS_VIEW_SCHEMA),
+            lambda b,a,r:b.update(purpose='W05'),
+        ):
+            old=self.copy((self.binding,self.adoption,self.review))
+            mutate(self.binding,self.adoption,self.review);self.refresh()
+            with self.assertRaises(ValueError):self.validate()
+            self.binding,self.adoption,self.review=old;self.refresh()
+        self.n02()
+        with patch.object(P,'ReadsBound',side_effect=lambda ref:self.documents[ref['path']]):
+            with self.assertRaises(P.Refused):P.preparation_source_view({**p,'schema':P.READINESS_PLAN_SCHEMA})
+            mixed=self.copy(p);mixed['references']['recovery_source_delivery']=self.reference
+            with self.assertRaises(P.Refused):P.preparation_source_view(mixed)
+            with self.assertRaises(P.Refused):P.plan_shape(mixed)
+
+    def test_final_n02_adapter_pins_and_publisher_cumulative_metadata(self):
+        import ast
+        adapter=ast.parse((ROOT/'crates/cec-lab/tests/ironwood_n02_positive_adapter.py').read_text())
+        pins=next(ast.literal_eval(node.value) for node in adapter.body
+            if isinstance(node,ast.Assign) and any(isinstance(target,ast.Name) and target.id=='PINS' for target in node.targets))
+        for name in ('scripts/cec-bench-concurrent.py','scripts/ironwood-concurrent-namespace.py'):
+            self.assertEqual(pins[name],P.sha((ROOT/name).read_bytes()))
+        dependency_root=Path(os.environ.get('CEC_RECOVERY_PUBLIC_DEPENDENCY_CHECKOUT',str(ROOT)))
+        name='crates/cec-lab/tests/ironwood_n02_native.py'
+        self.assertEqual(pins[name],P.sha((dependency_root/name).read_bytes()))
+        spec=importlib.util.spec_from_file_location('n02_delivery_scope_publisher',ROOT/'scripts/qualification/native-validation/publish.py')
+        publisher=importlib.util.module_from_spec(spec);spec.loader.exec_module(publisher)
+        self.assertEqual(publisher.N02_READINESS_SCOPE,P.N02_READINESS_SCOPE)
+        self.assertEqual(publisher.N02_READINESS_SCOPE['maximum_initializations'],6)
+        self.assertFalse(publisher.N02_READINESS_SCOPE['performance_population'])
+
 if __name__=='__main__':unittest.main()

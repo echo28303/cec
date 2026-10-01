@@ -25,14 +25,14 @@ import time
 import types
 
 SELF = Path(__file__).resolve()
-BASE_SHA = '7ee5ebf7d61a19c571f24de514a867c611b955efe5549885698d52d487e3f4ef'
+BASE_SHA = '7d67b80cb679bb9609cf926349fe7bfb718f11af31355a8a4adecfe536effa07'
 PINS = {
     'cec-w07-barrier-peer.py': '9a1f0756e46fef90693ae243587bfe9ce5957d052f83fd22f17cae2afe088151',
     # Reviewed f7140e8 component; native freezes remain separately required.
     'cec-sequential-drain.py': '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321',
     'cec-bench-sequential.py': '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134',
     'cec-benchmark-summary.py': '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f',
-    'cec-bench-concurrent.py': '936edc564b5aef8d389be10cf84bdcc0be491266903932d8069a192d379f0ce2',
+    'cec-bench-concurrent.py': '486a38e117f43bd916712f06ad2d72ee2e2f8726d2adb02b7d595d1970520771',
     'cec-benchmark-outage.py': '3e1faf1093d9f8172b0ba3cbc7bb8776c563630fa19dc08e8fa28e8c831fbbb6',
     'cec-bench-closed-loop.py': 'f5fdff4c0acba775b8b5bd7af0fb022416b262d72a33b2778bb55910d0074345',
     'cec-bench-storage.py': '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7',
@@ -42,7 +42,7 @@ PINS = {
     'cec-bench-client-transport.py': '1421e7cb80ee91f7a718f251af78fe19329f1d96bbb36e53ffd2eee010b47acd',
     'cec-storage-metrics.py': 'd80ddff732912fc07801b5c3f9d3f318c97c317d3dc8633b9537ffb84b9dc784',
     'cec-native-storage-metrics.py': '4f84e525ef0992e4b866371763699a4680cb19fe0ac0db84d7cfc74f5b959073',
-    'cec-ram-only.py': '953e7de972a48b28a10a9335cbc975d50c3bb74966fac898b1fcae34b632f305',
+    'cec-ram-only.py': '3d314c7f32c5f45c102434143c7e993c836dce3dc9447f04bcb778f795f062ff',
 }
 FINAL_WORK_RESERVE_NS = 200 * 10**9
 SNAPSHOT_NS = 30 * 10**9
@@ -60,6 +60,8 @@ W07_SCHEMA = 'cec-ironwood-w07-namespace-benchmark-v1'
 W08_SCHEMA = 'cec-ironwood-w08-namespace-benchmark-v1'
 W09_SCHEMA = 'cec-ironwood-w09-successor-namespace-benchmark-v1'
 W06_SCHEMA = 'cec-ironwood-w06-successor-namespace-benchmark-v1'
+PRIVACY_SCHEMA = 'cec-ironwood-a4-privacy-memo-namespace-benchmark-v1'
+PRIVACY_CONTROLLER = 'crates/cec-lab/tests/a4_successor_privacy_native.py'
 RECOVERY_SCHEMA = 'cec-ironwood-a4-recovery-namespace-benchmark-v1'
 W09_CONTROLLER = 'crates/cec-lab/tests/a5_conflict_native.py'
 W06_CONTROLLER = 'crates/cec-lab/tests/a5_malformed_native.py'
@@ -332,7 +334,7 @@ def retain_positive_sources(value, *, create):
 
 
 def successor_module(relative, sources):
-    require(relative in (W06_CONTROLLER, W09_CONTROLLER, RECOVERY_CONTROLLER,
+    require(relative in (W06_CONTROLLER, W09_CONTROLLER, RECOVERY_CONTROLLER, PRIVACY_CONTROLLER,
                          MEASURED_PREPARER, MEASURED_PUBLISHER, MEASURED_BUILD, MEASURED_PLANNER)
             and type(sources) is dict
             and S.hexdigest(sources.get(relative)), 'SUCCESSOR_FIXED_SOURCE_REFERENCE')
@@ -389,6 +391,11 @@ def benchmark(raw, plan):
         require(type(ref) is dict and set(ref) == {'path', 'sha256'} and type(ref['path']) is str
                 and Path(ref['path']).is_absolute() and '..' not in Path(ref['path']).parts
                 and S.hexdigest(ref['sha256']), 'W06_AUTHORITY_REFERENCE')
+    elif value.get('schema') == PRIVACY_SCHEMA:
+        require(set(value) == fields | {'a4_privacy','workload_id'}
+                and value['workload_id'] == 'A4_PRIVACY_MEMO' and value['name'] == 'a4-privacy-memo-01'
+                and value['kind'] == 'real_wallet' and plan['input']['mode'] == 'cec', 'PRIVACY_SELECTED_BENCHMARK')
+        require(type(value['a4_privacy']) is dict, 'PRIVACY_DECLARATION')
     elif value.get('schema') == RECOVERY_SCHEMA:
         require(set(value) == fields | {'a4_recovery', 'workload_id'}
                 and value['workload_id'] == 'NET_TESTS_RECOVERY' and value['kind'] == 'real_wallet'
@@ -1267,6 +1274,8 @@ def execute(value, accounting):
     selected_w08 = value.get('schema') == W08_SCHEMA
     selected_w06 = value.get('schema') == W06_SCHEMA
     selected_w09 = value.get('schema') == W09_SCHEMA
+    selected_privacy = value.get('schema') == PRIVACY_SCHEMA
+    privacy_session = privacy_module = None
     selected_recovery = value.get('schema') == RECOVERY_SCHEMA
     recovery_session = w09_module = w09_execution = None
     w06_module = w06_execution = w06_authority = w06_paths = combined_hook = None
@@ -1397,6 +1406,19 @@ def execute(value, accounting):
                            if owner_binding_reference is not None else {}))
                     result['w09_authority'] = value['w09_authority']
                     result['planned_actions'], result['warmup_actions'], result['measured_actions'] = 5, 1, 4
+                elif selected_privacy:
+                    privacy_module = successor_module(PRIVACY_CONTROLLER, freezes['source_sha256'])
+                    declaration = privacy_module.shape(value['a4_privacy'])
+                    privacy_authority = privacy_module.authority_record(declaration['authority'], B)
+                    privacy_module.validate_authority(privacy_authority, S.PLAN, freezes, B, run)
+                    require(declaration['run_id'] == run.manifest['run_id']
+                            and declaration['manifest_sha256'] == run.manifest_hash
+                            and declaration['wallet_binary_sha256'] == run.manifest['binaries']['wallet']['sha256'], 'PRIVACY_RUN_BINDING')
+                    lab.new_directory(directory / 'private');plan = directory / 'private/privacy-declaration.json'
+                    raw = S.encoded(declaration);lab.write_new(plan,raw)
+                    hashes = {'wrapper_sha256':S.sha(raw),'reference_sha256':S.sha(raw)}
+                    result.update(planned_actions=1,warmup_actions=0,measured_actions=0,scenario_actions=1,
+                                  performance_population=False,privacy_scan='NOT_RUN')
                 elif selected_recovery:
                     recovery_module = successor_module(RECOVERY_CONTROLLER, freezes['source_sha256'])
                     declaration = recovery_module.shape(value['a4_recovery'])
@@ -1534,7 +1556,14 @@ def execute(value, accounting):
                     w06_execution.configure_live(route_plan=S.PLAN['routes'], launch=launch)
                     combined_hook = W06NetworkHook(hook, w06_execution)
                 accounting.phase = 'driver'
-                if selected_recovery:
+                if selected_privacy:
+                    privacy_session = privacy_module.prepare_native(S=S,B=B,C=C,lab=lab,run=run,held=held,
+                        holders=holders,net_fds=net_fds,user_fd=user_fd,items=items,accounting=accounting,
+                        client=client,owned=owned,launch=launch,directory=directory,
+                        declaration=value['a4_privacy'],work_deadline=work_deadline,freezes=freezes)
+                    result['a4_privacy'] = privacy_session.result
+                    privacy_session.execute();result['driver_exit_code']=0;hook.close()
+                elif selected_recovery:
                     recovery_module = successor_module(RECOVERY_CONTROLLER, freezes['source_sha256'])
                     recovery_session = recovery_module.prepare_native(S=S, B=B, C=C, lab=lab, run=run, held=held,
                         holders=holders, net_fds=net_fds, user_fd=user_fd, items=items, accounting=accounting,
@@ -1571,11 +1600,14 @@ def execute(value, accounting):
                     result['w07_fault_events'] = outage.restart(S.PLAN['work_deadline_ns'])
                 accounting.phase = 'replay'
                 result['verified_replay'] = run.verify()
-                if selected_w06 or selected_w09 or selected_recovery:
+                if selected_w06 or selected_w09 or selected_recovery or selected_privacy:
                     S.daemon_stop(run, items, strict=True)
                     native_stopped = True
                     result['stopped'] = {'status':'STOPPED','process_records':len(items),'history_preserved':True,'already_stopped':False}
-                    if selected_recovery:
+                    if selected_privacy:
+                        result['a4_privacy'] = privacy_session.after_stopped(result['verified_replay'])
+                        result['status'] = 'PASS'
+                    elif selected_recovery:
                         result['a4_recovery'] = recovery_session.after_stopped(result['verified_replay'])
                         result['status'] = 'PASS'
                     elif selected_w06:
@@ -1613,6 +1645,8 @@ def execute(value, accounting):
                             primary = B.remember_failure(primary, error)
                             result['cleanup_failure_codes'].append(checked_failure(error))
                             return None
+                    if privacy_session is not None:
+                        attempt(lambda: privacy_session.close(S.PLAN['stop_deadline_ns']))
                     if recovery_session is not None:
                         attempt(lambda: recovery_session.close(S.PLAN['stop_deadline_ns']))
                     attempt(S.begin_cleanup)
@@ -1956,7 +1990,7 @@ def deadline_contract(contract, value, benchmark_sha, *, positive=False):
     """
     profile = 'ordinary'
     require(type(value) is dict and value.get('schema') in (POSITIVE_SCHEMA, W06_SCHEMA, W09_SCHEMA,
-            RECOVERY_SCHEMA, W07_SCHEMA, W08_SCHEMA, 'cec-ironwood-namespace-benchmark-v1',
+            RECOVERY_SCHEMA, PRIVACY_SCHEMA, W07_SCHEMA, W08_SCHEMA, 'cec-ironwood-namespace-benchmark-v1',
             'cec-ironwood-sequential-namespace-benchmark-v1')
             and (value['schema'] == POSITIVE_SCHEMA) == positive, 'DEADLINE_PROFILE_BENCHMARK')
     if positive:
@@ -1982,6 +2016,10 @@ def deadline_contract(contract, value, benchmark_sha, *, positive=False):
             profile = 'w09'
         require(type(workload) is dict and (workload.get('schema'), workload.get('purpose')) == expected,
                 'DEADLINE_PROFILE_WORKLOAD_PURPOSE')
+    elif value.get('schema') == PRIVACY_SCHEMA:
+        require(value.get('workload_id') == 'A4_PRIVACY_MEMO' and value.get('name') == 'a4-privacy-memo-01'
+                and value['a4_privacy'].get('schema') == 'cec-a4-privacy-memo-native-v1', 'DEADLINE_PROFILE_PRIVACY')
+        profile = 'privacy-memo'
     elif value.get('schema') == RECOVERY_SCHEMA:
         require(value.get('workload_id') == 'NET_TESTS_RECOVERY', 'DEADLINE_PROFILE_CASE')
         require(value['a4_recovery'].get('schema') == 'cec-a4-successor-recovery-native-v1',

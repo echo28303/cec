@@ -33,7 +33,7 @@ if len(_PROJECT_PARENTS) != 1:
 PROJECT_PARENT = _PROJECT_PARENTS[0]
 SUPPORT = PROJECT_PARENT / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', '936edc564b5aef8d389be10cf84bdcc0be491266903932d8069a192d379f0ce2'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', '486a38e117f43bd916712f06ad2d72ee2e2f8726d2adb02b7d595d1970520771'),
     'network': ('scripts/cec-bench-network.py', '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec'),
     'summary': ('scripts/cec-benchmark-summary.py', '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f'),
     'load_summary': ('scripts/cec-load-summary.py', '4d0b5f89a7c4136afbd89917daa363d5b28a72eb7e4994822deed60fce9cbcd3'),
@@ -163,6 +163,7 @@ SEQUENTIAL_DRAIN_PAYLOADS = SEQUENTIAL_PAYLOADS | {'drain.json'}
 W07_PAYLOADS = PAYLOADS | {'w07.json'}
 W09_PAYLOADS = {'benchmark-result.json','companion.json','identity.json','experiment-report.md','w09.json','resources.json'}
 W06_PAYLOADS = PAYLOADS | {'w06.json'}
+PRIVACY_PAYLOADS = {'identity.json', 'privacy.json', 'stopped-replay.json', 'companion.json', 'experiment-report.md'}
 RECOVERY_PAYLOADS = {'identity.json', 'recovery.json', 'stopped-replay.json', 'companion.json', 'experiment-report.md'}
 MAX_TOTAL = 512 * 1024**2
 MAX_FILE = 64 * 1024**2
@@ -3585,6 +3586,7 @@ def sequential_candidate_bundle(run, directory, supervisor, freezes, hashes):
 
 def w09_public_population(trace, oracle, manifest, plan_hash):
     """Join the exact finite group census; no RPC response establishes finality."""
+    require(manifest['mode'] in ('cec','bft-control'),'W09_MODE')
     require(trace.get('schema') == 'cec-a5-w09-driver-trace-v1' and trace.get('state') == 'PASS'
             and trace.get('purpose') in ('READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION','A5_MEASURED_POPULATION')
             and trace.get('run_id') == oracle.get('run_id') == manifest['run_id']
@@ -3612,11 +3614,25 @@ def w09_public_population(trace, oracle, manifest, plan_hash):
                 require(branch['selected_reservation_retained'] in (None,True),'W09_RESERVATION_VALUE')
                 value=branch['wallet_value']
                 if validator['operator_id']=='v000':
-                    keys(value,('recipient_declared_value_matches','sender_value_consistent_with_signed_state','recipient_spendable_again','pending_journal_retained_before_scan','signed_history_scan','unresolved_input_still_locked','verified_conflict','retained_noncheckpointed_operation'))
+                    keys(value,('recipient_declared_value_matches','sender_value_consistent_with_signed_state','recipient_spendable_again','pending_journal_retained_before_scan','signed_history_scan','unresolved_input_still_locked','verified_conflict','retained_noncheckpointed_operation','pending_restore_oracle'))
                     require(all(value[name] is True for name in ('recipient_declared_value_matches','sender_value_consistent_with_signed_state','pending_journal_retained_before_scan','signed_history_scan'))
                             and value['recipient_spendable_again'] is branch['independently_committed']
                             and type(value['unresolved_input_still_locked']) is type(value['verified_conflict']) is type(value['retained_noncheckpointed_operation']) is bool
                             and value['retained_noncheckpointed_operation'] is (not branch['independently_committed']), 'W09_SCANNED_VALUES')
+                    pending=value['pending_restore_oracle']
+                    pending_flags=('post_remote_journal_restored','same_owner_wrapping_identity','restored_reopened',
+                        'restored_exact_retry','restored_pending_intent','restored_full_original_input_locks',
+                        'restored_signed_history_scan','restored_zero_spendable_full_pending',
+                        'reselection_refused_insufficient','original_and_restored_journals_unchanged')
+                    cec=manifest['mode']=='cec'
+                    keys(pending,('schema','state','tx_id_hex')+(pending_flags if cec else ()))
+                    require(pending['schema']=='cec-a5-w09-pending-restore-oracle-v1'
+                            and pending['tx_id_hex']==branch['tx_id_hex']
+                            and pending['state']==('PASS' if cec else 'NOT_APPLICABLE')
+                            and (not cec or all(pending[name] is True for name in pending_flags))
+                            and value['unresolved_input_still_locked'] is cec
+                            and value['verified_conflict'] is (not cec and not branch['independently_committed']),
+                            'W09_PENDING_RESTORE_ORACLE')
                 else:require(value is None,'W09_WALLET_SCAN_SCOPE')
     # Helper scope text is not an arbitrary diagnostic channel.
     oracle=dict(oracle);oracle['scope']='after-stop signed replay, durable selected CEC reservations and independently scanned owned values'
@@ -3656,8 +3672,9 @@ def w09_public_population(trace, oracle, manifest, plan_hash):
         offsets={key:integer(value,nullable=True) for key,value in timing['offsets_ns'].items()}
         require(set(offsets)==set('wallet_prepare_started wallet_inputs_and_witnesses_ready wallet_native_build_returned wallet_local_verification_started wallet_local_verification_complete wallet_journal_sync_started wallet_journal_sync_complete wallet_pending_inputs_installed wallet_prepare_complete native_build_started native_unsigned_started native_unsigned_complete native_proof_started native_proof_complete native_authorization_started native_authorization_complete native_build_complete'.split()), 'W09_PREPARATION_STAGE')
         safe.append({key:a[key] for key in ('index','group','branch','scheduled_ns','deadline_ns','tx_id_hex',
-            'outcome','verified_outcome','first_submission_ns','checkpoint_api_observed_ns','checkpoint_api_height','independently_committed','verified_height','wallet_value')}
-            | {'preparation_offsets_ns':offsets,
+            'outcome','verified_outcome','first_submission_ns','checkpoint_api_observed_ns','checkpoint_api_height','independently_committed','verified_height')}
+            | {'wallet_value':{key:value for key,value in a['wallet_value'].items() if key!='pending_restore_oracle'},
+               'preparation_offsets_ns':offsets,
                **live,
                'timing_censor_reason': ('CEC_NO_QUORUM' if manifest['mode']=='cec' else
                    'BFT_CONFLICT_LOSER' if not b['independently_committed'] else
@@ -3677,6 +3694,15 @@ def w09_public_population(trace, oracle, manifest, plan_hash):
     require([row.get('group') for row in skews]==['g01','g02'],'W09_RELEASE_CENSUS')
     for row in skews:
         keys(row,('group','scheduled_ns','actual_skew_ns'));integer(row['scheduled_ns']);integer(row['actual_skew_ns'])
+    # The detailed witness stays in the authenticated original private trace
+    # and oracle. Validate it above before projecting BOTH public locations to
+    # the unchanged exact eight-field wallet-value contract.
+    oracle=copy.deepcopy(oracle)
+    for validator in oracle['validators']:
+        for group in validator['groups']:
+            for branch in group['branches']:
+                if branch['wallet_value'] is not None:
+                    del branch['wallet_value']['pending_restore_oracle']
     measured=trace['purpose']=='A5_MEASURED_POPULATION'
     return {'schema':'cec-a5-w09-measured-observations-v1' if measured else 'cec-a5-w09-public-observations-v1','status':'PASS',
         'purpose':trace['purpose'],'run_id':manifest['run_id'],'mode':manifest['mode'],
@@ -3802,10 +3828,13 @@ def w09_candidate_bundle(run, directory, supervisor, freezes, hashes, inputs):
 
 
 def export_payloads(execution, *, drain=False, w07=False):
-    require(execution in ('concurrent', 'sequential', 'w06', 'w09', 'recovery'), 'EXPORT_EXECUTION_KIND')
+    require(execution in ('concurrent', 'sequential', 'w06', 'w09', 'recovery', 'privacy-memo'), 'EXPORT_EXECUTION_KIND')
     if execution == 'w06':
         require(not drain and not w07, 'W06_EXACT_EXPORT_KIND')
         return W06_PAYLOADS
+    if execution == 'privacy-memo':
+        require(not drain and not w07, 'PRIVACY_EXACT_EXPORT_KIND')
+        return PRIVACY_PAYLOADS
     if execution == 'recovery':
         require(not drain and not w07, 'RECOVERY_EXACT_EXPORT_KIND')
         return RECOVERY_PAYLOADS
@@ -3875,6 +3904,52 @@ class ExportInputs:
         for path, (private, digest, json_content) in self.inputs.items():
             require(self.snapshot(path, private, json_content=json_content)[1] == digest, 'EXPORT_INPUT_CHANGED')
 
+
+def privacy_builder(freezes):
+    relative = 'scripts/cec-a4-privacy-inputs.py'
+    require(relative in freezes['source_sha256'], 'PRIVACY_FROZEN_BUILDER_REQUIRED')
+    code = S.reviewed_source(ROOT / relative, freezes['source_sha256'][relative])
+    spec = importlib.util.spec_from_file_location('cec_frozen_privacy_builder', ROOT / relative)
+    case = importlib.util.module_from_spec(spec)
+    exec(compile(code, str(ROOT / relative), 'exec'), case.__dict__)
+    def frozen_module(relative, name):
+        require(relative in freezes['source_sha256'], 'PRIVACY_FROZEN_CHECKER_REQUIRED')
+        raw = S.reviewed_source(ROOT / relative, freezes['source_sha256'][relative])
+        selected = importlib.util.module_from_spec(importlib.util.spec_from_file_location(name, ROOT / relative))
+        exec(compile(raw, str(ROOT / relative), 'exec'), selected.__dict__)
+        return selected
+    case.load = frozen_module
+    return case
+
+
+def privacy_candidate_readback(run,directory,candidate,supervisor,freezes,inputs,authority,authority_hash):
+    require(directory==run.path/'evidence/concurrent-a4-privacy-memo-01'
+        and candidate==directory/'candidate-summary-a4-privacy-memo', 'PRIVACY_FIXED_CANDIDATE_SCOPE')
+    case=privacy_builder(freezes)
+    require(authority.get('schema')=='cec-a4-privacy-memo-authority-v1'
+        and authority.get('state')=='REVIEWED_COMPONENT_PASS_NATIVE_NOT_RUN'
+        and authority.get('source_commit')==run.manifest['code_commit']
+        and authority.get('source_sha256')==freezes['source_sha256']
+        and authority['driver_freeze']['sha256']==freezes['driver_freeze_sha256']
+        and authority['network_freeze']['sha256']==freezes['network_freeze_sha256']
+        and run.manifest.get('dirty_tree')==[], 'PRIVACY_QUALIFIED_SOURCE_BINDING')
+    native,native_hash=inputs.read(directory/'privacy-native.json')
+    require(native==supervisor.get('a4_privacy'),'PRIVACY_NATIVE_RESULT_CHANGED')
+    generated,generated_hash=inputs.read(run.path/'generated-public.json')
+    require(generated.get('wallet_names')==case.WALLETS and generated_hash==run.manifest['immutable_files_sha256']['generated-public.json'], 'PRIVACY_COMPLETE_WALLET_ROSTER')
+    workload,workload_hash=inputs.read(run.path/'evidence/privacy-memo-inputs/workload.json')
+    require(workload==case.workload() and workload_hash==supervisor['workload_sha256'],'PRIVACY_PLACEHOLDER_WORKLOAD_PIN')
+    hashes={'supervisor_result':inputs.read(directory/'result.json')[1], 'closeout':inputs.read(directory/'closeout.json')[1],
+        'run_manifest':run.manifest_hash,'driver_freeze':freezes['driver_freeze_sha256'],'network_freeze':freezes['network_freeze_sha256'],
+        'privacy_native_result':native_hash,'workload':workload_hash,'privacy_authority':digest_value(authority_hash)}
+    expected=case.bundle_values(run,supervisor,native,authority,hashes)
+    require({v.name for v in candidate.iterdir()}==PRIVACY_PAYLOADS|{'files-sha256.json'},'PRIVACY_CANDIDATE_ALLOWLIST')
+    bundle={}
+    for name in PRIVACY_PAYLOADS:
+        raw,_=inputs.read(E.helper.source_file(candidate,name),json_content=False)
+        if name in expected:require(H.parse(raw)==expected[name],'PRIVACY_CANDIDATE_TYPED_BINDING')
+        bundle[name]=raw
+    inputs.check();return bundle
 
 def recovery_builder(freezes):
     relative = 'scripts/cec-a4-recovery-inputs.py'
@@ -3975,18 +4050,25 @@ def collection_inputs(run, directory, execution):
                 and supervisor['stopped'].get('process_records') == 8
                 and supervisor.get('a4_recovery', {}).get('schema') == 'cec-a4-successor-recovery-native-result-v1'
                 and supervisor['a4_recovery'].get('status') == 'PASS', 'RECOVERY_TYPED_STOPPED_CONTEXT')
+    if execution=='privacy-memo':
+        native,native_hash=inputs.read(directory/'privacy-native.json')
+        require(native==supervisor.get('a4_privacy') and closeout.get('privacy_native_result_sha256')==native_hash
+            and native.get('schema')=='cec-a4-privacy-memo-native-result-v1'
+            and native.get('status')=='NATIVE_CAPTURE_PASS_SUPPLEMENTAL_SCAN_NOT_RUN'
+            and supervisor.get('cleanup_failure_codes')==[] and supervisor.get('stopped',{}).get('process_records')==8,
+            'PRIVACY_TYPED_STOPPED_CONTEXT')
     return inputs, supervisor, {'supervisor_result': result_hash, 'closeout': closeout_hash}
 
 
 def combine(lab, run, directory, candidate, bundle, base, *, execution='concurrent', context_inputs=None,
-            recovery_authority=None):
+            recovery_authority=None, privacy_authority=None):
     identity = H.parse(bundle['identity.json'])
     payloads = export_payloads(execution, drain=identity.get('schema') == 'cec-sequential-namespace-identity-v2',
                                w07=identity.get('schema') == 'cec-w07-experiment-identity-v1')
     require(set(bundle) == payloads, 'CANDIDATE_ALLOWLIST')
     require(identity['schema'] in ({'cec-sequential-namespace-identity-v1', 'cec-sequential-namespace-identity-v2'} if execution == 'sequential' else
             ({'cec-a5-w06-readiness-identity-v1', 'cec-a5-w06-measured-identity-v1'} if execution == 'w06' else
-            ({'cec-a4-recovery-identity-v1'} if execution == 'recovery' else
+            ({('cec-a4-recovery-identity-v1' if execution=='recovery' else 'cec-a4-privacy-memo-identity-v1')} if execution in ('recovery','privacy-memo') else
             ({'cec-a5-w09-readiness-identity-v1','cec-a5-w09-measured-identity-v1'} if execution == 'w09' else
             {'cec-concurrent-calibration-identity-v1', 'cec-concurrent-experiment-identity-v2',
              'cec-concurrent-experiment-identity-v3', 'cec-w05-readiness-identity-v1', 'cec-w07-experiment-identity-v1',
@@ -4004,6 +4086,9 @@ def combine(lab, run, directory, candidate, bundle, base, *, execution='concurre
         authority, authority_hash = recovery_authority
         require(recovery_candidate_readback(run, directory, candidate, supervisor, supervisor['freezes'],
             inputs, authority, authority_hash) == bundle, 'RECOVERY_CANDIDATE_READBACK_CHANGED')
+    if execution=='privacy-memo':
+        require(type(privacy_authority)is tuple and len(privacy_authority)==2,'PRIVACY_REVIEWED_AUTHORITY_REQUIRED')
+        require(privacy_candidate_readback(run,directory,candidate,supervisor,supervisor['freezes'],inputs,*privacy_authority)==bundle,'PRIVACY_CANDIDATE_READBACK_CHANGED')
     require(all(identity['input_sha256'].get(name) == digest for name, digest in collection_hashes.items()),
             'EXPORT_COLLECTION_BINDING')
     def unchanged():
@@ -4026,7 +4111,7 @@ def combine(lab, run, directory, candidate, bundle, base, *, execution='concurre
     require({path.name for path in candidate.iterdir()} == payloads | {'files-sha256.json'}, 'CANDIDATE_DIRECTORY_ALLOWLIST')
     table, table_hash = inputs.read(table_path)
     keys(table, ('schema', 'privacy_export_status', 'files_sha256'))
-    table_schema = 'cec-private-a4-recovery-files-v1' if execution == 'recovery' else 'cec-private-' + execution + '-files-v1'
+    table_schema = 'cec-private-a4-privacy-memo-files-v1' if execution=='privacy-memo' else 'cec-private-a4-recovery-files-v1' if execution == 'recovery' else 'cec-private-' + execution + '-files-v1'
     require(table['schema'] == table_schema and table['privacy_export_status'] == 'NOT_SCANNED_PRIVATE_STAGING'
         and set(table['files_sha256']) == payloads, 'CANDIDATE_ALLOWLIST')
     for name in payloads:
@@ -4059,7 +4144,7 @@ def combine(lab, run, directory, candidate, bundle, base, *, execution='concurre
         destination = SUPPORT / 'evidence/lab' / run.manifest['run_id'] / (
             time.strftime('%Y%m%dT%H%M%S', time.gmtime()) + '-' + execution + '-' + uuid.uuid4().hex[:8])
         result = {'status': 'PASS', 'run_id': run.manifest['run_id'], 'private_key_scan': 'PASS', 'files_sha256': hashes,
-            'scope': ('Scanned core plus typed sender disappearance and restored-wallet recovery; no benchmark or A4/A5 verdict.' if execution == 'recovery' else
+            'scope': ('Scanned core plus typed genuine memo payment capture; separate supplemental scan required; no native gate acceptance.' if execution=='privacy-memo' else 'Scanned core plus typed sender disappearance and restored-wallet recovery; no benchmark or A4/A5 verdict.' if execution == 'recovery' else
                       'Scanned core plus typed W06 mixed pressure and separate honest payments; no A4/A5 verdict.' if execution == 'w06' else
                       'Scanned core plus bounded sequential E2E experiment; no A4/A5 verdict.' if execution == 'sequential' else
                       'Scanned core plus excluded concurrent calibration; no A4/A5 verdict.'
@@ -4117,19 +4202,26 @@ def stopped_context(supervisor, closeout, manifest, manifest_hash, result_hash, 
         and supervisor.get('lifecycle_task_io', {}).get('complete') is True,
         'COMPLETE_COLLECTION_REQUIRED')
     recovery = execution == 'recovery'
-    closeout_execution = 'concurrent' if recovery else execution
+    privacy = execution == 'privacy-memo'
+    closeout_execution = 'concurrent' if recovery or privacy else execution
     require(closeout['schema'] == 'cec-' + closeout_execution + '-closeout-v1' and closeout['status'] == 'PASS'
         and closeout['supervisor_result_status'] == 'PASS' and closeout['run_id'] == manifest['run_id']
         and closeout['cgroup_io_mode'] == supervisor['cgroup_io_mode']
         and closeout.get('lifecycle_accounting_complete') is True
         and closeout.get('resource_accounting_disposition') ==
-            ('RECOVERY_LIFECYCLE_ONLY_NO_RESOURCE_MEASUREMENT' if recovery else 'MATCHING_LIFECYCLE_ACCOUNTING')
+            ('RECOVERY_LIFECYCLE_ONLY_NO_RESOURCE_MEASUREMENT' if recovery else 'PRIVACY_LIFECYCLE_ONLY_NO_RESOURCE_MEASUREMENT' if privacy else 'MATCHING_LIFECYCLE_ACCOUNTING')
         and closeout['result_sha256'] == result_hash, 'STOPPED_CLOSEOUT_REQUIRED')
     if recovery:
         require(supervisor.get('kind') == 'real_wallet' and supervisor.get('mode') == 'cec'
                 and supervisor.get('performance_population') is False and supervisor.get('measured_actions') == 0
                 and supervisor.get('a4_recovery',{}).get('status') == 'PASS'
                 and supervisor.get('cleanup_failure_codes') == [], 'RECOVERY_CLOSEOUT_EXACT_SCOPE')
+    if privacy:
+        require(supervisor.get('kind')=='real_wallet' and supervisor.get('mode')=='cec'
+            and supervisor.get('performance_population') is False and supervisor.get('measured_actions')==0
+            and supervisor.get('scenario_actions')==1
+            and supervisor.get('a4_privacy',{}).get('status')=='NATIVE_CAPTURE_PASS_SUPPLEMENTAL_SCAN_NOT_RUN'
+            and supervisor.get('cleanup_failure_codes')==[], 'PRIVACY_CLOSEOUT_EXACT_SCOPE')
     if execution == 'sequential':
         require(supervisor.get('cleanup_failure_codes') == [] and supervisor.get('kind') == 'real_wallet'
             and not any(name in supervisor for name in ('failure_code', 'cleanup_error', 'evidence_error', 'termination_signal')),
@@ -4144,14 +4236,19 @@ def main():
     for name in ('name', 'candidate-name'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--base-report', type=Path)
-    parser.add_argument('--execution', choices=['concurrent', 'sequential', 'w06', 'w09', 'recovery'], default='concurrent')
+    parser.add_argument('--execution', choices=['concurrent', 'sequential', 'w06', 'w09', 'recovery', 'privacy-memo'], default='concurrent')
     parser.add_argument('--recovery-authority', type=Path)
+    parser.add_argument('--privacy-authority', type=Path)
     args = parser.parse_args()
     require_schema_validator()
     os.umask(0o077)
     for name in (args.name, args.candidate_name):
         require(re.fullmatch('[a-z0-9][a-z0-9-]{0,47}', name), 'BOUNDED_NAME')
     selected_recovery = args.execution == 'recovery'
+    selected_privacy = args.execution == 'privacy-memo'
+    require((selected_privacy and args.action=='combine' and args.privacy_authority is not None
+        and args.name=='a4-privacy-memo-01' and args.candidate_name=='a4-privacy-memo')
+        or (not selected_privacy and args.privacy_authority is None),'PRIVACY_COMBINE_ONLY')
     require((selected_recovery and args.action == 'combine' and args.recovery_authority is not None
              and re.fullmatch(r'a4-recovery-0[1-4]', args.name) and args.candidate_name == 'a4-recovery')
             or (not selected_recovery and args.recovery_authority is None), 'RECOVERY_COMBINE_ONLY')
@@ -4159,8 +4256,9 @@ def main():
     sequential = args.execution == 'sequential'
     selected_w09 = args.execution == 'w09'
     selected_w06 = args.execution == 'w06'
-    directory = S.canonical(run.path / 'evidence' / (('concurrent' if selected_w06 or selected_w09 or selected_recovery else args.execution) + '-' + args.name), run.path)
+    directory = S.canonical(run.path / 'evidence' / (('concurrent' if selected_w06 or selected_w09 or selected_recovery or selected_privacy else args.execution) + '-' + args.name), run.path)
     recovery_authority = None
+    privacy_authority = None
     with run.lock(False):
         require(not any(run.check_process(record) for record in run.processes()), 'RUN_NOT_STOPPED')
         inputs, supervisor, collection_hashes = collection_inputs(run, directory, args.execution)
@@ -4176,6 +4274,15 @@ def main():
         args.driver = Path(driver['binaries']['driver']['path'])
         if sequential:
             _, freezes = V.load_freezes(args, run, S)
+        elif selected_privacy:
+            workload_path=run.path/'evidence/privacy-memo-inputs/workload.json'
+            workload,workload_hash=inputs.read(workload_path)
+            require(workload_hash==supervisor['workload_sha256'],'PRIVACY_WORKLOAD_FREEZE_SELECTION')
+            schedule=S.validate_workload(workload);_,freezes=S.load_freezes(args,run,schedule['schema'])
+            case=privacy_builder(freezes);authority_path=S.canonical(args.privacy_authority,SUPPORT/'evidence')
+            authority,authority_hash=inputs.read(authority_path,private=False)
+            require(case.qualified(authority_path,S)==authority and authority['source_sha256']==freezes['source_sha256'],'PRIVACY_AUTHORITY_CHANGED')
+            privacy_authority=(authority,authority_hash)
         elif selected_recovery:
             workload_path = run.path / 'evidence/a4-recovery-inputs/workload.json'
             workload, workload_hash = inputs.read(workload_path)
@@ -4231,7 +4338,7 @@ def main():
         replay = supervisor['verified_replay']
         require(replay['status'] == 'PASS' and replay['validators'] == 4 and 1 <= integer(replay['height'], 4096)
             and replay['verified']['status'] == 'VERIFIED_SIGNED_FULL_REPLAY', 'COMPLETE_REPLAY_REQUIRED')
-        plan_names = ([] if selected_recovery else
+        plan_names = ([] if selected_recovery or selected_privacy else
                      [('w09-plan.json','wrapper_sha256'),('warmup-plan.json','reference_sha256')] if selected_w09 else
                      [('driver-plan.json', 'reference_sha256'), ('driver-plan.json', 'wrapper_sha256')] if sequential else
                       [('reference-plan.json', 'reference_sha256'), ('concurrent-plan.json', 'wrapper_sha256')])
@@ -4240,11 +4347,12 @@ def main():
             require(inputs.read(plan)[1] == digest_value(supervisor['plans'][field]), 'PRIVATE_PLAN_CHANGED')
         hashes = {'run_manifest': run.manifest_hash, **collection_hashes, 'driver_freeze': args.driver_freeze_sha256,
             'network_freeze': args.network_freeze_sha256}
-        if not selected_recovery:
+        if not selected_recovery and not selected_privacy:
             hashes.update(private_reference_plan=supervisor['plans']['reference_sha256'],
                 private_wrapper_plan=supervisor['plans']['wrapper_sha256'])
         candidate = directory / ('candidate-summary-' + args.candidate_name)
-        bundle = (recovery_candidate_readback(run, directory, candidate, supervisor, freezes, inputs,
+        bundle = (privacy_candidate_readback(run,directory,candidate,supervisor,freezes,inputs,*privacy_authority) if selected_privacy else
+                  recovery_candidate_readback(run, directory, candidate, supervisor, freezes, inputs,
                         *recovery_authority) if selected_recovery else
                   w09_candidate_bundle(run,directory,supervisor,freezes,hashes,inputs) if selected_w09 else
                   (sequential_candidate_bundle if sequential else candidate_bundle)(run, directory, supervisor, freezes, hashes))
@@ -4259,7 +4367,7 @@ def main():
             require(args.base_report is not None, 'BASE_REPORT_REQUIRED')
             S.canonical(candidate, run.path)
             result = combine(lab, run, directory, candidate, bundle, args.base_report, execution=args.execution,
-                             context_inputs=inputs, recovery_authority=recovery_authority)
+                             context_inputs=inputs, recovery_authority=recovery_authority,privacy_authority=privacy_authority)
             output = {key: result[key] for key in ('status', 'run_id', 'output', 'private_key_scan', 'wallet_derived_scan')}
     print(json.dumps(output, sort_keys=True))
     return 0

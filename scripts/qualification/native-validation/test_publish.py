@@ -64,7 +64,8 @@ class PublisherBoundaryTests(unittest.TestCase):
                       readiness_scope=dict(P.N02_READINESS_SCOPE))
         P.validate_adoption_scope(record, route, route_ref, producer_ref)
         for change in ({'performance_population': True}, {'maximum_initializations': 2},
-                       {'maximum_initializations': 4},
+                       {'maximum_initializations': 4}, {'maximum_initializations': 7},
+                       {'maximum_initializations': 6.0}, {'maximum_initializations': '6'}, {'maximum_initializations': True},
                        {'modes': ['cec', 'bft-control']}, {'kind': 'consensus_only'},
                        {'test_images': P.N02_READINESS_SCOPE['test_images'][:1]}):
             changed = {**record,

@@ -632,6 +632,11 @@ def public_wallet_groups(identity: dict, roster: list, exporter) -> list[tuple[s
         need(roster == expected and identity.get('required_wallet_scan_groups') == [len(names) for _, names in groups],
              'MEASURED_WALLET_ROSTER')
         return groups
+    if schema=='cec-a4-privacy-memo-identity-v1':
+        need(identity.get('kind')=='real_wallet' and identity.get('mode')=='cec'
+            and identity.get('performance_population') is False and identity.get('required_wallet_scan_groups')==[4]
+            and roster==['s00','r00','s01','r01'],'PRIVACY_WALLET_IDENTITY')
+        return [('original',list(roster))]
     if schema == 'cec-a4-recovery-identity-v1':
         need(identity.get('kind') == 'real_wallet' and identity.get('mode') == 'cec'
              and identity.get('performance_population') is False
@@ -806,7 +811,7 @@ def run_checked_inputs(run, candidate_dir: Path, core_dir: Path, export_dir: Pat
     table = read_json(table_path, maximum=MAX_JSON, private=True)
     need(table.get('schema') in ('cec-private-concurrent-files-v1', 'cec-private-w09-files-v1',
                                 'cec-private-sequential-files-v1', 'cec-private-w06-files-v1',
-                                'cec-private-a4-recovery-files-v1')
+                                'cec-private-a4-recovery-files-v1', 'cec-private-a4-privacy-memo-files-v1')
          and table.get('privacy_export_status') == 'NOT_SCANNED_PRIVATE_STAGING'
          and type(table.get('files_sha256')) is dict
          and report.get('source_candidate_manifest_sha256') == table_hash
@@ -824,6 +829,7 @@ def run_checked_inputs(run, candidate_dir: Path, core_dir: Path, export_dir: Pat
     readiness = identity.get('schema') == 'cec-w05-readiness-identity-v1'
     w06_readiness = identity.get('schema') == 'cec-a5-w06-readiness-identity-v1'
     recovery = identity.get('schema') == 'cec-a4-recovery-identity-v1'
+    privacy = identity.get('schema') == 'cec-a4-privacy-memo-identity-v1'
     w09 = identity.get('schema') in ('cec-a5-w09-readiness-identity-v1', 'cec-a5-w09-measured-identity-v1')
     measured = identity.get('performance_population') is True and not w09
     measured_case = measured_identity_contract(identity) if measured else None
@@ -865,7 +871,7 @@ def run_checked_inputs(run, candidate_dir: Path, core_dir: Path, export_dir: Pat
              and public.get('purpose') == purpose and public.get('run_id') == run_id
              and public.get('mode') == manifest['mode'] and public.get('kind') == identity.get('kind'),
              'W09_PUBLIC_POPULATION_BINDING')
-    if recovery:
+    if recovery or privacy:
         need(identity.get('mode') == 'cec' and identity.get('kind') == 'real_wallet'
              and identity.get('performance_population') is False
              and identity.get('source_commit') == route['source_commit']
@@ -873,7 +879,7 @@ def run_checked_inputs(run, candidate_dir: Path, core_dir: Path, export_dir: Pat
              and digest(identity.get('workload_sha256'))
              and identity.get('input_sha256', {}).get('workload') == identity['workload_sha256'],
              'RECOVERY_IDENTITY_CONTRACT')
-    expected_table = ('cec-private-a4-recovery-files-v1' if recovery else
+    expected_table = ('cec-private-a4-privacy-memo-files-v1' if privacy else 'cec-private-a4-recovery-files-v1' if recovery else
                       'cec-private-w09-files-v1' if w09 else 'cec-private-w06-files-v1' if measured_case == 'W06' else
                       'cec-private-w06-files-v1' if w06_readiness else
                       'cec-private-sequential-files-v1' if sequential else 'cec-private-concurrent-files-v1')
@@ -882,7 +888,7 @@ def run_checked_inputs(run, candidate_dir: Path, core_dir: Path, export_dir: Pat
     need((measured or identity.get('schema') in {'cec-w07-experiment-identity-v1', 'cec-w08-experiment-identity-v1',
                                   'cec-w05-readiness-identity-v1', 'cec-a5-w09-readiness-identity-v1',
                                   'cec-a5-w09-measured-identity-v1', 'cec-a5-w06-readiness-identity-v1',
-                                  'cec-a4-recovery-identity-v1'})
+                                  'cec-a4-recovery-identity-v1', 'cec-a4-privacy-memo-identity-v1'})
          and (measured or w09 or w06_readiness
               or identity.get('kind') == ('consensus_only' if readiness else 'real_wallet'))
          and (not readiness or (identity.get('performance_population') is False
@@ -902,13 +908,13 @@ def run_checked_inputs(run, candidate_dir: Path, core_dir: Path, export_dir: Pat
          and hash_file(driver_ref[0], maximum=MAX_JSON)[0] == driver_ref[1]
          and hash_file(network_ref[0], maximum=MAX_JSON)[0] == network_ref[1],
          'BUILD_DESCRIPTOR_REFERENCE')
-    exporter_path = ROOT / ('scripts/cec-a4-recovery-inputs.py' if recovery else 'scripts/cec-concurrent-export.py')
+    exporter_path = ROOT / ('scripts/cec-a4-privacy-inputs.py' if privacy else 'scripts/cec-a4-recovery-inputs.py' if recovery else 'scripts/cec-concurrent-export.py')
     exporter_hash, _ = hash_file(exporter_path, maximum=MAX_JSON)
     scanner_hash = (hash_file(ROOT / 'scripts/cec-concurrent-export.py', maximum=MAX_JSON)[0]
-                    if recovery else exporter_hash)
+                    if recovery or privacy else exporter_hash)
     need(identity.get('exporter_sha256') == exporter_hash and report.get('scanner_sha256') == scanner_hash,
          'EXPORTER_SOURCE_BINDING')
-    required = ({'identity.json', 'recovery.json', 'stopped-replay.json', 'companion.json', 'experiment-report.md'}
+    required = (exporter.export_payloads('privacy-memo') if privacy else {'identity.json', 'recovery.json', 'stopped-replay.json', 'companion.json', 'experiment-report.md'}
         if recovery else exporter.export_payloads('sequential', drain=True) if sequential else
         exporter.export_payloads('w06' if measured_case == 'W06' or w06_readiness else 'w09' if w09 else 'concurrent',
             w07=identity.get('schema') == 'cec-w07-experiment-identity-v1'))
@@ -993,6 +999,19 @@ def run_checked_inputs(run, candidate_dir: Path, core_dir: Path, export_dir: Pat
          'REQUIRED_WALLET_GROUP_JOIN')
     w06_groups = (w06_readiness_scan_inputs(run_path, candidate_dir, supervisor,
         identity, manifest, run.manifest_hash, route, replay, exporter) if w06_readiness else None)
+    if privacy:
+        exporter.stopped_context(supervisor,closeout,manifest,run.manifest_hash,supervisor_hash,execution='privacy-memo')
+        case=exporter.privacy_builder({'source_sha256':identity['source_sha256']})
+        native_path=candidate_dir.parent/'privacy-native.json'
+        native_hash,_=hash_file(native_path,maximum=MAX_JSON,private=True)
+        native=read_json(native_path,maximum=MAX_JSON,private=True)
+        need(native==supervisor.get('a4_privacy') and identity['input_sha256'].get('privacy_native_result')==native_hash
+            and closeout.get('privacy_native_result_sha256')==native_hash,'PRIVACY_CLOSEOUT_NATIVE_DIGEST')
+        public=case.projection(native,replay);public['run_id']=run_id
+        need(read_json(candidate_dir/'privacy.json',maximum=MAX_JSON,private=True)==public,'PRIVACY_PUBLIC_CAPTURE_BINDING')
+        workload_path=run_path/'evidence/privacy-memo-inputs/workload.json'
+        workload_hash,_=hash_file(workload_path,maximum=MAX_JSON,private=True)
+        need(workload_hash==identity['workload_sha256']==supervisor.get('workload_sha256'),'PRIVACY_RETAINED_WORKLOAD_BINDING')
     extra = recovery_scan_inputs(run_path, candidate_dir.parent, supervisor, identity, height) if recovery else {}
     if recovery:
         public = read_json(candidate_dir / 'recovery.json', maximum=MAX_JSON, private=True)
@@ -1004,7 +1023,8 @@ def run_checked_inputs(run, candidate_dir: Path, core_dir: Path, export_dir: Pat
              and public.get('backup_mode') == '0600' and public.get('performance_population') is False
              and public.get('resource_measurements') == 'NOT_RUN_FOR_THIS_CASE'
              and all(public.get(key) is True for key in ('actual_pending_unknown', 'sender_reaped_after_publication',
-                'independent_receipt_after_sender_disappearance', 'fresh_encrypted_backup_full_scan',
+                'independent_receipt_after_sender_disappearance',
+                'authenticated_checkpoint_inclusion_after_sender_disappearance', 'fresh_encrypted_backup_full_scan',
                 'owned_values_match', 'seed_recovery_guard_preserved')), 'RECOVERY_PUBLIC_RESULT_BINDING')
         need(stopped_public.get('schema') == 'cec-a4-recovery-stopped-replay-v1'
              and stopped_public.get('status') == 'PASS' and stopped_public.get('run_id') == run_id
@@ -1260,6 +1280,29 @@ def recovery_scan_inputs(run_path: Path, case_directory: Path, supervisor: dict,
          and all(stage.get(key) is True for key in ('fresh_wallet_directory', 'full_history_from_trusted_genesis',
             'checkpointed_payment_independently_owned', 'owned_values_match', 'seed_recovery_guard_preserved')),
          'RECOVERY_NATIVE_SCANNER_BINDING')
+    stages = native.get('stages', {})
+    first = stages.get('publication_before_disconnect', {})
+    closed = stages.get('sender_after_publication_closed', {})
+    second = stages.get('receipt_after_sender_disappearance', {})
+    included = stages.get('checkpoint_inclusion_after_sender_disappearance', {})
+    need(all(type(event.get('observed_ns')) is int and event['observed_ns'] >= 0
+             for event in (first, closed, second, included))
+         and first['observed_ns'] < closed['observed_ns'] < second['observed_ns'] <= included['observed_ns']
+         and all(event.get('child', {}).get('exit_code') == 0
+                 and event.get('child', {}).get('reaped') is True
+                 and event.get('child', {}).get('identity_absent') is True
+                 for event in (first, closed, second, included))
+         and all(event.get('result', {}).get('tx_id_hex') == native['tx_id_hex']
+                 and event.get('result', {}).get('receipt_independently_verified') is True
+                 and event.get('receipt_fetched_from_validator') is True
+                 and event.get('native_proof_and_receipt_verified') is True
+                 for event in (first, second, included))
+         and included.get('result', {}).get('state') == 'CHECKPOINTED'
+         and type(included['result'].get('checkpoint_height_verified')) is int
+         and type(second.get('result', {}).get('checkpoint_height_verified')) is int
+         and 1 <= second['result']['checkpoint_height_verified']
+             <= included['result']['checkpoint_height_verified'] <= height,
+         'RECOVERY_CHECKPOINT_INCLUSION_SCANNER_BINDING')
     parent = case_directory / 'a4-recovery/backup-rescan'
     wallets = [{'wallet_directory': str(private_directory(parent / 'restored-wallet')),
                 'keyring_directory': str(private_directory(parent / 'restored-keyring'))}]

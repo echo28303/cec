@@ -27,13 +27,13 @@ ROOT = Path(__file__).resolve().parents[3]
 PINS = {
     "crates/cec-lab/tests/ironwood_n02_native.py": "cf12e7df912c5fef1e240d280db4c220c3bced587988f7e15b81623cf3a8f00f",
     "scripts/cec-bench-closed-loop.py": "f5fdff4c0acba775b8b5bd7af0fb022416b262d72a33b2778bb55910d0074345",
-    "scripts/cec-bench-concurrent.py": "a220d97aef012285e30eb66b7023abf62ca54462670cc579c61b2a1ffdb6b67f",
+    "scripts/cec-bench-concurrent.py": "486a38e117f43bd916712f06ad2d72ee2e2f8726d2adb02b7d595d1970520771",
     "scripts/cec-bench-sequential.py": "0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134",
     "scripts/cec-benchmark-summary.py": "42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f",
     "scripts/cec-sequential-drain.py": "4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321",
     "scripts/cec-net-exec.py": "8d6c92bbb549c59b3739045389a19418f52b3b03f3d4bd1c320b96d347f4a567",
-    "scripts/ironwood-concurrent-namespace.py": "20a0b3fabeb5f294abe08fee5d2ec445b5cf38eb4ec64915127fc13df2a1c6e8",
-    "scripts/ironwood-native-namespace-smoke.py": "7ee5ebf7d61a19c571f24de514a867c611b955efe5549885698d52d487e3f4ef",
+    "scripts/ironwood-concurrent-namespace.py": "5d2e060e31eee71be32943733a326cd338f573ec46897f724bd24d0672fe69d9",
+    "scripts/ironwood-native-namespace-smoke.py": "7d67b80cb679bb9609cf926349fe7bfb718f11af31355a8a4adecfe536effa07",
 }
 PREPARATION_SCHEMA = "cec-ironwood-n02-positive-preparation-v1"
 PAYMENT_SCHEMA = "cec-ironwood-n02-valid-payment-lifecycle-v1"

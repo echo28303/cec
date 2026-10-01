@@ -59,6 +59,77 @@ class Contract(unittest.TestCase):
         changed={**value,'recipient_spendable':'PRIVATE_BALANCE_CANARY'}
         with self.assertRaises(M.Failure):M.validate_live(changed,action,plan,command)
 
+    def stopped_fixture(self,mode='cec'):
+        trace={'mode':mode,'run_id':'a'*32,'actions':[],'polls':[]}
+        for i,g in enumerate(M.GROUPS):
+            for j,b in enumerate(('a','b')):trace['actions'].append({'index':1+2*i+j,'group':g,'branch':b,'tx_id_hex':str(1+2*i+j)*64})
+        validators=[]
+        for i in range(4):
+            groups=[]
+            for g in M.GROUPS:
+                branches=[]
+                for b in ('a','b'):
+                    tx=next(a['tx_id_hex'] for a in trace['actions'] if (a['group'],a['branch'])==(g,b))
+                    committed=mode=='bft-control' and b=='a';cec=mode=='cec'
+                    pending={'schema':'cec-a5-w09-pending-restore-oracle-v1','state':'PASS' if cec else 'NOT_APPLICABLE','tx_id_hex':tx}
+                    if cec:pending.update({k:True for k in M.PENDING_RESTORE_FLAGS})
+                    wallet={'recipient_declared_value_matches':True,'sender_value_consistent_with_signed_state':True,
+                        'pending_journal_retained_before_scan':True,'signed_history_scan':True,
+                        'recipient_spendable_again':committed,'unresolved_input_still_locked':cec,
+                        'verified_conflict':not cec and not committed,'retained_noncheckpointed_operation':not committed,
+                        'pending_restore_oracle':pending}
+                    selected=(i in (0,1) if b=='a' else i in (2,3))
+                    branches.append({'branch':b,'tx_id_hex':tx,'independently_committed':committed,'height':3 if committed else None,
+                        'selected_reservation_retained':True if cec and selected else None,'wallet_value':wallet if i==0 else None})
+                groups.append({'group':g,'included_branches':0 if cec else 1,'branches':branches})
+            validators.append({'operator_id':f'v{i:03}','groups':groups})
+        oracle={'schema':'cec-a5-w09-replay-oracle-v1','state':'PASS','run_id':trace['run_id'],
+            'manifest_sha256':'b'*64,'mode':mode,'validators':validators}
+        return oracle,trace
+
+    def test_stopped_pending_restore_requires_every_true_flag_and_original_transaction(self):
+        import copy
+        oracle,trace=self.stopped_fixture();self.assertEqual(len(M.validate_stopped_oracle(oracle,trace,'b'*64)),4)
+        for flag in M.PENDING_RESTORE_FLAGS:
+            for kind in ('missing','false','numeric'):
+                changed=copy.deepcopy(oracle);pending=changed['validators'][0]['groups'][0]['branches'][0]['wallet_value']['pending_restore_oracle']
+                if kind=='missing':del pending[flag]
+                else:pending[flag]=False if kind=='false' else 1
+                with self.subTest(flag=flag,kind=kind),self.assertRaisesRegex(M.Failure,'W09_PENDING_RESTORE_ORACLE'):
+                    M.validate_stopped_oracle(changed,trace,'b'*64)
+        for key,value in (('tx_id_hex','f'*64),('state','NOT_APPLICABLE')):
+            changed=copy.deepcopy(oracle);changed['validators'][0]['groups'][0]['branches'][0]['wallet_value']['pending_restore_oracle'][key]=value
+            with self.assertRaises(M.Failure):M.validate_stopped_oracle(changed,trace,'b'*64)
+        for key,value in (('mode','bft-control'),('state','FAIL')):
+            changed=copy.deepcopy(oracle);changed[key]=value
+            with self.assertRaises(M.Failure):M.validate_stopped_oracle(changed,trace,'b'*64)
+        changed=copy.deepcopy(oracle);changed['validators'][2]['groups'][0]['branches'][1]['tx_id_hex']='f'*64
+        with self.assertRaises(M.Failure):M.validate_stopped_oracle(changed,trace,'b'*64)
+        changed=copy.deepcopy(oracle);changed['validators'][0]['groups'][0]['branches'][0]['wallet_value']['retained_noncheckpointed_operation']=False
+        with self.assertRaises(M.Failure):M.validate_stopped_oracle(changed,trace,'b'*64)
+
+    def test_bft_pending_restore_is_not_applicable_and_original_winner_loser_semantics_remain(self):
+        oracle,trace=self.stopped_fixture('bft-control');actual=M.validate_stopped_oracle(oracle,trace,'b'*64)
+        self.assertEqual(sum(b['independently_committed'] for b in actual.values()),2)
+        pending=oracle['validators'][0]['groups'][0]['branches'][0]['wallet_value']['pending_restore_oracle']
+        pending.update(state='PASS',**{k:True for k in M.PENDING_RESTORE_FLAGS})
+        with self.assertRaisesRegex(M.Failure,'W09_PENDING_RESTORE_ORACLE'):M.validate_stopped_oracle(oracle,trace,'b'*64)
+
+    def test_status_preserves_unselected_unknown_and_rejects_invented_status_or_wrong_tx(self):
+        import copy
+        oracle,trace=self.stopped_fixture();tx=trace['actions'][1]['tx_id_hex']
+        response={'ok':True,'code':None,'data':{'tx_id_hex':tx,'status':'UNKNOWN','receipt_b64':None,
+            'checkpoint_height':None,'last_error':None}}
+        self.assertEqual(M.validate_status_response(response,tx)['status'],'UNKNOWN')
+        trace['polls']=[{'index':2,'response':response}];M.validate_stopped_oracle(oracle,trace,'b'*64)
+        for status in ('PENDING_UNKNOWN','FINAL_NOT_YET_SPENDABLE','CHECKPOINTED'):
+            changed=copy.deepcopy(response);changed['data']['status']=status;self.assertEqual(M.validate_status_response(changed,tx)['status'],status)
+        for key,value in (('status','PENDING'),('status','PRIVATE_CANARY'),('tx_id_hex','f'*64)):
+            changed=copy.deepcopy(response);changed['data'][key]=value
+            with self.assertRaises(M.Failure):M.validate_status_response(changed,tx)
+        self.assertIsNone(M.validate_status_response(None,tx))
+        self.assertIsNone(M.validate_status_response({'ok':False,'code':'NOT_FOUND','data':None},tx))
+
     def test_owned_command_retains_kernel_wait_and_final_io(self):
         plan={'output_directory':str(self.root),'run_directory':str(self.root),
             'repository':str(ROOT),'whole_deadline_ns':time.monotonic_ns()+15*10**9}

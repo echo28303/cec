@@ -19,10 +19,16 @@ spec=importlib.util.spec_from_file_location('w09_summary',path);H=importlib.util
 source=ROOT/'scripts/cec-concurrent-export.py';tree=ast.parse(source.read_text())
 function=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='w09_public_population')
 context={name:getattr(H,name) for name in ('require','keys','integer','digest_value','sequence','boolean')}
-context.update(re=re,NS=10**9)
+context.update(re=re,NS=10**9,copy=copy)
 exec(compile(ast.Module(body=[function],type_ignores=[]),str(source),'exec'),context)
 project=context['w09_public_population']
 SCHEMA=json.loads((ROOT/'crates/cec-lab/tests/fixtures/a5-w09-readiness.schema.json').read_text())
+MEASURED_SCHEMA=json.loads((ROOT/'crates/cec-lab/tests/fixtures/a5-w09-measured.schema.json').read_text())
+PENDING_FLAGS=('post_remote_journal_restored','same_owner_wrapping_identity','restored_reopened',
+    'restored_exact_retry','restored_pending_intent','restored_full_original_input_locks',
+    'restored_signed_history_scan','restored_zero_spendable_full_pending',
+    'reselection_refused_insufficient','original_and_restored_journals_unchanged')
+
 
 class W09Projection(unittest.TestCase):
     def fixture(self):
@@ -33,6 +39,8 @@ class W09Projection(unittest.TestCase):
             branches=[]
             for j,branch in enumerate(('a','b')):
                 value={'recipient_declared_value_matches':True,'sender_value_consistent_with_signed_state':True,'recipient_spendable_again':False,'pending_journal_retained_before_scan':True,'signed_history_scan':True,'unresolved_input_still_locked':True,'verified_conflict':False,'retained_noncheckpointed_operation':True}
+                value['pending_restore_oracle']={'schema':'cec-a5-w09-pending-restore-oracle-v1',
+                    'state':'PASS','tx_id_hex':tx[2*i+j],**{name:True for name in PENDING_FLAGS}}
                 branches.append({'branch':branch,'tx_id_hex':tx[2*i+j],'independently_committed':False,'height':None,'selected_reservation_retained':True if branch=='a' else None,'wallet_value':value})
                 actions.append({'index':1+2*i+j,'group':group,'branch':branch,'tx_id_hex':tx[2*i+j],
                     'scheduled_ns':i*30*10**9,'deadline_ns':(120+i*30)*10**9,'first_submission_ns':i*30*10**9+j,
@@ -58,6 +66,48 @@ class W09Projection(unittest.TestCase):
             'census':{'offered':4,'prepared':4,'submitted':4,'still_pending':4,'checkpoint_candidates':0,'stalled':4,'timed_out':4,
                 'rejected':None,'reserved':4,'receipt_final':0,'checkpoint_final':0,'spendable_again':0,'unknown':0,'conflicted':0,'retained_noncommitted':4,'scope':'orthogonal'}}
         return trace,oracle,manifest
+    def test_typed_private_restore_witness_projects_both_locations_for_both_exact_schemas_and_modes(self):
+        for mode in ('cec','bft-control'):
+            for measured in (False,True):
+                trace,oracle,manifest=self.fixture() if mode=='cec' else self.bft_fixture()
+                trace['purpose']='A5_MEASURED_POPULATION' if measured else 'READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION'
+                before=copy.deepcopy((trace,oracle,manifest))
+                value=project(trace,oracle,manifest,'d'*64)
+                Draft202012Validator(MEASURED_SCHEMA if measured else SCHEMA).validate(value)
+                self.assertEqual((trace,oracle,manifest),before)
+                for row in value['actions']:self.assertNotIn('pending_restore_oracle',row['wallet_value'])
+                for validator in value['signed_stopped_oracle']['validators']:
+                    for group in validator['groups']:
+                        for branch in group['branches']:
+                            if branch['wallet_value'] is not None:
+                                self.assertNotIn('pending_restore_oracle',branch['wallet_value'])
+                self.assertIn('pending_restore_oracle',trace['actions'][0]['wallet_value'])
+                self.assertIn('pending_restore_oracle',oracle['validators'][0]['groups'][0]['branches'][0]['wallet_value'])
+
+    def test_projection_refuses_missing_failing_or_extra_restore_witness_before_public_projection(self):
+        for flag in PENDING_FLAGS:
+            for replacement in (None,False,1):
+                trace,oracle,manifest=self.fixture();pending=oracle['validators'][0]['groups'][0]['branches'][0]['wallet_value']['pending_restore_oracle']
+                if replacement is None:del pending[flag]
+                else:pending[flag]=replacement
+                with self.subTest(flag=flag,replacement=replacement),self.assertRaises(H.Invalid):
+                    project(trace,oracle,manifest,'d'*64)
+        for field,value in (('tx_id_hex','f'*64),('schema','wrong'),('state','NOT_APPLICABLE'),('private_diagnostic','PRIVATE_CANARY')):
+            trace,oracle,manifest=self.fixture();oracle['validators'][0]['groups'][0]['branches'][0]['wallet_value']['pending_restore_oracle'][field]=value
+            with self.subTest(field=field),self.assertRaises(H.Invalid):project(trace,oracle,manifest,'d'*64)
+        trace,oracle,manifest=self.fixture()
+        for action in trace['actions']:del action['wallet_value']['pending_restore_oracle']
+        for group in oracle['validators'][0]['groups']:
+            for branch in group['branches']:del branch['wallet_value']['pending_restore_oracle']
+        with self.assertRaises(H.Invalid):project(trace,oracle,manifest,'d'*64)
+        trace,oracle,manifest=self.fixture();del trace['actions'][0]['wallet_value']['pending_restore_oracle']
+        with self.assertRaises(H.Invalid):project(trace,oracle,manifest,'d'*64)
+
+    def test_bft_requires_exact_not_applicable_without_fake_restore_pass(self):
+        for field,value in (('state','PASS'),('tx_id_hex','f'*64),('restored_exact_retry',True)):
+            trace,oracle,manifest=self.bft_fixture();oracle['validators'][0]['groups'][0]['branches'][0]['wallet_value']['pending_restore_oracle'][field]=value
+            with self.subTest(field=field),self.assertRaises(H.Invalid):project(trace,oracle,manifest,'d'*64)
+
     def test_safe_stall_retains_orthogonal_pending_and_timeout(self):
         trace,oracle,manifest=self.fixture();value=project(trace,oracle,manifest,'d'*64)
         Draft202012Validator(SCHEMA).validate(value)
@@ -85,6 +135,9 @@ class W09Projection(unittest.TestCase):
                     winner=branch['branch']=='a';branch['independently_committed']=winner
                     branch['height']=3 if winner else None;branch['selected_reservation_retained']=None
                     if branch['wallet_value'] is not None:
+                        branch['wallet_value']['pending_restore_oracle']={
+                            'schema':'cec-a5-w09-pending-restore-oracle-v1','state':'NOT_APPLICABLE',
+                            'tx_id_hex':branch['tx_id_hex']}
                         branch['wallet_value'].update(recipient_spendable_again=winner,
                             unresolved_input_still_locked=False,verified_conflict=not winner,
                             retained_noncheckpointed_operation=not winner)

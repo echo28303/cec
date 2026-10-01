@@ -398,7 +398,8 @@ class ExportContractTests(unittest.TestCase):
                 'mode': 'cec', 'tx_id_hex': 'a'*64, 'verified_height': 1, 'backup_mode': '0600',
                 'performance_population': False, 'resource_measurements': 'NOT_RUN_FOR_THIS_CASE',
                 **dict.fromkeys(('actual_pending_unknown', 'sender_reaped_after_publication',
-                    'independent_receipt_after_sender_disappearance', 'fresh_encrypted_backup_full_scan',
+                    'independent_receipt_after_sender_disappearance',
+                    'authenticated_checkpoint_inclusion_after_sender_disappearance', 'fresh_encrypted_backup_full_scan',
                     'owned_values_match', 'seed_recovery_guard_preserved'), True)}
             stopped = {'schema': 'cec-a4-recovery-stopped-replay-v1', 'status': 'PASS', 'run_id': run_id,
                 'mode': 'cec', 'validators': 4, 'height': 1, 'verified_signed_full_replay': True}
@@ -672,6 +673,15 @@ class ExportContractTests(unittest.TestCase):
                 'checkpointed_payment_independently_owned', 'owned_values_match', 'seed_recovery_guard_preserved'), True)}
         native = {'schema': 'cec-a4-successor-recovery-native-result-v1', 'status': 'PASS',
             'tx_id_hex': 'a'*64, 'stages': {'fresh_encrypted_secret_backup_rescan': stage}}
+        def observation(at, state):
+            return {'observed_ns': at, 'child': {'exit_code': 0, 'reaped': True, 'identity_absent': True},
+                'receipt_fetched_from_validator': True, 'native_proof_and_receipt_verified': True,
+                'result': {'tx_id_hex': 'a'*64, 'state': state, 'receipt_independently_verified': True,
+                    'checkpoint_height_verified': height}}
+        native['stages'].update(publication_before_disconnect=observation(10, 'FINAL_NOT_YET_SPENDABLE'),
+            sender_after_publication_closed={'observed_ns': 20, 'child': {'exit_code': 0, 'reaped': True, 'identity_absent': True}},
+            receipt_after_sender_disappearance=observation(30, 'FINAL_NOT_YET_SPENDABLE'),
+            checkpoint_inclusion_after_sender_disappearance=observation(40, 'CHECKPOINTED'))
         raw = X.encoded(native); path = case / 'a4-recovery/result.json'
         path.write_bytes(raw); path.chmod(0o600)
         identity = {'schema': 'cec-a4-recovery-identity-v1', 'kind': 'real_wallet', 'mode': 'cec',
@@ -730,6 +740,22 @@ class ExportContractTests(unittest.TestCase):
                 X.recovery_scan_inputs(args[0], args[1], args[2], changed, 2)
             with self.assertRaisesRegex(X.Refused, 'RECOVERY_CASE_SCOPE'):
                 X.recovery_scan_inputs(args[0], args[1].parent/'concurrent-a4-recovery-05', args[2], args[3], 2)
+
+    def test_recovery_scanner_requires_exact_authenticated_inclusion_after_closed_sender(self):
+        changes = [lambda n:n['stages'].pop('checkpoint_inclusion_after_sender_disappearance'),
+            lambda n:n['stages']['checkpoint_inclusion_after_sender_disappearance']['result'].update(state='FINAL_NOT_YET_SPENDABLE'),
+            lambda n:n['stages']['checkpoint_inclusion_after_sender_disappearance']['result'].update(tx_id_hex='b'*64),
+            lambda n:n['stages']['checkpoint_inclusion_after_sender_disappearance']['result'].update(receipt_independently_verified=False),
+            lambda n:n['stages']['checkpoint_inclusion_after_sender_disappearance']['result'].update(checkpoint_height_verified=3),
+            lambda n:n['stages']['checkpoint_inclusion_after_sender_disappearance'].update(observed_ns=25),
+            lambda n:n['stages']['sender_after_publication_closed']['child'].update(identity_absent=False)]
+        for index,change in enumerate(changes):
+            with self.subTest(index=index),tempfile.TemporaryDirectory(dir=X.ROOT/'.local') as tmp:
+                args=self.recovery_fixture(Path(tmp));native=args[2]['a4_recovery'];change(native)
+                raw=X.encoded(native);(args[1]/'a4-recovery/result.json').write_bytes(raw)
+                args[3]['input_sha256']['recovery_native_result']=X.sha(raw)
+                with self.assertRaisesRegex(X.Refused,'RECOVERY_CHECKPOINT_INCLUSION_SCANNER_BINDING'):
+                    X.recovery_scan_inputs(*args)
 
     def test_w07_uses_complete_single_declared_wallet_group(self):
         roster = [f's{i:02}' for i in range(7)] + [f'r{i:02}' for i in range(7)]

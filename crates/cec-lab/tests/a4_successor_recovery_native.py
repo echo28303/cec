@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import signal
 import stat
+import time
 
 SELF = "crates/cec-lab/tests/a4_successor_recovery_native.py"
 HELPER = "crates/cec-lab/examples/a4_successor_wallet_recovery.rs"
@@ -202,9 +203,10 @@ class NativeRecoverySession:
         if live:
             self.S.daemons_live(self.run, self.items)
 
-    def until(self, seconds):
+    def until(self, seconds, *, final=False):
         need(type(seconds) is int and 1 <= seconds <= 120, "RECOVERY_STAGE_BUDGET")
-        return min(self.work_deadline, self.S.now_ns() + seconds*NS)
+        return min(self.S.PLAN["work_deadline_ns"] if final else self.work_deadline,
+                   self.S.now_ns() + seconds*NS)
 
     def config(self, name, role):
         raw = self.reference(self.declaration[name + "_config"], MAX_JSON)
@@ -251,7 +253,43 @@ class NativeRecoverySession:
              and value.get("receipt_independently_verified") is True
              and type(value.get("checkpoint_height_verified")) is int, "RECOVERY_INDEPENDENT_RECEIPT")
         return {"result": value, "child": identity, "observed_ns": self.S.now_ns(),
-                "receipt_fetched_from_validator": True, "native_proof_and_receipt_verified": True}
+                "receipt_fetched_from_validator": True, "native_proof_and_receipt_verified": True,
+                "final_receipt_only": value["state"] == "FINAL_NOT_YET_SPENDABLE"}
+
+    def checkpoint_after_sender(self, config, tx, first, until):
+        """Await ordinary node availability relay, within second receipt's budget.
+
+        Every observation uses the production wallet's authenticated replay and
+        exact-payment receive path. History height or an API status alone cannot
+        satisfy inclusion. The owned sender remains closed throughout.
+        """
+        need(self.sender["record"].get("reaped") is True
+             and self.sender["record"].get("identity_absent") is True,
+             "RECOVERY_CHECKPOINT_SENDER_NOT_CLOSED")
+        attempts = self.result["stages"]["checkpoint_inclusion_attempts"] = []
+        observation = first
+        with self.S.deadline_scope(until):
+            for index in range(19):
+                self.continuity()
+                value = observation["result"]
+                need(value.get("tx_id_hex") == tx
+                     and value.get("receipt_independently_verified") is True
+                     and value.get("state") in ("CHECKPOINTED", "FINAL_NOT_YET_SPENDABLE")
+                     and type(value.get("checkpoint_height_verified")) is int
+                     and 1 <= value["checkpoint_height_verified"] <= 4096,
+                     "RECOVERY_CHECKPOINT_OBSERVATION")
+                attempts.append(observation)
+                self.S.new_file(self.directory / f"checkpoint-observation-{index:02}.json",
+                                self.S.encoded(observation, MAX_JSON))
+                if value["state"] == "CHECKPOINTED":
+                    return observation
+                need(index < 18 and self.S.now_ns() < until,
+                     "RECOVERY_CHECKPOINT_INCLUSION_NOT_OBSERVED")
+                time.sleep(min(5, self.S.remaining(5)))
+                need(self.S.now_ns() < until, "RECOVERY_CHECKPOINT_INCLUSION_NOT_OBSERVED")
+                observation = self.receive(config, tx,
+                    f"a4-recovery-checkpoint-receive-{index+1:02}", until)
+        raise Failure("RECOVERY_CHECKPOINT_INCLUSION_NOT_OBSERVED")
 
     def execute(self):
         try:
@@ -289,11 +327,21 @@ class NativeRecoverySession:
                      "outcome": "NORMAL_EXIT"}, "RECOVERY_SENDER_DISCONNECT_ACK")
                 identity = self.terminal(self.sender, until)
             self.result["stages"]["sender_after_publication_closed"] = {"child": identity, "observed_ns": self.S.now_ns()}
-            self.result["stages"]["receipt_after_sender_disappearance"] = self.receive(second_config, tx,
-                "a4-recovery-second-receive", self.until(90))
+            # The second real receipt and subsequent inclusion observations
+            # share one fixed 90s stage, not an added native case allowance.
+            until = self.until(90)
+            second = self.receive(second_config, tx, "a4-recovery-second-receive", until)
+            self.result["stages"]["receipt_after_sender_disappearance"] = second
             self.result["tx_id_hex"] = tx
             self.result["recipient_config"] = str(second_config)
-            self.result["status"] = "SENDER_RECEIPT_PASS_BACKUP_NOT_RUN"
+            self.result["status"] = "SENDER_RECEIPT_PASS_CHECKPOINT_NOT_OBSERVED_BACKUP_NOT_RUN"
+            self.S.new_file(self.directory / "receipt-before-checkpoint.json",
+                            self.S.encoded(self.result, MAX_JSON))
+            self.result["stages"]["checkpoint_inclusion_after_sender_disappearance"] = \
+                self.checkpoint_after_sender(second_config, tx, second, until)
+            self.result["tx_id_hex"] = tx
+            self.result["recipient_config"] = str(second_config)
+            self.result["status"] = "SENDER_RECEIPT_CHECKPOINT_PASS_BACKUP_NOT_RUN"
             self.continuity()
             return self.result
         except BaseException:
@@ -304,12 +352,17 @@ class NativeRecoverySession:
         """Called before begin_cleanup, after common actual signed replay/stop."""
         need(not self.failed and not self.completed and self.result.get("tx_id_hex"), "RECOVERY_BACKUP_ORDER")
         self.continuity(live=False)
+        included = self.result["stages"]["checkpoint_inclusion_after_sender_disappearance"]["result"]
+        need(included.get("tx_id_hex") == self.result["tx_id_hex"]
+             and included.get("state") == "CHECKPOINTED"
+             and included.get("receipt_independently_verified") is True,
+             "RECOVERY_BACKUP_REQUIRES_CHECKPOINT_INCLUSION")
         need(all(i["record"].get("reaped") and i["record"].get("identity_absent") for i in self.items),
              "RECOVERY_NATIVE_NOT_STOPPED")
         need(type(replay) is dict and replay.get("status") == "PASS" and replay.get("validators") == 4
              and replay.get("verified", {}).get("status") == "VERIFIED_SIGNED_FULL_REPLAY"
              and type(replay.get("height")) is int and 1 <= replay["height"] <= 4096, "RECOVERY_FULL_SIGNED_REPLAY")
-        need(replay["height"] >= self.result["stages"]["receipt_after_sender_disappearance"]["result"]["checkpoint_height_verified"],
+        need(replay["height"] >= self.result["stages"]["checkpoint_inclusion_after_sender_disappearance"]["result"]["checkpoint_height_verified"],
              "RECOVERY_SIGNED_PREFIX_BELOW_WALLET_OBSERVATION")
         relative = Path(replay["evidence"])
         need(not relative.is_absolute() and ".." not in relative.parts, "RECOVERY_REPLAY_PATH")
@@ -334,7 +387,9 @@ class NativeRecoverySession:
                "disconnect_timeout_seconds": None}
         job_path = directory / "job.json"
         self.S.new_file(job_path, self.S.encoded(job, MAX_JSON))
-        until = self.until(90)
+        # Offline backup uses the existing common final-collection reserve;
+        # live driver work cannot consume or extend this fixed 90s allowance.
+        until = self.until(90, final=True)
         before = len(self.S.OWNED)
         with self.S.deadline_scope(until):
             # Offline helper: ordinary host command with its frozen image hash.

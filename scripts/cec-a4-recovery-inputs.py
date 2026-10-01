@@ -171,33 +171,42 @@ def bind(authority_path,run_path,manifest_sha,base_plan_path,output):
 def projection(native,replay):
     need(native.get("schema")=="cec-a4-successor-recovery-native-result-v1" and native.get("status")=="PASS"
         and digest(native.get("tx_id_hex")),"RECOVERY_NATIVE_RESULT")
-    stages=native["stages"];first=stages["publication_before_disconnect"];closed=stages["sender_after_publication_closed"]
-    second=stages["receipt_after_sender_disappearance"];backup=stages["fresh_encrypted_secret_backup_rescan"]
+    stages=native.get("stages")
+    need(type(stages) is dict and "checkpoint_inclusion_after_sender_disappearance" in stages,
+        "RECOVERY_CHECKPOINT_STAGE_REQUIRED")
+    first=stages["publication_before_disconnect"];closed=stages["sender_after_publication_closed"]
+    second=stages["receipt_after_sender_disappearance"];included=stages["checkpoint_inclusion_after_sender_disappearance"];backup=stages["fresh_encrypted_secret_backup_rescan"]
     tx=native["tx_id_hex"]
     admitted=stages["actual_sender_pending_unknown"]
     need(admitted["state"]=="PENDING_UNKNOWN" and admitted["tx_id_hex"]==tx
         and admitted["admission_reported"] is True and admitted["retry_exact_bytes"] is True
-        and all(type(s["observed_ns"]) is int and s["observed_ns"]>=0 for s in (first,closed,second))
-        and first["observed_ns"]<closed["observed_ns"]<second["observed_ns"],"RECOVERY_OBSERVED_DISCONNECT_ORDER")
-    for stage in (first,second):
+        and all(type(s["observed_ns"]) is int and s["observed_ns"]>=0 for s in (first,closed,second,included))
+        and first["observed_ns"]<closed["observed_ns"]<second["observed_ns"]<=included["observed_ns"],"RECOVERY_OBSERVED_DISCONNECT_ORDER")
+    for stage in (first,second,included):
         need(stage["result"]["tx_id_hex"]==tx and stage["result"]["receipt_independently_verified"] is True
             and stage["receipt_fetched_from_validator"] is True and stage["native_proof_and_receipt_verified"] is True
             and stage["child"]["reaped"] is True and stage["child"]["identity_absent"] is True and stage["child"]["exit_code"]==0,
             "RECOVERY_INDEPENDENT_RECEIPT_STAGE")
+    need(included["result"].get("state")=="CHECKPOINTED"
+        and type(included["result"].get("checkpoint_height_verified")) is int
+        and 1<=included["result"]["checkpoint_height_verified"]<=4096
+        and included["result"]["checkpoint_height_verified"]>=second["result"]["checkpoint_height_verified"],
+        "RECOVERY_EXACT_PAYMENT_CHECKPOINT_INCLUSION")
     need(closed["child"]["reaped"] is True and closed["child"]["identity_absent"] is True and closed["child"]["exit_code"]==0,
         "RECOVERY_OWNED_SENDER_REAPED")
     need(replay.get("status")=="PASS" and replay.get("validators")==4
         and replay.get("verified",{}).get("status")=="VERIFIED_SIGNED_FULL_REPLAY"
         and type(replay.get("height")) is int and 1<=replay["height"]<=4096
         and type(second["result"]["checkpoint_height_verified"]) is int
-        and replay["height"]>=second["result"]["checkpoint_height_verified"]
+        and replay["height"]>=included["result"]["checkpoint_height_verified"]
         and backup["verified_height"]==replay["height"] and backup["tx_id_hex"]==tx and backup["outcome"]=="PASS"
         and backup["backup_mode"]=="0600" and backup["backup_plaintext_exported"] is False
         and all(backup[k] is True for k in ("fresh_wallet_directory","full_history_from_trusted_genesis",
             "checkpointed_payment_independently_owned","owned_values_match","seed_recovery_guard_preserved")),"RECOVERY_FULL_BACKUP_REPLAY_JOIN")
     return {"schema":"cec-a4-recovery-public-result-v1","status":"PASS","mode":"cec","tx_id_hex":tx,
         "verified_height":replay["height"],"actual_pending_unknown":True,"sender_reaped_after_publication":True,
-        "independent_receipt_after_sender_disappearance":True,"fresh_encrypted_backup_full_scan":True,
+        "independent_receipt_after_sender_disappearance":True,
+        "authenticated_checkpoint_inclusion_after_sender_disappearance":True,"fresh_encrypted_backup_full_scan":True,
         "owned_values_match":True,"seed_recovery_guard_preserved":True,"backup_mode":"0600",
         "performance_population":False,"resource_measurements":"NOT_RUN_FOR_THIS_CASE"}
 

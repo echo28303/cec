@@ -6,7 +6,7 @@ use cec_core::{
     certificate::Vote,
     wire::{Frame, Phase},
 };
-use cec_wallet::{CommandTimings, PaymentRequest, Wallet, WalletTimings};
+use cec_wallet::{CommandTimings, PaymentRequest, Wallet, WalletError, WalletTimings};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -342,6 +342,77 @@ fn funded(wallet: &Wallet, spendable: u128, pending: u128) -> Result<()> {
             && balance.final_not_yet_spendable == 0
             && balance.guarded == 0,
         "EXACT_DECLARED_FUNDING",
+    )
+}
+
+fn exact_pending(wallet: &Wallet, tx: &[u8; 32], payment: &[u8]) -> Result<()> {
+    require(
+        wallet.pending_ids().collect::<Vec<_>>() == vec![*tx]
+            && wallet.retry(tx).map_err(|_| "PENDING_RETRY")?.tx_id() == tx
+            && wallet.retry(tx).map_err(|_| "PENDING_RETRY")?.bytes() == payment,
+        "EXACT_SINGLE_PENDING_INTENT",
+    )
+}
+fn require_insufficient<T>(result: cec_wallet::Result<T>) -> Result<()> {
+    require(
+        matches!(result, Err(WalletError::Insufficient)),
+        "LOCKED_INPUT_RESELECTION_MUST_BE_INSUFFICIENT",
+    )
+}
+fn unresolved_restore_oracle(
+    sender: &Wallet,
+    wallet_path: &Path,
+    keyring: &Path,
+    directory: &Path,
+    replay: &VerifiedReplay,
+    crypto: &cec_crypto::NativeCrypto,
+    request: &PaymentRequest,
+    tx: &[u8; 32],
+    payment: &[u8],
+) -> Result<Value> {
+    // Existing W09 is exactly one original 100-unit input. Signed scan plus
+    // zero spendable/100 pending and exact single intent establish its full lock.
+    exact_pending(sender, tx, payment)?;
+    funded(sender, 0, 100)?;
+    let original_journal = read(&wallet_path.join("wallet.age"), MAX_FORK_JOURNAL)?;
+    let original_head = read(&keyring.join("current-head"), 256)?;
+    create_private_directory(directory)?;
+    let restored = fork_sender(sender, keyring, directory)?;
+    exact_pending(&restored, tx, payment)?;
+    drop(restored);
+    let restored_path = directory.join("fork-wallet");
+    let restored_keys = directory.join("fork-keyring");
+    let mut restored =
+        Wallet::open(&restored_path, &restored_keys).map_err(|_| "PENDING_RESTORED_REOPEN")?;
+    exact_pending(&restored, tx, payment)?;
+    restored
+        .scan(crypto, replay)
+        .map_err(|_| "PENDING_RESTORED_SIGNED_SCAN")?;
+    exact_pending(&restored, tx, payment)?;
+    funded(&restored, 0, 100)?;
+    // Authenticated scan legitimately persists. Record after it, before the
+    // production selection probe; never compare against the pre-scan head.
+    let restored_journal = read(&restored_path.join("wallet.age"), MAX_FORK_JOURNAL)?;
+    let restored_head = read(&restored_keys.join("current-head"), 256)?;
+    require_insufficient(restored.prepare_payment(crypto, request))?;
+    exact_pending(&restored, tx, payment)?;
+    funded(&restored, 0, 100)?;
+    exact_pending(sender, tx, payment)?;
+    funded(sender, 0, 100)?;
+    require(
+        read(&restored_path.join("wallet.age"), MAX_FORK_JOURNAL)? == restored_journal
+            && read(&restored_keys.join("current-head"), 256)? == restored_head
+            && read(&wallet_path.join("wallet.age"), MAX_FORK_JOURNAL)? == original_journal
+            && read(&keyring.join("current-head"), 256)? == original_head,
+        "PENDING_RESELECTION_CHANGED_JOURNAL_OR_HEAD",
+    )?;
+    Ok(
+        json!({"schema":"cec-a5-w09-pending-restore-oracle-v1","state":"PASS","tx_id_hex":hex::encode(tx),
+        "post_remote_journal_restored":true,"same_owner_wrapping_identity":true,
+        "restored_reopened":true,"restored_exact_retry":true,"restored_pending_intent":true,
+        "restored_full_original_input_locks":true,"restored_signed_history_scan":true,
+        "restored_zero_spendable_full_pending":true,"reselection_refused_insufficient":true,
+        "original_and_restored_journals_unchanged":true}),
     )
 }
 
@@ -1065,8 +1136,33 @@ fn verify_replay(run: &Path, history: &Path, height: u64, output: &Path) -> Resu
                         retained_operation == committed.is_none(),
                         "SIGNED_SCAN_OPERATION_RETENTION",
                     )?;
+                    let pending_restore = if manifest["mode"] == "cec" && committed_change.is_none()
+                    {
+                        let address = receiver.receiver().map_err(|_| "PENDING_PROBE_RECIPIENT")?;
+                        let request =
+                            PaymentRequest::from_address(&address, &ledger.context().network, 1)
+                                .map_err(|_| "PENDING_PROBE_REQUEST")?;
+                        let directory = output
+                            .parent()
+                            .ok_or("PENDING_RESTORE_SCOPE")?
+                            .join(format!("{group_name}-{branch_name}-pending-restore"));
+                        unresolved_restore_oracle(
+                            &sender,
+                            &wallet_path,
+                            &keyring_path,
+                            &directory,
+                            &replay,
+                            &genesis.crypto(),
+                            &request,
+                            &tx,
+                            &payment_raw,
+                        )?
+                    } else {
+                        json!({"schema":"cec-a5-w09-pending-restore-oracle-v1", "state":"NOT_APPLICABLE",
+                            "tx_id_hex":hex::encode(tx)})
+                    };
                     wallet_value = Some(
-                        json!({"recipient_declared_value_matches":true,"sender_value_consistent_with_signed_state":true,"recipient_spendable_again":committed.is_some(),"pending_journal_retained_before_scan":true,"signed_history_scan":true,"unresolved_input_still_locked":committed_change.is_none(),"verified_conflict":committed_change.is_some() && committed.is_none(),"retained_noncheckpointed_operation":retained_operation}),
+                        json!({"pending_restore_oracle":pending_restore,"recipient_declared_value_matches":true,"sender_value_consistent_with_signed_state":true,"recipient_spendable_again":committed.is_some(),"pending_journal_retained_before_scan":true,"signed_history_scan":true,"unresolved_input_still_locked":committed_change.is_none(),"verified_conflict":committed_change.is_some() && committed.is_none(),"retained_noncheckpointed_operation":retained_operation}),
                     );
                 }
                 branches.push(json!({"branch":branch["branch"],"tx_id_hex":branch["tx_id_hex"],
@@ -1101,6 +1197,40 @@ fn verify_replay(run: &Path, history: &Path, height: u64, output: &Path) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_reselection_requires_exact_insufficient_error() {
+        assert!(require_insufficient::<()>(Err(WalletError::Insufficient)).is_ok());
+        for result in [
+            Ok(()),
+            Err(WalletError::NotSynchronized),
+            Err(WalletError::History),
+            Err(WalletError::UnknownOperation),
+        ] {
+            assert!(require_insufficient(result).is_err());
+        }
+    }
+    #[test]
+    fn exact_pending_refuses_empty_intent_after_actual_journal_restore() {
+        let root =
+            std::env::temp_dir().join(format!("cec-w09-pending-guard-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let fixture = root.join("fixture");
+        create_private_directory(&fixture).unwrap();
+        let keys = root.join("keyring");
+        let original = Wallet::create(
+            &root.join("wallet"),
+            &keys,
+            [1; 32],
+            cec_crypto::reference_profile_id(),
+        )
+        .unwrap();
+        let restored = fork_sender(&original, &keys, &fixture).unwrap();
+        assert!(exact_pending(&restored, &[0; 32], b"public missing retry guard").is_err());
+        assert!(exact_pending(&original, &[0; 32], b"public missing retry guard").is_err());
+        drop(restored);
+        drop(original);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn malicious_sender_fork_retains_original_and_exact_encrypted_journal() {
         let root = std::env::temp_dir().join(format!(

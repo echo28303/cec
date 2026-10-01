@@ -81,6 +81,13 @@ W06_READINESS_SCOPE = {'workload_id': 'W06',
     'purpose': 'READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION',
     'modes': ['bft-control', 'cec'], 'kind': 'consensus_only',
     'maximum_initializations': 4, 'performance_population': False}
+PRIVACY_PLAN_SCHEMA = 'cec-namespace-a4-privacy-memo-preparation-plan-v1'
+PRIVACY_REFS = REFS | {'privacy_authority','privacy_declaration','privacy_source_delivery'}
+PRIVACY_STATE = 'APPROVED_BUILD_FOR_A4_PRIVACY_MEMO_NATIVE'
+PRIVACY_SCOPE = {'workload_id':'A4_PRIVACY_MEMO','declaration_schema':'cec-a4-privacy-memo-native-v1','modes':['cec'],'kind':'real_wallet','maximum_initializations':1,'actual_payments':1,'case':'a4-privacy-memo-01','performance_population':False,'test_images':[{'role':'privacy_wallet_lib_test','source':'crates/cec-wallet/src/private_output_tests.rs'}]}
+PRIVACY_CONTROLLER = 'crates/cec-lab/tests/a4_successor_privacy_native.py'
+PRIVACY_HELPER_ROLE = 'privacy_wallet_lib_test'
+
 RECOVERY_PLAN_SCHEMA = 'cec-namespace-a4-recovery-preparation-plan-v1'
 RECOVERY_REFS = REFS | {'recovery_authority', 'recovery_declaration'}
 RECOVERY_STATE = 'APPROVED_BUILD_FOR_A4_SUCCESSOR_RECOVERY'
@@ -93,7 +100,7 @@ RECOVERY_SCOPE = {'workload_id': 'NET_TESTS_RECOVERY',
 N02_READINESS_STATE = 'APPROVED_BUILD_FOR_N02_SUCCESSOR_READINESS'
 N02_READINESS_SCOPE = {'workload_id': 'N02',
     'workload_schema': 'cec-ironwood-n02-positive-namespace-benchmark-v1',
-    'modes': ['cec'], 'kind': 'real_wallet', 'maximum_initializations': 3,
+    'modes': ['cec'], 'kind': 'real_wallet', 'maximum_initializations': 6,
     'performance_population': False,
     'test_images': [
         {'role': 'n02_test_only_malformed_pressure',
@@ -336,8 +343,45 @@ def owner_source_view(p):
     return module, binding, reference
 
 
+def readiness_source_view(p, reference):
+    purpose = {READINESS_PLAN_SCHEMA: 'W05', W06_PLAN_SCHEMA: 'W06', W09_PLAN_SCHEMA: 'W09', POSITIVE_PLAN_SCHEMA: 'N02'}.get(p.get('schema'))
+    need(purpose is not None, 'READINESS_SOURCE_DELIVERY_SCOPE')
+    binding = parsed(ReadsBound(reference))
+    expected_schema = ('cec-n02-readiness-source-view-binding-v1' if purpose == 'N02'
+                       else 'cec-w05-w06-w09-readiness-source-view-binding-v1')
+    need(binding.get('schema') == expected_schema
+         and binding.get('purpose') == purpose, 'READINESS_SOURCE_DELIVERY_PURPOSE')
+    need(binding.get('issuer') == p['references']['freeze_adoption']
+         and binding.get('source_commit') == p['source_commit']
+         and binding.get('source_sha256', {}).get('scripts/cec-namespace-benchmark-prepare.py') == p['self_sha256']
+         and binding['source_sha256'].get('scripts/ironwood-concurrent-namespace.py') == p['controller_sha256'],
+         'READINESS_SOURCE_DELIVERY_PLAN_JOIN')
+    adoption = parsed(ReadsBound(binding['issuer']))
+    need(adoption.get('route') == p['references']['freeze_route'], 'READINESS_SOURCE_DELIVERY_ROUTE_JOIN')
+    module = source_view_wrapper(binding, reference)
+    return module, binding, reference
+
+
 def preparation_source_view(p):
     """Recovery delivery is explicit and joined to the existing native adoption."""
+    readiness_reference = p.get('references', {}).get('readiness_source_delivery')
+    if readiness_reference is not None:
+        need('recovery_source_delivery' not in p['references'], 'READINESS_SOURCE_DELIVERY_SCOPE')
+        return readiness_source_view(p, readiness_reference)
+    privacy_reference = p.get('references', {}).get('privacy_source_delivery')
+    if privacy_reference is not None:
+        need(is_privacy(p), 'PRIVACY_SOURCE_DELIVERY_SCOPE')
+        binding = parsed(ReadsBound(privacy_reference))
+        need(binding.get('schema') == 'cec-a4-privacy-memo-source-view-binding-v1'
+             and binding.get('purpose') == 'A4_PRIVACY_MEMO'
+             and binding.get('issuer') == p['references']['freeze_adoption']
+             and binding.get('source_commit') == p['source_commit']
+             and binding.get('source_sha256', {}).get('scripts/cec-namespace-benchmark-prepare.py') == p['self_sha256']
+             and binding['source_sha256'].get('scripts/ironwood-concurrent-namespace.py') == p['controller_sha256'],
+             'PRIVACY_SOURCE_DELIVERY_PLAN_JOIN')
+        adoption = parsed(ReadsBound(binding['issuer']))
+        need(adoption.get('route') == p['references']['freeze_route'], 'PRIVACY_SOURCE_DELIVERY_ROUTE_JOIN')
+        return source_view_wrapper(binding, privacy_reference), binding, privacy_reference
     reference = p.get('references', {}).get('recovery_source_delivery')
     if reference is None:
         return owner_source_view(p)
@@ -560,7 +604,7 @@ def plan_shape(p):
                             VALIDATION_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA,
                             READINESS_PLAN_SCHEMA, W09_PLAN_SCHEMA,
                             W06_PLAN_SCHEMA, A5_MEASURED_PLAN_SCHEMA, OWNER_MEASURED_PLAN_SCHEMA,
-                            RECOVERY_PLAN_SCHEMA), 'PLAN_SCHEMA')
+                            RECOVERY_PLAN_SCHEMA, PRIVACY_PLAN_SCHEMA), 'PLAN_SCHEMA')
         need(p['execution'] in ('concurrent', 'sequential') and p['kind'] in ('real_wallet', 'consensus_only')
              and (p['execution'] != 'sequential' or p['kind'] == 'real_wallet'), 'EXECUTION_KIND')
         need(p['mode'] in ('cec', 'bft-control'), 'MODE')
@@ -586,7 +630,7 @@ def plan_shape(p):
     need(dest != run.parent and dest.name not in ('runs', 'bin') and out.suffix == '.json', 'OUTPUT_SCOPE')
     selected_refs = (POSITIVE_REFS if positive else W08_REFS if selected_w08 else
                      W09_REFS if is_w09(p) else W06_REFS if is_w06(p) else
-                     RECOVERY_REFS if is_recovery(p) else REFS)
+                     PRIVACY_REFS if is_privacy(p) else RECOVERY_REFS if is_recovery(p) else REFS)
     if validation:
         if is_readiness(p):
             need(p['execution'] == 'concurrent' and p['kind'] == 'consensus_only'
@@ -603,6 +647,9 @@ def plan_shape(p):
         elif is_w06_readiness(p):
             need(p['execution'] == 'concurrent' and p['kind'] == W06_READINESS_SCOPE['kind']
                  and p['mode'] in W06_READINESS_SCOPE['modes'], 'W06_READINESS_SCOPE')
+        elif is_privacy(p):
+            need(p['name'] == 'a4-privacy-memo-01' and p['execution'] == 'concurrent'
+                 and p['kind'] == 'real_wallet' and p['mode'] == 'cec', 'PRIVACY_FIXED_CASE_SCOPE')
         elif is_recovery(p):
             need(p['execution'] == 'concurrent' and p['kind'] == RECOVERY_SCOPE['kind']
                  and p['mode'] == 'cec', 'RECOVERY_SCOPE')
@@ -617,6 +664,8 @@ def plan_shape(p):
         selected_refs = selected_refs | VALIDATION_REFS
     if is_recovery(p) and 'recovery_source_delivery' in p['references']:
         selected_refs = selected_refs | {'recovery_source_delivery'}
+    if (is_readiness(p) or is_w06_readiness(p) or is_w09_readiness(p) or is_n02_readiness(p)) and 'readiness_source_delivery' in p['references']:
+        selected_refs = selected_refs | {'readiness_source_delivery'}
     fields(p['references'], selected_refs)
     for key, v in p['references'].items():
         fields(v, {'path', 'sha256'})
@@ -624,6 +673,8 @@ def plan_shape(p):
             under(v['path'], SUPPORT / 'evidence')
         elif validation and key == 'freeze_producer':
             need(v['path'] == str(ROOT / VALIDATION_PUBLISHER), 'VALIDATION_PUBLISHER_PATH')
+        elif is_privacy(p) and key in ('workload', 'privacy_declaration'):
+            under(v['path'], run / 'evidence')
         elif is_recovery(p) and key in ('workload', 'recovery_declaration'):
             under(v['path'], run / 'evidence')
         else:
@@ -639,7 +690,7 @@ def is_validation(p):
     return p.get('schema') in (VALIDATION_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA,
                                READINESS_PLAN_SCHEMA, POSITIVE_PLAN_SCHEMA, W09_PLAN_SCHEMA,
                                W06_PLAN_SCHEMA, A5_MEASURED_PLAN_SCHEMA, OWNER_MEASURED_PLAN_SCHEMA,
-                               RECOVERY_PLAN_SCHEMA)
+                               RECOVERY_PLAN_SCHEMA, PRIVACY_PLAN_SCHEMA)
 
 
 def is_readiness(p):
@@ -678,6 +729,9 @@ def w06_purpose(p):
 def is_a5_measured(p):
     return p.get('schema') in (A5_MEASURED_PLAN_SCHEMA, OWNER_MEASURED_PLAN_SCHEMA)
 
+
+def is_privacy(p):
+    return p.get('schema') == PRIVACY_PLAN_SCHEMA
 
 def is_recovery(p):
     return p.get('schema') == RECOVERY_PLAN_SCHEMA
@@ -813,23 +867,24 @@ def validation_publication(p, build, driver, network, refs):
                       N02_READINESS_STATE if n02_readiness else
                       W09_READINESS_STATE if is_w09_readiness(p) else
                       W06_READINESS_STATE if is_w06_readiness(p) else
-                      RECOVERY_STATE if is_recovery(p) else
+                      PRIVACY_STATE if is_privacy(p) else RECOVERY_STATE if is_recovery(p) else
                       A5_MEASURED_STATE if is_a5_measured(p) else
                       'APPROVED_BUILD_FOR_TWO_FRESH_SMOKES')
     expected_scope = (READINESS_SCOPE if readiness else
                       N02_READINESS_SCOPE if n02_readiness else
                       W09_READINESS_SCOPE if is_w09_readiness(p) else
                       W06_READINESS_SCOPE if is_w06_readiness(p) else
-                      RECOVERY_SCOPE if is_recovery(p) else
+                      PRIVACY_SCOPE if is_privacy(p) else RECOVERY_SCOPE if is_recovery(p) else
                       A5_MEASURED_SCOPE if is_a5_measured(p) else None)
-    scope_key = ('recovery_scope' if is_recovery(p) else
+    scope_key = ('privacy_scope' if is_privacy(p) else 'recovery_scope' if is_recovery(p) else
                  'campaign_scope' if is_a5_measured(p) else
                  'readiness_scope' if expected_scope is not None else None)
     need(adoption.get('schema') == 'cec-current-source-artifact-adoption-v1'
          and adoption.get('state') == expected_state
          and adoption.get('native') == 'NOT_RUN' and adoption.get('requirements_promoted') == [],
          'VALIDATION_ARTIFACT_ADOPTION')
-    scope_keys = {'readiness_scope', 'recovery_scope', 'campaign_scope'}
+    scope_keys = {'readiness_scope', 'recovery_scope', 'privacy_scope', 'campaign_scope'}
+    need(not is_n02_readiness(p) or type(adoption.get('readiness_scope', {}).get('maximum_initializations')) is int, 'VALIDATION_READINESS_ADOPTION_SCOPE')
     need((adoption.get(scope_key) == expected_scope
           and not (scope_keys - {scope_key}) & set(adoption)
           if scope_key is not None else not scope_keys & set(adoption)),
@@ -863,6 +918,10 @@ def validation_publication(p, build, driver, network, refs):
              and workload.get('purpose') ==
                  'FUTURE_MEASURED_POPULATION_NOT_AUTHORIZED_IN_THIS_GOAL',
              'W06_MEASURED_WORKLOAD_SELECTION')
+    if is_privacy(p):
+        declaration = parsed(refs['privacy_declaration'])
+        need(declaration.get('schema') == PRIVACY_SCOPE['declaration_schema']
+             and declaration.get('case') == 'a4-privacy-memo-01', 'PRIVACY_DECLARATION_SELECTION')
     if is_recovery(p):
         declaration = parsed(refs['recovery_declaration'])
         need(declaration.get('schema') == RECOVERY_SCOPE['declaration_schema'],
@@ -1245,6 +1304,8 @@ def runtime_deadline_profile(p):
         return 'n02-positive'
     if is_w09(p):
         return 'w09'
+    if is_privacy(p):
+        return 'privacy-memo'
     if is_recovery(p):
         return 'recovery'
     if is_w06_readiness(p):
@@ -1261,7 +1322,7 @@ def runtime_deadline_profile(p):
 
 def runtime_max_seconds(p):
     return {'ordinary':1250, 'n02-positive':900, 'w09':900,
-            'recovery':600, 'w06-readiness':600, 'w06-measured':1250}[runtime_deadline_profile(p)]
+            'recovery':600, 'privacy-memo':600, 'w06-readiness':600, 'w06-measured':1250}[runtime_deadline_profile(p)]
 
 
 def command(p, dest, input_raw, bench_raw):
@@ -1313,13 +1374,14 @@ def execute(plan_path, pin):
                 path, pin, info, proof, inside=inside)
         if p['schema'] == POSITIVE_PLAN_SCHEMA:
             reads.allow_positive_inputs()
-        elif p['schema'] == RECOVERY_PLAN_SCHEMA:
+        elif p['schema'] in (RECOVERY_PLAN_SCHEMA, PRIVACY_PLAN_SCHEMA):
             reads.allow_recovery_inputs()
+            if is_privacy(p): reads.maximum_total = 2*1024**3 + READ_INPUT_TOTAL_MAX
         need(not os.path.lexists(dest) and not os.path.lexists(output), 'FRESH_OUTPUT_REQUIRED')
         reads.read(Path(__file__).resolve(), 512*1024, p['self_sha256'])
         refs = {k: reads.read(path(v['path']), 4*1024**2, v['sha256'],
-                              private=is_recovery(p)
-                                  and k in ('workload', 'recovery_declaration'))
+                              private=(is_recovery(p) and k in ('workload', 'recovery_declaration')
+                                  or is_privacy(p) and k in ('workload', 'privacy_declaration')))
                 for k, v in p['references'].items()}
         build, driver, network, workload, init_plan = [parsed(refs[k]) for k in
             ('build_freeze', 'driver_freeze', 'network_freeze', 'workload', 'initializer_plan')]
@@ -1341,12 +1403,15 @@ def execute(plan_path, pin):
         w09 = K.successor_module(K.W09_CONTROLLER, build['source_files']) if is_w09(p) else None
         w06 = K.successor_module(W06_CONTROLLER, build['source_files']) if is_w06(p) else None
         recovery = K.successor_module(RECOVERY_CONTROLLER, build['source_files']) if is_recovery(p) else None
+        privacy = K.successor_module(PRIVACY_CONTROLLER, build['source_files']) if is_privacy(p) else None
         if w09 is not None:
             B.validate_driver_build(driver); schedule = w09.validate_workload(workload)
         elif w06 is not None:
             B.validate_driver_build(driver)
             w06.workload(workload, allow_measured=is_w06_measured(p))
             schedule = {'schema': 'cec-concurrent-load-plan-v3'}
+        elif privacy is not None:
+            B.validate_driver_build(driver); schedule = B.validate_workload(workload)
         elif recovery is not None:
             B.validate_driver_build(driver); schedule = B.validate_workload(workload)
         elif p['execution'] in ('sequential', POSITIVE_EXECUTION):
@@ -1447,6 +1512,34 @@ def execute(plan_path, pin):
                             qualified_freezes, B, run_view, purpose=w06_purpose(p))
                     need(authority_value['source_commit'] == p['source_commit'] == manifest['code_commit'],
                          'W06_AUTHORITY_RUN_SOURCE_JOIN')
+                if privacy is not None:
+                    declaration = privacy.shape(parsed(refs['privacy_declaration']))
+                    authority_value = parsed(refs['privacy_authority'])
+                    need(declaration['authority'] == p['references']['privacy_authority']
+                         and declaration['run_id'] == p['run_id']
+                         and declaration['manifest_sha256'] == p['manifest_sha256']
+                         and declaration['wallet_binary_sha256'] == manifest['binaries']['wallet']['sha256'],
+                         'PRIVACY_DECLARATION_RUN_BINDING')
+                    for key in ('sender_config', 'recipient_config'):
+                        reference = declaration[key]; config_path = under(reference['path'], run)
+                        need(manifest['immutable_files_sha256'].get(str(config_path.relative_to(run))) == reference['sha256'],
+                             'PRIVACY_CONFIG_IMMUTABLE_BINDING')
+                        reads.read(config_path, 65536, reference['sha256'], private=True)
+                    request = declaration['payment_request']
+                    request_path = under(request['path'], run / 'evidence/privacy-memo-inputs', True)
+                    request_value = parsed(reads.read(request_path, 65536, request['sha256'], private=True))
+                    need(type(request_value) is dict and set(request_value) == {'address','amount'}
+                         and type(request_value['address']) is str and request_value['amount'] == 40,
+                         'PRIVACY_FIXED_REQUEST')
+                    paths = privacy.validate_authority(authority_value,
+                        {'input': {'build_freeze': p['references']['build_freeze']}}, qualified_freezes, B)
+                    need(authority_value['source_commit'] == p['source_commit'] == manifest['code_commit'],
+                         'PRIVACY_AUTHORITY_RUN_SOURCE_JOIN')
+                    role = authority_value['roles'][PRIVACY_HELPER_ROLE]
+                    create(run / 'bin' / PRIVACY_HELPER_ROLE,
+                           reads.read(paths[PRIVACY_HELPER_ROLE], 2*1024**3, role['sha256']), 0o500)
+                    privacy.validate_authority(authority_value,
+                        {'input': {'build_freeze': p['references']['build_freeze']}}, qualified_freezes, B, run_view)
                 if recovery is not None:
                     declaration = recovery.shape(parsed(refs['recovery_declaration']))
                     authority_value = parsed(refs['recovery_authority'])
@@ -1524,6 +1617,8 @@ def execute(plan_path, pin):
             if w06 is not None:
                 bench.update(schema=K.W06_SCHEMA, workload_id='W06',
                              w06_authority=p['references']['w06_authority'])
+            if privacy is not None:
+                bench.update(schema=K.PRIVACY_SCHEMA, workload_id='A4_PRIVACY_MEMO', a4_privacy=declaration)
             if recovery is not None:
                 bench.update(schema=K.RECOVERY_SCHEMA, workload_id='NET_TESTS_RECOVERY',
                              a4_recovery=declaration)
