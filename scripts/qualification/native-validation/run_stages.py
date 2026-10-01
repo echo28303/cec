@@ -37,9 +37,14 @@ def run_process_group(command,cwd,timeout):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     B.add_common_arguments(parser)
+    parser.add_argument('--emit-only',action='store_true',
+                        help='write exact commands, then exit before launching services')
     args=parser.parse_args()
     B.configure_arguments(args)
     route=B.load_route()
+    v2=route['schema']==B.ROUTE_V2
+    B.need(not v2 or args.emit_only,'FORMAL_SOURCE_VIEW_EMIT_ONLY_REQUIRED')
+    B.need(args.emit_only or 'INVOCATION_ID' not in os.environ,'DO_NOT_NEST_CEC_SERVICE')
     source=B.source_check(route)
     producer=B.ref(Path(B.__file__).resolve(strict=True))
     stage_root=Path(route['stage_evidence_root'])
@@ -49,18 +54,16 @@ def main():
         and st.st_uid==os.getuid() and stat.S_IMODE(st.st_mode)==0o700,
         'PRIVATE_STAGE_EVIDENCE_ROOT')
 
-    evidence_runner=B.R/'scripts/evidence.py'
-    commands={name:['/usr/bin/python3','-B',str(evidence_runner),'--label',
-        str((stage_root/name).relative_to(B.S)),'--timeout',str(B.TIMEOUT[name]+60),
-        '--',*B.receipt_argv(name)] for name in B.STAGES}
+    commands=B.stage_commands(route)
     command_manifest=B.EVIDENCE/'STAGE-COMMANDS.json'
-    with command_manifest.open('x') as stream:
-        json.dump({'producer':producer,'source':source,'commands':commands},
-                  stream,indent=2,sort_keys=True)
-        stream.write('\n')
-        stream.flush()
-        os.fsync(stream.fileno())
-    command_manifest.chmod(0o400)
+    value=(B.command_manifest(route,source,producer,B.ref(Path(__file__).resolve(strict=True)))
+           if v2 else {'producer':producer,'source':source,'commands':commands})
+    result=B.write_new(command_manifest,value)
+    B.need(B.source_check(route)==source,'SOURCE_DRIFT_DURING_STAGE_MANIFEST')
+    if args.emit_only:
+        print(json.dumps({'manifest':result,'state':'COMMANDS_EMITTED_NOT_EXECUTED',
+                          'stage_count':len(commands)}),flush=True)
+        return 0
 
     for name,command in commands.items():
         B.need(B.ref(Path(B.__file__).resolve(strict=True))==producer,'BUILD_RECIPE_CHANGED')

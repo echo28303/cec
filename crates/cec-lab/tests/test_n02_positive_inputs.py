@@ -23,7 +23,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 CONTROLLER = ROOT / "crates/cec-lab/tests/ironwood_n02_native.py"
-CONTROLLER_SHA256 = "a2ea4dee5e1b4d8a7cc834bdb17a94c8d417ac3630e911965e71114bd34de1a1"
+CONTROLLER_SHA256 = "cf12e7df912c5fef1e240d280db4c220c3bced587988f7e15b81623cf3a8f00f"
 SIDECAR = Path("/media/echo/WD4TB1/privacy_coin/cec-support/evidence/"
                "n02-helper-image-provenance-20260920/"
                "N02-HELPER-IMAGE-SIDECAR.candidate.json")
@@ -70,7 +70,9 @@ class PublicRun:
             "config_hash_hex": "40" * 32, "profile_id_hex": "50" * 32,
             "engine_genesis_sha256": "60" * 32, "mode": "cec",
             "immutable_files_sha256": {"generated-public.json": "70" * 32},
-            "validators": [{"operator_id": f"v00{index}"} for index in range(4)],
+            "validators": [{"operator_id": f"v00{index}",
+                            "engine_node_id": str(index + 1) * 40}
+                           for index in range(4)],
             "binaries": {name: {"file": "bin/" + name, "sha256": pin}
                          for name, pin in hashes.items()}}
         self.rows = []
@@ -260,8 +262,8 @@ class PositiveInputs(unittest.TestCase):
         generated = {"schema": "cec-lab-generated-v0", "mode": "cec",
             "network_id_hex": "8c" * 32, "genesis_root_hex": "8e" * 32,
             "validators": [{"operator_id": f"v00{index}",
-                "libp2p_peer_id": "12D3KooW" + chr(65 + index) * 44,
-                "engine_node_id": str(index + 1) * 40} for index in range(4)]}
+                "libp2p_peer_id": "12D3KooW" + chr(65 + index) * 44}
+                for index in range(4)]}
         holders, net_fds = {}, {}
         PublicLaunch.identities = {}
         for index, role in enumerate(I.TOPOLOGY_ROLES):
@@ -316,6 +318,9 @@ class PositiveInputs(unittest.TestCase):
                          result["contract"]["helper"]["plan_sha256"])
         self.assertEqual(result["contract"]["target"]["address"],
                          "/ip4/172.28.99.3/tcp/32769")
+        self.assertNotIn("engine_node_id", self.generated["validators"][1])
+        self.assertEqual(result["contract"]["target"]["engine_node_id"],
+                         self.run.manifest["validators"][1]["engine_node_id"])
         self.assertEqual(result["contract"]["context"]["network_hex"],
                          self.generated["network_id_hex"])
         self.assertEqual(result["contract"]["resources"],

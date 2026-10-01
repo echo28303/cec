@@ -8,11 +8,14 @@ after it exits. No global swap, service-manager or host configuration is changed
 from __future__ import annotations
 
 import argparse
+import hashlib
+import math
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import uuid
@@ -20,6 +23,342 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 ENVIRONMENT = ('PATH', 'LANG', 'LC_ALL', 'CARGO_BUILD_JOBS', 'RAYON_NUM_THREADS',
     'PROPTEST_RNG_SEED', 'GOMAXPROCS', 'CEC_LEDGER_VECTOR_DIR', 'CEC_LAB_REPOSITORY')
+CANONICAL_REPO = Path('/media/echo/WD4TB1/privacy_coin/cec')
+OWNER_BINDING_V2 = 'cec-owner-direct-measurement-operational-binding-v2'
+FORMAL_VIEW_SCHEMA = 'cec-formal-qualification-source-view-binding-v1'
+FORMAL_VIEW_FIELDS = frozenset(('schema', 'state', 'purpose', 'issuer', 'source_commit',
+    'source_tree', 'source_count', 'source_sha256', 'source_map_sha256',
+    'operational_source_archive', 'operational_source_view'))
+OWNER_BINDING_FIELDS = frozenset(('schema', 'state', 'source_commit', 'source_tree',
+    'source_sha256', 'changed_paths', 'current_operational_tests', 'requirements_promoted',
+    'owner_authority', 'parent_campaign', 'historical_route', 'historical_adoption',
+    'historical_qualification', 'failed_slot_01', 'original_typed_authorities',
+    'compiled_base', 'operational_source_archive', 'publisher', 'operational_output',
+    'operational_source_view'))
+
+
+# This optional v2 extension authenticates host root-owned origins before the
+# PrivateUsers service maps them to overflowuid. It grants no generic UID alias.
+SYSTEM_TOOL_ORIGINS_SCHEMA = 'cec-source-view-system-tool-origins-v1'
+SYSTEM_TOOLS = {
+    'python': ('/usr/bin/python3.12', 'e50d468e8b0adfb05733f5b87b3cff34829c4a8c1aea50c865aa8bdfe4bb150f'),
+    'unshare': ('/usr/bin/unshare', 'a23c8863860669003dc4660039fe642f5795c8c2195898ebc5d01afa1ac3d11c'),
+    'ip': ('/usr/bin/ip', 'ea200fcc3a7bf723a8e0e2a21ceb3805324812fef36f6ba0552362a9a9e65f92'),
+    'ethtool': ('/usr/sbin/ethtool', '745d414944b7e40a8d6fc611c595786ab1f6b09be3b5d31e8f2f0ad9bf2ac568'),
+    'time': ('/usr/bin/time', '3b11dec50514a8473e9f6efa7a34d584d0657538c09988f61b72d38ad4991a10'),
+}
+SYSTEM_TOOL_IDENTITY_FIELDS = {'path', 'sha256', 'device', 'inode', 'mode',
+                              'uid', 'nlink', 'bytes', 'mtime_ns', 'ctime_ns'}
+HOST_UID_MAP = [[0, 0, 4294967295]]
+
+
+def source_view_uid_map():
+    raw = Path('/proc/self/uid_map').read_bytes()
+    require(0 < len(raw) <= 4096, 'SOURCE_VIEW_UID_MAP_BOUND')
+    rows = []
+    for line in raw.decode('ascii').splitlines():
+        require(re.fullmatch(r'\s*[0-9]{1,10}\s+[0-9]{1,10}\s+[0-9]{1,10}\s*', line)
+                is not None, 'SOURCE_VIEW_UID_MAP_ENCODING')
+        row = [int(item) for item in line.split()]
+        require(all(0 <= item <= 4294967295 for item in row) and row[2] > 0,
+                'SOURCE_VIEW_UID_MAP_RANGE')
+        rows.append(row)
+    return rows
+
+
+def system_tool_identity(path, pin, info):
+    return {'path': str(path), 'sha256': pin, 'device': info.st_dev,
+            'inode': info.st_ino, 'mode': info.st_mode, 'uid': info.st_uid,
+            'nlink': info.st_nlink, 'bytes': info.st_size,
+            'mtime_ns': info.st_mtime_ns, 'ctime_ns': info.st_ctime_ns}
+
+
+def system_tool_mapping(proof, *, inside):
+    require(type(proof) is dict and set(proof) == {'schema', 'host_uid_map',
+            'host_owner_uid', 'tools'} and proof['schema'] == SYSTEM_TOOL_ORIGINS_SCHEMA
+            and type(proof['host_uid_map']) is list and len(proof['host_uid_map']) == 1
+            and type(proof['host_uid_map'][0]) is list
+            and all(type(item) is int for item in proof['host_uid_map'][0])
+            and proof['host_uid_map'] == HOST_UID_MAP
+            and type(proof['host_owner_uid']) is int
+            and 0 < proof['host_owner_uid'] < 4294967295
+            and proof['host_owner_uid'] == os.getuid() == os.geteuid(),
+            'SOURCE_VIEW_TOOL_PROOF')
+    # Only the measured owner-only identity map is admitted. Multiple ranges,
+    # remapped owners, and mappings that expose host root fail closed.
+    if inside:
+        require(source_view_uid_map() == [[os.getuid(), os.getuid(), 1]],
+                'SOURCE_VIEW_TOOL_UID_MAP')
+        raw = Path('/proc/sys/kernel/overflowuid').read_bytes()
+        require(re.fullmatch(rb'[0-9]{1,10}\n?', raw) is not None,
+                'SOURCE_VIEW_TOOL_OVERFLOW_UID')
+        uid = int(raw)
+        require(0 < uid < 4294967295 and uid != os.getuid(),
+                'SOURCE_VIEW_TOOL_OVERFLOW_UID')
+        return uid
+    require(source_view_uid_map() == HOST_UID_MAP, 'SOURCE_VIEW_TOOL_HOST_NAMESPACE')
+    return 0
+
+
+def validate_system_tool_identity(path, pin, info, proof, *, inside):
+    uid = system_tool_mapping(proof, inside=inside)
+    require(type(proof['tools']) is dict and set(proof['tools']) == set(SYSTEM_TOOLS),
+            'SOURCE_VIEW_TOOL_CENSUS')
+    names = [name for name, pair in SYSTEM_TOOLS.items() if pair == (str(path), pin)]
+    require(len(names) == 1 and Path(path).is_absolute()
+            and Path(path).resolve(strict=True) == Path(path), 'SOURCE_VIEW_TOOL_NAME')
+    name = names[0]; record = proof['tools'][name]
+    require(type(record) is dict and set(record) == SYSTEM_TOOL_IDENTITY_FIELDS
+            and record['path'] == str(path) and record['sha256'] == pin
+            and all(type(record[key]) is int and record[key] >= 0 for key in
+                    SYSTEM_TOOL_IDENTITY_FIELDS - {'path', 'sha256'})
+            and record['uid'] == 0 and record['mode'] == stat.S_IFREG | 0o755
+            and 0 < record['bytes'] <= 16 * 1024**2
+            and record['nlink'] in ((1, 2) if name == 'time' else (1,)),
+            'SOURCE_VIEW_TOOL_ORIGIN')
+    current = system_tool_identity(path, pin, info)
+    require(info.st_uid == uid and {**current, 'uid': 0} == record,
+            'SOURCE_VIEW_TOOL_IDENTITY')
+    return True
+
+
+def validate_system_tool_origins(proof, *, inside=False):
+    system_tool_mapping(proof, inside=inside)
+    for name, (origin, pin) in SYSTEM_TOOLS.items():
+        path = Path(origin)
+        require(path.resolve(strict=True) == path, 'SOURCE_VIEW_TOOL_NAME')
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            before = os.fstat(fd)
+            validate_system_tool_identity(path, pin, before, proof, inside=inside)
+            raw = bytearray()
+            while len(raw) <= 16 * 1024**2:
+                chunk = os.read(fd, min(65536, 16 * 1024**2 + 1 - len(raw)))
+                if not chunk:
+                    break
+                raw.extend(chunk)
+            require(len(raw) == before.st_size and raw.startswith(b'\x7fELF')
+                    and hashlib.sha256(raw).hexdigest() == pin,
+                    'SOURCE_VIEW_TOOL_PIN')
+            require(system_tool_identity(path, pin, before)
+                    == system_tool_identity(path, pin, os.fstat(fd))
+                    == system_tool_identity(path, pin, path.stat()),
+                    'SOURCE_VIEW_TOOL_CHANGED')
+        finally:
+            os.close(fd)
+    return proof
+
+
+def collect_system_tool_origins():
+    # Private binding creators call this only from the reviewed selected wrapper.
+    require(source_view_uid_map() == HOST_UID_MAP, 'SOURCE_VIEW_TOOL_HOST_NAMESPACE')
+    proof = {'schema': SYSTEM_TOOL_ORIGINS_SCHEMA, 'host_uid_map': HOST_UID_MAP,
+             'host_owner_uid': os.getuid(), 'tools': {}}
+    for name, (origin, pin) in SYSTEM_TOOLS.items():
+        proof['tools'][name] = system_tool_identity(origin, pin, Path(origin).stat())
+    return validate_system_tool_origins(proof)
+
+
+def source_view_file(path, maximum, expected=None):
+    require(path.is_absolute() and path.resolve(strict=True) == path, 'SOURCE_VIEW_PATH')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        before = os.fstat(fd)
+        require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+                and before.st_nlink == 1 and 0 <= before.st_size <= maximum,
+                'SOURCE_VIEW_FILE')
+        chunks, remaining = [], maximum + 1
+        while remaining:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk); remaining -= len(chunk)
+        raw = b''.join(chunks)
+        def identity(v):
+            return (v.st_dev, v.st_ino, v.st_mode, v.st_uid, v.st_nlink,
+                    v.st_size, v.st_mtime_ns, v.st_ctime_ns)
+        require(len(raw) == before.st_size and identity(before) == identity(os.fstat(fd))
+                == identity(path.stat()), 'SOURCE_VIEW_CHANGED')
+        require(expected is None or (re.fullmatch('[0-9a-f]{64}', expected) is not None
+                and hashlib.sha256(raw).hexdigest() == expected), 'SOURCE_VIEW_PIN')
+        return raw
+    finally:
+        os.close(fd)
+
+
+def source_view_json(raw):
+    def pairs(items):
+        value = {}
+        for key, item in items:
+            require(key not in value, 'SOURCE_VIEW_JSON_DUPLICATE')
+            value[key] = item
+        return value
+    def constant(_value):
+        raise ValueError('SOURCE_VIEW_JSON_NONFINITE')
+    def floating(value):
+        number = float(value)
+        require(math.isfinite(number), 'SOURCE_VIEW_JSON_NONFINITE')
+        return number
+    try:
+        return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant,
+                          parse_float=floating)
+    except RecursionError:
+        raise ValueError('SOURCE_VIEW_JSON_DEPTH') from None
+
+
+def validate_formal_source_view_authority(binding, support):
+    require(type(binding) is dict and set(binding) == FORMAL_VIEW_FIELDS
+            and binding['schema'] == FORMAL_VIEW_SCHEMA
+            and binding['state'] == 'REVIEWED_FORMAL_QUALIFICATION_SOURCE_ONLY'
+            and binding['purpose'] == 'fixed-nineteen-stage-public-qualification',
+            'SOURCE_VIEW_FORMAL_SCHEMA')
+    sources = binding['source_sha256']
+    require(type(sources) is dict and type(binding['source_count']) is int
+            and binding['source_count'] == len(sources) == 622,
+            'SOURCE_VIEW_FORMAL_CENSUS')
+    canonical = (json.dumps(sources, sort_keys=True, indent=2, allow_nan=False) + '\n').encode()
+    require(type(binding['source_map_sha256']) is str
+            and re.fullmatch('[0-9a-f]{64}', binding['source_map_sha256']) is not None
+            and hashlib.sha256(canonical).hexdigest() == binding['source_map_sha256'],
+            'SOURCE_VIEW_FORMAL_MAP_PIN')
+    issuer = binding['issuer']
+    require(type(issuer) is dict and set(issuer) == {'path', 'sha256'}
+            and type(issuer['path']) is str and type(issuer['sha256']) is str
+            and re.fullmatch('[0-9a-f]{64}', issuer['sha256']) is not None
+            and Path(issuer['path']).is_relative_to(support), 'SOURCE_VIEW_FORMAL_ISSUER_REF')
+    review = source_view_json(source_view_file(Path(issuer['path']), 4 * 1024**2, issuer['sha256']))
+    # Same current-source review contract used by the qualification route. The
+    # issuer's two review statements must bind this exact current identity;
+    # they do not assert that formal qualification or native execution passed.
+    require(type(review) is dict and review.get('schema') == 'cec-current-source-review-v1'
+            and review.get('scope') == 'SOURCE_QUALIFICATION_ONLY'
+            and review.get('source_commit') == binding['source_commit']
+            and review.get('source_tree') == binding['source_tree']
+            and review.get('source_map_sha256') == binding['source_map_sha256']
+            and all(type(review.get(key)) is str and review[key].startswith('PASS:')
+                    for key in ('review_result', 'primary_review')),
+            'SOURCE_VIEW_FORMAL_ISSUER_JOIN')
+    view = binding['operational_source_view']
+    require(type(view) is dict and 'system_tool_origins' in view,
+            'SOURCE_VIEW_FORMAL_TOOL_PROOF_REQUIRED')
+
+
+def validate_source_view(reference, expected, *, inside=False):
+    """A closed source-only view; state stays at its original canonical inode."""
+    state = CANONICAL_REPO / '.local'
+    require(ROOT == CANONICAL_REPO, 'SOURCE_VIEW_WRAPPER_LOCATION')
+    support = CANONICAL_REPO.parent / 'cec-support' / 'evidence'
+    require(type(reference) in (str, Path) or isinstance(reference, Path), 'SOURCE_VIEW_BINDING_PATH')
+    require(type(expected) is str and re.fullmatch('[0-9a-f]{64}', expected) is not None,
+            'SOURCE_VIEW_BINDING_PIN')
+    reference = Path(reference)
+    require(reference.is_relative_to(state) or reference.is_relative_to(support),
+            'SOURCE_VIEW_BINDING_SCOPE')
+    binding = source_view_json(source_view_file(reference, 4 * 1024**2, expected))
+    if type(binding) is dict and binding.get('schema') == FORMAL_VIEW_SCHEMA:
+        validate_formal_source_view_authority(binding, support)
+    else:
+        require(type(binding) is dict and set(binding) == OWNER_BINDING_FIELDS
+                and binding['schema'] == OWNER_BINDING_V2
+                and binding['state'] == 'REVIEWED_OPERATIONAL_MEASUREMENT_ONLY'
+                and binding['requirements_promoted'] == [], 'SOURCE_VIEW_BINDING_SCHEMA')
+    view = binding['operational_source_view']
+    require(type(view) is dict and set(view) == {'canonical_repo', 'state_directory',
+            'source_checkout', 'source_checkout_identity', 'state_directory_identity'} |
+            ({'system_tool_origins'} if 'system_tool_origins' in view else set()),
+            'SOURCE_VIEW_FIELDS')
+    if 'system_tool_origins' in view:
+        validate_system_tool_origins(view['system_tool_origins'], inside=inside)
+    require(view['canonical_repo'] == str(CANONICAL_REPO)
+            and view['state_directory'] == str(state), 'SOURCE_VIEW_FIXED_PATHS')
+    require(type(view['source_checkout']) is str, 'SOURCE_VIEW_CHECKOUT_PATH')
+    checkout = Path(view['source_checkout'])
+    owner_root = state / 'a4-a5-successor-20260930'
+    require(checkout.is_absolute() and checkout.resolve(strict=True) == checkout
+            and checkout.is_relative_to(owner_root) and checkout != owner_root,
+            'SOURCE_VIEW_CHECKOUT_SCOPE')
+    for directory, pin in ((checkout, view['source_checkout_identity']),
+                           (state, view['state_directory_identity'])):
+        info = directory.stat()
+        require(type(pin) is dict and set(pin) == {'device', 'inode'}
+                and all(type(pin[k]) is int and pin[k] >= 0 for k in pin)
+                and stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_mode & 0o077 == 0
+                and (info.st_dev, info.st_ino) == (pin['device'], pin['inode']),
+                'SOURCE_VIEW_DIRECTORY_IDENTITY')
+    require(checkout.stat().st_mode & 0o222 == 0
+            and (checkout / '.git').is_dir() and not (checkout / '.git').is_symlink()
+            and (checkout / '.local').is_dir() and not (checkout / '.local').is_symlink(),
+            'SOURCE_VIEW_STANDALONE_CHECKOUT')
+    require(not (checkout / '.git/commondir').exists()
+            and not (checkout / '.git/objects/info/alternates').exists(),
+            'SOURCE_VIEW_NO_SHARED_GIT')
+    if not inside:
+        require(not any((checkout / '.local').iterdir()), 'SOURCE_VIEW_EMPTY_STATE_MOUNTPOINT')
+    if inside:
+        require((CANONICAL_REPO.stat().st_dev, CANONICAL_REPO.stat().st_ino)
+                == (checkout.stat().st_dev, checkout.stat().st_ino),
+                'SOURCE_VIEW_CANONICAL_INODE')
+    require(type(binding['source_commit']) is str and type(binding['source_tree']) is str
+            and re.fullmatch('[0-9a-f]{40}', binding['source_commit']) is not None
+            and re.fullmatch('[0-9a-f]{40}', binding['source_tree']) is not None,
+            'SOURCE_VIEW_COMMIT_SHAPE')
+    sources = binding['source_sha256']
+    require(type(sources) is dict and len(sources) == 622, 'SOURCE_VIEW_FULL_CENSUS')
+    total = 0
+    for name, pin in sources.items():
+        require(type(name) is str and not name.startswith(('/', '.local/', '.git/'))
+                and all(part not in ('', '.', '..') for part in name.split('/')),
+                'SOURCE_VIEW_SOURCE_NAME')
+        require(type(pin) is str and re.fullmatch('[0-9a-f]{64}', pin) is not None,
+                'SOURCE_VIEW_SOURCE_PIN')
+        source = checkout / name
+        # Preserve Git's executable bit while removing all write/other access.
+        require(source.stat().st_mode & 0o777 in (0o400, 0o500), 'SOURCE_VIEW_IMMUTABLE_SOURCE')
+        parent = source.parent
+        while parent != checkout:
+            info = parent.stat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                    and info.st_mode & 0o777 == 0o500, 'SOURCE_VIEW_IMMUTABLE_PARENT')
+            parent = parent.parent
+        total += len(source_view_file(source, 8 * 1024**2, pin))
+        require(total <= 64 * 1024**2, 'SOURCE_VIEW_TOTAL_BOUND')
+    git_env = {'PATH': os.defpath, 'LANG': 'C.UTF-8', 'GIT_OPTIONAL_LOCKS': '0'}
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=checkout,
+                                       env=git_env, timeout=15)
+    require(git('rev-parse', 'HEAD').decode().strip() == binding['source_commit']
+            and git('rev-parse', 'HEAD^{tree}').decode().strip() == binding['source_tree'],
+            'SOURCE_VIEW_COMMIT_TREE')
+    common = Path(git('rev-parse', '--git-common-dir').decode().strip())
+    common = common if common.is_absolute() else checkout / common
+    require(common.resolve(strict=True) == checkout / '.git', 'SOURCE_VIEW_STANDALONE_GIT')
+    names = git('ls-files', '-z').decode().rstrip('\0').split('\0')
+    require(len(names) == 622 and set(names) == set(sources)
+            and not git('diff', '--name-only', 'HEAD', '--').strip(),
+            'SOURCE_VIEW_CLEAN_TRACKED_SOURCE')
+    archive = binding['operational_source_archive']
+    require(type(archive) is dict and set(archive) in ({'path', 'sha256'},
+            {'path', 'sha256', 'bytes'})
+            and type(archive['path']) is str and type(archive['sha256']) is str
+            and re.fullmatch('[0-9a-f]{64}', archive['sha256']) is not None
+            and ('bytes' not in archive or type(archive['bytes']) is int)
+            and Path(archive['path']).is_relative_to(state),
+            'SOURCE_VIEW_ARCHIVE_SCOPE')
+    raw_archive = source_view_file(Path(archive['path']), 64 * 1024**2, archive['sha256'])
+    require(('bytes' not in archive or archive['bytes'] == len(raw_archive))
+            and hashlib.sha256(git('archive', '--format=tar', binding['source_commit'])).hexdigest()
+                == archive['sha256'], 'SOURCE_VIEW_COMMITTED_ARCHIVE')
+    require(hashlib.sha256(source_view_file(Path(__file__).resolve(), 512 * 1024)).hexdigest()
+            == sources['scripts/cec-ram-only.py'], 'SOURCE_VIEW_WRAPPER_SELF_PIN')
+    return binding
+
+
+def source_view_properties(binding):
+    view = binding['operational_source_view']
+    return ['--property=PrivateUsers=yes', '--property=PrivateMounts=yes',
+            '--property=BindReadOnlyPaths=' + view['source_checkout'] + ':' + view['canonical_repo'],
+            '--property=BindPaths=' + view['state_directory'] + ':' + view['state_directory']]
 
 
 def require(ok, code):
@@ -62,8 +401,15 @@ def main():
     parser.add_argument('--memory-gib', type=int, default=32)
     parser.add_argument('--cpus', default='2-3')
     parser.add_argument('--inside', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--source-view-binding', type=Path)
+    parser.add_argument('--source-view-binding-sha256')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    require((args.source_view_binding is None) == (args.source_view_binding_sha256 is None),
+            'SOURCE_VIEW_REFERENCE_PAIR')
+    binding = (validate_source_view(args.source_view_binding, args.source_view_binding_sha256,
+                                   inside=args.inside)
+               if args.source_view_binding is not None else None)
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     require(re.fullmatch('[a-z0-9][a-z0-9-]{0,47}', args.label) is not None, 'CEC_UNIT_LABEL')
     require(command and 1 <= args.timeout <= 7200 and 1 <= args.memory_gib <= 64,
@@ -116,15 +462,21 @@ def main():
         '--property=RuntimeMaxSec=' + str(args.timeout), '--property=TimeoutStopSec=10',
         '--property=KillMode=control-group']
     argv.extend('--setenv=' + name for name in ENVIRONMENT if name in os.environ)
+    if binding is not None:
+        argv += source_view_properties(binding)
+    source_view_argv = (['--source-view-binding', str(args.source_view_binding),
+                        '--source-view-binding-sha256', args.source_view_binding_sha256]
+                       if binding is not None else [])
     argv += [sys.executable, '-B', str(Path(__file__).resolve()), '--inside', '--label', label,
         '--timeout', str(args.timeout), '--memory-gib', str(args.memory_gib),
-        '--cpus', args.cpus, '--', *command]
+        '--cpus', args.cpus, *source_view_argv, '--', *command]
     return subprocess.run(argv, cwd=ROOT, check=False).returncode
 
 
 if __name__ == '__main__':
     try:
         raise SystemExit(main())
-    except (OSError, ValueError, IndexError):
+    except (OSError, ValueError, IndexError, TypeError, KeyError, RecursionError,
+            subprocess.SubprocessError):
         print('CEC_RAM_ONLY_GUARD_FAILED', file=sys.stderr)
         raise SystemExit(1)

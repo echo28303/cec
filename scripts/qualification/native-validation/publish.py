@@ -415,7 +415,10 @@ def load_producer(route_value: dict, producer_raw: bytes):
         external_manifest_sha256=route_value['external_manifest']['sha256'],
         guard_candidate=route_value['guard_candidate']['path'],
         guard_candidate_sha256=route_value['guard_candidate']['sha256'],
-        cargo=route_value['toolchain']['cargo'])
+        cargo=route_value['toolchain']['cargo'],
+        **({'source_view_binding':route_value['source_view']['path'],
+            'source_view_binding_sha256':route_value['source_view']['sha256']}
+           if route_value['schema']=='cec-w07-w08-successor-route-v2' else {}))
     need(B.load_route() == route_value, 'ROUTE_VALUE_JOIN')
     return B
 
@@ -462,11 +465,14 @@ def main(argv=None):
     validate_independent_review(review_value, adoption, route, route_ref, producer_ref)
     qpath = B.STAGE_EVIDENCE / 'QUALIFICATION.json'
     qualification = load_ref(adoption['qualification'], qpath)
-    need(qualification['schema'] == 'cec-w07-w08-direct-qualification-v1'
-         and qualification['source_commit'] == route['source_commit']
-         and qualification['route_sha256'] == B.ROUTE_SHA256
-         and set(qualification['stage_records']) == set(B.STAGES)
-         and len(B.STAGES) == 19, 'FULL_QUALIFICATION_GRAPH')
+    if route['schema'] == 'cec-w07-w08-successor-route-v2':
+        B.validate_qualification(route, qualification, source, B.ref(producer_path))
+    else:
+        need(qualification['schema'] == 'cec-w07-w08-direct-qualification-v1'
+             and qualification['source_commit'] == route['source_commit']
+             and qualification['route_sha256'] == B.ROUTE_SHA256
+             and set(qualification['stage_records']) == set(B.STAGES), 'FULL_QUALIFICATION_GRAPH')
+    need(len(B.STAGES) == 19, 'FULL_QUALIFICATION_GRAPH')
     stages = {name: B.validate_stage_receipt(route, name,
               qualification['stage_records'][name], source, B.ref(producer_path))
               for name in B.STAGES}
@@ -501,7 +507,9 @@ def main(argv=None):
         candidate = B.CANDIDATE_W07 if variant == 'W07' else B.CANDIDATE
         manifest_ref = adoption['bundles'][variant.lower()]['candidate']
         manifest = load_ref(manifest_ref, candidate / 'CANDIDATE-MANIFEST.json')
-        need(manifest['schema'] == 'cec-w07-w08-build-freeze-candidate-v1'
+        need(manifest['schema'] == ('cec-w07-w08-build-freeze-candidate-v2'
+             if route['schema'] == 'cec-w07-w08-successor-route-v2' else 'cec-w07-w08-build-freeze-candidate-v1')
+             and (route['schema'] != 'cec-w07-w08-successor-route-v2' or manifest.get('source_view') == route['source_view'])
              and manifest['state'] == B.STATE and manifest['bundle'] == variant
              and manifest['source_commit'] == route['source_commit']
              and manifest['source_tree'] == route['source_tree']
@@ -532,7 +540,9 @@ def main(argv=None):
             need(row['sha256'] == route['source_sha256'][leaf], 'SCRIPT_ORIGIN_JOIN')
             image_sources[role] = {'image': row}
         bundle_sources = B.bundle_sources(image_sources, variant)
-        need(origin_binding['schema'] == 'cec-w07-w08-origin-binding-v1'
+        need(origin_binding['schema'] == ('cec-w07-w08-origin-binding-v2'
+             if route['schema'] == 'cec-w07-w08-successor-route-v2' else 'cec-w07-w08-origin-binding-v1')
+             and (route['schema'] != 'cec-w07-w08-successor-route-v2' or origin_binding.get('source_view') == route['source_view'])
              and origin_binding['state'] == B.STATE and origin_binding['bundle'] == variant
              and origin_binding['source_commit'] == route['source_commit']
              and origin_binding['source_tree'] == route['source_tree']

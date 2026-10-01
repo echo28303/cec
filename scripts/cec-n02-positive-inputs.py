@@ -516,11 +516,19 @@ def build_positive_inputs(*, run, generated, benchmark, source_authority, topolo
          "N02_TIME_IMAGE_BINDING")
     by_name = {row.get("operator_id"): row for row in generated.get("validators", [])
                if type(row) is dict}
+    native_by_name = {row.get("operator_id"): row
+                      for row in run.manifest.get("validators", [])
+                      if type(row) is dict}
     need(generated.get("schema") == "cec-lab-generated-v0"
          and generated.get("mode") == run.manifest.get("mode") == "cec"
          and set(by_name) == set(ROLES) and digest(generated.get("network_id_hex"))
          and digest(generated.get("genesis_root_hex")),
          "N02_GENERATED_ROSTER")
+    need(set(native_by_name) == set(ROLES)
+         and all(type(row.get("engine_node_id")) is str
+                 and re.fullmatch(r"[0-9a-f]{40}", row["engine_node_id"]) is not None
+                 for row in native_by_name.values()),
+         "N02_NATIVE_ROSTER")
     validate_invalid_proof_artifacts(authority, generated, run)
     target_address = isolated_target(topology["routes"], run)
     helper_root = Path(run.path) / "evidence" / "native-n02"
@@ -544,7 +552,7 @@ def build_positive_inputs(*, run, generated, benchmark, source_authority, topolo
             "unit": unit},
         "sender": {"operator_id": "v003", "peer_id": by_name["v003"]["libp2p_peer_id"]},
         "target": {"operator_id": "v001", "peer_id": by_name["v001"]["libp2p_peer_id"],
-            "engine_node_id": by_name["v001"]["engine_node_id"],
+            "engine_node_id": native_by_name["v001"]["engine_node_id"],
             "address": target_address,
             "expected_netns_inode": topology["holders"]["v001"]["namespace"]["net"],
             "expected_userns_inode": user_inode,

@@ -46,6 +46,10 @@ class StubTermination(Exception):
     pass
 
 
+class PositiveBuilderFailure(Exception):
+    pass
+
+
 class FakeAccounting:
     def __init__(self, events, rows=None):
         self.events = events
@@ -111,13 +115,14 @@ def exact_accounting_rows():
 
 
 class RuntimeHarness:
-    def __init__(self, directory, *, execute_error=None,
+    def __init__(self, directory, *, execute_error=None, builder_error=None,
                  affinity_restore_error=None, holder_stop_error=None,
                  owned_close_incomplete=False):
         self.root = Path(directory)
         self.events = []
         self.state = {"lease_released": False}
         self.execute_error = execute_error
+        self.builder_error = builder_error
         self.affinity_restore_error = affinity_restore_error
         self.holder_stop_error = holder_stop_error
         self.owned_close_incomplete = owned_close_incomplete
@@ -364,10 +369,14 @@ class RuntimeHarness:
         self.T = types.SimpleNamespace(Client=Client)
 
         class Builder:
+            Failure = PositiveBuilderFailure
+
             @staticmethod
             def build_positive_inputs(**kwargs):
                 harness.events.append("builder.build")
                 harness.builder_kwargs = kwargs
+                if harness.builder_error is not None:
+                    raise harness.builder_error
                 return {"helper_launch": harness.helper, "contract": {"fixture": True},
                         "runtime": {"schema": "fixture-runtime"}}
 
@@ -458,6 +467,16 @@ class PositiveRuntimeIntegrationTests(unittest.TestCase):
                         harness.events.index("result.final.write"))
         self.assertLess(harness.events.index("session.close"),
                         harness.events.index("lease.exit"))
+
+    def test_positive_builder_fixed_failure_is_not_collapsed(self):
+        with tempfile.TemporaryDirectory(prefix="cec-positive-coordinator-") as directory:
+            harness = RuntimeHarness(
+                directory, builder_error=PositiveBuilderFailure("N02_NATIVE_ROSTER"))
+            self.assertEqual(harness.run(), 1)
+        final = harness.final_values[0]
+        self.assertEqual(final["status"], "FAIL")
+        self.assertEqual(final["failure_code"], "N02_NATIVE_ROSTER")
+        self.assertTrue(final["namespace_lease_released"])
 
     def test_primary_failure_survives_affinity_and_holder_close_failures(self):
         with tempfile.TemporaryDirectory(prefix="cec-positive-coordinator-") as directory:
@@ -633,7 +652,7 @@ class OrdinarySourceRegressionTests(unittest.TestCase):
                     if isinstance(item, ast.FunctionDef) and item.name == "execute")
         raw = ast.get_source_segment(source, node).encode()
         self.assertEqual(hashlib.sha256(raw).hexdigest(),
-                         "4826aa019eb3726aad20574c192d93469b5ecf9d3d91fa0983d8fab40cda31bf")
+                         "aff7b9b8fbfa3a050b3bb6979f11a1628c8ebf9b5f8d83778c4a376f5200caf2")
 
 
 if __name__ == "__main__":

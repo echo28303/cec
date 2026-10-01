@@ -208,6 +208,7 @@ class Reads:
     """Hold public inputs; recheck exact bytes and named inode before publication."""
     def __init__(self):
         self.rows = []
+        self.system_tool_validator = None
         self.total = 0
         self.maximum_total = READ_INPUT_TOTAL_MAX
 
@@ -228,10 +229,13 @@ class Reads:
             # Some installed system tools have a root-owned hard-link alias.
             # Only the exact named, pinned tool source may have that shape;
             # retained run files and copies always remain single-link files.
-            root_alias = (system_tool and not private and m.st_uid == 0
+            mapped_root = (system_tool and not private
+                           and self.system_tool_validator is not None
+                           and self.system_tool_validator(p, wanted, m))
+            root_alias = (mapped_root and m.st_nlink == 2) or (system_tool and not private and m.st_uid == 0
                           and not m.st_mode & 0o022 and m.st_nlink == 2
                           and any(p == Path(origin) and wanted == pin for origin, pin in TOOLS.values()))
-            need(stat.S_ISREG(m.st_mode) and m.st_uid in (0, os.getuid()) and (m.st_nlink == 1 or root_alias)
+            need(stat.S_ISREG(m.st_mode) and (m.st_uid in (0, os.getuid()) or mapped_root) and (m.st_nlink == 1 or root_alias)
                  and (not private or m.st_uid == os.getuid() and not m.st_mode & 0o077)
                  and 0 < m.st_size <= maximum, 'FILE_IDENTITY_BOUND')
             chunks = []
@@ -285,6 +289,68 @@ OWNER_MEASURED_PLAN_SCHEMA = 'cec-namespace-owner-measured-preparation-plan-v1'
 OWNER_MEASUREMENT_CHANGED_PATHS = frozenset({
     'scripts/ironwood-concurrent-namespace.py', 'scripts/cec-namespace-benchmark-prepare.py',
     'crates/cec-lab/tests/a5_malformed_native.py', 'crates/cec-lab/tests/a5_conflict_native.py'})
+OWNER_SOURCE_VIEW_CHANGED_PATHS = OWNER_MEASUREMENT_CHANGED_PATHS | frozenset({
+    'scripts/cec-ram-only.py', 'scripts/cec-n02-positive-inputs.py',
+    'crates/cec-lab/tests/ironwood_n02_native.py',
+    'crates/cec-lab/tests/test_n02_positive_inputs.py',
+    'crates/cec-lab/tests/test_positive_coordinator_integration.py',
+    'scripts/cec-bench-concurrent.py', 'scripts/cec-concurrent-export.py',
+    'crates/cec-lab/tests/ironwood_n02_positive_adapter.py'})
+OWNER_BINDING_V2 = 'cec-owner-direct-measurement-operational-binding-v2'
+
+
+def source_view_wrapper(binding, reference):
+    """Load the wrapper helper from the selected census, never an unpinned import."""
+    checkout = Path(binding['operational_source_view']['source_checkout'])
+    selected = checkout / 'scripts/cec-ram-only.py'
+    reader = Reads()
+    try:
+        raw = reader.read(selected, 512 * 1024,
+                          digest(binding['source_sha256']['scripts/cec-ram-only.py']))
+        reader.recheck()
+    finally:
+        reader.close()
+    module = types.ModuleType('cec_owner_source_view_wrapper')
+    # Source bytes come from the explicit selected checkout. Canonical filename
+    # keeps helper self-pinning tied to the exact wrapper the service executes.
+    module.__file__ = str(ROOT / 'scripts/cec-ram-only.py')
+    exec(compile(raw, module.__file__, 'exec'), module.__dict__)
+    inside = ((ROOT.stat().st_dev, ROOT.stat().st_ino)
+              == (checkout.stat().st_dev, checkout.stat().st_ino))
+    reviewed = module.validate_source_view(reference['path'], reference['sha256'], inside=inside)
+    need(reviewed == binding, 'OWNER_SOURCE_VIEW_WRAPPER_JOIN')
+    return module
+
+
+def owner_source_view(p):
+    if not is_owner_measured(p):
+        return None
+    reference = p['references']['freeze_adoption']
+    binding = parsed(ReadsBound(reference))
+    if binding.get('schema') != OWNER_BINDING_V2:
+        return None
+    reviewed = owner_measurement_binding(reference, binding['source_sha256'], p['source_commit'])
+    module = source_view_wrapper(binding, reference)
+    need(reviewed['operational_source_view'] == binding['operational_source_view'],
+         'OWNER_SOURCE_VIEW_JOIN')
+    return module, binding, reference
+
+
+def owner_wrapper(p, label, timeout, memory, cpus):
+    argv = wrapper(label, timeout, memory, cpus)
+    view = owner_source_view(p)
+    if view is not None:
+        _, _, reference = view
+        argv[-1:-1] = ['--source-view-binding', reference['path'],
+                       '--source-view-binding-sha256', reference['sha256']]
+    return argv
+
+
+def preparation_argv(p, plan_path, plan_sha256, *, label):
+    """Private binders use this closed shape for v1 or v2 preparation services."""
+    return owner_wrapper(p, label, 600, 4, '0-3') + [
+        '/usr/bin/python3', '-I', '-B', str(ROOT / 'scripts/cec-namespace-benchmark-prepare.py'),
+        '--plan', str(plan_path), '--plan-sha256', digest(plan_sha256)]
 
 
 def owner_measurement_binding(reference, fullmap, source_commit):
@@ -313,18 +379,23 @@ def owner_measurement_binding(reference, fullmap, source_commit):
             need(ref.get('sha256') == expected, 'OWNER_HISTORICAL_PIN')
         return parsed(pinned(ref))
     value = record(reference)
+    source_view = value.get('schema') == OWNER_BINDING_V2
     keys = {'schema','state','source_commit','source_tree','source_sha256','changed_paths',
         'current_operational_tests','requirements_promoted','owner_authority','parent_campaign',
         'historical_route','historical_adoption','historical_qualification','failed_slot_01',
         'original_typed_authorities','compiled_base','operational_source_archive','publisher',
         'operational_output'}
-    fields(value, keys)
-    need(value['schema'] == 'cec-owner-direct-measurement-operational-binding-v1'
+    fields(value, keys | ({'operational_source_view'} if source_view else set()))
+    need(value['schema'] in ('cec-owner-direct-measurement-operational-binding-v1', OWNER_BINDING_V2)
          and value['state'] == 'REVIEWED_OPERATIONAL_MEASUREMENT_ONLY'
-         and value['current_operational_tests'] == 'NOT_RUN_OWNER_STOP_TESTING'
+         and value['current_operational_tests'] in ('NOT_RUN_OWNER_STOP_TESTING', 'NOT_RUN_AT_BINDING_CREATION')
          and value['requirements_promoted'] == []
          and value['source_commit'] == source_commit and value['source_sha256'] == fullmap,
          'OWNER_OPERATIONAL_SCOPE')
+    if source_view:
+        source_view_wrapper(value, reference)
+    source_root = Path(value['operational_source_view']['source_checkout']) if source_view else ROOT
+    git_environment = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0'} if source_view else None
     authority = record(value['owner_authority'],
         '79b6a1491f7ff8f3d2beff5b4827aec336f8351f4024a6d671e03ca8faaafed9')
     need(value['owner_authority']['path'] == str(ROOT/'.local/a4-a5-successor-20260930/OWNER-DIRECT-MEASUREMENT-08.json')
@@ -360,19 +431,26 @@ def owner_measurement_binding(reference, fullmap, source_commit):
     need(type(fullmap) is dict and len(fullmap) == len(original) == 622 and set(fullmap) == set(original),
          'OWNER_FULL_SOURCE_CENSUS')
     changed = sorted(name for name in original if original[name] != fullmap[name])
-    need(changed == value['changed_paths'] and set(changed) <= OWNER_MEASUREMENT_CHANGED_PATHS,
+    allowed_changes = OWNER_SOURCE_VIEW_CHANGED_PATHS if source_view else OWNER_MEASUREMENT_CHANGED_PATHS
+    need(changed == value['changed_paths'] == sorted(allowed_changes),
          'OWNER_CHANGED_PATH_SCOPE')
-    reader = Reads()
-    try:
-        for name, pin in fullmap.items():
-            need(type(name) is str and not name.startswith('/') and all(p not in ('','.','..') for p in name.split('/'))
-                 and not name.startswith(('.local/','.git/')), 'OWNER_SOURCE_NAME')
-            reader.read(ROOT/name, 8*1024**2, digest(pin))
-        reader.recheck()
-    finally:
-        reader.close()
-    need(subprocess.check_output(['git','rev-parse','HEAD'], cwd=ROOT, text=True).strip() == source_commit
-         and subprocess.check_output(['git','rev-parse','HEAD^{tree}'], cwd=ROOT, text=True).strip() == value['source_tree'],
+    source_bytes = 0
+    for name, pin in fullmap.items():
+        need(type(name) is str and not name.startswith('/') and all(p not in ('','.','..') for p in name.split('/'))
+             and not name.startswith(('.local/','.git/')), 'OWNER_SOURCE_NAME')
+        # The caller retains its full source census through publication. Avoid
+        # retaining a second census: verify each named file, recheck its exact
+        # bytes/inode, and close before authenticating the next source input.
+        reader = Reads()
+        try:
+            raw_source = reader.read(source_root/name, 8*1024**2, digest(pin))
+            source_bytes += len(raw_source)
+            need(source_bytes <= READ_INPUT_TOTAL_MAX, 'TOTAL_INPUT_BOUND')
+            reader.recheck()
+        finally:
+            reader.close()
+    need(subprocess.check_output(['git','rev-parse','HEAD'], cwd=source_root, text=True, env=git_environment).strip() == source_commit
+         and subprocess.check_output(['git','rev-parse','HEAD^{tree}'], cwd=source_root, text=True, env=git_environment).strip() == value['source_tree'],
          'OWNER_CURRENT_COMMIT_TREE')
     failed = record(value['failed_slot_01'],
         '4d527b68f6f8509cba32167a0db8cde8f051d031bf4040d143db5e9eb931e56c')
@@ -399,12 +477,12 @@ def owner_measurement_binding(reference, fullmap, source_commit):
                 pinned({'path':old['source_archive'],'sha256':old['source_archive_sha256']}, 64*1024**2)
             elif kind in ('driver_freeze','sequential_driver_freeze'):
                 need(old['git_head'] == old_commit, 'OWNER_COMPILED_COMMIT')
-    names = subprocess.check_output(['git','ls-files','-z'], cwd=ROOT).decode().rstrip('\0').split('\0')
+    names = subprocess.check_output(['git','ls-files','-z'], cwd=source_root, env=git_environment).decode().rstrip('\0').split('\0')
     need(len(names) == 622 and set(names) == set(fullmap)
-         and subprocess.run(['git','diff','--quiet','HEAD','--'], cwd=ROOT, check=False).returncode == 0,
+         and subprocess.run(['git','diff','--quiet','HEAD','--'], cwd=source_root, check=False, env=git_environment).returncode == 0,
          'OWNER_CLEAN_TRACKED_SOURCE')
     archive = pinned(value['operational_source_archive'], 64*1024**2)
-    need(sha(subprocess.check_output(['git','archive','--format=tar',source_commit], cwd=ROOT))
+    need(sha(subprocess.check_output(['git','archive','--format=tar',source_commit], cwd=source_root, env=git_environment))
          == value['operational_source_archive']['sha256'], 'OWNER_COMMITTED_OPERATIONAL_ARCHIVE')
     archived = {}
     with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as tar:
@@ -640,7 +718,7 @@ def validate_n02_preinitialization_workload(value):
 
 def freeze_argv(p):
     """Closed command shape: new tracked publisher arguments are never arbitrary argv."""
-    command = wrapper(p['freeze_label'], p['freeze_timeout'], 4, p['freeze_cpus']) + [
+    command = owner_wrapper(p, p['freeze_label'], p['freeze_timeout'], 4, p['freeze_cpus']) + [
         'python3', '-I', '-B', p['references']['freeze_producer']['path']]
     if is_owner_measured(p):
         refs = p['references']
@@ -682,7 +760,7 @@ def validation_publication(p, build, driver, network, refs):
              and driver['compiler']['origin_binding'] == old_driver['compiler']['origin_binding']
              and driver['compiler']['tools'] == old_driver['compiler']['tools']
              and driver['results']['pure_tests'] == old_driver['results']['pure_tests']
-             and driver['results']['python_tests'].get('current_operational_tests') == 'NOT_RUN_OWNER_STOP_TESTING',
+             and driver['results']['python_tests'].get('current_operational_tests') == binding['current_operational_tests'],
              'OWNER_UNCHANGED_COMPILED_ORIGINS')
         if is_w08(p):
             node = parsed(refs['w08_node_build'])
@@ -845,7 +923,7 @@ def wrapper(label, timeout, memory, cpus):
 
 def initializer_argv(p, network):
     images = {k: v['path'] for k, v in network['binaries'].items()}
-    argv = wrapper(p['initializer_label'], 600, 32, p['initializer_cpus'])
+    argv = owner_wrapper(p, p['initializer_label'], 600, 32, p['initializer_cpus'])
     argv += ['env', 'CEC_LAB_REPOSITORY='+str(ROOT), 'RAYON_NUM_THREADS=2', 'GOMAXPROCS=1',
              images['generator'], 'init', '--run-dir', p['run'], '--input', p['references']['initializer_plan']['path']]
     for option, role in [('generator', 'generator'), ('node', 'node'), ('wallet', 'wallet'),
@@ -1166,6 +1244,8 @@ def runtime_max_seconds(p):
 
 def command(p, dest, input_raw, bench_raw):
     unit = 'cec-bench-concurrent-'+p['name']+'.service'
+    view = owner_source_view(p)
+    view_properties = view[0].source_view_properties(view[1]) if view is not None else []
     argv = ['systemd-run', '--user', '--wait', '--pipe', '--collect', '--quiet', '--unit='+unit,
             '--working-directory='+str(ROOT), '--property=CPUAccounting=yes', '--property=MemoryAccounting=yes',
             '--property=IOAccounting=yes', '--property=MemoryMax=34359738368', '--property=MemorySwapMax=0',
@@ -1174,6 +1254,7 @@ def command(p, dest, input_raw, bench_raw):
             '--property=TimeoutStopSec=45', '--property=KillMode=control-group',
             '--property=SendSIGKILL=yes', '--setenv=CEC_LAB_REPOSITORY='+str(ROOT),
             '--setenv=RAYON_NUM_THREADS=2', '--setenv=GOMAXPROCS=1',
+            *view_properties,
             str(dest/'bin/python'), '-I', '-B', str(ROOT/'scripts/ironwood-concurrent-namespace.py'),
             *(['--n02-positive'] if p['execution'] == POSITIVE_EXECUTION else []),
             '--input', str(dest/'input.json'), '--input-sha256', sha(input_raw), '--source-sha256', p['controller_sha256'],
@@ -1199,6 +1280,15 @@ def execute(plan_path, pin):
         selected_plan = under(str(plan_path), SUPPORT/'evidence')
         raw_plan = reads.read(selected_plan, 65536, digest(pin))
         p = parsed(raw_plan); run, dest, output = plan_shape(p)
+        view = owner_source_view(p)
+        if view is not None and 'system_tool_origins' in view[1]['operational_source_view']:
+            helper, binding, _reference = view
+            proof = binding['operational_source_view']['system_tool_origins']
+            checkout = Path(binding['operational_source_view']['source_checkout'])
+            inside = ((ROOT.stat().st_dev, ROOT.stat().st_ino)
+                      == (checkout.stat().st_dev, checkout.stat().st_ino))
+            reads.system_tool_validator = lambda path, pin, info: helper.validate_system_tool_identity(
+                path, pin, info, proof, inside=inside)
         if p['schema'] == POSITIVE_PLAN_SCHEMA:
             reads.allow_positive_inputs()
         elif p['schema'] == RECOVERY_PLAN_SCHEMA:

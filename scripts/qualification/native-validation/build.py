@@ -28,6 +28,11 @@ S = SUPPORT_ROOT/'evidence'
 EVIDENCE = None
 ROUTE = None
 ROUTE_SHA256 = None
+SOURCE_VIEW_REFERENCE = None
+FORMAL_VIEW_SCHEMA = 'cec-formal-qualification-source-view-binding-v1'
+ROUTE_V2 = 'cec-w07-w08-successor-route-v2'
+QUALIFICATION_V2 = 'cec-w07-w08-direct-qualification-v2'
+COMMANDS_V2 = 'cec-w07-w08-source-view-stage-commands-v1'
 SOURCE_REVIEW = None
 EXTERNAL_MANIFEST = None
 EXTERNAL_MANIFEST_SHA = None
@@ -149,14 +154,23 @@ def configure(checkout, support, output, target_dir, artifact_w07, artifact_w08,
               candidate_w07, candidate_w08, *, route_path=None, route_sha256=None,
               source_review=None, source_review_sha256=None, external_manifest=None,
               external_manifest_sha256=None, guard_candidate=None,
-              guard_candidate_sha256=None, cargo=None):
+              guard_candidate_sha256=None, cargo=None, source_view_binding=None,
+              source_view_binding_sha256=None):
     """Set all mutable roots from caller-selected, canonical paths."""
     global P, R, SUPPORT_ROOT, S, EVIDENCE, ROUTE, ROUTE_SHA256
     global SOURCE_REVIEW, SOURCE_REVIEW_SHA, EXTERNAL_MANIFEST, EXTERNAL_MANIFEST_SHA
     global GUARD_PATH, GUARD_SHA, TARGET, ARTIFACT, ARTIFACT_W07, CANDIDATE
     global CANDIDATE_W07, STAGE_EVIDENCE, ARCHIVE_COMMITTED, ARCHIVE_OPERATIONAL
     global CARGO, TOOLROOT, TOOLCHAIN_VERSION, CLANG, LIBCLANG, SCHEMA_PYTHON
-    global SCHEMA_REQUIREMENTS
+    global SCHEMA_REQUIREMENTS, SOURCE_VIEW_REFERENCE
+
+    need((source_view_binding is None)==(source_view_binding_sha256 is None),
+         'FORMAL_SOURCE_VIEW_REFERENCE_PAIR')
+    SOURCE_VIEW_REFERENCE = None
+    if source_view_binding is not None:
+        path=absolute_path(source_view_binding,'FORMAL_SOURCE_VIEW_REFERENCE_PATH',must_exist=True)
+        need(digest(source_view_binding_sha256),'FORMAL_SOURCE_VIEW_REFERENCE_PIN')
+        SOURCE_VIEW_REFERENCE={'path':str(path),'sha256':source_view_binding_sha256}
 
     R = absolute_path(checkout, 'CHECKOUT_PATH', must_exist=True)
     need(R.is_dir() and (R/'Cargo.toml').is_file() and (R/'scripts').is_dir()
@@ -249,6 +263,8 @@ def add_common_arguments(parser):
     parser.add_argument('--artifact-w08',type=Path,required=True)
     parser.add_argument('--candidate-w07',type=Path,required=True)
     parser.add_argument('--candidate-w08',type=Path,required=True)
+    parser.add_argument('--source-view-binding',type=Path)
+    parser.add_argument('--source-view-binding-sha256')
     parser.add_argument('--cargo',type=Path,
                         help='selected Cargo executable; defaults to the checkout rust-toolchain.toml')
     return parser
@@ -257,7 +273,9 @@ def add_common_arguments(parser):
 def configure_arguments(args):
     return configure(args.checkout,args.support,args.output,args.target_dir,
                      args.artifact_w07,args.artifact_w08,args.candidate_w07,args.candidate_w08,
-                     route_path=args.route,route_sha256=args.route_sha256,cargo=args.cargo)
+                     route_path=args.route,route_sha256=args.route_sha256,cargo=args.cargo,
+                     source_view_binding=args.source_view_binding,
+                     source_view_binding_sha256=args.source_view_binding_sha256)
 
 
 def sha(raw): return hashlib.sha256(raw).hexdigest()
@@ -335,13 +353,76 @@ def validate_clean_source_maps(source,operational,source_map_sha256):
     return actual
 
 
+def formal_source_view(route):
+    """Authenticate delivery using the route-pinned wrapper, without projection."""
+    need(route.get('schema')==ROUTE_V2,'FORMAL_SOURCE_VIEW_ROUTE')
+    row=route.get('source_view')
+    need(type(row) is dict and set(row)=={'path','sha256'} and digest(row['sha256'])
+         and row==SOURCE_VIEW_REFERENCE,'FORMAL_SOURCE_VIEW_EXPLICIT_REFERENCE')
+    path=absolute_path(row['path'],'FORMAL_SOURCE_VIEW_REFERENCE_PATH',must_exist=True)
+    need(path.is_relative_to(R/'.local') or path.is_relative_to(S),
+         'FORMAL_SOURCE_VIEW_REFERENCE_SCOPE')
+    wrapper_path=R/'scripts/cec-ram-only.py'
+    need(wrapper_path.resolve(strict=True)==wrapper_path and not wrapper_path.is_symlink(),
+         'FORMAL_SOURCE_VIEW_WRAPPER_PATH')
+    raw=wrapper_path.read_bytes()
+    need(len(raw)<=512*1024 and sha(raw)==route['source_sha256'].get('scripts/cec-ram-only.py'),
+         'FORMAL_SOURCE_VIEW_WRAPPER_PIN')
+    # Execute only the exact authenticated wrapper bytes; its validator retains
+    # location, ownership, inode, full census, archive and wrapper self-pin guards.
+    wrapper=types.ModuleType('cec_formal_source_view_wrapper')
+    wrapper.__file__=str(wrapper_path)
+    exec(compile(raw,str(wrapper_path),'exec'),wrapper.__dict__)
+    binding=wrapper.validate_source_view(path,row['sha256'],inside=True)
+    return validate_formal_source_view_binding(route,binding)
+
+
+def validate_formal_source_view_binding(route,binding):
+    fields={'schema','state','purpose','issuer','source_commit','source_tree','source_count',
+            'source_sha256','source_map_sha256','operational_source_archive','operational_source_view'}
+    need(type(binding) is dict and set(binding)==fields
+         and binding['schema']==FORMAL_VIEW_SCHEMA
+         and binding['state']=='REVIEWED_FORMAL_QUALIFICATION_SOURCE_ONLY'
+         and binding['purpose']=='fixed-nineteen-stage-public-qualification',
+         'FORMAL_SOURCE_VIEW_AUTHORITY')
+    need(binding['issuer']==route['source_review'] and binding['source_commit']==route['source_commit']
+         and binding['source_tree']==route['source_tree'] and binding['source_count']==route['source_count']
+         and binding['source_sha256']==route['source_sha256']
+         and binding['source_map_sha256']==route['source_map_sha256']
+         and binding['operational_source_archive']['sha256']==route['source_archive']['sha256'],
+         'FORMAL_SOURCE_VIEW_SOURCE_JOIN')
+    issuer=read_ref(binding['issuer'])
+    need(issuer.get('schema')=='cec-current-source-review-v1'
+         and issuer.get('scope')=='SOURCE_QUALIFICATION_ONLY'
+         and issuer.get('source_commit')==binding['source_commit']
+         and issuer.get('source_tree')==binding['source_tree']
+         and issuer.get('source_map_sha256')==binding['source_map_sha256']
+         and all(type(issuer.get(key)) is str and issuer[key].startswith('PASS:')
+                 for key in ('review_result','primary_review')),'FORMAL_SOURCE_VIEW_ISSUER')
+    return binding
+
+
+def source_view_argv():
+    if SOURCE_VIEW_REFERENCE is None:
+        return []
+    return ['--source-view-binding',SOURCE_VIEW_REFERENCE['path'],
+            '--source-view-binding-sha256',SOURCE_VIEW_REFERENCE['sha256']]
+
+
 def route_shape(value):
     fields={'schema','source_root','source_commit','source_tree','source_count','source_sha256',
             'source_map_sha256','source_archive','operational_source_sha256','operational_archive','overlay_paths',
             'target','artifact_root','artifact_root_w07','candidate_root','candidate_root_w07',
             'stage_evidence_root','external_images',
             'source_identity','external_manifest','guard_candidate','source_review','toolchain','resources'}
-    need(type(value) is dict and set(value)==fields and value['schema']=='cec-w07-w08-successor-route-v1','ROUTE_FIELDS')
+    v2=type(value) is dict and value.get('schema')==ROUTE_V2
+    if v2: fields.add('source_view')
+    need(type(value) is dict and set(value)==fields
+         and value['schema'] in ('cec-w07-w08-successor-route-v1',ROUTE_V2),'ROUTE_FIELDS')
+    if v2:
+        formal_source_view(value)
+    else:
+        need(SOURCE_VIEW_REFERENCE is None,'V1_SOURCE_VIEW_FORBIDDEN')
     need(value['source_root']==str(R) and re.fullmatch('[0-9a-f]{40}',value['source_commit'])
          and re.fullmatch('[0-9a-f]{40}',value['source_tree']),'ROUTE_SOURCE')
     files=value['source_sha256'];oper=value['operational_source_sha256']
@@ -413,6 +494,7 @@ def load_route():
 
 
 def source_check(route):
+    if route['schema']==ROUTE_V2: formal_source_view(route)
     need(git('rev-parse','HEAD').decode().strip()==route['source_commit']
          and git('rev-parse','HEAD^{tree}').decode().strip()==route['source_tree'],'EXACT_COMMIT_TREE')
     identity,committed,indexed,working,staged_patch,worktree_patch=current_source_identity()
@@ -734,7 +816,7 @@ def build_common_argv():
             '--route-sha256',str(ROUTE_SHA256),'--output',str(EVIDENCE),
             '--target-dir',str(TARGET),'--artifact-w07',str(ARTIFACT_W07),
             '--artifact-w08',str(ARTIFACT),'--candidate-w07',str(CANDIDATE_W07),
-            '--candidate-w08',str(CANDIDATE),'--cargo',str(CARGO)]
+            '--candidate-w08',str(CANDIDATE),'--cargo',str(CARGO),*source_view_argv()]
 
 
 def operation_argv(action, qualification=None, qualification_sha256=None):
@@ -744,7 +826,7 @@ def operation_argv(action, qualification=None, qualification_sha256=None):
          and file_hash(ROUTE)==ROUTE_SHA256,'FORMAL_ROUTE_PIN')
     timeout = 300 if action == 'qualify' else 600
     command = ['python3','-B',str(R/'scripts/cec-ram-only.py'),
-        '--label','nv-'+action,'--timeout',str(timeout),'--memory-gib','16','--cpus','0-3','--',
+        '--label','nv-'+action,'--timeout',str(timeout),'--memory-gib','16','--cpus','0-3',*source_view_argv(),'--',
         '/usr/bin/python3','-B',str(HERE/'build.py'),*build_common_argv(),action]
     if action == 'freeze':
         qpath=absolute_path(qualification,'FREEZE_QUALIFICATION_PATH',must_exist=True)
@@ -759,7 +841,7 @@ def operation_argv(action, qualification=None, qualification_sha256=None):
 def receipt_argv(stage):
     need(stage in STAGES,'STAGE_NAME')
     return ['python3','-B',str(R/'scripts/cec-ram-only.py'),'--label','combined-canonical-'+stage,
-            '--timeout',str(TIMEOUT[stage]),'--memory-gib','16','--cpus','0-3','--',
+            '--timeout',str(TIMEOUT[stage]),'--memory-gib','16','--cpus','0-3',*source_view_argv(),'--',
             '/usr/bin/python3','-B',str(HERE/'build.py'),*build_common_argv(),'stage',stage]
 
 
@@ -1117,7 +1199,8 @@ def write_bundle(route,variant,art,out,images_source,qualification,qualification
          'production_sources_changed_by_overlay':False})
     python_stages=(*W07_PUBLIC,'python-namespace') if variant=='W07' else ('python-release','python-namespace')
     origin=write_new(out/'ORIGIN-BINDING.json',
-        {'schema':'cec-w07-w08-origin-binding-v1','state':STATE,'bundle':variant,
+        {'schema':('cec-w07-w08-origin-binding-v2' if route['schema']==ROUTE_V2 else 'cec-w07-w08-origin-binding-v1'),
+         **({'source_view':route['source_view']} if route['schema']==ROUTE_V2 else {}),'state':STATE,'bundle':variant,
          'source_commit':route['source_commit'],'source_tree':route['source_tree'],
          'qualification':{'path':str(qpath),'sha256':qualification_sha256},
          'source_identity':route['source_identity'],'stage_records':qualification['stage_records'],
@@ -1132,7 +1215,8 @@ def write_bundle(route,variant,art,out,images_source,qualification,qualification
           documents(route,qualification['stage_records'],stages,images,archive,oparchive,
                     disposition,origin,producer,variant).items()}
     for folder in (art/'bin',art/'profile',art):folder.chmod(0o500)
-    manifest={'schema':'cec-w07-w08-build-freeze-candidate-v1','state':STATE,'bundle':variant,
+    manifest={'schema':('cec-w07-w08-build-freeze-candidate-v2' if route['schema']==ROUTE_V2 else 'cec-w07-w08-build-freeze-candidate-v1'),
+              **({'source_view':route['source_view']} if route['schema']==ROUTE_V2 else {}),'state':STATE,'bundle':variant,
               'route':{'path':str(ROUTE),'sha256':ROUTE_SHA256},'source_commit':route['source_commit'],
               'source_tree':route['source_tree'],'source_count':route['source_count'],
               'source_map_sha256':route['source_map_sha256'],
@@ -1147,16 +1231,55 @@ def write_bundle(route,variant,art,out,images_source,qualification,qualification
             'images':images,'manifest':manifest}
 
 
+def stage_commands(route):
+    root=Path(route['stage_evidence_root'])
+    return {name:['/usr/bin/python3','-B',str(R/'scripts/evidence.py'),'--label',
+        str((root/name).relative_to(S)),'--timeout',str(TIMEOUT[name]+60),
+        '--',*receipt_argv(name)] for name in STAGES}
+
+
+def command_manifest(route,snapshot,producer,emitter):
+    return {'schema':COMMANDS_V2,'route':{'path':str(ROUTE),'sha256':ROUTE_SHA256},
+            'producer':producer,'emitter':emitter,'source':snapshot,'source_view':route['source_view'],
+            'stage_order':list(STAGES),'commands':stage_commands(route),
+            'operations':{'qualify':operation_argv('qualify')}}
+
+
+def validate_command_manifest(route,snapshot,producer):
+    path=EVIDENCE/'STAGE-COMMANDS.json'
+    row={key:ref(path)[key] for key in ('path','sha256')}
+    value=read_ref(row)
+    emitter=ref(HERE/'run_stages.py')
+    need(emitter['sha256']==route['source_sha256'].get('scripts/qualification/native-validation/run_stages.py'),
+         'FORMAL_STAGE_EMITTER_PIN')
+    need(value==command_manifest(route,snapshot,producer,emitter),'FORMAL_STAGE_COMMAND_MANIFEST')
+    return row
+
+
+def qualification_value(route,refs,snapshot,producer):
+    value={'schema':'cec-w07-w08-direct-qualification-v1','route_sha256':ROUTE_SHA256,
+           'source_commit':route['source_commit'],'stage_records':refs}
+    if route['schema']==ROUTE_V2:
+        value.update(schema=QUALIFICATION_V2,source_view=route['source_view'],
+                     source=snapshot,producer=producer,
+                     command_manifest=validate_command_manifest(route,snapshot,producer))
+    return value
+
+
+def validate_qualification(route,value,snapshot,producer):
+    need(type(value) is dict and type(value.get('stage_records')) is dict
+         and set(value['stage_records'])==set(STAGES),'QUALIFICATION_FIELDS')
+    expected=qualification_value(route,value['stage_records'],snapshot,producer)
+    need(value==expected,'QUALIFICATION_FIELDS')
+    return value
+
+
 def freeze(route,qualification,qualification_sha256):
     need(Path.cwd()==R and digest(qualification_sha256),'FREEZE_CWD_PIN')
     guard(route);snapshot=source_check(route);runner=ref(Path(__file__))
     qpath=Path(qualification);need(qpath==Path(route['stage_evidence_root'])/'QUALIFICATION.json','QUALIFICATION_PATH')
     qualification=read_ref({'path':str(qpath),'sha256':qualification_sha256})
-    need(type(qualification) is dict and set(qualification)=={'schema','route_sha256','source_commit','stage_records'}
-         and qualification['schema']=='cec-w07-w08-direct-qualification-v1'
-         and qualification['route_sha256']==ROUTE_SHA256
-         and qualification['source_commit']==route['source_commit']
-         and set(qualification['stage_records'])==set(STAGES),'QUALIFICATION_FIELDS')
+    validate_qualification(route,qualification,snapshot,runner)
     stages={name:validate_stage_receipt(route,name,qualification['stage_records'][name],snapshot,runner)
             for name in STAGES}
     need(len({row['closure']['unit'] for row in stages.values()})==len(STAGES),'DISTINCT_STAGE_UNITS')
@@ -1208,8 +1331,7 @@ def qualify(route):
     need(len({row['closure']['unit'] for row in stages.values()})==len(STAGES),'DISTINCT_STAGE_UNITS')
     need(all(row['tools']==stages['format']['tools'] for row in stages.values()),'CROSS_STAGE_TOOLCHAIN')
     need(source_check(route)==snapshot and guard(route),'QUALIFICATION_DRIFT')
-    value={'schema':'cec-w07-w08-direct-qualification-v1','route_sha256':ROUTE_SHA256,
-           'source_commit':route['source_commit'],'stage_records':refs}
+    value=qualification_value(route,refs,snapshot,runner)
     result=write_new(destination,value)
     print(json.dumps({'qualification':result,'state':'PUBLIC_BUILD_RECORDS_QUALIFIED_FREEZE_NOT_RUN'}),flush=True)
 

@@ -33,7 +33,7 @@ if len(_PROJECT_PARENTS) != 1:
 PROJECT_PARENT = _PROJECT_PARENTS[0]
 SUPPORT = PROJECT_PARENT / 'cec-support'
 PINS = {
-    'supervisor': ('scripts/cec-bench-concurrent.py', '99f7f6edbce1d649214705a9ca3be4f303134daf89b8c44ad82115943005df30'),
+    'supervisor': ('scripts/cec-bench-concurrent.py', 'a220d97aef012285e30eb66b7023abf62ca54462670cc579c61b2a1ffdb6b67f'),
     'network': ('scripts/cec-bench-network.py', '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec'),
     'summary': ('scripts/cec-benchmark-summary.py', '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f'),
     'load_summary': ('scripts/cec-load-summary.py', '4d0b5f89a7c4136afbd89917daa363d5b28a72eb7e4994822deed60fce9cbcd3'),
@@ -2773,6 +2773,174 @@ def contract_call(function, *args, **kwargs):
         raise Failure(code if re.fullmatch(r'[A-Z0-9_]{1,96}', code) else 'FROZEN_COLLECTOR_CONTRACT_REFUSED') from None
 
 
+OWNER_MEASURED_PLAN_SCHEMA = 'cec-namespace-owner-measured-preparation-plan-v1'
+OWNER_BINDING_SCHEMAS = frozenset(('cec-owner-direct-measurement-operational-binding-v1',
+    'cec-owner-direct-measurement-operational-binding-v2'))
+OWNER_TYPED_SCHEMAS = {'W06': 'cec-a5-w06-owner-measured-authority-v1',
+    'W09': 'cec-a5-w09-owner-measured-authority-v1'}
+
+
+def owner_collector_context(run, directory, supervisor, freezes, inputs):
+    """Join current operational authority without relabeling historical qualification."""
+    benchmark_path = run.path / 'evidence/ironwood-concurrent-namespace-01/benchmark-input.json'
+    benchmark, benchmark_hash = inputs.read(benchmark_path)
+    reference = keys(benchmark.get('measured_preparation_plan'), ('path', 'sha256'))
+    preparation_path = S.canonical(Path(reference['path']), SUPPORT / 'evidence')
+    plan, plan_hash = inputs.read(preparation_path)
+    require(plan_hash == digest_value(reference['sha256'])
+            and plan.get('schema') == OWNER_MEASURED_PLAN_SCHEMA, 'OWNER_COLLECTOR_PREPARATION_PIN')
+    preparer = frozen_contract('scripts/cec-namespace-benchmark-prepare.py', freezes)
+    try:
+        preparer.plan_shape(plan)
+        expected_schema = ('cec-ironwood-sequential-namespace-benchmark-v1' if plan['execution'] == 'sequential' else
+            'cec-ironwood-w06-successor-namespace-benchmark-v1' if plan['case'] == 'W06' else
+            'cec-ironwood-w09-successor-namespace-benchmark-v1' if plan['case'] == 'W09' else
+            'cec-ironwood-w07-namespace-benchmark-v1' if plan['case'] == 'W07' else
+            'cec-ironwood-w08-namespace-benchmark-v1' if plan['case'] == 'W08' else
+            'cec-ironwood-namespace-benchmark-v1')
+        require(benchmark.get('schema') == expected_schema
+                and directory.parent == run.path / 'evidence', 'OWNER_COLLECTOR_BENCHMARK_SCHEMA')
+        sources = freezes['source_sha256']
+        require(plan['source_commit'] == benchmark.get('source_commit') == run.manifest['code_commit']
+                and plan['run'] == str(run.path) and plan['run_id'] == benchmark.get('run_id') == run.manifest['run_id']
+                and plan['manifest_sha256'] == benchmark.get('manifest_sha256') == run.manifest_hash
+                and plan['kind'] == benchmark.get('kind') == supervisor['kind']
+                and plan['mode'] == run.manifest['mode'] and plan['case'] == benchmark.get('workload_id')
+                and plan['name'] == benchmark.get('name')
+                and directory.name == plan['execution'] + '-' + plan['name']
+                and plan['self_sha256'] == sources['scripts/cec-namespace-benchmark-prepare.py']
+                and plan['controller_sha256'] == sources['scripts/ironwood-concurrent-namespace.py']
+                and benchmark.get('purpose') == 'A5_MEASURED_POPULATION'
+                and benchmark.get('performance_population') is True
+                and run.manifest.get('dirty_tree') == [], 'OWNER_COLLECTOR_RUN_CONTEXT')
+        refs, values = plan['references'], {}
+        for label, ref in refs.items():
+            source = S.canonical(Path(ref['path']), SUPPORT / 'evidence')
+            document, pin = inputs.read(source, private=False, json_content=label != 'freeze_producer')
+            require(pin == digest_value(ref['sha256']), 'OWNER_COLLECTOR_REFERENCE_CHANGED')
+            values[label] = document
+        binding_ref = refs['freeze_adoption']
+        binding = preparer.owner_measurement_binding(binding_ref, sources, plan['source_commit'])
+        require(binding.get('schema') in OWNER_BINDING_SCHEMAS
+                and binding.get('state') == 'REVIEWED_OPERATIONAL_MEASUREMENT_ONLY'
+                and binding.get('source_sha256') == sources and binding.get('source_commit') == plan['source_commit']
+                and binding.get('requirements_promoted') == []
+                and supervisor.get('owner_measurement_binding_reference') == binding_ref
+                and supervisor.get('measurement_authority_scope') == 'OWNER_DIRECT_MEASUREMENT_ONLY'
+                and supervisor.get('current_operational_tests') == binding['current_operational_tests']
+                and supervisor.get('requirements_promoted') == [], 'OWNER_COLLECTOR_AUTHORITY_JOIN')
+        route_ref = {key: binding['historical_route'][key] for key in ('path', 'sha256')}
+        require(refs['freeze_route'] == route_ref
+                and values['freeze_route']['source_sha256'] == binding['historical_source_sha256'],
+                'OWNER_COLLECTOR_HISTORICAL_ROUTE')
+        build, driver, network = (values[label] for label in ('build_freeze', 'driver_freeze', 'network_freeze'))
+        require(build['source_commit'] == driver['git_head'] == plan['source_commit']
+                and build['source_files'] == driver['source_sha256'] == network['source_sha256'] == sources
+                and refs['driver_freeze']['sha256'] == freezes['driver_freeze_sha256']
+                and refs['network_freeze']['sha256'] == freezes['network_freeze_sha256'],
+                'OWNER_COLLECTOR_CURRENT_FREEZES')
+        # The publication validator consumes documents. Their original bytes and
+        # hashes above remain bound to placement by ExportInputs.
+        publication_refs = {label: preparer.encoded(value) if label != 'freeze_producer' else value
+                            for label, value in values.items()}
+        preparer.validation_publication(plan, build, driver, network, publication_refs)
+    except preparer.Refused as error:
+        code = str(error)
+        raise Failure(code if re.fullmatch(r'[A-Z][A-Z0-9_]{1,79}', code)
+                      else 'OWNER_COLLECTOR_PREPARATION_REFUSED') from None
+    campaign_ref = binding['parent_campaign']
+    campaign_path = S.canonical(Path(campaign_ref['path']), SUPPORT / 'evidence')
+    campaign, campaign_hash = inputs.read(campaign_path, private=False)
+    require(campaign_hash == campaign_ref['sha256'], 'OWNER_COLLECTOR_CAMPAIGN_PIN')
+    selected = [slot for slot in campaign['slots'] if slot['name'] == plan['name']]
+    require(len(selected) == 1 and all(selected[0][key] == plan[field] for key, field in
+            (('case', 'case'), ('run_directory', 'run'), ('mode', 'mode'), ('kind', 'kind'), ('execution', 'execution')))
+            and selected[0]['performance_replacement_retries'] == 0, 'OWNER_COLLECTOR_FIXED_SLOT')
+    for case in ('W06', 'W09'):
+        if plan['case'] == case:
+            label = case.lower() + '_authority'
+            require(benchmark.get(label) == supervisor.get(label) == refs[label],
+                    'OWNER_COLLECTOR_TYPED_REFERENCE')
+    return preparer, plan, binding, values, benchmark, benchmark_hash, preparation_path, plan_hash
+
+
+def owner_typed_collector_authority(case, authority, run, directory, supervisor, freezes, inputs, *, kind, purpose):
+    context = owner_collector_context(run, directory, supervisor, freezes, inputs)
+    _, plan, binding, values, _, _, _, _ = context
+    label = kind.lower() + '_authority'
+    require(kind in OWNER_TYPED_SCHEMAS and plan['case'] == kind
+            and authority.get('schema') == OWNER_TYPED_SCHEMAS[kind]
+            and authority == values[label]
+            and authority.get('operational_measurement_binding') == plan['references']['freeze_adoption']
+            and purpose == ('measured' if kind == 'W06' else 'A5_MEASURED_POPULATION'),
+            'OWNER_COLLECTOR_TYPED_AUTHORITY')
+    selected = {'input': {'build_freeze': plan['references']['build_freeze']}}
+    if kind == 'W06':
+        return contract_call(case.validate_owner_measured_authority, authority, selected, freezes, S, run,
+                             binding_reference=plan['references']['freeze_adoption'])
+    return contract_call(case.owner_measured_authority, authority, selected, freezes, S,
+                         binding_reference=plan['references']['freeze_adoption'])
+
+
+def attach_owner_measured_context(run, directory, supervisor, freezes, identity, inputs):
+    context = owner_collector_context(run, directory, supervisor, freezes, inputs)
+    _, plan, binding, values, benchmark, benchmark_hash, preparation_path, plan_hash = context
+    case = plan['case']
+    workload_path = S.canonical(Path(benchmark['workload']), ROOT / '.local', True)
+    workload, workload_hash = inputs.read(workload_path)
+    require(workload == values['workload']
+            and workload_hash == benchmark['workload_sha256'] == supervisor['workload_sha256']
+                == plan['references']['workload']['sha256'] == identity['workload_sha256']
+            and identity['run_id'] == plan['run_id'] and identity['mode'] == plan['mode']
+            and identity['kind'] == plan['kind'], 'OWNER_COLLECTOR_WORKLOAD_JOIN')
+    planner = frozen_contract('scripts/cec-a5-campaign-plan.py', freezes)
+    expected_workload, initializers, _ = planner.definitions()[case]
+    initializer = values['initializer_plan']
+    require(workload == expected_workload and initializer == initializers[run.manifest['mode']],
+            'OWNER_COLLECTOR_FIXED_INPUTS')
+    immutable = run.manifest['immutable_files_sha256']
+    manifest, manifest_hash = inputs.read(run.path / 'manifest.json')
+    request, request_hash = inputs.read(run.path / 'generation-request.json')
+    generated, generated_hash = inputs.read(run.path / 'generated-public.json')
+    names = [wallet['name'] for wallet in initializer['wallets']]
+    require(manifest == run.manifest and manifest_hash == run.manifest_hash
+            and request_hash == immutable['generation-request.json'] and request.get('plan') == initializer
+            and generated_hash == immutable['generated-public.json'] and generated.get('wallet_names') == names
+            and {name for name in immutable if name.startswith('wallet-configs/')} ==
+                {f'wallet-configs/{name}.json' for name in names}, 'OWNER_COLLECTOR_IMMUTABLE_INITIALIZER')
+    for name in names:
+        relative = f'wallet-configs/{name}.json'
+        config, pin = inputs.read(run.path / relative)
+        require(pin == immutable[relative] and config.get('wallet_dir') == str(run.path / 'wallets' / name)
+                and config.get('keyring_dir') == str(run.path / 'keyrings' / name),
+                'OWNER_COLLECTOR_WALLET_CONFIG')
+    prefix = case.lower() if case in ('W06', 'W09') else 'measured'
+    proposed = {**identity, 'purpose': 'A5_MEASURED_POPULATION', 'performance_population': True,
+        'source_commit': run.manifest['code_commit'], 'source_sha256': freezes['source_sha256'],
+        'workload_id': case, 'workload_schema': workload['schema'],
+        'measurement_authority_scope': 'OWNER_DIRECT_MEASUREMENT_ONLY',
+        'current_operational_tests': binding['current_operational_tests'], 'requirements_promoted': [],
+        'input_sha256': {**identity['input_sha256'], prefix + '_benchmark': benchmark_hash,
+            prefix + '_workload': workload_hash, 'measured_preparation_plan': plan_hash,
+            'owner_measurement_binding': plan['references']['freeze_adoption']['sha256'],
+            'historical_qualification': binding['historical_qualification']['sha256'],
+            'generated_public': generated_hash}}
+    qualifier = frozen_contract('scripts/qualification/native-validation/export.py', freezes)
+    try:
+        qualifier.measured_identity_contract(proposed)
+        groups = qualifier.public_wallet_groups(proposed, names,
+            types.SimpleNamespace(w07_wallet_scan_groups=w07_wallet_scan_groups))
+    except qualifier.Refused as error:
+        code = str(error)
+        raise Failure(code if re.fullmatch(r'[A-Z][A-Z0-9_]{1,79}', code)
+                      else 'OWNER_COLLECTOR_IDENTITY_REFUSED') from None
+    require([len(wallets) for _, wallets in groups] == identity['required_wallet_scan_groups'], 'MEASURED_GROUP_CENSUS')
+    identity.update({key: value for key, value in proposed.items() if key != 'input_sha256'})
+    identity['input_sha256'].update(proposed['input_sha256'])
+    inputs.check()
+    return preparation_path.parent / 'core-export'
+
+
 def attach_measured_context(run, directory, supervisor, freezes, identity, inputs):
     """Authenticate the selected future plan before declaring a measured population."""
     path = run.path / 'evidence/ironwood-concurrent-namespace-01/benchmark-input.json'
@@ -2790,6 +2958,8 @@ def attach_measured_context(run, directory, supervisor, freezes, identity, input
     preparation_path = S.canonical(Path(reference['path']), SUPPORT / 'evidence')
     plan, plan_hash = inputs.read(preparation_path)
     require(plan_hash == digest_value(reference['sha256']), 'MEASURED_PREPARATION_PIN')
+    if plan.get('schema') == OWNER_MEASURED_PLAN_SCHEMA:
+        return attach_owner_measured_context(run, directory, supervisor, freezes, identity, inputs)
     refs = plan.get('references', {})
     route_ref = keys(refs.get('freeze_route'), ('path', 'sha256'))
     route_path = S.canonical(Path(route_ref['path']), SUPPORT / 'evidence')
@@ -2861,7 +3031,11 @@ def w06_readback(run, directory, supervisor, freezes, hashes, inputs):
     authority, hashes['w06_authority'] = inputs.read(authority_path, private=False)
     require(hashes['w06_authority'] == ref['sha256'] and authority['source_sha256'] == freezes['source_sha256']
             and authority['source_commit'] == run.manifest['code_commit'], 'W06_AUTHORITY_SOURCE_JOIN')
-    contract_call(case.validate_authority, authority, {'input': {'build_freeze': authority['build_freeze']}}, freezes, S, run, purpose=purpose)
+    if authority.get('schema') == OWNER_TYPED_SCHEMAS['W06']:
+        owner_typed_collector_authority(case, authority, run, directory, supervisor, freezes, inputs,
+                                        kind='W06', purpose=purpose)
+    else:
+        contract_call(case.validate_authority, authority, {'input': {'build_freeze': authority['build_freeze']}}, freezes, S, run, purpose=purpose)
     helper_plan, hashes['w06_helper_plan'] = inputs.read(directory / 'private/w06/pressure-plan.json')
     helper, hashes['w06_helper_report'] = inputs.read(directory / 'private/w06/pressure-result.json')
     proof, hashes['w06_proof_report'] = inputs.read(directory / 'private/w06/malformed-proof.json')
@@ -4028,7 +4202,11 @@ def main():
             spec=importlib.util.spec_from_file_location('cec_w09_frozen_collector_contract',controller)
             case=importlib.util.module_from_spec(spec)
             exec(compile(code,str(controller),'exec'),case.__dict__)
-            case.authority(authority,{'input':{'build_freeze':authority['build_freeze']}},freezes,S,wrapper['purpose'])
+            if authority.get('schema') == OWNER_TYPED_SCHEMAS['W09']:
+                owner_typed_collector_authority(case, authority, run, directory, supervisor, freezes, inputs,
+                                                kind='W09', purpose=wrapper['purpose'])
+            else:
+                case.authority(authority,{'input':{'build_freeze':authority['build_freeze']}},freezes,S,wrapper['purpose'])
             require(authority['source_commit']==run.manifest['code_commit'],'W09_RUN_SOURCE_COMMIT_JOIN')
         else:
             wrapper = S.read_json(directory / 'private/concurrent-plan.json', private=True)

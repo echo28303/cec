@@ -240,5 +240,243 @@ class NativeBuildTests(unittest.TestCase):
                     BUILD.validate_public_snapshot_fixture(route,changed)
 
 
+class SourceViewProducerTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def configured(self, v2=True):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); evidence=root/'evidence'; evidence.mkdir(mode=0o700)
+            stage_root=evidence/'stages'; stage_root.mkdir(mode=0o700)
+            route_path=evidence/'ROUTE.json'; route_path.write_text('{}\n')
+            values={'R':root/'cec','SUPPORT_ROOT':root/'cec-support','S':root,
+                'HERE':HERE,'ROUTE':route_path,'ROUTE_SHA256':BUILD.file_hash(route_path),
+                'EVIDENCE':evidence,'STAGE_EVIDENCE':stage_root,'TARGET':root/'target',
+                'ARTIFACT_W07':root/'art07','ARTIFACT':root/'art08',
+                'CANDIDATE_W07':root/'cand07','CANDIDATE':root/'cand08',
+                'CARGO':root/'tools/cargo','TOOLROOT':root/'tools','LIBCLANG':root/'libclang',
+                'TOOLCHAIN_VERSION':'1.98.1',
+                'SOURCE_VIEW_REFERENCE':({'path':str(root/'binding.json'),'sha256':'a'*64} if v2 else None)}
+            route={'schema':BUILD.ROUTE_V2 if v2 else 'cec-w07-w08-successor-route-v1',
+                'stage_evidence_root':str(stage_root),'source_commit':'e'*40,
+                'source_view':values['SOURCE_VIEW_REFERENCE'],'target':str(root/'target'),
+                'toolchain':{'clang':'/usr/bin/clang'},'source_sha256':{
+                    'scripts/qualification/native-validation/run_stages.py':BUILD.file_hash(HERE/'run_stages.py')}}
+            with patch.multiple(BUILD,**values): yield root,route
+
+    def test_v1_receipt_argv_is_exact_legacy_command(self):
+        with self.configured(False):
+            command=BUILD.receipt_argv('format')
+            self.assertEqual(command[:14],['python3','-B',str(BUILD.R/'scripts/cec-ram-only.py'),
+                '--label','combined-canonical-format','--timeout','300','--memory-gib','16',
+                '--cpus','0-3','--','/usr/bin/python3','-B'])
+            self.assertNotIn('--source-view-binding',command)
+
+    def test_v2_actual_flags_precede_wrapper_separator_and_reach_child(self):
+        with self.configured():
+            flags=BUILD.source_view_argv()
+            for command in (BUILD.receipt_argv('format'),BUILD.operation_argv('qualify')):
+                separator=command.index('--')
+                self.assertEqual(command[separator-4:separator],flags)
+                self.assertEqual(command.count('--source-view-binding'),2)
+                self.assertEqual(command[command.index('--source-view-binding',separator)+1],flags[1])
+                self.assertEqual(json.loads(BUILD.encoded({'command':command}))['command'],command)
+
+    def test_v2_manifest_has_nineteen_exact_commands_and_bound_provenance(self):
+        with self.configured() as (_,route):
+            producer=BUILD.ref(HERE/'build.py'); emitter=BUILD.ref(HERE/'run_stages.py')
+            source={'commit':'e'*40,'source_map_sha256':'b'*64}
+            manifest=BUILD.command_manifest(route,source,producer,emitter)
+            row=BUILD.write_new(BUILD.EVIDENCE/'STAGE-COMMANDS.json',manifest)
+            self.assertEqual(BUILD.validate_command_manifest(route,source,producer),row)
+            self.assertEqual(len(manifest['commands']),19)
+            self.assertEqual(manifest['stage_order'],list(BUILD.STAGES))
+            self.assertEqual(manifest['source_view'],route['source_view'])
+            for name,command in manifest['commands'].items():
+                self.assertEqual(command[command.index('--')+1:],BUILD.receipt_argv(name))
+            changed=dict(source,commit='f'*40)
+            with self.assertRaisesRegex(ValueError,'FORMAL_STAGE_COMMAND_MANIFEST'):
+                BUILD.validate_command_manifest(route,changed,producer)
+
+    def test_v2_qualification_rejects_missing_stage_old_schema_and_swapped_pin(self):
+        with self.configured() as (_,route):
+            source={'commit':'e'*40}; producer=BUILD.ref(HERE/'build.py')
+            BUILD.write_new(BUILD.EVIDENCE/'STAGE-COMMANDS.json',
+                BUILD.command_manifest(route,source,producer,BUILD.ref(HERE/'run_stages.py')))
+            refs={name:{'path':str(BUILD.STAGE_EVIDENCE/(name+'.json')),'sha256':'c'*64} for name in BUILD.STAGES}
+            value=BUILD.qualification_value(route,refs,source,producer)
+            self.assertEqual(BUILD.validate_qualification(route,value,source,producer),value)
+            cases=[]
+            missing=copy.deepcopy(value);missing['stage_records'].pop('w07-cleanup');cases.append(missing)
+            old=copy.deepcopy(value);old['schema']='cec-w07-w08-direct-qualification-v1';cases.append(old)
+            swap=copy.deepcopy(value);swap['source_view']['sha256']='d'*64;cases.append(swap)
+            stale=copy.deepcopy(value);stale['producer']['sha256']='0'*64;cases.append(stale)
+            for broken in cases:
+                with self.subTest(broken=broken),self.assertRaisesRegex(ValueError,'QUALIFICATION_FIELDS'):
+                    BUILD.validate_qualification(route,broken,source,producer)
+
+    def test_v1_qualification_shape_stays_unchanged(self):
+        with self.configured(False) as (_,route):
+            refs={name:{'path':'/public/'+name,'sha256':'c'*64} for name in BUILD.STAGES}
+            value=BUILD.qualification_value(route,refs,{'synthetic':True},{'synthetic':True})
+            self.assertEqual(set(value),{'schema','route_sha256','source_commit','stage_records'})
+            BUILD.validate_qualification(route,value,{}, {})
+
+    def test_full_receipt_keeps_flags_and_checks_sources_resources_and_closure(self):
+        with self.configured() as (_,route):
+            snapshot={'commit':'e'*40,'source_map_sha256':'b'*64}; runner=BUILD.ref(HERE/'build.py')
+            command=BUILD.receipt_argv('format'); cargo=BUILD.cargo_argv(route,'format')
+            process_swap={'process_count':1,'vm_swap_kib_by_process':[0],
+                          'total_vm_swap_kib':0,'max_vm_swap_kib':0}
+            guard={'cpus':list(range(4)),'memory_max_bytes':16*1024**3,'swap_bytes':0,
+                   'process_tree_swap':process_swap}
+            unit='cec-ram-combined-canonical-format-1234abcd.service'
+            outer={'schema':'cec-zero-swap-command-v1','stage':'before','cpus':list(range(4)),
+                'memory_max_bytes':16*1024**3,'unit':unit,
+                'swap':{'max_bytes':0,'current_bytes':0,'peak_bytes':0}}
+            inner={'schema':'cec-w07-w08-direct-stage-v1','phase':'before','stage':'format',
+                'source':snapshot,'runner':runner,'guard':guard,'tools':{'public':'toolpin'},
+                'command':cargo,'public_fixture':None}
+            rows=[outer,inner,dict(inner,phase='after',exit_code=0,
+                cargo_output_sha256=BUILD.sha(b''),selected={}),dict(outer,stage='after',exit_code=0)]
+            receipt=BUILD.STAGE_EVIDENCE/'format.json';log=receipt.with_suffix('.log')
+            record={'state':'TERMINAL','exit_code':0,'timed_out':False,'cwd':str(BUILD.R),
+                'command':command,'timeout_seconds':360}
+            def store(record,rows):
+                log.write_bytes(b''.join(BUILD.encoded(row).replace(b'\n',b'')+b'\n' for row in rows))
+                record=dict(record,log_sha256=BUILD.file_hash(log))
+                receipt.write_bytes(BUILD.encoded(record));return {'path':str(receipt),'sha256':BUILD.file_hash(receipt)}
+            refrow=store(record,rows)
+            closed='MainPID=0\nControlGroup=\nActiveState=inactive\nSubState=dead\n'
+            with patch.object(BUILD.subprocess,'check_output',return_value=closed) as observed:
+                result=BUILD.validate_stage_receipt(route,'format',refrow,snapshot,runner)
+                self.assertEqual(result['closure']['unit'],unit)
+                self.assertEqual(observed.call_args.args[0][:4],['systemctl','--user','show',unit])
+            self.assertEqual(json.loads(receipt.read_bytes())['command'],command)
+            broken=dict(record,command=[x for x in command if x not in BUILD.source_view_argv()])
+            with self.assertRaisesRegex(ValueError,'STAGE_TERMINAL_COMMAND_format'):
+                BUILD.validate_stage_receipt(route,'format',store(broken,rows),snapshot,runner)
+            for key,code,value in [('source','STAGE_SOURCE_format',{'commit':'0'*40}),
+                                   ('runner','STAGE_SOURCE_format',{'sha256':'0'*64}),
+                                   ('guard','STAGE_RESOURCE_GUARD_format',dict(guard,swap_bytes=1))]:
+                changed=copy.deepcopy(rows);changed[1][key]=value
+                with self.subTest(key=key),self.assertRaisesRegex(ValueError,code):
+                    BUILD.validate_stage_receipt(route,'format',store(record,changed),snapshot,runner)
+            with patch.object(BUILD.subprocess,'check_output',return_value=closed.replace('inactive','active')):
+                with self.assertRaisesRegex(ValueError,'UNIT_NOT_CLOSED'):
+                    BUILD.validate_stage_receipt(route,'format',store(record,rows),snapshot,runner)
+
+    def test_runner_emits_inside_service_then_exits_without_launch(self):
+        with self.configured() as (_,route):
+            BUILD.STAGE_EVIDENCE.rmdir()
+            emitter=BUILD.ref(HERE/'run_stages.py'); producer=BUILD.ref(HERE/'build.py')
+            with patch.object(STAGE_RUNNER,'B',BUILD),patch.object(BUILD,'configure_arguments'),\
+                    patch.object(BUILD,'load_route',return_value=route),\
+                    patch.object(BUILD,'source_check',return_value={'commit':'e'*40}),\
+                    patch.object(sys,'argv',['run_stages.py','--emit-only']),\
+                    patch.object(BUILD,'add_common_arguments'),\
+                    patch.dict('os.environ',{'INVOCATION_ID':'public-synthetic-service'}),\
+                    patch.object(STAGE_RUNNER,'run_process_group') as launch,\
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(STAGE_RUNNER.main(),0)
+                launch.assert_not_called()
+            manifest=json.loads((BUILD.EVIDENCE/'STAGE-COMMANDS.json').read_bytes())
+            self.assertEqual(manifest['producer'],producer)
+            self.assertEqual(manifest['emitter'],emitter)
+            self.assertEqual(len(manifest['commands']),19)
+
+    def test_v2_runner_refuses_dispatch_before_creating_stage_root(self):
+        with self.configured() as (_,route):
+            BUILD.STAGE_EVIDENCE.rmdir()
+            with patch.object(STAGE_RUNNER,'B',BUILD),patch.object(BUILD,'configure_arguments'),\
+                    patch.object(BUILD,'load_route',return_value=route),\
+                    patch.object(sys,'argv',['run_stages.py']),patch.object(BUILD,'add_common_arguments'):
+                with self.assertRaisesRegex(ValueError,'FORMAL_SOURCE_VIEW_EMIT_ONLY_REQUIRED'):
+                    STAGE_RUNNER.main()
+            self.assertFalse(BUILD.STAGE_EVIDENCE.exists())
+
+    def test_formal_binding_rejects_missing_or_swapped_explicit_reference_before_loading(self):
+        with self.configured() as (_,route):
+            for row in (None,{},dict(route['source_view'],sha256='0'*64),
+                        dict(route['source_view'],extra=True)):
+                with self.subTest(row=row),self.assertRaisesRegex(ValueError,'FORMAL_SOURCE_VIEW_EXPLICIT_REFERENCE'):
+                    BUILD.formal_source_view(dict(route,source_view=row))
+
+    def test_formal_authority_is_separate_from_measurement_and_native_funding(self):
+        with self.configured() as (root,route):
+            issuer_path=root/'review.json'
+            source_map=route['source_sha256']
+            issuer={'schema':'cec-current-source-review-v1','source_commit':route['source_commit'],
+                    'source_tree':'f'*40,'source_map_sha256':BUILD.sha(BUILD.encoded(source_map)),
+                    'scope':'SOURCE_QUALIFICATION_ONLY',
+                    'review_result':'PASS: public synthetic review','primary_review':'PASS: independent public fixture'}
+            issuer_path.write_bytes(BUILD.encoded(issuer))
+            route.update(source_review={'path':str(issuer_path),'sha256':BUILD.file_hash(issuer_path)},
+                         source_tree='f'*40,source_count=len(source_map),source_map_sha256=issuer['source_map_sha256'],
+                         source_archive={'path':'/public/archive.tar','sha256':'b'*64})
+            binding={'schema':BUILD.FORMAL_VIEW_SCHEMA,'state':'REVIEWED_FORMAL_QUALIFICATION_SOURCE_ONLY',
+                     'purpose':'fixed-nineteen-stage-public-qualification','issuer':route['source_review'],
+                     'source_commit':route['source_commit'],'source_tree':route['source_tree'],
+                     'source_count':route['source_count'],'source_sha256':source_map,
+                     'source_map_sha256':route['source_map_sha256'],
+                     'operational_source_archive':{'path':'/public/archive.tar','sha256':'b'*64},
+                     'operational_source_view':{'synthetic':'wrapper checks this before binding validation'}}
+            self.assertEqual(BUILD.validate_formal_source_view_binding(route,binding),binding)
+            for change in ({'schema':'cec-owner-direct-measurement-operational-binding-v2'},
+                           {'purpose':'native-initialization'}, {'purpose':'real-funds'},
+                           {'native_budget':1}, {'state':'REVIEWED_OPERATIONAL_MEASUREMENT_ONLY'}):
+                with self.subTest(change=change),self.assertRaisesRegex(ValueError,'FORMAL_SOURCE_VIEW_AUTHORITY'):
+                    BUILD.validate_formal_source_view_binding(route,dict(binding,**change))
+            for change in ({'source_commit':'0'*40},{'source_tree':'0'*40},
+                           {'source_count':0},{'source_sha256':{}},{'source_map_sha256':'0'*64},
+                           {'operational_source_archive':{'path':'/public/archive.tar','sha256':'0'*64}},
+                           {'issuer':dict(route['source_review'],sha256='0'*64)}):
+                with self.subTest(change=change),self.assertRaisesRegex(ValueError,'FORMAL_SOURCE_VIEW_SOURCE_JOIN'):
+                    BUILD.validate_formal_source_view_binding(route,dict(binding,**change))
+            for bad_scope in (None,True,'REVIEWED_OPERATIONAL_MEASUREMENT_ONLY','REAL_FUNDS',
+                              'SOURCE_QUALIFICATION_ONLY_AND_NATIVE'):
+                issuer['scope']=bad_scope;issuer_path.write_bytes(BUILD.encoded(issuer))
+                route['source_review']['sha256']=BUILD.file_hash(issuer_path)
+                with self.subTest(scope=bad_scope),self.assertRaisesRegex(ValueError,'FORMAL_SOURCE_VIEW_ISSUER'):
+                    BUILD.validate_formal_source_view_binding(route,binding)
+            issuer['scope']='SOURCE_QUALIFICATION_ONLY'
+            issuer['primary_review']='FAIL: synthetic review';issuer_path.write_bytes(BUILD.encoded(issuer))
+            route['source_review']['sha256']=BUILD.file_hash(issuer_path)
+            with self.assertRaisesRegex(ValueError,'FORMAL_SOURCE_VIEW_ISSUER'):
+                BUILD.validate_formal_source_view_binding(route,binding)
+
+    def test_publisher_keeps_old_producer_signature_and_passes_only_explicit_v2_pin(self):
+        spec=importlib.util.spec_from_file_location('public_publisher_compatibility',HERE/'publish.py')
+        publisher=importlib.util.module_from_spec(spec);spec.loader.exec_module(publisher)
+        route={'schema':'cec-w07-w08-successor-route-v1','stage_evidence_root':'/public/output/stages',
+               'target':'/public/target','artifact_root_w07':'/public/art07','artifact_root':'/public/art08',
+               'candidate_root_w07':'/public/cand07','candidate_root':'/public/cand08',
+               'source_review':{'path':'/public/review.json','sha256':'1'*64},
+               'external_manifest':{'path':'/public/external.json','sha256':'2'*64},
+               'guard_candidate':{'path':'/public/guard.json','sha256':'3'*64},
+               'toolchain':{'cargo':'/public/cargo'}}
+        # Public inert interface fixture: no source validation or execution is claimed.
+        signature=('checkout,support,output,target_dir,artifact_w07,artifact_w08,candidate_w07,candidate_w08,'
+                   '*,route_path,route_sha256,source_review,source_review_sha256,external_manifest,'
+                   'external_manifest_sha256,guard_candidate,guard_candidate_sha256,cargo')
+        old_raw=('def configure('+signature+'):\n    pass\n'
+                 'def load_route():\n    return '+repr(route)+'\n').encode()
+        publisher.load_producer(route,old_raw)
+        route.update(schema=BUILD.ROUTE_V2,source_view={'path':'/public/formal.json','sha256':'4'*64})
+        new_raw=('def configure('+signature+',source_view_binding,source_view_binding_sha256):\n'
+                 '    global actual_pair\n    actual_pair=(source_view_binding,source_view_binding_sha256)\n'
+                 'def load_route():\n    return '+repr(route)+'\n').encode()
+        producer=publisher.load_producer(route,new_raw)
+        self.assertEqual(producer.actual_pair,('/public/formal.json','4'*64))
+
+    def test_wrapper_pin_is_checked_before_any_authenticated_code_executes(self):
+        with self.configured() as (root,route):
+            wrapper=BUILD.R/'scripts/cec-ram-only.py';wrapper.parent.mkdir(parents=True)
+            wrapper.write_text('raise RuntimeError("must never execute")\n')
+            binding=Path(route['source_view']['path']);binding.write_text('{}\n')
+            route['source_view']['path']=str(binding)
+            route['source_sha256']['scripts/cec-ram-only.py']='0'*64
+            with self.assertRaisesRegex(ValueError,'FORMAL_SOURCE_VIEW_WRAPPER_PIN'):
+                BUILD.formal_source_view(route)
+
+
 if __name__=='__main__':
     unittest.main()

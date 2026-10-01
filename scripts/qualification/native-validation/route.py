@@ -36,7 +36,9 @@ def create(args):
         external_manifest=args.external_manifest,
         external_manifest_sha256=args.external_manifest_sha256,
         guard_candidate=args.guard_candidate,
-        guard_candidate_sha256=args.guard_candidate_sha256,cargo=args.cargo)
+        guard_candidate_sha256=args.guard_candidate_sha256,cargo=args.cargo,
+        source_view_binding=args.source_view_binding,
+        source_view_binding_sha256=args.source_view_binding_sha256)
 
     B.need(not B.EVIDENCE.exists() and not B.EVIDENCE.is_symlink(),'OUTPUT_CREATE_ONLY')
     B.need(B.EVIDENCE.parent==B.S and B.S.is_dir(),'OUTPUT_PARENT')
@@ -108,6 +110,8 @@ def create(args):
             'rustc':str(B.TOOLROOT/'rustc'),'rustdoc':str(B.TOOLROOT/'rustdoc'),
             'clang':str(B.CLANG)},
         'resources':{'cpus':'0-3','memory_gib':16,'cargo_jobs':4,'rayon_threads':2}}
+    if B.SOURCE_VIEW_REFERENCE is not None:
+        value.update(schema=B.ROUTE_V2,source_view=B.SOURCE_VIEW_REFERENCE)
     B.route_shape(value)
     source_snapshot=B.source_check(value)
     result=B.write_new(B.ROUTE,value)
@@ -140,6 +144,8 @@ def parser():
     command.add_argument('--external-manifest-sha256',required=True)
     command.add_argument('--guard-candidate',type=Path,required=True)
     command.add_argument('--guard-candidate-sha256',required=True)
+    command.add_argument('--source-view-binding',type=Path)
+    command.add_argument('--source-view-binding-sha256')
     command.add_argument('--cargo',type=Path,help='selected Cargo executable; defaults to rustup toolchain in the checkout')
     return result
 

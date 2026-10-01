@@ -39,6 +39,18 @@ MEASURED_AUTHORITY = "cec-a5-w06-measured-authority-v1"
 OWNER_MEASURED_AUTHORITY = "cec-a5-w06-owner-measured-authority-v1"
 OWNER_MEASURED_STATE = "REVIEWED_OPERATIONAL_MEASUREMENT_ONLY"
 OWNER_PREPARER = "scripts/cec-namespace-benchmark-prepare.py"
+OWNER_BINDING_V1 = "cec-owner-direct-measurement-operational-binding-v1"
+OWNER_BINDING_V2 = "cec-owner-direct-measurement-operational-binding-v2"
+OWNER_BINDING_CHANGED_V1 = {OWNER_PREPARER, "scripts/ironwood-concurrent-namespace.py",
+    SOURCE, "crates/cec-lab/tests/a5_conflict_native.py"}
+OWNER_BINDING_CHANGED_V2 = OWNER_BINDING_CHANGED_V1 | {"scripts/cec-ram-only.py",
+    "scripts/cec-bench-concurrent.py", "scripts/cec-concurrent-export.py",
+    "scripts/cec-n02-positive-inputs.py", "crates/cec-lab/tests/ironwood_n02_native.py",
+    "crates/cec-lab/tests/ironwood_n02_positive_adapter.py",
+    "crates/cec-lab/tests/test_n02_positive_inputs.py",
+    "crates/cec-lab/tests/test_positive_coordinator_integration.py"}
+OWNER_SOURCE_VIEW_FIELDS = {"canonical_repo", "state_directory", "source_checkout",
+    "source_checkout_identity", "state_directory_identity"}
 ORIGINAL_MEASURED_AUTHORITY = {
     "path": ("/media/echo/WD4TB1/privacy_coin/cec-support/evidence/"
         "native-validation-successor-a4-a5-20260930-candidate-01/canonical/"
@@ -487,21 +499,28 @@ def owner_measurement_binding(value, B, binding_reference):
         code = str(error)
         raise Failure(code if re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", code)
                       else "W06_OWNER_MEASUREMENT_REFUSED") from error
-    fields = {"schema", "state", "source_commit", "source_tree", "source_sha256", "changed_paths",
+    base_fields = {"schema", "state", "source_commit", "source_tree", "source_sha256", "changed_paths",
         "current_operational_tests", "requirements_promoted", "owner_authority", "parent_campaign",
         "historical_route", "historical_adoption", "historical_qualification", "failed_slot_01",
         "original_typed_authorities", "compiled_base", "operational_source_archive", "publisher",
         "operational_output", "historical_source_sha256"}
+    schema = binding.get("schema") if type(binding) is dict else None
+    fields = base_fields | ({"operational_source_view"} if schema == OWNER_BINDING_V2 else set())
+    changed = OWNER_BINDING_CHANGED_V2 if schema == OWNER_BINDING_V2 else OWNER_BINDING_CHANGED_V1
     need(type(binding) is dict and set(binding) == fields
-         and binding.get("schema") == "cec-owner-direct-measurement-operational-binding-v1"
+         and schema in {OWNER_BINDING_V1, OWNER_BINDING_V2}
          and binding.get("state") == OWNER_MEASURED_STATE
          and binding.get("source_commit") == value["source_commit"]
          and binding.get("source_sha256") == value["source_sha256"]
-         and binding.get("current_operational_tests") == "NOT_RUN_OWNER_STOP_TESTING"
+         and binding.get("current_operational_tests") in {
+             "NOT_RUN_OWNER_STOP_TESTING", "NOT_RUN_AT_BINDING_CREATION"}
          and binding.get("requirements_promoted") == []
-         and set(binding.get("changed_paths", ())) == {OWNER_PREPARER,
-             "scripts/ironwood-concurrent-namespace.py", SOURCE,
-             "crates/cec-lab/tests/a5_conflict_native.py"}
+         and binding.get("changed_paths") == sorted(changed)
+         and (schema != OWNER_BINDING_V2
+              or type(binding.get("operational_source_view")) is dict
+              and set(binding["operational_source_view"]) in (
+                  OWNER_SOURCE_VIEW_FIELDS,
+                  OWNER_SOURCE_VIEW_FIELDS | {"system_tool_origins"}))
          and binding.get("original_typed_authorities", {}).get("w06") == ORIGINAL_MEASURED_AUTHORITY,
          "W06_OWNER_BINDING_FIELDS")
     return binding

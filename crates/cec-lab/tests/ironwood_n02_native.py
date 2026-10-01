@@ -241,13 +241,17 @@ def validate_run_binding(contract, run, generated):
     validators = manifest.get("validators")
     need(type(validators) is list and [v.get("operator_id") for v in validators]
          == ["v000", "v001", "v002", "v003"], "N02_N4_ROSTER")
+    native_by_name = {row.get("operator_id"): row for row in validators
+                      if type(row) is dict}
     public = generated.get("validators") if type(generated) is dict else None
     need(type(public) is list and len(public) == 4, "N02_GENERATED_ROSTER")
     by_name = {row.get("operator_id"): row for row in public if type(row) is dict}
     need(set(by_name) == {"v000", "v001", "v002", "v003"}
+         and set(native_by_name) == set(by_name)
          and by_name[SENDER].get("libp2p_peer_id") == contract["sender"]["peer_id"]
          and by_name[TARGET].get("libp2p_peer_id") == contract["target"]["peer_id"]
-         and by_name[TARGET].get("engine_node_id") == contract["target"]["engine_node_id"],
+         and native_by_name[TARGET].get("engine_node_id")
+             == contract["target"]["engine_node_id"],
          "N02_TRANSPORT_PEER_BINDING")
     return True
 
