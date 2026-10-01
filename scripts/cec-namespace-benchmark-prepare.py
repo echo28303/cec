@@ -211,10 +211,16 @@ def identity(m):
             m.st_mtime_ns, m.st_ctime_ns)
 
 
+ARTIFACT_HELPER_SHA256 = 'b01c0eb41dd1c6c3d7a493efb6d9e006f8d9783930231dd62027b230c1a4596e'
+CANONICAL_ARTIFACT_STORE = Path('/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store')
+
+
 class Reads:
     """Hold public inputs; recheck exact bytes and named inode before publication."""
     def __init__(self):
         self.rows = []
+        self.image_rows = []
+        self.artifacts = None
         self.system_tool_validator = None
         self.total = 0
         self.maximum_total = READ_INPUT_TOTAL_MAX
@@ -265,7 +271,95 @@ class Reads:
             os.close(fd)
             raise
 
+    def bind_artifacts(self, source_pin):
+        need(source_pin == ARTIFACT_HELPER_SHA256, 'ARTIFACT_HELPER_SOURCE_PIN')
+        source = ROOT / 'scripts/cec_artifacts.py'
+        raw = self.read(source, 1024**2, digest(source_pin))
+        module = types.ModuleType('cec_preparer_artifacts')
+        module.__file__ = str(source)
+        exec(compile(raw, str(source), 'exec'), module.__dict__)
+        self.artifacts = module.Store(root=CANONICAL_ARTIFACT_STORE, create=False)
+
+    def image_pin(self, fd, size, expected):
+        os.lseek(fd, 0, os.SEEK_SET)
+        hashed = hashlib.sha256()
+        remaining = size
+        while remaining:
+            chunk = os.read(fd, min(1024**2, remaining))
+            need(bool(chunk), 'ARTIFACT_IMAGE_TRUNCATED')
+            hashed.update(chunk)
+            remaining -= len(chunk)
+        need(hashed.hexdigest() == expected, 'ARTIFACT_IMAGE_PIN')
+        os.lseek(fd, 0, os.SEEK_SET)
+
+    def image(self, target, expected, size=None, *, maximum=2*1024**3, elf=False, hold=True):
+        """Only exact read-only canonical objects can have multiple links."""
+        need(self.artifacts is not None, 'ARTIFACT_STORE_UNBOUND')
+        expected = digest(expected)
+        fd = open_path(target)
+        try:
+            info = os.fstat(fd)
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                 and stat.S_IMODE(info.st_mode) == 0o500 and 0 < info.st_size <= maximum
+                 and (size is None or type(size) is int and size == info.st_size), 'ARTIFACT_IMAGE_METADATA')
+            obj = self.artifacts.verify(expected, info.st_size)
+            need(os.path.samestat(info, obj.stat(follow_symlinks=False))
+                 and identity(info) == identity(os.fstat(fd)), 'ARTIFACT_IMAGE_BINDING')
+            named = open_path(target)
+            try:
+                need(identity(info) == identity(os.fstat(named)), 'ARTIFACT_IMAGE_CHANGED')
+            finally:
+                os.close(named)
+            self.image_pin(fd, info.st_size, expected)
+            need(identity(info) == identity(os.fstat(fd)), 'ARTIFACT_IMAGE_CHANGED')
+            need(not elf or os.read(fd, 4) == b'\x7fELF', 'ARTIFACT_IMAGE_ELF')
+            if hold:
+                self.image_rows.append((target, fd, identity(info), expected))
+            else:
+                os.close(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def run_images(self, run, manifest, build, artifact_binding):
+        """Verify the initializer's exact retained executable bundle."""
+        binary_names = {'node':'cec-node', 'wallet':'cec-wallet', 'generator':'cec-lab',
+            'engine':'cometbft', 'helper':'cec-engine-observer', 'engine_guard':'cec-engine-guard',
+            'driver':'cec-lab-driver.py', 'scenario':'cec-scenarios.py', 'artifact_helper':'cec_artifacts.py'}
+        need(set(manifest['binaries']) == set(binary_names), 'BINARY_ROLES')
+        for role, name in binary_names.items():
+            need(manifest['binaries'][role]['file'] == 'bin/'+name, 'BINARY_PATH')
+        # The initializer retains a scenario image as well as the seven
+        # measured network images. Bind it to the reviewed source, without
+        # adding another executable role to the network-freeze schema.
+        scenario_sha = digest(build['source_files']['scripts/cec-scenarios.py'])
+        need(manifest['binaries']['scenario']['sha256'] == scenario_sha, 'SCENARIO_SOURCE_PIN')
+        need(manifest['binaries']['artifact_helper']['sha256'] == ARTIFACT_HELPER_SHA256
+             == build['source_files']['scripts/cec_artifacts.py'], 'ARTIFACT_HELPER_RUN_PIN')
+        fields(artifact_binding, {'schema', 'store', 'build_id', 'roles'})
+        need(artifact_binding['schema'] == 'cec-run-artifact-build-v1'
+             and artifact_binding['store'] == str(CANONICAL_ARTIFACT_STORE)
+             and set(artifact_binding['roles']) == set(binary_names), 'ARTIFACT_RUN_BINDING')
+        selected_id, selected_build = self.artifacts.select(digest(artifact_binding['build_id']))
+        need(selected_id == artifact_binding['build_id']
+             and selected_build['roles'] == artifact_binding['roles'], 'ARTIFACT_BUILD_PIN')
+        for role, name in binary_names.items():
+            row = artifact_binding['roles'][role]
+            fields(row, {'sha256', 'bytes'})
+            need(row['sha256'] == manifest['binaries'][role]['sha256'], 'ARTIFACT_ROLE_PIN')
+            self.image(run/'bin'/name, row['sha256'], row['bytes'])
+
     def recheck(self):
+        for target, fd, original, expected in self.image_rows:
+            named = open_path(target)
+            try:
+                need(identity(os.fstat(named)) == original == identity(os.fstat(fd)), 'ARTIFACT_IMAGE_CHANGED')
+                self.image_pin(fd, original[5], expected)
+                obj = self.artifacts.verify(expected, original[5])
+                need(os.path.samestat(os.fstat(fd), obj.stat(follow_symlinks=False))
+                     and identity(os.fstat(fd)) == original, 'ARTIFACT_IMAGE_CHANGED')
+            finally:
+                os.close(named)
         for p, fd, original, expected in self.rows:
             named = open_path(p)
             try:
@@ -279,7 +373,7 @@ class Reads:
             need(h.hexdigest() == expected and identity(os.fstat(fd)) == original, 'INPUT_CHANGED')
 
     def close(self):
-        for _, fd, _, _ in self.rows:
+        for _, fd, _, _ in self.rows + self.image_rows:
             os.close(fd)
 
 
@@ -1005,7 +1099,7 @@ def wrapper(label, timeout, memory, cpus):
 def initializer_argv(p, network):
     images = {k: v['path'] for k, v in network['binaries'].items()}
     argv = owner_wrapper(p, p['initializer_label'], 600, 32, p['initializer_cpus'])
-    argv += ['env', 'CEC_LAB_REPOSITORY='+str(ROOT), 'RAYON_NUM_THREADS=2', 'GOMAXPROCS=1',
+    argv += ['env', 'CEC_LAB_REPOSITORY='+str(ROOT), 'RAYON_NUM_THREADS=2', 'GOMAXPROCS=1', 'CEC_ARTIFACT_STORE='+str(CANONICAL_ARTIFACT_STORE),
              images['generator'], 'init', '--run-dir', p['run'], '--input', p['references']['initializer_plan']['path']]
     for option, role in [('generator', 'generator'), ('node', 'node'), ('wallet', 'wallet'),
                          ('engine', 'engine'), ('helper', 'helper')]:
@@ -1094,16 +1188,7 @@ def positive_authority(p, build, driver, network, reads, runtime):
     binary = sidecar['binary']; fields(binary, {'path', 'sha256'})
     helper_path = path(binary['path'])
     need(helper_path == Path(p['run'])/'bin/n02_malformed_pressure', 'POSITIVE_HELPER_PATH')
-    helper_raw = reads.read(helper_path, POSITIVE_SUPPLEMENTAL_IMAGE_MAX,
-                            digest(binary['sha256']), True)
-    helper_fd = open_path(helper_path)
-    try:
-        metadata = os.fstat(helper_fd)
-        need(helper_raw.startswith(b'\x7fELF') and stat.S_IMODE(metadata.st_mode) == 0o500
-             and metadata.st_uid == os.getuid() and metadata.st_nlink == 1,
-             'POSITIVE_HELPER_IMAGE')
-    finally:
-        os.close(helper_fd)
+    reads.image(helper_path, digest(binary['sha256']), maximum=POSITIVE_SUPPLEMENTAL_IMAGE_MAX, elf=True)
     observer = network.get('binaries', {}).get('helper')
     need(type(observer) is dict and set(observer) == {'path', 'sha256'}
          and observer['sha256'] != binary['sha256'], 'POSITIVE_OBSERVER_DISTINCT')
@@ -1133,16 +1218,7 @@ def positive_authority(p, build, driver, network, reads, runtime):
     proof_path = path(proof_binary['path'])
     need(proof_path == Path(p['run'])/'bin/a4_malformed_proof'
          and proof_path != helper_path, 'POSITIVE_PROOF_PATH')
-    proof_raw = reads.read(proof_path, POSITIVE_SUPPLEMENTAL_IMAGE_MAX,
-                           digest(proof_binary['sha256']), True)
-    proof_fd = open_path(proof_path)
-    try:
-        metadata = os.fstat(proof_fd)
-        need(proof_raw.startswith(b'\x7fELF') and stat.S_IMODE(metadata.st_mode) == 0o500
-             and metadata.st_uid == os.getuid() and metadata.st_nlink == 1,
-             'POSITIVE_PROOF_IMAGE')
-    finally:
-        os.close(proof_fd)
+    reads.image(proof_path, digest(proof_binary['sha256']), maximum=POSITIVE_SUPPLEMENTAL_IMAGE_MAX, elf=True)
     archive = {'path': build['source_archive'], 'sha256': build['source_archive_sha256']}
     return {'schema':POSITIVE_AUTHORITY_SCHEMA, 'source_commit':p['source_commit'],
             'build':p['references']['build_freeze'], 'source_archive':archive,
@@ -1337,6 +1413,7 @@ def command(p, dest, input_raw, bench_raw):
             '--property=TimeoutStopSec=45', '--property=KillMode=control-group',
             '--property=SendSIGKILL=yes', '--setenv=CEC_LAB_REPOSITORY='+str(ROOT),
             '--setenv=RAYON_NUM_THREADS=2', '--setenv=GOMAXPROCS=1',
+            '--setenv=CEC_ARTIFACT_STORE='+str(CANONICAL_ARTIFACT_STORE),
             *view_properties,
             str(dest/'bin/python'), '-I', '-B', str(ROOT/'scripts/ironwood-concurrent-namespace.py'),
             *(['--n02-positive'] if p['execution'] == POSITIVE_EXECUTION else []),
@@ -1387,6 +1464,7 @@ def execute(plan_path, pin):
             ('build_freeze', 'driver_freeze', 'network_freeze', 'workload', 'initializer_plan')]
         image_layout(p, build, driver, network)
         source_join(p, build, driver, network, reads)
+        reads.bind_artifacts(build['source_files'].get('scripts/cec_artifacts.py'))
         validation_publication(p, build, driver, network, refs)
         reads.read(Path(build['source_archive']), 64*1024**2, build['source_archive_sha256'], True)
         for label, cpus, mem in [('initializer', p['initializer_cpus'], 32), ('freeze_command', p['freeze_cpus'], 4)]:
@@ -1465,18 +1543,7 @@ def execute(plan_path, pin):
                 driver_freeze_sha256=p['references']['driver_freeze']['sha256'], network_freeze=Path(p['references']['network_freeze']['path']),
                 network_freeze_sha256=p['references']['network_freeze']['sha256'], driver=Path(driver['binaries']['driver']['path']),
                 driver_sha256=driver['binaries']['driver']['sha256'])
-            binary_names = {'node':'cec-node', 'wallet':'cec-wallet', 'generator':'cec-lab',
-                'engine':'cometbft', 'helper':'cec-engine-observer', 'engine_guard':'cec-engine-guard',
-                'driver':'cec-lab-driver.py', 'scenario':'cec-scenarios.py'}
-            need(set(manifest['binaries']) == set(binary_names), 'BINARY_ROLES')
-            for role, name in binary_names.items():
-                need(manifest['binaries'][role]['file'] == 'bin/'+name, 'BINARY_PATH')
-            # The initializer retains a scenario image as well as the seven
-            # measured network images. Bind it to the reviewed source, without
-            # adding another executable role to the network-freeze schema.
-            scenario_sha = digest(build['source_files']['scripts/cec-scenarios.py'])
-            need(manifest['binaries']['scenario']['sha256'] == scenario_sha, 'SCENARIO_SOURCE_PIN')
-            reads.read(run/'bin/cec-scenarios.py', 8*1024**2, scenario_sha, True)
+            reads.run_images(run, manifest, build, immutable('artifact-build.json'))
             run_view = types.SimpleNamespace(path=run, manifest=manifest,
                 binary=lambda role: str(run/manifest['binaries'][role]['file']))
             qualified_freezes = None
@@ -1536,8 +1603,9 @@ def execute(plan_path, pin):
                     need(authority_value['source_commit'] == p['source_commit'] == manifest['code_commit'],
                          'PRIVACY_AUTHORITY_RUN_SOURCE_JOIN')
                     role = authority_value['roles'][PRIVACY_HELPER_ROLE]
-                    create(run / 'bin' / PRIVACY_HELPER_ROLE,
-                           reads.read(paths[PRIVACY_HELPER_ROLE], 2*1024**3, role['sha256']), 0o500)
+                    reads.image(paths[PRIVACY_HELPER_ROLE], role['sha256'], hold=False)
+                    reads.artifacts.materialize(role['sha256'], run/'bin'/PRIVACY_HELPER_ROLE)
+                    reads.image(run/'bin'/PRIVACY_HELPER_ROLE, role['sha256'])
                     privacy.validate_authority(authority_value,
                         {'input': {'build_freeze': p['references']['build_freeze']}}, qualified_freezes, B, run_view)
                 if recovery is not None:
@@ -1574,10 +1642,10 @@ def execute(plan_path, pin):
                         {'input': {'build_freeze': p['references']['build_freeze']}},
                         qualified_freezes, B)
                     helper_record = authority_value['roles'][RECOVERY_HELPER_ROLE]
-                    helper_raw = reads.read(helper_paths[RECOVERY_HELPER_ROLE],
-                        512*1024**2, helper_record['sha256'])
+                    reads.image(helper_paths[RECOVERY_HELPER_ROLE], helper_record['sha256'], hold=False)
                     helper_target = run / 'bin' / RECOVERY_HELPER_ROLE
-                    create(helper_target, helper_raw, 0o500)
+                    reads.artifacts.materialize(helper_record['sha256'], helper_target)
+                    reads.image(helper_target, helper_record['sha256'])
                     recovery.validate_authority(authority_value,
                         {'input': {'build_freeze': p['references']['build_freeze']}},
                         qualified_freezes, B, run_view)

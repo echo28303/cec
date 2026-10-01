@@ -73,7 +73,35 @@ def cgroup():
     return value
 
 
+
+ARTIFACT_HELPER_SHA256 = "b01c0eb41dd1c6c3d7a493efb6d9e006f8d9783930231dd62027b230c1a4596e"
+CANONICAL_ARTIFACT_STORE = Path("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store")
+
+def artifact_store():
+    """Load authenticated maintained helper bytes for executable aliases only."""
+    import types
+    path = Path(__file__).resolve().parent / "cec_artifacts.py"
+    require(path.resolve(strict=True) == path, "NAMESPACE_ARTIFACT_HELPER_PATH")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    def version(info):
+        return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+                and before.st_nlink == 1 and not before.st_mode & 0o022
+                and 0 < before.st_size <= 1024**2, "NAMESPACE_ARTIFACT_HELPER_METADATA")
+        raw = stream.read(1024**2 + 1)
+        require(len(raw) == before.st_size and version(before) == version(os.fstat(stream.fileno()))
+                == version(path.lstat()) and hashlib.sha256(raw).hexdigest() == ARTIFACT_HELPER_SHA256,
+                "NAMESPACE_ARTIFACT_HELPER_CHANGED")
+    module = types.ModuleType("cec_namespace_artifacts")
+    module.__file__ = str(path)
+    exec(compile(raw, str(path), "exec"), module.__dict__)
+    return module.Store(root=os.environ.get("CEC_ARTIFACT_STORE", str(CANONICAL_ARTIFACT_STORE)), create=False)
+
 def verified_executable(path, expected_hash, deadline):
+    require(time.monotonic() < deadline, 'NAMESPACE_EXEC_DEADLINE')
     path = Path(path)
     require(path.is_absolute() and path.resolve(strict=True) == path
             and re.fullmatch('[0-9a-f]{64}', expected_hash), 'NAMESPACE_EXECUTABLE_PATH')
@@ -81,8 +109,12 @@ def verified_executable(path, expected_hash, deadline):
     try:
         first = os.fstat(fd)
         require(stat.S_ISREG(first.st_mode) and stat.S_IMODE(first.st_mode) == 0o500
-                and first.st_uid == os.getuid() and first.st_nlink == 1
+                and first.st_uid == os.getuid()
                 and 4 <= first.st_size <= MAX_EXECUTABLE, 'NAMESPACE_EXECUTABLE_FILE')
+        obj = None
+        if first.st_nlink != 1:
+            obj = artifact_store().verify(expected_hash, size=first.st_size, deadline=deadline)
+            require(os.path.samestat(first, obj.lstat()), 'NAMESPACE_SHARED_EXECUTABLE_BINDING')
         digest, count = hashlib.sha256(), 0
         while True:
             require(time.monotonic() < deadline, 'NAMESPACE_EXEC_DEADLINE')
@@ -97,7 +129,9 @@ def verified_executable(path, expected_hash, deadline):
         last = os.fstat(fd)
         fields = ('st_dev', 'st_ino', 'st_mode', 'st_uid', 'st_nlink', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
         require(all(getattr(first, key) == getattr(last, key) for key in fields)
-                and os.path.samestat(last, os.stat(path, follow_symlinks=False))
+                and all(getattr(first, key) == getattr(os.stat(path, follow_symlinks=False), key) for key in fields)
+                and path.resolve(strict=True) == path
+                and (obj is None or all(getattr(first, key) == getattr(obj.lstat(), key) for key in fields))
                 and count == last.st_size and digest.hexdigest() == expected_hash,
                 'NAMESPACE_EXECUTABLE_CHANGED')
         return fd, {'device': last.st_dev, 'inode': last.st_ino, 'sha256': expected_hash}

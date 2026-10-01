@@ -81,7 +81,8 @@ class SelectedPreparation(unittest.TestCase):
     def fixture(self, which='W07', kind='real_wallet', mode='cec', execution='concurrent'):
         with tempfile.TemporaryDirectory(prefix='cec-public-w07-preparation-') as tmp:
             root, support = Path(tmp) / 'repo', Path(tmp) / 'public-support'
-            with patch.object(P, 'ROOT', root), patch.object(P, 'SUPPORT', support):
+            with patch.object(P, 'ROOT', root), patch.object(P, 'SUPPORT', support), \
+                    patch.object(P,'CANONICAL_ARTIFACT_STORE',root/'.local/artifact-store'):
                 p, job, runtime, contract, tools, calls = F.StructuralComposition().fixture(root, execution, kind)
 
                 def reference(name, value):

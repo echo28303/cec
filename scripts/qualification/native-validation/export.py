@@ -19,6 +19,9 @@ import re
 import signal
 import stat
 import sys
+import types
+
+ARTIFACT_HELPER_SHA256 = 'b01c0eb41dd1c6c3d7a493efb6d9e006f8d9783930231dd62027b230c1a4596e'
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -107,7 +110,7 @@ def read_json(path: Path, *, maximum=MAX_JSON, private=False) -> dict:
     return value
 
 
-def hash_file(path: Path, *, maximum=MAX_IMAGE, private=False) -> tuple[str, int]:
+def hash_file(path: Path, *, maximum=MAX_IMAGE, private=False, image_sha256=None) -> tuple[str, int]:
     path = canonical(path)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -116,8 +119,13 @@ def hash_file(path: Path, *, maximum=MAX_IMAGE, private=False) -> tuple[str, int
     try:
         before = os.fstat(fd)
         need(stat.S_ISREG(before.st_mode) and before.st_uid in (os.getuid(), 0)
-             and before.st_nlink == 1 and 0 <= before.st_size <= maximum,
+             and (before.st_nlink == 1 or image_sha256 is not None) and 0 <= before.st_size <= maximum,
              'INPUT_FILE_IDENTITY')
+        if before.st_nlink != 1:
+            store = artifact_store(create=False)
+            obj = store.verify(image_sha256, size=before.st_size)
+            need(before.st_uid == os.getuid() and stat.S_IMODE(before.st_mode) == 0o500
+                 and os.path.samestat(before, obj.stat(follow_symlinks=False)), 'SHARED_IMAGE_BINDING')
         if private:
             need(before.st_uid == os.getuid() and before.st_mode & 0o077 == 0,
                  'PRIVATE_INPUT_MODE')
@@ -385,47 +393,39 @@ def parse_test_evidence(log: bytes, route: dict, target: Path) -> tuple[dict, tu
     return artifact, counts
 
 
+def artifact_store(*, create=True):
+    """Execute only the source-pinned helper bytes held by this reader."""
+    path = ROOT / 'scripts/cec_artifacts.py'
+    need(path.is_absolute() and path.resolve(strict=True) == path, 'ARTIFACT_HELPER_SOURCE_PATH')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        need(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+             and not before.st_mode & 0o022 and 0 < before.st_size <= 1024**2,
+             'ARTIFACT_HELPER_SOURCE_METADATA')
+        raw = stream.read(1024**2 + 1)
+        version = lambda info: (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+            info.st_gid, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        need(len(raw) == before.st_size and version(before) == version(os.fstat(stream.fileno()))
+             == version(path.stat(follow_symlinks=False)), 'ARTIFACT_HELPER_SOURCE_CHANGED')
+    need(sha(raw) == ARTIFACT_HELPER_SHA256, 'ARTIFACT_HELPER_SOURCE_HASH')
+    module = types.ModuleType('cec_native_artifacts')
+    module.__file__ = str(path)
+    sys.modules[module.__name__] = module
+    exec(compile(raw, str(path), 'exec'), module.__dict__)
+    return module.Store(create=create)
+
 def copy_retained_image(source: Path, destination: Path) -> dict:
     source = canonical(source)
     destination = canonical(destination, exists=False)
     private_directory(destination.parent)
     source_hash, source_size = hash_file(source, maximum=MAX_IMAGE)
     need(source_size >= 4, 'SCANNER_SOURCE_IMAGE_SIZE')
-    source_fd = None
-    output_fd = None
-    try:
-        source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-        output_fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o500)
-    except OSError as error:
-        if source_fd is not None:
-            os.close(source_fd)
-        raise Refused('SCANNER_IMAGE_COPY_OPEN') from error
-    try:
-        os.fchmod(output_fd, 0o500)
-        copied = 0
-        while True:
-            part = os.read(source_fd, 1024 * 1024)
-            if not part:
-                break
-            copied += len(part)
-            need(copied <= MAX_IMAGE, 'SCANNER_IMAGE_COPY_LIMIT')
-            view = memoryview(part)
-            while view:
-                written = os.write(output_fd, view)
-                need(written > 0, 'SCANNER_IMAGE_COPY_WRITE')
-                view = view[written:]
-        os.fsync(output_fd)
-        info = os.fstat(output_fd)
-        need(copied == source_size and stat.S_ISREG(info.st_mode)
-             and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o500
-             and info.st_nlink == 1 and info.st_size == source_size,
-             'SCANNER_IMAGE_COPY_IDENTITY')
-    finally:
-        if source_fd is not None:
-            os.close(source_fd)
-        if output_fd is not None:
-            os.close(output_fd)
-    result_hash, result_size = hash_file(destination, maximum=MAX_IMAGE, private=True)
+    store = artifact_store()
+    pin = store.import_file(source, expected=source_hash)
+    store.materialize(pin, destination, size=source_size)
+    result_hash, result_size = hash_file(destination, maximum=MAX_IMAGE, private=True,
+                                         image_sha256=source_hash)
     source_hash_after, source_size_after = hash_file(source, maximum=MAX_IMAGE)
     need(result_hash == source_hash == source_hash_after and result_size == source_size == source_size_after,
          'SCANNER_IMAGE_COPY_HASH')

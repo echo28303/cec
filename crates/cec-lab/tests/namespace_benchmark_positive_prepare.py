@@ -126,7 +126,7 @@ class PositivePreparation(unittest.TestCase):
             support = Path(temporary) / "support"
             evidence = support / "evidence"
             run = root / ".local/runs/ironwood-n4-cec-n02-01"
-            (run / "bin").mkdir(parents=True)
+            (run / "bin").mkdir(parents=True, mode=0o700)
             evidence.mkdir(parents=True)
             plan = base_plan(root, support, True)
 
@@ -139,6 +139,13 @@ class PositivePreparation(unittest.TestCase):
             paths = required | {f"public/source-{index}.txt" for index in range(23)}
             self.assertEqual(len(paths), P.POSITIVE_SOURCE_COUNT)
             full = {name: P.sha(("source:" + name).encode()) for name in paths}
+            source_helper=root/'scripts/cec_artifacts.py';source_helper.parent.mkdir(parents=True,mode=0o700)
+            source_helper.write_bytes((ROOT/'scripts/cec_artifacts.py').read_bytes());source_helper.chmod(0o600)
+            full['scripts/cec_artifacts.py']=P.sha(source_helper.read_bytes())
+            self.assertEqual(full['scripts/cec_artifacts.py'],P.ARTIFACT_HELPER_SHA256)
+            spec=importlib.util.spec_from_file_location('positive_real_artifact_fixture',source_helper)
+            artifact=importlib.util.module_from_spec(spec);spec.loader.exec_module(artifact)
+            store=artifact.Store(root=root/'.local/artifact-store',free_margin=0)
             build = {"source_commit": plan["source_commit"], "source_files": full,
                      "source_archive": str(root / ".local/public-source.tar"),
                      "source_archive_sha256": "9" * 64}
@@ -170,6 +177,10 @@ class PositivePreparation(unittest.TestCase):
             proof = run / "bin/a4_malformed_proof"
             proof.write_bytes(b"\x7fELFpublic synthetic proof generator\n")
             proof.chmod(0o500)
+            # Publish independent objects, then retain genuine store-backed aliases.
+            for image in (helper,proof):
+                compiler=image.with_name(image.name+'-compiler');image.rename(compiler)
+                pin=store.import_file(compiler);store.materialize(pin,image)
             proof_sidecar = {
                 "schema": P.POSITIVE_PROOF_SCHEMA, "state": "REVIEWED_LOCAL_BUILD",
                 "source_commit": plan["source_commit"],
@@ -189,9 +200,11 @@ class PositivePreparation(unittest.TestCase):
             runtime = types.SimpleNamespace(positive_source_paths=lambda: set(paths))
             reads = P.Reads()
             try:
-                with patch.object(P, "ROOT", root), patch.object(P, "SUPPORT", support):
+                with patch.object(P, "ROOT", root), patch.object(P, "SUPPORT", support), \
+                        patch.object(P,'CANONICAL_ARTIFACT_STORE',store.root):
+                    reads.bind_artifacts(full['scripts/cec_artifacts.py'])
                     authority = P.positive_authority(plan, build, driver, network, reads, runtime)
-                    self.assertEqual(authority["source_sha256"], full)
+                    self.assertEqual(authority["source_sha256"], {name:full[name]for name in paths})
                     self.assertEqual(set(authority["source_sha256"]), paths)
                     self.assertEqual(authority["source_archive"], {
                         "path": build["source_archive"], "sha256": build["source_archive_sha256"]})

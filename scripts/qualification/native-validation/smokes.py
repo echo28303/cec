@@ -23,6 +23,8 @@ import sys
 import time
 import types
 
+ARTIFACT_HELPER_SHA256 = 'b01c0eb41dd1c6c3d7a493efb6d9e006f8d9783930231dd62027b230c1a4596e'
+
 HERE = Path(__file__).resolve().parent
 INPUTS = HERE / 'inputs'
 DEFAULT_CHECKOUT = HERE.parents[2]
@@ -112,12 +114,39 @@ def open_pinned(path: Path) -> int:
         raise Refused('PINNED_FILE_OPEN_FAILED') from error
 
 
-def file_sha(path: Path, maximum: int = 64 * 1024**2) -> str:
+def artifact_store(*, create=True):
+    """Execute only the source-pinned helper bytes held by this reader."""
+    path = R / 'scripts/cec_artifacts.py'
+    need(path.is_absolute() and path.resolve(strict=True) == path, 'ARTIFACT_HELPER_SOURCE_PATH')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        need(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+             and not before.st_mode & 0o022 and 0 < before.st_size <= 1024**2,
+             'ARTIFACT_HELPER_SOURCE_METADATA')
+        raw = stream.read(1024**2 + 1)
+        version = lambda info: (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+            info.st_gid, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        need(len(raw) == before.st_size and version(before) == version(os.fstat(stream.fileno()))
+             == version(path.stat(follow_symlinks=False)), 'ARTIFACT_HELPER_SOURCE_CHANGED')
+    need(sha(raw) == ARTIFACT_HELPER_SHA256, 'ARTIFACT_HELPER_SOURCE_HASH')
+    module = types.ModuleType('cec_native_artifacts')
+    module.__file__ = str(path)
+    sys.modules[module.__name__] = module
+    exec(compile(raw, str(path), 'exec'), module.__dict__)
+    return module.Store(create=create)
+
+
+def file_sha(path: Path, maximum: int = 64 * 1024**2, *, image_sha256: str | None = None) -> str:
     fd = open_pinned(path)
     try:
         before = os.fstat(fd)
-        need(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+        need(stat.S_ISREG(before.st_mode) and (before.st_nlink == 1 or image_sha256 is not None)
              and 0 < before.st_size <= maximum, 'PINNED_FILE_IDENTITY')
+        if before.st_nlink != 1:
+            obj = artifact_store(create=False).verify(image_sha256, size=before.st_size)
+            need(before.st_uid == os.getuid() and stat.S_IMODE(before.st_mode) == 0o500
+                 and os.path.samestat(before, obj.stat(follow_symlinks=False)), 'PINNED_SHARED_IMAGE_BINDING')
         digest = hashlib.sha256()
         remaining = before.st_size
         while remaining:
@@ -669,7 +698,7 @@ def check_publication(case: str, adoption: dict, adoption_sha: str, route: dict,
         need(type(image) is dict and Path(image.get('path', '')).is_absolute()
              and re.fullmatch(r'[0-9a-f]{64}', image.get('sha256', '')), 'NETWORK_IMAGE_DESCRIPTOR')
         path = Path(image['path'])
-        need(file_sha(path, 1024**3) == image['sha256'], 'NETWORK_IMAGE_CONTENT')
+        need(file_sha(path, 1024**3, image_sha256=image['sha256']) == image['sha256'], 'NETWORK_IMAGE_CONTENT')
     retained = adoption.get('bundles', {}).get(case.lower(), {}).get('retained_images')
     image_roles = {'node', 'wallet', 'generator', 'engine', 'helper', 'engine_guard', 'driver'}
     need(type(retained) is dict and image_roles.issubset(retained)
@@ -677,7 +706,7 @@ def check_publication(case: str, adoption: dict, adoption_sha: str, route: dict,
     for role in image_roles:
         actual, pinned = network['binaries'][role], retained[role]
         need(type(pinned) is dict and actual == {key: pinned[key] for key in ('path', 'sha256')}
-             and file_sha(Path(pinned['path']), 1024**3) == pinned['sha256']
+             and file_sha(Path(pinned['path']), 1024**3, image_sha256=pinned['sha256']) == pinned['sha256']
              and Path(pinned['path']).stat().st_size == pinned['bytes'], 'ADOPTED_IMAGE_JOIN')
     if case == 'W08':
         node = docs['w08-node-build.json']
@@ -687,7 +716,7 @@ def check_publication(case: str, adoption: dict, adoption_sha: str, route: dict,
              and node.get('source_sha256') == source_map
              and node.get('binary') == retained['node']
              and {key: node['binary'][key] for key in ('path', 'sha256')} == network['binaries']['node']
-             and file_sha(Path(node['binary']['path']), 1024**3) == node['binary']['sha256']
+             and file_sha(Path(node['binary']['path']), 1024**3, image_sha256=node['binary']['sha256']) == node['binary']['sha256']
              and node.get('test_entry') == 'w08_gate::native_entry', 'W08_INSTRUMENTED_NODE_JOIN')
         production_path = BASE / 'w07/PUBLICATION.json'
         production_publication = read_json(production_path)
@@ -980,7 +1009,7 @@ def validate_w07_privacy_provenance(privacy, route, manifest, signed, group, agg
          and type(image.get('bytes')) is int and image['bytes'] > 0,
          'W07_CLOSEOUT_SCANNER_IMAGE')
     image_path = Path(image['path'])
-    need(file_sha(image_path, 1024**3) == image['sha256']
+    need(file_sha(image_path, 1024**3, image_sha256=image['sha256']) == image['sha256']
          and image_path.stat().st_size == image['bytes'], 'W07_CLOSEOUT_SCANNER_IMAGE')
     test_evidence = descriptor.get('test_evidence', {})
     tests = test_evidence.get('public_test_result', {})

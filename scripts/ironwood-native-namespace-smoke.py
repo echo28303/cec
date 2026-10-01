@@ -34,10 +34,11 @@ import types
 REPO = Path('/media/echo/WD4TB1/privacy_coin/cec')
 SELF = Path(__file__).resolve()
 PINS = {
-    'cec-lab': '9bb5a309900dcee4975db5cf48dd33d152b36ecb42a93ba0e59ff7cbaeaa0efa',
+    'cec-lab': '16e641c2d65a60dd2878b2840ed78592296fb8c3150c4631ad2d923650998c9b',
+    'cec_artifacts.py': 'b01c0eb41dd1c6c3d7a493efb6d9e006f8d9783930231dd62027b230c1a4596e',
     'cec-net-topology.py': '1b4cf72e020f7201b8d086f065336539df1fb3ea1c938f4d69af2022f07b92fb',
     'cec-net-routing.py': '4c430aed5a380acdcdc482ae1a8064b437bafe5eff816813bf9fc40a549418d1',
-    'cec-net-exec.py': '8d6c92bbb549c59b3739045389a19418f52b3b03f3d4bd1c320b96d347f4a567',
+    'cec-net-exec.py': 'bbea6dd38118bcbcccc48619ac1517449524bde9881fb44a498a82ffa0070620',
     'cec-net-forwarder.py': 'fae80f72b5948034e75f364b9cced932a529ae9b8ed3cf87a6f9f2f77b30d9ad',
 }
 CANDIDATE = '0e30afedccc3c8f1fd22ecb2d902d11aa2b51d2486a829d6de42c870b68c71e1'
@@ -47,7 +48,7 @@ ROLES = ('v000', 'v001', 'v002', 'v003', 'client')
 VALIDATORS = ROLES[:-1]
 PROFILE_FIELDS = {'schema', 'profile_name', 'profile_id_hex', 'artifact_sha256', 'driver_sha256'}
 PROFILE_FILES = {'crypto-profile.json', 'crypto-lock.json', 'verification-key.bin', 'Cargo.lock'}
-BINARY_NAMES = {'engine', 'engine_guard', 'helper', 'node', 'wallet', 'generator', 'driver', 'scenario'}
+BINARY_NAMES = {'engine', 'engine_guard', 'helper', 'node', 'wallet', 'generator', 'driver', 'scenario', 'artifact_helper'}
 SOURCE_LIMIT = 512 * 1024
 FILE_LIMIT, MESSAGE_LIMIT = 16 * 1024**2, 65536
 RESULT_LIMIT, LOG_LIMIT, TOTAL_LOG_LIMIT = 16 * 1024**2, 16 * 1024**2, 256 * 1024**2
@@ -388,6 +389,7 @@ def input_shape(value, contract=SMOKE_CONTRACT):
     need(value['binary_sha256']['engine_guard'] == GUARD
          and value['binary_sha256']['engine'] == ORIGINAL_ENGINE
          and value['binary_sha256']['driver'] == PINS['cec-lab'], 'INPUT_NATIVE_AUTHORITY')
+    need(value['binary_sha256']['artifact_helper'] == PINS['cec_artifacts.py'], 'INPUT_ARTIFACT_HELPER_PIN')
     pins = {**PINS, **contract.extra_sources}
     need(type(value['source_sha256']) is dict and set(value['source_sha256']) == {*pins, SELF.name}
          and all(value['source_sha256'].get(k) == v for k, v in pins.items())

@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -198,11 +199,23 @@ class Experiment:
         # in this run uses a private frozen copy of the same reviewed binary.
         binaries = self.run / "bin"
         binaries.mkdir(mode=0o700)
+        helper_source = Path(__file__).with_name("cec_artifacts.py")
+        spec = importlib.util.spec_from_file_location("cec_artifacts", helper_source)
+        artifacts = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(artifacts)
+        store = artifacts.Store()
+        build_roles = {name: getattr(self.args, name)
+            for name in ["engine", "helper", "node", "fixture", "crash"]}
+        build_roles["artifact_helper"] = helper_source
+        build_id = store.publish_build(build_roles,
+            {"existing_provenance": self.manifest["source_binaries_sha256"],
+             "cargo_lock_sha256": digest(ROOT / "Cargo.lock"), "driver_sha256": digest(Path(__file__))})
+        self.manifest["artifact_build"] = {"store": str(store.root), "build_id": build_id}
         for name in ["engine", "helper", "node", "fixture", "crash"]:
             source = getattr(self.args, name)
             destination = binaries / source.name
-            shutil.copyfile(source, destination)
-            destination.chmod(0o500)
+            payload = store.import_file(source, self.manifest["source_binaries_sha256"][str(source)])
+            store.materialize(payload, destination)
             assert digest(destination) == self.manifest["source_binaries_sha256"][str(source)]
             setattr(self.args, name, destination)
         self.manifest["binaries_sha256"] = {str(path): digest(path) for path in
@@ -212,6 +225,9 @@ class Experiment:
                     ROOT / "artifacts/abci-engine-lock.json", ROOT / "artifacts/abci-observer-lock.json"]
         self.manifest["source_sha256"] = {str(p.relative_to(ROOT)): digest(p) for p in sources}
         shutil.copyfile(Path(__file__), self.evidence / "driver.py")
+        # The retained driver never imports today's mutable helper.
+        store.materialize(store.import_file(helper_source), self.evidence / "cec_artifacts.py")
+        self.manifest["source_sha256"]["scripts/cec_artifacts.py"] = digest(self.evidence / "cec_artifacts.py")
         self.command("engine-init", [str(self.args.engine), "init", "--home", str(self.engine_home)], 30)
         transport = self.run / "transport"
         (transport / "config").mkdir(mode=0o700, parents=True)

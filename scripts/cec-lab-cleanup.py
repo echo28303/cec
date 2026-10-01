@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import signal
 import stat
+import subprocess
 import sys
 import time
 
@@ -102,10 +103,59 @@ def file_identity(info):
     return (*identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns, stat.S_IMODE(info.st_mode))
 
 
-def private(info, directory=False):
+def private(info, directory=False, shared=False):
     require(info.st_uid == os.getuid() and info.st_mode & 0o077 == 0, "OWNER_ONLY_REQUIRED")
-    require(stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+    require(stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+            and (stat.S_IMODE(info.st_mode) == 0o500 if shared else info.st_nlink == 1),
             "REGULAR_SINGLE_LINK_REQUIRED")
+
+
+def store_root(repository, selected=None):
+    selected = selected or os.environ.get("CEC_ARTIFACT_STORE")
+    if selected is not None:
+        return absolute(str(selected))
+    result = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=repository,
+                            capture_output=True, text=True, timeout=10, check=False)
+    require(result.returncode == 0, "ARTIFACT_STORE_ROOT_REQUIRED")
+    common = Path(result.stdout.strip())
+    common = common if common.is_absolute() else repository / common
+    return common.resolve(strict=True).parent / ".local/artifact-store"
+
+
+class SharedBinaries:
+    """Only confirmed manifest binaries may share verified private store objects."""
+    def __init__(self, repository, selected, manifest, stack):
+        self.repository, self.selected, self.stack = repository, selected, stack
+        self.root, self.fd = None, None
+        self.digests = {}
+        binaries = manifest.get("binaries")
+        require(type(binaries) is dict and 1 <= len(binaries) <= 32, "MANIFEST_ARTIFACTS")
+        for row in binaries.values():
+            require(type(row) is dict, "BINARY_RECORD")
+            name, wanted = row.get("file"), row.get("sha256")
+            require(relative(name)[0] == "bin", "BINARY_PATH")
+            identifier(wanted, HEX64, "BINARY_HASH")
+            require(name not in self.digests or self.digests[name] == wanted, "BINARY_HASH")
+            self.digests[name] = wanted
+
+    def check(self, name, info):
+        require(name in self.digests, "REGULAR_SINGLE_LINK_REQUIRED")
+        private(info, shared=True)
+        if self.fd is None:
+            self.root = store_root(self.repository, self.selected)
+            self.fd = open_absolute_directory(self.root)
+            self.stack.callback(os.close, self.fd)
+            private(os.fstat(self.fd), True)
+        current_root = open_absolute_directory(self.root)
+        try:
+            require(identity(os.fstat(current_root)) == identity(os.fstat(self.fd)), "ARTIFACT_STORE_REPLACED")
+        finally:
+            os.close(current_root)
+        with parent_at(self.fd, "objects/sha256/" + self.digests[name]) as (parent, leaf):
+            named = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+            private(named, shared=True)
+            require(file_identity(named) == file_identity(info), "SHARED_BINARY_OBJECT_MISMATCH")
+        return self.digests[name]
 
 
 def mount_id(fd):
@@ -159,14 +209,17 @@ def parent_at(root, name, expected=None):
         os.close(fd)
 
 
-def open_file(root, name):
+def open_file(root, name, shared=None, shared_name=None):
     with parent_at(root, name) as (parent, leaf):
         before = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
-        private(before)
+        shared_file = shared is not None and before.st_nlink > 1
+        if shared_file:
+            shared.check(shared_name or name, before)
+        private(before, shared=shared_file)
         fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         try:
             current = os.fstat(fd)
-            private(current)
+            private(current, shared=shared_file)
             require(mount_id(fd) == mount_id(parent), "MOUNT_BOUNDARY")
             require(file_identity(current) == file_identity(before), "FILE_REPLACED")
             return fd, current
@@ -197,8 +250,8 @@ def read_json(root, name, budget):
     return decode(read_file(root, name, MAX_JSON, budget))
 
 
-def hash_file(root, name, budget, expected=None):
-    fd, before = open_file(root, name)
+def hash_file(root, name, budget, expected=None, shared=None, shared_name=None):
+    fd, before = open_file(root, name, shared, shared_name)
     try:
         require(before.st_size <= MAX_FILE, "FILE_SIZE_LIMIT")
         if expected is not None:
@@ -211,7 +264,10 @@ def hash_file(root, name, budget, expected=None):
             h.update(raw)
             remaining -= len(raw)
         require(not os.read(fd, 1) and file_identity(os.fstat(fd)) == file_identity(before), "FILE_CHANGED")
-        return {"kind": "file", "identity": list(file_identity(before)), "sha256": h.hexdigest()}
+        observed = h.hexdigest()
+        if shared is not None and before.st_nlink > 1:
+            require(observed == shared.check(shared_name or name, os.fstat(fd)), "SHARED_BINARY_HASH_MISMATCH")
+        return {"kind": "file", "identity": list(file_identity(before)), "sha256": observed}
     finally:
         os.close(fd)
 
@@ -228,7 +284,7 @@ def children(fd, budget):
     return sorted(result)
 
 
-def inventory(root, budget):
+def inventory(root, budget, shared=None):
     result, total = {}, 0
     device = os.fstat(root).st_dev
 
@@ -252,9 +308,13 @@ def inventory(root, budget):
                 finally:
                     os.close(child)
             else:
-                private(info)
+                shared_file = shared is not None and info.st_nlink > 1
+                if shared_file:
+                    shared.check(key, info)
+                private(info, shared=shared_file)
                 require(total + info.st_size <= MAX_BYTES, "TREE_BYTE_LIMIT")
-                verified = hash_file(fd, name, budget, expected={"identity": list(file_identity(info))})
+                options = {"shared": shared, "shared_name": key} if shared_file else {}
+                verified = hash_file(fd, name, budget, expected={"identity": list(file_identity(info))}, **options)
                 total += verified["identity"][2]
                 require(total <= MAX_BYTES, "TREE_BYTE_LIMIT")
                 result[key] = verified
@@ -262,8 +322,8 @@ def inventory(root, budget):
     return result
 
 
-def unchanged(root, expected, budget):
-    require(inventory(root, budget) == expected, "RUN_CHANGED")
+def unchanged(root, expected, budget, shared=None):
+    require(inventory(root, budget, shared) == expected, "RUN_CHANGED")
 
 
 def write_new(root, name, raw):
@@ -602,7 +662,7 @@ def rename_noreplace(source_parent, source_name, target_parent, target_name):
         raise OSError(ctypes.get_errno(), "CLEANUP_ATOMIC_RETIRE_FAILED")
 
 
-def remove_inventory(root, expected, budget, scope_check):
+def remove_inventory(root, expected, budget, scope_check, shared=None):
     """No following links; check each entry against the retained inventory."""
     count = 0
     for name in sorted(expected, key=lambda p: (len(relative(p)), p), reverse=True):
@@ -616,8 +676,18 @@ def remove_inventory(root, expected, budget, scope_check):
                 require(list(identity(info)) == row["identity"], "DELETE_DIRECTORY_CHANGED")
                 os.rmdir(leaf, dir_fd=parent)  # Fails on any unrecorded child.
             else:
-                private(info)
-                require(list(file_identity(info)) == row["identity"], "DELETE_FILE_CHANGED")
+                shared_file = shared is not None and info.st_nlink > 1
+                private(info, shared=shared_file)
+                if shared_file:
+                    # Another alias's unlink can change ctime. Rehash the held
+                    # inode before unlink while retaining every other binding.
+                    wanted = shared.check(name, info)
+                    actual, original = file_identity(info), tuple(row["identity"])
+                    require(actual[:4] == original[:4] and actual[5:] == original[5:], "DELETE_FILE_CHANGED")
+                    verified = hash_file(parent, leaf, budget, shared=shared, shared_name=name)
+                    require(verified["sha256"] == row["sha256"] == wanted, "DELETE_FILE_CHANGED")
+                else:
+                    require(list(file_identity(info)) == row["identity"], "DELETE_FILE_CHANGED")
                 os.unlink(leaf, dir_fd=parent)
                 count += 1
             os.fsync(parent)
@@ -625,7 +695,7 @@ def remove_inventory(root, expected, budget, scope_check):
     return count
 
 
-def cleanup(repository, path, confirm):
+def cleanup(repository, path, confirm, artifact_store=None):
     budget = Budget()
     for key in ("config_hash", "manifest_sha256", "driver_sha256"):
         identifier(confirm.get(key), HEX64, "CONFIRMATION_ID")
@@ -656,7 +726,12 @@ def cleanup(repository, path, confirm):
             require(initial.st_dev == os.fstat(runs).st_dev, "MOUNT_BOUNDARY")
             require(mount_id(root) == mount_id(runs) == mount_id(local), "MOUNT_BOUNDARY")
             operation = lock_file(root, "operation.lock", stack)
-            expected = inventory(root, budget)
+            manifest_raw = read_file(root, "manifest.json", MAX_JSON, budget)
+            require(sha(manifest_raw) == confirm["manifest_sha256"]
+                    and read_file(root, "manifest.sha256", 65, budget).strip().decode("ascii")
+                    == sha(manifest_raw), "MANIFEST_HASH")
+            shared = SharedBinaries(repository, artifact_store, decode(manifest_raw), stack)
+            expected = inventory(root, budget, shared)
             manifest, records = validated_run(root, path, confirm, expected, budget)
             lock_names, pristine = guard_checks(root, manifest, records, expected, budget)
             locks = [operation]
@@ -664,7 +739,7 @@ def cleanup(repository, path, confirm):
             check_stopped(records, budget)
             files, preserved_bytes = preservation(root, expected, budget)
             check_locks(root, locks)
-            unchanged(root, expected, budget)
+            unchanged(root, expected, budget, shared)
             cleanup_root = existing_or_new_directory(local, "run-cleanup")
             stack.callback(os.close, cleanup_root)
             require(mount_id(cleanup_root) == mount_id(local), "MOUNT_BOUNDARY")
@@ -703,7 +778,7 @@ def cleanup(repository, path, confirm):
 
             check_stopped(records, budget)
             check_locks(root, locks)
-            unchanged(root, expected, budget)
+            unchanged(root, expected, budget, shared)
             scope_check()
             rename_noreplace(runs, path.name, control, "retired-run")
             retired = True
@@ -714,8 +789,8 @@ def cleanup(repository, path, confirm):
                     "RETIRED_PATH_REPLACED")
             check_stopped(records, budget)
             check_locks(root, locks)
-            unchanged(root, expected, budget)
-            summary["removed_files"] = remove_inventory(root, expected, budget, scope_check)
+            unchanged(root, expected, budget, shared)
+            summary["removed_files"] = remove_inventory(root, expected, budget, scope_check, shared)
             require(identity(os.stat("retired-run", dir_fd=control, follow_symlinks=False)) == identity(initial),
                     "RETIRED_PATH_REPLACED")
             os.rmdir("retired-run", dir_fd=control)
@@ -749,6 +824,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", required=True)
     parser.add_argument("--run-dir", required=True)
+    parser.add_argument("--artifact-store", help="canonical private shared store; defaults to CEC_ARTIFACT_STORE or main checkout")
     parser.add_argument("--confirm-run-id", required=True)
     parser.add_argument("--confirm-config-hash", required=True)
     parser.add_argument("--confirm-manifest-sha256", required=True)
@@ -770,7 +846,8 @@ def main():
     try:
         result = cleanup(args.repository, args.run_dir, {
             "run_id": args.confirm_run_id, "config_hash": args.confirm_config_hash,
-            "manifest_sha256": args.confirm_manifest_sha256, "driver_sha256": args.confirm_driver_sha256})
+            "manifest_sha256": args.confirm_manifest_sha256, "driver_sha256": args.confirm_driver_sha256},
+            artifact_store=args.artifact_store)
     except Refused as error:
         print(json.dumps({"schema": "cec-run-cleanup-v1", "status": "REFUSED_OR_INCOMPLETE", "code": str(error)}))
         return 1

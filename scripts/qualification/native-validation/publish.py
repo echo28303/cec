@@ -18,6 +18,8 @@ import sys
 import tarfile
 import types
 
+ARTIFACT_HELPER_SHA256 = 'b01c0eb41dd1c6c3d7a493efb6d9e006f8d9783930231dd62027b230c1a4596e'
+
 HERE = Path(__file__).resolve().parent
 DEFAULT_CHECKOUT = HERE.parents[2]
 P = DEFAULT_CHECKOUT.parent
@@ -119,6 +121,29 @@ def read_json(path: Path, expected: str, maximum: int = 4 * 1024 * 1024) -> dict
     need(type(value) is dict, 'PINNED_JSON_OBJECT')
     return value
 
+def artifact_store(*, create=True):
+    """Execute only the source-pinned helper bytes held by this reader."""
+    path = R / 'scripts/cec_artifacts.py'
+    need(path.is_absolute() and path.resolve(strict=True) == path, 'ARTIFACT_HELPER_SOURCE_PATH')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        need(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+             and not before.st_mode & 0o022 and 0 < before.st_size <= 1024**2,
+             'ARTIFACT_HELPER_SOURCE_METADATA')
+        raw = stream.read(1024**2 + 1)
+        version = lambda info: (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+            info.st_gid, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        need(len(raw) == before.st_size and version(before) == version(os.fstat(stream.fileno()))
+             == version(path.stat(follow_symlinks=False)), 'ARTIFACT_HELPER_SOURCE_CHANGED')
+    need(sha(raw) == ARTIFACT_HELPER_SHA256, 'ARTIFACT_HELPER_SOURCE_HASH')
+    module = types.ModuleType('cec_native_artifacts')
+    module.__file__ = str(path)
+    sys.modules[module.__name__] = module
+    exec(compile(raw, str(path), 'exec'), module.__dict__)
+    return module.Store(create=create)
+
+
 def hash_retained_image(row: dict) -> None:
     """Stream one retained public executable and bind its contents to the adoption row."""
     need(type(row) is dict and set(row) == {'path', 'sha256', 'bytes'}, 'IMAGE_ROW_FIELDS')
@@ -128,9 +153,13 @@ def hash_retained_image(row: dict) -> None:
     try:
         before = os.fstat(fd)
         need(stat.S_ISREG(before.st_mode) and before.st_uid in (0, os.getuid())
-             and stat.S_IMODE(before.st_mode) == 0o500 and before.st_nlink == 1
+             and stat.S_IMODE(before.st_mode) == 0o500
              and before.st_size == row['bytes'] and 4 <= before.st_size <= 1024**3,
              'W08_IMAGE_METADATA')
+        if before.st_nlink != 1:
+            obj = artifact_store(create=False).verify(row['sha256'], size=row['bytes'])
+            need(before.st_uid == os.getuid()
+                 and os.path.samestat(before, obj.stat(follow_symlinks=False)), 'W08_SHARED_IMAGE_BINDING')
         digest = hashlib.sha256()
         remaining = before.st_size
         while remaining:
@@ -540,7 +569,8 @@ def main(argv=None):
         image_sources = {role: value for stage in stages.values()
                          for role, value in stage['selected'].items()}
         image_sources.update({role: {'image': row} for role, row in route['external_images'].items()})
-        for role, leaf in [('driver', 'scripts/cec-lab'), ('scenario', 'scripts/cec-scenarios.py')]:
+        for role, leaf in [('driver', 'scripts/cec-lab'), ('scenario', 'scripts/cec-scenarios.py'),
+                           ('artifact_helper', 'scripts/cec_artifacts.py')]:
             row = B.ref(R / leaf)
             need(row['sha256'] == route['source_sha256'][leaf], 'SCRIPT_ORIGIN_JOIN')
             image_sources[role] = {'image': row}

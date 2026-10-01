@@ -7,12 +7,15 @@ Failures and private synthetic retention directories are intentionally kept.
 """
 import hashlib
 import importlib.util
+from importlib.machinery import SourceFileLoader
 import io
 import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import struct
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -141,8 +144,19 @@ class Fixture:
     def control(self):
         return self.repository / ".local/run-cleanup" / self.run_id
 
-    def cleanup(self):
-        return subject.cleanup(self.repository, self.path, self.confirm)
+    def cleanup(self, store=None):
+        return subject.cleanup(self.repository, self.path, self.confirm, artifact_store=store)
+
+    def share(self, store, name="bin/cec-node"):
+        original = self.path / name
+        expected = subject.sha(original.read_bytes())
+        object_path = store / "objects/sha256" / expected
+        if not object_path.exists():
+            write(object_path, original.read_bytes())
+            object_path.chmod(0o500)
+        original.unlink()
+        os.link(object_path, original)
+        return object_path
 
     def historical_process(self):
         self.rows = [{"operator": "v000", "kind": "node", "pid": 12345, "start_ticks": "7",
@@ -274,6 +288,91 @@ class FilesystemTests(unittest.TestCase):
                     fixture.cleanup()
                 self.assertTrue(fixture.path.exists())
                 self.assertEqual(self.foreign.read_bytes(), PUBLIC + b" UNRELATED")
+
+    def test_shared_manifest_binary_retirement_preserves_store_and_other_run(self):
+        store = self.base / "artifact-store"
+        other = Fixture(self.base / "other-repository")
+        object_path = self.fixture.share(store)
+        other.share(store)
+        before = object_path.stat()
+        self.assertEqual(before.st_nlink, 3)
+        self.assertEqual(self.fixture.cleanup(store)["status"], "REMOVED")
+        self.assertEqual(object_path.read_bytes(), PUBLIC + b" NODE")
+        self.assertEqual(object_path.stat().st_ino, before.st_ino)
+        self.assertEqual(object_path.stat().st_nlink, 2)
+        self.assertTrue(os.path.samefile(object_path, other.path / "bin/cec-node"))
+        self.assertEqual(other.cleanup(store)["status"], "REMOVED")
+        self.assertEqual(object_path.stat().st_nlink, 1)
+
+    def test_multiple_manifest_roles_may_share_one_object_during_retirement(self):
+        store = self.base / "artifact-store"
+        write(self.fixture.path / "bin/extra-node", PUBLIC + b" NODE")
+        self.fixture.binaries["extra_node"] = {**self.fixture.binaries["node"], "file": "bin/extra-node"}
+        self.fixture.refresh()
+        object_path = self.fixture.share(store)
+        self.fixture.share(store, "bin/extra-node")
+        self.assertEqual(self.fixture.cleanup(store)["status"], "REMOVED")
+        self.assertEqual(object_path.read_bytes(), PUBLIC + b" NODE")
+        self.assertEqual(object_path.stat().st_nlink, 1)
+
+    def test_shared_binary_requires_exact_object_and_readonly_expected_bytes(self):
+        for kind in ("missing", "different_inode", "corrupt", "writable", "symlink", "public_store"):
+            with self.subTest(kind=kind):
+                fixture = Fixture(self.base / ("shared-refusal-" + kind))
+                store = self.base / ("store-" + kind)
+                object_path = fixture.share(store)
+                if kind == "missing":
+                    object_path.unlink()
+                    os.link(fixture.path / "bin/cec-node", self.base / ("external-" + kind))
+                elif kind == "different_inode":
+                    raw = object_path.read_bytes()
+                    object_path.unlink()
+                    write(object_path, raw)
+                    object_path.chmod(0o500)
+                    os.link(fixture.path / "bin/cec-node", self.base / ("external-" + kind))
+                elif kind == "corrupt":
+                    object_path.chmod(0o700)
+                    object_path.write_bytes(PUBLIC + b" BAD!")
+                    object_path.chmod(0o500)
+                elif kind == "writable":
+                    object_path.chmod(0o700)
+                elif kind == "symlink":
+                    object_path.rename(object_path.with_name("kept-object"))
+                    object_path.symlink_to(object_path.with_name("kept-object"))
+                else:
+                    store.chmod(0o755)
+                with self.assertRaises(subject.Refused):
+                    fixture.cleanup(store)
+                self.assertTrue(fixture.path.exists())
+                self.assertFalse(fixture.control.exists())
+
+    def test_shared_state_lock_and_unlisted_binary_remain_forbidden(self):
+        for name in ("operation.lock", "keyrings/alice/writer.lock", "validators/v000/identity/cec-signing-key.bin", "bin/unlisted"):
+            with self.subTest(name=name):
+                fixture = Fixture(self.base / ("shared-state-" + uuid.uuid4().hex))
+                if name == "bin/unlisted":
+                    write(fixture.path / name, PUBLIC)
+                store = self.base / ("store-state-" + uuid.uuid4().hex)
+                fixture.share(store, name)
+                with self.assertRaises(subject.Refused):
+                    fixture.cleanup(store)
+                self.assertTrue(fixture.path.exists())
+
+    def test_shared_manifest_remains_forbidden_before_binary_exception(self):
+        store = self.base / "store-manifest"
+        self.fixture.share(store, "manifest.json")
+        with self.assertRaisesRegex(subject.Refused, "REGULAR_SINGLE_LINK_REQUIRED"):
+            self.fixture.cleanup(store)
+        self.assertTrue(self.fixture.path.exists())
+
+    def test_shared_store_symlink_root_is_not_authority(self):
+        store = self.base / "actual-store"
+        self.fixture.share(store)
+        alias = self.base / "aliased-store"
+        alias.symlink_to(store, target_is_directory=True)
+        with self.assertRaises(subject.Refused):
+            self.fixture.cleanup(alias)
+        self.assertTrue(self.fixture.path.exists())
 
     def test_owner_permissions_immutable_and_source_tampering_refused(self):
         for change in ("permissions", "immutable", "source"):
@@ -444,9 +543,9 @@ class FilesystemTests(unittest.TestCase):
         original = subject.unchanged
         count = 0
         kept = self.fixture.path.with_name("kept-original")
-        def changed(root, expected, budget):
+        def changed(root, expected, budget, shared=None):
             nonlocal count
-            original(root, expected, budget)
+            original(root, expected, budget, shared)
             count += 1
             if count == 2:
                 self.fixture.path.rename(kept)
@@ -473,13 +572,13 @@ class FilesystemTests(unittest.TestCase):
 
     def test_nested_ancestor_replacement_refuses_even_with_moved_original_file(self):
         original = subject.remove_inventory
-        def replaced(root, expected, budget, scope_check):
+        def replaced(root, expected, budget, scope_check, shared=None):
             os.rename("wallets", "old-wallets", src_dir_fd=root, dst_dir_fd=root)
             os.mkdir("wallets", 0o700, dir_fd=root)
             os.mkdir("wallets/alice", 0o700, dir_fd=root)
             os.rename("old-wallets/alice/encrypted-wallet.age", "wallets/alice/encrypted-wallet.age",
                       src_dir_fd=root, dst_dir_fd=root)
-            return original(root, expected, budget, scope_check)
+            return original(root, expected, budget, scope_check, shared)
         with mock.patch.object(subject, "remove_inventory", side_effect=replaced):
             with self.assertRaisesRegex(subject.Refused, "DELETE_ANCESTOR_CHANGED"):
                 self.fixture.cleanup()
@@ -534,6 +633,56 @@ class FilesystemTests(unittest.TestCase):
             with self.assertRaisesRegex(subject.Refused, "MOUNT_BOUNDARY"):
                 self.fixture.cleanup()
         self.assertTrue(self.fixture.path.exists())
+
+
+class SharedExecutableProcessTests(unittest.TestCase):
+    def test_run_local_path_isolates_processes_with_shared_executable_inode(self):
+        loader = SourceFileLoader("cec_cleanup_shared_process_lab", str(ROOT / "scripts/cec-lab"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        lab = importlib.util.module_from_spec(spec)
+        loader.exec_module(lab)
+        os.umask(0o077)
+        base = ROOT / ".local" / ("cleanup-shared-process-public-unit-" + uuid.uuid4().hex)
+        base.mkdir(mode=0o700, parents=True)
+        object_path = base / "sleep-object"
+        shutil.copyfile(shutil.which("sleep"), object_path)
+        object_path.chmod(0o500)
+        children, records = [], []
+        try:
+            for name in ("run-a", "run-b"):
+                directory = base / name
+                directory.mkdir(mode=0o700)
+                (directory / "bin").mkdir(mode=0o700)
+                executable = directory / "bin/sleep"
+                os.link(object_path, executable)
+                argv = [str(executable), "30"]
+                child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, start_new_session=True)
+                children.append(child)
+                fields = Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()
+                records.append({"pid": child.pid, "start_ticks": fields[19], "terminal": None,
+                                "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                                "executable": str(executable), "argv": argv})
+            run = lab.Run.__new__(lab.Run)
+            run.path, run._context = base / "run-a", None
+            self.assertTrue(os.path.samefile(base / "run-a/bin/sleep", base / "run-b/bin/sleep"))
+            self.assertTrue(run.check_process(records[0]))
+            with self.assertRaisesRegex(lab.LabError, "RECORDED_PROCESS_OUTSIDE_RUN"):
+                run.check_process(records[1])
+            transplanted_pid = {**records[0], "pid": records[1]["pid"], "start_ticks": records[1]["start_ticks"]}
+            with self.assertRaisesRegex(lab.LabError, "RECORDED_EXECUTABLE_CHANGED"):
+                run.check_process(transplanted_pid)
+            run.terminate(records[0])
+            children[0].wait(timeout=5)
+            self.assertIsNone(children[1].poll())
+            other_run = lab.Run.__new__(lab.Run)
+            other_run.path, other_run._context = base / "run-b", None
+            self.assertTrue(other_run.check_process(records[1]))
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.terminate()
+                child.wait(timeout=5)
 
 
 class ProcessMetadataTests(unittest.TestCase):

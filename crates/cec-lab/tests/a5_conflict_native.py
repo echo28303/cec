@@ -91,15 +91,72 @@ def validate_workload(value):
     return {'schema':PLAN,'groups':2,'measured_actions':4,'group_arrival_interval_ms':30000,
             'drain_seconds':120,'action_cutoff_seconds':120}
 
+
+ARTIFACT_HELPER_SHA256 = "b01c0eb41dd1c6c3d7a493efb6d9e006f8d9783930231dd62027b230c1a4596e"
+CANONICAL_ARTIFACT_STORE = Path("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store")
+
+def shared_image(path, expected, size):
+    """Authenticate a shared executable; metadata readers remain single-link."""
+    import types
+    root = Path(__file__).resolve().parents[3]
+    source_path = root / "scripts/cec_artifacts.py"
+    need(source_path.resolve(strict=True) == source_path, "SHARED_HELPER_PATH")
+    def version(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    fd = os.open(source_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        need(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+             and before.st_nlink == 1 and not before.st_mode & 0o022
+             and 0 < before.st_size <= 1024**2, "SHARED_HELPER_METADATA")
+        raw = stream.read(1024**2 + 1)
+        need(len(raw) == before.st_size and version(before) == version(os.fstat(stream.fileno()))
+             == version(source_path.lstat()) and hashlib.sha256(raw).hexdigest() == ARTIFACT_HELPER_SHA256,
+             "SHARED_HELPER_SOURCE_CHANGED")
+    module = types.ModuleType("cec_scoped_image_artifacts")
+    module.__file__ = str(source_path)
+    exec(compile(raw, str(source_path), "exec"), module.__dict__)
+    store = module.Store(root=os.environ.get("CEC_ARTIFACT_STORE", str(CANONICAL_ARTIFACT_STORE)), create=False)
+    path = Path(path)
+    need(path.is_absolute() and path.resolve(strict=True) == path, "SHARED_IMAGE_PATH")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        before = os.fstat(fd)
+        need(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+             and stat.S_IMODE(before.st_mode) == 0o500 and before.st_size == size,
+             "SHARED_IMAGE_METADATA")
+        obj = store.verify(expected, size=size)
+        need(os.path.samestat(before, obj.lstat()), "SHARED_IMAGE_CANONICAL_BINDING")
+        digestor = hashlib.sha256()
+        remaining = size
+        while remaining:
+            chunk = os.read(fd, min(1024**2, remaining))
+            need(bool(chunk), "SHARED_IMAGE_TRUNCATED")
+            digestor.update(chunk); remaining -= len(chunk)
+        need(digestor.hexdigest() == expected and version(before) == version(os.fstat(fd))
+             == version(path.lstat()) == version(obj.lstat())
+             and path.resolve(strict=True) == path, "SHARED_IMAGE_CHANGED")
+    finally:
+        os.close(fd)
+
 def image(record,root,source_map,source):
     need(type(record)is dict and set(record)=={'path','sha256','bytes','source'}
         and record['source']==source and re.fullmatch('[0-9a-f]{64}',record['sha256'])
         and type(record['bytes'])is int and 1<=record['bytes']<=1024**3,'W09_ROLE_FIELDS')
     path=Path(record['path'])
     need(path.is_absolute() and path.resolve(strict=True)==path and path.is_relative_to(root/'.local')
-        and path.is_file() and path.stat().st_nlink==1 and path.stat().st_uid==os.getuid()
-        and path.stat().st_mode&0o022==0 and path.stat().st_size==record['bytes'] and sha(path)==record['sha256']
+        and path.is_file() and path.stat().st_uid==os.getuid()
+        and path.stat().st_mode&0o022==0 and path.stat().st_size==record['bytes']
         and source in source_map,'W09_QUALIFIED_ROLE_CHANGED')
+    if path.stat().st_nlink==1:
+        need(sha(path)==record['sha256'],'W09_QUALIFIED_ROLE_CHANGED')
+    else:
+        need(source != SOURCE,'W09_DRIVER_SOURCE_SINGLE_LINK')
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        try:need(os.read(fd,4)==b'\x7fELF','W09_NATIVE_ELF_REQUIRED')
+        finally:os.close(fd)
+        shared_image(path,record['sha256'],record['bytes'])
     return path
 
 def authority_record(reference,B):

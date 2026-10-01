@@ -355,6 +355,8 @@ class PublicExecuteJoin(unittest.TestCase):
     def test_execute_positive_instantiates_reviewed_controller_join(self):
         value, events = T.contract(), []
         run = T.FakeFreshRun(value, events)
+        engine_ids={row['operator_id']:row['engine_node_id']for row in T.generated(value)['validators']}
+        for row in run.manifest['validators']:row['engine_node_id']=engine_ids[row['operator_id']]
         launch = T.FakeLaunch(value, events)
         driver = T.FakePositiveDriver(value, events)
         with mock.patch.object(A, "PositiveRunFacade", return_value=run) as facade, \

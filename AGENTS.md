@@ -77,6 +77,38 @@ relevant synchronization; preserve monotonic history at the actual handoff.
 Never reset wallets or signing history to evade a failure. Use fixed, secret-safe
 error classes that identify the failing stage rather than unrestricted debug dumps.
 
+### Immutable artifacts and disk use
+
+Use one canonical ignored artifact store shared by CEC, cec-support workflows,
+and subagent worktrees. `scripts/cec_artifacts.py` resolves `CEC_ARTIFACT_STORE`
+when explicitly set; otherwise the selected checkout's Git common directory
+resolves the main checkout's `.local/artifact-store`. On this workstation use
+`/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store`, including from support
+workflows. See `crates/cec-lab/ARTIFACTS.md` for publication, selection,
+initialization, inspection, migration, verification, and retention commands.
+
+- Create/freeze lab runs through the maintained artifact helper and `scripts/cec-lab`.
+  Publish each distinct executable once and pin a compatible bundle by exact hashes.
+  Record available source/dirty-tree identity and build settings; a commit or
+  timestamp alone does not prove compatibility. Unknown historical metadata stays unknown.
+- Import stable compiler outputs into independent, verified, read-only objects
+  before sharing. Never hard-link mutable Cargo outputs into the store or runs.
+  Never edit, strip, rebuild, or make shared objects writable through any alias;
+  changed bytes require a new object.
+- Use tested same-filesystem hard links at required run-local paths. Preserve
+  hashes, ownership, permissions, symlink rejection, and process isolation.
+  Report unsupported cases; do not silently make full copies or bypass checks.
+- Resolve a convenience selector once for a new development run. Existing runs
+  retain exact pins. Missing/corrupt pins fail without rebuilding or substitution.
+- Share code, not wallet/signing state, databases, WALs, or logs. Preserve frozen
+  runtime helpers and provenance checks. Ordinary compile/unit-test iteration may
+  use coordinated Cargo outputs without publishing every intermediate build.
+- Use helper locks and the documented storage/retention commands. Check disk
+  headroom before large builds/publications; do not rehash all history for routine
+  edits. Reclaim only verified redundant copies or scoped disposable caches under
+  task authorization. Never automatically delete unique artifacts or state/evidence
+  to meet advisory budgets.
+
 ## 4. CPU, memory, swap, and process management
 
 **No mandatory `scripts/cec-ram-only.py`, `MemorySwapMax=0`, zero-swap proofs, or
@@ -126,8 +158,12 @@ cleanup previously supplied by it. Retain scoped supervision where needed.
 Update wrapper-specific tests; preserve independent lifecycle/security tests.
 Produce accurate new source bindings, not bypasses of frozen-artifact verification.
 
-Historical reports, receipts, frozen copies, and their hashes remain unchanged;
-references in historical evidence are not live dependencies. Different resource
+Historical reports, receipts, manifests, retained executable bytes, and recorded
+hashes remain unchanged. Verified deduplication of inactive frozen binaries may
+change physical storage/inode layout while preserving recorded paths, required
+metadata, and validation/replay requirements; record the migration separately.
+Preserving history does not require separate physical copies. Historical mentions
+of the retired wrapper do not make it a live operational dependency. Different resource
 controls produce new results, not interchangeable benchmark samples. An explicit
 unchanged no-swap acceptance criterion still needs scoped enforcement or an
 approved criterion revision; routine development is not subject to the old global

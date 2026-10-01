@@ -29,7 +29,7 @@ SELF = Path(__file__).resolve()
 PINS = {
     'cec-net-topology.py': '1b4cf72e020f7201b8d086f065336539df1fb3ea1c938f4d69af2022f07b92fb',
     'cec-net-routing.py': '4c430aed5a380acdcdc482ae1a8064b437bafe5eff816813bf9fc40a549418d1',
-    'cec-net-exec.py': '8d6c92bbb549c59b3739045389a19418f52b3b03f3d4bd1c320b96d347f4a567',
+    'cec-net-exec.py': 'bbea6dd38118bcbcccc48619ac1517449524bde9881fb44a498a82ffa0070620',
     'cec-net-forwarder.py': '71260d5f5645c6fe4533926f85246f960e09defaad222813352ee81d597ebc9e',
 }
 ROLES = ('v000', 'client')

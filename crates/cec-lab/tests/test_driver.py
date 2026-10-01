@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -131,10 +132,14 @@ class DriverGuards(unittest.TestCase):
     def test_pid_identity_mismatch_never_signals_and_pidfd_stop_is_scoped(self):
         run = lab.Run.__new__(lab.Run)
         run.path = self.path
-        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+        (self.path / "bin").mkdir(mode=0o700)
+        executable = self.path / "bin/python"
+        shutil.copyfile(Path(sys.executable).resolve(), executable)
+        executable.chmod(0o500)
+        process = subprocess.Popen([str(executable), "-c", "import time; time.sleep(30)"],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL, start_new_session=True)
-        record = {"pid": process.pid, "argv": [sys.executable, "-c", "import time; time.sleep(30)"],
+        record = {"pid": process.pid, "argv": [str(executable), "-c", "import time; time.sleep(30)"],
                   "executable": str(Path(f"/proc/{process.pid}/exe").resolve()),
                   "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                   "start_ticks": Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()[19],

@@ -11,6 +11,7 @@ import contextlib
 import fcntl
 import hashlib
 import ipaddress
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -973,6 +974,9 @@ class Run:
             if fields[0] == "Z":
                 return False
             require(fields[19] == record["start_ticks"], "RECORDED_PID_REUSED")
+            require(Path(record["executable"]).parent == self.path / "bin"
+                    and record["argv"] and record["argv"][0] == record["executable"],
+                    "RECORDED_PROCESS_OUTSIDE_RUN")
             executable = (proc / "exe").resolve(strict=True)
             require(str(executable) == record["executable"], "RECORDED_EXECUTABLE_CHANGED")
             argv = (proc / "cmdline").read_bytes().split(b"\0")[:-1]
@@ -1185,9 +1189,31 @@ class Run:
 
 
 def initialize(args) -> dict:
+    # Only the maintained source may initialize new runs. Frozen drivers are
+    # replay/lifecycle inputs and must not become an alternate copy workflow.
+    require(Path(__file__).resolve() == ROOT / "scripts/cec-lab", "FROZEN_DRIVER_CANNOT_INITIALIZE")
+    # Resolve the reviewed signing authority before store setup or children.
+    candidate_path, candidate = reference_guard_candidate(getattr(args, "engine_guard_candidate", None))
+    helper_source = Path(__file__).with_name("cec_artifacts.py")
+    spec = importlib.util.spec_from_file_location("cec_artifacts", helper_source)
+    require(spec is not None and spec.loader is not None, "ARTIFACT_HELPER_MISSING")
+    artifacts = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(artifacts)
+    store = artifacts.Store(getattr(args, "artifact_store", None))
+    selected_id, selected_build = None, None
+    if getattr(args, "artifact_build", None):
+        selected_id, selected_build = store.select(args.artifact_build)
+        required = {"engine", "helper", "node", "wallet", "generator", "engine_guard", "driver", "scenario", "artifact_helper"}
+        require(set(selected_build["roles"]) == required, "ARTIFACT_BUILD_ROLES")
+        require(selected_build["roles"]["driver"]["sha256"] == digest(Path(__file__))
+                and selected_build["roles"]["artifact_helper"]["sha256"] == digest(helper_source)
+                and selected_build["roles"]["scenario"]["sha256"] == digest(ROOT / "scripts/cec-scenarios.py"),
+                "ARTIFACT_BUILD_RUNTIME_BINDING")
+        for role in ("engine", "helper", "node", "wallet", "generator"):
+            setattr(args, role, str(store.verify(selected_build["roles"][role]["sha256"],
+                                                selected_build["roles"][role]["bytes"])))
     # Resolve trust before creating a run or touching any identity. An unavailable
     # reviewed candidate is a failure, never permission to generate unguarded keys.
-    candidate_path, candidate = reference_guard_candidate(getattr(args, "engine_guard_candidate", None))
     reference, profile_command, profile_output = reference_profile_identity(Path(args.generator))
     source = Path(args.input).resolve(strict=True)
     require(source.is_file() and source.stat().st_size <= 1024 * 1024, "LOCAL_PLAN_INPUT_LIMIT")
@@ -1218,29 +1244,43 @@ def initialize(args) -> dict:
         require(digest(sources["engine"][0]) == engine_lock["engine"]["binary_sha256"], "ENGINE_PIN_MISMATCH")
         require(digest(sources["helper"][0]) == observer_lock["binary_sha256"], "OBSERVER_PIN_MISMATCH")
         sources["engine_guard"] = (Path(candidate["binary"]), "cec-engine-guard")
+        sources.update(driver=(Path(__file__), "cec-lab-driver.py"),
+                       scenario=(ROOT / "scripts/cec-scenarios.py", "cec-scenarios.py"),
+                       artifact_helper=(helper_source, "cec_artifacts.py"))
+        if selected_build is not None:
+            require(selected_build["roles"]["engine_guard"]["sha256"] == candidate["binary_sha256"],
+                    "ARTIFACT_BUILD_GUARD_BINDING")
+            sources = {role: (store.verify(selected_build["roles"][role]["sha256"],
+                                          selected_build["roles"][role]["bytes"]), filename)
+                       for role, (_, filename) in sources.items()}
         write_new(run / "engine-guard-candidate.json", candidate_path.read_bytes())
         write_new(run / "original-engine-lock.json", (ROOT / "artifacts/abci-engine-lock.json").read_bytes())
         write_new(run / "guarded-engine-provenance.json", encoded(guarded_engine_provenance()))
+        if selected_id is None:
+            git = lambda command: subprocess.run(["git", *command], cwd=ROOT, check=True,
+                capture_output=True, timeout=15).stdout
+            provenance = {"source_head": git(["rev-parse", "HEAD"]).decode().strip(),
+                "dirty_status_sha256": hashlib.sha256(git(["status", "--porcelain=v1", "-z"])).hexdigest(),
+                "tracked_diff_sha256": hashlib.sha256(git(["diff", "--binary", "HEAD"])).hexdigest(),
+                "cargo_lock_sha256": digest(ROOT / "Cargo.lock"), "profile_identity": reference,
+                "profile": "existing selected executable outputs; flags/features/toolchain not inferred",
+                "source_paths": {role: str(path) for role, (path, _) in sources.items()}}
+            selected_id = store.publish_build({role: path for role, (path, _) in sources.items()}, provenance)
+            _, selected_build = store.select(selected_id)
+        write_new(run / "artifact-build.json", encoded({"schema": "cec-run-artifact-build-v1",
+            "store": str(store.root), "build_id": selected_id, "roles": selected_build["roles"]}))
+        (run / "artifact-build.json").chmod(0o400)
         binaries = {}
         for name, (path, filename) in sources.items():
             target = run / "bin" / filename
-            original = digest(path)
-            shutil.copyfile(path, target)
-            target.chmod(0o500)
+            original = selected_build["roles"][name]["sha256"]
+            store.materialize(original, target, selected_build["roles"][name]["bytes"])
             require(digest(target) == original, "BINARY_CHANGED_DURING_COPY")
             binaries[name] = {"file": "bin/" + filename, "sha256": original, "source": str(path.resolve())}
         require(binaries["generator"]["sha256"] == profile_command["binary_sha256"], "PROFILE_IDENTITY_BINARY_CHANGED")
         reviewed_guard_candidate(run / "engine-guard-candidate.json", run / binaries["engine_guard"]["file"],
                                  run / "original-engine-lock.json")
         require(binaries["engine"]["sha256"] == GUARD_ORIGINAL_BINARY_SHA256, "ENGINE_GUARD_ORIGINAL_BINARY")
-        shutil.copyfile(Path(__file__), run / "bin/cec-lab-driver.py")
-        (run / "bin/cec-lab-driver.py").chmod(0o500)
-        binaries["driver"] = {"file": "bin/cec-lab-driver.py", "sha256": digest(run / "bin/cec-lab-driver.py"), "source": str(Path(__file__).resolve())}
-        scenario_source = ROOT / "scripts/cec-scenarios.py"
-        require(scenario_source.is_file(), "SCENARIO_DRIVER_MISSING")
-        shutil.copyfile(scenario_source, run / "bin/cec-scenarios.py")
-        (run / "bin/cec-scenarios.py").chmod(0o500)
-        binaries["scenario"] = {"file": "bin/cec-scenarios.py", "sha256": digest(run / "bin/cec-scenarios.py"), "source": str(scenario_source)}
         generator, engine = str(run / binaries["generator"]["file"]), str(run / binaries["engine"]["file"])
         commands.append(command([generator, "__plan", str(run / "input-plan.json"), str(run / "normalized-plan.json")],
                                 run / "logs/plan-validation.log", 30))
@@ -1398,7 +1438,7 @@ def initialize(args) -> dict:
         if native_proxies is not None:
             public_files.append("native-peer-proxies.json")
         immutable = public_files + ["input-plan.json", "normalized-plan.json", "generation-request.json", "resolved-network-input.json"]
-        immutable += ["engine-guard-candidate.json"] + [f"validators/{n['operator_id']}/native-provisioning.json" for n in nodes]
+        immutable += ["engine-guard-candidate.json", "artifact-build.json"] + [f"validators/{n['operator_id']}/native-provisioning.json" for n in nodes]
         immutable += [n["node_config"] for n in nodes]
         immutable += [f"validators/{n['operator_id']}/comet-home/config/{name}" for n in nodes
                       for name in ["priv_validator_key.json", "node_key.json"]]
@@ -1594,12 +1634,15 @@ def main() -> int:
     parser.add_argument("--node", default=str(ROOT / "target/release/cec-node"))
     parser.add_argument("--wallet", default=str(ROOT / "target/release/cec-wallet"))
     parser.add_argument("--generator", default=os.environ.get("CEC_LAB_GENERATOR", str(ROOT / "target/release/cec-lab")))
+    parser.add_argument("--artifact-store", type=Path, help="explicit canonical private shared store")
+    parser.add_argument("--artifact-build", help="exact build ID or selector resolved once for new init")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         require(args.engine_guard_candidate is None or args.command == "init"
                 or (args.command == "doctor" and args.run_dir is None), "ENGINE_GUARD_SELECTION_REQUIRES_FRESH_INIT_OR_DOCTOR")
         require(not args.native_peer_proxies or args.command == "init", "NATIVE_PROXY_SELECTION_REQUIRES_FRESH_INIT")
+        require(args.artifact_build is None or args.command == "init", "ARTIFACT_SELECTION_REQUIRES_FRESH_INIT")
         if args.command == "init":
             require(args.input is not None and args.run_dir is not None, "INIT_INPUT_AND_RUN_REQUIRED")
             result = initialize(args)

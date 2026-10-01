@@ -25,14 +25,14 @@ import time
 import types
 
 SELF = Path(__file__).resolve()
-BASE_SHA = '7d67b80cb679bb9609cf926349fe7bfb718f11af31355a8a4adecfe536effa07'
+BASE_SHA = 'e5451ba32320daa1de511adfc6738a00679101e335862b5e1a1d5e8376872f40'
 PINS = {
     'cec-w07-barrier-peer.py': '9a1f0756e46fef90693ae243587bfe9ce5957d052f83fd22f17cae2afe088151',
     # Reviewed f7140e8 component; native freezes remain separately required.
     'cec-sequential-drain.py': '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321',
     'cec-bench-sequential.py': '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134',
     'cec-benchmark-summary.py': '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f',
-    'cec-bench-concurrent.py': '486a38e117f43bd916712f06ad2d72ee2e2f8726d2adb02b7d595d1970520771',
+    'cec-bench-concurrent.py': '4472e6a658b46ca66f8cc232e78094c20075c739ec674e80ef991971b0a66a9d',
     'cec-benchmark-outage.py': '3e1faf1093d9f8172b0ba3cbc7bb8776c563630fa19dc08e8fa28e8c831fbbb6',
     'cec-bench-closed-loop.py': 'f5fdff4c0acba775b8b5bd7af0fb022416b262d72a33b2778bb55910d0074345',
     'cec-bench-storage.py': '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7',
@@ -42,7 +42,7 @@ PINS = {
     'cec-bench-client-transport.py': '1421e7cb80ee91f7a718f251af78fe19329f1d96bbb36e53ffd2eee010b47acd',
     'cec-storage-metrics.py': 'd80ddff732912fc07801b5c3f9d3f318c97c317d3dc8633b9537ffb84b9dc784',
     'cec-native-storage-metrics.py': '4f84e525ef0992e4b866371763699a4680cb19fe0ac0db84d7cfc74f5b959073',
-    'cec-ram-only.py': '3d314c7f32c5f45c102434143c7e993c836dce3dc9447f04bcb778f795f062ff',
+    'cec-ram-only.py': '8452e27db1ef69e564f2b1b369f3ea189b7bd08957600ecea5ebb390da4e21cb',
 }
 FINAL_WORK_RESERVE_NS = 200 * 10**9
 SNAPSHOT_NS = 30 * 10**9

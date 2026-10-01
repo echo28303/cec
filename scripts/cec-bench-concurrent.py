@@ -29,6 +29,7 @@ import uuid
 
 ROOT = Path(os.environ.get('CEC_LAB_REPOSITORY', str(Path(__file__).resolve().parents[1]))).resolve()
 SOURCE_DIRECTORY = Path(__file__).resolve().parent
+ARTIFACT_HELPER_SHA256 = 'b01c0eb41dd1c6c3d7a493efb6d9e006f8d9783930231dd62027b230c1a4596e'
 _PROJECT_PARENTS = [parent for parent in (ROOT.parent, ROOT.parents[1])
                     if (parent / 'CEC-v0-Specification-Pack').is_dir()
                     and (parent / 'cec-support').is_dir()
@@ -38,7 +39,7 @@ if len(_PROJECT_PARENTS) != 1:
 SUPPORT = _PROJECT_PARENTS[0] / 'cec-support'
 LIFECYCLE_SHA = 'f5fdff4c0acba775b8b5bd7af0fb022416b262d72a33b2778bb55910d0074345'
 SCENARIO_SHA = 'bff97a0e7235a5653427943af59d3997d6ec3da088446a7d42d8e605309c9f06'
-LAB_SHA = '9bb5a309900dcee4975db5cf48dd33d152b36ecb42a93ba0e59ff7cbaeaa0efa'
+LAB_SHA = '16e641c2d65a60dd2878b2840ed78592296fb8c3150c4631ad2d923650998c9b'
 GUARD_CANDIDATE_SHA = '0e30afedccc3c8f1fd22ecb2d902d11aa2b51d2486a829d6de42c870b68c71e1'
 GUARD_BINARY_SHA = 'ccd6952ddffccb2799f82ff2fea4c289349db2d4a0a1217725351fe97bce6e4a'
 SUBPROCESS_SHA = 'baa9f9138d8d20df6284f67e7d2e790f847f65e2c5370de322d54cccd737f2d9'
@@ -47,13 +48,13 @@ GNU_TIME_SHA = '3b11dec50514a8473e9f6efa7a34d584d0657538c09988f61b72d38ad4991a10
 TASK_IO_HEADER_SHA = '74b323a2c49899d7c1a50355909cb1178671a53854272f72ed9641ec77464f01'
 OWNERSHIP_SOURCE = 'crates/cec-lab/tests/native_history_faults.py'
 OWNERSHIP_SHA = 'fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c'
-RAM_ONLY_SHA = '3d314c7f32c5f45c102434143c7e993c836dce3dc9447f04bcb778f795f062ff'
+RAM_ONLY_SHA = '8452e27db1ef69e564f2b1b369f3ea189b7bd08957600ecea5ebb390da4e21cb'
 STORAGE_SAMPLER_SHA = '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7'
 NETWORK_ACCOUNTING_SOURCE = 'scripts/cec-bench-network.py'
 NETWORK_ACCOUNTING_SHA = '0890d0ffd184ebe2806de8fdd6c253d5f41efc71e8ac276b175d8429d877cdec'
 NETWORK_ROUTING_SOURCE = 'scripts/cec-net-routing.py'
 NETWORK_ROUTING_SHA = '4c430aed5a380acdcdc482ae1a8064b437bafe5eff816813bf9fc40a549418d1'
-NAMESPACE_EXEC_SHA = '8d6c92bbb549c59b3739045389a19418f52b3b03f3d4bd1c320b96d347f4a567'
+NAMESPACE_EXEC_SHA = 'bbea6dd38118bcbcccc48619ac1517449524bde9881fb44a498a82ffa0070620'
 DRIVER_REUSE_PARENT_SHA = 'e301bdd1ff24bf1d38c69f22c0d9404c06ac95983372e2ffab67431c73fb1d89'
 REUSE_OPERATIONAL_SOURCES = frozenset({
     'scripts/cec-lab', 'scripts/cec-bench-storage.py', 'scripts/cec-bench-concurrent.py',
@@ -2136,11 +2137,20 @@ def source_map_shape(mapping):
         identity(expected)
 
 
-def immutable_build_file(path, maximum, mode):
+def immutable_build_file(path, maximum, mode, expected_sha256=None):
     """Hash one retained build file with a bounded, stable no-follow read."""
     before = regular(path, True)
-    require(stat.S_IMODE(before.st_mode) == mode and before.st_nlink == 1
+    require(stat.S_IMODE(before.st_mode) == mode
             and 0 <= before.st_size <= maximum, 'REUSE_IMMUTABLE_FILE_REQUIRED')
+    if before.st_nlink != 1:
+        require(mode == 0o500 and expected_sha256 is not None, 'REUSE_IMMUTABLE_FILE_REQUIRED')
+        helper = SOURCE_DIRECTORY / 'cec_artifacts.py'
+        spec = importlib.util.spec_from_file_location('cec_artifacts', helper)
+        artifacts = importlib.util.module_from_spec(spec)
+        raw = reviewed_source(helper, ARTIFACT_HELPER_SHA256)
+        exec(compile(raw, str(helper), 'exec'), artifacts.__dict__)
+        obj = artifacts.Store(create=False).verify(expected_sha256, before.st_size)
+        require(os.path.samestat(before, obj.stat()), 'REUSE_SHARED_OBJECT_BINDING')
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as stream:
         opened = os.fstat(stream.fileno())
@@ -2199,7 +2209,7 @@ def resolve_driver_freeze(path, expected_sha256):
         require(type(item) is dict and set(item) == {'path', 'sha256', 'bytes'}
                 and type(item['bytes']) is int and item['bytes'] > 0, 'DRIVER_REUSE_BINARY_FIELDS')
         binary = canonical(Path(item['path']), ROOT / '.local', True)
-        digest, length = immutable_build_file(binary, 1024**3, 0o500)
+        digest, length = immutable_build_file(binary, 1024**3, 0o500, item['sha256'])
         require(digest == identity(item['sha256']) and length == item['bytes'], 'DRIVER_REUSE_BINARY_CHANGED')
         binary_paths[role] = binary
     archive = canonical(Path(value['compiled_source_archive']['path']), ROOT / '.local')

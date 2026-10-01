@@ -117,7 +117,8 @@ def fixtures():
              'tool_images': {name: {'path': '/public/never-used/' + name, 'sha256': '99' * 32, 'bytes': 8}
                              for name in ('python', 'unshare', 'ip', 'ethtool')},
              'source_sha256': {**S.PINS, S.SELF.name: 'ee' * 32}, 'cpus': [16, 17, 18, 19]}
-    value['binary_sha256'].update(engine=S.ORIGINAL_ENGINE, engine_guard=S.GUARD, driver=S.PINS['cec-lab'])
+    value['binary_sha256'].update(engine=S.ORIGINAL_ENGINE, engine_guard=S.GUARD, driver=S.PINS['cec-lab'],
+                                  artifact_helper=S.PINS['cec_artifacts.py'])
     context = {'run_id': value['run_id'], 'manifest_sha256': value['manifest_sha256'],
                'generated_public_sha256': value['generated_public_sha256'], 'config_sha256': value['config_hash_hex'],
                'engine_genesis_sha256': value['engine_genesis_sha256'], 'mode': value['mode']}
@@ -278,6 +279,8 @@ class NamespaceSmokeComponents(unittest.TestCase):
         self.failure('INPUT_FIELDS', S.input_shape, value)
         value = copy.deepcopy(self.fx[0]); value['binary_sha256']['engine_guard'] = '00' * 32
         self.failure('INPUT_NATIVE_AUTHORITY', S.input_shape, value)
+        value = copy.deepcopy(self.fx[0]); value['binary_sha256']['artifact_helper'] = '00' * 32
+        self.failure('INPUT_ARTIFACT_HELPER_PIN', S.input_shape, value)
         value = copy.deepcopy(self.fx[0]); value['cpus'] = [True]
         self.failure('CPU_INPUT', S.input_shape, value)
         value = copy.deepcopy(self.fx[0]); value['source_sha256']['cec-lab'] = '00' * 32

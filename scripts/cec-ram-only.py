@@ -23,7 +23,7 @@ import types
 
 ROOT = Path(__file__).resolve().parents[1]
 ENVIRONMENT = ('PATH', 'LANG', 'LC_ALL', 'CARGO_BUILD_JOBS', 'RAYON_NUM_THREADS',
-    'PROPTEST_RNG_SEED', 'GOMAXPROCS', 'CEC_LEDGER_VECTOR_DIR', 'CEC_LAB_REPOSITORY')
+    'PROPTEST_RNG_SEED', 'CEC_ARTIFACT_STORE', 'GOMAXPROCS', 'CEC_LEDGER_VECTOR_DIR', 'CEC_LAB_REPOSITORY')
 CANONICAL_REPO = Path('/media/echo/WD4TB1/privacy_coin/cec')
 PRIVACY_VIEW_SCHEMA = 'cec-a4-privacy-memo-source-view-binding-v1'
 RECOVERY_VIEW_SCHEMA = 'cec-a4-recovery-source-view-binding-v1'

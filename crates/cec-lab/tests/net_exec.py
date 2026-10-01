@@ -174,5 +174,95 @@ class Boundaries(unittest.TestCase):
                 launch.wait_exec(child, timeout=1)
 
 
+
+
+
+class SharedExecutableBoundaries(unittest.TestCase):
+    def test_real_store_alias_reaches_held_fd_and_rogue_same_bytes_refuse(self):
+        spec=importlib.util.spec_from_file_location('net_exec_real_store',ROOT/'scripts/cec_artifacts.py')
+        helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);source=root/'cargo';source.write_bytes(b'\x7fELFpublic synthetic executable');source.chmod(0o700)
+            store=helper.Store(root/'store',free_margin=0);pin=store.import_file(source)
+            alias=root/'image';store.materialize(pin,alias)
+            with mock.patch.dict(os.environ,{'CEC_ARTIFACT_STORE':str(store.root)}):
+                fd,row=adapter.verified_executable(alias,pin,time.monotonic()+5)
+                try:
+                    self.assertTrue(os.path.samestat(os.fstat(fd),store.verify(pin).stat()))
+                    self.assertEqual(row['sha256'],pin)
+                finally:os.close(fd)
+                rogue=root/'rogue';rogue.write_bytes(source.read_bytes());rogue.chmod(0o500);os.link(rogue,root/'rogue-alias')
+                with self.assertRaisesRegex(adapter.ExecFailure,'NAMESPACE_SHARED_EXECUTABLE_BINDING'):
+                    adapter.verified_executable(rogue,pin,time.monotonic()+5)
+                link=root/'symlink';link.symlink_to(alias)
+                with self.assertRaises(adapter.ExecFailure):adapter.verified_executable(link,pin,time.monotonic()+5)
+                alias.chmod(0o700)
+                with self.assertRaisesRegex(adapter.ExecFailure,'NAMESPACE_EXECUTABLE_FILE'):
+                    adapter.verified_executable(alias,pin,time.monotonic()+5)
+
+    def test_store_alias_mutation_closes_owned_executable_fd(self):
+        spec=importlib.util.spec_from_file_location('net_exec_mutation_store',ROOT/'scripts/cec_artifacts.py')
+        helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);source=root/'cargo';source.write_bytes(b'\x7fELFpublic mutation fixture');source.chmod(0o700)
+            store=helper.Store(root/'store',free_margin=0);pin=store.import_file(source);alias=root/'image';store.materialize(pin,alias)
+            original_read=os.read;owned=[]
+            def mutate(fd,maximum):
+                value=original_read(fd,maximum)
+                if value and os.path.samestat(os.fstat(fd),alias.stat()):
+                    owned.append(fd);alias.chmod(0o700);alias.write_bytes(b'x'*len(source.read_bytes()));alias.chmod(0o500)
+                return value
+            with mock.patch.dict(os.environ,{'CEC_ARTIFACT_STORE':str(store.root)}),mock.patch.object(adapter.os,'read',side_effect=mutate):
+                with self.assertRaisesRegex(adapter.ExecFailure,'NAMESPACE_EXECUTABLE_CHANGED'):
+                    adapter.verified_executable(alias,pin,time.monotonic()+5)
+            self.assertTrue(owned)
+            for fd in set(owned):
+                with self.assertRaises(OSError):os.fstat(fd)
+
+
+class SharedExecutableDeadlineAndCapture(unittest.TestCase):
+    def test_expired_alias_refuses_before_loading_artifact_helper(self):
+        spec=importlib.util.spec_from_file_location('expired_store',ROOT/'scripts/cec_artifacts.py')
+        helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)
+        with tempfile.TemporaryDirectory()as directory:
+            root=Path(directory);source=root/'cargo';source.write_bytes(b'\x7fELFpublic expired alias');source.chmod(0o700)
+            store=helper.Store(root/'store',free_margin=0);pin=store.import_file(source);alias=root/'image';store.materialize(pin,alias)
+            with mock.patch.object(adapter,'artifact_store',side_effect=AssertionError('must not load helper')):
+                with self.assertRaisesRegex(adapter.ExecFailure,'NAMESPACE_EXEC_DEADLINE'):
+                    adapter.verified_executable(alias,pin,time.monotonic()-1)
+
+    def test_deadline_expires_during_real_shared_object_hash_and_closes_fd(self):
+        spec=importlib.util.spec_from_file_location('deadline_store',ROOT/'scripts/cec_artifacts.py')
+        helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)
+        with tempfile.TemporaryDirectory()as directory:
+            root=Path(directory);source=root/'cargo';source.write_bytes(b'\x7fELF'+b'p'*(2*1024**2));source.chmod(0o700)
+            store=helper.Store(root/'store',free_margin=0);pin=store.import_file(source);alias=root/'image';store.materialize(pin,alias)
+            before=set(os.listdir('/proc/self/fd'))
+            with mock.patch.dict(os.environ,{'CEC_ARTIFACT_STORE':str(store.root)}), \
+                    mock.patch.object(adapter.time,'monotonic',side_effect=[0,0,0,11]):
+                with self.assertRaisesRegex(Exception,'EXECUTABLE_DEADLINE'):
+                    adapter.verified_executable(alias,pin,10)
+            self.assertEqual(set(os.listdir('/proc/self/fd')),before)
+
+    def test_frozen_single_link_source_sibling_authenticates_shared_executable(self):
+        import shutil
+        spec=importlib.util.spec_from_file_location('capture_store',ROOT/'scripts/cec_artifacts.py')
+        helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)
+        with tempfile.TemporaryDirectory()as directory:
+            root=Path(directory);capture=root/'evidence'/'source';capture.mkdir(parents=True,mode=0o700)
+            for leaf in ('cec-net-exec.py','cec_artifacts.py'):
+                shutil.copyfile(ROOT/'scripts'/leaf,capture/leaf);(capture/leaf).chmod(0o500)
+                self.assertEqual((capture/leaf).stat().st_nlink,1)
+            spec=importlib.util.spec_from_file_location('retained_capture_exec',capture/'cec-net-exec.py')
+            captured=importlib.util.module_from_spec(spec);spec.loader.exec_module(captured)
+            source=root/'cargo';source.write_bytes(b'\x7fELFpublic frozen capture image');source.chmod(0o700)
+            store=helper.Store(root/'store',free_margin=0);pin=store.import_file(source);alias=root/'image';store.materialize(pin,alias)
+            with mock.patch.dict(os.environ,{'CEC_ARTIFACT_STORE':str(store.root)}):
+                fd,_=captured.verified_executable(alias,pin,time.monotonic()+5)
+                try:self.assertTrue(os.path.samestat(os.fstat(fd),store.verify(pin).stat()))
+                finally:os.close(fd)
+            self.assertEqual((capture/'cec_artifacts.py').stat().st_nlink,1)
+
+
 if __name__ == '__main__':
     unittest.main()

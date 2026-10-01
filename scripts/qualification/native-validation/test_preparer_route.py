@@ -281,7 +281,8 @@ class CurrentPublisherPreparation(unittest.TestCase):
     def test_recovery_placement_copies_only_qualified_helper_and_binds_declaration(self):
         with tempfile.TemporaryDirectory(prefix='cec-recovery-preparer-') as tmp:
             root, support = Path(tmp)/'repo', Path(tmp)/'public-support'
-            with patch.object(P, 'ROOT', root), patch.object(P, 'SUPPORT', support):
+            with patch.object(P, 'ROOT', root), patch.object(P, 'SUPPORT', support), \
+                    patch.object(P,'CANONICAL_ARTIFACT_STORE',root/'.local/artifact-store'):
                 p, job, runtime, contract, tools, calls = F.StructuralComposition().fixture(
                     root, 'concurrent', 'real_wallet')
                 extend_plan(p); p.update(schema=P.RECOVERY_PLAN_SCHEMA, mode='cec')
@@ -338,7 +339,12 @@ class CurrentPublisherPreparation(unittest.TestCase):
                 request = write(run/'evidence/a4-recovery-inputs/payment-request.json',
                                 {'address':'public-fixture-address','amount':40})
                 helper_source = root/'.local/qualified/a4_successor_wallet_recovery'
-                helper_ref = write(helper_source, b'\x7fELFRECOVERY', 0o500)
+                compiler=helper_source.with_name('public-recovery-compiler')
+                write(compiler,b'\x7fELFRECOVERY',0o700)
+                store=F.A.Store(root=root/'.local/artifact-store',create=False)
+                pin=store.import_file(compiler)
+                store.materialize(pin,helper_source)
+                helper_ref={'path':str(helper_source),'sha256':pin}
                 authority = {'source_commit':p['source_commit'],
                     'roles':{P.RECOVERY_HELPER_ROLE:{**helper_ref, 'bytes':len(b'\x7fELFRECOVERY'),
                         'source':'crates/cec-lab/examples/a4_successor_wallet_recovery.rs'}}}
@@ -385,7 +391,7 @@ class CurrentPublisherPreparation(unittest.TestCase):
                 self.assertEqual(copied.stat().st_mode&0o777,0o500)
                 self.assertEqual(checked,[False,True])
                 self.assertEqual(set(P.parsed(manifest_path.read_bytes())['binaries']),
-                    {'node','wallet','generator','engine','helper','engine_guard','driver','scenario'})
+                    {'node','wallet','generator','engine','helper','engine_guard','driver','scenario','artifact_helper'})
                 bench = P.parsed((Path(p['destination'])/'benchmark.json').read_bytes())
                 self.assertEqual(bench['a4_recovery'],declaration)
 
@@ -562,7 +568,7 @@ class CurrentPublisherPreparation(unittest.TestCase):
         for defect in (None, 'authority'):
             with self.subTest(defect=defect), tempfile.TemporaryDirectory(prefix='cec-w09-preparer-') as tmp:
                 root,support=Path(tmp)/'repo',Path(tmp)/'public-support'
-                with patch.object(P,'ROOT',root),patch.object(P,'SUPPORT',support):
+                with patch.object(P,'ROOT',root),patch.object(P,'SUPPORT',support),patch.object(P,'CANONICAL_ARTIFACT_STORE',root/'.local/artifact-store'):
                     p,job,runtime,contract,tools,calls=F.StructuralComposition().fixture(root,'concurrent','real_wallet')
                     extend_plan(p);p.update(schema=P.W09_PLAN_SCHEMA)
                     def write(path,value):
@@ -650,7 +656,8 @@ class CurrentPublisherPreparation(unittest.TestCase):
         for defect in (None, 'source', 'route', 'guard', 'network_guard', 'adoption', 'output', 'command'):
             with self.subTest(defect=defect), tempfile.TemporaryDirectory(prefix='cec-validation-preparer-') as tmp:
                 root, support = Path(tmp)/'repo', Path(tmp)/'public-support'
-                with patch.object(P, 'ROOT', root), patch.object(P, 'SUPPORT', support):
+                with patch.object(P, 'ROOT', root), patch.object(P, 'SUPPORT', support), \
+                    patch.object(P,'CANONICAL_ARTIFACT_STORE',root/'.local/artifact-store'):
                     p, job, runtime, contract, tools, _ = F.StructuralComposition().fixture(root, 'concurrent', 'real_wallet')
                     extend_plan(p)
                     publisher = root / P.VALIDATION_PUBLISHER

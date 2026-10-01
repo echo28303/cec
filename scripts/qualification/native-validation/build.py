@@ -20,6 +20,8 @@ import tarfile
 import tomllib
 import types
 
+ARTIFACT_HELPER_SHA256 = 'b01c0eb41dd1c6c3d7a493efb6d9e006f8d9783930231dd62027b230c1a4596e'
+
 HERE = Path(__file__).resolve().parent
 R = HERE.parents[2]
 P = R.parent
@@ -58,7 +60,7 @@ LEAVES = {'generator':'cec-lab','node':'cec-node','wallet':'cec-wallet','engine'
           'helper':'helper','engine_guard':'engine_guard','driver':'cec-lab-driver.py',
           'concurrent_driver':'concurrent_load','concurrent_tests':'concurrent_load_tests',
           'sequential_driver':'end_to_end','sequential_tests':'end_to_end_tests',
-          'scenario':'cec-scenarios.py'}
+          'scenario':'cec-scenarios.py', 'artifact_helper':'cec_artifacts.py'}
 EMPTY_SHA256 = hashlib.sha256(b'').hexdigest()
 REQUIRED_W08_PATHS = {'crates/cec-node/src/w08_gate.rs',
     'crates/cec-node/src/w08_gate/files.rs','crates/cec-node/src/w08_gate/tests.rs',
@@ -1086,6 +1088,48 @@ def copy_new(source,destination,mode):
     return ref(destination)
 
 
+def artifact_store(*, create=True):
+    """Execute only the source-pinned helper bytes held by this reader."""
+    path = R / 'scripts/cec_artifacts.py'
+    need(path.is_absolute() and path.resolve(strict=True) == path, 'ARTIFACT_HELPER_SOURCE_PATH')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        need(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+             and not before.st_mode & 0o022 and 0 < before.st_size <= 1024**2,
+             'ARTIFACT_HELPER_SOURCE_METADATA')
+        raw = stream.read(1024**2 + 1)
+        version = lambda info: (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+            info.st_gid, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        need(len(raw) == before.st_size and version(before) == version(os.fstat(stream.fileno()))
+             == version(path.stat(follow_symlinks=False)), 'ARTIFACT_HELPER_SOURCE_CHANGED')
+    need(sha(raw) == ARTIFACT_HELPER_SHA256, 'ARTIFACT_HELPER_SOURCE_HASH')
+    module = types.ModuleType('cec_native_artifacts')
+    module.__file__ = str(path)
+    sys.modules[module.__name__] = module
+    exec(compile(raw, str(path), 'exec'), module.__dict__)
+    return module.Store(create=create)
+
+def share_image(source, destination, expected, size=None):
+    store = artifact_store()
+    pin = store.import_file(Path(source), expected=expected)
+    store.materialize(pin, Path(destination), size=size)
+    row = ref(destination)
+    need(row['sha256'] == expected and (size is None or row['bytes'] == size), 'SHARED_IMAGE_CONTENT')
+    verify_shared_image(row, store)
+    return row
+
+
+def verify_shared_image(row, store=None):
+    store = artifact_store(create=False) if store is None else store
+    image = Path(row['path'])
+    obj = store.verify(row['sha256'], size=row['bytes'])
+    info = image.stat(follow_symlinks=False)
+    need(image.resolve(strict=True) == image and stat.S_ISREG(info.st_mode)
+         and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o500
+         and os.path.samestat(info, obj.stat(follow_symlinks=False)), 'SHARED_IMAGE_BINDING')
+
+
 def write_new(path,value):
     path=Path(path);fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o400)
     with os.fdopen(fd,'wb') as out:out.write(encoded(value));out.flush();os.fsync(out.fileno())
@@ -1184,11 +1228,9 @@ def write_bundle(route,variant,art,out,images_source,qualification,qualification
     archive=copy_new(route['source_archive']['path'],art/'source.tar',0o400)
     oparchive=copy_new(route['operational_archive']['path'],art/'operational-source.tar',0o400)
     sources=bundle_sources(images_source,variant)
-    images={role:copy_new(row['image']['path'],art/'bin'/LEAVES[role],0o500)
+    images={role:share_image(row['image']['path'],art/'bin'/LEAVES[role],row['image']['sha256'],row['image']['bytes'])
             for role,row in sources.items()}
-    need(len(images)==len(LEAVES) and
-         len({(Path(v['path']).stat().st_dev,Path(v['path']).stat().st_ino) for v in images.values()})==len(LEAVES),
-         'DISTINCT_RETAINED_COPIES')
+    need(set(images)==set(LEAVES), 'COMPLETE_RETAINED_IMAGE_ROLES')
     for name in PROFILE:copy_new(R/name,art/'profile'/Path(name).name,0o400)
     disposition=write_new(out/'SOURCE-DISPOSITION.json',
         {'schema':'cec-w08-source-disposition-v1','source_commit':route['source_commit'],
@@ -1292,7 +1334,8 @@ def freeze(route,qualification,qualification_sha256):
     historical=read_ref(route['external_manifest'])
     need({name:historical['retained_images'][name] for name in route['external_images']}==route['external_images'],
          'EXTERNAL_MANIFEST_JOIN')
-    for role,leaf in [('driver','scripts/cec-lab'),('scenario','scripts/cec-scenarios.py')]:
+    for role,leaf in [('driver','scripts/cec-lab'),('scenario','scripts/cec-scenarios.py'),
+                      ('artifact_helper','scripts/cec_artifacts.py')]:
         images_source[role]={'image':ref(R/leaf)}
         need(images_source[role]['image']['sha256']==route['source_sha256'][leaf],'SCRIPT_SOURCE')
     need(set(images_source)==set(LEAVES)|{'production_node'},'IMAGE_ROLES')
@@ -1310,8 +1353,8 @@ def freeze(route,qualification,qualification_sha256):
     w07=write_bundle(route,'W07',*roots[1],images_source,qualification,
                      qualification_sha256,qpath,stages,tools,producer)
     retained=[row for result in (w08,w07) for row in result['images'].values()]
-    need(len({(Path(v['path']).stat().st_dev,Path(v['path']).stat().st_ino) for v in retained})==2*len(LEAVES),
-         'CROSS_BUNDLE_HARDLINK')
+    store=artifact_store()
+    for row in retained: verify_shared_image(row, store)
     need(source_check(route)==snapshot and guard(route),'FREEZE_SOURCE_DRIFT')
     need(all(private_parent(parent)==identity for parent,identity in parents.items()),'OUTPUT_PARENT_DRIFT')
     for result in (w08,w07):

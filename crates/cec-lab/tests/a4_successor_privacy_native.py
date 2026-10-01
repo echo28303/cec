@@ -75,6 +75,61 @@ def authority_record(reference, B):
     return B.read_json(path)
 
 
+
+ARTIFACT_HELPER_SHA256 = "b01c0eb41dd1c6c3d7a493efb6d9e006f8d9783930231dd62027b230c1a4596e"
+CANONICAL_ARTIFACT_STORE = Path("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store")
+
+def shared_image(path, expected, size, *, hold=False):
+    """Authenticate a shared executable; metadata readers remain single-link."""
+    import types
+    root = Path(__file__).resolve().parents[3]
+    source_path = root / "scripts/cec_artifacts.py"
+    need(source_path.resolve(strict=True) == source_path, "SHARED_HELPER_PATH")
+    def version(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    fd = os.open(source_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        need(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+             and before.st_nlink == 1 and not before.st_mode & 0o022
+             and 0 < before.st_size <= 1024**2, "SHARED_HELPER_METADATA")
+        raw = stream.read(1024**2 + 1)
+        need(len(raw) == before.st_size and version(before) == version(os.fstat(stream.fileno()))
+             == version(source_path.lstat()) and hashlib.sha256(raw).hexdigest() == ARTIFACT_HELPER_SHA256,
+             "SHARED_HELPER_SOURCE_CHANGED")
+    module = types.ModuleType("cec_scoped_image_artifacts")
+    module.__file__ = str(source_path)
+    exec(compile(raw, str(source_path), "exec"), module.__dict__)
+    store = module.Store(root=os.environ.get("CEC_ARTIFACT_STORE", str(CANONICAL_ARTIFACT_STORE)), create=False)
+    path = Path(path)
+    need(path.is_absolute() and path.resolve(strict=True) == path, "SHARED_IMAGE_PATH")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    retained = False
+    try:
+        before = os.fstat(fd)
+        need(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+             and stat.S_IMODE(before.st_mode) == 0o500 and before.st_size == size,
+             "SHARED_IMAGE_METADATA")
+        obj = store.verify(expected, size=size)
+        need(os.path.samestat(before, obj.lstat()), "SHARED_IMAGE_CANONICAL_BINDING")
+        digestor = hashlib.sha256()
+        remaining = size
+        while remaining:
+            chunk = os.read(fd, min(1024**2, remaining))
+            need(bool(chunk), "SHARED_IMAGE_TRUNCATED")
+            digestor.update(chunk); remaining -= len(chunk)
+        need(digestor.hexdigest() == expected and version(before) == version(os.fstat(fd))
+             == version(path.lstat()) == version(obj.lstat())
+             and path.resolve(strict=True) == path, "SHARED_IMAGE_CHANGED")
+        if hold:
+            os.lseek(fd,0,os.SEEK_SET)
+            retained = True
+            return fd
+    finally:
+        if not retained:
+            os.close(fd)
+
 def image(record, path, source_map, B):
     need(type(record) is dict and set(record) == {"path", "sha256", "bytes", "source", "selectors", "scanner_descriptor"}
          and record["source"] == HELPER and record["selectors"] == list(SELECTORS)
@@ -85,9 +140,13 @@ def image(record, path, source_map, B):
          and HELPER in source_map, "PRIVACY_HELPER_ROLE")
     path = B.canonical(Path(path), B.ROOT / ".local")
     meta = path.stat()
-    need(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and meta.st_uid == os.getuid()
+    need(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
          and meta.st_mode & 0o022 == 0 and meta.st_mode & 0o111 != 0
-         and meta.st_size == record["bytes"] and B.sha(path) == record["sha256"], "PRIVACY_QUALIFIED_HELPER_CHANGED")
+         and meta.st_size == record["bytes"], "PRIVACY_QUALIFIED_HELPER_CHANGED")
+    if meta.st_nlink == 1:
+        need(B.sha(path) == record["sha256"], "PRIVACY_QUALIFIED_HELPER_CHANGED")
+    else:
+        shared_image(path, record["sha256"], record["bytes"])
     descriptor = authority_record(record["scanner_descriptor"], B)
     need(descriptor.get("schema") == "cec-native-validation-wallet-scanner-freeze-v1"
          and descriptor.get("status") == "QUALIFIED_PUBLIC_WALLET_TEST_IMAGE_ACTUAL_SCAN_NOT_RUN"
@@ -291,14 +350,36 @@ def helper_exec(wrapper):
     need(hashlib.sha256(read(ROOT/SELF,private=False)).hexdigest()==wrapper['source_sha256'],'PRIVACY_HELPER_EXEC_SOURCE')
     role=wrapper['role'];need(role['selectors']==list(SELECTORS)and role['source']==HELPER,'PRIVACY_HELPER_SELECTOR')
     path=Path(role['path']);need(path.is_relative_to(ROOT/'.local/runs')and path.name==ROLE,'PRIVACY_HELPER_RUNTIME_ROLE')
-    meta=path.stat();need(stat.S_ISREG(meta.st_mode)and meta.st_uid==os.getuid()and meta.st_nlink==1
-        and meta.st_mode&0o022==0 and meta.st_size==role['bytes'],'PRIVACY_HELPER_RUNTIME_IDENTITY')
-    need(hashlib.sha256(read(path,2*1024**3,private=False)).hexdigest()==role['sha256'],'PRIVACY_HELPER_RUNTIME_HASH')
-    job=helper_job_shape(parse(bound(wrapper['job'])));need(job['action']==wrapper['action'],'PRIVACY_HELPER_ACTION_JOIN')
-    argv=[str(path),SELECTORS[0 if wrapper['action']=='prepare'else 1],'--exact','--ignored','--test-threads=1']
-    env={'PATH':os.defpath,'LANG':'C','CEC_PRIVACY_MEMO_JOB':wrapper['job']['path'],
-        'CEC_LAB_REPOSITORY':str(ROOT),'RAYON_NUM_THREADS':'2'}
-    os.execve(path,argv,env)
+    meta=path.stat();need(stat.S_ISREG(meta.st_mode)and meta.st_uid==os.getuid()
+        and meta.st_mode&0o022==0 and type(role['bytes'])is int and 1<=role['bytes']<=2*1024**3
+        and meta.st_size==role['bytes'],'PRIVACY_HELPER_RUNTIME_IDENTITY')
+    def version(info):return(info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_nlink,
+        info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+    if meta.st_nlink==1:
+        need(path.is_absolute()and path.resolve(strict=True)==path,'PRIVACY_HELPER_RUNTIME_PATH')
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+    else:
+        fd=shared_image(path,role['sha256'],role['bytes'],hold=True)
+    try:
+        opened=os.fstat(fd)
+        need(version(meta)==version(opened),'PRIVACY_HELPER_RUNTIME_CHANGED')
+        hashed=hashlib.sha256();remaining=role['bytes'];prefix=b''
+        while remaining:
+            chunk=os.read(fd,min(1024**2,remaining));need(bool(chunk),'PRIVACY_HELPER_RUNTIME_TRUNCATED')
+            if not prefix:prefix=chunk[:4]
+            hashed.update(chunk);remaining-=len(chunk)
+        need(prefix==b'\x7fELF'and hashed.hexdigest()==role['sha256']
+            and version(opened)==version(os.fstat(fd))==version(path.lstat()),'PRIVACY_HELPER_RUNTIME_HASH')
+        job=helper_job_shape(parse(bound(wrapper['job'])));need(job['action']==wrapper['action'],'PRIVACY_HELPER_ACTION_JOIN')
+        argv=[str(path),SELECTORS[0 if wrapper['action']=='prepare'else 1],'--exact','--ignored','--test-threads=1']
+        env={'PATH':os.defpath,'LANG':'C','CEC_PRIVACY_MEMO_JOB':wrapper['job']['path'],
+            'CEC_LAB_REPOSITORY':str(ROOT),'RAYON_NUM_THREADS':'2',
+            'CEC_ARTIFACT_STORE':os.environ.get('CEC_ARTIFACT_STORE',str(CANONICAL_ARTIFACT_STORE))}
+        need(path.resolve(strict=True)==path and version(opened)==version(os.fstat(fd))==version(path.lstat()),
+            'PRIVACY_HELPER_RUNTIME_CHANGED')
+        os.execve(fd,argv,env)
+    finally:
+        os.close(fd)
 
 class NativePrivacySession:
     def __init__(self,*,S,B,C,lab,run,held,holders,net_fds,user_fd,items,accounting,client,owned,launch,directory,declaration,work_deadline,freezes):

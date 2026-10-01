@@ -12,6 +12,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location('prepare_namespace', ROOT/'scripts/cec-namespace-benchmark-prepare.py')
 P = importlib.util.module_from_spec(spec); spec.loader.exec_module(P)
+artifact_spec=importlib.util.spec_from_file_location('structural_real_artifacts',ROOT/'scripts/cec_artifacts.py')
+A=importlib.util.module_from_spec(artifact_spec);artifact_spec.loader.exec_module(A)
 
 
 def plan():
@@ -235,6 +237,10 @@ class StructuralComposition(unittest.TestCase):
         p['controller_sha256']=write(root/'scripts/ironwood-concurrent-namespace.py',b'# public structural controller\n')
         source={'scripts/cec-namespace-benchmark-prepare.py':p['self_sha256'],
                 'scripts/ironwood-concurrent-namespace.py':p['controller_sha256']}
+        helper_raw=(ROOT/'scripts/cec_artifacts.py').read_bytes()
+        source['scripts/cec_artifacts.py']=write(root/'scripts/cec_artifacts.py',helper_raw)
+        self.assertEqual(source['scripts/cec_artifacts.py'],P.ARTIFACT_HELPER_SHA256)
+        store=A.Store(root=root/'.local/artifact-store',free_margin=0)
         scenario_raw=b'# public fixed scenario tool\n'
         source['scripts/cec-scenarios.py']=write(root/'scripts/cec-scenarios.py',scenario_raw)
         profiles={k:write(root/k,('public '+k).encode()) for k in
@@ -262,10 +268,21 @@ class StructuralComposition(unittest.TestCase):
                   'config_hash_hex':'5'*64,'engine_genesis_sha256':'6'*64,'immutable_files_sha256':immutable,
                   'validators':rows,'resources':dict(P.LOCAL),'commands':[{'log_sha256':P.sha(profile_raw),'exit_code':0}],
                   'binaries':{k:{'file':'bin/'+v,'sha256':'1'*64} for k,v in names.items()}}
-        # The genuine initializer carries eight run images, including scenario;
-        # the measured network descriptor deliberately contains only seven.
-        manifest['binaries']['scenario']={'file':'bin/cec-scenarios.py',
-            'sha256':write(run/'bin/cec-scenarios.py',scenario_raw)}
+        # The initializer carries nine real store-backed run images; the seven
+        # measured network roles stay in the existing fake runtime qualification.
+        names.update(scenario='cec-scenarios.py',artifact_helper='cec_artifacts.py')
+        sources={}
+        for role,name in names.items():
+            raw=(scenario_raw if role=='scenario' else helper_raw if role=='artifact_helper'
+                 else b'\x7fELFpublic synthetic role:'+role.encode())
+            image=root/'.local/public-compiler'/name;write(image,raw);image.chmod(0o700);sources[role]=image
+        build_id=store.publish_build(sources,{'scope':'public synthetic structural fixture; native NOT_RUN'})
+        _,selected=store.select(build_id)
+        (run/'bin').mkdir(mode=0o700)
+        for role,name in names.items():store.materialize(selected['roles'][role]['sha256'],run/'bin'/name)
+        manifest['binaries']={role:{'file':'bin/'+name,'sha256':selected['roles'][role]['sha256']}for role,name in names.items()}
+        binding={'schema':'cec-run-artifact-build-v1','store':str(store.root),'build_id':build_id,'roles':selected['roles']}
+        manifest['immutable_files_sha256']['artifact-build.json']=write(run/'artifact-build.json',P.encoded(binding))
         p['manifest_sha256']=write(run/'manifest.json',P.encoded(manifest))
         write(run/'processes.json',P.encoded({'run_id':p['run_id'],'manifest_sha256':p['manifest_sha256'],'processes':[]}))
         for k in profiles:write(run/'profile'/Path(k).name, (root/k).read_bytes())
@@ -311,7 +328,7 @@ class StructuralComposition(unittest.TestCase):
         for execution,kind in [('concurrent','real_wallet'),('concurrent','consensus_only'),('sequential','real_wallet')]:
             with self.subTest(execution=execution,kind=kind),tempfile.TemporaryDirectory(prefix='cec-public-prepare-compose-') as tmp:
                 root=Path(tmp)/'repo';support=Path(tmp)/'public-support'
-                with patch.object(P,'ROOT',root),patch.object(P,'SUPPORT',support):
+                with patch.object(P,'ROOT',root),patch.object(P,'SUPPORT',support),patch.object(P,'CANONICAL_ARTIFACT_STORE',root/'.local/artifact-store'):
                     p,job,k,c,tools,calls=self.fixture(root,execution,kind)
                     with patch.object(P,'zero_swap'),patch.object(P,'load_runtime',return_value=(k,c)),patch.object(P,'TOOLS',tools):
                         result=P.execute(job,P.sha(job.read_bytes()))
@@ -327,7 +344,7 @@ class StructuralComposition(unittest.TestCase):
         for defect in ['initializer-command','initializer-swap','profile','execution-image','pristine','source-drift','mixed-freeze']:
             with self.subTest(defect=defect),tempfile.TemporaryDirectory(prefix='cec-public-prepare-negative-') as tmp:
                 root=Path(tmp)/'repo';support=Path(tmp)/'public-support'
-                with patch.object(P,'ROOT',root),patch.object(P,'SUPPORT',support):
+                with patch.object(P,'ROOT',root),patch.object(P,'SUPPORT',support),patch.object(P,'CANONICAL_ARTIFACT_STORE',root/'.local/artifact-store'):
                     p,job,k,c,tools,calls=self.fixture(root,'concurrent','real_wallet')
                     def change_ref(key,mutate):
                         file=Path(p['references'][key]['path']);value=P.parsed(file.read_bytes());mutate(value)
@@ -355,11 +372,11 @@ class StructuralComposition(unittest.TestCase):
                     self.assertFalse(Path(p['prepared_output']).exists())
                     self.assertFalse(Path(p['destination']).exists())
 
-    def test_eight_image_manifest_rejects_unbound_scenario_before_placement(self):
+    def test_nine_image_manifest_rejects_unbound_scenario_before_placement(self):
         for defect in ['missing', 'extra', 'path', 'digest', 'bytes', 'symlink', 'hardlink']:
             with self.subTest(defect=defect),tempfile.TemporaryDirectory(prefix='cec-public-scenario-') as tmp:
                 root=Path(tmp)/'repo';support=Path(tmp)/'public-support'
-                with patch.object(P,'ROOT',root),patch.object(P,'SUPPORT',support):
+                with patch.object(P,'ROOT',root),patch.object(P,'SUPPORT',support),patch.object(P,'CANONICAL_ARTIFACT_STORE',root/'.local/artifact-store'):
                     p,job,k,c,tools,calls=self.fixture(root,'concurrent','real_wallet')
                     run=Path(p['run']);mp=run/'manifest.json';manifest=P.parsed(mp.read_bytes())
                     image=run/'bin/cec-scenarios.py'
@@ -367,16 +384,23 @@ class StructuralComposition(unittest.TestCase):
                     elif defect=='extra':manifest['binaries']['unknown']=dict(manifest['binaries']['scenario'])
                     elif defect=='path':manifest['binaries']['scenario']['file']='bin/../cec-scenarios.py'
                     elif defect=='digest':manifest['binaries']['scenario']['sha256']='0'*64
-                    elif defect=='bytes':image.write_bytes(b'# changed scenario\n')
+                    elif defect=='bytes':
+                        image.chmod(0o700);image.write_bytes(b'# changed scenario\n');image.chmod(0o500)
                     elif defect=='symlink':
                         target=image.with_name('scenario-target');image.rename(target);image.symlink_to(target)
-                    else:os.link(image,image.with_name('scenario-hardlink'))
+                    else:
+                        # Same bytes on a foreign multi-link inode never gain canonical authority.
+                        raw=image.read_bytes();image.unlink();image.write_bytes(raw);image.chmod(0o500)
+                        os.link(image,image.with_name('scenario-hardlink'))
                     mp.write_bytes(P.encoded(manifest));p['manifest_sha256']=P.sha(mp.read_bytes())
                     (run/'processes.json').write_bytes(P.encoded({'run_id':p['run_id'],
                         'manifest_sha256':p['manifest_sha256'],'processes':[]}))
                     job.write_bytes(P.encoded(p))
                     with patch.object(P,'zero_swap'),patch.object(P,'load_runtime',return_value=(k,c)),patch.object(P,'TOOLS',tools):
-                        with self.assertRaises((P.Refused,OSError)):P.execute(job,P.sha(job.read_bytes()))
+                        with self.assertRaises((P.Refused,OSError,ValueError))as refused:P.execute(job,P.sha(job.read_bytes()))
+                        if isinstance(refused.exception,ValueError):
+                            self.assertEqual(type(refused.exception).__name__,'Refused')
+                            self.assertEqual(str(refused.exception),'EXECUTABLE_HASH_MISMATCH')
                     self.assertFalse(Path(p['prepared_output']).exists())
                     self.assertFalse(Path(p['destination']).exists())
                     self.assertFalse((run/'namespace-routes.json').exists())
