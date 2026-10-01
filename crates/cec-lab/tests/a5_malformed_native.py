@@ -11,6 +11,7 @@ an explicit next-goal measured authority record.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,15 @@ RESULT = "cec-a5-w06-readiness-result-v1"
 MEASURED_RESULT = "cec-a5-w06-measured-result-v1"
 AUTHORITY = "cec-a5-w06-readiness-authority-v1"
 MEASURED_AUTHORITY = "cec-a5-w06-measured-authority-v1"
+OWNER_MEASURED_AUTHORITY = "cec-a5-w06-owner-measured-authority-v1"
+OWNER_MEASURED_STATE = "REVIEWED_OPERATIONAL_MEASUREMENT_ONLY"
+OWNER_PREPARER = "scripts/cec-namespace-benchmark-prepare.py"
+ORIGINAL_MEASURED_AUTHORITY = {
+    "path": ("/media/echo/WD4TB1/privacy_coin/cec-support/evidence/"
+        "native-validation-successor-a4-a5-20260930-candidate-01/canonical/"
+        "w06-authorities/MEASURED-AUTHORITY.json"),
+    "sha256": "d7a24939c08be8c442b3b0ac36bee02d085995e9b972335b046fe299f4033cca",
+}
 SCOPE = "READINESS_EXCLUDED_FROM_PERFORMANCE_POPULATION"
 MEASURED_SCOPE = "A5_MEASURED_POPULATION"
 BARRIER = "cec-w06-driver-barrier-v1"
@@ -380,6 +390,175 @@ def driver_role_binding(record, resolved, driver_sources, source_map, path):
          and path == Path(resolved["binaries"]["driver"]["path"]).resolve(strict=True),
          "W06_DRIVER_FREEZE_ROLE_BINDING")
     return path
+
+
+def historical_image(record, root, source_map, source, *, executable):
+    """Authenticate a source08 image without consulting the changed source09 tree."""
+    need(type(record) is dict and set(record) == {"path", "sha256", "bytes", "source"}
+         and record["source"] == source and digest(record["sha256"])
+         and digest(source_map.get(source))
+         and type(record["bytes"]) is int and 1 <= record["bytes"] <= 1024**3,
+         "W06_HISTORICAL_ROLE_FIELDS")
+    path = Path(record["path"])
+    need(path.is_absolute() and path.resolve(strict=True) == path and path.is_relative_to(root / ".local")
+         and path.is_file() and path.stat().st_uid == os.getuid() and path.stat().st_nlink == 1
+         and path.stat().st_mode & 0o022 == 0 and path.stat().st_size == record["bytes"]
+         and (not executable or path.stat().st_mode & 0o111 != 0)
+         and sha_bytes(stable(path, 1024**3, False)) == record["sha256"],
+         "W06_HISTORICAL_ROLE_CHANGED")
+    return path
+
+
+def historical_measured_authority(value, historical_source_map, B):
+    """Re-authenticate the immutable source08 authority as historical evidence only."""
+    fields = {"schema", "state", "source_commit", "source_sha256", "build_freeze",
+        "driver_freeze", "network_freeze", "roles", "qualification", "independent_review"}
+    need(type(value) is dict and set(value) == fields
+         and value.get("schema") == MEASURED_AUTHORITY
+         and value.get("state") == "REVIEWED_COMPONENT_PASS_MEASURED_EXECUTION_AUTHORIZED"
+         and digest(value.get("source_commit"), 40)
+         and value.get("source_sha256") == historical_source_map,
+         "W06_HISTORICAL_AUTHORITY_SCHEMA")
+    source_map = value["source_sha256"]
+    need(type(source_map) is dict and set(ROLES.values()) <= set(source_map)
+         and all(type(name) is str and not Path(name).is_absolute() and ".." not in Path(name).parts
+                 and digest(pin) for name, pin in source_map.items()),
+         "W06_HISTORICAL_FULL_SOURCE_BINDING")
+    for name in ("build_freeze", "driver_freeze", "network_freeze"):
+        need(type(value[name]) is dict and set(value[name]) == {"path", "sha256"}
+             and digest(value[name]["sha256"]), "W06_HISTORICAL_FREEZE_REFERENCE")
+    build = authority_record(value["build_freeze"], B)
+    driver, driver_sources, _ = B.resolve_driver_freeze(Path(value["driver_freeze"]["path"]),
+                                                        value["driver_freeze"]["sha256"])
+    network = authority_record(value["network_freeze"], B)
+    need(build.get("source_commit") == driver.get("git_head") == value["source_commit"]
+         and build.get("source_files") == network.get("source_sha256") == source_map,
+         "W06_HISTORICAL_SOURCE_AND_BUILD_JOIN")
+    need(type(value["roles"]) is dict and set(value["roles"]) == set(ROLES),
+         "W06_HISTORICAL_EXACT_ROLES")
+    paths = {role: historical_image(value["roles"][role], B.ROOT, source_map, source,
+        executable=role != "controller_source") for role, source in ROLES.items()}
+    driver_role_binding(value["roles"]["honest_driver"], driver, driver_sources, source_map,
+                        paths["honest_driver"])
+    bindings = {key: value[key] for key in ("source_commit", "source_sha256", "build_freeze",
+        "driver_freeze", "network_freeze")}
+    bindings["role_sha256"] = {key: row["sha256"] for key, row in value["roles"].items()}
+    qualification = authority_record(value["qualification"], B)
+    qualification_fields = {"schema", "state", "scope", "commands", *bindings.keys()}
+    need(type(qualification) is dict and set(qualification) == qualification_fields
+         and qualification.get("schema") == "cec-a5-w06-measured-component-qualification-v1"
+         and qualification.get("state") == "PASS" and qualification.get("scope") == MEASURED_SCOPE
+         and all(qualification.get(key) == expected for key, expected in bindings.items()),
+         "W06_HISTORICAL_QUALIFICATION_BINDINGS")
+    B.pinned_evidence(qualification.get("commands"))
+    review = authority_record(value["independent_review"], B)
+    review_fields = {"schema", "state", "scope", "findings", "qualification", "review_evidence",
+        *bindings.keys()}
+    need(type(review) is dict and set(review) == review_fields
+         and review.get("schema") == "cec-a5-w06-measured-independent-review-v1"
+         and review.get("state") == "ACCEPT" and review.get("scope") == MEASURED_SCOPE
+         and review.get("findings") == [] and review.get("qualification") == value["qualification"]
+         and all(review.get(key) == expected for key, expected in bindings.items()),
+         "W06_HISTORICAL_INDEPENDENT_REVIEW_BINDINGS")
+    evidence = review.get("review_evidence")
+    need(type(evidence) is dict and set(evidence) == {"path", "sha256"} and digest(evidence["sha256"]),
+         "W06_HISTORICAL_REVIEW_REFERENCE")
+    review_path = B.canonical(Path(evidence["path"]), B.SUPPORT / "evidence")
+    need(B.sha(review_path) == evidence["sha256"] and review_path.stat().st_size <= 1024**2,
+         "W06_HISTORICAL_REVIEW_EVIDENCE_CHANGED")
+    return paths
+
+
+def owner_measurement_binding(value, B, binding_reference):
+    """Load the shared binding validator only after authenticating its source09 bytes."""
+    need(value.get("operational_measurement_binding") == binding_reference,
+         "W06_OWNER_BINDING_REFERENCE")
+    raw = stable(B.ROOT / OWNER_PREPARER, MAX_JSON, False)
+    need(sha_bytes(raw) == value["source_sha256"].get(OWNER_PREPARER),
+         "W06_OWNER_PREPARER_SOURCE")
+    spec = importlib.util.spec_from_file_location("cec_w06_owner_preparer", B.ROOT / OWNER_PREPARER)
+    need(spec is not None, "W06_OWNER_PREPARER_SPEC")
+    preparer = importlib.util.module_from_spec(spec)
+    exec(compile(raw, str(B.ROOT / OWNER_PREPARER), "exec"), preparer.__dict__)
+    try:
+        binding = preparer.owner_measurement_binding(binding_reference, value["source_sha256"],
+                                                       value["source_commit"])
+    except preparer.Refused as error:
+        code = str(error)
+        raise Failure(code if re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", code)
+                      else "W06_OWNER_MEASUREMENT_REFUSED") from error
+    fields = {"schema", "state", "source_commit", "source_tree", "source_sha256", "changed_paths",
+        "current_operational_tests", "requirements_promoted", "owner_authority", "parent_campaign",
+        "historical_route", "historical_adoption", "historical_qualification", "failed_slot_01",
+        "original_typed_authorities", "compiled_base", "operational_source_archive", "publisher",
+        "operational_output", "historical_source_sha256"}
+    need(type(binding) is dict and set(binding) == fields
+         and binding.get("schema") == "cec-owner-direct-measurement-operational-binding-v1"
+         and binding.get("state") == OWNER_MEASURED_STATE
+         and binding.get("source_commit") == value["source_commit"]
+         and binding.get("source_sha256") == value["source_sha256"]
+         and binding.get("current_operational_tests") == "NOT_RUN_OWNER_STOP_TESTING"
+         and binding.get("requirements_promoted") == []
+         and set(binding.get("changed_paths", ())) == {OWNER_PREPARER,
+             "scripts/ironwood-concurrent-namespace.py", SOURCE,
+             "crates/cec-lab/tests/a5_conflict_native.py"}
+         and binding.get("original_typed_authorities", {}).get("w06") == ORIGINAL_MEASURED_AUTHORITY,
+         "W06_OWNER_BINDING_FIELDS")
+    return binding
+
+
+def validate_owner_measured_authority(value, plan, freezes, B, run=None, *, binding_reference):
+    """Validate the source09 owner lane while retaining source08 reviews as historical evidence."""
+    fields = {"schema", "state", "source_commit", "source_sha256", "build_freeze",
+        "driver_freeze", "network_freeze", "roles", "qualification", "independent_review",
+        "operational_measurement_binding"}
+    need(type(value) is dict and set(value) == fields
+         and value.get("schema") == OWNER_MEASURED_AUTHORITY
+         and value.get("state") == OWNER_MEASURED_STATE
+         and digest(value.get("source_commit"), 40), "W06_OWNER_AUTHORITY_SCHEMA")
+    source_map = value["source_sha256"]
+    need(type(source_map) is dict and set(ROLES.values()) | {OWNER_PREPARER} <= set(source_map)
+         and all(type(name) is str and not Path(name).is_absolute() and ".." not in Path(name).parts
+                 and digest(pin) for name, pin in source_map.items())
+         and source_map == freezes["source_sha256"], "W06_OWNER_FULL_SOURCE_BINDING")
+    binding = owner_measurement_binding(value, B, binding_reference)
+    original_reference = binding["original_typed_authorities"]["w06"]
+    original = authority_record(original_reference, B)
+    need(value["qualification"] == original.get("qualification")
+         and value["independent_review"] == original.get("independent_review"),
+         "W06_OWNER_HISTORICAL_REVIEW_JOIN")
+    historical_measured_authority(original, binding["historical_source_sha256"], B)
+    for name in ("build_freeze", "driver_freeze", "network_freeze"):
+        need(type(value[name]) is dict and set(value[name]) == {"path", "sha256"}
+             and digest(value[name]["sha256"]), "W06_OWNER_FREEZE_REFERENCE")
+    need(value["build_freeze"] == plan["input"]["build_freeze"]
+         and value["driver_freeze"]["sha256"] == freezes["driver_freeze_sha256"]
+         and value["network_freeze"]["sha256"] == freezes["network_freeze_sha256"],
+         "W06_OWNER_FREEZE_BINDING")
+    build = authority_record(value["build_freeze"], B)
+    driver, driver_sources, _ = B.resolve_driver_freeze(Path(value["driver_freeze"]["path"]),
+                                                        value["driver_freeze"]["sha256"])
+    network = authority_record(value["network_freeze"], B)
+    need(build.get("source_commit") == driver.get("git_head") == value["source_commit"]
+         and build.get("source_files") == network.get("source_sha256") == source_map,
+         "W06_OWNER_SOURCE_COMMIT_AND_BUILD_JOIN")
+    need(type(value["roles"]) is dict and set(value["roles"]) == set(ROLES),
+         "W06_OWNER_EXACT_ROLES")
+    for role in set(ROLES) - {"controller_source"}:
+        need(value["roles"][role] == original["roles"][role],
+             "W06_OWNER_UNCHANGED_COMPILED_ROLES")
+    paths = {role: image(value["roles"][role], B.ROOT, source_map, source,
+        executable=role != "controller_source") for role, source in ROLES.items()}
+    controller = value["roles"]["controller_source"]
+    need(controller["sha256"] == source_map[SOURCE]
+         and stat.S_IMODE(paths["controller_source"].stat().st_mode) == 0o400,
+         "W06_OWNER_CONTROLLER_IMMUTABLE_COPY")
+    driver_role_binding(value["roles"]["honest_driver"], driver, driver_sources, source_map,
+                        paths["honest_driver"])
+    if run is not None:
+        need(run.manifest["code_commit"] == value["source_commit"],
+             "W06_OWNER_RUN_SOURCE_COMMIT_JOIN")
+    return paths
 
 
 def validate_authority(value, plan, freezes, B, run=None, *, purpose="readiness"):
@@ -902,11 +1081,18 @@ class W06DriverExecution:
         return result
 
 def prepare(*, S, B, common, lab, run, held, directory, workload_value, freezes, authority_value,
-            purpose="readiness", kind="consensus_only"):
+            purpose="readiness", kind="consensus_only", operational_binding_reference=None):
     need(purpose in ("readiness", "measured"), "W06_PREPARE_PURPOSE")
     workload(workload_value, allow_measured=purpose == "measured")
     honest_workload(workload_value, kind, allow_measured=purpose == "measured")
-    paths = validate_authority(authority_value, S.PLAN, freezes, B, run, purpose=purpose)
+    if authority_value.get("schema") == OWNER_MEASURED_AUTHORITY:
+        need(purpose == "measured" and operational_binding_reference is not None,
+             "W06_OWNER_PREPARE_BINDING")
+        paths = validate_owner_measured_authority(authority_value, S.PLAN, freezes, B, run,
+            binding_reference=operational_binding_reference)
+    else:
+        need(operational_binding_reference is None, "W06_UNEXPECTED_OWNER_BINDING")
+        paths = validate_authority(authority_value, S.PLAN, freezes, B, run, purpose=purpose)
     barrier = release_barrier(B, run, purpose)
     plan, hashes = prepare_honest(common, lab, run, Path(directory), workload_value,
         kind=kind, purpose=purpose, barrier=barrier)

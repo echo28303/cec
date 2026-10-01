@@ -280,6 +280,165 @@ def zero_swap():
              ('memory.swap.max', 'memory.swap.current', 'memory.swap.peak')), 'ZERO_SWAP')
 
 
+
+OWNER_MEASURED_PLAN_SCHEMA = 'cec-namespace-owner-measured-preparation-plan-v1'
+OWNER_MEASUREMENT_CHANGED_PATHS = frozenset({
+    'scripts/ironwood-concurrent-namespace.py', 'scripts/cec-namespace-benchmark-prepare.py',
+    'crates/cec-lab/tests/a5_malformed_native.py', 'crates/cec-lab/tests/a5_conflict_native.py'})
+
+
+def owner_measurement_binding(reference, fullmap, source_commit):
+    """Authenticate current operational code without promoting historical tests."""
+    import subprocess
+    import io
+    import tarfile
+    def pinned(ref, maximum=4*1024**2):
+        need(type(ref) is dict and set(ref) in ({'path','sha256'}, {'path','sha256','bytes'}),
+             'OWNER_REFERENCE_FIELDS')
+        target = path(ref['path'])
+        need(target.is_relative_to(SUPPORT/'evidence') or target.is_relative_to(ROOT/'.local'),
+             'OWNER_REFERENCE_SCOPE')
+        reader = Reads()
+        try:
+            raw = reader.read(target, maximum, digest(ref['sha256']),
+                              private=target.is_relative_to(ROOT/'.local'))
+            if 'bytes' in ref:
+                need(type(ref['bytes']) is int and len(raw) == ref['bytes'], 'OWNER_REFERENCE_SIZE')
+            reader.recheck()
+            return raw
+        finally:
+            reader.close()
+    def record(ref, expected=None):
+        if expected is not None:
+            need(ref.get('sha256') == expected, 'OWNER_HISTORICAL_PIN')
+        return parsed(pinned(ref))
+    value = record(reference)
+    keys = {'schema','state','source_commit','source_tree','source_sha256','changed_paths',
+        'current_operational_tests','requirements_promoted','owner_authority','parent_campaign',
+        'historical_route','historical_adoption','historical_qualification','failed_slot_01',
+        'original_typed_authorities','compiled_base','operational_source_archive','publisher',
+        'operational_output'}
+    fields(value, keys)
+    need(value['schema'] == 'cec-owner-direct-measurement-operational-binding-v1'
+         and value['state'] == 'REVIEWED_OPERATIONAL_MEASUREMENT_ONLY'
+         and value['current_operational_tests'] == 'NOT_RUN_OWNER_STOP_TESTING'
+         and value['requirements_promoted'] == []
+         and value['source_commit'] == source_commit and value['source_sha256'] == fullmap,
+         'OWNER_OPERATIONAL_SCOPE')
+    authority = record(value['owner_authority'],
+        '79b6a1491f7ff8f3d2beff5b4827aec336f8351f4024a6d671e03ca8faaafed9')
+    need(value['owner_authority']['path'] == str(ROOT/'.local/a4-a5-successor-20260930/OWNER-DIRECT-MEASUREMENT-08.json')
+         and authority['state'] == 'OWNER_AUTHORIZED_EXECUTE_FIXED_MEASURED_POPULATION',
+         'OWNER_EXECUTION_AUTHORITY')
+    campaign = record(value['parent_campaign'],
+        '5b4b9e6199c1fb2c53266324e2d3a80521f7cee1db0e01d1bcf8571620094e63')
+    need(value['parent_campaign']['path'] == str(SUPPORT/'evidence/a5-measured-successor-plan-20260930/FULL-DOC12-CAMPAIGN.json')
+         and len(campaign['slots']) == 56 and [s['ordinal'] for s in campaign['slots']] == list(range(1,57))
+         and sum(s['measured_actions'] for s in campaign['slots']) == 1176
+         and sum(s['warmup_actions'] for s in campaign['slots']) == 56
+         and sum(s['whole_timeout_seconds'] for s in campaign['slots']) == 67200
+         and all(s['performance_replacement_retries'] == 0 for s in campaign['slots']),
+         'OWNER_FIXED_POPULATION')
+    route = record(value['historical_route'],
+        '3a08eeb041c1a9a02417f405b9e5c08d79998925c19461f43bf7b2b4238c77a9')
+    adoption = record(value['historical_adoption'],
+        'c35c5a2ccbce0c984b659cbeeaee23acd858246cf860c065ac56eb30aaf08cd0')
+    qualification = record(value['historical_qualification'],
+        '0e6d03e37bb44cc2938e8a95486cea94579e076cc776eaf151b6b5719a4f0732')
+    old_commit = '60ed45c625d4d3dca4519d04fcf4aa29d752e06f'
+    need(route['source_commit'] == adoption['source_commit'] == qualification['source_commit'] == old_commit
+         and adoption['route'] == value['historical_route']
+         and adoption['qualification'] == value['historical_qualification']
+         and qualification['route_sha256'] == value['historical_route']['sha256']
+         and len(qualification['stage_records']) == 19, 'OWNER_HISTORICAL_QUALIFICATION')
+    for receipt in qualification['stage_records'].values():
+        closed_record = record(receipt)
+        need(closed_record.get('state') == 'TERMINAL' and closed_record.get('exit_code') == 0
+             and closed_record.get('timed_out') is False and closed_record.get('cwd') == str(ROOT),
+             'OWNER_HISTORICAL_RECEIPT')
+    original = route['source_sha256']
+    need(type(fullmap) is dict and len(fullmap) == len(original) == 622 and set(fullmap) == set(original),
+         'OWNER_FULL_SOURCE_CENSUS')
+    changed = sorted(name for name in original if original[name] != fullmap[name])
+    need(changed == value['changed_paths'] and set(changed) <= OWNER_MEASUREMENT_CHANGED_PATHS,
+         'OWNER_CHANGED_PATH_SCOPE')
+    reader = Reads()
+    try:
+        for name, pin in fullmap.items():
+            need(type(name) is str and not name.startswith('/') and all(p not in ('','.','..') for p in name.split('/'))
+                 and not name.startswith(('.local/','.git/')), 'OWNER_SOURCE_NAME')
+            reader.read(ROOT/name, 8*1024**2, digest(pin))
+        reader.recheck()
+    finally:
+        reader.close()
+    need(subprocess.check_output(['git','rev-parse','HEAD'], cwd=ROOT, text=True).strip() == source_commit
+         and subprocess.check_output(['git','rev-parse','HEAD^{tree}'], cwd=ROOT, text=True).strip() == value['source_tree'],
+         'OWNER_CURRENT_COMMIT_TREE')
+    failed = record(value['failed_slot_01'],
+        '4d527b68f6f8509cba32167a0db8cde8f051d031bf4040d143db5e9eb931e56c')
+    need(failed['slot_ordinal'] == 1 and failed['state'] == 'FAIL'
+         and failed['failure_included_in_fixed_population'] is True
+         and failed['replacement_retries'] == 0 and failed['run_state_retained'] is True,
+         'OWNER_FAILED_SLOT_RETAINED')
+    fields(value['original_typed_authorities'], {'w06','w09'})
+    for label, pin in (('w06','d7a24939c08be8c442b3b0ac36bee02d085995e9b972335b046fe299f4033cca'),
+                       ('w09','44062bf94f8a1c3a1c4303d674da84435af46220f73df4a5637a400ddda25da6')):
+        old = record(value['original_typed_authorities'][label], pin)
+        need(old['source_commit'] == old_commit and old['source_sha256'] == original,
+             'OWNER_TYPED_HISTORICAL_SOURCE')
+    fields(value['compiled_base'], {'w07','w08'})
+    for label, refs in value['compiled_base'].items():
+        expected = {'build_freeze','driver_freeze','sequential_driver_freeze','network_freeze'}
+        fields(refs, expected | ({'w08_node_build'} if label == 'w08' else set()))
+        for kind, ref in refs.items():
+            old = record(ref)
+            oldmap = old['source_files'] if kind == 'build_freeze' else old['source_sha256']
+            need(oldmap == original, 'OWNER_COMPILED_BASE_SOURCE')
+            if kind == 'build_freeze':
+                need(old['source_commit'] == old_commit, 'OWNER_COMPILED_COMMIT')
+                pinned({'path':old['source_archive'],'sha256':old['source_archive_sha256']}, 64*1024**2)
+            elif kind in ('driver_freeze','sequential_driver_freeze'):
+                need(old['git_head'] == old_commit, 'OWNER_COMPILED_COMMIT')
+    names = subprocess.check_output(['git','ls-files','-z'], cwd=ROOT).decode().rstrip('\0').split('\0')
+    need(len(names) == 622 and set(names) == set(fullmap)
+         and subprocess.run(['git','diff','--quiet','HEAD','--'], cwd=ROOT, check=False).returncode == 0,
+         'OWNER_CLEAN_TRACKED_SOURCE')
+    archive = pinned(value['operational_source_archive'], 64*1024**2)
+    need(sha(subprocess.check_output(['git','archive','--format=tar',source_commit], cwd=ROOT))
+         == value['operational_source_archive']['sha256'], 'OWNER_COMMITTED_OPERATIONAL_ARCHIVE')
+    archived = {}
+    with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as tar:
+        total = 0
+        for member in tar.getmembers():
+            if member.isdir():
+                continue
+            need(member.isfile() and member.name in fullmap and member.name not in archived
+                 and 0 <= member.size <= 16*1024**2, 'OWNER_ARCHIVE_MEMBER')
+            total += member.size
+            need(total <= 64*1024**2, 'OWNER_ARCHIVE_BOUND')
+            archived[member.name] = sha(tar.extractfile(member).read())
+    need(archived == fullmap, 'OWNER_OPERATIONAL_ARCHIVE')
+    publisher = path(value['publisher']['path'])
+    need(publisher.is_relative_to(SUPPORT/'evidence') and publisher.suffix == '.py', 'OWNER_PUBLISHER_SCOPE')
+    pinned(value['publisher'], 1024**2)
+    under(value['operational_output'], SUPPORT/'evidence')
+    return {**value, 'historical_source_sha256': original}
+
+
+def ReadsBound(reference):
+    reader = Reads()
+    try:
+        raw = reader.read(path(reference['path']), 4*1024**2, digest(reference['sha256']))
+        reader.recheck()
+        return raw
+    finally:
+        reader.close()
+
+
+def is_owner_measured(p):
+    return p.get('schema') == OWNER_MEASURED_PLAN_SCHEMA
+
+
 def plan_shape(p):
     common = {'schema', 'execution', 'kind', 'mode', 'run', 'run_id', 'manifest_sha256',
               'source_commit', 'controller_sha256', 'self_sha256', 'name', 'destination',
@@ -289,7 +448,7 @@ def plan_shape(p):
     selected_w08 = is_w08(p)
     validation = is_validation(p)
     fields(p, common | ({'n02'} if positive else set())
-           | ({'case'} if p.get('schema') == A5_MEASURED_PLAN_SCHEMA else set())
+           | ({'case'} if is_a5_measured(p) else set())
            | ({'freeze_output'} if validation else set()))
     if positive:
         need(p['execution'] == POSITIVE_EXECUTION and p['kind'] == 'real_wallet', 'EXECUTION_KIND')
@@ -302,7 +461,7 @@ def plan_shape(p):
         need(p['schema'] in ('cec-namespace-benchmark-preparation-plan-v1', W08_PLAN_SCHEMA,
                             VALIDATION_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA,
                             READINESS_PLAN_SCHEMA, W09_PLAN_SCHEMA,
-                            W06_PLAN_SCHEMA, A5_MEASURED_PLAN_SCHEMA,
+                            W06_PLAN_SCHEMA, A5_MEASURED_PLAN_SCHEMA, OWNER_MEASURED_PLAN_SCHEMA,
                             RECOVERY_PLAN_SCHEMA), 'PLAN_SCHEMA')
         need(p['execution'] in ('concurrent', 'sequential') and p['kind'] in ('real_wallet', 'consensus_only')
              and (p['execution'] != 'sequential' or p['kind'] == 'real_wallet'), 'EXECUTION_KIND')
@@ -361,7 +520,9 @@ def plan_shape(p):
     fields(p['references'], selected_refs)
     for key, v in p['references'].items():
         fields(v, {'path', 'sha256'})
-        if validation and key == 'freeze_producer':
+        if is_owner_measured(p) and key == 'freeze_producer':
+            under(v['path'], SUPPORT / 'evidence')
+        elif validation and key == 'freeze_producer':
             need(v['path'] == str(ROOT / VALIDATION_PUBLISHER), 'VALIDATION_PUBLISHER_PATH')
         elif is_recovery(p) and key in ('workload', 'recovery_declaration'):
             under(v['path'], run / 'evidence')
@@ -377,7 +538,7 @@ def plan_shape(p):
 def is_validation(p):
     return p.get('schema') in (VALIDATION_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA,
                                READINESS_PLAN_SCHEMA, POSITIVE_PLAN_SCHEMA, W09_PLAN_SCHEMA,
-                               W06_PLAN_SCHEMA, A5_MEASURED_PLAN_SCHEMA,
+                               W06_PLAN_SCHEMA, A5_MEASURED_PLAN_SCHEMA, OWNER_MEASURED_PLAN_SCHEMA,
                                RECOVERY_PLAN_SCHEMA)
 
 
@@ -390,7 +551,7 @@ def is_w09_readiness(p):
 
 
 def is_w09_measured(p):
-    return p.get('schema') == A5_MEASURED_PLAN_SCHEMA and p.get('case') == 'W09'
+    return is_a5_measured(p) and p.get('case') == 'W09'
 
 
 def is_w09(p):
@@ -402,7 +563,7 @@ def is_w06_readiness(p):
 
 
 def is_w06_measured(p):
-    return p.get('schema') == A5_MEASURED_PLAN_SCHEMA and p.get('case') == 'W06'
+    return is_a5_measured(p) and p.get('case') == 'W06'
 
 
 def is_w06(p):
@@ -415,7 +576,7 @@ def w06_purpose(p):
 
 
 def is_a5_measured(p):
-    return p.get('schema') == A5_MEASURED_PLAN_SCHEMA
+    return p.get('schema') in (A5_MEASURED_PLAN_SCHEMA, OWNER_MEASURED_PLAN_SCHEMA)
 
 
 def is_recovery(p):
@@ -428,7 +589,7 @@ def is_n02_readiness(p):
 
 def is_w08(p):
     return (p.get('schema') in (W08_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA)
-            or p.get('schema') == A5_MEASURED_PLAN_SCHEMA and p.get('case') == 'W08')
+            or is_a5_measured(p) and p.get('case') == 'W08')
 
 
 def validate_initializer_plan(p, init_plan):
@@ -481,7 +642,11 @@ def freeze_argv(p):
     """Closed command shape: new tracked publisher arguments are never arbitrary argv."""
     command = wrapper(p['freeze_label'], p['freeze_timeout'], 4, p['freeze_cpus']) + [
         'python3', '-I', '-B', p['references']['freeze_producer']['path']]
-    if is_validation(p):
+    if is_owner_measured(p):
+        refs = p['references']
+        command += ['--binding', refs['freeze_adoption']['path'],
+                    '--binding-sha256', refs['freeze_adoption']['sha256'], '--output', p['freeze_output']]
+    elif is_validation(p):
         refs = p['references']
         command += ['--checkout', str(ROOT), '--support', str(SUPPORT),
                     '--route', refs['freeze_route']['path'], '--route-sha256', refs['freeze_route']['sha256'],
@@ -491,6 +656,46 @@ def freeze_argv(p):
 
 
 def validation_publication(p, build, driver, network, refs):
+    if is_owner_measured(p):
+        binding = owner_measurement_binding(p['references']['freeze_adoption'], build['source_files'], p['source_commit'])
+        need(p['references']['freeze_route'] == {k:binding['historical_route'][k] for k in ('path','sha256')}
+             and p['references']['freeze_producer'] == {k:binding['publisher'][k] for k in ('path','sha256')}
+             and p['freeze_output'] == binding['operational_output'], 'OWNER_PUBLICATION_JOIN')
+        route = parsed(refs['freeze_route'])
+        need(p['references']['guard_candidate'] == route['guard_candidate']
+             and network['guard_candidate_sha256'] == route['guard_candidate']['sha256'], 'OWNER_GUARD_JOIN')
+        case = 'w08' if is_w08(p) else 'w07'
+        directory = Path(p['freeze_output']) / case
+        originals = binding['compiled_base'][case]
+        old_build = parsed(ReadsBound(originals['build_freeze']))
+        old_network = parsed(ReadsBound(originals['network_freeze']))
+        old_driver = parsed(ReadsBound(originals['sequential_driver_freeze']
+            if p['execution'] == 'sequential' else originals['driver_freeze']))
+        need(all(build.get(key) == old_build.get(key) for key in
+                 ('source_archive','source_archive_sha256','compiled_source_archive','binary_files',
+                  'public_files','native_input_sha256','driver_sha256','release_record',
+                  'release_record_sha256','qualification','cargo_artifacts'))
+             and all(network.get(key) == old_network.get(key) for key in
+                 ('binaries','profile','build_evidence_sha256','guard_candidate_sha256'))
+             and all(driver.get(key) == old_driver.get(key) for key in
+                 ('binaries','profile','cargo','build_resources','required_evidence_sha256'))
+             and driver['compiler']['origin_binding'] == old_driver['compiler']['origin_binding']
+             and driver['compiler']['tools'] == old_driver['compiler']['tools']
+             and driver['results']['pure_tests'] == old_driver['results']['pure_tests']
+             and driver['results']['python_tests'].get('current_operational_tests') == 'NOT_RUN_OWNER_STOP_TESTING',
+             'OWNER_UNCHANGED_COMPILED_ORIGINS')
+        if is_w08(p):
+            node = parsed(refs['w08_node_build'])
+            old_node = parsed(ReadsBound(originals['w08_node_build']))
+            need(all(node.get(key) == old_node.get(key) for key in
+                ('binary','profile','test_entry','runtime_context_schema','gate_context_schema',
+                 'contract_sha256','cargo_artifact','original_image','cargo_record','build_evidence_sha256')),
+                 'OWNER_UNCHANGED_W08_COMPILED_ORIGIN')
+        need(all(Path(p['references'][name]['path']).parent == directory for name in
+                 ('build_freeze','driver_freeze','network_freeze')), 'OWNER_OUTPUT_JOIN')
+        if is_w08(p):
+            need(Path(p['references']['w08_node_build']['path']).parent == directory, 'OWNER_W08_OUTPUT_JOIN')
+        return
     if not is_validation(p):
         return
     selected = build['source_files']
@@ -948,8 +1153,8 @@ def runtime_deadline_profile(p):
         return 'w06-measured'
     need(schema in ('cec-namespace-benchmark-preparation-plan-v1', W08_PLAN_SCHEMA,
          VALIDATION_PLAN_SCHEMA, VALIDATION_W08_PLAN_SCHEMA, READINESS_PLAN_SCHEMA,
-         A5_MEASURED_PLAN_SCHEMA)
-         and (schema != A5_MEASURED_PLAN_SCHEMA or p.get('case') in A5_CASES),
+         A5_MEASURED_PLAN_SCHEMA, OWNER_MEASURED_PLAN_SCHEMA)
+         and (schema not in (A5_MEASURED_PLAN_SCHEMA, OWNER_MEASURED_PLAN_SCHEMA) or p.get('case') in A5_CASES),
          'DEADLINE_PROFILE_SCOPE')
     return 'ordinary'
 
@@ -1109,15 +1314,25 @@ def execute(plan_path, pin):
                     _, qualified_freezes = loaded_freezes
                 if w09 is not None:
                     authority_value = parsed(refs['w09_authority'])
-                    w09.authority(authority_value, {'input': {'build_freeze': p['references']['build_freeze']}},
-                                  qualified_freezes, B, w09.workload_purpose(workload))
+                    if is_owner_measured(p):
+                        w09.owner_measured_authority(authority_value,
+                            {'input': {'build_freeze': p['references']['build_freeze']}}, qualified_freezes, B,
+                            binding_reference=p['references']['freeze_adoption'])
+                    else:
+                        w09.authority(authority_value, {'input': {'build_freeze': p['references']['build_freeze']}},
+                                      qualified_freezes, B, w09.workload_purpose(workload))
                     need(authority_value['source_commit'] == p['source_commit'] == manifest['code_commit'],
                          'W09_AUTHORITY_RUN_SOURCE_JOIN')
                 if w06 is not None:
                     authority_value = parsed(refs['w06_authority'])
-                    w06.validate_authority(authority_value,
-                        {'input': {'build_freeze': p['references']['build_freeze']}},
-                        qualified_freezes, B, run_view, purpose=w06_purpose(p))
+                    if is_owner_measured(p):
+                        w06.validate_owner_measured_authority(authority_value,
+                            {'input': {'build_freeze': p['references']['build_freeze']}}, qualified_freezes, B,
+                            run_view, binding_reference=p['references']['freeze_adoption'])
+                    else:
+                        w06.validate_authority(authority_value,
+                            {'input': {'build_freeze': p['references']['build_freeze']}},
+                            qualified_freezes, B, run_view, purpose=w06_purpose(p))
                     need(authority_value['source_commit'] == p['source_commit'] == manifest['code_commit'],
                          'W06_AUTHORITY_RUN_SOURCE_JOIN')
                 if recovery is not None:

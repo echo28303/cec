@@ -461,15 +461,32 @@ def validate_measured_context(value, run, freezes):
             and build['source_files'] == network['source_sha256'] == sources
             and p['references']['workload']['sha256'] == value['workload_sha256'],
             'MEASURED_FREEZE_CONTEXT')
-    preparer.validation_publication(p, build, driver, network, refs)
+    try:
+        preparer.validation_publication(p, build, driver, network, refs)
+    except preparer.Refused as error:
+        code = str(error)
+        raise Refused(code if re.fullmatch('[A-Z][A-Z0-9_]{1,79}', code)
+                      else 'MEASURED_PREPARATION_REFUSED') from error
     route, adoption = [preparer.parsed(refs[name]) for name in ('freeze_route', 'freeze_adoption')]
-    publisher.validate_adoption_scope(adoption, route, p['references']['freeze_route'],
-                                     p['references']['freeze_producer'])
-    review = preparer.parsed(held_reference(adoption['independent_artifact_review']))
-    publisher.validate_independent_review(review, adoption, route, p['references']['freeze_route'],
-                                         p['references']['freeze_producer'])
-    for name in ('qualification', 'actual_freeze'):
-        held_reference(adoption[name])
+    if preparer.is_owner_measured(p):
+        binding = preparer.owner_measurement_binding(p['references']['freeze_adoption'], sources, p['source_commit'])
+        require(p['references']['freeze_route'] == {key:binding['historical_route'][key] for key in ('path','sha256')}
+                and p['references']['freeze_producer'] == {key:binding['publisher'][key] for key in ('path','sha256')},
+                'OWNER_MEASURED_AUTHORITY_JOIN')
+    else:
+        producer_path = S.REPO / MEASURED_BUILD
+        producer_raw = held_source(producer_path, sources[MEASURED_BUILD])
+        producer_ref = {'path': str(producer_path), 'sha256': S.sha(producer_raw), 'bytes': len(producer_raw)}
+        try:
+            publisher.validate_adoption_scope(adoption, route, p['references']['freeze_route'], producer_ref)
+            review = preparer.parsed(held_reference(adoption['independent_artifact_review']))
+            publisher.validate_independent_review(review, adoption, route, p['references']['freeze_route'], producer_ref)
+        except publisher.Refused as error:
+            code = str(error)
+            raise Refused(code if re.fullmatch('[A-Z][A-Z0-9_]{1,79}', code)
+                          else 'MEASURED_PUBLICATION_REFUSED') from error
+        for name in ('qualification', 'actual_freeze'):
+            held_reference(adoption[name])
     expected_workload, initializers, _ = planner.definitions()[p['case']]
     workload, initializer = [preparer.parsed(refs[name]) for name in ('workload', 'initializer_plan')]
     require(workload == expected_workload and initializer == initializers[p['mode']],
@@ -479,7 +496,12 @@ def validate_measured_context(value, run, freezes):
     require(S.sha(request_raw) == run.manifest['immutable_files_sha256']['generation-request.json']
             and preparer.parsed(request_raw).get('plan') == initializer,
             'MEASURED_IMMUTABLE_INITIALIZER')
-    return {key: value[key] for key in MEASURED_FIELDS}
+    context = {key: value[key] for key in MEASURED_FIELDS}
+    if preparer.is_owner_measured(p):
+        context.update(owner_measurement_binding_reference=p['references']['freeze_adoption'],
+                       measurement_authority_scope='OWNER_DIRECT_MEASUREMENT_ONLY',
+                       current_operational_tests='NOT_RUN_OWNER_STOP_TESTING', requirements_promoted=[])
+    return context
 
 
 def close_descriptors(descriptors, errors):
@@ -1300,6 +1322,7 @@ def execute(value, accounting):
                     ('driver', 'driver_freeze', 'network_freeze') else value[name] for name in
                     ('driver', 'driver_freeze', 'network_freeze', 'driver_sha256',
                      'driver_freeze_sha256', 'network_freeze_sha256')})
+                measured_context = None
                 if not selected_w07:
                     executable, freezes = (V.load_freezes(args, run, B) if sequential else
                                            B.load_freezes(args, run, 'cec-concurrent-load-plan-v1' if selected_w09
@@ -1317,28 +1340,46 @@ def execute(value, accounting):
                     B.validate_w08_node_build(node_build, driver_build, network_build)
                 require(os.statvfs(run.path).f_bavail * os.statvfs(run.path).f_frsize >= B.MIN_FREE,
                         'DISK_RESOURCE_STOP')
+                owner_binding_reference = (measured_context.get('owner_measurement_binding_reference')
+                    if measured_context is not None else None)
                 accounting.phase = 'prepare'
                 S.fresh_run(run)
                 if selected_w06:
-                    w06_module.validate_authority(w06_authority, S.PLAN, freezes, B, run, purpose=purpose)
+                    if owner_binding_reference is not None:
+                        w06_module.validate_owner_measured_authority(w06_authority, S.PLAN, freezes, B, run,
+                            binding_reference=owner_binding_reference)
+                    else:
+                        w06_module.validate_authority(w06_authority, S.PLAN, freezes, B, run, purpose=purpose)
                     plan, hashes, w06_paths, w06_execution = w06_module.prepare(S=S, B=B, common=Preparation(run),
                         lab=lab, run=run, held=held, directory=directory, workload_value=workload,
-                        freezes=freezes, authority_value=w06_authority, purpose=purpose, kind=value['kind'])
+                        freezes=freezes, authority_value=w06_authority, purpose=purpose, kind=value['kind'],
+                        **({'operational_binding_reference': owner_binding_reference}
+                           if owner_binding_reference is not None else {}))
                     selected_plan = B.read_json(plan, 65536, True)
                     executable, freezes = B.load_freezes(args, run, selected_plan['schema'],
                                                           concurrent_plan=selected_plan)
                     # The second load adds exact barrier provenance only; every source, image and descriptor
                     # already authenticated before proof generation must remain identical.
-                    w06_module.validate_authority(w06_authority, S.PLAN, freezes, B, run, purpose=purpose)
+                    if owner_binding_reference is not None:
+                        w06_module.validate_owner_measured_authority(w06_authority, S.PLAN, freezes, B, run,
+                            binding_reference=owner_binding_reference)
+                    else:
+                        w06_module.validate_authority(w06_authority, S.PLAN, freezes, B, run, purpose=purpose)
                     result['w06_authority'] = value['w06_authority']
                     result['w06_purpose'] = w06_module.MEASURED_SCOPE if purpose == 'measured' else w06_module.SCOPE
                     result['planned_actions'] = workload['honest']['measured_actions'] + 1
                     result['warmup_actions'] = 1
                     result['measured_actions'] = workload['honest']['measured_actions']
                 elif selected_w09:
-                    w09_module.authority(w09_authority, S.PLAN, freezes, B,
-                                         expected_purpose=w09_module.workload_purpose(workload))
-                    plan, hashes, w09_paths = w09_module.prepare(S, B, lab, run, held, directory, value, workload, freezes, w09_authority)
+                    if owner_binding_reference is not None:
+                        w09_module.owner_measured_authority(w09_authority, S.PLAN, freezes, B,
+                            binding_reference=owner_binding_reference)
+                    else:
+                        w09_module.authority(w09_authority, S.PLAN, freezes, B,
+                                             expected_purpose=w09_module.workload_purpose(workload))
+                    plan, hashes, w09_paths = w09_module.prepare(S, B, lab, run, held, directory, value, workload, freezes, w09_authority,
+                        **({'operational_binding_reference': owner_binding_reference}
+                           if owner_binding_reference is not None else {}))
                     result['w09_authority'] = value['w09_authority']
                     result['planned_actions'], result['warmup_actions'], result['measured_actions'] = 5, 1, 4
                 elif selected_recovery:

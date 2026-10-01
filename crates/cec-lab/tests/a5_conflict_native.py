@@ -11,6 +11,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -134,6 +135,82 @@ def reviewed_roles(value,B):
     need(B.sha(path)==reference['sha256'] and 1<=path.stat().st_size<=1024*1024,'W09_REVIEW_EVIDENCE_CHANGED')
 
 
+def owner_measured_roles(value,B,*,binding_reference):
+    need(value['operational_measurement_binding']==binding_reference,'W09_OWNER_BINDING_REFERENCE')
+    # Authenticate the shared owner binding validator before executing its source.
+    relative='scripts/cec-namespace-benchmark-prepare.py'
+    path=B.ROOT/relative
+    raw=stable_bytes(path,512*1024,False)
+    need(hashlib.sha256(raw).hexdigest()==value['source_sha256'].get(relative),
+        'W09_OWNER_PREPARER_SOURCE')
+    spec=importlib.util.spec_from_file_location('cec_w09_owner_preparer',path)
+    preparer=importlib.util.module_from_spec(spec)
+    exec(compile(raw,str(path),'exec'),preparer.__dict__)
+    try:
+        binding=preparer.owner_measurement_binding(binding_reference,
+            value['source_sha256'],value['source_commit'])
+    except preparer.Refused as error:
+        code=str(error)
+        raise Failure(code if re.fullmatch('[A-Z][A-Z0-9_]{1,79}',code)
+            else 'W09_OWNER_MEASUREMENT_REFUSED') from error
+    reference=binding['original_typed_authorities']['w09']
+    need(reference['sha256']=='44062bf94f8a1c3a1c4303d674da84435af46220f73df4a5637a400ddda25da6',
+        'W09_ORIGINAL_TYPED_AUTHORITY')
+    original=authority_record(reference,B)
+    fields={'schema','state','source_commit','source_sha256','build_freeze','driver_freeze','network_freeze',
+        'roles','qualification','independent_review'}
+    need(type(original)is dict and set(original)==fields
+        and original['schema']=='cec-a5-w09-measured-authority-v1'
+        and original['state']=='REVIEWED_COMPONENT_PASS_NATIVE_NOT_RUN'
+        and original['source_sha256']==binding['historical_source_sha256']
+        and value['qualification']==original['qualification']
+        and value['independent_review']==original['independent_review'],
+        'W09_HISTORICAL_AUTHORITY_JOIN')
+    old_build=authority_record(original['build_freeze'],B)
+    old_driver,_,_=B.resolve_driver_freeze(Path(original['driver_freeze']['path']),
+        original['driver_freeze']['sha256'])
+    old_network=authority_record(original['network_freeze'],B)
+    need(old_build.get('source_commit')==old_driver.get('git_head')==original['source_commit']
+        and old_build.get('source_files')==old_network.get('source_sha256')==original['source_sha256'],
+        'W09_HISTORICAL_SOURCE_FREEZE_JOIN')
+    reviewed_roles(original,B)
+    need(set(value['roles'])==set(original['roles'])==ROLES and
+        all(value['roles'][role]==original['roles'][role] for role in ROLES-{'driver_source'}),
+        'W09_UNCHANGED_COMPILED_ROLES')
+    sources={'fixture':'crates/cec-lab/examples/a5_conflict_fixture.rs',
+        'delivery':'crates/cec-network/examples/a5_conflict_delivery.rs',
+        'warmup_driver':'crates/cec-wallet/examples/end_to_end.rs','driver_source':SOURCE}
+    old_paths={role:image(original['roles'][role],B.ROOT,original['source_sha256'],source)
+        for role,source in sources.items()}
+    need(sha(old_paths['driver_source'])==original['source_sha256'][SOURCE],
+        'W09_HISTORICAL_DRIVER_SOURCE_COPY')
+
+
+def owner_measured_authority(value,plan,freezes,B,*,binding_reference):
+    fields={'schema','state','source_commit','source_sha256','build_freeze','driver_freeze','network_freeze',
+        'roles','qualification','independent_review','operational_measurement_binding'}
+    need(type(value)is dict and set(value)==fields
+        and value['schema']=='cec-a5-w09-owner-measured-authority-v1'
+        and value['state']=='REVIEWED_OPERATIONAL_MEASUREMENT_ONLY','W09_OWNER_AUTHORITY_SCHEMA')
+    need(value['build_freeze']==plan['input']['build_freeze']
+        and value['source_sha256']==freezes['source_sha256']
+        and re.fullmatch('[0-9a-f]{40}',value['source_commit'])
+        and value['driver_freeze']['sha256']==freezes['driver_freeze_sha256']
+        and value['network_freeze']['sha256']==freezes['network_freeze_sha256'],'W09_FULL_SOURCE_BINDING')
+    build=authority_record(value['build_freeze'],B)
+    driver,_,_=B.resolve_driver_freeze(Path(value['driver_freeze']['path']),value['driver_freeze']['sha256'])
+    need(build.get('source_commit')==driver.get('git_head')==value['source_commit']
+        and build.get('source_files')==value['source_sha256'],'W09_SOURCE_COMMIT_AND_BUILD_JOIN')
+    owner_measured_roles(value,B,binding_reference=binding_reference)
+    need(set(value['roles'])==ROLES,'W09_EXACT_TEST_ONLY_ROLES')
+    sources={'fixture':'crates/cec-lab/examples/a5_conflict_fixture.rs',
+        'delivery':'crates/cec-network/examples/a5_conflict_delivery.rs',
+        'warmup_driver':'crates/cec-wallet/examples/end_to_end.rs','driver_source':SOURCE}
+    paths={role:image(value['roles'][role],B.ROOT,value['source_sha256'],source) for role,source in sources.items()}
+    need(sha(paths['driver_source'])==value['source_sha256'][SOURCE],'W09_DRIVER_SOURCE_COPY')
+    return paths
+
+
 def authority(value,plan,freezes,B,expected_purpose=READINESS):
     need(expected_purpose in PURPOSE_SCHEMA,'W09_AUTHORITY_PURPOSE')
     expected_schema='cec-a5-w09-measured-authority-v1' if expected_purpose==MEASURED else 'cec-a5-w09-readiness-authority-v1'
@@ -159,10 +236,16 @@ def authority(value,plan,freezes,B,expected_purpose=READINESS):
     need(sha(paths['driver_source'])==value['source_sha256'][SOURCE],'W09_DRIVER_SOURCE_COPY')
     return paths
 
-def prepare(S,B,lab,run,held,directory,value,workload,freezes,authority_value):
+def prepare(S,B,lab,run,held,directory,value,workload,freezes,authority_value,*,operational_binding_reference=None):
     validate_workload(workload)
     purpose=workload_purpose(workload)
-    paths=authority(authority_value,S.PLAN,freezes,B,purpose)
+    if authority_value.get('schema')=='cec-a5-w09-owner-measured-authority-v1':
+        need(purpose==MEASURED and operational_binding_reference is not None,'W09_OWNER_MEASURED_PURPOSE')
+        paths=owner_measured_authority(authority_value,S.PLAN,freezes,B,
+            binding_reference=operational_binding_reference)
+    else:
+        need(operational_binding_reference is None,'W09_FORMAL_BINDING_REFERENCE')
+        paths=authority(authority_value,S.PLAN,freezes,B,purpose)
     need(authority_value['source_commit']==run.manifest['code_commit'],'W09_RUN_SOURCE_COMMIT_JOIN')
     private=directory/'private';lab.new_directory(private)
     output=run.path/('evidence/a5-w09-measured' if purpose==MEASURED else 'evidence/a5-w09-readiness');lab.new_directory(output)
