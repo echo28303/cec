@@ -1,6 +1,7 @@
 //! Local-only native CEC wallet. Finality and eligible witnesses originate in
 //! the independently verified full checkpoint history, never a server status.
 pub mod address;
+pub mod bench_events;
 pub mod cli;
 /// Explicit wallet-private assertions for the bounded native note-shape example.
 /// This is not a node API, transaction constructor, or alternate verifier.
@@ -259,8 +260,11 @@ impl Wallet {
     }
 
     pub fn open(wallet_dir: &Path, keyring_dir: &Path) -> Result<Self> {
+        let started = bench_events::start("wallet_unlock_open");
         let (store, raw) = EncryptedStore::open(wallet_dir, keyring_dir)?;
-        Self::from_store(store, &raw)
+        let wallet = Self::from_store(store, &raw)?;
+        bench_events::end("wallet_unlock_open", started);
+        Ok(wallet)
     }
 
     pub fn restore_journal(wallet_dir: &Path, keyring_dir: &Path, archive: &Path) -> Result<Self> {
@@ -369,6 +373,7 @@ impl Wallet {
     }
 
     fn scan_verified(&mut self, crypto: &NativeCrypto, ledger: &Ledger) -> Result<()> {
+        let scan_started = bench_events::start("wallet_scan");
         self.healthy()?;
         self.check_history(ledger)?;
         let mut next = self.disk.clone();
@@ -381,21 +386,35 @@ impl Wallet {
         }
         let fvk = self.viewing_key()?;
         let mut notes = BTreeMap::new();
+        let external_ivk = fvk.to_ivk(Scope::External);
+        let internal_ivk = fvk.to_ivk(Scope::Internal);
         for (i, g) in ledger.genesis_entries().iter().enumerate() {
+            let external = observed_decrypt(
+                &notes,
+                &fvk,
+                |i| g.trial_decrypt_action(i, &external_ivk),
+                || g.trial_decrypt(&external_ivk),
+            );
             collect_notes(
                 &mut notes,
                 &fvk,
                 *g.entry_id(),
                 g.commitments(),
-                g.trial_decrypt(&fvk.to_ivk(Scope::External)),
+                external,
                 Some((i as u64) * 2),
             )?;
+            let internal = observed_decrypt(
+                &notes,
+                &fvk,
+                |i| g.trial_decrypt_action(i, &internal_ivk),
+                || g.trial_decrypt(&internal_ivk),
+            );
             collect_notes(
                 &mut notes,
                 &fvk,
                 *g.entry_id(),
                 g.commitments(),
-                g.trial_decrypt(&fvk.to_ivk(Scope::Internal)),
+                internal,
                 Some((i as u64) * 2),
             )?;
         }
@@ -442,6 +461,7 @@ impl Wallet {
                 operation.state = OperationState::Conflicted;
             }
         }
+        let witness_started = bench_events::start("wallet_scan_witness_reconstruction");
         for note in notes.values_mut() {
             note.state = if ledger.spends().contains_key(&note.nullifier) {
                 NoteState::Spent
@@ -471,13 +491,17 @@ impl Wallet {
                 }
             }
         }
+        bench_events::end("wallet_scan_witness_reconstruction", witness_started);
         next.observed = Some(Observed {
             height: ledger.height(),
             state_hash: ledger.state_hash(),
         });
+        let persist_started = bench_events::start("wallet_scan_persistence");
         self.persist(next)?;
+        bench_events::end("wallet_scan_persistence", persist_started);
         self.notes = notes;
         self.ledger = Some(ledger.clone());
+        bench_events::end("wallet_scan", scan_started);
         Ok(())
     }
 
@@ -489,7 +513,9 @@ impl Wallet {
     ) -> Result<Id> {
         self.healthy()?;
         let ledger = self.ledger.as_ref().ok_or(WalletError::NotSynchronized)?;
+        let receipt_started = bench_events::start("receipt_decode_verify");
         let payment = verify_receipt(crypto, ledger, raw)?;
+        bench_events::end("receipt_decode_verify", receipt_started);
         let fvk = self.viewing_key()?;
         let mut received = BTreeMap::new();
         collect_payment(&mut received, &fvk, &payment, None)?;
@@ -705,6 +731,7 @@ impl Wallet {
         if let Some(timings) = timings.as_deref_mut() {
             timings.begin();
         }
+        let selection_started = bench_events::start("sender_selection_witnesses");
         self.healthy()?;
         if request.network != self.disk.network {
             return Err(WalletError::Network);
@@ -734,7 +761,7 @@ impl Wallet {
                 .witness(note.position.ok_or(WalletError::Note)?)
                 .map_err(|_| WalletError::Note)?;
             inputs.push(SpendInput {
-                spending_key: sk,
+                spending_key: sk.clone(),
                 note: note.note,
                 path,
             });
@@ -757,6 +784,7 @@ impl Wallet {
         if next.operations.len() >= MAX_OPERATIONS {
             return Err(WalletError::Limit);
         }
+        bench_events::end("sender_selection_witnesses", selection_started);
         timings::wallet_mark(&mut timings, WalletStage::InputsAndWitnessesReady);
         let bytes = if let Some(timings) = timings.as_deref_mut() {
             crypto.build_payment_with_timings(
@@ -800,11 +828,15 @@ impl Wallet {
         timings::wallet_mark(&mut timings, WalletStage::JournalSyncStarted);
         self.persist(next)?;
         timings::wallet_mark(&mut timings, WalletStage::JournalSyncComplete);
+        let input_count = input_nullifiers.len();
         for nf in input_nullifiers {
             self.notes.get_mut(&nf).ok_or(WalletError::Note)?.state = NoteState::Pending;
         }
         timings::wallet_mark(&mut timings, WalletStage::PendingInputsInstalled);
         timings::wallet_mark(&mut timings, WalletStage::PrepareComplete);
+        bench_events::prepared(&tx, bytes.len(), input_count, outputs.len(), change > 0);
+        // Flush correlation only after genuine local verification and durable locks.
+        bench_events::flush().map_err(|_| WalletError::Io)?;
         Ok(Submission { tx, bytes })
     }
 
@@ -1013,16 +1045,54 @@ fn collect_payment(
     position: Option<u64>,
 ) -> Result<()> {
     for scope in [Scope::External, Scope::Internal] {
+        let ivk = fvk.to_ivk(scope);
+        let decrypted = observed_decrypt(
+            notes,
+            fvk,
+            |i| payment.trial_decrypt_action(i, &ivk),
+            || payment.trial_decrypt(&ivk),
+        );
         collect_notes(
             notes,
             fvk,
             *payment.tx_id(),
             payment.commitments(),
-            payment.trial_decrypt(&fvk.to_ivk(scope)),
+            decrypted,
             position,
         )?;
     }
     Ok(())
+}
+
+// Exactly the same native two-action trial decryption, with clocks strictly
+// around each native attempt. Duplicate recognition runs after the end clock.
+fn observed_decrypt(
+    notes: &BTreeMap<Id, OwnedNote>,
+    fvk: &FullViewingKey,
+    mut action: impl FnMut(usize) -> Option<ReceivedNote>,
+    normal: impl FnOnce() -> Vec<ReceivedNote>,
+) -> Vec<ReceivedNote> {
+    if !bench_events::enabled() {
+        return normal();
+    }
+    let mut decrypted = Vec::new();
+    for i in 0..2 {
+        let start = bench_events::monotonic_ns();
+        let note = action(i);
+        let end = bench_events::monotonic_ns();
+        let duplicate = note.as_ref().is_some_and(|n| {
+            let key = n.note.nullifier(fvk).to_bytes();
+            let seen = bench_events::seen_note(key);
+            seen || notes.contains_key(&key)
+        });
+        if let Some((start, end)) = start.zip(end) {
+            bench_events::trial(start, end, note.is_some(), duplicate);
+        }
+        if let Some(note) = note {
+            decrypted.push(note);
+        }
+    }
+    decrypted
 }
 
 fn collect_notes(

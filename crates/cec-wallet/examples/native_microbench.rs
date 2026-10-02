@@ -292,7 +292,7 @@ fn encode_action<A>(out: &mut Vec<u8>, action: &Action<A>) {
     out.extend_from_slice(&action.cmx().to_bytes());
     let c = action.encrypted_note();
     out.extend_from_slice(&c.epk_bytes);
-    out.extend_from_slice(&c.enc_ciphertext);
+    out.extend_from_slice(&c.enc_ciphertext.0);
     out.extend_from_slice(&c.out_ciphertext);
 }
 fn encode_body(bundle: &Bundle<Authorized, i64>) -> Vec<u8> {
@@ -338,7 +338,7 @@ impl Measurement<'_> {
         let payment_context = self.ledger.payment_context();
         let anchor = self.ledger.tree().root();
         let header = stage(payment_context.header_bytes(), "payment header")?;
-        let mut rng = OsRng;
+        let mut rng = rand_core_10::UnwrapErr(rand_10::rngs::SysRng);
 
         let start = Instant::now();
         let mut builder = stage(

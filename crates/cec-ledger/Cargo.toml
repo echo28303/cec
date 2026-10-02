@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+im.workspace = true
 cec-core = { path = "../cec-core", version = "=0.1.0" }
 cec-crypto = { path = "../cec-crypto", version = "=0.1.0" }
 serde_json.workspace = true

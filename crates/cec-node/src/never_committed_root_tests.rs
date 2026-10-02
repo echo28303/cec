@@ -342,10 +342,10 @@ async fn run_case(mode: Mode) -> Check {
         .collect();
     need(
         ledger.height() == 0
-            && ledger.accepted_roots() == [ledger.root()]
+            && ledger.accepted_roots().iter().eq([ledger.root()].iter())
             && ledger.genesis_entries().len() == 1
             && expected_genesis_spends.len() == 2
-            && ledger.spends() == &expected_genesis_spends
+            && ledger.spends().iter().eq(expected_genesis_spends.iter())
             && ledger.committed_payments().is_empty(),
         "GENESIS_ONLY_HISTORY",
     )?;

@@ -1,9 +1,9 @@
 {
   "bundle_selector": "BundleVersion::ironwood_v3",
-  "cargo_lock_sha256": "5893c9e049e3442332616ead725a868ad06c71280d8ec4ee209f393a5d537a46",
+  "cargo_lock_sha256": "a580c7044f7211de25289eebd57d6884c57fc76d23b30df556a40f49e505f598",
   "circuit_version": "PostNu6_3",
-  "compatibility_report_path": "cec-support/reports/P0-ironwood-crypto-01.md",
-  "compatibility_report_sha256": "c727b7b5e5c1625efcf1eab9dc44b609b926352d3ab321300a0a09380603fa0f",
+  "compatibility_report_path": "cec-support/reports/P0-ironwood-crypto-orchard016-continuation-20261002.md",
+  "compatibility_report_sha256": "31dc29777399a040e9d07e1f820b564bc45cfeec90a150556a22253e9580b9df",
   "dependencies": [
     {
       "checksum_or_commit": "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de",
@@ -12,89 +12,91 @@
       "version": "3.0.0"
     },
     {
-      "checksum_or_commit": "fb2a697cad929f706b7987fe804ad57d43622cd37463ba7e4d662a926fdcfea3",
+      "checksum_or_commit": "8862c7f2d99964760016516103fcc621352e77a505b22b0fc25140f09e4b8bb0",
       "name": "halo2_gadgets",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.5.0"
+      "version": "0.6.0"
     },
     {
-      "checksum_or_commit": "f5aca1c66059a919227dec97444a11a4350d2f9c820ca48690988f0aa0e81cbf",
+      "checksum_or_commit": "f5af2a9457f494f862cd07b81c2e98a19f50b06a2057b7569450d7c26b167d1c",
       "name": "halo2_proofs",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.3.5"
+      "version": "0.4.0"
     },
     {
-      "checksum_or_commit": "30821f91f0fa8660edca547918dc59812893b497d07c1144f326f07fdd94aba9",
+      "checksum_or_commit": "c3b0c166f7f34e02988f84a7bed22be9707b1569acc6aeb3afaf34152d0e0400",
       "name": "incrementalmerkletree",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.8.2"
+      "version": "0.9.0"
     },
     {
-      "checksum_or_commit": "a3cb2b35534bba3c63fbf640dc6cd9dfd1ece2fae886cdab4ab1f1e380dd6ca1",
+      "checksum_or_commit": "4ae7ceb7b5387bd76cf3c0712f57708795c925cecf097036cedb60b5c3706e8f",
       "name": "orchard",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.15.5"
+      "version": "0.16.0"
     },
     {
-      "checksum_or_commit": "3437083215c505e867eea5478371feba43d7689d6d15ec0a209eb46fb0d4cda6",
+      "checksum_or_commit": "7ec2f82051d06ea52d7ec6a47546c592fc52392b6040e503e05a764dd10dd1de",
       "name": "pasta_curves",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.5.2"
+      "version": "0.6.0"
     },
     {
-      "checksum_or_commit": "4784b85c8bfd17b36b86e664e6e504ecdb586001086ee23749e4a633bbb84832",
+      "checksum_or_commit": "4a70b6dbd7b3277cbd4d89ee750a30bebab3b9951ee4e166ce15c00975fe410f",
       "name": "reddsa",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.5.2"
+      "version": "0.6.1"
     },
     {
-      "checksum_or_commit": "e1cb1b9170c94370e3d66c5cc0877661db743337588b64de7711239eed462198",
+      "checksum_or_commit": "4812d133908ebf1a1c91d2411a109f63a863a152633db1fc7fbb0f774edeae30",
       "name": "zcash_note_encryption",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.4.2"
+      "version": "0.5.1"
     }
   ],
   "enabled_features": [
     "ed25519-dalek@3.0.0/default",
     "ed25519-dalek@3.0.0/fast",
     "ed25519-dalek@3.0.0/zeroize",
-    "halo2_proofs@0.3.5/batch",
-    "halo2_proofs@0.3.5/floor-planner-v1-legacy-pdqsort",
-    "halo2_proofs@0.3.5/halo2_legacy_pdqsort",
-    "halo2_proofs@0.3.5/multicore",
-    "orchard@0.15.5/circuit",
-    "orchard@0.15.5/multicore",
-    "orchard@0.15.5/std",
-    "pasta_curves@0.5.2/alloc",
-    "pasta_curves@0.5.2/bits",
-    "pasta_curves@0.5.2/blake2b_simd",
-    "pasta_curves@0.5.2/default",
-    "pasta_curves@0.5.2/glv",
-    "pasta_curves@0.5.2/lazy_static",
-    "pasta_curves@0.5.2/sqrt-table",
-    "reddsa@0.5.2/alloc",
-    "reddsa@0.5.2/hex",
-    "reddsa@0.5.2/serde",
-    "reddsa@0.5.2/std",
-    "reddsa@0.5.2/thiserror",
-    "reddsa@0.5.2/zeroize",
-    "zcash_note_encryption@0.4.2/alloc",
-    "zcash_note_encryption@0.4.2/default"
+    "halo2_proofs@0.4.0/batch",
+    "halo2_proofs@0.4.0/floor-planner-v1-legacy-pdqsort",
+    "halo2_proofs@0.4.0/halo2_legacy_pdqsort",
+    "halo2_proofs@0.4.0/multicore",
+    "orchard@0.16.0/circuit",
+    "orchard@0.16.0/multicore",
+    "orchard@0.16.0/std",
+    "orchard@0.16.0/zeroize",
+    "pasta_curves@0.6.0/alloc",
+    "pasta_curves@0.6.0/bits",
+    "pasta_curves@0.6.0/blake2b_simd",
+    "pasta_curves@0.6.0/default",
+    "pasta_curves@0.6.0/glv",
+    "pasta_curves@0.6.0/lazy_static",
+    "pasta_curves@0.6.0/sqrt-table",
+    "pasta_curves@0.6.0/zeroize",
+    "reddsa@0.6.1/alloc",
+    "reddsa@0.6.1/hex",
+    "reddsa@0.6.1/serde",
+    "reddsa@0.6.1/std",
+    "reddsa@0.6.1/thiserror",
+    "reddsa@0.6.1/zeroize",
+    "zcash_note_encryption@0.5.1/alloc",
+    "zcash_note_encryption@0.5.1/default"
   ],
   "genesis_flags": 6,
   "native_empty_root_hex": "ae2935f1dfd8a24aed7c70df7de3a668eb7a49b1319880dde2bbd9031ae5d82f",
-  "negative_vector_sha256": "a7f862c858f54b4031af88fdd7fc4abce28c35c8baba7a22beff1cc8cb2d50da",
+  "negative_vector_sha256": "abd580842f6ca84cc32d8c80d9edb22f0bbb6c637bd1a8b188892b042b2ca89c",
   "note_version": "V3",
   "payment_flags": 7,
-  "positive_vector_sha256": "746c4c995cf02d29af63ca14524ef1010c7e7eb05fffaa77602fec3fed00c15d",
+  "positive_vector_sha256": "9db202acde9789d2c3a5100500322c9927176f062ce7f04e6da60824059fac14",
   "profile_name": "CEC-IRONWOOD-V3",
   "proof_length_bytes": 7264,
   "protocol_version": "V3",
   "qualification_evidence_sha256": {
-    "independent_encoding": "505efee6d0474bde1aed8e86dddb95daa4a4d0579ab389b93fe82b2454624e64",
-    "key_export": "ec504c1ea1f65e4c3d48ddfa9b42dce36007374631756b4d7dce3aa64d82b1e1",
-    "native_vectors": "42426729f1e066b8be94af27e9a9e87b5b413c7ab4160751ebb7d6c10cc7d8d6",
-    "profile_facts": "ac1a1ccb550ba52ef0f034462af7b46c44320d847a2a8666a46fb66acf1fe640"
+    "independent_encoding": "222902411685470ba68f2638c4824ab3e53809df1388a61a1746380fecb7819a",
+    "key_export": "6e90b67b8e70e95720db93567554aa3277964974b3eb86d4f863c956103c5a33",
+    "native_vectors": "6682c2ef3bc2d2c553dcaad0646a62c9eabe8e1f48356da1ac0dbc26f848f2b6",
+    "profile_facts": "b4763cce8d361e3463376c3df8f9016cac863a3f88c0919bd94126d56101b218"
   },
   "rust_toolchain": "rustc 1.98.1 (48a229cea 2026-09-01)\nbinary: rustc\ncommit-hash: 48a229ceaefd4985c50990b14116b6d856af0985\ncommit-date: 2026-09-01\nhost: x86_64-unknown-linux-gnu\nrelease: 1.98.1\nLLVM version: 22.1.8",
   "schema_version": "cec-crypto-lock-v1",

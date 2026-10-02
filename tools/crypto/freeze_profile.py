@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Freeze Ironwood artifacts only after actual recorded native generation/export.
 
-Run inside the RAM-only wrapper. Inputs are public offline artifacts. No private
-witness input or network bootstrap bypass is supported. Historical artifacts
-remain at the pre-migration Git checkpoint and in retained frozen runs.
+This formal artifact qualification retains its scoped zero-swap evidence rule;
+ordinary development has no global RAM-only requirement. Inputs are public
+offline artifacts. No private witness input or network bootstrap bypass is
+supported. Historical artifacts remain in retained Git checkpoints/frozen runs.
 """
 import argparse
 import hashlib
@@ -14,9 +15,12 @@ import os
 import stat
 import subprocess
 import tomllib
+from source_inputs import (CORE_VECTORS, NATIVE_SOURCES, FACTS_SOURCES,
+                           RUNTIME_INPUTS, EXPORT_HELPERS,
+                           check_crypto_source_census, support_context)
 
 ROOT = Path(__file__).resolve().parents[2]
-SUPPORT = ROOT.parent / 'cec-support'
+SOURCE_BASE, SUPPORT = support_context(ROOT)
 EXPECTED = {
     'profile_name': 'CEC-IRONWOOD-V3',
     'profile_schema_version': 'cec-crypto-profile-v1',
@@ -30,38 +34,21 @@ EXPECTED = {
     'payment_bytes': 9257, 'genesis_bytes': 9142,
 }
 
-CORE_VECTORS = {'genesis.bin', 'payment.bin', 'respend.bin', 'merge.bin',
-                'duplicate-nullifier.bin', 'roundtrip.json'}
 VECTOR_NAMES = CORE_VECTORS | {
     'header.bin', 'unsigned-body.bin', 'payment-preimage.bin', 'proof.bin',
     'spend-signatures.bin', 'binding-signature.bin', 'wallet-digest.bin',
     'transaction-id.bin', 'genesis-unsigned-body.bin', 'encoding.json',
 }
-NATIVE_SOURCES = {
-    'crates/cec-crypto/src/lib.rs', 'crates/cec-crypto/src/anchor_hint.rs',
-    'crates/cec-crypto/src/tests.rs', 'crates/cec-crypto/src/timings.rs',
-    'crates/cec-crypto/Cargo.toml',
-}
-FACTS_SOURCES = (NATIVE_SOURCES - {'crates/cec-crypto/src/tests.rs'}) | {
-    'crates/cec-crypto/examples/profile_facts.rs'}
-RUNTIME_INPUTS = NATIVE_SOURCES | FACTS_SOURCES | {
-    'Cargo.toml', 'Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml',
-    'artifacts/crypto-profile.json', 'artifacts/crypto-lock.json',
-    'artifacts/verification-key.bin',
-} | {'artifacts/native-vectors/' + name for name in CORE_VECTORS}
-EXPORT_HELPERS = {'tools/crypto/' + name for name in (
-    'prepare_vk_exporter.py', 'vk_export_main.rs', 'vk_export_orchard.rs',
-    'vk_export_halo2.rs', 'vk_export_domain.rs')}
 ARCHIVES = [
-    {'name': 'orchard', 'version': '0.15.5',
-     'sha256': 'a3cb2b35534bba3c63fbf640dc6cd9dfd1ece2fae886cdab4ab1f1e380dd6ca1'},
-    {'name': 'halo2_proofs', 'version': '0.3.5',
-     'sha256': 'f5aca1c66059a919227dec97444a11a4350d2f9c820ca48690988f0aa0e81cbf'},
+    {'name': 'orchard', 'version': '0.16.0',
+     'sha256': '4ae7ceb7b5387bd76cf3c0712f57708795c925cecf097036cedb60b5c3706e8f'},
+    {'name': 'halo2_proofs', 'version': '0.4.0',
+     'sha256': 'f5af2a9457f494f862cd07b81c2e98a19f50b06a2057b7569450d7c26b167d1c'},
 ]
 PATCHES = {
-    'halo2_proofs-0.3.5/src/plonk.rs': 'tools/crypto/vk_export_halo2.rs',
-    'halo2_proofs-0.3.5/src/poly/domain.rs': 'tools/crypto/vk_export_domain.rs',
-    'orchard-0.15.5/src/circuit.rs': 'tools/crypto/vk_export_orchard.rs',
+    'halo2_proofs-0.4.0/src/plonk.rs': 'tools/crypto/vk_export_halo2.rs',
+    'halo2_proofs-0.4.0/src/poly/domain.rs': 'tools/crypto/vk_export_domain.rs',
+    'orchard-0.16.0/src/circuit.rs': 'tools/crypto/vk_export_orchard.rs',
 }
 FILE_CAP = 16 * 1024 * 1024
 PREPARED_TOTAL_CAP = 64 * 1024 * 1024
@@ -288,6 +275,7 @@ def main():
                  'native-binary', 'facts-binary', 'exporter-binary', 'exporter-prepare-record'):
         parser.add_argument('--' + name, type=Path, required=True)
     args = parser.parse_args()
+    check_crypto_source_census(ROOT)
     facts = decode(raw(args.facts))
     facts_fields = set(EXPECTED) | {'schema', 'native_empty_root_hex', 'executable_sha256',
                                   'cargo_lock_sha256', 'crypto_source_sha256'}
@@ -416,7 +404,7 @@ def main():
                     cargo_lock_sha256=sha(ROOT / 'Cargo.lock'), verification_key_fingerprint=fingerprint,
                     dependencies=[dict(x, source=next(p['source'] for p in lock['package']
                                   if p['name'] == x['name'] and p['version'] == x['version'])) for x in critical],
-                    enabled_features=features, compatibility_report_path=str(report.relative_to(ROOT.parent)),
+                    enabled_features=features, compatibility_report_path=str(report.relative_to(SOURCE_BASE)),
                     compatibility_report_sha256=sha(report), positive_vector_sha256=vector_hashes['payment.bin'],
                     negative_vector_sha256=vector_hashes['duplicate-nullifier.bin'],
                     qualification_evidence_sha256=evidence_hashes)
@@ -437,14 +425,14 @@ def main():
         'exporter_source_manifest': exporter_manifest,
         'exporter_source_manifest_sha256': exporter_manifest_sha,
         'exporter_preparation_evidence_sha256': preparation_evidence[3],
-        'exporter_preparation_evidence_path': str(args.exporter_prepare_record.resolve().relative_to(ROOT.parent)),
+        'exporter_preparation_evidence_path': str(args.exporter_prepare_record.resolve().relative_to(SOURCE_BASE)),
         'qualification_executable_sha256': qualification_binaries,
         'exporter_helpers': {p.name: sha(p) for p in sorted((ROOT / 'tools/crypto').glob('vk_export_*.rs'))},
         'runtime_dependencies_unmodified': True, 'consensus_dependency_roots': ['cec-core', 'cec-crypto'],
         'tooling_lock_sha256': {p.name: sha(p) for p in sorted((art / 'crypto-tooling-locks').glob('*'))},
         'reproduction_script_sha256': {p.name: sha(p) for p in sorted((ROOT / 'tools/crypto').glob('*.py'))},
         'qualification_evidence_sha256': evidence_hashes,
-        'qualification_evidence_paths': {k: str(v.resolve().relative_to(ROOT.parent)) for k, v in records.items()},
+        'qualification_evidence_paths': {k: str(v.resolve().relative_to(SOURCE_BASE)) for k, v in records.items()},
         'compatibility_report_path': required['compatibility_report_path'],
         'compatibility_report_sha256': sha(report),
         'schema_provenance_sha256': sha(art / 'schemas/ironwood-provenance.json'),
@@ -453,6 +441,7 @@ def main():
     # Public outputs only. An interrupted freeze leaves mismatched artifacts and
     # therefore fail-closed startup. No node runs during offline generation.
     # Persist exactly the snapshotted bytes whose hashes all three stages joined.
+    check_crypto_source_census(ROOT)
     current_map(generation['crypto_source_sha256'], NATIVE_SOURCES)
     current_map(facts['crypto_source_sha256'], FACTS_SOURCES)
     current_map(exporter_manifest['runtime_inputs_sha256'], RUNTIME_INPUTS)

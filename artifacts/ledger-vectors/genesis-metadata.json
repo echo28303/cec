@@ -1,1 +1,1 @@
-{"boot_id_hex":"d683a152515469a8cc2cea88fc6261fe6070ba1456d228eb5793e003b1588243","entries":[{"entry_id_hex":"5b7849a73fa3e6939d27834715230e4d8647c000d4ea4acc887efb2a21ca4b29","index":0,"issued_atomic":"200"}],"issued_total_atomic":"200","schema_version":"cec-genesis-v0"}
+{"boot_id_hex":"2f1884add7e8c8ef4a9a02c23c293126a5bdd6c281fd5b1b1e9401b65fecc5e2","entries":[{"entry_id_hex":"1b8e0248f24871e0ab44e89f1db9ab5bdb1c6171e8fa1494a93ac3f7a02b07c2","index":0,"issued_atomic":"200"}],"issued_total_atomic":"200","schema_version":"cec-genesis-v0"}

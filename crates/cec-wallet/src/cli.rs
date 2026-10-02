@@ -350,6 +350,7 @@ where
 }
 
 fn download_history(config: &Config, mut timings: Option<&mut CommandTimings>) -> Result<u64> {
+    let history_started = crate::bench_events::start("history_download");
     let mut next = 1;
     let mut target = None;
     let mut total = 0usize;
@@ -387,6 +388,7 @@ fn download_history(config: &Config, mut timings: Option<&mut CommandTimings>) -
             if next != 1 || !page.checkpoints.is_empty() || page.next_height != 1 {
                 return Err(CliError::Evidence);
             }
+            crate::bench_events::end("history_download", history_started);
             return Ok(0);
         }
         if page.checkpoints.len() != 1 || page.next_height != next + 1 {
@@ -412,6 +414,7 @@ fn download_history(config: &Config, mut timings: Option<&mut CommandTimings>) -
             &commit,
         )?;
         if next == end {
+            crate::bench_events::end("history_download", history_started);
             return Ok(end);
         }
         next += 1;
@@ -423,8 +426,11 @@ fn synchronize(
     config: &Config,
     genesis: &ApplicationGenesis,
     offline: Option<u64>,
-    timings: Option<&mut CommandTimings>,
+    mut timings: Option<&mut CommandTimings>,
 ) -> Result<u64> {
+    if let Some(timings) = timings.as_deref_mut() {
+        timings.start_benchmark_history_retry()?;
+    }
     let _cache = CacheLock::open(config)?;
     let retry_deadline = timings
         .as_deref()
@@ -466,6 +472,8 @@ fn synchronize(
     if height == 0 {
         wallet.initialize_genesis(&crypto, genesis.ledger(), genesis.ledger().genesis_hash())?;
     } else {
+        let replay_started =
+            crate::bench_events::start("history_native_verification_ledger_replay");
         let replay = VerifiedReplay::replay(
             genesis,
             &config.native_observer,
@@ -474,6 +482,7 @@ fn synchronize(
             height,
         )
         .map_err(|_| CliError::History)?;
+        crate::bench_events::end("history_native_verification_ledger_replay", replay_started);
         wallet.scan(&crypto, &replay)?;
     }
     Ok(height)
@@ -586,6 +595,21 @@ pub fn run_with_timings_history_retry(
         Err(CliError::Command)
     };
     finish_timed_run(result, timings)
+}
+
+/// Executable-only benchmark opt-in. Ordinary APIs keep their original retry
+/// scope; no retry applies to submission, receipt verification, or wallet state.
+fn run_benchmark_with_timings(args: &[String], timings: &mut CommandTimings) -> Result<Outcome> {
+    if args
+        .first()
+        .is_some_and(|command| matches!(command.as_str(), "send" | "receive" | "scan" | "status"))
+    {
+        timings.begin_benchmark();
+        let result = run_inner(args, Some(timings));
+        finish_timed_run(result, timings)
+    } else {
+        run_with_timings(args, timings)
+    }
 }
 
 fn finish_timed_run(result: Result<Outcome>, timings: &mut CommandTimings) -> Result<Outcome> {
@@ -711,7 +735,9 @@ fn configured(
         ));
     }
     command_mark(&mut timings, CommandStage::BootstrapStarted);
+    let initialization_started = crate::bench_events::start("crypto_genesis_initialization");
     let genesis = config.bootstrap()?;
+    crate::bench_events::end("crypto_genesis_initialization", initialization_started);
     command_mark(&mut timings, CommandStage::BootstrapComplete);
     wallet.check_network(genesis.ledger())?;
     if command == "retry" {
@@ -794,6 +820,14 @@ fn configured(
             if let Some(timings) = timings {
                 timings.set_tx(tx);
             }
+            let spendable = if crate::bench_events::enabled() {
+                Some(
+                    wallet
+                        .received_spendability(&tx, request.as_ref().ok_or(CliError::Command)?)?,
+                )
+            } else {
+                None
+            };
             let state = if wallet
                 .ledger
                 .as_ref()
@@ -803,31 +837,77 @@ fn configured(
             } else {
                 "FINAL_NOT_YET_SPENDABLE"
             };
-            Ok(success(
-                json!({"tx_id_hex":hex::encode(tx),"state":state,"receipt_independently_verified":true,
-                "checkpoint_height_verified":height}),
-            ))
+            let mut value = json!({"tx_id_hex":hex::encode(tx),"state":state,"receipt_independently_verified":true,
+                "checkpoint_height_verified":height});
+            if let Some(spendable) = spendable {
+                value["received_spendable"] = json!(spendable);
+            }
+            Ok(success(value))
         }
         _ => Err(CliError::Command),
     }
 }
 
 pub fn main_entry() -> ExitCode {
+    let origin = Instant::now();
+    if let Err(error) = crate::bench_events::initialize_from_env() {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
+    let origin_ns = if crate::bench_events::enabled() {
+        crate::bench_events::monotonic_ns().and_then(|at| {
+            u64::try_from(origin.elapsed().as_nanos())
+                .ok()
+                .and_then(|elapsed| at.checked_sub(elapsed))
+        })
+    } else {
+        None
+    };
+    if let Some(at) = origin_ns {
+        crate::bench_events::observed("command_process_entry", at);
+    }
     let args = std::env::args_os()
         .skip(1)
         .map(|value| value.into_string().map_err(|_| CliError::Command))
         .collect::<Result<Vec<_>>>();
     let Ok(args) = args else {
         eprintln!("INVALID_WALLET_COMMAND");
+        crate::bench_events::finish(false);
+        crate::bench_events::resource_usage();
+        if crate::bench_events::flush().is_err() {
+            eprintln!("BENCH_EVENT_IO_ERROR");
+        }
         return ExitCode::FAILURE;
     };
     if args.is_empty() || args.as_slice() == ["--help"] {
         println!(
             "cec-wallet create --wallet-dir DIR --keyring-dir DIR --network-id HEX --profile-id HEX\ncec-wallet address|scan|status --config FILE [--offline-height N (scan/status only)]\ncec-wallet send --config FILE --request PRIVATE_JSON\ncec-wallet receive --config FILE --request PRIVATE_JSON --tx-id HEX\ncec-wallet retry --config FILE --tx-id HEX\ncec-wallet export --config FILE --kind journal|seed --output NEW_AGE_FILE\ncec-wallet restore --kind journal|seed --wallet-dir NEW_DIR --keyring-dir DIR --archive AGE_FILE [--source-keyring DIR (seed only)]"
         );
+        crate::bench_events::finish(true);
+        crate::bench_events::resource_usage();
+        if crate::bench_events::flush().is_err() {
+            eprintln!("BENCH_EVENT_IO_ERROR");
+            return ExitCode::FAILURE;
+        }
         return ExitCode::SUCCESS;
     }
-    match run(&args) {
+    let result = if crate::bench_events::enabled() {
+        let mut timings = CommandTimings::new(origin);
+        let result = run_benchmark_with_timings(&args, &mut timings);
+        let emitted = origin_ns
+            .ok_or(WalletError::Io)
+            .and_then(|at| timings.bench_events(at));
+        crate::bench_events::finish(result.as_ref().is_ok_and(|outcome| outcome.exit_code == 0));
+        crate::bench_events::resource_usage();
+        if emitted.is_err() || crate::bench_events::flush().is_err() {
+            eprintln!("BENCH_EVENT_IO_ERROR");
+            return ExitCode::FAILURE;
+        }
+        result
+    } else {
+        run(&args)
+    };
+    match result {
         Ok(outcome) => {
             println!("{}", outcome.value);
             ExitCode::from(outcome.exit_code)
@@ -907,6 +987,68 @@ mod tests {
         assert!(reset.get("history_read_retry").is_none());
         assert_eq!(reset.as_object().unwrap().len(), 7);
         assert!(reset["command"].is_null());
+    }
+
+    #[test]
+    fn benchmark_history_retry_is_armed_at_history_only_and_ordinary_reuse_resets_it() {
+        let mut timings = CommandTimings::new(Instant::now());
+        timings.begin_benchmark();
+        assert!(timings.history_read_retry_deadline().is_none());
+        timings.mark(CommandStage::WalletOpenComplete);
+        let before = Instant::now();
+        timings.start_benchmark_history_retry().unwrap();
+        let after = Instant::now();
+        let deadline = timings.history_read_retry_deadline().unwrap();
+        assert!(deadline >= before + Duration::from_secs(20));
+        assert!(deadline <= after + Duration::from_secs(20));
+        assert_eq!(timings.history_read_retries_remaining(), Some(8));
+        assert!(timings.offset(CommandStage::WalletOpenComplete).is_some());
+        let mut calls = 0;
+        request_stream_checkpoint_with_retry(1, deadline, &mut timings, Duration::ZERO, |_| {
+            calls += 1;
+            if calls == 1 {
+                Err(CliError::Api(Code::Busy))
+            } else {
+                Ok(json!({"tip_height":0}))
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(timings.history_read_retries_remaining(), Some(7));
+        let trace = timings.public_json().unwrap();
+        assert_eq!(
+            trace["history_read_retry"]["busy"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(trace["offsets_ns"]["native_proof_started"].is_null());
+        assert!(trace["offsets_ns"]["submit_request_started"].is_null());
+        assert!(run_with_timings(&[], &mut timings).is_err());
+        timings.start_benchmark_history_retry().unwrap();
+        assert!(timings.history_read_retry_deadline().is_none());
+        assert_eq!(
+            timings.public_json().unwrap()["schema"],
+            "cec-wallet-command-timings-v1"
+        );
+    }
+
+    #[test]
+    fn benchmark_history_wrapper_preserves_failure_without_phantom_history_or_proof() {
+        for command in ["send", "receive", "scan", "status"] {
+            let mut timings = CommandTimings::new(Instant::now());
+            assert!(run_benchmark_with_timings(&[command.to_owned()], &mut timings).is_err());
+            assert_eq!(timings.succeeded(), Some(false));
+            assert!(timings.offset(CommandStage::Started).is_some());
+            assert!(timings.offset(CommandStage::Finished).is_some());
+            assert!(timings.offset(CommandStage::WalletOpenStarted).is_none());
+            assert!(timings.offset(CommandStage::SubmitRequestStarted).is_none());
+            assert!(timings.history_read_retry_deadline().is_none());
+            assert!(
+                timings.public_json().unwrap()["offsets_ns"]["native_proof_complete"].is_null()
+            );
+        }
     }
 
     fn retry_test_timings(deadline: Instant) -> CommandTimings {

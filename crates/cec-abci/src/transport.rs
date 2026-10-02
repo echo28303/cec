@@ -26,6 +26,10 @@ pub const MAX_ABCI_CONNECTIONS: usize = 8;
 #[path = "transport_dispatch_tests.rs"]
 mod genuine_dispatch_tests;
 
+#[cfg(test)]
+#[path = "transport_fifo_tests.rs"]
+mod fifo_tests;
+
 #[derive(Clone, Copy, Debug)]
 pub struct TransportLimits {
     pub max_frame_bytes: usize,

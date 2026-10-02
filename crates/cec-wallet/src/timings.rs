@@ -196,6 +196,7 @@ pub struct CommandTimings {
     succeeded: Option<bool>,
     error_code: Option<String>,
     history_read_retry: Option<HistoryReadRetry>,
+    benchmark_history_retry: bool,
 }
 impl CommandTimings {
     pub fn new(origin: Instant) -> Self {
@@ -208,6 +209,7 @@ impl CommandTimings {
             succeeded: None,
             error_code: None,
             history_read_retry: None,
+            benchmark_history_retry: false,
         }
     }
     pub fn offset(&self, stage: CommandStage) -> Option<Duration> {
@@ -231,6 +233,24 @@ impl CommandTimings {
         deadline: Instant,
     ) -> std::result::Result<(), WalletError> {
         self.begin();
+        self.enable_history_read_retry(deadline)
+    }
+    pub(crate) fn begin_benchmark(&mut self) {
+        self.begin();
+        self.benchmark_history_retry = true;
+    }
+    /// Start the benchmark's history-only deadline immediately before cache/
+    /// network reads, excluding wallet unlock and verified genesis bootstrap.
+    pub(crate) fn start_benchmark_history_retry(&mut self) -> Result<()> {
+        if self.benchmark_history_retry {
+            let deadline = Instant::now()
+                .checked_add(Duration::from_secs(20))
+                .ok_or(WalletError::Limit)?;
+            self.enable_history_read_retry(deadline)?;
+        }
+        Ok(())
+    }
+    fn enable_history_read_retry(&mut self, deadline: Instant) -> Result<()> {
         let deadline_ns = u64::try_from(
             deadline
                 .checked_duration_since(self.origin)
@@ -315,6 +335,61 @@ impl CommandTimings {
         self.succeeded = Some(succeeded);
         self.error_code = error_code;
         self.mark(CommandStage::Finished);
+    }
+    /// Translate existing caller-owned offsets into host CLOCK_MONOTONIC.
+    /// The reference clock pair is captured at process entry; reached native
+    /// stages remain available on failure. Missing stages emit no fabricated zero.
+    pub(crate) fn bench_events(&self, origin_ns: u64) -> Result<()> {
+        for stage in CommandStage::ALL {
+            if stage == CommandStage::Finished {
+                continue;
+            }
+            if let Some(offset) = ns(self.offset(stage))? {
+                crate::bench_events::observed(
+                    stage.name(),
+                    origin_ns.checked_add(offset).ok_or(WalletError::Limit)?,
+                );
+            }
+        }
+        for (stage, offset) in self.preparation.stages() {
+            if let Some(offset) = ns(offset)? {
+                crate::bench_events::observed(
+                    stage.name(),
+                    origin_ns.checked_add(offset).ok_or(WalletError::Limit)?,
+                );
+            }
+        }
+        for (stage, offset) in self.preparation.native.stages() {
+            if let Some(offset) = ns(offset)? {
+                crate::bench_events::observed(
+                    stage.name(),
+                    origin_ns.checked_add(offset).ok_or(WalletError::Limit)?,
+                );
+            }
+        }
+        if let Some(retry) = &self.history_read_retry {
+            crate::bench_events::history_retry_configuration(
+                origin_ns
+                    .checked_add(retry.deadline_ns)
+                    .ok_or(WalletError::Limit)?,
+                self.benchmark_history_retry,
+            );
+            for row in &retry.busy {
+                crate::bench_events::history_busy(
+                    origin_ns
+                        .checked_add(row.started_ns)
+                        .ok_or(WalletError::Limit)?,
+                    origin_ns
+                        .checked_add(row.finished_ns)
+                        .ok_or(WalletError::Limit)?,
+                    row.retry_started_ns
+                        .map(|at| origin_ns.checked_add(at).ok_or(WalletError::Limit))
+                        .transpose()?,
+                    row.attempt,
+                );
+            }
+        }
+        Ok(())
     }
     pub fn public_json(&self) -> Result<Value> {
         let mut values = BTreeMap::new();

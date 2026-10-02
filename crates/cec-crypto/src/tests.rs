@@ -185,7 +185,7 @@ fn native_ironwood_output_versions_and_viewing_scopes() {
             )
             .unwrap();
     }
-    let (bundle, metadata) = builder.build::<i64>(&mut OsRng).unwrap().unwrap();
+    let (bundle, metadata) = builder.build::<i64>(&mut native_rng()).unwrap().unwrap();
     assert_eq!(bundle.bundle_version(), VERSION);
     assert_eq!(bundle.circuit_version(), VERSION.circuit_version());
     assert_eq!(bundle.flag_byte(), 0x06);
@@ -294,13 +294,35 @@ fn native_genesis_payment_respend_and_negative_matrix() {
     let received = genesis_verified.trial_decrypt(&sender_fvk.to_ivk(Scope::External));
     assert_eq!(received.len(), 1);
     assert_eq!(received[0].note.value().inner(), 100);
+    // Observed per-action trials preserve the ordinary mapping and bounds.
+    let action = genesis_verified
+        .trial_decrypt_action(
+            received[0].action_index,
+            &sender_fvk.to_ivk(Scope::External),
+        )
+        .unwrap();
+    assert_eq!(action.action_index, received[0].action_index);
+    assert_eq!(action.note, received[0].note);
+    assert_eq!(action.address, received[0].address);
+    assert_eq!(action.memo, received[0].memo);
+    assert!(
+        genesis_verified
+            .trial_decrypt_action(ACTIONS, &sender_fvk.to_ivk(Scope::External))
+            .is_none()
+    );
+    assert!(
+        genesis_verified
+            .trial_decrypt_action(usize::MAX, &sender_fvk.to_ivk(Scope::External))
+            .is_none()
+    );
+
     assert!(
         genesis_verified
             .trial_decrypt(&receiver_fvk.to_ivk(Scope::External))
             .is_empty()
     );
     let input = SpendInput {
-        spending_key: sender,
+        spending_key: sender.clone(),
         note: received[0].note,
         path: tree.witness(received[0].action_index as u64).unwrap(),
     };
@@ -315,12 +337,12 @@ fn native_genesis_payment_respend_and_negative_matrix() {
             &context,
             &[
                 SpendInput {
-                    spending_key: sender,
+                    spending_key: sender.clone(),
                     note: received[0].note,
                     path: input.path.clone(),
                 },
                 SpendInput {
-                    spending_key: sender,
+                    spending_key: sender.clone(),
                     note: received[0].note,
                     path: input.path.clone(),
                 },
@@ -373,6 +395,23 @@ fn native_genesis_payment_respend_and_negative_matrix() {
         .trial_decrypt(&receiver_fvk.to_ivk(Scope::External))
         .remove(0);
     assert_eq!(note.note.value().inner(), 60);
+    let action = verified
+        .trial_decrypt_action(note.action_index, &receiver_fvk.to_ivk(Scope::External))
+        .unwrap();
+    assert_eq!(action.note, note.note);
+    assert_eq!(action.action_index, note.action_index);
+    assert_eq!(action.address, note.address);
+    assert_eq!(action.memo, note.memo);
+    assert!(
+        verified
+            .trial_decrypt_action(ACTIONS, &receiver_fvk.to_ivk(Scope::External))
+            .is_none()
+    );
+    assert!(
+        verified
+            .trial_decrypt_action(usize::MAX, &receiver_fvk.to_ivk(Scope::External))
+            .is_none()
+    );
     let change = verified.trial_decrypt(&sender_fvk.to_ivk(Scope::External));
     assert_eq!(change.len(), 1);
     assert_eq!(change[0].note.value().inner(), 39);
@@ -392,7 +431,7 @@ fn native_genesis_payment_respend_and_negative_matrix() {
         .build_payment(
             &context,
             &[SpendInput {
-                spending_key: receiver,
+                spending_key: receiver.clone(),
                 note: note.note,
                 path: tree
                     .witness(first_payment_position + note.action_index as u64)
@@ -427,14 +466,14 @@ fn native_genesis_payment_respend_and_negative_matrix() {
             &context,
             &[
                 SpendInput {
-                    spending_key: third,
+                    spending_key: third.clone(),
                     note: third_note.note,
                     path: tree
                         .witness(respend_position + third_note.action_index as u64)
                         .unwrap(),
                 },
                 SpendInput {
-                    spending_key: sender,
+                    spending_key: sender.clone(),
                     note: change[0].note,
                     path: tree
                         .witness(first_payment_position + change[0].action_index as u64)
@@ -650,6 +689,22 @@ fn native_genesis_payment_respend_and_negative_matrix() {
                 include_bytes!("tests.rs").as_slice(),
             ),
             (
+                "crates/cec-crypto/src/tree.rs",
+                include_bytes!("tree.rs").as_slice(),
+            ),
+            (
+                "crates/cec-crypto/src/tree_tests.rs",
+                include_bytes!("tree_tests.rs").as_slice(),
+            ),
+            (
+                "crates/cec-crypto/src/verification.rs",
+                include_bytes!("verification.rs").as_slice(),
+            ),
+            (
+                "crates/cec-crypto/src/verification_tests.rs",
+                include_bytes!("verification_tests.rs").as_slice(),
+            ),
+            (
                 "crates/cec-crypto/src/timings.rs",
                 include_bytes!("timings.rs").as_slice(),
             ),
@@ -698,7 +753,7 @@ fn native_ciphertext_swaps_are_bound_by_every_authorization() {
         fee: 1,
     };
     let owners = [generate_spending_key(), generate_spending_key()];
-    let owner_fvks = owners.map(|key| FullViewingKey::from(&key));
+    let owner_fvks: [_; 2] = std::array::from_fn(|i| FullViewingKey::from(&owners[i]));
     let recipients = [generate_spending_key(), generate_spending_key()];
     let recipient_fvks = recipients.map(|key| FullViewingKey::from(&key));
     let values = [100, 80];
@@ -724,7 +779,7 @@ fn native_ciphertext_swaps_are_bound_by_every_authorization() {
             .build_payment(
                 &context,
                 &[SpendInput {
-                    spending_key: owners[i],
+                    spending_key: owners[i].clone(),
                     note: funding[0].note,
                     path: tree.witness(funding[0].action_index as u64).unwrap(),
                 }],

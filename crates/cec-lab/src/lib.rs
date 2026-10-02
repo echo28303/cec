@@ -25,6 +25,7 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MAX_INPUT: u64 = 1024 * 1024;
+const MAX_WALLETS: usize = 200;
 pub const REFERENCE_PROFILE_NAME: &str = "CEC-IRONWOOD-V3";
 pub const REFERENCE_DRIVER: &[u8] = include_bytes!("../../../scripts/cec-lab");
 
@@ -128,7 +129,7 @@ impl Plan {
         if self.schema != "cec-lab-plan-v0"
             || !matches!(self.mode.as_str(), "cec" | "bft-control")
             || !(1..=16).contains(&self.validator_count)
-            || self.wallets.len() > 64
+            || self.wallets.len() > MAX_WALLETS
             || !(1..=1_048_576).contains(&limits.max_transaction_bytes)
             || !(1..=1_048_576).contains(&limits.max_frame_bytes)
             || !(1..=16_777_216).contains(&limits.max_checkpoint_bytes)
@@ -238,6 +239,58 @@ fn json_new(path: &Path, value: &Value) -> Result<()> {
     write_new(path, &serde_json::to_vec_pretty(value)?)
 }
 
+#[cfg(target_os = "linux")]
+fn monotonic_ns() -> Result<u64> {
+    #[repr(C)]
+    struct Timespec {
+        seconds: std::ffi::c_long,
+        nanos: std::ffi::c_long,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clock: std::ffi::c_int, result: *mut Timespec) -> std::ffi::c_int;
+    }
+    let mut value = Timespec {
+        seconds: 0,
+        nanos: 0,
+    };
+    // SAFETY: value is an initialized Linux timespec, and Linux
+    // CLOCK_MONOTONIC=1 writes exactly one timespec through the valid pointer.
+    if unsafe { clock_gettime(1, &mut value) } != 0 || !(0..1_000_000_000).contains(&value.nanos) {
+        return Err("LAB_MONOTONIC_CLOCK".into());
+    }
+    u64::try_from(value.seconds)
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(1_000_000_000))
+        .and_then(|seconds| seconds.checked_add(value.nanos as u64))
+        .ok_or_else(|| "LAB_MONOTONIC_CLOCK".into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn monotonic_ns() -> Result<u64> {
+    Err("LAB_BENCHMARK_CLOCK_UNSUPPORTED".into())
+}
+
+fn benchmark_timings_path(directory: &Path) -> Result<PathBuf> {
+    let metadata = fs::symlink_metadata(directory)?;
+    if !directory.is_absolute()
+        || directory.canonicalize()? != directory
+        || !metadata.is_dir()
+        || metadata.permissions().mode() & 0o077 != 0
+    {
+        return Err("LAB_PRIVATE_TIMINGS_DIRECTORY".into());
+    }
+    let path = directory.join("generation-timings.json");
+    if fs::symlink_metadata(&path).is_ok() {
+        return Err("LAB_TIMINGS_ALREADY_EXISTS".into());
+    }
+    Ok(path)
+}
+
+fn timing_phase(start_ns: u64, end_ns: u64) -> Result<Value> {
+    let elapsed_ns = end_ns.checked_sub(start_ns).ok_or("LAB_MONOTONIC_CLOCK")?;
+    Ok(json!({"start_ns":start_ns,"end_ns":end_ns,"elapsed_ns":elapsed_ns}))
+}
+
 /// Every key is fresh; operational wallet seeds are written only by age storage.
 pub fn generate(request: GenerationRequest) -> Result<Value> {
     let run = &request.run_directory;
@@ -249,6 +302,19 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
     {
         return Err("LAB_GENERATION_CONTRACT".into());
     }
+    // Opt-in benchmark telemetry contains aggregate counts and phase clocks only.
+    // Reject an unsafe or already-used destination before provisioning fresh keys.
+    let timings_path = std::env::var_os("CEC_BENCH_TIMINGS_DIR")
+        .map(|directory| benchmark_timings_path(Path::new(&directory)))
+        .transpose()?;
+    let timestamp = || -> Result<u64> {
+        if timings_path.is_some() {
+            monotonic_ns()
+        } else {
+            Ok(0)
+        }
+    };
+    timestamp()?;
     // Direct internal generation is also an active-reference entry point.
     // Both artifact qualification and native known answers precede fresh keys.
     profile_identity()?;
@@ -342,6 +408,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
     let mut allocations = Vec::new();
     let mut resolved_allocations = Vec::new();
     let mut receiver_set = BTreeSet::new();
+    let wallet_creation_start_ns = timestamp()?;
     for wallet_plan in &plan.wallets {
         let mut wallet = Wallet::create(
             &run.join("wallets").join(&wallet_plan.name),
@@ -363,6 +430,8 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         }
         wallets.push(wallet);
     }
+    let wallet_creation_end_ns = timestamp()?;
+    let genesis_funding_start_ns = timestamp()?;
     let artifacts = generate_genesis(&crypto, &network, &allocations)?;
     let ledger = Ledger::initialize(
         &crypto,
@@ -370,9 +439,12 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         &artifacts.metadata,
         &artifacts.bundles,
     )?;
+    let genesis_funding_end_ns = timestamp()?;
+    let genesis_scan_start_ns = timestamp()?;
     for wallet in &mut wallets {
         wallet.initialize_genesis(&crypto, &ledger, ledger.genesis_hash())?;
     }
+    let genesis_scan_end_ns = timestamp()?;
     let profile = ProfileArtifacts::embedded();
     private_directory(&run.join("profile"))?;
     for (name, bytes) in [
@@ -433,6 +505,20 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         "validators":resolved["validators"],"wallet_names":plan.wallets.iter().map(|w|&w.name).collect::<Vec<_>>(),
         "chain_id":ledger.chain_id(),"tree_size":ledger.tree_size()});
     json_new(&run.join("generated-public.json"), &public)?;
+    if let Some(path) = timings_path {
+        json_new(
+            &path,
+            &json!({
+                "schema":"cec-lab-generation-timings-v1",
+                "clock":"CLOCK_MONOTONIC",
+                "wallet_count":wallets.len(),
+                "allocation_count":allocations.len(),
+                "wallet_creation":timing_phase(wallet_creation_start_ns, wallet_creation_end_ns)?,
+                "genesis_funding":timing_phase(genesis_funding_start_ns, genesis_funding_end_ns)?,
+                "genesis_scan":timing_phase(genesis_scan_start_ns, genesis_scan_end_ns)?
+            }),
+        )?;
+    }
     Ok(public)
 }
 
@@ -498,4 +584,154 @@ pub fn replay(run: &Path, blocks: &Path, height: u64) -> Result<Value> {
 }
 pub fn sha256(path: &Path) -> Result<String> {
     Ok(hex::encode(Sha256::digest(fs::read(path)?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn benchmark_plan() -> Plan {
+        let mut plan: Plan =
+            serde_json::from_str(include_str!("../examples/local-plan.json")).expect("sample plan");
+        plan.wallets = (1..=100)
+            .map(|index| WalletPlan {
+                name: format!("S{index:03}"),
+                allocations_atomic: vec!["100".into()],
+            })
+            .chain((1..=100).map(|index| WalletPlan {
+                name: format!("R{index:03}"),
+                allocations_atomic: vec![],
+            }))
+            .collect();
+        plan
+    }
+
+    #[test]
+    fn plan_accepts_200_independent_wallet_requests_and_rejects_201() {
+        let mut plan = benchmark_plan();
+        assert_eq!(plan.wallets.len(), 200);
+        assert_eq!(
+            plan.wallets
+                .iter()
+                .filter(|wallet| wallet.allocations_atomic.is_empty())
+                .count(),
+            100
+        );
+        assert!(plan.validate().is_ok());
+        let encoded = serde_json::to_vec(&plan).expect("plan encoding");
+        assert!(encoded.len() as u64 <= MAX_INPUT);
+        let decoded: Plan = serde_json::from_slice(&encoded).expect("plan round trip");
+        assert!(decoded.validate().is_ok());
+        plan.wallets.push(WalletPlan {
+            name: "R101".into(),
+            allocations_atomic: vec![],
+        });
+        assert_eq!(
+            plan.validate().unwrap_err().to_string(),
+            "LAB_PLAN_OR_RESOURCE_LIMIT"
+        );
+    }
+
+    #[test]
+    fn plan_200_wallets_preserves_unique_safe_names() {
+        let mut plan = benchmark_plan();
+        plan.wallets[199].name = plan.wallets[0].name.clone();
+        assert_eq!(
+            plan.validate().unwrap_err().to_string(),
+            "LAB_WALLET_IDENTITY"
+        );
+        plan.wallets[199].name = "../R100".into();
+        assert_eq!(
+            plan.validate().unwrap_err().to_string(),
+            "LAB_WALLET_IDENTITY"
+        );
+    }
+
+    #[test]
+    fn plan_200_wallets_preserves_256_allocation_bound_and_amount_validation() {
+        let mut plan = benchmark_plan();
+        plan.wallets[0].allocations_atomic = vec!["100".into(); 157];
+        assert!(plan.validate().is_ok());
+        plan.wallets[0].allocations_atomic.push("100".into());
+        assert_eq!(
+            plan.validate().unwrap_err().to_string(),
+            "LAB_ALLOCATION_LIMIT"
+        );
+        plan.wallets[0].allocations_atomic.pop();
+        plan.wallets[0].allocations_atomic[0] = "1.5".into();
+        assert!(plan.validate().is_err());
+    }
+
+    #[test]
+    fn plan_200_wallets_preserves_aggregate_worker_and_queue_limits() {
+        let mut plan = benchmark_plan();
+        plan.validator_count = 15;
+        plan.local.proof_workers = 2;
+        assert!(plan.validate().is_ok()); // 15 * (1 + 1) + 2 = 32.
+        plan.local.proof_workers = 3;
+        assert_eq!(
+            plan.validate().unwrap_err().to_string(),
+            "LAB_PLAN_OR_RESOURCE_LIMIT"
+        );
+        plan.local.proof_workers = 2;
+        plan.local.max_per_peer = plan.local.max_pending + 1;
+        assert_eq!(
+            plan.validate().unwrap_err().to_string(),
+            "LAB_PLAN_OR_RESOURCE_LIMIT"
+        );
+    }
+
+    #[test]
+    fn benchmark_timing_phase_preserves_exact_ns_and_rejects_rewind() {
+        assert_eq!(
+            timing_phase(10, 21).unwrap(),
+            json!({"start_ns":10,"end_ns":21,"elapsed_ns":11})
+        );
+        assert_eq!(
+            timing_phase(21, 10).unwrap_err().to_string(),
+            "LAB_MONOTONIC_CLOCK"
+        );
+    }
+
+    #[test]
+    fn benchmark_timing_destination_is_private_and_never_overwritten() {
+        let directory = std::env::temp_dir().join(format!(
+            "cec-lab-timing-test-{}-{}",
+            std::process::id(),
+            OsRng.next_u64()
+        ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let directory = directory.canonicalize().unwrap();
+        let path = benchmark_timings_path(&directory).unwrap();
+        write_new(&path, b"{}").unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            benchmark_timings_path(&directory).unwrap_err().to_string(),
+            "LAB_TIMINGS_ALREADY_EXISTS"
+        );
+        assert!(write_new(&path, b"replacement").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{}");
+        fs::remove_file(&path).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            benchmark_timings_path(&directory).unwrap_err().to_string(),
+            "LAB_PRIVATE_TIMINGS_DIRECTORY"
+        );
+        fs::remove_dir(&directory).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn benchmark_clock_reads_monotonic_nanoseconds() {
+        let first = monotonic_ns().unwrap();
+        let second = monotonic_ns().unwrap();
+        assert!(second >= first);
+        assert!(first > 0);
+    }
 }

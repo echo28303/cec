@@ -11,25 +11,14 @@ import os
 from pathlib import Path
 import stat
 import tarfile
+from source_inputs import RUNTIME_INPUTS, EXPORT_HELPERS, check_crypto_source_census
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = 'cec-ironwood-vk-exporter-source-v1'
 SOURCES = {
-    'orchard': ('0.15.5', 'a3cb2b35534bba3c63fbf640dc6cd9dfd1ece2fae886cdab4ab1f1e380dd6ca1'),
-    'halo2_proofs': ('0.3.5', 'f5aca1c66059a919227dec97444a11a4350d2f9c820ca48690988f0aa0e81cbf'),
+    'orchard': ('0.16.0', '4ae7ceb7b5387bd76cf3c0712f57708795c925cecf097036cedb60b5c3706e8f'),
+    'halo2_proofs': ('0.4.0', 'f5af2a9457f494f862cd07b81c2e98a19f50b06a2057b7569450d7c26b167d1c'),
 }
-CORE_VECTORS = ('genesis.bin', 'payment.bin', 'respend.bin', 'merge.bin',
-                'duplicate-nullifier.bin', 'roundtrip.json')
-RUNTIME_INPUTS = (
-    'Cargo.toml', 'Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml',
-    'crates/cec-crypto/Cargo.toml', 'crates/cec-crypto/src/lib.rs',
-    'crates/cec-crypto/src/anchor_hint.rs', 'crates/cec-crypto/src/timings.rs',
-    'crates/cec-crypto/src/tests.rs', 'crates/cec-crypto/examples/profile_facts.rs',
-    'artifacts/crypto-profile.json', 'artifacts/crypto-lock.json',
-    'artifacts/verification-key.bin',
-) + tuple('artifacts/native-vectors/' + name for name in CORE_VECTORS)
-HELPERS = ('prepare_vk_exporter.py', 'vk_export_main.rs', 'vk_export_orchard.rs',
-           'vk_export_halo2.rs', 'vk_export_domain.rs')
 FILE_CAP = 16 * 1024 * 1024
 TOTAL_CAP = 64 * 1024 * 1024
 FILE_COUNT_CAP = 512
@@ -79,6 +68,26 @@ def bindings(function, entries):
     return '\n'.join(lines + ['    out', '}']) + '\n'
 
 
+def cargo_manifest(out):
+    """The same manifest is used for offline tooling-lock renewal and preparation."""
+    manifest = '''[package]
+name = "cec-vk-exporter"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[dependencies]
+cec-crypto = { path = CEC_CRYPTO_PATH }
+orchard = { version = "=0.16.0", default-features = false, features = ["circuit", "std", "multicore", "verifier-fingerprint"] }
+sha2 = "=0.10.9"
+hex = "=0.4.3"
+serde_json = "=1.0.145"
+[patch.crates-io]
+orchard = { path = "orchard-0.16.0" }
+halo2_proofs = { path = "halo2_proofs-0.4.0" }
+'''.replace('CEC_CRYPTO_PATH', json.dumps(os.path.relpath(ROOT / 'crates/cec-crypto', out)))
+    return manifest.encode()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', default='.local/ironwood-v3-vk-exporter-02')
@@ -86,10 +95,10 @@ def main():
     local = (ROOT / '.local').resolve()
     if not out.is_relative_to(local) or out == local or out.exists():
         raise ValueError('FRESH_PROJECT_LOCAL_TARGET_REQUIRED')
+    check_crypto_source_census(ROOT)
     os.umask(0o077)
     runtime = {name: digest(raw(ROOT / name)) for name in RUNTIME_INPUTS}
-    helpers = {'tools/crypto/' + name: digest(raw(ROOT / 'tools/crypto' / name))
-               for name in HELPERS}
+    helpers = {name: digest(raw(ROOT / name)) for name in sorted(EXPORT_HELPERS)}
     lock_bytes = raw(ROOT / 'artifacts/crypto-tooling-locks/vk-exporter.Cargo.lock')
     out.mkdir(parents=True)
     records = []
@@ -123,22 +132,8 @@ def main():
     if digest(main_bytes) != helpers['tools/crypto/vk_export_main.rs']:
         raise ValueError('HELPER_CHANGED')
     write_new(out / 'src/main.rs', main_bytes)
-    manifest = '''[package]
-name = "cec-vk-exporter"
-version = "0.1.0"
-edition = "2024"
-[workspace]
-[dependencies]
-cec-crypto = { path = CEC_CRYPTO_PATH }
-orchard = { version = "=0.15.5", features = ["verifier-fingerprint"] }
-sha2 = "=0.10.9"
-hex = "=0.4.3"
-serde_json = "=1.0.145"
-[patch.crates-io]
-orchard = { path = "orchard-0.15.5" }
-halo2_proofs = { path = "halo2_proofs-0.3.5" }
-'''.replace('CEC_CRYPTO_PATH', json.dumps(os.path.relpath(ROOT / 'crates/cec-crypto', out)))
-    write_new(out / 'Cargo.toml', manifest.encode())
+    manifest = cargo_manifest(out)
+    write_new(out / 'Cargo.toml', manifest)
     write_new(out / 'Cargo.lock', lock_bytes)
     # This file includes its own fixed text, without substituting a digest into
     # that text. There is no hash/bootstrap cycle.

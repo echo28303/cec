@@ -8,14 +8,16 @@ use cec_core::{
     wire::{Context, Reader, hash, put_bytes},
 };
 use cec_crypto::{
-    CommitmentTree, GENESIS_BYTES, NativeCrypto, PaymentContext, PaymentOutput, TREE_CAPACITY,
-    VerifiedGenesis, VerifiedPayment,
+    CommitmentTree, GENESIS_BYTES, NativeCrypto, PaymentContext, PaymentOutput, RootMembership,
+    TREE_CAPACITY, VerifiedGenesis, VerifiedPayment,
 };
 pub use descriptor::{Limits, Mode, NetworkDescriptor, RosterMember};
+use im::{OrdMap, OrdSet, Vector};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Index,
     sync::Arc,
 };
 
@@ -45,6 +47,8 @@ pub enum LedgerError {
     Crypto(#[from] cec_crypto::CryptoError),
 }
 pub type Result<T> = std::result::Result<T, LedgerError>;
+/// Persistent committed nullifier-to-transaction index.
+pub type SpendMap = OrdMap<Id, Id>;
 /// Bounded reference startup decoding, unrelated to native tree capacity.
 pub const MAX_BOOTSTRAP_BYTES: usize = 64 * 1024 * 1024;
 
@@ -57,6 +61,38 @@ fn ensure_capacity(current: u64, transactions: usize) -> Result<()> {
         return Err(LedgerError::Capacity);
     }
     Ok(())
+}
+
+/// Each result retains its input index. All scoped workers are joined before
+/// return; scheduling and completion order cannot change serial error priority.
+fn parallel_indexed<T: Send, F: Fn(usize) -> T + Sync>(
+    count: usize,
+    workers: usize,
+    check: F,
+) -> Vec<T> {
+    let width = workers.max(1).min(count);
+    if width <= 1 {
+        return (0..count).map(check).collect();
+    }
+    std::thread::scope(|scope| {
+        let chunk = count.div_ceil(width);
+        let handles = (0..count)
+            .step_by(chunk)
+            .map(|start| {
+                let check = &check;
+                let end = start.saturating_add(chunk).min(count);
+                scope.spawn(move || (start..end).map(check).collect::<Vec<_>>())
+            })
+            .collect::<Vec<_>>();
+        let mut results = Vec::with_capacity(count);
+        for handle in handles {
+            match handle.join() {
+                Ok(chunk) => results.extend(chunk),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        results
+    })
 }
 
 #[derive(Clone)]
@@ -131,19 +167,114 @@ impl CommittedPayment {
     }
 }
 
+/// Ordered committed root history, including repeated roots after empty blocks.
+/// The persistent membership index is derived in memory and never prunes history.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RootHistory {
+    ordered: Vector<Id>,
+    membership: OrdSet<Id>,
+}
+impl RootHistory {
+    fn push(&mut self, root: Id) {
+        self.ordered.push_back(root);
+        if !self.membership.contains(&root) {
+            self.membership.insert(root);
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.ordered.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.ordered.is_empty()
+    }
+    pub fn iter(&self) -> im::vector::Iter<'_, Id> {
+        self.ordered.iter()
+    }
+    pub fn get(&self, index: usize) -> Option<&Id> {
+        self.ordered.get(index)
+    }
+    pub fn contains(&self, root: &Id) -> bool {
+        self.membership.contains(root)
+    }
+    /// Explicit linear export for wire/storage boundaries, never verification.
+    pub fn to_vec(&self) -> Vec<Id> {
+        self.iter().copied().collect()
+    }
+}
+impl Index<usize> for RootHistory {
+    type Output = Id;
+    fn index(&self, index: usize) -> &Id {
+        &self.ordered[index]
+    }
+}
+impl RootMembership for RootHistory {
+    fn contains_root(&self, root: &Id) -> bool {
+        self.contains(root)
+    }
+}
+impl<'a> IntoIterator for &'a RootHistory {
+    type Item = &'a Id;
+    type IntoIter = im::vector::Iter<'a, Id>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl PartialEq<Vec<Id>> for RootHistory {
+    fn eq(&self, other: &Vec<Id>) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+impl PartialEq<RootHistory> for Vec<Id> {
+    fn eq(&self, other: &RootHistory) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+/// Ledger effects built only by complete checkpoint verification. Each group
+/// preserves the reference record order: positions, sorted nullifiers, sorted IDs.
+#[derive(Clone)]
+pub struct CheckpointDelta {
+    first_commitment_position: u64,
+    commitments: Vec<Id>,
+    spends: Vec<(Id, Id)>,
+    applied: Vec<(Id, (u64, u32))>,
+    root_history_index: usize,
+    root: Id,
+}
+impl CheckpointDelta {
+    pub fn first_commitment_position(&self) -> u64 {
+        self.first_commitment_position
+    }
+    pub fn commitments(&self) -> &[Id] {
+        &self.commitments
+    }
+    pub fn spends(&self) -> &[(Id, Id)] {
+        &self.spends
+    }
+    pub fn applied(&self) -> &[(Id, (u64, u32))] {
+        &self.applied
+    }
+    pub fn root_history_index(&self) -> usize {
+        self.root_history_index
+    }
+    pub fn root(&self) -> Id {
+        self.root
+    }
+}
+
 #[derive(Clone)]
 struct State {
     height: u64,
     tree: CommitmentTree,
-    commitments: Vec<Id>,
-    spends: BTreeMap<Id, Id>,
-    applied: BTreeMap<Id, (u64, u32)>,
-    roots: Vec<Id>,
+    commitments: Vector<Id>,
+    spends: SpendMap,
+    applied: OrdMap<Id, (u64, u32)>,
+    roots: RootHistory,
     history: Id,
     hash: Id,
     issued: u128,
     burned: u128,
-    payments: Vec<CommittedPayment>,
+    payments: Vector<CommittedPayment>,
 }
 #[derive(Clone)]
 pub struct Ledger {
@@ -162,9 +293,9 @@ pub struct PreparedCheckpoint {
     context: Context,
     previous_hash: Id,
     input_hash: Id,
-    entries: Vec<Vec<u8>>,
-    payments: Vec<VerifiedPayment>,
-    commitments: Vec<Id>,
+    entries: Arc<Vec<Vec<u8>>>,
+    payments: Arc<Vec<VerifiedPayment>>,
+    delta: Arc<CheckpointDelta>,
     next: State,
 }
 impl PreparedCheckpoint {
@@ -196,7 +327,10 @@ impl PreparedCheckpoint {
         &self.entries
     }
     pub fn commitments(&self) -> &[Id] {
-        &self.commitments
+        self.delta.commitments()
+    }
+    pub fn delta(&self) -> &CheckpointDelta {
+        &self.delta
     }
     pub fn history(&self) -> Id {
         self.next.history
@@ -262,7 +396,7 @@ impl Ledger {
         }
         let mut genesis = Vec::with_capacity(count);
         let mut commitments = Vec::new();
-        let mut spends = BTreeMap::new();
+        let mut spends = OrdMap::new();
         let mut issued = 0u128;
         for (i, entry) in entries.iter().enumerate() {
             let e = cj::exact_fields(entry, &["index", "entry_id_hex", "issued_atomic"])?;
@@ -302,18 +436,20 @@ impl Ledger {
         };
         let tree = CommitmentTree::from_commitments(&commitments)?;
         let root = tree.root().to_bytes();
+        let mut roots = RootHistory::default();
+        roots.push(root);
         let mut state = State {
             height: 0,
             tree,
-            commitments,
+            commitments: commitments.into_iter().collect(),
             spends,
-            applied: BTreeMap::new(),
-            roots: vec![root],
+            applied: OrdMap::new(),
+            roots,
             history: hash("HISTORY", &[&genesis_hash])?,
             hash: [0; 32],
             issued,
             burned: 0,
-            payments: Vec::new(),
+            payments: Vector::new(),
         };
         state.hash = state_hash(context, &state)?;
         Ok(Self {
@@ -351,7 +487,7 @@ impl Ledger {
     pub fn genesis_artifacts(&self) -> &GenesisArtifacts {
         &self.genesis_artifacts
     }
-    pub fn committed_payments(&self) -> &[CommittedPayment] {
+    pub fn committed_payments(&self) -> &Vector<CommittedPayment> {
         &self.state.payments
     }
     pub fn height(&self) -> u64 {
@@ -372,13 +508,13 @@ impl Ledger {
     pub fn tree_size(&self) -> u64 {
         self.state.tree.len()
     }
-    pub fn commitments(&self) -> &[Id] {
+    pub fn commitments(&self) -> &Vector<Id> {
         &self.state.commitments
     }
-    pub fn spends(&self) -> &BTreeMap<Id, Id> {
+    pub fn spends(&self) -> &SpendMap {
         &self.state.spends
     }
-    pub fn accepted_roots(&self) -> &[Id] {
+    pub fn accepted_roots(&self) -> &RootHistory {
         &self.state.roots
     }
     pub fn issued(&self) -> u128 {
@@ -387,7 +523,7 @@ impl Ledger {
     pub fn burned(&self) -> u128 {
         self.state.burned
     }
-    pub fn applied(&self) -> &BTreeMap<Id, (u64, u32)> {
+    pub fn applied(&self) -> &OrdMap<Id, (u64, u32)> {
         &self.state.applied
     }
     pub fn chain_id(&self) -> String {
@@ -434,15 +570,7 @@ impl Ledger {
         }
         Ok(payment)
     }
-    pub fn prepare(
-        &self,
-        crypto: &NativeCrypto,
-        height: u64,
-        entries: &[Vec<u8>],
-    ) -> Result<PreparedCheckpoint> {
-        if self.height().checked_add(1) != Some(height) {
-            return Err(LedgerError::Height);
-        }
+    fn check_entry_bounds(&self, entries: &[Vec<u8>]) -> Result<()> {
         let limits = self.descriptor.limits();
         if entries.len() > limits.max_checkpoint_transactions {
             return Err(cec_core::Error::LimitExceeded.into());
@@ -453,6 +581,65 @@ impl Ledger {
         if bytes > limits.max_checkpoint_bytes {
             return Err(cec_core::Error::LimitExceeded.into());
         }
+        Ok(())
+    }
+    /// Parallel complete entry validation against this committed snapshot.
+    /// Results are in input order; block ordering/conflicts remain prepare's job.
+    /// Aggregate bounds are checked before any cryptographic worker is scheduled.
+    pub fn validate_entries(
+        &self,
+        crypto: &NativeCrypto,
+        entries: &[Vec<u8>],
+    ) -> Vec<Result<VerifiedPayment>> {
+        if let Err(error) = self.check_entry_bounds(entries) {
+            let arithmetic = matches!(error, LedgerError::Arithmetic);
+            return (0..entries.len())
+                .map(|_| {
+                    Err(if arithmetic {
+                        LedgerError::Arithmetic
+                    } else {
+                        cec_core::Error::LimitExceeded.into()
+                    })
+                })
+                .collect();
+        }
+        parallel_indexed(entries.len(), crypto.verification_workers(), |i| {
+            self.validate_entry(crypto, &entries[i])
+        })
+    }
+    /// Validate the bounded offered set for PrepareProposal, before selection.
+    /// Offered candidates may exceed a selected block's count or aggregate byte
+    /// limit. Each entry still receives its ordinary individual framing/receipt
+    /// and payment checks; selection enforces the final block limits separately.
+    pub fn validate_candidates(
+        &self,
+        crypto: &NativeCrypto,
+        entries: &[Vec<u8>],
+    ) -> Vec<Result<VerifiedPayment>> {
+        let offered_limit = self
+            .descriptor
+            .limits()
+            .max_checkpoint_transactions
+            .saturating_mul(4);
+        if entries.len() > offered_limit {
+            return (0..entries.len())
+                .map(|_| Err(cec_core::Error::LimitExceeded.into()))
+                .collect();
+        }
+        parallel_indexed(entries.len(), crypto.verification_workers(), |i| {
+            self.validate_entry(crypto, &entries[i])
+        })
+    }
+    pub fn prepare(
+        &self,
+        crypto: &NativeCrypto,
+        height: u64,
+        entries: &[Vec<u8>],
+    ) -> Result<PreparedCheckpoint> {
+        if self.height().checked_add(1) != Some(height) {
+            return Err(LedgerError::Height);
+        }
+        self.check_entry_bounds(entries)?;
         ensure_capacity(self.tree_size(), entries.len())?;
         let mut payments = Vec::with_capacity(entries.len());
         let mut commitments = Vec::with_capacity(entries.len().saturating_mul(2));
@@ -465,10 +652,13 @@ impl Ledger {
         input.update(height.to_le_bytes());
         input.update(self.state_hash());
         input.update((entries.len() as u32).to_le_bytes());
-        for entry in entries {
+        // Validate independently, then fold in the exact reference sequence:
+        // entry i validation, ordering, and conflicts precede entry i+1 errors.
+        let checked = self.validate_entries(crypto, entries);
+        for (entry, payment) in entries.iter().zip(checked) {
             input.update((entry.len() as u32).to_le_bytes());
             input.update(entry);
-            let p = self.validate_entry(crypto, entry)?;
+            let p = payment?;
             if previous.is_some_and(|id| id >= *p.tx_id()) {
                 return Err(LedgerError::Order);
             }
@@ -485,7 +675,9 @@ impl Ledger {
         let mut next = self.state.clone();
         next.height = height;
         next.tree.append(&commitments)?;
-        next.commitments.extend_from_slice(&commitments);
+        next.commitments.extend(commitments.iter().copied());
+        let mut spends = BTreeMap::new();
+        let mut applied = BTreeMap::new();
         for (i, p) in payments.iter().enumerate() {
             next.burned = next
                 .burned
@@ -495,10 +687,12 @@ impl Ledger {
                 return Err(LedgerError::Arithmetic);
             }
             for nf in p.nullifiers() {
+                spends.insert(*nf, *p.tx_id());
                 next.spends.insert(*nf, *p.tx_id());
             }
+            applied.insert(*p.tx_id(), (height, i as u32));
             next.applied.insert(*p.tx_id(), (height, i as u32));
-            next.payments.push(CommittedPayment {
+            next.payments.push_back(CommittedPayment {
                 height,
                 index: i as u32,
                 first_position: self.tree_size() + 2 * (i as u64),
@@ -507,14 +701,23 @@ impl Ledger {
         }
         next.history = hash("HISTORY", &[&self.history(), &height.to_le_bytes(), &ids])?;
         next.hash = state_hash(self.context, &next)?;
-        next.roots.push(next.tree.root().to_bytes());
+        let root = next.tree.root().to_bytes();
+        let delta = CheckpointDelta {
+            first_commitment_position: self.tree_size(),
+            commitments,
+            spends: spends.into_iter().collect(),
+            applied: applied.into_iter().collect(),
+            root_history_index: self.accepted_roots().len(),
+            root,
+        };
+        next.roots.push(root);
         Ok(PreparedCheckpoint {
             context: self.context,
             previous_hash: self.state_hash(),
             input_hash: input.finalize().into(),
-            entries: entries.to_vec(),
-            payments,
-            commitments,
+            entries: Arc::new(entries.to_vec()),
+            payments: Arc::new(payments),
+            delta: Arc::new(delta),
             next,
         })
     }
@@ -543,3 +746,6 @@ mod capacity_tests {
         assert!(ensure_capacity(0, usize::MAX).is_err());
     }
 }
+
+#[cfg(test)]
+mod optimization_tests;

@@ -1,0 +1,2 @@
+# Public native conformance fixtures contain canonical binary bytes.
+artifacts/**/*.bin binary

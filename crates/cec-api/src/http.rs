@@ -11,6 +11,8 @@ use tokio::{
     sync::{Semaphore, oneshot},
     task::JoinHandle,
 };
+#[path = "http_bench.rs"]
+mod bench;
 
 const MAX_RESPONSE: usize = 32 * 1024 * 1024;
 struct AbortConnection<T>(JoinHandle<T>);
@@ -39,13 +41,16 @@ pub async fn post_raw(
     {
         return Err(Code::Malformed);
     }
+    let mut observation = bench::Span::new(&body);
     let task = async {
         let stream = TcpStream::connect(address)
             .await
             .map_err(|_| Code::Unavailable)?;
+        observation.connect_ns = bench::now();
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|_| Code::Unavailable)?;
+        observation.handshake_ns = bench::now();
         let _connection = AbortConnection(tokio::spawn(connection));
         async {
             let mut builder = hyper::Request::post(path)
@@ -70,6 +75,8 @@ pub async fn post_raw(
                 .await
                 .map_err(|_| Code::Malformed)?
                 .to_bytes();
+            observation.response_bytes = Some(bytes.len());
+            observation.succeeded = true;
             Ok(bytes.to_vec())
         }
         .await
@@ -84,7 +91,15 @@ pub async fn post(
     max_response: usize,
     timeout: Duration,
 ) -> Result<Response> {
+    let serialization_started_ns = bench::now();
     let body = serde_json::to_vec(request).map_err(|_| Code::Malformed)?;
+    if serialization_started_ns.is_some() {
+        bench::emit(
+            serde_json::json!({"schema":"cec-bench-http-v1","clock":"CLOCK_MONOTONIC",
+            "pid":std::process::id(),"stage":"request_serialization","start_ns":serialization_started_ns,
+            "end_ns":bench::now(),"request_bytes":body.len()}),
+        );
+    }
     let raw = post_raw(address, "/v0", body, max_response, timeout, None).await?;
     serde_json::from_slice(&raw).map_err(|_| Code::Malformed)
 }

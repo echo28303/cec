@@ -63,19 +63,35 @@ fn retained_keys_exact_cap_and_committed_prefix_tail() {
     let root = directory("cap");
     let mut store = Store::create(&root.join("db")).unwrap();
     let mut applied = BTreeMap::new();
-    assert_complete(store.payment_backlog(&applied).unwrap(), 0, 0, 0);
+    assert_complete(
+        store
+            .payment_backlog(|id| applied.contains_key(id))
+            .unwrap(),
+        0,
+        0,
+        0,
+    );
     for i in 0..64u8 {
         store
             .write(&[("tx", &[i; 32], b"public-key-only-fixture")])
             .unwrap();
         applied.insert([i; 32], (1, u32::from(i)));
     }
-    assert_complete(store.payment_backlog(&BTreeMap::new()).unwrap(), 64, 0, 64);
-    assert_complete(store.payment_backlog(&applied).unwrap(), 0, 0, 64);
+    assert_complete(store.payment_backlog(|_| false).unwrap(), 64, 0, 64);
+    assert_complete(
+        store
+            .payment_backlog(|id| applied.contains_key(id))
+            .unwrap(),
+        0,
+        0,
+        64,
+    );
     store
         .write(&[("tx", &[64; 32], b"public-pending-tail")])
         .unwrap();
-    let truncated = store.payment_backlog(&applied).unwrap();
+    let truncated = store
+        .payment_backlog(|id| applied.contains_key(id))
+        .unwrap();
     assert_eq!(truncated.state, PaymentBacklogState::Truncated);
     assert_eq!(truncated.examined, Some(64));
     assert_eq!(truncated.pending_observed, Some(0));
@@ -83,10 +99,7 @@ fn retained_keys_exact_cap_and_committed_prefix_tail() {
     assert_eq!(truncated.pending_total, None);
     assert_eq!(truncated.final_total, None);
     assert_eq!(
-        store
-            .payment_backlog(&BTreeMap::new())
-            .unwrap()
-            .pending_observed,
+        store.payment_backlog(|_| false).unwrap().pending_observed,
         Some(64)
     );
     let mut receipt_key = [64; 64];
@@ -94,12 +107,22 @@ fn retained_keys_exact_cap_and_committed_prefix_tail() {
     store
         .write(&[("receipts", &receipt_key, b"public-final-tail")])
         .unwrap();
-    assert_eq!(store.payment_backlog(&applied).unwrap(), truncated);
+    assert_eq!(
+        store
+            .payment_backlog(|id| applied.contains_key(id))
+            .unwrap(),
+        truncated
+    );
     // An unexamined tail key's shape must not be inspected either.
     store
         .write(&[("tx", &[255; 33], b"unexamined-test-key")])
         .unwrap();
-    assert_eq!(store.payment_backlog(&applied).unwrap(), truncated);
+    assert_eq!(
+        store
+            .payment_backlog(|id| applied.contains_key(id))
+            .unwrap(),
+        truncated
+    );
 }
 
 #[test]
@@ -120,19 +143,12 @@ fn distinct_receipt_variants_prefix_absence_and_read_only_census() {
             .unwrap();
     }
     let before = store.image().unwrap();
-    assert_complete(store.payment_backlog(&BTreeMap::new()).unwrap(), 3, 1, 4);
-    assert_complete(
-        store
-            .payment_backlog(&BTreeMap::from([([2; 32], (1, 0))]))
-            .unwrap(),
-        3,
-        0,
-        4,
-    );
+    assert_complete(store.payment_backlog(|_| false).unwrap(), 3, 1, 4);
+    assert_complete(store.payment_backlog(|id| *id == [2; 32]).unwrap(), 3, 0, 4);
     assert_eq!(store.image().unwrap(), before);
     drop(store);
     let reopened = Store::open_existing(&root.join("db")).unwrap();
-    assert_complete(reopened.payment_backlog(&BTreeMap::new()).unwrap(), 3, 1, 4);
+    assert_complete(reopened.payment_backlog(|_| false).unwrap(), 3, 1, 4);
 }
 
 #[test]
@@ -147,7 +163,7 @@ fn census_failure_discards_partial_observations_and_uses_fixed_reasons() {
         .unwrap();
     let before = store.image().unwrap();
     assert_unavailable(
-        PaymentBacklogSnapshot::from_census(store.payment_backlog(&BTreeMap::new())),
+        PaymentBacklogSnapshot::from_census(store.payment_backlog(|_| false)),
         PaymentBacklogUnavailable::StoreIntegrityFailure,
     );
     assert_eq!(store.image().unwrap(), before);
@@ -159,7 +175,7 @@ fn census_failure_discards_partial_observations_and_uses_fixed_reasons() {
         ])
         .unwrap();
     assert_unavailable(
-        PaymentBacklogSnapshot::from_census(receipt_store.payment_backlog(&BTreeMap::new())),
+        PaymentBacklogSnapshot::from_census(receipt_store.payment_backlog(|_| false)),
         PaymentBacklogUnavailable::StoreIntegrityFailure,
     );
     // A genuine RocksDB missing-directory error exercises error translation;

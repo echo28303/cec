@@ -15,6 +15,14 @@ fn main() {
             include_bytes!("../src/timings.rs").as_slice(),
         ),
         (
+            "crates/cec-crypto/src/tree.rs",
+            include_bytes!("../src/tree.rs").as_slice(),
+        ),
+        (
+            "crates/cec-crypto/src/verification.rs",
+            include_bytes!("../src/verification.rs").as_slice(),
+        ),
+        (
             "crates/cec-crypto/Cargo.toml",
             include_bytes!("../Cargo.toml").as_slice(),
         ),

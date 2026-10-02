@@ -1,5 +1,6 @@
 //! Reference node composition. The wallet retains all spending/viewing secrets.
 mod anchor_sync;
+mod bench_events;
 mod collector;
 pub mod engine;
 mod error;
@@ -17,6 +18,8 @@ mod w08_gate;
 mod low_disk_tests;
 #[cfg(test)]
 mod never_committed_root_tests;
+#[cfg(test)]
+mod p1_native_fault_tests;
 #[cfg(test)]
 mod private_output_tests;
 
@@ -132,21 +135,46 @@ impl Node {
         peer::cheap_payment(self, &payment).map_err(|code| (code, Origin::Validation))?;
         let node = self.clone();
         let started = Instant::now();
+        let observation = self.metrics.bench_enabled().then(|| {
+            let mut event = Diagnostic::new(
+                Some(cec_crypto::transaction_id(&payment)),
+                Stage::ValidationWorker,
+                Origin::Validation,
+                Outcome::Started,
+            );
+            event.tx_bytes = Some(payment.len());
+            event
+        });
         let result = self
             .blocking(move || {
+                // This starts at worker execution, excluding permit scheduling.
+                if let Some(event) = observation {
+                    node.metrics.bench_event(event);
+                }
                 let mut origin = Origin::StorageRead;
                 let result = (|| {
                     let ledger = node.writer.snapshot().map_err(error::store)?;
                     origin = Origin::Validation;
+                    let crypto_event = observation.map(|mut event| {
+                        event.stage = Stage::Verification;
+                        event
+                    });
+                    if let Some(event) = crypto_event {
+                        node.metrics.bench_event(event);
+                    }
                     let verified = node
-                        .genesis
+                        .writer
                         .crypto()
-                        .verify_payment(
+                        .verify_payment_admission(
                             &payment,
                             &ledger.payment_context(),
                             ledger.accepted_roots(),
                         )
-                        .map_err(error::crypto)?;
+                        .map_err(error::crypto);
+                    if let Some(event) = crypto_event {
+                        node.metrics.bench_event(event.result(&verified));
+                    }
+                    let verified = verified?;
                     if verified
                         .nullifiers()
                         .iter()
@@ -156,6 +184,9 @@ impl Node {
                     }
                     Ok(*verified.tx_id())
                 })();
+                if let Some(event) = observation {
+                    node.metrics.bench_event(event.result(&result));
+                }
                 Ok((node.anchor_result(&payment, result), origin))
             })
             .await;
@@ -174,7 +205,9 @@ impl Node {
             .map_err(|code| (code, origin))
     }
     async fn submit_payment(self: &Arc<Self>, payment_b64: String) -> Result<Value> {
+        let request_started = self.metrics.bench_timestamp();
         let mut tx = None;
+        let mut tx_bytes = None;
         let result = async {
             metrics::readiness(self.ready.load(Ordering::Acquire), || {
                 self.anchor_sync.admission.paused()
@@ -185,6 +218,15 @@ impl Node {
                     .map_err(|code| (code, Origin::Decode))?;
             let id = cec_crypto::transaction_id(&payment);
             tx = Some(id);
+            tx_bytes = Some(payment.len());
+            let mut request = Diagnostic::new(
+                Some(id),
+                Stage::AdmissionRequest,
+                Origin::Local,
+                Outcome::Started,
+            );
+            request.tx_bytes = tx_bytes;
+            self.metrics.bench_event_at(request, request_started);
             // Nested result keeps permit rejection distinct from the closure's storage error.
             let checkpointed = self
                 .read(move |node| {
@@ -228,10 +270,21 @@ impl Node {
                 .lock()
                 .map_err(|_| (Code::SafetyHalt, Origin::PendingLock))?;
             if pending.insert(id) {
+                let mut queued = Diagnostic::new(
+                    Some(id),
+                    Stage::PaymentQueue,
+                    Origin::PaymentQueue,
+                    Outcome::Started,
+                );
+                queued.tx_bytes = tx_bytes;
+                self.metrics.bench_event(queued);
                 if self.queue.try_send(payment).is_err() {
+                    self.metrics
+                        .bench_event(queued.result(&Err::<(), _>(Code::Busy)));
                     pending.remove(&id);
                     return Err((Code::Busy, Origin::PaymentQueue));
                 }
+                self.metrics.bench_event(queued.result(&Ok::<(), Code>(())));
                 self.metrics.submitted.fetch_add(1, Ordering::Relaxed);
             }
             Ok(json!({"tx_id_hex":hex::encode(id),"status":"PENDING_UNKNOWN"}))
@@ -244,6 +297,14 @@ impl Node {
             tx = cec_api::decode(&payment_b64, self.descriptor.limits().max_transaction_bytes)
                 .ok()
                 .map(|payment| cec_crypto::transaction_id(&payment));
+        }
+        // Rejected before decoding still has a handler timestamp; correlation
+        // is unknown unless the original bounded readiness diagnostic found it.
+        if tx_bytes.is_none() {
+            self.metrics.bench_event_at(
+                Diagnostic::new(tx, Stage::AdmissionRequest, Origin::Local, Outcome::Started),
+                request_started,
+            );
         }
         let origin = result
             .as_ref()
@@ -395,6 +456,10 @@ impl Node {
                     return Err(Code::LocalAuthRequired);
                 }
                 let mut value = self.metrics.snapshot();
+                value["abci"] = cec_abci::callback_metrics::snapshot();
+                value["verification"] = self.writer.crypto().verification_stats().as_json();
+                value["certificates"] = self.descriptor.roster().verification_metrics();
+                value["writer"] = self.writer.performance_metrics();
                 let work_pool = work::snapshot(&self.workers)?;
                 value["verification_work_pool"] = json!({
                     "schema":"cec-node-verification-work-pool-v1",

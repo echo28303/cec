@@ -15,9 +15,9 @@ cec-ledger = { path = "../cec-ledger", version = "=0.1.0" }
 cec-abci = { path = "../cec-abci", version = "=0.1.0" }
 cec-api = { path = "../cec-api", version = "=0.1.0" }
 rayon = "=1.12.0"
-orchard = { version = "=0.15.5", default-features = false }
+orchard = { version = "=0.16.0", default-features = false, features = ["zeroize"] }
 age = { version = "=0.12.1", default-features = false }
-zip32 = "=0.2.1"
+zip32 = "=0.3.0"
 zeroize = "=1.9.0"
 libc = "=0.2.189"
 rand_core = { version = "=0.6.4", features = ["getrandom"] }
@@ -28,5 +28,7 @@ thiserror.workspace = true
 hex.workspace = true
 
 [dev-dependencies]
+rand_core_10 = { package = "rand_core", version = "=0.10.1", default-features = false }
+rand_10 = { package = "rand", version = "=0.10.2", default-features = false, features = ["sys_rng"] }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 libp2p-identity = { version = "=0.3.0", default-features = false, features = ["ed25519", "peerid", "rand"] }

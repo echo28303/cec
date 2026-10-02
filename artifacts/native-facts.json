@@ -1,16 +1,18 @@
 {
   "actions_per_payment": 2,
   "bundle_selector": "BundleVersion::ironwood_v3",
-  "cargo_lock_sha256": "5893c9e049e3442332616ead725a868ad06c71280d8ec4ee209f393a5d537a46",
+  "cargo_lock_sha256": "a580c7044f7211de25289eebd57d6884c57fc76d23b30df556a40f49e505f598",
   "circuit_version": "PostNu6_3",
   "crypto_source_sha256": {
-    "crates/cec-crypto/Cargo.toml": "83613d5dfd8f62235740a33ac640e1045452c7b68e1c8290fcb1ca0ff767bf96",
-    "crates/cec-crypto/examples/profile_facts.rs": "5ba40f3530c4f0c4f5ddd44fa4f1708924dd22160d764072e5f55c4547dbe913",
+    "crates/cec-crypto/Cargo.toml": "427841e24719b116f4fedb774c94ac1979536f56713ebb0a4eaca4370a1d7460",
+    "crates/cec-crypto/examples/profile_facts.rs": "ebad427420b1f69797e8c000db66c0d1d0a12f4e8d18bbf52d8273b529f96b9b",
     "crates/cec-crypto/src/anchor_hint.rs": "537b25f3ba3f467eb0b4cd5a2ef4e786e7cea76696ab31f80e8b729eed2f3aad",
-    "crates/cec-crypto/src/lib.rs": "5e6fa7a199a87edeb886870421d47b3ab2251c5767b2f3fa6355a6729e6beb6b",
-    "crates/cec-crypto/src/timings.rs": "4ab74de742d6aca819bf72d0a10361049cb06d9fe1b076d76fe175f11686ce8d"
+    "crates/cec-crypto/src/lib.rs": "a12707365d7047797aec8d149e42eab930d1058df320978fd8e28d7070886369",
+    "crates/cec-crypto/src/timings.rs": "4ab74de742d6aca819bf72d0a10361049cb06d9fe1b076d76fe175f11686ce8d",
+    "crates/cec-crypto/src/tree.rs": "1775070f110715baab9680a6db58c38f8975a5ccf12344a7bab542171595cb5b",
+    "crates/cec-crypto/src/verification.rs": "40ca97796a445f7b33974d48a9e4e5d35ee182504df21ad14b840eee1d1ca284"
   },
-  "executable_sha256": "b4c30f1a4f12015d20984267146ffaace8e07e27fb715fcb68e673044236cff0",
+  "executable_sha256": "cb49157052374da3f5934b3da11ff1a6d938b7118c0001e68e43f6dfeebc3a47",
   "genesis_bytes": 9142,
   "genesis_flags": 6,
   "header_bytes": 115,

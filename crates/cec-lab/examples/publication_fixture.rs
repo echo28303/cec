@@ -387,7 +387,7 @@ fn family(image: &Image, name: &str) -> Result<BTreeMap<String, String>> {
         .map(|((_, key), value)| (hex::encode(key), hex::encode(value)))
         .collect())
 }
-fn pristine_history(image: &Image, genesis_spends: &BTreeMap<Id, Id>) -> Result<()> {
+fn pristine_history(image: &Image, genesis_spends: &cec_ledger::SpendMap) -> Result<()> {
     for name in [
         "tx",
         "reserve_history",
@@ -1451,7 +1451,9 @@ mod tests {
     fn pristine_history_requires_exact_genesis_owners_and_no_fast_path_events() {
         // Public synthetic genesis facts exercise the helper predicate only.
         // Actual seed passes the independently verified genesis Ledger map.
-        let genesis_spends = BTreeMap::from([([0x11; 32], [0x33; 32]), ([0x22; 32], [0x33; 32])]);
+        let genesis_spends = [([0x11; 32], [0x33; 32]), ([0x22; 32], [0x33; 32])]
+            .into_iter()
+            .collect::<cec_ledger::SpendMap>();
         let family_index = |name| {
             cec_store::COLUMN_FAMILIES
                 .iter()

@@ -6,7 +6,8 @@ use crate::{
     events::Event,
     guard::{Guard, PreparedBatch, check_private},
     identity::{ProvisionedIdentity, load_key},
-    validation::{Validated, VerificationGate},
+    performance::{Counter, PerformanceMetrics, Span, Timing},
+    validation::Validated,
 };
 use cec_core::{
     Id,
@@ -15,10 +16,11 @@ use cec_core::{
     wire::{Phase, Reader},
 };
 use cec_crypto::{NativeCrypto, ProfileArtifacts, VerifiedPayment};
-use cec_ledger::{Ledger, Mode, PreparedCheckpoint};
+use cec_ledger::{CheckpointDelta, Ledger, Mode, PreparedCheckpoint};
 use ed25519_dalek::{Signer, SigningKey};
+use im::{OrdMap, OrdSet};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -241,12 +243,18 @@ struct State {
     ledger: Arc<Ledger>,
     local: LocalState,
     signer: u32,
-    initialization: Vec<u8>,
-    intents: BTreeSet<(Phase, Id)>,
-    votes: BTreeMap<(Phase, Id), PendingVote>,
-    outbox: BTreeMap<u64, PendingVote>,
-    staged: BTreeMap<u64, PreparedCheckpoint>,
-    checkpoints: BTreeMap<u64, CheckpointRecord>,
+    initialization: Arc<Vec<u8>>,
+    intents: OrdSet<(Phase, Id)>,
+    votes: OrdMap<(Phase, Id), PendingVote>,
+    outbox: OrdMap<u64, PendingVote>,
+    staged: OrdMap<u64, Arc<PreparedCheckpoint>>,
+    checkpoints: OrdMap<u64, Arc<CheckpointRecord>>,
+    // Derived during the authenticated event replay, never persisted separately.
+    unsigned_intents: OrdSet<(Phase, Id)>,
+    pending_outbox: OrdSet<u64>,
+    pending_intent_count: usize,
+    #[cfg(test)]
+    reference_records: bool,
     integrity_halt: bool,
 }
 struct Inner {
@@ -254,18 +262,37 @@ struct Inner {
     guard: Guard,
     key: SigningKey,
     state: State,
+    metrics: Arc<PerformanceMetrics>,
     failed: bool,
     resources: WriterResourceLimits,
     #[cfg(test)]
     fault: Option<crate::tests::Fault>,
+    #[cfg(test)]
+    record_oracle: bool,
 }
 /// A cloneable committed ledger is the only snapshot exposed; neither the raw
 /// database nor mutable local reservation state can escape the serialized writer.
 pub struct DurableWriter {
     inner: Mutex<Inner>,
     crypto: Arc<NativeCrypto>,
-    verification: VerificationGate,
+    metrics: Arc<PerformanceMetrics>,
     resources: WriterResourceLimits,
+}
+struct WriterGuard<'a> {
+    // Drop the hold span while the mutex is still held.
+    _hold: Span<'a>,
+    inner: MutexGuard<'a, Inner>,
+}
+impl std::ops::Deref for WriterGuard<'_> {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.inner
+    }
+}
+impl std::ops::DerefMut for WriterGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Inner {
+        &mut self.inner
+    }
 }
 fn facts(p: &VerifiedPayment) -> PaymentFacts {
     PaymentFacts {
@@ -318,7 +345,19 @@ fn counter_records(s: &State) -> Vec<Record> {
         ),
     ]
 }
-fn ledger_records(s: &State, previous: Option<&Ledger>) -> Result<Vec<Record>, StoreError> {
+#[cfg(test)]
+fn ledger_records_reference(
+    s: &State,
+    previous: Option<&Ledger>,
+) -> Result<Vec<Record>, StoreError> {
+    ledger_records_reference_counted(s, previous, None)
+}
+#[cfg(test)]
+fn ledger_records_reference_counted(
+    s: &State,
+    previous: Option<&Ledger>,
+    metrics: Option<&PerformanceMetrics>,
+) -> Result<Vec<Record>, StoreError> {
     let l = &s.ledger;
     let mut head = vec![1];
     head.extend(l.height().to_le_bytes());
@@ -339,15 +378,24 @@ fn ledger_records(s: &State, previous: Option<&Ledger>) -> Result<Vec<Record>, S
         .enumerate()
         .skip(previous.map_or(0, |p| p.commitments().len()))
     {
+        if let Some(metrics) = metrics {
+            metrics.increment(Counter::LedgerKeysVisited);
+        }
         out.push(Record::new("commitments", (i as u64).to_be_bytes(), *c));
     }
     for (nf, tx) in l.spends() {
+        if let Some(metrics) = metrics {
+            metrics.increment(Counter::LedgerKeysVisited);
+        }
         if previous.is_some_and(|p| p.spends().contains_key(nf)) {
             continue;
         }
         out.push(Record::new("checkpoint_spends", *nf, *tx));
     }
     for (tx, (h, i)) in l.applied() {
+        if let Some(metrics) = metrics {
+            metrics.increment(Counter::LedgerKeysVisited);
+        }
         if previous.is_some_and(|p| p.applied().contains_key(tx)) {
             continue;
         }
@@ -361,6 +409,9 @@ fn ledger_records(s: &State, previous: Option<&Ledger>) -> Result<Vec<Record>, S
         .enumerate()
         .skip(previous.map_or(0, |p| p.accepted_roots().len()))
     {
+        if let Some(metrics) = metrics {
+            metrics.increment(Counter::LedgerKeysVisited);
+        }
         let mut versioned = vec![1];
         versioned.extend(root);
         versioned.extend(l.tree_size().to_le_bytes());
@@ -371,12 +422,166 @@ fn ledger_records(s: &State, previous: Option<&Ledger>) -> Result<Vec<Record>, S
         ));
     }
     for (nf, tx) in s.local.certified_owner() {
+        if let Some(metrics) = metrics {
+            metrics.increment(Counter::LedgerKeysVisited);
+        }
         if !l.spends().contains_key(nf) || previous.is_some_and(|p| p.spends().contains_key(nf)) {
             continue;
         }
         out.push(Record::new("certified_owner", *nf, *tx));
     }
+    if let Some(metrics) = metrics {
+        metrics.add(Counter::LedgerRecordsEmitted, out.len() as u64);
+    }
     Ok(out)
+}
+fn ledger_head_records(l: &Ledger) -> Vec<Record> {
+    let mut head = vec![1];
+    head.extend(l.height().to_le_bytes());
+    head.extend(l.state_hash());
+    head.extend(l.root());
+    head.extend(l.tree_size().to_le_bytes());
+    head.extend(l.history());
+    head.extend(l.issued().to_le_bytes());
+    head.extend(l.burned().to_le_bytes());
+    vec![
+        Record::new("tree_state", b"head", head),
+        Record::new("meta", b"committed_height", l.height().to_le_bytes()),
+        Record::new("meta", b"committed_hash", l.state_hash()),
+    ]
+}
+fn root_record(index: usize, root: Id, tree_size: u64) -> Record {
+    let mut value = vec![1];
+    value.extend(root);
+    value.extend(tree_size.to_le_bytes());
+    Record::new("tree_state", (index as u64).to_be_bytes(), value)
+}
+fn applied_record(tx: Id, height: u64, index: u32) -> Record {
+    let mut value = height.to_le_bytes().to_vec();
+    value.extend(index.to_le_bytes());
+    Record::new("checkpoint_tx", tx, value)
+}
+fn ledger_records(
+    s: &State,
+    delta: Option<&CheckpointDelta>,
+    _previous: Option<&Ledger>,
+    metrics: Option<&PerformanceMetrics>,
+) -> Result<Vec<Record>, StoreError> {
+    #[cfg(test)]
+    if s.reference_records {
+        return ledger_records_reference(s, _previous);
+    }
+    let l = &s.ledger;
+    let mut out = ledger_head_records(l);
+    if let Some(delta) = delta {
+        for (offset, commitment) in delta.commitments().iter().enumerate() {
+            if let Some(metrics) = metrics {
+                metrics.increment(Counter::LedgerKeysVisited);
+            }
+            let position = delta
+                .first_commitment_position()
+                .checked_add(offset as u64)
+                .ok_or(StoreError::Limit)?;
+            out.push(Record::new(
+                "commitments",
+                position.to_be_bytes(),
+                *commitment,
+            ));
+        }
+        for (nf, tx) in delta.spends() {
+            if let Some(metrics) = metrics {
+                metrics.increment(Counter::LedgerKeysVisited);
+            }
+            out.push(Record::new("checkpoint_spends", *nf, *tx));
+        }
+        for (tx, (height, index)) in delta.applied() {
+            if let Some(metrics) = metrics {
+                metrics.increment(Counter::LedgerKeysVisited);
+            }
+            out.push(applied_record(*tx, *height, *index));
+        }
+        if let Some(metrics) = metrics {
+            metrics.increment(Counter::LedgerKeysVisited);
+        }
+        out.push(root_record(
+            delta.root_history_index(),
+            delta.root(),
+            l.tree_size(),
+        ));
+        for (nf, _) in delta.spends() {
+            if let Some(metrics) = metrics {
+                metrics.increment(Counter::LedgerKeysVisited);
+            }
+            // An existing contradictory owner is retained by LocalState and
+            // cannot be replaced by the new public checkpoint spend owner.
+            if let Some(owner) = s.local.certified_owner().get(nf) {
+                out.push(Record::new("certified_owner", *nf, *owner));
+            }
+        }
+    } else {
+        // Initial population is an explicit bulk export, not a per-block path.
+        for (position, commitment) in l.commitments().iter().enumerate() {
+            if let Some(metrics) = metrics {
+                metrics.increment(Counter::LedgerKeysVisited);
+            }
+            out.push(Record::new(
+                "commitments",
+                (position as u64).to_be_bytes(),
+                *commitment,
+            ));
+        }
+        for (nf, tx) in l.spends() {
+            if let Some(metrics) = metrics {
+                metrics.increment(Counter::LedgerKeysVisited);
+            }
+            out.push(Record::new("checkpoint_spends", *nf, *tx));
+        }
+        for (tx, (height, index)) in l.applied() {
+            if let Some(metrics) = metrics {
+                metrics.increment(Counter::LedgerKeysVisited);
+            }
+            out.push(applied_record(*tx, *height, *index));
+        }
+        for (index, root) in l.accepted_roots().iter().enumerate() {
+            if let Some(metrics) = metrics {
+                metrics.increment(Counter::LedgerKeysVisited);
+            }
+            out.push(root_record(index, *root, l.tree_size()));
+        }
+        for (nf, owner) in s.local.certified_owner() {
+            if let Some(metrics) = metrics {
+                metrics.increment(Counter::LedgerKeysVisited);
+            }
+            if l.spends().contains_key(nf) {
+                out.push(Record::new("certified_owner", *nf, *owner));
+            }
+        }
+    }
+    if let Some(metrics) = metrics {
+        metrics.add(Counter::LedgerRecordsEmitted, out.len() as u64);
+    }
+    Ok(out)
+}
+#[cfg(test)]
+fn assert_record_equivalence(records: &[Record], reference: &[Record], seq: u64, previous: Id) {
+    assert!(records == reference, "ordered durable records differ");
+    let actual_bytes = codec::encode_records(records).unwrap();
+    let reference_bytes = codec::encode_records(reference).unwrap();
+    assert!(
+        actual_bytes == reference_bytes,
+        "durable record bytes differ"
+    );
+    assert_eq!(
+        codec::digest(
+            b"CEC-GUARD-EVENT-1",
+            &[&seq.to_le_bytes(), &previous, &actual_bytes]
+        ),
+        codec::digest(
+            b"CEC-GUARD-EVENT-1",
+            &[&seq.to_le_bytes(), &previous, &reference_bytes]
+        ),
+        "guard digest inputs differ",
+    );
 }
 fn initialization(genesis: &Ledger, signer: u32, nonce: Id) -> Result<Vec<u8>, StoreError> {
     let mut b = vec![1];
@@ -418,14 +623,53 @@ impl State {
             ledger: Arc::new(genesis),
             local,
             signer,
-            initialization,
-            intents: BTreeSet::new(),
-            votes: BTreeMap::new(),
-            outbox: BTreeMap::new(),
-            staged: BTreeMap::new(),
-            checkpoints: BTreeMap::new(),
+            initialization: Arc::new(initialization),
+            intents: OrdSet::new(),
+            votes: OrdMap::new(),
+            outbox: OrdMap::new(),
+            staged: OrdMap::new(),
+            checkpoints: OrdMap::new(),
+            unsigned_intents: OrdSet::new(),
+            pending_outbox: OrdSet::new(),
+            pending_intent_count: 0,
+            #[cfg(test)]
+            reference_records: false,
             integrity_halt: false,
         })
+    }
+    fn add_intent(&mut self, key: (Phase, Id)) -> Result<(), StoreError> {
+        if !self.intents.contains(&key) {
+            self.pending_intent_count = self
+                .pending_intent_count
+                .checked_add(1)
+                .ok_or(StoreError::Limit)?;
+            self.intents.insert(key);
+            self.unsigned_intents.insert(key);
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    fn assert_derived_indexes(&self) {
+        let expected_unsigned = self
+            .intents
+            .iter()
+            .filter(|key| !self.votes.contains_key(key))
+            .copied()
+            .collect::<OrdSet<_>>();
+        let expected_pending = self
+            .outbox
+            .iter()
+            .filter(|(_, vote)| !vote.delivered)
+            .map(|(id, _)| *id)
+            .collect::<OrdSet<_>>();
+        let expected_count = self
+            .intents
+            .iter()
+            .filter(|key| self.votes.get(key).is_none_or(|vote| !vote.delivered))
+            .count();
+        assert_eq!(self.unsigned_intents, expected_unsigned);
+        assert_eq!(self.pending_outbox, expected_pending);
+        assert_eq!(self.pending_intent_count, expected_count);
     }
     fn require_fast_path(&self) -> Result<(), StoreError> {
         if self.ledger.descriptor().mode() != Mode::Cec {
@@ -442,6 +686,7 @@ impl State {
         event: &Event,
         seq: u64,
         validated: Option<&Validated>,
+        metrics: Option<&PerformanceMetrics>,
     ) -> Result<(Vec<Record>, Option<Outcome>), StoreError> {
         let replay_validation;
         let checked = if let Some(v) = validated {
@@ -463,7 +708,7 @@ impl State {
         let mut outcome = None;
         match event {
             Event::Initialize(b) => {
-                if seq != 1 || *b != self.initialization {
+                if seq != 1 || b != self.initialization.as_ref() {
                     return Err(StoreError::Integrity);
                 }
                 records.push(Record::new("meta", b"initialization", b.clone()));
@@ -475,7 +720,7 @@ impl State {
                     Record::new("meta", b"genesis", self.ledger.genesis_hash()),
                     Record::new("meta", b"signer", self.signer.to_le_bytes()),
                 ]);
-                records.extend(ledger_records(self, None)?);
+                records.extend(ledger_records(self, None, None, metrics)?);
                 records.extend(counter_records(self));
             }
             Event::Reserve(raw) => {
@@ -486,7 +731,7 @@ impl State {
                 let tx = *payment.tx_id();
                 let result = self.local.reserve(facts(payment))?;
                 if matches!(result, Outcome::NewIntent | Outcome::ExistingIntent) {
-                    self.intents.insert((Phase::Reserve, tx));
+                    self.add_intent((Phase::Reserve, tx))?;
                     records.push(Record::new("tx", tx, raw.clone()));
                     for nf in payment.nullifiers() {
                         records.push(Record::new("reserve_history", *nf, tx));
@@ -517,7 +762,7 @@ impl State {
                 if result == Outcome::SafetyHalt {
                     records.push(evidence_record(event)?);
                 } else if matches!(result, Outcome::NewIntent | Outcome::ExistingIntent) {
-                    self.intents.insert((Phase::Publish, tx));
+                    self.add_intent((Phase::Publish, tx))?;
                     for nf in p.nullifiers() {
                         records.push(Record::new("certified_owner", *nf, tx));
                     }
@@ -596,9 +841,18 @@ impl State {
                 ));
                 self.votes.insert((vote.phase, vote.tx), pending.clone());
                 self.outbox.insert(seq, pending);
+                self.unsigned_intents.remove(&(vote.phase, vote.tx));
+                self.pending_outbox.insert(seq);
             }
             Event::Delivered(id) => {
                 let v = self.outbox.get_mut(id).ok_or(StoreError::NotFound)?;
+                if !v.delivered {
+                    self.pending_intent_count = self
+                        .pending_intent_count
+                        .checked_sub(1)
+                        .ok_or(StoreError::Integrity)?;
+                    self.pending_outbox.remove(id);
+                }
                 v.delivered = true;
                 self.votes.insert((v.vote.phase, v.vote.tx), v.clone());
                 records.push(Record::new("outbox", id.to_be_bytes(), outbox_value(v)));
@@ -632,7 +886,7 @@ impl State {
                 }
                 self.checkpoints.insert(
                     *height,
-                    CheckpointRecord {
+                    Arc::new(CheckpointRecord {
                         height: *height,
                         input_hash: *input_hash,
                         previous_hash: *previous_hash,
@@ -643,9 +897,9 @@ impl State {
                         engine_block_hash: *engine_block_hash,
                         entries: entries.clone(),
                         committed: false,
-                    },
+                    }),
                 );
-                self.staged.insert(*height, prepared);
+                self.staged.insert(*height, Arc::new(prepared));
                 records.push(Record::new(
                     "prepared",
                     height.to_be_bytes(),
@@ -665,6 +919,7 @@ impl State {
                     .checkpoints
                     .get_mut(height)
                     .ok_or(StoreError::Integrity)?;
+                let record = Arc::make_mut(record);
                 record.committed = true;
                 let mut encoded = stage_event(record).encode()?;
                 encoded.push(1);
@@ -697,7 +952,16 @@ impl State {
                         ));
                     }
                 }
-                records.extend(ledger_records(self, Some(&previous))?);
+                let ledger_delta_records =
+                    ledger_records(self, Some(prepared.delta()), Some(&previous), metrics)?;
+                #[cfg(test)]
+                assert_record_equivalence(
+                    &ledger_delta_records,
+                    &ledger_records_reference(self, Some(&previous))?,
+                    seq,
+                    [0; 32],
+                );
+                records.extend(ledger_delta_records);
                 records.extend(counter_records(self));
                 if self.local.halted() {
                     records.push(evidence_record(event)?);
@@ -796,14 +1060,15 @@ fn check_initialization(
         .or(guard.pending.as_ref())
         .ok_or(StoreError::HistoryUnavailable)?;
     if first.seq != 1
-        || !matches!(batch_event(first)?, Event::Initialize(ref bytes) if *bytes == state.initialization)
+        || !matches!(batch_event(first)?, Event::Initialize(ref bytes) if bytes == state.initialization.as_ref())
     {
         return Err(StoreError::HistoryUnavailable);
     }
     let (expected, _) = state.clone().apply(
         crypto,
-        &Event::Initialize(state.initialization.clone()),
+        &Event::Initialize(state.initialization.as_ref().clone()),
         1,
+        None,
         None,
     )?;
     if first.records != expected {
@@ -857,12 +1122,7 @@ fn recover(store: &mut Store, guard: &mut Guard) -> Result<(), StoreError> {
 }
 impl Inner {
     fn check_new_intent(&self) -> Result<(), StoreError> {
-        let pending = self
-            .state
-            .intents
-            .iter()
-            .filter(|key| self.state.votes.get(key).is_none_or(|v| !v.delivered))
-            .count();
+        let pending = self.state.pending_intent_count;
         if self.guard.len()? >= self.resources.max_journal_bytes
             || pending >= self.resources.max_pending_votes
         {
@@ -904,13 +1164,29 @@ impl Inner {
         if self.failed {
             return Err(StoreError::SigningHalted);
         }
+        let metrics = Arc::clone(&self.metrics);
+        metrics.increment(Counter::PersistStateCloneCalls);
         let mut next = self.state.clone();
         let seq = self
             .guard
             .committed_seq
             .checked_add(1)
             .ok_or(StoreError::Limit)?;
-        let (records, outcome) = next.apply(crypto, &event, seq, validated)?;
+        let (records, outcome) = {
+            let _span = metrics.span(Timing::RecordGeneration);
+            next.apply(crypto, &event, seq, validated, Some(&metrics))?
+        };
+        #[cfg(test)]
+        if self.record_oracle {
+            let mut reference = self.state.clone();
+            reference.reference_records = true;
+            let (reference_records, reference_outcome) =
+                reference.apply(crypto, &event, seq, validated, None)?;
+            assert_eq!(outcome, reference_outcome);
+            assert_record_equivalence(&records, &reference_records, seq, self.guard.committed_hash);
+            next.assert_derived_indexes();
+            reference.assert_derived_indexes();
+        }
         // Native workers may complete in any order. Resource admission is
         // rechecked under the same writer lock as all input conflicts.
         if next.intents.len() > self.state.intents.len() {
@@ -920,14 +1196,23 @@ impl Inner {
         let result = (|| {
             #[cfg(test)]
             self.hit(crate::tests::Point::BeforePrepare)?;
-            let batch = self.guard.prepare(&records)?;
+            let batch = {
+                let _span = metrics.span(Timing::GuardPrepare);
+                self.guard.prepare(&records)?
+            };
             #[cfg(test)]
             self.hit(crate::tests::Point::AfterPrepare)?;
-            self.store
-                .write_records(&batch.records, batch.seq, batch.hash)?;
+            {
+                let _span = metrics.span(Timing::DatabaseWrite);
+                self.store
+                    .write_records(&batch.records, batch.seq, batch.hash)?;
+            }
             #[cfg(test)]
             self.hit(crate::tests::Point::AfterDatabase)?;
-            self.guard.commit()?;
+            {
+                let _span = metrics.span(Timing::GuardCommit);
+                self.guard.commit()?;
+            }
             #[cfg(test)]
             self.hit(crate::tests::Point::AfterCommit)?;
             Ok::<(), StoreError>(())
@@ -936,6 +1221,7 @@ impl Inner {
             self.failed = true;
             return Err(e);
         }
+        metrics.add(Counter::DurableRecordsEmitted, records.len() as u64);
         self.state = next;
         Ok(outcome)
     }
@@ -1038,6 +1324,10 @@ impl DurableWriter {
         self.finish_reserve(validated)
     }
     #[cfg(test)]
+    pub(crate) fn enable_record_oracle(&self) {
+        self.inner.lock().unwrap().record_oracle = true;
+    }
+    #[cfg(test)]
     pub(crate) fn inject(&self, fault: crate::tests::Fault) {
         self.inner.lock().unwrap().fault = Some(fault);
     }
@@ -1063,14 +1353,16 @@ impl DurableWriter {
         resources: WriterResourceLimits,
     ) -> Result<Self, StoreError> {
         resources.check()?;
+        let metrics = Arc::new(PerformanceMetrics::from_env());
         let (database, directory) = normalized_paths(&config)?;
         if database.exists() || directory != identity.directory.canonicalize()? {
             return Err(StoreError::Exists);
         }
-        let crypto = Arc::new(NativeCrypto::checked_with_profile(
-            profile,
-            &genesis.context().profile,
-        )?);
+        let mut checked_crypto =
+            NativeCrypto::checked_with_profile(profile, &genesis.context().profile)?;
+        checked_crypto
+            .configure_verification(resources.proof_workers, resources.queued_verifications)?;
+        let crypto = Arc::new(checked_crypto);
         let key = load_key(&directory)?;
         let (mut guard, state) =
             Guard::open_checked(&directory.join("cec-continuity.bin"), |guard| {
@@ -1085,10 +1377,28 @@ impl DurableWriter {
         let mut initialized = state.clone();
         let (records, _) = initialized.apply(
             &crypto,
-            &Event::Initialize(state.initialization.clone()),
+            &Event::Initialize(state.initialization.as_ref().clone()),
             1,
             None,
+            None,
         )?;
+        #[cfg(test)]
+        {
+            // Compare the complete initial batch before the real durable
+            // prepare, with its actual sequence and continuity predecessor.
+            let mut reference = state.clone();
+            reference.reference_records = true;
+            let (reference_records, _) = reference.apply(
+                &crypto,
+                &Event::Initialize(state.initialization.as_ref().clone()),
+                1,
+                None,
+                None,
+            )?;
+            assert_record_equivalence(&records, &reference_records, 1, guard.committed_hash);
+            initialized.assert_derived_indexes();
+            reference.assert_derived_indexes();
+        }
         // Bind the key before creating a database. Recovery may finish only this
         // exact interrupted initialization; it cannot reset an already-used key.
         let batch = guard.prepare(&records)?;
@@ -1101,13 +1411,16 @@ impl DurableWriter {
                 guard,
                 key,
                 state: initialized,
+                metrics: Arc::clone(&metrics),
                 failed: false,
                 resources,
                 #[cfg(test)]
                 fault: None,
+                #[cfg(test)]
+                record_oracle: false,
             }),
             crypto,
-            verification: VerificationGate::new(resources)?,
+            metrics,
             resources,
         })
     }
@@ -1125,11 +1438,13 @@ impl DurableWriter {
         resources: WriterResourceLimits,
     ) -> Result<Self, StoreError> {
         resources.check()?;
+        let metrics = Arc::new(PerformanceMetrics::from_env());
         let (database, directory) = normalized_paths(&config)?;
-        let crypto = Arc::new(NativeCrypto::checked_with_profile(
-            profile,
-            &genesis.context().profile,
-        )?);
+        let mut checked_crypto =
+            NativeCrypto::checked_with_profile(profile, &genesis.context().profile)?;
+        checked_crypto
+            .configure_verification(resources.proof_workers, resources.queued_verifications)?;
+        let crypto = Arc::new(checked_crypto);
         let key = load_key(&directory)?;
         let (mut guard, mut state) =
             Guard::open_checked(&directory.join("cec-continuity.bin"), |guard| {
@@ -1150,7 +1465,7 @@ impl DurableWriter {
                 .pending
                 .as_ref()
                 .ok_or(StoreError::HistoryUnavailable)?;
-            if !matches!(batch_event(pending)?,Event::Initialize(ref b) if *b==state.initialization)
+            if !matches!(batch_event(pending)?,Event::Initialize(ref b) if b==state.initialization.as_ref())
             {
                 return Err(StoreError::HistoryUnavailable);
             }
@@ -1159,7 +1474,7 @@ impl DurableWriter {
         recover(&mut store, &mut guard)?;
         for batch in &guard.batches {
             let event = batch_event(batch)?;
-            let (records, _) = state.apply(&crypto, &event, batch.seq, None)?;
+            let (records, _) = state.apply(&crypto, &event, batch.seq, None, None)?;
             if records != batch.records {
                 return Err(StoreError::Integrity);
             }
@@ -1170,21 +1485,37 @@ impl DurableWriter {
                 guard,
                 key,
                 state,
+                metrics: Arc::clone(&metrics),
                 failed: false,
                 resources,
                 #[cfg(test)]
                 fault: None,
+                #[cfg(test)]
+                record_oracle: false,
             }),
             crypto,
-            verification: VerificationGate::new(resources)?,
+            metrics,
             resources,
         })
     }
-    fn lock(&self) -> Result<MutexGuard<'_, Inner>, StoreError> {
-        self.inner.lock().map_err(|_| StoreError::SigningHalted)
+    fn lock(&self) -> Result<WriterGuard<'_>, StoreError> {
+        let wait = self.metrics.span(Timing::LockWait);
+        let inner = self.inner.lock().map_err(|_| StoreError::SigningHalted)?;
+        drop(wait);
+        Ok(WriterGuard {
+            _hold: self.metrics.span(Timing::LockHold),
+            inner,
+        })
+    }
+    pub fn performance_metrics(&self) -> serde_json::Value {
+        self.metrics.as_json()
     }
     pub fn snapshot(&self) -> Result<Ledger, StoreError> {
+        self.metrics.increment(Counter::SnapshotCalls);
         Ok(self.lock()?.state.ledger.as_ref().clone())
+    }
+    pub fn crypto(&self) -> Arc<NativeCrypto> {
+        Arc::clone(&self.crypto)
     }
     pub fn signer_index(&self) -> Result<u32, StoreError> {
         Ok(self.lock()?.state.signer)
@@ -1192,6 +1523,8 @@ impl DurableWriter {
     pub fn public_key(&self) -> Result<Id, StoreError> {
         Ok(self.lock()?.guard.public_key)
     }
+    /// Explicit full-history export. Live membership checks use the committed
+    /// ledger index instead of materializing this vector.
     pub fn accepted_roots(&self) -> Result<Vec<Id>, StoreError> {
         Ok(self.lock()?.state.ledger.accepted_roots().to_vec())
     }
@@ -1240,7 +1573,8 @@ impl DurableWriter {
         self.status_locked(&g)
     }
     fn status_locked(&self, g: &Inner) -> Result<WriterStatus, StoreError> {
-        let (active_verifications, queued_verifications) = self.verification.stats()?;
+        let stats = self.crypto.verification_stats();
+        let (active_verifications, queued_verifications) = (stats.active, stats.queued);
         Ok(WriterStatus {
             reserve_count: g.state.local.reserve_count(),
             reserve_budget: g.state.local.budget(),
@@ -1262,7 +1596,10 @@ impl DurableWriter {
         } else if ledger.descriptor().mode() != Mode::Cec {
             PaymentBacklogSnapshot::not_applicable()
         } else {
-            PaymentBacklogSnapshot::from_census(g.store.payment_backlog(ledger.applied()))
+            PaymentBacklogSnapshot::from_census(
+                g.store
+                    .payment_backlog(|id| ledger.applied().contains_key(id)),
+            )
         };
         Ok(WriterHealthSnapshot {
             head: CommittedHead {
@@ -1283,9 +1620,8 @@ impl DurableWriter {
         self.lock()?.store.storage_metrics()
     }
     fn prevalidate(&self, event: &Event) -> Result<Validated, StoreError> {
-        let _permit = self.verification.acquire()?;
         let snapshot = self.snapshot()?;
-        Validated::new(&snapshot, &self.crypto, event)
+        Validated::admission(&snapshot, &self.crypto, event)
     }
     fn check_request_size(&self, payment: usize, extra: usize) -> Result<(), StoreError> {
         let g = self.lock()?;
@@ -1362,12 +1698,11 @@ impl DurableWriter {
         if g.failed {
             return Err(StoreError::SigningHalted);
         }
-        Ok(g.state
-            .outbox
-            .values()
-            .filter(|v| !v.delivered)
-            .cloned()
-            .collect())
+        g.state
+            .pending_outbox
+            .iter()
+            .map(|id| g.state.outbox.get(id).cloned().ok_or(StoreError::Integrity))
+            .collect()
     }
     /// Recover durable unsigned intents after a crash. Each returned vote has
     /// itself passed the complete WAL+sync+external-commit path.
@@ -1376,22 +1711,15 @@ impl DurableWriter {
         if g.failed || g.state.integrity_halt || g.state.local.halted() {
             return Err(StoreError::SigningHalted);
         }
-        let todo = g
-            .state
-            .intents
-            .iter()
-            .filter(|key| !g.state.votes.contains_key(key))
-            .copied()
-            .collect::<Vec<_>>();
+        let todo = g.state.unsigned_intents.iter().copied().collect::<Vec<_>>();
         for (phase, tx) in todo {
             g.sign(&self.crypto, phase, tx)?;
         }
-        Ok(g.state
-            .outbox
-            .values()
-            .filter(|v| !v.delivered)
-            .cloned()
-            .collect())
+        g.state
+            .pending_outbox
+            .iter()
+            .map(|id| g.state.outbox.get(id).cloned().ok_or(StoreError::Integrity))
+            .collect()
     }
     pub fn mark_delivered(&self, id: u64) -> Result<(), StoreError> {
         let mut g = self.lock()?;
@@ -1411,13 +1739,14 @@ impl DurableWriter {
         prepared: PreparedCheckpoint,
         engine_block_hash: Id,
     ) -> Result<CheckpointRecord, StoreError> {
+        self.metrics.increment(Counter::StageCalls);
         let proposed = record_for(&prepared, engine_block_hash);
         let mut g = self.lock()?;
         if let Some(old) = g.state.checkpoints.get(&proposed.height).cloned() {
-            let mut compare = old.clone();
+            let mut compare = old.as_ref().clone();
             compare.committed = false;
             if compare == proposed {
-                return Ok(old);
+                return Ok(old.as_ref().clone());
             }
             g.replay_halt(&self.crypto, stage_event(&proposed).encode()?)?;
             unreachable!();
@@ -1450,10 +1779,7 @@ impl DurableWriter {
             self.lock()?.replay_halt(&self.crypto, evidence)?;
             unreachable!();
         }
-        let prepared = {
-            let _permit = self.verification.acquire()?;
-            self.snapshot()?.prepare(&self.crypto, height, entries)?
-        };
+        let prepared = self.snapshot()?.prepare(&self.crypto, height, entries)?;
         self.stage_checkpoint(prepared, engine_block_hash)
     }
     pub fn commit_checkpoint(
@@ -1461,6 +1787,7 @@ impl DurableWriter {
         height: u64,
         input_hash: Id,
     ) -> Result<CommittedHead, StoreError> {
+        self.metrics.increment(Counter::CommitCalls);
         let mut g = self.lock()?;
         let old = g
             .state
@@ -1488,7 +1815,12 @@ impl DurableWriter {
         })
     }
     pub fn checkpoint_record(&self, height: u64) -> Result<Option<CheckpointRecord>, StoreError> {
-        Ok(self.lock()?.state.checkpoints.get(&height).cloned())
+        Ok(self
+            .lock()?
+            .state
+            .checkpoints
+            .get(&height)
+            .map(|record| record.as_ref().clone()))
     }
     /// Bounded read of immutable persisted artifacts; no mutable handle escapes.
     pub fn artifact(&self, family: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
@@ -1660,3 +1992,226 @@ impl DurableWriter {
 #[cfg(test)]
 #[path = "backlog_tests.rs"]
 mod backlog_tests;
+
+#[cfg(test)]
+mod record_scaling_tests {
+    use super::*;
+    use std::{fs, path::Path, time::Instant};
+
+    fn public_fixture(root: &Path, name: &str, maximum: u64) -> Vec<u8> {
+        let path = root.join(name);
+        let metadata = fs::symlink_metadata(&path).expect("public record fixture is required");
+        assert!(
+            metadata.is_file() && metadata.len() <= maximum,
+            "public record fixture bounds"
+        );
+        let bytes = fs::read(path).expect("read public record fixture");
+        assert!(
+            bytes.len() as u64 <= maximum,
+            "public record fixture bounds"
+        );
+        bytes
+    }
+    fn synthetic_facts(index: u64) -> PaymentFacts {
+        let index = index.to_le_bytes();
+        PaymentFacts {
+            tx: codec::digest(b"CEC-P1-SYNTHETIC-PRIVATE-TX", &[&index]),
+            nullifiers: [
+                codec::digest(b"CEC-P1-SYNTHETIC-PRIVATE-NF-0", &[&index]),
+                codec::digest(b"CEC-P1-SYNTHETIC-PRIVATE-NF-1", &[&index]),
+            ],
+        }
+    }
+    fn measured_records(
+        state: &State,
+        previous: &Ledger,
+        prepared: &PreparedCheckpoint,
+        label: &str,
+        history: u64,
+    ) {
+        const REPETITIONS: u64 = 16;
+        let reference_metrics = PerformanceMetrics::enabled_for_test();
+        let candidate_metrics = PerformanceMetrics::enabled_for_test();
+        let mut reference_ns = 0u128;
+        let mut candidate_ns = 0u128;
+        let mut emitted = None;
+        for repetition in 0..REPETITIONS {
+            // Alternate order to avoid always granting one path the first pass.
+            let reference_call = || {
+                let started = Instant::now();
+                let records = ledger_records_reference_counted(
+                    state,
+                    Some(previous),
+                    Some(&reference_metrics),
+                )
+                .unwrap();
+                (records, started.elapsed().as_nanos())
+            };
+            let candidate_call = || {
+                let started = Instant::now();
+                let records = ledger_records(
+                    state,
+                    Some(prepared.delta()),
+                    Some(previous),
+                    Some(&candidate_metrics),
+                )
+                .unwrap();
+                (records, started.elapsed().as_nanos())
+            };
+            let ((reference, reference_time), (candidate, candidate_time)) = if repetition % 2 == 0
+            {
+                let reference = reference_call();
+                let candidate = candidate_call();
+                (reference, candidate)
+            } else {
+                let candidate = candidate_call();
+                let reference = reference_call();
+                (reference, candidate)
+            };
+            reference_ns += reference_time;
+            candidate_ns += candidate_time;
+            // Full output checks are outside the measured generation brackets.
+            assert_record_equivalence(&candidate, &reference, repetition + 1, [0x61; 32]);
+            if let Some(previous_emitted) = emitted {
+                assert_eq!(candidate.len(), previous_emitted);
+            }
+            emitted = Some(candidate.len());
+        }
+        let reference_metrics = reference_metrics.as_json();
+        let reference_visits = reference_metrics["counters"]["ledger_keys_visited"]
+            .as_u64()
+            .unwrap();
+        let reference_records = reference_metrics["counters"]["ledger_records_emitted"]
+            .as_u64()
+            .unwrap();
+        let metrics = candidate_metrics.as_json();
+        let candidate_visits = metrics["counters"]["ledger_keys_visited"].as_u64().unwrap();
+        let candidate_records = metrics["counters"]["ledger_records_emitted"]
+            .as_u64()
+            .unwrap();
+        let records_per_call = emitted.unwrap() as u64;
+        assert_eq!(candidate_records, REPETITIONS * records_per_call);
+        assert_eq!(reference_records, candidate_records);
+        assert_eq!(
+            candidate_visits, REPETITIONS,
+            "an empty checkpoint visits its one appended root key"
+        );
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": "cec-p1-record-generation-component-v1",
+                "population": label, "empty_checkpoint_history": history,
+                "retained_root_rows": previous.accepted_roots().len(),
+                "public_spend_rows": previous.spends().len(),
+                "public_applied_rows": previous.applied().len(),
+                "local_certified_owner_rows": state.local.certified_owner().len(),
+                "repetitions": REPETITIONS,
+                "reference_loop_keys_visited": reference_visits,
+                "candidate_delta_keys_visited": candidate_visits,
+                "records_emitted_per_call": records_per_call,
+                "reference_generation_total_ns": reference_ns,
+                "candidate_generation_total_ns": candidate_ns,
+                "ordered_records_and_codec_and_guard_hash_equal": true,
+                "guard_hash_scope": "component ledger records with shared test sequence/previous digest; no continuity journal writes",
+                "reference_scope": "original full-scan logical record generator over candidate collection layout",
+                "visited_scope": "record-generation loop keys, excluding iterator skip internals and initial population",
+                "work_counter_instrumentation": "same opt-in atomic counters in both timed generators",
+                "timing_scope": "record generation only; excludes fixture verification, population, codec/hash comparison and database durability",
+            })
+        );
+    }
+
+    #[test]
+    #[ignore = "checked public genesis/payment fixture; release component scaling to 65536 empty checkpoints, no DB or proving"]
+    fn checked_public_record_generation_scaling() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/ledger-vectors");
+        let crypto = NativeCrypto::checked_new().expect("qualified active-profile artifacts");
+        let genesis = Ledger::initialize(
+            &crypto,
+            &public_fixture(&root, "network-descriptor.json", 1024 * 1024),
+            &public_fixture(&root, "genesis-metadata.json", 16 * 1024 * 1024),
+            &public_fixture(&root, "genesis-bundles.bin", 64 * 1024 * 1024),
+        )
+        .unwrap();
+        let signer = genesis.descriptor().roster().keys().next().unwrap();
+        let mut state = State::new(genesis, signer, [0x62; 32]).unwrap();
+        let prepared = state
+            .ledger
+            .prepare(
+                &crypto,
+                1,
+                &[public_fixture(
+                    &root,
+                    "checkpoint-entry.bin",
+                    16 * 1024 * 1024,
+                )],
+            )
+            .unwrap();
+        Arc::make_mut(&mut state.ledger)
+            .activate(&prepared)
+            .unwrap();
+        state
+            .local
+            .checkpoint(&prepared.payments().iter().map(facts).collect::<Vec<_>>())
+            .unwrap();
+        let public_after_payment = state.ledger.clone();
+        let mut synthetic = state.clone();
+        let mut populated_private_facts = 0u64;
+        let mut empty_height = 0u64;
+        for history in [64u64, 4_096, 65_536] {
+            while empty_height < history {
+                let empty = state
+                    .ledger
+                    .prepare(&crypto, state.ledger.height() + 1, &[])
+                    .unwrap();
+                Arc::make_mut(&mut state.ledger).activate(&empty).unwrap();
+                empty_height += 1;
+            }
+            let retained = state.ledger.clone();
+            let empty = retained
+                .prepare(&crypto, retained.height() + 1, &[])
+                .unwrap();
+            let mut candidate = state.clone();
+            Arc::make_mut(&mut candidate.ledger)
+                .activate(&empty)
+                .unwrap();
+            candidate.local.checkpoint(&[]).unwrap();
+            measured_records(
+                &candidate,
+                &retained,
+                &empty,
+                "checked_public_payment_and_empty_checkpoint_history",
+                history,
+            );
+
+            // This is only a collection/model population. These additional facts
+            // are not native-proof-checked payments or public chain history, and
+            // this State never signs, enters a DurableWriter, or writes a database.
+            let additions = (populated_private_facts..history)
+                .map(synthetic_facts)
+                .collect::<Vec<_>>();
+            for payment in &additions {
+                assert!(!state.ledger.applied().contains_key(&payment.tx));
+                assert!(
+                    payment
+                        .nullifiers
+                        .iter()
+                        .all(|nf| !state.ledger.spends().contains_key(nf))
+                );
+            }
+            synthetic.local.checkpoint(&additions).unwrap();
+            populated_private_facts = history;
+            synthetic.ledger = candidate.ledger.clone();
+            measured_records(
+                &synthetic,
+                &retained,
+                &empty,
+                "synthetic_private_checkpoint_facts_not_proof_checked_chain_history",
+                history,
+            );
+            assert_eq!(retained.height(), 1 + history);
+            assert_eq!(retained.root(), public_after_payment.root());
+            assert_eq!(public_after_payment.height(), 1);
+        }
+    }
+}

@@ -256,12 +256,45 @@ fn genuine_genesis_receipts_historical_roots_respend_and_replay() {
         let mut both = vec![e1.clone(), e2.clone()];
         both.sort_by_key(|e| base.entry_id(e).unwrap());
         let ordered = base.prepare(&crypto, 1, &both).unwrap();
+        let validated = base.validate_entries(&crypto, &both);
+        assert!(validated.iter().all(Result::is_ok));
+        for (checked, payment) in validated.into_iter().zip(ordered.payments()) {
+            assert_eq!(checked.unwrap().tx_id(), payment.tx_id());
+        }
+        let expected_commitments: Vec<_> = ordered
+            .payments()
+            .iter()
+            .flat_map(|payment| payment.commitments().iter().copied())
+            .collect();
+        assert_eq!(ordered.delta().commitments(), expected_commitments);
+        assert_eq!(
+            ordered.delta().first_commitment_position(),
+            base.tree_size()
+        );
+        assert_eq!(
+            ordered.delta().root_history_index(),
+            base.accepted_roots().len()
+        );
+        let mut expected_applied: Vec<_> = ordered
+            .payments()
+            .iter()
+            .enumerate()
+            .map(|(i, payment)| (*payment.tx_id(), (1, i as u32)))
+            .collect();
+        expected_applied.sort_by_key(|(tx, _)| *tx);
+        assert_eq!(ordered.delta().applied(), expected_applied);
         // This remains the genuine two-entry acceptance control, separate
         // from exact-limit passage to a deliberately malformed suffix.
         proposal_limit_boundaries(&crypto, &base, &e1);
         both.reverse();
         assert!(matches!(
             base.prepare(&crypto, 1, &both),
+            Err(LedgerError::Order)
+        ));
+        let mut reversed_with_late_malformed = both.clone();
+        reversed_with_late_malformed.push(vec![0]);
+        assert!(matches!(
+            base.prepare(&crypto, 1, &reversed_with_late_malformed),
             Err(LedgerError::Order)
         ));
         assert_eq!(ordered.tree_size(), 6);
@@ -367,5 +400,88 @@ fn genuine_genesis_receipts_historical_roots_respend_and_replay() {
             first.activate(&one).unwrap();
             std::fs::write(path.join("checkpoint-state.json"),serde_json::to_vec_pretty(&json!({"classification":"public native conformance vectors; synthetic validator identities; private wallet keys not exported; ledger verification only, no signed engine block", "config_hash_hex":hex::encode(base.context().config),"genesis_hash_hex":hex::encode(base.genesis_hash()),"tx_ids":[hex::encode(one.payments()[0].tx_id())],"genesis":snapshot(&base),"height_one":snapshot(&first)})).unwrap()).unwrap();
         }
+    }
+}
+
+#[test]
+#[ignore = "genuine distinct payments sharing a real nullifier; bounded worker and warm-cache regression"]
+fn distinct_valid_spends_conflict_after_parallel_checks_and_warm_cache() {
+    for workers in [1, 2, 4] {
+        let mut crypto = NativeCrypto::checked_new().unwrap();
+        crypto.configure_verification(workers, 64).unwrap();
+        let raw = descriptor(Mode::Cec);
+        let descriptor = NetworkDescriptor::parse(&raw).unwrap();
+        let sender = generate_spending_key();
+        let recipient = generate_spending_key();
+        let viewing = FullViewingKey::from(&sender);
+        let receiving = FullViewingKey::from(&recipient);
+        let genesis = generate_genesis(
+            &crypto,
+            &descriptor,
+            &[PaymentOutput::new(
+                viewing.address_at(0u32, Scope::External),
+                100,
+            )],
+        )
+        .unwrap();
+        let base = Ledger::initialize(&crypto, &raw, &genesis.metadata, &genesis.bundles).unwrap();
+        let note = base.genesis_entries()[0]
+            .trial_decrypt(&viewing.to_ivk(Scope::External))
+            .remove(0);
+        let mut entries = (1..=2u32)
+            .map(|index| {
+                let payment = crypto
+                    .build_payment(
+                        &base.payment_context(),
+                        &[SpendInput {
+                            spending_key: sender.clone(),
+                            note: note.note,
+                            path: base.tree().witness(note.action_index as u64).unwrap(),
+                        }],
+                        &[PaymentOutput::new(
+                            receiving.address_at(index, Scope::External),
+                            99,
+                        )],
+                        base.tree().root(),
+                    )
+                    .unwrap();
+                entry(&base, &payment, false)
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| base.entry_id(entry).unwrap());
+        let checked = base.validate_entries(&crypto, &entries);
+        let first = checked[0].as_ref().unwrap();
+        let second = checked[1].as_ref().unwrap();
+        assert_ne!(first.tx_id(), second.tx_id());
+        assert!(
+            first
+                .nullifiers()
+                .iter()
+                .any(|nf| second.nullifiers().contains(nf))
+        );
+        let before = crypto.verification_stats();
+        assert!(matches!(
+            base.prepare(&crypto, 1, &entries),
+            Err(LedgerError::Spent)
+        ));
+        assert_eq!(
+            crypto.verification_stats().proof_checks,
+            before.proof_checks
+        );
+        assert!(crypto.verification_stats().hits >= before.hits + 2);
+        assert_eq!(base.height(), 0);
+        assert_eq!(base.burned(), 0);
+        let prepared = base.prepare(&crypto, 1, &entries[..1]).unwrap();
+        let mut committed = base.clone();
+        committed.activate(&prepared).unwrap();
+        let after = crypto.verification_stats();
+        assert!(matches!(
+            committed.validate_entry(&crypto, &entries[1]),
+            Err(LedgerError::Spent)
+        ));
+        assert_eq!(crypto.verification_stats().proof_checks, after.proof_checks);
+        assert!(crypto.verification_stats().hits > after.hits);
+        assert_eq!(committed.burned(), 1);
+        println!("P1_DISTINCT_VALID_SHARED_NULLIFIER workers={workers} PASS");
     }
 }

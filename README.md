@@ -1,5 +1,7 @@
 # CEC-v0 local reference implementation
 
+The active P1 goal now requires exact Orchard 0.16.0. See the [owner-approved amendment](docs/p1-orchard-0.16.0-goal.md) for upstream key reuse, bounded same-level Merkle hashing, fresh profile qualification and the matched 0.16 reference/candidate comparison. Retained 0.15.5 results remain historical evidence.
+
 Experimental local implementation of the original [specification](../CEC-v0-Specification-Pack/README.md) plus the owner-authorized [Ironwood revision](../cec-support/decisions/IRONWOOD-V3-PROFILE-REVISION.md), under the [full-build contract](../IMPLEMENTATION_PROMPT.md). The existing goal remains P0–P6 and all required A0–A5 evidence. No real funds or public deployment.
 
 The active implementation uses **CEC-IRONWOOD-V3** with `BundleVersion::ironwood_v3()`, V3 notes, the derived PostNu6_3 circuit, ordinary flags7 and genesis flags6. **A0–A3 retain their accepted Ironwood scopes. A4 remains incomplete/BLOCKED; A5 remains incomplete/NOT_RUN.** The accepted ordinary lifecycle covers payment, recipient verification, change, witness update, re-spend, pending-wallet restoration, exact-byte retry, restart and signed replay. Later API, outage and independent supply-audit evidence retain their own source/run identities. [Current status and remaining work](../cec-support/reports/IMPLEMENTATION_STATUS.md).

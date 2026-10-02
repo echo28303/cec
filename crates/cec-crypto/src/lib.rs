@@ -2,6 +2,7 @@
 //! Wallet secrets are native objects and deliberately excluded from Debug and Serde.
 mod anchor_hint;
 mod timings;
+mod verification;
 pub use anchor_hint::{UnverifiedAnchorHint, unverified_anchor_hint};
 use incrementalmerkletree::{Hashable, Level};
 use nonempty::NonEmpty;
@@ -12,14 +13,20 @@ use orchard::{
     circuit::{ProvingKey, VerifyingKey},
     keys::SpendAuthorizingKey,
     note::{ExtractedNoteCommitment, Nullifier, TransmittedNoteCiphertext},
+    note_encryption::NoteBytesData,
     primitives::redpallas,
     tree::MerkleHashOrchard,
     value::{NoteValue, ValueCommitment},
 };
-use rand_core::{CryptoRng, OsRng, RngCore};
+use rand_core::{OsRng, RngCore as _};
+use rand_core_10::{CryptoRng, Rng, UnwrapErr};
 use sha2::{Digest, Sha256};
+use std::{sync::Arc, time::Instant};
 use thiserror::Error;
 pub use timings::{NativeBuildStage, NativeBuildTimings};
+use verification::{Lane, VerificationService};
+pub use verification::{RootMembership, VerificationStats};
+use zeroize::Zeroizing;
 
 pub use orchard::{
     Address, Note,
@@ -52,7 +59,7 @@ struct BundlePolicy {
     flags: Flags,
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum CryptoError {
     #[error("malformed or noncanonical native payment: {0}")]
     Malformed(&'static str),
@@ -72,6 +79,10 @@ pub enum CryptoError {
     MissingProfile,
     #[error("cryptographic profile, key fingerprint, or dependency lock mismatch")]
     ProfileMismatch,
+    #[error("local native verification capacity is busy")]
+    VerificationBusy,
+    #[error("local native verification execution failed")]
+    VerificationExecution,
     #[error("native builder rejected private input or output")]
     Build,
     #[error("commitment tree capacity exhausted")]
@@ -226,13 +237,22 @@ pub fn verify_profile_artifacts(
     Ok(id)
 }
 
+// Orchard 0.16 accepts rand_core 0.10 RNGs. This stateless adapter retains
+// operating-system entropy and the existing fail-closed panic on entropy failure.
+fn native_rng() -> UnwrapErr<rand_10::rngs::SysRng> {
+    UnwrapErr(rand_10::rngs::SysRng)
+}
+
 /// Secret key generation always uses OS entropy. Test fixtures may use native seed APIs explicitly.
 pub fn generate_spending_key() -> SpendingKey {
+    generate_spending_key_with(&mut OsRng)
+}
+fn generate_spending_key_with(rng: &mut impl rand_core::RngCore) -> SpendingKey {
     loop {
-        let mut b = [0; 32];
-        OsRng.fill_bytes(&mut b);
-        if let Some(k) = SpendingKey::from_bytes(b).into() {
-            return k;
+        let mut seed = Zeroizing::new([0; 32]);
+        rng.fill_bytes(seed.as_mut());
+        if let Some(key) = SpendingKey::from_bytes(*seed).into() {
+            return key;
         }
     }
 }
@@ -264,8 +284,8 @@ pub struct VerifiedPayment {
     commitments: [[u8; 32]; ACTIONS],
     anchor: [u8; 32],
     fee: u64,
-    bytes: Vec<u8>,
-    bundle: Bundle<Authorized, i64>,
+    bytes: Arc<[u8]>,
+    bundle: Arc<Bundle<Authorized, i64>>,
 }
 impl VerifiedPayment {
     pub fn tx_id(&self) -> &[u8; 32] {
@@ -288,6 +308,15 @@ impl VerifiedPayment {
     }
     pub fn trial_decrypt(&self, key: &IncomingViewingKey) -> Vec<ReceivedNote> {
         decrypt(&self.bundle, key)
+    }
+    /// One native action attempt for opt-in observers. Returns no note for an
+    /// out-of-bounds index and uses the same mapping as `trial_decrypt`.
+    pub fn trial_decrypt_action(
+        &self,
+        action_index: usize,
+        key: &IncomingViewingKey,
+    ) -> Option<ReceivedNote> {
+        decrypt_action(&self.bundle, action_index, key)
     }
 }
 #[derive(Clone)]
@@ -318,6 +347,15 @@ impl VerifiedGenesis {
     pub fn trial_decrypt(&self, key: &IncomingViewingKey) -> Vec<ReceivedNote> {
         decrypt(&self.bundle, key)
     }
+    /// One native action attempt for opt-in observers. Returns no note for an
+    /// out-of-bounds index and uses the same mapping as `trial_decrypt`.
+    pub fn trial_decrypt_action(
+        &self,
+        action_index: usize,
+        key: &IncomingViewingKey,
+    ) -> Option<ReceivedNote> {
+        decrypt_action(&self.bundle, action_index, key)
+    }
 }
 /// Decrypted notes remain wallet-private and have no serialization or logging trait.
 pub struct ReceivedNote {
@@ -326,18 +364,26 @@ pub struct ReceivedNote {
     pub address: Address,
     pub memo: [u8; 512],
 }
+fn decrypt_action(
+    bundle: &Bundle<Authorized, i64>,
+    i: usize,
+    key: &IncomingViewingKey,
+) -> Option<ReceivedNote> {
+    if i >= ACTIONS {
+        return None;
+    }
+    bundle
+        .decrypt_output_with_key(i, key)
+        .map(|(note, address, memo)| ReceivedNote {
+            action_index: i,
+            note,
+            address,
+            memo,
+        })
+}
 fn decrypt(bundle: &Bundle<Authorized, i64>, key: &IncomingViewingKey) -> Vec<ReceivedNote> {
     (0..ACTIONS)
-        .filter_map(|i| {
-            bundle
-                .decrypt_output_with_key(i, key)
-                .map(|(note, address, memo)| ReceivedNote {
-                    action_index: i,
-                    note,
-                    address,
-                    memo,
-                })
-        })
+        .filter_map(|i| decrypt_action(bundle, i, key))
         .collect()
 }
 
@@ -345,6 +391,7 @@ fn decrypt(bundle: &Bundle<Authorized, i64>, key: &IncomingViewingKey) -> Vec<Re
 pub struct NativeCrypto {
     proving_key: ProvingKey,
     verifying_key: VerifyingKey,
+    verification: VerificationService,
 }
 impl Default for NativeCrypto {
     fn default() -> Self {
@@ -354,9 +401,12 @@ impl Default for NativeCrypto {
 impl NativeCrypto {
     pub fn new() -> Self {
         let circuit = VERSION.circuit_version();
+        let proving_key = ProvingKey::build(circuit);
+        let verifying_key = proving_key.verifying_key();
         Self {
-            proving_key: ProvingKey::build(circuit),
-            verifying_key: VerifyingKey::build(circuit),
+            proving_key,
+            verifying_key,
+            verification: VerificationService::default(),
         }
     }
     /// Startup check against embedded public fixtures produced by the unmodified native
@@ -437,28 +487,72 @@ impl NativeCrypto {
         c.verify_known_answers()?;
         Ok(c)
     }
-    pub fn verify_payment(
+    /// Configure the shared bounded CPU service before sharing this checked instance.
+    /// Existing immutable evidence is discarded; startup verification remains mandatory.
+    pub fn configure_verification(&mut self, workers: usize, queued: usize) -> Result<()> {
+        if workers == 0 || workers > 256 || queued > 65_536 {
+            return Err(CryptoError::VerificationExecution);
+        }
+        self.verification = VerificationService::new(workers, queued);
+        Ok(())
+    }
+    pub fn verification_workers(&self) -> usize {
+        self.verification.workers()
+    }
+    pub fn verification_stats(&self) -> VerificationStats {
+        self.verification.stats()
+    }
+    /// Compatibility entry point: complete consensus verification, with a correct
+    /// cold path under local cache/queue pressure. Root membership is always current.
+    pub fn verify_payment<R: RootMembership + ?Sized>(
         &self,
         bytes: &[u8],
         context: &PaymentContext,
-        accepted_roots: &[[u8; 32]],
+        accepted_roots: &R,
     ) -> Result<VerifiedPayment> {
+        self.verify_payment_lane(bytes, context, accepted_roots, Lane::Consensus)
+    }
+    /// Locally bounded admission may return VerificationBusy, never protocol invalidity.
+    pub fn verify_payment_admission<R: RootMembership + ?Sized>(
+        &self,
+        bytes: &[u8],
+        context: &PaymentContext,
+        accepted_roots: &R,
+    ) -> Result<VerifiedPayment> {
+        self.verify_payment_lane(bytes, context, accepted_roots, Lane::Admission)
+    }
+    fn verify_payment_lane<R: RootMembership + ?Sized>(
+        &self,
+        bytes: &[u8],
+        context: &PaymentContext,
+        accepted_roots: &R,
+        lane: Lane,
+    ) -> Result<VerifiedPayment> {
+        self.verification.request();
         let bundle = anchor_hint::parse_payment(bytes, context)?;
         let anchor = bundle.anchor().to_bytes();
-        if !accepted_roots.contains(&anchor) {
+        // Complete bounded canonical parsing preserves existing error precedence.
+        // Do not retain an allocated bundle while waiting for shared work.
+        drop(bundle);
+        self.verification.state_recheck();
+        if !accepted_roots.contains_root(&anchor) {
             return Err(CryptoError::UnknownAnchor);
         }
-        let digest = wallet_digest(&bytes[..HEADER_BYTES + BODY_BYTES]);
-        self.verify_bundle(&bundle, &digest)?;
-        let (nullifiers, commitments) = effects(&bundle);
-        Ok(VerifiedPayment {
-            tx_id: transaction_id(bytes),
-            nullifiers,
-            commitments,
-            anchor,
-            fee: context.fee,
-            bytes: bytes.to_vec(),
-            bundle,
+        self.verification.verify(bytes, context, lane, |bytes| {
+            self.verification.cold_reparse();
+            let bundle = anchor_hint::parse_payment(&bytes, context)?;
+            let digest = wallet_digest(&bytes[..HEADER_BYTES + BODY_BYTES]);
+            self.verify_bundle(&bundle, &digest)?;
+            let (nullifiers, commitments) = effects(&bundle);
+            Ok(VerifiedPayment {
+                tx_id: transaction_id(&bytes),
+                nullifiers,
+                commitments,
+                anchor,
+                fee: context.fee,
+                bytes,
+                bundle: Arc::new(bundle),
+            })
         })
     }
     pub fn verify_genesis(
@@ -481,6 +575,7 @@ impl NativeCrypto {
             "GENESIS-AUTH",
             &[boot_id, &index.to_le_bytes(), &bytes[..BODY_BYTES]],
         );
+        let _permit = self.verification.permit(Lane::Consensus)?;
         self.verify_bundle(&bundle, &digest)?;
         let (nullifiers, commitments) = effects(&bundle);
         Ok(VerifiedGenesis {
@@ -499,19 +594,26 @@ impl NativeCrypto {
         // Authorization is independent of proof verification; every action (including dummy)
         // and the binding signature must verify under the complete CEC unsigned bytes.
         for action in bundle.actions() {
-            action
-                .rk()
-                .verify(digest, action.authorization())
-                .map_err(|_| CryptoError::InvalidAuthorization)?;
+            self.verification.authorization_check();
+            let start = Instant::now();
+            let verification = action.rk().verify(digest, action.authorization());
+            self.verification.authorization_elapsed(start.elapsed());
+            verification.map_err(|_| CryptoError::InvalidAuthorization)?;
         }
-        bundle
+        self.verification.authorization_check();
+        let start = Instant::now();
+        let verification = bundle
             .binding_validating_key()
-            .verify(digest, bundle.authorization().binding_signature())
-            .map_err(|_| CryptoError::InvalidAuthorization)?;
-        bundle
-            .verify_proof(&self.verifying_key)
-            .map_err(|_| CryptoError::InvalidProof)
+            .verify(digest, bundle.authorization().binding_signature());
+        self.verification.authorization_elapsed(start.elapsed());
+        verification.map_err(|_| CryptoError::InvalidAuthorization)?;
+        self.verification.proof_check();
+        let start = Instant::now();
+        let verification = bundle.verify_proof(&self.verifying_key);
+        self.verification.proof_elapsed(start.elapsed());
+        verification.map_err(|_| CryptoError::InvalidProof)
     }
+
     pub fn build_payment(
         &self,
         context: &PaymentContext,
@@ -519,7 +621,7 @@ impl NativeCrypto {
         outputs: &[PaymentOutput],
         anchor: Anchor,
     ) -> Result<Vec<u8>> {
-        self.build(context, inputs, outputs, anchor, &mut OsRng, None)
+        self.build(context, inputs, outputs, anchor, &mut native_rng(), None)
     }
     /// Same production path and RNG as build_payment. Only optional monotonic
     /// observations differ; partial stages remain available when building fails.
@@ -531,7 +633,14 @@ impl NativeCrypto {
         anchor: Anchor,
         timings: &mut NativeBuildTimings,
     ) -> Result<Vec<u8>> {
-        self.build(context, inputs, outputs, anchor, &mut OsRng, Some(timings))
+        self.build(
+            context,
+            inputs,
+            outputs,
+            anchor,
+            &mut native_rng(),
+            Some(timings),
+        )
     }
     fn build(
         &self,
@@ -539,7 +648,7 @@ impl NativeCrypto {
         inputs: &[SpendInput],
         outputs: &[PaymentOutput],
         anchor: Anchor,
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut (impl Rng + CryptoRng),
         mut timings: Option<&mut NativeBuildTimings>,
     ) -> Result<Vec<u8>> {
         if let Some(timings) = timings.as_deref_mut() {
@@ -597,7 +706,7 @@ impl NativeCrypto {
                 anchor: Anchor::empty_tree(),
                 flags: GENESIS_FLAGS,
             },
-            &mut OsRng,
+            &mut native_rng(),
             |unsigned| hash("GENESIS-AUTH", &[boot_id, &index.to_le_bytes(), unsigned]),
             None,
         )
@@ -607,7 +716,7 @@ impl NativeCrypto {
         inputs: &[SpendInput],
         outputs: &[PaymentOutput],
         policy: BundlePolicy,
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut (impl Rng + CryptoRng),
         digest: impl FnOnce(&[u8]) -> [u8; 32],
         mut timings: Option<&mut NativeBuildTimings>,
     ) -> Result<Vec<u8>> {
@@ -690,7 +799,7 @@ fn encode_action<A>(out: &mut Vec<u8>, action: &Action<A>) {
     out.extend_from_slice(&action.cmx().to_bytes());
     let c = action.encrypted_note();
     out.extend_from_slice(&c.epk_bytes);
-    out.extend_from_slice(&c.enc_ciphertext);
+    out.extend_from_slice(&c.enc_ciphertext.0);
     out.extend_from_slice(&c.out_ciphertext);
 }
 fn encode_effects<A: Authorization>(bundle: &Bundle<A, i64>) -> Vec<u8> {
@@ -773,7 +882,7 @@ fn parse_bundle(bytes: &[u8], expected_flags: Flags) -> Result<Bundle<Authorized
         .ok_or(CryptoError::Malformed("note commitment"))?;
         let ciphertext = TransmittedNoteCiphertext {
             epk_bytes: r.array()?,
-            enc_ciphertext: r.array()?,
+            enc_ciphertext: NoteBytesData(r.array::<580>()?),
             out_ciphertext: r.array()?,
         };
         public_actions.push((cv, nf, rk, cmx, ciphertext));
@@ -808,83 +917,8 @@ fn parse_bundle(bytes: &[u8], expected_flags: Flags) -> Result<Bundle<Authorized
     Ok(bundle)
 }
 
-/// Full-history reference tree. Appends are atomic in memory; callers persist the public
-/// commitments with their checkpoint. Root and witness derive only from this exact history.
-#[derive(Clone, Default)]
-pub struct CommitmentTree {
-    leaves: Vec<MerkleHashOrchard>,
-}
-impl CommitmentTree {
-    pub fn from_commitments(commitments: &[[u8; 32]]) -> Result<Self> {
-        let mut t = Self::default();
-        t.append(commitments)?;
-        Ok(t)
-    }
-    pub fn len(&self) -> u64 {
-        self.leaves.len() as u64
-    }
-    pub fn is_empty(&self) -> bool {
-        self.leaves.is_empty()
-    }
-    pub fn append(&mut self, commitments: &[[u8; 32]]) -> Result<()> {
-        if self
-            .len()
-            .checked_add(commitments.len() as u64)
-            .ok_or(CryptoError::TreeFull)?
-            > TREE_CAPACITY
-        {
-            return Err(CryptoError::TreeFull);
-        }
-        let leaves = commitments
-            .iter()
-            .map(|c| {
-                Option::<ExtractedNoteCommitment>::from(ExtractedNoteCommitment::from_bytes(c))
-                    .map(|c| MerkleHashOrchard::from_cmx(&c))
-                    .ok_or(CryptoError::Malformed("tree commitment"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        self.leaves.extend(leaves);
-        Ok(())
-    }
-    pub fn root(&self) -> Anchor {
-        self.root_and_path(None).0
-    }
-    pub fn witness(&self, position: u64) -> Result<MerklePath> {
-        if position >= self.len() {
-            return Err(CryptoError::Witness);
-        }
-        let (_, path) = self.root_and_path(Some(position as usize));
-        Ok(MerklePath::from_parts(
-            u32::try_from(position).map_err(|_| CryptoError::Witness)?,
-            path,
-        ))
-    }
-    fn root_and_path(&self, position: Option<usize>) -> (Anchor, [MerkleHashOrchard; 32]) {
-        let mut nodes = self.leaves.clone();
-        let mut pos = position.unwrap_or(0);
-        let mut path = [MerkleHashOrchard::empty_leaf(); 32];
-        for depth in 0..TREE_DEPTH {
-            let level = Level::from(depth);
-            let empty = MerkleHashOrchard::empty_root(level);
-            path[depth as usize] = nodes.get(pos ^ 1).copied().unwrap_or(empty);
-            nodes = nodes
-                .chunks(2)
-                .map(|pair| {
-                    MerkleHashOrchard::combine(level, &pair[0], pair.get(1).unwrap_or(&empty))
-                })
-                .collect();
-            pos /= 2;
-        }
-        (
-            nodes
-                .first()
-                .copied()
-                .unwrap_or_else(|| MerkleHashOrchard::empty_root(Level::from(TREE_DEPTH)))
-                .into(),
-            path,
-        )
-    }
-}
+mod tree;
+pub use tree::{CommitmentTree, TreeWorkSnapshot};
 
 #[cfg(test)]
 mod tests;

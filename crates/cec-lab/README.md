@@ -86,11 +86,26 @@ two wallet proof threads, one proof/verification/collector worker and one Go
 worker per validator, with bounded queues. Change `validator_count` to one or
 `mode` to `bft-control` in a new plan for the corresponding independent network.
 These are experiment choices, not protocol constants. The generator has declared
-operational caps of 16 validators, 64 wallets, 256 allocated outputs, 16 MiB
+operational caps of 16 validators, 200 wallets, 256 allocated outputs, 16 MiB
 checkpoint data, 4096 replay heights and 256 MiB public history per observer.
 All native/protocol size, amount, quorum, key, certificate and capacity rules
 are independently enforced by the common libraries. A plan must also fit the
 declared aggregate worker budget; not every combination of upper bounds fits.
+The 200-wallet bound supports 100 funded sender wallets and 100 initially
+unfunded receiver wallets in one fresh development network. Names such as `S001`
+and `R001` are accepted, must be unique, and do not share seeds or storage.
+
+For opt-in Linux development timing, set `CEC_BENCH_TIMINGS_DIR` to an existing
+canonical absolute private directory (mode `0700`) before initialization. The
+generator creates a new mode-`0600` `generation-timings.json` there after successful
+generation; it refuses an existing file. This private file contains aggregate
+wallet/output counts and `CLOCK_MONOTONIC` nanosecond start/end/duration values
+for wallet creation (including funded receiver issuance), genesis funding
+(native proof construction and normal ledger validation), and genesis scan
+(verified initialization of every wallet). It contains no wallet names, receiver
+mapping, keys or note data. These phase timings exclude build, profile checking,
+validator provisioning, later file/config setup and network startup, and they
+are development measurements rather than acceptance-campaign results.
 
 Wallet seeds, notes and operation journals are persisted by the established age
 wallet implementation, with separate owner-only plaintext wrapping identities
@@ -164,3 +179,37 @@ eligible for a report; private request/status files stay in its private subtree.
 remain outside this orchestration slice. A healthy empty network and a successful
 replay do not constitute complete payment-flow, fault, recovery or benchmark
 acceptance.
+
+The standalone 100-intent development benchmark is:
+
+```bash
+python3 scripts/cec-bench-payment100.py
+```
+
+Run it from the repository root with the pinned native engine/observer and schema
+environment available. It builds optimized locked binaries with existing caches,
+creates 200 independent wallets in one fresh four-validator native network, and
+offers all 100 intents before any payment proof begins. Each sender receives a
+proof-checked 101-unit genesis note and pays 90 with fee 1 and change 10. The
+default budgets are six sender workers with two proof threads each, four receiver
+workers, four receipt-poll workers, 240-second operations, a 1,800-second batch
+deadline and 180-second drain. The existing 15-second checkpoint/native commit
+settings are retained. Preflight records current resource headroom and refuses
+competing heavy processes; this is a finite local workload, not a capacity or WAN
+benchmark or an A4/A5 campaign.
+
+Append-only private state, mappings and failures remain under `.local/payment100/`.
+Sanitized reports, all 100 outcome rows, integer timing events and resource/network
+evidence go to a new explicitly named `cec-support/evidence/cec-payment100-local/`
+directory after a scan against all 200 wallets. Resource JSONL chunks use the
+shared process columns documented in `resource-counters.json`; no samples are
+discarded. An exported benchmark can contain failed admission attempts and
+unresolved payments. Submission, complete receipt and independently verified
+spendability are separate outcomes; no replacement payments or automatic
+submission retries are performed.
+Post-run sender checks may use the CLI's supported offline status mode after a
+failed online history read, with copies of the same independently verified
+signed public history. This does not supply private notes or replay state to
+receivers and does not reset wallet history or input locks. Export privacy is
+checked again after metadata generation; that final proof stays outside its own
+candidate byte set.

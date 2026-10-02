@@ -4,7 +4,8 @@
 Use an actual successful, not-yet-frozen generation/export fixture. This is a
 bounded provenance regression, not a native proof or application gate by itself.
 The JSON input contains the exact intended freeze argv and a fresh scratch path.
-Run the complete process tree through the CEC RAM-only wrapper.
+Use scoped enforcement for this formal freeze qualification's unchanged
+zero-swap evidence criterion; ordinary development does not require the wrapper.
 """
 import argparse
 import hashlib

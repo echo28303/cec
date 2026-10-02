@@ -539,7 +539,7 @@ fn exact_reservation_history(
 
 fn exact_certified_ownership(
     image: &Image,
-    genesis_spends: &BTreeMap<Id, Id>,
+    genesis_spends: &cec_ledger::SpendMap,
     published: Option<(Id, &[Id])>,
 ) -> Result<()> {
     let committed = genesis_spends
@@ -573,7 +573,7 @@ fn family(image: &Image, name: &str) -> Result<BTreeMap<String, String>> {
         .map(|((_, key), value)| (hex::encode(key), hex::encode(value)))
         .collect())
 }
-fn pristine_history(image: &Image, genesis_spends: &BTreeMap<Id, Id>) -> Result<()> {
+fn pristine_history(image: &Image, genesis_spends: &cec_ledger::SpendMap) -> Result<()> {
     for name in [
         "tx",
         "reserve_history",
@@ -1994,7 +1994,7 @@ fn takeover_monetary(
         .applied()
         .get(&tx)
         .ok_or("TAKEOVER_T_NOT_CHECKPOINTED")?;
-    let mut commitments = genesis.commitments().to_vec();
+    let mut commitments = genesis.commitments().iter().copied().collect::<Vec<_>>();
     commitments.extend(payment.commitments());
     let mut spends = genesis.spends().clone();
     for nf in payment.nullifiers() {
@@ -2010,7 +2010,7 @@ fn takeover_monetary(
             && ledger.context() == genesis.context()
             && ledger.applied().len() == 1
             && ledger.committed_payments().len() == 1
-            && ledger.commitments() == commitments
+            && ledger.commitments().iter().eq(commitments.iter())
             && ledger.spends() == &spends
             && ledger.tree_size() == genesis.tree_size() + 2
             && ledger.issued() == genesis.issued()
@@ -2664,7 +2664,9 @@ mod tests {
     fn pristine_history_requires_exact_genesis_owners_and_no_fast_path_events() {
         // Public synthetic genesis facts exercise the helper predicate only.
         // Actual seed passes the independently verified genesis Ledger map.
-        let genesis_spends = BTreeMap::from([([0x11; 32], [0x33; 32]), ([0x22; 32], [0x33; 32])]);
+        let genesis_spends = [([0x11; 32], [0x33; 32]), ([0x22; 32], [0x33; 32])]
+            .into_iter()
+            .collect::<cec_ledger::SpendMap>();
         let family_index = |name| {
             cec_store::COLUMN_FAMILIES
                 .iter()

@@ -341,13 +341,24 @@ async fn phase(
     Err(Code::Unavailable)
 }
 async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()> {
+    let mut retention = Diagnostic::new(
+        Some(tx),
+        Stage::ReceiptRetention,
+        Origin::Local,
+        Outcome::Started,
+    );
+    retention.receipt_bytes = Some(receipt.len());
     let writer = node.writer.clone();
     let retained = receipt.clone();
     let admission = node.clone();
     let checked = node
         .collector_blocking(move || {
             admission.require_ready()?;
+            admission.metrics.bench_event(retention);
             let result = writer.learn_receipt(&retained).map_err(error::store);
+            // The store has finished retaining this COMPLETE receipt. Capture
+            // here before worker completion, anchor handling, relay or engine IO.
+            admission.metrics.bench_event(retention.result(&result));
             let hint = if matches!(&result, Err(Code::UnknownAnchor)) {
                 Receipt::decode(
                     &retained,
@@ -419,6 +430,12 @@ async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()
     // Receipt is already durably available regardless of relay or engine liveness.
     let _ = tokio::join!(
         async {
+            node.metrics.bench_event(Diagnostic::new(
+                Some(tx),
+                Stage::EngineSubmit,
+                Origin::Local,
+                Outcome::Started,
+            ));
             let result = node.engine.submit(&entry).await;
             node.metrics.diagnostic(
                 Diagnostic::new(
@@ -462,6 +479,12 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
     if node.descriptor.mode() == Mode::BftControl {
         let mut entry = Vec::new();
         put_bytes(&mut entry, &payment).map_err(error::core)?;
+        node.metrics.bench_event(Diagnostic::new(
+            Some(tx),
+            Stage::EngineSubmit,
+            Origin::Local,
+            Outcome::Started,
+        ));
         let result = node.engine.submit(&entry).await;
         node.metrics.diagnostic(
             Diagnostic::new(

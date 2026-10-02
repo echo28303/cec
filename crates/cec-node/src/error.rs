@@ -31,6 +31,8 @@ pub fn crypto(e: cec_crypto::CryptoError) -> Code {
         E::UnknownAnchor => Code::UnknownAnchor,
         E::MissingProfile | E::ProfileMismatch => Code::SafetyHalt,
         E::TreeFull => Code::CapacityExhausted,
+        E::VerificationBusy => Code::Busy,
+        E::VerificationExecution => Code::SafetyHalt,
     }
 }
 pub fn ledger(e: cec_ledger::LedgerError) -> Code {

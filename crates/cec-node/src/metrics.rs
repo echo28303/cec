@@ -14,6 +14,7 @@ use std::{
 };
 #[derive(Default)]
 pub struct Metrics {
+    bench_events: crate::bench_events::BenchEvents,
     diagnostics: Mutex<Diagnostics>,
     diagnostic_lock_losses: AtomicU64,
     pub submitted: AtomicU64,
@@ -30,6 +31,10 @@ const DIAGNOSTIC_CAPACITY: usize = 128;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(crate) enum Stage {
+    AdmissionRequest,
+    PaymentQueue,
+    Verification,
+    ValidationWorker,
     Admission,
     RetainedReservation,
     RetainedReceipt,
@@ -81,6 +86,8 @@ pub(crate) struct Diagnostic {
     pub peer_index: Option<u32>,
     pub verified_votes: Option<u32>,
     pub quorum: Option<u32>,
+    pub tx_bytes: Option<usize>,
+    pub receipt_bytes: Option<usize>,
 }
 impl Diagnostic {
     pub fn new(tx: Option<Id>, stage: Stage, origin: Origin, outcome: Outcome) -> Self {
@@ -94,6 +101,8 @@ impl Diagnostic {
             peer_index: None,
             verified_votes: None,
             quorum: None,
+            tx_bytes: None,
+            receipt_bytes: None,
         }
     }
     pub fn result<T>(mut self, result: &cec_api::Result<T>) -> Self {
@@ -166,7 +175,22 @@ fn summary(target: &Mutex<VecDeque<u64>>) -> Value {
     json!({"samples":values.len(),"p50_us":p(50),"p95_us":p(95),"p99_us":p(99)})
 }
 impl Metrics {
+    pub(crate) fn bench_enabled(&self) -> bool {
+        self.bench_events.enabled()
+    }
+    pub(crate) fn bench_timestamp(&self) -> Option<u64> {
+        self.bench_events.timestamp()
+    }
+    pub(crate) fn bench_event(&self, diagnostic: Diagnostic) {
+        self.bench_events.record(diagnostic, None);
+    }
+    pub(crate) fn bench_event_at(&self, diagnostic: Diagnostic, timestamp: Option<u64>) {
+        self.bench_events.record(diagnostic, timestamp);
+    }
     pub(crate) fn diagnostic(&self, diagnostic: Diagnostic) {
+        // Preserve every benchmark observation before bounded-ring eviction or
+        // ring lock failure. The mirror cannot change the protocol result.
+        self.bench_event(diagnostic);
         let Ok(mut state) = self.diagnostics.lock() else {
             self.diagnostic_lock_losses.fetch_add(1, Ordering::Relaxed);
             return;
@@ -240,7 +264,12 @@ impl Metrics {
         }
     }
     pub fn snapshot(&self) -> Value {
-        json!({"diagnostics":self.diagnostic_snapshot(),"submitted":self.submitted.load(Ordering::Relaxed),"rejected":self.rejected.load(Ordering::Relaxed),"collector_completed":self.complete.load(Ordering::Relaxed),"collector_unresolved":self.unresolved.load(Ordering::Relaxed),"reserve":summary(&self.reserve_us),"publish":summary(&self.publish_us),"collector":summary(&self.collect_us),"verify":summary(&self.verify_us),"timing_scope":"monotonic within this node; bounded last1024 samples; collector completion is not wallet finality"})
+        let mut value = json!({"diagnostics":self.diagnostic_snapshot(),"submitted":self.submitted.load(Ordering::Relaxed),"rejected":self.rejected.load(Ordering::Relaxed),"collector_completed":self.complete.load(Ordering::Relaxed),"collector_unresolved":self.unresolved.load(Ordering::Relaxed),"reserve":summary(&self.reserve_us),"publish":summary(&self.publish_us),"collector":summary(&self.collect_us),"verify":summary(&self.verify_us),"timing_scope":"monotonic within this node; bounded last1024 samples; collector completion is not wallet finality"});
+        // Preserve the ordinary authenticated metrics contract when disabled.
+        if self.bench_enabled() {
+            value["bench_events"] = self.bench_events.snapshot();
+        }
+        value
     }
 }
 
@@ -320,3 +349,66 @@ pub(crate) fn storage(snapshot: StorageMetricsSnapshot) -> cec_api::Result<Value
 #[cfg(test)]
 #[path = "metrics_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod bench_tests {
+    use super::*;
+    #[test]
+    fn benchmark_mirror_retains_all_100_transactions_before_ring_eviction() {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "cec-node-bench-mirror-{}.jsonl",
+            hex::encode(nonce)
+        ));
+        let metrics = Metrics {
+            bench_events: crate::bench_events::BenchEvents::from_path(Some(path.as_os_str())),
+            ..Metrics::default()
+        };
+        for index in 0..100u8 {
+            for stage in [
+                Stage::Admission,
+                Stage::Reserve,
+                Stage::Publish,
+                Stage::ReceiptRetention,
+            ] {
+                metrics.diagnostic(Diagnostic::new(
+                    Some([index; 32]),
+                    stage,
+                    Origin::Local,
+                    Outcome::Success,
+                ));
+            }
+        }
+        assert_eq!(
+            metrics.diagnostic_snapshot()["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            DIAGNOSTIC_CAPACITY
+        );
+        assert_eq!(metrics.bench_events.snapshot()["events_written"], 400);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let events = raw
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 400);
+        for index in 0..100u8 {
+            let tx = hex::encode([index; 32]);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event["tx_id_hex"] == tx)
+                    .count(),
+                4
+            );
+        }
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(event["sequence"].as_u64(), Some(index as u64 + 1));
+            assert!(event["monotonic_ns"].as_u64().is_some());
+        }
+        drop(metrics);
+        std::fs::remove_file(path).unwrap();
+    }
+}

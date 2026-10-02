@@ -1,6 +1,7 @@
 //! Canonical CEC encoding and deterministic protocol transitions.
 
 pub mod certificate;
+mod certificate_cache;
 pub mod cj;
 pub mod protocol;
 pub mod wire;

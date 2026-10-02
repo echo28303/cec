@@ -30,6 +30,12 @@ use std::{
 
 type Check<T = ()> = std::result::Result<T, &'static str>;
 
+// Native Orchard 0.16 consumes rand_core 0.10; unrelated wallet/identity
+// randomness retains its existing rand_core 0.6 interface.
+fn native_rng() -> rand_core_10::UnwrapErr<rand_10::rngs::SysRng> {
+    rand_core_10::UnwrapErr(rand_10::rngs::SysRng)
+}
+
 fn checked<T, E>(result: std::result::Result<T, E>, code: &'static str) -> Check<T> {
     result.map_err(|_| code)
 }
@@ -253,7 +259,7 @@ fn unsigned_bytes(context: &PaymentContext, bundle: &Bundle<Authorized, i64>) ->
         raw.extend_from_slice(&<[u8; 32]>::from(action.rk()));
         raw.extend_from_slice(&action.cmx().to_bytes());
         raw.extend_from_slice(&action.encrypted_note().epk_bytes);
-        raw.extend_from_slice(&action.encrypted_note().enc_ciphertext);
+        raw.extend_from_slice(&action.encrypted_note().enc_ciphertext.0);
         raw.extend_from_slice(&action.encrypted_note().out_ciphertext);
     }
     raw.extend_from_slice(
@@ -293,6 +299,7 @@ fn corrupt_recipient_tag(
     // nullifiers, balance, flags, anchor and proof stay exactly the same.
     *ciphertext
         .enc_ciphertext
+        .0
         .last_mut()
         .ok_or("CIPHERTEXT_LENGTH")? ^= 1;
     let replacement = checked(
@@ -404,8 +411,8 @@ fn authenticated_unusable_ciphertext_and_genuine_commitment_mismatch() -> Check 
         builder.add_output(None, request.receiver, NoteValue::from_raw(99), [0x6d; 512]),
         "NATIVE_ADD_OUTPUT",
     )?;
-    let (unsigned, _) =
-        checked(builder.build::<i64>(&mut OsRng), "NATIVE_BUILD")?.ok_or("NATIVE_EMPTY_BUNDLE")?;
+    let (unsigned, _) = checked(builder.build::<i64>(&mut native_rng()), "NATIVE_BUILD")?
+        .ok_or("NATIVE_EMPTY_BUNDLE")?;
     need(
         unsigned.circuit_version() == cec_crypto::VERSION.circuit_version(),
         "NATIVE_CIRCUIT",
@@ -413,19 +420,23 @@ fn authenticated_unusable_ciphertext_and_genuine_commitment_mismatch() -> Check 
     let proving_key = ProvingKey::build(cec_crypto::VERSION.circuit_version());
     let verifying_key = VerifyingKey::build(cec_crypto::VERSION.circuit_version());
     let proven = checked(
-        unsigned.create_proof(&proving_key, &mut OsRng),
+        unsigned.create_proof(&proving_key, &mut native_rng()),
         "NATIVE_PAYMENT_PROOF",
     )?;
     let asks = [SpendAuthorizingKey::from(&owner)];
     let preview = checked(
-        proven.clone().apply_signatures(OsRng, [0; 32], &asks),
+        proven
+            .clone()
+            .apply_signatures(native_rng(), [0; 32], &asks),
         "PREVIEW_AUTHORIZATION",
     )?;
     let context = ledger.payment_context();
     let good_unsigned = unsigned_bytes(&context, &preview)?;
     let good_digest = cec_crypto::wallet_digest(&good_unsigned);
     let good = checked(
-        proven.clone().apply_signatures(OsRng, good_digest, &asks),
+        proven
+            .clone()
+            .apply_signatures(native_rng(), good_digest, &asks),
         "GOOD_AUTHORIZATION",
     )?;
     checked(good.verify_proof(&verifying_key), "GOOD_NATIVE_PROOF")?;
@@ -461,7 +472,7 @@ fn authenticated_unusable_ciphertext_and_genuine_commitment_mismatch() -> Check 
     let bad_digest = cec_crypto::wallet_digest(&bad_unsigned);
     need(bad_digest != good_digest, "CHANGED_CEC_DIGEST")?;
     let reauthorized = checked(
-        proven.apply_signatures(OsRng, bad_digest, &asks),
+        proven.apply_signatures(native_rng(), bad_digest, &asks),
         "BAD_BODY_GENUINE_AUTHORIZATION",
     )?;
     let bad = corrupt_recipient_tag(&reauthorized, action_index)?;

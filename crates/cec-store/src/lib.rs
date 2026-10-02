@@ -8,6 +8,7 @@ mod codec;
 mod events;
 mod guard;
 mod identity;
+mod performance;
 mod storage_metrics;
 mod validation;
 mod writer;
@@ -60,7 +61,7 @@ pub enum StoreError {
     #[error("PROTOCOL_REJECTED: {0}")]
     Core(#[from] cec_core::Error),
     #[error("NATIVE_VERIFICATION_REJECTED: {0}")]
-    Crypto(#[from] cec_crypto::CryptoError),
+    Crypto(cec_crypto::CryptoError),
     #[error("CHECKPOINT_REJECTED: {0}")]
     Ledger(#[from] cec_ledger::LedgerError),
     #[error("STORE_INTEGRITY_FAILURE")]
@@ -87,6 +88,15 @@ pub enum StoreError {
     ReplayMismatch,
 }
 
+impl From<cec_crypto::CryptoError> for StoreError {
+    fn from(error: cec_crypto::CryptoError) -> Self {
+        match error {
+            cec_crypto::CryptoError::VerificationBusy => Self::Busy,
+            other => Self::Crypto(other),
+        }
+    }
+}
+
 /// No database handle escapes this abstraction. The P2 writer will own one
 /// instance and serialize state checks and atomic batches.
 pub struct Store {
@@ -109,7 +119,7 @@ impl Store {
     /// can still read physical blocks containing values while navigating keys.
     fn payment_backlog(
         &self,
-        applied: &std::collections::BTreeMap<cec_core::Id, (u64, u32)>,
+        is_applied: impl Fn(&cec_core::Id) -> bool,
     ) -> Result<PaymentBacklogSnapshot, StoreError> {
         let tx = self.db.cf_handle("tx").ok_or(StoreError::Layout)?;
         let receipts = self.db.cf_handle("receipts").ok_or(StoreError::Layout)?;
@@ -124,7 +134,7 @@ impl Store {
                 .try_into()
                 .map_err(|_| StoreError::Integrity)?;
             examined += 1;
-            if !applied.contains_key(&id) {
+            if !is_applied(&id) {
                 receipt.seek(id);
                 let has_receipt = if receipt.valid() {
                     let key = receipt.key().ok_or(StoreError::Integrity)?;

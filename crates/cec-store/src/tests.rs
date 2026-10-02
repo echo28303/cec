@@ -81,12 +81,14 @@ fn load_genesis(root: &Path) -> Ledger {
     .unwrap()
 }
 fn open(root: &Path, index: usize, genesis: &Ledger) -> DurableWriter {
-    DurableWriter::open(
+    let writer = DurableWriter::open(
         cfg(root, index),
         genesis.clone(),
         ProfileArtifacts::embedded(),
     )
-    .unwrap()
+    .unwrap();
+    writer.enable_record_oracle();
+    writer
 }
 fn must_vote(outcome: VoteOutcome) -> PendingVote {
     match outcome {
@@ -660,6 +662,9 @@ fn native_durable_writer_lifecycle() {
             ))
         })
         .collect::<Vec<_>>();
+    for writer in &writers {
+        writer.as_ref().unwrap().enable_record_oracle();
+    }
     assert!(
         DurableWriter::open(cfg(&root, 0), genesis.clone(), ProfileArtifacts::embedded()).is_err()
     );
@@ -1112,7 +1117,7 @@ fn native_durable_writer_lifecycle() {
     assert_eq!(recovered.committed_head().unwrap().height, 0);
     assert_eq!(
         recovered.accepted_roots().unwrap(),
-        genesis.accepted_roots()
+        genesis.accepted_roots().to_vec()
     );
     assert!(!recovered.checkpoint_record(1).unwrap().unwrap().committed);
     drop(recovered);
@@ -1201,6 +1206,148 @@ fn native_durable_writer_lifecycle() {
     println!(
         "P2_NATIVE_SUITE PASS elapsed_ms={}",
         started.elapsed().as_millis()
+    );
+}
+
+#[test]
+#[ignore = "genuine native payments, four fresh private stores, retained state and ordered-record oracle"]
+fn native_prepared_checkpoint_preserves_intervening_private_events() {
+    let root = run_directory("p1-intervening-private-events");
+    let (genesis, identities, payment, conflicting) = unsigned_fixture(&root);
+    let writers = identities
+        .into_iter()
+        .enumerate()
+        .map(|(index, identity)| {
+            let writer = DurableWriter::create(
+                cfg(&root, index),
+                identity,
+                genesis.clone(),
+                ProfileArtifacts::embedded(),
+            )
+            .unwrap();
+            writer.enable_record_oracle();
+            writer
+        })
+        .collect::<Vec<_>>();
+    let tx = cec_crypto::transaction_id(&payment);
+    let reserves = writers[..3]
+        .iter()
+        .map(|writer| must_vote(writer.reserve(&payment).unwrap()).vote)
+        .collect::<Vec<_>>();
+    let rc = certificate(&genesis, Phase::Reserve, tx, &reserves);
+    let publications = writers[..3]
+        .iter()
+        .map(|writer| must_vote(writer.publish(&payment, &rc).unwrap()).vote)
+        .collect::<Vec<_>>();
+    let pc = certificate(&genesis, Phase::Publish, tx, &publications);
+    let receipt = Receipt::encode(
+        &payment,
+        &Certificate::decode(&rc, genesis.descriptor().roster()).unwrap(),
+        &Certificate::decode(&pc, genesis.descriptor().roster()).unwrap(),
+    )
+    .unwrap();
+    let mut entry = Vec::new();
+    put_bytes(&mut entry, &receipt).unwrap();
+    let target = &writers[3];
+    let retained = target.snapshot().unwrap();
+    let retained_root = retained.root();
+    let prepared = retained.prepare(&target.crypto(), 1, &[entry]).unwrap();
+    // A validated token is bound to its exact event, even before persistence.
+    let validated = target.deferred_reserve(&payment).unwrap();
+    assert!(matches!(
+        validated.check_current(&retained, &events::Event::Reserve(conflicting.clone())),
+        Err(StoreError::Integrity)
+    ));
+    assert!(matches!(
+        validated.check_current(
+            &retained,
+            &events::Event::Publish {
+                payment: payment.clone(),
+                rc: rc.clone()
+            }
+        ),
+        Err(StoreError::Integrity)
+    ));
+    let mut changed_context = validated;
+    changed_context.context.network[0] ^= 1;
+    assert!(matches!(
+        changed_context.check_current(&retained, &events::Event::Reserve(payment.clone())),
+        Err(StoreError::Integrity)
+    ));
+
+    // These private operations occur after preparation; the losing reservation
+    // survives the public certificate and consumes its original lifetime budget.
+    let losing_vote = must_vote(target.reserve(&conflicting).unwrap());
+    target.mark_delivered(losing_vote.id).unwrap();
+    let publication = must_vote(target.publish(&payment, &rc).unwrap());
+    let staged = target.stage_checkpoint(prepared, [0x79; 32]).unwrap();
+    target.learn_receipt(&receipt).unwrap();
+    target.mark_delivered(publication.id).unwrap();
+    let before_commit = target.status().unwrap();
+    assert_eq!(before_commit.reserve_count, 1);
+    assert!(target.pending_votes().unwrap().is_empty());
+    let committed = target.commit_checkpoint(1, staged.input_hash).unwrap();
+    assert_eq!(committed.height, 1);
+    assert_eq!(target.status().unwrap().reserve_count, 1);
+    assert!(!target.status().unwrap().signing_halted);
+    assert!(target.pending_votes().unwrap().is_empty());
+    assert!(target.resume_pending_votes().unwrap().is_empty());
+    assert_eq!(
+        must_vote(target.reserve(&conflicting).unwrap()),
+        PendingVote {
+            delivered: true,
+            ..losing_vote.clone()
+        }
+    );
+    assert_eq!(
+        target.reserve(&payment).unwrap(),
+        VoteOutcome::AlreadyCheckpointed
+    );
+    assert_eq!(retained.height(), 0);
+    assert_eq!(retained.root(), retained_root);
+    assert_eq!(retained.tree_size(), genesis.tree_size());
+    let verified_losing = target
+        .crypto()
+        .verify_payment(
+            &conflicting,
+            &retained.payment_context(),
+            retained.accepted_roots(),
+        )
+        .unwrap();
+    for nf in verified_losing.nullifiers() {
+        assert_eq!(
+            target.artifact("reserve_history", nf).unwrap(),
+            Some(verified_losing.tx_id().to_vec())
+        );
+    }
+    // Empty activation retains a duplicate root and its separate history row.
+    let snapshot = target.snapshot().unwrap();
+    let empty = snapshot.prepare(&target.crypto(), 2, &[]).unwrap();
+    let empty_staged = target.stage_checkpoint(empty, [0x7a; 32]).unwrap();
+    target
+        .commit_checkpoint(2, empty_staged.input_hash)
+        .unwrap();
+    let after = target.snapshot().unwrap();
+    assert_eq!(after.root(), snapshot.root());
+    assert_eq!(
+        after.accepted_roots().len(),
+        snapshot.accepted_roots().len() + 1
+    );
+    assert_eq!(
+        after.accepted_roots().get(snapshot.accepted_roots().len()),
+        Some(&snapshot.root())
+    );
+    drop(writers);
+    let reopened = open(&root, 3, &genesis);
+    assert_eq!(reopened.committed_head().unwrap().height, 2);
+    assert_eq!(reopened.status().unwrap().reserve_count, 1);
+    assert!(reopened.pending_votes().unwrap().is_empty());
+    assert_eq!(
+        must_vote(reopened.reserve(&conflicting).unwrap()),
+        PendingVote {
+            delivered: true,
+            ..losing_vote
+        }
     );
 }
 

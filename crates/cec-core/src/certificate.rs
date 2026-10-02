@@ -1,14 +1,34 @@
 //! Strict individual Ed25519 certificates (document 05). No batch/legacy path.
+use crate::certificate_cache::CertificateCache;
 use crate::{
     Error, Id, Result,
     wire::{Context, Phase, Reader, hash, put_bytes},
 };
 use ed25519_dalek::{Signature, VerifyingKey};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, atomic::Ordering},
+};
+
+fn timed_strict_verify(
+    key: &VerifyingKey,
+    message: &[u8],
+    signature: &Signature,
+    elapsed: &std::sync::atomic::AtomicU64,
+) -> std::result::Result<(), ed25519_dalek::SignatureError> {
+    let started = std::time::Instant::now();
+    let result = key.verify_strict(message, signature);
+    elapsed.fetch_add(
+        started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+        Ordering::Relaxed,
+    );
+    result
+}
 
 #[derive(Clone, Debug)]
 pub struct Roster {
-    keys: Vec<VerifyingKey>,
+    keys: Arc<Vec<VerifyingKey>>,
+    cache: Arc<CertificateCache>,
     q: usize,
     f: usize,
 }
@@ -38,7 +58,15 @@ impl Roster {
         if q != n - f || 2 * q - n <= f {
             return Err(Error::InvalidRoster);
         }
-        Ok(Self { keys, q, f })
+        Ok(Self {
+            keys: Arc::new(keys),
+            q,
+            f,
+            cache: Arc::new(CertificateCache::default()),
+        })
+    }
+    pub fn verification_metrics(&self) -> serde_json::Value {
+        self.cache.snapshot()
     }
     pub fn len(&self) -> usize {
         self.keys.len()
@@ -66,8 +94,14 @@ impl Roster {
         }
         for (key, sig) in self.keys.iter().zip(signatures) {
             let statement = Self::possession_statement(challenge, key.to_bytes())?;
-            key.verify_strict(&statement, &Signature::from_bytes(sig))
-                .map_err(|_| Error::InvalidRoster)?;
+            self.cache.signatures.fetch_add(1, Ordering::Relaxed);
+            timed_strict_verify(
+                key,
+                &statement,
+                &Signature::from_bytes(sig),
+                &self.cache.signature_ns,
+            )
+            .map_err(|_| Error::InvalidRoster)?;
         }
         Ok(())
     }
@@ -76,9 +110,12 @@ impl Roster {
             .keys
             .get(vote.signer as usize)
             .ok_or(Error::InvalidCertificate)?;
-        key.verify_strict(
+        self.cache.signatures.fetch_add(1, Ordering::Relaxed);
+        timed_strict_verify(
+            key,
             &context.statement(vote.phase, vote.tx),
             &Signature::from_bytes(&vote.signature),
+            &self.cache.signature_ns,
         )
         .map_err(|_| Error::InvalidCertificate)
     }
@@ -218,20 +255,35 @@ impl Certificate {
     }
     pub fn verify(&self, context: &Context, roster: &Roster) -> Result<VerifiedCertificate> {
         self.shape(roster)?;
+        let raw = self.encode()?;
+        let cache_key = CertificateCache::key(context, &raw);
+        if let Some(verified) = roster.cache.get(cache_key, context, &raw) {
+            return Ok(verified);
+        }
         let statement = context.statement(self.phase, self.tx);
         let mut sigs = self.signatures.iter();
         for (i, key) in roster.keys.iter().enumerate() {
             if self.bitmap[i / 8] & (1 << (i % 8)) != 0 {
                 let sig = sigs.next().ok_or(Error::InvalidCertificate)?;
-                key.verify_strict(&statement, &Signature::from_bytes(sig))
-                    .map_err(|_| Error::InvalidCertificate)?;
+                roster.cache.signatures.fetch_add(1, Ordering::Relaxed);
+                timed_strict_verify(
+                    key,
+                    &statement,
+                    &Signature::from_bytes(sig),
+                    &roster.cache.signature_ns,
+                )
+                .map_err(|_| Error::InvalidCertificate)?;
             }
         }
-        Ok(VerifiedCertificate {
+        let verified = VerifiedCertificate {
             certificate: self.clone(),
             context: *context,
             roster_keys: roster.keys().collect(),
-        })
+        };
+        roster
+            .cache
+            .insert(cache_key, *context, raw, verified.clone(), roster.len());
+        Ok(verified)
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut out = vec![self.phase as u8];
@@ -317,3 +369,7 @@ impl<'a> Receipt<'a> {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+#[path = "certificate_cache_tests.rs"]
+mod cache_tests;

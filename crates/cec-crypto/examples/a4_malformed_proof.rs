@@ -14,11 +14,12 @@ use orchard::{
     Action, Bundle,
     builder::{Builder, BundleType},
     bundle::Authorized,
-    circuit::{ProvingKey, VerifyingKey},
+    circuit::ProvingKey,
     keys::SpendAuthorizingKey,
     value::NoteValue,
 };
-use rand_core::OsRng;
+use rand_10::rngs::SysRng;
+use rand_core_10::UnwrapErr;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -105,7 +106,7 @@ fn encode_action<A>(out: &mut Vec<u8>, action: &Action<A>) {
     out.extend_from_slice(&action.cmx().to_bytes());
     let ciphertext = action.encrypted_note();
     out.extend_from_slice(&ciphertext.epk_bytes);
-    out.extend_from_slice(&ciphertext.enc_ciphertext);
+    out.extend_from_slice(&ciphertext.enc_ciphertext.0);
     out.extend_from_slice(&ciphertext.out_ciphertext);
 }
 
@@ -156,9 +157,9 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn construct(args: &Args) -> Result<Vec<u8>> {
-    let mut rng = OsRng;
+    let mut rng = UnwrapErr(SysRng);
     let proving_key = ProvingKey::build(VERSION.circuit_version());
-    let verifying_key = VerifyingKey::build(VERSION.circuit_version());
+    let verifying_key = proving_key.verifying_key();
     let sender = generate_spending_key();
     let receiver = generate_spending_key();
     let sender_view = FullViewingKey::from(&sender);
@@ -308,7 +309,13 @@ fn construct(args: &Args) -> Result<Vec<u8>> {
         Some(CryptoError::MissingProfile | CryptoError::ProfileMismatch) => {
             return Err(Failure("UNEXPECTED_PROFILE"));
         }
-        Some(CryptoError::Build | CryptoError::TreeFull | CryptoError::Witness) => {
+        Some(
+            CryptoError::Build
+            | CryptoError::TreeFull
+            | CryptoError::Witness
+            | CryptoError::VerificationBusy
+            | CryptoError::VerificationExecution,
+        ) => {
             return Err(Failure("UNEXPECTED_INTERNAL_CLASS"));
         }
         None => return Err(Failure("UNEXPECTED_PAYMENT_ACCEPTANCE")),

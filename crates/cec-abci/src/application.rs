@@ -18,6 +18,8 @@ pub struct CecApplication {
     writer: Arc<DurableWriter>,
     genesis: Arc<ApplicationGenesis>,
     selected_commit: Arc<Mutex<Option<(u64, Id)>>>,
+    candidates: Arc<Mutex<crate::candidate_cache::CandidateCache>>,
+    crypto: Arc<cec_crypto::NativeCrypto>,
     handshake_observed: Arc<AtomicBool>,
 }
 
@@ -38,7 +40,10 @@ fn reject_or_stop(error: LedgerError) {
         error,
         LedgerError::ResourceLimit
             | LedgerError::Crypto(
-                cec_crypto::CryptoError::MissingProfile | cec_crypto::CryptoError::ProfileMismatch
+                cec_crypto::CryptoError::MissingProfile
+                    | cec_crypto::CryptoError::ProfileMismatch
+                    | cec_crypto::CryptoError::VerificationBusy
+                    | cec_crypto::CryptoError::VerificationExecution
             )
     ) {
         require::<()>(Err(error));
@@ -66,10 +71,13 @@ impl CecApplication {
         {
             return Err(cec_store::StoreError::Configuration);
         }
+        let crypto = writer.crypto();
         Ok(Self {
             writer,
             genesis,
             selected_commit: Arc::new(Mutex::new(None)),
+            candidates: Arc::new(Mutex::new(crate::candidate_cache::CandidateCache::default())),
+            crypto,
             handshake_observed: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -82,6 +90,7 @@ impl CecApplication {
     }
 
     fn snapshot(&self) -> Ledger {
+        let _span = crate::callback_metrics::Span::new(6);
         require(self.writer.snapshot())
     }
 }
@@ -111,8 +120,15 @@ impl Application for CecApplication {
     }
 
     fn check_tx(&self, request: RequestCheckTx) -> ResponseCheckTx {
+        let _span =
+            crate::callback_metrics::Span::new(if request.r#type == CheckTxType::Recheck as i32 {
+                1
+            } else {
+                0
+            });
         let snapshot = self.snapshot();
-        let result = snapshot.validate_entry(&self.genesis.crypto(), &request.tx);
+        crate::callback_metrics::state_recheck();
+        let result = snapshot.validate_entry(&self.crypto, &request.tx);
         let code = match result {
             Ok(_) => 0,
             Err(error) => {
@@ -127,20 +143,31 @@ impl Application for CecApplication {
     }
 
     fn prepare_proposal(&self, request: RequestPrepareProposal) -> ResponsePrepareProposal {
+        let _span = crate::callback_metrics::Span::new(2);
         let snapshot = self.snapshot();
         if u64::try_from(request.height).ok() != snapshot.height().checked_add(1)
             || request.max_tx_bytes < 0
         {
             require::<()>(Err("unexpected native PrepareProposal height/bound"));
         }
+        crate::callback_metrics::native_prepare_limit(request.max_tx_bytes);
         let limits = snapshot.descriptor().limits();
-        let crypto = self.genesis.crypto();
-        let mut candidates = request
+        let crypto = self.crypto.clone();
+        let offered = request
             .txs
             .into_iter()
             .take(limits.max_checkpoint_transactions.saturating_mul(4))
-            .filter_map(|bytes| match snapshot.entry_id(&bytes) {
-                Ok(id) => Some((id, bytes)),
+            .collect::<Vec<_>>();
+        let raw = offered
+            .iter()
+            .map(|entry| entry.to_vec())
+            .collect::<Vec<_>>();
+        let checked = snapshot.validate_candidates(&crypto, &raw);
+        let mut candidates = offered
+            .into_iter()
+            .zip(checked)
+            .filter_map(|(bytes, result)| match result {
+                Ok(payment) => Some((*payment.tx_id(), bytes, payment)),
                 Err(error) => {
                     reject_or_stop(error);
                     None
@@ -153,7 +180,7 @@ impl Application for CecApplication {
         let mut bytes = 0_usize;
         let mut native_bytes = 0_usize;
         let mut selected = Vec::new();
-        for (id, entry) in candidates {
+        for (id, entry, payment) in candidates {
             if selected.len() == limits.max_checkpoint_transactions {
                 break;
             }
@@ -173,13 +200,6 @@ impl Application for CecApplication {
             {
                 continue;
             }
-            let payment = match snapshot.validate_entry(&crypto, &entry) {
-                Ok(payment) => payment,
-                Err(error) => {
-                    reject_or_stop(error);
-                    continue;
-                }
-            };
             if payment
                 .nullifiers()
                 .iter()
@@ -205,11 +225,18 @@ impl Application for CecApplication {
             .map(|entry| entry.to_vec())
             .collect::<Vec<_>>();
         // Verify the full selected batch, including arithmetic/root semantics.
-        require(snapshot.prepare(&crypto, request.height as u64, &raw));
+        let prepared = require(snapshot.prepare(&crypto, request.height as u64, &raw));
+        require(
+            self.candidates
+                .lock()
+                .map_err(|_| "candidate cache lock poisoned"),
+        )
+        .insert(&snapshot, prepared);
         ResponsePrepareProposal { txs: selected }
     }
 
     fn process_proposal(&self, request: RequestProcessProposal) -> ResponseProcessProposal {
+        let _span = crate::callback_metrics::Span::new(3);
         let snapshot = self.snapshot();
         let entries = request
             .txs
@@ -217,13 +244,34 @@ impl Application for CecApplication {
             .map(|entry| entry.to_vec())
             .collect::<Vec<_>>();
         let valid = match u64::try_from(request.height) {
-            Ok(height) => match snapshot.prepare(&self.genesis.crypto(), height, &entries) {
-                Ok(_) => true,
-                Err(error) => {
-                    reject_or_stop(error);
-                    false
+            Ok(height) => {
+                let cached = require(
+                    self.candidates
+                        .lock()
+                        .map_err(|_| "candidate cache lock poisoned"),
+                )
+                .get(&snapshot, height, &entries);
+                crate::callback_metrics::candidate(cached.is_some());
+                if cached.is_some() {
+                    true
+                } else {
+                    match snapshot.prepare(&self.crypto, height, &entries) {
+                        Ok(prepared) => {
+                            require(
+                                self.candidates
+                                    .lock()
+                                    .map_err(|_| "candidate cache lock poisoned"),
+                            )
+                            .insert(&snapshot, prepared);
+                            true
+                        }
+                        Err(error) => {
+                            reject_or_stop(error);
+                            false
+                        }
+                    }
                 }
-            },
+            }
             Err(_) => false,
         };
         ResponseProcessProposal {
@@ -236,6 +284,7 @@ impl Application for CecApplication {
     }
 
     fn finalize_block(&self, request: RequestFinalizeBlock) -> ResponseFinalizeBlock {
+        let _span = crate::callback_metrics::Span::new(4);
         let height = require(u64::try_from(request.height));
         let block_hash: Id = require(
             request
@@ -249,7 +298,26 @@ impl Application for CecApplication {
             .iter()
             .map(|entry| entry.to_vec())
             .collect::<Vec<_>>();
-        let record = require(self.writer.prepare_checkpoint(height, &entries, block_hash));
+        // Durable replay/conflict semantics precede any in-memory reuse. The
+        // parent may already have advanced after an exact repeated FinalizeBlock.
+        let existing = require(self.writer.checkpoint_record(height));
+        let record = if existing.is_some() {
+            require(self.writer.prepare_checkpoint(height, &entries, block_hash))
+        } else {
+            let snapshot = self.snapshot();
+            let prepared = require(
+                self.candidates
+                    .lock()
+                    .map_err(|_| "candidate cache lock poisoned"),
+            )
+            .get(&snapshot, height, &entries);
+            crate::callback_metrics::candidate(prepared.is_some());
+            if let Some(prepared) = prepared {
+                require(self.writer.stage_checkpoint(prepared, block_hash))
+            } else {
+                require(self.writer.prepare_checkpoint(height, &entries, block_hash))
+            }
+        };
         *require(
             self.selected_commit
                 .lock()
@@ -263,6 +331,7 @@ impl Application for CecApplication {
     }
 
     fn commit(&self) -> ResponseCommit {
+        let _span = crate::callback_metrics::Span::new(5);
         let selected = *require(
             self.selected_commit
                 .lock()
@@ -270,10 +339,17 @@ impl Application for CecApplication {
         );
         let (height, input_hash) = require(selected.ok_or("Commit without selected FinalizeBlock"));
         require(self.writer.commit_checkpoint(height, input_hash));
+        require(
+            self.candidates
+                .lock()
+                .map_err(|_| "candidate cache lock poisoned"),
+        )
+        .clear();
         ResponseCommit { retain_height: 0 }
     }
 
     fn query(&self, request: RequestQuery) -> ResponseQuery {
+        let _span = crate::callback_metrics::Span::new(7);
         if request.path != "/cec/state"
             || !request.data.is_empty()
             || request.prove
@@ -315,6 +391,10 @@ impl Application for CecApplication {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "p1_tests.rs"]
+mod p1_tests;
 
 #[cfg(test)]
 mod tests {

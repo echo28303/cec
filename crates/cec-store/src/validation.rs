@@ -1,11 +1,14 @@
 //! Private immutable event-bound validation and bounded native worker admission.
-use crate::{StoreError, events::Event, writer::WriterResourceLimits};
+#[cfg(test)]
+use crate::writer::WriterResourceLimits;
+use crate::{StoreError, events::Event};
 use cec_core::{
     certificate::{Certificate, Receipt, VerifiedCertificate},
     wire::{Context, Phase},
 };
 use cec_crypto::{NativeCrypto, VerifiedPayment};
 use cec_ledger::{Ledger, PreparedCheckpoint};
+#[cfg(test)]
 use std::sync::{Condvar, Mutex};
 
 pub(crate) struct Validated {
@@ -17,6 +20,21 @@ pub(crate) struct Validated {
 }
 impl Validated {
     pub fn new(ledger: &Ledger, crypto: &NativeCrypto, event: &Event) -> Result<Self, StoreError> {
+        Self::validate(ledger, crypto, event, false)
+    }
+    pub fn admission(
+        ledger: &Ledger,
+        crypto: &NativeCrypto,
+        event: &Event,
+    ) -> Result<Self, StoreError> {
+        Self::validate(ledger, crypto, event, true)
+    }
+    fn validate(
+        ledger: &Ledger,
+        crypto: &NativeCrypto,
+        event: &Event,
+        admission: bool,
+    ) -> Result<Self, StoreError> {
         let mut v = Self {
             event: event.clone(),
             context: ledger.context(),
@@ -28,7 +46,15 @@ impl Validated {
             if raw.len() > ledger.descriptor().limits().max_transaction_bytes {
                 return Err(StoreError::Limit);
             }
-            Ok(crypto.verify_payment(raw, &ledger.payment_context(), ledger.accepted_roots())?)
+            Ok(if admission {
+                crypto.verify_payment_admission(
+                    raw,
+                    &ledger.payment_context(),
+                    ledger.accepted_roots(),
+                )?
+            } else {
+                crypto.verify_payment(raw, &ledger.payment_context(), ledger.accepted_roots())?
+            })
         };
         match event {
             Event::Reserve(raw) => v.payment = Some(native(raw)?),
@@ -90,12 +116,15 @@ impl Validated {
 }
 /// Configured proof workers and bounded waiting requests per writer. This is
 /// local admission control, not a consensus or cryptographic parameter.
+#[cfg(test)]
 pub(crate) struct VerificationGate {
     counts: Mutex<(usize, usize)>,
     ready: Condvar,
     limits: WriterResourceLimits,
 }
+#[cfg(test)]
 pub(crate) struct Permit<'a>(&'a VerificationGate);
+#[cfg(test)]
 impl VerificationGate {
     pub fn new(limits: WriterResourceLimits) -> Result<Self, StoreError> {
         limits.check()?;
@@ -124,6 +153,7 @@ impl VerificationGate {
         Ok(Permit(self))
     }
 }
+#[cfg(test)]
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
         if let Ok(mut c) = self.0.counts.lock() {

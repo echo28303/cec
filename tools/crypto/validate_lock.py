@@ -4,8 +4,10 @@ import hashlib
 import json
 from pathlib import Path
 from jsonschema import Draft202012Validator
+from source_inputs import support_context
 
 ROOT = Path(__file__).resolve().parents[2]
+SOURCE_BASE, SUPPORT = support_context(ROOT)
 ART = ROOT / 'artifacts'
 load = lambda p: json.loads(p.read_text())
 sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
@@ -18,8 +20,8 @@ Draft202012Validator.check_schema(schema)
 Draft202012Validator(schema).validate(lock)
 assert sha(schema_path) == schema_provenance['derived_schema_sha256']
 assert sha(ART / 'schemas/crypto-lock.schema.json') == schema_provenance['original_schema_sha256']
-report = (ROOT.parent / lock['compatibility_report_path']).resolve(strict=True)
-assert report.is_relative_to((ROOT.parent / 'cec-support/reports').resolve())
+report = (SOURCE_BASE / lock['compatibility_report_path']).resolve(strict=True)
+assert report.is_relative_to((SUPPORT / 'reports').resolve())
 for field, path in [('cargo_lock_sha256', ROOT / 'Cargo.lock'),
                     ('compatibility_report_sha256', report),
                     ('positive_vector_sha256', ART / 'native-vectors/payment.bin'),
@@ -28,8 +30,8 @@ for field, path in [('cargo_lock_sha256', ROOT / 'Cargo.lock'),
 assert lock['verification_key_fingerprint']['value_hex'] == sha(ART / 'verification-key.bin')
 assert lock['qualification_evidence_sha256'] == provenance['qualification_evidence_sha256']
 for name, digest in lock['qualification_evidence_sha256'].items():
-    path = (ROOT.parent / provenance['qualification_evidence_paths'][name]).resolve(strict=True)
-    assert path.is_relative_to((ROOT.parent / 'cec-support/evidence').resolve())
+    path = (SOURCE_BASE / provenance['qualification_evidence_paths'][name]).resolve(strict=True)
+    assert path.is_relative_to((SUPPORT / 'evidence').resolve())
     assert sha(path) == digest
 profile = load(ART / 'crypto-profile.json')
 for key in ('profile_name', 'protocol_version', 'circuit_version', 'value_pool',

@@ -204,6 +204,28 @@ fn outbox_id(node: &Node, kind: u8, body: &[u8]) -> Option<u64> {
         .map(|p| p.id)
 }
 pub async fn run(config: Config, create: bool) -> Result<()> {
+    run_inner(config, create, |application| application).await
+}
+
+/// Dedicated test composition only; the production entry always uses identity.
+#[cfg(test)]
+pub(crate) async fn run_with_application<App, Wrap>(
+    config: Config,
+    create: bool,
+    wrap: Wrap,
+) -> Result<()>
+where
+    App: cec_abci::NativeApplication,
+    Wrap: FnOnce(CecApplication) -> App,
+{
+    run_inner(config, create, wrap).await
+}
+
+async fn run_inner<App, Wrap>(config: Config, create: bool, wrap: Wrap) -> Result<()>
+where
+    App: cec_abci::NativeApplication,
+    Wrap: FnOnce(CecApplication) -> App,
+{
     let profile = ProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
     let genesis = Arc::new(
         ApplicationGenesis::load(
@@ -319,6 +341,7 @@ pub async fn run(config: Config, create: bool) -> Result<()> {
     };
     let abci = config.abci_address;
     let observed_application = application.clone();
+    let application = wrap(application);
     std::thread::Builder::new()
         .name("cec-abci".into())
         .spawn(move || {
