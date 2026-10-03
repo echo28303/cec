@@ -37,6 +37,9 @@ use std::{
 };
 use tokio::sync::{Semaphore, mpsc};
 
+#[path = "readiness_handoff_tests.rs"]
+pub(crate) mod readiness_handoff_tests;
+
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn owner() -> TestResult<u32> {
@@ -309,6 +312,16 @@ async fn retained_reads(
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[ignore = "requires a fresh genuine n4 CEC lab run in CEC_NODE_LOW_DISK_RUN; retains application-only histories"]
 async fn genuine_low_free_space_preserves_publication_reads_and_checkpoint() -> TestResult {
+    case(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires a separate fresh genuine n4 CEC lab fixture; no native engines; retains histories"]
+async fn genuine_collector_readiness_handoff() -> TestResult {
+    case(true).await
+}
+
+async fn case(readiness_handoff: bool) -> TestResult {
     assert_eq!(
         rayon::current_num_threads(),
         1,
@@ -565,9 +578,34 @@ async fn genuine_low_free_space_preserves_publication_reads_and_checkpoint() -> 
         run_id: config.anchor_sync.run_id.clone(),
         provenance: health::provenance()?,
         database: config.database.clone(),
-        minimum_free_disk_bytes: minimum,
+        minimum_free_disk_bytes: if readiness_handoff { 1 } else { minimum },
         anchor_sync: crate::anchor_sync::Shared::new()?,
     });
+    if readiness_handoff {
+        readiness_handoff_tests::run_case(
+            &node,
+            &writers,
+            &configs,
+            &payment,
+            tx,
+            &nfs,
+            &config.identity,
+        )
+        .await?;
+        assert_eq!(
+            (0..4)
+                .map(|i| native_zero(&run, i))
+                .collect::<TestResult<Vec<_>>>()?,
+            native_before
+        );
+        assert!(
+            private_json(&run.join("processes.json"), 65_536)?["processes"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        return Ok(());
+    }
     let untouched = durable_view(&node.writer, &config.identity, tx, &nfs)?;
     assert!(untouched.artifacts.iter().all(Vec::is_empty));
     assert!(untouched.history.iter().all(Option::is_none));

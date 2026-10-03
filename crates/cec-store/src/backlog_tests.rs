@@ -42,7 +42,11 @@ fn config(root: &Path, index: usize) -> WriterConfig {
 fn assert_complete(snapshot: PaymentBacklogSnapshot, pending: u64, finalized: u64, examined: u64) {
     assert_eq!(
         snapshot,
-        PaymentBacklogSnapshot::observed(pending, finalized, examined, false)
+        if snapshot.observation == "durable_aggregate" {
+            PaymentBacklogSnapshot::aggregate(pending, finalized, examined)
+        } else {
+            PaymentBacklogSnapshot::observed(pending, finalized, examined, false)
+        }
     );
     assert_eq!(snapshot.pending_total, Some(pending));
     assert_eq!(snapshot.final_total, Some(finalized));
@@ -413,7 +417,30 @@ fn native_pending_final_checkpoint_and_coherent_snapshot() {
     let pc_variant = cert(&ledger, Phase::Publish, tx, &published[1..]);
     let variant = Receipt::encode(&payment, &rc_variant, &pc_variant).unwrap();
     assert_ne!(receipt, variant);
-    writers[0].learn_receipt(&variant).unwrap();
+    // The database has the receipt variant but the continuity guard has not yet
+    // committed. A failed writer cannot publish its partial-generation counts;
+    // reopening retains original signing state and completes exact recovery.
+    writers[0].inject(crate::tests::Fault {
+        point: crate::tests::Point::AfterDatabase,
+        action: crate::tests::Action::Error,
+        occurrence: 1,
+        seen: 0,
+    });
+    assert!(writers[0].learn_receipt(&variant).is_err());
+    assert_unavailable(
+        writers[0].health_snapshot().unwrap().payment_backlog,
+        PaymentBacklogUnavailable::SigningHalted,
+    );
+    drop(writers.remove(0));
+    writers.insert(
+        0,
+        DurableWriter::open(
+            config(&root, 0),
+            ledger.clone(),
+            ProfileArtifacts::embedded(),
+        )
+        .unwrap(),
+    );
     assert_eq!(
         writers[0]
             .artifacts(ArtifactKind::Receipt, tx, 4)

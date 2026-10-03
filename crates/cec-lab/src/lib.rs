@@ -5,7 +5,7 @@ use cec_abci::{
     genesis::{ApplicationGenesis, EngineAppState},
     observer::VerifiedReplay,
 };
-use cec_core::{Id, cj};
+use cec_core::{Id, certificate::Certificate, cj};
 use cec_crypto::{NativeCrypto, PaymentOutput, ProfileArtifacts};
 use cec_ledger::{Ledger, NetworkDescriptor, generate_genesis};
 use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig};
@@ -24,8 +24,29 @@ use std::{
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const MAX_INPUT: u64 = 1024 * 1024;
-const MAX_WALLETS: usize = 200;
+// Operational construction bounds: 1,000 independent sender/recipient pairs
+// plus finite setup inventory. They do not enter deterministic block validity.
+const MAX_INPUT: u64 = 4 * 1024 * 1024;
+const MAX_WALLETS: usize = 2048;
+const MAX_ALLOCATIONS: usize = 2048;
+const MAX_AGGREGATE_WORKERS: usize = 256;
+const MAX_APP_STATE: usize = 63 * 1024 * 1024;
+pub const DEFAULT_NATIVE_BLOCK_MAX_BYTES: usize = 32 * 1024 * 1024;
+fn default_native_block_max_bytes() -> usize {
+    DEFAULT_NATIVE_BLOCK_MAX_BYTES
+}
+fn default_aggregate_worker_budget() -> usize {
+    128
+}
+fn default_initializer_proof_threads() -> usize {
+    8
+}
+fn require_initializer_pool_threads(requested: usize, actual: usize) -> Result<()> {
+    if !(1..=8).contains(&requested) || requested != actual {
+        return Err("LAB_INITIALIZER_PROOF_POOL_MISMATCH".into());
+    }
+    Ok(())
+}
 pub const REFERENCE_PROFILE_NAME: &str = "CEC-IRONWOOD-V3";
 pub const REFERENCE_DRIVER: &[u8] = include_bytes!("../../../scripts/cec-lab");
 
@@ -84,6 +105,9 @@ pub struct WalletPlan {
 pub struct LocalPlan {
     pub checkpoint_interval_ms: u64,
     pub proof_workers: usize,
+    /// Setup-only inner-proof pool; generation ends before runtime timing.
+    #[serde(default = "default_initializer_proof_threads")]
+    pub initializer_proof_threads: usize,
     pub verification_workers: usize,
     pub node_proof_threads: usize,
     pub collector_workers: usize,
@@ -91,6 +115,12 @@ pub struct LocalPlan {
     pub max_per_peer: usize,
     pub request_timeout_ms: u64,
     pub engine_workers: usize,
+    /// Native block envelope, separate from exact CEC transaction payload bytes.
+    #[serde(default = "default_native_block_max_bytes")]
+    pub native_block_max_bytes: usize,
+    /// Declared finite aggregate execution budget, checked before fresh keys.
+    #[serde(default = "default_aggregate_worker_budget")]
+    pub aggregate_worker_budget: usize,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -136,19 +166,42 @@ impl Plan {
             || !(1..=1024).contains(&limits.max_checkpoint_transactions)
             || !(100..=60_000).contains(&local.checkpoint_interval_ms)
             || !(1..=4).contains(&local.proof_workers)
+            || !(1..=8).contains(&local.initializer_proof_threads)
             || !(1..=4).contains(&local.verification_workers)
             || !(1..=4).contains(&local.node_proof_threads)
             || !(1..=4).contains(&local.collector_workers)
-            || !(1..=128).contains(&local.max_pending)
+            || !(1..=1024).contains(&local.max_pending)
             || local.max_per_peer == 0
             || local.max_per_peer > local.max_pending
             || !(100..=120_000).contains(&local.request_timeout_ms)
             || !(1..=4).contains(&local.engine_workers)
-            || self.validator_count * (local.node_proof_threads + local.engine_workers)
-                + local.proof_workers
-                > 32
+            || !(262_144..=DEFAULT_NATIVE_BLOCK_MAX_BYTES).contains(&local.native_block_max_bytes)
+            || !(1..=MAX_AGGREGATE_WORKERS).contains(&local.aggregate_worker_budget)
         {
             return Err("LAB_PLAN_OR_RESOURCE_LIMIT".into());
+        }
+        let workers = local
+            .node_proof_threads
+            .checked_add(local.engine_workers)
+            .and_then(|n| n.checked_add(local.verification_workers))
+            .and_then(|n| n.checked_add(local.collector_workers))
+            .and_then(|n| n.checked_mul(self.validator_count))
+            .and_then(|n| n.checked_add(local.proof_workers))
+            .ok_or("LAB_PLAN_OR_RESOURCE_LIMIT")?;
+        // Fresh generation and native runtime are non-overlapping phases.
+        if workers.max(local.initializer_proof_threads) > local.aggregate_worker_budget {
+            return Err("LAB_PLAN_OR_RESOURCE_LIMIT".into());
+        }
+        let needed = limits
+            .max_checkpoint_transactions
+            .checked_mul(6)
+            .and_then(|n| n.checked_add(limits.max_checkpoint_bytes))
+            // Conservative preliminary header/commit/evidence reserve. Native
+            // genesis inspection validates the exact max_data_bytes before start.
+            .and_then(|n| n.checked_add(131_072 + 1024 * self.validator_count + 8192))
+            .ok_or("LAB_NATIVE_CAPACITY")?;
+        if needed > local.native_block_max_bytes {
+            return Err("LAB_NATIVE_CAPACITY".into());
         }
         cj::decimal_amount(&self.fixed_fee_atomic, i64::MAX as u64)?;
         let mut names = BTreeSet::new();
@@ -164,7 +217,7 @@ impl Plan {
                 cj::decimal_amount(amount, i64::MAX as u64)?;
             }
         }
-        if outputs > 256 {
+        if outputs > MAX_ALLOCATIONS {
             return Err("LAB_ALLOCATION_LIMIT".into());
         }
         // Canonical ASCII and exact integer rules also apply to local generated
@@ -291,6 +344,37 @@ fn timing_phase(start_ns: u64, end_ns: u64) -> Result<Value> {
     Ok(json!({"start_ns":start_ns,"end_ns":end_ns,"elapsed_ns":elapsed_ns}))
 }
 
+// Construction holds one age-wallet lock at a time. The on-disk wallet/keyring
+// remains the original state; releasing a handle does not reset its history.
+fn with_created_wallet<T>(
+    run: &Path,
+    plan: &WalletPlan,
+    network: &NetworkDescriptor,
+    work: impl FnOnce(&mut Wallet) -> Result<T>,
+) -> Result<T> {
+    let mut wallet = Wallet::create(
+        &run.join("wallets").join(&plan.name),
+        &run.join("keyrings").join(&plan.name),
+        network.network_id(),
+        network.profile_id(),
+    )?;
+    work(&mut wallet)
+}
+fn with_initialized_wallet<T>(
+    run: &Path,
+    plan: &WalletPlan,
+    crypto: &NativeCrypto,
+    ledger: &Ledger,
+    work: impl FnOnce(&mut Wallet) -> Result<T>,
+) -> Result<T> {
+    let mut wallet = Wallet::open(
+        &run.join("wallets").join(&plan.name),
+        &run.join("keyrings").join(&plan.name),
+    )?;
+    wallet.initialize_genesis(crypto, ledger, ledger.genesis_hash())?;
+    work(&mut wallet)
+}
+
 /// Every key is fresh; operational wallet seeds are written only by age storage.
 pub fn generate(request: GenerationRequest) -> Result<Value> {
     let run = &request.run_directory;
@@ -318,6 +402,8 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
     // Direct internal generation is also an active-reference entry point.
     // Both artifact qualification and native known answers precede fresh keys.
     profile_identity()?;
+    let initializer_threads = cec_wallet::current_proof_pool_threads();
+    require_initializer_pool_threads(plan.local.initializer_proof_threads, initializer_threads)?;
     let crypto = NativeCrypto::checked_new()?;
     let mut operators = BTreeSet::new();
     let mut endpoints = BTreeSet::new();
@@ -404,31 +490,26 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
     private_directory(&run.join("keyrings"))?;
     private_directory(&run.join("wallet-configs"))?;
     private_directory(&run.join("public-history"))?;
-    let mut wallets = Vec::new();
     let mut allocations = Vec::new();
     let mut resolved_allocations = Vec::new();
     let mut receiver_set = BTreeSet::new();
     let wallet_creation_start_ns = timestamp()?;
     for wallet_plan in &plan.wallets {
-        let mut wallet = Wallet::create(
-            &run.join("wallets").join(&wallet_plan.name),
-            &run.join("keyrings").join(&wallet_plan.name),
-            network.network_id(),
-            network.profile_id(),
-        )?;
-        for encoded in &wallet_plan.allocations_atomic {
-            let address = wallet.receiver()?;
-            let receiver = decode_address(&address, &network.network_id())?;
-            let raw = hex::encode(receiver.to_raw_address_bytes());
-            if !receiver_set.insert(raw.clone()) {
-                return Err("LAB_DUPLICATE_RECEIVER".into());
+        with_created_wallet(run, wallet_plan, &network, |wallet| {
+            for encoded in &wallet_plan.allocations_atomic {
+                let address = wallet.receiver()?;
+                let receiver = decode_address(&address, &network.network_id())?;
+                let raw = hex::encode(receiver.to_raw_address_bytes());
+                if !receiver_set.insert(raw.clone()) {
+                    return Err("LAB_DUPLICATE_RECEIVER".into());
+                }
+                let value = cj::decimal_amount(encoded, i64::MAX as u64)?;
+                allocations.push(PaymentOutput::new(receiver, value));
+                resolved_allocations
+                    .push(json!({"recipient_receiver_hex":raw,"amount_atomic":encoded}));
             }
-            let value = cj::decimal_amount(encoded, i64::MAX as u64)?;
-            allocations.push(PaymentOutput::new(receiver, value));
-            resolved_allocations
-                .push(json!({"recipient_receiver_hex":raw,"amount_atomic":encoded}));
-        }
-        wallets.push(wallet);
+            Ok(())
+        })?;
     }
     let wallet_creation_end_ns = timestamp()?;
     let genesis_funding_start_ns = timestamp()?;
@@ -441,8 +522,8 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
     )?;
     let genesis_funding_end_ns = timestamp()?;
     let genesis_scan_start_ns = timestamp()?;
-    for wallet in &mut wallets {
-        wallet.initialize_genesis(&crypto, &ledger, ledger.genesis_hash())?;
+    for wallet_plan in &plan.wallets {
+        with_initialized_wallet(run, wallet_plan, &crypto, &ledger, |_| Ok(()))?;
     }
     let genesis_scan_end_ns = timestamp()?;
     let profile = ProfileArtifacts::embedded();
@@ -468,7 +549,13 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         genesis_bundles: artifacts.bundles,
         config_hash: ledger.context().config,
     };
-    write_new(&run.join("app-state.json"), &wrapper.encode()?)?;
+    let app_state = wrapper.encode()?;
+    // JSON bytes become InitChain.app_state_bytes; decoded protobuf overhead is
+    // checked by the native inspection contract before services can start.
+    if app_state.len() > MAX_APP_STATE {
+        return Err("LAB_APP_STATE_LIMIT".into());
+    }
+    write_new(&run.join("app-state.json"), &app_state)?;
     for (validator, identity) in request.validators.iter().zip(identities) {
         let directory = run.join("validators").join(&validator.operator_id);
         let writer = DurableWriter::create(
@@ -503,7 +590,17 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         "genesis_hash_hex":hex::encode(ledger.genesis_hash()),"genesis_state_hash_hex":hex::encode(ledger.state_hash()),
         "genesis_root_hex":hex::encode(ledger.root()),"issued_atomic":ledger.issued().to_string(),
         "validators":resolved["validators"],"wallet_names":plan.wallets.iter().map(|w|&w.name).collect::<Vec<_>>(),
-        "chain_id":ledger.chain_id(),"tree_size":ledger.tree_size()});
+        "chain_id":ledger.chain_id(),"tree_size":ledger.tree_size(),
+        "capacity":{
+            "initializer_proof_threads_requested":plan.local.initializer_proof_threads,
+            "initializer_proof_threads_actual":initializer_threads,
+            "certificate_max_bytes":Certificate::max_size(ledger.descriptor().roster())?,
+            "payment_bytes":cec_crypto::PAYMENT_BYTES,
+            "genesis_bundle_bytes":cec_crypto::GENESIS_BYTES,
+            "app_state_bytes":app_state.len(),
+            "genesis_allocation_count":allocations.len(),
+            "wallet_count":plan.wallets.len(),
+            "max_wallets":MAX_WALLETS,"max_allocations":MAX_ALLOCATIONS}});
     json_new(&run.join("generated-public.json"), &public)?;
     if let Some(path) = timings_path {
         json_new(
@@ -511,7 +608,9 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
             &json!({
                 "schema":"cec-lab-generation-timings-v1",
                 "clock":"CLOCK_MONOTONIC",
-                "wallet_count":wallets.len(),
+                "initializer_proof_threads_requested":plan.local.initializer_proof_threads,
+                "initializer_proof_threads_actual":initializer_threads,
+                "wallet_count":plan.wallets.len(),
                 "allocation_count":allocations.len(),
                 "wallet_creation":timing_phase(wallet_creation_start_ns, wallet_creation_end_ns)?,
                 "genesis_funding":timing_phase(genesis_funding_start_ns, genesis_funding_end_ns)?,
@@ -607,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_accepts_200_independent_wallet_requests_and_rejects_201() {
+    fn plan_accepts_1000_independent_wallet_requests_and_rejects_2049_wallets() {
         let mut plan = benchmark_plan();
         assert_eq!(plan.wallets.len(), 200);
         assert_eq!(
@@ -622,8 +721,18 @@ mod tests {
         assert!(encoded.len() as u64 <= MAX_INPUT);
         let decoded: Plan = serde_json::from_slice(&encoded).expect("plan round trip");
         assert!(decoded.validate().is_ok());
+        plan.wallets = (0..MAX_WALLETS)
+            .map(|index| WalletPlan {
+                name: format!("W{index:04}"),
+                allocations_atomic: vec![],
+            })
+            .collect();
+        for wallet in plan.wallets.iter_mut().take(1000) {
+            wallet.allocations_atomic.push("100".into());
+        }
+        assert!(plan.validate().is_ok());
         plan.wallets.push(WalletPlan {
-            name: "R101".into(),
+            name: "one-over".into(),
             allocations_atomic: vec![],
         });
         assert_eq!(
@@ -648,9 +757,9 @@ mod tests {
     }
 
     #[test]
-    fn plan_200_wallets_preserves_256_allocation_bound_and_amount_validation() {
+    fn plan_preserves_2048_allocation_bound_and_amount_validation() {
         let mut plan = benchmark_plan();
-        plan.wallets[0].allocations_atomic = vec!["100".into(); 157];
+        plan.wallets[0].allocations_atomic = vec!["100".into(); MAX_ALLOCATIONS - 99];
         assert!(plan.validate().is_ok());
         plan.wallets[0].allocations_atomic.push("100".into());
         assert_eq!(
@@ -667,7 +776,8 @@ mod tests {
         let mut plan = benchmark_plan();
         plan.validator_count = 15;
         plan.local.proof_workers = 2;
-        assert!(plan.validate().is_ok()); // 15 * (1 + 1) + 2 = 32.
+        plan.local.aggregate_worker_budget = 62;
+        assert!(plan.validate().is_ok()); // 15 * (1 + 1 + 1 + 1) + 2 = 62.
         plan.local.proof_workers = 3;
         assert_eq!(
             plan.validate().unwrap_err().to_string(),
@@ -679,6 +789,107 @@ mod tests {
             plan.validate().unwrap_err().to_string(),
             "LAB_PLAN_OR_RESOURCE_LIMIT"
         );
+    }
+
+    #[test]
+    fn initializer_pool_readback_must_match_before_fresh_keys() {
+        for threads in [1, 2, 4, 8] {
+            assert!(require_initializer_pool_threads(threads, threads).is_ok());
+        }
+        for (requested, actual) in [(8, 2), (2, 8), (0, 0), (9, 9)] {
+            assert_eq!(
+                require_initializer_pool_threads(requested, actual)
+                    .unwrap_err()
+                    .to_string(),
+                "LAB_INITIALIZER_PROOF_POOL_MISMATCH"
+            );
+        }
+    }
+
+    #[test]
+    fn initializer_proof_threads_are_bounded_separately_from_runtime() {
+        let value: Value =
+            serde_json::from_str(include_str!("../examples/local-plan.json")).unwrap();
+        let mut legacy = value.clone();
+        legacy["local"]
+            .as_object_mut()
+            .unwrap()
+            .remove("initializer_proof_threads");
+        let plan: Plan = serde_json::from_value(legacy).unwrap();
+        assert_eq!(plan.local.initializer_proof_threads, 8);
+        assert_eq!(plan.local.proof_workers, 2);
+        for threads in [1, 2, 4, 8] {
+            let mut plan = plan.clone();
+            plan.local.initializer_proof_threads = threads;
+            assert!(plan.validate().is_ok());
+        }
+        for threads in [0, 9, usize::MAX] {
+            let mut plan = plan.clone();
+            plan.local.initializer_proof_threads = threads;
+            assert!(plan.validate().is_err());
+        }
+        for threads in [json!(true), json!(-1), json!(1.5), json!("8")] {
+            let mut malformed = value.clone();
+            malformed["local"]["initializer_proof_threads"] = threads;
+            assert!(serde_json::from_value::<Plan>(malformed).is_err());
+        }
+        let mut bounded = plan;
+        bounded.validator_count = 1;
+        bounded.local.aggregate_worker_budget = 7;
+        assert!(bounded.validate().is_err());
+        bounded.local.aggregate_worker_budget = 8;
+        assert!(bounded.validate().is_ok());
+    }
+
+    #[test]
+    fn nsr_exact_capacity_and_operational_boundaries() {
+        let mut plan = benchmark_plan();
+        plan.validator_count = 9;
+        plan.local.max_pending = 1024;
+        plan.local.max_per_peer = 1024;
+        assert!(plan.validate().is_ok());
+        plan.local.max_pending = 1025;
+        assert!(plan.validate().is_err());
+        plan.local.max_pending = 1024;
+        plan.consensus_limits.max_checkpoint_bytes += 1;
+        assert!(plan.validate().is_err());
+        plan.consensus_limits.max_checkpoint_bytes -= 1;
+        plan.consensus_limits.max_checkpoint_transactions += 1;
+        assert!(plan.validate().is_err());
+        plan.consensus_limits.max_checkpoint_transactions -= 1;
+        plan.local.native_block_max_bytes = 262_144;
+        assert_eq!(
+            plan.validate().unwrap_err().to_string(),
+            "LAB_NATIVE_CAPACITY"
+        );
+        plan.local.native_block_max_bytes = DEFAULT_NATIVE_BLOCK_MAX_BYTES + 1;
+        assert!(plan.validate().is_err());
+        plan.local.native_block_max_bytes = DEFAULT_NATIVE_BLOCK_MAX_BYTES;
+        plan.local.node_proof_threads = usize::MAX;
+        assert!(plan.validate().is_err());
+    }
+
+    #[test]
+    fn nsr_legacy_explicit_small_profile_remains_bounded() {
+        let mut value: Value =
+            serde_json::from_str(include_str!("../examples/local-plan.json")).unwrap();
+        value["consensus_limits"]["max_checkpoint_bytes"] = json!(65_536);
+        value["consensus_limits"]["max_checkpoint_transactions"] = json!(16);
+        value["local"]
+            .as_object_mut()
+            .unwrap()
+            .remove("native_block_max_bytes");
+        value["local"]
+            .as_object_mut()
+            .unwrap()
+            .remove("aggregate_worker_budget");
+        let mut plan: Plan = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            plan.local.native_block_max_bytes,
+            DEFAULT_NATIVE_BLOCK_MAX_BYTES
+        );
+        plan.local.native_block_max_bytes = 262_144;
+        assert!(plan.validate().is_ok());
     }
 
     #[test]
@@ -735,3 +946,7 @@ mod tests {
         assert!(first > 0);
     }
 }
+
+#[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+#[path = "nsr_wallet_lifecycle_tests.rs"]
+mod nsr_wallet_lifecycle_tests;

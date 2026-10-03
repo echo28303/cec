@@ -310,6 +310,10 @@ fn shortened_drain_censors_at_the_declared_stop_without_extending_actions() {
     }
     rejected(w.scheduled(4), "ACTION_INDEX");
     rejected(Window::from_plan(u64::MAX, &plan), "CLOCK_BOUND");
+    rejected(
+        Window::from_plan(u64::MAX - 200_000_000_000, &nsr_plan(1, 1, 1)),
+        "CLOCK_BOUND",
+    );
 }
 
 #[test]
@@ -2293,4 +2297,1064 @@ fn primary_artifact_validation_failure_is_invalid_evidence() {
         },
     )));
     assert_primary_failure(&reducer, "INVALID_ARTIFACT_EVIDENCE", "INVALID_EVIDENCE");
+}
+
+fn nsr_plan(count: usize, spacing_ms: u64, drain_seconds: u64) -> ConcurrentPlan {
+    let mut value = plan_json();
+    value["schema"] = json!("cec-concurrent-load-plan-v5");
+    value["measured_actions"] = json!(count);
+    value["arrival_interval_ms"] = json!(spacing_ms);
+    value["offered_interval_ms"] = json!(count as u64 * spacing_ms);
+    value["drain_seconds"] = json!(drain_seconds);
+    value["action_deadline_seconds"] = json!(600);
+    value["preparation_deadline_seconds"] = json!(7200);
+    value["preparation_workers"] = json!(8);
+    value["issuer_workers"] = json!(8);
+    serde_json::from_value(value).expect("SYNTHETIC_NSR_PLAN")
+}
+
+#[test]
+fn nsr_admitted_retry_candidates_cover_both_issuers_and_preserve_legacy_selection() {
+    // Public structural buffers exercise the real issuer retention helper;
+    // they establish neither genuine proof validity nor Node deduplication.
+    let original = vec![19; cec_crypto::PAYMENT_BYTES];
+    let payment = Pending {
+        index: 1,
+        tx: cec_crypto::transaction_id(&original),
+        bytes: original.clone(),
+    };
+    for kind in [Kind::ConsensusOnly, Kind::RealWallet] {
+        let mut plan = nsr_plan(1000, 1, 240);
+        plan.kind = kind;
+        okay(plan.shape());
+        assert_eq!(plan.retry_rounds, 2);
+        for admitted in [false, true] {
+            let mut candidates = BTreeMap::new();
+            retain_retry_candidate(&mut candidates, &plan, &payment, admitted);
+            assert_eq!(candidates.len(), 1);
+            let retained = &candidates[&payment.index];
+            assert_eq!(retained.index, payment.index);
+            assert!(retained.tx == payment.tx && retained.bytes == original);
+            assert_eq!(sha(&retained.bytes), sha(&original));
+        }
+        for version in 1..=4 {
+            let mut value = plan_json();
+            value["schema"] = json!(format!("cec-concurrent-load-plan-v{version}"));
+            if version >= 3 {
+                value["offered_interval_ms"] = json!(60000);
+            }
+            if version == 4 {
+                value["measured_actions"] = json!(6);
+                value["arrival_interval_ms"] = json!(10000);
+            }
+            let mut legacy: ConcurrentPlan =
+                serde_json::from_value(value).expect("LEGACY_RETRY_PLAN");
+            legacy.kind = kind;
+            okay(legacy.shape());
+            for admitted in [false, true] {
+                let mut candidates = BTreeMap::new();
+                retain_retry_candidate(&mut candidates, &legacy, &payment, admitted);
+                assert_eq!(candidates.len(), usize::from(!admitted));
+            }
+        }
+    }
+}
+
+fn nsr_retry_test_window() -> Window {
+    // Nanosecond virtual windows exercise the real scheduling loop without
+    // sleeping or claiming native/proof validity for structural packet buffers.
+    Window {
+        start: 0,
+        end: 600,
+        stop: 900,
+        count: 2,
+        spacing_ns: 300,
+        drain_ns: 300,
+        calibration: false,
+        version: 5,
+        deadline_skew_ns: 0,
+        action_limit_ns: 600,
+    }
+}
+
+fn nsr_retry_test_candidates(count: usize) -> BTreeMap<usize, Pending> {
+    (1..=count)
+        .map(|index| {
+            let mut tx = [0; 32];
+            tx[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            (
+                index,
+                Pending {
+                    index,
+                    tx,
+                    bytes: (index as u64).to_le_bytes().to_vec(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn nsr_retry_test_complete(count: usize) -> Vec<AtomicBool> {
+    (0..=count).map(|_| AtomicBool::new(false)).collect()
+}
+
+#[test]
+fn nsr_deferred_retries_interleave_attempts_by_due_and_keep_original_packets() {
+    let window = nsr_retry_test_window();
+    let candidates = nsr_retry_test_candidates(2);
+    let complete = nsr_retry_test_complete(2);
+    let cancelled = AtomicBool::new(false);
+    let clock = std::cell::Cell::new(0);
+    let mut sent = Vec::new();
+    okay(retry_nsr(
+        &candidates,
+        window,
+        &cancelled,
+        &complete,
+        || clock.get(),
+        |duration| clock.set(clock.get() + duration.as_nanos() as u64),
+        |payment, attempt| {
+            assert_eq!(
+                payment.bytes.as_ptr(),
+                candidates[&payment.index].bytes.as_ptr()
+            );
+            assert!(payment.tx == candidates[&payment.index].tx);
+            sent.push((clock.get(), payment.index, attempt, payment.bytes.clone()));
+            Ok(())
+        },
+    ));
+    assert_eq!(
+        sent.iter()
+            .map(|(at, index, attempt, _)| (*at, *index, *attempt))
+            .collect::<Vec<_>>(),
+        vec![(200, 1, 1), (400, 1, 2), (500, 2, 1), (700, 2, 2)]
+    );
+    assert_eq!(candidates.len(), 2); // Four attempts remain two logical packets.
+    for (_, index, _, bytes) in sent {
+        assert_eq!(bytes, candidates[&index].bytes);
+    }
+}
+
+#[test]
+fn nsr_deferred_retry_reaches_collector_exit_after_old_immediate_sweeps() {
+    let mut window = nsr_retry_test_window();
+    window.count = 1;
+    window.action_limit_ns = 60;
+    let candidates = nsr_retry_test_candidates(1);
+    let complete = nsr_retry_test_complete(1);
+    let cancelled = AtomicBool::new(false);
+    let clock = std::cell::Cell::new(10);
+    // Controlled availability models only client cadence: immediate identical
+    // attempts at10 would both encounter pending, while normal exit occurs35.
+    assert!(clock.get() < 35);
+    let mut observations = Vec::new();
+    okay(retry_nsr(
+        &candidates,
+        window,
+        &cancelled,
+        &complete,
+        || clock.get(),
+        |duration| clock.set(clock.get() + duration.as_nanos() as u64),
+        |payment, attempt| {
+            let new_collection_opportunity = clock.get() >= 35;
+            observations.push((clock.get(), attempt, new_collection_opportunity));
+            assert_eq!(payment.bytes, candidates[&1].bytes);
+            if new_collection_opportunity {
+                complete[1].store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        },
+    ));
+    assert_eq!(observations, vec![(20, 1, false), (40, 2, true)]);
+}
+
+#[test]
+fn nsr_retry_due_uses_effective_cutoff_and_rejects_invalid_clocks_or_attempts() {
+    let mut window = nsr_retry_test_window();
+    window.stop = 550;
+    assert_eq!(okay(window.deadline(1)), 550);
+    assert_eq!(okay(window.deadline(2)), 550);
+    assert_eq!(okay(nsr_retry_due(window, 1, 1)), 183);
+    assert_eq!(okay(nsr_retry_due(window, 1, 2)), 366);
+    assert_eq!(okay(nsr_retry_due(window, 2, 1)), 383);
+    assert_eq!(okay(nsr_retry_due(window, 2, 2)), 466);
+    window.deadline_skew_ns = 90;
+    assert_eq!(okay(window.deadline(1)), 510);
+    assert_eq!(okay(nsr_retry_due(window, 1, 1)), 170);
+    assert_eq!(okay(nsr_retry_due(window, 1, 2)), 340);
+    assert_eq!(okay(nsr_retry_due(window, 2, 1)), 383);
+    window.deadline_skew_ns = 0;
+    rejected(nsr_retry_due(window, 1, 0), "NSR_RETRY_ATTEMPT");
+    rejected(nsr_retry_due(window, 1, 3), "NSR_RETRY_ATTEMPT");
+    rejected(nsr_retry_due(window, 0, 1), "ACTION_INDEX");
+    rejected(nsr_retry_due(window, 3, 1), "ACTION_INDEX");
+    window.version = 4;
+    rejected(nsr_retry_due(window, 1, 1), "NSR_RETRY_SCOPE");
+    window.version = 5;
+    window.start = u64::MAX - 10;
+    window.action_limit_ns = 20;
+    rejected(nsr_retry_due(window, 1, 1), "CLOCK_BOUND");
+    window.start = 0;
+    window.action_limit_ns = u64::MAX;
+    window.stop = u64::MAX;
+    assert_eq!(okay(nsr_retry_due(window, 1, 2)), u64::MAX / 3 * 2);
+}
+
+#[test]
+fn nsr_retry_equal_due_preserves_index_and_attempt_order() {
+    let mut window = nsr_retry_test_window();
+    window.spacing_ns = 200;
+    let candidates = nsr_retry_test_candidates(2);
+    let complete = nsr_retry_test_complete(2);
+    let clock = std::cell::Cell::new(0);
+    let mut sent = Vec::new();
+    okay(retry_nsr(
+        &candidates,
+        window,
+        &AtomicBool::new(false),
+        &complete,
+        || clock.get(),
+        |duration| clock.set(clock.get() + duration.as_nanos() as u64),
+        |payment, attempt| {
+            sent.push((clock.get(), payment.index, attempt));
+            Ok(())
+        },
+    ));
+    assert_eq!(
+        sent,
+        vec![(200, 1, 1), (400, 1, 2), (400, 2, 1), (600, 2, 2)]
+    );
+}
+
+#[test]
+fn nsr_retry_cancel_and_finality_during_wait_stop_without_remaining_wait() {
+    for cancel in [false, true] {
+        let mut window = nsr_retry_test_window();
+        window.action_limit_ns = 600_000_000_000;
+        window.stop = 900_000_000_000;
+        let candidates = nsr_retry_test_candidates(2);
+        let complete = nsr_retry_test_complete(2);
+        let cancelled = AtomicBool::new(false);
+        let clock = std::cell::Cell::new(0);
+        let waits = std::cell::Cell::new(0);
+        let outcome = retry_nsr(
+            &candidates,
+            window,
+            &cancelled,
+            &complete,
+            || clock.get(),
+            |duration| {
+                assert!(duration <= TICK);
+                waits.set(waits.get() + 1);
+                clock.set(clock.get() + duration.as_nanos() as u64);
+                if cancel {
+                    cancelled.store(true, Ordering::SeqCst);
+                } else {
+                    for flag in &complete {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
+            },
+            |_, _| panic!("SUPPRESSED_RETRY_DISPATCHED"),
+        );
+        if cancel {
+            rejected(outcome, "ROLE_CANCELLED");
+        } else {
+            okay(outcome);
+        }
+        assert_eq!(waits.get(), 1);
+        assert_eq!(clock.get(), TICK.as_nanos() as u64);
+    }
+}
+
+#[test]
+fn nsr_retry_rechecks_cutoff_cancellation_and_finality_before_send() {
+    for changed in ["cutoff", "cancel", "finality"] {
+        let mut window = nsr_retry_test_window();
+        window.count = 1;
+        let candidates = nsr_retry_test_candidates(1);
+        let complete = nsr_retry_test_complete(1);
+        let cancelled = AtomicBool::new(false);
+        let clock_reads = std::cell::Cell::new(0);
+        let outcome = retry_nsr(
+            &candidates,
+            window,
+            &cancelled,
+            &complete,
+            || {
+                clock_reads.set(clock_reads.get() + 1);
+                if changed == "cancel" {
+                    cancelled.store(true, Ordering::SeqCst);
+                } else if changed == "finality" {
+                    complete[1].store(true, Ordering::SeqCst);
+                }
+                if changed == "cutoff" && clock_reads.get() > 1 {
+                    600
+                } else {
+                    200
+                }
+            },
+            |_| panic!("ALREADY_DUE_RETRY_WAITED"),
+            |_, _| panic!("AFTER_RECHECK_RETRY_DISPATCHED"),
+        );
+        if changed == "cancel" {
+            rejected(outcome, "ROLE_CANCELLED");
+        } else {
+            okay(outcome);
+        }
+    }
+}
+
+#[test]
+fn nsr_retry_overdue_tasks_keep_original_cutoff_and_propagate_send_failure() {
+    let window = nsr_retry_test_window();
+    let candidates = nsr_retry_test_candidates(2);
+    let complete = nsr_retry_test_complete(2);
+    let cancelled = AtomicBool::new(false);
+    let clock = std::cell::Cell::new(550);
+    let mut sent = Vec::new();
+    okay(retry_nsr(
+        &candidates,
+        window,
+        &cancelled,
+        &complete,
+        || clock.get(),
+        |_| panic!("EXPIRED_POPULATION_WAITED"),
+        |payment, attempt| {
+            sent.push((payment.index, attempt));
+            clock.set(900); // One slow request consumes all remaining budget.
+            Ok(())
+        },
+    ));
+    assert_eq!(sent, vec![(1, 1)]);
+    rejected(
+        retry_nsr(
+            &candidates,
+            window,
+            &cancelled,
+            &complete,
+            || 550,
+            |_| panic!("OVERDUE_RETRY_WAITED"),
+            |_, _| Err(Failure("CONTROLLED_SUBMIT_FAILURE")),
+        ),
+        "CONTROLLED_SUBMIT_FAILURE",
+    );
+}
+
+#[test]
+fn nsr_retry_maximum_keeps_two_attempts_per_unique_candidate_and_no_packet_clone() {
+    let mut window = nsr_retry_test_window();
+    window.count = MAX_NSR_ACTIONS;
+    window.spacing_ns = 1;
+    window.action_limit_ns = 600;
+    window.stop = 1600;
+    let candidates = nsr_retry_test_candidates(MAX_NSR_ACTIONS);
+    let complete = nsr_retry_test_complete(MAX_NSR_ACTIONS);
+    let cancelled = AtomicBool::new(false);
+    let clock = std::cell::Cell::new(0);
+    let mut counts = vec![0; MAX_NSR_ACTIONS + 1];
+    let mut unique_bytes = BTreeSet::new();
+    okay(retry_nsr(
+        &candidates,
+        window,
+        &cancelled,
+        &complete,
+        || clock.get(),
+        |duration| clock.set(clock.get() + duration.as_nanos() as u64),
+        |payment, attempt| {
+            assert_eq!(
+                payment.bytes.as_ptr(),
+                candidates[&payment.index].bytes.as_ptr()
+            );
+            counts[payment.index] += 1;
+            assert_eq!(counts[payment.index], attempt);
+            unique_bytes.insert(payment.bytes.clone());
+            assert!(clock.get() < okay(window.deadline(payment.index)));
+            Ok(())
+        },
+    ));
+    assert_eq!(counts.iter().map(|v| usize::from(*v)).sum::<usize>(), 2000);
+    assert_eq!(unique_bytes.len(), 1000);
+    assert_eq!(candidates.len(), 1000);
+    for flag in &complete {
+        flag.store(true, Ordering::SeqCst);
+    }
+    okay(retry_nsr(
+        &candidates,
+        window,
+        &cancelled,
+        &complete,
+        || 0,
+        |_| panic!("COMPLETE_POPULATION_WAITED"),
+        |_, _| panic!("COMPLETE_POPULATION_RETRIED"),
+    ));
+}
+
+#[test]
+fn nsr_retry_candidates_keep_one_original_buffer_per_action_at_finite_maximum() {
+    let mut plan = nsr_plan(1000, 1, 240);
+    plan.kind = Kind::ConsensusOnly;
+    okay(plan.shape());
+    let mut candidates = BTreeMap::new();
+    let mut ids = BTreeSet::new();
+    let mut first = None;
+    for index in 1..=plan.measured_actions {
+        let mut bytes = vec![0; cec_crypto::PAYMENT_BYTES];
+        bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        let mut payment = Pending {
+            index,
+            tx: cec_crypto::transaction_id(&bytes),
+            bytes,
+        };
+        assert!(ids.insert(payment.tx));
+        retain_retry_candidate(&mut candidates, &plan, &payment, true);
+        if index == 1 {
+            first = Some((payment.tx, payment.bytes.clone()));
+        }
+        // A retained candidate owns its original buffer independently of the
+        // observer handoff; no new payment or mutable wallet state is created.
+        payment.bytes[0] ^= 1;
+        assert!(candidates[&index].bytes != payment.bytes);
+    }
+    assert_eq!(candidates.len(), 1000);
+    assert_eq!(ids.len(), 1000);
+    assert_eq!(
+        candidates.values().map(|p| p.bytes.len()).sum::<usize>(),
+        1000 * cec_crypto::PAYMENT_BYTES
+    );
+    assert!(cec_crypto::PAYMENT_BYTES <= 10000);
+    let (tx, bytes) = first.expect("FIRST_RETRY_CANDIDATE");
+    let repeated = Pending {
+        index: 1,
+        tx,
+        bytes,
+    };
+    retain_retry_candidate(&mut candidates, &plan, &repeated, true);
+    assert_eq!(candidates.len(), 1000);
+    assert!(candidates[&1].tx == tx && candidates[&1].bytes == repeated.bytes);
+    rejected(nsr_plan(1001, 1, 240).shape(), "CONCURRENT_NSR_PLAN");
+    // Actual retry loops retain the existing two rounds, atomic completed
+    // suppression, original-byte revalidation and per-action deadline checks.
+    // This retention test makes no claim about late collector restart timing.
+}
+
+#[test]
+fn nsr_preparation_pool_uses_validated_default_small_and_max_capacity() {
+    let mut default = nsr_plan(1000, 1, 240);
+    default.kind = Kind::ConsensusOnly;
+    let pool = okay(preparation_proof_pool(&default));
+    assert_eq!(pool.current_num_threads(), 8);
+    let bounds = setup_bounds(&default);
+    assert_eq!(
+        bounds["preparation_execution"]["configured_proof_threads"],
+        8
+    );
+    assert!(bounds["preparation_execution"]["actual_proof_threads"].is_null());
+    assert_eq!(bounds["preparation_execution"]["pool_created"], false);
+    let actual = preparation_execution_bounds(&default, Some(&pool));
+    assert_eq!(actual["configured_proof_threads"], 8);
+    assert_eq!(actual["actual_proof_threads"], 8);
+    assert_eq!(actual["pool_created"], true);
+    assert_eq!(bounds["preparation_execution"]["wallet_workers"], 8);
+    assert_eq!(bounds["preparation_execution"]["result_queue_capacity"], 8);
+    assert_eq!(
+        bounds["preparation_execution"]["timed_global_proof_threads"],
+        2
+    );
+    drop(pool);
+
+    for width in [1, 2, MAX_NSR_PREPARATION_WORKERS] {
+        let mut plan = nsr_plan(1, 1, 240);
+        plan.kind = Kind::ConsensusOnly;
+        plan.preparation_workers = Some(width);
+        let pool = okay(preparation_proof_pool(&plan));
+        assert_eq!(pool.current_num_threads(), width);
+        assert_eq!(pool.install(rayon::current_num_threads), width);
+        let bounds = setup_bounds(&plan);
+        assert_eq!(
+            bounds["preparation_execution"]["configured_proof_threads"],
+            width
+        );
+        assert!(bounds["preparation_execution"]["actual_proof_threads"].is_null());
+        assert_eq!(
+            preparation_execution_bounds(&plan, Some(&pool))["actual_proof_threads"],
+            width
+        );
+        assert_eq!(bounds["preparation_execution"]["wallet_workers"], 1);
+        assert_eq!(bounds["preparation_execution"]["result_queue_capacity"], 1);
+    }
+    for width in [0, MAX_NSR_PREPARATION_WORKERS + 1, usize::MAX] {
+        let mut plan = nsr_plan(1000, 1, 240);
+        plan.kind = Kind::ConsensusOnly;
+        plan.preparation_workers = Some(width);
+        rejected(preparation_proof_pool(&plan), "CONCURRENT_NSR_PLAN");
+    }
+    let mut missing = nsr_plan(1000, 1, 240);
+    missing.kind = Kind::ConsensusOnly;
+    missing.preparation_workers = None;
+    rejected(preparation_proof_pool(&missing), "CONCURRENT_NSR_PLAN");
+
+    let legacy: ConcurrentPlan = serde_json::from_value(plan_json()).expect("LEGACY_PLAN");
+    okay(legacy.shape());
+    rejected(preparation_proof_pool(&legacy), "PREGEN_PROOF_POOL_SCOPE");
+    assert_eq!(
+        setup_bounds(&legacy),
+        json!({"warmup":1,"measured":legacy.measured_actions,"setup_is_measured":false})
+    );
+    let mut real_wallet = nsr_plan(1000, 1, 240);
+    real_wallet.kind = Kind::RealWallet;
+    rejected(
+        preparation_proof_pool(&real_wallet),
+        "PREGEN_PROOF_POOL_SCOPE",
+    );
+    assert!(
+        setup_bounds(&real_wallet)["preparation_execution"]["configured_proof_threads"].is_null()
+    );
+}
+
+#[test]
+fn nsr_preparation_workers_share_one_pool_and_restore_timed_pool_context() {
+    let timed_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(TIMED_PROOF_THREADS)
+        .build()
+        .expect("TIMED_TEST_POOL");
+    for width in [1, 2, MAX_NSR_PREPARATION_WORKERS] {
+        let mut plan = nsr_plan(1000, 1, 240);
+        plan.kind = Kind::ConsensusOnly;
+        plan.preparation_workers = Some(width);
+        let pool = okay(preparation_proof_pool(&plan));
+        timed_pool.install(|| {
+            assert_eq!(rayon::current_num_threads(), 2);
+            assert_eq!(pool.install(rayon::current_num_threads), width);
+            assert_eq!(rayon::current_num_threads(), 2);
+        });
+
+        // Hold every real pool worker until all independent callers have
+        // entered. A failed observation still releases and joins all callers.
+        let release = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+        let (send, receive) = mpsc::sync_channel(width);
+        let entered = thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..width {
+                let send = send.clone();
+                let pool = &pool;
+                let release = &release;
+                handles.push(scope.spawn(move || {
+                    pool.install(|| {
+                        let index = rayon::current_thread_index().expect("LOCAL_POOL_WORKER");
+                        send.send((index, rayon::current_num_threads()))
+                            .expect("POOL_ENTRY_CHANNEL");
+                        let (lock, ready) = release;
+                        let mut released = lock.lock().expect("POOL_RELEASE_LOCK");
+                        while !*released {
+                            released = ready.wait(released).expect("POOL_RELEASE_WAIT");
+                        }
+                    });
+                }));
+            }
+            drop(send);
+            let mut entered = Vec::new();
+            for _ in 0..width {
+                match receive.recv_timeout(Duration::from_secs(5)) {
+                    Ok(entry) => entered.push(entry),
+                    Err(_) => break,
+                }
+            }
+            *release.0.lock().expect("POOL_RELEASE_LOCK") = true;
+            release.1.notify_all();
+            for handle in handles {
+                handle.join().expect("POOL_CALLER_JOIN");
+            }
+            entered
+        });
+        assert_eq!(entered.len(), width);
+        assert!(entered.iter().all(|(_, actual)| *actual == width));
+        assert_eq!(
+            entered
+                .iter()
+                .map(|(index, _)| *index)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            width
+        );
+        assert_eq!(timed_pool.install(rayon::current_num_threads), 2);
+    }
+}
+
+#[test]
+fn nsr_finite_population_schedule_and_worker_boundaries() {
+    let plan = nsr_plan(1000, 1, 900);
+    okay(plan.shape());
+    let w = okay(Window::from_plan(100, &plan));
+    assert_eq!(w.count, 1000);
+    assert_eq!(w.end, 1_000_000_100);
+    assert_eq!(w.stop, 901_000_000_100);
+    assert_eq!(okay(w.deadline(1)), 600_000_000_100);
+    assert_eq!(okay(w.deadline(1000)), 600_999_000_100);
+    assert_eq!(okay(w.census_deadline()), 1_021_000_000_100);
+    rejected(nsr_plan(1001, 1, 900).shape(), "CONCURRENT_NSR_PLAN");
+    rejected(nsr_plan(1000, 601, 240).shape(), "CONCURRENT_NSR_PLAN");
+    rejected(nsr_plan(100, 1, 901).shape(), "CONCURRENT_NSR_PLAN");
+    for invalid in [0, 9] {
+        let mut plan = nsr_plan(100, 1, 240);
+        plan.preparation_workers = Some(invalid);
+        rejected(plan.shape(), "CONCURRENT_NSR_PLAN");
+        let mut plan = nsr_plan(100, 1, 240);
+        plan.issuer_workers = Some(invalid);
+        rejected(plan.shape(), "CONCURRENT_NSR_PLAN");
+    }
+    for invalid in [0, 601] {
+        let mut plan = nsr_plan(100, 1, 240);
+        plan.action_deadline_seconds = Some(invalid);
+        rejected(plan.shape(), "CONCURRENT_NSR_PLAN");
+    }
+    let mut missing = nsr_plan(100, 1, 240);
+    missing.preparation_deadline_seconds = None;
+    rejected(missing.shape(), "CONCURRENT_NSR_PLAN");
+    missing.preparation_deadline_seconds = Some(7201);
+    rejected(missing.shape(), "CONCURRENT_NSR_PLAN");
+    rejected(Window::from_plan(u64::MAX, &plan), "CLOCK_BOUND");
+    rejected(
+        Window::from_plan(u64::MAX - 200_000_000_000, &nsr_plan(1, 1, 1)),
+        "CLOCK_BOUND",
+    );
+}
+
+#[test]
+fn nsr_reference_is_versioned_and_requires_independent_inputs() {
+    let plan = nsr_plan(1000, 1, 240);
+    let actions = (0..=1000).map(|i| json!({
+        "sample":if i == 0 {"warmup"} else {"measured"},
+        "sender_config":format!("/synthetic/sender-{i}.json"),
+        "recipient_config":if i == 0 {"/synthetic/warmup-recipient.json"} else {"/synthetic/recipient.json"},
+        "request_file":format!("/synthetic/request-{i}.json"),
+        "deadline_seconds":600,"depends_on":null
+    })).collect::<Vec<_>>();
+    let value = json!({"schema":"cec-wallet-end-to-end-plan-v4", "run_directory":"/synthetic/run",
+        "run_id":"11".repeat(16),"run_manifest_sha256":"22".repeat(32),"output_directory":"/synthetic/trace",
+        "poll_interval_ms":1000,"max_polls_per_action":600,"artifact_timeout_ms":2000,
+        "max_exact_retries":2,"drain_seconds":240,"actions":actions});
+    let mut reference: Plan = serde_json::from_value(value).expect("SYNTHETIC_NSR_REFERENCE");
+    okay(reference.shape());
+    let configs = reference
+        .actions
+        .iter()
+        .flat_map(|a| [a.sender_config.clone(), a.recipient_config.clone()])
+        .collect();
+    okay(plan.validate_wallet_layout(&reference, &configs));
+    reference.actions[2].sender_config = reference.actions[1].sender_config.clone();
+    rejected(
+        plan.validate_wallet_layout(&reference, &configs),
+        "CONCURRENT_SHARED_RECIPIENT_LAYOUT",
+    );
+    reference.actions[2].depends_on = Some(1);
+    rejected(
+        plan.validate_reference_plan(&reference),
+        "CONCURRENT_POPULATION",
+    );
+}
+
+#[test]
+fn nsr_fields_cannot_change_legacy_v1_v3_or_w08_contracts() {
+    for schema in [
+        "cec-concurrent-load-plan-v1",
+        "cec-concurrent-load-plan-v2",
+        "cec-concurrent-load-plan-v3",
+        "cec-concurrent-load-plan-v4",
+    ] {
+        let mut plan = nsr_plan(100, 1, 240);
+        plan.schema = schema.into();
+        rejected(plan.shape(), "CONCURRENT_NSR_FIELDS");
+    }
+    let plan = nsr_plan(600, 500, 240);
+    let w = okay(Window::from_plan(100, &plan));
+    assert_eq!(w.end - w.start, 300_000_000_000);
+    assert_eq!(w.stop - w.end, 240_000_000_000);
+    assert_eq!(okay(w.deadline(600)), w.stop);
+    let reducer = okay(Reducer::base(w, Kind::ConsensusOnly));
+    let trace = serde_json::to_value(reducer).expect("NSR_REDUCER");
+    assert_eq!(trace["schema"], "cec-concurrent-load-trace-v5");
+    assert_eq!(trace["bounds"]["role_journal_max_bytes"], 512 * 1024 * 1024);
+    assert_eq!(trace["bounds"]["per_action_limit_ns"], 600_000_000_000u64);
+    assert_eq!(trace["actions"].as_array().expect("ACTIONS").len(), 600);
+    assert_eq!(
+        trace["producer_recipient_census"]["assigned_indices"]
+            .as_array()
+            .expect("CENSUS")
+            .len(),
+        600
+    );
+}
+
+#[test]
+fn trace_bound_metadata_matches_actual_version_writer_and_rejects_invalid_allowance() {
+    assert_eq!(MAX_TRACE, 128 * 1024 * 1024);
+    assert_eq!(MAX_NSR_TRACE, 1024 * 1024 * 1024);
+    let scratch = Scratch::new();
+    for version in 1..=5 {
+        let window = if version == 5 {
+            let mut plan = nsr_plan(1000, 1, 360);
+            plan.action_deadline_seconds = Some(300);
+            okay(Window::from_plan(100, &plan))
+        } else {
+            okay(Window::bounded_version(
+                100,
+                1,
+                1_000_000,
+                120_000_000_000,
+                version,
+            ))
+        };
+        let reducer = okay(Reducer::base(window, Kind::ConsensusOnly));
+        let summary = reducer.summary();
+        let trace = serde_json::to_value(&reducer).expect("TRACE_BOUND_METADATA");
+        let directory = scratch.0.join(format!("trace-bound-v{version}"));
+        let writer = okay(if version == 5 {
+            Writer::new_nsr(&directory)
+        } else {
+            Writer::new(&directory)
+        });
+        let maximum = usize::try_from(
+            trace["bounds"]["trace_max_bytes"]
+                .as_u64()
+                .expect("FINITE_TRACE_BOUND"),
+        )
+        .expect("TRACE_BOUND_RANGE");
+        assert_eq!(maximum, writer.max_trace_bytes);
+        assert_eq!(
+            maximum,
+            if version == 5 {
+                MAX_NSR_TRACE
+            } else {
+                MAX_TRACE
+            }
+        );
+        if version == 5 {
+            assert_eq!(trace["bounds"]["role_journal_max_bytes"], MAX_NSR_JOURNAL);
+            assert_eq!(summary["event_delivery"]["whole_trace_max_bytes"], maximum);
+        } else {
+            assert!(summary["event_delivery"].is_null());
+        }
+        // Exercise the real writer with the exact reported allowance. Invalid
+        // one-over/overflow-like allowances fail before encoding or disk writes;
+        // no128MiB/1GiB buffer is allocated for this metadata regression.
+        okay(save_json_with_limit(
+            &writer.directory,
+            "actual-bound.json",
+            &trace,
+            maximum,
+        ));
+        for invalid in [
+            maximum.checked_add(1).expect("FINITE_TRACE_BOUND"),
+            usize::MAX,
+        ] {
+            rejected(
+                save_json_with_limit(&writer.directory, "invalid-bound.json", &trace, invalid),
+                "CONCURRENT_TRACE_LIMIT",
+            );
+            assert!(!writer.directory.join("invalid-bound.json").exists());
+            assert!(!writer.directory.join("invalid-bound.json.next").exists());
+        }
+    }
+}
+
+#[test]
+fn nsr_preoffer_paths_are_optional_private_canonical_and_fail_closed() {
+    let scratch = Scratch::new();
+    let writer = okay(Writer::new(&scratch.0.join("preoffer-output")));
+    let ready = writer.directory.join("ready.json");
+    let release = writer.directory.join("release.json");
+    assert!(okay(nsr_preoffer_paths(&writer, false, None, None)).is_none());
+    let pair = || {
+        (
+            Some(ready.as_os_str().to_owned()),
+            Some(release.as_os_str().to_owned()),
+        )
+    };
+    let (a, b) = pair();
+    let paths = okay(nsr_preoffer_paths(&writer, true, a, b)).expect("PREOFFER_PATHS");
+    assert_eq!(paths, (ready.clone(), release.clone()));
+    let (a, b) = pair();
+    rejected(
+        nsr_preoffer_paths(&writer, false, a, b),
+        "PREOFFER_MEASUREMENT_CONFIGURATION",
+    );
+    rejected(
+        nsr_preoffer_paths(&writer, true, Some(ready.as_os_str().to_owned()), None),
+        "PREOFFER_MEASUREMENT_CONFIGURATION",
+    );
+    rejected(
+        nsr_preoffer_paths(
+            &writer,
+            true,
+            Some(ready.as_os_str().to_owned()),
+            Some(ready.as_os_str().to_owned()),
+        ),
+        "PREOFFER_PATH",
+    );
+    rejected(
+        nsr_preoffer_paths(
+            &writer,
+            true,
+            Some(scratch.0.join("outside-ready.json").into_os_string()),
+            Some(release.as_os_str().to_owned()),
+        ),
+        "PATH_OUTSIDE_RUN",
+    );
+    fs::write(&release, b"synthetic-stale-release").expect("STALE_RELEASE");
+    let (a, b) = pair();
+    rejected(
+        nsr_preoffer_paths(&writer, true, a, b),
+        "PREOFFER_STALE_FILE",
+    );
+    fs::remove_file(&release).expect("REMOVE_SYNTHETIC_RELEASE");
+    std::os::unix::fs::symlink(&ready, &release).expect("SYNTHETIC_RELEASE_SYMLINK");
+    let (a, b) = pair();
+    rejected(nsr_preoffer_paths(&writer, true, a, b), "SYMLINK_REJECTED");
+    fs::remove_file(&release).expect("REMOVE_SYNTHETIC_SYMLINK");
+    fs::remove_dir(&writer.directory).expect("REMOVE_EMPTY_PREOFFER_DIRECTORY");
+    let release: PreofferRelease = serde_json::from_value(
+        json!({"run_id":"11".repeat(16),"reference_plan_sha256":"22".repeat(32)}),
+    )
+    .expect("RELEASE_JSON");
+    assert_eq!(release.reference_plan_sha256, "22".repeat(32));
+    assert!(serde_json::from_value::<PreofferRelease>(json!({"run_id":"11".repeat(16),"reference_plan_sha256":"22".repeat(32),"unlock_inputs":true})).is_err());
+}
+
+#[test]
+fn nsr_durable_delivery_backpressures_a_full_queue_without_dropping_events() {
+    let scratch = Scratch::new();
+    let origin = Instant::now();
+    let cancelled = AtomicBool::new(false);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let mut journal = okay(Journal::with_limit(
+        &scratch.0,
+        Role::History,
+        origin,
+        tx,
+        &cancelled,
+        MAX_NSR_JOURNAL,
+    ));
+    okay(journal.emit(Event::Phase {
+        index: None,
+        kind: "synthetic_snapshot_stall",
+        started_ns: 0,
+        finished_ns: 0,
+        code: "TEST",
+    }));
+    thread::scope(|scope| {
+        let consumer = scope.spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            let first = rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("FIRST_DELIVERY");
+            let second = rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("SECOND_DELIVERY");
+            assert_eq!(first.record.sequence, 1);
+            assert_eq!(second.record.sequence, 2);
+            assert!(second.record.recorded_ns <= second.persisted_ns);
+        });
+        okay(journal.emit(Event::Complete));
+        consumer.join().expect("CONSUMER_JOIN");
+    });
+    assert!(!cancelled.load(Ordering::SeqCst));
+    assert_eq!(scratch.records("history").len(), 2);
+}
+
+#[test]
+fn nsr_event_delivery_has_distinct_finite_deadline_and_disconnect_classes() {
+    let cancelled = AtomicBool::new(false);
+    let delivery = || Delivery {
+        record: record(Role::History, 1, 0, Event::Complete),
+        persisted_ns: 0,
+    };
+    let (tx, rx) = mpsc::sync_channel(1);
+    tx.try_send(delivery()).ok().expect("FILL_SYNTHETIC_QUEUE");
+    rejected(
+        deliver_nsr_event(&tx, &cancelled, delivery(), Duration::ZERO),
+        "REDUCER_QUEUE_FULL_DEADLINE",
+    );
+    drop(rx);
+    rejected(
+        deliver_nsr_event(&tx, &cancelled, delivery(), Duration::from_secs(1)),
+        "REDUCER_QUEUE_DISCONNECTED",
+    );
+}
+
+#[test]
+fn role_join_primary_cause_and_safe_stage_survive_cancellation_order() {
+    let mut reducer = admitted_reducer();
+    let mut primary = None;
+    reducer.run_failure(
+        "role_join",
+        Some(Role::History),
+        Failure("ROLE_CANCELLED"),
+        160,
+    );
+    retain_primary_error(&mut primary, Failure("ROLE_CANCELLED"));
+    reducer.run_failure(
+        "role_join",
+        Some(Role::Recipient),
+        Failure("REDUCER_QUEUE_FULL_DEADLINE"),
+        161,
+    );
+    retain_primary_error(&mut primary, Failure("REDUCER_QUEUE_FULL_DEADLINE"));
+    retain_primary_error(&mut primary, Failure("ROLE_CANCELLED"));
+    let error = primary.expect("SUBSTANTIVE_PRIMARY");
+    assert_eq!(error.0, "REDUCER_QUEUE_FULL_DEADLINE");
+    let failure = reducer.runtime_failure(error, 162);
+    assert_eq!(failure["primary"]["phase"], "role_join");
+    assert_eq!(failure["primary"]["role"], "recipient");
+    assert_eq!(failure["primary"]["code"], "REDUCER_QUEUE_FULL_DEADLINE");
+    assert!(failure["primary"].get("tx_id").is_none());
+    okay(reducer.finish(162, Some(error.0)));
+    // admitted_reducer uses the complete twelve-action calibration window;
+    // only action one has known HTTP admission. Every unfinished population
+    // member remains unknown when the run is interrupted.
+    let summary = reducer.summary();
+    assert_eq!(summary["planned"], COUNT);
+    assert_eq!(summary["known_logical_submissions"], 1);
+    assert_eq!(summary["interrupted_unknown"], COUNT);
+    assert_eq!(summary["actual_not_submitted"], Value::Null);
+    assert_eq!(summary["final"], 0);
+    let trace = serde_json::to_value(reducer).expect("SAFE_FAILURE_TRACE");
+    assert_eq!(trace["failures"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn terminal_delivery_failure_is_durable_even_without_a_reducer_receiver() {
+    let scratch = Scratch::new();
+    let cancelled = AtomicBool::new(false);
+    let (tx, rx) = mpsc::sync_channel(1);
+    drop(rx);
+    let journal = okay(Journal::with_limit(
+        &scratch.0,
+        Role::History,
+        Instant::now(),
+        tx,
+        &cancelled,
+        MAX_NSR_JOURNAL,
+    ));
+    rejected(role_run(journal, |_| Ok(())), "REDUCER_QUEUE_DISCONNECTED");
+    let records = scratch.records("history");
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["event"]["event"], "complete");
+    assert_eq!(records[1]["event"]["event"], "failed");
+    assert_eq!(records[1]["event"]["code"], "REDUCER_QUEUE_DISCONNECTED");
+    assert!(cancelled.load(Ordering::SeqCst));
+}
+
+#[test]
+fn nsr_journal_retention_accepts_exact_bytes_and_refuses_one_over_without_large_allocation() {
+    assert_eq!(MAX_NSR_JOURNAL, 512 * 1024 * 1024);
+    assert_eq!(MAX_JOURNAL, 4 * 1024 * 1024);
+    assert_eq!(MAX_V3_JOURNAL, 16 * 1024 * 1024);
+    let encoded = serde_json::to_vec(&record(
+        Role::Recipient,
+        u64::MAX,
+        u64::MAX,
+        Event::ObserverTurn {
+            index: 1000,
+            poll: 600,
+            due_ns: u64::MAX,
+            started_ns: u64::MAX,
+            active_actions: 1000,
+            shared_height: 4096,
+        },
+    ))
+    .expect("ACTUAL_BOUNDED_EVENT_ENCODING");
+    let bytes = encoded.len() + 1; // The production journal's newline framing.
+    assert!(bytes < MAX_RECORD);
+    assert_eq!(
+        okay(checked_journal_bytes(
+            MAX_NSR_JOURNAL - bytes,
+            bytes,
+            MAX_NSR_JOURNAL
+        )),
+        MAX_NSR_JOURNAL
+    );
+    rejected(
+        checked_journal_bytes(MAX_NSR_JOURNAL - bytes + 1, bytes, MAX_NSR_JOURNAL),
+        "ROLE_JOURNAL_LIMIT",
+    );
+    rejected(
+        checked_journal_bytes(0, MAX_RECORD + 1, MAX_NSR_JOURNAL),
+        "ROLE_JOURNAL_LIMIT",
+    );
+    rejected(
+        checked_journal_bytes(usize::MAX, 1, usize::MAX),
+        "ROLE_JOURNAL_LIMIT",
+    );
+    assert_eq!(
+        okay(checked_journal_bytes(0, bytes, MAX_NSR_JOURNAL)),
+        bytes
+    );
+}
+
+#[test]
+fn nsr_pending_poll_retention_scales_with_declared_timing_without_large_allocation() {
+    // Actual durable event shapes from one unresolved recipient turn. This is
+    // representative pending-poll retention, not a bound for every other event
+    // or evidence that a native workload completed.
+    let clocks = u64::MAX;
+    let cycle = [
+        Event::ObserverTurn {
+            index: 1000,
+            poll: 600,
+            due_ns: clocks,
+            started_ns: clocks,
+            active_actions: 1000,
+            shared_height: 4096,
+        },
+        Event::Phase {
+            index: Some(1000),
+            kind: "reservation_certificate",
+            started_ns: clocks,
+            finished_ns: clocks,
+            code: "UNAVAILABLE",
+        },
+        Event::Phase {
+            index: Some(1000),
+            kind: "receipt",
+            started_ns: clocks,
+            finished_ns: clocks,
+            code: "UNAVAILABLE",
+        },
+        Event::Phase {
+            index: Some(1000),
+            kind: "observer_turn",
+            started_ns: clocks,
+            finished_ns: clocks,
+            code: "PENDING",
+        },
+        Event::ObserverNextDue {
+            index: 1000,
+            due_ns: clocks,
+        },
+    ];
+    let per_poll = cycle
+        .into_iter()
+        .map(|event| {
+            serde_json::to_vec(&record(Role::Recipient, u64::MAX, clocks, event))
+                .expect("ACTUAL_PENDING_POLL_SHAPE")
+                .len()
+                + 1
+        })
+        .sum::<usize>();
+    let representative_180_seconds = per_poll
+        .checked_mul(1000)
+        .unwrap()
+        .checked_mul(180)
+        .unwrap();
+    let representative_600_seconds = per_poll
+        .checked_mul(1000)
+        .unwrap()
+        .checked_mul(600)
+        .unwrap();
+    assert!(representative_180_seconds < MAX_NSR_JOURNAL);
+    assert!(
+        representative_600_seconds > MAX_NSR_JOURNAL,
+        "LONGER_TIMING_REQUIRES_PROSPECTIVE_RETENTION_PLAN_OR_TRUTHFUL_COLLECTION_FAILURE"
+    );
 }

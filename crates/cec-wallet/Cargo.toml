@@ -8,6 +8,11 @@ license.workspace = true
 name = "cec-wallet"
 path = "src/bin/wallet.rs"
 
+[[example]]
+name = "nsr_instrumentation_calibration"
+# Standalone paired calibration; ABCI owns the included modules' unit/corpus tests.
+test = false
+
 [dependencies]
 cec-core = { path = "../cec-core", version = "=0.1.0" }
 cec-crypto = { path = "../cec-crypto", version = "=0.1.0" }

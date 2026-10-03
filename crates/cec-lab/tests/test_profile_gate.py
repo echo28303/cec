@@ -272,13 +272,32 @@ class ProfileGate(unittest.TestCase):
                     run.require_active_profile()
             query.assert_not_called(); path.write_bytes(original)
 
+    def maintained_init_fixture(self):
+        # ROOT is deliberately isolated. Give the initializer an actual fixture
+        # source at its maintained path rather than disabling its frozen guard.
+        scripts = self.root / "scripts"
+        scripts.mkdir(mode=0o700)
+        driver = scripts / "cec-lab"
+        driver.write_bytes((REPOSITORY / "scripts/cec-lab").read_bytes())
+        (scripts / "cec_artifacts.py").write_bytes((REPOSITORY / "scripts/cec_artifacts.py").read_bytes())
+        # The real guard validator reads the exact retained public engine lock
+        # and existing reviewed candidate/binary; no trust function is mocked.
+        (self.root / "artifacts/abci-engine-lock.json").write_bytes(
+            (REPOSITORY / "artifacts/abci-engine-lock.json").read_bytes())
+        store = self.root / ".local/public-empty-artifact-store"
+        for directory in (store, store / "objects", store / "objects/sha256",
+                          store / "builds", store / "refs", store / "journals"):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return driver, store
+
     def test_fresh_init_refuses_old_profile_before_entropy_or_directory_creation(self):
         self.make_profile(self.root / "artifacts", self.root / "Cargo.lock", "CEC-ORCHARD-FIXED-V2")
+        driver, store = self.maintained_init_fixture()
         destination = self.root / ".local/must-not-create"
-        args = SimpleNamespace(engine_guard_candidate=None, generator=self.generator,
+        args = SimpleNamespace(engine_guard_candidate=None, generator=self.generator, artifact_store=store,
             input=self.root / "must-not-read-input", run_dir=destination)
         before = snapshot(self.root)
-        with patch.object(lab, "reference_guard_candidate", return_value=(self.root / "public-candidate", {})), \
+        with patch.object(lab, "__file__", str(driver)), patch.object(sys, "dont_write_bytecode", True), \
              patch.object(lab.uuid, "uuid4", side_effect=AssertionError("no run entropy")), \
              patch.object(lab, "new_directory", side_effect=AssertionError("no run creation")), \
              patch.object(lab.subprocess, "run") as query, patch.object(lab.subprocess, "Popen") as child:
@@ -288,11 +307,12 @@ class ProfileGate(unittest.TestCase):
         self.assertFalse(destination.exists()); self.assertEqual(snapshot(self.root), before)
 
     def test_fresh_init_refuses_unusable_selected_generator_before_entropy(self):
+        driver, store = self.maintained_init_fixture()
         destination = self.root / ".local/must-not-create"
-        args = SimpleNamespace(engine_guard_candidate=None, generator=self.generator,
+        args = SimpleNamespace(engine_guard_candidate=None, generator=self.generator, artifact_store=store,
             input=self.root / "must-not-read-input", run_dir=destination)
         before = snapshot(self.root)
-        with patch.object(lab, "reference_guard_candidate", return_value=(self.root / "public-candidate", {})), \
+        with patch.object(lab, "__file__", str(driver)), patch.object(sys, "dont_write_bytecode", True), \
              patch.object(lab.uuid, "uuid4", side_effect=AssertionError("no run entropy")), \
              patch.object(lab, "new_directory", side_effect=AssertionError("no run creation")), \
              patch.object(lab, "command", side_effect=AssertionError("no native provisioning")) as provision, \
@@ -301,6 +321,34 @@ class ProfileGate(unittest.TestCase):
                 lab.initialize(args)
         query.assert_called_once(); provision.assert_not_called()
         self.assertFalse(destination.exists()); self.assertEqual(snapshot(self.root), before)
+
+    def test_initializer_frozen_driver_guard_precedes_candidate_and_profile_queries(self):
+        driver, store = self.maintained_init_fixture()
+        args = SimpleNamespace(engine_guard_candidate=None, generator=self.generator, artifact_store=store,
+            input=self.root / "must-not-read-input", run_dir=self.root / ".local/must-not-create")
+        before = snapshot(self.root)
+        with patch.object(lab, "__file__", str(driver.with_name("frozen-cec-lab"))), \
+             patch.object(lab, "reference_guard_candidate") as guard, \
+             patch.object(lab.subprocess, "run") as query, patch.object(lab.subprocess, "Popen") as child:
+            with self.assertRaisesRegex(lab.LabError, "^FROZEN_DRIVER_CANNOT_INITIALIZE$"):
+                lab.initialize(args)
+        guard.assert_not_called(); query.assert_not_called(); child.assert_not_called()
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_initializer_unreviewed_guard_refuses_before_profile_or_artifact_store(self):
+        driver, store = self.maintained_init_fixture()
+        candidate = self.root / "unreviewed-public-candidate.json"
+        candidate.write_bytes(lab.DEFAULT_GUARD_CANDIDATE.read_bytes() + b"\n")
+        args = SimpleNamespace(engine_guard_candidate=candidate, generator=self.generator, artifact_store=store,
+            input=self.root / "must-not-read-input", run_dir=self.root / ".local/must-not-create")
+        before = snapshot(self.root)
+        with patch.object(lab, "__file__", str(driver)), \
+             patch.object(lab.importlib.util, "spec_from_file_location", side_effect=AssertionError("no store import")), \
+             patch.object(lab.subprocess, "run") as query, patch.object(lab.subprocess, "Popen") as child:
+            with self.assertRaisesRegex(lab.LabError, "^UNREVIEWED_ENGINE_GUARD_CANDIDATE$"):
+                lab.initialize(args)
+        query.assert_not_called(); child.assert_not_called()
+        self.assertEqual(snapshot(self.root), before)
 
     def test_current_cli_scenario_refuses_old_profile_before_frozen_dispatch(self):
         run = self.make_run()

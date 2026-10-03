@@ -8,6 +8,7 @@ uses a public protocol stub, not a native node or native/proof success claim.
 from __future__ import annotations
 
 import copy
+import base64
 import contextlib
 import errno
 import importlib.util
@@ -38,14 +39,14 @@ S = module('native_namespace_smoke_tested', HERE / 'ironwood-native-namespace-sm
 R = module('native_namespace_smoke_routes', HERE / 'cec-net-routing.py')
 T = module('native_namespace_smoke_topology', HERE / 'cec-net-topology.py')
 
-# Field names were captured by root from fresh native-cec-01's actual public
-# generator output and successful __validate stdout, then checked against the
-# exact Rust producer below. Values used in fixtures remain public synthetic
-# data; this component test does not claim native generation or verification.
-GENERATOR_SOURCE_SHA256 = 'eb82c2255c18680ee3ca532833f93eaf8784611bf37e56c62c5594553fd004ae'
+# Historical field names were captured from fresh native-cec-01. The current
+# capacity field and source binding are requalified against the exact reviewed
+# Rust producer below. Fixture values remain public synthetic data; this component
+# test does not claim native generation or verification.
+GENERATOR_SOURCE_SHA256 = 'c8c2f3047760479eb9a0bce8c68623f59d847f1e89aadab93f2f617220267281'
 GENERATED_PUBLIC_FIELDS = {'chain_id', 'config_hash_hex', 'genesis_hash_hex', 'genesis_root_hex',
                            'genesis_state_hash_hex', 'issued_atomic', 'mode', 'network_id_hex',
-                           'profile_id_hex', 'schema', 'tree_size', 'validators', 'wallet_names'}
+                           'profile_id_hex', 'schema', 'tree_size', 'validators', 'wallet_names', 'capacity'}
 VALIDATION_PUBLIC_FIELDS = {'config_hash_hex', 'genesis_state_hash_hex', 'status', 'validators'}
 # Independently derived from locked v0_38 Response.Info and the qualified
 # CecApplication producer. Fields3/4 are genuinely omitted at zero. Hash is a
@@ -77,7 +78,7 @@ def fixtures():
                  'config_hash_hex': manifest['config_hash_hex'], 'profile_id_hex': profile['profile_id_hex'],
                  'genesis_hash_hex': '02' * 32, 'genesis_state_hash_hex': 'aa' * 32,
                  'genesis_root_hex': '03' * 32, 'issued_atomic': '100', 'validators': [],
-                 'wallet_names': ['public-alice'], 'chain_id': 'public-component-fixture', 'tree_size': 2}
+                 'wallet_names': ['public-alice'], 'chain_id': 'public-component-fixture', 'tree_size': 2, 'capacity': {}}
     original, descriptor, configs, native = {'validators': []}, {'mode': 'cec', 'profile_id_hex': profile['profile_id_hex'], 'roster': []}, {}, {}
     for index, name in enumerate(S.VALIDATORS):
         port = 24000 + index * 5
@@ -215,7 +216,9 @@ class NamespaceSmokeComponents(unittest.TestCase):
         public = text.split('let public = json!(', 1)[1].split('json_new(&run.join("generated-public.json")', 1)[0]
         validation = text.split('pub fn validate_run(', 1)[1].split('pub fn replay(', 1)[0]
         fields = lambda value: set(re.findall(r'"([a-z_]+)"\s*:', value))
-        self.assertEqual(fields(public), GENERATED_PUBLIC_FIELDS)
+        # Capacity is a nested public aggregate; this census checks the outer
+        # producer fields separately from its actual structural-size reporting.
+        self.assertEqual(fields(public.split('"capacity":', 1)[0]) | {'capacity'}, GENERATED_PUBLIC_FIELDS)
         self.assertEqual(fields(validation), VALIDATION_PUBLIC_FIELDS)
         self.assertEqual(set(self.fx[2]), GENERATED_PUBLIC_FIELDS)
         self.assertNotIn('state_hash_hex', self.fx[2])
@@ -395,6 +398,31 @@ class NamespaceSmokeComponents(unittest.TestCase):
         self.failure('CANONICAL_FILE', S.read, link)
         pipe = self.directory / 'fifo'; os.mkfifo(pipe, 0o600)
         self.failure('FILE_BOUND', S.read, pipe)
+
+    def test_current_checkpoint_envelopes_are_coherent_and_finite(self):
+        self.assertEqual(S.FILE_LIMIT, 64 * 1024**2)
+        self.assertEqual(S.MAX_HISTORY, 1024 * 1024**2)
+        self.assertEqual(S.MAX_BLOCK_JSON, 48 * 1024**2)
+        header = b'HTTP/1.1 200 OK\r\ncontent-length: ' + str(S.MAX_JSON).encode()
+        self.assertEqual(S.response_header(header, S.MAX_JSON), S.MAX_JSON)
+        self.failure('HTTP_LENGTH', S.response_header,
+                     b'HTTP/1.1 200 OK\r\ncontent-length: ' + str(S.MAX_JSON + 1).encode(), S.MAX_JSON)
+        checkpoint = {'height': 2, 'block_json_b64': base64.b64encode(b'x' * (S.MAX_CHECKPOINT_JSON - 1)).decode(),
+                      'commit_json_b64': base64.b64encode(b'y').decode()}
+        parts = S.checkpoint_parts(checkpoint, 2)
+        self.assertEqual(sum(len(raw) for _, raw, _ in parts), S.MAX_CHECKPOINT_JSON)
+        checkpoint['commit_json_b64'] = base64.b64encode(b'yy').decode()
+        self.failure('CHECKPOINT_COMBINED_BOUND', S.checkpoint_parts, checkpoint, 2)
+        checkpoint['block_json_b64'] = '!!!!'
+        self.failure('CHECKPOINT_BASE64', S.checkpoint_parts, checkpoint, 2)
+
+    def test_current_checkpoint_request_dispatch_selects_64_mib_reader(self):
+        S.PLAN['routes'] = self.fx[-1]
+        address = S.PLAN['routes']['roster'][0]['api']
+        with patch.object(S, '_client_authority'), patch.object(S, '_request_http', return_value={}) as reader:
+            S.request(address, {'operation': 'get_checkpoint', 'height': 2}, time.monotonic() + 10)
+        self.assertEqual(reader.call_args.args[3], 64 * 1024**2)
+        self.assertEqual(reader.call_args.args[4], False)
 
     def test_http_framing_rejects_chunking_duplicate_and_oversize(self):
         self.assertEqual(S.response_header(b'HTTP/1.1 200 OK\r\ncontent-length: 10', 20), 10)

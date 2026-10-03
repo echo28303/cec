@@ -1,0 +1,867 @@
+#!/usr/bin/env python3
+"""Synthetic sealed-campaign regressions; no native experiment is executed."""
+import contextlib
+import copy
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[3]
+def module(name,path):
+    loader = importlib.machinery.SourceFileLoader(name,str(path)); spec = importlib.util.spec_from_loader(name,loader)
+    value = importlib.util.module_from_spec(spec); loader.exec_module(value); return value
+c = module("nsr_campaign_test",ROOT/"scripts/cec-nsr-campaign.py")
+nsr = module("nsr_campaign_runner_test",ROOT/"scripts/cec-nsr.py")
+accounting_tests = module("nsr_campaign_accounting_fixture",ROOT/"crates/cec-lab/tests/nsr_accounting.py")
+pressure_templates = {}
+BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def plans(first="cec"):
+    rows = []
+    for row in c.matrix(first):
+        cell = row["cell"]; count = dict(F1=100,F2=1000,F3=1000,F4=1000,F5=1000,F6=32)[cell]
+        interval = 300 if cell in ("F3","F4") else 120 if cell == "F5" else 1
+        value = dict(schema="cec-nsr-run-plan-v1",stage="formal",logical_id=f'{cell}-{row["mode"]}-{row["repetition"]}',
+            mode=row["mode"],population=nsr.CELLS[cell][0],count=count,arrival_interval_ms=interval,
+            offered_interval_ms=count*interval,drain_seconds=240,action_deadline_seconds=180,
+            preparation_deadline_seconds=900,initialization_deadline_seconds=18000,issuer_workers=2,
+            preparation_workers=2,cell=cell,repetition=row["repetition"],faults=[])
+        if cell == "F5": value["post_query_deadline_seconds"] = 240
+        nsr.validate_plan(value); rows.append(value)
+    return rows
+
+
+class Fixture:
+    def __init__(self,root):
+        self.root = root; self.calls = []; self.rows = plans()
+        scripts = root/"scripts"; scripts.mkdir()
+        for name in ("cec-nsr.py","cec-nsr-campaign.py","cec-nsr-accounting.py","cec_artifacts.py"):
+            (scripts/name).write_bytes((ROOT/"scripts"/name).read_bytes())
+        self.local = root/".local/nsr-v1"; self.local.mkdir(parents=True,mode=0o700)
+        self.write(self.local/"attempts.json",dict(schema="cec-nsr-attempt-ledger-v1",maximum_initializer_attempts=64,
+            historical_ledgers_reset=False,allocation=dict(formal=24,repair=12),attempts=[]))
+        discovery = self.local/"synthetic-discovery.json"; self.write(discovery,{"synthetic":True})
+        guard = self.local/"synthetic-guard.json"; self.write(guard,{"synthetic":True})
+        self.source = {name:c.digest(root/name) for name in ("scripts/cec-nsr.py","scripts/cec-nsr-campaign.py",
+            "scripts/cec-nsr-accounting.py","scripts/cec_artifacts.py")}
+        self.roles = dict(native={role:"a"*64 for role in ("engine","helper","engine_guard","generator","node","wallet","driver","scenario","artifact_helper")},
+            auxiliary={role:"b"*64 for role in nsr.AUXILIARY_ROLES})
+        self.roles["auxiliary"]["nsr_accounting"] = self.source["scripts/cec-nsr-accounting.py"]
+        self.accounting_image = self.local/self.roles["auxiliary"]["nsr_accounting"]
+        self.accounting_image.write_bytes((scripts/"cec-nsr-accounting.py").read_bytes()); self.accounting_image.chmod(0o444)
+        self.profile = dict(schema="cec-lab-profile-identity-v1",profile_name="synthetic",profile_id_hex="d"*64,
+            artifact_sha256={},driver_sha256="e"*64)
+        self.campaign = dict(schema="cec-nsr-campaign-plan-v1",campaign_id="synthetic-unit-tests",first_mode="cec",revision=None,
+            native_artifact_build="a"*64,auxiliary_artifact_build="b"*64,runner_sha256=c.digest(root/"scripts/cec-nsr.py"),
+            executor_sha256=c.digest(ROOT/"scripts/cec-nsr-campaign.py"),source=dict(head="c"*40,
+                dirty_status_sha256=hashlib.sha256(b"synthetic dirty inventory").hexdigest(),source_manifest=self.source),
+            profile_identity=self.profile,artifact_roles=copy.deepcopy(self.roles),configuration=dict(validator_count=9,fixed_fee_atomic="1",
+                consensus_limits=copy.deepcopy(nsr.LIMITS),local_resources=copy.deepcopy(nsr.RESOURCES)),
+            timers=copy.deepcopy(c.TIMERS),clock={**c.CLOCKS,"boot_id":BOOT},
+            offering=dict(safe_arrival_interval_ms=300,pressure_arrival_interval_ms=120,selection_note="Synthetic unit-test rates; not discovery evidence."),
+            definitions=dict(warmup=dict(excluded_from_measured=True,independent_actions=1,chain_actions=0),
+                scheduling={f"F{i}":"SERIAL_CLOSED_LOOP_FOUR_CHAINS" if i == 6 else "INDEPENDENT_OPEN_LOOP" for i in range(1,7)},
+                counter_selectors=["verification.crypto_verify_started"],byte_accounting={"loopback":"TX and RX remain separate"}),
+            discovery_evidence=[dict(path=str(discovery),sha256=c.digest(discovery))],
+            engine_guard_candidate=dict(path=str(guard),sha256=c.digest(guard)),runs=[])
+        for index,(row,p) in enumerate(zip(c.matrix("cec"),self.rows),1):
+            path = self.local/f"plan-{index:02}.json"; self.write(path,p)
+            self.campaign["runs"].append({**row,"plan_path":str(path),"plan_sha256":c.digest(path),"run_dir":str(self.local/f"run-{index:02}")})
+        self.campaign_path = self.local/"campaign-plan.json"; self.seal()
+        self.fake_nsr = types.SimpleNamespace(read=nsr.read,write=nsr.write,private_directory=nsr.private_directory,
+            validate_plan=nsr.validate_plan,LIMITS=nsr.LIMITS,RESOURCES=nsr.RESOURCES,integer=nsr.integer,
+            preflight=self.runner_preflight,module=self.frozen_module,sha=nsr.sha,encoded=nsr.encoded,
+            pressure_clock_bridge=nsr.pressure_clock_bridge,metric_samples=nsr.metric_samples,HEX=nsr.HEX)
+        self.fake_lab = types.SimpleNamespace(reference_profile_identity=lambda *args:(self.profile,{},b"{}"))
+        self.selected_bundles = []; self.loaded_modules = []
+        fixture = self
+        class Store:
+            def __init__(self,path,create=True):
+                self.root = path
+                if create: raise AssertionError("campaign may not create the artifact store")
+            def select(self,selection):
+                fixture.selected_bundles.append(selection)
+                if selection != "b"*64: raise c.Refused("SYNTHETIC_EXACT_BUNDLE_UNAVAILABLE")
+                return selection,fixture.build("auxiliary")
+            def object(self,digest): return fixture.local/digest
+            def verify(self,digest,size):
+                path = self.object(digest)
+                if c.digest(path) != digest or path.stat().st_size != size or path.stat().st_mode & 0o222:
+                    raise c.Refused("SYNTHETIC_IMMUTABLE_OBJECT_CORRUPT")
+                return path
+        self.artifacts = types.SimpleNamespace(Store=Store,resolve_store_root=lambda:self.local/"synthetic-store")
+
+    def frozen_module(self,path,name):
+        self.loaded_modules.append(Path(path))
+        if Path(path) == self.root/"scripts/cec_artifacts.py": return self.artifacts
+        if Path(path) != self.accounting_image: raise AssertionError("no current-script accounting fallback")
+        return nsr.module(path,name)
+
+    def build(self,family):
+        return dict(roles={key:dict(sha256=value,bytes=self.accounting_image.stat().st_size if key == "nsr_accounting" else 1)
+            for key,value in self.roles[family].items()},provenance=dict(source_manifest=self.source))
+
+    def write(self,path,value):
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text(json.dumps(value,sort_keys=True)); path.chmod(0o600)
+
+    def seal(self):
+        self.write(self.campaign_path,self.campaign)
+        self.args = types.SimpleNamespace(repository=str(self.root),campaign_plan=str(self.campaign_path),
+            campaign_plan_sha256=c.digest(self.campaign_path),index=1,all=False)
+
+    def runner_preflight(self,args):
+        self.calls.append(args)
+        nsr.validate_plan(nsr.read(args.plan))
+        if Path(args.run_dir).exists(): raise nsr.Refused("FRESH_RUN_REQUIRED")
+        store = types.SimpleNamespace(object=lambda digest:self.local/digest)
+        return self.root,store,self.build("native"),self.build("auxiliary"),self.fake_lab,nsr.read(args.plan),Path(args.run_dir),{}
+
+    @contextlib.contextmanager
+    def mocks(self):
+        with patch.object(c,"load_module",return_value=self.fake_nsr),patch.object(c,"source_snapshot",
+                return_value=(self.campaign["source"]["head"],self.campaign["source"]["dirty_status_sha256"])):
+            yield
+
+    def context(self):
+        with self.mocks(): return c.preflight(self.args)
+
+    def result(self,index,completed=None,status="PASS"):
+        row,p = self.campaign["runs"][index-1],self.rows[index-1]
+        count = p["count"]; completed = count if completed is None else completed
+        terminal = {key:0 for key in c.PARTITIONS}; terminal.update(COMPLETED=completed,TIMED_OUT=count-completed)
+        result = dict(schema="cec-nsr-native-result-v1",status=status,stage="formal",mode=row["mode"],logical_id=p["logical_id"],
+            population=p["population"],planned=count,plan_sha256=row["plan_sha256"],artifact_build=self.campaign["native_artifact_build"],
+            auxiliary_build=self.campaign["auxiliary_artifact_build"],source_head=self.campaign["source"]["head"],
+            campaign_plan_sha256=self.args.campaign_plan_sha256,cleanup="STOPPED",owned_survivors=0,privacy_status="PASS",
+            private_history_unchanged="PASS",verified_replay="PASS",counter_status="PASS",endpoints_complete=True,
+            value_checks=dict(status="PASS"),completed_unique=completed,terminal_populations=terminal,attempt_id=f"NSR-{index:02}",
+            formal_cell=row["cell"],pressure_discovery=False,
+            timers=[dict(timeout_commit="15000ms",empty_interval="15000ms",mempool_recheck=True,native_block_bytes=33554432) for _ in range(9)])
+        if row["cell"] == "F5":
+            key = (row["mode"],count,completed)
+            if key not in pressure_templates:
+                population,evidence,samples,arguments = accounting_tests.pressure_fixture(
+                    ("PASS",)*completed+("TIMED_OUT",)*(count-completed),mode=row["mode"])
+                pressure_templates[key] = accounting_tests.nsr.pressure_accounting(population,evidence,samples,**arguments)
+            result["pressure_accounting"] = copy.deepcopy(pressure_templates[key])
+        return result
+
+    def native_result(self,index,**kwargs):
+        path = Path(self.campaign["runs"][index-1]["run_dir"])/"evidence/nsr/result.json"
+        ledger_path = self.local/"attempts.json"; ledger = json.loads(ledger_path.read_text())
+        result = self.result(index,**kwargs); result["attempt_id"] = f'NSR-{len(ledger["attempts"])+1:02}'
+        self.write(path,result)
+        row,p = self.campaign["runs"][index-1],self.rows[index-1]
+        ledger["attempts"].append(dict(attempt_id=result["attempt_id"],status=result["status"],logical_id=p["logical_id"],
+            stage="formal",cell=row["cell"],mode=row["mode"],repetition=row["repetition"],run_directory=row["run_dir"],
+            plan_sha256=row["plan_sha256"],campaign_plan_sha256=self.args.campaign_plan_sha256,
+            artifact_build=self.campaign["native_artifact_build"],auxiliary_build=self.campaign["auxiliary_artifact_build"],
+            source_head=self.campaign["source"]["head"],result_sha256=c.digest(path),boot_id=BOOT,started_ns=1,finished_ns=2,
+            allocation_bucket="repair" if p.get("replacement_for") else "formal"))
+        self.write(ledger_path,ledger); return path
+
+
+def v3_material(plan, plan_sha256, manifest_sha256, style="pressure", completed=None):
+    """Synthetic full generator/queue census; no crypto/native verification."""
+    ac = accounting_tests.nsr; second = 10**9; count = plan["count"]
+    completed = count if completed is None else completed
+    trace = accounting_tests.concurrent([accounting_tests.action(index+1,"PASS" if index < completed else "TIMED_OUT")
+        for index in range(count)])
+    trace.update(kind="real_wallet" if plan["population"] == "E2E" else "consensus_only",mode=plan["mode"],
+        run_manifest_sha256=manifest_sha256,arrival_window_end_ns=10+120*second,global_drain_deadline_ns=10+360*second,
+        clock_bridge=dict(clock_name="CLOCK_MONOTONIC",boot_id=BOOT,time_namespace_inode=os.stat("/proc/self/ns/time").st_ino,
+            monotonic_before_ns=1000*second-10,monotonic_after_ns=1000*second-10,rust_relative_marker_ns=0,bracket_width_ns=0))
+    trace["bounds"].update(spacing_ns=plan["arrival_interval_ms"]*10**6,per_action_limit_ns=plan["action_deadline_seconds"]*second,
+        drain_limit_ns=240*second,issuer_workers=plan["issuer_workers"],preparation_workers=plan["preparation_workers"],
+        preparation_deadline_seconds=plan["preparation_deadline_seconds"],calibration_only=False)
+    for index,row in enumerate(trace["actions"]):
+        start = 10+index*plan["arrival_interval_ms"]*10**6
+        row.update(scheduled_ns=start,offered_ns=start,deadline_ns=min(start+plan["action_deadline_seconds"]*second,trace["global_drain_deadline_ns"]),
+            finished_ns=start+70 if index < completed else trace["global_drain_deadline_ns"]+1)
+        row["http"]["0"].update(started_ns=start+20,finished_ns=start+25)
+        if index < completed:
+            row["marks"].update(admission_reported=start+25,pc_strictly_verified=start+40,final_verified=start+50,
+                checkpoint_inclusion_verified=start+60,target_notes_spendable=start+70)
+        else: row["marks"] = {key:None for key in row["marks"]}
+    if style == "generator-limited":
+        row = trace["actions"][-1];row["offered_ns"] += plan["arrival_interval_ms"]*2*10**6
+        row["http"]["0"].update(started_ns=row["offered_ns"]+20,finished_ns=row["offered_ns"]+25)
+    population = ac.action_population(trace,count)
+    _,evidence,template,_ = accounting_tests.pressure_fixture(("PASS",)*count,plan["mode"])
+    samples = []
+    for offset in [-1,*range(1,120,2),130,350,361]:
+        offered = 0 < offset < 120; height = 1+offset//15 if offered else 0 if offset < 0 else 9
+        value = (max(0,height-1)*20 if style in ("pressure","unknown","generator-limited") else 0) if offered else 0
+        nodes = copy.deepcopy(template[0]["nodes"])
+        for node in nodes:
+            node["generation"]["boot_id"] = BOOT; node["metrics"] = {}; node["health"]["height"] = height
+            node["health"]["backlog"] = value if plan["mode"] == "cec" else 0
+            node["health"]["payment_backlog"]["pending_total"] = value if plan["mode"] == "cec" else None
+            node["health"]["payment_backlog"]["retained_total"] = 10000 if plan["mode"] == "cec" else None
+            node["native_mempool"] = dict(state="AVAILABLE",count=value,height_bracket=dict(before=height,after=height))
+        samples.append(dict(complete=True,started_ns=1000*second+offset*second,
+            finished_ns=1000*second+offset*second+1,nodes=nodes))
+    trace_sha256 = hashlib.sha256(json.dumps(trace,sort_keys=True).encode()).hexdigest()
+    evidence.update(original_trace_sha256=trace_sha256,run_manifest_sha256=manifest_sha256,plan_sha256=plan_sha256)
+    for detail,row in zip(population["actions"],evidence["observations"]):
+        row.update(original_outcome=detail["original_outcome"],effective_cutoff_ns=detail["clocks"]["effective_cutoff_ns"])
+        if style == "unknown" and not detail["timely_complete"]:
+            for stage in ("checkpoint","spendability"):
+                row[stage].update(state="UNKNOWN",reason="QUERY_UNAVAILABLE");row[stage].pop("height",None)
+    arguments = dict(original_trace_sha256=trace_sha256,run_manifest_sha256=manifest_sha256,plan_sha256=plan_sha256,
+        clock_bridge=nsr.pressure_clock_bridge(trace,trace_sha256))
+    pressure = ac.pressure_experiment_accounting(population,evidence,samples,**arguments)
+    classification = ac.classify_pressure_experiment(pressure,trace,samples,declaration_sha256=c.PRESSURE_DECLARATION_SHA256) if plan["population"] == "PP" else None
+    return dict(generator=trace,population=population,queue=samples,pressure_accounting=pressure,pressure_classification=classification)
+
+
+def v3_selection(fixture,styles=("pressure","stable")):
+    # All six discovery arms share actual formal source/artifacts/resources;
+    # only declared population/rate/mode differ.
+    refs,rows = [],[]
+    for index,(purpose,mode) in enumerate((purpose,mode) for purpose in c.PURPOSES for mode in c.MODES):
+        pressure = purpose == "pressure-pp"; interval = 120 if pressure else 300
+        plan = dict(schema="cec-nsr-run-plan-v1",stage="discovery",logical_id=f"discovery-{purpose}-{mode}",mode=mode,
+            population=c.PURPOSES[purpose],count=120000//interval,arrival_interval_ms=interval,offered_interval_ms=120000,
+            drain_seconds=240,action_deadline_seconds=180,preparation_deadline_seconds=900,initialization_deadline_seconds=18000,
+            issuer_workers=4,preparation_workers=8,cell=None,repetition=None,faults=[],resource_profile="production")
+        if pressure: plan.update(pressure_discovery=True,post_query_deadline_seconds=240)
+        nsr.validate_plan(plan)
+        root = fixture.local/f"discovery-{index}"; path = root/"plan.json";fixture.write(path,plan)
+        material = v3_material(plan,c.digest(path),"c"*64,styles[c.MODES.index(mode)] if pressure else "stable")
+        result = fixture.result(17 if mode == "cec" else 18)
+        result.update(stage="discovery",logical_id=plan["logical_id"],population=plan["population"],planned=plan["count"],
+            completed_unique=plan["count"],terminal_populations=material["population"]["terminal_populations"],plan_sha256=c.digest(path),
+            resource_profile="production",pressure_discovery=pressure)
+        result.pop("pressure_accounting",None)
+        if pressure: result.update(pressure_accounting=material["pressure_accounting"],pressure_classification=material["pressure_classification"])
+        payload = dict(plan=plan,result=result,**{key:material[key] for key in ("generator","population","queue")})
+        pins = {}
+        for key,value in payload.items():
+            path = root/(key+".json")
+            if key == "queue":
+                path.parent.mkdir(parents=True,exist_ok=True);path.write_text("".join(json.dumps(row,sort_keys=True)+"\n" for row in value));path.chmod(0o600)
+            else: fixture.write(path,value)
+            pins[key] = dict(path=str(path),sha256=c.digest(path))
+        refs.append(pins["result"]);rows.append(dict(purpose=purpose,mode=mode,pins=pins))
+    # The real reviewed declaration pin is copied as an immutable test input;
+    # this fixture never changes or executes that workstation file.
+    declaration = ROOT/".local/nsr-v1/parallel-review/pressure-declaration-proposal-v3-20261003T023906053247Z.json"
+    target = fixture.local/"declaration.json";target.write_bytes(declaration.read_bytes());target.chmod(0o600)
+    declaration_pin = dict(path=str(target),sha256=c.digest(target))
+    source = fixture.campaign["source"]
+    decision = dict(schema="cec-nsr-measured-discovery-decision-v2",
+        source=dict(head=source["head"],dirty_status_sha256=source["dirty_status_sha256"],source_manifest_sha256=hashlib.sha256(nsr.encoded(source["source_manifest"])).hexdigest()),
+        artifact_builds=dict(native=fixture.campaign["native_artifact_build"],auxiliary=fixture.campaign["auxiliary_artifact_build"]),
+        selected_intervals={key:fixture.campaign["offering"][key] for key in ("safe_arrival_interval_ms","pressure_arrival_interval_ms")},
+        evidence=rows,pressure_policy=dict(declaration=declaration_pin,accounting_sha256=c.digest(fixture.accounting_image)))
+    path = fixture.local/"decision.json";fixture.write(path,decision)
+    fixture.campaign["discovery_evidence"] = [dict(path=str(path),sha256=c.digest(path)),declaration_pin,*refs];fixture.seal()
+    return decision
+
+
+def v3_result(fixture,index=17,style="pressure",completed=23):
+    row,plan = fixture.campaign["runs"][index-1],fixture.rows[index-1]
+    root = Path(row["run_dir"]);manifest = root/"manifest.json";fixture.write(manifest,{"synthetic":True})
+    material = v3_material(plan,row["plan_sha256"],c.digest(manifest),style,completed)
+    path = fixture.native_result(index,completed=completed);result = json.loads(path.read_text())
+    result.update(pressure_accounting=material["pressure_accounting"],pressure_classification=material["pressure_classification"])
+    fixture.write(root/"evidence/nsr/trace/trace.json",material["generator"])
+    metrics = root/"evidence/nsr/metrics.jsonl";metrics.write_text("".join(json.dumps(row,sort_keys=True)+"\n" for row in material["queue"]));metrics.chmod(0o600)
+    fixture.write(path,result)
+    ledger_path = fixture.local/"attempts.json";ledger=json.loads(ledger_path.read_text());ledger["attempts"][-1]["result_sha256"]=c.digest(path);fixture.write(ledger_path,ledger)
+    return path
+
+
+class MatrixTests(unittest.TestCase):
+    def test_exact_24_distinct_balanced_pairs_and_reversed_cells(self):
+        for first in c.MODES:
+            rows = c.matrix(first)
+            self.assertEqual(len({(row["cell"],row["mode"],row["repetition"]) for row in rows}),24)
+            for offset in range(0,24,4):
+                block = rows[offset:offset+4]
+                self.assertEqual(block[0]["mode"],block[3]["mode"])
+                self.assertEqual(block[1]["mode"],block[2]["mode"])
+                self.assertNotEqual(block[0]["mode"],block[1]["mode"])
+            self.assertNotEqual(rows[0]["mode"],rows[4]["mode"])
+
+    def test_missing_duplicate_wrong_order_and_boolean_indices_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory))
+            for kind in ("missing","duplicate","order","bool"):
+                value = copy.deepcopy(fixture.campaign)
+                if kind == "missing": value["runs"].pop()
+                if kind == "duplicate": value["runs"][1] = copy.deepcopy(value["runs"][0])
+                if kind == "order": value["runs"][1],value["runs"][2] = value["runs"][2],value["runs"][1]
+                if kind == "bool": value["runs"][0]["index"] = True
+                with self.assertRaises(c.Refused): c.validate_structure(value,nsr)
+
+    def test_shared_resources_timers_clocks_and_serial_chain_are_enforced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory))
+            for kind in ("resources","timer","clock","chain"):
+                value = copy.deepcopy(fixture.campaign)
+                if kind == "resources": value["configuration"]["local_resources"]["verification_workers"] += 1
+                if kind == "timer": value["timers"]["native_commit_ms"] = 1000
+                if kind == "clock": value["clock"]["driver_actions"] = "HOST_MONOTONIC_NANOSECONDS"
+                if kind == "chain": value["definitions"]["scheduling"]["F6"] = "INDEPENDENT_OPEN_LOOP"
+                with self.assertRaises(c.Refused): c.validate_structure(value,nsr)
+
+    def test_matched_arm_parameter_or_common_rate_change_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory))
+            c.validate_run_plans(fixture.campaign,fixture.rows,nsr)
+            changed = copy.deepcopy(fixture.rows); changed[1]["issuer_workers"] = 3
+            with self.assertRaisesRegex(c.Refused,"CAMPAIGN_MATCHED_CELL_PARAMETERS"):
+                c.validate_run_plans(fixture.campaign,changed,nsr)
+            value = copy.deepcopy(fixture.campaign); value["offering"]["safe_arrival_interval_ms"] = 500
+            with self.assertRaisesRegex(c.Refused,"CAMPAIGN_COMMON_SAFE_RATE"):
+                c.validate_run_plans(value,fixture.rows,nsr)
+
+
+class SealTests(unittest.TestCase):
+    def test_all24_preflighted_current_runner_zero_initializers_readonly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); before = sorted(str(p.relative_to(fixture.root)) for p in fixture.root.rglob("*"))
+            with fixture.mocks(): context = c.preflight(fixture.args)
+            self.assertEqual(len(fixture.calls),24)
+            self.assertTrue(all(args.campaign_plan_sha256 == fixture.args.campaign_plan_sha256 for args in fixture.calls))
+            self.assertEqual(context["completed_prefix"],0)
+            self.assertEqual(before,sorted(str(p.relative_to(fixture.root)) for p in fixture.root.rglob("*")))
+            self.assertFalse(context["state_path"].exists())
+            self.assertFalse(any(Path(row["run_dir"]).exists() for row in fixture.campaign["runs"]))
+
+    def test_raw_hash_source_head_and_boot_changes_refused(self):
+        for kind in ("raw","head","boot"):
+            with tempfile.TemporaryDirectory() as directory:
+                fixture = Fixture(Path(directory))
+                if kind == "raw": fixture.campaign_path.write_text(fixture.campaign_path.read_text()+"\n")
+                if kind == "boot": fixture.campaign["clock"]["boot_id"] = "00000000-0000-0000-0000-000000000000"; fixture.seal()
+                with fixture.mocks():
+                    if kind == "head":
+                        with patch.object(c,"source_snapshot",return_value=("f"*40,fixture.campaign["source"]["dirty_status_sha256"])):
+                            with self.assertRaisesRegex(c.Refused,"CAMPAIGN_SOURCE_IDENTITY_CHANGED"): c.preflight(fixture.args)
+                    else:
+                        with self.assertRaises(c.Refused): c.preflight(fixture.args)
+                self.assertEqual(fixture.calls,[])
+
+    def test_original_runplan_mutation_rejected_before_any_initializer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); path = Path(fixture.campaign["runs"][10]["plan_path"])
+            row = json.loads(path.read_text()); row["issuer_workers"] = 3; fixture.write(path,row)
+            with fixture.mocks(),self.assertRaisesRegex(c.Refused,"CAMPAIGN_RUN_PLAN_CHANGED"):
+                c.preflight(fixture.args)
+            self.assertEqual(fixture.calls,[])
+
+    def test_source_profile_and_role_readback_mismatch_refused(self):
+        for kind in ("source","profile","role"):
+            with tempfile.TemporaryDirectory() as directory:
+                fixture = Fixture(Path(directory))
+                if kind == "source": (fixture.root/"scripts/cec-nsr.py").write_text("changed")
+                if kind == "profile": fixture.fake_lab.reference_profile_identity = lambda *args:({"other":True},{},b"{}")
+                if kind == "role": fixture.campaign["artifact_roles"]["native"]["engine"] = "d"*64; fixture.seal()
+                with fixture.mocks(),self.assertRaises(c.Refused): c.preflight(fixture.args)
+
+    def test_exhausted_total_or_formal_budget_is_readonly_refusal(self):
+        for kind in ("total","formal"):
+            with tempfile.TemporaryDirectory() as directory:
+                fixture = Fixture(Path(directory)); path = fixture.local/"attempts.json"; ledger = json.loads(path.read_text())
+                if kind == "total": ledger["attempts"] = [dict(allocation_bucket="discovery") for _ in range(41)]
+                if kind == "formal": ledger["attempts"] = [dict(allocation_bucket="formal")]
+                fixture.write(path,ledger); before = path.read_bytes()
+                with fixture.mocks(),self.assertRaisesRegex(c.Refused,"CAMPAIGN_REMAINING_ATTEMPT_BUDGET"):
+                    c.preflight(fixture.args)
+                self.assertEqual(path.read_bytes(),before)
+                self.assertEqual(fixture.calls,[])
+
+    def test_public_reviewed_guard_retains_mode_without_mutation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); guard = Path(fixture.campaign["engine_guard_candidate"]["path"])
+            guard.chmod(0o644); before = guard.read_bytes()
+            with fixture.mocks(): c.preflight(fixture.args)
+            self.assertEqual(guard.stat().st_mode & 0o777,0o644)
+            self.assertEqual(guard.read_bytes(),before)
+
+
+class V3ResultTests(unittest.TestCase):
+    def fixture(self,directory):
+        fixture = Fixture(Path(directory))
+        for row,plan in zip(fixture.campaign["runs"],fixture.rows):
+            plan.update(issuer_workers=4,preparation_workers=8,resource_profile="production")
+            fixture.write(Path(row["plan_path"]),plan);row["plan_sha256"]=c.digest(row["plan_path"])
+        fixture.seal();v3_selection(fixture)
+        fixture.fake_nsr.PRESSURE_DECLARATION_SHA256 = c.PRESSURE_DECLARATION_SHA256
+        return fixture
+
+    def test_real_v2_accounting_pressure_and_stable_other_arm_are_evaluable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = self.fixture(directory);context=fixture.context()
+            for index,style,completed in ((17,"pressure",23),(18,"stable",1000)):
+                path=v3_result(fixture,index,style,completed)
+                result=json.loads(path.read_text())
+                self.assertEqual(result["pressure_accounting"]["schema"],"cec-nsr-pressure-experiment-accounting-v2")
+                self.assertIsNone(result["pressure_accounting"]["pressure_observed"])
+                self.assertEqual(c.verify_result(context,index,path)["completed_unique"],completed)
+                self.assertEqual(result["pressure_accounting"]["original_terminal_populations"]["TIMED_OUT"],1000-completed)
+
+    def test_host_bridge_cannot_be_shifted_even_with_recomputed_recorded_classifier(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture=self.fixture(directory);context=fixture.context();path=v3_result(fixture)
+            value=json.loads(path.read_text());root=Path(fixture.campaign["runs"][16]["run_dir"])
+            trace=nsr.read(root/"evidence/nsr/trace/trace.json")
+            samples=nsr.metric_samples(root/"evidence/nsr/metrics.jsonl")
+            bridge=value["pressure_accounting"]["source"]["clock_bridge"]
+            bridge["host_lower_ns"] += 100;bridge["host_upper_ns"] += 100
+            # This small shift preserves current sample phases; the old
+            # classifier still accepts it despite its false trace mapping.
+            value["pressure_classification"]=context["accounting"].classify_pressure_experiment(
+                value["pressure_accounting"],trace,samples,declaration_sha256=c.PRESSURE_DECLARATION_SHA256)
+            fixture.write(path,value)
+            with self.assertRaisesRegex(c.Refused,"CAMPAIGN_PRESSURE_CLOCK_BINDING"):
+                c.verify_result(context,17,path)
+            trace["clock_bridge"]["boot_id"]="ffffffff-ffff-ffff-ffff-ffffffffffff"
+            trace_path=root/"evidence/nsr/trace/trace.json";fixture.write(trace_path,trace)
+            source=value["pressure_accounting"]["source"]
+            source["original_trace_sha256"]=c.digest(trace_path)
+            bridge["host_lower_ns"] -= 100;bridge["host_upper_ns"] -= 100
+            bridge["evidence_sha256"]=c.digest(trace_path)
+            value["pressure_classification"]=context["accounting"].classify_pressure_experiment(
+                value["pressure_accounting"],trace,samples,declaration_sha256=c.PRESSURE_DECLARATION_SHA256)
+            fixture.write(path,value)
+            with self.assertRaisesRegex(c.Refused,"CAMPAIGN_PRESSURE_CLOCK_BINDING"):
+                c.verify_result(context,17,path)
+
+    def test_missing_selected_decision_is_refused_before_any_formal_runner_preflight(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture=self.fixture(directory)
+            fixture.campaign["discovery_evidence"]=fixture.campaign["discovery_evidence"][1:];fixture.seal()
+            with self.assertRaisesRegex(c.Refused,"DISCOVERY_DECISION_REQUIRED"):
+                fixture.context()
+            self.assertEqual(fixture.calls,[])
+
+    def test_discovery_queue_reader_and_phases_accept_large_bounded_setup_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture=self.fixture(directory)
+            material=v3_material(fixture.rows[16],fixture.campaign["runs"][16]["plan_sha256"],"c"*64)
+            samples=[]
+            for index in range(1025):
+                row=copy.deepcopy(material["queue"][0]);row["started_ns"]=1000*10**9-(1025-index)*100000000
+                row["finished_ns"]=row["started_ns"]+1;samples.append(row)
+            samples += material["queue"][1:]
+            encoded=b"".join(json.dumps(row,sort_keys=True).encode()+b"\n" for row in samples)
+            queue=fixture.local/"large-observed-metrics.jsonl"
+            with queue.open("wb") as stream:stream.truncate(125068125)
+            queue.chmod(0o600)
+            self.assertGreater(queue.stat().st_size,64*1024**2)
+            # Real sparse-file metadata reproduces NSR12's125068125-byte
+            # history without allocating it. Only the stream/hash adapters are
+            # mocked; the real bounded parser and phase/generation guards run.
+            pin=dict(path=str(queue),sha256="a"*64)
+            with patch.object(c,"digest",return_value="a"*64),patch.object(Path,"open",return_value=io.BytesIO(encoded)):
+                read=c.discovery_pin(dict(nsr=nsr),pin,jsonl=True)
+            self.assertEqual(len(read),len(samples));self.assertGreater(len(read),1024)
+            bridge=nsr.pressure_clock_bridge(material["generator"],"b"*64)
+            observed=c.discovery_queues(read,bridge,fixture.rows[16],"cec",accounting_tests.nsr)
+            self.assertEqual(observed["nodes"],9)
+
+    def test_discovery_queue_reader_retains_finite_row_byte_and_json_envelopes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            queue=Path(directory)/"metrics.jsonl";queue.write_bytes(b"{}\n");queue.chmod(0o600)
+            pin=dict(path=str(queue),sha256="a"*64);context=dict(nsr=nsr)
+            for raw in (b'{"x":1,"x":2}\n',b'{"x":NaN}\n',b'{}'):
+                with patch.object(c,"digest",return_value="a"*64),patch.object(Path,"open",return_value=io.BytesIO(raw)):
+                    with self.assertRaises(c.Refused):c.discovery_pin(context,pin,jsonl=True)
+            with patch.object(c,"digest",return_value="a"*64),patch.object(Path,"open",return_value=io.BytesIO(b"{}\n"*16385)):
+                with self.assertRaisesRegex(c.Refused,"DISCOVERY_QUEUE_INPUT_BOUND"):
+                    c.discovery_pin(context,pin,jsonl=True)
+            class SizedRecord(bytes):
+                def __len__(self):return 4*1024**2
+            # Mock wire sizes exercise the1GiB total without allocating1GiB;
+            # the real reader still requests finite4MiB+1 readline chunks.
+            stream=types.SimpleNamespace(readline=unittest.mock.Mock(side_effect=[SizedRecord(b"{}\n")]*257))
+            with patch.object(c,"digest",return_value="a"*64),patch.object(Path,"open",return_value=contextlib.nullcontext(stream)):
+                with self.assertRaisesRegex(c.Refused,"DISCOVERY_QUEUE_INPUT_BOUND"):
+                    c.discovery_pin(context,pin,jsonl=True)
+            self.assertTrue(all(call.args == (4*1024**2+1,) for call in stream.readline.call_args_list))
+
+    def test_both_discovery_arms_stable_cannot_select_pressure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture=self.fixture(directory);v3_selection(fixture,("stable","stable"))
+            with self.assertRaisesRegex(c.Refused,"DISCOVERY_PRESSURE_NOT_ESTABLISHED"):
+                fixture.context()
+            self.assertEqual(fixture.calls,[])
+
+    def test_recorded_classification_and_original_sources_cannot_be_fabricated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture=self.fixture(directory);context=fixture.context();path=v3_result(fixture)
+            original=json.loads(path.read_text())
+            for change,code in ((lambda value:value["pressure_classification"].update(classification="STABLE_AT_TESTED_RATE"),"CLASSIFICATION_NOT_ORIGINAL"),
+                (lambda value:value["pressure_accounting"]["source"].update(plan_sha256="f"*64),"SOURCE_BINDING")):
+                value=copy.deepcopy(original);change(value);fixture.write(path,value)
+                with self.assertRaisesRegex(c.Refused,code):c.verify_result(context,17,path)
+
+    def test_generator_unknown_and_not_established_stay_distinct_from_pressure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture=self.fixture(directory);context=fixture.context()
+            for style,wanted in (("generator-limited","GENERATOR_LIMITED"),("unknown","INCOMPLETE"),("stable","NOT_ESTABLISHED")):
+                path=v3_result(fixture,17,style,23);value=json.loads(path.read_text())
+                self.assertEqual(value["pressure_classification"]["classification"],wanted)
+                if style == "unknown":
+                    self.assertEqual(value["pressure_accounting"]["current"]["remaining"]["unknown"],977)
+                    self.assertEqual(value["completed_unique"],23)
+                with self.assertRaisesRegex(c.Refused,"PRESSURE_ARM_NOT_EVALUABLE"):c.verify_result(context,17,path)
+
+    def test_sealed_decision_retains_six_arms_rates_source_and_fixed_windows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture=self.fixture(directory);context=fixture.context();path=v3_result(fixture)
+            decision_pin=fixture.campaign["discovery_evidence"][0];decision_path=Path(decision_pin["path"])
+            original=json.loads(decision_path.read_text())
+            for change in (lambda value:value["evidence"].pop(0),
+                lambda value:value["selected_intervals"].update(pressure_arrival_interval_ms=121),
+                lambda value:value["artifact_builds"].update(native="f"*64),
+                lambda value:value["source"].update(head="e"*40)):
+                value=copy.deepcopy(original);change(value);fixture.write(decision_path,value)
+                decision_pin["sha256"]=c.digest(decision_path)
+                with self.assertRaises(c.Refused):c.verify_result(context,17,path)
+            fixture.write(decision_path,original);decision_pin["sha256"]=c.digest(decision_path)
+            changed=Path(original["evidence"][0]["pins"]["generator"]["path"])
+            changed.write_text("{}")
+            with self.assertRaisesRegex(c.Refused,"DISCOVERY_PIN_BYTES_CHANGED"):c.verify_result(context,17,path)
+
+
+class ResultTests(unittest.TestCase):
+    def test_f5_explicit_timed_out_payments_can_pass_execution_accounting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); context = fixture.context()
+            path = fixture.native_result(17,completed=23)
+            self.assertEqual(c.verify_result(context,17,path)["completed_unique"],23)
+            fixture.write(path,fixture.result(17,completed=23,status="FAIL"))
+            with self.assertRaisesRegex(c.Refused,"CAMPAIGN_RUN_EXPERIMENT_NOT_PASS"):
+                c.verify_result(context,17,path)
+
+    def test_f5_missing_omitted_status_only_and_false_census_never_pass(self):
+        mutations = (
+            lambda row:row.pop("pressure_accounting"),
+            lambda row:row.update(pressure_accounting=None),
+            lambda row:row.update(pressure_accounting=dict(status="PASS")),
+            lambda row:row["pressure_accounting"].pop("census"),
+            lambda row:row["pressure_accounting"].pop("current"),
+            lambda row:row["pressure_accounting"].update(status="FAIL"),
+            lambda row:row["pressure_accounting"]["census"].update(dispatched=999),
+            lambda row:row["pressure_accounting"]["current"]["spendability"].update(present=999),
+            lambda row:row["pressure_accounting"]["backlog"]["nodes"][0]["growth"].update(pending=999),
+            lambda row:row["pressure_accounting"].update(original_completed_unique=24))
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); context = fixture.context(); path = fixture.native_result(17,completed=23)
+            for change in mutations:
+                result = fixture.result(17,completed=23); change(result); fixture.write(path,result)
+                with self.assertRaisesRegex(c.Refused,"CAMPAIGN_PRESSURE_RECONCILIATION_REQUIRED"):
+                    c.verify_result(context,17,path)
+
+    def test_f5_pressure_partition_mode_and_plan_denominator_must_match_native_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); context = fixture.context(); path = fixture.native_result(17,completed=23)
+            for replacement in (fixture.result(18,completed=23)["pressure_accounting"],
+                    fixture.result(17,completed=24)["pressure_accounting"]):
+                result = fixture.result(17,completed=23); result["pressure_accounting"] = replacement; fixture.write(path,result)
+                with self.assertRaisesRegex(c.Refused,"CAMPAIGN_PRESSURE_RECONCILIATION_REQUIRED"):
+                    c.verify_result(context,17,path)
+            population,evidence,samples,arguments = accounting_tests.pressure_fixture(("PASS","TIMED_OUT"))
+            result = fixture.result(17,completed=23)
+            result["pressure_accounting"] = accounting_tests.nsr.pressure_accounting(population,evidence,samples,**arguments)
+            fixture.write(path,result)
+            with self.assertRaisesRegex(c.Refused,"CAMPAIGN_PRESSURE_RECONCILIATION_REQUIRED"):
+                c.verify_result(context,17,path)
+            for changes in (dict(formal_cell="F4"),dict(pressure_discovery=True),dict(pressure_discovery=None),dict(formal_cell=None)):
+                result = fixture.result(17,completed=23); result.update(changes); fixture.write(path,result)
+                with self.assertRaisesRegex(c.Refused,"CAMPAIGN_CELL_RESULT_BINDING"):
+                    c.verify_result(context,17,path)
+
+    def test_f5_unknown_postcutoff_payments_stay_unknown_without_timely_upgrade(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); context = fixture.context()
+            for index in (17,18):
+                path = fixture.native_result(index,completed=23); result = json.loads(path.read_text())
+                count = result["planned"]
+                population,evidence,samples,arguments = accounting_tests.pressure_fixture(
+                    ("PASS",)*23+("TIMED_OUT",)*(count-23),mode=result["mode"])
+                for row in evidence["observations"][23:]:
+                    for stage in ("checkpoint","spendability"):
+                        row[stage].update(state="UNKNOWN",reason="QUERY_UNAVAILABLE")
+                        row[stage].pop("height",None)
+                pressure = accounting_tests.nsr.pressure_accounting(population,evidence,samples,**arguments)
+                result["pressure_accounting"] = pressure
+                fixture.write(path,result)
+                ledger = json.loads((fixture.local/"attempts.json").read_text())
+                ledger["attempts"][-1]["result_sha256"] = c.digest(path); fixture.write(fixture.local/"attempts.json",ledger)
+                self.assertEqual(c.verify_result(context,index,path)["completed_unique"],23)
+                projected = context["accounting"].public_pressure_accounting(pressure)
+                self.assertEqual(projected["current"]["remaining"]["unknown"],977)
+                self.assertEqual(projected["original_terminal_populations"]["TIMED_OUT"],977)
+
+    def test_historical_context_loads_exact_sealed_accounting_without_pending_preflight(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory))
+            with fixture.mocks(): context = c.preflight(fixture.args,historical=True)
+            self.assertEqual(fixture.calls,[])
+            self.assertEqual(fixture.selected_bundles,[fixture.campaign["auxiliary_artifact_build"]])
+            self.assertEqual(context["store"].root,fixture.artifacts.resolve_store_root())
+            self.assertIn(fixture.accounting_image,fixture.loaded_modules)
+            self.assertNotIn(fixture.root/"scripts/cec-nsr-accounting.py",fixture.loaded_modules)
+            path = fixture.native_result(17,completed=23)
+            self.assertEqual(c.verify_result(context,17,path)["completed_unique"],23)
+
+    def test_accounting_bundle_or_object_mutation_cannot_fall_back_to_current_source(self):
+        for kind in ("bundle","role-map","immutable-object"):
+            with tempfile.TemporaryDirectory() as directory:
+                fixture = Fixture(Path(directory))
+                if kind == "bundle": fixture.campaign["auxiliary_artifact_build"] = "f"*64
+                if kind == "role-map": fixture.campaign["artifact_roles"]["auxiliary"]["nsr_accounting"] = "f"*64
+                if kind == "immutable-object":
+                    fixture.accounting_image.chmod(0o600); fixture.accounting_image.write_bytes(b"def public_pressure_accounting(value): return value")
+                fixture.seal()
+                with fixture.mocks(),self.assertRaises(c.Refused): c.preflight(fixture.args,historical=True)
+                self.assertEqual(fixture.calls,[])
+                self.assertNotIn(fixture.root/"scripts/cec-nsr-accounting.py",fixture.loaded_modules)
+
+    def test_real_maintained_store_selects_verified_immutable_accounting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); artifacts = nsr.module(ROOT/"scripts/cec_artifacts.py","campaign_real_store_test")
+            root = fixture.local/"actual-test-store"; store = artifacts.Store(root,free_margin=0)
+            source = fixture.root/"scripts/cec-nsr-accounting.py"
+            bundle_id = store.publish_build({"nsr_accounting":source},dict(source_manifest=fixture.source))
+            _,build = store.select(bundle_id)
+            declaration = copy.deepcopy(fixture.campaign)
+            declaration["auxiliary_artifact_build"] = bundle_id
+            declaration["artifact_roles"]["auxiliary"] = {key:row["sha256"] for key,row in build["roles"].items()}
+            context = dict(repository=fixture.root,nsr=nsr,campaign=declaration)
+            before = sorted(str(path.relative_to(root)) for path in root.rglob("*"))
+            with patch.dict(c.os.environ,{"CEC_ARTIFACT_STORE":str(root)}): c.bind_accounting(context)
+            self.assertEqual(context["store"].root,root)
+            expected = store.object(build["roles"]["nsr_accounting"]["sha256"])
+            self.assertEqual(Path(context["accounting"].__file__),expected)
+            self.assertEqual(sorted(str(path.relative_to(root)) for path in root.rglob("*")),before)
+            projection = context["accounting"].public_pressure_accounting(fixture.result(17,completed=23)["pressure_accounting"])
+            self.assertEqual(projection["original_completed_unique"],23)
+            self.assertEqual(projection["original_terminal_populations"]["TIMED_OUT"],977)
+
+    def test_nonpressure_missing_payments_cannot_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); context = fixture.context(); path = fixture.native_result(1,completed=99)
+            with self.assertRaisesRegex(c.Refused,"CAMPAIGN_PAYMENT_POPULATION"): c.verify_result(context,1,path)
+
+    def test_missing_counters_scanner_cleanup_or_hash_cannot_pass(self):
+        for key,value in (("counter_status","INCOMPLETE"),("endpoints_complete",False),("privacy_status","NOT_RUN"),
+                ("cleanup","FAIL"),("owned_survivors",None),("completed_unique",None),("campaign_plan_sha256","f"*64)):
+            with tempfile.TemporaryDirectory() as directory:
+                fixture = Fixture(Path(directory)); context = fixture.context(); path = fixture.native_result(1)
+                result = fixture.result(1); result[key] = value; fixture.write(path,result)
+                with self.assertRaises(c.Refused): c.verify_result(context,1,path)
+
+    def test_terminal_partition_and_missing_timer_cannot_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); context = fixture.context(); path = fixture.native_result(1)
+            result = fixture.result(1); result["terminal_populations"]["TIMED_OUT"] = 1; fixture.write(path,result)
+            with self.assertRaisesRegex(c.Refused,"CAMPAIGN_TERMINAL_ACCOUNTING"): c.verify_result(context,1,path)
+            result = fixture.result(1); result["timers"].pop(); fixture.write(path,result)
+            with self.assertRaisesRegex(c.Refused,"CAMPAIGN_TIMER_READBACK"): c.verify_result(context,1,path)
+
+    def test_pass_result_without_actual_finished_matching_attempt_is_refused(self):
+        for kind in ("missing","hash","campaign","unfinished"):
+            with tempfile.TemporaryDirectory() as directory:
+                fixture = Fixture(Path(directory)); context = fixture.context(); path = fixture.native_result(1)
+                ledger_path = fixture.local/"attempts.json"; ledger = json.loads(ledger_path.read_text())
+                if kind == "missing": ledger["attempts"] = []
+                if kind == "hash": ledger["attempts"][0]["result_sha256"] = "f"*64
+                if kind == "campaign": ledger["attempts"][0]["campaign_plan_sha256"] = "f"*64
+                if kind == "unfinished": del ledger["attempts"][0]["finished_ns"]
+                fixture.write(ledger_path,ledger)
+                with self.assertRaisesRegex(c.Refused,"CAMPAIGN_ACTUAL_ATTEMPT_BINDING"):
+                    c.verify_result(context,1,path)
+
+
+class ExecutionTests(unittest.TestCase):
+    def execute(self,fixture,index,exit_code=0,result_status="PASS",mutate_plan=False,spawn_signal=False,context=None):
+        context = fixture.context() if context is None else context
+        if not context["state_path"].parent.exists(): context["state_path"].parent.mkdir(mode=0o700)
+        context["state_path"].mkdir(mode=0o700,exist_ok=True)
+        owner = self; fixture.argv = None
+        class Child:
+            def __init__(self,argv,**kwargs):
+                fixture.argv = argv; self.returncode = None
+                owner.assertTrue(kwargs["start_new_session"])
+                owner.assertNotIn("shell",kwargs)
+                fixture.native_result(index,status=result_status)
+                if spawn_signal: c.signal.getsignal(c.signal.SIGTERM)(c.signal.SIGTERM,None)
+            def wait(self):
+                fixture.waited = True
+                if mutate_plan:
+                    path = Path(fixture.campaign["runs"][index-1]["plan_path"]); path.write_text(path.read_text()+"\n")
+                self.returncode = exit_code; return exit_code
+            def poll(self): return self.returncode
+            def send_signal(self,number):
+                if not spawn_signal: raise AssertionError("completed child must not be signaled")
+                fixture.signals = getattr(fixture,"signals",[])+[number]
+        with fixture.mocks(),patch.object(c.subprocess,"Popen",Child): record = c.execute_one(context,index)
+        return context,record
+
+    def test_exact_argv_one_call_sidecars_and_native_result_hash_bound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); context,record = self.execute(fixture,1)
+            self.assertEqual(record["status"],"PASS")
+            self.assertEqual(fixture.argv,c.runner_argv(context,1))
+            intent_path,finish_path = c.sidecars(context,1)
+            self.assertEqual(record["intent_sha256"],c.digest(intent_path))
+            self.assertEqual(record["native_result_sha256"],c.digest(Path(fixture.campaign["runs"][0]["run_dir"])/"evidence/nsr/result.json"))
+            self.assertEqual(json.loads(finish_path.read_text())["native_result"]["completed_unique"],100)
+            with fixture.mocks(): self.assertEqual(c.completed_prefix(context),1)
+
+    def test_no_retry_or_overwrite_failed_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); context,record = self.execute(fixture,1,exit_code=1,result_status="FAIL")
+            self.assertEqual(record["status"],"FAIL")
+            self.assertEqual(record["native_result"]["status"],"FAIL")
+            self.assertEqual(record["native_result_unavailable_reason"],"RETAINED_TERMINAL_RESULT_NOT_CAMPAIGN_PASS")
+            with self.assertRaisesRegex(c.Refused,"CAMPAIGN_PREVIOUS_RUN_FAILED"): c.completed_prefix(context)
+            with fixture.mocks(),self.assertRaises(c.Refused): c.execute_one(context,1)
+
+    def test_mutation_during_actual_run_stays_failed_without_rewriting_native_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); context,record = self.execute(fixture,1,mutate_plan=True)
+            self.assertEqual(record["status"],"FAIL")
+            self.assertEqual(record["failure_code"],"CAMPAIGN_RUN_PLAN_CHANGED")
+            native = Path(fixture.campaign["runs"][0]["run_dir"])/"evidence/nsr/result.json"
+            self.assertEqual(json.loads(native.read_text())["status"],"PASS")
+
+    def test_all_stops_on_first_failure_no_automatic_second_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); context = fixture.context(); fixture.args.all = True
+            with fixture.mocks(),patch.object(c,"execute_one",return_value={"status":"FAIL","failure_code":"DECLARED_FAILURE"}) as execute,\
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(c.run_campaign(fixture.args,context),1)
+                self.assertEqual(execute.call_count,1)
+                self.assertEqual(execute.call_args.args[1],1)
+
+    def test_index_cannot_skip_previous_declared_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); context = fixture.context(); fixture.args.index = 2
+            with fixture.mocks(),patch.object(c,"execute_one") as execute:
+                with self.assertRaisesRegex(c.Refused,"CAMPAIGN_NEXT_DECLARED_INDEX_REQUIRED"): c.run_campaign(fixture.args,context)
+                execute.assert_not_called()
+
+    def test_interrupted_intent_cannot_automatically_continue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); context = fixture.context(); context["state_path"].mkdir(parents=True,mode=0o700)
+            intent,_ = c.sidecars(context,1); fixture.write(intent,{"status":"RUNNING"})
+            with self.assertRaisesRegex(c.Refused,"CAMPAIGN_INTERRUPTED_OR_OUT_OF_ORDER"): c.completed_prefix(context)
+
+    def test_signal_during_spawn_reaches_new_child_and_retains_failed_call(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory)); context,record = self.execute(fixture,1,spawn_signal=True)
+            self.assertEqual(fixture.signals,[c.signal.SIGINT])
+            self.assertTrue(fixture.waited)
+            self.assertEqual(record["status"],"FAIL")
+            self.assertEqual(record["failure_code"],"CAMPAIGN_CANCELLED")
+            with self.assertRaisesRegex(c.Refused,"CAMPAIGN_PREVIOUS_RUN_FAILED"): c.completed_prefix(context)
+
+    def test_completed_sidecar_clock_or_counts_cannot_be_reinterpreted(self):
+        for kind in ("clock","counts"):
+            with tempfile.TemporaryDirectory() as directory:
+                fixture = Fixture(Path(directory)); context,record = self.execute(fixture,1)
+                _,path = c.sidecars(context,1); value = json.loads(path.read_text())
+                if kind == "clock": value["clock"] = c.CLOCKS["driver_actions"]
+                if kind == "counts": value["native_result"]["completed_unique"] = 101
+                fixture.write(path,value)
+                with self.assertRaises(c.Refused): c.completed_prefix(context)
+
+
+class RevisionTests(unittest.TestCase):
+    def setup_revision(self,root):
+        fixture = Fixture(root); runner = ExecutionTests(); context = fixture.context()
+        runner.execute(fixture,1,context=context); runner.execute(fixture,2,context=context)
+        runner.execute(fixture,3,context=context,exit_code=1,result_status="FAIL")
+        parent_path,parent_sha = fixture.campaign_path,fixture.args.campaign_plan_sha256
+        originals = [Path(fixture.campaign["runs"][i]["run_dir"])/"evidence/nsr/result.json" for i in (0,1)]
+        original_bytes = [path.read_bytes() for path in originals]
+        fixture.campaign = copy.deepcopy(fixture.campaign)
+        fixture.campaign["campaign_id"] = "synthetic-revision-1"
+        fixture.campaign["revision"] = dict(parent_campaign_path=str(parent_path),parent_campaign_sha256=parent_sha,
+            retained_prefix_count=2,failed_attempt_id="NSR-03",reason="DIAGNOSED_TRANSIENT_PROCESS_FAILURE")
+        fixture.rows[2] = {**fixture.rows[2],"replacement_for":"NSR-03","repair_reason":"DIAGNOSED_TRANSIENT_PROCESS_FAILURE"}
+        new_plan = fixture.local/"plan-03-replacement.json"; fixture.write(new_plan,fixture.rows[2])
+        fixture.campaign["runs"][2].update(plan_path=str(new_plan),plan_sha256=c.digest(new_plan),run_dir=str(fixture.local/"run-03-replacement"))
+        fixture.campaign_path = fixture.local/"campaign-plan-revision.json"; fixture.seal()
+        return fixture,originals,original_bytes,parent_path,parent_sha
+
+    def test_partial_campaign_one_diagnosed_failure_retains_prefix_and_uses_repair_bucket(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture,originals,original_bytes,parent_path,parent_sha = self.setup_revision(Path(directory))
+            fixture.calls.clear()
+            with fixture.mocks(): context = c.preflight(fixture.args)
+            self.assertEqual(context["completed_prefix"],2)
+            self.assertEqual(len(fixture.calls),22)
+            self.assertTrue(all(args.run_dir not in [str(path.parents[2]) for path in originals] for args in fixture.calls))
+            ledger = json.loads((fixture.local/"attempts.json").read_text())
+            self.assertEqual(len(ledger["attempts"]),3)
+            runner = ExecutionTests(); _,record = runner.execute(fixture,3,context=context)
+            self.assertEqual(record["status"],"PASS")
+            self.assertEqual(record["native_result"]["attempt_id"],"NSR-04")
+            ledger = json.loads((fixture.local/"attempts.json").read_text())
+            self.assertEqual(ledger["attempts"][-1]["allocation_bucket"],"repair")
+            self.assertEqual(ledger["attempts"][-1]["campaign_plan_sha256"],fixture.args.campaign_plan_sha256)
+            self.assertEqual([path.read_bytes() for path in originals],original_bytes)
+            self.assertEqual(c.digest(parent_path),parent_sha)
+            with fixture.mocks(): resumed = c.preflight(fixture.args,allow_completed=True)
+            self.assertEqual(resumed["completed_prefix"],3)
+
+    def test_edited_original_prefix_refuses_revision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture,originals,*_ = self.setup_revision(Path(directory))
+            result = json.loads(originals[0].read_text()); result["completed_unique"] = 99; fixture.write(originals[0],result)
+            with fixture.mocks(),self.assertRaises(c.Refused): c.preflight(fixture.args)
+
+    def test_original_prefix_mutation_after_preflight_is_rechecked_before_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture,originals,*_ = self.setup_revision(Path(directory))
+            with fixture.mocks(): context = c.preflight(fixture.args)
+            original = originals[0].read_text(); originals[0].write_text(original+"\n")
+            with fixture.mocks(),self.assertRaises(c.Refused): c.verify_seal(context)
+
+    def test_source_family_or_original_failed_result_change_refuses_revision(self):
+        for kind in ("family","failed-result","source-input"):
+            with tempfile.TemporaryDirectory() as directory:
+                fixture,originals,_,parent_path,_ = self.setup_revision(Path(directory))
+                if kind == "family":
+                    fixture.campaign["offering"]["selection_note"] = "Changed selection declaration"
+                    fixture.seal()
+                if kind == "failed-result":
+                    failed = fixture.local/"run-03/evidence/nsr/result.json"; failed.write_text(failed.read_text()+"\n")
+                if kind == "source-input":
+                    original_plan = fixture.local/"plan-01.json"; original_plan.write_text(original_plan.read_text()+"\n")
+                with fixture.mocks(),self.assertRaises(c.Refused): c.preflight(fixture.args)
+
+    def test_replacement_requires_the_actual_failed_attempt_and_fresh_path(self):
+        for kind in ("passed-attempt","reused-path","changed-workload"):
+            with tempfile.TemporaryDirectory() as directory:
+                fixture,*_ = self.setup_revision(Path(directory))
+                if kind == "passed-attempt":
+                    fixture.campaign["revision"]["failed_attempt_id"] = "NSR-01"
+                    fixture.rows[2]["replacement_for"] = "NSR-01"
+                if kind == "reused-path": fixture.campaign["runs"][2]["run_dir"] = str(fixture.local/"run-03")
+                if kind == "changed-workload": fixture.rows[2]["action_deadline_seconds"] = 200
+                path = Path(fixture.campaign["runs"][2]["plan_path"]); fixture.write(path,fixture.rows[2])
+                fixture.campaign["runs"][2]["plan_sha256"] = c.digest(path); fixture.seal()
+                with fixture.mocks(),self.assertRaises(c.Refused): c.preflight(fixture.args)
+
+
+if __name__ == "__main__": unittest.main()

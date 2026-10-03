@@ -528,6 +528,29 @@ impl NativeCrypto {
         accepted_roots: &R,
         lane: Lane,
     ) -> Result<VerifiedPayment> {
+        self.verify_payment_lane_observed(bytes, context, accepted_roots, lane, |_, _| {})
+    }
+    /// Local observations only: called around this invocation's genuine cold
+    /// verification job. Hits and joined flights produce no callback; no cache,
+    /// permit, current-root or error behavior is altered. The caller must not
+    /// use an observation as monetary validity or signing authorization.
+    pub fn verify_payment_admission_observed<R: RootMembership + ?Sized>(
+        &self,
+        bytes: &[u8],
+        context: &PaymentContext,
+        accepted_roots: &R,
+        observer: impl FnMut(bool, bool),
+    ) -> Result<VerifiedPayment> {
+        self.verify_payment_lane_observed(bytes, context, accepted_roots, Lane::Admission, observer)
+    }
+    fn verify_payment_lane_observed<R: RootMembership + ?Sized>(
+        &self,
+        bytes: &[u8],
+        context: &PaymentContext,
+        accepted_roots: &R,
+        lane: Lane,
+        mut observer: impl FnMut(bool, bool),
+    ) -> Result<VerifiedPayment> {
         self.verification.request();
         let bundle = anchor_hint::parse_payment(bytes, context)?;
         let anchor = bundle.anchor().to_bytes();
@@ -542,7 +565,12 @@ impl NativeCrypto {
             self.verification.cold_reparse();
             let bundle = anchor_hint::parse_payment(&bytes, context)?;
             let digest = wallet_digest(&bytes[..HEADER_BYTES + BODY_BYTES]);
-            self.verify_bundle(&bundle, &digest)?;
+            // start=true is not a validity result; start=false carries whether
+            // this call actually finished all strict authorizations and proof.
+            observer(true, false);
+            let verified = self.verify_bundle(&bundle, &digest);
+            observer(false, verified.is_ok());
+            verified?;
             let (nullifiers, commitments) = effects(&bundle);
             Ok(VerifiedPayment {
                 tx_id: transaction_id(&bytes),

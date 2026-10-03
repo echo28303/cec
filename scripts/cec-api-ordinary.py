@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
@@ -21,8 +22,13 @@ import subprocess
 import sys
 import time
 
-MAX_JSON = 32 * 1024 * 1024
-MAX_HISTORY = 256 * 1024 * 1024
+MAX_JSON = 64 * 1024 * 1024
+MAX_HISTORY = 1024 * 1024 * 1024
+MAX_BLOCK_JSON = 48 * 1024 * 1024
+MAX_COMMIT_JSON = 4 * 1024 * 1024
+MAX_CHECKPOINT_JSON = MAX_BLOCK_JSON - 64 * 1024
+# This N4 positive diagnostic retains its declared request/time/height scope.
+# The NSR campaign has a separate source-bound 4,096-height reader.
 MAX_HEIGHT = 512
 MAX_REQUESTS = 384
 MAX_SECONDS = 600
@@ -55,6 +61,37 @@ def integer(value, low, high, code):
 
 def validate_payment_backlog(value, *, mode='cec'):
     """Validate one local retained census; unknown totals never become zero."""
+    if type(value) is dict and value.get('schema') == 'cec-local-payment-backlog-v2':
+        keys(value, ('schema', 'scope', 'state', 'observation', 'pending_total',
+                     'final_total', 'retained_total', 'scanned_keys', 'unavailable_reason'),
+             'PAYMENT_BACKLOG_FIELDS')
+        need(value['scope'] == 'local_retained_cec_payments'
+             and value['observation'] == 'durable_aggregate'
+             and mode in ('cec', 'bft-control'), 'PAYMENT_BACKLOG_CONTEXT')
+        integer(value['scanned_keys'], 0, 0, 'PAYMENT_BACKLOG_SCANNED_KEYS')
+        counts = ('pending_total', 'final_total', 'retained_total')
+        for name in counts:
+            if value[name] is not None:
+                integer(value[name], 0, (1 << 64) - 1, 'PAYMENT_BACKLOG_COUNT')
+        state, reason = value['state'], value['unavailable_reason']
+        if state == 'complete':
+            need(mode == 'cec' and reason is None
+                 and all(value[name] is not None for name in counts),
+                 'PAYMENT_BACKLOG_OBSERVATION')
+            need(value['pending_total'] + value['final_total'] <= value['retained_total'],
+                 'PAYMENT_BACKLOG_POPULATION')
+        elif state == 'unavailable':
+            need(all(value[name] is None for name in counts)
+                 and reason in ('SIGNING_HALTED', 'STORAGE_FAILURE', 'STORE_INTEGRITY_FAILURE'),
+                 'PAYMENT_BACKLOG_UNAVAILABLE')
+        elif state == 'not_applicable':
+            need(mode == 'bft-control' and all(value[name] is None for name in counts)
+                 and reason == 'BFT_CONTROL_NO_CEC_FAST_PATH', 'PAYMENT_BACKLOG_NOT_APPLICABLE')
+        else:
+            need(False, 'PAYMENT_BACKLOG_STATE')
+        return value
+    # Historical v1 evidence remains a bounded prefix observation. Do not upgrade
+    # its truncated totals to aggregate totals or substitute missing values.
     keys(value, ('schema', 'scope', 'state', 'pending_total', 'final_total',
                  'pending_observed', 'final_observed', 'examined', 'limit',
                  'unavailable_reason'), 'PAYMENT_BACKLOG_FIELDS')
@@ -441,9 +478,12 @@ def new_file(path, value):
 def history_hashes(directory, height, maximum):
     files, total = {}, 0
     for h in range(1, height + 1):
+        checkpoint_bytes = 0
         for kind in ('block', 'commit'):
             name = f'{kind}-{h}.json'
-            data = read(directory / name, 16 * 1024 * 1024 if kind == 'block' else 4 * 1024 * 1024)
+            data = read(directory / name, MAX_BLOCK_JSON if kind == 'block' else MAX_COMMIT_JSON)
+            checkpoint_bytes += len(data)
+            need(checkpoint_bytes <= MAX_CHECKPOINT_JSON, 'CHECKPOINT_COMBINED_BOUND')
             total += len(data)
             need(total <= maximum, 'TOTAL_HISTORY_BOUND')
             files[name] = sha(data)
@@ -470,13 +510,12 @@ def native_result(value, plan, plan_sha, job_sha, phase, height, present):
 
 
 def ordinary_class(common):
-    # Historical prepare/execute/matrix are never called or altered. Only the
-    # individually reviewed HTTP, bounded child, metrics and checkpoint helpers
-    # are shared; all current plan and lifecycle logic is defined below.
+    # Historical prepare/execute/matrix are never called or altered. Reuse the
+    # bounded child and metrics helpers; the maintained HTTP/checkpoint envelopes
+    # and current plan/lifecycle logic are defined below.
     class Ordinary:
         child = common.Matrix.child
         owned = common.Matrix.owned
-        checkpoint_shape = common.Matrix.checkpoint_shape
         metrics_shape = common.Matrix.metrics_shape
         canonical_hex = staticmethod(common.Matrix.canonical_hex)
         metric_decimal = staticmethod(common.Matrix.metric_decimal)
@@ -511,12 +550,62 @@ def ordinary_class(common):
             need(left > 0, 'RUN_DEADLINE')
             return min(left, maximum)
 
+        def raw_request(self, index, name, body, *, token=None):
+            # Preserve the reviewed ordinary HTTP semantics while keeping this
+            # maintained envelope separate from historical Matrix capacities.
+            need(self.request_count < self.plan['bounds']['max_requests'], 'HTTP_REQUEST_COUNT_BOUND')
+            validator = self.owned(index)
+            host, port = validator['api_address'].rsplit(':', 1)
+            need(host == '127.0.0.1' and 0 < int(port) < 65536, 'LITERAL_LOOPBACK_REQUIRED')
+            self.request_count += 1
+            start = time.monotonic_ns()
+            connection = http.client.HTTPConnection(host, int(port), timeout=self.remaining(common.REQUEST_SECONDS))
+            headers = {'Content-Type': 'application/json', 'Connection': 'close'}
+            if token is not None:
+                headers['Authorization'] = 'Bearer ' + token
+            try:
+                connection.request('POST', '/v0', body=body, headers=headers)
+                response = connection.getresponse()
+                need(response.status == 200, 'API_HTTP_STATUS')
+                raw = response.read(MAX_JSON + 1)
+                need(len(raw) <= MAX_JSON, 'API_RESPONSE_BOUND')
+            finally:
+                connection.close()
+            need(not any(secret in raw for secret in self.tokens), 'METRICS_TOKEN_ECHO')
+            value = decode(raw)
+            need(type(value) is dict and set(value) == {'ok', 'code', 'data'}
+                 and type(value['ok']) is bool, 'API_ENVELOPE_SHAPE')
+            if value['ok']:
+                need(value['code'] is None and type(value['data']) is dict, 'API_SUCCESS_SHAPE')
+            else:
+                need(type(value['code']) is str and value['data'] is None, 'API_ERROR_SHAPE')
+            self.events.append({'name': name, 'node_index': index, 'request_bytes': len(body),
+                'response_bytes': len(raw), 'response_sha256': sha(raw), 'ok': value['ok'],
+                'code': value['code'], 'duration_ns': time.monotonic_ns() - start})
+            return value
+
+        def checkpoint_shape(self, value, height):
+            need(type(value) is dict and set(value) == {'height', 'block_json_b64', 'commit_json_b64', 'replay'}
+                 and type(value['height']) is int and value['height'] == height, 'CHECKPOINT_API_SHAPE')
+            block = common.canonical_b64(value['block_json_b64'], MAX_BLOCK_JSON)
+            commit = common.canonical_b64(value['commit_json_b64'], MAX_COMMIT_JSON)
+            need(len(block) + len(commit) <= MAX_CHECKPOINT_JSON, 'CHECKPOINT_COMBINED_BOUND')
+            b, c = decode(block), decode(commit)
+            need(int(b['result']['block']['header']['height']) == height
+                 and int(c['result']['signed_header']['header']['height']) == height, 'NATIVE_CHECKPOINT_HEIGHT')
+            replay = value['replay']
+            need(type(replay) is dict and set(replay) == {'state_hash_hex', 'root_hex', 'tree_size', 'engine_block_hash_hex'}
+                 and type(replay['tree_size']) is int and replay['tree_size'] >= 0, 'REPLAY_METADATA_SHAPE')
+            for key in ('state_hash_hex', 'root_hex', 'engine_block_hash_hex'):
+                hexid(replay[key])
+            return block, commit
+
         def request(self, index, operation, **parameters):
             need(operation in OPERATIONS, 'POSITIVE_OPERATION_ALLOWLIST')
             need(self.request_count < self.plan['bounds']['max_requests'], 'PLAN_REQUEST_BOUND')
             token = self.auth[index] if operation == 'get_metrics' else None
-            value = common.Matrix.raw_request(self, index, f'{operation}_{self.request_count}',
-                                              encoded({'operation': operation, **parameters}), token=token)
+            value = self.raw_request(index, f'{operation}_{self.request_count}',
+                                     encoded({'operation': operation, **parameters}), token=token)
             self.operations.add(operation)
             return value
 
@@ -702,7 +791,7 @@ def ordinary_class(common):
             for index in range(4):
                 entry = self.success(index, 'get_checkpoint', height=tip)
                 block, _commit = self.checkpoint_shape(entry, tip)
-                need(block == read(folder / f'block-{tip}.json', 16 * 1024 * 1024)
+                need(block == read(folder / f'block-{tip}.json', MAX_BLOCK_JSON)
                      and entry['replay'] == metadata, 'DIRECT_CHECKPOINT_PAGE_JOIN')
             return folder, tip, metadata
 

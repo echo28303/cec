@@ -31,7 +31,7 @@ python3 -B scripts/cec_artifacts.py publish \
   --provenance .local/artifact-task-20261001/published-provenance-current.json \
   --role engine=.local/bin/cometbft-v0.38.26-cec-p0-deps \
   --role helper=.local/bin/cec-engine-observer \
-  --role engine_guard=.local/engine-guard-builds/storage-candidate-01/bin/cec-engine-guard \
+  --role engine_guard=.local/engine-guard-builds/nsr-logging-candidate-01/bin/cec-engine-guard \
   --role generator=target/release/cec-lab --role node=target/release/cec-node \
   --role wallet=target/release/cec-wallet --role driver=scripts/cec-lab \
   --role scenario=scripts/cec-scenarios.py --role artifact_helper=scripts/cec_artifacts.py \
@@ -40,8 +40,14 @@ python3 -B scripts/cec_artifacts.py select dev-current
 ```
 
 Supply provenance for the selected outputs, rather than copying another build's
-records. The example provenance file is retained local test evidence, not a
-generic receipt. Include available source/dirty identity, Cargo.lock hash,
+records. The example provenance file is retained local test evidence from before
+the NSR guard update; regenerate source-matched provenance before using this
+recipe. The current guard is pinned to SHA-256
+`65cce87bc5ab05342286978f8ad47b27ecfc7d0f33a1ec60bd79a35912e541b2` by
+`cec-support/evidence/native-guard/nsr-logging-candidate-01/candidate-lock.json`
+(SHA-256 `92595a1d36b1e1ac0b01a0eea623b088279f3d5819fcb1a43523fd4206ee1633`).
+These pins do not renew any retained build's qualification. Include available
+source/dirty identity, Cargo.lock hash,
 toolchain/target/profile/features/flags and profile/guard bindings. Explicitly
 mark missing historical compilation metadata as unknown. A set of object hashes
 is not evidence of a coherent build. Store build IDs hash the exact role map and
@@ -130,6 +136,32 @@ groups and effective file-operation credentials to that owner, and elevates only
 for the `/proc` census. The process restores owner credentials after every census.
 Never send sudo passwords or credentials in chat. Sudo is not required for
 ordinary builds, publication or disposable fixture tests.
+
+## Fresh initializer proof capacity
+
+New local plans normalize `local.initializer_proof_threads` to 8 when omitted,
+with an explicit finite range of 1 through 8. Before fresh keys, the generator
+checks actual Rayon pool width against the normalized plan and rejects mismatches;
+its public capacity report records requested and actual widths. It controls only the Rayon pool in
+`__generate`, including genuine Orchard proving. Genesis bundles remain generated
+and verified in their original indexed order. Runtime `proof_workers`, node proof
+threads, checkpoint intervals and native round timeouts keep their own settings.
+The maintained P1 fixture explicitly selects its original two initializer threads.
+The original resolved network-input schema does not carry this setup-only field;
+its bytes and the cryptographic profile remain unchanged.
+
+The normalized plan and `manifest.resources` pin the selected width; generator
+command records contain only the two selected worker environment settings.
+Capacity/preflight reports retain separate initialization and runtime opportunity,
+checking their maximum against the aggregate budget because these phases do not
+overlap. These opportunities describe configured pools, not measured utilization.
+
+Rebuild the generator, regenerate source-matched artifact provenance and qualify
+the new driver/harness before a fresh run. The generator embeds the driver bytes,
+so an old generator with a new driver is not compatible. Existing runs retain their
+original frozen executables, manifests, resource settings and histories. Changing
+setup capacity does not qualify a speedup; measure genuine proving wall time and
+resource use before making that claim. Setup finishes before formal measurement.
 
 ## Retention and disk pressure
 

@@ -21,6 +21,144 @@ fn until(mut condition: impl FnMut() -> bool) {
         thread::yield_now();
     }
 }
+
+// Mock only the trusted verifier job in this private test module. The native
+// public fixture supplies a real parsed bundle, but these synthetic identities
+// do not assert proof/authentication validity. All retention, admission, byte
+// accounting and eviction operations below use the production service.
+fn accounting_fixture() -> VerifiedPayment {
+    let c = context();
+    let bundle = super::super::anchor_hint::parse_payment(PAYMENT, &c).unwrap();
+    let (nullifiers, commitments) = super::super::effects(&bundle);
+    VerifiedPayment {
+        tx_id: super::super::transaction_id(PAYMENT),
+        nullifiers,
+        commitments,
+        anchor: bundle.anchor().to_bytes(),
+        fee: c.fee,
+        bytes: Arc::from(PAYMENT),
+        bundle: Arc::new(bundle),
+    }
+}
+fn accounting_input(index: usize, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
+    bytes
+}
+fn accounting_verify(
+    service: &VerificationService,
+    fixture: &VerifiedPayment,
+    bytes: &[u8],
+) -> VerifiedPayment {
+    service
+        .verify(bytes, &context(), Lane::Consensus, |owned| {
+            let stats = service.stats();
+            assert!(stats.retained_bytes <= stats.retained_limit);
+            assert!(stats.cache_bytes + stats.inflight_bytes <= service.bounds.bytes);
+            let mut payment = fixture.clone();
+            payment.tx_id = super::super::transaction_id(&owned);
+            payment.bytes = owned;
+            Ok(payment)
+        })
+        .unwrap()
+}
+#[test]
+fn default_capacity_preserves_independent_resource_bounds() {
+    let service = VerificationService::default();
+    assert_eq!(service.bounds.items, 2048);
+    assert_eq!(service.bounds.bytes, 64 * 1024 * 1024);
+    assert_eq!(service.bounds.entry, 64 * 1024);
+    assert_eq!(service.bounds.flights, 64);
+    assert_eq!(service.bounds.waiters, 128);
+    assert_eq!(service.bounds.waiters_per_flight, 32);
+    assert_eq!(service.workers, 2);
+    assert_eq!(service.queued, 64);
+    assert_eq!(service.stats().retained_limit, 75_644_928);
+}
+#[test]
+fn default_item_capacity_retains_checkpoint_and_warmup_then_evicts_lru() {
+    let service = VerificationService::default();
+    let fixture = accounting_fixture();
+    let charge = PAYMENT.len() * 2 + 1024;
+    for index in 0..2048 {
+        let bytes = accounting_input(index, PAYMENT.len());
+        assert_eq!(accounting_verify(&service, &fixture, &bytes).bytes(), bytes);
+        let stats = service.stats();
+        assert_eq!(stats.cache_items, index + 1);
+        assert_eq!(stats.cache_bytes, (index + 1) * charge);
+        assert_eq!(stats.evictions, 0);
+        assert_eq!(stats.inflight_bytes, 0);
+    }
+    // Refresh the oldest entry; the next insertion must evict entry 1 instead.
+    let oldest = accounting_input(0, PAYMENT.len());
+    accounting_verify(&service, &fixture, &oldest);
+    assert_eq!(service.stats().hits, 1);
+    accounting_verify(&service, &fixture, &accounting_input(2048, PAYMENT.len()));
+    assert_eq!(service.stats().cache_items, 2048);
+    assert_eq!(service.stats().evictions, 1);
+    accounting_verify(&service, &fixture, &oldest);
+    assert_eq!(service.stats().hits, 2);
+    let before = service.stats().misses;
+    accounting_verify(&service, &fixture, &accounting_input(1, PAYMENT.len()));
+    assert_eq!(service.stats().misses, before + 1);
+    assert_eq!(service.stats().evictions, 2);
+    // Repeated over-capacity insertions keep both item and byte accounting finite.
+    for index in 2049..4097 {
+        accounting_verify(&service, &fixture, &accounting_input(index, PAYMENT.len()));
+        let stats = service.stats();
+        assert_eq!(stats.cache_items, 2048);
+        assert_eq!(stats.cache_bytes, 2048 * charge);
+        assert_eq!(stats.retained_bytes, stats.cache_bytes);
+        assert_eq!(stats.inflight, 0);
+        assert_eq!(stats.active, 0);
+    }
+    assert_eq!(service.stats().evictions, 2050);
+}
+#[test]
+fn default_byte_capacity_accepts_exact_limit_and_evicts_one_over() {
+    let service = VerificationService::default();
+    let fixture = accounting_fixture();
+    // The largest admitted charge is exactly 64 KiB, so 1024 entries fill the
+    // default 64 MiB byte budget while remaining below the 2048-item budget.
+    let len = (64 * 1024 - 1024) / 2;
+    for index in 0..1024 {
+        accounting_verify(&service, &fixture, &accounting_input(index, len));
+        let stats = service.stats();
+        assert_eq!(stats.cache_items, index + 1);
+        assert_eq!(stats.cache_bytes, (index + 1) * 64 * 1024);
+        assert_eq!(stats.evictions, 0);
+    }
+    assert_eq!(service.stats().cache_bytes, 64 * 1024 * 1024);
+    let oldest = accounting_input(0, len);
+    accounting_verify(&service, &fixture, &oldest);
+    accounting_verify(&service, &fixture, &accounting_input(1024, len));
+    let stats = service.stats();
+    assert_eq!(stats.cache_items, 1024);
+    assert_eq!(stats.cache_bytes, 64 * 1024 * 1024);
+    assert_eq!(stats.evictions, 1);
+    assert_eq!(stats.inflight_bytes, 0);
+    accounting_verify(&service, &fixture, &oldest);
+    assert_eq!(service.stats().hits, 2);
+    let before = service.stats().misses;
+    accounting_verify(&service, &fixture, &accounting_input(1, len));
+    assert_eq!(service.stats().misses, before + 1);
+    assert_eq!(service.stats().evictions, 2);
+    assert_eq!(service.stats().retained_bytes, 64 * 1024 * 1024);
+    // One input byte above the maximum active-entry size is a local execution
+    // error, before ownership or the mock verifier job, and cannot grow cache.
+    let before = service.stats();
+    assert!(matches!(
+        service.verify(&vec![0; len + 1], &context(), Lane::Consensus, |_| {
+            panic!("oversized accounting input reached verifier job")
+        }),
+        Err(CryptoError::VerificationExecution)
+    ));
+    let after = service.stats();
+    assert_eq!(after.input_copies, before.input_copies);
+    assert_eq!(after.cache_bytes, before.cache_bytes);
+    assert_eq!(after.cache_items, before.cache_items);
+    assert_eq!(after.retained_bytes, before.retained_bytes);
+}
 #[test]
 fn pinned_native_types_are_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
@@ -740,4 +878,96 @@ fn spending_key_entropy_failure_panics_once_without_key_or_fallback() {
         std::panic::catch_unwind(|| super::super::generate_spending_key_with(&mut FailedEntropy))
             .is_err()
     );
+}
+
+#[test]
+#[ignore = "genuine receiver cold observation, warm reuse, error and root refusal"]
+fn genuine_admission_cold_observer_is_exact_and_never_marks_warm_success() {
+    let c = context();
+    let mut crypto = NativeCrypto::checked_new().unwrap();
+    crypto.configure_verification(2, 4).unwrap();
+    let root = unverified_anchor_hint(PAYMENT, &c).unwrap().root();
+    let mut observed = Vec::new();
+    crypto
+        .verify_payment_admission_observed(PAYMENT, &c, &[root], |start, success| {
+            observed.push((start, success));
+        })
+        .unwrap();
+    assert_eq!(observed, [(true, false), (false, true)]);
+    let cold = crypto.verification_stats();
+    observed.clear();
+    crypto
+        .verify_payment_admission_observed(PAYMENT, &c, &[root], |start, success| {
+            observed.push((start, success));
+        })
+        .unwrap();
+    assert!(observed.is_empty());
+    assert_eq!(crypto.verification_stats().proof_checks, cold.proof_checks);
+    assert_eq!(
+        crypto
+            .verify_payment_admission_observed(PAYMENT, &c, &[], |start, success| {
+                observed.push((start, success));
+            })
+            .err(),
+        Some(CryptoError::UnknownAnchor)
+    );
+    assert!(observed.is_empty());
+    let mut invalid = PAYMENT.to_vec();
+    *invalid.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        crypto
+            .verify_payment_admission_observed(&invalid, &c, &[root], |start, success| {
+                observed.push((start, success));
+            })
+            .err(),
+        Some(CryptoError::InvalidAuthorization)
+    );
+    assert_eq!(observed, [(true, false), (false, false)]);
+}
+
+#[test]
+#[ignore = "genuine simultaneous receiver cold observation and warm followers"]
+fn genuine_admission_followers_do_not_claim_own_cold_job() {
+    let c = context();
+    let mut crypto = NativeCrypto::checked_new().unwrap();
+    crypto.configure_verification(2, 16).unwrap();
+    let root = unverified_anchor_hint(PAYMENT, &c).unwrap().root();
+    let barrier = std::sync::Barrier::new(8);
+    let observations = std::sync::Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        let jobs: Vec<_> = (0..8)
+            .map(|index| {
+                let crypto = &crypto;
+                let c = &c;
+                let barrier = &barrier;
+                let observations = &observations;
+                scope.spawn(move || {
+                    barrier.wait();
+                    crypto
+                        .verify_payment_admission_observed(
+                            PAYMENT,
+                            &c,
+                            &[root],
+                            |start, success| {
+                                observations.lock().unwrap().push((index, start, success));
+                            },
+                        )
+                        .unwrap();
+                })
+            })
+            .collect();
+        for job in jobs {
+            job.join().unwrap();
+        }
+    });
+    let observations = observations.into_inner().unwrap();
+    assert_eq!(observations.len(), 2);
+    assert_eq!(observations[0].0, observations[1].0);
+    assert_eq!((observations[0].1, observations[0].2), (true, false));
+    assert_eq!((observations[1].1, observations[1].2), (false, true));
+    let stats = crypto.verification_stats();
+    assert_eq!(stats.proof_checks, 1);
+    assert_eq!(stats.hits + stats.joins, 7);
+    assert_eq!(stats.active, 0);
+    assert_eq!(stats.inflight, 0);
 }

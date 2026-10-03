@@ -105,7 +105,7 @@ pub struct WriterStatus {
     pub active_verifications: usize,
     pub queued_verifications: usize,
 }
-pub const PAYMENT_BACKLOG_SCHEMA: &str = "cec-local-payment-backlog-v1";
+pub const PAYMENT_BACKLOG_SCHEMA: &str = "cec-local-payment-backlog-v2";
 pub const PAYMENT_BACKLOG_SCOPE: &str = "local_retained_cec_payments";
 pub const PAYMENT_BACKLOG_LIMIT: u64 = 64;
 
@@ -143,13 +143,17 @@ impl PaymentBacklogUnavailable {
         }
     }
 }
-/// Local retained IDs only. Observations in a truncated prefix are lower bounds;
-/// totals are exact only when the entire retained transaction keyspace fits.
+/// Local retained IDs only, never global finality. Production snapshots use
+/// durable aggregate counters with zero key scans per sample; the legacy prefix
+/// fields remain only for the explicit diagnostic census in component tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PaymentBacklogSnapshot {
     pub state: PaymentBacklogState,
+    pub observation: &'static str,
     pub pending_total: Option<u64>,
     pub final_total: Option<u64>,
+    pub retained_total: Option<u64>,
+    pub scanned_keys: Option<u64>,
     pub pending_observed: Option<u64>,
     pub final_observed: Option<u64>,
     pub examined: Option<u64>,
@@ -157,6 +161,22 @@ pub struct PaymentBacklogSnapshot {
     pub unavailable_reason: Option<PaymentBacklogUnavailable>,
 }
 impl PaymentBacklogSnapshot {
+    pub(crate) fn aggregate(pending: u64, finalized: u64, retained: u64) -> Self {
+        Self {
+            state: PaymentBacklogState::Complete,
+            observation: "durable_aggregate",
+            pending_total: Some(pending),
+            final_total: Some(finalized),
+            retained_total: Some(retained),
+            scanned_keys: Some(0),
+            pending_observed: None,
+            final_observed: None,
+            examined: None,
+            limit: 0,
+            unavailable_reason: None,
+        }
+    }
+    #[cfg(test)]
     pub(crate) fn observed(pending: u64, finalized: u64, examined: u64, more: bool) -> Self {
         Self {
             state: if more {
@@ -164,8 +184,11 @@ impl PaymentBacklogSnapshot {
             } else {
                 PaymentBacklogState::Complete
             },
+            observation: "key_census",
             pending_total: (!more).then_some(pending),
             final_total: (!more).then_some(finalized),
+            retained_total: (!more).then_some(examined),
+            scanned_keys: Some(examined),
             pending_observed: Some(pending),
             final_observed: Some(finalized),
             examined: Some(examined),
@@ -173,11 +196,14 @@ impl PaymentBacklogSnapshot {
             unavailable_reason: None,
         }
     }
-    fn unavailable(reason: PaymentBacklogUnavailable) -> Self {
+    pub(crate) fn unavailable(reason: PaymentBacklogUnavailable) -> Self {
         Self {
             state: PaymentBacklogState::Unavailable,
+            observation: "durable_aggregate",
             pending_total: None,
             final_total: None,
+            retained_total: None,
+            scanned_keys: Some(0),
             pending_observed: None,
             final_observed: None,
             examined: None,
@@ -192,6 +218,7 @@ impl PaymentBacklogSnapshot {
             ..Self::unavailable(PaymentBacklogUnavailable::BftControlNoCecFastPath)
         }
     }
+    #[cfg(test)]
     fn from_census(result: Result<Self, StoreError>) -> Self {
         result.unwrap_or_else(|error| {
             Self::unavailable(match error {
@@ -201,7 +228,7 @@ impl PaymentBacklogSnapshot {
         })
     }
 }
-/// Head, durable writer status and retained-payment census share one writer lock.
+/// Head, durable writer status and retained-payment totals share one writer lock.
 /// Verification counters are a separate live observation captured once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriterHealthSnapshot {
@@ -1585,7 +1612,7 @@ impl DurableWriter {
             queued_verifications,
         })
     }
-    /// Read-only, bounded local census. A census failure affects its availability,
+    /// Read-only O(1) local counters. Reconciliation errors affect availability,
     /// never signing authority, persistence, or the node's readiness decision.
     pub fn health_snapshot(&self) -> Result<WriterHealthSnapshot, StoreError> {
         let g = self.lock()?;
@@ -1596,10 +1623,7 @@ impl DurableWriter {
         } else if ledger.descriptor().mode() != Mode::Cec {
             PaymentBacklogSnapshot::not_applicable()
         } else {
-            PaymentBacklogSnapshot::from_census(
-                g.store
-                    .payment_backlog(|id| ledger.applied().contains_key(id)),
-            )
+            g.store.aggregate_payment_backlog()
         };
         Ok(WriterHealthSnapshot {
             head: CommittedHead {

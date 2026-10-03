@@ -14,7 +14,10 @@ use tokio::{
 #[path = "http_bench.rs"]
 mod bench;
 
-const MAX_RESPONSE: usize = 32 * 1024 * 1024;
+// Checkpoint RPC JSON and its second base64 layer exceed the individual
+// payment envelope. Keep a finite shared ceiling matching the node page cap;
+// request admission still uses the server's smaller configured body budget.
+const MAX_RESPONSE: usize = 64 * 1024 * 1024;
 struct AbortConnection<T>(JoinHandle<T>);
 impl<T> Drop for AbortConnection<T> {
     fn drop(&mut self) {
@@ -238,6 +241,82 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sized_response(bytes: usize) -> Response {
+        let overhead = serde_json::to_vec(&Response::success(serde_json::json!({"payload":""})))
+            .unwrap()
+            .len();
+        Response::success(serde_json::json!({"payload":"a".repeat(bytes - overhead)}))
+    }
+
+    #[tokio::test]
+    async fn exact_large_response_ceiling_and_one_over_preserve_transport_bounds() {
+        // Serializer/HTTP envelope coverage only, not genuine payment throughput.
+        let exact = json_response(sized_response(MAX_RESPONSE))
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(exact.len(), MAX_RESPONSE);
+        assert!(serde_json::from_slice::<Response>(&exact).unwrap().ok);
+        drop(exact);
+        let rejected = json_response(sized_response(MAX_RESPONSE + 1))
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Response>(&rejected).unwrap().code,
+            Some(Code::Busy)
+        );
+        let server = serve("127.0.0.1:0".parse().unwrap(), 128, 1, |_, _| async {
+            sized_response(MAX_RESPONSE)
+        })
+        .await
+        .unwrap();
+        let body = serde_json::to_vec(&Request::GetHealth).unwrap();
+        let read = post_raw(
+            server.address,
+            "/v0",
+            body.clone(),
+            MAX_RESPONSE,
+            Duration::from_secs(20),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(read.len(), MAX_RESPONSE);
+        drop(read);
+        assert_eq!(
+            post_raw(
+                server.address,
+                "/v0",
+                body.clone(),
+                MAX_RESPONSE - 1,
+                Duration::from_secs(20),
+                None
+            )
+            .await
+            .unwrap_err(),
+            Code::Malformed
+        );
+        assert_eq!(
+            post_raw(
+                server.address,
+                "/v0",
+                body,
+                MAX_RESPONSE + 1,
+                Duration::from_secs(20),
+                None
+            )
+            .await
+            .unwrap_err(),
+            Code::Malformed
+        );
+        server.shutdown().await;
+    }
+
     #[tokio::test]
     async fn loopback_json_limits_and_shutdown() {
         let server = serve(

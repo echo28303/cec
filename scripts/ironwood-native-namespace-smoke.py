@@ -50,8 +50,13 @@ PROFILE_FIELDS = {'schema', 'profile_name', 'profile_id_hex', 'artifact_sha256',
 PROFILE_FILES = {'crypto-profile.json', 'crypto-lock.json', 'verification-key.bin', 'Cargo.lock'}
 BINARY_NAMES = {'engine', 'engine_guard', 'helper', 'node', 'wallet', 'generator', 'driver', 'scenario', 'artifact_helper'}
 SOURCE_LIMIT = 512 * 1024
-FILE_LIMIT, MESSAGE_LIMIT = 16 * 1024**2, 65536
-RESULT_LIMIT, LOG_LIMIT, TOTAL_LOG_LIMIT = 16 * 1024**2, 16 * 1024**2, 256 * 1024**2
+FILE_LIMIT, MESSAGE_LIMIT = 64 * 1024**2, 65536
+MAX_JSON = 64 * 1024**2
+MAX_HISTORY = 1024 * 1024**2
+MAX_BLOCK_JSON = 48 * 1024**2
+MAX_COMMIT_JSON = 4 * 1024**2
+MAX_CHECKPOINT_JSON = MAX_BLOCK_JSON - 64 * 1024
+RESULT_LIMIT, LOG_LIMIT, TOTAL_LOG_LIMIT = 64 * 1024**2, 16 * 1024**2, 256 * 1024**2
 CHILD_LIMIT = 384
 WORK_SECONDS, STOP_SECONDS = 1000, 45
 PROBE_SECONDS, HEALTH_SECONDS, REPLAY_SECONDS = 75, 120, 150
@@ -256,7 +261,7 @@ def read(path, maximum=FILE_LIMIT, private=True):
 
 
 def new_file(path, raw, mode=0o400, *, maximum=RESULT_LIMIT):
-    need(integer(maximum, 1, 32 * 1024**2) and type(raw) is bytes and len(raw) <= maximum, 'NEW_FILE_BOUND')
+    need(integer(maximum, 1, MAX_JSON) and type(raw) is bytes and len(raw) <= maximum, 'NEW_FILE_BOUND')
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
     try:
         view = memoryview(raw)
@@ -1692,7 +1697,7 @@ def request(address, operation, until, *, publication_authority=None):
     _client_authority(publication_authority)
     need(address in [row['api'] for row in PLAN['routes']['roster']], 'API_FIXED_DESTINATION')
     public_request_operation(operation, CONTRACT.checkpoint_limit)
-    maximum = 65536 if operation['operation'] == 'get_health' else 32 * 1024**2
+    maximum = 65536 if operation['operation'] == 'get_health' else MAX_JSON
     return _request_http(address, operation, until, maximum, False)
 
 
@@ -1719,7 +1724,7 @@ def formed_request(address, operation, until, *, authority):
     need(type(until) in (int, float) and math.isfinite(until), 'API_DEADLINE')
     checkpoint = operation['operation'] == 'get_checkpoint'
     until = min(until, time.monotonic() + (30 if checkpoint else 1))
-    raw = _request_http(address, operation, until, 32 * 1024**2 if checkpoint else 65536, True)
+    raw = _request_http(address, operation, until, MAX_JSON if checkpoint else 65536, True)
     formed_client_authority(authority)
     need(time.monotonic() < until, 'API_DEADLINE')
     return raw
@@ -2055,6 +2060,26 @@ def fresh_node_heads(run, daemon_items, *, info_transport=None):
                               if CONTRACT.kind in ('publication', 'formed-withholding') else 'Genuine initializer checks reserve_count=0; later same-node ready H2 health must report reserve_count=0 and backlog=0. No pre-engine collector metric is fabricated.')}, primary)
 
 
+def checkpoint_parts(checkpoint, height):
+    """Decode the coherent native JSON envelope before retaining any part."""
+    need(type(checkpoint) is dict and type(checkpoint.get('height')) is int
+         and checkpoint['height'] == height, 'CHECKPOINT_SEQUENCE')
+    parts, total = [], 0
+    for field, label, bound in (('block_json_b64', 'block', MAX_BLOCK_JSON),
+                                ('commit_json_b64', 'commit', MAX_COMMIT_JSON)):
+        value = checkpoint[field]
+        need(type(value) is str and len(value) <= 4 * ((bound + 2) // 3), 'CHECKPOINT_BASE64_BOUND')
+        try:
+            raw = base64.b64decode(value, validate=True)
+        except ValueError:
+            raise Failure('CHECKPOINT_BASE64') from None
+        need(base64.b64encode(raw).decode() == value and 0 < len(raw) <= bound, 'CHECKPOINT_BYTES')
+        total += len(raw)
+        need(total <= MAX_CHECKPOINT_JSON, 'CHECKPOINT_COMBINED_BOUND')
+        parts.append((label, raw, bound))
+    return parts
+
+
 def replay_summary(summary, checkpoint, genesis):
     fields = {'status', 'height', 'state_hash_hex', 'root_hex', 'tree_size', 'spent_count',
               'issued_atomic', 'burned_atomic', 'native_tip_hex', 'verified_blocks', 'engine_genesis_sha256'}
@@ -2236,19 +2261,10 @@ def signed_h2(run, daemon_items, *, api_request=None):
         for height in (1, 2):
             checkpoint = query(operator['api_address'], {'operation': 'get_checkpoint', 'height': height},
                                  time.monotonic() + remaining(5))
-            need(type(checkpoint.get('height')) is int and checkpoint['height'] == height, 'CHECKPOINT_SEQUENCE')
-            for field, filename, bound in (('block_json_b64', f'block-{height}.json', 16 * 1024**2),
-                                            ('commit_json_b64', f'commit-{height}.json', 4 * 1024**2)):
-                value = checkpoint[field]
-                need(type(value) is str and len(value) <= 2 * bound, 'CHECKPOINT_BASE64_BOUND')
-                try:
-                    raw = base64.b64decode(value, validate=True)
-                except ValueError:
-                    raise Failure('CHECKPOINT_BASE64') from None
-                need(base64.b64encode(raw).decode() == value and 0 < len(raw) <= bound, 'CHECKPOINT_BYTES')
+            for label, raw, bound in checkpoint_parts(checkpoint, height):
                 byte_count += len(raw)
-                need(byte_count <= 40 * 1024**2, 'H2_CAPTURE_BOUND')
-                new_file(directory / filename, raw)
+                need(byte_count <= min(MAX_HISTORY, 2 * MAX_CHECKPOINT_JSON), 'H2_CAPTURE_BOUND')
+                new_file(directory / f'{label}-{height}.json', raw, maximum=bound)
         raw, _ = command('signed-h2-' + operator['operator_id'],
                          [run.binary('generator'), '__replay', str(run.path), str(directory), '2'],
                          PLAN['input']['binary_sha256']['generator'], REPLAY_SECONDS, 65536)

@@ -49,12 +49,14 @@ pub fn note_shapes_main(economic: bool) -> ExitCode {
     note_shapes::main_entry(economic)
 }
 
-const MAX_PLAN: usize = 64 * 1024;
+const MAX_PLAN: usize = 2 * 1024 * 1024;
+const LEGACY_MAX_PLAN: usize = 64 * 1024;
 const MAX_CONFIG: usize = 64 * 1024;
-const MAX_RESPONSE: usize = 32 * 1024 * 1024;
-const MAX_TRACE: usize = 16 * 1024 * 1024;
+const MAX_RESPONSE: usize = 64 * 1024 * 1024;
+const MAX_TRACE: usize = 128 * 1024 * 1024;
+const MAX_NSR_TRACE: usize = 1024 * 1024 * 1024;
 const MAX_HEIGHT: u64 = 4096;
-const MAX_HISTORY: usize = 256 * 1024 * 1024;
+const MAX_HISTORY: usize = 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct Failure(&'static str);
@@ -211,6 +213,8 @@ struct Plan {
     max_exact_retries: u8,
     #[serde(default, deserialize_with = "present_drain_seconds")]
     drain_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "present_drain_seconds")]
+    serial_completion_seconds: Option<u64>,
     actions: Vec<Action>,
 }
 // Absence is the original v1 format. An explicit null must not silently become
@@ -221,15 +225,40 @@ fn present_drain_seconds<'de, D: serde::Deserializer<'de>>(
     u64::deserialize(deserializer).map(Some)
 }
 impl Plan {
+    fn is_nsr(&self) -> bool {
+        self.schema == "cec-wallet-end-to-end-plan-v4"
+    }
+    fn trace_schema(&self) -> &'static str {
+        if self.is_nsr() {
+            "cec-wallet-end-to-end-trace-v2"
+        } else {
+            "cec-wallet-end-to-end-trace-v1"
+        }
+    }
+    fn drain_schema(&self) -> &'static str {
+        if self.is_nsr() {
+            "cec-wallet-end-to-end-drain-v2"
+        } else {
+            "cec-wallet-end-to-end-drain-v1"
+        }
+    }
+    fn drain_max_seconds(&self) -> u64 {
+        if self.is_nsr() { 900 } else { 120 }
+    }
     fn shape(&self) -> Result<()> {
         let versioned_shape = match self.schema.as_str() {
             "cec-wallet-end-to-end-plan-v1" => self.drain_seconds.is_none(),
             "cec-wallet-end-to-end-plan-v2" | "cec-wallet-end-to-end-plan-v3" => self
                 .drain_seconds
                 .is_some_and(|seconds| (1..=120).contains(&seconds)),
+            "cec-wallet-end-to-end-plan-v4" => self
+                .drain_seconds
+                .is_some_and(|seconds| (1..=900).contains(&seconds)),
             _ => false,
         };
-        let action_limit = if self.schema == "cec-wallet-end-to-end-plan-v3" {
+        let action_limit = if self.schema == "cec-wallet-end-to-end-plan-v4" {
+            1001
+        } else if self.schema == "cec-wallet-end-to-end-plan-v3" {
             62
         } else {
             16
@@ -245,7 +274,12 @@ impl Plan {
                 && !self.actions.is_empty()
                 && self.actions.len() <= action_limit
                 && (100..=5000).contains(&self.poll_interval_ms)
-                && (1..=120).contains(&self.max_polls_per_action)
+                && (1..=if self.schema == "cec-wallet-end-to-end-plan-v4" {
+                    900
+                } else {
+                    120
+                })
+                    .contains(&self.max_polls_per_action)
                 && (100..=5000).contains(&self.artifact_timeout_ms)
                 && self.max_exact_retries <= 2,
             "PLAN_LIMIT",
@@ -253,7 +287,12 @@ impl Plan {
         let mut measured = false;
         for (index, action) in self.actions.iter().enumerate() {
             require(
-                (1..=120).contains(&action.deadline_seconds),
+                (1..=if self.schema == "cec-wallet-end-to-end-plan-v4" {
+                    600
+                } else {
+                    120
+                })
+                    .contains(&action.deadline_seconds),
                 "ACTION_DEADLINE_LIMIT",
             )?;
             if action.sample == Sample::Measured {
@@ -264,6 +303,26 @@ impl Plan {
             if let Some(prior) = action.depends_on {
                 require(prior < index, "DEPENDENCY_ORDER")?;
             }
+        }
+        if let Some(seconds) = self.serial_completion_seconds {
+            let maximum = self.actions.iter().try_fold(0u64, |sum, action| {
+                sum.checked_add(action.deadline_seconds)
+                    .ok_or(Failure("SERIAL_CLOCK_BOUND"))
+            })?;
+            require(
+                self.is_nsr()
+                    && self
+                        .actions
+                        .iter()
+                        .any(|action| action.depends_on.is_some())
+                    && self
+                        .actions
+                        .iter()
+                        .all(|action| action.sample == Sample::Measured)
+                    && seconds > 0
+                    && seconds <= maximum,
+                "SERIAL_COMPLETION_BOUND",
+            )?;
         }
         require(measured, "MEASURED_ACTION_REQUIRED")
     }
@@ -378,6 +437,10 @@ impl Run {
         let plan_raw = Zeroizing::new(read(path, MAX_PLAN, true)?);
         let plan: Plan = checked(serde_json::from_slice(&plan_raw), "PLAN_ENCODING")?;
         plan.shape()?;
+        require(
+            plan.schema == "cec-wallet-end-to-end-plan-v4" || plan_raw.len() <= LEGACY_MAX_PLAN,
+            "PLAN_LIMIT",
+        )?;
         let repository = repository_root(std::env::var_os("CEC_LAB_REPOSITORY"))?;
         let local = checked(repository.join(".local").canonicalize(), "LOCAL_PATH")?;
         inside(&local, &plan.run_directory, true)?;
@@ -687,7 +750,14 @@ impl Serialize for Trace {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        let mut trace = serializer.serialize_struct("Trace", 12)?;
+        let mut trace = serializer.serialize_struct(
+            "Trace",
+            if self.bounds.get("serial_measurement").is_some() {
+                16
+            } else {
+                12
+            },
+        )?;
         trace.serialize_field("schema", self.schema)?;
         trace.serialize_field("state", self.state)?;
         trace.serialize_field("clock", self.clock)?;
@@ -716,14 +786,31 @@ impl Serialize for Trace {
         }
         trace.serialize_field("actions", &self.actions)?;
         trace.serialize_field("summary", &self.summary)?;
+        if let Some(serial) = self.bounds.get("serial_measurement") {
+            trace.serialize_field("arrival_start_ns", &serial["epoch_ns"])?;
+            trace.serialize_field("arrival_window_end_ns", &serial["completion_cutoff_ns"])?;
+            trace.serialize_field("global_drain_deadline_ns", &serial["completion_cutoff_ns"])?;
+            trace.serialize_field("clock_bridge", &serial["clock_bridge"])?;
+        }
         trace.end()
     }
 }
 struct Writer {
     directory: PathBuf,
+    max_trace_bytes: usize,
 }
 impl Writer {
     fn new(path: &Path) -> Result<Self> {
+        Self::with_limit(path, MAX_TRACE)
+    }
+    fn new_nsr(path: &Path) -> Result<Self> {
+        Self::with_limit(path, MAX_NSR_TRACE)
+    }
+    fn with_limit(path: &Path, max_trace_bytes: usize) -> Result<Self> {
+        require(
+            matches!(max_trace_bytes, MAX_TRACE | MAX_NSR_TRACE),
+            "TRACE_BOUND",
+        )?;
         let parent = path.parent().ok_or(Failure("TRACE_PATH"))?;
         private_metadata(parent, true)?;
         checked(
@@ -732,6 +819,7 @@ impl Writer {
         )?;
         Ok(Self {
             directory: path.into(),
+            max_trace_bytes,
         })
     }
     fn save(&self, trace: &Trace) -> Result<()> {
@@ -740,7 +828,7 @@ impl Writer {
     fn save_named(&self, name: &str, value: &impl Serialize) -> Result<()> {
         require(matches!(name, "trace" | "drain"), "TRACE_NAME")?;
         let bytes = checked(serde_json::to_vec_pretty(value), "TRACE_ENCODING")?;
-        require(bytes.len() <= MAX_TRACE, "TRACE_LIMIT")?;
+        require(bytes.len() <= self.max_trace_bytes, "TRACE_LIMIT")?;
         let temporary = self.directory.join(format!("{name}.next"));
         let mut file = checked(
             OpenOptions::new()
@@ -763,6 +851,106 @@ impl Writer {
         )
     }
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreofferRelease {
+    run_id: String,
+    reference_plan_sha256: String,
+}
+
+// Optional measurement coordination, outside all action/arrival clocks. It
+// grants no admission, recovery, signing-history reset or protocol authority.
+fn nsr_preoffer_paths(
+    writer: &Writer,
+    allowed: bool,
+    ready: Option<OsString>,
+    release: Option<OsString>,
+) -> Result<Option<(PathBuf, PathBuf)>> {
+    let (ready, release) = match (ready, release) {
+        (None, None) => return Ok(None),
+        (Some(ready), Some(release)) if allowed => (PathBuf::from(ready), PathBuf::from(release)),
+        _ => return Err(Failure("PREOFFER_MEASUREMENT_CONFIGURATION")),
+    };
+    private_metadata(&writer.directory, true)?;
+    require(
+        checked(writer.directory.canonicalize(), "PREOFFER_PATH")? == writer.directory,
+        "PREOFFER_PATH",
+    )?;
+    for path in [&ready, &release] {
+        inside(&writer.directory, path, false)?;
+        require(
+            path.parent() == Some(writer.directory.as_path()),
+            "PREOFFER_PATH",
+        )?;
+        require(
+            !checked(path.try_exists(), "PREOFFER_PATH")?,
+            "PREOFFER_STALE_FILE",
+        )?;
+    }
+    require(ready != release, "PREOFFER_PATH")?;
+    Ok(Some((ready, release)))
+}
+fn nsr_preoffer_environment(writer: &Writer, allowed: bool) -> Result<Option<(PathBuf, PathBuf)>> {
+    nsr_preoffer_paths(
+        writer,
+        allowed,
+        std::env::var_os("CEC_NSR_PREOFFER_READY"),
+        std::env::var_os("CEC_NSR_PREOFFER_RELEASE"),
+    )
+}
+fn nsr_preoffer_barrier(run: &Run, writer: &Writer, origin: Instant, allowed: bool) -> Result<()> {
+    let Some((ready, release)) = nsr_preoffer_environment(writer, allowed)? else {
+        return Ok(());
+    };
+    let bridge = concurrent_driver::measurement_clock_bridge(origin)?;
+    let value = json!({"schema":"cec-nsr-preoffer-ready-v1","run_id":run.plan.run_id,
+        "reference_plan_sha256":run.plan_sha256,"phase":"SETUP_COMPLETE",
+        "clock_monotonic_ns":bridge["monotonic_after_ns"],"clock_bridge":bridge,"wait_limit_seconds":300});
+    let bytes = checked(serde_json::to_vec(&value), "PREOFFER_ENCODING")?;
+    let mut file = checked(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&ready),
+        "PREOFFER_READY_IO",
+    )?;
+    checked(file.write_all(&bytes), "PREOFFER_READY_IO")?;
+    checked(file.sync_all(), "PREOFFER_READY_IO")?;
+    checked(
+        File::open(&writer.directory).and_then(|f| f.sync_all()),
+        "PREOFFER_READY_IO",
+    )?;
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(300))
+        .ok_or(Failure("CLOCK_BOUND"))?;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(Failure("PREOFFER_MEASUREMENT_TIMEOUT"));
+        }
+        match fs::symlink_metadata(&release) {
+            Ok(_) => {
+                inside(&writer.directory, &release, true)?;
+                let release: PreofferRelease = checked(
+                    serde_json::from_slice(&read(&release, 4096, true)?),
+                    "PREOFFER_RELEASE_ENCODING",
+                )?;
+                require(
+                    release.run_id == run.plan.run_id
+                        && release.reference_plan_sha256 == run.plan_sha256,
+                    "PREOFFER_RELEASE_IDENTITY",
+                )?;
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                thread::sleep(Duration::from_millis(25))
+            }
+            Err(_) => return Err(Failure("PREOFFER_RELEASE_IO")),
+        }
+    }
+}
+
 fn provenance() -> Result<Value> {
     let sources = [
         (
@@ -1002,7 +1190,7 @@ fn history(config: &Config, genesis: &ApplicationGenesis, height: u64) -> Result
     let mut total = 0usize;
     for h in 1..=height {
         for (name, max) in [
-            (format!("block-{h}.json"), 16 * 1024 * 1024),
+            (format!("block-{h}.json"), 48 * 1024 * 1024),
             (format!("commit-{h}.json"), 4 * 1024 * 1024),
         ] {
             total = total
@@ -2129,12 +2317,29 @@ fn retain_drain_check(action: &mut DrainAction, check: Value, cutoff: u64) {
     action.checks.push(check);
 }
 
-fn drain(run: &Run, trace: &Trace, writer: &Writer, origin: Instant, seconds: u64) -> Result<bool> {
+fn validate_drain_bound(plan: &Plan, plan_sha256: &str, trace: &Trace, seconds: u64) -> Result<()> {
     require(
-        (1..=120).contains(&seconds) && matches!(trace.state, "PASS" | "INCOMPLETE"),
+        (1..=plan.drain_max_seconds()).contains(&seconds)
+            && plan.drain_seconds == Some(seconds)
+            && trace.schema == plan.trace_schema()
+            && matches!(trace.state, "PASS" | "INCOMPLETE")
+            && (!plan.is_nsr()
+                || (trace.bounds["plan_schema"].as_str() == Some(plan.schema.as_str())
+                    && trace.bounds["plan_sha256"].as_str() == Some(plan_sha256)
+                    && trace.bounds["declared_drain_seconds"].as_u64() == Some(seconds)
+                    && trace.bounds["drain_max_seconds"].as_u64()
+                        == Some(plan.drain_max_seconds()))),
         "DRAIN_BOUND",
+    )
+}
+
+fn drain(run: &Run, trace: &Trace, writer: &Writer, origin: Instant, seconds: u64) -> Result<bool> {
+    validate_drain_bound(&run.plan, &run.plan_sha256, trace, seconds)?;
+    let frozen = read(
+        &writer.directory.join("trace.json"),
+        writer.max_trace_bytes,
+        true,
     )?;
-    let frozen = read(&writer.directory.join("trace.json"), MAX_TRACE, true)?;
     require(
         frozen == checked(serde_json::to_vec_pretty(trace), "TRACE_ENCODING")?,
         "DRAIN_TRACE_CHANGED",
@@ -2154,7 +2359,7 @@ fn drain(run: &Run, trace: &Trace, writer: &Writer, origin: Instant, seconds: u6
         .filter(|a| a.disposition == "PENDING")
         .count();
     let mut value = DrainTrace {
-        schema: "cec-wallet-end-to-end-drain-v1",
+        schema: run.plan.drain_schema(),
         state: "RUNNING",
         clock: trace.clock,
         run_id: trace.run_id.clone(),
@@ -2253,7 +2458,11 @@ fn drain(run: &Run, trace: &Trace, writer: &Writer, origin: Instant, seconds: u6
         population.finish(&value.actions);
     }
     require(
-        read(&writer.directory.join("trace.json"), MAX_TRACE, true)? == frozen,
+        read(
+            &writer.directory.join("trace.json"),
+            writer.max_trace_bytes,
+            true,
+        )? == frozen,
         "DRAIN_TRACE_CHANGED",
     )?;
     let complete = value.actions.iter().all(|a| a.failure_code.is_none());
@@ -2266,11 +2475,58 @@ fn drain(run: &Run, trace: &Trace, writer: &Writer, origin: Instant, seconds: u6
     Ok(complete)
 }
 
+// Only this host observation clock bounds success. Native header time is separate.
+fn serial_deadline(start: u64, seconds: u64, cutoff: Option<u64>) -> Result<Option<u64>> {
+    if cutoff.is_some_and(|stop| start >= stop) {
+        return Ok(None);
+    }
+    let end = start
+        .checked_add(
+            seconds
+                .checked_mul(1_000_000_000)
+                .ok_or(Failure("SERIAL_CLOCK_BOUND"))?,
+        )
+        .ok_or(Failure("SERIAL_CLOCK_BOUND"))?;
+    Ok(Some(cutoff.map_or(end, |stop| end.min(stop))))
+}
+fn serial_measurement_clock(origin: Instant, seconds: u64) -> Result<Value> {
+    let bridge = concurrent_driver::measurement_clock_bridge(origin)?;
+    let epoch = bridge["rust_relative_marker_ns"]
+        .as_u64()
+        .ok_or(Failure("SERIAL_CLOCK_BOUND"))?;
+    let cutoff = serial_deadline(epoch, seconds, None)?.ok_or(Failure("SERIAL_CLOCK_BOUND"))?;
+    let raw = checked(fs::read("/proc/self/stat"), "SERIAL_GENERATION_IO")?;
+    require(raw.len() <= 65536, "SERIAL_GENERATION_IO")?;
+    let text = checked(String::from_utf8(raw), "SERIAL_GENERATION_IO")?;
+    let fields = text
+        .rsplit_once(')')
+        .ok_or(Failure("SERIAL_GENERATION_IO"))?
+        .1
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let ticks = fields
+        .get(19)
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|ticks| *ticks > 0)
+        .ok_or(Failure("SERIAL_GENERATION_IO"))?;
+    Ok(
+        json!({"schema":"cec-nsr-serial-measurement-v1","epoch_ns":epoch,
+        "completion_cutoff_ns":cutoff,"completion_bound_seconds":seconds,"clock_bridge":bridge,
+        "generation":{"pid":std::process::id(),"start_ticks":ticks,"boot_id":bridge["boot_id"]},
+        "scope":"serial real-wallet eligibility through complete observations; separate original-target drain cannot upgrade outcomes"}),
+    )
+}
+
 fn execute(path: &Path, origin: Instant) -> Result<bool> {
     let run = Run::load(path)?;
-    let writer = Writer::new(&run.plan.output_directory)?;
+    let writer = if run.plan.is_nsr() {
+        Writer::new_nsr(&run.plan.output_directory)?
+    } else {
+        Writer::new(&run.plan.output_directory)?
+    };
+    nsr_preoffer_environment(&writer, run.plan.schema == "cec-wallet-end-to-end-plan-v4")?;
     let mut trace = Trace {
-        schema: "cec-wallet-end-to-end-trace-v1",
+        schema: run.plan.trace_schema(),
         state: "SETUP",
         clock: "single-process-Instant-origin-nanoseconds",
         run_id: run.plan.run_id.clone(),
@@ -2289,6 +2545,12 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
         actions: run.plan.actions.iter().map(Observation::new).collect(),
         summary: None,
     };
+    if run.plan.is_nsr() {
+        trace.bounds["plan_schema"] = json!(run.plan.schema);
+        trace.bounds["plan_sha256"] = json!(run.plan_sha256);
+        trace.bounds["declared_drain_seconds"] = json!(run.plan.drain_seconds);
+        trace.bounds["drain_max_seconds"] = json!(run.plan.drain_max_seconds());
+    }
     writer.save(&trace)?;
     if let Err(error) = setup(&run, &mut trace, &writer, origin) {
         trace.state = "SETUP_FAILED";
@@ -2298,12 +2560,42 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
         writer.save(&trace)?;
         return Ok(false);
     }
+    if let Err(error) = nsr_preoffer_barrier(
+        &run,
+        &writer,
+        origin,
+        run.plan.schema == "cec-wallet-end-to-end-plan-v4",
+    ) {
+        trace.state = "SETUP_FAILED";
+        for action in &mut trace.actions {
+            action.failure_code = Some(error.0);
+        }
+        writer.save(&trace)?;
+        return Ok(false);
+    }
+    let serial_cutoff = if let Some(seconds) = run.plan.serial_completion_seconds {
+        let serial = serial_measurement_clock(origin, seconds)?;
+        let cutoff = serial["completion_cutoff_ns"]
+            .as_u64()
+            .ok_or(Failure("SERIAL_CLOCK_BOUND"))?;
+        trace.bounds["serial_measurement"] = serial;
+        Some(cutoff)
+    } else {
+        None
+    };
     trace.state = "RUNNING";
+    writer.save(&trace)?;
     for (index, action) in run.plan.actions.iter().enumerate() {
         let start = ns(origin);
+        let Some(deadline) = serial_deadline(start, action.deadline_seconds, serial_cutoff)? else {
+            // No zero clocks or new commands after the whole budget. Every
+            // remaining planned row stays visible as genuinely not dispatched.
+            trace.actions[index].failure_code = Some("SERIAL_COMPLETION_CUTOFF");
+            writer.save(&trace)?;
+            continue;
+        };
         trace.actions[index].started_ns = Some(start);
-        trace.actions[index].deadline_ns =
-            Some(start.saturating_add(action.deadline_seconds * 1_000_000_000));
+        trace.actions[index].deadline_ns = Some(deadline);
         trace.actions[index].outcome = "RUNNING";
         writer.save(&trace)?;
         if let Err(error) = perform(&run, &mut trace, &writer, origin, index) {
@@ -2325,6 +2617,9 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
         }
         trace.actions[index].finished_ns = Some(ns(origin));
         writer.save(&trace)?;
+    }
+    if serial_cutoff.is_some() {
+        trace.bounds["serial_measurement"]["measurement_finished_ns"] = json!(ns(origin));
     }
     let passed = trace.actions.iter().all(|action| action.outcome == "PASS");
     trace.state = if passed { "PASS" } else { "INCOMPLETE" };
@@ -2762,6 +3057,66 @@ mod tests {
                 "deadline_seconds":120, "depends_on":null}]})
     }
     #[test]
+    fn nsr_v4_drain_bound_is_versioned_exact_and_does_not_extend_legacy() {
+        // Structural bound checks only, with no fabricated native/payment evidence.
+        let hash = "ab".repeat(32);
+        let mut value = plan_value();
+        value["schema"] = json!("cec-wallet-end-to-end-plan-v4");
+        value["drain_seconds"] = json!(240);
+        let mut plan: Plan = serde_json::from_value(value).expect("NSR_DRAIN_PLAN");
+        drain_test_ok(plan.shape());
+        let mut trace = Trace {
+            schema: plan.trace_schema(),
+            state: "PASS",
+            clock: "synthetic-bound-check",
+            run_id: plan.run_id.clone(),
+            run_manifest_sha256: plan.run_manifest_sha256.clone(),
+            mode: "cec",
+            provenance: Value::Null,
+            bounds: json!({"plan_schema":plan.schema,"plan_sha256":hash,"declared_drain_seconds":240,"drain_max_seconds":900}),
+            setup_commands: vec![],
+            initial_empty_wallet_checks: vec![],
+            actions: vec![],
+            summary: None,
+        };
+        assert_eq!(trace.schema, "cec-wallet-end-to-end-trace-v2");
+        assert_eq!(plan.drain_schema(), "cec-wallet-end-to-end-drain-v2");
+        drain_test_ok(validate_drain_bound(&plan, &hash, &trace, 240));
+        assert!(matches!(
+            validate_drain_bound(&plan, &hash, &trace, 120),
+            Err(Failure("DRAIN_BOUND"))
+        ));
+        assert!(matches!(
+            validate_drain_bound(&plan, &"cd".repeat(32), &trace, 240),
+            Err(Failure("DRAIN_BOUND"))
+        ));
+        plan.drain_seconds = Some(900);
+        trace.bounds["declared_drain_seconds"] = json!(900);
+        drain_test_ok(validate_drain_bound(&plan, &hash, &trace, 900));
+        plan.drain_seconds = Some(901);
+        trace.bounds["declared_drain_seconds"] = json!(901);
+        assert!(matches!(
+            validate_drain_bound(&plan, &hash, &trace, 901),
+            Err(Failure("DRAIN_BOUND"))
+        ));
+        for schema in [
+            "cec-wallet-end-to-end-plan-v2",
+            "cec-wallet-end-to-end-plan-v3",
+        ] {
+            plan.schema = schema.into();
+            plan.drain_seconds = Some(120);
+            trace.schema = plan.trace_schema();
+            trace.bounds = Value::Null;
+            drain_test_ok(validate_drain_bound(&plan, &hash, &trace, 120));
+            assert_eq!(plan.drain_schema(), "cec-wallet-end-to-end-drain-v1");
+            plan.drain_seconds = Some(240);
+            assert!(matches!(
+                validate_drain_bound(&plan, &hash, &trace, 240),
+                Err(Failure("DRAIN_BOUND"))
+            ));
+        }
+    }
+    #[test]
     fn only_absent_control_target_at_recipient_boundary_is_pending() {
         let mut trace = json!({"command":"receive", "offsets_ns":{
             "verified_history_sync_complete":10, "recipient_verification_started":11,
@@ -2862,5 +3217,92 @@ mod tests {
         assert_eq!(value.at("target_notes_spendable"), Some(101));
         assert!(!value.timely("target_notes_spendable"));
         assert_eq!(sample_summary(&[value], Sample::Measured)["spendable"], 0);
+    }
+    #[test]
+    fn serial_whole_deadline_caps_actions_and_never_resets() {
+        assert_eq!(drain_test_ok(serial_deadline(10, 300, Some(20))), Some(20));
+        assert_eq!(drain_test_ok(serial_deadline(19, 300, Some(20))), Some(20));
+        assert_eq!(drain_test_ok(serial_deadline(20, 300, Some(20))), None);
+        assert_eq!(drain_test_ok(serial_deadline(21, 300, Some(20))), None);
+        assert_eq!(
+            drain_test_ok(serial_deadline(0, 300, Some(9600_000_000_000))),
+            Some(300_000_000_000)
+        );
+    }
+    #[test]
+    fn serial_whole_deadline_refuses_overflow_without_saturation() {
+        assert!(serial_deadline(u64::MAX, 1, None).is_err());
+        assert!(serial_deadline(0, u64::MAX, None).is_err());
+    }
+    #[test]
+    fn serial_plan_requires_explicit_positive_v4_dependency_bound() {
+        let mut value = plan_value();
+        value["schema"] = json!("cec-wallet-end-to-end-plan-v4");
+        value["drain_seconds"] = json!(240);
+        value["actions"] = json!([value["actions"][0].clone(), value["actions"][0].clone()]);
+        value["actions"][1]["depends_on"] = json!(0);
+        value["serial_completion_seconds"] = json!(240);
+        assert!(
+            serde_json::from_value::<Plan>(value.clone())
+                .unwrap()
+                .shape()
+                .is_ok()
+        );
+        for bad in [json!(0), json!(241), json!(true), Value::Null] {
+            let mut wrong = value.clone();
+            wrong["serial_completion_seconds"] = bad;
+            assert!(match serde_json::from_value::<Plan>(wrong) {
+                Err(_) => true,
+                Ok(plan) => plan.shape().is_err(),
+            });
+        }
+        value["actions"][1]["depends_on"] = Value::Null;
+        assert!(
+            serde_json::from_value::<Plan>(value)
+                .unwrap()
+                .shape()
+                .is_err()
+        );
+    }
+    #[test]
+    fn serial_trace_exports_actual_epoch_and_host_bridge() {
+        let serial = json!({"epoch_ns":10,"completion_cutoff_ns":20,"clock_bridge":{"clock_name":"CLOCK_MONOTONIC"}});
+        let trace = Trace {
+            schema: "cec-wallet-end-to-end-trace-v2",
+            state: "INCOMPLETE",
+            clock: "single-process-Instant-origin-nanoseconds",
+            run_id: "a".repeat(32),
+            run_manifest_sha256: "b".repeat(64),
+            mode: "cec",
+            provenance: json!({}),
+            bounds: json!({"serial_measurement":serial}),
+            setup_commands: vec![],
+            initial_empty_wallet_checks: vec![],
+            actions: vec![],
+            summary: None,
+        };
+        let value = serde_json::to_value(trace).unwrap();
+        assert_eq!(value["arrival_start_ns"], 10);
+        assert_eq!(value["arrival_window_end_ns"], 20);
+        assert_eq!(value["global_drain_deadline_ns"], 20);
+        assert_eq!(value["clock_bridge"]["clock_name"], "CLOCK_MONOTONIC");
+    }
+    #[test]
+    fn serial_measurement_bridge_binds_whole_epoch_to_original_process() {
+        let value = drain_test_ok(serial_measurement_clock(Instant::now(), 9600));
+        assert_eq!(
+            value["completion_cutoff_ns"].as_u64().unwrap() - value["epoch_ns"].as_u64().unwrap(),
+            9600_000_000_000
+        );
+        assert_eq!(
+            value["epoch_ns"],
+            value["clock_bridge"]["rust_relative_marker_ns"]
+        );
+        assert_eq!(value["generation"]["pid"], std::process::id());
+        assert_eq!(
+            value["generation"]["boot_id"],
+            value["clock_bridge"]["boot_id"]
+        );
+        assert!(value["generation"]["start_ticks"].as_u64().unwrap() > 0);
     }
 }

@@ -165,10 +165,23 @@ impl Node {
                     let verified = node
                         .writer
                         .crypto()
-                        .verify_payment_admission(
+                        .verify_payment_admission_observed(
                             &payment,
                             &ledger.payment_context(),
                             ledger.accepted_roots(),
+                            |started, success| {
+                                if let Some(mut event) = crypto_event {
+                                    event.stage = Stage::ColdVerification;
+                                    event.outcome = if started {
+                                        Outcome::Started
+                                    } else if success {
+                                        Outcome::Success
+                                    } else {
+                                        Outcome::Error
+                                    };
+                                    node.metrics.bench_event(event);
+                                }
+                            },
                         )
                         .map_err(error::crypto);
                     if let Some(event) = crypto_event {
@@ -427,13 +440,13 @@ impl Node {
                     let size = serde_json::to_vec(&checkpoint)
                         .map_err(|_| Code::Malformed)?
                         .len();
-                    if bytes + size > 16 * 1024 * 1024 {
+                    let Some(total) = engine::checkpoint_page_bytes(bytes, size) else {
                         if page.is_empty() {
                             return Err(Code::Busy);
                         }
                         break;
-                    }
-                    bytes += size;
+                    };
+                    bytes = total;
                     page.push(checkpoint);
                     next = next.checked_add(1).ok_or(Code::Malformed)?;
                 }

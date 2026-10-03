@@ -235,8 +235,10 @@ struct Bounds {
 impl Default for Bounds {
     fn default() -> Self {
         Self {
-            items: 256,
-            bytes: 16 * 1024 * 1024,
+            // Retain a full 1024-payment checkpoint plus warmup and concurrent
+            // contexts. Completed entries and flights share this finite budget.
+            items: 2048,
+            bytes: 64 * 1024 * 1024,
             entry: 64 * 1024,
             flights: 64,
             waiters: 128,

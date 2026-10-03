@@ -366,13 +366,13 @@ class DriverGuards(unittest.TestCase):
             child.assert_not_called()
             helper.assert_not_called()
 
-    def test_current_reference_selects_storage_candidate_exactly(self):
+    def test_current_reference_selects_nsr_logging_candidate_exactly(self):
         self.assertEqual(lab.GUARD_CANDIDATE_SHA256,
-            "0e30afedccc3c8f1fd22ecb2d902d11aa2b51d2486a829d6de42c870b68c71e1")
+            "92595a1d36b1e1ac0b01a0eea623b088279f3d5819fcb1a43523fd4206ee1633")
         self.assertEqual(lab.GUARD_BINARY_SHA256,
-            "ccd6952ddffccb2799f82ff2fea4c289349db2d4a0a1217725351fe97bce6e4a")
+            "65cce87bc5ab05342286978f8ad47b27ecfc7d0f33a1ec60bd79a35912e541b2")
         self.assertEqual(lab.DEFAULT_GUARD_CANDIDATE,
-            ROOT.parent / "cec-support/evidence/p6-native-storage/candidate-01/candidate-lock.json")
+            ROOT.parent / "cec-support/evidence/native-guard/nsr-logging-candidate-01/candidate-lock.json")
         self.assertEqual(lab.GUARD_ORIGINAL_LOCK_SHA256,
             "e2baac2cf25f770403d8f7808b877fd1809cd3f9efa146680126a0320b88a097")
         self.assertEqual(lab.GUARD_ORIGINAL_BINARY_SHA256,

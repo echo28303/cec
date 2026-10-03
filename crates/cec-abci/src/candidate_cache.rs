@@ -4,8 +4,11 @@ use cec_ledger::{Ledger, PreparedCheckpoint};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 
-const MAX_CANDIDATES: usize = 4;
-const MAX_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_CANDIDATES: usize = 4;
+// Nine local validators together retain at most 4.5 GiB by this accounting.
+// The conservative 2 MiB/payment bound admits representative 100-payment
+// preparations; larger candidates still use the fully verified cold path.
+pub(crate) const MAX_BYTES: usize = 512 * 1024 * 1024;
 // im15.1 ordered nodes contain up to64 key/value slots and65 children.
 // Id/Id and Id/(u64,u32) nodes fit8KiB. Even the deliberately loose
 // 64-level binary-height bound charges3 changed map keys per payment.
@@ -23,10 +26,23 @@ struct Candidate {
     prepared: PreparedCheckpoint,
     charge: usize,
 }
-#[derive(Default)]
 pub(crate) struct CandidateCache {
     entries: VecDeque<Candidate>,
     bytes: usize,
+}
+impl Default for CandidateCache {
+    fn default() -> Self {
+        crate::callback_metrics::candidate_cache_created();
+        Self {
+            entries: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+}
+impl Drop for CandidateCache {
+    fn drop(&mut self) {
+        crate::callback_metrics::candidate_cache_dropped(self.entries.len(), self.bytes);
+    }
 }
 
 fn key(context: Context, parent: Id, height: u64, entries: &[Vec<u8>]) -> Id {
@@ -44,14 +60,28 @@ fn key(context: Context, parent: Id, height: u64, entries: &[Vec<u8>]) -> Id {
     }
     digest.finalize().into()
 }
+fn candidate_charge(entry_bytes: usize, payments: usize) -> Option<usize> {
+    payments
+        .checked_mul(PAYMENT_DERIVED_BOUND)
+        .and_then(|derived| entry_bytes.checked_add(derived))
+        .and_then(|bytes| bytes.checked_add(ROOT_DERIVED_BOUND))
+}
+
 impl CandidateCache {
     fn retain_parent(&mut self, ledger: &Ledger) {
+        let previous_count = self.entries.len();
+        let previous_bytes = self.bytes;
         self.entries.retain(|candidate| {
             candidate.prepared.context() == ledger.context()
                 && candidate.prepared.previous_hash() == ledger.state_hash()
                 && ledger.height().checked_add(1) == Some(candidate.prepared.height())
         });
         self.bytes = self.entries.iter().map(|candidate| candidate.charge).sum();
+        crate::callback_metrics::candidate_removed(
+            previous_count - self.entries.len(),
+            previous_bytes - self.bytes,
+            crate::callback_metrics::CandidateRemoval::ObsoleteParent,
+        );
     }
     pub(crate) fn get(
         &mut self,
@@ -61,14 +91,17 @@ impl CandidateCache {
     ) -> Option<PreparedCheckpoint> {
         self.retain_parent(ledger);
         let lookup = key(ledger.context(), ledger.state_hash(), height, entries);
-        self.entries
+        let prepared = self
+            .entries
             .iter()
             .find(|candidate| {
                 candidate.key == lookup
                     && candidate.prepared.height() == height
                     && candidate.prepared.entries() == entries
             })
-            .map(|candidate| candidate.prepared.clone())
+            .map(|candidate| candidate.prepared.clone());
+        crate::callback_metrics::candidate_lookup(prepared.is_some());
+        prepared
     }
     pub(crate) fn insert(&mut self, ledger: &Ledger, prepared: PreparedCheckpoint) {
         self.retain_parent(ledger);
@@ -84,16 +117,9 @@ impl CandidateCache {
             .entries()
             .iter()
             .try_fold(0usize, |sum, e| sum.checked_add(e.len()))
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    prepared
-                        .payments()
-                        .len()
-                        .checked_mul(PAYMENT_DERIVED_BOUND)?,
-                )
-            })
-            .and_then(|bytes| bytes.checked_add(ROOT_DERIVED_BOUND));
+            .and_then(|bytes| candidate_charge(bytes, prepared.payments().len()));
         let Some(charge) = charge.filter(|n| *n <= MAX_BYTES) else {
+            crate::callback_metrics::candidate_retention_refused(charge.is_none());
             return;
         };
         let lookup = key(
@@ -112,6 +138,11 @@ impl CandidateCache {
                 return;
             };
             self.bytes -= old.charge;
+            crate::callback_metrics::candidate_removed(
+                1,
+                old.charge,
+                crate::callback_metrics::CandidateRemoval::Capacity,
+            );
         }
         self.bytes += charge;
         self.entries.push_back(Candidate {
@@ -119,16 +150,39 @@ impl CandidateCache {
             prepared,
             charge,
         });
+        crate::callback_metrics::candidate_inserted(charge);
     }
     pub(crate) fn clear(&mut self) {
+        let count = self.entries.len();
+        let bytes = self.bytes;
         self.entries.clear();
         self.bytes = 0;
+        crate::callback_metrics::candidate_removed(
+            count,
+            bytes,
+            crate::callback_metrics::CandidateRemoval::Clear,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finite_charge_admits_representative_blocks_and_rejects_large_retention() {
+        assert!(candidate_charge(100 * 10_255, 100).unwrap() <= MAX_BYTES);
+        assert!(candidate_charge(1000 * 10_255, 1000).unwrap() > MAX_BYTES);
+        assert_eq!(candidate_charge(0, 0), Some(ROOT_DERIVED_BOUND));
+        assert_eq!(candidate_charge(usize::MAX, 0), None);
+        assert_eq!(candidate_charge(0, usize::MAX), None);
+        let exact_entry_bytes = MAX_BYTES - ROOT_DERIVED_BOUND - PAYMENT_DERIVED_BOUND;
+        assert_eq!(candidate_charge(exact_entry_bytes, 1), Some(MAX_BYTES));
+        assert_eq!(
+            candidate_charge(exact_entry_bytes + 1, 1),
+            Some(MAX_BYTES + 1)
+        );
+    }
+
     #[test]
     fn candidate_keys_bind_context_parent_height_order_and_framing() {
         let context = Context {
@@ -156,3 +210,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "candidate_cache_genuine_tests.rs"]
+mod genuine_tests;

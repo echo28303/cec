@@ -39,11 +39,15 @@ STORE = Path('/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store')
 SUPPORT = Path('/media/echo/WD4TB1/privacy_coin/cec-support')
 HEX = re.compile(r'[0-9a-f]{64}')
 MIN_FREE = 16 * 1024**3
-RESOURCES = dict(checkpoint_interval_ms=15000, proof_workers=2,
+MAX_MEASURED = 1000
+JSON_MAX_BYTES = 64 * 1024**2
+MAX_PHASE_SECONDS = 7200
+RESOURCES = dict(checkpoint_interval_ms=15000, proof_workers=2, initializer_proof_threads=2,
     verification_workers=2, node_proof_threads=1, collector_workers=1,
-    max_pending=32, max_per_peer=4, request_timeout_ms=10000, engine_workers=1)
+    max_pending=256, max_per_peer=32, request_timeout_ms=10000, engine_workers=1,
+    native_block_max_bytes=32*1024**2, aggregate_worker_budget=128)
 LIMITS = dict(max_transaction_bytes=10000, max_frame_bytes=65536,
-    max_checkpoint_bytes=65536, max_checkpoint_transactions=16)
+    max_checkpoint_bytes=16*1024**2, max_checkpoint_transactions=1024)
 METRIC_ROOTS = {'submitted', 'rejected', 'collector_completed', 'collector_unresolved',
     'reserve', 'publish', 'collector', 'verify', 'storage', 'network', 'admission',
     'verification', 'admission_verification', 'certificates', 'verification_service', 'p1', 'abci', 'writer', 'tree', 'ledger',
@@ -86,7 +90,7 @@ def encode(value):
     return (json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)+'\n').encode()
 
 
-def read(path, maximum=8*1024**2):
+def read(path, maximum=JSON_MAX_BYTES):
     need(Path(path).stat().st_size <= maximum, 'JSON_BOUND')
     def pairs(rows):
         result = {}
@@ -148,7 +152,7 @@ def lab_module(repository):
 
 
 def make_plan(measured):
-    need(type(measured) is int and 1 <= measured <= 15, 'CORPUS_COUNT_BOUND')
+    need(type(measured) is int and 1 <= measured <= MAX_MEASURED, 'CORPUS_COUNT_BOUND')
     wallets = [dict(name='alice', allocations_atomic=['100', '100']),
                dict(name='bob', allocations_atomic=['100', '100']),
                dict(name='recipient', allocations_atomic=[])]
@@ -164,9 +168,19 @@ def validate_plan(plan):
     need(plan['validator_count'] == 9 and plan['mode'] == 'cec', 'N9_CEC_REQUIRED')
     need(plan['local'] == RESOURCES and plan['consensus_limits'] == LIMITS, 'MATCHED_SETTINGS_REQUIRED')
     need((plan['local']['max_pending']*6+1)*(plan['consensus_limits']['max_frame_bytes']+4)
-         <= 32*1024**2, 'NETWORK_FRAME_BUDGET')
-    need(9*(plan['local']['node_proof_threads']+plan['local']['engine_workers'])
-         + plan['local']['proof_workers'] <= 32, 'LAB_AGGREGATE_WORKER_BUDGET')
+         <= 512*1024**2, 'NETWORK_FRAME_BUDGET')
+    workers = 9*(plan['local']['node_proof_threads']+plan['local']['engine_workers']
+        + plan['local']['verification_workers']+plan['local']['collector_workers'])
+    workers += plan['local']['proof_workers']
+    budget = plan['local']['aggregate_worker_budget']
+    need(type(budget) is int and 1 <= budget <= 256 and workers <= budget,
+         'LAB_AGGREGATE_WORKER_BUDGET')
+
+
+def preparation_timeout(measured):
+    """Finite wall allowance for setup/proving, separate from measurement."""
+    need(type(measured) is int and 1 <= measured <= MAX_MEASURED, 'CORPUS_COUNT_BOUND')
+    return min(MAX_PHASE_SECONDS, max(900, 600+30*(measured+1)))
 
 
 def numeric(value, depth=0):
@@ -219,25 +233,46 @@ def safe_process(value):
     return result
 
 
+def safe_generation(value):
+    need(isinstance(value, dict) and set(value) == {'pid', 'start_ticks'}
+         and all(type(value[k]) is int and value[k] > 0 for k in value), 'PROCESS_GENERATION_REQUIRED')
+    return dict(value)
+
+
+def safe_missing_reason(value):
+    need(value in (None, 'PROCESS_UNAVAILABLE', 'GENERATION_CHANGED', 'METRICS_UNAVAILABLE',
+         'MEMPOOL_UNAVAILABLE', 'HEIGHT_NOT_COVERED'), 'METRIC_MISSING_REASON')
+    return value
+
+
 def safe_sample(value):
     result = dict(elapsed_ns=numeric(value['elapsed_ns']), driver=safe_process(value.get('driver')), host=safe_host(value['host']))
+    need(isinstance(value.get('boot_id_sha256'), str) and HEX.fullmatch(value['boot_id_sha256']), 'BOOT_IDENTITY_REQUIRED')
+    result['boot_id_sha256'] = value['boot_id_sha256']
     result['processes'] = []
     for row in value['processes']:
         need(row['role'] in ('node', 'engine') and type(row['operator_index']) is int
              and 0 <= row['operator_index'] < 9, 'SAMPLE_ROLE_BOUND')
         result['processes'].append(dict(role=row['role'], operator_index=row['operator_index'],
-            available=row['available'] is True, **(safe_process(row) if row['available'] else {})))
+            generation=safe_generation(row['generation']), missing_reason=safe_missing_reason(row.get('missing_reason')),
+            available=row['available'] is True, counters=safe_process(row) if row['available'] else None))
     if 'nodes' in value:
         need(len(value['nodes']) == 9, 'METRIC_ROSTER_BOUND')
         result['nodes'] = [dict(available=row['available'] is True,
-            **({'metrics':safe_metrics(row.get('metrics', {})),
-                'health':selected_numbers(row.get('health', {}), HEALTH_FIELDS)} if row['available'] else {}))
+            generation=safe_generation(row['generation']), missing_reason=safe_missing_reason(row.get('missing_reason')),
+            metrics=safe_metrics(row.get('metrics', {})) if row['available'] else None,
+            health=selected_numbers(row.get('health', {}), HEALTH_FIELDS) if row['available'] else None)
             for row in value['nodes']]
         for original, sanitized in zip(value['nodes'], result['nodes']):
             if 'native_mempool' in original:
                 sanitized['native_mempool'] = selected_numbers(original['native_mempool'],
                     ('available', 'n_txs', 'total', 'total_bytes'))
+                sanitized['native_mempool']['missing_reason'] = safe_missing_reason(original['native_mempool'].get('missing_reason'))
         result.update(selected_numbers(value, ('metrics_started_ns', 'metrics_finished_ns')))
+    if 'endpoint' in value:
+        need(value['endpoint'] in ('STARTUP', 'PRE_OFFER', 'FINAL'), 'METRIC_ENDPOINT_KIND')
+        result['endpoint'] = value['endpoint']
+    result.update(selected_numbers(value, ('covers_checkpoint_height', 'complete')))
     return result
 
 
@@ -251,7 +286,8 @@ def safe_measurement(value):
         'resource_sampling_started_ns', 'resource_sampling_finished_ns', 'resource_sample_clock_origin_ns',
         'native_collection_started_ns', 'native_collection_finished_ns', 'native_final_height',
         'native_collection_available', 'evidence_secondary_errors', 'native_final_height_observed_ns',
-        'resource_sampling_shutdown_complete', 'resource_sampling_shutdown_attempt_finished_ns'))
+        'resource_sampling_shutdown_complete', 'resource_sampling_shutdown_attempt_finished_ns',
+        'final_metrics_available', 'final_metrics_started_ns', 'final_metrics_finished_ns', 'last_counted_checkpoint_height'))
     if 'status' in value:
         need(value['status'] in ('COMPLETE', 'FAIL'), 'MEASUREMENT_STATUS')
         result['status'] = value['status']
@@ -419,14 +455,15 @@ def rpc(address, method, parameters=None, timeout=2):
             raise Refused('NATIVE_RPC_REDIRECT_REFUSED')
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     with opener.open(url, timeout=timeout) as response:
-        raw = response.read(8*1024**2+1)
-    need(len(raw) <= 8*1024**2, 'RPC_RESPONSE_BOUND')
+        raw = response.read(JSON_MAX_BYTES+1)
+    need(len(raw) <= JSON_MAX_BYTES, 'RPC_RESPONSE_BOUND')
     result = json.loads(raw)
     need('error' not in result and isinstance(result.get('result'), dict), 'NATIVE_RPC_ERROR')
     return result['result']
 
 
 def load_corpus(run, directory, measured):
+    need(type(measured) is int and 1 <= measured <= MAX_MEASURED, 'CORPUS_COUNT_BOUND')
     corpus = read(directory/'corpus.json')
     need(corpus['schema'] == 'cec-p1-receipt-corpus-v1' and corpus['status'] == 'PASS'
          and corpus['run_id'] == run.manifest['run_id'] and corpus['manifest_sha256'] == run.manifest_hash
@@ -440,7 +477,7 @@ def load_corpus(run, directory, measured):
         need(HEX.fullmatch(row['tx_id_hex']) and row['tx_id_hex'] not in seen, 'CORPUS_DISTINCT_IDS')
         seen.add(row['tx_id_hex'])
         path = inside(directory, directory/row['file'])
-        need(path.stat().st_size == row['native_bytes'] <= LIMITS['max_checkpoint_bytes']
+        need(0 < path.stat().st_size == row['native_bytes'] <= LIMITS['max_checkpoint_bytes']
              and sha(path) == row['sha256'], 'CORPUS_ENTRY_PIN')
     return corpus
 
@@ -526,11 +563,70 @@ class Sampler:
         self.lab, self.run, self.path = lab, run, path
         self.stop_event = threading.Event(); self.errors = 0
         self.started_ns = time.monotonic_ns()
+        self.boot_id_sha256 = sha('/proc/sys/kernel/random/boot_id')
         self.records = [r for r in run.processes() if run.check_process(r)]
         need(len(self.records) == 18, 'N9_OWNED_PROCESS_COUNT')
         self.identities = {r['pid']:proc_sample(r['pid']) for r in self.records}
         need(all(self.identities.values()), 'PROCESS_COUNTER_PREREQUISITE')
         self.thread = threading.Thread(target=self.sample, name='p1-sampler', daemon=True)
+
+    def capture(self, metrics=True, endpoint=None, covers_height=None):
+        """Bind every counter endpoint to the original process generation."""
+        rows = []
+        for record in self.records:
+            value = proc_sample(record['pid'])
+            expected = self.identities[record['pid']]
+            reason = ('PROCESS_UNAVAILABLE' if value is None else
+                'GENERATION_CHANGED' if value['start_ticks'] != expected['start_ticks'] else None)
+            if reason:
+                self.errors += 1
+            rows.append(dict(role=record['kind'], operator_index=self.run.manifest['validators'].index(
+                next(r for r in self.run.manifest['validators'] if r['operator_id'] == record['operator'])),
+                generation={k:expected[k] for k in ('pid', 'start_ticks')}, available=reason is None,
+                missing_reason=reason, **(value if reason is None else {})))
+        observed = dict(elapsed_ns=time.monotonic_ns()-self.started_ns, processes=rows,
+            driver=proc_sample(os.getpid()), host=host(), boot_id_sha256=self.boot_id_sha256)
+        if endpoint:
+            observed['endpoint'] = endpoint
+        if metrics:
+            observed['metrics_started_ns'] = time.monotonic_ns()-self.started_ns
+            nodes = []
+            for index, node in enumerate(self.run.manifest['validators']):
+                process = next(row for row in rows if row['role'] == 'node' and row['operator_index'] == index)
+                item = dict(available=False, generation=process['generation'], metrics=None, health=None,
+                    missing_reason=process['missing_reason'] or 'METRICS_UNAVAILABLE')
+                if process['available']:
+                    try:
+                        token = (self.run.path/'validators'/node['operator_id']/'metrics-token').read_text()
+                        value = self.lab.request(node['api_address'], {'operation':'get_metrics'}, token=token, timeout=2)
+                        health_value = self.lab.request(node['api_address'], {'operation':'get_health'}, timeout=2)
+                        need(isinstance(value, dict) and isinstance(health_value, dict), 'METRICS_RESPONSE')
+                        after = proc_sample(process['generation']['pid'])
+                        if after is None or after['start_ticks'] != process['generation']['start_ticks']:
+                            item['missing_reason'] = 'GENERATION_CHANGED'
+                        elif covers_height is not None and (type(health_value.get('height')) is not int
+                                or health_value['height'] < covers_height):
+                            item['missing_reason'] = 'HEIGHT_NOT_COVERED'
+                        else:
+                            item.update(available=True, metrics=safe_metrics(value),
+                                health={k:health_value.get(k) for k in HEALTH_FIELDS}, missing_reason=None)
+                    except (OSError, ValueError, self.lab.LabError):
+                        pass
+                try:
+                    native = rpc(node['engine_rpc'], 'num_unconfirmed_txs', timeout=1)
+                    item['native_mempool'] = dict(available=True, missing_reason=None,
+                        **{k:int(native[k]) for k in ('n_txs','total','total_bytes')})
+                except (OSError, ValueError, KeyError):
+                    item['native_mempool'] = dict(available=False, n_txs=None, total=None,
+                        total_bytes=None, missing_reason='MEMPOOL_UNAVAILABLE')
+                nodes.append(item)
+            observed['nodes'] = nodes
+            observed['metrics_finished_ns'] = time.monotonic_ns()-self.started_ns
+            observed['complete'] = all(row['available'] for row in rows) and all(
+                row['available'] and row['native_mempool']['available'] for row in nodes)
+        if covers_height is not None:
+            observed['covers_checkpoint_height'] = covers_height
+        return observed
 
     def sample(self):
         try:
@@ -544,41 +640,7 @@ class Sampler:
             os.chmod(self.path, 0o600)
             index = 0
             while not self.stop_event.is_set():
-                rows = []
-                for record in self.records:
-                    value = proc_sample(record['pid'])
-                    expected = self.identities[record['pid']]
-                    if value is None or value['start_ticks'] != expected['start_ticks']:
-                        self.errors += 1
-                        rows.append(dict(role=record['kind'], operator_index=self.run.manifest['validators'].index(
-                            next(r for r in self.run.manifest['validators'] if r['operator_id'] == record['operator'])), available=False))
-                    else:
-                        rows.append(dict(role=record['kind'], operator_index=self.run.manifest['validators'].index(
-                            next(r for r in self.run.manifest['validators'] if r['operator_id'] == record['operator'])), available=True, **value))
-                driver = proc_sample(os.getpid())
-                observed = dict(elapsed_ns=time.monotonic_ns()-self.started_ns, processes=rows,
-                                driver=driver, host=host())
-                if index % 5 == 0:
-                    observed['metrics_started_ns'] = time.monotonic_ns()-self.started_ns
-                    metrics = []
-                    for node in self.run.manifest['validators']:
-                        try:
-                            token = (self.run.path/'validators'/node['operator_id']/'metrics-token').read_text()
-                            value = self.lab.request(node['api_address'], {'operation':'get_metrics'}, token=token, timeout=.5)
-                            health_value = self.lab.request(node['api_address'], {'operation':'get_health'}, timeout=.5)
-                            item = dict(available=True, metrics=safe_metrics(value),
-                                health={k:health_value.get(k) for k in HEALTH_FIELDS})
-                        except (OSError, ValueError, self.lab.LabError):
-                            item = dict(available=False)
-                        try:
-                            native = rpc(node['engine_rpc'], 'num_unconfirmed_txs', timeout=.5)
-                            item['native_mempool'] = dict(available=True,
-                                **{k:int(native[k]) for k in ('n_txs','total','total_bytes')})
-                        except (OSError, ValueError, KeyError):
-                            item['native_mempool'] = dict(available=False)
-                        metrics.append(item)
-                    observed['nodes'] = metrics
-                    observed['metrics_finished_ns'] = time.monotonic_ns()-self.started_ns
+                observed = self.capture(metrics=index % 5 == 0)
                 stream.write(encode(observed)); stream.flush()
                 index += 1
                 self.stop_event.wait(1)
@@ -588,7 +650,7 @@ class Sampler:
         self.thread.start(); return self
 
     def __exit__(self, *_):
-        self.stop_event.set(); self.thread.join(timeout=12)
+        self.stop_event.set(); self.thread.join(timeout=60)
         need(not self.thread.is_alive(), 'SAMPLER_SHUTDOWN_TIMEOUT')
 
 
@@ -802,9 +864,9 @@ def recheck_head(lab, run, verified):
             need(row.get('height') == height and row.get('replay', {}).get('root_hex') == state['root_hex']
                  and row['replay'].get('tree_size') == state['tree_size'], 'RECHECK_APPLICATION_STATE_CHANGED')
             value = row.get('block_json_b64')
-            need(isinstance(value, str) and len(value) <= 32*1024**2, 'RECHECK_EMPTY_BLOCK_BOUND')
+            need(isinstance(value, str) and len(value) <= JSON_MAX_BYTES, 'RECHECK_EMPTY_BLOCK_BOUND')
             data = base64.b64decode(value, validate=True)
-            need(len(data) <= 16*1024**2, 'RECHECK_EMPTY_BLOCK_BOUND')
+            need(len(data) <= JSON_MAX_BYTES, 'RECHECK_EMPTY_BLOCK_BOUND')
             block = json.loads(data)
             need(isinstance(block, dict) and block.get('error') is None
                  and isinstance(block.get('result'), dict)
@@ -841,11 +903,11 @@ def recheck_prefix(lab, run, height, verified):
         for current in range(1, height+1):
             need(time.monotonic_ns() < deadline, 'RECHECK_PREFIX_DEADLINE')
             files = {}
-            for role, bound in (('block',16*1024**2), ('commit',4*1024**2)):
+            for role, bound in (('block',JSON_MAX_BYTES), ('commit',4*1024**2)):
                 path = inside(directory, directory/(role+'-'+str(current)+'.json'))
                 need(path.stat().st_size <= bound, 'RECHECK_PREFIX_BYTES')
                 data = path.read_bytes(); total += len(data)
-                need(len(data) <= bound and total <= 256*1024**2, 'RECHECK_PREFIX_BYTES')
+                need(len(data) <= bound and total <= 512*1024**2, 'RECHECK_PREFIX_BYTES')
                 files[role] = data
             block_raw, commit_raw = json.loads(files['block']), json.loads(files['commit'])
             need(isinstance(block_raw, dict) and isinstance(commit_raw, dict)
@@ -1230,6 +1292,7 @@ def measure(lab, run, corpus, directory, evidence, spacing_ms, drain_seconds):
     resource_started = resource_finished = native_started = native_finished = final_height = None
     observations = {}; observation_times = {}; blocks = None; storage_before = None; native_head = {}
     resource_shutdown_complete = False; resource_shutdown_attempt_finished = None
+    final_metrics = None; last_counted_height = None
 
     def remember_error():
         nonlocal primary, secondary_errors
@@ -1257,6 +1320,10 @@ def measure(lab, run, corpus, directory, evidence, spacing_ms, drain_seconds):
 
     try:
         snapshot()
+        sampler = Sampler(lab, run, evidence/'samples.jsonl')
+        startup_metrics = sampler.capture(endpoint='STARTUP')
+        write(evidence/'startup-metrics.json', startup_metrics)
+        need(startup_metrics['complete'], 'STARTUP_METRICS_INCOMPLETE')
         warmup = submit(run, corpus['entries'][0], directory, time.monotonic_ns())
         write(evidence/'warmup-submit.json', warmup)
         warmup_deadline = time.monotonic_ns()+120_000_000_000
@@ -1264,7 +1331,9 @@ def measure(lab, run, corpus, directory, evidence, spacing_ms, drain_seconds):
             need(time.monotonic_ns() < warmup_deadline, 'WARMUP_CHECKPOINT_DEADLINE')
             time.sleep(.5)
         storage_before = durable_sizes(run)
-        sampler = Sampler(lab, run, evidence/'samples.jsonl')
+        pre_offer_metrics = sampler.capture(endpoint='PRE_OFFER')
+        write(evidence/'pre-offer-metrics.json', pre_offer_metrics)
+        need(pre_offer_metrics['complete'], 'PRE_OFFER_METRICS_INCOMPLETE')
         resource_started = time.monotonic_ns()
         sampler.__enter__()
         started = time.monotonic_ns(); deadline = started+drain_seconds*1_000_000_000
@@ -1312,7 +1381,7 @@ def measure(lab, run, corpus, directory, evidence, spacing_ms, drain_seconds):
                 remember_error()
         for index, future in futures:
             collect(index, future)
-        if sampler is not None:
+        if sampler is not None and resource_started is not None:
             try:
                 sampler.__exit__(*(primary or (None, None, None)))
                 resource_finished = time.monotonic_ns()
@@ -1337,6 +1406,18 @@ def measure(lab, run, corpus, directory, evidence, spacing_ms, drain_seconds):
         finally:
             native_finished = time.monotonic_ns()
             final_height = native_head.get('native_final_height', final_height)
+    # A periodic sampler can stop before the last counted checkpoint. Capture a
+    # synchronous endpoint after native collection, while all processes are live.
+    if sampler is not None:
+        try:
+            counted = [height for tx, height in observations.items() if initial_height is not None
+                and window_outcome(census[tx], height, initial_height) == 'CHECKPOINTED']
+            last_counted_height = max(counted, default=initial_height)
+            final_metrics = sampler.capture(endpoint='FINAL', covers_height=last_counted_height)
+            write(evidence/'final-metrics.json', final_metrics)
+            need(final_metrics['complete'], 'FINAL_METRICS_INCOMPLETE')
+        except BaseException:
+            remember_error()
     for attempt in attempts:
         tx = attempt['tx_id_hex']; height = observations.get(tx)
         attempt.update(census[tx])
@@ -1375,6 +1456,10 @@ def measure(lab, run, corpus, directory, evidence, spacing_ms, drain_seconds):
         native_collection_started_ns=native_started, native_collection_finished_ns=native_finished,
         native_final_height=final_height, native_final_height_observed_ns=native_head.get('native_final_height_observed_ns'),
         native_collection_available=blocks is not None,
+        final_metrics_available=final_metrics['complete'] if final_metrics is not None else None,
+        final_metrics_started_ns=final_metrics['metrics_started_ns'] if final_metrics is not None else None,
+        final_metrics_finished_ns=final_metrics['metrics_finished_ns'] if final_metrics is not None else None,
+        last_counted_checkpoint_height=last_counted_height,
         native_transactions=sum(r['transactions'] for r in blocks if not r['initial_anchor']) if blocks is not None else None,
         native_encoded_bytes=sum(r['encoded_transaction_bytes'] for r in blocks if not r['initial_anchor']) if blocks is not None else None,
         evidence_secondary_errors=secondary_errors, window_semantics=WINDOW_SEMANTICS, rate_population=RATE_POPULATION,
@@ -1519,7 +1604,7 @@ def worker(args):
             native_peer_proxies=False, engine=None, helper=None, node=None, wallet=None, generator=None)
         original_command = lab.command
         def bounded_command(argv, log, timeout, workers=2):
-            return original_command(argv, log, 900 if '__generate' in argv else timeout, workers)
+            return original_command(argv, log, preparation_timeout(prepared) if '__generate' in argv else timeout, workers)
         lab.command = bounded_command
         lab.initialize(initialization)
         run = lab.Run(run_path); check_native_settings(run)
@@ -1540,7 +1625,7 @@ def worker(args):
             helper_sha256=extra['roles']['p1_corpus']['sha256'], output_directory=str(corpus_directory), measured_count=prepared,
             signer_count=9))
         started = time.monotonic_ns()
-        code = owned_command([str(evidence/'p1-native'), '--plan', str(prebuild_plan)], evidence, 900)
+        code = owned_command([str(evidence/'p1-native'), '--plan', str(prebuild_plan)], evidence, preparation_timeout(prepared))
         result['preparation_elapsed_ns'] = time.monotonic_ns()-started
         result['preparation_exit_code'] = code
         need(code == 0, 'CORPUS_PREPARATION_FAILED')
@@ -1625,7 +1710,9 @@ def export(run_path, destination):
     private_directory(destination, create=True)
     write(destination/'result.json', safe)
     for name, sanitizer in [('attempts.json', lambda rows:[safe_attempt(row) for row in rows]),
-            ('blocks.json', lambda rows:[safe_block(row) for row in rows]), ('measurement.json', safe_measurement)]:
+            ('blocks.json', lambda rows:[safe_block(row) for row in rows]), ('measurement.json', safe_measurement),
+            ('startup-metrics.json', safe_sample), ('pre-offer-metrics.json', safe_sample),
+            ('final-metrics.json', safe_sample)]:
         source = run_path/'evidence/p1'/name
         if source.exists():
             write(destination/name, sanitizer(read(source)))
@@ -1658,9 +1745,9 @@ def main():
             p.add_argument('--engine-guard-candidate', required=True)
             p.add_argument('--arm', choices=('reference', 'candidate'), required=True)
             p.add_argument('--kind', choices=('smoke', 'measured'), required=True)
-            p.add_argument('--measured-count', type=int, default=15)
-            p.add_argument('--spacing-ms', type=int, default=250)
-            p.add_argument('--drain-seconds', type=int, default=120)
+            p.add_argument('--measured-count', type=int, default=1000)
+            p.add_argument('--spacing-ms', type=int, default=1)
+            p.add_argument('--drain-seconds', type=int, default=240)
             p.add_argument('--post-measurement-recheck-probe', action='store_true',
                 help='measured-only external production CheckTx probe after sampling and strict replay')
             p.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
@@ -1672,8 +1759,8 @@ def main():
         if args.command == 'preflight':
             _, _, _, observed = preflight(Path(args.repository), args.artifact_build, args.auxiliary_build)
             print(json.dumps(dict(status='PASS', host=observed))); return 0
-        need(1 <= args.measured_count <= 15 and 1 <= args.spacing_ms <= 5000
-             and 1 <= args.drain_seconds <= 120, 'FINITE_RUN_BOUND')
+        need(1 <= args.measured_count <= MAX_MEASURED and 1 <= args.spacing_ms <= 5000
+             and 1 <= args.drain_seconds <= MAX_PHASE_SECONDS, 'FINITE_RUN_BOUND')
         need(not args.post_measurement_recheck_probe or args.kind == 'measured', 'RECHECK_MEASURED_KIND_REQUIRED')
         if args.worker:
             return worker(args)
@@ -1683,7 +1770,9 @@ def main():
         process = subprocess.Popen(command, start_new_session=True)
         code = None
         try:
-            code = process.wait(timeout=2700)
+            # Setup and receipt preparation are independent finite phases; no
+            # measured window is extended by this supervisor's outer deadline.
+            code = process.wait(timeout=2*preparation_timeout(args.measured_count)+args.drain_seconds+1800)
             return code
         finally:
             if process.poll() is None:

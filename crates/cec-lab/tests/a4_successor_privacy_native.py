@@ -216,6 +216,32 @@ def validate_authority(value, plan, freezes, B, run=None):
 
 PRIVATE_FIELDS={'amount','amount_atomic','amounts','balance','balances','spendable','pending',
                 'guarded','seed','memo','witness','private_value','note_value','payment_request'}
+
+def complete_payment_backlog(value):
+    """Accept the historical prefix schema or current exact durable aggregate.
+
+    Privacy coverage requires available observations. An unavailable aggregate
+    remains explicitly unavailable rather than being replaced by zero counters.
+    """
+    need(type(value)is dict,'PRIVACY_HEALTH_BACKLOG')
+    if value.get('schema')=='cec-local-payment-backlog-v2':
+        need(set(value)=={'schema','scope','state','observation','pending_total','final_total',
+            'retained_total','scanned_keys','unavailable_reason'}
+            and value['scope']=='local_retained_cec_payments'
+            and value['state']=='complete'and value['observation']=='durable_aggregate'
+            and type(value['scanned_keys'])is int and value['scanned_keys']==0
+            and value['unavailable_reason']is None
+            and all(type(value[key])is int and 0<=value[key]<2**64
+                for key in ('pending_total','final_total','retained_total'))
+            and value['pending_total']+value['final_total']<=value['retained_total'],
+            'PRIVACY_HEALTH_BACKLOG')
+    else:
+        need(set(value)=={'schema','scope','state','pending_total','final_total',
+            'pending_observed','final_observed','examined','limit','unavailable_reason'}
+            and value['schema']=='cec-local-payment-backlog-v1'
+            and value['unavailable_reason']is None,'PRIVACY_HEALTH_BACKLOG')
+    return True
+
 def amount_context(value,*,metrics=False):
     """Exact field context oracle, separate from canary material matching.
 
@@ -261,9 +287,8 @@ def api_shape(operation,value,context):
     if operation=='get_network':
         need(d['mode']=='cec'and all(d[key]==context[key]for key in('network_id_hex','config_hash_hex','profile_id_hex')),'PRIVACY_NETWORK_CONTEXT')
     if operation=='get_health':
-        need(type(d['payment_backlog']) is dict and set(d['payment_backlog'])=={'schema','scope','state','pending_total','final_total','pending_observed','final_observed','examined','limit','unavailable_reason'}
-            and d['payment_backlog']['unavailable_reason'] is None
-            and type(d['version_hashes']) is dict and set(d['version_hashes'])=={'node_binary_sha256','cargo_lock_sha256','crypto_lock_sha256','crypto_profile_sha256','native_observer_lock_sha256','version'}
+        complete_payment_backlog(d['payment_backlog'])
+        need(type(d['version_hashes']) is dict and set(d['version_hashes'])=={'node_binary_sha256','cargo_lock_sha256','crypto_lock_sha256','crypto_profile_sha256','native_observer_lock_sha256','version'}
             and all(type(d[key]) is int and 0<=d[key]<2**64 for key in ('reserve_count','reserve_budget','durable_sequence','backlog','verification_active','verification_queued','minimum_free_disk_bytes'))
             and all(type(d['disk'][key]) is int and 0<=d['disk'][key]<2**64 for key in ('available_bytes','free_bytes','total_bytes'))
             and d['disk']['available_bytes']<=d['disk']['free_bytes']<=d['disk']['total_bytes'], 'PRIVACY_HEALTH_COMPLETE_CONTEXT')

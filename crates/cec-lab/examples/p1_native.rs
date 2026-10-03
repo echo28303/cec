@@ -21,6 +21,8 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
+const MAX_MEASURED: usize = 1000;
+const JSON_MAX_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
@@ -86,7 +88,7 @@ fn read(path: &Path, maximum: u64) -> Result<Vec<u8>> {
     fs::read(path).map_err(|_| "READ_INPUT")
 }
 fn value(path: &Path) -> Result<Value> {
-    serde_json::from_slice(&read(path, 8 * 1024 * 1024)?).map_err(|_| "JSON_INPUT")
+    serde_json::from_slice(&read(path, JSON_MAX_BYTES)?).map_err(|_| "JSON_INPUT")
 }
 fn text<'a>(v: &'a Value, field: &str) -> Result<&'a str> {
     v[field].as_str().ok_or("JSON_FIELD")
@@ -148,7 +150,7 @@ fn prebuild(plan_path: &Path) -> Result<Value> {
         serde_json::from_slice(&read(plan_path, 64 * 1024)?).map_err(|_| "PLAN_ENCODING")?;
     need(
         plan.schema == "cec-p1-corpus-plan-v1"
-            && (1..=15).contains(&plan.measured_count)
+            && (1..=MAX_MEASURED).contains(&plan.measured_count)
             && (7..=9).contains(&plan.signer_count),
         "PLAN_BOUND",
     )?;
@@ -174,7 +176,7 @@ fn prebuild(plan_path: &Path) -> Result<Value> {
         .open(run.join("operation.lock"))
         .map_err(|_| "RUN_LOCK")?;
     lock.try_lock().map_err(|_| "RUN_BUSY")?;
-    let raw_manifest = read(&run.join("manifest.json"), 8 * 1024 * 1024)?;
+    let raw_manifest = read(&run.join("manifest.json"), JSON_MAX_BYTES)?;
     need(sha(&raw_manifest) == plan.manifest_sha256, "MANIFEST_PIN")?;
     need(
         String::from_utf8(read(&run.join("manifest.sha256"), 128)?)

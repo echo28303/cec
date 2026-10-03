@@ -617,6 +617,7 @@ mod tests {
             artifact_timeout_ms: 2000,
             max_exact_retries: 1,
             drain_seconds: None,
+            serial_completion_seconds: None,
             actions: recipe(workflow)
                 .iter()
                 .enumerate()

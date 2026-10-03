@@ -32,19 +32,25 @@ import uuid
 ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().parents[1]))).resolve()
 SCHEMA = ROOT / "crates/cec-lab/schemas/network-input.schema.json"
 SCHEMA_PYTHON = ROOT / ".local/schema-venv/bin/python"
-MAX_RESPONSE = 32 * 1024 * 1024
+MAX_RESPONSE = 64 * 1024 * 1024
+MAX_LOCAL_PLAN = 4 * 1024 * 1024
+MAX_NATIVE_BLOCK = 32 * 1024 * 1024
+MAX_APPLICATION_FRAME = 64 * 1024 * 1024
+MAX_BLOCK_JSON = 48 * 1024 * 1024
+MAX_CHECKPOINT_JSON = MAX_BLOCK_JSON - 64 * 1024
+MAX_FULL_HISTORY = 1024 * 1024 * 1024
 ACTIVE_PROFILE_NAME = "CEC-IRONWOOD-V3"
 PROFILE_FILES = ("crypto-profile.json", "crypto-lock.json", "verification-key.bin", "Cargo.lock")
 MAX_PROFILE_FILE = 64 * 1024 * 1024
-# New reference runs require reviewed storage-candidate-01 around the same native
+# New reference runs require the reviewed NSR logging candidate around the same native
 # engine. Historical runs retain their original frozen driver/candidate pins.
 # A caller-selected executable hash is not a trust anchor.
-GUARD_CANDIDATE_SHA256 = "0e30afedccc3c8f1fd22ecb2d902d11aa2b51d2486a829d6de42c870b68c71e1"
-GUARD_BINARY_SHA256 = "ccd6952ddffccb2799f82ff2fea4c289349db2d4a0a1217725351fe97bce6e4a"
+GUARD_CANDIDATE_SHA256 = "92595a1d36b1e1ac0b01a0eea623b088279f3d5819fcb1a43523fd4206ee1633"
+GUARD_BINARY_SHA256 = "65cce87bc5ab05342286978f8ad47b27ecfc7d0f33a1ec60bd79a35912e541b2"
 GUARD_ORIGINAL_LOCK_SHA256 = "e2baac2cf25f770403d8f7808b877fd1809cd3f9efa146680126a0320b88a097"
 GUARD_ORIGINAL_BINARY_SHA256 = "7208bc199d77a540652ae511eb7bb3d416b9bc3c9e495fd672f6fca6c8ae078c"
 GUARD_UPSTREAM_COMMIT = "94d77f9f51a72e2b7d832798859f6222f08028f8"
-DEFAULT_GUARD_CANDIDATE = ROOT.parent / "cec-support/evidence/p6-native-storage/candidate-01/candidate-lock.json"
+DEFAULT_GUARD_CANDIDATE = ROOT.parent / "cec-support/evidence/native-guard/nsr-logging-candidate-01/candidate-lock.json"
 GUARD_NATIVE_SYNC_CONTROL = {"schema": "cec-native-sync-control-v0", "socket_name": "sync-control.sock",
                              "status_epoch_barrier": True, "lifecycle": "guarded-same-inode-self-exec-v0"}
 GUARD_NATIVE_STORAGE_OBSERVATION = {"request_schema": "cec-native-storage-request-v1",
@@ -83,7 +89,7 @@ def pairs(items):
     return value
 
 
-def read_json(path: Path, maximum: int = 1024 * 1024):
+def read_json(path: Path, maximum: int = MAX_LOCAL_PLAN):
     require(path.stat().st_size <= maximum, "JSON_INPUT_LIMIT")
     return json.loads(path.read_bytes(), object_pairs_hook=pairs,
                       parse_constant=lambda _value: (_ for _ in ()).throw(LabError("JSON_NUMBER")))
@@ -172,6 +178,23 @@ def reference_profile_identity(generator: Path, expected_binary_sha256: str | No
     return value, record, result.stdout
 
 
+def node_bench_event_path(run_directory: Path, operator: str, kind: str) -> Path | None:
+    """Opt-in existing private node event stream; unique per process generation."""
+    selected = os.environ.get("CEC_NSR_NODE_EVENTS_DIRECTORY")
+    if kind != "node" or selected is None:
+        return None
+    run_directory = Path(run_directory)
+    path = Path(selected)
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", operator) is not None
+            and path.is_absolute() and path.parent == run_directory / "evidence"
+            and not path.is_symlink() and path.is_dir() and path.resolve(strict=True) == path
+            and path.stat().st_uid == os.getuid() and path.stat().st_mode & 0o077 == 0,
+            "NSR_NODE_EVENTS_PRIVATE_RUN_DIRECTORY")
+    target = path / f"{operator}-{uuid.uuid4().hex}.jsonl"
+    require(not target.exists() and not target.is_symlink(), "NSR_NODE_EVENTS_NEW_FILE")
+    return target
+
+
 def require_generated_profile(run: Path, identity: dict) -> dict:
     require(profile_artifact_hashes(run / "profile", run / "profile/Cargo.lock")
             == identity["artifact_sha256"], "RUN_ACTIVE_PROFILE_ARTIFACT_MISMATCH")
@@ -189,7 +212,7 @@ def require_generated_profile(run: Path, identity: dict) -> dict:
 def generated_network_identity(run: Path, manifest: dict) -> str:
     """Read the generator's network identity from the exact pinned public bytes."""
     raw = profile_file(immutable_file(run, "generated-public.json"))
-    require(len(raw) <= 1024 * 1024
+    require(len(raw) <= MAX_LOCAL_PLAN
             and hashlib.sha256(raw).hexdigest()
                 == manifest["immutable_files_sha256"].get("generated-public.json"),
             "NETWORK_IDENTITY_ARTIFACT_CHANGED")
@@ -363,7 +386,8 @@ def command(argv: list[str], log: Path, timeout: int, workers: int = 2) -> dict:
                             env=environment, check=False)
     write_new(log, result.stdout + result.stderr)
     record = {"argv": argv, "timeout_seconds": timeout, "duration_seconds": time.monotonic() - started,
-              "exit_code": result.returncode, "log_sha256": digest(log)}
+              "exit_code": result.returncode, "log_sha256": digest(log),
+              "configured_environment": {"GOMAXPROCS": str(workers), "RAYON_NUM_THREADS": str(workers)}}
     require(result.returncode == 0, "COMMAND_FAILED_SEE_LOCAL_LOG")
     return record
 
@@ -1004,6 +1028,9 @@ class Run:
         environment = os.environ.copy()
         budget = self.manifest["resources"]
         environment.update(GOMAXPROCS=str(budget["engine_workers"]), RAYON_NUM_THREADS=str(budget["node_proof_threads"]))
+        bench_path = node_bench_event_path(self.path, name, kind)
+        if bench_path is not None:
+            environment["CEC_BENCH_NODE_EVENTS"] = str(bench_path)
         with log_path.open("xb") as log:
             process = subprocess.Popen(argv, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log,
                                        stderr=subprocess.STDOUT, start_new_session=True, env=environment)
@@ -1012,6 +1039,8 @@ class Run:
                   "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                   "executable": executable, "argv": argv, "log": "logs/" + name_log,
                   "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "terminal": None}
+        if bench_path is not None:
+            record["bench_events"] = str(bench_path.relative_to(self.path))
         if kind == "engine":
             record["native_signing_state_before"] = native_state
         processes.append(record)
@@ -1160,13 +1189,16 @@ class Run:
                 for current in range(1, height + 1):
                     checkpoint = self.public_request(operator["api_address"], {"operation": "get_checkpoint", "height": current})
                     require(checkpoint["height"] == current, "CHECKPOINT_SEQUENCE_MISMATCH")
-                    for field, filename, bound in [("block_json_b64", f"block-{current}.json", 16 * 1024 * 1024),
+                    checkpoint_bytes = 0
+                    for field, filename, bound in [("block_json_b64", f"block-{current}.json", MAX_BLOCK_JSON),
                                                    ("commit_json_b64", f"commit-{current}.json", 4 * 1024 * 1024)]:
                         text = checkpoint[field]
                         require(isinstance(text, str) and len(text) <= 2 * bound, "CHECKPOINT_RESPONSE_LIMIT")
                         data = base64.b64decode(text, validate=True)
                         byte_count += len(data)
-                        require(len(data) <= bound and byte_count <= 256 * 1024 * 1024, "FULL_HISTORY_BYTE_LIMIT")
+                        checkpoint_bytes += len(data)
+                        require(checkpoint_bytes <= MAX_CHECKPOINT_JSON, "CHECKPOINT_JSON_COMBINED_LIMIT")
+                        require(len(data) <= bound and byte_count <= MAX_FULL_HISTORY, "FULL_HISTORY_BYTE_LIMIT")
                         write_new(directory / filename, data)
                 log = evidence / (operator["operator_id"] + "-observer.log")
                 argv = [self.binary("generator"), "__replay", str(self.path), str(directory), str(height)]
@@ -1186,6 +1218,116 @@ class Run:
             write_new(evidence / "result.json", encoded(result))
             atomic_json(self.path / "last-verify.json", result)
             return result
+
+
+def initializer_proof_threads(plan: dict) -> int:
+    threads = plan["local"].get("initializer_proof_threads", 8)
+    require(type(threads) is int and 1 <= threads <= 8, "INITIALIZER_PROOF_THREADS_BOUND")
+    return threads
+
+
+def generation_command(generator: str, request: Path, log: Path, plan: dict) -> dict:
+    return command([generator, "__generate", str(request)], log,
+                   generation_deadline_seconds(plan), initializer_proof_threads(plan))
+
+
+def generation_deadline_seconds(plan: dict) -> int:
+    """Bound genuine genesis proving and wallet setup by complete inventory."""
+    wallets = plan.get("wallets")
+    require(type(wallets) is list and len(wallets) <= 2048, "GENERATION_WALLET_BOUND")
+    allocations = 0
+    for wallet in wallets:
+        require(type(wallet) is dict and type(wallet.get("allocations_atomic")) is list,
+                "GENERATION_ALLOCATION_SHAPE")
+        allocations += len(wallet["allocations_atomic"])
+        require(allocations <= 2048, "GENERATION_ALLOCATION_BOUND")
+    # The genuine genesis builder packs exactly two allocations per proof.
+    # This finite setup allowance is deliberately independent of formal timing.
+    proofs = (allocations + 1) // 2
+    estimated = 12 * proofs + len(wallets)
+    require(estimated <= 18000, "GENERATION_DEADLINE_BOUND")
+    return max(900, estimated)
+
+
+def capacity_report(plan: dict, generated: dict | None = None,
+                    contract: dict | None = None) -> dict:
+    """Finite construction preflight; actual native Data supersedes estimates."""
+    limits, local = plan["consensus_limits"], plan["local"]
+    numeric = [plan["validator_count"], limits["max_checkpoint_bytes"],
+               limits["max_checkpoint_transactions"], limits["max_transaction_bytes"],
+               limits["max_frame_bytes"], local.get("native_block_max_bytes", MAX_NATIVE_BLOCK)]
+    require(all(type(value) is int and 0 < value <= (1 << 63) - 1 for value in numeric),
+            "CAPACITY_INTEGER_BOUND")
+    roster, payload, count, payment, peer, native = numeric
+    require(1 <= roster <= 16 and payload <= 16 * 1024 * 1024 and count <= 1024
+            and 262144 <= native <= MAX_NATIVE_BLOCK, "CAPACITY_PROFILE_BOUND")
+    needed = payload + 6 * count
+    estimated_data = native - 131072 - 1024 * roster - 8192
+    require(needed <= estimated_data, "NATIVE_DATA_CAPACITY_DISAGREEMENT")
+    workers = roster * sum(local[field] for field in (
+        "node_proof_threads", "engine_workers", "verification_workers", "collector_workers")) + local["proof_workers"]
+    declared = local.get("aggregate_worker_budget", 128)
+    initialization_workers = initializer_proof_threads(plan)
+    require(type(declared) is int and 1 <= declared <= 256
+            and max(workers, initialization_workers) <= declared,
+            "AGGREGATE_WORKER_BUDGET")
+    output = {"schema": "cec-lab-capacity-v1",
+              "profile": "CEC-NSR-v1.0" if (payload, count, native) == (16777216, 1024, 33554432) else "explicit-bounded-local",
+              "max_checkpoint_bytes": payload, "max_checkpoint_transactions": count,
+              "native_block_max_bytes": native, "conservative_data_needed_bytes": needed,
+              "preliminary_native_data_bytes": estimated_data,
+              "max_transaction_bytes": payment, "max_frame_bytes": peer,
+              "aggregate_workers": workers, "declared_aggregate_worker_budget": declared,
+              "initialization_thread_opportunity": initialization_workers,
+              "peak_phase_thread_opportunity": max(workers, initialization_workers),
+              "phase_scope": "fresh generation completes before native runtime starts",
+              "max_plan_bytes": MAX_LOCAL_PLAN, "max_api_response_bytes": MAX_RESPONSE,
+              "max_block_json_bytes": MAX_BLOCK_JSON, "max_combined_checkpoint_json_bytes": MAX_CHECKPOINT_JSON,
+              "max_history_bytes_per_validator": MAX_FULL_HISTORY,
+              "checkpoint_interval_ms": local["checkpoint_interval_ms"],
+              "native_commit_interval_ms": local["checkpoint_interval_ms"],
+              "generation_deadline_seconds": generation_deadline_seconds(plan)}
+    if generated is not None:
+        observed = generated.get("capacity")
+        require(type(observed) is dict, "GENERATED_CAPACITY_REQUIRED")
+        require(all(type(observed.get(field)) is int
+                    and observed[field] == initialization_workers for field in (
+                        "initializer_proof_threads_requested", "initializer_proof_threads_actual")),
+                "GENERATED_INITIALIZER_PROOF_POOL_MISMATCH")
+        certificate = observed["certificate_max_bytes"]
+        require(type(certificate) is int and certificate > 0
+                and certificate == 41 + (roster + 7) // 8 + 64 * roster,
+                "CERTIFICATE_SIZE_DISAGREEMENT")
+        # Three receipt length prefixes plus the outer CEC ABCI length prefix.
+        largest = payment + 2 * certificate + 16 if plan["mode"] == "cec" else payment + 4
+        required_payment = observed["payment_bytes"]
+        minimum = (required_payment + 2 * (41 + (roster + 7) // 8 + 64 * (roster - (roster - 1) // 3)) + 16
+                   if plan["mode"] == "cec" else required_payment + 4)
+        require(required_payment <= payment and minimum <= payload and largest <= payload,
+                "CEC_ENTRY_CAPACITY_DISAGREEMENT")
+        require(observed["wallet_count"] <= observed["max_wallets"] == 2048
+                and observed["genesis_allocation_count"] <= observed["max_allocations"] == 2048,
+                "GENERATED_INVENTORY_CAPACITY")
+        output.update(observed)
+        largest_valid = (required_payment + 2 * certificate + 16 if plan["mode"] == "cec"
+                         else required_payment + 4)
+        output.update(minimum_valid_entry_bytes=minimum, maximum_valid_entry_bytes=largest_valid,
+                      maximum_admitted_entry_bytes=largest,
+                      maximum_full_size_valid_entries=min(count, payload // largest_valid))
+    if contract is not None:
+        require(contract.get("schema") == "cec-native-genesis-contract-v0"
+                and type(contract.get("max_data_bytes")) is int
+                and needed <= contract["max_data_bytes"] <= native, "NATIVE_DATA_CAPACITY_DISAGREEMENT")
+        request_hex = contract.get("request_init_chain_proto_hex")
+        require(type(request_hex) is str and len(request_hex) <= 2 * MAX_APPLICATION_FRAME
+                and len(request_hex) % 2 == 0 and re.fullmatch("[0-9a-f]+", request_hex) is not None,
+                "NATIVE_INIT_CHAIN_ENCODING_BOUND")
+        init_bytes = len(request_hex) // 2
+        frame = max(init_bytes, contract["max_data_bytes"], payload) + 1024 * 1024
+        require(frame <= MAX_APPLICATION_FRAME, "APPLICATION_FRAME_CAPACITY_DISAGREEMENT")
+        output.update(native_max_data_bytes=contract["max_data_bytes"],
+                      decoded_init_chain_bytes=init_bytes, required_application_frame_bytes=frame)
+    return output
 
 
 def initialize(args) -> dict:
@@ -1216,7 +1358,7 @@ def initialize(args) -> dict:
     # reviewed candidate is a failure, never permission to generate unguarded keys.
     reference, profile_command, profile_output = reference_profile_identity(Path(args.generator))
     source = Path(args.input).resolve(strict=True)
-    require(source.is_file() and source.stat().st_size <= 1024 * 1024, "LOCAL_PLAN_INPUT_LIMIT")
+    require(source.is_file() and source.stat().st_size <= MAX_LOCAL_PLAN, "LOCAL_PLAN_INPUT_LIMIT")
     destination = Path(args.run_dir).absolute()
     require(destination.resolve().is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1285,6 +1427,7 @@ def initialize(args) -> dict:
         commands.append(command([generator, "__plan", str(run / "input-plan.json"), str(run / "normalized-plan.json")],
                                 run / "logs/plan-validation.log", 30))
         plan = read_json(run / "normalized-plan.json")
+        capacity_report(plan)
         proxy_enabled = getattr(args, "native_peer_proxies", False)
         choices = choose_ports(native_proxy_port_count(plan["validator_count"], proxy_enabled))
         native_proxies = fresh_native_peer_proxies(plan["validator_count"], choices) if proxy_enabled else None
@@ -1335,8 +1478,8 @@ def initialize(args) -> dict:
             native["engine_p2p"] = f"127.0.0.1:{choices[index * 5 + 3]}"
         write_new(run / "generation-request.json", encoded({"schema": "cec-lab-generation-request-v0", "run_directory": str(run),
                                                             "plan": plan, "validators": validators}))
-        commands.append(command([generator, "__generate", str(run / "generation-request.json")], run / "logs/generator.log", 900,
-                                plan["local"]["proof_workers"]))
+        commands.append(generation_command(generator, run / "generation-request.json",
+                                           run / "logs/generator.log", plan))
         generated = require_generated_profile(run, reference)
         # Execute the original copied JSON Schema with the already isolated P0
         # schema environment. Semantic/native checks were done by the generator.
@@ -1358,15 +1501,21 @@ def initialize(args) -> dict:
         genesis.update(chain_id=generated["chain_id"], initial_height="1", app_state=read_json(run / "app-state.json", 64 * 1024 * 1024),
                        validators=[original["validators"][0] for original in original_genesis])
         consensus = genesis["consensus_params"]
-        checkpoint = plan["consensus_limits"]
-        max_bytes = max(262144, checkpoint["max_checkpoint_bytes"] + 6 * checkpoint["max_checkpoint_transactions"] + 131072 + 1024 * len(validators))
-        require(max_bytes <= 32 * 1024 * 1024, "NATIVE_BLOCK_LIMIT")
+        max_bytes = plan["local"].get("native_block_max_bytes", MAX_NATIVE_BLOCK)
+        require(type(max_bytes) is int and 262144 <= max_bytes <= MAX_NATIVE_BLOCK, "NATIVE_BLOCK_LIMIT")
         consensus["block"].update(max_bytes=str(max_bytes), max_gas="-1")
         consensus["evidence"]["max_bytes"] = "8192"
         consensus.setdefault("version", {})["app"] = "0"
         consensus.setdefault("abci", {})["vote_extensions_enable_height"] = "0"
         write_new(run / "engine-genesis.json", encoded(genesis))
         genesis_hash = digest(run / "engine-genesis.json")
+        contract_log = run / "logs/native-capacity-inspection.log"
+        commands.append(command([str(run / binaries["helper"]["file"]), "--inspect-genesis",
+            "--genesis", str(run / "engine-genesis.json"), "--genesis-sha256", genesis_hash],
+            contract_log, 120, 1))
+        contract = read_json(contract_log, 2 * MAX_APPLICATION_FRAME + 65536)
+        require(contract.get("genesis_sha256") == genesis_hash, "CAPACITY_GENESIS_IDENTITY")
+        write_new(run / "capacity-report.json", encoded(capacity_report(plan, generated, contract)))
         nodes = []
         routes = [{"peer_id": v["libp2p_peer_id"], "address": v["listen_multiaddress"]} for v in generated["validators"]]
         interval = plan["local"]["checkpoint_interval_ms"]
@@ -1431,7 +1580,7 @@ def initialize(args) -> dict:
                 "proof_threads": plan["local"]["proof_workers"]}
             write_new(run / "wallet-configs" / (name + ".json"), encoded(config))
         public_files = ["RUN-SENTINEL.json", "network-descriptor.json", "genesis-public.json", "genesis-bundles.bin", "generated-public.json",
-                        "key-possession.json", "app-state.json", "engine-genesis.json", "network-input.schema.json"]
+                        "key-possession.json", "app-state.json", "engine-genesis.json", "network-input.schema.json", "capacity-report.json"]
         public_files += [str(p.relative_to(run)) for p in sorted((run / "profile").iterdir())]
         public_files += [f"validators/{n['operator_id']}/comet-home/config/{name}" for n in nodes for name in ["genesis.json", "config.toml"]]
         public_files += ["guarded-engine-provenance.json", "original-engine-lock.json"]
@@ -1627,7 +1776,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--engine", default=str(ROOT / ".local/bin/cometbft-v0.38.26-cec-p0-deps"))
     parser.add_argument("--engine-guard-candidate", type=Path,
-                        help="reviewed candidate lock for fresh init or doctor without --run (default: retained sync-candidate-05); no unguarded fallback or existing key import")
+                        help="reviewed candidate lock for fresh init or doctor without --run (default: reviewed nsr-logging-candidate-01); no unguarded fallback or existing key import")
     parser.add_argument("--native-peer-proxies", action="store_true",
                         help="fresh n4 finite experiment only: freeze 12 native P2P proxy routes; a separate owning harness must attach listeners before start")
     parser.add_argument("--helper", default=str(ROOT / ".local/bin/cec-engine-observer"))

@@ -20,6 +20,14 @@ loader.exec_module(p1)
 
 
 class HarnessTests(unittest.TestCase):
+    def test_explicit_p1_fixture_retains_original_initializer_width(self):
+        plan = p1.make_plan(2)
+        p1.validate_plan(plan)
+        self.assertEqual(plan['local']['initializer_proof_threads'], 2)
+        self.assertEqual(plan['local']['proof_workers'], 2)
+        self.assertEqual(plan['local']['node_proof_threads'], 1)
+        self.assertEqual(plan['local']['checkpoint_interval_ms'], 15000)
+
     @staticmethod
     def readiness_status(ready=True, halted=False, active=True):
         return dict(ready=ready, nodes=[dict(processes={'node':active, 'engine':active},
@@ -86,16 +94,59 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(safe['post_measurement_verification']['status_polls'],1)
 
     def test_actual_network_frame_budget_and_matched_timer(self):
-        for count in (2, 8, 15):
+        for count in (2, 8, 15, 100, 1000):
             plan = p1.make_plan(count); p1.validate_plan(plan)
             self.assertEqual(len(plan['wallets']), 3+2*(count+1))
             self.assertEqual(plan['local']['checkpoint_interval_ms'], 15000)
         invalid = p1.make_plan(8); invalid['local']['max_pending'] = 128
         with self.assertRaises(p1.Refused):
             p1.validate_plan(invalid)
-        for count in (0, 16, True):
+        for count in (0, 1001, True):
             with self.assertRaises(p1.Refused):
                 p1.make_plan(count)
+
+    def test_permanent_profile_and_finite_preparation_are_coherent_at_1000(self):
+        plan = p1.make_plan(1000)
+        p1.validate_plan(plan)
+        self.assertEqual(plan['consensus_limits']['max_checkpoint_bytes'], 16*1024**2)
+        self.assertEqual(plan['consensus_limits']['max_checkpoint_transactions'], 1024)
+        self.assertEqual(plan['local']['native_block_max_bytes'], 32*1024**2)
+        self.assertEqual((plan['local']['max_pending'], plan['local']['max_per_peer']), (256,32))
+        self.assertEqual(sum(len(row['allocations_atomic']) for row in plan['wallets']), 1005)
+        self.assertEqual(p1.preparation_timeout(1000), 7200)
+        self.assertGreater(p1.preparation_timeout(100), p1.preparation_timeout(15))
+        self.assertLessEqual((256*6+1)*(65536+4), 512*1024**2)
+        with self.assertRaises(p1.Refused):
+            p1.preparation_timeout(1001)
+
+    def test_json_reader_exact_64_mib_and_one_over(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)/'large.json'
+            # Whitespace padding exercises the real reader with a tiny decoded
+            # object; this is a reader envelope test, not a payment fixture.
+            with path.open('wb') as output:
+                output.write(b'{}')
+                for _ in range(63):
+                    output.write(b' '*1024**2)
+                output.write(b' '*(1024**2-2))
+            self.assertEqual(p1.read(path), {})
+            with path.open('ab') as output:
+                output.write(b' ')
+            with self.assertRaisesRegex(p1.Refused, 'JSON_BOUND'):
+                p1.read(path)
+
+    def test_rpc_reader_exact_bound_and_one_over(self):
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = b'{"result":{}}'+b' '*(p1.JSON_MAX_BYTES-13)
+        opener = Mock(); opener.open.return_value = response
+        with patch.object(p1.urllib.request, 'build_opener', return_value=opener):
+            self.assertEqual(p1.rpc('127.0.0.1:1234', 'status'), {})
+            response.read.assert_called_with(p1.JSON_MAX_BYTES+1)
+            response.read.return_value += b' '
+            with self.assertRaisesRegex(p1.Refused, 'RPC_RESPONSE_BOUND'):
+                p1.rpc('127.0.0.1:1234', 'status')
 
     def test_exact_nanosecond_header_intervals(self):
         self.assertEqual(p1.header_ns('2026-10-01T01:02:03.000000001Z')-
@@ -140,15 +191,54 @@ class HarnessTests(unittest.TestCase):
 
     def test_sample_export_reconstructs_every_private_layer(self):
         forbidden = 'sender recipient key material sentinel'
-        sample = dict(elapsed_ns=1, processes=[dict(role='node', operator_index=0, available=True,
-            pid=123, user_ticks=1, system_ticks=2, argv=[forbidden], io={'read_bytes':3,'private':forbidden})],
+        sample = dict(elapsed_ns=1, boot_id_sha256='a'*64, processes=[dict(role='node', operator_index=0, available=True,
+            pid=123, start_ticks=17, generation={'pid':123,'start_ticks':17},
+            user_ticks=1, system_ticks=2, argv=[forbidden], io={'read_bytes':3,'private':forbidden})],
             driver={'pid':124,'argv':[forbidden]}, host={'cpu_affinity_count':32,'private':forbidden,'memory_bytes':{}},
             nodes=[dict(available=True, metrics={'verification':{'hits':1},'private':forbidden},
-                health={'height':1,'address':forbidden}) for _ in range(9)])
+                generation={'pid':123+index,'start_ticks':17}, health={'height':1,'address':forbidden}) for index in range(9)])
         safe = p1.safe_sample(sample)
         self.assertNotIn(forbidden.encode(), p1.encode(safe))
         self.assertNotIn(b'argv', p1.encode(safe))
-        self.assertEqual(safe['processes'][0]['io'], {'read_bytes':3})
+        self.assertEqual(safe['processes'][0]['counters']['io'], {'read_bytes':3})
+        self.assertEqual(safe['processes'][0]['generation'], {'pid':123,'start_ticks':17})
+
+    def test_metrics_capture_retains_generation_and_null_reason_on_process_loss(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            validators = []
+            records = []
+            for index in range(9):
+                operator = f'v{index}'
+                directory = root/'validators'/operator; directory.mkdir(parents=True)
+                (directory/'metrics-token').write_text('disposable synthetic token')
+                validators.append(dict(operator_id=operator, api_address=f'api{index}', engine_rpc=f'rpc{index}'))
+                records.extend(dict(kind=kind, operator=operator, pid=100+2*index+offset)
+                    for offset, kind in enumerate(('node', 'engine')))
+            run = types.SimpleNamespace(path=root, manifest={'validators':validators},
+                processes=lambda:records, check_process=lambda _:True)
+            def request(_address, body, **_kwargs):
+                return {'height':8} if body['operation'] == 'get_health' else {'verification':{'hits':0}}
+            lab = types.SimpleNamespace(request=request, LabError=RuntimeError)
+            def process(pid):
+                return dict(pid=pid, start_ticks=17, user_ticks=1, system_ticks=1, io={})
+            with patch.object(p1, 'proc_sample', side_effect=process), patch.object(p1, 'host', return_value={'memory_bytes':{}}), \
+                    patch.object(p1, 'rpc', return_value={'n_txs':'0','total':'0','total_bytes':'0'}):
+                sampler = p1.Sampler(lab, run, root/'samples.jsonl')
+                complete = sampler.capture(endpoint='FINAL', covers_height=8)
+                self.assertTrue(complete['complete'])
+                self.assertEqual(p1.safe_sample(complete)['nodes'][0]['metrics']['verification']['hits'],0)
+                with patch.object(p1, 'proc_sample', side_effect=lambda pid:None if pid == 100 else process(pid)):
+                    missing = sampler.capture(endpoint='FINAL', covers_height=8)
+                safe = p1.safe_sample(missing)
+                self.assertFalse(safe['complete'])
+                self.assertEqual(safe['nodes'][0]['generation'], {'pid':100,'start_ticks':17})
+                self.assertEqual(safe['nodes'][0]['missing_reason'], 'PROCESS_UNAVAILABLE')
+                self.assertIsNone(safe['nodes'][0]['metrics'])
+                self.assertIsNone(safe['processes'][0]['counters'])
+                late = sampler.capture(endpoint='FINAL', covers_height=9)
+                self.assertFalse(late['complete'])
+                self.assertTrue(all(row['missing_reason'] == 'HEIGHT_NOT_COVERED' for row in late['nodes']))
 
     def test_result_and_attempt_exports_never_copy_private_nested_maps(self):
         forbidden = 'private pair mapping sentinel'
@@ -198,6 +288,35 @@ class HarnessTests(unittest.TestCase):
             corpus['quorum'] = 6; p1.write(corpus_path/'corpus.json', corpus, replace=True)
             with self.assertRaises(p1.Refused):
                 p1.load_corpus(run, corpus_path, 3)
+
+    def test_1000_corpus_rows_and_complete_projection_survive(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); (root/'engine-genesis.json').write_bytes(b'public synthetic genesis')
+            directory = root/'corpus'; directory.mkdir()
+            entries = []
+            for index in range(1001):
+                path = directory/f'entry-{index:02}.bin'; path.write_bytes(b'public synthetic entry')
+                entries.append(dict(file=path.name, sample='warmup' if index == 0 else 'measured',
+                    tx_id_hex=f'{index:064x}', native_bytes=path.stat().st_size, sha256=p1.sha(path)))
+            corpus = dict(schema='cec-p1-receipt-corpus-v1', status='PASS', run_id='r', manifest_sha256='a'*64,
+                genesis_sha256=p1.sha(root/'engine-genesis.json'), validators=9, quorum=7, measured_count=1000, entries=entries)
+            p1.write(directory/'corpus.json', corpus)
+            run = types.SimpleNamespace(path=root, manifest={'run_id':'r'}, manifest_hash='a'*64)
+            loaded = p1.load_corpus(run, directory, 1000)
+            attempts = [dict(sample='measured', tx_id_hex=row['tx_id_hex'], admitted=True,
+                offered=True, checkpoint_height=2, outcome='CHECKPOINTED') for row in loaded['entries'][1:]]
+            projected = [p1.safe_attempt(row) for row in attempts]
+            self.assertEqual(len(projected), 1000)
+            self.assertEqual(len({row['tx_id_hex'] for row in projected}), 1000)
+            self.assertTrue(all(row['outcome'] == 'CHECKPOINTED' for row in projected))
+            p1.write(root/'projected.json', projected)
+            self.assertEqual(len(p1.read(root/'projected.json')), 1000)
+            corpus['entries'].append(dict(entries[-1]))
+            p1.write(directory/'corpus.json', corpus, replace=True)
+            with self.assertRaisesRegex(p1.Refused, 'CORPUS_COUNT'):
+                p1.load_corpus(run, directory, 1000)
+            with self.assertRaisesRegex(p1.Refused, 'CORPUS_COUNT_BOUND'):
+                p1.load_corpus(run, directory, 1001)
 
     def test_native_config_recheck_timer_and_proxy_fences(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -306,6 +425,11 @@ class HarnessTests(unittest.TestCase):
             def observed(_lab, _run, selected, *_):
                 return {tx:(4 if tx == ids[2] else 6) for tx in selected}
             sampler = Mock(errors=0)
+            endpoint_order = []
+            def endpoint(**options):
+                endpoint_order.append(options['endpoint'])
+                return dict(complete=True, metrics_started_ns=1, metrics_finished_ns=2)
+            sampler.capture.side_effect = endpoint
             sampler.__enter__ = Mock(return_value=sampler); sampler.__exit__ = Mock(return_value=False)
             run = types.SimpleNamespace(manifest={'validators':[{'engine_rpc':'synthetic loopback'}]})
             blocks = [dict(initial_anchor=True, transactions=0, encoded_transaction_bytes=0),
@@ -316,7 +440,7 @@ class HarnessTests(unittest.TestCase):
                     patch.object(p1, 'initial_census', return_value=census), \
                     patch.object(p1, 'rpc', return_value={'sync_info':{'latest_block_height':'5'}}), \
                     patch.object(p1, 'durable_sizes', return_value=[]), \
-                    patch.object(p1, 'native_blocks', return_value=(blocks, 6)):
+                    patch.object(p1, 'native_blocks', side_effect=lambda *_:(endpoint_order.append('BLOCKS') or blocks, 6)):
                 result = p1.measure(None, run, {'entries':rows}, directory, directory, 1, 120)
             self.assertEqual(result['planned'], 3)
             self.assertEqual(result['attempted'], 3)
@@ -327,6 +451,9 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(result['initial_unknown'], 1)
             self.assertNotEqual(result['checkpointed'], result['planned'])
             self.assertEqual(result['native_transactions'], 3)
+            self.assertEqual(endpoint_order, ['STARTUP', 'PRE_OFFER', 'BLOCKS', 'FINAL'])
+            self.assertEqual(sampler.capture.call_args.kwargs, {'endpoint':'FINAL','covers_height':6})
+            self.assertTrue(result['final_metrics_available'])
             self.assertAlmostEqual(result['rate_checkpointed_per_second'], 1_000_000_000/result['interval_ns'])
             attempts = p1.read(directory/'attempts.json')
             self.assertEqual([row['outcome'] for row in attempts],
@@ -363,6 +490,7 @@ class HarnessTests(unittest.TestCase):
             def shutdown(self, wait):
                 self.assert_wait = wait; self.shutdown_called = True
         sampler = Mock(errors=0, started_ns=clock.now)
+        sampler.capture.return_value = dict(complete=True, metrics_started_ns=1, metrics_finished_ns=2)
         sampler.__enter__ = Mock(return_value=sampler)
         def close(*_):
             clock.now += 2_000_000_000
@@ -799,11 +927,13 @@ class RecheckProbeTests(unittest.TestCase):
 
     def test_measurement_and_resource_functions_remain_exactly_bound(self):
         source = (ROOT/'scripts/cec-p1-native.py').read_text()
-        expected = dict(make_plan='de4e2587df8c5dcc6aa610d71c2faf375a41b4294e7c375c6a88ff832d2464c8',
-            validate_plan='0bf74a72cada1d911e5b5bd50b14d7351bf47c94a1caf612772427cabb778813',
+        # Prospective NSR capacity and endpoint bindings. Historical P1 binaries
+        # and their recorded hashes remain unchanged in the artifact store.
+        expected = dict(make_plan='4f304c1fdb2e98cfc52b49db8e11564eba48e6447e79077fa6c4fa4c8a995f96',
+            validate_plan='d428a416fa0d19c09146d03bfcd6bde31d65508635b24f3c2d04c093de4ed6e2',
             submit='ee2d285194a8a38a877f5272c8bfb0fbf725b2043a0642394d8d2f3910936827',
-            Sampler='d6a3be8c9af0ddaa2fafa9b8a454fa8ae30baa9e061632e9a5842588219795cd',
-            measure='379d9d145d12bd16f09d5c9eceac5fbc12debbab5fceb04f6db7776563faa7a4')
+            Sampler='44f3fef596b8dedec1b7ac703268c3b2d4c4630be17997a7a3e21ef13c1be28a',
+            measure='b3f1ac9dba12008bf354e52635f9428cb5ea17fe35c9cd8721afc17c63f5daf5')
         nodes = {n.name:n for n in ast.parse(source).body if isinstance(n,(ast.FunctionDef,ast.ClassDef))}
         self.assertEqual({name:p1.hashlib.sha256(ast.get_source_segment(source,nodes[name]).encode()).hexdigest()
             for name in expected},expected)

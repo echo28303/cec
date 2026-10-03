@@ -236,6 +236,43 @@ pub(super) struct Delivery {
     pub persisted_ns: u64,
 }
 
+pub(super) fn deliver_nsr_event(
+    sender: &SyncSender<Delivery>,
+    cancelled: &AtomicBool,
+    mut delivery: Delivery,
+    maximum_wait: Duration,
+) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        match sender.try_send(delivery) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(Failure("REDUCER_QUEUE_DISCONNECTED"));
+            }
+            Err(TrySendError::Full(returned)) => {
+                delivery = returned;
+                require(!cancelled.load(Ordering::SeqCst), "ROLE_CANCELLED")?;
+                let remaining = maximum_wait.saturating_sub(started.elapsed());
+                require(!remaining.is_zero(), "REDUCER_QUEUE_FULL_DEADLINE")?;
+                thread::sleep(Duration::from_millis(1).min(remaining));
+            }
+        }
+    }
+}
+
+pub(super) fn checked_journal_bytes(
+    current: usize,
+    incoming: usize,
+    maximum: usize,
+) -> Result<usize> {
+    require(incoming <= MAX_RECORD, "ROLE_JOURNAL_LIMIT")?;
+    let next = current
+        .checked_add(incoming)
+        .ok_or(Failure("ROLE_JOURNAL_LIMIT"))?;
+    require(next <= maximum, "ROLE_JOURNAL_LIMIT")?;
+    Ok(next)
+}
+
 pub(super) struct Journal<'a> {
     file: File,
     role: Role,
@@ -267,7 +304,7 @@ impl<'a> Journal<'a> {
         max_bytes: usize,
     ) -> Result<Self> {
         require(
-            matches!(max_bytes, MAX_JOURNAL | MAX_V3_JOURNAL),
+            matches!(max_bytes, MAX_JOURNAL | MAX_V3_JOURNAL | MAX_NSR_JOURNAL),
             "ROLE_JOURNAL_LIMIT",
         )?;
         let file = checked(
@@ -309,14 +346,11 @@ impl<'a> Journal<'a> {
         };
         let mut raw = checked(serde_json::to_vec(&record), "ROLE_JOURNAL_ENCODING")?;
         raw.push(b'\n');
-        self.bytes = self
-            .bytes
+        let previous = self.bytes;
+        self.bytes = previous
             .checked_add(raw.len())
             .ok_or(Failure("ROLE_JOURNAL_LIMIT"))?;
-        require(
-            raw.len() <= MAX_RECORD && self.bytes <= self.max_bytes,
-            "ROLE_JOURNAL_LIMIT",
-        )?;
+        checked_journal_bytes(previous, raw.len(), self.max_bytes)?;
         checked(self.file.write_all(&raw), "ROLE_JOURNAL_IO")?;
         checked(self.file.sync_all(), "ROLE_JOURNAL_IO")?;
         Ok(record)
@@ -330,14 +364,28 @@ impl<'a> Journal<'a> {
     pub fn emit_recorded(&mut self, event: Event) -> Result<u64> {
         let record = self.append(event)?;
         let recorded_ns = record.recorded_ns;
-        match self.sender.try_send(Delivery {
+        let delivery = Delivery {
             record,
             persisted_ns: ns(self.origin),
-        }) {
+        };
+        let result = if self.max_bytes == MAX_NSR_JOURNAL {
+            deliver_nsr_event(
+                &self.sender,
+                self.cancelled,
+                delivery,
+                NSR_EVENT_DELIVERY_WAIT,
+            )
+        } else {
+            // Historical v1-v4 operational behavior remains unchanged.
+            self.sender
+                .try_send(delivery)
+                .map_err(|_| Failure("REDUCER_QUEUE_UNAVAILABLE"))
+        };
+        match result {
             Ok(()) => Ok(recorded_ns),
-            Err(_) => {
+            Err(error) => {
                 self.cancelled.store(true, Ordering::SeqCst);
-                Err(Failure("REDUCER_QUEUE_UNAVAILABLE"))
+                Err(error)
             }
         }
     }
@@ -362,7 +410,13 @@ pub(super) fn role_run(
 ) -> Result<()> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut journal)));
     match result {
-        Ok(Ok(())) => journal.emit(Event::Complete),
+        Ok(Ok(())) => match journal.emit(Event::Complete) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                journal.failure(error);
+                Err(error)
+            }
+        },
         Ok(Err(error)) => {
             journal.failure(error);
             Err(error)
@@ -624,7 +678,7 @@ impl Reducer {
     ) -> Result<Self> {
         let mut value = Self::base(window, plan.kind)?;
         require(
-            clock_bridge.is_some() == (plan.is_v3() || plan.is_w08()),
+            clock_bridge.is_some() == (plan.shared_recipient() || plan.is_w08()),
             "CLOCK_BRIDGE_VERSION",
         )?;
         if let Some(bridge) = &clock_bridge {
@@ -638,6 +692,15 @@ impl Reducer {
         value.run_manifest_sha256 = run.plan.run_manifest_sha256.clone();
         value.plan_sha256 = plan_hash.into();
         value.mode = mode_name(run.genesis.ledger().descriptor().mode());
+        if plan.is_nsr() {
+            value.bounds["issuer_workers"] = json!(plan.issuer_workers);
+            value.bounds["preparation_workers"] = json!(plan.preparation_workers);
+            value.bounds["preparation_deadline_seconds"] = json!(plan.preparation_deadline_seconds);
+            value.bounds["trace_snapshot_interval_ns"] = json!(1_000_000_000u64);
+            value.bounds["transition_durability"] = json!(
+                "per-event synchronous role journals; bounded summary snapshots plus final trace"
+            );
+        }
         value.bounds["artifact_timeout_ms"] = json!(run.plan.artifact_timeout_ms);
         value.bounds["initial_shared_history"] = json!({"height":initial.height(),"verified_ns":initial.verified_ns,
             "state_hash_hex":hex::encode(initial.replay.ledger().state_hash()),"native_tip_hex":hex::encode(initial.replay.native_tip())});
@@ -652,6 +715,7 @@ impl Reducer {
             2 => json!(sha(include_bytes!("plan-v2.schema.json"))),
             3 => json!(sha(include_bytes!("plan-v3.schema.json"))),
             4 => json!(sha(include_bytes!("plan-v4.schema.json"))),
+            5 => json!(sha(include_bytes!("plan-v5.schema.json"))),
             _ => return Err(Failure("CONCURRENT_PLAN_VERSION")),
         };
         if plan.is_w08() {
@@ -661,7 +725,7 @@ impl Reducer {
         Ok(value)
     }
     pub(super) fn base(window: Window, kind: Kind) -> Result<Self> {
-        let initial_v3_census = (window.version == 3).then(|| {
+        let initial_v3_census = (matches!(window.version, 3 | 5)).then(|| {
             json!({
                 "assigned_indices":(1..=window.count).collect::<Vec<_>>(),
                 "scheduler_rejected":[],
@@ -678,6 +742,7 @@ impl Reducer {
                 2 => "cec-concurrent-load-trace-v2",
                 3 => "cec-concurrent-load-trace-v3",
                 4 => "cec-concurrent-load-trace-v4",
+                5 => "cec-concurrent-load-trace-v5",
                 _ => return Err(Failure("CONCURRENT_PLAN_VERSION")),
             },
             state: "RUNNING",
@@ -688,14 +753,14 @@ impl Reducer {
             kind,
             plan_sha256: String::new(),
             provenance: Value::Null,
-            bounds: json!({"calibration_only":window.calibration,"measured_actions":window.count,"spacing_ns":window.spacing_ns,"per_action_limit_ns":ACTION_NS,
+            bounds: json!({"calibration_only":window.calibration,"measured_actions":window.count,"spacing_ns":window.spacing_ns,"per_action_limit_ns":window.action_limit_ns,
                 "drain_limit_ns":window.drain_ns,"issuer_census_grace_ns":if window.calibration {0} else {ISSUER_CENSUS_NS},
                 "issuer_census_deadline_ns":window.census_deadline()?,"observer_roles":2,"issuer_roles":1,"arrival_roles":1,"reducer_roles":1,
                 "rayon_threads":2,"history_helpers_from_history_role":1,"native_helper_go_threads":2,
                 "whole_descendant_cpu_enforcement":"external root supervisor required; logical role counts are not CPU quotas",
-                "max_polls_per_action":120,"max_history_polls":240,"artifact_poll_interval_ms":1000,"history_poll_interval_ms":1000,"max_retained_snapshots":2,
+                "max_polls_per_action":if window.version == 5 {window.action_limit_ns/1_000_000_000} else {120},"max_history_polls":if window.version == 5 {(window.stop-window.start)/1_000_000_000+1} else {240},"artifact_poll_interval_ms":1000,"history_poll_interval_ms":1000,"max_retained_snapshots":2,
                 "event_queue":EVENT_QUEUE,"arrival_queue":window.count,"observation_queue":window.count+1,
-                "role_journal_max_bytes":if window.version == 3 {MAX_V3_JOURNAL} else {MAX_JOURNAL},"event_max_bytes":MAX_RECORD,"trace_max_bytes":MAX_TRACE,
+                "role_journal_max_bytes":if window.version == 5 {MAX_NSR_JOURNAL} else if window.version == 3 {MAX_V3_JOURNAL} else {MAX_JOURNAL},"event_max_bytes":MAX_RECORD,"trace_max_bytes":if window.version == 5 {MAX_NSR_TRACE} else {MAX_TRACE},
                 "history_max_height":MAX_HEIGHT,"history_max_bytes":MAX_HISTORY,
                 "status_is_finality":false,"capacity_or_steady_state_claim":false}),
             clock_bridge: None,
@@ -916,7 +981,10 @@ impl Reducer {
                 a.add_http(observation, false)?;
             }
             Event::ObservationQueueIntent { index, tx_id_hex } => {
-                let v3 = self.schema == "cec-concurrent-load-trace-v3";
+                let v3 = matches!(
+                    self.schema,
+                    "cec-concurrent-load-trace-v3" | "cec-concurrent-load-trace-v5"
+                );
                 let a = self.action(index)?;
                 require(
                     a.prepared.is_some()
@@ -940,7 +1008,10 @@ impl Reducer {
                 finished_ns,
                 accepted,
             } => {
-                let v3 = self.schema == "cec-concurrent-load-trace-v3";
+                let v3 = matches!(
+                    self.schema,
+                    "cec-concurrent-load-trace-v3" | "cec-concurrent-load-trace-v5"
+                );
                 let a = self.action(index)?;
                 require(
                     a.observation_queue_intent_ns
@@ -962,7 +1033,10 @@ impl Reducer {
                 a.observation_enqueued_tx_id_hex = tx_id_hex;
             }
             Event::ObservationDequeued { index, tx_id_hex } => {
-                let v3 = self.schema == "cec-concurrent-load-trace-v3";
+                let v3 = matches!(
+                    self.schema,
+                    "cec-concurrent-load-trace-v3" | "cec-concurrent-load-trace-v5"
+                );
                 let a = self.action(index)?;
                 require(
                     a.prepared.is_some()
@@ -990,11 +1064,12 @@ impl Reducer {
                 shared_height,
             } => {
                 let population = self.actions.len();
+                let poll_limit = self.bounds["max_polls_per_action"].as_u64().unwrap_or(120);
                 let a = self.action(index)?;
                 require(
                     a.observation_dequeued_ns.is_some()
                         && poll as usize == a.observer_turns.len() + 1
-                        && poll <= 120
+                        && u64::from(poll) <= poll_limit
                         && due_ns <= started_ns
                         && started_ns <= now
                         && (1..=population).contains(&active_actions)
@@ -1058,8 +1133,10 @@ impl Reducer {
                 a.artifacts.insert(kind, value);
             }
             Event::Mark { index, kind, at_ns } => {
-                let require_receipt_evidence = self.schema == "cec-concurrent-load-trace-v3"
-                    && self.mode == "cec"
+                let require_receipt_evidence = matches!(
+                    self.schema,
+                    "cec-concurrent-load-trace-v3" | "cec-concurrent-load-trace-v5"
+                ) && self.mode == "cec"
                     && kind == "native_recipient_verified";
                 require(
                     at_ns <= now
@@ -1115,8 +1192,10 @@ impl Reducer {
                 representative_index,
             } => {
                 require(
-                    self.schema == "cec-concurrent-load-trace-v3"
-                        && (1..=self.actions.len()).contains(&representative_index)
+                    matches!(
+                        self.schema,
+                        "cec-concurrent-load-trace-v3" | "cec-concurrent-load-trace-v5"
+                    ) && (1..=self.actions.len()).contains(&representative_index)
                         && !self.recipient_owners.contains_key(&owner),
                     "RECIPIENT_OWNER_OPEN",
                 )?;
@@ -1562,6 +1641,31 @@ impl Reducer {
         )
     }
 
+    pub(super) fn run_failure(
+        &mut self,
+        phase: &'static str,
+        role: Option<Role>,
+        error: Failure,
+        now: u64,
+    ) {
+        // Fixed stages and static error classes only; no argv, payloads, paths,
+        // addresses, wallet identities or unrestricted debug messages.
+        self.failures
+            .push(json!({"phase":phase,"role":role,"code":error.0,"recorded_ns":now}));
+    }
+
+    pub(super) fn runtime_failure(&self, error: Failure, now: u64) -> Value {
+        let primary = self
+            .failures
+            .iter()
+            .rev()
+            .find(|entry| entry["code"] == error.0 && entry.get("phase").is_some())
+            .cloned()
+            .unwrap_or_else(|| json!({"phase":"runtime","code":error.0}));
+        json!({"schema":"cec-concurrent-runtime-failure-v1","state":"FAIL",
+            "primary":primary,"recorded_ns":now})
+    }
+
     pub fn finish(&mut self, now: u64, error: Option<&'static str>) -> Result<()> {
         self.finished_ns = Some(now);
         if let Some(code) = error {
@@ -1598,7 +1702,12 @@ impl Reducer {
                 }
             }
         }
-        if complete && self.schema == "cec-concurrent-load-trace-v3" {
+        if complete
+            && matches!(
+                self.schema,
+                "cec-concurrent-load-trace-v3" | "cec-concurrent-load-trace-v5"
+            )
+        {
             match self.v3_census() {
                 Ok(census) => self.producer_recipient_census = Some(census),
                 Err(error) => {
@@ -1672,6 +1781,7 @@ impl Reducer {
             "cec-concurrent-load-trace-v2" => "cec-concurrent-load-summary-v2",
             "cec-concurrent-load-trace-v3" => "cec-concurrent-load-summary-v3",
             "cec-concurrent-load-trace-v4" => "cec-concurrent-load-summary-v4",
+            "cec-concurrent-load-trace-v5" => "cec-concurrent-load-summary-v5",
             _ => "cec-concurrent-load-summary-invalid",
         };
         let mut summary = json!({"schema":summary_schema,"state":self.state,"kind":self.kind,
@@ -1702,12 +1812,29 @@ impl Reducer {
                 else {"Bounded independent arrivals with declared count, spacing and drain. PASS means evidence collection completed, not all actions succeeded or a capacity/comparison gate passed. Real-wallet and pre-generated consensus-only classes are distinct; shared observer costs are not CLI primitive timings."}});
         if matches!(
             self.schema,
-            "cec-concurrent-load-trace-v3" | "cec-concurrent-load-trace-v4"
+            "cec-concurrent-load-trace-v3"
+                | "cec-concurrent-load-trace-v4"
+                | "cec-concurrent-load-trace-v5"
         ) {
             summary["producer_recipient_census"] = self
                 .producer_recipient_census
                 .clone()
                 .unwrap_or(Value::Null);
+        }
+        if self.schema == "cec-concurrent-load-trace-v5" {
+            summary["event_delivery"] = json!({
+                "queue_capacity": EVENT_QUEUE,
+                "role_journal_max_bytes": MAX_NSR_JOURNAL,
+                "whole_trace_max_bytes": MAX_NSR_TRACE,
+                "maximum_actions": MAX_NSR_ACTIONS,
+                "maximum_action_deadline_ns": 600_000_000_000_u64,
+                "record_serialized_max_bytes": MAX_RECORD,
+                "queue_serialized_bound_bytes": EVENT_QUEUE * MAX_RECORD,
+                "maximum_wait_ns": NSR_EVENT_DELIVERY_WAIT.as_nanos() as u64,
+                "max_durable_to_reducer_delay_ns": self.journal_deliveries.iter().filter_map(|entry| {
+                    entry["reducer_received_ns"].as_u64()?.checked_sub(entry["persisted_ns"].as_u64()?)
+                }).max(),
+                "scope": "Finite serialized event and journal envelopes; resident allocations are measured separately. Durable-to-reducer delay includes bounded queue and coordinator processing waits. Longer action/drain settings increase retained event volume; ROLE_JOURNAL_LIMIT or CONCURRENT_TRACE_LIMIT remains a collection failure, never payment success."});
         }
         if let Some(release) = &self.w07_release {
             summary["w07_release"] = release.clone();

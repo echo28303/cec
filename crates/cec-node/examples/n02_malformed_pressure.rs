@@ -31,6 +31,8 @@ use std::{
 use tokio::{sync::mpsc, time::Instant};
 
 const PLAN_SCHEMA: &str = "cec-n02-malformed-pressure-plan-v1";
+const NSR_PLAN_SCHEMA: &str = "cec-nsr-peer-pressure-plan-v1";
+const NSR_RESULT_SCHEMA: &str = "cec-nsr-peer-pressure-result-v1";
 const W06_PLAN_SCHEMA: &str = "cec-w06-malformed-pressure-plan-v2";
 const W06_MEASURED_PLAN_SCHEMA: &str = "cec-w06-malformed-pressure-plan-v3";
 const RESULT_SCHEMA: &str = "cec-n02-malformed-pressure-result-v3";
@@ -85,6 +87,10 @@ struct Plan {
     invalid_proof: Option<InvalidProof>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     w06: Option<W06Profile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    semantic_inputs: Option<SemanticInputs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct_duplicate: Option<DirectDuplicate>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -132,6 +138,35 @@ struct InvalidProof {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct PrivateInput {
+    path: String,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SemanticInputs {
+    honest_payment: PrivateInput,
+    // Optional input is a genuine receipt's independently qualified signature
+    // mutation, supplied by the maintained private fixture. No keys are loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invalid_receipt: Option<PrivateInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    valid_duplicate: Option<ValidDuplicate>,
+}
+
+// Public roster is independently bound to the actual generated descriptor by
+// the root producer. This role never imports validator signing keys.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ValidDuplicate {
+    payment: PrivateInput,
+    public_keys_hex: Vec<String>,
+    target_signer_index: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct W06Profile {
     mode: String,
     seed: u64,
@@ -173,6 +208,7 @@ struct ValidatedPlan {
     context: Context,
     scope: &'static str,
     invalid_proof: Option<Vec<u8>>,
+    semantic_packets: Vec<(&'static str, Vec<u8>)>,
 }
 
 #[derive(Debug)]
@@ -305,6 +341,9 @@ struct Outcome {
     sender_offer_elapsed_ns: Option<u64>,
     local_write_flush_elapsed_ns: Option<u64>,
     sender_terminal_elapsed_ns: Option<u64>,
+    response_request_id: Option<[u8; 16]>,
+    response_observation: Option<ResponseObservation>,
+    duplicate_observation: Option<DuplicateObservation>,
 }
 
 struct Accounting<'a> {
@@ -325,6 +364,47 @@ struct PublicOutcome {
     sender_offer_elapsed_ns: Option<u64>,
     local_write_flush_elapsed_ns: Option<u64>,
     sender_terminal_elapsed_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_observation: Option<ResponseObservation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duplicate_observation: Option<DuplicateObservation>,
+}
+
+#[derive(Debug, Serialize)]
+struct DuplicateObservation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_vote_hex: Option<String>,
+    response_type: u8,
+    tx_id_hex: String,
+    signer_index: u32,
+    vote_sha256: String,
+    signature_strictly_verified: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct ResponseObservation {
+    response_type: u8,
+    error_code: u16,
+    semantic_rejected: bool,
+    admission_outcome: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct SemanticCounts {
+    planned: usize,
+    offered: usize,
+    flushed: usize,
+    processed_decoded: usize,
+    semantic_rejected: usize,
+    admission_outcomes: usize,
+    processing_unknown: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct SemanticCase {
+    case: &'static str,
+    #[serde(flatten)]
+    counts: SemanticCounts,
 }
 
 #[derive(Debug, Serialize)]
@@ -361,6 +441,12 @@ struct Report {
     outcomes: Vec<PublicOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     w06: Option<W06Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    semantic_counts: Option<SemanticCounts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    semantic_cases: Option<Vec<SemanticCase>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invalid_receipt_scope: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -623,6 +709,123 @@ fn load_invalid_proof(
     Ok(bytes)
 }
 
+fn semantic_input(value: &PrivateInput, maximum: usize, owner_uid: u32) -> AppResult<Vec<u8>> {
+    let path = Path::new(&value.path);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        || !lower_hex(&value.sha256, 32)
+    {
+        return Err(AppError("NSR_SEMANTIC_INPUT"));
+    }
+    let file = open_bounded(path, maximum as u64, "NSR_SEMANTIC_FILE_POLICY")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| AppError("NSR_SEMANTIC_FILE_POLICY"))?;
+    if metadata.len() == 0
+        || metadata.uid() != owner_uid
+        || metadata.nlink() != 1
+        || metadata.permissions().mode() & 0o077 != 0
+    {
+        return Err(AppError("NSR_SEMANTIC_FILE_POLICY"));
+    }
+    let bytes = read_opened_bounded(file, maximum as u64, "NSR_SEMANTIC_READ")?;
+    if hex::encode(Sha256::digest(&bytes)) != value.sha256 {
+        return Err(AppError("NSR_SEMANTIC_HASH"));
+    }
+    Ok(bytes)
+}
+
+fn load_semantic_packets(
+    plan: &Plan,
+    context: &Context,
+) -> AppResult<Vec<(&'static str, Vec<u8>)>> {
+    let Some(inputs) = &plan.semantic_inputs else {
+        return Ok(Vec::new());
+    };
+    let proof = plan
+        .invalid_proof
+        .as_ref()
+        .ok_or(AppError("NSR_SEMANTIC_PLAN"))?;
+    // Use the same canonical header/anchor parser as the maintained proof input.
+    // This establishes input binding only, not genuine payment validity; the
+    // root qualification and the real receiver establish that separately.
+    let mut payment = load_invalid_proof(
+        &InvalidProof {
+            path: inputs.honest_payment.path.clone(),
+            sha256: inputs.honest_payment.sha256.clone(),
+            accepted_root_hex: proof.accepted_root_hex.clone(),
+            fee_atomic: proof.fee_atomic,
+            attempts: 1,
+            max_inflight: 4,
+        },
+        context,
+        effective_uid()?,
+    )?;
+    if payment.len() > 10_000 {
+        return Err(AppError("NSR_SEMANTIC_INPUT"));
+    }
+    let honest = payment.clone();
+    *payment.last_mut().ok_or(AppError("NSR_SEMANTIC_INPUT"))? ^= 1;
+    let mut body = Vec::new();
+    put_bytes(&mut body, &payment).map_err(|_| AppError("NSR_SEMANTIC_FRAME"))?;
+    let auth = cec_network::fixed::encode(context, 1, *b"NSR-AUTH-0000000", &body, plan.max_frame)
+        .map_err(|_| AppError("NSR_SEMANTIC_FRAME"))?;
+    let mut packets = vec![("invalid_authorization", auth)];
+    if let Some(input) = &inputs.invalid_receipt {
+        let receipt = semantic_input(input, plan.max_frame - 83, effective_uid()?)?;
+        let packet =
+            cec_network::fixed::encode(context, 5, *b"NSR-RCPT-0000000", &receipt, plan.max_frame)
+                .map_err(|_| AppError("NSR_SEMANTIC_FRAME"))?;
+        packets.push(("invalid_receipt", packet));
+    }
+    if let Some(duplicate) = &inputs.valid_duplicate {
+        duplicate_roster(duplicate)?;
+        // Use a distinct fresh payment; the auth mutation source is already
+        // offered during HTTP warmup. This duplicate is a peer signing probe;
+        // the independent cold honest probe uses HTTP admission observations.
+        let raw = load_invalid_proof(
+            &InvalidProof {
+                path: duplicate.payment.path.clone(),
+                sha256: duplicate.payment.sha256.clone(),
+                accepted_root_hex: proof.accepted_root_hex.clone(),
+                fee_atomic: proof.fee_atomic,
+                attempts: 1,
+                max_inflight: 4,
+            },
+            context,
+            effective_uid()?,
+        )?;
+        if raw.len() > 10_000 || raw == honest {
+            return Err(AppError("NSR_DUPLICATE_INPUT"));
+        }
+        let mut body = Vec::new();
+        put_bytes(&mut body, &raw).map_err(|_| AppError("NSR_SEMANTIC_FRAME"))?;
+        for (case, correlation) in [
+            ("valid_duplicate_first", *b"NSR-DUP1-0000000"),
+            ("valid_duplicate_repeat", *b"NSR-DUP2-0000000"),
+        ] {
+            let frame = cec_network::fixed::encode(context, 1, correlation, &body, plan.max_frame)
+                .map_err(|_| AppError("NSR_SEMANTIC_FRAME"))?;
+            packets.push((case, frame));
+        }
+    }
+    Ok(packets)
+}
+
+fn duplicate_roster(input: &ValidDuplicate) -> AppResult<cec_core::certificate::Roster> {
+    if input.public_keys_hex.len() != 9 || input.target_signer_index >= 9 {
+        return Err(AppError("NSR_DUPLICATE_ROSTER"));
+    }
+    let keys = input
+        .public_keys_hex
+        .iter()
+        .map(|key| decode_id(key).map_err(|_| AppError("NSR_DUPLICATE_ROSTER")))
+        .collect::<AppResult<Vec<_>>>()?;
+    cec_core::certificate::Roster::from_keys(&keys).map_err(|_| AppError("NSR_DUPLICATE_ROSTER"))
+}
+
 fn valid_run_id(value: &str) -> bool {
     lower_hex(value, 16)
 }
@@ -709,18 +912,191 @@ fn validate_address(
     }
 }
 
+const NSR_DUPLICATE_PLAN_SCHEMA: &str = "cec-nsr-peer-duplicate-single-plan-v1";
+const NSR_DUPLICATE_RESULT_SCHEMA: &str = "cec-nsr-peer-duplicate-single-result-v1";
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum DuplicatePhase {
+    First,
+    Repeat,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DirectDuplicate {
+    phase: DuplicatePhase,
+    input: ValidDuplicate,
+    accepted_root_hex: String,
+    fee_atomic: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_response: Option<PrivateInput>,
+}
+fn direct_first_vote(
+    plan: &Plan,
+    input: &DirectDuplicate,
+    context: &Context,
+    tx: [u8; 32],
+) -> AppResult<Vec<u8>> {
+    let reference = input
+        .first_response
+        .as_ref()
+        .ok_or(AppError("NSR_DIRECT_FIRST_REFERENCE"))?;
+    let bytes = semantic_input(reference, MAX_OUTPUT_BYTES, effective_uid()?)?;
+    let result: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| AppError("NSR_DIRECT_FIRST_RESULT"))?;
+    let rows = result["outcomes"]
+        .as_array()
+        .ok_or(AppError("NSR_DIRECT_FIRST_RESULT"))?;
+    if result["schema"] != NSR_DUPLICATE_RESULT_SCHEMA
+        || result["run_id"] != plan.run_id
+        || result["sender_peer_id"] != plan.sender_peer_id
+        || result["target_peer_id"] != plan.target_peer_id
+        || result["status"] != "completed"
+        || rows.len() != 1
+        || result["counts"]["planned"] != 1
+        || result["counts"]["offered"] != 1
+        || result["counts"]["written"] != 1
+        || result["counts"]["completed"] != 1
+        || rows[0]["case"] != "valid_duplicate_first"
+        || rows[0]["offered"] != true
+        || rows[0]["written"] != true
+        || rows[0]["terminal"] != "completed"
+    {
+        return Err(AppError("NSR_DIRECT_FIRST_RESULT"));
+    }
+    let observed = &rows[0]["duplicate_observation"];
+    let encoded = observed["raw_vote_hex"]
+        .as_str()
+        .filter(|value| lower_hex(value, cec_core::certificate::Vote::SIZE))
+        .ok_or(AppError("NSR_DIRECT_FIRST_VOTE"))?;
+    let raw = hex::decode(encoded).map_err(|_| AppError("NSR_DIRECT_FIRST_VOTE"))?;
+    let vote =
+        cec_core::certificate::Vote::decode(&raw).map_err(|_| AppError("NSR_DIRECT_FIRST_VOTE"))?;
+    if vote.phase != cec_core::wire::Phase::Reserve
+        || vote.tx != tx
+        || vote.signer != input.input.target_signer_index
+        || observed["vote_sha256"] != hex::encode(Sha256::digest(&raw))
+    {
+        return Err(AppError("NSR_DIRECT_FIRST_VOTE"));
+    }
+    duplicate_roster(&input.input)?
+        .verify_vote(context, &vote)
+        .map_err(|_| AppError("NSR_DIRECT_FIRST_SIGNATURE"))?;
+    Ok(raw)
+}
+fn validate_direct_duplicate(plan: Plan, snapshot: NamespaceSnapshot) -> AppResult<ValidatedPlan> {
+    let input = plan
+        .direct_duplicate
+        .as_ref()
+        .ok_or(AppError("NSR_DIRECT_PLAN"))?;
+    if plan.role != ROLE
+        || !valid_run_id(&plan.run_id)
+        || plan.max_frame != 65536
+        || plan.request_timeout_ms != 15000
+        || plan.overall_deadline_ms != 30000
+        || plan.drain_timeout_ms != 1000
+        || !plan.named_cases.is_empty()
+        || plan.incomplete_prefix.count != 0
+        || plan.incomplete_prefix.hold_ms != 0
+        || plan.incomplete_prefix.rounds != 0
+        || plan.invalid_proof.is_some()
+        || plan.w06.is_some()
+        || plan.semantic_inputs.is_some()
+        || (input.phase == DuplicatePhase::First) != input.first_response.is_none()
+    {
+        return Err(AppError("NSR_DIRECT_PLAN"));
+    }
+    let sender = plan
+        .sender_peer_id
+        .parse::<PeerId>()
+        .map_err(|_| AppError("SENDER_PEER_ID"))?;
+    let target = plan
+        .target_peer_id
+        .parse::<PeerId>()
+        .map_err(|_| AppError("TARGET_PEER_ID"))?;
+    if sender == target {
+        return Err(AppError("PEER_ID_COLLISION"));
+    }
+    let (address, scope) = validate_address(&plan.target, snapshot)?;
+    let context = Context {
+        network: decode_id(&plan.context.network_hex)?,
+        config: decode_id(&plan.context.config_hex)?,
+        profile: decode_id(&plan.context.profile_hex)?,
+    };
+    duplicate_roster(&input.input)?;
+    let payment = load_invalid_proof(
+        &InvalidProof {
+            path: input.input.payment.path.clone(),
+            sha256: input.input.payment.sha256.clone(),
+            accepted_root_hex: input.accepted_root_hex.clone(),
+            fee_atomic: input.fee_atomic,
+            attempts: 1,
+            max_inflight: 4,
+        },
+        &context,
+        effective_uid()?,
+    )?;
+    if payment.len() > 10000 {
+        return Err(AppError("NSR_DIRECT_PAYMENT_BOUND"));
+    }
+    if input.phase == DuplicatePhase::Repeat {
+        direct_first_vote(&plan, input, &context, cec_crypto::transaction_id(&payment))?;
+    }
+    let (case, correlation) = if input.phase == DuplicatePhase::First {
+        ("valid_duplicate_first", *b"NSR-DUP1-0000000")
+    } else {
+        ("valid_duplicate_repeat", *b"NSR-DUP2-0000000")
+    };
+    let mut body = Vec::new();
+    put_bytes(&mut body, &payment).map_err(|_| AppError("NSR_DIRECT_FRAME"))?;
+    let frame = cec_network::fixed::encode(&context, 1, correlation, &body, 65536)
+        .map_err(|_| AppError("NSR_DIRECT_FRAME"))?;
+    Ok(ValidatedPlan {
+        source: plan,
+        sender,
+        target,
+        address,
+        context,
+        scope,
+        invalid_proof: None,
+        semantic_packets: vec![(case, frame)],
+    })
+}
+
 fn validate_plan(plan: Plan, snapshot: NamespaceSnapshot) -> AppResult<ValidatedPlan> {
+    if plan.schema == NSR_DUPLICATE_PLAN_SCHEMA {
+        return validate_direct_duplicate(plan, snapshot);
+    }
+    if plan.direct_duplicate.is_some() {
+        return Err(AppError("NSR_DIRECT_PLAN"));
+    }
+    let nsr = plan.schema == NSR_PLAN_SCHEMA;
     let w06 = matches!(
         plan.schema.as_str(),
         W06_PLAN_SCHEMA | W06_MEASURED_PLAN_SCHEMA
     );
     if !matches!(
         plan.schema.as_str(),
-        PLAN_SCHEMA | W06_PLAN_SCHEMA | W06_MEASURED_PLAN_SCHEMA
+        PLAN_SCHEMA | NSR_PLAN_SCHEMA | W06_PLAN_SCHEMA | W06_MEASURED_PLAN_SCHEMA
     ) || plan.role != ROLE
         || !valid_run_id(&plan.run_id)
     {
         return Err(AppError("PLAN_IDENTITY"));
+    }
+    if nsr {
+        if plan.max_frame != 65_536
+            || plan.w06.is_some()
+            || plan.semantic_inputs.is_none()
+            || plan.incomplete_prefix.count > 2
+            || plan.incomplete_prefix.rounds != 64
+            || plan
+                .invalid_proof
+                .as_ref()
+                .is_none_or(|proof| proof.attempts != 16 || proof.max_inflight != 4)
+        {
+            return Err(AppError("NSR_SEMANTIC_PLAN"));
+        }
+    } else if plan.semantic_inputs.is_some() {
+        return Err(AppError("NSR_SEMANTIC_PLAN"));
     }
     if plan.named_cases != CASES.map(String::from) {
         return Err(AppError("PLAN_CASES"));
@@ -781,6 +1157,10 @@ fn validate_plan(plan: Plan, snapshot: NamespaceSnapshot) -> AppResult<Validated
         .invalid_proof
         .as_ref()
         .map_or(0, |proof| proof.attempts);
+    let semantic_count = plan.semantic_inputs.as_ref().map_or(0, |inputs| {
+        1 + usize::from(inputs.invalid_receipt.is_some())
+            + 2 * usize::from(inputs.valid_duplicate.is_some())
+    });
     let minimum_deadline = if w06 {
         plan.w06
             .as_ref()
@@ -792,8 +1172,14 @@ fn validate_plan(plan: Plan, snapshot: NamespaceSnapshot) -> AppResult<Validated
     } else {
         plan.request_timeout_ms
             .checked_mul(
-                u64::try_from(CASES.len() + plan.incomplete_prefix.rounds + proof_attempts + 1)
-                    .map_err(|_| AppError("PLAN_BOUNDS"))?,
+                u64::try_from(
+                    CASES.len()
+                        + plan.incomplete_prefix.rounds
+                        + proof_attempts
+                        + semantic_count
+                        + 1,
+                )
+                .map_err(|_| AppError("PLAN_BOUNDS"))?,
             )
             .and_then(|value| value.checked_add(plan.drain_timeout_ms))
             .ok_or(AppError("PLAN_BOUNDS"))?
@@ -820,11 +1206,15 @@ fn validate_plan(plan: Plan, snapshot: NamespaceSnapshot) -> AppResult<Validated
     };
     let invalid_proof = match (&plan.target, &plan.invalid_proof) {
         (Target::LoopbackFixture { .. }, None) => None,
+        (Target::LoopbackFixture { .. }, Some(value)) if nsr => {
+            Some(load_invalid_proof(value, &context, effective_uid()?)?)
+        }
         (Target::IsolatedCecLabV1 { .. }, Some(value)) => {
             Some(load_invalid_proof(value, &context, effective_uid()?)?)
         }
         _ => return Err(AppError("INVALID_PROOF_PLAN")),
     };
+    let semantic_packets = load_semantic_packets(&plan, &context)?;
     Ok(ValidatedPlan {
         source: plan,
         sender,
@@ -833,6 +1223,7 @@ fn validate_plan(plan: Plan, snapshot: NamespaceSnapshot) -> AppResult<Validated
         context,
         scope,
         invalid_proof,
+        semantic_packets,
     })
 }
 
@@ -1093,6 +1484,26 @@ fn build_swarm(
 }
 
 fn planned_outcomes(plan: &ValidatedPlan) -> Vec<Outcome> {
+    if plan.source.schema == NSR_DUPLICATE_PLAN_SCHEMA {
+        return plan
+            .semantic_packets
+            .iter()
+            .map(|(case, _)| Outcome {
+                request_identity: format!("semantic:{case}"),
+                case: (*case).into(),
+                offered: false,
+                written: false,
+                terminal: None,
+                code: None,
+                sender_offer_elapsed_ns: None,
+                local_write_flush_elapsed_ns: None,
+                sender_terminal_elapsed_ns: None,
+                response_request_id: None,
+                response_observation: None,
+                duplicate_observation: None,
+            })
+            .collect();
+    }
     if let Some(profile) = &plan.source.w06 {
         let count = w06_shape(&plan.source.schema, profile)
             .map(|(count, _)| count)
@@ -1115,6 +1526,9 @@ fn planned_outcomes(plan: &ValidatedPlan) -> Vec<Outcome> {
                 sender_offer_elapsed_ns: None,
                 local_write_flush_elapsed_ns: None,
                 sender_terminal_elapsed_ns: None,
+                response_request_id: None,
+                response_observation: None,
+                duplicate_observation: None,
             })
         })
         .collect();
@@ -1131,6 +1545,9 @@ fn planned_outcomes(plan: &ValidatedPlan) -> Vec<Outcome> {
             sender_offer_elapsed_ns: None,
             local_write_flush_elapsed_ns: None,
             sender_terminal_elapsed_ns: None,
+            response_request_id: None,
+            response_observation: None,
+            duplicate_observation: None,
         })
         .collect::<Vec<_>>();
     if let Some(proof) = plan.source.invalid_proof.as_ref() {
@@ -1144,8 +1561,25 @@ fn planned_outcomes(plan: &ValidatedPlan) -> Vec<Outcome> {
             sender_offer_elapsed_ns: None,
             local_write_flush_elapsed_ns: None,
             sender_terminal_elapsed_ns: None,
+            response_request_id: None,
+            response_observation: None,
+            duplicate_observation: None,
         }));
     }
+    outcomes.extend(plan.semantic_packets.iter().map(|(case, _)| Outcome {
+        request_identity: format!("semantic:{case}"),
+        case: (*case).to_owned(),
+        offered: false,
+        written: false,
+        terminal: None,
+        code: None,
+        sender_offer_elapsed_ns: None,
+        local_write_flush_elapsed_ns: None,
+        sender_terminal_elapsed_ns: None,
+        response_request_id: None,
+        response_observation: None,
+        duplicate_observation: None,
+    }));
     outcomes.extend(
         (0..plan.source.incomplete_prefix.count * plan.source.incomplete_prefix.rounds).map(
             |index| Outcome {
@@ -1158,6 +1592,9 @@ fn planned_outcomes(plan: &ValidatedPlan) -> Vec<Outcome> {
                 sender_offer_elapsed_ns: None,
                 local_write_flush_elapsed_ns: None,
                 sender_terminal_elapsed_ns: None,
+                response_request_id: None,
+                response_observation: None,
+                duplicate_observation: None,
             },
         ),
     );
@@ -1225,6 +1662,123 @@ fn failure_class(error: request_response::OutboundFailure) -> (Terminal, &'stati
     }
 }
 
+fn duplicate_response(
+    bytes: &[u8],
+    context: &Context,
+    maximum: usize,
+    correlation: Option<[u8; 16]>,
+    input: &ValidDuplicate,
+    expected_tx: [u8; 32],
+    first_hash: Option<&str>,
+) -> AppResult<DuplicateObservation> {
+    let frame =
+        Frame::decode(bytes, context, maximum).map_err(|_| AppError("NSR_RESPONSE_FRAME"))?;
+    if Some(frame.request_id) != correlation {
+        return Err(AppError("NSR_RESPONSE_CORRELATION"));
+    }
+    // BUSY/AlreadyCheckpointed never satisfy finite duplicate idempotence.
+    if frame.message_type != 2 {
+        return Err(AppError("NSR_DUPLICATE_RESPONSE_TYPE"));
+    }
+    let vote = cec_core::certificate::Vote::decode(frame.body)
+        .map_err(|_| AppError("NSR_DUPLICATE_VOTE"))?;
+    if vote.tx != expected_tx
+        || vote.phase != cec_core::wire::Phase::Reserve
+        || vote.signer != input.target_signer_index
+    {
+        return Err(AppError("NSR_DUPLICATE_VOTE"));
+    }
+    duplicate_roster(input)?
+        .verify_vote(context, &vote)
+        .map_err(|_| AppError("NSR_DUPLICATE_SIGNATURE"))?;
+    let pin = hex::encode(Sha256::digest(frame.body));
+    if first_hash.is_some_and(|first| first != pin) {
+        return Err(AppError("NSR_DUPLICATE_VOTE_CHANGED"));
+    }
+    Ok(DuplicateObservation {
+        raw_vote_hex: None,
+        response_type: 2,
+        tx_id_hex: hex::encode(vote.tx),
+        signer_index: vote.signer,
+        vote_sha256: pin,
+        signature_strictly_verified: true,
+    })
+}
+
+fn semantic_expected(case: &str) -> Option<cec_api::Code> {
+    match case {
+        "invalid_proof" => Some(cec_api::Code::InvalidProof),
+        "invalid_authorization" => Some(cec_api::Code::InvalidAuthorization),
+        "invalid_receipt" => Some(cec_api::Code::InvalidCertificate),
+        _ => None,
+    }
+}
+
+fn semantic_response(
+    bytes: &[u8],
+    context: &Context,
+    maximum: usize,
+    correlation: Option<[u8; 16]>,
+    case: &str,
+) -> AppResult<(&'static str, ResponseObservation)> {
+    let expected = semantic_expected(case).ok_or(AppError("NSR_UNEXPECTED_RESPONSE"))?;
+    let frame =
+        Frame::decode(bytes, context, maximum).map_err(|_| AppError("NSR_RESPONSE_FRAME"))?;
+    if Some(frame.request_id) != correlation {
+        return Err(AppError("NSR_RESPONSE_CORRELATION"));
+    }
+    if frame.message_type != 10 || frame.body.len() != 2 {
+        return Err(AppError("NSR_RESPONSE_TYPE"));
+    }
+    let code = cec_api::Code::try_from(u16::from_le_bytes([frame.body[0], frame.body[1]]))
+        .map_err(|_| AppError("NSR_RESPONSE_CODE"))?;
+    let rejected = code == expected;
+    let admission = matches!(
+        code,
+        cec_api::Code::Busy
+            | cec_api::Code::NotReady
+            | cec_api::Code::Unavailable
+            | cec_api::Code::FastPathDisabled
+    );
+    let label = if rejected {
+        match expected {
+            cec_api::Code::InvalidProof => "INVALID_PROOF",
+            cec_api::Code::InvalidAuthorization => "INVALID_AUTHORIZATION",
+            _ => "INVALID_CERTIFICATE",
+        }
+    } else if admission {
+        "ADMISSION_OUTCOME"
+    } else {
+        "DECODED_OTHER_ERROR"
+    };
+    Ok((
+        label,
+        ResponseObservation {
+            response_type: 10,
+            error_code: code as u16,
+            semantic_rejected: rejected,
+            admission_outcome: admission,
+        },
+    ))
+}
+
+fn semantic_census<'a>(rows: impl Iterator<Item = &'a PublicOutcome>) -> SemanticCounts {
+    let mut counts = SemanticCounts::default();
+    for row in rows {
+        counts.planned += 1;
+        counts.offered += usize::from(row.offered);
+        counts.flushed += usize::from(row.written);
+        if let Some(observed) = row.response_observation {
+            counts.processed_decoded += 1;
+            counts.semantic_rejected += usize::from(observed.semantic_rejected);
+            counts.admission_outcomes += usize::from(observed.admission_outcome);
+        } else {
+            counts.processing_unknown += 1;
+        }
+    }
+    counts
+}
+
 fn handle_swarm_event(
     event: SwarmEvent<request_response::Event<RawRequest, Vec<u8>>>,
     plan: &ValidatedPlan,
@@ -1248,6 +1802,115 @@ fn handle_swarm_event(
             let index = *pending
                 .get(&request_id)
                 .ok_or(AppError("INTERNAL_TERMINAL_ID"))?;
+            if matches!(
+                plan.source.schema.as_str(),
+                NSR_PLAN_SCHEMA | NSR_DUPLICATE_PLAN_SCHEMA
+            ) && outcomes[index].case.starts_with("valid_duplicate_")
+            {
+                let input = plan
+                    .source
+                    .semantic_inputs
+                    .as_ref()
+                    .and_then(|value| value.valid_duplicate.as_ref())
+                    .or_else(|| {
+                        plan.source
+                            .direct_duplicate
+                            .as_ref()
+                            .map(|value| &value.input)
+                    })
+                    .ok_or(AppError("NSR_DUPLICATE_INPUT"))?;
+                let tx = plan
+                    .semantic_packets
+                    .iter()
+                    .find(|(case, _)| {
+                        matches!(*case, "valid_duplicate_first" | "valid_duplicate_repeat")
+                    })
+                    .ok_or(AppError("NSR_DUPLICATE_INPUT"))?;
+                let request = Frame::decode(&tx.1, &plan.context, plan.source.max_frame)
+                    .map_err(|_| AppError("NSR_DUPLICATE_INPUT"))?;
+                let mut reader = cec_core::wire::Reader::new(request.body, plan.source.max_frame)
+                    .map_err(|_| AppError("NSR_DUPLICATE_INPUT"))?;
+                let raw = reader
+                    .bytes(10_000)
+                    .map_err(|_| AppError("NSR_DUPLICATE_INPUT"))?;
+                reader
+                    .finish()
+                    .map_err(|_| AppError("NSR_DUPLICATE_INPUT"))?;
+                let direct_first = if let Some(direct) = &plan.source.direct_duplicate {
+                    if direct.phase == DuplicatePhase::Repeat {
+                        Some(hex::encode(Sha256::digest(direct_first_vote(
+                            &plan.source,
+                            direct,
+                            &plan.context,
+                            cec_crypto::transaction_id(raw),
+                        )?)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let first_hash = if let Some(pin) = direct_first.as_deref() {
+                    Some(pin)
+                } else if outcomes[index].case == "valid_duplicate_repeat" {
+                    Some(
+                        outcomes
+                            .iter()
+                            .find(|row| row.case == "valid_duplicate_first")
+                            .and_then(|row| row.duplicate_observation.as_ref())
+                            .ok_or(AppError("NSR_DUPLICATE_VOTE_CHANGED"))?
+                            .vote_sha256
+                            .as_str(),
+                    )
+                } else {
+                    None
+                };
+                let mut observation = duplicate_response(
+                    &response,
+                    &plan.context,
+                    plan.source.max_frame,
+                    outcomes[index].response_request_id,
+                    input,
+                    cec_crypto::transaction_id(raw),
+                    first_hash,
+                )?;
+                if plan.source.schema == NSR_DUPLICATE_PLAN_SCHEMA {
+                    observation.raw_vote_hex = Some(hex::encode(
+                        Frame::decode(&response, &plan.context, plan.source.max_frame)
+                            .map_err(|_| AppError("NSR_RESPONSE_FRAME"))?
+                            .body,
+                    ));
+                }
+                outcomes[index].duplicate_observation = Some(observation);
+                record_terminal(
+                    request_id,
+                    Terminal::Completed,
+                    "VALID_DUPLICATE_VOTE",
+                    elapsed_ns(origin),
+                    pending,
+                    outcomes,
+                )?;
+                return Ok(());
+            }
+            if plan.source.schema == NSR_PLAN_SCHEMA {
+                let (code, observation) = semantic_response(
+                    &response,
+                    &plan.context,
+                    plan.source.max_frame,
+                    outcomes[index].response_request_id,
+                    &outcomes[index].case,
+                )?;
+                outcomes[index].response_observation = Some(observation);
+                record_terminal(
+                    request_id,
+                    Terminal::Completed,
+                    code,
+                    elapsed_ns(origin),
+                    pending,
+                    outcomes,
+                )?;
+                return Ok(());
+            }
             let exact_invalid_proof = matches!(
                 outcomes[index].case.as_str(),
                 "invalid_proof" | "malformed_proof"
@@ -1318,6 +1981,15 @@ fn offer(
 ) -> AppResult<()> {
     if accounting.outcomes[index].offered || accounting.outcomes[index].terminal.is_some() {
         return Err(AppError("INTERNAL_OFFER_STATE"));
+    }
+    if matches!(
+        plan.source.schema.as_str(),
+        NSR_PLAN_SCHEMA | NSR_DUPLICATE_PLAN_SCHEMA
+    ) {
+        accounting.outcomes[index].response_request_id =
+            Frame::decode(&bytes, &plan.context, plan.source.max_frame)
+                .ok()
+                .map(|frame| frame.request_id);
     }
     let identity = accounting.outcomes[index].request_identity.clone();
     let request_id = swarm.behaviour_mut().send_request_with_addresses(
@@ -1568,6 +2240,8 @@ fn finalize_report(
             code: outcome.code.expect("accounted above"),
             sender_offer_elapsed_ns: outcome.sender_offer_elapsed_ns,
             local_write_flush_elapsed_ns: outcome.local_write_flush_elapsed_ns,
+            response_observation: outcome.response_observation,
+            duplicate_observation: outcome.duplicate_observation,
             sender_terminal_elapsed_ns: outcome
                 .sender_terminal_elapsed_ns
                 .expect("accounted above"),
@@ -1595,7 +2269,20 @@ fn finalize_report(
             .count(),
     };
     let (named_written, proof_expected, pressure_written, expected_terminals) =
-        if let Some(profile) = &plan.source.w06 {
+        if plan.source.schema == NSR_DUPLICATE_PLAN_SCHEMA {
+            let valid = outcomes.len() == 1
+                && outcomes.iter().all(|row| {
+                    row.offered
+                        && row.written
+                        && row.terminal == Terminal::Completed
+                        && row.code == "VALID_DUPLICATE_VOTE"
+                        && row
+                            .duplicate_observation
+                            .as_ref()
+                            .is_some_and(|value| value.raw_vote_hex.is_some())
+                });
+            (valid, valid, valid, valid)
+        } else if let Some(profile) = &plan.source.w06 {
             let count = w06_shape(&plan.source.schema, profile)
                 .map(|(count, _)| count)
                 .unwrap_or(0);
@@ -1620,7 +2307,7 @@ fn finalize_report(
                 .invalid_proof
                 .as_ref()
                 .map_or(0, |proof| proof.attempts);
-            let pressure_start = CASES.len() + proof_count;
+            let pressure_start = CASES.len() + proof_count + plan.semantic_packets.len();
             (
                 outcomes[..CASES.len()]
                     .iter()
@@ -1640,6 +2327,41 @@ fn finalize_report(
                 }),
             )
         };
+    let nsr = plan.source.schema == NSR_PLAN_SCHEMA;
+    let semantic_cases = nsr.then(|| {
+        ["invalid_proof", "invalid_authorization", "invalid_receipt"]
+            .into_iter()
+            .filter(|case| outcomes.iter().any(|row| row.case == *case))
+            .map(|case| SemanticCase {
+                case,
+                counts: semantic_census(outcomes.iter().filter(|row| row.case == case)),
+            })
+            .collect::<Vec<_>>()
+    });
+    let semantic_counts = nsr.then(|| {
+        semantic_census(
+            outcomes
+                .iter()
+                .filter(|row| semantic_expected(&row.case).is_some()),
+        )
+    });
+    let proof_expected = if nsr {
+        semantic_cases
+            .as_ref()
+            .is_some_and(|cases| cases.iter().all(|case| case.counts.semantic_rejected > 0))
+            && outcomes.iter().all(|row| row.code != "DECODED_OTHER_ERROR")
+            && outcomes
+                .iter()
+                .filter(|row| row.case.starts_with("valid_duplicate_"))
+                .all(|row| {
+                    row.offered
+                        && row.written
+                        && row.terminal == Terminal::Completed
+                        && row.duplicate_observation.is_some()
+                })
+    } else {
+        proof_expected
+    };
     let (status, error_code) = match lifecycle {
         Lifecycle::Incomplete(code) => ("incomplete_error", Some(code)),
         Lifecycle::Cancelled => ("cancelled", None),
@@ -1651,7 +2373,11 @@ fn finalize_report(
         Lifecycle::Finished => ("completed_with_failures", None),
     };
     Report {
-        schema: if plan.source.schema == W06_MEASURED_PLAN_SCHEMA {
+        schema: if plan.source.schema == NSR_DUPLICATE_PLAN_SCHEMA {
+            NSR_DUPLICATE_RESULT_SCHEMA
+        } else if nsr {
+            NSR_RESULT_SCHEMA
+        } else if plan.source.schema == W06_MEASURED_PLAN_SCHEMA {
             W06_MEASURED_RESULT_SCHEMA
         } else if plan.source.w06.is_some() {
             W06_RESULT_SCHEMA
@@ -1672,6 +2398,20 @@ fn finalize_report(
             origin: "helper_execution_start",
         },
         counts,
+        semantic_counts,
+        semantic_cases,
+        invalid_receipt_scope: nsr.then_some(
+            if plan
+                .source
+                .semantic_inputs
+                .as_ref()
+                .is_some_and(|inputs| inputs.invalid_receipt.is_some())
+            {
+                "PINNED_INPUT_REQUIRES_ROOT_AUTHENTICITY_ORACLE"
+            } else {
+                "NOT_RUN_NO_INPUT"
+            },
+        ),
         outcomes,
         w06: plan.source.w06.as_ref().map(|profile| {
             let (count, _) = w06_shape(&plan.source.schema, profile).unwrap_or((0, 0));
@@ -1718,7 +2458,11 @@ async fn execute_inner(
             origin,
         );
     }
-    let cases = match named_cases(&plan.context, plan.source.max_frame) {
+    let cases = match if plan.source.schema == NSR_DUPLICATE_PLAN_SCHEMA {
+        Ok(Vec::new())
+    } else {
+        named_cases(&plan.context, plan.source.max_frame)
+    } {
         Ok(cases) => cases,
         Err(error) => {
             let mut pending = HashMap::new();
@@ -1772,7 +2516,34 @@ async fn execute_inner(
     let mut cancelled = false;
     let mut failure = None;
 
-    if plan.source.w06.is_some() {
+    if plan.source.schema == NSR_DUPLICATE_PLAN_SCHEMA {
+        let packet = plan.semantic_packets[0].1.clone();
+        match offer(
+            &mut swarm,
+            &plan,
+            0,
+            packet,
+            Duration::ZERO,
+            origin,
+            &mut accounting,
+        ) {
+            Ok(()) => match poll_pending(
+                &mut swarm,
+                &plan,
+                &mut accounting,
+                deadline,
+                origin,
+                &mut shutdown,
+            )
+            .await
+            {
+                Ok(PollEnd::Terminal) => {}
+                Ok(PollEnd::Cancelled) => cancelled = true,
+                Err(error) => failure = Some(error.0),
+            },
+            Err(error) => failure = Some(error.0),
+        }
+    } else if plan.source.w06.is_some() {
         match execute_w06_schedule(
             &mut swarm,
             &plan,
@@ -1834,7 +2605,7 @@ async fn execute_inner(
             .invalid_proof
             .as_ref()
             .map_or(0, |proof| proof.attempts);
-        let pressure_start = CASES.len() + proof_count;
+        let pressure_start = CASES.len() + proof_count + plan.semantic_packets.len();
         for round in 0..plan.source.incomplete_prefix.rounds {
             if cancelled || failure.is_some() {
                 break;
@@ -1874,6 +2645,42 @@ async fn execute_inner(
                     Ok(PollEnd::Cancelled) => cancelled = true,
                     Ok(PollEnd::Terminal) => {}
                     Err(error) => failure = Some(error.0),
+                }
+            }
+            if round == 0 && !cancelled && failure.is_none() {
+                for (offset, (_, packet)) in plan.semantic_packets.iter().enumerate() {
+                    if let Err(error) = offer(
+                        &mut swarm,
+                        &plan,
+                        CASES.len() + proof_count + offset,
+                        packet.clone(),
+                        Duration::ZERO,
+                        origin,
+                        &mut accounting,
+                    ) {
+                        failure = Some(error.0);
+                        break;
+                    }
+                    match poll_pending(
+                        &mut swarm,
+                        &plan,
+                        &mut accounting,
+                        deadline,
+                        origin,
+                        &mut shutdown,
+                    )
+                    .await
+                    {
+                        Ok(PollEnd::Cancelled) => {
+                            cancelled = true;
+                            break;
+                        }
+                        Ok(PollEnd::Terminal) => {}
+                        Err(error) => {
+                            failure = Some(error.0);
+                            break;
+                        }
+                    }
                 }
             }
             // The first flushed slow-prefix wave releases the controller's honest
@@ -2360,6 +3167,66 @@ mod tests {
             },
             invalid_proof: None,
             w06: None,
+            semantic_inputs: None,
+            direct_duplicate: None,
+        }
+    }
+
+    #[test]
+    fn nsr_direct_single_plan_cannot_smuggle_pressure_or_extra_offer() {
+        let directory = TestDirectory::new("direct-one-off");
+        let mut direct = nsr_bound_plan(&directory);
+        let old = direct.invalid_proof.take().unwrap();
+        let keys = (0..9)
+            .map(|_| identity::ed25519::Keypair::generate())
+            .collect::<Vec<_>>();
+        direct.schema = NSR_DUPLICATE_PLAN_SCHEMA.into();
+        direct.named_cases.clear();
+        direct.request_timeout_ms = 15000;
+        direct.overall_deadline_ms = 30000;
+        direct.drain_timeout_ms = 1000;
+        direct.incomplete_prefix = IncompletePrefix {
+            count: 0,
+            hold_ms: 0,
+            rounds: 0,
+        };
+        direct.semantic_inputs = None;
+        direct.direct_duplicate = Some(DirectDuplicate {
+            phase: DuplicatePhase::First,
+            input: ValidDuplicate {
+                payment: PrivateInput {
+                    path: old.path,
+                    sha256: old.sha256,
+                },
+                public_keys_hex: keys
+                    .iter()
+                    .map(|k| hex::encode(k.public().to_bytes()))
+                    .collect(),
+                target_signer_index: 1,
+            },
+            accepted_root_hex: old.accepted_root_hex,
+            fee_atomic: old.fee_atomic,
+            first_response: None,
+        });
+        let validated = validate_plan(direct.clone(), loopback_snapshot()).unwrap();
+        assert_eq!(planned_outcomes(&validated).len(), 1);
+        assert_eq!(validated.semantic_packets.len(), 1);
+        let frame = Frame::decode(&validated.semantic_packets[0].1, &context(), 65536).unwrap();
+        assert_eq!(frame.message_type, 1);
+        assert_eq!(frame.request_id, *b"NSR-DUP1-0000000");
+        for variant in 0..5 {
+            let mut wrong = direct.clone();
+            match variant {
+                0 => wrong.named_cases.push(CASES[0].into()),
+                1 => wrong.incomplete_prefix.count = 1,
+                2 => wrong.request_timeout_ms += 1,
+                3 => wrong.direct_duplicate.as_mut().unwrap().phase = DuplicatePhase::Repeat,
+                _ => wrong.schema = NSR_PLAN_SCHEMA.into(),
+            };
+            assert_eq!(
+                validate_plan(wrong, loopback_snapshot()).unwrap_err().0,
+                "NSR_DIRECT_PLAN"
+            );
         }
     }
 
@@ -2393,6 +3260,451 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    // Public replay bytes test private input policy and canonical mutation only.
+    // They are not a fresh invalid-proof producer or native monetary evidence.
+    fn nsr_bound_plan(directory: &TestDirectory) -> Plan {
+        let payment = include_bytes!("../../../artifacts/native-vectors/payment.bin");
+        let mut candidate = plan(
+            identity::Keypair::generate_ed25519().public().to_peer_id(),
+            identity::Keypair::generate_ed25519().public().to_peer_id(),
+            "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
+        );
+        let proof = directory.0.join("proof.bin");
+        let honest = directory.0.join("honest.bin");
+        write_private(&proof, payment);
+        write_private(&honest, payment);
+        candidate.schema = NSR_PLAN_SCHEMA.into();
+        candidate.max_frame = 65_536;
+        candidate.incomplete_prefix.rounds = 64;
+        candidate.overall_deadline_ms = 30_000;
+        candidate.invalid_proof = Some(InvalidProof {
+            path: proof.to_string_lossy().into_owned(),
+            sha256: hex::encode(Sha256::digest(payment)),
+            accepted_root_hex: hex::encode(&payment[124..156]),
+            fee_atomic: 1,
+            attempts: 16,
+            max_inflight: 4,
+        });
+        candidate.semantic_inputs = Some(SemanticInputs {
+            honest_payment: PrivateInput {
+                path: honest.to_string_lossy().into_owned(),
+                sha256: hex::encode(Sha256::digest(payment)),
+            },
+            invalid_receipt: None,
+            valid_duplicate: None,
+        });
+        candidate
+    }
+
+    #[test]
+    fn nsr_private_pins_mutate_only_authorization_and_declare_155_actions() {
+        let directory = TestDirectory::new("nsr-pins");
+        let validated = validate_plan(nsr_bound_plan(&directory), loopback_snapshot()).unwrap();
+        let outcomes = planned_outcomes(&validated);
+        assert_eq!(outcomes.len(), 155);
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|row| row.case == "invalid_proof")
+                .count(),
+            16
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|row| row.case == "invalid_authorization")
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|row| row.case == "incomplete_prefix")
+                .count(),
+            128
+        );
+        let packet = &validated.semantic_packets[0].1;
+        let frame = Frame::decode(packet, &context(), 65_536).unwrap();
+        assert_eq!(frame.message_type, 1);
+        let mut reader = cec_core::wire::Reader::new(frame.body, 65_536).unwrap();
+        let mutated = reader.bytes(10_000).unwrap();
+        reader.finish().unwrap();
+        let original = include_bytes!("../../../artifacts/native-vectors/payment.bin");
+        assert_eq!(mutated.len(), original.len());
+        assert_eq!(
+            &mutated[..mutated.len() - 1],
+            &original[..original.len() - 1]
+        );
+        assert_eq!(mutated[mutated.len() - 1], original[original.len() - 1] ^ 1);
+    }
+
+    #[test]
+    fn nsr_inputs_fail_closed_on_wrong_hash_context_permissions_and_expanded_bounds() {
+        let directory = TestDirectory::new("nsr-policy");
+        let baseline = nsr_bound_plan(&directory);
+        let mut candidate = baseline.clone();
+        candidate
+            .semantic_inputs
+            .as_mut()
+            .unwrap()
+            .honest_payment
+            .sha256 = "00".repeat(32);
+        assert_eq!(
+            validate_plan(candidate, loopback_snapshot()).unwrap_err().0,
+            "INVALID_PROOF_HASH"
+        );
+        let mut candidate = baseline.clone();
+        candidate.invalid_proof.as_mut().unwrap().fee_atomic = 2;
+        assert_eq!(
+            validate_plan(candidate, loopback_snapshot()).unwrap_err().0,
+            "INVALID_PROOF_CONTEXT"
+        );
+        for variant in 0..3 {
+            let mut candidate = baseline.clone();
+            match variant {
+                0 => candidate.max_frame += 1,
+                1 => candidate.incomplete_prefix.count = 3,
+                _ => candidate.incomplete_prefix.rounds = 63,
+            }
+            assert_eq!(
+                validate_plan(candidate, loopback_snapshot()).unwrap_err().0,
+                "NSR_SEMANTIC_PLAN"
+            );
+        }
+        let honest = &baseline
+            .semantic_inputs
+            .as_ref()
+            .unwrap()
+            .honest_payment
+            .path;
+        fs::set_permissions(honest, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            validate_plan(baseline, loopback_snapshot()).unwrap_err().0,
+            "INVALID_PROOF_FILE_POLICY"
+        );
+    }
+
+    #[test]
+    fn nsr_duplicate_decoder_requires_strict_actual_vote_and_exact_identity() {
+        use cec_core::{certificate::Vote, wire::Phase};
+        let keys: Vec<_> = (0..9)
+            .map(|_| identity::ed25519::Keypair::generate())
+            .collect();
+        let input = ValidDuplicate {
+            payment: PrivateInput {
+                path: "/unused-test-input".into(),
+                sha256: "00".repeat(32),
+            },
+            public_keys_hex: keys
+                .iter()
+                .map(|key| hex::encode(key.public().to_bytes()))
+                .collect(),
+            target_signer_index: 1,
+        };
+        let tx = [7; 32];
+        let correlation = [8; 16];
+        let signature: [u8; 64] = keys[1]
+            .sign(&context().statement(Phase::Reserve, tx))
+            .try_into()
+            .unwrap();
+        let vote = Vote {
+            phase: Phase::Reserve,
+            tx,
+            signer: 1,
+            signature,
+        };
+        let encode =
+            |vote: &Vote, id| fixed::encode(&context(), 2, id, &vote.encode(), 65_536).unwrap();
+        let raw = encode(&vote, correlation);
+        let observed = duplicate_response(
+            &raw,
+            &context(),
+            65_536,
+            Some(correlation),
+            &input,
+            tx,
+            None,
+        )
+        .unwrap();
+        assert!(observed.signature_strictly_verified);
+        duplicate_response(
+            &raw,
+            &context(),
+            65_536,
+            Some(correlation),
+            &input,
+            tx,
+            Some(&observed.vote_sha256),
+        )
+        .unwrap();
+        assert_eq!(
+            duplicate_response(&raw, &context(), 65_536, Some([9; 16]), &input, tx, None)
+                .unwrap_err()
+                .0,
+            "NSR_RESPONSE_CORRELATION"
+        );
+        assert_eq!(
+            duplicate_response(
+                &raw,
+                &context(),
+                65_536,
+                Some(correlation),
+                &input,
+                [9; 32],
+                None
+            )
+            .unwrap_err()
+            .0,
+            "NSR_DUPLICATE_VOTE"
+        );
+        assert_eq!(
+            duplicate_response(
+                &raw,
+                &context(),
+                65_536,
+                Some(correlation),
+                &input,
+                tx,
+                Some(&"00".repeat(32))
+            )
+            .unwrap_err()
+            .0,
+            "NSR_DUPLICATE_VOTE_CHANGED"
+        );
+        let mut changed = vote.clone();
+        changed.signer = 2;
+        assert_eq!(
+            duplicate_response(
+                &encode(&changed, correlation),
+                &context(),
+                65_536,
+                Some(correlation),
+                &input,
+                tx,
+                None
+            )
+            .unwrap_err()
+            .0,
+            "NSR_DUPLICATE_VOTE"
+        );
+        let mut changed = vote.clone();
+        changed.signature[63] ^= 1;
+        assert_eq!(
+            duplicate_response(
+                &encode(&changed, correlation),
+                &context(),
+                65_536,
+                Some(correlation),
+                &input,
+                tx,
+                None
+            )
+            .unwrap_err()
+            .0,
+            "NSR_DUPLICATE_SIGNATURE"
+        );
+        let rejected = fixed::encode(
+            &context(),
+            10,
+            correlation,
+            &(cec_api::Code::Busy as u16).to_le_bytes(),
+            65_536,
+        )
+        .unwrap();
+        assert_eq!(
+            duplicate_response(
+                &rejected,
+                &context(),
+                65_536,
+                Some(correlation),
+                &input,
+                tx,
+                None
+            )
+            .unwrap_err()
+            .0,
+            "NSR_DUPLICATE_RESPONSE_TYPE"
+        );
+    }
+
+    #[test]
+    fn nsr_decoder_requires_exact_correlation_context_type_and_known_error() {
+        let id = [7; 16];
+        let response = |kind, code: u16, ctx: &Context| {
+            fixed::encode(ctx, kind, id, &code.to_le_bytes(), 65_536).unwrap()
+        };
+        let (label, observed) = semantic_response(
+            &response(10, 5, &context()),
+            &context(),
+            65_536,
+            Some(id),
+            "invalid_proof",
+        )
+        .unwrap();
+        assert_eq!(label, "INVALID_PROOF");
+        assert!(observed.semantic_rejected);
+        assert!(!observed.admission_outcome);
+        assert_eq!(
+            semantic_response(
+                &response(10, 5, &context()),
+                &context(),
+                65_536,
+                Some([8; 16]),
+                "invalid_proof"
+            )
+            .unwrap_err()
+            .0,
+            "NSR_RESPONSE_CORRELATION"
+        );
+        let mut other = context();
+        other.config[0] ^= 1;
+        assert_eq!(
+            semantic_response(
+                &response(10, 5, &other),
+                &context(),
+                65_536,
+                Some(id),
+                "invalid_proof"
+            )
+            .unwrap_err()
+            .0,
+            "NSR_RESPONSE_FRAME"
+        );
+        assert_eq!(
+            semantic_response(
+                &response(9, 5, &context()),
+                &context(),
+                65_536,
+                Some(id),
+                "invalid_proof"
+            )
+            .unwrap_err()
+            .0,
+            "NSR_RESPONSE_TYPE"
+        );
+        assert_eq!(
+            semantic_response(
+                &response(10, 0, &context()),
+                &context(),
+                65_536,
+                Some(id),
+                "invalid_proof"
+            )
+            .unwrap_err()
+            .0,
+            "NSR_RESPONSE_CODE"
+        );
+        let (_, busy) = semantic_response(
+            &response(10, 13, &context()),
+            &context(),
+            65_536,
+            Some(id),
+            "invalid_proof",
+        )
+        .unwrap();
+        assert!(busy.admission_outcome);
+        assert!(!busy.semantic_rejected);
+        let (label, wrong) = semantic_response(
+            &response(10, 6, &context()),
+            &context(),
+            65_536,
+            Some(id),
+            "invalid_proof",
+        )
+        .unwrap();
+        assert_eq!(label, "DECODED_OTHER_ERROR");
+        assert!(!wrong.semantic_rejected);
+    }
+
+    #[test]
+    fn nsr_census_keeps_busy_and_flushed_timeout_separate_from_semantic_rejection() {
+        let make = |observation| PublicOutcome {
+            request_identity: "public-test".into(),
+            case: "invalid_proof".into(),
+            offered: true,
+            written: true,
+            terminal: Terminal::Completed,
+            code: "PUBLIC_TEST",
+            sender_offer_elapsed_ns: Some(1),
+            local_write_flush_elapsed_ns: Some(2),
+            sender_terminal_elapsed_ns: 3,
+            response_observation: observation,
+            duplicate_observation: None,
+        };
+        let rows = [
+            make(Some(ResponseObservation {
+                response_type: 10,
+                error_code: 5,
+                semantic_rejected: true,
+                admission_outcome: false,
+            })),
+            make(Some(ResponseObservation {
+                response_type: 10,
+                error_code: 13,
+                semantic_rejected: false,
+                admission_outcome: true,
+            })),
+            make(None),
+        ];
+        let counts = semantic_census(rows.iter());
+        assert_eq!(counts.planned, 3);
+        assert_eq!(counts.offered, 3);
+        assert_eq!(counts.flushed, 3);
+        assert_eq!(counts.processed_decoded, 2);
+        assert_eq!(counts.semantic_rejected, 1);
+        assert_eq!(counts.admission_outcomes, 1);
+        assert_eq!(counts.processing_unknown, 1);
+    }
+
+    #[test]
+    fn nsr_fields_do_not_change_legacy_result_shapes_or_enable_legacy_loopback_proofs() {
+        let directory = TestDirectory::new("nsr-legacy");
+        let mut candidate = nsr_bound_plan(&directory);
+        candidate.schema = PLAN_SCHEMA.into();
+        assert_eq!(
+            validate_plan(candidate.clone(), loopback_snapshot())
+                .unwrap_err()
+                .0,
+            "NSR_SEMANTIC_PLAN"
+        );
+        candidate.semantic_inputs = None;
+        assert_eq!(
+            validate_plan(candidate, loopback_snapshot()).unwrap_err().0,
+            "INVALID_PROOF_PLAN"
+        );
+        let baseline = plan(
+            identity::Keypair::generate_ed25519().public().to_peer_id(),
+            identity::Keypair::generate_ed25519().public().to_peer_id(),
+            "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
+        );
+        assert!(
+            serde_json::to_value(&baseline)
+                .unwrap()
+                .get("semantic_inputs")
+                .is_none()
+        );
+        let validated = validate_plan(baseline, loopback_snapshot()).unwrap();
+        let report = finalize_report(
+            &validated,
+            "00".repeat(32),
+            planned_outcomes(&validated),
+            Lifecycle::Cancelled,
+            Instant::now(),
+        );
+        let json = serde_json::to_value(report).unwrap();
+        assert_eq!(json["schema"], RESULT_SCHEMA);
+        for field in ["semantic_counts", "semantic_cases", "invalid_receipt_scope"] {
+            assert!(json.get(field).is_none());
+        }
+        assert!(
+            json["outcomes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row.get("response_observation").is_none())
+        );
     }
 
     #[test]

@@ -16,6 +16,21 @@ use crate::native::{NativeError, NativeProcess};
 
 pub const APP_STATE_SCHEMA: &str = "cec-engine-app-state-v0";
 pub const MAX_APPLICATION_FRAME_BYTES: usize = 64 * 1024 * 1024;
+// Bounded room for outer Request/Response framing, native commit/evidence
+// metadata, and CEC transaction results. Offered PrepareProposal transactions
+// are bounded by native Data, before the application selects its CEC payload.
+pub const APPLICATION_FRAME_OVERHEAD_BYTES: usize = 1024 * 1024;
+
+pub fn application_frame_bytes(
+    init_chain_bytes: usize,
+    native_data_bytes: usize,
+) -> Result<usize, BootstrapError> {
+    init_chain_bytes
+        .max(native_data_bytes)
+        .checked_add(APPLICATION_FRAME_OVERHEAD_BYTES)
+        .filter(|bytes| *bytes <= MAX_APPLICATION_FRAME_BYTES)
+        .ok_or(BootstrapError::Contract)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct GenesisLimits {
@@ -189,14 +204,17 @@ impl ApplicationGenesis {
         if needed as u64 > contract.max_data_bytes {
             return Err(BootstrapError::Contract);
         }
-        let transport_frame_bytes = native
-            .len()
-            .max(cec_limits.max_checkpoint_bytes)
-            .checked_add(1024 * 1024)
-            .ok_or(BootstrapError::Contract)?;
-        if transport_frame_bytes > MAX_APPLICATION_FRAME_BYTES {
+        let native_data_bytes =
+            usize::try_from(contract.max_data_bytes).map_err(|_| BootstrapError::Contract)?;
+        let native_block_bytes = params
+            .block
+            .as_ref()
+            .ok_or(BootstrapError::Contract)?
+            .max_bytes;
+        if native_data_bytes == 0 || contract.max_data_bytes > native_block_bytes as u64 {
             return Err(BootstrapError::Contract);
         }
+        let transport_frame_bytes = application_frame_bytes(native.len(), native_data_bytes)?;
         Ok(Self {
             ledger,
             crypto,
@@ -243,6 +261,17 @@ impl ApplicationGenesis {
     }
     pub fn transport_frame_bytes(&self) -> usize {
         self.transport_frame_bytes
+    }
+    pub fn native_block_bytes(&self) -> usize {
+        // load checked the positive block bound and native transport envelope.
+        self.expected
+            .consensus_params
+            .as_ref()
+            .unwrap()
+            .block
+            .as_ref()
+            .unwrap()
+            .max_bytes as usize
     }
 }
 
@@ -362,6 +391,142 @@ mod tests {
             genesis_bundles: vec![0; 4],
             config_hash: [0xab; 32],
         }
+    }
+
+    #[test]
+    fn application_envelope_uses_native_data_and_checks_ceiling_and_overflow() {
+        let native_data = 32 * 1024 * 1024;
+        assert_eq!(
+            application_frame_bytes(4096, native_data).unwrap(),
+            native_data + APPLICATION_FRAME_OVERHEAD_BYTES
+        );
+        let maximum_body = MAX_APPLICATION_FRAME_BYTES - APPLICATION_FRAME_OVERHEAD_BYTES;
+        assert_eq!(
+            application_frame_bytes(maximum_body, 0).unwrap(),
+            MAX_APPLICATION_FRAME_BYTES
+        );
+        assert!(application_frame_bytes(maximum_body + 1, 0).is_err());
+        assert!(application_frame_bytes(0, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn native_proposal_and_response_serializers_fit_full_offered_data_and_large_headers() {
+        use tendermint_proto::v0_38::abci::{
+            self, CommitInfo, ExtendedCommitInfo, ExtendedVoteInfo, Misbehavior, Request,
+            RequestFinalizeBlock, RequestPrepareProposal, RequestProcessProposal, Response,
+            ResponseFinalizeBlock, ResponsePrepareProposal, Validator, VoteInfo,
+        };
+        // Exact serializers at the transport boundary. These payloads are
+        // synthetic bytes, not accepted payments or native throughput evidence.
+        let native_data = 32 * 1024 * 1024;
+        let bound = application_frame_bytes(4096, native_data).unwrap();
+        let txs: Vec<prost::bytes::Bytes> = vec![vec![0; 8188].into(); 4096];
+        let validator = Validator {
+            address: vec![1; 20].into(),
+            power: i64::MAX,
+        };
+        let commit = CommitInfo {
+            round: i32::MAX,
+            votes: vec![
+                VoteInfo {
+                    validator: Some(validator.clone()),
+                    block_id_flag: 2
+                };
+                2048
+            ],
+        };
+        let extended = ExtendedCommitInfo {
+            round: i32::MAX,
+            votes: vec![
+                ExtendedVoteInfo {
+                    validator: Some(validator.clone()),
+                    block_id_flag: 2,
+                    ..Default::default()
+                };
+                2048
+            ],
+        };
+        let misbehavior = vec![
+            Misbehavior {
+                validator: Some(validator),
+                height: i64::MAX,
+                total_voting_power: i64::MAX,
+                ..Default::default()
+            };
+            2048
+        ];
+        let prepare = RequestPrepareProposal {
+            txs: txs.clone(),
+            max_tx_bytes: native_data as i64,
+            local_last_commit: Some(extended),
+            misbehavior: misbehavior.clone(),
+            height: i64::MAX,
+            next_validators_hash: vec![0; 32].into(),
+            proposer_address: vec![0; 20].into(),
+            ..Default::default()
+        };
+        let process = RequestProcessProposal {
+            txs: txs.clone(),
+            proposed_last_commit: Some(commit.clone()),
+            misbehavior: misbehavior.clone(),
+            height: i64::MAX,
+            hash: vec![0; 32].into(),
+            next_validators_hash: vec![0; 32].into(),
+            proposer_address: vec![0; 20].into(),
+            ..Default::default()
+        };
+        let finalize = RequestFinalizeBlock {
+            txs,
+            decided_last_commit: Some(commit),
+            misbehavior,
+            height: i64::MAX,
+            hash: vec![0; 32].into(),
+            next_validators_hash: vec![0; 32].into(),
+            proposer_address: vec![0; 20].into(),
+            ..Default::default()
+        };
+        for value in [
+            abci::request::Value::PrepareProposal(prepare),
+            abci::request::Value::ProcessProposal(process),
+            abci::request::Value::FinalizeBlock(finalize),
+        ] {
+            let request = Request { value: Some(value) };
+            let encoded = request.encode_length_delimited_to_vec();
+            assert!(encoded.len() > 16 * 1024 * 1024);
+            assert!(encoded.len() <= bound);
+            assert_eq!(
+                Request::decode_length_delimited(encoded.as_slice()).unwrap(),
+                request
+            );
+        }
+        let selected = vec![vec![0; 16384].into(); 1024];
+        let responses = [
+            abci::response::Value::PrepareProposal(ResponsePrepareProposal { txs: selected }),
+            abci::response::Value::FinalizeBlock(ResponseFinalizeBlock {
+                tx_results: vec![abci::ExecTxResult::default(); 1024],
+                app_hash: vec![0; 32].into(),
+                ..Default::default()
+            }),
+        ];
+        for value in responses {
+            let response = Response { value: Some(value) };
+            let encoded = response.encode_length_delimited_to_vec();
+            assert!(encoded.len() <= bound);
+            assert_eq!(
+                Response::decode_length_delimited(encoded.as_slice()).unwrap(),
+                response
+            );
+        }
+        let init = RequestInitChain {
+            app_state_bytes: vec![0; 32 * 1024 * 1024].into(),
+            chain_id: "cec0-".to_owned() + &"ab".repeat(20),
+            ..Default::default()
+        };
+        let bound = application_frame_bytes(init.encoded_len(), native_data).unwrap();
+        let request = Request {
+            value: Some(abci::request::Value::InitChain(init)),
+        };
+        assert!(request.encode_length_delimited_to_vec().len() <= bound);
     }
 
     #[test]

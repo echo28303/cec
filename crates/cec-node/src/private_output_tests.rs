@@ -19,7 +19,7 @@ use libp2p::{Multiaddr, identity, multiaddr::Protocol};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     net::{SocketAddr, TcpListener},
     ops::Deref,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -171,6 +171,409 @@ fn shape(value: &Value, fields: &[&str]) -> Check {
         "OUTPUT_FIELDS",
     )
 }
+// Closed aggregate schemas: the exact serialized response is scanned before
+// these semantic checks; additional fields cannot become an unreviewed channel.
+fn metric_counts(value: &Value, fields: &[&str]) -> Check {
+    for field in fields {
+        need(value[*field].as_u64().is_some(), "METRIC_AGGREGATE_COUNT")?;
+    }
+    Ok(())
+}
+const CANDIDATE_CACHE_COUNTS: &[&str] = &[
+    "live_caches",
+    "retained_count",
+    "charged_bytes",
+    "count_peak",
+    "charged_bytes_peak",
+    "count_limit_per_cache",
+    "byte_limit_per_cache",
+    "hits",
+    "misses",
+    "capacity_evictions",
+    "obsolete_parent_removals",
+    "clear_removals",
+    "drop_removals",
+    "overcharge_refusals",
+    "charge_overflow_refusals",
+];
+fn nsr_candidate_cache_aggregates(cache: &Value, enabled: bool) -> Check {
+    let mut fields = CANDIDATE_CACHE_COUNTS.to_vec();
+    fields.push("scope");
+    shape(cache, &fields)?;
+    metric_counts(cache, CANDIDATE_CACHE_COUNTS)?;
+    need(
+        cache["scope"]
+            == "process aggregate across live candidate caches; limits are per cache; atomic fields sampled independently; charged bytes are conservative accounting, not RSS"
+            && cache["count_limit_per_cache"] == 4
+            && cache["byte_limit_per_cache"] == 512 * 1024 * 1024,
+        "CANDIDATE_CACHE_AGGREGATE_SCOPE",
+    )?;
+    // Aggregate atomics are sampled independently: peaks are historical and
+    // limits apply per cache, so no current-process transactional bound is claimed.
+    if !enabled {
+        for field in CANDIDATE_CACHE_COUNTS {
+            if !matches!(*field, "count_limit_per_cache" | "byte_limit_per_cache") {
+                need(cache[*field] == 0, "CANDIDATE_CACHE_DISABLED_DEFAULT")?;
+            }
+        }
+    }
+    Ok(())
+}
+fn nsr_bench_event_metric_aggregates(events: &Value) -> Check {
+    shape(
+        events,
+        &[
+            "schema",
+            "enabled",
+            "complete",
+            "events_written",
+            "last_sequence",
+            "event_failures",
+            "write_failures",
+            "lock_losses",
+            "failure",
+            "clock",
+            "scope",
+        ],
+    )?;
+    metric_counts(
+        events,
+        &[
+            "events_written",
+            "last_sequence",
+            "event_failures",
+            "write_failures",
+            "lock_losses",
+        ],
+    )?;
+    need(
+        events["schema"] == "cec-bench-node-events-v1"
+            && events["enabled"] == true
+            && events["complete"] == true
+            && events["failure"].is_null()
+            && events["clock"] == "CLOCK_MONOTONIC"
+            && events["scope"]
+                == "private append-only observations; instrumentation overhead unquantified; receipt retention is COMPLETE availability, engine submission is not native finality"
+            && events["events_written"]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+            && events["events_written"] == events["last_sequence"]
+            && events["event_failures"] == 0
+            && events["write_failures"] == 0
+            && events["lock_losses"] == 0,
+        "BENCH_EVENT_AGGREGATE_SCOPE",
+    )
+}
+
+// Scan the actual opt-in bytes with this fixture's private wallet material,
+// rather than extending the API-response oracle to an unexamined event file.
+// No raw event, path, identifier or matched pattern is printed or retained here.
+fn scan_private_bench_events(scan: &Scan, events: &Value) -> Check<(usize, usize, usize)> {
+    nsr_bench_event_metric_aggregates(events)?;
+    let path = std::env::var_os("CEC_BENCH_NODE_EVENTS").ok_or("BENCH_EVENT_PATH")?;
+    let path = Path::new(&path);
+    need(path.is_absolute(), "BENCH_EVENT_PATH")?;
+    let fd = checked(
+        rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ),
+        "BENCH_EVENT_OPEN",
+    )?;
+    let file = fs::File::from(fd);
+    let before = checked(file.metadata(), "BENCH_EVENT_METADATA")?;
+    need(
+        before.is_file()
+            && before.mode() & 0o777 == 0o600
+            && before.uid() == checked(fs::metadata("/proc/self"), "OWNER_UID")?.uid()
+            && before.nlink() == 1
+            && (1..=1024 * 1024).contains(&before.len()),
+        "BENCH_EVENT_PRIVATE_BOUND",
+    )?;
+    let mut raw = PrivateBytes(Vec::new());
+    checked(
+        (&file).take(1024 * 1024 + 1).read_to_end(&mut raw.0),
+        "BENCH_EVENT_READ",
+    )?;
+    let after = checked(file.metadata(), "BENCH_EVENT_METADATA")?;
+    let named = checked(fs::symlink_metadata(path), "BENCH_EVENT_METADATA")?;
+    need(
+        raw.len() as u64 == before.len()
+            && after.len() == before.len()
+            && named.is_file()
+            && named.dev() == before.dev()
+            && named.ino() == before.ino()
+            && named.mode() == before.mode()
+            && named.len() == before.len()
+            && raw.last() == Some(&b'\n'),
+        "BENCH_EVENT_STABLE_COMPLETE_FILE",
+    )?;
+    need(!scan.matches(&raw), "BENCH_EVENT_CANARY")?;
+    let fields = [
+        "schema",
+        "sequence",
+        "process_id",
+        "clock",
+        "monotonic_ns",
+        "tx_id_hex",
+        "stage",
+        "origin",
+        "outcome",
+        "code",
+        "attempt",
+        "peer_index",
+        "verified_votes",
+        "quorum",
+        "tx_bytes",
+        "receipt_bytes",
+        "proof_bytes",
+    ];
+    let mut count = 0_usize;
+    let mut cold_started = 0_usize;
+    let mut cold_finished = 0_usize;
+    for line in raw[..raw.len() - 1].split(|byte| *byte == b'\n') {
+        need(
+            !line.is_empty() && line.len() <= 8192 && count < 4096,
+            "BENCH_EVENT_RECORD_BOUND",
+        )?;
+        let value: Value = checked(serde_json::from_slice(line), "BENCH_EVENT_JSON")?;
+        shape(&value, &fields)?;
+        count += 1;
+        need(
+            value["schema"] == "cec-bench-node-events-v1"
+                && value["clock"] == "CLOCK_MONOTONIC"
+                && value["sequence"].as_u64() == Some(count as u64)
+                && value["process_id"].as_u64() == Some(u64::from(std::process::id()))
+                && value["monotonic_ns"].as_u64().is_some()
+                && value["proof_bytes"].is_null(),
+            "BENCH_EVENT_RECORD_SCHEMA",
+        )?;
+        if value["stage"] == "COLD_VERIFICATION" {
+            need(value["origin"] == "VALIDATION", "BENCH_EVENT_COLD_ORIGIN")?;
+            match value["outcome"].as_str() {
+                Some("STARTED") => cold_started += 1,
+                Some("SUCCESS" | "ERROR") => cold_finished += 1,
+                _ => return Err("BENCH_EVENT_COLD_OUTCOME"),
+            }
+        }
+    }
+    need(
+        events["events_written"].as_u64() == Some(count as u64)
+            && cold_started > 0
+            && cold_started == cold_finished,
+        "BENCH_EVENT_EXACT_COVERAGE",
+    )?;
+    Ok((raw.len(), count, cold_started + cold_finished))
+}
+fn nsr_metric_aggregates(metrics: &Value, enabled: bool) -> Check {
+    let verification = &metrics["verification"];
+    let verification_counts = &[
+        "requests",
+        "parses",
+        "cold_reparses",
+        "input_copies",
+        "state_rechecks",
+        "proof_checks",
+        "authorization_checks",
+        "proof_ns",
+        "authorization_ns",
+        "hits",
+        "misses",
+        "joins",
+        "priority_fallbacks",
+        "evictions",
+        "queue_waits",
+        "queue_wait_ns",
+        "busy",
+        "active",
+        "queued",
+        "consensus_waiting",
+        "max_concurrency",
+        "cache_items",
+        "cache_bytes",
+        "inflight_bytes",
+        "retained_bytes",
+        "fallback_bytes",
+        "waiter_bytes",
+        "retained_limit",
+        "inflight",
+        "waiters",
+    ];
+    let mut fields = verification_counts.to_vec();
+    fields.extend(["verifier_duration_clock", "retention_scope"]);
+    shape(verification, &fields)?;
+    metric_counts(verification, verification_counts)?;
+    need(
+        verification["verifier_duration_clock"] == "monotonic_wall_ns"
+            && verification["retention_scope"]
+                == "conservative charges for positive/flight buffers, active uncached buffers and waiter-retained shared results; caller-owned inputs and pre-admission temporary parsing excluded; waiter result reservations may overlap shared backing",
+        "VERIFICATION_AGGREGATE_SCOPE",
+    )?;
+    let certificates = &metrics["certificates"];
+    let certificate_counts = &[
+        "strict_signature_calls",
+        "strict_signature_ns",
+        "positive_hits",
+        "misses",
+        "evictions",
+        "items",
+        "bytes",
+        "item_limit",
+        "byte_limit",
+    ];
+    let mut fields = certificate_counts.to_vec();
+    fields.push("duration_scope");
+    shape(certificates, &fields)?;
+    metric_counts(certificates, certificate_counts)?;
+    need(
+        certificates["duration_scope"]
+            == "upstream strict verifier monotonic wall nanoseconds, including failed calls"
+            && certificates["item_limit"] == 256
+            && certificates["byte_limit"] == 2 * 1024 * 1024
+            && certificates["items"].as_u64() <= certificates["item_limit"].as_u64()
+            && certificates["bytes"].as_u64() <= certificates["byte_limit"].as_u64(),
+        "CERTIFICATE_AGGREGATE_SCOPE",
+    )?;
+    let abci = &metrics["abci"];
+    shape(
+        abci,
+        &[
+            "schema",
+            "enabled",
+            "scope",
+            "calls",
+            "candidate_hits",
+            "candidate_misses",
+            "state_rechecks",
+            "prepare_proposal_native_limit",
+            "candidate_cache",
+        ],
+    )?;
+    metric_counts(
+        abci,
+        &["candidate_hits", "candidate_misses", "state_rechecks"],
+    )?;
+    need(
+        abci["schema"] == "cec-p1-abci-metrics-v1"
+            && abci["enabled"] == enabled
+            && abci["scope"]
+                == "process CEC callback service spans; excludes native queue and mempool lock; snapshot overlaps caller spans",
+        "ABCI_AGGREGATE_SCOPE",
+    )?;
+    let callback_names = &[
+        "check_tx_new",
+        "check_tx_recheck",
+        "prepare_proposal",
+        "process_proposal",
+        "finalize_block",
+        "commit",
+        "snapshot",
+        "query",
+    ];
+    shape(&abci["calls"], callback_names)?;
+    for name in callback_names {
+        let call = &abci["calls"][*name];
+        shape(call, &["count", "total_ns", "max_ns"])?;
+        metric_counts(call, &["count", "total_ns", "max_ns"])?;
+        if !enabled {
+            need(
+                call["count"] == 0 && call["total_ns"] == 0 && call["max_ns"] == 0,
+                "ABCI_DISABLED_DEFAULT",
+            )?;
+        }
+    }
+    nsr_candidate_cache_aggregates(&abci["candidate_cache"], enabled)?;
+    let native_limit = &abci["prepare_proposal_native_limit"];
+    shape(native_limit, &["observations", "min_bytes", "max_bytes"])?;
+    let observations = native_limit["observations"]
+        .as_u64()
+        .ok_or("METRIC_AGGREGATE_COUNT")?;
+    if observations == 0 {
+        need(
+            native_limit["min_bytes"].is_null() && native_limit["max_bytes"].is_null(),
+            "ABCI_NATIVE_LIMIT_UNOBSERVED",
+        )?;
+    } else {
+        metric_counts(native_limit, &["min_bytes", "max_bytes"])?;
+        need(
+            native_limit["min_bytes"].as_u64() <= native_limit["max_bytes"].as_u64(),
+            "ABCI_NATIVE_LIMIT_OBSERVATION",
+        )?;
+    }
+    if !enabled {
+        need(
+            abci["candidate_hits"] == 0
+                && abci["candidate_misses"] == 0
+                && abci["state_rechecks"] == 0
+                && observations == 0,
+            "ABCI_DISABLED_DEFAULT",
+        )?;
+    }
+    let writer = &metrics["writer"];
+    shape(
+        writer,
+        &[
+            "schema",
+            "enabled",
+            "counters",
+            "timings",
+            "scope",
+            "record_generation_scope",
+            "snapshot_consistency",
+            "durability_measurement",
+        ],
+    )?;
+    need(
+        writer["schema"] == "cec-p1-writer-metrics-v1"
+            && writer["enabled"] == enabled
+            && writer["scope"] == "first-party writer calls and synchronous persistence brackets"
+            && writer["record_generation_scope"]
+                == "State::apply current-state checks, transition planning, event encoding and logical record generation"
+            && writer["snapshot_consistency"]
+                == "individual atomic observations, not one transactional census"
+            && writer["durability_measurement"]
+                == "method elapsed time; not isolated physical fsync or power-loss proof",
+        "WRITER_AGGREGATE_SCOPE",
+    )?;
+    let counter_names = &[
+        "snapshot_calls",
+        "persist_state_clone_calls",
+        "ledger_keys_visited",
+        "ledger_records_emitted",
+        "durable_records_emitted",
+        "stage_calls",
+        "commit_calls",
+    ];
+    shape(&writer["counters"], counter_names)?;
+    metric_counts(&writer["counters"], counter_names)?;
+    let timing_names = &[
+        "writer_lock_wait",
+        "writer_lock_hold",
+        "record_generation",
+        "guard_prepare",
+        "database_write",
+        "guard_commit",
+    ];
+    shape(&writer["timings"], timing_names)?;
+    for name in timing_names {
+        let timing = &writer["timings"][*name];
+        shape(timing, &["calls", "total_ns"])?;
+        metric_counts(timing, &["calls", "total_ns"])?;
+        if !enabled {
+            need(
+                timing["calls"] == 0 && timing["total_ns"] == 0,
+                "WRITER_DISABLED_DEFAULT",
+            )?;
+        }
+    }
+    if !enabled {
+        for name in counter_names {
+            need(writer["counters"][*name] == 0, "WRITER_DISABLED_DEFAULT")?;
+        }
+    }
+    Ok(())
+}
 const HEALTH_FIELDS: &[&str] = &[
     "ready",
     "height",
@@ -191,6 +594,66 @@ const HEALTH_FIELDS: &[&str] = &[
     "minimum_free_disk_bytes",
 ];
 fn payment_backlog(value: &Value) -> Check {
+    if value["schema"] == "cec-local-payment-backlog-v2" {
+        shape(
+            value,
+            &[
+                "schema",
+                "scope",
+                "state",
+                "observation",
+                "pending_total",
+                "final_total",
+                "retained_total",
+                "scanned_keys",
+                "unavailable_reason",
+            ],
+        )?;
+        need(
+            value["scope"] == "local_retained_cec_payments"
+                && value["observation"] == "durable_aggregate"
+                && value["scanned_keys"] == 0,
+            "PAYMENT_BACKLOG_IDENTITY",
+        )?;
+        return match value["state"].as_str() {
+            Some("complete") => {
+                let pending = value["pending_total"]
+                    .as_u64()
+                    .ok_or("PAYMENT_BACKLOG_COUNT")?;
+                let finalized = value["final_total"]
+                    .as_u64()
+                    .ok_or("PAYMENT_BACKLOG_COUNT")?;
+                let retained = value["retained_total"]
+                    .as_u64()
+                    .ok_or("PAYMENT_BACKLOG_COUNT")?;
+                need(
+                    pending
+                        .checked_add(finalized)
+                        .is_some_and(|count| count <= retained)
+                        && value["unavailable_reason"].is_null(),
+                    "PAYMENT_BACKLOG_COMPLETE",
+                )
+            }
+            Some("unavailable") => need(
+                value["pending_total"].is_null()
+                    && value["final_total"].is_null()
+                    && value["retained_total"].is_null()
+                    && matches!(
+                        value["unavailable_reason"].as_str(),
+                        Some("SIGNING_HALTED" | "STORAGE_FAILURE" | "STORE_INTEGRITY_FAILURE")
+                    ),
+                "PAYMENT_BACKLOG_UNAVAILABLE",
+            ),
+            Some("not_applicable") => need(
+                value["pending_total"].is_null()
+                    && value["final_total"].is_null()
+                    && value["retained_total"].is_null()
+                    && value["unavailable_reason"] == "BFT_CONTROL_NO_CEC_FAST_PATH",
+                "PAYMENT_BACKLOG_BFT_SCOPE",
+            ),
+            _ => Err("PAYMENT_BACKLOG_STATE"),
+        };
+    }
     shape(
         value,
         &[
@@ -269,6 +732,16 @@ fn payment_backlog(value: &Value) -> Check {
 }
 fn complete_payment_backlog(value: &Value, pending: u64, final_count: u64, examined: u64) -> Check {
     payment_backlog(value)?;
+    if value["schema"] == "cec-local-payment-backlog-v2" {
+        return need(
+            value["state"] == "complete"
+                && value["pending_total"] == pending
+                && value["final_total"] == final_count
+                && value["retained_total"] == examined
+                && value["scanned_keys"] == 0,
+            "PAYMENT_BACKLOG_LIFECYCLE",
+        );
+    }
     need(
         value["state"] == "complete"
             && value["pending_total"] == pending
@@ -885,7 +1358,7 @@ async fn run_case() -> Check {
     let before_metrics_head = checked(writer.committed_head(), "METRICS_HEAD_BEFORE")?;
     let before_metrics_sequence =
         checked(writer.status(), "METRICS_STATUS_BEFORE")?.durable_sequence;
-    let metric_fields = &[
+    let mut metric_fields = vec![
         "diagnostics",
         "submitted",
         "rejected",
@@ -899,16 +1372,33 @@ async fn run_case() -> Check {
         "transport",
         "network_admission",
         "verification_work_pool",
+        "abci",
+        "verification",
+        "certificates",
+        "writer",
         "storage",
     ];
+    // The genuine fixture can be qualified with the production opt-in in a
+    // separate process. Disabled runs retain their exact original public shape.
+    let bench_events_enabled = node.metrics.bench_enabled();
+    if bench_events_enabled {
+        metric_fields.push("bench_events");
+    }
     let metrics = success(
         &node,
         &mut scan,
         Request::GetMetrics,
         Some(format!("Bearer {token}")),
-        metric_fields,
+        &metric_fields,
     )
     .await?;
+    nsr_metric_aggregates(
+        &metrics,
+        std::env::var_os("CEC_P1_METRICS").is_some_and(|value| value == "1"),
+    )?;
+    if bench_events_enabled {
+        nsr_bench_event_metric_aggregates(&metrics["bench_events"])?;
+    }
     for field in ["reserve", "publish", "collector", "verify"] {
         shape(&metrics[field], &["samples", "p50_us", "p95_us", "p99_us"])?;
     }
@@ -945,7 +1435,7 @@ async fn run_case() -> Check {
         admission["schema"] == "cec-network-admission-v1"
             && admission["scope"]
                 == "aggregate CEC frame allocations and codec read streams since transport start; counters sampled independently; excludes kernel/Noise/Yamux buffers and caller-owned bytes"
-            && admission["queued_bytes_limit"] == 32 * 1024 * 1024
+            && admission["queued_bytes_limit"] == 512 * 1024 * 1024
             && admission["read_streams_limit"] == 2
             && admission["admitted_requests_limit"] == 2
             && admission["per_peer_requests_limit"] == 1,
@@ -1130,7 +1620,7 @@ async fn run_case() -> Check {
         &mut scan,
         Request::GetMetrics,
         Some(format!("Bearer {token}")),
-        metric_fields,
+        &metric_fields,
     )
     .await?;
     need(
@@ -1266,10 +1756,277 @@ async fn run_case() -> Check {
         scan.responses == 34 && started.elapsed().as_secs() < 180,
         "CASE_BOUND",
     )?;
+    need(
+        bench_events_enabled == std::env::var_os("CEC_BENCH_NODE_EVENTS").is_some(),
+        "BENCH_EVENT_OPT_IN",
+    )?;
+    let (bench_bytes, bench_records, cold_records) = if bench_events_enabled {
+        let before = node.metrics.snapshot();
+        let coverage = scan_private_bench_events(&scan, &before["bench_events"])?;
+        need(
+            node.metrics.snapshot()["bench_events"] == before["bench_events"],
+            "BENCH_EVENT_SCAN_CHANGED_OBSERVATIONS",
+        )?;
+        coverage
+    } else {
+        need(
+            node.metrics.snapshot().get("bench_events").is_none(),
+            "BENCH_EVENT_DISABLED_SURFACE",
+        )?;
+        (0, 0, 0)
+    };
+    println!(
+        "NODE_PRIVATE_OUTPUT_BENCH_SCAN enabled={} bytes={bench_bytes} records={bench_records} cold_records={cold_records} raw_hex_base64_json_patterns={}",
+        u8::from(bench_events_enabled),
+        u8::from(bench_events_enabled)
+    );
+    println!(
+        "NODE_PRIVATE_OUTPUT_BENCH_METRICS enabled={}",
+        u8::from(bench_events_enabled)
+    );
     println!(
         "NODE_PRIVATE_OUTPUT_NATIVE_PASS proofs=2 response_bodies=34 admission_origin_cases=4 api_operations=9 unknown_anchor_rejections=2 coalesced_hint=1 unknown_anchor_admission=0 durable_receipt=1 actual_input_path=1 ovk_scopes=4 payment_backlog_snapshots=4 payment_backlog_pending=1 payment_backlog_final=1 payment_backlog_checkpointed=1 storage_samples=2 metrics_auth_rejections=2 metrics_reader_busy=1 metrics_durable_mutations=0 application_checkpoint=1 live_http=0 native_signed_blocks=0"
     );
     Ok(())
+}
+
+#[test]
+fn nsr_metrics_closed_aggregates_reject_unknown_fields_and_disabled_work() {
+    let mut abci = cec_abci::callback_metrics::snapshot();
+    abci["enabled"] = json!(false);
+    for name in ["candidate_hits", "candidate_misses", "state_rechecks"] {
+        abci[name] = json!(0);
+    }
+    for call in abci["calls"].as_object_mut().unwrap().values_mut() {
+        *call = json!({"count":0,"total_ns":0,"max_ns":0});
+    }
+    abci["prepare_proposal_native_limit"] =
+        json!({"observations":0,"min_bytes":null,"max_bytes":null});
+    for field in CANDIDATE_CACHE_COUNTS {
+        if !matches!(*field, "count_limit_per_cache" | "byte_limit_per_cache") {
+            abci["candidate_cache"][*field] = json!(0);
+        }
+    }
+    let zero_counters = [
+        "snapshot_calls",
+        "persist_state_clone_calls",
+        "ledger_keys_visited",
+        "ledger_records_emitted",
+        "durable_records_emitted",
+        "stage_calls",
+        "commit_calls",
+    ]
+    .into_iter()
+    .map(|name| (name.to_owned(), json!(0)))
+    .collect::<serde_json::Map<_, _>>();
+    let zero_timings = [
+        "writer_lock_wait",
+        "writer_lock_hold",
+        "record_generation",
+        "guard_prepare",
+        "database_write",
+        "guard_commit",
+    ]
+    .into_iter()
+    .map(|name| (name.to_owned(), json!({"calls":0,"total_ns":0})))
+    .collect::<serde_json::Map<_, _>>();
+    let metrics = json!({
+        "verification":cec_crypto::VerificationStats::default().as_json(),
+        "certificates":{
+            "strict_signature_calls":0,"strict_signature_ns":0,"positive_hits":0,"misses":0,
+            "evictions":0,"items":0,"bytes":0,"item_limit":256,"byte_limit":2*1024*1024,
+            "duration_scope":"upstream strict verifier monotonic wall nanoseconds, including failed calls",
+        },
+        "abci":abci,
+        "writer":{
+            "schema":"cec-p1-writer-metrics-v1","enabled":false,"counters":zero_counters,"timings":zero_timings,
+            "scope":"first-party writer calls and synchronous persistence brackets",
+            "record_generation_scope":"State::apply current-state checks, transition planning, event encoding and logical record generation",
+            "snapshot_consistency":"individual atomic observations, not one transactional census",
+            "durability_measurement":"method elapsed time; not isolated physical fsync or power-loss proof",
+        },
+    });
+    nsr_metric_aggregates(&metrics, false).unwrap();
+    for group in ["verification", "certificates", "abci", "writer"] {
+        let mut invalid = metrics.clone();
+        invalid[group]["payment_details"] = json!([]);
+        assert_eq!(nsr_metric_aggregates(&invalid, false), Err("OUTPUT_FIELDS"));
+    }
+    for (pointer, value, error) in [
+        (
+            "/abci/candidate_cache/payment_details",
+            json!({"secret":"private"}),
+            "OUTPUT_FIELDS",
+        ),
+        (
+            "/abci/candidate_cache/charged_bytes",
+            json!({"private_path":"private"}),
+            "METRIC_AGGREGATE_COUNT",
+        ),
+        (
+            "/abci/candidate_cache/scope",
+            json!("RSS or transaction identifiers"),
+            "CANDIDATE_CACHE_AGGREGATE_SCOPE",
+        ),
+        (
+            "/abci/candidate_cache/count_limit_per_cache",
+            json!(5),
+            "CANDIDATE_CACHE_AGGREGATE_SCOPE",
+        ),
+        (
+            "/abci/candidate_cache/byte_limit_per_cache",
+            json!(0),
+            "CANDIDATE_CACHE_AGGREGATE_SCOPE",
+        ),
+        (
+            "/abci/candidate_cache/retained_count",
+            json!(1),
+            "CANDIDATE_CACHE_DISABLED_DEFAULT",
+        ),
+        (
+            "/verification/proof_checks",
+            json!("1"),
+            "METRIC_AGGREGATE_COUNT",
+        ),
+        (
+            "/certificates/items",
+            json!(257),
+            "CERTIFICATE_AGGREGATE_SCOPE",
+        ),
+        (
+            "/abci/calls/commit/payment_details",
+            json!([]),
+            "OUTPUT_FIELDS",
+        ),
+        (
+            "/writer/timings/database_write/payment_details",
+            json!([]),
+            "OUTPUT_FIELDS",
+        ),
+        (
+            "/writer/scope",
+            json!("physical fsync proof"),
+            "WRITER_AGGREGATE_SCOPE",
+        ),
+        ("/abci/candidate_hits", json!(1), "ABCI_DISABLED_DEFAULT"),
+        (
+            "/writer/counters/snapshot_calls",
+            json!(1),
+            "WRITER_DISABLED_DEFAULT",
+        ),
+        (
+            "/writer/timings/database_write/total_ns",
+            json!(1),
+            "WRITER_DISABLED_DEFAULT",
+        ),
+        (
+            "/abci/prepare_proposal_native_limit/min_bytes",
+            json!(0),
+            "ABCI_NATIVE_LIMIT_UNOBSERVED",
+        ),
+    ] {
+        let mut invalid = metrics.clone();
+        // Unknown fields are introduced deliberately into an existing closed object.
+        if let Some((object, field)) = pointer.rsplit_once("/payment_details") {
+            assert!(field.is_empty());
+            invalid.pointer_mut(object).unwrap()["payment_details"] = value;
+        } else {
+            *invalid.pointer_mut(pointer).unwrap() = value;
+        }
+        assert_eq!(nsr_metric_aggregates(&invalid, false), Err(error));
+    }
+    let mut opted_in = metrics;
+    opted_in["abci"]["enabled"] = json!(true);
+    opted_in["writer"]["enabled"] = json!(true);
+    opted_in["abci"]["candidate_hits"] = json!(1);
+    opted_in["writer"]["counters"]["snapshot_calls"] = json!(1);
+    opted_in["writer"]["timings"]["database_write"] = json!({"calls":1,"total_ns":1});
+    opted_in["abci"]["prepare_proposal_native_limit"] =
+        json!({"observations":1,"min_bytes":32*1024*1024,"max_bytes":32*1024*1024});
+    opted_in["abci"]["candidate_cache"]["live_caches"] = json!(1);
+    opted_in["abci"]["candidate_cache"]["retained_count"] = json!(1);
+    opted_in["abci"]["candidate_cache"]["charged_bytes"] = json!(1024);
+    nsr_metric_aggregates(&opted_in, true).unwrap();
+    for field in ["tx_id_hex", "path", "private_records"] {
+        let mut invalid = opted_in.clone();
+        invalid["abci"]["candidate_cache"][field] = json!(["private"]);
+        assert_eq!(nsr_metric_aggregates(&invalid, true), Err("OUTPUT_FIELDS"));
+    }
+}
+
+#[test]
+fn nsr_bench_event_metric_surface_is_closed_and_canary_scanned() {
+    let events = json!({"schema":"cec-bench-node-events-v1", "enabled":true, "complete":true,
+        "events_written":1,"last_sequence":1,"event_failures":0,"write_failures":0,"lock_losses":0,
+        "failure":null,"clock":"CLOCK_MONOTONIC",
+        "scope":"private append-only observations; instrumentation overhead unquantified; receipt retention is COMPLETE availability, engine submission is not native finality"});
+    nsr_bench_event_metric_aggregates(&events).unwrap();
+    let canary = [0x9du8; 32];
+    let mut scan = Scan::new();
+    scan.add(&canary).unwrap();
+    scan.raw(&serde_json::to_vec(&events).unwrap()).unwrap();
+    for field in ["tx_id_hex", "path", "private_records"] {
+        let mut invalid = events.clone();
+        invalid[field] = json!(hex::encode(canary));
+        assert_eq!(
+            nsr_bench_event_metric_aggregates(&invalid),
+            Err("OUTPUT_FIELDS")
+        );
+        assert_eq!(
+            scan.raw(&serde_json::to_vec(&invalid).unwrap()),
+            Err("PUBLIC_OUTPUT_CANARY")
+        );
+    }
+    let mut nested = events.clone();
+    nested["events_written"] = json!({"private_records":hex::encode(canary)});
+    assert_eq!(
+        nsr_bench_event_metric_aggregates(&nested),
+        Err("METRIC_AGGREGATE_COUNT")
+    );
+    let mut incomplete = events.clone();
+    incomplete["complete"] = json!(false);
+    assert_eq!(
+        nsr_bench_event_metric_aggregates(&incomplete),
+        Err("BENCH_EVENT_AGGREGATE_SCOPE")
+    );
+}
+
+#[test]
+fn nsr_payment_backlog_durable_aggregate_public_shape_and_null_contract() {
+    let value = json!({
+        "schema":"cec-local-payment-backlog-v2", "scope":"local_retained_cec_payments",
+        "state":"complete", "observation":"durable_aggregate", "pending_total":300,
+        "final_total":150, "retained_total":1450, "scanned_keys":0, "unavailable_reason":null,
+    });
+    payment_backlog(&value).unwrap();
+    complete_payment_backlog(&value, 300, 150, 1450).unwrap();
+    for (field, replacement) in [
+        ("retained_total", json!(449)),
+        ("pending_total", json!(null)),
+        ("scanned_keys", json!(1)),
+        ("state", json!("truncated")),
+        ("pending_total", json!(u64::MAX)),
+        ("observation", json!("global_finality")),
+    ] {
+        let mut invalid = value.clone();
+        invalid[field] = replacement;
+        assert!(payment_backlog(&invalid).is_err());
+    }
+    for reason in [
+        "SIGNING_HALTED",
+        "STORAGE_FAILURE",
+        "STORE_INTEGRITY_FAILURE",
+    ] {
+        let mut unavailable = value.clone();
+        unavailable["state"] = json!("unavailable");
+        unavailable["unavailable_reason"] = json!(reason);
+        for field in ["pending_total", "final_total", "retained_total"] {
+            unavailable[field] = Value::Null;
+        }
+        payment_backlog(&unavailable).unwrap();
+        unavailable["pending_total"] = json!(0);
+        assert!(payment_backlog(&unavailable).is_err());
+    }
 }
 
 #[test]

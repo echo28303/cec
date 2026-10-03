@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"time"
 
+	cfg "github.com/cometbft/cometbft/config"
+	cmtflags "github.com/cometbft/cometbft/libs/cli/flags"
 	"github.com/cometbft/cometbft/libs/log"
 	"github.com/cometbft/cometbft/libs/service"
 	"github.com/cometbft/cometbft/node"
@@ -41,6 +43,19 @@ type syncNativeLogger struct {
 	module         string
 	moduleSet      bool
 	invalidContext bool
+}
+
+// Keep the close-error observer outside the configured output filter: even a
+// suppressed native Error must still fail shutdown when it is unexpected.
+func newSyncNativeLogger(level string, output io.Writer, closeErrors *syncNativeCloseErrors) (syncNativeLogger, error) {
+	inner := log.NewTMJSONLogger(log.NewSyncWriter(output))
+	filtered, err := cmtflags.ParseLogLevel(level, inner, cfg.DefaultLogLevel)
+	if err != nil {
+		// The upstream parser error includes configuration text. Expose only a
+		// fixed class, before the provider can establish native signing state.
+		return syncNativeLogger{}, errors.New("native sync startup log level refused")
+	}
+	return syncNativeLogger{inner: filtered, close: closeErrors}, nil
 }
 
 func (logger syncNativeLogger) Debug(message string, fields ...interface{}) {
@@ -487,7 +502,10 @@ func runGuardedNativeWithControl(options launchOptions) (result error) {
 		return nil
 	}
 	closeErrors := &syncNativeCloseErrors{}
-	logger := syncNativeLogger{inner: log.NewTMJSONLogger(log.NewSyncWriter(os.Stdout)), close: closeErrors}
+	logger, err := newSyncNativeLogger(configuration.LogLevel, os.Stdout, closeErrors)
+	if err != nil {
+		return err
+	}
 	provider := &guardedProvider{options: options}
 	native, err := provider.provide(configuration, logger)
 	if err != nil {

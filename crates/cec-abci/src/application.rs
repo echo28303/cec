@@ -15,12 +15,75 @@ use tendermint_proto::v0_38::abci::*;
 
 #[derive(Clone)]
 pub struct CecApplication {
+    #[cfg(not(test))]
     writer: Arc<DurableWriter>,
+    #[cfg(test)]
+    writer: TestApplicationWriter,
     genesis: Arc<ApplicationGenesis>,
     selected_commit: Arc<Mutex<Option<(u64, Id)>>>,
     candidates: Arc<Mutex<crate::candidate_cache::CandidateCache>>,
     crypto: Arc<cec_crypto::NativeCrypto>,
     handshake_observed: Arc<AtomicBool>,
+}
+
+// Test binaries can exercise the real read-only callbacks over authenticated
+// public history without opening/copying a signer identity or durable database.
+// This entire type disappears from non-test builds; ordinary test fixtures still
+// delegate every operation to their real durable writer.
+#[cfg(test)]
+#[derive(Clone)]
+enum TestApplicationWriter {
+    Durable(Arc<DurableWriter>),
+    PublicSnapshot(Ledger),
+}
+
+#[cfg(test)]
+impl TestApplicationWriter {
+    fn durable(&self) -> &DurableWriter {
+        match self {
+            Self::Durable(writer) => writer,
+            Self::PublicSnapshot(_) => {
+                panic!("CEC_TEST_PUBLIC_SNAPSHOT_DURABLE_CALLBACK_REFUSED")
+            }
+        }
+    }
+    fn snapshot(&self) -> Result<Ledger, cec_store::StoreError> {
+        match self {
+            Self::Durable(writer) => writer.snapshot(),
+            Self::PublicSnapshot(snapshot) => Ok(snapshot.clone()),
+        }
+    }
+    fn committed_head(&self) -> Result<cec_store::CommittedHead, cec_store::StoreError> {
+        self.durable().committed_head()
+    }
+    fn checkpoint_record(
+        &self,
+        height: u64,
+    ) -> Result<Option<cec_store::CheckpointRecord>, cec_store::StoreError> {
+        self.durable().checkpoint_record(height)
+    }
+    fn prepare_checkpoint(
+        &self,
+        height: u64,
+        entries: &[Vec<u8>],
+        hash: Id,
+    ) -> Result<cec_store::CheckpointRecord, cec_store::StoreError> {
+        self.durable().prepare_checkpoint(height, entries, hash)
+    }
+    fn stage_checkpoint(
+        &self,
+        prepared: cec_ledger::PreparedCheckpoint,
+        hash: Id,
+    ) -> Result<cec_store::CheckpointRecord, cec_store::StoreError> {
+        self.durable().stage_checkpoint(prepared, hash)
+    }
+    fn commit_checkpoint(
+        &self,
+        height: u64,
+        input_hash: Id,
+    ) -> Result<cec_store::CommittedHead, cec_store::StoreError> {
+        self.durable().commit_checkpoint(height, input_hash)
+    }
 }
 
 fn require<T>(result: Result<T, impl std::fmt::Display>) -> T {
@@ -73,7 +136,36 @@ impl CecApplication {
         }
         let crypto = writer.crypto();
         Ok(Self {
+            #[cfg(not(test))]
             writer,
+            #[cfg(test)]
+            writer: TestApplicationWriter::Durable(writer),
+            genesis,
+            selected_commit: Arc::new(Mutex::new(None)),
+            candidates: Arc::new(Mutex::new(crate::candidate_cache::CandidateCache::default())),
+            crypto,
+            handshake_observed: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Only the test binary exposes this public-history callback fixture.
+    /// Monetary verification still uses the checked production NativeCrypto.
+    #[cfg(test)]
+    pub(crate) fn from_public_snapshot_for_test(
+        genesis: Arc<ApplicationGenesis>,
+        snapshot: Ledger,
+        crypto: Arc<cec_crypto::NativeCrypto>,
+        binding: (cec_core::wire::Context, Id),
+    ) -> Result<Self, cec_store::StoreError> {
+        if snapshot.context() != genesis.ledger().context()
+            || snapshot.genesis_hash() != genesis.ledger().genesis_hash()
+            || snapshot.context() != binding.0
+            || snapshot.genesis_hash() != binding.1
+        {
+            return Err(cec_store::StoreError::Configuration);
+        }
+        Ok(Self {
+            writer: TestApplicationWriter::PublicSnapshot(snapshot),
             genesis,
             selected_commit: Arc::new(Mutex::new(None)),
             candidates: Arc::new(Mutex::new(crate::candidate_cache::CandidateCache::default())),

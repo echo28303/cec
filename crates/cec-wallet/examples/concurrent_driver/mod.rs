@@ -31,9 +31,16 @@ const MAX_MEASURED_ACTIONS: usize = 15;
 const MAX_V3_MEASURED_ACTIONS: usize = 61;
 const TICK: Duration = Duration::from_millis(20);
 const EVENT_QUEUE: usize = 128;
+// NSR event delivery may wait for a bounded trace-snapshot stall. This is an
+// operational harness deadline; original action/native timers remain unchanged.
+const NSR_EVENT_DELIVERY_WAIT: Duration = Duration::from_secs(5);
 const MAX_RECORD: usize = 64 * 1024;
 const MAX_JOURNAL: usize = 4 * 1024 * 1024;
 const MAX_V3_JOURNAL: usize = 16 * 1024 * 1024;
+const MAX_NSR_JOURNAL: usize = 512 * 1024 * 1024;
+const MAX_NSR_ACTIONS: usize = 1000;
+const MAX_NSR_PREPARATION_WORKERS: usize = 8;
+const TIMED_PROOF_THREADS: usize = 2;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -59,13 +66,35 @@ struct ConcurrentPlan {
     retry_rounds: u8,
     #[serde(default, deserialize_with = "barrier::present_plan")]
     w07_barrier: Option<barrier::BarrierPlan>,
+    #[serde(default, deserialize_with = "present_offered_interval_ms")]
+    action_deadline_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "present_offered_interval_ms")]
+    preparation_deadline_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "present_preparation_workers")]
+    preparation_workers: Option<usize>,
+    #[serde(default, deserialize_with = "present_preparation_workers")]
+    issuer_workers: Option<usize>,
 }
 fn present_offered_interval_ms<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<u64>, D::Error> {
     u64::deserialize(deserializer).map(Some)
 }
+fn present_preparation_workers<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<usize>, D::Error> {
+    usize::deserialize(deserializer).map(Some)
+}
 impl ConcurrentPlan {
+    fn is_nsr(&self) -> bool {
+        self.schema == "cec-concurrent-load-plan-v5"
+    }
+    fn shared_recipient(&self) -> bool {
+        self.is_v3() || self.is_nsr()
+    }
+    fn action_ns(&self) -> u64 {
+        self.action_deadline_seconds.unwrap_or(120) * 1_000_000_000
+    }
     fn is_w08(&self) -> bool {
         self.schema == "cec-concurrent-load-plan-v4"
     }
@@ -92,12 +121,12 @@ impl ConcurrentPlan {
         if after_warmup {
             if self.is_w07() {
                 (1..=self.measured_actions).collect()
-            } else if self.is_v3() {
+            } else if self.shared_recipient() {
                 vec![1]
             } else {
                 vec![]
             }
-        } else if self.is_v3() && !self.is_w07() {
+        } else if self.shared_recipient() && !self.is_w07() {
             vec![0, 1]
         } else {
             (0..=self.measured_actions).collect()
@@ -108,10 +137,40 @@ impl ConcurrentPlan {
         if let Some(barrier) = &self.w07_barrier {
             barrier.validate(self)?;
         }
+        let nsr_fields = self.action_deadline_seconds.is_some()
+            || self.preparation_deadline_seconds.is_some()
+            || self.preparation_workers.is_some()
+            || self.issuer_workers.is_some();
+        require(self.is_nsr() || !nsr_fields, "CONCURRENT_NSR_FIELDS")?;
         let common = self.artifact_poll_interval_ms == 1000
             && self.history_poll_interval_ms == 1000
             && self.observer_roles == 2
             && self.retry_rounds == 2;
+        if self.is_nsr() {
+            let offered = u64::try_from(self.measured_actions)
+                .ok()
+                .and_then(|count| count.checked_mul(self.arrival_interval_ms));
+            return require(
+                common
+                    && self.w07_barrier.is_none()
+                    && (1..=MAX_NSR_ACTIONS).contains(&self.measured_actions)
+                    && (1..=5000).contains(&self.arrival_interval_ms)
+                    && offered == self.offered_interval_ms
+                    && offered.is_some_and(|v| v <= 600000)
+                    && (1..=900).contains(&self.drain_seconds)
+                    && self
+                        .action_deadline_seconds
+                        .is_some_and(|v| (1..=600).contains(&v))
+                    && self
+                        .preparation_deadline_seconds
+                        .is_some_and(|v| (1..=7200).contains(&v))
+                    && self
+                        .preparation_workers
+                        .is_some_and(|v| (1..=MAX_NSR_PREPARATION_WORKERS).contains(&v))
+                    && self.issuer_workers.is_some_and(|v| (1..=8).contains(&v)),
+                "CONCURRENT_NSR_PLAN",
+            );
+        }
         if self.is_w08() {
             return require(
                 common
@@ -160,7 +219,10 @@ impl ConcurrentPlan {
     }
     fn validate_reference_plan(&self, plan: &Plan) -> Result<()> {
         self.shape()?;
-        let reference_version = if self.is_v3() {
+        let reference_version = if self.is_nsr() {
+            plan.schema == "cec-wallet-end-to-end-plan-v4"
+                && plan.drain_seconds == Some(self.drain_seconds)
+        } else if self.is_v3() {
             plan.schema == "cec-wallet-end-to-end-plan-v3"
                 && plan.drain_seconds == Some(self.drain_seconds)
         } else {
@@ -173,8 +235,16 @@ impl ConcurrentPlan {
                 && plan.actions[1..]
                     .iter()
                     .all(|a| a.sample == Sample::Measured && a.depends_on.is_none())
-                && plan.actions.iter().all(|a| a.deadline_seconds == 120)
-                && plan.max_polls_per_action == 120
+                && plan
+                    .actions
+                    .iter()
+                    .all(|a| a.deadline_seconds == self.action_deadline_seconds.unwrap_or(120))
+                && plan.max_polls_per_action
+                    == if self.is_nsr() {
+                        self.action_deadline_seconds.unwrap_or(120) as u32
+                    } else {
+                        120
+                    }
                 && plan.artifact_timeout_ms == 2000
                 && plan.poll_interval_ms == 1000
                 && plan.max_exact_retries == 2,
@@ -183,7 +253,7 @@ impl ConcurrentPlan {
     }
     fn validate_wallet_layout(&self, plan: &Plan, config_paths: &BTreeSet<PathBuf>) -> Result<()> {
         self.validate_reference_plan(plan)?;
-        if self.is_v3() && !self.is_w07() {
+        if self.shared_recipient() && !self.is_w07() {
             let senders = plan
                 .actions
                 .iter()
@@ -242,7 +312,7 @@ impl ConcurrentPlan {
         }
         require(
             config_paths.len()
-                == if self.is_v3() && !self.is_w07() {
+                == if self.shared_recipient() && !self.is_w07() {
                     self.measured_actions + 3
                 } else {
                     2 * (self.measured_actions + 1)
@@ -258,8 +328,11 @@ impl ConcurrentPlan {
         let mut caches = BTreeSet::new();
         for config in run.configs.values() {
             require(
-                config.proof_threads == 2
-                    && wallets.insert(&config.wallet_dir)
+                config.proof_threads == 2,
+                "CONCURRENT_WALLET_PROOF_THREADS",
+            )?;
+            require(
+                wallets.insert(&config.wallet_dir)
                     && keyrings.insert(&config.keyring_dir)
                     && caches.insert(&config.history_cache),
                 "CONCURRENT_DISTINCT_PRIVATE_PATHS",
@@ -280,6 +353,7 @@ struct Window {
     calibration: bool,
     version: u8,
     deadline_skew_ns: u64,
+    action_limit_ns: u64,
 }
 impl Window {
     fn new(start: u64) -> Result<Self> {
@@ -289,6 +363,18 @@ impl Window {
         plan.shape()?;
         if plan.schema == "cec-concurrent-load-plan-v1" {
             return Self::new(start);
+        }
+        if plan.is_nsr() {
+            let mut window = Self::bounded_version(
+                start,
+                plan.measured_actions,
+                plan.arrival_interval_ms * 1_000_000,
+                plan.drain_seconds * 1_000_000_000,
+                5,
+            )?;
+            window.action_limit_ns = plan.action_ns();
+            window.deadline(window.count)?;
+            return Ok(window);
         }
         if plan.is_v3() {
             return Self::bounded_v3(
@@ -342,7 +428,9 @@ impl Window {
         drain_ns: u64,
         version: u8,
     ) -> Result<Self> {
-        let count_limit = if version == 3 {
+        let count_limit = if version == 5 {
+            MAX_NSR_ACTIONS
+        } else if version == 3 {
             MAX_V3_MEASURED_ACTIONS
         } else {
             MAX_MEASURED_ACTIONS
@@ -355,7 +443,12 @@ impl Window {
                     SPACING_NS
                 })
                     .contains(&spacing_ns)
-                && (1..=DRAIN_NS).contains(&drain_ns),
+                && (1..=if version == 5 {
+                    900_000_000_000
+                } else {
+                    DRAIN_NS
+                })
+                    .contains(&drain_ns),
             if version == 3 {
                 "CONCURRENT_SUSTAINED_PLAN"
             } else {
@@ -375,6 +468,7 @@ impl Window {
             calibration: version == 1,
             version,
             deadline_skew_ns: 0,
+            action_limit_ns: ACTION_NS,
         };
         window.census_deadline()?;
         Ok(window)
@@ -388,7 +482,7 @@ impl Window {
     fn deadline(self, index: usize) -> Result<u64> {
         Ok(self
             .scheduled(index)?
-            .checked_add(ACTION_NS)
+            .checked_add(self.action_limit_ns)
             .ok_or(Failure("CLOCK_BOUND"))?
             .checked_sub(self.deadline_skew_ns)
             .ok_or(Failure("CLOCK_BOUND"))?
@@ -484,6 +578,13 @@ impl ClockBridge {
     }
 }
 
+pub(super) fn measurement_clock_bridge(origin: Instant) -> Result<Value> {
+    checked(
+        serde_json::to_value(ClockBridge::capture(origin)?),
+        "CLOCK_BRIDGE_ENCODING",
+    )
+}
+
 fn monotonic_ns() -> Result<u64> {
     let mut value = libc::timespec {
         tv_sec: 0,
@@ -508,6 +609,14 @@ fn monotonic_ns() -> Result<u64> {
         .ok_or(Failure("CLOCK_MONOTONIC_BOUND"))
 }
 
+fn retain_primary_error(primary: &mut Option<Failure>, error: Failure) {
+    // Role joins are ordered by topology, not by causal failure time. A peer's
+    // cancellation must not mask the substantive error in another durable role.
+    if primary.is_none_or(|old| old.0 == "ROLE_CANCELLED" && error.0 != "ROLE_CANCELLED") {
+        *primary = Some(error);
+    }
+}
+
 fn pause_until(origin: Instant, until: u64, cancelled: &AtomicBool) -> bool {
     while !cancelled.load(Ordering::SeqCst) && ns(origin) < until {
         thread::sleep(TICK.min(Duration::from_nanos(until - ns(origin).min(until))));
@@ -516,8 +625,21 @@ fn pause_until(origin: Instant, until: u64, cancelled: &AtomicBool) -> bool {
 }
 
 fn save_json(directory: &Path, name: &str, value: &impl Serialize) -> Result<()> {
+    save_json_with_limit(directory, name, value, MAX_TRACE)
+}
+
+fn save_json_with_limit(
+    directory: &Path,
+    name: &str,
+    value: &impl Serialize,
+    maximum: usize,
+) -> Result<()> {
+    require(
+        matches!(maximum, MAX_TRACE | MAX_NSR_TRACE),
+        "CONCURRENT_TRACE_LIMIT",
+    )?;
     let bytes = checked(serde_json::to_vec_pretty(value), "CONCURRENT_ENCODING")?;
-    require(bytes.len() <= MAX_TRACE, "CONCURRENT_TRACE_LIMIT")?;
+    require(bytes.len() <= maximum, "CONCURRENT_TRACE_LIMIT")?;
     let temporary = directory.join(format!("{name}.next"));
     let mut file = checked(
         OpenOptions::new()
@@ -612,7 +734,7 @@ fn after_warmup_snapshot(
             index,
             Some("after_warmup"),
         )?;
-        if plan.is_w07() && height > newest_height {
+        if (plan.is_w07() || plan.is_nsr()) && height > newest_height {
             newest_height = height;
             newest = Some(&run.configs[&run.plan.actions[index].recipient_config]);
         }
@@ -636,6 +758,49 @@ fn after_warmup_snapshot(
     })
 }
 
+fn preparation_proof_pool(plan: &ConcurrentPlan) -> Result<rayon::ThreadPool> {
+    plan.shape()?;
+    require(
+        plan.is_nsr() && plan.kind == Kind::ConsensusOnly,
+        "PREGEN_PROOF_POOL_SCOPE",
+    )?;
+    let threads = plan
+        .preparation_workers
+        .ok_or(Failure("CONCURRENT_NSR_PLAN"))?;
+    checked(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("cec-nsr-preparation-{index}"))
+            .build(),
+        "PREGEN_PROOF_POOL_FAILED",
+    )
+}
+
+fn setup_bounds(plan: &ConcurrentPlan) -> Value {
+    let mut bounds = json!({"warmup":1,"measured":plan.measured_actions,"setup_is_measured":false});
+    if plan.is_nsr() {
+        bounds["preparation_execution"] = preparation_execution_bounds(plan, None);
+    }
+    bounds
+}
+
+fn preparation_execution_bounds(plan: &ConcurrentPlan, pool: Option<&rayon::ThreadPool>) -> Value {
+    let preparation_threads = if plan.kind == Kind::ConsensusOnly {
+        plan.preparation_workers
+    } else {
+        None
+    };
+    json!({
+        "schema":"cec-nsr-preparation-execution-v1",
+        "scope":"one shared local Rayon pool during genuine proof preparation only; no timed or legacy pool change",
+        "configured_proof_threads":preparation_threads,
+        "actual_proof_threads":pool.map(rayon::ThreadPool::current_num_threads),
+        "pool_created":pool.is_some(),
+        "wallet_workers":preparation_threads.map(|workers| workers.min(plan.measured_actions)),
+        "result_queue_capacity":preparation_threads.map(|workers| workers.min(plan.measured_actions)),
+        "timed_global_proof_threads":TIMED_PROOF_THREADS})
+}
+
 fn initial_setup(
     run: &Run,
     writer: &Writer,
@@ -645,7 +810,7 @@ fn initial_setup(
 ) -> Result<(Snapshot, BTreeMap<usize, Pending>)> {
     let setup_writer = Writer::new(&writer.directory.join("setup"))?;
     let mut trace = Trace {
-        schema: if plan.is_v3() {
+        schema: if plan.shared_recipient() {
             "cec-concurrent-load-setup-v2"
         } else {
             "cec-concurrent-load-setup-v1"
@@ -656,7 +821,7 @@ fn initial_setup(
         run_manifest_sha256: run.plan.run_manifest_sha256.clone(),
         mode: mode_name(run.genesis.ledger().descriptor().mode()),
         provenance: provenance()?,
-        bounds: json!({"warmup":1,"measured":plan.measured_actions,"setup_is_measured":false}),
+        bounds: setup_bounds(plan),
         setup_commands: Vec::new(),
         initial_empty_wallet_checks: Vec::new(),
         actions: run.plan.actions.iter().map(Observation::new).collect(),
@@ -670,14 +835,14 @@ fn initial_setup(
             &setup_writer,
             origin,
             index,
-            plan.is_v3().then_some("before_warmup"),
+            plan.shared_recipient().then_some("before_warmup"),
         )?;
     }
     let started = ns(origin);
     trace.actions[0].started_ns = Some(started);
     trace.actions[0].deadline_ns = Some(
         started
-            .checked_add(ACTION_NS)
+            .checked_add(plan.action_ns())
             .ok_or(Failure("CLOCK_BOUND"))?,
     );
     trace.actions[0].outcome = "RUNNING";
@@ -704,7 +869,9 @@ fn initial_setup(
     drop(lock);
     let snapshot = after_warmup_snapshot(run, &mut trace, &setup_writer, origin, plan, snapshot)?;
     let mut prepared = BTreeMap::new();
-    if plan.kind == Kind::ConsensusOnly {
+    if plan.kind == Kind::ConsensusOnly && plan.is_nsr() {
+        prepared = prepare_nsr(run, &snapshot, &mut trace, &setup_writer, origin, plan)?;
+    } else if plan.kind == Kind::ConsensusOnly {
         let deadline = ns(origin)
             .checked_add(300_000_000_000)
             .ok_or(Failure("CLOCK_BOUND"))?;
@@ -782,21 +949,206 @@ fn initial_setup(
     Ok((snapshot, prepared))
 }
 
+// NSR preparation operates only on independent sender wallets. The shared
+// verifier and independently verified warmup replay are reused; no certificate,
+// receipt, API admission or signing-history mutation occurs during preparation.
+fn prepare_nsr(
+    run: &Run,
+    snapshot: &Snapshot,
+    trace: &mut Trace,
+    writer: &Writer,
+    origin: Instant,
+    plan: &ConcurrentPlan,
+) -> Result<BTreeMap<usize, Pending>> {
+    use std::sync::atomic::AtomicUsize;
+    let deadline = ns(origin)
+        .checked_add(
+            plan.preparation_deadline_seconds
+                .ok_or(Failure("CONCURRENT_NSR_PLAN"))?
+                * 1_000_000_000,
+        )
+        .ok_or(Failure("CLOCK_BOUND"))?;
+    let workers = plan
+        .preparation_workers
+        .ok_or(Failure("CONCURRENT_NSR_PLAN"))?
+        .min(plan.measured_actions);
+    // The historical/timed global pool stays at two threads. All bounded
+    // wallet workers borrow this single setup pool and the same verifier;
+    // no worker creates its own pool, keys, replay or wallet identity.
+    let proof_pool = preparation_proof_pool(plan)?;
+    let proof_threads = proof_pool.current_num_threads();
+    trace.bounds["preparation_execution"] = preparation_execution_bounds(plan, Some(&proof_pool));
+    writer.save(trace)?;
+    let crypto = run.genesis.crypto();
+    let next = AtomicUsize::new(1);
+    let cancelled = AtomicBool::new(false);
+    let mut prepared = BTreeMap::new();
+    let mut nullifiers = BTreeSet::new();
+    thread::scope(|scope| -> Result<()> {
+        let (sender, receiver) = mpsc::sync_channel(workers);
+        for _ in 0..workers {
+            let sender = sender.clone();
+            let next = &next;
+            let cancelled = &cancelled;
+            let proof_pool = &proof_pool;
+            let crypto = &crypto;
+            scope.spawn(move || {
+                while !cancelled.load(Ordering::SeqCst) {
+                    let index = next.fetch_add(1, Ordering::SeqCst);
+                    if index > plan.measured_actions {
+                        break;
+                    }
+                    // Keep verifier permit/single-flight waits and durable
+                    // wallet IO on this caller thread. Only the native proof
+                    // builder enters the one shared setup Rayon pool.
+                    let result = (|| {
+                        require(ns(origin) < deadline, "PREGEN_DEADLINE")?;
+                        run.stable_inputs(index)?;
+                        let config = &run.configs[&run.plan.actions[index].sender_config];
+                        let mut wallet = checked(
+                            Wallet::open(&config.wallet_dir, &config.keyring_dir),
+                            "PREGEN_WALLET",
+                        )?;
+                        checked(wallet.scan(crypto, &snapshot.replay), "PREGEN_SIGNED_SCAN")?;
+                        require(wallet.pending_ids().next().is_none(), "PREGEN_PENDING")?;
+                        let mut timings = cec_wallet::WalletTimings::new(origin);
+                        let submission = checked(
+                            wallet.prepare_payment_with_timings_in_proof_pool(
+                                crypto,
+                                &run.requests[index],
+                                &mut timings,
+                                proof_pool,
+                            ),
+                            "PREGEN_NATIVE_PREPARATION",
+                        )?;
+                        let bytes = submission.bytes().to_vec();
+                        let tx = *submission.tx_id();
+                        let ledger = snapshot.replay.ledger();
+                        let payment = checked(
+                            crypto.verify_payment(
+                                &bytes,
+                                &ledger.payment_context(),
+                                ledger.accepted_roots(),
+                            ),
+                            "PREGEN_NATIVE_VALIDATION",
+                        )?;
+                        let nfs = payment.nullifiers().to_vec();
+                        drop(wallet);
+                        require(
+                            original_payment(config, &tx)? == bytes,
+                            "PREGEN_DURABLE_BYTES",
+                        )?;
+                        require(ns(origin) <= deadline, "PREGEN_DEADLINE")?;
+                        Ok((
+                            Pending { index, tx, bytes },
+                            nfs,
+                            checked(timings.public_json(), "SAFE_TIMING_ENCODING")?,
+                        ))
+                    })();
+                    if sender.send(result).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        let mut failure = None;
+        for result in receiver {
+            match result {
+                Ok((payment, nfs, timings)) => {
+                    if !nfs.iter().all(|nf| nullifiers.insert(*nf)) {
+                        failure = Some(Failure("PREGEN_OVERLAPPING_NULLIFIER"));
+                        cancelled.store(true, Ordering::SeqCst);
+                        continue;
+                    }
+                    let index = payment.index;
+                    prepared.insert(index, payment);
+                    trace.setup_commands.push(json!({"kind":"genuine_pregeneration","action":index,
+                        "timings":timings,"workers":workers,"proof_threads":proof_threads,
+                        "scope":"genuine proof, verified funded snapshot and durable original bytes before offers; no certificates or admission"}));
+                    if let Err(error) = writer.save(trace) {
+                        failure = Some(error);
+                        cancelled.store(true, Ordering::SeqCst);
+                    }
+                }
+                Err(error) => {
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                    cancelled.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        require(prepared.len() == plan.measured_actions, "PREGEN_POPULATION")
+    })?;
+    Ok(prepared)
+}
+
+fn failure_diagnostic(phase: &'static str, code: &'static str) {
+    // Failure carries a static class, never an external error or private value.
+    // Bound its encoding too; do not print paths, argv, plan or error payloads.
+    let code = if !code.is_empty()
+        && code.len() <= 96
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        code
+    } else {
+        "UNKNOWN"
+    };
+    eprintln!(
+        "{}",
+        json!({"schema":"cec-concurrent-entry-failure-v1","state":"FAIL",
+            "phase":phase,"code":code})
+    );
+}
+
 fn execute(path: &Path, origin: Instant) -> Result<bool> {
+    let mut phase = "plan_read";
+    let result = execute_with_phase(path, origin, &mut phase);
+    if let Err(error) = result.as_ref() {
+        failure_diagnostic(phase, error.0);
+    }
+    result
+}
+
+fn execute_with_phase(path: &Path, origin: Instant, phase: &mut &'static str) -> Result<bool> {
     let raw = Zeroizing::new(read(path, MAX_PLAN, true)?);
+    *phase = "plan_decode";
     let plan: ConcurrentPlan = checked(serde_json::from_slice(&raw), "CONCURRENT_PLAN_ENCODING")?;
+    *phase = "plan_shape";
     plan.shape()?;
+    require(
+        plan.is_nsr() || raw.len() <= LEGACY_MAX_PLAN,
+        "CONCURRENT_PLAN_LIMIT",
+    )?;
     // Python admission authenticates the qualified build graph; native plan,
     // run and typed gate checks below remain independently mandatory.
+    *phase = "reference_load";
     let run = Run::load(&plan.reference_plan_file)?;
+    *phase = "plan_scope";
     inside(&run.plan.run_directory, path, true)?;
+    *phase = "wallet_layout";
     plan.validate(&run)?;
-    let writer = Writer::new(&run.plan.output_directory)?;
+    *phase = "writer_open";
+    let writer = if plan.is_nsr() {
+        Writer::new_nsr(&run.plan.output_directory)?
+    } else {
+        Writer::new(&run.plan.output_directory)?
+    };
+    *phase = "preoffer_environment";
+    nsr_preoffer_environment(&writer, plan.is_nsr())?;
+    *phase = "gate_open";
     let gate = if plan.is_w08() {
         Some(w08::Gate::open(&run, &plan, origin)?)
     } else {
         None
     };
+    *phase = "setup";
     let (initial, prepared) = match initial_setup(&run, &writer, origin, &plan, gate.as_ref()) {
         Ok(value) => value,
         Err(error) => {
@@ -810,11 +1162,22 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
             return Err(error);
         }
     };
-    let clock_bridge = if plan.is_v3() || plan.is_w08() {
+    *phase = "preoffer_barrier";
+    if let Err(error) = nsr_preoffer_barrier(&run, &writer, origin, plan.is_nsr()) {
+        save_json(
+            &writer.directory,
+            "failure.json",
+            &json!({"schema":"cec-concurrent-load-failure-v1","state":"FAIL","phase":"preoffer","code":error.0}),
+        )?;
+        return Err(error);
+    }
+    *phase = "clock_bridge";
+    let clock_bridge = if plan.shared_recipient() || plan.is_w08() {
         Some(ClockBridge::capture(origin)?)
     } else {
         None
     };
+    *phase = "release_barrier";
     let released = if let Some(barrier) = &plan.w07_barrier {
         match barrier::hold(
             barrier,
@@ -842,7 +1205,9 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
     } else {
         None
     };
+    *phase = "session_arm";
     let w08_session = gate.map(|gate| gate.arm(&writer, origin)).transpose()?;
+    *phase = "window";
     let window = if let Some(session) = &w08_session {
         session.window(&plan)?
     } else if let Some(release) = &released {
@@ -855,7 +1220,9 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
             &plan,
         )?
     };
+    *phase = "reducer_open";
     let mut reducer = Reducer::new(&run, &plan, &sha(&raw), window, &initial, clock_bridge)?;
+    *phase = "reducer_context";
     if let Some(release) = released {
         if plan.is_w06() {
             reducer.set_w06_release(release)?;
@@ -866,7 +1233,13 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
     if let Some(session) = &w08_session {
         reducer.set_w08_context(session.context())?;
     }
-    save_json(&writer.directory, "trace.json", &reducer)?;
+    *phase = "initial_trace";
+    save_json_with_limit(
+        &writer.directory,
+        "trace.json",
+        &reducer,
+        writer.max_trace_bytes,
+    )?;
     let (events_tx, events_rx) = mpsc::sync_channel(EVENT_QUEUE);
     let cancelled = AtomicBool::new(false);
     let observation_done = AtomicBool::new(false);
@@ -877,6 +1250,7 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
     let (pending_tx, pending_rx) = mpsc::sync_channel(window.count + 1);
     let (snapshots_tx, snapshots_rx) = mpsc::sync_channel(1);
     let mut journals = Vec::new();
+    *phase = "journal_open";
     for role in Role::ALL {
         journals.push(Journal::with_limit(
             &writer.directory,
@@ -884,7 +1258,9 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
             origin,
             events_tx.clone(),
             &cancelled,
-            if window.version == 3 {
+            if window.version == 5 {
+                MAX_NSR_JOURNAL
+            } else if window.version == 3 {
                 MAX_V3_JOURNAL
             } else {
                 MAX_JOURNAL
@@ -892,6 +1268,8 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
         )?);
     }
     drop(events_tx);
+    // Keep phase bookkeeping outside role loops and event/reducer processing.
+    *phase = "runtime";
     let native_result = thread::scope(|scope| -> Result<()> {
         let initial_height = initial.height();
         let run = &run;
@@ -964,7 +1342,7 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
             }),
             scope.spawn(move || {
                 role_run(recipient_journal, |j| {
-                    if plan.is_v3() {
+                    if plan.shared_recipient() {
                         consume_v3(
                             run,
                             plan,
@@ -997,39 +1375,84 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
             }),
         ];
         let mut first_error = None;
+        let mut last_trace_ns = ns(origin);
         loop {
             match events_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(delivery) => {
                     if let Err(error) = reducer.delivered(delivery, ns(origin)) {
-                        first_error.get_or_insert(error);
+                        if first_error.is_none() {
+                            reducer.run_failure("reducer_delivery", None, error, ns(origin));
+                        }
+                        retain_primary_error(&mut first_error, error);
                         cancelled.store(true, Ordering::SeqCst);
                     }
-                    if let Err(error) = save_json(&writer.directory, "trace.json", &reducer) {
-                        first_error.get_or_insert(error);
-                        cancelled.store(true, Ordering::SeqCst);
+                    // Every event is already synchronously durable in its role
+                    // journal. NSR avoids rewriting the growing whole trace for
+                    // every event; emit bounded snapshots and the final trace.
+                    let now = ns(origin);
+                    if !plan.is_nsr() || now.saturating_sub(last_trace_ns) >= 1_000_000_000 {
+                        if let Err(error) = save_json_with_limit(
+                            &writer.directory,
+                            "trace.json",
+                            &reducer,
+                            writer.max_trace_bytes,
+                        ) {
+                            if first_error.is_none() {
+                                reducer.run_failure("trace_snapshot", None, error, ns(origin));
+                            }
+                            retain_primary_error(&mut first_error, error);
+                            cancelled.store(true, Ordering::SeqCst);
+                        }
+                        last_trace_ns = now;
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        for job in jobs {
+        for (role, job) in Role::ALL.into_iter().zip(jobs) {
             match job.join() {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    first_error.get_or_insert(error);
+                    reducer.run_failure("role_join", Some(role), error, ns(origin));
+                    retain_primary_error(&mut first_error, error);
                 }
                 Err(_) => {
-                    first_error.get_or_insert(Failure("CONCURRENT_ROLE_PANIC"));
+                    let error = Failure("CONCURRENT_ROLE_PANIC");
+                    reducer.run_failure("role_join", Some(role), error, ns(origin));
+                    retain_primary_error(&mut first_error, error);
                 }
             }
         }
         first_error.map_or(Ok(()), Err)
     });
+    if let Some(error) = native_result.as_ref().err() {
+        *phase = "runtime_failure_write";
+        // A small durable diagnosis survives even when the growing whole-trace
+        // serialization or write itself is the failing stage.
+        save_json(
+            &writer.directory,
+            "runtime-failure.json",
+            &reducer.runtime_failure(*error, ns(origin)),
+        )?;
+    }
+    *phase = "closeout";
     reducer.finish(ns(origin), native_result.as_ref().err().map(|e| e.0))?;
-    save_json(&writer.directory, "trace.json", &reducer)?;
-    save_json(&writer.directory, "summary.json", &reducer.summary())?;
+    save_json_with_limit(
+        &writer.directory,
+        "trace.json",
+        &reducer,
+        writer.max_trace_bytes,
+    )?;
+    save_json_with_limit(
+        &writer.directory,
+        "summary.json",
+        &reducer.summary(),
+        writer.max_trace_bytes,
+    )?;
+    *phase = "runtime";
     native_result?;
+    *phase = "final_validation";
     require(reducer.passed(), "CONCURRENT_REDUCER_FAILED")?;
     Ok(true)
 }
@@ -1037,16 +1460,18 @@ fn execute(path: &Path, origin: Instant) -> Result<bool> {
 pub(super) fn main_entry() -> ExitCode {
     std::panic::set_hook(Box::new(|_| eprintln!("CONCURRENT_LOAD_PANIC_REDACTED")));
     if rayon::ThreadPoolBuilder::new()
-        .num_threads(2)
+        .num_threads(TIMED_PROOF_THREADS)
         .build_global()
         .is_err()
     {
         eprintln!("CONCURRENT_LOAD_PROOF_POOL_FAILED");
+        failure_diagnostic("proof_pool", "CONCURRENT_LOAD_PROOF_POOL_FAILED");
         return ExitCode::FAILURE;
     }
     let values = std::env::args_os().skip(1).collect::<Vec<_>>();
     if values.len() != 2 || values[0] != "--plan" {
         eprintln!("CONCURRENT_PRIVATE_PLAN_REQUIRED");
+        failure_diagnostic("arguments", "CONCURRENT_PRIVATE_PLAN_REQUIRED");
         return ExitCode::FAILURE;
     }
     match execute(Path::new(&values[1]), Instant::now()) {

@@ -11,27 +11,34 @@ use cec_crypto::ProfileArtifacts;
 use cec_ledger::Mode;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
-    fs::{File, OpenOptions},
-    io::Read,
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
     net::SocketAddr,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
     time::{Duration, Instant},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const MAX_CONFIG: usize = 64 * 1024;
-const MAX_RESPONSE: usize = 32 * 1024 * 1024;
-const MAX_BLOCK: usize = 16 * 1024 * 1024;
+const MAX_RESPONSE: usize = 64 * 1024 * 1024;
+// Native block JSON base64 encodes Data again inside the checkpoint page.
+// The engine checks a combined block/commit page below 48 MiB before the
+// outer encoding, leaving finite headroom under the 64 MiB HTTP envelope.
+const MAX_BLOCK: usize = 48 * 1024 * 1024;
 const MAX_COMMIT: usize = 4 * 1024 * 1024;
-const MAX_HISTORY_BYTES: usize = 256 * 1024 * 1024;
+const MAX_HISTORY_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_HEIGHT: u64 = 4096;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 const HISTORY_SYNC_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_OBSERVATION_JOB: usize = 1024 * 1024;
+const MAX_OBSERVATION_OUTPUT: usize = 4 * 1024 * 1024;
+const MAX_OBSERVATION_TARGETS: usize = 1000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
@@ -426,8 +433,24 @@ fn synchronize(
     config: &Config,
     genesis: &ApplicationGenesis,
     offline: Option<u64>,
-    mut timings: Option<&mut CommandTimings>,
+    timings: Option<&mut CommandTimings>,
 ) -> Result<u64> {
+    Ok(synchronize_snapshot(wallet, config, genesis, offline, timings)?.height)
+}
+
+struct HistorySnapshot {
+    height: u64,
+    native_tip: Option<Id>,
+    block_file_hashes: BTreeMap<u64, Id>,
+}
+
+fn synchronize_snapshot(
+    wallet: &mut Wallet,
+    config: &Config,
+    genesis: &ApplicationGenesis,
+    offline: Option<u64>,
+    mut timings: Option<&mut CommandTimings>,
+) -> Result<HistorySnapshot> {
     if let Some(timings) = timings.as_deref_mut() {
         timings.start_benchmark_history_retry()?;
     }
@@ -469,8 +492,9 @@ fn synchronize(
         }
     };
     let crypto = genesis.crypto();
-    if height == 0 {
+    let (native_tip, block_file_hashes) = if height == 0 {
         wallet.initialize_genesis(&crypto, genesis.ledger(), genesis.ledger().genesis_hash())?;
+        (None, BTreeMap::new())
     } else {
         let replay_started =
             crate::bench_events::start("history_native_verification_ledger_replay");
@@ -484,8 +508,20 @@ fn synchronize(
         .map_err(|_| CliError::History)?;
         crate::bench_events::end("history_native_verification_ledger_replay", replay_started);
         wallet.scan(&crypto, &replay)?;
-    }
-    Ok(height)
+        (
+            Some(replay.native_tip()),
+            replay
+                .blocks()
+                .iter()
+                .map(|block| (block.height, block.block_file_sha256))
+                .collect(),
+        )
+    };
+    Ok(HistorySnapshot {
+        height,
+        native_tip,
+        block_file_hashes,
+    })
 }
 
 pub struct Outcome {
@@ -562,6 +598,451 @@ fn done(values: &BTreeMap<&str, &str>) -> Result<()> {
     } else {
         Err(CliError::Command)
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObservationJob {
+    schema: String,
+    deadline_seconds: u64,
+    targets: Vec<ObservationTarget>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObservationTarget {
+    index: u64,
+    tx_id_hex: String,
+    address: String,
+    amount: u64,
+}
+impl Drop for ObservationTarget {
+    fn drop(&mut self) {
+        self.tx_id_hex.zeroize();
+        self.address.zeroize();
+        self.amount.zeroize();
+    }
+}
+fn validate_observation_job(job: &ObservationJob) -> Result<()> {
+    if job.schema != "cec-wallet-observe-payments-job-v1"
+        || !(1..=900).contains(&job.deadline_seconds)
+        || !(1..=MAX_OBSERVATION_TARGETS).contains(&job.targets.len())
+    {
+        return Err(CliError::Command);
+    }
+    let mut ids = BTreeSet::new();
+    let mut indices = BTreeSet::new();
+    for target in &job.targets {
+        if target.index >= MAX_OBSERVATION_TARGETS as u64
+            || !indices.insert(target.index)
+            || !ids.insert(cec_api::id(&target.tx_id_hex)?)
+            || target.address.is_empty()
+            || target.address.len() > 512
+            || target.amount == 0
+        {
+            return Err(CliError::Command);
+        }
+    }
+    Ok(())
+}
+fn observation_private_directory(path: &Path) -> Result<()> {
+    secret_store::private_dir(path)?;
+    let meta = fs::symlink_metadata(path).map_err(|_| CliError::Io)?;
+    if !path.is_absolute()
+        || path.canonicalize().map_err(|_| CliError::Io)? != path
+        || meta.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(CliError::Configuration);
+    }
+    Ok(())
+}
+fn observation_private_file(path: &Path) -> Result<fs::Metadata> {
+    observation_private_directory(path.parent().ok_or(CliError::Command)?)?;
+    let meta = fs::symlink_metadata(path).map_err(|_| CliError::Io)?;
+    if path.canonicalize().map_err(|_| CliError::Io)? != path
+        || !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.nlink() != 1
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(CliError::Configuration);
+    }
+    Ok(meta)
+}
+fn observation_identity(meta: &fs::Metadata) -> (u64, u64, u32, u32, u64, u64, i64, i64, i64, i64) {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.mode(),
+        meta.uid(),
+        meta.nlink(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    )
+}
+fn read_observation_job(path: &Path, expected: &Id) -> Result<ObservationJob> {
+    let before = observation_private_file(path)?;
+    let raw = Zeroizing::new(secret_store::read_private(path, MAX_OBSERVATION_JOB)?);
+    if observation_identity(&before) != observation_identity(&observation_private_file(path)?)
+        || <Id>::from(Sha256::digest(raw.as_slice())) != *expected
+    {
+        return Err(CliError::Evidence);
+    }
+    let job: ObservationJob = serde_json::from_slice(&raw).map_err(|_| CliError::Command)?;
+    validate_observation_job(&job)?;
+    Ok(job)
+}
+fn observation_stage(state: &str, reason: Option<&str>) -> Value {
+    let at = crate::bench_events::monotonic_ns();
+    if at.is_none() {
+        return json!({"state":"UNKNOWN","observed_ns":null,"reason":"QUERY_UNAVAILABLE"});
+    }
+    json!({"state":state,"observed_ns":at,"reason":reason})
+}
+fn unknown_observation(target: &ObservationTarget) -> Value {
+    json!({"index":target.index,"tx_id_hex":target.tx_id_hex,
+        "receipt":observation_stage("UNKNOWN",Some("QUERY_UNAVAILABLE")),
+        "checkpoint":observation_stage("UNKNOWN",Some("QUERY_UNAVAILABLE")),
+        "spendability":observation_stage("UNKNOWN",Some("QUERY_UNAVAILABLE"))})
+}
+fn observation_timeout(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .map(|left| left.min(REQUEST_TIMEOUT))
+        .ok_or(CliError::HistorySyncDeadline)
+}
+fn receipt_observation(result: Result<()>) -> Value {
+    match result {
+        Ok(()) => observation_stage("PRESENT", None),
+        Err(CliError::Api(Code::NotFound)) => observation_stage("ABSENT", None),
+        Err(CliError::Api(_)) | Err(CliError::Io) | Err(CliError::HistorySyncDeadline) => {
+            observation_stage("UNKNOWN", Some("QUERY_UNAVAILABLE"))
+        }
+        Err(_) => observation_stage("UNKNOWN", Some("QUERY_FAILED")),
+    }
+}
+fn verify_observed_receipt(
+    wallet: &Wallet,
+    crypto: &cec_crypto::NativeCrypto,
+    tx: &Id,
+    request: &PaymentRequest,
+    bytes: &[u8],
+) -> Result<()> {
+    let ledger = wallet.ledger.as_ref().ok_or(WalletError::NotSynchronized)?;
+    let payment = crate::verify_receipt(crypto, ledger, bytes)?;
+    if payment.tx_id() != tx || request.network != ledger.context().network {
+        return Err(CliError::Evidence);
+    }
+    let fvk = wallet.viewing_key()?;
+    if fvk.scope_for_address(request.receiver()).is_none() {
+        return Err(WalletError::Request.into());
+    }
+    let mut paid = 0u128;
+    for scope in [cec_crypto::Scope::External, cec_crypto::Scope::Internal] {
+        for note in payment.trial_decrypt(&fvk.to_ivk(scope)) {
+            if note.note.recipient() == *request.receiver() {
+                paid = paid
+                    .checked_add(u128::from(note.note.value().inner()))
+                    .ok_or(WalletError::Arithmetic)?;
+            }
+        }
+    }
+    if paid != u128::from(request.amount()) {
+        return Err(WalletError::Request.into());
+    }
+    Ok(())
+}
+
+fn checkpoint_block_transactions(
+    bytes: &[u8],
+    expected: &Id,
+    maximum: usize,
+) -> Result<Vec<String>> {
+    if <Id>::from(Sha256::digest(bytes)) != *expected {
+        return Err(CliError::Evidence);
+    }
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| CliError::Evidence)?;
+    let block = value.get("result").unwrap_or(&value);
+    let txs = block["block"]["data"]["txs"]
+        .as_array()
+        .ok_or(CliError::Evidence)?;
+    if txs.len() > maximum {
+        return Err(CliError::Limit);
+    }
+    txs.iter()
+        .map(|tx| tx.as_str().map(str::to_owned).ok_or(CliError::Evidence))
+        .collect()
+}
+
+// Read each selected native block once and require the exact hash authenticated
+// by this replay. CEC checkpoint entries contain the genuine full receipt;
+// verify its certificate/proof and exact recipient independently rather than
+// deriving receipt availability from checkpoint presence or an API assertion.
+fn checkpoint_receipt_observations(
+    wallet: &Wallet,
+    config: &Config,
+    crypto: &cec_crypto::NativeCrypto,
+    history: &HistorySnapshot,
+    job: &ObservationJob,
+    requests: &[PaymentRequest],
+    deadline: Instant,
+) -> BTreeMap<Id, Value> {
+    let mut result = BTreeMap::new();
+    let Some(ledger) = wallet.ledger.as_ref() else {
+        return result;
+    };
+    if ledger.descriptor().mode() != Mode::Cec {
+        return result;
+    }
+    let mut heights: BTreeMap<u64, Vec<(usize, u32, Id)>> = BTreeMap::new();
+    for (index, target) in job.targets.iter().enumerate() {
+        if let Ok(tx) = cec_api::id(&target.tx_id_hex) {
+            if let Some((height, entry)) = ledger.applied().get(&tx) {
+                heights
+                    .entry(*height)
+                    .or_default()
+                    .push((index, *entry, tx));
+            }
+        }
+    }
+    let mut total = 0usize;
+    for (height, targets) in heights {
+        let transactions = (|| -> Result<Vec<String>> {
+            observation_timeout(deadline)?;
+            let expected = history
+                .block_file_hashes
+                .get(&height)
+                .ok_or(CliError::Evidence)?;
+            let raw = read_public(
+                &config.history_cache.join(format!("block-{height}.json")),
+                MAX_BLOCK,
+            )?;
+            total = total.checked_add(raw.len()).ok_or(CliError::Limit)?;
+            if total > MAX_HISTORY_BYTES {
+                return Err(CliError::Limit);
+            }
+            checkpoint_block_transactions(
+                &raw,
+                expected,
+                ledger.descriptor().limits().max_checkpoint_transactions,
+            )
+        })();
+        for (index, entry, tx) in targets {
+            let checked = (|| -> Result<()> {
+                observation_timeout(deadline)?;
+                let transactions = transactions.as_ref().map_err(|_| CliError::Evidence)?;
+                let encoded = transactions.get(entry as usize).ok_or(CliError::Evidence)?;
+                let raw = Zeroizing::new(cec_api::decode(
+                    encoded,
+                    ledger.descriptor().limits().max_checkpoint_bytes,
+                )?);
+                let mut reader = cec_core::wire::Reader::new(
+                    &raw,
+                    ledger.descriptor().limits().max_checkpoint_bytes,
+                )
+                .map_err(|_| CliError::Evidence)?;
+                let receipt = reader
+                    .bytes(ledger.descriptor().limits().max_checkpoint_bytes)
+                    .map_err(|_| CliError::Evidence)?;
+                reader.finish().map_err(|_| CliError::Evidence)?;
+                verify_observed_receipt(wallet, crypto, &tx, &requests[index], receipt)?;
+                observation_timeout(deadline)?;
+                Ok(())
+            })();
+            let stage = match checked {
+                Ok(()) => observation_stage("PRESENT", None),
+                Err(CliError::HistorySyncDeadline) => {
+                    observation_stage("UNKNOWN", Some("QUERY_UNAVAILABLE"))
+                }
+                Err(_) => observation_stage("UNKNOWN", Some("QUERY_FAILED")),
+            };
+            result.insert(tx, stage);
+        }
+    }
+    result
+}
+
+fn observe_target(
+    wallet: &Wallet,
+    config: &Config,
+    crypto: &cec_crypto::NativeCrypto,
+    target: &ObservationTarget,
+    request: &PaymentRequest,
+    deadline: Instant,
+    checkpoint_receipts: &BTreeMap<Id, Value>,
+) -> Value {
+    let mut row = unknown_observation(target);
+    let Some(ledger) = wallet.ledger.as_ref() else {
+        return row;
+    };
+    if ledger.descriptor().mode() == Mode::BftControl {
+        row["receipt"] = observation_stage("NOT_APPLICABLE", Some("BFT_CONTROL_NO_CEC_RECEIPT"));
+    }
+    if observation_timeout(deadline).is_err() {
+        return row;
+    }
+    let Ok(tx) = cec_api::id(&target.tx_id_hex) else {
+        return row;
+    };
+    // These two observations use the genuine fixed signed snapshot, never
+    // API status or receipt availability as a substitute for a witness.
+    row["checkpoint"] = match ledger.applied().get(&tx) {
+        Some((height, _)) => {
+            let mut stage = observation_stage("PRESENT", None);
+            if stage["state"] == "PRESENT" {
+                stage["height"] = json!(height);
+            }
+            stage
+        }
+        None => observation_stage("ABSENT", None),
+    };
+    row["spendability"] = match wallet.received_spendability(&tx, request) {
+        Ok(true) => observation_stage("PRESENT", None),
+        Ok(false) => observation_stage("ABSENT", None),
+        Err(_) => observation_stage("UNKNOWN", Some("QUERY_FAILED")),
+    };
+    if observation_timeout(deadline).is_err() {
+        row["spendability"] = observation_stage("UNKNOWN", Some("QUERY_UNAVAILABLE"));
+        return row;
+    }
+    if ledger.descriptor().mode() == Mode::BftControl {
+        return row;
+    }
+    if ledger.applied().contains_key(&tx) {
+        row["receipt"] = checkpoint_receipts
+            .get(&tx)
+            .cloned()
+            .unwrap_or_else(|| observation_stage("UNKNOWN", Some("QUERY_UNAVAILABLE")));
+        return row;
+    }
+    let queried = observation_timeout(deadline).and_then(|timeout| {
+        config.request_with_timeout(
+            &Request::GetArtifact {
+                tx_id_hex: target.tx_id_hex.clone(),
+                kind: ArtifactKind::Receipt,
+            },
+            timeout,
+        )
+    });
+    row["receipt"] = receipt_observation(queried.and_then(|value| {
+        if remote_id(&value, "tx_id_hex")? != tx || value["kind"] != "receipt" {
+            return Err(CliError::Evidence);
+        }
+        let bytes = Zeroizing::new(cec_api::decode(
+            text(&value, "artifact_b64")?,
+            ledger.descriptor().limits().max_frame_bytes,
+        )?);
+        verify_observed_receipt(wallet, crypto, &tx, request, &bytes)?;
+        observation_timeout(deadline)?;
+        Ok(())
+    }));
+    row
+}
+
+fn observe_payments(mut options: BTreeMap<&str, &str>, config: &Config) -> Result<Outcome> {
+    if !crate::bench_events::enabled() {
+        return Err(CliError::Command);
+    }
+    let started = Instant::now();
+    let started_ns = crate::bench_events::monotonic_ns();
+    let job_path = Path::new(take(&mut options, "--job")?);
+    let job_sha256 = cec_api::id(take(&mut options, "--job-sha256")?)?;
+    let output_path = Path::new(take(&mut options, "--output")?);
+    done(&options)?;
+    let event_path = std::env::var_os("CEC_BENCH_EVENTS").ok_or(CliError::Command)?;
+    let event_path = Path::new(&event_path);
+    observation_private_file(event_path)?;
+    let parent = event_path.parent().ok_or(CliError::Command)?;
+    if job_path.parent() != Some(parent)
+        || output_path.parent() != Some(parent)
+        || job_path == event_path
+        || output_path == job_path
+        || output_path == event_path
+        || output_path.file_name().is_none()
+    {
+        return Err(CliError::Configuration);
+    }
+    let job = read_observation_job(job_path, &job_sha256)?;
+    let deadline = started
+        .checked_add(Duration::from_secs(job.deadline_seconds))
+        .ok_or(CliError::Limit)?;
+    // Reserve one fresh private result before stateful scan; never overwrite a
+    // retained result. Partial writes remain local on output failure.
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(output_path)
+        .map_err(|_| CliError::Io)?;
+    let mut targets = job
+        .targets
+        .iter()
+        .map(unknown_observation)
+        .collect::<Vec<_>>();
+    let mut snapshot = Value::Null;
+    let observed = (|| -> Result<()> {
+        observation_timeout(deadline)?;
+        let genesis = config.bootstrap()?;
+        let requests = job
+            .targets
+            .iter()
+            .map(|target| {
+                PaymentRequest::from_address(
+                    &target.address,
+                    &genesis.ledger().context().network,
+                    target.amount,
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut wallet = Wallet::open(&config.wallet_dir, &config.keyring_dir)?;
+        wallet.check_network(genesis.ledger())?;
+        let mut timings = CommandTimings::new(started);
+        timings.begin_with_history_read_retry(deadline)?;
+        let history =
+            synchronize_snapshot(&mut wallet, config, &genesis, None, Some(&mut timings))?;
+        let ledger = wallet.ledger.as_ref().ok_or(WalletError::NotSynchronized)?;
+        snapshot = json!({"height":history.height,"state_hash_hex":hex::encode(ledger.state_hash()),
+            "native_tip_hex":history.native_tip.map(hex::encode),"root_hex":hex::encode(ledger.root()),
+            "network_id_hex":hex::encode(ledger.context().network),"profile_id_hex":hex::encode(ledger.context().profile),
+            "config_hash_hex":hex::encode(ledger.context().config),"genesis_hash_hex":hex::encode(ledger.genesis_hash()),
+            "engine_genesis_sha256_hex":hex::encode(genesis.engine_sha256()),
+            "observed_ns":crate::bench_events::monotonic_ns()});
+        let crypto = genesis.crypto();
+        let receipts = checkpoint_receipt_observations(
+            &wallet, config, &crypto, &history, &job, &requests, deadline,
+        );
+        for (index, (target, request)) in job.targets.iter().zip(&requests).enumerate() {
+            targets[index] = observe_target(
+                &wallet, config, &crypto, target, request, deadline, &receipts,
+            );
+        }
+        Ok(())
+    })();
+    let finished_ns = crate::bench_events::monotonic_ns();
+    let value = json!({"schema":"cec-wallet-observe-payments-result-v1","job_sha256":hex::encode(job_sha256),
+        "completed":true,"clock":"CLOCK_MONOTONIC","started_ns":started_ns,"finished_ns":finished_ns,
+        "deadline_seconds":job.deadline_seconds,"snapshot":snapshot,"targets":targets,
+        "observation_error":observed.err().map(|error| error.to_string()),
+        "scope":"one independently signed fixed snapshot and actual recipient witness checks; receipt queries are bounded point observations; unknown tails retained; no timed-window completion promotion",
+        "deadline_scope":"network and row budget; native replay additionally requires the existing outer owned-process timeout"});
+    let raw = Zeroizing::new(serde_json::to_vec(&value).map_err(|_| CliError::Io)?);
+    if raw.len() > MAX_OBSERVATION_OUTPUT {
+        return Err(CliError::Limit);
+    }
+    output
+        .write_all(&raw)
+        .and_then(|_| output.sync_all())
+        .map_err(|_| CliError::Io)?;
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| CliError::Io)?;
+    Ok(success(
+        json!({"state":"PRIVATE_PAYMENT_OBSERVATIONS_RECORDED"}),
+    ))
 }
 
 pub fn run(args: &[String]) -> Result<Outcome> {
@@ -668,13 +1149,27 @@ fn run_inner(args: &[String], mut timings: Option<&mut CommandTimings>) -> Resul
                 _ => Err(CliError::Command),
             }
         }
-        "address" | "export" | "scan" | "status" | "send" | "receive" | "retry" => {
-            let config = Config::read(Path::new(take(&mut options, "--config")?))?;
+        "address" | "export" | "scan" | "status" | "send" | "receive" | "retry"
+        | "observe-payments" => {
+            if command == "observe-payments" && !crate::bench_events::enabled() {
+                return Err(CliError::Command);
+            }
+            let config_path = Path::new(take(&mut options, "--config")?);
+            if command == "observe-payments" {
+                observation_private_file(config_path)?;
+            }
+            let config = Config::read(config_path)?;
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(config.proof_threads)
                 .build()
                 .map_err(|_| CliError::Limit)?;
-            pool.install(|| configured(command, options, &config, timings))
+            pool.install(|| {
+                if command == "observe-payments" {
+                    observe_payments(options, &config)
+                } else {
+                    configured(command, options, &config, timings)
+                }
+            })
         }
         _ => Err(CliError::Command),
     }
@@ -794,10 +1289,21 @@ fn configured(
                 if let Some(timings) = timings.as_deref_mut() {
                     timings.set_tx(tx);
                 }
-                return Ok(success(
-                    json!({"tx_id_hex":hex::encode(tx),"state":"CHECKPOINTED",
-                    "checkpoint_height_verified":height}),
-                ));
+                let spendable =
+                    if crate::bench_events::enabled() {
+                        Some(wallet.received_spendability(
+                            &tx,
+                            request.as_ref().ok_or(CliError::Command)?,
+                        )?)
+                    } else {
+                        None
+                    };
+                let mut value = json!({"tx_id_hex":hex::encode(tx),"state":"CHECKPOINTED",
+                    "checkpoint_height_verified":height});
+                if let Some(spendable) = spendable {
+                    value["received_spendable"] = json!(spendable);
+                }
+                return Ok(success(value));
             }
             command_mark(&mut timings, CommandStage::ReceiptFetchStarted);
             let value = config.request(&Request::GetArtifact {
@@ -922,6 +1428,188 @@ pub fn main_entry() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    fn synthetic_observation_job(count: usize) -> ObservationJob {
+        ObservationJob {
+            schema: "cec-wallet-observe-payments-job-v1".to_owned(),
+            deadline_seconds: 210,
+            targets: (0..count)
+                .map(|index| ObservationTarget {
+                    index: index as u64,
+                    tx_id_hex: format!("{index:064x}"),
+                    address: "public-synthetic-address".to_owned(),
+                    amount: 1,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn observation_job_finite_bounds_duplicate_ids_indices_and_gaps() {
+        validate_observation_job(&synthetic_observation_job(1000)).unwrap();
+        for count in [0, 1001] {
+            assert!(validate_observation_job(&synthetic_observation_job(count)).is_err());
+        }
+        for deadline in [0, 901, u64::MAX] {
+            let mut job = synthetic_observation_job(1);
+            job.deadline_seconds = deadline;
+            assert!(validate_observation_job(&job).is_err());
+        }
+        let mut job = synthetic_observation_job(2);
+        job.targets[1].index = 999;
+        validate_observation_job(&job).unwrap();
+        job.targets[1].tx_id_hex = job.targets[0].tx_id_hex.clone();
+        assert!(validate_observation_job(&job).is_err());
+        job.targets[1].tx_id_hex = format!("{:064x}", 1);
+        job.targets[1].index = 0;
+        assert!(validate_observation_job(&job).is_err());
+        job.targets[1].index = 1;
+        job.targets[1].amount = 0;
+        assert!(validate_observation_job(&job).is_err());
+    }
+
+    #[test]
+    fn observation_job_closed_schema_and_default_disabled_command() {
+        for raw in [
+            r#"{"schema":"cec-wallet-observe-payments-job-v1","deadline_seconds":true,"targets":[]}"#,
+            r#"{"schema":"cec-wallet-observe-payments-job-v1","deadline_seconds":1,"targets":[],"seed":"public-synthetic"}"#,
+            r#"{"schema":"cec-wallet-observe-payments-job-v1","deadline_seconds":1,"targets":[{"index":0,"tx_id_hex":"00","address":"public-synthetic","amount":1,"witness":[] }]}"#,
+        ] {
+            assert!(serde_json::from_str::<ObservationJob>(raw).is_err());
+        }
+        let args = ["observe-payments", "--config", "/unused/private-config"].map(str::to_owned);
+        assert!(matches!(run(&args), Err(CliError::Command)));
+    }
+
+    #[test]
+    fn observation_receipt_absence_is_not_timeout_or_invalid_evidence() {
+        assert_eq!(receipt_observation(Ok(()))["state"], "PRESENT");
+        let absent = receipt_observation(Err(CliError::Api(Code::NotFound)));
+        assert_eq!(absent["state"], "ABSENT");
+        assert!(absent["reason"].is_null());
+        for error in [
+            CliError::Api(Code::Busy),
+            CliError::Api(Code::Unavailable),
+            CliError::HistorySyncDeadline,
+            CliError::Io,
+        ] {
+            let stage = receipt_observation(Err(error));
+            assert_eq!(stage["state"], "UNKNOWN");
+            assert_eq!(stage["reason"], "QUERY_UNAVAILABLE");
+        }
+        let invalid = receipt_observation(Err(CliError::Evidence));
+        assert_eq!(invalid["state"], "UNKNOWN");
+        assert_eq!(invalid["reason"], "QUERY_FAILED");
+        let stage = unknown_observation(&synthetic_observation_job(1).targets[0]);
+        assert_eq!(stage.as_object().unwrap().len(), 5);
+        for name in ["receipt", "checkpoint", "spendability"] {
+            assert_eq!(stage[name]["state"], "UNKNOWN");
+            assert!(stage[name]["observed_ns"].as_u64().is_some());
+            assert!(stage[name].get("height").is_none());
+        }
+        assert!(observation_timeout(Instant::now() - Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn observation_checkpoint_bytes_require_replay_hash_and_bounded_entries() {
+        let raw = br#"{"result":{"block":{"data":{"txs":["public-synthetic"]}}}}"#;
+        let expected: Id = Sha256::digest(raw).into();
+        assert_eq!(
+            checkpoint_block_transactions(raw, &expected, 1).unwrap(),
+            vec!["public-synthetic"]
+        );
+        assert!(checkpoint_block_transactions(raw, &[0; 32], 1).is_err());
+        assert!(checkpoint_block_transactions(raw, &expected, 0).is_err());
+        let invalid = br#"{"block":{"data":{"txs":[12]}}}"#;
+        assert!(
+            checkpoint_block_transactions(invalid, &Sha256::digest(invalid).into(), 1).is_err()
+        );
+    }
+
+    #[test]
+    fn observation_private_job_hash_permissions_links_and_size_are_checked() {
+        struct Fixture {
+            directory: PathBuf,
+            files: Vec<PathBuf>,
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                for path in &self.files {
+                    let _ = fs::remove_file(path);
+                }
+                let _ = fs::remove_dir(&self.directory);
+            }
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "cec-observation-job-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let directory = directory.canonicalize().unwrap();
+        let path = directory.join("job.json");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        let raw = format!(
+            r#"{{"schema":"cec-wallet-observe-payments-job-v1","deadline_seconds":1,"targets":[{{"index":0,"tx_id_hex":"{}","address":"public-synthetic-address","amount":1}}]}}"#,
+            "01".repeat(32)
+        );
+        file.write_all(raw.as_bytes()).unwrap();
+        let mut fixture = Fixture {
+            directory: directory.clone(),
+            files: vec![path.clone()],
+        };
+        let expected: Id = Sha256::digest(raw.as_bytes()).into();
+        read_observation_job(&path, &expected).unwrap();
+        assert!(read_observation_job(&path, &[0; 32]).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_observation_job(&path, &expected).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = directory.join("link.json");
+        fixture.files.push(link.clone());
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(read_observation_job(&link, &expected).is_err());
+        fs::remove_file(&link).unwrap();
+        fs::hard_link(&path, &link).unwrap();
+        assert!(read_observation_job(&path, &expected).is_err());
+        fs::remove_file(&link).unwrap();
+        file.set_len(MAX_OBSERVATION_JOB as u64 + 1).unwrap();
+        assert!(read_observation_job(&path, &expected).is_err());
+    }
+
+    #[test]
+    fn nsr_native_data_and_outer_checkpoint_page_fit_checked_reader_envelopes() {
+        // Exercise both real base64 layers of a 16 MiB native Data value. This
+        // is an envelope test, not native validity or throughput evidence.
+        let data = vec![0u8; 16 * 1024 * 1024];
+        let block = serde_json::to_vec(&json!({"data":{"txs":[cec_api::encode(&data)]}}))
+            .expect("BLOCK_JSON");
+        assert!(block.len() > 16 * 1024 * 1024);
+        let outer = cec_api::encode(&block);
+        assert_eq!(
+            cec_api::decode(&outer, MAX_BLOCK).expect("BLOCK_ENVELOPE"),
+            block
+        );
+        let page = serde_json::to_vec(&json!({"checkpoints":[{"height":1,"block_json_b64":outer,"commit_json_b64":"e30="}],"next_height":2,"tip_height":1})).expect("PAGE_JSON");
+        assert!(page.len() < MAX_RESPONSE);
+        assert_eq!(MAX_HISTORY_BYTES, 1024 * 1024 * 1024);
+        // The worst configured combined page remains finite after the outer
+        // encoding and retains room for fixed JSON fields below HTTP's bound.
+        let max_combined = 48 * 1024 * 1024usize - 64 * 1024;
+        assert!((max_combined + 2) / 3 * 4 + 64 * 1024 < MAX_RESPONSE);
+        assert!(cec_api::decode(&cec_api::encode(b"ab"), 1).is_err());
+    }
     #[test]
     fn strict_cli_rejects_unknown_duplicate_and_secret_options() {
         let args = ["--tx-id", "a", "--tx-id", "b"].map(str::to_owned);

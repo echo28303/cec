@@ -34,6 +34,7 @@ pub(crate) enum Stage {
     AdmissionRequest,
     PaymentQueue,
     Verification,
+    ColdVerification,
     ValidationWorker,
     Admission,
     RetainedReservation,

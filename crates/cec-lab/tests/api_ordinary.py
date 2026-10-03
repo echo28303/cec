@@ -325,6 +325,45 @@ class PublicContracts(unittest.TestCase):
                 A.new_file(path, {'public': False})
             self.assertEqual(path.read_bytes(), before)
 
+    def test_maintained_json_and_checkpoint_envelope_boundaries(self):
+        self.assertEqual(A.MAX_JSON, 64 * 1024**2)
+        self.assertEqual(A.MAX_HISTORY, 1024 * 1024**2)
+        self.assertEqual(A.MAX_HEIGHT, 512)  # Explicit ordinary diagnostic scope.
+        raw = b'{}' + b' ' * (A.MAX_JSON - 2)
+        self.assertEqual(A.decode(raw), {})
+        with self.assertRaisesRegex(A.OrdinaryError, '^JSON_BOUND$'):
+            A.decode(raw + b' ')
+        del raw
+        value = checkpoint(1)
+        commit = base64.b64decode(value['commit_json_b64'])
+        block = base64.b64decode(value['block_json_b64'])
+        block += b' ' * (A.MAX_CHECKPOINT_JSON - len(commit) - len(block))
+        value['block_json_b64'] = base64.b64encode(block).decode()
+        observed = O.checkpoint_shape(object.__new__(O), value, 1)
+        self.assertEqual(sum(map(len, observed)), A.MAX_CHECKPOINT_JSON)
+        value['block_json_b64'] = base64.b64encode(block + b' ').decode()
+        with self.assertRaisesRegex(A.OrdinaryError, '^CHECKPOINT_COMBINED_BOUND$'):
+            O.checkpoint_shape(object.__new__(O), value, 1)
+
+    def test_maintained_http_reader_uses_larger_bound_and_closes_connection(self):
+        o = object.__new__(O)
+        o.plan = plan(); o.request_count = 0; o.tokens = []; o.events = []
+        o.owned = lambda _: {'api_address': '127.0.0.1:12345'}
+        o.remaining = lambda maximum: maximum
+        raw = A.encoded({'ok': True, 'code': None, 'data': {}}) + b' ' * (33 * 1024**2)
+        from unittest.mock import Mock
+        response = Mock(status=200); response.read.return_value = raw
+        connection = Mock(); connection.getresponse.return_value = response
+        with patch.object(A.http.client, 'HTTPConnection', return_value=connection):
+            self.assertEqual(o.raw_request(0, 'public', b'{}'), {'ok': True, 'code': None, 'data': {}})
+        response.read.assert_called_once_with(A.MAX_JSON + 1)
+        connection.close.assert_called_once()
+        response.read.return_value = b' ' * (A.MAX_JSON + 1)
+        with patch.object(A.http.client, 'HTTPConnection', return_value=connection):
+            with self.assertRaisesRegex(A.OrdinaryError, '^API_RESPONSE_BOUND$'):
+                o.raw_request(0, 'public-over', b'{}')
+        self.assertEqual(connection.close.call_count, 2)
+
     def test_history_digest_map_is_complete_contiguous(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -459,13 +498,13 @@ class PublicContracts(unittest.TestCase):
         def raw_request(self, index, name, body, token=None):
             calls.append((json.loads(body), token)); self.request_count += 1
             return {'ok':True, 'code':None, 'data':{}}
-        with patch.object(C.Matrix, 'raw_request', raw_request):
+        with patch.object(O, 'raw_request', raw_request):
             o.success(0, 'get_metrics'); o.success(0, 'get_health')
         self.assertEqual(calls, [({'operation':'get_metrics'}, 'PUBLIC-TOKEN'), ({'operation':'get_health'}, None)])
 
     def test_request_budget_stops_before_http_double(self):
         o = object.__new__(O); o.plan = plan(); o.request_count = o.plan['bounds']['max_requests']
-        with patch.object(C.Matrix, 'raw_request') as raw_request:
+        with patch.object(O, 'raw_request') as raw_request:
             with self.assertRaisesRegex(A.OrdinaryError, '^PLAN_REQUEST_BOUND$'): o.request(0, 'get_health')
             raw_request.assert_not_called()
 

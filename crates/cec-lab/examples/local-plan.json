@@ -26,8 +26,8 @@
   "consensus_limits": {
     "max_transaction_bytes": 10000,
     "max_frame_bytes": 65536,
-    "max_checkpoint_bytes": 65536,
-    "max_checkpoint_transactions": 16
+    "max_checkpoint_bytes": 16777216,
+    "max_checkpoint_transactions": 1024
   },
   "local": {
     "checkpoint_interval_ms": 15000,
@@ -38,6 +38,9 @@
     "max_pending": 32,
     "max_per_peer": 4,
     "request_timeout_ms": 2000,
-    "engine_workers": 1
+    "engine_workers": 1,
+    "native_block_max_bytes": 33554432,
+    "aggregate_worker_budget": 128,
+    "initializer_proof_threads": 8
   }
 }

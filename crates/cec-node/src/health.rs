@@ -54,12 +54,11 @@ pub fn payment_backlog(snapshot: cec_store::PaymentBacklogSnapshot) -> Value {
         "schema": cec_store::PAYMENT_BACKLOG_SCHEMA,
         "scope": cec_store::PAYMENT_BACKLOG_SCOPE,
         "state": snapshot.state.code(),
+        "observation": snapshot.observation,
         "pending_total": snapshot.pending_total,
         "final_total": snapshot.final_total,
-        "pending_observed": snapshot.pending_observed,
-        "final_observed": snapshot.final_observed,
-        "examined": snapshot.examined,
-        "limit": snapshot.limit,
+        "retained_total": snapshot.retained_total,
+        "scanned_keys": snapshot.scanned_keys,
         "unavailable_reason": snapshot.unavailable_reason.map(|reason| reason.code()),
     })
 }

@@ -321,7 +321,9 @@ async fn phase(
                     .map_err(error::core);
             node.metrics.diagnostic(summary.result(&result));
             #[cfg(test)]
-            if crate::w08_gate::joins_phase_jobs(&node) {
+            if crate::w08_gate::joins_phase_jobs(&node)
+                || crate::low_disk_tests::readiness_handoff_tests::joins_phase_jobs(&node, tx)
+            {
                 // A quorum is genuine, but a dropped future is not a joined
                 // acquisition. Only the selected measurement gate waits for
                 // already-started ordinary jobs before releasing its slot.
@@ -353,6 +355,10 @@ async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()
     let admission = node.clone();
     let checked = node
         .collector_blocking(move || {
+            #[cfg(test)]
+            crate::low_disk_tests::readiness_handoff_tests::before_retention(
+                &admission, tx, &retained,
+            );
             admission.require_ready()?;
             admission.metrics.bench_event(retention);
             let result = writer.learn_receipt(&retained).map_err(error::store);
@@ -451,6 +457,10 @@ async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()
     );
     Ok(())
 }
+#[cfg(test)]
+pub(crate) async fn test_publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()> {
+    publish_receipt(node, tx, receipt).await
+}
 fn receipt_ack(node: &Node, raw: &[u8], receipt: &[u8]) -> Result<()> {
     let frame = Frame::decode(raw, &node.context, node.descriptor.limits().max_frame_bytes)
         .map_err(error::core)?;
@@ -497,45 +507,82 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
         );
         return result;
     }
-    if let Some(receipt) = retained(node.clone(), tx, 4).await {
-        #[cfg(test)]
+    let mut receipt = retained(node.clone(), tx, 4).await;
+    let mut retained_candidate = receipt.is_some();
+    #[cfg(test)]
+    if retained_candidate {
         crate::w08_gate::reject_receipt_shortcut(&node, &tx)?;
-        // Native proof validation is still mandatory even for a certified object.
-        if publish_receipt(node.clone(), tx, receipt).await.is_ok() {
-            return Ok(());
-        }
     }
     let payment = Arc::new(payment);
-    let mut reservation = retained(node.clone(), tx, 2).await;
+    let mut reservation = if receipt.is_none() {
+        retained(node.clone(), tx, 2).await
+    } else {
+        None
+    };
+    #[cfg(test)]
+    crate::low_disk_tests::readiness_handoff_tests::after_retained(&node, tx).await;
+    // A pause consumes an existing round. It is never a readiness lease or
+    // permission to change the packet, certificates, or durable signing state.
+    let mut exhausted = Code::NotReady;
     for attempt in 0..3 {
-        node.require_ready()?;
-        if reservation.is_none()
-            && let Ok(rc) =
-                phase(node.clone(), payment.clone(), None, Phase::Reserve, attempt).await
-        {
-            reservation = Some(rc.encode().map_err(error::core)?);
-        }
-        if let Some(rc) = &reservation {
-            #[cfg(test)]
-            let selected_rc = crate::w08_gate::before_publish(&node, &payment, rc).await?;
-            #[cfg(test)]
-            let rc = &selected_rc;
-            let publication = phase(
-                node.clone(),
-                payment.clone(),
-                Some(Arc::new(rc.clone())),
-                Phase::Publish,
-                attempt,
-            )
-            .await;
-            #[cfg(test)]
-            crate::w08_gate::phase_result(&node, &tx, &publication)?;
-            if let Ok(pc) = publication {
-                let rc = Certificate::decode(rc, node.descriptor.roster()).map_err(error::core)?;
-                let receipt = Receipt::encode(&payment, &rc, &pc).map_err(error::core)?;
-                publish_receipt(node.clone(), tx, receipt).await?;
-                return Ok(());
+        #[cfg(test)]
+        crate::low_disk_tests::readiness_handoff_tests::before_round(&node, tx, attempt);
+        let round: Result<bool> = async {
+            node.require_ready()?;
+            if retained_candidate {
+                // Preserve the existing invalid-retained-candidate fallback.
+                // Only NotReady keeps this exact candidate for a later round.
+                match publish_receipt(node.clone(), tx, receipt.as_ref().unwrap().clone()).await {
+                    Ok(()) => return Ok(true),
+                    Err(Code::NotReady) => return Err(Code::NotReady),
+                    Err(_) => {
+                        receipt = None;
+                        retained_candidate = false;
+                        reservation = retained(node.clone(), tx, 2).await;
+                    }
+                }
             }
+            if receipt.is_none() {
+                if reservation.is_none()
+                    && let Ok(rc) =
+                        phase(node.clone(), payment.clone(), None, Phase::Reserve, attempt).await
+                {
+                    reservation = Some(rc.encode().map_err(error::core)?);
+                }
+                if let Some(rc) = &reservation {
+                    #[cfg(test)]
+                    let selected_rc = crate::w08_gate::before_publish(&node, &payment, rc).await?;
+                    #[cfg(test)]
+                    let rc = &selected_rc;
+                    let publication = phase(
+                        node.clone(),
+                        payment.clone(),
+                        Some(Arc::new(rc.clone())),
+                        Phase::Publish,
+                        attempt,
+                    )
+                    .await;
+                    #[cfg(test)]
+                    crate::w08_gate::phase_result(&node, &tx, &publication)?;
+                    if let Ok(pc) = publication {
+                        let rc = Certificate::decode(rc, node.descriptor.roster())
+                            .map_err(error::core)?;
+                        receipt = Some(Receipt::encode(&payment, &rc, &pc).map_err(error::core)?);
+                    }
+                }
+            }
+            if let Some(receipt) = &receipt {
+                publish_receipt(node.clone(), tx, receipt.clone()).await?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        .await;
+        match round {
+            Ok(true) => return Ok(()),
+            Ok(false) => exhausted = Code::Unavailable,
+            Err(Code::NotReady) => {}
+            Err(code) => return Err(code),
         }
         if attempt < 2 {
             let mut jitter = [0];
@@ -546,8 +593,9 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
             .await;
         }
     }
-    Err(Code::Unavailable)
+    Err(exhausted)
 }
+
 pub async fn collect(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
     let started = Instant::now();
     let tx = cec_crypto::transaction_id(&payment);

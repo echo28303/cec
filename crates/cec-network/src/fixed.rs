@@ -24,7 +24,11 @@ use tokio::{
 };
 
 const PROTOCOL: &str = "/cec/v0/1";
-const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
+// 1,024 finite requests with six independently charged frame pools at the
+// unchanged 65,536-byte peer limit require about 384 MiB of headroom.
+// Nine validators have an aggregate ceiling of 4.5 GiB; normal use is measured
+// by queued_bytes_peak and pressure continues to refuse admission safely.
+const MAX_QUEUED_BYTES: usize = 512 * 1024 * 1024;
 // Reserve configuration headroom for concurrent request/response queues. The
 // shared FrameBudget independently enforces the aggregate bound, including
 // completed frames retained inside libp2p queues. Kernel/Noise/Yamux buffers
@@ -740,7 +744,15 @@ mod tests {
         let bounds = resource_bounds(&config).unwrap();
         assert_eq!(bounds.connections, 8);
         assert_eq!(bounds.streams_per_connection, 2);
-        for (global, per_peer) in [(1, 1), (4, 1), (16, 3), (32, 4), (64, 64)] {
+        for (global, per_peer) in [
+            (1, 1),
+            (4, 1),
+            (16, 3),
+            (32, 4),
+            (64, 64),
+            (256, 256),
+            (1024, 1024),
+        ] {
             config.max_inflight = global;
             config.max_per_peer = per_peer;
             let bounds = resource_bounds(&config).unwrap();
@@ -748,8 +760,8 @@ mod tests {
         }
         // Previously accepted because only one M*F queue was checked, despite
         // retaining several such queues and per-connection codec workers.
-        config.max_inflight = 128;
-        config.max_per_peer = 128;
+        config.max_inflight = 1024;
+        config.max_per_peer = 1024;
         config.max_frame = 256 * 1024;
         assert!(matches!(
             resource_bounds(&config),

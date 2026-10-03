@@ -84,6 +84,107 @@ pub(super) enum PendingMessage {
     IssuerComplete,
 }
 
+// Admission reports pending work, not an authenticated terminal outcome. Both
+// NSRv5 issuer paths keep the original bytes for the existing two retry rounds;
+// completion/deadline checks in those loops still suppress unnecessary sends.
+// Frozen earlier plan versions retain their original admission-based selection.
+pub(super) fn retain_retry_candidate(
+    retries: &mut BTreeMap<usize, Pending>,
+    plan: &ConcurrentPlan,
+    payment: &Pending,
+    admitted: bool,
+) {
+    if !admitted || plan.is_nsr() {
+        retries.insert(
+            payment.index,
+            Pending {
+                index: payment.index,
+                tx: payment.tx,
+                bytes: payment.bytes.clone(),
+            },
+        );
+    }
+}
+
+// Use the original action/window budget once. Deferred exact retransmission
+// gives normally exiting collectors another opportunity without unlocking any
+// input or changing a node timer. Fractions avoid an overflowing budget * 2.
+pub(super) fn nsr_retry_due(window: Window, index: usize, attempt: u8) -> Result<u64> {
+    require(window.version == 5, "NSR_RETRY_SCOPE")?;
+    require(matches!(attempt, 1 | 2), "NSR_RETRY_ATTEMPT")?;
+    let scheduled = window.scheduled(index)?;
+    let budget = window
+        .deadline(index)?
+        .checked_sub(scheduled)
+        .ok_or(Failure("CLOCK_BOUND"))?;
+    let attempt = u64::from(attempt);
+    let offset = (budget / 3)
+        .checked_mul(attempt)
+        .and_then(|whole| whole.checked_add((budget % 3) * attempt / 3))
+        .ok_or(Failure("CLOCK_BOUND"))?;
+    scheduled.checked_add(offset).ok_or(Failure("CLOCK_BOUND"))
+}
+
+// Only scheduling metadata is duplicated, never Pending or its original packet.
+// Clock/wait/send hooks let focused tests exercise this actual issuer loop with
+// a virtual clock. Production uses Instant, the existing TICK and exact_submit.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn retry_nsr(
+    retries: &BTreeMap<usize, Pending>,
+    window: Window,
+    cancelled: &AtomicBool,
+    complete: &[AtomicBool],
+    mut now: impl FnMut() -> u64,
+    mut wait: impl FnMut(Duration),
+    mut submit: impl FnMut(&Pending, u8) -> Result<()>,
+) -> Result<()> {
+    require(window.version == 5, "NSR_RETRY_SCOPE")?;
+    require(
+        (1..=MAX_NSR_ACTIONS).contains(&window.count)
+            && retries.len() <= window.count
+            && complete.len() > window.count,
+        "NSR_RETRY_POPULATION",
+    )?;
+    require(!cancelled.load(Ordering::SeqCst), "ROLE_CANCELLED")?;
+    let capacity = retries
+        .len()
+        .checked_mul(2)
+        .ok_or(Failure("NSR_RETRY_POPULATION"))?;
+    let mut schedule = Vec::with_capacity(capacity);
+    for (&index, payment) in retries {
+        require(payment.index == index, "NSR_RETRY_POPULATION")?;
+        for attempt in 1..=2 {
+            schedule.push((nsr_retry_due(window, index, attempt)?, index, attempt));
+        }
+    }
+    schedule.sort_unstable();
+    for (due, index, attempt) in schedule {
+        loop {
+            require(!cancelled.load(Ordering::SeqCst), "ROLE_CANCELLED")?;
+            if complete[index].load(Ordering::SeqCst) {
+                break;
+            }
+            let current = now();
+            if current >= window.deadline(index)? {
+                break;
+            }
+            if current < due {
+                wait(Duration::from_nanos(due - current).min(TICK));
+                continue;
+            }
+            // Completion/cancellation can change while reading the clock.
+            // exact_submit still revalidates the original durable bytes and
+            // checks the unchanged deadline immediately before HTTP dispatch.
+            require(!cancelled.load(Ordering::SeqCst), "ROLE_CANCELLED")?;
+            if !complete[index].load(Ordering::SeqCst) && now() < window.deadline(index)? {
+                submit(&retries[&index], attempt)?;
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
 // This handoff accounts for an already-running genuine CLI command even when
 // its proving/HTTP work ends after the observation cutoff. Late tasks get no
 // wallet open, replay, receipt polling or retry; their actual issuer clocks and
@@ -130,7 +231,7 @@ impl PendingCensus {
                 )?;
                 let dequeued_ns = journal.emit_recorded(Event::ObservationDequeued {
                     index,
-                    tx_id_hex: (window.version == 3).then(|| hex::encode(pending.tx)),
+                    tx_id_hex: (matches!(window.version, 3 | 5)).then(|| hex::encode(pending.tx)),
                 })?;
                 if !window.calibration && dequeued_ns >= window.deadline(index)? {
                     self.late.insert(index);
@@ -316,16 +417,19 @@ pub(super) fn http_from_command(
     })
 }
 
-fn real_send(
+struct RealCommand {
+    tx: Option<Id>,
+    timings: Value,
+    result: std::result::Result<cli::Outcome, cli::CliError>,
+}
+fn run_real_command(
     run: &Run,
     index: usize,
-    journal: &mut Journal<'_>,
     origin: Instant,
     window: Window,
     history_retry: bool,
-) -> Result<Option<(Pending, bool)>> {
+) -> Result<RealCommand> {
     run.stable_inputs(index)?;
-    journal.emit(Event::CommandStarted { index })?;
     let action = &run.plan.actions[index];
     let mut timing = CommandTimings::new(origin);
     let command = args(
@@ -342,8 +446,24 @@ fn real_send(
     } else {
         cli::run_with_timings(&command, &mut timing)
     };
-    let tx = timing.tx_id().copied();
-    let value = checked(timing.public_json(), "SAFE_TIMING_ENCODING")?;
+    Ok(RealCommand {
+        tx: timing.tx_id().copied(),
+        timings: checked(timing.public_json(), "SAFE_TIMING_ENCODING")?,
+        result,
+    })
+}
+fn finish_real_command(
+    run: &Run,
+    index: usize,
+    journal: &mut Journal<'_>,
+    command: RealCommand,
+) -> Result<Option<(Pending, bool)>> {
+    let action = &run.plan.actions[index];
+    let RealCommand {
+        tx,
+        timings: value,
+        result,
+    } = command;
     let admitted = result
         .as_ref()
         .is_ok_and(|r| r.value["admission_reported"] == true);
@@ -396,6 +516,170 @@ fn real_send(
     Ok(Some((Pending { index, tx, bytes }, admitted)))
 }
 
+fn real_send(
+    run: &Run,
+    index: usize,
+    journal: &mut Journal<'_>,
+    origin: Instant,
+    window: Window,
+    history_retry: bool,
+) -> Result<Option<(Pending, bool)>> {
+    run.stable_inputs(index)?;
+    journal.emit(Event::CommandStarted { index })?;
+    let command = run_real_command(run, index, origin, window, history_retry)?;
+    finish_real_command(run, index, journal, command)
+}
+
+// One manager owns all issuer records; independent production commands execute
+// in a finite pool. Result and work queues each hold at most eight messages.
+#[allow(clippy::too_many_arguments)]
+fn issue_nsr_real(
+    run: &Run,
+    plan: &ConcurrentPlan,
+    journal: &mut Journal<'_>,
+    arrivals: Receiver<usize>,
+    pending: SyncSender<PendingMessage>,
+    window: Window,
+    origin: Instant,
+    cancelled: &AtomicBool,
+    complete: &[AtomicBool],
+) -> Result<()> {
+    let workers = plan
+        .issuer_workers
+        .ok_or(Failure("CONCURRENT_NSR_PLAN"))?
+        .min(window.count);
+    let local_stop = AtomicBool::new(false);
+    let (jobs_tx, jobs_rx) = mpsc::sync_channel::<usize>(workers);
+    let jobs_rx = std::sync::Mutex::new(jobs_rx);
+    thread::scope(|scope| -> Result<()> {
+        let (result_tx, result_rx) = mpsc::sync_channel(workers);
+        for _ in 0..workers {
+            let result_tx = result_tx.clone();
+            let jobs_rx = &jobs_rx;
+            let local_stop = &local_stop;
+            scope.spawn(move || {
+                loop {
+                    if local_stop.load(Ordering::SeqCst) || cancelled.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let index = match jobs_rx.lock() {
+                        Ok(receiver) => match receiver.recv_timeout(TICK) {
+                            Ok(index) => index,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(_) => break,
+                        },
+                        Err(_) => break,
+                    };
+                    let command = run_real_command(run, index, origin, window, true);
+                    if result_tx.send((index, command)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(result_tx);
+        let mut outstanding = 0usize;
+        let mut arrivals_done = false;
+        let mut retries = BTreeMap::new();
+        let operation = (|| -> Result<()> {
+            while !arrivals_done || outstanding > 0 {
+                require(!cancelled.load(Ordering::SeqCst), "ROLE_CANCELLED")?;
+                if !arrivals_done && outstanding < workers {
+                    match arrivals.try_recv() {
+                        Ok(index) => {
+                            journal.active = Some(index);
+                            journal.emit(Event::Dequeued { index })?;
+                            if ns(origin) >= window.deadline(index)? {
+                                journal.emit(Event::Outcome {
+                                    index,
+                                    outcome: "NOT_DISPATCHED_BEFORE_DEADLINE",
+                                    code: None,
+                                })?;
+                            } else {
+                                journal.emit(Event::CommandStarted { index })?;
+                                checked(jobs_tx.try_send(index), "ISSUER_QUEUE_UNAVAILABLE")?;
+                                outstanding += 1;
+                            }
+                        }
+                        Err(TryRecvError::Disconnected) => arrivals_done = true,
+                        Err(TryRecvError::Empty) => {}
+                    }
+                }
+                match result_rx.try_recv() {
+                    Ok((index, command)) => {
+                        outstanding = outstanding
+                            .checked_sub(1)
+                            .ok_or(Failure("ISSUER_WORKER_CENSUS"))?;
+                        journal.active = Some(index);
+                        if let Some((payment, admitted)) =
+                            finish_real_command(run, index, journal, command?)?
+                        {
+                            journal.emit(Event::Prepared {
+                                index,
+                                tx: hex::encode(payment.tx),
+                                bytes: payment.bytes.len(),
+                                sha256: sha(&payment.bytes),
+                            })?;
+                            retain_retry_candidate(&mut retries, plan, &payment, admitted);
+                            let tx_id_hex = Some(hex::encode(payment.tx));
+                            journal.emit(Event::ObservationQueueIntent {
+                                index,
+                                tx_id_hex: tx_id_hex.clone(),
+                            })?;
+                            let started_ns = ns(origin);
+                            let accepted =
+                                pending.try_send(PendingMessage::Payment(payment)).is_ok();
+                            journal.emit(Event::ObservationEnqueued {
+                                index,
+                                tx_id_hex,
+                                started_ns,
+                                finished_ns: ns(origin),
+                                accepted,
+                            })?;
+                            require(accepted, "OBSERVATION_QUEUE_UNAVAILABLE")?;
+                        }
+                    }
+                    Err(TryRecvError::Disconnected) if outstanding > 0 => {
+                        return Err(Failure("ISSUER_WORKER_CENSUS"));
+                    }
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+                        thread::sleep(Duration::from_millis(1))
+                    }
+                }
+            }
+            journal.active = None;
+            retry_nsr(
+                &retries,
+                window,
+                cancelled,
+                complete,
+                || ns(origin),
+                thread::sleep,
+                |payment, attempt| {
+                    journal.active = Some(payment.index);
+                    exact_submit(run, payment, attempt, journal, window, origin).map(|_| ())
+                },
+            )?;
+            journal.active = None;
+            checked(
+                pending.try_send(PendingMessage::IssuerComplete),
+                "OBSERVATION_QUEUE_UNAVAILABLE",
+            )
+        })();
+        local_stop.store(true, Ordering::SeqCst);
+        drop(jobs_tx);
+        // Drain until every worker closes its sender, even when cancelled. This
+        // avoids a blocked bounded sender during the scoped join.
+        loop {
+            match result_rx.recv_timeout(TICK) {
+                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        operation
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn issue(
     run: &Run,
@@ -409,6 +693,11 @@ pub(super) fn issue(
     cancelled: &AtomicBool,
     complete: &[AtomicBool],
 ) -> Result<()> {
+    if plan.is_nsr() && plan.kind == Kind::RealWallet {
+        return issue_nsr_real(
+            run, plan, journal, arrivals, pending, window, origin, cancelled, complete,
+        );
+    }
     let mut retries = BTreeMap::new();
     loop {
         journal.active = None;
@@ -465,19 +754,11 @@ pub(super) fn issue(
                 sha256: sha(&payment.bytes),
             })?;
         }
-        if !admitted {
-            retries.insert(
-                index,
-                Pending {
-                    index,
-                    tx: payment.tx,
-                    bytes: payment.bytes.clone(),
-                },
-            );
-        }
+        retain_retry_candidate(&mut retries, plan, &payment, admitted);
         // This durable intent precedes the bounded queue operation. A failed
         // queue makes the experiment FAIL, never a fictional empty backlog.
-        let observation_tx_id_hex = (window.version == 3).then(|| hex::encode(payment.tx));
+        let observation_tx_id_hex =
+            (matches!(window.version, 3 | 5)).then(|| hex::encode(payment.tx));
         journal.emit(Event::ObservationQueueIntent {
             index,
             tx_id_hex: observation_tx_id_hex.clone(),
@@ -493,15 +774,31 @@ pub(super) fn issue(
         })?;
         require(accepted, "OBSERVATION_QUEUE_UNAVAILABLE")?;
     }
-    for attempt in 1..=plan.retry_rounds {
-        for (&index, payment) in &retries {
-            journal.active = None;
-            if cancelled.load(Ordering::SeqCst) {
-                return Err(Failure("ROLE_CANCELLED"));
-            }
-            if !complete[index].load(Ordering::SeqCst) && ns(origin) < window.deadline(index)? {
-                journal.active = Some(index);
-                let _ = exact_submit(run, payment, attempt, journal, window, origin)?;
+    if plan.is_nsr() {
+        journal.active = None;
+        retry_nsr(
+            &retries,
+            window,
+            cancelled,
+            complete,
+            || ns(origin),
+            thread::sleep,
+            |payment, attempt| {
+                journal.active = Some(payment.index);
+                exact_submit(run, payment, attempt, journal, window, origin).map(|_| ())
+            },
+        )?;
+    } else {
+        for attempt in 1..=plan.retry_rounds {
+            for (&index, payment) in &retries {
+                journal.active = None;
+                if cancelled.load(Ordering::SeqCst) {
+                    return Err(Failure("ROLE_CANCELLED"));
+                }
+                if !complete[index].load(Ordering::SeqCst) && ns(origin) < window.deadline(index)? {
+                    journal.active = Some(index);
+                    let _ = exact_submit(run, payment, attempt, journal, window, origin)?;
+                }
             }
         }
     }
@@ -580,7 +877,12 @@ pub(super) fn produce_history(
     let mut last_height = initial_height;
     let mut last_tip = None;
     let mut last_refresh = 0;
-    for _ in 0..240 {
+    let max_history_polls = if plan.is_nsr() {
+        (window.stop - window.start) / 1_000_000_000 + 1
+    } else {
+        240
+    };
+    for _ in 0..max_history_polls {
         if cancelled.load(Ordering::SeqCst) {
             return Err(Failure("ROLE_CANCELLED"));
         }
@@ -1230,7 +1532,7 @@ pub(super) fn recipient_representatives(
     count: usize,
 ) -> Result<BTreeMap<PathBuf, usize>> {
     require(
-        count > 0 && count <= MAX_V3_MEASURED_ACTIONS && actions.len() == count + 1,
+        count > 0 && count <= MAX_NSR_ACTIONS && actions.len() == count + 1,
         "V3_RECIPIENT_OWNER_BOUND",
     )?;
     let mut representatives = BTreeMap::new();
@@ -1268,7 +1570,7 @@ impl V3Consumer {
         snapshot: &Snapshot,
         journal: &mut Journal<'_>,
     ) -> Result<Self> {
-        require(window.version == 3, "V3_CONSUMER_VERSION")?;
+        require(matches!(window.version, 3 | 5), "V3_CONSUMER_VERSION")?;
         let assigned_indices = (1..=window.count).collect::<BTreeSet<_>>();
         let representatives = recipient_representatives(&run.plan.actions, window.count)?;
         let mut owners = BTreeMap::new();
@@ -1455,7 +1757,10 @@ pub(super) fn consume_v3(
     done: &AtomicBool,
     complete: &[AtomicBool],
 ) -> Result<()> {
-    require(plan.is_v3() && window.version == 3, "V3_CONSUMER_VERSION")?;
+    require(
+        plan.shared_recipient() && matches!(window.version, 3 | 5),
+        "V3_CONSUMER_VERSION",
+    )?;
     let mode = run.genesis.ledger().descriptor().mode();
     let mut consumer = V3Consumer::new(run, window, &snapshot, journal)?;
     loop {

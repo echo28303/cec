@@ -757,6 +757,7 @@ fn w07_after_warmup_checks_replace_stale_snapshot_and_allow_monotonic_replay() {
         artifact_timeout_ms: 2000,
         max_exact_retries: 2,
         drain_seconds: Some(120),
+        serial_completion_seconds: None,
         actions,
     };
     let concurrent: ConcurrentPlan = fixed(

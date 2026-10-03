@@ -89,7 +89,7 @@ pub fn read_config(path: &Path) -> Result<Config> {
         || !(1..=4).contains(&config.verification_workers)
         || !(1..=4).contains(&config.collector_workers)
         || config.max_pending == 0
-        || config.max_pending > 128
+        || config.max_pending > 1024
         || config.max_per_peer == 0
         || config.max_per_peer > config.max_pending
         || !(100..=120_000).contains(&config.request_timeout_ms)
@@ -237,6 +237,8 @@ where
         )
         .map_err(|_| Code::SafetyHalt)?,
     );
+    // Reject incompatible readers before opening durable state or listeners.
+    let engine_response_bytes = crate::engine::rpc_response_bytes(genesis.native_block_bytes())?;
     #[cfg(test)]
     crate::w08_gate::check_loaded(&config, &genesis, create)?;
     let resources = WriterResourceLimits {
@@ -353,7 +355,7 @@ where
         .map_err(|_| Code::Unavailable)?;
     let engine = Engine {
         address: config.engine_rpc,
-        max_response: 8 * 1024 * 1024,
+        max_response: engine_response_bytes,
         expected_chain_id: genesis.ledger().chain_id(),
         expected_node_id: config.engine_node_id.clone(),
     };
@@ -561,7 +563,13 @@ where
             _=terminate.recv()=>break,
             _=tasks.join_next(),if !tasks.is_empty()=>{},
             _=collectors.join_next(),if !collectors.is_empty()=>{},
-            Some(payment)=submitted.recv(),if collectors.len()<config.collector_workers=>{
+            // Keep admitted, not-yet-started work in the bounded queue while a
+            // committed-state handoff temporarily pauses local admission. A
+            // checkpoint must not drain that queue into readiness failures.
+            // Collectors still recheck readiness and current state before any
+            // durable reservation or signing operation.
+            Some(payment)=next_queued_payment(&mut submitted, &node.ready,
+                || node.anchor_sync.admission.paused()),if collectors.len()<config.collector_workers=>{
                 let node=node.clone();collectors.spawn(async move {
                     let tx=cec_crypto::transaction_id(&payment);let result=collector::collect(node.clone(),payment).await;
                     if let Ok(mut pending)=node.collecting.lock(){pending.remove(&tx);}
@@ -604,9 +612,69 @@ where
     Ok(())
 }
 
+async fn next_queued_payment(
+    submitted: &mut mpsc::Receiver<Vec<u8>>,
+    ready: &std::sync::atomic::AtomicBool,
+    paused: impl Fn() -> bool,
+) -> Option<Vec<u8>> {
+    loop {
+        tokio::select! {
+            payment = submitted.recv(), if ready.load(Ordering::Acquire) && !paused() => return payment,
+            // Atomic readiness updates do not wake a disabled select branch.
+            // Match the existing readiness monitor cadence; this is local
+            // scheduling only and never changes either consensus timer.
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_reader_accepts_bounded_large_pending_profiles_and_rejects_one_over() {
+        let file = std::env::temp_dir().join(format!("cec-nsr-config-{}.json", std::process::id()));
+        let mut config = serde_json::json!({
+            "schema":"cec-node-config-v1",
+            "engine_genesis":"unused-public-test-genesis",
+            "engine_genesis_sha256_hex":"00".repeat(32),
+            "config_hash_hex":"00".repeat(32),
+            "native_observer":"unused-public-test-observer",
+            "profile_dir":"unused-public-test-profile",
+            "database":"unused-public-test-database",
+            "identity":"unused-public-test-identity",
+            "transport_key":"unused-public-test-transport",
+            "metrics_token":"unused-public-test-metrics",
+            "abci_address":"127.0.0.1:10101",
+            "api_address":"127.0.0.1:10102",
+            "engine_rpc":"127.0.0.1:10103",
+            "engine_node_id":"00".repeat(20),
+            "anchor_sync":{"run_id":"00".repeat(16),"guard_directory":"/unused-public-test-guard","sources":[]},
+            "routes":[],"verification_workers":1,"proof_threads":1,"collector_workers":1,
+            "max_pending":1024,"max_per_peer":1024,"request_timeout_ms":1000
+        });
+        for (pending, per_peer, accepted) in [
+            (1, 1, true),
+            (256, 256, true),
+            (1024, 1024, true),
+            (1025, 1024, false),
+            (1024, 1025, false),
+            (0, 1, false),
+            (usize::MAX, 1, false),
+        ] {
+            config["max_pending"] = pending.into();
+            config["max_per_peer"] = per_peer.into();
+            fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+            let result = read_config(&file);
+            fs::remove_file(&file).unwrap();
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "pending={pending},per_peer={per_peer}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn stalled_disk_read_keeps_io_live_and_cancellation_does_not_release_capacity() {
@@ -645,4 +713,63 @@ mod tests {
         drop(permit);
         assert_eq!(readers.available_permits(), 1);
     }
+}
+#[tokio::test]
+async fn queued_admissions_survive_pause_and_resume_without_other_traffic() {
+    use std::sync::atomic::AtomicBool;
+    let (sender, mut receiver) = mpsc::channel(3);
+    for item in 1..=3 {
+        sender.send(vec![item]).await.unwrap();
+    }
+    let ready = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(false));
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(30),
+            next_queued_payment(&mut receiver, &ready, || paused.load(Ordering::Acquire)),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(receiver.len(), 3);
+    ready.store(true, Ordering::Release);
+    paused.store(true, Ordering::Release);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(30),
+            next_queued_payment(&mut receiver, &ready, || paused.load(Ordering::Acquire)),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(receiver.len(), 3);
+    ready.store(false, Ordering::Release);
+    let resumed_ready = ready.clone();
+    let resumed_admission = paused.clone();
+    let resume = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        resumed_admission.store(false, Ordering::Release);
+        resumed_ready.store(true, Ordering::Release);
+    });
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            next_queued_payment(&mut receiver, &ready, || paused.load(Ordering::Acquire)),
+        )
+        .await
+        .unwrap(),
+        Some(vec![1])
+    );
+    resume.await.unwrap();
+    assert_eq!(receiver.len(), 2);
+    paused.store(true, Ordering::Release);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(30),
+            next_queued_payment(&mut receiver, &ready, || paused.load(Ordering::Acquire)),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(receiver.len(), 2);
 }

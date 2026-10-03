@@ -34,6 +34,24 @@ use zeroize::{Zeroize, Zeroizing};
 const MAX_OPERATIONS: usize = 2048;
 const VERSION: &str = "cec-private-wallet-v1";
 
+/// Read the current Rayon pool width for setup/runtime resource verification.
+/// This returns configured capacity, not utilization or an OS thread ceiling.
+pub fn current_proof_pool_threads() -> usize {
+    rayon::current_num_threads()
+}
+
+// The sole executor boundary deliberately excludes verifier gates, cache
+// single-flight waits, note installation and synchronous encrypted persistence.
+fn run_proof_builder<T: Send>(
+    pool: Option<&rayon::ThreadPool>,
+    build: impl FnOnce() -> T + Send,
+) -> T {
+    match pool {
+        Some(pool) => pool.install(build),
+        None => build(),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum WalletError {
     #[error("INVALID_CEC_ADDRESS")]
@@ -708,7 +726,7 @@ impl Wallet {
         crypto: &NativeCrypto,
         request: &PaymentRequest,
     ) -> Result<Submission> {
-        self.prepare_payment_inner(crypto, request, None)
+        self.prepare_payment_inner(crypto, request, None, None)
     }
 
     /// The same durable production operation with optional public stage clocks.
@@ -719,7 +737,20 @@ impl Wallet {
         request: &PaymentRequest,
         timings: &mut WalletTimings,
     ) -> Result<Submission> {
-        self.prepare_payment_inner(crypto, request, Some(timings))
+        self.prepare_payment_inner(crypto, request, Some(timings), None)
+    }
+
+    /// The same durable preparation with only native proof construction in a
+    /// caller-owned Rayon pool. Verification waits and wallet persistence stay
+    /// on the calling thread; the caller owns the pool's finite thread budget.
+    pub fn prepare_payment_with_timings_in_proof_pool(
+        &mut self,
+        crypto: &NativeCrypto,
+        request: &PaymentRequest,
+        timings: &mut WalletTimings,
+        proof_pool: &rayon::ThreadPool,
+    ) -> Result<Submission> {
+        self.prepare_payment_inner(crypto, request, Some(timings), Some(proof_pool))
     }
 
     fn prepare_payment_inner(
@@ -727,6 +758,7 @@ impl Wallet {
         crypto: &NativeCrypto,
         request: &PaymentRequest,
         mut timings: Option<&mut WalletTimings>,
+        proof_pool: Option<&rayon::ThreadPool>,
     ) -> Result<Submission> {
         if let Some(timings) = timings.as_deref_mut() {
             timings.begin();
@@ -786,22 +818,21 @@ impl Wallet {
         }
         bench_events::end("sender_selection_witnesses", selection_started);
         timings::wallet_mark(&mut timings, WalletStage::InputsAndWitnessesReady);
-        let bytes = if let Some(timings) = timings.as_deref_mut() {
-            crypto.build_payment_with_timings(
-                &ledger.payment_context(),
-                &inputs,
-                &outputs,
-                ledger.tree().root(),
-                &mut timings.native,
-            )
-        } else {
-            crypto.build_payment(
-                &ledger.payment_context(),
-                &inputs,
-                &outputs,
-                ledger.tree().root(),
-            )
-        }
+        let context = ledger.payment_context();
+        let anchor = ledger.tree().root();
+        let bytes = run_proof_builder(proof_pool, || {
+            if let Some(timings) = timings.as_deref_mut() {
+                crypto.build_payment_with_timings(
+                    &context,
+                    &inputs,
+                    &outputs,
+                    anchor,
+                    &mut timings.native,
+                )
+            } else {
+                crypto.build_payment(&context, &inputs, &outputs, anchor)
+            }
+        })
         .map_err(|_| WalletError::Crypto)?;
         timings::wallet_mark(&mut timings, WalletStage::NativeBuildReturned);
         timings::wallet_mark(&mut timings, WalletStage::LocalVerificationStarted);
@@ -1204,3 +1235,6 @@ mod private_output_tests;
 mod profile_boundary_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod proof_pool_tests;

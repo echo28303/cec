@@ -5,6 +5,11 @@ Preparation imports only the exact current driver to construct its public input
 shapes. Execution uses unmodified frozen binaries under strace; no mocks, native
 keys, observer, wallet, database, proof generation, or historical driver launch.
 Run both modes under the RAM-only wrapper. A failed attempt is retained.
+
+The September 17 freeze, corpus and driver pins are historical qualification
+inputs. They are not renewed by updating a current fixture executable path;
+changed current sources still fail the qualification gate until independently
+qualified compatible inputs are supplied.
 """
 from __future__ import annotations
 
@@ -237,7 +242,7 @@ def prepare(directory):
         'generator': (Path(freeze['binary_files']['cec-lab']['retained']), 'cec-lab', freeze['binary_files']['cec-lab']['sha256']),
         'driver': (ROOT / 'scripts/cec-lab', 'cec-lab-driver.py', DRIVER_SHA),
         'engine': (ROOT / '.local/bin/cometbft-v0.38.26-cec-p0-deps', 'cometbft', driver.GUARD_ORIGINAL_BINARY_SHA256),
-        'engine_guard': (ROOT / '.local/engine-guard-builds/storage-candidate-01/bin/cec-engine-guard', 'cec-engine-guard', driver.GUARD_BINARY_SHA256),
+        'engine_guard': (ROOT / '.local/engine-guard-builds/nsr-logging-candidate-01/bin/cec-engine-guard', 'cec-engine-guard', driver.GUARD_BINARY_SHA256),
     }
     binaries = {}
     (run / 'bin').mkdir(mode=0o700)

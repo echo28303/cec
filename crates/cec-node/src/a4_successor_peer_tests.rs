@@ -625,7 +625,9 @@ async fn case(
         write_new(&root.join("full-valid-receipt.bin"), &receipt)?;
         write_new(&root.join("same-tx-invalid-receipt.bin"), &invalid)?;
         for lookup in 0..2 {
-            for (remote, network) in networks.iter_mut().enumerate().skip(1) {
+            // Peers1/2 have routes; peer3 is deliberately unreachable. Its
+            // unscheduled responder would block and corrupt the join census.
+            for (remote, network) in networks.iter_mut().enumerate().skip(1).take(2) {
                 let valid = lookup == 1 && remote == 2;
                 jobs.push(tokio::spawn(artifact_responder(
                     take_receiver(network.as_mut().ok_or("ARTIFACT_REMOTE")?),
@@ -641,13 +643,11 @@ async fn case(
             }
             let found = retained(node.clone(), tx, 4).await;
             for remote in (1..3).rev() {
+                // The responder already returns only fixed secret-safe stages.
                 networks[remote].as_mut().ok_or("ARTIFACT_REMOTE")?.incoming = checked(
-                    checked(
-                        jobs.pop().ok_or("ARTIFACT_TASK")?.await,
-                        "ARTIFACT_TASK_JOIN",
-                    )?,
-                    "ARTIFACT_RESPONDER",
-                )?;
+                    jobs.pop().ok_or("ARTIFACT_TASK")?.await,
+                    "ARTIFACT_TASK_JOIN",
+                )??;
             }
             if lookup == 0 {
                 need(found.is_none(), "ALL_INVALID_LOOKUP_MUST_EXHAUST")?;
