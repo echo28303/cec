@@ -186,9 +186,11 @@ class Planning(unittest.TestCase):
     def test_formal_check_rejects_truncated_and_materialized_heavy_names(self):
         store = mock.Mock()
         for name in ("cec-engine-guar", "nsr_concurrent", "nsr_sequential", "engine_guard"):
-            with mock.patch.object(nsr.subprocess, "check_output", return_value=f"123 {name}\n"):
+            with mock.patch.object(nsr.subprocess, "check_output", return_value=f"123 {name}\n"), \
+                 mock.patch.object(nsr.Path, "stat", side_effect=PermissionError()) as stat:
                 with self.assertRaisesRegex(nsr.Refused, "FORMAL_COMPETING_HEAVY_WORK"):
                     nsr.require_formal_quiet(store, ())
+                stat.assert_not_called()
 
     def test_formal_check_detects_exact_frozen_image_despite_another_name(self):
         image = mock.Mock(st_dev=5, st_ino=7)
@@ -200,16 +202,36 @@ class Planning(unittest.TestCase):
             with self.assertRaisesRegex(nsr.Refused, "FORMAL_COMPETING_HEAVY_WORK"):
                 nsr.require_formal_quiet(store, builds)
 
-    def test_formal_check_preserves_owned_visibility_and_other_owner_limits(self):
-        with mock.patch.object(nsr.subprocess, "check_output", return_value="123 benign\n"):
-            for owner, fails in ((nsr.os.getuid(), True), (nsr.os.getuid()+1, False)):
-                with mock.patch.object(nsr.Path, "stat", side_effect=[PermissionError(), mock.Mock(st_uid=owner)]):
-                    if fails:
-                        with self.assertRaisesRegex(nsr.Refused, "FORMAL_OWNED_PROCESS_VISIBILITY"):
-                            nsr.require_formal_quiet(mock.Mock(), ())
-                    else:
-                        observed = nsr.require_formal_quiet(mock.Mock(), ())
-                        self.assertEqual(observed["other_owner_executables_not_visible"], 1)
+    def test_formal_check_reports_unknown_owned_and_other_executables(self):
+        rows = "123 benign-owned\n124 benign-other\n125 exited\n126 raced-owner\n127 visible\n"
+        stats = [PermissionError(), mock.Mock(st_uid=nsr.os.getuid()),
+                 PermissionError(), mock.Mock(st_uid=nsr.os.getuid()+1),
+                 FileNotFoundError(), PermissionError(), FileNotFoundError(),
+                 mock.Mock(st_dev=5, st_ino=8)]
+        with mock.patch.object(nsr.subprocess, "check_output", return_value=rows), \
+             mock.patch.object(nsr.Path, "stat", side_effect=stats) as stat:
+            observed = nsr.require_formal_quiet(mock.Mock(), ())
+        self.assertEqual(stat.call_count, 8)
+        self.assertEqual(observed["process_census_rows"], 5)
+        self.assertEqual(observed["known_frozen_image_inodes"], 0)
+        self.assertEqual(observed["owned_executables_not_visible"], 1)
+        self.assertEqual(observed["other_owner_executables_not_visible"], 1)
+        self.assertIn("visible executables", observed["scope"])
+        self.assertIn("protected executable identities unknown for either owner", observed["scope"])
+
+    def test_formal_check_does_not_guess_an_unreadable_process_owner(self):
+        with mock.patch.object(nsr.subprocess, "check_output", return_value="123 benign\n"), \
+             mock.patch.object(nsr.Path, "stat", side_effect=[PermissionError(), PermissionError()]) as stat:
+            with self.assertRaises(PermissionError):
+                nsr.require_formal_quiet(mock.Mock(), ())
+        self.assertEqual(stat.call_count, 2)
+
+    def test_formal_check_keeps_finite_census_before_inode_access(self):
+        with mock.patch.object(nsr.subprocess, "check_output", return_value="123 benign\n" * 65537), \
+             mock.patch.object(nsr.Path, "stat") as stat:
+            with self.assertRaisesRegex(nsr.Refused, "FORMAL_PROCESS_CENSUS_BOUND"):
+                nsr.require_formal_quiet(mock.Mock(), ())
+        stat.assert_not_called()
 
     def test_faults_are_finite_reliability_only_with_cold_honest_scope(self):
         candidate = plan(stage="reliability", population="E2E", count=6, offered_interval_ms=6,

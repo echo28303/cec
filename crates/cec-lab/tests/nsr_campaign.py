@@ -287,7 +287,8 @@ def v3_result(fixture,index=17,style="pressure",completed=23):
     return path
 
 
-def audit_bridge_fixture(fixture, *, runtime_changed=False, source_changed=False, execution_changed=False):
+def audit_bridge_fixture(fixture, *, runtime_changed=False, source_changed=False, execution_changed=False,
+        harness_guard_changed=False, harness_execution_changed=False, auxiliary_changed=False):
     """Real maintained Store, tiny public objects and canonical build manifests."""
     artifacts=module("nsr_campaign_bridge_artifacts",ROOT/"scripts/cec_artifacts.py")
     store=artifacts.Store(fixture.local/"bridge-store")
@@ -297,6 +298,15 @@ def audit_bridge_fixture(fixture, *, runtime_changed=False, source_changed=False
         previous=previous.replace(b"def execute_one(context,index):",b"def execute_one(context,index):\n    context['unauthorized'] = True",1)
     old_image=fixture.local/"old-audit.py";old_image.write_bytes(previous);old_image.chmod(0o600)
     final_image=fixture.root/"scripts/cec-nsr-campaign.py"
+    final_harness=fixture.root/"scripts/cec-nsr.py"
+    previous_harness=final_harness.read_bytes()
+    if harness_guard_changed:
+        previous_harness=previous_harness.replace(b"def require_formal_quiet(store, builds):",
+            b"def require_formal_quiet(store, builds):\n    pass  # Synthetic original guard.",1)
+    if harness_execution_changed:
+        previous_harness=previous_harness.replace(b"def sha(path):",
+            b"def sha(path):\n    pass  # Forbidden non-guard execution change.",1)
+    old_harness=fixture.local/"old-harness.py";old_harness.write_bytes(previous_harness);old_harness.chmod(0o600)
     common=fixture.local/"shared-public-object";common.write_bytes(b"public synthetic unchanged measured-role bytes");common.chmod(0o600)
     changed=fixture.local/"changed-public-object";changed.write_bytes(b"public synthetic changed measured-role bytes");changed.chmod(0o600)
     final_source=copy.deepcopy(fixture.campaign["source"])
@@ -305,12 +315,17 @@ def audit_bridge_fixture(fixture, *, runtime_changed=False, source_changed=False
     original_source=copy.deepcopy(final_source);original_source["head"]="c"*40
     original_source["source_manifest"]["scripts/cec-nsr-campaign.py"]=c.digest(old_image)
     original_source["source_manifest"]["crates/cec-lab/tests/nsr_campaign.py"]="e"*64
-    if source_changed:original_source["source_manifest"]["scripts/cec-nsr.py"]="1"*64
+    original_source["source_manifest"]["scripts/cec-nsr.py"]=c.digest(old_harness)
+    final_source["source_manifest"]["crates/cec-lab/tests/nsr_harness.py"]="a"*64
+    original_source["source_manifest"]["crates/cec-lab/tests/nsr_harness.py"]="b"*64 if harness_guard_changed else "a"*64
+    if source_changed:original_source["source_manifest"]["scripts/cec-nsr-accounting.py"]="1"*64
     pins={};maps={}
     for label,source in (("original",original_source),("final",final_source)):
         pins[label]={};maps[label]={}
         for family in ("runtime","auxiliary","audit","component","calibration","recovery"):
             roles={"public_fixture":changed if runtime_changed and label == "final" and family == "runtime" else common}
+            if family == "auxiliary":roles=dict(nsr_harness=old_harness if label == "original" else final_harness,
+                public_fixture=changed if auxiliary_changed and label == "final" else common)
             if family == "audit":roles=dict(nsr_campaign=old_image if label == "original" else final_image,
                 nsr_recovery_adapter=common,nsr_recovery_privacy=common)
             build_id=store.publish_build(roles,dict(source_head=source["head"],dirty=False,source_manifest=source["source_manifest"]))
@@ -569,6 +584,26 @@ class V3ResultTests(unittest.TestCase):
     def test_original_discovery_bridge_refuses_non_audit_source_roles_and_execution_changes(self):
         for mutation,code in (("runtime_changed","DISCOVERY_BRIDGE_MEASURED_ROLE_CHANGED"),
                 ("source_changed","DISCOVERY_BRIDGE_SOURCE_DELTA"),("execution_changed","DISCOVERY_BRIDGE_EXECUTION_CHANGED")):
+            with self.subTest(mutation=mutation),tempfile.TemporaryDirectory() as directory:
+                fixture=self.fixture(directory)
+                decision,candidate,context,_=audit_bridge_fixture(fixture,**{mutation:True})
+                with self.assertRaisesRegex(c.Refused,code):
+                    c.discovery_evidence_authority(decision,candidate,nsr,context)
+
+    def test_original_discovery_bridge_allows_only_the_formal_visibility_harness_guard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture=self.fixture(directory)
+            decision,candidate,context,original=audit_bridge_fixture(fixture,harness_guard_changed=True)
+            joined=c.discovery_evidence_authority(decision,candidate,nsr,context)
+            self.assertEqual(joined["source"],original)
+            self.assertNotEqual(original["source_manifest"]["scripts/cec-nsr.py"],
+                candidate["source"]["source_manifest"]["scripts/cec-nsr.py"])
+            bad=copy.deepcopy(candidate);bad["runner_sha256"]="0"*64
+            with self.assertRaisesRegex(c.Refused,"DISCOVERY_BRIDGE_CURRENT_HARNESS"):
+                c.discovery_evidence_authority(decision,bad,nsr,context)
+        for mutation,code in (("harness_execution_changed","DISCOVERY_BRIDGE_HARNESS_EXECUTION_CHANGED"),
+                ("auxiliary_changed","DISCOVERY_BRIDGE_AUXILIARY_ROLES"),
+                ("source_changed","DISCOVERY_BRIDGE_SOURCE_DELTA")):
             with self.subTest(mutation=mutation),tempfile.TemporaryDirectory() as directory:
                 fixture=self.fixture(directory)
                 decision,candidate,context,_=audit_bridge_fixture(fixture,**{mutation:True})

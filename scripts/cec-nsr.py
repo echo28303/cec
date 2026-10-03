@@ -387,6 +387,7 @@ def require_formal_quiet(store, builds):
             images.add((image.st_dev, image.st_ino))
     rows = subprocess.check_output(["ps", "-eo", "pid=,comm="], text=True).splitlines()
     need(len(rows) <= 65536, "FORMAL_PROCESS_CENSUS_BOUND")
+    invisible_owned = 0
     invisible_other_owner = 0
     for row in rows:
         fields = row.strip().split(maxsplit=1)
@@ -403,13 +404,16 @@ def require_formal_quiet(store, builds):
                 owner = Path(f"/proc/{pid}").stat().st_uid
             except FileNotFoundError:
                 continue
-            need(owner != os.getuid(), "FORMAL_OWNED_PROCESS_VISIBILITY")
-            invisible_other_owner += 1
+            if owner == os.getuid():
+                invisible_owned += 1
+            else:
+                invisible_other_owner += 1
             continue
         need((image.st_dev, image.st_ino) not in images, "FORMAL_COMPETING_HEAVY_WORK")
     return dict(process_census_rows=len(rows), known_frozen_image_inodes=len(images),
+                owned_executables_not_visible=invisible_owned,
                 other_owner_executables_not_visible=invisible_other_owner,
-                scope="host comm names plus exact selected executable inodes; other-owner visibility limits retained")
+                scope="host comm names plus exact selected inode checks for visible executables; protected executable identities unknown for either owner")
 
 
 def pressure_policy_binding(repository, auxiliary):

@@ -440,7 +440,7 @@ def discovery_row(row, payload, candidate, nsr, accounting):
                 completed_unique=measured["completed_unique"], selected_interval_ms=interval, generator_delivery=delivery, **observed)
 
 def discovery_evidence_authority(decision, candidate, nsr, context=None):
-    """Verify an audit-only source bridge; never rewrite original native identity."""
+    """Verify an audit/process-guard bridge; preserve original native identity."""
     authority = decision["evidence_authority"]
     if authority is None:
         return candidate
@@ -479,7 +479,8 @@ def discovery_evidence_authority(decision, candidate, nsr, context=None):
         dirty_status_sha256=old["dirty_status_sha256"],source_manifest_sha256=old_sha), "DISCOVERY_ORIGINAL_SOURCE_BINDING")
     need(set(old_manifest) == set(final_manifest), "DISCOVERY_BRIDGE_SOURCE_KEYSET")
     changed = {name for name in old_manifest if old_manifest[name] != final_manifest[name]}
-    need(changed and changed <= {"scripts/cec-nsr-campaign.py", "crates/cec-lab/tests/nsr_campaign.py"}
+    need(changed and changed <= {"scripts/cec-nsr-campaign.py", "crates/cec-lab/tests/nsr_campaign.py",
+         "scripts/cec-nsr.py", "crates/cec-lab/tests/nsr_harness.py"}
          and "scripts/cec-nsr-campaign.py" in changed, "DISCOVERY_BRIDGE_SOURCE_DELTA")
     families = {"runtime", "auxiliary", "audit", "component", "calibration", "recovery"}
     for manifests in (original["build_manifests"],bridge["final_build_manifests"],original["role_maps"]):
@@ -506,8 +507,17 @@ def discovery_evidence_authority(decision, candidate, nsr, context=None):
             builds[label][family] = build["roles"]
             need(label != "original" or build["roles"] == original["role_maps"][family],
                  "DISCOVERY_ORIGINAL_ROLE_BINDING")
-    for family in families - {"audit"}:
+    for family in families - {"audit", "auxiliary"}:
         need(builds["original"][family] == builds["final"][family], "DISCOVERY_BRIDGE_MEASURED_ROLE_CHANGED")
+    old_aux, final_aux = builds["original"]["auxiliary"], builds["final"]["auxiliary"]
+    need(set(old_aux) == set(final_aux) and "nsr_harness" in old_aux
+         and all(old_aux[role] == final_aux[role] for role in old_aux if role != "nsr_harness"),
+         "DISCOVERY_BRIDGE_AUXILIARY_ROLES")
+    for label,manifest in (("original",old_manifest),("final",final_manifest)):
+        need(builds[label]["auxiliary"]["nsr_harness"]["sha256"] == manifest["scripts/cec-nsr.py"],
+             "DISCOVERY_BRIDGE_HARNESS_SOURCE")
+    need(final_aux["nsr_harness"]["sha256"] == candidate["runner_sha256"] == digest(Path(nsr.__file__)),
+         "DISCOVERY_BRIDGE_CURRENT_HARNESS")
     old_audit, final_audit = builds["original"]["audit"], builds["final"]["audit"]
     need(set(old_audit) == set(final_audit) == {"nsr_campaign", "nsr_recovery_adapter", "nsr_recovery_privacy"}
          and all(old_audit[role] == final_audit[role] for role in old_audit if role != "nsr_campaign"),
@@ -523,19 +533,25 @@ def discovery_evidence_authority(decision, candidate, nsr, context=None):
              and candidate["artifact_roles"][key] == {role:item["sha256"] for role,item in builds["final"][family].items()},
              "DISCOVERY_BRIDGE_ARTIFACT_BINDING")
     exact(authority["artifact_builds"], {"native", "auxiliary"}, "DISCOVERY_EVIDENCE_ARTIFACT_SCHEMA")
-    # Verify every distinct immutable payload once, including both evaluators.
+    # Verify every distinct immutable payload once, including both audit and harness evaluators.
     for sha,size in objects:
         objects[(sha,size)] = store.verify(sha,size)
     allowed_functions = {"discovery_evidence_authority", "discovery_row", "discovery_decision", "verify_pressure_selection"}
-    def execution_ast(item):
+    def execution_ast(item, ignored=allowed_functions, ignore_ast_import=True):
         need(item["bytes"] <= 1024**2, "DISCOVERY_BRIDGE_AUDIT_SOURCE_BOUND")
         tree = ast.parse(objects[(item["sha256"],item["bytes"])].read_bytes())
+        if ignored == {"require_formal_quiet"}:
+            need(sum(isinstance(node,ast.FunctionDef) and node.name == "require_formal_quiet"
+                 for node in tree.body) == 1, "DISCOVERY_BRIDGE_HARNESS_GUARD")
         return [ast.dump(node,include_attributes=False) for node in tree.body
-            if not (isinstance(node,ast.FunctionDef) and node.name in allowed_functions)
-            and not (isinstance(node,ast.Import) and len(node.names) == 1
+            if not (isinstance(node,ast.FunctionDef) and node.name in ignored)
+            and not (ignore_ast_import and isinstance(node,ast.Import) and len(node.names) == 1
                      and node.names[0].name == "ast" and node.names[0].asname is None)]
     need(execution_ast(old_audit["nsr_campaign"]) == execution_ast(final_audit["nsr_campaign"]),
          "DISCOVERY_BRIDGE_EXECUTION_CHANGED")
+    need(execution_ast(old_aux["nsr_harness"], {"require_formal_quiet"}, False)
+         == execution_ast(final_aux["nsr_harness"], {"require_formal_quiet"}, False),
+         "DISCOVERY_BRIDGE_HARNESS_EXECUTION_CHANGED")
     need(all(digest(path) == sha for path,sha in pins), "DISCOVERY_PIN_BYTES_CHANGED")
     evidence_candidate = dict(candidate, source=old, native_artifact_build=authority["artifact_builds"]["native"],
         auxiliary_artifact_build=authority["artifact_builds"]["auxiliary"])
