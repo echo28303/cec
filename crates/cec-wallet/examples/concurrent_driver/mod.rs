@@ -327,10 +327,7 @@ impl ConcurrentPlan {
         let mut keyrings = BTreeSet::new();
         let mut caches = BTreeSet::new();
         for config in run.configs.values() {
-            require(
-                config.proof_threads == 2,
-                "CONCURRENT_WALLET_PROOF_THREADS",
-            )?;
+            require(config.proof_threads == 2, "CONCURRENT_WALLET_PROOF_THREADS")?;
             require(
                 wallets.insert(&config.wallet_dir)
                     && keyrings.insert(&config.keyring_dir)
