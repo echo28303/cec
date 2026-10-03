@@ -187,7 +187,7 @@ def v3_material(plan, plan_sha256, manifest_sha256, style="pressure", completed=
         preparation_deadline_seconds=plan["preparation_deadline_seconds"],calibration_only=False)
     for index,row in enumerate(trace["actions"]):
         start = 10+index*plan["arrival_interval_ms"]*10**6
-        row.update(scheduled_ns=start,offered_ns=start,deadline_ns=min(start+plan["action_deadline_seconds"]*second,trace["global_drain_deadline_ns"]),
+        row.update(scheduled_ns=start,offered_ns=start,dequeued_ns=start+10,deadline_ns=min(start+plan["action_deadline_seconds"]*second,trace["global_drain_deadline_ns"]),
             finished_ns=start+70 if index < completed else trace["global_drain_deadline_ns"]+1)
         row["http"]["0"].update(started_ns=start+20,finished_ns=start+25)
         if index < completed:
@@ -261,7 +261,7 @@ def v3_selection(fixture,styles=("pressure","stable")):
     target = fixture.local/"declaration.json";target.write_bytes(declaration.read_bytes());target.chmod(0o600)
     declaration_pin = dict(path=str(target),sha256=c.digest(target))
     source = fixture.campaign["source"]
-    decision = dict(schema="cec-nsr-measured-discovery-decision-v3",
+    decision = dict(schema="cec-nsr-measured-discovery-decision-v4",evidence_authority=None,
         source=dict(head=source["head"],dirty_status_sha256=source["dirty_status_sha256"],source_manifest_sha256=hashlib.sha256(nsr.encoded(source["source_manifest"])).hexdigest()),
         artifact_builds=dict(native=fixture.campaign["native_artifact_build"],auxiliary=fixture.campaign["auxiliary_artifact_build"]),
         selected_intervals={key:fixture.campaign["offering"][key] for key in ("safe_arrival_interval_ms","pressure_arrival_interval_ms")},
@@ -286,6 +286,53 @@ def v3_result(fixture,index=17,style="pressure",completed=23):
     ledger_path = fixture.local/"attempts.json";ledger=json.loads(ledger_path.read_text());ledger["attempts"][-1]["result_sha256"]=c.digest(path);fixture.write(ledger_path,ledger)
     return path
 
+
+def audit_bridge_fixture(fixture, *, runtime_changed=False, source_changed=False, execution_changed=False):
+    """Real maintained Store, tiny public objects and canonical build manifests."""
+    artifacts=module("nsr_campaign_bridge_artifacts",ROOT/"scripts/cec_artifacts.py")
+    store=artifacts.Store(fixture.local/"bridge-store")
+    current=(ROOT/"scripts/cec-nsr-campaign.py").read_bytes()
+    previous=b"# Synthetic original audit-only source identity.\n"+current
+    if execution_changed:
+        previous=previous.replace(b"def execute_one(context,index):",b"def execute_one(context,index):\n    context['unauthorized'] = True",1)
+    old_image=fixture.local/"old-audit.py";old_image.write_bytes(previous);old_image.chmod(0o600)
+    final_image=fixture.root/"scripts/cec-nsr-campaign.py"
+    common=fixture.local/"shared-public-object";common.write_bytes(b"public synthetic unchanged measured-role bytes");common.chmod(0o600)
+    changed=fixture.local/"changed-public-object";changed.write_bytes(b"public synthetic changed measured-role bytes");changed.chmod(0o600)
+    final_source=copy.deepcopy(fixture.campaign["source"])
+    final_source.update(head="d"*40,dirty_status_sha256=hashlib.sha256(b"").hexdigest())
+    final_source["source_manifest"]["crates/cec-lab/tests/nsr_campaign.py"]="f"*64
+    original_source=copy.deepcopy(final_source);original_source["head"]="c"*40
+    original_source["source_manifest"]["scripts/cec-nsr-campaign.py"]=c.digest(old_image)
+    original_source["source_manifest"]["crates/cec-lab/tests/nsr_campaign.py"]="e"*64
+    if source_changed:original_source["source_manifest"]["scripts/cec-nsr.py"]="1"*64
+    pins={};maps={}
+    for label,source in (("original",original_source),("final",final_source)):
+        pins[label]={};maps[label]={}
+        for family in ("runtime","auxiliary","audit","component","calibration","recovery"):
+            roles={"public_fixture":changed if runtime_changed and label == "final" and family == "runtime" else common}
+            if family == "audit":roles=dict(nsr_campaign=old_image if label == "original" else final_image,
+                nsr_recovery_adapter=common,nsr_recovery_privacy=common)
+            build_id=store.publish_build(roles,dict(source_head=source["head"],dirty=False,source_manifest=source["source_manifest"]))
+            manifest=store.root/"builds"/(build_id+".json")
+            pins[label][family]=dict(path=str(manifest),sha256=build_id)
+            maps[label][family]=nsr.read(manifest)["roles"]
+    original_sha=hashlib.sha256(nsr.encoded(original_source["source_manifest"])).hexdigest()
+    original=dict(schema="cec-nsr-original-discovery-source-authority-v1",source=original_source,
+        source_manifest_sha256=original_sha,build_manifests=pins["original"],role_maps=maps["original"],
+        publication={},postpublication_review={},scope="Synthetic source bridge, no native acceptance.")
+    original_path=fixture.local/"original-authority.json";fixture.write(original_path,original)
+    bridge=dict(schema="cec-nsr-original-discovery-final-audit-bridge-v1",
+        original_authority=dict(path=str(original_path),sha256=c.digest(original_path)),final_build_manifests=pins["final"])
+    bridge_path=fixture.local/"bridge.json";fixture.write(bridge_path,bridge)
+    authority=dict(source=dict(head=original_source["head"],dirty_status_sha256=original_source["dirty_status_sha256"],
+        source_manifest_sha256=original_sha),artifact_builds=dict(native=pins["original"]["runtime"]["sha256"],
+        auxiliary=pins["original"]["auxiliary"]["sha256"]),bridge=dict(path=str(bridge_path),sha256=c.digest(bridge_path)))
+    candidate=copy.deepcopy(fixture.campaign);candidate.update(source=final_source,
+        native_artifact_build=pins["final"]["runtime"]["sha256"],auxiliary_artifact_build=pins["final"]["auxiliary"]["sha256"],
+        artifact_roles={name:{role:item["sha256"] for role,item in maps["final"][family].items()}
+                        for name,family in (("native","runtime"),("auxiliary","auxiliary"))})
+    return dict(evidence_authority=authority),candidate,dict(nsr=nsr,store=store,artifacts=artifacts),original_source
 
 class MatrixTests(unittest.TestCase):
     def test_exact_24_distinct_balanced_pairs_and_reversed_cells(self):
@@ -497,6 +544,87 @@ class V3ResultTests(unittest.TestCase):
                 with self.assertRaisesRegex(c.Refused,"DISCOVERY_QUEUE_INPUT_BOUND"):
                     c.discovery_pin(context,pin,jsonl=True)
             self.assertTrue(all(call.args == (4*1024**2+1,) for call in stream.readline.call_args_list))
+
+    def test_original_discovery_bridge_uses_canonical_manifests_and_real_object_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture=self.fixture(directory)
+            decision,candidate,context,original=audit_bridge_fixture(fixture)
+            snapshot=copy.deepcopy(candidate)
+            joined=c.discovery_evidence_authority(decision,candidate,nsr,context)
+            self.assertEqual(candidate,snapshot)
+            self.assertEqual(joined["source"],original)
+            self.assertEqual(joined["native_artifact_build"],decision["evidence_authority"]["artifact_builds"]["native"])
+            self.assertNotEqual(joined["source"]["head"],candidate["source"]["head"])
+            bad=copy.deepcopy(decision);bad["evidence_authority"]["source"]["head"]=candidate["source"]["head"]
+            with self.assertRaisesRegex(c.Refused,"DISCOVERY_ORIGINAL_SOURCE_BINDING"):
+                c.discovery_evidence_authority(bad,candidate,nsr,context)
+            bridge=nsr.read(decision["evidence_authority"]["bridge"]["path"])
+            pin=bridge["final_build_manifests"]["audit"]
+            data=nsr.read(pin["path"]);item=data["roles"]["nsr_campaign"]
+            image=context["store"].object(item["sha256"])
+            image.chmod(0o600);image.write_bytes(image.read_bytes()+b"# Changed immutable payload.\n");image.chmod(0o400)
+            with self.assertRaises((c.Refused,context["artifacts"].Refused)):
+                c.discovery_evidence_authority(decision,candidate,nsr,context)
+
+    def test_original_discovery_bridge_refuses_non_audit_source_roles_and_execution_changes(self):
+        for mutation,code in (("runtime_changed","DISCOVERY_BRIDGE_MEASURED_ROLE_CHANGED"),
+                ("source_changed","DISCOVERY_BRIDGE_SOURCE_DELTA"),("execution_changed","DISCOVERY_BRIDGE_EXECUTION_CHANGED")):
+            with self.subTest(mutation=mutation),tempfile.TemporaryDirectory() as directory:
+                fixture=self.fixture(directory)
+                decision,candidate,context,_=audit_bridge_fixture(fixture,**{mutation:True})
+                with self.assertRaisesRegex(c.Refused,code):
+                    c.discovery_evidence_authority(decision,candidate,nsr,context)
+
+    def test_e2e_wallet_service_is_measured_separately_from_issuer_queue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture=self.fixture(directory);decision=v3_selection(fixture)
+            row=decision["evidence"][0]
+            payload={key:nsr.read(pin["path"]) if key != "queue" else
+                [json.loads(line) for line in Path(pin["path"]).read_text().splitlines()]
+                for key,pin in row["pins"].items()}
+            trace=payload["generator"];spacing=trace["bounds"]["spacing_ns"]
+            for index,action in enumerate(trace["actions"]):
+                delay=spacing+index*spacing//len(trace["actions"])+20
+                dispatch=action["scheduled_ns"]+delay
+                action["http"]["0"].update(started_ns=dispatch,finished_ns=dispatch+5)
+                action["finished_ns"]=dispatch+70
+                action["marks"].update(admission_reported=dispatch+5,pc_strictly_verified=dispatch+40,
+                    final_verified=dispatch+50,checkpoint_inclusion_verified=dispatch+60,target_notes_spendable=dispatch+70)
+            def repopulate():
+                payload["population"]=accounting_tests.nsr.action_population(trace,payload["plan"]["count"])
+                payload["result"].update(completed_unique=payload["population"]["completed_unique"],
+                    terminal_populations=payload["population"]["terminal_populations"])
+            def after_cutoff(action):
+                dispatch=action["deadline_ns"]+1
+                action["http"]["0"].update(started_ns=dispatch,finished_ns=dispatch+5)
+                action["finished_ns"]=dispatch+70
+                action["marks"].update(admission_reported=dispatch+5,pc_strictly_verified=dispatch+40,
+                    final_verified=dispatch+50,checkpoint_inclusion_verified=dispatch+60,target_notes_spendable=dispatch+70)
+            repopulate()
+            accepted=c.discovery_row(row,payload,fixture.campaign,nsr,accounting_tests.nsr)
+            delivery=accepted["generator_delivery"]
+            self.assertEqual(accepted["completed_unique"],payload["plan"]["count"])
+            self.assertEqual(delivery["first_http_offer_window"],payload["plan"]["count"]-1)
+            self.assertEqual(delivery["first_http_fixed_drain"],1)
+            self.assertGreater(delivery["schedule_to_first_http_max_ns"],spacing)
+            self.assertGreater(delivery["dequeue_to_first_http_quarter_mean_ns"][-1],
+                delivery["dequeue_to_first_http_quarter_mean_ns"][0])
+            good=copy.deepcopy(trace)
+            mutations=(lambda action:action.update(dequeued_ns=None),
+                lambda action:action.update(dequeued_ns=action["scheduled_ns"]+spacing+1),
+                lambda action:action.update(offered_ns=action["scheduled_ns"]+spacing+1),
+                after_cutoff,
+                lambda action:action["http"]["0"].update(started_ns=action["dequeued_ns"]-1))
+            for mutate in mutations:
+                with self.subTest(mutate=mutate):
+                    trace.clear();trace.update(copy.deepcopy(good));mutate(trace["actions"][-1]);repopulate()
+                    with self.assertRaises(c.Refused):
+                        c.discovery_row(row,payload,fixture.campaign,nsr,accounting_tests.nsr)
+            trace.clear();trace.update(copy.deepcopy(good))
+            trace["kind"]="consensus_only";payload["plan"]["population"]="PP";row["purpose"]="safe-pp"
+            payload["result"]["population"]="PP";repopulate()
+            with self.assertRaisesRegex(c.Refused,"DISCOVERY_GENERATOR_LIMITED"):
+                c.discovery_row(row,payload,fixture.campaign,nsr,accounting_tests.nsr)
 
     def test_both_discovery_arms_stable_select_only_explicit_lower_bound(self):
         with tempfile.TemporaryDirectory() as directory:

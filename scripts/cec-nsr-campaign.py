@@ -10,6 +10,7 @@ remain separate.
 from __future__ import annotations
 
 import argparse
+import ast
 import fcntl
 import hashlib
 import importlib.machinery
@@ -378,8 +379,35 @@ def discovery_row(row, payload, candidate, nsr, accounting):
     for name in accounting.LATENESS:
         timing = measured["lateness"][name]
         need(timing["samples"] == count and timing["missing"] == timing["observation_order"] == 0
-             and type(timing["max_ns"]) is int and timing["max_ns"] <= interval * 1_000_000,
+             and type(timing["max_ns"]) is int and timing["max_ns"] >= 0
+             and (plan["population"] == "E2E" and name == "schedule_to_first_http_dispatch"
+                  or timing["max_ns"] <= interval * 1_000_000), "DISCOVERY_GENERATOR_LIMITED")
+    # Real-wallet first HTTP follows bootstrap/history/proving service. Its
+    # service time is measured, rather than mistaken for issuer scheduling.
+    dispatches, service_lags, dequeue_lags = [], [], []
+    for raw, detail in zip(trace["actions"], measured["actions"]):
+        clocks = detail["clocks"]
+        dequeue, scheduled, offered, dispatch, cutoff = (raw.get("dequeued_ns"), clocks["scheduled_ns"],
+            clocks["offered_ns"], clocks["dispatch_ns"], clocks["effective_cutoff_ns"])
+        need(type(dequeue) is int and type(cutoff) is int
+             and offered <= dequeue <= dispatch <= cutoff, "DISCOVERY_GENERATOR_CAUSAL_CLOCKS")
+        need(plan["population"] != "E2E" or dequeue - scheduled <= interval * 1_000_000,
              "DISCOVERY_GENERATOR_LIMITED")
+        dispatches.append(dispatch); service_lags.append(dispatch - dequeue)
+        dequeue_lags.append(dequeue - scheduled)
+    ordered = sorted(dispatches)
+    gaps = [right-left for left,right in zip(ordered,ordered[1:])]
+    quarters = [service_lags[index*count//4:(index+1)*count//4] for index in range(4)]
+    delivery = dict(offer_semantics="ELIGIBLE_WALLET_INTENT" if plan["population"] == "E2E" else "PREPARED_HTTP_SUPPLY",
+        first_http_offer_window=sum(measured["arrival_start_ns"] <= stamp < measured["arrival_window_end_ns"]
+                                    for stamp in dispatches),
+        first_http_fixed_drain=sum(measured["arrival_window_end_ns"] <= stamp <= measured["global_drain_deadline_ns"]
+                                   for stamp in dispatches),
+        first_http_samples=count, first_http_span_ns=ordered[-1]-ordered[0],
+        first_http_gap_min_ns=min(gaps) if gaps else None, first_http_gap_max_ns=max(gaps) if gaps else None,
+        schedule_to_first_http_max_ns=measured["lateness"]["schedule_to_first_http_dispatch"]["max_ns"],
+        schedule_to_dequeue_max_ns=max(dequeue_lags), dequeue_to_first_http_max_ns=max(service_lags),
+        dequeue_to_first_http_quarter_mean_ns=[sum(part)//len(part) if part else None for part in quarters])
     need(trace.get("clock_bridge", {}).get("boot_id") == candidate["clock"]["boot_id"], "DISCOVERY_CLOCK_BOOT_CHANGED")
     bridge = nsr.pressure_clock_bridge(trace, row["pins"]["generator"]["sha256"])
     need(all(node.get("generation", {}).get("boot_id") == candidate["clock"]["boot_id"]
@@ -409,11 +437,113 @@ def discovery_row(row, payload, candidate, nsr, accounting):
              and observed["drained_at_fixed_cutoff"], "DISCOVERY_SAFE_NOT_SUPPORTED")
     return dict(purpose=purpose, mode=mode, planned=count, actual_offered=measured["offered"],
                 actual_dispatched=measured["dispatched"], actual_admitted=measured["admitted"],
-                completed_unique=measured["completed_unique"], selected_interval_ms=interval, **observed)
+                completed_unique=measured["completed_unique"], selected_interval_ms=interval, generator_delivery=delivery, **observed)
 
-def discovery_decision(decision, candidate, payloads, nsr, accounting):
-    exact(decision, {"schema", "source", "artifact_builds", "selected_intervals", "evidence", "pressure_policy"}, "DISCOVERY_DECISION_SCHEMA")
-    need(decision["schema"] == "cec-nsr-measured-discovery-decision-v3", "DISCOVERY_DECISION_VERSION")
+def discovery_evidence_authority(decision, candidate, nsr, context=None):
+    """Verify an audit-only source bridge; never rewrite original native identity."""
+    authority = decision["evidence_authority"]
+    if authority is None:
+        return candidate
+    exact(authority, {"source", "artifact_builds", "bridge"}, "DISCOVERY_EVIDENCE_AUTHORITY_SCHEMA")
+    need(type(context) is dict and "store" in context, "DISCOVERY_EVIDENCE_AUTHORITY_CONTEXT")
+    store, pins = context["store"], []
+    def read_pin(pin, manifest=False):
+        exact(pin, {"path", "sha256"}, "DISCOVERY_PIN_SCHEMA")
+        need(type(pin["sha256"]) is str and HEX.fullmatch(pin["sha256"]), "DISCOVERY_PIN_HASH")
+        path = private_file(pin["path"], maximum=4*1024**2)
+        need(not manifest or path == store.root/"builds"/(pin["sha256"]+".json"),
+             "DISCOVERY_BRIDGE_CANONICAL_MANIFEST")
+        need(digest(path) == pin["sha256"], "DISCOVERY_PIN_BYTES_CHANGED")
+        pins.append((path,pin["sha256"]))
+        return nsr.read(path,4*1024**2)
+    bridge = read_pin(authority["bridge"])
+    exact(bridge, {"schema", "original_authority", "final_build_manifests"}, "DISCOVERY_BRIDGE_SCHEMA")
+    need(bridge["schema"] == "cec-nsr-original-discovery-final-audit-bridge-v1", "DISCOVERY_BRIDGE_SCHEMA")
+    original = read_pin(bridge["original_authority"])
+    exact(original, {"schema", "source", "source_manifest_sha256", "build_manifests", "role_maps",
+        "publication", "postpublication_review", "scope"}, "DISCOVERY_ORIGINAL_AUTHORITY_SCHEMA")
+    need(original["schema"] == "cec-nsr-original-discovery-source-authority-v1", "DISCOVERY_ORIGINAL_AUTHORITY_SCHEMA")
+    old, final = original["source"], candidate["source"]
+    for source in (old, final):
+        exact(source, {"head", "dirty_status_sha256", "source_manifest"}, "DISCOVERY_BRIDGE_SOURCE_SCHEMA")
+        need(type(source["head"]) is str and re.fullmatch(r"[0-9a-f]{40}",source["head"])
+             and source["dirty_status_sha256"] == hashlib.sha256(b"").hexdigest()
+             and type(source["source_manifest"]) is dict and 2 <= len(source["source_manifest"]) <= 4096,
+             "DISCOVERY_BRIDGE_FROZEN_SOURCE")
+        need(all(text(name,512) and not Path(name).is_absolute() and ".." not in Path(name).parts
+            and type(sha) is str and HEX.fullmatch(sha) for name,sha in source["source_manifest"].items()),
+            "DISCOVERY_BRIDGE_SOURCE_PATH")
+    old_manifest, final_manifest = old["source_manifest"], final["source_manifest"]
+    old_sha = hashlib.sha256(nsr.encoded(old_manifest)).hexdigest()
+    need(original["source_manifest_sha256"] == old_sha and authority["source"] == dict(head=old["head"],
+        dirty_status_sha256=old["dirty_status_sha256"],source_manifest_sha256=old_sha), "DISCOVERY_ORIGINAL_SOURCE_BINDING")
+    need(set(old_manifest) == set(final_manifest), "DISCOVERY_BRIDGE_SOURCE_KEYSET")
+    changed = {name for name in old_manifest if old_manifest[name] != final_manifest[name]}
+    need(changed and changed <= {"scripts/cec-nsr-campaign.py", "crates/cec-lab/tests/nsr_campaign.py"}
+         and "scripts/cec-nsr-campaign.py" in changed, "DISCOVERY_BRIDGE_SOURCE_DELTA")
+    families = {"runtime", "auxiliary", "audit", "component", "calibration", "recovery"}
+    for manifests in (original["build_manifests"],bridge["final_build_manifests"],original["role_maps"]):
+        need(type(manifests) is dict and set(manifests) == families, "DISCOVERY_BRIDGE_FAMILIES")
+    builds = {}
+    objects = {}
+    for label,source,manifest_pins in (("original",old,original["build_manifests"]),
+            ("final",final,bridge["final_build_manifests"])):
+        builds[label] = {}
+        for family,pin in manifest_pins.items():
+            build = read_pin(pin,manifest=True)
+            exact(build, {"schema", "roles", "provenance"}, "DISCOVERY_BRIDGE_BUILD_SCHEMA")
+            need(build["schema"] == "cec-artifact-build-v1" and type(build["roles"]) is dict
+                 and 1 <= len(build["roles"]) <= 64 and type(build["provenance"]) is dict,
+                 "DISCOVERY_BRIDGE_BUILD_SCHEMA")
+            provenance = build["provenance"]
+            need(provenance.get("source_head") == source["head"] and provenance.get("dirty") is False
+                 and provenance.get("source_manifest") == source["source_manifest"], "DISCOVERY_BRIDGE_BUILD_SOURCE")
+            for role,item in build["roles"].items():
+                exact(item, {"sha256", "bytes"}, "DISCOVERY_BRIDGE_ROLE_SCHEMA")
+                need(text(role,128) and type(item["sha256"]) is str and HEX.fullmatch(item["sha256"])
+                     and type(item["bytes"]) is int and item["bytes"] > 0, "DISCOVERY_BRIDGE_ROLE_SCHEMA")
+                objects[(item["sha256"],item["bytes"])] = None
+            builds[label][family] = build["roles"]
+            need(label != "original" or build["roles"] == original["role_maps"][family],
+                 "DISCOVERY_ORIGINAL_ROLE_BINDING")
+    for family in families - {"audit"}:
+        need(builds["original"][family] == builds["final"][family], "DISCOVERY_BRIDGE_MEASURED_ROLE_CHANGED")
+    old_audit, final_audit = builds["original"]["audit"], builds["final"]["audit"]
+    need(set(old_audit) == set(final_audit) == {"nsr_campaign", "nsr_recovery_adapter", "nsr_recovery_privacy"}
+         and all(old_audit[role] == final_audit[role] for role in old_audit if role != "nsr_campaign"),
+         "DISCOVERY_BRIDGE_AUDIT_ROLES")
+    for label,manifest in (("original",old_manifest),("final",final_manifest)):
+        need(builds[label]["audit"]["nsr_campaign"]["sha256"] == manifest["scripts/cec-nsr-campaign.py"],
+             "DISCOVERY_BRIDGE_AUDIT_SOURCE")
+    need(final_audit["nsr_campaign"]["sha256"] == candidate["executor_sha256"] == digest(Path(__file__)),
+         "DISCOVERY_BRIDGE_CURRENT_EVALUATOR")
+    for key,family in (("native","runtime"),("auxiliary","auxiliary")):
+        need(authority["artifact_builds"].get(key) == original["build_manifests"][family]["sha256"]
+             and candidate[key+"_artifact_build"] == bridge["final_build_manifests"][family]["sha256"]
+             and candidate["artifact_roles"][key] == {role:item["sha256"] for role,item in builds["final"][family].items()},
+             "DISCOVERY_BRIDGE_ARTIFACT_BINDING")
+    exact(authority["artifact_builds"], {"native", "auxiliary"}, "DISCOVERY_EVIDENCE_ARTIFACT_SCHEMA")
+    # Verify every distinct immutable payload once, including both evaluators.
+    for sha,size in objects:
+        objects[(sha,size)] = store.verify(sha,size)
+    allowed_functions = {"discovery_evidence_authority", "discovery_row", "discovery_decision", "verify_pressure_selection"}
+    def execution_ast(item):
+        need(item["bytes"] <= 1024**2, "DISCOVERY_BRIDGE_AUDIT_SOURCE_BOUND")
+        tree = ast.parse(objects[(item["sha256"],item["bytes"])].read_bytes())
+        return [ast.dump(node,include_attributes=False) for node in tree.body
+            if not (isinstance(node,ast.FunctionDef) and node.name in allowed_functions)
+            and not (isinstance(node,ast.Import) and len(node.names) == 1
+                     and node.names[0].name == "ast" and node.names[0].asname is None)]
+    need(execution_ast(old_audit["nsr_campaign"]) == execution_ast(final_audit["nsr_campaign"]),
+         "DISCOVERY_BRIDGE_EXECUTION_CHANGED")
+    need(all(digest(path) == sha for path,sha in pins), "DISCOVERY_PIN_BYTES_CHANGED")
+    evidence_candidate = dict(candidate, source=old, native_artifact_build=authority["artifact_builds"]["native"],
+        auxiliary_artifact_build=authority["artifact_builds"]["auxiliary"])
+    return evidence_candidate
+
+def discovery_decision(decision, candidate, payloads, nsr, accounting, context=None):
+    exact(decision, {"schema", "source", "artifact_builds", "selected_intervals", "evidence", "pressure_policy", "evidence_authority"}, "DISCOVERY_DECISION_SCHEMA")
+    need(decision["schema"] == "cec-nsr-measured-discovery-decision-v4", "DISCOVERY_DECISION_VERSION")
     policy = decision["pressure_policy"]
     exact(policy, {"declaration", "accounting_sha256", "selection"}, "DISCOVERY_PRESSURE_POLICY_SCHEMA")
     exact(policy["selection"], {"classification", "pressure_observed", "claim"}, "DISCOVERY_PRESSURE_SELECTION_SCHEMA")
@@ -438,6 +568,7 @@ def discovery_decision(decision, candidate, payloads, nsr, accounting):
          auxiliary=candidate["auxiliary_artifact_build"]), "DISCOVERY_ARTIFACT_BINDING")
     need(decision["selected_intervals"] == {key: candidate["offering"][key] for key in
          ("safe_arrival_interval_ms", "pressure_arrival_interval_ms")}, "DISCOVERY_SELECTED_INTERVAL_BINDING")
+    evidence_candidate = discovery_evidence_authority(decision, candidate, nsr, context)
     rows = decision["evidence"]
     need(type(rows) is list and 6 <= len(rows) <= 8 and len(payloads) == len(rows), "DISCOVERY_EVIDENCE_DENOMINATOR")
     seen, result_pins, trace_pins = set(), set(), set()
@@ -461,7 +592,7 @@ def discovery_decision(decision, candidate, payloads, nsr, accounting):
         purpose = row["purpose"]
         need(purpose not in matched or comparable == matched[purpose], "DISCOVERY_UNMATCHED_ARMS")
         matched[purpose] = comparable
-        checks.append(discovery_row(row, payload, candidate, nsr, accounting))
+        checks.append(discovery_row(row, payload, evidence_candidate, nsr, accounting))
     need(seen == {(purpose, mode) for purpose in PURPOSES for mode in ("cec", "bft-control")},
          "DISCOVERY_MATCHED_COVERAGE_MISSING")
     pressure_observed = any(check["purpose"] == "pressure-pp"
@@ -510,10 +641,10 @@ def verify_pressure_selection(context):
     need(len(discovery_attempts) <= 8, "DISCOVERY_ACTUAL_INITIALIZER_CEILING")
     references = context["campaign"]["discovery_evidence"]
     decisions = [value for pin in references if type(value := discovery_pin(context,pin)) is dict
-        and value.get("schema") == "cec-nsr-measured-discovery-decision-v3"]
+        and value.get("schema") == "cec-nsr-measured-discovery-decision-v4"]
     need(len(decisions) == 1,"DISCOVERY_DECISION_REQUIRED")
     decision = decisions[0]
-    exact(decision,{"schema","source","artifact_builds","selected_intervals","evidence","pressure_policy"},
+    exact(decision,{"schema","source","artifact_builds","selected_intervals","evidence","pressure_policy","evidence_authority"},
         "DISCOVERY_DECISION_SCHEMA")
     exact(decision["pressure_policy"],{"declaration","accounting_sha256","selection"},"DISCOVERY_PRESSURE_POLICY_SCHEMA")
     declaration = decision["pressure_policy"]["declaration"]
@@ -531,7 +662,7 @@ def verify_pressure_selection(context):
         payloads.append({key:discovery_pin(context,pin,jsonl=key == "queue") for key,pin in row["pins"].items()})
     need(len(required) == 6 and all(pin in references for pin in required.values()),
         "DISCOVERY_NATIVE_RESULTS_NOT_SEALED")
-    checks = discovery_decision(decision,context["campaign"],payloads,context["nsr"],context["accounting"])
+    checks = discovery_decision(decision,context["campaign"],payloads,context["nsr"],context["accounting"],context=context)
     need(all(plan["issuer_workers"] == 4 and plan["preparation_workers"] == 8
         and plan.get("resource_profile","production") == "production"
         for plan in context["plans"]),"FORMAL_DISCOVERY_RESOURCE_MISMATCH")
