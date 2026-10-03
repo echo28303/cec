@@ -656,7 +656,7 @@ def pressure_classification_projection(result, population, accounting):
     exact(policy, {"schema", "declaration", "helpers"}, code)
     exact(policy["declaration"], {"path", "sha256"}, code)
     exact(policy["helpers"], {"nsr_harness", "nsr_accounting", "nsr_export"}, code)
-    need(policy["schema"] == "cec-nsr-prospective-pressure-policy-binding-v3"
+    need(policy["schema"] == "cec-nsr-prospective-pressure-policy-binding-v4"
         and type(policy["declaration"]["path"]) is str
         and all(public_hash(value) is not None for value in policy["helpers"].values())
         and value["schema"] == "cec-nsr-pressure-classification-v3"

@@ -1108,7 +1108,7 @@ def _public_pressure_accounting(value, *, require_growth=True):
 # independently observes original trace and queues; hashes are bindings, not
 # cryptographic authentication. Maintained native safety/replay/funding/proof
 # qualification remains mandatory at the caller.
-PRESSURE_DECLARATION_SHA256 = "ce674bb915be66f7405316f1e0084af50b13eb9173a6668394ce59e5488e2ef5"
+PRESSURE_DECLARATION_SHA256 = "c9f73e359e46dd8651ef2cdd899ce869a819800e7b61443af111f8a97f5cc7e4"
 PRESSURE_EPOCHS = 4
 PRESSURE_EPOCH_MIN_SAMPLES = 3
 PRESSURE_EPOCH_MIN_SPAN_NS = 8 * SECOND

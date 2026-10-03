@@ -30,6 +30,23 @@ def plan(**changes):
 
 
 class Planning(unittest.TestCase):
+    def test_tracked_pressure_policy_is_portable_hash_pinned_and_not_private_runtime_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository=Path(directory);policy=repository/nsr.PRESSURE_DECLARATION_RELATIVE
+            policy.parent.mkdir(parents=True);policy.write_bytes((ROOT/nsr.PRESSURE_DECLARATION_RELATIVE).read_bytes())
+            policy.chmod(0o644)
+            roles={}
+            for role,name in (("nsr_harness","cec-nsr.py"),("nsr_accounting","cec-nsr-accounting.py"),("nsr_export","cec-nsr-export.py")):
+                path=repository/"scripts"/name;path.write_bytes((ROOT/"scripts"/name).read_bytes())
+                roles[role]=dict(sha256=nsr.sha(path))
+            bound=nsr.pressure_policy_binding(repository,dict(roles=roles))
+            self.assertEqual(bound["schema"],"cec-nsr-prospective-pressure-policy-binding-v4")
+            self.assertEqual(bound["declaration"]["sha256"],nsr.PRESSURE_DECLARATION_SHA256)
+            self.assertEqual(policy.stat().st_mode & 0o777,0o644)
+            policy.write_bytes(policy.read_bytes()+b" ")
+            with self.assertRaisesRegex(nsr.Refused,"PRESSURE_DECLARATION_SOURCE_PIN"):
+                nsr.pressure_policy_binding(repository,dict(roles=roles))
+
     def test_initializer_phase_resources_do_not_change_runtime_defaults(self):
         resources = nsr.resources_for(plan())
         self.assertEqual(resources["initializer_proof_threads"], 8)
@@ -839,6 +856,23 @@ class Authority(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_discovery_ninth_initializer_refused_under_lock_across_repair_bucket(self):
+        declared=plan(stage="discovery",population="E2E",count=4,offered_interval_ms=4)
+        for index in range(1,8):
+            identity=self.ledger.start(declared,{},self.root/f"discovery-{index}")
+            self.ledger.finish(identity,dict(status="FAIL",failure_code="HARNESS_INTERRUPTED") if index==1 else dict(status="PASS"))
+        replacement=dict(declared,replacement_for="NSR-01",repair_reason="DIAGNOSED_HANDOFF_FIXED")
+        identity=self.ledger.start(replacement,{},self.root/"discovery-8")
+        self.ledger.finish(identity,dict(status="FAIL",failure_code="DIFFERENT_HARNESS_FAILURE"))
+        before=self.path.read_bytes();rows=nsr.read(self.path)["attempts"]
+        self.assertEqual(rows[-1]["allocation_bucket"],"repair")
+        self.assertEqual(len(nsr.discovery_attempt_lineage(rows)),8)
+        ninth=dict(declared,replacement_for=identity,repair_reason="DIAGNOSED_SECOND_HANDOFF_FIXED")
+        with self.assertRaisesRegex(nsr.Refused,"DISCOVERY_ACTUAL_INITIALIZER_CEILING"):
+            self.ledger.start(ninth,{},self.root/"discovery-9")
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertEqual(len(nsr.read(self.path)["attempts"]),8)
 
     def test_read_only_planning_and_each_failed_initializer_denominator(self):
         nsr.network_plan(plan())

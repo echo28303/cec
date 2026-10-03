@@ -44,7 +44,7 @@ class Fixture:
     def __init__(self,root):
         self.root = root; self.calls = []; self.rows = plans()
         scripts = root/"scripts"; scripts.mkdir()
-        for name in ("cec-nsr.py","cec-nsr-campaign.py","cec-nsr-accounting.py","cec_artifacts.py"):
+        for name in ("cec-nsr.py","cec-nsr-campaign.py","cec-nsr-accounting.py","cec_artifacts.py","cec-nsr-pressure-policy-v4.json"):
             (scripts/name).write_bytes((ROOT/"scripts"/name).read_bytes())
         self.local = root/".local/nsr-v1"; self.local.mkdir(parents=True,mode=0o700)
         self.write(self.local/"attempts.json",dict(schema="cec-nsr-attempt-ledger-v1",maximum_initializer_attempts=64,
@@ -52,7 +52,7 @@ class Fixture:
         discovery = self.local/"synthetic-discovery.json"; self.write(discovery,{"synthetic":True})
         guard = self.local/"synthetic-guard.json"; self.write(guard,{"synthetic":True})
         self.source = {name:c.digest(root/name) for name in ("scripts/cec-nsr.py","scripts/cec-nsr-campaign.py",
-            "scripts/cec-nsr-accounting.py","scripts/cec_artifacts.py")}
+            "scripts/cec-nsr-accounting.py","scripts/cec_artifacts.py","scripts/cec-nsr-pressure-policy-v4.json")}
         self.roles = dict(native={role:"a"*64 for role in ("engine","helper","engine_guard","generator","node","wallet","driver","scenario","artifact_helper")},
             auxiliary={role:"b"*64 for role in nsr.AUXILIARY_ROLES})
         self.roles["auxiliary"]["nsr_accounting"] = self.source["scripts/cec-nsr-accounting.py"]
@@ -80,7 +80,8 @@ class Fixture:
         self.fake_nsr = types.SimpleNamespace(read=nsr.read,write=nsr.write,private_directory=nsr.private_directory,
             validate_plan=nsr.validate_plan,LIMITS=nsr.LIMITS,RESOURCES=nsr.RESOURCES,integer=nsr.integer,
             preflight=self.runner_preflight,module=self.frozen_module,sha=nsr.sha,encoded=nsr.encoded,
-            pressure_clock_bridge=nsr.pressure_clock_bridge,metric_samples=nsr.metric_samples,HEX=nsr.HEX)
+            pressure_clock_bridge=nsr.pressure_clock_bridge,metric_samples=nsr.metric_samples,HEX=nsr.HEX,
+            discovery_attempt_lineage=nsr.discovery_attempt_lineage,Refused=nsr.Refused)
         self.fake_lab = types.SimpleNamespace(reference_profile_identity=lambda *args:(self.profile,{},b"{}"))
         self.selected_bundles = []; self.loaded_modules = []
         fixture = self
@@ -254,17 +255,20 @@ def v3_selection(fixture,styles=("pressure","stable")):
             else: fixture.write(path,value)
             pins[key] = dict(path=str(path),sha256=c.digest(path))
         refs.append(pins["result"]);rows.append(dict(purpose=purpose,mode=mode,pins=pins))
-    # The real reviewed declaration pin is copied as an immutable test input;
-    # this fixture never changes or executes that workstation file.
-    declaration = ROOT/".local/nsr-v1/parallel-review/pressure-declaration-proposal-v3-20261003T023906053247Z.json"
+    # The tracked finite policy is copied into immutable private evidence;
+    # the fixture never changes or executes the policy.
+    declaration = ROOT/c.PRESSURE_DECLARATION_RELATIVE
     target = fixture.local/"declaration.json";target.write_bytes(declaration.read_bytes());target.chmod(0o600)
     declaration_pin = dict(path=str(target),sha256=c.digest(target))
     source = fixture.campaign["source"]
-    decision = dict(schema="cec-nsr-measured-discovery-decision-v2",
+    decision = dict(schema="cec-nsr-measured-discovery-decision-v3",
         source=dict(head=source["head"],dirty_status_sha256=source["dirty_status_sha256"],source_manifest_sha256=hashlib.sha256(nsr.encoded(source["source_manifest"])).hexdigest()),
         artifact_builds=dict(native=fixture.campaign["native_artifact_build"],auxiliary=fixture.campaign["auxiliary_artifact_build"]),
         selected_intervals={key:fixture.campaign["offering"][key] for key in ("safe_arrival_interval_ms","pressure_arrival_interval_ms")},
-        evidence=rows,pressure_policy=dict(declaration=declaration_pin,accounting_sha256=c.digest(fixture.accounting_image)))
+        evidence=rows,pressure_policy=dict(declaration=declaration_pin,accounting_sha256=c.digest(fixture.accounting_image),
+            selection=dict(classification="PRESSURE" if "pressure" in styles else "STABLE_AT_TESTED_RATE",
+                pressure_observed="pressure" in styles, claim="OBSERVED_PRESSURE_AT_TESTED_RATE" if "pressure" in styles
+                    else "SUSTAINED_LOWER_BOUND_NO_PRESSURE_OR_UPPER_LIMIT_REACHED")))
     path = fixture.local/"decision.json";fixture.write(path,decision)
     fixture.campaign["discovery_evidence"] = [dict(path=str(path),sha256=c.digest(path)),declaration_pin,*refs];fixture.seal()
     return decision
@@ -494,12 +498,104 @@ class V3ResultTests(unittest.TestCase):
                     c.discovery_pin(context,pin,jsonl=True)
             self.assertTrue(all(call.args == (4*1024**2+1,) for call in stream.readline.call_args_list))
 
-    def test_both_discovery_arms_stable_cannot_select_pressure(self):
+    def test_both_discovery_arms_stable_select_only_explicit_lower_bound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture=self.fixture(directory);decision=v3_selection(fixture,("stable","stable"))
+            checks=c.verify_pressure_selection(fixture.context())
+            self.assertEqual([row["pressure_classification"]["classification"] for row in checks
+                if row["purpose"] == "pressure-pp"],["STABLE_AT_TESTED_RATE"]*2)
+            self.assertEqual(decision["pressure_policy"]["selection"],dict(classification="STABLE_AT_TESTED_RATE",
+                pressure_observed=False,claim="SUSTAINED_LOWER_BOUND_NO_PRESSURE_OR_UPPER_LIMIT_REACHED"))
+            self.assertEqual(len(fixture.calls),24)
+            self.assertEqual(nsr.read(fixture.local/"attempts.json")["attempts"],[])
+
+    def test_stable_pair_cannot_fabricate_pressure_or_omit_lower_bound_claim(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture=self.fixture(directory);decision=v3_selection(fixture,("stable","stable"))
+            pin=fixture.campaign["discovery_evidence"][0];path=Path(pin["path"])
+            for change in (lambda value:value["pressure_policy"]["selection"].update(pressure_observed=True),
+                lambda value:value["pressure_policy"]["selection"].update(claim="OBSERVED_PRESSURE_AT_TESTED_RATE"),
+                lambda value:value["pressure_policy"]["selection"].pop("claim")):
+                value=copy.deepcopy(decision);change(value);fixture.write(path,value);pin["sha256"]=c.digest(path)
+                fixture.seal()
+                with self.assertRaisesRegex(c.Refused,"DISCOVERY_PRESSURE_SELECTION_"):fixture.context()
+            self.assertEqual(fixture.calls,[])
+
+    def test_repair_bookkeeping_does_not_change_matched_discovery_offer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture=self.fixture(directory);decision=v3_selection(fixture,("stable","stable"))
+            row=decision["evidence"][0];path=Path(row["pins"]["plan"]["path"]);value=json.loads(path.read_text())
+            value.update(replacement_for="NSR-28",repair_reason="DIAGNOSED_ORIGINAL_STATE_SNAPSHOT_HANDOFF")
+            fixture.write(path,value);row["pins"]["plan"]["sha256"]=c.digest(path)
+            # Repair metadata stays in the authenticated actual plan/result pins.
+            resultpath=Path(row["pins"]["result"]["path"]);result=json.loads(resultpath.read_text())
+            result["plan_sha256"]=row["pins"]["plan"]["sha256"];fixture.write(resultpath,result)
+            row["pins"]["result"]["sha256"]=c.digest(resultpath)
+            pin=fixture.campaign["discovery_evidence"][0];fixture.write(Path(pin["path"]),decision);pin["sha256"]=c.digest(Path(pin["path"]))
+            for reference in fixture.campaign["discovery_evidence"]:
+                if reference["path"] == str(resultpath):reference["sha256"]=row["pins"]["result"]["sha256"]
+            fixture.seal();c.verify_pressure_selection(fixture.context())
+            calls_before=list(fixture.calls)
+            for field,changed,refusal,code in (("arrival_interval_ms",301,c.Refused,"DISCOVERY_MATCHED_PLAN"),
+                ("count",401,c.Refused,"DISCOVERY_NATIVE_RESULT_NOT_POSITIVE"),
+                ("resource_profile","small-boundary",nsr.Refused,"RESOURCE_PROFILE_SCOPE")):
+                changedplan=copy.deepcopy(value);changedplan[field]=changed
+                changedplan["offered_interval_ms"]=changedplan["count"]*changedplan["arrival_interval_ms"]
+                fixture.write(path,changedplan);row["pins"]["plan"]["sha256"]=c.digest(path)
+                result["plan_sha256"]=row["pins"]["plan"]["sha256"];fixture.write(resultpath,result)
+                row["pins"]["result"]["sha256"]=c.digest(resultpath)
+                fixture.write(Path(pin["path"]),decision);pin["sha256"]=c.digest(Path(pin["path"]))
+                for reference in fixture.campaign["discovery_evidence"]:
+                    if reference["path"] == str(resultpath):reference["sha256"]=row["pins"]["result"]["sha256"]
+                fixture.seal()
+                with self.assertRaisesRegex(refusal,code):c.verify_pressure_selection(fixture.context())
+                self.assertEqual(fixture.calls,calls_before)
+            self.assertEqual(len(fixture.calls),24)
+            self.assertEqual(nsr.read(fixture.local/"attempts.json")["attempts"],[])
+
+    def test_discovery_ceiling_counts_failed_initializers_and_repair_descendants(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture=self.fixture(directory);v3_selection(fixture,("stable","stable"))
-            with self.assertRaisesRegex(c.Refused,"DISCOVERY_PRESSURE_NOT_ESTABLISHED"):
-                fixture.context()
+            path=fixture.local/"attempts.json";ledger=json.loads(path.read_text())
+            ledger["attempts"]=[dict(attempt_id=f"NSR-{index:02}",stage="discovery",status="FAIL")
+                for index in range(1,8)]
+            ledger["attempts"].append(dict(attempt_id="NSR-08",stage="repair",replacement_for="NSR-01",status="FAIL"))
+            fixture.write(path,ledger);c.verify_pressure_selection(fixture.context())
+            calls_before=list(fixture.calls)
+            ledger["attempts"].append(dict(attempt_id="NSR-09",stage="repair",replacement_for="NSR-08",status="PASS"))
+            fixture.write(path,ledger);before=path.read_bytes()
+            with self.assertRaisesRegex(c.Refused,"DISCOVERY_ACTUAL_INITIALIZER_CEILING"):fixture.context()
+            self.assertEqual(fixture.calls,calls_before)
+            self.assertEqual(len(fixture.calls),24)
+            self.assertEqual(path.read_bytes(),before)
+
+    def test_discovery_lineage_rejects_missing_self_forward_cycle_and_nonfailed_parent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture=self.fixture(directory);v3_selection(fixture,("stable","stable"))
+            path=fixture.local/"attempts.json";ledger=json.loads(path.read_text())
+            invalid = [
+                [dict(attempt_id="NSR-01",stage="repair",replacement_for="NSR-99",status="FAIL")],
+                [dict(attempt_id="NSR-01",stage="discovery",replacement_for="NSR-01",status="FAIL")],
+                [dict(attempt_id="NSR-01",stage="discovery",replacement_for="NSR-02",status="FAIL"),
+                 dict(attempt_id="NSR-02",stage="repair",replacement_for="NSR-01",status="FAIL")],
+                [dict(attempt_id="NSR-01",stage="formal",status="PASS"),
+                 dict(attempt_id="NSR-02",stage="repair",replacement_for="NSR-01",status="FAIL")]]
+            for rows in invalid:
+                ledger["attempts"]=rows;fixture.write(path,ledger)
+                with self.assertRaisesRegex(c.Refused,"DISCOVERY_LEDGER_REPLACEMENT_REFERENCE"):fixture.context()
             self.assertEqual(fixture.calls,[])
+
+    def test_formal_replacement_does_not_consume_discovery_lineage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture=self.fixture(directory);v3_selection(fixture,("stable","stable"))
+            path=fixture.local/"attempts.json";ledger=json.loads(path.read_text())
+            ledger["attempts"]=[dict(attempt_id=f"NSR-{index:02}",stage="discovery",status="PASS")
+                for index in range(1,9)]
+            ledger["attempts"].extend([dict(attempt_id="NSR-09",stage="formal",status="FAIL"),
+                dict(attempt_id="NSR-10",stage="repair",replacement_for="NSR-09",status="PASS")])
+            fixture.write(path,ledger);c.verify_pressure_selection(fixture.context())
+            self.assertEqual(len(fixture.calls),24)
+            self.assertEqual(nsr.read(path)["attempts"],ledger["attempts"])
 
     def test_recorded_classification_and_original_sources_cannot_be_fabricated(self):
         with tempfile.TemporaryDirectory() as directory:

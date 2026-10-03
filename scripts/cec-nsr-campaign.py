@@ -35,7 +35,8 @@ TIMERS = dict(checkpoint_interval_ms=15000,native_commit_ms=15000,native_empty_i
 CLOCKS = dict(campaign_events="HOST_MONOTONIC_NANOSECONDS",
     driver_actions="SINGLE_PROCESS_INSTANT_ORIGIN_NANOSECONDS",native_headers="NATIVE_HEADER_RFC3339_UTC")
 SECOND = 1_000_000_000
-PRESSURE_DECLARATION_SHA256 = "ce674bb915be66f7405316f1e0084af50b13eb9173a6668394ce59e5488e2ef5"
+PRESSURE_DECLARATION_SHA256 = "c9f73e359e46dd8651ef2cdd899ce869a819800e7b61443af111f8a97f5cc7e4"
+PRESSURE_DECLARATION_RELATIVE = "scripts/cec-nsr-pressure-policy-v4.json"
 PURPOSES = {"safe-e2e":"E2E", "safe-pp":"PP", "pressure-pp":"PP"}
 PIN_NAMES = {"plan", "result", "population", "generator", "queue"}
 PARTITIONS = {"COMPLETED","TIMED_OUT","REJECTED","NOT_DISPATCHED","LATE","INVALID_EVIDENCE",
@@ -412,13 +413,16 @@ def discovery_row(row, payload, candidate, nsr, accounting):
 
 def discovery_decision(decision, candidate, payloads, nsr, accounting):
     exact(decision, {"schema", "source", "artifact_builds", "selected_intervals", "evidence", "pressure_policy"}, "DISCOVERY_DECISION_SCHEMA")
-    need(decision["schema"] == "cec-nsr-measured-discovery-decision-v2", "DISCOVERY_DECISION_VERSION")
+    need(decision["schema"] == "cec-nsr-measured-discovery-decision-v3", "DISCOVERY_DECISION_VERSION")
     policy = decision["pressure_policy"]
-    exact(policy, {"declaration", "accounting_sha256"}, "DISCOVERY_PRESSURE_POLICY_SCHEMA")
+    exact(policy, {"declaration", "accounting_sha256", "selection"}, "DISCOVERY_PRESSURE_POLICY_SCHEMA")
+    exact(policy["selection"], {"classification", "pressure_observed", "claim"}, "DISCOVERY_PRESSURE_SELECTION_SCHEMA")
     exact(policy["declaration"], {"path", "sha256"}, "DISCOVERY_PRESSURE_POLICY_SCHEMA")
     need(policy["declaration"]["sha256"] == PRESSURE_DECLARATION_SHA256
         and type(policy["declaration"]["path"]) is str and Path(policy["declaration"]["path"]).is_absolute(),
         "DISCOVERY_PRESSURE_DECLARATION_BINDING")
+    need(candidate["source"]["source_manifest"].get(PRESSURE_DECLARATION_RELATIVE) == PRESSURE_DECLARATION_SHA256,
+        "DISCOVERY_PRESSURE_POLICY_SOURCE_BINDING")
     need(policy["accounting_sha256"] == nsr.sha(Path(accounting.__file__))
         == candidate["source"]["source_manifest"].get("scripts/cec-nsr-accounting.py"),
         "DISCOVERY_PRESSURE_ACCOUNTING_SOURCE_BINDING")
@@ -453,16 +457,21 @@ def discovery_decision(decision, candidate, payloads, nsr, accounting):
         key = (row["purpose"], row["mode"])
         seen.add(key)
         plan = payload["plan"]
-        comparable = {key: value for key, value in plan.items() if key not in ("logical_id", "mode")}
+        comparable = {key: value for key, value in plan.items() if key not in ("logical_id", "mode", "replacement_for", "repair_reason")}
         purpose = row["purpose"]
         need(purpose not in matched or comparable == matched[purpose], "DISCOVERY_UNMATCHED_ARMS")
         matched[purpose] = comparable
         checks.append(discovery_row(row, payload, candidate, nsr, accounting))
     need(seen == {(purpose, mode) for purpose in PURPOSES for mode in ("cec", "bft-control")},
          "DISCOVERY_MATCHED_COVERAGE_MISSING")
-    need(any(check["purpose"] == "pressure-pp"
-        and check["pressure_classification"]["classification"] == "PRESSURE" for check in checks),
-        "DISCOVERY_PRESSURE_NOT_ESTABLISHED")
+    pressure_observed = any(check["purpose"] == "pressure-pp"
+        and check["pressure_classification"]["classification"] == "PRESSURE" for check in checks)
+    selection = dict(classification="PRESSURE" if pressure_observed else "STABLE_AT_TESTED_RATE",
+        pressure_observed=pressure_observed, claim="OBSERVED_PRESSURE_AT_TESTED_RATE" if pressure_observed
+            else "SUSTAINED_LOWER_BOUND_NO_PRESSURE_OR_UPPER_LIMIT_REACHED")
+    need(policy["selection"] == selection
+        and all(type(policy["selection"][key]) is type(value) for key,value in selection.items()),
+        "DISCOVERY_PRESSURE_SELECTION_NOT_ORIGINAL")
     return checks
 
 def discovery_pin(context, pin, jsonl=False):
@@ -491,19 +500,26 @@ def discovery_pin(context, pin, jsonl=False):
 
 
 def verify_pressure_selection(context):
-    """Re-evaluate sealed six-arm V3 evidence; no private builder is executed."""
+    """Re-evaluate sealed six-arm V4 selection evidence; no private builder is executed."""
+    # Failed initializers and replacement descendants consume the same finite
+    # discovery ceiling even when Ledger.start charges a repair allocation.
+    try:
+        discovery_attempts = context["nsr"].discovery_attempt_lineage(attempt_ledger(context)["attempts"])
+    except context["nsr"].Refused as error:
+        raise Refused(str(error)) from None
+    need(len(discovery_attempts) <= 8, "DISCOVERY_ACTUAL_INITIALIZER_CEILING")
     references = context["campaign"]["discovery_evidence"]
     decisions = [value for pin in references if type(value := discovery_pin(context,pin)) is dict
-        and value.get("schema") == "cec-nsr-measured-discovery-decision-v2"]
+        and value.get("schema") == "cec-nsr-measured-discovery-decision-v3"]
     need(len(decisions) == 1,"DISCOVERY_DECISION_REQUIRED")
     decision = decisions[0]
     exact(decision,{"schema","source","artifact_builds","selected_intervals","evidence","pressure_policy"},
         "DISCOVERY_DECISION_SCHEMA")
-    exact(decision["pressure_policy"],{"declaration","accounting_sha256"},"DISCOVERY_PRESSURE_POLICY_SCHEMA")
+    exact(decision["pressure_policy"],{"declaration","accounting_sha256","selection"},"DISCOVERY_PRESSURE_POLICY_SCHEMA")
     declaration = decision["pressure_policy"]["declaration"]
     need(declaration in references,"DISCOVERY_DECLARATION_NOT_SEALED")
     value = discovery_pin(context,declaration)
-    need(type(value) is dict and value.get("schema") == "cec-nsr-prospective-pressure-declaration-proposal-v3",
+    need(type(value) is dict and value.get("schema") == "cec-nsr-pressure-selection-policy-v4",
         "DISCOVERY_DECLARATION_SCHEMA")
     rows = decision["evidence"]
     need(type(rows) is list and 6 <= len(rows) <= 8,"DISCOVERY_EVIDENCE_DENOMINATOR")

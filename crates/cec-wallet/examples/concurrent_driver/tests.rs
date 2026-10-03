@@ -3358,3 +3358,365 @@ fn nsr_pending_poll_retention_scales_with_declared_timing_without_large_allocati
         "LONGER_TIMING_REQUIRES_PROSPECTIVE_RETENTION_PLAN_OR_TRUTHFUL_COLLECTION_FAILURE"
     );
 }
+
+#[test]
+fn nsr_observation_publication_orders_real_bounded_journals() {
+    let scratch = Scratch::new();
+    let cancelled = AtomicBool::new(false);
+    let origin = Instant::now();
+    let window = okay(Window::bounded_version(0, 1, 1_000_000, 2_000_000_000, 5));
+    let (events_tx, events_rx) = mpsc::sync_channel(1);
+    let (pending_tx, pending_rx) = mpsc::sync_channel(1);
+    let mut issuer = okay(Journal::with_limit(
+        &scratch.0,
+        Role::Issuer,
+        origin,
+        events_tx.clone(),
+        &cancelled,
+        MAX_NSR_JOURNAL,
+    ));
+    let mut recipient = okay(Journal::with_limit(
+        &scratch.0,
+        Role::Recipient,
+        origin,
+        events_tx,
+        &cancelled,
+        MAX_NSR_JOURNAL,
+    ));
+    let mut reducer = okay(Reducer::base(window, Kind::ConsensusOnly));
+    v3_offer(&mut reducer, window, 1, true);
+    let bytes = vec![0; cec_crypto::PAYMENT_BYTES];
+    let tx = cec_crypto::transaction_id(&bytes);
+    okay(issuer.emit(Event::Dequeued { index: 1 }));
+    okay(reducer.delivered(events_rx.recv().expect("TEST_ISSUER_DEQUEUE"), ns(origin)));
+    okay(issuer.emit(Event::Prepared {
+        index: 1,
+        tx: hex::encode(tx),
+        bytes: bytes.len(),
+        sha256: sha(&bytes),
+    }));
+    okay(reducer.delivered(events_rx.recv().expect("TEST_PREPARED"), ns(origin)));
+    thread::scope(|scope| {
+        let producer = scope.spawn(move || {
+            publish_observation(
+                &pending_tx,
+                Pending {
+                    index: 1,
+                    tx,
+                    bytes,
+                },
+                &mut issuer,
+                window,
+                origin,
+            )
+        });
+        let message = pending_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("TEST_PENDING");
+        // The intent fills the one-slot reducer FIFO. The payment has already
+        // entered its own queue, while the issuer cannot publish enqueue yet.
+        match &message {
+            PendingMessage::PaymentAwaitingPublication(_, publication) => {
+                assert!(matches!(
+                    publication.try_recv(),
+                    Err(mpsc::TryRecvError::Empty)
+                ));
+            }
+            _ => panic!("TEST_NSR_PUBLICATION_REQUIRED"),
+        }
+        let consumer = scope.spawn(move || {
+            let mut census = PendingCensus::new();
+            census.receive(message, &mut recipient, window, origin)
+        });
+        for expected in ["intent", "enqueue", "dequeue"] {
+            let delivery = events_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("TEST_DELIVERY");
+            match (expected, &delivery.record.event) {
+                ("intent", Event::ObservationQueueIntent { index: 1, .. }) => {}
+                (
+                    "enqueue",
+                    Event::ObservationEnqueued {
+                        index: 1,
+                        accepted: true,
+                        ..
+                    },
+                ) => {}
+                ("dequeue", Event::ObservationDequeued { index: 1, .. }) => {}
+                _ => panic!("TEST_CAUSAL_DELIVERY_ORDER"),
+            }
+            okay(reducer.delivered(delivery, ns(origin)));
+        }
+        okay(producer.join().expect("TEST_PRODUCER_JOIN"));
+        assert!(okay(consumer.join().expect("TEST_CONSUMER_JOIN")).is_some());
+    });
+    let trace = serde_json::to_value(&reducer).expect("TEST_TRACE");
+    assert!(trace["actions"][0]["observation_dequeued_ns"].is_u64());
+    assert_eq!(scratch.records("issuer").len(), 4);
+    assert_eq!(scratch.records("recipient").len(), 1);
+}
+
+#[test]
+fn nsr_observation_publication_refusal_retains_actual_queue_result() {
+    let scratch = Scratch::new();
+    let cancelled = AtomicBool::new(false);
+    let origin = Instant::now();
+    let window = okay(Window::bounded_version(0, 1, 1_000_000, 2_000_000_000, 5));
+    let (events_tx, events_rx) = mpsc::sync_channel(4);
+    let (pending_tx, pending_rx) = mpsc::sync_channel(0);
+    let mut journal = okay(Journal::with_limit(
+        &scratch.0,
+        Role::Issuer,
+        origin,
+        events_tx,
+        &cancelled,
+        MAX_NSR_JOURNAL,
+    ));
+    let bytes = vec![0; cec_crypto::PAYMENT_BYTES];
+    rejected(
+        publish_observation(
+            &pending_tx,
+            Pending {
+                index: 1,
+                tx: cec_crypto::transaction_id(&bytes),
+                bytes,
+            },
+            &mut journal,
+            window,
+            origin,
+        ),
+        "OBSERVATION_QUEUE_UNAVAILABLE",
+    );
+    assert!(matches!(
+        pending_rx.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    let records: Vec<_> = events_rx.try_iter().collect();
+    assert_eq!(records.len(), 2);
+    assert!(matches!(&records[1].record.event,
+        Event::ObservationEnqueued { accepted: false, started_ns, finished_ns, .. }
+            if started_ns <= finished_ns && *finished_ns <= records[1].record.recorded_ns));
+    assert_eq!(scratch.records("issuer")[1]["event"]["accepted"], false);
+}
+
+#[test]
+fn nsr_observation_publication_cancel_disconnect_and_census_bound_do_not_dequeue() {
+    for case in ["cancel", "disconnect", "census"] {
+        let scratch = Scratch::new();
+        let cancelled = AtomicBool::new(case == "cancel");
+        let origin = if case == "census" {
+            Instant::now()
+                .checked_sub(Duration::from_secs(123))
+                .expect("TEST_OLD_ORIGIN")
+        } else {
+            Instant::now()
+        };
+        let window = okay(Window::bounded_version(0, 1, 1_000_000, 2_000_000_000, 5));
+        let (events_tx, events_rx) = mpsc::sync_channel(4);
+        let mut journal = okay(Journal::with_limit(
+            &scratch.0,
+            Role::Recipient,
+            origin,
+            events_tx,
+            &cancelled,
+            MAX_NSR_JOURNAL,
+        ));
+        let (publication_tx, publication_rx) = mpsc::sync_channel(1);
+        if case == "disconnect" {
+            drop(publication_tx);
+        }
+        let bytes = vec![0; cec_crypto::PAYMENT_BYTES];
+        let message = PendingMessage::PaymentAwaitingPublication(
+            Pending {
+                index: 1,
+                tx: cec_crypto::transaction_id(&bytes),
+                bytes,
+            },
+            publication_rx,
+        );
+        let mut census = PendingCensus::new();
+        rejected(
+            census.receive(message, &mut journal, window, origin),
+            match case {
+                "cancel" => "ROLE_CANCELLED",
+                "disconnect" => "OBSERVATION_PUBLICATION_DISCONNECTED",
+                _ => "ISSUER_CENSUS_LIMIT",
+            },
+        );
+        assert!(events_rx.try_iter().next().is_none());
+        assert!(scratch.records("recipient").is_empty());
+    }
+}
+
+#[test]
+fn nsr_observation_publication_preserves_late_dequeue_censoring() {
+    let scratch = Scratch::new();
+    let cancelled = AtomicBool::new(false);
+    let origin = Instant::now()
+        .checked_sub(Duration::from_secs(2))
+        .expect("TEST_LATE_ORIGIN");
+    let window = okay(Window::bounded_version(0, 1, 1_000_000, 1_000_000, 5));
+    let (events_tx, events_rx) = mpsc::sync_channel(4);
+    let mut journal = okay(Journal::with_limit(
+        &scratch.0,
+        Role::Recipient,
+        origin,
+        events_tx,
+        &cancelled,
+        MAX_NSR_JOURNAL,
+    ));
+    let (publication_tx, publication_rx) = mpsc::sync_channel(1);
+    publication_tx.try_send(()).expect("TEST_PUBLICATION");
+    let bytes = vec![0; cec_crypto::PAYMENT_BYTES];
+    let mut census = PendingCensus::new();
+    assert!(
+        okay(census.receive(
+            PendingMessage::PaymentAwaitingPublication(
+                Pending {
+                    index: 1,
+                    tx: cec_crypto::transaction_id(&bytes),
+                    bytes,
+                },
+                publication_rx
+            ),
+            &mut journal,
+            window,
+            origin
+        ))
+        .is_none()
+    );
+    let records: Vec<_> = events_rx.try_iter().collect();
+    assert_eq!(records.len(), 2);
+    assert!(matches!(
+        records[0].record.event,
+        Event::ObservationDequeued { index: 1, .. }
+    ));
+    assert!(matches!(
+        records[1].record.event,
+        Event::Outcome {
+            index: 1,
+            outcome: "TIMED_OUT",
+            ..
+        }
+    ));
+    assert!(records[0].record.recorded_ns >= okay(window.deadline(1)));
+    assert!(records[0].record.recorded_ns < okay(window.census_deadline()));
+}
+
+#[test]
+fn nsr_observation_publication_journal_failure_preserves_primary_and_no_dequeue() {
+    let scratch = Scratch::new();
+    let cancelled = AtomicBool::new(false);
+    let origin = Instant::now();
+    let window = okay(Window::bounded_version(0, 1, 1_000_000, 2_000_000_000, 5));
+    let (events_tx, events_rx) = mpsc::sync_channel(1);
+    let (pending_tx, pending_rx) = mpsc::sync_channel(1);
+    let mut issuer = okay(Journal::with_limit(
+        &scratch.0,
+        Role::Issuer,
+        origin,
+        events_tx,
+        &cancelled,
+        MAX_NSR_JOURNAL,
+    ));
+    let message = thread::scope(|scope| {
+        let producer = scope.spawn(|| {
+            let bytes = vec![0; cec_crypto::PAYMENT_BYTES];
+            publish_observation(
+                &pending_tx,
+                Pending {
+                    index: 1,
+                    tx: cec_crypto::transaction_id(&bytes),
+                    bytes,
+                },
+                &mut issuer,
+                window,
+                origin,
+            )
+        });
+        let message = pending_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("TEST_PENDING");
+        match &message {
+            PendingMessage::PaymentAwaitingPublication(_, publication) => {
+                assert!(matches!(
+                    publication.try_recv(),
+                    Err(mpsc::TryRecvError::Empty)
+                ));
+            }
+            _ => panic!("TEST_NSR_PUBLICATION_REQUIRED"),
+        }
+        // Intent occupies the FIFO; failing delivery of the real accepted
+        // enqueue must retain the original journal error and release no token.
+        drop(events_rx);
+        rejected(
+            producer.join().expect("TEST_PRODUCER_JOIN"),
+            "REDUCER_QUEUE_DISCONNECTED",
+        );
+        message
+    });
+    assert!(cancelled.load(Ordering::SeqCst));
+    let records = scratch.records("issuer");
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["event"]["accepted"], true);
+    let (recipient_tx, recipient_rx) = mpsc::sync_channel(4);
+    let mut recipient = okay(Journal::with_limit(
+        &scratch.0,
+        Role::Recipient,
+        origin,
+        recipient_tx,
+        &cancelled,
+        MAX_NSR_JOURNAL,
+    ));
+    let mut census = PendingCensus::new();
+    rejected(
+        census.receive(message, &mut recipient, window, origin),
+        "ROLE_CANCELLED",
+    );
+    assert!(recipient_rx.try_iter().next().is_none());
+    assert!(scratch.records("recipient").is_empty());
+}
+
+#[test]
+fn nsr_observation_publication_received_at_or_after_census_cutoff_refuses() {
+    let window = okay(Window::bounded_version(0, 1, 1_000_000, 2_000_000_000, 5));
+    let cutoff = okay(window.census_deadline());
+    for finished in [cutoff - 1, cutoff, cutoff + 1] {
+        let cancelled = AtomicBool::new(false);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender.try_send(()).expect("TEST_PUBLICATION");
+        let mut reads = 0;
+        let result = wait_observation_publication(receiver, &cancelled, window, || {
+            reads += 1;
+            if reads == 1 { cutoff - 1 } else { finished }
+        });
+        if finished < cutoff {
+            okay(result);
+        } else {
+            rejected(result, "ISSUER_CENSUS_LIMIT");
+        }
+        assert_eq!(reads, 2);
+    }
+}
+
+#[test]
+fn nsr_observation_publication_census_refusal_preserves_topology_primary() {
+    let cancelled = AtomicBool::new(false);
+    let window = okay(Window::bounded_version(0, 1, 1_000_000, 2_000_000_000, 5));
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let recipient = wait_observation_publication(receiver, &cancelled, window, || {
+        okay(window.census_deadline())
+    });
+    assert!(cancelled.load(Ordering::SeqCst));
+    rejected(recipient, "ISSUER_CENSUS_LIMIT");
+    let producer = release_observation_publication(&sender, &cancelled);
+    rejected(producer, "ROLE_CANCELLED");
+    let mut primary = None;
+    // Existing topology joins the issuer before the recipient.
+    retain_primary_error(&mut primary, producer.unwrap_err());
+    retain_primary_error(&mut primary, recipient.unwrap_err());
+    assert_eq!(
+        primary.map(|failure| failure.0),
+        Some("ISSUER_CENSUS_LIMIT")
+    );
+}

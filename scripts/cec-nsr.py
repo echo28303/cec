@@ -33,8 +33,8 @@ import tomllib
 
 HEX = re.compile(r"[0-9a-f]{64}")
 SECOND = 1_000_000_000
-PRESSURE_DECLARATION_SHA256 = "ce674bb915be66f7405316f1e0084af50b13eb9173a6668394ce59e5488e2ef5"
-PRESSURE_DECLARATION_RELATIVE = ".local/nsr-v1/parallel-review/pressure-declaration-proposal-v3-20261003T023906053247Z.json"
+PRESSURE_DECLARATION_SHA256 = "c9f73e359e46dd8651ef2cdd899ce869a819800e7b61443af111f8a97f5cc7e4"
+PRESSURE_DECLARATION_RELATIVE = "scripts/cec-nsr-pressure-policy-v4.json"
 LIMITS = dict(max_transaction_bytes=10000, max_frame_bytes=65536,
               max_checkpoint_bytes=16777216, max_checkpoint_transactions=1024)
 RESOURCES = dict(checkpoint_interval_ms=15000, proof_workers=2, initializer_proof_threads=8,
@@ -280,6 +280,26 @@ def network_plan(plan):
                 local=resources_for(plan))
 
 
+def discovery_attempt_lineage(rows):
+    """Bounded original discovery starts plus ordered failed replacements."""
+    need(type(rows) is list and len(rows) <= 64 and all(type(row) is dict for row in rows),
+         "DISCOVERY_LEDGER_ROWS")
+    prior, discovery = {}, set()
+    for index,row in enumerate(rows,1):
+        identity, replacement = row.get("attempt_id"), row.get("replacement_for")
+        need(identity == f"NSR-{index:02}" and row.get("stage") in STAGES,
+             "DISCOVERY_LEDGER_IDENTITY")
+        if replacement is not None:
+            # Earlier failed parents forbid missing, self, forward and cyclic
+            # references without recursion or new native queries.
+            need(type(replacement) is str and replacement in prior
+                 and prior[replacement].get("status") == "FAIL", "DISCOVERY_LEDGER_REPLACEMENT_REFERENCE")
+        if row["stage"] == "discovery" or replacement in discovery:
+            discovery.add(identity)
+        prior[identity] = row
+    return discovery
+
+
 class Ledger:
     """One durable ledger. A failed initializer consumes exactly one new ID."""
     def __init__(self, path):
@@ -311,6 +331,9 @@ class Ledger:
                 prior = [row for row in rows if row["attempt_id"] == replacement]
                 need(len(prior) == 1 and prior[0]["status"] == "FAIL", "FAILED_REPLACEMENT_TARGET")
                 bucket = "repair"
+            discovery = discovery_attempt_lineage(rows)
+            need(len(discovery) + int(plan["stage"] == "discovery" or replacement in discovery) <= 8,
+                 "DISCOVERY_ACTUAL_INITIALIZER_CEILING")
             need(sum(row.get("allocation_bucket") == bucket for row in rows)
                  < value["allocation"][bucket], "ALLOCATION_REQUIRES_PROSPECTIVE_REVISION")
             seam_rows = [row for row in rows if row.get("stage") == plan["stage"]
@@ -398,10 +421,10 @@ def pressure_policy_binding(repository, auxiliary):
     """
     path = repository / PRESSURE_DECLARATION_RELATIVE
     need(path.resolve(strict=True) == path and path.is_file() and not path.is_symlink()
-        and path.stat().st_uid == os.getuid() and path.stat().st_mode & 0o077 == 0
+        and path.stat().st_uid == os.getuid()
         and sha(path) == PRESSURE_DECLARATION_SHA256, "PRESSURE_DECLARATION_SOURCE_PIN")
     declaration = read(path, 1024**2)
-    need(declaration.get("schema") == "cec-nsr-prospective-pressure-declaration-proposal-v3"
+    need(declaration.get("schema") == "cec-nsr-pressure-selection-policy-v4"
         and declaration.get("prospective_selection", {}).get("final_common_safe_arrival_interval_ms") is None
         and declaration.get("prospective_selection", {}).get("final_common_pressure_arrival_interval_ms") is None,
         "PRESSURE_DECLARATION_SCHEMA")
@@ -412,7 +435,7 @@ def pressure_policy_binding(repository, auxiliary):
         need(source.resolve(strict=True) == source and source.is_file()
             and auxiliary["roles"][role]["sha256"] == sha(source), "PRESSURE_HELPER_SOURCE_PIN")
         sources[role] = auxiliary["roles"][role]["sha256"]
-    return dict(schema="cec-nsr-prospective-pressure-policy-binding-v3",
+    return dict(schema="cec-nsr-prospective-pressure-policy-binding-v4",
         declaration=dict(path=str(path), sha256=PRESSURE_DECLARATION_SHA256), helpers=sources)
 
 

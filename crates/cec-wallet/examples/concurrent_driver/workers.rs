@@ -81,7 +81,103 @@ pub(super) struct SnapshotEnvelope {
 }
 pub(super) enum PendingMessage {
     Payment(Pending),
+    // NSRv5 consumers may receive the item before the issuer's post-send
+    // journal event is durable and queued for the reducer. This one-shot
+    // publication token preserves that causal order without changing events.
+    PaymentAwaitingPublication(Pending, Receiver<()>),
     IssuerComplete,
+}
+
+pub(super) fn wait_observation_publication(
+    publication: Receiver<()>,
+    cancelled: &AtomicBool,
+    window: Window,
+    mut now_ns: impl FnMut() -> u64,
+) -> Result<()> {
+    let result = (|| {
+        loop {
+            require(!cancelled.load(Ordering::SeqCst), "ROLE_CANCELLED")?;
+            let now = now_ns();
+            // Late tasks retain their existing dequeue/TIMED_OUT census.
+            // Waiting ends at the issuer census bound, not the action cutoff.
+            window.check_issuer_wait(now, false)?;
+            let remaining = Duration::from_nanos(window.census_deadline()? - now);
+            match publication.recv_timeout(TICK.min(remaining)) {
+                Ok(()) => {
+                    require(!cancelled.load(Ordering::SeqCst), "ROLE_CANCELLED")?;
+                    // Wakeup/receipt cannot extend the existing census bound.
+                    return window.check_issuer_wait(now_ns(), false);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    require(!cancelled.load(Ordering::SeqCst), "ROLE_CANCELLED")?;
+                    return Err(Failure("OBSERVATION_PUBLICATION_DISCONNECTED"));
+                }
+            }
+        }
+    })();
+    if result.is_err() {
+        // Preserve a substantive recipient refusal before dropping its token:
+        // an issuer that joins first must observe cancellation, not replace
+        // the causal refusal with a publication-disconnected error.
+        cancelled.store(true, Ordering::SeqCst);
+    }
+    drop(publication);
+    result
+}
+
+pub(super) fn release_observation_publication(
+    publication: &SyncSender<()>,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    require(!cancelled.load(Ordering::SeqCst), "ROLE_CANCELLED")?;
+    if publication.try_send(()).is_err() {
+        // Receiver refusal/drop may race with the pre-send cancellation read.
+        require(!cancelled.load(Ordering::SeqCst), "ROLE_CANCELLED")?;
+        return Err(Failure("OBSERVATION_PUBLICATION_DISCONNECTED"));
+    }
+    Ok(())
+}
+
+pub(super) fn publish_observation(
+    pending: &SyncSender<PendingMessage>,
+    payment: Pending,
+    journal: &mut Journal<'_>,
+    window: Window,
+    origin: Instant,
+) -> Result<()> {
+    let index = payment.index;
+    let tx_id_hex = (matches!(window.version, 3 | 5)).then(|| hex::encode(payment.tx));
+    journal.emit(Event::ObservationQueueIntent {
+        index,
+        tx_id_hex: tx_id_hex.clone(),
+    })?;
+    let (message, publication) = if window.version == 5 {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        (
+            PendingMessage::PaymentAwaitingPublication(payment, receiver),
+            Some(sender),
+        )
+    } else {
+        (PendingMessage::Payment(payment), None)
+    };
+    let started_ns = ns(origin);
+    let accepted = pending.try_send(message).is_ok();
+    let finished_ns = ns(origin);
+    journal.emit(Event::ObservationEnqueued {
+        index,
+        tx_id_hex,
+        started_ns,
+        finished_ns,
+        accepted,
+    })?;
+    require(accepted, "OBSERVATION_QUEUE_UNAVAILABLE")?;
+    if let Some(publication) = publication {
+        // emit has fsynced the actual accepted enqueue and sent its delivery
+        // into the shared FIFO. The reducer need not acknowledge application.
+        release_observation_publication(&publication, journal.cancelled)?;
+    }
+    Ok(())
 }
 
 // Admission reports pending work, not an authenticated terminal outcome. Both
@@ -208,9 +304,20 @@ impl PendingCensus {
         message: PendingMessage,
         journal: &mut Journal<'_>,
         window: Window,
-        _origin: Instant,
+        origin: Instant,
     ) -> Result<Option<Pending>> {
         match message {
+            PendingMessage::PaymentAwaitingPublication(pending, publication) => {
+                if window.version != 5 {
+                    journal.cancelled.store(true, Ordering::SeqCst);
+                    return Err(Failure("OBSERVATION_PUBLICATION_VERSION"));
+                }
+                journal.active = Some(pending.index);
+                wait_observation_publication(publication, journal.cancelled, window, || {
+                    ns(origin)
+                })?;
+                self.receive(PendingMessage::Payment(pending), journal, window, origin)
+            }
             PendingMessage::IssuerComplete => {
                 require(!self.issuer_done, "DUPLICATE_ISSUER_COMPLETE")?;
                 self.issuer_done = true;
@@ -621,22 +728,7 @@ fn issue_nsr_real(
                                 sha256: sha(&payment.bytes),
                             })?;
                             retain_retry_candidate(&mut retries, plan, &payment, admitted);
-                            let tx_id_hex = Some(hex::encode(payment.tx));
-                            journal.emit(Event::ObservationQueueIntent {
-                                index,
-                                tx_id_hex: tx_id_hex.clone(),
-                            })?;
-                            let started_ns = ns(origin);
-                            let accepted =
-                                pending.try_send(PendingMessage::Payment(payment)).is_ok();
-                            journal.emit(Event::ObservationEnqueued {
-                                index,
-                                tx_id_hex,
-                                started_ns,
-                                finished_ns: ns(origin),
-                                accepted,
-                            })?;
-                            require(accepted, "OBSERVATION_QUEUE_UNAVAILABLE")?;
+                            publish_observation(&pending, payment, journal, window, origin)?;
                         }
                     }
                     Err(TryRecvError::Disconnected) if outstanding > 0 => {
@@ -755,24 +847,8 @@ pub(super) fn issue(
             })?;
         }
         retain_retry_candidate(&mut retries, plan, &payment, admitted);
-        // This durable intent precedes the bounded queue operation. A failed
-        // queue makes the experiment FAIL, never a fictional empty backlog.
-        let observation_tx_id_hex =
-            (matches!(window.version, 3 | 5)).then(|| hex::encode(payment.tx));
-        journal.emit(Event::ObservationQueueIntent {
-            index,
-            tx_id_hex: observation_tx_id_hex.clone(),
-        })?;
-        let started_ns = ns(origin);
-        let accepted = pending.try_send(PendingMessage::Payment(payment)).is_ok();
-        journal.emit(Event::ObservationEnqueued {
-            index,
-            tx_id_hex: observation_tx_id_hex,
-            started_ns,
-            finished_ns: ns(origin),
-            accepted,
-        })?;
-        require(accepted, "OBSERVATION_QUEUE_UNAVAILABLE")?;
+        // A failed queue remains a recorded refusal, never fictional backlog.
+        publish_observation(&pending, payment, journal, window, origin)?;
     }
     if plan.is_nsr() {
         journal.active = None;

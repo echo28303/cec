@@ -1,0 +1,29 @@
+{
+  "preserved_requirements": [
+    "Common higher intended-pressure rate and matched genuine E2E/PP supported rate in both modes",
+    "Genuine distinct funded proofs, original offers/dispatch and clock/lateness fidelity, complete census with unknowns preserved",
+    "Original pressure classifier v3: genuine admission pressure or four checkpoint-epoch sustained lower-envelope evidence; stable is never relabeled pressure",
+    "Fixed 120-second pressure offer and 240-second drain, 15-second native settings, exact source/generation/privacy/replay/value/cleanup evidence",
+    "R7 actual backlog growth and censored/time-limited/stalled diagnostic populations remain mandatory, independently scoped from rate selection",
+    "Prescribed matched formal F5 and24-run matrix remain mandatory; no full old E03/A5 acceptance inferred",
+    "At most64 fresh initializers; finite six initial discovery arms and previous at-most-two conditional extras retained historically, no duplicate higher-rate starts solely to satisfy removed selection gate"
+  ],
+  "prospective_selection": {
+    "actual_fresh_discovery_ceiling_including_failed_and_repair_initializers": 8,
+    "final_common_pressure_arrival_interval_ms": null,
+    "final_common_safe_arrival_interval_ms": null,
+    "pressure_pair_classes": [
+      "PRESSURE",
+      "STABLE_AT_TESTED_RATE"
+    ],
+    "require_observed_pressure_for_selection": false,
+    "stable_pair_claim": "SUSTAINED_LOWER_BOUND_NO_PRESSURE_OR_UPPER_LIMIT_REACHED"
+  },
+  "schema": "cec-nsr-pressure-selection-policy-v4",
+  "scope": "Prospective NSR rate selection; no rates, native starts, historical outcome changes or acceptance claims.",
+  "selection_claims": {
+    "PRESSURE": "OBSERVED_PRESSURE_AT_TESTED_RATE",
+    "STABLE_AT_TESTED_RATE": "SUSTAINED_LOWER_BOUND_NO_PRESSURE_OR_UPPER_LIMIT_REACHED"
+  },
+  "supersedes_declaration_sha256": "ce674bb915be66f7405316f1e0084af50b13eb9173a6668394ce59e5488e2ef5"
+}

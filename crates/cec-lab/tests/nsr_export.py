@@ -412,6 +412,51 @@ class NsrExport(unittest.TestCase):
             discovered = dict(result, stage="discovery", formal_cell=None, pressure_discovery=True)
             self.assertEqual(M.pressure_projection(discovered, population, ACCOUNTING), public)
 
+    def test_v4_policy_real_classifier_export_and_stale_bindings(self):
+        # Reuse the maintained synthetic trace/queue fixture and real classifier,
+        # not a hand-written classification or native acceptance claim.
+        spec=importlib.util.spec_from_file_location("nsr_export_campaign_classification_fixture",
+            ROOT/"crates/cec-lab/tests/nsr_campaign.py")
+        fixtures=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixtures)
+        helper_sources={"nsr_harness":ROOT/"scripts/cec-nsr.py",
+            "nsr_accounting":Path(ACCOUNTING.__file__),"nsr_export":Path(M.__file__)}
+        roles={role:dict(sha256=fixtures.nsr.sha(path)) for role,path in helper_sources.items()}
+        policy=fixtures.nsr.pressure_policy_binding(ROOT,dict(roles=roles))
+        self.assertEqual(policy["schema"],"cec-nsr-prospective-pressure-policy-binding-v4")
+        self.assertEqual(policy["declaration"]["sha256"],ACCOUNTING.PRESSURE_DECLARATION_SHA256)
+        self.assertEqual(policy["declaration"]["path"],str(ROOT/"scripts/cec-nsr-pressure-policy-v4.json"))
+        plan=fixtures.plans()[16]
+        plan.update(count=4,arrival_interval_ms=30000,offered_interval_ms=120000,issuer_workers=4,
+            preparation_workers=8,resource_profile="production")
+        for style,wanted in (("pressure","PRESSURE"),("stable","STABLE_AT_TESTED_RATE")):
+            material=fixtures.v3_material(plan,"a"*64,"c"*64,style)
+            classification=ACCOUNTING.classify_pressure_experiment(material["pressure_accounting"],
+                material["generator"],material["queue"],declaration_sha256=policy["declaration"]["sha256"])
+            self.assertEqual(classification["classification"],wanted)
+            result=dict(pressure_accounting=material["pressure_accounting"],
+                pressure_classification=classification,pressure_policy=policy,
+                pressure_generator_interval_ns=material["generator"]["bounds"]["spacing_ns"])
+            public=M.pressure_classification_projection(result,material["population"],ACCOUNTING)
+            self.assertEqual(public["classification"],wanted)
+            self.assertIs(public["pressure_observed"],style == "pressure")
+            self.assertEqual(public["helper_sha256"],{role:value["sha256"] for role,value in roles.items()})
+            self.assertEqual(set(public),{"schema","classification","pressure_observed","declaration_sha256",
+                "helper_sha256","trend_scope","sustained_epoch_witnesses","admission_distinct_actions",
+                "admission_attempt_count","planned","trend_phase_coverage_complete","generator_complete",
+                "mandatory_census_complete","fixed_drain_reconciled"})
+            rendered=json.dumps(public,sort_keys=True)
+            self.assertNotIn(policy["declaration"]["path"],rendered)
+            self.assertNotIn("sustained_epoch_evidence",rendered)
+            self.assertNotIn("admission_attempts",rendered)
+            self.assertNotIn("action_index",rendered)
+            for change in (lambda value:value["pressure_policy"].update(schema="cec-nsr-prospective-pressure-policy-binding-v3"),
+                lambda value:value["pressure_policy"]["declaration"].update(sha256="f"*64),
+                lambda value:value["pressure_policy"]["helpers"].update(nsr_export="f"*64),
+                lambda value:value["pressure_policy"]["helpers"].update(nsr_accounting="f"*64)):
+                stale=copy.deepcopy(result);change(stale)
+                with self.assertRaisesRegex(M.Refused,"NSR_EXPORT_PRESSURE_CLASSIFICATION"):
+                    M.pressure_classification_projection(stale,material["population"],ACCOUNTING)
+
     def test_actual_pressure_unknown_postcutoff_and_unobserved_quiet_stay_unknown(self):
         population, evidence, samples, arguments = FIXTURES.pressure_fixture()
         for stage in ("checkpoint", "spendability"):
