@@ -164,7 +164,8 @@ def validate_plan(plan):
                 "initialization_deadline_seconds", "issuer_workers",
                 "preparation_workers", "cell", "repetition", "faults"}
     optional = {"replacement_for", "repair_reason", "resource_profile",
-                "pressure_discovery", "post_query_deadline_seconds", "batch_observation"}
+                "pressure_discovery", "post_query_deadline_seconds", "batch_observation",
+                "methodology_replacement_for", "methodology_repair_evidence"}
     need(type(plan) is dict and required <= set(plan) <= required | optional
          and plan["schema"] == "cec-nsr-run-plan-v1", "RUN_PLAN_SCHEMA")
     need(plan["stage"] in STAGES and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
@@ -212,6 +213,19 @@ def validate_plan(plan):
              and type(plan.get("repair_reason")) is str
              and re.fullmatch(r"[A-Z][A-Z0-9_]{3,127}", plan["repair_reason"])),
          "PROSPECTIVE_REPLACEMENT_REASON")
+    methodology = "methodology_replacement_for" in plan or "methodology_repair_evidence" in plan
+    if methodology:
+        reference = plan.get("methodology_repair_evidence")
+        need(plan.get("methodology_replacement_for") in ("NSR-51", "NSR-52", "NSR-53")
+             and type(reference) is dict and set(reference) == {"path", "sha256"}
+             and type(reference["path"]) is str and Path(reference["path"]).is_absolute()
+             and type(reference["sha256"]) is str and HEX.fullmatch(reference["sha256"])
+             and plan["stage"] == "formal" and plan["cell"] == "F5" and plan["population"] == "PP"
+             and plan["count"] == 480 and plan["arrival_interval_ms"] == 250
+             and plan["offered_interval_ms"] == 120000 and plan["drain_seconds"] == 240
+             and plan.get("replacement_for") is None and plan.get("repair_reason") is None
+             and not faults and profile == "production" and not pressure_discovery and not batch,
+             "FORMAL_METHODOLOGY_PLAN_SCOPE")
     if plan["stage"] == "formal":
         need(plan["cell"] in CELLS and integer(plan["repetition"], 1, 2), "FORMAL_CELL")
         population, count = CELLS[plan["cell"]]
@@ -300,6 +314,195 @@ def discovery_attempt_lineage(rows):
     return discovery
 
 
+def read_formal_acquisition_reference(reference, local, build_manifest=False):
+    """One bounded held read of a prospectively pinned private JSON receipt."""
+    need(type(reference) is dict and set(reference) == {"path", "sha256"}
+         and type(reference["path"]) is str and type(reference["sha256"]) is str
+         and HEX.fullmatch(reference["sha256"]), "FORMAL_METHODOLOGY_REFERENCE")
+    if build_manifest:
+        builds = local.parents[1] / ".local/artifact-store/builds"
+        path = Path(reference["path"])
+        need(path.parent == builds and re.fullmatch(r"[0-9a-f]{64}\.json", path.name),
+             "FORMAL_METHODOLOGY_BUILD_REFERENCE")
+    else:
+        path = within(local, Path(reference["path"]))
+    need(path.resolve(strict=True) == path, "FORMAL_METHODOLOGY_REFERENCE")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+             and info.st_mode & 0o077 == 0 and info.st_size <= 4*1024**2,
+             "FORMAL_METHODOLOGY_REFERENCE")
+        raw = stream.read(4*1024**2+1)
+    need(len(raw) <= 4*1024**2 and hashlib.sha256(raw).hexdigest() == reference["sha256"],
+         "FORMAL_METHODOLOGY_REFERENCE_CHANGED")
+    def pairs(items):
+        value = {}
+        for key, item in items:
+            need(key not in value, "DUPLICATE_JSON_KEY")
+            value[key] = item
+        return value
+    value = json.loads(raw, object_pairs_hook=pairs,
+        parse_constant=lambda _: (_ for _ in ()).throw(Refused("NONFINITE_JSON")))
+    if build_manifest:
+        need(type(value) is dict and value.get("schema") == "cec-artifact-build-v1"
+             and hashlib.sha256(encoded(value)).hexdigest() == path.stem,
+             "FORMAL_METHODOLOGY_BUILD_REFERENCE")
+    return value
+
+
+def formal_methodology_allocation(plan, identity, run, rows, local, prospective=False):
+    """Exact three prospective F5 replacements; legacy FAIL lineage is separate."""
+    need(type(prospective) is bool, "FORMAL_METHODOLOGY_PROJECTION_SCOPE")
+    reference = plan["methodology_repair_evidence"]
+    authority = read_formal_acquisition_reference(reference, local)
+    fields = {"schema", "parent_campaign_path", "parent_campaign_sha256", "superseded_results",
+              "diagnosis", "qualification", "original_build_manifests", "final_build_manifests",
+              "acquisition_policy", "allocation", "fresh_suffix"}
+    need(type(authority) is dict and set(authority) == fields
+         and authority["schema"] == "cec-nsr-f5-acquisition-repair-evidence-v1",
+         "FORMAL_METHODOLOGY_AUTHORITY_SCHEMA")
+    expected_allocation = dict(bucket="capacity_spendability", purpose="F5_ACQUISITION_BLOCK_V1",
+        maximum_replacements=3, maximum_initializer_attempts=64,
+        authorized_attempt_ids=["NSR-54", "NSR-55", "NSR-56"])
+    need(authority["allocation"] == expected_allocation
+         and authority["acquisition_policy"] == formal_metric_acquisition({"cell":"F5"}),
+         "FORMAL_METHODOLOGY_ALLOCATION_SCOPE")
+    parent_hash = authority["parent_campaign_sha256"]
+    parent = read_formal_acquisition_reference(dict(path=authority["parent_campaign_path"],
+        sha256=parent_hash), local)
+    need(type(parent) is dict and parent.get("schema") == "cec-nsr-campaign-plan-v1"
+         and type(parent.get("runs")) is list and len(parent["runs"]) == 24,
+         "FORMAL_METHODOLOGY_PARENT_CAMPAIGN")
+    read_formal_acquisition_reference(authority["diagnosis"], local)
+    qualification = read_formal_acquisition_reference(authority["qualification"], local)
+    need(type(qualification) is dict and set(qualification) == {"schema","status","source_pins","commands"}
+         and qualification["schema"] == "cec-nsr-f5-acquisition-source-qualification-v1"
+         and qualification["status"] == "PASS" and type(qualification["source_pins"]) is dict
+         and set(qualification["source_pins"]) == {"scripts/cec-nsr.py", "scripts/cec-nsr-campaign.py",
+             "crates/cec-lab/tests/nsr_harness.py", "crates/cec-lab/tests/nsr_campaign.py"}
+         and all(type(pin) is str and HEX.fullmatch(pin) for pin in qualification["source_pins"].values())
+         and qualification["source_pins"]["scripts/cec-nsr.py"] == sha(Path(__file__))
+         and type(qualification["commands"]) is list and 1 <= len(qualification["commands"]) <= 8,
+         "FORMAL_METHODOLOGY_SOURCE_QUALIFICATION")
+    repository = local.parents[1]
+    for relative, pin in qualification["source_pins"].items():
+        source = repository / relative
+        need(source.resolve(strict=True) == source and sha(source) == pin,
+             "FORMAL_METHODOLOGY_SOURCE_QUALIFICATION")
+    observed_modules = set()
+    required_modules = {"nsr_harness.py", "nsr_campaign.py"}
+    for reference in qualification["commands"]:
+        command = read_formal_acquisition_reference(reference, local)
+        required = {"schema","status","exit_code","cancelled","timed_out","argv","cwd",
+                    "source_before","source_after","stdout_sha256","stderr_sha256","elapsed_ns","test_summary"}
+        need(type(command) is dict and required <= set(command)
+             and command["schema"] == "cec-nsr-affected-command-result-v1"
+             and command["status"] == "PASS" and type(command["exit_code"]) is int and command["exit_code"] == 0
+             and command["cancelled"] is False and command["timed_out"] is False
+             and command["cwd"] == str(repository)
+             and command["source_before"] == command["source_after"] == qualification["source_pins"]
+             and all(type(command[key]) is str and HEX.fullmatch(command[key])
+                 for key in ("stdout_sha256","stderr_sha256"))
+             and integer(command["elapsed_ns"],1,2**64-1), "FORMAL_METHODOLOGY_COMMAND_QUALIFICATION")
+        module_name = next((name for name in (*sorted(required_modules),"nsr_export.py")
+            if command["argv"] == ["/usr/bin/python3","-B",str(repository/"crates/cec-lab/tests"/name)]),None)
+        summary = command["test_summary"]
+        need(module_name is not None and type(summary) is dict
+             and set(summary) == {"tests_run","status","failures","errors","skipped"}
+             and integer(summary["tests_run"],1,10000) and summary["status"] == "OK"
+             and all(type(summary[key]) is int and summary[key] == 0 for key in ("failures","errors","skipped")),
+             "FORMAL_METHODOLOGY_COMMAND_QUALIFICATION")
+        observed_modules.add(module_name)
+    need(required_modules <= observed_modules, "FORMAL_METHODOLOGY_COMMAND_QUALIFICATION")
+    for key in ("original_build_manifests", "final_build_manifests"):
+        need(type(authority[key]) is dict and set(authority[key]) ==
+             {"runtime","auxiliary","audit","component","calibration","recovery"},
+             "FORMAL_METHODOLOGY_BUILD_FAMILIES")
+        for build in authority[key].values():
+            read_formal_acquisition_reference(build, local, build_manifest=True)
+    superseded = authority["superseded_results"]
+    need(type(superseded) is list and len(superseded) == 3, "FORMAL_METHODOLOGY_PARENTS")
+    for position, old in enumerate(superseded, 17):
+        parent_id = f"NSR-{position+34:02}"
+        need(type(old) is dict and set(old) == {"index","attempt_id","native_result","campaign_result"}
+             and type(old["index"]) is int and old["index"] == position
+             and old["attempt_id"] == parent_id, "FORMAL_METHODOLOGY_PARENTS")
+        native = read_formal_acquisition_reference(old["native_result"], local)
+        sidecar = read_formal_acquisition_reference(old["campaign_result"], local)
+        prior = [row for row in rows if row.get("attempt_id") == parent_id]
+        declared = parent["runs"][position-1]
+        need(type(declared) is dict and declared.get("cell") == "F5"
+             and type(declared.get("run_dir")) is str and Path(declared["run_dir"]).is_absolute()
+             and type(declared.get("plan_sha256")) is str and HEX.fullmatch(declared["plan_sha256"]),
+             "FORMAL_METHODOLOGY_PARENT_CAMPAIGN")
+        mode, repetition = (("cec",1),("bft-control",1),("bft-control",2))[position-17]
+        need(len(prior) == 1 and prior[0].get("status") == "PASS"
+             and prior[0].get("stage") == "formal" and prior[0].get("cell") == "F5"
+             and prior[0].get("mode") == mode and prior[0].get("repetition") == repetition
+             and prior[0].get("campaign_plan_sha256") == parent_hash
+             and prior[0].get("run_directory") == declared.get("run_dir")
+             and prior[0].get("plan_sha256") == declared.get("plan_sha256")
+             and prior[0].get("result_sha256") == old["native_result"]["sha256"]
+             and type(prior[0].get("finished_ns")) is int, "FORMAL_METHODOLOGY_NATIVE_PARENT")
+        need(type(native) is dict and native.get("schema") == "cec-nsr-native-result-v1"
+             and native.get("status") == "PASS" and native.get("attempt_id") == parent_id
+             and native.get("stage") == "formal" and native.get("formal_cell") == "F5"
+             and native.get("mode") == mode and native.get("population") == "PP"
+             and native.get("planned") == 480 and native.get("campaign_plan_sha256") == parent_hash
+             and native.get("plan_sha256") == declared.get("plan_sha256")
+             and native.get("cleanup") == "STOPPED" and type(native.get("owned_survivors")) is int
+             and native["owned_survivors"] == 0, "FORMAL_METHODOLOGY_NATIVE_PARENT")
+        need(type(sidecar) is dict and sidecar.get("schema") == "cec-nsr-campaign-result-v1"
+             and type(sidecar.get("index")) is int and sidecar["index"] == position
+             and sidecar.get("campaign_plan_sha256") == parent_hash
+             and sidecar.get("native_result_sha256") == old["native_result"]["sha256"]
+             and sidecar.get("status") == ("FAIL" if position == 19 else "PASS")
+             and (position != 19 or sidecar.get("failure_code") == "CAMPAIGN_PRESSURE_ARM_NOT_EVALUABLE")
+             and type(sidecar.get("finished_ns")) is int, "FORMAL_METHODOLOGY_CAMPAIGN_OUTCOME")
+    suffix = authority["fresh_suffix"]
+    need(type(suffix) is list and len(suffix) == 8
+         and all(type(row) is dict and set(row) == {"index","run_directory","plan"}
+             and type(row["index"]) is int and row["index"] == index
+             and type(row["run_directory"]) is str and Path(row["run_directory"]).is_absolute()
+             and type(row["plan"]) is dict for index,row in enumerate(suffix,17)),
+         "FORMAL_METHODOLOGY_FRESH_SUFFIX")
+    need(len({row["run_directory"] for row in suffix}) == 8
+         and not any(row["run_directory"] == old.get("run_dir") for row in suffix for old in parent["runs"]),
+         "FORMAL_METHODOLOGY_FRESH_SUFFIX")
+    f5_order = (("cec",1),("bft-control",1),("bft-control",2),("cec",2))
+    f6_order = (("bft-control",1),("cec",1),("cec",2),("bft-control",2))
+    for index, row in enumerate(suffix):
+        declared_plan = row["plan"]
+        need(declared_plan.get("cell") == ("F5" if index < 4 else "F6")
+             and (declared_plan.get("mode"),declared_plan.get("repetition")) ==
+                 (f5_order[index] if index < 4 else f6_order[index-4])
+             and "methodology_repair_evidence" not in declared_plan
+             and (declared_plan.get("methodology_replacement_for") == f"NSR-{51+index:02}"
+                  if index < 3 else "methodology_replacement_for" not in declared_plan),
+             "FORMAL_METHODOLOGY_FRESH_SUFFIX")
+        validate_plan({**declared_plan, "methodology_repair_evidence":reference} if index < 3 else declared_plan)
+        within(local, Path(row["run_directory"]))
+    parent_id = plan["methodology_replacement_for"]
+    position = ("NSR-51","NSR-52","NSR-53").index(parent_id)
+    expected_id = expected_allocation["authorized_attempt_ids"][position]
+    declared = suffix[position]
+    # Only the sealed campaign's read-only all-pending preflight may project
+    # a future fixed slot. Worker/CLI preflight and locked append stay strict.
+    next_id = len(rows)+1
+    authorized_number = int(expected_id[4:])
+    need((54 <= next_id <= authorized_number if prospective else next_id == authorized_number)
+         and not any(row.get("methodology_replacement_for") == parent_id for row in rows)
+         and sum(row.get("allocation_purpose") == "F5_ACQUISITION_BLOCK_V1" for row in rows) < 3
+         and str(run) == declared["run_directory"]
+         and {key:item for key,item in plan.items() if key != "methodology_repair_evidence"} == declared["plan"]
+         and type(identity.get("plan_sha256")) is str and HEX.fullmatch(identity["plan_sha256"])
+         and type(identity.get("campaign_plan_sha256")) is str
+         and HEX.fullmatch(identity["campaign_plan_sha256"]), "FORMAL_METHODOLOGY_FRESH_REPLACEMENT")
+    need(not any(row.get("run_directory") == str(run) for row in rows), "FRESH_ATTEMPT_PATH")
+    return dict(allocation_bucket="capacity_spendability", allocation_purpose="F5_ACQUISITION_BLOCK_V1",
+                methodology_replacement_for=parent_id, methodology_repair_evidence=dict(reference))
+
+
 class Ledger:
     """One durable ledger. A failed initializer consumes exactly one new ID."""
     def __init__(self, path):
@@ -331,6 +534,10 @@ class Ledger:
                 prior = [row for row in rows if row["attempt_id"] == replacement]
                 need(len(prior) == 1 and prior[0]["status"] == "FAIL", "FAILED_REPLACEMENT_TARGET")
                 bucket = "repair"
+            methodology = None
+            if "methodology_replacement_for" in plan:
+                methodology = formal_methodology_allocation(plan, identity, run, rows, self.path.parent)
+                bucket = methodology["allocation_bucket"]
             discovery = discovery_attempt_lineage(rows)
             need(len(discovery) + int(plan["stage"] == "discovery" or replacement in discovery) <= 8,
                  "DISCOVERY_ACTUAL_INITIALIZER_CEILING")
@@ -352,6 +559,8 @@ class Ledger:
                              run_directory=str(run), started_ns=time.monotonic_ns(),
                              boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                              status="INITIALIZER_INVOKED", **identity))
+            if methodology is not None:
+                rows[-1].update(methodology)
             return f"NSR-{number:02}"
 
     def finish(self, attempt_id, result):
@@ -492,6 +701,14 @@ def preflight(args):
              and HEX.fullmatch(expected) and sha(path) == expected, "QUALIFIED_SOURCE_CHANGED")
     if plan["cell"] == "F5" or plan.get("pressure_discovery", False):
         observed["pressure_policy"] = pressure_policy_binding(repository, auxiliary)
+    if plan["cell"] == "F5":
+        observed["formal_metric_acquisition"] = formal_metric_acquisition(plan)
+    if "methodology_replacement_for" in plan:
+        ledger = read(local / "attempts.json")
+        observed["formal_methodology"] = formal_methodology_allocation(plan,
+            dict(plan_sha256=sha(Path(args.plan)), campaign_plan_sha256=campaign),
+            run, ledger["attempts"], local,
+            prospective=getattr(args, "methodology_future_only", False))
     # Every funded allocation and wallet is checked by the maintained capacity
     # contract without generating secrets or invoking the initializer.
     funded = network_plan(plan)
@@ -987,9 +1204,18 @@ def loopback_counters():
     raise Refused("OWNED_LOOPBACK_COUNTERS_UNAVAILABLE")
 
 
+def formal_metric_acquisition(plan):
+    # Source-pinned and recorded by preflight before any initializer work.
+    if plan["cell"] != "F5":
+        return None
+    return dict(schema="cec-nsr-f5-native-acquisition-v1", max_attempts=2,
+                total_budget_ns=5*SECOND, request_timeout_cap_seconds=5,
+                scope="F5 only; fresh health/native brackets; failed attempts retained; no classifier relaxation")
+
+
 class Metrics:
     """Live generation-bound endpoints, never inferred from periodic tail samples."""
-    def __init__(self, lab, run, helper, path, resource_sampler=None):
+    def __init__(self, lab, run, helper, path, resource_sampler=None, metric_acquisition=None):
         self.lab, self.run, self.helper = lab, run, helper
         self.path = path; self.lock = threading.Lock()
         self.stopped = threading.Event(); self.failures = []
@@ -997,6 +1223,10 @@ class Metrics:
         self.endpoints = []
         self.started = False
         self.resource_sampler = resource_sampler
+        need(metric_acquisition is None or resource_sampler is not None
+             and metric_acquisition == formal_metric_acquisition({"cell": "F5"}),
+             "FORMAL_METRIC_ACQUISITION_POLICY")
+        self.metric_acquisition = None if metric_acquisition is None else dict(metric_acquisition)
         self.netns = os.stat("/proc/self/ns/net")
         self.last_disk_ns = None
         self.driver_handle = None
@@ -1030,52 +1260,156 @@ class Metrics:
             token = (self.run.path / "validators" / validator["operator_id"] / "metrics-token").read_text()
             result["metrics"] = self.lab.request(validator["api_address"],
                                                 {"operation": "get_metrics"}, token=token, timeout=5)
-            result["health"] = self.lab.request(validator["api_address"], {"operation": "get_health"}, timeout=5)
-            if self.resource_sampler is not None:
-                expected_chain = read(self.run.path / "engine-genesis.json", 64*1024**2)["chain_id"]
-                expected_node = validator.get("engine_node_id")
-                need(type(expected_chain) is str and type(expected_node) is str
-                    and re.fullmatch(r"[0-9a-f]{40}", expected_node), "NATIVE_QUEUE_EXPECTED_IDENTITY")
-                def status():
-                    started = time.monotonic_ns()
-                    value = self.helper.rpc(validator["engine_rpc"], "status", {}, timeout=5)
-                    finished = time.monotonic_ns()
-                    info, sync = value.get("node_info"), value.get("sync_info")
-                    need(type(info) is dict and type(sync) is dict and info.get("id") == expected_node
-                        and info.get("network") == expected_chain and sync.get("catching_up") is False,
-                        "NATIVE_QUEUE_RESPONSE_IDENTITY")
-                    height, block_hash = sync.get("latest_block_height"), sync.get("latest_block_hash")
-                    need(type(height) is str and re.fullmatch(r"0|[1-9][0-9]{0,18}",height)
-                        and int(height) <= 2**64-1 and type(block_hash) is str
-                        and (re.fullmatch(r"[0-9A-Fa-f]{64}",block_hash) or int(height) == 0 and block_hash == ""),
-                        "NATIVE_QUEUE_RESPONSE_HEIGHT")
-                    return dict(started_ns=started, finished_ns=finished, height=int(height),
-                        block_hash=block_hash.upper(), node_id=info["id"], chain_id=info["network"])
-                before = status()
-                pool_started = time.monotonic_ns()
-                pool = self.helper.rpc(validator["engine_rpc"], "num_unconfirmed_txs", {}, timeout=5)
-                pool_finished = time.monotonic_ns()
-                count = pool.get("n_txs")
-                need(type(count) is str and re.fullmatch(r"[0-9]{1,7}", count)
-                     and integer(int(count), 0, 1000000), "NATIVE_MEMPOOL_CENSUS_BOUND")
-                result["native_mempool"] = dict(state="AVAILABLE", count=int(count))
-                after = status()
-                # Count remains an actual non-atomic RPC observation if a
-                # checkpoint intervenes. Only unchanged native response
-                # identity/height/hash plus aligned health height yields an
-                # epoch bracket; no aliasability/continuous queue claim.
-                aligned = (before["height"] == after["height"] == result["health"].get("height")
-                    and before["block_hash"] == after["block_hash"])
-                result["native_mempool"] = dict(state="AVAILABLE", count=int(count),
-                    height_bracket=dict(before=before["height"], after=after["height"]) if aligned else None,
-                    acquisition=dict(started_ns=pool_started, finished_ns=pool_finished,
-                        before=before, after=after, response_semantics="non-atomic count bracketed by native status RPCs"))
+            if self.metric_acquisition is not None:
+                self.stable_native_mempool(validator, result, identities)
+            else:
+                result["health"] = self.lab.request(validator["api_address"], {"operation": "get_health"}, timeout=5)
+                if self.resource_sampler is not None:
+                    expected_chain = read(self.run.path / "engine-genesis.json", 64*1024**2)["chain_id"]
+                    expected_node = validator.get("engine_node_id")
+                    need(type(expected_chain) is str and type(expected_node) is str
+                        and re.fullmatch(r"[0-9a-f]{40}", expected_node), "NATIVE_QUEUE_EXPECTED_IDENTITY")
+                    def status():
+                        started = time.monotonic_ns()
+                        value = self.helper.rpc(validator["engine_rpc"], "status", {}, timeout=5)
+                        finished = time.monotonic_ns()
+                        info, sync = value.get("node_info"), value.get("sync_info")
+                        need(type(info) is dict and type(sync) is dict and info.get("id") == expected_node
+                            and info.get("network") == expected_chain and sync.get("catching_up") is False,
+                            "NATIVE_QUEUE_RESPONSE_IDENTITY")
+                        height, block_hash = sync.get("latest_block_height"), sync.get("latest_block_hash")
+                        need(type(height) is str and re.fullmatch(r"0|[1-9][0-9]{0,18}",height)
+                            and int(height) <= 2**64-1 and type(block_hash) is str
+                            and (re.fullmatch(r"[0-9A-Fa-f]{64}",block_hash) or int(height) == 0 and block_hash == ""),
+                            "NATIVE_QUEUE_RESPONSE_HEIGHT")
+                        return dict(started_ns=started, finished_ns=finished, height=int(height),
+                            block_hash=block_hash.upper(), node_id=info["id"], chain_id=info["network"])
+                    before = status()
+                    pool_started = time.monotonic_ns()
+                    pool = self.helper.rpc(validator["engine_rpc"], "num_unconfirmed_txs", {}, timeout=5)
+                    pool_finished = time.monotonic_ns()
+                    count = pool.get("n_txs")
+                    need(type(count) is str and re.fullmatch(r"[0-9]{1,7}", count)
+                         and integer(int(count), 0, 1000000), "NATIVE_MEMPOOL_CENSUS_BOUND")
+                    result["native_mempool"] = dict(state="AVAILABLE", count=int(count))
+                    after = status()
+                    # Count remains an actual non-atomic RPC observation if a
+                    # checkpoint intervenes. Only unchanged native response
+                    # identity/height/hash plus aligned health height yields an
+                    # epoch bracket; no aliasability/continuous queue claim.
+                    aligned = (before["height"] == after["height"] == result["health"].get("height")
+                        and before["block_hash"] == after["block_hash"])
+                    result["native_mempool"] = dict(state="AVAILABLE", count=int(count),
+                        height_bracket=dict(before=before["height"], after=after["height"]) if aligned else None,
+                        acquisition=dict(started_ns=pool_started, finished_ns=pool_finished,
+                            before=before, after=after, response_semantics="non-atomic count bracketed by native status RPCs"))
         except (OSError, ValueError, self.lab.LabError):
             result["errors"].append("METRIC_ENDPOINT_UNAVAILABLE")
         if not all(self.run.check_process(row) for row in identities):
             result["errors"].append("GENERATION_CHANGED")
         result["finished_ns"] = time.monotonic_ns()
         return result
+
+    def stable_native_mempool(self, validator, result, identities):
+        policy = self.metric_acquisition
+        started = time.monotonic_ns()
+        deadline = started + policy["total_budget_ns"]
+        retained = dict(policy=dict(policy), started_ns=started, finished_ns=None,
+                        outcome="UNKNOWN", attempts=[])
+        result["native_mempool_attempts"] = retained
+        expected_chain = read(self.run.path / "engine-genesis.json", 64*1024**2)["chain_id"]
+        expected_node = validator.get("engine_node_id")
+        need(type(expected_chain) is str and type(expected_node) is str
+             and re.fullmatch(r"[0-9a-f]{40}", expected_node), "NATIVE_QUEUE_EXPECTED_IDENTITY")
+
+        def timeout():
+            remaining = (deadline-time.monotonic_ns())/SECOND
+            if remaining <= 0:
+                raise TimeoutError()
+            return min(policy["request_timeout_cap_seconds"], remaining)
+
+        def health():
+            lower = time.monotonic_ns()
+            value = self.lab.request(validator["api_address"], {"operation": "get_health"}, timeout=timeout())
+            return dict(started_ns=lower, finished_ns=time.monotonic_ns(), response=value)
+
+        def status():
+            lower = time.monotonic_ns()
+            value = self.helper.rpc(validator["engine_rpc"], "status", {}, timeout=timeout())
+            upper = time.monotonic_ns()
+            info, sync = value.get("node_info"), value.get("sync_info")
+            need(type(info) is dict and type(sync) is dict and info.get("id") == expected_node
+                 and info.get("network") == expected_chain and sync.get("catching_up") is False,
+                 "NATIVE_QUEUE_RESPONSE_IDENTITY")
+            height, block_hash = sync.get("latest_block_height"), sync.get("latest_block_hash")
+            need(type(height) is str and re.fullmatch(r"0|[1-9][0-9]{0,18}", height)
+                 and int(height) <= 2**64-1 and type(block_hash) is str
+                 and (re.fullmatch(r"[0-9A-Fa-f]{64}", block_hash) or int(height) == 0 and block_hash == ""),
+                 "NATIVE_QUEUE_RESPONSE_HEIGHT")
+            return dict(started_ns=lower, finished_ns=upper, height=int(height),
+                        block_hash=block_hash.upper(), node_id=info["id"], chain_id=info["network"])
+
+        for index in range(policy["max_attempts"]):
+            if time.monotonic_ns() >= deadline:
+                retained["outcome"] = "DEADLINE_EXHAUSTED"; break
+            if not all(self.run.check_process(row) for row in identities):
+                retained["outcome"] = "GENERATION_CHANGED"; break
+            attempt = dict(index=index, started_ns=time.monotonic_ns(), finished_ns=None,
+                           outcome="UNKNOWN", health_before=None, before=None, count=None,
+                           after=None, health_after=None)
+            retained["attempts"].append(attempt)
+            try:
+                attempt["health_before"] = health()
+                result["health"] = attempt["health_before"]["response"]
+                attempt["before"] = status()
+                lower = time.monotonic_ns()
+                value = self.helper.rpc(validator["engine_rpc"], "num_unconfirmed_txs", {}, timeout=timeout())
+                upper = time.monotonic_ns()
+                count = value.get("n_txs")
+                need(type(count) is str and re.fullmatch(r"[0-9]{1,7}", count)
+                     and integer(int(count), 0, 1000000), "NATIVE_MEMPOOL_CENSUS_BOUND")
+                attempt["count"] = dict(started_ns=lower, finished_ns=upper, count=int(count))
+                # A completed count remains actual even if a later endpoint fails.
+                result["native_mempool"] = dict(state="AVAILABLE", count=int(count))
+                attempt["after"] = status()
+                attempt["health_after"] = health()
+                result["health"] = attempt["health_after"]["response"]
+                before, after = attempt["before"], attempt["after"]
+                height_before = attempt["health_before"]["response"].get("height")
+                height_after = attempt["health_after"]["response"].get("height")
+                within_deadline = time.monotonic_ns() <= deadline
+                aligned = (type(height_before) is int and type(height_after) is int
+                    and before["height"] == after["height"] == height_before == height_after
+                    and before["block_hash"] == after["block_hash"]
+                    and within_deadline)
+                result["native_mempool"] = dict(state="AVAILABLE", count=int(count),
+                    height_bracket=dict(before=before["height"], after=after["height"]) if aligned else None,
+                    acquisition=dict(started_ns=lower, finished_ns=upper, before=before, after=after,
+                        response_semantics="non-atomic count bracketed by native status RPCs"))
+                attempt["outcome"] = ("ALIGNED" if aligned else "HEIGHT_OR_HASH_UNALIGNED"
+                    if within_deadline else "DEADLINE_EXHAUSTED")
+                retained["outcome"] = attempt["outcome"]
+                if aligned:
+                    break
+            except Refused as error:
+                # Preserve invalid observations without exposing arbitrary text.
+                codes = {"NATIVE_QUEUE_RESPONSE_IDENTITY", "NATIVE_QUEUE_RESPONSE_HEIGHT",
+                         "NATIVE_MEMPOOL_CENSUS_BOUND"}
+                attempt["failure_code"] = error.args[0] if len(error.args) == 1 and error.args[0] in codes else "UNKNOWN"
+                attempt["outcome"] = "INVALID_RESPONSE"
+                retained["outcome"] = attempt["outcome"]
+                result["native_mempool"] = dict(state="UNKNOWN", count=None)
+                result["errors"].append("METRIC_ENDPOINT_UNAVAILABLE")
+                break
+            except (OSError, ValueError, self.lab.LabError):
+                attempt["outcome"] = "DEADLINE_EXHAUSTED" if time.monotonic_ns() >= deadline else "ENDPOINT_UNAVAILABLE"
+                retained["outcome"] = attempt["outcome"]
+                result["errors"].append("METRIC_ENDPOINT_UNAVAILABLE")
+                break  # Retry only completed unaligned observations, never errors.
+            finally:
+                attempt["finished_ns"] = time.monotonic_ns()
+                retained["finished_ns"] = attempt["finished_ns"]
+        retained["finished_ns"] = time.monotonic_ns()
 
     def capture(self, phase):
         with self.lock:
@@ -2451,7 +2785,8 @@ def worker(args):
             result["n02_duplicate_history"]=dict(status=pressure_state["duplicate_history_status"],
                 references=pressure_state["duplicate_history_references"],
                 direct_peer_offers=2,scope="PRECHECKPOINT_BEFORE_MALFORMED_SESSION",stopped_replay_references=pressure_state["duplicate_stopped_replay_references"])
-        metrics = Metrics(lab, run, helper, evidence / "metrics.jsonl", resource_sampler); metrics.start()
+        metrics = Metrics(lab, run, helper, evidence / "metrics.jsonl", resource_sampler,
+                          metric_acquisition=opportunity.get("formal_metric_acquisition")); metrics.start()
         handle = commands.launch("pipeline", [str(images[role]), "--plan", str(workload)],
             {"CEC_NSR_PREOFFER_READY": str(ready_path), "CEC_NSR_PREOFFER_RELEASE": str(release_path)})
         initial_driver = process_sample(handle[0].pid)

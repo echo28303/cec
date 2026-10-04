@@ -1123,4 +1123,111 @@ class RevisionTests(unittest.TestCase):
                 with fixture.mocks(),self.assertRaises(c.Refused): c.preflight(fixture.args)
 
 
+class MethodologyRevisionTests(unittest.TestCase):
+    """Block/origin checks after the separately tested frozen-source precondition."""
+    def case(self,root):
+        fixture=Fixture(root);context=fixture.context()
+        fixture.campaign["source"]["dirty_status_sha256"]=hashlib.sha256(b"").hexdigest()
+        fixture.campaign["offering"]["pressure_arrival_interval_ms"]=250
+        for index in range(16,20):
+            fixture.rows[index].update(count=480,arrival_interval_ms=250,offered_interval_ms=120000)
+            path=Path(fixture.campaign["runs"][index]["plan_path"]);fixture.write(path,fixture.rows[index])
+            fixture.campaign["runs"][index]["plan_sha256"]=c.digest(path)
+        decision=fixture.local/"synthetic-original-decision.json"
+        fixture.write(decision,dict(schema="cec-nsr-measured-discovery-decision-v4",
+            selected_intervals={},evidence=[],pressure_policy={}))
+        fixture.campaign["discovery_evidence"].append(dict(path=str(decision),sha256=c.digest(decision)))
+        fixture.seal();old=copy.deepcopy(fixture.campaign);original_plans=copy.deepcopy(fixture.rows)
+        old_sha=fixture.args.campaign_plan_sha256;state=fixture.local/"campaigns"/old_sha
+        state.parent.mkdir(mode=0o700);state.mkdir(mode=0o700)
+        parent=dict(campaign=old,campaign_sha256=old_sha,campaign_path=fixture.campaign_path,plans=original_plans,
+            local=fixture.local,state_path=state,completed_prefix=18,failed_index=19,
+            methodology_original_pins=[(fixture.campaign_path,old_sha)],
+            accounting=types.SimpleNamespace(public_pressure_experiment_accounting=lambda value:value))
+        ledger=dict(schema="cec-nsr-attempt-ledger-v1",maximum_initializer_attempts=64,historical_ledgers_reset=False,
+            allocation=dict(capacity_spendability=6,formal=24,repair=15),attempts=[dict(attempt_id=f"NSR-{n:02}") for n in range(1,51)])
+        evidence=dict(superseded_results=[])
+        for index in (17,18,19):
+            row,plan=old["runs"][index-1],original_plans[index-1];identity=f"NSR-{index+34:02}"
+            raw=fixture.result(index);raw.update(attempt_id=identity,campaign_plan_sha256=old_sha,
+                pressure_classification=dict(classification="NOT_ESTABLISHED" if index == 19 else "PRESSURE"))
+            raw["pressure_accounting"]=dict(status="PASS",mode=row["mode"],planned=480,
+                original_completed_unique=raw["completed_unique"],original_terminal_populations=raw["terminal_populations"])
+            result=Path(row["run_dir"])/"evidence/nsr/result.json";fixture.write(result,raw)
+            finish=state/f"run-{index:02}-result.json"
+            projection={key:raw[key] for key in ("status","attempt_id","completed_unique","cleanup",
+                "owned_survivors","privacy_status","verified_replay","counter_status")}
+            fixture.write(finish,dict(status="FAIL" if index == 19 else "PASS",exit_code=0,
+                failure_code="CAMPAIGN_PRESSURE_ARM_NOT_EVALUABLE" if index == 19 else None,
+                native_result_sha256=c.digest(result),native_result=projection))
+            evidence["superseded_results"].append(dict(index=index,attempt_id=identity,
+                native_result=dict(path=str(result),sha256=c.digest(result)),campaign_result=dict(path=str(finish),sha256=c.digest(finish))))
+            ledger["attempts"].append(dict(status="PASS",attempt_id=identity,stage="formal",cell="F5",mode=row["mode"],
+                repetition=row["repetition"],logical_id=plan["logical_id"],run_directory=row["run_dir"],
+                campaign_plan_sha256=old_sha,plan_sha256=row["plan_sha256"],source_head=old["source"]["head"],
+                artifact_build=old["native_artifact_build"],auxiliary_build=old["auxiliary_artifact_build"],
+                result_sha256=c.digest(result),allocation_bucket="formal",boot_id=BOOT,started_ns=1,finished_ns=2))
+        fixture.write(fixture.local/"attempts.json",ledger)
+        pin=dict(path=str(fixture.local/"repair-evidence.json"),sha256="d"*64)
+        fixture.campaign=copy.deepcopy(old);fixture.campaign["campaign_id"]="synthetic-whole-f5-revision"
+        fixture.campaign["revision"]=dict(parent_campaign_path=str(parent["campaign_path"]),parent_campaign_sha256=old_sha,
+            retained_prefix_count=16,failed_attempt_id="NSR-53",reason="NATIVE_MEMPOOL_BRACKET_ACQUISITION_REPAIR",
+            kind="F5_ACQUISITION_BLOCK_V1",repair_evidence=pin,superseded_attempt_ids=["NSR-51","NSR-52","NSR-53"])
+        evidence["fresh_suffix"]=[]
+        for index in range(17,25):
+            plan=fixture.rows[index-1];plan["logical_id"]="forward-"+plan["logical_id"]
+            if index <= 19:plan.update(methodology_replacement_for=f"NSR-{index+34:02}",methodology_repair_evidence=pin)
+            path=fixture.local/f"forward-plan-{index:02}.json";fixture.write(path,plan)
+            row=fixture.campaign["runs"][index-1];row.update(plan_path=str(path),plan_sha256=c.digest(path),run_dir=str(fixture.local/f"forward-run-{index:02}"))
+            evidence["fresh_suffix"].append(dict(index=index,run_directory=row["run_dir"],
+                plan={key:value for key,value in plan.items() if key != "methodology_repair_evidence"}))
+        fixture.campaign_path=fixture.local/"forward-campaign.json";fixture.seal()
+        # The unit below checks the revision block after a frozen-parent precondition.
+        # Keep the ordinary preflight above; synthetic authority has no sealed files.
+        context.update(campaign=fixture.campaign,campaign_path=fixture.campaign_path,
+            campaign_sha256=fixture.args.campaign_plan_sha256,plans=fixture.rows,
+            state_path=fixture.local/"campaigns"/fixture.args.campaign_plan_sha256)
+        return fixture,context,parent,evidence
+
+    def test_whole_f5_revision_retains_only_literal16_and_original_dual_outcomes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture,context,parent,evidence=self.case(Path(directory))
+            before=[Path(row["native_result"]["path"]).read_bytes() for row in evidence["superseded_results"]]
+            c.validate_structure(context["campaign"],nsr);c.validate_run_plans(context["campaign"],context["plans"],nsr)
+            with patch.object(c,"methodology_evidence",return_value=evidence):c.validate_methodology_revision(context,parent)
+            self.assertEqual(context["retained_prefix"],16);self.assertIs(context["parent_context"],parent)
+            self.assertEqual(before,[Path(row["native_result"]["path"]).read_bytes() for row in evidence["superseded_results"]])
+            self.assertEqual([row["mode"] for row in context["campaign"]["runs"][16:20]],list(c.MODES)+list(reversed(c.MODES)))
+            self.assertTrue(all(not c.sidecars(context,index)[1].exists() for index in range(1,17)))
+
+    def test_whole_f5_revision_refuses_arbitrary_prefix_workload_outcome_and_duplicate_consumption(self):
+        for fault in ("prefix","workload","reused-path","native-status","campaign-status","duplicate"):
+            with self.subTest(fault=fault),tempfile.TemporaryDirectory() as directory:
+                fixture,context,parent,evidence=self.case(Path(directory))
+                if fault == "prefix":context["campaign"]["runs"][0]["run_dir"]+="-changed"
+                if fault == "workload":context["plans"][20]["action_deadline_seconds"]+=1
+                if fault == "reused-path":context["campaign"]["runs"][16]["run_dir"]=parent["campaign"]["runs"][16]["run_dir"]
+                if fault in ("native-status","campaign-status"):
+                    pin=evidence["superseded_results"][-1]["native_result" if fault == "native-status" else "campaign_result"]
+                    value=nsr.read(pin["path"]);value["status"]="FAIL" if fault == "native-status" else "PASS"
+                    fixture.write(Path(pin["path"]),value);pin["sha256"]=c.digest(pin["path"])
+                if fault == "duplicate":
+                    ledger=nsr.read(fixture.local/"attempts.json")
+                    ledger["attempts"] += [dict(methodology_replacement_for="NSR-51",allocation_purpose="F5_ACQUISITION_BLOCK_V1")]*2
+                    fixture.write(fixture.local/"attempts.json",ledger)
+                with patch.object(c,"methodology_evidence",return_value=evidence),self.assertRaises(c.Refused):
+                    c.validate_methodology_revision(context,parent)
+
+    def test_methodology_normalization_preserves_default_plan_ledger_and_worker_guards(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source=(ROOT/"scripts/cec-nsr.py").read_text();base=Path(directory)/"base.py";base.write_text(source)
+            expected=c.methodology_harness_ast(base)
+            for name in ("validate_plan(plan)","worker(args)"):
+                mutated=Path(directory)/"changed.py";mutated.write_text(source.replace("def "+name+":","def "+name+":\n    pass",1))
+                self.assertNotEqual(c.methodology_harness_ast(mutated),expected)
+            mutated=Path(directory)/"changed.py";mutated.write_text(source.replace("def start(self, plan, identity, run):",
+                "def start(self, plan, identity, run):\n        pass",1))
+            with self.assertRaisesRegex(c.Refused,"F5_REPAIR_LEDGER_START_CHANGED"):c.methodology_harness_ast(mutated)
+
+
 if __name__ == "__main__": unittest.main()

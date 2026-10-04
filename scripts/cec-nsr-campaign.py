@@ -86,8 +86,21 @@ def validate_structure(value,nsr):
     for key in ("native_artifact_build","auxiliary_artifact_build","runner_sha256","executor_sha256"):
         need(type(value[key]) is str and HEX.fullmatch(value[key]),"EXACT_CAMPAIGN_HASH")
     revision = value["revision"]
-    need(revision is None or type(revision) is dict and set(revision) == {"parent_campaign_path","parent_campaign_sha256",
-        "retained_prefix_count","failed_attempt_id","reason"} and text(revision["parent_campaign_path"],4096)
+    revision_fields = {"parent_campaign_path","parent_campaign_sha256","retained_prefix_count","failed_attempt_id","reason"}
+    methodology = type(revision) is dict and revision.get("kind") == "F5_ACQUISITION_BLOCK_V1"
+    if methodology:
+        revision_fields |= {"kind","repair_evidence","superseded_attempt_ids"}
+        need(set(revision) == revision_fields,"CAMPAIGN_REVISION_SCHEMA")
+        exact(revision["repair_evidence"],{"path","sha256"},"F5_REPAIR_PIN_SCHEMA")
+        need(text(revision["repair_evidence"]["path"],4096) and Path(revision["repair_evidence"]["path"]).is_absolute()
+            and type(revision["repair_evidence"]["sha256"]) is str and HEX.fullmatch(revision["repair_evidence"]["sha256"]),
+            "F5_REPAIR_PIN_SCHEMA")
+        need(revision["retained_prefix_count"] == 16 and type(revision["retained_prefix_count"]) is int
+            and revision["failed_attempt_id"] == "NSR-53"
+            and revision["reason"] == "NATIVE_MEMPOOL_BRACKET_ACQUISITION_REPAIR"
+            and revision["superseded_attempt_ids"] == ["NSR-51","NSR-52","NSR-53"],"F5_REPAIR_REVISION_SCOPE")
+    need(revision is None or type(revision) is dict and set(revision) == revision_fields
+        and text(revision["parent_campaign_path"],4096)
         and Path(revision["parent_campaign_path"]).is_absolute() and type(revision["parent_campaign_sha256"]) is str
         and HEX.fullmatch(revision["parent_campaign_sha256"]) and nsr.integer(revision["retained_prefix_count"],0,23)
         and type(revision["failed_attempt_id"]) is str and re.fullmatch(r"NSR-\d{2}",revision["failed_attempt_id"])
@@ -154,12 +167,22 @@ def validate_structure(value,nsr):
 def validate_run_plans(value,plans,nsr):
     need(len(plans) == 24,"CAMPAIGN_RUN_PLAN_CENSUS")
     ids = set()
-    ignored = {"logical_id","mode","repetition","replacement_for","repair_reason"}
+    ignored = {"logical_id","mode","repetition","replacement_for","repair_reason",
+        "methodology_replacement_for","methodology_repair_evidence","allocation_purpose"}
     revision = value["revision"]
     for row,plan in zip(value["runs"],plans):
         nsr.validate_plan(plan)
         need(plan["stage"] == "formal" and all(plan[key] == row[key] for key in ("cell","mode","repetition")),"CAMPAIGN_FORMAL_SCOPE")
-        if revision is None or row["index"] > revision["retained_prefix_count"]+1:
+        methodology = type(revision) is dict and revision.get("kind") == "F5_ACQUISITION_BLOCK_V1"
+        need(methodology or not any(key in plan for key in ("methodology_replacement_for","methodology_repair_evidence")),
+             "F5_REPAIR_UNDECLARED_BLOCK")
+        if methodology:
+            expected = {"methodology_replacement_for": f"NSR-{row['index']+34:02}",
+                "methodology_repair_evidence":revision["repair_evidence"]}
+            need(plan.get("replacement_for") is None and plan.get("repair_reason") is None,"F5_REPAIR_LEGACY_REPLACEMENT")
+            need(all(plan.get(key) == item for key,item in expected.items()) if 17 <= row["index"] <= 19
+                else not any(key in plan for key in expected),"F5_REPAIR_PLAN_BINDING")
+        elif revision is None or row["index"] > revision["retained_prefix_count"]+1:
             need(plan.get("replacement_for") is None and plan.get("repair_reason") is None,"CAMPAIGN_UNDECLARED_REPLACEMENT")
         elif row["index"] == revision["retained_prefix_count"]+1:
             need(plan.get("replacement_for") == revision["failed_attempt_id"]
@@ -212,8 +235,13 @@ def verify_seal(context):
         need(digest(private_file(row["plan_path"],context["local"])) == row["plan_sha256"],"CAMPAIGN_RUN_PLAN_CHANGED")
     parent = context.get("parent_context")
     if parent is not None:
-        verify_seal(parent)
-        parent["completed_prefix"] = completed_prefix(parent,allow_failed_next=True)
+        if value["revision"].get("kind") == "F5_ACQUISITION_BLOCK_V1":
+            need(all(digest(path) == sha for path,sha in parent["methodology_original_pins"]),
+                 "F5_REPAIR_PARENT_BYTES_CHANGED")
+            parent["completed_prefix"] = parent["frozen_executor"].completed_prefix(parent,allow_failed_next=True)
+        else:
+            verify_seal(parent)
+            parent["completed_prefix"] = completed_prefix(parent,allow_failed_next=True)
         validate_revision(context,parent)
 
 
@@ -537,6 +565,10 @@ def discovery_evidence_authority(decision, candidate, nsr, context=None):
     for sha,size in objects:
         objects[(sha,size)] = store.verify(sha,size)
     allowed_functions = {"discovery_evidence_authority", "discovery_row", "discovery_decision", "verify_pressure_selection"}
+    methodology = type(candidate.get("revision")) is dict and candidate["revision"].get("kind") == "F5_ACQUISITION_BLOCK_V1"
+    if methodology:
+        allowed_functions |= {"validate_structure","validate_run_plans","verify_seal","validate_revision","preflight",
+            "methodology_evidence","frozen_methodology_parent","validate_methodology_revision","methodology_harness_ast"}
     def execution_ast(item, ignored=allowed_functions, ignore_ast_import=True):
         need(item["bytes"] <= 1024**2, "DISCOVERY_BRIDGE_AUDIT_SOURCE_BOUND")
         tree = ast.parse(objects[(item["sha256"],item["bytes"])].read_bytes())
@@ -549,9 +581,14 @@ def discovery_evidence_authority(decision, candidate, nsr, context=None):
                      and node.names[0].name == "ast" and node.names[0].asname is None)]
     need(execution_ast(old_audit["nsr_campaign"]) == execution_ast(final_audit["nsr_campaign"]),
          "DISCOVERY_BRIDGE_EXECUTION_CHANGED")
-    need(execution_ast(old_aux["nsr_harness"], {"require_formal_quiet"}, False)
-         == execution_ast(final_aux["nsr_harness"], {"require_formal_quiet"}, False),
-         "DISCOVERY_BRIDGE_HARNESS_EXECUTION_CHANGED")
+    if methodology:
+        need(methodology_harness_ast(objects[(old_aux["nsr_harness"]["sha256"],old_aux["nsr_harness"]["bytes"])])
+            == methodology_harness_ast(objects[(final_aux["nsr_harness"]["sha256"],final_aux["nsr_harness"]["bytes"])]),
+            "DISCOVERY_BRIDGE_HARNESS_EXECUTION_CHANGED")
+    else:
+        need(execution_ast(old_aux["nsr_harness"], {"require_formal_quiet"}, False)
+             == execution_ast(final_aux["nsr_harness"], {"require_formal_quiet"}, False),
+             "DISCOVERY_BRIDGE_HARNESS_EXECUTION_CHANGED")
     need(all(digest(path) == sha for path,sha in pins), "DISCOVERY_PIN_BYTES_CHANGED")
     evidence_candidate = dict(candidate, source=old, native_artifact_build=authority["artifact_builds"]["native"],
         auxiliary_artifact_build=authority["artifact_builds"]["auxiliary"])
@@ -850,7 +887,349 @@ def completed_prefix(context,allow_failed_next=False):
     return prefix
 
 
+def methodology_harness_ast(path):
+    """Remove only the declared F5 instrumentation and allocation seams."""
+    need(path.stat().st_size <= 1024**2,"F5_REPAIR_HARNESS_SOURCE_BOUND")
+    tree = ast.parse(path.read_bytes())
+    def dump(node): return ast.dump(node,include_attributes=False)
+    def statements(source): return [dump(node) for node in ast.parse(source).body]
+    init_extra = statements('''need(metric_acquisition is None or resource_sampler is not None
+    and metric_acquisition == formal_metric_acquisition({"cell": "F5"}), "FORMAL_METRIC_ACQUISITION_POLICY")
+self.metric_acquisition = None if metric_acquisition is None else dict(metric_acquisition)''')
+    preflight_extra = statements('''if plan["cell"] == "F5":
+    observed["formal_metric_acquisition"] = formal_metric_acquisition(plan)
+if "methodology_replacement_for" in plan:
+    ledger = read(local/"attempts.json")
+    observed["formal_methodology"] = formal_methodology_allocation(plan,
+        dict(plan_sha256=sha(Path(args.plan)),campaign_plan_sha256=campaign),run,ledger["attempts"],local,
+        prospective=getattr(args,"methodology_future_only",False))''')
+    acquisition_test = dump(ast.parse("self.metric_acquisition is not None",mode="eval").body)
+    acquisition_body = statements("self.stable_native_mempool(validator, result, identities)")
+    keyword_value = dump(ast.parse('opportunity.get("formal_metric_acquisition")',mode="eval").body)
+    class OrdinaryBranch(ast.NodeTransformer):
+        def visit_If(self,node):
+            if dump(node.test) == acquisition_test:
+                need([dump(item) for item in node.body] == acquisition_body and node.orelse,
+                     "F5_REPAIR_METRICS_BRANCH_CHANGED")
+                return node.orelse
+            return self.generic_visit(node)
+    class Constructor(ast.NodeTransformer):
+        def visit_Call(self,node):
+            if isinstance(node.func,ast.Name) and node.func.id == "Metrics":
+                for keyword in node.keywords:
+                    if keyword.arg == "metric_acquisition":
+                        need(len(node.args) == 5 and dump(keyword.value) == keyword_value,
+                             "F5_REPAIR_WORKER_CONSTRUCTOR_CHANGED")
+                node.keywords = [keyword for keyword in node.keywords if keyword.arg != "metric_acquisition"]
+            return self.generic_visit(node)
+    # Exact added statement AST hashes from the reviewed acquisition/allocation
+    # candidate; changing any original guard leaves the AST comparison unequal.
+    additions = {'validate_plan': ['4872c1bf7c2d9d44e8b51f8f2047da530ba36f6f76fe18dbda33946b8ff4de7e', '86fe334936f46c59a26e789f18ba924c9f224174d1e403f7d5868cff6cd01391'], 'Ledger.start': ['21f85ae5f727b0f8a0f20a679b672a2bb80a4a5bcb1096c1cd72dda84a49ad1d', 'bc00408292ab1a840952d27b52ba5f11bbeb5c215d1c682fc65765728cbc9e68', '3ba6ac51e9679ec27d5ec14d6b5badc5cedf67c3e00d83c57d0b2edff23888dc']}
+    def added(node,scope):
+        return hashlib.sha256(dump(node).encode()).hexdigest() in additions[scope]
+    excluded = {"require_formal_quiet","formal_metric_acquisition",
+        "read_formal_acquisition_reference","formal_methodology_allocation"}
+    result = []
+    for node in tree.body:
+        if isinstance(node,ast.FunctionDef) and node.name in excluded: continue
+        if isinstance(node,ast.FunctionDef) and node.name == "validate_plan":
+            node.body = [item for item in node.body if not added(item,"validate_plan")]
+            for item in node.body:
+                if isinstance(item,ast.Assign) and any(isinstance(t,ast.Name) and t.id == "optional" for t in item.targets):
+                    need(isinstance(item.value,ast.Set),"F5_REPAIR_PLAN_OPTIONAL_CHANGED")
+                    item.value.elts = [value for value in item.value.elts if not isinstance(value,ast.Constant)
+                        or value.value not in ("methodology_replacement_for","methodology_repair_evidence")]
+        if isinstance(node,ast.FunctionDef) and node.name == "preflight":
+            node.body = [item for item in node.body if dump(item) not in preflight_extra]
+        if isinstance(node,ast.FunctionDef) and node.name == "worker": node = Constructor().visit(node)
+        if isinstance(node,ast.ClassDef) and node.name == "Ledger":
+            for item in node.body:
+                if isinstance(item,ast.FunctionDef) and item.name == "start":
+                    need(len(item.body) == 1 and isinstance(item.body[0],ast.With),"F5_REPAIR_LEDGER_START_CHANGED")
+                    item.body[0].body = [statement for statement in item.body[0].body if not added(statement,"Ledger.start")]
+        if isinstance(node,ast.ClassDef) and node.name == "Metrics":
+            node.body = [item for item in node.body if not isinstance(item,ast.FunctionDef)
+                or item.name != "stable_native_mempool"]
+            for item in node.body:
+                if not isinstance(item,ast.FunctionDef): continue
+                if item.name == "__init__":
+                    if item.args.args[-1].arg == "metric_acquisition":
+                        need(isinstance(item.args.defaults[-1],ast.Constant) and item.args.defaults[-1].value is None,
+                             "F5_REPAIR_METRICS_CONSTRUCTOR_CHANGED")
+                        item.args.args.pop();item.args.defaults.pop()
+                    item.body = [statement for statement in item.body if dump(statement) not in init_extra]
+                if item.name == "one": OrdinaryBranch().visit(item)
+        result.append(dump(node))
+    return result
+
+
+def methodology_evidence(context):
+    """One prospectively pinned F5 acquisition repair, never a PASS retry rule."""
+    revision,value,nsr = context["campaign"]["revision"],context["campaign"],context["nsr"]
+    pins = []
+    def read_pin(pin):
+        exact(pin,{"path","sha256"},"F5_REPAIR_PIN_SCHEMA")
+        need(type(pin["sha256"]) is str and HEX.fullmatch(pin["sha256"]),"F5_REPAIR_PIN_HASH")
+        path = private_file(pin["path"],context["local"],maximum=4*1024**2)
+        need(digest(path) == pin["sha256"],"F5_REPAIR_PIN_CHANGED")
+        pins.append((path,pin["sha256"]))
+        return nsr.read(path,4*1024**2)
+    evidence = read_pin(revision["repair_evidence"])
+    exact(evidence,{"schema","parent_campaign_path","parent_campaign_sha256","superseded_results","diagnosis",
+        "qualification","original_build_manifests","final_build_manifests","acquisition_policy","allocation","fresh_suffix"},
+        "F5_REPAIR_EVIDENCE_SCHEMA")
+    need(evidence["schema"] == "cec-nsr-f5-acquisition-repair-evidence-v1"
+        and all(evidence[key] == revision[key] for key in ("parent_campaign_path","parent_campaign_sha256")),
+        "F5_REPAIR_PARENT_BINDING")
+    need(evidence["allocation"] == dict(bucket="capacity_spendability",purpose="F5_ACQUISITION_BLOCK_V1",
+        maximum_replacements=3,maximum_initializer_attempts=64,authorized_attempt_ids=["NSR-54","NSR-55","NSR-56"]),
+        "F5_REPAIR_ALLOCATION_SCOPE")
+    need(evidence["acquisition_policy"] == nsr.formal_metric_acquisition({"cell":"F5"}),"F5_REPAIR_POLICY_BINDING")
+    qualification = read_pin(evidence["qualification"])
+    exact(qualification,{"schema","status","source_pins","commands"},"F5_REPAIR_QUALIFICATION_SCHEMA")
+    sources = {name:value["source"]["source_manifest"][name] for name in
+        ("scripts/cec-nsr.py","scripts/cec-nsr-campaign.py","crates/cec-lab/tests/nsr_harness.py","crates/cec-lab/tests/nsr_campaign.py")}
+    need(qualification["schema"] == "cec-nsr-f5-acquisition-source-qualification-v1"
+        and qualification["status"] == "PASS" and qualification["source_pins"] == sources,
+        "F5_REPAIR_QUALIFICATION_BINDING")
+    commands = qualification["commands"]
+    need(type(commands) is list and 1 <= len(commands) <= 8,"F5_REPAIR_QUALIFICATION_COMMANDS")
+    observed = set()
+    repository = str(context["repository"])
+    for pin in commands:
+        command = read_pin(pin)
+        required = {"schema","status","exit_code","cancelled","timed_out","argv","cwd",
+            "source_before","source_after","stdout_sha256","stderr_sha256","elapsed_ns","test_summary"}
+        need(type(command) is dict and required <= set(command)
+            and command["schema"] == "cec-nsr-affected-command-result-v1" and command["status"] == "PASS"
+            and type(command["exit_code"]) is int and command["exit_code"] == 0
+            and command["cancelled"] is False and command["timed_out"] is False
+            and command["cwd"] == repository and command["source_before"] == command["source_after"] == sources
+            and type(command["elapsed_ns"]) is int and 0 < command["elapsed_ns"] <= 2**64-1
+            and all(type(command[key]) is str and HEX.fullmatch(command[key]) for key in ("stdout_sha256","stderr_sha256")),
+            "F5_REPAIR_QUALIFICATION_COMMANDS")
+        module_name = next((name for name in ("nsr_harness.py","nsr_campaign.py","nsr_export.py")
+            if command["argv"] == ["/usr/bin/python3","-B",str(Path(repository)/"crates/cec-lab/tests"/name)]),None)
+        summary = command["test_summary"]
+        need(module_name is not None and type(summary) is dict
+            and set(summary) == {"tests_run","status","failures","errors","skipped"}
+            and type(summary["tests_run"]) is int and 1 <= summary["tests_run"] <= 10000 and summary["status"] == "OK"
+            and all(type(summary[key]) is int and summary[key] == 0 for key in ("failures","errors","skipped")),
+            "F5_REPAIR_QUALIFICATION_COMMANDS")
+        observed.add(module_name)
+    need({"nsr_harness.py","nsr_campaign.py"} <= observed,"F5_REPAIR_QUALIFICATION_COMMANDS")
+    read_pin(evidence["diagnosis"])
+    rows = evidence["superseded_results"]
+    need(type(rows) is list and len(rows) == 3,"F5_REPAIR_SUPERSEDED_CENSUS")
+    for index,row in zip((17,18,19),rows):
+        exact(row,{"index","attempt_id","native_result","campaign_result"},"F5_REPAIR_SUPERSEDED_SCHEMA")
+        need(type(row["index"]) is int and row["index"] == index
+            and row["attempt_id"] == f"NSR-{index+34:02}","F5_REPAIR_SUPERSEDED_IDENTITY")
+        for key in ("native_result","campaign_result"): read_pin(row[key])
+    need(all(digest(path) == sha for path,sha in pins),"F5_REPAIR_PIN_CHANGED")
+    context["methodology_evidence_pins"] = pins
+    return evidence
+
+
+def frozen_methodology_parent(context):
+    """Authenticate the old family and its old observations with frozen code."""
+    nsr,revision,store = context["nsr"],context["campaign"]["revision"],context["store"]
+    evidence = methodology_evidence(context)
+    path = private_file(revision["parent_campaign_path"],context["local"])
+    need(digest(path) == revision["parent_campaign_sha256"],"F5_REPAIR_PARENT_BYTES_CHANGED")
+    old = nsr.read(path)
+    need(old.get("revision") is None,"F5_REPAIR_PARENT_ANCESTRY")
+    need(old["source"]["dirty_status_sha256"] == context["campaign"]["source"]["dirty_status_sha256"]
+        == hashlib.sha256(b"").hexdigest(),"F5_REPAIR_FROZEN_SOURCE")
+    families = {"runtime","auxiliary","audit","component","calibration","recovery"}
+    builds,pins = {},[(path,revision["parent_campaign_sha256"])]
+    for label,source in (("original",old["source"]),("final",context["campaign"]["source"])):
+        refs = evidence[label+"_build_manifests"]
+        need(type(refs) is dict and set(refs) == families,"F5_REPAIR_BUILD_FAMILIES")
+        builds[label] = {}
+        for family,pin in refs.items():
+            exact(pin,{"path","sha256"},"F5_REPAIR_PIN_SCHEMA")
+            image = private_file(pin["path"],maximum=4*1024**2)
+            need(image == store.root/"builds"/(pin["sha256"]+".json") and digest(image) == pin["sha256"],
+                 "F5_REPAIR_CANONICAL_BUILD")
+            build = nsr.read(image,4*1024**2)
+            exact(build,{"schema","roles","provenance"},"F5_REPAIR_BUILD_SCHEMA")
+            need(build["schema"] == "cec-artifact-build-v1" and build["provenance"].get("source_head") == source["head"]
+                and build["provenance"].get("dirty") is False
+                and build["provenance"].get("source_manifest") == source["source_manifest"],"F5_REPAIR_BUILD_SOURCE")
+            need(hashlib.sha256(nsr.encoded(build)).hexdigest() == pin["sha256"],"F5_REPAIR_CANONICAL_BUILD")
+            need(type(build["roles"]) is dict and 1 <= len(build["roles"]) <= 64,"F5_REPAIR_ROLE_CENSUS")
+            for role,item in build["roles"].items():
+                exact(item,{"sha256","bytes"},"F5_REPAIR_ROLE_SCHEMA")
+                need(type(item["sha256"]) is str and HEX.fullmatch(item["sha256"])
+                    and type(item["bytes"]) is int and item["bytes"] > 0,"F5_REPAIR_ROLE_SCHEMA")
+                store.verify(item["sha256"],item["bytes"])
+            builds[label][family] = build
+            pins.append((image,pin["sha256"]))
+    for family in families-{"auxiliary","audit"}:
+        need(builds["original"][family]["roles"] == builds["final"][family]["roles"],"F5_REPAIR_CORE_ROLE_CHANGED")
+    for family,allowed,relative in (("auxiliary","nsr_harness","scripts/cec-nsr.py"),
+            ("audit","nsr_campaign","scripts/cec-nsr-campaign.py")):
+        a,b = builds["original"][family]["roles"],builds["final"][family]["roles"]
+        need(set(a) == set(b) and allowed in a and all(a[key] == b[key] for key in a if key != allowed),
+             "F5_REPAIR_HELPER_ROLE_SCOPE")
+        for label in ("original","final"):
+            source = old["source"] if label == "original" else context["campaign"]["source"]
+            need(builds[label][family]["roles"][allowed]["sha256"] == source["source_manifest"][relative],
+                 "F5_REPAIR_HELPER_SOURCE")
+    for value,label in ((old,"original"),(context["campaign"],"final")):
+        for key,family in (("native","runtime"),("auxiliary","auxiliary")):
+            need(value[key+"_artifact_build"] == evidence[label+"_build_manifests"][family]["sha256"]
+                and value["artifact_roles"][key] == {name:row["sha256"] for name,row in builds[label][family]["roles"].items()},
+                 "F5_REPAIR_ARTIFACT_BINDING")
+    old_aux,old_audit = builds["original"]["auxiliary"]["roles"],builds["original"]["audit"]["roles"]
+    final_aux,final_audit = builds["final"]["auxiliary"]["roles"],builds["final"]["audit"]["roles"]
+    need(final_aux["nsr_harness"]["sha256"] == context["campaign"]["runner_sha256"] == digest(Path(nsr.__file__))
+        and final_audit["nsr_campaign"]["sha256"] == context["campaign"]["executor_sha256"] == digest(Path(__file__)),
+        "F5_REPAIR_CURRENT_HELPERS")
+    old_image = store.verify(old_aux["nsr_harness"]["sha256"],old_aux["nsr_harness"]["bytes"])
+    final_image = store.verify(final_aux["nsr_harness"]["sha256"],final_aux["nsr_harness"]["bytes"])
+    need(methodology_harness_ast(old_image) == methodology_harness_ast(final_image),"F5_REPAIR_HARNESS_APPLICABILITY")
+    excluded = {"discovery_evidence_authority","discovery_row","discovery_decision","verify_pressure_selection",
+        "validate_structure","validate_run_plans","verify_seal","validate_revision","preflight",
+        "methodology_evidence","frozen_methodology_parent","validate_methodology_revision","methodology_harness_ast"}
+    def campaign_ast(item):
+        need(item["bytes"] <= 1024**2,"F5_REPAIR_CAMPAIGN_SOURCE_BOUND")
+        tree = ast.parse(store.verify(item["sha256"],item["bytes"]).read_bytes())
+        return [ast.dump(node,include_attributes=False) for node in tree.body
+            if not (isinstance(node,ast.FunctionDef) and node.name in excluded)]
+    need(campaign_ast(old_audit["nsr_campaign"]) == campaign_ast(final_audit["nsr_campaign"]),
+         "F5_REPAIR_CAMPAIGN_APPLICABILITY")
+    frozen_nsr = load_module(store.verify(old_aux["nsr_harness"]["sha256"],old_aux["nsr_harness"]["bytes"]),"f5_original_nsr")
+    frozen_executor = load_module(store.verify(old_audit["nsr_campaign"]["sha256"],old_audit["nsr_campaign"]["bytes"]),"f5_original_campaign")
+    frozen_executor.validate_structure(old,frozen_nsr)
+    plans = []
+    for row in old["runs"]:
+        plan_path = private_file(row["plan_path"],context["local"])
+        need(digest(plan_path) == row["plan_sha256"],"F5_REPAIR_PARENT_PLAN_CHANGED")
+        plans.append(frozen_nsr.read(plan_path));pins.append((plan_path,row["plan_sha256"]))
+    frozen_executor.validate_run_plans(old,plans,frozen_nsr)
+    parent = dict(repository=context["repository"],local=context["local"],campaign_path=path,
+        campaign_sha256=revision["parent_campaign_sha256"],campaign=old,nsr=frozen_nsr,plans=plans,
+        state_path=context["local"]/"campaigns"/revision["parent_campaign_sha256"],frozen_executor=frozen_executor,
+        methodology_original_pins=pins,store=store)
+    frozen_executor.bind_accounting(parent)
+    parent["completed_prefix"] = frozen_executor.completed_prefix(parent,allow_failed_next=True)
+    need(parent["completed_prefix"] == 18 and parent.get("failed_index") == 19,"F5_REPAIR_PARENT_TERMINAL_PREFIX")
+    return parent
+
+
+def validate_methodology_revision(context,parent):
+    value,old,revision = context["campaign"],parent["campaign"],context["campaign"]["revision"]
+    evidence = methodology_evidence(context)
+    need(parent["completed_prefix"] == 18 and parent.get("failed_index") == 19 and revision["retained_prefix_count"] == 16,
+         "F5_REPAIR_PARENT_TERMINAL_PREFIX")
+    allowed = {"campaign_id","runs","revision","source","runner_sha256","executor_sha256",
+        "native_artifact_build","auxiliary_artifact_build","artifact_roles","discovery_evidence"}
+    need(all(value[key] == old[key] for key in FIELDS-allowed),"F5_REPAIR_FIXED_FAMILY_CHANGED")
+    old_sources,new_sources = old["source"]["source_manifest"],value["source"]["source_manifest"]
+    need(set(old_sources) == set(new_sources) and {key for key in old_sources if old_sources[key] != new_sources[key]}
+        <= {"scripts/cec-nsr.py","scripts/cec-nsr-campaign.py","crates/cec-lab/tests/nsr_harness.py","crates/cec-lab/tests/nsr_campaign.py"},
+        "F5_REPAIR_SOURCE_SCOPE")
+    prior_paths = {row[key] for row in old["runs"] for key in ("plan_path","run_dir")}
+    omitted = {"logical_id","methodology_replacement_for","methodology_repair_evidence","allocation_purpose"}
+    suffix = []
+    for index,(row,prior,plan,original) in enumerate(zip(value["runs"],old["runs"],context["plans"],parent["plans"]),1):
+        if index <= 16:
+            need(row == prior and plan == original,"F5_REPAIR_RETAINED_PREFIX_CHANGED")
+        else:
+            need(row["plan_path"] not in prior_paths and row["run_dir"] not in prior_paths
+                and all(row[key] == prior[key] for key in ("index","cell","mode","repetition")),"F5_REPAIR_FRESH_SUFFIX")
+            need({key:item for key,item in plan.items() if key not in omitted}
+                == {key:item for key,item in original.items() if key not in omitted},"F5_REPAIR_WORKLOAD_CHANGED")
+            suffix.append(dict(index=index,run_directory=row["run_dir"],
+                plan={key:item for key,item in plan.items() if key != "methodology_repair_evidence"}))
+    need(evidence["fresh_suffix"] == suffix,"F5_REPAIR_SUFFIX_AUTHORITY")
+    # The same original discoveries/declaration survive; only their separately
+    # source-bound decision derivative changes to the qualified final family.
+    def decision_refs(campaign):
+        refs,decisions = [],[]
+        for pin in campaign["discovery_evidence"]:
+            raw = context["nsr"].read(private_file(pin["path"],context["local"]))
+            need(digest(pin["path"]) == pin["sha256"],"F5_REPAIR_DISCOVERY_PIN_CHANGED")
+            if raw.get("schema") == "cec-nsr-measured-discovery-decision-v4": decisions.append(raw)
+            else: refs.append(pin)
+        need(len(decisions) == 1,"F5_REPAIR_DISCOVERY_DECISION")
+        return refs,decisions[0]
+    old_refs,old_decision = decision_refs(old);new_refs,new_decision = decision_refs(value)
+    need(old_refs == new_refs and all(old_decision[key] == new_decision[key]
+        for key in ("selected_intervals","evidence","pressure_policy")),"F5_REPAIR_DISCOVERY_CHANGED")
+    ledger = attempt_ledger(context)
+    need(ledger["allocation"]["capacity_spendability"] == 6 and ledger["allocation"]["formal"] == 24
+        and ledger["allocation"]["repair"] == 15,"F5_REPAIR_ALLOCATION_CHANGED")
+    used = [row for row in ledger["attempts"] if row.get("methodology_replacement_for") is not None
+        or row.get("allocation_purpose") == "F5_ACQUISITION_BLOCK_V1"]
+    need(len(used) <= 3 and len({row.get("methodology_replacement_for") for row in used}) == len(used),
+         "F5_REPAIR_DUPLICATE_CONSUMPTION")
+    for row in used:
+        identity = row.get("methodology_replacement_for")
+        need(identity in revision["superseded_attempt_ids"],"F5_REPAIR_FOREIGN_CONSUMPTION")
+        index = revision["superseded_attempt_ids"].index(identity)+17
+        target,plan = value["runs"][index-1],context["plans"][index-1]
+        expected = dict(attempt_id=f"NSR-{index+37:02}",allocation_bucket="capacity_spendability",
+            allocation_purpose="F5_ACQUISITION_BLOCK_V1",methodology_repair_evidence=revision["repair_evidence"],
+            campaign_plan_sha256=context["campaign_sha256"],plan_sha256=target["plan_sha256"],
+            run_directory=target["run_dir"],logical_id=plan["logical_id"],stage="formal",cell="F5",
+            mode=target["mode"],repetition=target["repetition"],source_head=value["source"]["head"],
+            artifact_build=value["native_artifact_build"],auxiliary_build=value["auxiliary_artifact_build"])
+        need(all(row.get(key) == item for key,item in expected.items()),"F5_REPAIR_FOREIGN_CONSUMPTION")
+    for item in evidence["superseded_results"]:
+        index,identity = item["index"],item["attempt_id"]
+        prior,plan = old["runs"][index-1],parent["plans"][index-1]
+        _,finish_path = sidecars(parent,index)
+        result_path = Path(prior["run_dir"])/"evidence/nsr/result.json"
+        need(item["campaign_result"] == dict(path=str(finish_path),sha256=digest(finish_path))
+            and item["native_result"] == dict(path=str(result_path),sha256=digest(result_path)),"F5_REPAIR_OUTCOME_PATH_BINDING")
+        raw,finish = context["nsr"].read(result_path),context["nsr"].read(finish_path)
+        expected = dict(status="PASS",attempt_id=identity,stage="formal",cell="F5",mode=prior["mode"],
+            repetition=prior["repetition"],logical_id=plan["logical_id"],run_directory=prior["run_dir"],
+            campaign_plan_sha256=parent["campaign_sha256"],plan_sha256=prior["plan_sha256"],
+            source_head=old["source"]["head"],artifact_build=old["native_artifact_build"],
+            auxiliary_build=old["auxiliary_artifact_build"],result_sha256=digest(result_path),allocation_bucket="formal",
+            boot_id=old["clock"]["boot_id"])
+        matches = [row for row in ledger["attempts"] if row.get("attempt_id") == identity]
+        need(len(matches) == 1 and all(matches[0].get(key) == item and type(matches[0].get(key)) is type(item)
+            for key,item in expected.items()) and type(matches[0].get("started_ns")) is int
+            and type(matches[0].get("finished_ns")) is int
+            and 0 < matches[0]["started_ns"] <= matches[0]["finished_ns"],"F5_REPAIR_ORIGINAL_ATTEMPT")
+        need(raw.get("status") == "PASS" and raw.get("attempt_id") == identity
+            and raw.get("campaign_plan_sha256") == parent["campaign_sha256"]
+            and finish.get("native_result_sha256") == digest(result_path)
+            and finish.get("native_result",{}).get("status") == "PASS", "F5_REPAIR_DUAL_OUTCOME")
+        native_expected = dict(schema="cec-nsr-native-result-v1",status="PASS",stage="formal",mode=prior["mode"],
+            logical_id=plan["logical_id"],population="PP",planned=plan["count"],formal_cell="F5",pressure_discovery=False,
+            plan_sha256=prior["plan_sha256"],source_head=old["source"]["head"],artifact_build=old["native_artifact_build"],
+            auxiliary_build=old["auxiliary_artifact_build"],cleanup="STOPPED",owned_survivors=0,privacy_status="PASS",
+            verified_replay="PASS",private_history_unchanged="PASS",counter_status="PASS",endpoints_complete=True)
+        need(all(raw.get(key) == item and type(raw.get(key)) is type(item) for key,item in native_expected.items())
+            and raw.get("value_checks",{}).get("status") == "PASS"
+            and finish["native_result"] == {key:raw[key] for key in ("status","attempt_id","completed_unique","cleanup",
+                "owned_survivors","privacy_status","verified_replay","counter_status")},"F5_REPAIR_DUAL_OUTCOME")
+        pressure = parent["accounting"].public_pressure_experiment_accounting(raw.get("pressure_accounting"))
+        need(pressure["status"] == "PASS" and pressure["mode"] == prior["mode"]
+            and pressure["planned"] == plan["count"] and pressure["original_completed_unique"] == raw["completed_unique"]
+            and pressure["original_terminal_populations"] == raw["terminal_populations"],"F5_REPAIR_ORIGINAL_ACCOUNTING")
+        timers = raw.get("timers")
+        need(type(timers) is list and len(timers) == 9 and all(timer == dict(timeout_commit="15000ms",
+            empty_interval="15000ms",mempool_recheck=True,native_block_bytes=33554432)
+            and type(timer.get("mempool_recheck")) is bool for timer in timers),"F5_REPAIR_ORIGINAL_TIMERS")
+        if index == 19:
+            need(finish.get("status") == "FAIL" and finish.get("failure_code") == "CAMPAIGN_PRESSURE_ARM_NOT_EVALUABLE"
+                and finish.get("exit_code") == 0 and raw.get("pressure_classification",{}).get("classification") == "NOT_ESTABLISHED",
+                "F5_REPAIR_ORIGINAL_CAMPAIGN_FAILURE")
+        else: need(finish.get("status") == "PASS","F5_REPAIR_ORIGINAL_PASS_CHANGED")
+    need(all(digest(path) == sha for path,sha in parent["methodology_original_pins"]),"F5_REPAIR_PARENT_BYTES_CHANGED")
+    context.update(retained_prefix=16,parent_context=parent)
+
+
 def validate_revision(context,parent):
+    if context["campaign"]["revision"].get("kind") == "F5_ACQUISITION_BLOCK_V1":
+        return validate_methodology_revision(context,parent)
     value,old = context["campaign"],parent["campaign"]; revision = value["revision"]
     family = FIELDS-{"campaign_id","runs","revision"}
     need(all(value[key] == old[key] for key in family),"CAMPAIGN_REVISION_FAMILY_CHANGED")
@@ -909,7 +1288,10 @@ def preflight(args,allow_completed=False,historical=False,ancestors=()):
         revision = value["revision"]
         parent_args = argparse.Namespace(repository=str(repository),campaign_plan=revision["parent_campaign_path"],
             campaign_plan_sha256=revision["parent_campaign_sha256"])
-        parent = preflight(parent_args,allow_completed=True,historical=True,ancestors=(*ancestors,args.campaign_plan_sha256))
+        if revision.get("kind") == "F5_ACQUISITION_BLOCK_V1":
+            parent = frozen_methodology_parent(context)
+        else:
+            parent = preflight(parent_args,allow_completed=True,historical=True,ancestors=(*ancestors,args.campaign_plan_sha256))
         validate_revision(context,parent)
     prefix = completed_prefix(context,allow_failed_next=historical) if allow_completed else context.get("retained_prefix",0)
     context["completed_prefix"] = prefix
@@ -918,13 +1300,18 @@ def preflight(args,allow_completed=False,historical=False,ancestors=()):
     ledger = attempt_ledger(context); pending = 24-prefix
     need(len(ledger["attempts"])+pending <= 64
         and all(sum(row.get("allocation_bucket") == bucket for row in ledger["attempts"])
-            +sum(("repair" if plan.get("replacement_for") else "formal") == bucket for plan in plans[prefix:])
-            <= ledger["allocation"][bucket] for bucket in ("formal","repair")),
+            +sum(("capacity_spendability" if plan.get("methodology_replacement_for") else
+                  "repair" if plan.get("replacement_for") else "formal") == bucket for plan in plans[prefix:])
+            <= ledger["allocation"][bucket] for bucket in ("formal","repair",*
+                (("capacity_spendability",) if any(plan.get("methodology_replacement_for") for plan in plans) else ()))),
         "CAMPAIGN_REMAINING_ATTEMPT_BUDGET")
     qualified = None
     for row in value["runs"]:
         if row["index"] <= prefix: continue
-        qualified = nsr.preflight(runner_args(context,row["index"]))
+        future_args = runner_args(context,row["index"])
+        if row["index"] > prefix+1 and plans[row["index"]-1].get("methodology_replacement_for"):
+            future_args.methodology_future_only = True
+        qualified = nsr.preflight(future_args)
         _,store,selected,auxiliary,lab,plan,run,_ = qualified
         need(plan == plans[row["index"]-1] and run == Path(row["run_dir"]),"CAMPAIGN_PREFLIGHT_READBACK")
         for family,build in (("native",selected),("auxiliary",auxiliary)):

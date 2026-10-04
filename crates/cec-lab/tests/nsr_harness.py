@@ -551,6 +551,325 @@ class FinalPlanAndMeasurement(unittest.TestCase):
             helper.rpc.assert_not_called()
 
 
+class FormalMethodologyAllocation(unittest.TestCase):
+    def fixture(self, root):
+        local=root/".local/nsr-v1"; local.mkdir(parents=True,mode=0o700)
+        def pin(name,value):
+            path=local/name;nsr.write(path,value)
+            return dict(path=str(path),sha256=nsr.sha(path))
+        sources={}
+        for relative in ("scripts/cec-nsr.py","scripts/cec-nsr-campaign.py",
+                "crates/cec-lab/tests/nsr_harness.py","crates/cec-lab/tests/nsr_campaign.py"):
+            target=root/relative; target.parent.mkdir(parents=True,exist_ok=True)
+            target.write_bytes((ROOT/relative).read_bytes());sources[relative]=nsr.sha(target)
+        rows=[]
+        for index in range(1,51):
+            bucket=("baseline_reliability" if index<=11 else "capacity_spendability" if index<=13
+                else "discovery" if index<=19 else "repair" if index<=34 else "formal")
+            stage={"baseline_reliability":"pilot","capacity_spendability":"capacity",
+                "discovery":"discovery","repair":"repair","formal":"formal"}[bucket]
+            rows.append(dict(attempt_id=f"NSR-{index:02}",stage=stage,cell="F1" if stage=="formal" else None,
+                allocation_bucket=bucket,status="PASS",run_directory=str(local/f"retained-{index}")))
+        old_runs=[dict(cell="F1",run_dir=str(local/f"old-{index}"),plan_sha256="a"*64) for index in range(1,25)]
+        for index in (17,18,19):old_runs[index-1]["cell"]="F5"
+        parent=pin("parent.json",dict(schema="cec-nsr-campaign-plan-v1",runs=old_runs))
+        superseded=[]
+        order=(("cec",1),("bft-control",1),("bft-control",2),("cec",2))
+        for offset,(mode,repetition) in enumerate(order[:3]):
+            index=17+offset; identity=f"NSR-{51+offset}"
+            native=pin(f"native-{index}.json",dict(schema="cec-nsr-native-result-v1",status="PASS",
+                attempt_id=identity,stage="formal",formal_cell="F5",mode=mode,population="PP",planned=480,
+                campaign_plan_sha256=parent["sha256"],plan_sha256="a"*64,cleanup="STOPPED",owned_survivors=0))
+            campaign=pin(f"campaign-{index}.json",dict(schema="cec-nsr-campaign-result-v1",
+                status="FAIL" if index==19 else "PASS",index=index,campaign_plan_sha256=parent["sha256"],
+                native_result_sha256=native["sha256"],finished_ns=1,
+                **({"failure_code":"CAMPAIGN_PRESSURE_ARM_NOT_EVALUABLE"} if index==19 else {})))
+            superseded.append(dict(index=index,attempt_id=identity,native_result=native,campaign_result=campaign))
+            rows.append(dict(attempt_id=identity,status="PASS",stage="formal",cell="F5",mode=mode,
+                repetition=repetition,campaign_plan_sha256=parent["sha256"],run_directory=old_runs[index-1]["run_dir"],
+                plan_sha256="a"*64,result_sha256=native["sha256"],finished_ns=1,allocation_bucket="formal"))
+        suffix=[]
+        for offset in range(8):
+            mode,repetition=(order[offset] if offset<4 else
+                (("bft-control",1),("cec",1),("cec",2),("bft-control",2))[offset-4])
+            declared=plan(stage="formal",population="PP" if offset<4 else "CHAIN",count=480 if offset<4 else 32,
+                arrival_interval_ms=250 if offset<4 else 1,offered_interval_ms=120000 if offset<4 else 32,
+                drain_seconds=240,cell="F5" if offset<4 else "F6",mode=mode,repetition=repetition,
+                logical_id=f"fresh-{offset}")
+            if offset<4:declared["post_query_deadline_seconds"]=240
+            if offset<3:declared["methodology_replacement_for"]=f"NSR-{51+offset}"
+            suffix.append(dict(index=17+offset,run_directory=str(local/f"fresh-{offset}"),plan=declared))
+        commands=[]
+        for name in ("nsr_harness.py","nsr_campaign.py"):
+            commands.append(pin(name+"-qualification-command.json",dict(schema="cec-nsr-affected-command-result-v1",
+                status="PASS",exit_code=0,cancelled=False,timed_out=False,
+                argv=["/usr/bin/python3","-B",str(root/"crates/cec-lab/tests"/name)],cwd=str(root),
+                source_before=sources,source_after=sources,stdout_sha256="d"*64,stderr_sha256="e"*64,
+                elapsed_ns=121*nsr.SECOND,declared_deadline_seconds=600,
+                test_summary=dict(tests_run=1,status="OK",failures=0,errors=0,skipped=0))))
+        qualification=pin("qualification.json",dict(schema="cec-nsr-f5-acquisition-source-qualification-v1",
+            status="PASS",source_pins=sources,commands=commands))
+        build_value=dict(schema="cec-artifact-build-v1",roles={},provenance={})
+        builds=root/".local/artifact-store/builds";builds.mkdir(parents=True)
+        build_path=builds/(nsr.hashlib.sha256(nsr.encoded(build_value)).hexdigest()+".json")
+        nsr.write(build_path,build_value)
+        build=dict(path=str(build_path),sha256=nsr.sha(build_path))
+        families={name:build for name in ("runtime","auxiliary","audit","component","calibration","recovery")}
+        authority=dict(schema="cec-nsr-f5-acquisition-repair-evidence-v1",parent_campaign_path=parent["path"],
+            parent_campaign_sha256=parent["sha256"],superseded_results=superseded,diagnosis=pin("diagnosis.json",dict(status="CONFIRMED")),
+            qualification=qualification,original_build_manifests=families,final_build_manifests=families,
+            acquisition_policy=nsr.formal_metric_acquisition({"cell":"F5"}),fresh_suffix=suffix,
+            allocation=dict(bucket="capacity_spendability",purpose="F5_ACQUISITION_BLOCK_V1",maximum_replacements=3,
+                maximum_initializer_attempts=64,authorized_attempt_ids=["NSR-54","NSR-55","NSR-56"]))
+        auth=pin("authority.json",authority)
+        value=dict(schema="cec-nsr-attempt-ledger-v1",maximum_initializer_attempts=64,historical_ledgers_reset=False,
+            allocation=dict(baseline_reliability=11,capacity_spendability=6,discovery=8,formal=24,repair=15),attempts=rows)
+        ledger_path=local/"attempts.json";nsr.write(ledger_path,value)
+        first={**suffix[0]["plan"],"methodology_repair_evidence":auth}
+        identity=dict(plan_sha256="b"*64,campaign_plan_sha256="c"*64)
+        return nsr.Ledger(ledger_path),first,identity,Path(suffix[0]["run_directory"]),rows,authority,pin
+
+    def test_exact_methodology_charges_capacity_and_preserves_53_prior_rows(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger,declared,identity,run,rows,authority,pin=self.fixture(Path(temporary))
+            self.assertEqual(nsr.validate_plan(declared),declared)
+            self.assertEqual(ledger.start(declared,identity,run),"NSR-54")
+            saved=nsr.read(ledger.path)
+            self.assertEqual(saved["attempts"][:53],rows)
+            self.assertEqual(saved["allocation"]["repair"],15)
+            self.assertEqual(saved["attempts"][-1]["allocation_bucket"],"capacity_spendability")
+            self.assertEqual(saved["attempts"][-1]["allocation_purpose"],"F5_ACQUISITION_BLOCK_V1")
+            self.assertEqual(saved["attempts"][-1]["methodology_replacement_for"],"NSR-51")
+            self.assertIsNone(saved["attempts"][-1]["replacement_for"])
+            self.assertEqual(len(nsr.discovery_attempt_lineage(saved["attempts"])),6)
+            before=ledger.path.read_bytes()
+            with self.assertRaisesRegex(nsr.Refused,"FORMAL_METHODOLOGY_FRESH_REPLACEMENT"):
+                ledger.start(declared,identity,run.with_name("other"))
+            self.assertEqual(ledger.path.read_bytes(),before)
+
+    def test_future_readonly_projection_never_authorizes_actual_early_append(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger,first,identity,run,rows,authority,pin=self.fixture(Path(temporary))
+            second={**authority["fresh_suffix"][1]["plan"],
+                    "methodology_repair_evidence":first["methodology_repair_evidence"]}
+            second_run=Path(authority["fresh_suffix"][1]["run_directory"])
+            before=ledger.path.read_bytes()
+            projected=nsr.formal_methodology_allocation(second,identity,second_run,rows,
+                ledger.path.parent,prospective=True)
+            self.assertEqual(projected["methodology_replacement_for"],"NSR-52")
+            self.assertEqual(ledger.path.read_bytes(),before)
+            with self.assertRaisesRegex(nsr.Refused,"FORMAL_METHODOLOGY_FRESH_REPLACEMENT"):
+                nsr.formal_methodology_allocation(second,identity,second_run,rows,ledger.path.parent)
+            with self.assertRaisesRegex(nsr.Refused,"FORMAL_METHODOLOGY_FRESH_REPLACEMENT"):
+                ledger.start(second,identity,second_run)
+            self.assertEqual(ledger.path.read_bytes(),before)
+            self.assertEqual(ledger.start(first,identity,run),"NSR-54")
+            self.assertEqual(ledger.start(second,identity,second_run),"NSR-55")
+
+    def test_legacy_pass_replacement_and_cross_scope_methodology_still_refuse(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            ledger,declared,identity,run,rows,authority,pin=self.fixture(Path(temporary))
+            legacy={key:item for key,item in declared.items() if not key.startswith("methodology_")}
+            legacy.update(replacement_for="NSR-51",repair_reason="LEGACY_TEST")
+            with self.assertRaisesRegex(nsr.Refused,"FAILED_REPLACEMENT_TARGET"):
+                ledger.start(legacy,identity,run)
+            for changes in (dict(methodology_replacement_for="NSR-50"),dict(cell="F4"),
+                    dict(replacement_for="NSR-51",repair_reason="LEGACY_TEST"),dict(methodology_repair_evidence=None)):
+                candidate={**declared,**changes}
+                if candidate["cell"]=="F4":
+                    # A coherent ordinary F4 declaration reaches the intended
+                    # methodology-scope guard, after query/bounds validation.
+                    candidate.pop("post_query_deadline_seconds")
+                    candidate.update(arrival_interval_ms=625,offered_interval_ms=300000)
+                with self.subTest(changes=changes),self.assertRaisesRegex(nsr.Refused,"FORMAL_METHODOLOGY_PLAN_SCOPE"):
+                    nsr.validate_plan(candidate)
+
+    def test_bad_authority_or_historical_outcome_never_consumes_ledger_slot(self):
+        for mutation in ("allocation","parent_status","sidecar_status","source_pin","F6_order",
+                "command_exit","command_selector","command_skip","missing_module","source_changed","build_alias",
+                "elapsed_zero","elapsed_boolean","elapsed_overflow"):
+            with self.subTest(mutation=mutation),tempfile.TemporaryDirectory() as temporary:
+                ledger,declared,identity,run,rows,authority,pin=self.fixture(Path(temporary))
+                if mutation=="allocation":authority["allocation"]["maximum_replacements"]=4
+                if mutation=="parent_status":
+                    value=nsr.read(ledger.path);value["attempts"][50]["status"]="FAIL";nsr.write(ledger.path,value,replace=True)
+                if mutation=="sidecar_status":
+                    authority["superseded_results"][2]["campaign_result"]=pin("wrong-sidecar.json",dict(status="PASS"))
+                if mutation=="source_pin":
+                    q=nsr.read(authority["qualification"]["path"]);q["source_pins"]["scripts/cec-nsr.py"]="0"*64
+                    authority["qualification"]=pin("wrong-qualification.json",q)
+                if mutation=="F6_order":authority["fresh_suffix"][4]["plan"]["mode"]="cec"
+                if mutation in ("command_exit","command_selector","command_skip","missing_module","source_changed",
+                        "elapsed_zero","elapsed_boolean","elapsed_overflow"):
+                    q=nsr.read(authority["qualification"]["path"])
+                    command=nsr.read(q["commands"][0]["path"])
+                    if mutation=="command_exit":command["exit_code"]=1
+                    if mutation=="elapsed_zero":command["elapsed_ns"]=0
+                    if mutation=="elapsed_boolean":command["elapsed_ns"]=True
+                    if mutation=="elapsed_overflow":command["elapsed_ns"]=2**64
+                    if mutation=="command_selector":command["argv"].append("FormalStableAcquisition")
+                    if mutation=="command_skip":command["test_summary"]["skipped"]=1
+                    if mutation=="source_changed":command["source_after"]={**command["source_after"],"scripts/cec-nsr.py":"0"*64}
+                    if mutation=="missing_module":q["commands"]=q["commands"][:1]
+                    else:q["commands"][0]=pin("wrong-command.json",command)
+                    authority["qualification"]=pin("wrong-command-qualification.json",q)
+                if mutation=="build_alias":
+                    original=next(iter(authority["final_build_manifests"].values()))
+                    authority["final_build_manifests"]["runtime"]=pin("build-alias.json",nsr.read(original["path"]))
+                declared["methodology_repair_evidence"]=pin("mutated-authority.json",authority)
+                before=ledger.path.read_bytes()
+                with self.assertRaises(nsr.Refused):ledger.start(declared,identity,run)
+                self.assertEqual(ledger.path.read_bytes(),before)
+
+
+class FormalStableAcquisition(unittest.TestCase):
+    def fixture(self, root, statuses, heights):
+        token = root / "validators/public-test/metrics-token"
+        token.parent.mkdir(parents=True)
+        token.write_text("disposable-test-token"); token.chmod(0o600)
+        (root / "engine-genesis.json").write_text(json.dumps({"chain_id": "public-test-chain"}))
+        def status(height):
+            return dict(node_info=dict(id="1"*40, network="public-test-chain"),
+                sync_info=dict(catching_up=False, latest_block_height=str(height), latest_block_hash=str(height)*64))
+        responses = []
+        for before, count, after in statuses:
+            responses.extend((status(before), {"n_txs":str(count)}, status(after)))
+        healths = iter(heights)
+        requests = []
+        def request(address, body, **kwargs):
+            requests.append((body["operation"], kwargs["timeout"]))
+            return {"height":next(healths)} if body["operation"] == "get_health" else {}
+        lab = types.SimpleNamespace(LabError=ValueError, request=request)
+        helper = types.SimpleNamespace(rpc=mock.Mock(side_effect=responses))
+        run = types.SimpleNamespace(path=root, check_process=lambda row: True)
+        metric = nsr.Metrics(lab, run, helper, root/"metrics.jsonl", resource_sampler=object(),
+            metric_acquisition=nsr.formal_metric_acquisition({"cell":"F5"}))
+        validator = dict(operator_id="public-test", api_address="127.0.0.1:9",
+                         engine_rpc="127.0.0.1:10", engine_node_id="1"*40)
+        records = [dict(operator="public-test", kind=kind, pid=os.getpid()) for kind in ("node","engine")]
+        return metric, validator, records, helper, requests
+
+    def test_f5_policy_is_explicit_and_other_cells_keep_one_shot_default(self):
+        for cell in (None, "F1", "F2", "F3", "F4", "F6"):
+            self.assertIsNone(nsr.formal_metric_acquisition({"cell":cell}))
+        policy = nsr.formal_metric_acquisition({"cell":"F5"})
+        self.assertEqual((policy["max_attempts"],policy["total_budget_ns"],policy["request_timeout_cap_seconds"]),
+                         (2,5*nsr.SECOND,5))
+        with mock.patch.object(nsr.Path, "read_text", return_value="public-test-boot"):
+            with self.assertRaisesRegex(nsr.Refused,"FORMAL_METRIC_ACQUISITION_POLICY"):
+                nsr.Metrics(None,None,None,Path("unused"),resource_sampler=object(),
+                    metric_acquisition={**policy,"max_attempts":3})
+
+    def test_f5_checkpoint_race_retains_first_and_selects_fresh_aligned_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            metric, validator, records, helper, requests = self.fixture(Path(directory),
+                [(7,63,8),(8,62,8)], [7,8,8,8])
+            row = metric.one(0,validator,records)
+            retained = row["native_mempool_attempts"]
+            self.assertEqual([a["outcome"] for a in retained["attempts"]],
+                             ["HEIGHT_OR_HASH_UNALIGNED","ALIGNED"])
+            self.assertEqual([a["count"]["count"] for a in retained["attempts"]],[63,62])
+            self.assertEqual(row["health"]["height"],8)
+            self.assertEqual(row["native_mempool"]["height_bracket"],{"before":8,"after":8})
+            self.assertEqual(row["native_mempool"]["count"],62)
+            self.assertEqual(helper.rpc.call_count,6)
+            self.assertEqual([r[0] for r in requests],["get_metrics"]+["get_health"]*4)
+            self.assertTrue(all(0<r[1]<=5 for r in requests))
+            attempts=retained["attempts"]
+            self.assertLessEqual(row["started_ns"],retained["started_ns"])
+            self.assertLessEqual(attempts[0]["finished_ns"],attempts[1]["started_ns"])
+            self.assertLessEqual(retained["finished_ns"],row["finished_ns"])
+            for attempt in attempts:
+                self.assertLessEqual(attempt["health_before"]["finished_ns"],attempt["before"]["started_ns"])
+                self.assertLessEqual(attempt["after"]["finished_ns"],attempt["health_after"]["started_ns"])
+
+    def test_f5_two_unaligned_attempts_leave_null_bracket_and_actual_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            metric, validator, records, helper, requests = self.fixture(Path(directory),
+                [(7,63,8),(8,62,9)], [7,8,8,9])
+            row=metric.one(0,validator,records)
+            self.assertIsNone(row["native_mempool"]["height_bracket"])
+            self.assertEqual(row["native_mempool"]["count"],62)
+            self.assertEqual(row["health"]["height"],9)
+            self.assertEqual(len(row["native_mempool_attempts"]["attempts"]),2)
+            self.assertEqual(row["native_mempool_attempts"]["outcome"],"HEIGHT_OR_HASH_UNALIGNED")
+            self.assertEqual(helper.rpc.call_count,6)
+
+    def test_f5_error_is_retained_and_never_retried_or_replaced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            metric, validator, records, helper, requests = self.fixture(Path(directory),[(7,63,7)],[7])
+            helper.rpc.side_effect=OSError("synthetic private failure must not be retained")
+            row=metric.one(0,validator,records)
+            self.assertEqual(row["native_mempool"],{"state":"UNKNOWN","count":None})
+            self.assertEqual(row["errors"],["METRIC_ENDPOINT_UNAVAILABLE"])
+            self.assertEqual(len(row["native_mempool_attempts"]["attempts"]),1)
+            self.assertEqual(row["native_mempool_attempts"]["outcome"],"ENDPOINT_UNAVAILABLE")
+            self.assertNotIn("synthetic private failure",json.dumps(row))
+            self.assertEqual(helper.rpc.call_count,1)
+
+    def test_f5_validation_refusal_retains_prior_race_and_refuses_incomplete_row(self):
+        for response, code, position in (({}, "NATIVE_QUEUE_RESPONSE_IDENTITY", 3),
+                ({"n_txs":"1000001"}, "NATIVE_MEMPOOL_CENSUS_BOUND", 4)):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as directory:
+                metric, validator, records, helper, requests=self.fixture(Path(directory),
+                    [(7,63,8),(8,62,8)],[7,8,8])
+                responses=list(helper.rpc.side_effect)
+                responses[position]=response
+                helper.rpc.side_effect=responses
+                row=metric.one(0,validator,records)
+                attempts=row["native_mempool_attempts"]["attempts"]
+                self.assertEqual([a["outcome"] for a in attempts],
+                    ["HEIGHT_OR_HASH_UNALIGNED","INVALID_RESPONSE"])
+                self.assertEqual(attempts[0]["count"]["count"],63)
+                self.assertEqual(attempts[1]["failure_code"],code)
+                self.assertEqual(row["native_mempool"],{"state":"UNKNOWN","count":None})
+                self.assertEqual(row["errors"],["METRIC_ENDPOINT_UNAVAILABLE"])
+                self.assertEqual(helper.rpc.call_count,position+1)
+
+    def test_f5_deadline_exhaustion_stops_before_next_rpc_and_retains_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            metric, validator, records, helper, requests=self.fixture(Path(directory),[(7,63,7)],[7])
+            responses=list(helper.rpc.side_effect); clock=[0]
+            def rpc(address,operation,params,**kwargs):
+                value=responses.pop(0)
+                if operation=="num_unconfirmed_txs":
+                    clock[0]=5*nsr.SECOND+1
+                return value
+            helper.rpc.side_effect=rpc
+            with mock.patch.object(nsr.time,"monotonic_ns",side_effect=lambda:clock[0]):
+                row=metric.one(0,validator,records)
+            retained=row["native_mempool_attempts"]
+            self.assertEqual(retained["outcome"],"DEADLINE_EXHAUSTED")
+            self.assertEqual(len(retained["attempts"]),1)
+            self.assertEqual(retained["attempts"][0]["count"]["count"],63)
+            self.assertNotIn("height_bracket",row["native_mempool"])
+            self.assertEqual(helper.rpc.call_count,2)
+            self.assertEqual(row["errors"],["METRIC_ENDPOINT_UNAVAILABLE"])
+
+
+    def test_f5_completed_aligned_responses_after_deadline_still_have_null_bracket(self):
+        with tempfile.TemporaryDirectory() as directory:
+            metric,validator,records,helper,requests=self.fixture(Path(directory),[(7,63,7)],[7,7])
+            original=metric.lab.request;clock=[0];health_calls=[0]
+            def request(address,body,**kwargs):
+                value=original(address,body,**kwargs)
+                if body["operation"]=="get_health":
+                    health_calls[0]+=1
+                    if health_calls[0]==2:clock[0]=5*nsr.SECOND+1
+                return value
+            metric.lab.request=request
+            with mock.patch.object(nsr.time,"monotonic_ns",side_effect=lambda:clock[0]):
+                row=metric.one(0,validator,records)
+            retained=row["native_mempool_attempts"]
+            self.assertEqual(retained["outcome"],"DEADLINE_EXHAUSTED")
+            self.assertEqual(len(retained["attempts"]),1)
+            self.assertIsNone(row["native_mempool"]["height_bracket"])
+            self.assertEqual(row["native_mempool"]["count"],63)
+            self.assertEqual(row["health"]["height"],7)
+            self.assertEqual(helper.rpc.call_count,3)
+
+
+
 class FinalInitializerAndGeneration(unittest.TestCase):
     def test_batch_observation_is_pp_capacity_or_repair_with_fixed_query_budget(self):
         candidate = plan(stage="capacity", population="PP", count=100,
