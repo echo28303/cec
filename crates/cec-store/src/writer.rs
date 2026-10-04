@@ -15,7 +15,7 @@ use cec_core::{
     protocol::{LocalState, Outcome, PaymentFacts},
     wire::{Phase, Reader},
 };
-use cec_crypto::{NativeCrypto, ProfileArtifacts, VerifiedPayment};
+use cec_crypto::{NativeCrypto, PaymentKind, ProfileArtifacts, VerifiedPayment};
 use cec_ledger::{CheckpointDelta, Ledger, Mode, PreparedCheckpoint};
 use ed25519_dalek::{Signer, SigningKey};
 use im::{OrdMap, OrdSet};
@@ -98,6 +98,8 @@ pub struct CheckpointRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriterStatus {
     pub reserve_count: u64,
+    pub recovery_count: u64,
+    pub recovery_budget: u64,
     pub reserve_budget: u64,
     pub signing_halted: bool,
     pub durable_sequence: u64,
@@ -105,6 +107,7 @@ pub struct WriterStatus {
     pub active_verifications: usize,
     pub queued_verifications: usize,
 }
+pub const MAX_RECOVERY_INTENTS: u64 = 2048;
 pub const PAYMENT_BACKLOG_SCHEMA: &str = "cec-local-payment-backlog-v2";
 pub const PAYMENT_BACKLOG_SCOPE: &str = "local_retained_cec_payments";
 pub const PAYMENT_BACKLOG_LIMIT: u64 = 64;
@@ -241,6 +244,7 @@ pub enum ArtifactKind {
     Payment,
     ReserveVote,
     PublishVote,
+    RecoverVote,
     ReservationCertificate,
     Receipt,
 }
@@ -321,6 +325,26 @@ impl std::ops::DerefMut for WriterGuard<'_> {
         &mut self.inner
     }
 }
+/// Reserved only for a durable resource halt, including the complete refused
+/// receipt twice (evidence row and authenticated event) plus bounded framing.
+fn journal_halt_headroom(ledger: &Ledger) -> Result<u64, StoreError> {
+    u64::try_from(ledger.descriptor().limits().max_frame_bytes)
+        .ok()
+        .and_then(|bytes| bytes.checked_mul(2))
+        .and_then(|bytes| bytes.checked_add(4096))
+        .ok_or(StoreError::Limit)
+}
+fn check_journal_configuration(
+    ledger: &Ledger,
+    resources: WriterResourceLimits,
+) -> Result<(), StoreError> {
+    if ledger.descriptor().recovery_enabled()
+        && journal_halt_headroom(ledger)? >= resources.max_journal_bytes
+    {
+        return Err(StoreError::Configuration);
+    }
+    Ok(())
+}
 fn facts(p: &VerifiedPayment) -> PaymentFacts {
     PaymentFacts {
         tx: *p.tx_id(),
@@ -340,6 +364,20 @@ fn evidence_record(event: &Event) -> Result<Record, StoreError> {
         value,
     ))
 }
+// Recover uses the existing meta family, avoiding a legacy database-layout
+// migration. Its key cannot collide with fixed metadata or journal event keys.
+fn recovery_vote_key(tx: Id) -> Vec<u8> {
+    let mut key = b"recovery_vote/".to_vec();
+    key.extend(tx);
+    key
+}
+fn vote_location(phase: Phase, tx: Id) -> (&'static str, Vec<u8>) {
+    match phase {
+        Phase::Reserve => ("reserve_votes", tx.to_vec()),
+        Phase::Publish => ("publish_votes", tx.to_vec()),
+        Phase::Recover => ("meta", recovery_vote_key(tx)),
+    }
+}
 fn intent_value(state: &State, phase: Phase, tx: Id) -> Vec<u8> {
     let mut b = vec![1, 0];
     b.extend(state.signer.to_le_bytes());
@@ -358,7 +396,7 @@ fn outbox_value(v: &PendingVote) -> Vec<u8> {
     b
 }
 fn counter_records(s: &State) -> Vec<Record> {
-    vec![
+    let mut records = vec![
         Record::new(
             "meta",
             b"reserve_count",
@@ -370,7 +408,15 @@ fn counter_records(s: &State) -> Vec<Record> {
             b"signing_halted",
             [u8::from(s.local.halted() || s.integrity_halt)],
         ),
-    ]
+    ];
+    if s.ledger.descriptor().recovery_enabled() {
+        records.push(Record::new(
+            "meta",
+            b"recovery_count",
+            s.local.recovery_count().to_le_bytes(),
+        ));
+    }
+    records
 }
 #[cfg(test)]
 fn ledger_records_reference(
@@ -539,8 +585,9 @@ fn ledger_records(
             if let Some(metrics) = metrics {
                 metrics.increment(Counter::LedgerKeysVisited);
             }
-            // An existing contradictory owner is retained by LocalState and
-            // cannot be replaced by the new public checkpoint spend owner.
+            // This effective owner may reindex after its whole old atomic
+            // payment is committed-invalidated. Original certificates, bytes
+            // and votes remain retained in the authenticated event history.
             if let Some(owner) = s.local.certified_owner().get(nf) {
                 out.push(Record::new("certified_owner", *nf, *owner));
             }
@@ -637,6 +684,9 @@ impl State {
             genesis.tree_size(),
             genesis.descriptor().roster(),
         )?;
+        if genesis.descriptor().recovery_enabled() {
+            local.enable_recovery(MAX_RECOVERY_INTENTS)?;
+        }
         let genesis_facts = genesis
             .genesis_entries()
             .iter()
@@ -675,24 +725,66 @@ impl State {
         }
         Ok(())
     }
+    /// Only pending indexes are traversed: they are bounded by admission limits.
+    /// Immutable intents, signatures and journal bytes remain untouched.
+    fn retire_obsolete_pending(&mut self) {
+        if !self.ledger.descriptor().recovery_enabled() {
+            return;
+        }
+        let unsigned = self
+            .unsigned_intents
+            .iter()
+            .filter(|(phase, tx)| !self.local.signing_permitted(*phase, *tx))
+            .copied()
+            .collect::<Vec<_>>();
+        let outbox = self
+            .pending_outbox
+            .iter()
+            .filter(|id| {
+                self.outbox
+                    .get(id)
+                    .is_none_or(|vote| !self.local.signing_permitted(vote.vote.phase, vote.vote.tx))
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        for key in unsigned {
+            self.unsigned_intents.remove(&key);
+        }
+        for id in outbox {
+            self.pending_outbox.remove(&id);
+        }
+        self.pending_intent_count = self.unsigned_intents.len() + self.pending_outbox.len();
+    }
     #[cfg(test)]
     fn assert_derived_indexes(&self) {
         let expected_unsigned = self
             .intents
             .iter()
-            .filter(|key| !self.votes.contains_key(key))
+            .filter(|key| {
+                !self.votes.contains_key(key)
+                    && (!self.ledger.descriptor().recovery_enabled()
+                        || self.local.signing_permitted(key.0, key.1))
+            })
             .copied()
             .collect::<OrdSet<_>>();
         let expected_pending = self
             .outbox
             .iter()
-            .filter(|(_, vote)| !vote.delivered)
+            .filter(|(_, vote)| {
+                !vote.delivered
+                    && (!self.ledger.descriptor().recovery_enabled()
+                        || self.local.signing_permitted(vote.vote.phase, vote.vote.tx))
+            })
             .map(|(id, _)| *id)
             .collect::<OrdSet<_>>();
         let expected_count = self
             .intents
             .iter()
-            .filter(|key| self.votes.get(key).is_none_or(|vote| !vote.delivered))
+            .filter(|key| {
+                self.votes.get(key).is_none_or(|vote| !vote.delivered)
+                    && (!self.ledger.descriptor().recovery_enabled()
+                        || self.local.signing_permitted(key.0, key.1))
+            })
             .count();
         assert_eq!(self.unsigned_intents, expected_unsigned);
         assert_eq!(self.pending_outbox, expected_pending);
@@ -720,7 +812,11 @@ impl State {
             Some(v)
         } else if matches!(
             event,
-            Event::Reserve(_) | Event::Publish { .. } | Event::Receipt(_) | Event::Stage { .. }
+            Event::Reserve(_)
+                | Event::Recover(_)
+                | Event::Publish { .. }
+                | Event::Receipt(_)
+                | Event::Stage { .. }
         ) {
             replay_validation = Validated::new(&self.ledger, crypto, event)?;
             Some(&replay_validation)
@@ -761,7 +857,15 @@ impl State {
                     self.add_intent((Phase::Reserve, tx))?;
                     records.push(Record::new("tx", tx, raw.clone()));
                     for nf in payment.nullifiers() {
-                        records.push(Record::new("reserve_history", *nf, tx));
+                        records.push(Record::new(
+                            "reserve_history",
+                            *nf,
+                            *self
+                                .local
+                                .reserve_history()
+                                .get(nf)
+                                .ok_or(StoreError::Integrity)?,
+                        ));
                     }
                     if !self.votes.contains_key(&(Phase::Reserve, tx)) {
                         records.push(Record::new(
@@ -773,6 +877,28 @@ impl State {
                     records.extend(counter_records(self));
                 }
                 outcome = Some(result);
+            }
+            Event::Recover(raw) => {
+                self.require_fast_path()?;
+                let payment = checked
+                    .and_then(|v| v.payment.as_ref())
+                    .ok_or(StoreError::Integrity)?;
+                let tx = *payment.tx_id();
+                let result = self.local.recover(facts(payment))?;
+                if matches!(result, Outcome::NewIntent | Outcome::ExistingIntent) {
+                    self.add_intent((Phase::Recover, tx))?;
+                    records.push(Record::new("tx", tx, raw.clone()));
+                    if !self.votes.contains_key(&(Phase::Recover, tx)) {
+                        records.push(Record::new(
+                            "meta",
+                            recovery_vote_key(tx),
+                            intent_value(self, Phase::Recover, tx),
+                        ));
+                    }
+                    records.extend(counter_records(self));
+                }
+                outcome = Some(result);
+                self.retire_obsolete_pending();
             }
             Event::Publish { payment, rc } => {
                 self.require_fast_path()?;
@@ -822,12 +948,25 @@ impl State {
                 // Learning availability/certification is not a request to emit a
                 // local publication signature. A later publish call writes its intent.
                 if !self.local.halted() && !self.integrity_halt {
-                    let result = self.local.publish(facts(p), reserve)?;
+                    let result = if self.ledger.descriptor().recovery_enabled() {
+                        let final_cert = checked
+                            .and_then(|v| v.final_certificate.as_ref())
+                            .ok_or(StoreError::Integrity)?;
+                        if p.kind() == PaymentKind::Recovery {
+                            self.local.learn_recovery(facts(p), final_cert)?
+                        } else {
+                            self.local.learn_final(facts(p), final_cert)?
+                        }
+                    } else {
+                        self.local.publish(facts(p), reserve)?
+                    };
                     if result == Outcome::SafetyHalt {
                         records.push(evidence_record(event)?);
                     } else {
                         for nf in p.nullifiers() {
-                            records.push(Record::new("certified_owner", *nf, tx));
+                            if let Some(owner) = self.local.certified_owner().get(nf) {
+                                records.push(Record::new("certified_owner", *nf, *owner));
+                            }
                         }
                     }
                     outcome = Some(result);
@@ -838,11 +977,15 @@ impl State {
                 records.extend(counter_records(self));
             }
             Event::Signed(raw) => {
+                // Replay validates this event at its original historical position.
+                // A later recovery/checkpoint only suppresses current delivery.
                 self.require_fast_path()?;
                 let vote = Vote::decode(raw)?;
                 if vote.signer != self.signer
                     || !self.intents.contains(&(vote.phase, vote.tx))
                     || self.votes.contains_key(&(vote.phase, vote.tx))
+                    || (self.ledger.descriptor().recovery_enabled()
+                        && !self.local.signing_permitted(vote.phase, vote.tx))
                 {
                     return Err(StoreError::Integrity);
                 }
@@ -855,12 +998,8 @@ impl State {
                     vote: vote.clone(),
                     delivered: false,
                 };
-                let cf = if vote.phase == Phase::Reserve {
-                    "reserve_votes"
-                } else {
-                    "publish_votes"
-                };
-                records.push(Record::new(cf, vote.tx, vote_value(self, &vote)));
+                let (cf, key) = vote_location(vote.phase, vote.tx);
+                records.push(Record::new(cf, key, vote_value(self, &vote)));
                 records.push(Record::new(
                     "outbox",
                     seq.to_be_bytes(),
@@ -873,7 +1012,7 @@ impl State {
             }
             Event::Delivered(id) => {
                 let v = self.outbox.get_mut(id).ok_or(StoreError::NotFound)?;
-                if !v.delivered {
+                if !v.delivered && self.pending_outbox.contains(id) {
                     self.pending_intent_count = self
                         .pending_intent_count
                         .checked_sub(1)
@@ -940,8 +1079,19 @@ impl State {
                 }
                 let previous = self.ledger.clone();
                 Arc::make_mut(&mut self.ledger).activate(&prepared)?;
-                self.local
-                    .checkpoint(&prepared.payments().iter().map(facts).collect::<Vec<_>>())?;
+                let checkpoint_facts = prepared.payments().iter().map(facts).collect::<Vec<_>>();
+                let recovery_ids = prepared
+                    .payments()
+                    .iter()
+                    .filter(|p| p.kind() == PaymentKind::Recovery)
+                    .map(|p| *p.tx_id())
+                    .collect::<Vec<_>>();
+                if self.ledger.descriptor().recovery_enabled() {
+                    self.local
+                        .checkpoint_with_recovery(&checkpoint_facts, &recovery_ids)?;
+                } else {
+                    self.local.checkpoint(&checkpoint_facts)?;
+                }
                 let record = self
                     .checkpoints
                     .get_mut(height)
@@ -1002,6 +1152,12 @@ impl State {
                 records.extend(counter_records(self));
                 records.push(evidence_record(event)?);
             }
+        }
+        if matches!(
+            event,
+            Event::Receipt(_) | Event::Activate { .. } | Event::Halt { .. }
+        ) {
+            self.retire_obsolete_pending();
         }
         records.push(Record::new("meta", codec::event_key(seq), event.encode()?));
         // Bound the complete atomic batch before touching the guard or database.
@@ -1220,6 +1376,41 @@ impl Inner {
             self.check_new_intent()?;
         }
 
+        if self.state.ledger.descriptor().recovery_enabled() {
+            let reserve = journal_halt_headroom(&self.state.ledger)?;
+            let is_halt = matches!(event, Event::Halt { .. });
+            let limit = if is_halt {
+                self.resources.max_journal_bytes
+            } else {
+                self.resources
+                    .max_journal_bytes
+                    .checked_sub(reserve)
+                    .ok_or(StoreError::Configuration)?
+            };
+            if self.guard.projected_len(&records)? > limit {
+                if !is_halt && !matches!(event, Event::Initialize(_)) {
+                    let evidence = if matches!(event, Event::Receipt(_)) {
+                        // The exact authenticated receipt remains available after
+                        // restart, even when its ordinary records cannot fit.
+                        event.encode()?
+                    } else {
+                        codec::digest(b"CEC-JOURNAL-QUOTA-REFUSAL-1", &[&event.encode()?]).to_vec()
+                    };
+                    let halt = Event::Halt {
+                        reason: 2,
+                        evidence,
+                    };
+                    // Ordinary admission retained this bounded emergency room.
+                    // Failure to persist the halt still halts this process.
+                    if let Err(error) = self.persist(crypto, halt, None) {
+                        self.failed = true;
+                        return Err(error);
+                    }
+                }
+                self.failed = true;
+                return Err(StoreError::Busy);
+            }
+        }
         let result = (|| {
             #[cfg(test)]
             self.hit(crate::tests::Point::BeforePrepare)?;
@@ -1250,6 +1441,32 @@ impl Inner {
         }
         metrics.add(Counter::DurableRecordsEmitted, records.len() as u64);
         self.state = next;
+        if self.state.ledger.descriptor().recovery_enabled()
+            && !matches!(event, Event::Halt { .. })
+            && self
+                .guard
+                .len()?
+                .checked_add(journal_halt_headroom(&self.state.ledger)?)
+                .is_none_or(|length| length >= self.resources.max_journal_bytes)
+        {
+            // Exact normal-boundary success must also seal a durable halt.
+            // A volatile flag alone could forget a later evidence observation
+            // when restarting with a larger local resource limit.
+            let evidence =
+                codec::digest(b"CEC-JOURNAL-QUOTA-BOUNDARY-1", &[&event.encode()?]).to_vec();
+            if let Err(error) = self.persist(
+                crypto,
+                Event::Halt {
+                    reason: 2,
+                    evidence,
+                },
+                None,
+            ) {
+                self.failed = true;
+                return Err(error);
+            }
+            self.failed = true;
+        }
         Ok(outcome)
     }
     fn sign(
@@ -1261,6 +1478,11 @@ impl Inner {
         if self.failed || self.state.integrity_halt || self.state.local.halted() {
             return Ok(VoteOutcome::SafetyHalt);
         }
+        if self.state.ledger.descriptor().recovery_enabled()
+            && !self.state.local.signing_permitted(phase, tx)
+        {
+            return Err(StoreError::Core(cec_core::Error::CertifiedConflict));
+        }
         if let Some(old) = self.state.votes.get(&(phase, tx)).cloned() {
             #[cfg(test)]
             self.hit(crate::tests::Point::BeforeReturn)?;
@@ -1269,12 +1491,8 @@ impl Inner {
         if !self.state.intents.contains(&(phase, tx)) {
             return Err(StoreError::Integrity);
         }
-        let family = if phase == Phase::Reserve {
-            "reserve_votes"
-        } else {
-            "publish_votes"
-        };
-        let approved = match self.store.get(family, &tx) {
+        let (family, key) = vote_location(phase, tx);
+        let approved = match self.store.get(family, &key) {
             Ok(Some(value)) => value,
             Ok(None) => {
                 self.failed = true;
@@ -1303,6 +1521,9 @@ impl Inner {
         #[cfg(test)]
         self.hit(crate::tests::Point::AfterSign)?;
         self.persist(crypto, Event::Signed(vote.encode()), None)?;
+        if self.failed || self.state.integrity_halt || self.state.local.halted() {
+            return Ok(VoteOutcome::SafetyHalt);
+        }
         #[cfg(test)]
         self.hit(crate::tests::Point::BeforeReturn)?;
         Ok(VoteOutcome::Vote(
@@ -1358,6 +1579,37 @@ impl DurableWriter {
     pub(crate) fn inject(&self, fault: crate::tests::Fault) {
         self.inner.lock().unwrap().fault = Some(fault);
     }
+    #[cfg(test)]
+    pub(crate) fn set_exact_signed_journal_boundary(&mut self, phase: Phase, tx: Id) {
+        let mut g = self.inner.lock().unwrap();
+        assert!(
+            g.state.intents.contains(&(phase, tx)) && !g.state.votes.contains_key(&(phase, tx))
+        );
+        let (family, key) = vote_location(phase, tx);
+        let approved = g.store.get(family, &key).unwrap().unwrap();
+        assert_eq!(approved, intent_value(&g.state, phase, tx));
+        // The test computes a size only after a real durable unsigned intent;
+        // no signature or mutable signing state escapes this helper.
+        let vote = Vote {
+            phase,
+            tx,
+            signer: g.state.signer,
+            signature: g.key.sign(&approved[6..]).to_bytes(),
+        };
+        let event = Event::Signed(vote.encode());
+        let mut planned = g.state.clone();
+        let (records, _) = planned
+            .apply(&self.crypto, &event, g.guard.committed_seq + 1, None, None)
+            .unwrap();
+        g.resources.max_journal_bytes = g
+            .guard
+            .projected_len(&records)
+            .unwrap()
+            .checked_add(journal_halt_headroom(&g.state.ledger).unwrap())
+            .unwrap();
+        g.resources.check().unwrap();
+        self.resources = g.resources;
+    }
     pub fn create(
         config: WriterConfig,
         identity: ProvisionedIdentity,
@@ -1380,6 +1632,7 @@ impl DurableWriter {
         resources: WriterResourceLimits,
     ) -> Result<Self, StoreError> {
         resources.check()?;
+        check_journal_configuration(&genesis, resources)?;
         let metrics = Arc::new(PerformanceMetrics::from_env());
         let (database, directory) = normalized_paths(&config)?;
         if database.exists() || directory != identity.directory.canonicalize()? {
@@ -1426,6 +1679,15 @@ impl DurableWriter {
             initialized.assert_derived_indexes();
             reference.assert_derived_indexes();
         }
+        if initialized.ledger.descriptor().recovery_enabled()
+            && guard.projected_len(&records)?
+                > resources
+                    .max_journal_bytes
+                    .checked_sub(journal_halt_headroom(&initialized.ledger)?)
+                    .ok_or(StoreError::Configuration)?
+        {
+            return Err(StoreError::Busy);
+        }
         // Bind the key before creating a database. Recovery may finish only this
         // exact interrupted initialization; it cannot reset an already-used key.
         let batch = guard.prepare(&records)?;
@@ -1465,6 +1727,7 @@ impl DurableWriter {
         resources: WriterResourceLimits,
     ) -> Result<Self, StoreError> {
         resources.check()?;
+        check_journal_configuration(&genesis, resources)?;
         let metrics = Arc::new(PerformanceMetrics::from_env());
         let (database, directory) = normalized_paths(&config)?;
         let mut checked_crypto =
@@ -1505,6 +1768,16 @@ impl DurableWriter {
             if records != batch.records {
                 return Err(StoreError::Integrity);
             }
+        }
+        if state.ledger.descriptor().recovery_enabled()
+            && guard
+                .len()?
+                .checked_add(journal_halt_headroom(&state.ledger)?)
+                .is_none_or(|length| length >= resources.max_journal_bytes)
+        {
+            // Refuse before exposing a writer that could authenticate receipt
+            // evidence without enough reserved space to retain its halt.
+            return Err(StoreError::SigningHalted);
         }
         Ok(Self {
             inner: Mutex::new(Inner {
@@ -1604,6 +1877,12 @@ impl DurableWriter {
         let (active_verifications, queued_verifications) = (stats.active, stats.queued);
         Ok(WriterStatus {
             reserve_count: g.state.local.reserve_count(),
+            recovery_count: g.state.local.recovery_count(),
+            recovery_budget: if g.state.ledger.descriptor().recovery_enabled() {
+                MAX_RECOVERY_INTENTS
+            } else {
+                0
+            },
             reserve_budget: g.state.local.budget(),
             signing_halted: g.failed || g.state.integrity_halt || g.state.local.halted(),
             durable_sequence: g.guard.committed_seq,
@@ -1709,17 +1988,73 @@ impl DurableWriter {
             ),
         }
     }
+    /// Genuine owner-authorized recovery: durable atomic fences and exact
+    /// unsigned intent precede signing, using the ordinary continuity guard.
+    pub fn recover(&self, payment: &[u8]) -> Result<VoteOutcome, StoreError> {
+        self.check_request_size(payment.len(), 0)?;
+        let event = Event::Recover(payment.to_vec());
+        let validated = self.prevalidate(&event)?;
+        let tx = *validated
+            .payment
+            .as_ref()
+            .ok_or(StoreError::Integrity)?
+            .tx_id();
+        let mut g = self.lock()?;
+        validated.check_current(&g.state.ledger, &event)?;
+        g.state.require_fast_path()?;
+        let mut planned = g.state.local.clone();
+        let result = planned.recover(facts(
+            validated.payment.as_ref().ok_or(StoreError::Integrity)?,
+        ))?;
+        if result == Outcome::AlreadyCheckpointed {
+            return Ok(VoteOutcome::AlreadyCheckpointed);
+        }
+        // Completed exact retries retain the same signature without appending
+        // another journal record. An unsigned retry follows the full boundary.
+        if !g.state.votes.contains_key(&(Phase::Recover, tx)) {
+            g.persist(&self.crypto, event, Some(&validated))?;
+        }
+        match result {
+            Outcome::SafetyHalt => Ok(VoteOutcome::SafetyHalt),
+            Outcome::AlreadyCheckpointed => Ok(VoteOutcome::AlreadyCheckpointed),
+            Outcome::NewIntent | Outcome::ExistingIntent => {
+                g.sign(&self.crypto, Phase::Recover, tx)
+            }
+        }
+    }
     pub fn learn_receipt(&self, receipt: &[u8]) -> Result<(), StoreError> {
+        {
+            let g = self.lock()?;
+            if g.state.ledger.descriptor().recovery_enabled()
+                && (g.failed || g.state.integrity_halt || g.state.local.halted())
+            {
+                return Err(StoreError::SigningHalted);
+            }
+        }
         self.check_request_size(0, receipt.len())?;
         let event = Event::Receipt(receipt.to_vec());
         let validated = self.prevalidate(&event)?;
-        self.lock()?
-            .persist(&self.crypto, event, Some(&validated))?;
+        let mut g = self.lock()?;
+        validated.check_current(&g.state.ledger, &event)?;
+        if g.state.ledger.descriptor().recovery_enabled() {
+            let tx = *validated
+                .payment
+                .as_ref()
+                .ok_or(StoreError::Integrity)?
+                .tx_id();
+            if g.store
+                .get("receipts", &keyed_variant(tx, receipt))?
+                .is_some()
+            {
+                return Ok(());
+            }
+        }
+        g.persist(&self.crypto, event, Some(&validated))?;
         Ok(())
     }
     pub fn pending_votes(&self) -> Result<Vec<PendingVote>, StoreError> {
         let g = self.lock()?;
-        if g.failed {
+        if g.failed || g.state.integrity_halt || g.state.local.halted() {
             return Err(StoreError::SigningHalted);
         }
         g.state
@@ -1738,6 +2073,9 @@ impl DurableWriter {
         let todo = g.state.unsigned_intents.iter().copied().collect::<Vec<_>>();
         for (phase, tx) in todo {
             g.sign(&self.crypto, phase, tx)?;
+        }
+        if g.failed || g.state.integrity_halt || g.state.local.halted() {
+            return Err(StoreError::SigningHalted);
         }
         g.state
             .pending_outbox
@@ -1882,16 +2220,23 @@ impl DurableWriter {
             return Err(StoreError::Limit);
         }
         let g = self.lock()?;
-        if g.failed && matches!(kind, ArtifactKind::ReserveVote | ArtifactKind::PublishVote) {
+        if g.failed
+            && matches!(
+                kind,
+                ArtifactKind::ReserveVote | ArtifactKind::PublishVote | ArtifactKind::RecoverVote
+            )
+        {
             return Err(StoreError::SigningHalted);
         }
         match kind {
             ArtifactKind::Payment => Ok(g.store.get("tx", &tx)?.into_iter().collect()),
-            ArtifactKind::ReserveVote | ArtifactKind::PublishVote => {
+            ArtifactKind::ReserveVote | ArtifactKind::PublishVote | ArtifactKind::RecoverVote => {
                 let phase = if kind == ArtifactKind::ReserveVote {
                     Phase::Reserve
-                } else {
+                } else if kind == ArtifactKind::PublishVote {
                     Phase::Publish
+                } else {
+                    Phase::Recover
                 };
                 Ok(g.state
                     .votes
@@ -1972,6 +2317,8 @@ impl DurableWriter {
                 });
             };
             if g.state.ledger.applied().contains_key(tx)
+                || (g.state.ledger.descriptor().recovery_enabled()
+                    && !g.state.local.signing_permitted(Phase::Publish, *tx))
                 || !g.store.variants("receipts", tx, 1)?.is_empty()
             {
                 last = Some(*tx);

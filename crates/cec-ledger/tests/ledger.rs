@@ -89,6 +89,36 @@ fn descriptor_exactness_identity_separation_and_limits() {
     assert_ne!(d.boot_id(), control.boot_id());
 }
 
+#[test]
+fn recovery_descriptor_is_explicit_bound_and_legacy_cannot_opt_in_silently() {
+    let raw = descriptor(Mode::Cec);
+    let legacy = NetworkDescriptor::parse(&raw).unwrap();
+    assert!(!legacy.recovery_enabled());
+    let mut v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    v["recovery_contract"] = json!(cec_ledger::RECOVERY_CONTRACT);
+    assert!(NetworkDescriptor::parse(&cj::encode(&v).unwrap()).is_err());
+    v["schema_version"] = json!("cec-network-descriptor-v1");
+    let recovery = NetworkDescriptor::parse(&cj::encode(&v).unwrap()).unwrap();
+    assert!(recovery.recovery_enabled());
+    // An amendment changes the genesis/config ancestry, even with the same
+    // nonce. Fresh native networks separately supply fresh nonces and keys.
+    assert_ne!(recovery.boot_id(), legacy.boot_id());
+    assert_eq!(recovery.network_id(), legacy.network_id());
+    for (key, value) in [
+        ("recovery_contract", json!("unknown-recovery")),
+        ("epoch", json!(1)),
+        ("protocol_version", json!(1)),
+        ("mode", json!("bft-control")),
+        ("schema_version", json!("cec-network-descriptor-v2")),
+    ] {
+        let mut changed = v.clone();
+        changed[key] = value;
+        assert!(NetworkDescriptor::parse(&cj::encode(&changed).unwrap()).is_err());
+    }
+    v.as_object_mut().unwrap().remove("recovery_contract");
+    assert!(NetworkDescriptor::parse(&cj::encode(&v).unwrap()).is_err());
+}
+
 // Reuse the real fixture without changing its descriptor, proof context or
 // exported vectors. Exact-limit malformed batches establish passage to entry
 // decoding, not acceptance of a full block of valid payments.

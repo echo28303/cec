@@ -14,7 +14,7 @@ use std::{
     path::PathBuf,
 };
 
-fn scratch() -> PathBuf {
+pub(super) fn scratch() -> PathBuf {
     let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/wallet-tests");
     fs::DirBuilder::new()
         .recursive(true)
@@ -363,12 +363,12 @@ fn wallet_artifact_decoder_rejects_unknown_duplicate_oversized_and_symlink_input
     assert!(matches!(Wallet::open(&dir, &keyring), Err(WalletError::Io)));
 }
 
-fn fresh_signing_key() -> SigningKey {
+pub(super) fn fresh_signing_key() -> SigningKey {
     let mut seed = Zeroizing::new([0; 32]);
     OsRng.fill_bytes(seed.as_mut());
     SigningKey::from_bytes(&seed)
 }
-fn descriptor(keys: &[SigningKey]) -> Vec<u8> {
+pub(super) fn descriptor(keys: &[SigningKey]) -> Vec<u8> {
     let members = keys
         .iter()
         .map(|key| {
@@ -386,7 +386,7 @@ fn descriptor(keys: &[SigningKey]) -> Vec<u8> {
       "roster":members,"fixed_fee_atomic":"1","consensus_limits":{"max_transaction_bytes":10000,"max_frame_bytes":65536,
         "max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64}})).unwrap()
 }
-fn receipt(ledger: &Ledger, payment: &[u8], keys: &[SigningKey]) -> Vec<u8> {
+pub(super) fn receipt(ledger: &Ledger, payment: &[u8], keys: &[SigningKey]) -> Vec<u8> {
     let tx = cec_crypto::transaction_id(payment);
     let cert = |phase, indices: &[usize]| {
         let votes = indices
@@ -416,7 +416,7 @@ fn receipt(ledger: &Ledger, payment: &[u8], keys: &[SigningKey]) -> Vec<u8> {
     )
     .unwrap()
 }
-fn commit_component(crypto: &NativeCrypto, ledger: &mut Ledger, receipt: &[u8]) {
+pub(super) fn commit_component(crypto: &NativeCrypto, ledger: &mut Ledger, receipt: &[u8]) {
     // Component-test-only mathematical ledger transition. This never constructs
     // VerifiedReplay or exercises the public wallet scan; A3 remains separate.
     let mut entry = Vec::new();
@@ -752,7 +752,20 @@ fn native_wallet_receipts_pending_restore_full_scan_and_respend() {
     .unwrap();
     fresh.scan_verified(&crypto, &ledger).unwrap();
     assert!(fresh.balances().unwrap().spendable == 39 && fresh.pending_ids().count() == 0);
-    assert!(fresh.retry(&tx).unwrap().bytes() == original);
+    assert!(matches!(
+        fresh.retry(&tx),
+        Err(WalletError::TerminalOperation)
+    ));
+    assert!(
+        fresh
+            .disk
+            .operations
+            .iter()
+            .find(|op| op.tx == tx)
+            .unwrap()
+            .bytes
+            == original
+    );
     // Explicit defense-in-depth checks are independent of successful AEAD.
     let g = &ledger.genesis_entries()[0];
     let fvk = fresh.viewing_key().unwrap();
@@ -985,7 +998,20 @@ fn native_four_note_consolidation_waits_for_each_committed_witness() {
                 == ledger.root()
         );
         assert!(alice.pending_ids().count() == 0);
-        assert!(alice.retry(&tx).unwrap().bytes() == submission.bytes());
+        assert!(matches!(
+            alice.retry(&tx),
+            Err(WalletError::TerminalOperation)
+        ));
+        assert!(
+            alice
+                .disk
+                .operations
+                .iter()
+                .find(|op| op.tx == tx)
+                .unwrap()
+                .bytes
+                == submission.bytes()
+        );
         if step == 0 {
             // Three notes remain. A direct final payment is still too wide.
             assert!(matches!(

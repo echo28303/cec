@@ -36,6 +36,7 @@ fn accounting_fixture() -> VerifiedPayment {
         commitments,
         anchor: bundle.anchor().to_bytes(),
         fee: c.fee,
+        kind: crate::PaymentKind::Ordinary,
         bytes: Arc::from(PAYMENT),
         bundle: Arc::new(bundle),
     }

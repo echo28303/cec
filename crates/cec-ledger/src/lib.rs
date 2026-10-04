@@ -11,6 +11,7 @@ use cec_crypto::{
     CommitmentTree, GENESIS_BYTES, NativeCrypto, PaymentContext, PaymentOutput, RootMembership,
     TREE_CAPACITY, VerifiedGenesis, VerifiedPayment,
 };
+pub use descriptor::RECOVERY_CONTRACT;
 pub use descriptor::{Limits, Mode, NetworkDescriptor, RosterMember};
 use im::{OrdMap, OrdSet, Vector};
 use serde_json::json;
@@ -560,6 +561,11 @@ impl Ledger {
             &self.payment_context(),
             self.accepted_roots(),
         )?;
+        if payment.kind() == cec_crypto::PaymentKind::Recovery
+            && (!self.descriptor.recovery_enabled() || self.descriptor.mode() != Mode::Cec)
+        {
+            return Err(cec_core::Error::InvalidState.into());
+        }
         if self.state.applied.contains_key(payment.tx_id())
             || payment
                 .nullifiers()

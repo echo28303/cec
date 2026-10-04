@@ -518,6 +518,14 @@ fn recipient_scan_diagnostics_use_fixed_classes_and_preserve_the_primary_failure
                 cec_wallet::WalletError::UnknownOperation,
                 "UNKNOWN_OUTGOING_OPERATION",
             ),
+            (
+                cec_wallet::WalletError::RecoveryGuarded,
+                "RECOVERY_NOT_AUTHORIZED_OR_GUARDED",
+            ),
+            (
+                cec_wallet::WalletError::TerminalOperation,
+                "TERMINAL_OR_SUPERSEDED_OPERATION",
+            ),
         ]
     };
     for ((initial, _), (later, _)) in expected().into_iter().zip(expected()) {

@@ -124,15 +124,17 @@ impl Node {
         work::wait_and_run(self.workers.clone(), Duration::from_secs(30), f).await
     }
     async fn validate(self: &Arc<Self>, payment: Vec<u8>) -> Result<Id> {
-        self.validate_observed(payment)
+        let kind = peer::payment_kind(self, &payment)?;
+        self.validate_observed_for(payment, kind)
             .await
             .map_err(|(code, _)| code)
     }
-    async fn validate_observed(
+    async fn validate_observed_for(
         self: &Arc<Self>,
         payment: Vec<u8>,
+        kind: u8,
     ) -> std::result::Result<Id, (Code, Origin)> {
-        peer::cheap_payment(self, &payment).map_err(|code| (code, Origin::Validation))?;
+        peer::cheap_payment_for(self, &payment, kind).map_err(|code| (code, Origin::Validation))?;
         let node = self.clone();
         let started = Instant::now();
         let observation = self.metrics.bench_enabled().then(|| {
@@ -218,6 +220,9 @@ impl Node {
             .map_err(|code| (code, origin))
     }
     async fn submit_payment(self: &Arc<Self>, payment_b64: String) -> Result<Value> {
+        self.submit_kind(payment_b64, 1).await
+    }
+    async fn submit_kind(self: &Arc<Self>, payment_b64: String, kind: u8) -> Result<Value> {
         let request_started = self.metrics.bench_timestamp();
         let mut tx = None;
         let mut tx_bytes = None;
@@ -240,6 +245,8 @@ impl Node {
             );
             request.tx_bytes = tx_bytes;
             self.metrics.bench_event_at(request, request_started);
+            peer::cheap_payment_for(self, &payment, kind)
+                .map_err(|code| (code, Origin::Validation))?;
             // Nested result keeps permit rejection distinct from the closure's storage error.
             let checkpointed = self
                 .read(move |node| {
@@ -277,7 +284,7 @@ impl Node {
                     })?
                     .map_err(|code| (code, Origin::StorageRead));
             }
-            self.validate_observed(payment.clone()).await?;
+            self.validate_observed_for(payment.clone(), kind).await?;
             let mut pending = self
                 .collecting
                 .lock()
@@ -404,6 +411,7 @@ impl Node {
                 Ok(json!({"tx_id_hex":hex::encode(tx),"status":"VALID_NOT_RESERVED"}))
             }
             Request::SubmitPayment { payment_b64 } => self.submit_payment(payment_b64).await,
+            Request::SubmitRecovery { payment_b64 } => self.submit_kind(payment_b64, 2).await,
             Request::GetPaymentStatus { tx_id_hex } => {
                 let tx = cec_api::id(&tx_id_hex)?;
                 self.read(move |node| node.local_status(tx)).await
@@ -416,6 +424,7 @@ impl Node {
                         ArtifactKind::ReservationCertificate
                     }
                     cec_api::ArtifactKind::PublishVote => ArtifactKind::PublishVote,
+                    cec_api::ArtifactKind::RecoverVote => ArtifactKind::RecoverVote,
                     cec_api::ArtifactKind::Receipt => ArtifactKind::Receipt,
                 };
                 let artifact = self.read(move |node| node.writer.artifacts(selected, tx, 1).map_err(error::store)?.pop().ok_or(Code::NotFound)).await?;
@@ -461,7 +470,7 @@ impl Node {
                 let writer = snapshot.status;
                 let payment_backlog = health::payment_backlog(snapshot.payment_backlog);
                 Ok(
-                    json!({"ready":node.ready.load(Ordering::Acquire)&&!node.anchor_sync.admission.paused(),"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.collecting.lock().map_err(|_|Code::SafetyHalt)?.len(),"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
+                    json!({"ready":node.ready.load(Ordering::Acquire)&&!node.anchor_sync.admission.paused(),"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"recovery_count":writer.recovery_count,"recovery_budget":writer.recovery_budget,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.collecting.lock().map_err(|_|Code::SafetyHalt)?.len(),"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
                 )
             }).await,
             Request::GetMetrics => {

@@ -582,6 +582,8 @@ const HEALTH_FIELDS: &[&str] = &[
     "profile_id_hex",
     "signing_halted",
     "reserve_count",
+    "recovery_count",
+    "recovery_budget",
     "reserve_budget",
     "durable_sequence",
     "backlog",
@@ -767,7 +769,32 @@ async fn success(
     Ok(value)
 }
 async fn get_health(node: &Arc<Node>, scan: &mut Scan) -> Check<Value> {
-    success(node, scan, Request::GetHealth, None, HEALTH_FIELDS).await
+    let value = success(node, scan, Request::GetHealth, None, HEALTH_FIELDS).await?;
+    metric_counts(
+        &value,
+        &[
+            "reserve_count",
+            "reserve_budget",
+            "recovery_count",
+            "recovery_budget",
+        ],
+    )?;
+    // The genuine legacy fixture has no recovery allocation. Normal reserve
+    // capacity remains distinct from the aggregate durable-intent budget.
+    need(
+        value["recovery_count"] == 0 && value["recovery_budget"] == 0,
+        "LEGACY_RECOVERY_CAPACITY",
+    )?;
+    let reserve_count = value["reserve_count"].as_u64().ok_or("HEALTH_COUNT")?;
+    let recovery_count = value["recovery_count"].as_u64().ok_or("HEALTH_COUNT")?;
+    let reserve_budget = value["reserve_budget"].as_u64().ok_or("HEALTH_COUNT")?;
+    need(
+        reserve_count
+            .checked_add(recovery_count)
+            .is_some_and(|used| used <= reserve_budget),
+        "COMBINED_RESERVATION_CAPACITY",
+    )?;
+    Ok(value)
 }
 async fn error_response(node: &Arc<Node>, scan: &mut Scan, request: Request, code: Code) -> Check {
     let response = node.clone().api(request, None).await;
@@ -1129,6 +1156,37 @@ async fn run_case() -> Check {
             "DIAG_ID",
         )?;
     }
+    // Recovery is opt-in and the ordinary endpoint never accepts kind2.
+    // These rejected public-header substitutions must not reach a signing
+    // transition or queue admission on a legacy descriptor.
+    let before_kind = checked(writer.status(), "KIND_BEFORE")?.durable_sequence;
+    let mut substituted = payment.clone();
+    substituted[114] = 2;
+    error_response(
+        &node,
+        &mut scan,
+        Request::SubmitPayment {
+            payment_b64: cec_api::encode(&substituted),
+        },
+        Code::Malformed,
+    )
+    .await?;
+    for bytes in [&payment, &substituted] {
+        error_response(
+            &node,
+            &mut scan,
+            Request::SubmitRecovery {
+                payment_b64: cec_api::encode(bytes),
+            },
+            Code::FastPathDisabled,
+        )
+        .await?;
+    }
+    need(
+        checked(writer.status(), "KIND_AFTER")?.durable_sequence == before_kind
+            && matches!(submitted.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "KIND_REJECTION_NO_STATE",
+    )?;
     let network = success(
         &node,
         &mut scan,
@@ -1366,6 +1424,7 @@ async fn run_case() -> Check {
         "collector_unresolved",
         "reserve",
         "publish",
+        "recover",
         "collector",
         "verify",
         "timing_scope",
@@ -1399,7 +1458,7 @@ async fn run_case() -> Check {
     if bench_events_enabled {
         nsr_bench_event_metric_aggregates(&metrics["bench_events"])?;
     }
-    for field in ["reserve", "publish", "collector", "verify"] {
+    for field in ["reserve", "publish", "recover", "collector", "verify"] {
         shape(&metrics[field], &["samples", "p50_us", "p95_us", "p99_us"])?;
     }
     shape(
@@ -1753,7 +1812,7 @@ async fn run_case() -> Check {
         "NO_PEER_TRAFFIC",
     )?;
     need(
-        scan.responses == 34 && started.elapsed().as_secs() < 180,
+        scan.responses == 37 && started.elapsed().as_secs() < 180,
         "CASE_BOUND",
     )?;
     need(
@@ -1785,7 +1844,7 @@ async fn run_case() -> Check {
         u8::from(bench_events_enabled)
     );
     println!(
-        "NODE_PRIVATE_OUTPUT_NATIVE_PASS proofs=2 response_bodies=34 admission_origin_cases=4 api_operations=9 unknown_anchor_rejections=2 coalesced_hint=1 unknown_anchor_admission=0 durable_receipt=1 actual_input_path=1 ovk_scopes=4 payment_backlog_snapshots=4 payment_backlog_pending=1 payment_backlog_final=1 payment_backlog_checkpointed=1 storage_samples=2 metrics_auth_rejections=2 metrics_reader_busy=1 metrics_durable_mutations=0 application_checkpoint=1 live_http=0 native_signed_blocks=0"
+        "NODE_PRIVATE_OUTPUT_NATIVE_PASS proofs=2 response_bodies=37 admission_origin_cases=4 api_operations=10 recovery_disabled_rejections=2 ordinary_wrongkind_rejections=1 unknown_anchor_rejections=2 coalesced_hint=1 unknown_anchor_admission=0 durable_receipt=1 actual_input_path=1 ovk_scopes=4 payment_backlog_snapshots=4 payment_backlog_pending=1 payment_backlog_final=1 payment_backlog_checkpointed=1 storage_samples=2 metrics_auth_rejections=2 metrics_reader_busy=1 metrics_durable_mutations=0 application_checkpoint=1 live_http=0 native_signed_blocks=0"
     );
     Ok(())
 }

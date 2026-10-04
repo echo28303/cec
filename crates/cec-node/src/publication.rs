@@ -46,6 +46,9 @@ pub(crate) async fn relay_one(
     peer_cursor: usize,
 ) -> Result<usize> {
     node.require_ready()?;
+    // A recovery payment never enters the ordinary Publish relay. Durable
+    // store selection additionally excludes fenced old publication history.
+    peer::cheap_payment(&node, &artifact.payment)?;
     let mut body = Vec::new();
     put_bytes(&mut body, &artifact.payment).map_err(error::core)?;
     put_bytes(&mut body, &artifact.reservation_certificate).map_err(error::core)?;

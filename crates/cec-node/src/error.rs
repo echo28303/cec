@@ -14,6 +14,7 @@ pub fn core(e: cec_core::Error) -> Code {
         E::AlreadyCheckpointed => Code::AlreadyCheckpointed,
         E::ReservationConflict => Code::ReservationConflict,
         E::CertifiedConflict => Code::CertifiedConflict,
+        E::RecoveryGuarded => Code::RecoveryGuarded,
         E::CapacityExhausted => Code::CapacityExhausted,
         E::SafetyHalt => Code::SafetyHalt,
         E::InvalidCertificate => Code::InvalidCertificate,

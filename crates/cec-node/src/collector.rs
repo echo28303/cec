@@ -178,11 +178,15 @@ async fn phase(
 ) -> Result<Certificate> {
     let started = Instant::now();
     let tx = cec_crypto::transaction_id(&payment);
-    let stage = if phase == Phase::Reserve {
-        Stage::Reserve
-    } else {
-        Stage::Publish
+    let stage = match phase {
+        Phase::Reserve => Stage::Reserve,
+        Phase::Publish => Stage::Publish,
+        Phase::Recover => Stage::Recover,
     };
+    peer::cheap_payment_for(&node, &payment, if phase == Phase::Recover { 2 } else { 1 })?;
+    if (phase == Phase::Publish) != rc.is_some() {
+        return Err(Code::Malformed);
+    }
     let mut summary = Diagnostic::new(Some(tx), stage, Origin::Collector, Outcome::Started);
     summary.attempt = Some(attempt);
     summary.verified_votes = Some(0);
@@ -218,19 +222,21 @@ async fn phase(
                             if rc.is_none() {
                                 admission.reservation_space()?;
                             }
-                            let result = match rc {
-                                Some(rc) => {
+                            let result = match phase {
+                                Phase::Recover => writer.recover(&payment),
+                                Phase::Publish => {
+                                    let rc = rc.as_ref().ok_or(Code::Malformed)?;
                                     #[cfg(test)]
                                     crate::w08_gate::publish_call(
                                         &admission,
                                         &payment,
-                                        &rc,
+                                        rc,
                                         index as u32,
                                         true,
                                     )?;
-                                    writer.publish(&payment, &rc)
+                                    writer.publish(&payment, rc)
                                 }
-                                None => {
+                                Phase::Reserve => {
                                     #[cfg(test)]
                                     crate::w08_gate::acquire_call(&admission, &payment)?;
                                     writer.reserve(&payment)
@@ -268,7 +274,11 @@ async fn phase(
                     let raw = request_observed(
                         &node,
                         target,
-                        if phase == Phase::Reserve { 1 } else { 3 },
+                        match phase {
+                            Phase::Reserve => 1,
+                            Phase::Publish => 3,
+                            Phase::Recover => 11,
+                        },
                         &body,
                     )
                     .await
@@ -302,7 +312,9 @@ async fn phase(
     }
     let mut votes: Vec<Vote> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
+    let mut guarded = false;
     while let Some((index, origin, result)) = jobs.next().await {
+        guarded |= matches!(&result, Err(Code::RecoveryGuarded));
         let mut diagnostic = summary.result(&result);
         diagnostic.peer_index = Some(index);
         diagnostic.origin = origin;
@@ -337,10 +349,15 @@ async fn phase(
             return result;
         }
     }
+    let code = if phase == Phase::Recover && guarded {
+        Code::RecoveryGuarded
+    } else {
+        Code::Unavailable
+    };
     summary.outcome = Outcome::Exhausted;
-    summary.code = Some(Code::Unavailable);
+    summary.code = Some(code);
     node.metrics.diagnostic(summary);
-    Err(Code::Unavailable)
+    Err(code)
 }
 async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()> {
     let mut retention = Diagnostic::new(
@@ -486,6 +503,7 @@ fn receipt_ack(node: &Node, raw: &[u8], receipt: &[u8]) -> Result<()> {
 }
 async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
     let tx = cec_crypto::transaction_id(&payment);
+    let recovery = peer::payment_kind(&node, &payment)? == 2;
     if node.descriptor.mode() == Mode::BftControl {
         let mut entry = Vec::new();
         put_bytes(&mut entry, &payment).map_err(error::core)?;
@@ -514,7 +532,7 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
         crate::w08_gate::reject_receipt_shortcut(&node, &tx)?;
     }
     let payment = Arc::new(payment);
-    let mut reservation = if receipt.is_none() {
+    let mut reservation = if receipt.is_none() && !recovery {
         retained(node.clone(), tx, 2).await
     } else {
         None
@@ -538,11 +556,24 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
                     Err(_) => {
                         receipt = None;
                         retained_candidate = false;
-                        reservation = retained(node.clone(), tx, 2).await;
+                        if !recovery {
+                            reservation = retained(node.clone(), tx, 2).await;
+                        }
                     }
                 }
             }
-            if receipt.is_none() {
+            if receipt.is_none() && recovery {
+                match phase(node.clone(), payment.clone(), None, Phase::Recover, attempt).await {
+                    Ok(certificate) => {
+                        receipt = Some(
+                            Receipt::encode_recovery(&payment, &certificate)
+                                .map_err(error::core)?,
+                        );
+                    }
+                    Err(Code::RecoveryGuarded) => return Err(Code::RecoveryGuarded),
+                    Err(_) => {}
+                }
+            } else if receipt.is_none() {
                 if reservation.is_none()
                     && let Ok(rc) =
                         phase(node.clone(), payment.clone(), None, Phase::Reserve, attempt).await

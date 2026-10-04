@@ -132,6 +132,8 @@ pub struct Plan {
     pub fixed_fee_atomic: String,
     pub consensus_limits: ConsensusLimits,
     pub local: LocalPlan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_contract: Option<String>,
 }
 fn identifier(value: &str) -> bool {
     !value.is_empty()
@@ -177,6 +179,9 @@ impl Plan {
             || !(1..=4).contains(&local.engine_workers)
             || !(262_144..=DEFAULT_NATIVE_BLOCK_MAX_BYTES).contains(&local.native_block_max_bytes)
             || !(1..=MAX_AGGREGATE_WORKERS).contains(&local.aggregate_worker_budget)
+            || self.recovery_contract.as_ref().is_some_and(|contract| {
+                contract != cec_ledger::RECOVERY_CONTRACT || self.mode != "cec"
+            })
         {
             return Err("LAB_PLAN_OR_RESOURCE_LIMIT".into());
         }
@@ -474,11 +479,14 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         possession.push(identity.prove_possession(nonce)?);
         identities.push(identity);
     }
-    let descriptor = cj::encode(
-        &json!({"schema_version":"cec-network-descriptor-v0","protocol_version":0,"epoch":0,
+    let mut descriptor_value = json!({"schema_version":"cec-network-descriptor-v0","protocol_version":0,"epoch":0,
         "network_nonce_hex":hex::encode(nonce),"mode":plan.mode,"profile_id_hex":hex::encode(cec_crypto::reference_profile_id()),
-        "roster":members,"fixed_fee_atomic":plan.fixed_fee_atomic,"consensus_limits":plan.consensus_limits}),
-    )?;
+        "roster":members,"fixed_fee_atomic":plan.fixed_fee_atomic,"consensus_limits":plan.consensus_limits});
+    if let Some(contract) = &plan.recovery_contract {
+        descriptor_value["schema_version"] = json!("cec-network-descriptor-v1");
+        descriptor_value["recovery_contract"] = json!(contract);
+    }
+    let descriptor = cj::encode(&descriptor_value)?;
     let network = NetworkDescriptor::parse(&descriptor)?;
     network.roster().verify_possession(nonce, &possession)?;
     json_new(
@@ -703,6 +711,25 @@ mod tests {
             }))
             .collect();
         plan
+    }
+
+    #[test]
+    fn recovery_plan_requires_the_exact_contract_and_cec_mode_before_initialization() {
+        let mut plan = benchmark_plan();
+        plan.validate().unwrap();
+        assert!(
+            serde_json::to_value(&plan)
+                .unwrap()
+                .get("recovery_contract")
+                .is_none()
+        );
+        plan.recovery_contract = Some(cec_ledger::RECOVERY_CONTRACT.into());
+        plan.validate().unwrap();
+        plan.mode = "bft-control".into();
+        assert!(plan.validate().is_err());
+        plan.mode = "cec".into();
+        plan.recovery_contract = Some("unrecognized-contract".into());
+        assert!(plan.validate().is_err());
     }
 
     #[test]

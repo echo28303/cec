@@ -192,7 +192,7 @@ where
     .map_err(|_| Code::StorageFailure)?
 }
 fn outbox_id(node: &Node, kind: u8, body: &[u8]) -> Option<u64> {
-    if !matches!(kind, 2 | 4) {
+    if !matches!(kind, 2 | 4 | 12) {
         return None;
     }
     let vote = cec_core::certificate::Vote::decode(body).ok()?;

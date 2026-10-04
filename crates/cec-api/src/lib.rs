@@ -54,6 +54,8 @@ pub enum Code {
     FastPathDisabled = 21,
     #[error("LOCAL_AUTH_REQUIRED")]
     LocalAuthRequired = 22,
+    #[error("RECOVERY_GUARDED")]
+    RecoveryGuarded = 23,
 }
 impl TryFrom<u16> for Code {
     type Error = Code;
@@ -81,6 +83,7 @@ impl TryFrom<u16> for Code {
             20 => Self::NotReady,
             21 => Self::FastPathDisabled,
             22 => Self::LocalAuthRequired,
+            23 => Self::RecoveryGuarded,
             _ => return Err(Self::Malformed),
         })
     }
@@ -93,6 +96,7 @@ pub enum ArtifactKind {
     Payment,
     ReservationCertificate,
     PublishVote,
+    RecoverVote,
     Receipt,
 }
 
@@ -101,6 +105,9 @@ pub enum ArtifactKind {
 pub enum Request {
     GetNetwork,
     SubmitPayment {
+        payment_b64: String,
+    },
+    SubmitRecovery {
         payment_b64: String,
     },
     DryRun {
@@ -132,6 +139,9 @@ enum StrictRequest {
     SubmitPayment {
         payment_b64: String,
     },
+    SubmitRecovery {
+        payment_b64: String,
+    },
     DryRun {
         payment_b64: String,
     },
@@ -159,6 +169,7 @@ impl<'de> Deserialize<'de> for Request {
         Ok(match StrictRequest::deserialize(deserializer)? {
             StrictRequest::GetNetwork {} => Self::GetNetwork,
             StrictRequest::SubmitPayment { payment_b64 } => Self::SubmitPayment { payment_b64 },
+            StrictRequest::SubmitRecovery { payment_b64 } => Self::SubmitRecovery { payment_b64 },
             StrictRequest::DryRun { payment_b64 } => Self::DryRun { payment_b64 },
             StrictRequest::GetPaymentStatus { tx_id_hex } => Self::GetPaymentStatus { tx_id_hex },
             StrictRequest::GetArtifact { tx_id_hex, kind } => Self::GetArtifact { tx_id_hex, kind },
@@ -237,6 +248,29 @@ pub fn id(value: &str) -> Result<[u8; 32]> {
 mod tests {
     use super::*;
     #[test]
+    fn recovery_envelope_is_exact_and_guard_error_is_stable() {
+        let request: Request =
+            serde_json::from_str(r#"{"operation":"submit_recovery","payment_b64":"AA=="}"#)
+                .unwrap();
+        assert!(matches!(request, Request::SubmitRecovery { .. }));
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::json!({"operation":"submit_recovery","payment_b64":"AA=="})
+        );
+        for raw in [
+            r#"{"operation":"submit_recovery","payment_b64":"AA==","unlock":true}"#,
+            r#"{"operation":"submit_recovery","payment_b64":"a","payment_b64":"b"}"#,
+            r#"{"operation":"submit_recovery"}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(raw).is_err());
+        }
+        assert_eq!(Code::try_from(23), Ok(Code::RecoveryGuarded));
+        assert_eq!(
+            serde_json::to_string(&Code::RecoveryGuarded).unwrap(),
+            "\"RECOVERY_GUARDED\""
+        );
+    }
+    #[test]
     fn strict_envelopes_and_binary_bounds() {
         assert!(
             serde_json::from_str::<Request>(
@@ -270,7 +304,7 @@ mod tests {
             .into_result()
             .is_err()
         );
-        for code in 1..=22 {
+        for code in 1..=23 {
             assert_eq!(Code::try_from(code).unwrap() as u16, code);
         }
         assert!(Code::try_from(0).is_err());

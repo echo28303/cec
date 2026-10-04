@@ -4,6 +4,7 @@ pub mod certificate;
 mod certificate_cache;
 pub mod cj;
 pub mod protocol;
+pub mod recovery;
 pub mod wire;
 
 pub type Id = [u8; 32];
@@ -37,6 +38,8 @@ pub enum Error {
     CertifiedConflict,
     #[error("CAPACITY_EXHAUSTED")]
     CapacityExhausted,
+    #[error("RECOVERY_GUARDED")]
+    RecoveryGuarded,
     #[error("SAFETY_HALT")]
     SafetyHalt,
     #[error("INVALID_ROSTER")]

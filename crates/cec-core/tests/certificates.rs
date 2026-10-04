@@ -47,7 +47,9 @@ fn votes(
 #[test]
 fn genuine_signatures_subsets_and_receipt_framing() {
     let (c, keys, roster) = setup();
-    let tx = hash("TX-ID", &[b"synthetic framing payload"]).unwrap();
+    let mut payment = c.header(1).to_vec();
+    payment.extend_from_slice(b"synthetic framing payload");
+    let tx = hash("TX-ID", &[&payment]).unwrap();
     assert_eq!((roster.len(), roster.faults(), roster.quorum()), (4, 1, 3));
     let rc = Certificate::collect(
         &c,
@@ -78,9 +80,9 @@ fn genuine_signatures_subsets_and_receipt_framing() {
         rc.verify(&c, &roster).unwrap().tx_id(),
         variant.verify(&c, &roster).unwrap().tx_id()
     );
-    let receipt = Receipt::encode(b"synthetic framing payload", &rc, &pc).unwrap();
+    let receipt = Receipt::encode(&payment, &rc, &pc).unwrap();
     let parsed = Receipt::decode(&receipt, &c, &roster, 1024).unwrap();
-    assert_eq!(parsed.payment, b"synthetic framing payload");
+    assert_eq!(parsed.payment, payment);
     for end in 0..receipt.len() {
         assert!(Receipt::decode(&receipt[..end], &c, &roster, 1024).is_err());
     }

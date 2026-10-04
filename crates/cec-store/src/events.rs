@@ -9,6 +9,7 @@ use cec_core::{Id, wire::Reader};
 pub(crate) enum Event {
     Initialize(Vec<u8>),
     Reserve(Vec<u8>),
+    Recover(Vec<u8>),
     Publish {
         payment: Vec<u8>,
         rc: Vec<u8>,
@@ -46,6 +47,10 @@ impl Event {
             }
             Self::Reserve(v) => {
                 b.push(1);
+                codec::bytes(&mut b, v)?;
+            }
+            Self::Recover(v) => {
+                b.push(9);
                 codec::bytes(&mut b, v)?;
             }
             Self::Publish { payment, rc } => {
@@ -162,6 +167,7 @@ impl Event {
                 reason: r.u8()?,
                 evidence: r.bytes(MAX_RECORD_BYTES)?.to_vec(),
             },
+            9 => Self::Recover(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             _ => return Err(StoreError::Integrity),
         };
         r.finish()?;

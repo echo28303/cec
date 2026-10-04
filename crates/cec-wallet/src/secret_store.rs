@@ -22,6 +22,8 @@ const HEAD_PREFIX: &[u8] = b"CEC-WALLET-HEAD-v1\n";
 pub(crate) enum Failpoint {
     AfterCiphertextDurable,
     AfterHeadDurable,
+    KillAfterCiphertextDurable,
+    KillAfterHeadDurable,
 }
 
 /// Holds the only local writer lock for a wrapping identity. No Debug/Clone.
@@ -109,6 +111,22 @@ impl EncryptedStore {
 
     #[cfg(test)]
     fn trip(&mut self, failpoint: Failpoint) -> Result<()> {
+        if matches!(
+            (self.failpoint, failpoint),
+            (
+                Some(Failpoint::KillAfterCiphertextDurable),
+                Failpoint::AfterCiphertextDurable
+            ) | (
+                Some(Failpoint::KillAfterHeadDurable),
+                Failpoint::AfterHeadDurable
+            )
+        ) {
+            // Test-only actual crash: no Rust, age or filesystem destructors.
+            unsafe {
+                libc::kill(libc::getpid(), libc::SIGKILL);
+            }
+            unreachable!("test-only wallet SIGKILL failed");
+        }
         if self.failpoint == Some(failpoint) {
             self.failpoint = None;
             Err(WalletError::PersistenceUncertain)

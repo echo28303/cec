@@ -3,7 +3,7 @@
 
 use super::{
     Authorized, Bundle, CryptoError, HEADER_BYTES, PAYMENT_BYTES, PAYMENT_FLAGS, PaymentContext,
-    Result, parse_bundle,
+    PaymentKind, Result, parse_bundle,
 };
 
 /// Only canonical parsing constructs this advisory value. In particular it is
@@ -24,7 +24,8 @@ pub(super) fn parse_payment(
     if bytes.len() != PAYMENT_BYTES {
         return Err(CryptoError::Malformed("payment length"));
     }
-    if bytes[..HEADER_BYTES] != context.header_bytes()? {
+    let kind = PaymentKind::try_from(bytes[HEADER_BYTES - 1])?;
+    if bytes[..HEADER_BYTES] != context.header_bytes_for(kind)? {
         return Err(CryptoError::WrongContext);
     }
     let bundle = parse_bundle(&bytes[HEADER_BYTES..], PAYMENT_FLAGS)?;

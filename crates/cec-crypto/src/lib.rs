@@ -92,6 +92,26 @@ pub enum CryptoError {
 }
 pub type Result<T> = std::result::Result<T, CryptoError>;
 
+/// Authorization domain in the existing fixed-size CEC payment header.
+/// Native verification authenticates this byte; admission must additionally
+/// enforce the network's opt-in recovery policy and the requested operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PaymentKind {
+    Ordinary = 1,
+    Recovery = 2,
+}
+impl TryFrom<u8> for PaymentKind {
+    type Error = CryptoError;
+    fn try_from(value: u8) -> Result<Self> {
+        match value {
+            1 => Ok(Self::Ordinary),
+            2 => Ok(Self::Recovery),
+            _ => Err(CryptoError::WrongContext),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaymentContext {
     pub network_id: [u8; 32],
@@ -101,13 +121,16 @@ pub struct PaymentContext {
 }
 impl PaymentContext {
     pub fn header_bytes(&self) -> Result<[u8; HEADER_BYTES]> {
+        self.header_bytes_for(PaymentKind::Ordinary)
+    }
+    pub fn header_bytes_for(&self, kind: PaymentKind) -> Result<[u8; HEADER_BYTES]> {
         i64::try_from(self.fee).map_err(|_| CryptoError::InvalidFee)?;
         let mut b = [0; HEADER_BYTES];
         b[2..34].copy_from_slice(&self.network_id);
         b[34..66].copy_from_slice(&self.config_hash);
         b[66..98].copy_from_slice(&self.profile_id);
         b[106..114].copy_from_slice(&self.fee.to_le_bytes());
-        b[114] = 1;
+        b[114] = kind as u8;
         Ok(b)
     }
 }
@@ -284,6 +307,7 @@ pub struct VerifiedPayment {
     commitments: [[u8; 32]; ACTIONS],
     anchor: [u8; 32],
     fee: u64,
+    kind: PaymentKind,
     bytes: Arc<[u8]>,
     bundle: Arc<Bundle<Authorized, i64>>,
 }
@@ -302,6 +326,9 @@ impl VerifiedPayment {
     }
     pub fn fee(&self) -> u64 {
         self.fee
+    }
+    pub fn kind(&self) -> PaymentKind {
+        self.kind
     }
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
@@ -578,6 +605,7 @@ impl NativeCrypto {
                 commitments,
                 anchor,
                 fee: context.fee,
+                kind: PaymentKind::try_from(bytes[HEADER_BYTES - 1])?,
                 bytes,
                 bundle: Arc::new(bundle),
             })
@@ -649,7 +677,32 @@ impl NativeCrypto {
         outputs: &[PaymentOutput],
         anchor: Anchor,
     ) -> Result<Vec<u8>> {
-        self.build(context, inputs, outputs, anchor, &mut native_rng(), None)
+        self.build_kind(
+            context,
+            inputs,
+            outputs,
+            anchor,
+            PaymentKind::Ordinary,
+            None,
+        )
+    }
+    /// Genuine native payment in the recovery authorization domain. This does
+    /// not unlock inputs: a Recover quorum and verified checkpoint are required.
+    pub fn build_recovery_payment(
+        &self,
+        context: &PaymentContext,
+        inputs: &[SpendInput],
+        outputs: &[PaymentOutput],
+        anchor: Anchor,
+    ) -> Result<Vec<u8>> {
+        self.build_kind(
+            context,
+            inputs,
+            outputs,
+            anchor,
+            PaymentKind::Recovery,
+            None,
+        )
     }
     /// Same production path and RNG as build_payment. Only optional monotonic
     /// observations differ; partial stages remain available when building fails.
@@ -661,28 +714,49 @@ impl NativeCrypto {
         anchor: Anchor,
         timings: &mut NativeBuildTimings,
     ) -> Result<Vec<u8>> {
+        self.build_kind(
+            context,
+            inputs,
+            outputs,
+            anchor,
+            PaymentKind::Ordinary,
+            Some(timings),
+        )
+    }
+    fn build_kind(
+        &self,
+        context: &PaymentContext,
+        inputs: &[SpendInput],
+        outputs: &[PaymentOutput],
+        anchor: Anchor,
+        kind: PaymentKind,
+        timings: Option<&mut NativeBuildTimings>,
+    ) -> Result<Vec<u8>> {
         self.build(
             context,
             inputs,
             outputs,
             anchor,
+            kind,
             &mut native_rng(),
-            Some(timings),
+            timings,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn build(
         &self,
         context: &PaymentContext,
         inputs: &[SpendInput],
         outputs: &[PaymentOutput],
         anchor: Anchor,
+        kind: PaymentKind,
         rng: &mut (impl Rng + CryptoRng),
         mut timings: Option<&mut NativeBuildTimings>,
     ) -> Result<Vec<u8>> {
         if let Some(timings) = timings.as_deref_mut() {
             timings.begin();
         }
-        let header = context.header_bytes()?;
+        let header = context.header_bytes_for(kind)?;
         if inputs.len() > ACTIONS || outputs.len() > ACTIONS {
             return Err(CryptoError::Build);
         }

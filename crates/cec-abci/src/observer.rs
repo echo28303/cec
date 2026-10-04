@@ -78,6 +78,7 @@ pub struct VerifiedReplay {
     native_tip: Id,
     engine_genesis_sha256: Id,
     blocks: Vec<BlockEvidence>,
+    genesis_state_hash: Id,
 }
 
 impl VerifiedReplay {
@@ -186,6 +187,7 @@ impl VerifiedReplay {
             native_tip,
             engine_genesis_sha256: genesis.engine_sha256(),
             blocks: evidence,
+            genesis_state_hash: genesis.ledger().state_hash(),
         })
     }
 
@@ -203,5 +205,9 @@ impl VerifiedReplay {
 
     pub fn blocks(&self) -> &[BlockEvidence] {
         &self.blocks
+    }
+    /// Trusted height-zero prefix, pinned by the independently verified genesis.
+    pub fn genesis_state_hash(&self) -> Id {
+        self.genesis_state_hash
     }
 }

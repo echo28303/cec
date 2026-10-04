@@ -6,7 +6,7 @@ use cec_core::{
     certificate::{Certificate, Receipt, VerifiedCertificate},
     wire::{Context, Phase},
 };
-use cec_crypto::{NativeCrypto, VerifiedPayment};
+use cec_crypto::{NativeCrypto, PaymentKind, VerifiedPayment};
 use cec_ledger::{Ledger, PreparedCheckpoint};
 #[cfg(test)]
 use std::sync::{Condvar, Mutex};
@@ -16,6 +16,7 @@ pub(crate) struct Validated {
     pub context: Context,
     pub payment: Option<VerifiedPayment>,
     pub reserve: Option<VerifiedCertificate>,
+    pub final_certificate: Option<VerifiedCertificate>,
     pub prepared: Option<PreparedCheckpoint>,
 }
 impl Validated {
@@ -40,6 +41,7 @@ impl Validated {
             context: ledger.context(),
             payment: None,
             reserve: None,
+            final_certificate: None,
             prepared: None,
         };
         let native = |raw: &[u8]| {
@@ -57,9 +59,21 @@ impl Validated {
             })
         };
         match event {
-            Event::Reserve(raw) => v.payment = Some(native(raw)?),
+            Event::Reserve(raw) | Event::Recover(raw) => {
+                let payment = native(raw)?;
+                let recovery = matches!(event, Event::Recover(_));
+                if recovery != (payment.kind() == PaymentKind::Recovery)
+                    || (recovery && !ledger.descriptor().recovery_enabled())
+                {
+                    return Err(StoreError::Configuration);
+                }
+                v.payment = Some(payment);
+            }
             Event::Publish { payment, rc } => {
                 let p = native(payment)?;
+                if p.kind() != PaymentKind::Ordinary {
+                    return Err(StoreError::Configuration);
+                }
                 let rc = Certificate::decode(rc, ledger.descriptor().roster())?
                     .verify(&ledger.context(), ledger.descriptor().roster())?;
                 if rc.phase() != Phase::Reserve || rc.tx_id() != *p.tx_id() {
@@ -75,7 +89,14 @@ impl Validated {
                     ledger.descriptor().roster(),
                     ledger.descriptor().limits().max_transaction_bytes,
                 )?;
-                v.payment = Some(native(receipt.payment)?);
+                let payment = native(receipt.payment)?;
+                if receipt.is_recovery() != (payment.kind() == PaymentKind::Recovery)
+                    || (receipt.is_recovery() && !ledger.descriptor().recovery_enabled())
+                {
+                    return Err(StoreError::Configuration);
+                }
+                v.payment = Some(payment);
+                v.final_certificate = Some(receipt.publish);
                 v.reserve = Some(receipt.reserve);
             }
             Event::Stage {
@@ -91,6 +112,7 @@ impl Validated {
             context: prepared.context(),
             payment: None,
             reserve: None,
+            final_certificate: None,
             prepared: Some(prepared),
         }
     }

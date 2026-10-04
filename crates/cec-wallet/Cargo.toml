@@ -33,6 +33,7 @@ thiserror.workspace = true
 hex.workspace = true
 
 [dev-dependencies]
+cec-store = { path = "../cec-store", version = "=0.1.0" }
 rand_core_10 = { package = "rand_core", version = "=0.10.1", default-features = false }
 rand_10 = { package = "rand", version = "=0.10.2", default-features = false, features = ["sys_rng"] }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }

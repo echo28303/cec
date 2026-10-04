@@ -109,11 +109,28 @@ fn certificate(ledger: &Ledger, phase: Phase, tx: Id, votes: &[Vote]) -> Vec<u8>
     .unwrap()
 }
 fn unsigned_fixture(root: &Path) -> (Ledger, Vec<ProvisionedIdentity>, Vec<u8>, Vec<u8>) {
+    let (ledger, ids, mut payments) = payment_fixture(root, false);
+    let conflicting = payments.pop().unwrap();
+    let payment = payments.pop().unwrap();
+    (ledger, ids, payment, conflicting)
+}
+fn payment_fixture(
+    root: &Path,
+    recovery: bool,
+) -> (Ledger, Vec<ProvisionedIdentity>, Vec<Vec<u8>>) {
     let ids = (0..4)
         .map(|i| ProvisionedIdentity::provision(&cfg(root, i).identity).unwrap())
         .collect::<Vec<_>>();
     let members=ids.iter().map(|id|json!({"cec_public_key_hex":hex::encode(id.public_key()),"comet_public_key_hex":hex::encode(SigningKey::from_bytes(&rand_seed()).verifying_key().to_bytes()),"transport_peer_id":Keypair::generate_ed25519().public().to_peer_id().to_string()})).collect::<Vec<_>>();
     let raw=cj::encode(&json!({"schema_version":"cec-network-descriptor-v0","protocol_version":0,"epoch":0,"network_nonce_hex":hex::encode(rand_seed()),"mode":"cec","profile_id_hex":hex::encode(cec_crypto::reference_profile_id()),"roster":members,"fixed_fee_atomic":"1","consensus_limits":{"max_transaction_bytes":10000,"max_frame_bytes":65536,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64}})).unwrap();
+    let raw = if recovery {
+        let mut value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        value["schema_version"] = json!("cec-network-descriptor-v1");
+        value["recovery_contract"] = json!("cec-safe-contention-recovery-v1");
+        cj::encode(&value).unwrap()
+    } else {
+        raw
+    };
     let descriptor = NetworkDescriptor::parse(&raw).unwrap();
     let challenge = rand_seed();
     let proofs = ids
@@ -165,10 +182,33 @@ fn unsigned_fixture(root: &Path) -> (Ledger, Vec<ProvisionedIdentity>, Vec<u8>, 
             ledger.tree().root(),
         )
         .unwrap();
+    let mut payments = vec![payment_t, payment_u];
+    if recovery {
+        payments.push(
+            crypto
+                .build_recovery_payment(
+                    &ledger.payment_context(),
+                    &[spend(0), spend(1)],
+                    &[PaymentOutput::new(destination, 199)],
+                    ledger.tree().root(),
+                )
+                .unwrap(),
+        );
+        payments.push(
+            crypto
+                .build_payment(
+                    &ledger.payment_context(),
+                    &[spend(2), spend(3)],
+                    &[PaymentOutput::new(destination, 199)],
+                    ledger.tree().root(),
+                )
+                .unwrap(),
+        );
+    }
     fs::write(root.join("descriptor.json"), raw).unwrap();
     fs::write(root.join("genesis.json"), artifacts.metadata).unwrap();
     fs::write(root.join("genesis.bin"), artifacts.bundles).unwrap();
-    (ledger, ids, payment_t, payment_u)
+    (ledger, ids, payments)
 }
 fn rand_seed() -> [u8; 32] {
     use rand_core::RngCore;
@@ -318,6 +358,8 @@ fn crash_child() {
         writer.inject(injected(point, Action::Exit, occurrence));
         if operation == "reserve" {
             let _ = writer.reserve(&fs::read(root.join("winner.bin")).unwrap());
+        } else if operation == "recover" {
+            let _ = writer.recover(&fs::read(root.join("recovery.bin")).unwrap());
         } else if operation == "publish" {
             let _ = writer.publish(
                 &fs::read(root.join("winner.bin")).unwrap(),
@@ -1457,3 +1499,6 @@ fn wal_fault(root: &Path, index: usize, operation: &str, mode: &str) {
     }
     println!("P2_NATIVE_WAL mode={mode} operation={operation} validator={index} PASS");
 }
+
+#[path = "recovery_tests.rs"]
+mod recovery_tests;

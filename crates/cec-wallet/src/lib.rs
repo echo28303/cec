@@ -11,10 +11,11 @@ pub use timings::{CommandStage, CommandTimings, WalletStage, WalletTimings};
 mod secret_store;
 
 use cec_abci::observer::VerifiedReplay;
+pub use cec_core::recovery::OperationStatus;
 use cec_core::{Id, certificate::Receipt};
 use cec_crypto::{
-    HEADER_BYTES, NativeCrypto, PAYMENT_BYTES, PaymentOutput, ReceivedNote, SpendInput,
-    VerifiedPayment,
+    HEADER_BYTES, NativeCrypto, PAYMENT_BYTES, PaymentKind, PaymentOutput, ReceivedNote,
+    SpendInput, VerifiedPayment,
 };
 use cec_ledger::{Ledger, Mode};
 use orchard::{
@@ -33,6 +34,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 const MAX_OPERATIONS: usize = 2048;
 const VERSION: &str = "cec-private-wallet-v1";
+const MAX_CONTRADICTION_BYTES: usize = secret_store::MAX_SECRET_BYTES / 4 - 128;
 
 /// Read the current Rayon pool width for setup/runtime resource verification.
 /// This returns configured capacity, not utilization or an OS thread ceiling.
@@ -96,6 +98,10 @@ pub enum WalletError {
     Entropy,
     #[error("UNKNOWN_OUTGOING_OPERATION")]
     UnknownOperation,
+    #[error("RECOVERY_NOT_AUTHORIZED_OR_GUARDED")]
+    RecoveryGuarded,
+    #[error("TERMINAL_OR_SUPERSEDED_OPERATION")]
+    TerminalOperation,
 }
 pub type Result<T> = std::result::Result<T, WalletError>;
 
@@ -160,6 +166,8 @@ enum OperationState {
     Final,
     Checkpointed,
     Conflicted,
+    Recovered,
+    Guarded,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +177,9 @@ struct Operation {
     bytes: Vec<u8>,
     inputs: Vec<Id>,
     state: OperationState,
+    /// Local-only association; never part of transmitted transaction bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_of: Option<Id>,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -200,6 +211,12 @@ struct WalletDisk {
     next_receiver: [u8; 11],
     next_change: [u8; 11],
     seed_only_guard: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    contradiction_guard: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contradiction_evidence: Option<CachedReceipt>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    resolution_cursor: usize,
     observed: Option<Observed>,
     operations: Vec<Operation>,
     receipts: Vec<CachedReceipt>,
@@ -262,6 +279,9 @@ impl Wallet {
             next_receiver: [0; 11],
             next_change: [0; 11],
             seed_only_guard: false,
+            contradiction_guard: false,
+            contradiction_evidence: None,
+            resolution_cursor: 0,
             observed: None,
             operations: Vec::new(),
             receipts: Vec::new(),
@@ -312,6 +332,9 @@ impl Wallet {
             next_receiver: random_diversifier()?,
             next_change: random_diversifier()?,
             seed_only_guard: true,
+            contradiction_guard: false,
+            contradiction_evidence: None,
+            resolution_cursor: 0,
             observed: None,
             operations: Vec::new(),
             receipts: Vec::new(),
@@ -341,11 +364,11 @@ impl Wallet {
     }
 
     pub fn export_journal(&self, path: &Path) -> Result<()> {
-        self.healthy()?;
+        self.persistence_known()?;
         self.store.export_journal(path)
     }
     pub fn export_seed(&self, path: &Path) -> Result<()> {
-        self.healthy()?;
+        self.persistence_known()?;
         let backup = SeedBackup {
             version: "cec-seed-backup-v1".into(),
             seed: self.disk.seed,
@@ -387,13 +410,14 @@ impl Wallet {
 
     /// Only the native signed-block observer can construct this history token.
     pub fn scan(&mut self, crypto: &NativeCrypto, history: &VerifiedReplay) -> Result<()> {
+        self.check_replay_prefix(history)?;
         self.scan_verified(crypto, history.ledger())
     }
 
     fn scan_verified(&mut self, crypto: &NativeCrypto, ledger: &Ledger) -> Result<()> {
         let scan_started = bench_events::start("wallet_scan");
-        self.healthy()?;
         self.check_history(ledger)?;
+        self.healthy()?;
         let mut next = self.disk.clone();
         if next.binding.is_none() {
             next.binding = Some(Binding {
@@ -441,16 +465,32 @@ impl Wallet {
             collect_payment(&mut notes, &fvk, p, Some(committed.first_position()))?;
         }
         for cached in &next.receipts {
-            let p = verify_receipt(crypto, ledger, &cached.bytes)?;
+            let p = verify_receipt_native(crypto, ledger, &cached.bytes)?;
             if *p.tx_id() != cached.tx {
                 return Err(WalletError::Artifact);
+            }
+            if receipt_conflicts(&p, ledger) {
+                if !ledger.descriptor().recovery_enabled() {
+                    return Err(WalletError::Receipt);
+                }
+                // Retain the genuine contradictory receipt and this complete
+                // authenticated prefix before refusing all further spending.
+                next.contradiction_guard = true;
+                if next.contradiction_evidence.is_none() {
+                    next.contradiction_evidence = Some(cached.clone());
+                }
+                next.observed = Some(Observed {
+                    height: ledger.height(),
+                    state_hash: ledger.state_hash(),
+                });
+                self.persist(next)?;
+                return Err(WalletError::RecoveryGuarded);
             }
             // Full history already assigned positions for checkpointed outputs.
             if !ledger.applied().contains_key(p.tx_id()) {
                 collect_payment(&mut notes, &fvk, &p, None)?;
             }
         }
-        let mut locks = BTreeSet::new();
         for operation in &mut next.operations {
             let p = crypto
                 .verify_payment(
@@ -460,6 +500,8 @@ impl Wallet {
                 )
                 .map_err(|_| WalletError::Artifact)?;
             if *p.tx_id() != operation.tx
+                || (p.kind() == PaymentKind::Recovery) != operation.recovery_of.is_some()
+                || (p.kind() == PaymentKind::Recovery && !ledger.descriptor().recovery_enabled())
                 || operation
                     .inputs
                     .iter()
@@ -467,16 +509,53 @@ impl Wallet {
             {
                 return Err(WalletError::Artifact);
             }
-            locks.extend(operation.inputs.iter().copied());
             if ledger.applied().contains_key(&operation.tx) {
                 operation.state = OperationState::Checkpointed;
-            } else if operation.inputs.iter().any(|nf| {
+            } else if p.nullifiers().iter().any(|nf| {
                 ledger
                     .spends()
                     .get(nf)
                     .is_some_and(|tx| *tx != operation.tx)
             }) {
                 operation.state = OperationState::Conflicted;
+            } else if next.receipts.iter().any(|r| r.tx == operation.tx) {
+                operation.state = OperationState::Final;
+            } else {
+                operation.state = OperationState::Pending;
+            }
+        }
+        let recovered: BTreeSet<_> = next
+            .operations
+            .iter()
+            .filter(|op| op.state == OperationState::Checkpointed)
+            .filter_map(|op| op.recovery_of)
+            .collect();
+        for operation in &mut next.operations {
+            if recovered.contains(&operation.tx) {
+                if operation.state == OperationState::Checkpointed {
+                    return Err(WalletError::Receipt);
+                }
+                // Inclusion of a linked subset is insufficient if any original
+                // real input remains unspent. Independently enforce coverage
+                // before dropping the root lock, including malformed journals.
+                if operation
+                    .inputs
+                    .iter()
+                    .any(|nf| !ledger.spends().contains_key(nf))
+                {
+                    operation.state = OperationState::Guarded;
+                } else {
+                    operation.state = OperationState::Recovered;
+                }
+            }
+        }
+        // Validate linked real-input overlap only after independently verifying
+        // every operation. Locks are derived from authenticated terminal state.
+        validate_disk(&next)?;
+        let mut locks = BTreeSet::new();
+        for operation in &next.operations {
+            if operation_locks_inputs(operation.state, ledger.descriptor().recovery_enabled()) {
+                locks.extend(operation.inputs.iter().copied());
             }
         }
         let witness_started = bench_events::start("wallet_scan_witness_reconstruction");
@@ -515,7 +594,7 @@ impl Wallet {
             state_hash: ledger.state_hash(),
         });
         let persist_started = bench_events::start("wallet_scan_persistence");
-        self.persist(next)?;
+        self.persist_with_headroom(next, contradiction_headroom(ledger)?)?;
         bench_events::end("wallet_scan_persistence", persist_started);
         self.notes = notes;
         self.ledger = Some(ledger.clone());
@@ -532,8 +611,27 @@ impl Wallet {
         self.healthy()?;
         let ledger = self.ledger.as_ref().ok_or(WalletError::NotSynchronized)?;
         let receipt_started = bench_events::start("receipt_decode_verify");
-        let payment = verify_receipt(crypto, ledger, raw)?;
+        let payment = verify_receipt_native(crypto, ledger, raw)?;
         bench_events::end("receipt_decode_verify", receipt_started);
+        if receipt_conflicts(&payment, ledger) {
+            if !ledger.descriptor().recovery_enabled() {
+                return Err(WalletError::Receipt);
+            }
+            let mut next = self.disk.clone();
+            if next.contradiction_evidence.is_none() {
+                next.contradiction_evidence = Some(CachedReceipt {
+                    tx: *payment.tx_id(),
+                    bytes: raw.to_vec(),
+                });
+            }
+            next.contradiction_guard = true;
+            next.observed = Some(Observed {
+                height: ledger.height(),
+                state_hash: ledger.state_hash(),
+            });
+            self.persist(next)?;
+            return Err(WalletError::RecoveryGuarded);
+        }
         let fvk = self.viewing_key()?;
         let mut received = BTreeMap::new();
         collect_payment(&mut received, &fvk, &payment, None)?;
@@ -855,6 +953,7 @@ impl Wallet {
             bytes: bytes.clone(),
             inputs: input_nullifiers.clone(),
             state: OperationState::Pending,
+            recovery_of: None,
         });
         timings::wallet_mark(&mut timings, WalletStage::JournalSyncStarted);
         self.persist(next)?;
@@ -871,6 +970,281 @@ impl Wallet {
         Ok(Submission { tx, bytes })
     }
 
+    /// Prepare one genuine self-transfer of the original operation's locked
+    /// notes. This supplies no release authority until authenticated inclusion.
+    /// Subsequent calls preserve the exact existing recovery payment identity.
+    pub fn prepare_recovery(&mut self, crypto: &NativeCrypto, tx: &Id) -> Result<Submission> {
+        self.healthy()?;
+        self.store.check_current()?;
+        let ledger = self.ledger.as_ref().ok_or(WalletError::NotSynchronized)?;
+        if !ledger.descriptor().recovery_enabled() || self.disk.seed_only_guard {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let operation = self
+            .disk
+            .operations
+            .iter()
+            .find(|op| op.tx == *tx)
+            .ok_or(WalletError::UnknownOperation)?;
+        if operation.recovery_of.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if !matches!(
+            operation.state,
+            OperationState::Pending | OperationState::Conflicted
+        ) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let original = crypto
+            .verify_payment(
+                &operation.bytes,
+                &ledger.payment_context(),
+                ledger.accepted_roots(),
+            )
+            .map_err(|_| WalletError::Artifact)?;
+        if original.kind() != PaymentKind::Ordinary
+            || *original.tx_id() != *tx
+            || ledger.applied().contains_key(tx)
+            || operation
+                .inputs
+                .iter()
+                .any(|nf| !original.nullifiers().contains(nf))
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        // Re-derive eligibility from current committed effects, never from the
+        // cached operation state alone. Every survivor stays locked until the
+        // recovery payment itself checkpoints; conflict is not availability.
+        let conflicted = original
+            .nullifiers()
+            .iter()
+            .any(|nf| ledger.spends().get(nf).is_some_and(|owner| *owner != *tx));
+        if (operation.state == OperationState::Conflicted) != conflicted {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let survivor_inputs = operation
+            .inputs
+            .iter()
+            .filter(|nf| !ledger.spends().contains_key(*nf))
+            .copied()
+            .collect::<Vec<_>>();
+        if survivor_inputs.is_empty() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        // A cached authentic final receipt blocks recovery even when it names
+        // a different operation sharing an input. Absence supplies no authority;
+        // validators must still establish the Recover quorum independently.
+        let existing_recovery = self
+            .disk
+            .operations
+            .iter()
+            .find(|op| op.recovery_of == Some(*tx));
+        for cached in &self.disk.receipts {
+            let final_payment = verify_receipt(crypto, ledger, &cached.bytes)?;
+            if final_payment
+                .nullifiers()
+                .iter()
+                .any(|nf| survivor_inputs.contains(nf))
+                && !existing_recovery.is_some_and(|recovery| recovery.tx == *final_payment.tx_id())
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        if let Some(recovery) = existing_recovery {
+            // Keep the first chosen exact candidate and its durable guard. A
+            // subsequently invalidated child cannot authorize survivor release
+            // or an endless retry of an already terminal transaction.
+            if recovery.state == OperationState::Conflicted {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            return self.retry(&recovery.tx);
+        }
+        if self.disk.operations.len() >= MAX_OPERATIONS {
+            return Err(WalletError::Limit);
+        }
+        let sk = self.spending_key()?;
+        let fvk = FullViewingKey::from(&sk);
+        let mut inputs = Vec::with_capacity(survivor_inputs.len());
+        let mut total = 0u128;
+        for nf in &survivor_inputs {
+            let note = self.notes.get(nf).ok_or(WalletError::RecoveryGuarded)?;
+            if note.state != NoteState::Pending || ledger.spends().contains_key(nf) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let position = note.position.ok_or(WalletError::RecoveryGuarded)?;
+            if ledger.commitments().get(position as usize) != Some(&note.commitment) {
+                return Err(WalletError::Note);
+            }
+            inputs.push(SpendInput {
+                spending_key: sk.clone(),
+                note: note.note,
+                path: ledger
+                    .tree()
+                    .witness(position)
+                    .map_err(|_| WalletError::Note)?,
+            });
+            total = total
+                .checked_add(u128::from(note.note.value().inner()))
+                .ok_or(WalletError::Arithmetic)?;
+        }
+        let amount = total
+            .checked_sub(u128::from(ledger.payment_context().fee))
+            .filter(|amount| *amount > 0)
+            .ok_or(WalletError::Insufficient)?;
+        let amount = u64::try_from(amount).map_err(|_| WalletError::Arithmetic)?;
+        let mut next = self.disk.clone();
+        let receiver = fvk.address_at(
+            zip32::DiversifierIndex::from(next.next_change),
+            Scope::Internal,
+        );
+        increment_diversifier(&mut next.next_change)?;
+        let bytes = crypto
+            .build_recovery_payment(
+                &ledger.payment_context(),
+                &inputs,
+                &[PaymentOutput::new(receiver, amount)],
+                ledger.tree().root(),
+            )
+            .map_err(|_| WalletError::Crypto)?;
+        let recovery = crypto
+            .verify_payment(&bytes, &ledger.payment_context(), ledger.accepted_roots())
+            .map_err(|_| WalletError::Crypto)?;
+        if recovery.kind() != PaymentKind::Recovery
+            || survivor_inputs
+                .iter()
+                .any(|nf| !recovery.nullifiers().contains(nf))
+        {
+            return Err(WalletError::Note);
+        }
+        let recovery_tx = *recovery.tx_id();
+        next.operations.push(Operation {
+            tx: recovery_tx,
+            bytes: bytes.clone(),
+            inputs: survivor_inputs,
+            state: OperationState::Pending,
+            recovery_of: Some(*tx),
+        });
+        self.persist(next)?;
+        Ok(Submission {
+            tx: recovery_tx,
+            bytes,
+        })
+    }
+
+    /// Local semantic status after independent synchronization. No private
+    /// notes, amounts, real-input subsets or recovery associations are exposed.
+    pub fn operation_state(&self, tx: &Id) -> Result<OperationStatus> {
+        self.persistence_known()?;
+        self.store.check_current()?;
+        if self.disk.contradiction_guard {
+            return Ok(OperationStatus::Guarded);
+        }
+        let Some(operation) = self.disk.operations.iter().find(|op| op.tx == *tx) else {
+            return Ok(OperationStatus::Unknown);
+        };
+        if self.disk.seed_only_guard {
+            return Ok(OperationStatus::Guarded);
+        }
+        let Some(ledger) = self.ledger.as_ref() else {
+            return Ok(OperationStatus::Unknown);
+        };
+        Ok(match operation.state {
+            OperationState::Checkpointed => OperationStatus::Checkpointed,
+            OperationState::Conflicted if !ledger.descriptor().recovery_enabled() => {
+                OperationStatus::Guarded
+            }
+            OperationState::Conflicted if operation.recovery_of.is_some() => {
+                OperationStatus::Guarded
+            }
+            OperationState::Conflicted => match self
+                .disk
+                .operations
+                .iter()
+                .find(|child| child.recovery_of == Some(*tx))
+            {
+                Some(child) if child.state == OperationState::Conflicted => {
+                    OperationStatus::Guarded
+                }
+                Some(_) => OperationStatus::Resolving,
+                None => OperationStatus::Conflicted,
+            },
+            OperationState::Recovered => OperationStatus::Recovered,
+            OperationState::Guarded => OperationStatus::Guarded,
+            OperationState::Final => OperationStatus::FinalNotYetSpendable,
+            OperationState::Pending
+                if self.disk.operations.iter().any(|child| {
+                    child.recovery_of == Some(*tx) && child.state == OperationState::Conflicted
+                }) =>
+            {
+                OperationStatus::Guarded
+            }
+            OperationState::Pending
+                if self
+                    .disk
+                    .operations
+                    .iter()
+                    .any(|op| op.recovery_of == Some(*tx))
+                    || operation.recovery_of.is_some() =>
+            {
+                OperationStatus::Resolving
+            }
+            OperationState::Pending => OperationStatus::Pending,
+        })
+    }
+
+    /// Whether an original needs an explicit bounded resolution pass. This
+    /// scheduling result supplies no receipt, release or spending authority.
+    pub fn recovery_eligible(&self, tx: &Id) -> Result<bool> {
+        self.persistence_known()?;
+        self.store.check_current()?;
+        if self.disk.contradiction_guard || self.disk.seed_only_guard {
+            return Ok(false);
+        }
+        let ledger = self.ledger.as_ref().ok_or(WalletError::NotSynchronized)?;
+        if !ledger.descriptor().recovery_enabled() {
+            return Ok(false);
+        }
+        Ok(self
+            .disk
+            .operations
+            .iter()
+            .find(|op| op.tx == *tx)
+            .is_some_and(|op| resolution_root_eligible(&self.disk, op, ledger)))
+    }
+
+    /// Select one bounded, rotating pass of unresolved original operations.
+    /// The cursor is scheduling metadata only; it never supplies fund authority.
+    pub fn resolution_batch(&mut self, limit: usize) -> Result<(Vec<Id>, bool)> {
+        self.persistence_known()?;
+        self.store.check_current()?;
+        if !(1..=16).contains(&limit) {
+            return Err(WalletError::Limit);
+        }
+        if self.disk.contradiction_guard || self.disk.seed_only_guard {
+            return Ok((Vec::new(), false));
+        }
+        self.healthy()?;
+        let ledger = self.ledger.as_ref().ok_or(WalletError::NotSynchronized)?;
+        if !ledger.descriptor().recovery_enabled() {
+            return Ok((Vec::new(), false));
+        }
+        let eligible = self
+            .disk
+            .operations
+            .iter()
+            .filter(|op| resolution_root_eligible(&self.disk, op, ledger))
+            .map(|op| op.tx)
+            .collect::<BTreeSet<_>>();
+        let (roots, more_pending, cursor) =
+            resolution_selection_filtered(&self.disk, limit, Some(&eligible))?;
+        if !roots.is_empty() {
+            let mut next = self.disk.clone();
+            next.resolution_cursor = cursor;
+            self.persist(next)?;
+        }
+        Ok((roots, more_pending))
+    }
+
     pub fn retry(&self, tx: &Id) -> Result<Submission> {
         self.healthy()?;
         self.store.check_current()?;
@@ -880,6 +1254,29 @@ impl Wallet {
             .iter()
             .find(|p| p.tx == *tx)
             .ok_or(WalletError::UnknownOperation)?;
+        if matches!(
+            operation.state,
+            OperationState::Checkpointed
+                | OperationState::Conflicted
+                | OperationState::Recovered
+                | OperationState::Guarded
+        ) || self
+            .disk
+            .operations
+            .iter()
+            .any(|op| op.recovery_of == Some(*tx))
+            || operation.recovery_of.is_some_and(|original| {
+                self.disk.operations.iter().any(|op| {
+                    op.tx == original
+                        && matches!(
+                            op.state,
+                            OperationState::Final | OperationState::Checkpointed
+                        )
+                })
+            })
+        {
+            return Err(WalletError::TerminalOperation);
+        }
         Ok(Submission {
             tx: *tx,
             bytes: operation.bytes.clone(),
@@ -916,7 +1313,12 @@ impl Wallet {
         self.disk
             .operations
             .iter()
-            .filter(|p| p.state != OperationState::Checkpointed)
+            .filter(|p| {
+                !matches!(
+                    p.state,
+                    OperationState::Checkpointed | OperationState::Recovered
+                )
+            })
             .map(|p| p.tx)
     }
 
@@ -927,6 +1329,14 @@ impl Wallet {
                 || (ledger.height() == o.height && ledger.state_hash() != o.state_hash)
         }) {
             return Err(WalletError::History);
+        }
+        Ok(())
+    }
+    fn check_replay_prefix(&self, history: &VerifiedReplay) -> Result<()> {
+        self.persistence_known()?;
+        self.check_history(history.ledger())?;
+        if let Some(observed) = &self.disk.observed {
+            check_observed_prefix(observed, history.genesis_state_hash(), history.blocks())?;
         }
         Ok(())
     }
@@ -953,6 +1363,14 @@ impl Wallet {
         Ok(FullViewingKey::from(&self.spending_key()?))
     }
     fn healthy(&self) -> Result<()> {
+        self.persistence_known()?;
+        if self.disk.contradiction_guard {
+            Err(WalletError::RecoveryGuarded)
+        } else {
+            Ok(())
+        }
+    }
+    fn persistence_known(&self) -> Result<()> {
         if self.uncertain {
             Err(WalletError::PersistenceUncertain)
         } else {
@@ -960,6 +1378,15 @@ impl Wallet {
         }
     }
     fn persist(&mut self, next: WalletDisk) -> Result<()> {
+        let headroom = self
+            .ledger
+            .as_ref()
+            .map(contradiction_headroom)
+            .transpose()?
+            .unwrap_or(0);
+        self.persist_with_headroom(next, headroom)
+    }
+    fn persist_with_headroom(&mut self, next: WalletDisk, headroom: usize) -> Result<()> {
         validate_disk(&next)?;
         if next == self.disk {
             if let Err(error) = self.store.check_current() {
@@ -969,6 +1396,14 @@ impl Wallet {
             return Ok(());
         }
         let encoded = encode(&next)?;
+        if !next.contradiction_guard
+            && encoded
+                .len()
+                .checked_add(headroom)
+                .is_none_or(|total| total > secret_store::MAX_SECRET_BYTES)
+        {
+            return Err(WalletError::Limit);
+        }
         if let Err(error) = self.store.save(&encoded) {
             self.uncertain = true;
             return Err(error);
@@ -999,6 +1434,117 @@ fn decode_disk(raw: &[u8]) -> Result<WalletDisk> {
     Ok(disk)
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+#[cfg(test)]
+fn resolution_selection(disk: &WalletDisk, limit: usize) -> Result<(Vec<Id>, bool, usize)> {
+    resolution_selection_filtered(disk, limit, None)
+}
+
+fn resolution_selection_filtered(
+    disk: &WalletDisk,
+    limit: usize,
+    eligible: Option<&BTreeSet<Id>>,
+) -> Result<(Vec<Id>, bool, usize)> {
+    if !(1..=16).contains(&limit) {
+        return Err(WalletError::Limit);
+    }
+    let roots = disk
+        .operations
+        .iter()
+        .filter(|operation| {
+            eligible.is_none_or(|ids| ids.contains(&operation.tx))
+                && operation.recovery_of.is_none()
+                && matches!(
+                    operation.state,
+                    OperationState::Pending | OperationState::Conflicted
+                )
+                && !disk.operations.iter().any(|child| {
+                    child.recovery_of == Some(operation.tx)
+                        && child.state == OperationState::Conflicted
+                })
+        })
+        .map(|operation| operation.tx)
+        .collect::<Vec<_>>();
+    if roots.is_empty() {
+        return Ok((Vec::new(), false, 0));
+    }
+    let start = disk.resolution_cursor % roots.len();
+    let count = limit.min(roots.len());
+    let batch = (0..count)
+        .map(|offset| roots[(start + offset) % roots.len()])
+        .collect();
+    Ok((batch, roots.len() > count, (start + count) % roots.len()))
+}
+
+fn contradiction_headroom(ledger: &Ledger) -> Result<usize> {
+    if !ledger.descriptor().recovery_enabled() {
+        return Ok(0);
+    }
+    let bytes = cec_core::certificate::Certificate::max_size(ledger.descriptor().roster())
+        .map_err(|_| WalletError::Limit)?
+        .checked_mul(2)
+        .and_then(|certs| certs.checked_add(PAYMENT_BYTES + 12))
+        .filter(|bytes| *bytes <= MAX_CONTRADICTION_BYTES)
+        .ok_or(WalletError::Limit)?;
+    // JSON byte arrays need at most four characters per byte. The remaining
+    // reserve covers field names, transaction IDs, guard and observed prefix.
+    bytes
+        .checked_mul(4)
+        .and_then(|bytes| bytes.checked_add(512))
+        .ok_or(WalletError::Limit)
+}
+
+fn operation_locks_inputs(state: OperationState, _recovery_enabled: bool) -> bool {
+    matches!(
+        state,
+        OperationState::Pending
+            | OperationState::Final
+            | OperationState::Conflicted
+            | OperationState::Guarded
+    )
+}
+
+fn resolution_root_eligible(disk: &WalletDisk, op: &Operation, ledger: &Ledger) -> bool {
+    op.recovery_of.is_none()
+        && matches!(
+            op.state,
+            OperationState::Pending | OperationState::Conflicted
+        )
+        && op.inputs.iter().any(|nf| !ledger.spends().contains_key(nf))
+        && !disk.operations.iter().any(|child| {
+            child.recovery_of == Some(op.tx) && child.state == OperationState::Conflicted
+        })
+}
+
+// A structural consistency check over evidence already authenticated by the
+// sole public scan entrypoint. This does not construct an inclusion token.
+fn check_observed_prefix(
+    observed: &Observed,
+    genesis_state_hash: Id,
+    blocks: &[cec_abci::observer::BlockEvidence],
+) -> Result<()> {
+    let state_hash = if observed.height == 0 {
+        genesis_state_hash
+    } else {
+        blocks
+            .get(usize::try_from(observed.height - 1).map_err(|_| WalletError::History)?)
+            .filter(|block| block.height == observed.height)
+            .ok_or(WalletError::History)?
+            .state_hash
+    };
+    if state_hash != observed.state_hash {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+
 fn validate_disk(disk: &WalletDisk) -> Result<()> {
     // A retained historical wallet is usable only by its matching historical
     // binary. This check also protects address/export before ledger bootstrap.
@@ -1006,11 +1552,26 @@ fn validate_disk(disk: &WalletDisk) -> Result<()> {
     if disk.version != VERSION
         || disk.operations.len() > MAX_OPERATIONS
         || disk.receipts.len() > MAX_OPERATIONS
+        || disk.resolution_cursor >= MAX_OPERATIONS
+    {
+        return Err(WalletError::Artifact);
+    }
+    if disk.contradiction_guard
+        && (disk.observed.is_none() || disk.contradiction_evidence.is_none())
+    {
+        return Err(WalletError::Artifact);
+    }
+    if disk
+        .contradiction_evidence
+        .as_ref()
+        .is_some_and(|evidence| {
+            !disk.contradiction_guard || evidence.bytes.len() > MAX_CONTRADICTION_BYTES
+        })
     {
         return Err(WalletError::Artifact);
     }
     let mut ids = BTreeSet::new();
-    let mut locked = BTreeSet::new();
+    let mut operations = BTreeMap::new();
     for operation in &disk.operations {
         let binding = disk.binding.as_ref().ok_or(WalletError::Artifact)?;
         let context = cec_crypto::PaymentContext {
@@ -1019,16 +1580,67 @@ fn validate_disk(disk: &WalletDisk) -> Result<()> {
             profile_id: disk.profile,
             fee: binding.fee,
         };
+        let expected_header = context
+            .header_bytes_for(if operation.recovery_of.is_some() {
+                PaymentKind::Recovery
+            } else {
+                PaymentKind::Ordinary
+            })
+            .map_err(|_| WalletError::Artifact)?;
         if operation.bytes.len() != PAYMENT_BYTES
-            || operation.bytes[..HEADER_BYTES]
-                != context.header_bytes().map_err(|_| WalletError::Artifact)?
+            || operation.bytes[..HEADER_BYTES] != expected_header
             || cec_crypto::transaction_id(&operation.bytes) != operation.tx
             || !ids.insert(operation.tx)
             || operation.inputs.is_empty()
             || operation.inputs.len() > 2
-            || operation.inputs.iter().any(|nf| !locked.insert(*nf))
+            || operation.inputs.iter().collect::<BTreeSet<_>>().len() != operation.inputs.len()
         {
             return Err(WalletError::Artifact);
+        }
+        operations.insert(operation.tx, operation);
+    }
+    let mut recovery_children = BTreeMap::new();
+    for operation in &disk.operations {
+        if let Some(original_tx) = operation.recovery_of {
+            let original = operations.get(&original_tx).ok_or(WalletError::Artifact)?;
+            if original.recovery_of.is_some()
+                || original.tx == operation.tx
+                || (original.state == OperationState::Pending
+                    && original.inputs != operation.inputs)
+                || operation
+                    .inputs
+                    .iter()
+                    .any(|nf| !original.inputs.contains(nf))
+                || recovery_children.insert(original_tx, operation).is_some()
+            {
+                return Err(WalletError::Artifact);
+            }
+        }
+    }
+    for operation in &disk.operations {
+        if operation.state == OperationState::Recovered
+            && (operation.recovery_of.is_some()
+                || !recovery_children
+                    .get(&operation.tx)
+                    .is_some_and(|recovery| recovery.state == OperationState::Checkpointed))
+        {
+            return Err(WalletError::Artifact);
+        }
+    }
+    let mut locked = BTreeMap::new();
+    for operation in &disk.operations {
+        if !operation_locks_inputs(operation.state, true) {
+            continue;
+        }
+        for nf in &operation.inputs {
+            if let Some(previous_tx) = locked.insert(*nf, operation.tx) {
+                let previous = operations.get(&previous_tx).ok_or(WalletError::Artifact)?;
+                if operation.recovery_of != Some(previous_tx)
+                    && previous.recovery_of != Some(operation.tx)
+                {
+                    return Err(WalletError::Artifact);
+                }
+            }
         }
     }
     ids.clear();
@@ -1041,6 +1653,27 @@ fn validate_disk(disk: &WalletDisk) -> Result<()> {
 }
 
 fn verify_receipt(crypto: &NativeCrypto, ledger: &Ledger, bytes: &[u8]) -> Result<VerifiedPayment> {
+    let payment = verify_receipt_native(crypto, ledger, bytes)?;
+    if receipt_conflicts(&payment, ledger) {
+        return Err(WalletError::Receipt);
+    }
+    Ok(payment)
+}
+
+fn receipt_conflicts(payment: &VerifiedPayment, ledger: &Ledger) -> bool {
+    payment.nullifiers().iter().any(|nf| {
+        ledger
+            .spends()
+            .get(nf)
+            .is_some_and(|tx| *tx != *payment.tx_id())
+    })
+}
+
+fn verify_receipt_native(
+    crypto: &NativeCrypto,
+    ledger: &Ledger,
+    bytes: &[u8],
+) -> Result<VerifiedPayment> {
     if ledger.descriptor().mode() != Mode::Cec {
         return Err(WalletError::Receipt);
     }
@@ -1058,12 +1691,9 @@ fn verify_receipt(crypto: &NativeCrypto, ledger: &Ledger, bytes: &[u8]) -> Resul
             ledger.accepted_roots(),
         )
         .map_err(|_| WalletError::Receipt)?;
-    if payment.nullifiers().iter().any(|nf| {
-        ledger
-            .spends()
-            .get(nf)
-            .is_some_and(|tx| *tx != *payment.tx_id())
-    }) {
+    if (payment.kind() == PaymentKind::Recovery) != receipt.is_recovery()
+        || (payment.kind() == PaymentKind::Recovery && !ledger.descriptor().recovery_enabled())
+    {
         return Err(WalletError::Receipt);
     }
     Ok(payment)
@@ -1238,3 +1868,5 @@ mod tests;
 
 #[cfg(test)]
 mod proof_pool_tests;
+#[cfg(test)]
+mod recovery_tests;

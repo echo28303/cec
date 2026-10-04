@@ -23,6 +23,7 @@ pub struct Metrics {
     pub unresolved: AtomicU64,
     reserve_us: Mutex<VecDeque<u64>>,
     publish_us: Mutex<VecDeque<u64>>,
+    recover_us: Mutex<VecDeque<u64>>,
     collect_us: Mutex<VecDeque<u64>>,
     verify_us: Mutex<VecDeque<u64>>,
 }
@@ -41,6 +42,7 @@ pub(crate) enum Stage {
     RetainedReceipt,
     Reserve,
     Publish,
+    Recover,
     ReceiptRetention,
     ReceiptRelay,
     EngineSubmit,
@@ -236,19 +238,19 @@ impl Metrics {
             "evicted":evicted.to_string(), "sequence_exhausted":exhausted,
             "lock_losses":self.diagnostic_lock_losses.load(Ordering::Relaxed).to_string(),
             "scope":"rolling local observations since node metrics creation; snapshot does not drain; missing/cancelled/evicted observations are unknown; no wallet finality or cross-node clock inference",
-            "admission_scope":"Node SubmitPayment only; pre-handler HTTP capacity rejection unavailable; null tx when bounded decoding unavailable; attempted hash is not proof of validity",
+            "admission_scope":"Node SubmitPayment and SubmitRecovery; pre-handler HTTP capacity rejection unavailable; null tx when bounded decoding unavailable; attempted hash is not proof of validity",
             "outcome_scope":"SUCCESS is method success, not wallet finality; publication relay SUCCESS completes a scan, not a quorum",
-            "vote_scope":"reserve/publish counts unique checked phase votes; publication relay counts remote checked replies within one scan only; no accumulation across attempts",
+            "vote_scope":"reserve/publish/recover counts unique checked phase votes; publication relay counts remote checked replies within one scan only; no accumulation across attempts",
             "attempt_scope":"collector and receipt retries are zero-based 0..2; publication scans have no per-transaction attempt counter",
             "events":events})
     }
 
     pub fn phase(&self, phase: Phase, d: Duration) {
         record(
-            if phase == Phase::Reserve {
-                &self.reserve_us
-            } else {
-                &self.publish_us
+            match phase {
+                Phase::Reserve => &self.reserve_us,
+                Phase::Publish => &self.publish_us,
+                Phase::Recover => &self.recover_us,
             },
             d,
         );
@@ -265,7 +267,7 @@ impl Metrics {
         }
     }
     pub fn snapshot(&self) -> Value {
-        let mut value = json!({"diagnostics":self.diagnostic_snapshot(),"submitted":self.submitted.load(Ordering::Relaxed),"rejected":self.rejected.load(Ordering::Relaxed),"collector_completed":self.complete.load(Ordering::Relaxed),"collector_unresolved":self.unresolved.load(Ordering::Relaxed),"reserve":summary(&self.reserve_us),"publish":summary(&self.publish_us),"collector":summary(&self.collect_us),"verify":summary(&self.verify_us),"timing_scope":"monotonic within this node; bounded last1024 samples; collector completion is not wallet finality"});
+        let mut value = json!({"diagnostics":self.diagnostic_snapshot(),"submitted":self.submitted.load(Ordering::Relaxed),"rejected":self.rejected.load(Ordering::Relaxed),"collector_completed":self.complete.load(Ordering::Relaxed),"collector_unresolved":self.unresolved.load(Ordering::Relaxed),"reserve":summary(&self.reserve_us),"publish":summary(&self.publish_us),"recover":summary(&self.recover_us),"collector":summary(&self.collect_us),"verify":summary(&self.verify_us),"timing_scope":"monotonic within this node; bounded last1024 samples; collector completion is not wallet finality"});
         // Preserve the ordinary authenticated metrics contract when disabled.
         if self.bench_enabled() {
             value["bench_events"] = self.bench_events.snapshot();

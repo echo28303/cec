@@ -52,6 +52,8 @@ cec-wallet status --config FILE
 cec-wallet send --config FILE --request PRIVATE_JSON
 cec-wallet receive --config FILE --request PRIVATE_JSON --tx-id HEX
 cec-wallet retry --config FILE --tx-id HEX
+cec-wallet recover --config FILE --tx-id HEX
+cec-wallet resolve --config FILE
 cec-wallet export --config FILE --kind journal --output NEW_AGE_FILE
 cec-wallet export --config FILE --kind seed --output NEW_AGE_FILE
 cec-wallet restore --kind journal --wallet-dir NEW_DIR --keyring-dir EXISTING_KEYRING --archive AGE_FILE
@@ -95,6 +97,64 @@ unlock command. Complete journal restore requires the retained keyring's current
 ciphertext hash; stale backups fail closed. Keep the current journal and its
 separate keyring together in a controlled backup policy. A backup becomes stale
 after any wallet state change, including issuing another address.
+
+## Rust recovery contract
+
+`Wallet::operation_state(&tx)` returns the shared
+`cec_core::recovery::OperationStatus`: `Pending`, `Resolving`,
+`FinalNotYetSpendable`, `Checkpointed`, `Conflicted`, `Recovered`, `Guarded` or
+`Unknown`. Reopening a journal requires an independently verified scan before
+its operation status becomes authoritative again. The status contains no values,
+keys, real-input subsets or private recovery association.
+`Wallet::resolution_batch(limit)` selects at most 16 eligible unresolved original operations
+and persists its rotating cursor before returning their IDs. Repeated calls
+eventually visit later roots even while earlier roots remain unresolved. The
+cursor supplies no recovery or spending authority.
+
+On an opted-in `cec-network-descriptor-v1` network,
+`Wallet::prepare_recovery(&crypto, &original_tx)` prepares a genuine self-transfer
+of every still-unspent real input from the original pending or conflicted
+operation to the wallet's internal receiver, paying the network's fixed fee.
+`Wallet::recovery_eligible(&tx)` selects roots needing a resolution pass; it
+supplies no receipt, release or spending authority. It persists exact recovery bytes and
+the local original association before returning `Submission`; repeated calls
+reuse those bytes. Choosing recovery prevents further original-byte submission
+through `retry`. Recovery preparation never releases an input. Validators must
+independently establish the Recover certificate; even its final receipt leaves
+successor notes unavailable until signed checkpoint inclusion and a durable scan.
+
+After a recovery payment checkpoints, its original operation becomes `Recovered`.
+After a different transaction checkpoints either public nullifier of a losing
+operation, that operation becomes `Conflicted`; consumed notes remain spent,
+and every unspent owned survivor stays locked with zero spendable value. A
+withheld ordinary Publish quorum can still cover that survivor. A genuine
+Recover self-transfer must consume the complete unspent real-input subset;
+only its authenticated checkpoint creates a spendable successor. The parent
+progresses from `Conflicted` to `Resolving` when its child is persisted, then
+`Recovered` only when that child checkpoints and every parent real input is
+committed-spent. A malformed subset that omits an unspent survivor remains
+`Guarded`, retains all parent locks and pins the authenticated history.
+Historical transaction bytes remain in the journal.
+Legacy networks retain the losing operation's input guard. Terminal and
+superseded operations refuse `retry`, while unresolved recovery retries retain
+their exact transaction identity. If the selected recovery child is itself
+invalidated, the parent remains explicitly `Guarded`; this version retains the
+first child and refuses both its terminal retry and replacement candidates.
+
+An authentic ordinary final receipt touching a selected survivor prevents recovery preparation. Missing
+responses, timeout, changed anchors, incomplete history and receipt absence
+cannot release funds. Seed-only restoration retains its existing guard. A higher
+signed replay must include the previously observed state hash at its original
+height, including the trusted genesis prefix. The 2,048-operation/receipt and
+64 MiB plaintext journal limits remain finite; exhaustion refuses preparation.
+For v1 networks, an authentic receipt contradicting committed signed history
+durably latches `Guarded`, retaining the receipt and observed prefix. Reopening
+does not clear that guard; new spending and every retry refuse, and older replay
+cannot erase the contradictory history.
+One bounded dedicated contradiction record remains available when the ordinary
+receipt cache reaches its limit. Normal v1 writes reserve its serialization
+headroom within the same 64 MiB limit, preserving every historical cache entry.
+Encrypted archival exports remain available for a consistent guarded journal.
 
 ## Local operator workflow
 
@@ -208,9 +268,10 @@ local. Height zero verifies only the explicitly trusted genesis. A height older
 than this wallet has already observed is rejected; it is not a reset option.
 `--offline-height` is accepted only by `scan` and `status`.
 
-`retry` loads the saved bytes, checks the trusted run and endpoint identity, and
-submits those bytes unchanged. It does not rebuild a proof or perform a full
-checkpoint scan. `UNAVAILABLE`, `BUSY`, `NOT_READY`, a receipt `NOT_FOUND`, or a
+`retry` checks the trusted run and endpoint identity, independently synchronizes
+the complete signed checkpoint history, and submits saved bytes unchanged only
+while their operation remains eligible. It does not rebuild a proof. Terminal
+and superseded operations refuse retry. `UNAVAILABLE`, `BUSY`, `NOT_READY`, a receipt `NOT_FOUND`, or a
 missing reply never proves that no remote reservation exists. Keep the saved
 transaction and locks. If the sender process ended after persistence but before
 printing its ID, a subsequent verified `status` exposes retained pending IDs;
@@ -220,6 +281,28 @@ Another configured loopback node of the same trusted run can supply artifacts.
 Changing only `api_address` does not change the trust roots or authorize a
 different network. Bad or withheld public history can be downloaded again; its
 rejection does not remove private pending locks.
+
+### Resolve a pending operation
+
+```sh
+"$CEC_WALLET_BIN" recover --config "$CEC_ALICE_CONFIG" --tx-id "$CEC_TX_ID"
+"$CEC_WALLET_BIN" resolve --config "$CEC_ALICE_CONFIG"
+```
+
+The caller explicitly triggers resolution. `recover` targets one retained
+original transaction; `resolve` processes at most 16 eligible pending or
+conflicted original roots per pass and rotates across further roots on subsequent calls. These commands verify
+available history and receipts before preparing a recovery. A new recovery uses
+a genuine proof and pays the ordinary fixed fee; further calls retain its exact
+candidate bytes. Missing evidence can leave the operation resolving or guarded.
+Neither command releases notes because a receipt is absent or time has passed.
+Ordinary scans automatically apply newly available authenticated checkpoint
+evidence without creating a recovery transaction themselves.
+
+Recovery command output is explicit private operator output. Any displayed
+original/recovery transaction association must stay out of public exports,
+default node logs and metrics. Transmitted native transactions contain no
+wallet-private association, amount, receiver or real-input subset field.
 
 ### Encrypted backups and recovery
 

@@ -2,7 +2,7 @@
 use crate::certificate_cache::CertificateCache;
 use crate::{
     Error, Id, Result,
-    wire::{Context, Phase, Reader, hash, put_bytes},
+    wire::{Context, HEADER_SIZE, Phase, Reader, hash, put_bytes},
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use std::{
@@ -348,11 +348,17 @@ impl<'a> Receipt<'a> {
         let publish = Certificate::decode(r.bytes(max_cert)?, roster)?.verify(context, roster)?;
         r.finish()?;
         let id = hash("TX-ID", &[payment])?;
-        if reserve.phase() != Phase::Reserve
-            || publish.phase() != Phase::Publish
-            || reserve.tx_id() != id
-            || publish.tx_id() != id
-        {
+        let kind = *payment.get(HEADER_SIZE - 1).ok_or(Error::Malformed)?;
+        let phases_valid = match kind {
+            1 => reserve.phase() == Phase::Reserve && publish.phase() == Phase::Publish,
+            2 => {
+                reserve.phase() == Phase::Recover
+                    && publish.phase() == Phase::Recover
+                    && reserve.certificate() == publish.certificate()
+            }
+            _ => false,
+        };
+        if !phases_valid || reserve.tx_id() != id || publish.tx_id() != id {
             return Err(Error::InvalidCertificate);
         }
         Ok(Self {
@@ -367,6 +373,20 @@ impl<'a> Receipt<'a> {
         put_bytes(&mut out, &reserve.encode()?)?;
         put_bytes(&mut out, &publish.encode()?)?;
         Ok(out)
+    }
+    /// Keep the established two-slot framing, with exactly the same recovery
+    /// certificate in both slots. Different signer variants cannot be mixed.
+    pub fn encode_recovery(payment: &[u8], recovery: &Certificate) -> Result<Vec<u8>> {
+        if payment.get(HEADER_SIZE - 1) != Some(&2)
+            || recovery.phase() != Phase::Recover
+            || recovery.tx_id() != hash("TX-ID", &[payment])?
+        {
+            return Err(Error::InvalidCertificate);
+        }
+        Self::encode(payment, recovery, recovery)
+    }
+    pub fn is_recovery(&self) -> bool {
+        self.reserve.phase() == Phase::Recover
     }
 }
 

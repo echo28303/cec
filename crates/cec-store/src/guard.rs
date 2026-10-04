@@ -68,6 +68,16 @@ impl Guard {
         Ok(self.file.metadata()?.len())
     }
 
+    /// Exact growth for one prepare frame plus its commit frame. Both frames
+    /// include their length prefix and checksum; records are already bounded.
+    pub fn projected_len(&self, records: &[Record]) -> Result<u64, StoreError> {
+        let encoded = codec::encode_records(records)?.len() as u64;
+        self.len()?
+            .checked_add(encoded)
+            .and_then(|length| length.checked_add(190))
+            .ok_or(StoreError::Limit)
+    }
+
     pub fn create(path: &Path, public_key: Id, nonce: Id) -> Result<Self, StoreError> {
         let mut header = MAGIC.to_vec();
         header.extend(public_key);

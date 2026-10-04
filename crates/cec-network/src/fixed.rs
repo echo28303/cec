@@ -681,6 +681,22 @@ mod tests {
         }
     }
     #[test]
+    fn recovery_frames_preserve_bound_context_and_type() {
+        let context = context();
+        for kind in [11, 12] {
+            let body = [0u8; 17];
+            let raw = encode(&context, kind, [4; 16], &body, 100).unwrap();
+            let decoded = Frame::decode(&raw, &context, 100).unwrap();
+            assert_eq!(decoded.message_type, kind);
+            assert_eq!(decoded.body, body);
+            assert!(encode(&context, kind, [4; 16], &body, 99).is_err());
+            let mut wrong = context;
+            wrong.config[0] ^= 1;
+            assert!(Frame::decode(&raw, &wrong, 100).is_err());
+        }
+        assert!(encode(&context, 13, [4; 16], &[], 100).is_err());
+    }
+    #[test]
     fn admission_budget_high_water_survives_release_and_refusal() {
         let budget = Arc::new(FrameBudget::default());
         let first = budget.acquire(MAX_QUEUED_BYTES).unwrap();

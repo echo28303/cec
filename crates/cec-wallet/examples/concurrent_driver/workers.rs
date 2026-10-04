@@ -35,6 +35,8 @@ fn wallet_scan_code(error: &cec_wallet::WalletError) -> &'static str {
         WalletError::PersistenceUncertain => "PERSISTENCE_UNCERTAIN_REOPEN_REQUIRED",
         WalletError::Entropy => "OS_ENTROPY_UNAVAILABLE",
         WalletError::UnknownOperation => "UNKNOWN_OUTGOING_OPERATION",
+        WalletError::RecoveryGuarded => "RECOVERY_NOT_AUTHORIZED_OR_GUARDED",
+        WalletError::TerminalOperation => "TERMINAL_OR_SUPERSEDED_OPERATION",
     }
 }
 

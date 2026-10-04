@@ -1069,6 +1069,7 @@ fn memo_prepare() -> Check {
         bytes: bytes.clone(),
         inputs: vec![nullifier],
         state: OperationState::Pending,
+        recovery_of: None,
     });
     checked(sender.persist(next), "MEMO_PENDING_JOURNAL")?;
     sender

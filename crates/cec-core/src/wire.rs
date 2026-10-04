@@ -50,6 +50,7 @@ pub struct Context {
 pub enum Phase {
     Reserve = 1,
     Publish = 2,
+    Recover = 3,
 }
 
 impl TryFrom<u8> for Phase {
@@ -58,6 +59,7 @@ impl TryFrom<u8> for Phase {
         match n {
             1 => Ok(Self::Reserve),
             2 => Ok(Self::Publish),
+            3 => Ok(Self::Recover),
             _ => Err(Error::Malformed),
         }
     }
@@ -76,6 +78,12 @@ impl Context {
 
     /// Consumes only the header; the native adapter owns bounded body decoding.
     pub fn check_header(&self, reader: &mut Reader<'_>, fee: u64) -> Result<()> {
+        self.check_header_for(reader, fee, 1)
+    }
+    pub fn check_header_for(&self, reader: &mut Reader<'_>, fee: u64, kind: u8) -> Result<()> {
+        if !matches!(kind, 1 | 2) {
+            return Err(Error::Malformed);
+        }
         if reader.u16()? != 0 {
             return Err(Error::Malformed);
         }
@@ -91,7 +99,7 @@ impl Context {
         if reader.u64()? != fee {
             return Err(Error::InvalidFee);
         }
-        if reader.u8()? != 1 {
+        if reader.u8()? != kind {
             return Err(Error::Malformed);
         }
         Ok(())
@@ -188,7 +196,7 @@ impl<'a> Frame<'a> {
             return Err(Error::Malformed);
         }
         let message_type = r.u8()?;
-        if !(1..=10).contains(&message_type) {
+        if !(1..=12).contains(&message_type) {
             return Err(Error::Malformed);
         }
         if r.fixed::<32>()? != context.network || r.fixed::<32>()? != context.config {

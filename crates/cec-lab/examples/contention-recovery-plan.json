@@ -1,0 +1,37 @@
+{
+  "schema": "cec-lab-plan-v0",
+  "mode": "cec",
+  "recovery_contract": "cec-safe-contention-recovery-v1",
+  "validator_count": 4,
+  "wallets": [
+    {"name": "a", "allocations_atomic": ["101"]},
+    {"name": "a-recipient", "allocations_atomic": []},
+    {"name": "b", "allocations_atomic": ["60", "40"]},
+    {"name": "b-loser-recipient", "allocations_atomic": []},
+    {"name": "b-winner-recipient", "allocations_atomic": []},
+    {"name": "b-survivor-recipient", "allocations_atomic": []},
+    {"name": "c", "allocations_atomic": ["101"]},
+    {"name": "c-recipient", "allocations_atomic": []}
+  ],
+  "fixed_fee_atomic": "1",
+  "consensus_limits": {
+    "max_transaction_bytes": 10000,
+    "max_frame_bytes": 65536,
+    "max_checkpoint_bytes": 16777216,
+    "max_checkpoint_transactions": 1024
+  },
+  "local": {
+    "checkpoint_interval_ms": 15000,
+    "proof_workers": 2,
+    "verification_workers": 1,
+    "node_proof_threads": 1,
+    "collector_workers": 1,
+    "max_pending": 32,
+    "max_per_peer": 4,
+    "request_timeout_ms": 2000,
+    "engine_workers": 1,
+    "native_block_max_bytes": 33554432,
+    "aggregate_worker_budget": 128,
+    "initializer_proof_threads": 8
+  }
+}

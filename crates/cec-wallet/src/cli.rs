@@ -1,8 +1,8 @@
 //! Wallet process composition. HTTP returns public evidence; only the pinned
 //! native observer and independent CEC replay can make notes spendable.
 use crate::{
-    CommandStage, CommandTimings, PaymentRequest, Submission, Wallet, WalletError, secret_store,
-    timings::command_mark,
+    CommandStage, CommandTimings, OperationStatus, PaymentRequest, Submission, Wallet, WalletError,
+    secret_store, timings::command_mark,
 };
 use cec_abci::{genesis::ApplicationGenesis, observer::VerifiedReplay};
 use cec_api::{ArtifactKind, Code, Request, http::post_blocking};
@@ -544,8 +544,11 @@ fn submit(
     if let Some(timings) = timings.as_deref_mut() {
         timings.set_tx(*submission.tx_id());
     }
-    let request = Request::SubmitPayment {
-        payment_b64: cec_api::encode(submission.bytes()),
+    let payment_b64 = cec_api::encode(submission.bytes());
+    let request = if submission.bytes().get(114) == Some(&2) {
+        Request::SubmitRecovery { payment_b64 }
+    } else {
+        Request::SubmitPayment { payment_b64 }
     };
     // This is the client HTTP-attempt boundary, after durable preparation. It
     // makes no claim about first wire byte, remote receipt, or finality.
@@ -588,6 +591,90 @@ fn parse_options(args: &[String]) -> Result<BTreeMap<&str, &str>> {
         }
     }
     Ok(values)
+}
+
+fn semantic_state(status: OperationStatus) -> &'static str {
+    match status {
+        OperationStatus::Pending => "PENDING",
+        OperationStatus::Resolving => "RESOLVING",
+        OperationStatus::FinalNotYetSpendable => "FINAL_NOT_YET_SPENDABLE",
+        OperationStatus::Checkpointed => "CHECKPOINTED",
+        OperationStatus::Conflicted => "CONFLICTED",
+        OperationStatus::Recovered => "RECOVERED",
+        OperationStatus::Guarded => "GUARDED",
+        OperationStatus::Unknown => "UNKNOWN",
+    }
+}
+
+/// An absent artifact is informational only. A present artifact must pass the
+/// wallet's independent native and certificate verification before it is used.
+fn learn_available_receipt(
+    wallet: &mut Wallet,
+    config: &Config,
+    genesis: &ApplicationGenesis,
+    tx: Id,
+) -> Result<()> {
+    let value = match config.request(&Request::GetArtifact {
+        tx_id_hex: hex::encode(tx),
+        kind: ArtifactKind::Receipt,
+    }) {
+        Ok(value) => value,
+        Err(CliError::Api(Code::NotFound)) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if remote_id(&value, "tx_id_hex")? != tx || value["kind"].as_str() != Some("receipt") {
+        return Err(CliError::Evidence);
+    }
+    let receipt = cec_api::decode(
+        text(&value, "artifact_b64")?,
+        genesis.ledger().descriptor().limits().max_frame_bytes,
+    )?;
+    if wallet.receive_final(&genesis.crypto(), &receipt, None)? != tx {
+        return Err(CliError::Evidence);
+    }
+    Ok(())
+}
+
+fn resolve_operation(
+    wallet: &mut Wallet,
+    config: &Config,
+    genesis: &ApplicationGenesis,
+    tx: Id,
+) -> Result<Value> {
+    let initial = wallet.operation_state(&tx)?;
+    if !wallet.recovery_eligible(&tx)? {
+        return Ok(json!({"tx_id_hex":hex::encode(tx), "state":semantic_state(initial)}));
+    }
+    learn_available_receipt(wallet, config, genesis, tx)?;
+    if let Some(recovery_tx) = wallet
+        .disk
+        .operations
+        .iter()
+        .find(|op| op.recovery_of == Some(tx))
+        .map(|op| op.tx)
+    {
+        learn_available_receipt(wallet, config, genesis, recovery_tx)?;
+    }
+    let status = wallet.operation_state(&tx)?;
+    if !wallet.recovery_eligible(&tx)? {
+        return Ok(json!({"tx_id_hex":hex::encode(tx), "state":semantic_state(status)}));
+    }
+    let submission = match wallet.prepare_recovery(&genesis.crypto(), &tx) {
+        Ok(submission) => submission,
+        Err(WalletError::RecoveryGuarded | WalletError::Insufficient | WalletError::Limit) => {
+            return Ok(json!({"tx_id_hex":hex::encode(tx), "state":"GUARDED",
+                "code":"RECOVERY_AUTHORITY_UNAVAILABLE", "inputs_remain_locked":true}));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let recovery_tx = *submission.tx_id();
+    let admitted = submit(config, submission, None);
+    Ok(
+        json!({"tx_id_hex":hex::encode(tx), "recovery_tx_id_hex":hex::encode(recovery_tx),
+        "state":"RESOLVING", "inputs_remain_locked":true,
+        "admission_reported":admitted.value["admission_reported"],
+        "code":admitted.value["code"]}),
+    )
 }
 fn take<'a>(values: &mut BTreeMap<&str, &'a str>, key: &str) -> Result<&'a str> {
     values.remove(key).ok_or(CliError::Command)
@@ -1149,8 +1236,8 @@ fn run_inner(args: &[String], mut timings: Option<&mut CommandTimings>) -> Resul
                 _ => Err(CliError::Command),
             }
         }
-        "address" | "export" | "scan" | "status" | "send" | "receive" | "retry"
-        | "observe-payments" => {
+        "address" | "export" | "scan" | "status" | "send" | "receive" | "retry" | "recover"
+        | "resolve" | "observe-payments" => {
             if command == "observe-payments" && !crate::bench_events::enabled() {
                 return Err(CliError::Command);
             }
@@ -1198,7 +1285,7 @@ fn configured(
     } else {
         None
     };
-    let tx = if matches!(command, "receive" | "retry") {
+    let tx = if matches!(command, "receive" | "retry" | "recover") {
         Some(cec_api::id(take(&mut options, "--tx-id")?)?)
     } else {
         None
@@ -1235,14 +1322,6 @@ fn configured(
     crate::bench_events::end("crypto_genesis_initialization", initialization_started);
     command_mark(&mut timings, CommandStage::BootstrapComplete);
     wallet.check_network(genesis.ledger())?;
-    if command == "retry" {
-        config.network(&genesis)?;
-        return Ok(submit(
-            config,
-            wallet.retry(&tx.ok_or(CliError::Command)?)?,
-            timings,
-        ));
-    }
     let request = request
         .map(|path| payment_request(path, &genesis.ledger().context().network))
         .transpose()?;
@@ -1257,6 +1336,31 @@ fn configured(
     command_mark(&mut timings, CommandStage::HistorySyncComplete);
     let crypto = genesis.crypto();
     match command {
+        "retry" => Ok(submit(
+            config,
+            wallet.retry(&tx.ok_or(CliError::Command)?)?,
+            timings,
+        )),
+        "recover" => Ok(success(resolve_operation(
+            &mut wallet,
+            config,
+            &genesis,
+            tx.ok_or(CliError::Command)?,
+        )?)),
+        "resolve" => {
+            // One bounded pass. The durable candidate is reused across calls;
+            // the durable cursor prevents earlier guarded roots from starving
+            // later operations. No clock or absence releases any note.
+            let (roots, more_pending) = wallet.resolution_batch(16)?;
+            let mut operations = Vec::new();
+            for tx in roots {
+                operations.push(resolve_operation(&mut wallet, config, &genesis, tx)?);
+            }
+            Ok(success(
+                json!({"state":"RESOLUTION_PASS_COMPLETE", "height":height,
+                "operations":operations, "more_pending":more_pending}),
+            ))
+        }
         "scan" => Ok(success(
             json!({"state":"INDEPENDENT_SCAN_COMPLETE", "height":height}),
         )),
@@ -1269,6 +1373,11 @@ fn configured(
                 "FINAL_NOT_YET_SPENDABLE":balances.final_not_yet_spendable.to_string(),
                 "PENDING":balances.pending.to_string(),
                 "GUARDED_SEED_RECOVERY":balances.guarded.to_string()},
+                "operations":wallet.disk.operations.iter().map(|operation| {
+                    wallet.operation_state(&operation.tx).map(|state| json!({
+                        "tx_id_hex":hex::encode(operation.tx), "state":semantic_state(state)
+                    }))
+                }).collect::<crate::Result<Vec<_>>>()?,
                 "pending_tx_ids":wallet.pending_ids().map(hex::encode).collect::<Vec<_>>() })))
         }
         "send" => {
@@ -1387,7 +1496,7 @@ pub fn main_entry() -> ExitCode {
     };
     if args.is_empty() || args.as_slice() == ["--help"] {
         println!(
-            "cec-wallet create --wallet-dir DIR --keyring-dir DIR --network-id HEX --profile-id HEX\ncec-wallet address|scan|status --config FILE [--offline-height N (scan/status only)]\ncec-wallet send --config FILE --request PRIVATE_JSON\ncec-wallet receive --config FILE --request PRIVATE_JSON --tx-id HEX\ncec-wallet retry --config FILE --tx-id HEX\ncec-wallet export --config FILE --kind journal|seed --output NEW_AGE_FILE\ncec-wallet restore --kind journal|seed --wallet-dir NEW_DIR --keyring-dir DIR --archive AGE_FILE [--source-keyring DIR (seed only)]"
+            "cec-wallet create --wallet-dir DIR --keyring-dir DIR --network-id HEX --profile-id HEX\ncec-wallet address|scan|status --config FILE [--offline-height N (scan/status only)]\ncec-wallet send --config FILE --request PRIVATE_JSON\ncec-wallet receive --config FILE --request PRIVATE_JSON --tx-id HEX\ncec-wallet retry|recover --config FILE --tx-id HEX\ncec-wallet resolve --config FILE\ncec-wallet export --config FILE --kind journal|seed --output NEW_AGE_FILE\ncec-wallet restore --kind journal|seed --wallet-dir NEW_DIR --keyring-dir DIR --archive AGE_FILE [--source-keyring DIR (seed only)]"
         );
         crate::bench_events::finish(true);
         crate::bench_events::resource_usage();

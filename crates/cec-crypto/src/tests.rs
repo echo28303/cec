@@ -114,6 +114,169 @@ fn fixed_sizes_header_and_empty_tree() {
 }
 
 #[test]
+fn recovery_kind_uses_the_existing_fixed_header_and_native_authorization_domain() {
+    let context = PaymentContext {
+        network_id: [1; 32],
+        config_hash: [2; 32],
+        profile_id: [3; 32],
+        fee: 1,
+    };
+    let ordinary = context.header_bytes().unwrap();
+    let recovery = context.header_bytes_for(PaymentKind::Recovery).unwrap();
+    assert_eq!(ordinary.len(), HEADER_BYTES);
+    assert_eq!(&ordinary[..114], &recovery[..114]);
+    assert_eq!(ordinary[114], PaymentKind::Ordinary as u8);
+    assert_eq!(recovery[114], PaymentKind::Recovery as u8);
+    for kind in [0, 3, 255] {
+        assert_eq!(PaymentKind::try_from(kind), Err(CryptoError::WrongContext));
+    }
+
+    // Strict native spend/binding signatures over an existing public genuine
+    // vector demonstrate that a relayer cannot change the authorization kind.
+    // No proof generation, private fixture, or alternate verifier is involved.
+    let payment = include_bytes!("../../../artifacts/native-vectors/payment.bin");
+    let bundle = anchor_hint::parse_payment(payment, &context).unwrap();
+    let digest = wallet_digest(&payment[..HEADER_BYTES + BODY_BYTES]);
+    for action in bundle.actions() {
+        action.rk().verify(&digest, action.authorization()).unwrap();
+    }
+    bundle
+        .binding_validating_key()
+        .verify(&digest, bundle.authorization().binding_signature())
+        .unwrap();
+    let mut changed = payment.to_vec();
+    changed[114] = PaymentKind::Recovery as u8;
+    assert!(anchor_hint::parse_payment(&changed, &context).is_ok());
+    let changed_digest = wallet_digest(&changed[..HEADER_BYTES + BODY_BYTES]);
+    assert_ne!(transaction_id(payment), transaction_id(&changed));
+    for action in bundle.actions() {
+        assert!(
+            action
+                .rk()
+                .verify(&changed_digest, action.authorization())
+                .is_err()
+        );
+    }
+    assert!(
+        bundle
+            .binding_validating_key()
+            .verify(&changed_digest, bundle.authorization().binding_signature())
+            .is_err()
+    );
+}
+
+#[test]
+#[ignore = "genuine native genesis, recovery successor and subsequent spend proofs"]
+fn native_recovery_payment_kind_binding_and_successor_respend() {
+    let crypto = NativeCrypto::new();
+    let sender = generate_spending_key();
+    let recipient = generate_spending_key();
+    let sender_fvk = FullViewingKey::from(&sender);
+    let recipient_fvk = FullViewingKey::from(&recipient);
+    let context = PaymentContext {
+        network_id: [1; 32],
+        config_hash: [2; 32],
+        profile_id: [3; 32],
+        fee: 1,
+    };
+    let genesis = crypto
+        .build_genesis(
+            &[4; 32],
+            0,
+            &[PaymentOutput::new(
+                sender_fvk.address_at(0_u32, Scope::External),
+                50,
+            )],
+        )
+        .unwrap();
+    let genesis = crypto.verify_genesis(&genesis, &[4; 32], 0, 50).unwrap();
+    let mut tree = CommitmentTree::default();
+    tree.append(genesis.commitments()).unwrap();
+    let received = genesis.trial_decrypt(&sender_fvk.to_ivk(Scope::External));
+    assert_eq!(received.len(), 1);
+    let input = SpendInput {
+        spending_key: sender.clone(),
+        note: received[0].note,
+        path: tree.witness(received[0].action_index as u64).unwrap(),
+    };
+    let recovery = crypto
+        .build_recovery_payment(
+            &context,
+            &[input],
+            &[PaymentOutput::new(
+                sender_fvk.address_at(0_u32, Scope::Internal),
+                49,
+            )],
+            tree.root(),
+        )
+        .unwrap();
+    assert_eq!(recovery.len(), PAYMENT_BYTES);
+    let verified = crypto
+        .verify_payment(&recovery, &context, &[tree.root().to_bytes()])
+        .unwrap();
+    assert_eq!(verified.kind(), PaymentKind::Recovery);
+    assert_eq!(verified.fee(), 1);
+    let recovered = verified.trial_decrypt(&sender_fvk.to_ivk(Scope::Internal));
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].note.value().inner(), 49);
+    let mut ordinary_substitution = recovery.clone();
+    ordinary_substitution[114] = PaymentKind::Ordinary as u8;
+    assert_eq!(
+        crypto
+            .verify_payment(&ordinary_substitution, &context, &[tree.root().to_bytes()])
+            .err(),
+        Some(CryptoError::InvalidAuthorization)
+    );
+    assert!(crypto.verify_payment(&recovery, &context, &[]).is_err());
+    let mut wrong = context.clone();
+    wrong.config_hash[0] ^= 1;
+    assert_eq!(
+        crypto
+            .verify_payment(&recovery, &wrong, &[tree.root().to_bytes()])
+            .err(),
+        Some(CryptoError::WrongContext)
+    );
+    let mut wrong_epoch = recovery.clone();
+    wrong_epoch[98] = 1;
+    assert_eq!(
+        crypto
+            .verify_payment(&wrong_epoch, &context, &[tree.root().to_bytes()])
+            .err(),
+        Some(CryptoError::WrongContext)
+    );
+
+    // This models the native commitment/witness boundary only. Ledger and
+    // native multi-validator tests separately authenticate checkpoint authority.
+    let first_position = tree.len();
+    tree.append(verified.commitments()).unwrap();
+    let successor = SpendInput {
+        spending_key: sender,
+        note: recovered[0].note,
+        path: tree
+            .witness(first_position + recovered[0].action_index as u64)
+            .unwrap(),
+    };
+    let payment = crypto
+        .build_payment(
+            &context,
+            &[successor],
+            &[PaymentOutput::new(
+                recipient_fvk.address_at(0_u32, Scope::External),
+                48,
+            )],
+            tree.root(),
+        )
+        .unwrap();
+    let payment = crypto
+        .verify_payment(&payment, &context, &[tree.root().to_bytes()])
+        .unwrap();
+    assert_eq!(payment.kind(), PaymentKind::Ordinary);
+    let received = payment.trial_decrypt(&recipient_fvk.to_ivk(Scope::External));
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].note.value().inner(), 48);
+}
+
+#[test]
 fn malformed_native_fields_are_bounded() {
     for n in [0, 1, 100, GENESIS_BYTES - 1, GENESIS_BYTES + 1] {
         assert!(parse_bundle(&vec![0; n], PAYMENT_FLAGS).is_err());

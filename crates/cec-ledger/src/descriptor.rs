@@ -13,6 +13,8 @@ use std::{collections::BTreeSet, str::FromStr};
 
 /// Startup input budget, not a new consensus parameter or alternate circuit.
 pub const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
+/// Explicit consensus amendment. Included in boot, genesis and config hashes.
+pub const RECOVERY_CONTRACT: &str = "cec-safe-contention-recovery-v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -44,6 +46,7 @@ pub struct NetworkDescriptor {
     boot_id: Id,
     profile_id: Id,
     mode: Mode,
+    recovery_enabled: bool,
     fee: u64,
     limits: Limits,
     roster: Roster,
@@ -78,23 +81,26 @@ fn positive(v: &Value) -> Result<usize> {
 impl NetworkDescriptor {
     pub fn parse(raw: &[u8]) -> Result<Self> {
         let v = cj::parse(raw, MAX_DESCRIPTOR_BYTES)?;
-        let m = cj::exact_fields(
-            &v,
-            &[
-                "schema_version",
-                "protocol_version",
-                "epoch",
-                "network_nonce_hex",
-                "mode",
-                "profile_id_hex",
-                "roster",
-                "fixed_fee_atomic",
-                "consensus_limits",
-            ],
-        )?;
-        if m["schema_version"] != "cec-network-descriptor-v0"
+        let recovery_enabled = v["schema_version"] == "cec-network-descriptor-v1";
+        let mut fields = vec![
+            "schema_version",
+            "protocol_version",
+            "epoch",
+            "network_nonce_hex",
+            "mode",
+            "profile_id_hex",
+            "roster",
+            "fixed_fee_atomic",
+            "consensus_limits",
+        ];
+        if recovery_enabled {
+            fields.push("recovery_contract");
+        }
+        let m = cj::exact_fields(&v, &fields)?;
+        if (!recovery_enabled && m["schema_version"] != "cec-network-descriptor-v0")
             || m["protocol_version"] != 0
             || m["epoch"] != 0
+            || (recovery_enabled && m["recovery_contract"] != RECOVERY_CONTRACT)
         {
             return Err(LedgerError::Descriptor);
         }
@@ -108,6 +114,9 @@ impl NetworkDescriptor {
             "bft-control" => Mode::BftControl,
             _ => return Err(LedgerError::Descriptor),
         };
+        if recovery_enabled && mode != Mode::Cec {
+            return Err(LedgerError::Descriptor);
+        }
         let fee = cj::decimal_amount(text(&m["fixed_fee_atomic"])?, i64::MAX as u64)?;
         let mut keys = BTreeSet::new();
         let mut peers = BTreeSet::new();
@@ -197,6 +206,7 @@ impl NetworkDescriptor {
             boot_id: hash("BOOT", &[raw])?,
             profile_id,
             mode,
+            recovery_enabled,
             fee,
             limits,
             roster,
@@ -217,6 +227,9 @@ impl NetworkDescriptor {
     }
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+    pub fn recovery_enabled(&self) -> bool {
+        self.recovery_enabled
     }
     pub fn fee(&self) -> u64 {
         self.fee
