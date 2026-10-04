@@ -1230,4 +1230,171 @@ class MethodologyRevisionTests(unittest.TestCase):
             with self.assertRaisesRegex(c.Refused,"F5_REPAIR_LEDGER_START_CHANGED"):c.methodology_harness_ast(mutated)
 
 
+class RetainedNative54Tests(unittest.TestCase):
+    """Original native identity and workflow transitions; no native execution.
+
+    The separately qualified source/immutable-object resolver is the fixture
+    boundary. The complete held-history adjudication function runs here.
+    """
+    def case(self,root):
+        fixture=Fixture(root);context=fixture.context()
+        origin=dict(context);origin["campaign"]=copy.deepcopy(fixture.campaign)
+        origin["plans"]=copy.deepcopy(context["plans"])
+        origin["campaign_path"]=fixture.local/"original-campaign.json"
+        origin["campaign_sha256"]="4ae17808ab4b4e4bc4c166022403622771bb3bb738e7d925d0e4a91aa2ed2647"
+        origin["state_path"]=fixture.local/"campaigns"/origin["campaign_sha256"]
+        plan=origin["plans"][16];plan.update(count=480,arrival_interval_ms=250,offered_interval_ms=120000)
+        origin["campaign"]["runs"][16]["run_dir"]=str(fixture.local/"held-native54")
+        origin["campaign"]["runs"][16]["plan_path"]=str(fixture.local/"held-native54-plan.json")
+        bad_command=fixture.local/"original-qualification-last.json";fixture.write(bad_command,{"status":"PASS"})
+        bad_pin=dict(path=str(bad_command),sha256=c.digest(bad_command))
+        qualification=fixture.local/"original-qualification.json";fixture.write(qualification,{"commands":[bad_pin]})
+        authority=fixture.local/"original-authority.json"
+        fixture.write(authority,{"qualification":dict(path=str(qualification),sha256=c.digest(qualification))})
+        authority_pin=dict(path=str(authority),sha256=c.digest(authority))
+        plan.update(methodology_replacement_for="NSR-51",methodology_repair_evidence=authority_pin)
+        fixture.write(Path(origin["campaign"]["runs"][16]["plan_path"]),plan)
+        origin["campaign"]["runs"][16]["plan_sha256"]=c.digest(Path(origin["campaign"]["runs"][16]["plan_path"]))
+        origin["campaign"]["revision"]={"repair_evidence":authority_pin}
+        context["campaign"]["runs"][16]=copy.deepcopy(origin["campaign"]["runs"][16])
+        context["plans"][16]=copy.deepcopy(plan)
+        for index in range(18,25):
+            context["campaign"]["runs"][index-1]["run_dir"]=str(fixture.local/f"new-run-{index:02}")
+            context["campaign"]["runs"][index-1]["plan_path"]=str(fixture.local/f"new-plan-{index:02}.json")
+        native=Path(origin["campaign"]["runs"][16]["run_dir"])/"evidence/nsr/result.json"
+        projection=dict(status="PASS",attempt_id="NSR-54",completed_unique=480,cleanup="STOPPED",
+            owned_survivors=0,privacy_status="PASS",verified_replay="PASS",counter_status="PASS")
+        raw=dict(projection,planned=480,host_preflight={"formal_methodology":{"methodology_repair_evidence":bad_pin}},
+            pressure_classification=dict(classification="STABLE_AT_TESTED_RATE",trend_phase_coverage_complete=True,
+                fixed_drain_reconciled=True))
+        fixture.write(native,raw)
+        intent,finish=c.sidecars(origin,17)
+        fixture.write(intent,{"argv":c.runner_argv(origin,17)})
+        fixture.write(finish,dict(status="FAIL",exit_code=0,failure_code="F5_REPAIR_FOREIGN_CONSUMPTION",
+            native_result_unavailable_reason=None,native_result=projection,
+            native_result_sha256="8460c3551c30cfa71850d97840522568fb1dbfcbaeeec37b8be1e6796869e526"))
+        ledger_row=dict(attempt_id="NSR-54",status="PASS",allocation_bucket="capacity_spendability",
+            allocation_purpose="F5_ACQUISITION_BLOCK_V1",methodology_replacement_for="NSR-51",
+            methodology_repair_evidence=bad_pin)
+        ledger_path=fixture.local/"attempts.json";ledger=json.loads(ledger_path.read_bytes())
+        ledger["attempts"]=[ledger_row];fixture.write(ledger_path,ledger)
+        snapshot=fixture.local/"native54-row.json";fixture.write(snapshot,ledger_row)
+        preflight=fixture.local/"formal-v21-preparation-v1/root-preflight-result.json"
+        pref_command=fixture.local/"formal-v21-preparation-v1/root-preflight-command.json"
+        fixture.write(pref_command,dict(cwd=str(root),argv=["python3","-B",str(root/"scripts/cec-nsr-campaign.py"),
+            "preflight","--repository",str(root),"--campaign-plan",str(origin["campaign_path"]),
+            "--campaign-plan-sha256",origin["campaign_sha256"]]))
+        pref_output=fixture.local/"formal-v21-preparation-v1/root-preflight.stdout"
+        fixture.write(pref_output,dict(status="PASS",campaign_plan_sha256=origin["campaign_sha256"],
+            validated_runs=24,initializer_invoked=False))
+        fixture.write(preflight,dict(schema="cec-nsr-root-campaign-preflight-result-v21",exit_code=0,timed_out=False,
+            source_manifest_unchanged=True,ledger_unchanged=True,fresh_native_initializer_attempts=0,
+            stdout_sha256=c.digest(pref_output)))
+        preflight_pin=dict(path=str(preflight),sha256=c.digest(preflight))
+        command=fixture.local/"formal-v21-matrix-01-command.json"
+        fixture.write(command,dict(campaign_plan_sha256=origin["campaign_sha256"],preflight_result=preflight_pin,
+            preflight_command=dict(path=str(pref_command),sha256=c.digest(pref_command)),
+            preflight_output=dict(path=str(pref_output),sha256=c.digest(pref_output)),
+            harness_sha256=origin["campaign"]["runner_sha256"],campaign_executor_sha256=origin["campaign"]["executor_sha256"],
+            argv=["python3","-B",str(root/"scripts/cec-nsr-campaign.py"),"run","--repository",str(root),
+                "--campaign-plan",str(origin["campaign_path"]),"--campaign-plan-sha256",origin["campaign_sha256"],"--all"]))
+        root_result=fixture.local/"formal-v21-matrix-01-result.json"
+        fixture.write(root_result,dict(exit_code=1,cancelled=False,campaign_plan_sha256=origin["campaign_sha256"]))
+        current_authority=fixture.local/"current-authority.json"
+        fixture.write(current_authority,{"final_build_manifests":{}})
+        evidence=dict(schema="cec-nsr-native54-ledger-reference-adjudication-v1",original_build_manifests={},final_build_manifests={})
+        paths={"original_campaign":origin["campaign_path"],"original_plan":Path(origin["campaign"]["runs"][16]["plan_path"]),
+            "original_native_result":native,"original_intent":intent,"original_failure":finish,"original_ledger_row":snapshot,
+            "original_root_command":command,"original_root_result":root_result,"original_root_preflight":preflight}
+        fixture.write(origin["campaign_path"],origin["campaign"])
+        forced={native:"8460c3551c30cfa71850d97840522568fb1dbfcbaeeec37b8be1e6796869e526",
+            finish:"5cf413e8f3cdc7a39e3ed2b639cadd9c51857227eecb5535103d36d585764509",
+            intent:"7a339b03c5dde23b5fdef4c6bbd05414a1991e2d680c9962be4d148d0cd4f9e2",
+            snapshot:"534f1bae95b63207875c266396b1e5fe1d324797439d392445341d9971c5a83e"}
+        digest=c.digest
+        for key,path in paths.items():evidence[key]=dict(path=str(path),sha256=forced.get(path,digest(path)))
+        receipt=fixture.local/"adjudication-input.json";fixture.write(receipt,evidence)
+        context["campaign"]["revision"]={"kind":"F5_ACQUISITION_BLOCK_V1",
+            "repair_evidence":dict(path=str(current_authority),sha256=digest(current_authority)),
+            "native_adjudication":dict(path=str(receipt),sha256=digest(receipt))}
+        calls=[]
+        origin["frozen_executor"]=types.SimpleNamespace(verify_result=lambda selected,index,path:
+            (calls.append((selected,index,path)) or copy.deepcopy(projection)))
+        return fixture,context,origin,paths,forced,digest,calls
+
+    def adjudicate(self,case):
+        fixture,context,origin,paths,forced,digest,calls=case
+        with patch.object(c,"native54_source_context",return_value=origin), \
+                patch.object(c,"digest",side_effect=lambda path:forced.get(Path(path),digest(path))):
+            return c.retained_native54(context)
+
+    def test_retained_native_pass_is_distinct_from_old_failure_and_uses_original_verifier(self):
+        with tempfile.TemporaryDirectory() as directory:
+            case=self.case(Path(directory));fixture,context,origin,paths,_,_,calls=case
+            before={key:path.read_bytes() for key,path in paths.items()}
+            row=self.adjudicate(case)
+            self.assertEqual(row["methodology_replacement_for"],"NSR-51")
+            self.assertEqual(context["native_adjudication"]["status"],"PASS")
+            self.assertEqual(context["native_adjudication"]["original_campaign_status"],"FAIL")
+            self.assertIs(context["native_adjudication_origin"],origin)
+            self.assertEqual(calls,[(origin,17,paths["original_native_result"])])
+            self.assertEqual(before,{key:path.read_bytes() for key,path in paths.items()})
+            self.assertFalse(any(c.sidecars(context,index)[1].exists() for index in range(1,18)))
+
+    def test_retained_native_refuses_wrong_badpin_foreign_plan_failure_and_duplicate_ledger(self):
+        for fault in ("badpin","origin-plan","failure","duplicate","reused-future-path","pressure"):
+            with self.subTest(fault=fault),tempfile.TemporaryDirectory() as directory:
+                case=self.case(Path(directory));fixture,context,origin,paths,_,_,_=case
+                if fault == "badpin":
+                    raw=json.loads(paths["original_native_result"].read_bytes())
+                    raw["host_preflight"]["formal_methodology"]["methodology_repair_evidence"]={"path":"/bad","sha256":"0"*64}
+                    fixture.write(paths["original_native_result"],raw)
+                elif fault == "origin-plan":context["plans"][16]["count"]-=1
+                elif fault == "failure":
+                    raw=json.loads(paths["original_failure"].read_bytes());raw["failure_code"]="SOMETHING_ELSE"
+                    fixture.write(paths["original_failure"],raw)
+                elif fault == "duplicate":
+                    path=fixture.local/"attempts.json";raw=json.loads(path.read_bytes());raw["attempts"]*=2;fixture.write(path,raw)
+                elif fault == "reused-future-path":context["campaign"]["runs"][17]["run_dir"]=origin["campaign"]["runs"][16]["run_dir"]
+                else:
+                    raw=json.loads(paths["original_native_result"].read_bytes());raw["pressure_classification"]["fixed_drain_reconciled"]=False
+                    fixture.write(paths["original_native_result"],raw)
+                with self.assertRaises(c.Refused):self.adjudicate(case)
+                self.assertNotIn("native_adjudication",context)
+
+    def test_revision_transition_retains54_once_then_requires_exact55_and56(self):
+        for consumed in range(4):
+            with self.subTest(consumed=consumed),tempfile.TemporaryDirectory() as directory:
+                fixture,context,parent,evidence=MethodologyRevisionTests().case(Path(directory))
+                path=fixture.local/"attempts.json";ledger=json.loads(path.read_bytes())
+                held=None
+                for offset in range(consumed):
+                    index=offset+17;row=context["campaign"]["runs"][index-1];plan=context["plans"][index-1]
+                    item=dict(attempt_id=f"NSR-{offset+54:02}",allocation_bucket="capacity_spendability",
+                        allocation_purpose="F5_ACQUISITION_BLOCK_V1",methodology_replacement_for=f"NSR-{offset+51:02}",
+                        methodology_repair_evidence=context["campaign"]["revision"]["repair_evidence"],
+                        campaign_plan_sha256=context["campaign_sha256"],plan_sha256=row["plan_sha256"],
+                        run_directory=row["run_dir"],logical_id=plan["logical_id"],stage="formal",cell="F5",
+                        mode=row["mode"],repetition=row["repetition"],source_head=context["campaign"]["source"]["head"],
+                        artifact_build=context["campaign"]["native_artifact_build"],
+                        auxiliary_build=context["campaign"]["auxiliary_artifact_build"])
+                    if offset == 0:
+                        item["methodology_repair_evidence"]={"path":"/original-last-qualification","sha256":"a"*64}
+                        held=copy.deepcopy(item)
+                    ledger["attempts"].append(item)
+                fixture.write(path,ledger)
+                if consumed:
+                    context["campaign"]["revision"]["native_adjudication"]={"path":"/held-adjudication","sha256":"b"*64}
+                with patch.object(c,"methodology_evidence",return_value=evidence), \
+                        patch.object(c,"retained_native54",return_value=held):
+                    c.validate_methodology_revision(context,parent)
+                    self.assertEqual(context["retained_prefix"],17 if consumed else 16)
+                    self.assertEqual(json.loads(path.read_bytes()),ledger)
+                    if consumed >= 2:
+                        ledger["attempts"][-1]["methodology_repair_evidence"]={"path":"/bad-new-authority","sha256":"c"*64}
+                        fixture.write(path,ledger)
+                        with self.assertRaisesRegex(c.Refused,"F5_REPAIR_FOREIGN_CONSUMPTION"):
+                            c.validate_methodology_revision(context,parent)
+
+
 if __name__ == "__main__": unittest.main()

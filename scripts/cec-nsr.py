@@ -391,8 +391,8 @@ def formal_methodology_allocation(plan, identity, run, rows, local, prospective=
              "FORMAL_METHODOLOGY_SOURCE_QUALIFICATION")
     observed_modules = set()
     required_modules = {"nsr_harness.py", "nsr_campaign.py"}
-    for reference in qualification["commands"]:
-        command = read_formal_acquisition_reference(reference, local)
+    for command_reference in qualification["commands"]:
+        command = read_formal_acquisition_reference(command_reference, local)
         required = {"schema","status","exit_code","cancelled","timed_out","argv","cwd",
                     "source_before","source_after","stdout_sha256","stderr_sha256","elapsed_ns","test_summary"}
         need(type(command) is dict and required <= set(command)

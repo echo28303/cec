@@ -633,6 +633,11 @@ class FormalMethodologyAllocation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             ledger,declared,identity,run,rows,authority,pin=self.fixture(Path(temporary))
             self.assertEqual(nsr.validate_plan(declared),declared)
+            qualification=nsr.read(authority["qualification"]["path"])
+            command_refs=qualification["commands"]
+            self.assertEqual(len({ref["path"] for ref in command_refs}),2)
+            self.assertEqual(len({ref["sha256"] for ref in command_refs}),2)
+            self.assertNotIn(declared["methodology_repair_evidence"],command_refs)
             self.assertEqual(ledger.start(declared,identity,run),"NSR-54")
             saved=nsr.read(ledger.path)
             self.assertEqual(saved["attempts"][:53],rows)
@@ -640,6 +645,10 @@ class FormalMethodologyAllocation(unittest.TestCase):
             self.assertEqual(saved["attempts"][-1]["allocation_bucket"],"capacity_spendability")
             self.assertEqual(saved["attempts"][-1]["allocation_purpose"],"F5_ACQUISITION_BLOCK_V1")
             self.assertEqual(saved["attempts"][-1]["methodology_replacement_for"],"NSR-51")
+            # Persist the original authority, never a qualification command Ref.
+            self.assertEqual(saved["attempts"][-1]["methodology_repair_evidence"],
+                             declared["methodology_repair_evidence"])
+            self.assertNotIn(saved["attempts"][-1]["methodology_repair_evidence"],command_refs)
             self.assertIsNone(saved["attempts"][-1]["replacement_for"])
             self.assertEqual(len(nsr.discovery_attempt_lineage(saved["attempts"])),6)
             before=ledger.path.read_bytes()
@@ -657,6 +666,7 @@ class FormalMethodologyAllocation(unittest.TestCase):
             projected=nsr.formal_methodology_allocation(second,identity,second_run,rows,
                 ledger.path.parent,prospective=True)
             self.assertEqual(projected["methodology_replacement_for"],"NSR-52")
+            self.assertEqual(projected["methodology_repair_evidence"],first["methodology_repair_evidence"])
             self.assertEqual(ledger.path.read_bytes(),before)
             with self.assertRaisesRegex(nsr.Refused,"FORMAL_METHODOLOGY_FRESH_REPLACEMENT"):
                 nsr.formal_methodology_allocation(second,identity,second_run,rows,ledger.path.parent)
@@ -665,6 +675,8 @@ class FormalMethodologyAllocation(unittest.TestCase):
             self.assertEqual(ledger.path.read_bytes(),before)
             self.assertEqual(ledger.start(first,identity,run),"NSR-54")
             self.assertEqual(ledger.start(second,identity,second_run),"NSR-55")
+            self.assertEqual([row["methodology_repair_evidence"] for row in nsr.read(ledger.path)["attempts"][-2:]],
+                             [first["methodology_repair_evidence"],second["methodology_repair_evidence"]])
 
     def test_legacy_pass_replacement_and_cross_scope_methodology_still_refuse(self):
         with tempfile.TemporaryDirectory() as temporary:
