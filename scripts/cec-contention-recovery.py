@@ -38,6 +38,13 @@ INIT_SECONDS = 1800
 SCENARIO_SECONDS = 900
 WHOLE_SECONDS = INIT_SECONDS + 3*SCENARIO_SECONDS + 600
 MAX_JSON = 64*1024*1024
+MAX_HTTP_RESPONSE = 1024*1024
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 class Refused(RuntimeError):
     pass
@@ -250,13 +257,14 @@ def command(argv, logs, label, seconds, commands, *, allow_failure=False, cleanu
     need(stdout.stat().st_size <= MAX_JSON and stderr.stat().st_size <= MAX_JSON, "COMMAND_OUTPUT_BOUND")
     return document(stdout) if code == 0 else None
 
-def post(address, value):
+def post(address, value, *, timeout=20):
     need(re.fullmatch(r"127\.0\.0\.1:[1-9][0-9]{0,4}", address) is not None, "HTTP_LOOPBACK")
-    request = urllib.request.Request("http://"+address+"/", data=encoded(value),
+    need(0 < int(address.rsplit(":",1)[1]) < 65536 and 0 < timeout <= 20,"HTTP_BOUND")
+    request = urllib.request.Request("http://"+address+"/v0", data=encoded(value),
                                      headers={"Content-Type":"application/json"})
-    with urllib.request.urlopen(request, timeout=20) as response:
-        raw = response.read(MAX_JSON+1)
-    need(len(raw) <= MAX_JSON, "HTTP_RESPONSE_BOUND")
+    with OPENER.open(request, timeout=timeout) as response:
+        raw = response.read(MAX_HTTP_RESPONSE+1)
+    need(len(raw) <= MAX_HTTP_RESPONSE, "HTTP_RESPONSE_BOUND")
     result = json.loads(raw)
     need(type(result) is dict, "HTTP_SHAPE")
     return result
@@ -266,7 +274,8 @@ def result_value(result):
     if result["ok"] is True:
         need(result["code"] is None and isinstance(result["data"], dict), "HTTP_SUCCESS_ENVELOPE")
         return result["data"]
-    need(result["ok"] is False and result["code"] is not None and result["data"] is None,
+    need(result["ok"] is False and type(result["code"]) is str
+         and re.fullmatch(r"[A-Z][A-Z_0-9]{0,63}",result["code"]) and result["data"] is None,
          "HTTP_REFUSAL_ENVELOPE")
     return result
 
@@ -349,9 +358,22 @@ class Experiment:
         endpoint = self.run.manifest["validators"][0]["api_address"]
         until = time.monotonic()+self.remaining(240)
         while time.monotonic() < until:
-            value = result_value(post(endpoint, {"operation":"get_payment_status", "tx_id_hex":tx}))
-            if isinstance(value, dict) and isinstance(value.get("checkpoint_height"), int) and value["checkpoint_height"] > 0:
-                return self.history()
+            envelope=post(endpoint, {"operation":"get_payment_status", "tx_id_hex":tx},
+                          timeout=min(20,max(0.001,until-time.monotonic())))
+            value=result_value(envelope)
+            if envelope["ok"] is False:
+                need(envelope["code"] == "NOT_FOUND","CHECKPOINT_API_REFUSED")
+            else:
+                need(set(value) == {"tx_id_hex","status","receipt_b64","checkpoint_height","last_error"}
+                     and value["tx_id_hex"] == tx and value["status"] in
+                     {"CHECKPOINTED","FINAL_NOT_YET_SPENDABLE","PENDING_UNKNOWN","UNKNOWN"}
+                     and (value["receipt_b64"] is None or type(value["receipt_b64"]) is str)
+                     and (value["last_error"] is None or type(value["last_error"]) is str),"CHECKPOINT_RESPONSE_SHAPE")
+                height=value["checkpoint_height"]
+                need(height is None or type(height) is int and height > 0,"CHECKPOINT_RESPONSE_HEIGHT")
+                need((height is not None) == (value["status"] == "CHECKPOINTED"),"CHECKPOINT_RESPONSE_STATUS")
+                if height is not None:
+                    return self.history()
             time.sleep(0.5)
         raise Refused("CHECKPOINT_DEADLINE")
 
@@ -359,16 +381,81 @@ class Experiment:
         endpoint = self.run.manifest["validators"][0]["api_address"]
         until = time.monotonic()+self.remaining(180)
         while time.monotonic() < until:
-            value = result_value(post(endpoint, {"operation":"get_artifact", "kind":"receipt", "tx_id_hex":tx}))
-            if isinstance(value, dict) and value.get("tx_id_hex") == tx and "artifact_b64" in value:
-                raw = base64.b64decode(value["artifact_b64"], validate=True)
-                need(len(raw) <= 65536, "RECEIPT_BOUND")
+            envelope=post(endpoint, {"operation":"get_artifact", "kind":"receipt", "tx_id_hex":tx},
+                          timeout=min(20,max(0.001,until-time.monotonic())))
+            value=result_value(envelope)
+            if envelope["ok"] is False:
+                need(envelope["code"] == "NOT_FOUND","RECEIPT_API_REFUSED")
+            else:
+                need(set(value) == {"tx_id_hex","kind","artifact_b64"} and value["tx_id_hex"] == tx
+                     and value["kind"] == "receipt","RECEIPT_RESPONSE_SHAPE")
+                encoded_receipt=value["artifact_b64"]
+                need(type(encoded_receipt) is str and len(encoded_receipt) <= 4*((65536+2)//3),"RECEIPT_BOUND")
+                try:
+                    raw=base64.b64decode(encoded_receipt,validate=True)
+                except (ValueError,TypeError):
+                    raise Refused("RECEIPT_ENCODING") from None
+                need(0 < len(raw) <= 65536 and base64.b64encode(raw).decode("ascii") == encoded_receipt,"RECEIPT_ENCODING")
                 path = self.directory/(self.label("receipt")+".bin"); new(path, raw)
                 verified, oracle = self.fixture("receipt", tx_id_hex=tx, receipt=str(path),
                                                 **(history or self.history()))
                 return verified, oracle.with_suffix(".payment.bin")
             time.sleep(0.5)
+        self.deadline_diagnostics(tx)
         raise Refused("RECEIPT_DEADLINE")
+
+    def deadline_diagnostics(self, tx):
+        # Node reads only: no wallet sync/scan, admission, retry or signing.
+        # Evidence cannot change the original failure or confer unlock authority.
+        started=time.monotonic();until=started+10;rows=[]
+        fixed=re.compile(r"[A-Z][A-Z_0-9]{0,63}\Z")
+        def scalar(value):
+            return value if type(value) is int and 0 <= value <= (1<<64)-1 else None
+        def code(value):
+            return value if type(value) is str and fixed.fullmatch(value) else None
+        for validator in self.run.manifest["validators"]:
+            row={"validator":validator["operator_id"],"payment_status":"UNAVAILABLE","metrics":"UNAVAILABLE"}
+            if time.monotonic() >= until:
+                row["reason"]="DIAGNOSTIC_DEADLINE";rows.append(row);continue
+            try:
+                value=self.lab.request(validator["api_address"],
+                    {"operation":"get_payment_status","tx_id_hex":tx},timeout=1)
+                need(value.get("tx_id_hex") == tx,"DIAGNOSTIC_STATUS_ID")
+                row["payment_status"]=code(value.get("status")) or "UNAVAILABLE"
+                row["receipt_present"]=bool(value.get("receipt_b64"))
+                row["checkpoint_height"]=scalar(value.get("checkpoint_height"))
+                row["last_error"]=code(value.get("last_error"))
+            except Exception:
+                row["payment_status_reason"]="NODE_STATUS_UNAVAILABLE"
+            if time.monotonic() < until:
+                try:
+                    token=read(self.run.path/"validators"/validator["operator_id"]/"metrics-token",64).decode("ascii")
+                    need(HEX.fullmatch(token),"DIAGNOSTIC_TOKEN_ENCODING")
+                    value=self.lab.request(validator["api_address"],{"operation":"get_metrics"},token=token,timeout=1)
+                    row["metrics"]="AVAILABLE"
+                    row["collector_counts"]={key:scalar(value.get(key)) for key in
+                        ("submitted","rejected","collector_completed","collector_unresolved")}
+                    events=value.get("diagnostics",{}).get("events",[])
+                    need(type(events) is list and len(events) <= 4096,"DIAGNOSTIC_EVENT_BOUND")
+                    row["matching_events"]=[
+                        {**{key:code(event.get(key)) for key in ("stage","origin","outcome","code")},
+                         **{key:scalar(event.get(key)) for key in ("attempt","peer_index","verified_votes","quorum")}}
+                        for event in events if type(event) is dict and event.get("tx_id_hex") == tx]
+                    transport=value.get("transport",{})
+                    row["transport"]={key:scalar(transport.get(key)) for key in
+                        ("logical_frame_bytes_sent","logical_frame_bytes_received","rejected")}
+                except Exception:
+                    row["metrics"]="UNAVAILABLE";row["metrics_reason"]="NODE_METRICS_UNAVAILABLE"
+            else:
+                row["metrics_reason"]="DIAGNOSTIC_DEADLINE"
+            rows.append(row)
+        result={"schema":"cec-contention-recovery-deadline-diagnostic-v1","failure":"RECEIPT_DEADLINE",
+                "validators":rows,"elapsed_seconds":time.monotonic()-started,"deadline_seconds":10,
+                "node_read_only":True,"absence_establishes_unlock_authority":False}
+        try:
+            new(self.directory/(self.label("receipt-deadline-diagnostic")+".json"),result)
+        except Exception:
+            pass
 
     def submit(self, payment, recovery=False):
         body = {"operation":"submit_recovery" if recovery else "submit_payment",

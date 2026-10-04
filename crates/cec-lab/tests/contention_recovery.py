@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Harness boundary tests; synthetic metadata is never native recovery proof."""
 import hashlib
+import http.server
 import importlib.machinery
 import importlib.util
 import json
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest.mock import Mock, patch
@@ -155,13 +157,121 @@ class HarnessBoundaries(unittest.TestCase):
         experiment.remaining=Mock(return_value=1)
         selected={"history":str(experiment.directory/"winner-prefix"),"height":7}
         tx="e"*64
-        response={"ok":True,"code":None,"data":{"tx_id_hex":tx,"artifact_b64":"YXV0aGVudGljYXRlZCByZWNlaXB0"}}
+        response={"ok":True,"code":None,"data":{"tx_id_hex":tx,"kind":"receipt","artifact_b64":"YXV0aGVudGljYXRlZCByZWNlaXB0"}}
         with patch.object(C,"post",return_value=response):
             experiment.receipt(tx,history=selected)
         job=experiment.fixture.call_args.kwargs
         self.assertEqual(job["history"],selected["history"])
         self.assertEqual(job["height"],7)
         self.assertEqual(C.read(job["receipt"]),b"authenticated receipt")
+
+    def test_actual_http_roundtrip_uses_v0_and_ignores_proxy_environment(self):
+        observed=[]
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self,*_args):
+                pass
+            def do_POST(self):
+                body=self.rfile.read(int(self.headers["Content-Length"]))
+                observed.append((self.path,json.loads(body)))
+                response=({"ok":True,"code":None,"data":{"route":"CEC_V0"}} if self.path == "/v0"
+                          else {"ok":False,"code":"MALFORMED","data":None})
+                raw=C.encoded(response)
+                self.send_response(200);self.send_header("Content-Length",str(len(raw)));self.end_headers()
+                self.wfile.write(raw)
+        server=http.server.HTTPServer(("127.0.0.1",0),Handler)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            with patch.dict(os.environ,{"http_proxy":"http://127.0.0.1:1","HTTP_PROXY":"http://127.0.0.1:1",
+                                        "ALL_PROXY":"http://127.0.0.1:1","no_proxy":"","NO_PROXY":""}):
+                value=C.result_value(C.post(f"127.0.0.1:{server.server_port}",{"operation":"get_health"},timeout=1))
+            self.assertEqual(value,{"route":"CEC_V0"})
+            self.assertEqual(observed,[("/v0",{"operation":"get_health"})])
+        finally:
+            server.shutdown();server.server_close();thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+
+    def test_malformed_receipt_fails_immediately_without_mutating_guard_evidence(self):
+        experiment=self.experiment();root=experiment.directory
+        experiment.run.manifest["validators"]=[{"api_address":"127.0.0.1:1"}]
+        experiment.remaining=Mock(return_value=1);experiment.deadline_diagnostics=Mock()
+        C.new(root/"guard.json",{"state":"Resolving","inputs_remain_locked":True})
+        before=C.digest(root/"guard.json")
+        with patch.object(C,"post",return_value={"ok":False,"code":"MALFORMED","data":None}) as request:
+            with patch.object(C.time,"sleep") as sleep:
+                with self.assertRaisesRegex(C.Refused,"RECEIPT_API_REFUSED"):
+                    experiment.receipt("f"*64)
+        request.assert_called_once();sleep.assert_not_called()
+        experiment.fixture.assert_not_called();experiment.deadline_diagnostics.assert_not_called()
+        self.assertEqual(C.digest(root/"guard.json"),before)
+
+    def test_checkpoint_refusal_or_mismatched_success_fails_immediately(self):
+        experiment=self.experiment()
+        experiment.run.manifest["validators"]=[{"api_address":"127.0.0.1:1"}]
+        experiment.remaining=Mock(return_value=1);experiment.history=Mock()
+        tx="f"*64
+        responses=[{"ok":False,"code":"MALFORMED","data":None},
+                   {"ok":True,"code":None,"data":{"tx_id_hex":"0"*64,"status":"CHECKPOINTED",
+                    "receipt_b64":None,"checkpoint_height":1,"last_error":None}}]
+        for response in responses:
+            with self.subTest(response=response),patch.object(C,"post",return_value=response):
+                with patch.object(C.time,"sleep") as sleep,self.assertRaises(C.Refused):
+                    experiment.wait_checkpoint(tx)
+                sleep.assert_not_called()
+        experiment.history.assert_not_called()
+
+    def test_noncanonical_or_wrong_identity_receipt_is_refused_before_oracle(self):
+        experiment=self.experiment()
+        experiment.run.manifest["validators"]=[{"api_address":"127.0.0.1:1"}]
+        experiment.remaining=Mock(return_value=1)
+        tx="f"*64
+        variants=[{"tx_id_hex":tx,"kind":"receipt","artifact_b64":"Zh=="},
+                  {"tx_id_hex":tx,"kind":"payment","artifact_b64":"Zg=="},
+                  {"tx_id_hex":"0"*64,"kind":"receipt","artifact_b64":"Zg=="}]
+        for data in variants:
+            with self.subTest(data=data),patch.object(C,"post",return_value={"ok":True,"code":None,"data":data}):
+                with self.assertRaises(C.Refused):
+                    experiment.receipt(tx)
+        experiment.fixture.assert_not_called()
+
+    def test_receipt_deadline_collects_diagnostics_before_owner_shutdown(self):
+        experiment=self.experiment()
+        experiment.run.manifest["validators"]=[{"api_address":"127.0.0.1:1"}]
+        experiment.remaining=Mock(return_value=1)
+        experiment.deadline_diagnostics=Mock()
+        tx="f"*64
+        with patch.object(C.time,"monotonic",side_effect=[0,2]):
+            with self.assertRaisesRegex(C.Refused,"RECEIPT_DEADLINE"):
+                experiment.receipt(tx)
+        experiment.deadline_diagnostics.assert_called_once_with(tx)
+        experiment.run.stop.assert_not_called()
+
+    def test_deadline_diagnostics_retains_fixed_classes_without_credentials_or_rows(self):
+        experiment=self.experiment();root=experiment.directory;tx="f"*64;secret="a"*64
+        experiment.run.path=root
+        experiment.run.manifest["validators"]=[{"operator_id":"v000","api_address":"127.0.0.1:1"}]
+        (root/"validators/v000").mkdir(parents=True,mode=0o700)
+        C.new(root/"validators/v000/metrics-token",secret.encode())
+        experiment.label=Mock(return_value="deadline-diagnostic")
+        def request(_address,body,**options):
+            self.assertEqual(options["timeout"],1)
+            if body["operation"] == "get_payment_status":
+                return {"tx_id_hex":tx,"status":"PENDING_UNKNOWN","receipt_b64":"private receipt bytes",
+                        "checkpoint_height":None,"last_error":"RECOVERY_GUARDED"}
+            self.assertEqual(options["token"],secret)
+            return {"submitted":1,"private":"arbitrary private row", "diagnostics":{"events":[
+                {"tx_id_hex":tx,"stage":"RECOVER","origin":"REMOTE","outcome":"ERROR","code":"RECOVERY_GUARDED",
+                 "attempt":2,"verified_votes":1,"quorum":3,"private":"private event details"},
+                {"tx_id_hex":"0"*64,"stage":"PRIVATE_OTHER_TRANSACTION"}]}}
+        experiment.lab=types.SimpleNamespace(request=request)
+        experiment.deadline_diagnostics(tx)
+        result=C.document(root/"deadline-diagnostic.json");raw=json.dumps(result)
+        self.assertNotIn(secret,raw);self.assertNotIn(tx,raw);self.assertNotIn("private",raw)
+        self.assertTrue(result["node_read_only"])
+        self.assertFalse(result["absence_establishes_unlock_authority"])
+        event=result["validators"][0]["matching_events"][0]
+        self.assertEqual(event["code"],"RECOVERY_GUARDED")
+        self.assertEqual(event["verified_votes"],1)
+        self.assertEqual(result["validators"][0]["payment_status"],"PENDING_UNKNOWN")
 
     def test_command_timeout_reaps_actual_owned_process(self):
         root=self.temporary();records=[]

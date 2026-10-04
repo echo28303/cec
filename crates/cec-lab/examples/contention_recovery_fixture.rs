@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
+    os::fd::AsRawFd,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -42,6 +43,8 @@ struct Job {
     required_transactions: Option<Vec<String>>,
     forbidden_transactions: Option<Vec<String>>,
     expected_retry: Option<bool>,
+    original_tx_id_hex: Option<String>,
+    diagnostic_directory: Option<PathBuf>,
 }
 fn need(ok: bool, code: &'static str) -> Result {
     if ok { Ok(()) } else { Err(code) }
@@ -198,6 +201,209 @@ fn run() -> Result<Value> {
     let base = json!({"schema":"cec-contention-recovery-fixture-result-v1","action":job.action,"status":"PASS"});
     let mut out = base;
     match job.action.as_str() {
+        "forensic" => {
+            // Hold the maintained lifecycle lease without writing its bytes.
+            unsafe extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            let lease_path = job.run.join("operation.lock");
+            private(&lease_path, false)?;
+            let lease = OpenOptions::new()
+                .read(true)
+                .custom_flags(0o400000)
+                .open(&lease_path)
+                .map_err(|_| "FORENSIC_LEASE")?;
+            need(
+                unsafe { flock(lease.as_raw_fd(), 2 | 4) } == 0,
+                "FORENSIC_LEASE_BUSY",
+            )?;
+            let records: Value =
+                serde_json::from_slice(&read(&job.run.join("processes.json"), 16 * 1024 * 1024)?)
+                    .map_err(|_| "FORENSIC_PROCESS_RECORDS")?;
+            need(
+                records["manifest_sha256"].as_str() == Some(job.manifest_sha256.as_str()),
+                "FORENSIC_PROCESS_BINDING",
+            )?;
+            let processes = records["processes"]
+                .as_array()
+                .ok_or("FORENSIC_PROCESS_RECORDS")?;
+            need(processes.len() <= 10000, "FORENSIC_PROCESS_BOUND")?;
+            let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .map_err(|_| "FORENSIC_BOOT")?;
+            for process in processes {
+                if process["boot_id"].as_str() != Some(boot.trim()) {
+                    continue;
+                }
+                let pid = process["pid"].as_u64().ok_or("FORENSIC_PID")?;
+                match fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    Ok(stat) => {
+                        let fields = stat
+                            .rsplit_once(')')
+                            .ok_or("FORENSIC_PROC_STAT")?
+                            .1
+                            .split_whitespace()
+                            .collect::<Vec<_>>();
+                        need(fields.len() > 19, "FORENSIC_PROC_STAT")?;
+                        need(
+                            process["start_ticks"].as_str() != Some(fields[19]) || fields[0] == "Z",
+                            "FORENSIC_ORIGINAL_WRITER_ACTIVE",
+                        )?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err("FORENSIC_PROC_STAT"),
+                }
+            }
+            let diagnostics = job
+                .diagnostic_directory
+                .as_ref()
+                .ok_or("FORENSIC_DIAGNOSTICS")?;
+            need(
+                diagnostics.starts_with(&directory),
+                "FORENSIC_DIAGNOSTIC_SCOPE",
+            )?;
+            private(diagnostics.parent().ok_or("FORENSIC_DIAGNOSTICS")?, true)?;
+            fs::create_dir(diagnostics).map_err(|_| "FORENSIC_DIAGNOSTICS_NEW")?;
+            fs::set_permissions(diagnostics, fs::Permissions::from_mode(0o700))
+                .map_err(|_| "FORENSIC_DIAGNOSTIC_MODE")?;
+            let manifest: Value =
+                serde_json::from_slice(&read(&job.run.join("manifest.json"), 4 * 1024 * 1024)?)
+                    .map_err(|_| "FORENSIC_MANIFEST")?;
+            let validators = manifest["validators"]
+                .as_array()
+                .ok_or("FORENSIC_VALIDATORS")?;
+            need(validators.len() == 4, "FORENSIC_VALIDATORS")?;
+            let selected = [
+                (
+                    "original",
+                    id(job
+                        .original_tx_id_hex
+                        .as_deref()
+                        .ok_or("FORENSIC_ORIGINAL_ID")?)?,
+                ),
+                ("child", id(job.tx_id_hex.as_deref().ok_or("TX_REQUIRED")?)?),
+            ];
+            let mut counts = Vec::new();
+            for (index, validator) in validators.iter().enumerate() {
+                let name = format!("v{index:03}");
+                need(
+                    validator["operator_id"].as_str() == Some(name.as_str()),
+                    "FORENSIC_VALIDATOR_ORDER",
+                )?;
+                let config: Value = serde_json::from_slice(&read(
+                    &job.run.join(format!("validators/{name}/node.json")),
+                    65536,
+                )?)
+                .map_err(|_| "FORENSIC_NODE_CONFIG")?;
+                let database =
+                    PathBuf::from(config["database"].as_str().ok_or("FORENSIC_DATABASE")?);
+                need(
+                    database == job.run.join(format!("validators/{name}/cec-data")),
+                    "FORENSIC_DATABASE_SCOPE",
+                )?;
+                let store =
+                    cec_store::ForensicStore::open_existing(&database, &diagnostics.join(&name))
+                        .map_err(|_| "FORENSIC_READ_ONLY_OPEN")?;
+                let signer = store
+                    .get("meta", b"signer")
+                    .map_err(|_| "FORENSIC_LOOKUP")?
+                    .ok_or("FORENSIC_SIGNER")?;
+                need(signer == (index as u32).to_le_bytes(), "FORENSIC_SIGNER")?;
+                for (field, expected) in [
+                    (b"network".as_slice(), ledger.context().network),
+                    (b"config".as_slice(), ledger.context().config),
+                    (b"profile".as_slice(), ledger.context().profile),
+                ] {
+                    need(
+                        store
+                            .get("meta", field)
+                            .map_err(|_| "FORENSIC_LOOKUP")?
+                            .as_deref()
+                            == Some(expected.as_slice()),
+                        "FORENSIC_CONTEXT",
+                    )?;
+                }
+                let receipts = store
+                    .rows("receipts", 256, 16 * 1024 * 1024)
+                    .map_err(|_| "FORENSIC_RECEIPT_BOUND_OR_READ")?;
+                let mut row = json!({"validator":name});
+                for (role, tx) in selected {
+                    let payment = store.get("tx", &tx).map_err(|_| "FORENSIC_LOOKUP")?;
+                    if let Some(bytes) = &payment {
+                        need(
+                            cec_crypto::transaction_id(bytes) == tx,
+                            "FORENSIC_PAYMENT_ID",
+                        )?;
+                    }
+                    let mut key = b"recovery_vote/".to_vec();
+                    key.extend(tx);
+                    let recovered = store.get("meta", &key).map_err(|_| "FORENSIC_LOOKUP")?;
+                    let mut signed = false;
+                    if let Some(value) = &recovered {
+                        let statement = ledger.context().statement(Phase::Recover, tx);
+                        if value.starts_with(&[1, 0]) {
+                            need(
+                                value.len() == 6 + statement.len()
+                                    && value[2..6] == signer
+                                    && value[6..] == statement,
+                                "FORENSIC_INTENT_FRAMING",
+                            )?;
+                        } else {
+                            need(
+                                value.len() == 2 + statement.len() + Vote::SIZE
+                                    && value.starts_with(&[1, 1])
+                                    && value[2..2 + statement.len()] == statement,
+                                "FORENSIC_VOTE_FRAMING",
+                            )?;
+                            let vote = Vote::decode(&value[2 + statement.len()..])
+                                .map_err(|_| "FORENSIC_VOTE")?;
+                            need(
+                                vote.phase == Phase::Recover
+                                    && vote.tx == tx
+                                    && vote.signer == index as u32,
+                                "FORENSIC_VOTE_IDENTITY",
+                            )?;
+                            ledger
+                                .descriptor()
+                                .roster()
+                                .verify_vote(&ledger.context(), &vote)
+                                .map_err(|_| "FORENSIC_VOTE_SIGNATURE")?;
+                            signed = true;
+                        }
+                    }
+                    let mut authenticated_receipts = 0;
+                    let mut recovery_receipts = 0;
+                    for (key, raw) in &receipts {
+                        need(key.len() == 64, "FORENSIC_RECEIPT_KEY")?;
+                        if key[..32] != tx {
+                            continue;
+                        }
+                        let receipt = Receipt::decode(
+                            raw,
+                            &ledger.context(),
+                            ledger.descriptor().roster(),
+                            10000,
+                        )
+                        .map_err(|_| "FORENSIC_RECEIPT_AUTHENTICATION")?;
+                        need(
+                            cec_crypto::transaction_id(receipt.payment) == tx
+                                && payment.as_deref() == Some(receipt.payment),
+                            "FORENSIC_RECEIPT_PAYMENT_ID",
+                        )?;
+                        authenticated_receipts += 1;
+                        recovery_receipts += usize::from(receipt.is_recovery());
+                    }
+                    row[role] = json!({"payment_present":payment.is_some(),"recover_record_present":recovered.is_some(),
+                        "authenticated_recover_votes":usize::from(signed),"certificate_authenticated_receipts":authenticated_receipts,
+                        "recovery_receipts":recovery_receipts});
+                }
+                counts.push(row);
+            }
+            out["validators"] = json!(counts);
+            out["read_only_original_database"] = json!(true);
+            out["visible_presence_only"] = json!(true);
+            out["absence_establishes_unlock_authority"] = json!(false);
+            out["monetary_validity_claimed"] = json!(false);
+        }
         "context" => {
             out["recovery_descriptor_verified"] = json!(true);
             out["ordinary_fixed_fee_verified"] = json!(true);
