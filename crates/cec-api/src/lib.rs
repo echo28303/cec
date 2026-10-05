@@ -110,6 +110,16 @@ pub enum Request {
     SubmitRecovery {
         payment_b64: String,
     },
+    ResolveRecovery {
+        seal_id_hex: String,
+    },
+    GetRecoveryWork {
+        after_seal_id_hex: Option<String>,
+        limit: u16,
+    },
+    GetRecoveryReport {
+        seal_id_hex: String,
+    },
     DryRun {
         payment_b64: String,
     },
@@ -142,6 +152,16 @@ enum StrictRequest {
     SubmitRecovery {
         payment_b64: String,
     },
+    ResolveRecovery {
+        seal_id_hex: String,
+    },
+    GetRecoveryWork {
+        after_seal_id_hex: Option<String>,
+        limit: u16,
+    },
+    GetRecoveryReport {
+        seal_id_hex: String,
+    },
     DryRun {
         payment_b64: String,
     },
@@ -170,6 +190,17 @@ impl<'de> Deserialize<'de> for Request {
             StrictRequest::GetNetwork {} => Self::GetNetwork,
             StrictRequest::SubmitPayment { payment_b64 } => Self::SubmitPayment { payment_b64 },
             StrictRequest::SubmitRecovery { payment_b64 } => Self::SubmitRecovery { payment_b64 },
+            StrictRequest::ResolveRecovery { seal_id_hex } => Self::ResolveRecovery { seal_id_hex },
+            StrictRequest::GetRecoveryWork {
+                after_seal_id_hex,
+                limit,
+            } => Self::GetRecoveryWork {
+                after_seal_id_hex,
+                limit,
+            },
+            StrictRequest::GetRecoveryReport { seal_id_hex } => {
+                Self::GetRecoveryReport { seal_id_hex }
+            }
             StrictRequest::DryRun { payment_b64 } => Self::DryRun { payment_b64 },
             StrictRequest::GetPaymentStatus { tx_id_hex } => Self::GetPaymentStatus { tx_id_hex },
             StrictRequest::GetArtifact { tx_id_hex, kind } => Self::GetArtifact { tx_id_hex, kind },
@@ -269,6 +300,29 @@ mod tests {
             serde_json::to_string(&Code::RecoveryGuarded).unwrap(),
             "\"RECOVERY_GUARDED\""
         );
+    }
+    #[test]
+    fn recovery_v2_routes_reject_extra_duplicate_and_missing_fields() {
+        for raw in [
+            r#"{"operation":"resolve_recovery","seal_id_hex":"00"}"#,
+            r#"{"operation":"get_recovery_report","seal_id_hex":"00"}"#,
+            r#"{"operation":"get_recovery_work","after_seal_id_hex":null,"limit":8}"#,
+        ] {
+            let parsed: Request = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                serde_json::to_value(parsed).unwrap(),
+                serde_json::from_str::<Value>(raw).unwrap()
+            );
+        }
+        for raw in [
+            r#"{"operation":"resolve_recovery","seal_id_hex":"00","unlock":true}"#,
+            r#"{"operation":"resolve_recovery","seal_id_hex":"00","seal_id_hex":"11"}"#,
+            r#"{"operation":"get_recovery_report"}"#,
+            r#"{"operation":"get_recovery_work","limit":8,"private_inputs":[]}"#,
+            r#"{"operation":"get_recovery_work","limit":65536}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(raw).is_err());
+        }
     }
     #[test]
     fn strict_envelopes_and_binary_bounds() {

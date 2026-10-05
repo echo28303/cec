@@ -66,6 +66,67 @@ pub struct Config {
 fn default_free_disk() -> u64 {
     1024 * 1024 * 1024
 }
+
+/// Pure preflight shared by process startup and bounded fixture preparation.
+/// The HTTP aggregate request allocation remains at most 32 MiB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApiAdmissionLimits {
+    pub max_body_bytes: usize,
+    pub max_connections: usize,
+}
+pub fn api_admission_limits(
+    max_frame_bytes: usize,
+    max_pending: usize,
+) -> Result<ApiAdmissionLimits> {
+    const AGGREGATE_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+    if max_frame_bytes == 0 || max_pending == 0 {
+        return Err(Code::Malformed);
+    }
+    let max_body_bytes = max_frame_bytes
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(1024))
+        .ok_or(Code::Malformed)?;
+    let max_connections = max_pending
+        .min(32)
+        .min(AGGREGATE_REQUEST_BYTES / max_body_bytes);
+    if max_connections == 0 {
+        return Err(Code::Malformed);
+    }
+    Ok(ApiAdmissionLimits {
+        max_body_bytes,
+        max_connections,
+    })
+}
+#[cfg(test)]
+#[test]
+fn api_admission_limits_preserve_aggregate_cap_at_boundaries() {
+    assert_eq!(
+        api_admission_limits(1024 * 1024, 1024),
+        Ok(ApiAdmissionLimits {
+            max_body_bytes: 2 * 1024 * 1024 + 1024,
+            max_connections: 15
+        })
+    );
+    assert_eq!(
+        api_admission_limits(65_536, 1024),
+        Ok(ApiAdmissionLimits {
+            max_body_bytes: 132_096,
+            max_connections: 32
+        })
+    );
+    assert_eq!(api_admission_limits(65_536, 8).unwrap().max_connections, 8);
+    let last_frame = (32 * 1024 * 1024 - 1024) / 2;
+    assert_eq!(
+        api_admission_limits(last_frame, 32),
+        Ok(ApiAdmissionLimits {
+            max_body_bytes: 32 * 1024 * 1024,
+            max_connections: 1
+        })
+    );
+    for (frame, pending) in [(0, 1), (1, 0), (last_frame + 1, 32), (usize::MAX, 1)] {
+        assert_eq!(api_admission_limits(frame, pending), Err(Code::Malformed));
+    }
+}
 pub fn read_config(path: &Path) -> Result<Config> {
     if fs::metadata(path).map_err(|_| Code::Malformed)?.len() > 1024 * 1024 {
         return Err(Code::Malformed);
@@ -305,6 +366,12 @@ where
     cec_api::id(&token)?;
     let descriptor = genesis.ledger().descriptor().clone();
     let context = genesis.ledger().context();
+    let api_limits = api_admission_limits(descriptor.limits().max_frame_bytes, config.max_pending)?;
+    crate::recovery::startup_bounds(
+        &descriptor,
+        api_limits.max_body_bytes,
+        api_limits.max_connections,
+    )?;
     let peers = config
         .routes
         .iter()
@@ -418,6 +485,7 @@ where
         engine,
         ready: AtomicBool::new(true),
         workers: Arc::new(Semaphore::new(config.verification_workers)),
+        recovery_collectors: Arc::new(Semaphore::new(1)),
         readers,
         queue,
         collecting: Mutex::new(BTreeSet::new()),
@@ -433,20 +501,14 @@ where
     #[cfg(test)]
     let _w08_monitor = crate::w08_gate::attach(&node).await?;
     let api_node = node.clone();
-    let max_request = node
-        .descriptor
-        .limits()
-        .max_frame_bytes
-        .checked_mul(2)
-        .and_then(|x| x.checked_add(1024))
-        .ok_or(Code::Malformed)?;
     let api = cec_api::http::serve(
         config.api_address,
-        max_request,
-        config.max_pending.min(32),
+        api_limits.max_body_bytes,
+        api_limits.max_connections,
         move |request, authorization| api_node.clone().api(request, authorization),
     )
     .await?;
+    let recovery_relay = tokio::spawn(crate::recovery::drive(node.clone()));
     let mut tasks = tokio::task::JoinSet::new();
     let mut collectors = tokio::task::JoinSet::new();
     let publication_relay = tokio::spawn(publication::run(node.clone()));
@@ -597,6 +659,8 @@ where
     node.anchor_sync.close();
     anchor_coordinator.abort();
     let _ = anchor_coordinator.await;
+    recovery_relay.abort();
+    let _ = recovery_relay.await;
     publication_relay.abort();
     let _ = publication_relay.await;
     relay.abort();

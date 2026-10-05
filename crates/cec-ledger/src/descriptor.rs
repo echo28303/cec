@@ -15,6 +15,7 @@ use std::{collections::BTreeSet, str::FromStr};
 pub const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 /// Explicit consensus amendment. Included in boot, genesis and config hashes.
 pub const RECOVERY_CONTRACT: &str = "cec-safe-contention-recovery-v1";
+pub const RECOVERY_V2_CONTRACT: &str = "cec-recovery-convergence-v2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -47,6 +48,7 @@ pub struct NetworkDescriptor {
     profile_id: Id,
     mode: Mode,
     recovery_enabled: bool,
+    recovery_v2_enabled: bool,
     fee: u64,
     limits: Limits,
     roster: Roster,
@@ -82,6 +84,7 @@ impl NetworkDescriptor {
     pub fn parse(raw: &[u8]) -> Result<Self> {
         let v = cj::parse(raw, MAX_DESCRIPTOR_BYTES)?;
         let recovery_enabled = v["schema_version"] == "cec-network-descriptor-v1";
+        let recovery_v2_enabled = v["schema_version"] == "cec-network-descriptor-v2";
         let mut fields = vec![
             "schema_version",
             "protocol_version",
@@ -93,14 +96,17 @@ impl NetworkDescriptor {
             "fixed_fee_atomic",
             "consensus_limits",
         ];
-        if recovery_enabled {
+        if recovery_enabled || recovery_v2_enabled {
             fields.push("recovery_contract");
         }
         let m = cj::exact_fields(&v, &fields)?;
-        if (!recovery_enabled && m["schema_version"] != "cec-network-descriptor-v0")
+        if (!recovery_enabled
+            && !recovery_v2_enabled
+            && m["schema_version"] != "cec-network-descriptor-v0")
             || m["protocol_version"] != 0
             || m["epoch"] != 0
             || (recovery_enabled && m["recovery_contract"] != RECOVERY_CONTRACT)
+            || (recovery_v2_enabled && m["recovery_contract"] != RECOVERY_V2_CONTRACT)
         {
             return Err(LedgerError::Descriptor);
         }
@@ -114,7 +120,7 @@ impl NetworkDescriptor {
             "bft-control" => Mode::BftControl,
             _ => return Err(LedgerError::Descriptor),
         };
-        if recovery_enabled && mode != Mode::Cec {
+        if (recovery_enabled || recovery_v2_enabled) && mode != Mode::Cec {
             return Err(LedgerError::Descriptor);
         }
         let fee = cj::decimal_amount(text(&m["fixed_fee_atomic"])?, i64::MAX as u64)?;
@@ -200,6 +206,25 @@ impl NetworkDescriptor {
         {
             return Err(LedgerError::Descriptor);
         }
+        if recovery_v2_enabled {
+            let recovery_entry =
+                cec_core::recovery_v2::max_resolve_entry_bytes(&roster, PAYMENT_BYTES)?
+                    .max(cec_core::recovery_v2::max_seal_entry_bytes(PAYMENT_BYTES)?);
+            // Reserve the existing authenticated peer request framing too. API
+            // transport applies its separately derived base64 response budget.
+            let framed = recovery_entry
+                .checked_add(256)
+                .ok_or(LedgerError::Arithmetic)?;
+            if framed > limits.max_frame_bytes
+                || recovery_entry > limits.max_checkpoint_bytes
+                || limits.max_checkpoint_bytes > 16 * 1024 * 1024
+                || limits.max_checkpoint_transactions > 1024
+                || framed > 32 * 1024 * 1024
+                || framed > 64 * 1024 * 1024
+            {
+                return Err(LedgerError::Descriptor);
+            }
+        }
         Ok(Self {
             raw: raw.to_vec(),
             network_id: hash("NETWORK", &[&nonce])?,
@@ -207,6 +232,7 @@ impl NetworkDescriptor {
             profile_id,
             mode,
             recovery_enabled,
+            recovery_v2_enabled,
             fee,
             limits,
             roster,
@@ -230,6 +256,9 @@ impl NetworkDescriptor {
     }
     pub fn recovery_enabled(&self) -> bool {
         self.recovery_enabled
+    }
+    pub fn recovery_v2_enabled(&self) -> bool {
+        self.recovery_v2_enabled
     }
     pub fn fee(&self) -> u64 {
         self.fee

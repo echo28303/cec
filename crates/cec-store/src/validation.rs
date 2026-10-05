@@ -63,7 +63,9 @@ impl Validated {
                 let payment = native(raw)?;
                 let recovery = matches!(event, Event::Recover(_));
                 if recovery != (payment.kind() == PaymentKind::Recovery)
-                    || (recovery && !ledger.descriptor().recovery_enabled())
+                    || (recovery
+                        && (!ledger.descriptor().recovery_enabled()
+                            || ledger.descriptor().recovery_v2_enabled()))
                 {
                     return Err(StoreError::Configuration);
                 }
@@ -91,7 +93,9 @@ impl Validated {
                 )?;
                 let payment = native(receipt.payment)?;
                 if receipt.is_recovery() != (payment.kind() == PaymentKind::Recovery)
-                    || (receipt.is_recovery() && !ledger.descriptor().recovery_enabled())
+                    || (receipt.is_recovery()
+                        && (!ledger.descriptor().recovery_enabled()
+                            || ledger.descriptor().recovery_v2_enabled()))
                 {
                     return Err(StoreError::Configuration);
                 }

@@ -1069,6 +1069,7 @@ async fn run_case() -> Check {
         },
         ready: AtomicBool::new(true),
         workers: Arc::new(Semaphore::new(1)),
+        recovery_collectors: Arc::new(Semaphore::new(1)),
         readers: Arc::new(Semaphore::new(1)),
         queue,
         collecting: Mutex::new(BTreeSet::new()),
@@ -2235,5 +2236,684 @@ fn native_node_api_private_output_serialization() {
         Ok(Ok(())) => (),
         Ok(Err(code)) => panic!("NODE_PRIVATE_OUTPUT_{code}"),
         Err(_) => panic!("NODE_PRIVATE_OUTPUT_NATIVE_PANIC"),
+    }
+}
+
+/// Fresh v2 component genesis, independently inspected with the existing pinned
+/// helper. This creates no CometBFT service or signed-block acceptance claim.
+fn v2_private_genesis(root: &Path, ledger: &Ledger) -> Check<ApplicationGenesis> {
+    let profile = ProfileArtifacts::embedded();
+    let wrapper = EngineAppState {
+        network_descriptor: ledger.descriptor().bytes().to_vec(),
+        crypto_profile_descriptor: profile.profile.ok_or("PROFILE_MISSING")?.to_vec(),
+        genesis_metadata: ledger.genesis_artifacts().metadata.clone(),
+        genesis_bundles: ledger.genesis_artifacts().bundles.clone(),
+        config_hash: ledger.context().config,
+    };
+    let state: Value = checked(
+        serde_json::from_slice(&checked(wrapper.encode(), "V2_APP_STATE")?),
+        "V2_APP_STATE",
+    )?;
+    let validators = ledger
+        .descriptor()
+        .members()
+        .iter()
+        .enumerate()
+        .map(|(i, member)| {
+            let key = member.comet_public_key;
+            json!({"address":hex::encode_upper(&Sha256::digest(key)[..20]),
+            "pub_key":{"type":"tendermint/PubKeyEd25519","value":cec_api::encode(&key)},
+            "power":"1","name":format!("component-{i}")})
+        })
+        .collect::<Vec<_>>();
+    let value = json!({"genesis_time":"2026-10-05T00:00:00Z", "chain_id":ledger.chain_id(),
+        "initial_height":"1","app_hash":"","app_state":state,"validators":validators,
+        "consensus_params":{"block":{"max_bytes":"33554432","max_gas":"-1"},
+        "evidence":{"max_age_num_blocks":"100000","max_age_duration":"172800000000000","max_bytes":"8192"},
+        "validator":{"pub_key_types":["ed25519"]},"version":{"app":"0"},
+        "abci":{"vote_extensions_enable_height":"0"}}});
+    let raw = checked(serde_json::to_vec(&value), "V2_ENGINE_GENESIS")?;
+    let file = root.join("v2-engine-genesis.json");
+    write_private(&file, &raw)?;
+    checked(
+        ApplicationGenesis::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/bin/cec-engine-observer"),
+            &file,
+            Sha256::digest(&raw).into(),
+            ledger.context().config,
+            profile,
+        ),
+        "V2_NATIVE_GENESIS_CONTRACT",
+    )
+}
+
+async fn run_v2_private_case() -> Check {
+    use cec_core::recovery_v2::{Control, Disposition, Report, Seal};
+    use cec_crypto::SpendingKey;
+
+    let started = Instant::now();
+    let root = scratch()?;
+    let crypto = checked(NativeCrypto::checked_new(), "V2_CRYPTO")?;
+    let identities = (0..4)
+        .map(|i| {
+            checked(
+                ProvisionedIdentity::provision(&root.join(format!("identity-{i}"))),
+                "V2_FRESH_SIGNER",
+            )
+        })
+        .collect::<Check<Vec<_>>>()?;
+    let transports = (0..4)
+        .map(|_| identity::Keypair::generate_ed25519())
+        .collect::<Vec<_>>();
+    let members = identities.iter().zip(&transports).map(|(id, transport)| {
+        let comet = checked(identity::Keypair::generate_ed25519().public().try_into_ed25519(), "V2_COMET_KEY")?.to_bytes();
+        Ok(json!({"cec_public_key_hex":hex::encode(id.public_key()),
+            "comet_public_key_hex":hex::encode(comet),"transport_peer_id":transport.public().to_peer_id().to_string()}))
+    }).collect::<Check<Vec<_>>>()?;
+    let mut nonce = [0; 32];
+    checked(getrandom::fill(&mut nonce), "V2_OS_RNG")?;
+    let raw = checked(
+        cj::encode(&json!({
+            "schema_version":"cec-network-descriptor-v2","protocol_version":0,"epoch":0,
+            "recovery_contract":"cec-recovery-convergence-v2","network_nonce_hex":hex::encode(nonce),
+            "mode":"cec","profile_id_hex":hex::encode(cec_crypto::reference_profile_id()),
+            "roster":members,"fixed_fee_atomic":"1","consensus_limits":{
+                "max_transaction_bytes":10000,"max_frame_bytes":1048576,
+                "max_checkpoint_bytes":16777216,"max_checkpoint_transactions":1024}
+        })),
+        "V2_DESCRIPTOR",
+    )?;
+    let descriptor = checked(NetworkDescriptor::parse(&raw), "V2_DESCRIPTOR")?;
+    need(descriptor.roster().quorum() == 3, "V2_EXACT_QUORUM")?;
+    let sender = generate_spending_key();
+    let recipient = generate_spending_key();
+    let sf = FullViewingKey::from(&sender);
+    let rf = FullViewingKey::from(&recipient);
+    let funding_address = sf.address_at(0_u32, Scope::External);
+    let return_address = sf.address_at(1_u32, Scope::Internal);
+    let recipient_address = rf.address_at(0_u32, Scope::External);
+    let blinding_address = rf.address_at(1_u32, Scope::External);
+    let mut scan = Scan::new();
+    scan.key(&sender)?;
+    scan.key(&recipient)?;
+    for address in [
+        &funding_address,
+        &return_address,
+        &recipient_address,
+        &blinding_address,
+    ] {
+        scan.add(&address.to_raw_address_bytes())?;
+        scan.add(
+            checked(
+                cec_wallet::address::encode_address(&descriptor.network_id(), address),
+                "V2_PRIVATE_ADDRESS",
+            )?
+            .as_bytes(),
+        )?;
+    }
+    let mut random = PrivateBytes(vec![0; 64]);
+    checked(getrandom::fill(&mut random.0), "V2_OS_RNG")?;
+    let funding = 9_000_000_000_u64
+        + (u64::from_le_bytes(random[..8].try_into().map_err(|_| "V2_AMOUNT")?) & ((1 << 40) - 1));
+    let amount = funding.checked_sub(1).ok_or("V2_AMOUNT")?;
+    let blinding_value = 7_000_000_000_u64
+        + (u64::from_le_bytes(random[8..16].try_into().map_err(|_| "V2_AMOUNT")?)
+            & ((1 << 40) - 1));
+    // Actual private amounts use random wide patterns; universal short values
+    // such as the public fee and zero are intentionally not treated as secrets.
+    for value in [funding, amount, blinding_value] {
+        let decimal = PrivateBytes(value.to_string().into_bytes());
+        need(decimal.len() >= 8, "V2_AMOUNT_PATTERN_WIDTH")?;
+        scan.pattern(decimal.to_vec())?;
+        scan.pattern(value.to_le_bytes().to_vec())?;
+        scan.pattern(hex::encode(value.to_le_bytes()).into_bytes())?;
+    }
+    let canary = PrivateBytes(hex::encode(&random[16..64]).into_bytes());
+    let mut memo = PrivateBytes(vec![b' '; 512]);
+    memo.0[..96].copy_from_slice(&canary);
+    scan.add(&memo)?;
+    scan.add(&canary)?;
+    need(scan.matches(&canary), "V2_MATCHER_RAW_POSITIVE")?;
+    need(
+        scan.matches(&funding.to_string().into_bytes()),
+        "V2_MATCHER_AMOUNT_POSITIVE",
+    )?;
+    for prefix in 0..3 {
+        let mut enclosing = PrivateBytes(vec![0x81; prefix]);
+        enclosing.0.extend_from_slice(&memo);
+        enclosing.0.extend([0x82; 5]);
+        need(
+            scan.matches(cec_api::encode(&enclosing).as_bytes()),
+            "V2_MATCHER_BASE64_POSITIVE",
+        )?;
+    }
+    let artifacts = checked(
+        generate_genesis(
+            &crypto,
+            &descriptor,
+            // Genesis publishes aggregate issuance, an existing public protocol
+            // fact. Two private output values prevent confusing that legitimate
+            // aggregate with a forbidden plaintext individual note amount.
+            &[
+                PaymentOutput::new(funding_address, funding),
+                PaymentOutput::new(blinding_address, blinding_value),
+            ],
+        ),
+        "V2_GENESIS_PROOF",
+    )?;
+    let ledger = checked(
+        Ledger::initialize(&crypto, &raw, &artifacts.metadata, &artifacts.bundles),
+        "V2_GENESIS_VERIFY",
+    )?;
+    let application_genesis = Arc::new(v2_private_genesis(&root, &ledger)?);
+    let notes = ledger.genesis_entries()[0].trial_decrypt(&sf.to_ivk(Scope::External));
+    need(notes.len() == 1, "V2_GENESIS_NOTE")?;
+    let note = &notes[0];
+    scan.add(note.note.rseed().as_bytes())?;
+    let blinding_notes = ledger.genesis_entries()[0].trial_decrypt(&rf.to_ivk(Scope::External));
+    need(blinding_notes.len() == 1, "V2_BLINDING_NOTE")?;
+    scan.add(blinding_notes[0].note.rseed().as_bytes())?;
+    let path = checked(
+        ledger.tree().witness(note.action_index as u64),
+        "V2_ACTUAL_PATH",
+    )?;
+    need(
+        path.root(note.note.commitment().into()) == ledger.tree().root(),
+        "V2_ACTUAL_PATH_ROOT",
+    )?;
+    scan.witness(&path)?;
+    let spend = || -> Check<SpendInput> {
+        Ok(SpendInput {
+            spending_key: SpendingKey::from_bytes(*sender.to_bytes()).unwrap(),
+            note: note.note.clone(),
+            path: checked(
+                ledger.tree().witness(note.action_index as u64),
+                "V2_ACTUAL_PATH",
+            )?,
+        })
+    };
+    let payment = checked(
+        crypto.build_payment(
+            &ledger.payment_context(),
+            &[spend()?],
+            &[PaymentOutput {
+                address: recipient_address,
+                value: amount,
+                memo: memo.deref().try_into().map_err(|_| "V2_MEMO")?,
+            }],
+            ledger.tree().root(),
+        ),
+        "V2_ORDINARY_PROOF",
+    )?;
+    let recovery = checked(
+        crypto.build_recovery_payment(
+            &ledger.payment_context(),
+            &[spend()?],
+            &[PaymentOutput {
+                address: return_address,
+                value: amount,
+                memo: memo.deref().try_into().map_err(|_| "V2_MEMO")?,
+            }],
+            ledger.tree().root(),
+        ),
+        "V2_RECOVERY_PROOF",
+    )?;
+    let original = checked(
+        crypto.verify_payment(&payment, &ledger.payment_context(), ledger.accepted_roots()),
+        "V2_ORDINARY_VERIFY",
+    )?;
+    let child = checked(
+        crypto.verify_payment(
+            &recovery,
+            &ledger.payment_context(),
+            ledger.accepted_roots(),
+        ),
+        "V2_RECOVERY_VERIFY",
+    )?;
+    for (verified, viewing, scope) in [
+        (&original, &rf, Scope::External),
+        (&child, &sf, Scope::Internal),
+    ] {
+        let decrypted = verified.trial_decrypt(&viewing.to_ivk(scope));
+        need(
+            decrypted.len() == 1
+                && decrypted[0].memo.as_slice() == memo.deref()
+                && decrypted[0].note.value().inner() == amount,
+            "V2_ACTUAL_MEMO_VALUE",
+        )?;
+        scan.add(decrypted[0].note.rseed().as_bytes())?;
+    }
+    let tx = *original.tx_id();
+    let writers = identities
+        .into_iter()
+        .enumerate()
+        .map(|(i, identity)| {
+            checked(
+                DurableWriter::create(
+                    WriterConfig {
+                        database: root.join(format!("database-{i}")),
+                        identity: root.join(format!("identity-{i}")),
+                    },
+                    identity,
+                    ledger.clone(),
+                    ProfileArtifacts::embedded(),
+                ),
+                "V2_DURABLE_WRITER",
+            )
+            .map(Arc::new)
+        })
+        .collect::<Check<Vec<_>>>()?;
+    let reserves = writers
+        .iter()
+        .map(|writer| vote(checked(writer.reserve(&payment), "V2_RESERVE")?))
+        .collect::<Check<Vec<_>>>()?;
+    let rc = checked(
+        Certificate::collect(
+            &ledger.context(),
+            descriptor.roster(),
+            Phase::Reserve,
+            tx,
+            &reserves[..3],
+        ),
+        "V2_RC",
+    )?;
+    let rc_raw = checked(rc.encode(), "V2_RC")?;
+    let publishes = writers
+        .iter()
+        .map(|writer| vote(checked(writer.publish(&payment, &rc_raw), "V2_PUBLISH")?))
+        .collect::<Check<Vec<_>>>()?;
+    let pc = checked(
+        Certificate::collect(
+            &ledger.context(),
+            descriptor.roster(),
+            Phase::Publish,
+            tx,
+            &publishes[..3],
+        ),
+        "V2_PC",
+    )?;
+    let receipt = checked(Receipt::encode(&payment, &rc, &pc), "V2_RECEIPT")?;
+    for writer in &writers {
+        checked(writer.learn_receipt(&receipt), "V2_RECEIPT_RETAIN")?;
+    }
+    let seal = Seal {
+        context: ledger.context(),
+        payment: recovery.clone(),
+    };
+    let sid = checked(seal.id(), "V2_SEAL_ID")?;
+    let seal_entry = checked(seal.encode_entry(), "V2_SEAL")?;
+    let prepared = checked(
+        ledger.prepare(&crypto, 1, &[seal_entry.clone()]),
+        "V2_SEAL_PREPARE",
+    )?;
+    for writer in &writers {
+        checked(
+            writer.stage_checkpoint(prepared.clone(), [0x91; 32]),
+            "V2_SEAL_STAGE",
+        )?;
+        checked(
+            writer.commit_checkpoint(1, prepared.input_hash()),
+            "V2_SEAL_COMMIT",
+        )?;
+    }
+    let reports = writers
+        .iter()
+        .map(|writer| checked(writer.recovery_report(sid), "V2_COMPLETE_REPORT"))
+        .collect::<Check<Vec<_>>>()?;
+    for artifact in &reports {
+        checked(
+            artifact
+                .report
+                .verify(&ledger.context(), descriptor.roster()),
+            "V2_REPORT_SIGNATURE",
+        )?;
+        need(
+            artifact.report.candidates == [tx]
+                && artifact.candidates.len() == 1
+                && artifact.candidates[0].payment == payment,
+            "V2_COMPLETE_ATTACHMENT",
+        )?;
+        scan.raw(&checked(artifact.report.encode(), "V2_REPORT_BYTES")?)?;
+        scan.raw(&artifact.candidates[0].payment)?;
+        scan.raw(&checked(
+            artifact.candidates[0].reserve.encode(),
+            "V2_REPORT_RC",
+        )?)?;
+    }
+    for bytes in [
+        &payment,
+        &recovery,
+        &receipt,
+        &seal_entry,
+        &artifacts.metadata,
+        &artifacts.bundles,
+    ] {
+        scan.raw(bytes)?;
+    }
+    let mut transports = transports.into_iter();
+    let transport = transports.next().ok_or("V2_TRANSPORT")?;
+    let own_peer = transport.public().to_peer_id();
+    let loopback: Multiaddr = checked("/ip4/127.0.0.1/tcp/0".parse(), "V2_LOOPBACK")?;
+    let network = checked(
+        fixed::start(
+            transport,
+            fixed::NetworkConfig {
+                context: ledger.context(),
+                peers: BTreeMap::from([(own_peer, loopback)]),
+                max_frame: 1048576,
+                max_inflight: 2,
+                max_per_peer: 1,
+                request_timeout: Duration::from_secs(1),
+            },
+        )
+        .await,
+        "V2_TRANSIENT_TRANSPORT",
+    )?;
+    let handle = network.handle.clone();
+    network.shutdown().await;
+    let (queue, _submitted) = mpsc::channel(2);
+    let authorization = PrivateBytes(hex::encode(&random[..32]).into_bytes());
+    scan.add(&authorization)?;
+    let node = Arc::new(Node {
+        writer: writers[0].clone(),
+        genesis: application_genesis,
+        descriptor: descriptor.clone(),
+        context: ledger.context(),
+        own_peer,
+        network: handle,
+        engine: engine::Engine {
+            address: SocketAddr::from(([127, 0, 0, 1], 0)),
+            max_response: 1048576,
+            expected_chain_id: ledger.chain_id(),
+            expected_node_id: String::new(),
+        },
+        ready: AtomicBool::new(true),
+        workers: Arc::new(Semaphore::new(1)),
+        recovery_collectors: Arc::new(Semaphore::new(1)),
+        readers: Arc::new(Semaphore::new(1)),
+        queue,
+        collecting: Mutex::new(BTreeSet::new()),
+        failures: Mutex::new(BTreeMap::new()),
+        metrics: metrics::Metrics::default(),
+        metrics_authorization: format!(
+            "Bearer {}",
+            checked(std::str::from_utf8(&authorization), "V2_AUTH")?
+        ),
+        run_id: "00000000000000000000000000000002".to_owned(),
+        provenance: checked(health::provenance(), "V2_PROVENANCE")?,
+        database: root.join("database-0"),
+        minimum_free_disk_bytes: 0,
+        anchor_sync: checked(crate::anchor_sync::Shared::new(), "V2_ANCHOR_SYNC")?,
+    });
+    checked(work::register(&node.workers, 1), "V2_WORKERS")?;
+    for artifact in &reports {
+        let public_bundle = checked(
+            crate::recovery::encode_report_artifact(&node, artifact),
+            "V2_PEER_REPORT_EXPORT",
+        )?;
+        scan.raw(&public_bundle)?;
+    }
+    let work = success(
+        &node,
+        &mut scan,
+        Request::GetRecoveryWork {
+            after_seal_id_hex: None,
+            limit: 8,
+        },
+        None,
+        &["work", "next_seal_id_hex"],
+    )
+    .await?;
+    let entries = work["work"].as_array().ok_or("V2_WORK_ARRAY")?;
+    need(entries.len() == 1, "V2_WORK_COUNT")?;
+    shape(
+        &entries[0],
+        &["seal_id_hex", "payment_b64", "scope_hex", "first_height"],
+    )?;
+    need(
+        entries[0]["seal_id_hex"] == hex::encode(sid)
+            && entries[0]["first_height"] == 1
+            && entries[0]["scope_hex"] == json!(reports[0].report.scope.map(hex::encode)),
+        "V2_PUBLIC_WORK_METADATA",
+    )?;
+    let decoded = checked(
+        cec_api::decode(
+            entries[0]["payment_b64"]
+                .as_str()
+                .ok_or("V2_WORK_PAYMENT")?,
+            10000,
+        ),
+        "V2_WORK_PAYMENT",
+    )?;
+    need(decoded == recovery, "V2_WORK_EXACT_PROOF")?;
+    scan.raw(&decoded)?;
+    let report_json = success(
+        &node,
+        &mut scan,
+        Request::GetRecoveryReport {
+            seal_id_hex: hex::encode(sid),
+        },
+        None,
+        &["seal_id_hex", "report_b64", "candidates"],
+    )
+    .await?;
+    need(
+        report_json["seal_id_hex"] == hex::encode(sid),
+        "V2_REPORT_WORK_METADATA",
+    )?;
+    let report_bytes = checked(
+        cec_api::decode(
+            report_json["report_b64"].as_str().ok_or("V2_REPORT_BODY")?,
+            369,
+        ),
+        "V2_REPORT_BODY",
+    )?;
+    scan.raw(&report_bytes)?;
+    let report = checked(
+        Report::decode(&report_bytes, &ledger.context()),
+        "V2_REPORT_DECODE",
+    )?;
+    checked(
+        report.verify(&ledger.context(), descriptor.roster()),
+        "V2_REPORT_VERIFY",
+    )?;
+    need(report == reports[0].report, "V2_REPORT_EXACT_BYTES")?;
+    let candidates = report_json["candidates"]
+        .as_array()
+        .ok_or("V2_REPORT_CANDIDATES")?;
+    need(candidates.len() == 1, "V2_REPORT_CANDIDATE_COUNT")?;
+    shape(
+        &candidates[0],
+        &["candidate_id_hex", "payment_b64", "reserve_b64"],
+    )?;
+    need(
+        candidates[0]["candidate_id_hex"] == hex::encode(tx),
+        "V2_PUBLIC_CANDIDATE_METADATA",
+    )?;
+    for (field, exact) in [("payment_b64", &payment), ("reserve_b64", &rc_raw)] {
+        let decoded = checked(
+            cec_api::decode(candidates[0][field].as_str().ok_or("V2_ATTACHMENT")?, 10000),
+            "V2_ATTACHMENT",
+        )?;
+        need(&decoded == exact, "V2_ATTACHMENT_EXACT_BYTES")?;
+        scan.raw(&decoded)?;
+    }
+    // No fake q network collector is needed for privacy. Busy is taken before
+    // any peer I/O; genuine authenticated selection is independently applied below.
+    let held = checked(
+        node.recovery_collectors.clone().try_acquire_owned(),
+        "V2_COLLECTOR_HOLD",
+    )?;
+    error_response(
+        &node,
+        &mut scan,
+        Request::ResolveRecovery {
+            seal_id_hex: hex::encode(sid),
+        },
+        Code::Busy,
+    )
+    .await?;
+    drop(held);
+    error_response(
+        &node,
+        &mut scan,
+        Request::GetRecoveryReport {
+            seal_id_hex: hex::encode([0; 32]),
+        },
+        Code::NotFound,
+    )
+    .await?;
+    error_response(
+        &node,
+        &mut scan,
+        Request::GetRecoveryReport {
+            seal_id_hex: String::from_utf8(canary.to_vec()).map_err(|_| "V2_CANARY_TEXT")?,
+        },
+        Code::Malformed,
+    )
+    .await?;
+    error_response(
+        &node,
+        &mut scan,
+        Request::ResolveRecovery {
+            seal_id_hex: String::from_utf8(canary.to_vec()).map_err(|_| "V2_CANARY_TEXT")?,
+        },
+        Code::Malformed,
+    )
+    .await?;
+    error_response(
+        &node,
+        &mut scan,
+        Request::GetRecoveryWork {
+            after_seal_id_hex: None,
+            limit: 0,
+        },
+        Code::Malformed,
+    )
+    .await?;
+    let snapshot = checked(writers[0].snapshot(), "V2_RESOLVE_SNAPSHOT")?;
+    let resolve = checked(
+        snapshot.build_recovery_resolve(
+            &crypto,
+            &sid,
+            reports[..3].iter().map(|a| a.report.clone()).collect(),
+            reports[0].candidates.clone(),
+        ),
+        "V2_RESOLVE_DERIVE",
+    )?;
+    need(
+        resolve.disposition == Disposition::OrdinarySelected && resolve.selected == [tx],
+        "V2_HONEST_SELECTION",
+    )?;
+    let resolve_entry = checked(resolve.encode_entry(), "V2_RESOLVE_ENCODE")?;
+    scan.raw(&resolve_entry)?;
+    need(
+        checked(
+            Control::decode_entry(
+                &resolve_entry,
+                &ledger.context(),
+                descriptor.roster(),
+                10000,
+                1048576,
+            ),
+            "V2_PUBLIC_RESOLVE_DECODE",
+        )? == Control::Resolve(resolve),
+        "V2_PUBLIC_RESOLVE_EXACT_BYTES",
+    )?;
+    let prepared = checked(
+        snapshot.prepare(&crypto, 2, &[resolve_entry]),
+        "V2_RESOLVE_PREPARE",
+    )?;
+    need(
+        prepared.payments().len() == 1 && prepared.payments()[0].tx_id() == &tx,
+        "V2_SELECTED_MONETARY_EFFECT",
+    )?;
+    for writer in &writers {
+        checked(
+            writer.stage_checkpoint(prepared.clone(), [0x92; 32]),
+            "V2_RESOLVE_STAGE",
+        )?;
+        checked(
+            writer.commit_checkpoint(2, prepared.input_hash()),
+            "V2_RESOLVE_COMMIT",
+        )?;
+    }
+    let receipt_json = success(
+        &node,
+        &mut scan,
+        Request::GetArtifact {
+            tx_id_hex: hex::encode(tx),
+            kind: cec_api::ArtifactKind::Receipt,
+        },
+        None,
+        &["tx_id_hex", "kind", "artifact_b64"],
+    )
+    .await?;
+    need(
+        receipt_json["tx_id_hex"] == hex::encode(tx) && receipt_json["kind"] == "receipt",
+        "V2_PUBLIC_RECEIPT_METADATA",
+    )?;
+    let receipt_body = checked(
+        cec_api::decode(
+            receipt_json["artifact_b64"]
+                .as_str()
+                .ok_or("V2_RECEIPT_BODY")?,
+            10000,
+        ),
+        "V2_RECEIPT_BODY",
+    )?;
+    need(receipt_body == receipt, "V2_RECEIPT_EXACT_BYTES")?;
+    scan.raw(&receipt_body)?;
+    let terminal_work = success(
+        &node,
+        &mut scan,
+        Request::GetRecoveryWork {
+            after_seal_id_hex: None,
+            limit: 8,
+        },
+        None,
+        &["work", "next_seal_id_hex"],
+    )
+    .await?;
+    need(
+        terminal_work["work"].as_array().is_some_and(Vec::is_empty),
+        "V2_TERMINAL_PUBLIC_WORK",
+    )?;
+    need(
+        node.network.counters().bytes_sent == 0 && node.network.counters().bytes_received == 0,
+        "V2_NO_PEER_TRAFFIC",
+    )?;
+    need(
+        scan.responses == 9 && started.elapsed().as_secs() < 240,
+        "V2_PRIVACY_CASE_BOUND",
+    )?;
+    println!(
+        "NODE_PRIVATE_OUTPUT_V2_PASS proofs=3 writers=4 signed_complete_reports=4 genuine_candidates=1 peer_report_bundles=4 response_bodies=9 work_success=2 report_success=1 resolve_busy=1 error_bodies=5 receipt_success=1 decoded_public_attachments=1 actual_addresses=4 actual_input_path=1 actual_memo=1 actual_private_values=3 application_checkpoints=2 live_http=0 native_signed_blocks=0"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "explicit genuine v2 privacy fixture; release, Rayon2, one thread, 240s bound"]
+fn native_node_api_v2_recovery_private_output_serialization() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {
+        eprintln!("NODE_PRIVATE_OUTPUT_V2_PANIC_REDACTED")
+    }));
+    let result = std::panic::catch_unwind(|| {
+        let runtime = checked(
+            tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(2)
+                .enable_all()
+                .build(),
+            "V2_TEST_RUNTIME",
+        )?;
+        runtime.block_on(run_v2_private_case())
+    });
+    std::panic::set_hook(previous);
+    match result {
+        Ok(Ok(())) => (),
+        Ok(Err(code)) => panic!("NODE_PRIVATE_OUTPUT_V2_{code}"),
+        Err(_) => panic!("NODE_PRIVATE_OUTPUT_V2_NATIVE_PANIC"),
     }
 }

@@ -13,6 +13,7 @@ use cec_core::{
     Id,
     certificate::{Certificate, Vote},
     protocol::{LocalState, Outcome, PaymentFacts},
+    recovery_v2::{Candidate, Report},
     wire::{Phase, Reader},
 };
 use cec_crypto::{NativeCrypto, PaymentKind, ProfileArtifacts, VerifiedPayment};
@@ -269,6 +270,29 @@ pub struct PendingPublicationPage {
     /// None ends this pass; it never authorizes deletion of retained history.
     pub next: Option<Id>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryReportArtifact {
+    pub report: Report,
+    pub candidates: Vec<Candidate>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryWorkArtifact {
+    pub seal_id: Id,
+    pub payment: Vec<u8>,
+    pub scope: [Id; 2],
+    pub first_height: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRecoveryWorkPage {
+    pub entries: Vec<RecoveryWorkArtifact>,
+    /// Last examined ID; terminal records also advance the cursor.
+    pub next: Option<Id>,
+}
+#[derive(Clone)]
+struct RetainedCandidate {
+    facts: PaymentFacts,
+    candidate: Candidate,
+}
 #[derive(Clone)]
 struct State {
     ledger: Arc<Ledger>,
@@ -287,6 +311,10 @@ struct State {
     #[cfg(test)]
     reference_records: bool,
     integrity_halt: bool,
+    ordinary_candidates: OrdMap<Id, RetainedCandidate>,
+    report_intents: OrdMap<Id, Report>,
+    reports: OrdMap<Id, Report>,
+    recovery_credits: OrdMap<Id, u64>,
 }
 struct Inner {
     store: Store,
@@ -338,12 +366,137 @@ fn check_journal_configuration(
     ledger: &Ledger,
     resources: WriterResourceLimits,
 ) -> Result<(), StoreError> {
+    if ledger.descriptor().recovery_v2_enabled() {
+        recovery_bounds(ledger, resources)?;
+    }
     if ledger.descriptor().recovery_enabled()
         && journal_halt_headroom(ledger)? >= resources.max_journal_bytes
     {
         return Err(StoreError::Configuration);
     }
     Ok(())
+}
+fn report_key(id: Id, signed: bool) -> Vec<u8> {
+    let mut key = if signed {
+        b"rcv2/report/signed/".to_vec()
+    } else {
+        b"rcv2/report/intent/".to_vec()
+    };
+    key.extend(id);
+    key
+}
+fn record_wire_bytes(key: usize, value: usize) -> Result<u64, StoreError> {
+    key.checked_add(value)
+        .and_then(|n| n.checked_add(9))
+        .and_then(|n| u64::try_from(n).ok())
+        .ok_or(StoreError::Limit)
+}
+fn add_bound(total: &mut u64, value: u64) -> Result<(), StoreError> {
+    *total = total.checked_add(value).ok_or(StoreError::Limit)?;
+    Ok(())
+}
+#[derive(Clone, Copy, Debug)]
+struct RecoveryBounds {
+    emergency: u64,
+    finish: u64,
+    slots: usize,
+}
+/// Upper bounds follow the actual private codec: 5-byte record header, each
+/// record's 9-byte framing plus key/value, and 190-byte guard prepare/commit.
+/// Value sums below include every duplicated event/artifact and per-payment
+/// index. Floors are checked only after the encoder-derived bounds.
+fn recovery_bounds(
+    ledger: &Ledger,
+    resources: WriterResourceLimits,
+) -> Result<RecoveryBounds, StoreError> {
+    let limits = ledger.descriptor().limits();
+    let b = limits.max_checkpoint_bytes;
+    let k = limits.max_checkpoint_transactions;
+    // Native payment layout is fixed; descriptor admission caps may be larger.
+    let p = cec_crypto::PAYMENT_BYTES;
+    let c = Certificate::max_size(ledger.descriptor().roster())?;
+    let envelope = cec_core::recovery_v2::max_resolve_entry_bytes(ledger.descriptor().roster(), p)?;
+    let response = cec_core::recovery_v2::MAX_REPORT_BYTES
+        .checked_add(8)
+        .and_then(|n| n.checked_add(2usize.checked_mul(p.checked_add(c)?.checked_add(40)?)?))
+        .ok_or(StoreError::Limit)?;
+    let stage_event = b
+        .checked_add(k.checked_mul(4).ok_or(StoreError::Limit)?)
+        .and_then(|n| n.checked_add(214))
+        .ok_or(StoreError::Limit)?;
+    let mut stage = 195u64;
+    add_bound(&mut stage, record_wire_bytes(8, stage_event)?)?;
+    add_bound(&mut stage, record_wire_bytes(14, stage_event)?)?;
+    // Activate: checkpoint body/event, all exact payments, RCs, receipts,
+    // Seal bodies/decisions, public spend/application/control/seal indexes,
+    // commitments, local certified-owner and head/counter records. Their
+    // total payload is bounded by the checkpoint bytes in each of eight
+    // categories; at most two payments and one control per entry.
+    let mut activate = 195u64;
+    add_bound(
+        &mut activate,
+        record_wire_bytes(8, stage_event.checked_add(1).ok_or(StoreError::Limit)?)?,
+    )?;
+    add_bound(&mut activate, record_wire_bytes(14, 42)?)?;
+    add_bound(
+        &mut activate,
+        u64::try_from(b)
+            .map_err(|_| StoreError::Limit)?
+            .checked_mul(8)
+            .ok_or(StoreError::Limit)?,
+    )?;
+    // RecoverySelected reuses committed R bytes omitted from Resolve. Charge
+    // one exact native body per entry independently of current proposal bytes.
+    add_bound(
+        &mut activate,
+        u64::try_from(k.checked_mul(p).ok_or(StoreError::Limit)?).map_err(|_| StoreError::Limit)?,
+    )?;
+    add_bound(
+        &mut activate,
+        u64::try_from(k)
+            .map_err(|_| StoreError::Limit)?
+            .checked_mul(2048)
+            .ok_or(StoreError::Limit)?,
+    )?;
+    add_bound(&mut activate, 65536)?;
+    let report_event = 6 + cec_core::recovery_v2::MAX_REPORT_BYTES;
+    let report_batch = 195
+        + record_wire_bytes(51, cec_core::recovery_v2::MAX_REPORT_BYTES)?
+        + record_wire_bytes(14, report_event)?;
+    let derived_finish = stage
+        .checked_add(activate)
+        .and_then(|n| n.checked_add(report_batch.checked_mul(2)?))
+        .ok_or(StoreError::Limit)?;
+    let floor = u64::try_from(b)
+        .map_err(|_| StoreError::Limit)?
+        .checked_mul(4)
+        .and_then(|n| n.checked_add((response as u64).checked_mul(2)?))
+        .and_then(|n| n.checked_add(65536))
+        .ok_or(StoreError::Limit)?;
+    let finish = derived_finish.max(floor);
+    let halt_event = stage_event.checked_add(7).ok_or(StoreError::Limit)?;
+    let mut emergency = 195u64;
+    add_bound(&mut emergency, record_wire_bytes(32, halt_event)?)?;
+    add_bound(&mut emergency, record_wire_bytes(14, halt_event)?)?;
+    add_bound(&mut emergency, 4096)?;
+    emergency = emergency.max(journal_halt_headroom(ledger)?);
+    let queue_slots = b.checked_mul(2).ok_or(StoreError::Limit)? / envelope;
+    let usable = resources
+        .max_journal_bytes
+        .checked_sub(emergency)
+        .ok_or(StoreError::Configuration)?;
+    let slots = k
+        .min(queue_slots)
+        .min(resources.max_pending_votes)
+        .min(usize::try_from(usable / finish).map_err(|_| StoreError::Configuration)?);
+    if slots == 0 {
+        return Err(StoreError::Configuration);
+    }
+    Ok(RecoveryBounds {
+        emergency,
+        finish,
+        slots,
+    })
 }
 fn facts(p: &VerifiedPayment) -> PaymentFacts {
     PaymentFacts {
@@ -503,10 +656,79 @@ fn ledger_records_reference_counted(
         }
         out.push(Record::new("certified_owner", *nf, *tx));
     }
+    if l.descriptor().recovery_v2_enabled() {
+        for (nf, id) in l.sealed_nullifiers() {
+            if previous.is_none_or(|p| !p.sealed_nullifiers().contains_key(nf)) {
+                out.push(sealed_record(*nf, *id));
+            }
+        }
+        for (id, seal) in l.recovery_seals() {
+            let record = seal_record(seal)?;
+            if previous
+                .and_then(|p| p.recovery_seal(id))
+                .map(seal_record)
+                .transpose()?
+                .as_ref()
+                != Some(&record)
+            {
+                out.push(record);
+            }
+        }
+        for (id, (height, index)) in l.recovery_controls() {
+            if previous.is_none_or(|p| !p.recovery_controls().contains_key(id)) {
+                out.push(control_record(*id, *height, *index));
+            }
+        }
+        out.push(Record::new(
+            "meta",
+            b"rcv2/ordinary-outcomes",
+            l.ordinary_outcome_count().to_le_bytes(),
+        ));
+    }
     if let Some(metrics) = metrics {
         metrics.add(Counter::LedgerRecordsEmitted, out.len() as u64);
     }
     Ok(out)
+}
+fn seal_record(seal: &cec_ledger::SealRecord) -> Result<Record, StoreError> {
+    let mut value = Vec::new();
+    if !seal.resolve_applied() {
+        codec::bytes(&mut value, seal.payment())?;
+    }
+    value.extend(seal.recovery_id());
+    for nf in seal.scope() {
+        value.extend(nf);
+    }
+    value.extend(seal.first_height().to_le_bytes());
+    value.push(u8::from(seal.resolve_applied()));
+    value.push(seal.disposition().map_or(0, |d| d as u8));
+    value.extend(
+        u32::try_from(seal.selected().len())
+            .map_err(|_| StoreError::Limit)?
+            .to_le_bytes(),
+    );
+    for id in seal.selected() {
+        value.extend(id);
+    }
+    let mut key = if seal.resolve_applied() {
+        b"rcv2/decision/".to_vec()
+    } else {
+        b"rcv2/seal/".to_vec()
+    };
+    key.extend(seal.seal_id());
+    Ok(Record::new("meta", key, value))
+}
+fn sealed_record(nf: Id, seal: Id) -> Record {
+    let mut key = b"rcv2/sealed/".to_vec();
+    key.extend(nf);
+    Record::new("meta", key, seal)
+}
+fn control_record(id: Id, height: u64, index: u32) -> Record {
+    let mut key = b"rcv2/control/".to_vec();
+    key.extend(id);
+    let mut value = height.to_le_bytes().to_vec();
+    value.extend(index.to_le_bytes());
+    Record::new("meta", key, value)
 }
 fn ledger_head_records(l: &Ledger) -> Vec<Record> {
     let mut head = vec![1];
@@ -631,6 +853,24 @@ fn ledger_records(
             }
         }
     }
+    if l.descriptor().recovery_v2_enabled() {
+        if let Some(delta) = delta {
+            for (nf, id) in delta.sealed_nullifiers() {
+                out.push(sealed_record(*nf, *id));
+            }
+            for seal in delta.recovery_seals() {
+                out.push(seal_record(seal)?);
+            }
+            for (id, (height, index)) in delta.recovery_controls() {
+                out.push(control_record(*id, *height, *index));
+            }
+        }
+        out.push(Record::new(
+            "meta",
+            b"rcv2/ordinary-outcomes",
+            l.ordinary_outcome_count().to_le_bytes(),
+        ));
+    }
     if let Some(metrics) = metrics {
         metrics.add(Counter::LedgerRecordsEmitted, out.len() as u64);
     }
@@ -686,6 +926,8 @@ impl State {
         )?;
         if genesis.descriptor().recovery_enabled() {
             local.enable_recovery(MAX_RECOVERY_INTENTS)?;
+        } else if genesis.descriptor().recovery_v2_enabled() {
+            local.enable_recovery_v2()?;
         }
         let genesis_facts = genesis
             .genesis_entries()
@@ -712,7 +954,90 @@ impl State {
             #[cfg(test)]
             reference_records: false,
             integrity_halt: false,
+            ordinary_candidates: OrdMap::new(),
+            report_intents: OrdMap::new(),
+            reports: OrdMap::new(),
+            recovery_credits: OrdMap::new(),
         })
+    }
+    fn recovery_enabled(&self) -> bool {
+        self.ledger.descriptor().recovery_enabled()
+            || self.ledger.descriptor().recovery_v2_enabled()
+    }
+    fn vote_permitted(&self, phase: Phase, tx: Id) -> bool {
+        !self.integrity_halt
+            && !self.local.halted()
+            && (!self.recovery_enabled() || self.local.signing_permitted(phase, tx))
+    }
+    fn retain_candidate(&mut self, payment: &VerifiedPayment, rc: &[u8]) -> Result<(), StoreError> {
+        if !self.ledger.descriptor().recovery_v2_enabled()
+            || payment.kind() != PaymentKind::Ordinary
+        {
+            return Ok(());
+        }
+        let tx = *payment.tx_id();
+        if let Some(old) = self.ordinary_candidates.get(&tx) {
+            if old.candidate.payment != payment.bytes() || old.facts != facts(payment) {
+                return Err(StoreError::Integrity);
+            }
+            return Ok(());
+        }
+        let reserve = Certificate::decode(rc, self.ledger.descriptor().roster())?;
+        let verified = reserve.verify(&self.ledger.context(), self.ledger.descriptor().roster())?;
+        if verified.phase() != Phase::Reserve || verified.tx_id() != tx {
+            return Err(StoreError::Integrity);
+        }
+        self.ordinary_candidates.insert(
+            tx,
+            RetainedCandidate {
+                facts: facts(payment),
+                candidate: Candidate {
+                    id: tx,
+                    payment: payment.bytes().to_vec(),
+                    reserve,
+                },
+            },
+        );
+        Ok(())
+    }
+    /// A common committed prefix prevents honest nodes from pinning disjoint
+    /// work solely because collectors chose different request orders. Heights
+    /// are monotonic and all same-block Seals apply atomically before reports.
+    fn report_admission_permitted(&self, seal_id: Id, slots: usize) -> bool {
+        // Includes every unresolved Seal, even when R is invalid or both scope
+        // inputs are consumed: only its first committed Resolve retires work.
+        // Fresh v2 descriptors have no imported private scheduler history.
+        let mut window = std::collections::BTreeSet::new();
+        for (id, seal) in self.ledger.recovery_seals() {
+            if seal.resolve_applied() {
+                continue;
+            }
+            window.insert((seal.first_height(), *id));
+            if window.len() > slots {
+                window.pop_last();
+            }
+        }
+        window.iter().any(|(_, id)| *id == seal_id)
+    }
+    fn report_candidates(&self, scope: [Id; 2]) -> Result<Vec<Candidate>, StoreError> {
+        let mut candidates = Vec::new();
+        let mut live_inputs = std::collections::BTreeSet::new();
+        for retained in self.ordinary_candidates.values() {
+            let p = retained.facts;
+            if !p.nullifiers.iter().any(|nf| scope.contains(nf))
+                || self.ledger.applied().contains_key(&p.tx)
+                || p.nullifiers
+                    .iter()
+                    .any(|nf| self.ledger.spends().contains_key(nf))
+            {
+                continue;
+            }
+            if p.nullifiers.iter().any(|nf| !live_inputs.insert(*nf)) || candidates.len() >= 2 {
+                return Err(StoreError::Core(cec_core::Error::SafetyHalt));
+            }
+            candidates.push(retained.candidate.clone());
+        }
+        Ok(candidates)
     }
     fn add_intent(&mut self, key: (Phase, Id)) -> Result<(), StoreError> {
         if !self.intents.contains(&key) {
@@ -728,7 +1053,7 @@ impl State {
     /// Only pending indexes are traversed: they are bounded by admission limits.
     /// Immutable intents, signatures and journal bytes remain untouched.
     fn retire_obsolete_pending(&mut self) {
-        if !self.ledger.descriptor().recovery_enabled() {
+        if !self.recovery_enabled() {
             return;
         }
         let unsigned = self
@@ -762,8 +1087,7 @@ impl State {
             .iter()
             .filter(|key| {
                 !self.votes.contains_key(key)
-                    && (!self.ledger.descriptor().recovery_enabled()
-                        || self.local.signing_permitted(key.0, key.1))
+                    && (!self.recovery_enabled() || self.local.signing_permitted(key.0, key.1))
             })
             .copied()
             .collect::<OrdSet<_>>();
@@ -772,7 +1096,7 @@ impl State {
             .iter()
             .filter(|(_, vote)| {
                 !vote.delivered
-                    && (!self.ledger.descriptor().recovery_enabled()
+                    && (!self.recovery_enabled()
                         || self.local.signing_permitted(vote.vote.phase, vote.vote.tx))
             })
             .map(|(id, _)| *id)
@@ -782,8 +1106,7 @@ impl State {
             .iter()
             .filter(|key| {
                 self.votes.get(key).is_none_or(|vote| !vote.delivered)
-                    && (!self.ledger.descriptor().recovery_enabled()
-                        || self.local.signing_permitted(key.0, key.1))
+                    && (!self.recovery_enabled() || self.local.signing_permitted(key.0, key.1))
             })
             .count();
         assert_eq!(self.unsigned_intents, expected_unsigned);
@@ -915,6 +1238,7 @@ impl State {
                 if result == Outcome::SafetyHalt {
                     records.push(evidence_record(event)?);
                 } else if matches!(result, Outcome::NewIntent | Outcome::ExistingIntent) {
+                    self.retain_candidate(p, rc)?;
                     self.add_intent((Phase::Publish, tx))?;
                     for nf in p.nullifiers() {
                         records.push(Record::new("certified_owner", *nf, tx));
@@ -943,12 +1267,13 @@ impl State {
                 let tx = *p.tx_id();
                 records.push(Record::new("tx", tx, p.bytes().to_vec()));
                 let rc = reserve.certificate().encode()?;
+                self.retain_candidate(p, &rc)?;
                 records.push(Record::new("rc", keyed_variant(tx, &rc), rc));
                 records.push(Record::new("receipts", keyed_variant(tx, raw), raw.clone()));
                 // Learning availability/certification is not a request to emit a
                 // local publication signature. A later publish call writes its intent.
                 if !self.local.halted() && !self.integrity_halt {
-                    let result = if self.ledger.descriptor().recovery_enabled() {
+                    let result = if self.recovery_enabled() {
                         let final_cert = checked
                             .and_then(|v| v.final_certificate.as_ref())
                             .ok_or(StoreError::Integrity)?;
@@ -984,7 +1309,7 @@ impl State {
                 if vote.signer != self.signer
                     || !self.intents.contains(&(vote.phase, vote.tx))
                     || self.votes.contains_key(&(vote.phase, vote.tx))
-                    || (self.ledger.descriptor().recovery_enabled()
+                    || (self.recovery_enabled()
                         && !self.local.signing_permitted(vote.phase, vote.tx))
                 {
                     return Err(StoreError::Integrity);
@@ -1009,6 +1334,65 @@ impl State {
                 self.outbox.insert(seq, pending);
                 self.unsigned_intents.remove(&(vote.phase, vote.tx));
                 self.pending_outbox.insert(seq);
+            }
+            Event::ReportIntent(raw) | Event::ReportSigned(raw) => {
+                self.require_fast_path()?;
+                if !self.ledger.descriptor().recovery_v2_enabled() {
+                    return Err(StoreError::Configuration);
+                }
+                let report = Report::decode(raw, &self.ledger.context())?;
+                let seal = self
+                    .ledger
+                    .recovery_seal(&report.seal_id)
+                    .ok_or(StoreError::NotFound)?;
+                if report.signer != self.signer
+                    || report.seal_height != seal.first_height()
+                    || report.scope != *seal.scope()
+                {
+                    return Err(StoreError::Integrity);
+                }
+                if matches!(event, Event::ReportIntent(_)) {
+                    if seal.resolve_applied()
+                        || report.signature != [0; 64]
+                        || self.report_intents.contains_key(&report.seal_id)
+                    {
+                        return Err(StoreError::Integrity);
+                    }
+                    let candidates = self.report_candidates(report.scope)?;
+                    if report.candidates != candidates.iter().map(|c| c.id).collect::<Vec<_>>() {
+                        return Err(StoreError::HistoryUnavailable);
+                    }
+                    let bounds = recovery_bounds(&self.ledger, WriterResourceLimits::default())?;
+                    self.recovery_credits.insert(report.seal_id, bounds.finish);
+                    self.report_intents.insert(report.seal_id, report.clone());
+                } else {
+                    let intent = self
+                        .report_intents
+                        .get(&report.seal_id)
+                        .ok_or(StoreError::HistoryUnavailable)?;
+                    if intent.statement()? != report.statement()?
+                        || self.reports.contains_key(&report.seal_id)
+                    {
+                        return Err(StoreError::Integrity);
+                    }
+                    report.verify(&self.ledger.context(), self.ledger.descriptor().roster())?;
+                    self.reports.insert(report.seal_id, report.clone());
+                }
+                records.push(Record::new(
+                    "meta",
+                    report_key(report.seal_id, matches!(event, Event::ReportSigned(_))),
+                    raw.clone(),
+                ));
+            }
+            Event::ResourceRefusal(id) => {
+                if !self.ledger.descriptor().recovery_v2_enabled() {
+                    return Err(StoreError::Configuration);
+                }
+                records.push(Record::new(
+                    "meta",
+                    b"recovery_resource_refusal",
+                    id.to_vec(),
+                ));
             }
             Event::Delivered(id) => {
                 let v = self.outbox.get_mut(id).ok_or(StoreError::NotFound)?;
@@ -1079,6 +1463,24 @@ impl State {
                 }
                 let previous = self.ledger.clone();
                 Arc::make_mut(&mut self.ledger).activate(&prepared)?;
+                if self.ledger.descriptor().recovery_v2_enabled() {
+                    for seal in prepared.delta().recovery_seals() {
+                        self.local.apply_committed_seal(*seal.scope())?;
+                    }
+                    let finished = self
+                        .recovery_credits
+                        .keys()
+                        .filter(|id| {
+                            self.ledger
+                                .recovery_seal(id)
+                                .is_some_and(|seal| seal.resolve_applied())
+                        })
+                        .copied()
+                        .collect::<Vec<_>>();
+                    for id in finished {
+                        self.recovery_credits.remove(&id);
+                    }
+                }
                 let checkpoint_facts = prepared.payments().iter().map(facts).collect::<Vec<_>>();
                 let recovery_ids = prepared
                     .payments()
@@ -1086,7 +1488,7 @@ impl State {
                     .filter(|p| p.kind() == PaymentKind::Recovery)
                     .map(|p| *p.tx_id())
                     .collect::<Vec<_>>();
-                if self.ledger.descriptor().recovery_enabled() {
+                if self.recovery_enabled() {
                     self.local
                         .checkpoint_with_recovery(&checkpoint_facts, &recovery_ids)?;
                 } else {
@@ -1105,28 +1507,27 @@ impl State {
                     height.to_be_bytes(),
                     encoded,
                 ));
-                for (p, entry) in prepared.payments().iter().zip(prepared.entries()) {
+                for p in prepared.payments() {
                     records.push(Record::new("tx", *p.tx_id(), p.bytes().to_vec()));
-                    if self.ledger.descriptor().mode() == Mode::Cec {
-                        // The private prepared token has already verified the
-                        // entire receipt. Preserve those exact availability
-                        // bytes for artifact-by-transaction retrieval too.
+                }
+                if self.ledger.descriptor().mode() == Mode::Cec {
+                    for entry in prepared.entries() {
                         let limits = self.ledger.descriptor().limits();
                         let mut outer = Reader::new(entry, limits.max_checkpoint_bytes)?;
                         let receipt = outer.bytes(limits.max_frame_bytes)?;
                         outer.finish()?;
-                        let mut reader = Reader::new(receipt, limits.max_frame_bytes)?;
-                        if reader.bytes(limits.max_transaction_bytes)? != p.bytes() {
-                            return Err(StoreError::Integrity);
+                        if self.ledger.descriptor().recovery_v2_enabled()
+                            && receipt.starts_with(cec_core::recovery_v2::ENTRY_PREFIX)
+                        {
+                            continue;
                         }
+                        let mut reader = Reader::new(receipt, limits.max_frame_bytes)?;
+                        let payment = reader.bytes(limits.max_transaction_bytes)?;
+                        let tx = cec_crypto::transaction_id(payment);
                         let rc = reader
                             .bytes(Certificate::max_size(self.ledger.descriptor().roster())?)?;
-                        records.push(Record::new("rc", keyed_variant(*p.tx_id(), rc), rc));
-                        records.push(Record::new(
-                            "receipts",
-                            keyed_variant(*p.tx_id(), receipt),
-                            receipt,
-                        ));
+                        records.push(Record::new("rc", keyed_variant(tx, rc), rc));
+                        records.push(Record::new("receipts", keyed_variant(tx, receipt), receipt));
                     }
                 }
                 let ledger_delta_records =
@@ -1161,7 +1562,36 @@ impl State {
         }
         records.push(Record::new("meta", codec::event_key(seq), event.encode()?));
         // Bound the complete atomic batch before touching the guard or database.
-        codec::encode_records(&records)?;
+        let encoded_len = codec::encode_records(&records)?.len() as u64;
+        if self.ledger.descriptor().recovery_v2_enabled() {
+            let finishing = match event {
+                Event::ReportIntent(raw) | Event::ReportSigned(raw) => {
+                    Some(Report::decode(raw, &self.ledger.context())?.seal_id)
+                }
+                Event::Stage { .. } => checked.and_then(|v| v.prepared.as_ref()).and_then(|p| {
+                    p.delta()
+                        .recovery_seals()
+                        .iter()
+                        .filter(|seal| seal.resolve_applied())
+                        .map(|seal| seal.seal_id())
+                        .find(|id| self.recovery_credits.contains_key(id))
+                }),
+                _ => None,
+            };
+            if let Some(id) = finishing {
+                let credit = self
+                    .recovery_credits
+                    .get(&id)
+                    .copied()
+                    .ok_or(StoreError::Integrity)?;
+                self.recovery_credits.insert(
+                    id,
+                    credit
+                        .checked_sub(encoded_len.checked_add(190).ok_or(StoreError::Limit)?)
+                        .ok_or(StoreError::Busy)?,
+                );
+            }
+        }
         Ok((records, outcome))
     }
 }
@@ -1376,6 +1806,29 @@ impl Inner {
             self.check_new_intent()?;
         }
 
+        if self.state.ledger.descriptor().recovery_v2_enabled() {
+            let bounds = recovery_bounds(&self.state.ledger, self.resources)?;
+            let is_halt = matches!(event, Event::Halt { .. });
+            let credits = next.recovery_credits.values().try_fold(0u64, |n, credit| {
+                n.checked_add(*credit).ok_or(StoreError::Limit)
+            })?;
+            if next.recovery_credits.len() > bounds.slots
+                || self
+                    .guard
+                    .projected_len(&records)?
+                    .checked_add(credits)
+                    .and_then(|n| n.checked_add(if is_halt { 0 } else { bounds.emergency }))
+                    .is_none_or(|n| n > self.resources.max_journal_bytes)
+            {
+                if !is_halt && !matches!(event, Event::ResourceRefusal(_)) {
+                    let id = codec::digest(b"CEC-RCV2-RESOURCE-REFUSAL-v1", &[&event.encode()?]);
+                    // A refusal is persisted only with spare unreserved bytes.
+                    // It cannot consume admitted completion or emergency credit.
+                    self.persist(crypto, Event::ResourceRefusal(id), None)?;
+                }
+                return Err(StoreError::Busy);
+            }
+        }
         if self.state.ledger.descriptor().recovery_enabled() {
             let reserve = journal_halt_headroom(&self.state.ledger)?;
             let is_halt = matches!(event, Event::Halt { .. });
@@ -1478,9 +1931,7 @@ impl Inner {
         if self.failed || self.state.integrity_halt || self.state.local.halted() {
             return Ok(VoteOutcome::SafetyHalt);
         }
-        if self.state.ledger.descriptor().recovery_enabled()
-            && !self.state.local.signing_permitted(phase, tx)
-        {
+        if self.state.recovery_enabled() && !self.state.local.signing_permitted(phase, tx) {
             return Err(StoreError::Core(cec_core::Error::CertifiedConflict));
         }
         if let Some(old) = self.state.votes.get(&(phase, tx)).cloned() {
@@ -1688,6 +2139,17 @@ impl DurableWriter {
         {
             return Err(StoreError::Busy);
         }
+        if initialized.ledger.descriptor().recovery_v2_enabled() {
+            let bounds = recovery_bounds(&initialized.ledger, resources)?;
+            if guard
+                .projected_len(&records)?
+                .checked_add(bounds.emergency)
+                .and_then(|n| n.checked_add(bounds.finish))
+                .is_none_or(|n| n > resources.max_journal_bytes)
+            {
+                return Err(StoreError::Busy);
+            }
+        }
         // Bind the key before creating a database. Recovery may finish only this
         // exact interrupted initialization; it cannot reset an already-used key.
         let batch = guard.prepare(&records)?;
@@ -1778,6 +2240,24 @@ impl DurableWriter {
             // Refuse before exposing a writer that could authenticate receipt
             // evidence without enough reserved space to retain its halt.
             return Err(StoreError::SigningHalted);
+        }
+        if state.ledger.descriptor().recovery_v2_enabled() {
+            let bounds = recovery_bounds(&state.ledger, resources)?;
+            let credits = state
+                .recovery_credits
+                .values()
+                .try_fold(0u64, |n, credit| {
+                    n.checked_add(*credit).ok_or(StoreError::Limit)
+                })?;
+            if state.recovery_credits.len() > bounds.slots
+                || guard
+                    .len()?
+                    .checked_add(credits)
+                    .and_then(|n| n.checked_add(bounds.emergency))
+                    .is_none_or(|n| n > resources.max_journal_bytes)
+            {
+                return Err(StoreError::Busy);
+            }
         }
         Ok(Self {
             inner: Mutex::new(Inner {
@@ -1877,9 +2357,16 @@ impl DurableWriter {
         let (active_verifications, queued_verifications) = (stats.active, stats.queued);
         Ok(WriterStatus {
             reserve_count: g.state.local.reserve_count(),
-            recovery_count: g.state.local.recovery_count(),
+            recovery_count: if g.state.ledger.descriptor().recovery_v2_enabled() {
+                u64::try_from(g.state.ledger.recovery_controls().len())
+                    .map_err(|_| StoreError::Limit)?
+            } else {
+                g.state.local.recovery_count()
+            },
             recovery_budget: if g.state.ledger.descriptor().recovery_enabled() {
                 MAX_RECOVERY_INTENTS
+            } else if g.state.ledger.descriptor().recovery_v2_enabled() {
+                recovery_bounds(&g.state.ledger, g.resources)?.slots as u64
             } else {
                 0
             },
@@ -2025,7 +2512,7 @@ impl DurableWriter {
     pub fn learn_receipt(&self, receipt: &[u8]) -> Result<(), StoreError> {
         {
             let g = self.lock()?;
-            if g.state.ledger.descriptor().recovery_enabled()
+            if g.state.recovery_enabled()
                 && (g.failed || g.state.integrity_halt || g.state.local.halted())
             {
                 return Err(StoreError::SigningHalted);
@@ -2036,7 +2523,7 @@ impl DurableWriter {
         let validated = self.prevalidate(&event)?;
         let mut g = self.lock()?;
         validated.check_current(&g.state.ledger, &event)?;
-        if g.state.ledger.descriptor().recovery_enabled() {
+        if g.state.recovery_enabled() {
             let tx = *validated
                 .payment
                 .as_ref()
@@ -2206,6 +2693,19 @@ impl DurableWriter {
         if g.failed && matches!(family, "reserve_votes" | "publish_votes") {
             return Err(StoreError::SigningHalted);
         }
+        if matches!(family, "reserve_votes" | "publish_votes") {
+            let tx: Id = key.try_into().map_err(|_| StoreError::Configuration)?;
+            let phase = if family == "reserve_votes" {
+                Phase::Reserve
+            } else {
+                Phase::Publish
+            };
+            if g.state.ledger.descriptor().recovery_v2_enabled()
+                && !g.state.vote_permitted(phase, tx)
+            {
+                return Err(StoreError::SigningHalted);
+            }
+        }
         g.store.get(family, key)
     }
     /// Retrieve at most 64 retained variants by transaction identity. Votes are
@@ -2238,6 +2738,11 @@ impl DurableWriter {
                 } else {
                     Phase::Recover
                 };
+                if g.state.ledger.descriptor().recovery_v2_enabled()
+                    && !g.state.vote_permitted(phase, tx)
+                {
+                    return Err(StoreError::SigningHalted);
+                }
                 Ok(g.state
                     .votes
                     .get(&(phase, tx))
@@ -2248,6 +2753,199 @@ impl DurableWriter {
             ArtifactKind::ReservationCertificate => g.store.variants("rc", &tx, limit),
             ArtifactKind::Receipt => g.store.variants("receipts", &tx, limit),
         }
+    }
+    /// The committed Seal is applied before this operation. Admission reserves
+    /// completion storage before persisting an unsigned complete report intent;
+    /// then its independent signed transition is synced before returning bytes.
+    /// Exact retries keep the original signed snapshot, including historical
+    /// candidates which a later authenticated commit may have invalidated.
+    pub fn recovery_report(&self, seal_id: Id) -> Result<RecoveryReportArtifact, StoreError> {
+        let mut g = self.lock()?;
+        g.state.require_fast_path()?;
+        if g.failed {
+            return Err(StoreError::SigningHalted);
+        }
+        if !g.state.ledger.descriptor().recovery_v2_enabled() {
+            return Err(StoreError::Configuration);
+        }
+        let seal = g
+            .state
+            .ledger
+            .recovery_seal(&seal_id)
+            .ok_or(StoreError::NotFound)?;
+        let scope = *seal.scope();
+        let height = seal.first_height();
+        // A crash can retain an unsigned intent while other intact validators
+        // complete this Seal. Activation retires its execution/storage credit;
+        // never sign that obsolete intent after the committed decision. Exact
+        // already-signed snapshots remain immutable historical retry evidence.
+        if seal.resolve_applied() && !g.state.reports.contains_key(&seal_id) {
+            return Err(StoreError::Core(cec_core::Error::AlreadyCheckpointed));
+        }
+        if !g.state.report_intents.contains_key(&seal_id) {
+            if seal.resolve_applied() {
+                return Err(StoreError::Core(cec_core::Error::AlreadyCheckpointed));
+            }
+            let slots = recovery_bounds(&g.state.ledger, g.resources)?.slots;
+            if !g.state.report_admission_permitted(seal_id, slots) {
+                g.persist(&self.crypto, Event::ResourceRefusal(seal_id), None)?;
+                return Err(StoreError::Busy);
+            }
+            let candidates = match g.state.report_candidates(scope) {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    g.persist(
+                        &self.crypto,
+                        Event::Halt {
+                            reason: 3,
+                            evidence: seal_id.to_vec(),
+                        },
+                        None,
+                    )?;
+                    return Err(error);
+                }
+            };
+            let report = Report {
+                context: g.state.ledger.context(),
+                seal_id,
+                seal_height: height,
+                scope,
+                signer: g.state.signer,
+                candidates: candidates.iter().map(|c| c.id).collect(),
+                signature: [0; 64],
+            };
+            g.persist(&self.crypto, Event::ReportIntent(report.encode()?), None)?;
+        }
+        if !g.state.reports.contains_key(&seal_id) {
+            let expected = g
+                .state
+                .report_intents
+                .get(&seal_id)
+                .ok_or(StoreError::HistoryUnavailable)?
+                .clone();
+            let approved = (|| {
+                let raw = g
+                    .store
+                    .get("meta", &report_key(seal_id, false))?
+                    .ok_or(StoreError::HistoryUnavailable)?;
+                let report = Report::decode(&raw, &g.state.ledger.context())
+                    .map_err(|_| StoreError::HistoryUnavailable)?;
+                if report != expected {
+                    return Err(StoreError::HistoryUnavailable);
+                }
+                Ok(report)
+            })();
+            let mut report = match approved {
+                Ok(report) => report,
+                Err(error) => {
+                    // Fixed evidence identifies the affected public work without
+                    // copying unrestricted private bytes into diagnostics.
+                    if g.persist(
+                        &self.crypto,
+                        Event::Halt {
+                            reason: 4,
+                            evidence: seal_id.to_vec(),
+                        },
+                        None,
+                    )
+                    .is_err()
+                    {
+                        g.failed = true;
+                    }
+                    return Err(error);
+                }
+            };
+            #[cfg(test)]
+            g.hit(crate::tests::Point::BeforeSign)?;
+            report.signature = g.key.sign(&report.statement()?).to_bytes();
+            #[cfg(test)]
+            g.hit(crate::tests::Point::AfterSign)?;
+            g.persist(&self.crypto, Event::ReportSigned(report.encode()?), None)?;
+        }
+        let report = g
+            .state
+            .reports
+            .get(&seal_id)
+            .ok_or(StoreError::HistoryUnavailable)?
+            .clone();
+        let candidates = report
+            .candidates
+            .iter()
+            .map(|id| {
+                g.state
+                    .ordinary_candidates
+                    .get(id)
+                    .map(|c| c.candidate.clone())
+                    .ok_or(StoreError::HistoryUnavailable)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(test)]
+        g.hit(crate::tests::Point::BeforeReturn)?;
+        Ok(RecoveryReportArtifact { report, candidates })
+    }
+    /// Fair public-work discovery is independent of private report admission.
+    /// Full scheduler slots never remove or hide a valid committed Seal.
+    pub fn pending_recovery_work(
+        &self,
+        after: Option<Id>,
+        limit: usize,
+    ) -> Result<PendingRecoveryWorkPage, StoreError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        if !(1..=64).contains(&limit) {
+            return Err(StoreError::Limit);
+        }
+        let g = self.lock()?;
+        if !g.state.ledger.descriptor().recovery_v2_enabled() {
+            return Err(StoreError::Configuration);
+        }
+        let mut seals = g
+            .state
+            .ledger
+            .recovery_seals()
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+            .peekable();
+        let mut entries = Vec::new();
+        let mut bytes = 0usize;
+        let mut last = after;
+        for _ in 0..limit {
+            let Some((id, seal)) = seals.next() else {
+                return Ok(PendingRecoveryWorkPage {
+                    entries,
+                    next: None,
+                });
+            };
+            if seal.resolve_applied() {
+                last = Some(*id);
+                continue;
+            }
+            let size = seal
+                .payment()
+                .len()
+                .checked_add(112)
+                .ok_or(StoreError::Limit)?;
+            let total = bytes.checked_add(size).ok_or(StoreError::Limit)?;
+            if total > g.state.ledger.descriptor().limits().max_checkpoint_bytes {
+                if entries.is_empty() {
+                    return Err(StoreError::Limit);
+                }
+                return Ok(PendingRecoveryWorkPage {
+                    entries,
+                    next: last,
+                });
+            }
+            bytes = total;
+            entries.push(RecoveryWorkArtifact {
+                seal_id: *id,
+                payment: seal.payment().to_vec(),
+                scope: *seal.scope(),
+                first_height: seal.first_height(),
+            });
+            last = Some(*id);
+        }
+        Ok(PendingRecoveryWorkPage {
+            entries,
+            next: if seals.peek().is_some() { last } else { None },
+        })
     }
     /// At most 64 distinct IDs and 16 MiB per page; exact receipt variants are
     /// framed as ABCI entries. Applied IDs advance the cursor without output.
@@ -2317,7 +3015,7 @@ impl DurableWriter {
                 });
             };
             if g.state.ledger.applied().contains_key(tx)
-                || (g.state.ledger.descriptor().recovery_enabled()
+                || (g.state.recovery_enabled()
                     && !g.state.local.signing_permitted(Phase::Publish, *tx))
                 || !g.store.variants("receipts", tx, 1)?.is_empty()
             {
@@ -2586,3 +3284,7 @@ mod record_scaling_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "recovery_v2_tests.rs"]
+mod recovery_v2_tests;

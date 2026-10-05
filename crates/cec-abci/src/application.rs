@@ -220,7 +220,7 @@ impl Application for CecApplication {
             });
         let snapshot = self.snapshot();
         crate::callback_metrics::state_recheck();
-        let result = snapshot.validate_entry(&self.crypto, &request.tx);
+        let result = snapshot.validate_checkpoint_entry(&self.crypto, &request.tx);
         let code = match result {
             Ok(_) => 0,
             Err(error) => {
@@ -254,12 +254,12 @@ impl Application for CecApplication {
             .iter()
             .map(|entry| entry.to_vec())
             .collect::<Vec<_>>();
-        let checked = snapshot.validate_candidates(&crypto, &raw);
+        let checked = snapshot.validate_checkpoint_candidates(&crypto, &raw);
         let mut candidates = offered
             .into_iter()
             .zip(checked)
             .filter_map(|(bytes, result)| match result {
-                Ok(payment) => Some((*payment.tx_id(), bytes, payment)),
+                Ok(entry) => Some((entry.entry_id(), bytes, entry)),
                 Err(error) => {
                     reject_or_stop(error);
                     None
@@ -269,10 +269,15 @@ impl Application for CecApplication {
         candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
         let mut ids = BTreeSet::new();
         let mut nullifiers = BTreeSet::new();
+        let mut monetary_ids = BTreeSet::new();
+        let mut work_ids = BTreeSet::new();
+        let mut monetary_count = 0usize;
+        let mut ordinary_count = 0u64;
+        let mut includes_recovery = false;
         let mut bytes = 0_usize;
         let mut native_bytes = 0_usize;
         let mut selected = Vec::new();
-        for (id, entry, payment) in candidates {
+        for (id, entry, checked) in candidates {
             if selected.len() == limits.max_checkpoint_transactions {
                 break;
             }
@@ -292,21 +297,54 @@ impl Application for CecApplication {
             {
                 continue;
             }
-            if payment
-                .nullifiers()
-                .iter()
-                .any(|nf| nullifiers.contains(nf))
+            if checked.seal_id().is_some_and(|id| work_ids.contains(&id)) {
+                continue;
+            }
+            if checked.payments().iter().any(|p| {
+                p.nullifiers().iter().any(|nf| nullifiers.contains(nf))
+                    || monetary_ids.contains(p.tx_id())
+                    || ids.contains(p.tx_id())
+            }) || monetary_ids.contains(&id)
             {
                 continue;
             }
+            let Some(next_monetary_count) = monetary_count.checked_add(checked.payments().len())
+            else {
+                continue;
+            };
+            let new_ordinary_count = checked
+                .payments()
+                .iter()
+                .filter(|p| p.kind() == cec_crypto::PaymentKind::Ordinary)
+                .count() as u64;
+            let Some(next_ordinary_count) = ordinary_count.checked_add(new_ordinary_count) else {
+                continue;
+            };
+            let next_includes_recovery = includes_recovery
+                || checked
+                    .payments()
+                    .iter()
+                    .any(|p| p.kind() == cec_crypto::PaymentKind::Recovery);
             if snapshot
-                .tree_size()
-                .checked_add(2 * (selected.len() as u64 + 1))
-                .is_none_or(|size| size > cec_crypto::TREE_CAPACITY)
+                .checkpoint_capacity(
+                    next_monetary_count,
+                    next_ordinary_count,
+                    next_includes_recovery,
+                )
+                .is_err()
             {
-                break;
+                continue;
             }
-            nullifiers.extend(payment.nullifiers().iter().copied());
+            for p in checked.payments() {
+                nullifiers.extend(p.nullifiers().iter().copied());
+                monetary_ids.insert(*p.tx_id());
+            }
+            if let Some(id) = checked.seal_id() {
+                work_ids.insert(id);
+            }
+            monetary_count = next_monetary_count;
+            ordinary_count = next_ordinary_count;
+            includes_recovery = next_includes_recovery;
             ids.insert(id);
             bytes = next_bytes;
             native_bytes = next_native;
@@ -505,3 +543,6 @@ mod tests {
         assert_eq!(native_transaction_size(usize::MAX), None);
     }
 }
+
+#[cfg(test)]
+mod recovery_v2_tests;

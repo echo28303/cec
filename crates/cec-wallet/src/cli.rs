@@ -545,7 +545,8 @@ fn submit(
         timings.set_tx(*submission.tx_id());
     }
     let payment_b64 = cec_api::encode(submission.bytes());
-    let request = if submission.bytes().get(114) == Some(&2) {
+    let is_recovery = submission.bytes().get(114) == Some(&2);
+    let request = if is_recovery {
         Request::SubmitRecovery { payment_b64 }
     } else {
         Request::SubmitPayment { payment_b64 }
@@ -558,10 +559,10 @@ fn submit(
     let (admitted, code) = match result {
         Ok(value)
             if value["tx_id_hex"].as_str() == Some(&tx)
-                && matches!(
+                && (matches!(
                     value["status"].as_str(),
                     Some("PENDING_UNKNOWN" | "CHECKPOINTED")
-                ) =>
+                ) || (is_recovery && value["status"].as_str() == Some("SEALED"))) =>
         {
             (true, None)
         }
@@ -641,6 +642,9 @@ fn resolve_operation(
     genesis: &ApplicationGenesis,
     tx: Id,
 ) -> Result<Value> {
+    if wallet.disk.recovery_v2 {
+        return resolve_operation_v2(wallet, config, genesis, tx);
+    }
     let initial = wallet.operation_state(&tx)?;
     if !wallet.recovery_eligible(&tx)? {
         return Ok(json!({"tx_id_hex":hex::encode(tx), "state":semantic_state(initial)}));
@@ -674,6 +678,65 @@ fn resolve_operation(
         "state":"RESOLVING", "inputs_remain_locked":true,
         "admission_reported":admitted.value["admission_reported"],
         "code":admitted.value["code"]}),
+    )
+}
+
+fn resolve_operation_v2(
+    wallet: &mut Wallet,
+    config: &Config,
+    genesis: &ApplicationGenesis,
+    tx: Id,
+) -> Result<Value> {
+    // A genuine ordinary final can complete through existing sealed work.
+    // Recovery kind-2 has no v2 fast receipt; only replay supplies its result.
+    learn_available_receipt(wallet, config, genesis, tx)?;
+    let mut work = Vec::new();
+    for seal in wallet.recovery_work_ids(&tx, 16)? {
+        let result = config.request(&Request::ResolveRecovery {
+            seal_id_hex: hex::encode(seal),
+        });
+        let code = match result {
+            Ok(value) if remote_id(&value, "seal_id_hex")? == seal => None,
+            Ok(_) => Some("INVALID_REMOTE_EVIDENCE".to_owned()),
+            Err(error) => Some(error.to_string()),
+        };
+        work.push(json!({"seal_id_hex":hex::encode(seal),"code":code}));
+    }
+    let status = wallet.operation_state(&tx)?;
+    if status == OperationStatus::FinalNotYetSpendable {
+        if !work.is_empty() {
+            return Ok(
+                json!({"tx_id_hex":hex::encode(tx),"state":semantic_state(status),"work":work,
+                "code":"ORDINARY_FINAL_PROTECTED","inputs_remain_locked":true}),
+            );
+        }
+        let exact = wallet.retry_final_original(&tx)?;
+        let admitted = submit(config, exact, None);
+        return Ok(
+            json!({"tx_id_hex":hex::encode(tx),"state":semantic_state(status),
+            "completion":"EXACT_ORIGINAL_RESUBMISSION","inputs_remain_locked":true,
+            "admission_reported":admitted.value["admission_reported"],"code":admitted.value["code"]}),
+        );
+    }
+    if !wallet.recovery_eligible(&tx)? {
+        return Ok(json!({"tx_id_hex":hex::encode(tx),"state":semantic_state(status),"work":work}));
+    }
+    let submission = match wallet.prepare_recovery(&genesis.crypto(), &tx) {
+        Ok(submission) => submission,
+        Err(WalletError::RecoveryGuarded | WalletError::Insufficient | WalletError::Limit) => {
+            return Ok(
+                json!({"tx_id_hex":hex::encode(tx),"state":semantic_state(status),
+                "code":"RECOVERY_AUTHORITY_UNAVAILABLE","inputs_remain_locked":true,"work":work}),
+            );
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let recovery_tx = *submission.tx_id();
+    let admitted = submit(config, submission, None);
+    Ok(
+        json!({"tx_id_hex":hex::encode(tx),"recovery_tx_id_hex":hex::encode(recovery_tx),
+        "state":"RESOLVING","inputs_remain_locked":true,"work":work,
+        "admission_reported":admitted.value["admission_reported"],"code":admitted.value["code"]}),
     )
 }
 fn take<'a>(values: &mut BTreeMap<&str, &'a str>, key: &str) -> Result<&'a str> {

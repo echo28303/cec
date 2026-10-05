@@ -111,6 +111,30 @@ fn native_validators(request: &RequestInitChain) -> Result<BTreeMap<Id, i64>, Bo
 }
 
 impl ApplicationGenesis {
+    /// Component callback injection only: the supplied ledger and crypto have
+    /// already passed real native verification. This does not authenticate a
+    /// CometBFT executable/genesis or enable native engine startup.
+    #[cfg(test)]
+    pub(crate) fn from_verified_ledger_for_test(ledger: Ledger, crypto: Arc<NativeCrypto>) -> Self {
+        let app_state = EngineAppState {
+            network_descriptor: ledger.descriptor().bytes().to_vec(),
+            crypto_profile_descriptor: cec_crypto::ProfileArtifacts::embedded()
+                .profile
+                .unwrap()
+                .to_vec(),
+            genesis_metadata: ledger.genesis_artifacts().metadata.clone(),
+            genesis_bundles: ledger.genesis_artifacts().bundles.clone(),
+            config_hash: ledger.context().config,
+        };
+        Self {
+            ledger,
+            crypto,
+            expected: RequestInitChain::default(),
+            app_state,
+            engine_sha256: [0; 32],
+            transport_frame_bytes: 32 * 1024 * 1024,
+        }
+    }
     pub fn load(
         helper: &Path,
         engine_genesis: &Path,

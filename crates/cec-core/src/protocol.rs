@@ -71,6 +71,8 @@ pub struct LocalState {
     finalized_owner: OrdMap<Id, Id>,
     certified_owner: OrdMap<Id, Id>,
     recovery_limit: Option<u64>,
+    recovery_v2: bool,
+    sealed: OrdSet<Id>,
     recovery_count: u64,
     recovering: OrdSet<Id>,
     // Local signing fences never change merely because another quorum's
@@ -100,6 +102,8 @@ impl LocalState {
             finalized_owner: OrdMap::new(),
             certified_owner: OrdMap::new(),
             recovery_limit: None,
+            recovery_v2: false,
+            sealed: OrdSet::new(),
             recovery_count: 0,
             recovering: OrdSet::new(),
             local_recovery_owner: OrdMap::new(),
@@ -120,7 +124,10 @@ impl LocalState {
     /// Opt-in must be descriptor-bound by the caller. Repeated enablement may
     /// confirm the same limit, never reset counters or change authority.
     pub fn enable_recovery(&mut self, max_lifetime: u64) -> Result<()> {
-        if max_lifetime == 0 || self.recovery_limit.is_some_and(|old| old != max_lifetime) {
+        if self.recovery_v2
+            || max_lifetime == 0
+            || self.recovery_limit.is_some_and(|old| old != max_lifetime)
+        {
             return Err(Error::InvalidState);
         }
         if self.recovery_limit.is_none()
@@ -130,6 +137,26 @@ impl LocalState {
         }
         self.recovery_limit = Some(max_lifetime);
         Ok(())
+    }
+    /// Descriptor-bound v2 authority is checkpoint-only; it never enables Recover votes.
+    pub fn enable_recovery_v2(&mut self) -> Result<()> {
+        if self.recovery_limit.is_some() || !self.reserved.is_empty() || !self.published.is_empty()
+        {
+            return Err(Error::InvalidState);
+        }
+        self.recovery_v2 = true;
+        Ok(())
+    }
+    /// Apply only authenticated committed Seal scope; the fence is permanent.
+    pub fn apply_committed_seal(&mut self, scope: [Id; 2]) -> Result<()> {
+        if !self.recovery_v2 || scope[0] >= scope[1] {
+            return Err(Error::InvalidState);
+        }
+        self.sealed.extend(scope);
+        Ok(())
+    }
+    fn recovery_enabled(&self) -> bool {
+        self.recovery_limit.is_some() || self.recovery_v2
     }
     pub fn recovery_count(&self) -> u64 {
         self.recovery_count
@@ -177,8 +204,7 @@ impl LocalState {
     /// two public nullifiers is bounded. Missing facts remain an exclusion.
     /// Only recovery-enabled networks retire committed-invalidated owners.
     fn owner_active(&self, owner: Id) -> bool {
-        self.recovery_limit.is_none()
-            || self.facts.get(&owner).is_none_or(|p| !self.invalidated(*p))
+        !self.recovery_enabled() || self.facts.get(&owner).is_none_or(|p| !self.invalidated(*p))
     }
     fn active_owner(&self, owners: &OrdMap<Id, Id>, nf: &Id) -> bool {
         owners
@@ -215,12 +241,18 @@ impl LocalState {
         if !known {
             return false;
         }
-        if self.recovery_limit.is_none() {
+        if !self.recovery_enabled() {
             return phase != Phase::Recover;
         }
         let Some(payment) = self.facts.get(&tx).copied() else {
             return false;
         };
+        if self.recovery_v2
+            && (phase == Phase::Recover
+                || payment.nullifiers.iter().any(|nf| self.sealed.contains(nf)))
+        {
+            return false;
+        }
         if self.checkpoint_tx.contains(&tx) || self.invalidated(payment) {
             return false;
         }
@@ -245,10 +277,13 @@ impl LocalState {
     }
     pub fn reserve(&mut self, payment: PaymentFacts) -> Result<Outcome> {
         self.common(payment)?;
+        if self.recovery_v2 && payment.nullifiers.iter().any(|nf| self.sealed.contains(nf)) {
+            return Err(Error::CertifiedConflict);
+        }
         if self.checkpoint_tx.contains(&payment.tx) {
             return Ok(Outcome::AlreadyCheckpointed);
         }
-        if self.recovery_limit.is_some() {
+        if self.recovery_enabled() {
             if self.invalidated(payment) {
                 return Err(Error::AlreadyCheckpointed);
             }
@@ -282,7 +317,7 @@ impl LocalState {
             if self.active_conflict(&self.certified_owner, &nf, payment.tx) {
                 return Err(Error::CertifiedConflict);
             }
-            let exclusions = if self.recovery_limit.is_some() {
+            let exclusions = if self.recovery_enabled() {
                 &self.active_reservations
             } else {
                 &self.reserve_history
@@ -310,7 +345,10 @@ impl LocalState {
         if !self.certificate_matches(payment, rc, Phase::Reserve) {
             return Err(Error::InvalidCertificate);
         }
-        if self.recovery_limit.is_some() {
+        if self.recovery_v2 && payment.nullifiers.iter().any(|nf| self.sealed.contains(nf)) {
+            return Err(Error::CertifiedConflict);
+        }
+        if self.recovery_enabled() {
             if self.checkpoint_tx.contains(&payment.tx) {
                 return Ok(Outcome::AlreadyCheckpointed);
             }
@@ -513,7 +551,7 @@ impl LocalState {
     ) -> Result<CheckpointOutcome> {
         let recovery: BTreeSet<_> = recovery_ids.iter().copied().collect();
         if recovery.len() != recovery_ids.len()
-            || (!recovery.is_empty() && self.recovery_limit.is_none())
+            || (!recovery.is_empty() && !self.recovery_enabled())
             || recovery
                 .iter()
                 .any(|id| !payments.iter().any(|p| p.tx == *id))
@@ -574,7 +612,7 @@ impl LocalState {
             self.checkpoint_tx.insert(payment.tx);
             self.facts.insert(payment.tx, *payment);
         }
-        if self.recovery_limit.is_some() {
+        if self.recovery_enabled() {
             // At most two active owners are looked up per newly spent input.
             // Their complete atomic reservations retire only after a committed
             // conflict, without scanning or deleting the historical facts.
@@ -676,5 +714,81 @@ mod sharing_tests {
             assert_eq!(next.reserve_count(), history + 1);
             assert_eq!(parent.reserve_history.get(&id(2, 2 * history)), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod recovery_v2_durable_core_tests {
+    use super::*;
+    use crate::certificate::{Certificate, Vote};
+    use ed25519_dalek::{Signer, SigningKey};
+    fn setup() -> (LocalState, Context, SigningKey, Roster) {
+        let key = SigningKey::from_bytes(&[0x73; 32]);
+        let roster = Roster::from_keys(&[key.verifying_key().to_bytes()]).unwrap();
+        let context = Context {
+            network: [1; 32],
+            config: [2; 32],
+            profile: [3; 32],
+        };
+        (
+            LocalState::new(context, 2, &roster).unwrap(),
+            context,
+            key,
+            roster,
+        )
+    }
+    #[test]
+    fn mixed_authority_refuses_in_both_enable_orders() {
+        let (mut v2, _, _, _) = setup();
+        v2.enable_recovery_v2().unwrap();
+        assert_eq!(v2.enable_recovery(2048), Err(Error::InvalidState));
+        let (mut v1, _, _, _) = setup();
+        v1.enable_recovery(2048).unwrap();
+        assert_eq!(v1.enable_recovery_v2(), Err(Error::InvalidState));
+    }
+    #[test]
+    fn permanent_committed_scope_fences_exact_and_conflicting_votes() {
+        let (mut state, context, key, roster) = setup();
+        state.enable_recovery_v2().unwrap();
+        let payment = PaymentFacts {
+            tx: [4; 32],
+            nullifiers: [[5; 32], [6; 32]],
+        };
+        assert_eq!(state.reserve(payment).unwrap(), Outcome::NewIntent);
+        let vote = Vote {
+            phase: Phase::Reserve,
+            tx: payment.tx,
+            signer: 0,
+            signature: key
+                .sign(&context.statement(Phase::Reserve, payment.tx))
+                .to_bytes(),
+        };
+        let rc = Certificate::collect(&context, &roster, Phase::Reserve, payment.tx, &[vote])
+            .unwrap()
+            .verify(&context, &roster)
+            .unwrap();
+        state.publish(payment, &rc).unwrap();
+        assert!(state.signing_permitted(Phase::Publish, payment.tx));
+        state.apply_committed_seal(payment.nullifiers).unwrap();
+        assert!(!state.signing_permitted(Phase::Publish, payment.tx));
+        assert!(!state.signing_permitted(Phase::Reserve, payment.tx));
+        assert_eq!(state.publish(payment, &rc), Err(Error::CertifiedConflict));
+        assert_eq!(state.reserve(payment), Err(Error::CertifiedConflict));
+        assert_eq!(state.recover(payment), Err(Error::RecoveryGuarded));
+        let recovery = PaymentFacts {
+            tx: [7; 32],
+            nullifiers: payment.nullifiers,
+        };
+        state
+            .checkpoint_with_recovery(&[recovery], &[recovery.tx])
+            .unwrap();
+        let survivor = PaymentFacts {
+            tx: [8; 32],
+            nullifiers: [[6; 32], [9; 32]],
+        };
+        assert_eq!(state.reserve(survivor), Err(Error::CertifiedConflict));
+        assert_eq!(state.reserve_count(), 1);
+        assert_eq!(state.recovery_count(), 0);
+        assert_eq!(state.reserve_history().get(&[5; 32]), Some(&payment.tx));
     }
 }

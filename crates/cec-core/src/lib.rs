@@ -5,6 +5,7 @@ mod certificate_cache;
 pub mod cj;
 pub mod protocol;
 pub mod recovery;
+pub mod recovery_v2;
 pub mod wire;
 
 pub type Id = [u8; 32];

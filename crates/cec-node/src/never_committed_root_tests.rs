@@ -515,6 +515,7 @@ async fn run_case(mode: Mode) -> Check {
         },
         ready: AtomicBool::new(true),
         workers: Arc::new(Semaphore::new(1)),
+        recovery_collectors: Arc::new(Semaphore::new(1)),
         readers: Arc::new(Semaphore::new(1)),
         queue,
         collecting: Mutex::new(BTreeSet::new()),

@@ -180,7 +180,10 @@ impl Plan {
             || !(262_144..=DEFAULT_NATIVE_BLOCK_MAX_BYTES).contains(&local.native_block_max_bytes)
             || !(1..=MAX_AGGREGATE_WORKERS).contains(&local.aggregate_worker_budget)
             || self.recovery_contract.as_ref().is_some_and(|contract| {
-                contract != cec_ledger::RECOVERY_CONTRACT || self.mode != "cec"
+                !matches!(
+                    contract.as_str(),
+                    cec_ledger::RECOVERY_CONTRACT | cec_ledger::RECOVERY_V2_CONTRACT
+                ) || self.mode != "cec"
             })
         {
             return Err("LAB_PLAN_OR_RESOURCE_LIMIT".into());
@@ -483,7 +486,12 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         "network_nonce_hex":hex::encode(nonce),"mode":plan.mode,"profile_id_hex":hex::encode(cec_crypto::reference_profile_id()),
         "roster":members,"fixed_fee_atomic":plan.fixed_fee_atomic,"consensus_limits":plan.consensus_limits});
     if let Some(contract) = &plan.recovery_contract {
-        descriptor_value["schema_version"] = json!("cec-network-descriptor-v1");
+        descriptor_value["schema_version"] =
+            json!(if contract == cec_ledger::RECOVERY_V2_CONTRACT {
+                "cec-network-descriptor-v2"
+            } else {
+                "cec-network-descriptor-v1"
+            });
         descriptor_value["recovery_contract"] = json!(contract);
     }
     let descriptor = cj::encode(&descriptor_value)?;
@@ -724,6 +732,9 @@ mod tests {
                 .is_none()
         );
         plan.recovery_contract = Some(cec_ledger::RECOVERY_CONTRACT.into());
+        plan.validate().unwrap();
+        plan.recovery_contract = Some(cec_ledger::RECOVERY_V2_CONTRACT.into());
+        plan.consensus_limits.max_frame_bytes = 1_048_576;
         plan.validate().unwrap();
         plan.mode = "bft-control".into();
         assert!(plan.validate().is_err());

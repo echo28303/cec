@@ -76,7 +76,7 @@ pub fn cheap_payment_for(node: &Node, raw: &[u8], kind: u8) -> Result<()> {
     cheap_payment_context(
         &node.context,
         node.descriptor.fee(),
-        node.descriptor.recovery_enabled(),
+        node.descriptor.recovery_enabled() || node.descriptor.recovery_v2_enabled(),
         raw,
         kind,
         node.descriptor.limits().max_transaction_bytes,
@@ -146,6 +146,9 @@ pub fn handle(node: Arc<Node>, bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
             vote(&node, payment, Some(rc))
         }
         11 => {
+            if !node.descriptor.recovery_enabled() {
+                return Err(Code::FastPathDisabled);
+            }
             node.require_ready()?;
             let payment = r.bytes(limits.max_transaction_bytes).map_err(error::core)?;
             r.finish().map_err(error::core)?;
@@ -165,8 +168,15 @@ pub fn handle(node: Arc<Node>, bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
         }
         6 => {
             let tx = r.fixed().map_err(error::core)?;
-            let kind = artifact_kind(r.u8().map_err(error::core)?)?;
+            let kind_byte = r.u8().map_err(error::core)?;
             r.finish().map_err(error::core)?;
+            if kind_byte == crate::recovery::REPORT_ARTIFACT_KIND {
+                crate::recovery::enabled(&node)?;
+                let artifact = node.writer.recovery_report(tx).map_err(error::store)?;
+                let encoded = crate::recovery::encode_report_artifact(&node, &artifact)?;
+                return Ok((7, response_body(1, &encoded)?));
+            }
+            let kind = artifact_kind(kind_byte)?;
             let found = node
                 .writer
                 .artifacts(kind, tx, 1)

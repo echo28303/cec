@@ -569,6 +569,7 @@ async fn case(readiness_handoff: bool) -> TestResult {
         // callback, consensus connection or transport authentication is claimed.
         ready: AtomicBool::new(true),
         workers: Arc::new(Semaphore::new(1)),
+        recovery_collectors: Arc::new(Semaphore::new(1)),
         readers: Arc::new(Semaphore::new(1)),
         queue,
         collecting: Mutex::new(BTreeSet::new()),

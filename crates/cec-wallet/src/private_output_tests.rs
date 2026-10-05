@@ -406,7 +406,7 @@ fn run_case() -> Check {
     let status = checked(cli::run(&arguments("status")), "CLI_PRIVATE_STATUS")?;
     shape(
         &status.value,
-        &["height", "balances_atomic", "pending_tx_ids"],
+        &["height", "balances_atomic", "operations", "pending_tx_ids"],
     )?;
     shape(
         &status.value["balances_atomic"],
@@ -420,6 +420,9 @@ fn run_case() -> Check {
     need(
         status.exit_code == 0
             && status.value["height"] == 0
+            // The explicit local status includes public operation IDs/states.
+            // This genesis-only wallet has not prepared any journal operation.
+            && status.value["operations"].as_array().is_some_and(Vec::is_empty)
             && status.value["pending_tx_ids"]
                 .as_array()
                 .is_some_and(Vec::is_empty)
@@ -1070,6 +1073,7 @@ fn memo_prepare() -> Check {
         inputs: vec![nullifier],
         state: OperationState::Pending,
         recovery_of: None,
+        invalidated: None,
     });
     checked(sender.persist(next), "MEMO_PENDING_JOURNAL")?;
     sender

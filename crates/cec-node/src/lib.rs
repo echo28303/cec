@@ -8,6 +8,7 @@ mod health;
 mod metrics;
 mod peer;
 mod publication;
+mod recovery;
 pub mod runtime;
 mod work;
 
@@ -22,6 +23,8 @@ mod never_committed_root_tests;
 mod p1_native_fault_tests;
 #[cfg(test)]
 mod private_output_tests;
+
+pub use cec_api::Request as ApiRequest;
 
 use cec_api::{Code, Request, Response, Result};
 use cec_core::{Id, wire::Context};
@@ -50,6 +53,7 @@ pub struct Node {
     ready: AtomicBool,
     workers: Arc<Semaphore>,
     readers: Arc<Semaphore>,
+    recovery_collectors: Arc<Semaphore>,
     queue: mpsc::Sender<Vec<u8>>,
     collecting: Mutex<BTreeSet<Id>>,
     failures: Mutex<BTreeMap<Id, Code>>,
@@ -196,6 +200,9 @@ impl Node {
                         .any(|nf| ledger.spends().contains_key(nf))
                     {
                         return Err(Code::AlreadyCheckpointed);
+                    }
+                    if kind == 1 && verified.nullifiers().iter().any(|nf| ledger.is_sealed(nf)) {
+                        return Err(Code::RecoveryGuarded);
                     }
                     Ok(*verified.tx_id())
                 })();
@@ -411,7 +418,19 @@ impl Node {
                 Ok(json!({"tx_id_hex":hex::encode(tx),"status":"VALID_NOT_RESERVED"}))
             }
             Request::SubmitPayment { payment_b64 } => self.submit_payment(payment_b64).await,
-            Request::SubmitRecovery { payment_b64 } => self.submit_kind(payment_b64, 2).await,
+            Request::SubmitRecovery { payment_b64 } => {
+                if self.descriptor.recovery_v2_enabled() {
+                    recovery::submit_seal(self.clone(), payment_b64).await
+                } else {
+                    self.submit_kind(payment_b64, 2).await
+                }
+            }
+            Request::ResolveRecovery { seal_id_hex } => recovery::resolve(self.clone(), cec_api::id(&seal_id_hex)?).await,
+            Request::GetRecoveryWork { after_seal_id_hex, limit } => {
+                let after = after_seal_id_hex.map(|value| cec_api::id(&value)).transpose()?;
+                recovery::work(self.clone(), after, limit).await
+            }
+            Request::GetRecoveryReport { seal_id_hex } => recovery::report(self.clone(), cec_api::id(&seal_id_hex)?).await,
             Request::GetPaymentStatus { tx_id_hex } => {
                 let tx = cec_api::id(&tx_id_hex)?;
                 self.read(move |node| node.local_status(tx)).await

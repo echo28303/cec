@@ -1,0 +1,103 @@
+{
+  "schema": "cec-lab-plan-v0",
+  "mode": "cec",
+  "recovery_contract": "cec-recovery-convergence-v2",
+  "validator_count": 9,
+  "wallets": [
+    {
+      "name": "race",
+      "allocations_atomic": [
+        "101"
+      ]
+    },
+    {
+      "name": "race-recipient",
+      "allocations_atomic": []
+    },
+    {
+      "name": "heal",
+      "allocations_atomic": [
+        "101"
+      ]
+    },
+    {
+      "name": "heal-recipient",
+      "allocations_atomic": []
+    },
+    {
+      "name": "hidden",
+      "allocations_atomic": [
+        "101"
+      ]
+    },
+    {
+      "name": "hidden-recipient",
+      "allocations_atomic": []
+    },
+    {
+      "name": "late",
+      "allocations_atomic": [
+        "101"
+      ]
+    },
+    {
+      "name": "late-recipient",
+      "allocations_atomic": []
+    },
+    {
+      "name": "continuation",
+      "allocations_atomic": [
+        "60",
+        "40"
+      ]
+    },
+    {
+      "name": "continuation-recipient",
+      "allocations_atomic": []
+    },
+    {
+      "name": "extension",
+      "allocations_atomic": [
+        "60",
+        "40",
+        "50"
+      ]
+    },
+    {
+      "name": "extension-recipient",
+      "allocations_atomic": []
+    },
+    {
+      "name": "withheld",
+      "allocations_atomic": [
+        "60",
+        "40"
+      ]
+    },
+    {
+      "name": "withheld-recipient",
+      "allocations_atomic": []
+    }
+  ],
+  "fixed_fee_atomic": "1",
+  "consensus_limits": {
+    "max_transaction_bytes": 10000,
+    "max_frame_bytes": 1048576,
+    "max_checkpoint_bytes": 16777216,
+    "max_checkpoint_transactions": 1024
+  },
+  "local": {
+    "checkpoint_interval_ms": 15000,
+    "proof_workers": 2,
+    "verification_workers": 1,
+    "node_proof_threads": 1,
+    "collector_workers": 1,
+    "max_pending": 32,
+    "max_per_peer": 4,
+    "request_timeout_ms": 2000,
+    "engine_workers": 1,
+    "native_block_max_bytes": 33554432,
+    "aggregate_worker_budget": 128,
+    "initializer_proof_threads": 8
+  }
+}

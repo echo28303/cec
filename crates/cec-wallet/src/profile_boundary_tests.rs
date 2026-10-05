@@ -41,6 +41,7 @@ fn foreign_profile() -> Id {
 fn public_disk(profile: Id) -> WalletDisk {
     WalletDisk {
         version: VERSION.into(),
+        recovery_v2: false,
         seed: [0x42; 32],
         network: [0x31; 32],
         profile,
@@ -73,6 +74,7 @@ fn encrypted_fixture(disk: WalletDisk) -> Fixture {
     store.export_journal(&fixture.journal).unwrap();
     let seed = SeedBackup {
         version: "cec-seed-backup-v1".into(),
+        recovery_v2: false,
         seed: disk.seed,
         network: disk.network,
         profile: disk.profile,

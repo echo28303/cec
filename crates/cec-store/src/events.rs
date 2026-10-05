@@ -17,6 +17,9 @@ pub(crate) enum Event {
     Receipt(Vec<u8>),
     Signed(Vec<u8>),
     Delivered(u64),
+    ReportIntent(Vec<u8>),
+    ReportSigned(Vec<u8>),
+    ResourceRefusal(Id),
     Stage {
         height: u64,
         input_hash: Id,
@@ -65,6 +68,18 @@ impl Event {
             Self::Signed(v) => {
                 b.push(4);
                 codec::bytes(&mut b, v)?;
+            }
+            Self::ReportIntent(raw) | Self::ReportSigned(raw) => {
+                b.push(if matches!(self, Self::ReportIntent(_)) {
+                    10
+                } else {
+                    11
+                });
+                codec::bytes(&mut b, raw)?;
+            }
+            Self::ResourceRefusal(id) => {
+                b.push(12);
+                b.extend(id);
             }
             Self::Delivered(id) => {
                 b.push(5);
@@ -168,6 +183,9 @@ impl Event {
                 evidence: r.bytes(MAX_RECORD_BYTES)?.to_vec(),
             },
             9 => Self::Recover(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            10 => Self::ReportIntent(r.bytes(cec_core::recovery_v2::MAX_REPORT_BYTES)?.to_vec()),
+            11 => Self::ReportSigned(r.bytes(cec_core::recovery_v2::MAX_REPORT_BYTES)?.to_vec()),
+            12 => Self::ResourceRefusal(r.fixed()?),
             _ => return Err(StoreError::Integrity),
         };
         r.finish()?;

@@ -123,7 +123,7 @@ through `retry`. Recovery preparation never releases an input. Validators must
 independently establish the Recover certificate; even its final receipt leaves
 successor notes unavailable until signed checkpoint inclusion and a durable scan.
 
-After a recovery payment checkpoints, its original operation becomes `Recovered`.
+On v1, after a recovery payment checkpoints, its original operation becomes `Recovered`.
 After a different transaction checkpoints either public nullifier of a losing
 operation, that operation becomes `Conflicted`; consumed notes remain spent,
 and every unspent owned survivor stays locked with zero spendable value. A
@@ -140,6 +140,45 @@ superseded operations refuse `retry`, while unresolved recovery retries retain
 their exact transaction identity. If the selected recovery child is itself
 invalidated, the parent remains explicitly `Guarded`; this version retains the
 first child and refuses both its terminal retry and replacement candidates.
+
+On a fresh opted-in `cec-network-descriptor-v2` network, preparation retains
+every historical child and retries the one active candidate exactly. A replacement
+requires a conflicting spend from independently verified committed history that
+invalidates the complete prior native candidate. The journal retains that spend,
+its observed checkpoint binding, all old proof bytes, and the private lineage.
+Only the original owned real inputs that remain unspent enter the new proof;
+its native dummy padding may differ. Counters, new proof bytes and association
+are saved together before submission. Historical v1 journals keep their original
+single-child rule; changing a descriptor does not migrate a bound wallet.
+
+V2 recovery has no fast Recover receipt. The node commits a Seal and then obtains
+complete reports for a checkpoint Resolve. `Wallet::recovery_work_ids(root, limit)`
+returns at most 16 unresolved committed Seal IDs touching the original payment's
+public nullifiers, including another driver's Seal and an invalidated old child
+whose work can still complete a protected ordinary payment. No private real-input
+subset is exported for discovery. CLI `recover` and `resolve` explicitly drive that work on repeated bounded
+calls; HTTP success supplies no finality. A scan applies selected monetary effects
+only from verified checkpoint history. A `Superseded` old Seal does not complete
+the wallet episode while an owned real input survives. Raw sealed notes stay
+locked; original ordinary bytes cannot be retried after sealing. Terminality
+checks the original owned input subset, so an unspent public dummy nullifier
+cannot prevent an already consumed episode from closing. Complete consumption
+through another ordinary payment may retain the terminal `Conflicted` status;
+`Recovered` requires a checkpointed linked child and complete original coverage.
+
+For a cached authentic ordinary final whose original payment has not checkpointed,
+`Wallet::retry_final_original(tx)` returns the exact authorized original bytes
+after synchronized verification. It creates no refund child or new addresses.
+If public committed Seal work touches that candidate, the CLI drives Resolve;
+otherwise it resubmits that same ordinary payment. Sealed raw inputs remain
+guarded and any remote Busy/refusal leaves the final receipt and locks retained
+for the next independently verified scan. Endpoint success never marks the
+ordinary original checkpointed.
+
+Recovery values through `u64::MAX` use one internal output. Larger supported
+two-note remainders use two distinct owned internal receivers, preserve every
+unit and the fixed fee, and atomically save both receiver counters. No supply or
+native note-value rule changes.
 
 An authentic ordinary final receipt touching a selected survivor prevents recovery preparation. Missing
 responses, timeout, changed anchors, incomplete history and receipt absence
