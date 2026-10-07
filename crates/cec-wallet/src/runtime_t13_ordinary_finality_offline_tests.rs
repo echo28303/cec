@@ -223,7 +223,7 @@ fn control_lookup(p: &Plan, g: &ApplicationGenesis, seal: Id) {
         "T13_INVALIDATED_CHILD_STILL_RELEVANT_SEAL_DISCOVERY",
     );
 }
-fn ordinary_case(assembly_late: bool) {
+pub(super) fn ordinary_case(assembly_late: bool, other_driver: bool) {
     let p = Plan::load();
     need(p.expected_sender_atomic == 100, "T13_ORDINARY_PLAN");
     new_dir(&p.evidence_directory);
@@ -258,6 +258,7 @@ fn ordinary_case(assembly_late: bool) {
     .unwrap();
     migrate_batch_one(&p, &g);
     let _ = snapshot(&p, &g, "private-initial-authority");
+    let other = other_driver.then(|| super::other_driver::prepare(&p, &g, &fvk, &sk, &sink));
     let (parent, bytes) = publish(&p, &g, [0xc1; 32], None, &sink, 98);
     let writers = writers(&p, &g);
     let l = full(&p, &g, 3);
@@ -336,9 +337,20 @@ fn ordinary_case(assembly_late: bool) {
         (child, Some(parent), child_real, child_bytes),
     ];
     transition(&p, &g, &fvk, "ordinary-before-knowledge", 3, &authorized);
+    if let Some(other) = &other {
+        need(
+            other.real == real,
+            "T13_OTHER_DRIVER_SAME_ORIGINAL_REAL_AUTHORITY",
+        );
+    }
     let (id, entry) = seal(l.ledger(), &authorized[1].3);
-    signed_suffix(&p, &g, 4, vec![entry.clone()]);
-    commit_writers(&writers, 4, &[entry]);
+    let mut entries = vec![entry];
+    if let Some(other) = &other {
+        entries.push(other.entry.clone());
+    }
+    entries.sort_by_key(|entry| l.ledger().entry_id(entry).unwrap());
+    signed_suffix(&p, &g, 4, entries.clone());
+    commit_writers(&writers, 4, &entries);
     for w in writers.iter().take(3) {
         need(
             !matches!(w.reserve(&authorized[0].3), Ok(VoteOutcome::Vote(_)))
@@ -349,7 +361,11 @@ fn ordinary_case(assembly_late: bool) {
             "T13_NO_POST_FENCE_NEW_OR_REPLAYED_VOTE",
         );
     }
-    control_lookup(&p, &g, id);
+    if let Some(other) = &other {
+        super::other_driver::reader(&p, &g, id, other);
+    } else {
+        control_lookup(&p, &g, id);
+    }
     transition(&p, &g, &fvk, "ordinary-sealed-hidden", 4, &authorized);
     let h4 = full(&p, &g, 4);
     let artifacts = writers
@@ -375,6 +391,9 @@ fn ordinary_case(assembly_late: bool) {
         .map(|a| a.report.clone())
         .collect::<Vec<_>>();
     let candidates = artifacts[0].candidates.clone();
+    if let Some(other) = &other {
+        super::other_driver::protected(&p, &g, &writers, other, parent, child, &real);
+    }
     need(
         h4.ledger()
             .build_recovery_resolve(&g.crypto(), &id, reports.clone(), vec![])
@@ -488,7 +507,17 @@ fn ordinary_case(assembly_late: bool) {
         put_bytes(&mut ordinary_entry, &late),
         "T13_ORDINARY_CHECKPOINT_ENTRY",
     );
-    signed_suffix(&p, &g, 5, vec![ordinary_entry.clone()]);
+    if other.is_some() {
+        signed_suffix_common(
+            &p,
+            &g,
+            5,
+            vec![ordinary_entry.clone()],
+            Some((&fvk, &authorized)),
+        );
+    } else {
+        signed_suffix(&p, &g, 5, vec![ordinary_entry.clone()]);
+    }
     commit_writers(&writers, 5, &[ordinary_entry]);
     transition(
         &p,
@@ -498,7 +527,14 @@ fn ordinary_case(assembly_late: bool) {
         5,
         &authorized,
     );
-    control_lookup(&p, &g, id);
+    if let Some(other) = &other {
+        super::other_driver::reader(&p, &g, id, other);
+    } else {
+        control_lookup(&p, &g, id);
+    }
+    if let Some(other) = &other {
+        super::other_driver::runtime_discovery(&p, &g, 5, id, other);
+    }
     deliver(&p, &g, parent, &late);
     transition(
         &p,
@@ -520,8 +556,13 @@ fn ordinary_case(assembly_late: bool) {
         "T13_CONTROL_ONLY_NOT_REFUND_OR_RECOVERY",
     );
     let terminal_entry = checked(terminal.encode_entry(), "T13_CONTROL_ONLY_ENTRY");
-    signed_suffix(&p, &g, 6, vec![terminal_entry.clone()]);
-    commit_writers(&writers, 6, &[terminal_entry]);
+    let mut entries = vec![terminal_entry];
+    if let Some(other) = &other {
+        entries.push(super::other_driver::terminal(&p, &g, &writers, other));
+    }
+    entries.sort_by_key(|entry| h5.ledger().entry_id(entry).unwrap());
+    signed_suffix(&p, &g, 6, entries.clone());
+    commit_writers(&writers, 6, &entries);
     deliver(&p, &g, parent, &late);
     transition(
         &p,
@@ -671,6 +712,9 @@ fn ordinary_case(assembly_late: bool) {
         .is_err(),
         "T13_MIXED_PRIVATE_GENERATION_DETECTED",
     );
+    if let Some(other) = &other {
+        super::other_driver::complete(&p, &g, id, other);
+    }
     missing_authority_negative(&p, &g);
     contradiction_negative(&p, &g, &fvk, &sk, &sink, &authorized, !assembly_late);
     write600(&p.evidence_directory.join("t13-ordinary-result.json"),&serde_json::to_vec(&json!({"schema":"cec-llwr-t13-ordinary-component-result-v1","status":"PASS_COMPONENT_SEMANTICS","mode":if assembly_late {"late_receipt_assembly_from_pre_fence_durable_votes"}else{"hidden_completed_receipt_late_delivery"},"independent_full_comparisons":6,"intact_reopen_pairs":6,"signed_suffixes":[4,5,6],"genuine_durable_writers":4,"native_initializations":0,"native_continuations":0,"live_delivery":"NOT_RUN","native_T13":"NOT_RUN","comparison_review":"PENDING","labeled_impossible_double_finality_negative":"guarded_and_retained","contradiction_intact_reopen_pairs":1,"actual_receipt_sigkill_boundaries":if assembly_late {0}else{3}})).unwrap());
@@ -678,12 +722,12 @@ fn ordinary_case(assembly_late: bool) {
 #[test]
 #[ignore = "fresh pinned authenticated offline ordinary hidden-delivery fixture; durable fixture votes; no validators"]
 fn authenticated_offline_hidden_completed_receipt_delivery() {
-    ordinary_case(false)
+    ordinary_case(false, false)
 }
 #[test]
 #[ignore = "fresh pinned authenticated offline late-assembly fixture; only earlier durable votes; no validators"]
 fn authenticated_offline_late_receipt_assembly() {
-    ordinary_case(true)
+    ordinary_case(true, false)
 }
 
 /// Deliberately impossible double-finality evidence. Reading these disposable

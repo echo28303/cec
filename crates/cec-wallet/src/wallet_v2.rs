@@ -81,6 +81,13 @@ pub(crate) struct SelectedIntent {
     expected_private_generation: u64,
     receipt_limit: u64,
 }
+#[cfg(test)]
+impl SelectedIntent {
+    /// Immutable fixture DATA; exposes no reservation/publication capability.
+    pub(crate) fn selected_real_inputs(&self) -> &[Id] {
+        &self.request.inputs
+    }
+}
 /// Durable reservation first; worker owns only a bounded native job and cannot
 /// write the wallet, change the replay slot or dispatch any network submission.
 pub(crate) struct ProofIntent {

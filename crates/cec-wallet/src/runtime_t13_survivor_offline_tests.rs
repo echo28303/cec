@@ -100,7 +100,19 @@ fn full(p: &Plan, g: &ApplicationGenesis, h: u64) -> VerifiedReplay {
         "T13_INDEPENDENT_FULL_REPLAY",
     )
 }
-fn signed_suffix(p: &Plan, g: &ApplicationGenesis, h: u64, mut entries: Vec<Vec<u8>>) {
+fn signed_suffix(p: &Plan, g: &ApplicationGenesis, h: u64, entries: Vec<Vec<u8>>) {
+    signed_suffix_common(p, g, h, entries, None)
+}
+fn signed_suffix_common(
+    p: &Plan,
+    g: &ApplicationGenesis,
+    h: u64,
+    mut entries: Vec<Vec<u8>>,
+    crash: Option<(
+        &FullViewingKey,
+        &[(Id, Option<Id>, Vec<Id>, Zeroizing<Vec<u8>>)],
+    )>,
+) {
     let old_binding = p.store(g).joint_head().unwrap().selection_hash().unwrap();
     let frozen = snapshot(p, g, &format!("suffix-{h}-before"));
     let replay = full(p, g, h - 1);
@@ -158,43 +170,48 @@ fn signed_suffix(p: &Plan, g: &ApplicationGenesis, h: u64, mut entries: Vec<Vec<
         signed.ledger().state_hash() == l.state_hash(),
         "T13_SIGNED_MONETARY_PREFIX",
     );
-    let (mut w, _) = p.wallet(g);
-    let start = checked(
-        incremental::begin_suffix(
-            g,
-            checked(w.store.joint_head(), "T13_SUFFIX_HEAD"),
-            &p.public_directory,
-        ),
-        "T13_SUFFIX_START",
-    );
-    let completed = checked(
-        start.replay_with_cancel(
-            g,
-            &p.public_directory,
-            &p.native_observer.path,
-            &p.engine_genesis.path,
-            &p.history_cache,
-            h,
-            Arc::new(AtomicBool::new(false)),
-            deadline(),
-        ),
-        "T13_SUFFIX_AUTHENTICATION",
-    );
-    let mut scan = checked(w.begin_runtime_scan(completed), "T13_PRIVATE_SCAN_START");
-    while !checked(
-        w.scan_runtime_chunk(&g.crypto(), &mut scan, 1),
-        "T13_PRIVATE_SCAN_BATCH_ONE",
-    ) {}
-    let view = checked(
-        w.commit_runtime_replay(scan, g, &p.public_directory),
-        "T13_COHERENT_SELECTION",
-    );
-    need(
-        view.height() == h && view.state_hash() == l.state_hash(),
-        "T13_SELECTED_PREFIX",
-    );
-    drop(view);
-    drop(w);
+    if let Some((fvk, authorized)) = crash {
+        need(h == 5, "T13_OTHER_DRIVER_PRIVATE_TERMINAL_CRASH_PREFIX");
+        other_driver::crash_suffix(p, g, fvk, authorized);
+    } else {
+        let (mut w, _) = p.wallet(g);
+        let start = checked(
+            incremental::begin_suffix(
+                g,
+                checked(w.store.joint_head(), "T13_SUFFIX_HEAD"),
+                &p.public_directory,
+            ),
+            "T13_SUFFIX_START",
+        );
+        let completed = checked(
+            start.replay_with_cancel(
+                g,
+                &p.public_directory,
+                &p.native_observer.path,
+                &p.engine_genesis.path,
+                &p.history_cache,
+                h,
+                Arc::new(AtomicBool::new(false)),
+                deadline(),
+            ),
+            "T13_SUFFIX_AUTHENTICATION",
+        );
+        let mut scan = checked(w.begin_runtime_scan(completed), "T13_PRIVATE_SCAN_START");
+        while !checked(
+            w.scan_runtime_chunk(&g.crypto(), &mut scan, 1),
+            "T13_PRIVATE_SCAN_BATCH_ONE",
+        ) {}
+        let view = checked(
+            w.commit_runtime_replay(scan, g, &p.public_directory),
+            "T13_COHERENT_SELECTION",
+        );
+        need(
+            view.height() == h && view.state_hash() == l.state_hash(),
+            "T13_SELECTED_PREFIX",
+        );
+        drop(view);
+        drop(w);
+    }
     settle_runtime(p, g);
     let after = snapshot(p, g, &format!("suffix-{h}-after"));
     need(
@@ -423,6 +440,7 @@ fn validate_full(
     validate_runtime(p, g, s, authorized);
     validate_census(p, s, l, authorized);
     ordinary_finality::validate_receipts(p, g, s, l, authorized);
+    other_driver::validate_controls(p, s, h);
     let initial = saved_snapshot(p, "private-initial-authority");
     validate_blob_closure(s, &initial, authorized);
     let mut expected = expected_notes(&replay, fvk);
@@ -1618,7 +1636,8 @@ fn validate_runtime(
             && meta["paused"] == false
             && meta["policy"] == serde_json::to_value(expected_policy).unwrap()
             && meta["endpoint_cursor"] == 0
-            && meta["next_generation"] == json!(children.len() + retired_commands)
+            && meta["next_generation"]
+                == json!(children.len() + retired_commands + other_driver::control_count(p))
             && meta["control_cursor"].is_null()
             && (meta["cursor"].is_null()
                 || command_keys.iter().any(|k| meta["cursor"] == json!(k)))
@@ -2216,3 +2235,6 @@ fn validate_events(
 
 #[path = "runtime_t13_ordinary_finality_offline_tests.rs"]
 mod ordinary_finality;
+
+#[path = "runtime_t13_other_driver_offline_tests.rs"]
+mod other_driver;
