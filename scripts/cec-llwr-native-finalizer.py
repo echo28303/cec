@@ -185,8 +185,8 @@ def configuration(path, S):
     need(scenario.get("run_directory") == str(run)
          and scenario.get("output_directory") == str(output)
          and scenario.get("attempt_id") == c["context"], "NATIVE_SCENARIO_BINDING")
-    manifest = S.read_json(run / "manifest.json", mode=0o600)[0]
-    sentinel = S.read_json(run / "RUN-SENTINEL.json", mode=0o600)[0]
+    manifest = S.read_json(run / "manifest.json", mode=0o400)[0]
+    sentinel = S.read_json(run / "RUN-SENTINEL.json", mode=0o400)[0]
     need(manifest.get("run_id") == sentinel.get("run_id") == c["run_id"]
          and sentinel.get("canonical_path") == str(run)
          and manifest.get("sentinel_sha256") == S.observe(run / "RUN-SENTINEL.json")[0]
@@ -400,7 +400,7 @@ def finalize(config_path, output):
     if "before_signed_replay" in native:
         captures.insert(0, native["before_signed_replay"])
     need(captures, "NATIVE_CAPTURE_REQUIRED")
-    manifest = S.read_json(run / "manifest.json", mode=0o600)[0]
+    manifest = S.read_json(run / "manifest.json", mode=0o400)[0]
     paths = {run / name for name in ("manifest.json", "RUN-SENTINEL.json", "engine-genesis.json",
              "generated-public.json", "network-descriptor.json", "app-state.json", "profile/crypto-profile.json",
              "profile/crypto-lock.json", "profile/verification-key.bin", "profile/Cargo.lock")}
