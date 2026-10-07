@@ -3,6 +3,8 @@
 //! No serialized Config/Ledger roots
 //! confer authority; production bootstrap and protected migration do. No HTTP.
 use super::*;
+#[path = "runtime_correctness_tests.rs"]
+pub(super) mod correctness_tests;
 use crate::{
     cli::Config, indexed_store::IndexedStore, migration_v2::LockedLegacySource,
     wallet_store::WalletStore, Wallet,
@@ -648,7 +650,7 @@ fn discovery(f: &Fixture) {
     check(
         must(b.recovery_reason(&row), "T12_REASON_CLEAR")
             .is_some_and(|r| r.reason == RecoveryReason::Clear),
-        "T12_REASON_CLEARED_BEFORE_NATIVE_RESERVE",
+        "T12_REASON_CLEARED_BEFORE_NATIVE_DISPATCH",
     );
     let observed = must(
         b.commands(TypedRuntimeCommand::CommandStatus {

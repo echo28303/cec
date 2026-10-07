@@ -325,6 +325,10 @@ enum RecoveryReason {
     PolicyDisabled,
     ScopeExcluded,
     BudgetExhausted,
+    InsufficientValue,
+    ConsolidationRequired,
+    AuthorityGuarded,
+    HistoryNotReady,
 }
 impl RecoveryReason {
     fn code(self) -> Option<ResponseCode> {
@@ -333,6 +337,10 @@ impl RecoveryReason {
             Self::PolicyDisabled => Some(ResponseCode::RecoveryPolicyDisabled),
             Self::ScopeExcluded => Some(ResponseCode::RecoveryScopeExcluded),
             Self::BudgetExhausted => Some(ResponseCode::RecoveryBudgetExhausted),
+            Self::InsufficientValue => Some(ResponseCode::InsufficientValue),
+            Self::ConsolidationRequired => Some(ResponseCode::ConsolidationRequired),
+            Self::AuthorityGuarded => Some(ResponseCode::AuthorityGuarded),
+            Self::HistoryNotReady => Some(ResponseCode::HistoryNotReady),
         }
     }
 }
@@ -347,7 +355,7 @@ struct QueuedRecoveryReason {
 }
 impl QueuedRecoveryReason {
     fn new(row: &CommandRow, reason: RecoveryReason) -> Result<Self, ActorError> {
-        if !queued_reason_shape(row) {
+        if !queued_reason_shape(row) || !reason_matches_association(row, reason) {
             return Err(ActorError::Backend);
         }
         Ok(Self {
@@ -361,20 +369,36 @@ impl QueuedRecoveryReason {
         if self.schema != RECOVERY_REASON_SCHEMA
             || self.intent != row.intent
             || self.payload_hash != row.payload_hash
-            || row.association.kind != AssociationKind::Recover
+            || !reason_matches_association(row, self.reason)
         {
             return Err(ActorError::Backend);
         }
         Ok(())
     }
 }
+fn reason_matches_association(row: &CommandRow, reason: RecoveryReason) -> bool {
+    !matches!(
+        reason,
+        RecoveryReason::PolicyDisabled
+            | RecoveryReason::ScopeExcluded
+            | RecoveryReason::BudgetExhausted
+    ) || (row.association.kind == AssociationKind::Recover && row.association.original.is_some())
+}
+// Existing retryability and authority checks are unchanged. This maps only
+// bounded public-safe scheduling DATA; it cannot confer monetary authority.
+fn scheduling_error_reason(error: &WalletError) -> Option<RecoveryReason> {
+    match error {
+        WalletError::Insufficient => Some(RecoveryReason::InsufficientValue),
+        WalletError::Consolidation => Some(RecoveryReason::ConsolidationRequired),
+        WalletError::RecoveryGuarded
+        | WalletError::UnknownOperation
+        | WalletError::TerminalOperation => Some(RecoveryReason::AuthorityGuarded),
+        WalletError::NotSynchronized => Some(RecoveryReason::HistoryNotReady),
+        _ => None,
+    }
+}
 fn queued_reason_shape(row: &CommandRow) -> bool {
-    row.association.kind == AssociationKind::Recover
-        && row.association.original.is_some()
-        && row.stage == Stage::Queued
-        && row.tx.is_none()
-        && !row.charged
-        && row.fee_reserved == 0
+    row.stage == Stage::Queued && row.tx.is_none() && !row.charged && row.fee_reserved == 0
 }
 // Exactly the former `permitted` budget expression. A reason adds no authority.
 fn recovery_budget_reason(
@@ -425,6 +449,7 @@ enum RecoveryBacking {
     Ready,
     CapacityDeferred,
     Unavailable,
+    DeferredReason(RecoveryReason),
 }
 fn next_recovery_backing(budget: &RootBudget, policy_max: u32) -> Result<Option<u32>, ActorError> {
     if policy_max > 256 || budget.candidates > 256 {
@@ -496,6 +521,8 @@ struct Flight {
     clock: Arc<JobClock>,
 }
 pub(crate) struct NativeProofJob {
+    #[cfg(test)]
+    gate: Option<Arc<runtime_backend_fairness_tests::correctness_tests::WorkerGate>>,
     pool: Arc<rayon::ThreadPool>,
     intent: ProofIntent,
     crypto: Arc<NativeCrypto>,
@@ -503,6 +530,8 @@ pub(crate) struct NativeProofJob {
 }
 pub(crate) enum NativeNetworkJob {
     Export {
+        #[cfg(test)]
+        gate: Option<Arc<runtime_backend_fairness_tests::correctness_tests::WorkerGate>>,
         clock: Arc<JobClock>,
         snapshot: FrozenExport,
         path: PathBuf,
@@ -612,6 +641,12 @@ fn add_history(total: &mut HistoryWork, next: HistoryWork) -> Result<(), ActorEr
 /// Crate-private real backend. Only the daemon's pinned-genesis/rooted-store
 /// adapter constructs it; no raw bytes/head/boolean verification constructor.
 pub(crate) struct RuntimeBackend {
+    #[cfg(test)]
+    turn_gate: Option<Arc<runtime_backend_fairness_tests::correctness_tests::WorkerGate>>,
+    #[cfg(test)]
+    proof_gate: Option<Arc<runtime_backend_fairness_tests::correctness_tests::WorkerGate>>,
+    #[cfg(test)]
+    export_gate: Option<Arc<runtime_backend_fairness_tests::correctness_tests::WorkerGate>>,
     wallet: WalletV2,
     view: VerifiedIncremental,
     crypto: Arc<NativeCrypto>,
@@ -983,6 +1018,12 @@ impl RuntimeBackend {
             wallet,
             view,
             crypto,
+            #[cfg(test)]
+            turn_gate: None,
+            #[cfg(test)]
+            proof_gate: None,
+            #[cfg(test)]
+            export_gate: None,
             proof_pool: Arc::new(
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(2)
@@ -1142,25 +1183,23 @@ impl RuntimeBackend {
         row: &CommandRow,
         query: bool,
     ) -> Result<RuntimeResponse, ActorError> {
-        if row.association.kind == AssociationKind::Recover {
-            if let Some(record) = self.recovery_reason(row)? {
-                // Reserved/Outbox duties cannot be relabelled as unallocated.
-                // Stored reason is the last selected scheduling observation;
-                // eligible selection durably clears it before native reserve.
-                if let Some(code) = record.reason.code() {
-                    if queued_reason_shape(row)
-                        && matches!(
-                            self.wallet
-                                .command_status(&row.intent)
-                                .map_err(wallet_error)?,
-                            CommandStatus::Unknown
-                        )
-                    {
-                        let mut response = deferred();
-                        response.error_code = Some(code);
-                        response.command_id = Some(hex::encode(row.association.local_id));
-                        return Ok(response);
-                    }
+        if let Some(record) = self.recovery_reason(row)? {
+            // Reserved/Outbox duties cannot be relabelled as unallocated.
+            // Stored reason is the last selected scheduling observation;
+            // successful native reservation clears it before worker dispatch.
+            if let Some(code) = record.reason.code() {
+                if queued_reason_shape(row)
+                    && matches!(
+                        self.wallet
+                            .command_status(&row.intent)
+                            .map_err(wallet_error)?,
+                        CommandStatus::Unknown
+                    )
+                {
+                    let mut response = deferred();
+                    response.error_code = Some(code);
+                    response.command_id = Some(hex::encode(row.association.local_id));
+                    return Ok(response);
                 }
             }
         }
@@ -1241,6 +1280,10 @@ impl RuntimeBackend {
             self.phase(row.intent, "recovery_capacity_deferred");
             return self.response_for_row(&row, false);
         }
+        if let RecoveryBacking::DeferredReason(reason) = backing {
+            self.backoff_with_reason(&mut row, reason)?;
+            return self.response_for_row(&row, false);
+        }
         if backing == RecoveryBacking::Unavailable {
             self.backoff(&mut row)?;
             let mut response = deferred();
@@ -1270,7 +1313,9 @@ impl RuntimeBackend {
             .unwrap_or_default();
         let Some(total) = next_recovery_backing(&budget, self.meta.policy.max_candidates_per_root)?
         else {
-            return Ok(RecoveryBacking::Unavailable);
+            return Ok(RecoveryBacking::DeferredReason(
+                RecoveryReason::BudgetExhausted,
+            ));
         };
         let started = Instant::now();
         let result =
@@ -1287,7 +1332,9 @@ impl RuntimeBackend {
                 Ok(RecoveryBacking::Ready)
             }
             Err(WalletError::Limit) => Ok(RecoveryBacking::CapacityDeferred),
-            Err(error) if retryable(&error) => Ok(RecoveryBacking::Unavailable),
+            Err(error) if retryable(&error) => Ok(scheduling_error_reason(&error)
+                .map(RecoveryBacking::DeferredReason)
+                .unwrap_or(RecoveryBacking::Unavailable)),
             Err(error) => Err(wallet_error(error)),
         }
     }
@@ -1435,6 +1482,25 @@ impl RuntimeBackend {
     fn backoff(&mut self, row: &mut CommandRow) -> Result<(), ActorError> {
         self.update_backoff(row)?;
         self.persist(Some(row), false, false)
+    }
+    fn backoff_selection_error(
+        &mut self,
+        row: &mut CommandRow,
+        error: &WalletError,
+    ) -> Result<(), ActorError> {
+        if queued_reason_shape(row)
+            && matches!(
+                self.wallet
+                    .command_status(&row.intent)
+                    .map_err(wallet_error)?,
+                CommandStatus::Unknown
+            )
+        {
+            if let Some(reason) = scheduling_error_reason(error) {
+                return self.backoff_with_reason(row, reason);
+            }
+        }
+        self.backoff(row)
     }
     fn backoff_with_reason(
         &mut self,
@@ -2035,6 +2101,19 @@ impl RuntimeBackend {
     }
 }
 impl Backend for RuntimeBackend {
+    #[cfg(test)]
+    fn before_actor_turn(&mut self) -> Result<(), ActorError> {
+        if let Some(gate) = &self.turn_gate {
+            if gate.turn_armed.swap(false, Ordering::AcqRel) {
+                gate.block(1).map_err(|_| ActorError::Backend)?;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    fn proof_delivery_observer(job: &NativeProofJob) -> Option<Arc<AtomicBool>> {
+        job.gate.as_ref().map(|g| g.delivered.clone())
+    }
     type ProofJob = NativeProofJob;
     type NetworkJob = NativeNetworkJob;
     type ProofResult = ProofResult;
@@ -2069,9 +2148,19 @@ impl Backend for RuntimeBackend {
 
     fn prove(job: NativeProofJob) -> Result<ProofResult, WorkerError> {
         let _clock = JobClockGuard::start(job.clock.clone());
-        job.pool
+        #[cfg(test)]
+        if let Some(gate) = &job.gate {
+            gate.block(1)?;
+        }
+        let result = job
+            .pool
             .install(|| job.intent.prove(&job.crypto))
-            .map_err(|_| WorkerError::Failed)
+            .map_err(|_| WorkerError::Failed);
+        #[cfg(test)]
+        if let Some(gate) = &job.gate {
+            gate.block(2)?;
+        }
+        result
     }
     fn network(job: NativeNetworkJob) -> Result<NativeNetworkResult, WorkerError> {
         let clock = match &job {
@@ -2107,12 +2196,29 @@ impl Backend for RuntimeBackend {
             }
 
             NativeNetworkJob::Export {
+                #[cfg(test)]
+                gate,
                 snapshot,
                 path,
                 cancel,
                 timeout,
                 ..
             } => {
+                #[cfg(test)]
+                let mut snapshot = snapshot;
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    *gate.census.lock().map_err(|_| WorkerError::Failed)? = Some(
+                        snapshot
+                            .runtime_fixture_census()
+                            .map_err(|_| WorkerError::Failed)?,
+                    );
+                    snapshot.runtime_fixture_stream_hook(Arc::new(move |path, written| {
+                        *gate.partial.lock().map_err(|_| WalletError::Busy)? =
+                            Some((path.to_path_buf(), written));
+                        gate.block(1).map_err(|_| WalletError::Busy)
+                    }));
+                }
                 let deadline = Instant::now()
                     .checked_add(timeout)
                     .ok_or(WorkerError::Failed)?;
@@ -2481,6 +2587,8 @@ impl RuntimeBackend {
             return Ok(Some(WorkJob::Network {
                 ticket,
                 job: NativeNetworkJob::Export {
+                    #[cfg(test)]
+                    gate: self.export_gate.clone(),
                     clock: self
                         .flights
                         .get(&id)
@@ -2811,6 +2919,10 @@ mod tests {
             RecoveryReason::PolicyDisabled,
             RecoveryReason::ScopeExcluded,
             RecoveryReason::BudgetExhausted,
+            RecoveryReason::InsufficientValue,
+            RecoveryReason::ConsolidationRequired,
+            RecoveryReason::AuthorityGuarded,
+            RecoveryReason::HistoryNotReady,
         ] {
             let record = QueuedRecoveryReason::new(&row, reason).unwrap();
             let bytes = encode(&record).unwrap();
@@ -2875,6 +2987,80 @@ mod tests {
         row.tx = Some([7; 32]);
         assert!(QueuedRecoveryReason::new(&row, RecoveryReason::PolicyDisabled).is_err());
         assert!(QueuedRecoveryReason::new(&command(), RecoveryReason::PolicyDisabled).is_err());
+    }
+    #[test]
+    fn scheduling_failure_reasons_are_closed_bound_and_preserve_ordinary_authority() {
+        let row = command();
+        let prior = encode(&row).unwrap();
+        for (error, reason) in [
+            (WalletError::Insufficient, RecoveryReason::InsufficientValue),
+            (
+                WalletError::Consolidation,
+                RecoveryReason::ConsolidationRequired,
+            ),
+            (
+                WalletError::RecoveryGuarded,
+                RecoveryReason::AuthorityGuarded,
+            ),
+            (
+                WalletError::UnknownOperation,
+                RecoveryReason::AuthorityGuarded,
+            ),
+            (
+                WalletError::TerminalOperation,
+                RecoveryReason::AuthorityGuarded,
+            ),
+            (
+                WalletError::NotSynchronized,
+                RecoveryReason::HistoryNotReady,
+            ),
+        ] {
+            assert!(retryable(&error));
+            assert!(scheduling_error_reason(&error) == Some(reason));
+            let record = QueuedRecoveryReason::new(&row, reason).unwrap();
+            let raw = encode(&record).unwrap();
+            let decoded: QueuedRecoveryReason = decode(&raw).unwrap();
+            decoded.check(&row).unwrap();
+            assert!(decoded.reason == reason);
+            let mut foreign = row.clone();
+            foreign.payload_hash[0] ^= 1;
+            assert!(decoded.check(&foreign).is_err());
+            for stage in [
+                Stage::Reserved,
+                Stage::Outbox,
+                Stage::AuthenticatedFinal,
+                Stage::CheckpointIncluded,
+                Stage::Spendable,
+            ] {
+                let mut authorized = row.clone();
+                authorized.stage = stage;
+                assert!(QueuedRecoveryReason::new(&authorized, reason).is_err());
+            }
+        }
+        for error in [
+            WalletError::Busy,
+            WalletError::History,
+            WalletError::Artifact,
+            WalletError::Receipt,
+            WalletError::JournalRollback,
+            WalletError::PersistenceUncertain,
+            WalletError::Limit,
+        ] {
+            assert!(scheduling_error_reason(&error).is_none());
+        }
+        for reason in [
+            RecoveryReason::PolicyDisabled,
+            RecoveryReason::ScopeExcluded,
+            RecoveryReason::BudgetExhausted,
+        ] {
+            assert!(QueuedRecoveryReason::new(&row, reason).is_err());
+            let mut wrong =
+                QueuedRecoveryReason::new(&row, RecoveryReason::InsufficientValue).unwrap();
+            wrong.reason = reason;
+            assert!(wrong.check(&row).is_err());
+        }
+        assert!(prior.as_slice() == encode(&row).unwrap().as_slice());
+        assert!(!row.charged && row.fee_reserved == 0 && row.tx.is_none());
     }
     #[test]
     fn recovery_budget_reason_preserves_each_exact_finite_permission_gate() {
@@ -3215,7 +3401,6 @@ impl RuntimeBackend {
                             self.backoff_with_reason(&mut row, reason)?;
                             return Ok(None);
                         }
-                        self.clear_recovery_reason(&row)?;
                         row.capacity_deferred = false;
                         match self.ensure_new_recovery_backing(row.intent, original)? {
                             RecoveryBacking::Ready => {}
@@ -3227,6 +3412,10 @@ impl RuntimeBackend {
                             }
                             RecoveryBacking::Unavailable => {
                                 self.backoff(&mut row)?;
+                                return Ok(None);
+                            }
+                            RecoveryBacking::DeferredReason(reason) => {
+                                self.backoff_with_reason(&mut row, reason)?;
                                 return Ok(None);
                             }
                         }
@@ -3258,7 +3447,7 @@ impl RuntimeBackend {
                             return Ok(None);
                         }
                         Err(error) if retryable(&error) => {
-                            self.backoff(&mut row)?;
+                            self.backoff_selection_error(&mut row, &error)?;
                             return Ok(None);
                         }
                         Err(error) => return Err(wallet_error(error)),
@@ -3299,7 +3488,7 @@ impl RuntimeBackend {
                             return Ok(None);
                         }
                         Err(error) if retryable(&error) => {
-                            self.backoff(&mut row)?;
+                            self.backoff_selection_error(&mut row, &error)?;
                             return Ok(None);
                         }
                         Err(error) => return Err(wallet_error(error)),
@@ -3310,7 +3499,7 @@ impl RuntimeBackend {
                     match self.wallet.retry_reserved(&mut self.view, row.intent) {
                         Ok(proof) => proof,
                         Err(error) if retryable(&error) => {
-                            self.backoff(&mut row)?;
+                            self.backoff_selection_error(&mut row, &error)?;
                             return Ok(None);
                         }
                         Err(error) => return Err(wallet_error(error)),
@@ -3327,6 +3516,11 @@ impl RuntimeBackend {
             self.wallet
                 .refresh_view(&mut self.view)
                 .map_err(wallet_error)?;
+            // A successful real reservation clears earlier unallocated DATA;
+            // it does not clear locks or authorization when a retry fails.
+            if queued_reason_shape(&row) {
+                self.clear_recovery_reason(&row)?;
+            }
             row.stage = Stage::Reserved;
             row.capacity_deferred = false;
             // Budget is selected durably before any worker can prove/dispatch.
@@ -3341,6 +3535,8 @@ impl RuntimeBackend {
             Ok(Some(WorkJob::Proof {
                 ticket,
                 job: NativeProofJob {
+                    #[cfg(test)]
+                    gate: self.proof_gate.clone(),
                     pool: self.proof_pool.clone(),
                     clock: self
                         .flights

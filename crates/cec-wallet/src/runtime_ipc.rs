@@ -135,6 +135,10 @@ pub enum ResponseCode {
     RecoveryPolicyDisabled,
     RecoveryScopeExcluded,
     RecoveryBudgetExhausted,
+    InsufficientValue,
+    ConsolidationRequired,
+    AuthorityGuarded,
+    HistoryNotReady,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -371,6 +375,10 @@ fn recovery_reason_response_valid(response: &RuntimeResponse) -> bool {
             ResponseCode::RecoveryPolicyDisabled
                 | ResponseCode::RecoveryScopeExcluded
                 | ResponseCode::RecoveryBudgetExhausted
+                | ResponseCode::InsufficientValue
+                | ResponseCode::ConsolidationRequired
+                | ResponseCode::AuthorityGuarded
+                | ResponseCode::HistoryNotReady
         )
     ) {
         return true;
@@ -1974,6 +1982,13 @@ mod tests {
                 ResponseCode::RecoveryBudgetExhausted,
                 "RECOVERY_BUDGET_EXHAUSTED",
             ),
+            (ResponseCode::InsufficientValue, "INSUFFICIENT_VALUE"),
+            (
+                ResponseCode::ConsolidationRequired,
+                "CONSOLIDATION_REQUIRED",
+            ),
+            (ResponseCode::AuthorityGuarded, "AUTHORITY_GUARDED"),
+            (ResponseCode::HistoryNotReady, "HISTORY_NOT_READY"),
         ] {
             assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{wire}\""));
             let mut response = RuntimeResponse::new(ResponseStatus::Deferred);

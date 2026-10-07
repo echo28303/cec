@@ -385,6 +385,8 @@ pub struct IndexedStore {
     work: Work,
     #[cfg(test)]
     failpoint: Option<Failpoint>,
+    #[cfg(test)]
+    fixture_export_hook: Option<RuntimeExportHook>,
 }
 
 pub struct Transaction<'a> {
@@ -455,6 +457,8 @@ impl IndexedStore {
             work: Work::default(),
             #[cfg(test)]
             failpoint: None,
+            #[cfg(test)]
+            fixture_export_hook: None,
         };
         if selected.rooted_manifest_commitment != digest(&encode_anchor(&store.anchor)?) {
             return Err(WalletError::JournalRollback);
@@ -523,6 +527,8 @@ impl IndexedStore {
             work: Work::default(),
             #[cfg(test)]
             failpoint: None,
+            #[cfg(test)]
+            fixture_export_hook: None,
         };
         store.restore_migration_stage()?;
         #[cfg(test)]
@@ -721,6 +727,8 @@ impl IndexedStore {
             work: Work::default(),
             #[cfg(test)]
             failpoint: None,
+            #[cfg(test)]
+            fixture_export_hook: None,
         };
         let manifest = store.write_object(Object::Manifest {
             generation: 0,
@@ -777,6 +785,8 @@ impl IndexedStore {
             },
             #[cfg(test)]
             failpoint: None,
+            #[cfg(test)]
+            fixture_export_hook: None,
         };
         match store.read_object(store.anchor.manifest)? {
             Object::Manifest {
@@ -1219,6 +1229,8 @@ impl IndexedStore {
                 work: Work::default(),
                 #[cfg(test)]
                 failpoint: None,
+                #[cfg(test)]
+                fixture_export_hook: None,
             },
         })
     }
@@ -1272,6 +1284,8 @@ impl IndexedStore {
             work: Work::default(),
             #[cfg(test)]
             failpoint: None,
+            #[cfg(test)]
+            fixture_export_hook: None,
         };
         reader.load_joint_manifest()?;
         Ok(FrozenExport {
@@ -1495,6 +1509,8 @@ impl IndexedStore {
             .write_all(&(head.len() as u32).to_le_bytes())
             .and_then(|_| output.write_all(&head))
             .map_err(|_| WalletError::Io)?;
+        #[cfg(test)]
+        let mut first_written_frame = true;
         let mut pending = vec![(self.anchor.manifest, 0usize)];
         while let Some((hash, depth)) = pending.pop() {
             // Manifest ancestry is processed sequentially, not at tree depth.
@@ -1568,6 +1584,14 @@ impl IndexedStore {
                 .and_then(|_| output.write_all(&(ciphertext.len() as u32).to_le_bytes()))
                 .and_then(|_| output.write_all(&ciphertext))
                 .map_err(|_| WalletError::Io)?;
+            #[cfg(test)]
+            if first_written_frame {
+                first_written_frame = false;
+                if let Some(hook) = &self.fixture_export_hook {
+                    let written = output.file.metadata().map_err(|_| WalletError::Io)?.len();
+                    hook(&temporary, written)?;
+                }
+            }
         }
         // Explicit trailer: truncated archives cannot be reported as complete.
         output
@@ -4227,4 +4251,188 @@ fn established_identity(head: &OpenedJointHead) -> Result<x25519::Identity> {
             .map_err(|_| cec_abci::joint_head::Error::Corrupt)
     })
     .map_err(joint_error)
+}
+
+#[cfg(test)]
+type RuntimeExportHook = Arc<dyn Fn(&Path, u64) -> Result<()> + Send + Sync>;
+
+/// Test-only read-only DATA census. It cannot open a writer, install a head,
+/// restore a wallet or confer native/public verification authority.
+#[cfg(test)]
+#[derive(PartialEq, Eq)]
+pub(crate) struct RuntimeExportCensus {
+    pub generation: u64,
+    pub head: Zeroizing<Vec<u8>>,
+    metadata: Zeroizing<Vec<u8>>,
+    rows: Vec<(Vec<u8>, Zeroizing<Vec<u8>>)>,
+}
+#[cfg(test)]
+impl FrozenExport {
+    pub(crate) fn runtime_fixture_stream_hook(&mut self, hook: RuntimeExportHook) {
+        self.reader.fixture_export_hook = Some(hook);
+    }
+    pub(crate) fn runtime_fixture_census(&mut self) -> Result<RuntimeExportCensus> {
+        let head = Zeroizing::new(
+            self.reader
+                .export_snapshot
+                .as_ref()
+                .ok_or(WalletError::Artifact)?
+                .selected_head
+                .clone(),
+        );
+        let mut rows = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = self.reader.page(cursor.as_ref(), MAX_PAGE_ROWS)?;
+            rows.extend(page.rows);
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+            if rows.len() > 8192 {
+                return Err(WalletError::Limit);
+            }
+        }
+        Ok(RuntimeExportCensus {
+            generation: self.generation(),
+            head,
+            metadata: self.reader.metadata.clone(),
+            rows,
+        })
+    }
+}
+#[cfg(test)]
+pub(crate) fn runtime_fixture_archive_census(
+    archive: &Path,
+    keyring: &Path,
+    context: JointContext,
+    wallet: Hash,
+    expected_head: &[u8],
+) -> Result<RuntimeExportCensus> {
+    // First pass is the unchanged production complete archive validator,
+    // bound to the independently captured protected head, with NO destination.
+    let raw_identity = Zeroizing::new(read_private(&keyring.join("identity.txt"), 256)?);
+    let identity: x25519::Identity = std::str::from_utf8(&raw_identity)
+        .map_err(|_| WalletError::Encryption)?
+        .parse()
+        .map_err(|_| WalletError::Encryption)?;
+    let mut input = open_private_archive(archive)?;
+    if input.metadata().map_err(|_| WalletError::Io)?.len() > 64 * 1024 * 1024 {
+        return Err(WalletError::Limit);
+    }
+    let checked =
+        checked_restore_archive(&mut input, expected_head, &context, wallet, &identity, None)?;
+    let anchor: Anchor = serde_json::from_slice(
+        checked
+            .anchor
+            .strip_prefix(HEAD)
+            .ok_or(WalletError::Artifact)?,
+    )
+    .map_err(|_| WalletError::Artifact)?;
+    input.rewind().map_err(|_| WalletError::Io)?;
+    let mut magic = vec![0; JOINT_EXPORT.len()];
+    input
+        .read_exact(&mut magic)
+        .map_err(|_| WalletError::Artifact)?;
+    let head = Zeroizing::new(read_bounded_bytes(&mut input, 4096)?);
+    let n = read_u32(&mut input)?;
+    for _ in 0..n {
+        let _ = read_hash(&mut input)?;
+        let _ = read_bounded_bytes(&mut input, 1024 * 1024)?;
+    }
+    let mut flag = [0];
+    input
+        .read_exact(&mut flag)
+        .map_err(|_| WalletError::Artifact)?;
+    if flag[0] == 1 {
+        let hash = read_hash(&mut input)?;
+        let mut length = [0; 8];
+        input
+            .read_exact(&mut length)
+            .map_err(|_| WalletError::Artifact)?;
+        copy_hashed(
+            &mut input,
+            &mut std::io::sink(),
+            u64::from_le_bytes(length),
+            hash,
+        )?;
+    }
+    let _ = read_bounded_bytes(&mut input, 2048)?;
+    let mut objects = std::collections::BTreeMap::new();
+    loop {
+        let hash = read_hash(&mut input)?;
+        let length = read_u32(&mut input)? as usize;
+        if hash == [0; 32] && length == 0 {
+            break;
+        }
+        if length > MAX_CIPHER || objects.len() > 8192 {
+            return Err(WalletError::Limit);
+        }
+        let mut cipher = vec![0; length];
+        input
+            .read_exact(&mut cipher)
+            .map_err(|_| WalletError::Artifact)?;
+        let raw = decode_with_identity(&identity, &cipher, MAX_OBJECT)?;
+        let envelope: Envelope = serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+        if envelope.schema != SCHEMA
+            || envelope.wallet != wallet
+            || envelope.context != anchor.context
+            || objects.insert(hash, envelope.object).is_some()
+        {
+            return Err(WalletError::Artifact);
+        }
+    }
+    let Object::Manifest {
+        generation,
+        root,
+        metadata,
+        ..
+    } = objects.get(&anchor.manifest).ok_or(WalletError::Artifact)?
+    else {
+        return Err(WalletError::Artifact);
+    };
+    let mut rows = Vec::new();
+    let mut pending = Vec::new();
+    if let Some(root) = root {
+        pending.push((root, 0));
+    }
+    while let Some((reference, depth)) = pending.pop() {
+        if depth >= MAX_DEPTH || rows.len() > 8192 {
+            return Err(WalletError::Limit);
+        }
+        match objects.get(&reference.hash).ok_or(WalletError::Artifact)? {
+            Object::Leaf { rows: leaf } => {
+                validate_leaf(leaf)?;
+                for row in leaf {
+                    let Object::Record { key, value } =
+                        objects.get(&row.record).ok_or(WalletError::Artifact)?
+                    else {
+                        return Err(WalletError::Artifact);
+                    };
+                    if key != &row.key {
+                        return Err(WalletError::Artifact);
+                    }
+                    rows.push((key.clone(), Zeroizing::new(value.clone())));
+                }
+            }
+            Object::Branch { children } => {
+                for child in children.iter().rev() {
+                    pending.push((child, depth + 1));
+                }
+            }
+            _ => return Err(WalletError::Artifact),
+        }
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    if rows.windows(2).any(|r| r[0].0 == r[1].0)
+        || root.as_ref().is_some_and(|r| r.count != rows.len() as u64)
+    {
+        return Err(WalletError::Artifact);
+    }
+    Ok(RuntimeExportCensus {
+        generation: *generation,
+        head,
+        metadata: Zeroizing::new(metadata.clone()),
+        rows,
+    })
 }

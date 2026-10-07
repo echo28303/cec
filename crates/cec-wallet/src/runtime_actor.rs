@@ -87,6 +87,14 @@ pub(crate) enum DeferReason {
 /// Rust proof threads cannot be forcibly killed by this actor. Panic payloads
 /// must be secret-safe under the caller's existing process panic-hook policy.
 pub(crate) trait Backend: Send + 'static {
+    #[cfg(test)]
+    fn before_actor_turn(&mut self) -> std::result::Result<(), ActorError> {
+        Ok(())
+    }
+    #[cfg(test)]
+    fn proof_delivery_observer(_job: &Self::ProofJob) -> Option<Arc<AtomicBool>> {
+        None
+    }
     type ProofJob: Send + 'static;
     type NetworkJob: Send + 'static;
     type ProofResult: Send + 'static;
@@ -234,6 +242,8 @@ impl<B: Backend> Workers<B> {
                             break;
                         }
                         let guard = enter(&stats);
+                        #[cfg(test)]
+                        let delivered = B::proof_delivery_observer(&job.payload);
                         let result = catch_unwind(AssertUnwindSafe(|| B::prove(job.payload)))
                             .unwrap_or(Err(WorkerError::Panicked));
                         drop(guard);
@@ -269,6 +279,10 @@ impl<B: Backend> Workers<B> {
                             atomic_increment(&delivery);
                             stop.store(true, Ordering::Release);
                             break;
+                        }
+                        #[cfg(test)]
+                        if let Some(delivered) = delivered {
+                            delivered.store(true, Ordering::Release);
                         }
                     }
                 })
@@ -539,6 +553,8 @@ fn run<B: Backend>(
     let result = catch_unwind(AssertUnwindSafe(
         || -> std::result::Result<(), ActorError> {
             'actor: while !stopping.load(Ordering::Acquire) {
+                #[cfg(test)]
+                backend.before_actor_turn()?;
                 #[cfg(test)]
                 if let Some(probe) = &probe {
                     probe.checkpoint(ShutdownWindow::Health, false, &workers)?;
