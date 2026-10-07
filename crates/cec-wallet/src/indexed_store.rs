@@ -19,8 +19,8 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     time::Instant,
 };
@@ -364,11 +364,29 @@ struct RestoreStage {
     destination: PathBuf,
 }
 
+// The sole logical writer owns this non-cloneable guard. Closing a File alone
+// can leave its flock alive in an unrelated child between fork and exec, even
+// with CLOEXEC. Deliberate owner teardown releases the lease before closing;
+// an inherited guard in a fork child must never unlock the still-active owner.
+struct WriterLock {
+    file: File,
+    creator_pid: libc::pid_t,
+}
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        if self.creator_pid == unsafe { libc::getpid() } {
+            // Drop cannot return an I/O error. If unlock fails, close retains
+            // normal kernel cleanup; no acquisition or durability is assumed.
+            let _ = self.file.unlock();
+        }
+    }
+}
+
 pub struct IndexedStore {
     directory: PathBuf,
     keyring: PathBuf,
     identity: x25519::Identity,
-    _lock: Option<File>,
+    _lock: Option<WriterLock>,
     joint: Option<OpenedJointHead>,
     export_snapshot: Option<ExportSelection>,
     export_control: Option<(Arc<AtomicBool>, Instant)>,
@@ -2704,11 +2722,7 @@ fn check_key(key: &[u8]) -> Result<()> {
 }
 fn check_upper_bound(key: &[u8]) -> Result<()> {
     // The exclusive successor of the complete private namespace is `q`.
-    if key == b"q" {
-        Ok(())
-    } else {
-        check_key(key)
-    }
+    if key == b"q" { Ok(()) } else { check_key(key) }
 }
 fn check_reference(reference: &Reference) -> Result<()> {
     check_key(&reference.min)?;
@@ -3330,7 +3344,13 @@ fn copy_hashed_controlled(
     }
     Ok(())
 }
-fn lock(keyring: &Path, create: bool) -> Result<File> {
+fn writer_lock_error(error: std::fs::TryLockError) -> WalletError {
+    match error {
+        std::fs::TryLockError::WouldBlock => WalletError::Busy,
+        std::fs::TryLockError::Error(_) => WalletError::Io,
+    }
+}
+fn lock(keyring: &Path, create: bool) -> Result<WriterLock> {
     let path = keyring.join("writer.lock");
     let mut options = OpenOptions::new();
     options
@@ -3348,12 +3368,18 @@ fn lock(keyring: &Path, create: bool) -> Result<File> {
     {
         return Err(WalletError::Permissions);
     }
-    file.try_lock().map_err(|_| WalletError::Busy)?;
+    file.try_lock().map_err(writer_lock_error)?;
+    // Failed acquisitions never construct a guard and cannot release another
+    // writer's lease. Provisioning failures after acquisition still drop it.
+    let lock = WriterLock {
+        file,
+        creator_pid: unsafe { libc::getpid() },
+    };
     if create {
-        file.sync_all().map_err(|_| WalletError::Io)?;
+        lock.file.sync_all().map_err(|_| WalletError::Io)?;
         sync_dir(keyring)?;
     }
-    Ok(file)
+    Ok(lock)
 }
 fn read_private(path: &Path, max: usize) -> Result<Vec<u8>> {
     let file = OpenOptions::new()
@@ -3400,6 +3426,174 @@ fn random_name() -> Result<String> {
 mod tests {
     use super::*;
     use std::{os::unix::process::ExitStatusExt, process::Command};
+
+    // A child which has reached pre_exec still owns every inherited open file
+    // description, including CLOEXEC descriptors, until exec closes them.
+    // This gate reproduces that interval without timing-dependent sleeps.
+    struct InheritedChildGate {
+        release: Option<File>,
+        worker: Option<std::thread::JoinHandle<std::io::Result<std::process::Child>>>,
+    }
+    impl InheritedChildGate {
+        fn finish(&mut self) -> bool {
+            if let Some(mut release) = self.release.take() {
+                let _ = release.write_all(&[1]);
+            }
+            if let Some(worker) = self.worker.take() {
+                if let Ok(Ok(mut child)) = worker.join() {
+                    let _ = child.kill();
+                    return child.wait().is_ok();
+                }
+                return false;
+            }
+            true
+        }
+    }
+    impl Drop for InheritedChildGate {
+        fn drop(&mut self) {
+            let _ = self.finish();
+        }
+    }
+    fn process_generation(pid: u32) -> u64 {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("OWNED_GENERATION_READ");
+        stat.rsplit_once(") ")
+            .expect("OWNED_GENERATION_FRAME")
+            .1
+            .split_whitespace()
+            .nth(19)
+            .expect("OWNED_GENERATION_FIELD")
+            .parse()
+            .expect("OWNED_GENERATION_INTEGER")
+    }
+    fn diagnostic_pipe() -> (File, File) {
+        use std::os::fd::FromRawFd;
+        let mut descriptors = [-1; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC) },
+            0,
+            "OWNED_BARRIER_PIPE"
+        );
+        unsafe {
+            (
+                File::from_raw_fd(descriptors[0]),
+                File::from_raw_fd(descriptors[1]),
+            )
+        }
+    }
+    fn inherited_child_gate(
+        lock_fd: std::os::fd::RawFd,
+        expected_identity: (u64, u64),
+        drop_inherited_guard: bool,
+    ) -> (InheritedChildGate, u32) {
+        use std::{
+            os::fd::{AsRawFd, FromRawFd},
+            os::unix::process::CommandExt,
+            process::Stdio,
+        };
+        let (mut ready_reader, ready_writer) = diagnostic_pipe();
+        let (release_reader, release_writer) = diagnostic_pipe();
+        let creator_pid = unsafe { libc::getpid() };
+        let worker = std::thread::spawn(move || {
+            let ready_fd = ready_writer.as_raw_fd();
+            let release_fd = release_reader.as_raw_fd();
+            let mut command = Command::new("/bin/true");
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            unsafe {
+                command.pre_exec(move || {
+                    // Only async-signal-safe syscalls and stack data before exec.
+                    let mut identity: libc::stat = std::mem::zeroed();
+                    let flags = libc::fcntl(lock_fd, libc::F_GETFD);
+                    if flags < 0 || libc::fstat(lock_fd, &mut identity) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let frame = [
+                        libc::getpid() as u64,
+                        identity.st_dev as u64,
+                        identity.st_ino as u64,
+                        flags as u64,
+                    ];
+                    if libc::write(ready_fd, frame.as_ptr().cast(), 32) != 32 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let mut wait = libc::pollfd {
+                        fd: release_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let mut released = [0u8; 1];
+                    if libc::poll(&mut wait, 1, 15_000) != 1
+                        || libc::read(release_fd, released.as_mut_ptr().cast(), 1) != 1
+                        || released[0] != 1
+                    {
+                        return Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
+                    }
+                    if drop_inherited_guard {
+                        // dup gives this stack guard a uniquely owned child FD
+                        // sharing the inherited OFD. Its drop must only close
+                        // that copy, never release the parent's active flock.
+                        let duplicate = libc::dup(lock_fd);
+                        if duplicate < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        drop(WriterLock {
+                            file: File::from_raw_fd(duplicate),
+                            creator_pid,
+                        });
+                    }
+                    Ok(())
+                });
+            }
+            let result = command.spawn();
+            drop(ready_writer);
+            drop(release_reader);
+            result
+        });
+        let gate = InheritedChildGate {
+            release: Some(release_writer),
+            worker: Some(worker),
+        };
+        let mut ready = libc::pollfd {
+            fd: ready_reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(
+            unsafe { libc::poll(&mut ready, 1, 15_000) },
+            1,
+            "OWNED_CHILD_READY"
+        );
+        let mut raw = [0u8; 32];
+        ready_reader
+            .read_exact(&mut raw)
+            .expect("OWNED_CHILD_FRAME");
+        let fields: Vec<u64> = raw
+            .chunks_exact(8)
+            .map(|chunk| u64::from_ne_bytes(chunk.try_into().unwrap()))
+            .collect();
+        let pid = u32::try_from(fields[0]).expect("OWNED_CHILD_PID");
+        assert_eq!(
+            (fields[1], fields[2]),
+            expected_identity,
+            "INHERITED_OWNER_IDENTITY"
+        );
+        assert_ne!(fields[3] & libc::FD_CLOEXEC as u64, 0, "WRITER_CLOEXEC");
+        let inherited =
+            fs::metadata(format!("/proc/{pid}/fd/{lock_fd}")).expect("OWNED_CHILD_DESCRIPTOR");
+        assert_eq!((inherited.dev(), inherited.ino()), (fields[1], fields[2]));
+        eprintln!(
+            "LLWR_LOCK_DIAGNOSTIC stage=CHILD_INHERITED parent_pid={} parent_generation={} child_pid={} child_generation={} dev={} ino={} cloexec=1",
+            std::process::id(),
+            process_generation(std::process::id()),
+            pid,
+            process_generation(pid),
+            fields[1],
+            fields[2]
+        );
+        (gate, pid)
+    }
 
     fn fixture() -> PathBuf {
         let root = std::env::temp_dir().join(format!("cec-llwr-store-{}", random_name().unwrap()));
@@ -3480,14 +3674,16 @@ mod tests {
             calls: 0,
             cancel: None,
         };
-        assert!(publish_restore_object(
-            &objects,
-            hash,
-            &mut interrupted,
-            bytes.len() as u64,
-            &budget
-        )
-        .is_err());
+        assert!(
+            publish_restore_object(
+                &objects,
+                hash,
+                &mut interrupted,
+                bytes.len() as u64,
+                &budget
+            )
+            .is_err()
+        );
         assert!(!objects.join(hex::encode(hash)).exists());
         assert!(fs::read_dir(&objects).unwrap().any(|entry| {
             entry
@@ -3549,14 +3745,16 @@ mod tests {
             calls: 0,
             cancel: Some(cancel.clone()),
         };
-        assert!(publish_restore_object(
-            &objects,
-            hash,
-            &mut interrupted,
-            bytes.len() as u64,
-            &budget
-        )
-        .is_err());
+        assert!(
+            publish_restore_object(
+                &objects,
+                hash,
+                &mut interrupted,
+                bytes.len() as u64,
+                &budget
+            )
+            .is_err()
+        );
         assert!(!objects.join(hex::encode(hash)).exists());
         cancel.store(false, Ordering::Release);
         publish_restore_object(
@@ -3836,14 +4034,18 @@ mod tests {
                     // Wrapping identity is deliberately plaintext in keyring;
                     // all logical private rows and association indexes encrypt.
                     assert!(!bytes.windows(private_key.len()).any(|w| w == private_key));
-                    assert!(!bytes
-                        .windows(private_value.len())
-                        .any(|w| w == private_value));
-                    assert!(!path
-                        .file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .contains("CANARY"));
+                    assert!(
+                        !bytes
+                            .windows(private_value.len())
+                            .any(|w| w == private_value)
+                    );
+                    assert!(
+                        !path
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .contains("CANARY")
+                    );
                 }
             }
         }
@@ -3950,9 +4152,11 @@ mod tests {
         for index in &indexes {
             transaction.put_current(index, b"active").unwrap();
         }
-        assert!(transaction
-            .put_retained(indexes[0].as_bytes(), b"ambiguous-write")
-            .is_err());
+        assert!(
+            transaction
+                .put_retained(indexes[0].as_bytes(), b"ambiguous-write")
+                .is_err()
+        );
         transaction.commit().unwrap();
         let old_root = store.root.clone().unwrap();
         let old_first = retained_path(&root, &mut store, indexes[0].as_bytes());
@@ -4134,6 +4338,211 @@ mod tests {
             }
             assert!(selected.page(None, MAX_PAGE_ROWS + 1).is_err());
         }
+    }
+
+    #[test]
+    fn writer_teardown_releases_lease_while_unrelated_child_inherits_descriptor() {
+        use std::os::fd::AsRawFd;
+        let root = fixture();
+        let mut owner = create(&root);
+        let mut tx = owner.transaction().unwrap();
+        tx.put(&key(0), b"retained-history").unwrap();
+        tx.commit().unwrap();
+        let owner_file = &owner._lock.as_ref().unwrap().file;
+        let original = owner_file.metadata().unwrap();
+        eprintln!(
+            "LLWR_LOCK_DIAGNOSTIC stage=OWNER_ACQUIRED dev={} ino={}",
+            original.dev(),
+            original.ino()
+        );
+        let (mut child, child_pid) = inherited_child_gate(
+            owner_file.as_raw_fd(),
+            (original.dev(), original.ino()),
+            false,
+        );
+        let child_generation = process_generation(child_pid);
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(root.join("keyring/writer.lock"))
+            .unwrap();
+        let identity = contender.metadata().unwrap();
+        assert_eq!(
+            (original.dev(), original.ino()),
+            (identity.dev(), identity.ino())
+        );
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        assert!(matches!(
+            IndexedStore::open(&root.join("wallet"), &root.join("keyring"), [7; 32]),
+            Err(WalletError::Busy)
+        ));
+        assert!(
+            owner.read(&key(0)).unwrap().unwrap().as_slice() == b"retained-history",
+            "ACTIVE_OWNER_HISTORY_MATCH"
+        );
+        owner.fail_once(Failpoint::ObjectWrite);
+        let mut tx = owner.transaction().unwrap();
+        assert!(tx.put(&key(1), b"unselected-candidate").is_err());
+        drop(tx);
+        assert!(matches!(
+            owner.read(&key(0)),
+            Err(WalletError::PersistenceUncertain)
+        ));
+        eprintln!(
+            "LLWR_LOCK_DIAGNOSTIC stage=OWNER_POISONED category=PERSISTENCE_UNCERTAIN dev={} ino={}",
+            original.dev(),
+            original.ino()
+        );
+        drop(owner);
+        eprintln!(
+            "LLWR_LOCK_DIAGNOSTIC stage=OWNER_DROPPED dev={} ino={}",
+            original.dev(),
+            original.ino()
+        );
+        // This is the same open path as bounded_payload's reopen helper. The
+        // child remains behind the barrier, never reading or writing the store.
+        let reopened = IndexedStore::open(&root.join("wallet"), &root.join("keyring"), [7; 32]);
+        let classification = match &reopened {
+            Ok(_) => "OK",
+            Err(WalletError::Busy) => "BUSY",
+            Err(_) => "OTHER_SAFE_ERROR",
+        };
+        if reopened.is_err() {
+            let (category, raw_errno) = match contender.try_lock() {
+                Err(std::fs::TryLockError::WouldBlock) => ("WOULD_BLOCK", "UNAVAILABLE".to_owned()),
+                Err(std::fs::TryLockError::Error(error)) => (
+                    "IO_ERROR",
+                    error
+                        .raw_os_error()
+                        .map(|errno| errno.to_string())
+                        .unwrap_or_else(|| "UNAVAILABLE".to_owned()),
+                ),
+                Ok(()) => {
+                    contender.unlock().unwrap();
+                    ("OK", "UNAVAILABLE".to_owned())
+                }
+            };
+            eprintln!(
+                "LLWR_LOCK_DIAGNOSTIC stage=STD_MATCHING_PROBE category={category} raw_errno={raw_errno} dev={} ino={}",
+                identity.dev(),
+                identity.ino()
+            );
+            let result =
+                unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            let errno = if result == -1 {
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+            } else {
+                0
+            };
+            eprintln!(
+                "LLWR_LOCK_DIAGNOSTIC stage=AFTER_OWNER_DROP category={classification} matching_probe_errno={errno} dev={} ino={} identified_inherited_handles=1",
+                identity.dev(),
+                identity.ino()
+            );
+            if result == 0 {
+                contender.unlock().unwrap();
+            }
+        } else {
+            eprintln!(
+                "LLWR_LOCK_DIAGNOSTIC stage=AFTER_OWNER_DROP category=OK dev={} ino={} identified_inherited_handles=1",
+                identity.dev(),
+                identity.ino()
+            );
+        }
+        assert!(child.finish(), "OWNED_CHILD_REAP");
+        eprintln!(
+            "LLWR_LOCK_DIAGNOSTIC stage=CHILD_RELEASED_REAPED child_pid={child_pid} child_generation={child_generation} reaped=1"
+        );
+        let mut reopened = reopened.expect("LOGICAL_OWNER_TEARDOWN_MUST_RELEASE_WRITER");
+        assert!(
+            reopened.read(&key(0)).unwrap().unwrap().as_slice() == b"retained-history",
+            "REOPENED_HISTORY_MATCH"
+        );
+        assert!(matches!(
+            IndexedStore::open(&root.join("wallet"), &root.join("keyring"), [7; 32]),
+            Err(WalletError::Busy)
+        ));
+        drop(reopened);
+        let mut later = reopen(&root);
+        assert!(
+            later.read(&key(0)).unwrap().unwrap().as_slice() == b"retained-history",
+            "LATER_HISTORY_MATCH"
+        );
+        assert!(
+            later.read(&key(1)).unwrap().is_none(),
+            "FAILED_WRITE_NOT_SELECTED"
+        );
+    }
+
+    #[test]
+    fn inherited_nonowner_guard_drop_preserves_active_writer() {
+        use std::os::fd::AsRawFd;
+        let root = fixture();
+        let mut owner = create(&root);
+        let mut tx = owner.transaction().unwrap();
+        tx.put(&key(0), b"retained-history").unwrap();
+        tx.commit().unwrap();
+        let owner_file = &owner._lock.as_ref().unwrap().file;
+        let identity = owner_file.metadata().unwrap();
+        let (mut child, _) = inherited_child_gate(
+            owner_file.as_raw_fd(),
+            (identity.dev(), identity.ino()),
+            true,
+        );
+        assert!(child.finish(), "NONOWNER_CHILD_REAP");
+        assert!(
+            matches!(
+                IndexedStore::open(&root.join("wallet"), &root.join("keyring"), [7; 32]),
+                Err(WalletError::Busy)
+            ),
+            "NONOWNER_MUST_NOT_UNLOCK_ACTIVE_PARENT"
+        );
+        assert!(
+            owner.read(&key(0)).unwrap().unwrap().as_slice() == b"retained-history",
+            "NONOWNER_PARENT_HISTORY_MATCH"
+        );
+        drop(owner);
+        let mut later = reopen(&root);
+        assert!(
+            later.read(&key(0)).unwrap().unwrap().as_slice() == b"retained-history",
+            "NONOWNER_LATER_HISTORY_MATCH"
+        );
+    }
+
+    #[test]
+    fn injected_writer_lock_io_errors_are_not_contention() {
+        // These are injected classification cases, not observed OS failures.
+        for errno in [libc::ENOLCK, libc::EIO, libc::EINTR, libc::EBADF] {
+            assert!(
+                matches!(
+                    writer_lock_error(std::fs::TryLockError::Error(
+                        std::io::Error::from_raw_os_error(errno)
+                    )),
+                    WalletError::Io
+                ),
+                "INJECTED_IO_ERROR_CLASSIFICATION"
+            );
+        }
+        assert!(
+            matches!(
+                writer_lock_error(std::fs::TryLockError::Error(std::io::Error::from(
+                    std::io::ErrorKind::Unsupported
+                ))),
+                WalletError::Io
+            ),
+            "INJECTED_UNSUPPORTED_CLASSIFICATION"
+        );
+        assert!(
+            matches!(
+                writer_lock_error(std::fs::TryLockError::WouldBlock),
+                WalletError::Busy
+            ),
+            "CONTENTION_CLASSIFICATION"
+        );
     }
 
     #[test]
