@@ -105,12 +105,16 @@ fn run() -> Result<()> {
     let roster: Roster =
         serde_json::from_slice(&bytes).map_err(|_| "CHILD_FIXTURE_ROSTER_CODEC")?;
     need(
-        roster.schema == "cec-llwr-native-roster-v1"
-            && roster.fixture_only
+        matches!(
+            roster.schema.as_str(),
+            "cec-llwr-native-roster-v1" | "cec-llwr-native-roster-t13-v1"
+        ) && roster.fixture_only
             && roster.equal_power == 10
             && roster.public_keys_hex.len() == 4,
         "CHILD_FIXTURE_ROSTER",
     )?;
+    let t13 = roster.schema == "cec-llwr-native-roster-t13-v1";
+    let mut cec_fixture_keys = Zeroizing::new(Vec::new());
     let mut seen = BTreeSet::new();
     let mut members = Vec::new();
     for native in roster.public_keys_hex {
@@ -119,7 +123,11 @@ fn run() -> Result<()> {
             key.len() == 32 && hex::encode(&key) == native && seen.insert(key),
             "CHILD_FIXTURE_ROSTER_KEY",
         )?;
-        let cec = SigningKey::from_bytes(&*seed()?);
+        let key_seed = seed()?;
+        let cec = SigningKey::from_bytes(&key_seed);
+        if t13 {
+            cec_fixture_keys.extend_from_slice(&key_seed[..]);
+        }
         let mut transport = seed()?;
         let peer = Keypair::ed25519_from_bytes(&mut transport[..])
             .map_err(|_| "CHILD_FIXTURE_PEER")?
@@ -155,8 +163,13 @@ fn run() -> Result<()> {
     let address = wallet.receiver().map_err(|_| "CHILD_FIXTURE_RECEIVER")?;
     let owned =
         decode_address(&address, &descriptor.network_id()).map_err(|_| "CHILD_FIXTURE_RECEIVER")?;
-    let generated = generate_genesis(&crypto, &descriptor, &[PaymentOutput::new(owned, 101)])
-        .map_err(|_| "CHILD_FIXTURE_GENESIS")?;
+    let outputs = if t13 {
+        vec![PaymentOutput::new(owned, 60), PaymentOutput::new(owned, 40)]
+    } else {
+        vec![PaymentOutput::new(owned, 101)]
+    };
+    let generated =
+        generate_genesis(&crypto, &descriptor, &outputs).map_err(|_| "CHILD_FIXTURE_GENESIS")?;
     let mut ledger = Ledger::initialize(
         &crypto,
         &descriptor_bytes,
@@ -180,6 +193,27 @@ fn run() -> Result<()> {
         &app.encode().map_err(|_| "CHILD_FIXTURE_APP_STATE")?,
     )?;
     write(&out.join("receiver-address.private"), address.as_bytes())?;
+    if t13 {
+        write(
+            &out.join("cec-fixture-signing-keys.private"),
+            &cec_fixture_keys,
+        )?;
+        let sink_key =
+            cec_crypto::SpendingKey::from_zip32_seed(&seed()?[..], 1, zip32::AccountId::ZERO)
+                .map_err(|_| "T13_SINK_KEY")?;
+        let sink_view = cec_crypto::FullViewingKey::from(&sink_key);
+        write(&out.join("t13-sink-fvk.private"), &sink_view.to_bytes())?;
+        let sink = sink_view.address_at(
+            zip32::DiversifierIndex::from(0u32),
+            orchard::keys::Scope::External,
+        );
+        let sink_address = cec_wallet::address::encode_address(&descriptor.network_id(), &sink)
+            .map_err(|_| "T13_SINK_ADDRESS")?;
+        write(
+            &out.join("t13-sink-address.private"),
+            sink_address.as_bytes(),
+        )?;
+    }
     let mut schedule = Vec::new();
     for height in 1..=3 {
         let before = ledger.state_hash();
@@ -200,7 +234,7 @@ fn run() -> Result<()> {
     }
     need(
         ledger.height() == 3
-            && ledger.issued() == 101
+            && ledger.issued() == if t13 { 100 } else { 101 }
             && ledger.burned() == 0
             && ledger.applied().is_empty(),
         "CHILD_FIXTURE_SUPPLY",

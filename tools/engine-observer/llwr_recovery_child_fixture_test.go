@@ -3,8 +3,10 @@ package main
 // A three-height component fixture uses fresh keys held in memory. It starts no
 // validators and independently requires production native/CEC replay afterward.
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -44,7 +46,12 @@ func TestLLWRBuildRecoveryChildFixture(t *testing.T) {
 	for i, v := range validators {
 		public[i] = hex.EncodeToString(v.PubKey.Bytes())
 	}
-	rosterRaw, err := json.Marshal(map[string]interface{}{"schema": "cec-llwr-native-roster-v1",
+	t13 := os.Getenv("CEC_LLWR_CHILD_FIXTURE_T13") == "1"
+	schema := "cec-llwr-native-roster-v1"
+	if t13 {
+		schema = "cec-llwr-native-roster-t13-v1"
+	}
+	rosterRaw, err := json.Marshal(map[string]interface{}{"schema": schema,
 		"public_keys_hex": public, "equal_power": 10, "fixture_only": true})
 	if err != nil || llwrWrite(filepath.Join(directory, "native-roster.json"), rosterRaw) != nil {
 		t.Fatal("CHILD_FIXTURE_ROSTER")
@@ -115,4 +122,66 @@ func TestLLWRBuildRecoveryChildFixture(t *testing.T) {
 	if err != nil || llwrWrite(filepath.Join(directory, "manifest.json"), manifestRaw) != nil {
 		t.Fatal("CHILD_FIXTURE_MANIFEST")
 	}
+	if t13 {
+		if llwrWrite(filepath.Join(directory, "t13-initial-ready"), []byte("T13_INITIAL_AUTHENTICATED_FIXTURE_READY")) != nil {
+			t.Fatal("T13_READY")
+		}
+		limit := time.Now().Add(900 * time.Second)
+		for height := int64(4); height <= 9; height++ {
+			request := filepath.Join(directory, fmt.Sprintf("t13-schedule-%d.jsonl", height))
+			for {
+				if _, err := os.Stat(request); err == nil {
+					break
+				}
+				if time.Now().After(limit) {
+					t.Fatal("T13_SIGNING_DEADLINE")
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			extension, err := llwrReadSchedule(request, initial, height, false)
+			if err != nil {
+				t.Fatal("T13_SIGNING_SCHEDULE")
+			}
+			for i := range rows {
+				a, _ := json.Marshal(rows[i])
+				b, _ := json.Marshal(extension[i])
+				if !bytes.Equal(a, b) {
+					t.Fatal("T13_CHANGED_SIGNED_PREFIX")
+				}
+			}
+			stage := filepath.Join(directory, fmt.Sprintf("t13-signed-%d", height))
+			if os.Mkdir(stage, 0700) != nil {
+				t.Fatal("T13_FRESH_SIGNED_STAGE")
+			}
+			if _, err := llwrBuildBlocks(genesis, roster, keys, extension, stage); err != nil {
+				t.Fatal(err)
+			}
+			files, err := os.ReadDir(stage)
+			if err != nil {
+				t.Fatal("T13_SIGNED_STAGE")
+			}
+			for _, file := range files {
+				raw, err := llwrRead(filepath.Join(stage, file.Name()), maxFileBytes)
+				if err != nil {
+					t.Fatal("T13_SIGNED_BLOCK")
+				}
+				target := filepath.Join(blocks, file.Name())
+				old, err := os.ReadFile(target)
+				if err == nil {
+					if !bytes.Equal(old, raw) {
+						t.Fatal("T13_SIGNED_PREFIX_BYTES_CHANGED")
+					}
+					continue
+				}
+				if !os.IsNotExist(err) || llwrWrite(target, raw) != nil {
+					t.Fatal("T13_SIGNED_SUFFIX")
+				}
+			}
+			rows = extension
+			if llwrWrite(filepath.Join(directory, fmt.Sprintf("t13-ready-%d", height)), []byte("T13_AUTHENTICATED_OFFLINE_SUFFIX_READY")) != nil {
+				t.Fatal("T13_SUFFIX_READY")
+			}
+		}
+	}
+
 }

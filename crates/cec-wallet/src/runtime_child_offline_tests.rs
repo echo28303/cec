@@ -231,7 +231,7 @@ impl Plan {
         need(
             p.schema == "cec-llwr-child-component-plan-v1"
                 && p.height == 3
-                && p.expected_sender_atomic == 101
+                && matches!(p.expected_sender_atomic, 100 | 101)
                 && p.fee_atomic == 1,
             "COMPONENT_SCOPE",
         );
@@ -451,6 +451,11 @@ fn compare(p: &Plan, g: &ApplicationGenesis) {
             && l.descriptor().recovery_v2_enabled(),
         "CHILD_FULL_PLAN_BINDING",
     );
+    compare_authenticated_prefix(p, g, &full);
+}
+/// Shared read-only oracle after a real independently authenticated full replay.
+fn compare_authenticated_prefix(p: &Plan, g: &ApplicationGenesis, full: &VerifiedReplay) {
+    let l = full.ledger();
     let before = p.selected();
     let mut s = p.store(g);
     let public_record_hash = checked(
@@ -2839,3 +2844,6 @@ fn authenticated_offline_child_process() {
     }
     panic!("COMPONENT_REAL_CRASH_BOUNDARY_NOT_REACHED");
 }
+
+#[path = "runtime_t13_survivor_offline_tests.rs"]
+mod t13_survivor;
