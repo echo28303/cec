@@ -4,6 +4,7 @@ use cec_abci::genesis::EngineAppState;
 use cec_core::cj;
 use cec_crypto::{NativeCrypto, PaymentOutput, ProfileArtifacts};
 use cec_ledger::{generate_genesis, Ledger, NetworkDescriptor, RECOVERY_V2_CONTRACT};
+use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig};
 use cec_wallet::{address::decode_address, Wallet};
 use ed25519_dalek::SigningKey;
 use libp2p_identity::Keypair;
@@ -107,13 +108,17 @@ fn run() -> Result<()> {
     need(
         matches!(
             roster.schema.as_str(),
-            "cec-llwr-native-roster-v1" | "cec-llwr-native-roster-t13-v1"
+            "cec-llwr-native-roster-v1"
+                | "cec-llwr-native-roster-t13-v1"
+                | "cec-llwr-native-roster-t13-ordinary-v1"
         ) && roster.fixture_only
             && roster.equal_power == 10
             && roster.public_keys_hex.len() == 4,
         "CHILD_FIXTURE_ROSTER",
     )?;
-    let t13 = roster.schema == "cec-llwr-native-roster-t13-v1";
+    let ordinary = roster.schema == "cec-llwr-native-roster-t13-ordinary-v1";
+    let t13 = ordinary || roster.schema == "cec-llwr-native-roster-t13-v1";
+    let mut identities = Vec::new();
     let mut cec_fixture_keys = Zeroizing::new(Vec::new());
     let mut seen = BTreeSet::new();
     let mut members = Vec::new();
@@ -125,19 +130,28 @@ fn run() -> Result<()> {
         )?;
         let key_seed = seed()?;
         let cec = SigningKey::from_bytes(&key_seed);
-        if t13 {
-            cec_fixture_keys.extend_from_slice(&key_seed[..]);
-        }
+        let cec_public = if ordinary {
+            let identity = ProvisionedIdentity::provision(
+                &out.join(format!("ordinary-identity-{}", identities.len())),
+            )
+            .map_err(|_| "T13_FRESH_SIGNING_IDENTITY")?;
+            let public = identity.public_key();
+            identities.push(identity);
+            public
+        } else {
+            if t13 {
+                cec_fixture_keys.extend_from_slice(&key_seed[..]);
+            }
+            cec.verifying_key().to_bytes()
+        };
         let mut transport = seed()?;
         let peer = Keypair::ed25519_from_bytes(&mut transport[..])
             .map_err(|_| "CHILD_FIXTURE_PEER")?
             .public()
             .to_peer_id()
             .to_string();
-        members.push(
-            json!({"cec_public_key_hex":hex::encode(cec.verifying_key().to_bytes()),
-            "comet_public_key_hex":native,"transport_peer_id":peer}),
-        );
+        members.push(json!({"cec_public_key_hex":hex::encode(cec_public),
+            "comet_public_key_hex":native,"transport_peer_id":peer}));
     }
     let descriptor_bytes = cj::encode(&json!({"schema_version":"cec-network-descriptor-v2",
         "protocol_version":0,"epoch":0,"recovery_contract":RECOVERY_V2_CONTRACT,
@@ -177,6 +191,22 @@ fn run() -> Result<()> {
         &generated.bundles,
     )
     .map_err(|_| "CHILD_FIXTURE_GENESIS")?;
+    let writers = identities
+        .into_iter()
+        .enumerate()
+        .map(|(i, identity)| {
+            DurableWriter::create(
+                WriterConfig {
+                    database: out.join(format!("ordinary-writer-{i}")),
+                    identity: out.join(format!("ordinary-identity-{i}")),
+                },
+                identity,
+                ledger.clone(),
+                ProfileArtifacts::embedded(),
+            )
+            .map_err(|_| "T13_FRESH_DURABLE_WRITER")
+        })
+        .collect::<Result<Vec<_>>>()?;
     let initial = ledger.state_hash();
     let app = EngineAppState {
         network_descriptor: descriptor_bytes,
@@ -194,10 +224,12 @@ fn run() -> Result<()> {
     )?;
     write(&out.join("receiver-address.private"), address.as_bytes())?;
     if t13 {
-        write(
-            &out.join("cec-fixture-signing-keys.private"),
-            &cec_fixture_keys,
-        )?;
+        if !ordinary {
+            write(
+                &out.join("cec-fixture-signing-keys.private"),
+                &cec_fixture_keys,
+            )?;
+        }
         let sink_key =
             cec_crypto::SpendingKey::from_zip32_seed(&seed()?[..], 1, zip32::AccountId::ZERO)
                 .map_err(|_| "T13_SINK_KEY")?;
@@ -220,6 +252,14 @@ fn run() -> Result<()> {
         let block = ledger
             .prepare(&crypto, height, &[])
             .map_err(|_| "CHILD_FIXTURE_CHECKPOINT")?;
+        for writer in &writers {
+            let record = writer
+                .prepare_checkpoint(height, &[], [height as u8; 32])
+                .map_err(|_| "T13_WRITER_EMPTY_STAGE")?;
+            writer
+                .commit_checkpoint(height, record.input_hash)
+                .map_err(|_| "T13_WRITER_EMPTY_COMMIT")?;
+        }
         ledger
             .activate(&block)
             .map_err(|_| "CHILD_FIXTURE_ACTIVATION")?;

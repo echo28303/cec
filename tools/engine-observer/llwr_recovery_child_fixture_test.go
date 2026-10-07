@@ -46,10 +46,14 @@ func TestLLWRBuildRecoveryChildFixture(t *testing.T) {
 	for i, v := range validators {
 		public[i] = hex.EncodeToString(v.PubKey.Bytes())
 	}
-	t13 := os.Getenv("CEC_LLWR_CHILD_FIXTURE_T13") == "1"
+	ordinary := os.Getenv("CEC_LLWR_CHILD_FIXTURE_T13_ORDINARY") == "1"
+	t13 := ordinary || os.Getenv("CEC_LLWR_CHILD_FIXTURE_T13") == "1"
 	schema := "cec-llwr-native-roster-v1"
 	if t13 {
 		schema = "cec-llwr-native-roster-t13-v1"
+	}
+	if ordinary {
+		schema = "cec-llwr-native-roster-t13-ordinary-v1"
 	}
 	rosterRaw, err := json.Marshal(map[string]interface{}{"schema": schema,
 		"public_keys_hex": public, "equal_power": 10, "fixture_only": true})
@@ -127,7 +131,11 @@ func TestLLWRBuildRecoveryChildFixture(t *testing.T) {
 			t.Fatal("T13_READY")
 		}
 		limit := time.Now().Add(900 * time.Second)
-		for height := int64(4); height <= 9; height++ {
+		lastHeight := int64(9)
+		if ordinary {
+			lastHeight = 6
+		}
+		for height := int64(4); height <= lastHeight; height++ {
 			request := filepath.Join(directory, fmt.Sprintf("t13-schedule-%d.jsonl", height))
 			for {
 				if _, err := os.Stat(request); err == nil {

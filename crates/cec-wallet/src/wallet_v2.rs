@@ -612,7 +612,10 @@ impl WalletV2 {
                 contradiction = true;
             }
         }
-        if contradiction && !view.network_descriptor().recovery_enabled() {
+        if contradiction
+            && !(view.network_descriptor().recovery_enabled()
+                || view.network_descriptor().recovery_v2_enabled())
+        {
             return Err(WalletError::Receipt);
         }
         let fvk = FullViewingKey::from(&self.spending_key()?);

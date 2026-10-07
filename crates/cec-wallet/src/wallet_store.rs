@@ -651,6 +651,22 @@ impl WalletStore {
     ) {
         self.final_operation_failure = Some((intent, point, source_head_receipt));
     }
+    /// Reuse the exact final-selection crash seam for a checked receipt batch.
+    /// The real receipt verifier and blob staging run before this hook fires.
+    #[cfg(test)]
+    pub(crate) fn fail_next_receipt_selection(
+        &mut self,
+        tx: Id,
+        point: indexed_store::Failpoint,
+        source_head_receipt: std::fs::File,
+    ) -> Result<()> {
+        self.ensure_committed()?;
+        if self.final_operation_failure.is_some() || self.receipt(&tx)?.is_some() {
+            return Err(WalletError::Artifact);
+        }
+        self.final_operation_failure = Some((tx, point, Some(source_head_receipt)));
+        Ok(())
+    }
     pub(crate) fn stage_legacy(
         mut engine: IndexedStore,
         source: &crate::migration_v2::LegacySource,
@@ -2312,6 +2328,8 @@ impl WalletStore {
             return Ok(false);
         }
         let blob = self.stage_blob(&mut std::io::Cursor::new(bytes), bytes.len() as u64)?;
+        #[cfg(test)]
+        let staged_blob_for_crash = blob.clone();
         let mut batch = self.batch();
         let sequence = batch
             .metadata
@@ -2347,6 +2365,27 @@ impl WalletStore {
         }
         for note in notes {
             self.stage_note(&mut batch, note)?;
+        }
+        #[cfg(test)]
+        if self
+            .final_operation_failure
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == tx)
+        {
+            let (_, point, receipt) = self.final_operation_failure.take().unwrap();
+            if let Some(mut receipt) = receipt {
+                let source_head = self
+                    .engine
+                    .joint_head()?
+                    .selected_head_bytes()
+                    .map_err(|_| WalletError::Artifact)?;
+                let captured = serde_json::json!({"source_head":source_head,"staged_blob":staged_blob_for_crash});
+                receipt
+                    .write_all(&encode(&captured)?)
+                    .map_err(|_| WalletError::Io)?;
+                receipt.sync_all().map_err(|_| WalletError::Io)?;
+            }
+            self.engine.fail_once(point);
         }
         self.commit(batch)?;
         Ok(true)

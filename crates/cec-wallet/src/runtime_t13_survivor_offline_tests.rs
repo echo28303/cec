@@ -421,11 +421,14 @@ fn validate_full(
     compare_authenticated_prefix(p, g, &replay);
     validate_intents(p, g, fvk, s, authorized);
     validate_runtime(p, g, s, authorized);
-    validate_census(s, l, authorized);
+    validate_census(p, s, l, authorized);
+    ordinary_finality::validate_receipts(p, g, s, l, authorized);
     let initial = saved_snapshot(p, "private-initial-authority");
     validate_blob_closure(s, &initial, authorized);
-    let expected = expected_notes(&replay, fvk);
+    let mut expected = expected_notes(&replay, fvk);
+    ordinary_finality::add_receipt_notes(p, g, fvk, l, &mut expected);
     validate_events(
+        p,
         s,
         &initial,
         l,
@@ -433,6 +436,7 @@ fn validate_full(
         &expected.keys().copied().collect::<Vec<_>>(),
     );
     validate_accounting(
+        p,
         s,
         &saved_snapshot(p, "private-initial-authority"),
         h,
@@ -479,11 +483,16 @@ fn validate_full(
         );
         let key = [row_key(b"p/note/", &n.origin), vec![n.action as u8]].concat();
         need(
-            s.rows.get(&key) == Some(row(s, b"p/index/note/", nf))
+            s.rows.get(&key)
+                == Some(&ordinary_finality::retained_note(
+                    p,
+                    row(s, b"p/index/note/", nf),
+                    &authorized[0].0,
+                ))
                 && row(s, b"p/note-nullifier/", nf) == &json!((n.origin, n.action as u8)),
             "T13_FULL_RETAINED_REVERSE_NOTES",
         );
-        let position = n.position.unwrap();
+        let Some(position) = n.position else { continue };
         let witness = checked(l.tree().witness(position), "T13_FULL_WITNESS");
         need(
             witness
@@ -681,7 +690,8 @@ fn validate_full(
             v.spend(&nf).unwrap() == l.spends().get(&nf).copied(),
             "T13_FULL_INCREMENTAL_SPENT",
         );
-        let path = v.witness(n.position.unwrap()).unwrap();
+        let Some(position) = n.position else { continue };
+        let path = v.witness(position).unwrap();
         need(
             path.root(ExtractedNoteCommitment::from(n.note.commitment()))
                 .to_bytes()
@@ -1175,6 +1185,7 @@ fn settle_runtime(p: &Plan, _g: &ApplicationGenesis) {
 }
 
 fn validate_accounting(
+    p: &Plan,
     s: &Snapshot,
     initial: &Snapshot,
     h: u64,
@@ -1195,11 +1206,12 @@ fn validate_accounting(
     }
     let mut counter: [u8; 11] =
         serde_json::from_value(initial.metadata["next_change"].clone()).unwrap();
-    for _ in 0..children {
+    for _ in 0..children + usize::from(ordinary_finality::selected(p)) {
         counter = increment(counter);
     }
     need(
-        s.metadata["next_change"] == json!(counter) && s.metadata["receipt_count"] == 0,
+        s.metadata["next_change"] == json!(counter)
+            && s.metadata["receipt_count"] == json!(usize::from(ordinary_finality::known(p))),
         "T13_FULL_COUNTER_FEE_RESERVATION",
     );
     let mut totals = [0u64; 4];
@@ -1217,7 +1229,15 @@ fn validate_accounting(
         let id = owner[tx];
         let birth = row(s, b"p/credit-assignment/", &id);
         let active = s.rows.contains_key(&row_key(b"p/index/active/", tx));
-        let done = if active { 1 } else { 15 };
+        let done = if active {
+            if ordinary_finality::known(p) && *tx == authorized[0].0 {
+                3
+            } else {
+                1
+            }
+        } else {
+            15
+        };
         need(
             birth["id"] == json!(id)
                 && birth["done"] == 0
@@ -1404,10 +1424,22 @@ fn validate_accounting(
         );
     }
     let invalidations = usize::from(h >= 5) + usize::from(h >= 9);
-    let state_events =
-        usize::from(h >= 5) + 2 * usize::from(h >= 7) + usize::from(h >= 8) + usize::from(h >= 9);
+    let state_events = if ordinary_finality::selected(p) {
+        usize::from(h >= 5)
+    } else {
+        usize::from(h >= 5) + 2 * usize::from(h >= 7) + usize::from(h >= 8) + usize::from(h >= 9)
+    };
+    let receipts = usize::from(ordinary_finality::known(p));
     let note_count = rows(s, b"p/index/note/").count();
-    let event_count = note_count + 3 * authorized.len() + children + invalidations + state_events;
+    let updated_receipt_notes = usize::from(ordinary_finality::selected(p) && h >= 5);
+    let event_count = note_count
+        + 3 * authorized.len()
+        + children
+        + usize::from(ordinary_finality::selected(p))
+        + invalidations
+        + state_events
+        + receipts
+        + updated_receipt_notes;
     need(
         s.metadata["event_count"] == json!(event_count)
             && rows(s, b"p/event/").count() == event_count,
@@ -1425,13 +1457,19 @@ fn validate_accounting(
             .or_default() += 1;
     }
     let mut expected = BTreeMap::from([
-        ("Note".to_string(), note_count),
+        ("Note".to_string(), note_count + updated_receipt_notes),
         ("Intent".into(), authorized.len()),
         ("Operation".into(), authorized.len()),
         ("IntentProved".into(), authorized.len()),
     ]);
     if children > 0 {
-        expected.insert("Counter".into(), children);
+        expected.insert(
+            "Counter".into(),
+            children + usize::from(ordinary_finality::selected(p)),
+        );
+    }
+    if receipts > 0 {
+        expected.insert("Receipt".into(), receipts);
     }
     if invalidations > 0 {
         expected.insert("Invalidation".into(), invalidations);
@@ -1703,7 +1741,16 @@ fn validate_intents(
         } else {
             sink_address
         };
-        let amount = [99, 99, 39, 38, 37, 37][index];
+        let change = usize::from(ordinary_finality::selected(p) && index == 0);
+        let used_change = counter;
+        if change != 0 {
+            counter = increment(counter);
+        }
+        let amount = if change != 0 {
+            98
+        } else {
+            [99, 99, 39, 38, 37, 37][index]
+        };
         need(
             intent["id"] == json!(id)
                 && intent["original"] == json!(parent)
@@ -1712,8 +1759,13 @@ fn validate_intents(
                 && intent["inputs"] == json!(real)
                 && intent["receiver"] == json!(receiver.to_raw_address_bytes().as_slice())
                 && intent["amount"] == amount
-                && intent["change"] == 0
-                && intent["change_index"].is_null(),
+                && intent["change"] == json!(change)
+                && intent["change_index"]
+                    == if change != 0 {
+                        json!(used_change)
+                    } else {
+                        json!(null)
+                    },
             "T13_FULL_PRIVATE_INTENT_SEMANTICS",
         );
         let notes = expected_notes(&full, fvk);
@@ -1738,7 +1790,10 @@ fn validate_intents(
                 "T13_FULL_RETAINED_WITNESS_BYTES",
             );
         }
-        need(value == amount + 1, "T13_FULL_INTENT_FEE_CONSERVATION");
+        need(
+            value == amount + change as u64 + 1,
+            "T13_FULL_INTENT_FEE_CONSERVATION",
+        );
         let payment = g
             .crypto()
             .verify_payment(bytes, &l.payment_context(), l.accepted_roots())
@@ -1773,6 +1828,7 @@ fn validate_intents(
 }
 
 fn validate_census(
+    p: &Plan,
     s: &Snapshot,
     l: &Ledger,
     authorized: &[(Id, Option<Id>, Vec<Id>, Zeroizing<Vec<u8>>)],
@@ -1822,10 +1878,16 @@ fn validate_census(
         (b"p/index/terminal-prepared/", 0),
         (b"p/terminal-prepared-child/", 0),
         (b"p/index/terminal-prepared-child/", 0),
-        (b"p/index/receipt-final/", 0),
-        (b"p/receipt/", 0),
-        (b"p/receipt-seq/", 0),
-        (b"p/receipt-scope/", 0),
+        (
+            b"p/index/receipt-final/",
+            2 * usize::from(ordinary_finality::known(p)),
+        ),
+        (b"p/receipt/", usize::from(ordinary_finality::known(p))),
+        (b"p/receipt-seq/", usize::from(ordinary_finality::known(p))),
+        (
+            b"p/receipt-scope/",
+            2 * usize::from(ordinary_finality::known(p)),
+        ),
         (b"p/receiver-command/", 0),
         (b"p/index/public-payment/", l.committed_payments().len()),
         (b"p/index/lock/", rows(s, b"p/index/lock/").count()),
@@ -1836,7 +1898,7 @@ fn validate_census(
             "T13_COMPLETE_FAMILY_CENSUS",
         );
     }
-    let allowed: [&[u8]; 49] = [
+    let allowed: [&[u8]; 50] = [
         b"p/blob/",
         b"p/chunk/",
         b"p/candidate/",
@@ -1880,6 +1942,7 @@ fn validate_census(
         b"p/index/invalidation/",
         b"p/index/terminal-conflict/",
         b"p/index/public-payment/",
+        b"p/index/receipt-final/",
         b"p/receipt/",
         b"p/receipt-seq/",
         b"p/receipt-scope/",
@@ -1898,6 +1961,7 @@ fn validate_census(
     for (nf, d) in rows(s, b"p/index/note/").map(|(_, d)| (value_id(&d["nullifier"]), d)) {
         let value = d["value"].as_u64().unwrap();
         let eligible = value > 0
+            && !d["position"].is_null()
             && !l.spends().contains_key(&nf)
             && !s.rows.contains_key(&row_key(b"p/index/lock/", &nf));
         let key = [
@@ -2008,6 +2072,9 @@ fn validate_blob_closure(
     for (tx, _, _, _) in authorized {
         references.push(row(s, b"p/op/", tx)["bytes"].clone());
     }
+    for (_, receipt) in rows(s, b"p/receipt/") {
+        references.push(receipt["bytes"].clone());
+    }
     let mut descriptors = BTreeMap::new();
     let mut chunks = BTreeSet::new();
     for reference in references {
@@ -2034,6 +2101,7 @@ fn validate_blob_closure(
 }
 
 fn validate_events(
+    p: &Plan,
     s: &Snapshot,
     initial: &Snapshot,
     l: &Ledger,
@@ -2045,6 +2113,12 @@ fn validate_events(
         serde_json::from_value(initial.metadata["next_change"].clone()).unwrap();
     for nf in expected_note_ids {
         expected.push(json!({"kind":"Note","data":{"nullifier":nf}}));
+        if ordinary_finality::selected(p)
+            && l.height() >= 5
+            && row(s, b"p/index/note/", nf)["origin"] == json!(authorized[0].0)
+        {
+            expected.push(json!({"kind":"Note","data":{"nullifier":nf}}));
+        }
     }
     for (tx, parent, _, _) in authorized {
         let intent = value_id(row(s, b"p/credit-owner/", tx));
@@ -2053,14 +2127,17 @@ fn validate_events(
             json!({"kind":"Operation","data":{"tx":tx,"original":parent}}),
             json!({"kind":"IntentProved","data":{"intent":intent,"tx":tx}}),
         ]);
-        if parent.is_some() {
+        if parent.is_some() || (ordinary_finality::selected(p) && *tx == authorized[0].0) {
             expected.push(json!({"kind":"Counter","data":{"internal":true,"used":counter}}));
             counter = increment(counter);
         }
     }
     let h = l.height();
+    if ordinary_finality::known(p) {
+        expected.push(json!({"kind":"Receipt","data":{"tx":authorized[0].0}}));
+    }
     if h >= 5 {
-        expected.push(json!({"kind":"State","data":{"tx":authorized[0].0,"state":"Conflicted"}}));
+        expected.push(json!({"kind":"State","data":{"tx":authorized[0].0,"state":if ordinary_finality::selected(p) { "Checkpointed" } else { "Conflicted" }}}));
         expected.push(json!({"kind":"Invalidation","data":{"child":authorized[1].0,"height":5}}));
     }
     if h >= 7 {
@@ -2095,7 +2172,16 @@ fn validate_events(
             .map(|(_, e)| e["sequence"].as_u64().unwrap())
             .collect::<Vec<_>>();
         need(
-            ids.len() == 1 && row(s, b"p/index/note-event/", &nf) == &json!(ids[0]),
+            ids.len()
+                == if ordinary_finality::selected(p)
+                    && l.height() >= 5
+                    && note["origin"] == json!(authorized[0].0)
+                {
+                    2
+                } else {
+                    1
+                }
+                && row(s, b"p/index/note-event/", &nf) == &json!(ids.last().unwrap()),
             "T13_FULL_NOTE_EVENT_POINTER",
         );
     }
@@ -2127,3 +2213,6 @@ fn validate_events(
         );
     }
 }
+
+#[path = "runtime_t13_ordinary_finality_offline_tests.rs"]
+mod ordinary_finality;

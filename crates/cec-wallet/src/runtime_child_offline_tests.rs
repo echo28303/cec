@@ -455,6 +455,14 @@ fn compare(p: &Plan, g: &ApplicationGenesis) {
 }
 /// Shared read-only oracle after a real independently authenticated full replay.
 fn compare_authenticated_prefix(p: &Plan, g: &ApplicationGenesis, full: &VerifiedReplay) {
+    compare_authenticated_prefix_with_guard(p, g, full, None)
+}
+fn compare_authenticated_prefix_with_guard(
+    p: &Plan,
+    g: &ApplicationGenesis,
+    full: &VerifiedReplay,
+    expected_guard: Option<Id>,
+) {
     let l = full.ledger();
     let before = p.selected();
     let mut s = p.store(g);
@@ -667,7 +675,8 @@ fn compare_authenticated_prefix(p: &Plan, g: &ApplicationGenesis, full: &Verifie
     let m = checked(s.metadata(), "CHILD_METADATA");
     need(
         !m.seed_only_guard
-            && !m.contradiction_guard
+            && m.contradiction_guard == expected_guard.is_some()
+            && m.contradiction == expected_guard
             && m.recovery_v2
             && m.private_floor == m.observed_floor
             && m.private_floor
@@ -1841,6 +1850,14 @@ fn spawn_child(
     mode: &str,
     transport: Option<std::net::SocketAddr>,
 ) -> (OwnedChild, File) {
+    spawn_selected_child(p, mode, transport, CHILD_TEST)
+}
+fn spawn_selected_child(
+    p: &Plan,
+    mode: &str,
+    transport: Option<std::net::SocketAddr>,
+    selector: &str,
+) -> (OwnedChild, File) {
     let mut fds = [-1; 2];
     need(
         unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0,
@@ -1851,7 +1868,7 @@ fn spawn_child(
     let fd = writer.as_raw_fd();
     let mut command = Command::new(&p.test_binary.path);
     command
-        .args(["--exact", CHILD_TEST, "--ignored", "--test-threads=1"])
+        .args(["--exact", selector, "--ignored", "--test-threads=1"])
         .env(MODE_ENV, mode)
         .env(RECEIPT_ENV, fd.to_string())
         .stdin(Stdio::null())
