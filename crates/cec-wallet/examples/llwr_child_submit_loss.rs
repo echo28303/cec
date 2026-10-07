@@ -12,7 +12,7 @@ use cec_wallet::{
         TypedRuntimeCommand,
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -222,7 +222,370 @@ struct Plan {
     phase_deadline_seconds: u64,
     command_inspection_schema: String,
     child_command_derivation: String,
+    #[serde(default)]
+    retained_setup: Option<RetainedSetup>,
 }
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pin {
+    path: PathBuf,
+    sha256: String,
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainedClientContext {
+    socket: PathBuf,
+    state: PathBuf,
+    identity: Pin,
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainedSetup {
+    prior_driver_plan: Pin,
+    prior_terminal_review: Pin,
+    sender_client: RetainedClientContext,
+    recipient_client: RetainedClientContext,
+    prepare_request: Pin,
+    sender_receive_request: Pin,
+    recipient_receive_request: Pin,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExistingClientContext {
+    schema: String,
+    socket_path_sha256_hex: String,
+    owner_uid: u32,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExistingRequest {
+    schema: String,
+    local_request_id: String,
+    socket_path_sha256_hex: String,
+    request_sha256_hex: String,
+    request: cec_wallet::runtime_ipc::RuntimeRequest,
+}
+struct CheckedRetainedSetup {
+    destination: Zeroizing<String>,
+    prepare_request_sha256: String,
+    association_sha256: String,
+}
+fn retained_directory(path: &Path) -> Result<()> {
+    canonical(path)?;
+    let info = checked(fs::symlink_metadata(path), "RETAINED_DIRECTORY_IO")?;
+    need(
+        info.is_dir()
+            && !info.file_type().is_symlink()
+            && info.uid() == unsafe { libc::geteuid() }
+            && info.mode() & 0o7777 == 0o700,
+        "RETAINED_OWNER700_DIRECTORY_REQUIRED",
+    )
+}
+fn retained_identity(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    left.is_file()
+        && right.is_file()
+        && left.dev() == right.dev()
+        && left.ino() == right.ino()
+        && left.uid() == right.uid()
+        && left.mode() == right.mode()
+        && left.nlink() == right.nlink()
+        && left.len() == right.len()
+        && left.mtime() == right.mtime()
+        && left.mtime_nsec() == right.mtime_nsec()
+        && left.ctime() == right.ctime()
+        && left.ctime_nsec() == right.ctime_nsec()
+}
+fn retained_file_metadata(file: &File, path: &Path, before: &std::fs::Metadata) -> Result<()> {
+    let after = checked(file.metadata(), "RETAINED_FD_IO")?;
+    let named = checked(fs::symlink_metadata(path), "RETAINED_NAMED_IO")?;
+    need(
+        after.is_file()
+            && after.uid() == unsafe { libc::geteuid() }
+            && after.mode() & 0o7777 == 0o600
+            && after.nlink() == 1
+            && retained_identity(before, &after)
+            && retained_identity(&after, &named),
+        "RETAINED_INPUT_METADATA_CHANGED",
+    )?;
+    canonical(path)
+}
+fn pinned_private(pin: &Pin, maximum: usize) -> Result<Zeroizing<Vec<u8>>> {
+    need(id(&pin.sha256, 64), "RETAINED_PIN_REQUIRED")?;
+    canonical(&pin.path)?;
+    // Dedicated retained-input reader only. One existing NOFOLLOW/nonblocking
+    // descriptor stays held through bounded bytes/hash and named identity checks.
+    let mut file = checked(
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&pin.path),
+        "RETAINED_FD_IO",
+    )?;
+    let before = checked(file.metadata(), "RETAINED_FD_IO")?;
+    need(
+        before.is_file()
+            && before.uid() == unsafe { libc::geteuid() }
+            && before.mode() & 0o7777 == 0o600
+            && before.nlink() == 1
+            && before.len() <= maximum as u64,
+        "RETAINED_OWNER600_SINGLE_FILE_REQUIRED",
+    )?;
+    retained_file_metadata(&file, &pin.path, &before)?;
+    let mut raw = Zeroizing::new(Vec::with_capacity(before.len() as usize));
+    let mut buffer = [0u8; 65536];
+    loop {
+        let limit = buffer
+            .len()
+            .min(maximum.saturating_add(1).saturating_sub(raw.len()));
+        need(limit > 0, "RETAINED_INPUT_BOUND")?;
+        let count = checked(file.read(&mut buffer[..limit]), "RETAINED_FD_IO")?;
+        if count == 0 {
+            break;
+        }
+        need(
+            raw.len().saturating_add(count) <= maximum
+                && raw.len().saturating_add(count) <= before.len() as usize,
+            "RETAINED_INPUT_CHANGED",
+        )?;
+        raw.extend_from_slice(&buffer[..count]);
+    }
+    need(
+        raw.len() as u64 == before.len() && hash(&raw) == pin.sha256,
+        "RETAINED_INPUT_CHANGED",
+    )?;
+    retained_file_metadata(&file, &pin.path, &before)?;
+    Ok(raw)
+}
+fn existing_context(context: &RetainedClientContext, directory: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    need(
+        context.state == directory.join("client")
+            && context.socket == directory.join("sock")
+            && context.identity.path == context.state.join("context.json"),
+        "ORIGINAL_CLIENT_CONTEXT_SCOPE",
+    )?;
+    retained_directory(directory)?;
+    retained_directory(&context.state)?;
+    // Recorded UID0 is bound to the original mapped-root namespace. Host
+    // --preflight-plan checks this DATA without opening a client; service
+    // separately requires the actual mapped UID before any new client opens.
+    // Never call RuntimeClient::open on an old context. Its missing-context
+    // creation path cannot run here, even if a pin or file is absent.
+    let raw = pinned_private(&context.identity, 4096)?;
+    let actual: ExistingClientContext =
+        checked(serde_json::from_slice(&raw), "RETAINED_CONTEXT_ENCODING")?;
+    retained_directory(directory)?;
+    retained_directory(&context.state)?;
+    need(
+        actual.schema == "cec-wallet-runtime-client-context-v1"
+            && actual.owner_uid == 0
+            && actual.socket_path_sha256_hex == hash(context.socket.as_os_str().as_bytes()),
+        "ORIGINAL_CLIENT_CONTEXT_BINDING",
+    )
+}
+fn existing_request(
+    context: &RetainedClientContext,
+    pin: &Pin,
+    command_id: &str,
+) -> Result<ExistingRequest> {
+    use std::os::unix::ffi::OsStrExt;
+    retained_directory(&context.state)?;
+    let raw = pinned_private(pin, 128 * 1024)?;
+    retained_directory(&context.state)?;
+    let record: ExistingRequest =
+        checked(serde_json::from_slice(&raw), "RETAINED_REQUEST_ENCODING")?;
+    let canonical_request = Zeroizing::new(checked(
+        serde_json::to_vec(&record.request),
+        "RETAINED_REQUEST_ENCODING",
+    )?);
+    checked(
+        cec_wallet::runtime_ipc::decode_request(&canonical_request),
+        "RETAINED_REQUEST_CODEC",
+    )?;
+    need(
+        record.schema == "cec-wallet-runtime-client-request-v1"
+            && id(&record.local_request_id, 32)
+            && pin.path
+                == context
+                    .state
+                    .join(format!("{}.request.json", record.local_request_id))
+            && record.socket_path_sha256_hex == hash(context.socket.as_os_str().as_bytes())
+            && record.request.schema == cec_wallet::runtime_ipc::SCHEMA
+            && record.request.command.command_id() == Some(command_id)
+            && record.request_sha256_hex == hash(&canonical_request),
+        "ORIGINAL_RETAINED_REQUEST_BINDING",
+    )?;
+    Ok(record)
+}
+// Match the production Association field order and serializer exactly. This
+// comparison binds DATA to the independently inspected durable association;
+// it neither constructs an intent nor verifies a monetary outcome.
+#[derive(Serialize)]
+struct PreparedAssociation<'a> {
+    schema: &'static str,
+    local_id: [u8; 16],
+    kind: &'static str,
+    address: Option<&'a str>,
+    amount: Option<u64>,
+    original: Option<[u8; 32]>,
+}
+fn prepared_association(command: &str, address: &str) -> Result<String> {
+    let local_id = checked(hex::decode(command), "RETAINED_ASSOCIATION_ID")?;
+    let value = PreparedAssociation {
+        schema: "cec-wallet-runtime-backend-v1",
+        local_id: checked(local_id.try_into(), "RETAINED_ASSOCIATION_ID")?,
+        kind: "prepare",
+        address: Some(address),
+        amount: Some(100),
+        original: None,
+    };
+    let raw = Zeroizing::new(checked(
+        serde_json::to_vec(&value),
+        "RETAINED_ASSOCIATION_ENCODING",
+    )?);
+    let mut digest = Sha256::new();
+    digest.update(b"CEC-WALLET-RUNTIME-ASSOCIATION-v1\0");
+    digest.update(&*raw);
+    Ok(hex::encode(digest.finalize()))
+}
+fn retained_setup_inputs(plan: &Plan) -> Result<Option<CheckedRetainedSetup>> {
+    let Some(setup) = &plan.retained_setup else {
+        return Ok(None);
+    };
+    let raw = pinned_private(&setup.prior_driver_plan, MAX_FILE)?;
+    let prior: Plan = checked(serde_json::from_slice(&raw), "PRIOR_DRIVER_PLAN_ENCODING")?;
+    need(
+        prior.schema == "cec-llwr-child-submit-loss-driver-v1"
+            && prior.retained_setup.is_none()
+            && setup.prior_driver_plan.path == prior.output_directory.join("driver-plan.json")
+            && prior.run_directory == plan.run_directory
+            && prior.run_id == plan.run_id
+            && prior.run_manifest_sha256 == plan.run_manifest_sha256
+            && prior.original_sender_config == plan.original_sender_config
+            && prior.original_recipient_config == plan.original_recipient_config
+            && prior.original_api_address == plan.original_api_address
+            && prior.original_command_id == plan.original_command_id
+            && prior.recipient_receive_id == plan.recipient_receive_id
+            && prior.sender_receive_id == plan.sender_receive_id
+            && prior.successor_command_id == plan.successor_command_id
+            && prior.original_amount == 100
+            && prior.successor_amount == 99
+            && prior
+                .output_directory
+                .starts_with(plan.run_directory.join("evidence"))
+            && prior.output_directory != plan.output_directory
+            && prior.ipc_directory != plan.ipc_directory,
+        "SAME_FOUR_ORIGINAL_IDS_AND_AUTHORITY_REQUIRED",
+    )?;
+    let review: Value = checked(
+        serde_json::from_slice(&pinned_private(&setup.prior_terminal_review, MAX_FILE)?),
+        "PRIOR_REVIEW_ENCODING",
+    )?;
+    need(review["status"] == "CONFIRMED_TERMINAL_FAIL_SOURCE_FIXTURE_COUNTER_GUARD_NATIVE_REPLY_LOSS_NOT_QUALIFIED",
+        "PRIOR_COUNTER_FAILURE_REVIEW_REQUIRED")?;
+    existing_context(&setup.sender_client, &prior.ipc_directory.join("s"))?;
+    existing_context(&setup.recipient_client, &prior.ipc_directory.join("r"))?;
+    let prep = existing_request(
+        &setup.sender_client,
+        &setup.prepare_request,
+        &plan.original_command_id,
+    )?;
+    let sr = existing_request(
+        &setup.sender_client,
+        &setup.sender_receive_request,
+        &plan.sender_receive_id,
+    )?;
+    let rr = existing_request(
+        &setup.recipient_client,
+        &setup.recipient_receive_request,
+        &plan.recipient_receive_id,
+    )?;
+    need(
+        matches!(sr.request.command, TypedRuntimeCommand::Receive { .. })
+            && matches!(rr.request.command, TypedRuntimeCommand::Receive { .. }),
+        "ORIGINAL_RECEIVE_REQUESTS_REQUIRED",
+    )?;
+    let destination = match prep.request.command {
+        TypedRuntimeCommand::Prepare {
+            address,
+            amount: 100,
+            ..
+        } => Zeroizing::new(address),
+        _ => return Err(Failure("ORIGINAL_PREPARE100_REQUIRED")),
+    };
+    let association_sha256 = prepared_association(&plan.original_command_id, &destination)?;
+    Ok(Some(CheckedRetainedSetup {
+        destination,
+        association_sha256,
+        prepare_request_sha256: prep.request_sha256_hex,
+    }))
+}
+fn receive_original_id(
+    client: &RuntimeClient,
+    command_id: &str,
+    deadline: Instant,
+    log: &mut Journal,
+) -> Result<Zeroizing<String>> {
+    loop {
+        need(Instant::now() < deadline, "RECEIVE_QUERY_DEADLINE_UNKNOWN")?;
+        let queried = client.command_status(command_id);
+        timely(
+            deadline,
+            log,
+            "retained_receive_id_query",
+            json!({"response_available":queried.is_ok()}),
+        )?;
+        let value = checked(queried, "RECEIVE_ORIGINAL_QUERY_UNKNOWN")?;
+        if value.status == ResponseStatus::Observed
+            && value.command_id.as_deref() == Some(command_id)
+        {
+            if let Some(address) = value.receive_address {
+                return Ok(Zeroizing::new(address));
+            }
+        }
+        match value.status {
+            ResponseStatus::Deferred | ResponseStatus::Unknown => {
+                thread::sleep(Duration::from_millis(POLL_MS))
+            }
+            _ => return Err(Failure("RECEIVE_ORIGINAL_ASSIGNMENT_REQUIRED")),
+        }
+    }
+}
+fn original_setup_inspection(value: &Value, expected_payload: Option<&str>) -> bool {
+    value["kind"] == "prepare"
+        && counter_scope(value, 1)
+        && value["owned_input_count"].as_u64() == Some(1)
+        && value["reservation_owned_count"].as_u64() == Some(1)
+        && value["authenticated_spent_count"].as_u64() == Some(0)
+        && value["transaction_id_hex"]
+            .as_str()
+            .is_some_and(|x| id(x, 64))
+        && value["outbox_sha256"].as_str().is_some_and(|x| id(x, 64))
+        && expected_payload.is_none_or(|expected| value["payload_sha256"] == expected)
+}
+fn receive_setup_inspection(value: &Value) -> bool {
+    value["kind"] == "receive"
+        && value["transaction_id_hex"].is_null()
+        && value["owned_input_count"].as_u64() == Some(0)
+        && value["reservation_owned_count"].as_u64() == Some(0)
+        && value["authenticated_spent_count"].as_u64() == Some(0)
+        && value["receive_assignment_digest"]
+            .as_str()
+            .is_some_and(|x| id(x, 64))
+}
+struct SetupRequestEvidence {
+    original: String,
+    prepare_file: PathBuf,
+    prepare_sha256: String,
+    sender_receive_file: PathBuf,
+    recipient_receive_file: PathBuf,
+}
+
+fn counter_scope(value: &Value, internal: u8) -> bool {
+    value["internal_counter_digest"] == counter_digest(internal, false)
+        && value["external_counter_digest"] == counter_digest(2, true)
+}
+
 fn command(
     client: &RuntimeClient,
     value: TypedRuntimeCommand,
@@ -724,12 +1087,15 @@ fn original_n4_manifest(manifest: &Value, run_id: &str, first_api: &str) -> bool
 struct PreflightData {
     plan: Plan,
     raw: Zeroizing<Vec<u8>>,
+    retained: Option<CheckedRetainedSetup>,
 }
 fn preflight_plan(path: &Path, epoch: u16) -> Result<PreflightData> {
     let raw = Zeroizing::new(read(path, MAX_FILE)?);
     let plan: Plan = checked(serde_json::from_slice(&raw), "PLAN_ENCODING")?;
     need(
-        plan.schema == "cec-llwr-child-submit-loss-driver-v1"
+        ((plan.schema == "cec-llwr-child-submit-loss-driver-v1" && plan.retained_setup.is_none())
+            || (plan.schema == "cec-llwr-child-submit-loss-driver-v2"
+                && plan.retained_setup.is_some()))
             && epoch <= 1
             && id(&plan.run_id, 32)
             && id(&plan.run_manifest_sha256, 64)
@@ -803,10 +1169,27 @@ fn preflight_plan(path: &Path, epoch: u16) -> Result<PreflightData> {
         &plan.recipient_sha256,
         &plan.original_api_address,
     )?;
-    Ok(PreflightData { plan, raw })
+    // Every prior context/request is verified before Journal, Environment or
+    // any client creation. Preflight never opens or connects old clients.
+    let retained = retained_setup_inputs(&plan)?;
+    Ok(PreflightData {
+        plan,
+        raw,
+        retained,
+    })
 }
 fn service(path: &Path, epoch: u16) -> Result<()> {
-    let PreflightData { plan, raw } = preflight_plan(path, epoch)?;
+    let PreflightData {
+        plan,
+        raw,
+        retained,
+    } = preflight_plan(path, epoch)?;
+    if retained.is_some() {
+        need(
+            unsafe { libc::geteuid() } == 0,
+            "ORIGINAL_MAPPED_ROOT_NAMESPACE_REQUIRED",
+        )?;
+    }
     let ids = [
         &plan.original_command_id,
         &plan.recipient_receive_id,
@@ -852,8 +1235,7 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
                     .is_some_and(|(locked, spent)| {
                         locked <= 1 && spent <= 1 && locked + spent >= 1
                     })
-                && prior["internal_counter_digest"] == counter_digest(2, false)
-                && prior["external_counter_digest"] == counter_digest(1, true),
+                && counter_scope(&prior, 2),
             "ACTUAL_CHILD_SELECTED_BEFORE_SIGNED_OUTCOME",
         )?;
         let parent = inspection(&plan, false, &plan.original_command_id, end, &mut log)?;
@@ -869,6 +1251,28 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
             &json!({"child":prior,"original":parent,"actor_started":false}),
         )?;
         Some((held, request, prior))
+    } else {
+        None
+    };
+    // Actual selected-source inspection, before an actor can schedule work.
+    // This cached owning view is not a claim about a globally latest chain.
+    let setup_before = if epoch == 0 {
+        if let Some(previous) = &retained {
+            let parent = inspection(&plan, false, &plan.original_command_id, end, &mut log)?;
+            let sr = inspection(&plan, false, &plan.sender_receive_id, end, &mut log)?;
+            let rr = inspection(&plan, true, &plan.recipient_receive_id, end, &mut log)?;
+            need(
+                original_setup_inspection(&parent, Some(&previous.association_sha256))
+                    && receive_setup_inspection(&sr)
+                    && receive_setup_inspection(&rr)
+                    && sr["internal_counter_digest"] == counter_digest(1, false)
+                    && sr["external_counter_digest"] == counter_digest(2, true),
+                "RETAINED_ORIGINAL_SELECTED_SETUP_REQUIRED",
+            )?;
+            Some((parent, sr, rr))
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -888,7 +1292,7 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
             &plan.sender_config,
             &sd.join("sock"),
             RuntimeOpenOptions {
-                migrate_legacy: epoch == 0,
+                migrate_legacy: epoch == 0 && retained.is_none(),
                 offline_height: None,
             },
             end,
@@ -900,7 +1304,7 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
             &plan.recipient_config,
             &rd.join("sock"),
             RuntimeOpenOptions {
-                migrate_legacy: epoch == 0,
+                migrate_legacy: epoch == 0 && retained.is_none(),
                 offline_height: None,
             },
             end,
@@ -925,55 +1329,113 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
         "driver_plan_sha256":hash(&raw),"sockets":[socket_data(&sd.join("sock"))?,socket_data(&sd.join("sock.control"))?,socket_data(&rd.join("sock"))?,socket_data(&rd.join("sock.control"))?]}),
     )?;
     if epoch == 0 {
-        need(
-            !checked(sender.status_details(), "INITIAL_POLICY")?.policy_enabled,
-            "INITIAL_POLICY_DISABLED",
-        )?;
-        empty_history(&sender)?;
-        empty_history(&recipient)?;
-        let rr = command(
-            &recipient,
-            TypedRuntimeCommand::Receive {
-                command_id: plan.recipient_receive_id.clone(),
-            },
-            end,
-            &mut log,
-        )?;
-        let sr = command(
-            &sender,
-            TypedRuntimeCommand::Receive {
-                command_id: plan.sender_receive_id.clone(),
-            },
-            end,
-            &mut log,
-        )?;
-        let destination = receive(&recipient, &rr, end, &mut log)?;
-        let _self_address = receive(&sender, &sr, end, &mut log)?;
-        let prep = command(
-            &sender,
-            TypedRuntimeCommand::Prepare {
-                command_id: plan.original_command_id.clone(),
-                address: destination.to_string(),
-                amount: 100,
-            },
-            end,
-            &mut log,
-        )?;
-        let prepared = checked(
-            sender.wait_prepared(
-                &prep,
-                QueryBudget {
-                    timeout: end.saturating_duration_since(Instant::now()),
-                    interval: Duration::from_millis(POLL_MS),
-                    max_queries: 8192,
+        let setup = if let Some(previous) = &retained {
+            let (baseline, _, _) = setup_before
+                .as_ref()
+                .ok_or(Failure("RETAINED_SETUP_BASELINE"))?;
+            let status = checked(sender.status_details(), "RETAINED_POLICY_PAUSE_STATUS")?;
+            need(
+                status.policy_enabled && status.paused,
+                "RETAINED_SETUP_POLICY_MUST_REMAIN_PAUSED",
+            )?;
+            let destination =
+                receive_original_id(&recipient, &plan.recipient_receive_id, end, &mut log)?;
+            need(
+                *destination == *previous.destination,
+                "ORIGINAL_PREPARE_DESTINATION_CHANGED",
+            )?;
+            let _self_address =
+                receive_original_id(&sender, &plan.sender_receive_id, end, &mut log)?;
+            let original = baseline["transaction_id_hex"]
+                .as_str()
+                .ok_or(Failure("RETAINED_PREPARED_TX"))?
+                .to_owned();
+            let queried = sender.command_status(&plan.original_command_id);
+            timely(
+                end,
+                &mut log,
+                "original_prepared_id_query",
+                json!({"response_available":queried.is_ok()}),
+            )?;
+            let query = checked(queried, "ORIGINAL_PROVED_HELD_QUERY")?;
+            need(
+                query.status == ResponseStatus::Observed
+                    && query.command_id.as_deref() == Some(plan.original_command_id.as_str())
+                    && query.command_progress == Some(CommandProgress::ProvedHeld)
+                    && query.transaction_id_hex.as_deref() == Some(original.as_str()),
+                "ORIGINAL_PROVED_HELD_REQUIRED",
+            )?;
+            population(&sender, &original)?;
+            let setup = plan
+                .retained_setup
+                .as_ref()
+                .ok_or(Failure("RETAINED_SETUP_PLAN"))?;
+            SetupRequestEvidence {
+                original,
+                prepare_file: setup.prepare_request.path.clone(),
+                prepare_sha256: previous.prepare_request_sha256.clone(),
+                sender_receive_file: setup.sender_receive_request.path.clone(),
+                recipient_receive_file: setup.recipient_receive_request.path.clone(),
+            }
+        } else {
+            need(
+                !checked(sender.status_details(), "INITIAL_POLICY")?.policy_enabled,
+                "INITIAL_POLICY_DISABLED",
+            )?;
+            empty_history(&sender)?;
+            empty_history(&recipient)?;
+            let rr = command(
+                &recipient,
+                TypedRuntimeCommand::Receive {
+                    command_id: plan.recipient_receive_id.clone(),
                 },
-            ),
-            "GENUINE_HELD_ORIGINAL",
-        )?;
-        let original = prepared
-            .transaction_id_hex
-            .ok_or(Failure("PREPARED_ORIGINAL_TX"))?;
-        population(&sender, &original)?;
+                end,
+                &mut log,
+            )?;
+            let sr = command(
+                &sender,
+                TypedRuntimeCommand::Receive {
+                    command_id: plan.sender_receive_id.clone(),
+                },
+                end,
+                &mut log,
+            )?;
+            let destination = receive(&recipient, &rr, end, &mut log)?;
+            let _self_address = receive(&sender, &sr, end, &mut log)?;
+            let prep = command(
+                &sender,
+                TypedRuntimeCommand::Prepare {
+                    command_id: plan.original_command_id.clone(),
+                    address: destination.to_string(),
+                    amount: 100,
+                },
+                end,
+                &mut log,
+            )?;
+            let prepared = checked(
+                sender.wait_prepared(
+                    &prep,
+                    QueryBudget {
+                        timeout: end.saturating_duration_since(Instant::now()),
+                        interval: Duration::from_millis(POLL_MS),
+                        max_queries: 8192,
+                    },
+                ),
+                "GENUINE_HELD_ORIGINAL",
+            )?;
+            let original = prepared
+                .transaction_id_hex
+                .ok_or(Failure("PREPARED_ORIGINAL_TX"))?;
+            population(&sender, &original)?;
+            SetupRequestEvidence {
+                original,
+                prepare_file: checked(sender.request_file(&prep), "PREPARE_PATH")?,
+                prepare_sha256: prep.request_sha256_hex().into(),
+                sender_receive_file: checked(sender.request_file(&sr), "RECEIVE_PATH")?,
+                recipient_receive_file: checked(recipient.request_file(&rr), "RECEIVE_PATH")?,
+            }
+        };
+        let original = setup.original;
         accepted_control(&sender, TypedRuntimeCommand::Pause, end, &mut log)?;
         let policy = RuntimePolicy {
             version: 1,
@@ -1005,16 +1467,60 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
         checked(rh.shutdown(), "SETUP_RECIPIENT_STOP")?;
         let baseline = inspection(&plan, false, &plan.original_command_id, end, &mut log)?;
         need(
-            baseline["internal_counter_digest"] == counter_digest(1, false)
-                && baseline["external_counter_digest"] == counter_digest(1, true),
+            original_setup_inspection(
+                &baseline,
+                retained.as_ref().map(|v| v.association_sha256.as_str()),
+            ),
             "UNTOUCHED_ORIGINAL_COUNTER_SCOPE",
         )?;
+        if let Some((before, sr_before, rr_before)) = &setup_before {
+            let sr_after = inspection(&plan, false, &plan.sender_receive_id, end, &mut log)?;
+            let rr_after = inspection(&plan, true, &plan.recipient_receive_id, end, &mut log)?;
+            need(
+                [
+                    "kind",
+                    "command_id",
+                    "payload_sha256",
+                    "transaction_id_hex",
+                    "outbox_sha256",
+                    "internal_counter_digest",
+                    "external_counter_digest",
+                    "owned_input_count",
+                    "reservation_owned_count",
+                    "authenticated_spent_count",
+                ]
+                .iter()
+                .all(|key| before[*key] == baseline[*key])
+                    && receive_setup_inspection(&sr_after)
+                    && receive_setup_inspection(&rr_after)
+                    && [
+                        "command_id",
+                        "payload_sha256",
+                        "receive_assignment_digest",
+                        "internal_counter_digest",
+                        "external_counter_digest",
+                    ]
+                    .iter()
+                    .all(|key| {
+                        sr_before[*key] == sr_after[*key] && rr_before[*key] == rr_after[*key]
+                    }),
+                "RETAINED_SETUP_PRIVATE_ASSIGNMENT_OR_OUTBOX_CHANGED",
+            )?;
+            write_new(
+                &plan
+                    .output_directory
+                    .join("retained-setup-offline-inspection.json"),
+                &json!({"schema":"cec-llwr-retained-child-setup-inspection-v1", "original":baseline,
+                "sender_receive":sr_after,"recipient_receive":rr_after,"receive_prepare_deliveries":0,
+                "source_expected_external_counter":2,"original_actor_proved_held":true}),
+            )?;
+        }
         let child = child_id(&plan, &original, end)?;
         need(!ids.iter().any(|old| *old == &child), "CHILD_ID_COLLISION")?;
         let held = json!({"schema":"cec-llwr-child-submit-loss-held-v1","original_command_id":plan.original_command_id,"original_tx_id_hex":original,
-            "held_payment_evidence":baseline,"prepare_request_file":sender.request_file(&prep).map_err(|_|Failure("PREPARE_PATH"))?,
-            "prepare_request_sha256":prep.request_sha256_hex(),"recipient_receive_request_file":recipient.request_file(&rr).map_err(|_|Failure("RECEIVE_PATH"))?,
-            "sender_receive_request_file":sender.request_file(&sr).map_err(|_|Failure("RECEIVE_PATH"))?,"child_command_id":child,
+            "held_payment_evidence":baseline,"prepare_request_file":setup.prepare_file,
+            "prepare_request_sha256":setup.prepare_sha256,"recipient_receive_request_file":setup.recipient_receive_file,
+            "sender_receive_request_file":setup.sender_receive_file,"child_command_id":child,
             "original_unreleased":true,"one_backed_candidate_policy":true});
         write_new(&plan.output_directory.join("held.json"), &held)?;
         let sh = checked(
@@ -1134,15 +1640,24 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
         fault.deliver_once(&saved).is_err(),
         "UNCERTAIN_DELIVERY_CANNOT_BE_RECREATED",
     )?;
-    let rr = checked(
-        recipient.load_retained_file(Path::new(
-            held["recipient_receive_request_file"]
-                .as_str()
-                .ok_or(Failure("RECEIVE_PATH"))?,
-        )),
-        "RETAINED_RECIPIENT_RECEIVE",
-    )?;
-    let destination = receive(&recipient, &rr, end, &mut log)?;
+    let destination = if let Some(previous) = &retained {
+        let address = receive_original_id(&recipient, &plan.recipient_receive_id, end, &mut log)?;
+        need(
+            *address == *previous.destination,
+            "RESTART_ORIGINAL_RECEIVE_ASSIGNMENT_CHANGED",
+        )?;
+        address
+    } else {
+        let rr = checked(
+            recipient.load_retained_file(Path::new(
+                held["recipient_receive_request_file"]
+                    .as_str()
+                    .ok_or(Failure("RECEIVE_PATH"))?,
+            )),
+            "RETAINED_RECIPIENT_RECEIVE",
+        )?;
+        receive(&recipient, &rr, end, &mut log)?
+    };
     write_new(
         &plan.output_directory.join("retention-verified.json"),
         &json!({"schema":"cec-llwr-child-submit-loss-retention-v1","original_tx_id_hex":original,
@@ -1204,10 +1719,7 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
                                 ]
                                 .iter()
                                 .all(|key| prior[*key] == final_child[*key])
-                                    && final_child["internal_counter_digest"]
-                                        == counter_digest(3, false)
-                                    && final_child["external_counter_digest"]
-                                        == counter_digest(1, true)
+                                    && counter_scope(&final_child, 3)
                                     && final_child["owned_input_count"].as_u64() == Some(1)
                                     && final_child["authenticated_spent_count"].as_u64() == Some(1),
                                 "CHILD_EXACT_BYTES_AND_SINGLE_COUNTER_DRAWS",
@@ -1372,5 +1884,303 @@ mod manifest_contract_tests {
             "fixture-run",
             "127.0.0.1:4100"
         ));
+    }
+}
+
+#[cfg(test)]
+mod retained_setup_contract_tests {
+    use super::*;
+    fn parent_data() -> Value {
+        json!({"kind":"prepare","internal_counter_digest":counter_digest(1,false),
+            "external_counter_digest":counter_digest(2,true),"owned_input_count":1,
+            "reservation_owned_count":1,"authenticated_spent_count":0,
+            "transaction_id_hex":"ab".repeat(32),"outbox_sha256":"cd".repeat(32),
+            "payload_sha256":"ef".repeat(32)})
+    }
+    #[test]
+    fn all_phases_require_genesis_plus_explicit_receive_external_draws() {
+        for phase in [1, 2, 3] {
+            let mut data = parent_data();
+            data["internal_counter_digest"] = json!(counter_digest(phase, false));
+            assert!(counter_scope(&data, phase));
+            for wrong in [0, 1, 3] {
+                data["external_counter_digest"] = json!(counter_digest(wrong, true));
+                assert!(!counter_scope(&data, phase));
+            }
+        }
+    }
+    #[test]
+    fn internal_extra_draw_and_counter_domain_mismatch_refuse() {
+        let mut data = parent_data();
+        data["internal_counter_digest"] = json!(counter_digest(2, false));
+        assert!(!counter_scope(&data, 1));
+        data["internal_counter_digest"] = json!(counter_digest(1, true));
+        assert!(!counter_scope(&data, 1));
+    }
+    #[test]
+    fn protected_setup_requires_original_lock_and_unspent_owned_input() {
+        let good = parent_data();
+        assert!(original_setup_inspection(&good, Some(&"ef".repeat(32))));
+        for (field, value) in [
+            ("kind", json!("recover")),
+            ("owned_input_count", json!(2)),
+            ("reservation_owned_count", json!(0)),
+            ("authenticated_spent_count", json!(1)),
+            ("transaction_id_hex", Value::Null),
+            ("outbox_sha256", Value::Null),
+        ] {
+            let mut bad = good.clone();
+            bad[field] = value;
+            assert!(!original_setup_inspection(&bad, None));
+        }
+        assert!(!original_setup_inspection(&good, Some(&"00".repeat(32))));
+    }
+    #[test]
+    fn receive_requires_actual_assignment_and_no_financial_record() {
+        let good = json!({"kind":"receive","transaction_id_hex":null,"owned_input_count":0,
+            "reservation_owned_count":0,"authenticated_spent_count":0,"receive_assignment_digest":"aa".repeat(32)});
+        assert!(receive_setup_inspection(&good));
+        for (field, value) in [
+            ("kind", json!("prepare")),
+            ("receive_assignment_digest", Value::Null),
+            ("transaction_id_hex", json!("ab".repeat(32))),
+            ("owned_input_count", json!(1)),
+        ] {
+            let mut bad = good.clone();
+            bad[field] = value;
+            assert!(!receive_setup_inspection(&bad));
+        }
+    }
+    #[test]
+    fn retained_association_binds_original_id_address_and_amount100() {
+        let local = "11".repeat(16);
+        let digest = prepared_association(&local, "fixture-address")
+            .ok()
+            .expect("finite association");
+        let expected = PreparedAssociation {
+            schema: "cec-wallet-runtime-backend-v1",
+            local_id: [0x11; 16],
+            kind: "prepare",
+            address: Some("fixture-address"),
+            amount: Some(100),
+            original: None,
+        };
+        let mut h = Sha256::new();
+        h.update(b"CEC-WALLET-RUNTIME-ASSOCIATION-v1\0");
+        h.update(serde_json::to_vec(&expected).unwrap());
+        assert_eq!(digest, hex::encode(h.finalize()));
+        assert_ne!(
+            digest,
+            prepared_association(&"22".repeat(16), "fixture-address")
+                .ok()
+                .expect("finite association")
+        );
+        assert_ne!(
+            digest,
+            prepared_association(&local, "other-address")
+                .ok()
+                .expect("finite association")
+        );
+        let amount = PreparedAssociation {
+            amount: Some(99),
+            ..expected
+        };
+        let mut h = Sha256::new();
+        h.update(b"CEC-WALLET-RUNTIME-ASSOCIATION-v1\0");
+        h.update(serde_json::to_vec(&amount).unwrap());
+        assert_ne!(digest, hex::encode(h.finalize()));
+    }
+    fn temporary() -> PathBuf {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("cec-cr-{}-{n}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        path
+    }
+    #[test]
+    fn missing_existing_context_is_refused_without_creation() {
+        let root = temporary();
+        let state = root.join("client");
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let context = RetainedClientContext {
+            socket: root.join("sock"),
+            state: state.clone(),
+            identity: Pin {
+                path: state.join("context.json"),
+                sha256: "00".repeat(32),
+            },
+        };
+        assert!(existing_context(&context, &root).is_err());
+        assert!(!context.identity.path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn recorded_mapped_uid_is_data_and_wrong_uid_or_socket_refuses() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = temporary();
+        let state = root.join("client");
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let socket = root.join("sock");
+        let path = state.join("context.json");
+        let good = json!({"schema":"cec-wallet-runtime-client-context-v1","owner_uid":0,
+            "socket_path_sha256_hex":hash(socket.as_os_str().as_bytes())});
+        assert!(write_new(&path, &good).is_ok());
+        let context = RetainedClientContext {
+            socket,
+            state,
+            identity: Pin {
+                path: path.clone(),
+                sha256: hash(&fs::read(&path).unwrap()),
+            },
+        };
+        assert!(existing_context(&context, &root).is_ok());
+        let mut foreign = context.clone();
+        foreign.socket = root.join("other");
+        assert!(existing_context(&foreign, &root).is_err());
+        fs::remove_file(&path).unwrap();
+        let mut wrong = good;
+        wrong["owner_uid"] = json!(1);
+        assert!(write_new(&path, &wrong).is_ok());
+        let wrong = RetainedClientContext {
+            identity: Pin {
+                path: path.clone(),
+                sha256: hash(&fs::read(path).unwrap()),
+            },
+            ..context
+        };
+        assert!(existing_context(&wrong, &root).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    fn reader_fixture() -> (PathBuf, Pin, File, std::fs::Metadata) {
+        let root = temporary();
+        let path = root.join("record.json");
+        assert!(write_new(&path, &json!({"fixture_data_only":true})).is_ok());
+        let pin = Pin {
+            path: path.clone(),
+            sha256: hash(&fs::read(&path).unwrap()),
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&path)
+            .unwrap();
+        let before = file.metadata().unwrap();
+        (root, pin, file, before)
+    }
+    #[test]
+    fn retained_file_exact600_and_single_link_contract() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, pin, file, _) = reader_fixture();
+        drop(file);
+        assert!(pinned_private(&pin, 4096).is_ok());
+        for wrong in [0o400, 0o700] {
+            fs::set_permissions(&pin.path, fs::Permissions::from_mode(wrong)).unwrap();
+            assert!(pinned_private(&pin, 4096).is_err());
+        }
+        fs::set_permissions(&pin.path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::hard_link(&pin.path, root.join("alias")).unwrap();
+        assert!(pinned_private(&pin, 4096).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn identical_replaced_named_file_does_not_match_held_fd() {
+        let (root, pin, file, before) = reader_fixture();
+        let bytes = fs::read(&pin.path).unwrap();
+        fs::rename(&pin.path, root.join("original-retained")).unwrap();
+        let mut new = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&pin.path)
+            .unwrap();
+        new.write_all(&bytes).unwrap();
+        new.sync_all().unwrap();
+        drop(new);
+        assert_eq!(hash(&fs::read(&pin.path).unwrap()), pin.sha256);
+        assert!(retained_file_metadata(&file, &pin.path, &before).is_err());
+        drop(file);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn growing_or_truncated_inode_refuses_postread_snapshot() {
+        for grow in [true, false] {
+            let (root, pin, file, before) = reader_fixture();
+            if grow {
+                OpenOptions::new()
+                    .append(true)
+                    .open(&pin.path)
+                    .unwrap()
+                    .write_all(b"x")
+                    .unwrap();
+            } else {
+                OpenOptions::new()
+                    .write(true)
+                    .open(&pin.path)
+                    .unwrap()
+                    .set_len(0)
+                    .unwrap();
+            }
+            assert!(retained_file_metadata(&file, &pin.path, &before).is_err());
+            drop(file);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+    #[test]
+    fn changed_mode_and_added_link_refuse_postread_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+        for link in [true, false] {
+            let (root, pin, file, before) = reader_fixture();
+            if link {
+                fs::hard_link(&pin.path, root.join("alias")).unwrap();
+            } else {
+                fs::set_permissions(&pin.path, fs::Permissions::from_mode(0o400)).unwrap();
+            }
+            assert!(retained_file_metadata(&file, &pin.path, &before).is_err());
+            drop(file);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+    #[test]
+    fn retained_client_directories_require_exact700() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temporary();
+        assert!(retained_directory(&root).is_ok());
+        for wrong in [0o400, 0o600, 0o750, 0o775] {
+            fs::set_permissions(&root, fs::Permissions::from_mode(wrong)).unwrap();
+            assert!(retained_directory(&root).is_err());
+        }
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn fifo_symlink_and_overbound_retained_file_refuse() {
+        use std::os::unix::ffi::OsStrExt;
+        let (root, pin, file, _) = reader_fixture();
+        drop(file);
+        assert!(pinned_private(&pin, 1).is_err());
+        let link = root.join("symlink");
+        std::os::unix::fs::symlink(&pin.path, &link).unwrap();
+        assert!(pinned_private(
+            &Pin {
+                path: link,
+                sha256: pin.sha256.clone()
+            },
+            4096
+        )
+        .is_err());
+        let path = root.join("fifo");
+        let encoded = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(encoded.as_ptr(), 0o600) }, 0);
+        assert!(pinned_private(
+            &Pin {
+                path,
+                sha256: pin.sha256
+            },
+            4096
+        )
+        .is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -49,6 +49,110 @@ def decode(raw):
     value=json.loads(raw,object_pairs_hook=unique,parse_constant=lambda _:need(False,"NONFINITE_JSON"))
     need(type(value) is dict,"JSON_OBJECT_REQUIRED");return value
 
+RETAINED_SCHEMA = "cec-llwr-child-submit-loss-scenario-v2"
+ID_FIELDS = ("original_command_id","recipient_receive_id","sender_receive_id","successor_command_id")
+
+def retained_directory(path):
+    path=Path(path);C.private(path,True)
+    info=path.lstat()
+    need(stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+         and info.st_uid==os.getuid() and stat.S_IMODE(info.st_mode)==0o700,
+         "RETAINED_OWNER700_DIRECTORY_REQUIRED")
+
+def retained_identity(info):
+    return (info.st_dev,info.st_ino,info.st_uid,info.st_mode,info.st_nlink,info.st_size,
+            info.st_mtime_ns,info.st_ctime_ns)
+
+def retained_pin(value, maximum=256*1024):
+    need(type(value) is dict and set(value)=={"path","sha256"}
+         and C.HEX.fullmatch(value["sha256"] or ""),"STRICT_RETAINED_PIN")
+    path=Path(value["path"])
+    need(path.is_absolute() and ".." not in path.parts and path.resolve(strict=True)==path,"RETAINED_CANONICAL_PIN")
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    try:
+        before=os.fstat(fd);named=path.lstat()
+        need(stat.S_ISREG(before.st_mode) and before.st_uid==os.getuid()
+             and stat.S_IMODE(before.st_mode)==0o600 and before.st_nlink==1
+             and before.st_size<=maximum and retained_identity(before)==retained_identity(named),
+             "RETAINED_OWNER600_SINGLE_FILE_REQUIRED")
+        raw=bytearray()
+        while True:
+            part=os.read(fd,min(65536,maximum+1-len(raw)))
+            if not part:break
+            raw.extend(part)
+            need(len(raw)<=maximum and len(raw)<=before.st_size,"RETAINED_INPUT_CHANGED")
+        after=os.fstat(fd);named=path.lstat()
+        need(len(raw)==before.st_size and retained_identity(before)==retained_identity(after)
+             and retained_identity(after)==retained_identity(named)
+             and path.resolve(strict=True)==path and hashlib.sha256(raw).hexdigest()==value["sha256"],
+             "RETAINED_INPUT_METADATA_CHANGED")
+        return decode(bytes(raw))
+    finally:os.close(fd)
+
+def retained_context(context, directory):
+    need(type(context) is dict and set(context)=={"socket","state","identity"},"STRICT_RETAINED_CONTEXT")
+    directory=Path(directory);state=directory/"client";socket_path=directory/"sock"
+    need(context["socket"]==str(socket_path) and context["state"]==str(state)
+         and context["identity"]["path"]==str(state/"context.json"),"ORIGINAL_CLIENT_CONTEXT_SCOPE")
+    # Read only existing DATA; never instantiate a client or create a directory.
+    retained_directory(directory);retained_directory(state)
+    identity=retained_pin(context["identity"],4096)
+    retained_directory(directory);retained_directory(state)
+    need(set(identity)=={"schema","socket_path_sha256_hex","owner_uid"}
+         and identity["schema"]=="cec-wallet-runtime-client-context-v1"
+         and type(identity["owner_uid"]) is int and identity["owner_uid"]==0
+         and identity["socket_path_sha256_hex"]==hashlib.sha256(os.fsencode(socket_path)).hexdigest(),
+         "ORIGINAL_MAPPED_ROOT_CONTEXT_BINDING")
+    return identity
+
+def retained_request(context, pin, command_id, kind):
+    retained_directory(context["state"])
+    record=retained_pin(pin,128*1024)
+    retained_directory(context["state"])
+    need(set(record)=={"schema","local_request_id","socket_path_sha256_hex","request_sha256_hex","request"}
+         and record["schema"]=="cec-wallet-runtime-client-request-v1"
+         and re.fullmatch(r"[0-9a-f]{32}",record["local_request_id"] or "")
+         and pin["path"]==str(Path(context["state"])/(record["local_request_id"]+".request.json"))
+         and record["socket_path_sha256_hex"]==hashlib.sha256(os.fsencode(context["socket"])).hexdigest(),"ORIGINAL_RETAINED_REQUEST_CONTEXT")
+    request=record["request"];need(type(request) is dict and set(request)=={"schema","command"}
+        and request["schema"]=="cec-wallet-runtime-ipc-v1","ORIGINAL_REQUEST_CODEC")
+    command=request["command"];fields={"command","command_id"}|({"address","amount"} if kind=="prepare" else set())
+    need(type(command) is dict and set(command)==fields and command["command"]==kind
+         and command["command_id"]==command_id,"ORIGINAL_TYPED_REQUEST_ASSOCIATION")
+    canonical_command=dict(command=kind,command_id=command_id)
+    if kind=="prepare":
+        need(type(command["amount"]) is int and command["amount"]==100 and type(command["address"]) is str
+             and 0<len(command["address"].encode())<=4096,"ORIGINAL_PREPARE100_REQUIRED")
+        canonical_command.update(address=command["address"],amount=100)
+    # Exact known RuntimeRequest/typed-command field order, matching Rust serde.
+    canonical=json.dumps(dict(schema=request["schema"],command=canonical_command),separators=(',',':'),ensure_ascii=False).encode()
+    need(len(canonical)<=65536 and record["request_sha256_hex"]==hashlib.sha256(canonical).hexdigest(),"ORIGINAL_CANONICAL_REQUEST_SHA")
+    return record
+
+def retained_setup_binding(setup, run, run_id, manifest_sha256, output, ipc, first_api):
+    need(type(setup) is dict and set(setup)=={"prior_driver_plan","prior_terminal_review","sender_client",
+        "recipient_client","prepare_request","sender_receive_request","recipient_receive_request"}
+        ,"STRICT_RETAINED_SETUP_FIELDS")
+    prior=retained_pin(setup["prior_driver_plan"])
+    need(prior.get("schema")=="cec-llwr-child-submit-loss-driver-v1" and "retained_setup" not in prior
+         and setup["prior_driver_plan"]["path"]==str(Path(prior["output_directory"])/"driver-plan.json")
+         and prior["run_directory"]==str(run) and prior["run_id"]==run_id and prior["run_manifest_sha256"]==manifest_sha256
+         and prior["original_sender_config"]==str(Path(run)/"wallet-configs/late.json")
+         and prior["original_recipient_config"]==str(Path(run)/"wallet-configs/late-recipient.json")
+         and prior["original_api_address"]==first_api and prior["original_amount"]==100 and prior["successor_amount"]==99
+         and Path(prior["output_directory"]).is_relative_to(Path(run)/"evidence")
+         and prior["output_directory"]!=str(output) and prior["ipc_directory"]!=str(ipc),"SAME_ORIGINAL_RETAINED_SETUP_REQUIRED")
+    ids={key:prior[key] for key in ID_FIELDS}
+    need(all(re.fullmatch(r"[0-9a-f]{32}",value or "") for value in ids.values()) and len(set(ids.values()))==4,"ORIGINAL_FOUR_DISTINCT_IDS")
+    review=retained_pin(setup["prior_terminal_review"])
+    need(review.get("status")=="CONFIRMED_TERMINAL_FAIL_SOURCE_FIXTURE_COUNTER_GUARD_NATIVE_REPLY_LOSS_NOT_QUALIFIED","PRIOR_COUNTER_FAILURE_REVIEW_REQUIRED")
+    retained_context(setup["sender_client"],Path(prior["ipc_directory"])/"s")
+    retained_context(setup["recipient_client"],Path(prior["ipc_directory"])/"r")
+    retained_request(setup["sender_client"],setup["prepare_request"],ids["original_command_id"],"prepare")
+    retained_request(setup["sender_client"],setup["sender_receive_request"],ids["sender_receive_id"],"receive")
+    retained_request(setup["recipient_client"],setup["recipient_receive_request"],ids["recipient_receive_id"],"receive")
+    return ids
+
 def bindings():
     return {**R.sources(),str(DRIVER.relative_to(ROOT)):C.digest(DRIVER),str(M6.relative_to(ROOT)):M6_SHA}
 
@@ -64,7 +168,7 @@ def declaration(args):
          and [(row["name"],row["allocations_atomic"]) for row in network["wallets"] if row["name"] in ("late","late-recipient")]==[("late",["101"]),("late-recipient",[])],"ORIGINAL_UNTOUCHED_PAIR_REQUIRED")
     host,port=args.proxy_address.rsplit(":",1)
     need(host=="127.0.0.1" and port.isdecimal() and 0<int(port)<65536,"FINITE_LOOPBACK_PROXY")
-    return dict(schema=SCHEMA,goal="CEC-LLWR-v1.0",phase="G5",cell="T06",arm="B1",status="NOT_RUN",
+    value = dict(schema=SCHEMA,goal="CEC-LLWR-v1.0",phase="G5",cell="T06",arm="B1",status="NOT_RUN",
         attempt_id=args.attempt_id,network_attempt_id=args.network_attempt_id,run_directory=str(run),
         output_directory=str(run/"evidence"/args.attempt_id),ipc_directory=str(ipc),proxy_address=args.proxy_address,
         runtime_build=args.runtime_build,candidate_build=args.candidate_build,fault_build=args.fault_build,
@@ -84,6 +188,12 @@ def declaration(args):
         signed_census="Four independent native full Ledger replays before/after; exact retained prefix, new child Seal/Resolve and one successor; original held/uncommitted; delta fees2.",
         uncertain_outcome="Preserve original command/local request/bytes; never replace idempotency key.",
         initializer="FORBIDDEN: retained same original B1-N4 state only; root prospectively charges one continuation.")
+    if getattr(args,"retained_setup",None) is not None:
+        C.private(args.retained_setup)
+        collected=document(args.retained_setup,256*1024)
+        need(type(collected) is dict and type(collected.get("retained_setup")) is dict,"REVIEWED_RETAINED_METADATA_REQUIRED")
+        value.update(schema=RETAINED_SCHEMA,retained_setup=collected["retained_setup"])
+    return value
 
 def ledger_check(value,ledger,scenario,driver=None,inner=False):
     rows=ledger.get("attempts",[])
@@ -110,13 +220,14 @@ def ledger_check(value,ledger,scenario,driver=None,inner=False):
 
 def preflight(args,driver=False,inner=False):
     value=document(args.plan)
-    need(set(value)=={'schema','goal','phase','cell','arm','status','attempt_id','network_attempt_id','run_directory',
+    retained = value.get('schema') == RETAINED_SCHEMA
+    need(set(value)==({'schema','goal','phase','cell','arm','status','attempt_id','network_attempt_id','run_directory',
         'output_directory','ipc_directory','proxy_address','runtime_build','candidate_build','fault_build','source_sha256',
         'controller_sha256','driver_source_sha256','network_plan_sha256','network_plan','scope','boundaries','deadlines',
-        'resources','signed_census','uncertain_outcome','initializer'},'STRICT_SCENARIO_FIELDS')
+        'resources','signed_census','uncertain_outcome','initializer'} | ({'retained_setup'} if retained else set())), 'STRICT_SCENARIO_FIELDS')
     need(value.get('goal')=='CEC-LLWR-v1.0' and value.get('phase')=='G5' and value.get('cell')=='T06'
         and value.get('arm')=='B1' and value.get('status')=='NOT_RUN','STRICT_SCENARIO_IDENTITY')
-    need(value.get("schema")==SCHEMA and value["source_sha256"]==bindings()
+    need(value.get("schema") in (SCHEMA,RETAINED_SCHEMA) and value["source_sha256"]==bindings()
          and value["controller_sha256"]==C.digest(__file__) and value["driver_source_sha256"]==C.digest(DRIVER)
          and value["network_plan"]==document(R.NETWORK) and value["network_plan_sha256"]==C.digest(R.NETWORK),"FROZEN_T06_SOURCES_CHANGED")
     need(value["scope"]==dict(sender_alias="late",recipient_alias="late-recipient",allocation_atomic="101",
@@ -159,16 +270,18 @@ def preflight(args,driver=False,inner=False):
     need(not (run.path/(value["attempt_id"]+"-ONCE.json")).exists(),"NEVER_STARTED_T06_PHASE")
     for name in ("input-plan.json","normalized-plan.json"):need(document(run.path/name)==value["network_plan"],"ORIGINAL_N4_PLAN_CHANGED")
     for name,pin in runtime["roles"].items():need(run.manifest["binaries"].get(name,{}).get("sha256")==pin["sha256"],"ORIGINAL_NATIVE_ROLE_CHANGED")
+    original_ids = (retained_setup_binding(value["retained_setup"],run.path,run.manifest["run_id"],run.manifest_hash,
+        value["output_directory"],value["ipc_directory"],run.manifest["validators"][0]["api_address"]) if retained else None)
     C.host_preflight()
     if driver:
         plan=document(args.driver_plan)
-        need(set(plan)=={'schema','run_directory','run_id','run_manifest_sha256','prospective_plan_sha256','output_directory','ipc_directory',
+        need(set(plan)==({'schema','run_directory','run_id','run_manifest_sha256','prospective_plan_sha256','output_directory','ipc_directory',
             'original_sender_config','original_recipient_config','sender_config','sender_sha256','recipient_config','recipient_sha256',
             'proxy_address','original_api_address','original_command_id','recipient_receive_id','sender_receive_id','successor_command_id',
-            'original_amount','successor_amount','phase_deadline_seconds','command_inspection_schema','child_command_derivation'},'STRICT_PRIVATE_DRIVER_FIELDS')
+            'original_amount','successor_amount','phase_deadline_seconds','command_inspection_schema','child_command_derivation'} | ({'retained_setup'} if retained else set())), 'STRICT_PRIVATE_DRIVER_FIELDS')
         need(plan["prospective_plan_sha256"]==C.digest(args.plan) and plan["run_manifest_sha256"]==run.manifest_hash
              and plan["proxy_address"]==value["proxy_address"],"EXACT_PRIVATE_DRIVER_PLAN")
-        need(plan.get("schema")=="cec-llwr-child-submit-loss-driver-v1" and plan.get("run_id")==run.manifest["run_id"]
+        need(plan.get("schema")==("cec-llwr-child-submit-loss-driver-v2" if retained else "cec-llwr-child-submit-loss-driver-v1") and plan.get("run_id")==run.manifest["run_id"]
              and plan.get("run_directory")==str(run.path) and plan.get("output_directory")==value["output_directory"]
              and plan.get("ipc_directory")==value["ipc_directory"] and plan.get("phase_deadline_seconds")==1800
              and plan.get("original_amount")==100 and plan.get("successor_amount")==99
@@ -176,6 +289,9 @@ def preflight(args,driver=False,inner=False):
              and plan.get("original_api_address")==run.manifest["validators"][0]["api_address"],"STRICT_PRIVATE_DRIVER_SHAPE")
         ids=[plan[key] for key in ("original_command_id","recipient_receive_id","sender_receive_id","successor_command_id")]
         need(all(re.fullmatch(r"[0-9a-f]{32}",key or "") for key in ids) and len(set(ids))==4,"STABLE_DISTINCT_LOCAL_IDS")
+        if retained:
+            need(plan.get("retained_setup")==value["retained_setup"]
+                and all(plan[key]==original_ids[key] for key in ID_FIELDS),"ORIGINAL_IDS_REQUESTS_CONTEXTS_CHANGED")
         for role,alias,endpoint in (("sender","late",value["proxy_address"]),("recipient","late-recipient",plan["original_api_address"])):
             original=run.path/f"wallet-configs/{alias}.json";path=Path(plan[role+"_config"])
             need(plan["original_"+role+"_config"]==str(original) and path==Path(value["output_directory"])/(role+".json")
@@ -191,15 +307,19 @@ def prepare(args):
     output=Path(value["output_directory"]);need(not output.exists(),"NEW_PRIVATE_EVIDENCE_REQUIRED");C.private(output.parent,True);output.mkdir(mode=0o700)
     ipc=Path(value["ipc_directory"]);ipc.mkdir(mode=0o700)
     configs={};api=run.manifest["validators"][0]["api_address"]
+    retained = value["schema"] == RETAINED_SCHEMA
+    original_ids = (retained_setup_binding(value["retained_setup"],run.path,run.manifest["run_id"],run.manifest_hash,
+        output,ipc,api) if retained else None)
     for role,alias,address in (("sender","late",value["proxy_address"]),("recipient","late-recipient",api)):
         original=run.path/f"wallet-configs/{alias}.json";config=document(original);config["api_address"]=address
         path=output/f"{role}.json";atomic_new(path,config)
         configs.update({role+"_config":str(path),role+"_sha256":C.digest(path),"original_"+role+"_config":str(original)})
-    driver=dict(schema="cec-llwr-child-submit-loss-driver-v1",run_directory=str(run.path),run_id=run.manifest["run_id"],run_manifest_sha256=run.manifest_hash,
+    driver=dict(schema=("cec-llwr-child-submit-loss-driver-v2" if retained else "cec-llwr-child-submit-loss-driver-v1"),run_directory=str(run.path),run_id=run.manifest["run_id"],run_manifest_sha256=run.manifest_hash,
         prospective_plan_sha256=C.digest(args.plan),output_directory=str(output),ipc_directory=str(ipc),**configs,
         proxy_address=value["proxy_address"],original_api_address=api,
-        **{key:os.urandom(16).hex() for key in ("original_command_id","recipient_receive_id","sender_receive_id","successor_command_id")},
+        **(original_ids if retained else {key:os.urandom(16).hex() for key in ID_FIELDS}),
         original_amount=100,successor_amount=99,phase_deadline_seconds=1800,command_inspection_schema="cec-wallet-command-inspection-v1",child_command_derivation="production-automatic-candidate0-v1")
+    if retained: driver["retained_setup"]=value["retained_setup"]
     atomic_new(output/"driver-plan.json",driver)
     return dict(status="NOT_RUN",driver_plan_sha256=C.digest(output/"driver-plan.json"),
         derived_config_sha256={role:driver[role+"_sha256"] for role in ("sender","recipient")},native_started=False)
@@ -916,6 +1036,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__);commands=parser.add_subparsers(dest="command",required=True)
     commands.add_parser("unit-tests")
     item=commands.add_parser("plan")
+    item.add_argument("--retained-setup",type=Path,help="Exact Root-collected old contexts and requests; no fresh setup deliveries")
     for name in ("run-dir","ipc-dir","plan-out"):item.add_argument("--"+name,type=Path,required=True)
     for name in ("attempt-id","network-attempt-id","runtime-build","fault-build","candidate-build","proxy-address"):item.add_argument("--"+name,required=True)
     for name in ("prepare","preflight","execute"):
