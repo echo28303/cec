@@ -1,0 +1,2410 @@
+//! Inactive protected joint selection boundary. Not included by production lib.rs.
+//!
+//! Decoded records and object hashes are data, never VerifiedReplay authority.
+//! The crate-private replay factory consumes only incremental::CompletedReplay;
+//! production inclusion waits for joint review of that actual sealed observer.
+//! RootedPrivateSelection is private DATA under the established owned lease;
+//! WalletStore remains responsible for age/index/domain validation. PrivateCandidate
+//! is retained solely for cfg(test) flat structural fixture transitions.
+//! Both adapters must seal complete closures, not merely a list of touched pages.
+//! The independent owner-only keyring anchor must remain intact: restoring or
+//! compromising that anchor/identity is outside this threat model. Wallet object
+//! substitution/rollback does not authorize a different protected selection.
+//! The fixture's flat closures are bounded structural test objects, not a claim
+//! about monetary validity or a production lifetime-sized closure representation.
+//!
+//! Migration opens the ESTABLISHED identity/current-head/writer.lock directly.
+//! It neither creates an identity nor accepts a caller-supplied lock/head token.
+//! Future wallet integration must lend this owner's identity file to age, instead
+//! of opening EncryptedStore and acquiring a second writer.lock. Existing v1
+//! state must first be decrypted/validated under this same lock before an adapter
+//! can submit RootedPrivateSelection. Old selected-head bytes remain immutable.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+type Hash = [u8; 32];
+const LEGACY: &[u8] = b"CEC-WALLET-HEAD-v1\n";
+const JOINT: &[u8] = b"CEC-WALLET-JOINT-HEAD-v2\n";
+const NOFOLLOW: i32 = 0x20000; // Linux O_NOFOLLOW; other platforms fail closed.
+const DIRECTORY: i32 = 0x10000;
+const MAX_HEAD: usize = 4096;
+const MAX_RECORD: usize = 1024 * 1024;
+const MAX_DESCRIPTOR: usize = 128 * 1024;
+const MAX_CLOSURE: usize = 256 * 1024;
+const MAX_OBJECT: u64 = 65 * 1024 * 1024;
+const MAX_CLOSURE_OBJECTS: usize = 4096;
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Io,
+    Permissions,
+    Busy,
+    Codec,
+    Limit,
+    Foreign,
+    Stale,
+    Corrupt,
+    MigrationRequired,
+    Poisoned,
+    Unsupported,
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Expected context is checked against the protected selection, not asserted as
+/// replay authority. Genesis/profile verification remains the observer's job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Context {
+    pub network: Hash,
+    pub config: Hash,
+    pub genesis: Hash,
+    pub profile: Hash,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateRoot {
+    namespace: String,
+    root: Hash,
+    count: u64,
+}
+// Complete common-ledger indexes plus witness tree and retained block evidence.
+// The full canonical PagedStateDescriptor is the authoritative metadata binding;
+// these rows must be derived by the sealed adapter, never caller assertions.
+const NAMESPACES: &[&str] = &[
+    "commitment_tree",
+    "spends",
+    "applied",
+    "sealed",
+    "seals",
+    "controls",
+    "root_membership",
+    "commitments",
+    "root_history",
+    "payments",
+    "seal_payments",
+    "unresolved_seals_by_nf",
+    "unresolved_seals",
+    "block_evidence",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayRecord {
+    version: u32,
+    context: Context,
+    wallet: Hash,
+    height: u64,
+    engine_genesis_sha: Hash,
+    chain_id: String,
+    validators_hash: Hash,
+    consensus_hash: Hash,
+    block_version: u64,
+    app_version: u64,
+    native_block_hash: Hash,
+    native_part_set_total: u32,
+    native_part_set_hash: Hash,
+    header_time_seconds: i64,
+    header_time_nanos: u32,
+    results_hash: Hash,
+    header_previous_app_hash: Hash,
+    app_hash: Hash,
+    recovery_global_digest: Hash,
+    paged_descriptor: Vec<u8>,
+    paged_descriptor_sha: Hash,
+    state_roots: Vec<StateRoot>,
+    closure: Hash,
+    public_kind: u8,
+    block_evidence_descriptor: Vec<u8>,
+}
+impl ReplayRecord {
+    fn validate(&self) -> Result<()> {
+        if self.version != 2
+            || self.height > i64::MAX as u64
+            || self.chain_id.is_empty()
+            || self.chain_id.len() > 128
+            || self.header_time_nanos >= 1_000_000_000
+            || self.paged_descriptor.is_empty()
+            || self.paged_descriptor.len() > MAX_DESCRIPTOR
+            || hash(&self.paged_descriptor) != self.paged_descriptor_sha
+            || !matches!(self.public_kind, 1 | 2)
+            || self.block_evidence_descriptor.len() > MAX_HEAD
+            || (self.public_kind == 2
+                && (self.block_evidence_descriptor.is_empty()
+                    || self.closure != self.paged_descriptor_sha))
+            || self.state_roots.len() != NAMESPACES.len()
+            || self
+                .state_roots
+                .iter()
+                .zip(NAMESPACES)
+                .any(|(r, n)| r.namespace != *n)
+            || (self.height > 0
+                && (self.native_part_set_total == 0
+                    || self.native_block_hash == [0; 32]
+                    || self.native_part_set_hash == [0; 32]))
+            || (self.height == 0
+                && (self.native_part_set_total != 0
+                    || self.native_block_hash != [0; 32]
+                    || self.native_part_set_hash != [0; 32]))
+        {
+            return Err(Error::Codec);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Closure {
+    version: u32,
+    context: Context,
+    wallet: Hash,
+    manifest: Hash,
+    objects: Vec<Hash>,
+}
+impl Closure {
+    fn validate(&self) -> Result<()> {
+        if self.version != 1
+            || self.objects.is_empty()
+            || self.objects.len() > MAX_CLOSURE_OBJECTS
+            || !self.objects.windows(2).all(|w| w[0] < w[1])
+            || self.objects.binary_search(&self.manifest).is_err()
+        {
+            return Err(Error::Codec);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Head {
+    version: u32,
+    context: Context,
+    wallet: Hash,
+    generation: u64,
+    previous_head: Hash,
+    private_closure: Hash,
+    private_kind: u8,
+    public_record: Hash,
+}
+#[derive(Clone)]
+enum Selected {
+    Legacy(Hash),
+    Joint(Head, ReplayRecord),
+}
+
+/// Rooted private selection DATA, authorized by the already owned keyring lease.
+/// WalletStore must validate append-only intents/policy, encrypt using the retained
+/// identity, and validate every chosen index before submitting this descriptor.
+/// It cannot change the selected public replay record or create VerifiedReplay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootedPrivateSelection {
+    pub source_selection_sha: Hash,
+    pub manifest_cipher_sha: Hash,
+    pub manifest_cipher_len: u64,
+    pub generation: u64,
+    pub wallet: Hash,
+    pub context: Context,
+    pub rooted_manifest_commitment: Hash,
+    pub legacy_source_cipher_sha: Option<Hash>,
+}
+
+/// Only the crate-private factory consuming actual CompletedReplay constructs
+/// this opaque candidate. It binds the verified previous protected record,
+/// previous height/app hash, all intermediate header previous-state linkages,
+/// complete state/index roots and durable object closure. Serde is DATA ONLY.
+pub struct ReplayCandidate {
+    selected_hash: Hash,
+    record: ReplayRecord,
+    #[cfg(test)]
+    closure: Closure,
+    #[cfg(test)]
+    objects: Vec<Vec<u8>>,
+}
+/// Synthetic bounded flat fixture only; never a production private authority.
+#[cfg(test)]
+struct PrivateCandidate {
+    selected_hash: Hash,
+    context: Context,
+    wallet: Hash,
+    closure: Closure,
+    objects: Vec<Vec<u8>>,
+}
+
+/// Read-only data copied from the independently protected selected replay record.
+/// Serializing this value cannot recreate OpenedJointHead or ReplayCandidate.
+#[derive(Clone, Debug)]
+pub(crate) struct ProtectedReplayData {
+    pub(crate) context: Context,
+    pub(crate) wallet: Hash,
+    pub(crate) height: u64,
+    pub(crate) engine_genesis_sha: Hash,
+    pub(crate) chain_id: String,
+    pub(crate) validators_hash: Hash,
+    pub(crate) consensus_hash: Hash,
+    pub(crate) block_version: u64,
+    pub(crate) app_version: u64,
+    pub(crate) block_hash: Hash,
+    pub(crate) part_set_total: u32,
+    pub(crate) part_set_hash: Hash,
+    pub(crate) time_seconds: i64,
+    pub(crate) time_nanos: u32,
+    pub(crate) result_hash: Hash,
+    pub(crate) header_previous_app_hash: Hash,
+    pub(crate) app_hash: Hash,
+    pub(crate) recovery_global_digest: Hash,
+    pub(crate) paged_descriptor: Vec<u8>,
+    pub(crate) paged_descriptor_sha: Hash,
+    pub(crate) block_evidence_descriptor: Vec<u8>,
+    pub(crate) state_roots: Vec<(String, Hash, u64)>,
+}
+
+pub(crate) type RetainedReplay = ProtectedReplayData;
+
+/// Logical content I/O actually issued by this adapter, including shared read
+/// leases. Counts are cumulative from open; bytes are observed successful read/
+/// write bytes, even before a later failure. Sync counters count actual attempts.
+/// Metadata/permission checks, lock/identity callbacks, cache I/O in other
+/// adapters and physical OS/device I/O are outside these logical counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Work {
+    pub head_reads: u64,
+    pub head_read_bytes: u64,
+    pub head_writes: u64,
+    pub head_write_bytes: u64,
+    pub object_reads: u64,
+    pub object_read_bytes: u64,
+    pub object_writes: u64,
+    pub object_write_bytes: u64,
+    pub file_syncs: u64,
+    pub directory_syncs: u64,
+    /// Failed content open/read/write/sync operations. Bytes after a failed OS
+    /// operation are unknown; this flag/counter forbids claiming complete bytes.
+    pub failed_io_operations: u64,
+}
+#[derive(Default)]
+struct WorkCounters {
+    head_reads: AtomicU64,
+    head_read_bytes: AtomicU64,
+    head_writes: AtomicU64,
+    head_write_bytes: AtomicU64,
+    object_reads: AtomicU64,
+    object_read_bytes: AtomicU64,
+    object_writes: AtomicU64,
+    object_write_bytes: AtomicU64,
+    file_syncs: AtomicU64,
+    directory_syncs: AtomicU64,
+    failed_io_operations: AtomicU64,
+}
+fn count(counter: &AtomicU64, amount: u64) {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        Some(n.saturating_add(amount))
+    });
+}
+impl WorkCounters {
+    fn snapshot(&self) -> Work {
+        Work {
+            head_reads: self.head_reads.load(Ordering::Relaxed),
+            head_read_bytes: self.head_read_bytes.load(Ordering::Relaxed),
+            head_writes: self.head_writes.load(Ordering::Relaxed),
+            head_write_bytes: self.head_write_bytes.load(Ordering::Relaxed),
+            object_reads: self.object_reads.load(Ordering::Relaxed),
+            object_read_bytes: self.object_read_bytes.load(Ordering::Relaxed),
+            object_writes: self.object_writes.load(Ordering::Relaxed),
+            object_write_bytes: self.object_write_bytes.load(Ordering::Relaxed),
+            file_syncs: self.file_syncs.load(Ordering::Relaxed),
+            directory_syncs: self.directory_syncs.load(Ordering::Relaxed),
+            failed_io_operations: self.failed_io_operations.load(Ordering::Relaxed),
+        }
+    }
+    fn io<T>(&self, result: std::io::Result<T>) -> Result<T> {
+        result.map_err(|_| {
+            count(&self.failed_io_operations, 1);
+            Error::Io
+        })
+    }
+    fn sync_file(&self, file: &File) -> Result<()> {
+        count(&self.file_syncs, 1);
+        self.io(file.sync_all())
+    }
+}
+#[derive(Clone, Copy)]
+enum ContentKind {
+    Head,
+    Object,
+}
+/// Internal sole lock owner. No public constructor or raw File conversion.
+struct WriterLock {
+    _file: File,
+    poisoned: AtomicBool,
+    work: WorkCounters,
+}
+
+/// Opaque selected read lease, minted only by an established OpenedJointHead.
+/// Shares the SAME lock FD; no second open/acquire and no deserialization path.
+/// Dropping the actor owner cannot release writer.lock while a lease remains.
+/// The lease does not select heads or mint a candidate from data descriptors.
+pub struct ProtectedReadLease {
+    _lock: Arc<WriterLock>,
+    keyring: PathBuf,
+    selected_sha: Hash,
+    context: Context,
+    wallet: Hash,
+}
+impl ProtectedReadLease {
+    /// Every authenticated query checks this before interpreting rooted data.
+    /// Concurrent queries should check again before returning; mutation must CAS
+    /// the pinned selection even after a successful read. Old immutable data
+    /// may remain valid history, but a changed head invalidates this live lease.
+    pub fn check_current(&self) -> Result<()> {
+        if self._lock.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Poisoned);
+        }
+        directory_file(&self.keyring)?;
+        let current = read_counted(
+            &self.keyring.join("current-head"),
+            0o600,
+            MAX_HEAD,
+            &self._lock.work,
+            ContentKind::Head,
+        )?;
+        if hash(&current) != self.selected_sha {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+    pub fn work(&self) -> Work {
+        self._lock.work.snapshot()
+    }
+    /// Pinned DATA identity for compare-and-select; does not create authority.
+    pub fn selection_hash(&self) -> Hash {
+        self.selected_sha
+    }
+    pub fn expected_context(&self) -> &Context {
+        &self.context
+    }
+    pub fn wallet_identity(&self) -> Hash {
+        self.wallet
+    }
+}
+
+/// Sole authority to select the protected head. No Clone, Deserialize, public
+/// constructor from decoded head, or constructor accepting a lock is provided.
+pub struct OpenedJointHead {
+    keyring: PathBuf,
+    objects: PathBuf,
+    _lock: Arc<WriterLock>,
+    identity: File,
+    selected_bytes: Vec<u8>,
+    selected_hash: Hash,
+    selected: Selected,
+    expected_context: Context,
+    expected_wallet: Hash,
+    poisoned: bool,
+    #[cfg(test)]
+    fail_after_replace: bool,
+}
+
+impl OpenedJointHead {
+    /// Opens an established owner-only keyring, retaining its sole writer lock.
+    /// The object directory must already exist separately; no identity is made.
+    /// A v1 anchor may be opened for later migration, but exposes no replay tip.
+    pub fn open(keyring: &Path, objects: &Path, context: Context, wallet: Hash) -> Result<Self> {
+        if !cfg!(target_os = "linux") {
+            return Err(Error::Unsupported);
+        }
+        private_dir_chain(keyring)?;
+        private_dir_chain(objects)?;
+        let keyring = keyring.canonicalize().map_err(|_| Error::Io)?;
+        let objects = objects.canonicalize().map_err(|_| Error::Io)?;
+        if keyring.starts_with(&objects) || objects.starts_with(&keyring) {
+            return Err(Error::Permissions);
+        }
+        let lock = open_file(&keyring.join("writer.lock"), false, 0o600, MAX_HEAD as u64)?;
+        lock.try_lock().map_err(|_| Error::Busy)?;
+        let identity = open_file(&keyring.join("identity.txt"), false, 0o600, 256)?;
+        if identity.metadata().map_err(|_| Error::Io)?.len() == 0 {
+            return Err(Error::Corrupt);
+        }
+        // Never read, print or recreate the age identity in this module.
+        let work = WorkCounters::default();
+        let bytes = read_counted(
+            &keyring.join("current-head"),
+            0o600,
+            MAX_HEAD,
+            &work,
+            ContentKind::Head,
+        )?;
+        let selected = decode_selection(&bytes, &context, wallet)?;
+        let mut opened = Self {
+            keyring,
+            objects,
+            _lock: Arc::new(WriterLock {
+                _file: lock,
+                poisoned: AtomicBool::new(false),
+                work,
+            }),
+            identity,
+            selected_hash: hash(&bytes),
+            selected_bytes: bytes,
+            selected,
+            expected_context: context,
+            expected_wallet: wallet,
+            poisoned: false,
+            #[cfg(test)]
+            fail_after_replace: false,
+        };
+        opened.validate_selected_objects()?;
+        // Retry durability when reopening after an uncertain selected-head sync.
+        opened.sync_directory(&opened.keyring)?;
+        opened.sync_directory(&opened.objects)?;
+        Ok(opened)
+    }
+
+    /// Bounded exact selector DATA for a coherent encrypted backup. No decoded
+    /// header or restored bytes can create a replay/read authority.
+    pub fn selected_head_bytes(&self) -> Result<Vec<u8>> {
+        self.check_current()?;
+        Ok(self.selected_bytes.clone())
+    }
+    /// Only the selected finite metadata objects, never a lifetime closure list.
+    /// Ciphertext ancestry is streamed by WalletStore; public page descendants
+    /// remain separately hash-authenticated cache data. No identity is exported.
+    pub fn selected_backup_objects(&self) -> Result<Vec<(Hash, Vec<u8>)>> {
+        self.check_current()?;
+        let (head, record) = match &self.selected {
+            Selected::Joint(head, record) => (head, record),
+            _ => return Err(Error::MigrationRequired),
+        };
+        let private_limit = if head.private_kind == 2 {
+            MAX_HEAD
+        } else {
+            MAX_CLOSURE
+        };
+        let public_limit = if record.public_kind == 2 {
+            MAX_DESCRIPTOR
+        } else {
+            MAX_CLOSURE
+        };
+        let mut out = Vec::with_capacity(3);
+        for (id, limit) in [
+            (head.private_closure, private_limit),
+            (head.public_record, MAX_RECORD),
+            (record.closure, public_limit),
+        ] {
+            if !out.iter().any(|(seen, _)| *seen == id) {
+                out.push((id, self.read_object(id, limit)?));
+            }
+        }
+        self.check_current()?;
+        Ok(out)
+    }
+    /// Read a finite historical private backup selection from the independent
+    /// retained keyring anchor under this actual sole writer lease. This is DATA
+    /// only: it cannot continue native replay, authorize a spend, select a head,
+    /// or mint ProtectedReadLease/VerifiedIncremental. The original generation
+    /// is preserved; there is no ancestry walk or refresh to the latest head.
+    pub fn retained_private_backup(
+        &self,
+        selection_sha: Hash,
+    ) -> Result<(Vec<u8>, RootedPrivateSelection, Vec<(Hash, Vec<u8>)>)> {
+        self.check_current()?;
+        let selected = if selection_sha == self.selected_hash {
+            self.selected_bytes.clone()
+        } else {
+            read_counted(
+                &self
+                    .keyring
+                    .join(format!("retained-head-{}", hex_hash(selection_sha))),
+                0o400,
+                MAX_HEAD,
+                &self._lock.work,
+                ContentKind::Head,
+            )?
+        };
+        if hash(&selected) != selection_sha {
+            return Err(Error::Corrupt);
+        }
+        let head = match decode_selection(&selected, &self.expected_context, self.expected_wallet)?
+        {
+            Selected::Joint(head, _) if head.private_kind == 2 => head,
+            _ => return Err(Error::MigrationRequired),
+        };
+        let private_bytes = self.read_object(head.private_closure, MAX_HEAD)?;
+        let private: RootedPrivateSelection = decode(&private_bytes, MAX_HEAD)?;
+        if private.generation != head.generation
+            || private.source_selection_sha != head.previous_head
+            || private.wallet != head.wallet
+            || private.context != head.context
+            || private.manifest_cipher_len == 0
+            || private.manifest_cipher_len > MAX_OBJECT
+            || private.rooted_manifest_commitment == [0; 32]
+        {
+            return Err(Error::Corrupt);
+        }
+        let public_bytes = self.read_object(head.public_record, MAX_RECORD)?;
+        let record: ReplayRecord = decode(&public_bytes, MAX_RECORD)?;
+        record.validate()?;
+        if record.wallet != head.wallet || record.context != head.context {
+            return Err(Error::Foreign);
+        }
+        if record.public_kind != 2 {
+            return Err(Error::Codec);
+        }
+        let descriptor = self.read_object(record.closure, MAX_DESCRIPTOR)?;
+        if descriptor != record.paged_descriptor {
+            return Err(Error::Corrupt);
+        }
+        let mut objects = Vec::with_capacity(3);
+        for item in [
+            (head.private_closure, private_bytes),
+            (head.public_record, public_bytes),
+            (record.closure, descriptor),
+        ] {
+            if !objects.iter().any(|(id, _)| *id == item.0) {
+                objects.push(item);
+            }
+        }
+        self.check_current()?;
+        Ok((selected, private, objects))
+    }
+
+    pub fn work(&self) -> Work {
+        self._lock.work.snapshot()
+    }
+
+    /// Restricted observer restore seam; returned data is NEVER a replay token.
+    /// The observer must additionally restore/validate complete rooted public
+    /// ledger state and pinned native profile before consuming this prefix.
+    pub(crate) fn continuation(&self) -> Result<RetainedReplay> {
+        self.protected_replay_data()
+    }
+
+    pub(crate) fn protected_replay_data(&self) -> Result<ProtectedReplayData> {
+        self.check_current()?;
+        let r = match &self.selected {
+            Selected::Joint(_, r) => r,
+            _ => return Err(Error::MigrationRequired),
+        };
+        Ok(ProtectedReplayData {
+            context: r.context.clone(),
+            wallet: r.wallet,
+            height: r.height,
+            engine_genesis_sha: r.engine_genesis_sha,
+            chain_id: r.chain_id.clone(),
+            validators_hash: r.validators_hash,
+            consensus_hash: r.consensus_hash,
+            block_version: r.block_version,
+            app_version: r.app_version,
+            block_hash: r.native_block_hash,
+            part_set_total: r.native_part_set_total,
+            part_set_hash: r.native_part_set_hash,
+            time_seconds: r.header_time_seconds,
+            time_nanos: r.header_time_nanos,
+            result_hash: r.results_hash,
+            header_previous_app_hash: r.header_previous_app_hash,
+            app_hash: r.app_hash,
+            recovery_global_digest: r.recovery_global_digest,
+            paged_descriptor: r.paged_descriptor.clone(),
+            paged_descriptor_sha: r.paged_descriptor_sha,
+            block_evidence_descriptor: r.block_evidence_descriptor.clone(),
+            state_roots: r
+                .state_roots
+                .iter()
+                .map(|r| (r.namespace.clone(), r.root, r.count))
+                .collect(),
+        })
+    }
+
+    /// Mint a read lease from this actual validated protected selection. This
+    /// releases Rust's owner borrow, allowing private index reads in the actor,
+    /// while retaining the sole real writer lock. A legacy anchor has no replay.
+    pub fn protected_read_lease(&self) -> Result<ProtectedReadLease> {
+        self.check_current()?;
+        if !matches!(self.selected, Selected::Joint(_, _)) {
+            return Err(Error::MigrationRequired);
+        }
+        Ok(ProtectedReadLease {
+            _lock: Arc::clone(&self._lock),
+            keyring: self.keyring.clone(),
+            selected_sha: self.selected_hash,
+            context: self.expected_context.clone(),
+            wallet: self.expected_wallet,
+        })
+    }
+
+    pub fn wallet_identity(&self) -> Result<Hash> {
+        self.check_current()?;
+        Ok(self.expected_wallet)
+    }
+    pub fn expected_context(&self) -> &Context {
+        &self.expected_context
+    }
+    pub fn keyring_directory(&self) -> &Path {
+        &self.keyring
+    }
+    pub fn objects_directory(&self) -> &Path {
+        &self.objects
+    }
+    /// DATA copied from the selected protected private root. WalletStore must
+    /// decrypt/validate the actual manifest and chosen indexes before using it.
+    pub fn private_selection(&self) -> Result<RootedPrivateSelection> {
+        self.check_current()?;
+        match &self.selected {
+            Selected::Joint(head, _) if head.private_kind == 2 => {
+                self.read_rooted_private(head.private_closure)
+            }
+            _ => Err(Error::MigrationRequired),
+        }
+    }
+
+    /// Exact independently protected anchor, usable for migration race rechecks.
+    /// The returned digest alone cannot create a replay or lock capability.
+    pub fn selection_hash(&self) -> Result<Hash> {
+        self.check_current()?;
+        Ok(self.selected_hash)
+    }
+
+    /// Releases the old store before acquiring this lease, then rechecks the
+    /// expected exact v1 anchor under the new sole lock. A concurrent valid write
+    /// refuses migration; the caller must reopen/revalidate, not trust copied data.
+    pub fn open_for_migration(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        expected_v1_head_sha: Hash,
+    ) -> Result<Self> {
+        let opened = Self::open(keyring, objects, context, wallet)?;
+        if !matches!(opened.selected, Selected::Legacy(_))
+            || opened.selected_hash != expected_v1_head_sha
+        {
+            return Err(Error::Stale);
+        }
+        Ok(opened)
+    }
+
+    /// Stage immutable ciphertext DATA only. This does not change selection or
+    /// construct PrivateCandidate; the rooted wallet adapter must validate the
+    /// complete encrypted index/intent/policy closure before sealing a candidate.
+    pub fn stage_ciphertext_object(&mut self, bytes: &[u8]) -> Result<Hash> {
+        self.check_current()?;
+        self.set_poisoned(true);
+        let id = self.publish(bytes)?;
+        self.set_poisoned(false);
+        Ok(id)
+    }
+
+    /// The actual age adapter can read the established identity under this owned
+    /// lease. It must keep plaintext local/zeroizing and acquire no second lock.
+    /// No writer-lock FD or caller supplied authority is accepted or returned.
+    pub fn with_identity_reader<T>(
+        &self,
+        operation: impl FnOnce(&mut File) -> Result<T>,
+    ) -> Result<T> {
+        self.check_current()?;
+        let mut file = open_file(&self.keyring.join("identity.txt"), false, 0o600, 256)?;
+        let original = self.identity.metadata().map_err(|_| Error::Io)?;
+        let current = file.metadata().map_err(|_| Error::Io)?;
+        if original.dev() != current.dev() || original.ino() != current.ino() {
+            return Err(Error::Stale);
+        }
+        operation(&mut file)
+    }
+
+    pub fn generation(&self) -> Result<u64> {
+        self.check_current()?;
+        match &self.selected {
+            Selected::Joint(h, _) => Ok(h.generation),
+            _ => Err(Error::MigrationRequired),
+        }
+    }
+    pub fn replay_height(&self) -> Result<u64> {
+        self.check_current()?;
+        match &self.selected {
+            Selected::Joint(_, r) => Ok(r.height),
+            _ => Err(Error::MigrationRequired),
+        }
+    }
+    /// Data reference for rooted-store restoration; does not create VerifiedReplay.
+    pub fn public_record_hash(&self) -> Result<Hash> {
+        self.check_current()?;
+        match &self.selected {
+            Selected::Joint(h, _) => Ok(h.public_record),
+            _ => Err(Error::MigrationRequired),
+        }
+    }
+    pub fn private_manifest_hash(&self) -> Result<Hash> {
+        self.check_current()?;
+        match &self.selected {
+            Selected::Joint(h, _) if h.private_kind == 2 => Ok(self
+                .read_rooted_private(h.private_closure)?
+                .manifest_cipher_sha),
+            Selected::Joint(h, _) => Ok(self.read_closure(h.private_closure)?.manifest),
+            Selected::Legacy(_) => Err(Error::MigrationRequired),
+        }
+    }
+
+    fn validate_rooted_private(
+        &self,
+        private: &RootedPrivateSelection,
+        generation: u64,
+    ) -> Result<()> {
+        if private.source_selection_sha != self.selected_hash || private.generation != generation {
+            return Err(Error::Stale);
+        }
+        if private.wallet != self.expected_wallet || private.context != self.expected_context {
+            return Err(Error::Foreign);
+        }
+        if private.manifest_cipher_len == 0
+            || private.manifest_cipher_len > MAX_OBJECT
+            || private.rooted_manifest_commitment == [0; 32]
+        {
+            return Err(Error::Limit);
+        }
+        if let Some(source) = private.legacy_source_cipher_sha {
+            self.read_object(source, MAX_OBJECT as usize)?;
+        }
+        let bytes = self.read_object(private.manifest_cipher_sha, MAX_OBJECT as usize)?;
+        if bytes.len() as u64 != private.manifest_cipher_len {
+            return Err(Error::Corrupt);
+        }
+        // Actual age authentication and complete chosen-index validation occur in
+        // WalletStore under with_identity_reader, never inferred from this header.
+        if !bytes.starts_with(b"age-encryption.org/v1\n") {
+            return Err(Error::Codec);
+        }
+        let f = open_file(
+            &self.objects.join(hex_hash(private.manifest_cipher_sha)),
+            false,
+            0o400,
+            MAX_OBJECT,
+        )?;
+        self._lock.work.sync_file(&f)?;
+        self.sync_directory(&self.objects)
+    }
+    fn read_rooted_private(&self, id: Hash) -> Result<RootedPrivateSelection> {
+        decode(&self.read_object(id, MAX_HEAD)?, MAX_HEAD)
+    }
+
+    pub fn commit_private(&mut self, private: RootedPrivateSelection) -> Result<()> {
+        self.check_current()?;
+        let (old, record) = match &self.selected {
+            Selected::Joint(h, r) => (h.clone(), r.clone()),
+            _ => return Err(Error::MigrationRequired),
+        };
+        let generation = old.generation.checked_add(1).ok_or(Error::Limit)?;
+        if let Err(error) = self.validate_rooted_private(&private, generation) {
+            if error == Error::Io {
+                self.set_poisoned(true);
+            }
+            return Err(error);
+        }
+        self.set_poisoned(true);
+        let private_closure = self.publish(&canonical(&private, MAX_HEAD)?)?;
+        self.install(
+            Head {
+                generation,
+                previous_head: self.selected_hash,
+                private_closure,
+                private_kind: 2,
+                ..old
+            },
+            record,
+        )
+    }
+
+    fn check_replay_source(
+        &self,
+        source_public: Option<Hash>,
+        source_selection: Hash,
+    ) -> Result<()> {
+        self.check_current()?;
+        match (source_public, &self.selected) {
+            (Some(source), Selected::Joint(head, _)) if source == head.public_record => Ok(()),
+            (None, Selected::Legacy(_)) if source_selection == self.selected_hash => Ok(()),
+            _ => Err(Error::Stale),
+        }
+    }
+
+    /// Only the genuine incremental observer seal can authorize a changed public
+    /// record. No public factory accepts decoded roots or serialized replay data.
+    /// CompletedReplay is minted after full native completion AND shared evaluator
+    /// activation; its retained paged repositories already own durable closures.
+    #[cfg(not(test))]
+    pub(crate) fn prepare_replay_candidate(
+        &self,
+        completed: crate::incremental::CompletedReplay,
+    ) -> Result<ReplayCandidate> {
+        self.check_current()?;
+        // Long public verification may overlap private intent/outbox commits.
+        // Rebase ONLY a sealed completion whose exact source public record is
+        // still selected; no public root/context or new block is reinterpreted.
+        self.check_replay_source(
+            completed.source_public_record_hash(),
+            completed.source_selection_hash(),
+        )?;
+        match &self.selected {
+            Selected::Joint(_, retained)
+                if completed.source_height() != retained.height
+                    || completed.source_app_hash() != retained.app_hash =>
+            {
+                return Err(Error::Corrupt);
+            }
+            Selected::Legacy(_) if completed.source_height() != 0 => return Err(Error::Corrupt),
+            _ => (),
+        }
+        let context = completed.context();
+        let context = Context {
+            network: context.network,
+            config: context.config,
+            genesis: completed.genesis_hash(),
+            profile: context.profile,
+        };
+        if context != self.expected_context {
+            return Err(Error::Foreign);
+        }
+        let descriptor_bytes = completed.paged_descriptor().to_vec();
+        if descriptor_bytes.len() > MAX_DESCRIPTOR {
+            return Err(Error::Limit);
+        }
+        let descriptor = cec_ledger::paged_state::PagedStateDescriptor::decode(&descriptor_bytes)
+            .map_err(|_| Error::Corrupt)?;
+        if descriptor.encode().map_err(|_| Error::Corrupt)? != descriptor_bytes
+            || descriptor.context().network != context.network
+            || descriptor.context().config != context.config
+            || descriptor.context().profile != context.profile
+            || descriptor.genesis() != context.genesis
+            || descriptor.state_hash() != completed.app_hash()
+        {
+            return Err(Error::Corrupt);
+        }
+        let evidence_bytes = completed.block_evidence_descriptor().to_vec();
+        if evidence_bytes.len() > MAX_HEAD {
+            return Err(Error::Limit);
+        }
+        let evidence =
+            cec_ledger::page_store::Root::decode(&evidence_bytes).map_err(|_| Error::Corrupt)?;
+        let prefix = completed.native_prefix();
+        if prefix.height() != descriptor.height() || evidence.count() != prefix.height() {
+            return Err(Error::Corrupt);
+        }
+        let mut roots = vec![StateRoot {
+            namespace: "commitment_tree".into(),
+            root: descriptor.root(),
+            count: descriptor.tree_size(),
+        }];
+        for (name, root) in cec_ledger::paged_state::PagedStateDescriptor::index_names()
+            .iter()
+            .zip(descriptor.index_roots())
+        {
+            roots.push(StateRoot {
+                namespace: (*name).to_string(),
+                root: root.commitment(),
+                count: root.count(),
+            });
+        }
+        roots.push(StateRoot {
+            namespace: "block_evidence".into(),
+            root: evidence.commitment(),
+            count: evidence.count(),
+        });
+        let record = ReplayRecord {
+            version: 2,
+            context,
+            wallet: self.expected_wallet,
+            height: prefix.height(),
+            engine_genesis_sha: prefix.engine_genesis_sha().map_err(|_| Error::Corrupt)?,
+            chain_id: prefix.chain_id().to_string(),
+            validators_hash: prefix.validators_hash().map_err(|_| Error::Corrupt)?,
+            consensus_hash: prefix.consensus_hash().map_err(|_| Error::Corrupt)?,
+            block_version: prefix.block_version(),
+            app_version: prefix.app_version(),
+            native_block_hash: prefix.block_hash().map_err(|_| Error::Corrupt)?,
+            native_part_set_total: prefix.part_set_total(),
+            native_part_set_hash: prefix.part_set_hash().map_err(|_| Error::Corrupt)?,
+            header_time_seconds: prefix.time_seconds(),
+            header_time_nanos: prefix.time_nanos(),
+            results_hash: prefix.result_hash().map_err(|_| Error::Corrupt)?,
+            header_previous_app_hash: completed.previous_app_hash(),
+            app_hash: completed.app_hash(),
+            recovery_global_digest: descriptor.recovery_digest(),
+            paged_descriptor_sha: hash(&descriptor_bytes),
+            closure: hash(&descriptor_bytes),
+            paged_descriptor: descriptor_bytes,
+            state_roots: roots,
+            public_kind: 2,
+            block_evidence_descriptor: evidence_bytes,
+        };
+        record.validate()?;
+        Ok(ReplayCandidate {
+            selected_hash: self.selected_hash,
+            record,
+        })
+    }
+
+    pub fn commit_joint(
+        &mut self,
+        private: RootedPrivateSelection,
+        replay: ReplayCandidate,
+    ) -> Result<()> {
+        self.check_current()?;
+        if replay.selected_hash != self.selected_hash {
+            return Err(Error::Stale);
+        }
+        replay.record.validate()?;
+        if replay.record.public_kind != 2
+            || replay.record.context != self.expected_context
+            || replay.record.wallet != self.expected_wallet
+        {
+            return Err(Error::Foreign);
+        }
+        let generation = match &self.selected {
+            Selected::Joint(h, old) => {
+                if replay.record.height <= old.height {
+                    return Err(Error::Stale);
+                }
+                if replay.record.engine_genesis_sha != old.engine_genesis_sha
+                    || replay.record.chain_id != old.chain_id
+                    || replay.record.validators_hash != old.validators_hash
+                    || replay.record.consensus_hash != old.consensus_hash
+                    || replay.record.block_version != old.block_version
+                    || replay.record.app_version != old.app_version
+                {
+                    return Err(Error::Foreign);
+                }
+                h.generation.checked_add(1).ok_or(Error::Limit)?
+            }
+            Selected::Legacy(anchor) => {
+                if private.legacy_source_cipher_sha != Some(*anchor) {
+                    return Err(Error::Corrupt);
+                }
+                // Retain exact original ciphertext, not only its public hash.
+                self.read_object(*anchor, MAX_OBJECT as usize)?;
+                0
+            }
+        };
+        if let Err(error) = self.validate_rooted_private(&private, generation) {
+            if error == Error::Io {
+                self.set_poisoned(true);
+            }
+            return Err(error);
+        }
+        self.set_poisoned(true);
+        let private_closure = self.publish(&canonical(&private, MAX_HEAD)?)?;
+        let descriptor = self.publish(&replay.record.paged_descriptor)?;
+        if descriptor != replay.record.closure {
+            return Err(Error::Corrupt);
+        }
+        let public_record = self.publish(&canonical(&replay.record, MAX_RECORD)?)?;
+        self.install(
+            Head {
+                version: 2,
+                context: self.expected_context.clone(),
+                wallet: self.expected_wallet,
+                generation,
+                previous_head: self.selected_hash,
+                private_closure,
+                private_kind: 2,
+                public_record,
+            },
+            replay.record,
+        )
+    }
+
+    /// Ordinary private commits cannot supply or change a public reference.
+    #[cfg(test)]
+    fn commit_fixture_private(&mut self, candidate: PrivateCandidate) -> Result<()> {
+        self.check_current()?;
+        let (old, record) = match &self.selected {
+            Selected::Joint(h, r) => (h.clone(), r.clone()),
+            _ => return Err(Error::MigrationRequired),
+        };
+        self.check_private(&candidate)?;
+        let generation = old.generation.checked_add(1).ok_or(Error::Limit)?;
+        self.set_poisoned(true);
+        let private_closure = self.persist_closure(&candidate.closure, &candidate.objects)?;
+        let next = Head {
+            generation,
+            previous_head: self.selected_hash,
+            private_closure,
+            public_record: old.public_record,
+            ..old
+        };
+        self.install(next, record)
+    }
+
+    /// Selects private and public changes together, after BOTH closures are durable.
+    /// The opaque candidates must target this exact selected head, not a decoded
+    /// generation number. Migration also binds the retained legacy ciphertext hash.
+    #[cfg(test)]
+    fn commit_fixture_replay(
+        &mut self,
+        private: PrivateCandidate,
+        replay: ReplayCandidate,
+    ) -> Result<()> {
+        self.check_current()?;
+        self.check_private(&private)?;
+        if replay.selected_hash != self.selected_hash {
+            return Err(Error::Stale);
+        }
+        replay.record.validate()?;
+        if replay.record.context != self.expected_context
+            || replay.record.wallet != self.expected_wallet
+        {
+            return Err(Error::Foreign);
+        }
+        let generation = match &self.selected {
+            Selected::Joint(h, old) => {
+                if replay.record.engine_genesis_sha != old.engine_genesis_sha
+                    || replay.record.chain_id != old.chain_id
+                    || replay.record.validators_hash != old.validators_hash
+                    || replay.record.consensus_hash != old.consensus_hash
+                    || replay.record.block_version != old.block_version
+                    || replay.record.app_version != old.app_version
+                {
+                    return Err(Error::Foreign);
+                }
+                if replay.record.height <= old.height {
+                    return Err(Error::Stale);
+                }
+                // Full intermediate previous-state/header checks belong to the
+                // sealed observer factory. A final header hash cannot stand in.
+                h.generation.checked_add(1).ok_or(Error::Limit)?
+            }
+            Selected::Legacy(anchor) => {
+                if private.closure.manifest != *anchor {
+                    return Err(Error::Corrupt);
+                }
+                0
+            }
+        };
+        if hash(&canonical(&replay.closure, MAX_CLOSURE)?) != replay.record.closure {
+            return Err(Error::Corrupt);
+        }
+        self.set_poisoned(true);
+        let private_closure = self.persist_closure(&private.closure, &private.objects)?;
+        self.persist_closure(&replay.closure, &replay.objects)?;
+        let public_record = self.publish(&canonical(&replay.record, MAX_RECORD)?)?;
+        let next = Head {
+            version: 2,
+            context: self.expected_context.clone(),
+            wallet: self.expected_wallet,
+            generation,
+            previous_head: self.selected_hash,
+            private_closure,
+            private_kind: 1,
+            public_record,
+        };
+        self.install(next, replay.record)
+    }
+
+    #[cfg(test)]
+    fn check_private(&self, candidate: &PrivateCandidate) -> Result<()> {
+        if candidate.selected_hash != self.selected_hash {
+            return Err(Error::Stale);
+        }
+        if candidate.context != self.expected_context
+            || candidate.wallet != self.expected_wallet
+            || candidate.closure.context != self.expected_context
+            || candidate.closure.wallet != self.expected_wallet
+        {
+            return Err(Error::Foreign);
+        }
+        candidate.closure.validate()
+    }
+    fn set_poisoned(&mut self, value: bool) {
+        self.poisoned = value;
+        self._lock.poisoned.store(value, Ordering::Release);
+    }
+    fn ensure_usable(&self) -> Result<()> {
+        if self.poisoned {
+            Err(Error::Poisoned)
+        } else {
+            Ok(())
+        }
+    }
+    fn check_current(&self) -> Result<()> {
+        self.ensure_usable()?;
+        if read_counted(
+            &self.keyring.join("current-head"),
+            0o600,
+            MAX_HEAD,
+            &self._lock.work,
+            ContentKind::Head,
+        )? != self.selected_bytes
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+    fn read_object(&self, id: Hash, limit: usize) -> Result<Vec<u8>> {
+        let bytes = read_counted(
+            &self.objects.join(hex_hash(id)),
+            0o400,
+            limit,
+            &self._lock.work,
+            ContentKind::Object,
+        )?;
+        if hash(&bytes) != id {
+            return Err(Error::Corrupt);
+        }
+        Ok(bytes)
+    }
+    fn read_closure(&self, id: Hash) -> Result<Closure> {
+        let closure: Closure = decode(&self.read_object(id, MAX_CLOSURE)?, MAX_CLOSURE)?;
+        closure.validate()?;
+        if closure.context != self.expected_context || closure.wallet != self.expected_wallet {
+            return Err(Error::Foreign);
+        }
+        Ok(closure)
+    }
+    fn validate_closure_objects(&self, closure: &Closure) -> Result<()> {
+        closure.validate()?;
+        for id in &closure.objects {
+            let file = open_file(&self.objects.join(hex_hash(*id)), false, 0o400, MAX_OBJECT)
+                .map_err(|e| {
+                    count(&self._lock.work.failed_io_operations, 1);
+                    e
+                })?;
+            count(&self._lock.work.object_reads, 1);
+            let mut digest = Sha256::new();
+            let mut reader = file;
+            let mut buffer = [0; 64 * 1024];
+            loop {
+                let n = self._lock.work.io(reader.read(&mut buffer))?;
+                count(&self._lock.work.object_read_bytes, n as u64);
+                if n == 0 {
+                    break;
+                }
+                digest.update(&buffer[..n]);
+            }
+            let actual: Hash = digest.finalize().into();
+            if actual != *id {
+                return Err(Error::Corrupt);
+            }
+            self._lock.work.sync_file(&reader)?;
+        }
+        self.sync_directory(&self.objects)
+    }
+    fn validate_selected_objects(&mut self) -> Result<()> {
+        if let Selected::Joint(head, _) = &self.selected {
+            let head = head.clone();
+            let record: ReplayRecord = decode(
+                &self.read_object(head.public_record, MAX_RECORD)?,
+                MAX_RECORD,
+            )?;
+            record.validate()?;
+            if record.context != head.context || record.wallet != head.wallet {
+                return Err(Error::Foreign);
+            }
+            match head.private_kind {
+                1 if cfg!(test) => {
+                    self.validate_closure_objects(&self.read_closure(head.private_closure)?)?
+                }
+                2 => {
+                    let private = self.read_rooted_private(head.private_closure)?;
+                    if private.context != head.context
+                        || private.wallet != head.wallet
+                        || private.generation != head.generation
+                        || private.source_selection_sha != head.previous_head
+                    {
+                        return Err(Error::Foreign);
+                    }
+                    let bytes =
+                        self.read_object(private.manifest_cipher_sha, MAX_OBJECT as usize)?;
+                    if bytes.len() as u64 != private.manifest_cipher_len
+                        || !bytes.starts_with(b"age-encryption.org/v1\n")
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                }
+                _ => return Err(Error::Codec),
+            }
+            match record.public_kind {
+                1 if cfg!(test) => {
+                    self.validate_closure_objects(&self.read_closure(record.closure)?)?
+                }
+                2 => {
+                    if self.read_object(record.closure, MAX_DESCRIPTOR)? != record.paged_descriptor
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    // Rooted restore and complete state validation precede replay
+                    // capability construction in incremental, not in this codec.
+                }
+                _ => return Err(Error::Codec),
+            }
+            self.selected = Selected::Joint(head, record);
+        }
+        Ok(())
+    }
+    fn persist_closure(&self, closure: &Closure, objects: &[Vec<u8>]) -> Result<Hash> {
+        closure.validate()?;
+        if closure.context != self.expected_context || closure.wallet != self.expected_wallet {
+            return Err(Error::Foreign);
+        }
+        if objects.len() > MAX_CLOSURE_OBJECTS {
+            return Err(Error::Limit);
+        }
+        let mut supplied: Vec<Hash> = objects.iter().map(|v| hash(v)).collect();
+        supplied.sort();
+        if supplied != closure.objects {
+            return Err(Error::Corrupt);
+        }
+        let total = objects
+            .iter()
+            .try_fold(0usize, |n, v| n.checked_add(v.len()).ok_or(Error::Limit))?;
+        if total > MAX_OBJECT as usize {
+            return Err(Error::Limit);
+        }
+        for bytes in objects {
+            self.publish(bytes)?;
+        }
+        self.validate_closure_objects(closure)?;
+        self.publish(&canonical(closure, MAX_CLOSURE)?)
+    }
+    fn publish(&self, bytes: &[u8]) -> Result<Hash> {
+        if bytes.len() as u64 > MAX_OBJECT {
+            return Err(Error::Limit);
+        }
+        let id = hash(bytes);
+        let final_path = self.objects.join(hex_hash(id));
+        if fs::symlink_metadata(&final_path).is_ok() {
+            if self.read_object(id, MAX_OBJECT as usize)? != bytes {
+                return Err(Error::Corrupt);
+            }
+            // A prior attempt may have failed after linking but before dirsync.
+            self.sync_directory(&self.objects)?;
+            return Ok(id);
+        }
+        let temporary = temporary(&self.objects, "object");
+        durable_counted(
+            &temporary,
+            bytes,
+            0o400,
+            &self._lock.work,
+            ContentKind::Object,
+        )?;
+        self.sync_directory(&self.objects)?;
+        match fs::hard_link(&temporary, &final_path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(_) => return Err(Error::Io),
+        }
+        if self.read_object(id, MAX_OBJECT as usize)? != bytes {
+            return Err(Error::Corrupt);
+        }
+        self.sync_directory(&self.objects)?;
+        // Preserve both successful immutable aliases and failed temporary evidence.
+        Ok(id)
+    }
+    fn install(&mut self, head: Head, record: ReplayRecord) -> Result<()> {
+        let mut encoded = JOINT.to_vec();
+        encoded.extend(canonical(&head, MAX_HEAD - JOINT.len())?);
+        // Retain exact previous independent anchor in the keyring, not the wallet.
+        let history = self
+            .keyring
+            .join(format!("retained-head-{}", hex_hash(self.selected_hash)));
+        if history.exists() {
+            if read_counted(
+                &history,
+                0o400,
+                MAX_HEAD,
+                &self._lock.work,
+                ContentKind::Head,
+            )? != self.selected_bytes
+            {
+                return Err(Error::Corrupt);
+            }
+            self.sync_directory(&self.keyring)?;
+        } else {
+            let temporary = temporary(&self.keyring, "retained-head");
+            durable_counted(
+                &temporary,
+                &self.selected_bytes,
+                0o400,
+                &self._lock.work,
+                ContentKind::Head,
+            )?;
+            self.sync_directory(&self.keyring)?;
+            fs::hard_link(&temporary, &history).map_err(|_| Error::Io)?;
+            self.sync_directory(&self.keyring)?;
+        }
+        if read_counted(
+            &self.keyring.join("current-head"),
+            0o600,
+            MAX_HEAD,
+            &self._lock.work,
+            ContentKind::Head,
+        )? != self.selected_bytes
+        {
+            return Err(Error::Stale);
+        }
+        let temporary = temporary(&self.keyring, "selected-head");
+        durable_counted(
+            &temporary,
+            &encoded,
+            0o600,
+            &self._lock.work,
+            ContentKind::Head,
+        )?;
+        self.sync_directory(&self.keyring)?;
+        fs::rename(&temporary, self.keyring.join("current-head")).map_err(|_| Error::Io)?;
+        #[cfg(test)]
+        if self.fail_after_replace {
+            return Err(Error::Io);
+        }
+        self.sync_directory(&self.keyring)?;
+        self.selected_hash = hash(&encoded);
+        self.selected_bytes = encoded;
+        self.selected = Selected::Joint(head, record);
+        self.set_poisoned(false);
+        Ok(())
+    }
+    fn sync_directory(&self, dir: &Path) -> Result<()> {
+        let directory = directory_file(dir).map_err(|e| {
+            count(&self._lock.work.failed_io_operations, 1);
+            e
+        })?;
+        count(&self._lock.work.directory_syncs, 1);
+        self._lock.work.io(directory.sync_all())
+    }
+
+    /// Retained FD for future age adapter. Crate-private; no public identity bytes.
+    /// The adapter must not acquire writer.lock independently while this is alive.
+    #[allow(dead_code)]
+    pub(crate) fn established_identity_file(&self) -> Result<&File> {
+        self.ensure_usable()?;
+        Ok(&self.identity)
+    }
+}
+
+fn decode_selection(bytes: &[u8], context: &Context, wallet: Hash) -> Result<Selected> {
+    if bytes.starts_with(LEGACY) && bytes.len() == LEGACY.len() + 32 {
+        return Ok(Selected::Legacy(
+            bytes[LEGACY.len()..].try_into().map_err(|_| Error::Codec)?,
+        ));
+    }
+    if !bytes.starts_with(JOINT) {
+        return Err(Error::Codec);
+    }
+    let head: Head = decode(&bytes[JOINT.len()..], MAX_HEAD - JOINT.len())?;
+    if head.version != 2 {
+        return Err(Error::Codec);
+    }
+    if head.context != *context || head.wallet != wallet {
+        return Err(Error::Foreign);
+    }
+    // Record loaded and validated from its exact immutable hash by open().
+    let placeholder = ReplayRecord {
+        version: 2,
+        context: context.clone(),
+        wallet,
+        height: 0,
+        engine_genesis_sha: [0; 32],
+        chain_id: String::new(),
+        validators_hash: [0; 32],
+        consensus_hash: [0; 32],
+        block_version: 0,
+        app_version: 0,
+        native_block_hash: [0; 32],
+        native_part_set_total: 0,
+        native_part_set_hash: [0; 32],
+        header_time_seconds: 0,
+        header_time_nanos: 0,
+        results_hash: [0; 32],
+        header_previous_app_hash: [0; 32],
+        app_hash: [0; 32],
+        recovery_global_digest: [0; 32],
+        paged_descriptor: Vec::new(),
+        paged_descriptor_sha: [0; 32],
+        state_roots: Vec::new(),
+        closure: [0; 32],
+        public_kind: 1,
+        block_evidence_descriptor: Vec::new(),
+    };
+    Ok(Selected::Joint(head, placeholder))
+}
+fn canonical<T: Serialize>(value: &T, limit: usize) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(value).map_err(|_| Error::Codec)?;
+    if bytes.len() > limit {
+        return Err(Error::Limit);
+    }
+    Ok(bytes)
+}
+fn decode<T: for<'de> Deserialize<'de> + Serialize>(bytes: &[u8], limit: usize) -> Result<T> {
+    if bytes.len() > limit {
+        return Err(Error::Limit);
+    }
+    let value: T = serde_json::from_slice(bytes).map_err(|_| Error::Codec)?;
+    if canonical(&value, limit)? != bytes {
+        return Err(Error::Codec);
+    }
+    Ok(value)
+}
+fn hash(bytes: &[u8]) -> Hash {
+    Sha256::digest(bytes).into()
+}
+fn hex_hash(id: Hash) -> String {
+    id.iter().map(|v| format!("{v:02x}")).collect()
+}
+fn temporary(dir: &Path, name: &str) -> PathBuf {
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    dir.join(format!(".{name}-{}-{now}-{sequence}", std::process::id()))
+}
+fn owner() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // Linux-only open() gate; no dependency or credential handling.
+    unsafe { geteuid() }
+}
+fn directory_file(path: &Path) -> Result<File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(NOFOLLOW | DIRECTORY)
+        .open(path)
+        .map_err(|_| Error::Permissions)?;
+    let m = f.metadata().map_err(|_| Error::Io)?;
+    if !m.is_dir() || m.uid() != owner() || m.mode() & 0o777 != 0o700 {
+        return Err(Error::Permissions);
+    }
+    Ok(f)
+}
+fn private_dir_chain(path: &Path) -> Result<()> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|_| Error::Io)?.join(path)
+    };
+    let mut cursor = PathBuf::new();
+    for component in absolute.components() {
+        if matches!(component, std::path::Component::ParentDir) {
+            return Err(Error::Permissions);
+        }
+        cursor.push(component);
+        let m = fs::symlink_metadata(&cursor).map_err(|_| Error::Io)?;
+        if !m.is_dir() || m.file_type().is_symlink() {
+            return Err(Error::Permissions);
+        }
+    }
+    directory_file(path)?;
+    Ok(())
+}
+fn open_file(path: &Path, write: bool, mode: u32, max: u64) -> Result<File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .write(write)
+        .custom_flags(NOFOLLOW)
+        .open(path)
+        .map_err(|_| Error::Permissions)?;
+    let m = f.metadata().map_err(|_| Error::Io)?;
+    if !m.is_file() || m.uid() != owner() || m.mode() & 0o777 != mode {
+        return Err(Error::Permissions);
+    }
+    if m.len() > max {
+        return Err(Error::Limit);
+    }
+    Ok(f)
+}
+fn read_counted(
+    path: &Path,
+    mode: u32,
+    max: usize,
+    work: &WorkCounters,
+    kind: ContentKind,
+) -> Result<Vec<u8>> {
+    let mut file = open_file(path, false, mode, max as u64).map_err(|e| {
+        count(&work.failed_io_operations, 1);
+        e
+    })?;
+    let (files, bytes_counter) = match kind {
+        ContentKind::Head => (&work.head_reads, &work.head_read_bytes),
+        ContentKind::Object => (&work.object_reads, &work.object_read_bytes),
+    };
+    count(files, 1);
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let remaining = (max + 1).saturating_sub(bytes.len());
+        if remaining == 0 {
+            return Err(Error::Limit);
+        }
+        let limit = remaining.min(buffer.len());
+        let n = match file.read(&mut buffer[..limit]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => work.io(result)?,
+        };
+        count(bytes_counter, n as u64);
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..n]);
+    }
+    if bytes.len() > max {
+        return Err(Error::Limit);
+    }
+    Ok(bytes)
+}
+fn durable_counted(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    work: &WorkCounters,
+    kind: ContentKind,
+) -> Result<()> {
+    let mut file = work.io(OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(NOFOLLOW)
+        .open(path))?;
+    let (files, bytes_counter) = match kind {
+        ContentKind::Head => (&work.head_writes, &work.head_write_bytes),
+        ContentKind::Object => (&work.object_writes, &work.object_write_bytes),
+    };
+    count(files, 1);
+    let mut written = 0;
+    while written < bytes.len() {
+        let n = match file.write(&bytes[written..]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => work.io(result)?,
+        };
+        if n == 0 {
+            count(&work.failed_io_operations, 1);
+            return Err(Error::Io);
+        }
+        count(bytes_counter, n as u64);
+        written += n;
+    }
+    work.sync_file(&file)?;
+    work.io(file.set_permissions(fs::Permissions::from_mode(mode)))?;
+    work.sync_file(&file)
+}
+#[cfg(test)]
+fn read_file(path: &Path, mode: u32, max: usize) -> Result<Vec<u8>> {
+    let f = open_file(path, false, mode, max as u64)?;
+    let mut bytes = Vec::new();
+    f.take((max + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Io)?;
+    if bytes.len() > max {
+        return Err(Error::Limit);
+    }
+    Ok(bytes)
+}
+#[cfg(test)]
+fn durable_new(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(NOFOLLOW)
+        .open(path)
+        .map_err(|_| Error::Io)?;
+    f.write_all(bytes).map_err(|_| Error::Io)?;
+    f.sync_all().map_err(|_| Error::Io)?;
+    f.set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(|_| Error::Io)?;
+    f.sync_all().map_err(|_| Error::Io)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, DirBuilderExt};
+
+    struct Fixture {
+        root: PathBuf,
+        keyring: PathBuf,
+        objects: PathBuf,
+        context: Context,
+        wallet: Hash,
+        legacy: Vec<u8>,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let root = temporary(&std::env::temp_dir(), "llwr-joint-fixture");
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let keyring = root.join("keyring");
+            let objects = root.join("objects");
+            fs::DirBuilder::new().mode(0o700).create(&keyring).unwrap();
+            fs::DirBuilder::new().mode(0o700).create(&objects).unwrap();
+            // Synthetic structural identity marker; no age/monetary claim.
+            durable_new(
+                &keyring.join("identity.txt"),
+                b"fixture-only-identity\n",
+                0o600,
+            )
+            .unwrap();
+            durable_new(&keyring.join("writer.lock"), b"", 0o600).unwrap();
+            let legacy = b"fixture-only-prior-ciphertext".to_vec();
+            let mut anchor = LEGACY.to_vec();
+            anchor.extend(hash(&legacy));
+            durable_new(&keyring.join("current-head"), &anchor, 0o600).unwrap();
+            Self {
+                root,
+                keyring,
+                objects,
+                context: Context {
+                    network: [1; 32],
+                    config: [2; 32],
+                    genesis: [3; 32],
+                    profile: [4; 32],
+                },
+                wallet: [5; 32],
+                legacy,
+            }
+        }
+        fn open(&self) -> Result<OpenedJointHead> {
+            OpenedJointHead::open(
+                &self.keyring,
+                &self.objects,
+                self.context.clone(),
+                self.wallet,
+            )
+        }
+        fn initialized(&self) -> OpenedJointHead {
+            let mut opened = self.open().unwrap();
+            let private = private(&opened, self.legacy.clone());
+            let replay = replay(&opened, 3);
+            opened.commit_fixture_replay(private, replay).unwrap();
+            opened
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // Only disposable structural fixture directory created above.
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+    fn closure(opened: &OpenedJointHead, objects: &[Vec<u8>]) -> Closure {
+        let mut ids: Vec<_> = objects.iter().map(|v| hash(v)).collect();
+        ids.sort();
+        Closure {
+            version: 1,
+            context: opened.expected_context.clone(),
+            wallet: opened.expected_wallet,
+            manifest: hash(&objects[0]),
+            objects: ids,
+        }
+    }
+    fn private(opened: &OpenedJointHead, bytes: Vec<u8>) -> PrivateCandidate {
+        let objects = vec![bytes];
+        PrivateCandidate {
+            selected_hash: opened.selected_hash,
+            context: opened.expected_context.clone(),
+            wallet: opened.expected_wallet,
+            closure: closure(opened, &objects),
+            objects,
+        }
+    }
+    fn replay(opened: &OpenedJointHead, height: u64) -> ReplayCandidate {
+        let objects = vec![format!("fixture-only-public-state-{height}").into_bytes()];
+        let closure = closure(opened, &objects);
+        let record = ReplayRecord {
+            version: 2,
+            context: opened.expected_context.clone(),
+            wallet: opened.expected_wallet,
+            height,
+            engine_genesis_sha: [6; 32],
+            chain_id: "fixture-chain".into(),
+            validators_hash: [7; 32],
+            consensus_hash: [8; 32],
+            block_version: 11,
+            app_version: 1,
+            native_block_hash: [9; 32],
+            native_part_set_total: 2,
+            native_part_set_hash: [10; 32],
+            header_time_seconds: 1_800_000_000,
+            header_time_nanos: 123,
+            results_hash: [11; 32],
+            header_previous_app_hash: [12; 32],
+            app_hash: [13; 32],
+            recovery_global_digest: [14; 32],
+            paged_descriptor: br#"{"fixture_only":true}"#.to_vec(),
+            paged_descriptor_sha: hash(br#"{"fixture_only":true}"#),
+            state_roots: NAMESPACES
+                .iter()
+                .map(|n| StateRoot {
+                    namespace: n.to_string(),
+                    root: hash(n.as_bytes()),
+                    count: height,
+                })
+                .collect(),
+            closure: hash(&canonical(&closure, MAX_CLOSURE).unwrap()),
+            public_kind: 1,
+            block_evidence_descriptor: Vec::new(),
+        };
+        ReplayCandidate {
+            selected_hash: opened.selected_hash,
+            record,
+            closure,
+            objects,
+        }
+    }
+
+    #[test]
+    fn established_lock_is_owned_and_identity_is_unchanged() {
+        let fixture = Fixture::new();
+        let identity = fs::read(fixture.keyring.join("identity.txt")).unwrap();
+        let opened = fixture.open().unwrap();
+        assert!(matches!(fixture.open(), Err(Error::Busy)));
+        assert_eq!(opened.replay_height(), Err(Error::MigrationRequired));
+        drop(opened);
+        assert!(fixture.open().is_ok());
+        assert_eq!(
+            fs::read(fixture.keyring.join("identity.txt")).unwrap(),
+            identity
+        );
+    }
+    #[test]
+    fn migration_retains_exact_independent_old_anchor() {
+        let fixture = Fixture::new();
+        let old = fs::read(fixture.keyring.join("current-head")).unwrap();
+        let opened = fixture.initialized();
+        assert_eq!(opened.replay_height(), Ok(3));
+        assert_eq!(opened.generation(), Ok(0));
+        assert_eq!(
+            read_file(
+                &fixture
+                    .keyring
+                    .join(format!("retained-head-{}", hex_hash(hash(&old)))),
+                0o400,
+                MAX_HEAD
+            )
+            .unwrap(),
+            old
+        );
+        drop(opened);
+        let restored = fixture.open().unwrap();
+        assert_eq!(restored.replay_height(), Ok(3));
+        assert_eq!(restored.private_manifest_hash(), Ok(hash(&fixture.legacy)));
+    }
+    #[test]
+    fn private_commit_retains_exact_public_reference_and_native_prefix() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let public = opened.public_record_hash().unwrap();
+        let before = opened.protected_replay_data().unwrap();
+        let next = private(&opened, b"next-fixture-ciphertext".to_vec());
+        opened.commit_fixture_private(next).unwrap();
+        assert_eq!(opened.public_record_hash(), Ok(public));
+        assert_eq!(opened.generation(), Ok(1));
+        let after = opened.protected_replay_data().unwrap();
+        assert_eq!(before.block_hash, after.block_hash);
+        assert_eq!(before.part_set_hash, after.part_set_hash);
+        assert_eq!(before.part_set_total, after.part_set_total);
+        assert_eq!(before.time_nanos, after.time_nanos);
+        assert_eq!(before.app_hash, after.app_hash);
+        drop(opened);
+        assert_eq!(fixture.open().unwrap().public_record_hash(), Ok(public));
+    }
+    #[test]
+    fn exact_selected_head_binding_refuses_stale_candidates() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let stale = private(&opened, b"stale-ciphertext".to_vec());
+        let next = private(&opened, b"new-ciphertext".to_vec());
+        opened.commit_fixture_private(next).unwrap();
+        assert_eq!(opened.commit_fixture_private(stale), Err(Error::Stale));
+        assert_eq!(opened.generation(), Ok(1));
+    }
+    #[test]
+    fn changed_protected_head_refuses_live_reader_and_writer() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let next = private(&opened, b"new-ciphertext".to_vec());
+        let temporary = temporary(&fixture.keyring, "foreign-head");
+        durable_new(&temporary, b"changed-protected-head", 0o600).unwrap();
+        fs::rename(temporary, fixture.keyring.join("current-head")).unwrap();
+        assert_eq!(opened.commit_fixture_private(next), Err(Error::Stale));
+        assert!(matches!(opened.protected_replay_data(), Err(Error::Stale)));
+    }
+    #[test]
+    fn foreign_context_wallet_and_candidate_are_refused() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let mut candidate = private(&opened, b"foreign".to_vec());
+        candidate.wallet = [77; 32];
+        assert_eq!(
+            opened.commit_fixture_private(candidate),
+            Err(Error::Foreign)
+        );
+        drop(opened);
+        assert!(matches!(
+            OpenedJointHead::open(
+                &fixture.keyring,
+                &fixture.objects,
+                fixture.context.clone(),
+                [77; 32]
+            ),
+            Err(Error::Foreign)
+        ));
+    }
+    #[test]
+    fn replay_record_substitution_and_missing_object_fail_closed() {
+        let fixture = Fixture::new();
+        let opened = fixture.initialized();
+        let id = opened.public_record_hash().unwrap();
+        drop(opened);
+        let path = fixture.objects.join(hex_hash(id));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, b"substitution").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(matches!(fixture.open(), Err(Error::Corrupt)));
+        fs::remove_file(&path).unwrap();
+        assert!(fixture.open().is_err());
+    }
+    #[test]
+    fn omitted_closure_member_cannot_be_selected() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let selected = fs::read(fixture.keyring.join("current-head")).unwrap();
+        let mut next = private(&opened, b"changed".to_vec());
+        next.closure.objects.push([99; 32]);
+        next.closure.objects.sort();
+        assert_eq!(opened.commit_fixture_private(next), Err(Error::Corrupt));
+        assert_eq!(opened.generation(), Err(Error::Poisoned));
+        assert_eq!(
+            fs::read(fixture.keyring.join("current-head")).unwrap(),
+            selected
+        );
+        drop(opened);
+        assert_eq!(fixture.open().unwrap().generation(), Ok(0));
+    }
+    #[test]
+    fn uncertain_post_replace_error_poisoned_until_reopen() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let public = opened.public_record_hash().unwrap();
+        let next = private(&opened, b"durable-but-uncertain".to_vec());
+        opened.fail_after_replace = true;
+        assert_eq!(opened.commit_fixture_private(next), Err(Error::Io));
+        assert_eq!(opened.public_record_hash(), Err(Error::Poisoned));
+        drop(opened);
+        let reopened = fixture.open().unwrap();
+        assert_eq!(reopened.generation(), Ok(1));
+        assert_eq!(reopened.public_record_hash(), Ok(public));
+        assert_eq!(
+            reopened.private_manifest_hash(),
+            Ok(hash(b"durable-but-uncertain"))
+        );
+    }
+    #[test]
+    fn no_height_rewind_and_all_native_fields_roundtrip() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let prefix = opened.protected_replay_data().unwrap();
+        assert_eq!(
+            prefix.engine_genesis_sha,
+            [6; 32]
+        );
+        assert_eq!(prefix.chain_id, "fixture-chain");
+        assert_eq!(
+            prefix.validators_hash,
+            [7; 32]
+        );
+        assert_eq!(
+            prefix.consensus_hash,
+            [8; 32]
+        );
+        assert_eq!(prefix.block_version, 11);
+        assert_eq!(prefix.app_version, 1);
+        let private = private(&opened, b"same-height".to_vec());
+        let replay = replay(&opened, 3);
+        assert_eq!(
+            opened.commit_fixture_replay(private, replay),
+            Err(Error::Stale)
+        );
+        assert_eq!(opened.generation(), Ok(0));
+    }
+    #[test]
+    fn strict_codec_rejects_noncanonical_missing_roots_and_duplicate_fields() {
+        let fixture = Fixture::new();
+        let opened = fixture.open().unwrap();
+        let mut record = replay(&opened, 3).record;
+        let mut raw = canonical(&record, MAX_RECORD).unwrap();
+        raw.push(b'\n');
+        assert!(matches!(
+            decode::<ReplayRecord>(&raw, MAX_RECORD),
+            Err(Error::Codec)
+        ));
+        for namespace in [
+            "unresolved_seals_by_nf",
+            "unresolved_seals",
+            "block_evidence",
+        ] {
+            let mut missing = record.clone();
+            missing
+                .state_roots
+                .retain(|root| root.namespace != namespace);
+            assert_eq!(missing.validate(), Err(Error::Codec));
+        }
+        record.state_roots.pop();
+        assert_eq!(record.validate(), Err(Error::Codec));
+        assert!(matches!(
+            decode::<Context>(
+                br#"{"network":[],"network":[],"config":[],"genesis":[],"profile":[]}"#,
+                MAX_RECORD
+            ),
+            Err(Error::Codec)
+        ));
+    }
+    #[test]
+    fn symlink_permissions_and_missing_established_identity_refused() {
+        let fixture = Fixture::new();
+        let alias = fixture.root.join("alias");
+        symlink(&fixture.keyring, &alias).unwrap();
+        assert!(matches!(
+            OpenedJointHead::open(
+                &alias,
+                &fixture.objects,
+                fixture.context.clone(),
+                fixture.wallet
+            ),
+            Err(Error::Permissions)
+        ));
+        fs::set_permissions(&fixture.keyring, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(fixture.open(), Err(Error::Permissions)));
+        fs::set_permissions(&fixture.keyring, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(fixture.keyring.join("identity.txt")).unwrap();
+        assert!(fixture.open().is_err());
+        assert!(!fixture.keyring.join("identity.txt").exists());
+    }
+    #[test]
+    fn legacy_ciphertext_substitution_cannot_migrate() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.open().unwrap();
+        let private = private(&opened, b"substituted-legacy".to_vec());
+        let replay = replay(&opened, 3);
+        assert_eq!(
+            opened.commit_fixture_replay(private, replay),
+            Err(Error::Corrupt)
+        );
+        assert_eq!(opened.replay_height(), Err(Error::MigrationRequired));
+    }
+    fn rooted(
+        opened: &mut OpenedJointHead,
+        payload: &[u8],
+        generation: u64,
+    ) -> RootedPrivateSelection {
+        let mut ciphertext =
+            b"age-encryption.org/v1\nfixture-only-not-real-age-authentication\n".to_vec();
+        ciphertext.extend(payload);
+        let source = opened.selection_hash().unwrap();
+        let id = opened.stage_ciphertext_object(&ciphertext).unwrap();
+        RootedPrivateSelection {
+            source_selection_sha: source,
+            manifest_cipher_sha: id,
+            manifest_cipher_len: ciphertext.len() as u64,
+            generation,
+            wallet: opened.expected_wallet,
+            context: opened.expected_context.clone(),
+            rooted_manifest_commitment: hash(payload),
+            legacy_source_cipher_sha: None,
+        }
+    }
+    #[test]
+    fn rooted_private_data_changes_only_private_slot_and_reopens() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let public = opened.public_record_hash().unwrap();
+        let next = rooted(&mut opened, b"rooted-data", 1);
+        let id = next.manifest_cipher_sha;
+        opened.commit_private(next.clone()).unwrap();
+        assert_eq!(opened.private_selection(), Ok(next));
+        assert_eq!(opened.public_record_hash(), Ok(public));
+        assert_eq!(opened.private_manifest_hash(), Ok(id));
+        drop(opened);
+        let reopened = fixture.open().unwrap();
+        assert_eq!(reopened.private_manifest_hash(), Ok(id));
+        assert_eq!(reopened.public_record_hash(), Ok(public));
+    }
+    #[test]
+    fn rooted_private_wrong_generation_and_length_refuse_without_selection() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let mut next = rooted(&mut opened, b"rooted-data", 2);
+        assert_eq!(opened.commit_private(next.clone()), Err(Error::Stale));
+        next.generation = 1;
+        next.manifest_cipher_len += 1;
+        assert_eq!(opened.commit_private(next), Err(Error::Corrupt));
+        assert_eq!(opened.generation(), Ok(0));
+    }
+    #[test]
+    fn migration_reacquisition_requires_exact_old_anchor() {
+        let fixture = Fixture::new();
+        let original = hash(&fs::read(fixture.keyring.join("current-head")).unwrap());
+        assert!(matches!(
+            OpenedJointHead::open_for_migration(
+                &fixture.keyring,
+                &fixture.objects,
+                fixture.context.clone(),
+                fixture.wallet,
+                [99; 32]
+            ),
+            Err(Error::Stale)
+        ));
+        let reopened = OpenedJointHead::open_for_migration(
+            &fixture.keyring,
+            &fixture.objects,
+            fixture.context.clone(),
+            fixture.wallet,
+            original,
+        )
+        .unwrap();
+        assert_eq!(reopened.selection_hash(), Ok(original));
+        assert_eq!(reopened.wallet_identity(), Ok(fixture.wallet));
+    }
+    #[test]
+    fn rooted_stage_does_not_activate_legacy_without_verified_public_candidate() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.open().unwrap();
+        let next = rooted(&mut opened, b"rooted-data", 0);
+        assert_eq!(opened.commit_private(next), Err(Error::MigrationRequired));
+        assert_eq!(opened.replay_height(), Err(Error::MigrationRequired));
+    }
+    #[test]
+    fn rooted_manifest_substitution_or_missing_data_refuses_reopen() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let next = rooted(&mut opened, b"rooted-data", 1);
+        let id = next.manifest_cipher_sha;
+        opened.commit_private(next).unwrap();
+        drop(opened);
+        fs::remove_file(fixture.objects.join(hex_hash(id))).unwrap();
+        assert!(fixture.open().is_err());
+    }
+    #[test]
+    fn sealed_public_source_rebinds_after_private_commit_but_not_public_change() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let source_public = opened.public_record_hash().unwrap();
+        let source_selection = opened.selection_hash().unwrap();
+        let next = private(&opened, b"concurrent-private-intent".to_vec());
+        opened.commit_fixture_private(next).unwrap();
+        assert_ne!(opened.selection_hash().unwrap(), source_selection);
+        assert_eq!(
+            opened.check_replay_source(Some(source_public), source_selection),
+            Ok(())
+        );
+        let private = private(&opened, b"next-private-state".to_vec());
+        let replay = replay(&opened, 4);
+        opened.commit_fixture_replay(private, replay).unwrap();
+        assert_eq!(
+            opened.check_replay_source(Some(source_public), source_selection),
+            Err(Error::Stale)
+        );
+    }
+    #[test]
+    fn legacy_public_source_has_no_private_only_rebase() {
+        let fixture = Fixture::new();
+        let opened = fixture.open().unwrap();
+        let source = opened.selection_hash().unwrap();
+        assert_eq!(opened.check_replay_source(None, source), Ok(()));
+        assert_eq!(
+            opened.check_replay_source(None, [99; 32]),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            opened.check_replay_source(Some(source), source),
+            Err(Error::Stale)
+        );
+    }
+    #[test]
+    fn opaque_read_lease_retains_sole_lock_after_owner_drops() {
+        let fixture = Fixture::new();
+        let opened = fixture.initialized();
+        let lease = opened.protected_read_lease().unwrap();
+        assert_eq!(lease.selection_hash(), opened.selection_hash().unwrap());
+        assert_eq!(lease.expected_context(), &fixture.context);
+        assert_eq!(lease.wallet_identity(), fixture.wallet);
+        drop(opened);
+        assert_eq!(lease.check_current(), Ok(()));
+        assert!(matches!(fixture.open(), Err(Error::Busy)));
+        drop(lease);
+        assert!(fixture.open().is_ok());
+    }
+    #[test]
+    fn opaque_read_lease_is_stale_after_actual_private_commit() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let lease = opened.protected_read_lease().unwrap();
+        let private = private(&opened, b"private-owner-progress".to_vec());
+        opened.commit_fixture_private(private).unwrap();
+        assert_eq!(lease.check_current(), Err(Error::Stale));
+        let next = opened.protected_read_lease().unwrap();
+        assert_eq!(next.check_current(), Ok(()));
+        assert_ne!(next.selection_hash(), lease.selection_hash());
+    }
+    #[test]
+    fn legacy_data_cannot_mint_protected_replay_read_lease() {
+        let fixture = Fixture::new();
+        let opened = fixture.open().unwrap();
+        assert!(matches!(
+            opened.protected_read_lease(),
+            Err(Error::MigrationRequired)
+        ));
+    }
+    #[test]
+    fn read_lease_shares_uncertainty_poison_even_when_old_head_unchanged() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let lease = opened.protected_read_lease().unwrap();
+        let mut private = private(&opened, b"uncertain-private-object".to_vec());
+        private.closure.objects.push([99; 32]);
+        private.closure.objects.sort();
+        assert_eq!(opened.commit_fixture_private(private), Err(Error::Corrupt));
+        assert_eq!(
+            hash(&fs::read(fixture.keyring.join("current-head")).unwrap()),
+            lease.selection_hash()
+        );
+        assert_eq!(lease.check_current(), Err(Error::Poisoned));
+        drop(opened);
+        assert!(matches!(fixture.open(), Err(Error::Busy)));
+        drop(lease);
+        assert_eq!(fixture.open().unwrap().generation(), Ok(0));
+    }
+    #[test]
+    fn bounded_selected_backup_is_exact_data_and_counts_actual_reads() {
+        let fixture = Fixture::new();
+        let opened = fixture.initialized();
+        let before = opened.work();
+        let head = opened.selected_head_bytes().unwrap();
+        let after_head = opened.work();
+        assert_eq!(hash(&head), opened.selected_hash);
+        assert!(head.len() <= MAX_HEAD);
+        assert_eq!(after_head.head_reads - before.head_reads, 1);
+        assert_eq!(
+            after_head.head_read_bytes - before.head_read_bytes,
+            head.len() as u64
+        );
+        let objects = opened.selected_backup_objects().unwrap();
+        let after = opened.work();
+        assert_eq!(objects.len(), 3);
+        assert_eq!(after.head_reads - after_head.head_reads, 2);
+        assert_eq!(
+            after.head_read_bytes - after_head.head_read_bytes,
+            2 * head.len() as u64
+        );
+        assert_eq!(
+            after.object_reads - after_head.object_reads,
+            objects.len() as u64
+        );
+        assert_eq!(
+            after.object_read_bytes - after_head.object_read_bytes,
+            objects
+                .iter()
+                .map(|(_, bytes)| bytes.len() as u64)
+                .sum::<u64>()
+        );
+        assert_eq!(after.object_writes, after_head.object_writes);
+        for (id, bytes) in objects {
+            assert_eq!(hash(&bytes), id);
+        }
+        let lease = opened.protected_read_lease().unwrap();
+        let before_lease = opened.work();
+        lease.check_current().unwrap();
+        assert_eq!(lease.work(), opened.work());
+        assert_eq!(lease.work().head_reads - before_lease.head_reads, 1);
+    }
+    #[test]
+    fn exact_public_metadata_export_survives_private_commit_and_missing_fails() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let initial = opened.selected_backup_objects().unwrap();
+        let public_hash = opened.public_record_hash().unwrap();
+        let private = private(&opened, b"new-private-backup-fixture".to_vec());
+        opened.commit_fixture_private(private).unwrap();
+        let changed = opened.selected_backup_objects().unwrap();
+        assert_ne!(changed[0], initial[0]);
+        assert_eq!(changed[1], initial[1]);
+        assert_eq!(changed[2], initial[2]);
+        assert_eq!(changed[1].0, public_hash);
+        let missing = fixture.objects.join(hex_hash(changed[0].0));
+        fs::rename(
+            &missing,
+            fixture.root.join("retained-missing-backup-evidence"),
+        )
+        .unwrap();
+        let before = opened.work();
+        assert_eq!(opened.selected_backup_objects(), Err(Error::Permissions));
+        assert_eq!(
+            opened.work().failed_io_operations - before.failed_io_operations,
+            1
+        );
+    }
+    #[test]
+    fn measured_head_and_object_writes_syncs_are_nonzero_and_reuse_writes_zero() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.open().unwrap();
+        let before = opened.work();
+        let id = opened
+            .stage_ciphertext_object(b"age-encryption.org/v1\nfixture-only")
+            .unwrap();
+        let after = opened.work();
+        assert_eq!(after.object_writes - before.object_writes, 1);
+        assert_eq!(
+            after.object_write_bytes - before.object_write_bytes,
+            b"age-encryption.org/v1\nfixture-only".len() as u64
+        );
+        assert_eq!(after.file_syncs - before.file_syncs, 2);
+        assert_eq!(after.directory_syncs - before.directory_syncs, 2);
+        assert_eq!(
+            id,
+            opened
+                .stage_ciphertext_object(b"age-encryption.org/v1\nfixture-only")
+                .unwrap()
+        );
+        let reused = opened.work();
+        assert_eq!(reused.object_writes, after.object_writes);
+        assert_eq!(reused.object_write_bytes, after.object_write_bytes);
+        assert_eq!(reused.directory_syncs - after.directory_syncs, 1);
+        let private = private(&opened, fixture.legacy.clone());
+        let replay = replay(&opened, 3);
+        opened.commit_fixture_replay(private, replay).unwrap();
+        let selected = opened.work();
+        assert_eq!(selected.head_writes - before.head_writes, 2);
+        assert!(selected.head_write_bytes > before.head_write_bytes);
+        assert!(selected.file_syncs > reused.file_syncs);
+        assert_eq!(selected.failed_io_operations, 0);
+    }
+    // Synthetic test-only metadata shape. It claims no native/monetary validity
+    // and cannot construct a production replay candidate from caller data.
+    fn initialized_rooted_backup_fixture(fixture: &Fixture) -> OpenedJointHead {
+        let mut opened = fixture.initialized();
+        let (old, mut record) = match &opened.selected {
+            Selected::Joint(head, record) => (head.clone(), record.clone()),
+            _ => unreachable!(),
+        };
+        record.public_kind = 2;
+        record.closure = record.paged_descriptor_sha;
+        record.block_evidence_descriptor = b"fixture-only-evidence-data".to_vec();
+        record.validate().unwrap();
+        opened.publish(&record.paged_descriptor).unwrap();
+        let public_record = opened
+            .publish(&canonical(&record, MAX_RECORD).unwrap())
+            .unwrap();
+        let private = rooted(&mut opened, b"rooted-backup-original-generation", 1);
+        let private_closure = opened
+            .publish(&canonical(&private, MAX_HEAD).unwrap())
+            .unwrap();
+        let head = Head {
+            generation: 1,
+            previous_head: opened.selected_hash,
+            private_closure,
+            private_kind: 2,
+            public_record,
+            ..old
+        };
+        opened.install(head, record).unwrap();
+        opened
+    }
+    #[test]
+    fn retained_backup_is_exact_old_generation_without_refresh_or_ancestry_scan() {
+        let fixture = Fixture::new();
+        let mut opened = initialized_rooted_backup_fixture(&fixture);
+        let original_sha = opened.selection_hash().unwrap();
+        let original = opened.retained_private_backup(original_sha).unwrap();
+        assert_eq!(original.1.generation, 1);
+        assert_eq!(original.2.len(), 3);
+        let next = rooted(&mut opened, b"later-private-generation", 2);
+        opened.commit_private(next).unwrap();
+        let current = opened.selection_hash().unwrap();
+        let before = opened.work();
+        let historical = opened.retained_private_backup(original_sha).unwrap();
+        let after = opened.work();
+        assert_eq!(historical, original);
+        assert_eq!(after.head_reads - before.head_reads, 3);
+        assert_eq!(after.object_reads - before.object_reads, 3);
+        assert_eq!(after.head_writes, before.head_writes);
+        assert_eq!(after.object_writes, before.object_writes);
+        assert_eq!(opened.selection_hash().unwrap(), current);
+        assert_eq!(
+            opened
+                .retained_private_backup(current)
+                .unwrap()
+                .1
+                .generation,
+            2
+        );
+        drop(opened);
+        let reopened = fixture.open().unwrap();
+        assert_eq!(
+            reopened.retained_private_backup(original_sha).unwrap(),
+            original
+        );
+    }
+    #[test]
+    fn retained_backup_missing_foreign_and_substituted_anchor_fail_closed() {
+        let fixture = Fixture::new();
+        let opened = initialized_rooted_backup_fixture(&fixture);
+        assert_eq!(
+            opened.retained_private_backup([99; 32]),
+            Err(Error::Permissions)
+        );
+        let other = Fixture::new();
+        let other_opened = initialized_rooted_backup_fixture(&other);
+        // Different context/wallet under the separate intact keyring. Copy only
+        // synthetic retained DATA to this test keyring to exercise strict binding.
+        let mut foreign = other_opened.selected_bytes.clone();
+        let mut foreign_head: Head =
+            decode(&foreign[JOINT.len()..], MAX_HEAD - JOINT.len()).unwrap();
+        foreign_head.wallet[0] ^= 1;
+        foreign = JOINT.to_vec();
+        foreign.extend(canonical(&foreign_head, MAX_HEAD - JOINT.len()).unwrap());
+        let foreign_sha = hash(&foreign);
+        let path = fixture
+            .keyring
+            .join(format!("retained-head-{}", hex_hash(foreign_sha)));
+        durable_new(&path, &foreign, 0o400).unwrap();
+        assert_eq!(
+            opened.retained_private_backup(foreign_sha),
+            Err(Error::Foreign)
+        );
+        let substituted_sha = [98; 32];
+        let path = fixture
+            .keyring
+            .join(format!("retained-head-{}", hex_hash(substituted_sha)));
+        durable_new(&path, &foreign, 0o400).unwrap();
+        assert_eq!(
+            opened.retained_private_backup(substituted_sha),
+            Err(Error::Corrupt)
+        );
+        let selected = opened.selection_hash().unwrap();
+        let (_, _, metadata) = opened.retained_private_backup(selected).unwrap();
+        let private_path = fixture.objects.join(hex_hash(metadata[0].0));
+        fs::rename(
+            &private_path,
+            fixture
+                .root
+                .join("retained-missing-private-descriptor-evidence"),
+        )
+        .unwrap();
+        assert_eq!(
+            opened.retained_private_backup(selected),
+            Err(Error::Permissions)
+        );
+    }
+}

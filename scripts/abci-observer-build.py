@@ -29,7 +29,10 @@ def main():
     engine_lock_path = ROOT / 'artifacts/abci-engine-lock.json'
     engine_lock = json.loads(engine_lock_path.read_text())
     source = ROOT.parent / 'cec-support/upstream/cometbft-v0.38.26-cec-reference'
-    source_files = [ROOT / 'tools/engine-observer/main.go', ROOT / 'tools/engine-observer/main_test.go']
+    source_files = [ROOT / 'tools/engine-observer' / name for name in [
+        'main.go', 'main_test.go', 'llwr_suffix_test.go', 'llwr_history_fixture_test.go', 'llwr_competing_prefix_test.go']]
+    # The signed 8192 fixture test explicitly skips without its exact compiled
+    # fixture driver. That qualification runs separately with recorded pins.
     selected = engine_lock['engine']
     for name, field in [('go.mod', 'go_mod_sha256'), ('go.sum', 'go_sum_sha256')]:
         if sha(source / name) != selected[field]:
@@ -73,7 +76,7 @@ def main():
 
     output = ROOT / '.local/bin/cec-engine-observer'
     run('module-verify', [str(go), 'mod', 'verify'])
-    run('native-tests', [str(go), 'test', '-p', '2', '-mod=readonly', '-count=1', '-timeout=60s',
+    run('native-tests', [str(go), 'test', '-v', '-p', '2', '-mod=readonly', '-count=1', '-timeout=60s',
                          *map(str, source_files)])
     run('native-build', [str(go), 'build', '-p', '2', '-trimpath', '-mod=readonly', '-o', str(output), str(source_files[0])])
     lock = {'schema': 'cec-native-observer-build-v0', 'status': 'VERIFIED_LOCAL_BUILD',

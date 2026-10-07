@@ -1,11 +1,96 @@
 # Local CEC wallet
 
-`cec-wallet` keeps native spending/viewing material in an age-encrypted wallet
-and verifies complete signed checkpoint history before making a received note
-spendable. The separate age wrapping identity is plaintext in its owner-only
+`cec-wallet` provides a persistent Rust runtime with encrypted indexed history,
+bounded active work, and authenticated native checkpoint continuation. Genuine
+native signatures and common CEC replay establish received-note spendability.
+The separate age wrapping identity is plaintext in its owner-only
 keyring directory. A copied wallet without that keyring is encrypted; same-host
 compromise, copied keyring, RAM/swap and rollback of both locations are outside
 this protection.
+
+## Indexed runtime
+
+Use the runtime commands for long-lived wallets. The single writer retains
+immutable operations, receipts, reservations and recovery lineage in encrypted
+pages. A protected joint head binds private state to the verified public prefix
+and its complete indexes. Intact restarts restore that selection; warm refresh
+verifies only the suffix. Full native/CEC replay remains the repair and comparison
+oracle. Cumulative history is paginated rather than retained in lifetime vectors.
+
+```text
+cec-wallet runtime-start --config FILE --socket OWNER_PRIVATE_SOCKET
+cec-wallet runtime-start --config FILE --socket OWNER_PRIVATE_SOCKET --migrate-legacy true
+cec-wallet runtime-command --socket OWNER_PRIVATE_SOCKET --state CLIENT_DIR --request PRIVATE_JSON --out NEW_PRIVATE_JSON
+cec-wallet runtime-command --socket OWNER_PRIVATE_SOCKET --state CLIENT_DIR --query-retained RETAINED_REQUEST --out NEW_PRIVATE_JSON
+cec-wallet runtime-export --config FILE --output NEW_PRIVATE_ARCHIVE
+cec-wallet runtime-restore --config FILE --archive EXACT_PRIVATE_ARCHIVE
+cec-wallet runtime-repair --config FILE --output NEW_PUBLIC_CACHE
+```
+
+Starting a legacy wallet requires explicit migration against its original
+encrypted journal and current keyring. An offline migration may add
+`--offline-height N` to verify the retained signed cache. Existing indexed wallets
+retain their selected history and refuse a cold migration height override.
+Migration preserves guards, output counters, locks and exact historical bytes;
+an activated wallet has one writable format.
+
+Socket/client/cache directories must be owner-owned 0700; request, config,
+response and archive files must be 0600. Use canonical absolute paths and a short
+Unix socket path. The runtime authenticates the peer UID and takes the original
+keyring writer lease. Private IPC responses contain owner information and belong
+outside routine logs and Git.
+
+Runtime requests use `cec-wallet-runtime-ipc-v1`. For example, an owner-local
+status request is:
+
+```json
+{"schema":"cec-wallet-runtime-ipc-v1","command":{"command":"status"}}
+```
+
+Other typed commands include `receive`, `prepare`, `send`, `release`,
+`command_status`, `received_spendability`, `sync`, `history`, `policy`, `pause`,
+`resume`, `export` and `stop`. Generate a local command ID once and retain the
+client's exact request association before delivery. A lost response is queried
+with that retained file. Reusing an ID with changed payload refuses; a timeout
+never authorizes new spend bytes, a new recovery child or a refund.
+
+Recovery defaults to disabled. Explicit policy selects owned originals and
+finite candidate, active-root and fee bounds. Candidate and fee highwaters
+survive process restart, invalidation and policy changes. Only current verified
+native evidence and retained owned real inputs authorize a child. A receipt or
+Resolve alone does not make successor notes spendable. Status distinguishes
+cached, catching-up, verified-target and guarded state; remote hints are DATA.
+
+Owner-local command queries distinguish an admitted `queued` command from an
+absent command reported as `unknown`. Queued means a retained request, not a
+proved payment, native acceptance or spendable funds. A known queued recovery
+request may instead report Deferred with `RECOVERY_POLICY_DISABLED`,
+`RECOVERY_SCOPE_EXCLUDED` or `RECOVERY_BUDGET_EXHAUSTED`. That response carries the
+original command ID, without progress or transaction fields. Query the retained
+original request; do not invent another ID to bypass a reason.
+
+These durable reasons record the last selected scheduler observation. They can
+lag a changed policy, retry backoff or pause state and do not promise current
+eligibility. Disabled policy, excluded scope or exhausted limits do not refund
+fees, unlock original inputs or authorize a new child. Existing reservations and
+outboxes retain their exact bytes, counters, locks and completion duties. Use a
+matching rebuilt CLI and runtime: the IPC schema name and request commands stay
+the same, but a strict older client refuses the added response codes or `queued`
+progress rather than interpreting them as Unknown.
+
+History pages have opaque generation-bound cursors and finite row/byte bounds.
+An active export captures one audited private generation; query its retained ID
+until completion before treating it as a backup. Current restore needs that exact
+archive and the independently retained keyring. Stale or incomplete private
+history refuses. Repair rebuilds only reconstructible public pages against the
+unchanged private anchor. Seed-only restore keeps its spend guard.
+
+Detailed schemas, scheduling controls and exact backup/repair recipes are in the
+[LLWR operator guide](../../../cec-support/reports/CEC-LLWR-v1.0-20261005/OPERATOR.md).
+The guide and [validation report](../../../cec-support/reports/CEC-LLWR-v1.0-20261005/VALIDATION.md)
+state which commands and scenarios have actually been qualified. The v1 command
+reference below remains available for authenticated legacy wallets; migration
+switches private operations to the indexed runtime.
 
 Create a wallet before genesis allocation:
 
@@ -85,9 +170,10 @@ history, `scan` and `status` support `--offline-height N`; they still perform fu
 native verification and replay. Height zero means the explicitly pinned genesis,
 never a substitute for later observed history.
 
-The reference CLI caps a scan at 4096 heights and 256 MiB of complete history,
-with a 16 MiB block JSON and 4 MiB commit JSON maximum. It requests one checkpoint
-per page under a 32 MiB HTTP response cap. A limit failure does not free locks.
+Native heights use the signed int64 range. History streams checkpoint pages with
+finite frame sizes, cancellation and a 1,800-second job deadline; it has no 4,096
+height or 1 GiB cumulative lifetime ceiling. Individual block/commit and HTTP
+envelopes remain bounded. A limit or deadline failure does not free locks.
 Public cache files are serialized with a file lock and atomically replaced;
 they are authenticated again on every scan.
 
@@ -184,8 +270,9 @@ An authentic ordinary final receipt touching a selected survivor prevents recove
 responses, timeout, changed anchors, incomplete history and receipt absence
 cannot release funds. Seed-only restoration retains its existing guard. A higher
 signed replay must include the previously observed state hash at its original
-height, including the trusted genesis prefix. The 2,048-operation/receipt and
-64 MiB plaintext journal limits remain finite; exhaustion refuses preparation.
+height, including the trusted genesis prefix. Legacy v1 journals retain their
+2,048-operation/receipt and 64 MiB format limits; explicit indexed migration
+provides the long-lived storage path without deleting that history.
 For v1 networks, an authentic receipt contradicting committed signed history
 durably latches `Guarded`, retaining the receipt and observed prefix. Reopening
 does not clear that guard; new spending and every retry refuse, and older replay

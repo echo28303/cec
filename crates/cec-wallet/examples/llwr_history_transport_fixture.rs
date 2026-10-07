@@ -1,0 +1,369 @@
+//! Structural public transport I/O, not valid monetary/native history.
+#[path = "../src/runtime_history.rs"]
+mod runtime_history;
+fn main() {
+    println!("STRUCTURAL_HISTORY_TRANSPORT_FIXTURE_RUN_WITH_CARGO_TEST");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runtime_history::*;
+    use cec_api::{Code, Request, Response};
+    use rand_core::RngCore;
+    use serde_json::json;
+    use std::{
+        fs::{self, DirBuilder, File},
+        io::{BufRead, BufReader, Read, Write},
+        net::{SocketAddr, TcpListener, TcpStream},
+        os::unix::fs::DirBuilderExt,
+        path::PathBuf,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        },
+        thread::{self, JoinHandle},
+        time::{Duration, Instant},
+    };
+    struct Server {
+        address: SocketAddr,
+        stop: Arc<AtomicBool>,
+        requested: Arc<Mutex<Vec<u64>>>,
+        thread: Option<JoinHandle<()>>,
+    }
+    impl Server {
+        fn new(tip: u64, payload: usize, malformed: bool) -> Self {
+            Self::with_reply_cancellation(tip, payload, malformed, None)
+        }
+        fn with_reply_cancellation(
+            tip: u64,
+            payload: usize,
+            malformed: bool,
+            cancel: Option<Arc<AtomicBool>>,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let requested = Arc::new(Mutex::new(Vec::new()));
+            let thread_stop = stop.clone();
+            let seen = requested.clone();
+            // Fixed-size synthetic payload; fresh HTTP codec reads/writes happen
+            // for every checkpoint. No sparse-file/counter-only approximation.
+            let block = cec_api::encode(&vec![0x5a; payload]);
+            let commit = cec_api::encode(b"STRUCTURAL_UNSIGNED_COMMIT");
+            let thread = thread::spawn(move || {
+                while !thread_stop.load(Ordering::Acquire) {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let request = read_request(&mut stream);
+                    let response = match request {
+                        Some(Request::StreamCheckpoints {
+                            from_height,
+                            limit: 1,
+                        }) => {
+                            seen.lock().unwrap().push(from_height);
+                            // Exercise a real reply arriving after cancellation,
+                            // rather than cancelling before the HTTP request.
+                            if let Some(cancel) = &cancel {
+                                cancel.store(true, Ordering::Release);
+                            }
+                            let checkpoints = if from_height > tip {
+                                Vec::new()
+                            } else {
+                                vec![
+                                    json!({"height":if malformed {from_height + 1} else {from_height},
+                                    "block_json_b64":block,"commit_json_b64":commit}),
+                                ]
+                            };
+                            Response::success(
+                                json!({"next_height":if checkpoints.is_empty(){from_height}else{from_height+1},
+                                "tip_height":tip,"checkpoints":checkpoints}),
+                            )
+                        }
+                        _ => Response::error(Code::Malformed),
+                    };
+                    let bytes = serde_json::to_vec(&response).unwrap();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        bytes.len()
+                    );
+                    if stream
+                        .write_all(header.as_bytes())
+                        .and_then(|_| stream.write_all(&bytes))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            Self {
+                address,
+                stop,
+                requested,
+                thread: Some(thread),
+            }
+        }
+    }
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(thread) = self.thread.take() {
+                thread.join().unwrap();
+            }
+        }
+    }
+    fn read_request(stream: &mut TcpStream) -> Option<Request> {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let mut length = None;
+        let mut total = 0;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            total += line.len();
+            if total > 8192 {
+                return None;
+            }
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse::<usize>().ok();
+            }
+        }
+        let length = length.filter(|n| *n <= 4096)?;
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+    fn root() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "cec-llwr-history-{}-{}",
+            std::process::id(),
+            rand_core::OsRng.next_u64()
+        ));
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        path
+    }
+    fn history_config(server: &Server, cache: PathBuf) -> HistoryConfig {
+        HistoryConfig {
+            address: server.address,
+            cache,
+            request_timeout: Duration::from_secs(5),
+        }
+    }
+    fn download(
+        config: &HistoryConfig,
+        after: u64,
+        count: u64,
+    ) -> Result<HistoryResult, HistoryFailure> {
+        download_suffix(
+            config,
+            after,
+            count,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(30),
+        )
+    }
+    #[test]
+    fn actual_suffix_crosses_4096_without_touching_old_cache() {
+        let root = root();
+        let old = root.join("block-1.json");
+        fs::write(&old, b"OLD_PUBLIC_CACHE_CANARY").unwrap();
+        let server = Server::new(4101, 1024, false);
+        let config = history_config(&server, root.clone());
+        let result = download(&config, 4096, 2).ok().unwrap();
+        assert_eq!(
+            (
+                result.after_height,
+                result.target_height,
+                result.observed_tip
+            ),
+            (4096, 4098, 4101)
+        );
+        assert_eq!(*server.requested.lock().unwrap(), vec![4097, 4098]);
+        assert_eq!(result.work.files_written, 4);
+        assert_eq!(result.work.block_bytes_downloaded, 2048);
+        assert_eq!(result.work.file_sync_attempts, 4);
+        assert_eq!(result.work.directory_sync_attempts, 4);
+        assert_eq!(fs::read(&old).unwrap(), b"OLD_PUBLIC_CACHE_CANARY");
+        assert!(!root.join("block-4096.json").exists());
+        drop(result);
+        let second = download(&config, 4098, 2).ok().unwrap();
+        assert_eq!(second.target_height, 4100);
+        assert_eq!(
+            *server.requested.lock().unwrap(),
+            vec![4097, 4098, 4099, 4100]
+        );
+    }
+    #[test]
+    fn no_change_download_writes_zero_files() {
+        let server = Server::new(8192, 32, false);
+        let result = download(&history_config(&server, root()), 8192, 1)
+            .ok()
+            .unwrap();
+        assert_eq!(result.target_height, 8192);
+        assert_eq!(result.work.requests_attempted, 1);
+        assert_eq!(result.work.files_written, 0);
+        assert_eq!(result.work.block_bytes_downloaded, 0);
+    }
+    #[test]
+    fn no_change_http_reply_cannot_publish_after_cancellation() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let server = Server::with_reply_cancellation(8192, 32, false, Some(cancel.clone()));
+        let cache = root();
+        let old = cache.join("block-8192.json");
+        fs::write(&old, b"RETAINED_PREFIX_BEFORE_CANCELLED_REPLY").unwrap();
+        let result = download_suffix(
+            &history_config(&server, cache),
+            8192,
+            1,
+            cancel,
+            Instant::now() + Duration::from_secs(5),
+        );
+        let failure = result
+            .err()
+            .expect("post-request cancellation refuses even an empty suffix");
+        assert_eq!(failure.error, HistoryError::Cancelled);
+        assert_eq!(failure.work.requests_attempted, 1);
+        assert_eq!(failure.work.files_written, 0);
+        assert_eq!(failure.work.file_sync_attempts, 0);
+        assert_eq!(failure.work.directory_sync_attempts, 0);
+        assert_eq!(*server.requested.lock().unwrap(), vec![8193]);
+        assert_eq!(
+            fs::read(old).unwrap(),
+            b"RETAINED_PREFIX_BEFORE_CANCELLED_REPLY"
+        );
+    }
+    #[test]
+    fn cache_lease_survives_download_until_native_caller_drops_result() {
+        let server = Server::new(8192, 32, false);
+        let config = history_config(&server, root());
+        let retained = download(&config, 8192, 1).ok().unwrap();
+        assert!(matches!(
+            download(&config, 8192, 1),
+            Err(HistoryFailure {
+                error: HistoryError::Busy,
+                ..
+            })
+        ));
+        drop(retained);
+        assert!(download(&config, 8192, 1).is_ok());
+    }
+    #[test]
+    fn actual_cache_writer_conflict_cancel_and_bad_sequence_refuse() {
+        let server = Server::new(1, 32, false);
+        let config = history_config(&server, root());
+        let result = download(&config, 0, 1).ok().unwrap();
+        assert_eq!(result.target_height, 1);
+        drop(result);
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .open(config.cache.join("cache.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        assert!(matches!(
+            download(&config, 1, 1),
+            Err(HistoryFailure {
+                error: HistoryError::Busy,
+                ..
+            })
+        ));
+        drop(lock);
+        assert!(matches!(
+            download_suffix(
+                &config,
+                1,
+                1,
+                Arc::new(AtomicBool::new(true)),
+                Instant::now() + Duration::from_secs(1)
+            ),
+            Err(HistoryFailure {
+                error: HistoryError::Cancelled,
+                ..
+            })
+        ));
+        let bad = Server::new(1, 32, true);
+        let bad_config = history_config(&bad, root());
+        let failure = download(&bad_config, 0, 1).err().unwrap();
+        assert_eq!(failure.error, HistoryError::Evidence);
+        assert_eq!(failure.work.files_written, 0);
+    }
+    #[test]
+    fn integer_and_turn_bounds_refuse_before_network() {
+        let server = Server::new(0, 32, false);
+        let config = history_config(&server, root());
+        for (after, count) in [(i64::MAX as u64 + 1, 1), (0, 0), (0, 2049)] {
+            assert!(matches!(
+                download(&config, after, count),
+                Err(HistoryFailure {
+                    error: HistoryError::Configuration,
+                    ..
+                })
+            ));
+        }
+        assert!(server.requested.lock().unwrap().is_empty());
+    }
+    #[test]
+    #[ignore = "actual >1GiB structural public HTTP/cache I/O; not native monetary history"]
+    fn cumulative_structural_public_stream_above_one_gib() {
+        const COUNT: u64 = 1537;
+        const PAYLOAD: usize = 768 * 1024;
+        let server = Server::new(4096 + COUNT, PAYLOAD, false);
+        let config = history_config(&server, root());
+        let result = download_suffix(
+            &config,
+            4096,
+            COUNT,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(1800),
+        )
+        .ok()
+        .unwrap();
+        let expected = COUNT * PAYLOAD as u64;
+        assert!(expected > 1024 * 1024 * 1024);
+        assert_eq!(result.work.block_bytes_downloaded, expected);
+        assert!(result.work.bytes_written > 1024 * 1024 * 1024);
+        assert_eq!(result.work.files_written, COUNT * 2);
+        assert_eq!(server.requested.lock().unwrap().len() as u64, COUNT);
+        // Read and hash all actually written bytes with a fixed buffer; file
+        // lengths alone are insufficient structural I/O evidence.
+        use sha2::{Digest, Sha256};
+        let payload_digest: [u8; 32] = Sha256::digest(vec![0x5a; PAYLOAD]).into();
+        let mut reread = 0u64;
+        let mut buffer = [0; 64 * 1024];
+        for height in 4097..=4096 + COUNT {
+            let mut file = File::open(config.cache.join(format!("block-{height}.json"))).unwrap();
+            let mut digest = Sha256::new();
+            loop {
+                let n = file.read(&mut buffer).unwrap();
+                if n == 0 {
+                    break;
+                }
+                digest.update(&buffer[..n]);
+                reread += n as u64;
+            }
+            let actual: [u8; 32] = digest.finalize().into();
+            assert_eq!(actual, payload_digest);
+        }
+        assert_eq!(reread, expected);
+        println!(
+            "STRUCTURAL_PUBLIC_STREAM_PASS blocks={COUNT} block_bytes={expected} reread_bytes={reread}"
+        );
+    }
+}

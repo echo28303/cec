@@ -2,12 +2,12 @@
 //! Wallet secrets are native objects and deliberately excluded from Debug and Serde.
 mod anchor_hint;
 mod timings;
+pub mod tree_pages;
 mod verification;
-pub use anchor_hint::{UnverifiedAnchorHint, unverified_anchor_hint};
+pub use anchor_hint::{unverified_anchor_hint, UnverifiedAnchorHint};
 use incrementalmerkletree::{Hashable, Level};
 use nonempty::NonEmpty;
 use orchard::{
-    Action, Bundle, Proof,
     builder::{Builder, BundleType},
     bundle::{Authorization, Authorized, BundleVersion, Flags},
     circuit::{ProvingKey, VerifyingKey},
@@ -17,6 +17,7 @@ use orchard::{
     primitives::redpallas,
     tree::MerkleHashOrchard,
     value::{NoteValue, ValueCommitment},
+    Action, Bundle, Proof,
 };
 use rand_core::{OsRng, RngCore as _};
 use rand_core_10::{CryptoRng, Rng, UnwrapErr};
@@ -29,9 +30,9 @@ pub use verification::{RootMembership, VerificationStats};
 use zeroize::Zeroizing;
 
 pub use orchard::{
-    Address, Note,
     keys::{FullViewingKey, IncomingViewingKey, Scope, SpendingKey},
     tree::{Anchor, MerklePath},
+    Address, Note,
 };
 
 pub const ACTIONS: usize = 2;

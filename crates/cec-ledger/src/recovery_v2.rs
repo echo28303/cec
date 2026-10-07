@@ -2,7 +2,7 @@
 use super::*;
 use cec_core::{
     protocol::reserve_budget,
-    recovery_v2::{Candidate, Control, Disposition, ENTRY_PREFIX, Report, Resolve},
+    recovery_v2::{Candidate, Control, Disposition, Report, Resolve, ENTRY_PREFIX},
 };
 use cec_crypto::PaymentKind;
 
@@ -18,7 +18,7 @@ pub struct SealRecord {
     pub resolve_applied: bool,
     pub disposition: Option<Disposition>,
     pub selected: Vec<Id>,
-    verified: VerifiedPayment,
+    pub(crate) verified: VerifiedPayment,
 }
 impl SealRecord {
     pub fn seal_id(&self) -> Id {
@@ -215,85 +215,22 @@ impl Ledger {
                 .all(|nf| !self.state.spends.contains_key(nf))
     }
     fn control(&self, raw: &[u8]) -> Result<Option<Control>> {
-        if !self.descriptor.recovery_v2_enabled() {
-            return Ok(None);
-        }
-        let mut r = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
-        let body = r.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
-        r.finish()?;
-        if !body.starts_with(ENTRY_PREFIX) {
-            return Ok(None);
-        }
-        Ok(Some(Control::decode_entry(
-            raw,
-            &self.context,
-            self.descriptor.roster(),
-            self.descriptor.limits().max_transaction_bytes,
-            self.descriptor.limits().max_checkpoint_bytes,
-        )?))
+        let mut view = state_view::MemoryView { ledger: self };
+        state_view::Evaluator::new(&mut view, self.descriptor(), self.context()).control(raw)
     }
     pub fn validate_checkpoint_entry(
         &self,
         crypto: &NativeCrypto,
         raw: &[u8],
     ) -> Result<ValidatedEntry> {
-        let Some(control) = self.control(raw)? else {
-            let payment = self.validate_entry(crypto, raw)?;
-            return Ok(ValidatedEntry {
-                entry_id: *payment.tx_id(),
-                payments: vec![payment],
-                control: None,
-                seal_payment: None,
-            });
-        };
-        let (id, payments, seal_payment) = match &control {
-            Control::Seal(seal) => {
-                let id = seal.id()?;
-                if self.state.recovery.seals.contains_key(&id) {
-                    return Err(LedgerError::Spent);
-                }
-                let payment = crypto.verify_payment(
-                    &seal.payment,
-                    &self.payment_context(),
-                    self.accepted_roots(),
-                )?;
-                if payment.kind() != PaymentKind::Recovery {
-                    return Err(cec_core::Error::InvalidState.into());
-                }
-                if !self.payment_unspent(&payment) {
-                    return Err(LedgerError::Spent);
-                }
-                (id, vec![], Some(payment))
-            }
-            Control::Resolve(resolve) => {
-                let seal = self
-                    .recovery_seal(&resolve.seal_id)
-                    .ok_or(cec_core::Error::InvalidState)?;
-                if seal.resolve_applied {
-                    return Err(LedgerError::Spent);
-                }
-                for report in &resolve.reports {
-                    if report.seal_height != seal.first_height || report.scope != seal.scope {
-                        return Err(cec_core::Error::InvalidCertificate.into());
-                    }
-                }
-                let (disposition, payments) =
-                    self.select_recovery(crypto, seal, &resolve.candidates)?;
-                let selected = payments.iter().map(|p| *p.tx_id()).collect::<Vec<_>>();
-                if resolve.disposition != disposition || resolve.selected != selected {
-                    return Err(cec_core::Error::InvalidCertificate.into());
-                }
-                (resolve.id()?, payments, None)
-            }
-        };
-        if self.state.recovery.controls.contains_key(&id) || self.state.applied.contains_key(&id) {
-            return Err(LedgerError::Spent);
-        }
+        let mut view = state_view::MemoryView { ledger: self };
+        let checked = state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
+            .validate_checkpoint_entry(crypto, raw)?;
         Ok(ValidatedEntry {
-            entry_id: id,
-            payments,
-            control: Some(control),
-            seal_payment,
+            entry_id: checked.id,
+            payments: checked.payments,
+            control: checked.control,
+            seal_payment: checked.seal_payment,
         })
     }
     /// Verify one complete authenticated response before it counts toward q.
@@ -305,30 +242,9 @@ impl Ledger {
         report: &Report,
         candidates: &[Candidate],
     ) -> Result<()> {
-        if !self.descriptor.recovery_v2_enabled() {
-            return Err(cec_core::Error::InvalidState.into());
-        }
-        let seal = self
-            .recovery_seal(seal_id)
-            .ok_or(cec_core::Error::InvalidState)?;
-        if seal.resolve_applied {
-            return Err(LedgerError::Spent);
-        }
-        report.verify(&self.context, self.descriptor.roster())?;
-        if report.seal_id != *seal_id
-            || report.seal_height != seal.first_height
-            || report.scope != seal.scope
-            || report.candidates.len() != candidates.len()
-        {
-            return Err(cec_core::Error::InvalidCertificate.into());
-        }
-        for (id, candidate) in report.candidates.iter().zip(candidates) {
-            if *id != candidate.id {
-                return Err(cec_core::Error::InvalidCertificate.into());
-            }
-            self.verify_recovery_candidate(crypto, seal, candidate)?;
-        }
-        Ok(())
+        let mut view = state_view::MemoryView { ledger: self };
+        state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
+            .validate_report(crypto, seal_id, report, candidates)
     }
     fn verify_recovery_candidate(
         &self,
@@ -336,29 +252,12 @@ impl Ledger {
         seal: &SealRecord,
         candidate: &Candidate,
     ) -> Result<VerifiedPayment> {
-        candidate
-            .reserve
-            .verify(&self.context, self.descriptor.roster())?;
-        if candidate.reserve.phase() != cec_core::wire::Phase::Reserve
-            || candidate.reserve.tx_id() != candidate.id
-        {
-            return Err(cec_core::Error::InvalidCertificate.into());
-        }
-        let payment = crypto.verify_payment(
-            &candidate.payment,
-            &self.payment_context(),
-            self.accepted_roots(),
-        )?;
-        if payment.kind() != PaymentKind::Ordinary
-            || *payment.tx_id() != candidate.id
-            || !payment
-                .nullifiers()
-                .iter()
-                .any(|nf| seal.scope.contains(nf))
-        {
-            return Err(cec_core::Error::InvalidCertificate.into());
-        }
-        Ok(payment)
+        let mut view = state_view::MemoryView { ledger: self };
+        state_view::Evaluator::new(&mut view, self.descriptor(), self.context()).verify_candidate(
+            crypto,
+            &state_view::SealData::from_record(seal),
+            candidate,
+        )
     }
     fn select_recovery(
         &self,
@@ -366,39 +265,12 @@ impl Ledger {
         seal: &SealRecord,
         candidates: &[Candidate],
     ) -> Result<(Disposition, Vec<VerifiedPayment>)> {
-        let mut payments = Vec::new();
-        let mut seen = BTreeSet::new();
-        for candidate in candidates {
-            // Whole-candidate consumption filters history only after genuine
-            // native/RC verification; no private real-input label is involved.
-            let payment = self.verify_recovery_candidate(crypto, seal, candidate)?;
-            if self.payment_unspent(&payment) {
-                for nf in payment.nullifiers() {
-                    if !seen.insert(*nf) {
-                        return Err(LedgerError::Spent);
-                    }
-                }
-                payments.push(payment);
-            }
-        }
-        if payments.len() > 2 {
-            return Err(cec_core::Error::InvalidCertificate.into());
-        }
-        let disposition = if !payments.is_empty() {
-            Disposition::OrdinarySelected
-        } else if self.payment_unspent(&seal.verified) {
-            payments.push(seal.verified.clone());
-            Disposition::RecoverySelected
-        } else if seal
-            .scope
-            .iter()
-            .all(|nf| self.state.spends.contains_key(nf))
-        {
-            Disposition::AlreadyConsumed
-        } else {
-            Disposition::Superseded
-        };
-        Ok((disposition, payments))
+        let mut view = state_view::MemoryView { ledger: self };
+        state_view::Evaluator::new(&mut view, self.descriptor(), self.context()).select_recovery(
+            crypto,
+            &state_view::SealData::from_record(seal),
+            candidates,
+        )
     }
     /// Construct exactly the deterministic prior-state outcome. Full encoded
     /// validation also authenticates q distinct reports and exact table use.
@@ -409,23 +281,9 @@ impl Ledger {
         reports: Vec<Report>,
         candidates: Vec<Candidate>,
     ) -> Result<Resolve> {
-        if !self.descriptor.recovery_v2_enabled() {
-            return Err(cec_core::Error::InvalidState.into());
-        }
-        let seal = self
-            .recovery_seal(seal_id)
-            .ok_or(cec_core::Error::InvalidState)?;
-        let (disposition, payments) = self.select_recovery(crypto, seal, &candidates)?;
-        let resolve = Resolve {
-            context: self.context,
-            seal_id: *seal_id,
-            reports,
-            candidates,
-            selected: payments.iter().map(|p| *p.tx_id()).collect(),
-            disposition,
-        };
-        self.validate_checkpoint_entry(crypto, &resolve.encode_entry()?)?;
-        Ok(resolve)
+        let mut view = state_view::MemoryView { ledger: self };
+        state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
+            .build_resolve(crypto, seal_id, reports, candidates)
     }
     pub fn validate_checkpoint_entries(
         &self,
@@ -477,54 +335,66 @@ impl Ledger {
         height: u64,
         index: u32,
     ) -> Result<()> {
-        let Some(control) = checked.control() else {
-            return Ok(());
-        };
-        match control {
-            Control::Seal(_) => {
-                let p = checked
-                    .seal_payment
-                    .as_ref()
-                    .ok_or(cec_core::Error::InvalidState)?;
-                let mut scope = *p.nullifiers();
-                scope.sort_unstable();
-                let seal = SealRecord {
-                    seal_id: checked.entry_id,
-                    payment: p.bytes().to_vec(),
-                    recovery_id: *p.tx_id(),
-                    scope,
-                    first_height: height,
-                    resolve_applied: false,
-                    disposition: None,
-                    selected: vec![],
-                    verified: p.clone(),
-                };
-                for nf in scope {
-                    if !next.recovery.sealed.contains_key(&nf) {
-                        next.recovery.sealed.insert(nf, checked.entry_id);
+        let mut view = state_view::MemoryView { ledger: self };
+        let mut effects = state_view::Overlay::default();
+        // Preserve a prior fold in this explicitly supplied next state; work
+        // remains bounded to the current checked control's touched rows.
+        if let Some(cec_core::recovery_v2::Control::Seal(_)) = checked.control() {
+            if let Some(p) = &checked.seal_payment {
+                for nf in p.nullifiers() {
+                    if let Some(id) = next.recovery.sealed.get(nf) {
+                        effects.sealed.insert(*nf, *id);
                     }
                 }
-                next.recovery.seals.insert(checked.entry_id, seal);
-            }
-            Control::Resolve(resolve) => {
-                let mut seal = next
-                    .recovery
-                    .seals
-                    .get(&resolve.seal_id)
-                    .cloned()
-                    .ok_or(cec_core::Error::InvalidState)?;
-                if seal.resolve_applied {
-                    return Err(LedgerError::Spent);
-                }
-                seal.resolve_applied = true;
-                seal.disposition = Some(resolve.disposition);
-                seal.selected = resolve.selected.clone();
-                next.recovery.seals.insert(resolve.seal_id, seal);
             }
         }
-        next.recovery
-            .controls
-            .insert(checked.entry_id, (height, index));
+        if let Some(cec_core::recovery_v2::Control::Resolve(r)) = checked.control() {
+            if let Some(s) = next.recovery.seals.get(&r.seal_id) {
+                effects
+                    .seals
+                    .insert(r.seal_id, state_view::SealData::from_record(s));
+            }
+        }
+        let common = state_view::CheckedEntry {
+            id: checked.entry_id,
+            payments: checked.payments.clone(),
+            control: checked.control.clone(),
+            seal_payment: checked.seal_payment.clone(),
+        };
+        state_view::Evaluator::new(&mut view, self.descriptor(), self.context()).fold(
+            &mut effects,
+            &common,
+            height,
+            index,
+        )?;
+        for (nf, id) in effects.sealed {
+            next.recovery.sealed.insert(nf, id);
+        }
+        for (id, data) in effects.seals {
+            let verified = effects
+                .seal_verified
+                .get(&id)
+                .cloned()
+                .or_else(|| next.recovery.seals.get(&id).map(|s| s.verified.clone()))
+                .ok_or(cec_core::Error::InvalidState)?;
+            next.recovery.seals.insert(
+                id,
+                SealRecord {
+                    seal_id: data.seal_id,
+                    payment: data.payment,
+                    recovery_id: data.recovery_id,
+                    scope: data.scope,
+                    first_height: data.first_height,
+                    resolve_applied: data.resolve_applied,
+                    disposition: data.disposition,
+                    selected: data.selected,
+                    verified,
+                },
+            );
+        }
+        for (id, pos) in effects.controls {
+            next.recovery.controls.insert(id, pos);
+        }
         Ok(())
     }
 }

@@ -4,15 +4,21 @@
 //! establish monetary/genesis validity. The ledger must verify the decoded
 //! descriptors and native bundles and match the advertised configuration hash.
 
-use cec_core::{Id, cj};
-use cec_crypto::{NativeCrypto, ProfileArtifacts, reference_profile_id};
+use cec_core::{cj, Id};
+use cec_crypto::{reference_profile_id, NativeCrypto, ProfileArtifacts};
 use cec_ledger::Ledger;
 use prost::Message;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, ffi::OsStr, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    path::Path,
+    sync::{atomic::AtomicBool, Arc},
+    time::Instant,
+};
 use tendermint_proto::v0_38::{abci::RequestInitChain, crypto::public_key::Sum};
 
-use crate::native::{NativeError, NativeProcess};
+use crate::native::{check_control, NativeError, NativeProcess, VerifierPinWork};
 
 pub const APP_STATE_SCHEMA: &str = "cec-engine-app-state-v0";
 pub const MAX_APPLICATION_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -142,13 +148,40 @@ impl ApplicationGenesis {
         expected_config_hash: Id,
         profile: ProfileArtifacts<'_>,
     ) -> Result<Self, BootstrapError> {
+        Self::load_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            profile,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    /// Uses one startup deadline for pinning, the owned native helper and all
+    /// genesis checks. Native waits are cancellable and reap the child on error.
+    /// Profile/ledger verification is a finite in-process quantum: an individual
+    /// cryptographic call cannot be preempted here. Checks surround these calls;
+    /// outer process supervision remains the full startup watchdog.
+    pub fn load_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        profile: ProfileArtifacts<'_>,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        check_control(&cancel, deadline)?;
         let crypto = Arc::new(NativeCrypto::checked_with_profile(
             profile,
             &reference_profile_id(),
         )?);
+        check_control(&cancel, deadline)?;
         let expected_profile = profile.profile.ok_or(BootstrapError::Contract)?;
         let hash = hex::encode(expected_engine_sha256);
-        let mut process = NativeProcess::spawn(
+        let mut pin_work = VerifierPinWork::default();
+        let mut process = NativeProcess::spawn_controlled(
             helper,
             &[
                 OsStr::new("--inspect-genesis"),
@@ -157,9 +190,14 @@ impl ApplicationGenesis {
                 OsStr::new("--genesis-sha256"),
                 OsStr::new(&hash),
             ],
+            None,
+            &mut pin_work,
+            cancel.clone(),
+            deadline,
         )?;
         let contract: NativeGenesisContract = process.line()?;
         process.finish()?;
+        check_control(&cancel, deadline)?;
         if contract.schema != "cec-native-genesis-contract-v0" || contract.genesis_sha256 != hash {
             return Err(BootstrapError::Contract);
         }
@@ -172,12 +210,14 @@ impl ApplicationGenesis {
         let limits = Self::wrapper_limits();
         let app_state =
             EngineAppState::decode(&expected.app_state_bytes, expected_profile, limits)?;
+        check_control(&cancel, deadline)?;
         let ledger = Ledger::initialize(
             &crypto,
             &app_state.network_descriptor,
             &app_state.genesis_metadata,
             &app_state.genesis_bundles,
         )?;
+        check_control(&cancel, deadline)?;
         if ledger.context().config != expected_config_hash
             || app_state.config_hash != expected_config_hash
             || expected.chain_id != ledger.chain_id()
@@ -239,6 +279,7 @@ impl ApplicationGenesis {
             return Err(BootstrapError::Contract);
         }
         let transport_frame_bytes = application_frame_bytes(native.len(), native_data_bytes)?;
+        check_control(&cancel, deadline)?;
         Ok(Self {
             ledger,
             crypto,
@@ -397,6 +438,53 @@ impl EngineAppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn missing_profile() -> ProfileArtifacts<'static> {
+        ProfileArtifacts {
+            profile: None,
+            lock: None,
+            verification_key: None,
+            cargo_lock: None,
+        }
+    }
+    #[test]
+    fn cancelled_load_refuses_before_profile_or_native_start_without_paths_in_error() {
+        let error = ApplicationGenesis::load_with_cancel(
+            Path::new("SYNTHETIC_PRIVATE_HELPER_CANARY"),
+            Path::new("SYNTHETIC_PRIVATE_GENESIS_CANARY"),
+            [0; 32],
+            [0; 32],
+            missing_profile(),
+            Arc::new(AtomicBool::new(true)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            &error,
+            BootstrapError::Native(NativeError::Cancelled)
+        ));
+        assert_eq!(error.to_string(), "NATIVE_VERIFIER_CANCELLED");
+    }
+    #[test]
+    fn expired_load_refuses_before_profile_or_native_start_without_paths_in_error() {
+        let error = ApplicationGenesis::load_with_cancel(
+            Path::new("SYNTHETIC_PRIVATE_HELPER_CANARY"),
+            Path::new("SYNTHETIC_PRIVATE_GENESIS_CANARY"),
+            [0; 32],
+            [0; 32],
+            missing_profile(),
+            Arc::new(AtomicBool::new(false)),
+            Instant::now(),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            &error,
+            BootstrapError::Native(NativeError::Timeout)
+        ));
+        assert_eq!(error.to_string(), "NATIVE_VERIFIER_TIMEOUT");
+    }
 
     const PROFILE: &[u8] = br#"{"profile":"public-encoding-test-only"}"#;
     fn limits() -> GenesisLimits {

@@ -1,16 +1,19 @@
 //! Deterministic, native-verified CEC genesis and checkpoint transitions.
 //! No network, database, clock, local reservations, worker cache or peer fetch.
 pub mod descriptor;
+pub mod page_store;
+pub mod paged_state;
 mod recovery_v2;
+pub mod state_view;
 use cec_core::{
-    Id,
     certificate::Receipt,
     cj,
-    wire::{Context, Reader, hash, put_bytes},
+    wire::{hash, put_bytes, Context, Reader},
+    Id,
 };
 use cec_crypto::{
-    CommitmentTree, GENESIS_BYTES, NativeCrypto, PaymentContext, PaymentOutput, RootMembership,
-    TREE_CAPACITY, VerifiedGenesis, VerifiedPayment,
+    CommitmentTree, NativeCrypto, PaymentContext, PaymentOutput, RootMembership, VerifiedGenesis,
+    VerifiedPayment, GENESIS_BYTES, TREE_CAPACITY,
 };
 pub use descriptor::{Limits, Mode, NetworkDescriptor, RosterMember};
 pub use descriptor::{RECOVERY_CONTRACT, RECOVERY_V2_CONTRACT};
@@ -18,6 +21,7 @@ use im::{OrdMap, OrdSet, Vector};
 pub use recovery_v2::{SealRecord, ValidatedEntry};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use state_view::StateView;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Index,
@@ -28,6 +32,10 @@ use std::{
 pub enum LedgerError {
     #[error("INVALID_DESCRIPTOR")]
     Descriptor,
+    #[error("PUBLIC_STATE_IO")]
+    PublicStateIo,
+    #[error("PUBLIC_STATE_CORRUPT")]
+    PublicStateCorrupt,
     #[error("WRONG_PROFILE")]
     Profile,
     #[error("INVALID_GENESIS")]
@@ -564,24 +572,8 @@ impl Ledger {
     }
 
     fn entry_payment<'a>(&self, raw: &'a [u8]) -> Result<&'a [u8]> {
-        let mut r = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
-        let framed = r.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
-        r.finish()?;
-        match self.descriptor.mode() {
-            Mode::Cec => Ok(Receipt::decode(
-                framed,
-                &self.context,
-                self.descriptor.roster(),
-                self.descriptor.limits().max_transaction_bytes,
-            )?
-            .payment),
-            Mode::BftControl => {
-                if framed.len() > self.descriptor.limits().max_transaction_bytes {
-                    return Err(cec_core::Error::LimitExceeded.into());
-                }
-                Ok(framed)
-            }
-        }
+        let mut view = state_view::MemoryView { ledger: self };
+        state_view::Evaluator::new(&mut view, self.descriptor(), self.context()).entry_payment(raw)
     }
     pub fn entry_id(&self, raw: &[u8]) -> Result<Id> {
         if let Some(id) = self.control_entry_id(raw)? {
@@ -591,26 +583,9 @@ impl Ledger {
     }
     /// Bounded admission against committed state; no reservation or mutation.
     pub fn validate_entry(&self, crypto: &NativeCrypto, raw: &[u8]) -> Result<VerifiedPayment> {
-        let payment = crypto.verify_payment(
-            self.entry_payment(raw)?,
-            &self.payment_context(),
-            self.accepted_roots(),
-        )?;
-        if payment.kind() == cec_crypto::PaymentKind::Recovery
-            && (!self.descriptor.recovery_enabled() || self.descriptor.mode() != Mode::Cec)
-        {
-            return Err(cec_core::Error::InvalidState.into());
-        }
-        if self.state.recovery.controls.contains_key(payment.tx_id())
-            || self.state.applied.contains_key(payment.tx_id())
-            || payment
-                .nullifiers()
-                .iter()
-                .any(|nf| self.state.spends.contains_key(nf))
-        {
-            return Err(LedgerError::Spent);
-        }
-        Ok(payment)
+        let mut view = state_view::MemoryView { ledger: self };
+        state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
+            .validate_payment(crypto, raw)
     }
     fn check_entry_bounds(&self, entries: &[Vec<u8>]) -> Result<()> {
         let limits = self.descriptor.limits();
@@ -678,171 +653,113 @@ impl Ledger {
         height: u64,
         entries: &[Vec<u8>],
     ) -> Result<PreparedCheckpoint> {
-        if self.height().checked_add(1) != Some(height) {
-            return Err(LedgerError::Height);
-        }
-        self.check_entry_bounds(entries)?;
-        if !self.descriptor.recovery_v2_enabled() {
-            ensure_capacity(self.tree_size(), entries.len())?;
-        }
-        let mut payments = Vec::with_capacity(entries.len());
-        let mut commitments = Vec::with_capacity(entries.len().saturating_mul(2));
-        let mut ids = (entries.len() as u32).to_le_bytes().to_vec();
-        let mut nullifiers = BTreeSet::new();
-        let mut previous = None;
-        let mut work_ids = BTreeSet::new();
-        let mut monetary_ids = BTreeSet::new();
-        let mut changed_seals = BTreeSet::new();
-        let mut changed_controls = BTreeMap::new();
-        let mut new_sealed = BTreeMap::new();
+        let mut view = state_view::MemoryView { ledger: self };
+        state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
+            .preflight(height, entries)?;
+        let checked = parallel_indexed(entries.len(), crypto.verification_workers(), |i| {
+            let mut entry_view = state_view::MemoryView { ledger: self };
+            state_view::Evaluator::new(&mut entry_view, self.descriptor(), self.context())
+                .validate_checkpoint_entry(crypto, &entries[i])
+        });
+        let evaluation = state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
+            .evaluate_checked(height, entries, checked)?;
+        let effects = evaluation.effects;
         let mut next = self.state.clone();
         next.height = height;
-        // Replay identity is a local durable record digest, not a new CEC hash tag.
-        let mut input = Sha256::new();
-        input.update(b"CEC-PREPARED-v0\0");
-        input.update(height.to_le_bytes());
-        input.update(self.state_hash());
-        input.update((entries.len() as u32).to_le_bytes());
-        // Validate independently, then fold in the exact reference sequence:
-        // entry i validation, ordering, and conflicts precede entry i+1 errors.
-        let checked = self.validate_checkpoint_entries(crypto, entries);
-        for (i, (entry, checked)) in entries.iter().zip(checked).enumerate() {
-            input.update((entry.len() as u32).to_le_bytes());
-            input.update(entry);
-            let checked = checked?;
-            let id = checked.entry_id();
-            if previous.is_some_and(|previous| previous >= id) {
-                return Err(LedgerError::Order);
-            }
-            previous = Some(id);
-            ids.extend(id);
-            if checked.seal_id().is_some_and(|id| !work_ids.insert(id)) {
-                return Err(LedgerError::Spent);
-            }
-            self.fold_control(&mut next, &checked, height, i as u32)?;
-            if let Some(seal_id) = checked.seal_id() {
-                changed_seals.insert(seal_id);
-                changed_controls.insert(id, (height, i as u32));
-                if let Some(cec_core::recovery_v2::Control::Seal(_)) = checked.control() {
-                    let seal = next
-                        .recovery
-                        .seals
-                        .get(&seal_id)
-                        .ok_or(cec_core::Error::InvalidState)?;
-                    for nf in seal.scope {
-                        if !self.is_sealed(&nf) {
-                            new_sealed.insert(
-                                nf,
-                                *next
-                                    .recovery
-                                    .sealed
-                                    .get(&nf)
-                                    .ok_or(cec_core::Error::InvalidState)?,
-                            );
-                        }
-                    }
-                }
-            }
-            for p in checked.payments() {
-                if !monetary_ids.insert(*p.tx_id()) {
-                    return Err(LedgerError::Spent);
-                }
-                for nf in p.nullifiers() {
-                    if !nullifiers.insert(*nf) {
-                        return Err(LedgerError::Spent);
-                    }
-                }
-                commitments.extend_from_slice(p.commitments());
-                payments.push(p.clone());
-            }
+        next.tree.append(&effects.commitments)?;
+        next.commitments.extend(effects.commitments.iter().copied());
+        for (nf, id) in &effects.spends {
+            next.spends.insert(*nf, *id);
         }
-        // Entry IDs and flat monetary IDs are separate indexes, but no ID can
-        // become an authority of both kinds within a checkpoint.
-        if monetary_ids
-            .iter()
-            .any(|id| next.recovery.controls.contains_key(id))
-        {
-            return Err(LedgerError::Spent);
+        for (id, pos) in &effects.applied {
+            next.applied.insert(*id, *pos);
         }
-        ensure_capacity(self.tree_size(), payments.len())?;
-        next.tree.append(&commitments)?;
-        next.commitments.extend(commitments.iter().copied());
-        let mut spends = BTreeMap::new();
-        let mut applied = BTreeMap::new();
-        for (i, p) in payments.iter().enumerate() {
-            if self.descriptor.recovery_v2_enabled()
-                && p.kind() == cec_crypto::PaymentKind::Ordinary
-            {
-                next.recovery.ordinary_outcomes = next
-                    .recovery
-                    .ordinary_outcomes
-                    .checked_add(1)
-                    .ok_or(LedgerError::Arithmetic)?;
-            }
-            next.burned = next
-                .burned
-                .checked_add(u128::from(p.fee()))
-                .ok_or(LedgerError::Arithmetic)?;
-            if next.burned > next.issued {
-                return Err(LedgerError::Arithmetic);
-            }
-            for nf in p.nullifiers() {
-                spends.insert(*nf, *p.tx_id());
-                next.spends.insert(*nf, *p.tx_id());
-            }
-            applied.insert(*p.tx_id(), (height, i as u32));
-            next.applied.insert(*p.tx_id(), (height, i as u32));
+        for (nf, id) in &effects.sealed {
+            next.recovery.sealed.insert(*nf, *id);
+        }
+        for (id, pos) in &effects.controls {
+            next.recovery.controls.insert(*id, *pos);
+        }
+        for (id, data) in &effects.seals {
+            let verified = effects
+                .seal_verified
+                .get(id)
+                .cloned()
+                .or_else(|| self.recovery_seal(id).map(|s| s.verified.clone()))
+                .ok_or(cec_core::Error::InvalidState)?;
+            next.recovery.seals.insert(
+                *id,
+                SealRecord {
+                    seal_id: data.seal_id,
+                    payment: data.payment.clone(),
+                    recovery_id: data.recovery_id,
+                    scope: data.scope,
+                    first_height: data.first_height,
+                    resolve_applied: data.resolve_applied,
+                    disposition: data.disposition,
+                    selected: data.selected.clone(),
+                    verified,
+                },
+            );
+        }
+        for (i, p) in effects.payments.iter().enumerate() {
             next.payments.push_back(CommittedPayment {
                 height,
                 index: i as u32,
-                first_position: self.tree_size() + 2 * (i as u64),
+                first_position: self.tree_size() + 2 * i as u64,
                 payment: p.clone(),
             });
         }
-        if self.descriptor.recovery_v2_enabled() {
-            let genesis_leaves = (self.genesis.len() as u64)
-                .checked_mul(2)
-                .ok_or(LedgerError::Arithmetic)?;
-            let limit = recovery_v2::ordinary_limit(genesis_leaves, self.descriptor.roster())?;
-            if next.recovery.ordinary_outcomes > limit {
-                return Err(LedgerError::Arithmetic);
-            }
-            if payments
-                .iter()
-                .any(|p| p.kind() == cec_crypto::PaymentKind::Recovery)
-            {
-                recovery_v2::ensure_headroom(
-                    next.tree.len(),
-                    next.recovery.ordinary_outcomes,
-                    limit,
-                )?;
-            }
-        }
-        next.history = hash("HISTORY", &[&self.history(), &height.to_le_bytes(), &ids])?;
-        next.hash = state_hash(self.context, &next)?;
+        next.recovery.ordinary_outcomes = effects.ordinary_outcomes;
+        next.burned = effects.burned;
+        next.history = evaluation.history;
         let root = next.tree.root().to_bytes();
+        let recovery = if self.descriptor.recovery_v2_enabled() {
+            state_view::recovery_digest(&mut state_view::MemoryView { ledger: self }, &effects)?
+        } else {
+            recovery_v2::state_digest(&next.recovery)
+        };
+        next.hash = state_view::canonical_state_hash(
+            self.context,
+            view.summary(),
+            height,
+            root,
+            next.tree.len(),
+            next.spends.len() as u64,
+            next.history,
+            next.burned,
+            self.descriptor.recovery_v2_enabled(),
+            recovery,
+        )?;
         let delta = CheckpointDelta {
             first_commitment_position: self.tree_size(),
-            commitments,
-            spends: spends.into_iter().collect(),
-            applied: applied.into_iter().collect(),
+            commitments: effects.commitments,
+            spends: effects.spends.into_iter().collect(),
+            applied: effects.applied.into_iter().collect(),
             root_history_index: self.accepted_roots().len(),
             root,
-            sealed_nullifiers: new_sealed.into_iter().collect(),
-            recovery_seals: changed_seals
-                .iter()
-                .map(|id| next.recovery.seals.get(id).expect("folded seal").clone())
+            sealed_nullifiers: effects.sealed.into_iter().collect(),
+            recovery_seals: effects
+                .seals
+                .keys()
+                .map(|id| {
+                    next.recovery
+                        .seals
+                        .get(id)
+                        .expect("common folded seal")
+                        .clone()
+                })
                 .collect(),
-            recovery_controls: changed_controls.into_iter().collect(),
-            ordinary_outcome_count: next.recovery.ordinary_outcomes,
+            recovery_controls: effects.controls.into_iter().collect(),
+            ordinary_outcome_count: effects.ordinary_outcomes,
         };
         next.roots.push(root);
         Ok(PreparedCheckpoint {
             context: self.context,
             previous_hash: self.state_hash(),
-            input_hash: input.finalize().into(),
+            input_hash: evaluation.input_hash,
             entries: Arc::new(entries.to_vec()),
-            payments: Arc::new(payments),
+            payments: Arc::new(effects.payments),
             delta: Arc::new(delta),
             next,
         })

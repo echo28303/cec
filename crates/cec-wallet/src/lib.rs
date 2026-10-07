@@ -3,25 +3,45 @@
 pub mod address;
 pub mod bench_events;
 pub mod cli;
+mod indexed_store;
+mod migration_v2;
 /// Explicit wallet-private assertions for the bounded native note-shape example.
 /// This is not a node API, transaction constructor, or alternate verifier.
 pub mod note_shapes;
+mod runtime_actor;
+mod runtime_backend;
+#[cfg(test)]
+mod runtime_child_persistence_tests;
+#[cfg(test)]
+mod runtime_competing_tip_tests;
+pub mod runtime_client;
+#[cfg(test)]
+mod runtime_contract;
+pub mod runtime_daemon;
+mod runtime_history;
+#[cfg(test)]
+mod runtime_integration_tests;
+#[cfg(test)]
+mod runtime_privacy_tests;
+pub mod runtime_ipc;
 mod timings;
+mod wallet_store;
+mod wallet_v2;
 pub use timings::{CommandStage, CommandTimings, WalletStage, WalletTimings};
 mod secret_store;
 
 use cec_abci::observer::VerifiedReplay;
 pub use cec_core::recovery::OperationStatus;
-use cec_core::{Id, certificate::Receipt};
+use cec_core::{certificate::Receipt, Id};
 use cec_crypto::{
-    HEADER_BYTES, NativeCrypto, PAYMENT_BYTES, PaymentKind, PaymentOutput, ReceivedNote,
-    SpendInput, VerifiedPayment,
+    NativeCrypto, PaymentKind, PaymentOutput, ReceivedNote, SpendInput, VerifiedPayment,
+    HEADER_BYTES, PAYMENT_BYTES,
 };
 use cec_ledger::{Ledger, Mode};
 use orchard::{
-    Address, Note,
     keys::{FullViewingKey, Scope, SpendingKey},
     note::ExtractedNoteCommitment,
+    Address, Note,
 };
 use rand_core::{OsRng, RngCore};
 use secret_store::EncryptedStore;

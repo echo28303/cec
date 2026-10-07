@@ -1,18 +1,21 @@
-//! Read-only independently authenticated checkpoint history for wallet scanning.
-//!
-//! Only the native verifier plus complete Rust ledger replay may construct this
-//! token. A deterministic ledger transition alone does not prove inclusion.
-
+//! Independently authenticated full and bounded suffix checkpoint replay.
+//! Native continuation data has no public constructor or snapshot authority.
+use crate::{
+    genesis::{decode_hex, ApplicationGenesis},
+    native::{NativeError, NativeProcess, VerifierPinWork, DEFAULT_NATIVE_WAIT},
+};
 use cec_core::Id;
 use cec_ledger::Ledger;
-use serde::Deserialize;
-use std::{collections::BTreeSet, ffi::OsStr, path::Path};
-
-use crate::{
-    genesis::{ApplicationGenesis, decode_hex},
-    native::{NativeError, NativeProcess},
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    path::Path,
+    sync::{atomic::AtomicBool, Arc},
+    time::Instant,
 };
 
+pub(crate) const MAX_REPLAY_BATCH: u64 = 2048;
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayError {
     #[error(transparent)]
@@ -21,9 +24,45 @@ pub enum ReplayError {
     Ledger(#[from] cec_ledger::LedgerError),
     #[error("SIGNED_CHECKPOINT_EVIDENCE_MISMATCH")]
     Evidence,
+    #[error("PROTECTED_REPLAY_STATE_UNAVAILABLE")]
+    ProtectedState,
+    #[error("PAGED_CHECKPOINT_PREPARATION_FAILED")]
+    PagedAttempt {
+        #[source]
+        source: cec_ledger::LedgerError,
+        candidate_tree_work: TreeWorkSummary,
+        selected_tree_work: Option<cec_crypto::tree_pages::TreePageWork>,
+        selected_tree_work_unknown_attempts: u64,
+    },
+    #[error("SIGNED_CHECKPOINT_REPLAY_FAILED")]
+    Observed {
+        #[source]
+        source: Box<ReplayError>,
+        work: ReplayWork,
+    },
+}
+impl ReplayError {
+    pub fn observed_work(&self) -> Option<&ReplayWork> {
+        match self {
+            Self::Observed { work, .. } => Some(work),
+            _ => None,
+        }
+    }
+    pub fn candidate_tree_work(&self) -> Option<&TreeWorkSummary> {
+        match self {
+            Self::PagedAttempt {
+                candidate_tree_work,
+                ..
+            } => Some(candidate_tree_work),
+            Self::Observed { source, .. } => source.candidate_tree_work(),
+            _ => None,
+        }
+    }
 }
 
-#[derive(Clone, Debug)]
+// Existing CLI/test callers retain the v0 surface; continuation stays private.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlockEvidence {
     pub height: u64,
     pub block_hash: Id,
@@ -35,6 +74,348 @@ pub struct BlockEvidence {
     pub state_hash: Id,
 }
 
+/// Counters from genuine paged tree operations. None from a failed candidate
+/// open means unmeasured partial IO, never zero work. Known totals stay separate.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TreeWorkSummary {
+    pub known: cec_crypto::tree_pages::TreePageWork,
+    pub attempts: u64,
+    pub unknown_attempts: u64,
+}
+impl TreeWorkSummary {
+    pub(crate) fn record(
+        &mut self,
+        work: Option<cec_crypto::tree_pages::TreePageWork>,
+    ) -> Result<(), ReplayError> {
+        let mut next = *self;
+        next.attempts = next.attempts.checked_add(1).ok_or(ReplayError::Evidence)?;
+        if let Some(work) = work {
+            macro_rules! add { ($($field:ident),*)=> { $(next.known.$field=next.known.$field.checked_add(work.$field).ok_or(ReplayError::Evidence)?;)* }; }
+            add!(
+                pages_read,
+                bytes_read,
+                pages_written,
+                bytes_written,
+                object_hash_calls,
+                orchard_hash_calls,
+                cache_hits,
+                cache_misses,
+                cache_evictions,
+                synchronous_flushes,
+                directory_flush_attempts,
+                directory_flushes,
+                witnesses
+            );
+        } else {
+            next.unknown_attempts = next
+                .unknown_attempts
+                .checked_add(1)
+                .ok_or(ReplayError::Evidence)?;
+        }
+        *self = next;
+        Ok(())
+    }
+    pub(crate) fn add(&mut self, other: &Self) -> Result<(), ReplayError> {
+        let mut next = *self;
+        macro_rules! add { ($($field:ident),*)=> { $(next.known.$field=next.known.$field.checked_add(other.known.$field).ok_or(ReplayError::Evidence)?;)* }; }
+        add!(
+            pages_read,
+            bytes_read,
+            pages_written,
+            bytes_written,
+            object_hash_calls,
+            orchard_hash_calls,
+            cache_hits,
+            cache_misses,
+            cache_evictions,
+            synchronous_flushes,
+            directory_flush_attempts,
+            directory_flushes,
+            witnesses
+        );
+        next.attempts = next
+            .attempts
+            .checked_add(other.attempts)
+            .ok_or(ReplayError::Evidence)?;
+        next.unknown_attempts = next
+            .unknown_attempts
+            .checked_add(other.unknown_attempts)
+            .ok_or(ReplayError::Evidence)?;
+        *self = next;
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CryptoCounterScope {
+    #[default]
+    SharedInstanceInterval,
+}
+
+/// Public-data work counts, never validity or root-authority assertions.
+#[derive(Clone, Debug, Default)]
+pub struct ReplayWork {
+    /// Rust reads/hashes the actual executable once per native invocation.
+    pub verifier_pin_files: u64,
+    pub verifier_pin_bytes: u64,
+    pub verifier_pin_ns: u64,
+    /// Go public-history reads, separate from executable pin work.
+    pub native_files: u64,
+    pub native_bytes: u64,
+    pub native_commits: u64,
+    pub checkpoints: u64,
+    pub entry_bytes: u64,
+    /// False on failed native turns with unreported partial history IO.
+    pub history_counters_complete: bool,
+    /// Actual shared-instance interval deltas, including concurrent users/cache.
+    /// Isolated qualification may make these worker-specific; code never assumes it.
+    pub crypto_counter_scope: CryptoCounterScope,
+    /// Deltas from actual upstream crypto counters (including cache behavior).
+    pub proof_checks: u64,
+    pub authorization_checks: u64,
+}
+impl ReplayWork {
+    pub(crate) fn add(&mut self, other: &Self) -> Result<(), ReplayError> {
+        macro_rules! add { ($($field:ident),*) => { $(self.$field = self.$field.checked_add(other.$field).ok_or(ReplayError::Evidence)?;)* }; }
+        add!(
+            verifier_pin_files,
+            verifier_pin_bytes,
+            verifier_pin_ns,
+            native_files,
+            native_bytes,
+            native_commits,
+            checkpoints,
+            entry_bytes,
+            proof_checks,
+            authorization_checks
+        );
+        self.history_counters_complete &= other.history_counters_complete;
+        Ok(())
+    }
+    fn from_pin(pin: VerifierPinWork) -> Self {
+        Self {
+            verifier_pin_files: pin.files,
+            verifier_pin_bytes: pin.bytes,
+            verifier_pin_ns: pin.elapsed_ns,
+            ..Default::default()
+        }
+    }
+}
+
+/// Wire data only. Values originate from the pinned helper or protected record;
+/// neither Deserialize nor possession of a copied value restores replay authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativePrefix {
+    schema: String,
+    height: u64,
+    genesis_sha256: String,
+    chain_id: String,
+    validators_hash_hex: String,
+    consensus_hash_hex: String,
+    block_version: u64,
+    app_version: u64,
+    block_hash_hex: String,
+    part_set_total: u32,
+    part_set_hash_hex: String,
+    time_seconds: i64,
+    time_nanos: u32,
+    results_hash_hex: String,
+}
+impl NativePrefix {
+    fn validate(&self, genesis: &ApplicationGenesis) -> Result<(), ReplayError> {
+        if self.schema != "cec-native-prefix-v1"
+            || self.height > i64::MAX as u64
+            || self.genesis_sha256 != hex::encode(genesis.engine_sha256())
+            || self.chain_id != genesis.ledger().chain_id()
+            || self.time_nanos >= 1_000_000_000
+            || !(-62_135_596_800..=253_402_300_799).contains(&self.time_seconds)
+        {
+            return Err(ReplayError::Evidence);
+        }
+        id(&self.validators_hash_hex)?;
+        id(&self.consensus_hash_hex)?;
+        id(&self.results_hash_hex)?;
+        if self.height == 0 {
+            if !self.block_hash_hex.is_empty()
+                || self.part_set_total != 0
+                || !self.part_set_hash_hex.is_empty()
+            {
+                return Err(ReplayError::Evidence);
+            }
+        } else {
+            id(&self.block_hash_hex)?;
+            id(&self.part_set_hash_hex)?;
+            if self.part_set_total == 0 {
+                return Err(ReplayError::Evidence);
+            }
+        }
+        Ok(())
+    }
+    fn same_context(&self, other: &Self) -> bool {
+        self.schema == other.schema
+            && self.genesis_sha256 == other.genesis_sha256
+            && self.chain_id == other.chain_id
+            && self.validators_hash_hex == other.validators_hash_hex
+            && self.consensus_hash_hex == other.consensus_hash_hex
+            && self.block_version == other.block_version
+            && self.app_version == other.app_version
+    }
+    pub(crate) fn genesis(
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine_genesis_file: &Path,
+    ) -> Result<(Self, ReplayWork), ReplayError> {
+        Self::genesis_controlled(
+            genesis,
+            helper,
+            engine_genesis_file,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + DEFAULT_NATIVE_WAIT,
+        )
+    }
+    pub(crate) fn genesis_controlled(
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine_genesis_file: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<(Self, ReplayWork), ReplayError> {
+        let mut work = ReplayWork::default();
+        let result = (|| {
+            let sha = hex::encode(genesis.engine_sha256());
+            let mut pin = VerifierPinWork::default();
+            let spawned = NativeProcess::spawn_controlled(
+                helper,
+                &[
+                    OsStr::new("--genesis"),
+                    engine_genesis_file.as_os_str(),
+                    OsStr::new("--genesis-sha256"),
+                    OsStr::new(&sha),
+                    OsStr::new("--inspect-prefix"),
+                ],
+                None,
+                &mut pin,
+                cancel.clone(),
+                deadline,
+            );
+            work = ReplayWork::from_pin(pin);
+            let mut child = spawned?;
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Inspection {
+                schema: String,
+                prefix: NativePrefix,
+                genesis_bytes: u64,
+            }
+            let inspection: Inspection = child.line()?;
+            if inspection.schema != "cec-native-prefix-inspection-v1"
+                || inspection.genesis_bytes == 0
+                || inspection.genesis_bytes > 64 * 1024 * 1024
+            {
+                return Err(ReplayError::Evidence);
+            }
+            let pin = child.pin_work();
+            let prefix = inspection.prefix;
+            prefix.validate(genesis)?;
+            if prefix.height != 0 {
+                return Err(ReplayError::Evidence);
+            }
+            child.finish()?;
+            work = ReplayWork {
+                native_files: 1,
+                native_bytes: inspection.genesis_bytes,
+                history_counters_complete: true,
+                ..ReplayWork::from_pin(pin)
+            };
+            Ok((prefix, work.clone()))
+        })();
+        result.map_err(|source| ReplayError::Observed {
+            source: Box::new(source),
+            work,
+        })
+    }
+    pub(crate) fn height(&self) -> u64 {
+        self.height
+    }
+    pub(crate) fn block_hash(&self) -> Result<Id, ReplayError> {
+        if self.height == 0 {
+            Ok([0; 32])
+        } else {
+            id(&self.block_hash_hex)
+        }
+    }
+    pub(crate) fn part_set_total(&self) -> u32 {
+        self.part_set_total
+    }
+    pub(crate) fn part_set_hash(&self) -> Result<Id, ReplayError> {
+        if self.height == 0 {
+            Ok([0; 32])
+        } else {
+            id(&self.part_set_hash_hex)
+        }
+    }
+    pub(crate) fn time_seconds(&self) -> i64 {
+        self.time_seconds
+    }
+    pub(crate) fn time_nanos(&self) -> u32 {
+        self.time_nanos
+    }
+    pub(crate) fn result_hash(&self) -> Result<Id, ReplayError> {
+        id(&self.results_hash_hex)
+    }
+    pub(crate) fn engine_genesis_sha(&self) -> Result<Id, ReplayError> {
+        id(&self.genesis_sha256)
+    }
+    pub(crate) fn chain_id(&self) -> &str {
+        &self.chain_id
+    }
+    pub(crate) fn validators_hash(&self) -> Result<Id, ReplayError> {
+        id(&self.validators_hash_hex)
+    }
+    pub(crate) fn consensus_hash(&self) -> Result<Id, ReplayError> {
+        id(&self.consensus_hash_hex)
+    }
+    pub(crate) fn block_version(&self) -> u64 {
+        self.block_version
+    }
+    pub(crate) fn app_version(&self) -> u64 {
+        self.app_version
+    }
+    pub(crate) fn from_protected(
+        head: &crate::joint_head::OpenedJointHead,
+        genesis: &ApplicationGenesis,
+    ) -> Result<Self, ReplayError> {
+        let data = head
+            .continuation()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let prefix = Self {
+            schema: "cec-native-prefix-v1".into(),
+            height: data.height,
+            genesis_sha256: hex::encode(data.engine_genesis_sha),
+            chain_id: data.chain_id,
+            validators_hash_hex: hex::encode(data.validators_hash),
+            consensus_hash_hex: hex::encode(data.consensus_hash),
+            block_version: data.block_version,
+            app_version: data.app_version,
+            block_hash_hex: if data.height == 0 {
+                String::new()
+            } else {
+                hex::encode(data.block_hash)
+            },
+            part_set_total: data.part_set_total,
+            part_set_hash_hex: if data.height == 0 {
+                String::new()
+            } else {
+                hex::encode(data.part_set_hash)
+            },
+            time_seconds: data.time_seconds,
+            time_nanos: data.time_nanos,
+            results_hash_hex: hex::encode(data.result_hash),
+        };
+        prefix.validate(genesis)?;
+        Ok(prefix)
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Start {
@@ -44,6 +425,8 @@ struct Start {
     engine_public_keys_hex: Vec<String>,
     equal_power: i64,
     end_height: u64,
+    prefix: NativePrefix,
+    genesis_bytes: u64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +441,10 @@ struct Block {
     native_data_hash_hex: String,
     native_validators_hash_hex: String,
     native_post_results_hash_hex: String,
+    prefix: NativePrefix,
+    block_bytes: u64,
+    commit_bytes: u64,
+    commits_verified: u64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +452,6 @@ struct Complete {
     schema: String,
     verified_height: u64,
 }
-
 fn id(encoded: &str) -> Result<Id, ReplayError> {
     decode_hex(encoded, 32)
         .map_err(|_| ReplayError::Evidence)?
@@ -73,81 +459,131 @@ fn id(encoded: &str) -> Result<Id, ReplayError> {
         .map_err(|_| ReplayError::Evidence)
 }
 
-pub struct VerifiedReplay {
-    ledger: Ledger,
-    native_tip: Id,
-    engine_genesis_sha256: Id,
-    blocks: Vec<BlockEvidence>,
-    genesis_state_hash: Id,
+/// Created only after the native child's completion record, EOF and zero exit.
+/// The caller is crate-private observer code, never a serialized-snapshot API.
+pub(crate) struct CompletedBatch {
+    pub(crate) prefix: NativePrefix,
+    pub(crate) evidence: Vec<BlockEvidence>,
+    pub(crate) work: ReplayWork,
+    pub(crate) last_header_app_hash: Id,
 }
-
-impl VerifiedReplay {
-    /// This is the only constructor. Both the native child and independent CEC
-    /// replay must complete successfully before any inclusion token is returned.
-    pub fn replay(
-        genesis: &ApplicationGenesis,
-        helper: &Path,
-        engine_genesis_file: &Path,
-        blocks_directory: &Path,
-        end_height: u64,
-    ) -> Result<Self, ReplayError> {
-        if end_height == 0 || end_height > 1_000_000 {
+/// Single native loop adapter used by the full oracle and the paged observer.
+/// `apply` must call the actual common CEC evaluator and check the prior app hash.
+pub(crate) fn replay_batch_controlled(
+    genesis: &ApplicationGenesis,
+    helper: &Path,
+    engine_genesis_file: &Path,
+    blocks_directory: &Path,
+    previous: Option<&NativePrefix>,
+    end_height: u64,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+    mut apply: impl FnMut(u64, Id, &[Vec<u8>]) -> Result<Id, ReplayError>,
+) -> Result<CompletedBatch, ReplayError> {
+    let mut work = ReplayWork::default();
+    let result = (|| {
+        let initial_height = previous.map_or(0, |prefix| prefix.height);
+        if end_height > i64::MAX as u64
+            || end_height <= initial_height
+            || end_height - initial_height > MAX_REPLAY_BATCH
+        {
             return Err(ReplayError::Evidence);
+        }
+        if let Some(prefix) = previous {
+            prefix.validate(genesis)?;
         }
         let sha = hex::encode(genesis.engine_sha256());
         let height = end_height.to_string();
-        let mut child = NativeProcess::spawn(
+        let mut arguments = vec![
+            OsStr::new("--genesis"),
+            engine_genesis_file.as_os_str(),
+            OsStr::new("--genesis-sha256"),
+            OsStr::new(&sha),
+            OsStr::new("--blocks"),
+            blocks_directory.as_os_str(),
+            OsStr::new("--height"),
+            OsStr::new(&height),
+            OsStr::new("--stream-v1"),
+        ];
+        // Height zero is reconstructed from independently verified genesis in Go.
+        let input = if let Some(prefix) = previous.filter(|prefix| prefix.height > 0) {
+            arguments.push(OsStr::new("--suffix"));
+            Some(serde_json::to_vec(prefix).map_err(|_| ReplayError::Evidence)?)
+        } else {
+            None
+        };
+        let mut pin = VerifierPinWork::default();
+        let spawned = NativeProcess::spawn_controlled(
             helper,
-            &[
-                OsStr::new("--genesis"),
-                engine_genesis_file.as_os_str(),
-                OsStr::new("--genesis-sha256"),
-                OsStr::new(&sha),
-                OsStr::new("--blocks"),
-                blocks_directory.as_os_str(),
-                OsStr::new("--height"),
-                OsStr::new(&height),
-            ],
-        )?;
+            &arguments,
+            input.as_deref(),
+            &mut pin,
+            cancel.clone(),
+            deadline,
+        );
+        work = ReplayWork::from_pin(pin);
+        let mut child = spawned?;
         let start: Start = child.line()?;
-        let supplied_keys = start
+        let supplied = start
             .engine_public_keys_hex
             .iter()
             .map(|key| id(key))
             .collect::<Result<BTreeSet<_>, _>>()?;
-        let wanted_keys = genesis
+        let wanted = genesis
             .ledger()
             .descriptor()
             .members()
             .iter()
             .map(|member| member.comet_public_key)
             .collect::<BTreeSet<_>>();
-        if start.schema != "cec-native-observer-start-v0"
+        if start.schema != "cec-native-observer-start-v1"
             || start.genesis_sha256 != sha
             || start.chain_id != genesis.ledger().chain_id()
             || start.end_height != end_height
             || start.equal_power <= 0
-            || supplied_keys != wanted_keys
-            || supplied_keys.len() != start.engine_public_keys_hex.len()
+            || supplied != wanted
+            || supplied.len() != start.engine_public_keys_hex.len()
+            || start.prefix.height != initial_height
+            || start.genesis_bytes == 0
+            || start.genesis_bytes > 64 * 1024 * 1024
         {
             return Err(ReplayError::Evidence);
         }
-        let crypto = genesis.crypto();
-        let mut ledger = genesis.ledger().clone();
+        start.prefix.validate(genesis)?;
+        if previous.is_some_and(|prefix| prefix != &start.prefix) {
+            return Err(ReplayError::Evidence);
+        }
+        let mut prefix = start.prefix;
         let mut evidence = Vec::new();
-        let mut native_tip = [0; 32];
-        for height in 1..=end_height {
+        work.native_files = 1;
+        work.native_bytes = start.genesis_bytes;
+        let mut last_header_app_hash = [0; 32];
+        for height in initial_height + 1..=end_height {
             let block: Block = child.line()?;
-            if block.schema != "cec-native-observer-block-v0"
+            block.prefix.validate(genesis)?;
+            if block.schema != "cec-native-observer-block-v1"
                 || block.height != height
-                || id(&block.header_app_hash_hex)? != ledger.state_hash()
+                || block.prefix.height != height
+                || !block.prefix.same_context(&prefix)
+                || block.prefix.block_hash_hex != block.block_hash_hex
+                || block.prefix.results_hash_hex != block.native_post_results_hash_hex
+                || block.prefix.validators_hash_hex != block.native_validators_hash_hex
                 || block.entries_hex.len()
-                    > ledger.descriptor().limits().max_checkpoint_transactions
+                    > genesis
+                        .ledger()
+                        .descriptor()
+                        .limits()
+                        .max_checkpoint_transactions
+                || block.block_bytes == 0
+                || block.block_bytes > 64 * 1024 * 1024
+                || block.commit_bytes == 0
+                || block.commit_bytes > 64 * 1024 * 1024
+                || block.commits_verified != if height == 1 { 1 } else { 2 }
             {
                 return Err(ReplayError::Evidence);
             }
-            let maximum = ledger.descriptor().limits().max_checkpoint_bytes;
-            let mut bytes = 0_usize;
+            let maximum = genesis.ledger().descriptor().limits().max_checkpoint_bytes;
+            let mut bytes = 0usize;
             let entries = block
                 .entries_hex
                 .iter()
@@ -161,53 +597,234 @@ impl VerifiedReplay {
                     decode_hex(entry, maximum).map_err(|_| ReplayError::Evidence)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let prepared = ledger.prepare(&crypto, height, &entries)?;
-            ledger.activate(&prepared)?;
-            native_tip = id(&block.block_hash_hex)?;
-            evidence.push(BlockEvidence {
+            last_header_app_hash = id(&block.header_app_hash_hex)?;
+            let state_hash = apply(height, last_header_app_hash, &entries)?;
+            let item = BlockEvidence {
                 height,
-                block_hash: native_tip,
+                block_hash: id(&block.block_hash_hex)?,
                 block_file_sha256: id(&block.block_file_sha256)?,
                 commit_file_sha256: id(&block.commit_file_sha256)?,
                 data_hash: id(&block.native_data_hash_hex)?,
                 validator_hash: id(&block.native_validators_hash_hex)?,
                 result_hash: id(&block.native_post_results_hash_hex)?,
-                state_hash: ledger.state_hash(),
-            });
+                state_hash,
+            };
+            work.add(&ReplayWork {
+                native_files: 2,
+                native_bytes: block
+                    .block_bytes
+                    .checked_add(block.commit_bytes)
+                    .ok_or(ReplayError::Evidence)?,
+                native_commits: block.commits_verified,
+                checkpoints: 1,
+                history_counters_complete: true,
+                entry_bytes: bytes as u64,
+                ..Default::default()
+            })?;
+            evidence.push(item);
+            prefix = block.prefix;
         }
         let complete: Complete = child.line()?;
-        if complete.schema != "cec-native-observer-complete-v0"
+        if complete.schema != "cec-native-observer-complete-v1"
             || complete.verified_height != end_height
         {
             return Err(ReplayError::Evidence);
         }
         child.finish()?;
+        work.history_counters_complete = true;
+        Ok(CompletedBatch {
+            prefix,
+            evidence,
+            work: work.clone(),
+            last_header_app_hash,
+        })
+    })();
+    result.map_err(|source| ReplayError::Observed {
+        source: Box::new(source),
+        work,
+    })
+}
+
+pub struct VerifiedReplay {
+    ledger: Ledger,
+    native_tip: Id,
+    engine_genesis_sha256: Id,
+    blocks: Vec<BlockEvidence>,
+    genesis_state_hash: Id,
+    prefix: NativePrefix,
+    work: ReplayWork,
+}
+impl VerifiedReplay {
+    /// Full oracle: genuine genesis and every native/CEC checkpoint. Each child
+    /// performs a finite streamed turn; there is no arbitrary lifetime cap.
+    pub fn replay(
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine_genesis_file: &Path,
+        blocks_directory: &Path,
+        end_height: u64,
+    ) -> Result<Self, ReplayError> {
+        if end_height == 0 || end_height > i64::MAX as u64 {
+            return Err(ReplayError::Evidence);
+        }
+        let crypto = genesis.crypto();
+        let before = crypto.verification_stats();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + DEFAULT_NATIVE_WAIT;
+        let mut ledger = genesis.ledger().clone();
+        let mut blocks = Vec::new();
+        let mut prefix: Option<NativePrefix> = None;
+        let mut work = ReplayWork {
+            history_counters_complete: true,
+            ..Default::default()
+        };
+        while ledger.height() < end_height {
+            let target = ledger
+                .height()
+                .checked_add(MAX_REPLAY_BATCH)
+                .unwrap_or(end_height)
+                .min(end_height);
+            let batch = replay_batch_controlled(
+                genesis,
+                helper,
+                engine_genesis_file,
+                blocks_directory,
+                prefix.as_ref(),
+                target,
+                cancel.clone(),
+                deadline,
+                |height, app_hash, entries| {
+                    if app_hash != ledger.state_hash() {
+                        return Err(ReplayError::Evidence);
+                    }
+                    let prepared = ledger.prepare(&crypto, height, entries)?;
+                    ledger.activate(&prepared)?;
+                    Ok(ledger.state_hash())
+                },
+            )?;
+            work.add(&batch.work)?;
+            blocks.extend(batch.evidence);
+            prefix = Some(batch.prefix);
+        }
+        let after = crypto.verification_stats();
+        work.proof_checks = after
+            .proof_checks
+            .checked_sub(before.proof_checks)
+            .ok_or(ReplayError::Evidence)?;
+        work.authorization_checks = after
+            .authorization_checks
+            .checked_sub(before.authorization_checks)
+            .ok_or(ReplayError::Evidence)?;
+        let prefix = prefix.ok_or(ReplayError::Evidence)?;
         Ok(Self {
+            native_tip: prefix.block_hash()?,
             ledger,
-            native_tip,
             engine_genesis_sha256: genesis.engine_sha256(),
-            blocks: evidence,
+            blocks,
             genesis_state_hash: genesis.ledger().state_hash(),
+            prefix,
+            work,
         })
     }
-
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
     }
-
+    pub(crate) fn into_full_ledger(self) -> Ledger {
+        self.ledger
+    }
     pub fn native_tip(&self) -> Id {
         self.native_tip
     }
-
     pub fn engine_genesis_sha256(&self) -> Id {
         self.engine_genesis_sha256
     }
-
     pub fn blocks(&self) -> &[BlockEvidence] {
         &self.blocks
     }
-    /// Trusted height-zero prefix, pinned by the independently verified genesis.
     pub fn genesis_state_hash(&self) -> Id {
         self.genesis_state_hash
+    }
+    pub fn work(&self) -> &ReplayWork {
+        &self.work
+    }
+    pub(crate) fn prefix(&self) -> &NativePrefix {
+        &self.prefix
+    }
+}
+
+#[cfg(test)]
+mod accounting_tests {
+    use super::*;
+    #[test]
+    fn candidate_unknown_io_stays_separate_from_known_work() {
+        let mut summary = TreeWorkSummary::default();
+        summary
+            .record(Some(cec_crypto::tree_pages::TreePageWork {
+                pages_read: 3,
+                bytes_read: 123,
+                ..Default::default()
+            }))
+            .unwrap();
+        summary.record(None).unwrap();
+        summary
+            .record(Some(cec_crypto::tree_pages::TreePageWork {
+                pages_written: 2,
+                bytes_written: 80,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert_eq!((summary.attempts, summary.unknown_attempts), (3, 1));
+        assert_eq!(
+            (summary.known.pages_read, summary.known.bytes_read),
+            (3, 123)
+        );
+        assert_eq!(
+            (summary.known.pages_written, summary.known.bytes_written),
+            (2, 80)
+        );
+    }
+    #[test]
+    fn accounting_overflow_refuses_without_partial_counter_update() {
+        let mut summary = TreeWorkSummary {
+            known: cec_crypto::tree_pages::TreePageWork {
+                bytes_read: u64::MAX,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(summary
+            .record(Some(cec_crypto::tree_pages::TreePageWork {
+                bytes_read: 1,
+                ..Default::default()
+            }))
+            .is_err());
+        assert_eq!(summary.known.bytes_read, u64::MAX);
+        assert_eq!(summary.attempts, 0);
+    }
+    #[test]
+    fn executable_reads_are_not_relabelled_as_history_or_proofs() {
+        let mut work = ReplayWork {
+            history_counters_complete: true,
+            ..Default::default()
+        };
+        work.add(&ReplayWork {
+            verifier_pin_files: 1,
+            verifier_pin_bytes: 17,
+            verifier_pin_ns: 200,
+            history_counters_complete: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!((work.verifier_pin_files, work.verifier_pin_bytes), (1, 17));
+        assert_eq!(
+            (work.native_files, work.native_bytes, work.proof_checks),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            work.crypto_counter_scope,
+            CryptoCounterScope::SharedInstanceInterval
+        );
+        work.add(&ReplayWork::default()).unwrap();
+        assert!(!work.history_counters_complete);
     }
 }

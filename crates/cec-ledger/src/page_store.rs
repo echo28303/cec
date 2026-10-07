@@ -1,0 +1,1909 @@
+//! Inactive bounded pages for complete PUBLIC committed-chain state only.
+//! Roots and decoded objects are data, never ledger/replay authority. The future
+//! observer repository must pin their exact root under its independent anchor.
+//! Do not put wallet ownership, private pending transactions or keys here.
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+pub type Id = [u8; 32];
+const SCHEMA: &str = "cec-public-chain-pages-v1";
+const MAX_KEY: usize = 128;
+const MAX_VALUE: usize = 1024 * 1024;
+const MAX_OBJECT: usize = 2 * MAX_VALUE + 64 * 1024;
+const MAX_PAGE_BYTES: usize = 2 * MAX_VALUE;
+const FANOUT: usize = 32;
+const MAX_DEPTH: u64 = 32;
+const MAX_PAGE_ROWS: usize = 128;
+const MAX_CACHE_ENCODED_BYTES: usize = 2 * 1024 * 1024;
+// Linux O_NOFOLLOW, without introducing another dependency. Other operating
+// systems explicitly refuse this implementation instead of weakening opening.
+#[cfg(target_os = "linux")]
+const NOFOLLOW: i32 = 0x20000;
+#[cfg(not(target_os = "linux"))]
+const NOFOLLOW: i32 = 0;
+static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublicationStage {
+    PartialWrite,
+    TemporaryDurable,
+    Published,
+    DirectorySync,
+}
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum TestFault {
+    PartialError,
+    ShortWrites,
+    DirectoryError,
+    Kill(PublicationStage),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Io,
+    Bounds,
+    Codec,
+    Corrupt,
+    Context,
+    Cursor,
+    Budget,
+    Unsupported,
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Context {
+    pub network: Id,
+    pub config: Id,
+    pub genesis: Id,
+    pub profile: Id,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coverage {
+    Sparse,
+    DenseU64 { first: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Reference {
+    hash: Id,
+    min: Vec<u8>,
+    max: Vec<u8>,
+    count: u64,
+    depth: u64,
+}
+
+/// Serializable selection DATA. Decoding does not authenticate this root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Root {
+    store: Id,
+    context: Context,
+    namespace: String,
+    coverage: Coverage,
+    generation: u64,
+    index: Option<Reference>,
+}
+impl Root {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn count(&self) -> u64 {
+        self.index.as_ref().map_or(0, |r| r.count)
+    }
+    pub fn commitment(&self) -> Id {
+        digest(&self.encode())
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(
+            &json!({"schema":SCHEMA,"kind":"root","store":hex(&self.store),
+            "context":context_value(self.context),"namespace":self.namespace,
+            "coverage":coverage_value(self.coverage),"generation":self.generation,
+            "index":self.index.as_ref().map(reference_value)}),
+        )
+        .expect("fixed root encoding")
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let value = decode_canonical(bytes)?;
+        exact(
+            &value,
+            &[
+                "schema",
+                "kind",
+                "store",
+                "context",
+                "namespace",
+                "coverage",
+                "generation",
+                "index",
+            ],
+        )?;
+        if text(&value, "schema")? != SCHEMA || text(&value, "kind")? != "root" {
+            return Err(Error::Codec);
+        }
+        let namespace = text(&value, "namespace")?.to_owned();
+        namespace_valid(&namespace)?;
+        let root = Self {
+            store: id(&value["store"])?,
+            context: decode_context(&value["context"])?,
+            namespace,
+            coverage: decode_coverage(&value["coverage"])?,
+            generation: number(&value, "generation")?,
+            index: if value["index"].is_null() {
+                None
+            } else {
+                Some(decode_reference(&value["index"])?)
+            },
+        };
+        root.check()?;
+        Ok(root)
+    }
+    fn check(&self) -> Result<()> {
+        if let Some(reference) = &self.index {
+            check_reference(reference, self.coverage)?;
+            if let Coverage::DenseU64 { first } = self.coverage {
+                if key_integer(&reference.min)? != first {
+                    return Err(Error::Corrupt);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Row {
+    key: Vec<u8>,
+    record: Id,
+}
+#[derive(Clone)]
+enum Object {
+    Record { key: Vec<u8>, value: Vec<u8> },
+    Leaf(Vec<Row>),
+    Branch(Vec<Reference>),
+}
+
+pub enum Change {
+    Put(Vec<u8>, Vec<u8>),
+    Delete(Vec<u8>),
+}
+impl Change {
+    fn key(&self) -> &[u8] {
+        match self {
+            Self::Put(key, _) | Self::Delete(key) => key,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Budget {
+    pub changes: usize,
+    pub new_bytes: u64,
+    pub object_reads: u64,
+    pub object_writes: u64,
+}
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            changes: 64,
+            new_bytes: 64 * 1024 * 1024,
+            object_reads: 8192,
+            object_writes: 8192,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Work {
+    pub object_reads: u64,
+    /// Completed payload writes, including staged files before publication.
+    pub object_writes: u64,
+    pub temporary_files_created: u64,
+    pub objects_published: u64,
+    pub publication_reuses: u64,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub serialized_bytes: u64,
+    pub pages_decoded: u64,
+    pub cache_hits: u64,
+    pub cache_evictions: u64,
+    /// Sum of encoded sizes of retained page objects, not measured heap usage.
+    pub cache_encoded_bytes: u64,
+    pub maximum_cache_encoded_bytes: u64,
+    pub syncs: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Cursor {
+    store: Id,
+    context: Context,
+    namespace: String,
+    root: Id,
+    generation: u64,
+    prefix: Vec<u8>,
+    after: Vec<u8>,
+}
+pub struct Page {
+    pub rows: Vec<(Vec<u8>, Vec<u8>)>,
+    pub next: Option<Cursor>,
+}
+
+pub struct PageStore {
+    directory: PathBuf,
+    store: Id,
+    context: Context,
+    namespace: String,
+    coverage: Coverage,
+    cache: BTreeMap<Id, (Object, usize)>,
+    order: VecDeque<Id>,
+    work: Work,
+    turn: Option<(Work, Budget)>,
+    #[cfg(test)]
+    fault: Option<TestFault>,
+}
+impl PageStore {
+    pub fn open(
+        directory: &Path,
+        store: Id,
+        context: Context,
+        namespace: &str,
+        coverage: Coverage,
+    ) -> Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Err(Error::Unsupported);
+        }
+        namespace_valid(namespace)?;
+        check_ancestors(directory)?;
+        let existing = directory
+            .ancestors()
+            .find(|path| path.is_dir())
+            .ok_or(Error::Io)?
+            .to_path_buf();
+        fs::create_dir_all(directory).map_err(|_| Error::Io)?;
+        let objects = directory.join("objects");
+        check_ancestors(&objects)?;
+        fs::create_dir_all(&objects).map_err(|_| Error::Io)?;
+        let mut work = Work::default();
+        // Make all newly created directory bindings durable before returning.
+        for path in objects.ancestors() {
+            sync_directory(path)?;
+            work.syncs += 1;
+            if path == existing {
+                break;
+            }
+        }
+        Ok(Self {
+            directory: objects,
+            store,
+            context,
+            namespace: namespace.to_owned(),
+            coverage,
+            cache: BTreeMap::new(),
+            order: VecDeque::new(),
+            work,
+            turn: None,
+            #[cfg(test)]
+            fault: None,
+        })
+    }
+    pub fn empty_root(&self) -> Root {
+        Root {
+            store: self.store,
+            context: self.context,
+            namespace: self.namespace.clone(),
+            coverage: self.coverage,
+            generation: 0,
+            index: None,
+        }
+    }
+    pub fn work(&self) -> Work {
+        self.work
+    }
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+        self.order.clear();
+        self.work.cache_encoded_bytes = 0;
+    }
+    fn check_root(&self, root: &Root) -> Result<()> {
+        if root.store != self.store
+            || root.context != self.context
+            || root.namespace != self.namespace
+            || root.coverage != self.coverage
+        {
+            return Err(Error::Context);
+        }
+        root.check()
+    }
+    fn admission(&self, read: bool, write_bytes: usize) -> Result<()> {
+        if let Some((start, budget)) = self.turn {
+            if (read && self.work.object_reads - start.object_reads >= budget.object_reads)
+                || (!read && self.work.object_writes - start.object_writes >= budget.object_writes)
+                || self.work.bytes_written - start.bytes_written > budget.new_bytes
+                || (!read
+                    && (write_bytes as u64)
+                        > budget.new_bytes - (self.work.bytes_written - start.bytes_written))
+            {
+                return Err(Error::Budget);
+            }
+        }
+        Ok(())
+    }
+    /// Return a new root after bounded COW updates. The old root stays usable.
+    /// No latest-root pointer, pruning, wallet authority or replay token exists.
+    pub fn apply(&mut self, root: &Root, changes: &[Change], budget: Budget) -> Result<Root> {
+        self.check_root(root)?;
+        if self.turn.is_some()
+            || changes.is_empty()
+            || changes.len() > budget.changes
+            || budget.changes > 1024
+        {
+            return Err(Error::Budget);
+        }
+        let generation = root.generation.checked_add(1).ok_or(Error::Bounds)?;
+        let mut input_bytes = 0u64;
+        let mut seen = BTreeSet::new();
+        for change in changes {
+            let value_bytes = match change {
+                Change::Put(_, value) => value.len(),
+                Change::Delete(_) => 0,
+            };
+            input_bytes = input_bytes
+                .checked_add(change.key().len() as u64)
+                .and_then(|n| n.checked_add(value_bytes as u64))
+                .ok_or(Error::Bounds)?;
+            if input_bytes > budget.new_bytes {
+                return Err(Error::Budget);
+            }
+            key_valid(change.key(), self.coverage)?;
+            if !seen.insert(change.key()) {
+                return Err(Error::Bounds);
+            }
+            if let Change::Put(_, value) = change {
+                if value.len() > MAX_VALUE {
+                    return Err(Error::Bounds);
+                }
+            }
+        }
+        self.turn = Some((self.work, budget));
+        let result = (|| {
+            let mut index = root.index.clone();
+            for change in changes {
+                let record = match change {
+                    Change::Put(key, value) => Some(self.write(Object::Record {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })?),
+                    Change::Delete(_) => None,
+                };
+                let references = if let Some(reference) = index.as_ref() {
+                    self.edit(reference, change.key(), record)?
+                } else if let Some(record) = record {
+                    vec![self.write_leaf(vec![Row {
+                        key: change.key().to_vec(),
+                        record,
+                    }])?]
+                } else {
+                    vec![]
+                };
+                index = match references.len() {
+                    0 => None,
+                    1 => Some(references[0].clone()),
+                    _ => Some(self.write_branch(references)?),
+                };
+            }
+            let next = Root {
+                generation,
+                index,
+                ..root.clone()
+            };
+            next.check()?;
+            Ok(next)
+        })();
+        self.turn = None;
+        result
+    }
+    fn edit(
+        &mut self,
+        reference: &Reference,
+        key: &[u8],
+        record: Option<Id>,
+    ) -> Result<Vec<Reference>> {
+        match self.read(reference)? {
+            Object::Leaf(mut rows) => {
+                match rows.binary_search_by(|row| row.key.as_slice().cmp(key)) {
+                    Ok(index) => {
+                        if let Some(record) = record {
+                            rows[index].record = record;
+                        } else {
+                            rows.remove(index);
+                        }
+                    }
+                    Err(index) => {
+                        if let Some(record) = record {
+                            rows.insert(
+                                index,
+                                Row {
+                                    key: key.to_vec(),
+                                    record,
+                                },
+                            );
+                        }
+                    }
+                }
+                if rows.is_empty() {
+                    return Ok(vec![]);
+                }
+                if rows.len() <= FANOUT {
+                    return Ok(vec![self.write_leaf(rows)?]);
+                }
+                let right = rows.split_off(rows.len() / 2);
+                Ok(vec![self.write_leaf(rows)?, self.write_leaf(right)?])
+            }
+            Object::Branch(mut children) => {
+                let index = children
+                    .partition_point(|child| child.max.as_slice() < key)
+                    .min(children.len() - 1);
+                let replacement = self.edit(&children[index], key, record)?;
+                children.splice(index..index + 1, replacement);
+                if children.is_empty() {
+                    return Ok(vec![]);
+                }
+                if children.len() == 1 {
+                    return Ok(children);
+                }
+                if children.len() <= FANOUT {
+                    return Ok(vec![self.write_branch(children)?]);
+                }
+                let right = children.split_off(children.len() / 2);
+                Ok(vec![
+                    self.write_branch(children)?,
+                    self.write_branch(right)?,
+                ])
+            }
+            Object::Record { .. } => Err(Error::Corrupt),
+        }
+    }
+    pub fn get(&mut self, root: &Root, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.check_root(root)?;
+        key_valid(key, self.coverage)?;
+        let Some(mut reference) = root.index.clone() else {
+            return Ok(None);
+        };
+        loop {
+            if key < reference.min.as_slice() || key > reference.max.as_slice() {
+                return Ok(None);
+            }
+            match self.read(&reference)? {
+                Object::Leaf(rows) => {
+                    return match rows.binary_search_by(|row| row.key.as_slice().cmp(key)) {
+                        Ok(index) => Ok(Some(self.record(rows[index].record, key)?)),
+                        Err(_) => Ok(None),
+                    };
+                }
+                Object::Branch(children) => {
+                    let index = children.partition_point(|child| child.max.as_slice() < key);
+                    if index == children.len() || key < children[index].min.as_slice() {
+                        return Ok(None);
+                    }
+                    reference = children[index].clone();
+                }
+                Object::Record { .. } => return Err(Error::Corrupt),
+            }
+        }
+    }
+    pub fn page(
+        &mut self,
+        root: &Root,
+        prefix: &[u8],
+        cursor: Option<&Cursor>,
+        limit: usize,
+    ) -> Result<Page> {
+        self.check_root(root)?;
+        if prefix.len() > MAX_KEY || limit == 0 || limit > MAX_PAGE_ROWS {
+            return Err(Error::Bounds);
+        }
+        if let Some(cursor) = cursor {
+            if cursor.store != self.store
+                || cursor.context != self.context
+                || cursor.namespace != self.namespace
+                || cursor.root != root.commitment()
+                || cursor.generation != root.generation
+                || cursor.prefix != prefix
+            {
+                return Err(Error::Cursor);
+            }
+        }
+        self.page_after(
+            root,
+            prefix,
+            cursor.map(|cursor| cursor.after.as_slice()),
+            limit,
+        )
+    }
+    /// Bounded exclusive seek DATA, suitable for a durable application cursor.
+    /// It grants no trust to a decoded root: the selected capability must bind
+    /// that root, while this store checks context/namespace and every visited
+    /// page/record exactly as the ordinary opaque-cursor page path does.
+    pub fn page_after(
+        &mut self,
+        root: &Root,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Page> {
+        self.check_root(root)?;
+        if prefix.len() > MAX_KEY || limit == 0 || limit > MAX_PAGE_ROWS {
+            return Err(Error::Bounds);
+        }
+        if let Some(after) = after {
+            key_valid(after, self.coverage)?;
+            if !after.starts_with(prefix) {
+                return Err(Error::Cursor);
+            }
+        }
+        let mut keys = Vec::with_capacity(limit + 1);
+        if let Some(reference) = &root.index {
+            // Even an exhausted exclusive cursor must not hide a missing or
+            // corrupt selected root object behind authenticated range bounds.
+            self.read(reference)?;
+            self.seek(reference, prefix, after, limit + 1, &mut keys)?;
+        }
+        let mut rows = Vec::new();
+        let mut bytes = 0usize;
+        let mut more = keys.len() > limit;
+        for row in keys.into_iter().take(limit) {
+            let value = self.record(row.record, &row.key)?;
+            let next = bytes
+                .checked_add(row.key.len())
+                .and_then(|n| n.checked_add(value.len()))
+                .ok_or(Error::Bounds)?;
+            if next > MAX_PAGE_BYTES {
+                more = true;
+                break;
+            }
+            bytes = next;
+            rows.push((row.key, value));
+        }
+        let next = if more {
+            Some(Cursor {
+                store: self.store,
+                context: self.context,
+                namespace: self.namespace.clone(),
+                root: root.commitment(),
+                generation: root.generation,
+                prefix: prefix.to_vec(),
+                after: rows.last().ok_or(Error::Bounds)?.0.clone(),
+            })
+        } else {
+            None
+        };
+        Ok(Page { rows, next })
+    }
+    fn seek(
+        &mut self,
+        reference: &Reference,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+        out: &mut Vec<Row>,
+    ) -> Result<()> {
+        let upper = prefix_upper(prefix);
+        if out.len() >= limit
+            || after.is_some_and(|after| reference.max.as_slice() <= after)
+            || reference.max.as_slice() < prefix
+            || upper.as_ref().is_some_and(|upper| reference.min >= *upper)
+        {
+            return Ok(());
+        }
+        match self.read(reference)? {
+            Object::Leaf(rows) => {
+                for row in rows {
+                    if row.key.starts_with(prefix)
+                        && after.is_none_or(|after| row.key.as_slice() > after)
+                    {
+                        out.push(row);
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            Object::Branch(children) => {
+                for child in children {
+                    self.seek(&child, prefix, after, limit, out)?;
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            Object::Record { .. } => return Err(Error::Corrupt),
+        }
+        Ok(())
+    }
+    fn record(&mut self, hash: Id, key: &[u8]) -> Result<Vec<u8>> {
+        match self.load(hash)? {
+            Object::Record { key: actual, value } if actual == key => Ok(value),
+            _ => Err(Error::Corrupt),
+        }
+    }
+    fn read(&mut self, reference: &Reference) -> Result<Object> {
+        check_reference(reference, self.coverage)?;
+        let object = self.load(reference.hash)?;
+        let actual = object_reference(&object, reference.hash, self.coverage)?;
+        if &actual != reference {
+            return Err(Error::Corrupt);
+        }
+        Ok(object)
+    }
+    fn remember(&mut self, hash: Id, object: &Object, size: usize) {
+        if matches!(object, Object::Record { .. }) || size > MAX_CACHE_ENCODED_BYTES {
+            return;
+        }
+        if self.cache.contains_key(&hash) {
+            return;
+        }
+        while self.work.cache_encoded_bytes + (size as u64) > MAX_CACHE_ENCODED_BYTES as u64 {
+            if let Some(old) = self.order.pop_front() {
+                if let Some((_, size)) = self.cache.remove(&old) {
+                    self.work.cache_encoded_bytes -= size as u64;
+                    self.work.cache_evictions += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        self.cache.insert(hash, (object.clone(), size));
+        self.order.push_back(hash);
+        self.work.cache_encoded_bytes += size as u64;
+        self.work.maximum_cache_encoded_bytes = self
+            .work
+            .maximum_cache_encoded_bytes
+            .max(self.work.cache_encoded_bytes);
+    }
+    fn load(&mut self, hash: Id) -> Result<Object> {
+        if let Some((object, _)) = self.cache.get(&hash) {
+            self.work.cache_hits += 1;
+            return Ok(object.clone());
+        }
+        self.admission(true, 0)?;
+        let path = self.directory.join(hex(&hash));
+        let before = fs::symlink_metadata(&path).map_err(|_| Error::Io)?;
+        if !before.is_file()
+            || before.file_type().is_symlink()
+            || before.len() > MAX_OBJECT as u64
+            || before.permissions().mode() & 0o222 != 0
+        {
+            return Err(Error::Bounds);
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(NOFOLLOW)
+            .open(&path)
+            .map_err(|_| Error::Io)?;
+        let metadata = file.metadata().map_err(|_| Error::Io)?;
+        if !metadata.is_file()
+            || metadata.len() > MAX_OBJECT as u64
+            || metadata.dev() != before.dev()
+            || metadata.ino() != before.ino()
+            || metadata.permissions().mode() & 0o222 != 0
+        {
+            return Err(Error::Corrupt);
+        }
+        self.work.object_reads += 1;
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        let result = Read::by_ref(&mut file)
+            .take((MAX_OBJECT + 1) as u64)
+            .read_to_end(&mut bytes);
+        self.work.bytes_read += bytes.len() as u64;
+        result.map_err(|_| Error::Io)?;
+        if bytes.len() > MAX_OBJECT || digest(&bytes) != hash {
+            return Err(Error::Corrupt);
+        }
+        let object = decode_object(
+            &bytes,
+            self.store,
+            self.context,
+            &self.namespace,
+            self.coverage,
+        )?;
+        if !matches!(object, Object::Record { .. }) {
+            self.work.pages_decoded += 1;
+        }
+        self.remember(hash, &object, bytes.len());
+        Ok(object)
+    }
+    fn write(&mut self, object: Object) -> Result<Id> {
+        let bytes = encode_object(&object, self.store, self.context, &self.namespace);
+        self.work.serialized_bytes += bytes.len() as u64;
+        if bytes.len() > MAX_OBJECT {
+            return Err(Error::Bounds);
+        }
+        let hash = digest(&bytes);
+        let path = self.directory.join(hex(&hash));
+        if path.symlink_metadata().is_ok() {
+            self.verify_existing(hash, &bytes)?;
+            // A prior publication may have failed after its final link. Reuse
+            // cannot acknowledge that object until directory durability retries.
+            self.sync_publication()?;
+            self.work.publication_reuses += 1;
+            return Ok(hash);
+        }
+        self.admission(false, bytes.len())?;
+        let (temporary, mut file) = self.temporary()?;
+        let mut offset = 0;
+        let halfway = (bytes.len() / 2).max(1);
+        while offset < bytes.len() {
+            let end = if offset < halfway {
+                halfway
+            } else {
+                bytes.len()
+            };
+            #[cfg(test)]
+            let end = if matches!(self.fault, Some(TestFault::ShortWrites)) {
+                end.min(offset + 7)
+            } else {
+                end
+            };
+            let size = file.write(&bytes[offset..end]).map_err(|_| Error::Io)?;
+            if size == 0 {
+                return Err(Error::Io);
+            }
+            offset += size;
+            self.work.bytes_written += size as u64;
+            if offset == halfway {
+                self.publication_event(PublicationStage::PartialWrite)?;
+            }
+        }
+        self.work.object_writes += 1;
+        file.sync_all().map_err(|_| Error::Io)?;
+        self.work.syncs += 1;
+        file.set_permissions(fs::Permissions::from_mode(0o444))
+            .map_err(|_| Error::Io)?;
+        file.sync_all().map_err(|_| Error::Io)?;
+        self.work.syncs += 1;
+        drop(file);
+        sync_directory(&self.directory)?;
+        self.work.syncs += 1;
+        self.publication_event(PublicationStage::TemporaryDurable)?;
+        // Same-filesystem hard linking atomically installs a complete immutable
+        // object and refuses replacement. Failed/successful temporary aliases
+        // remain read-only evidence; no cleanup or history deletion occurs here.
+        match fs::hard_link(&temporary, &path) {
+            Ok(()) => {
+                self.work.objects_published += 1;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(Error::Io),
+        }
+        self.publication_event(PublicationStage::Published)?;
+        self.verify_existing(hash, &bytes)?;
+        self.sync_publication()?;
+        self.remember(hash, &object, bytes.len());
+        Ok(hash)
+    }
+    fn temporary(&mut self) -> Result<(PathBuf, File)> {
+        for _ in 0..64 {
+            let sequence = TEMPORARY_SEQUENCE
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| Error::Bounds)?;
+            let epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let path = self.directory.join(format!(
+                ".publication-{}-{epoch}-{sequence}",
+                std::process::id()
+            ));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(NOFOLLOW)
+                .open(&path)
+            {
+                Ok(file) => {
+                    self.work.temporary_files_created += 1;
+                    return Ok((path, file));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(Error::Io),
+            }
+        }
+        Err(Error::Budget)
+    }
+    fn verify_existing(&mut self, hash: Id, bytes: &[u8]) -> Result<()> {
+        // Revalidate actual current bytes, even if a verified page is cached.
+        self.cache
+            .remove(&hash)
+            .map(|(_, size)| self.work.cache_encoded_bytes -= size as u64);
+        self.order.retain(|id| id != &hash);
+        let existing = self.load(hash)?;
+        if encode_object(&existing, self.store, self.context, &self.namespace) != bytes {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+    fn sync_publication(&mut self) -> Result<()> {
+        self.publication_event(PublicationStage::DirectorySync)?;
+        sync_directory(&self.directory)?;
+        self.work.syncs += 1;
+        Ok(())
+    }
+    #[cfg(not(test))]
+    fn publication_event(&mut self, _stage: PublicationStage) -> Result<()> {
+        Ok(())
+    }
+    #[cfg(test)]
+    fn publication_event(&mut self, stage: PublicationStage) -> Result<()> {
+        match self.fault {
+            Some(TestFault::PartialError) if stage == PublicationStage::PartialWrite => {
+                Err(Error::Io)
+            }
+            Some(TestFault::DirectoryError) if stage == PublicationStage::DirectorySync => {
+                Err(Error::Io)
+            }
+            Some(TestFault::Kill(boundary)) if stage == boundary => {
+                unsafe extern "C" {
+                    fn kill(pid: i32, signal: i32) -> i32;
+                }
+                // This hook is compiled only into the fixture, activated only
+                // in its separately spawned child. It is an actual SIGKILL.
+                unsafe {
+                    kill(std::process::id() as i32, 9);
+                }
+                Err(Error::Io)
+            }
+            _ => Ok(()),
+        }
+    }
+    fn write_leaf(&mut self, rows: Vec<Row>) -> Result<Reference> {
+        let object = Object::Leaf(rows);
+        object_reference(&object, [0; 32], self.coverage)?;
+        let hash = self.write(object.clone())?;
+        object_reference(&object, hash, self.coverage)
+    }
+    fn write_branch(&mut self, children: Vec<Reference>) -> Result<Reference> {
+        let object = Object::Branch(children);
+        object_reference(&object, [0; 32], self.coverage)?;
+        let hash = self.write(object.clone())?;
+        object_reference(&object, hash, self.coverage)
+    }
+}
+
+fn digest(bytes: &[u8]) -> Id {
+    Sha256::digest(bytes).into()
+}
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(b"0123456789abcdef"[(byte >> 4) as usize]));
+        out.push(char::from(b"0123456789abcdef"[(byte & 15) as usize]));
+    }
+    out
+}
+fn binary(value: &Value, maximum: usize) -> Result<Vec<u8>> {
+    let encoded = value.as_str().ok_or(Error::Codec)?;
+    if encoded.len() % 2 != 0 || encoded.len() / 2 > maximum {
+        return Err(Error::Bounds);
+    }
+    let digit = |byte: u8| -> Result<u8> {
+        match byte {
+            b'0'..=b'9' => Ok(byte - b'0'),
+            b'a'..=b'f' => Ok(byte - b'a' + 10),
+            _ => Err(Error::Codec),
+        }
+    };
+    encoded
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| Ok(digit(pair[0])? * 16 + digit(pair[1])?))
+        .collect()
+}
+fn id(value: &Value) -> Result<Id> {
+    binary(value, 32)?.try_into().map_err(|_| Error::Codec)
+}
+fn exact(value: &Value, fields: &[&str]) -> Result<()> {
+    let object = value.as_object().ok_or(Error::Codec)?;
+    if object.len() != fields.len() || fields.iter().any(|field| !object.contains_key(*field)) {
+        return Err(Error::Codec);
+    }
+    Ok(())
+}
+fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+    value[key].as_str().ok_or(Error::Codec)
+}
+fn number(value: &Value, key: &str) -> Result<u64> {
+    value[key].as_u64().ok_or(Error::Codec)
+}
+fn decode_canonical(bytes: &[u8]) -> Result<Value> {
+    if bytes.len() > MAX_OBJECT {
+        return Err(Error::Bounds);
+    }
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| Error::Codec)?;
+    if serde_json::to_vec(&value).map_err(|_| Error::Codec)? != bytes {
+        return Err(Error::Codec);
+    }
+    Ok(value)
+}
+fn context_value(context: Context) -> Value {
+    json!({"network":hex(&context.network),"config":hex(&context.config),"genesis":hex(&context.genesis),"profile":hex(&context.profile)})
+}
+fn decode_context(value: &Value) -> Result<Context> {
+    exact(value, &["network", "config", "genesis", "profile"])?;
+    Ok(Context {
+        network: id(&value["network"])?,
+        config: id(&value["config"])?,
+        genesis: id(&value["genesis"])?,
+        profile: id(&value["profile"])?,
+    })
+}
+fn coverage_value(coverage: Coverage) -> Value {
+    match coverage {
+        Coverage::Sparse => json!({"kind":"sparse"}),
+        Coverage::DenseU64 { first } => json!({"kind":"dense-u64","first":first}),
+    }
+}
+fn decode_coverage(value: &Value) -> Result<Coverage> {
+    match text(value, "kind")? {
+        "sparse" => {
+            exact(value, &["kind"])?;
+            Ok(Coverage::Sparse)
+        }
+        "dense-u64" => {
+            exact(value, &["kind", "first"])?;
+            Ok(Coverage::DenseU64 {
+                first: number(value, "first")?,
+            })
+        }
+        _ => Err(Error::Codec),
+    }
+}
+fn reference_value(reference: &Reference) -> Value {
+    json!({"hash":hex(&reference.hash),"min":hex(&reference.min),"max":hex(&reference.max),"count":reference.count,"depth":reference.depth})
+}
+fn decode_reference(value: &Value) -> Result<Reference> {
+    exact(value, &["hash", "min", "max", "count", "depth"])?;
+    Ok(Reference {
+        hash: id(&value["hash"])?,
+        min: binary(&value["min"], MAX_KEY)?,
+        max: binary(&value["max"], MAX_KEY)?,
+        count: number(value, "count")?,
+        depth: number(value, "depth")?,
+    })
+}
+fn namespace_valid(namespace: &str) -> Result<()> {
+    if namespace.is_empty()
+        || namespace.len() > 64
+        || !namespace.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_/".contains(&byte)
+        })
+    {
+        return Err(Error::Context);
+    }
+    Ok(())
+}
+fn key_valid(key: &[u8], coverage: Coverage) -> Result<()> {
+    if key.is_empty() || key.len() > MAX_KEY {
+        return Err(Error::Bounds);
+    }
+    if matches!(coverage, Coverage::DenseU64 { .. }) && key.len() != 8 {
+        return Err(Error::Bounds);
+    }
+    Ok(())
+}
+fn key_integer(key: &[u8]) -> Result<u64> {
+    Ok(u64::from_be_bytes(
+        key.try_into().map_err(|_| Error::Corrupt)?,
+    ))
+}
+fn check_reference(reference: &Reference, coverage: Coverage) -> Result<()> {
+    key_valid(&reference.min, coverage)?;
+    key_valid(&reference.max, coverage)?;
+    if reference.min > reference.max || reference.count == 0 || reference.depth > MAX_DEPTH {
+        return Err(Error::Corrupt);
+    }
+    if matches!(coverage, Coverage::DenseU64 { .. })
+        && key_integer(&reference.max)?
+            .checked_sub(key_integer(&reference.min)?)
+            .and_then(|n| n.checked_add(1))
+            != Some(reference.count)
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+fn object_reference(object: &Object, hash: Id, coverage: Coverage) -> Result<Reference> {
+    let reference = match object {
+        Object::Leaf(rows) => {
+            if rows.is_empty()
+                || rows.len() > FANOUT
+                || rows.windows(2).any(|pair| pair[0].key >= pair[1].key)
+            {
+                return Err(Error::Corrupt);
+            }
+            for row in rows {
+                key_valid(&row.key, coverage)?;
+            }
+            if matches!(coverage, Coverage::DenseU64 { .. })
+                && rows.windows(2).any(|pair| {
+                    key_integer(&pair[0].key)
+                        .ok()
+                        .and_then(|n| n.checked_add(1))
+                        != key_integer(&pair[1].key).ok()
+                })
+            {
+                return Err(Error::Corrupt);
+            }
+            Reference {
+                hash,
+                min: rows[0].key.clone(),
+                max: rows.last().ok_or(Error::Corrupt)?.key.clone(),
+                count: rows.len() as u64,
+                depth: 0,
+            }
+        }
+        Object::Branch(children) => {
+            if children.len() < 2
+                || children.len() > FANOUT
+                || children.windows(2).any(|pair| pair[0].max >= pair[1].min)
+            {
+                return Err(Error::Corrupt);
+            }
+            for child in children {
+                check_reference(child, coverage)?;
+            }
+            if matches!(coverage, Coverage::DenseU64 { .. })
+                && children.windows(2).any(|pair| {
+                    key_integer(&pair[0].max)
+                        .ok()
+                        .and_then(|n| n.checked_add(1))
+                        != key_integer(&pair[1].min).ok()
+                })
+            {
+                return Err(Error::Corrupt);
+            }
+            Reference {
+                hash,
+                min: children[0].min.clone(),
+                max: children.last().ok_or(Error::Corrupt)?.max.clone(),
+                count: children.iter().try_fold(0u64, |sum, child| {
+                    sum.checked_add(child.count).ok_or(Error::Bounds)
+                })?,
+                depth: children
+                    .iter()
+                    .map(|child| child.depth)
+                    .max()
+                    .ok_or(Error::Corrupt)?
+                    .checked_add(1)
+                    .ok_or(Error::Bounds)?,
+            }
+        }
+        Object::Record { .. } => return Err(Error::Corrupt),
+    };
+    check_reference(&reference, coverage)?;
+    Ok(reference)
+}
+fn encode_object(object: &Object, store: Id, context: Context, namespace: &str) -> Vec<u8> {
+    let (kind, body) = match object {
+        Object::Record { key, value } => ("record", json!({"key":hex(key),"value":hex(value)})),
+        Object::Leaf(rows) => (
+            "leaf",
+            json!({"rows":rows.iter().map(|row|json!({"key":hex(&row.key),"record":hex(&row.record)})).collect::<Vec<_>>()}),
+        ),
+        Object::Branch(children) => (
+            "branch",
+            json!({"children":children.iter().map(reference_value).collect::<Vec<_>>()}),
+        ),
+    };
+    serde_json::to_vec(&json!({"schema":SCHEMA,"store":hex(&store),"context":context_value(context),"namespace":namespace,"kind":kind,"body":body})).expect("fixed object encoding")
+}
+fn decode_object(
+    bytes: &[u8],
+    store: Id,
+    context: Context,
+    namespace: &str,
+    coverage: Coverage,
+) -> Result<Object> {
+    let value = decode_canonical(bytes)?;
+    exact(
+        &value,
+        &["schema", "store", "context", "namespace", "kind", "body"],
+    )?;
+    if text(&value, "schema")? != SCHEMA
+        || id(&value["store"])? != store
+        || decode_context(&value["context"])? != context
+        || text(&value, "namespace")? != namespace
+    {
+        return Err(Error::Context);
+    }
+    let body = &value["body"];
+    let object = match text(&value, "kind")? {
+        "record" => {
+            exact(body, &["key", "value"])?;
+            let key = binary(&body["key"], MAX_KEY)?;
+            key_valid(&key, coverage)?;
+            Object::Record {
+                key,
+                value: binary(&body["value"], MAX_VALUE)?,
+            }
+        }
+        "leaf" => {
+            exact(body, &["rows"])?;
+            let rows = body["rows"].as_array().ok_or(Error::Codec)?;
+            if rows.len() > FANOUT {
+                return Err(Error::Bounds);
+            }
+            Object::Leaf(
+                rows.iter()
+                    .map(|row| {
+                        exact(row, &["key", "record"])?;
+                        Ok(Row {
+                            key: binary(&row["key"], MAX_KEY)?,
+                            record: id(&row["record"])?,
+                        })
+                    })
+                    .collect::<Result<_>>()?,
+            )
+        }
+        "branch" => {
+            exact(body, &["children"])?;
+            let children = body["children"].as_array().ok_or(Error::Codec)?;
+            if children.len() > FANOUT {
+                return Err(Error::Bounds);
+            }
+            Object::Branch(
+                children
+                    .iter()
+                    .map(decode_reference)
+                    .collect::<Result<_>>()?,
+            )
+        }
+        _ => return Err(Error::Codec),
+    };
+    if !matches!(object, Object::Record { .. }) {
+        object_reference(&object, digest(bytes), coverage)?;
+    }
+    Ok(object)
+}
+fn prefix_upper(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut upper = prefix.to_vec();
+    while let Some(last) = upper.pop() {
+        if last != 255 {
+            upper.push(last + 1);
+            return Some(upper);
+        }
+    }
+    None
+}
+fn check_ancestors(path: &Path) -> Result<()> {
+    if !path.is_absolute() {
+        return Err(Error::Context);
+    }
+    for ancestor in path.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => return Err(Error::Io),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Error::Io),
+        }
+    }
+    Ok(())
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    let before = fs::symlink_metadata(path).map_err(|_| Error::Io)?;
+    if !before.is_dir() || before.file_type().is_symlink() {
+        return Err(Error::Io);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(NOFOLLOW | 0x10000)
+        .open(path)
+        .map_err(|_| Error::Io)?;
+    let after = file.metadata().map_err(|_| Error::Io)?;
+    if !after.is_dir() || before.dev() != after.dev() || before.ino() != after.ino() {
+        return Err(Error::Io);
+    }
+    file.sync_all().map_err(|_| Error::Io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "cec-public-page-fixture-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn store(&self, store: u8, coverage: Coverage) -> PageStore {
+            PageStore::open(
+                &self.0,
+                [store; 32],
+                context(),
+                "committed-public-index",
+                coverage,
+            )
+            .unwrap()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    fn context() -> Context {
+        Context {
+            network: [1; 32],
+            config: [2; 32],
+            genesis: [3; 32],
+            profile: [4; 32],
+        }
+    }
+    fn key(n: u64) -> Vec<u8> {
+        n.to_be_bytes().to_vec()
+    }
+    fn put(n: u64) -> Change {
+        Change::Put(key(n), format!("public-row-{n}").into_bytes())
+    }
+    fn populate(store: &mut PageStore, count: u64) -> Root {
+        let mut root = store.empty_root();
+        for start in (0..count).step_by(64) {
+            let changes = (start..count.min(start + 64)).map(put).collect::<Vec<_>>();
+            root = store.apply(&root, &changes, Budget::default()).unwrap();
+        }
+        root
+    }
+    fn replace_bytes(path: &Path, bytes: &[u8]) {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    #[test]
+    fn strict_root_and_object_codecs_reject_unknown_duplicate_noncanonical_bytes() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let root = populate(&mut store, 2);
+        let encoded = root.encode();
+        assert_eq!(Root::decode(&encoded).unwrap(), root);
+        let mut value: Value = serde_json::from_slice(&encoded).unwrap();
+        value["unknown"] = json!(1);
+        assert_eq!(
+            Root::decode(&serde_json::to_vec(&value).unwrap()),
+            Err(Error::Codec)
+        );
+        let mut whitespace = encoded.clone();
+        whitespace.push(b'\n');
+        assert_eq!(Root::decode(&whitespace), Err(Error::Codec));
+        let duplicate = String::from_utf8(encoded.clone()).unwrap().replacen(
+            "\"generation\":1",
+            "\"generation\":1,\"generation\":1",
+            1,
+        );
+        assert_eq!(Root::decode(duplicate.as_bytes()), Err(Error::Codec));
+        let reference = root.index.unwrap();
+        let path = store.directory.join(hex(&reference.hash));
+        let bytes = fs::read(path).unwrap();
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        value["extra"] = json!(0);
+        assert!(matches!(
+            decode_object(
+                &serde_json::to_vec(&value).unwrap(),
+                store.store,
+                store.context,
+                &store.namespace,
+                store.coverage
+            ),
+            Err(Error::Codec)
+        ));
+    }
+    #[test]
+    fn copy_on_write_update_delete_and_reopen_preserve_prior_root_bytes() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let old = populate(&mut store, 100);
+        let old_bytes = old.encode();
+        let next = store
+            .apply(
+                &old,
+                &[
+                    Change::Put(key(10), b"updated-public".to_vec()),
+                    Change::Delete(key(11)),
+                    put(100),
+                ],
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            store.get(&old, &key(10)).unwrap(),
+            Some(b"public-row-10".to_vec())
+        );
+        assert_eq!(
+            store.get(&next, &key(10)).unwrap(),
+            Some(b"updated-public".to_vec())
+        );
+        assert!(store.get(&next, &key(11)).unwrap().is_none());
+        assert!(store.get(&old, &key(11)).unwrap().is_some());
+        drop(store);
+        let mut reopen = fixture.store(1, Coverage::Sparse);
+        assert_eq!(
+            reopen
+                .get(&Root::decode(&old_bytes).unwrap(), &key(10))
+                .unwrap(),
+            Some(b"public-row-10".to_vec())
+        );
+        assert_eq!(
+            reopen.get(&next, &key(10)).unwrap(),
+            Some(b"updated-public".to_vec())
+        );
+    }
+    #[test]
+    fn cursors_bind_exact_root_store_namespace_generation_and_prefix() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let root = populate(&mut store, 100);
+        let cursor = store.page(&root, &[], None, 2).unwrap().next.unwrap();
+        let next = store.apply(&root, &[put(100)], Budget::default()).unwrap();
+        assert!(matches!(
+            store.page(&next, &[], Some(&cursor), 2),
+            Err(Error::Cursor)
+        ));
+        assert!(matches!(
+            store.page(&root, &[0], Some(&cursor), 2),
+            Err(Error::Cursor)
+        ));
+        // Same generation and similar row population cannot transfer cursors.
+        let other = Fixture::new();
+        let mut foreign = other.store(2, Coverage::Sparse);
+        let foreign_root = populate(&mut foreign, 100);
+        assert_eq!(foreign_root.generation(), root.generation());
+        assert!(matches!(
+            foreign.page(&foreign_root, &[], Some(&cursor), 2),
+            Err(Error::Cursor)
+        ));
+        let alternate = store
+            .apply(
+                &root,
+                &[Change::Put(key(0), b"different".to_vec())],
+                Budget::default(),
+            )
+            .unwrap();
+        let cursor_next = store.page(&next, &[], None, 2).unwrap().next.unwrap();
+        assert_eq!(alternate.generation(), next.generation());
+        assert!(matches!(
+            store.page(&alternate, &[], Some(&cursor_next), 2),
+            Err(Error::Cursor)
+        ));
+    }
+    #[test]
+    fn ordered_bounded_pages_cover_every_row_once_and_prefix_seek() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let root = populate(&mut store, 257);
+        let mut cursor = None;
+        let mut actual = Vec::new();
+        loop {
+            let page = store.page(&root, &[], cursor.as_ref(), 7).unwrap();
+            assert!(page.rows.len() <= 7);
+            actual.extend(
+                page.rows
+                    .into_iter()
+                    .map(|(key, _)| key_integer(&key).unwrap()),
+            );
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(actual, (0..257).collect::<Vec<_>>());
+        let mut root = store.empty_root();
+        root = store
+            .apply(
+                &root,
+                &[
+                    Change::Put(b"aa/one".to_vec(), vec![1]),
+                    Change::Put(b"ab/one".to_vec(), vec![2]),
+                    Change::Put(b"aa/two".to_vec(), vec![3]),
+                ],
+                Budget::default(),
+            )
+            .unwrap();
+        let page = store.page(&root, b"aa/", None, 10).unwrap();
+        assert_eq!(
+            page.rows
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>(),
+            vec![b"aa/one".to_vec(), b"aa/two".to_vec()]
+        );
+        assert!(page.next.is_none());
+    }
+    #[test]
+    fn durable_after_data_seeks_without_loading_skipped_rows_and_keeps_binding() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let root = populate(&mut store, 257);
+        drop(store);
+        let mut cold = fixture.store(1, Coverage::Sparse);
+        let before = cold.work();
+        let page = cold
+            .page_after(&root, &key(0)[..7], Some(&key(250)), 3)
+            .unwrap();
+        assert_eq!(
+            page.rows
+                .iter()
+                .map(|(k, _)| key_integer(k).unwrap())
+                .collect::<Vec<_>>(),
+            vec![251, 252, 253]
+        );
+        assert!(page.next.is_some());
+        assert!(cold.work().pages_decoded - before.pages_decoded <= 4);
+        assert!(cold
+            .page_after(&root, b"foreign/", Some(&key(250)), 3)
+            .is_err());
+        assert!(cold
+            .page_after(&root, &[], Some(&vec![0; MAX_KEY + 1]), 3)
+            .is_err());
+        assert!(cold.page_after(&root, &[], None, 0).is_err());
+        let mut other = fixture.store(2, Coverage::Sparse);
+        assert!(other.page_after(&root, &[], Some(&key(250)), 3).is_err());
+    }
+    #[test]
+    fn durable_after_data_missing_root_refuses_instead_of_returning_absence() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let root = populate(&mut store, 2);
+        let object = root.index.as_ref().unwrap().hash;
+        fs::rename(
+            store.directory.join(hex(&object)),
+            fixture.0.join("missing-root-evidence"),
+        )
+        .unwrap();
+        drop(store);
+        let mut cold = fixture.store(1, Coverage::Sparse);
+        assert!(cold.page_after(&root, &[], Some(&key(0)), 1).is_err());
+        assert!(cold.page_after(&root, &[], Some(&key(99)), 1).is_err());
+    }
+    #[test]
+    fn current_seal_reference_data_keeps_all_same_nf_rows_and_prior_roots() {
+        // Synthetic PUBLIC DATA only: actual committed-control derivation is
+        // covered by the genuine shared memory/paged Seal+Resolve differential.
+        let fixture = Fixture::new();
+        let nf = [5; 32];
+        let other_nf = [6; 32];
+        let seals = [[7; 32], [8; 32]];
+        let nf_key = |nf: &Id, seal: &Id| [nf.as_slice(), seal.as_slice()].concat();
+        let mut by_nf = PageStore::open(
+            &fixture.0.join("by-nf"),
+            [10; 32],
+            context(),
+            "unresolved_seals_by_nf",
+            Coverage::Sparse,
+        )
+        .unwrap();
+        let mut global = PageStore::open(
+            &fixture.0.join("global"),
+            [11; 32],
+            context(),
+            "unresolved_seals",
+            Coverage::Sparse,
+        )
+        .unwrap();
+        let nf_changes = [nf, other_nf]
+            .iter()
+            .flat_map(|nf| {
+                seals
+                    .iter()
+                    .map(move |seal| Change::Put(nf_key(nf, seal), seal.to_vec()))
+            })
+            .collect::<Vec<_>>();
+        let old_nf = by_nf
+            .apply(&by_nf.empty_root(), &nf_changes, Budget::default())
+            .unwrap();
+        let changes = seals
+            .iter()
+            .map(|seal| Change::Put(seal.to_vec(), seal.to_vec()))
+            .collect::<Vec<_>>();
+        let old_global = global
+            .apply(&global.empty_root(), &changes, Budget::default())
+            .unwrap();
+        let first = by_nf.page_after(&old_nf, &nf, None, 1).unwrap();
+        assert_eq!(first.rows[0].1, seals[0]);
+        let last = by_nf
+            .page_after(&old_nf, &nf, Some(&nf_key(&nf, &seals[0])), 1)
+            .unwrap();
+        assert_eq!(last.rows[0].1, seals[1]);
+        assert!(last.next.is_none());
+        let next_nf = by_nf
+            .apply(
+                &old_nf,
+                &[
+                    Change::Delete(nf_key(&nf, &seals[0])),
+                    Change::Delete(nf_key(&other_nf, &seals[0])),
+                ],
+                Budget::default(),
+            )
+            .unwrap();
+        let next_global = global
+            .apply(
+                &old_global,
+                &[Change::Delete(seals[0].to_vec())],
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(next_nf.count(), 2 * next_global.count());
+        assert_eq!(
+            by_nf
+                .page_after(&next_nf, &nf, None, 16)
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        assert_eq!(
+            global.page_after(&next_global, &[], None, 16).unwrap().rows[0].1,
+            seals[1]
+        );
+        assert_eq!(
+            by_nf.page_after(&old_nf, &nf, None, 16).unwrap().rows.len(),
+            2
+        );
+        assert_eq!(
+            global
+                .page_after(&old_global, &[], None, 16)
+                .unwrap()
+                .rows
+                .len(),
+            2
+        );
+        assert!(by_nf.page_after(&old_global, &nf, None, 16).is_err());
+    }
+    #[test]
+    fn missing_substituted_and_symlink_objects_fail_instead_of_authenticated_absence() {
+        for fault in 0..3 {
+            let fixture = Fixture::new();
+            let mut store = fixture.store(1, Coverage::Sparse);
+            let root = populate(&mut store, 2);
+            store.clear_cache();
+            let reference = root.index.as_ref().unwrap();
+            let path = store.directory.join(hex(&reference.hash));
+            match fault {
+                0 => fs::remove_file(&path).unwrap(),
+                1 => replace_bytes(&path, b"{}"),
+                _ => {
+                    let target = fixture.0.join("public-target");
+                    fs::write(&target, b"public-only").unwrap();
+                    fs::remove_file(&path).unwrap();
+                    std::os::unix::fs::symlink(&target, &path).unwrap();
+                }
+            }
+            assert!(store.get(&root, &key(0)).is_err());
+        }
+    }
+    #[test]
+    fn wrong_reference_count_and_range_refuse_loaded_page() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let root = populate(&mut store, 2);
+        let mut count = root.clone();
+        count.index.as_mut().unwrap().count += 1;
+        assert_eq!(store.get(&count, &key(0)), Err(Error::Corrupt));
+        let mut range = root.clone();
+        range.index.as_mut().unwrap().max = key(9);
+        assert_eq!(store.get(&range, &key(0)), Err(Error::Corrupt));
+    }
+    #[test]
+    fn dense_u64_coverage_detects_gap_omission_and_count_even_with_valid_new_hash() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::DenseU64 { first: 0 });
+        let root = populate(&mut store, 64);
+        assert!(matches!(
+            store.apply(&root, &[Change::Delete(key(1))], Budget::default()),
+            Err(Error::Corrupt)
+        ));
+        assert!(store.get(&root, &key(1)).unwrap().is_some());
+        let children = match store.read(root.index.as_ref().unwrap()).unwrap() {
+            Object::Branch(children) => children,
+            _ => panic!("split tree"),
+        };
+        let mut omitted = children.clone();
+        omitted.remove(1);
+        // General sparse maps can have gaps. Dense sequences must bind every
+        // position, not just a convenient asserted count alongside a hash.
+        assert!(object_reference(&Object::Branch(omitted), [0; 32], store.coverage).is_err());
+        let mut wrong = children;
+        wrong[0].count += 1;
+        assert!(object_reference(&Object::Branch(wrong), [0; 32], store.coverage).is_err());
+    }
+    #[test]
+    fn branch_omission_under_pinned_root_cannot_hide_page_by_substitution() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let root = populate(&mut store, 100);
+        store.clear_cache();
+        let reference = root.index.as_ref().unwrap();
+        let path = store.directory.join(hex(&reference.hash));
+        let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["body"]["children"].as_array_mut().unwrap().remove(1);
+        replace_bytes(&path, &serde_json::to_vec(&value).unwrap());
+        assert_eq!(store.get(&root, &key(20)), Err(Error::Corrupt));
+    }
+    #[test]
+    fn per_turn_resource_failures_preserve_selected_old_view_and_are_not_lifetime_caps() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let root = populate(&mut store, 100);
+        let budget = Budget {
+            object_writes: 0,
+            ..Budget::default()
+        };
+        assert!(matches!(
+            store.apply(&root, &[put(100)], budget),
+            Err(Error::Budget)
+        ));
+        assert!(store.get(&root, &key(99)).unwrap().is_some());
+        assert!(store.get(&root, &key(100)).unwrap().is_none());
+        assert!(matches!(
+            store.apply(&root, &[put(100), put(100)], Budget::default()),
+            Err(Error::Bounds)
+        ));
+        let next = store.apply(&root, &[put(100)], Budget::default()).unwrap();
+        assert_eq!(next.count(), 101);
+    }
+    #[test]
+    fn large_history_point_and_page_access_are_bounded_and_count_actual_io() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let root = populate(&mut store, 2050);
+        store.clear_cache();
+        let before = store.work();
+        assert!(store.get(&root, &key(2049)).unwrap().is_some());
+        let after = store.work();
+        assert!(after.object_reads - before.object_reads <= MAX_DEPTH + 2);
+        assert!(after.bytes_read > before.bytes_read);
+        let before = store.work();
+        let page = store.page(&root, &[], None, 3).unwrap();
+        assert_eq!(page.rows.len(), 3);
+        let after = store.work();
+        assert!(after.object_reads - before.object_reads <= MAX_DEPTH + 5);
+        assert!(after.maximum_cache_encoded_bytes <= MAX_CACHE_ENCODED_BYTES as u64);
+        assert!(after.serialized_bytes > 0);
+        assert!(after.bytes_written > 0);
+        assert!(after.syncs > 0);
+        let before = store.work();
+        assert!(store.get(&root, &key(2049)).unwrap().is_some());
+        assert!(store.work().cache_hits > before.cache_hits);
+    }
+    #[test]
+    fn page_byte_bound_and_all_ff_prefix_never_skip_returned_row() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let root = store
+            .apply(
+                &store.empty_root(),
+                &[
+                    Change::Put(vec![255, 1], vec![1; MAX_VALUE]),
+                    Change::Put(vec![255, 2], vec![2; MAX_VALUE]),
+                    Change::Put(vec![255, 3], vec![3; MAX_VALUE]),
+                ],
+                Budget::default(),
+            )
+            .unwrap();
+        let first = store.page(&root, &[255], None, 3).unwrap();
+        assert_eq!(first.rows.len(), 1);
+        let second = store.page(&root, &[255], first.next.as_ref(), 3).unwrap();
+        assert_eq!(second.rows[0].0, vec![255, 2]);
+        let third = store.page(&root, &[255], second.next.as_ref(), 3).unwrap();
+        assert_eq!(third.rows[0].0, vec![255, 3]);
+        assert!(third.next.is_none());
+    }
+    #[test]
+    fn foreign_namespace_context_and_symlink_ancestor_refuse() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let root = populate(&mut store, 1);
+        let mut foreign = root.clone();
+        foreign.context.profile = [99; 32];
+        assert_eq!(store.get(&foreign, &key(0)), Err(Error::Context));
+        foreign = root.clone();
+        foreign.namespace = "other".to_owned();
+        assert_eq!(store.get(&foreign, &key(0)), Err(Error::Context));
+        let link = fixture.0.join("link");
+        std::os::unix::fs::symlink(&fixture.0, &link).unwrap();
+        assert!(matches!(
+            PageStore::open(&link, [1; 32], context(), "public", Coverage::Sparse),
+            Err(Error::Io)
+        ));
+    }
+
+    fn publication_paths(store: &PageStore) -> Vec<PathBuf> {
+        fs::read_dir(&store.directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".publication-")
+            })
+            .collect()
+    }
+    fn row_object(store: &PageStore, n: u64) -> (Id, Vec<u8>) {
+        let object = Object::Record {
+            key: key(n),
+            value: format!("public-row-{n}").into_bytes(),
+        };
+        let bytes = encode_object(&object, store.store, store.context, &store.namespace);
+        (digest(&bytes), bytes)
+    }
+    #[test]
+    fn partial_write_keeps_evidence_outside_final_hash_and_exact_retry_succeeds() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let old = populate(&mut store, 1);
+        let (hash, bytes) = row_object(&store, 1);
+        let before = publication_paths(&store).len();
+        store.fault = Some(TestFault::PartialError);
+        assert!(matches!(
+            store.apply(&old, &[put(1)], Budget::default()),
+            Err(Error::Io)
+        ));
+        assert!(!store.directory.join(hex(&hash)).exists());
+        let evidence = publication_paths(&store);
+        assert_eq!(evidence.len(), before + 1);
+        assert!(evidence
+            .iter()
+            .any(|path| fs::metadata(path).unwrap().len() < bytes.len() as u64));
+        assert!(store.get(&old, &key(0)).unwrap().is_some());
+        assert!(store.get(&old, &key(1)).unwrap().is_none());
+        store.fault = None;
+        let next = store.apply(&old, &[put(1)], Budget::default()).unwrap();
+        assert_eq!(fs::read(store.directory.join(hex(&hash))).unwrap(), bytes);
+        assert!(store.get(&next, &key(1)).unwrap().is_some());
+        assert!(evidence.iter().all(|path| path.exists()));
+    }
+    #[test]
+    fn repeated_short_writes_finish_exact_bytes_before_publication() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let (hash, bytes) = row_object(&store, 0);
+        store.fault = Some(TestFault::ShortWrites);
+        let root = store
+            .apply(&store.empty_root(), &[put(0)], Budget::default())
+            .unwrap();
+        assert_eq!(fs::read(store.directory.join(hex(&hash))).unwrap(), bytes);
+        assert_eq!(
+            store.get(&root, &key(0)).unwrap(),
+            Some(b"public-row-0".to_vec())
+        );
+        assert!(store.work.bytes_written >= bytes.len() as u64);
+    }
+    #[test]
+    fn directory_uncertainty_requires_repeated_fsync_even_on_existing_object() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let old = populate(&mut store, 1);
+        let (hash, bytes) = row_object(&store, 1);
+        store.fault = Some(TestFault::DirectoryError);
+        assert!(matches!(
+            store.apply(&old, &[put(1)], Budget::default()),
+            Err(Error::Io)
+        ));
+        assert_eq!(fs::read(store.directory.join(hex(&hash))).unwrap(), bytes);
+        let written = store.work.object_writes;
+        // Valid existing canonical bytes cannot bypass continued directory error.
+        assert!(matches!(
+            store.apply(&old, &[put(1)], Budget::default()),
+            Err(Error::Io)
+        ));
+        assert_eq!(store.work.object_writes, written);
+        assert!(store.get(&old, &key(1)).unwrap().is_none());
+        store.fault = None;
+        let syncs = store.work.syncs;
+        let next = store.apply(&old, &[put(1)], Budget::default()).unwrap();
+        assert!(store.work.syncs > syncs);
+        assert!(store.get(&next, &key(1)).unwrap().is_some());
+    }
+    #[test]
+    fn publication_kill_child() {
+        let Some(directory) = std::env::var_os("CEC_PUBLIC_PAGE_KILL_DIRECTORY") else {
+            return;
+        };
+        let directory = PathBuf::from(directory);
+        let boundary = std::env::var("CEC_PUBLIC_PAGE_KILL_STAGE").unwrap();
+        let mut store = PageStore::open(
+            &directory,
+            [1; 32],
+            context(),
+            "committed-public-index",
+            Coverage::Sparse,
+        )
+        .unwrap();
+        let old =
+            Root::decode(&fs::read(directory.join("selected-public-root.json")).unwrap()).unwrap();
+        let stage = match boundary.as_str() {
+            "partial" => PublicationStage::PartialWrite,
+            "durable" => PublicationStage::TemporaryDurable,
+            "published" => PublicationStage::Published,
+            "directory" => PublicationStage::DirectorySync,
+            _ => panic!("fixed fixture stage"),
+        };
+        store.fault = Some(TestFault::Kill(stage));
+        let _ = store.apply(&old, &[put(1)], Budget::default());
+        panic!("expected actual SIGKILL before returning");
+    }
+    #[test]
+    fn actual_sigkill_publication_boundaries_allow_reopen_and_exact_retry() {
+        use std::os::unix::process::ExitStatusExt;
+        for boundary in ["partial", "durable", "published", "directory"] {
+            let fixture = Fixture::new();
+            let mut store = fixture.store(1, Coverage::Sparse);
+            let old = populate(&mut store, 1);
+            fs::write(fixture.0.join("selected-public-root.json"), old.encode()).unwrap();
+            let (hash, bytes) = row_object(&store, 1);
+            let original_temporaries = publication_paths(&store).len();
+            drop(store);
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "page_store::tests::publication_kill_child",
+                    "--test-threads=1",
+                ])
+                .env("CEC_PUBLIC_PAGE_KILL_DIRECTORY", &fixture.0)
+                .env("CEC_PUBLIC_PAGE_KILL_STAGE", boundary)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if std::time::Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    let _ = child.wait();
+                    panic!("fixture child deadline");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            assert_eq!(status.signal(), Some(9));
+            let mut reopen = fixture.store(1, Coverage::Sparse);
+            let selected =
+                Root::decode(&fs::read(fixture.0.join("selected-public-root.json")).unwrap())
+                    .unwrap();
+            assert_eq!(selected, old);
+            assert!(reopen.get(&selected, &key(0)).unwrap().is_some());
+            assert!(reopen.get(&selected, &key(1)).unwrap().is_none());
+            if matches!(boundary, "partial" | "durable") {
+                assert!(!reopen.directory.join(hex(&hash)).exists());
+            } else {
+                assert_eq!(fs::read(reopen.directory.join(hex(&hash))).unwrap(), bytes);
+            }
+            let evidence = publication_paths(&reopen);
+            assert_eq!(evidence.len(), original_temporaries + 1);
+            let next = reopen
+                .apply(&selected, &[put(1)], Budget::default())
+                .unwrap();
+            assert!(reopen.get(&next, &key(1)).unwrap().is_some());
+            assert!(evidence.iter().all(|path| path.exists()));
+        }
+    }
+}

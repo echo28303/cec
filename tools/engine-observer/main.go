@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	abci "github.com/cometbft/cometbft/abci/types"
 	cmtjson "github.com/cometbft/cometbft/libs/json"
@@ -25,7 +26,8 @@ import (
 )
 
 const maxFileBytes int64 = 64 * 1024 * 1024
-const maxBlocks int64 = 1000000
+const maxReplayBatch int64 = 2048
+const maxPrefixBytes int64 = 16384
 const maxValidators = 1024
 
 func readBounded(path string) ([]byte, error) {
@@ -151,10 +153,88 @@ type verifiedBlock struct {
 	NativePostResultsHex string   `json:"native_post_results_hash_hex"`
 }
 
-func run(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, out io.Writer) error {
-	if endHeight < 1 || endHeight > maxBlocks || len(expectedGenesisSHA) != 64 {
-		return errors.New("invalid finite replay bounds or missing trusted genesis SHA-256")
+// Continuation is untrusted input to this helper. Only the Rust observer may
+// supply it from an intact protected joint head or its just-completed replay.
+// Reloaded genesis binds every static native parameter; signatures authenticate
+// only the suffix and do not independently authenticate a caller's prefix.
+type nativePrefix struct {
+	Schema         string `json:"schema"`
+	Height         int64  `json:"height"`
+	GenesisSHA     string `json:"genesis_sha256"`
+	ChainID        string `json:"chain_id"`
+	ValidatorsHash string `json:"validators_hash_hex"`
+	ConsensusHash  string `json:"consensus_hash_hex"`
+	BlockVersion   uint64 `json:"block_version"`
+	AppVersion     uint64 `json:"app_version"`
+	BlockHash      string `json:"block_hash_hex"`
+	PartSetTotal   uint32 `json:"part_set_total"`
+	PartSetHash    string `json:"part_set_hash_hex"`
+	TimeSeconds    int64  `json:"time_seconds"`
+	TimeNanos      int32  `json:"time_nanos"`
+	ResultsHash    string `json:"results_hash_hex"`
+}
+
+func prefixFor(genesis *types.GenesisDoc, validators *types.ValidatorSet, sha string, height int64, id types.BlockID, timestamp time.Time, results []byte) nativePrefix {
+	return nativePrefix{Schema: "cec-native-prefix-v1", Height: height, GenesisSHA: sha, ChainID: genesis.ChainID,
+		ValidatorsHash: hex.EncodeToString(validators.Hash()), ConsensusHash: hex.EncodeToString(genesis.ConsensusParams.Hash()),
+		BlockVersion: version.BlockProtocol, AppVersion: genesis.ConsensusParams.Version.App,
+		BlockHash: hex.EncodeToString(id.Hash), PartSetTotal: id.PartSetHeader.Total, PartSetHash: hex.EncodeToString(id.PartSetHeader.Hash),
+		TimeSeconds: timestamp.Unix(), TimeNanos: int32(timestamp.Nanosecond()), ResultsHash: hex.EncodeToString(results)}
+}
+
+func decodePrefix(in io.Reader) (*nativePrefix, error) {
+	raw, err := io.ReadAll(io.LimitReader(in, maxPrefixBytes+1))
+	if err != nil || int64(len(raw)) > maxPrefixBytes {
+		return nil, errors.New("invalid bounded prefix input")
 	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	var prefix nativePrefix
+	if err := decoder.Decode(&prefix); err != nil {
+		return nil, errors.New("invalid prefix encoding")
+	}
+	var extra interface{}
+	if decoder.Decode(&extra) != io.EOF {
+		return nil, errors.New("extra prefix input")
+	}
+	return &prefix, nil
+}
+
+func prefixState(prefix nativePrefix, genesis *types.GenesisDoc, validators *types.ValidatorSet, sha string) (types.BlockID, time.Time, []byte, error) {
+	empty := types.BlockID{}
+	if prefix.Schema != "cec-native-prefix-v1" || prefix.Height < 1 || prefix.GenesisSHA != sha || prefix.ChainID != genesis.ChainID ||
+		prefix.ValidatorsHash != hex.EncodeToString(validators.Hash()) || prefix.ConsensusHash != hex.EncodeToString(genesis.ConsensusParams.Hash()) ||
+		prefix.BlockVersion != version.BlockProtocol || prefix.AppVersion != genesis.ConsensusParams.Version.App || prefix.PartSetTotal == 0 ||
+		prefix.TimeNanos < 0 || prefix.TimeNanos >= 1000000000 || prefix.TimeSeconds < -62135596800 || prefix.TimeSeconds > 253402300799 {
+		return empty, time.Time{}, nil, errors.New("prefix context mismatch")
+	}
+	hash, e1 := hex.DecodeString(prefix.BlockHash)
+	parts, e2 := hex.DecodeString(prefix.PartSetHash)
+	results, e3 := hex.DecodeString(prefix.ResultsHash)
+	if e1 != nil || e2 != nil || e3 != nil || len(hash) != 32 || len(parts) != 32 || len(results) != 32 {
+		return empty, time.Time{}, nil, errors.New("invalid prefix hashes")
+	}
+	timestamp := time.Unix(prefix.TimeSeconds, int64(prefix.TimeNanos)).UTC()
+	if timestamp.Before(genesis.GenesisTime) {
+		return empty, time.Time{}, nil, errors.New("prefix time precedes genesis")
+	}
+	return types.BlockID{Hash: hash, PartSetHeader: types.PartSetHeader{Total: prefix.PartSetTotal, Hash: parts}}, timestamp, results, nil
+}
+
+func run(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, out io.Writer) error {
+	return runFrom(genesisFile, expectedGenesisSHA, blockDirectory, endHeight, nil, false, out)
+}
+
+func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, prefix *nativePrefix, streamV1 bool, out io.Writer) error {
+	startHeight := int64(0)
+	if prefix != nil {
+		startHeight = prefix.Height
+		streamV1 = true
+	}
+	if startHeight < 0 || endHeight <= startHeight || endHeight-startHeight > maxReplayBatch || len(expectedGenesisSHA) != 64 {
+		return errors.New("invalid finite replay batch or missing trusted genesis SHA-256")
+	}
+
 	rawGenesis, err := readBounded(genesisFile)
 	if err != nil {
 		return err
@@ -171,19 +251,28 @@ func run(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64
 	for i, validator := range genesis.Validators {
 		publicKeys[i] = hex.EncodeToString(validator.PubKey.Bytes())
 	}
-	if err := encoder.Encode(map[string]interface{}{
-		"schema": "cec-native-observer-start-v0", "genesis_sha256": digest(rawGenesis),
-		"chain_id": genesis.ChainID, "engine_public_keys_hex": publicKeys,
-		"equal_power": genesis.Validators[0].Power, "end_height": endHeight,
-	}); err != nil {
-		return err
-	}
 	var previousID types.BlockID
 	previousTime := genesis.GenesisTime
-	// Native InitChain handshake installs the Merkle hash of an empty result
-	// list (consensus/replay.go), which differs from an absent/nil hash.
 	previousResults := types.NewResults(nil).Hash()
-	for height := int64(1); height <= endHeight; height++ {
+	if prefix != nil {
+		previousID, previousTime, previousResults, err = prefixState(*prefix, genesis, validators, expectedGenesisSHA)
+		if err != nil {
+			return err
+		}
+	}
+	schema := "cec-native-observer-start-v0"
+	start := map[string]interface{}{"schema": schema, "genesis_sha256": digest(rawGenesis), "chain_id": genesis.ChainID,
+		"engine_public_keys_hex": publicKeys, "equal_power": genesis.Validators[0].Power, "end_height": endHeight}
+	if streamV1 {
+		start["schema"] = "cec-native-observer-start-v1"
+		start["prefix"] = prefixFor(genesis, validators, expectedGenesisSHA, startHeight, previousID, previousTime, previousResults)
+		start["genesis_bytes"] = uint64(len(rawGenesis))
+	}
+	if err := encoder.Encode(start); err != nil {
+		return err
+	}
+	// endHeight is positive int64 and the final iteration breaks before increment.
+	for height := startHeight + 1; ; height++ {
 		blockBytes, err := readBounded(filepath.Join(blockDirectory, fmt.Sprintf("block-%d.json", height)))
 		if err != nil {
 			return err
@@ -253,18 +342,61 @@ func run(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64
 			results[i] = &abci.ExecTxResult{} // CEC FinalizeBlock emits exactly this.
 		}
 		previousResults = types.NewResults(results).Hash()
-		if err := encoder.Encode(verifiedBlock{
+		verified := verifiedBlock{
 			Schema: "cec-native-observer-block-v0", Height: height,
 			BlockHashHex: hex.EncodeToString(block.Hash()), HeaderAppHashHex: hex.EncodeToString(block.AppHash),
 			EntriesHex: entries, BlockFileSHA256: digest(blockBytes), CommitFileSHA256: digest(commitBytes),
 			NativeDataHashHex: hex.EncodeToString(block.DataHash), NativeValidatorsHex: hex.EncodeToString(block.ValidatorsHash),
 			NativePostResultsHex: hex.EncodeToString(previousResults),
-		}); err != nil {
+		}
+		if streamV1 {
+			verified.Schema = "cec-native-observer-block-v1"
+			if err := encoder.Encode(struct {
+				verifiedBlock
+				Prefix          nativePrefix `json:"prefix"`
+				BlockBytes      uint64       `json:"block_bytes"`
+				CommitBytes     uint64       `json:"commit_bytes"`
+				CommitsVerified uint64       `json:"commits_verified"`
+			}{verified, prefixFor(genesis, validators, expectedGenesisSHA, height, blockID, block.Time, previousResults), uint64(len(blockBytes)), uint64(len(commitBytes)), func() uint64 {
+				if height == 1 {
+					return 1
+				}
+				return 2
+			}()}); err != nil {
+				return err
+			}
+		} else if err := encoder.Encode(verified); err != nil {
 			return err
 		}
+
 		previousID, previousTime = blockID, block.Time
+		if height == endHeight {
+			break
+		}
 	}
-	return encoder.Encode(map[string]interface{}{"schema": "cec-native-observer-complete-v0", "verified_height": endHeight})
+	completeSchema := "cec-native-observer-complete-v0"
+	if streamV1 {
+		completeSchema = "cec-native-observer-complete-v1"
+	}
+	return encoder.Encode(map[string]interface{}{"schema": completeSchema, "verified_height": endHeight})
+}
+
+// Complete native height-zero continuation from the pinned genesis, never a
+// caller-supplied JSON snapshot. The Rust parent additionally verifies CEC genesis.
+func inspectPrefix(genesisFile, expectedSHA string, out io.Writer) error {
+	raw, err := readBounded(genesisFile)
+	if err != nil || len(expectedSHA) != 64 || digest(raw) != expectedSHA {
+		return errors.New("engine genesis file digest mismatch")
+	}
+	genesis, validators, err := loadGenesis(raw)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(struct {
+		Schema       string       `json:"schema"`
+		Prefix       nativePrefix `json:"prefix"`
+		GenesisBytes uint64       `json:"genesis_bytes"`
+	}{"cec-native-prefix-inspection-v1", prefixFor(genesis, validators, expectedSHA, 0, types.BlockID{}, genesis.GenesisTime, types.NewResults(nil).Hash()), uint64(len(raw))})
 }
 
 func main() {
@@ -272,6 +404,9 @@ func main() {
 	genesisSHA := flag.String("genesis-sha256", "", "expected public genesis SHA-256")
 	blocks := flag.String("blocks", "", "public block-N.json and commit-N.json directory")
 	height := flag.Int64("height", 0, "last height to verify, inclusive")
+	suffix := flag.Bool("suffix", false, "read bounded retained-prefix JSON from stdin")
+	streamV1 := flag.Bool("stream-v1", false, "emit complete native continuation fields")
+	inspectPrefixOnly := flag.Bool("inspect-prefix", false, "emit verified native genesis continuation only")
 	inspect := flag.Bool("inspect-genesis", false, "emit hash-checked native InitChain protobuf only")
 	flag.Parse()
 	if flag.NArg() != 0 {
@@ -279,14 +414,26 @@ func main() {
 		os.Exit(2)
 	}
 	var err error
-	if *inspect {
-		if *height != 0 || *blocks != "" {
+	if *inspectPrefixOnly {
+		if *inspect || *height != 0 || *blocks != "" || *suffix || *streamV1 {
+			err = errors.New("prefix inspection does not accept replay arguments")
+		} else {
+			err = inspectPrefix(*genesis, *genesisSHA, os.Stdout)
+		}
+	} else if *inspect {
+		if *height != 0 || *blocks != "" || *suffix || *streamV1 {
 			err = errors.New("genesis inspection does not accept block replay arguments")
 		} else {
 			err = inspectGenesis(*genesis, *genesisSHA, os.Stdout)
 		}
 	} else {
-		err = run(*genesis, *genesisSHA, *blocks, *height, os.Stdout)
+		var prefix *nativePrefix
+		if *suffix {
+			prefix, err = decodePrefix(os.Stdin)
+		}
+		if err == nil {
+			err = runFrom(*genesis, *genesisSHA, *blocks, *height, prefix, *streamV1, os.Stdout)
+		}
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "native observer failed:", err)

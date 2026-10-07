@@ -299,7 +299,7 @@ fn acquire_lock(dir: &Path, create: bool) -> Result<File> {
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)
             .map_err(|_| WalletError::Io)?
     } else {
@@ -320,7 +320,10 @@ pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
 
 pub(crate) fn private_dir(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path).map_err(|_| WalletError::Io)?;
-    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+    if !meta.is_dir()
+        || meta.permissions().mode() & 0o077 != 0
+        || meta.uid() != unsafe { libc::geteuid() }
+    {
         return Err(WalletError::Permissions);
     }
     Ok(())
@@ -338,11 +341,11 @@ fn separate_locations(wallet: &Path, keyring: &Path) -> Result<()> {
 pub(crate) fn open_private(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|_| WalletError::Io)?;
     let meta = file.metadata().map_err(|_| WalletError::Io)?;
-    if !meta.is_file() || meta.mode() & 0o077 != 0 {
+    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
         return Err(WalletError::Permissions);
     }
     Ok(file)
@@ -370,7 +373,7 @@ fn write_new_sync(path: &Path, bytes: &[u8]) -> Result<()> {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|_| WalletError::Io)?;
     file.write_all(bytes).map_err(|_| WalletError::Io)?;
@@ -401,4 +404,51 @@ fn sync_parent(path: &Path) -> Result<()> {
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
+}
+
+// STAGED ONLY: include in a reviewed secret_store.rs copy; baseline stays frozen.
+impl EncryptedStore {
+    /// Stable random wallet identity, created only while the original writer
+    /// lease owns this keyring; interrupted activation reuses the exact bytes.
+    pub(crate) fn migration_wallet_identity(&self) -> Result<[u8; 32]> {
+        self.check_current()?;
+        let path = self.keyring_dir.join("llwr-wallet-id");
+        let bytes = match fs::symlink_metadata(&path) {
+            Ok(_) => read_private(&path, 32)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut id = [0u8; 32];
+                OsRng
+                    .try_fill_bytes(&mut id)
+                    .map_err(|_| WalletError::Entropy)?;
+                write_new_sync(&path, &id)?;
+                id.to_vec()
+            }
+            Err(_) => return Err(WalletError::Io),
+        };
+        self.check_current()?;
+        bytes.try_into().map_err(|_| WalletError::Artifact)
+    }
+    /// Existing owner lease remains live throughout this exact-byte snapshot.
+    /// It neither generates a key nor updates the retained v1 anchor.
+    pub(crate) fn migration_snapshot(&self) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>)> {
+        self.check_current()?;
+        let anchor = read_private(
+            &self.keyring_dir.join("current-head"),
+            HEAD_PREFIX.len() + 32,
+        )?;
+        if anchor.len() != HEAD_PREFIX.len() + 32
+            || !anchor.starts_with(HEAD_PREFIX)
+            || anchor[HEAD_PREFIX.len()..] != self.current_hash
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        let ciphertext = Zeroizing::new(read_private(
+            &self.wallet_dir.join("wallet.age"),
+            MAX_CIPHERTEXT_BYTES,
+        )?);
+        if digest(&ciphertext) != self.current_hash {
+            return Err(WalletError::JournalRollback);
+        }
+        Ok((anchor, ciphertext))
+    }
 }

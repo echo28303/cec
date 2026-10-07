@@ -1,16 +1,16 @@
 //! Wallet process composition. HTTP returns public evidence; only the pinned
 //! native observer and independent CEC replay can make notes spendable.
 use crate::{
-    CommandStage, CommandTimings, OperationStatus, PaymentRequest, Submission, Wallet, WalletError,
-    secret_store, timings::command_mark,
+    secret_store, timings::command_mark, CommandStage, CommandTimings, OperationStatus,
+    PaymentRequest, Submission, Wallet, WalletError,
 };
 use cec_abci::{genesis::ApplicationGenesis, observer::VerifiedReplay};
-use cec_api::{ArtifactKind, Code, Request, http::post_blocking};
+use cec_api::{http::post_blocking, ArtifactKind, Code, Request};
 use cec_core::Id;
 use cec_crypto::ProfileArtifacts;
 use cec_ledger::Mode;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,8 +32,10 @@ const MAX_RESPONSE: usize = 64 * 1024 * 1024;
 // outer encoding, leaving finite headroom under the 64 MiB HTTP envelope.
 const MAX_BLOCK: usize = 48 * 1024 * 1024;
 const MAX_COMMIT: usize = 4 * 1024 * 1024;
-const MAX_HISTORY_BYTES: usize = 1024 * 1024 * 1024;
-const MAX_HEIGHT: u64 = 4096;
+// Native heights use the actual signed int64 representation. Work is bounded
+// by per-frame sizes and finite command deadlines, never cumulative lifetime.
+const MAX_NATIVE_HEIGHT: u64 = i64::MAX as u64;
+const HISTORY_JOB_TIMEOUT: Duration = Duration::from_secs(1800);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 const HISTORY_SYNC_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_OBSERVATION_JOB: usize = 1024 * 1024;
@@ -62,33 +64,41 @@ pub enum CliError {
     Api(#[from] Code),
     #[error(transparent)]
     Wallet(#[from] WalletError),
+    #[error(transparent)]
+    Runtime(#[from] crate::runtime_daemon::RuntimeError),
+    #[error(transparent)]
+    RuntimeClient(#[from] crate::runtime_client::ClientError),
 }
 type Result<T> = std::result::Result<T, CliError>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
-    schema: String,
-    wallet_dir: PathBuf,
-    keyring_dir: PathBuf,
-    api_address: SocketAddr,
-    engine_genesis_file: PathBuf,
-    expected_engine_sha256: String,
-    expected_config_hash: String,
-    native_observer: PathBuf,
-    crypto_profile: PathBuf,
-    crypto_lock: PathBuf,
-    verification_key: PathBuf,
-    cargo_lock: PathBuf,
-    history_cache: PathBuf,
+pub(crate) struct Config {
+    pub(crate) schema: String,
+    pub(crate) wallet_dir: PathBuf,
+    pub(crate) keyring_dir: PathBuf,
+    pub(crate) api_address: SocketAddr,
+    pub(crate) engine_genesis_file: PathBuf,
+    pub(crate) expected_engine_sha256: String,
+    pub(crate) expected_config_hash: String,
+    pub(crate) native_observer: PathBuf,
+    pub(crate) crypto_profile: PathBuf,
+    pub(crate) crypto_lock: PathBuf,
+    pub(crate) verification_key: PathBuf,
+    pub(crate) cargo_lock: PathBuf,
+    pub(crate) history_cache: PathBuf,
+    /// Explicit location for a cache rebuilt against the unchanged protected
+    /// head. This directory supplies DATA; it never supplies replay authority.
+    #[serde(default)]
+    pub(crate) public_pages_v2: Option<PathBuf>,
     #[serde(default = "default_threads")]
-    proof_threads: usize,
+    pub(crate) proof_threads: usize,
 }
 fn default_threads() -> usize {
     2
 }
 impl Config {
-    fn read(path: &Path) -> Result<Self> {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
         let bytes = secret_store::read_private(path, MAX_CONFIG)?;
         let config: Self = serde_json::from_slice(&bytes).map_err(|_| CliError::Configuration)?;
         if config.schema != "cec-wallet-cli-v1"
@@ -116,14 +126,31 @@ impl Config {
                 return Err(CliError::Configuration);
             }
         }
+        if config
+            .public_pages_v2
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(CliError::Configuration);
+        }
         Ok(config)
     }
-    fn bootstrap(&self) -> Result<ApplicationGenesis> {
+    pub(crate) fn bootstrap(&self) -> Result<ApplicationGenesis> {
+        self.bootstrap_with_cancel(
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(1800),
+        )
+    }
+    pub(crate) fn bootstrap_with_cancel(
+        &self,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        deadline: Instant,
+    ) -> Result<ApplicationGenesis> {
         let profile = read_public(&self.crypto_profile, 1024 * 1024)?;
         let lock = read_public(&self.crypto_lock, 1024 * 1024)?;
         let vk = read_public(&self.verification_key, 1024 * 1024)?;
         let cargo = read_public(&self.cargo_lock, 4 * 1024 * 1024)?;
-        ApplicationGenesis::load(
+        ApplicationGenesis::load_with_cancel(
             &self.native_observer,
             &self.engine_genesis_file,
             cec_api::id(&self.expected_engine_sha256)?,
@@ -134,6 +161,8 @@ impl Config {
                 verification_key: Some(&vk),
                 cargo_lock: Some(&cargo),
             },
+            cancel,
+            deadline,
         )
         .map_err(|_| CliError::Bootstrap)
     }
@@ -197,7 +226,7 @@ fn payment_request(path: &Path, network: &Id) -> Result<PaymentRequest> {
 fn read_public(path: &Path, max: usize) -> Result<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|_| CliError::Io)?;
     let meta = file.metadata().map_err(|_| CliError::Io)?;
@@ -222,9 +251,9 @@ fn remote_id(value: &Value, key: &str) -> Result<Id> {
 
 /// Cache files contain only complete public native block/commit JSON. A second
 /// wallet using the same cache must wait; no overlapping partial file reads.
-struct CacheLock(File);
+pub(crate) struct CacheLock(File);
 impl CacheLock {
-    fn open(config: &Config) -> Result<Self> {
+    pub(crate) fn open(config: &Config) -> Result<Self> {
         if !config
             .history_cache
             .try_exists()
@@ -360,8 +389,15 @@ fn download_history(config: &Config, mut timings: Option<&mut CommandTimings>) -
     let history_started = crate::bench_events::start("history_download");
     let mut next = 1;
     let mut target = None;
-    let mut total = 0usize;
+    let deadline = timings
+        .as_deref()
+        .and_then(CommandTimings::history_read_retry_deadline)
+        .unwrap_or_else(|| Instant::now() + HISTORY_JOB_TIMEOUT);
     loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|value| !value.is_zero())
+            .ok_or(CliError::HistorySyncDeadline)?;
         // A single entry keeps two base64-encoded bounded native JSON objects
         // below the shared HTTP client limit regardless of page aggregation.
         let request = Request::StreamCheckpoints {
@@ -378,13 +414,13 @@ fn download_history(config: &Config, mut timings: Option<&mut CommandTimings>) -
                     |timeout| config.request_with_timeout(&request, timeout),
                 )?
             } else {
-                config.request(&request)?
+                config.request_with_timeout(&request, remaining.min(REQUEST_TIMEOUT))?
             }
         } else {
-            config.request(&request)?
+            config.request_with_timeout(&request, remaining.min(REQUEST_TIMEOUT))?
         };
         let page: Page = serde_json::from_value(value).map_err(|_| CliError::Evidence)?;
-        if page.tip_height > MAX_HEIGHT || page.checkpoints.len() > 1 {
+        if page.tip_height > MAX_NATIVE_HEIGHT || page.checkpoints.len() > 1 {
             return Err(CliError::Limit);
         }
         let end = *target.get_or_insert(page.tip_height);
@@ -398,7 +434,9 @@ fn download_history(config: &Config, mut timings: Option<&mut CommandTimings>) -
             crate::bench_events::end("history_download", history_started);
             return Ok(0);
         }
-        if page.checkpoints.len() != 1 || page.next_height != next + 1 {
+        if page.checkpoints.len() != 1
+            || page.next_height != next.checked_add(1).ok_or(CliError::Limit)?
+        {
             return Err(CliError::Evidence);
         }
         let checkpoint = &page.checkpoints[0];
@@ -407,13 +445,6 @@ fn download_history(config: &Config, mut timings: Option<&mut CommandTimings>) -
         }
         let block = cec_api::decode(&checkpoint.block_json_b64, MAX_BLOCK)?;
         let commit = cec_api::decode(&checkpoint.commit_json_b64, MAX_COMMIT)?;
-        total = total
-            .checked_add(block.len())
-            .and_then(|n| n.checked_add(commit.len()))
-            .ok_or(CliError::Limit)?;
-        if total > MAX_HISTORY_BYTES {
-            return Err(CliError::Limit);
-        }
         secret_store::atomic_replace(&config.history_cache, &format!("block-{next}.json"), &block)?;
         secret_store::atomic_replace(
             &config.history_cache,
@@ -424,7 +455,7 @@ fn download_history(config: &Config, mut timings: Option<&mut CommandTimings>) -
             crate::bench_events::end("history_download", history_started);
             return Ok(end);
         }
-        next += 1;
+        next = next.checked_add(1).ok_or(CliError::Limit)?;
     }
 }
 
@@ -459,22 +490,20 @@ fn synchronize_snapshot(
         .as_deref()
         .and_then(CommandTimings::history_read_retry_deadline);
     let height = if let Some(height) = offline {
-        if height > MAX_HEIGHT {
+        if height > MAX_NATIVE_HEIGHT {
             return Err(CliError::Limit);
         }
         // Bound even pre-existing public cache input before the native process.
-        let mut total = 0usize;
+        let deadline = retry_deadline.unwrap_or_else(|| Instant::now() + HISTORY_JOB_TIMEOUT);
         for h in 1..=height {
+            if Instant::now() >= deadline {
+                return Err(CliError::HistorySyncDeadline);
+            }
             for (name, max) in [
                 (format!("block-{h}.json"), MAX_BLOCK),
                 (format!("commit-{h}.json"), MAX_COMMIT),
             ] {
-                total = total
-                    .checked_add(read_public(&config.history_cache.join(name), max)?.len())
-                    .ok_or(CliError::Limit)?;
-                if total > MAX_HISTORY_BYTES {
-                    return Err(CliError::Limit);
-                }
+                read_public(&config.history_cache.join(name), max)?;
             }
         }
         height
@@ -958,7 +987,6 @@ fn checkpoint_receipt_observations(
             }
         }
     }
-    let mut total = 0usize;
     for (height, targets) in heights {
         let transactions = (|| -> Result<Vec<String>> {
             observation_timeout(deadline)?;
@@ -970,10 +998,6 @@ fn checkpoint_receipt_observations(
                 &config.history_cache.join(format!("block-{height}.json")),
                 MAX_BLOCK,
             )?;
-            total = total.checked_add(raw.len()).ok_or(CliError::Limit)?;
-            if total > MAX_HISTORY_BYTES {
-                return Err(CliError::Limit);
-            }
             checkpoint_block_transactions(
                 &raw,
                 expected,
@@ -1266,6 +1290,89 @@ fn run_inner(args: &[String], mut timings: Option<&mut CommandTimings>) -> Resul
     }
     let mut options = parse_options(rest)?;
     match command.as_str() {
+        "runtime-start" => {
+            let config = Path::new(take(&mut options, "--config")?);
+            let socket = Path::new(take(&mut options, "--socket")?);
+            let migrate_legacy = options
+                .remove("--migrate-legacy")
+                .map(|value| value.parse::<bool>().map_err(|_| CliError::Command))
+                .transpose()?
+                .unwrap_or(false);
+            let offline_height = options
+                .remove("--offline-height")
+                .map(|value| value.parse::<u64>().map_err(|_| CliError::Command))
+                .transpose()?;
+            done(&options)?;
+            let actor = crate::runtime_daemon::RuntimeHandle::start(
+                config,
+                socket,
+                crate::runtime_daemon::RuntimeOpenOptions {
+                    migrate_legacy,
+                    offline_height,
+                },
+            )?;
+            println!("RUNTIME_STARTED");
+            let report = actor.join()?;
+            Ok(success(json!({"state":"RUNTIME_STOPPED","work":report})))
+        }
+        "runtime-command" => {
+            use crate::runtime_client::{OperatorResult, PrivateOutput, RuntimeClient};
+            let socket = Path::new(take(&mut options, "--socket")?);
+            let state = Path::new(take(&mut options, "--state")?);
+            let output = Path::new(take(&mut options, "--out")?);
+            let request = options.remove("--request");
+            let original = options.remove("--query-retained");
+            done(&options)?;
+            let client = RuntimeClient::open(socket, state)?;
+            let retained = match (request, original) {
+                (Some(path), None) => client.retain_private_request(Path::new(path))?,
+                (None, Some(path)) => client.load_retained_file(Path::new(path))?,
+                _ => return Err(CliError::Command),
+            };
+            let mut result = OperatorResult::before_delivery(&client, &retained)?;
+            let sink = PrivateOutput::reserve(output, &result)?;
+            result.response = if original.is_some() {
+                client.query_original(&retained)?
+            } else {
+                client.deliver_once(&retained)?
+            };
+            sink.finish(&result)?;
+            let exit_code = match result.response.status {
+                crate::runtime_ipc::ResponseStatus::Refused => 1,
+                crate::runtime_ipc::ResponseStatus::Unknown => 2,
+                _ => 0,
+            };
+            Ok(Outcome {
+                value: json!({"state":"PRIVATE_RUNTIME_RESPONSE_WRITTEN"}),
+                exit_code,
+            })
+        }
+        "runtime-restore" | "runtime-repair" | "runtime-export" => {
+            let config = Path::new(take(&mut options, "--config")?);
+            let input = Path::new(take(
+                &mut options,
+                if command == "runtime-restore" {
+                    "--archive"
+                } else {
+                    "--output"
+                },
+            )?);
+            done(&options)?;
+            let deadline = Instant::now() + HISTORY_JOB_TIMEOUT;
+            let environment =
+                crate::runtime_daemon::RuntimeEnvironment::load_until(config, deadline)?;
+            let report = if command == "runtime-restore" {
+                environment.restore_archive(config, input, deadline)?
+            } else if command == "runtime-export" {
+                environment.export_archive(config, input, deadline)?
+            } else {
+                environment.repair_cache(config, input, deadline)?
+            };
+            Ok(success(json!({"state":if command == "runtime-restore" {
+                "EXACT_PRIVATE_ARCHIVE_RESTORED"
+                } else if command == "runtime-export" { "COMPLETE_PRIVATE_ARCHIVE_WRITTEN" }
+                else { "EXACT_PUBLIC_CACHE_REPAIRED" }, "selection":report})))
+        }
         "create" => {
             let dir = Path::new(take(&mut options, "--wallet-dir")?);
             let keyring = Path::new(take(&mut options, "--keyring-dir")?);
@@ -1559,7 +1666,7 @@ pub fn main_entry() -> ExitCode {
     };
     if args.is_empty() || args.as_slice() == ["--help"] {
         println!(
-            "cec-wallet create --wallet-dir DIR --keyring-dir DIR --network-id HEX --profile-id HEX\ncec-wallet address|scan|status --config FILE [--offline-height N (scan/status only)]\ncec-wallet send --config FILE --request PRIVATE_JSON\ncec-wallet receive --config FILE --request PRIVATE_JSON --tx-id HEX\ncec-wallet retry|recover --config FILE --tx-id HEX\ncec-wallet resolve --config FILE\ncec-wallet export --config FILE --kind journal|seed --output NEW_AGE_FILE\ncec-wallet restore --kind journal|seed --wallet-dir NEW_DIR --keyring-dir DIR --archive AGE_FILE [--source-keyring DIR (seed only)]"
+            "cec-wallet create --wallet-dir DIR --keyring-dir DIR --network-id HEX --profile-id HEX\ncec-wallet address|scan|status --config FILE [--offline-height N (scan/status only)]\ncec-wallet send --config FILE --request PRIVATE_JSON\ncec-wallet receive --config FILE --request PRIVATE_JSON --tx-id HEX\ncec-wallet retry|recover --config FILE --tx-id HEX\ncec-wallet resolve --config FILE\ncec-wallet export --config FILE --kind journal|seed --output NEW_AGE_FILE\ncec-wallet restore --kind journal|seed --wallet-dir NEW_DIR --keyring-dir DIR --archive AGE_FILE [--source-keyring DIR (seed only)]\ncec-wallet runtime-start --config FILE --socket ABS [--migrate-legacy true] [--offline-height N]\ncec-wallet runtime-command --socket ABS --state PRIVATE_DIR --request PRIVATE_JSON|--query-retained PRIVATE_JSON --out NEW_PRIVATE_JSON\ncec-wallet runtime-export --config FILE --output NEW_PRIVATE_ARCHIVE\ncec-wallet runtime-restore --config FILE --archive EXACT_PRIVATE_ARCHIVE\ncec-wallet runtime-repair --config FILE --output FRESH_PUBLIC_CACHE_DIR"
         );
         crate::bench_events::finish(true);
         crate::bench_events::resource_usage();
@@ -1775,7 +1882,7 @@ mod tests {
         );
         let page = serde_json::to_vec(&json!({"checkpoints":[{"height":1,"block_json_b64":outer,"commit_json_b64":"e30="}],"next_height":2,"tip_height":1})).expect("PAGE_JSON");
         assert!(page.len() < MAX_RESPONSE);
-        assert_eq!(MAX_HISTORY_BYTES, 1024 * 1024 * 1024);
+        assert_eq!(MAX_NATIVE_HEIGHT, i64::MAX as u64);
         // The worst configured combined page remains finite after the outer
         // encoding and retains room for fixed JSON fields below HTTP's bound.
         let max_combined = 48 * 1024 * 1024usize - 64 * 1024;
@@ -1788,16 +1895,14 @@ mod tests {
         assert!(parse_options(&args).is_err());
         let args = ["create", "--seed", "forbidden"].map(str::to_owned);
         assert!(run(&args).is_err());
-        assert!(
-            serde_json::from_str::<LocalRequest>(
-                r#"{"address":"unused","amount":1,"seed":"forbidden"}"#
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_str::<LocalRequest>(r#"{"address":"unused","amount":1,"amount":2}"#)
-                .is_err()
-        );
+        assert!(serde_json::from_str::<LocalRequest>(
+            r#"{"address":"unused","amount":1,"seed":"forbidden"}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<LocalRequest>(
+            r#"{"address":"unused","amount":1,"amount":2}"#
+        )
+        .is_err());
         assert!(
             serde_json::from_str::<LocalRequest>(r#"{"address":"unused","amount":1.0}"#).is_err()
         );
@@ -1956,12 +2061,10 @@ mod tests {
                 >= busy[0]["finished_ns"].as_u64().unwrap()
         );
         assert!(timings.offset(CommandStage::SubmitRequestStarted).is_none());
-        assert!(
-            timings
-                .preparation()
-                .offset(crate::WalletStage::PrepareStarted)
-                .is_none()
-        );
+        assert!(timings
+            .preparation()
+            .offset(crate::WalletStage::PrepareStarted)
+            .is_none());
     }
 
     #[test]
@@ -2095,12 +2198,10 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, CliError::Api(Code::Unavailable)));
         assert_eq!(calls, 1);
-        assert!(
-            timings.public_json().unwrap()["history_read_retry"]["busy"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(timings.public_json().unwrap()["history_read_retry"]["busy"]
+            .as_array()
+            .unwrap()
+            .is_empty());
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut timings = retry_test_timings(deadline);
@@ -2113,12 +2214,10 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, CliError::Wallet(WalletError::Busy)));
         assert_eq!(calls, 1);
-        assert!(
-            timings.public_json().unwrap()["history_read_retry"]["busy"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(timings.public_json().unwrap()["history_read_retry"]["busy"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -2134,12 +2233,10 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, CliError::HistorySyncDeadline));
         assert_eq!(calls, 0);
-        assert!(
-            timings.public_json().unwrap()["history_read_retry"]["busy"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(timings.public_json().unwrap()["history_read_retry"]["busy"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -2156,12 +2253,10 @@ mod tests {
             assert!(matches!(error, CliError::Command), "{command}");
             let public = timings.public_json().unwrap();
             assert_eq!(public["schema"], "cec-wallet-command-timings-v2");
-            assert!(
-                public["history_read_retry"]["busy"]
-                    .as_array()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(public["history_read_retry"]["busy"]
+                .as_array()
+                .unwrap()
+                .is_empty());
             assert!(timings.offset(CommandStage::WalletOpenStarted).is_none());
         }
     }

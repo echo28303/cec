@@ -1,0 +1,1113 @@
+//! Maintained process/in-process admission for the same sole-writer Rust actor.
+//! Migration is explicit. An intact v2 restart restores its protected rooted
+//! public view without fetching or replaying all historical blocks.
+use crate::{
+    cli::{CacheLock, Config},
+    indexed_store::IndexedStore,
+    migration_v2::LockedLegacySource,
+    runtime_actor::{ActorReport, RuntimeActor},
+    runtime_backend::{BackendReport, RuntimeBackend, RuntimeBackendConfig},
+    runtime_history::{self, HistoryConfig},
+    secret_store,
+    wallet_store::{IntentState, WalletStore},
+    wallet_v2::WalletV2,
+};
+use cec_abci::{
+    genesis::ApplicationGenesis,
+    incremental::{self, VerifiedIncremental},
+    joint_head::{Context, OpenedJointHead},
+};
+use cec_crypto::{FullViewingKey, PaymentContext, RootMembership, SpendingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, OpenOptions},
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::{atomic::AtomicBool, Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+type Id = [u8; 32];
+const LEGACY: &[u8] = b"CEC-WALLET-HEAD-v1\n";
+const JOINT: &[u8] = b"CEC-WALLET-JOINT-HEAD-v2\n";
+const START_TIMEOUT: Duration = Duration::from_secs(1800);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RuntimeError {
+    #[error("INVALID_RUNTIME_CONFIGURATION")]
+    Configuration,
+    #[error("INVALID_RUNTIME_BOOTSTRAP")]
+    Bootstrap,
+    #[error("RUNTIME_MIGRATION_REQUIRED")]
+    MigrationRequired,
+    #[error("RUNTIME_WALLET_BUSY")]
+    Busy,
+    #[error("INVALID_RUNTIME_PRIVATE_STATE")]
+    PrivateState,
+    #[error("INVALID_RUNTIME_PUBLIC_HISTORY")]
+    History,
+    #[error("RUNTIME_PUBLIC_CACHE_REPAIR_REQUIRED")]
+    PublicCacheRepairRequired,
+    #[error("RUNTIME_START_DEADLINE_REACHED")]
+    Deadline,
+    #[error("RUNTIME_ADMISSION_FAILED")]
+    Admission,
+    #[error("RUNTIME_STOP_FAILED")]
+    Stop,
+}
+type Result<T> = std::result::Result<T, RuntimeError>;
+
+/// Local admission options do not grant automatic fee-paying recovery policy.
+#[derive(Clone, Copy, Default)]
+pub struct RuntimeOpenOptions {
+    pub migrate_legacy: bool,
+    /// Offline migration must still verify every signed height to this target.
+    pub offline_height: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TrustedInputs {
+    observer: PathBuf,
+    engine_genesis: PathBuf,
+    expected_engine: String,
+    expected_config: String,
+    profile: PathBuf,
+    profile_lock: PathBuf,
+    verification_key: PathBuf,
+    cargo_lock: PathBuf,
+}
+impl From<&Config> for TrustedInputs {
+    fn from(config: &Config) -> Self {
+        Self {
+            observer: config.native_observer.clone(),
+            engine_genesis: config.engine_genesis_file.clone(),
+            expected_engine: config.expected_engine_sha256.clone(),
+            expected_config: config.expected_config_hash.clone(),
+            profile: config.crypto_profile.clone(),
+            profile_lock: config.crypto_lock.clone(),
+            verification_key: config.verification_key.clone(),
+            cargo_lock: config.cargo_lock.clone(),
+        }
+    }
+}
+
+/// Reuses the actual validated immutable genesis/crypto object in one process.
+/// Sharing this object never shares keys, writer leases or mutable wallet state.
+#[derive(Clone)]
+pub struct RuntimeEnvironment {
+    genesis: Arc<ApplicationGenesis>,
+    inputs: TrustedInputs,
+    shared_proof_pool: Option<Arc<rayon::ThreadPool>>,
+}
+impl RuntimeEnvironment {
+    pub fn load(configuration: &Path) -> Result<Self> {
+        Self::load_until(configuration, Instant::now() + START_TIMEOUT)
+    }
+    /// Uses one admission deadline through native bootstrap. Finite profile and
+    /// crypto calls check it before/after; outer supervision bounds that quantum.
+    pub fn load_until(configuration: &Path, deadline: Instant) -> Result<Self> {
+        let deadline = deadline.min(Instant::now() + START_TIMEOUT);
+        check_deadline(deadline)?;
+        let config = Config::read(configuration).map_err(|_| RuntimeError::Configuration)?;
+        let genesis = config
+            .bootstrap_with_cancel(Arc::new(AtomicBool::new(false)), deadline)
+            .map_err(|_| RuntimeError::Bootstrap)?;
+        check_deadline(deadline)?;
+        Ok(Self {
+            genesis: Arc::new(genesis),
+            inputs: TrustedInputs::from(&config),
+            shared_proof_pool: None,
+        })
+    }
+    /// Explicit bounded computation sharing for multiple in-process wallets.
+    /// The default remains each wallet's configured proof_threads. A shared
+    /// pool changes resource opportunity only; every wallet retains its own
+    /// original keys, sole writer, durable intent and result revalidation.
+    pub fn with_shared_proof_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Result<Self> {
+        if !(1..=4).contains(&pool.current_num_threads()) {
+            return Err(RuntimeError::Configuration);
+        }
+        self.shared_proof_pool = Some(pool);
+        Ok(self)
+    }
+    pub fn start(
+        &self,
+        configuration: &Path,
+        socket: &Path,
+        options: RuntimeOpenOptions,
+    ) -> Result<RuntimeHandle> {
+        self.start_until(
+            configuration,
+            socket,
+            options,
+            Instant::now() + START_TIMEOUT,
+        )
+    }
+    pub fn start_until(
+        &self,
+        configuration: &Path,
+        socket: &Path,
+        options: RuntimeOpenOptions,
+        deadline: Instant,
+    ) -> Result<RuntimeHandle> {
+        let deadline = deadline.min(Instant::now() + START_TIMEOUT);
+        check_deadline(deadline)?;
+        let config = self.configuration(configuration)?;
+        if !socket.is_absolute()
+            || options
+                .offline_height
+                .is_some_and(|height| height > i64::MAX as u64)
+        {
+            return Err(RuntimeError::Configuration);
+        }
+        owner_directory(socket.parent().ok_or(RuntimeError::Configuration)?)?;
+        owner_directory(&config.wallet_dir)?;
+        owner_directory(&config.keyring_dir)?;
+        let objects = config.wallet_dir.join("indexed-objects-v2");
+        let object_files = objects.join("objects");
+        let public_pages = public_pages(&config);
+        let selected = selected_format(&config.keyring_dir)?;
+        if selected == SelectedFormat::Legacy && !options.migrate_legacy {
+            return Err(RuntimeError::MigrationRequired);
+        }
+        if selected == SelectedFormat::Joint && options.offline_height.is_some() {
+            // An intact warm admission restores its actual selected public root;
+            // callers may not substitute an arbitrary historical target.
+            return Err(RuntimeError::Configuration);
+        }
+        ensure_private_directory(&objects)?;
+        ensure_private_directory(&object_files)?;
+        ensure_private_directory(&public_pages)?;
+        ensure_private_directory(&config.history_cache)?;
+        check_cache_separation(&config)?;
+        check_public_separation(&config, &objects, &public_pages)?;
+        let context = self.context();
+        let (wallet, view) = match selected {
+            SelectedFormat::Joint => {
+                let id = wallet_identity(&config.keyring_dir)?;
+                let head = OpenedJointHead::open(&config.keyring_dir, &object_files, context, id)
+                    .map_err(head_error)?;
+                let store = WalletStore::open_joint(&objects, head).map_err(wallet_error)?;
+                let view = VerifiedIncremental::restore(
+                    &self.genesis,
+                    store.joint_head().map_err(wallet_error)?,
+                    &public_pages,
+                )
+                .map_err(|_| RuntimeError::PublicCacheRepairRequired)?;
+                (WalletV2::from_store(store), view)
+            }
+            SelectedFormat::Legacy => {
+                let mut locked = LockedLegacySource::open(&config.wallet_dir, &config.keyring_dir)
+                    .map_err(wallet_error)?;
+                let id = locked.prepare_wallet_identity().map_err(wallet_error)?;
+                let source = locked.release().map_err(wallet_error)?;
+                let floor = source
+                    .disk_data()
+                    .observed
+                    .as_ref()
+                    .map_or(0, |floor| floor.height);
+                let head = OpenedJointHead::open_for_migration(
+                    &config.keyring_dir,
+                    &object_files,
+                    context,
+                    id,
+                    source.expected_anchor_sha(),
+                )
+                .map_err(head_error)?;
+                let cancel = Arc::new(AtomicBool::new(false));
+                let history_config = HistoryConfig {
+                    address: config.api_address,
+                    cache: config.history_cache.clone(),
+                    request_timeout: Duration::from_secs(30),
+                };
+                // This is the explicit cold migration oracle. The final
+                // download result retains its cache lease through verification.
+                let (target, downloaded, offline_cache) = if let Some(target) =
+                    options.offline_height
+                {
+                    let lease = CacheLock::open(&config).map_err(|_| RuntimeError::History)?;
+                    (target, None, Some(lease))
+                } else {
+                    let mut after = 0;
+                    let mut captured_target = None;
+                    loop {
+                        check_deadline(deadline)?;
+                        let result = runtime_history::download_suffix(
+                            &history_config,
+                            after,
+                            runtime_history::MAX_TURN,
+                            cancel.clone(),
+                            deadline,
+                        )
+                        .map_err(|_| RuntimeError::History)?;
+                        let wanted = *captured_target.get_or_insert(result.observed_tip.max(floor));
+                        if result.target_height < after || result.observed_tip < floor {
+                            return Err(RuntimeError::History);
+                        }
+                        after = result.target_height;
+                        if after >= wanted {
+                            break (wanted, Some(result), None);
+                        }
+                        drop(result);
+                    }
+                };
+                if target < floor {
+                    return Err(RuntimeError::History);
+                }
+                let completed = incremental::bootstrap_with_cancel(
+                    &self.genesis,
+                    &head,
+                    &public_pages,
+                    &config.native_observer,
+                    &config.engine_genesis_file,
+                    &config.history_cache,
+                    target,
+                    cancel,
+                    deadline,
+                )
+                .map_err(|_| RuntimeError::History)?;
+                drop(downloaded);
+                drop(offline_cache);
+                let engine = IndexedStore::stage_joint_migration(
+                    &objects,
+                    head,
+                    source.original_ciphertext(),
+                )
+                .map_err(wallet_error)?;
+                let result = WalletV2::migrate(
+                    source,
+                    engine,
+                    &self.genesis.crypto(),
+                    &self.genesis,
+                    completed,
+                    &public_pages,
+                )
+                .map_err(wallet_error)?;
+                check_deadline(deadline)?;
+                result
+            }
+        };
+        check_deadline(deadline)?;
+        let proof_pool = if let Some(pool) = &self.shared_proof_pool {
+            pool.clone()
+        } else {
+            Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(config.proof_threads)
+                    .build()
+                    .map_err(|_| RuntimeError::Admission)?,
+            )
+        };
+        let report = Arc::new(Mutex::new(None));
+        let mut backend = RuntimeBackend::new(
+            wallet,
+            view,
+            RuntimeBackendConfig {
+                endpoints: vec![config.api_address],
+                rpc_timeout: Duration::from_secs(30),
+                job_timeout: Duration::from_secs(1800),
+                max_response: 64 * 1024 * 1024,
+                max_sync_blocks: runtime_history::MAX_TURN,
+                genesis: self.genesis.clone(),
+                observer: config.native_observer,
+                engine_genesis: config.engine_genesis_file,
+                block_cache: config.history_cache,
+                public_pages,
+            },
+            self.genesis.crypto(),
+        )
+        .map_err(|_| RuntimeError::Admission)?;
+        backend.set_proof_pool(proof_pool);
+        backend.set_report_sink(report.clone());
+        check_deadline(deadline)?;
+        let actor = RuntimeActor::start(socket, backend).map_err(|_| RuntimeError::Admission)?;
+        if check_deadline(deadline).is_err() {
+            actor.shutdown().map_err(|_| RuntimeError::Stop)?;
+            return Err(RuntimeError::Deadline);
+        }
+        Ok(RuntimeHandle {
+            actor: Some(actor),
+            report,
+        })
+    }
+
+    /// Restore an exact private archive using the independently retained
+    /// current keyring. The destination object directory must be fresh. This
+    /// never recreates a key, rewinds the head or uses public history as a
+    /// substitute for private reservations.
+    pub fn restore_archive(
+        &self,
+        configuration: &Path,
+        archive: &Path,
+        deadline: Instant,
+    ) -> Result<RuntimeMaintenanceReport> {
+        let deadline = deadline.min(Instant::now() + START_TIMEOUT);
+        check_deadline(deadline)?;
+        let config = self.configuration(configuration)?;
+        owner_directory(&config.wallet_dir)?;
+        owner_directory(&config.keyring_dir)?;
+        if !archive.is_absolute() || selected_format(&config.keyring_dir)? != SelectedFormat::Joint
+        {
+            return Err(RuntimeError::Configuration);
+        }
+        let id = wallet_identity(&config.keyring_dir)?;
+        let objects = config.wallet_dir.join("indexed-objects-v2");
+        // restore_joint validates exact archive/current-head agreement before
+        // creating this new directory, then rechecks through the writer handoff.
+        let store = IndexedStore::restore_joint_with_control(
+            &objects,
+            &config.keyring_dir,
+            archive,
+            self.context(),
+            id,
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        )
+        .map_err(wallet_error)?;
+        check_deadline(deadline)?;
+        let head = store.joint_head().map_err(wallet_error)?;
+        let height = head.replay_height().map_err(head_error)?;
+        let generation = head.generation().map_err(head_error)?;
+        let public = public_pages(&config);
+        let verified = VerifiedIncremental::restore(&self.genesis, head, &public).is_ok();
+        check_deadline(deadline)?;
+        Ok(RuntimeMaintenanceReport {
+            private_generation: generation,
+            verified_height: height,
+            public_cache: if verified {
+                PublicCacheState::Verified
+            } else {
+                PublicCacheState::RepairRequired
+            },
+        })
+    }
+
+    /// Explicit offline owner inspection. The runtime must have stopped: this
+    /// takes its original writer lock and restores the actual protected view.
+    /// Returned hashes/counts are bounded private DATA, never spend authority,
+    /// and refer to the selected verified height rather than an unsigned tip.
+    pub fn inspect_command(
+        &self,
+        configuration: &Path,
+        local_id: [u8; 16],
+        deadline: Instant,
+    ) -> Result<CommandInspection> {
+        let deadline = deadline.min(Instant::now() + START_TIMEOUT);
+        check_deadline(deadline)?;
+        let config = self.configuration(configuration)?;
+        owner_directory(&config.wallet_dir)?;
+        owner_directory(&config.keyring_dir)?;
+        check_cache_separation(&config)?;
+        if selected_format(&config.keyring_dir)? != SelectedFormat::Joint {
+            return Err(RuntimeError::PrivateState);
+        }
+        let id = wallet_identity(&config.keyring_dir)?;
+        let objects = config.wallet_dir.join("indexed-objects-v2");
+        let public = public_pages(&config);
+        check_public_separation(&config, &objects, &public)?;
+        let head = OpenedJointHead::open(
+            &config.keyring_dir,
+            &objects.join("objects"),
+            self.context(),
+            id,
+        )
+        .map_err(head_error)?;
+        let mut store = WalletStore::open_joint(&objects, head).map_err(wallet_error)?;
+        let mut view = VerifiedIncremental::restore(
+            &self.genesis,
+            store.joint_head().map_err(wallet_error)?,
+            &public,
+        )
+        .map_err(|_| RuntimeError::PublicCacheRepairRequired)?;
+        let metadata = store.metadata().map_err(wallet_error)?.clone();
+        let binding = metadata
+            .binding
+            .as_ref()
+            .ok_or(RuntimeError::PrivateState)?;
+        let private = metadata
+            .private_floor
+            .as_ref()
+            .ok_or(RuntimeError::PrivateState)?;
+        if metadata.seed_only_guard
+            || metadata.contradiction_guard
+            || metadata.network != view.context().network
+            || metadata.profile != view.context().profile
+            || binding.config != view.context().config
+            || binding.genesis != view.genesis_hash()
+            || binding.fee != view.network_descriptor().fee()
+            || metadata.recovery_v2 != view.network_descriptor().recovery_v2_enabled()
+            || private.height != view.height()
+            || private.state_hash != view.state_hash()
+            || metadata.observed_floor.as_ref() != metadata.private_floor.as_ref()
+        {
+            return Err(RuntimeError::PrivateState);
+        }
+        let expanded = inspection_hash(
+            b"CEC-WALLET-RUNTIME-COMMAND-v1\0",
+            &[&metadata.network, &metadata.profile, &id, &local_id],
+        );
+        let receiver = store.receiver_assignment(&expanded).map_err(wallet_error)?;
+        let intent_state = store.intent_state(&expanded).map_err(wallet_error)?;
+        let mut result = CommandInspection {
+            schema: "cec-wallet-command-inspection-v1",
+            command_id: hex::encode(local_id),
+            kind: "receive".to_string(),
+            coherent: true,
+            generation: store.generation(),
+            verified_height: view.height(),
+            private_scan_height: private.height,
+            transaction_id_hex: None,
+            payload_sha256: String::new(),
+            outbox_sha256: None,
+            owned_input_count: 0,
+            reservation_owned_count: 0,
+            authenticated_spent_count: 0,
+            internal_counter_digest: hex::encode(inspection_hash(
+                b"CEC-WALLET-INTERNAL-COUNTER-v1\0",
+                &[&metadata.next_change],
+            )),
+            external_counter_digest: hex::encode(inspection_hash(
+                b"CEC-WALLET-EXTERNAL-COUNTER-v1\0",
+                &[&metadata.next_receiver],
+            )),
+            receive_assignment_digest: None,
+        };
+        match (receiver, intent_state) {
+            (Some(used), None) => {
+                result.payload_sha256 = hex::encode(inspection_hash(
+                    b"CEC-WALLET-RECEIVE-INSPECTION-v1\0",
+                    &[&metadata.network, &metadata.profile, &id, &local_id],
+                ));
+                result.receive_assignment_digest = Some(hex::encode(inspection_hash(
+                    b"CEC-WALLET-RECEIVE-ASSIGNMENT-v1\0",
+                    &[&expanded, &used],
+                )));
+            }
+            (None, Some(IntentState::Proved { tx })) => {
+                let mut key = b"command/".to_vec();
+                key.extend_from_slice(&expanded);
+                let raw = store
+                    .runtime_record(&key)
+                    .map_err(wallet_error)?
+                    .ok_or(RuntimeError::PrivateState)?;
+                let row: InspectionCommandRow =
+                    serde_json::from_slice(&raw).map_err(|_| RuntimeError::PrivateState)?;
+                let association = zeroize::Zeroizing::new(
+                    serde_json::to_vec(&row.association).map_err(|_| RuntimeError::PrivateState)?,
+                );
+                if row.association.schema != "cec-wallet-runtime-backend-v1"
+                    || row.association.local_id != local_id
+                    || !matches!(
+                        row.association.kind.as_str(),
+                        "prepare" | "send" | "recover"
+                    )
+                    || row.intent != expanded
+                    || row.tx != Some(tx)
+                    || row.payload_hash
+                        != inspection_hash(b"CEC-WALLET-RUNTIME-ASSOCIATION-v1\0", &[&association])
+                {
+                    return Err(RuntimeError::PrivateState);
+                }
+                let intent = store.intent_data(&expanded).map_err(wallet_error)?;
+                let operation = store
+                    .operation(&tx)
+                    .map_err(wallet_error)?
+                    .ok_or(RuntimeError::PrivateState)?;
+                if operation.owned_real_inputs != intent.inputs
+                    || operation.original != intent.original
+                    || operation.original != row.association.original
+                {
+                    return Err(RuntimeError::PrivateState);
+                }
+                let mut bytes =
+                    zeroize::Zeroizing::new(Vec::with_capacity(cec_crypto::PAYMENT_BYTES));
+                store
+                    .stream_blob(&operation.bytes, &mut *bytes)
+                    .map_err(wallet_error)?;
+                let context = PaymentContext {
+                    network_id: metadata.network,
+                    config_hash: binding.config,
+                    profile_id: metadata.profile,
+                    fee: binding.fee,
+                };
+                let anchor = cec_crypto::unverified_anchor_hint(&bytes, &context)
+                    .map_err(|_| RuntimeError::PrivateState)?
+                    .root();
+                let present = view
+                    .accepted_root(&anchor)
+                    .map_err(|_| RuntimeError::History)?;
+                let payment = self
+                    .genesis
+                    .crypto()
+                    .verify_payment(
+                        &bytes,
+                        &context,
+                        &InspectionRoot {
+                            root: anchor,
+                            present,
+                        },
+                    )
+                    .map_err(|_| RuntimeError::PrivateState)?;
+                if *payment.tx_id() != tx
+                    || *payment.nullifiers() != operation.candidate_scope
+                    || (payment.kind() == cec_crypto::PaymentKind::Recovery)
+                        != operation.original.is_some()
+                {
+                    return Err(RuntimeError::PrivateState);
+                }
+                let seed = store.seed_copy().map_err(wallet_error)?;
+                let spending =
+                    SpendingKey::from_zip32_seed(seed.as_ref(), 1, zip32::AccountId::ZERO)
+                        .map_err(|_| RuntimeError::PrivateState)?;
+                let fvk = FullViewingKey::from(&spending);
+                for nf in &operation.owned_real_inputs {
+                    check_deadline(deadline)?;
+                    let note = store
+                        .note_data(nf)
+                        .map_err(wallet_error)?
+                        .ok_or(RuntimeError::PrivateState)?;
+                    let reconstructed =
+                        crate::wallet_v2::reconstruct(&note, &fvk).map_err(wallet_error)?;
+                    let position = note.position.ok_or(RuntimeError::PrivateState)?;
+                    if note.nullifier != *nf
+                        || reconstructed.value().inner() == 0
+                        || view
+                            .commitment(position)
+                            .map_err(|_| RuntimeError::History)?
+                            != note.commitment
+                    {
+                        return Err(RuntimeError::PrivateState);
+                    }
+                    result.owned_input_count += 1;
+                    if view.spend(nf).map_err(|_| RuntimeError::History)?.is_some() {
+                        result.authenticated_spent_count += 1;
+                    }
+                    if store
+                        .lock_data(nf)
+                        .map_err(wallet_error)?
+                        .is_some_and(|lock| {
+                            lock.original == operation.original.unwrap_or(tx)
+                                && lock.current_child == operation.original.map(|_| tx)
+                        })
+                    {
+                        result.reservation_owned_count += 1;
+                    }
+                }
+                result.kind = row.association.kind;
+                result.payload_sha256 = hex::encode(row.payload_hash);
+                result.transaction_id_hex = Some(hex::encode(tx));
+                result.outbox_sha256 = Some(hex::encode(Sha256::digest(&*bytes)));
+            }
+            _ => return Err(RuntimeError::PrivateState),
+        }
+        check_deadline(deadline)?;
+        store
+            .check_joint_selection(view.selection_hash())
+            .map_err(wallet_error)?;
+        Ok(result)
+    }
+
+    /// Complete an offline export under the same original writer after the
+    /// actor has stopped. This also permits preserving authoritative private
+    /// history while reconstructible public cache awaits explicit repair.
+    pub fn export_archive(
+        &self,
+        configuration: &Path,
+        destination: &Path,
+        deadline: Instant,
+    ) -> Result<RuntimeMaintenanceReport> {
+        let deadline = deadline.min(Instant::now() + START_TIMEOUT);
+        check_deadline(deadline)?;
+        let config = self.configuration(configuration)?;
+        owner_directory(&config.wallet_dir)?;
+        owner_directory(&config.keyring_dir)?;
+        if !destination.is_absolute()
+            || selected_format(&config.keyring_dir)? != SelectedFormat::Joint
+        {
+            return Err(RuntimeError::Configuration);
+        }
+        let root = config.wallet_dir.join("indexed-objects-v2");
+        owner_directory(&root)?;
+        let id = wallet_identity(&config.keyring_dir)?;
+        let head = OpenedJointHead::open(
+            &config.keyring_dir,
+            &root.join("objects"),
+            self.context(),
+            id,
+        )
+        .map_err(head_error)?;
+        let height = head.replay_height().map_err(head_error)?;
+        let generation = head.generation().map_err(head_error)?;
+        let mut store = WalletStore::open_joint(&root, head).map_err(wallet_error)?;
+        let capture = store.prepare_export().map_err(wallet_error)?;
+        let report = capture
+            .write_to(destination, Arc::new(AtomicBool::new(false)), deadline)
+            .map_err(wallet_error)?;
+        if report.generation != generation || store.generation() != generation {
+            return Err(RuntimeError::PrivateState);
+        }
+        check_deadline(deadline)?;
+        Ok(RuntimeMaintenanceReport {
+            private_generation: generation,
+            verified_height: height,
+            public_cache: PublicCacheState::NotChecked,
+        })
+    }
+
+    /// Rebuild reconstructible public cache into a fresh directory by genuine
+    /// full native/common replay to the EXACT protected height. It leaves the
+    /// selected private generation unchanged. Set public_pages_v2 to this path
+    /// in the private configuration before the next admission.
+    pub fn repair_cache(
+        &self,
+        configuration: &Path,
+        destination: &Path,
+        deadline: Instant,
+    ) -> Result<RuntimeMaintenanceReport> {
+        let deadline = deadline.min(Instant::now() + START_TIMEOUT);
+        check_deadline(deadline)?;
+        let config = self.configuration(configuration)?;
+        owner_directory(&config.wallet_dir)?;
+        owner_directory(&config.keyring_dir)?;
+        check_cache_separation(&config)?;
+        if !destination.is_absolute()
+            || selected_format(&config.keyring_dir)? != SelectedFormat::Joint
+        {
+            return Err(RuntimeError::Configuration);
+        }
+        // Cache repair cannot overwrite a wallet, keyring or history cache.
+        let objects = config.wallet_dir.join("indexed-objects-v2");
+        owner_directory(&objects)?;
+        let object_files = objects.join("objects");
+        owner_directory(&object_files)?;
+        ensure_private_directory(&config.history_cache)?;
+        ensure_private_directory(destination)?;
+        check_public_separation(&config, &objects, destination)?;
+        let id = wallet_identity(&config.keyring_dir)?;
+        let head = OpenedJointHead::open(&config.keyring_dir, &object_files, self.context(), id)
+            .map_err(head_error)?;
+        let _cache = CacheLock::open(&config).map_err(|_| RuntimeError::History)?;
+        let generation = head.generation().map_err(head_error)?;
+        let height = head.replay_height().map_err(head_error)?;
+        let repaired = incremental::repair_with_cancel(
+            &self.genesis,
+            &head,
+            destination,
+            &config.native_observer,
+            &config.engine_genesis_file,
+            &config.history_cache,
+            height,
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        )
+        .map_err(|_| RuntimeError::History)?;
+        let view = repaired.into_view();
+        if view.height() != height || head.generation().map_err(head_error)? != generation {
+            return Err(RuntimeError::PrivateState);
+        }
+        check_deadline(deadline)?;
+        Ok(RuntimeMaintenanceReport {
+            private_generation: generation,
+            verified_height: height,
+            public_cache: PublicCacheState::Verified,
+        })
+    }
+    fn configuration(&self, path: &Path) -> Result<Config> {
+        let config = Config::read(path).map_err(|_| RuntimeError::Configuration)?;
+        if TrustedInputs::from(&config) != self.inputs {
+            return Err(RuntimeError::Configuration);
+        }
+        Ok(config)
+    }
+    fn context(&self) -> Context {
+        let ledger = self.genesis.ledger();
+        Context {
+            network: ledger.context().network,
+            config: ledger.context().config,
+            genesis: ledger.genesis_hash(),
+            profile: ledger.context().profile,
+        }
+    }
+}
+
+/// All adapters use this same actor. Dropping the handle requests durable
+/// cancellation and joins owned workers; it never unlocks uncertain inputs.
+pub struct RuntimeHandle {
+    actor: Option<RuntimeActor>,
+    report: Arc<Mutex<Option<BackendReport>>>,
+}
+#[derive(Clone, Copy, Default, Serialize)]
+pub struct RuntimeReport {
+    pub proof_jobs_started: u64,
+    pub network_jobs_started: u64,
+    pub proof_max_concurrency: usize,
+    pub network_max_concurrency: usize,
+    pub stale_results_retained: u64,
+    pub deferred_results_retained: u64,
+    pub worker_failures: u64,
+    pub queue_deferrals: u64,
+}
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PublicCacheState {
+    Verified,
+    RepairRequired,
+    NotChecked,
+}
+#[derive(Clone, Copy, Serialize)]
+pub struct RuntimeMaintenanceReport {
+    pub private_generation: u64,
+    pub verified_height: u64,
+    pub public_cache: PublicCacheState,
+}
+
+/// Bounded private inspection output. Keep it in owner-only evidence files.
+#[derive(Serialize)]
+pub struct CommandInspection {
+    pub schema: &'static str,
+    pub command_id: String,
+    pub kind: String,
+    pub coherent: bool,
+    pub generation: u64,
+    pub verified_height: u64,
+    pub private_scan_height: u64,
+    pub transaction_id_hex: Option<String>,
+    pub payload_sha256: String,
+    pub outbox_sha256: Option<String>,
+    pub owned_input_count: u16,
+    pub reservation_owned_count: u16,
+    pub authenticated_spent_count: u16,
+    pub internal_counter_digest: String,
+    pub external_counter_digest: String,
+    pub receive_assignment_digest: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectionAssociation {
+    schema: String,
+    local_id: [u8; 16],
+    kind: String,
+    address: Option<String>,
+    amount: Option<u64>,
+    original: Option<Id>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct InspectionCommandRow {
+    association: InspectionAssociation,
+    payload_hash: Id,
+    intent: Id,
+    stage: String,
+    released: bool,
+    tx: Option<Id>,
+    generation: u64,
+    failures: u8,
+    retry_after_ms: u64,
+    #[serde(default)]
+    retry_epoch: Id,
+    fee_reserved: u64,
+    charged: bool,
+    #[serde(default)]
+    capacity_deferred: bool,
+}
+struct InspectionRoot {
+    root: Id,
+    present: bool,
+}
+impl RootMembership for InspectionRoot {
+    fn contains_root(&self, root: &Id) -> bool {
+        self.present && self.root == *root
+    }
+}
+fn inspection_hash(domain: &[u8], parts: &[&[u8]]) -> Id {
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    for part in parts {
+        hash.update(part);
+    }
+    hash.finalize().into()
+}
+impl RuntimeHandle {
+    /// Bounded owner-local work DATA. Never waits on the actor and exposes no
+    /// seed, amount, recipient, or replay/spending capability.
+    pub fn report_snapshot(&self) -> Option<serde_json::Value> {
+        self.report
+            .try_lock()
+            .ok()?
+            .as_ref()
+            .map(BackendReport::as_json)
+    }
+    pub fn start(configuration: &Path, socket: &Path, options: RuntimeOpenOptions) -> Result<Self> {
+        Self::start_until(
+            configuration,
+            socket,
+            options,
+            Instant::now() + START_TIMEOUT,
+        )
+    }
+    pub fn start_until(
+        configuration: &Path,
+        socket: &Path,
+        options: RuntimeOpenOptions,
+        deadline: Instant,
+    ) -> Result<Self> {
+        RuntimeEnvironment::load_until(configuration, deadline)?.start_until(
+            configuration,
+            socket,
+            options,
+            deadline,
+        )
+    }
+    pub fn join(mut self) -> Result<RuntimeReport> {
+        let report = self
+            .actor
+            .take()
+            .ok_or(RuntimeError::Stop)?
+            .join()
+            .map_err(|_| RuntimeError::Stop)?;
+        finish(report)
+    }
+    pub fn shutdown(mut self) -> Result<RuntimeReport> {
+        let report = self
+            .actor
+            .take()
+            .ok_or(RuntimeError::Stop)?
+            .shutdown()
+            .map_err(|_| RuntimeError::Stop)?;
+        finish(report)
+    }
+}
+fn finish(report: ActorReport) -> Result<RuntimeReport> {
+    report.result.map_err(|_| RuntimeError::Stop)?;
+    let stats = report.stats;
+    Ok(RuntimeReport {
+        proof_jobs_started: stats.proof_jobs_started,
+        network_jobs_started: stats.network_jobs_started,
+        proof_max_concurrency: stats.proof_max_concurrency,
+        network_max_concurrency: stats.network_max_concurrency,
+        stale_results_retained: stats.stale_results_retained,
+        deferred_results_retained: stats.deferred_results_retained,
+        worker_failures: stats.worker_failures,
+        queue_deferrals: stats.queue_deferrals,
+    })
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectedFormat {
+    Legacy,
+    Joint,
+}
+fn owner_directory(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| RuntimeError::PrivateState)?;
+    if !metadata.is_dir()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(RuntimeError::PrivateState);
+    }
+    Ok(())
+}
+fn ensure_private_directory(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => owner_directory(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            owner_directory(path.parent().ok_or(RuntimeError::PrivateState)?)?;
+            secret_store::create_private_dir(path).map_err(wallet_error)
+        }
+        Err(_) => Err(RuntimeError::PrivateState),
+    }
+}
+fn owner_bytes(path: &Path, max: usize) -> Result<Vec<u8>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| RuntimeError::PrivateState)?;
+    let metadata = file.metadata().map_err(|_| RuntimeError::PrivateState)?;
+    if !metadata.is_file()
+        || metadata.mode() & 0o777 != 0o600
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.len() > max as u64
+    {
+        return Err(RuntimeError::PrivateState);
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take((max + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| RuntimeError::PrivateState)?;
+    if bytes.len() > max {
+        return Err(RuntimeError::PrivateState);
+    }
+    Ok(bytes)
+}
+fn selected_format(keyring: &Path) -> Result<SelectedFormat> {
+    let bytes = owner_bytes(&keyring.join("current-head"), 4096)?;
+    if bytes.starts_with(LEGACY) {
+        Ok(SelectedFormat::Legacy)
+    } else if bytes.starts_with(JOINT) {
+        Ok(SelectedFormat::Joint)
+    } else {
+        Err(RuntimeError::PrivateState)
+    }
+}
+fn wallet_identity(keyring: &Path) -> Result<Id> {
+    owner_bytes(&keyring.join("llwr-wallet-id"), 32)?
+        .try_into()
+        .map_err(|_| RuntimeError::PrivateState)
+}
+fn check_cache_separation(config: &Config) -> Result<()> {
+    let cache = config
+        .history_cache
+        .canonicalize()
+        .map_err(|_| RuntimeError::PrivateState)?;
+    for private in [&config.wallet_dir, &config.keyring_dir] {
+        let private = private
+            .canonicalize()
+            .map_err(|_| RuntimeError::PrivateState)?;
+        if cache.starts_with(&private) || private.starts_with(&cache) {
+            return Err(RuntimeError::Configuration);
+        }
+    }
+    Ok(())
+}
+fn public_pages(config: &Config) -> PathBuf {
+    config
+        .public_pages_v2
+        .clone()
+        .unwrap_or_else(|| config.wallet_dir.join("public-pages-v2"))
+}
+fn check_public_separation(config: &Config, objects: &Path, public: &Path) -> Result<()> {
+    let public = public
+        .canonicalize()
+        .map_err(|_| RuntimeError::PrivateState)?;
+    for path in [
+        objects,
+        config.keyring_dir.as_path(),
+        config.history_cache.as_path(),
+    ] {
+        let path = path
+            .canonicalize()
+            .map_err(|_| RuntimeError::PrivateState)?;
+        if public.starts_with(&path) || path.starts_with(&public) {
+            return Err(RuntimeError::Configuration);
+        }
+    }
+    if public
+        == config
+            .wallet_dir
+            .canonicalize()
+            .map_err(|_| RuntimeError::PrivateState)?
+    {
+        return Err(RuntimeError::Configuration);
+    }
+    Ok(())
+}
+fn check_deadline(deadline: Instant) -> Result<()> {
+    if Instant::now() >= deadline {
+        Err(RuntimeError::Deadline)
+    } else {
+        Ok(())
+    }
+}
+fn wallet_error(error: crate::WalletError) -> RuntimeError {
+    match error {
+        crate::WalletError::Busy => RuntimeError::Busy,
+        _ => RuntimeError::PrivateState,
+    }
+}
+fn head_error(error: cec_abci::joint_head::Error) -> RuntimeError {
+    match error {
+        cec_abci::joint_head::Error::Busy => RuntimeError::Busy,
+        _ => RuntimeError::PrivateState,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand_core::RngCore;
+    use std::os::unix::fs::DirBuilderExt;
+
+    fn fixture_root() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "cec-llwr-admission-{}-{}",
+            std::process::id(),
+            rand_core::OsRng.next_u64()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn expired_admission_refuses_before_config_or_native_io() {
+        let result = RuntimeEnvironment::load_until(
+            Path::new("/nonexistent/owner-private-runtime-config"),
+            Instant::now(),
+        );
+        assert!(matches!(result, Err(RuntimeError::Deadline)));
+        assert_eq!(
+            RuntimeError::Deadline.to_string(),
+            "RUNTIME_START_DEADLINE_REACHED"
+        );
+    }
+
+    #[test]
+    fn private_fifo_and_symlink_refuse_without_waiting_for_a_writer() {
+        use std::ffi::CString;
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let root = fixture_root();
+        let fifo = root.join("owner-pipe");
+        let encoded = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(encoded.as_ptr(), 0o600) }, 0);
+        let start = Instant::now();
+        assert!(matches!(
+            owner_bytes(&fifo, 4096),
+            Err(RuntimeError::PrivateState)
+        ));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let regular = root.join("owner-file");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&regular)
+            .unwrap();
+        file.sync_all().unwrap();
+        symlink(&regular, root.join("alias")).unwrap();
+        assert!(matches!(
+            owner_bytes(&root.join("alias"), 4096),
+            Err(RuntimeError::PrivateState)
+        ));
+    }
+
+    #[test]
+    fn private_counter_identity_never_accepts_oversize_or_missing_head() {
+        let root = fixture_root();
+        assert!(matches!(
+            selected_format(&root),
+            Err(RuntimeError::PrivateState)
+        ));
+        let path = root.join("llwr-wallet-id");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        file.set_len(33).unwrap();
+        file.sync_all().unwrap();
+        assert!(matches!(
+            wallet_identity(&root),
+            Err(RuntimeError::PrivateState)
+        ));
+        assert_eq!(fs::metadata(&path).unwrap().len(), 33);
+        assert!(matches!(
+            selected_format(&root),
+            Err(RuntimeError::PrivateState)
+        ));
+    }
+}

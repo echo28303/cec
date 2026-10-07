@@ -1,0 +1,4230 @@
+//! Unactivated LLWR encrypted indexed-store prototype.
+//!
+//! This module deliberately has no integration with `Wallet` or `VerifiedReplay`.
+//! The generic API accepts private keys only; it cannot install replay authority.
+//! All objects and index separators are age ciphertext. Protected independent
+//! heads select immutable generations; old selected objects are never replaced.
+use crate::{Result, WalletError};
+use age::{secrecy::ExposeSecret, x25519};
+use cec_abci::{
+    incremental::CompletedReplay,
+    joint_head::{Context as JointContext, OpenedJointHead, RootedPrivateSelection},
+};
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Instant,
+};
+use zeroize::Zeroizing;
+
+const SCHEMA: &str = "cec-wallet-store-v2-prototype-1";
+const HEAD: &[u8] = b"CEC-WALLET-INDEXED-HEAD-v2\n";
+const EXPORT: &[u8] = b"CEC-WALLET-INDEXED-EXPORT-v2\n";
+const JOINT_EXPORT: &[u8] = b"CEC-WALLET-JOINT-EXPORT-v2\n";
+const MAX_LEGACY_CIPHER: u64 = 65 * 1024 * 1024;
+const FANOUT: usize = 32;
+const MAX_OBJECT: usize = 2 * 1024 * 1024;
+const MAX_CIPHER: usize = MAX_OBJECT + 64 * 1024;
+pub const MAX_VALUE: usize = 256 * 1024;
+pub const MAX_METADATA: usize = 64 * 1024;
+pub const MAX_KEY: usize = 128;
+pub const MAX_PAGE_ROWS: usize = 128;
+pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DEPTH: usize = 32;
+const MAX_JOB_BYTES: usize = 128 * 1024;
+const MAX_ACTIVE_JOBS: usize = 3;
+const JOB_SCHEMA: &str = "cec-wallet-export-job-data-v1";
+const RESTORE_STAGE: &str = ".llwr-restore-stage-v1.age";
+const MAINTENANCE_QUANTUM: usize = 64 * 1024;
+const MAINTENANCE_OVERHEAD: u64 = 64 * 1024;
+const CURRENT_INDEX_PREFIX: &[u8] = b"p/index/";
+type Hash = [u8; 32];
+
+/// Owner-local backup observations only. This journal cannot select a private
+/// generation, create replay authority, or reserve financial authorization.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobEnvelope {
+    schema: String,
+    wallet: Hash,
+    context: Hash,
+    id: Hash,
+    payload: Vec<u8>,
+}
+impl Drop for JobEnvelope {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.payload);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reference {
+    hash: Hash,
+    min: Vec<u8>,
+    max: Vec<u8>,
+    count: u64,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Row {
+    key: Vec<u8>,
+    record: Hash,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "body", deny_unknown_fields)]
+enum Object {
+    Record {
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    Leaf {
+        rows: Vec<Row>,
+    },
+    Branch {
+        children: Vec<Reference>,
+    },
+    Manifest {
+        generation: u64,
+        previous: Option<Hash>,
+        root: Option<Reference>,
+        metadata: Vec<u8>,
+    },
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    schema: String,
+    wallet: Hash,
+    context: Hash,
+    object: Object,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Anchor {
+    schema: String,
+    wallet: Hash,
+    context: Hash,
+    generation: u64,
+    manifest: Hash,
+}
+/// Resumable migration hint only. It never selects financial authority and is
+/// validated against the exact still-current legacy source before use. All
+/// semantic migration progress and private counters remain in age ciphertext.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MigrationStage {
+    version: u32,
+    source_selection: Hash,
+    source_cipher: Hash,
+    anchor: Anchor,
+}
+
+#[derive(Clone)]
+struct ExportSelection {
+    selected_head: Vec<u8>,
+    metadata_objects: Vec<(Hash, Vec<u8>)>,
+}
+/// A captured immutable private generation, usable only by the backup worker.
+/// It has no writer lock, joint-head handle, replay token or mutation interface.
+/// The wrapping identity never has a serialization/debug or accessor route.
+pub(crate) struct FrozenExport {
+    reader: IndexedStore,
+    selection_hash: Hash,
+}
+pub(crate) struct ExportReport {
+    pub generation: u64,
+    pub selection_hash: Hash,
+    pub work: Work,
+}
+impl FrozenExport {
+    pub(crate) fn generation(&self) -> u64 {
+        self.reader.anchor.generation
+    }
+    pub(crate) fn selection_hash(&self) -> Hash {
+        self.selection_hash
+    }
+    pub(crate) fn write_to(
+        mut self,
+        path: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<ExportReport> {
+        self.reader.export_control = Some((cancel, deadline));
+        self.reader.check_current()?;
+        crate::wallet_store::audit_export_engine(&mut self.reader)?;
+        // export itself validates the complete deduplicated ancestry. Walking
+        // every full historical root first would repeat unchanged pages.
+        self.reader.export(path)?;
+        Ok(ExportReport {
+            generation: self.reader.anchor.generation,
+            selection_hash: self.selection_hash,
+            work: self.reader.work,
+        })
+    }
+}
+
+/// Logical object/head I/O and encrypted plaintext work, not physical disk
+/// I/O or native acceptance. `syncs` covers object and selected-head writes,
+/// excluding key/lock provisioning and archive output.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Work {
+    pub objects_read: u64,
+    pub objects_written: u64,
+    pub ciphertext_read: u64,
+    pub ciphertext_written: u64,
+    pub syncs: u64,
+    pub index_pages_decoded: u64,
+    pub records_decoded: u64,
+    pub manifests_decoded: u64,
+    pub plaintext_decrypted: u64,
+    pub plaintext_encrypted: u64,
+    pub encryption_calls: u64,
+    pub head_reads: u64,
+    pub head_bytes_read: u64,
+    /// Separate mutable encrypted backup DATA, excluding financial objects.
+    pub job_files_read: u64,
+    pub job_read_bytes: u64,
+    pub job_files_written: u64,
+    pub job_written_bytes: u64,
+    pub job_file_sync_attempts: u64,
+    pub job_directory_sync_attempts: u64,
+}
+
+/// A page's cursor binds the selected wallet/context/manifest/index generation
+/// and is exclusive of the last emitted key.
+#[derive(Clone, Debug)]
+pub struct Cursor {
+    wallet: Hash,
+    context: Hash,
+    manifest: Hash,
+    root: Option<Hash>,
+    generation: u64,
+    after: Vec<u8>,
+    lower: Option<Vec<u8>>,
+    upper: Option<Vec<u8>>,
+}
+pub struct Page {
+    pub rows: Vec<(Vec<u8>, Zeroizing<Vec<u8>>)>,
+    pub next: Option<Cursor>,
+}
+
+/// Only current-index references may be removed. Original operation, receipt
+/// and event keys have no deletion interface. Append-only domain rules remain
+/// the responsibility of the private WalletStore integration.
+#[derive(Clone)]
+pub struct CurrentIndexKey(Vec<u8>);
+impl CurrentIndexKey {
+    pub fn new(suffix: &[u8]) -> Result<Self> {
+        if suffix.is_empty() || suffix.len() > MAX_KEY - CURRENT_INDEX_PREFIX.len() {
+            return Err(WalletError::Limit);
+        }
+        let mut key = CURRENT_INDEX_PREFIX.to_vec();
+        key.extend(suffix);
+        Ok(Self(key))
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+struct RangeRows {
+    rows: Vec<(Vec<u8>, Zeroizing<Vec<u8>>)>,
+    limit: usize,
+    byte_limit: usize,
+    bytes: usize,
+    more: bool,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Failpoint {
+    ObjectWrite,
+    ObjectSync,
+    ObjectDurable,
+    ManifestDurable,
+    HeadRename,
+    HeadSync,
+    HeadDurable,
+    KillManifestDurable,
+    KillHeadDurable,
+    KillObjectDurable,
+}
+#[cfg(test)]
+std::thread_local! {
+    // Test-child-only injection into the actual explicit migration path. This
+    // has no production environment flag or alternate authority constructor.
+    static NEXT_JOINT_MIGRATION_FAILURE: std::cell::Cell<Option<Failpoint>> = const {
+        std::cell::Cell::new(None)
+    };
+    static TEST_CRASH_RECEIPT: std::cell::RefCell<Option<File>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[derive(Clone)]
+struct MaintenanceBudget {
+    requirement: Arc<Mutex<u64>>,
+    protected_devices: [u64; 2],
+    control: Option<(Arc<AtomicBool>, Instant)>,
+}
+impl MaintenanceBudget {
+    fn guard<'a>(
+        &'a self,
+        file: &File,
+        bytes: u64,
+    ) -> std::io::Result<std::sync::MutexGuard<'a, u64>> {
+        if self
+            .control
+            .as_ref()
+            .is_some_and(|(cancel, end)| cancel.load(Ordering::Acquire) || Instant::now() >= *end)
+        {
+            return Err(std::io::Error::other("MAINTENANCE_CANCELLED_OR_DEADLINE"));
+        }
+        let requirement = self
+            .requirement
+            .lock()
+            .map_err(|_| std::io::Error::other("MAINTENANCE_CAPACITY_UNCERTAIN"))?;
+        let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatvfs(std::os::fd::AsRawFd::as_raw_fd(file), &mut stats) } != 0 {
+            return Err(std::io::Error::other("MAINTENANCE_FILESYSTEM_UNAVAILABLE"));
+        }
+        let fragment = if stats.f_frsize == 0 {
+            stats.f_bsize
+        } else {
+            stats.f_frsize
+        } as u128;
+        let reserve = if self.protected_devices.contains(&file.metadata()?.dev()) {
+            u128::from(*requirement)
+        } else {
+            0
+        };
+        if fragment == 0 {
+            return Err(std::io::Error::other("MAINTENANCE_FILESYSTEM_UNAVAILABLE"));
+        }
+        let allocation = (u128::from(bytes) + fragment - 1) / fragment * fragment;
+        let needed = reserve + allocation + u128::from(MAINTENANCE_OVERHEAD);
+        // Conservatively retain both data blocks and possible future object/
+        // head inodes. Host-wide unrelated writes are outside this local budget.
+        if u128::from(stats.f_bavail) * fragment < needed
+            || u128::from(stats.f_favail) < (reserve + fragment - 1) / fragment + 16
+        {
+            return Err(std::io::Error::other("MAINTENANCE_SPACE_RESERVED"));
+        }
+        Ok(requirement)
+    }
+    fn metadata_guard<'a>(&'a self, parent: &Path) -> Result<std::sync::MutexGuard<'a, u64>> {
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(parent)
+            .map_err(|_| WalletError::Io)?;
+        self.guard(&directory, MAINTENANCE_OVERHEAD)
+            .map_err(|_| WalletError::Limit)
+    }
+}
+struct BudgetedWriter {
+    file: File,
+    budget: MaintenanceBudget,
+}
+impl Write for BudgetedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let length = bytes.len().min(MAINTENANCE_QUANTUM);
+        let _guard = self.budget.guard(&self.file, length as u64)?;
+        self.file.write(&bytes[..length])
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+impl BudgetedWriter {
+    fn sync_all(&self) -> std::io::Result<()> {
+        self.file.sync_all()
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct RestoreStage {
+    version: u32,
+    selected_head_sha: Hash,
+    archive_sha: Hash,
+    archive_length: u64,
+    wallet: Hash,
+    context: Hash,
+    destination: PathBuf,
+}
+
+pub struct IndexedStore {
+    directory: PathBuf,
+    keyring: PathBuf,
+    identity: x25519::Identity,
+    _lock: Option<File>,
+    joint: Option<OpenedJointHead>,
+    export_snapshot: Option<ExportSelection>,
+    export_control: Option<(Arc<AtomicBool>, Instant)>,
+    maintenance_space: Arc<Mutex<u64>>,
+    legacy_source: Option<Hash>,
+    migration_staging: bool,
+    staging_source: Option<Hash>,
+    staging_parent: Option<Hash>,
+    staging_generation: Option<u64>,
+    anchor: Anchor,
+    root: Option<Reference>,
+    metadata: Zeroizing<Vec<u8>>,
+    poisoned: bool,
+    work: Work,
+    #[cfg(test)]
+    failpoint: Option<Failpoint>,
+}
+
+pub struct Transaction<'a> {
+    store: &'a mut IndexedStore,
+    root: Option<Reference>,
+    metadata: Zeroizing<Vec<u8>>,
+}
+
+impl IndexedStore {
+    /// Restore only from the directly opened, exclusively owned protected head.
+    /// The head supplies authority; ciphertext decoding alone supplies none.
+    pub(crate) fn open_joint(directory: &Path, head: OpenedJointHead) -> Result<Self> {
+        Self::open_joint_internal(directory, head, false)
+    }
+    fn open_joint_internal(
+        directory: &Path,
+        head: OpenedJointHead,
+        restoring: bool,
+    ) -> Result<Self> {
+        if !restoring {
+            for path in [
+                directory.join(RESTORE_STAGE),
+                restore_stage_path(directory, head.keyring_directory())?,
+            ] {
+                match fs::symlink_metadata(path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    _ => return Err(WalletError::PersistenceUncertain),
+                }
+            }
+        }
+        private_dir(directory)?;
+        private_dir(&directory.join("objects"))?;
+        if directory
+            .join("objects")
+            .canonicalize()
+            .map_err(|_| WalletError::Io)?
+            != head.objects_directory()
+        {
+            return Err(WalletError::Permissions);
+        }
+        let selected = head.private_selection().map_err(joint_error)?;
+        let identity = established_identity(&head)?;
+        let keyring = head.keyring_directory().to_path_buf();
+        let mut store = Self {
+            directory: directory.to_path_buf(),
+            keyring,
+            identity,
+            _lock: None,
+            joint: Some(head),
+            export_snapshot: None,
+            export_control: None,
+            maintenance_space: Arc::new(Mutex::new(0)),
+            legacy_source: selected.legacy_source_cipher_sha,
+            migration_staging: false,
+            staging_source: None,
+            staging_parent: None,
+            staging_generation: None,
+            anchor: Anchor {
+                schema: SCHEMA.into(),
+                wallet: selected.wallet,
+                context: context_digest(&selected.context)?,
+                generation: selected.generation,
+                manifest: selected.manifest_cipher_sha,
+            },
+            root: None,
+            metadata: Zeroizing::new(Vec::new()),
+            poisoned: false,
+            work: Work::default(),
+            #[cfg(test)]
+            failpoint: None,
+        };
+        if selected.rooted_manifest_commitment != digest(&encode_anchor(&store.anchor)?) {
+            return Err(WalletError::JournalRollback);
+        }
+        store.load_joint_manifest()?;
+        Ok(store)
+    }
+
+    /// Stage a migration under the established identity and owned lease. This
+    /// creates no selected generation and cannot expose a submission. The exact
+    /// old ciphertext is retained and checked against the v1 protected head by
+    /// commit_joint before one atomic activation fences every legacy reader.
+    pub(crate) fn stage_joint_migration(
+        directory: &Path,
+        mut head: OpenedJointHead,
+        legacy_cipher: &[u8],
+    ) -> Result<Self> {
+        private_dir(directory)?;
+        private_dir(&directory.join("objects"))?;
+        if directory
+            .join("objects")
+            .canonicalize()
+            .map_err(|_| WalletError::Io)?
+            != head.objects_directory()
+        {
+            return Err(WalletError::Permissions);
+        }
+        if !matches!(
+            head.private_selection(),
+            Err(cec_abci::joint_head::Error::MigrationRequired)
+        ) {
+            return Err(WalletError::JournalRollback);
+        }
+        let identity = established_identity(&head)?;
+        let staging_source = head.selection_hash().map_err(joint_error)?;
+        let legacy_source = head
+            .stage_ciphertext_object(legacy_cipher)
+            .map_err(joint_error)?;
+        let wallet = head.wallet_identity().map_err(joint_error)?;
+        let context = context_digest(head.expected_context())?;
+        let keyring = head.keyring_directory().to_path_buf();
+        let mut store = Self {
+            directory: directory.to_path_buf(),
+            keyring,
+            identity,
+            _lock: None,
+            joint: Some(head),
+            export_snapshot: None,
+            export_control: None,
+            maintenance_space: Arc::new(Mutex::new(0)),
+            legacy_source: Some(legacy_source),
+            migration_staging: true,
+            staging_source: Some(staging_source),
+            staging_parent: None,
+            staging_generation: Some(0),
+            anchor: Anchor {
+                schema: SCHEMA.into(),
+                wallet,
+                context,
+                generation: 0,
+                manifest: [0; 32],
+            },
+            root: None,
+            metadata: Zeroizing::new(Vec::new()),
+            poisoned: false,
+            work: Work::default(),
+            #[cfg(test)]
+            failpoint: None,
+        };
+        store.restore_migration_stage()?;
+        #[cfg(test)]
+        {
+            store.failpoint = NEXT_JOINT_MIGRATION_FAILURE.with(|failure| failure.take());
+        }
+        Ok(store)
+    }
+    /// Begin a bounded staged private scan. Ordinary actor mutations must defer
+    /// until final commit_joint; only the same selected source may be read.
+    pub(crate) fn begin_coherent_update(&mut self) -> Result<()> {
+        self.check_current()?;
+        if self.staging_source.is_some() {
+            return Err(WalletError::Busy);
+        }
+        let source = self.joint_head()?.selection_hash().map_err(joint_error)?;
+        let generation = self
+            .anchor
+            .generation
+            .checked_add(1)
+            .ok_or(WalletError::Limit)?;
+        self.staging_source = Some(source);
+        self.staging_parent = Some(self.anchor.manifest);
+        self.staging_generation = Some(generation);
+        Ok(())
+    }
+    pub(crate) fn coherent_update_pending(&self) -> bool {
+        self.staging_source.is_some()
+    }
+    /// Discard only this handle's unselected scan view. The selected keyring
+    /// head and every immutable candidate object remain unchanged. No elected
+    /// counter, reservation, outbox or signing history is rolled back.
+    pub(crate) fn abort_coherent_update(&mut self) -> Result<()> {
+        self.check_current()?;
+        if self.staging_source.is_none() {
+            return Ok(());
+        }
+        if self.migration_staging {
+            return Err(WalletError::Busy);
+        }
+        let head = self.joint_head()?;
+        let selected = head.private_selection().map_err(joint_error)?;
+        if Some(head.selection_hash().map_err(joint_error)?) != self.staging_source {
+            return Err(WalletError::JournalRollback);
+        }
+        let anchor = Anchor {
+            schema: SCHEMA.into(),
+            wallet: selected.wallet,
+            context: context_digest(&selected.context)?,
+            generation: selected.generation,
+            manifest: selected.manifest_cipher_sha,
+        };
+        if selected.rooted_manifest_commitment != digest(&encode_anchor(&anchor)?) {
+            return Err(WalletError::JournalRollback);
+        }
+        self.poisoned = true;
+        self.anchor = anchor;
+        self.root = None;
+        self.metadata = Zeroizing::new(Vec::new());
+        self.load_joint_manifest()?;
+        self.staging_source = None;
+        self.staging_parent = None;
+        self.staging_generation = None;
+        self.poisoned = false;
+        self.check_current()
+    }
+    fn migration_stage_path(&self) -> Result<PathBuf> {
+        let source = self.staging_source.ok_or(WalletError::Artifact)?;
+        Ok(self
+            .keyring
+            .join(format!("llwr-migration-stage-{}.json", hex::encode(source))))
+    }
+    fn restore_migration_stage(&mut self) -> Result<()> {
+        if !self.migration_staging {
+            return Err(WalletError::Artifact);
+        }
+        self.check_current()?;
+        let path = self.migration_stage_path()?;
+        let bytes = match fs::symlink_metadata(&path) {
+            Ok(_) => read_private(&path, 4096)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(WalletError::Io),
+        };
+        let stage: MigrationStage =
+            serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
+        if stage.version != 1
+            || Some(stage.source_selection) != self.staging_source
+            || Some(stage.source_cipher) != self.legacy_source
+            || stage.anchor.schema != SCHEMA
+            || stage.anchor.wallet != self.anchor.wallet
+            || stage.anchor.context != self.anchor.context
+            || stage.anchor.generation != 0
+            || stage.anchor.manifest == [0; 32]
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        self.anchor = stage.anchor;
+        self.load_joint_manifest()?;
+        self.check_current()
+    }
+    fn persist_migration_stage(&self) -> Result<()> {
+        if !self.migration_staging {
+            return Ok(());
+        }
+        let stage = MigrationStage {
+            version: 1,
+            source_selection: self.staging_source.ok_or(WalletError::Artifact)?,
+            source_cipher: self.legacy_source.ok_or(WalletError::Artifact)?,
+            anchor: self.anchor.clone(),
+        };
+        let bytes = serde_json::to_vec(&stage).map_err(|_| WalletError::Artifact)?;
+        if bytes.len() > 4096 {
+            return Err(WalletError::Limit);
+        }
+        let target = self.migration_stage_path()?;
+        let temporary = self
+            .keyring
+            .join(format!(".llwr-migration-stage-{}.tmp", random_name()?));
+        write_new(&temporary, &bytes)?;
+        sync_dir(&self.keyring)?;
+        fs::rename(temporary, target).map_err(|_| WalletError::Io)?;
+        sync_dir(&self.keyring)
+    }
+    pub(crate) fn joint_head(&self) -> Result<&OpenedJointHead> {
+        self.joint.as_ref().ok_or(WalletError::NotSynchronized)
+    }
+    pub(crate) fn check_joint_selection(&self, expected: Hash) -> Result<()> {
+        if self.joint_head()?.selection_hash().map_err(joint_error)? != expected {
+            return Err(WalletError::History);
+        }
+        Ok(())
+    }
+    fn load_joint_manifest(&mut self) -> Result<()> {
+        match self.read_object(self.anchor.manifest)? {
+            Object::Manifest {
+                generation,
+                previous,
+                root,
+                metadata,
+            } if generation == self.anchor.generation
+                && (generation == 0) == previous.is_none()
+                && metadata.len() <= MAX_METADATA =>
+            {
+                if let Some(reference) = &root {
+                    check_reference(reference)?;
+                    self.load_page(reference)?;
+                }
+                self.root = root;
+                self.metadata = Zeroizing::new(metadata);
+                Ok(())
+            }
+            _ => Err(WalletError::Artifact),
+        }
+    }
+    /// Fresh disposable/private store only. Migration must reuse the existing
+    /// protected identity through a separately reviewed integration interface.
+    pub fn create(directory: &Path, keyring: &Path, context: Hash) -> Result<Self> {
+        make_dir(directory)?;
+        make_dir(keyring)?;
+        locations(directory, keyring)?;
+        let lock = lock(keyring, true)?;
+        let identity = x25519::Identity::generate();
+        write_new(
+            &keyring.join("identity.txt"),
+            identity.to_string().expose_secret().as_bytes(),
+        )?;
+        make_dir(&directory.join("objects"))?;
+        let mut wallet = [0; 32];
+        OsRng
+            .try_fill_bytes(&mut wallet)
+            .map_err(|_| WalletError::Entropy)?;
+        let mut store = Self {
+            directory: directory.to_path_buf(),
+            keyring: keyring.to_path_buf(),
+            identity,
+            _lock: Some(lock),
+            joint: None,
+            export_snapshot: None,
+            export_control: None,
+            maintenance_space: Arc::new(Mutex::new(0)),
+            legacy_source: None,
+            migration_staging: false,
+            staging_source: None,
+            staging_parent: None,
+            staging_generation: None,
+            anchor: Anchor {
+                schema: SCHEMA.into(),
+                wallet,
+                context,
+                generation: 0,
+                manifest: [0; 32],
+            },
+            root: None,
+            metadata: Zeroizing::new(Vec::new()),
+            poisoned: false,
+            work: Work::default(),
+            #[cfg(test)]
+            failpoint: None,
+        };
+        let manifest = store.write_object(Object::Manifest {
+            generation: 0,
+            previous: None,
+            root: None,
+            metadata: Vec::new(),
+        })?;
+        store.anchor.manifest = manifest;
+        write_new(
+            &keyring.join("current-head"),
+            &encode_anchor(&store.anchor)?,
+        )?;
+        store.work.syncs = store.work.syncs.saturating_add(2);
+        Ok(store)
+    }
+
+    pub fn open(directory: &Path, keyring: &Path, expected_context: Hash) -> Result<Self> {
+        private_dir(directory)?;
+        private_dir(keyring)?;
+        private_dir(&directory.join("objects"))?;
+        locations(directory, keyring)?;
+        let lock = lock(keyring, false)?;
+        let raw_identity = Zeroizing::new(read_private(&keyring.join("identity.txt"), 256)?);
+        let identity = std::str::from_utf8(&raw_identity)
+            .map_err(|_| WalletError::Encryption)?
+            .parse()
+            .map_err(|_| WalletError::Encryption)?;
+        let (anchor, head_bytes) = read_anchor(keyring)?;
+        if anchor.context != expected_context {
+            return Err(WalletError::Network);
+        }
+        let mut store = Self {
+            directory: directory.to_path_buf(),
+            keyring: keyring.to_path_buf(),
+            identity,
+            _lock: Some(lock),
+            joint: None,
+            export_snapshot: None,
+            export_control: None,
+            maintenance_space: Arc::new(Mutex::new(0)),
+            legacy_source: None,
+            migration_staging: false,
+            staging_source: None,
+            staging_parent: None,
+            staging_generation: None,
+            anchor,
+            root: None,
+            metadata: Zeroizing::new(Vec::new()),
+            poisoned: false,
+            work: Work {
+                head_reads: 1,
+                head_bytes_read: head_bytes as u64,
+                ..Work::default()
+            },
+            #[cfg(test)]
+            failpoint: None,
+        };
+        match store.read_object(store.anchor.manifest)? {
+            Object::Manifest {
+                generation,
+                previous,
+                root,
+                metadata,
+            } if generation == store.anchor.generation
+                && (generation == 0) == previous.is_none()
+                && metadata.len() <= MAX_METADATA =>
+            {
+                if let Some(reference) = &root {
+                    check_reference(reference)?;
+                    store.load_page(reference)?;
+                }
+                store.root = root;
+                store.metadata = Zeroizing::new(metadata);
+            }
+            _ => return Err(WalletError::Artifact),
+        }
+        Ok(store)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.anchor.generation
+    }
+    pub fn count(&self) -> u64 {
+        self.root.as_ref().map_or(0, |r| r.count)
+    }
+    pub fn metadata(&mut self) -> Result<&[u8]> {
+        self.check_current()?;
+        Ok(&self.metadata)
+    }
+    pub fn work(&self) -> Work {
+        self.work
+    }
+
+    /// Best-effort fresh-work admission against both persistence locations.
+    /// The caller includes ALL still-reserved completion credits, not lifetime
+    /// history. Completion writes do not use this gate. Other host writers can
+    /// still consume space later; an I/O failure retains the selected history
+    /// and poisons uncertain handles rather than inventing successful capacity.
+    /// Numeric capacity DATA shared only with the captured backup reader. It
+    /// cannot select a root, construct replay authority or authorize a payment.
+    pub(crate) fn set_maintenance_space_requirement(&mut self, bytes: u64) -> Result<()> {
+        if self.export_snapshot.is_some() {
+            return Err(WalletError::Artifact);
+        }
+        let provisional = self.coherent_update_pending() || self.migration_staging;
+        let mut current = self
+            .maintenance_space
+            .lock()
+            .map_err(|_| WalletError::PersistenceUncertain)?;
+        *current = if provisional {
+            (*current).max(bytes)
+        } else {
+            bytes
+        };
+        Ok(())
+    }
+    pub(crate) fn raise_maintenance_space_requirement(&mut self, bytes: u64) -> Result<()> {
+        if self.export_snapshot.is_some() {
+            return Err(WalletError::Artifact);
+        }
+        let mut current = self
+            .maintenance_space
+            .lock()
+            .map_err(|_| WalletError::PersistenceUncertain)?;
+        *current = (*current).max(bytes);
+        Ok(())
+    }
+    fn maintenance_budget(&self) -> Result<MaintenanceBudget> {
+        Ok(MaintenanceBudget {
+            requirement: self.maintenance_space.clone(),
+            protected_devices: [
+                fs::metadata(&self.directory)
+                    .map_err(|_| WalletError::Io)?
+                    .dev(),
+                fs::metadata(&self.keyring)
+                    .map_err(|_| WalletError::Io)?
+                    .dev(),
+            ],
+            control: self.export_control.clone(),
+        })
+    }
+
+    pub(crate) fn check_admission_headroom(
+        &mut self,
+        object_bytes: u64,
+        head_bytes: u64,
+    ) -> Result<()> {
+        let capacity = self.maintenance_space.clone();
+        let _capacity_guard = capacity
+            .lock()
+            .map_err(|_| WalletError::PersistenceUncertain)?;
+        self.check_current()?;
+        if self.export_snapshot.is_some() || object_bytes == 0 || head_bytes == 0 {
+            return Err(WalletError::Limit);
+        }
+        // If both locations share a filesystem, this sum conservatively counts
+        // both obligations. On separate filesystems it remains conservative.
+        let required = object_bytes
+            .checked_add(head_bytes)
+            .ok_or(WalletError::Limit)?;
+        for path in [&self.directory, &self.keyring] {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .map_err(|_| WalletError::Io)?;
+            let metadata = file.metadata().map_err(|_| WalletError::Io)?;
+            if !metadata.is_dir()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.mode() & 0o077 != 0
+            {
+                return Err(WalletError::Permissions);
+            }
+            // SAFETY: fstatvfs fills a live numeric C struct for this owned fd.
+            let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstatvfs(std::os::fd::AsRawFd::as_raw_fd(&file), &mut stats) } != 0 {
+                return Err(WalletError::Io);
+            }
+            let fragment = if stats.f_frsize == 0 {
+                stats.f_bsize
+            } else {
+                stats.f_frsize
+            };
+            let available = u128::from(stats.f_bavail) * u128::from(fragment);
+            if fragment == 0 || available < u128::from(required) {
+                return Err(WalletError::Limit);
+            }
+        }
+        self.check_current()
+    }
+    fn job_directories(&mut self, create: bool) -> Result<Option<(PathBuf, PathBuf)>> {
+        if self.export_snapshot.is_some() || self.joint.is_none() {
+            return Err(WalletError::Permissions);
+        }
+        self.check_current()?;
+        self.joint_head()?.generation().map_err(joint_error)?;
+        let budget = self.maintenance_budget()?;
+        let base = self.keyring.join("export-jobs-v1");
+        match fs::symlink_metadata(&base) {
+            Ok(_) => private_dir(&base)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _guard = budget.metadata_guard(&self.keyring)?;
+                make_dir(&base)?;
+            }
+            Err(_) => return Err(WalletError::Io),
+        }
+        let records = base.join("records");
+        let active = base.join("active");
+        for path in [&records, &active] {
+            match fs::symlink_metadata(path) {
+                Ok(_) => private_dir(path)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
+                    let _guard = budget.metadata_guard(&base)?;
+                    make_dir(path)?;
+                }
+                Err(_) => return Err(WalletError::Artifact),
+            }
+        }
+        self.check_current()?;
+        Ok(Some((records, active)))
+    }
+    fn job_active_ids(&mut self, active: &Path) -> Result<Vec<Hash>> {
+        private_dir(active)?;
+        let mut ids = Vec::with_capacity(MAX_ACTIVE_JOBS);
+        for item in fs::read_dir(active).map_err(|_| WalletError::Io)? {
+            if ids.len() == MAX_ACTIVE_JOBS {
+                return Err(WalletError::Limit);
+            }
+            let item = item.map_err(|_| WalletError::Io)?;
+            let name = item
+                .file_name()
+                .into_string()
+                .map_err(|_| WalletError::Artifact)?;
+            if name.len() != 64
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(WalletError::Artifact);
+            }
+            let id: Hash = hex::decode(name)
+                .map_err(|_| WalletError::Artifact)?
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?;
+            let marker = read_private(&item.path(), 1)?;
+            self.work.job_files_read = self
+                .work
+                .job_files_read
+                .checked_add(1)
+                .ok_or(WalletError::Limit)?;
+            self.work.job_read_bytes = self
+                .work
+                .job_read_bytes
+                .checked_add(marker.len() as u64)
+                .ok_or(WalletError::Limit)?;
+            if marker.as_slice() != [1] {
+                return Err(WalletError::Artifact);
+            }
+            ids.push(id);
+        }
+        ids.sort();
+        Ok(ids)
+    }
+    pub(crate) fn runtime_job_record(&mut self, id: Hash) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let Some((records, _)) = self.job_directories(false)? else {
+            return Ok(None);
+        };
+        let path = records.join(hex::encode(id));
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(WalletError::Io),
+            Ok(_) => {}
+        }
+        let ciphertext = read_private(&path, MAX_JOB_BYTES + 64 * 1024)?;
+        self.work.job_files_read = self
+            .work
+            .job_files_read
+            .checked_add(1)
+            .ok_or(WalletError::Limit)?;
+        self.work.job_read_bytes = self
+            .work
+            .job_read_bytes
+            .checked_add(ciphertext.len() as u64)
+            .ok_or(WalletError::Limit)?;
+        let decryptor = age::Decryptor::new_buffered(ciphertext.as_slice())
+            .map_err(|_| WalletError::Encryption)?;
+        let mut reader = decryptor
+            .decrypt(std::iter::once(&self.identity as &dyn age::Identity))
+            .map_err(|_| WalletError::Encryption)?;
+        let mut raw = Zeroizing::new(Vec::new());
+        (&mut reader)
+            .take((MAX_JOB_BYTES + 1) as u64)
+            .read_to_end(&mut raw)
+            .map_err(|_| WalletError::Encryption)?;
+        if raw.len() > MAX_JOB_BYTES {
+            return Err(WalletError::Limit);
+        }
+        let mut envelope: JobEnvelope =
+            serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+        if envelope.schema != JOB_SCHEMA
+            || envelope.wallet != self.anchor.wallet
+            || envelope.context != self.anchor.context
+            || envelope.id != id
+        {
+            return Err(WalletError::Artifact);
+        }
+        self.check_current()?;
+        Ok(Some(Zeroizing::new(std::mem::take(&mut envelope.payload))))
+    }
+    fn job_atomic(&mut self, directory: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+        // Retained incomplete writes never enter the finite active directory.
+        let staging = directory.parent().ok_or(WalletError::Io)?;
+        private_dir(staging)?;
+        let budget = self.maintenance_budget()?;
+        let temporary = staging.join(format!(".{}.partial", random_name()?));
+        let created = {
+            let _guard = budget.metadata_guard(staging)?;
+            new_file(&temporary)?
+        };
+        let mut file = BudgetedWriter {
+            file: created,
+            budget: budget.clone(),
+        };
+        self.work.job_files_written = self
+            .work
+            .job_files_written
+            .checked_add(1)
+            .ok_or(WalletError::Limit)?;
+        // Count each successful bounded write even if a later capacity check,
+        // fsync or publication refuses; the retained temp remains evidence.
+        let mut written = 0;
+        while written < bytes.len() {
+            let count = file
+                .write(&bytes[written..])
+                .map_err(|_| WalletError::Limit)?;
+            if count == 0 {
+                return Err(WalletError::Io);
+            }
+            self.work.job_written_bytes = self
+                .work
+                .job_written_bytes
+                .checked_add(count as u64)
+                .ok_or(WalletError::Limit)?;
+            written = written.checked_add(count).ok_or(WalletError::Limit)?;
+        }
+        self.work.job_file_sync_attempts = self
+            .work
+            .job_file_sync_attempts
+            .checked_add(1)
+            .ok_or(WalletError::Limit)?;
+        file.sync_all().map_err(|_| WalletError::Io)?;
+        drop(file);
+        self.work.job_directory_sync_attempts = self
+            .work
+            .job_directory_sync_attempts
+            .checked_add(1)
+            .ok_or(WalletError::Limit)?;
+        sync_dir(staging)?;
+        self.check_current()?;
+        {
+            let _guard = budget.metadata_guard(directory)?;
+            fs::rename(&temporary, directory.join(name)).map_err(|_| WalletError::Io)?;
+        }
+        self.work.job_directory_sync_attempts = self
+            .work
+            .job_directory_sync_attempts
+            .checked_add(1)
+            .ok_or(WalletError::Limit)?;
+        sync_dir(directory)?;
+        self.work.job_directory_sync_attempts = self
+            .work
+            .job_directory_sync_attempts
+            .checked_add(1)
+            .ok_or(WalletError::Limit)?;
+        sync_dir(staging)?;
+        self.check_current()
+    }
+    pub(crate) fn runtime_job_write(&mut self, id: Hash, bytes: &[u8], active: bool) -> Result<()> {
+        if bytes.len() > MAX_JOB_BYTES - 1024 {
+            return Err(WalletError::Limit);
+        }
+        let (records, active_directory) =
+            self.job_directories(true)?.ok_or(WalletError::Artifact)?;
+        let ids = self.job_active_ids(&active_directory)?;
+        let already_active = ids.binary_search(&id).is_ok();
+        if active && !already_active && ids.len() == MAX_ACTIVE_JOBS {
+            return Err(WalletError::Limit);
+        }
+        let name = hex::encode(id);
+        let raw = Zeroizing::new(
+            serde_json::to_vec(&JobEnvelope {
+                schema: JOB_SCHEMA.into(),
+                wallet: self.anchor.wallet,
+                context: self.anchor.context,
+                id,
+                payload: bytes.to_vec(),
+            })
+            .map_err(|_| WalletError::Artifact)?,
+        );
+        if raw.len() > MAX_JOB_BYTES {
+            return Err(WalletError::Limit);
+        }
+        let ciphertext =
+            age::encrypt(&self.identity.to_public(), &raw).map_err(|_| WalletError::Encryption)?;
+        // Selection is deliberately unchanged; durable active admission is ACKed
+        // only after both record and bounded marker have reached their directories.
+        self.job_atomic(&records, &name, &ciphertext)?;
+        if active && !already_active {
+            self.job_atomic(&active_directory, &name, &[1])?;
+        } else if !active && already_active {
+            fs::remove_file(active_directory.join(&name)).map_err(|_| WalletError::Io)?;
+        }
+        // Retry uncertain marker publication/removal durability even when its
+        // new state is already visible. File existence alone never supplies ACK.
+        self.work.job_directory_sync_attempts = self
+            .work
+            .job_directory_sync_attempts
+            .checked_add(1)
+            .ok_or(WalletError::Limit)?;
+        sync_dir(&active_directory)?;
+        self.check_current()
+    }
+    pub(crate) fn runtime_job_active(
+        &mut self,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> Result<Vec<(Hash, Zeroizing<Vec<u8>>)>> {
+        if limit == 0 || limit > 32 {
+            return Err(WalletError::Limit);
+        }
+        let Some((_, active)) = self.job_directories(false)? else {
+            return Ok(Vec::new());
+        };
+        let ids = self.job_active_ids(&active)?;
+        let mut result = Vec::with_capacity(limit.min(MAX_ACTIVE_JOBS));
+        for id in ids
+            .into_iter()
+            .filter(|id| after.is_none_or(|after| *id > after))
+            .take(limit)
+        {
+            let record = self.runtime_job_record(id)?.ok_or(WalletError::Artifact)?;
+            result.push((id, record));
+        }
+        self.check_current()?;
+        Ok(result)
+    }
+    pub fn transaction(&mut self) -> Result<Transaction<'_>> {
+        if self.export_snapshot.is_some() {
+            return Err(WalletError::Permissions);
+        }
+        self.check_current()?;
+        let root = self.root.clone();
+        let metadata = self.metadata.clone();
+        Ok(Transaction {
+            store: self,
+            root,
+            metadata,
+        })
+    }
+    pub(crate) fn prepare_export(&mut self) -> Result<FrozenExport> {
+        self.check_current()?;
+        if self.coherent_update_pending() || self.export_snapshot.is_some() {
+            return Err(WalletError::Busy);
+        }
+        let head = self.joint_head()?;
+        let selected_head = head.selected_head_bytes().map_err(joint_error)?;
+        let metadata_objects = head.selected_backup_objects().map_err(joint_error)?;
+        let selection_hash = digest(&selected_head);
+        if head.selection_hash().map_err(joint_error)? != selection_hash {
+            return Err(WalletError::JournalRollback);
+        }
+        Ok(FrozenExport {
+            selection_hash,
+            reader: Self {
+                directory: self.directory.clone(),
+                keyring: self.keyring.clone(),
+                identity: self.identity.clone(),
+                _lock: None,
+                joint: None,
+                export_snapshot: Some(ExportSelection {
+                    selected_head,
+                    metadata_objects,
+                }),
+                export_control: None,
+                maintenance_space: self.maintenance_space.clone(),
+                legacy_source: self.legacy_source,
+                migration_staging: false,
+                staging_source: None,
+                staging_parent: None,
+                staging_generation: None,
+                anchor: self.anchor.clone(),
+                root: self.root.clone(),
+                metadata: self.metadata.clone(),
+                poisoned: false,
+                work: Work::default(),
+                #[cfg(test)]
+                failpoint: None,
+            },
+        })
+    }
+    pub(crate) fn resume_export(
+        &mut self,
+        selected: Hash,
+        generation: u64,
+    ) -> Result<FrozenExport> {
+        self.check_current()?;
+        if self.coherent_update_pending() || self.export_snapshot.is_some() {
+            return Err(WalletError::Busy);
+        }
+        let head = self.joint_head()?;
+        let (selected_head, private, metadata_objects) = head
+            .retained_private_backup(selected)
+            .map_err(joint_error)?;
+        if digest(&selected_head) != selected || private.generation != generation {
+            return Err(WalletError::JournalRollback);
+        }
+        let anchor = Anchor {
+            schema: SCHEMA.into(),
+            wallet: private.wallet,
+            context: context_digest(&private.context)?,
+            generation,
+            manifest: private.manifest_cipher_sha,
+        };
+        if private.rooted_manifest_commitment != digest(&encode_anchor(&anchor)?) {
+            return Err(WalletError::JournalRollback);
+        }
+        let mut reader = Self {
+            directory: self.directory.clone(),
+            keyring: self.keyring.clone(),
+            identity: self.identity.clone(),
+            _lock: None,
+            joint: None,
+            export_snapshot: Some(ExportSelection {
+                selected_head,
+                metadata_objects,
+            }),
+            export_control: None,
+            maintenance_space: self.maintenance_space.clone(),
+            legacy_source: private.legacy_source_cipher_sha,
+            migration_staging: false,
+            staging_source: None,
+            staging_parent: None,
+            staging_generation: None,
+            anchor,
+            root: None,
+            metadata: Zeroizing::new(Vec::new()),
+            poisoned: false,
+            work: Work::default(),
+            #[cfg(test)]
+            failpoint: None,
+        };
+        reader.load_joint_manifest()?;
+        Ok(FrozenExport {
+            reader,
+            selection_hash: selected,
+        })
+    }
+
+    pub fn read(&mut self, key: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.check_current()?;
+        check_key(key)?;
+        let Some(mut current) = self.root.clone() else {
+            return Ok(None);
+        };
+        for _ in 0..MAX_DEPTH {
+            // Even out-of-range absence authenticates the selected page.
+            match self.load_page(&current)? {
+                Object::Leaf { rows } => {
+                    return match rows.binary_search_by(|r| r.key.as_slice().cmp(key)) {
+                        Ok(index) => self.read_record(&rows[index]).map(Some),
+                        Err(_) => Ok(None),
+                    };
+                }
+                Object::Branch { children } => {
+                    let Some(child) = children
+                        .into_iter()
+                        .find(|r| key >= r.min.as_slice() && key <= r.max.as_slice())
+                    else {
+                        return Ok(None);
+                    };
+                    current = child;
+                }
+                _ => return Err(WalletError::Artifact),
+            }
+        }
+        Err(WalletError::Limit)
+    }
+
+    pub fn page(&mut self, cursor: Option<&Cursor>, limit: usize) -> Result<Page> {
+        self.range(None, None, cursor, limit, MAX_PAGE_BYTES)
+    }
+
+    /// Seek through rooted ranges. Lower is inclusive and upper exclusive;
+    /// cursors bind these query bounds as well as the selected generation.
+    pub fn range(
+        &mut self,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+        cursor: Option<&Cursor>,
+        limit: usize,
+        byte_limit: usize,
+    ) -> Result<Page> {
+        self.check_current()?;
+        if !(1..=MAX_PAGE_ROWS).contains(&limit) || !(1..=MAX_PAGE_BYTES).contains(&byte_limit) {
+            return Err(WalletError::Limit);
+        }
+        if let Some(lower) = lower {
+            check_key(lower)?;
+        }
+        if let Some(upper) = upper {
+            check_upper_bound(upper)?;
+        }
+        if lower.zip(upper).is_some_and(|(lower, upper)| lower > upper) {
+            return Err(WalletError::Artifact);
+        }
+        if cursor.is_some_and(|c| {
+            c.wallet != self.anchor.wallet
+                || c.context != self.anchor.context
+                || c.manifest != self.anchor.manifest
+                || c.root != self.root.as_ref().map(|root| root.hash)
+                || c.generation != self.anchor.generation
+                || c.lower.as_deref() != lower
+                || c.upper.as_deref() != upper
+        }) {
+            return Err(WalletError::JournalRollback);
+        }
+        let after = cursor.map(|c| c.after.as_slice());
+        let mut output = RangeRows {
+            rows: Vec::with_capacity(limit),
+            limit,
+            byte_limit,
+            bytes: 0,
+            more: false,
+        };
+        if let Some(root) = self.root.clone() {
+            self.collect_range(&root, lower, upper, after, &mut output, 0)?;
+        }
+        let next = if output.more {
+            output.rows.last().map(|r| Cursor {
+                wallet: self.anchor.wallet,
+                context: self.anchor.context,
+                manifest: self.anchor.manifest,
+                root: self.root.as_ref().map(|root| root.hash),
+                generation: self.anchor.generation,
+                after: r.0.clone(),
+                lower: lower.map(Vec::from),
+                upper: upper.map(Vec::from),
+            })
+        } else {
+            None
+        };
+        Ok(Page {
+            rows: output.rows,
+            next,
+        })
+    }
+
+    pub fn prefix(
+        &mut self,
+        prefix: &[u8],
+        cursor: Option<&Cursor>,
+        limit: usize,
+        byte_limit: usize,
+    ) -> Result<Page> {
+        check_key(prefix)?;
+        let mut upper = prefix.to_vec();
+        while upper.last() == Some(&u8::MAX) {
+            upper.pop();
+        }
+        let last = upper.last_mut().ok_or(WalletError::Artifact)?;
+        *last = last.checked_add(1).ok_or(WalletError::Limit)?;
+        self.range(Some(prefix), Some(&upper), cursor, limit, byte_limit)
+    }
+
+    /// Explicit complete audit; ordinary point queries/reopen do not walk history.
+    pub fn audit(&mut self) -> Result<u64> {
+        self.check_current()?;
+        let Some(root) = self.root.clone() else {
+            return Ok(0);
+        };
+        self.audit_page(&root, 0)
+    }
+
+    /// Stream the complete immutable generation ancestry, deduplicating object
+    /// hashes with owner-only disk markers instead of a lifetime-sized RAM set.
+    /// The output contains ciphertext and a public opaque root, never private rows.
+    pub fn export(&mut self, path: &Path) -> Result<()> {
+        self.check_current()?;
+        if self.coherent_update_pending() {
+            return Err(WalletError::Busy);
+        }
+        let parent = path.parent().ok_or(WalletError::Io)?;
+        private_dir(parent)?;
+        let budget = self.maintenance_budget()?;
+        let marker = parent.join(format!(".llwr-export-seen-{}", random_name()?));
+        {
+            let _guard = budget.metadata_guard(parent)?;
+            make_dir(&marker)?;
+        }
+        if fs::symlink_metadata(path).is_ok() {
+            return Err(WalletError::Io);
+        }
+        // Keep an incomplete archive under a private evidence name. The final
+        // requested path appears only after a complete durable trailer.
+        let temporary = parent.join(format!(".llwr-export-{}.partial", random_name()?));
+        let file = {
+            let _guard = budget.metadata_guard(parent)?;
+            new_file(&temporary)?
+        };
+        let mut output = BudgetedWriter {
+            file,
+            budget: budget.clone(),
+        };
+        let selection = if let Some(snapshot) = &self.export_snapshot {
+            Some(snapshot.clone())
+        } else if let Some(head) = self.joint.as_ref() {
+            Some(ExportSelection {
+                selected_head: head.selected_head_bytes().map_err(joint_error)?,
+                metadata_objects: head.selected_backup_objects().map_err(joint_error)?,
+            })
+        } else {
+            None
+        };
+        let selected = if let Some(selection) = selection {
+            let selected = selection.selected_head;
+            output
+                .write_all(JOINT_EXPORT)
+                .map_err(|_| WalletError::Io)?;
+            write_bounded_bytes(&mut output, &selected, 4096)?;
+            let objects = selection.metadata_objects;
+            if objects.len() != 3 {
+                return Err(WalletError::Artifact);
+            }
+            output
+                .write_all(&3u32.to_le_bytes())
+                .map_err(|_| WalletError::Io)?;
+            for (hash, bytes) in objects {
+                if digest(&bytes) != hash {
+                    return Err(WalletError::Artifact);
+                }
+                output.write_all(&hash).map_err(|_| WalletError::Io)?;
+                write_bounded_bytes(&mut output, &bytes, 1024 * 1024)?;
+            }
+            // Exact legacy ciphertext remains unique retained evidence. It is
+            // streamed as ciphertext and never decoded with the new page codec.
+            output
+                .write_all(&[u8::from(self.legacy_source.is_some())])
+                .map_err(|_| WalletError::Io)?;
+            if let Some(hash) = self.legacy_source {
+                let mut source = open_readonly_object(&self.path(hash), MAX_LEGACY_CIPHER)?;
+                let length = source.metadata().map_err(|_| WalletError::Io)?.len();
+                output
+                    .write_all(&hash)
+                    .and_then(|_| output.write_all(&length.to_le_bytes()))
+                    .map_err(|_| WalletError::Io)?;
+                copy_hashed_controlled(
+                    &mut source,
+                    &mut output,
+                    length,
+                    hash,
+                    self.export_control.as_ref(),
+                )?;
+            }
+            Some(selected)
+        } else {
+            output.write_all(EXPORT).map_err(|_| WalletError::Io)?;
+            None
+        };
+        let head = encode_anchor(&self.anchor)?;
+        output
+            .write_all(&(head.len() as u32).to_le_bytes())
+            .and_then(|_| output.write_all(&head))
+            .map_err(|_| WalletError::Io)?;
+        let mut pending = vec![(self.anchor.manifest, 0usize)];
+        while let Some((hash, depth)) = pending.pop() {
+            // Manifest ancestry is processed sequentially, not at tree depth.
+            if depth > MAX_DEPTH {
+                return Err(WalletError::Limit);
+            }
+            let mark = marker.join(hex::encode(hash));
+            let marker_result = {
+                let _guard = budget.metadata_guard(&marker)?;
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(&mark)
+            };
+            match marker_result {
+                Ok(_) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(WalletError::Io),
+            }
+            let ciphertext = self.read_cipher(hash)?;
+            let object = self.decode_object(&ciphertext)?;
+            match object {
+                Object::Manifest {
+                    generation,
+                    previous,
+                    root,
+                    metadata,
+                } => {
+                    if metadata.len() > MAX_METADATA || (generation == 0) != previous.is_none() {
+                        return Err(WalletError::Artifact);
+                    }
+                    if let Some(previous) = previous {
+                        match self.read_object(previous)? {
+                            Object::Manifest {
+                                generation: prior, ..
+                            } if prior.checked_add(1) == Some(generation) => (),
+                            _ => return Err(WalletError::Artifact),
+                        }
+                        pending.push((previous, 0));
+                    }
+                    if let Some(root) = root {
+                        self.load_page(&root)?;
+                        pending.push((root.hash, 0));
+                    }
+                }
+                Object::Branch { children } => {
+                    validate_branch(&children)?;
+                    for child in children.into_iter().rev() {
+                        self.load_page(&child)?;
+                        pending.push((child.hash, depth + 1));
+                    }
+                }
+                Object::Leaf { rows } => {
+                    validate_leaf(&rows)?;
+                    for row in rows.into_iter().rev() {
+                        self.read_record(&row)?;
+                        pending.push((row.record, depth + 1));
+                    }
+                }
+                Object::Record { key, value } => {
+                    check_key(&key)?;
+                    if value.len() > MAX_VALUE {
+                        return Err(WalletError::Limit);
+                    }
+                }
+            }
+            output
+                .write_all(&hash)
+                .and_then(|_| output.write_all(&(ciphertext.len() as u32).to_le_bytes()))
+                .and_then(|_| output.write_all(&ciphertext))
+                .map_err(|_| WalletError::Io)?;
+        }
+        // Explicit trailer: truncated archives cannot be reported as complete.
+        output
+            .write_all(&[0; 32])
+            .and_then(|_| output.write_all(&0u32.to_le_bytes()))
+            .map_err(|_| WalletError::Io)?;
+        output.sync_all().map_err(|_| WalletError::Io)?;
+        drop(output);
+        sync_dir(parent)?;
+        self.check_current()?;
+        if let Some(selected) = selected {
+            if self.export_snapshot.is_none() {
+                if self
+                    .joint_head()?
+                    .selected_head_bytes()
+                    .map_err(joint_error)?
+                    != selected
+                {
+                    return Err(WalletError::JournalRollback);
+                }
+            }
+        }
+        self.check_export_control()?;
+        {
+            let _guard = budget.metadata_guard(parent)?;
+            fs::hard_link(&temporary, path).map_err(|_| WalletError::Io)?;
+        }
+        sync_dir(parent)?;
+        for entry in fs::read_dir(&marker).map_err(|_| WalletError::Io)? {
+            self.check_export_control()?;
+            let entry = entry.map_err(|_| WalletError::Io)?;
+            fs::remove_file(entry.path()).map_err(|_| WalletError::Io)?;
+        }
+        fs::remove_dir(&marker).map_err(|_| WalletError::Io)?;
+        Ok(())
+    }
+
+    /// Restore one exact private generation against the already retained
+    /// independent keyring. No head, key or identity is created or replaced.
+    /// Public cache pages are reconstructible and are not granted authority by
+    /// this archive; the observer still has to restore or repair their exact
+    /// protected roots before any financial command can run.
+    pub(crate) fn restore_joint(
+        directory: &Path,
+        keyring: &Path,
+        archive: &Path,
+        context: JointContext,
+        wallet: Hash,
+    ) -> Result<Self> {
+        Self::restore_joint_with_control(
+            directory,
+            keyring,
+            archive,
+            context,
+            wallet,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + std::time::Duration::from_secs(1800),
+        )
+    }
+
+    pub(crate) fn restore_joint_with_control(
+        directory: &Path,
+        keyring: &Path,
+        archive: &Path,
+        context: JointContext,
+        wallet: Hash,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let control = (cancel, deadline);
+        let check = || {
+            if control.0.load(Ordering::Acquire) || Instant::now() >= control.1 {
+                Err(WalletError::Busy)
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        private_dir(keyring)?;
+        let owner = lock(keyring, false)?;
+        let actual = read_private(&keyring.join("current-head"), 4096)?;
+        let identity_raw = Zeroizing::new(read_private(&keyring.join("identity.txt"), 256)?);
+        let identity: x25519::Identity = std::str::from_utf8(&identity_raw)
+            .map_err(|_| WalletError::Encryption)?
+            .parse()
+            .map_err(|_| WalletError::Encryption)?;
+        let mut input = open_private_archive(archive)?;
+        let original = input.metadata().map_err(|_| WalletError::Io)?;
+        // First pass authenticates the complete input and decodes ONLY the
+        // manifest selected by the actual protected head. No archive-controlled
+        // budget or destination object is admitted before this finishes.
+        let mut first = ArchiveReader {
+            file: &mut input,
+            hash: Sha256::new(),
+            length: 0,
+            control: &control,
+        };
+        let checked =
+            checked_restore_archive(&mut first, &actual, &context, wallet, &identity, None)?;
+        let archive_length = first.length;
+        let archive_sha: Hash = first.hash.finalize().into();
+        if archive_length != original.len() {
+            return Err(WalletError::Artifact);
+        }
+        check()?;
+        if read_private(&keyring.join("current-head"), 4096)? != actual {
+            return Err(WalletError::JournalRollback);
+        }
+        let destination = restore_destination(directory)?;
+        let stage_path = restore_stage_path(directory, keyring)?;
+        let stage = RestoreStage {
+            version: 1,
+            selected_head_sha: digest(&actual),
+            archive_sha,
+            archive_length,
+            wallet,
+            context: context_digest(&context)?,
+            destination,
+        };
+        let parent = directory.parent().ok_or(WalletError::Io)?;
+        let budget = MaintenanceBudget {
+            requirement: Arc::new(Mutex::new(checked.requirement)),
+            protected_devices: [
+                fs::metadata(parent).map_err(|_| WalletError::Io)?.dev(),
+                fs::metadata(keyring).map_err(|_| WalletError::Io)?.dev(),
+            ],
+            control: Some(control.clone()),
+        };
+        match fs::symlink_metadata(&stage_path) {
+            Ok(_) => verify_restore_stage(&stage_path, &identity, &stage)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Refuse an unrelated or already-complete destination. The
+                // protected sidecar is installed before creating the directory,
+                // making a kill between mkdir and journal linking resumable.
+                match fs::symlink_metadata(directory) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    _ => return Err(WalletError::Artifact),
+                }
+                let raw =
+                    Zeroizing::new(serde_json::to_vec(&stage).map_err(|_| WalletError::Artifact)?);
+                if raw.len() > 4096 {
+                    return Err(WalletError::Limit);
+                }
+                let cipher = age::encrypt(&identity.to_public(), &raw)
+                    .map_err(|_| WalletError::Encryption)?;
+                let temporary =
+                    keyring.join(format!(".llwr-restore-stage-{}.partial", random_name()?));
+                let file = {
+                    let _guard = budget.metadata_guard(keyring)?;
+                    new_file(&temporary)?
+                };
+                let mut writer = BudgetedWriter {
+                    file,
+                    budget: budget.clone(),
+                };
+                writer.write_all(&cipher).map_err(|_| WalletError::Io)?;
+                writer.sync_all().map_err(|_| WalletError::Io)?;
+                sync_dir(keyring)?;
+                {
+                    let _guard = budget.metadata_guard(keyring)?;
+                    fs::hard_link(&temporary, &stage_path).map_err(|_| WalletError::Io)?;
+                }
+                sync_dir(keyring)?;
+                verify_restore_stage(&stage_path, &identity, &stage)?;
+            }
+            Err(_) => return Err(WalletError::Io),
+        }
+        match fs::symlink_metadata(directory) {
+            Ok(_) => private_dir(directory)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let _guard = budget.metadata_guard(parent)?;
+                make_dir(directory)?;
+                sync_dir(parent)?;
+            }
+            Err(_) => return Err(WalletError::Io),
+        }
+        locations(directory, keyring)?;
+        let inner_stage = directory.join(RESTORE_STAGE);
+        match fs::symlink_metadata(&inner_stage) {
+            Ok(_) => verify_restore_stage(&inner_stage, &identity, &stage)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Keyring and object store can be on different filesystems;
+                // publish an independently durable equal ciphertext, not a
+                // cross-device hardlink or a new wrapping identity.
+                let cipher = read_private(&stage_path, 16 * 1024)?;
+                publish_restore_stage(directory, &inner_stage, &cipher, &budget)?;
+                verify_restore_stage(&inner_stage, &identity, &stage)?;
+            }
+            Err(_) => return Err(WalletError::Io),
+        }
+        let objects = directory.join("objects");
+        match fs::symlink_metadata(&objects) {
+            Ok(_) => private_dir(&objects)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let _guard = budget.metadata_guard(directory)?;
+                make_dir(&objects)?;
+                sync_dir(directory)?;
+            }
+            Err(_) => return Err(WalletError::Io),
+        }
+        input
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| WalletError::Io)?;
+        let mut second = ArchiveReader {
+            file: &mut input,
+            hash: Sha256::new(),
+            length: 0,
+            control: &control,
+        };
+        let repeated = checked_restore_archive(
+            &mut second,
+            &actual,
+            &context,
+            wallet,
+            &identity,
+            Some((&objects, &budget)),
+        )?;
+        let second_length = second.length;
+        let second_sha: Hash = second.hash.finalize().into();
+        if second_length != archive_length
+            || second_sha != archive_sha
+            || repeated.anchor != checked.anchor
+            || repeated.legacy != checked.legacy
+            || repeated.requirement != checked.requirement
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        let after = input.metadata().map_err(|_| WalletError::Io)?;
+        if after.dev() != original.dev()
+            || after.ino() != original.ino()
+            || after.len() != original.len()
+        {
+            return Err(WalletError::Artifact);
+        }
+        sync_dir(&objects)?;
+        sync_dir(directory)?;
+        check()?;
+        if read_private(&keyring.join("current-head"), 4096)? != actual {
+            return Err(WalletError::JournalRollback);
+        }
+        drop(owner);
+        // Actual head/keyring ownership, exact source and complete audits remain
+        // mandatory on EVERY retry. The resume journal never mints authority.
+        let head =
+            OpenedJointHead::open(keyring, &objects, context, wallet).map_err(joint_error)?;
+        if head.selected_head_bytes().map_err(joint_error)? != actual {
+            return Err(WalletError::JournalRollback);
+        }
+        let mut restored = Self::open_joint_internal(directory, head, true)?;
+        restored.export_control = Some(control);
+        restored.maintenance_space = budget.requirement.clone();
+        if encode_anchor(&restored.anchor)? != checked.anchor
+            || restored.legacy_source != checked.legacy
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        restored.audit_retained_ancestry()?;
+        crate::wallet_store::audit_export_engine(&mut restored)?;
+        restored.check_export_control()?;
+        restored.check_current()?;
+        verify_restore_stage(&stage_path, &restored.identity, &stage)?;
+        verify_restore_stage(&inner_stage, &restored.identity, &stage)?;
+        fs::remove_file(&inner_stage).map_err(|_| WalletError::Io)?;
+        sync_dir(directory)?;
+        fs::remove_file(&stage_path).map_err(|_| WalletError::Io)?;
+        sync_dir(keyring)?;
+        restored.export_control = None;
+        Ok(restored)
+    }
+
+    /// Backup/restore qualification walks all retained private generations in
+    /// bounded memory. Ordinary reopen and point queries never perform this.
+    fn audit_retained_ancestry(&mut self) -> Result<()> {
+        self.check_current()?;
+        let budget = self.maintenance_budget()?;
+        let marker = self
+            .directory
+            .join(format!(".llwr-audit-seen-{}", random_name()?));
+        {
+            let _guard = budget.metadata_guard(&self.directory)?;
+            make_dir(&marker)?;
+        }
+        let mut pending = vec![(self.anchor.manifest, 0usize, Some(self.anchor.generation))];
+        while let Some((hash, depth, expected_generation)) = pending.pop() {
+            self.check_export_control()?;
+            if depth > MAX_DEPTH {
+                return Err(WalletError::Limit);
+            }
+            let object = self.read_object(hash)?;
+            if let Some(expected) = expected_generation {
+                if !matches!(&object, Object::Manifest { generation, .. } if *generation == expected)
+                {
+                    return Err(WalletError::Artifact);
+                }
+            }
+            let mark = marker.join(hex::encode(hash));
+            let marker_result = {
+                let _guard = budget.metadata_guard(&marker)?;
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(&mark)
+            };
+            match marker_result {
+                Ok(_) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(WalletError::Io),
+            }
+            match object {
+                Object::Manifest {
+                    generation,
+                    previous,
+                    root,
+                    metadata,
+                } => {
+                    if expected_generation != Some(generation) || metadata.len() > MAX_METADATA {
+                        return Err(WalletError::Artifact);
+                    }
+                    match (generation, previous) {
+                        (0, None) => (),
+                        (0, Some(_)) | (_, None) => return Err(WalletError::Artifact),
+                        (_, Some(prior)) => pending.push((prior, 0, Some(generation - 1))),
+                    }
+                    if let Some(root) = root {
+                        self.load_page(&root)?;
+                        pending.push((root.hash, 0, None));
+                    }
+                }
+                Object::Branch { children } => {
+                    if expected_generation.is_some() {
+                        return Err(WalletError::Artifact);
+                    }
+                    validate_branch(&children)?;
+                    for child in children.into_iter().rev() {
+                        self.load_page(&child)?;
+                        pending.push((child.hash, depth + 1, None));
+                    }
+                }
+                Object::Leaf { rows } => {
+                    if expected_generation.is_some() {
+                        return Err(WalletError::Artifact);
+                    }
+                    validate_leaf(&rows)?;
+                    for row in rows.into_iter().rev() {
+                        self.read_record(&row)?;
+                        pending.push((row.record, depth + 1, None));
+                    }
+                }
+                Object::Record { key, value } => {
+                    if expected_generation.is_some() || value.len() > MAX_VALUE {
+                        return Err(WalletError::Artifact);
+                    }
+                    check_key(&key)?;
+                }
+            }
+        }
+        for entry in fs::read_dir(&marker).map_err(|_| WalletError::Io)? {
+            self.check_export_control()?;
+            fs::remove_file(entry.map_err(|_| WalletError::Io)?.path())
+                .map_err(|_| WalletError::Io)?;
+        }
+        fs::remove_dir(&marker).map_err(|_| WalletError::Io)?;
+        self.check_current()
+    }
+
+    fn check_current(&mut self) -> Result<()> {
+        self.check_export_control()?;
+        if self.poisoned {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        if self.export_snapshot.is_some() {
+            // Backup-only reader pins one immutable chosen generation. Later
+            // actor commits do not turn it into current financial authority.
+            self.read_cipher(self.anchor.manifest)?;
+            return Ok(());
+        }
+        if let Some(head) = self.joint.as_ref() {
+            if let Some(source) = self.staging_source {
+                // No chunk is selected. All staged generations remain tied to
+                // the exact old head until one final joint activation.
+                if head.selection_hash().map_err(joint_error)? != source {
+                    return Err(WalletError::JournalRollback);
+                }
+                if self.migration_staging
+                    && !matches!(
+                        head.private_selection(),
+                        Err(cec_abci::joint_head::Error::MigrationRequired)
+                    )
+                {
+                    return Err(WalletError::JournalRollback);
+                }
+                if self.anchor.manifest != [0; 32] {
+                    self.read_cipher(self.anchor.manifest)?;
+                }
+                return Ok(());
+            }
+            let selected = head.private_selection().map_err(joint_error)?;
+            if selected.manifest_cipher_sha != self.anchor.manifest
+                || selected.generation != self.anchor.generation
+                || selected.wallet != self.anchor.wallet
+                || context_digest(&selected.context)? != self.anchor.context
+                || selected.rooted_manifest_commitment != digest(&encode_anchor(&self.anchor)?)
+            {
+                return Err(WalletError::JournalRollback);
+            }
+            self.read_cipher(self.anchor.manifest)?;
+            return Ok(());
+        }
+        let (actual, head_bytes) = read_anchor(&self.keyring)?;
+        self.work.head_reads = self.work.head_reads.saturating_add(1);
+        self.work.head_bytes_read = self.work.head_bytes_read.saturating_add(head_bytes as u64);
+        if actual.wallet != self.anchor.wallet
+            || actual.context != self.anchor.context
+            || actual.generation != self.anchor.generation
+            || actual.manifest != self.anchor.manifest
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        // A cached in-memory root does not excuse a missing selected manifest.
+        // This is one bounded ciphertext read, never a history walk.
+        self.read_cipher(self.anchor.manifest)?;
+        Ok(())
+    }
+    fn path(&self, hash: Hash) -> PathBuf {
+        self.directory.join("objects").join(hex::encode(hash))
+    }
+    fn read_cipher(&mut self, hash: Hash) -> Result<Vec<u8>> {
+        self.check_export_control()?;
+        let bytes = read_private(&self.path(hash), MAX_CIPHER)?;
+        self.work.objects_read = self.work.objects_read.saturating_add(1);
+        self.work.ciphertext_read = self.work.ciphertext_read.saturating_add(bytes.len() as u64);
+        if digest(&bytes) != hash {
+            return Err(WalletError::Artifact);
+        }
+        Ok(bytes)
+    }
+    fn check_export_control(&self) -> Result<()> {
+        if let Some((cancel, deadline)) = &self.export_control {
+            if cancel.load(Ordering::Acquire) || Instant::now() >= *deadline {
+                return Err(WalletError::Busy);
+            }
+        }
+        Ok(())
+    }
+    fn decode_object(&mut self, ciphertext: &[u8]) -> Result<Object> {
+        let decryptor =
+            age::Decryptor::new_buffered(ciphertext).map_err(|_| WalletError::Encryption)?;
+        let mut reader = decryptor
+            .decrypt(std::iter::once(&self.identity as &dyn age::Identity))
+            .map_err(|_| WalletError::Encryption)?;
+        let mut raw = Zeroizing::new(Vec::new());
+        (&mut reader)
+            .take((MAX_OBJECT + 1) as u64)
+            .read_to_end(&mut raw)
+            .map_err(|_| WalletError::Encryption)?;
+        drop(reader);
+        self.work.plaintext_decrypted = self
+            .work
+            .plaintext_decrypted
+            .saturating_add(raw.len() as u64);
+        if raw.len() > MAX_OBJECT {
+            return Err(WalletError::Limit);
+        }
+        let envelope: Envelope = serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+        if envelope.schema != SCHEMA
+            || envelope.wallet != self.anchor.wallet
+            || envelope.context != self.anchor.context
+        {
+            return Err(WalletError::Artifact);
+        }
+        match &envelope.object {
+            Object::Leaf { .. } | Object::Branch { .. } => {
+                self.work.index_pages_decoded = self.work.index_pages_decoded.saturating_add(1)
+            }
+            Object::Record { .. } => {
+                self.work.records_decoded = self.work.records_decoded.saturating_add(1)
+            }
+            Object::Manifest { .. } => {
+                self.work.manifests_decoded = self.work.manifests_decoded.saturating_add(1)
+            }
+        }
+        Ok(envelope.object)
+    }
+    fn read_object(&mut self, hash: Hash) -> Result<Object> {
+        let bytes = self.read_cipher(hash)?;
+        self.decode_object(&bytes)
+    }
+    fn write_object(&mut self, object: Object) -> Result<Hash> {
+        let raw = Zeroizing::new(
+            serde_json::to_vec(&Envelope {
+                schema: SCHEMA.into(),
+                wallet: self.anchor.wallet,
+                context: self.anchor.context,
+                object,
+            })
+            .map_err(|_| WalletError::Artifact)?,
+        );
+        if raw.len() > MAX_OBJECT {
+            return Err(WalletError::Limit);
+        }
+        self.work.encryption_calls = self.work.encryption_calls.saturating_add(1);
+        self.work.plaintext_encrypted = self
+            .work
+            .plaintext_encrypted
+            .saturating_add(raw.len() as u64);
+        let bytes =
+            age::encrypt(&self.identity.to_public(), &raw).map_err(|_| WalletError::Encryption)?;
+        if bytes.len() > MAX_CIPHER {
+            return Err(WalletError::Limit);
+        }
+        let hash = digest(&bytes);
+        if let Some(head) = self.joint.as_mut() {
+            let staged = head.stage_ciphertext_object(&bytes).map_err(joint_error)?;
+            if staged != hash {
+                return Err(WalletError::Artifact);
+            }
+            self.work.objects_written = self.work.objects_written.saturating_add(1);
+            self.work.ciphertext_written = self
+                .work
+                .ciphertext_written
+                .saturating_add(bytes.len() as u64);
+            #[cfg(test)]
+            self.trip(Failpoint::ObjectDurable)?;
+            return Ok(hash);
+        }
+        #[cfg(test)]
+        self.trip(Failpoint::ObjectWrite)?;
+        let mut file = new_file(&self.path(hash))?;
+        file.write_all(&bytes).map_err(|_| WalletError::Io)?;
+        #[cfg(test)]
+        self.trip(Failpoint::ObjectSync)?;
+        file.sync_all().map_err(|_| WalletError::Io)?;
+        sync_dir(&self.directory.join("objects"))?;
+        self.work.objects_written = self.work.objects_written.saturating_add(1);
+        self.work.ciphertext_written = self
+            .work
+            .ciphertext_written
+            .saturating_add(bytes.len() as u64);
+        self.work.syncs = self.work.syncs.saturating_add(2);
+        #[cfg(test)]
+        self.trip(Failpoint::ObjectDurable)?;
+        Ok(hash)
+    }
+    fn load_page(&mut self, expected: &Reference) -> Result<Object> {
+        check_reference(expected)?;
+        let page = self.read_object(expected.hash)?;
+        let (min, max, count) = match &page {
+            Object::Leaf { rows } => {
+                validate_leaf(rows)?;
+                (
+                    rows[0].key.clone(),
+                    rows[rows.len() - 1].key.clone(),
+                    rows.len() as u64,
+                )
+            }
+            Object::Branch { children } => {
+                validate_branch(children)?;
+                (
+                    children[0].min.clone(),
+                    children[children.len() - 1].max.clone(),
+                    sum_counts(children)?,
+                )
+            }
+            _ => return Err(WalletError::Artifact),
+        };
+        if min != expected.min || max != expected.max || count != expected.count {
+            return Err(WalletError::Artifact);
+        }
+        Ok(page)
+    }
+    fn read_record(&mut self, row: &Row) -> Result<Zeroizing<Vec<u8>>> {
+        match self.read_object(row.record)? {
+            Object::Record { key, value } if key == row.key && value.len() <= MAX_VALUE => {
+                Ok(Zeroizing::new(value))
+            }
+            _ => Err(WalletError::Artifact),
+        }
+    }
+    fn write_page(&mut self, page: Object) -> Result<Reference> {
+        let (min, max, count) = match &page {
+            Object::Leaf { rows } => {
+                validate_leaf(rows)?;
+                (
+                    rows[0].key.clone(),
+                    rows[rows.len() - 1].key.clone(),
+                    rows.len() as u64,
+                )
+            }
+            Object::Branch { children } => {
+                validate_branch(children)?;
+                (
+                    children[0].min.clone(),
+                    children[children.len() - 1].max.clone(),
+                    sum_counts(children)?,
+                )
+            }
+            _ => return Err(WalletError::Artifact),
+        };
+        Ok(Reference {
+            hash: self.write_object(page)?,
+            min,
+            max,
+            count,
+        })
+    }
+    fn insert(&mut self, reference: &Reference, row: Row, depth: usize) -> Result<Vec<Reference>> {
+        if depth >= MAX_DEPTH {
+            return Err(WalletError::Limit);
+        }
+        match self.load_page(reference)? {
+            Object::Leaf { mut rows } => {
+                match rows.binary_search_by(|old| old.key.cmp(&row.key)) {
+                    Ok(i) => rows[i] = row,
+                    Err(i) => rows.insert(i, row),
+                }
+                if rows.len() <= FANOUT {
+                    return Ok(vec![self.write_page(Object::Leaf { rows })?]);
+                }
+                let right = rows.split_off(rows.len() / 2);
+                Ok(vec![
+                    self.write_page(Object::Leaf { rows })?,
+                    self.write_page(Object::Leaf { rows: right })?,
+                ])
+            }
+            Object::Branch { mut children } => {
+                let index = children
+                    .iter()
+                    .position(|r| row.key <= r.max)
+                    .unwrap_or(children.len() - 1);
+                let replacements = self.insert(&children[index], row, depth + 1)?;
+                children.splice(index..=index, replacements);
+                if children.len() <= FANOUT {
+                    return Ok(vec![self.write_page(Object::Branch { children })?]);
+                }
+                let right = children.split_off(children.len() / 2);
+                Ok(vec![
+                    self.write_page(Object::Branch { children })?,
+                    self.write_page(Object::Branch { children: right })?,
+                ])
+            }
+            _ => Err(WalletError::Artifact),
+        }
+    }
+    fn collect_range(
+        &mut self,
+        reference: &Reference,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+        after: Option<&[u8]>,
+        output: &mut RangeRows,
+        depth: usize,
+    ) -> Result<()> {
+        if depth >= MAX_DEPTH {
+            return Err(WalletError::Limit);
+        }
+        match self.load_page(reference)? {
+            Object::Leaf { rows } => {
+                for row in rows {
+                    if lower.is_none_or(|k| row.key.as_slice() >= k)
+                        && upper.is_none_or(|k| row.key.as_slice() < k)
+                        && after.is_none_or(|k| row.key.as_slice() > k)
+                    {
+                        if output.rows.len() == output.limit {
+                            output.more = true;
+                            break;
+                        }
+                        let value = self.read_record(&row)?;
+                        let bytes = row
+                            .key
+                            .len()
+                            .checked_add(value.len())
+                            .ok_or(WalletError::Limit)?;
+                        if output
+                            .bytes
+                            .checked_add(bytes)
+                            .is_none_or(|bytes| bytes > output.byte_limit)
+                        {
+                            if output.rows.is_empty() {
+                                return Err(WalletError::Limit);
+                            }
+                            output.more = true;
+                            break;
+                        }
+                        output.bytes += bytes;
+                        output.rows.push((row.key, value));
+                    }
+                }
+            }
+            Object::Branch { children } => {
+                for child in children {
+                    if lower.is_none_or(|k| child.max.as_slice() >= k)
+                        && upper.is_none_or(|k| child.min.as_slice() < k)
+                        && after.is_none_or(|k| child.max.as_slice() > k)
+                    {
+                        self.collect_range(&child, lower, upper, after, output, depth + 1)?;
+                        if output.more {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => return Err(WalletError::Artifact),
+        }
+        Ok(())
+    }
+
+    fn remove_index(
+        &mut self,
+        reference: &Reference,
+        key: &[u8],
+        depth: usize,
+    ) -> Result<(Option<Reference>, bool)> {
+        if depth >= MAX_DEPTH {
+            return Err(WalletError::Limit);
+        }
+        match self.load_page(reference)? {
+            Object::Leaf { mut rows } => {
+                let Ok(index) = rows.binary_search_by(|row| row.key.as_slice().cmp(key)) else {
+                    return Ok((Some(reference.clone()), false));
+                };
+                rows.remove(index);
+                if rows.is_empty() {
+                    Ok((None, true))
+                } else {
+                    Ok((Some(self.write_page(Object::Leaf { rows })?), true))
+                }
+            }
+            Object::Branch { mut children } => {
+                let Some(index) = children
+                    .iter()
+                    .position(|child| key >= child.min.as_slice() && key <= child.max.as_slice())
+                else {
+                    return Ok((Some(reference.clone()), false));
+                };
+                let (replacement, changed) = self.remove_index(&children[index], key, depth + 1)?;
+                if !changed {
+                    return Ok((Some(reference.clone()), false));
+                }
+                match replacement {
+                    Some(child) => {
+                        children[index] = child;
+                        self.rebalance_children(&mut children, index)?;
+                    }
+                    None => {
+                        children.remove(index);
+                    }
+                }
+                match children.len() {
+                    0 => Ok((None, true)),
+                    _ => Ok((Some(self.write_page(Object::Branch { children })?), true)),
+                }
+            }
+            _ => Err(WalletError::Artifact),
+        }
+    }
+    fn rebalance_children(&mut self, children: &mut Vec<Reference>, index: usize) -> Result<()> {
+        if children.len() < 2 {
+            return Ok(());
+        }
+        let child = self.load_page(&children[index])?;
+        let occupancy = match &child {
+            Object::Leaf { rows } => rows.len(),
+            Object::Branch { children } => children.len(),
+            _ => return Err(WalletError::Artifact),
+        };
+        if occupancy >= FANOUT / 2 {
+            return Ok(());
+        }
+        let left = if index == 0 { 0 } else { index - 1 };
+        let right = left + 1;
+        let first = if index == left {
+            child.clone()
+        } else {
+            self.load_page(&children[left])?
+        };
+        let second = if index == right {
+            child
+        } else {
+            self.load_page(&children[right])?
+        };
+        let replacements = match (first, second) {
+            (Object::Leaf { mut rows }, Object::Leaf { rows: next }) => {
+                rows.extend(next);
+                if rows.len() <= FANOUT {
+                    vec![self.write_page(Object::Leaf { rows })?]
+                } else {
+                    let next = rows.split_off(rows.len() / 2);
+                    vec![
+                        self.write_page(Object::Leaf { rows })?,
+                        self.write_page(Object::Leaf { rows: next })?,
+                    ]
+                }
+            }
+            (Object::Branch { children: mut refs }, Object::Branch { children: next }) => {
+                refs.extend(next);
+                if refs.len() <= FANOUT {
+                    vec![self.write_page(Object::Branch { children: refs })?]
+                } else {
+                    let next = refs.split_off(refs.len() / 2);
+                    vec![
+                        self.write_page(Object::Branch { children: refs })?,
+                        self.write_page(Object::Branch { children: next })?,
+                    ]
+                }
+            }
+            _ => return Err(WalletError::Artifact),
+        };
+        children.splice(left..=right, replacements);
+        Ok(())
+    }
+    fn audit_page(&mut self, reference: &Reference, depth: usize) -> Result<u64> {
+        if depth >= MAX_DEPTH {
+            return Err(WalletError::Limit);
+        }
+        let count = match self.load_page(reference)? {
+            Object::Leaf { rows } => {
+                for row in &rows {
+                    self.read_record(row)?;
+                }
+                rows.len() as u64
+            }
+            Object::Branch { children } => {
+                let mut count = 0u64;
+                for child in children {
+                    count = count
+                        .checked_add(self.audit_page(&child, depth + 1)?)
+                        .ok_or(WalletError::Limit)?;
+                }
+                count
+            }
+            _ => return Err(WalletError::Artifact),
+        };
+        if count != reference.count {
+            return Err(WalletError::Artifact);
+        }
+        Ok(count)
+    }
+    #[cfg(test)]
+    pub fn fail_once(&mut self, failpoint: Failpoint) {
+        self.failpoint = Some(failpoint);
+    }
+    #[cfg(test)]
+    pub(crate) fn fail_next_joint_migration(failpoint: Failpoint) {
+        NEXT_JOINT_MIGRATION_FAILURE.with(|failure| failure.set(Some(failpoint)));
+    }
+    #[cfg(test)]
+    pub(crate) fn set_crash_receipt(writer: File) {
+        TEST_CRASH_RECEIPT.with(|receipt| *receipt.borrow_mut() = Some(writer));
+    }
+    #[cfg(test)]
+    fn trip(&mut self, at: Failpoint) -> Result<()> {
+        if matches!(
+            (self.failpoint, at),
+            (
+                Some(Failpoint::KillManifestDurable),
+                Failpoint::ManifestDurable
+            ) | (Some(Failpoint::KillHeadDurable), Failpoint::HeadDurable)
+                | (Some(Failpoint::KillObjectDurable), Failpoint::ObjectDurable)
+        ) {
+            TEST_CRASH_RECEIPT.with(|receipt| {
+                if let Some(writer) = receipt.borrow_mut().as_mut() {
+                    let marker: &[u8] = match at {
+                        Failpoint::ObjectDurable => b"LLWR_KILL_OBJECT_DURABLE\n",
+                        Failpoint::ManifestDurable => b"LLWR_KILL_MANIFEST_DURABLE\n",
+                        Failpoint::HeadDurable => b"LLWR_KILL_HEAD_DURABLE\n",
+                        _ => unreachable!("invalid test crash boundary"),
+                    };
+                    writer
+                        .write_all(marker)
+                        .expect("test boundary receipt write");
+                }
+            });
+            unsafe {
+                libc::kill(libc::getpid(), libc::SIGKILL);
+            }
+            unreachable!("SIGKILL failed");
+        }
+        if self.failpoint == Some(at) {
+            self.failpoint = None;
+            return Err(WalletError::PersistenceUncertain);
+        }
+        Ok(())
+    }
+}
+
+impl Transaction<'_> {
+    /// Private effects and the completed native/CEC suffix become visible only
+    /// through this single joint protected selection. Every earlier object is
+    /// immutable and unselected until install succeeds.
+    pub(crate) fn commit_joint(self, completed: CompletedReplay) -> Result<u64> {
+        self.select_joint(Some(completed))
+    }
+    fn select_joint(self, completed: Option<CompletedReplay>) -> Result<u64> {
+        self.store.check_current()?;
+        let staged = self.store.staging_source.is_some();
+        let generation = if let Some(generation) = self.store.staging_generation {
+            generation
+        } else {
+            self.store
+                .anchor
+                .generation
+                .checked_add(1)
+                .ok_or(WalletError::Limit)?
+        };
+        let previous = if staged {
+            self.store.staging_parent
+        } else {
+            Some(self.store.anchor.manifest)
+        };
+        self.store.poisoned = true;
+        let manifest = self.store.write_object(Object::Manifest {
+            generation,
+            previous,
+            root: self.root.clone(),
+            metadata: self.metadata.to_vec(),
+        })?;
+        let anchor = Anchor {
+            generation,
+            manifest,
+            ..self.store.anchor.clone()
+        };
+        let len = self.store.read_cipher(manifest)?.len() as u64;
+        #[cfg(test)]
+        self.store.trip(Failpoint::ManifestDurable)?;
+        if staged && completed.is_none() {
+            // A complete legacy source can be converted in bounded chunks. Each
+            // chunk's immutable manifest remains provisional; private/public
+            // authority and legacy-reader fencing still select the old v1 head.
+            self.store
+                .joint_head()?
+                .selection_hash()
+                .map_err(joint_error)?;
+            self.store.anchor = anchor;
+            self.store.root = self.root;
+            self.store.metadata = self.metadata;
+            self.store.persist_migration_stage()?;
+            self.store.poisoned = false;
+            return Ok(generation);
+        }
+        let head = self
+            .store
+            .joint
+            .as_mut()
+            .ok_or(WalletError::NotSynchronized)?;
+        let private = RootedPrivateSelection {
+            source_selection_sha: head.selection_hash().map_err(joint_error)?,
+            manifest_cipher_sha: manifest,
+            manifest_cipher_len: len,
+            generation,
+            wallet: anchor.wallet,
+            context: head.expected_context().clone(),
+            rooted_manifest_commitment: digest(&encode_anchor(&anchor)?),
+            legacy_source_cipher_sha: self.store.legacy_source,
+        };
+        if let Some(completed) = completed {
+            let candidate = completed
+                .candidate(head)
+                .map_err(|_| WalletError::History)?;
+            head.commit_joint(private, candidate).map_err(joint_error)?;
+        } else {
+            head.commit_private(private).map_err(joint_error)?;
+        }
+        #[cfg(test)]
+        self.store.trip(Failpoint::HeadDurable)?;
+        self.store.anchor = anchor;
+        self.store.root = self.root;
+        self.store.metadata = self.metadata;
+        self.store.migration_staging = false;
+        self.store.staging_source = None;
+        self.store.staging_parent = None;
+        self.store.staging_generation = None;
+        self.store.poisoned = false;
+        Ok(generation)
+    }
+    /// Current-key replacement preserves old encrypted bytes through immutable
+    /// prior manifests. Domain-specific append-only rules belong to integration.
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.put_retained(key, value)
+    }
+    pub fn put_retained(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        if key.starts_with(CURRENT_INDEX_PREFIX) {
+            return Err(WalletError::Artifact);
+        }
+        self.put_record(key, value)
+    }
+    pub fn put_current(&mut self, key: &CurrentIndexKey, value: &[u8]) -> Result<()> {
+        self.put_record(key.as_bytes(), value)
+    }
+    /// Removes one current-index reference. All prior selected roots and their
+    /// record bytes remain immutable and reachable through retained ancestry.
+    pub fn remove_current(&mut self, key: &CurrentIndexKey) -> Result<bool> {
+        self.store.check_current()?;
+        let Some(root) = self.root.clone() else {
+            return Ok(false);
+        };
+        self.store.poisoned = true;
+        let (mut root, changed) = self.store.remove_index(&root, key.as_bytes(), 0)?;
+        // Collapse only the root; sibling merging/redistribution preserves
+        // leaf depth underneath it across repeated current-index reuse.
+        for _ in 0..MAX_DEPTH {
+            let Some(reference) = &root else {
+                break;
+            };
+            match self.store.load_page(reference)? {
+                Object::Branch { mut children } if children.len() == 1 => {
+                    root = Some(children.remove(0))
+                }
+                _ => break,
+            }
+        }
+        self.root = root;
+        self.store.poisoned = false;
+        Ok(changed)
+    }
+    fn put_record(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.store.check_current()?;
+        check_key(key)?;
+        if value.len() > MAX_VALUE {
+            return Err(WalletError::Limit);
+        }
+        self.store.poisoned = true;
+        let record = self.store.write_object(Object::Record {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        })?;
+        let row = Row {
+            key: key.to_vec(),
+            record,
+        };
+        let roots = match self.root.clone() {
+            Some(root) => self.store.insert(&root, row, 0)?,
+            None => vec![self.store.write_page(Object::Leaf { rows: vec![row] })?],
+        };
+        self.root = Some(if roots.len() == 1 {
+            roots[0].clone()
+        } else {
+            self.store.write_page(Object::Branch { children: roots })?
+        });
+        self.store.poisoned = false;
+        Ok(())
+    }
+    pub fn set_metadata(&mut self, metadata: &[u8]) -> Result<()> {
+        if metadata.len() > MAX_METADATA {
+            return Err(WalletError::Limit);
+        }
+        self.metadata = Zeroizing::new(metadata.to_vec());
+        Ok(())
+    }
+    pub fn commit(self) -> Result<u64> {
+        if self.store.joint.is_some() {
+            return self.select_joint(None);
+        }
+        self.store.check_current()?;
+        let generation = self
+            .store
+            .anchor
+            .generation
+            .checked_add(1)
+            .ok_or(WalletError::Limit)?;
+        self.store.poisoned = true;
+        let manifest = self.store.write_object(Object::Manifest {
+            generation,
+            previous: Some(self.store.anchor.manifest),
+            root: self.root.clone(),
+            metadata: self.metadata.to_vec(),
+        })?;
+        #[cfg(test)]
+        self.store.trip(Failpoint::ManifestDurable)?;
+        let anchor = Anchor {
+            generation,
+            manifest,
+            ..self.store.anchor.clone()
+        };
+        let temporary = self
+            .store
+            .keyring
+            .join(format!(".current-head-{}.tmp", random_name()?));
+        write_new(&temporary, &encode_anchor(&anchor)?)?;
+        #[cfg(test)]
+        self.store.trip(Failpoint::HeadRename)?;
+        fs::rename(&temporary, self.store.keyring.join("current-head"))
+            .map_err(|_| WalletError::Io)?;
+        #[cfg(test)]
+        self.store.trip(Failpoint::HeadSync)?;
+        sync_dir(&self.store.keyring)?;
+        self.store.work.syncs = self.store.work.syncs.saturating_add(3);
+        #[cfg(test)]
+        self.store.trip(Failpoint::HeadDurable)?;
+        self.store.anchor = anchor;
+        self.store.root = self.root;
+        self.store.metadata = self.metadata;
+        self.store.migration_staging = false;
+        self.store.staging_source = None;
+        self.store.staging_parent = None;
+        self.store.staging_generation = None;
+        self.store.poisoned = false;
+        Ok(generation)
+    }
+}
+
+fn check_key(key: &[u8]) -> Result<()> {
+    // Reserved namespaces have no generic writer path. No verified authority
+    // may be inferred from caller-owned private keys or metadata.
+    if key.is_empty() || key.len() > MAX_KEY || key[0] != b'p' {
+        return Err(WalletError::Artifact);
+    }
+    Ok(())
+}
+fn check_upper_bound(key: &[u8]) -> Result<()> {
+    // The exclusive successor of the complete private namespace is `q`.
+    if key == b"q" {
+        Ok(())
+    } else {
+        check_key(key)
+    }
+}
+fn check_reference(reference: &Reference) -> Result<()> {
+    check_key(&reference.min)?;
+    check_key(&reference.max)?;
+    if reference.count == 0 || reference.min > reference.max {
+        return Err(WalletError::Artifact);
+    }
+    Ok(())
+}
+fn validate_leaf(rows: &[Row]) -> Result<()> {
+    if rows.is_empty() || rows.len() > FANOUT {
+        return Err(WalletError::Artifact);
+    }
+    for row in rows {
+        check_key(&row.key)?;
+    }
+    if rows.windows(2).any(|pair| pair[0].key >= pair[1].key) {
+        return Err(WalletError::Artifact);
+    }
+    Ok(())
+}
+fn validate_branch(children: &[Reference]) -> Result<()> {
+    // A one-child branch can exist transiently during COW deletion; parent
+    // rebalancing or final root collapse happens before selection.
+    if children.is_empty() || children.len() > FANOUT {
+        return Err(WalletError::Artifact);
+    }
+    for child in children {
+        check_reference(child)?;
+    }
+    if children.windows(2).any(|pair| pair[0].max >= pair[1].min) {
+        return Err(WalletError::Artifact);
+    }
+    sum_counts(children)?;
+    Ok(())
+}
+fn sum_counts(children: &[Reference]) -> Result<u64> {
+    children.iter().try_fold(0u64, |count, child| {
+        count.checked_add(child.count).ok_or(WalletError::Limit)
+    })
+}
+fn digest(bytes: &[u8]) -> Hash {
+    Sha256::digest(bytes).into()
+}
+fn encode_anchor(anchor: &Anchor) -> Result<Vec<u8>> {
+    let mut raw = HEAD.to_vec();
+    raw.extend(serde_json::to_vec(anchor).map_err(|_| WalletError::Artifact)?);
+    Ok(raw)
+}
+fn read_anchor(keyring: &Path) -> Result<(Anchor, usize)> {
+    let raw = read_private(&keyring.join("current-head"), 2048)
+        .map_err(|_| WalletError::JournalRollback)?;
+    let encoded = raw.strip_prefix(HEAD).ok_or(WalletError::JournalRollback)?;
+    let anchor: Anchor =
+        serde_json::from_slice(encoded).map_err(|_| WalletError::JournalRollback)?;
+    if anchor.schema != SCHEMA {
+        return Err(WalletError::JournalRollback);
+    }
+    Ok((anchor, raw.len()))
+}
+fn private_dir(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|_| WalletError::Io)?;
+    if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(WalletError::Permissions);
+    }
+    Ok(())
+}
+fn make_dir(path: &Path) -> Result<()> {
+    DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|_| WalletError::Io)?;
+    private_dir(path)?;
+    sync_dir(path.parent().ok_or(WalletError::Io)?)
+}
+fn locations(directory: &Path, keyring: &Path) -> Result<()> {
+    let directory = directory.canonicalize().map_err(|_| WalletError::Io)?;
+    let keyring = keyring.canonicalize().map_err(|_| WalletError::Io)?;
+    if directory.starts_with(&keyring) || keyring.starts_with(&directory) {
+        return Err(WalletError::Permissions);
+    }
+    Ok(())
+}
+fn new_file(path: &Path) -> Result<File> {
+    private_dir(path.parent().ok_or(WalletError::Io)?)?;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| WalletError::Io)
+}
+fn new_readonly_object(path: &Path) -> Result<File> {
+    private_dir(path.parent().ok_or(WalletError::Io)?)?;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o400)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| WalletError::Io)
+}
+fn open_readonly_object(path: &Path, limit: u64) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| WalletError::Io)?;
+    let meta = file.metadata().map_err(|_| WalletError::Io)?;
+    if !meta.is_file()
+        || meta.mode() & 0o777 != 0o400
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.len() == 0
+        || meta.len() > limit
+    {
+        return Err(WalletError::Permissions);
+    }
+    Ok(file)
+}
+fn open_private_archive(path: &Path) -> Result<File> {
+    private_dir(path.parent().ok_or(WalletError::Io)?)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| WalletError::Io)?;
+    let meta = file.metadata().map_err(|_| WalletError::Io)?;
+    if !meta.is_file() || meta.mode() & 0o777 != 0o600 || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(WalletError::Permissions);
+    }
+    Ok(file)
+}
+fn write_bounded_bytes(output: &mut impl Write, bytes: &[u8], bound: usize) -> Result<()> {
+    if bytes.is_empty() || bytes.len() > bound {
+        return Err(WalletError::Limit);
+    }
+    let length = u32::try_from(bytes.len()).map_err(|_| WalletError::Limit)?;
+    output
+        .write_all(&length.to_le_bytes())
+        .and_then(|_| output.write_all(bytes))
+        .map_err(|_| WalletError::Io)
+}
+fn read_u32(input: &mut impl Read) -> Result<u32> {
+    let mut bytes = [0; 4];
+    input
+        .read_exact(&mut bytes)
+        .map_err(|_| WalletError::Artifact)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+fn read_hash(input: &mut impl Read) -> Result<Hash> {
+    let mut hash = [0; 32];
+    input
+        .read_exact(&mut hash)
+        .map_err(|_| WalletError::Artifact)?;
+    Ok(hash)
+}
+fn read_bounded_bytes(input: &mut impl Read, bound: usize) -> Result<Vec<u8>> {
+    let length = read_u32(input)? as usize;
+    if length == 0 || length > bound {
+        return Err(WalletError::Limit);
+    }
+    let mut bytes = vec![0; length];
+    input
+        .read_exact(&mut bytes)
+        .map_err(|_| WalletError::Artifact)?;
+    Ok(bytes)
+}
+/// DATA decoded only from the actual retained current-head under writer.lock.
+/// This local codec has no public replay/private selection constructor.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreHead {
+    version: u32,
+    context: JointContext,
+    wallet: Hash,
+    generation: u64,
+    previous_head: Hash,
+    private_closure: Hash,
+    private_kind: u8,
+    public_record: Hash,
+}
+struct CheckedArchive {
+    anchor: Vec<u8>,
+    legacy: Option<Hash>,
+    requirement: u64,
+}
+struct ArchiveReader<'a> {
+    file: &'a mut File,
+    hash: Sha256,
+    length: u64,
+    control: &'a (Arc<AtomicBool>, Instant),
+}
+impl Read for ArchiveReader<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        if self.control.0.load(Ordering::Acquire) || Instant::now() >= self.control.1 {
+            return Err(std::io::Error::other("RESTORE_CANCELLED_OR_DEADLINE"));
+        }
+        let size = bytes.len().min(MAINTENANCE_QUANTUM);
+        let count = self.file.read(&mut bytes[..size])?;
+        self.length = self
+            .length
+            .checked_add(count as u64)
+            .ok_or_else(|| std::io::Error::other("RESTORE_LENGTH_LIMIT"))?;
+        self.hash.update(&bytes[..count]);
+        Ok(count)
+    }
+}
+fn decode_with_identity(
+    identity: &x25519::Identity,
+    bytes: &[u8],
+    bound: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let decryptor = age::Decryptor::new_buffered(bytes).map_err(|_| WalletError::Encryption)?;
+    let mut reader = decryptor
+        .decrypt(std::iter::once(identity as &dyn age::Identity))
+        .map_err(|_| WalletError::Encryption)?;
+    let mut raw = Zeroizing::new(Vec::new());
+    (&mut reader)
+        .take((bound + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|_| WalletError::Encryption)?;
+    if raw.len() > bound {
+        return Err(WalletError::Limit);
+    }
+    Ok(raw)
+}
+fn checked_restore_archive(
+    input: &mut impl Read,
+    actual: &[u8],
+    context: &JointContext,
+    wallet: Hash,
+    identity: &x25519::Identity,
+    target: Option<(&Path, &MaintenanceBudget)>,
+) -> Result<CheckedArchive> {
+    let raw_head = actual
+        .strip_prefix(b"CEC-WALLET-JOINT-HEAD-v2\n")
+        .ok_or(WalletError::JournalRollback)?;
+    let selected: RestoreHead =
+        serde_json::from_slice(raw_head).map_err(|_| WalletError::Artifact)?;
+    if selected.version != 2
+        || selected.private_kind != 2
+        || selected.context != *context
+        || selected.wallet != wallet
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    // previous_head remains selected DATA; it is never installed or replaced.
+    let _ = selected.previous_head;
+    let mut magic = vec![0; JOINT_EXPORT.len()];
+    input
+        .read_exact(&mut magic)
+        .map_err(|_| WalletError::Artifact)?;
+    if magic != JOINT_EXPORT {
+        return Err(WalletError::Artifact);
+    }
+    if read_bounded_bytes(input, 4096)? != actual {
+        return Err(WalletError::JournalRollback);
+    }
+    if read_u32(input)? != 3 {
+        return Err(WalletError::Artifact);
+    }
+    let mut metadata = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let hash = read_hash(input)?;
+        let bytes = read_bounded_bytes(input, 1024 * 1024)?;
+        if digest(&bytes) != hash
+            || metadata
+                .iter()
+                .any(|(prior, _): &(Hash, Vec<u8>)| *prior == hash)
+        {
+            return Err(WalletError::Artifact);
+        }
+        if let Some((directory, budget)) = target {
+            publish_restore_object(
+                directory,
+                hash,
+                &mut std::io::Cursor::new(&bytes),
+                bytes.len() as u64,
+                budget,
+            )?;
+        }
+        metadata.push((hash, bytes));
+    }
+    let private_bytes = &metadata
+        .iter()
+        .find(|(hash, _)| *hash == selected.private_closure)
+        .ok_or(WalletError::Artifact)?
+        .1;
+    let private: RootedPrivateSelection =
+        serde_json::from_slice(private_bytes).map_err(|_| WalletError::Artifact)?;
+    if private.wallet != wallet
+        || private.context != *context
+        || private.generation != selected.generation
+        || private.manifest_cipher_len == 0
+        || private.manifest_cipher_len > MAX_CIPHER as u64
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    let record = &metadata
+        .iter()
+        .find(|(hash, _)| *hash == selected.public_record)
+        .ok_or(WalletError::Artifact)?
+        .1;
+    let record: serde_json::Value =
+        serde_json::from_slice(record).map_err(|_| WalletError::Artifact)?;
+    let closure: Hash =
+        serde_json::from_value(record.get("closure").ok_or(WalletError::Artifact)?.clone())
+            .map_err(|_| WalletError::Artifact)?;
+    if closure == selected.private_closure
+        || closure == selected.public_record
+        || !metadata.iter().any(|(hash, _)| *hash == closure)
+    {
+        return Err(WalletError::Artifact);
+    }
+    let mut flag = [0];
+    input
+        .read_exact(&mut flag)
+        .map_err(|_| WalletError::Artifact)?;
+    if flag[0] > 1 {
+        return Err(WalletError::Artifact);
+    }
+    let legacy = if flag[0] == 1 {
+        let hash = read_hash(input)?;
+        let mut raw = [0; 8];
+        input
+            .read_exact(&mut raw)
+            .map_err(|_| WalletError::Artifact)?;
+        let length = u64::from_le_bytes(raw);
+        if length == 0 || length > MAX_LEGACY_CIPHER {
+            return Err(WalletError::Limit);
+        }
+        if let Some((directory, budget)) = target {
+            publish_restore_object(directory, hash, input, length, budget)?;
+        } else {
+            copy_hashed(input, &mut std::io::sink(), length, hash)?;
+        }
+        Some(hash)
+    } else {
+        None
+    };
+    if legacy != private.legacy_source_cipher_sha {
+        return Err(WalletError::JournalRollback);
+    }
+    let anchor_bytes = read_bounded_bytes(input, 2048)?;
+    let anchor: Anchor = serde_json::from_slice(
+        anchor_bytes
+            .strip_prefix(HEAD)
+            .ok_or(WalletError::Artifact)?,
+    )
+    .map_err(|_| WalletError::Artifact)?;
+    if anchor.schema != SCHEMA
+        || anchor.wallet != wallet
+        || anchor.context != context_digest(context)?
+        || anchor.generation != selected.generation
+        || anchor.manifest != private.manifest_cipher_sha
+        || digest(&anchor_bytes) != private.rooted_manifest_commitment
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    let mut manifest = None;
+    loop {
+        let hash = read_hash(input)?;
+        let length = read_u32(input)? as usize;
+        if hash == [0; 32] && length == 0 {
+            break;
+        }
+        if hash == [0; 32] || length == 0 || length > MAX_CIPHER {
+            return Err(WalletError::Artifact);
+        }
+        let mut bytes = vec![0; length];
+        input
+            .read_exact(&mut bytes)
+            .map_err(|_| WalletError::Artifact)?;
+        if digest(&bytes) != hash {
+            return Err(WalletError::Artifact);
+        }
+        if hash == private.manifest_cipher_sha {
+            if manifest.is_some() || length as u64 != private.manifest_cipher_len {
+                return Err(WalletError::Artifact);
+            }
+            manifest = Some(bytes.clone());
+        }
+        if let Some((directory, budget)) = target {
+            publish_restore_object(
+                directory,
+                hash,
+                &mut std::io::Cursor::new(&bytes),
+                length as u64,
+                budget,
+            )?;
+        }
+    }
+    let mut tail = [0];
+    if input.read(&mut tail).map_err(|_| WalletError::Artifact)? != 0 {
+        return Err(WalletError::Artifact);
+    }
+    let raw = decode_with_identity(
+        identity,
+        &manifest.ok_or(WalletError::Artifact)?,
+        MAX_OBJECT,
+    )?;
+    let envelope: Envelope = serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+    if envelope.schema != SCHEMA || envelope.wallet != wallet || envelope.context != anchor.context
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    let Object::Manifest {
+        generation,
+        previous,
+        metadata,
+        ..
+    } = envelope.object
+    else {
+        return Err(WalletError::Artifact);
+    };
+    let metadata = Zeroizing::new(metadata);
+    if generation != selected.generation
+        || (generation == 0) != previous.is_none()
+        || metadata.len() > MAX_METADATA
+    {
+        return Err(WalletError::Artifact);
+    }
+    let requirement = crate::wallet_store::maintenance_space_requirement(&metadata)?;
+    Ok(CheckedArchive {
+        anchor: anchor_bytes,
+        legacy,
+        requirement,
+    })
+}
+fn restore_destination(directory: &Path) -> Result<PathBuf> {
+    let parent = directory.parent().ok_or(WalletError::Io)?;
+    private_dir(parent)?;
+    let name = directory.file_name().ok_or(WalletError::Io)?;
+    let path = fs::canonicalize(parent)
+        .map_err(|_| WalletError::Io)?
+        .join(name);
+    if directory.exists() {
+        private_dir(directory)?;
+        if fs::canonicalize(directory).map_err(|_| WalletError::Io)? != path {
+            return Err(WalletError::Permissions);
+        }
+    }
+    Ok(path)
+}
+fn restore_stage_path(directory: &Path, keyring: &Path) -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = restore_destination(directory)?;
+    Ok(keyring.join(format!(
+        ".llwr-restore-stage-{}.age",
+        hex::encode(digest(path.as_os_str().as_bytes()))
+    )))
+}
+fn publish_restore_stage(
+    directory: &Path,
+    final_path: &Path,
+    cipher: &[u8],
+    budget: &MaintenanceBudget,
+) -> Result<()> {
+    if cipher.is_empty() || cipher.len() > 16 * 1024 {
+        return Err(WalletError::Limit);
+    }
+    let temporary = directory.join(format!(".llwr-restore-stage-{}.partial", random_name()?));
+    let file = {
+        let _guard = budget.metadata_guard(directory)?;
+        new_file(&temporary)?
+    };
+    let mut writer = BudgetedWriter {
+        file,
+        budget: budget.clone(),
+    };
+    writer.write_all(cipher).map_err(|_| WalletError::Io)?;
+    writer.sync_all().map_err(|_| WalletError::Io)?;
+    sync_dir(directory)?;
+    {
+        let _guard = budget.metadata_guard(directory)?;
+        fs::hard_link(&temporary, final_path).map_err(|_| WalletError::Io)?;
+    }
+    sync_dir(directory)
+}
+fn verify_restore_stage(
+    path: &Path,
+    identity: &x25519::Identity,
+    expected: &RestoreStage,
+) -> Result<()> {
+    let cipher = read_private(path, 16 * 1024)?;
+    let raw = decode_with_identity(identity, &cipher, 4096)?;
+    let actual: RestoreStage = serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+    if actual != *expected {
+        return Err(WalletError::JournalRollback);
+    }
+    Ok(())
+}
+fn publish_restore_object(
+    directory: &Path,
+    hash: Hash,
+    input: &mut impl Read,
+    length: u64,
+    budget: &MaintenanceBudget,
+) -> Result<()> {
+    if length == 0 || length > MAX_LEGACY_CIPHER {
+        return Err(WalletError::Limit);
+    }
+    let final_path = directory.join(hex::encode(hash));
+    match fs::symlink_metadata(&final_path) {
+        Ok(_) => {
+            let mut existing = open_readonly_object(&final_path, MAX_LEGACY_CIPHER)?;
+            if existing.metadata().map_err(|_| WalletError::Io)?.len() != length {
+                return Err(WalletError::Artifact);
+            }
+            let mut left = [0; MAINTENANCE_QUANTUM];
+            let mut right = [0; MAINTENANCE_QUANTUM];
+            let mut remaining = length;
+            let mut sha = Sha256::new();
+            while remaining > 0 {
+                if budget.control.as_ref().is_some_and(|(cancel, end)| {
+                    cancel.load(Ordering::Acquire) || Instant::now() >= *end
+                }) {
+                    return Err(WalletError::Busy);
+                }
+                let take = remaining.min(left.len() as u64) as usize;
+                input
+                    .read_exact(&mut left[..take])
+                    .map_err(|_| WalletError::Artifact)?;
+                existing
+                    .read_exact(&mut right[..take])
+                    .map_err(|_| WalletError::Artifact)?;
+                if left[..take] != right[..take] {
+                    return Err(WalletError::Artifact);
+                }
+                sha.update(&left[..take]);
+                remaining -= take as u64;
+            }
+            if <Hash>::from(sha.finalize()) != hash {
+                return Err(WalletError::Artifact);
+            }
+            existing.sync_all().map_err(|_| WalletError::Io)?;
+            sync_dir(directory)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let temporary = directory.join(format!(".llwr-restore-{}.partial", random_name()?));
+            let file = {
+                let _guard = budget.metadata_guard(directory)?;
+                new_file(&temporary)?
+            };
+            let mut output = BudgetedWriter {
+                file,
+                budget: budget.clone(),
+            };
+            copy_hashed_controlled(input, &mut output, length, hash, budget.control.as_ref())?;
+            output.sync_all().map_err(|_| WalletError::Io)?;
+            output
+                .file
+                .set_permissions(fs::Permissions::from_mode(0o400))
+                .map_err(|_| WalletError::Io)?;
+            output.sync_all().map_err(|_| WalletError::Io)?;
+            sync_dir(directory)?;
+            {
+                let _guard = budget.metadata_guard(directory)?;
+                fs::hard_link(&temporary, &final_path).map_err(|_| WalletError::Io)?;
+            }
+            let mut final_file = open_readonly_object(&final_path, MAX_LEGACY_CIPHER)?;
+            copy_hashed_controlled(
+                &mut final_file,
+                &mut std::io::sink(),
+                length,
+                hash,
+                budget.control.as_ref(),
+            )?;
+            if final_file.metadata().map_err(|_| WalletError::Io)?.len() != length {
+                return Err(WalletError::Artifact);
+            }
+            final_file.sync_all().map_err(|_| WalletError::Io)?;
+            sync_dir(directory)
+        }
+        Err(_) => Err(WalletError::Io),
+    }
+}
+/// Finite buffer for an exact ciphertext frame. There is no aggregate archive
+/// byte/record ceiling. Truncation, overlong frames and changed bytes fail closed.
+fn copy_hashed(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    length: u64,
+    expected: Hash,
+) -> Result<()> {
+    copy_hashed_controlled(input, output, length, expected, None)
+}
+fn copy_hashed_controlled(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    length: u64,
+    expected: Hash,
+    control: Option<&(Arc<AtomicBool>, Instant)>,
+) -> Result<()> {
+    let mut remaining = length;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    while remaining > 0 {
+        if control.is_some_and(|(cancel, deadline)| {
+            cancel.load(Ordering::Acquire) || Instant::now() >= *deadline
+        }) {
+            return Err(WalletError::Busy);
+        }
+        let take =
+            usize::try_from(remaining.min(buffer.len() as u64)).map_err(|_| WalletError::Limit)?;
+        input
+            .read_exact(&mut buffer[..take])
+            .map_err(|_| WalletError::Artifact)?;
+        digest.update(&buffer[..take]);
+        output
+            .write_all(&buffer[..take])
+            .map_err(|_| WalletError::Io)?;
+        remaining -= take as u64;
+    }
+    let actual: Hash = digest.finalize().into();
+    if actual != expected {
+        return Err(WalletError::Artifact);
+    }
+    Ok(())
+}
+fn lock(keyring: &Path, create: bool) -> Result<File> {
+    let path = keyring.join("writer.lock");
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    if create {
+        options.create_new(true).mode(0o600);
+    }
+    let file = options.open(&path).map_err(|_| WalletError::Io)?;
+    let metadata = file.metadata().map_err(|_| WalletError::Io)?;
+    if !metadata.is_file()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(WalletError::Permissions);
+    }
+    file.try_lock().map_err(|_| WalletError::Busy)?;
+    if create {
+        file.sync_all().map_err(|_| WalletError::Io)?;
+        sync_dir(keyring)?;
+    }
+    Ok(file)
+}
+fn read_private(path: &Path, max: usize) -> Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| WalletError::Io)?;
+    let meta = file.metadata().map_err(|_| WalletError::Io)?;
+    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(WalletError::Permissions);
+    }
+    if meta.len() > max as u64 {
+        return Err(WalletError::Limit);
+    }
+    let mut bytes = Vec::new();
+    file.take((max + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| WalletError::Io)?;
+    if bytes.len() > max {
+        return Err(WalletError::Limit);
+    }
+    Ok(bytes)
+}
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = new_file(path)?;
+    file.write_all(bytes).map_err(|_| WalletError::Io)?;
+    file.sync_all().map_err(|_| WalletError::Io)?;
+    sync_dir(path.parent().ok_or(WalletError::Io)?)
+}
+fn sync_dir(path: &Path) -> Result<()> {
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|_| WalletError::Io)
+}
+fn random_name() -> Result<String> {
+    let mut bytes = [0; 16];
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|_| WalletError::Entropy)?;
+    Ok(hex::encode(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::process::ExitStatusExt, process::Command};
+
+    fn fixture() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("cec-llwr-store-{}", random_name().unwrap()));
+        make_dir(&root).unwrap();
+        root
+    }
+    fn create(root: &Path) -> IndexedStore {
+        IndexedStore::create(&root.join("wallet"), &root.join("keyring"), [7; 32]).unwrap()
+    }
+    fn reopen(root: &Path) -> IndexedStore {
+        IndexedStore::open(&root.join("wallet"), &root.join("keyring"), [7; 32]).unwrap()
+    }
+    fn key(index: u64) -> Vec<u8> {
+        let mut key = vec![b'p'];
+        key.extend(index.to_be_bytes());
+        key
+    }
+    fn retained_path(root: &Path, store: &mut IndexedStore, target: &[u8]) -> PathBuf {
+        let mut reference = store.root.clone().unwrap();
+        loop {
+            match store.load_page(&reference).unwrap() {
+                Object::Leaf { rows } => {
+                    let row = rows.into_iter().find(|r| r.key == target).unwrap();
+                    return root.join("wallet/objects").join(hex::encode(row.record));
+                }
+                Object::Branch { children } => {
+                    reference = children
+                        .into_iter()
+                        .find(|r| target >= r.min.as_slice() && target <= r.max.as_slice())
+                        .unwrap()
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    // Structural storage/capacity checks only: these tests never mint an opaque
+    // observer replay capability or qualify genuine wallet restore acceptance.
+    fn maintenance_fixture(root: &Path) -> MaintenanceBudget {
+        let dev = fs::metadata(root).unwrap().dev();
+        MaintenanceBudget {
+            requirement: Arc::new(Mutex::new(0)),
+            protected_devices: [dev, dev],
+            control: None,
+        }
+    }
+    struct InterruptedFrame {
+        bytes: std::io::Cursor<Vec<u8>>,
+        calls: usize,
+        cancel: Option<Arc<AtomicBool>>,
+    }
+    impl Read for InterruptedFrame {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.calls == 2 {
+                if let Some(cancel) = &self.cancel {
+                    cancel.store(true, Ordering::Release);
+                } else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "FIXTURE_TRUNCATED_FRAME",
+                    ));
+                }
+            }
+            self.bytes.read(output)
+        }
+    }
+    #[test]
+    fn maintenance_restore_truncated_frame_resumes_same_destination_without_overwrite() {
+        let root = fixture();
+        let objects = root.join("objects");
+        make_dir(&objects).unwrap();
+        let budget = maintenance_fixture(&root);
+        let bytes = vec![29u8; MAINTENANCE_QUANTUM * 3 + 17];
+        let hash = digest(&bytes);
+        let mut interrupted = InterruptedFrame {
+            bytes: std::io::Cursor::new(bytes.clone()),
+            calls: 0,
+            cancel: None,
+        };
+        assert!(publish_restore_object(
+            &objects,
+            hash,
+            &mut interrupted,
+            bytes.len() as u64,
+            &budget
+        )
+        .is_err());
+        assert!(!objects.join(hex::encode(hash)).exists());
+        assert!(fs::read_dir(&objects).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".partial")
+        }));
+        publish_restore_object(
+            &objects,
+            hash,
+            &mut std::io::Cursor::new(&bytes),
+            bytes.len() as u64,
+            &budget,
+        )
+        .unwrap();
+        let final_path = objects.join(hex::encode(hash));
+        let inode = fs::metadata(&final_path).unwrap().ino();
+        assert_eq!(fs::metadata(&final_path).unwrap().mode() & 0o777, 0o400);
+        publish_restore_object(
+            &objects,
+            hash,
+            &mut std::io::Cursor::new(&bytes),
+            bytes.len() as u64,
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(fs::metadata(&final_path).unwrap().ino(), inode);
+        let mut changed = bytes.clone();
+        changed[MAINTENANCE_QUANTUM + 3] ^= 1;
+        assert!(matches!(
+            publish_restore_object(
+                &objects,
+                hash,
+                &mut std::io::Cursor::new(changed),
+                bytes.len() as u64,
+                &budget
+            ),
+            Err(WalletError::Artifact)
+        ));
+        assert_eq!(fs::read(&final_path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn maintenance_restore_cancelled_frame_retains_partial_and_resumes_exact_source() {
+        let root = fixture();
+        let objects = root.join("objects");
+        make_dir(&objects).unwrap();
+        let mut budget = maintenance_fixture(&root);
+        let cancel = Arc::new(AtomicBool::new(false));
+        budget.control = Some((
+            cancel.clone(),
+            Instant::now() + std::time::Duration::from_secs(30),
+        ));
+        let bytes = vec![37u8; MAINTENANCE_QUANTUM * 3];
+        let hash = digest(&bytes);
+        let mut interrupted = InterruptedFrame {
+            bytes: std::io::Cursor::new(bytes.clone()),
+            calls: 0,
+            cancel: Some(cancel.clone()),
+        };
+        assert!(publish_restore_object(
+            &objects,
+            hash,
+            &mut interrupted,
+            bytes.len() as u64,
+            &budget
+        )
+        .is_err());
+        assert!(!objects.join(hex::encode(hash)).exists());
+        cancel.store(false, Ordering::Release);
+        publish_restore_object(
+            &objects,
+            hash,
+            &mut std::io::Cursor::new(&bytes),
+            bytes.len() as u64,
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(fs::read(objects.join(hex::encode(hash))).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn maintenance_restore_encrypted_resume_stage_refuses_changed_archive_or_head() {
+        let root = fixture();
+        let budget = maintenance_fixture(&root);
+        let identity = x25519::Identity::generate();
+        let mut stage = RestoreStage {
+            version: 1,
+            selected_head_sha: [2; 32],
+            archive_sha: [3; 32],
+            archive_length: 512,
+            wallet: [4; 32],
+            context: [5; 32],
+            destination: root.join("restored"),
+        };
+        let raw = Zeroizing::new(serde_json::to_vec(&stage).unwrap());
+        let cipher = age::encrypt(&identity.to_public(), &raw).unwrap();
+        let path = root.join(RESTORE_STAGE);
+        publish_restore_stage(&root, &path, &cipher, &budget).unwrap();
+        verify_restore_stage(&path, &identity, &stage).unwrap();
+        stage.archive_sha[0] ^= 1;
+        assert!(matches!(
+            verify_restore_stage(&path, &identity, &stage),
+            Err(WalletError::JournalRollback)
+        ));
+        stage.archive_sha[0] ^= 1;
+        stage.selected_head_sha[0] ^= 1;
+        assert!(matches!(
+            verify_restore_stage(&path, &identity, &stage),
+            Err(WalletError::JournalRollback)
+        ));
+        stage.selected_head_sha[0] ^= 1;
+        stage.destination = root.join("foreign");
+        assert!(matches!(
+            verify_restore_stage(&path, &identity, &stage),
+            Err(WalletError::JournalRollback)
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn maintenance_capacity_refuses_export_but_does_not_gate_selected_completion() {
+        // Private-store component durability only. Genuine WalletStore financial
+        // completion under an actual joint head requires separate integration.
+        let root = fixture();
+        let mut store = create(&root);
+        store.raise_maintenance_space_requirement(u64::MAX).unwrap();
+        assert!(matches!(
+            store.export(&root.join("archive")),
+            Err(WalletError::Limit)
+        ));
+        assert!(!root.join("archive").exists());
+        assert!(matches!(
+            store.check_admission_headroom(u64::MAX - 1, 1),
+            Err(WalletError::Limit)
+        ));
+        let before = store.generation();
+        let mut transaction = store.transaction().unwrap();
+        transaction
+            .put_retained(
+                b"p/retained-completion",
+                b"actual-durable-write-without-fresh-admission",
+            )
+            .unwrap();
+        transaction.commit().unwrap();
+        assert_eq!(store.generation(), before + 1);
+        assert!(store.read(b"p/retained-completion").unwrap().is_some());
+        assert_eq!(*store.maintenance_space.lock().unwrap(), u64::MAX);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn export_sidejournal_space_refusal_preserves_encrypted_unknown_and_terminal_evidence() {
+        // Exercise the actual sidejournal publication path with the established
+        // private writer; no decoded DATA is turned into replay authority.
+        let root = fixture();
+        let mut store = create(&root);
+        let base = store.keyring.join("export-jobs-v1");
+        make_dir(&base).unwrap();
+        let records = base.join("records");
+        let active = base.join("active");
+        make_dir(&records).unwrap();
+        make_dir(&active).unwrap();
+        let id = [91; 32];
+        let name = hex::encode(id);
+        let envelope = JobEnvelope {
+            schema: JOB_SCHEMA.into(),
+            wallet: store.anchor.wallet,
+            context: store.anchor.context,
+            id,
+            payload: vec![1; 48 * 1024],
+        };
+        let raw = Zeroizing::new(serde_json::to_vec(&envelope).unwrap());
+        assert!(raw.len() <= MAX_JOB_BYTES);
+        let ciphertext = age::encrypt(&store.identity.to_public(), &raw).unwrap();
+        assert!(ciphertext.len() > MAINTENANCE_QUANTUM);
+        let generation = store.generation();
+        store.job_atomic(&records, &name, &ciphertext).unwrap();
+        store.job_atomic(&active, &name, &[1]).unwrap();
+        let terminal_name = hex::encode([92; 32]);
+        let terminal_envelope = JobEnvelope {
+            schema: JOB_SCHEMA.into(),
+            wallet: store.anchor.wallet,
+            context: store.anchor.context,
+            id: [92; 32],
+            payload: b"Complete".to_vec(),
+        };
+        let terminal_raw = Zeroizing::new(serde_json::to_vec(&terminal_envelope).unwrap());
+        let terminal_ciphertext = age::encrypt(&store.identity.to_public(), &terminal_raw).unwrap();
+        store
+            .job_atomic(&records, &terminal_name, &terminal_ciphertext)
+            .unwrap();
+        assert_eq!(store.generation(), generation);
+        let original = fs::read(records.join(&name)).unwrap();
+        let original_inode = fs::metadata(records.join(&name)).unwrap().ino();
+        let terminal = fs::read(records.join(&terminal_name)).unwrap();
+        let before = store.work();
+        assert_eq!(
+            before.job_written_bytes,
+            ciphertext.len() as u64 + terminal_ciphertext.len() as u64 + 1
+        );
+        store.raise_maintenance_space_requirement(u64::MAX).unwrap();
+        assert!(matches!(
+            store.job_atomic(&records, &name, b"replacement-unknown"),
+            Err(WalletError::Limit)
+        ));
+        assert!(matches!(
+            store.job_atomic(&records, &hex::encode([93; 32]), b"new-job"),
+            Err(WalletError::Limit)
+        ));
+        assert!(matches!(
+            store.job_atomic(&active, &name, &[1]),
+            Err(WalletError::Limit)
+        ));
+        assert_eq!(fs::read(records.join(&name)).unwrap(), original);
+        assert_eq!(
+            fs::metadata(records.join(&name)).unwrap().ino(),
+            original_inode
+        );
+        assert_eq!(fs::read(records.join(&terminal_name)).unwrap(), terminal);
+        assert_eq!(fs::read(active.join(&name)).unwrap(), [1]);
+        assert!(!records.join(hex::encode([93; 32])).exists());
+        assert_eq!(store.work().job_files_written, before.job_files_written);
+        assert_eq!(store.work().job_written_bytes, before.job_written_bytes);
+        // Private-store component durability: the maintenance threshold cannot
+        // gate this allowed private-namespace commit. Genuine WalletStore
+        // completion/joint financial selection remains separate qualification.
+        let mut transaction = store.transaction().unwrap();
+        transaction
+            .put_retained(
+                b"p/retained-completion",
+                b"durable-after-sidejournal-refusal",
+            )
+            .unwrap();
+        transaction.commit().unwrap();
+        assert_eq!(store.generation(), generation + 1);
+        assert!(store.read(b"p/retained-completion").unwrap().is_some());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn maintenance_frozen_budget_observes_live_raise_and_quantum_bound() {
+        let root = fixture();
+        let budget = maintenance_fixture(&root);
+        let inherited = budget.clone();
+        let file = new_file(&root.join("backup.partial")).unwrap();
+        let mut writer = BudgetedWriter {
+            file,
+            budget: inherited,
+        };
+        let payload = vec![7u8; MAINTENANCE_QUANTUM * 2];
+        assert_eq!(writer.write(&payload).unwrap(), MAINTENANCE_QUANTUM);
+        *budget.requirement.lock().unwrap() = u64::MAX;
+        assert!(writer.write(&payload).is_err());
+        assert_eq!(
+            writer.file.metadata().unwrap().len(),
+            MAINTENANCE_QUANTUM as u64
+        );
+        drop(writer);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn indexed_point_pages_reopen_and_retained_versions() {
+        let root = fixture();
+        let mut store = create(&root);
+        {
+            let mut tx = store.transaction().unwrap();
+            // Reverse inserts exercise splits and lower-bound changes.
+            for i in (0..97u64).rev() {
+                tx.put(&key(i), &i.to_le_bytes()).unwrap();
+            }
+            tx.set_metadata(b"counters-and-guards-bound-by-this-generation")
+                .unwrap();
+            assert_eq!(tx.commit().unwrap(), 1);
+        }
+        assert_eq!(store.audit().unwrap(), 97);
+        let old_path = retained_path(&root, &mut store, &key(42));
+        let old_bytes = fs::read(&old_path).unwrap();
+        let before = store.work();
+        assert_eq!(
+            store.read(&key(42)).unwrap().unwrap().as_slice(),
+            42u64.to_le_bytes()
+        );
+        assert!(store.work().objects_read - before.objects_read <= 5);
+        assert!(store.read(&key(98)).unwrap().is_none());
+        let mut next = None;
+        let mut seen = 0u64;
+        loop {
+            let page = store.page(next.as_ref(), 7).unwrap();
+            for (actual, value) in page.rows {
+                assert_eq!(actual, key(seen));
+                assert_eq!(value.as_slice(), seen.to_le_bytes());
+                seen += 1;
+            }
+            next = page.next;
+            if next.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, 97);
+        let stale = store.page(None, 1).unwrap().next.unwrap();
+        let mut tx = store.transaction().unwrap();
+        tx.put(&key(42), b"revised-state").unwrap();
+        tx.commit().unwrap();
+        assert_eq!(fs::read(old_path).unwrap(), old_bytes);
+        assert!(matches!(
+            store.page(Some(&stale), 1),
+            Err(WalletError::JournalRollback)
+        ));
+        store.export(&root.join("complete.age-archive")).unwrap();
+        drop(store);
+        let mut store = reopen(&root);
+        assert_eq!(store.count(), 97);
+        assert_eq!(
+            store.read(&key(42)).unwrap().unwrap().as_slice(),
+            b"revised-state"
+        );
+        assert_eq!(
+            store.metadata().unwrap(),
+            b"counters-and-guards-bound-by-this-generation"
+        );
+        assert_eq!(store.audit().unwrap(), 97);
+    }
+
+    #[test]
+    fn private_canaries_never_enter_files_or_index_names() {
+        let root = fixture();
+        let mut store = create(&root);
+        let private_key = b"private-owner-nullifier-CEC-CANARY";
+        let private_value = b"CEC-CANARY-SEED-AMOUNT-WITNESS-LINEAGE";
+        let mut tx = store.transaction().unwrap();
+        tx.put(private_key, private_value).unwrap();
+        tx.set_metadata(b"CEC-CANARY-PRIVATE-COUNTERS").unwrap();
+        tx.commit().unwrap();
+        store.export(&root.join("export")).unwrap();
+        let mut paths = vec![root.clone()];
+        while let Some(path) = paths.pop() {
+            for entry in fs::read_dir(path).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    paths.push(path);
+                } else {
+                    let bytes = fs::read(&path).unwrap();
+                    // Wrapping identity is deliberately plaintext in keyring;
+                    // all logical private rows and association indexes encrypt.
+                    assert!(!bytes.windows(private_key.len()).any(|w| w == private_key));
+                    assert!(!bytes
+                        .windows(private_value.len())
+                        .any(|w| w == private_value));
+                    assert!(!path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .contains("CANARY"));
+                }
+            }
+        }
+        assert_eq!(
+            store.read(private_key).unwrap().unwrap().as_slice(),
+            private_value
+        );
+    }
+
+    #[test]
+    fn foreign_same_generation_and_stale_selected_root_cursors_refuse() {
+        let first_root = fixture();
+        let second_root = fixture();
+        let mut first = create(&first_root);
+        let mut second = create(&second_root);
+        for store in [&mut first, &mut second] {
+            let mut transaction = store.transaction().unwrap();
+            for index in 0..3 {
+                transaction.put(&key(index), b"private-row").unwrap();
+            }
+            transaction.commit().unwrap();
+        }
+        assert_eq!(first.generation(), second.generation());
+        let foreign = first.page(None, 1).unwrap().next.unwrap();
+        assert!(matches!(
+            second.page(Some(&foreign), 1),
+            Err(WalletError::JournalRollback)
+        ));
+        // A cursor from a prior selected root remains unusable even if an
+        // untrusted codec changes its generation field to the current number.
+        let mut stale = foreign;
+        let mut transaction = first.transaction().unwrap();
+        transaction.put(&key(3), b"new-root-row").unwrap();
+        transaction.commit().unwrap();
+        stale.generation = first.generation();
+        assert!(matches!(
+            first.page(Some(&stale), 1),
+            Err(WalletError::JournalRollback)
+        ));
+        let page = first.page(None, 1).unwrap();
+        assert_eq!(page.rows[0].0, key(0));
+        assert!(first.page(page.next.as_ref(), 1).is_ok());
+    }
+
+    #[test]
+    fn prefix_and_range_boundaries_gaps_and_byte_limits() {
+        let root = fixture();
+        let mut store = create(&root);
+        let mut transaction = store.transaction().unwrap();
+        for key in [b"p/a/0".as_slice(), b"p/a/2", b"p/a/4", b"p/b/0"] {
+            transaction.put_retained(key, b"value").unwrap();
+        }
+        transaction.commit().unwrap();
+        let first = store.prefix(b"p/a/", None, 1, MAX_PAGE_BYTES).unwrap();
+        assert_eq!(first.rows[0].0, b"p/a/0");
+        let second = store
+            .prefix(b"p/a/", first.next.as_ref(), 8, MAX_PAGE_BYTES)
+            .unwrap();
+        assert_eq!(second.rows.len(), 2);
+        assert_eq!(second.rows[0].0, b"p/a/2");
+        assert_eq!(second.rows[1].0, b"p/a/4");
+        assert!(second.next.is_none());
+        assert!(matches!(
+            store.prefix(b"p/b/", first.next.as_ref(), 8, MAX_PAGE_BYTES),
+            Err(WalletError::JournalRollback)
+        ));
+        let gap = store
+            .range(Some(b"p/a/1"), Some(b"p/a/2"), None, 8, MAX_PAGE_BYTES)
+            .unwrap();
+        assert!(gap.rows.is_empty());
+        let exact = store
+            .range(Some(b"p/a/2"), Some(b"p/a/4"), None, 8, MAX_PAGE_BYTES)
+            .unwrap();
+        assert_eq!(exact.rows.len(), 1);
+        assert_eq!(exact.rows[0].0, b"p/a/2");
+        let short = store.prefix(b"p/a/", None, 8, 10).unwrap();
+        assert_eq!(short.rows.len(), 1); // 5 key bytes + 5 value bytes.
+        assert!(short.next.is_some());
+        assert!(matches!(
+            store.prefix(b"p/a/", None, 8, 9),
+            Err(WalletError::Limit)
+        ));
+        assert_eq!(
+            store
+                .prefix(b"p", None, 8, MAX_PAGE_BYTES)
+                .unwrap()
+                .rows
+                .len(),
+            4
+        );
+    }
+
+    #[test]
+    fn current_index_deletion_collapses_first_last_branches_and_keeps_history() {
+        let root = fixture();
+        let mut store = create(&root);
+        let indexes = (0..65u64)
+            .map(|index| CurrentIndexKey::new(&index.to_be_bytes()).unwrap())
+            .collect::<Vec<_>>();
+        let mut transaction = store.transaction().unwrap();
+        transaction
+            .put_retained(b"p/history/immutable-operation", b"exact-authorized-bytes")
+            .unwrap();
+        for index in &indexes {
+            transaction.put_current(index, b"active").unwrap();
+        }
+        assert!(transaction
+            .put_retained(indexes[0].as_bytes(), b"ambiguous-write")
+            .is_err());
+        transaction.commit().unwrap();
+        let old_root = store.root.clone().unwrap();
+        let old_first = retained_path(&root, &mut store, indexes[0].as_bytes());
+        let old_bytes = fs::read(&old_first).unwrap();
+        {
+            let mut uncommitted = store.transaction().unwrap();
+            assert!(uncommitted.remove_current(&indexes[0]).unwrap());
+            // Dropping an unanchored candidate must retain the complete old
+            // selection, despite its new immutable COW objects on disk.
+        }
+        drop(store);
+        let mut store = reopen(&root);
+        assert_eq!(
+            store
+                .read(indexes[0].as_bytes())
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"active"
+        );
+        let mut transaction = store.transaction().unwrap();
+        // Remove enough keys to eliminate whole boundary leaves/branches.
+        for index in indexes.iter().take(32).chain(indexes.iter().skip(48)) {
+            assert!(transaction.remove_current(index).unwrap());
+            assert!(!transaction.remove_current(index).unwrap());
+        }
+        transaction.commit().unwrap();
+        assert_eq!(store.audit().unwrap(), 17);
+        assert!(store.read(indexes[0].as_bytes()).unwrap().is_none());
+        assert!(store.read(indexes[64].as_bytes()).unwrap().is_none());
+        assert_eq!(fs::read(old_first).unwrap(), old_bytes);
+        assert_eq!(store.audit_page(&old_root, 0).unwrap(), 66);
+        drop(store);
+        let mut store = reopen(&root);
+        let current = store
+            .prefix(CURRENT_INDEX_PREFIX, None, 128, MAX_PAGE_BYTES)
+            .unwrap();
+        assert_eq!(current.rows.len(), 16);
+        assert_eq!(current.rows[0].0, indexes[32].as_bytes());
+        assert_eq!(current.rows[15].0, indexes[47].as_bytes());
+        let mut transaction = store.transaction().unwrap();
+        for index in indexes.iter().take(48).skip(32) {
+            assert!(transaction.remove_current(index).unwrap());
+        }
+        transaction.commit().unwrap();
+        assert_eq!(store.count(), 1);
+        assert_eq!(
+            store
+                .read(b"p/history/immutable-operation")
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"exact-authorized-bytes"
+        );
+    }
+
+    #[test]
+    fn range_seek_work_is_bounded_after_large_disjoint_history() {
+        let root = fixture();
+        let mut store = create(&root);
+        let mut transaction = store.transaction().unwrap();
+        for index in 0..2051 {
+            transaction.put_retained(&key(index), b"archived").unwrap();
+        }
+        for index in 0..5u64 {
+            let key = CurrentIndexKey::new(&index.to_be_bytes()).unwrap();
+            transaction.put_current(&key, b"active").unwrap();
+        }
+        transaction.commit().unwrap();
+        drop(store);
+        let mut store = reopen(&root);
+        let before = store.work();
+        let page = store
+            .prefix(CURRENT_INDEX_PREFIX, None, 2, MAX_PAGE_BYTES)
+            .unwrap();
+        let after = store.work();
+        assert_eq!(page.rows.len(), 2);
+        assert!(page.next.is_some());
+        assert_eq!(after.records_decoded - before.records_decoded, 2);
+        assert!(after.index_pages_decoded - before.index_pages_decoded <= 5);
+        assert_eq!(after.head_reads - before.head_reads, 1);
+        assert_eq!(after.encryption_calls - before.encryption_calls, 0);
+        assert_eq!(after.objects_written - before.objects_written, 0);
+        assert!(after.plaintext_decrypted > before.plaintext_decrypted);
+        assert_eq!(store.count(), 2056);
+    }
+
+    #[test]
+    fn omission_substitution_foreign_context_and_reserved_namespace_refuse() {
+        let root = fixture();
+        let mut store = create(&root);
+        let mut tx = store.transaction().unwrap();
+        assert!(tx.put(b"verified/replay", b"forged").is_err());
+        for i in 0..40 {
+            tx.put(&key(i), b"exact-operation").unwrap();
+        }
+        tx.commit().unwrap();
+        let victim = retained_path(&root, &mut store, &key(23));
+        let original = fs::read(&victim).unwrap();
+        fs::remove_file(&victim).unwrap();
+        assert!(store.read(&key(23)).is_err());
+        assert!(store.audit().is_err());
+        write_new(&victim, &original).unwrap();
+        let foreign_root = fixture();
+        let mut foreign = create(&foreign_root);
+        let mut tx = foreign.transaction().unwrap();
+        tx.put(&key(23), b"foreign-wallet").unwrap();
+        tx.commit().unwrap();
+        let foreign_record = retained_path(&foreign_root, &mut foreign, &key(23));
+        fs::remove_file(&victim).unwrap();
+        write_new(&victim, &fs::read(foreign_record).unwrap()).unwrap();
+        assert!(store.read(&key(23)).is_err());
+        drop(store);
+        assert!(matches!(
+            IndexedStore::open(&root.join("wallet"), &root.join("keyring"), [8; 32]),
+            Err(WalletError::Network)
+        ));
+    }
+
+    #[test]
+    fn stale_selected_manifest_and_unknown_head_fail_closed() {
+        let root = fixture();
+        let mut store = create(&root);
+        let old_manifest = store.anchor.manifest;
+        let mut tx = store.transaction().unwrap();
+        tx.put(&key(1), b"acknowledged").unwrap();
+        tx.commit().unwrap();
+        let current_path = store.path(store.anchor.manifest);
+        let stale = fs::read(store.path(old_manifest)).unwrap();
+        drop(store);
+        fs::remove_file(&current_path).unwrap();
+        write_new(&current_path, &stale).unwrap();
+        assert!(IndexedStore::open(&root.join("wallet"), &root.join("keyring"), [7; 32]).is_err());
+        let head = root.join("keyring/current-head");
+        fs::remove_file(&head).unwrap();
+        write_new(&head, b"UNKNOWN_SCHEMA").unwrap();
+        assert!(matches!(
+            IndexedStore::open(&root.join("wallet"), &root.join("keyring"), [7; 32]),
+            Err(WalletError::JournalRollback)
+        ));
+    }
+
+    #[test]
+    fn bounded_payload_page_and_poisoned_write_errors() {
+        for boundary in [
+            Failpoint::ObjectWrite,
+            Failpoint::ObjectSync,
+            Failpoint::ManifestDurable,
+            Failpoint::HeadRename,
+            Failpoint::HeadSync,
+            Failpoint::HeadDurable,
+        ] {
+            let root = fixture();
+            let mut store = create(&root);
+            let mut tx = store.transaction().unwrap();
+            assert!(tx.put(&key(0), &vec![0; MAX_VALUE + 1]).is_err());
+            tx.put(&key(0), b"old").unwrap();
+            tx.commit().unwrap();
+            store.fail_once(boundary);
+            let mut tx = store.transaction().unwrap();
+            let result = tx.put(&key(1), b"new");
+            if result.is_ok() {
+                assert!(tx.commit().is_err());
+            } else {
+                drop(tx);
+            }
+            assert!(matches!(
+                store.read(&key(0)),
+                Err(WalletError::PersistenceUncertain)
+            ));
+            drop(store);
+            let mut selected = reopen(&root);
+            assert_eq!(selected.read(&key(0)).unwrap().unwrap().as_slice(), b"old");
+            let new = selected.read(&key(1)).unwrap();
+            if matches!(boundary, Failpoint::HeadSync | Failpoint::HeadDurable) {
+                assert_eq!(new.unwrap().as_slice(), b"new");
+            } else {
+                assert!(new.is_none());
+            }
+            assert!(selected.page(None, MAX_PAGE_ROWS + 1).is_err());
+        }
+    }
+
+    #[test]
+    fn actual_process_death_selects_complete_old_or_new_generation() {
+        for (boundary, expected) in [("data", false), ("before", false), ("after", true)] {
+            let root = fixture();
+            let mut store = create(&root);
+            let mut tx = store.transaction().unwrap();
+            tx.put(&key(0), b"durable-original-lock").unwrap();
+            tx.commit().unwrap();
+            drop(store);
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "indexed_store::tests::process_death_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("CEC_LLWR_STORE_CHILD_DIR", &root)
+                .env("CEC_LLWR_STORE_CHILD_BOUNDARY", boundary)
+                .status()
+                .unwrap();
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+            let mut store = reopen(&root);
+            assert_eq!(
+                store.read(&key(0)).unwrap().unwrap().as_slice(),
+                b"durable-original-lock"
+            );
+            assert_eq!(store.read(&key(1)).unwrap().is_some(), expected);
+            assert_eq!(store.audit().unwrap(), if expected { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    #[ignore = "subprocess-only actual SIGKILL boundary"]
+    fn process_death_child() {
+        let root =
+            PathBuf::from(std::env::var_os("CEC_LLWR_STORE_CHILD_DIR").expect("child fixture"));
+        let mut store = reopen(&root);
+        let boundary = std::env::var("CEC_LLWR_STORE_CHILD_BOUNDARY").unwrap();
+        store.fail_once(if boundary == "data" {
+            Failpoint::KillObjectDurable
+        } else if boundary == "before" {
+            Failpoint::KillManifestDurable
+        } else {
+            Failpoint::KillHeadDurable
+        });
+        let mut tx = store.transaction().unwrap();
+        tx.put(&key(1), b"exact-new-operation-and-counter-lock")
+            .unwrap();
+        tx.commit().unwrap();
+        panic!("boundary did not kill child");
+    }
+
+    #[test]
+    #[ignore = "structural >2050 rows and >65 MiB actual encrypted I/O; no monetary claim"]
+    fn structural_lifetime_volume_and_new_indexed_writes() {
+        let root = fixture();
+        let mut store = create(&root);
+        let payload = Zeroizing::new(vec![0x59; 34 * 1024]);
+        let mut tx = store.transaction().unwrap();
+        for i in 0..2051u64 {
+            tx.put(&key(i), &payload).unwrap();
+        }
+        tx.commit().unwrap();
+        drop(store);
+        let mut store = reopen(&root);
+        let before = store.work();
+        assert_eq!(
+            store.read(&key(2050)).unwrap().unwrap().len(),
+            payload.len()
+        );
+        assert!(store.work().objects_read - before.objects_read < 10);
+        assert_eq!(store.audit().unwrap(), 2051);
+        let bytes = 2051u64 * payload.len() as u64;
+        assert!(bytes > 65 * 1024 * 1024);
+        let mut tx = store.transaction().unwrap();
+        tx.put(&key(2051), b"new-after-archive").unwrap();
+        tx.commit().unwrap();
+        assert_eq!(store.count(), 2052);
+        store.export(&root.join("volume-export")).unwrap();
+        assert!(fs::metadata(root.join("volume-export")).unwrap().len() > 65 * 1024 * 1024);
+    }
+}
+
+fn joint_error(error: cec_abci::joint_head::Error) -> WalletError {
+    use cec_abci::joint_head::Error;
+    match error {
+        Error::Busy => WalletError::Busy,
+        Error::Permissions => WalletError::Permissions,
+        Error::Foreign => WalletError::Network,
+        Error::Stale => WalletError::JournalRollback,
+        Error::Poisoned => WalletError::PersistenceUncertain,
+        Error::Limit => WalletError::Limit,
+        Error::Io => WalletError::Io,
+        _ => WalletError::Artifact,
+    }
+}
+fn context_digest(context: &JointContext) -> Result<Hash> {
+    let raw = serde_json::to_vec(context).map_err(|_| WalletError::Artifact)?;
+    Ok(digest(&raw))
+}
+fn established_identity(head: &OpenedJointHead) -> Result<x25519::Identity> {
+    head.with_identity_reader(|file| {
+        let mut raw = Zeroizing::new(Vec::new());
+        file.take(257)
+            .read_to_end(&mut raw)
+            .map_err(|_| cec_abci::joint_head::Error::Io)?;
+        if raw.is_empty() || raw.len() > 256 {
+            return Err(cec_abci::joint_head::Error::Corrupt);
+        }
+        std::str::from_utf8(&raw)
+            .map_err(|_| cec_abci::joint_head::Error::Corrupt)?
+            .parse()
+            .map_err(|_| cec_abci::joint_head::Error::Corrupt)
+    })
+    .map_err(joint_error)
+}

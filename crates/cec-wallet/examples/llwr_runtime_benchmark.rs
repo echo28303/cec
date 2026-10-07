@@ -1,0 +1,2831 @@
+//! Candidate B1 healthy-cell driver. Uses the actual daemon, owner-local durable
+//! RuntimeClient requests and bounded IPC. No wallet/proof/submission authority
+//! is implemented here. Monetary work belongs exclusively to RuntimeBackend.
+//! Input is the exact prepare_cell reference-plan.json (v4), plus its exact
+//! concurrent-plan.json (v5) for M3/M4; no alternative payment plan is accepted. IPC sockets need a separate short owner-only directory (Unix path bound).
+//! Native qualification binds this driver and the integrated runtime separately.
+#![recursion_limit = "256"]
+
+#[path = "llwr_fixture_support/trust_inputs.rs"]
+mod trust_inputs;
+use cec_wallet::{
+    runtime_client::{RetainedCommand, RuntimeClient},
+    runtime_daemon::{RuntimeEnvironment, RuntimeHandle, RuntimeOpenOptions},
+    runtime_ipc::{CommandProgress, ResponseStatus, RuntimeResponse, TypedRuntimeCommand},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::{Component, Path, PathBuf},
+    process::ExitCode,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use zeroize::{Zeroize, Zeroizing};
+
+const MAX_PLAN: usize = 2 * 1024 * 1024;
+const MAX_CONFIG: usize = 64 * 1024;
+const ACTION_SECONDS: u64 = 300;
+const PREPARATION_SECONDS: u64 = 7200;
+const DRAIN_SECONDS: u64 = 600;
+#[derive(Clone, Copy, Debug)]
+struct Failure(&'static str);
+type Result<T> = std::result::Result<T, Failure>;
+fn checked<T, E>(result: std::result::Result<T, E>, code: &'static str) -> Result<T> {
+    result.map_err(|_| Failure(code))
+}
+fn need(value: bool, code: &'static str) -> Result<()> {
+    if value {
+        Ok(())
+    } else {
+        Err(Failure(code))
+    }
+}
+fn ns(origin: Instant) -> u64 {
+    origin.elapsed().as_nanos().try_into().unwrap_or(u64::MAX)
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcessCpu {
+    user_ns: u64,
+    system_ns: u64,
+}
+fn timeval_ns(value: libc::timeval) -> std::result::Result<u64, &'static str> {
+    let seconds = u64::try_from(value.tv_sec).map_err(|_| "negative_process_cpu_counter")?;
+    let micros = u64::try_from(value.tv_usec).map_err(|_| "negative_process_cpu_counter")?;
+    if micros >= 1_000_000 {
+        return Err("invalid_process_cpu_microseconds");
+    }
+    seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|v| v.checked_add(micros * 1_000))
+        .ok_or("process_cpu_counter_overflow")
+}
+fn process_cpu() -> std::result::Result<ProcessCpu, &'static str> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // RUSAGE_SELF sums all threads in this driver process. Child/native-node
+    // process CPU is excluded; no elapsed-times-worker estimate substitutes it.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return Err("getrusage_self_unavailable");
+    }
+    let usage = unsafe { usage.assume_init() };
+    Ok(ProcessCpu {
+        user_ns: timeval_ns(usage.ru_utime)?,
+        system_ns: timeval_ns(usage.ru_stime)?,
+    })
+}
+fn process_cpu_delta(
+    before: ProcessCpu,
+    after: ProcessCpu,
+) -> std::result::Result<(ProcessCpu, u64), &'static str> {
+    let delta = ProcessCpu {
+        user_ns: after
+            .user_ns
+            .checked_sub(before.user_ns)
+            .ok_or("process_cpu_counter_regressed")?,
+        system_ns: after
+            .system_ns
+            .checked_sub(before.system_ns)
+            .ok_or("process_cpu_counter_regressed")?,
+    };
+    let total = delta
+        .user_ns
+        .checked_add(delta.system_ns)
+        .ok_or("process_cpu_delta_overflow")?;
+    Ok((delta, total))
+}
+struct PreparationMeasurement {
+    origin: Instant,
+    started: Instant,
+    before: std::result::Result<ProcessCpu, &'static str>,
+}
+impl PreparationMeasurement {
+    fn begin(origin: Instant) -> Self {
+        Self {
+            origin,
+            started: Instant::now(),
+            before: process_cpu(),
+        }
+    }
+    fn finish(&self) -> Value {
+        let after = process_cpu();
+        let finished = Instant::now();
+        let offset = |at: Instant| {
+            at.checked_duration_since(self.origin)
+                .and_then(|v| u64::try_from(v.as_nanos()).ok())
+        };
+        let elapsed = finished
+            .checked_duration_since(self.started)
+            .and_then(|v| u64::try_from(v.as_nanos()).ok());
+        let measured = self
+            .before
+            .and_then(|before| after.and_then(|after| process_cpu_delta(before, after)));
+        let (user, system, total, reason) = match measured {
+            Ok((delta, total)) => (
+                Some(delta.user_ns),
+                Some(delta.system_ns),
+                Some(total),
+                None,
+            ),
+            Err(reason) => (None, None, None, Some(reason)),
+        };
+        json!({"scope":"whole_M4_preparation_inclusive_driver_process_all_threads_before_offer",
+            "start_boundary":"before_shared_pool_environment_and_preparation_workers",
+            "finish_boundary":"after_preparation_results_and_worker_join_before_population_check_and_offer",
+            "clock":"single_driver_Instant_origin_checked_u64_nanoseconds",
+            "started_ns":offset(self.started),"finished_ns":offset(finished),"elapsed_ns":elapsed,
+            "elapsed_ns_reason":elapsed.is_none().then_some("monotonic_duration_unavailable_or_u64_overflow"),
+            "offset_ns_reason":(offset(self.started).is_none() || offset(finished).is_none()).then_some("monotonic_offset_unavailable_or_u64_overflow"),
+            "cpu_api":"getrusage(RUSAGE_SELF)","cpu_units":"nanoseconds_converted_from_timeval_microseconds",
+            "cpu_user_ns":user,"cpu_system_ns":system,"cpu_ns":total,"cpu_ns_reason":reason,
+            "native_node_cpu_included":false,"helper_child_cpu_ns":null,
+            "helper_child_cpu_ns_reason":"RUSAGE_SELF_excludes_child_processes_no_phase_scoped_child_accounting"})
+    }
+}
+fn hash(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+fn private(path: &Path, directory: bool) -> Result<()> {
+    let m = checked(fs::symlink_metadata(path), "PRIVATE_PATH_IO")?;
+    need(
+        !m.file_type().is_symlink()
+            && m.uid() == unsafe { libc::geteuid() }
+            && m.mode() & 0o077 == 0
+            && if directory { m.is_dir() } else { m.is_file() },
+        "PRIVATE_PATH_REQUIRED",
+    )
+}
+fn inside(root: &Path, path: &Path) -> Result<()> {
+    need(
+        path.is_absolute()
+            && path.starts_with(root)
+            && path != root
+            && path
+                .components()
+                .all(|p| matches!(p, Component::RootDir | Component::Normal(_))),
+        "PATH_OUTSIDE_RUN",
+    )?;
+    let mut current = root.to_path_buf();
+    for component in checked(path.strip_prefix(root), "PATH_OUTSIDE_RUN")?.components() {
+        current.push(component);
+        let m = checked(fs::symlink_metadata(&current), "PATH_IO")?;
+        need(!m.file_type().is_symlink(), "SYMLINK_REJECTED")?;
+    }
+    Ok(())
+}
+fn read(path: &Path, bound: usize) -> Result<Vec<u8>> {
+    private(path, false)?;
+    let file = checked(
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path),
+        "FILE_IO",
+    )?;
+    need(
+        checked(file.metadata(), "FILE_IO")?.len() <= bound as u64,
+        "FILE_BOUND",
+    )?;
+    let mut bytes = Vec::new();
+    checked(
+        file.take(bound as u64 + 1).read_to_end(&mut bytes),
+        "FILE_IO",
+    )?;
+    need(bytes.len() <= bound, "FILE_BOUND")?;
+    Ok(bytes)
+}
+fn file_hash(path: &Path) -> Result<String> {
+    let mut file = checked(
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path),
+        "HASH_IO",
+    )?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 65536];
+    loop {
+        let n = checked(file.read(&mut buffer), "HASH_IO")?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buffer[..n]);
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+fn make_dir(path: &Path) -> Result<()> {
+    checked(
+        fs::DirBuilder::new().mode(0o700).create(path),
+        "DIRECTORY_EXISTS_OR_IO",
+    )
+}
+fn write_new(path: &Path, value: &Value) -> Result<()> {
+    let mut file = checked(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path),
+        "EVIDENCE_IO",
+    )?;
+    checked(serde_json::to_writer(&mut file, value), "EVIDENCE_ENCODING")?;
+    checked(file.write_all(b"\n"), "EVIDENCE_IO")?;
+    checked(file.sync_all(), "EVIDENCE_IO")?;
+    checked(
+        File::open(path.parent().ok_or(Failure("EVIDENCE_IO"))?).and_then(|f| f.sync_all()),
+        "EVIDENCE_IO",
+    )
+}
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Sample {
+    Warmup,
+    Measured,
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Action {
+    sample: Sample,
+    sender_config: PathBuf,
+    recipient_config: PathBuf,
+    request_file: PathBuf,
+    deadline_seconds: u64,
+    depends_on: Option<usize>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    schema: String,
+    run_directory: PathBuf,
+    run_id: String,
+    run_manifest_sha256: String,
+    output_directory: PathBuf,
+    poll_interval_ms: u64,
+    max_polls_per_action: u32,
+    artifact_timeout_ms: u64,
+    max_exact_retries: u8,
+    #[serde(default)]
+    drain_seconds: Option<u64>,
+    #[serde(default)]
+    serial_completion_seconds: Option<u64>,
+    actions: Vec<Action>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConcurrentPlan {
+    schema: String,
+    reference_plan_file: PathBuf,
+    kind: String,
+    measured_actions: usize,
+    arrival_interval_ms: u64,
+    offered_interval_ms: u64,
+    drain_seconds: u64,
+    artifact_poll_interval_ms: u64,
+    history_poll_interval_ms: u64,
+    observer_roles: usize,
+    retry_rounds: u8,
+    action_deadline_seconds: u64,
+    preparation_deadline_seconds: u64,
+    preparation_workers: usize,
+    issuer_workers: usize,
+}
+fn concurrent_shape(
+    value: &ConcurrentPlan,
+    reference: &Path,
+    plan: &Plan,
+    cell: &str,
+) -> Result<()> {
+    let count = if cell == "M3" { 100 } else { 1000 };
+    need(
+        matches!(cell, "M3" | "M4")
+            && value.schema == "cec-concurrent-load-plan-v5"
+            && value.reference_plan_file == reference
+            && value.kind
+                == if cell == "M3" {
+                    "real_wallet"
+                } else {
+                    "consensus_only"
+                }
+            && value.measured_actions == count
+            && value.arrival_interval_ms == 250
+            && value.offered_interval_ms == count as u64 * value.arrival_interval_ms
+            && value.drain_seconds == plan.drain_seconds.unwrap_or(0)
+            && value.artifact_poll_interval_ms == plan.poll_interval_ms
+            && value.history_poll_interval_ms == plan.poll_interval_ms
+            && value.observer_roles == 2
+            && value.retry_rounds == plan.max_exact_retries
+            && value.action_deadline_seconds == ACTION_SECONDS
+            && value.preparation_deadline_seconds == PREPARATION_SECONDS
+            && value.preparation_workers == 4
+            && value.issuer_workers == 2,
+        "CONCURRENT_REFERENCE_CHANGED",
+    )
+}
+#[derive(Clone, Copy)]
+struct PollBudget {
+    interval: Duration,
+    max: u32,
+}
+impl PollBudget {
+    fn from_plan(plan: &Plan) -> Self {
+        Self {
+            interval: Duration::from_millis(plan.poll_interval_ms),
+            max: plan.max_polls_per_action,
+        }
+    }
+}
+// Own every thread through every fallible path. Cancellation stops queued work;
+// actual in-flight proof cleanup still requires the declared outer watchdog.
+struct Threads {
+    cancel: Arc<AtomicBool>,
+    workers: Vec<thread::JoinHandle<Result<()>>>,
+}
+impl Threads {
+    fn new() -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            workers: Vec::new(),
+        }
+    }
+    fn spawn<F>(&mut self, worker: F)
+    where
+        F: FnOnce() -> Result<()> + Send + 'static,
+    {
+        let cancel = self.cancel.clone();
+        self.workers.push(thread::spawn(move || {
+            let result = worker();
+            if result.is_err() {
+                cancel.store(true, Ordering::Release);
+            }
+            result
+        }));
+    }
+    fn join(&mut self) -> Result<()> {
+        let mut error = None;
+        while let Some(worker) = self.workers.pop() {
+            match worker.join() {
+                Ok(Ok(())) => (),
+                Ok(Err(e)) => {
+                    self.cancel.store(true, Ordering::Release);
+                    error.get_or_insert(e);
+                }
+                Err(_) => {
+                    self.cancel.store(true, Ordering::Release);
+                    error.get_or_insert(Failure("OWNED_THREAD_PANIC"));
+                }
+            }
+        }
+        error.map_or(Ok(()), Err)
+    }
+}
+impl Drop for Threads {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        let _ = self.join();
+    }
+}
+fn poll_count(log: &Log, index: usize, kind: &str) -> Result<()> {
+    let mut guard = checked(log.lock(), "JOURNAL_LOCK")?;
+    let count = guard.rows[index]["query_counts"][kind]
+        .as_u64()
+        .unwrap_or(0);
+    guard.rows[index]["query_counts"][kind] = json!(count.saturating_add(1));
+    Ok(())
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateRequest {
+    address: String,
+    amount: u64,
+}
+impl Drop for PrivateRequest {
+    fn drop(&mut self) {
+        self.address.zeroize();
+        self.amount.zeroize();
+    }
+}
+#[derive(Clone)]
+struct Slot {
+    index: usize,
+    config: PathBuf,
+    socket: PathBuf,
+    client_state: PathBuf,
+}
+#[derive(Clone)]
+struct Preparation {
+    local_request_id: String,
+    command_id: String,
+}
+
+struct Evidence {
+    directory: PathBuf,
+    journal: File,
+    rows: Vec<Value>,
+    failed: bool,
+    report_sequence: u64,
+    report_refs: Vec<Value>,
+    origin: Instant,
+    poll: PollBudget,
+    resumes: BTreeMap<usize, String>,
+}
+impl Evidence {
+    fn emit(&mut self, index: usize, stage: &str, detail: Value) -> Result<()> {
+        let at = detail
+            .get("invocation_ns")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| ns(self.origin));
+        let event = json!({"schema":"cec-llwr-runtime-event-v1","index":index,
+            "stage":stage,"offset_ns":at,"detail":detail});
+        checked(
+            serde_json::to_writer(&mut self.journal, &event),
+            "JOURNAL_ENCODING",
+        )?;
+        checked(self.journal.write_all(b"\n"), "JOURNAL_IO")?;
+        checked(self.journal.sync_all(), "JOURNAL_IO")?;
+        if let Some(row) = self.rows.get_mut(index) {
+            if row["offsets_ns"][stage].is_null() {
+                row["offsets_ns"][stage] = json!(at);
+            }
+            match stage {
+                "user_action" => {
+                    row["started_ns"] = json!(at);
+                    row["deadline_ns"] = json!(at.saturating_add(ACTION_SECONDS * 1_000_000_000));
+                    row["offered"] = json!(true);
+                    row["status"] = json!("PENDING");
+                }
+                "effective_action_deadline" => row["deadline_ns"] = detail["deadline_ns"].clone(),
+                "locally_admitted" => row["local_admitted"] = json!(true),
+                "actual_dispatch_observed" => {
+                    row["dispatched"] = json!(true);
+                    if row["offset_intervals_ns"]["first_dispatch"].is_null() {
+                        row["offset_intervals_ns"]["first_dispatch"] =
+                            detail["driver_offset_interval_ns"].clone();
+                    }
+                }
+                "validator_admission_observed" => {
+                    row["admitted"] = json!(true);
+                    if row["offset_intervals_ns"]["admission"].is_null() {
+                        row["offset_intervals_ns"]["admission"] =
+                            detail["driver_offset_interval_ns"].clone();
+                    }
+                }
+                "constructed_durable_observed" => {
+                    row["constructed"] = json!(true);
+                    if row["offset_intervals_ns"]["constructed_durable"].is_null() {
+                        row["offset_intervals_ns"]["constructed_durable"] =
+                            detail["driver_offset_interval_ns"].clone();
+                    }
+                }
+                "proof_held" => row["constructed"] = json!(true),
+                "released" => row["constructed"] = json!(true),
+                "authenticated_final_durable_observed" => {
+                    row["constructed"] = json!(true);
+                    row["authenticated_final"] = json!(true);
+                    if row["offset_intervals_ns"]["authenticated_final"].is_null() {
+                        row["offset_intervals_ns"]["authenticated_final"] =
+                            detail["driver_offset_interval_ns"].clone();
+                    }
+                }
+                "authenticated_final" => {
+                    row["constructed"] = json!(true);
+                    row["authenticated_final"] = json!(true);
+                }
+                "verified_checkpoint" | "late_verified_checkpoint" => {
+                    row["checkpointed"] = json!(true)
+                }
+                "owned_recipient_witness" | "late_owned_recipient_witness" => {
+                    if stage == "late_owned_recipient_witness" {
+                        row["observed_in_late_census"] = json!(true);
+                    }
+                    row["spendable"] = json!(true);
+                    row["finished_ns"] = json!(at);
+                }
+                "failure" => {
+                    row["error_code"] = detail.clone();
+                    row["status"] =
+                        json!(if detail.as_str().is_some_and(|v| v.ends_with("UNKNOWN")) {
+                            "UNKNOWN"
+                        } else {
+                            "FAIL"
+                        });
+                    self.failed = true;
+                }
+                "not_dispatched" => {
+                    row["status"] = json!("NOT_DISPATCHED");
+                    row["error_code"] = detail;
+                    self.failed = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    fn response(&mut self, index: usize, response: &RuntimeResponse) -> Result<()> {
+        self.emit(
+            index,
+            "ipc_observed",
+            json!({"status":response.status,"error_code":response.error_code,
+            "progress":response.command_progress,
+            "transaction_id_hex":response.transaction_id_hex}),
+        )?;
+        if let Some(tx) = &response.transaction_id_hex {
+            self.rows[index]["tx_id_hex"] = json!(tx);
+        }
+        if matches!(response.status, ResponseStatus::Accepted) {
+            self.emit(index, "locally_admitted", Value::Null)?;
+        }
+        match response.command_progress {
+            Some(CommandProgress::ProvedHeld) => self.emit(index, "proof_held", Value::Null)?,
+            Some(CommandProgress::Released) => self.emit(index, "released", Value::Null)?,
+            Some(CommandProgress::AuthenticatedFinal) => {
+                self.emit(index, "authenticated_final", Value::Null)?
+            }
+            Some(CommandProgress::CheckpointIncluded | CommandProgress::Spendable) => {
+                self.emit(index, "verified_checkpoint", Value::Null)?
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn report(
+        &mut self,
+        slot: &Slot,
+        index: usize,
+        start_bounds: [u64; 2],
+        report: Option<Value>,
+    ) -> Result<()> {
+        let Some(report) = report else {
+            return self.emit(
+                index,
+                "report_unavailable",
+                json!("actual_backend_snapshot_missing"),
+            );
+        };
+        let sequence = self.report_sequence;
+        self.report_sequence += 1;
+        let name = format!("reports/{}-{sequence}.json", slot.index);
+        write_new(
+            &self.directory.join(&name),
+            &json!({"schema":"cec-llwr-runtime-report-observation-v1",
+            "slot":slot.index,"index":index,"observed_ns":ns(self.origin),
+            "daemon_clock_origin_bounds_ns":start_bounds,"actual":report}),
+        )?;
+        self.report_refs
+            .push(json!({"slot":slot.index,"index":index,"file":name}));
+        Ok(())
+    }
+}
+type Log = Arc<Mutex<Evidence>>;
+fn event(log: &Log, index: usize, stage: &str, detail: Value) -> Result<()> {
+    checked(log.lock(), "JOURNAL_LOCK")?.emit(index, stage, detail)
+}
+fn user_action(log: &Log, index: usize, started: Instant, mut detail: Value) -> Result<()> {
+    let origin = checked(log.lock(), "JOURNAL_LOCK")?.origin;
+    if !detail.is_object() {
+        detail = json!({});
+    }
+    detail["invocation_ns"] =
+        json!(u64::try_from(started.duration_since(origin).as_nanos()).unwrap_or(u64::MAX));
+    event(log, index, "user_action", detail)
+}
+fn response(log: &Log, index: usize, value: &RuntimeResponse) -> Result<()> {
+    checked(log.lock(), "JOURNAL_LOCK")?.response(index, value)
+}
+struct Session {
+    slot: Slot,
+    handle: Option<RuntimeHandle>,
+    bounds: [u64; 2],
+    log: Log,
+    index: usize,
+}
+impl Session {
+    fn open(
+        environment: &RuntimeEnvironment,
+        slot: &Slot,
+        index: usize,
+        log: &Log,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let origin = checked(log.lock(), "JOURNAL_LOCK")?.origin;
+        let before = ns(origin);
+        event(
+            log,
+            index,
+            "runtime_open_started",
+            json!({"slot":slot.index}),
+        )?;
+        let handle = checked(
+            environment.start_until(
+                &slot.config,
+                &slot.socket,
+                RuntimeOpenOptions {
+                    migrate_legacy: true,
+                    offline_height: None,
+                },
+                deadline,
+            ),
+            "RUNTIME_ADMISSION_UNKNOWN",
+        )?;
+        let bounds = [before, ns(origin)];
+        let out = Self {
+            slot: slot.clone(),
+            handle: Some(handle),
+            bounds,
+            log: log.clone(),
+            index,
+        };
+        let client = out.client()?;
+        need(Instant::now() < deadline, "RUNTIME_ADMISSION_UNKNOWN")?;
+        let sync = checked(client.sync(), "SYNC_REQUEST")?;
+        let reply = checked(client.deliver_once(&sync), "SYNC_DELIVERY_UNKNOWN")?;
+        event(
+            log,
+            index,
+            "sync_requested",
+            json!({"slot":slot.index,"status":reply.status}),
+        )?;
+        out.snapshot()?;
+        event(
+            log,
+            index,
+            "runtime_open_complete",
+            json!({"slot":slot.index,"inclusive_ns":bounds[1]-bounds[0]}),
+        )?;
+        Ok(out)
+    }
+    fn client(&self) -> Result<RuntimeClient> {
+        checked(
+            RuntimeClient::open(&self.slot.socket, &self.slot.client_state),
+            "CLIENT_CONTEXT",
+        )
+    }
+    fn snapshot(&self) -> Result<()> {
+        let report = self
+            .handle
+            .as_ref()
+            .ok_or(Failure("RUNTIME_CLOSED"))?
+            .report_snapshot();
+        checked(self.log.lock(), "JOURNAL_LOCK")?.report(
+            &self.slot,
+            self.index,
+            self.bounds,
+            report,
+        )
+    }
+    fn snapshot_action(
+        &self,
+        index: usize,
+        command: &str,
+        after_backend_ns: Option<u64>,
+    ) -> Result<()> {
+        let report = self
+            .handle
+            .as_ref()
+            .ok_or(Failure("RUNTIME_CLOSED"))?
+            .report_snapshot();
+        let boundary = match (&report, after_backend_ns) {
+            (None, _) => Err(Failure("BACKEND_REPORT_UNAVAILABLE")),
+            (_, None) => Err(Failure("INITIAL_BACKEND_BOUNDARY_UNAVAILABLE")),
+            (Some(report), Some(cutoff)) => {
+                correlated_stages(report, command).map(|(intent, stages)| (intent, stages, cutoff))
+            }
+        };
+        match boundary {
+            Err(reason) => event(
+                &self.log,
+                index,
+                "backend_stage_boundary_unknown",
+                json!(reason.0),
+            )?,
+            Ok((intent, stages, cutoff)) => {
+                for stage in stages {
+                    if stage["id_hex"].as_str() != Some(intent) {
+                        continue;
+                    }
+                    let Some(at) = stage["offset_ns"].as_u64() else {
+                        continue;
+                    };
+                    if at <= cutoff {
+                        continue;
+                    }
+                    let Some(phase) = stage["phase"].as_str() else {
+                        continue;
+                    };
+                    let name = match phase {
+                        "outbox_durable" => Some("constructed_durable_observed"),
+                        "network_submit_invoked" => Some("actual_dispatch_observed"),
+                        "validator_reported_admission" => Some("validator_admission_observed"),
+                        "authenticated_final_durable" => {
+                            Some("authenticated_final_durable_observed")
+                        }
+                        _ => None,
+                    };
+                    if let Some(name) = name {
+                        event(
+                            &self.log,
+                            index,
+                            name,
+                            json!({"backend_phase":phase,"backend_offset_ns":at,
+                            "command_sha256":hash(command.as_bytes()),"actor_intent_sha256":hash(intent.as_bytes()),
+                            "driver_offset_interval_ns":[self.bounds[0].saturating_add(at),self.bounds[1].saturating_add(at)],
+                            "clock_uncertainty":"exact backend clock origin was not exported"}),
+                        )?;
+                    }
+                }
+            }
+        }
+        checked(self.log.lock(), "JOURNAL_LOCK")?.report(&self.slot, index, self.bounds, report)
+    }
+    fn stop(mut self) -> Result<()> {
+        self.snapshot()?;
+        let stats = checked(
+            self.handle
+                .take()
+                .ok_or(Failure("RUNTIME_CLOSED"))?
+                .shutdown(),
+            "RUNTIME_SHUTDOWN_UNKNOWN",
+        )?;
+        event(
+            &self.log,
+            self.index,
+            "runtime_stopped",
+            json!({"slot":self.slot.index,"actor":stats}),
+        )
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.handle.is_some() {
+            let _ = self.snapshot();
+            let _ = event(
+                &self.log,
+                self.index,
+                "implicit_shutdown_unknown",
+                json!(
+                    "actor cancellation retains original intent/outbox/locks; native worker cleanup may block"
+                ),
+            );
+            // The owned actual RuntimeHandle/RuntimeActor destructor joins its
+            // workers and retains durable obligations. No state/lock reset here.
+        }
+    }
+}
+fn correlated_stages<'a>(report: &'a Value, command: &str) -> Result<(&'a str, &'a Vec<Value>)> {
+    let stages = report["stages"]
+        .as_array()
+        .ok_or(Failure("BACKEND_STAGES_UNAVAILABLE"))?;
+    let mut intended = None;
+    for stage in stages {
+        if stage["local_command_id_hex"].as_str() != Some(command) {
+            continue;
+        }
+        let id = stage["id_hex"]
+            .as_str()
+            .ok_or(Failure("ACTOR_INTENT_CORRELATION_MALFORMED"))?;
+        need(
+            id.len() == 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "ACTOR_INTENT_CORRELATION_MALFORMED",
+        )?;
+        if let Some(old) = intended {
+            need(old == id, "ACTOR_INTENT_CORRELATION_AMBIGUOUS")?;
+        }
+        intended = Some(id);
+    }
+    Ok((
+        intended.ok_or(Failure("ACTOR_INTENT_CORRELATION_UNAVAILABLE"))?,
+        stages,
+    ))
+}
+fn retry_delivery(
+    client: &RuntimeClient,
+    retained: &RetainedCommand,
+    exact: TypedRuntimeCommand,
+    retries: u8,
+    log: &Log,
+    index: usize,
+    deadline: Instant,
+) -> Result<RuntimeResponse> {
+    need(Instant::now() < deadline, "DELIVERY_DEADLINE_UNKNOWN")?;
+    let budget = checked(log.lock(), "JOURNAL_LOCK")?.poll;
+    let mut reply = checked(client.deliver_once(retained), "IPC_DELIVERY_UNKNOWN")?;
+    response(log, index, &reply)?;
+    for attempt in 0..retries {
+        if !matches!(
+            reply.status,
+            ResponseStatus::Deferred | ResponseStatus::Unknown
+        ) {
+            break;
+        }
+        // New delivery journal, IDENTICAL request/command ID. No replacement
+        // payment/proof/reservation is authorized by the transport retry.
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(Failure("DELIVERY_DEADLINE_UNKNOWN"))?;
+        thread::sleep(left.min(budget.interval));
+        need(Instant::now() < deadline, "DELIVERY_DEADLINE_UNKNOWN")?;
+        let same = checked(client.retain(exact.clone()), "EXACT_RETRY_JOURNAL")?;
+        need(
+            same.request_sha256_hex() == retained.request_sha256_hex(),
+            "EXACT_RETRY_CHANGED",
+        )?;
+        event(
+            log,
+            index,
+            "exact_request_retry",
+            json!({"attempt":attempt+1}),
+        )?;
+        reply = checked(client.deliver_once(&same), "IPC_DELIVERY_UNKNOWN")?;
+        response(log, index, &reply)?;
+    }
+    need(
+        !matches!(reply.status, ResponseStatus::Refused),
+        "RUNTIME_REFUSED",
+    )?;
+    Ok(reply)
+}
+fn progress(
+    client: &RuntimeClient,
+    id: &str,
+    deadline: Instant,
+    held: bool,
+    log: &Log,
+    index: usize,
+) -> Result<String> {
+    let budget = checked(log.lock(), "JOURNAL_LOCK")?.poll;
+    let mut attempts = 0;
+    let mut last = String::new();
+    let mut tx = None;
+    while Instant::now() < deadline && attempts < budget.max {
+        attempts += 1;
+        poll_count(
+            log,
+            index,
+            if held {
+                "preparation_status"
+            } else {
+                "action_status"
+            },
+        )?;
+        match client.command_status(id) {
+            Ok(reply) => {
+                let signature = hash(&checked(
+                    serde_json::to_vec(&json!({"status":reply.status,
+                    "progress":reply.command_progress,"tx":reply.transaction_id_hex})),
+                    "IPC_ENCODING",
+                )?);
+                if signature != last {
+                    response(log, index, &reply)?;
+                    last = signature;
+                }
+                if let Some(id) = reply.transaction_id_hex {
+                    tx = Some(id);
+                }
+                need(
+                    !matches!(reply.status, ResponseStatus::Refused),
+                    "RUNTIME_REFUSED",
+                )?;
+                if Instant::now() >= deadline {
+                    return Err(Failure(if held {
+                        "PREPARATION_DEADLINE_UNKNOWN"
+                    } else {
+                        "ACTION_DEADLINE_UNKNOWN"
+                    }));
+                }
+                if held && matches!(reply.command_progress, Some(CommandProgress::ProvedHeld)) {
+                    return tx.ok_or(Failure("HELD_TX_ID_MISSING"));
+                }
+                if !held
+                    && matches!(
+                        reply.command_progress,
+                        Some(
+                            CommandProgress::AuthenticatedFinal
+                                | CommandProgress::CheckpointIncluded
+                                | CommandProgress::Spendable
+                        )
+                    )
+                {
+                    return tx.ok_or(Failure("FINAL_TX_ID_MISSING"));
+                }
+            }
+            Err(_) => event(
+                log,
+                index,
+                "query_unknown",
+                json!("query_original_id_no_replacement"),
+            )?,
+        }
+        if let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            thread::sleep(left.min(budget.interval));
+        }
+    }
+    Err(Failure(if held {
+        "PREPARATION_DEADLINE_UNKNOWN"
+    } else {
+        "ACTION_DEADLINE_UNKNOWN"
+    }))
+}
+fn recipient_query(
+    session: &Session,
+    tx: &str,
+    log: &Log,
+    index: usize,
+    late: bool,
+    cutoff: Instant,
+) -> Result<bool> {
+    if Instant::now() >= cutoff {
+        return Ok(false);
+    }
+    if late {
+        let mut guard = checked(log.lock(), "JOURNAL_LOCK")?;
+        if guard.rows[index]["timed_status_before_drain"].is_null() {
+            guard.rows[index]["timed_status_before_drain"] = guard.rows[index]["status"].clone();
+        }
+    }
+    poll_count(
+        log,
+        index,
+        if late {
+            "late_recipient"
+        } else {
+            "timely_recipient"
+        },
+    )?;
+    let payload = match session.client()?.received_spendability(tx) {
+        Ok(payload) => payload,
+        Err(error) => {
+            let code = error.to_string();
+            let mut guard = checked(log.lock(), "JOURNAL_LOCK")?;
+            let counts = &mut guard.rows[index]["recipient_query_error_counts"];
+            let total = counts[&code].as_u64().unwrap_or(0);
+            counts[&code] = json!(total.saturating_add(1));
+            // Persist first occurrence of each fixed error class. Repeated
+            // deferrals are counted, without flooding the fixed offer scheduler.
+            if total == 0 {
+                guard.emit(index, "recipient_query_error", json!(code))?;
+            }
+            return Ok(false);
+        }
+    };
+    if Instant::now() >= cutoff {
+        event(
+            log,
+            index,
+            "post_cutoff_recipient_data",
+            json!({"included":payload.included,
+            "owned_output_count":payload.owned_output_count,"witness_verified_output_count":payload.witness_verified_output_count,
+            "verified_height":payload.verified_height,"private_scan_height":payload.private_scan_height,
+            "completion_class":"UNKNOWN_after_cutoff_no_in_window_success"}),
+        )?;
+        return Ok(false);
+    }
+    if payload.included {
+        event(
+            log,
+            index,
+            if late {
+                "late_verified_checkpoint"
+            } else {
+                "verified_checkpoint"
+            },
+            json!({"height":payload.verified_height}),
+        )?;
+    }
+    if payload.included
+        && payload.owned_output_count > 0
+        && payload.witness_verified_output_count == payload.owned_output_count
+        && payload.private_scan_height == payload.verified_height
+    {
+        event(
+            log,
+            index,
+            if late {
+                "late_owned_recipient_witness"
+            } else {
+                "owned_recipient_witness"
+            },
+            json!({"owned_outputs":payload.owned_output_count,
+            "witness_verified_outputs":payload.witness_verified_output_count,"height":payload.verified_height}),
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+fn await_recipient(
+    session: &Session,
+    tx: &str,
+    deadline: Instant,
+    log: &Log,
+    index: usize,
+) -> Result<()> {
+    let budget = checked(log.lock(), "JOURNAL_LOCK")?.poll;
+    let mut attempts = 0;
+    while Instant::now() < deadline && attempts < budget.max {
+        attempts += 1;
+        if recipient_query(session, tx, log, index, false, deadline)? {
+            session.snapshot()?;
+            return Ok(());
+        }
+        if let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            thread::sleep(left.min(budget.interval));
+        }
+    }
+    Err(Failure("RECIPIENT_WITNESS_DEADLINE_UNKNOWN"))
+}
+fn parse_request(action: &Action) -> Result<PrivateRequest> {
+    checked(
+        serde_json::from_slice(&Zeroizing::new(read(&action.request_file, 4096)?)),
+        "REQUEST_ENCODING",
+    )
+}
+fn prepare(
+    environment: &RuntimeEnvironment,
+    slot: &Slot,
+    action: &Action,
+    index: usize,
+    log: &Log,
+    retries: u8,
+    deadline: Instant,
+) -> Result<Preparation> {
+    let session = Session::open(environment, slot, index, log, deadline)?;
+    let client = session.client()?;
+    let request = parse_request(action)?;
+    need(Instant::now() < deadline, "PREPARATION_DEADLINE_UNKNOWN")?;
+    let retained = checked(
+        client.prepare_send(request.address.clone(), request.amount),
+        "PREPARE_REQUEST",
+    )?;
+    let id = retained
+        .command_id()
+        .ok_or(Failure("COMMAND_ID_MISSING"))?
+        .to_owned();
+    event(
+        log,
+        index,
+        "prepare_request_retained",
+        json!({"command_sha256":hash(id.as_bytes()),
+        "request_sha256":retained.request_sha256_hex()}),
+    )?;
+    retry_delivery(
+        &client,
+        &retained,
+        TypedRuntimeCommand::Prepare {
+            command_id: id.clone(),
+            address: request.address.clone(),
+            amount: request.amount,
+        },
+        retries,
+        log,
+        index,
+        deadline,
+    )?;
+    progress(&client, &id, deadline, true, log, index)?;
+    session.stop()?;
+    Ok(Preparation {
+        local_request_id: retained.local_request_id().into(),
+        command_id: id,
+    })
+}
+fn issue(
+    session: &Session,
+    action: &Action,
+    index: usize,
+    prepared: Option<&Preparation>,
+    log: &Log,
+    retries: u8,
+    deadline: Instant,
+) -> Result<String> {
+    let before_backend = session
+        .handle
+        .as_ref()
+        .and_then(|h| h.report_snapshot())
+        .and_then(|report| report["elapsed_ns"].as_u64());
+    let client = session.client()?;
+    need(Instant::now() < deadline, "ACTION_DEADLINE_UNKNOWN")?;
+    let (retained, exact, id) = if let Some(prepared) = prepared {
+        let old = checked(
+            client.load(&prepared.local_request_id),
+            "ORIGINAL_PREPARE_REQUEST",
+        )?;
+        need(
+            old.command_id() == Some(prepared.command_id.as_str()),
+            "ORIGINAL_COMMAND_CHANGED",
+        )?;
+        // Reopening must report the persisted genuine held outbox. We may not
+        // manufacture a new proof when the saved preparation disappears.
+        let original = checked(client.query_original(&old), "ORIGINAL_HELD_QUERY_UNKNOWN")?;
+        need(
+            matches!(original.command_progress, Some(CommandProgress::ProvedHeld)),
+            "ORIGINAL_NOT_HELD",
+        )?;
+        event(
+            log,
+            index,
+            "original_held_reopened",
+            json!({"command_sha256":hash(prepared.command_id.as_bytes())}),
+        )?;
+        need(Instant::now() < deadline, "ACTION_DEADLINE_UNKNOWN")?;
+        let release = checked(
+            client.release_prepared(&prepared.command_id),
+            "RELEASE_REQUEST",
+        )?;
+        (
+            release,
+            TypedRuntimeCommand::Release {
+                command_id: prepared.command_id.clone(),
+            },
+            prepared.command_id.clone(),
+        )
+    } else {
+        let request = parse_request(action)?;
+        need(Instant::now() < deadline, "ACTION_DEADLINE_UNKNOWN")?;
+        let send = checked(
+            client.retain_send(request.address.clone(), request.amount),
+            "SEND_REQUEST",
+        )?;
+        let id = send
+            .command_id()
+            .ok_or(Failure("COMMAND_ID_MISSING"))?
+            .to_owned();
+        let exact = TypedRuntimeCommand::Send {
+            command_id: id.clone(),
+            address: request.address.clone(),
+            amount: request.amount,
+        };
+        (send, exact, id)
+    };
+    event(
+        log,
+        index,
+        "request_retained",
+        json!({"command_sha256":hash(id.as_bytes()),
+        "request_sha256":retained.request_sha256_hex()}),
+    )?;
+    checked(log.lock(), "JOURNAL_LOCK")?
+        .resumes
+        .insert(index, id.clone());
+    let result = retry_delivery(&client, &retained, exact, retries, log, index, deadline)
+        .and_then(|_| progress(&client, &id, deadline, false, log, index));
+    session.snapshot_action(index, &id, before_backend)?;
+    result
+}
+fn mark_finished(log: &Log, index: usize) -> Result<()> {
+    let mut log = checked(log.lock(), "JOURNAL_LOCK")?;
+    let row = &mut log.rows[index];
+    let timely = row["observed_in_late_census"] != true
+        && row["deadline_ns"]
+            .as_u64()
+            .zip(row["finished_ns"].as_u64())
+            .is_some_and(|(deadline, end)| end <= deadline);
+    row["timely"] = json!(timely);
+    row["status"] = json!(if timely { "PASS" } else { "LATE" });
+    if !timely {
+        log.failed = true;
+    }
+    Ok(())
+}
+fn serial(
+    environment: &RuntimeEnvironment,
+    slots: &BTreeMap<PathBuf, Slot>,
+    plan: &Plan,
+    cell: &str,
+    log: &Log,
+) -> Result<()> {
+    let mut retained = BTreeMap::new();
+    if cell == "M2" {
+        let admission_deadline = Instant::now() + Duration::from_secs(PREPARATION_SECONDS);
+        for slot in slots.values() {
+            retained.insert(
+                slot.index,
+                Session::open(environment, slot, usize::MAX, log, admission_deadline)?,
+            );
+        }
+    }
+    let serial_origin = Instant::now();
+    let serial_cutoff = serial_origin
+        + Duration::from_secs(
+            plan.serial_completion_seconds
+                .unwrap_or(plan.actions.iter().map(|a| a.deadline_seconds).sum()),
+        );
+    for (index, action) in plan.actions.iter().enumerate() {
+        if Instant::now() >= serial_cutoff {
+            event(
+                log,
+                index,
+                "not_dispatched",
+                json!("SERIAL_COMPLETION_WINDOW_EXHAUSTED"),
+            )?;
+            continue;
+        }
+        if let Some(parent) = action.depends_on {
+            let rows = checked(log.lock(), "JOURNAL_LOCK")?;
+            if rows.rows[parent]["spendable"] != true || rows.rows[parent]["status"] != "PASS" {
+                drop(rows);
+                event(
+                    log,
+                    index,
+                    "not_dispatched",
+                    json!("DEPENDENCY_NOT_SPENDABLE"),
+                )?;
+                continue;
+            }
+        }
+        let started = Instant::now();
+        let already_started = {
+            let guard = checked(log.lock(), "JOURNAL_LOCK")?;
+            guard.rows[index]["started_ns"].as_u64()
+        };
+        let started = if cell == "M1" {
+            if let Some(at) = already_started {
+                checked(log.lock(), "JOURNAL_LOCK")?.origin + Duration::from_nanos(at)
+            } else {
+                started
+            }
+        } else {
+            started
+        };
+        let deadline = (started + Duration::from_secs(action.deadline_seconds)).min(serial_cutoff);
+        if already_started.is_none() {
+            user_action(log, index, started, Value::Null)?;
+        }
+        let origin = checked(log.lock(), "JOURNAL_LOCK")?.origin;
+        event(
+            log,
+            index,
+            "effective_action_deadline",
+            json!({"deadline_ns":
+            u64::try_from(deadline.duration_since(origin).as_nanos()).unwrap_or(u64::MAX)}),
+        )?;
+        let sender = &slots[&action.sender_config];
+        let recipient = &slots[&action.recipient_config];
+        let result = (|| -> Result<()> {
+            if cell == "M2" {
+                let tx = issue(
+                    &retained[&sender.index],
+                    action,
+                    index,
+                    None,
+                    log,
+                    plan.max_exact_retries,
+                    deadline,
+                )?;
+                await_recipient(&retained[&recipient.index], &tx, deadline, log, index)?;
+            } else {
+                let sender_session = Session::open(environment, sender, index, log, deadline)?;
+                let recipient_session =
+                    Session::open(environment, recipient, index, log, deadline)?;
+                let tx = issue(
+                    &sender_session,
+                    action,
+                    index,
+                    None,
+                    log,
+                    plan.max_exact_retries,
+                    deadline,
+                )?;
+                await_recipient(&recipient_session, &tx, deadline, log, index)?;
+                sender_session.stop()?;
+                recipient_session.stop()?;
+            }
+            mark_finished(log, index)
+        })();
+        if let Err(error) = result {
+            event(log, index, "failure", json!(error.0))?;
+        }
+    }
+    // Late-only census begins after normal serial actions, using original command
+    // IDs. No retries, Release, payment, or successor is created during drain.
+    {
+        let mut guard = checked(log.lock(), "JOURNAL_LOCK")?;
+        for row in &mut guard.rows {
+            row["timed_status_before_drain"] = row["status"].clone();
+        }
+    }
+    let drain_started = Instant::now();
+    let drain_end =
+        drain_started + Duration::from_secs(plan.drain_seconds.ok_or(Failure("DRAIN_BUDGET"))?);
+    event(
+        log,
+        usize::MAX,
+        "serial_actions_ended_late_drain_started",
+        json!({
+        "serial_completion_seconds":plan.serial_completion_seconds,"drain_seconds":plan.drain_seconds}),
+    )?;
+    let budget = PollBudget::from_plan(plan);
+    let late_limit = (plan.drain_seconds.unwrap_or(0) * 1000 / plan.poll_interval_ms) as u32;
+    let mut pending = {
+        let guard = checked(log.lock(), "JOURNAL_LOCK")?;
+        guard
+            .resumes
+            .iter()
+            .filter(|(index, _)| guard.rows[**index]["spendable"] != true)
+            .map(|(index, command)| (*index, command.clone(), drain_started, 0u32))
+            .collect::<VecDeque<_>>()
+    };
+    while !pending.is_empty() && Instant::now() < drain_end {
+        let (index, command, due, attempts) = pending.pop_front().ok_or(Failure("DRAIN_QUEUE"))?;
+        if Instant::now() < due {
+            pending.push_back((index, command, due, attempts));
+            let next = pending
+                .iter()
+                .map(|v| v.2)
+                .min()
+                .unwrap_or(drain_end)
+                .min(drain_end);
+            thread::sleep(next.saturating_duration_since(Instant::now()));
+            continue;
+        }
+        if attempts >= late_limit {
+            continue;
+        }
+        let action = &plan.actions[index];
+        let sender = &slots[&action.sender_config];
+        let recipient = &slots[&action.recipient_config];
+        let attempt_started = Instant::now();
+        let observed = (|| -> Result<bool> {
+            if cell == "M2" {
+                late_original_query(
+                    &retained[&sender.index],
+                    &retained[&recipient.index],
+                    &command,
+                    index,
+                    log,
+                    drain_end,
+                )
+            } else {
+                let s = Session::open(environment, sender, index, log, drain_end)?;
+                let r = Session::open(environment, recipient, index, log, drain_end)?;
+                let result = late_original_query(&s, &r, &command, index, log, drain_end);
+                s.stop()?;
+                r.stop()?;
+                result
+            }
+        })();
+        match observed {
+            Ok(true) => mark_finished(log, index)?,
+            Ok(false) => pending.push_back((
+                index,
+                command,
+                attempt_started + budget.interval,
+                attempts + 1,
+            )),
+            Err(error) => {
+                event(log, index, "late_census_error", json!(error.0))?;
+                pending.push_back((
+                    index,
+                    command,
+                    attempt_started + budget.interval,
+                    attempts + 1,
+                ));
+            }
+        }
+    }
+    event(
+        log,
+        usize::MAX,
+        "serial_late_drain_ended_before_cleanup",
+        json!({"unresolved_original_commands":pending.len()}),
+    )?;
+    for (_, session) in retained {
+        session.stop()?;
+    }
+    Ok(())
+}
+fn late_original_query(
+    sender: &Session,
+    recipient: &Session,
+    command: &str,
+    index: usize,
+    log: &Log,
+    cutoff: Instant,
+) -> Result<bool> {
+    if Instant::now() >= cutoff {
+        return Ok(false);
+    }
+    poll_count(log, index, "late_status")?;
+    if let Ok(reply) = sender.client()?.command_status(command) {
+        if Instant::now() >= cutoff {
+            event(
+                log,
+                index,
+                "post_cutoff_original_status",
+                json!({"status":reply.status,
+                "progress":reply.command_progress,"transaction_id_hex":reply.transaction_id_hex,
+                "completion_class":"UNKNOWN_after_cutoff_no_in_window_success"}),
+            )?;
+            return Ok(false);
+        }
+        response(log, index, &reply)?;
+    }
+    if Instant::now() >= cutoff {
+        return Ok(false);
+    }
+    let tx = checked(log.lock(), "JOURNAL_LOCK")?.rows[index]["tx_id_hex"]
+        .as_str()
+        .map(str::to_owned);
+    match tx {
+        Some(tx) => recipient_query(recipient, &tx, log, index, true, cutoff),
+        None => Ok(false),
+    }
+}
+#[derive(Clone)]
+struct Job {
+    index: usize,
+    action: Action,
+    slot: Slot,
+    prepared: Option<Preparation>,
+    offered: Instant,
+    deadline: Instant,
+}
+struct Ready {
+    index: usize,
+    tx: String,
+    deadline: Instant,
+    next_due: Instant,
+    timely_attempts: u32,
+    late_attempts: u32,
+}
+impl Ready {
+    fn new(index: usize, tx: String, deadline: Instant) -> Self {
+        Self {
+            index,
+            tx,
+            deadline,
+            next_due: Instant::now(),
+            timely_attempts: 0,
+            late_attempts: 0,
+        }
+    }
+    fn due(&self, now: Instant, budget: PollBudget, late_limit: u32) -> bool {
+        now >= self.next_due
+            && if now < self.deadline {
+                self.timely_attempts < budget.max
+            } else {
+                self.late_attempts < late_limit
+            }
+    }
+    fn attempted(&mut self, now: Instant, budget: PollBudget) {
+        if now < self.deadline {
+            self.timely_attempts += 1;
+        } else {
+            self.late_attempts += 1;
+        }
+        // Measured from actual initiation. Slow/erroring IPC never causes catch-up bursts.
+        self.next_due = now + budget.interval;
+        if now < self.deadline && self.timely_attempts >= budget.max {
+            self.next_due = self.deadline;
+        }
+    }
+}
+fn next_job<T>(receive: &Mutex<mpsc::Receiver<T>>, cancel: &AtomicBool) -> Option<T> {
+    while !cancel.load(Ordering::Acquire) {
+        match receive
+            .lock()
+            .ok()?
+            .recv_timeout(Duration::from_millis(100))
+        {
+            Ok(value) => return Some(value),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+        }
+    }
+    None
+}
+fn bulk(
+    environment: &RuntimeEnvironment,
+    slots: &BTreeMap<PathBuf, Slot>,
+    plan: &Plan,
+    concurrent: &ConcurrentPlan,
+    cell: &str,
+    log: &Log,
+) -> Result<()> {
+    let budget = PollBudget::from_plan(plan);
+    let warm = &plan.actions[0];
+    let warm_start = Instant::now();
+    user_action(log, 0, warm_start, Value::Null)?;
+    let deadline = warm_start + Duration::from_secs(warm.deadline_seconds);
+    let s = Session::open(environment, &slots[&warm.sender_config], 0, log, deadline)?;
+    let r = Session::open(
+        environment,
+        &slots[&warm.recipient_config],
+        0,
+        log,
+        deadline,
+    )?;
+    let tx = issue(&s, warm, 0, None, log, plan.max_exact_retries, deadline)?;
+    await_recipient(&r, &tx, deadline, log, 0)?;
+    mark_finished(log, 0)?;
+    s.stop()?;
+    r.stop()?;
+    let count = concurrent.measured_actions;
+    let mut prepared = BTreeMap::new();
+    if cell == "M4" {
+        let preparation_measurement =
+            PreparationMeasurement::begin(checked(log.lock(), "JOURNAL_LOCK")?.origin);
+        let shared_pool = Arc::new(checked(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(concurrent.preparation_workers)
+                .build(),
+            "SHARED_PREPARATION_POOL",
+        )?);
+        let preparation_environment = checked(
+            environment.clone().with_shared_proof_pool(shared_pool),
+            "SHARED_PREPARATION_ENVIRONMENT",
+        )?;
+        event(
+            log,
+            usize::MAX,
+            "m4_shared_proof_pool_selected",
+            json!({
+            "pool_width":concurrent.preparation_workers,"active_preparers":concurrent.preparation_workers,
+            "scope":"M4_before_offer_only","config_proof_threads_unchanged":2}),
+        )?;
+        let preparation_deadline =
+            Instant::now() + Duration::from_secs(concurrent.preparation_deadline_seconds);
+        let (send, receive) = mpsc::sync_channel::<usize>(count);
+        let receive = Arc::new(Mutex::new(receive));
+        let (results, result_rx) = mpsc::sync_channel(count);
+        let actions = Arc::new(plan.actions.clone());
+        let slots = Arc::new(slots.clone());
+        let mut threads = Threads::new();
+        for _ in 0..concurrent.preparation_workers {
+            let (receive, results, actions, slots, environment, log, cancel) = (
+                receive.clone(),
+                results.clone(),
+                actions.clone(),
+                slots.clone(),
+                preparation_environment.clone(),
+                log.clone(),
+                threads.cancel.clone(),
+            );
+            let retries = concurrent.retry_rounds;
+            threads.spawn(move || {
+                while let Some(index) = next_job(&receive, &cancel) {
+                    let deadline = (Instant::now()
+                        + Duration::from_secs(actions[index].deadline_seconds))
+                    .min(preparation_deadline);
+                    let result = if Instant::now() < preparation_deadline {
+                        prepare(
+                            &environment,
+                            &slots[&actions[index].sender_config],
+                            &actions[index],
+                            index,
+                            &log,
+                            retries,
+                            deadline,
+                        )
+                    } else {
+                        Err(Failure("PREPARATION_WINDOW_EXHAUSTED"))
+                    };
+                    if results.send((index, result)).is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            });
+        }
+        drop(results);
+        for index in 1..=count {
+            checked(send.send(index), "PREPARATION_QUEUE")?;
+        }
+        drop(send);
+        for (index, result) in result_rx {
+            match result {
+                Ok(value) => {
+                    prepared.insert(index, value);
+                }
+                Err(error) => event(log, index, "failure", json!(error.0))?,
+            }
+        }
+        threads.join()?;
+        let preparation_measurement = preparation_measurement.finish();
+        if prepared.len() != count {
+            event(
+                log,
+                usize::MAX,
+                "m4_preparation_finished_incomplete",
+                json!({"planned":count,"prepared":prepared.len(),"measurement":preparation_measurement}),
+            )?;
+            for index in prepared.keys() {
+                event(
+                    log,
+                    *index,
+                    "not_dispatched",
+                    json!("PREPARATION_POPULATION_INCOMPLETE_HELD_NO_RELEASE"),
+                )?;
+            }
+            return Err(Failure("GENUINE_HELD_POPULATION_INCOMPLETE"));
+        }
+        event(
+            log,
+            usize::MAX,
+            "all_genuine_proofs_held_before_offer",
+            json!({"count":count,"active_sender_limit":concurrent.preparation_workers,
+                "measurement":preparation_measurement}),
+        )?;
+    }
+    let recipient = Session::open(
+        environment,
+        &slots[&plan.actions[1].recipient_config],
+        usize::MAX,
+        log,
+        Instant::now() + Duration::from_secs(concurrent.action_deadline_seconds),
+    )?;
+    let (send, receive) = mpsc::sync_channel::<Job>(count);
+    let receive = Arc::new(Mutex::new(receive));
+    let (ready, ready_rx) = mpsc::sync_channel::<Ready>(count);
+    let mut threads = Threads::new();
+    for _ in 0..concurrent.issuer_workers {
+        let (receive, ready, environment, log, cancel) = (
+            receive.clone(),
+            ready.clone(),
+            environment.clone(),
+            log.clone(),
+            threads.cancel.clone(),
+        );
+        let retries = concurrent.retry_rounds;
+        threads.spawn(move || {
+            while let Some(job) = next_job(&receive, &cancel) {
+                if Instant::now() >= job.deadline {
+                    event(
+                        &log,
+                        job.index,
+                        "not_dispatched",
+                        json!("QUEUE_ACTION_DEADLINE"),
+                    )?;
+                    continue;
+                }
+                let result = (|| -> Result<()> {
+                    event(
+                        &log,
+                        job.index,
+                        "bounded_worker_admitted",
+                        json!({"queue_wait_ns":job.offered.elapsed().as_nanos().to_string()}),
+                    )?;
+                    let sender =
+                        Session::open(&environment, &job.slot, job.index, &log, job.deadline)?;
+                    let issued = issue(
+                        &sender,
+                        &job.action,
+                        job.index,
+                        job.prepared.as_ref(),
+                        &log,
+                        retries,
+                        job.deadline,
+                    );
+                    // Even a deadline/error can have an actually observed transaction ID.
+                    // It is only a late observation target, never permission for a new request.
+                    let tx = match &issued {
+                        Ok(tx) => Some(tx.clone()),
+                        Err(_) => checked(log.lock(), "JOURNAL_LOCK")?.rows[job.index]["tx_id_hex"]
+                            .as_str()
+                            .map(str::to_owned),
+                    };
+                    if let Some(tx) = tx {
+                        checked(
+                            ready.send(Ready::new(job.index, tx, job.deadline)),
+                            "RECIPIENT_QUEUE",
+                        )?;
+                    }
+                    let stopped = sender.stop();
+                    issued?;
+                    stopped
+                })();
+                if let Err(error) = result {
+                    event(&log, job.index, "failure", json!(error.0))?;
+                }
+            }
+            Ok(())
+        });
+    }
+    drop(ready);
+    let interval = Duration::from_millis(concurrent.arrival_interval_ms);
+    let offered_duration = Duration::from_millis(concurrent.offered_interval_ms);
+    let offer_origin = Instant::now();
+    let offer_end = offer_origin + offered_duration;
+    let drain_end = offer_end + Duration::from_secs(concurrent.drain_seconds);
+    event(
+        log,
+        usize::MAX,
+        "fixed_offer_window_started",
+        json!({"count":count,
+        "arrival_interval_ms":concurrent.arrival_interval_ms,"offered_interval_ms":concurrent.offered_interval_ms,
+        "drain_seconds":concurrent.drain_seconds}),
+    )?;
+    let (offers_log, actions, offer_slots, cancel) = (
+        log.clone(),
+        plan.actions.clone(),
+        slots.clone(),
+        threads.cancel.clone(),
+    );
+    threads.spawn(move || -> Result<()> {
+        for index in 1..=count {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let planned = offer_origin + interval * (index - 1) as u32;
+            if let Some(left) = planned.checked_duration_since(Instant::now()) {
+                thread::sleep(left);
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if Instant::now() >= offer_end {
+                event(
+                    &offers_log,
+                    index,
+                    "not_dispatched",
+                    json!("FIXED_OFFER_WINDOW_MISSED"),
+                )?;
+                continue;
+            }
+            let offered = Instant::now();
+            user_action(
+                &offers_log,
+                index,
+                offered,
+                json!({"scheduled_offset_ms":interval.as_millis()*(index-1) as u128,
+                    "offer_lateness_ns":offered.duration_since(planned).as_nanos().to_string()}),
+            )?;
+            let job = Job {
+                index,
+                action: actions[index].clone(),
+                slot: offer_slots[&actions[index].sender_config].clone(),
+                prepared: prepared.remove(&index),
+                offered,
+                deadline: offered + Duration::from_secs(actions[index].deadline_seconds),
+            };
+            if send.try_send(job).is_err() {
+                event(
+                    &offers_log,
+                    index,
+                    "not_dispatched",
+                    json!("BOUNDED_QUEUE_REFUSED"),
+                )?;
+            }
+        }
+        if let Some(left) = offer_end.checked_duration_since(Instant::now()) {
+            thread::sleep(left);
+        }
+        event(
+            &offers_log,
+            usize::MAX,
+            "fixed_offer_window_ended",
+            Value::Null,
+        )?;
+        drop(send);
+        Ok(())
+    });
+    let late_limit = (concurrent.drain_seconds * 1000 / concurrent.history_poll_interval_ms) as u32;
+    let mut pending = VecDeque::new();
+    let mut ready_closed = false;
+    let mut last_report = Instant::now();
+    while Instant::now() < drain_end {
+        loop {
+            match ready_rx.try_recv() {
+                Ok(value) => pending.push_back(value),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    ready_closed = true;
+                    break;
+                }
+            }
+        }
+        // Fair bounded round-robin. Each transaction has an independent next-due
+        // time and finite attempts, including every error; never a 20ms poll loop.
+        let mut queried = 0;
+        for _ in 0..pending.len() {
+            let mut item = pending.pop_front().ok_or(Failure("RECIPIENT_QUEUE"))?;
+            let now = Instant::now();
+            if now >= drain_end {
+                pending.push_back(item);
+                break;
+            }
+            if queried < concurrent.preparation_workers && item.due(now, budget, late_limit) {
+                let late = now >= item.deadline;
+                item.attempted(now, budget);
+                queried += 1;
+                if recipient_query(&recipient, &item.tx, log, item.index, late, drain_end)? {
+                    mark_finished(log, item.index)?;
+                    continue;
+                }
+            }
+            pending.push_back(item);
+        }
+        if last_report.elapsed() >= Duration::from_secs(10) {
+            recipient.snapshot()?;
+            last_report = Instant::now();
+        }
+        if ready_closed && pending.is_empty() && Instant::now() >= offer_end {
+            break;
+        }
+        let now = Instant::now();
+        let next = pending
+            .iter()
+            .filter(|i| {
+                i.timely_attempts < budget.max || now >= i.deadline && i.late_attempts < late_limit
+            })
+            .map(|i| i.next_due)
+            .min()
+            .unwrap_or(now + budget.interval)
+            .min(drain_end);
+        let wait = next.saturating_duration_since(now).min(budget.interval);
+        if !ready_closed {
+            match ready_rx.recv_timeout(wait) {
+                Ok(value) => pending.push_back(value),
+                Err(mpsc::RecvTimeoutError::Disconnected) => ready_closed = true,
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+            }
+        } else if !wait.is_zero() {
+            thread::sleep(wait);
+        }
+    }
+    // No query, new admission, or new observation window starts after cutoff.
+    let cutoff_ns = ns(checked(log.lock(), "JOURNAL_LOCK")?.origin);
+    event(
+        log,
+        usize::MAX,
+        "fixed_drain_ended_before_cleanup",
+        json!({"cutoff_ns":cutoff_ns}),
+    )?;
+    threads.cancel.store(true, Ordering::Release);
+    threads.join()?;
+    while let Ok(item) = ready_rx.try_recv() {
+        event(
+            log,
+            item.index,
+            "post_cutoff_receipt_unobserved",
+            json!("NO_NEW_OBSERVATION_WINDOW"),
+        )?;
+        pending.push_back(item);
+    }
+    for item in pending {
+        event(
+            log,
+            item.index,
+            "failure",
+            json!("DRAIN_RECIPIENT_WITNESS_UNKNOWN"),
+        )?;
+    }
+    recipient.stop()?;
+    Ok(())
+}
+
+fn shape(plan: &Plan, cell: &str) -> Result<()> {
+    need(
+        plan.schema == "cec-wallet-end-to-end-plan-v4"
+            && plan.run_id.len() == 32
+            && plan.run_manifest_sha256.len() == 64,
+        "REFERENCE_PLAN_IDENTITY",
+    )?;
+    need(
+        plan.poll_interval_ms == 1000
+            && plan.max_polls_per_action == 300
+            && plan.artifact_timeout_ms == 2000
+            && plan.max_exact_retries == 2
+            && plan.drain_seconds == Some(DRAIN_SECONDS),
+        "REFERENCE_BUDGET_CHANGED",
+    )?;
+    need(
+        plan.actions
+            .iter()
+            .all(|a| a.deadline_seconds == ACTION_SECONDS),
+        "ACTION_BUDGET_CHANGED",
+    )?;
+    let measured = plan
+        .actions
+        .iter()
+        .filter(|a| a.sample == Sample::Measured)
+        .count();
+    match cell {
+        "PILOT" => {
+            need(
+                measured == 2
+                    && plan.actions.len() == 2
+                    && plan.serial_completion_seconds == Some(2 * ACTION_SECONDS)
+                    && plan.actions[0].depends_on.is_none()
+                    && plan.actions[1].depends_on == Some(0)
+                    && plan.actions[1].sender_config == plan.actions[0].recipient_config,
+                "PILOT_OWNED_SUCCESSOR_EDGE",
+            )?;
+        }
+        "M1" => need(plan.actions.len() == 1 && measured == 1, "M1_POPULATION")?,
+        "M2" => {
+            need(plan.actions.len() == 6 && measured == 3, "M2_POPULATION")?;
+            need(
+                plan.serial_completion_seconds.is_none(),
+                "M2_SERIAL_BUDGET_CHANGED",
+            )?;
+            for i in 0..3 {
+                need(
+                    plan.actions[i].sample == Sample::Warmup
+                        && plan.actions[i + 3].sample == Sample::Measured
+                        && plan.actions[i].sender_config == plan.actions[i + 3].sender_config
+                        && plan.actions[i].recipient_config == plan.actions[i + 3].recipient_config,
+                    "M2_RETAINED_PAIRS",
+                )?;
+            }
+        }
+        "M3" | "M4" => {
+            let count = if cell == "M3" { 100 } else { 1000 };
+            need(
+                measured == count
+                    && plan.actions.len() == count + 1
+                    && plan.actions[0].sample == Sample::Warmup,
+                "BULK_POPULATION",
+            )?;
+            let senders = plan
+                .actions
+                .iter()
+                .map(|a| &a.sender_config)
+                .collect::<BTreeSet<_>>();
+            need(senders.len() == count + 1, "BULK_SENDER_REUSED")?;
+            need(
+                plan.actions[1..].iter().all(|a| {
+                    a.recipient_config == plan.actions[1].recipient_config
+                        && a.depends_on.is_none()
+                        && a.sample == Sample::Measured
+                }),
+                "BULK_SHARED_RECIPIENT",
+            )?;
+        }
+        "M5" => {
+            need(
+                measured == 16
+                    && plan.actions.len() == 16
+                    && plan.serial_completion_seconds == Some(16 * ACTION_SECONDS),
+                "M5_POPULATION",
+            )?;
+            for index in 0..16 {
+                let row = &plan.actions[index];
+                need(
+                    row.depends_on
+                        == if index % 8 == 0 {
+                            None
+                        } else {
+                            Some(index - 1)
+                        },
+                    "M5_CHAIN_EDGES",
+                )?;
+                if index % 8 != 0 {
+                    need(
+                        row.sender_config == plan.actions[index - 1].recipient_config,
+                        "M5_OWNED_SUCCESSOR_EDGE",
+                    )?;
+                }
+            }
+        }
+        _ => return Err(Failure("CELL_REQUIRED")),
+    }
+    if cell != "M5" && cell != "PILOT" {
+        need(
+            plan.actions.iter().all(|a| a.depends_on.is_none()),
+            "UNEXPECTED_DEPENDENCY",
+        )?;
+    }
+    Ok(())
+}
+fn validate_config(path: &Path, plan: &Plan, manifest: &Value) -> Result<(PathBuf, PathBuf)> {
+    inside(&plan.run_directory, path)?;
+    let raw = read(path, MAX_CONFIG)?;
+    let relative = checked(path.strip_prefix(&plan.run_directory), "CONFIG_PATH")?
+        .to_str()
+        .ok_or(Failure("CONFIG_PATH"))?;
+    need(
+        manifest["immutable_files_sha256"][relative].as_str() == Some(hash(&raw).as_str()),
+        "CONFIG_NOT_PINNED",
+    )?;
+    let config: Value = checked(serde_json::from_slice(&raw), "CONFIG_ENCODING")?;
+    need(
+        config["proof_threads"].as_u64().unwrap_or(2) == 2,
+        "PROOF_THREADS_CHANGED",
+    )?;
+    let api: std::net::SocketAddr = checked(
+        config["api_address"]
+            .as_str()
+            .ok_or(Failure("CONFIG_API"))?
+            .parse(),
+        "CONFIG_API",
+    )?;
+    need(api.ip().is_loopback(), "LOOPBACK_REQUIRED")?;
+    let wallet = PathBuf::from(
+        config["wallet_dir"]
+            .as_str()
+            .ok_or(Failure("CONFIG_WALLET"))?,
+    );
+    let keyring = PathBuf::from(
+        config["keyring_dir"]
+            .as_str()
+            .ok_or(Failure("CONFIG_KEYRING"))?,
+    );
+    for directory in [&wallet, &keyring] {
+        inside(&plan.run_directory, directory)?;
+        private(directory, true)?;
+    }
+    for name in [
+        "engine_genesis_file",
+        "native_observer",
+        "crypto_profile",
+        "crypto_lock",
+        "verification_key",
+        "cargo_lock",
+    ] {
+        let input = PathBuf::from(config[name].as_str().ok_or(Failure("CONFIG_TRUST_INPUT"))?);
+        inside(&plan.run_directory, &input)?;
+        checked(
+            trust_inputs::verify(
+                manifest,
+                &plan.run_directory,
+                name,
+                &input,
+                &file_hash(&input)?,
+            ),
+            "TRUST_INPUT_CHANGED",
+        )?;
+    }
+    Ok((wallet, keyring))
+}
+fn run() -> Result<bool> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    need(
+        (args.len() == 6 || args.len() == 8)
+            && args[0] == "--cell"
+            && args[2] == "--plan"
+            && args[4] == "--socket-root"
+            && (args.len() == 6 || args[6] == "--concurrent-plan"),
+        "ARGUMENTS_REQUIRED",
+    )?;
+    let cell = args[1].to_str().ok_or(Failure("CELL_REQUIRED"))?.to_owned();
+    let plan_path = PathBuf::from(&args[3]);
+    let socket_root = PathBuf::from(&args[5]);
+    private(&socket_root, true)?;
+    need(
+        socket_root.is_absolute()
+            && checked(socket_root.canonicalize(), "SOCKET_ROOT")? == socket_root
+            && socket_root.as_os_str().as_encoded_bytes().len() < 80,
+        "SHORT_SOCKET_ROOT_REQUIRED",
+    )?;
+    let raw = read(&plan_path, MAX_PLAN)?;
+    let plan: Plan = checked(serde_json::from_slice(&raw), "PLAN_ENCODING")?;
+    shape(&plan, &cell)?;
+    private(&plan.run_directory, true)?;
+    inside(&plan.run_directory, &plan_path)?;
+    let concurrent_raw = if matches!(cell.as_str(), "M3" | "M4") {
+        need(args.len() == 8, "CONCURRENT_PLAN_REQUIRED")?;
+        let path = PathBuf::from(&args[7]);
+        inside(&plan.run_directory, &path)?;
+        Some(read(&path, MAX_PLAN)?)
+    } else {
+        need(args.len() == 6, "UNEXPECTED_CONCURRENT_PLAN")?;
+        None
+    };
+    let concurrent: Option<ConcurrentPlan> = concurrent_raw
+        .as_ref()
+        .map(|bytes| checked(serde_json::from_slice(bytes), "CONCURRENT_PLAN_ENCODING"))
+        .transpose()?;
+    if let Some(value) = &concurrent {
+        concurrent_shape(value, &plan_path, &plan, &cell)?;
+    }
+
+    need(
+        checked(plan.run_directory.canonicalize(), "RUN_PATH")? == plan.run_directory,
+        "RUN_PATH",
+    )?;
+    let manifest_path = plan.run_directory.join("manifest.json");
+    let manifest_raw = read(&manifest_path, 2 * 1024 * 1024)?;
+    need(
+        hash(&manifest_raw) == plan.run_manifest_sha256,
+        "MANIFEST_CHANGED",
+    )?;
+    let manifest: Value = checked(serde_json::from_slice(&manifest_raw), "MANIFEST_ENCODING")?;
+    need(
+        manifest["schema"] == "cec-lab-manifest-v0"
+            && manifest["run_id"] == plan.run_id
+            && manifest["validators"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 9),
+        "RUN_N9_BINDING",
+    )?;
+    need(
+        manifest["mode"] == "cec"
+            && manifest["resources"]
+                == json!({
+        "checkpoint_interval_ms":15000,"proof_workers":2,"initializer_proof_threads":8,
+        "verification_workers":4,"node_proof_threads":1,"collector_workers":2,"max_pending":1024,
+        "max_per_peer":32,"request_timeout_ms":30000,"engine_workers":1,
+        "native_block_max_bytes":33554432,"aggregate_worker_budget":128}),
+        "RUN_N9_SETTINGS",
+    )?;
+    let output_parent = plan
+        .output_directory
+        .parent()
+        .ok_or(Failure("OUTPUT_PATH"))?;
+    inside(&plan.run_directory, output_parent)?;
+    private(output_parent, true)?;
+    need(
+        plan.output_directory
+            .starts_with(plan.run_directory.join("evidence")),
+        "RUN_LOCAL_EVIDENCE_REQUIRED",
+    )?;
+    // No second experiment may open or alter these retained wallet/keyring pairs.
+    let benchmark_lock = checked(
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(plan.run_directory.join("wallet-benchmark.lock")),
+        "BENCHMARK_LOCK",
+    )?;
+    private(&plan.run_directory.join("wallet-benchmark.lock"), false)?;
+    checked(benchmark_lock.try_lock(), "BENCHMARK_ALREADY_RUNNING")?;
+    let mut configs = BTreeSet::new();
+    for (index, action) in plan.actions.iter().enumerate() {
+        for path in [&action.sender_config, &action.recipient_config] {
+            configs.insert(path.clone());
+        }
+        inside(&plan.run_directory, &action.request_file)?;
+        let request = parse_request(action)?;
+        let expected = if cell == "PILOT" {
+            100 - index as u64
+        } else if cell == "M5" {
+            100 - (index % 8) as u64
+        } else {
+            100
+        };
+        need(
+            request.amount == expected,
+            "CANONICAL_ACTION_AMOUNT_CHANGED",
+        )?;
+    }
+    let mut wallets = BTreeSet::new();
+    let mut keyrings = BTreeSet::new();
+    for path in &configs {
+        let (wallet, keyring) = validate_config(path, &plan, &manifest)?;
+        need(
+            wallets.insert(wallet) && keyrings.insert(keyring),
+            "ALIASED_PRIVATE_WALLETS",
+        )?;
+    }
+    if cell == "M2" {
+        need(configs.len() == 6, "M2_SIX_DISTINCT_WALLETS")?;
+    }
+    make_dir(&plan.output_directory)?;
+    make_dir(&plan.output_directory.join("clients"))?;
+    make_dir(&plan.output_directory.join("reports"))?;
+    let mut slots = BTreeMap::new();
+    for (index, config) in configs.into_iter().enumerate() {
+        let state = plan
+            .output_directory
+            .join("clients")
+            .join(index.to_string());
+        make_dir(&state)?;
+        let socket = socket_root.join(format!("w{index}.sock"));
+        need(
+            !socket.exists()
+                && !{
+                    let mut control = socket.as_os_str().to_os_string();
+                    control.push(".control");
+                    PathBuf::from(control).exists()
+                },
+            "SOCKET_ALREADY_EXISTS",
+        )?;
+        slots.insert(
+            config.clone(),
+            Slot {
+                index,
+                config,
+                socket,
+                client_state: state,
+            },
+        );
+    }
+    let journal = checked(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(plan.output_directory.join("events.jsonl")),
+        "JOURNAL_IO",
+    )?;
+    let rows=plan.actions.iter().enumerate().map(|(index,action)|json!({"index":index,"sample":action.sample,
+        "status":"NOT_RUN","error_code":null,"started_ns":null,"deadline_ns":null,"finished_ns":null,"timely":null,"observed_in_late_census":false,"timed_status_before_drain":null,
+        "constructed":false,"offered":false,"dispatched":null,"admitted":null,"local_admitted":false,
+        "authenticated_final":false,"checkpointed":false,"spendable":false,"tx_id_hex":null,
+        "offsets_ns":{},"offset_intervals_ns":{},"syncs":[],"preparation":null,"recipient_query_error_counts":{},"query_counts":{},
+        "missing_observations":{"dispatch":"only actual backend submit invocation can establish dispatch",
+        "admission":"local Accepted is not validator admission; inspect actual backend admission stage",
+        "native_cec":"reported separately by actual completed native turn counters"}})).collect();
+    let origin = Instant::now();
+    let log = Arc::new(Mutex::new(Evidence {
+        directory: plan.output_directory.clone(),
+        journal,
+        rows,
+        failed: false,
+        report_sequence: 0,
+        report_refs: vec![],
+        origin,
+        poll: PollBudget::from_plan(&plan),
+        resumes: BTreeMap::new(),
+    }));
+    let metadata = json!({"schema":"cec-llwr-runtime-benchmark-binding-v1","arm":"B1","cell":cell,
+        "reference_plan_sha256":hash(&raw),"concurrent_plan_sha256":concurrent_raw.as_ref().map(|v|hash(v)),
+        "concurrent_reference_path_equal":concurrent.as_ref().map(|v|v.reference_plan_file == plan_path),
+        "manifest_sha256":plan.run_manifest_sha256,
+        "adapter_sha256":file_hash(&checked(std::env::current_exe(),"EXECUTABLE_PATH")?)?,
+        "clock":"shared-process-monotonic-offsets","runtime_retained":cell=="M2",
+        "active_sender_limit":concurrent.as_ref().map(|v|v.issuer_workers).unwrap_or(1),
+        "active_actor_limit":if cell=="M2"{6}else{concurrent.as_ref().map(|v|v.issuer_workers+1).unwrap_or(2)},
+        "m4_preparation_workers":concurrent.as_ref().map(|v|v.preparation_workers),
+        "actual_sender_proof_jobs_bound":concurrent.as_ref().map(|v|v.issuer_workers).unwrap_or(1),
+        "sender_submission_pool_threads_bound":if cell=="M2"{6}else{concurrent.as_ref().map(|v|v.issuer_workers*2).unwrap_or(2)},
+        "recipient_submission_pool_threads_allocated_bound":if cell=="M2"{6}else{2},
+        "m4_preparation_shared_rayon_pool_width":if cell=="M4"{concurrent.as_ref().map(|v|v.preparation_workers)}else{None},
+        "m4_preparation_sender_submission_pool_threads_allocated_bound":if cell=="M4"{concurrent.as_ref().map(|v|v.preparation_workers*2)}else{None},
+        "m4_preparation_proof_jobs_bound":if cell=="M4"{concurrent.as_ref().map(|v|v.preparation_workers)}else{None},
+        "recipient_proof_jobs":0,"recipient_observation_workers_separate":true,
+        "shared_genesis_crypto":true,"global_rayon_env":std::env::var("RAYON_NUM_THREADS").ok(),
+        "client_transport_file_io":null,"client_transport_file_io_reason":"RuntimeClient_public_API_has_no_logical_IO_counters",
+        "per_admitted_wallet_proof_threads":2,"measured_denominator":plan.actions.iter().filter(|a|a.sample==Sample::Measured).count(),
+        "arrival_interval_ms":concurrent.as_ref().map(|v|v.arrival_interval_ms),
+        "offered_interval_ms":concurrent.as_ref().map(|v|v.offered_interval_ms),
+        "status_poll_interval_ms":plan.poll_interval_ms,"recipient_poll_interval_ms":plan.poll_interval_ms,
+        "max_polls_per_action_per_role":plan.max_polls_per_action,
+        "reference_artifact_timeout_ms":plan.artifact_timeout_ms,
+        "transport_architecture_difference":"RuntimeClient uses actual IPC framed-response bound1800ms plus framing/actor admission waits; reference2000ms HTTP artifact timeout is not applied to IPC",
+        "late_census_never_promotes_timely_status":true,
+        "late_census_polls_per_original_per_role_max":plan.drain_seconds.unwrap_or(0)*1000/plan.poll_interval_ms,
+        "baseline_observer_roles":concurrent.as_ref().map(|v|v.observer_roles),
+        "observation_architecture_difference":"daemon owns automatic authenticated observation per admitted wallet; driver owns one shared recipient DATA query role; baseline observer_roles are not a claim of matched daemon worker topology",
+        "serial_completion_seconds":plan.serial_completion_seconds,
+        "action_seconds":plan.actions[0].deadline_seconds,"drain_seconds":plan.drain_seconds,"m4_preparation_seconds":concurrent.as_ref().map(|v|v.preparation_deadline_seconds),
+        "unknown_physical_io":"actual application logical IO only; physical device IO unavailable",
+        "report_clock":"backend origin lies within recorded runtime start bounds; never invent exact cross-clock offsets",
+        "cleanup":"fixed offer/drain deadlines; native proof shutdown may wait for uncancellable native work; owned-process supervisor required",
+        "shared_crypto_counters":"per-actor intervals overlap; do not sum shared crypto checks",
+        "recovery":"healthy ordinary arm; no automatic recovery policy is enabled by this driver"});
+    write_new(&plan.output_directory.join("binding.json"), &metadata)?;
+    write_new(
+        &plan.output_directory.join("initial-trace.json"),
+        &json!({"schema":"cec-llwr-runtime-healthy-trace-v1",
+        "binding":metadata,"observations":checked(log.lock(),"JOURNAL_LOCK")?.rows}),
+    )?;
+    event(&log, usize::MAX, "shared_bootstrap_started", Value::Null)?;
+    if cell == "M1" {
+        user_action(&log, 0, Instant::now(), Value::Null)?;
+    }
+    let result = (|| -> Result<()> {
+        let setup_deadline = if cell == "M1" {
+            let guard = checked(log.lock(), "JOURNAL_LOCK")?;
+            origin
+                + Duration::from_nanos(
+                    guard.rows[0]["deadline_ns"]
+                        .as_u64()
+                        .ok_or(Failure("COLD_DEADLINE"))?,
+                )
+        } else {
+            Instant::now() + Duration::from_secs(PREPARATION_SECONDS)
+        };
+        let environment = checked(
+            RuntimeEnvironment::load_until(&plan.actions[0].sender_config, setup_deadline),
+            "SHARED_BOOTSTRAP",
+        )?;
+        event(&log, usize::MAX, "shared_bootstrap_complete", Value::Null)?;
+        if matches!(cell.as_str(), "M3" | "M4") {
+            bulk(
+                &environment,
+                &slots,
+                &plan,
+                concurrent
+                    .as_ref()
+                    .ok_or(Failure("CONCURRENT_PLAN_REQUIRED"))?,
+                &cell,
+                &log,
+            )
+        } else {
+            serial(&environment, &slots, &plan, &cell, &log)
+        }
+    })();
+    if let Err(error) = result {
+        event(&log, usize::MAX, "cell_failure", json!(error.0))?;
+    }
+    let mut state = checked(log.lock(), "JOURNAL_LOCK")?;
+    let mut unresolved = 0;
+    let mut timely = 0;
+    let mut late = 0;
+    let mut refused = 0;
+    let mut not_dispatched = 0;
+    for row in &mut state.rows {
+        match row["status"].as_str() {
+            Some("PASS") => timely += 1,
+            Some("LATE") => late += 1,
+            Some("FAIL") => refused += 1,
+            Some("NOT_DISPATCHED") => not_dispatched += 1,
+            _ => {
+                row["status"] = json!("UNKNOWN");
+                unresolved += 1;
+            }
+        }
+    }
+    let measured_pass = state
+        .rows
+        .iter()
+        .filter(|row| row["sample"] == "measured" && row["status"] == "PASS")
+        .count();
+    let denominator = plan
+        .actions
+        .iter()
+        .filter(|a| a.sample == Sample::Measured)
+        .count();
+    let pass = result.is_ok() && !state.failed && unresolved == 0 && measured_pass == denominator;
+    let final_value = json!({"schema":"cec-llwr-runtime-healthy-trace-v1","arm":"B1","cell":cell,
+        "binding":metadata,"status":if pass{"PASS"}else{"FAIL"},"run_error":result.err().map(|e|e.0),
+        "observations":state.rows,"actual_backend_report_files":state.report_refs,
+        "counts_including_warmups":{"timely":timely,"late":late,"failed_or_refused":refused,
+            "not_dispatched":not_dispatched,"unknown":unresolved},
+        "measured_denominator":denominator,"measured_timely_spendable":measured_pass,
+        "finished_ns":ns(origin),"stage_metrics_unavailable_are_null":true});
+    checked(state.journal.sync_all(), "JOURNAL_IO")?;
+    write_new(&plan.output_directory.join("trace.json"), &final_value)?;
+    Ok(pass)
+}
+fn main() -> ExitCode {
+    std::panic::set_hook(Box::new(|_| {
+        eprintln!("LLWR_RUNTIME_BENCHMARK_PANIC_REDACTED")
+    }));
+    match run() {
+        Ok(true) => {
+            println!("LLWR_RUNTIME_HEALTHY_TRACE_WRITTEN");
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            eprintln!("LLWR_RUNTIME_HEALTHY_CELL_FAILED");
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("{}", error.0);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+    #[test]
+    fn preparation_cpu_unavailable_has_nulls_and_explicit_child_scope() {
+        let now = Instant::now();
+        let sample = PreparationMeasurement {
+            origin: now,
+            started: now,
+            before: Err("getrusage_self_unavailable"),
+        }
+        .finish();
+        for name in [
+            "cpu_user_ns",
+            "cpu_system_ns",
+            "cpu_ns",
+            "helper_child_cpu_ns",
+        ] {
+            assert!(sample[name].is_null());
+        }
+        assert_eq!(sample["cpu_ns_reason"], "getrusage_self_unavailable");
+        assert_eq!(sample["native_node_cpu_included"], false);
+        assert!(sample["helper_child_cpu_ns_reason"].as_str().is_some());
+        assert!(sample["started_ns"].as_u64() <= sample["finished_ns"].as_u64());
+        assert!(sample["elapsed_ns"].as_u64().is_some());
+    }
+    #[test]
+    fn preparation_cpu_delta_is_finite_monotone_and_never_estimated_from_elapsed() {
+        let before = ProcessCpu {
+            user_ns: 10,
+            system_ns: 20,
+        };
+        assert_eq!(
+            process_cpu_delta(
+                before,
+                ProcessCpu {
+                    user_ns: 40,
+                    system_ns: 70
+                }
+            ),
+            Ok((
+                ProcessCpu {
+                    user_ns: 30,
+                    system_ns: 50
+                },
+                80
+            ))
+        );
+        assert_eq!(
+            process_cpu_delta(before, before),
+            Ok((
+                ProcessCpu {
+                    user_ns: 0,
+                    system_ns: 0
+                },
+                0
+            ))
+        );
+        assert!(process_cpu_delta(
+            before,
+            ProcessCpu {
+                user_ns: 9,
+                system_ns: 70
+            }
+        )
+        .is_err());
+        assert!(process_cpu_delta(
+            before,
+            ProcessCpu {
+                user_ns: 40,
+                system_ns: 19
+            }
+        )
+        .is_err());
+        assert!(process_cpu_delta(
+            ProcessCpu {
+                user_ns: 0,
+                system_ns: 0
+            },
+            ProcessCpu {
+                user_ns: u64::MAX,
+                system_ns: 1
+            }
+        )
+        .is_err());
+    }
+    #[test]
+    fn preparation_cpu_timeval_checks_sign_microseconds_and_overflow() {
+        assert_eq!(
+            timeval_ns(libc::timeval {
+                tv_sec: 2,
+                tv_usec: 123
+            }),
+            Ok(2_000_123_000)
+        );
+        assert!(timeval_ns(libc::timeval {
+            tv_sec: -1,
+            tv_usec: 0
+        })
+        .is_err());
+        assert!(timeval_ns(libc::timeval {
+            tv_sec: 0,
+            tv_usec: -1
+        })
+        .is_err());
+        assert!(timeval_ns(libc::timeval {
+            tv_sec: 0,
+            tv_usec: 1_000_000
+        })
+        .is_err());
+        assert!(timeval_ns(libc::timeval {
+            tv_sec: libc::time_t::MAX,
+            tv_usec: 0
+        })
+        .is_err());
+    }
+    fn action(index: usize, sample: Sample) -> Action {
+        Action {
+            sample,
+            sender_config: PathBuf::from(format!("/run/s{index}.json")),
+            recipient_config: PathBuf::from("/run/recipient.json"),
+            request_file: PathBuf::from(format!("/run/r{index}.json")),
+            deadline_seconds: 300,
+            depends_on: None,
+        }
+    }
+    fn plan(actions: Vec<Action>) -> Plan {
+        Plan {
+            schema: "cec-wallet-end-to-end-plan-v4".into(),
+            run_directory: PathBuf::from("/run"),
+            run_id: "a".repeat(32),
+            run_manifest_sha256: "b".repeat(64),
+            output_directory: PathBuf::from("/run/evidence/trace"),
+            poll_interval_ms: 1000,
+            max_polls_per_action: 300,
+            artifact_timeout_ms: 2000,
+            max_exact_retries: 2,
+            drain_seconds: Some(600),
+            serial_completion_seconds: None,
+            actions,
+        }
+    }
+    #[test]
+    fn tiny_pipeline_requires_the_actual_recipient_successor() {
+        let mut first = action(0, Sample::Measured);
+        first.recipient_config = PathBuf::from("/run/pilot-middle.json");
+        let second = Action {
+            sender_config: first.recipient_config.clone(),
+            depends_on: Some(0),
+            ..action(1, Sample::Measured)
+        };
+        let mut value = plan(vec![first, second]);
+        value.serial_completion_seconds = Some(600);
+        assert!(shape(&value, "PILOT").is_ok());
+        assert!(shape(&value, "M1").is_err());
+        value.actions[1].sender_config = PathBuf::from("/run/unrelated-wallet.json");
+        assert!(shape(&value, "PILOT").is_err());
+        value.actions[1].sender_config = value.actions[0].recipient_config.clone();
+        value.actions[1].depends_on = None;
+        assert!(shape(&value, "PILOT").is_err());
+    }
+    #[test]
+    fn correct_bulk_population_stays_exact_and_reused_sender_refuses() {
+        let mut actions = vec![action(0, Sample::Warmup)];
+        actions.extend((1..=100).map(|i| action(i, Sample::Measured)));
+        let mut value = plan(actions);
+        assert!(shape(&value, "M3").is_ok());
+        value.actions[2].sender_config = value.actions[1].sender_config.clone();
+        assert!(shape(&value, "M3").is_err());
+        assert!(shape(&value, "M4").is_err());
+    }
+    #[test]
+    fn measured_chain_requires_previous_actual_recipient_as_sender() {
+        let actions = (0..16)
+            .map(|i| Action {
+                sender_config: PathBuf::from(format!("/run/c{}w{}.json", i / 8, i % 8)),
+                recipient_config: PathBuf::from(format!("/run/c{}w{}.json", i / 8, i % 8 + 1)),
+                depends_on: if i % 8 == 0 { None } else { Some(i - 1) },
+                ..action(i, Sample::Measured)
+            })
+            .collect();
+        let mut value = plan(actions);
+        value.serial_completion_seconds = Some(4800);
+        assert!(shape(&value, "M5").is_ok());
+        value.actions[7].sender_config = PathBuf::from("/run/unrelated-wallet.json");
+        assert!(shape(&value, "M5").is_err());
+    }
+    #[test]
+    fn warm_reference_keeps_three_identical_pairs_and_fixed_budgets() {
+        let mut actions = (0..3)
+            .map(|i| action(i, Sample::Warmup))
+            .collect::<Vec<_>>();
+        actions.extend((0..3).map(|i| action(i, Sample::Measured)));
+        let mut value = plan(actions);
+        assert!(shape(&value, "M2").is_ok());
+        value.actions[3].recipient_config = PathBuf::from("/run/replacement-recipient.json");
+        assert!(shape(&value, "M2").is_err());
+        value.actions[3].recipient_config = value.actions[0].recipient_config.clone();
+        value.drain_seconds = Some(601);
+        assert!(shape(&value, "M2").is_err());
+    }
+    fn concurrent(cell: &str) -> ConcurrentPlan {
+        let count = if cell == "M3" { 100 } else { 1000 };
+        ConcurrentPlan {
+            schema: "cec-concurrent-load-plan-v5".into(),
+            reference_plan_file: PathBuf::from("/run/reference.json"),
+            kind: if cell == "M3" {
+                "real_wallet"
+            } else {
+                "consensus_only"
+            }
+            .into(),
+            measured_actions: count,
+            arrival_interval_ms: 250,
+            offered_interval_ms: count as u64 * 250,
+            drain_seconds: 600,
+            artifact_poll_interval_ms: 1000,
+            history_poll_interval_ms: 1000,
+            observer_roles: 2,
+            retry_rounds: 2,
+            action_deadline_seconds: 300,
+            preparation_deadline_seconds: 7200,
+            preparation_workers: 4,
+            issuer_workers: 2,
+        }
+    }
+    #[test]
+    fn concurrent_binding_rejects_old_m3_cadence_foreign_reference_and_worker_swap() {
+        let reference = Path::new("/run/reference.json");
+        let value = plan(vec![]);
+        for cell in ["M3", "M4"] {
+            let mut row = concurrent(cell);
+            assert!(concurrent_shape(&row, reference, &value, cell).is_ok());
+            row.arrival_interval_ms = 1000;
+            row.offered_interval_ms = row.measured_actions as u64 * 1000;
+            assert!(concurrent_shape(&row, reference, &value, cell).is_err());
+            row = concurrent(cell);
+            row.reference_plan_file = PathBuf::from("/run/other-reference.json");
+            assert!(concurrent_shape(&row, reference, &value, cell).is_err());
+            row = concurrent(cell);
+            row.issuer_workers = 4;
+            assert!(concurrent_shape(&row, reference, &value, cell).is_err());
+        }
+    }
+    #[test]
+    fn independent_poll_cursors_count_errors_and_enforce_original_then_late_limits() {
+        let start = Instant::now();
+        let budget = PollBudget {
+            interval: Duration::from_secs(1),
+            max: 300,
+        };
+        let deadline = start + Duration::from_secs(300);
+        let mut first = Ready::new(1, "a".into(), deadline);
+        first.next_due = start;
+        let second = Ready {
+            index: 2,
+            tx: "b".into(),
+            deadline,
+            next_due: start + Duration::from_millis(500),
+            timely_attempts: 0,
+            late_attempts: 0,
+        };
+        assert!(first.due(start, budget, 600));
+        assert!(!second.due(start, budget, 600));
+        // Every attempted query, including an error, consumes one attempt.
+        for i in 0..300 {
+            let now = start + Duration::from_secs(i);
+            assert!(first.due(now, budget, 600));
+            first.attempted(now, budget);
+            assert!(!first.due(now + Duration::from_millis(999), budget, 600));
+        }
+        assert_eq!(first.timely_attempts, 300);
+        for i in 0..600 {
+            let now = deadline + Duration::from_secs(i);
+            assert!(first.due(now, budget, 600));
+            first.attempted(now, budget);
+        }
+        assert_eq!(first.timely_attempts, 300);
+        assert_eq!(first.late_attempts, 600);
+        assert!(!first.due(deadline + Duration::from_secs(600), budget, 600));
+    }
+    #[test]
+    fn fallible_scope_cancels_and_joins_even_with_queue_sender_still_open() {
+        let (_send, rx) = mpsc::channel::<usize>();
+        let finished = Arc::new(AtomicBool::new(false));
+        let ended = finished.clone();
+        let mut guard = Threads::new();
+        let cancel = guard.cancel.clone();
+        guard.spawn(move || {
+            assert!(next_job(&Mutex::new(rx), &cancel).is_none());
+            ended.store(true, Ordering::Release);
+            Ok(())
+        });
+        let failed = (|| -> Result<()> {
+            let _owned = guard;
+            Err(Failure("INJECTED_EVIDENCE_ERROR"))
+        })();
+        assert!(failed.is_err());
+        assert!(finished.load(Ordering::Acquire));
+    }
+    #[test]
+    fn panic_join_cancels_remaining_idle_worker_and_preserves_error() {
+        let (_send, rx) = mpsc::channel::<usize>();
+        let finished = Arc::new(AtomicBool::new(false));
+        let ended = finished.clone();
+        let mut guard = Threads::new();
+        let cancel = guard.cancel.clone();
+        guard.spawn(move || {
+            let _ = next_job(&Mutex::new(rx), &cancel);
+            ended.store(true, Ordering::Release);
+            Ok(())
+        });
+        guard.workers.push(thread::spawn(|| -> Result<()> {
+            panic!("synthetic owned worker failure")
+        }));
+        assert!(guard.join().is_err());
+        assert!(finished.load(Ordering::Acquire));
+    }
+    #[test]
+    fn actual_late_witness_stays_late_and_repeated_retry_stages_keep_first_intervals() {
+        let directory = std::env::temp_dir().join(format!(
+            "cec-runtime-driver-events-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        make_dir(&directory).unwrap();
+        let journal = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(directory.join("events.jsonl"))
+            .unwrap();
+        let origin = Instant::now();
+        let log = Arc::new(Mutex::new(Evidence {
+            directory: directory.clone(),
+            journal,
+            rows: vec![json!({"offsets_ns":{},"status":"NOT_RUN","observed_in_late_census":false})],
+            failed: false,
+            report_sequence: 0,
+            report_refs: vec![],
+            origin,
+            poll: PollBudget {
+                interval: Duration::from_secs(1),
+                max: 300,
+            },
+            resumes: BTreeMap::new(),
+        }));
+        user_action(&log, 0, Instant::now(), Value::Null).unwrap();
+        event(&log, 0, "failure", json!("ACTION_DEADLINE_UNKNOWN")).unwrap();
+        event(
+            &log,
+            0,
+            "late_owned_recipient_witness",
+            json!({"structural_event_only":true}),
+        )
+        .unwrap();
+        mark_finished(&log, 0).unwrap();
+        let row = log.lock().unwrap().rows[0].clone();
+        assert_eq!(row["status"], "LATE");
+        assert_eq!(row["timely"], false);
+        assert_eq!(row["error_code"], "ACTION_DEADLINE_UNKNOWN");
+        assert!(row["finished_ns"].as_u64().unwrap() < row["deadline_ns"].as_u64().unwrap());
+        for (stage, key) in [
+            ("actual_dispatch_observed", "first_dispatch"),
+            ("validator_admission_observed", "admission"),
+            ("constructed_durable_observed", "constructed_durable"),
+            (
+                "authenticated_final_durable_observed",
+                "authenticated_final",
+            ),
+        ] {
+            event(
+                &log,
+                0,
+                stage,
+                json!({"driver_offset_interval_ns":[10,12],"structural_event_only":true}),
+            )
+            .unwrap();
+            event(
+                &log,
+                0,
+                stage,
+                json!({"driver_offset_interval_ns":[20,22],"structural_event_only":true}),
+            )
+            .unwrap();
+            assert_eq!(
+                log.lock().unwrap().rows[0]["offset_intervals_ns"][key],
+                json!([10, 12])
+            );
+        }
+        drop(log);
+        let events = fs::read_to_string(directory.join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|v| v["stage"] == "actual_dispatch_observed")
+                .count(),
+            2
+        );
+        fs::remove_file(directory.join("events.jsonl")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+    #[test]
+    fn exact_stage_correlation_excludes_other_commands_and_rejects_ambiguous_intents() {
+        let local = "01".repeat(16);
+        let own = "11".repeat(32);
+        let other = "22".repeat(32);
+        let mut report = json!({"stages":[
+            {"id_hex":other,"local_command_id_hex":"02".repeat(16),"phase":"network_submit_invoked","offset_ns":90},
+            {"id_hex":own,"local_command_id_hex":local,"phase":"outbox_durable","offset_ns":20},
+            {"id_hex":own,"phase":"authenticated_final_durable","offset_ns":80},
+            {"id_hex":other,"phase":"authenticated_final_durable","offset_ns":85}]});
+        let (intent, stages) = correlated_stages(&report, &local).unwrap();
+        assert_eq!(intent, own);
+        assert_eq!(
+            stages
+                .iter()
+                .filter(|s| s["id_hex"] == intent && s["phase"] == "authenticated_final_durable")
+                .count(),
+            1
+        );
+        assert!(correlated_stages(&report, &"03".repeat(16)).is_err());
+        report["stages"].as_array_mut().unwrap().push(json!({"id_hex":other,"local_command_id_hex":local,"phase":"network_submit_invoked","offset_ns":95}));
+        assert!(correlated_stages(&report, &local).is_err());
+        assert!(correlated_stages(&json!({}), &local).is_err());
+    }
+    #[test]
+    fn returned_worker_error_cancels_siblings_before_join_is_requested() {
+        let mut guard = Threads::new();
+        let cancelled = guard.cancel.clone();
+        guard.spawn(|| Err(Failure("INJECTED_WORKER_JOURNAL_ERROR")));
+        let cutoff = Instant::now() + Duration::from_secs(2);
+        while !cancelled.load(Ordering::Acquire) && Instant::now() < cutoff {
+            thread::yield_now();
+        }
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(guard.join().is_err());
+    }
+}
