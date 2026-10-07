@@ -1942,6 +1942,26 @@ impl WalletStore {
     pub fn work(&self) -> Work {
         self.engine.work()
     }
+    /// Read-only DATA for the explicitly gated offline child oracle. The
+    /// existing writer lease and selected rooted index retain all authority.
+    #[cfg(test)]
+    pub(crate) fn child_component_oracle_page(
+        &mut self,
+        cursor: Option<&Cursor>,
+        limit: usize,
+    ) -> Result<indexed_store::Page> {
+        self.ensure_committed()?;
+        self.engine.page(cursor, limit)
+    }
+    #[cfg(test)]
+    pub(crate) fn child_component_oracle_metadata(&mut self) -> Result<Zeroizing<Vec<u8>>> {
+        self.ensure_committed()?;
+        Ok(Zeroizing::new(self.engine.metadata()?.to_vec()))
+    }
+    #[cfg(test)]
+    pub(crate) fn child_component_oracle_count(&self) -> u64 {
+        self.engine.count()
+    }
     pub fn operation(&mut self, tx: &Id) -> Result<Option<OperationRecord>> {
         self.ensure_committed()?;
         let record: Option<OperationRecord> = self.optional(&key(b"p/op/", tx))?;

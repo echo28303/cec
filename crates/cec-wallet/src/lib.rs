@@ -13,6 +13,8 @@ mod runtime_backend;
 #[cfg(test)]
 mod runtime_child_persistence_tests;
 #[cfg(test)]
+mod runtime_child_offline_tests;
+#[cfg(test)]
 mod runtime_competing_tip_tests;
 pub mod runtime_client;
 #[cfg(test)]

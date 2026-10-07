@@ -1,0 +1,227 @@
+//! Fresh offline v2 genesis for the recovery-child process-death component.
+//! No validator starts, native-run keys, delivery, or consensus finality.
+use cec_abci::genesis::EngineAppState;
+use cec_core::cj;
+use cec_crypto::{NativeCrypto, PaymentOutput, ProfileArtifacts};
+use cec_ledger::{generate_genesis, Ledger, NetworkDescriptor, RECOVERY_V2_CONTRACT};
+use cec_wallet::{address::decode_address, Wallet};
+use ed25519_dalek::SigningKey;
+use libp2p_identity::Keypair;
+use rand_core::{OsRng, RngCore};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    collections::BTreeSet,
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+use zeroize::Zeroizing;
+
+type Result<T> = std::result::Result<T, &'static str>;
+fn need(ok: bool, code: &'static str) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(code)
+    }
+}
+fn seed() -> Result<Zeroizing<[u8; 32]>> {
+    let mut value = Zeroizing::new([0; 32]);
+    OsRng
+        .try_fill_bytes(value.as_mut())
+        .map_err(|_| "CHILD_FIXTURE_ENTROPY")?;
+    Ok(value)
+}
+fn private(path: &Path, directory: bool) -> Result<()> {
+    let m = path.symlink_metadata().map_err(|_| "CHILD_FIXTURE_PATH")?;
+    need(
+        path.is_absolute()
+            && path.canonicalize().map_err(|_| "CHILD_FIXTURE_PATH")? == path
+            && m.uid() == unsafe { libc::geteuid() }
+            && m.mode() & 0o077 == 0
+            && if directory {
+                m.is_dir()
+            } else {
+                m.is_file() && m.mode() & 0o777 == 0o600
+            },
+        "CHILD_FIXTURE_OWNER_PATH",
+    )
+}
+fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    private(path.parent().ok_or("CHILD_FIXTURE_PARENT")?, true)?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| "CHILD_FIXTURE_NEW_FILE")?;
+    f.write_all(bytes).map_err(|_| "CHILD_FIXTURE_WRITE")?;
+    f.sync_all().map_err(|_| "CHILD_FIXTURE_SYNC")?;
+    File::open(path.parent().unwrap())
+        .and_then(|d| d.sync_all())
+        .map_err(|_| "CHILD_FIXTURE_SYNC")
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Roster {
+    schema: String,
+    public_keys_hex: Vec<String>,
+    equal_power: u64,
+    fixture_only: bool,
+}
+fn run() -> Result<()> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    need(
+        args.len() == 4 && args[0] == "--roster" && args[2] == "--out",
+        "CHILD_FIXTURE_ARGUMENTS",
+    )?;
+    let roster_path = PathBuf::from(&args[1]);
+    let out = PathBuf::from(&args[3]);
+    private(&out, true)?;
+    private(&roster_path, false)?;
+    need(
+        roster_path.parent() == Some(out.as_path()),
+        "CHILD_FIXTURE_ROSTER_SCOPE",
+    )?;
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&roster_path)
+        .map_err(|_| "CHILD_FIXTURE_ROSTER")?;
+    need(
+        f.metadata().map_err(|_| "CHILD_FIXTURE_ROSTER")?.len() <= 4096,
+        "CHILD_FIXTURE_ROSTER_BOUND",
+    )?;
+    let mut bytes = Vec::new();
+    (&mut f)
+        .take(4097)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "CHILD_FIXTURE_ROSTER")?;
+    need(bytes.len() <= 4096, "CHILD_FIXTURE_ROSTER_BOUND")?;
+    let roster: Roster =
+        serde_json::from_slice(&bytes).map_err(|_| "CHILD_FIXTURE_ROSTER_CODEC")?;
+    need(
+        roster.schema == "cec-llwr-native-roster-v1"
+            && roster.fixture_only
+            && roster.equal_power == 10
+            && roster.public_keys_hex.len() == 4,
+        "CHILD_FIXTURE_ROSTER",
+    )?;
+    let mut seen = BTreeSet::new();
+    let mut members = Vec::new();
+    for native in roster.public_keys_hex {
+        let key = hex::decode(&native).map_err(|_| "CHILD_FIXTURE_ROSTER_KEY")?;
+        need(
+            key.len() == 32 && hex::encode(&key) == native && seen.insert(key),
+            "CHILD_FIXTURE_ROSTER_KEY",
+        )?;
+        let cec = SigningKey::from_bytes(&*seed()?);
+        let mut transport = seed()?;
+        let peer = Keypair::ed25519_from_bytes(&mut transport[..])
+            .map_err(|_| "CHILD_FIXTURE_PEER")?
+            .public()
+            .to_peer_id()
+            .to_string();
+        members.push(
+            json!({"cec_public_key_hex":hex::encode(cec.verifying_key().to_bytes()),
+            "comet_public_key_hex":native,"transport_peer_id":peer}),
+        );
+    }
+    let descriptor_bytes = cj::encode(&json!({"schema_version":"cec-network-descriptor-v2",
+        "protocol_version":0,"epoch":0,"recovery_contract":RECOVERY_V2_CONTRACT,
+        "network_nonce_hex":hex::encode(&seed()?[..]),"mode":"cec",
+        "profile_id_hex":hex::encode(cec_crypto::reference_profile_id()),"roster":members,
+        "fixed_fee_atomic":"1","consensus_limits":{"max_transaction_bytes":10000,
+        "max_frame_bytes":1048576,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64}}))
+        .map_err(|_| "CHILD_FIXTURE_DESCRIPTOR")?;
+    let descriptor =
+        NetworkDescriptor::parse(&descriptor_bytes).map_err(|_| "CHILD_FIXTURE_DESCRIPTOR")?;
+    need(
+        descriptor.recovery_v2_enabled() && descriptor.roster().quorum() == 3,
+        "CHILD_FIXTURE_V2",
+    )?;
+    let crypto = NativeCrypto::checked_new().map_err(|_| "CHILD_FIXTURE_CRYPTO")?;
+    let mut wallet = Wallet::create(
+        &out.join("sender-wallet"),
+        &out.join("sender-keyring"),
+        descriptor.network_id(),
+        descriptor.profile_id(),
+    )
+    .map_err(|_| "CHILD_FIXTURE_WALLET")?;
+    let address = wallet.receiver().map_err(|_| "CHILD_FIXTURE_RECEIVER")?;
+    let owned =
+        decode_address(&address, &descriptor.network_id()).map_err(|_| "CHILD_FIXTURE_RECEIVER")?;
+    let generated = generate_genesis(&crypto, &descriptor, &[PaymentOutput::new(owned, 101)])
+        .map_err(|_| "CHILD_FIXTURE_GENESIS")?;
+    let mut ledger = Ledger::initialize(
+        &crypto,
+        &descriptor_bytes,
+        &generated.metadata,
+        &generated.bundles,
+    )
+    .map_err(|_| "CHILD_FIXTURE_GENESIS")?;
+    let initial = ledger.state_hash();
+    let app = EngineAppState {
+        network_descriptor: descriptor_bytes,
+        crypto_profile_descriptor: ProfileArtifacts::embedded()
+            .profile
+            .ok_or("CHILD_FIXTURE_PROFILE")?
+            .to_vec(),
+        genesis_metadata: generated.metadata,
+        genesis_bundles: generated.bundles,
+        config_hash: ledger.context().config,
+    };
+    write(
+        &out.join("app-state.json"),
+        &app.encode().map_err(|_| "CHILD_FIXTURE_APP_STATE")?,
+    )?;
+    write(&out.join("receiver-address.private"), address.as_bytes())?;
+    let mut schedule = Vec::new();
+    for height in 1..=3 {
+        let before = ledger.state_hash();
+        let block = ledger
+            .prepare(&crypto, height, &[])
+            .map_err(|_| "CHILD_FIXTURE_CHECKPOINT")?;
+        ledger
+            .activate(&block)
+            .map_err(|_| "CHILD_FIXTURE_ACTIVATION")?;
+        serde_json::to_writer(
+            &mut schedule,
+            &json!({"schema":"cec-llwr-signed-schedule-row-v1",
+            "height":height,"header_app_hash_hex":hex::encode(before),
+            "post_app_hash_hex":hex::encode(ledger.state_hash()),"entries_hex":[]}),
+        )
+        .map_err(|_| "CHILD_FIXTURE_SCHEDULE")?;
+        schedule.push(b'\n');
+    }
+    need(
+        ledger.height() == 3
+            && ledger.issued() == 101
+            && ledger.burned() == 0
+            && ledger.applied().is_empty(),
+        "CHILD_FIXTURE_SUPPLY",
+    )?;
+    write(&out.join("schedule.jsonl"), &schedule)?;
+    write(&out.join("cec-fixture.json"), &serde_json::to_vec(&json!({
+        "schema":"cec-llwr-child-component-cec-v1","heights":3,"chain_id":ledger.chain_id(),
+        "config_hash_hex":hex::encode(ledger.context().config),"genesis_app_hash_hex":hex::encode(initial),
+        "final_state_hash_hex":hex::encode(ledger.state_hash()),"genesis_hash_hex":hex::encode(ledger.genesis_hash()),
+        "network_id_hex":hex::encode(ledger.context().network)})).map_err(|_| "CHILD_FIXTURE_METADATA")?)?;
+    Ok(())
+}
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => {
+            println!("CHILD_OFFLINE_CEC_FIXTURE_READY");
+            ExitCode::SUCCESS
+        }
+        Err(code) => {
+            eprintln!("{code}");
+            ExitCode::FAILURE
+        }
+    }
+}

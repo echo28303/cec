@@ -1,0 +1,118 @@
+package main
+
+// A three-height component fixture uses fresh keys held in memory. It starts no
+// validators and independently requires production native/CEC replay afterward.
+import (
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	cmtjson "github.com/cometbft/cometbft/libs/json"
+	"github.com/cometbft/cometbft/types"
+)
+
+func TestLLWRBuildRecoveryChildFixture(t *testing.T) {
+	directory := os.Getenv("CEC_LLWR_CHILD_FIXTURE_DIRECTORY")
+	driver := os.Getenv("CEC_LLWR_CHILD_FIXTURE_DRIVER")
+	driverSHA := os.Getenv("CEC_LLWR_CHILD_FIXTURE_DRIVER_SHA256")
+	if directory == "" && driver == "" && driverSHA == "" {
+		t.Skip("explicit recovery-child offline component not selected")
+	}
+	if !filepath.IsAbs(directory) || filepath.Clean(directory) != directory ||
+		llwrCanonical(directory, true) != nil || llwrCanonical(driver, false) != nil {
+		t.Fatal("CHILD_FIXTURE_CANONICAL_PATH")
+	}
+	parent, err := os.Stat(filepath.Dir(directory))
+	if err != nil || !parent.IsDir() || parent.Mode().Perm() != 0700 {
+		t.Fatal("CHILD_FIXTURE_PRIVATE_PARENT")
+	}
+	if os.Mkdir(directory, 0700) != nil {
+		t.Fatal("CHILD_FIXTURE_FRESH_DIRECTORY_REQUIRED")
+	}
+	validators, keys := llwrKeys()
+	defer func() {
+		for _, key := range keys {
+			for i := range key {
+				key[i] = 0
+			}
+		}
+	}()
+	public := make([]string, len(validators))
+	for i, v := range validators {
+		public[i] = hex.EncodeToString(v.PubKey.Bytes())
+	}
+	rosterRaw, err := json.Marshal(map[string]interface{}{"schema": "cec-llwr-native-roster-v1",
+		"public_keys_hex": public, "equal_power": 10, "fixture_only": true})
+	if err != nil || llwrWrite(filepath.Join(directory, "native-roster.json"), rosterRaw) != nil {
+		t.Fatal("CHILD_FIXTURE_ROSTER")
+	}
+	if err := llwrRunDriver(driver, driverSHA, directory, 180); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := llwrRead(filepath.Join(directory, "cec-fixture.json"), 16384)
+	if err != nil {
+		t.Fatal("CHILD_FIXTURE_METADATA")
+	}
+	var metadata struct {
+		Schema  string `json:"schema"`
+		Heights int64  `json:"heights"`
+		Chain   string `json:"chain_id"`
+		Config  string `json:"config_hash_hex"`
+		Initial string `json:"genesis_app_hash_hex"`
+		Final   string `json:"final_state_hash_hex"`
+		Genesis string `json:"genesis_hash_hex"`
+		Network string `json:"network_id_hex"`
+	}
+	if llwrDecode(raw, &metadata) != nil || metadata.Schema != "cec-llwr-child-component-cec-v1" ||
+		metadata.Heights != 3 || metadata.Chain == "" || len(metadata.Chain) > 50 {
+		t.Fatal("CHILD_FIXTURE_CONTEXT")
+	}
+	initial, err := llwrHash(metadata.Initial)
+	if err != nil {
+		t.Fatal("CHILD_FIXTURE_CONTEXT")
+	}
+	app, err := llwrRead(filepath.Join(directory, "app-state.json"), maxFileBytes)
+	if err != nil || !json.Valid(app) {
+		t.Fatal("CHILD_FIXTURE_APP_STATE")
+	}
+	params := types.DefaultConsensusParams()
+	params.Block.MaxBytes = 32 * 1024 * 1024
+	params.ABCI.VoteExtensionsEnableHeight = 0
+	g := &types.GenesisDoc{GenesisTime: time.Unix(1700000000, 0).UTC(), ChainID: metadata.Chain,
+		InitialHeight: 1, ConsensusParams: params, Validators: validators, AppHash: initial, AppState: app}
+	genesisRaw, err := cmtjson.Marshal(g)
+	if err != nil {
+		t.Fatal("CHILD_FIXTURE_GENESIS")
+	}
+	genesis, roster, err := loadGenesis(genesisRaw)
+	if err != nil || llwrWrite(filepath.Join(directory, "engine-genesis.json"), genesisRaw) != nil {
+		t.Fatal("CHILD_FIXTURE_NATIVE_GENESIS")
+	}
+	rows, err := llwrReadSchedule(filepath.Join(directory, "schedule.jsonl"), initial, 3, false)
+	if err != nil {
+		t.Fatal("CHILD_FIXTURE_SCHEDULE")
+	}
+	for _, row := range rows {
+		if len(row.EntriesHex) != 0 {
+			t.Fatal("CHILD_FIXTURE_UNEXPECTED_COMMITTED_TRANSACTION")
+		}
+	}
+	blocks := filepath.Join(directory, "blocks")
+	if os.Mkdir(blocks, 0700) != nil {
+		t.Fatal("CHILD_FIXTURE_BLOCK_DIRECTORY")
+	}
+	manifest, err := llwrBuildBlocks(genesis, roster, keys, rows, blocks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest["engine_genesis_sha256"] = digest(genesisRaw)
+	manifest["driver_sha256"] = driverSHA
+	manifest["classification"] = "fresh authenticated offline component; no validator execution"
+	manifestRaw, err := json.Marshal(manifest)
+	if err != nil || llwrWrite(filepath.Join(directory, "manifest.json"), manifestRaw) != nil {
+		t.Fatal("CHILD_FIXTURE_MANIFEST")
+	}
+}
