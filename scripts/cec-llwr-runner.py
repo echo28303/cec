@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""Maintained successor of the LLWR owner-local native-watchdog-v1 runner.
+
+Two fixed phases: workload, then final replay/accounting/report handling. Plans
+pin their commands and the existing owned supervisor. This runner supplies no
+native-budget authority, initializes no state, and never resumes an old run.
+Historical v1 plans/receipts remain evidence; new execution requires a v2 plan.
+Success requires the outer owner's observed exit zero AND the complete receipt.
+The receipt keeps exit confirmation pending; publication cannot observe its own
+future process exit, and an abrupt death must not leave an authoritative PASS.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+SUPERVISOR = ROOT / "scripts/cec-llwr-owned-supervisor.py"
+SCHEMA = "cec-llwr-native-watchdog-plan-v2"
+MAX_JSON = 4 * 1024 * 1024
+
+
+class Refused(RuntimeError):
+    pass
+
+
+def need(ok, code):
+    if not ok:
+        raise Refused(code)
+
+
+def supervisor():
+    spec = importlib.util.spec_from_file_location("llwr_owned_supervisor", SUPERVISOR)
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    return value
+
+
+def private(path, directory=False):
+    path = Path(path)
+    info = path.lstat()
+    need(path.is_absolute() and path.resolve(strict=True) == path
+         and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0
+         and (stat.S_ISDIR(info.st_mode) if directory else
+              stat.S_ISREG(info.st_mode) and info.st_nlink == 1), "PRIVATE_PATH")
+    return path
+
+
+def local_path(value):
+    need(type(value) is str, "PATH_SHAPE")
+    path = Path(value)
+    need(path.is_absolute() and path.is_relative_to(ROOT / ".local")
+         and ".." not in path.parts and path.resolve(strict=False) == path,
+         "CANONICAL_LOCAL_PATH")
+    return path
+
+
+def pin(S, row):
+    need(type(row) is dict and set(row) == {"path", "sha256"}
+         and type(row["path"]) is str and type(row["sha256"]) is str
+         and re.fullmatch(r"[0-9a-f]{64}", row["sha256"]), "PIN_SCHEMA")
+    path = Path(row["path"])
+    if path == Path(sys.executable).resolve() and path.parent == Path("/usr/bin"):
+        # A distribution Python is root-owned, unlike CEC artifact objects.
+        # Verify that explicit system role in place; never copy the binary to
+        # evade the immutable store's owner requirement.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            need(stat.S_ISREG(before.st_mode) and before.st_uid == 0
+                 and before.st_mode & 0o022 == 0 and before.st_size <= 1024 ** 3,
+                 "SYSTEM_INTERPRETER_METADATA")
+            data = stream.read(before.st_size + 1)
+            need(len(data) == before.st_size and S.signature(before)
+                 == S.signature(os.fstat(stream.fileno())) == S.signature(path.stat()),
+                 "SYSTEM_INTERPRETER_CHANGED")
+        need(hashlib.sha256(data).hexdigest() == row["sha256"], "SYSTEM_INTERPRETER_PIN")
+    else:
+        S.observe(path, row["sha256"], bound=1024 ** 3)
+    return path
+
+
+def document(S, path):
+    private(path)
+    return S.read_json(Path(path), mode=0o600)[0]
+
+
+def validate(plan, S, *, executing=False):
+    """Metadata, role, command and compatibility checks; no process launch."""
+    value = document(S, plan)
+    required = {"schema", "id", "attempt_kind", "run_directory", "run_id",
+                "argv", "finalization_argv", "whole_seconds", "workload_seconds",
+                "finalization_seconds", "cleanup_seconds", "publication_seconds",
+                "max_log_bytes", "output_directory", "required_result",
+                "helper_pins", "pins", "artifact_roles", "configuration",
+                "command_schema"}
+    need(type(value) is dict and set(value) == required and value["schema"] == SCHEMA,
+         "PLAN_SCHEMA_REQUIRES_PROSPECTIVE_V2")
+    need(type(value["id"]) is str and re.fullmatch(r"[A-Za-z0-9-]{1,96}", value["id"])
+         and value["attempt_kind"] in ("component_fixture", "fresh_initialization",
+                                      "retained_continuation", "execution"), "ATTEMPT_SCOPE")
+    for name in ("whole_seconds", "workload_seconds", "finalization_seconds",
+                 "cleanup_seconds", "publication_seconds"):
+        seconds = value[name]
+        need(type(seconds) in (int, float) and 0 < seconds <= 43200, "DEADLINE_SCHEMA")
+    # Reserve cleanup for BOTH commands, plus final validation/publication. A
+    # workload timeout does not consume the final replay/accounting allowance.
+    need(value["cleanup_seconds"] > value["publication_seconds"]
+         and value["workload_seconds"] + value["finalization_seconds"]
+         + 2 * value["cleanup_seconds"] + value["publication_seconds"]
+         <= value["whole_seconds"], "PHASE_RESERVES")
+    need(type(value["max_log_bytes"]) is int
+         and 1024 <= value["max_log_bytes"] <= 64 * 1024 ** 2, "LOG_BOUND")
+    output = private(local_path(value["output_directory"]), True)
+    need(not any(output.iterdir()), "FRESH_OUTPUT_REQUIRED")
+    result = value["required_result"]
+    need(type(result) is dict and set(result) == {"path", "schema", "status"}, "RESULT_CONTRACT")
+    result_path = local_path(result["path"])
+    need(result_path == output / "consumer/result.json" and not result_path.exists()
+         and not result_path.is_symlink(), "RESULT_OUTPUT_PATH")
+    pairs = {"cec-llwr-process-fixture-result-v1": "PASS",
+             "cec-llwr-b1-runtime-recovery-result-v1": "CANDIDATE_RUNTIME_RECOVERY_OBSERVED",
+             "cec-llwr-runtime-healthy-result-v1": "PASS"}
+    need(result.get("schema") in pairs and result.get("status") == pairs[result["schema"]],
+         "RESULT_SCHEMA_STATUS")
+    need(type(value["helper_pins"]) is dict
+         and set(value["helper_pins"]) == {"owned_supervisor"}
+         and pin(S, value["helper_pins"]["owned_supervisor"]) == SUPERVISOR,
+         "SUPERVISOR_ROLE")
+    need(type(value["pins"]) is list and 1 <= len(value["pins"]) <= 1024,
+         "PIN_COUNT")
+    paths = [pin(S, row) for row in value["pins"]]
+    need(len(paths) == len(set(paths)), "UNIQUE_PINS")
+    rows = value["artifact_roles"]
+    need(type(rows) is dict and set(rows) == {"interpreter", "workload", "finalizer"},
+         "ARTIFACT_ROLES")
+    roles = {name: pin(S, row) for name, row in rows.items()}
+    need(all(path in paths for path in roles.values())
+         and roles["workload"] != roles["finalizer"], "ARTIFACT_ROLE_BINDING")
+    need(os.access(roles["interpreter"], os.X_OK), "INTERPRETER_ROLE_EXECUTABLE")
+    config = pin(S, value["configuration"])
+    need(config in paths, "CONFIGURATION_PIN_REQUIRED")
+    for key, role in (("argv", "workload"), ("finalization_argv", "finalizer")):
+        argv = value[key]
+        need(type(argv) is list and 1 <= len(argv) <= 128
+             and all(type(x) is str and 0 < len(x) <= 4096 and "\0" not in x for x in argv)
+             and sum(map(len, argv)) <= 65536, "COMMAND_BOUND")
+        need(len(argv) >= 4 and argv[:3] == [str(roles["interpreter"]), "-B", str(roles[role])],
+             "COMMAND_ARTIFACT_ROLE")
+    if value["attempt_kind"] == "component_fixture":
+        need(value["run_directory"] is None and value["run_id"] is None
+             and result["schema"] == "cec-llwr-process-fixture-result-v1"
+             and value["command_schema"] == "cec-llwr-process-fixture-command-v1",
+             "COMPONENT_SCOPE")
+        configuration = document(S, config)
+        need(type(configuration) is dict
+             and configuration.get("schema") == "cec-llwr-process-fixture-config-v1"
+             and configuration.get("profile") == "CEC-IRONWOOD-V3"
+             and configuration.get("validators") == 0
+             and configuration.get("output_directory") == str(output / "consumer")
+             and configuration.get("context") == value["id"], "CONFIGURATION_COMPATIBILITY")
+        for key, command in (("argv", "workload"), ("finalization_argv", "finalize")):
+            need(value[key][3:] == [command, "--config", str(config),
+                                    "--output-dir", str(output / "consumer")],
+                 "COMMAND_SCHEMA")
+    else:
+        # Existing LLWR controllers have independent, state-free preflight
+        # entrypoints. A new split-phase recipe must be qualified before native
+        # execution; this component successor does not invent that recipe.
+        raise Refused("NATIVE_SPLIT_RECIPE_NOT_QUALIFIED")
+    return value
+
+
+def result_contract(S, value):
+    """Check final evidence, never infer success from a child exit or exporter."""
+    required = value["required_result"]
+    try:
+        result = document(S, required["path"])
+    except FileNotFoundError:
+        raise Refused("FINAL_RESULT_MISSING") from None
+    except (ValueError, S.Refused):
+        raise Refused("FINAL_RESULT_MALFORMED") from None
+    need(type(result) is dict and result.get("schema") == required["schema"]
+         and result.get("status") == required["status"], "FINAL_RESULT_REQUIRED")
+    need(result.get("cleanup") == "STOPPED_REAPED", "CONSUMER_CLEANUP_REQUIRED")
+    replay = result.get("signed_replay")
+    census = result.get("monetary_census")
+    need(type(replay) is dict and replay.get("status") == "PASS", "FINAL_REPLAY_REQUIRED")
+    need(type(census) is dict and census.get("status") == "PASS", "FINAL_ACCOUNTING_REQUIRED")
+    if value["attempt_kind"] == "component_fixture":
+        need(result.get("context") == value["id"] and replay.get("kind") == "PROCESS_FIXTURE"
+             and replay.get("validators") == 0, "RESULT_CONTEXT")
+        names = ("planned", "complete", "failed", "unknown", "undispatched")
+        need(all(type(census.get(k)) is int and census[k] >= 0 for k in names)
+             and census["planned"] == sum(census[k] for k in names[1:]), "ACCOUNTING_PARTITION")
+        need(result.get("workload_status") == "PASS" and census["failed"] == 0
+             and census["unknown"] == 0 and census["undispatched"] == 0,
+             "CONTRADICTORY_SUCCESS")
+        need(result.get("export_status") == "PASS", "EXPORT_REQUIRED")
+    return result
+
+
+def summary(result):
+    # Logs retain original child bytes privately. Receipts contain fixed error
+    # classes and observed counts, without unrestricted output or exceptions.
+    return {key: result.get(key) for key in
+            ("failure", "primary_failure", "cleanup_failure", "finalization_failure",
+             "finalization_errors", "exit_code", "elapsed_seconds", "cleanup",
+             "resources_closed", "whole_deadline_monotonic", "cleanup_deadline_monotonic",
+             "publication_deadline_monotonic")}
+
+
+def execute(plan):
+    S = supervisor()
+    started = time.monotonic()
+    # A short preflight bound is included in the overall cap. The initial read
+    # is bounded and does not run native commands or inspect private history.
+    need(signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0), "TIMER_NOT_FRESH")
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGALRM, signal.SIGTERM, signal.SIGINT)}
+    phase = "PREFLIGHT_TIMEOUT"
+    def interrupted(sig, _frame):
+        raise S.DeadlineExpired(phase if sig == signal.SIGALRM else "CONTROLLER_INTERRUPTED")
+    for sig in saved:
+        signal.signal(sig, interrupted)
+    output = None
+    receipt = {"schema": "cec-llwr-native-watchdog-receipt-v2", "status": "FAIL",
+               "failure_code": None, "primary_failure": None, "finalization_errors": [],
+               "required_result": "NOT_OBSERVED", "phases": {},
+               "budget_authority": "ROOT_LEDGER_ONLY", "native_started": False,
+               "owned_remaining": None, "census_complete": False}
+    overall_end = started + 30
+    terminal_end = overall_end
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 30)
+        # Establish a safe fresh receipt directory before validating the rest,
+        # so deterministic configuration failures remain recorded too.
+        preliminary = document(S, plan)
+        fresh_output = private(local_path(preliminary["output_directory"]), True)
+        need(not any(fresh_output.iterdir()), "FRESH_OUTPUT_REQUIRED")
+        output = fresh_output
+        if type(preliminary.get("whole_seconds")) in (int, float):
+            need(0 < preliminary["whole_seconds"] <= 43200, "DEADLINE_SCHEMA")
+            overall_end = started + preliminary["whole_seconds"]
+            terminal_end = overall_end
+            signal.setitimer(signal.ITIMER_REAL, max(.001, min(30, overall_end - time.monotonic())))
+        value = validate(plan, S, executing=True)
+        receipt.update(id=value["id"], attempt_kind=value["attempt_kind"],
+                       plan_sha256=S.observe(Path(plan))[0],
+                       supervisor_sha256=S.observe(SUPERVISOR)[0],
+                       runner_sha256=S.observe(Path(__file__))[0],
+                       overall_deadline_monotonic=overall_end)
+        S.publish(output / "launch.json", dict(receipt, status="LAUNCH_RECORDED"))
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        env = {k: v for k, v in os.environ.items() if k in
+               {"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR"}}
+        env.update(CEC_LAB_REPOSITORY=str(ROOT), CEC_ARTIFACT_STORE=str(ROOT / ".local/artifact-store"))
+        for name, command, seconds in (("workload", value["argv"], value["workload_seconds"]),
+                                      ("finalization", value["finalization_argv"], value["finalization_seconds"])):
+            phase = name.upper() + "_TIMEOUT"
+            # Workload receives no access to the finalization reserve. Failed
+            # workload cleanup may proceed to final accounting only if all owned
+            # children are known reaped and resources really closed.
+            reserve = value["publication_seconds"] + value["cleanup_seconds"]
+            if name == "workload":
+                reserve += value["finalization_seconds"] + value["cleanup_seconds"]
+            run_end = min(time.monotonic() + seconds, overall_end - reserve)
+            phase_final_end = run_end + value["cleanup_seconds"]
+            need(run_end > time.monotonic(), "PHASE_RESERVE_EXHAUSTED")
+            signal.setitimer(signal.ITIMER_REAL, max(.001, run_end - time.monotonic()))
+            S.check_deadline(run_end, phase)
+            phase_out = output / name
+            phase_out.mkdir(mode=0o700)
+            S.check_deadline(run_end, phase)
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            result = S.supervise(command, env, ROOT, phase_out, seconds,
+                                 value["cleanup_seconds"], limit=value["max_log_bytes"],
+                                 publication_seconds=value["publication_seconds"],
+                                 whole_deadline=run_end, final_deadline=phase_final_end)
+            terminal_end = min(overall_end, result["publication_deadline_monotonic"])
+            receipt["phases"][name] = summary(result)
+            if result["failure"] or result["exit_code"] != 0:
+                code = result["failure"] or name.upper() + "_EXIT_FAILED"
+                if receipt["primary_failure"] is None:
+                    receipt["primary_failure"] = code
+            cleanup = result["cleanup"] or {}
+            receipt["owned_remaining"] = cleanup.get("remaining_owned")
+            receipt["census_complete"] = cleanup.get("census_complete", False)
+            need(cleanup.get("remaining_owned") == 0 and cleanup.get("census_complete") is True
+                 and result["resources_closed"] is True, "PHASE_CLEANUP_UNKNOWN")
+            need(result.get("finalization_failure") is None, "PHASE_FINALIZATION_FAILED")
+            phase = "REPORT_PUBLICATION_TIMEOUT"
+            phase_publication_end = min(overall_end, result["publication_deadline_monotonic"])
+            terminal_end = phase_publication_end
+            signal.setitimer(signal.ITIMER_REAL, max(.001, phase_publication_end - time.monotonic()))
+            S.check_deadline(phase_publication_end, phase)
+            S.publish(output / (name + "-complete.json"), dict(receipt, status="PENDING_FINAL_EVIDENCE"))
+            S.check_deadline(phase_publication_end, phase)
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            if name == "workload":
+                terminal_end = overall_end
+        phase = "FINAL_EVIDENCE_TIMEOUT"
+        signal.setitimer(signal.ITIMER_REAL, max(.001, terminal_end - time.monotonic()))
+        S.check_deadline(terminal_end, phase)
+        observed = result_contract(S, value)
+        receipt["required_result"] = "POSITIVE_OBSERVED"
+        receipt["required_result_sha256"] = S.observe(Path(value["required_result"]["path"]))[0]
+        receipt["observed_result_status"] = observed["status"]
+        for row in [*value["pins"], *value["helper_pins"].values()]:
+            pin(S, row)
+        need(S.observe(Path(plan))[0] == receipt["plan_sha256"], "PLAN_CHANGED")
+        receipt["post_pins"] = "MATCH"
+        need(receipt["primary_failure"] is None, receipt["primary_failure"] or "WORKLOAD_FAILED")
+        receipt["status"] = "PASS"
+    except BaseException as error:
+        code = str(error) if isinstance(error, (Refused, S.Refused, S.DeadlineExpired)) else "RUNNER_EXECUTION_FAILED"
+        if not re.fullmatch(r"[A-Z0-9_]{1,80}", code):
+            code = "RUNNER_EXECUTION_FAILED"
+        receipt["failure_code"] = code
+        if receipt["primary_failure"] is None:
+            receipt["primary_failure"] = code
+        elif code != receipt["primary_failure"] and code not in receipt["finalization_errors"]:
+            receipt["finalization_errors"].append(code)
+        receipt["status"] = "FAIL"
+    finally:
+        phase = "REPORT_PUBLICATION_TIMEOUT"
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            S.check_deadline(terminal_end, phase)
+            signal.setitimer(signal.ITIMER_REAL, max(.001, terminal_end - time.monotonic()))
+            if output is not None:
+                receipt["elapsed_seconds"] = time.monotonic() - started
+                published = dict(receipt)
+                if receipt["status"] == "PASS":
+                    published.update(status="PENDING_EXIT_CONFIRMATION",
+                                     observed_evidence_status="PASS", runner_exit_observed=None)
+                S.publish(output / "receipt.json", published)
+                S.check_deadline(terminal_end, phase)
+        except BaseException:
+            # A missing/partial final receipt is UNKNOWN. Never begin unbounded
+            # fsync/output after expiry, and never modify original consumer data.
+            receipt["status"] = "FAIL"
+            receipt["finalization_errors"].append("REPORT_PUBLICATION_UNKNOWN")
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            for sig, handler in saved.items():
+                signal.signal(sig, handler)
+    return 0 if receipt["status"] == "PASS" else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("preflight", "execute"))
+    parser.add_argument("--plan", required=True, type=Path)
+    args = parser.parse_args()
+    try:
+        if args.command == "execute":
+            return execute(args.plan)
+        validate(args.plan, supervisor())
+        print("PREFLIGHT_PASS_NATIVE_NOT_STARTED")
+        return 0
+    except BaseException:
+        print("RUNNER_PREFLIGHT_OR_RESULT_REFUSED", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

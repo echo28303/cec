@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""Real LLWR runner process fixtures; no validators, wallets or signing state."""
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+S_PATH = ROOT / "scripts/cec-llwr-owned-supervisor.py"
+RUNNER = ROOT / "scripts/cec-llwr-runner.py"
+EVIDENCE = ROOT / ".local/llwr-v1.0-20261005/runner-reliability-20261006-01"
+PYTHON = Path(sys.executable).resolve()
+
+WORKLOAD = r'''
+import argparse,json,os,signal,time
+from pathlib import Path
+p=argparse.ArgumentParser();p.add_argument('command',choices=['workload'])
+p.add_argument('--config',required=True);p.add_argument('--output-dir',required=True)
+a=p.parse_args();c=json.loads(Path(a.config).read_text());out=Path(a.output_dir)
+out.mkdir(mode=0o700);(out/'original-evidence').write_bytes(b'fixture-original-evidence\n')
+mode=c['mode']
+if mode in ('descendants','interrupt','abrupt'):
+ child=os.fork()
+ if child==0:
+  os.setsid();signal.signal(signal.SIGTERM,signal.SIG_IGN)
+  grand=os.fork()
+  if grand==0:
+   signal.signal(signal.SIGTERM,signal.SIG_IGN)
+   Path(out/'grandchild.json').write_text(json.dumps({'pid':os.getpid(),'start':Path('/proc/self/stat').read_text().rsplit(')',1)[1].split()[19]}))
+  else:
+   Path(out/'descendant.json').write_text(json.dumps({'pid':os.getpid(),'start':Path('/proc/self/stat').read_text().rsplit(')',1)[1].split()[19]}))
+  while True:time.sleep(1)
+ limit=time.monotonic()+2
+ while not (out/'grandchild.json').exists() and time.monotonic()<limit:time.sleep(.005)
+ (out/'ready').write_bytes(b'R')
+if mode in ('hang','interrupt','abrupt'):
+ signal.signal(signal.SIGTERM,signal.SIG_IGN)
+ while True:time.sleep(1)
+if mode=='startup_exit':raise SystemExit(23)
+if mode=='output_bound':print('x'*8192,flush=True);time.sleep(60)
+(out/'workload.json').write_text(json.dumps({'status':'PASS','planned':1,'complete':1}))
+'''
+
+FINALIZER = r'''
+import argparse,json,os,time
+from pathlib import Path
+p=argparse.ArgumentParser();p.add_argument('command',choices=['finalize'])
+p.add_argument('--config',required=True);p.add_argument('--output-dir',required=True)
+a=p.parse_args();c=json.loads(Path(a.config).read_text());out=Path(a.output_dir);mode=c['mode']
+out.mkdir(mode=0o700,exist_ok=True);(out/'finalization-entered').write_bytes(b'R')
+if mode=='finalizer_hang':time.sleep(60)
+if mode=='finalizer_exit':raise SystemExit(27)
+if mode=='missing_result':raise SystemExit(0)
+if mode in ('malformed_result','partial_result'):
+ (out/'result.json').write_bytes(b'{"status":' if mode=='partial_result' else b'not JSON');os.chmod(out/'result.json',0o600);raise SystemExit(0)
+complete=(out/'workload.json').exists()
+r={'schema':'cec-llwr-process-fixture-result-v1','status':'PASS' if complete else 'FAIL',
+   'context':c['context'],'cleanup':'STOPPED_REAPED','workload_status':'PASS' if complete else 'UNKNOWN',
+   'signed_replay':{'status':'PASS','kind':'PROCESS_FIXTURE','validators':0},
+   'monetary_census':{'status':'PASS','planned':1,'complete':int(complete),'failed':0,'unknown':int(not complete),'undispatched':0},
+   'export_status':'PASS'}
+if mode=='replay_fail':r['signed_replay']['status']='FAIL'
+if mode=='accounting_fail':r['monetary_census']['status']='FAIL'
+if mode=='export_fail':r['export_status']='FAIL';r['private_fixture_canary']='fixture-private-export-canary'
+if mode=='missing_replay':del r['signed_replay']
+if mode=='missing_accounting':del r['monetary_census']
+if mode=='partial_accounting':r['monetary_census']['unknown']=None
+if mode=='contradictory_result':r['monetary_census']['complete']=2
+if mode=='unknown_success':r['monetary_census'].update(complete=0,unknown=1)
+if mode=='foreign_result':r['context']='FOREIGN'
+if mode=='running_result':r['status']='RUNNING';r['cleanup']='PENDING'
+raw=json.dumps(r).encode()
+if mode=='duplicate_result':raw=b'{"status":"PASS","status":"FAIL"}'
+(out/'result.json').write_bytes(raw);os.chmod(out/'result.json',0o600)
+if mode=='publication_conflict':(out.parent/'receipt.json').mkdir(mode=0o700)
+'''
+
+
+def load(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    return value
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def pin(path):
+    return {"path": str(path), "sha256": sha(path)}
+
+
+def put(path, value, mode=0o600):
+    if isinstance(value, dict):
+        value = json.dumps(value, sort_keys=True).encode()
+    path.write_bytes(value)
+    path.chmod(mode)
+
+
+def make_case(base, case):
+    base.mkdir(mode=0o700)
+    output = base / "runner-output"
+    output.mkdir(mode=0o700)
+    work, final = base / "workload.py", base / "finalizer.py"
+    put(work, WORKLOAD.encode(), 0o400)
+    put(final, FINALIZER.encode(), 0o400)
+    config = base / "config.json"
+    put(config, dict(schema="cec-llwr-process-fixture-config-v1", profile="CEC-IRONWOOD-V3",
+                     validators=0, output_directory=str(output / "consumer"), context=case.replace("_", "-"), mode=case))
+    value = dict(schema="cec-llwr-native-watchdog-plan-v2", id=case.replace("_", "-"), attempt_kind="component_fixture",
+                 run_directory=None, run_id=None,
+                 argv=[str(PYTHON), "-B", str(work), "workload", "--config", str(config), "--output-dir", str(output / "consumer")],
+                 finalization_argv=[str(PYTHON), "-B", str(final), "finalize", "--config", str(config), "--output-dir", str(output / "consumer")],
+                 whole_seconds=7, workload_seconds=.35, finalization_seconds=.35,
+                 cleanup_seconds=1.2, publication_seconds=.25, max_log_bytes=4096,
+                 output_directory=str(output), required_result=dict(path=str(output / "consumer/result.json"),
+                    schema="cec-llwr-process-fixture-result-v1", status="PASS"),
+                 helper_pins={"owned_supervisor": pin(S_PATH)}, pins=[pin(PYTHON), pin(work), pin(final), pin(config)],
+                 artifact_roles={"interpreter": pin(PYTHON), "workload": pin(work), "finalizer": pin(final)},
+                 configuration=pin(config), command_schema="cec-llwr-process-fixture-command-v1")
+    if case.startswith("preflight_"):
+        issue = case.removeprefix("preflight_")
+        if issue == "role":
+            value["artifact_roles"].pop("finalizer")
+        elif issue == "swapped_role":
+            value["artifact_roles"]["workload"] = pin(final)
+        elif issue == "command":
+            value["argv"][3] = "execute"
+        elif issue == "path":
+            value["required_result"]["path"] = str(output / "wrong.json")
+        elif issue == "reserves":
+            value["whole_seconds"] = .3
+        elif issue == "configuration":
+            c = json.loads(config.read_bytes());c["profile"] = "FOREIGN";put(config, c)
+            value["configuration"] = pin(config);value["pins"][-1] = pin(config)
+        elif issue == "missing_pin":
+            work.rename(base / "retained-workload.py")
+        elif issue == "stale_output":
+            put(output / "original-output", b"retain-original-output")
+        elif issue == "native":
+            value["attempt_kind"] = "retained_continuation"
+    plan = base / "plan.json"
+    put(plan, value)
+    return plan, output
+
+
+def child_signal(S, child, number, ready, deadline):
+    while not ready.exists() and time.monotonic() < deadline:
+        time.sleep(.005)
+    if not ready.exists():
+        raise AssertionError("FIXTURE_READY_MISSING")
+    before = S.proc(child.pid)
+    if before is None or before["ppid"] != os.getpid():
+        raise AssertionError("DIRECT_OWNER_MISSING")
+    fd = os.pidfd_open(child.pid)
+    try:
+        after = S.proc(child.pid)
+        if after is None or before["start"] != after["start"] or after["ppid"] != os.getpid() or S.Owner.exited(fd):
+            raise AssertionError("DIRECT_OWNER_CHANGED")
+        signal.pidfd_send_signal(fd, number)
+    finally:
+        os.close(fd)
+
+
+def worker(case):
+    parent = int(os.environ["CEC_LLWR_EXPECTED_PARENT"])
+    if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != parent:
+        raise AssertionError("WORKER_PARENT_GUARD")
+    S = load(S_PATH, "runner_fixture_supervisor")
+    batch = Path(os.environ["CEC_LLWR_RUNNER_BATCH"])
+    base = batch / case
+    plan, output = make_case(base, case)
+    original_plan = sha(plan)
+    outer = base / "outer-owner"
+    outer.mkdir(mode=0o700)
+    callback = None
+    if case in ("interrupt", "abrupt"):
+        callback = lambda child: child_signal(S, child, signal.SIGTERM if case == "interrupt" else signal.SIGKILL,
+                                             output / "consumer/ready", time.monotonic() + 3)
+    command = [str(PYTHON), "-B", str(RUNNER), "execute", "--plan", str(plan)]
+    if case in ("phase_mkdir_timeout", "post_validation_timeout", "supervisor_publication_timeout", "receipt_publication_timeout"):
+        # Inject only the external operation that blocks. The actual W.execute,
+        # S.supervise, timers and descendant cleanup paths still run unchanged.
+        injection = r'''
+import importlib.util,sys,time
+from pathlib import Path
+spec=importlib.util.spec_from_file_location('blocked_runner',sys.argv[1]);w=importlib.util.module_from_spec(spec);spec.loader.exec_module(w)
+mode=sys.argv[3]
+if mode=='phase_mkdir_timeout':
+ original=Path.mkdir
+ def mkdir(self,*a,**k):
+  if self.name=='workload':time.sleep(60)
+  return original(self,*a,**k)
+ Path.mkdir=mkdir
+elif mode=='post_validation_timeout':
+ original=w.result_contract
+ def result(*a,**k):time.sleep(60);return original(*a,**k)
+ w.result_contract=result
+else:
+ factory=w.supervisor
+ def supervisor():
+  s=factory()
+  if mode=='receipt_publication_timeout':
+   original=s.publish
+   def publish(path,value):
+    original(path,value)
+    if path.name=='receipt.json':time.sleep(60)
+   s.publish=publish
+  else:
+   original=s.supervise
+   def supervise(*a,**k):
+    fsync=s.os.fsync
+    def blocked(fd):time.sleep(60)
+    s.os.fsync=blocked
+    try:return original(*a,**k)
+    finally:s.os.fsync=fsync
+   s.supervise=supervise
+  return s
+ w.supervisor=supervisor
+raise SystemExit(w.execute(Path(sys.argv[2])))
+'''
+        command = [str(PYTHON), "-B", "-c", injection, str(RUNNER), str(plan), case]
+    observed = S.supervise(command, dict(os.environ), ROOT, outer, 9, 2, publication_seconds=.3,
+                           after_spawn=callback)
+    put(base / "external-owner.json", {k: v for k, v in observed.items() if k not in ("stdout", "stderr")})
+    if observed["failure"] is not None or observed["cleanup"]["remaining_owned"] != 0 or not observed["cleanup"]["census_complete"]:
+        raise AssertionError("OUTER_OWNER_NOT_CLOSED")
+    receipt_file = output / "receipt.json"
+    receipt = json.loads(receipt_file.read_bytes()) if receipt_file.is_file() else None
+    passed = (observed["exit_code"] == 0 and receipt is not None
+              and receipt["status"] == "PENDING_EXIT_CONFIRMATION"
+              and receipt.get("observed_evidence_status") == "PASS"
+              and receipt.get("post_pins") == "MATCH"
+              and receipt.get("required_result") == "POSITIVE_OBSERVED")
+    if case in ("normal", "descendants"):
+        if not passed or receipt["owned_remaining"] != 0 or not receipt["census_complete"]:
+            raise AssertionError("EXPECTED_COMPLETE_RUN")
+        if set(receipt["phases"]) != {"workload", "finalization"}:
+            raise AssertionError("EXPECTED_BOTH_PHASES")
+    else:
+        if passed or observed["exit_code"] == 0:
+            raise AssertionError("FALSE_PASS")
+    if case == "abrupt":
+        if receipt is not None or observed["exit_code"] != -signal.SIGKILL or not (output / "launch.json").exists():
+            raise AssertionError("ABRUPT_OUTCOME_NOT_UNKNOWN")
+        if observed["cleanup"]["adopted_reaped_count"] < 1:
+            raise AssertionError("ABRUPT_DESCENDANTS_NOT_REAPED")
+    elif case == "preflight_stale_output":
+        if sorted(p.name for p in output.iterdir()) != ["original-output"]:
+            raise AssertionError("STALE_EVIDENCE_CHANGED")
+    elif case == "publication_conflict":
+        if receipt is not None or not receipt_file.is_dir():
+            raise AssertionError("PUBLICATION_CONFLICT_HIDDEN")
+    elif case in ("post_validation_timeout", "supervisor_publication_timeout", "receipt_publication_timeout"):
+        if observed["elapsed_seconds"] >= 3:
+            raise AssertionError("CALLER_EXTENDED_PUBLICATION_DEADLINE")
+        if case == "receipt_publication_timeout":
+            if receipt is None or receipt["status"] != "PENDING_EXIT_CONFIRMATION":
+                raise AssertionError("PUBLICATION_LEFT_AUTHORITATIVE_PASS")
+        elif receipt is not None:
+            raise AssertionError("POST_EXPIRY_PUBLICATION_STARTED")
+    else:
+        if receipt is None:
+            raise AssertionError("FAILURE_RECEIPT_MISSING")
+        if case.startswith("preflight_") and (output / "launch.json").exists():
+            raise AssertionError("PREFLIGHT_LAUNCHED")
+        expected = {"replay_fail": "FINAL_REPLAY_REQUIRED", "accounting_fail": "FINAL_ACCOUNTING_REQUIRED",
+                    "export_fail": "EXPORT_REQUIRED", "missing_result": "FINAL_RESULT_MISSING",
+                    "malformed_result": "FINAL_RESULT_MALFORMED", "partial_result": "FINAL_RESULT_MALFORMED",
+                    "duplicate_result": "FINAL_RESULT_MALFORMED", "missing_replay": "FINAL_REPLAY_REQUIRED",
+                    "missing_accounting": "FINAL_ACCOUNTING_REQUIRED", "partial_accounting": "ACCOUNTING_PARTITION",
+                    "contradictory_result": "ACCOUNTING_PARTITION", "unknown_success": "CONTRADICTORY_SUCCESS",
+                    "foreign_result": "RESULT_CONTEXT", "running_result": "FINAL_RESULT_REQUIRED",
+                    "phase_mkdir_timeout": "WORKLOAD_TIMEOUT"}
+        if case in expected and receipt["failure_code"] != expected[case]:
+            raise AssertionError("WRONG_FAILURE_STAGE")
+        if case in ("hang", "interrupt", "startup_exit", "output_bound"):
+            if receipt["primary_failure"] is None or "finalization" not in receipt["phases"]:
+                raise AssertionError("FINAL_ACCOUNTING_RESERVE_LOST")
+        if case == "missing_result" and not all(r["exit_code"] == 0 for r in receipt["phases"].values()):
+            raise AssertionError("ZERO_EXIT_CASE_NOT_EXERCISED")
+        if "fixture-private-export-canary" in json.dumps(receipt):
+            raise AssertionError("PRIVATE_EXPORT_LEAKED")
+    consumer = output / "consumer"
+    if consumer.exists():
+        if (consumer / "original-evidence").read_bytes() != b"fixture-original-evidence\n":
+            raise AssertionError("ORIGINAL_EVIDENCE_CHANGED")
+        for path in (consumer / "descendant.json", consumer / "grandchild.json"):
+            if path.exists():
+                old = json.loads(path.read_bytes());current = S.proc(old["pid"])
+                if current and str(current["start"]) == old["start"]:
+                    raise AssertionError("OWNED_DESCENDANT_REMAINS")
+    if sha(plan) != original_plan or S.direct_children(os.getpid()):
+        raise AssertionError("PINS_OR_PROCESSES_CHANGED")
+    result = dict(case=case, status="PASS", tested_runner_outcome="PASS" if passed else "FAIL_OR_UNKNOWN",
+                  runner_exit=observed["exit_code"], runner_failure=None if receipt is None else receipt["failure_code"],
+                  cleanup_remaining=0, fresh_initializations=0, retained_continuations=0)
+    put(base / "fixture-result.json", result)
+    print(json.dumps(result))
+
+
+CASES = ("normal", "descendants", "startup_exit", "hang", "interrupt", "abrupt", "output_bound",
+         "finalizer_exit", "finalizer_hang", "replay_fail", "accounting_fail", "export_fail",
+         "missing_result", "malformed_result", "partial_result", "duplicate_result", "missing_replay",
+         "missing_accounting", "partial_accounting", "contradictory_result", "unknown_success", "foreign_result",
+         "running_result", "publication_conflict", "preflight_role", "preflight_swapped_role",
+         "preflight_command", "preflight_path", "preflight_reserves", "preflight_configuration",
+         "preflight_missing_pin", "preflight_stale_output", "preflight_native", "phase_mkdir_timeout",
+         "post_validation_timeout", "supervisor_publication_timeout", "receipt_publication_timeout")
+
+
+class RunnerFixtures(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        EVIDENCE.mkdir(mode=0o700, exist_ok=True)
+        batch = EVIDENCE / ("fixtures-" + str(time.time_ns()))
+        batch.mkdir(mode=0o700)
+        os.environ["CEC_LLWR_RUNNER_BATCH"] = str(batch)
+        cls.batch = batch
+        cls.results = []
+
+    @classmethod
+    def tearDownClass(cls):
+        put(cls.batch / "results.json", dict(schema="cec-llwr-runner-process-fixtures-v1",
+            cases=cls.results, expected=len(CASES), actual=len(cls.results),
+            passed=sum(r["status"] == "PASS" for r in cls.results),
+            failed=sum(r["status"] != "PASS" for r in cls.results), native_status="NOT_RUN"))
+
+    def case(self, name):
+        S = load(S_PATH, "runner_fixture_test_owner")
+        owner_out = self.batch / (name + "-worker-owner")
+        owner_out.mkdir(mode=0o700)
+        env = dict(os.environ, CEC_LLWR_EXPECTED_PARENT=str(os.getpid()))
+        got = S.supervise([str(PYTHON), "-B", str(Path(__file__).resolve()), "--worker", name],
+                          env, ROOT, owner_out, 12, 2, publication_seconds=.3)
+        try:
+            self.assertIsNone(got["failure"])
+            self.assertEqual(got["exit_code"], 0, got["stderr"].decode(errors="replace"))
+            self.assertEqual(got["cleanup"]["remaining_owned"], 0)
+            result = json.loads(got["stdout"])
+            self.assertEqual((result["case"], result["status"]), (name, "PASS"))
+            self.results.append(result)
+        except BaseException:
+            self.results.append(dict(case=name, status="FAIL", cleanup=got["cleanup"], exit_code=got["exit_code"]))
+            raise
+
+
+for _case in CASES:
+    setattr(RunnerFixtures, "test_" + _case, lambda self, case=_case: self.case(case))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--worker":
+        worker(sys.argv[2])
+    else:
+        unittest.main()
