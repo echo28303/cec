@@ -28,7 +28,7 @@ import sys
 import time
 import tomllib
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().parents[1]))).resolve(strict=True)
 SCHEMA = "cec-llwr-runtime-healthy-plan-v1"
 ROLE = "llwr_runtime_benchmark"
 DRIVER = "crates/cec-wallet/examples/llwr_runtime_benchmark.rs"
@@ -36,6 +36,8 @@ DESCRIPTOR = "crates/cec-lab/examples/llwr_descriptor_preflight.rs"
 # Prospective whole-run allowance includes cold preparation and signed census.
 # Per-action, preparation, offer and drain windows remain independently fixed.
 WHOLE, CLEANUP = 14400, 150
+FINAL_VERIFY, FINAL_CENSUS, FINAL_PUBLICATION = 1800, 1200, 30
+WORKLOAD_SECONDS = WHOLE - FINAL_VERIFY - FINAL_CENSUS - CLEANUP - FINAL_PUBLICATION
 FROZEN = {
     "scripts/cec-llwr-benchmark.py": "b2e2923a9a014a4da1975697337270c317aaf8f0c15a99b5532d890faaf44256",
     "scripts/cec-llwr-baseline-continuation.py": "b41ae8b5b53ee0134262b12ba024b3aac06c94502a98824212b1793d6b4d242c",
@@ -196,6 +198,7 @@ def shape():
                 funded_atomic=112514, measured=1122, warmups=5, pilot_payments=2, expected_full_effects=1129,
                 workers=dict(issuer=2, preparation=4, proof_threads_per_wallet=2),
                 deadlines=dict(whole_seconds=WHOLE, cleanup_seconds=CLEANUP, preparation_seconds=7200,
+                               workload_seconds=WORKLOAD_SECONDS, final_publication_seconds=FINAL_PUBLICATION,
                                action_seconds=300, drain_seconds=600, command_seconds=120,
                                final_verification_seconds=1800, native_census_seconds=1200),
                 evidence_budgets=dict(event_file_bytes=1024**3,event_lines=2000000,event_line_bytes=256*1024,
@@ -890,8 +893,9 @@ def inner(args):
         raise Refused("WHOLE_RUN_INTERRUPTED_OR_DEADLINE")
     signal.signal(signal.SIGTERM,interrupted);signal.signal(signal.SIGINT,interrupted)
     signal.signal(signal.SIGALRM,interrupted);signal.alarm(WHOLE)
-    def remaining(limit):
-        seconds = min(limit,int(WHOLE-(time.monotonic()-start)))
+    def remaining(limit, *, finalizing=False):
+        cap = WHOLE - CLEANUP - FINAL_PUBLICATION if finalizing else WORKLOAD_SECONDS
+        seconds = min(limit,int(cap-(time.monotonic()-start)))
         need(seconds > 0,"WHOLE_EXECUTION_DEADLINE")
         return seconds
     population_failed = False
@@ -938,10 +942,10 @@ def inner(args):
         retain_unfinished(result,output)
         logs = output / "final-verification";logs.mkdir(mode=0o700)
         verified = b.supervised_command(common,[sys.executable,"-B",str(ROOT / "scripts/cec-lab"),"verify","--run-dir",str(run.path)],
-            logs,"signed-verify",remaining(1800),result["commands"],parse_json=True)
+            logs,"signed-verify",remaining(FINAL_VERIFY, finalizing=True),result["commands"],parse_json=True)
         atomic(output / "signed-replay.json",verified)
         result["monetary_census"] = b.supervised_command(common,[sys.executable,"-B",str(Path(__file__).resolve()),"_census",
-            "--plan",str(args.plan),"--verified",str(output / "signed-replay.json")],logs,"native-census",remaining(1200),result["commands"],parse_json=True)
+            "--plan",str(args.plan),"--verified",str(output / "signed-replay.json")],logs,"native-census",remaining(FINAL_CENSUS, finalizing=True),result["commands"],parse_json=True)
         result["signed_replay"] = {key:verified[key] for key in ("status","validators","height")}
         result["status"] = "PASS" if "failure_code" not in result and not population_failed and all(r["status"] == "PASS" for r in result["cells"]) and result["monetary_census"]["unique_effects"] == 1129 else "FAIL"
     except BaseException as error:
@@ -952,7 +956,9 @@ def inner(args):
         signal.alarm(CLEANUP-15)
         try:
             result["cleanup_details"] = stop_owned(run,common,time.monotonic()+CLEANUP-15)
-            result["cleanup"] = "STOPPED_REAPED"
+            result["cleanup"] = "FAILED" if result["cleanup_details"] else "STOPPED_REAPED"
+            if result["cleanup_details"]:
+                result["status"] = "FAIL"
         except BaseException:
             result["cleanup"] = "FAILED";result["status"] = "FAIL"
         finally:
@@ -1013,7 +1019,7 @@ def execute(args):
         attempt_id=value["attempt_id"],plan_sha256=digest(args.plan),started_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()),
         fresh_budget_precharged=True,additional_initializer_count=0))
     parent = Path("/proc/self/ns/net").stat()
-    argv = ["/usr/bin/time","-v","-o",str(paths["time"]),"unshare","--user","--map-current-user","--keep-caps","--net",
+    argv = ["/usr/bin/time","-v","-o",str(paths["time"]),"/usr/bin/unshare","--user","--map-current-user","--keep-caps","--net",
         sys.executable,"-B",str(Path(__file__).resolve()),"_inner","--plan",str(args.plan.absolute()),
         "--attempt-ledger",str(args.attempt_ledger.absolute()),"--descriptor-preflight",str(args.descriptor_preflight.absolute()),
         "--parent-netns",f"{parent.st_dev}:{parent.st_ino}"]

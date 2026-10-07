@@ -47,6 +47,24 @@ if mode in ('hang','interrupt','abrupt'):
 if mode=='startup_exit':raise SystemExit(23)
 if mode=='output_bound':print('x'*8192,flush=True);time.sleep(60)
 (out/'workload.json').write_text(json.dumps({'status':'PASS','planned':1,'complete':1}))
+os.chmod(out/'workload.json',0o600)
+'''
+
+ADAPTER_ORACLE = r'''
+import json,os,signal,sys,time
+mode=sys.argv[2]
+if mode=='adapter_exit':raise SystemExit(31)
+if mode=='adapter_hang':
+ signal.signal(signal.SIGTERM,signal.SIG_IGN)
+ while True:time.sleep(1)
+if mode=='adapter_descendants':
+ child=os.fork()
+ if child==0:
+  os.setsid();signal.signal(signal.SIGTERM,signal.SIG_IGN)
+  while True:time.sleep(1)
+if mode=='adapter_duplicate':print('{"complete":1,"complete":1,"kind":"PROCESS_FIXTURE"}');raise SystemExit(0)
+if mode=='adapter_malformed':print('not JSON');raise SystemExit(0)
+print(json.dumps({'kind':'PROCESS_FIXTURE','complete':0 if mode=='adapter_disagree' else 1}))
 '''
 
 FINALIZER = r'''
@@ -127,6 +145,19 @@ def make_case(base, case):
                  helper_pins={"owned_supervisor": pin(S_PATH)}, pins=[pin(PYTHON), pin(work), pin(final), pin(config)],
                  artifact_roles={"interpreter": pin(PYTHON), "workload": pin(work), "finalizer": pin(final)},
                  configuration=pin(config), command_schema="cec-llwr-process-fixture-command-v1")
+    if case.startswith("adapter_"):
+        final = ROOT / "scripts/cec-llwr-native-finalizer.py"
+        oracle = base / "fixture-oracle.py"
+        put(oracle, ADAPTER_ORACLE.encode(), 0o400)
+        c = json.loads(config.read_bytes())
+        c.update(schema="cec-llwr-finalizer-process-fixture-config-v1",
+                 fixture_pins=[pin(oracle)], fixture_argv=[str(PYTHON), "-B", str(oracle), "replay", case])
+        put(config, c)
+        value["configuration"] = pin(config)
+        value["artifact_roles"]["finalizer"] = pin(final)
+        value["finalization_argv"][2] = str(final)
+        value["finalization_seconds"] = 1
+        value["pins"] = [pin(PYTHON), pin(work), pin(final), pin(config), pin(oracle)]
     if case.startswith("preflight_"):
         issue = case.removeprefix("preflight_")
         if issue == "role":
@@ -241,7 +272,7 @@ raise SystemExit(w.execute(Path(sys.argv[2])))
               and receipt.get("observed_evidence_status") == "PASS"
               and receipt.get("post_pins") == "MATCH"
               and receipt.get("required_result") == "POSITIVE_OBSERVED")
-    if case in ("normal", "descendants"):
+    if case in ("normal", "descendants", "adapter_normal", "adapter_descendants"):
         if not passed or receipt["owned_remaining"] != 0 or not receipt["census_complete"]:
             raise AssertionError("EXPECTED_COMPLETE_RUN")
         if set(receipt["phases"]) != {"workload", "finalization"}:
@@ -254,6 +285,12 @@ raise SystemExit(w.execute(Path(sys.argv[2])))
             raise AssertionError("ABRUPT_OUTCOME_NOT_UNKNOWN")
         if observed["cleanup"]["adopted_reaped_count"] < 1:
             raise AssertionError("ABRUPT_DESCENDANTS_NOT_REAPED")
+    elif case in ("adapter_disagree", "adapter_duplicate", "adapter_exit"):
+        expected = dict(adapter_disagree="NATIVE_OFFLINE_REPLAY_DISAGREEMENT",
+                        adapter_duplicate="NATIVE_REPLAY_DUPLICATE", adapter_exit="NATIVE_OFFLINE_REPLAY_FAILED")
+        disposition = json.loads((output / "consumer/result.json").read_bytes())
+        if disposition.get("failure_code") != expected[case]:
+            raise AssertionError("FINALIZER_STAGE_CLASS_LOST")
     elif case == "preflight_stale_output":
         if sorted(p.name for p in output.iterdir()) != ["original-output"]:
             raise AssertionError("STALE_EVIDENCE_CHANGED")
@@ -315,7 +352,9 @@ CASES = ("normal", "descendants", "startup_exit", "hang", "interrupt", "abrupt",
          "running_result", "publication_conflict", "preflight_role", "preflight_swapped_role",
          "preflight_command", "preflight_path", "preflight_reserves", "preflight_configuration",
          "preflight_missing_pin", "preflight_stale_output", "preflight_native", "phase_mkdir_timeout",
-         "post_validation_timeout", "supervisor_publication_timeout", "receipt_publication_timeout")
+         "post_validation_timeout", "supervisor_publication_timeout", "receipt_publication_timeout",
+         "adapter_normal", "adapter_descendants", "adapter_exit", "adapter_hang", "adapter_disagree",
+         "adapter_duplicate", "adapter_malformed")
 
 
 class RunnerFixtures(unittest.TestCase):
@@ -352,6 +391,98 @@ class RunnerFixtures(unittest.TestCase):
         except BaseException:
             self.results.append(dict(case=name, status="FAIL", cleanup=got["cleanup"], exit_code=got["exit_code"]))
             raise
+
+
+class NativeResultContracts(unittest.TestCase):
+    """Structural validation only; these documents are not native evidence."""
+    def check(self, mutate=None, expected=None):
+        base = EVIDENCE / ("native-contract-" + str(time.time_ns()))
+        base.mkdir(mode=0o700, parents=True)
+        config = base / "configuration.json"
+        put(config, dict(expected_validators=4, recipe="recovery_b1"))
+        result_path = base / "result.json"
+        result = dict(schema="cec-llwr-complete-native-result-v1", status="PASS", context="fixture", run_id="fixture-run",
+            recipe="recovery_b1", cleanup="STOPPED_REAPED", cleanup_errors=[], controller_status="PASS",
+            source_closure="MATCH", export_status="PASS", native_result_sha256="0"*64,
+            signed_replay=dict(status="PASS", kind="ACTUAL_SIGNED_OFFLINE", validators=4, height=1, before_after_equal=True,
+                               final_capture_present=True,capture_roles=["final"]),
+            monetary_census=dict(status="PASS", actual_unique_monetary_effects=2, fees_atomic="2", four_signed_replays=True))
+        if mutate is not None:
+            mutate(result)
+        put(result_path, result)
+        plan = dict(required_result=dict(path=str(result_path),schema=result["schema"],status="PASS"),
+                    attempt_kind="retained_continuation",id="fixture",run_id="fixture-run",configuration=pin(config))
+        W = load(RUNNER, "llwr_structural_result_contract")
+        S = load(S_PATH, "llwr_structural_result_supervisor")
+        if expected is None:
+            self.assertEqual(W.result_contract(S, plan), result)
+        else:
+            with self.assertRaisesRegex(W.Refused, "^" + expected + "$"):
+                W.result_contract(S, plan)
+
+    def test_positive_shape_only(self):
+        self.check()
+
+    def test_synthetic_replay_refused(self):
+        self.check(lambda r:r["signed_replay"].update(kind="PROCESS_FIXTURE",validators=0), "NATIVE_RESULT_CONTEXT")
+
+    def test_wrong_roster_refused(self):
+        self.check(lambda r:r["signed_replay"].update(validators=9), "NATIVE_RESULT_CONTEXT")
+
+    def test_before_only_closure_refused(self):
+        self.check(lambda r:r["signed_replay"].update(final_capture_present=False,capture_roles=["before"]),
+                   "NATIVE_RESULT_CONTEXT")
+
+    def test_missing_replay_refused(self):
+        self.check(lambda r:r.pop("signed_replay"), "FINAL_REPLAY_REQUIRED")
+
+    def test_missing_accounting_refused(self):
+        self.check(lambda r:r.pop("monetary_census"), "FINAL_ACCOUNTING_REQUIRED")
+
+    def test_unknown_population_refused(self):
+        self.check(lambda r:r["monetary_census"].update(actual_unique_monetary_effects=None), "NATIVE_ACCOUNTING_POPULATION")
+
+    def test_cleanup_error_refused(self):
+        self.check(lambda r:r.update(cleanup_errors=["REAP_UNKNOWN"]), "NATIVE_FINAL_EVIDENCE")
+
+    def test_foreign_context_refused(self):
+        self.check(lambda r:r.update(context="foreign"), "NATIVE_RESULT_CONTEXT")
+
+
+class ReplayApplicabilityContracts(unittest.TestCase):
+    """Historical/current source DATA fixtures, never executable provenance."""
+    def check(self, kind):
+        base = EVIDENCE / ("applicability-contract-" + str(time.time_ns()))
+        base.mkdir(mode=0o700, parents=True)
+        A = load(ROOT / "scripts/cec-llwr-native-finalizer.py", "llwr_applicability_contract")
+        S = load(S_PATH, "llwr_applicability_supervisor")
+        source = "crates/cec-ledger/src/lib.rs" if kind == "consensus_change" else "crates/cec-wallet/src/lib.rs"
+        old = "1"*64
+        roles = {name:dict(sha256="2"*64,bytes=1) for name in ("generator","helper")}
+        runtime = dict(roles=roles,provenance=dict(source_manifest={source:old}))
+        historical = base / "historical.json"
+        put(historical,runtime,0o400)
+        receipt = dict(schema="cec-llwr-offline-replay-applicability-v1",status="ROLE_CLOSURE_MATCH",
+            runtime_build="3"*64,historical_runtime_sha256=sha(historical),run_manifest_sha256="4"*64,
+            roles=roles,unchanged_source_sha256={},
+            changed_source_sha256={source:dict(historical=old,current=sha(ROOT/source))})
+        if kind == "missing_source":receipt["changed_source_sha256"]={}
+        if kind == "wrong_role":receipt["roles"]={}
+        applicability = base / "receipt.json"
+        put(applicability,receipt,0o400)
+        c = dict(runtime_build="3"*64,historical_runtime=pin(historical),replay_applicability=pin(applicability))
+        if kind == "wallet_change":
+            A.replay_applicability(c,S,runtime,runtime["provenance"]["source_manifest"],"4"*64)
+        else:
+            codes = dict(consensus_change="NATIVE_REPLAY_ROLE_SOURCE_CHANGED",
+                         missing_source="NATIVE_HISTORICAL_SOURCE_PARTITION",wrong_role="NATIVE_APPLICABILITY_ROLES")
+            with self.assertRaisesRegex(A.Refused,"^"+codes[kind]+"$"):
+                A.replay_applicability(c,S,runtime,runtime["provenance"]["source_manifest"],"4"*64)
+
+    def test_disclosed_wallet_change_only(self):self.check("wallet_change")
+    def test_consensus_change_refused(self):self.check("consensus_change")
+    def test_missing_historical_source_refused(self):self.check("missing_source")
+    def test_wrong_historical_role_refused(self):self.check("wrong_role")
 
 
 for _case in CASES:

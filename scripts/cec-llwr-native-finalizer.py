@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""Reserved offline replay of complete LLWR controllers' captured evidence.
+
+No initializer, native API, wallet or signing-history operation is available.
+Missing captures remain failures. Process fixtures never enter native recipes.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import time
+from types import SimpleNamespace
+
+ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().parents[1]))).resolve()
+RECIPES = {
+    "healthy_b1": ("cec-llwr-benchmark-candidate.py", "cec-llwr-runtime-healthy-result-v1", "PASS", 9),
+    "recovery_b1": ("cec-llwr-recovery-candidate.py", "cec-llwr-b1-runtime-recovery-result-v1", "CANDIDATE_RUNTIME_RECOVERY_OBSERVED", 4),
+    "t13_additional": ("cec-llwr-v2-additional.py", "cec-llwr-v2-additional-result-v1", "PASS", 4),
+    "submit_loss": ("cec-llwr-submit-loss.py", "cec-llwr-submit-loss-result-v1", "NATIVE_T06_OBSERVED", 4),
+    "child_submit_loss": ("cec-llwr-child-submit-loss.py", "cec-llwr-child-submit-loss-result-v1", "NATIVE_T06_OBSERVED", 4),
+}
+HELPERS = ("scripts/cec-lab", "scripts/cec_artifacts.py", "scripts/cec-contention-recovery.py",
+           "scripts/cec-net-exec.py", "scripts/cec-llwr-runner.py",
+           "scripts/cec-llwr-native-finalizer.py", "scripts/cec-llwr-owned-supervisor.py")
+
+
+class Refused(RuntimeError):
+    pass
+
+
+def need(ok, code):
+    if not ok:
+        raise Refused(code)
+
+
+def load(path, name):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    loader.exec_module(module)
+    return module
+
+
+def configuration_pins(c):
+    return [c["controller"], c["scenario"], c["attempt_ledger"],
+            *c["auxiliary_inputs"].values(), *c["immutable_roles"].values(), *c["source_pins"],
+            c["historical_runtime"], c["replay_applicability"],
+            *([] if c["namespace_launcher"] is None else [c["namespace_launcher"]])]
+
+
+def check_pin(S, row, immutable=False):
+    need(type(row) is dict and set(row) == {"path", "sha256"}
+         and type(row["path"]) is str and type(row["sha256"]) is str
+         and re.fullmatch(r"[0-9a-f]{64}", row["sha256"]), "NATIVE_PIN_SCHEMA")
+    path = Path(row["path"])
+    if path == Path("/usr/bin/unshare"):
+        runner = load(ROOT / "scripts/cec-llwr-runner.py", "llwr_native_system_tool")
+        runner.pin(S, row)
+    else:
+        S.observe(path, row["sha256"], bound=1024**3)
+    if immutable:
+        need(path.is_relative_to(ROOT / ".local") and path.stat().st_mode & 0o222 == 0,
+             "NATIVE_IMMUTABLE_ROLE")
+    return path
+
+
+def local(value):
+    need(type(value) is str, "NATIVE_PATH_SCHEMA")
+    p = Path(value)
+    need(p.is_absolute() and p.is_relative_to(ROOT / ".local")
+         and p.resolve(strict=False) == p and ".." not in p.parts, "NATIVE_PATH_SCOPE")
+    return p
+
+
+def replay_applicability(c, S, runtime, runtime_sources, manifest_hash):
+    """Historical oracle applicability; current wallet identity stays separate.
+
+    cec-lab __replay dispatches to cec_lab::replay, which loads committed genesis
+    and calls cec_abci::observer::VerifiedReplay. It does not call the wallet
+    preparation/runtime routines. Preserve original whole-bundle provenance and
+    require every non-wallet claim and all Cargo/build inputs to match; disclose
+    every changed wallet source rather than claiming the old bundle is current.
+    """
+    check_pin(S, c["historical_runtime"], True)
+    check_pin(S, c["replay_applicability"], True)
+    historical = S.read_json(Path(c["historical_runtime"]["path"]))[0]
+    need(historical == runtime, "NATIVE_HISTORICAL_BUILD_BINDING")
+    receipt = S.read_json(Path(c["replay_applicability"]["path"]))[0]
+    keys = {"schema", "status", "runtime_build", "historical_runtime_sha256", "run_manifest_sha256",
+            "roles", "unchanged_source_sha256", "changed_source_sha256"}
+    need(type(receipt) is dict and set(receipt) == keys
+         and receipt["schema"] == "cec-llwr-offline-replay-applicability-v1"
+         and receipt["status"] == "ROLE_CLOSURE_MATCH"
+         and receipt["runtime_build"] == c["runtime_build"]
+         and receipt["historical_runtime_sha256"] == c["historical_runtime"]["sha256"]
+         and receipt["run_manifest_sha256"] == manifest_hash,
+         "NATIVE_REPLAY_APPLICABILITY")
+    need(receipt["roles"] == {name: {key: runtime["roles"][name][key] for key in ("sha256", "bytes")}
+                              for name in ("generator", "helper")}, "NATIVE_APPLICABILITY_ROLES")
+    unchanged, changed = receipt["unchanged_source_sha256"], receipt["changed_source_sha256"]
+    need(type(unchanged) is dict and type(changed) is dict and not unchanged.keys() & changed.keys()
+         and unchanged.keys() | changed.keys() == runtime_sources.keys(), "NATIVE_HISTORICAL_SOURCE_PARTITION")
+    for relative, historical_hash in runtime_sources.items():
+        need(type(relative) is str and not Path(relative).is_absolute() and ".." not in Path(relative).parts
+             and type(historical_hash) is str and re.fullmatch(r"[0-9a-f]{64}", historical_hash),
+             "NATIVE_HISTORICAL_SOURCE_SHAPE")
+        path = ROOT / relative
+        if relative in unchanged:
+            need(unchanged[relative] == historical_hash, "NATIVE_HISTORICAL_SOURCE_BINDING")
+            S.observe(path, historical_hash, bound=1024**3)
+        else:
+            row = changed[relative]
+            need(relative.startswith("crates/cec-wallet/")
+                 and not relative.endswith(("Cargo.toml", "build.rs"))
+                 and type(row) is dict and set(row) == {"historical", "current"}
+                 and row["historical"] == historical_hash
+                 and type(row["current"]) is str and re.fullmatch(r"[0-9a-f]{64}", row["current"])
+                 and row["current"] != historical_hash, "NATIVE_REPLAY_ROLE_SOURCE_CHANGED")
+            S.observe(path, row["current"], bound=1024**3)
+
+
+def configuration(path, S):
+    c = S.read_json(path, mode=0o600)[0]
+    keys = {"schema", "recipe", "context", "run_directory", "run_id", "controller", "scenario",
+            "attempt_ledger", "auxiliary_inputs", "namespace_parent", "controller_output_directory",
+            "expected_validators", "immutable_roles", "source_pins", "replay_seconds",
+            "historical_runtime", "replay_applicability"}
+    keys.add("namespace_launcher")
+    need(type(c) is dict and set(c) == keys
+         and c["schema"] == "cec-llwr-complete-native-config-v1" and c["recipe"] in RECIPES,
+         "NATIVE_CONFIGURATION_SCHEMA")
+    name, _, _, validators = RECIPES[c["recipe"]]
+    need(type(c["context"]) is str and re.fullmatch(r"[A-Za-z0-9-]{1,96}", c["context"])
+         and type(c["run_id"]) is str and 1 <= len(c["run_id"]) <= 128
+         and c["expected_validators"] == validators, "NATIVE_CONFIGURATION_IDENTITY")
+    need(type(c["replay_seconds"]) in (int, float) and 0 < c["replay_seconds"] <= 7200,
+         "NATIVE_REPLAY_DEADLINE")
+    run = local(c["run_directory"])
+    output = local(c["controller_output_directory"])
+    need(output.is_relative_to(run / "evidence"), "NATIVE_CONTROLLER_OUTPUT")
+    inputs = c["auxiliary_inputs"]
+    expected = {"descriptor_preflight"} if c["recipe"] == "healthy_b1" else (
+        {"driver_plan"} if c["recipe"] in ("recovery_b1", "submit_loss", "child_submit_loss") else set())
+    need(type(inputs) is dict and set(inputs) == expected, "NATIVE_AUXILIARY_ROLES")
+    parent = c["namespace_parent"]
+    need(parent is None if c["recipe"] in ("healthy_b1", "t13_additional") else
+         type(parent) is str and re.fullmatch(r"[0-9]+:[0-9]+", parent), "NATIVE_NAMESPACE_BINDING")
+    if parent is None:
+        need(c["namespace_launcher"] is None, "NATIVE_NAMESPACE_LAUNCHER")
+    else:
+        need(type(c["namespace_launcher"]) is dict
+             and c["namespace_launcher"].get("path") == "/usr/bin/unshare", "NATIVE_NAMESPACE_LAUNCHER")
+        current = Path("/proc/self/ns/net").stat()
+        need(parent == f"{current.st_dev}:{current.st_ino}", "NATIVE_ORIGINAL_PARENT_NAMESPACE")
+    need(type(c["immutable_roles"]) is dict
+         and set(c["immutable_roles"]) == {"generator", "helper", "controller", "finalizer"},
+         "NATIVE_IMMUTABLE_ROLES")
+    need(type(c["source_pins"]) is list and 1 <= len(c["source_pins"]) <= 16384,
+         "NATIVE_SOURCE_CLOSURE")
+    for row in configuration_pins(c):
+        check_pin(S, row)
+    controller_source = ROOT / "scripts" / name
+    need(c["controller"] == c["immutable_roles"]["controller"]
+         and S.observe(controller_source)[0] == c["controller"]["sha256"], "NATIVE_CONTROLLER_ROLE")
+    source_paths = {Path(row["path"]) for row in c["source_pins"]}
+    need(len(source_paths) == len(c["source_pins"])
+         and all(p.is_relative_to(ROOT) and not p.is_relative_to(ROOT / ".local") for p in source_paths)
+         and {ROOT / p for p in HELPERS} | {ROOT / "scripts" / name} <= source_paths,
+         "NATIVE_SOURCE_HELPERS")
+    for row in c["immutable_roles"].values():
+        check_pin(S, row, True)
+    need(c["immutable_roles"]["finalizer"]["sha256"]
+         == S.observe(ROOT / "scripts/cec-llwr-native-finalizer.py")[0], "NATIVE_HELPER_OBJECT_BINDING")
+    scenario = S.read_json(Path(c["scenario"]["path"]), mode=0o600)[0]
+    need(scenario.get("run_directory") == str(run)
+         and scenario.get("output_directory") == str(output)
+         and scenario.get("attempt_id") == c["context"], "NATIVE_SCENARIO_BINDING")
+    manifest = S.read_json(run / "manifest.json", mode=0o600)[0]
+    sentinel = S.read_json(run / "RUN-SENTINEL.json", mode=0o600)[0]
+    need(manifest.get("run_id") == sentinel.get("run_id") == c["run_id"]
+         and sentinel.get("canonical_path") == str(run)
+         and manifest.get("sentinel_sha256") == S.observe(run / "RUN-SENTINEL.json")[0]
+         and len(manifest.get("validators", [])) == validators, "NATIVE_RUN_SENTINEL")
+    need([row.get("operator_id") for row in manifest["validators"]]
+         == [f"v{i:03}" for i in range(validators)], "NATIVE_EXACT_ORIGINAL_ROSTER")
+    source_map = {row["path"]: row["sha256"] for row in c["source_pins"]}
+    claims = dict(scenario.get("source_sha256", {}))
+    binding = scenario.get("source_binding", {})
+    for field in ("compiled_source_sha256", "helper_sha256", "frozen_helpers_sha256"):
+        claims.update(binding.get(field, {}))
+    need(claims, "NATIVE_SOURCE_CLAIMS_REQUIRED")
+    for relative, digest in claims.items():
+        need(type(relative) is str and not Path(relative).is_absolute()
+             and ".." not in Path(relative).parts
+             and source_map.get(str(ROOT / relative)) == digest, "NATIVE_SCENARIO_SOURCE_CLOSURE")
+    artifacts = load(ROOT / "scripts/cec_artifacts.py", "llwr_finalizer_artifacts")
+    _, runtime = artifacts.Store(ROOT / ".local/artifact-store").select(scenario["runtime_build"])
+    provenance = runtime.get("provenance", {})
+    runtime_sources = provenance.get("source_manifest", provenance.get("source_files_sha256"))
+    need(type(runtime_sources) is dict and 1 <= len(runtime_sources) <= 16384,
+         "NATIVE_RUNTIME_SOURCE_PROVENANCE")
+    applicability = dict(c, runtime_build=scenario["runtime_build"])
+    replay_applicability(applicability, S, runtime, runtime_sources, S.observe(run / "manifest.json")[0])
+    for role in ("generator", "helper"):
+        row = manifest["binaries"][role]
+        need(run / row["file"] == Path(c["immutable_roles"][role]["path"])
+             and row["sha256"] == c["immutable_roles"][role]["sha256"]
+             == runtime["roles"][role]["sha256"]
+             and Path(c["immutable_roles"][role]["path"]).stat().st_size
+             == runtime["roles"][role]["bytes"], "NATIVE_REPLAY_ROLE_BINDING")
+    return c
+
+
+def workload_argv(c, interpreter):
+    argv = [str(interpreter), "-B", c["controller"]["path"], "execute",
+            "--plan", c["scenario"]["path"], "--attempt-ledger", c["attempt_ledger"]["path"]]
+    for name, row in c["auxiliary_inputs"].items():
+        argv += ["--" + name.replace("_", "-"), row["path"]]
+    if c["namespace_parent"] is not None:
+        argv += ["--parent-netns", c["namespace_parent"]]
+        argv = [c["namespace_launcher"]["path"], "--user", "--map-root-user", "--keep-caps", "--net", *argv]
+    return argv
+
+
+def captured(S, run, verified, validators):
+    need(type(verified) is dict and verified.get("status") == "PASS"
+         and verified.get("validators") == validators
+         and type(verified.get("height")) is int and 1 <= verified["height"] <= 4096
+         and type(verified.get("verified")) is dict, "NATIVE_CAPTURE_REQUIRED")
+    evidence = verified.get("evidence")
+    need(type(evidence) is str and not Path(evidence).is_absolute()
+         and ".." not in Path(evidence).parts, "NATIVE_CAPTURE_PATH")
+    root = run / evidence
+    need(root.resolve(strict=True) == root and root.is_relative_to(run / "evidence"),
+         "NATIVE_CAPTURE_SCOPE")
+    need(S.read_json(root / "result.json", mode=0o600)[0] == verified, "NATIVE_CAPTURE_RESULT_BINDING")
+    return root
+
+
+def census(c, S, module, scenario, native, run, verified):
+    output = Path(c["controller_output_directory"])
+    if c["recipe"] == "healthy_b1":
+        ids = {}
+        root = run.path / verified["evidence"] / "v000"
+        for height in range(1, verified["height"] + 1):
+            envelope = module.read(root / f"block-{height}.json", 48*1024**2)
+            block = envelope.get("result", envelope)
+            for encoded in block["block"]["data"].get("txs") or []:
+                tx = module.k.native_entry_id(base64.b64decode(encoded, validate=True))
+                need(tx not in ids, "NATIVE_DUPLICATE_EFFECT")
+                ids[tx] = height
+        observed = [(cell, module.read(output / cell["id"] / "private-observations.json", 128*1024**2))
+                    for cell in module.cells()]
+        got, _ = module.monetary_census(scenario, observed, verified, ids,
+                                       module.read(run.path / "generated-public.json"))
+        original = native["monetary_census"]
+        need(all(original.get(k) == v for k, v in got.items()), "NATIVE_CENSUS_DISAGREEMENT")
+        need(got["unique_effects"] == 1129 and got["unknown_monetary_outcomes"] == 0,
+             "NATIVE_HEALTHY_POPULATION")
+        aggregate = S.read_json(output / "aggregate.json", mode=0o600)[0]
+        need(aggregate == module.export_result(native), "NATIVE_EXPORT_DISAGREEMENT")
+        for name, field in (("signed-input-closure.json", "signed_input_closure_sha256"),
+                            ("census-inputs-sha256.json", "census_inputs_sha256")):
+            need(S.observe(output / name)[0] == original[field], "NATIVE_CENSUS_CLOSURE_BINDING")
+            closure = S.read_json(output / name, mode=0o600)[0]
+            need(closure.get("status") == "PASS" and closure.get("before_after_equal") is True,
+                 "NATIVE_CENSUS_CLOSURE_REQUIRED")
+            for relative, digest in closure["input_files_sha256"].items():
+                p = run.path / relative
+                need(p.resolve(strict=True) == p and p.is_relative_to(run.path), "NATIVE_CLOSURE_SCOPE")
+                S.observe(p, digest, bound=1024**3)
+        return got
+    if c["recipe"] == "t13_additional":
+        before = native["before_signed_replay"]
+        closures = [S.read_json(output / "logs" / (label + "-closed-inputs.json"), mode=0o600)[0]
+                    for label in ("before-four-signed-replays", "after-four-signed-replays")]
+        prefix = module.authenticated_retained_prefix(run, before, verified, *closures)
+        need(prefix == native["authenticated_retained_prefix"], "NATIVE_PREFIX_DISAGREEMENT")
+        got = module.episode_census(run, before, verified, native["episodes"])
+        need(got == native["independent_native_census"], "NATIVE_CENSUS_DISAGREEMENT")
+        closure = S.read_json(output / "phase-input-closure.json", mode=0o600)[0]
+        need(closure.get("manifest_sha256") == run.manifest_hash
+             and closure.get("scenario_sha256") == c["scenario"]["sha256"]
+             and closure.get("consumer_plans") == scenario["consumer_plans"], "NATIVE_PHASE_CLOSURE_BINDING")
+        for relative, digest in closure["files_sha256"].items():
+            p = run.path / relative
+            need(p.resolve(strict=True) == p and p.is_relative_to(run.path), "NATIVE_CLOSURE_SCOPE")
+            S.observe(p, digest, bound=1024**3)
+        return got
+    handoff = native.get("finalization_handoff")
+    need(type(handoff) is dict, "NATIVE_CENSUS_HANDOFF_REQUIRED")
+    def evidence(name):
+        row = handoff[name]
+        p = check_pin(S, row)
+        need(p.is_relative_to(run.path / "evidence"), "NATIVE_HANDOFF_SCOPE")
+        return S.read_json(p, mode=0o600)[0]
+    if c["recipe"] == "recovery_b1":
+        got = module.signed_census(run, verified, evidence("wallet"), handoff["seal_id_hex"],
+                                   evidence("context"), evidence("selection"), scenario["funded_atomic"])
+    else:
+        arguments = [run, native["before_signed_replay"], verified, evidence("wallet"),
+                     evidence("context_before"), evidence("context_after"), evidence("boundary")]
+        if c["recipe"] == "child_submit_loss":
+            arguments.append(evidence("selection"))
+        got = module.census(*arguments)
+    need(got == native["monetary_census"], "NATIVE_CENSUS_DISAGREEMENT")
+    return got
+
+
+def offline_replay(S, argv, env, logs, seconds, expected, summary_path):
+    result = S.supervise(argv, env, ROOT, logs, seconds, 2, publication_seconds=.5)
+    need(result["failure"] is None and result["exit_code"] == 0
+         and result["resources_closed"] is True and result["cleanup"]["remaining_owned"] == 0
+         and result["cleanup"]["census_complete"] is True, "NATIVE_OFFLINE_REPLAY_FAILED")
+    def pairs(rows):
+        value = {}
+        for k, v in rows:
+            need(k not in value, "NATIVE_REPLAY_DUPLICATE")
+            value[k] = v
+        return value
+    actual = json.loads(result["stdout"], object_pairs_hook=pairs,
+        parse_constant=lambda _: (_ for _ in ()).throw(Refused("NATIVE_REPLAY_NONFINITE")))
+    S.publish(summary_path, actual)
+    need(S.read_json(summary_path, mode=0o600)[0] == expected, "NATIVE_OFFLINE_REPLAY_DISAGREEMENT")
+
+
+def process_fixture(c, S, output):
+    """Exercise the real reserved finalizer with an explicitly nonnative oracle."""
+    need(c.get("profile") == "CEC-IRONWOOD-V3" and c.get("validators") == 0
+         and str(output) == c["output_directory"], "FIXTURE_CONFIGURATION")
+    for row in c["fixture_pins"]:
+        check_pin(S, row)
+    need(output.is_dir() and not (output / "result.json").exists(), "FIXTURE_FINALIZATION_ONCE")
+    # A fixture workload supplies only a synthetic captured effect count.
+    workload = S.read_json(output / "workload.json", mode=0o600)[0]
+    logs = output / "actual-adapter-replay"
+    logs.mkdir(mode=0o700)
+    argv = c["fixture_argv"]
+    need(type(argv) is list and len(argv) == 5 and argv[1] == "-B"
+         and argv[3:] == ["replay", c["mode"]]
+         and argv[2] == c["fixture_pins"][0]["path"], "FIXTURE_REPLAY_COMMAND")
+    offline_replay(S, argv, dict(os.environ), logs, .4,
+                   {"kind": "PROCESS_FIXTURE", "complete": 1}, output / "adapter-summary.json")
+    need(workload == {"status": "PASS", "planned": 1, "complete": 1}, "FIXTURE_ACCOUNTING")
+    result = dict(schema="cec-llwr-process-fixture-result-v1", status="PASS", context=c["context"],
+        cleanup="STOPPED_REAPED", workload_status="PASS", export_status="PASS",
+        signed_replay=dict(status="PASS", kind="PROCESS_FIXTURE", validators=0),
+        monetary_census=dict(status="PASS", planned=1, complete=1, failed=0, unknown=0, undispatched=0))
+    S.publish(output / "result.json", result)
+    return 0
+
+
+def finalize(config_path, output):
+    S = load(ROOT / "scripts/cec-llwr-owned-supervisor.py", "llwr_finalizer_supervisor")
+    preliminary = S.read_json(config_path, mode=0o600)[0]
+    if preliminary.get("schema") == "cec-llwr-finalizer-process-fixture-config-v1":
+        return process_fixture(preliminary, S, local(str(output)))
+    c = configuration(config_path, S)
+    output = local(str(output))
+    need(not output.exists(), "NATIVE_FINALIZATION_ONCE")
+    output.mkdir(mode=0o700)
+    started = time.monotonic()
+    deadline = started + c["replay_seconds"]
+    run = Path(c["run_directory"])
+    native_path = Path(c["controller_output_directory"]) / "result.json"
+    native, native_hash = S.read_json(native_path, mode=0o600)
+    _, schema, status, validators = RECIPES[c["recipe"]]
+    need(native.get("schema") == schema and native.get("status") in (status, "FAIL", "RUNNING")
+         and native.get("attempt_id") == c["context"],
+         "NATIVE_CONTROLLER_RESULT_REQUIRED")
+    positive = native.get("status") == status and native.get("cleanup") == "STOPPED_REAPED" and not any(
+        native.get(k) for k in ("failure_code", "census_failure_code", "cleanup_details",
+                               "cleanup_failure_codes", "cleanup_failure_stages"))
+    scenario = S.read_json(Path(c["scenario"]["path"]), mode=0o600)[0]
+    need(native.get("manifest_sha256") == S.observe(run / "manifest.json")[0]
+         and native.get("plan_sha256", native.get("scenario_sha256")) == c["scenario"]["sha256"],
+         "NATIVE_CONTROLLER_INPUT_BINDING")
+    verified = native.get("signed_replay", native.get("after_signed_replay"))
+    # Healthy public summary omits the captured evidence path. Use the exact
+    # complete summary its controller publishes, and bind the shared fields.
+    if c["recipe"] == "healthy_b1":
+        full = S.read_json(Path(c["controller_output_directory"]) / "signed-replay.json", mode=0o600)[0]
+        if verified is not None:
+            need(type(verified) is dict and all(full.get(k) == v for k, v in verified.items()),
+                 "NATIVE_CAPTURE_SUMMARY_BINDING")
+        else:
+            positive = False
+        verified = full
+    captures = [] if verified is None else [verified]
+    if "before_signed_replay" in native:
+        captures.insert(0, native["before_signed_replay"])
+    need(captures, "NATIVE_CAPTURE_REQUIRED")
+    manifest = S.read_json(run / "manifest.json", mode=0o600)[0]
+    paths = {run / name for name in ("manifest.json", "RUN-SENTINEL.json", "engine-genesis.json",
+             "generated-public.json", "network-descriptor.json", "app-state.json", "profile/crypto-profile.json",
+             "profile/crypto-lock.json", "profile/verification-key.bin", "profile/Cargo.lock")}
+    paths.add(native_path)
+    for index, capture in enumerate(captures):
+        root = captured(S, run, capture, validators)
+        paths.add(root / "result.json")
+        for operator in manifest["validators"]:
+            name = operator["operator_id"]
+            need(type(name) is str and re.fullmatch(r"v[0-9]{3}", name), "NATIVE_OPERATOR_ID")
+            for height in range(1, capture["height"] + 1):
+                paths.update(root / name / f"{kind}-{height}.json" for kind in ("block", "commit"))
+    need(len(paths) <= 147540, "NATIVE_CAPTURE_FILE_BOUND")
+    before = {str(p): S.observe(p, bound=64*1024**2)[0] for p in paths}
+    need(sum(p.stat().st_size for p in paths) <= 18*1024**3, "NATIVE_CAPTURE_BYTE_BOUND")
+    env = {k: v for k, v in os.environ.items() if k in {"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR"}}
+    env.update(CEC_ARTIFACT_STORE=str(ROOT / ".local/artifact-store"), RAYON_NUM_THREADS="2", GOMAXPROCS="1")
+    for index, capture in enumerate(captures):
+        root = run / capture["evidence"]
+        for operator in manifest["validators"]:
+            name = operator["operator_id"]
+            logs = output / f"replay-{index}-{name}"
+            logs.mkdir(mode=0o700)
+            seconds = min(300, deadline - time.monotonic() - 3)
+            need(seconds > 0, "NATIVE_REPLAY_DEADLINE")
+            offline_replay(S, [c["immutable_roles"]["generator"]["path"], "__replay", str(run),
+                str(root / name), str(capture["height"])], env, logs, seconds, capture["verified"],
+                output / f"summary-{index}-{name}.json")
+    replay = dict(status="PASS", kind="ACTUAL_SIGNED_OFFLINE", validators=validators,
+                  height=captures[-1]["height"], before_after_equal=True, captures=len(captures),
+                  final_capture_present=verified is not None,
+                  capture_roles=(["before"] if "before_signed_replay" in native else [])
+                                + (["final"] if verified is not None else []))
+    need(before == {str(p): S.observe(p, bound=64*1024**2)[0] for p in paths}, "NATIVE_CAPTURE_CHANGED")
+    S.publish(output / "signed-replay-complete.json", replay)
+    need(verified is not None, "NATIVE_FINAL_CAPTURE_REQUIRED")
+    module = load(Path(c["controller"]["path"]), "llwr_complete_native_controller")
+    monetary = census(c, S, module, scenario, native,
+                     SimpleNamespace(path=run, manifest=manifest, manifest_hash=S.observe(run / "manifest.json")[0]), verified)
+    need(monetary.get("status") == "PASS", "NATIVE_ACCOUNTING_REQUIRED")
+    need(before == {str(p): S.observe(p, bound=64*1024**2)[0] for p in paths}, "NATIVE_CAPTURE_CHANGED")
+    configuration(config_path, S)
+    need(time.monotonic() < deadline, "NATIVE_FINALIZATION_DEADLINE")
+    result = dict(schema="cec-llwr-complete-native-result-v1", status="PASS" if positive else "FAIL",
+        context=c["context"], recipe=c["recipe"],
+        run_id=c["run_id"], native_result_sha256=native_hash, cleanup="STOPPED_REAPED", cleanup_errors=[],
+        controller_status="PASS" if positive else "FAIL", source_closure="MATCH", export_status="PASS",
+        signed_replay=replay,
+        monetary_census=monetary)
+    S.publish(output / "result.json", result)
+    return 0 if positive else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("finalize",))
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--output-dir", required=True, type=Path)
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        return finalize(args.config, args.output_dir)
+    except BaseException as error:
+        # Original failed/partial controller evidence is retained. A safe
+        # disposition records whatever real replay completed; absent accounting
+        # remains UNKNOWN, never inferred from zero exits or unsigned hints.
+        try:
+            trusted = [Refused]
+            for name in ("llwr_finalizer_supervisor", "llwr_complete_native_controller"):
+                module = sys.modules.get(name)
+                for owner in (module, getattr(module, "C", None)):
+                    for typename in ("Refused", "DeadlineExpired"):
+                        kind = getattr(owner, typename, None)
+                        if isinstance(kind, type):
+                            trusted.append(kind)
+            code = str(error) if isinstance(error, tuple(trusted)) else "NATIVE_FINALIZATION_REFUSED"
+            if re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", code) is None:
+                code = "NATIVE_FINALIZATION_REFUSED"
+            S = load(ROOT / "scripts/cec-llwr-owned-supervisor.py", "llwr_failed_finalizer_supervisor")
+            output = local(str(args.output_dir))
+            if output.is_dir() and not (output / "result.json").exists():
+                replay = {"status": "UNKNOWN"}
+                marker = output / "signed-replay-complete.json"
+                if marker.is_file():
+                    replay = S.read_json(marker, mode=0o600)[0]
+                preliminary = S.read_json(args.config, mode=0o600)[0]
+                fixture = preliminary.get("schema") == "cec-llwr-finalizer-process-fixture-config-v1"
+                schema = "cec-llwr-process-fixture-result-v1" if fixture else "cec-llwr-complete-native-result-v1"
+                S.publish(output / "result.json", dict(schema=schema,
+                    status="FAIL", failure_code=code, cleanup="UNKNOWN",
+                    signed_replay=replay, monetary_census={"status": "UNKNOWN"}, export_status="UNKNOWN"))
+        except BaseException:
+            pass
+        print("NATIVE_FINALIZATION_REFUSED", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

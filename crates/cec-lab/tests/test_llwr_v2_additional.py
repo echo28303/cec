@@ -95,7 +95,7 @@ class NativeDataProjection(unittest.TestCase):
 
 class LedgerAndCleanup(unittest.TestCase):
     def test_reviewed_lifecycle_import_matches_current_helper(self):
-        self.assertEqual(T.COMMON_SHA,"5d5d5d3b33bc4fafd6825d13ccca5af0de70183656be4796d8dde2c105769903")
+        self.assertEqual(T.COMMON_SHA,"c5118c9ae43ed26574f1ce2377ea3ef6b6e51199fde2809fa0766de7104d8e37")
         self.assertEqual(T.COMMON_SHA,T.C.digest(T.COMMON))
     def test_complete_inventory_binds_shared_fixture_trust_support(self):
         name="crates/cec-wallet/examples/llwr_fixture_support/trust_inputs.rs"

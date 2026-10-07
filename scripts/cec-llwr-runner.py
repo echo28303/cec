@@ -24,6 +24,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 SUPERVISOR = ROOT / "scripts/cec-llwr-owned-supervisor.py"
+FINALIZER = ROOT / "scripts/cec-llwr-native-finalizer.py"
 SCHEMA = "cec-llwr-native-watchdog-plan-v2"
 MAX_JSON = 4 * 1024 * 1024
 
@@ -68,15 +69,17 @@ def pin(S, row):
          and type(row["path"]) is str and type(row["sha256"]) is str
          and re.fullmatch(r"[0-9a-f]{64}", row["sha256"]), "PIN_SCHEMA")
     path = Path(row["path"])
-    if path == Path(sys.executable).resolve() and path.parent == Path("/usr/bin"):
-        # A distribution Python is root-owned, unlike CEC artifact objects.
+    if ((path == Path(sys.executable).resolve() and path.parent == Path("/usr/bin"))
+            or path == Path("/usr/bin/unshare")):
+        # Distribution Python and unshare are root-owned, unlike CEC objects.
         # Verify that explicit system role in place; never copy the binary to
         # evade the immutable store's owner requirement.
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         with os.fdopen(fd, "rb") as stream:
             before = os.fstat(stream.fileno())
             need(stat.S_ISREG(before.st_mode) and before.st_uid == 0
-                 and before.st_mode & 0o022 == 0 and before.st_size <= 1024 ** 3,
+                 and before.st_mode & 0o022 == 0 and before.st_mode & 0o111 != 0
+                 and before.st_size <= 1024 ** 3,
                  "SYSTEM_INTERPRETER_METADATA")
             data = stream.read(before.st_size + 1)
             need(len(data) == before.st_size and S.signature(before)
@@ -127,6 +130,7 @@ def validate(plan, S, *, executing=False):
     need(result_path == output / "consumer/result.json" and not result_path.exists()
          and not result_path.is_symlink(), "RESULT_OUTPUT_PATH")
     pairs = {"cec-llwr-process-fixture-result-v1": "PASS",
+             "cec-llwr-complete-native-result-v1": "PASS",
              "cec-llwr-b1-runtime-recovery-result-v1": "CANDIDATE_RUNTIME_RECOVERY_OBSERVED",
              "cec-llwr-runtime-healthy-result-v1": "PASS"}
     need(result.get("schema") in pairs and result.get("status") == pairs[result["schema"]],
@@ -153,8 +157,9 @@ def validate(plan, S, *, executing=False):
         need(type(argv) is list and 1 <= len(argv) <= 128
              and all(type(x) is str and 0 < len(x) <= 4096 and "\0" not in x for x in argv)
              and sum(map(len, argv)) <= 65536, "COMMAND_BOUND")
-        need(len(argv) >= 4 and argv[:3] == [str(roles["interpreter"]), "-B", str(roles[role])],
-             "COMMAND_ARTIFACT_ROLE")
+        if value["attempt_kind"] == "component_fixture" or role == "finalizer":
+            need(len(argv) >= 4 and argv[:3] == [str(roles["interpreter"]), "-B", str(roles[role])],
+                 "COMMAND_ARTIFACT_ROLE")
     if value["attempt_kind"] == "component_fixture":
         need(value["run_directory"] is None and value["run_id"] is None
              and result["schema"] == "cec-llwr-process-fixture-result-v1"
@@ -162,20 +167,46 @@ def validate(plan, S, *, executing=False):
              "COMPONENT_SCOPE")
         configuration = document(S, config)
         need(type(configuration) is dict
-             and configuration.get("schema") == "cec-llwr-process-fixture-config-v1"
+             and configuration.get("schema") in ("cec-llwr-process-fixture-config-v1",
+                    "cec-llwr-finalizer-process-fixture-config-v1")
              and configuration.get("profile") == "CEC-IRONWOOD-V3"
              and configuration.get("validators") == 0
              and configuration.get("output_directory") == str(output / "consumer")
              and configuration.get("context") == value["id"], "CONFIGURATION_COMPATIBILITY")
+        if configuration["schema"] == "cec-llwr-finalizer-process-fixture-config-v1":
+            need(roles["finalizer"] == FINALIZER, "FIXTURE_FINALIZER_ROLE")
+            for row in configuration["fixture_pins"]:
+                need(row in value["pins"], "FIXTURE_REPLAY_PIN_REQUIRED")
+                pin(S, row)
         for key, command in (("argv", "workload"), ("finalization_argv", "finalize")):
             need(value[key][3:] == [command, "--config", str(config),
                                     "--output-dir", str(output / "consumer")],
                  "COMMAND_SCHEMA")
     else:
-        # Existing LLWR controllers have independent, state-free preflight
-        # entrypoints. A new split-phase recipe must be qualified before native
-        # execution; this component successor does not invent that recipe.
-        raise Refused("NATIVE_SPLIT_RECIPE_NOT_QUALIFIED")
+        need(value["command_schema"] == "cec-llwr-complete-native-command-v1",
+             "NATIVE_SPLIT_RECIPE_NOT_QUALIFIED")
+        need(result["schema"] == "cec-llwr-complete-native-result-v1", "NATIVE_FINALIZER_ROLE")
+        spec = importlib.util.spec_from_file_location("llwr_native_finalizer", FINALIZER)
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        configuration = adapter.configuration(config, S)
+        need(roles["finalizer"] == Path(configuration["immutable_roles"]["finalizer"]["path"])
+             and rows["finalizer"]["sha256"] == S.observe(FINALIZER)[0], "NATIVE_FINALIZER_ROLE")
+        need(rows["workload"] == configuration["controller"], "NATIVE_WORKLOAD_ROLE")
+        need(value["run_directory"] == configuration["run_directory"]
+             and value["run_id"] == configuration["run_id"]
+             and value["id"] == configuration["context"], "NATIVE_RUN_BINDING")
+        need(value["argv"] == adapter.workload_argv(configuration, roles["interpreter"])
+             and value["finalization_argv"] == [str(roles["interpreter"]), "-B", str(roles["finalizer"]),
+                 "finalize", "--config", str(config), "--output-dir", str(output / "consumer")],
+             "NATIVE_COMMAND_SCHEMA")
+        required_pins = adapter.configuration_pins(configuration)
+        need(all(row in value["pins"] for row in required_pins), "NATIVE_CLOSURE_PINS")
+        # Self-namespacing controllers also launch this exact system executable.
+        # It remains a verified role even when there is no outer namespace argv.
+        need(Path("/usr/bin/unshare") in paths, "NATIVE_NAMESPACE_EXECUTABLE_PIN")
+        need(value["finalization_seconds"] >= configuration["replay_seconds"],
+             "NATIVE_REPLAY_RESERVE")
     return value
 
 
@@ -205,6 +236,48 @@ def result_contract(S, value):
              and census["unknown"] == 0 and census["undispatched"] == 0,
              "CONTRADICTORY_SUCCESS")
         need(result.get("export_status") == "PASS", "EXPORT_REQUIRED")
+    else:
+        configuration = document(S, Path(value["configuration"]["path"]))
+        need(result.get("context") == value["id"] and result.get("run_id") == value["run_id"]
+             and replay.get("kind") == "ACTUAL_SIGNED_OFFLINE"
+             and type(replay.get("validators")) is int
+             and replay["validators"] == configuration["expected_validators"]
+             and result.get("recipe") == configuration["recipe"]
+             and replay.get("before_after_equal") is True
+             and replay.get("final_capture_present") is True
+             and type(replay.get("capture_roles")) is list and "final" in replay["capture_roles"]
+             and type(replay.get("height")) is int and 1 <= replay["height"] <= 4096,
+             "NATIVE_RESULT_CONTEXT")
+        need(result.get("export_status") == "PASS"
+             and result.get("controller_status") == "PASS"
+             and result.get("cleanup_errors") == []
+             and result.get("source_closure") == "MATCH", "NATIVE_FINAL_EVIDENCE")
+        need(type(result.get("native_result_sha256")) is str
+             and re.fullmatch(r"[0-9a-f]{64}", result["native_result_sha256"]),
+             "NATIVE_RESULT_BINDING")
+        recipe = result["recipe"]
+        if recipe == "healthy_b1":
+            need(census.get("unique_effects") == census.get("expected_full_effects") == 1129
+                 and census.get("planned_partitions") == dict(measured=1122, warmup=5, pilot=2)
+                 and census.get("unknown_monetary_outcomes") == 0, "NATIVE_ACCOUNTING_POPULATION")
+        elif recipe == "recovery_b1":
+            need(census.get("actual_unique_monetary_effects") == 2 and census.get("fees_atomic") == "2"
+                 and census.get("four_signed_replays") is True, "NATIVE_ACCOUNTING_POPULATION")
+        elif recipe == "t13_additional":
+            need(census.get("planned_episodes") == census.get("completed_episodes") == 3
+                 and census.get("monetary_effects") == 9 and census.get("fees_atomic") == "9"
+                 and census.get("forbidden_effects") == 0, "NATIVE_ACCOUNTING_POPULATION")
+        elif recipe == "submit_loss":
+            need(census.get("new_effects") == 2 and census.get("new_fees_atomic") == "2"
+                 and census.get("recovery_children") == 0
+                 and census.get("retained_signed_prefix") is True, "NATIVE_ACCOUNTING_POPULATION")
+        elif recipe == "child_submit_loss":
+            need(census.get("new_effects") == 2 and census.get("new_fees_atomic") == "2"
+                 and census.get("child_unique_effects") == 1
+                 and census.get("original_held_not_committed") is True
+                 and census.get("retained_signed_prefix") is True, "NATIVE_ACCOUNTING_POPULATION")
+        else:
+            raise Refused("NATIVE_RESULT_RECIPE")
     return result
 
 
@@ -265,6 +338,8 @@ def execute(plan):
         for name, command, seconds in (("workload", value["argv"], value["workload_seconds"]),
                                       ("finalization", value["finalization_argv"], value["finalization_seconds"])):
             phase = name.upper() + "_TIMEOUT"
+            if name == "workload" and value["attempt_kind"] != "component_fixture":
+                receipt.update(native_controller_invoked=True, native_started=None)
             # Workload receives no access to the finalization reserve. Failed
             # workload cleanup may proceed to final accounting only if all owned
             # children are known reaped and resources really closed.
@@ -313,6 +388,8 @@ def execute(plan):
         receipt["required_result"] = "POSITIVE_OBSERVED"
         receipt["required_result_sha256"] = S.observe(Path(value["required_result"]["path"]))[0]
         receipt["observed_result_status"] = observed["status"]
+        if value["attempt_kind"] != "component_fixture":
+            receipt["native_started"] = True
         for row in [*value["pins"], *value["helper_pins"].values()]:
             pin(S, row)
         need(S.observe(Path(plan))[0] == receipt["plan_sha256"], "PLAN_CHANGED")

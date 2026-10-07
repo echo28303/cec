@@ -25,11 +25,13 @@ import threading
 import time
 import importlib.util
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().parents[1]))).resolve(strict=True)
 M6 = ROOT / "scripts/cec-llwr-recovery-candidate.py"
-M6_SHA = "5d5d5d3b33bc4fafd6825d13ccca5af0de70183656be4796d8dde2c105769903"
+M6_SHA = "c5118c9ae43ed26574f1ce2377ea3ef6b6e51199fde2809fa0766de7104d8e37"
 DRIVER = ROOT / "crates/cec-wallet/examples/llwr_submit_loss.rs"
-WHOLE, CLEANUP, MAX_REQUEST, MAX_RESPONSE = 7200, 150, 65536, 64 * 1024**2
+WHOLE, CLEANUP, MAX_REQUEST, MAX_RESPONSE = 10800, 150, 65536, 64 * 1024**2
+FINAL_REPLAY, FINAL_ORACLES, PUBLICATION = 1800, 600, 30
+WORKLOAD = WHOLE - FINAL_REPLAY - FINAL_ORACLES - CLEANUP - PUBLICATION
 SCHEMA = "cec-llwr-submit-loss-scenario-v1"
 
 # Import reviewed private resource/path/lifecycle helpers, never their M6 run.
@@ -77,6 +79,7 @@ def declaration(args):
             authenticated_rust_pid_start_executable_group=True,unchanged_request_body=True,
             private_command_inspection_schema="cec-wallet-command-inspection-v1"),
         deadlines=dict(whole_seconds=WHOLE,cleanup_seconds=CLEANUP,epoch_seconds=1800,
+            workload_seconds=WORKLOAD,final_oracles_seconds=FINAL_ORACLES,publication_seconds=PUBLICATION,
                        independent_replay_seconds=1800,proxy_transaction_seconds=5),
         resources=dict(proof_threads=2,go_workers=1,proxy_workers=4,proxy_queue=4),
         signed_census="Four independent signed full Ledger replays before and after, exact retained prefix and two unique new ordinary effects/fees.",
@@ -117,7 +120,8 @@ def preflight(args,driver=False,inner=False):
         and value["boundaries"]==dict(actual_node_submit_reply_required=True,node_response_bytes_forwarded_before_kill=0,
             authenticated_rust_pid_start_executable_group=True,unchanged_request_body=True,
             private_command_inspection_schema="cec-wallet-command-inspection-v1"),"EXACT_T06_POPULATION_AND_BOUNDARY")
-    need(value["deadlines"]==dict(whole_seconds=WHOLE,cleanup_seconds=CLEANUP,epoch_seconds=1800,independent_replay_seconds=1800,proxy_transaction_seconds=5)
+    need(value["deadlines"]==dict(whole_seconds=WHOLE,cleanup_seconds=CLEANUP,epoch_seconds=1800,independent_replay_seconds=1800,proxy_transaction_seconds=5,
+        workload_seconds=WORKLOAD,final_oracles_seconds=FINAL_ORACLES,publication_seconds=PUBLICATION)
          and value["resources"]==dict(proof_threads=2,go_workers=1,proxy_workers=4,proxy_queue=4),"T06_RESOURCE_SCOPE_CHANGED")
     ledger_check(value,document(args.attempt_ledger),C.digest(args.plan),C.digest(args.driver_plan) if driver else None,inner)
     artifacts=R.load(ROOT/"scripts/cec_artifacts.py","llwr_submit_loss_artifacts");store=artifacts.Store(C.STORE)
@@ -453,7 +457,8 @@ def execute(args):
         runtime_build=value["runtime_build"],candidate_build=value["candidate_build"],fault_build=value["fault_build"],
         deadlines=value["deadlines"],resources=value["resources"],planned=value["scope"],host=C.host_preflight(),
         clocks="CLOCK_MONOTONIC controller and per-epoch Rust Instant are distinct origins; no cross-origin subtraction.",commands=[],cleanup="PENDING")
-    started=time.monotonic();cutoff=started+WHOLE
+    started=time.monotonic();workload_cutoff=started+WORKLOAD
+    final_cutoff=started+WHOLE-CLEANUP-PUBLICATION;cutoff=workload_cutoff
     def remaining(seconds):
         left=cutoff-time.monotonic();need(left>0,"T06_WHOLE_DEADLINE_UNKNOWN");return min(seconds,left)
     def interrupted(_number,_frame):raise C.Refused("T06_OWNER_SUPERVISOR_INTERRUPTED")
@@ -511,7 +516,8 @@ def execute(args):
         native_proxy=module.ProxyNetwork(run.manifest["native_peer_proxies"])
         run.attach_native_peer_proxies({key:value.fileno() for key,value in native_proxy.listeners.items()})
         need(run.start()["ready"],"RETAINED_FOUR_ORIGINAL_NATIVE_VALIDATORS_READY")
-        before=verify("before-four-signed-replays");context_before=context(before,"before-native-context")
+        before=verify("before-four-signed-replays");result["before_signed_replay"]=before
+        context_before=context(before,"before-native-context")
         submit_proxy=SubmitProxy(value["proxy_address"],run.manifest["validators"][0]["api_address"],output,kill_runtime)
         first=start(0);wait_file("ready-0.json",first)
         held=wait_file("held.json",first);ready=wait_file("submit-ready.json",first)
@@ -529,7 +535,9 @@ def execute(args):
         retention=wait_file("retention-verified.json",second)
         wallet=wait_file("wallet-complete.json",second);second.wait(timeout=150)
         need(second.returncode==0 and (output/"final-offline-inspection.json").is_file(),"ACTUAL_FINAL_RUNTIME_INSPECTION_REQUIRED")
-        after=verify("after-four-signed-replays");context_after=context(after,"after-native-context")
+        cutoff=final_cutoff
+        after=verify("after-four-signed-replays");result["after_signed_replay"]=after
+        context_after=context(after,"after-native-context")
         need(submit_proxy.failure is None and submit_proxy.faulted.is_set(),"EXACT_NATIVE_SUBMIT_FAULT_NOT_QUALIFIED")
         with submit_proxy.lock:attempts=list(submit_proxy.events)
         need(attempts and all(item["tx_id_hex"]==held["original_tx_id_hex"] and item["request_sha256"]==attempts[0]["request_sha256"] for item in attempts),"ORIGINAL_BYTES_ONLY_NETWORK_RETRIES")
@@ -539,10 +547,24 @@ def execute(args):
             same_byte_retry_observed=len(attempts)>1,all_submit_attempts_exact_original_bytes=True,
             expected_crash_transport_losses=submit_proxy.expected_crash_transport_losses,
             no_new_initializer=True,no_controller_wallet_decisions=True)
+        def evidence_pin(path):return dict(path=str(path),sha256=C.digest(path))
+        result["finalization_handoff"]=dict(wallet=evidence_pin(output/"wallet-complete.json"),
+            context_before=evidence_pin(context_output/"before-native-context.json"),
+            context_after=evidence_pin(context_output/"after-native-context.json"),
+            boundary=evidence_pin(output/"boundary.json"))
         atomic_new(output/"private-submit-attempts.json",attempts)
     except BaseException as error:
         result.update(status="FAIL",failure_code=str(error) if isinstance(error,C.Refused) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}",str(error)) else "T06_INFRASTRUCTURE_OR_EVIDENCE_FAILURE",
                       monetary_outcome="UNKNOWN_UNLESS_ACTUAL_SIGNED_CENSUS_PRESENT")
+        try:
+            cutoff=final_cutoff
+            for _,service,_ in services:C.stop_group(service,10)
+            need(run.start()["ready"],"T06_FAILURE_FINAL_REJOIN_NOT_READY")
+            result["after_signed_replay"]=verify("failure-final-four-signed-replays")
+            result["monetary_census"]=None
+            result["monetary_census_reason"]="WORKLOAD_FAILED_EXACT_WALLET_OUTCOME_UNAVAILABLE"
+        except BaseException:
+            result["finalization_failure_code"]="T06_FAILURE_FINAL_SIGNED_REPLAY_UNAVAILABLE"
     finally:
         signal.alarm(CLEANUP);failures=[]
         def cleanup(stage,function,*arguments):

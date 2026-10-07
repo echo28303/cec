@@ -4,7 +4,7 @@
 Root must precharge one continuation before execute. No initializer, __fork,
 wallet copies, certificates, recovery construction, Resolve or wallet authority.
 Three exact genuine Rust consumers independently verify all returned evidence.
-Root supplies the external whole-run7200/cleanup150 owned-group watchdog.
+Root supplies the external whole-run14400/cleanup150 owned watchdog.
 """
 from __future__ import annotations
 import argparse
@@ -21,9 +21,9 @@ import subprocess
 import sys
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().parents[1]))).resolve(strict=True)
 COMMON = ROOT / "scripts/cec-llwr-recovery-candidate.py"
-COMMON_SHA = "5d5d5d3b33bc4fafd6825d13ccca5af0de70183656be4796d8dde2c105769903"
+COMMON_SHA = "c5118c9ae43ed26574f1ce2377ea3ef6b6e51199fde2809fa0766de7104d8e37"
 with COMMON.open("rb") as stream:
     if hashlib.file_digest(stream, "sha256").hexdigest() != COMMON_SHA:
         raise SystemExit("T13_REVIEWED_LIFECYCLE_HELPER_CHANGED")
@@ -31,7 +31,9 @@ spec = importlib.util.spec_from_file_location("llwr_t13_common", COMMON)
 R = importlib.util.module_from_spec(spec); sys.modules[spec.name] = R; spec.loader.exec_module(R)
 C = R.C; need = C.need; atomic_new = R.atomic_new
 need(C.ROOT == ROOT, "T13_CANONICAL_CHECKOUT_REQUIRED")
-WHOLE, CLEANUP, PHASE, FRAME, MAX_SEQUENCE = 7200, 150, 1800, 1048576, 16
+WHOLE, CLEANUP, PHASE, FRAME, MAX_SEQUENCE = 14400, 150, 1800, 1048576, 16
+FINALIZATION, PUBLICATION = 3540, 30
+WORKLOAD = WHOLE - FINALIZATION - CLEANUP - PUBLICATION
 MAX_TEST_IMAGE_BYTES = 1024**3
 ROLES = ("hidden", "continuation", "extension")
 ACTIONS = {"hold_checkpoint_quorum", "deliver_reserve", "deliver_publish", "heal_to_committed_seal_then_hold", "heal_checkpoint_quorum"}
@@ -138,7 +140,8 @@ def declaration(args):
         consumer_source=str(args.consumer_source), source_sha256=sources(args.consumer_source), controller_sha256=C.digest(__file__),
         manifest_sha256=original.manifest_hash, network_plan_sha256=C.digest(run/"normalized-plan.json"),
         roles=list(ROLES), deadlines=dict(whole_seconds=WHOLE, cleanup_seconds=CLEANUP, phase_seconds=PHASE, action_seconds=300,
-            native_verify_seconds=1800,closed_replay_seconds=1200,native_rejoin_floor_seconds=240,seal_observation_seconds=240,delivery_seconds=90),
+            native_verify_seconds=1800,closed_replay_seconds=1200,native_rejoin_floor_seconds=240,seal_observation_seconds=240,delivery_seconds=90,
+            workload_seconds=WORKLOAD,finalization_seconds=FINALIZATION,publication_seconds=PUBLICATION),
         resources=dict(consumer_rayon_threads=2,consumer_environment_gomaxprocs=1,native_observer_gomaxprocs=2),
         native_manifest_resources=original.manifest["resources"], transport_targets=[1,2,3],
         fault_actions=sorted(ACTIONS), scope="DATA_only_native_fault_and_genuine_ordinary_delivery_Rust_independently_verifies_every_vote_and_CEC_transition",
@@ -162,7 +165,8 @@ def preflight(args, invoked=False):
          and value.get("controller_sha256") == C.digest(__file__) and value.get("source_sha256") == sources(value["consumer_source"])
          and value.get("original_wallets_keys_genesis_signing_state_retained") is True
          and value.get("deadlines") == dict(whole_seconds=WHOLE,cleanup_seconds=CLEANUP,phase_seconds=PHASE,action_seconds=300,
-             native_verify_seconds=1800,closed_replay_seconds=1200,native_rejoin_floor_seconds=240,seal_observation_seconds=240,delivery_seconds=90)
+             native_verify_seconds=1800,closed_replay_seconds=1200,native_rejoin_floor_seconds=240,seal_observation_seconds=240,delivery_seconds=90,
+             workload_seconds=WORKLOAD,finalization_seconds=FINALIZATION,publication_seconds=PUBLICATION)
          and value.get("resources") == dict(consumer_rayon_threads=2,consumer_environment_gomaxprocs=1,native_observer_gomaxprocs=2), "T13_FROZEN_SCENARIO_CHANGED")
     need(len(value["consumer_plans"]) == 3 and len({entry["path"] for entry in value["consumer_plans"]}) == 3, "T13_EXACT_THREE_EPISODES")
     ledger_check(value, document(args.attempt_ledger,4*1024**2), C.digest(args.plan), invoked)
@@ -763,21 +767,23 @@ def execute_inner(args):
         phase="G5",arm="B1",cell="T13",scenario_sha256=value["scenario_sha256"],manifest_sha256=run.manifest_hash,
         native_initialized=False,original_state_retained=True,controller_wallet_decisions=0,roles=list(ROLES),
         commands=[],episodes=[],cleanup="PENDING",independent_native_census="NOT_RUN")
-    bridge=None;services=[];whole_deadline=time.monotonic()+WHOLE
+    bridge=None;services=[];began=time.monotonic()
+    workload_deadline=began+WORKLOAD
+    whole_deadline=began+WHOLE-CLEANUP-PUBLICATION
     def interrupted(_signal,_frame):raise C.Refused("T13_SUPERVISOR_INTERRUPTED_UNKNOWN")
     for number in (signal.SIGTERM,signal.SIGINT,signal.SIGALRM):signal.signal(number,interrupted)
     signal.alarm(WHOLE)
     try:
-        bridge=Bridge(run,lab,fault,store,output,whole_deadline)
+        bridge=Bridge(run,lab,fault,store,output,workload_deadline)
         need(run.start()["ready"],"T13_RETAINED_NATIVE_START")
-        before,before_closure=closed_verify(value,run,runtime,logs,"before-four-signed-replays",result["commands"],whole_deadline)
+        before,before_closure=closed_verify(value,run,runtime,logs,"before-four-signed-replays",result["commands"],workload_deadline)
         result["before_signed_replay"]=before
         for role,entry in zip(ROLES,value["consumer_plans"]):
-            observed=episode(bridge,value,entry,role,image,logs,result["commands"],services,whole_deadline)
+            observed=episode(bridge,value,entry,role,image,logs,result["commands"],services,workload_deadline)
             result["episodes"].append(observed)
             # Transport cleanup before the next independent untouched wallet
             # population, never a retry or a replacement operation.
-            bridge.deadline=min(whole_deadline,time.monotonic()+300);bridge.heal()
+            bridge.deadline=min(workload_deadline,time.monotonic()+300);bridge.heal()
         bridge.deadline=whole_deadline
         need(run.start()["ready"],"T13_ALL_FOUR_ORIGINAL_VALIDATORS_REJOIN")
         target=before["height"]
@@ -799,6 +805,7 @@ def execute_inner(args):
         # API heights above are only availability hints. Actual signed replay
         # below must independently establish this captured target floor.
         verified,after_closure=closed_verify(value,run,runtime,logs,"after-four-signed-replays",result["commands"],whole_deadline)
+        result["signed_replay"]=verified
         need(verified["height"]>=target>=before["height"],"T13_NATIVE_HISTORY_REWIND")
         result["authenticated_retained_prefix"] = authenticated_retained_prefix(
             run, before, verified, before_closure, after_closure, whole_deadline)
@@ -828,6 +835,19 @@ def execute_inner(args):
     except BaseException as error:
         result["status"]="FAIL"
         result["failure_code"]=str(error) if isinstance(error,C.Refused) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}",str(error)) else "T13_INFRASTRUCTURE_OR_EVIDENCE_FAILURE"
+        try:
+            for service,_,_ in services:
+                C.stop_group(service,10)
+            need(bridge is not None,"T13_NO_NATIVE_FINALIZATION_CONTEXT")
+            bridge.deadline=whole_deadline
+            bridge.heal()
+            need(run.start()["ready"],"T13_FAILURE_FINAL_REJOIN_NOT_READY")
+            captured,_=closed_verify(value,run,runtime,logs,"failure-final-four-signed-replays",result["commands"],whole_deadline)
+            result["signed_replay"]=captured
+            result["independent_native_census"]=None
+            result["native_census_reason"]="INCOMPLETE_EPISODES_OR_WALLET_OUTCOMES"
+        except BaseException:
+            result["finalization_failure_code"]="T13_FAILURE_FINAL_SIGNED_REPLAY_UNAVAILABLE"
     finally:
         signal.alarm(CLEANUP)
         result["cleanup_failure_stages"]=owned_cleanup(run,bridge,services)
@@ -847,7 +867,7 @@ def execute(args):
     need(C.ctypes.CDLL(None,use_errno=True).prctl(36,1,0,0,0)==0,"T13_OUTER_SUBREAPER")
     parent=os.stat("/proc/self/ns/net")
     outer=C.directory(Path(value["run_directory"])/"evidence"/(value["attempt_id"]+"-supervisor"))
-    commands=[];child,paths,record=spawn(["unshare","--user","--map-current-user","--keep-caps","--net",sys.executable,"-B",str(Path(__file__).resolve()),"execute","--plan",str(args.plan),"--attempt-ledger",str(args.attempt_ledger),"--inner-parent-netns",f"{parent.st_dev}:{parent.st_ino}"],outer,"whole-continuation",commands)
+    commands=[];child,paths,record=spawn(["/usr/bin/unshare","--user","--map-current-user","--keep-caps","--net",sys.executable,"-B",str(Path(__file__).resolve()),"execute","--plan",str(args.plan),"--attempt-ledger",str(args.attempt_ledger),"--inner-parent-netns",f"{parent.st_dev}:{parent.st_ino}"],outer,"whole-continuation",commands)
     try:
         try:child.wait(timeout=WHOLE+CLEANUP)
         except subprocess.TimeoutExpired:raise C.Refused("T13_WHOLE_RUN_DEADLINE_UNKNOWN") from None

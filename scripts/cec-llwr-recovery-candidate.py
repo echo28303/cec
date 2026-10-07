@@ -25,10 +25,12 @@ import sys
 import time
 import tomllib
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().parents[1]))).resolve(strict=True)
 NETWORK = ROOT / "crates/cec-lab/examples/recovery-convergence-n4-plan.json"
 DRIVER = ROOT / "crates/cec-wallet/examples/llwr_runtime_recovery.rs"
 WHOLE, CLEANUP = 7200, 150
+FINAL_REPLAY, FINAL_ORACLES, FINAL_PUBLICATION = 1800, 600, 30
+WORKLOAD = WHOLE - FINAL_REPLAY - FINAL_ORACLES - CLEANUP - FINAL_PUBLICATION
 SCHEMA = "cec-llwr-runtime-recovery-scenario-v1"
 HARNESS_SOURCES = ("scripts/cec-lab", "scripts/cec_artifacts.py", "scripts/cec-recovery-convergence.py",
     "scripts/cec-contention-recovery.py", "scripts/cec-net-exec.py", "crates/cec-lab/tests/native_sync_proxy.py")
@@ -83,6 +85,7 @@ def load(path, name):
 
 C = load(ROOT / "scripts/cec-contention-recovery.py", "llwr_candidate_lifecycle")
 need = C.need
+need(C.ROOT == ROOT, "CEC_CANONICAL_REPOSITORY_REQUIRED")
 
 def document(path, maximum=4 * 1024**2):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
@@ -160,7 +163,9 @@ def declaration(args):
             wallet_service_signal="SIGKILL", runtime_epochs=2, endpoint_indices=[1,2],
             restart_remaining_original_quorum=[0,2,3], original_keys_wallets_signing_history_retained=True),
         deadlines=dict(whole_seconds=WHOLE, cleanup_seconds=CLEANUP, runtime_epoch_seconds=1800,
-                       final_signed_replay_seconds=1800, read_only_oracle_seconds=300),
+                       final_signed_replay_seconds=FINAL_REPLAY, read_only_oracle_seconds=300,
+                       workload_seconds=WORKLOAD, final_oracles_seconds=FINAL_ORACLES,
+                       final_publication_seconds=FINAL_PUBLICATION),
         workflow="actual_production_runtime_automatic_scheduler",
         comparison="Manual B0 and automatic B1 differ; no causal percentage speedup claim.",
         initializer="Primary-precharged maintained cec-lab init --native-peer-proxies; never invoked by this script.")
@@ -198,7 +203,9 @@ def preflight(args, driver=False):
          and value.get("policy") == dict(version=1,max_candidates_per_root=1,max_fee_per_root=1,
              aggregate_fee_limit=1,max_active_roots=1,enabled=True,scope="SelectedOriginals_actual_prepared_original")
          and value.get("deadlines") == dict(whole_seconds=WHOLE,cleanup_seconds=CLEANUP,runtime_epoch_seconds=1800,
-             final_signed_replay_seconds=1800,read_only_oracle_seconds=300), "EXACT_B1_SCENARIO_REQUIRED")
+             final_signed_replay_seconds=FINAL_REPLAY,read_only_oracle_seconds=300,
+             workload_seconds=WORKLOAD,final_oracles_seconds=FINAL_ORACLES,
+             final_publication_seconds=FINAL_PUBLICATION), "EXACT_B1_SCENARIO_REQUIRED")
     ledger_check(value, document(args.attempt_ledger), C.digest(args.plan), C.digest(args.driver_plan) if driver else None)
     artifacts = load(ROOT / "scripts/cec_artifacts.py", "llwr_candidate_artifacts")
     store = artifacts.Store(C.STORE)
@@ -339,6 +346,9 @@ def execute(args):
         clocks="Controller CLOCK_MONOTONIC absolute spans; each Rust epoch/report retains its separate explicit Instant origin. No cross-origin subtraction.",
         commands=[], stage_clocks=[], cleanup="PENDING")
     services, experiment = [], None
+    began = time.monotonic()
+    workload_end = began + WORKLOAD
+    final_end = began + WHOLE - CLEANUP - FINAL_PUBLICATION
     role = candidate["roles"]["llwr_runtime_recovery"]; image = output / "llwr_runtime_recovery"
     result["runtime_driver_sha256"]=role["sha256"]
     result["fault_role_sha256"]={name:pin["sha256"] for name,pin in fault["roles"].items()}
@@ -379,7 +389,7 @@ def execute(args):
                 cwd=ROOT,env=env,stdin=subprocess.DEVNULL,stdout=out,stderr=err,start_new_session=True)
         services.append((epoch,child,stdout,stderr,timing)); return child
     def wait_file(name, child, seconds=600):
-        deadline=time.monotonic()+seconds
+        deadline=min(workload_end,time.monotonic()+seconds)
         while time.monotonic()<deadline:
             path=output/name
             if path.exists():
@@ -393,7 +403,7 @@ def execute(args):
         raise C.Refused("RUNTIME_OBSERVATION_DEADLINE_UNKNOWN")
     try:
         experiment=FaultOnly(run,lab,fault,store,4)
-        experiment.deadline=time.monotonic()+WHOLE
+        experiment.deadline=workload_end
         need(measured("initial_native_start",run.start)["ready"],"INITIAL_NATIVE_N4_READY")
         first=start(0); wait_file("runtime-ready-0.json",first)
         measured("native_nonquorate_fault_applied",experiment.hold_checkpoint); mark("arm.json","nonquorate_fault_applied")
@@ -404,7 +414,7 @@ def execute(args):
         before=experiment.request(1,"get_payment_status",tx_id_hex=child_id)
         need(before.get("status") != "CHECKPOINTED","RECOVERY_COMMITTED_DURING_NONQUORATE_STALL")
         measured("native_communication_healed",experiment.heal_checkpoint)
-        deadline=time.monotonic()+240; sid=None
+        deadline=min(workload_end,time.monotonic()+240); sid=None
         while time.monotonic()<deadline:
             work=experiment.request(1,"get_recovery_work",after_seal_id_hex=None,limit=8)
             for row in work["work"]:
@@ -436,20 +446,54 @@ def execute(args):
         second=start(1); wait_file("runtime-ready-1.json",second)
         measured("retained_native_quorum023_restarted",experiment.restart_pair)
         mark("successor.json","native_driver_loss_and_runtime_restart_observed")
-        wallet=wait_file("wallet-complete.json",second,1800); second.wait(timeout=150)
+        wallet=wait_file("wallet-complete.json",second,1800)
+        need(time.monotonic()<workload_end,"B1_WORKLOAD_DEADLINE_UNKNOWN")
+        second.wait(timeout=min(150,workload_end-time.monotonic()))
         need(second.returncode==0,"RUNTIME_WALLET_OBSERVATION_FAILED")
+        experiment.deadline=final_end
         need(measured("all_four_original_validators_rejoined",run.start)["ready"],"FOUR_ORIGINAL_VALIDATORS_REJOIN_REQUIRED")
         logs=C.directory(output/"signed-replay")
-        verified=C.command([sys.executable,"-B",str(ROOT/"scripts/cec-lab"),"verify","--run-dir",str(run.path)],logs,"four-signed-replays",1800,result["commands"])
+        seconds=min(FINAL_REPLAY,final_end-time.monotonic())
+        need(seconds>0,"B1_FINAL_REPLAY_RESERVE_EXHAUSTED")
+        verified=C.command([sys.executable,"-B",str(ROOT/"scripts/cec-lab"),"verify","--run-dir",str(run.path)],logs,"four-signed-replays",seconds,result["commands"])
+        result["signed_replay"]=verified
         history=dict(history=str(run.path/verified["evidence"]/"v000"),height=verified["height"])
-        context,_=experiment.fixture("context",**history)
-        selection,_=experiment.fixture("seal",seal_id_hex=sid,**history)
+        context,context_path=experiment.fixture("context",**history)
+        selection,selection_path=experiment.fixture("seal",seal_id_hex=sid,**history)
+        def evidence_pin(path):
+            return dict(path=str(path),sha256=C.digest(path))
+        result["finalization_handoff"]=dict(wallet=evidence_pin(output/"wallet-complete.json"),
+            seal_id_hex=sid,context=evidence_pin(context_path),selection=evidence_pin(selection_path))
         result["monetary_census"]=signed_census(run,verified,wallet,sid,context,selection,value["funded_atomic"])
         result.update(status="CANDIDATE_RUNTIME_RECOVERY_OBSERVED",signed_replay=verified,
             original_driver_loss=True,automatic_scheduler=True,controller_wallet_decisions=0)
     except BaseException as error:
         result["status"]="FAIL"
         result["failure_code"]=str(error) if isinstance(error,C.Refused) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}",str(error)) else "B1_RECOVERY_INFRASTRUCTURE_OR_EVIDENCE_FAILURE"
+        # Preserve the original workload failure, but still close the available
+        # signed state inside the declared finalization reserve. An incomplete
+        # wallet outcome remains unknown; replay alone cannot settle it.
+        try:
+            for _,service,*_ in services:
+                C.stop_group(service,10)
+            need(experiment is not None,"B1_NO_NATIVE_FINALIZATION_CONTEXT")
+            experiment.deadline=final_end
+            # The partition may still be active at the original failure. Restore
+            # only the declared native transport cuts, idempotently; the one-use
+            # successful-workload heal receipt must not be emitted a second time.
+            need(experiment.proxies is not None,"B1_NO_NATIVE_FINALIZATION_PROXY")
+            for operator in ("v000","v003"):
+                need(experiment.proxies.set_isolated(operator,False)["edges"]==6,
+                     "B1_FAILURE_FINAL_NATIVE_EDGE_RESTORE")
+            need(run.start()["ready"],"B1_FAILURE_FINAL_REJOIN_NOT_READY")
+            failure_logs=C.directory(output/"failure-signed-replay")
+            seconds=min(FINAL_REPLAY,final_end-time.monotonic())
+            need(seconds>0,"B1_FAILURE_FINAL_REPLAY_RESERVE_EXHAUSTED")
+            result["signed_replay"]=C.command([sys.executable,"-B",str(ROOT/"scripts/cec-lab"),"verify","--run-dir",str(run.path)],failure_logs,"four-signed-replays",seconds,result["commands"])
+            result["monetary_outcome"]=None
+            result["monetary_outcome_reason"]="WORKLOAD_FAILED_WALLET_CENSUS_NOT_ESTABLISHED"
+        except BaseException:
+            result["finalization_failure_code"]="B1_FAILURE_FINAL_SIGNED_REPLAY_UNAVAILABLE"
     finally:
         signal.alarm(CLEANUP)
         cleanup_failures=[]
