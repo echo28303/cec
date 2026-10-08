@@ -2,6 +2,8 @@
 //! explicit opted-in Recover, one candidate0 DATA ID, retained original state.
 //! HTTP and IPC transport faults live outside the wallet authority boundary.
 //! M6 autonomous policy and six pre-submit store kills remain separate evidence.
+#[path = "llwr_fixture_support/child_setup_contract.rs"]
+mod child_setup_contract;
 #[path = "llwr_fixture_support/trust_inputs.rs"]
 mod trust_inputs;
 use cec_wallet::{
@@ -12,6 +14,7 @@ use cec_wallet::{
         TypedRuntimeCommand,
     },
 };
+use child_setup_contract::{counter_digest, original_setup_predicates};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -28,7 +31,7 @@ use std::{
 use zeroize::Zeroizing;
 const MAX_FILE: usize = 256 * 1024;
 const POLL_MS: u64 = 200;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Failure(&'static str);
 type Result<T> = std::result::Result<T, Failure>;
 fn checked<T, E>(result: std::result::Result<T, E>, code: &'static str) -> Result<T> {
@@ -551,17 +554,25 @@ fn receive_original_id(
         }
     }
 }
+#[cfg(test)]
 fn original_setup_inspection(value: &Value, expected_payload: Option<&str>) -> bool {
-    value["kind"] == "prepare"
-        && counter_scope(value, 1)
-        && value["owned_input_count"].as_u64() == Some(1)
-        && value["reservation_owned_count"].as_u64() == Some(1)
-        && value["authenticated_spent_count"].as_u64() == Some(0)
-        && value["transaction_id_hex"]
-            .as_str()
-            .is_some_and(|x| id(x, 64))
-        && value["outbox_sha256"].as_str().is_some_and(|x| id(x, 64))
-        && expected_payload.is_none_or(|expected| value["payload_sha256"] == expected)
+    original_setup_predicates(value, expected_payload).accepted()
+}
+fn record_original_setup(
+    log: &mut Journal,
+    value: &Value,
+    expected_payload: Option<&str>,
+) -> Result<bool> {
+    let predicates = original_setup_predicates(value, expected_payload);
+    let accepted = predicates.accepted();
+    log.event(
+        "original_setup_guard_predicates",
+        checked(
+            serde_json::to_value(predicates),
+            "GUARD_PREDICATES_ENCODING",
+        )?,
+    )?;
+    Ok(accepted)
 }
 fn receive_setup_inspection(value: &Value) -> bool {
     value["kind"] == "receive"
@@ -575,6 +586,7 @@ fn receive_setup_inspection(value: &Value) -> bool {
 }
 struct SetupRequestEvidence {
     original: String,
+    association_sha256: String,
     prepare_file: PathBuf,
     prepare_sha256: String,
     sender_receive_file: PathBuf,
@@ -878,18 +890,6 @@ fn timely(
     Err(Failure("POST_CUTOFF_OBSERVATION_UNKNOWN_LATE"))
 }
 
-fn counter_digest(value: u8, external: bool) -> String {
-    let mut hash = Sha256::new();
-    hash.update(if external {
-        b"CEC-WALLET-EXTERNAL-COUNTER-v1\0".as_slice()
-    } else {
-        b"CEC-WALLET-INTERNAL-COUNTER-v1\0".as_slice()
-    });
-    let mut counter = [0u8; 11];
-    counter[0] = value;
-    hash.update(counter);
-    hex::encode(hash.finalize())
-}
 fn child_id(plan: &Plan, original: &str, deadline: Instant) -> Result<String> {
     need(
         plan.child_command_derivation == "production-automatic-candidate0-v1",
@@ -1261,8 +1261,17 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
             let parent = inspection(&plan, false, &plan.original_command_id, end, &mut log)?;
             let sr = inspection(&plan, false, &plan.sender_receive_id, end, &mut log)?;
             let rr = inspection(&plan, true, &plan.recipient_receive_id, end, &mut log)?;
+            let original_ok =
+                record_original_setup(&mut log, &parent, Some(&previous.association_sha256))?;
+            log.event(
+                "retained_receive_setup_guard_predicates",
+                json!({"sender_receive_assignment":receive_setup_inspection(&sr),
+                    "recipient_receive_assignment":receive_setup_inspection(&rr),
+                    "sender_internal_counter_one":sr["internal_counter_digest"] == counter_digest(1, false),
+                    "sender_external_counter_two":sr["external_counter_digest"] == counter_digest(2, true)}),
+            )?;
             need(
-                original_setup_inspection(&parent, Some(&previous.association_sha256))
+                original_ok
                     && receive_setup_inspection(&sr)
                     && receive_setup_inspection(&rr)
                     && sr["internal_counter_digest"] == counter_digest(1, false)
@@ -1372,6 +1381,7 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
                 .ok_or(Failure("RETAINED_SETUP_PLAN"))?;
             SetupRequestEvidence {
                 original,
+                association_sha256: previous.association_sha256.clone(),
                 prepare_file: setup.prepare_request.path.clone(),
                 prepare_sha256: previous.prepare_request_sha256.clone(),
                 sender_receive_file: setup.sender_receive_request.path.clone(),
@@ -1429,6 +1439,7 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
             population(&sender, &original)?;
             SetupRequestEvidence {
                 original,
+                association_sha256: prepared_association(&plan.original_command_id, &destination)?,
                 prepare_file: checked(sender.request_file(&prep), "PREPARE_PATH")?,
                 prepare_sha256: prep.request_sha256_hex().into(),
                 sender_receive_file: checked(sender.request_file(&sr), "RECEIVE_PATH")?,
@@ -1466,13 +1477,9 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
         checked(sh.shutdown(), "SETUP_SENDER_STOP")?;
         checked(rh.shutdown(), "SETUP_RECIPIENT_STOP")?;
         let baseline = inspection(&plan, false, &plan.original_command_id, end, &mut log)?;
-        need(
-            original_setup_inspection(
-                &baseline,
-                retained.as_ref().map(|v| v.association_sha256.as_str()),
-            ),
-            "UNTOUCHED_ORIGINAL_COUNTER_SCOPE",
-        )?;
+        let original_ok =
+            record_original_setup(&mut log, &baseline, Some(&setup.association_sha256))?;
+        need(original_ok, "UNTOUCHED_ORIGINAL_COUNTER_SCOPE")?;
         if let Some((before, sr_before, rr_before)) = &setup_before {
             let sr_after = inspection(&plan, false, &plan.sender_receive_id, end, &mut log)?;
             let rr_after = inspection(&plan, true, &plan.recipient_receive_id, end, &mut log)?;
@@ -1891,7 +1898,7 @@ mod manifest_contract_tests {
 mod retained_setup_contract_tests {
     use super::*;
     fn parent_data() -> Value {
-        json!({"kind":"prepare","internal_counter_digest":counter_digest(1,false),
+        json!({"kind":"prepare","ordinary_change_draw":true,"internal_counter_digest":counter_digest(1,false),
             "external_counter_digest":counter_digest(2,true),"owned_input_count":1,
             "reservation_owned_count":1,"authenticated_spent_count":0,
             "transaction_id_hex":"ab".repeat(32),"outbox_sha256":"cd".repeat(32),
@@ -1934,6 +1941,52 @@ mod retained_setup_contract_tests {
             assert!(!original_setup_inspection(&bad, None));
         }
         assert!(!original_setup_inspection(&good, Some(&"00".repeat(32))));
+    }
+    #[test]
+    fn one_draw_contract_requires_authenticated_positive_change() {
+        for value in [Value::Null, json!(false), json!("true"), json!(1)] {
+            let mut bad = parent_data();
+            bad["ordinary_change_draw"] = value;
+            let predicates = original_setup_predicates(&bad, None);
+            assert!(!predicates.accepted());
+            assert!(!predicates.required_change_draw);
+            assert!(predicates.internal_counter_one);
+        }
+    }
+    #[test]
+    fn named_predicates_are_durable_before_counter_refusal_and_safe() {
+        let mut random = [0u8; 16];
+        use rand_core::RngCore;
+        rand_core::OsRng.fill_bytes(&mut random);
+        let root = std::env::temp_dir().join(format!("cec-child-guard-{}", hex::encode(random)));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut log = Journal::new(&root, 0).unwrap();
+        let mut zero = parent_data();
+        zero["ordinary_change_draw"] = json!(false);
+        zero["internal_counter_digest"] = json!(counter_digest(0, false));
+        let accepted = record_original_setup(&mut log, &zero, Some(&"ef".repeat(32))).unwrap();
+        assert!(!accepted);
+        assert!(need(accepted, "UNTOUCHED_ORIGINAL_COUNTER_SCOPE").is_err());
+        drop(log);
+        let raw = read(&root.join("epoch-0-journal.jsonl"), 4096).unwrap();
+        let event: Value = serde_json::from_slice(&raw).unwrap();
+        let predicates = event["data"].as_object().unwrap();
+        assert_eq!(predicates.len(), 10);
+        assert!(predicates.values().all(Value::is_boolean));
+        assert_eq!(predicates["required_change_draw"], false);
+        assert_eq!(predicates["internal_counter_one"], false);
+        assert_eq!(predicates["external_counter_two"], true);
+        assert_eq!(predicates["exact_request_payload"], true);
+        assert!(raw.len() < 1024);
+        for secret in [
+            "ab".repeat(32),
+            "cd".repeat(32),
+            "ef".repeat(32),
+            counter_digest(0, false),
+        ] {
+            assert!(!String::from_utf8_lossy(&raw).contains(&secret));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn receive_requires_actual_assignment_and_no_financial_record() {

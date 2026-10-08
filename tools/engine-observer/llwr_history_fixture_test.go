@@ -428,6 +428,14 @@ func llwrRunDriver(path, expected, directory string, seconds int) error {
 	command.Stdout = stdout
 	command.Stderr = stderr
 	command.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "RAYON_NUM_THREADS=2"}
+	// Only the explicit component funding option crosses this child boundary.
+	// Keep the default historical101 fixture and the environment allowlist.
+	if funding := os.Getenv("CEC_LLWR_CHILD_FIXTURE_FUNDING_ATOMIC"); funding != "" {
+		if funding != "101" && funding != "102" {
+			return errors.New("LLWR_CHILD_FIXTURE_FUNDING_OPTION")
+		}
+		command.Env = append(command.Env, "CEC_LLWR_CHILD_FIXTURE_FUNDING_ATOMIC="+funding)
+	}
 	if _, _, errno := syscall.Syscall6(syscall.SYS_PRCTL, 36, 1, 0, 0, 0, 0); errno != 0 {
 		return errors.New("LLWR_CHILD_SUBREAPER")
 	}

@@ -559,6 +559,7 @@ impl RuntimeEnvironment {
                 &[&metadata.next_receiver],
             )),
             receive_assignment_digest: None,
+            ordinary_change_draw: None,
         };
         match (receiver, intent_state) {
             (Some(used), None) => {
@@ -648,6 +649,7 @@ impl RuntimeEnvironment {
                     SpendingKey::from_zip32_seed(seed.as_ref(), 1, zip32::AccountId::ZERO)
                         .map_err(|_| RuntimeError::PrivateState)?;
                 let fvk = FullViewingKey::from(&spending);
+                let mut owned_value = 0u128;
                 for nf in &operation.owned_real_inputs {
                     check_deadline(deadline)?;
                     let note = store
@@ -666,6 +668,9 @@ impl RuntimeEnvironment {
                     {
                         return Err(RuntimeError::PrivateState);
                     }
+                    owned_value = owned_value
+                        .checked_add(u128::from(reconstructed.value().inner()))
+                        .ok_or(RuntimeError::PrivateState)?;
                     result.owned_input_count += 1;
                     if view.spend(nf).map_err(|_| RuntimeError::History)?.is_some() {
                         result.authenticated_spent_count += 1;
@@ -680,6 +685,28 @@ impl RuntimeEnvironment {
                     {
                         result.reservation_owned_count += 1;
                     }
+                }
+                if matches!(row.association.kind.as_str(), "prepare" | "send") {
+                    let request = crate::PaymentRequest::from_address(
+                        row.association
+                            .address
+                            .as_deref()
+                            .ok_or(RuntimeError::PrivateState)?,
+                        &metadata.network,
+                        intent.amount,
+                    )
+                    .map_err(|_| RuntimeError::PrivateState)?;
+                    if row.association.amount != Some(intent.amount)
+                        || request.receiver().to_raw_address_bytes().as_slice() != intent.receiver
+                        || owned_value
+                            != u128::from(intent.amount)
+                                + u128::from(intent.change)
+                                + u128::from(binding.fee)
+                        || intent.change_index.is_some() != (intent.change > 0)
+                    {
+                        return Err(RuntimeError::PrivateState);
+                    }
+                    result.ordinary_change_draw = Some(intent.change > 0);
                 }
                 result.kind = row.association.kind;
                 result.payload_sha256 = hex::encode(row.payload_hash);
@@ -868,6 +895,9 @@ pub struct CommandInspection {
     pub internal_counter_digest: String,
     pub external_counter_digest: String,
     pub receive_assignment_digest: Option<String>,
+    /// Derived from authenticated owned inputs and the exact retained ordinary
+    /// request/fee/change conservation. No amount, note or address is exposed.
+    pub ordinary_change_draw: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]

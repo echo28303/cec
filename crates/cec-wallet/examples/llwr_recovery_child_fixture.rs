@@ -118,6 +118,15 @@ fn run() -> Result<()> {
     )?;
     let ordinary = roster.schema == "cec-llwr-native-roster-t13-ordinary-v1";
     let t13 = ordinary || roster.schema == "cec-llwr-native-roster-t13-v1";
+    // Default funding preserves the original zero-change component contract.
+    // The explicit prospective case funds the same payment100 + fee1 with
+    // exactly one change unit. No retained wallet or historical fixture changes.
+    let funding_option = match std::env::var("CEC_LLWR_CHILD_FIXTURE_FUNDING_ATOMIC") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => return Err("CHILD_FIXTURE_FUNDING_PRECONDITION"),
+    };
+    let funding = fixture_funding(funding_option.as_deref(), t13)?;
     let mut identities = Vec::new();
     let mut cec_fixture_keys = Zeroizing::new(Vec::new());
     let mut seen = BTreeSet::new();
@@ -180,7 +189,7 @@ fn run() -> Result<()> {
     let outputs = if t13 {
         vec![PaymentOutput::new(owned, 60), PaymentOutput::new(owned, 40)]
     } else {
-        vec![PaymentOutput::new(owned, 101)]
+        vec![PaymentOutput::new(owned, funding)]
     };
     let generated =
         generate_genesis(&crypto, &descriptor, &outputs).map_err(|_| "CHILD_FIXTURE_GENESIS")?;
@@ -274,7 +283,7 @@ fn run() -> Result<()> {
     }
     need(
         ledger.height() == 3
-            && ledger.issued() == if t13 { 100 } else { 101 }
+            && ledger.issued() == if t13 { 100 } else { u128::from(funding) }
             && ledger.burned() == 0
             && ledger.applied().is_empty(),
         "CHILD_FIXTURE_SUPPLY",
@@ -286,6 +295,32 @@ fn run() -> Result<()> {
         "final_state_hash_hex":hex::encode(ledger.state_hash()),"genesis_hash_hex":hex::encode(ledger.genesis_hash()),
         "network_id_hex":hex::encode(ledger.context().network)})).map_err(|_| "CHILD_FIXTURE_METADATA")?)?;
     Ok(())
+}
+fn fixture_funding(value: Option<&str>, t13: bool) -> Result<u64> {
+    match (value, t13) {
+        (None, _) | (Some("101"), false) => Ok(101),
+        (Some("102"), false) => Ok(102),
+        _ => Err("CHILD_FIXTURE_FUNDING_PRECONDITION"),
+    }
+}
+#[cfg(test)]
+mod funding_tests {
+    use super::*;
+    #[test]
+    fn original_funding_default_and_explicit_one_change_draw() {
+        assert_eq!(fixture_funding(None, false).unwrap(), 101);
+        assert_eq!(fixture_funding(Some("101"), false).unwrap(), 101);
+        assert_eq!(fixture_funding(Some("102"), false).unwrap(), 102);
+    }
+    #[test]
+    fn alternate_funding_and_t13_override_refuse() {
+        for value in ["0", "100", "103", "0102", " 102", "canary-private-payload"] {
+            assert!(fixture_funding(Some(value), false).is_err());
+        }
+        assert_eq!(fixture_funding(None, true).unwrap(), 101);
+        assert!(fixture_funding(Some("101"), true).is_err());
+        assert!(fixture_funding(Some("102"), true).is_err());
+    }
 }
 fn main() -> ExitCode {
     match run() {

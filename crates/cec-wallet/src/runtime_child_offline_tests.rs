@@ -51,6 +51,8 @@ use orchard::{
     note::ExtractedNoteCommitment,
 };
 use zeroize::Zeroizing;
+#[path = "../examples/llwr_fixture_support/child_setup_contract.rs"]
+mod child_setup_contract;
 const PLAN_ENV: &str = "CEC_LLWR_CHILD_COMPONENT_PLAN600";
 const MODE_ENV: &str = "CEC_LLWR_CHILD_COMPONENT_MODE";
 const RECEIPT_ENV: &str = "CEC_LLWR_CHILD_COMPONENT_RECEIPT_FD";
@@ -231,7 +233,7 @@ impl Plan {
         need(
             p.schema == "cec-llwr-child-component-plan-v1"
                 && p.height == 3
-                && matches!(p.expected_sender_atomic, 100 | 101)
+                && matches!(p.expected_sender_atomic, 100 | 101 | 102)
                 && p.fee_atomic == 1,
             "COMPONENT_SCOPE",
         );
@@ -1837,6 +1839,263 @@ fn execute(backend: &mut RuntimeBackend, command: TypedRuntimeCommand) {
         response.status == ResponseStatus::Accepted || response.status == ResponseStatus::Observed,
         "COMPONENT_RUNTIME_COMMAND_ADMISSION",
     );
+}
+
+// These tests require separately generated, pristine component identities.
+// Each owns its original fixture state; no retained-native wallet is opened.
+fn persisted_ordinary_setup(amount: u64, change: u64, expected_counter: u8) {
+    use child_setup_contract::{counter_digest, original_setup_predicates};
+    let p = Plan::load();
+    need(
+        p.expected_sender_atomic == 101 + change,
+        "SETUP_COMPONENT_EXACT_FUNDING_PRECONDITION",
+    );
+    new_dir(&p.evidence_directory);
+    let g = Arc::new(p.genesis());
+    let address = {
+        let mut wallet = checked(
+            Wallet::open(&p.sender_wallet(), &p.sender_keyring()),
+            "SETUP_COMPONENT_PRISTINE_OWNER",
+        );
+        need(
+            wallet.disk.operations.is_empty()
+                && wallet.disk.receipts.is_empty()
+                && wallet.disk.next_change == [0; 11]
+                && wallet.disk.next_receiver == increment([0; 11]),
+            "SETUP_COMPONENT_PRISTINE_COUNTERS",
+        );
+        checked(wallet.receiver(), "SETUP_COMPONENT_EXPLICIT_RECEIVE")
+    };
+    migrate_batch_one(&p, &g);
+    compare(&p, &g);
+    let local = [0x41; 16];
+    let mut expanded = Sha256::new();
+    expanded.update(b"CEC-WALLET-RUNTIME-COMMAND-v1\0");
+    expanded.update(g.ledger().context().network);
+    expanded.update(g.ledger().context().profile);
+    expanded.update(p.wallet_id());
+    expanded.update(local);
+    let command: Id = expanded.finalize().into();
+    let request = RuntimeRequest {
+        schema: crate::runtime_ipc::SCHEMA.into(),
+        command: TypedRuntimeCommand::Prepare {
+            command_id: hex::encode(local),
+            address: address.clone(),
+            amount,
+        },
+    };
+    let mut backend = p.backend(g.clone());
+    let response = checked(backend.execute(request.clone()), "SETUP_COMPONENT_REQUEST");
+    need(
+        response.status == ResponseStatus::Accepted,
+        "SETUP_COMPONENT_REQUEST_ACCEPTED",
+    );
+    let end = deadline();
+    let (ticket, job) = loop {
+        need(
+            Instant::now() < end,
+            "SETUP_COMPONENT_PROOF_SELECTION_DEADLINE",
+        );
+        match checked(
+            backend.select_work(Pool::Proof),
+            "SETUP_COMPONENT_PROOF_SELECTION",
+        ) {
+            Some(WorkJob::Proof { ticket, job }) => {
+                need(ticket.id == command, "SETUP_COMPONENT_EXACT_REQUEST_OWNER");
+                break (ticket, job);
+            }
+            Some(_) => panic!("SETUP_COMPONENT_UNEXPECTED_NETWORK_WORK"),
+            None => thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let before_proof = {
+        let (wallet, _) = backend.protected_fixture_wallet_view();
+        let intent = checked(
+            wallet.store.intent_data(&command),
+            "SETUP_COMPONENT_PERSISTED_INTENT",
+        );
+        need(
+            intent.amount == amount
+                && intent.change == change
+                && intent.inputs.len() == 1
+                && intent.original.is_none()
+                && intent.change_index == (change > 0).then_some([0; 11]),
+            "SETUP_COMPONENT_EXACT_PERSISTED_INTENT",
+        );
+        let nf = intent.inputs[0];
+        let input = checked(wallet.store.note_data(&nf), "SETUP_COMPONENT_NOTE").unwrap();
+        need(
+            input.value == 101 + change
+                && u128::from(input.value) == u128::from(amount) + u128::from(change) + 1,
+            "SETUP_COMPONENT_AUTHENTICATED_INPUT_FEE_CONSERVATION",
+        );
+        need(
+            checked(wallet.store.lock_data(&nf), "SETUP_COMPONENT_RESERVATION")
+                .is_some_and(|lock| lock.original == command && lock.current_child.is_none()),
+            "SETUP_COMPONENT_RESERVATION_BEFORE_PROOF",
+        );
+        nf
+    };
+    let proof = checked(RuntimeBackend::prove(job), "SETUP_COMPONENT_GENUINE_PROOF");
+    checked(
+        backend.apply_result(ticket, WorkerResult::Proof(Ok(proof))),
+        "SETUP_COMPONENT_DURABLE_OUTBOX",
+    );
+    drop(backend);
+    let environment = checked(
+        crate::runtime_daemon::RuntimeEnvironment::load_until(&p.sender_config.path, deadline()),
+        "SETUP_COMPONENT_INSPECTION_BOOTSTRAP",
+    );
+    let inspection = checked(
+        environment.inspect_command(&p.sender_config.path, local, deadline()),
+        "SETUP_COMPONENT_GENUINE_SELECTED_INSPECTION",
+    );
+    let data = checked(
+        serde_json::to_value(&inspection),
+        "SETUP_COMPONENT_INSPECTION_CODEC",
+    );
+    need(
+        data["ordinary_change_draw"] == (change > 0)
+            && data["internal_counter_digest"] == counter_digest(expected_counter, false)
+            && data["external_counter_digest"] == counter_digest(2, true)
+            && data["owned_input_count"] == 1
+            && data["reservation_owned_count"] == 1
+            && data["authenticated_spent_count"] == 0,
+        "SETUP_COMPONENT_EXACT_AUTHENTICATED_COUNTER_OWNERSHIP_UNSPENT",
+    );
+    let mut store = p.store(&g);
+    let intent = checked(store.intent_data(&command), "SETUP_COMPONENT_REOPEN_INTENT");
+    let tx = checked(store.intent_state(&command), "SETUP_COMPONENT_REOPEN_STATE");
+    let tx = match tx {
+        Some(crate::wallet_store::IntentState::Proved { tx }) => tx,
+        _ => panic!("SETUP_COMPONENT_EXACT_PROVED_STATE"),
+    };
+    let op = checked(store.operation(&tx), "SETUP_COMPONENT_REOPEN_OUTBOX").unwrap();
+    need(
+        intent.inputs == vec![before_proof]
+            && op.owned_real_inputs == intent.inputs
+            && intent.amount == amount
+            && intent.change == change
+            && op.original.is_none()
+            && inspection.transaction_id_hex == Some(hex::encode(tx))
+            && checked(
+                store.lock_data(&before_proof),
+                "SETUP_COMPONENT_REOPEN_LOCK",
+            )
+            .is_some_and(|lock| lock.original == tx && lock.current_child.is_none()),
+        "SETUP_COMPONENT_EXACT_PERSISTED_REQUEST_OUTBOX_RESERVATION",
+    );
+    #[derive(Serialize)]
+    struct Association<'a> {
+        schema: &'static str,
+        local_id: [u8; 16],
+        kind: &'static str,
+        address: Option<&'a str>,
+        amount: Option<u64>,
+        original: Option<Id>,
+    }
+    let association = Association {
+        schema: "cec-wallet-runtime-backend-v1",
+        local_id: local,
+        kind: "prepare",
+        address: Some(&address),
+        amount: Some(amount),
+        original: None,
+    };
+    let canonical = Zeroizing::new(checked(
+        serde_json::to_vec(&association),
+        "SETUP_COMPONENT_REQUEST_CODEC",
+    ));
+    let mut hash = Sha256::new();
+    hash.update(b"CEC-WALLET-RUNTIME-ASSOCIATION-v1\0");
+    hash.update(&*canonical);
+    let payload = hex::encode(hash.finalize());
+    need(
+        inspection.payload_sha256 == payload,
+        "SETUP_COMPONENT_EXACT_REQUEST_ASSOCIATION",
+    );
+    let row = checked(
+        store.runtime_record(&row_key(b"command/", &command)),
+        "SETUP_COMPONENT_REQUEST_ROW",
+    )
+    .unwrap();
+    let row: serde_json::Value = checked(
+        serde_json::from_slice(&row),
+        "SETUP_COMPONENT_REQUEST_ROW_CODEC",
+    );
+    need(
+        row["association"]
+            == checked(
+                serde_json::to_value(&association),
+                "SETUP_COMPONENT_ASSOCIATION_CODEC",
+            )
+            && row["intent"] == json!(command)
+            && row["tx"] == json!(tx)
+            && row["stage"] == "outbox"
+            && row["released"] == false,
+        "SETUP_COMPONENT_EXACT_HELD_REQUEST_OUTBOX",
+    );
+    let mut bytes = Zeroizing::new(Vec::new());
+    checked(
+        store.stream_blob(&op.bytes, &mut *bytes),
+        "SETUP_COMPONENT_EXACT_OUTBOX_BYTES",
+    );
+    need(
+        inspection.outbox_sha256 == Some(hex::encode(Sha256::digest(&*bytes)))
+            && cec_crypto::transaction_id(&bytes) == tx,
+        "SETUP_COMPONENT_EXACT_OUTBOX_IDENTITY",
+    );
+    let generation = store.generation();
+    let predicates = original_setup_predicates(&data, Some(&payload));
+    need(
+        predicates.accepted() == (change > 0)
+            && predicates.required_change_draw == (change > 0)
+            && predicates.internal_counter_one == (expected_counter == 1),
+        "SETUP_COMPONENT_EXACT_ONE_DRAW_GUARD",
+    );
+    // Counter refusal uses a real persisted-intent DTO as its baseline. It
+    // changes only observation DATA, never selected private state or payment.
+    let mut wrong = data.clone();
+    wrong["internal_counter_digest"] = json!(counter_digest(2, false));
+    let wrong = original_setup_predicates(&wrong, Some(&payload));
+    need(
+        !wrong.accepted() && !wrong.internal_counter_one,
+        "SETUP_COMPONENT_INCORRECT_COUNTER_REFUSED",
+    );
+    let encoded = checked(
+        serde_json::to_value(&wrong),
+        "SETUP_COMPONENT_PREDICATES_CODEC",
+    );
+    need(
+        encoded
+            .as_object()
+            .is_some_and(|m| m.len() == 10 && m.values().all(serde_json::Value::is_boolean)),
+        "SETUP_COMPONENT_PRIVATE_PREDICATE_OUTPUT_BOUND",
+    );
+    need(
+        store.generation() == generation,
+        "SETUP_COMPONENT_GUARD_REFUSAL_NO_MUTATION",
+    );
+    write600(
+        &p.evidence_directory.join("persisted-setup-result.json"),
+        &checked(
+            serde_json::to_vec(&json!({"schema":"cec-llwr-persisted-setup-component-v1",
+            "status":"PASS","zero_change":change==0,"one_draw_guard_accepted":predicates.accepted(),
+            "incorrect_counter_refused":true,"private_predicates_only":encoded,
+            "native_initializations":0,"native_continuations":0})),
+            "SETUP_COMPONENT_RESULT_CODEC",
+        ),
+    );
+}
+#[test]
+#[ignore = "explicit fresh pinned signed offline component wallet; genuine persisted intent/proof/outbox, no native processes"]
+fn genuine_persisted_zero_change_setup_counter_zero() {
+    persisted_ordinary_setup(100, 0, 0);
+}
+#[test]
+#[ignore = "separate fresh pinned signed offline component wallet; genuine persisted intent/proof/outbox, no native processes"]
+fn genuine_persisted_positive_change_setup_counter_one_and_incorrect_counter_refusal() {
+    persisted_ordinary_setup(100, 1, 1);
 }
 struct OwnedChild(Child);
 impl Drop for OwnedChild {
