@@ -20,6 +20,9 @@ fn internal(args: &[String]) -> Result<serde_json::Value> {
             cec_lab::generate(cec_lab::read_json(Path::new(&args[1]))?)
         }
         Some("__validate") if args.len() == 2 => cec_lab::validate_run(Path::new(&args[1])),
+        Some("__replay_identity") if args.len() == 4 => {
+            cec_lab::replay_identity(Path::new(&args[1]), Path::new(&args[2]), args[3].parse()?)
+        }
         Some("__replay") if args.len() == 4 => {
             cec_lab::replay(Path::new(&args[1]), Path::new(&args[2]), args[3].parse()?)
         }

@@ -679,6 +679,14 @@ pub fn validate_run(run: &Path) -> Result<Value> {
         "genesis_state_hash_hex":hex::encode(genesis.ledger().state_hash())}),
     )
 }
+fn replay_summary(history: &VerifiedReplay) -> Value {
+    let ledger = history.ledger();
+    json!({"status":"VERIFIED_SIGNED_FULL_REPLAY","height":ledger.height(),"state_hash_hex":hex::encode(ledger.state_hash()),
+        "root_hex":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),"spent_count":ledger.spends().len(),
+        "issued_atomic":ledger.issued().to_string(),"burned_atomic":ledger.burned().to_string(),
+        "native_tip_hex":hex::encode(history.native_tip()),"verified_blocks":history.blocks().len(),
+        "engine_genesis_sha256":hex::encode(history.engine_genesis_sha256())})
+}
 pub fn replay(run: &Path, blocks: &Path, height: u64) -> Result<Value> {
     let genesis = load_genesis(run)?;
     let history = VerifiedReplay::replay(
@@ -688,13 +696,199 @@ pub fn replay(run: &Path, blocks: &Path, height: u64) -> Result<Value> {
         blocks,
         height,
     )?;
+    Ok(replay_summary(&history))
+}
+// RPC capture identity is extracted only from bytes independently authenticated
+// by the pinned native helper and common CEC replay. This parser is not a
+// signature verifier. Unlike CJ descriptors, RPC presentation may be pretty
+// printed, so retain duplicate-key refusal without requiring canonical encoding.
+struct UniqueRpc(Value);
+impl<'de> Deserialize<'de> for UniqueRpc {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = UniqueRpc;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bounded RPC JSON")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueRpc(Value::Null))
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                v: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueRpc(Value::Bool(v)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueRpc(Value::Number(v.into())))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueRpc(Value::Number(v.into())))
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueRpc(Value::String(v.into())))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(UniqueRpc(v)) = a.next_element()? {
+                    values.push(v);
+                }
+                Ok(UniqueRpc(Value::Array(values)))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some((key, UniqueRpc(value))) = a.next_entry::<String, UniqueRpc>()? {
+                    if values.insert(key, value).is_some() {
+                        return Err(serde::de::Error::custom("duplicate RPC field"));
+                    }
+                }
+                Ok(UniqueRpc(Value::Object(values)))
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+const MAX_PREFIX_HEIGHT: u64 = 4096;
+const MAX_CAPTURE_FILE: u64 = 64 * 1024 * 1024;
+fn checked_capture_bytes(path: &Path, authenticated_hash: Id) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let metadata = fs::symlink_metadata(path).map_err(|_| "LAB_PREFIX_INPUT")?;
+    if !metadata.is_file() || metadata.len() > MAX_CAPTURE_FILE {
+        return Err("LAB_PREFIX_INPUT".into());
+    }
+    let mut raw = Vec::new();
+    // O_NOFOLLOW prevents a final-component symlink substitution; digest
+    // equality binds even a different inode to the verifier's exact bytes.
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(0x20000)
+        .open(path)
+        .map_err(|_| "LAB_PREFIX_INPUT")?
+        .take(MAX_CAPTURE_FILE + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| "LAB_PREFIX_INPUT")?;
+    if raw.len() as u64 > MAX_CAPTURE_FILE || Sha256::digest(&raw).as_slice() != authenticated_hash
+    {
+        return Err("LAB_PREFIX_INPUT_CHANGED".into());
+    }
+    Ok(raw)
+}
+fn commit_identity(raw: &[u8], height: u64, block_hash: Id) -> Result<(u64, String, u64)> {
+    if raw.len() as u64 > MAX_CAPTURE_FILE {
+        return Err("LAB_PREFIX_INPUT".into());
+    }
+    let UniqueRpc(root) =
+        serde_json::from_slice::<UniqueRpc>(raw).map_err(|_| "LAB_PREFIX_INPUT")?;
+    let signed = if let Some(result) = root.get("result") {
+        cj::exact_fields(
+            &root,
+            if root.get("error").is_some() {
+                &["jsonrpc", "id", "result", "error"]
+            } else {
+                &["jsonrpc", "id", "result"]
+            },
+        )
+        .map_err(|_| "LAB_PREFIX_INPUT")?;
+        if root.get("error").is_some_and(|v| !v.is_null()) {
+            return Err("LAB_PREFIX_INPUT".into());
+        }
+        result
+    } else {
+        &root
+    };
+    cj::exact_fields(signed, &["signed_header", "canonical"]).map_err(|_| "LAB_PREFIX_INPUT")?;
+    if !signed["canonical"].is_boolean() {
+        return Err("LAB_PREFIX_INPUT".into());
+    }
+    cj::exact_fields(&signed["signed_header"], &["header", "commit"])
+        .map_err(|_| "LAB_PREFIX_INPUT")?;
+    let commit = &signed["signed_header"]["commit"];
+    cj::exact_fields(commit, &["height", "round", "block_id", "signatures"])
+        .map_err(|_| "LAB_PREFIX_INPUT")?;
+    let commit_height = commit["height"]
+        .as_str()
+        .and_then(|s| cj::decimal_amount(s, MAX_PREFIX_HEIGHT).ok())
+        .ok_or("LAB_PREFIX_INPUT")?;
+    let round = commit["round"]
+        .as_u64()
+        .filter(|v| *v <= i32::MAX as u64)
+        .ok_or("LAB_PREFIX_INPUT")?;
+    let id = &commit["block_id"];
+    cj::exact_fields(id, &["hash", "parts"]).map_err(|_| "LAB_PREFIX_INPUT")?;
+    cj::exact_fields(&id["parts"], &["total", "hash"]).map_err(|_| "LAB_PREFIX_INPUT")?;
+    let hash = id["hash"]
+        .as_str()
+        .and_then(|s| hex::decode(s).ok())
+        .ok_or("LAB_PREFIX_INPUT")?;
+    let total = id["parts"]["total"]
+        .as_u64()
+        .filter(|v| *v > 0 && *v <= u32::MAX as u64)
+        .ok_or("LAB_PREFIX_INPUT")?;
+    let parts = id["parts"]["hash"]
+        .as_str()
+        .and_then(|s| hex::decode(s).ok())
+        .filter(|v| v.len() == 32)
+        .ok_or("LAB_PREFIX_INPUT")?;
+    if commit_height != height || hash.as_slice() != block_hash {
+        return Err("LAB_PREFIX_IDENTITY".into());
+    }
+    Ok((total, hex::encode(parts), round))
+}
+/// Additive, finite public-only identity surface. Never changes stored replay
+/// evidence, snapshots, selected heads, or the historical __replay summary.
+pub fn replay_identity(run: &Path, blocks: &Path, height: u64) -> Result<Value> {
+    if height == 0 || height > MAX_PREFIX_HEIGHT {
+        return Err("LAB_PREFIX_COVERAGE".into());
+    }
+    let genesis = load_genesis(run).map_err(|_| "LAB_PREFIX_CONTEXT")?;
+    let history = VerifiedReplay::replay(
+        &genesis,
+        &run.join("bin/cec-engine-observer"),
+        &run.join("engine-genesis.json"),
+        blocks,
+        height,
+    )
+    .map_err(|_| "LAB_PREFIX_AUTHENTICATION")?;
+    if history.blocks().len() as u64 != height {
+        return Err("LAB_PREFIX_COVERAGE".into());
+    }
+    let mut identities = Vec::with_capacity(history.blocks().len());
+    for (index, evidence) in history.blocks().iter().enumerate() {
+        if evidence.height != index as u64 + 1 {
+            return Err("LAB_PREFIX_COVERAGE".into());
+        }
+        let _block = checked_capture_bytes(
+            &blocks.join(format!("block-{}.json", evidence.height)),
+            evidence.block_file_sha256,
+        )?;
+        let commit = checked_capture_bytes(
+            &blocks.join(format!("commit-{}.json", evidence.height)),
+            evidence.commit_file_sha256,
+        )?;
+        let (part_set_total, part_set_hash_hex, commit_round) =
+            commit_identity(&commit, evidence.height, evidence.block_hash)?;
+        identities.push(json!({"height":evidence.height,"block_hash_hex":hex::encode(evidence.block_hash),
+            "part_set_total":part_set_total,"part_set_hash_hex":part_set_hash_hex,"commit_round":commit_round,
+            "state_hash_hex":hex::encode(evidence.state_hash),"data_hash_hex":hex::encode(evidence.data_hash),
+            "validator_hash_hex":hex::encode(evidence.validator_hash),"result_hash_hex":hex::encode(evidence.result_hash),
+            "block_file_sha256":hex::encode(evidence.block_file_sha256),"commit_file_sha256":hex::encode(evidence.commit_file_sha256)}));
+    }
     let ledger = history.ledger();
     Ok(
-        json!({"status":"VERIFIED_SIGNED_FULL_REPLAY","height":ledger.height(),"state_hash_hex":hex::encode(ledger.state_hash()),
-        "root_hex":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),"spent_count":ledger.spends().len(),
-        "issued_atomic":ledger.issued().to_string(),"burned_atomic":ledger.burned().to_string(),
-        "native_tip_hex":hex::encode(history.native_tip()),"verified_blocks":history.blocks().len(),
-        "engine_genesis_sha256":hex::encode(history.engine_genesis_sha256())}),
+        json!({"schema":"cec-authenticated-prefix-v1","summary":replay_summary(&history),"blocks":identities,
+        "context":{"engine_genesis_sha256":hex::encode(history.engine_genesis_sha256()),"chain_id":ledger.chain_id(),
+        "network_id_hex":hex::encode(ledger.context().network),"config_hash_hex":hex::encode(ledger.context().config),
+        "profile_id_hex":hex::encode(ledger.context().profile),"genesis_hash_hex":hex::encode(ledger.genesis_hash())}}),
     )
 }
 pub fn sha256(path: &Path) -> Result<String> {
@@ -704,6 +898,82 @@ pub fn sha256(path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Parsing controls only. Genuine signature/quorum controls are exercised
+    // separately through the native fixture and common CEC replay.
+    fn prefix_parser_fixture() -> Value {
+        json!({"signed_header":{"header":{},"commit":{"height":"1","round":0,
+            "block_id":{"hash":"11".repeat(32),"parts":{"total":1,"hash":"22".repeat(32)}},"signatures":[]}},"canonical":false})
+    }
+    #[test]
+    fn prefix_identity_parser_accepts_presentation_without_claiming_authentication() {
+        let capture = prefix_parser_fixture();
+        for bytes in [
+            serde_json::to_vec(&capture).unwrap(),
+            serde_json::to_vec_pretty(&capture).unwrap(),
+            serde_json::to_vec(&json!({"jsonrpc":"2.0","id":8,"result":capture})).unwrap(),
+        ] {
+            assert_eq!(
+                commit_identity(&bytes, 1, [0x11; 32]).unwrap(),
+                (1, "22".repeat(32), 0)
+            );
+        }
+    }
+    #[test]
+    fn prefix_identity_parser_refuses_ambiguous_typed_identity() {
+        let capture = prefix_parser_fixture();
+        let mut invalid = Vec::new();
+        for (field, value) in [
+            ("round", json!("0")),
+            ("round", json!(-1)),
+            ("height", json!(1)),
+            ("height", json!("01")),
+        ] {
+            let mut changed = capture.clone();
+            changed["signed_header"]["commit"][field] = value;
+            invalid.push(serde_json::to_vec(&changed).unwrap());
+        }
+        let raw = serde_json::to_string(&capture).unwrap();
+        invalid.push(
+            raw.replace("\"round\":0", "\"round\":0,\"round\":1")
+                .into_bytes(),
+        );
+        invalid.push(
+            serde_json::to_vec(
+                &json!({"jsonrpc":"2.0","id":8,"result":capture,"error":{"code":1}}),
+            )
+            .unwrap(),
+        );
+        for raw in invalid {
+            assert!(commit_identity(&raw, 1, [0x11; 32]).is_err());
+        }
+        assert!(commit_identity(&serde_json::to_vec(&capture).unwrap(), 2, [0x11; 32]).is_err());
+        assert!(commit_identity(&serde_json::to_vec(&capture).unwrap(), 1, [0x33; 32]).is_err());
+    }
+    #[test]
+    fn prefix_identity_checked_bytes_refuses_substitution_and_symlinks() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-prefix-bytes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("capture.json");
+        fs::write(&file, b"first").unwrap();
+        let pinned: Id = Sha256::digest(b"first").into();
+        assert_eq!(checked_capture_bytes(&file, pinned).unwrap(), b"first");
+        fs::write(&file, b"second").unwrap();
+        assert!(checked_capture_bytes(&file, pinned).is_err());
+        let alias = root.join("alias.json");
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        assert!(checked_capture_bytes(&alias, Sha256::digest(b"second").into()).is_err());
+        fs::remove_file(alias).unwrap();
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     fn benchmark_plan() -> Plan {
         let mut plan: Plan =

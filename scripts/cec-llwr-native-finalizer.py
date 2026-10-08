@@ -258,10 +258,10 @@ def captured(S, run, verified, validators):
     return root
 
 
-def census(c, S, module, scenario, native, run, verified):
+def census(c, S, module, scenario, native, run, verified, authentication=None):
     output = Path(c["controller_output_directory"])
     if c["recipe"] == "two_payment_pilot":
-        got = module.census(scenario, native, run, verified)
+        got = module.census(scenario, native, run, verified, authentication)
         need(got == native.get("monetary_census"), "NATIVE_PILOT_CENSUS_DISAGREEMENT")
         return got
     if c["recipe"] == "healthy_b1":
@@ -433,7 +433,23 @@ def finalize(config_path, output):
     need(sum(p.stat().st_size for p in paths) <= 18*1024**3, "NATIVE_CAPTURE_BYTE_BOUND")
     env = {k: v for k, v in os.environ.items() if k in {"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR"}}
     env.update(CEC_ARTIFACT_STORE=str(ROOT / ".local/artifact-store"), RAYON_NUM_THREADS="2", GOMAXPROCS="1")
-    for index, capture in enumerate(captures):
+    module = load(Path(c["controller"]["path"]), "llwr_complete_native_controller")
+    authentication = None
+    if c["recipe"] == "two_payment_pilot":
+        logs = output / "prefix-authentication"
+        logs.mkdir(mode=0o700)
+        authentication = module.prefix_session(SimpleNamespace(path=run, manifest_hash=S.observe(run / "manifest.json")[0]),
+            c["immutable_roles"]["generator"], S, logs, deadline,
+            {row["path"]: row["sha256"] for row in c["source_pins"]})
+        for capture in captures:
+            authentication.authenticate(capture)
+        # All three independently authenticated corpora are reused by census;
+        # no wallet inspection or successful monetary census precedes this gate.
+        need("before_signed_replay" in native and verified is not None, "NATIVE_FINAL_CAPTURE_REQUIRED")
+        module.retained_prefix(SimpleNamespace(path=run), scenario["historical_capture"],
+                               native["before_signed_replay"], authentication)
+        module.retained_prefix(SimpleNamespace(path=run), native["before_signed_replay"], verified, authentication)
+    for index, capture in enumerate([] if authentication is not None else captures):
         root = run / capture["evidence"]
         for operator in manifest["validators"]:
             name = operator["operator_id"]
@@ -452,12 +468,12 @@ def finalize(config_path, output):
     need(before == {str(p): S.observe(p, bound=64*1024**2)[0] for p in paths}, "NATIVE_CAPTURE_CHANGED")
     S.publish(output / "signed-replay-complete.json", replay)
     need(verified is not None, "NATIVE_FINAL_CAPTURE_REQUIRED")
-    module = load(Path(c["controller"]["path"]), "llwr_complete_native_controller")
     if c["recipe"] == "two_payment_pilot":
         pilot_pins = module.census_input_pins(scenario)
         module.verify_wallet_cursors(c, S, run, verified, output, deadline)
     monetary = census(c, S, module, scenario, native,
-                     SimpleNamespace(path=run, manifest=manifest, manifest_hash=S.observe(run / "manifest.json")[0]), verified)
+                     SimpleNamespace(path=run, manifest=manifest, manifest_hash=S.observe(run / "manifest.json")[0]), verified,
+                     authentication)
     need(monetary.get("status") == "PASS", "NATIVE_ACCOUNTING_REQUIRED")
     if c["recipe"] == "two_payment_pilot":
         need(pilot_pins == module.census_input_pins(scenario), "NATIVE_PILOT_EVIDENCE_CHANGED")
@@ -491,7 +507,7 @@ def main():
             trusted = [Refused]
             for name in ("llwr_finalizer_supervisor", "llwr_complete_native_controller"):
                 module = sys.modules.get(name)
-                for owner in (module, getattr(module, "C", None)):
+                for owner in (module, getattr(module, "C", None), getattr(module, "PREFIX", None)):
                     for typename in ("Refused", "DeadlineExpired"):
                         kind = getattr(owner, typename, None)
                         if isinstance(kind, type):

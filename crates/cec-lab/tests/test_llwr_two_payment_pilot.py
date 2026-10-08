@@ -162,11 +162,10 @@ class PilotComponentTests(unittest.TestCase):
                         path.chmod(0o600)
         return before, after
 
-    def test_prefix_compares_both_kinds_all_nine_through_retained_tip(self):
+    def test_prefix_byte_identical_synthetic_json_requires_authentication(self):
         before, after = self.prefix_fixture()
-        result = self.pilot.retained_prefix(self.run, before, after)
-        self.assertEqual(result, {"status": "PASS", "validators": 9, "retained_height": 2,
-                                  "final_height": 3, "compared_files": 36})
+        with self.assertRaisesRegex(self.pilot.Refused, "PILOT_PREFIX_AUTHENTICATION_REQUIRED"):
+            self.pilot.retained_prefix(self.run, before, after)
 
     def test_prefix_refuses_each_operator_block_or_commit_at_retained_tip(self):
         before, after = self.prefix_fixture()
@@ -176,14 +175,14 @@ class PilotComponentTests(unittest.TestCase):
                 original = path.read_bytes()
                 path.write_bytes(b"CHANGED_SYNTHETIC_DATA")
                 with self.subTest(operator=operator, kind=kind), \
-                        self.assertRaisesRegex(self.pilot.Refused, "PILOT_RETAINED_PREFIX_CHANGED"):
+                        self.assertRaisesRegex(self.pilot.Refused, "PILOT_PREFIX_AUTHENTICATION_REQUIRED"):
                     self.pilot.retained_prefix(self.run, before, after)
                 path.write_bytes(original)
 
     def test_prefix_missing_capture_cannot_pass(self):
         before, after = self.prefix_fixture()
         (self.root / after["evidence"] / "v008/commit-2.json").unlink()
-        with self.assertRaises((FileNotFoundError, self.pilot.Refused)):
+        with self.assertRaisesRegex(self.pilot.Refused, "PILOT_PREFIX_AUTHENTICATION_REQUIRED"):
             self.pilot.retained_prefix(self.run, before, after)
 
     def test_prefix_refuses_rewind_or_incomplete_roster(self):

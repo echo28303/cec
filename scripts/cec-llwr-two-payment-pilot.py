@@ -32,6 +32,7 @@ def load(path, name):
     return module
 
 C = load(ROOT / "scripts/cec-llwr-benchmark-candidate.py", "llwr_pilot_maintained")
+PREFIX = load(ROOT / "scripts/cec_llwr_prefix.py", "llwr_pilot_authenticated_prefix")
 need, Refused, read, digest, atomic = C.need, C.Refused, C.read, C.digest, C.atomic
 SCHEMA = "cec-llwr-two-payment-native-plan-v1"
 RESULT = "cec-llwr-two-payment-native-result-v1"
@@ -43,6 +44,7 @@ PHASES = dict(startup_authentication_seconds=400, driver_seconds=1320, driver_su
 HELPERS = tuple(dict.fromkeys((*C.HELPERS, "scripts/cec-llwr-benchmark-candidate.py",
     "scripts/cec-llwr-runner.py", "scripts/cec-llwr-native-finalizer.py",
     "scripts/cec-llwr-owned-supervisor.py", "scripts/cec-llwr-two-payment-pilot.py",
+    "scripts/cec_llwr_prefix.py",
     "crates/cec-wallet/examples/llwr_pilot/lifecycle.rs",
     # Audit the historical bundle's unselected example claims explicitly too.
     "crates/cec-wallet/examples/llwr_runtime_recovery.rs",
@@ -261,16 +263,23 @@ def payloads(run,capture):
         and all(x["fee_atomic"]==1 for x in result.values()), "PILOT_GLOBAL_FIXED_FEE_CENSUS")
     return result
 
-def retained_prefix(run,before,after):
-    need(before["height"]<=after["height"] and before["validators"]==after["validators"]==9, "PILOT_PREFIX_HEIGHT")
-    checked=0
-    for node in (f"v{i:03}" for i in range(9)):
-        for height in range(1,before["height"]+1):
-            for kind in ("block","commit"):
-                relative=f"{node}/{kind}-{height}.json"
-                need(digest(run.path/before["evidence"]/relative)==digest(run.path/after["evidence"]/relative), "PILOT_RETAINED_PREFIX_CHANGED")
-                checked+=1
-    return dict(status="PASS",validators=9,retained_height=before["height"],final_height=after["height"],compared_files=checked)
+def prefix_session(run,generator,S,logs,deadline,source_pins,recorded_pins=None):
+    try:
+        return PREFIX.Session(run,generator,source_pins,S,logs,deadline,run.manifest_hash,recorded_pins)
+    except PREFIX.Refused as error:
+        raise Refused(str(error)) from None
+
+def retained_prefix(run,before,after,authentication=None):
+    need(type(before) is dict and type(after) is dict
+         and type(before.get("height")) is int and type(after.get("height")) is int
+         and 1<=before["height"]<=after["height"]<=4096
+         and before.get("validators")==after.get("validators")==9, "PILOT_PREFIX_HEIGHT")
+    need(type(authentication) is PREFIX.Session and authentication.run==run.path,
+         "PILOT_PREFIX_AUTHENTICATION_REQUIRED")
+    try:
+        return authentication.compare(before,after)
+    except PREFIX.Refused as error:
+        raise Refused(str(error)) from None
 
 def account_delta(before_map,after_map,pilot_ids,historical_ids):
     need(set(before_map)<=set(after_map) and all(before_map[k]==after_map[k] for k in before_map), "PILOT_LEDGER_REWOUND")
@@ -341,13 +350,13 @@ def verify_protected_wallets(scenario,run):
             and C.private(p)==p and digest(p)==expected,"PILOT_UNRELATED_WALLET_CHANGED")
     return dict(status="PASS",files=len(rows),closure_sha256=__import__("hashlib").sha256(C.encoded(rows)).hexdigest())
 
-def census(scenario,native,run,verified):
+def census(scenario,native,run,verified,authentication=None):
+    before=native["before_signed_replay"]
+    prefix=retained_prefix(run,before,verified,authentication)
+    old=scenario["historical_capture"]
+    retained_prefix(run,old,before,authentication)
     evidence_pins=census_input_pins(scenario)
     protected=verify_protected_wallets(scenario,run)
-    before=native["before_signed_replay"]
-    prefix=retained_prefix(run,before,verified)
-    old=scenario["historical_capture"]
-    retained_prefix(run,old,before)
     initial_map,final_map=payloads(run,before),payloads(run,verified)
     old_map=payloads(run,old)
     historical=set(scenario["historical_known_effects"])
@@ -463,7 +472,7 @@ def verify_wallet_cursors(c,S,run,verified,output,deadline):
     need(pins=={p:S.observe(Path(p))[0] for p in pins},"PILOT_INSPECTION_CHANGED")
     atomic(output/"wallet-cursors.json",dict(status="PASS",heights=sorted(states),files_sha256=pins))
 
-def live_finalize(value,run,result,S,deadline):
+def live_finalize(value,run,result,S,deadline,authentication=None):
     output=Path(value["output_directory"])
     result["live_finalization_started_monotonic_ns"]=time.monotonic_ns()
     try:
@@ -472,7 +481,7 @@ def live_finalize(value,run,result,S,deadline):
         final=run.verify()
         atomic(output/"final-signed.json",final)
         result["after_signed_replay"]=final
-        result["monetary_census"]=census(value,result,run,final)
+        result["monetary_census"]=census(value,result,run,final,authentication)
     except BaseException as error:
         result["status"]="FAIL"
         result["census_failure_code"]=str(error) if isinstance(error,Refused) and C.SAFE.fullmatch(str(error)) else "PILOT_FINAL_CAPTURE_OR_CENSUS_FAILED"
@@ -509,6 +518,7 @@ def inner(args):
     output=Path(value["output_directory"])
     result=read(output/"result.json")
     origin=time.monotonic();end=origin+PHASES["controller_seconds"]
+    authentication=None
     result["inner_started_monotonic_ns"]=time.monotonic_ns()
     def interrupted(_n,_f):raise Refused("PILOT_ABSOLUTE_PHASE_DEADLINE")
     saved={sig:signal.getsignal(sig) for sig in (signal.SIGALRM,signal.SIGTERM,signal.SIGINT)}
@@ -518,7 +528,12 @@ def inner(args):
         run.start();result["native_started"]=True
         result["startup_complete_monotonic_ns"]=time.monotonic_ns()
         before=run.verify();atomic(output/"before-signed.json",before);result["before_signed_replay"]=before
-        retained_prefix(run,value["historical_capture"],before)
+        identity_logs=output/"prefix-authentication";identity_logs.mkdir(mode=0o700)
+        image=candidate["roles"]["generator"]
+        generator=dict(path=str(store.verify(image["sha256"],image["bytes"])),sha256=image["sha256"])
+        authentication=prefix_session(run,generator,S,identity_logs,end-PHASES["native_cleanup_seconds"],
+            {str(ROOT/name):sha for name,sha in value["source_sha256"].items()})
+        retained_prefix(run,value["historical_capture"],before,authentication)
         result["before_authentication_complete_monotonic_ns"]=time.monotonic_ns()
         signal.setitimer(signal.ITIMER_REAL,0)
         atomic(output/"result.json",result,replace=True)
@@ -540,7 +555,7 @@ def inner(args):
         result["failure_code"]=str(error) if isinstance(error,Refused) and C.SAFE.fullmatch(str(error)) else "PILOT_STARTUP_OR_DRIVER_FAILED"
     finally:
         signal.setitimer(signal.ITIMER_REAL,0)
-        live_finalize(value,run,result,S,min(time.monotonic()+PHASES["live_finalization_seconds"],end-PHASES["native_cleanup_seconds"]))
+        live_finalize(value,run,result,S,min(time.monotonic()+PHASES["live_finalization_seconds"],end-PHASES["native_cleanup_seconds"]),authentication)
         cleanup(run,result,end)
         result["inner_finished_monotonic_ns"]=time.monotonic_ns()
         atomic(output/"result.json",result,replace=True)
