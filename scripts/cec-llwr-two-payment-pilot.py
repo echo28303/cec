@@ -37,9 +37,10 @@ need, Refused, read, digest, atomic = C.need, C.Refused, C.read, C.digest, C.ato
 SCHEMA = "cec-llwr-two-payment-native-plan-v1"
 RESULT = "cec-llwr-two-payment-native-result-v1"
 ROLE = "llwr_runtime_benchmark"
-ATTEMPT = "B1-N9-03-PILOT-cont02"
-ALLOWANCE_REFERENCE = ROOT / ".local/llwr-v1.0-20261005/two-payment-pilot-20261008-01/attempt-ledger.final.json"
-ALLOWANCE_SHA256 = "c50b2cf978332c308069c59bf3029a1ae05d2f30b0e31834dad8c099c2f41853"
+ATTEMPT = "B1-N9-03-PILOT-cont03"
+AUTHORIZATION_ID = "LLWR-CONT03-20261008"
+ALLOWANCE_REFERENCE = ROOT / ".local/llwr-v1.0-20261005/two-payment-pilot-retry-20261008-01/attempt-ledger.final.json"
+ALLOWANCE_SHA256 = "238250f967f660287fcac846f6b7087aec45044404c27eb3c2f2bf03071dc7eb"
 PHASES = dict(startup_authentication_seconds=450, driver_seconds=1320, driver_supervision_cleanup_seconds=65,
               live_finalization_seconds=450, native_cleanup_seconds=100,
               controller_seconds=2400, offline_finalization_seconds=800,
@@ -76,49 +77,66 @@ def allowance_reference(value):
     need(pin==dict(path=str(ALLOWANCE_REFERENCE),sha256=ALLOWANCE_SHA256), "PILOT_ALLOWANCE_REFERENCE")
     return read(C.private(checked_pin(pin)))
 
-def ledger_check(value, ledger, plan_hash, charged, reference=None):
+def extension_authorization(value):
+    pin=value.get("authorization_extension")
+    auth=read(C.private(checked_pin(pin)))
+    expected=dict(schema="cec-llwr-retained-extension-v1",authorization_id=AUTHORIZATION_ID,
+        terminal_ledger=value["allowance_reference"],attempt_id=ATTEMPT,network_attempt_id="B1-N9-03",
+        additional_fresh_initializations=0,additional_retained_continuations=1,
+        **{k:value[k] for k in ("run_directory","run_id","manifest_sha256")})
+    need(auth==expected,"PILOT_EXACT_EXTENSION_AUTHORIZATION")
+    return auth
+
+def ledger_check(value, ledger, plan_hash, charged, reference=None, authorization=None):
     need(value.get("attempt_id")==ATTEMPT, "PILOT_EXACT_ATTEMPT_ID")
     reference=allowance_reference(value) if reference is None else reference
-    for item in (reference,ledger):
+    authorization=extension_authorization(value) if authorization is None else authorization
+    for item,maximum in ((reference,28),(ledger,29)):
         need(item.get("goal")=="CEC-LLWR-v1.0" and item.get("schema")=="cec-llwr-run-ledger-v1", "PILOT_LEDGER_GOAL")
         rows=item.get("attempts")
-        need(type(rows) is list and len(rows)<=28 and all(type(r) is dict for r in rows), "PILOT_FINITE_LEDGER")
+        need(type(rows) is list and len(rows)<=maximum and all(type(r) is dict for r in rows), "PILOT_FINITE_LEDGER")
         ids=[r.get("attempt_id") for r in rows]
         need(all(type(x) is str and x for x in ids) and len(ids)==len(set(ids)), "PILOT_DUPLICATE_ATTEMPT")
-        # The four original rows without the flag remain consumed.
-        counts=Counter(r.get("kind") for r in rows if r.get("budget_consumed",True))
-        budget=item.get("budget",{})
-        need(counts["fresh_initialization"]==budget.get("fresh_initializations_consumed")==12
-            and counts["retained_continuation"]==budget.get("retained_continuations_consumed")
-            and counts["retained_continuation"]<=16
-            and budget.get("max_fresh_network_initializations")==12
-            and budget.get("max_retained_network_continuations")==16
-            and budget.get("fresh_initializations_limit")==12
-            and budget.get("retained_continuations_limit")==16, "PILOT_ALLOWANCE")
     original=reference["attempts"]
-    old=[r for r in original if r["attempt_id"]=="B1-N9-03-PILOT-cont01"]
-    need(len(original)==27 and reference["budget"]["retained_continuations_consumed"]==15
-        and len(old)==1 and old[0].get("end") is not None
-        and old[0].get("outcome")=="FAIL_PRE_WALLET_RETAINED_PREFIX_COMPARISON"
-        and old[0].get("budget_consumed") is True
-        and not any(r["attempt_id"]==ATTEMPT for r in original), "PILOT_SUPPLEMENTARY_ALLOWANCE")
+    counts=Counter(r.get("kind") for r in original if r.get("budget_consumed",True))
+    budget=reference.get("budget",{})
+    need(counts["fresh_initialization"]==budget.get("fresh_initializations_consumed")==12
+        and counts["retained_continuation"]==budget.get("retained_continuations_consumed")==16
+        and budget.get("max_fresh_network_initializations")==12
+        and budget.get("max_retained_network_continuations")==16
+        and budget.get("fresh_initializations_limit")==12
+        and budget.get("retained_continuations_limit")==16
+        and ledger.get("budget")==budget, "PILOT_ALLOWANCE")
+    old={r["attempt_id"]:r for r in original if r["attempt_id"] in
+         ("B1-N9-03-PILOT-cont01","B1-N9-03-PILOT-cont02")}
+    need(len(original)==28 and len(old)==2
+        and all(r.get("end") is not None and r.get("budget_consumed") is True for r in old.values())
+        and old["B1-N9-03-PILOT-cont01"].get("outcome")=="FAIL_PRE_WALLET_RETAINED_PREFIX_COMPARISON"
+        and old["B1-N9-03-PILOT-cont02"].get("outcome")=="FAIL_PRE_WALLET_SUPERVISOR_TIMER_CONTRACT"
+        and not any(r["attempt_id"]==ATTEMPT for r in original), "PILOT_TERMINAL_ORIGINAL_ALLOWANCE")
     rows=ledger["attempts"]
-    need(rows[:27]==original, "PILOT_HISTORICAL_ROWS_CHANGED")
+    need(rows[:28]==original, "PILOT_HISTORICAL_ROWS_CHANGED")
+    debit=int(charged)
+    expected={**authorization,"authorization_pin":value["authorization_extension"],
+        "retained_continuations_consumed":debit,"remaining":1-debit,
+        "lifetime_retained_continuations_consumed":16+debit}
+    need(ledger.get("authorization_extension")==expected,"PILOT_EXTENSION_ACCOUNTING")
     matching=[r for r in rows if r.get("attempt_id")==ATTEMPT]
     if charged:
-        need(len(rows)==28 and len(matching)==1
-            and ledger["budget"]["retained_continuations_consumed"]==16, "PILOT_PRECHARGED_ROW_REQUIRED")
+        need(len(rows)==29 and len(matching)==1, "PILOT_PRECHARGED_ROW_REQUIRED")
         r=matching[0]
         need(r.get("kind")=="retained_continuation" and r.get("budget_consumed") is True
             and r.get("end") is None and r.get("outcome")=="CONTINUATION_DECLARED"
+            and r.get("authorization_id")==AUTHORIZATION_ID
             and r.get("network_attempt_id")=="B1-N9-03"
             and r.get("prospective_plan",{}).get("plan_sha256")==plan_hash
-            and r.get("state_identity",{}).get("run_directory")==value["run_directory"]
-            and r.get("state_identity",{}).get("manifest_sha256")==value["manifest_sha256"]
-            and r.get("state_identity",{}).get("run_id")==value["run_id"], "PILOT_EXACT_ATTEMPT")
+            and r.get("state_identity",{})=={k:value[k] for k in ("run_directory","run_id","manifest_sha256")},
+            "PILOT_EXACT_ATTEMPT")
     else:
-        need(len(rows)==27 and not matching
-            and ledger["budget"]["retained_continuations_consumed"]==15, "PILOT_ONE_REMAINING_AUTHORIZATION")
+        need(len(rows)==28 and not matching, "PILOT_ONE_REMAINING_AUTHORIZATION")
+
+def invocation_check(value, run):
+    need(not (run.path/"evidence"/(value["attempt_id"]+"-invoked.json")).exists(),"PILOT_ATTEMPT_CLOSED")
 
 def runtime_argv(value, driver_path):
     return [str(driver_path), "--pilot-plan", value["driver_plan"]["path"], "--socket-root", value["socket_root"]]
@@ -146,14 +164,15 @@ def qualified_prefix_applicability(receipt,c,S,scenario,expected_roles,current):
     need(qualified.get("generator")==c["immutable_roles"]["generator"]
         and qualified.get("helper")==c["immutable_roles"]["helper"], "PILOT_PREFIX_QUALIFIED_ROLES")
     # Authorization-path edits do not invalidate unchanged genuine verifier work.
-    verifier_claims={**C.compiled_inventory(),
-        **{name:current[name] for name in ("scripts/cec_llwr_prefix.py","tools/engine-observer/main.go")}}
+    composed="launch_composition" in receipt
+    verifier_names=("tools/engine-observer/main.go",) if composed else ("scripts/cec_llwr_prefix.py","tools/engine-observer/main.go")
+    verifier_claims={**C.compiled_inventory(), **{name:current[name] for name in verifier_names}}
     need(all(source_pins.get(str(ROOT/name))==sha==current.get(name)
         for name,sha in verifier_claims.items()), "PILOT_PREFIX_QUALIFIED_SOURCE")
     captures=inputs.get("captures")
     need(type(captures) is list and len(captures)==3
         and [x.get("height") for x in captures]==[524,535,541]
-        and captures[2]==scenario["historical_capture"], "PILOT_PREFIX_QUALIFIED_REFERENCE")
+        and (composed or captures[2]==scenario["historical_capture"]), "PILOT_PREFIX_QUALIFIED_REFERENCE")
     comparisons=qualified.get("comparisons",{})
     need(set(comparisons)=={"controller_startup_old_before","finalizer_before_final","historical_old_final"}
         and all(x.get("status")=="PASS" and x.get("validators")==9
@@ -174,6 +193,8 @@ def qualified_prefix_applicability(receipt,c,S,scenario,expected_roles,current):
         index=int(relative.split("-")[1])
         need(identity.get("schema")=="cec-authenticated-prefix-v1"
             and identity.get("summary")==captures[index]["verified"], "PILOT_PREFIX_QUALIFIED_IDENTITIES")
+    if composed:
+        composed_applicability(receipt,c,scenario,current,captures)
     # Preserve the original all-nine paired replay at the older retained head.
     previous=read(checked_pin(receipt["previous_applicability"]))
     paired=read(checked_pin(previous["paired_receipt"]),32*1024**2)
@@ -194,18 +215,83 @@ def qualified_prefix_applicability(receipt,c,S,scenario,expected_roles,current):
         and all(r.get("historical")==r.get("current")==captures[0]["verified"]
                 and r.get("historical_exit")==r.get("current_exit")==0 for r in rows), "PILOT_PREFIX_PAIRED_LINEAGE")
 
+def composed_applicability(receipt,c,scenario,current,captures):
+    review=read(checked_pin(receipt["supervision_review"]))
+    prior=read(checked_pin(receipt["supervision_source_pins"]))
+    need(review.get("status")=="PASS_SCOPED_EXECUTED_COMPOSITION"
+        and review.get("unresolved")==[] and review.get("selected_pass")==205
+        and review.get("selected_fail")==0 and review.get("native_fresh")==review.get("native_retained")==0
+        and review.get("candidate_pins_sha256")==receipt["supervision_source_pins"]["sha256"],
+        "PILOT_SUPERVISION_QUALIFICATION")
+    paths=("scripts/cec_llwr_prefix.py","scripts/cec-llwr-owned-supervisor.py","scripts/cec-llwr-native-finalizer.py")
+    need(all(prior.get(name)==current.get(name) for name in paths),"PILOT_SUPERVISION_UNCHANGED_PATHS")
+    launch=read(checked_pin(receipt["launch_composition"]))
+    need(launch.get("schema")=="cec-llwr-pilot-cont03-composition-v1"
+        and launch.get("status")=="PASS_COMPONENT_SUPERVISION" and launch.get("case")=="sequence"
+        and launch.get("source_sha256")==current
+        and launch.get("unchanged_orchestration_sha256")=={name:current[name] for name in paths}
+        and launch.get("controller_sha256")==current["scripts/cec-llwr-two-payment-pilot.py"]
+        and launch.get("native_debit")==dict(fresh=0,retained=0)
+        and launch.get("actor_marker")=="COMPONENT_ONLY"
+        and launch.get("finalization")==dict(signed_replay="PASS",financial="MISSING_EXPECTED_COMPONENT_REFUSAL"),
+        "PILOT_FINAL_COMPOSED_SOURCE")
+    output=read(checked_pin(launch["output"]))
+    need(output.get("case")=="sequence" and output.get("status")=="PASS_COMPONENT"
+        and output.get("actor_launched") is True and output.get("controller_failure") is None
+        and output.get("controller_result")=="FAIL"
+        and output.get("census_failure")=="PILOT_FINAL_CAPTURE_OR_CENSUS_FAILED"
+        and output.get("owned_children_remaining")==0 and output.get("timer_remaining")==0.0
+        and output.get("native_debit")==0,"PILOT_FINAL_COMPOSED_EXECUTION")
+    lineage=read(checked_pin(receipt["retained_lineage"]))
+    native=read(checked_pin(lineage["native"]),32*1024**2)
+    final=native.get("after_signed_replay")
+    need(lineage.get("schema")=="cec-llwr-pilot-retry-closed-accounting-v1"
+        and lineage.get("status")=="FAIL_PRE_WALLET_SUPERVISOR_TIMER_CONTRACT"
+        and native.get("attempt_id")=="B1-N9-03-PILOT-cont02"
+        and native.get("manifest_sha256")==receipt["run_manifest_sha256"]
+        and final==scenario["historical_capture"] and final.get("height")==552
+        and final.get("validators")==9 and final.get("status")=="PASS"
+        and lineage.get("independent_signed_replay",{}).get("status")=="PASS"
+        and lineage.get("independent_signed_replay",{}).get("before_after_equal") is True
+        and lineage.get("public",{}).get("reference_height")==captures[2]["height"]
+        and lineage.get("public",{}).get("final_summary")==final.get("verified"),"PILOT_RETAINED_AUTHENTICATED_LINEAGE")
+    pins=lineage.get("identity_output_pins")
+    need(type(pins) is dict and len(pins)==27,"PILOT_RETAINED_LINEAGE_IDENTITIES")
+    groups={i:[] for i in range(3)}
+    for path,sha in pins.items():
+        match=re.fullmatch(r"capture-([012])-v(00[0-8])",Path(path).parent.name)
+        need(match is not None and Path(path).name=="identity.json","PILOT_RETAINED_LINEAGE_IDENTITIES")
+        report=read(checked_pin(dict(path=path,sha256=sha)),32*1024**2)
+        need(report.get("schema")=="cec-authenticated-prefix-v1","PILOT_RETAINED_LINEAGE_IDENTITIES")
+        groups[int(match[1])].append((match[2],report))
+    expected_summaries=(native["before_signed_replay"]["verified"],final["verified"],captures[2]["verified"])
+    for index,rows in groups.items():
+        need(sorted(node for node,_ in rows)==[f"{i:03}" for i in range(9)]
+            and all(report.get("summary")==expected_summaries[index] for _,report in rows),
+            "PILOT_RETAINED_LINEAGE_IDENTITIES")
+    for node in (f"{i:03}" for i in range(9)):
+        reports=[dict(groups[i])[node] for i in range(3)]
+        need(reports[0].get("context")==reports[1].get("context")==reports[2].get("context")
+            and all(len(r.get("blocks",[]))==expected_summaries[i]["height"] for i,r in enumerate(reports)),
+            "PILOT_RETAINED_LINEAGE_PREFIX")
+        sequences=[tuple(tuple(b[k] for k in PREFIX.IDENTITY) for b in r["blocks"]) for r in reports]
+        need(sequences[0]==sequences[1][:len(sequences[0])]
+            and sequences[2]==sequences[1][:len(sequences[2])],"PILOT_RETAINED_LINEAGE_PREFIX")
+
 def replay_applicability(c,S,runtime,runtime_sources,scenario,manifest,source_map):
     """Pilot-only current oracle contract; no historical recipe is widened."""
     historical=read(checked_pin(c["historical_runtime"]))
     receipt=read(checked_pin(c["replay_applicability"]))
     keys={"schema","status","runtime_build","candidate_build","historical_runtime_sha256","run_manifest_sha256",
           "current_roles","unchanged_source_sha256","changed_source_sha256"}
-    reused=receipt.get("schema")=="cec-llwr-pilot-prefix-qualification-applicability-v1"
+    composed=receipt.get("schema")=="cec-llwr-pilot-supervision-qualification-applicability-v1"
+    reused=composed or receipt.get("schema")=="cec-llwr-pilot-prefix-qualification-applicability-v1"
     keys |= {"qualification","qualified_source_pins","qualification_inputs","previous_applicability"} if reused else {"paired_receipt"}
+    if composed:keys |= {"supervision_review","supervision_source_pins","launch_composition","retained_lineage"}
     need(historical==runtime and set(receipt)==keys
-        and (receipt["schema"]=="cec-llwr-pilot-prefix-qualification-applicability-v1" if reused
+        and (receipt["schema"] in {"cec-llwr-pilot-prefix-qualification-applicability-v1","cec-llwr-pilot-supervision-qualification-applicability-v1"} if reused
              else receipt["schema"]=="cec-llwr-pilot-prospective-replay-applicability-v1")
-        and receipt["status"]==("PASS_REUSED_AUTHENTICATED_PREFIX_QUALIFICATION" if reused else "PASS_PAIRED_CAPTURED_PREFIX")
+        and receipt["status"]==("PASS_REUSED_VERIFIER_AND_EXECUTED_COMPOSITION" if composed else "PASS_REUSED_AUTHENTICATED_PREFIX_QUALIFICATION" if reused else "PASS_PAIRED_CAPTURED_PREFIX")
         and receipt["runtime_build"]==scenario["runtime_build"]
         and receipt["candidate_build"]==scenario["candidate_build"]
         and receipt["historical_runtime_sha256"]==c["historical_runtime"]["sha256"]
@@ -253,7 +339,7 @@ def preflight(args, *, charged=False, inner=False):
     value=read(args.plan)
     keys={"schema","goal","attempt_id","run_directory","run_id","manifest_sha256","output_directory",
           "socket_root","runtime_build","candidate_build","driver_plan","source_sha256","historical_capture",
-          "historical_known_effects","protected_wallet_files","phase_budgets","allowance_reference"}
+          "historical_known_effects","protected_wallet_files","phase_budgets","allowance_reference","authorization_extension"}
     need(type(value) is dict and set(value)==keys and value["schema"]==SCHEMA
         and value["goal"]=="CEC-LLWR-v1.0" and value["attempt_id"]==ATTEMPT
         and value["phase_budgets"]==PHASES, "PILOT_PLAN_SCHEMA")
@@ -322,6 +408,7 @@ def preflight(args, *, charged=False, inner=False):
         p=run.path/relative
         need(p.resolve(strict=True)==p and p.is_relative_to(run.path) and digest(p)==expected, "PILOT_UNRELATED_WALLET_CHANGED")
     if not inner:
+        invocation_check(value,run)
         C.load("scripts/cec-contention-recovery.py","llwr_pilot_host").host_preflight()
         for row in run.manifest["validators"]:
             for field in ("api_address","abci_address","engine_rpc","engine_p2p"):
@@ -706,10 +793,11 @@ def controller_phases(value,run,store,candidate,S,phases=None):
 
 def execute(args):
     value,run,_,_=preflight(args,charged=True)
+    invocation_check(value,run)
     output=Path(value["output_directory"]);output.mkdir(mode=0o700)
-    need(not (run.path/"evidence"/(value["attempt_id"]+"-invoked.json")).exists(),"PILOT_ATTEMPT_CLOSED")
     invoked=dict(schema="cec-llwr-two-payment-invocation-v1",attempt_id=value["attempt_id"],plan_sha256=digest(args.plan),
-        retained_debit=1,fresh_debit=0,monotonic_ns=time.monotonic_ns(),utc=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()))
+        authorization_id=AUTHORIZATION_ID,authorization_extension=value["authorization_extension"],
+        retained_debit=1,fresh_debit=0,lifetime_retained_consumed=17,monotonic_ns=time.monotonic_ns(),utc=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()))
     atomic(run.path/"evidence"/(value["attempt_id"]+"-invoked.json"),invoked)
     result=dict(schema=RESULT,status="RUNNING",attempt_id=value["attempt_id"],plan_sha256=digest(args.plan),
         manifest_sha256=run.manifest_hash,planned=2,cleanup="PENDING",native_started=False)
