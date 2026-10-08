@@ -76,13 +76,13 @@ class PilotComponentTests(unittest.TestCase):
         value = dict.fromkeys(("schema", "goal", "attempt_id", "run_directory", "run_id",
                               "manifest_sha256", "output_directory", "socket_root", "runtime_build",
                               "candidate_build", "driver_plan", "source_sha256", "historical_capture",
-                              "historical_known_effects", "protected_wallet_files", "phase_budgets"))
-        value.update(schema=T.SCHEMA, goal="CEC-LLWR-v1.0", attempt_id="B1-N9-03-PILOT-cont01",
+                              "historical_known_effects", "protected_wallet_files", "phase_budgets", "allowance_reference"))
+        value.update(schema=T.SCHEMA, goal="CEC-LLWR-v1.0", attempt_id=T.ATTEMPT,
                      phase_budgets=T.PHASES)
         missing = copy.deepcopy(value)
         missing.pop("driver_plan")
         for changed in (missing, dict(value, unexpected=True), dict(value, schema="other"),
-                        dict(value, phase_budgets=dict(T.PHASES, driver_seconds=1321))):
+                        dict(value, phase_budgets=dict(T.PHASES, driver_seconds=T.PHASES["driver_seconds"]+1))):
             with self.subTest(change=changed), patch.object(T.C, "private"), \
                     patch.object(T, "read", return_value=changed), \
                     patch.object(T, "sources") as sources, \
@@ -101,10 +101,15 @@ class PilotComponentTests(unittest.TestCase):
 
     def test_phase_reserves_fit_absolute_deadline(self):
         p = self.pilot.PHASES
-        self.assertLessEqual(p["controller_seconds"], 2400)
+        self.assertEqual(p["startup_authentication_seconds"], 450)
+        self.assertEqual(p["live_finalization_seconds"], 450)
+        self.assertLessEqual(p["controller_seconds"] + 75, 2500)
+        self.assertLessEqual(p["startup_authentication_seconds"] + p["driver_seconds"]
+                             + p["driver_supervision_cleanup_seconds"] + p["live_finalization_seconds"]
+                             + p["native_cleanup_seconds"], p["controller_seconds"])
         self.assertLessEqual(p["driver_seconds"], 1320)
-        self.assertEqual(p["offline_finalization_seconds"], 900)
-        self.assertLessEqual(p["controller_seconds"] + p["offline_finalization_seconds"]
+        self.assertEqual(p["offline_finalization_seconds"], 800)
+        self.assertLessEqual(2500 + p["offline_finalization_seconds"]
                              + 2 * p["runner_cleanup_seconds"] + p["publication_seconds"],
                              p["absolute_seconds"])
         self.assertEqual(p["absolute_seconds"], 3600)
@@ -284,6 +289,49 @@ class PilotComponentTests(unittest.TestCase):
         self.assertEqual(result["failure_code"], "SYNTHETIC_START_FAILURE")
         self.assertEqual(result["census_failure_code"], "SYNTHETIC_CAPTURE_FAILURE")
         self.assertEqual(result["cleanup"], "STOPPED_REAPED")
+
+    def inner_prefix_actor_fixture(self, failed):
+        T=self.pilot
+        value={"output_directory":str(self.root),"source_sha256":{},"historical_capture":{"height":541,"validators":9},
+               "driver_plan":{"path":"/synthetic/bound-driver-plan.json"},"socket_root":"/synthetic/ipc"}
+        result={"status":"RUNNING","cleanup":"PENDING"}
+        self.run.verify.return_value={"height":548,"validators":9}
+        candidate={"roles":{"generator":{"sha256":"a"*64,"bytes":1},T.ROLE:{"sha256":"b"*64,"bytes":1}}}
+        store=Mock();store.verify.return_value=Path("/synthetic/immutable-generator")
+        auth=object.__new__(T.PREFIX.Session);auth.run=self.run.path
+        auth.compare=Mock(side_effect=T.PREFIX.Refused("PREFIX_AUTHENTICATION") if failed else None,
+                          return_value={"status":"PASS"})
+        supervisor=Mock();supervisor.supervise.return_value={"failure":None,"exit_code":0,
+            "cleanup":{"remaining_owned":0,"census_complete":True},"resources_closed":True}
+        libc=Mock();libc.prctl.return_value=0
+        with patch.object(T,"preflight",return_value=(value,self.run,store,candidate)), \
+             patch.object(T.C.b,"require_isolated_namespace"), \
+             patch("subprocess.run",return_value=SimpleNamespace(returncode=0)), \
+             patch.object(T.ctypes,"CDLL",return_value=libc), \
+             patch.object(T.C,"load",return_value=supervisor), \
+             patch.object(T,"read",return_value=result),patch.object(T,"atomic"), \
+             patch.object(T.signal,"signal"),patch.object(T.signal,"setitimer"), \
+             patch.object(T,"prefix_session",return_value=auth), \
+             patch.object(T,"live_finalize") as final,patch.object(T,"cleanup") as cleanup:
+            code=T.inner(SimpleNamespace(parent_netns="1:2"))
+        auth.compare.assert_called_once_with(value["historical_capture"],self.run.verify.return_value)
+        final.assert_called_once();cleanup.assert_called_once()
+        return supervisor,result,code,value
+
+    def test_valid_newer_authenticated_prefix_continues_to_exact_actor_interface(self):
+        supervisor,result,code,value=self.inner_prefix_actor_fixture(False)
+        supervisor.supervise.assert_called_once()
+        argv=supervisor.supervise.call_args.args[0]
+        self.assertEqual(argv[1:],["--pilot-plan",value["driver_plan"]["path"],"--socket-root",value["socket_root"]])
+        self.assertEqual(supervisor.supervise.call_args.args[4],self.pilot.PHASES["driver_seconds"])
+        self.assertEqual(result["status"],"PASS")
+
+    def test_failed_authenticated_prefix_prevents_actor_work_and_preserves_failure(self):
+        supervisor,result,code,_=self.inner_prefix_actor_fixture(True)
+        supervisor.supervise.assert_not_called()
+        self.assertEqual(code,1)
+        self.assertEqual(result["failure_code"],"PREFIX_AUTHENTICATION")
+        self.assertEqual(result["status"],"FAIL")
 
     def census_fixture(self):
         before = {"height": 1, "validators": 9, "tag": "before"}
@@ -504,8 +552,8 @@ class PilotComponentTests(unittest.TestCase):
         value = dict.fromkeys(("schema", "goal", "attempt_id", "run_directory", "run_id",
                               "manifest_sha256", "output_directory", "socket_root", "runtime_build",
                               "candidate_build", "driver_plan", "source_sha256", "historical_capture",
-                              "historical_known_effects", "protected_wallet_files", "phase_budgets"))
-        value.update(schema=T.SCHEMA, goal="CEC-LLWR-v1.0", attempt_id="B1-N9-03-PILOT-cont01",
+                              "historical_known_effects", "protected_wallet_files", "phase_budgets", "allowance_reference"))
+        value.update(schema=T.SCHEMA, goal="CEC-LLWR-v1.0", attempt_id=T.ATTEMPT,
                      run_directory=str(run_path), run_id="synthetic-run", manifest_sha256="f" * 64,
                      output_directory=str(output), source_sha256={}, phase_budgets=T.PHASES,
                      historical_capture={"height": 1}, driver_plan={"path": str(args.driver_plan), "sha256": "0" * 64})
@@ -729,6 +777,110 @@ class PilotComponentTests(unittest.TestCase):
                     self.assertRaisesRegex(self.pilot.Refused, "PILOT_REPLAY_CURRENT_SOURCE_CLOSURE"):
                 self.check_replay_applicability(fixture)
 
+    def qualified_prefix_fixture(self):
+        T=self.pilot
+        run=self.root
+        roles={r:{"path":str(run/f"synthetic-{r}"),"sha256":"a"*64} for r in ("generator","helper")}
+        c={"immutable_roles":roles,"run_directory":str(run),"run_id":"synthetic-run",
+           "historical_runtime":{"sha256":"b"*64}}
+        pins={k:{"path":str(run/f"{k}.json"),"sha256":"c"*64} for k in
+              ("qualification","qualified_source_pins","qualification_inputs","previous_applicability")}
+        pins["run_manifest_sha256"]="d"*64
+        captures=[{"height":h,"verified":{"height":h,"synthetic":"summary"}} for h in (524,535,541)]
+        scenario={"historical_capture":captures[2],"runtime_build":"synthetic-old"}
+        current={"crates/synthetic.rs":"e"*64,"scripts/cec_llwr_prefix.py":"f"*64,
+                 "tools/engine-observer/main.go":"5"*64}
+        q={"schema":"cec-llwr-prefix-repair-retained-qualification-v1","status":"PASS_COMPONENT_PREFIX_ONLY",
+           "genuine_node_replays":27,"validators_each":9,"corpus_heights":[524,535,541],"replays_complete":True,
+           "native_debit":{"fresh":0,"retained":0},"source_pins_sha256":"c"*64,
+           "generator":roles["generator"],"helper":roles["helper"],"capture_files_preserved":28803,
+           "comparisons":{k:{"status":"PASS","validators":9,"contract":"INDEPENDENT_AUTHENTICATION_COMMON_PREFIX"}
+                          for k in ("controller_startup_old_before","finalizer_before_final","historical_old_final")},
+           "identity_output_pins":{f"capture-{i}-v{j:03}/identity.json":"1"*64 for i in range(3) for j in range(9)}}
+        previous={"schema":"cec-llwr-pilot-prospective-replay-applicability-v1","status":"PASS_PAIRED_CAPTURED_PREFIX",
+                  "runtime_build":"synthetic-old","historical_runtime_sha256":"b"*64,"run_manifest_sha256":"d"*64,
+                  "current_roles":{},"paired_receipt":{"path":str(run/"paired.json"),"sha256":"2"*64}}
+        paired={"schema":"cec-llwr-pilot-dual-replay-v1","status":"PASS","run_id":"synthetic-run",
+                "manifest_sha256":"d"*64,"capture":captures[0],"current_roles":{},"source_before_after_equal":True,
+                "input_before_sha256":"3"*64,"input_after_sha256":"3"*64,
+                "observations":[{"operator":f"v{j:03}","historical":captures[0]["verified"],
+                                 "current":captures[0]["verified"],"historical_exit":0,"current_exit":0} for j in range(9)]}
+        docs={pins["qualification"]["path"]:q,
+              pins["qualified_source_pins"]["path"]:{str(ROOT/k):v for k,v in current.items()},
+              pins["qualification_inputs"]["path"]:{"captures":captures,
+                    "capture_files_sha256":{str(run/"evidence"/f"synthetic-{i}.json"):"4"*64 for i in range(28803)}},
+              pins["previous_applicability"]["path"]:previous,str(run/"paired.json"):paired}
+        docs.update({str(run/"retained-authentication"/key):{"schema":"cec-authenticated-prefix-v1",
+                     "summary":captures[int(key.split("-")[1])]["verified"]} for key in q["identity_output_pins"]})
+        return pins,c,scenario,current,docs
+
+    def check_qualified_prefix(self,fixture):
+        T=self.pilot
+        receipt,c,scenario,current,docs=fixture
+        with patch.object(T,"checked_pin",side_effect=lambda row:Path(row["path"])), \
+             patch.object(T,"read",side_effect=lambda path,*args:docs[str(path)]), \
+             patch.object(T.C,"compiled_inventory",return_value={"crates/synthetic.rs":"e"*64}):
+            T.qualified_prefix_applicability(receipt,c,Mock(),scenario,{},current)
+
+    def test_qualification_reuse_binds_preserved_inputs_all_identities_and_original_pair(self):
+        self.check_qualified_prefix(self.qualified_prefix_fixture())
+
+    def test_qualification_input_reader_forwards_finite_32_mib_bound(self):
+        T=self.pilot
+        fixture=self.qualified_prefix_fixture();receipt,c,scenario,current,docs=fixture
+        observed=[]
+        def bounded_read(path,*args):
+            observed.append((str(path),args))
+            return docs[str(path)]
+        with patch.object(T,"checked_pin",side_effect=lambda row:Path(row["path"])), \
+             patch.object(T,"read",side_effect=bounded_read), \
+             patch.object(T.C,"compiled_inventory",return_value={"crates/synthetic.rs":"e"*64}):
+            T.qualified_prefix_applicability(receipt,c,Mock(),scenario,{},current)
+        self.assertIn((receipt["qualification_inputs"]["path"],(32*1024**2,)),observed)
+
+    def test_qualification_reuse_refuses_changed_comparator_role_source_or_reference(self):
+        for mutation,error in (("comparator","PILOT_PREFIX_QUALIFIED_SOURCE"),("generator","PILOT_PREFIX_QUALIFIED_ROLES"),("helper","PILOT_PREFIX_QUALIFIED_ROLES"),
+                               ("compiled_source","PILOT_PREFIX_QUALIFIED_SOURCE"),("helper_source","PILOT_PREFIX_QUALIFIED_SOURCE"),("identity_summary","PILOT_PREFIX_QUALIFIED_IDENTITIES"),
+                               ("reference","PILOT_PREFIX_QUALIFIED_REFERENCE"),("missing_identity","PILOT_PREFIX_QUALIFIED_IDENTITIES"),
+                               ("pair_missing_node","PILOT_PREFIX_PAIRED_LINEAGE")):
+            fixture=self.qualified_prefix_fixture();receipt,c,scenario,current,docs=fixture
+            q=docs[receipt["qualification"]["path"]]
+            if mutation=="comparator":current["scripts/cec_llwr_prefix.py"]="0"*64
+            elif mutation=="generator":q["generator"]={"path":"/synthetic/stale","sha256":"0"*64}
+            elif mutation=="helper":q["helper"]={"path":"/synthetic/stale","sha256":"0"*64}
+            elif mutation=="compiled_source":current["crates/synthetic.rs"]="0"*64
+            elif mutation=="helper_source":current["tools/engine-observer/main.go"]="0"*64
+            elif mutation=="identity_summary":docs[str(self.root/"retained-authentication/capture-2-v008/identity.json")]["summary"]={}
+            elif mutation=="reference":scenario["historical_capture"]={"height":524}
+            elif mutation=="missing_identity":q["identity_output_pins"].pop("capture-2-v008/identity.json")
+            else:docs[str(self.root/"paired.json")]["observations"].pop()
+            with self.subTest(mutation=mutation),self.assertRaisesRegex(self.pilot.Refused,error):
+                self.check_qualified_prefix(fixture)
+
+    def test_qualification_reuse_refuses_actual_changed_capture_or_identity_bytes(self):
+        T=self.pilot
+        original_check=T.checked_pin
+        for kind in ("capture","identity"):
+            fixture=self.qualified_prefix_fixture();receipt,c,scenario,current,docs=fixture
+            if kind=="capture":
+                pins=docs[receipt["qualification_inputs"]["path"]]["capture_files_sha256"]
+                selected=next(iter(pins))
+            else:
+                pins=docs[receipt["qualification"]["path"]]["identity_output_pins"]
+                relative=next(iter(pins));selected=str(self.root/"retained-authentication"/relative)
+            p=Path(selected);p.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+            p.write_bytes(b"SYNTHETIC_ORIGINAL");p.chmod(0o600)
+            sha=hashlib.sha256(p.read_bytes()).hexdigest()
+            pins[selected if kind=="capture" else relative]=sha
+            p.write_bytes(b"SYNTHETIC_CHANGED")
+            def checked(row):
+                return original_check(row) if row["path"]==selected else Path(row["path"])
+            with self.subTest(kind=kind),patch.object(T,"checked_pin",side_effect=checked), \
+                 patch.object(T,"read",side_effect=lambda path,*args:docs[str(path)]), \
+                 patch.object(T.C,"compiled_inventory",return_value={"crates/synthetic.rs":"e"*64}), \
+                 self.assertRaisesRegex(T.Refused,"PILOT_PIN_CHANGED"):
+                T.qualified_prefix_applicability(receipt,c,Mock(),scenario,{},current)
+
     def legacy_ledger_fixture(self):
         rows = [{"attempt_id": f"synthetic-fresh-{i}", "kind": "fresh_initialization", "budget_consumed": True}
                 for i in range(12)]
@@ -736,32 +888,92 @@ class PilotComponentTests(unittest.TestCase):
                  for i in range(14)]
         for index in (0, 1, 12, 13):
             rows[index].pop("budget_consumed")
-        ledger = {"goal": "CEC-LLWR-v1.0", "attempts": rows,
-                  "budget": {"fresh_initializations_consumed": 12, "retained_continuations_consumed": 14,
-                             "max_fresh_network_initializations": 12, "max_retained_network_continuations": 16}}
-        scenario = {"attempt_id": "synthetic-new-pilot", "run_directory": "/synthetic/original-run"}
+        rows.append({"attempt_id": "B1-N9-03-PILOT-cont01", "kind": "retained_continuation",
+                     "budget_consumed": True, "end": "synthetic-closed",
+                     "outcome": "FAIL_PRE_WALLET_RETAINED_PREFIX_COMPARISON"})
+        ledger = {"goal": "CEC-LLWR-v1.0", "schema": "cec-llwr-run-ledger-v1", "attempts": rows,
+                  "budget": {"fresh_initializations_consumed": 12, "retained_continuations_consumed": 15,
+                             "max_fresh_network_initializations": 12, "max_retained_network_continuations": 16,
+                             "fresh_initializations_limit": 12, "retained_continuations_limit": 16}}
+        scenario = {"attempt_id": self.pilot.ATTEMPT, "run_directory": "/synthetic/original-run",
+                    "run_id": "synthetic-run", "manifest_sha256": "f" * 64}
         return scenario, ledger
 
-    def test_four_legacy_missing_budget_flags_remain_consumed(self):
-        scenario, ledger = self.legacy_ledger_fixture()
-        self.assertEqual(sum("budget_consumed" not in row for row in ledger["attempts"]), 4)
-        self.pilot.ledger_check(scenario, ledger, "0" * 64, False)
-        ledger["budget"]["retained_continuations_consumed"] = 12
-        with self.assertRaisesRegex(self.pilot.Refused, "PILOT_ALLOWANCE"):
-            self.pilot.ledger_check(scenario, ledger, "0" * 64, False)
-
-    def test_current_precharge_requires_explicit_consumed_flag_despite_legacy_default(self):
-        scenario, ledger = self.legacy_ledger_fixture()
-        row = {"attempt_id": scenario["attempt_id"], "kind": "retained_continuation", "budget_consumed": True,
+    def charge_fixture(self, scenario, reference):
+        ledger=copy.deepcopy(reference)
+        ledger["attempts"].append({"attempt_id": scenario["attempt_id"], "kind": "retained_continuation", "budget_consumed": True,
                "end": None, "outcome": "CONTINUATION_DECLARED", "network_attempt_id": "B1-N9-03",
                "prospective_plan": {"plan_sha256": "0" * 64},
-               "state_identity": {"run_directory": scenario["run_directory"]}}
-        ledger["attempts"].append(row)
-        ledger["budget"]["retained_continuations_consumed"] = 15
-        self.pilot.ledger_check(scenario, ledger, "0" * 64, True)
-        row.pop("budget_consumed")
+               "state_identity": {k:scenario[k] for k in ("run_directory","run_id","manifest_sha256")}})
+        ledger["budget"]["retained_continuations_consumed"] = 16
+        return ledger
+
+    def test_four_legacy_missing_budget_flags_remain_consumed(self):
+        scenario, reference = self.legacy_ledger_fixture()
+        self.assertEqual(sum("budget_consumed" not in row for row in reference["attempts"]), 4)
+        self.pilot.ledger_check(scenario, reference, "0" * 64, False, reference)
+        ledger=copy.deepcopy(reference)
+        ledger["budget"]["retained_continuations_consumed"] = 14
+        with self.assertRaisesRegex(self.pilot.Refused, "PILOT_ALLOWANCE"):
+            self.pilot.ledger_check(scenario, ledger, "0" * 64, False, reference)
+
+    def test_current_precharge_requires_explicit_consumed_flag_despite_legacy_default(self):
+        scenario, reference = self.legacy_ledger_fixture()
+        ledger=self.charge_fixture(scenario,reference)
+        self.pilot.ledger_check(scenario, ledger, "0" * 64, True, reference)
+        ledger["attempts"][-1].pop("budget_consumed")
         with self.assertRaisesRegex(self.pilot.Refused, "PILOT_EXACT_ATTEMPT"):
-            self.pilot.ledger_check(scenario, ledger, "0" * 64, True)
+            self.pilot.ledger_check(scenario, ledger, "0" * 64, True, reference)
+
+    def test_cont02_transition_is_exactly_15_to_16_without_historical_mutation(self):
+        scenario, reference=self.legacy_ledger_fixture()
+        before=copy.deepcopy(reference)
+        self.pilot.ledger_check(scenario,reference,"0"*64,False,reference)
+        ledger=self.charge_fixture(scenario,reference)
+        self.pilot.ledger_check(scenario,ledger,"0"*64,True,reference)
+        self.assertEqual(reference,before)
+        self.assertEqual(ledger["attempts"][:27],reference["attempts"])
+        with self.assertRaisesRegex(self.pilot.Refused,"PILOT_ONE_REMAINING_AUTHORIZATION"):
+            self.pilot.ledger_check(scenario,ledger,"0"*64,False,reference)
+
+    def test_closed_old_and_unallocated_new_attempt_ids_refused(self):
+        scenario,reference=self.legacy_ledger_fixture()
+        for attempt in ("B1-N9-03-PILOT-cont01","B1-N9-03-PILOT-cont03"):
+            with self.subTest(attempt=attempt),self.assertRaisesRegex(self.pilot.Refused,"PILOT_EXACT_ATTEMPT_ID"):
+                self.pilot.ledger_check(dict(scenario,attempt_id=attempt),reference,"0"*64,False,reference)
+
+    def test_duplicate_or_seventeenth_row_refused(self):
+        scenario,reference=self.legacy_ledger_fixture()
+        ledger=self.charge_fixture(scenario,reference)
+        for row in (copy.deepcopy(ledger["attempts"][-1]),dict(ledger["attempts"][-1],attempt_id="cont03")):
+            changed=copy.deepcopy(ledger);changed["attempts"].append(row)
+            with self.subTest(row=row),self.assertRaisesRegex(self.pilot.Refused,"PILOT_FINITE_LEDGER"):
+                self.pilot.ledger_check(scenario,changed,"0"*64,True,reference)
+        changed=copy.deepcopy(ledger);changed["attempts"][-1]["attempt_id"]=changed["attempts"][0]["attempt_id"]
+        with self.assertRaisesRegex(self.pilot.Refused,"PILOT_DUPLICATE_ATTEMPT"):
+            self.pilot.ledger_check(scenario,changed,"0"*64,True,reference)
+
+    def test_inconsistent_supplement_or_rewritten_closed_row_refused(self):
+        scenario,reference=self.legacy_ledger_fixture()
+        ledger=self.charge_fixture(scenario,reference)
+        for field in ("run_id","manifest_sha256","run_directory"):
+            changed=copy.deepcopy(ledger);changed["attempts"][-1]["state_identity"][field]="foreign"
+            with self.subTest(field=field),self.assertRaisesRegex(self.pilot.Refused,"PILOT_EXACT_ATTEMPT"):
+                self.pilot.ledger_check(scenario,changed,"0"*64,True,reference)
+        changed=copy.deepcopy(ledger);changed["attempts"][-2]["end"]=None
+        with self.assertRaisesRegex(self.pilot.Refused,"PILOT_HISTORICAL_ROWS_CHANGED"):
+            self.pilot.ledger_check(scenario,changed,"0"*64,True,reference)
+        changed=copy.deepcopy(reference);changed["attempts"][-1]["end"]=None
+        with self.assertRaisesRegex(self.pilot.Refused,"PILOT_SUPPLEMENTARY_ALLOWANCE"):
+            self.pilot.ledger_check(scenario,ledger,"0"*64,True,changed)
+        changed=copy.deepcopy(ledger);changed["attempts"][-1]["end"]="closed"
+        with self.assertRaisesRegex(self.pilot.Refused,"PILOT_EXACT_ATTEMPT"):
+            self.pilot.ledger_check(scenario,changed,"0"*64,True,reference)
+
+    def test_allowance_reference_cannot_substitute_older_raw_ledger(self):
+        T=self.pilot
+        with self.assertRaisesRegex(T.Refused,"PILOT_ALLOWANCE_REFERENCE"):
+            T.allowance_reference({"allowance_reference":{"path":"/synthetic/raw-ledger","sha256":T.ALLOWANCE_SHA256}})
 
     def supervised_receipt_fixture(self, exit_code):
         supervisor = load("scripts/cec-llwr-owned-supervisor.py", f"pilot_receipt_process_owner_{exit_code}")
