@@ -6,7 +6,7 @@ use crate::{
     joint_head::{self, OpenedJointHead, ProtectedReadLease},
     observer::{self, BlockEvidence, NativePrefix, ReplayError, ReplayWork, TreeWorkSummary},
 };
-use cec_core::{wire::Context, Id};
+use cec_core::{Id, wire::Context};
 use cec_ledger::{
     page_store::{self, Budget, Change, Coverage, PageStore, Root},
     paged_state::{PagedLedger, PagedStateDescriptor},
@@ -15,7 +15,7 @@ use cec_ledger::{
 use sha2::{Digest, Sha256};
 use std::{
     path::Path,
-    sync::{atomic::AtomicBool, Arc},
+    sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -757,6 +757,37 @@ pub fn bootstrap_with_cancel(
     cancel: Arc<AtomicBool>,
     deadline: Instant,
 ) -> Result<CompletedReplay, ReplayError> {
+    bootstrap_with_cancel_observed(
+        genesis,
+        head,
+        directory,
+        helper,
+        engine_genesis_file,
+        blocks_directory,
+        end_height,
+        cancel,
+        deadline,
+        None,
+    )
+}
+/// Timing DATA only; this neither creates nor substitutes replay authority.
+pub struct GenesisImportObservation {
+    pub started: Instant,
+    pub finished: Instant,
+    pub completed: bool,
+}
+pub fn bootstrap_with_cancel_observed(
+    genesis: &ApplicationGenesis,
+    head: &OpenedJointHead,
+    directory: &Path,
+    helper: &Path,
+    engine_genesis_file: &Path,
+    blocks_directory: &Path,
+    end_height: u64,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+    import_observation: Option<&mut Option<GenesisImportObservation>>,
+) -> Result<CompletedReplay, ReplayError> {
     crate::native::check_control(&cancel, deadline)?;
     match head.continuation() {
         Err(joint_head::Error::MigrationRequired) => {}
@@ -786,6 +817,7 @@ pub fn bootstrap_with_cancel(
         basis,
         cancel,
         deadline,
+        import_observation,
     )
 }
 
@@ -801,6 +833,7 @@ fn full_from_genesis(
     basis: ReplayBasis,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
+    import_observation: Option<&mut Option<GenesisImportObservation>>,
 ) -> Result<CompletedReplay, ReplayError> {
     crate::native::check_control(&cancel, deadline)?;
     if end_height > i64::MAX as u64 {
@@ -813,8 +846,17 @@ fn full_from_genesis(
         cancel.clone(),
         deadline,
     )?;
-    let ledger = PagedLedger::import_genesis_reusing_objects(directory, genesis.ledger())
-        .map_err(|source| with_prior_work(ReplayError::from(source), &genesis_work))?;
+    let import_started = import_observation.as_ref().map(|_| Instant::now());
+    let imported = PagedLedger::import_genesis_reusing_objects(directory, genesis.ledger());
+    if let (Some(observation), Some(started)) = (import_observation, import_started) {
+        *observation = Some(GenesisImportObservation {
+            started,
+            finished: Instant::now(),
+            completed: imported.is_ok(),
+        });
+    }
+    let ledger =
+        imported.map_err(|source| with_prior_work(ReplayError::from(source), &genesis_work))?;
     let evidence = evidence_store(directory, genesis)
         .map_err(|source| with_prior_work(source, &genesis_work))?;
     let evidence_root = evidence.empty_root();
@@ -1102,6 +1144,7 @@ pub fn repair_with_cancel(
         basis,
         cancel.clone(),
         deadline,
+        None,
     )?;
     let finish = (|| {
         crate::native::check_control(&cancel, deadline)?;

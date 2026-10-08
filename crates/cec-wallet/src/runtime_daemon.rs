@@ -25,16 +25,20 @@ use std::{
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
+
+#[path = "runtime_admission.rs"]
+pub mod admission;
+use admission::{Branch, Stage, Trace};
 
 type Id = [u8; 32];
 const LEGACY: &[u8] = b"CEC-WALLET-HEAD-v1\n";
 const JOINT: &[u8] = b"CEC-WALLET-JOINT-HEAD-v2\n";
 const START_TIMEOUT: Duration = Duration::from_secs(1800);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, thiserror::Error)]
 pub enum RuntimeError {
     #[error("INVALID_RUNTIME_CONFIGURATION")]
     Configuration,
@@ -108,12 +112,28 @@ impl RuntimeEnvironment {
     /// Uses one admission deadline through native bootstrap. Finite profile and
     /// crypto calls check it before/after; outer supervision bounds that quantum.
     pub fn load_until(configuration: &Path, deadline: Instant) -> Result<Self> {
+        Self::load_until_observed(configuration, deadline, None)
+    }
+    pub fn load_until_observed(
+        configuration: &Path,
+        deadline: Instant,
+        trace: Option<&Trace>,
+    ) -> Result<Self> {
+        admission::measure(trace, Stage::EnvironmentLoad, || {
+            Self::load_inner(configuration, deadline, trace)
+        })
+    }
+    fn load_inner(configuration: &Path, deadline: Instant, trace: Option<&Trace>) -> Result<Self> {
         let deadline = deadline.min(Instant::now() + START_TIMEOUT);
         check_deadline(deadline)?;
-        let config = Config::read(configuration).map_err(|_| RuntimeError::Configuration)?;
-        let genesis = config
-            .bootstrap_with_cancel(Arc::new(AtomicBool::new(false)), deadline)
-            .map_err(|_| RuntimeError::Bootstrap)?;
+        let config = admission::measure(trace, Stage::Configuration, || {
+            Config::read(configuration).map_err(|_| RuntimeError::Configuration)
+        })?;
+        let genesis = admission::measure(trace, Stage::Bootstrap, || {
+            config
+                .bootstrap_with_cancel(Arc::new(AtomicBool::new(false)), deadline)
+                .map_err(|_| RuntimeError::Bootstrap)
+        })?;
         check_deadline(deadline)?;
         Ok(Self {
             genesis: Arc::new(genesis),
@@ -152,9 +172,34 @@ impl RuntimeEnvironment {
         options: RuntimeOpenOptions,
         deadline: Instant,
     ) -> Result<RuntimeHandle> {
+        self.start_until_observed(configuration, socket, options, deadline, None)
+    }
+    /// Observations grant no authority and never change admission options or deadlines.
+    pub fn start_until_observed(
+        &self,
+        configuration: &Path,
+        socket: &Path,
+        options: RuntimeOpenOptions,
+        deadline: Instant,
+        trace: Option<&Trace>,
+    ) -> Result<RuntimeHandle> {
+        admission::measure(trace, Stage::RuntimeStart, || {
+            self.start_inner(configuration, socket, options, deadline, trace)
+        })
+    }
+    fn start_inner(
+        &self,
+        configuration: &Path,
+        socket: &Path,
+        options: RuntimeOpenOptions,
+        deadline: Instant,
+        trace: Option<&Trace>,
+    ) -> Result<RuntimeHandle> {
         let deadline = deadline.min(Instant::now() + START_TIMEOUT);
         check_deadline(deadline)?;
-        let config = self.configuration(configuration)?;
+        let config = admission::measure(trace, Stage::Configuration, || {
+            self.configuration(configuration)
+        })?;
         if !socket.is_absolute()
             || options
                 .offline_height
@@ -169,6 +214,12 @@ impl RuntimeEnvironment {
         let object_files = objects.join("objects");
         let public_pages = public_pages(&config);
         let selected = selected_format(&config.keyring_dir)?;
+        if let Some(trace) = trace {
+            trace.branch(match selected {
+                SelectedFormat::Legacy => Branch::Legacy,
+                SelectedFormat::Joint => Branch::Joint,
+            });
+        }
         if selected == SelectedFormat::Legacy && !options.migrate_legacy {
             return Err(RuntimeError::MigrationRequired);
         }
@@ -186,36 +237,45 @@ impl RuntimeEnvironment {
         let context = self.context();
         let (wallet, view) = match selected {
             SelectedFormat::Joint => {
-                let id = wallet_identity(&config.keyring_dir)?;
-                let head = OpenedJointHead::open(&config.keyring_dir, &object_files, context, id)
-                    .map_err(head_error)?;
-                let store = WalletStore::open_joint(&objects, head).map_err(wallet_error)?;
-                let view = VerifiedIncremental::restore(
-                    &self.genesis,
-                    store.joint_head().map_err(wallet_error)?,
-                    &public_pages,
-                )
-                .map_err(|_| RuntimeError::PublicCacheRepairRequired)?;
+                let store = admission::measure(trace, Stage::ProtectedOpen, || {
+                    let id = wallet_identity(&config.keyring_dir)?;
+                    let head =
+                        OpenedJointHead::open(&config.keyring_dir, &object_files, context, id)
+                            .map_err(head_error)?;
+                    WalletStore::open_joint(&objects, head).map_err(wallet_error)
+                })?;
+                let view = admission::measure(trace, Stage::IndexedRootRestore, || {
+                    VerifiedIncremental::restore(
+                        &self.genesis,
+                        store.joint_head().map_err(wallet_error)?,
+                        &public_pages,
+                    )
+                    .map_err(|_| RuntimeError::PublicCacheRepairRequired)
+                })?;
                 (WalletV2::from_store(store), view)
             }
             SelectedFormat::Legacy => {
-                let mut locked = LockedLegacySource::open(&config.wallet_dir, &config.keyring_dir)
-                    .map_err(wallet_error)?;
-                let id = locked.prepare_wallet_identity().map_err(wallet_error)?;
-                let source = locked.release().map_err(wallet_error)?;
+                let (source, head) = admission::measure(trace, Stage::ProtectedOpen, || {
+                    let mut locked =
+                        LockedLegacySource::open(&config.wallet_dir, &config.keyring_dir)
+                            .map_err(wallet_error)?;
+                    let id = locked.prepare_wallet_identity().map_err(wallet_error)?;
+                    let source = locked.release().map_err(wallet_error)?;
+                    let head = OpenedJointHead::open_for_migration(
+                        &config.keyring_dir,
+                        &object_files,
+                        context,
+                        id,
+                        source.expected_anchor_sha(),
+                    )
+                    .map_err(head_error)?;
+                    Ok((source, head))
+                })?;
                 let floor = source
                     .disk_data()
                     .observed
                     .as_ref()
                     .map_or(0, |floor| floor.height);
-                let head = OpenedJointHead::open_for_migration(
-                    &config.keyring_dir,
-                    &object_files,
-                    context,
-                    id,
-                    source.expected_anchor_sha(),
-                )
-                .map_err(head_error)?;
                 let cancel = Arc::new(AtomicBool::new(false));
                 let history_config = HistoryConfig {
                     address: config.api_address,
@@ -224,105 +284,131 @@ impl RuntimeEnvironment {
                 };
                 // This is the explicit cold migration oracle. The final
                 // download result retains its cache lease through verification.
-                let (target, downloaded, offline_cache) = if let Some(target) =
-                    options.offline_height
-                {
-                    let lease = CacheLock::open(&config).map_err(|_| RuntimeError::History)?;
-                    (target, None, Some(lease))
-                } else {
-                    let mut after = 0;
-                    let mut captured_target = None;
-                    loop {
-                        check_deadline(deadline)?;
-                        let result = runtime_history::download_suffix(
-                            &history_config,
-                            after,
-                            runtime_history::MAX_TURN,
-                            cancel.clone(),
-                            deadline,
-                        )
-                        .map_err(|_| RuntimeError::History)?;
-                        let wanted = *captured_target.get_or_insert(result.observed_tip.max(floor));
-                        if result.target_height < after || result.observed_tip < floor {
-                            return Err(RuntimeError::History);
+                let (target, downloaded, offline_cache) =
+                    admission::measure(trace, Stage::HistoryDownload, || {
+                        if let Some(target) = options.offline_height {
+                            let lease =
+                                CacheLock::open(&config).map_err(|_| RuntimeError::History)?;
+                            Ok((target, None, Some(lease)))
+                        } else {
+                            let mut after = 0;
+                            let mut captured_target = None;
+                            loop {
+                                check_deadline(deadline)?;
+                                let result = runtime_history::download_suffix(
+                                    &history_config,
+                                    after,
+                                    runtime_history::MAX_TURN,
+                                    cancel.clone(),
+                                    deadline,
+                                )
+                                .map_err(|_| RuntimeError::History)?;
+                                let wanted =
+                                    *captured_target.get_or_insert(result.observed_tip.max(floor));
+                                if result.target_height < after || result.observed_tip < floor {
+                                    return Err(RuntimeError::History);
+                                }
+                                after = result.target_height;
+                                if after >= wanted {
+                                    break Ok((wanted, Some(result), None));
+                                }
+                                drop(result);
+                            }
                         }
-                        after = result.target_height;
-                        if after >= wanted {
-                            break (wanted, Some(result), None);
-                        }
-                        drop(result);
-                    }
-                };
+                    })?;
                 if target < floor {
                     return Err(RuntimeError::History);
                 }
-                let completed = incremental::bootstrap_with_cancel(
-                    &self.genesis,
-                    &head,
-                    &public_pages,
-                    &config.native_observer,
-                    &config.engine_genesis_file,
-                    &config.history_cache,
-                    target,
-                    cancel,
-                    deadline,
-                )
-                .map_err(|_| RuntimeError::History)?;
+                let completed = admission::measure(trace, Stage::NativeVerification, || {
+                    let mut imported = None;
+                    let result = incremental::bootstrap_with_cancel_observed(
+                        &self.genesis,
+                        &head,
+                        &public_pages,
+                        &config.native_observer,
+                        &config.engine_genesis_file,
+                        &config.history_cache,
+                        target,
+                        cancel,
+                        deadline,
+                        trace.map(|_| &mut imported),
+                    );
+                    if let (Some(trace), Some(imported)) = (trace, imported) {
+                        trace
+                            .begin_at(Stage::PublicGenesisImport, imported.started)
+                            .finish_at(
+                                imported.finished,
+                                (!imported.completed).then_some(RuntimeError::History),
+                            );
+                    }
+                    result.map_err(|_| RuntimeError::History)
+                })?;
                 drop(downloaded);
                 drop(offline_cache);
-                let engine = IndexedStore::stage_joint_migration(
-                    &objects,
-                    head,
-                    source.original_ciphertext(),
-                )
-                .map_err(wallet_error)?;
-                let result = WalletV2::migrate(
-                    source,
-                    engine,
-                    &self.genesis.crypto(),
-                    &self.genesis,
-                    completed,
-                    &public_pages,
-                )
-                .map_err(wallet_error)?;
+                let engine = admission::measure(trace, Stage::Persistence, || {
+                    IndexedStore::stage_joint_migration(
+                        &objects,
+                        head,
+                        source.original_ciphertext(),
+                    )
+                    .map_err(wallet_error)
+                })?;
+                let result = admission::measure(trace, Stage::Migration, || {
+                    WalletV2::migrate_observed(
+                        source,
+                        engine,
+                        &self.genesis.crypto(),
+                        &self.genesis,
+                        completed,
+                        &public_pages,
+                        trace,
+                    )
+                    .map_err(wallet_error)
+                })?;
                 check_deadline(deadline)?;
                 result
             }
         };
         check_deadline(deadline)?;
-        let proof_pool = if let Some(pool) = &self.shared_proof_pool {
-            pool.clone()
-        } else {
-            Arc::new(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(config.proof_threads)
-                    .build()
-                    .map_err(|_| RuntimeError::Admission)?,
-            )
-        };
+        let proof_pool = admission::measure(trace, Stage::ProofPool, || {
+            Ok(if let Some(pool) = &self.shared_proof_pool {
+                pool.clone()
+            } else {
+                Arc::new(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(config.proof_threads)
+                        .build()
+                        .map_err(|_| RuntimeError::Admission)?,
+                )
+            })
+        })?;
         let report = Arc::new(Mutex::new(None));
-        let mut backend = RuntimeBackend::new(
-            wallet,
-            view,
-            RuntimeBackendConfig {
-                endpoints: vec![config.api_address],
-                rpc_timeout: Duration::from_secs(30),
-                job_timeout: Duration::from_secs(1800),
-                max_response: 64 * 1024 * 1024,
-                max_sync_blocks: runtime_history::MAX_TURN,
-                genesis: self.genesis.clone(),
-                observer: config.native_observer,
-                engine_genesis: config.engine_genesis_file,
-                block_cache: config.history_cache,
-                public_pages,
-            },
-            self.genesis.crypto(),
-        )
-        .map_err(|_| RuntimeError::Admission)?;
+        let mut backend = admission::measure(trace, Stage::BackendStart, || {
+            RuntimeBackend::new(
+                wallet,
+                view,
+                RuntimeBackendConfig {
+                    endpoints: vec![config.api_address],
+                    rpc_timeout: Duration::from_secs(30),
+                    job_timeout: Duration::from_secs(1800),
+                    max_response: 64 * 1024 * 1024,
+                    max_sync_blocks: runtime_history::MAX_TURN,
+                    genesis: self.genesis.clone(),
+                    observer: config.native_observer,
+                    engine_genesis: config.engine_genesis_file,
+                    block_cache: config.history_cache,
+                    public_pages,
+                },
+                self.genesis.crypto(),
+            )
+            .map_err(|_| RuntimeError::Admission)
+        })?;
         backend.set_proof_pool(proof_pool);
         backend.set_report_sink(report.clone());
         check_deadline(deadline)?;
-        let actor = RuntimeActor::start(socket, backend).map_err(|_| RuntimeError::Admission)?;
+        let actor = admission::measure(trace, Stage::ActorStart, || {
+            RuntimeActor::start(socket, backend).map_err(|_| RuntimeError::Admission)
+        })?;
         if check_deadline(deadline).is_err() {
             actor.shutdown().map_err(|_| RuntimeError::Stop)?;
             return Err(RuntimeError::Deadline);

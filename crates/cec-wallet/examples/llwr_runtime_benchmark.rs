@@ -10,11 +10,14 @@
 mod trust_inputs;
 use cec_wallet::{
     runtime_client::{RetainedCommand, RuntimeClient},
-    runtime_daemon::{RuntimeEnvironment, RuntimeHandle, RuntimeOpenOptions},
+    runtime_daemon::{
+        RuntimeEnvironment, RuntimeError, RuntimeHandle, RuntimeOpenOptions,
+        admission::{Stage, Trace},
+    },
     runtime_ipc::{CommandProgress, ResponseStatus, RuntimeResponse, TypedRuntimeCommand},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -24,8 +27,9 @@ use std::{
     path::{Component, Path, PathBuf},
     process::ExitCode,
     sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -44,11 +48,7 @@ fn checked<T, E>(result: std::result::Result<T, E>, code: &'static str) -> Resul
     result.map_err(|_| Failure(code))
 }
 fn need(value: bool, code: &'static str) -> Result<()> {
-    if value {
-        Ok(())
-    } else {
-        Err(Failure(code))
-    }
+    if value { Ok(()) } else { Err(Failure(code)) }
 }
 fn ns(origin: Instant) -> u64 {
     origin.elapsed().as_nanos().try_into().unwrap_or(u64::MAX)
@@ -600,6 +600,84 @@ fn user_action(log: &Log, index: usize, started: Instant, mut detail: Value) -> 
 fn response(log: &Log, index: usize, value: &RuntimeResponse) -> Result<()> {
     checked(log.lock(), "JOURNAL_LOCK")?.response(index, value)
 }
+fn admit(
+    environment: &RuntimeEnvironment,
+    slot: &Slot,
+    index: usize,
+    log: &Log,
+    deadline: Instant,
+    options: RuntimeOpenOptions,
+    observed: bool,
+) -> Result<(RuntimeHandle, [u64; 2])> {
+    let called = Instant::now();
+    let origin = checked(log.lock(), "JOURNAL_LOCK")?.origin;
+    let origin_acquired = Instant::now();
+    let before = called
+        .duration_since(origin)
+        .as_nanos()
+        .try_into()
+        .unwrap_or(u64::MAX);
+    let trace = observed.then(|| Trace::new(origin));
+    let initial = trace
+        .as_ref()
+        .map(|trace| trace.begin_at(Stage::InitialJournal, called));
+    if let Some(trace) = &trace {
+        trace
+            .begin_at(Stage::JournalWait, called)
+            .finish_at(origin_acquired, None);
+    }
+    let wait = trace.as_ref().map(|trace| trace.begin(Stage::JournalWait));
+    let acquired = checked(log.lock(), "JOURNAL_LOCK");
+    if let Some(span) = wait {
+        span.finish(acquired.as_ref().err().map(|_| RuntimeError::Admission));
+    }
+    let mut journal = acquired?;
+    let emit = trace
+        .as_ref()
+        .map(|trace| trace.begin(Stage::JournalSerializationDurability));
+    let emitted = journal.emit(index, "runtime_open_started", json!({"slot":slot.index}));
+    if let Some(span) = emit {
+        span.finish(emitted.as_ref().err().map(|_| RuntimeError::Admission));
+    }
+    drop(journal);
+    if let Some(span) = initial {
+        span.finish(emitted.as_ref().err().map(|_| RuntimeError::Admission));
+    }
+    emitted?;
+    let admitted = environment.start_until_observed(
+        &slot.config,
+        &slot.socket,
+        options,
+        deadline,
+        trace.as_ref(),
+    );
+    let bounds = [before, ns(origin)];
+    // This projection contains finite enums/booleans/nanoseconds only. Publishing
+    // it happens after the admission bounds; no logger lock covers startup.
+    if let Some(trace) = &trace {
+        event(
+            log,
+            index,
+            "runtime_admission_timing",
+            checked(
+                serde_json::to_value(trace.snapshot()),
+                "ADMISSION_TIMING_ENCODING",
+            )?,
+        )?;
+    }
+    match admitted {
+        Ok(handle) => Ok((handle, bounds)),
+        Err(error) => {
+            event(
+                log,
+                index,
+                "runtime_admission_failure",
+                json!({"outcome":"RUNTIME_ADMISSION_UNKNOWN","error_class":error}),
+            )?;
+            Err(Failure("RUNTIME_ADMISSION_UNKNOWN"))
+        }
+    }
+}
 struct Session {
     slot: Slot,
     handle: Option<RuntimeHandle>,
@@ -615,27 +693,18 @@ impl Session {
         log: &Log,
         deadline: Instant,
     ) -> Result<Self> {
-        let origin = checked(log.lock(), "JOURNAL_LOCK")?.origin;
-        let before = ns(origin);
-        event(
-            log,
+        let (handle, bounds) = admit(
+            environment,
+            slot,
             index,
-            "runtime_open_started",
-            json!({"slot":slot.index}),
+            log,
+            deadline,
+            RuntimeOpenOptions {
+                migrate_legacy: true,
+                offline_height: None,
+            },
+            std::env::var_os("CEC_LLWR_ADMISSION_TIMING").is_some_and(|value| value == "1"),
         )?;
-        let handle = checked(
-            environment.start_until(
-                &slot.config,
-                &slot.socket,
-                RuntimeOpenOptions {
-                    migrate_legacy: true,
-                    offline_height: None,
-                },
-                deadline,
-            ),
-            "RUNTIME_ADMISSION_UNKNOWN",
-        )?;
-        let bounds = [before, ns(origin)];
         let out = Self {
             slot: slot.clone(),
             handle: Some(handle),
@@ -2387,6 +2456,249 @@ fn main() -> ExitCode {
 mod plan_tests {
     use super::*;
     #[test]
+    #[ignore = "explicit public signed offline config and dedicated fresh component state; zero native launches"]
+    fn signed_offline_admission_branches_and_four_workers() {
+        fn must<T, E>(v: std::result::Result<T, E>, code: &'static str) -> T {
+            v.unwrap_or_else(|_| panic!("{code}"))
+        }
+        let template_path = PathBuf::from(
+            std::env::var_os("CEC_LLWR_ADMISSION_CONFIG600").expect("COMPONENT_CONFIG_REQUIRED"),
+        );
+        let template: Value = must(
+            serde_json::from_slice(&must(
+                read(&template_path, MAX_CONFIG),
+                "COMPONENT_CONFIG_READ",
+            )),
+            "COMPONENT_CONFIG_CODEC",
+        );
+        let root = template_path.parent().expect("COMPONENT_PARENT");
+        let height: u64 = std::env::var("CEC_LLWR_ADMISSION_HEIGHT")
+            .expect("COMPONENT_HEIGHT_REQUIRED")
+            .parse()
+            .expect("COMPONENT_HEIGHT_CODEC");
+        assert!(height > 0 && height <= 8192, "COMPONENT_HEIGHT_BOUND");
+        let sockets = PathBuf::from(
+            std::env::var_os("CEC_LLWR_ADMISSION_SOCKET_ROOT").expect("COMPONENT_SOCKETS_REQUIRED"),
+        );
+        must(private(root, true), "COMPONENT_OWNER_ROOT");
+        must(private(&sockets, true), "COMPONENT_OWNER_SOCKETS");
+        let genesis_path = PathBuf::from(
+            template["engine_genesis_file"]
+                .as_str()
+                .expect("COMPONENT_GENESIS"),
+        );
+        assert!(
+            must(file_hash(&genesis_path), "COMPONENT_GENESIS_PIN")
+                == template["expected_engine_sha256"],
+            "COMPONENT_GENESIS_PIN"
+        );
+        let genesis: Value = must(
+            serde_json::from_slice(&must(
+                fs::read(&genesis_path),
+                "COMPONENT_PUBLIC_GENESIS_READ",
+            )),
+            "COMPONENT_PUBLIC_GENESIS_CODEC",
+        );
+        let descriptor = must(
+            cec_ledger::NetworkDescriptor::parse(&must(
+                hex::decode(
+                    genesis["app_state"]["network_descriptor_hex"]
+                        .as_str()
+                        .expect("COMPONENT_DESCRIPTOR"),
+                ),
+                "COMPONENT_DESCRIPTOR_CODEC",
+            )),
+            "COMPONENT_DESCRIPTOR_VALIDATION",
+        );
+        let mut slots = Vec::new();
+        for index in 0..5 {
+            let directory = root.join(format!("wallet-{index}"));
+            must(
+                fs::DirBuilder::new().mode(0o700).create(&directory),
+                "COMPONENT_FRESH_DIRECTORY",
+            );
+            let mut config = template.clone();
+            config["wallet_dir"] = json!(directory.join("wallet"));
+            config["keyring_dir"] = json!(directory.join("keyring"));
+            config["public_pages_v2"] = json!(directory.join("public"));
+            config["history_cache"] = json!(root.join(format!("history-{index}")));
+            drop(must(
+                cec_wallet::Wallet::create(
+                    &directory.join("wallet"),
+                    &directory.join("keyring"),
+                    descriptor.network_id(),
+                    descriptor.profile_id(),
+                ),
+                "COMPONENT_FRESH_WALLET",
+            ));
+            let config_path = directory.join("config.json");
+            must(write_new(&config_path, &config), "COMPONENT_CONFIG_WRITE");
+            let client = sockets.join(format!("client-{index}"));
+            must(
+                fs::DirBuilder::new().mode(0o700).create(&client),
+                "COMPONENT_FRESH_CLIENT",
+            );
+            slots.push(Slot {
+                index,
+                config: config_path,
+                socket: sockets.join(format!("s{index}")),
+                client_state: client,
+            });
+        }
+        let origin = Instant::now();
+        let bootstrap = Trace::new(origin);
+        let environment = must(
+            RuntimeEnvironment::load_until_observed(
+                &slots[0].config,
+                Instant::now() + Duration::from_secs(300),
+                Some(&bootstrap),
+            ),
+            "COMPONENT_BOOTSTRAP",
+        );
+        must(
+            write_new(
+                &root.join("bootstrap-timing.json"),
+                &json!(bootstrap.snapshot()),
+            ),
+            "COMPONENT_TIMING_WRITE",
+        );
+        let journal = must(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(root.join("admission-journal.jsonl")),
+            "COMPONENT_JOURNAL_CREATE",
+        );
+        let log = Arc::new(Mutex::new(Evidence {
+            directory: root.to_path_buf(),
+            journal,
+            rows: vec![],
+            failed: false,
+            report_sequence: 0,
+            report_refs: vec![],
+            origin,
+            poll: PollBudget {
+                interval: Duration::from_millis(20),
+                max: 10,
+            },
+            resumes: BTreeMap::new(),
+        }));
+        let legacy = RuntimeOpenOptions {
+            migrate_legacy: true,
+            offline_height: Some(height),
+        };
+        let (runtime, _) = must(
+            admit(
+                &environment,
+                &slots[0],
+                0,
+                &log,
+                Instant::now() + Duration::from_secs(300),
+                legacy,
+                true,
+            ),
+            "COMPONENT_LEGACY_ADMISSION",
+        );
+        let client = must(
+            RuntimeClient::open(&slots[0].socket, &slots[0].client_state),
+            "COMPONENT_CLIENT",
+        );
+        let next = Trace::new(origin);
+        let details = must(
+            next.measure(
+                Stage::NextOperation,
+                || client.status_details(),
+                |_| RuntimeError::Admission,
+            ),
+            "COMPONENT_NEXT_OPERATION",
+        );
+        assert_eq!(details.verified_height, height);
+        must(
+            write_new(
+                &root.join("next-operation-timing.json"),
+                &json!(next.snapshot()),
+            ),
+            "COMPONENT_TIMING_WRITE",
+        );
+        // Real occupied-writer refusal preserves its fixed underlying class.
+        assert!(
+            admit(
+                &environment,
+                &slots[0],
+                0,
+                &log,
+                Instant::now() + Duration::from_secs(300),
+                RuntimeOpenOptions::default(),
+                true
+            )
+            .is_err()
+        );
+        must(runtime.shutdown(), "COMPONENT_STOP");
+        let (runtime, _) = must(
+            admit(
+                &environment,
+                &slots[0],
+                0,
+                &log,
+                Instant::now() + Duration::from_secs(300),
+                RuntimeOpenOptions::default(),
+                true,
+            ),
+            "COMPONENT_JOINT_REOPEN",
+        );
+        must(runtime.shutdown(), "COMPONENT_STOP");
+        assert!(
+            admit(
+                &environment,
+                &slots[0],
+                0,
+                &log,
+                Instant::now(),
+                RuntimeOpenOptions::default(),
+                true
+            )
+            .is_err()
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let started = Instant::now();
+        let threads: Vec<_> = slots
+            .into_iter()
+            .skip(1)
+            .map(|slot| {
+                let environment = environment.clone();
+                let log = log.clone();
+                let barrier = barrier.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    let (runtime, _) = must(
+                        admit(
+                            &environment,
+                            &slot,
+                            slot.index,
+                            &log,
+                            Instant::now() + Duration::from_secs(300),
+                            legacy,
+                            true,
+                        ),
+                        "COMPONENT_CONCURRENT_ADMISSION",
+                    );
+                    must(runtime.shutdown(), "COMPONENT_STOP");
+                })
+            })
+            .collect();
+        for thread in threads {
+            must(thread.join(), "COMPONENT_WORKER_JOIN");
+        }
+        must(
+            write_new(
+                &root.join("four-worker-calendar.json"),
+                &json!({"workers":4,"elapsed_ns":started.elapsed().as_nanos(),"cpu_ns":null,"cpu_ns_reason":"no_per_stage_thread_cpu_attribution"}),
+            ),
+            "COMPONENT_TIMING_WRITE",
+        );
+    }
+    #[test]
     fn preparation_cpu_unavailable_has_nulls_and_explicit_child_scope() {
         let now = Instant::now();
         let sample = PreparationMeasurement {
@@ -2441,33 +2753,39 @@ mod plan_tests {
                 0
             ))
         );
-        assert!(process_cpu_delta(
-            before,
-            ProcessCpu {
-                user_ns: 9,
-                system_ns: 70
-            }
-        )
-        .is_err());
-        assert!(process_cpu_delta(
-            before,
-            ProcessCpu {
-                user_ns: 40,
-                system_ns: 19
-            }
-        )
-        .is_err());
-        assert!(process_cpu_delta(
-            ProcessCpu {
-                user_ns: 0,
-                system_ns: 0
-            },
-            ProcessCpu {
-                user_ns: u64::MAX,
-                system_ns: 1
-            }
-        )
-        .is_err());
+        assert!(
+            process_cpu_delta(
+                before,
+                ProcessCpu {
+                    user_ns: 9,
+                    system_ns: 70
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            process_cpu_delta(
+                before,
+                ProcessCpu {
+                    user_ns: 40,
+                    system_ns: 19
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            process_cpu_delta(
+                ProcessCpu {
+                    user_ns: 0,
+                    system_ns: 0
+                },
+                ProcessCpu {
+                    user_ns: u64::MAX,
+                    system_ns: 1
+                }
+            )
+            .is_err()
+        );
     }
     #[test]
     fn preparation_cpu_timeval_checks_sign_microseconds_and_overflow() {
@@ -2478,26 +2796,34 @@ mod plan_tests {
             }),
             Ok(2_000_123_000)
         );
-        assert!(timeval_ns(libc::timeval {
-            tv_sec: -1,
-            tv_usec: 0
-        })
-        .is_err());
-        assert!(timeval_ns(libc::timeval {
-            tv_sec: 0,
-            tv_usec: -1
-        })
-        .is_err());
-        assert!(timeval_ns(libc::timeval {
-            tv_sec: 0,
-            tv_usec: 1_000_000
-        })
-        .is_err());
-        assert!(timeval_ns(libc::timeval {
-            tv_sec: libc::time_t::MAX,
-            tv_usec: 0
-        })
-        .is_err());
+        assert!(
+            timeval_ns(libc::timeval {
+                tv_sec: -1,
+                tv_usec: 0
+            })
+            .is_err()
+        );
+        assert!(
+            timeval_ns(libc::timeval {
+                tv_sec: 0,
+                tv_usec: -1
+            })
+            .is_err()
+        );
+        assert!(
+            timeval_ns(libc::timeval {
+                tv_sec: 0,
+                tv_usec: 1_000_000
+            })
+            .is_err()
+        );
+        assert!(
+            timeval_ns(libc::timeval {
+                tv_sec: libc::time_t::MAX,
+                tv_usec: 0
+            })
+            .is_err()
+        );
     }
     fn action(index: usize, sample: Sample) -> Action {
         Action {

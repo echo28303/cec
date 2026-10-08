@@ -2,13 +2,12 @@
 //! authority accepted here is the observer's protected VerifiedIncremental.
 //! The backend activation/migration adapter is separately owned by integration.
 use crate::{
-    address,
+    PaymentRequest, Result, Submission, WalletError, address,
     indexed_store::Cursor,
     wallet_store::{
         ChildInvalidationData, CursorData, IntentData, IntentState, NoteData, OwnedSpendData,
         TerminalConflictData, TerminalPreparedData, WalletStore, WitnessData,
     },
-    PaymentRequest, Result, Submission, WalletError,
 };
 use cec_abci::incremental::VerifiedIncremental;
 use cec_core::Id;
@@ -171,203 +170,233 @@ impl WalletV2 {
         engine: crate::indexed_store::IndexedStore,
         crypto: &NativeCrypto,
         genesis: &cec_abci::genesis::ApplicationGenesis,
-        mut completed: cec_abci::incremental::CompletedReplay,
+        completed: cec_abci::incremental::CompletedReplay,
         pages: &std::path::Path,
     ) -> Result<(Self, VerifiedIncremental)> {
+        Self::migrate_observed(source, engine, crypto, genesis, completed, pages, None)
+    }
+    pub(crate) fn migrate_observed(
+        source: crate::migration_v2::LegacySource,
+        engine: crate::indexed_store::IndexedStore,
+        crypto: &NativeCrypto,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        mut completed: cec_abci::incremental::CompletedReplay,
+        pages: &std::path::Path,
+        trace: Option<&crate::runtime_daemon::admission::Trace>,
+    ) -> Result<(Self, VerifiedIncremental)> {
+        use crate::runtime_daemon::admission::{Stage, measure_wallet};
         let disk = source.disk_data();
-        if completed.source_selection_hash() != source.expected_anchor_sha() {
-            return Err(WalletError::JournalRollback);
-        }
-        let context = completed_context(&completed);
-        if disk.network != context.network_id
-            || disk.profile != context.profile_id
-            || genesis.ledger().genesis_hash() != completed.genesis_hash()
-            || genesis.ledger().context() != completed.context()
-        {
-            return Err(WalletError::Network);
-        }
-        if let Some(floor) = &disk.observed {
-            if floor.height > completed.height()
-                || completed.state_hash_at(floor.height).map_err(history)? != floor.state_hash
-            {
-                return Err(WalletError::History);
+        let (scopes, context) = measure_wallet(trace, Stage::MigrationValidation, || {
+            if completed.source_selection_hash() != source.expected_anchor_sha() {
+                return Err(WalletError::JournalRollback);
             }
-        }
-        let mut scopes = Vec::with_capacity(disk.operations.len() + disk.receipts.len() + 1);
-        for operation in &disk.operations {
-            let payment =
-                verify_completed_payment(crypto, &mut completed, &context, &operation.bytes)?;
-            if *payment.tx_id() != operation.tx
-                || (payment.kind() == PaymentKind::Recovery) != operation.recovery_of.is_some()
-                || operation
-                    .inputs
-                    .iter()
-                    .any(|nf| !payment.nullifiers().contains(nf))
+            let context = completed_context(&completed);
+            if disk.network != context.network_id
+                || disk.profile != context.profile_id
+                || genesis.ledger().genesis_hash() != completed.genesis_hash()
+                || genesis.ledger().context() != completed.context()
             {
-                return Err(WalletError::Artifact);
+                return Err(WalletError::Network);
             }
-            if let Some(invalidation) = &operation.invalidated {
-                if !payment.nullifiers().contains(&invalidation.nullifier)
-                    || invalidation.spending_tx == operation.tx
-                    || invalidation.height > completed.height()
-                    || completed.spend(&invalidation.nullifier).map_err(history)?
-                        != Some(invalidation.spending_tx)
-                    || completed
-                        .applied(&invalidation.spending_tx)
-                        .map_err(history)?
-                        .is_none_or(|(h, _)| h != invalidation.height)
-                    || completed
-                        .state_hash_at(invalidation.height)
-                        .map_err(history)?
-                        != invalidation.state_hash
+            if let Some(floor) = &disk.observed {
+                if floor.height > completed.height()
+                    || completed.state_hash_at(floor.height).map_err(history)? != floor.state_hash
                 {
                     return Err(WalletError::History);
                 }
             }
-            if operation.state == crate::OperationState::Checkpointed
-                && completed.applied(&operation.tx).map_err(history)?.is_none()
-            {
-                return Err(WalletError::History);
+            let mut scopes = Vec::with_capacity(disk.operations.len() + disk.receipts.len() + 1);
+            for operation in &disk.operations {
+                let payment =
+                    verify_completed_payment(crypto, &mut completed, &context, &operation.bytes)?;
+                if *payment.tx_id() != operation.tx
+                    || (payment.kind() == PaymentKind::Recovery) != operation.recovery_of.is_some()
+                    || operation
+                        .inputs
+                        .iter()
+                        .any(|nf| !payment.nullifiers().contains(nf))
+                {
+                    return Err(WalletError::Artifact);
+                }
+                if let Some(invalidation) = &operation.invalidated {
+                    if !payment.nullifiers().contains(&invalidation.nullifier)
+                        || invalidation.spending_tx == operation.tx
+                        || invalidation.height > completed.height()
+                        || completed.spend(&invalidation.nullifier).map_err(history)?
+                            != Some(invalidation.spending_tx)
+                        || completed
+                            .applied(&invalidation.spending_tx)
+                            .map_err(history)?
+                            .is_none_or(|(h, _)| h != invalidation.height)
+                        || completed
+                            .state_hash_at(invalidation.height)
+                            .map_err(history)?
+                            != invalidation.state_hash
+                    {
+                        return Err(WalletError::History);
+                    }
+                }
+                if operation.state == crate::OperationState::Checkpointed
+                    && completed.applied(&operation.tx).map_err(history)?.is_none()
+                {
+                    return Err(WalletError::History);
+                }
+                scopes.push((operation.tx, *payment.nullifiers()));
             }
-            scopes.push((operation.tx, *payment.nullifiers()));
-        }
-        if (!disk.receipts.is_empty() || disk.contradiction_evidence.is_some())
-            && completed.network_descriptor().mode() != cec_ledger::Mode::Cec
-        {
-            return Err(WalletError::Receipt);
-        }
-        for cached in disk
-            .receipts
-            .iter()
-            .chain(disk.contradiction_evidence.iter())
-        {
-            let receipt = cec_core::certificate::Receipt::decode(
-                &cached.bytes,
-                &completed.context(),
-                completed.network_descriptor().roster(),
-                cec_crypto::PAYMENT_BYTES,
-            )
-            .map_err(|_| WalletError::Receipt)?;
-            let recovery = receipt.is_recovery();
-            let payment =
-                verify_completed_payment(crypto, &mut completed, &context, receipt.payment)?;
-            if *payment.tx_id() != cached.tx
-                || (payment.kind() == PaymentKind::Recovery) != recovery
-                || (recovery && !completed.network_descriptor().recovery_enabled())
+            if (!disk.receipts.is_empty() || disk.contradiction_evidence.is_some())
+                && completed.network_descriptor().mode() != cec_ledger::Mode::Cec
             {
                 return Err(WalletError::Receipt);
             }
-            if scopes
+            for cached in disk
+                .receipts
                 .iter()
-                .any(|(tx, scope)| *tx == cached.tx && *scope != *payment.nullifiers())
+                .chain(disk.contradiction_evidence.iter())
             {
-                return Err(WalletError::Artifact);
-            }
-            if !scopes.iter().any(|(tx, _)| *tx == cached.tx) {
-                scopes.push((cached.tx, *payment.nullifiers()));
-            }
-        }
-        let admission = crate::wallet_store::Admission {
-            ordinary_active: 4096,
-            recovery_reserve: 1024,
-        };
-        let binding = crate::wallet_store::BindingData {
-            config: completed.context().config,
-            genesis: completed.genesis_hash(),
-            fee: context.fee,
-        };
-        let store = WalletStore::stage_legacy(
-            engine,
-            &source,
-            binding,
-            completed.network_descriptor().recovery_v2_enabled(),
-            admission,
-            &scopes,
-            crate::wallet_store::receipt_parser_max(completed.network_descriptor().roster())?
-                as u64,
-        )?;
-        let mut wallet = Self::from_store(store);
-        let fvk = FullViewingKey::from(&wallet.spending_key()?);
-        for cached in disk
-            .receipts
-            .iter()
-            .chain(disk.contradiction_evidence.iter())
-        {
-            let receipt = cec_core::certificate::Receipt::decode(
-                &cached.bytes,
-                &completed.context(),
-                completed.network_descriptor().roster(),
-                cec_crypto::PAYMENT_BYTES,
-            )
-            .map_err(|_| WalletError::Receipt)?;
-            let payment =
-                verify_completed_payment(crypto, &mut completed, &context, receipt.payment)?;
-            if completed.applied(&cached.tx).map_err(history)?.is_none() {
-                for note in payment_notes(&payment, &fvk, None)? {
-                    wallet.store.retain_note_data(note)?;
-                }
-            }
-            let mut contradiction = false;
-            for nf in payment.nullifiers() {
-                if completed
-                    .spend(nf)
-                    .map_err(history)?
-                    .is_some_and(|owner| owner != cached.tx)
+                let receipt = cec_core::certificate::Receipt::decode(
+                    &cached.bytes,
+                    &completed.context(),
+                    completed.network_descriptor().roster(),
+                    cec_crypto::PAYMENT_BYTES,
+                )
+                .map_err(|_| WalletError::Receipt)?;
+                let recovery = receipt.is_recovery();
+                let payment =
+                    verify_completed_payment(crypto, &mut completed, &context, receipt.payment)?;
+                if *payment.tx_id() != cached.tx
+                    || (payment.kind() == PaymentKind::Recovery) != recovery
+                    || (recovery && !completed.network_descriptor().recovery_enabled())
                 {
-                    contradiction = true;
+                    return Err(WalletError::Receipt);
                 }
-            }
-            if contradiction {
-                wallet.store.record_contradiction_data(cached.tx)?;
-            }
-        }
-        let resumed_scan_count = wallet.store.metadata()?.public_scan_count;
-        if resumed_scan_count > completed.payment_count() {
-            return Err(WalletError::History);
-        }
-        wallet.store.begin_legacy_scan()?;
-        let fvk = FullViewingKey::from(&wallet.spending_key()?);
-        for (index, entry) in genesis.ledger().genesis_entries().iter().enumerate() {
-            let mut notes = Vec::with_capacity(4);
-            for scope in [Scope::External, Scope::Internal] {
-                for received in entry.trial_decrypt(&fvk.to_ivk(scope)) {
-                    notes.push(received_data(
-                        *entry.entry_id(),
-                        entry.commitments(),
-                        received,
-                        &fvk,
-                        scope,
-                        Some(
-                            (index as u64)
-                                .checked_mul(2)
-                                .ok_or(WalletError::Arithmetic)?,
-                        ),
-                    )?);
-                }
-            }
-            let mut spent = Vec::with_capacity(notes.len());
-            for note in &notes {
-                if completed
-                    .commitment(note.position.ok_or(WalletError::Note)?)
-                    .map_err(history)?
-                    != note.commitment
+                if scopes
+                    .iter()
+                    .any(|(tx, scope)| *tx == cached.tx && *scope != *payment.nullifiers())
                 {
-                    return Err(WalletError::Note);
+                    return Err(WalletError::Artifact);
                 }
-                if completed.spend(&note.nullifier).map_err(history)?.is_some() {
-                    spent.push(note.nullifier);
+                if !scopes.iter().any(|(tx, _)| *tx == cached.tx) {
+                    scopes.push((cached.tx, *payment.nullifiers()));
                 }
             }
-            wallet
-                .store
-                .stage_scan_chunk(&notes, &spent, resumed_scan_count)?;
-        }
+            Ok((scopes, context))
+        })?;
+        let (mut wallet, fvk, resumed_scan_count) =
+            measure_wallet(trace, Stage::PrivateStage, || {
+                let admission = crate::wallet_store::Admission {
+                    ordinary_active: 4096,
+                    recovery_reserve: 1024,
+                };
+                let binding = crate::wallet_store::BindingData {
+                    config: completed.context().config,
+                    genesis: completed.genesis_hash(),
+                    fee: context.fee,
+                };
+                let store = WalletStore::stage_legacy(
+                    engine,
+                    &source,
+                    binding,
+                    completed.network_descriptor().recovery_v2_enabled(),
+                    admission,
+                    &scopes,
+                    crate::wallet_store::receipt_parser_max(
+                        completed.network_descriptor().roster(),
+                    )? as u64,
+                )?;
+                let mut wallet = Self::from_store(store);
+                let fvk = FullViewingKey::from(&wallet.spending_key()?);
+                for cached in disk
+                    .receipts
+                    .iter()
+                    .chain(disk.contradiction_evidence.iter())
+                {
+                    let receipt = cec_core::certificate::Receipt::decode(
+                        &cached.bytes,
+                        &completed.context(),
+                        completed.network_descriptor().roster(),
+                        cec_crypto::PAYMENT_BYTES,
+                    )
+                    .map_err(|_| WalletError::Receipt)?;
+                    let payment = verify_completed_payment(
+                        crypto,
+                        &mut completed,
+                        &context,
+                        receipt.payment,
+                    )?;
+                    if completed.applied(&cached.tx).map_err(history)?.is_none() {
+                        for note in payment_notes(&payment, &fvk, None)? {
+                            wallet.store.retain_note_data(note)?;
+                        }
+                    }
+                    let mut contradiction = false;
+                    for nf in payment.nullifiers() {
+                        if completed
+                            .spend(nf)
+                            .map_err(history)?
+                            .is_some_and(|owner| owner != cached.tx)
+                        {
+                            contradiction = true;
+                        }
+                    }
+                    if contradiction {
+                        wallet.store.record_contradiction_data(cached.tx)?;
+                    }
+                }
+                let resumed_scan_count = wallet.store.metadata()?.public_scan_count;
+                if resumed_scan_count > completed.payment_count() {
+                    return Err(WalletError::History);
+                }
+                wallet.store.begin_legacy_scan()?;
+                let fvk = FullViewingKey::from(&wallet.spending_key()?);
+                Ok((wallet, fvk, resumed_scan_count))
+            })?;
+        measure_wallet(trace, Stage::GenesisNoteDiscovery, || {
+            for (index, entry) in genesis.ledger().genesis_entries().iter().enumerate() {
+                let mut notes = Vec::with_capacity(4);
+                for scope in [Scope::External, Scope::Internal] {
+                    for received in entry.trial_decrypt(&fvk.to_ivk(scope)) {
+                        notes.push(received_data(
+                            *entry.entry_id(),
+                            entry.commitments(),
+                            received,
+                            &fvk,
+                            scope,
+                            Some(
+                                (index as u64)
+                                    .checked_mul(2)
+                                    .ok_or(WalletError::Arithmetic)?,
+                            ),
+                        )?);
+                    }
+                }
+                let mut spent = Vec::with_capacity(notes.len());
+                for note in &notes {
+                    if completed
+                        .commitment(note.position.ok_or(WalletError::Note)?)
+                        .map_err(history)?
+                        != note.commitment
+                    {
+                        return Err(WalletError::Note);
+                    }
+                    if completed.spend(&note.nullifier).map_err(history)?.is_some() {
+                        spent.push(note.nullifier);
+                    }
+                }
+                wallet
+                    .store
+                    .stage_scan_chunk(&notes, &spent, resumed_scan_count)?;
+            }
+            Ok(())
+        })?;
         let mut scan = RuntimeReplayScan {
             completed: Some(completed),
             next: resumed_scan_count,
             pending: None,
         };
-        while !wallet.scan_runtime_chunk(crypto, &mut scan, 32)? {}
+        measure_wallet(trace, Stage::HistoryNoteDiscovery, || {
+            while !wallet.scan_runtime_chunk(crypto, &mut scan, 32)? {}
+            Ok(())
+        })?;
         let completed = scan.completed.as_mut().ok_or(WalletError::Artifact)?;
         for operation in &disk.operations {
             let record = wallet
@@ -396,8 +425,10 @@ impl WalletV2 {
                 }
             }
         }
-        wallet.store.audit_migration_stage()?;
-        let view = wallet.commit_runtime_replay(scan, genesis, pages)?;
+        let view = measure_wallet(trace, Stage::Persistence, || {
+            wallet.store.audit_migration_stage()?;
+            wallet.commit_runtime_replay(scan, genesis, pages)
+        })?;
         Ok((wallet, view))
     }
     pub(crate) fn from_store(store: WalletStore) -> Self {
