@@ -18,8 +18,8 @@ mod tests {
         os::unix::fs::DirBuilderExt,
         path::PathBuf,
         sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc, Mutex,
+            Arc, Barrier, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         thread::{self, JoinHandle},
         time::{Duration, Instant},
@@ -28,6 +28,8 @@ mod tests {
         address: SocketAddr,
         stop: Arc<AtomicBool>,
         requested: Arc<Mutex<Vec<u64>>>,
+        busy_responses: Arc<AtomicUsize>,
+        busy_heights: Arc<Mutex<std::collections::BTreeSet<u64>>>,
         thread: Option<JoinHandle<()>>,
     }
     impl Server {
@@ -40,6 +42,17 @@ mod tests {
             malformed: bool,
             cancel: Option<Arc<AtomicBool>>,
         ) -> Self {
+            Self::with_behavior(tip, payload, malformed, cancel, Vec::new(), false, None)
+        }
+        fn with_behavior(
+            tip: u64,
+            payload: usize,
+            malformed: bool,
+            cancel: Option<Arc<AtomicBool>>,
+            codes: Vec<Option<Code>>,
+            repeat_last: bool,
+            reader_limit: Option<usize>,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let address = listener.local_addr().unwrap();
@@ -47,11 +60,18 @@ mod tests {
             let requested = Arc::new(Mutex::new(Vec::new()));
             let thread_stop = stop.clone();
             let seen = requested.clone();
+            let active_readers = Arc::new(AtomicUsize::new(0));
+            let busy_responses = Arc::new(AtomicUsize::new(0));
+            let busy_heights = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+            let refused_heights = busy_heights.clone();
+            let refused = busy_responses.clone();
             // Fixed-size synthetic payload; fresh HTTP codec reads/writes happen
             // for every checkpoint. No sparse-file/counter-only approximation.
             let block = cec_api::encode(&vec![0x5a; payload]);
             let commit = cec_api::encode(b"STRUCTURAL_UNSIGNED_COMMIT");
             let thread = thread::spawn(move || {
+                let mut request_index = 0;
+                let mut workers = Vec::new();
                 while !thread_stop.load(Ordering::Acquire) {
                     let (mut stream, _) = match listener.accept() {
                         Ok(connection) => connection,
@@ -67,51 +87,99 @@ mod tests {
                     stream
                         .set_write_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
-                    let request = read_request(&mut stream);
-                    let response = match request {
-                        Some(Request::StreamCheckpoints {
-                            from_height,
-                            limit: 1,
-                        }) => {
-                            seen.lock().unwrap().push(from_height);
-                            // Exercise a real reply arriving after cancellation,
-                            // rather than cancelling before the HTTP request.
-                            if let Some(cancel) = &cancel {
-                                cancel.store(true, Ordering::Release);
-                            }
-                            let checkpoints = if from_height > tip {
-                                Vec::new()
-                            } else {
-                                vec![
-                                    json!({"height":if malformed {from_height + 1} else {from_height},
-                                    "block_json_b64":block,"commit_json_b64":commit}),
-                                ]
-                            };
-                            Response::success(
-                                json!({"next_height":if checkpoints.is_empty(){from_height}else{from_height+1},
-                                "tip_height":tip,"checkpoints":checkpoints}),
-                            )
-                        }
-                        _ => Response::error(Code::Malformed),
+                    let code = match codes.get(request_index) {
+                        Some(code) => *code,
+                        None if repeat_last => codes.last().copied().flatten(),
+                        None => None,
                     };
-                    let bytes = serde_json::to_vec(&response).unwrap();
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
-                        bytes.len()
+                    request_index += 1;
+                    let (seen, active_readers, refused, refused_heights, cancel, block, commit) = (
+                        seen.clone(),
+                        active_readers.clone(),
+                        refused.clone(),
+                        refused_heights.clone(),
+                        cancel.clone(),
+                        block.clone(),
+                        commit.clone(),
                     );
-                    if stream
-                        .write_all(header.as_bytes())
-                        .and_then(|_| stream.write_all(&bytes))
-                        .is_err()
-                    {
-                        break;
+                    let mut reply = move || {
+                        let request = read_request(&mut stream);
+                        let response = match request {
+                            Some(Request::StreamCheckpoints {
+                                from_height,
+                                limit: 1,
+                            }) => {
+                                seen.lock().unwrap().push(from_height);
+                                // Exercise a real reply arriving after cancellation,
+                                // rather than cancelling before the HTTP request.
+                                if let Some(cancel) = &cancel {
+                                    cancel.store(true, Ordering::Release);
+                                }
+                                let admitted = reader_limit.is_none_or(|limit| {
+                                    active_readers
+                                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                            (n < limit).then_some(n + 1)
+                                        })
+                                        .is_ok()
+                                });
+                                let code = code.or((!admitted).then_some(Code::Busy));
+                                let response = if let Some(code) = code {
+                                    if code == Code::Busy {
+                                        refused.fetch_add(1, Ordering::Relaxed);
+                                        refused_heights.lock().unwrap().insert(from_height);
+                                    }
+                                    Response::error(code)
+                                } else {
+                                    // Structural two-reader service pressure. The node's
+                                    // real storage_read permit regression is separate.
+                                    if reader_limit.is_some() {
+                                        thread::sleep(Duration::from_millis(25));
+                                    }
+                                    let checkpoints = if from_height > tip {
+                                        Vec::new()
+                                    } else {
+                                        vec![
+                                            json!({"height":if malformed {from_height + 1} else {from_height},
+                                    "block_json_b64":block,"commit_json_b64":commit}),
+                                        ]
+                                    };
+                                    Response::success(
+                                        json!({"next_height":if checkpoints.is_empty(){from_height}else{from_height+1},
+                                "tip_height":tip,"checkpoints":checkpoints}),
+                                    )
+                                };
+                                if admitted && reader_limit.is_some() {
+                                    active_readers.fetch_sub(1, Ordering::AcqRel);
+                                }
+                                response
+                            }
+                            _ => Response::error(Code::Malformed),
+                        };
+                        let bytes = serde_json::to_vec(&response).unwrap();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = stream
+                            .write_all(header.as_bytes())
+                            .and_then(|_| stream.write_all(&bytes));
+                    };
+                    if reader_limit.is_some() {
+                        workers.push(thread::spawn(reply));
+                    } else {
+                        reply();
                     }
+                }
+                for worker in workers {
+                    worker.join().unwrap();
                 }
             });
             Self {
                 address,
                 stop,
                 requested,
+                busy_responses,
+                busy_heights,
                 thread: Some(thread),
             }
         }
@@ -318,6 +386,203 @@ mod tests {
             ));
         }
         assert!(server.requested.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn api_busy_once_retries_only_the_same_public_checkpoint() {
+        let server = Server::with_behavior(
+            2,
+            32,
+            false,
+            None,
+            vec![None, Some(Code::Busy), None],
+            false,
+            None,
+        );
+        let config = history_config(&server, root());
+        let result = download(&config, 0, 2).ok().unwrap();
+        assert_eq!(*server.requested.lock().unwrap(), vec![1, 2, 2]);
+        assert_eq!(result.work.requests_attempted, 3);
+        assert_eq!(result.work.api_busy_responses, 1);
+        assert_eq!(result.work.busy_read_retries, 1);
+        assert_eq!(result.work.last_api_error_code, Some(Code::Busy as u16));
+        assert_eq!(result.work.last_transport_error_code, None);
+        assert_eq!(result.work.files_written, 4);
+        assert_eq!(result.target_height, 2);
+    }
+    #[test]
+    fn permanent_api_busy_is_finite_and_preserves_partial_public_cache() {
+        let server =
+            Server::with_behavior(2, 32, false, None, vec![None, Some(Code::Busy)], true, None);
+        let config = history_config(&server, root());
+        let old = config.cache.join("block-0.json");
+        fs::write(&old, b"RETAINED_PUBLIC_CANARY").unwrap();
+        let failure = download(&config, 0, 2).err().unwrap();
+        assert_eq!(failure.error, HistoryError::ApiBusy);
+        assert_eq!(failure.work.requests_attempted, 9);
+        assert_eq!(failure.work.api_busy_responses, 8);
+        assert_eq!(failure.work.busy_read_retries, 7);
+        assert_eq!(failure.work.last_api_error_code, Some(Code::Busy as u16));
+        assert_eq!(failure.work.files_written, 2);
+        assert_eq!(
+            *server.requested.lock().unwrap(),
+            [vec![1], vec![2; 8]].concat()
+        );
+        assert!(config.cache.join("block-1.json").exists());
+        assert!(!config.cache.join("block-2.json").exists());
+        assert_eq!(fs::read(old).unwrap(), b"RETAINED_PUBLIC_CANARY");
+    }
+    #[test]
+    fn non_busy_api_refusals_keep_exact_code_without_retry() {
+        for code in [
+            Code::WrongNetwork,
+            Code::WrongProfile,
+            Code::Malformed,
+            Code::SafetyHalt,
+        ] {
+            let server = Server::with_behavior(1, 32, false, None, vec![Some(code)], true, None);
+            let failure = download(&history_config(&server, root()), 0, 1)
+                .err()
+                .unwrap();
+            assert_eq!(failure.error, HistoryError::ApiRefused);
+            assert_eq!(failure.work.last_api_error_code, Some(code as u16));
+            assert_eq!(failure.work.requests_attempted, 1);
+            assert_eq!(failure.work.api_busy_responses, 0);
+            assert_eq!(failure.work.busy_read_retries, 0);
+            assert_eq!(failure.work.files_written, 0);
+            assert_eq!(*server.requested.lock().unwrap(), vec![1]);
+        }
+    }
+    #[test]
+    fn malformed_success_payload_is_not_retried() {
+        let server = Server::new(1, 32, true);
+        let failure = download(&history_config(&server, root()), 0, 1)
+            .err()
+            .unwrap();
+        assert_eq!(failure.error, HistoryError::Evidence);
+        assert_eq!(failure.work.requests_attempted, 1);
+        assert_eq!(failure.work.busy_read_retries, 0);
+        assert_eq!(failure.work.files_written, 0);
+        assert_eq!(*server.requested.lock().unwrap(), vec![1]);
+    }
+    #[test]
+    fn api_busy_cancellation_and_original_deadline_stop_further_reads() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let server = Server::with_behavior(
+            1,
+            32,
+            false,
+            Some(cancel.clone()),
+            vec![Some(Code::Busy)],
+            true,
+            None,
+        );
+        let failure = download_suffix(
+            &history_config(&server, root()),
+            0,
+            1,
+            cancel,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(failure.error, HistoryError::Cancelled);
+        assert_eq!(failure.work.requests_attempted, 1);
+        assert_eq!(failure.work.api_busy_responses, 1);
+        assert_eq!(failure.work.busy_read_retries, 0);
+        assert_eq!(failure.work.files_written, 0);
+        let server = Server::with_behavior(1, 32, false, None, vec![Some(Code::Busy)], true, None);
+        let failure = download_suffix(
+            &history_config(&server, root()),
+            0,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + Duration::from_millis(75),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(failure.error, HistoryError::Deadline);
+        assert!(failure.work.requests_attempted < 8);
+        assert!(failure.work.requests_attempted > 0);
+        assert_eq!(failure.work.files_written, 0);
+    }
+    #[test]
+    fn cancellation_after_busy_response_prevents_next_checkpoint_attempt() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let server = Server::with_behavior(1, 32, false, None, vec![Some(Code::Busy)], true, None);
+        let observed = server.busy_responses.clone();
+        let cancelled = cancel.clone();
+        let canceller = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while observed.load(Ordering::Acquire) == 0 {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            // Cancellation follows a produced Busy reply, rather than
+            // preceding the first HTTP request. No next read may follow.
+            thread::sleep(Duration::from_millis(5));
+            cancelled.store(true, Ordering::Release);
+        });
+        let failure = download_suffix(
+            &history_config(&server, root()),
+            0,
+            1,
+            cancel,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .err()
+        .unwrap();
+        canceller.join().unwrap();
+        assert_eq!(failure.error, HistoryError::Cancelled);
+        assert_eq!(failure.work.api_busy_responses, 1);
+        assert_eq!(failure.work.requests_attempted, 1);
+        assert_eq!(failure.work.busy_read_retries, 0);
+        assert_eq!(failure.work.files_written, 0);
+        assert_eq!(*server.requested.lock().unwrap(), vec![1]);
+    }
+    #[test]
+    fn four_cold_http_clients_complete_under_sustained_two_reader_contention() {
+        const HEIGHT: u64 = 96;
+        let server = Server::with_behavior(HEIGHT, 4096, false, None, Vec::new(), false, Some(2));
+        let start = Arc::new(Barrier::new(4));
+        let mut clients = Vec::new();
+        for _ in 0..4 {
+            let config = history_config(&server, root());
+            let start = start.clone();
+            clients.push(thread::spawn(move || {
+                start.wait();
+                let result = download(&config, 0, HEIGHT)
+                    .ok()
+                    .expect("finite read-only contention recovery");
+                assert_eq!(result.target_height, HEIGHT);
+                assert_eq!(result.work.files_written, 2 * HEIGHT);
+                assert_eq!(result.work.file_sync_attempts, 2 * HEIGHT);
+                assert_eq!(result.work.directory_sync_attempts, 2 * HEIGHT);
+                assert_eq!(
+                    result.work.requests_attempted,
+                    HEIGHT + result.work.busy_read_retries
+                );
+                result.work.api_busy_responses
+            }));
+        }
+        let busy: u64 = clients
+            .into_iter()
+            .map(|client| client.join().unwrap())
+            .sum();
+        assert!(busy > 0, "real HTTP Busy responses must be observed");
+        assert_eq!(server.busy_responses.load(Ordering::Relaxed) as u64, busy);
+        let busy_heights = server.busy_heights.lock().unwrap().len();
+        assert!(
+            busy_heights > 1,
+            "contention must recur beyond the first checkpoint"
+        );
+        eprintln!("STRUCTURAL_HTTP_CONTENTION_DISTINCT_BUSY_HEIGHTS={busy_heights}");
+        eprintln!(
+            "STRUCTURAL_HTTP_CONTENTION clients=4 reader_limit=2 checkpoint_reads={} api_busy_responses={} request_attempts={} files_written={}",
+            4 * HEIGHT,
+            busy,
+            4 * HEIGHT + busy,
+            8 * HEIGHT
+        );
     }
     #[test]
     #[ignore = "actual >1GiB structural public HTTP/cache I/O; not native monetary history"]

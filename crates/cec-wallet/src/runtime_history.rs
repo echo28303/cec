@@ -1,9 +1,9 @@
 //! Bounded public evidence download for the native runtime. Downloaded JSON,
 //! server heights and cached bytes are DATA; only the pinned native observer
 //! and common CEC evaluator can authorize a completed replay.
-use cec_api::{http::post_blocking, Request};
+use cec_api::{Code, Request, http::post_blocking};
 use rand_core::{OsRng, RngCore};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -11,8 +11,8 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -21,6 +21,8 @@ const MAX_HTTP: usize = 64 * 1024 * 1024;
 const MAX_BLOCK: usize = 48 * 1024 * 1024;
 const MAX_COMMIT: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_TURN: u64 = 2048;
+const MAX_BUSY_READ_ATTEMPTS: u8 = 8;
+const BUSY_READ_BACKOFF: Duration = Duration::from_millis(25);
 
 #[derive(Clone)]
 pub(crate) struct HistoryConfig {
@@ -28,11 +30,14 @@ pub(crate) struct HistoryConfig {
     pub cache: PathBuf,
     pub request_timeout: Duration,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(crate) enum HistoryError {
     Configuration,
     Permissions,
     Busy,
+    ApiBusy,
+    ApiRefused,
     Unavailable,
     Evidence,
     Cancelled,
@@ -40,9 +45,13 @@ pub(crate) enum HistoryError {
     Io,
     Counter,
 }
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize)]
 pub(crate) struct HistoryWork {
     pub requests_attempted: u64,
+    pub api_busy_responses: u64,
+    pub busy_read_retries: u64,
+    pub last_api_error_code: Option<u16>,
+    pub last_transport_error_code: Option<u16>,
     pub response_json_bytes: u64,
     pub block_bytes_downloaded: u64,
     pub commit_bytes_downloaded: u64,
@@ -140,6 +149,59 @@ fn add(counter: &mut u64, amount: u64) -> Result<(), HistoryError> {
     *counter = counter.checked_add(amount).ok_or(HistoryError::Counter)?;
     Ok(())
 }
+/// Retry only an explicitly returned API Busy for the same public read. Cache
+/// leases, evidence checks, transport failures and signing are never retried.
+/// Every attempt and backoff remains inside the caller's original deadline.
+fn checkpoint_page(
+    config: &HistoryConfig,
+    height: u64,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    work: &mut HistoryWork,
+) -> Result<serde_json::Value, HistoryError> {
+    for attempt in 0..MAX_BUSY_READ_ATTEMPTS {
+        control(cancel, deadline)?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(HistoryError::Deadline)?;
+        if attempt > 0 {
+            add(&mut work.busy_read_retries, 1)?;
+        }
+        add(&mut work.requests_attempted, 1)?;
+        let response = post_blocking(
+            config.address,
+            &Request::StreamCheckpoints {
+                from_height: height,
+                limit: 1,
+            },
+            MAX_HTTP,
+            remaining.min(config.request_timeout),
+        )
+        .map_err(|code| {
+            work.last_transport_error_code = Some(code as u16);
+            HistoryError::Unavailable
+        })?;
+        match response.into_result() {
+            Ok(value) => return Ok(value),
+            Err(code) => {
+                work.last_api_error_code = Some(code as u16);
+                if code != Code::Busy {
+                    return Err(HistoryError::ApiRefused);
+                }
+                add(&mut work.api_busy_responses, 1)?;
+                control(cancel, deadline)?;
+                if attempt + 1 == MAX_BUSY_READ_ATTEMPTS {
+                    return Err(HistoryError::ApiBusy);
+                }
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or(HistoryError::Deadline)?;
+                std::thread::sleep(BUSY_READ_BACKOFF.min(remaining));
+            }
+        }
+    }
+    Err(HistoryError::ApiBusy)
+}
 fn publish(
     cache: &Path,
     name: &str,
@@ -215,23 +277,7 @@ pub(crate) fn download_suffix(
         let mut target = None;
         loop {
             control(&cancel, deadline)?;
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or(HistoryError::Deadline)?;
-            let timeout = remaining.min(config.request_timeout);
-            add(&mut work.requests_attempted, 1)?;
-            let response = post_blocking(
-                config.address,
-                &Request::StreamCheckpoints {
-                    from_height: next,
-                    limit: 1,
-                },
-                MAX_HTTP,
-                timeout,
-            )
-            .map_err(|_| HistoryError::Unavailable)?
-            .into_result()
-            .map_err(|_| HistoryError::Unavailable)?;
+            let response = checkpoint_page(config, next, &cancel, deadline, &mut work)?;
             // HTTP's envelope has already been bounded. These are observed
             // re-encoded JSON bytes, not an invented exact wire-byte counter.
             let bytes = serde_json::to_vec(&response).map_err(|_| HistoryError::Evidence)?;

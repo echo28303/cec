@@ -65,6 +65,15 @@ pub struct Snapshot {
     pub branch: Option<Branch>,
     pub spans: Vec<Span>,
     pub omitted_spans: u64,
+    pub history_download: Option<HistoryDownload>,
+}
+/// Only fixed enums and observed counters; applies to the last bounded turn,
+/// not a cumulative download or a claim that cached DATA was authenticated.
+#[derive(Clone, Serialize)]
+pub struct HistoryDownload {
+    scope: &'static str,
+    error: Option<crate::runtime_history::HistoryError>,
+    work: crate::runtime_history::HistoryWork,
 }
 /// A distinct buffer per admission avoids coupling wallet workers to a logger.
 /// Snapshot persistence is the caller's responsibility. A process killed before
@@ -83,6 +92,7 @@ impl Trace {
                 branch: None,
                 spans: Vec::new(),
                 omitted_spans: 0,
+                history_download: None,
             })),
         }
     }
@@ -93,6 +103,19 @@ impl Trace {
     }
     pub fn snapshot(&self) -> Option<Snapshot> {
         self.data.lock().ok().map(|v| v.clone())
+    }
+    pub(crate) fn history_download(
+        &self,
+        error: Option<crate::runtime_history::HistoryError>,
+        work: crate::runtime_history::HistoryWork,
+    ) {
+        if let Ok(mut data) = self.data.lock() {
+            data.history_download = Some(HistoryDownload {
+                scope: "last_bounded_history_download_turn",
+                error,
+                work,
+            });
+        }
     }
     pub fn begin(&self, stage: Stage) -> Guard {
         self.begin_at(stage, Instant::now())
@@ -232,6 +255,23 @@ mod tests {
     #[test]
     fn bound_and_serialization_have_no_payload_channel() {
         let trace = Trace::new(Instant::now());
+        trace.history_download(
+            Some(crate::runtime_history::HistoryError::ApiBusy),
+            crate::runtime_history::HistoryWork {
+                requests_attempted: u64::MAX,
+                api_busy_responses: u64::MAX,
+                busy_read_retries: u64::MAX,
+                last_api_error_code: Some(23),
+                last_transport_error_code: Some(19),
+                response_json_bytes: u64::MAX,
+                block_bytes_downloaded: u64::MAX,
+                commit_bytes_downloaded: u64::MAX,
+                files_written: u64::MAX,
+                bytes_written: u64::MAX,
+                file_sync_attempts: u64::MAX,
+                directory_sync_attempts: u64::MAX,
+            },
+        );
         for _ in 0..100 {
             trace.begin(Stage::ProtectedOpen).finish(None);
         }
@@ -261,5 +301,33 @@ mod tests {
         ] {
             assert!(!raw.contains(secret));
         }
+    }
+    #[test]
+    fn failed_history_turn_retains_fixed_subtype_work_and_original_error_class() {
+        let trace = Trace::new(Instant::now());
+        trace.history_download(
+            Some(crate::runtime_history::HistoryError::ApiBusy),
+            crate::runtime_history::HistoryWork {
+                requests_attempted: 9,
+                api_busy_responses: 8,
+                busy_read_retries: 7,
+                last_api_error_code: Some(13),
+                files_written: 2,
+                ..Default::default()
+            },
+        );
+        trace
+            .begin(Stage::HistoryDownload)
+            .finish(Some(RuntimeError::History));
+        let value = serde_json::to_value(trace.snapshot().unwrap()).unwrap();
+        assert_eq!(value["spans"][0]["error"], "History");
+        assert_eq!(
+            value["history_download"]["scope"],
+            "last_bounded_history_download_turn"
+        );
+        assert_eq!(value["history_download"]["error"], "API_BUSY");
+        assert_eq!(value["history_download"]["work"]["requests_attempted"], 9);
+        assert_eq!(value["history_download"]["work"]["last_api_error_code"], 13);
+        assert_eq!(value["history_download"]["work"]["files_written"], 2);
     }
 }

@@ -304,8 +304,15 @@ impl RuntimeEnvironment {
                                     runtime_history::MAX_TURN,
                                     cancel.clone(),
                                     deadline,
-                                )
-                                .map_err(|_| RuntimeError::History)?;
+                                );
+                                if let Some(trace) = trace {
+                                    match &result {
+                                        Ok(value) => trace.history_download(None, value.work),
+                                        Err(failure) => trace
+                                            .history_download(Some(failure.error), failure.work),
+                                    }
+                                }
+                                let result = result.map_err(|_| RuntimeError::History)?;
                                 let wanted =
                                     *captured_target.get_or_insert(result.observed_tip.max(floor));
                                 if result.target_height < after || result.observed_tip < floor {
