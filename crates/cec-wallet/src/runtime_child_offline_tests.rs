@@ -2097,6 +2097,433 @@ fn genuine_persisted_zero_change_setup_counter_zero() {
 fn genuine_persisted_positive_change_setup_counter_one_and_incorrect_counter_refusal() {
     persisted_ordinary_setup(100, 1, 1);
 }
+
+// Uses the same fresh, pinned producer contract as the direct-store checks,
+// but admits Legacy state and performs all command delivery through real IPC.
+// An unavailable loopback endpoint is deliberate: the selected signed prefix,
+// not an HTTP hint, authorizes preparation. Background failures remain measured.
+fn genuine_funded_runtime_prepare(change: u64, expected_counter: u8) {
+    use crate::{
+        runtime_client::{QueryBudget, RuntimeClient},
+        runtime_daemon::{RuntimeEnvironment, RuntimeOpenOptions},
+        runtime_ipc::CommandProgress,
+    };
+    let p = Plan::load();
+    need(
+        p.expected_sender_atomic == 101 + change && change <= 1,
+        "FUNDED_RUNTIME_EXACT_FUNDING_PRECONDITION",
+    );
+    new_dir(&p.evidence_directory);
+    let end = deadline();
+    let endpoint = p.config().api_address;
+    need(
+        endpoint.ip().is_loopback()
+            && endpoint.port() != 0
+            && std::net::TcpStream::connect_timeout(&endpoint, Duration::from_millis(100))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused),
+        "FUNDED_RUNTIME_UNAVAILABLE_LOOPBACK_REQUIRED",
+    );
+    let address = {
+        let mut wallet = checked(
+            Wallet::open(&p.sender_wallet(), &p.sender_keyring()),
+            "FUNDED_RUNTIME_PRISTINE_OWNER",
+        );
+        need(
+            wallet.disk.operations.is_empty()
+                && wallet.disk.receipts.is_empty()
+                && wallet.disk.next_change == [0; 11]
+                && wallet.disk.next_receiver == increment([0; 11]),
+            "FUNDED_RUNTIME_PRISTINE_COUNTERS",
+        );
+        checked(wallet.receiver(), "FUNDED_RUNTIME_EXPLICIT_RECEIVE")
+    };
+    let client_directory = p.evidence_directory.join("client");
+    new_dir(&client_directory);
+    let socket_root = PathBuf::from(checked(
+        std::env::var_os("CEC_LLWR_FUNDED_SOCKET_ROOT").ok_or(()),
+        "FUNDED_RUNTIME_SHORT_SOCKET_ROOT_REQUIRED",
+    ));
+    owner_dir(&socket_root);
+    let socket = socket_root.join("runtime.sock");
+    let client = checked(
+        RuntimeClient::open(&socket, &client_directory),
+        "FUNDED_RUNTIME_OWNER_LOCAL_CLIENT",
+    );
+    let local = [0x41; 16];
+    let authorized = TypedRuntimeCommand::Prepare {
+        command_id: hex::encode(local),
+        address: address.clone(),
+        amount: 100,
+    };
+    let retained = checked(client.retain(authorized.clone()), "FUNDED_RUNTIME_RETAIN");
+    let request_path = checked(
+        client.request_file(&retained),
+        "FUNDED_RUNTIME_REQUEST_PATH",
+    );
+    let original_request_bytes = Zeroizing::new(read600(&request_path, 65536));
+    let started = Instant::now();
+    let environment = checked(
+        RuntimeEnvironment::load_until(&p.sender_config.path, end),
+        "FUNDED_RUNTIME_ENVIRONMENT_LOAD",
+    );
+    let environment_seconds = started.elapsed().as_secs_f64();
+    let started = Instant::now();
+    let runtime = checked(
+        environment.start_until(
+            &p.sender_config.path,
+            &socket,
+            RuntimeOpenOptions {
+                migrate_legacy: true,
+                offline_height: Some(p.height),
+            },
+            end,
+        ),
+        "FUNDED_RUNTIME_LEGACY_ADMISSION",
+    );
+    let admission_seconds = started.elapsed().as_secs_f64();
+    let started = Instant::now();
+    let response = checked(
+        client.deliver_once(&retained),
+        "FUNDED_RUNTIME_PREPARE_DELIVERY",
+    );
+    need(
+        matches!(
+            response.status,
+            ResponseStatus::Accepted | ResponseStatus::Observed
+        ),
+        "FUNDED_RUNTIME_PREPARE_ACCEPTED",
+    );
+    let remaining = checked(
+        end.checked_duration_since(Instant::now()).ok_or(()),
+        "FUNDED_RUNTIME_DEADLINE",
+    );
+    let held = checked(
+        client.wait_prepared(
+            &retained,
+            QueryBudget {
+                timeout: remaining,
+                interval: Duration::from_millis(100),
+                max_queries: 6000,
+            },
+        ),
+        "FUNDED_RUNTIME_PREPARE_TO_DURABLE_HELD",
+    );
+    let prepare_seconds = started.elapsed().as_secs_f64();
+    let held_tx = checked(
+        held.transaction_id_hex.clone().ok_or(()),
+        "FUNDED_RUNTIME_HELD_ID",
+    );
+    let exact_held = |response: &crate::runtime_ipc::RuntimeResponse| {
+        need(
+            response.status == ResponseStatus::Observed
+                && response.command_id.as_deref() == Some(hex::encode(local).as_str())
+                && response.command_progress == Some(CommandProgress::ProvedHeld)
+                && response.transaction_id_hex.as_ref() == Some(&held_tx),
+            "FUNDED_RUNTIME_SAME_AUTHORIZED_HELD_RESULT",
+        );
+    };
+    let started = Instant::now();
+    let queried = checked(
+        client.query_original(&retained),
+        "FUNDED_RUNTIME_WARM_QUERY",
+    );
+    let query_seconds = started.elapsed().as_secs_f64();
+    exact_held(&queried);
+    // RuntimeClient deliberately refuses a second delivery of the same local
+    // action. A separately retained delivery of the byte-identical authorized
+    // command exercises backend idempotence without assigning a new payment ID.
+    let retry = checked(
+        client.retain(authorized),
+        "FUNDED_RUNTIME_RETAIN_EXACT_RETRY",
+    );
+    need(
+        retry.command_id() == retained.command_id()
+            && retry.request_sha256_hex() == retained.request_sha256_hex(),
+        "FUNDED_RUNTIME_RETRY_EXACT_AUTHORIZED_REQUEST",
+    );
+    let started = Instant::now();
+    let repeated = checked(client.deliver_once(&retry), "FUNDED_RUNTIME_EXACT_RETRY");
+    let retry_seconds = started.elapsed().as_secs_f64();
+    need(
+        repeated.status == ResponseStatus::Observed
+            && repeated.command_id == held.command_id
+            && repeated.command_progress == Some(CommandProgress::ProvedHeld),
+        "FUNDED_RUNTIME_RETRY_HELD_WITHOUT_NEW_PAYMENT",
+    );
+    exact_held(&checked(
+        client.query_original(&retry),
+        "FUNDED_RUNTIME_RETRY_QUERY",
+    ));
+    need(
+        read600(&request_path, 65536) == *original_request_bytes,
+        "FUNDED_RUNTIME_RETAINED_REQUEST_UNCHANGED",
+    );
+    let running_report = runtime.report_snapshot();
+    write600(
+        &p.evidence_directory
+            .join("funded-running-report-private.json"),
+        &checked(
+            serde_json::to_vec(&running_report),
+            "FUNDED_RUNTIME_REPORT_CODEC",
+        ),
+    );
+    let started = Instant::now();
+    let stopped = checked(runtime.shutdown(), "FUNDED_RUNTIME_CLEAN_STOP");
+    let stop_seconds = started.elapsed().as_secs_f64();
+    need(
+        stopped.proof_jobs_started == 1 && stopped.worker_failures == 0,
+        "FUNDED_RUNTIME_ONE_GENUINE_PROOF_JOB",
+    );
+    let g = p.genesis();
+    let before = funded_runtime_inspect(
+        &p,
+        &g,
+        &environment,
+        local,
+        (&address, change, expected_counter, &held_tx),
+        "funded-before-reopen",
+    );
+    compare(&p, &g);
+    let started = Instant::now();
+    let reopened = checked(
+        environment.start_until(
+            &p.sender_config.path,
+            &socket,
+            RuntimeOpenOptions::default(),
+            end,
+        ),
+        "FUNDED_RUNTIME_INTACT_JOINT_REOPEN",
+    );
+    let reopen_seconds = started.elapsed().as_secs_f64();
+    let original = checked(
+        client.load(retained.local_request_id()),
+        "FUNDED_RUNTIME_LOAD_ORIGINAL",
+    );
+    need(
+        original.request_sha256_hex() == retained.request_sha256_hex(),
+        "FUNDED_RUNTIME_REOPEN_ORIGINAL_REQUEST",
+    );
+    let started = Instant::now();
+    let reopened_query = checked(
+        client.query_original(&original),
+        "FUNDED_RUNTIME_REOPEN_QUERY",
+    );
+    let reopen_query_seconds = started.elapsed().as_secs_f64();
+    exact_held(&reopened_query);
+    let reopen_report = reopened.report_snapshot();
+    write600(
+        &p.evidence_directory
+            .join("funded-reopened-report-private.json"),
+        &checked(
+            serde_json::to_vec(&reopen_report),
+            "FUNDED_RUNTIME_REPORT_CODEC",
+        ),
+    );
+    let started = Instant::now();
+    let restopped = checked(reopened.shutdown(), "FUNDED_RUNTIME_REOPEN_CLEAN_STOP");
+    let reopen_stop_seconds = started.elapsed().as_secs_f64();
+    need(
+        restopped.proof_jobs_started == 0 && restopped.worker_failures == 0,
+        "FUNDED_RUNTIME_REOPEN_NO_NEW_PROOF",
+    );
+    let after = funded_runtime_inspect(
+        &p,
+        &g,
+        &environment,
+        local,
+        (&address, change, expected_counter, &held_tx),
+        "funded-after-reopen",
+    );
+    same_financial(&before, &after);
+    need(
+        after.generation >= before.generation
+            && rows(&before, b"p/index/runtime/command/")
+                .eq(rows(&after, b"p/index/runtime/command/"))
+            && read600(&request_path, 65536) == *original_request_bytes
+            && !socket.exists(),
+        "FUNDED_RUNTIME_REOPEN_EXACT_REQUEST_GENERATION_AND_CLEANUP",
+    );
+    let background = |report: &Option<serde_json::Value>| match report {
+        Some(report) => json!({"requests_attempted":report["history"]["requests_attempted"],
+            "history_failed_jobs":report["history_failed_jobs"],
+            "failed_sync_worker_work_unknown_jobs":report["failed_sync_worker_work_unknown_jobs"],
+            "cancelled_worker_work_unknown_jobs":report["cancelled_worker_work_unknown_jobs"]}),
+        None => serde_json::Value::Null,
+    };
+    write600(
+        &p.evidence_directory.join("funded-runtime-result.json"),
+        &checked(
+            serde_json::to_vec(&json!({
+                "schema":"cec-llwr-funded-runtime-component-v1","status":"PASS",
+                "payment_atomic":100,"fee_atomic":1,"funding_atomic":101+change,"change_atomic":change,
+                "external_counter":2,"internal_counter":expected_counter,
+                "environment_seconds":environment_seconds,"legacy_admission_seconds":admission_seconds,
+                "prepare_to_durable_held_seconds":prepare_seconds,"warm_query_seconds":query_seconds,
+                "exact_retry_delivery_seconds":retry_seconds,"clean_stop_seconds":stop_seconds,
+                "joint_reopen_seconds":reopen_seconds,"reopen_query_seconds":reopen_query_seconds,
+                "reopen_clean_stop_seconds":reopen_stop_seconds,
+                "proof_jobs_started":stopped.proof_jobs_started,"reopen_proof_jobs_started":restopped.proof_jobs_started,
+            "background_endpoint":"unavailable_loopback","running_background":background(&running_report),
+            "reopened_background":background(&reopen_report),
+            "background_snapshot_scope":"before shutdown; final history-failure tail not exposed by RuntimeHandle",
+            "running_final_network_jobs_started":stopped.network_jobs_started,
+            "reopened_final_network_jobs_started":restopped.network_jobs_started,
+            "running_final_worker_failures":stopped.worker_failures,
+            "reopened_final_worker_failures":restopped.worker_failures,
+            "running_final_deferred_results_retained":stopped.deferred_results_retained,
+            "reopened_final_deferred_results_retained":restopped.deferred_results_retained,
+                "runtime_stats":stopped,"reopened_runtime_stats":restopped,
+                "exact_request_outbox_reservation_preserved":true,"intact_generation_binding":true,
+                "native_delivery":"NOT_RUN","consensus_finality":"NOT_RUN",
+                "native_initializations":0,"native_continuations":0
+            })),
+            "FUNDED_RUNTIME_RESULT_CODEC",
+        ),
+    );
+}
+
+fn funded_runtime_inspect(
+    p: &Plan,
+    g: &ApplicationGenesis,
+    environment: &crate::runtime_daemon::RuntimeEnvironment,
+    local: [u8; 16],
+    expected: (&str, u64, u8, &str),
+    label: &str,
+) -> Snapshot {
+    use child_setup_contract::counter_digest;
+    let (address, change, expected_counter, held_tx) = expected;
+    let inspection = checked(
+        environment.inspect_command(&p.sender_config.path, local, deadline()),
+        "FUNDED_RUNTIME_GENUINE_AUTHENTICATED_INSPECTION",
+    );
+    need(
+        inspection.coherent
+            && inspection.kind == "prepare"
+            && inspection.verified_height == p.height
+            && inspection.private_scan_height == p.height
+            && inspection.transaction_id_hex.as_deref() == Some(held_tx)
+            && inspection.ordinary_change_draw == Some(change > 0)
+            && inspection.internal_counter_digest == counter_digest(expected_counter, false)
+            && inspection.external_counter_digest == counter_digest(2, true)
+            && inspection.owned_input_count == 1
+            && inspection.reservation_owned_count == 1
+            && inspection.authenticated_spent_count == 0,
+        "FUNDED_RUNTIME_PROOF_OWNERSHIP_COUNTERS_AND_AUTHENTICATED_PREFIX",
+    );
+    let mut hash = Sha256::new();
+    hash.update(b"CEC-WALLET-RUNTIME-COMMAND-v1\0");
+    hash.update(g.ledger().context().network);
+    hash.update(g.ledger().context().profile);
+    hash.update(p.wallet_id());
+    hash.update(local);
+    let command: Id = hash.finalize().into();
+    let tx = id(held_tx);
+    let mut store = p.store(g);
+    let intent = checked(
+        store.intent_data(&command),
+        "FUNDED_RUNTIME_PERSISTED_INTENT",
+    );
+    let request = checked(
+        PaymentRequest::from_address(address, &g.ledger().context().network, 100),
+        "FUNDED_RUNTIME_EXPECTED_REQUEST",
+    );
+    need(
+        intent.amount == 100
+            && intent.change == change
+            && intent.inputs.len() == 1
+            && intent.original.is_none()
+            && intent.change_index == (change > 0).then_some([0; 11])
+            && intent.receiver == request.receiver().to_raw_address_bytes().as_slice()
+            && matches!(checked(store.intent_state(&command), "FUNDED_RUNTIME_INTENT_STATE"),
+                Some(crate::wallet_store::IntentState::Proved { tx: actual }) if actual == tx),
+        "FUNDED_RUNTIME_EXACT_INTENT_REQUEST_CHANGE",
+    );
+    let input = checked(store.note_data(&intent.inputs[0]), "FUNDED_RUNTIME_INPUT").unwrap();
+    need(
+        input.value == 101 + change
+            && checked(store.lock_data(&intent.inputs[0]), "FUNDED_RUNTIME_LOCK")
+                .is_some_and(|lock| lock.original == tx && lock.current_child.is_none()),
+        "FUNDED_RUNTIME_EXACT_INPUT_FUNDING_AND_RESERVATION",
+    );
+    let operation = checked(store.operation(&tx), "FUNDED_RUNTIME_OUTBOX").unwrap();
+    need(
+        operation.original.is_none() && operation.owned_real_inputs == intent.inputs,
+        "FUNDED_RUNTIME_OUTBOX_INPUT_IDENTITY",
+    );
+    let mut bytes = Zeroizing::new(Vec::new());
+    checked(
+        store.stream_blob(&operation.bytes, &mut *bytes),
+        "FUNDED_RUNTIME_OUTBOX_BYTES",
+    );
+    need(
+        cec_crypto::transaction_id(&bytes) == tx
+            && inspection.outbox_sha256 == Some(hex::encode(Sha256::digest(&*bytes))),
+        "FUNDED_RUNTIME_EXACT_GENUINE_TRANSACTION_BYTES",
+    );
+    let association = OracleRecoveryAssociation {
+        schema: "cec-wallet-runtime-backend-v1",
+        local_id: local,
+        kind: "prepare",
+        address: Some(address.into()),
+        amount: Some(100),
+        original: None,
+    };
+    let association_bytes = Zeroizing::new(checked(
+        serde_json::to_vec(&association),
+        "FUNDED_RUNTIME_ASSOCIATION_CODEC",
+    ));
+    let mut hash = Sha256::new();
+    hash.update(b"CEC-WALLET-RUNTIME-ASSOCIATION-v1\0");
+    hash.update(&*association_bytes);
+    let payload: Id = hash.finalize().into();
+    let raw = checked(
+        store.runtime_record(&row_key(b"command/", &command)),
+        "FUNDED_RUNTIME_COMMAND_ROW",
+    )
+    .unwrap();
+    let row: serde_json::Value = checked(
+        serde_json::from_slice(&raw),
+        "FUNDED_RUNTIME_COMMAND_ROW_CODEC",
+    );
+    need(
+        row["association"]
+            == checked(
+                serde_json::to_value(&association),
+                "FUNDED_RUNTIME_ASSOCIATION_CODEC",
+            )
+            && row["intent"] == json!(command)
+            && row["tx"] == json!(tx)
+            && row["payload_hash"] == json!(payload)
+            && row["stage"] == "outbox"
+            && row["released"] == false
+            && row["generation"].as_u64().is_some_and(|n| n > 0)
+            && inspection.payload_sha256 == hex::encode(payload)
+            && inspection.generation == store.generation(),
+        "FUNDED_RUNTIME_EXACT_HELD_ASSOCIATION_AND_GENERATION",
+    );
+    let result = snapshot_owned(p, &mut store, label);
+    need(
+        result.metadata["operation_count"] == 1
+            && result.metadata["intent_count"] == 1
+            && result.metadata["receipt_count"] == 0
+            && rows(&result, b"p/op/").count() == 1
+            && rows(&result, b"p/intent/").count() == 1
+            && rows(&result, b"p/index/lock/").count() == 1,
+        "FUNDED_RUNTIME_EXACT_ONE_PAYMENT_NO_RECEIPT",
+    );
+    result
+}
+
+#[test]
+#[ignore = "fresh pinned authenticated offline component wallet; real runtime/client, one genuine zero-change held preparation, no native processes"]
+fn genuine_funded_runtime_zero_change_prepare_repeat_and_reopen() {
+    genuine_funded_runtime_prepare(0, 0);
+}
+#[test]
+#[ignore = "separate fresh pinned authenticated offline component wallet; real runtime/client, one genuine positive-change held preparation, no native processes"]
+fn genuine_funded_runtime_positive_change_prepare_repeat_and_reopen() {
+    genuine_funded_runtime_prepare(1, 1);
+}
 struct OwnedChild(Child);
 impl Drop for OwnedChild {
     fn drop(&mut self) {

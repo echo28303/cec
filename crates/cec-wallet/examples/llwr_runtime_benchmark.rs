@@ -2461,6 +2461,53 @@ mod plan_tests {
         fn must<T, E>(v: std::result::Result<T, E>, code: &'static str) -> T {
             v.unwrap_or_else(|_| panic!("{code}"))
         }
+        fn measured_admit(
+            environment: &RuntimeEnvironment,
+            slot: &Slot,
+            log: &Log,
+            root: &Path,
+            label: &str,
+            options: RuntimeOpenOptions,
+        ) -> RuntimeHandle {
+            let called = Instant::now();
+            let result = admit(
+                environment,
+                slot,
+                slot.index,
+                log,
+                called + Duration::from_secs(300),
+                options,
+                true,
+            );
+            let returned = called.elapsed().as_nanos();
+            let (runtime, bounds) = must(result, "COMPONENT_MEASURED_ADMISSION");
+            let complete = bounds[1] - bounds[0];
+            must(
+                write_new(
+                    &root.join(format!("{label}-complete.json")),
+                    &json!({
+                        "complete_admission_ns":complete,
+                        "caller_including_observation_projection_ns":returned,
+                        "projection_and_caller_overhead_ns":returned.saturating_sub(u128::from(complete)),
+                        "cpu_ns":null,
+                        "cpu_ns_reason":"wall_only_no_concurrent_process_cpu_attribution"
+                    }),
+                ),
+                "COMPONENT_TIMING_WRITE",
+            );
+            runtime
+        }
+        fn measured_stop(runtime: RuntimeHandle, root: &Path, label: &str) {
+            let started = Instant::now();
+            must(runtime.shutdown(), "COMPONENT_STOP");
+            must(
+                write_new(
+                    &root.join(format!("{label}-cleanup.json")),
+                    &json!({"clean_shutdown_ns":started.elapsed().as_nanos()}),
+                ),
+                "COMPONENT_TIMING_WRITE",
+            );
+        }
         let template_path = PathBuf::from(
             std::env::var_os("CEC_LLWR_ADMISSION_CONFIG600").expect("COMPONENT_CONFIG_REQUIRED"),
         );
@@ -2588,18 +2635,7 @@ mod plan_tests {
             migrate_legacy: true,
             offline_height: Some(height),
         };
-        let (runtime, _) = must(
-            admit(
-                &environment,
-                &slots[0],
-                0,
-                &log,
-                Instant::now() + Duration::from_secs(300),
-                legacy,
-                true,
-            ),
-            "COMPONENT_LEGACY_ADMISSION",
-        );
+        let runtime = measured_admit(&environment, &slots[0], &log, root, "serial-legacy", legacy);
         let client = must(
             RuntimeClient::open(&slots[0].socket, &slots[0].client_state),
             "COMPONENT_CLIENT",
@@ -2634,20 +2670,16 @@ mod plan_tests {
             )
             .is_err()
         );
-        must(runtime.shutdown(), "COMPONENT_STOP");
-        let (runtime, _) = must(
-            admit(
-                &environment,
-                &slots[0],
-                0,
-                &log,
-                Instant::now() + Duration::from_secs(300),
-                RuntimeOpenOptions::default(),
-                true,
-            ),
-            "COMPONENT_JOINT_REOPEN",
+        measured_stop(runtime, root, "serial-legacy");
+        let runtime = measured_admit(
+            &environment,
+            &slots[0],
+            &log,
+            root,
+            "joint-reopen",
+            RuntimeOpenOptions::default(),
         );
-        must(runtime.shutdown(), "COMPONENT_STOP");
+        measured_stop(runtime, root, "joint-reopen");
         assert!(
             admit(
                 &environment,
@@ -2669,21 +2701,12 @@ mod plan_tests {
                 let environment = environment.clone();
                 let log = log.clone();
                 let barrier = barrier.clone();
+                let root = root.to_path_buf();
                 thread::spawn(move || {
                     barrier.wait();
-                    let (runtime, _) = must(
-                        admit(
-                            &environment,
-                            &slot,
-                            slot.index,
-                            &log,
-                            Instant::now() + Duration::from_secs(300),
-                            legacy,
-                            true,
-                        ),
-                        "COMPONENT_CONCURRENT_ADMISSION",
-                    );
-                    must(runtime.shutdown(), "COMPONENT_STOP");
+                    let label = format!("concurrent-{}", slot.index);
+                    let runtime = measured_admit(&environment, &slot, &log, &root, &label, legacy);
+                    measured_stop(runtime, &root, &label);
                 })
             })
             .collect();
