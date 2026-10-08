@@ -1495,6 +1495,71 @@ mod tests {
         assert_eq!(trace.snapshot()["spans"].as_array().unwrap().len(), 13);
     }
     #[test]
+    #[ignore = "genuine public genesis and suffix; optimized isolated component test"]
+    fn index_publication_failure_preserves_selected_genesis_and_exact_suffix_retry() {
+        let (crypto, mut memory, entry) = fixture();
+        let directory = Directory::new();
+        let mut paged = PagedLedger::import_genesis(&directory.0, &memory).unwrap();
+        let old = paged.descriptor();
+        let old_bytes = old.encode().unwrap();
+        // The regular genuine prepare/activate path supplies authority. The
+        // injected failure happens after linking a complete root-history row,
+        // before its final directory sync, so no PreparedPagedCheckpoint exists.
+        paged.stores[ROOTS].test_directory_failure(true);
+        let before = paged.stores[ROOTS].work();
+        assert!(matches!(
+            paged.prepare(&crypto, 1, std::slice::from_ref(&entry)),
+            Err(LedgerError::PublicStateIo)
+        ));
+        let failed = paged.stores[ROOTS].work();
+        assert_eq!(failed.objects_published - before.objects_published, 1);
+        assert_eq!(failed.file_syncs - before.file_syncs, 1);
+        assert_eq!(
+            failed.directory_sync_attempts - before.directory_sync_attempts,
+            2
+        );
+        assert_eq!(failed.directory_syncs - before.directory_syncs, 1);
+        assert_eq!(paged.descriptor().encode().unwrap(), old_bytes);
+        assert_eq!(paged.state_hash(), memory.state_hash());
+        drop(paged);
+        let mut old_view =
+            PagedLedger::open(&directory.0, memory.descriptor().bytes(), &old).unwrap();
+        assert_eq!(old_view.root(), memory.root());
+        for (position, cm) in memory.commitments().iter().enumerate() {
+            assert_eq!(old_view.commitment(position as u64).unwrap(), *cm);
+            assert_eq!(
+                old_view.witness(position as u64).unwrap().auth_path(),
+                memory.tree().witness(position as u64).unwrap().auth_path()
+            );
+        }
+        for (nf, tx) in memory.spends() {
+            assert_eq!(old_view.spend(nf).unwrap(), Some(*tx));
+        }
+        assert!(
+            old_view
+                .root_at(memory.accepted_roots().len() as u64)
+                .is_err()
+        );
+        let before_retry = old_view.stores[ROOTS].work();
+        let prepared = old_view
+            .prepare(&crypto, 1, std::slice::from_ref(&entry))
+            .unwrap();
+        assert!(old_view.stores[ROOTS].work().publication_reuses > before_retry.publication_reuses);
+        assert!(old_view.stores[ROOTS].work().directory_syncs > before_retry.directory_syncs);
+        assert_eq!(old_view.descriptor().encode().unwrap(), old_bytes);
+        let oracle = memory.prepare(&crypto, 1, &[entry]).unwrap();
+        memory.activate(&oracle).unwrap();
+        old_view.activate(&prepared).unwrap();
+        assert_eq!(old_view.state_hash(), memory.state_hash());
+        assert_eq!(old_view.root(), memory.root());
+        let next = old_view.descriptor();
+        drop(old_view);
+        let reopened = PagedLedger::open(&directory.0, memory.descriptor().bytes(), &next).unwrap();
+        assert_eq!(reopened.state_hash(), memory.state_hash());
+        let retained = PagedLedger::open(&directory.0, memory.descriptor().bytes(), &old).unwrap();
+        assert_eq!(retained.descriptor().encode().unwrap(), old_bytes);
+    }
+    #[test]
     #[ignore = "genuine native public fixture; run optimized component slot"]
     fn cold_genesis_rebuild_reuses_orphans_and_refuses_broken_matching_tree_page() {
         use std::os::unix::fs::PermissionsExt;

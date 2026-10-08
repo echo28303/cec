@@ -42,6 +42,26 @@ struct Plan {
     output: PathBuf,
     setup_seconds: u64,
     planned_imports: [usize; 4],
+    /// Bounded single-import jobs permit alternating frozen versions. Only a
+    /// fresh/reimport pair may name a destination; the original matrix and
+    /// four-worker jobs retain their independent output-local stores.
+    #[serde(default)]
+    destination: Option<PathBuf>,
+}
+fn plan_scope(plan: &Plan) -> Result<()> {
+    need(
+        plan.schema == "cec-genesis-import-cost-plan-v1"
+            && matches!(
+                (plan.planned_imports, plan.destination.is_some()),
+                ([3, 3, 4, 2], false)
+                    | ([1, 0, 0, 0], true)
+                    | ([0, 1, 0, 0], true)
+                    | ([0, 0, 4, 0], false)
+            )
+            && plan.setup_seconds > 0
+            && plan.setup_seconds <= 300,
+        "PLAN_SCOPE",
+    )
 }
 fn need(ok: bool, error: &'static str) -> Result<()> {
     if ok { Ok(()) } else { Err(error) }
@@ -453,13 +473,7 @@ fn begin(output: &Path, label: &str, observed: bool) -> Result<()> {
     )
 }
 fn matrix(plan: Plan) -> Result<()> {
-    need(
-        plan.schema == "cec-genesis-import-cost-plan-v1"
-            && plan.planned_imports == [3, 3, 4, 2]
-            && plan.setup_seconds > 0
-            && plan.setup_seconds <= 300,
-        "PLAN_SCOPE",
-    )?;
+    plan_scope(&plan)?;
     let output = &plan.output;
     let meta = fs::symlink_metadata(output).map_err(|_| "OUTPUT_DIRECTORY")?;
     need(
@@ -516,9 +530,12 @@ fn matrix(plan: Plan) -> Result<()> {
     let memory = genesis.ledger();
     let origin = Instant::now();
     let mut descriptors = Vec::new();
-    for i in 0..3 {
+    for i in 0..plan.planned_imports[0] {
         let label = format!("serial-fresh-{i}");
-        let directory = output.join(format!("serial-{i}"));
+        let directory = plan
+            .destination
+            .clone()
+            .unwrap_or_else(|| output.join(format!("serial-{i}")));
         fs::create_dir(&directory).map_err(|_| "FRESH_DESTINATION")?;
         begin(output, &label, true)?;
         let imported = import(&directory, memory, true, origin)?;
@@ -531,9 +548,12 @@ fn matrix(plan: Plan) -> Result<()> {
             descriptors.first().map(Vec::as_slice),
         )?);
     }
-    for (i, descriptor) in descriptors.iter().enumerate() {
+    for i in 0..plan.planned_imports[1] {
         let label = format!("serial-reimport-{i}");
-        let directory = output.join(format!("serial-{i}"));
+        let directory = plan
+            .destination
+            .clone()
+            .unwrap_or_else(|| output.join(format!("serial-{i}")));
         let before = inventory(&directory)?;
         begin(output, &label, true)?;
         let mut imported = import(&directory, memory, true, origin)?;
@@ -547,70 +567,76 @@ fn matrix(plan: Plan) -> Result<()> {
             &directory,
             imported,
             memory,
-            Some(descriptor),
+            descriptors.get(i).map(Vec::as_slice),
         )?;
     }
-    let barrier = Arc::new(Barrier::new(5));
-    let batch_started = Instant::now();
-    let batch_origin = ns(origin);
-    let imported: Vec<_> = std::thread::scope(|scope| -> Result<Vec<_>> {
-        let mut handles = Vec::new();
-        for i in 0..4 {
-            let label = format!("four-fresh-{i}");
-            let directory = output.join(format!("four-{i}"));
-            fs::create_dir(&directory).map_err(|_| "FRESH_DESTINATION")?;
-            begin(output, &label, true)?;
-            let barrier = barrier.clone();
-            handles.push(scope.spawn(move || {
-                barrier.wait();
-                import(&directory, memory, true, origin)
-            }));
-        }
-        // Start before barrier release so every worker interval is enclosed.
-        let started = Instant::now();
-        let started_ns = ns(origin);
-        barrier.wait();
-        let rows: Vec<_> = handles
-            .into_iter()
-            .map(|handle| handle.join().map_err(|_| "WORKER_MISSING_TAIL")?)
-            .collect();
-        let wall_ns = ns(started);
-        write_new(
-            &output.join("four-parent.json"),
-            &json!({"schema":"cec-genesis-import-batch-v1","started_ns":started_ns,"wall_ns":wall_ns,
+    if plan.planned_imports[2] == 4 {
+        let barrier = Arc::new(Barrier::new(5));
+        let batch_started = Instant::now();
+        let batch_origin = ns(origin);
+        let imported: Vec<_> = std::thread::scope(|scope| -> Result<Vec<_>> {
+            let mut handles = Vec::new();
+            for i in 0..4 {
+                let label = format!("four-fresh-{i}");
+                let directory = output.join(format!("four-{i}"));
+                fs::create_dir(&directory).map_err(|_| "FRESH_DESTINATION")?;
+                begin(output, &label, true)?;
+                let barrier = barrier.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    import(&directory, memory, true, origin)
+                }));
+            }
+            // Start before barrier release so every worker interval is enclosed.
+            let started = Instant::now();
+            let started_ns = ns(origin);
+            barrier.wait();
+            let rows: Vec<_> = handles
+                .into_iter()
+                .map(|handle| handle.join().map_err(|_| "WORKER_MISSING_TAIL")?)
+                .collect();
+            let wall_ns = ns(started);
+            write_new(
+                &output.join("four-parent.json"),
+                &json!({"schema":"cec-genesis-import-batch-v1","started_ns":started_ns,"wall_ns":wall_ns,
             "launch_started_ns":batch_origin,"launch_and_import_wall_ns":ns(batch_started),"workers":4,"scope":"parent_calendar_including_barrier_and_join_excluding_verification"}),
-        )?;
-        rows.into_iter().collect()
-    })?;
-    for (i, row) in imported.into_iter().enumerate() {
-        finish(
-            output,
-            &format!("four-fresh-{i}"),
-            &output.join(format!("four-{i}")),
-            row,
-            memory,
-            Some(&descriptors[0]),
-        )?;
+            )?;
+            rows.into_iter().collect()
+        })?;
+        for (i, row) in imported.into_iter().enumerate() {
+            finish(
+                output,
+                &format!("four-fresh-{i}"),
+                &output.join(format!("four-{i}")),
+                row,
+                memory,
+                descriptors.first().map(Vec::as_slice),
+            )?;
+        }
     }
-    for (label, observed) in [("pair-unobserved", false), ("pair-observed", true)] {
-        let directory = output.join(label);
-        fs::create_dir(&directory).map_err(|_| "FRESH_DESTINATION")?;
-        begin(output, label, observed)?;
-        let imported = import(&directory, memory, observed, origin)?;
-        finish(
-            output,
-            label,
-            &directory,
-            imported,
-            memory,
-            Some(&descriptors[0]),
-        )?;
+    if plan.planned_imports[3] == 2 {
+        for (label, observed) in [("pair-unobserved", false), ("pair-observed", true)] {
+            let directory = output.join(label);
+            fs::create_dir(&directory).map_err(|_| "FRESH_DESTINATION")?;
+            begin(output, label, observed)?;
+            let imported = import(&directory, memory, observed, origin)?;
+            finish(
+                output,
+                label,
+                &directory,
+                imported,
+                memory,
+                descriptors.first().map(Vec::as_slice),
+            )?;
+        }
     }
     write_new(
         &output.join("matrix-complete.json"),
         &json!({"schema":"cec-genesis-import-matrix-v1","status":"PASS_COMPONENT",
-        "imports":12,"fresh_serial":3,"reimports":3,"four_worker_imports":4,"observer_pair":2,"native_initializations":0,"retained_continuations":0,
-        "history_heights_replayed":0,"wall_ns":ns(origin),"execution_order":["three_fresh_serial","three_reimports","four_fresh_concurrent","unobserved_then_observed_pair"]}),
+        "imports":plan.planned_imports.iter().sum::<usize>(),"fresh_serial":plan.planned_imports[0],"reimports":plan.planned_imports[1],
+        "four_worker_imports":plan.planned_imports[2],"observer_pair":plan.planned_imports[3],"native_initializations":0,"retained_continuations":0,
+        "history_heights_replayed":0,"wall_ns":ns(origin),"planned_imports":plan.planned_imports,
+        "execution_order":["fresh_serial","reimports","four_fresh_concurrent","unobserved_then_observed_pair"]}),
     )
 }
 fn plumbing(output: &Path) -> Result<()> {
@@ -681,7 +707,19 @@ mod tests {
         let pin = json!({"path":"/public/input","sha256":"00".repeat(32)});
         let mut value = json!({"schema":"cec-genesis-import-cost-plan-v1","genesis":pin,"helper":pin,"profile":pin,"crypto_lock":pin,
             "verification_key":pin,"cargo_lock":pin,"expected_config_hash":"00".repeat(32),"output":"/component/output","setup_seconds":180,"planned_imports":[3,3,4,2]});
-        assert!(serde_json::from_value::<Plan>(value.clone()).is_ok());
+        assert!(plan_scope(&serde_json::from_value::<Plan>(value.clone()).unwrap()).is_ok());
+        for imports in [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 4, 0]] {
+            let mut job = value.clone();
+            job["planned_imports"] = json!(imports);
+            if imports[2] != 4 {
+                job["destination"] = json!("/component/fresh-store");
+            }
+            assert!(plan_scope(&serde_json::from_value::<Plan>(job).unwrap()).is_ok());
+        }
+        let mut excessive = value.clone();
+        excessive["planned_imports"] = json!([2, 0, 0, 0]);
+        excessive["destination"] = json!("/component/fresh-store");
+        assert!(plan_scope(&serde_json::from_value::<Plan>(excessive).unwrap()).is_err());
         value["private_state"] = json!("forbidden");
         assert!(serde_json::from_value::<Plan>(value).is_err());
     }

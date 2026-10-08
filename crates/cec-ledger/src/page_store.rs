@@ -32,12 +32,25 @@ const NOFOLLOW: i32 = 0x20000;
 const NOFOLLOW: i32 = 0;
 static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PublicationStage {
+    Write,
     PartialWrite,
+    PayloadWritten,
+    Permissions,
+    PermissionsSet,
+    FileSync,
+    FileSynced,
+    WriterClosed,
+    TemporaryDirectorySync,
     TemporaryDurable,
+    Link,
     Published,
+    Validated,
     DirectorySync,
+    DirectorySynced,
+    Acknowledged,
 }
 #[cfg(test)]
 #[derive(Clone, Copy)]
@@ -45,6 +58,8 @@ enum TestFault {
     PartialError,
     ShortWrites,
     DirectoryError,
+    Fail(PublicationStage),
+    LinkCollision { corrupt: bool },
     Kill(PublicationStage),
 }
 
@@ -354,6 +369,8 @@ pub struct PageStore {
     turn: Option<(Work, Budget)>,
     #[cfg(test)]
     fault: Option<TestFault>,
+    #[cfg(test)]
+    publication_trace: Option<Vec<PublicationStage>>,
 }
 impl PageStore {
     pub fn open(
@@ -420,6 +437,8 @@ impl PageStore {
             turn: None,
             #[cfg(test)]
             fault: None,
+            #[cfg(test)]
+            publication_trace: None,
         })
     }
     pub fn empty_root(&self) -> Root {
@@ -894,6 +913,8 @@ impl PageStore {
                 // cannot acknowledge that object until directory durability retries.
                 this.sync_publication()?;
                 this.work.publication_reuses += 1;
+                #[cfg(test)]
+                this.publication_event(PublicationStage::Acknowledged)?;
                 return Ok(hash);
             }
             this.admission(false, bytes.len())?;
@@ -912,6 +933,8 @@ impl PageStore {
                 } else {
                     end
                 };
+                #[cfg(test)]
+                this.publication_event(PublicationStage::Write)?;
                 let size = file.write(&bytes[offset..end]).map_err(|_| Error::Io)?;
                 if size == 0 {
                     return Err(Error::Io);
@@ -919,20 +942,51 @@ impl PageStore {
                 offset += size;
                 this.work.bytes_written += size as u64;
                 if offset == halfway {
+                    #[cfg(test)]
                     this.publication_event(PublicationStage::PartialWrite)?;
                 }
             }
             this.work.object_writes += 1;
-            this.sync_file(&file)?;
+            #[cfg(test)]
+            this.publication_event(PublicationStage::PayloadWritten)?;
+            // Linux sync_all covers completed payload AND inode metadata. Set
+            // the immutable mode first so one full file sync covers both; mode
+            // and close alone provide neither durability nor writer revocation.
+            #[cfg(test)]
+            this.publication_event(PublicationStage::Permissions)?;
             file.set_permissions(fs::Permissions::from_mode(0o444))
                 .map_err(|_| Error::Io)?;
+            #[cfg(test)]
+            this.publication_event(PublicationStage::PermissionsSet)?;
             this.sync_file(&file)?;
+            #[cfg(test)]
+            this.publication_event(PublicationStage::FileSynced)?;
+            // Own the sole writable descriptor and close it before publishing
+            // any alias: changing permissions does not revoke an open writer.
             drop(file);
+            #[cfg(test)]
+            this.publication_event(PublicationStage::WriterClosed)?;
             this.sync_object_directory()?;
+            #[cfg(test)]
             this.publication_event(PublicationStage::TemporaryDurable)?;
             // Same-filesystem hard linking atomically installs a complete immutable
-            // object and refuses replacement. Failed/successful temporary aliases
-            // remain read-only evidence; no cleanup or history deletion occurs here.
+            // object and refuses replacement. Complete aliases remain read-only;
+            // earlier failures retain their reached bytes/mode as evidence.
+            // No cleanup or history deletion occurs here.
+            #[cfg(test)]
+            this.publication_event(PublicationStage::Link)?;
+            #[cfg(test)]
+            if let Some(TestFault::LinkCollision { corrupt }) = this.fault {
+                // Model a competing no-overwrite publisher between the initial
+                // existence check and link. Production never creates this file.
+                if corrupt {
+                    fs::write(&path, b"collision").map_err(|_| Error::Io)?;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o444))
+                        .map_err(|_| Error::Io)?;
+                } else {
+                    fs::hard_link(&temporary, &path).map_err(|_| Error::Io)?;
+                }
+            }
             match fs::hard_link(&temporary, &path) {
                 Ok(()) => {
                     this.work.objects_published += 1;
@@ -940,10 +994,15 @@ impl PageStore {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => return Err(Error::Io),
             }
+            #[cfg(test)]
             this.publication_event(PublicationStage::Published)?;
             this.verify_existing(hash, &bytes)?;
+            #[cfg(test)]
+            this.publication_event(PublicationStage::Validated)?;
             this.sync_publication()?;
             this.remember(hash, &object, bytes.len());
+            #[cfg(test)]
+            this.publication_event(PublicationStage::Acknowledged)?;
             Ok(hash)
         })
     }
@@ -998,6 +1057,8 @@ impl PageStore {
     fn sync_file(&mut self, file: &File) -> Result<()> {
         self.observe(ObservationStage::FileSync, |this| {
             this.work.file_sync_attempts += 1;
+            #[cfg(test)]
+            this.publication_event(PublicationStage::FileSync)?;
             file.sync_all().map_err(|_| Error::Io)?;
             this.work.file_syncs += 1;
             this.work.syncs += 1;
@@ -1007,6 +1068,8 @@ impl PageStore {
     fn sync_object_directory(&mut self) -> Result<()> {
         self.observe(ObservationStage::DirectorySync, |this| {
             this.work.directory_sync_attempts += 1;
+            #[cfg(test)]
+            this.publication_event(PublicationStage::TemporaryDirectorySync)?;
             sync_directory(&this.directory)?;
             this.work.directory_syncs += 1;
             this.work.syncs += 1;
@@ -1015,21 +1078,28 @@ impl PageStore {
     }
     fn sync_publication(&mut self) -> Result<()> {
         self.observe(ObservationStage::DirectorySync, |this| {
-            this.publication_event(PublicationStage::DirectorySync)?;
             this.work.directory_sync_attempts += 1;
+            #[cfg(test)]
+            this.publication_event(PublicationStage::DirectorySync)?;
             sync_directory(&this.directory)?;
             this.work.directory_syncs += 1;
             this.work.syncs += 1;
+            #[cfg(test)]
+            this.publication_event(PublicationStage::DirectorySynced)?;
             Ok(())
         })
     }
-    #[cfg(not(test))]
-    fn publication_event(&mut self, _stage: PublicationStage) -> Result<()> {
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn test_directory_failure(&mut self, fail: bool) {
+        self.fault = fail.then_some(TestFault::DirectoryError);
     }
     #[cfg(test)]
     fn publication_event(&mut self, stage: PublicationStage) -> Result<()> {
+        if let Some(trace) = &mut self.publication_trace {
+            trace.push(stage);
+        }
         match self.fault {
+            Some(TestFault::Fail(boundary)) if stage == boundary => Err(Error::Io),
             Some(TestFault::PartialError) if stage == PublicationStage::PartialWrite => {
                 Err(Error::Io)
             }
@@ -2081,6 +2151,236 @@ mod tests {
         assert!(store.work.bytes_written >= bytes.len() as u64);
     }
     #[test]
+    fn single_full_file_sync_covers_payload_and_mode_before_closed_writer_publication() {
+        use PublicationStage::*;
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        store.enable_observations();
+        store.publication_trace = Some(Vec::new());
+        let before = store.work();
+        let object = Object::Record {
+            key: key(0),
+            value: b"public-row-0".to_vec(),
+        };
+        let hash = store.write(object.clone()).unwrap();
+        assert_eq!(
+            store.publication_trace.as_ref().unwrap(),
+            &[
+                Write,
+                PartialWrite,
+                Write,
+                PayloadWritten,
+                Permissions,
+                PermissionsSet,
+                FileSync,
+                FileSynced,
+                WriterClosed,
+                TemporaryDirectorySync,
+                TemporaryDurable,
+                Link,
+                Published,
+                Validated,
+                DirectorySync,
+                DirectorySynced,
+                Acknowledged,
+            ]
+        );
+        let after = store.work();
+        assert_eq!(after.file_sync_attempts - before.file_sync_attempts, 1);
+        assert_eq!(after.file_syncs - before.file_syncs, 1);
+        assert_eq!(
+            after.directory_sync_attempts - before.directory_sync_attempts,
+            2
+        );
+        assert_eq!(after.directory_syncs - before.directory_syncs, 2);
+        assert_eq!(after.object_writes - before.object_writes, 1);
+        assert_eq!(after.objects_published - before.objects_published, 1);
+        let final_meta = fs::metadata(store.directory.join(hex(&hash))).unwrap();
+        assert_eq!(final_meta.mode() & 0o777, 0o444);
+        let temp_meta = fs::metadata(&publication_paths(&store)[0]).unwrap();
+        assert_eq!(
+            (temp_meta.dev(), temp_meta.ino()),
+            (final_meta.dev(), final_meta.ino())
+        );
+        assert_eq!(store.observation().unwrap().file_sync.successes, 1);
+        store.publication_trace.as_mut().unwrap().clear();
+        let before = store.work();
+        assert_eq!(store.write(object).unwrap(), hash);
+        assert_eq!(
+            store.publication_trace.as_ref().unwrap(),
+            &[DirectorySync, DirectorySynced, Acknowledged]
+        );
+        let after = store.work();
+        assert_eq!(after.file_sync_attempts, before.file_sync_attempts);
+        assert_eq!(
+            after.directory_sync_attempts - before.directory_sync_attempts,
+            1
+        );
+        assert_eq!(after.directory_syncs - before.directory_syncs, 1);
+        assert_eq!(after.publication_reuses - before.publication_reuses, 1);
+    }
+    #[test]
+    fn readonly_mode_does_not_revoke_the_existing_owned_writer() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("owned-writer");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"first").unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o444))
+            .unwrap();
+        file.write_all(b"second").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert_eq!(fs::read(path).unwrap(), b"firstsecond");
+    }
+    #[test]
+    fn publication_operation_errors_propagate_without_root_or_success_acknowledgement() {
+        use PublicationStage::*;
+        for (stage, file_attempts, file_successes, dir_attempts, dir_successes, linked) in [
+            (Write, 0, 0, 0, 0, false),
+            (Permissions, 0, 0, 0, 0, false),
+            (FileSync, 1, 0, 0, 0, false),
+            (TemporaryDirectorySync, 1, 1, 1, 0, false),
+            (Link, 1, 1, 1, 1, false),
+            (DirectorySync, 1, 1, 2, 1, true),
+        ] {
+            let fixture = Fixture::new();
+            let mut store = fixture.store(1, Coverage::Sparse);
+            let old = populate(&mut store, 2);
+            let (hash, _) = row_object(&store, 2);
+            store.enable_observations();
+            store.publication_trace = Some(Vec::new());
+            store.fault = Some(TestFault::Fail(stage));
+            let before = store.work();
+            assert!(
+                matches!(
+                    store.apply(&old, &[put(2)], Budget::default()),
+                    Err(Error::Io)
+                ),
+                "{stage:?}"
+            );
+            let after = store.work();
+            assert_eq!(
+                (
+                    after.file_sync_attempts - before.file_sync_attempts,
+                    after.file_syncs - before.file_syncs
+                ),
+                (file_attempts, file_successes),
+                "{stage:?}"
+            );
+            assert_eq!(
+                (
+                    after.directory_sync_attempts - before.directory_sync_attempts,
+                    after.directory_syncs - before.directory_syncs
+                ),
+                (dir_attempts, dir_successes),
+                "{stage:?}"
+            );
+            assert_eq!(
+                store.directory.join(hex(&hash)).exists(),
+                linked,
+                "{stage:?}"
+            );
+            let trace = store.publication_trace.as_ref().unwrap();
+            assert!(!trace.contains(&Acknowledged));
+            if matches!(stage, Permissions | FileSync) {
+                assert!(!trace.contains(&Link));
+            }
+            let observation = store.observation().unwrap();
+            assert_eq!(observation.publication_write.successes, 0);
+            assert_eq!(observation.publication_write.failures, 1);
+            assert_eq!(observation.file_sync.calls, file_attempts);
+            assert_eq!(observation.file_sync.successes, file_successes);
+            assert_eq!(observation.directory_sync.calls, dir_attempts);
+            assert_eq!(observation.directory_sync.successes, dir_successes);
+            drop(store);
+            let mut reopen = fixture.store(1, Coverage::Sparse);
+            for n in 0..2 {
+                assert_eq!(
+                    reopen.get(&old, &key(n)).unwrap(),
+                    Some(format!("public-row-{n}").into_bytes())
+                );
+            }
+            assert_eq!(reopen.get(&old, &key(2)).unwrap(), None);
+            let next = reopen.apply(&old, &[put(2)], Budget::default()).unwrap();
+            assert!(reopen.get(&next, &key(2)).unwrap().is_some());
+        }
+    }
+    #[test]
+    fn already_exists_at_link_revalidates_exact_bytes_and_refuses_collision() {
+        for corrupt in [false, true] {
+            let fixture = Fixture::new();
+            let mut store = fixture.store(1, Coverage::Sparse);
+            let old = populate(&mut store, 1);
+            let (hash, bytes) = row_object(&store, 1);
+            store.fault = Some(TestFault::LinkCollision { corrupt });
+            let before = store.work();
+            let result = store.apply(&old, &[put(1)], Budget::default());
+            let path = store.directory.join(hex(&hash));
+            if corrupt {
+                assert!(matches!(result, Err(Error::Corrupt)));
+                assert_eq!(fs::read(&path).unwrap(), b"collision");
+                assert_eq!(store.work().directory_syncs - before.directory_syncs, 1);
+            } else {
+                let next = result.unwrap();
+                assert!(store.get(&next, &key(1)).unwrap().is_some());
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+                assert_eq!(store.work().directory_syncs - before.directory_syncs, 4);
+            }
+            assert_eq!(store.work().objects_published, before.objects_published);
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o444);
+            assert!(store.get(&old, &key(0)).unwrap().is_some());
+            assert!(store.get(&old, &key(1)).unwrap().is_none());
+        }
+    }
+    #[test]
+    fn cached_final_page_republication_refuses_bytes_context_symlink_and_writable_mode() {
+        for kind in ["bytes", "context", "symlink", "writable"] {
+            let fixture = Fixture::new();
+            let mut store = fixture.store(1, Coverage::Sparse);
+            let root = populate(&mut store, 1);
+            let hash = root.index.as_ref().unwrap().hash;
+            let object = store.load(hash).unwrap();
+            assert!(store.cache.contains_key(&hash));
+            let path = store.directory.join(hex(&hash));
+            let before = store.work();
+            match kind {
+                "bytes" => replace_bytes(&path, b"substitution"),
+                "context" => {
+                    let mut value: Value =
+                        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                    value["context"]["network"] = json!(hex(&[99; 32]));
+                    replace_bytes(&path, &serde_json::to_vec(&value).unwrap());
+                }
+                "symlink" => {
+                    let target = fixture.0.join("retained-original");
+                    fs::rename(&path, &target).unwrap();
+                    std::os::unix::fs::symlink(target, &path).unwrap();
+                }
+                "writable" => {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap()
+                }
+                _ => unreachable!(),
+            }
+            let bad_bytes = fs::read(&path).unwrap();
+            let bad_meta = fs::symlink_metadata(&path).unwrap();
+            assert!(store.write(object).is_err(), "{kind}");
+            assert_eq!(store.work().objects_published, before.objects_published);
+            assert_eq!(store.work().file_sync_attempts, before.file_sync_attempts);
+            assert_eq!(
+                store.work().directory_sync_attempts,
+                before.directory_sync_attempts
+            );
+            assert_eq!(fs::read(&path).unwrap(), bad_bytes);
+            assert_eq!(fs::symlink_metadata(&path).unwrap().mode(), bad_meta.mode());
+            assert!(!store.cache.contains_key(&hash));
+        }
+    }
+    #[test]
     fn directory_uncertainty_requires_repeated_fsync_even_on_existing_object() {
         let fixture = Fixture::new();
         let mut store = fixture.store(1, Coverage::Sparse);
@@ -2125,9 +2425,13 @@ mod tests {
             Root::decode(&fs::read(directory.join("selected-public-root.json")).unwrap()).unwrap();
         let stage = match boundary.as_str() {
             "partial" => PublicationStage::PartialWrite,
+            "payload" => PublicationStage::PayloadWritten,
+            "mode" => PublicationStage::PermissionsSet,
+            "file-sync" => PublicationStage::FileSynced,
             "durable" => PublicationStage::TemporaryDurable,
             "published" => PublicationStage::Published,
             "directory" => PublicationStage::DirectorySync,
+            "directory-synced" => PublicationStage::DirectorySynced,
             _ => panic!("fixed fixture stage"),
         };
         store.fault = Some(TestFault::Kill(stage));
@@ -2137,7 +2441,16 @@ mod tests {
     #[test]
     fn actual_sigkill_publication_boundaries_allow_reopen_and_exact_retry() {
         use std::os::unix::process::ExitStatusExt;
-        for boundary in ["partial", "durable", "published", "directory"] {
+        for boundary in [
+            "partial",
+            "payload",
+            "mode",
+            "file-sync",
+            "durable",
+            "published",
+            "directory",
+            "directory-synced",
+        ] {
             let fixture = Fixture::new();
             let mut store = fixture.store(1, Coverage::Sparse);
             let old = populate(&mut store, 1);
@@ -2177,7 +2490,10 @@ mod tests {
             assert_eq!(selected, old);
             assert!(reopen.get(&selected, &key(0)).unwrap().is_some());
             assert!(reopen.get(&selected, &key(1)).unwrap().is_none());
-            if matches!(boundary, "partial" | "durable") {
+            if matches!(
+                boundary,
+                "partial" | "payload" | "mode" | "file-sync" | "durable"
+            ) {
                 assert!(!reopen.directory.join(hex(&hash)).exists());
             } else {
                 assert_eq!(fs::read(reopen.directory.join(hex(&hash))).unwrap(), bytes);
