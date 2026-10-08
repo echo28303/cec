@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -41,6 +42,92 @@ def fake_owner():
 def row(pid, start=1, state='S'):
     return {'pid': pid, 'start': start, 'uid': os.getuid(), 'state': state,
             'ppid': os.getpid(), 'group': pid, 'session': pid}
+
+
+class ProcObservationRegressions(unittest.TestCase):
+    def test_real_disappeared_proc_inode_never_becomes_foreign_or_owned(self):
+        # Retain a real lookup's inode across exit/getattr. Only the scheduling
+        # seam is injected: the root UID comes from the actual kernel, not a
+        # fabricated stat result. This does not prove historical causation.
+        child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.buffer.read(1)'],
+                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+        directory = Path('/proc') / str(child.pid)
+        fd = None
+        try:
+            before = S.proc(child.pid)
+            self.assertEqual(before['ppid'], os.getpid())
+            self.assertEqual(before['uid'], os.getuid())
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            actual = Path.stat
+            observed = []
+            def exited_lookup(path, *args, **kwargs):
+                if path == directory:
+                    child.stdin.close()
+                    self.assertEqual(child.wait(timeout=3), 0)
+                    info = os.fstat(fd)
+                    observed.append(info.st_uid)
+                    return info
+                return actual(path, *args, **kwargs)
+            owner = fake_owner()
+            with patch.object(Path, 'stat', exited_lookup), \
+                    patch.object(S.os, 'pidfd_open') as opened, \
+                    patch.object(S.signal, 'pidfd_send_signal') as sent:
+                self.assertIsNone(owner.acquire(child.pid))
+                owner.send_known(signal.SIGKILL)
+            self.assertEqual(observed, [0])
+            opened.assert_not_called()
+            sent.assert_not_called()
+            self.assertFalse(owner.known)
+        finally:
+            if child.stdin is not None and not child.stdin.closed:
+                child.stdin.close()
+            child.wait(timeout=3)
+            if fd is not None:
+                os.close(fd)
+
+    def test_live_wrong_owner_is_still_refused_before_pidfd_acquisition(self):
+        pid = os.getpid()
+        actual = Path.stat
+        directory = Path('/proc') / str(pid)
+        def foreign(path, *args, **kwargs):
+            return (SimpleNamespace(st_uid=os.getuid() + 1) if path == directory
+                    else actual(path, *args, **kwargs))
+        with patch.object(Path, 'stat', foreign), patch.object(S.os, 'pidfd_open') as opened:
+            with self.assertRaisesRegex(S.Refused, '^PROC_OWNER$'):
+                fake_owner().acquire(pid)
+        opened.assert_not_called()
+
+    def test_real_live_foreign_owner_is_still_refused(self):
+        if Path('/proc/1').stat().st_uid == os.getuid():
+            self.skipTest('PID1 is not a foreign owner on this host')
+        with patch.object(S.os, 'pidfd_open') as opened, \
+                patch.object(S.signal, 'pidfd_send_signal') as sent:
+            with self.assertRaisesRegex(S.Refused, '^PROC_OWNER$'):
+                fake_owner().acquire(1)
+        opened.assert_not_called()
+        sent.assert_not_called()
+
+    def test_owner_mismatch_with_unreadable_identity_never_authorizes_handle(self):
+        raw = Path('/proc/self/stat').read_text()
+        with patch.object(Path, 'read_text', side_effect=[raw, PermissionError]), \
+                patch.object(Path, 'stat', return_value=SimpleNamespace(st_uid=os.getuid() + 1)), \
+                patch.object(S.os, 'pidfd_open') as opened:
+            with self.assertRaises(PermissionError):
+                fake_owner().acquire(os.getpid())
+        opened.assert_not_called()
+
+    def test_pid_reuse_after_owner_mismatch_remains_refused(self):
+        raw = Path('/proc/self/stat').read_text()
+        fields = raw[raw.rfind(')') + 2:].split()
+        fields[19] = str(int(fields[19]) + 1)
+        reused = raw[:raw.rfind(')') + 2] + ' '.join(fields)
+        with patch.object(Path, 'read_text', side_effect=[raw, reused]), \
+                patch.object(Path, 'stat', return_value=SimpleNamespace(st_uid=os.getuid() + 1)), \
+                patch.object(S.os, 'pidfd_open') as opened:
+            with self.assertRaisesRegex(S.Refused, '^PROC_OWNER$'):
+                fake_owner().acquire(os.getpid())
+        opened.assert_not_called()
 
 
 class OwnershipRegressions(unittest.TestCase):

@@ -1,6 +1,6 @@
 """Real-process isolated worker composition, no validators or wallet work.
 
-Finite plan: nine cases, each <=12 seconds, one suite <=90 seconds. These are
+Finite plan: ten cases, each <=12 seconds, one suite <=100 seconds. These are
 supervision components; the controller/prefix integration matrix is separate.
 """
 import importlib.util
@@ -33,6 +33,7 @@ class Composition(unittest.TestCase):
     def test_parent_death_cancels_worker_and_actor(self): self.run_case('parent-death')
     def test_unobserved_orphan_is_unknown_until_parent_cleanup(self): self.run_case('unobserved')
     def test_expired_budget_refuses_before_actor(self): self.run_case('expired')
+    def test_short_lived_churn_preserves_service_timer_and_complete_census(self): self.run_case('churn')
 
 
 def exercise(name):
@@ -68,6 +69,35 @@ def exercise(name):
                 assert service.poll() is None
                 remaining = signal.getitimer(signal.ITIMER_REAL)[0]
                 assert 0 < remaining < 5
+                assert signal.getsignal(signal.SIGALRM) is handler
+            elif name == 'churn':
+                # Actual descendants exit/reap while both maintained watchers
+                # enumerate the subtree. Counts describe real waits, not a
+                # claim every short-lived identity was observed by a watcher.
+                code = '''import os
+completed=0
+for batch in range(32):
+    children=[]
+    for index in range(16):
+        pid=os.fork()
+        if pid==0: os._exit(0)
+        children.append(pid)
+    for pid in children:
+        got,status=os.waitpid(pid,0)
+        assert got==pid and status==0
+        completed+=1
+print('PUBLIC_CHURN_COMPLETED='+str(completed),flush=True)
+'''
+                got = invoke(code)
+                assert got['failure'] is None and got['exit_code'] == 0, got
+                assert got['stdout'] == b'PUBLIC_CHURN_COMPLETED=512\n', got
+                assert got['cleanup']['remaining_owned'] == 0
+                assert got['cleanup']['census_complete'] is True
+                assert got['resources_closed'] is True
+                assert got['worker']['remaining_authenticated'] == 0
+                assert got['worker']['census_complete'] is True
+                assert service.poll() is None
+                assert 0 < signal.getitimer(signal.ITIMER_REAL)[0] < 5
                 assert signal.getsignal(signal.SIGALRM) is handler
             elif name == 'alarm':
                 signal.setitimer(signal.ITIMER_REAL, .25)

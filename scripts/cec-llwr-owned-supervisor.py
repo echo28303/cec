@@ -158,7 +158,13 @@ def proc(pid):
         raw = Path(f'/proc/{pid}/stat').read_text()
         fields = raw[raw.rfind(')') + 2:].split()
         need(len(fields) >= 20, 'PROC_SHAPE')
-        need(Path(f'/proc/{pid}').stat().st_uid == os.getuid(), 'PROC_OWNER')
+        if Path(f'/proc/{pid}').stat().st_uid != os.getuid():
+            # Linux getattr can return default root ownership if the task
+            # disappears after lookup. One identity reread may prove absence;
+            # a live, reused or unreadable identity never becomes owned here.
+            # No retry, new handle or signal is authorized by this reread.
+            Path(f'/proc/{pid}/stat').read_text()
+            raise Refused('PROC_OWNER')
         return {'pid': pid, 'start': int(fields[19]), 'state': fields[0],
                 'ppid': int(fields[1]), 'group': int(fields[2]), 'session': int(fields[3]), 'uid': os.getuid()}
     except (FileNotFoundError, ProcessLookupError):
