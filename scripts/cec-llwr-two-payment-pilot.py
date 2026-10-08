@@ -358,11 +358,16 @@ def payloads(run,capture):
         and all(x["fee_atomic"]==1 for x in result.values()), "PILOT_GLOBAL_FIXED_FEE_CENSUS")
     return result
 
-def prefix_session(run,generator,S,logs,deadline,source_pins,recorded_pins=None):
+def prefix_refusal(error):
+    refused=Refused(str(error))
+    refused.inner_code=error.inner_code
+    return refused
+
+def prefix_session(run,generator,S,logs,deadline,source_pins,recorded_pins=None,overall_deadline=None):
     try:
-        return PREFIX.Session(run,generator,source_pins,S,logs,deadline,run.manifest_hash,recorded_pins)
+        return PREFIX.Session(run,generator,source_pins,S,logs,deadline,run.manifest_hash,recorded_pins,overall_deadline)
     except PREFIX.Refused as error:
-        raise Refused(str(error)) from None
+        raise prefix_refusal(error) from None
 
 def retained_prefix(run,before,after,authentication=None):
     need(type(before) is dict and type(after) is dict
@@ -374,7 +379,7 @@ def retained_prefix(run,before,after,authentication=None):
     try:
         return authentication.compare(before,after)
     except PREFIX.Refused as error:
-        raise Refused(str(error)) from None
+        raise prefix_refusal(error) from None
 
 def account_delta(before_map,after_map,pilot_ids,historical_ids):
     need(set(before_map)<=set(after_map) and all(before_map[k]==after_map[k] for k in before_map), "PILOT_LEDGER_REWOUND")
@@ -555,10 +560,11 @@ def verify_wallet_cursors(c,S,run,verified,output,deadline):
         states.setdefault(height,set()).add(row["state_hash_hex"])
     for height,expected in states.items():
         logs=output/f"wallet-prefix-{height}";logs.mkdir(mode=0o700)
-        seconds=min(60,deadline-time.monotonic()-3)
+        seconds=min(60,deadline-time.monotonic()-6)
         need(seconds>0,"PILOT_CURSOR_VERIFICATION_RESERVE")
-        observed=S.supervise([c["immutable_roles"]["generator"]["path"],"__replay",str(run),
-            str(run/verified["evidence"]/"v000"),str(height)],environment(),ROOT,logs,seconds,5,publication_seconds=1)
+        observed=S.isolated_supervise([c["immutable_roles"]["generator"]["path"],"__replay",str(run),
+            str(run/verified["evidence"]/"v000"),str(height)],environment(),ROOT,logs,seconds,5,publication_seconds=1,
+            whole_deadline=time.monotonic()+seconds,final_deadline=deadline)
         need(observed["exit_code"]==0 and observed["failure"] is None
             and observed["cleanup"]["remaining_owned"]==0,"PILOT_WALLET_CURSOR_REPLAY")
         summary=json.loads(observed["stdout"],object_pairs_hook=C.b.pairs)
@@ -573,32 +579,54 @@ def live_finalize(value,run,result,S,deadline,authentication=None):
     try:
         need(time.monotonic()<deadline, "PILOT_LIVE_FINALIZATION_RESERVE_EXHAUSTED")
         signal.setitimer(signal.ITIMER_REAL,deadline-time.monotonic())
+        if authentication is not None:authentication.set_phase_deadline(deadline)
         final=run.verify()
         atomic(output/"final-signed.json",final)
         result["after_signed_replay"]=final
         result["monetary_census"]=census(value,result,run,final,authentication)
     except BaseException as error:
         result["status"]="FAIL"
+        if getattr(error,"inner_code",None):result["census_inner_code"]=error.inner_code
         result["census_failure_code"]=str(error) if isinstance(error,Refused) and C.SAFE.fullmatch(str(error)) else "PILOT_FINAL_CAPTURE_OR_CENSUS_FAILED"
     finally:
         signal.setitimer(signal.ITIMER_REAL,0)
         result["live_finalization_finished_monotonic_ns"]=time.monotonic_ns()
 
-def cleanup(run,result,deadline):
-    common=C.load("scripts/cec-contention-recovery.py","llwr_pilot_cleanup")
+def cleanup(run,result,deadline,owner=None,S=None):
     result["cleanup_started_monotonic_ns"]=time.monotonic_ns()
+    errors=[]
     try:
         need(time.monotonic()<deadline, "PILOT_CLEANUP_RESERVE_EXHAUSTED")
-        signal.setitimer(signal.ITIMER_REAL,max(.001,deadline-time.monotonic()))
-        errors=C.stop_owned(run,common,deadline)
+        reserve=min(5,max(0,(deadline-time.monotonic())/2)) if owner is not None else 0
+        native_end=deadline-reserve
+        signal.setitimer(signal.ITIMER_REAL,max(.001,native_end-time.monotonic()))
+        common=C.load("scripts/cec-contention-recovery.py","llwr_pilot_cleanup")
+        errors.extend(C.stop_owned(run,common,native_end))
+    except BaseException:
+        errors.append("PILOT_NATIVE_CLEANUP_FAILED")
+    finally:
+        signal.setitimer(signal.ITIMER_REAL,0)
+        if owner is not None:
+            try:
+                need(time.monotonic()<deadline,"PILOT_CLEANUP_RESERVE_EXHAUSTED")
+                signal.setitimer(signal.ITIMER_REAL,max(.001,deadline-time.monotonic()))
+                # This Owner predates run.start: at shutdown it owns every
+                # controller child, including unknown worker orphans. Subordinate
+                # cleanup itself never acquires parent service children.
+                closure=S.cleanup(owner,None,deadline)
+                result["controller_cleanup"]=closure
+                errors.extend(closure["errors"])
+                if closure["remaining_owned"]!=0 or not closure["census_complete"]:
+                    errors.append("PILOT_CONTROLLER_CLEANUP_UNKNOWN")
+            except BaseException:
+                errors.append("PILOT_CONTROLLER_CLEANUP_FAILED")
+            finally:
+                try:owner.close()
+                except BaseException:errors.append("PILOT_CONTROLLER_CLOSE_FAILED")
+                finally:signal.setitimer(signal.ITIMER_REAL,0)
         result["cleanup_details"]=errors
         result["cleanup"]="STOPPED_REAPED" if not errors else "FAILED"
         if errors:result["status"]="FAIL"
-    except BaseException:
-        result["cleanup"]="FAILED";result["status"]="FAIL"
-        result["cleanup_details"]=["PILOT_NATIVE_CLEANUP_FAILED"]
-    finally:
-        signal.setitimer(signal.ITIMER_REAL,0)
         result["cleanup_finished_monotonic_ns"]=time.monotonic_ns()
 
 def inner(args):
@@ -610,35 +638,49 @@ def inner(args):
     need(libc.prctl(36,1,0,0,0)==0,"PILOT_SUBREAPER")
     C.load("scripts/cec-net-exec.py","llwr_pilot_net").drop_namespace_capabilities(libc)
     S=C.load("scripts/cec-llwr-owned-supervisor.py","llwr_pilot_inner_supervisor")
+    return controller_phases(value,run,store,candidate,S)
+
+
+def controller_phases(value,run,store,candidate,S,phases=None):
+    """Shared production sequence; explicit short component budgets use this logic."""
+    phases=PHASES if phases is None else phases
     output=Path(value["output_directory"])
     result=read(output/"result.json")
-    origin=time.monotonic();end=origin+PHASES["controller_seconds"]
+    origin=time.monotonic();end=origin+phases["controller_seconds"]
+    publication=phases["publication_seconds"]
+    work_cap=end-phases["native_cleanup_seconds"]-publication
+    startup_end=min(origin+phases["startup_authentication_seconds"],work_cap)
     authentication=None
+    owner=None
     result["inner_started_monotonic_ns"]=time.monotonic_ns()
     def interrupted(_n,_f):raise Refused("PILOT_ABSOLUTE_PHASE_DEADLINE")
+    def arm_phase(deadline):
+        need(time.monotonic()<deadline,"PILOT_ABSOLUTE_PHASE_DEADLINE")
+        signal.setitimer(signal.ITIMER_REAL,max(.001,deadline-time.monotonic()))
     saved={sig:signal.getsignal(sig) for sig in (signal.SIGALRM,signal.SIGTERM,signal.SIGINT)}
     for sig in saved:signal.signal(sig,interrupted)
     try:
-        signal.setitimer(signal.ITIMER_REAL,PHASES["startup_authentication_seconds"])
+        arm_phase(startup_end)
+        owner=S.Owner()
         run.start();result["native_started"]=True
         result["startup_complete_monotonic_ns"]=time.monotonic_ns()
         before=run.verify();atomic(output/"before-signed.json",before);result["before_signed_replay"]=before
         identity_logs=output/"prefix-authentication";identity_logs.mkdir(mode=0o700)
         image=candidate["roles"]["generator"]
         generator=dict(path=str(store.verify(image["sha256"],image["bytes"])),sha256=image["sha256"])
-        authentication=prefix_session(run,generator,S,identity_logs,end-PHASES["native_cleanup_seconds"],
-            {str(ROOT/name):sha for name,sha in value["source_sha256"].items()})
+        authentication=prefix_session(run,generator,S,identity_logs,startup_end,
+            {str(ROOT/name):sha for name,sha in value["source_sha256"].items()},overall_deadline=work_cap)
         retained_prefix(run,value["historical_capture"],before,authentication)
         result["before_authentication_complete_monotonic_ns"]=time.monotonic_ns()
-        signal.setitimer(signal.ITIMER_REAL,0)
+        arm_phase(work_cap-phases["live_finalization_seconds"])
         atomic(output/"result.json",result,replace=True)
         images=output/"bin";images.mkdir(mode=0o700)
         pin=candidate["roles"][ROLE];executable=images/ROLE;store.materialize(pin["sha256"],executable,pin["bytes"])
         logs=output/"driver-supervisor";logs.mkdir(mode=0o700)
-        driver_end=min(time.monotonic()+PHASES["driver_seconds"],end-PHASES["live_finalization_seconds"]
-            -PHASES["native_cleanup_seconds"]-PHASES["driver_supervision_cleanup_seconds"])
-        receipt=S.supervise(runtime_argv(value,executable),environment(),ROOT,logs,PHASES["driver_seconds"],60,
-            publication_seconds=5,whole_deadline=driver_end,final_deadline=driver_end+PHASES["driver_supervision_cleanup_seconds"])
+        driver_end=min(time.monotonic()+phases["driver_seconds"],work_cap-phases["live_finalization_seconds"]-phases["driver_supervision_cleanup_seconds"])
+        arm_phase(driver_end+phases["driver_supervision_cleanup_seconds"])
+        receipt=S.isolated_supervise(runtime_argv(value,executable),environment(),ROOT,logs,phases["driver_seconds"],phases["driver_supervision_cleanup_seconds"]-1,
+            publication_seconds=min(5,(phases["driver_supervision_cleanup_seconds"]-1)/4),whole_deadline=driver_end,final_deadline=driver_end+phases["driver_supervision_cleanup_seconds"])
         atomic(output/"driver-receipt.json",supervision_record(receipt))
         result["driver_exit_code"]=receipt["exit_code"]
         need(receipt["cleanup"]["remaining_owned"]==0 and receipt["cleanup"]["census_complete"] is True
@@ -647,14 +689,19 @@ def inner(args):
         result["status"]="PASS"
     except BaseException as error:
         result["status"]="FAIL"
+        if getattr(error,"inner_code",None):result["prefix_inner_code"]=error.inner_code
         result["failure_code"]=str(error) if isinstance(error,Refused) and C.SAFE.fullmatch(str(error)) else "PILOT_STARTUP_OR_DRIVER_FAILED"
     finally:
         signal.setitimer(signal.ITIMER_REAL,0)
-        live_finalize(value,run,result,S,min(time.monotonic()+PHASES["live_finalization_seconds"],end-PHASES["native_cleanup_seconds"]),authentication)
-        cleanup(run,result,end)
+        live_finalize(value,run,result,S,min(time.monotonic()+phases["live_finalization_seconds"],work_cap),authentication)
+        cleanup(run,result,end-publication,owner,S)
         result["inner_finished_monotonic_ns"]=time.monotonic_ns()
-        atomic(output/"result.json",result,replace=True)
-        for sig,handler in saved.items():signal.signal(sig,handler)
+        try:
+            arm_phase(end)
+            atomic(output/"result.json",result,replace=True)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL,0)
+            for sig,handler in saved.items():signal.signal(sig,handler)
     return 0 if result["status"]=="PASS" and result.get("monetary_census",{}).get("status")=="PASS" else 1
 
 def execute(args):

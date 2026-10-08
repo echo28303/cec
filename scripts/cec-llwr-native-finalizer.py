@@ -332,8 +332,10 @@ def census(c, S, module, scenario, native, run, verified, authentication=None):
     return got
 
 
-def offline_replay(S, argv, env, logs, seconds, expected, summary_path):
-    result = S.supervise(argv, env, ROOT, logs, seconds, 2, publication_seconds=.5)
+def offline_replay(S, argv, env, logs, seconds, expected, summary_path, deadline=None):
+    result = S.isolated_supervise(argv, env, ROOT, logs, seconds, 2, publication_seconds=.5,
+        whole_deadline=time.monotonic()+seconds,
+        final_deadline=time.monotonic()+seconds+3 if deadline is None else deadline)
     need(result["failure"] is None and result["exit_code"] == 0
          and result["resources_closed"] is True and result["cleanup"]["remaining_owned"] == 0
          and result["cleanup"]["census_complete"] is True, "NATIVE_OFFLINE_REPLAY_FAILED")
@@ -459,7 +461,7 @@ def finalize(config_path, output):
             need(seconds > 0, "NATIVE_REPLAY_DEADLINE")
             offline_replay(S, [c["immutable_roles"]["generator"]["path"], "__replay", str(run),
                 str(root / name), str(capture["height"])], env, logs, seconds, capture["verified"],
-                output / f"summary-{index}-{name}.json")
+                output / f"summary-{index}-{name}.json", deadline)
     replay = dict(status="PASS", kind="ACTUAL_SIGNED_OFFLINE", validators=validators,
                   height=captures[-1]["height"], before_after_equal=True, captures=len(captures),
                   final_capture_present=verified is not None,

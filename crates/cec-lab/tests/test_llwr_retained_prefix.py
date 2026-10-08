@@ -261,14 +261,14 @@ class GenuineAuthentication(unittest.TestCase):
         with self.assertRaisesRegex(self.pilot.PREFIX.Refused, "PREFIX_AUTHENTICATION"):
             self.new_session("forged-pass").authenticate(bad)
         same = self.capture("nine", 3, "NEGATIVE_STALE_VERIFIER_OUTPUT")
-        original = self.S.supervise
+        original = self.S.isolated_supervise
         def stale(*args, **kwargs):
             got = original(*args, **kwargs)
             report = self.pilot.PREFIX.document(got["stdout"])
             report["blocks"][0]["commit_file_sha256"] = "f" * 64
             got["stdout"] = json.dumps(report).encode()
             return got
-        with patch.object(self.S, "supervise", side_effect=stale), \
+        with patch.object(self.S, "isolated_supervise", side_effect=stale), \
                 self.assertRaisesRegex(self.pilot.PREFIX.Refused, "PREFIX_INPUT_CHANGED"):
             self.new_session("stale-output").authenticate(same)
 
@@ -402,7 +402,7 @@ class GenuineAuthentication(unittest.TestCase):
     def test_input_change_during_genuine_verification_refuses(self):
         same = self.capture("nine", 3, "NEGATIVE_DURING_VERIFICATION_CHANGE")
         session = self.new_session("verification-race")
-        original = self.S.supervise
+        original = self.S.isolated_supervise
         changed = False
         def substitute(*args, **kwargs):
             nonlocal changed
@@ -412,7 +412,7 @@ class GenuineAuthentication(unittest.TestCase):
                 path.write_bytes(path.read_bytes() + b"\n")
                 changed = True
             return result
-        with patch.object(self.S, "supervise", side_effect=substitute), \
+        with patch.object(self.S, "isolated_supervise", side_effect=substitute), \
                 self.assertRaisesRegex(self.pilot.PREFIX.Refused, "PREFIX_INPUT_CHANGED"):
             session.authenticate(same)
         self.assertTrue(changed)

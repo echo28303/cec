@@ -272,12 +272,14 @@ class PilotComponentTests(unittest.TestCase):
         result = {"status": "RUNNING", "cleanup": "PENDING"}
         self.run.start.side_effect = T.Refused("SYNTHETIC_START_FAILURE")
         self.run.verify.side_effect = T.Refused("SYNTHETIC_CAPTURE_FAILURE")
+        supervisor=Mock()
+        supervisor.cleanup.return_value=dict(errors=[],remaining_owned=0,census_complete=True)
         libc = Mock()
         libc.prctl.return_value = 0
         with patch.object(T, "preflight", return_value=(value, self.run, Mock(), {})), \
                 patch.object(T.C.b, "require_isolated_namespace"), \
                 patch("subprocess.run", return_value=SimpleNamespace(returncode=0)) as launch, \
-                patch.object(T.ctypes, "CDLL", return_value=libc), patch.object(T.C, "load"), \
+                patch.object(T.ctypes, "CDLL", return_value=libc), patch.object(T.C, "load",return_value=supervisor), \
                 patch.object(T, "read", return_value=result), patch.object(T, "atomic"), \
                 patch.object(T.signal, "signal"), patch.object(T.signal, "setitimer"), \
                 patch.object(T.C, "stop_owned", return_value=[]) as stop:
@@ -301,7 +303,7 @@ class PilotComponentTests(unittest.TestCase):
         auth=object.__new__(T.PREFIX.Session);auth.run=self.run.path
         auth.compare=Mock(side_effect=T.PREFIX.Refused("PREFIX_AUTHENTICATION") if failed else None,
                           return_value={"status":"PASS"})
-        supervisor=Mock();supervisor.supervise.return_value={"failure":None,"exit_code":0,
+        supervisor=Mock();supervisor.isolated_supervise.return_value={"failure":None,"exit_code":0,
             "cleanup":{"remaining_owned":0,"census_complete":True},"resources_closed":True}
         libc=Mock();libc.prctl.return_value=0
         with patch.object(T,"preflight",return_value=(value,self.run,store,candidate)), \
@@ -320,15 +322,15 @@ class PilotComponentTests(unittest.TestCase):
 
     def test_valid_newer_authenticated_prefix_continues_to_exact_actor_interface(self):
         supervisor,result,code,value=self.inner_prefix_actor_fixture(False)
-        supervisor.supervise.assert_called_once()
-        argv=supervisor.supervise.call_args.args[0]
+        supervisor.isolated_supervise.assert_called_once()
+        argv=supervisor.isolated_supervise.call_args.args[0]
         self.assertEqual(argv[1:],["--pilot-plan",value["driver_plan"]["path"],"--socket-root",value["socket_root"]])
-        self.assertEqual(supervisor.supervise.call_args.args[4],self.pilot.PHASES["driver_seconds"])
+        self.assertEqual(supervisor.isolated_supervise.call_args.args[4],self.pilot.PHASES["driver_seconds"])
         self.assertEqual(result["status"],"PASS")
 
     def test_failed_authenticated_prefix_prevents_actor_work_and_preserves_failure(self):
         supervisor,result,code,_=self.inner_prefix_actor_fixture(True)
-        supervisor.supervise.assert_not_called()
+        supervisor.isolated_supervise.assert_not_called()
         self.assertEqual(code,1)
         self.assertEqual(result["failure_code"],"PREFIX_AUTHENTICATION")
         self.assertEqual(result["status"],"FAIL")

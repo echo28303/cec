@@ -26,8 +26,22 @@ IDENTITY = ("height", "block_hash_hex", "part_set_total", "part_set_hash_hex", "
             "state_hash_hex", "data_hash_hex", "validator_hash_hex", "result_hash_hex")
 
 
+SUPERVISION_ERRORS = frozenset({
+    "PILOT_ABSOLUTE_PHASE_DEADLINE", "TIMER_NOT_FRESH", "OWNER_NOT_FRESH", "WHOLE_TIMEOUT", "OWNER_SIGNAL",
+    "DEADLINE_CONTRACT", "CLEANUP_TIMEOUT", "PUBLICATION_TIMEOUT",
+    "WORKER_FAILED", "WORKER_TIMEOUT", "WORKER_PROTOCOL", "WORKER_CLEANUP_FAILED",
+    "WORKER_PARENT_NOT_SUBREAPER", "WORKER_DEADLINE", "WORKER_INTERRUPTED",
+    "WORKER_PARENT_SUBREAPER", "WORKER_PARENT_DEATH_SETUP", "WORKER_PARENT_GONE",
+    "WORKER_REGISTRATION", "WORKER_IDENTITY", "WORKER_RESULT_BOUND", "WORKER_TRANSPORT",
+    "WORKER_EXIT", "WORKER_RESULT", "WORKER_RESULT_BINDING", "WORKER_CLEANUP_TIMEOUT",
+    "WORKER_SETUP_CHANNEL_CLOSE_FAILED", "WORKER_SETUP_CLEANUP_TIMEOUT", "WORKER_CLOSE_FAILED", "WORKER_CENSUS_INCOMPLETE",
+})
+
+
 class Refused(RuntimeError):
-    pass
+    def __init__(self, code, inner_code=None):
+        super().__init__(code)
+        self.inner_code = inner_code if inner_code in SUPERVISION_ERRORS else "SUPERVISION_REFUSED" if inner_code else None
 
 
 def need(ok, code):
@@ -120,11 +134,13 @@ def rpc(raw, kind):
 class Session:
     """One finite offline oracle batch, used by startup and final accounting."""
     def __init__(self, run, generator, source_pins, supervisor, logs, deadline, manifest_sha256,
-                 recorded_pins=None):
+                 recorded_pins=None, overall_deadline=None):
         self.run = Path(run.path)
         self.S = supervisor
         self.logs = Path(logs)
         self.deadline = deadline
+        self.overall_deadline = deadline if overall_deadline is None else overall_deadline
+        need(deadline <= self.overall_deadline, "PREFIX_AUTHENTICATION_DEADLINE")
         self._cache = {}
         self._attempts = 0
         self.executions = 0
@@ -223,7 +239,13 @@ class Session:
         except Exception:
             raise Refused("PREFIX_COVERAGE_MISSING") from None
 
+    def set_phase_deadline(self, deadline):
+        # Only the controller advances phases. The immutable overall cap cannot renew.
+        need(time.monotonic() < deadline <= self.overall_deadline, "PREFIX_AUTHENTICATION_DEADLINE")
+        self.deadline = deadline
+
     def authenticate(self, capture):
+        need(time.monotonic() < self.deadline, "PREFIX_AUTHENTICATION_DEADLINE")
         root, paths = self._paths(capture)
         key = str(root)
         self._unchanged(self.trust)
@@ -261,10 +283,13 @@ class Session:
             logs = self.logs / f"capture-{attempt}-{node}"
             try:
                 logs.mkdir(mode=0o700)
-                result = self.S.supervise([self.generator["path"], "__replay_identity", str(self.run),
+                result = self.S.isolated_supervise([self.generator["path"], "__replay_identity", str(self.run),
                     str(root / node), str(capture["height"])], self.environment(), self.run, logs,
-                    seconds, 2, publication_seconds=.5)
+                    seconds, 2, publication_seconds=.5,
+                    whole_deadline=time.monotonic() + seconds, final_deadline=self.deadline)
                 self.executions += 1
+                if result["failure"] is not None:
+                    raise Refused("PREFIX_AUTHENTICATION", result["failure"])
                 need(result["failure"] is None and result["exit_code"] == 0
                      and result["resources_closed"] is True and result["cleanup"]["remaining_owned"] == 0
                      and result["cleanup"]["census_complete"] is True, "PREFIX_AUTHENTICATION")
@@ -277,8 +302,9 @@ class Session:
                 rows[node] = tuple(tuple(block[k] for k in IDENTITY) for block in report["blocks"])
             except Refused:
                 raise
-            except Exception:
-                raise Refused("PREFIX_AUTHENTICATION") from None
+            except Exception as error:
+                code = str(error) if str(error) in SUPERVISION_ERRORS else "SUPERVISION_REFUSED"
+                raise Refused("PREFIX_AUTHENTICATION", code) from None
         need(all(rows[node] == rows[NODES[0]] for node in NODES), "PREFIX_IDENTITY_PEERS")
         self._unchanged(pins)
         self._unchanged(self.trust)

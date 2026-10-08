@@ -8,6 +8,7 @@ required by the selected offline backend component.
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
 import errno
 import hashlib
@@ -19,6 +20,7 @@ import re
 import selectors
 import select
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -626,6 +628,323 @@ def supervise(argv, env, cwd, out, seconds, cleanup_seconds, limit=LOG_LIMIT,
             'cleanup_deadline_monotonic': cleanup_end,
             'publication_deadline_monotonic': publication_end,
             'stdout': bytes(captured['stdout']), 'stderr': bytes(captured['stderr'])}
+
+
+class _WorkerOwner(Owner):
+    """Authenticated worker subtree only; never enumerate the caller's children.
+
+    The caller is already a subreaper. Remember authenticated identities after
+    pidfd retirement so adopted zombies can be reaped without stealing service
+    child wait statuses. Unknown identities never authorize signals or waits.
+    """
+    def __init__(self, worker):
+        self.known = {}
+        self.identities = set()
+        self.observed = self.retired = self.reaped_count = 0
+        self.reaped = []
+        self.reserve_fd = os.open('/dev/null', os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            self.root = self.acquire(worker, expected_parent=os.getpid())
+            need(self.root is not None, 'WORKER_IDENTITY')
+        except BaseException:
+            try:
+                self.close()
+            except BaseException:
+                pass
+            raise
+
+    def acquire(self, *args, **kwargs):
+        key = super().acquire(*args, **kwargs)
+        if key is not None:
+            self.identities.add(key)
+        return key
+
+    def sweep(self):
+        # Includes previously authenticated descendants reparented after a
+        # worker crash. Parent-owned services are never acquisition roots.
+        todo = list(self.known)
+        visited = set()
+        while todo:
+            key = todo.pop()
+            if key in visited:
+                continue
+            visited.add(key)
+            row = self.known.get(key)
+            if row is None or self.exited(row['fd']):
+                continue
+            now = proc(key[0])
+            if now is None or (key[0], now['start']) != key:
+                continue
+            for child in direct_children(key[0]):
+                child_key = self.acquire(child, expected_parent=key[0], parent_key=key)
+                if child_key is not None:
+                    todo.append(child_key)
+        self.retire()
+        return len(visited)
+
+    def reap_scoped(self, worker):
+        for pid, start in list(self.identities):
+            if pid == worker:
+                continue
+            now = proc(pid)
+            if now is None or now['start'] != start:
+                self.identities.discard((pid, start))
+                continue
+            if now['ppid'] != os.getpid():
+                continue
+            try:
+                waited, status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                continue
+            if waited:
+                self.identities.discard((pid, start))
+                self.reaped_count += 1
+                if len(self.reaped) < self.REAP_SAMPLE:
+                    self.reaped.append({'pid': waited, 'wait_status': status})
+
+
+def isolated_supervise(argv, env, cwd, out, seconds, cleanup_seconds, limit=LOG_LIMIT,
+                       fixture_root=None, after_spawn=None, publication_seconds=10,
+                       whole_deadline=None, final_deadline=None):
+    """Run the real fresh-context supervisor without borrowing caller timers.
+
+    Caller supplies an absolute final bound. Linux subreaper adoption is enabled
+    without changing its children; the watcher signals/reaps only this subtree.
+    One quarter second of that bound is reserved for worker transport/reaping.
+    The authenticated private pipe carries only this invocation's actual result;
+    there is no reusable PASS file or authentication capability.
+    """
+    started = time.monotonic()
+    finite = lambda v: type(v) in (int, float) and math.isfinite(v)
+    need(all(finite(v) for v in (seconds, cleanup_seconds, publication_seconds))
+         and seconds > 0 and cleanup_seconds > publication_seconds > 0,
+         'DEADLINE_CONTRACT')
+    end = started + seconds if whole_deadline is None else whole_deadline
+    need(finite(end) and finite(final_deadline)
+         and end > started and final_deadline > end + publication_seconds + .25,
+         'DEADLINE_CONTRACT')
+    libc = ctypes.CDLL(None, use_errno=True)
+    subreaper = ctypes.c_int()
+    need(libc.prctl(37, ctypes.byref(subreaper), 0, 0, 0) == 0,
+         'WORKER_PARENT_SUBREAPER')
+    if not subreaper.value:
+        need(libc.prctl(36, 1, 0, 0, 0) == 0, 'WORKER_PARENT_SUBREAPER')
+    worker_final = final_deadline - .25
+    baseline = set()
+    for pid in direct_children(os.getpid()):
+        row = proc(pid)
+        if row is not None:
+            baseline.add((pid, row['start']))
+    reader, writer = os.pipe2(os.O_CLOEXEC)
+    parent_control, worker_control = socket.socketpair()
+    worker = None
+    owner = None
+    status = None
+    raw = bytearray()
+    result = None
+    failure = None
+    original = None
+    cleanup_errors = []
+    unattributed = None
+    parent = os.getpid()
+    try:
+        worker = os.fork()
+        if worker == 0:
+            os.close(reader)
+            parent_control.close()
+            # Fork does not inherit ITIMER_REAL. Reset inherited controller
+            # handlers before installing worker-owned cancellation/deadlines.
+            for sig in (signal.SIGALRM, signal.SIGTERM, signal.SIGINT):
+                signal.signal(sig, signal.SIG_DFL)
+            def died(_sig, _frame):
+                raise Refused('WORKER_PARENT_GONE')
+            signal.signal(signal.SIGTERM, died)
+            try:
+                need(libc.prctl(1, signal.SIGTERM, 0, 0, 0) == 0,
+                     'WORKER_PARENT_DEATH_SETUP')
+                need(os.getppid() == parent, 'WORKER_PARENT_GONE')
+                # Parent authenticates root before it can spawn anything, then
+                # authenticates the direct child before caller callbacks run.
+                need(worker_control.recv(1) == b'G', 'WORKER_REGISTRATION')
+                def registered(child):
+                    worker_control.sendall(str(child.pid).encode('ascii'))
+                    need(worker_control.recv(1) == b'A', 'WORKER_REGISTRATION')
+                    if after_spawn is not None:
+                        after_spawn(child)
+                value = supervise(argv, env, cwd, out, seconds, cleanup_seconds, limit,
+                                  fixture_root, registered, publication_seconds,
+                                  end, worker_final)
+                value['stdout'] = base64.b64encode(value['stdout']).decode('ascii')
+                value['stderr'] = base64.b64encode(value['stderr']).decode('ascii')
+                payload = json.dumps(value, separators=(',', ':'), allow_nan=False).encode()
+                need(len(payload) <= 3 * limit + MAX_JSON, 'WORKER_RESULT_BOUND')
+                while payload:
+                    written = os.write(writer, payload[:65536])
+                    payload = payload[written:]
+                os.close(writer)
+                os._exit(0)
+            except BaseException:
+                # supervise has already attempted bounded subtree cleanup. A
+                # transport/setup failure is independently detected by parent.
+                os._exit(71)
+        os.close(writer)
+        writer = None
+        worker_control.close()
+        owner = _WorkerOwner(worker)
+        parent_control.sendall(b'G')
+        parent_control.setblocking(False)
+        os.set_blocking(reader, False)
+        poller = select.poll()
+        poller.register(reader, select.POLLIN | select.POLLHUP)
+        poller.register(parent_control, select.POLLIN)
+        eof = False
+        while True:
+            check_deadline(worker_final, 'WORKER_TIMEOUT')
+            owner.sweep()
+            owner.reap_scoped(worker)
+            for ready, events in poller.poll(20):
+                need(not events & (select.POLLERR | select.POLLNVAL), 'WORKER_TRANSPORT')
+                if ready == parent_control.fileno():
+                    message = parent_control.recv(128)
+                    poller.unregister(parent_control)
+                    if message:
+                        need(message.isdigit(), 'WORKER_REGISTRATION')
+                        key = owner.acquire(int(message), expected_parent=worker, parent_key=owner.root)
+                        if key is None:
+                            # A tiny verifier may have already become a zombie;
+                            # it is still the worker's unreaped direct child.
+                            row = proc(int(message))
+                            need(row is not None and row['state'] == 'Z'
+                                 and row['ppid'] == worker, 'WORKER_REGISTRATION')
+                            owner.identities.add((row['pid'], row['start']))
+                        parent_control.sendall(b'A')
+                    continue
+                while True:
+                    try:
+                        chunk = os.read(reader, 65536)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        eof = True
+                        break
+                    raw.extend(chunk)
+                    need(len(raw) <= 3 * limit + MAX_JSON, 'WORKER_RESULT_BOUND')
+            if status is None:
+                waited, got = os.waitpid(worker, os.WNOHANG)
+                if waited:
+                    status = got
+            if status is not None:
+                # An escaped descendant can inherit the transport descriptor;
+                # its EOF must never hide the already-observed worker failure.
+                need(os.waitstatus_to_exitcode(status) == 0, 'WORKER_EXIT')
+            if status is not None and eof:
+                try:
+                    result = json.loads(raw)
+                    need(type(result) is dict, 'WORKER_RESULT')
+                    for name in ('stdout', 'stderr'):
+                        result[name] = base64.b64decode(result[name], validate=True)
+                        need(len(result[name]) <= limit, 'WORKER_RESULT_BOUND')
+                    need(result['whole_deadline_monotonic'] == end
+                         and result['publication_deadline_monotonic'] <= worker_final,
+                         'WORKER_RESULT_BINDING')
+                except (ValueError, KeyError, TypeError):
+                    raise Refused('WORKER_RESULT') from None
+                break
+    except BaseException as exc:
+        failure = error_class(exc, 'WORKER_INTERRUPTED')
+        if not isinstance(exc, (Refused, DeadlineExpired)):
+            original = exc
+    finally:
+        # Preserve caller timer/handlers even on alarm/termination. Cleanup has
+        # only the remaining original bound; it never allocates a fresh budget.
+        term_end = min(final_deadline, time.monotonic() + .15)
+        if owner is not None:
+            while time.monotonic() < final_deadline:
+                try:
+                    owner.sweep()
+                    if failure is not None:
+                        owner.send_known(signal.SIGTERM if time.monotonic() < term_end else signal.SIGKILL)
+                    owner.reap_scoped(worker)
+                    if status is None:
+                        waited, got = os.waitpid(worker, os.WNOHANG)
+                        if waited:
+                            status = got
+                    owner.retire()
+                    if status is not None and not owner.known:
+                        break
+                except BaseException as exc:
+                    code = error_class(exc, 'WORKER_CLEANUP_FAILED')
+                    if code not in cleanup_errors:
+                        cleanup_errors.append(code)
+                    # Known pidfds still authorize emergency scoped signals.
+                    try:
+                        owner.send_known(signal.SIGKILL)
+                    except BaseException:
+                        pass
+                time.sleep(min(.01, max(0, final_deadline - time.monotonic())))
+            if status is None or owner.known:
+                cleanup_errors.append('WORKER_CLEANUP_TIMEOUT')
+            try:
+                current = set()
+                for pid in direct_children(os.getpid()):
+                    row = proc(pid)
+                    if row is not None:
+                        current.add((pid, row['start']))
+                unattributed = len(current-baseline-owner.identities)
+                if unattributed:
+                    # Orphans missed before an abrupt worker exit have lost
+                    # ancestry proof. They could also be service descendants.
+                    # Never signal/reap them or claim a complete zero census.
+                    cleanup_errors.append('WORKER_CENSUS_INCOMPLETE')
+            except BaseException as exc:
+                cleanup_errors.append(error_class(exc, 'WORKER_CENSUS_INCOMPLETE'))
+            try:
+                owner.close()
+            except BaseException as exc:
+                cleanup_errors.append(error_class(exc, 'WORKER_CLOSE_FAILED'))
+        elif worker is not None:
+            # No GO message was sent before root authentication succeeded, so
+            # no subordinate command exists. Closing the registration channel
+            # cancels setup without an unauthenticated numeric signal.
+            try:
+                parent_control.shutdown(socket.SHUT_WR)
+            except OSError:
+                cleanup_errors.append('WORKER_SETUP_CHANNEL_CLOSE_FAILED')
+                parent_control.close()
+            while status is None and time.monotonic() < final_deadline:
+                waited, got = os.waitpid(worker, os.WNOHANG)
+                if waited:
+                    status = got
+                else:
+                    time.sleep(min(.01, max(0, final_deadline-time.monotonic())))
+            if status is None:
+                cleanup_errors.append('WORKER_SETUP_CLEANUP_TIMEOUT')
+        os.close(reader)
+        parent_control.close()
+        worker_control.close()
+        if writer is not None:
+            os.close(writer)
+    if original is not None:
+        raise original
+    if result is None:
+        result = {'failure': failure or 'WORKER_RESULT', 'primary_failure': failure or 'WORKER_RESULT',
+                  'cleanup_failure': None, 'finalization_failure': None,
+                  'finalization_errors': [], 'exit_code': None, 'resources_closed': False,
+                  'cleanup': {'remaining_owned': None, 'census_complete': False, 'errors': []},
+                  'stdout': b'', 'stderr': b'', 'whole_deadline_monotonic': end,
+                  'elapsed_seconds': time.monotonic()-started,
+                  'cleanup_deadline_monotonic': None,
+                  'publication_deadline_monotonic': None}
+    result['worker'] = {'wait_status': status, 'cleanup_errors': cleanup_errors,
+                        'remaining_authenticated': 0 if owner is not None and not cleanup_errors else None,
+                        'unattributed_direct_children': unattributed,
+                        'census_complete': owner is not None and not cleanup_errors,
+                        'final_deadline_monotonic': final_deadline}
+    if failure or cleanup_errors:
+        result['failure'] = result.get('failure') or failure or cleanup_errors[0]
+        result['primary_failure'] = result.get('primary_failure') or failure
+        result['cleanup_failure'] = result.get('cleanup_failure') or (cleanup_errors[0] if cleanup_errors else None)
+    return result
 
 
 def claims(build):
