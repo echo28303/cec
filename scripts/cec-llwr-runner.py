@@ -256,7 +256,14 @@ def result_contract(S, value):
              and re.fullmatch(r"[0-9a-f]{64}", result["native_result_sha256"]),
              "NATIVE_RESULT_BINDING")
         recipe = result["recipe"]
-        if recipe == "healthy_b1":
+        if recipe == "two_payment_pilot":
+            need(census.get("planned") == census.get("complete") == census.get("pilot_effects") == 2
+                 and census.get("pilot_fees_atomic") == "2"
+                 and census.get("unexplained_new_effects") == census.get("unknown") == 0
+                 and census.get("retained_signed_prefix") is True
+                 and census.get("successor_consumes_actual_P1_output") is True
+                 and census.get("final_receiver_spendability") is True, "NATIVE_PILOT_ACCOUNTING")
+        elif recipe == "healthy_b1":
             need(census.get("unique_effects") == census.get("expected_full_effects") == 1129
                  and census.get("planned_partitions") == dict(measured=1122, warmup=5, pilot=2)
                  and census.get("unknown_monetary_outcomes") == 0, "NATIVE_ACCOUNTING_POPULATION")

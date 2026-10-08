@@ -22,6 +22,7 @@ from types import SimpleNamespace
 
 ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().parents[1]))).resolve()
 RECIPES = {
+    "two_payment_pilot": ("cec-llwr-two-payment-pilot.py", "cec-llwr-two-payment-native-result-v1", "PASS", 9),
     "healthy_b1": ("cec-llwr-benchmark-candidate.py", "cec-llwr-runtime-healthy-result-v1", "PASS", 9),
     "recovery_b1": ("cec-llwr-recovery-candidate.py", "cec-llwr-b1-runtime-recovery-result-v1", "CANDIDATE_RUNTIME_RECOVERY_OBSERVED", 4),
     "t13_additional": ("cec-llwr-v2-additional.py", "cec-llwr-v2-additional-result-v1", "PASS", 4),
@@ -150,10 +151,10 @@ def configuration(path, S):
     need(output.is_relative_to(run / "evidence"), "NATIVE_CONTROLLER_OUTPUT")
     inputs = c["auxiliary_inputs"]
     expected = {"descriptor_preflight"} if c["recipe"] == "healthy_b1" else (
-        {"driver_plan"} if c["recipe"] in ("recovery_b1", "submit_loss", "child_submit_loss") else set())
+        {"driver_plan"} if c["recipe"] in ("recovery_b1", "submit_loss", "child_submit_loss", "two_payment_pilot") else set())
     need(type(inputs) is dict and set(inputs) == expected, "NATIVE_AUXILIARY_ROLES")
     parent = c["namespace_parent"]
-    need(parent is None if c["recipe"] in ("healthy_b1", "t13_additional") else
+    need(parent is None if c["recipe"] in ("healthy_b1", "t13_additional", "two_payment_pilot") else
          type(parent) is str and re.fullmatch(r"[0-9]+:[0-9]+", parent), "NATIVE_NAMESPACE_BINDING")
     if parent is None:
         need(c["namespace_launcher"] is None, "NATIVE_NAMESPACE_LAUNCHER")
@@ -210,14 +211,24 @@ def configuration(path, S):
     need(type(runtime_sources) is dict and 1 <= len(runtime_sources) <= 16384,
          "NATIVE_RUNTIME_SOURCE_PROVENANCE")
     applicability = dict(c, runtime_build=scenario["runtime_build"])
-    replay_applicability(applicability, S, runtime, runtime_sources, S.observe(run / "manifest.json")[0])
+    if c["recipe"] == "two_payment_pilot":
+        pilot = load(ROOT / "scripts/cec-llwr-two-payment-pilot.py", "llwr_pilot_prospective_replay")
+        pilot.replay_applicability(c, S, runtime, runtime_sources, scenario, manifest, source_map)
+    else:
+        replay_applicability(applicability, S, runtime, runtime_sources, S.observe(run / "manifest.json")[0])
     for role in ("generator", "helper"):
         row = manifest["binaries"][role]
-        need(run / row["file"] == Path(c["immutable_roles"][role]["path"])
-             and row["sha256"] == c["immutable_roles"][role]["sha256"]
-             == runtime["roles"][role]["sha256"]
-             and Path(c["immutable_roles"][role]["path"]).stat().st_size
-             == runtime["roles"][role]["bytes"], "NATIVE_REPLAY_ROLE_BINDING")
+        if c["recipe"] == "two_payment_pilot" and role == "generator":
+            # Only the offline __replay invocations use the current candidate.
+            # The retained launcher and every original run/bin role stay pinned.
+            S.observe(run / row["file"], row["sha256"], bound=1024**3)
+            need(row["sha256"] == runtime["roles"][role]["sha256"], "NATIVE_RETAINED_GENERATOR_BINDING")
+        else:
+            need(run / row["file"] == Path(c["immutable_roles"][role]["path"])
+                 and row["sha256"] == c["immutable_roles"][role]["sha256"]
+                 == runtime["roles"][role]["sha256"]
+                 and Path(c["immutable_roles"][role]["path"]).stat().st_size
+                 == runtime["roles"][role]["bytes"], "NATIVE_REPLAY_ROLE_BINDING")
     return c
 
 
@@ -249,6 +260,10 @@ def captured(S, run, verified, validators):
 
 def census(c, S, module, scenario, native, run, verified):
     output = Path(c["controller_output_directory"])
+    if c["recipe"] == "two_payment_pilot":
+        got = module.census(scenario, native, run, verified)
+        need(got == native.get("monetary_census"), "NATIVE_PILOT_CENSUS_DISAGREEMENT")
+        return got
     if c["recipe"] == "healthy_b1":
         ids = {}
         root = run.path / verified["evidence"] / "v000"
@@ -438,9 +453,14 @@ def finalize(config_path, output):
     S.publish(output / "signed-replay-complete.json", replay)
     need(verified is not None, "NATIVE_FINAL_CAPTURE_REQUIRED")
     module = load(Path(c["controller"]["path"]), "llwr_complete_native_controller")
+    if c["recipe"] == "two_payment_pilot":
+        pilot_pins = module.census_input_pins(scenario)
+        module.verify_wallet_cursors(c, S, run, verified, output, deadline)
     monetary = census(c, S, module, scenario, native,
                      SimpleNamespace(path=run, manifest=manifest, manifest_hash=S.observe(run / "manifest.json")[0]), verified)
     need(monetary.get("status") == "PASS", "NATIVE_ACCOUNTING_REQUIRED")
+    if c["recipe"] == "two_payment_pilot":
+        need(pilot_pins == module.census_input_pins(scenario), "NATIVE_PILOT_EVIDENCE_CHANGED")
     need(before == {str(p): S.observe(p, bound=64*1024**2)[0] for p in paths}, "NATIVE_CAPTURE_CHANGED")
     configuration(config_path, S)
     need(time.monotonic() < deadline, "NATIVE_FINALIZATION_DEADLINE")

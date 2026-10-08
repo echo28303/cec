@@ -31,6 +31,9 @@ use std::{
 
 #[path = "runtime_admission.rs"]
 pub mod admission;
+#[path = "runtime_inspection.rs"]
+mod inspection;
+pub use inspection::{InventoryInspection, OwnedNoteInspection};
 use admission::{Branch, Stage, Trace};
 
 type Id = [u8; 32];
@@ -560,6 +563,13 @@ impl RuntimeEnvironment {
             )),
             receive_assignment_digest: None,
             ordinary_change_draw: None,
+            input_origins_hex: Vec::new(),
+            input_nullifiers_hex: Vec::new(),
+            input_spenders_hex: Vec::new(),
+            owned_input_value_atomic: "0".into(),
+            payment_amount_atomic: None,
+            change_amount_atomic: None,
+            fee_atomic: None,
         };
         match (receiver, intent_state) {
             (Some(used), None) => {
@@ -672,7 +682,13 @@ impl RuntimeEnvironment {
                         .checked_add(u128::from(reconstructed.value().inner()))
                         .ok_or(RuntimeError::PrivateState)?;
                     result.owned_input_count += 1;
-                    if view.spend(nf).map_err(|_| RuntimeError::History)?.is_some() {
+                    result.input_origins_hex.push(hex::encode(note.origin));
+                    result
+                        .input_nullifiers_hex
+                        .push(hex::encode(note.nullifier));
+                    let spender = view.spend(nf).map_err(|_| RuntimeError::History)?;
+                    result.input_spenders_hex.push(spender.map(hex::encode));
+                    if spender.is_some() {
                         result.authenticated_spent_count += 1;
                     }
                     if store
@@ -707,7 +723,11 @@ impl RuntimeEnvironment {
                         return Err(RuntimeError::PrivateState);
                     }
                     result.ordinary_change_draw = Some(intent.change > 0);
+                    result.payment_amount_atomic = Some(intent.amount);
+                    result.change_amount_atomic = Some(intent.change);
+                    result.fee_atomic = Some(binding.fee);
                 }
+                result.owned_input_value_atomic = owned_value.to_string();
                 result.kind = row.association.kind;
                 result.payload_sha256 = hex::encode(row.payload_hash);
                 result.transaction_id_hex = Some(hex::encode(tx));
@@ -896,8 +916,16 @@ pub struct CommandInspection {
     pub external_counter_digest: String,
     pub receive_assignment_digest: Option<String>,
     /// Derived from authenticated owned inputs and the exact retained ordinary
-    /// request/fee/change conservation. No amount, note or address is exposed.
+    /// request/fee/change conservation. Owner-local inspection is private DATA.
     pub ordinary_change_draw: Option<bool>,
+    /// Explicit owner-local inspection DATA. Never emitted in routine IPC/logs.
+    pub input_origins_hex: Vec<String>,
+    pub input_nullifiers_hex: Vec<String>,
+    pub input_spenders_hex: Vec<Option<String>>,
+    pub owned_input_value_atomic: String,
+    pub payment_amount_atomic: Option<u64>,
+    pub change_amount_atomic: Option<u64>,
+    pub fee_atomic: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]

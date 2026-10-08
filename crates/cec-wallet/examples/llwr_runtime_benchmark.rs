@@ -8,6 +8,8 @@
 
 #[path = "llwr_fixture_support/trust_inputs.rs"]
 mod trust_inputs;
+#[path = "llwr_pilot/lifecycle.rs"]
+mod lifecycle;
 use cec_wallet::{
     runtime_client::{RetainedCommand, RuntimeClient},
     runtime_daemon::{
@@ -2127,6 +2129,9 @@ fn validate_config(path: &Path, plan: &Plan, manifest: &Value) -> Result<(PathBu
 }
 fn run() -> Result<bool> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|a| a == "--pilot-plan") {
+        return lifecycle::run(&args);
+    }
     need(
         (args.len() == 6 || args.len() == 8)
             && args[0] == "--cell"

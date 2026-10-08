@@ -2832,6 +2832,54 @@ impl WalletStore {
         }
         Ok(note)
     }
+    /// Bounded complete current note/lock DATA for owner-local inspection.
+    /// Unlike note-value candidates, this includes locked/spent/zero notes.
+    pub(crate) fn inspection_notes_and_locks(
+        &mut self,
+    ) -> Result<(Vec<NoteData>, Vec<(Id, LockData)>)> {
+        self.ensure_committed()?;
+        self.metadata()?;
+        let notes = self.engine.prefix(
+            CurrentIndexKey::new(b"note/")?.as_bytes(),
+            None,
+            32,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        let locks = self.engine.prefix(
+            CurrentIndexKey::new(b"lock/")?.as_bytes(),
+            None,
+            32,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        if notes.next.is_some() || locks.next.is_some() {
+            return Err(WalletError::Limit);
+        }
+        let note_prefix = CurrentIndexKey::new(b"note/")?;
+        let lock_prefix = CurrentIndexKey::new(b"lock/")?;
+        let mut owned = Vec::new();
+        for (key, raw) in notes.rows {
+            let note: NoteData = decode(&raw)?;
+            if key != current_key(b"note/", &note.nullifier)?.as_bytes()
+                || key.len() != note_prefix.as_bytes().len() + 32
+                || note.action > 1
+                || note.recipient.len() != 43
+            {
+                return Err(WalletError::Note);
+            }
+            owned.push(note);
+        }
+        let mut reserved = Vec::new();
+        for (key, raw) in locks.rows {
+            if key.len() != lock_prefix.as_bytes().len() + 32 {
+                return Err(WalletError::Artifact);
+            }
+            let nf: Id = key[key.len() - 32..]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?;
+            reserved.push((nf, decode(&raw)?));
+        }
+        Ok((owned, reserved))
+    }
     /// Descending-value candidate DATA. Eligibility always needs native checks.
     pub(crate) fn note_candidates(
         &mut self,
@@ -4662,6 +4710,78 @@ mod tests {
             internal: false,
             position: None,
         }
+    }
+    #[test]
+    fn owner_inspection_includes_locked_and_zero_notes_without_selection_mutation() {
+        let root = fixture();
+        let mut store = create(&root, 1, 1);
+        let mut data = note();
+        data.value = 20;
+        store.retain_note_data(data.clone()).unwrap();
+        let mut zero = note();
+        zero.origin = [21; 32];
+        zero.nullifier = [22; 32];
+        zero.commitment = [23; 32];
+        zero.value = 0;
+        store.retain_note_data(zero).unwrap();
+        store
+            .reserve_intent(IntentData {
+                id: [91; 32],
+                original: None,
+                snapshot: CursorData {
+                    height: 0,
+                    state_hash: [92; 32],
+                },
+                anchor: [93; 32],
+                inputs: vec![data.nullifier],
+                receiver: vec![94; 43],
+                amount: 5,
+                change: 8,
+                change_index: None,
+                sequence: 0,
+                witnesses: vec![WitnessData {
+                    position: 0,
+                    siblings: vec![[0; 32]; 32],
+                }],
+                selection_hash: [95; 32],
+            })
+            .unwrap();
+        let generation = store.generation();
+        let (notes, locks) = store.inspection_notes_and_locks().unwrap();
+        assert_eq!(notes.len(), 2);
+        assert!(notes
+            .iter()
+            .any(|n| n.nullifier == data.nullifier && n.value == 20));
+        assert!(notes.iter().any(|n| n.value == 0));
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks[0].0, data.nullifier);
+        assert_eq!(store.generation(), generation);
+        drop(store);
+        let mut store = reopen(&root);
+        assert_eq!(store.inspection_notes_and_locks().unwrap().0.len(), 2);
+        assert_eq!(store.generation(), generation);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn owner_inspection_refuses_inventory_above_its_declared_bound() {
+        let root = fixture();
+        let mut store = create(&root, 1, 1);
+        for index in 0..33u8 {
+            let mut data = note();
+            data.origin = [index; 32];
+            data.nullifier = [index.wrapping_add(40); 32];
+            data.commitment = [index.wrapping_add(80); 32];
+            store.retain_note_data(data).unwrap();
+        }
+        let generation = store.generation();
+        assert!(matches!(
+            store.inspection_notes_and_locks(),
+            Err(WalletError::Limit)
+        ));
+        assert_eq!(store.generation(), generation);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn every_original_keeps_first_child_backing_beyond_two_shared_slots() {
