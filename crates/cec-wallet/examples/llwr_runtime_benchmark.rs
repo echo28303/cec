@@ -6,10 +6,10 @@
 //! Native qualification binds this driver and the integrated runtime separately.
 #![recursion_limit = "256"]
 
-#[path = "llwr_fixture_support/trust_inputs.rs"]
-mod trust_inputs;
 #[path = "llwr_pilot/lifecycle.rs"]
 mod lifecycle;
+#[path = "llwr_fixture_support/trust_inputs.rs"]
+mod trust_inputs;
 use cec_wallet::{
     runtime_client::{RetainedCommand, RuntimeClient},
     runtime_daemon::{
@@ -285,6 +285,8 @@ struct Plan {
 #[serde(deny_unknown_fields)]
 struct ConcurrentPlan {
     schema: String,
+    #[serde(default)]
+    measurement_profile: Option<String>,
     reference_plan_file: PathBuf,
     kind: String,
     measured_actions: usize,
@@ -306,19 +308,31 @@ fn concurrent_shape(
     plan: &Plan,
     cell: &str,
 ) -> Result<()> {
-    let count = if cell == "M3" { 100 } else { 1000 };
+    let count = match cell {
+        "READINESS" => 10,
+        "M3" => 100,
+        _ => 1000,
+    };
     need(
-        matches!(cell, "M3" | "M4")
+        matches!(cell, "READINESS" | "M3" | "M4")
             && value.schema == "cec-concurrent-load-plan-v5"
             && value.reference_plan_file == reference
             && value.kind
-                == if cell == "M3" {
+                == if cell != "M4" {
                     "real_wallet"
                 } else {
                     "consensus_only"
                 }
             && value.measured_actions == count
-            && value.arrival_interval_ms == 250
+            && (value.measurement_profile.is_none()
+                || cell == "M3"
+                    && value.measurement_profile.as_deref()
+                        == Some("LLWR-HEALTHY-M1M5-COMPLETION"))
+            && (value.arrival_interval_ms == 250
+                || cell == "M3"
+                    && value.measurement_profile.as_deref()
+                        == Some("LLWR-HEALTHY-M1M5-COMPLETION")
+                    && (250..=30000).contains(&value.arrival_interval_ms))
             && value.offered_interval_ms == count as u64 * value.arrival_interval_ms
             && value.drain_seconds == plan.drain_seconds.unwrap_or(0)
             && value.artifact_poll_interval_ms == plan.poll_interval_ms
@@ -326,7 +340,8 @@ fn concurrent_shape(
             && value.observer_roles == 2
             && value.retry_rounds == plan.max_exact_retries
             && value.action_deadline_seconds == ACTION_SECONDS
-            && value.preparation_deadline_seconds == PREPARATION_SECONDS
+            && (value.preparation_deadline_seconds == PREPARATION_SECONDS
+                || cell == "M4" && value.preparation_deadline_seconds == 14400)
             && value.preparation_workers == 4
             && value.issuer_workers == 2,
         "CONCURRENT_REFERENCE_CHANGED",
@@ -519,6 +534,15 @@ impl Evidence {
                         } else {
                             "FAIL"
                         });
+                    self.failed = true;
+                }
+                "preparation_no_offer" => {
+                    row["dispatched"] = json!(false);
+                    row["offered"] = json!(false);
+                    row["preparation_outcome"] = detail;
+                    if row["status"] == "NOT_RUN" {
+                        row["status"] = json!("NOT_DISPATCHED");
+                    }
                     self.failed = true;
                 }
                 "not_dispatched" => {
@@ -1274,6 +1298,10 @@ fn serial(
     log: &Log,
 ) -> Result<()> {
     let mut retained = BTreeMap::new();
+    let mut chain_outputs: BTreeMap<usize, (String, String)> = BTreeMap::new();
+    if cell == "M5" {
+        make_dir(&plan.output_directory.join("m5-independent"))?;
+    }
     if cell == "M2" {
         let admission_deadline = Instant::now() + Duration::from_secs(PREPARATION_SECONDS);
         for slot in slots.values() {
@@ -1368,6 +1396,87 @@ fn serial(
                 await_recipient(&recipient_session, &tx, deadline, log, index)?;
                 sender_session.stop()?;
                 recipient_session.stop()?;
+                if cell == "M5" {
+                    let command = checked(log.lock(), "JOURNAL_LOCK")?
+                        .resumes
+                        .get(&index)
+                        .cloned()
+                        .ok_or(Failure("M5_COMMAND_MISSING"))?;
+                    let local = checked(hex::decode(&command), "M5_COMMAND_ID")?;
+                    let inspection = checked(
+                        environment.inspect_command(
+                            &sender.config,
+                            checked(local.try_into(), "M5_COMMAND_ID")?,
+                            deadline,
+                        ),
+                        "M5_COMMAND_INSPECTION",
+                    )?;
+                    let inventory = checked(
+                        environment.inspect_inventory(&recipient.config, deadline),
+                        "M5_RECIPIENT_INSPECTION",
+                    )?;
+                    let directory = plan.output_directory.join("m5-independent");
+                    write_new(
+                        &directory.join(format!("{index}-command.json")),
+                        &checked(serde_json::to_value(&inspection), "M5_INSPECTION_ENCODING")?,
+                    )?;
+                    write_new(
+                        &directory.join(format!("{index}-recipient.json")),
+                        &checked(serde_json::to_value(&inventory), "M5_INVENTORY_ENCODING")?,
+                    )?;
+                    let request = parse_request(action)?;
+                    need(
+                        inspection.transaction_id_hex.as_deref() == Some(tx.as_str())
+                            && inspection.owned_input_count == 1
+                            && inspection.authenticated_spent_count == 1
+                            && inspection.input_spenders_hex == [Some(tx.clone())]
+                            && inspection.payment_amount_atomic == Some(request.amount)
+                            && inspection.change_amount_atomic == Some(0)
+                            && inspection.fee_atomic == Some(1)
+                            && inspection.owned_input_value_atomic
+                                == (request.amount + 1).to_string(),
+                        "M5_AUTHENTICATED_VALUE_CONSERVATION",
+                    )?;
+                    if let Some(parent) = action.depends_on {
+                        let (parent_tx, parent_nf) = chain_outputs
+                            .get(&parent)
+                            .ok_or(Failure("M5_PARENT_INSPECTION_MISSING"))?;
+                        need(
+                            inspection.input_origins_hex == [parent_tx.clone()]
+                                && inspection.input_nullifiers_hex == [parent_nf.clone()],
+                            "M5_ACTUAL_PREDECESSOR_CONSUMPTION",
+                        )?;
+                    }
+                    let received = inventory
+                        .notes
+                        .iter()
+                        .filter(|note| note.origin_hex == tx && note.value_atomic > 0)
+                        .collect::<Vec<_>>();
+                    need(received.len() == 1, "M5_UNIQUE_RECEIVED_OUTPUT")?;
+                    let note = received[0];
+                    need(
+                        note.value_atomic == request.amount
+                            && note.witness_verified
+                            && note.spent_by_hex.is_none()
+                            && !note.reserved
+                            && !note.sealed,
+                        "M5_DURABLE_RECEIVED_SPENDABILITY",
+                    )?;
+                    chain_outputs.insert(index, (tx, note.nullifier_hex.clone()));
+                    need(
+                        Instant::now() < deadline,
+                        "M5_INDEPENDENT_VERIFICATION_DEADLINE",
+                    )?;
+                    event(
+                        log,
+                        index,
+                        "successor_consumption_verified",
+                        json!({
+                        "dependent_edge":action.depends_on.is_some(),
+                        "independent_recipient_spendability":true,
+                        "verified_height":inventory.verified_height}),
+                    )?;
+                }
             }
             mark_finished(log, index)
         })();
@@ -1573,6 +1682,66 @@ fn next_job<T>(receive: &Mutex<mpsc::Receiver<T>>, cancel: &AtomicBool) -> Optio
     }
     None
 }
+/// Conservative pre-offer capacity gate; does not move any action deadline.
+fn preparation_capacity(elapsed: Duration, subset: usize, count: usize, budget: Duration) -> bool {
+    if subset == 0 || subset > count || elapsed.is_zero() {
+        return false;
+    }
+    elapsed
+        .as_nanos()
+        .checked_mul(count as u128)
+        .and_then(|v| v.checked_mul(3))
+        .and_then(|v| v.checked_div(2 * subset as u128))
+        .and_then(|v| v.checked_add(Duration::from_secs(120).as_nanos()))
+        .is_some_and(|required| required <= budget.as_nanos())
+}
+// Point samples, not process peaks or physical-I/O attribution. Filesystem
+// availability can include other work; treating all depletion as ours is conservative.
+fn preparation_resources(path: &Path) -> Value {
+    let available_memory = fs::read_to_string("/proc/meminfo").ok().and_then(|text| {
+        text.lines().find_map(|line| {
+            let fields = line.split_whitespace().collect::<Vec<_>>();
+            if fields.first() == Some(&"MemAvailable:") && fields.get(2) == Some(&"kB") {
+                fields.get(1)?.parse::<u64>().ok()?.checked_mul(1024)
+            } else {
+                None
+            }
+        })
+    });
+    let available_disk = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .ok()
+        .and_then(|path| {
+            let mut value = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+            if unsafe { libc::statvfs(path.as_ptr(), value.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            let value = unsafe { value.assume_init() };
+            (value.f_bavail as u64).checked_mul(value.f_frsize as u64)
+        });
+    json!({"mem_available_bytes":available_memory,"filesystem_available_bytes":available_disk,
+        "scope":"point_samples_not_memory_peak_or_scoped_physical_io",
+        "missing_reason":"null_means_operating_system_sample_unavailable"})
+}
+fn preparation_resource_capacity(
+    before: &Value,
+    after: &Value,
+    subset: usize,
+    count: usize,
+) -> bool {
+    let (Some(memory), Some(disk_before), Some(disk_after)) = (
+        after["mem_available_bytes"].as_u64(),
+        before["filesystem_available_bytes"].as_u64(),
+        after["filesystem_available_bytes"].as_u64(),
+    ) else {
+        return false;
+    };
+    if subset == 0 || subset > count || memory < 16 * 1024_u64.pow(3) {
+        return false;
+    }
+    let depletion = disk_before.saturating_sub(disk_after) as u128;
+    let projected = depletion * (count - subset) as u128 * 3 / (2 * subset as u128);
+    projected + 1024_u128.pow(3) <= disk_after as u128
+}
 fn bulk(
     environment: &RuntimeEnvironment,
     slots: &BTreeMap<PathBuf, Slot>,
@@ -1622,8 +1791,10 @@ fn bulk(
             "pool_width":concurrent.preparation_workers,"active_preparers":concurrent.preparation_workers,
             "scope":"M4_before_offer_only","config_proof_threads_unchanged":2}),
         )?;
+        let initial_resources = preparation_resources(&plan.run_directory);
+        let preparation_started = Instant::now();
         let preparation_deadline =
-            Instant::now() + Duration::from_secs(concurrent.preparation_deadline_seconds);
+            preparation_started + Duration::from_secs(concurrent.preparation_deadline_seconds);
         let (send, receive) = mpsc::sync_channel::<usize>(count);
         let receive = Arc::new(Mutex::new(receive));
         let (results, result_rx) = mpsc::sync_channel(count);
@@ -1667,18 +1838,101 @@ fn bulk(
             });
         }
         drop(results);
-        for index in 1..=count {
+        // The amended healthy profile validates a representative batch through
+        // the same real preparation path before committing the remaining work.
+        // These eight held authorizations remain part of the declared corpus.
+        let subset = if concurrent.preparation_deadline_seconds == 14400 {
+            8
+        } else {
+            count
+        };
+        for index in 1..=subset {
             checked(send.send(index), "PREPARATION_QUEUE")?;
         }
-        drop(send);
-        for (index, result) in result_rx {
+        let mut pending_sender = if subset < count {
+            Some(send)
+        } else {
+            drop(send);
+            None
+        };
+        let mut completed = 0;
+        loop {
+            let Some(left) = preparation_deadline.checked_duration_since(Instant::now()) else {
+                event(
+                    log,
+                    usize::MAX,
+                    "m4_preparation_result_deadline",
+                    json!({"completed":completed,"planned":count}),
+                )?;
+                break;
+            };
+            let (index, result) = match result_rx.recv_timeout(left) {
+                Ok(value) => value,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    event(
+                        log,
+                        usize::MAX,
+                        "m4_preparation_result_deadline",
+                        json!({"completed":completed,"planned":count}),
+                    )?;
+                    break;
+                }
+            };
+            completed += 1;
             match result {
                 Ok(value) => {
                     prepared.insert(index, value);
                 }
                 Err(error) => event(log, index, "failure", json!(error.0))?,
             }
+            if completed == subset {
+                if let Some(send) = pending_sender.take() {
+                    let elapsed = preparation_started.elapsed();
+                    let capacity = preparation_capacity(
+                        elapsed,
+                        subset,
+                        count,
+                        Duration::from_secs(concurrent.preparation_deadline_seconds),
+                    );
+                    let subset_resources = preparation_resources(&plan.run_directory);
+                    let resource_capacity = preparation_resource_capacity(
+                        &initial_resources,
+                        &subset_resources,
+                        subset,
+                        count,
+                    );
+                    let admitted = prepared.len() == subset && capacity && resource_capacity;
+                    event(
+                        log,
+                        usize::MAX,
+                        "m4_representative_subset_capacity",
+                        json!({
+                            "planned_subset":subset,"prepared_subset":prepared.len(),
+                        "initial_resources":initial_resources,"subset_resources":subset_resources,
+                        "resource_capacity":resource_capacity,"memory_available_reserve_bytes":16 * 1024_u64.pow(3),
+                        "filesystem_reserve_bytes":1024_u64.pow(3),
+                            "elapsed_ns":elapsed.as_nanos().to_string(),
+                            "preparation_budget_seconds":concurrent.preparation_deadline_seconds,
+                            "projection_margin_numerator":3,"projection_margin_denominator":2,
+                            "preparation_reserve_seconds":120,"continue_full_corpus":admitted,
+                            "subset_included_in_full_corpus":true,
+                            "reason":"measured_subset_linear_projection_is_capacity_gate_not_performance_claim"
+                        }),
+                    )?;
+                    if admitted {
+                        for next in subset + 1..=count {
+                            checked(send.send(next), "PREPARATION_QUEUE")?;
+                        }
+                    }
+                    // Closing the queue also stops all workers when the subset
+                    // fails. No offer window can follow an incomplete population.
+                    drop(send);
+                }
+            }
         }
+        drop(pending_sender);
+        threads.cancel.store(true, Ordering::Release);
         threads.join()?;
         let preparation_measurement = preparation_measurement.finish();
         if prepared.len() != count {
@@ -1688,12 +1942,16 @@ fn bulk(
                 "m4_preparation_finished_incomplete",
                 json!({"planned":count,"prepared":prepared.len(),"measurement":preparation_measurement}),
             )?;
-            for index in prepared.keys() {
+            for index in 1..=count {
                 event(
                     log,
-                    *index,
-                    "not_dispatched",
-                    json!("PREPARATION_POPULATION_INCOMPLETE_HELD_NO_RELEASE"),
+                    index,
+                    "preparation_no_offer",
+                    json!(if prepared.contains_key(&index) {
+                        "PREPARATION_POPULATION_INCOMPLETE_HELD_NO_RELEASE"
+                    } else {
+                        "PREPARATION_FAILED_OR_NOT_REACHED_NO_OFFER"
+                    }),
                 )?;
             }
             return Err(Failure("GENUINE_HELD_POPULATION_INCOMPLETE"));
@@ -2008,8 +2266,12 @@ fn shape(plan: &Plan, cell: &str) -> Result<()> {
                 )?;
             }
         }
-        "M3" | "M4" => {
-            let count = if cell == "M3" { 100 } else { 1000 };
+        "READINESS" | "M3" | "M4" => {
+            let count = match cell {
+                "READINESS" => 10,
+                "M3" => 100,
+                _ => 1000,
+            };
             need(
                 measured == count
                     && plan.actions.len() == count + 1
@@ -2128,8 +2390,13 @@ fn validate_config(path: &Path, plan: &Plan, manifest: &Value) -> Result<(PathBu
     Ok((wallet, keyring))
 }
 fn run() -> Result<bool> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let mut args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let validate_only = args.first().is_some_and(|a| a == "--validate-plan");
+    if validate_only {
+        args.remove(0);
+    }
     if args.first().is_some_and(|a| a == "--pilot-plan") {
+        need(!validate_only, "VALIDATE_PLAN_HEALTHY_ONLY")?;
         return lifecycle::run(&args);
     }
     need(
@@ -2143,22 +2410,28 @@ fn run() -> Result<bool> {
     let cell = args[1].to_str().ok_or(Failure("CELL_REQUIRED"))?.to_owned();
     let plan_path = PathBuf::from(&args[3]);
     let socket_root = PathBuf::from(&args[5]);
-    private(&socket_root, true)?;
-    need(
-        socket_root.is_absolute()
-            && checked(socket_root.canonicalize(), "SOCKET_ROOT")? == socket_root
-            && socket_root.as_os_str().as_encoded_bytes().len() < 80,
-        "SHORT_SOCKET_ROOT_REQUIRED",
-    )?;
+    if !validate_only {
+        private(&socket_root, true)?;
+        need(
+            socket_root.is_absolute()
+                && checked(socket_root.canonicalize(), "SOCKET_ROOT")? == socket_root
+                && socket_root.as_os_str().as_encoded_bytes().len() < 80,
+            "SHORT_SOCKET_ROOT_REQUIRED",
+        )?;
+    }
     let raw = read(&plan_path, MAX_PLAN)?;
     let plan: Plan = checked(serde_json::from_slice(&raw), "PLAN_ENCODING")?;
     shape(&plan, &cell)?;
-    private(&plan.run_directory, true)?;
-    inside(&plan.run_directory, &plan_path)?;
-    let concurrent_raw = if matches!(cell.as_str(), "M3" | "M4") {
+    if !validate_only {
+        private(&plan.run_directory, true)?;
+        inside(&plan.run_directory, &plan_path)?;
+    }
+    let concurrent_raw = if matches!(cell.as_str(), "READINESS" | "M3" | "M4") {
         need(args.len() == 8, "CONCURRENT_PLAN_REQUIRED")?;
         let path = PathBuf::from(&args[7]);
-        inside(&plan.run_directory, &path)?;
+        if !validate_only {
+            inside(&plan.run_directory, &path)?;
+        }
         Some(read(&path, MAX_PLAN)?)
     } else {
         need(args.len() == 6, "UNEXPECTED_CONCURRENT_PLAN")?;
@@ -2170,6 +2443,9 @@ fn run() -> Result<bool> {
         .transpose()?;
     if let Some(value) = &concurrent {
         concurrent_shape(value, &plan_path, &plan, &cell)?;
+    }
+    if validate_only {
+        return Ok(true);
     }
 
     need(
@@ -2336,6 +2612,7 @@ fn run() -> Result<bool> {
         "client_transport_file_io":null,"client_transport_file_io_reason":"RuntimeClient_public_API_has_no_logical_IO_counters",
         "per_admitted_wallet_proof_threads":2,"measured_denominator":plan.actions.iter().filter(|a|a.sample==Sample::Measured).count(),
         "arrival_interval_ms":concurrent.as_ref().map(|v|v.arrival_interval_ms),
+        "measurement_profile":concurrent.as_ref().and_then(|v|v.measurement_profile.as_deref()),
         "offered_interval_ms":concurrent.as_ref().map(|v|v.offered_interval_ms),
         "status_poll_interval_ms":plan.poll_interval_ms,"recipient_poll_interval_ms":plan.poll_interval_ms,
         "max_polls_per_action_per_role":plan.max_polls_per_action,
@@ -2379,7 +2656,7 @@ fn run() -> Result<bool> {
             "SHARED_BOOTSTRAP",
         )?;
         event(&log, usize::MAX, "shared_bootstrap_complete", Value::Null)?;
-        if matches!(cell.as_str(), "M3" | "M4") {
+        if matches!(cell.as_str(), "READINESS" | "M3" | "M4") {
             bulk(
                 &environment,
                 &slots,
@@ -2443,7 +2720,14 @@ fn main() -> ExitCode {
     }));
     match run() {
         Ok(true) => {
-            println!("LLWR_RUNTIME_HEALTHY_TRACE_WRITTEN");
+            if std::env::args_os()
+                .nth(1)
+                .is_some_and(|a| a == "--validate-plan")
+            {
+                println!("LLWR_RUNTIME_HEALTHY_PLAN_VALIDATED_NO_EXECUTION");
+            } else {
+                println!("LLWR_RUNTIME_HEALTHY_TRACE_WRITTEN");
+            }
             ExitCode::SUCCESS
         }
         Ok(false) => {
@@ -2909,6 +3193,103 @@ mod plan_tests {
         assert!(shape(&value, "M4").is_err());
     }
     #[test]
+    fn readiness_is_ten_online_payments_and_separate_warmup() {
+        let mut actions = vec![action(0, Sample::Warmup)];
+        actions.extend((1..=10).map(|i| action(i, Sample::Measured)));
+        let mut value = plan(actions);
+        assert!(shape(&value, "READINESS").is_ok());
+        assert!(shape(&value, "M3").is_err());
+        assert!(
+            concurrent_shape(
+                &concurrent("READINESS"),
+                Path::new("/run/reference.json"),
+                &value,
+                "READINESS"
+            )
+            .is_ok()
+        );
+        value.actions.pop();
+        assert!(shape(&value, "READINESS").is_err());
+    }
+    #[test]
+    fn amended_preparation_budget_cannot_change_offer_or_drain() {
+        let value = plan(vec![]);
+        let reference = Path::new("/run/reference.json");
+        let mut row = concurrent("M4");
+        row.preparation_deadline_seconds = 14400;
+        assert!(concurrent_shape(&row, reference, &value, "M4").is_ok());
+        row.offered_interval_ms += 1;
+        assert!(concurrent_shape(&row, reference, &value, "M4").is_err());
+        row.offered_interval_ms -= 1;
+        row.drain_seconds += 1;
+        assert!(concurrent_shape(&row, reference, &value, "M4").is_err());
+        let mut row = concurrent("M3");
+        row.preparation_deadline_seconds = 14400;
+        assert!(concurrent_shape(&row, reference, &value, "M3").is_err());
+    }
+    #[test]
+    fn source_specific_pacing_requires_profile_and_never_changes_m4() {
+        let value = plan(vec![]);
+        let reference = Path::new("/run/reference.json");
+        let mut row = concurrent("M3");
+        row.arrival_interval_ms = 12000;
+        row.offered_interval_ms = 1200000;
+        assert!(concurrent_shape(&row, reference, &value, "M3").is_err());
+        row.measurement_profile = Some("LLWR-HEALTHY-M1M5-COMPLETION".into());
+        assert!(concurrent_shape(&row, reference, &value, "M3").is_ok());
+        row.arrival_interval_ms = 30001;
+        row.offered_interval_ms = row.arrival_interval_ms * 100;
+        assert!(concurrent_shape(&row, reference, &value, "M3").is_err());
+        let mut row = concurrent("M4");
+        row.measurement_profile = Some("LLWR-HEALTHY-M1M5-COMPLETION".into());
+        assert!(concurrent_shape(&row, reference, &value, "M4").is_err());
+    }
+    #[test]
+    fn subset_resource_gate_fails_closed_and_preserves_headroom() {
+        let before = json!({"filesystem_available_bytes":100 * 1024_u64.pow(3)});
+        let mut after = json!({"filesystem_available_bytes":99 * 1024_u64.pow(3),"mem_available_bytes":24 * 1024_u64.pow(3)});
+        assert!(!preparation_resource_capacity(&before, &after, 8, 1000));
+        after["filesystem_available_bytes"] = json!(100 * 1024_u64.pow(3));
+        assert!(preparation_resource_capacity(&before, &after, 8, 1000));
+        after["mem_available_bytes"] = json!(15 * 1024_u64.pow(3));
+        assert!(!preparation_resource_capacity(&before, &after, 8, 1000));
+        assert!(!preparation_resource_capacity(
+            &before,
+            &Value::Null,
+            8,
+            1000
+        ));
+    }
+    #[test]
+    fn preparation_subset_requires_capacity_with_reserve() {
+        let budget = Duration::from_secs(14400);
+        assert!(preparation_capacity(
+            Duration::from_secs(60),
+            8,
+            1000,
+            budget
+        ));
+        assert!(!preparation_capacity(
+            Duration::from_secs(90),
+            8,
+            1000,
+            budget
+        ));
+        assert!(!preparation_capacity(Duration::ZERO, 8, 1000, budget));
+        assert!(!preparation_capacity(
+            Duration::from_secs(1),
+            0,
+            1000,
+            budget
+        ));
+        assert!(!preparation_capacity(
+            Duration::from_secs(1),
+            1001,
+            1000,
+            budget
+        ));
+    }
+    #[test]
     fn measured_chain_requires_previous_actual_recipient_as_sender() {
         let actions = (0..16)
             .map(|i| Action {
@@ -2939,11 +3320,16 @@ mod plan_tests {
         assert!(shape(&value, "M2").is_err());
     }
     fn concurrent(cell: &str) -> ConcurrentPlan {
-        let count = if cell == "M3" { 100 } else { 1000 };
+        let count = match cell {
+            "READINESS" => 10,
+            "M3" => 100,
+            _ => 1000,
+        };
         ConcurrentPlan {
             schema: "cec-concurrent-load-plan-v5".into(),
+            measurement_profile: None,
             reference_plan_file: PathBuf::from("/run/reference.json"),
-            kind: if cell == "M3" {
+            kind: if cell != "M4" {
                 "real_wallet"
             } else {
                 "consensus_only"

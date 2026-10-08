@@ -275,13 +275,15 @@ def census(c, S, module, scenario, native, run, verified, authentication=None):
                 need(tx not in ids, "NATIVE_DUPLICATE_EFFECT")
                 ids[tx] = height
         observed = [(cell, module.read(output / cell["id"] / "private-observations.json", 128*1024**2))
-                    for cell in module.cells()]
+                    for cell in module.cells(scenario)]
         got, _ = module.monetary_census(scenario, observed, verified, ids,
                                        module.read(run.path / "generated-public.json"))
         original = native["monetary_census"]
         need(all(original.get(k) == v for k, v in got.items()), "NATIVE_CENSUS_DISAGREEMENT")
-        need(got["unique_effects"] == 1129 and got["unknown_monetary_outcomes"] == 0,
-             "NATIVE_HEALTHY_POPULATION")
+        if scenario.get("measurement_profile") != "LLWR-HEALTHY-M1M5-COMPLETION":
+            need(got["unique_effects"] == module.shape(scenario)["expected_full_effects"]
+                 and got["unknown_monetary_outcomes"] == 0,
+                 "NATIVE_HEALTHY_POPULATION")
         aggregate = S.read_json(output / "aggregate.json", mode=0o600)[0]
         need(aggregate == module.export_result(native), "NATIVE_EXPORT_DISAGREEMENT")
         for name, field in (("signed-input-closure.json", "signed_input_closure_sha256"),
@@ -349,6 +351,94 @@ def offline_replay(S, argv, env, logs, seconds, expected, summary_path, deadline
         parse_constant=lambda _: (_ for _ in ()).throw(Refused("NATIVE_REPLAY_NONFINITE")))
     S.publish(summary_path, actual)
     need(S.read_json(summary_path, mode=0o600)[0] == expected, "NATIVE_OFFLINE_REPLAY_DISAGREEMENT")
+
+
+def healthy_m5_inspections(c, S, module, scenario, run, verified, output, deadline):
+    """Bind the sixteen owner projections to the independently replayed prefix.
+
+    Reuse one replay per distinct recipient cursor, including the final summary
+    when its height matches. No wallet or private signing state is opened here.
+    """
+    pilot_path = ROOT / "scripts/cec-llwr-two-payment-pilot.py"
+    need(any(row["path"] == str(pilot_path) and row["sha256"] == S.observe(pilot_path)[0]
+             for row in c["source_pins"]), "HEALTHY_PAYMENT_PROJECTION_SOURCE_PIN")
+    pilot = load(pilot_path, "llwr_healthy_payment_projection")
+    public = pilot.payloads(SimpleNamespace(path=run), verified)
+    directory = Path(scenario["output_directory"]) / "M5/plans/trace/m5-independent"
+    observations = module.read(Path(scenario["output_directory"]) / "M5/private-observations.json")
+    need(len(observations) == 16, "HEALTHY_M5_FULL_POPULATION")
+    pins, states, received = {}, {}, {}
+    for index, observation in enumerate(observations):
+        rows = []
+        for kind in ("command", "recipient"):
+            path = directory / f"{index}-{kind}.json"
+            row, pin = S.read_json(path, mode=0o600)
+            pins[str(path)] = pin
+            rows.append(row)
+        command, recipient = rows
+        tx = observation.get("tx_id_hex")
+        need(tx in public and command["transaction_id_hex"] == tx,
+             "HEALTHY_M5_SIGNED_COMMAND_REQUIRED")
+        payment = public[tx]
+        amount = 100 - index % 8
+        need(command["outbox_sha256"] == payment["payment_sha256"]
+             and command["owned_input_count"] == command["authenticated_spent_count"] == 1
+             and command["input_spenders_hex"] == [tx]
+             and len(command["input_nullifiers_hex"]) == 1
+             and set(command["input_nullifiers_hex"]) <= set(payment["nullifiers"])
+             and command["payment_amount_atomic"] == amount
+             and command["change_amount_atomic"] == 0
+             and command["fee_atomic"] == payment["fee_atomic"] == 1
+             and int(command["owned_input_value_atomic"]) == amount + 1,
+             "HEALTHY_M5_SIGNED_CONSERVATION")
+        if index % 8:
+            parent = received[index - 1]
+            need(command["input_origins_hex"] == [observations[index - 1]["tx_id_hex"]]
+                 and command["input_nullifiers_hex"] == [parent["nullifier_hex"]],
+                 "HEALTHY_M5_EXACT_SUCCESSOR_INPUT")
+        notes = [note for note in recipient["notes"]
+                 if note["origin_hex"] == tx and note["value_atomic"] > 0]
+        need(len(notes) == 1 and notes[0]["value_atomic"] == amount
+             and notes[0]["commitment_hex"] in payment["commitments"]
+             and notes[0]["witness_verified"] is True and notes[0]["spent_by_hex"] is None
+             and notes[0]["reserved"] is False and notes[0]["sealed"] is False,
+             "HEALTHY_M5_SIGNED_RECIPIENT_SPENDABILITY")
+        height = recipient["verified_height"]
+        need(type(height) is int and payment["height"] <= height <= verified["height"]
+             and recipient["private_scan_height"] == height,
+             "HEALTHY_M5_RECIPIENT_CURSOR_SCOPE")
+        states.setdefault(height, set()).add(recipient["state_hash_hex"])
+        received[index] = notes[0]
+    env = {k: v for k, v in os.environ.items()
+           if k in {"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR"}}
+    env.update(CEC_ARTIFACT_STORE=str(ROOT / ".local/artifact-store"), RAYON_NUM_THREADS="2", GOMAXPROCS="1")
+    for height, expected in states.items():
+        if height == verified["height"]:
+            summary = verified["verified"]
+        else:
+            logs = output / f"m5-cursor-{height}"
+            logs.mkdir(mode=0o700)
+            seconds = min(120, deadline - time.monotonic() - 6)
+            need(seconds > 0, "HEALTHY_M5_CURSOR_RESERVE")
+            observed = S.isolated_supervise(
+                [c["immutable_roles"]["generator"]["path"], "__replay", str(run),
+                 str(run / verified["evidence"] / "v000"), str(height)],
+                env, ROOT, logs, seconds, 5, publication_seconds=1,
+                whole_deadline=time.monotonic() + seconds, final_deadline=deadline)
+            need(observed["exit_code"] == 0 and observed["failure"] is None
+                 and observed["resources_closed"] is True
+                 and observed["cleanup"]["remaining_owned"] == 0
+                 and observed["cleanup"]["census_complete"] is True,
+                 "HEALTHY_M5_CURSOR_REPLAY")
+            summary = json.loads(observed["stdout"], object_pairs_hook=module.b.pairs)
+            S.publish(output / f"m5-cursor-{height}.json", summary)
+        need(expected == {summary["state_hash_hex"]}, "HEALTHY_M5_SIGNED_CURSOR_DISAGREEMENT")
+    need(pins == {p: S.observe(Path(p))[0] for p in pins}, "HEALTHY_M5_INSPECTION_CHANGED")
+    receipt = dict(status="PASS", payments=16, dependent_edges=14,
+                   distinct_cursor_heights=sorted(states), input_files_sha256=pins,
+                   scope="signed payment bytes, actual predecessor consumption, recipient spendability")
+    S.publish(output / "m5-independent-verification.json", receipt)
+    return receipt
 
 
 def process_fixture(c, S, output):
@@ -477,6 +567,14 @@ def finalize(config_path, output):
                      SimpleNamespace(path=run, manifest=manifest, manifest_hash=S.observe(run / "manifest.json")[0]), verified,
                      authentication)
     need(monetary.get("status") == "PASS", "NATIVE_ACCOUNTING_REQUIRED")
+    healthy_m5 = None
+    if c["recipe"] == "healthy_b1" and scenario.get("measurement_profile") == "LLWR-HEALTHY-M1M5-COMPLETION":
+        positive = positive and monetary["unique_effects"] == module.shape(scenario)["expected_full_effects"] \
+            and monetary["unknown_monetary_outcomes"] == 0
+        # A later large-cell failure must not prevent independent authentication
+        # of already completed dependent chains in this same signed final prefix.
+        if any(row.get("id") == "M5" and row.get("status") == "PASS" for row in native["cells"]):
+            healthy_m5 = healthy_m5_inspections(c, S, module, scenario, run, verified, output, deadline)
     if c["recipe"] == "two_payment_pilot":
         need(pilot_pins == module.census_input_pins(scenario), "NATIVE_PILOT_EVIDENCE_CHANGED")
     need(before == {str(p): S.observe(p, bound=64*1024**2)[0] for p in paths}, "NATIVE_CAPTURE_CHANGED")
@@ -488,6 +586,8 @@ def finalize(config_path, output):
         controller_status="PASS" if positive else "FAIL", source_closure="MATCH", export_status="PASS",
         signed_replay=replay,
         monetary_census=monetary)
+    if healthy_m5 is not None:
+        result["healthy_m5_independent_verification"] = healthy_m5
     S.publish(output / "result.json", result)
     return 0 if positive else 1
 

@@ -18,6 +18,10 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import contextlib
+import fcntl
+import math
+import threading
 from pathlib import Path
 import re
 import signal
@@ -46,7 +50,10 @@ HELPERS = ("scripts/cec-lab", "scripts/cec_artifacts.py", "scripts/cec-nsr.py",
            "scripts/cec-p1-native.py", "scripts/cec-contention-recovery.py", "scripts/cec-net-exec.py",
            "scripts/cec-scenarios.py", "tools/engine-observer/main.go",
            "artifacts/crypto-profile.json", "artifacts/crypto-lock.json", "artifacts/verification-key.bin",
-           "artifacts/abci-observer-lock.json", "artifacts/abci-engine-lock.json")
+           "artifacts/abci-observer-lock.json", "artifacts/abci-engine-lock.json",
+           "scripts/cec_llwr_healthy_grant.py", "scripts/cec_llwr_prefix.py",
+           "scripts/cec-llwr-owned-supervisor.py", "scripts/cec-llwr-two-payment-pilot.py")
+HEALTHY_PROFILE = "LLWR-HEALTHY-M1M5-COMPLETION"
 TERMINALS = ("PASS", "LATE", "FAIL", "NOT_DISPATCHED", "UNKNOWN", "NOT_RUN")
 HEX = re.compile(r"[0-9a-f]{64}")
 SAFE = re.compile(r"[A-Z][A-Z0-9_]{0,95}")
@@ -121,8 +128,34 @@ def atomic(path, value, replace=False):
             temporary.unlink()
 
 
-def cells():
-    return [b.pilot_cell()] + b.healthy_cells()
+def healthy_profile(value):
+    profile = value.get("measurement_profile") if isinstance(value, dict) else value
+    need(profile in (None, HEALTHY_PROFILE), "UNKNOWN_HEALTHY_MEASUREMENT_PROFILE")
+    return profile == HEALTHY_PROFILE
+
+
+def cells(value=None):
+    if not healthy_profile(value):
+        return [b.pilot_cell()] + b.healthy_cells()
+    readiness = dict(id="READINESS", cell="READINESS", role="nsr_concurrent", kind="real_wallet",
+        actions=[b.action("ready-warm-s", "ready-warm-r", sample="warmup")]
+            + [b.action(f"ready-s{i:02}", "ready-r") for i in range(10)],
+        arrival_interval_ms=250, offered_interval_ms=2500, mode="online_proofs", runtime_retained=False)
+    original = b.healthy_cells()
+    return [readiness] + [cell for name in ("M1", "M2", "M5", "M3", "M4")
+                         for cell in original if cell["cell"] == name]
+
+
+def concurrent_plan(cell, reference_path, value=None):
+    if cell["cell"] == "READINESS":
+        plan = b.concurrent_plan(dict(cell, cell="M3"), reference_path)
+    else:
+        plan = b.concurrent_plan(cell, reference_path)
+    if healthy_profile(value) and cell["cell"] == "M4":
+        plan["preparation_deadline_seconds"] = 14400
+    if healthy_profile(value) and cell["cell"] == "M3":
+        plan["measurement_profile"] = HEALTHY_PROFILE
+    return plan
 
 
 def compiled_inventory():
@@ -132,7 +165,8 @@ def compiled_inventory():
     pending = [ROOT / "crates" / name for name in
                ("cec-wallet", "cec-lab", "cec-core", "cec-crypto", "cec-ledger", "cec-abci", "cec-network", "cec-node")]
     visited, names = set(), {"Cargo.toml", "Cargo.lock", DRIVER, DESCRIPTOR,
-                             "crates/cec-wallet/examples/llwr_fixture_support/trust_inputs.rs"}
+                             "crates/cec-wallet/examples/llwr_fixture_support/trust_inputs.rs",
+                             "crates/cec-wallet/examples/llwr_pilot/lifecycle.rs"}
     while pending:
         package = pending.pop().resolve(strict=True)
         need(package.is_relative_to(ROOT) and package not in (ROOT, ROOT / "crates"), "LOCAL_COMPILED_SCOPE")
@@ -190,21 +224,39 @@ def source_binding():
                 scope="Complete conservative local Rust/Cargo closure including untracked modules; exact candidate source claims checked independently")
 
 
-def shape():
-    network = b.network_plan()
-    need(sum(int(x) for w in network["wallets"] for x in w["allocations_atomic"]) == 112514,
+def shape(profile=None):
+    modern = healthy_profile(profile)
+    selected = cells(profile)
+    network = b.network_plan(selected) if modern else b.network_plan()
+    if modern:
+        network["wallets"] = [row for row in network["wallets"] if not row["name"].startswith("pilot-")]
+    funded = 113524 if modern else 112514
+    whole = 28800 if modern else WHOLE
+    need(sum(int(x) for w in network["wallets"] for x in w["allocations_atomic"]) == funded,
          "FUNDING_POPULATION_CHANGED")
-    return dict(healthy_cells=b.healthy_cells(), pilot=b.pilot_cell(), network_plan=network,
-                funded_atomic=112514, measured=1122, warmups=5, pilot_payments=2, expected_full_effects=1129,
+    result = dict(healthy_cells=[cell for cell in selected if cell["cell"] != "PILOT"],
+                pilot=None if modern else b.pilot_cell(), network_plan=network,
+                funded_atomic=funded, measured=1122, readiness_payments=10 if modern else 0,
+                warmups=6 if modern else 5, pilot_payments=0 if modern else 2,
+                expected_full_effects=1138 if modern else 1129,
                 workers=dict(issuer=2, preparation=4, proof_threads_per_wallet=2),
-                deadlines=dict(whole_seconds=WHOLE, cleanup_seconds=CLEANUP, preparation_seconds=7200,
-                               workload_seconds=WORKLOAD_SECONDS, final_publication_seconds=FINAL_PUBLICATION,
+                deadlines=dict(whole_seconds=whole, cleanup_seconds=CLEANUP,
+                               preparation_seconds=14400 if modern else 7200,
+                               workload_seconds=whole-FINAL_VERIFY-FINAL_CENSUS-CLEANUP-FINAL_PUBLICATION,
+                               final_publication_seconds=FINAL_PUBLICATION,
                                action_seconds=300, drain_seconds=600, command_seconds=120,
                                final_verification_seconds=1800, native_census_seconds=1200),
                 evidence_budgets=dict(event_file_bytes=1024**3,event_lines=2000000,event_line_bytes=256*1024,
                                       trace_bytes=128*1024**2,raw_files=20000,raw_bytes=4*1024**3,
                                       signed_files=73760,signed_total_bytes=9*1024**3,signed_height=4096),
                 driver_schemas=dict(reference="cec-wallet-end-to-end-plan-v4", concurrent="cec-concurrent-load-plan-v5"))
+    if modern:
+        result["m3_phase_selection"] = dict(policy="READINESS_ADMISSION_TO_SPENDABILITY_CONSERVATIVE_SERVICE",
+            original_arrival_interval_ms=250, original_offered_interval_ms=25000,
+            maximum_selected_arrival_interval_ms=30000, service_margin_numerator=3,
+            service_margin_denominator=2, issuer_workers=2, action_seconds=300,
+            comparison="AMENDED_CANDIDATE_ONLY_NONCOMPARABLE_WITH_ORIGINAL_B0")
+    return result
 
 
 def declaration(args):
@@ -215,16 +267,25 @@ def declaration(args):
     need(re.fullmatch(r"B1-N9-[0-9]{2}", args.attempt_id or ""), "FRESH_B1_N9_ID")
     for build in (args.runtime_build, args.auxiliary_build):
         need(HEX.fullmatch(build or ""), "EXACT_BUILD_REQUIRED")
+    profile = getattr(args, "measurement_profile", None)
     value = dict(schema=SCHEMA, goal="CEC-LLWR-v1.0", phase="G5", arm="B1", status="NOT_RUN",
                  attempt_id=args.attempt_id, run_directory=str(run), output_directory=str(output),
                  socket_root=str(ipc), runtime_build=args.runtime_build, auxiliary_build=args.auxiliary_build,
-                 source_binding=source_binding(), **shape())
+                 source_binding=source_binding(), **shape(profile))
+    if healthy_profile(profile):
+        value.update(measurement_profile=profile, attempt_kind="fresh_initialization", network_attempt_id=args.attempt_id,
+                     authorization_grant=dict(path=str(private(args.authorization_grant)),sha256=digest(args.authorization_grant)),
+                     allowance_reference=dict(path=str(private(args.allowance_reference)),sha256=digest(args.allowance_reference)))
     value["network_plan_sha256"] = hashlib.sha256(encoded(value["network_plan"])).hexdigest()
     value["descriptor_preflight"] = dict(schema="cec-llwr-descriptor-preflight-v1",
         fixture_source_sha256=digest(ROOT / "crates/cec-lab/examples/llwr_descriptor_preflight.rs"),
         network_plan_sha256=value["network_plan_sha256"],
         required_scope="OFFLINE_COMPONENT_DESCRIPTOR_ADMISSION_NOT_NATIVE_INITIALIZATION")
-    value["limitations"] = [f"Whole {WHOLE}-second cap includes cold preparation and signed census; original action/offer/drain windows and denominators remain fixed.",
+    timing = (f"Whole {value['deadlines']['whole_seconds']}-second cap includes cold preparation and signed census; "
+              "action and drain windows, M4's 250-second offer and all denominators remain fixed; M3 pacing is selected prospectively from readiness service observations."
+              if healthy_profile(profile) else
+              f"Whole {value['deadlines']['whole_seconds']}-second cap includes cold preparation and signed census; original action/offer/drain windows and denominators remain fixed.")
+    value["limitations"] = [timing,
         "Observed unsigned tips are data; only actual native verification/private witnesses establish completion.",
         "Local Accepted is separate from observed validator admission. Stage clock intervals remain bounds.",
         "B1 actor observation architecture differs from the baseline. Shared crypto intervals overlap and are not summed."]
@@ -232,6 +293,14 @@ def declaration(args):
 
 
 def ledger_check(value, ledger, plan_sha, charged=False):
+    if healthy_profile(value):
+        grant = load("scripts/cec_llwr_healthy_grant.py", "llwr_candidate_healthy_grant")
+        try:
+            result = grant.validate(value, ledger, plan_sha, charged=charged, root=ROOT)
+            need(not charged or result["invocation_recorded"], "HEALTHY_INITIALIZER_INVOCATION_REQUIRED")
+            return result
+        except grant.Refused as error:
+            raise Refused(str(error)) from None
     need(ledger.get("goal") == "CEC-LLWR-v1.0" and ledger.get("current_phase") == value["phase"], "LEDGER_CURRENT_GOAL_PHASE")
     rows = ledger.get("attempts")
     need(type(rows) is list and len(rows) <= 28, "FINITE_NATIVE_BUDGET")
@@ -281,7 +350,7 @@ def preflight(args, initialized=False, prepared=False, inner=False):
     need(value.get("schema") == SCHEMA and value.get("arm") == "B1" and value.get("phase") == "G5"
          and value.get("goal") == "CEC-LLWR-v1.0" and value.get("status") == "NOT_RUN"
          and re.fullmatch(r"B1-N9-[0-9]{2}",value.get("attempt_id", "")), "CANDIDATE_PLAN_REQUIRED")
-    for key, expected in shape().items():
+    for key, expected in shape(value.get("measurement_profile")).items():
         need(value.get(key) == expected, "CANONICAL_WORKLOAD_CHANGED")
     need(value["source_binding"] == source_binding(), "SOURCE_CLOSURE_CHANGED")
     need(value["network_plan_sha256"] == hashlib.sha256(encoded(value["network_plan"])).hexdigest(), "NETWORK_PLAN_HASH")
@@ -350,7 +419,7 @@ def preflight(args, initialized=False, prepared=False, inner=False):
     if prepared:
         validate_prepared(value, args.plan, run)
         private(ipc, True)
-        need(all(not (ipc / c["id"]).exists() for c in cells()), "RUNTIME_SOCKET_EPOCH_ALREADY_USED")
+        need(all(not (ipc / c["id"]).exists() for c in cells(value)), "RUNTIME_SOCKET_EPOCH_ALREADY_USED")
     elif initialized:
         need(not output.exists() and not ipc.exists(), "PREPARATION_ALREADY_ATTEMPTED")
     if not inner:
@@ -369,7 +438,7 @@ def prepare_all(value, run, output, provider):
         if key not in cache:
             cache[key] = provider(config)
         return cache[key]
-    for cell in cells():
+    for cell in cells(value):
         directory = output / cell["id"]
         directory.mkdir(mode=0o700)
         plans = directory / "plans"
@@ -378,9 +447,9 @@ def prepare_all(value, run, output, provider):
         reference_path = plans / "reference-plan.json"
         atomic(reference_path, reference)
         paths = [reference_path] + sorted((plans / "requests").glob("*.json"))
-        if cell["cell"] in ("M3", "M4"):
+        if cell["cell"] in ("READINESS", "M3", "M4"):
             concurrent_path = plans / "concurrent-plan.json"
-            atomic(concurrent_path, b.concurrent_plan(cell, reference_path))
+            atomic(concurrent_path, concurrent_plan(cell, reference_path, value))
             paths.append(concurrent_path)
         pins.update({str(path.relative_to(output)):digest(path) for path in paths})
     return pins
@@ -396,7 +465,7 @@ def validate_prepared(value, plan_path, run):
          "COMPLETE_PREPARATION_REQUIRED_NO_RETRY")
     pins = receipt["files_sha256"]
     expected_names, addresses = set(), {}
-    for cell in cells():
+    for cell in cells(value):
         plans = output / cell["id"] / "plans"
         reference = read(plans / "reference-plan.json")
         need(reference["schema"] == value["driver_schemas"]["reference"]
@@ -429,9 +498,9 @@ def validate_prepared(value, plan_path, run):
             canonical["serial_completion_seconds"] = cell["serial_completion_seconds"]
         need(reference == canonical, "REFERENCE_RESOURCE_BUDGET_CHANGED")
         paths = [plans / "reference-plan.json"] + requests
-        if cell["cell"] in ("M3", "M4"):
+        if cell["cell"] in ("READINESS", "M3", "M4"):
             path = plans / "concurrent-plan.json"
-            need(read(path) == b.concurrent_plan(cell, plans / "reference-plan.json"), "EXACT_V5_WORKLOAD")
+            need(read(path) == concurrent_plan(cell, plans / "reference-plan.json", value), "EXACT_V5_WORKLOAD")
             paths.append(path)
         for path in paths:
             relative = str(path.relative_to(output)); expected_names.add(relative)
@@ -492,11 +561,11 @@ def validate_trace(cell, trace, reference_sha, concurrent_sha, manifest_sha, exe
          and bind["max_polls_per_action_per_role"] == 300 and bind["reference_artifact_timeout_ms"] == 2000
          and bind["late_census_polls_per_original_per_role_max"] == 600
          and bind["serial_completion_seconds"] == cell.get("serial_completion_seconds")
-         and bind["active_actor_limit"] == (6 if cell["cell"] == "M2" else 3 if cell["cell"] in ("M3","M4") else 2),
+         and bind["active_actor_limit"] == (6 if cell["cell"] == "M2" else 3 if cell["cell"] in ("READINESS","M3","M4") else 2),
          "ACTUAL_DRIVER_TIMEOUT_OBSERVATION_BINDING")
-    if cell["cell"] in ("M3", "M4"):
+    if cell["cell"] in ("READINESS", "M3", "M4"):
         need(bind["active_sender_limit"] == 2 and bind["actual_sender_proof_jobs_bound"] == 2
-             and bind["m4_preparation_workers"] == 4 and bind["arrival_interval_ms"] == 250
+             and bind["m4_preparation_workers"] == 4 and bind["arrival_interval_ms"] == cell["arrival_interval_ms"]
              and bind["offered_interval_ms"] == cell["offered_interval_ms"], "ACTUAL_BULK_RESOURCE_BINDING")
         if cell["cell"] == "M4":
             need(bind["m4_preparation_shared_rayon_pool_width"] == 4, "ACTUAL_M4_SHARED_POOL")
@@ -587,6 +656,12 @@ def partial_rows(cell, directory):
                 break  # Interrupted incomplete frame remains unobserved.
             event = json.loads(raw,object_pairs_hook=b.pairs)
             need(event.get("schema") == "cec-llwr-runtime-event-v1","PRIVATE_EVENT_SCHEMA")
+            if event.get("stage") == "preparation_no_offer":
+                for row in rows:
+                    if row["sample"] == "measured":
+                        need(row.get("dispatched") is not True, "PREPARATION_NO_OFFER_DISPATCH_CONTRADICTION")
+                        row.update(dispatched=False,offered=False,status="NOT_DISPATCHED",timely=False)
+                continue
             index = event.get("index")
             need(type(index) is int and index >= 0,"PRIVATE_EVENT_INDEX")
             if index >= len(rows):
@@ -608,16 +683,16 @@ def partial_rows(cell, directory):
 
 
 def retain_unfinished(result, output):
-    for cell in cells():
+    for cell in cells(result):
         if any(row["id"] == cell["id"] for row in result["cells"]):
             continue
         directory = output / cell["id"]
-        started = (directory / "logs/driver.stdout").exists()
+        started = (directory / "logs/driver.stdout").exists() or (directory / "logs/driver/stdout").exists()
         rows = partial_rows(cell,directory) if started else blank_rows(cell)
         path = directory / "private-observations.json"
         if not path.exists(): atomic(path,rows)
         result["cells"].append(dict(id=cell["id"],status="UNKNOWN" if started else "NOT_RUN",
-            included_in_healthy=cell["cell"] != "PILOT",
+            included_in_healthy=cell["cell"] not in ("PILOT", "READINESS"),
             measured=population(rows,"measured",sum(a["sample"] == "measured" for a in cell["actions"])),
             warmup=population(rows,"warmup",sum(a["sample"] == "warmup" for a in cell["actions"]))))
 
@@ -630,7 +705,7 @@ def monetary_census(value, observed, verified, native_ids, generated):
     for cell, rows in observed:
         need(len(rows) == len(cell["actions"]), "CENSUS_ALL_PLANNED_ACTIONS")
         for row in rows:
-            sample = "pilot" if cell["cell"] == "PILOT" else row["sample"]
+            sample = "pilot" if cell["cell"] == "PILOT" else "readiness" if cell["cell"] == "READINESS" and row["sample"] == "measured" else row["sample"]
             planned_partitions[sample] += 1
             tx = row.get("tx_id_hex")
             included = tx is not None and tx in native_ids
@@ -644,18 +719,21 @@ def monetary_census(value, observed, verified, native_ids, generated):
             elif row.get("dispatched") is not False and row["status"] not in ("NOT_RUN", "NOT_DISPATCHED"):
                 unknown += 1
             actions.append(dict(cell=cell["id"],sample=sample,tx_id_hex=tx,terminal=row["status"],timely=timely(row),native_height=native_ids.get(tx)))
-    need(planned_partitions == dict(measured=1122,warmup=5,pilot=2), "CENSUS_DECLARED_FULL_DENOMINATORS")
+    modern = healthy_profile(value)
+    expected_partitions = dict(measured=1122,warmup=6,readiness=10) if modern else dict(measured=1122,warmup=5,pilot=2)
+    need(planned_partitions == expected_partitions, "CENSUS_DECLARED_FULL_DENOMINATORS")
     need(set(native_ids) <= set(known), "UNACCOUNTED_NATIVE_EFFECT")
     effects = len(native_ids)
     state = verified["verified"]
     slots = int(generated["tree_size"]) + 2*effects
-    need(value["funded_atomic"] == int(generated["issued_atomic"]) == int(state["issued_atomic"]) == 112514
+    funded = 113524 if modern else 112514
+    need(value["funded_atomic"] == int(generated["issued_atomic"]) == int(state["issued_atomic"]) == funded
          and int(state["burned_atomic"]) == effects and int(state["spent_count"]) == slots
          and int(state["tree_size"]) == slots, "ACTUAL_LEDGER_FEE_SUPPLY_CONSERVATION")
     return dict(status="PASS",scope="ALL_ACTUAL_EFFECTS_AT_CAPTURED_NINE_SIGNED_HEADS",
-        expected_full_effects=1129,unique_effects=effects,partitions={key:partitions[key] for key in ("measured","warmup","pilot")},
+        expected_full_effects=1138 if modern else 1129,unique_effects=effects,partitions={key:partitions[key] for key in expected_partitions},
         planned_partitions=dict(planned_partitions),known_producer_ids=len(known),unknown_monetary_outcomes=unknown,
-        issued_atomic="112514",burned_atomic=str(effects),conserved_unburned_atomic=str(112514-effects),
+        issued_atomic=str(funded),burned_atomic=str(effects),conserved_unburned_atomic=str(funded-effects),
         spent_count=slots,tree_size=slots,genesis_slot_count=int(generated["tree_size"]),ordinary_added_slots=2*effects,
         timely_results_unchanged=True), actions
 
@@ -715,6 +793,133 @@ def replay_images(run,manifest,runtime):
     return pins
 
 
+def runtime_environment():
+    environment = {key:val for key,val in os.environ.items() if key in
+                   {"PATH","HOME","USER","LOGNAME","LANG","LC_ALL","TMPDIR","LD_LIBRARY_PATH"}}
+    environment.update(CEC_LAB_REPOSITORY=str(ROOT), CEC_ARTIFACT_STORE=str(ROOT / ".local/artifact-store"),
+                       RAYON_NUM_THREADS="2", GOMAXPROCS="1", CEC_LLWR_ADMISSION_TIMING="1")
+    return environment
+
+
+def isolated_command(S, argv, logs, label, deadline, final_deadline, records, *, allow_failure=False, parse_json=False):
+    directory = logs / label
+    directory.mkdir(mode=0o700)
+    start = time.monotonic()
+    need(deadline > start and final_deadline > deadline+1.25, "HEALTHY_COMMAND_ABSOLUTE_RESERVE")
+    receipt = S.isolated_supervise(argv, runtime_environment(), ROOT, directory,
+        deadline-start, min(30,final_deadline-deadline), publication_seconds=1,
+        whole_deadline=deadline, final_deadline=final_deadline)
+    record = {key:receipt.get(key) for key in ("failure","primary_failure","cleanup_failure","finalization_failure",
+        "exit_code","elapsed_seconds","cleanup","resources_closed","whole_deadline_monotonic",
+        "cleanup_deadline_monotonic","publication_deadline_monotonic")}
+    record.update(label=label,stdout_sha256=digest(directory/"stdout"),stderr_sha256=digest(directory/"stderr"))
+    records.append(record)
+    atomic(directory / "receipt.json", record)
+    need(receipt["resources_closed"] is True and receipt["cleanup"]["remaining_owned"] == 0
+         and receipt["cleanup"]["census_complete"] is True, "HEALTHY_COMMAND_CLEANUP_UNKNOWN")
+    need(receipt["failure"] is None and (allow_failure or receipt["exit_code"] == 0), "HEALTHY_COMMAND_FAILED")
+    return json.loads(receipt["stdout"],object_pairs_hook=b.pairs) if parse_json else receipt["exit_code"]
+
+
+class LiveVerification:
+    """One actual Run.verify capability, bound to immutable inputs in memory.
+
+    The maintained RunContext routes each real replay through the repaired
+    supervisor. Every node's files are pinned before that replay and revalidated
+    afterward. This object cannot be reconstructed from a serialized PASS marker.
+    """
+    def __init__(self, value, run, S, logs, deadline):
+        self.value = json.loads(json.dumps(value))
+        self.run, self.S, self.logs, self.deadline = run, S, logs, deadline
+        self.lab = sys.modules[type(run).__module__]
+        self.calls, self.node_pins = [], {}
+        self.runtime = runtime_for_replay(value)
+        self.images = replay_images(run.path,run.manifest,self.runtime)
+        self.source = source_binding()
+        sentinel = read(run.path / "RUN-SENTINEL.json")
+        need(sentinel.get("run_id") == run.manifest.get("run_id")
+             and sentinel.get("canonical_path") == str(run.path)
+             and digest(run.path / "RUN-SENTINEL.json") == run.manifest.get("sentinel_sha256"),
+             "LIVE_REPLAY_RUN_SENTINEL_BINDING")
+        self.trust_paths = [run.path / name for name in ("manifest.json","RUN-SENTINEL.json","engine-genesis.json",
+            "generated-public.json","network-descriptor.json","app-state.json","profile/crypto-profile.json",
+            "profile/crypto-lock.json","profile/verification-key.bin","profile/Cargo.lock")]
+        self.trust_pins = hash_corpus(run.path,self.trust_paths)
+        need(getattr(run,"_context",None) is None, "LIVE_REPLAY_CONTEXT_ALREADY_BOUND")
+        context = self.lab.RunContext(self)
+        context.bind(run)
+        run._context = context
+        try:
+            self.verified = run.verify()
+        finally:
+            run._context = None
+        need(len(self.calls) == 9 and hash_corpus(run.path,self.trust_paths) == self.trust_pins
+             and source_binding() == self.source
+             and replay_images(run.path,run.manifest,self.runtime) == self.images,
+             "LIVE_REPLAY_INPUT_CHANGED")
+        _, _, paths = signed_corpus_paths(run.path,run.manifest,self.verified)
+        self.paths = paths+self.trust_paths
+        self.pins = hash_corpus(run.path,self.paths)
+        need(all(self.pins.get(k) == v for k,v in self.node_pins.items()), "LIVE_REPLAY_CAPTURE_CHANGED")
+
+    def bind(self, run):
+        need(run is self.run, "LIVE_REPLAY_RUN_BINDING")
+
+    def profile_query(self, run, *args, **kwargs):
+        raise Refused("LIVE_REPLAY_UNEXPECTED_PROFILE_QUERY")
+
+    def request(self, run, *args, **kwargs):
+        need(run is self.run and time.monotonic() < self.deadline, "LIVE_REPLAY_REQUEST_DEADLINE")
+        return self.lab.request(*args, **kwargs)
+
+    @contextlib.contextmanager
+    def lease(self, run, exclusive=True):
+        need(run is self.run, "LIVE_REPLAY_LEASE_BINDING")
+        with private(run.path / "operation.lock").open("rb") as stream:
+            fcntl.flock(stream.fileno(), (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            yield
+
+    def replay(self, run, argv, log, seconds, workers):
+        need(run is self.run and argv[0] == run.binary("generator") and argv[1] == "__replay"
+             and argv[2] == str(run.path) and workers == run.manifest["resources"]["proof_workers"],
+             "LIVE_REPLAY_EXACT_INTERFACE")
+        directory, height = Path(argv[3]), int(argv[4])
+        need(directory.is_relative_to(run.path / "evidence") and directory.name in
+             {row["operator_id"] for row in run.manifest["validators"]}, "LIVE_REPLAY_OPERATOR")
+        paths = [directory / f"{kind}-{h}.json" for h in range(1,height+1) for kind in ("block","commit")]
+        before = hash_corpus(run.path,paths)
+        now = time.monotonic()
+        deadline = min(now+seconds,self.deadline-35)
+        summary = isolated_command(self.S,argv,self.logs,directory.name,deadline,self.deadline,self.calls,parse_json=True)
+        need(before == hash_corpus(run.path,paths), "LIVE_REPLAY_NODE_CHANGED")
+        self.node_pins.update(before)
+        atomic(log,summary)
+        return dict(exit_code=0,elapsed_ns=int((time.monotonic()-now)*1e9),workers=workers)
+
+    def close(self, value, verified, output):
+        need(type(self) is LiveVerification and value == self.value and verified == self.verified
+             and output.is_relative_to(self.run.path / "evidence")
+             and self.source == source_binding()
+             and hash_corpus(self.run.path,self.paths) == self.pins
+             and replay_images(self.run.path,self.run.manifest,self.runtime) == self.images,
+             "LIVE_REPLAY_REUSE_CHANGED_INPUT")
+        paths = self.paths + [output / "prepared.json", output / "signed-replay.json"]
+        pins = hash_corpus(self.run.path,paths)
+        prepared = read(output / "prepared.json")
+        need(prepared.get("plan_sha256") == value["_scenario_plan_sha256"]
+             and prepared.get("manifest_sha256") == self.run.manifest_hash
+             and read(output / "signed-replay.json") == verified, "LIVE_REPLAY_SELECTED_PLAN_CHANGED")
+        receipt = dict(schema="cec-llwr-nine-closed-signed-inputs-v1",status="PASS",validators=9,
+            height=verified["height"],network_plan_sha256=value["network_plan_sha256"],
+            scenario_plan_sha256=value["_scenario_plan_sha256"],manifest_sha256=self.run.manifest_hash,
+            generator_sha256=self.images["generator"]["sha256"],selected_runtime_build=value["runtime_build"],
+            readonly_replay_images=self.images,verified_state_sha256=hashlib.sha256(encoded(verified["verified"])).hexdigest(),
+            input_files_sha256=pins,before_after_equal=True,actual_replay_commands=self.calls,
+            reuse_scope="ACTUAL_LIVE_RUN_VERIFY_IN_MEMORY_UNCHANGED_INPUTS")
+        atomic(output / "signed-input-closure.json",receipt)
+        return paths,pins
+
+
 def close_signed_corpus(value, verified, run, manifest, output):
     """Actual9 replay over the hashed closed files, bounded before publication."""
     root,operators,paths = signed_corpus_paths(run,manifest,verified)
@@ -762,7 +967,7 @@ def close_signed_corpus(value, verified, run, manifest, output):
     return paths,before
 
 
-def census_files(value, verified):
+def census_files(value, verified, live=None):
     run = Path(value["run_directory"]); output = Path(value["output_directory"])
     height = verified["height"]
     need(type(height) is int and 1 <= height <= 4096, "FULL_REPLAY_HEIGHT_BOUND")
@@ -772,15 +977,21 @@ def census_files(value, verified):
     inputs = [run / name for name in ("manifest.json","engine-genesis.json","generated-public.json",
                                       "network-descriptor.json","app-state.json")]
     inputs += [output / "prepared.json",output / "signed-replay.json"]
-    for cell in cells():
+    for cell in cells(value):
         directory = output / cell["id"]
         inputs.append(directory / "private-observations.json")
+        if healthy_profile(value):
+            for name in ("phase-selection.json","concurrent-plan.selected.json"):
+                selected = directory / "plans" / name
+                if selected.exists():
+                    inputs.append(selected)
         for name in ("trace.json","initial-trace.json","binding.json","events.jsonl"):
             path = directory / "plans/trace" / name
             if path.exists(): inputs.append(path)
     before_inputs = hash_corpus(run,inputs,1024**3)
     need(read(output / "signed-replay.json") == verified,"CAPTURED_VERIFIED_SUMMARY_CHANGED")
-    closed_paths,closed_pins = close_signed_corpus(value,verified,run,manifest,output)
+    closed_paths,closed_pins = (live.close(value, verified, output) if live is not None
+                               else close_signed_corpus(value,verified,run,manifest,output))
     blocks = evidence / manifest["validators"][0]["operator_id"]
     native_ids, hashes, total, times = {}, [], 0, []
     native = load("scripts/cec-p1-native.py","llwr_healthy_native_header")
@@ -806,7 +1017,7 @@ def census_files(value, verified):
             hashes.append(hashlib.sha256(raw).hexdigest())
     need(block["block_id"]["hash"].lower() == verified["verified"]["native_tip_hex"].lower(), "ACTUAL_NATIVE_HEAD_PIN")
     observed = []
-    for cell in cells():
+    for cell in cells(value):
         summary_path = output / cell["id"] / "private-observations.json"
         rows = read(summary_path,128*1024**2) if summary_path.exists() else blank_rows(cell)
         observed.append((cell,rows))
@@ -877,6 +1088,9 @@ def inner(args):
     libc = ctypes.CDLL(None,use_errno=True)
     need(libc.prctl(36,1,0,0,0) == 0,"SUBREAPER_REQUIRED")
     load("scripts/cec-net-exec.py","llwr_candidate_net").drop_namespace_capabilities(libc)
+    if healthy_profile(value):
+        S = load("scripts/cec-llwr-owned-supervisor.py", "llwr_healthy_profile_supervisor")
+        return profile_controller(value, run, store, auxiliary, args, S)
     common = load("scripts/cec-contention-recovery.py","llwr_candidate_common")
     nsr = load("scripts/cec-nsr.py","llwr_candidate_nsr")
     output = Path(value["output_directory"])
@@ -978,6 +1192,264 @@ def inner(args):
     return dict(status=result["status"],planned=1122,cleanup=result["cleanup"],attempt_id=value["attempt_id"])
 
 
+def select_m3_profile(value, cell, readiness_trace, original_path, output):
+    need(healthy_profile(value), "M3_PHASE_PROFILE_REQUIRED")
+    trace = read(readiness_trace,128*1024**2)
+    measured = [row for row in trace["observations"] if row["sample"] == "measured"]
+    need(len(measured) == 10 and all(timely(row) for row in measured), "READINESS_NOT_COMPLETE")
+    services = []
+    for row in measured:
+        admitted, finished = row.get("offsets_ns", {}).get("bounded_worker_admitted"), row.get("finished_ns")
+        need(type(admitted) is int and type(finished) is int and 0 <= admitted <= finished,
+             "READINESS_SERVICE_OBSERVATION_MISSING")
+        services.append(finished-admitted)
+    maximum = max(services)
+    original = maximum*75 <= 300*10**9
+    interval = 250 if original else max(250,(maximum*3+4*10**6-1)//(4*10**6))
+    need(interval <= 30000, "READINESS_CAPACITY_REQUIRES_COMPONENT_REPAIR")
+    selected = dict(cell,arrival_interval_ms=interval,offered_interval_ms=100*interval)
+    selected_path = output / "concurrent-plan.selected.json"
+    atomic(selected_path,concurrent_plan(selected,original_path.parent/"reference-plan.json",value))
+    receipt = dict(schema="cec-llwr-m3-prospective-phase-selection-v1",status="SELECTED_BEFORE_M3",
+        measurement_profile=HEALTHY_PROFILE,policy=value["m3_phase_selection"],
+        readiness_trace=dict(path=str(readiness_trace),sha256=digest(readiness_trace)),
+        original_concurrent_plan=dict(path=str(original_path),sha256=digest(original_path)),
+        selected_concurrent_plan=dict(path=str(selected_path),sha256=digest(selected_path)),
+        admission_to_spendability_samples=10,maximum_service_ns=maximum,
+        arrival_interval_ms=interval,offered_interval_ms=100*interval,action_seconds=300,drain_seconds=600,
+        amended=not original,source_binding_sha256=hashlib.sha256(encoded(value["source_binding"])).hexdigest(),
+        comparison="ORIGINAL_PACING" if original else "AMENDED_CANDIDATE_ONLY_NONCOMPARABLE_WITH_ORIGINAL_B0",
+        clock_scope="READINESS bounded_worker_admitted to durable recipient spendability; queue and all inclusive spans retained separately")
+    atomic(output / "phase-selection.json",receipt)
+    return selected,selected_path,receipt
+
+
+class ScopedSamples:
+    """Passive controller-subtree samples; no worker CPU attribution or peak claim."""
+    def __init__(self, run):
+        self.run = run
+        self.origin = time.monotonic_ns()
+        self.stopped = threading.Event()
+        self.samples, self.cpu = [], {}
+        self.thread = threading.Thread(target=self._loop,name="llwr-resource-samples",daemon=True)
+
+    def sample(self):
+        pending, seen, rss, complete = [os.getpid()], set(), 0, True
+        clock = os.sysconf("SC_CLK_TCK")
+        pages = os.sysconf("SC_PAGE_SIZE")
+        while pending:
+            pid = pending.pop()
+            if pid in seen:
+                continue
+            seen.add(pid)
+            try:
+                fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ",1)[1].split()
+                ticks, started = int(fields[11])+int(fields[12]),int(fields[19])
+                rss += max(0,int(fields[21]))*pages
+                key = (pid,started)
+                first,previous = self.cpu.setdefault(key,(ticks,ticks))
+                self.cpu[key] = (first,max(previous,ticks))
+                pending.extend(map(int,Path(f"/proc/{pid}/task/{pid}/children").read_text().split()))
+            except FileNotFoundError:
+                continue  # Process ended between passive samples.
+            except (OSError,ValueError,IndexError):
+                complete = False
+        memory = {}
+        try:
+            memory = {line.split(":",1)[0]:int(line.split()[1])*1024 for line in Path("/proc/meminfo").read_text().splitlines()
+                      if line.startswith(("MemAvailable:","SwapFree:"))}
+        except (OSError,ValueError):
+            pass
+        space = os.statvfs(self.run.path)
+        row = dict(controller_offset_ns=time.monotonic_ns()-self.origin,
+            sampled_processes=len(seen),sampled_rss_sum_bytes=rss if complete else None,
+            proc_visibility_complete=complete,cpu_observed_delta_seconds=sum(last-first for first,last in self.cpu.values())/clock,
+            host_mem_available_bytes=memory.get("MemAvailable"),host_swap_free_bytes=memory.get("SwapFree"),
+            filesystem_available_bytes=space.f_bavail*space.f_frsize,
+            backlog=None,backlog_reason="Queue/admission events retained in cell trace; no live queue authority in passive sampler")
+        self.samples.append(row)
+
+    def _loop(self):
+        while not self.stopped.is_set():
+            try:
+                self.sample()
+            except BaseException:
+                self.samples.append(dict(controller_offset_ns=time.monotonic_ns()-self.origin,
+                                         sample_missing_reason="PASSIVE_RESOURCE_SAMPLE_UNAVAILABLE"))
+            self.stopped.wait(2)
+
+    def start(self):
+        self.thread.start()
+
+    def close(self, output):
+        self.stopped.set()
+        self.thread.join(timeout=3)
+        need(not self.thread.is_alive(), "RESOURCE_SAMPLER_NOT_CLOSED")
+        atomic(output,dict(schema="cec-llwr-scoped-passive-resource-samples-v1",samples=self.samples,
+            clock_scope="controller monotonic origin; controller subtree only",
+            cpu_scope="Observed per-process exclusive utime+stime deltas after first observation; short-lived unsampled work missing",
+            memory_scope="Sampled RSS sum counts shared pages repeatedly; no true peak or physical private-memory claim",
+            storage_scope="Host filesystem available-byte samples; source/runtime allocation growth is not physical I/O"))
+
+
+def profile_controller(value, run, store, auxiliary, args, S):
+    """One prospectively declared healthy episode with absolute phase reserves."""
+    output = Path(value["output_directory"])
+    value = dict(value,_scenario_plan_sha256=digest(args.plan))
+    deadlines = value["deadlines"]
+    origin = time.monotonic()
+    end = getattr(args,"absolute_deadline",None) or origin+deadlines["whole_seconds"]
+    need(math.isfinite(end) and origin < end <= origin+deadlines["whole_seconds"], "HEALTHY_ABSOLUTE_EPISODE_BOUND")
+    workload_end = end-FINAL_VERIFY-FINAL_CENSUS-CLEANUP-FINAL_PUBLICATION
+    verification_end = end-FINAL_CENSUS-CLEANUP-FINAL_PUBLICATION
+    census_end = end-CLEANUP-FINAL_PUBLICATION
+    cleanup_end = end-FINAL_PUBLICATION
+    result = dict(schema="cec-llwr-runtime-healthy-result-v1",arm="B1",status="RUNNING",planned=1122,
+        readiness_payments=10,warmups=6,pilot_payments=0,measurement_profile=HEALTHY_PROFILE,
+        attempt_id=value["attempt_id"],plan_sha256=digest(args.plan),manifest_sha256=run.manifest_hash,
+        cells=[],cleanup="PENDING",commands=[],absolute_deadline_monotonic=end)
+    atomic(run.path / "LLWR-B1-HEALTHY-PHASE.json",dict(attempt_id=value["attempt_id"],plan_sha256=digest(args.plan),phase="MEASUREMENT_STARTED"))
+    atomic(output / "result.json",result)
+    images = output / "bin"
+    images.mkdir(mode=0o700)
+    pin = auxiliary["roles"][ROLE]
+    executable = images / ROLE
+    store.materialize(pin["sha256"],executable,pin["bytes"])
+    owner = None
+    sampler = ScopedSamples(run)
+    saved = {sig:signal.getsignal(sig) for sig in (signal.SIGALRM,signal.SIGTERM,signal.SIGINT)}
+    def interrupted(_number,_frame):
+        raise Refused("HEALTHY_ABSOLUTE_PHASE_DEADLINE")
+    def arm(deadline):
+        need(time.monotonic() < deadline, "HEALTHY_ABSOLUTE_PHASE_DEADLINE")
+        signal.setitimer(signal.ITIMER_REAL,deadline-time.monotonic())
+    for sig in saved:
+        signal.signal(sig,interrupted)
+    failed = False
+    try:
+        arm(min(origin+450,workload_end))
+        owner = S.Owner()
+        sampler.start()
+        result["timer_readbacks"] = load("scripts/cec-nsr.py","llwr_profile_timers").check_timers(run,b.RESOURCES)
+        run.start()
+        result["native_started"] = True
+        result["startup_elapsed_ns"] = int((time.monotonic()-origin)*1e9)
+        for original_cell in cells(value):
+            arm(workload_end)
+            cell = original_cell
+            directory = output / cell["id"]
+            plans = directory / "plans"
+            reference = plans / "reference-plan.json"
+            concurrent = plans / "concurrent-plan.json" if cell["cell"] in ("READINESS","M3","M4") else None
+            if cell["cell"] == "M3":
+                cell,concurrent,selection = select_m3_profile(value,cell,output / "READINESS/plans/trace/trace.json",concurrent,plans)
+                result["m3_phase_selection"] = selection
+                atomic(output / "result.json",result,replace=True)
+            status = run.status()
+            need(status["ready"], "NATIVE_NETWORK_NOT_READY")
+            socket_root = Path(value["socket_root"]) / cell["id"]
+            socket_root.mkdir(mode=0o700)
+            logs = directory / "logs"
+            logs.mkdir(mode=0o700)
+            argv = [str(executable),"--cell",cell["cell"],"--plan",str(reference),"--socket-root",str(socket_root)]
+            if concurrent is not None:
+                argv += ["--concurrent-plan",str(concurrent)]
+            seconds = ((deadlines["preparation_seconds"] if cell["cell"] == "M4" else 7200)
+                       +300+cell.get("offered_interval_ms",0)/1000+600+120 if concurrent else
+                       cell.get("serial_completion_seconds",len(cell["actions"])*300)+600+120)
+            driver_end = min(time.monotonic()+seconds,workload_end-35)
+            code = isolated_command(S,argv,logs,"driver",driver_end,workload_end,result["commands"],allow_failure=True)
+            trace_path = plans / "trace/trace.json"
+            trace = read(trace_path,128*1024**2)
+            rows = validate_trace(cell,trace,digest(reference),digest(concurrent) if concurrent else None,run.manifest_hash,digest(executable))
+            atomic(directory / "private-observations.json",rows)
+            measured = sum(a["sample"] == "measured" for a in cell["actions"])
+            summary = dict(id=cell["id"],status="PASS" if code == 0 and trace["status"] == "PASS" else "FAIL",
+                measured=population(rows,"measured",measured),warmup=population(rows,"warmup",len(cell["actions"])-measured),
+                included_in_healthy=cell["cell"] != "READINESS",driver_exit_code=code,trace_sha256=digest(trace_path),
+                fixed_offer_ms=cell.get("offered_interval_ms"),fixed_drain_limit_seconds=600,
+                starting_heights=[n["health"]["height"] for n in status["nodes"]],
+                ending_heights=[n["health"]["height"] for n in run.status()["nodes"]])
+            summary["late_and_offer_events"] = event_population(trace_path.parent / "events.jsonl")
+            atomic(directory / "summary.json",summary)
+            result["cells"].append(summary)
+            atomic(output / "result.json",result,replace=True)
+            failed |= summary["status"] != "PASS"
+            need(cell["cell"] != "READINESS" or summary["status"] == "PASS", "READINESS_NOT_COMPLETE")
+            need(trace.get("run_error") is None, "PRODUCER_INFRASTRUCTURE_FAILURE")
+    except BaseException as error:
+        result["status"] = "FAIL"
+        result["failure_code"] = str(error) if isinstance(error,Refused) and SAFE.fullmatch(str(error)) else "HEALTHY_INFRASTRUCTURE_OR_EVIDENCE_FAILURE"
+    finally:
+        signal.setitimer(signal.ITIMER_REAL,0)
+    try:
+        arm(verification_end)
+        retain_unfinished(result,output)
+        logs = output / "final-verification"
+        logs.mkdir(mode=0o700)
+        live = LiveVerification(value,run,S,logs,verification_end)
+        verified = live.verified
+        atomic(output / "signed-replay.json",verified)
+        arm(census_end)
+        result["monetary_census"] = census_files(value,verified,live=live)
+        result["signed_replay"] = {key:verified[key] for key in ("status","validators","height")}
+        result["status"] = "PASS" if "failure_code" not in result and not failed and all(r["status"] == "PASS" for r in result["cells"]) and result["monetary_census"]["unique_effects"] == 1138 else "FAIL"
+    except BaseException as error:
+        result["status"] = "FAIL"
+        result["census_status"] = "NOT_COMPLETED"
+        result["census_failure_code"] = str(error) if isinstance(error,Refused) and SAFE.fullmatch(str(error)) else "HEALTHY_SIGNED_CENSUS_FAILURE"
+    finally:
+        signal.setitimer(signal.ITIMER_REAL,0)
+        errors = []
+        try:
+            arm(cleanup_end-5)
+            common = load("scripts/cec-contention-recovery.py","llwr_profile_native_cleanup")
+            errors.extend(stop_owned(run,common,cleanup_end-5))
+        except BaseException:
+            errors.append("HEALTHY_NATIVE_CLEANUP_FAILED")
+        finally:
+            signal.setitimer(signal.ITIMER_REAL,0)
+            if owner is not None:
+                try:
+                    arm(cleanup_end)
+                    closure = S.cleanup(owner,None,cleanup_end)
+                    result["controller_cleanup"] = closure
+                    errors.extend(closure["errors"])
+                    need(closure["remaining_owned"] == 0 and closure["census_complete"] is True,
+                         "HEALTHY_CONTROLLER_CLEANUP_UNKNOWN")
+                except BaseException:
+                    errors.append("HEALTHY_CONTROLLER_CLEANUP_FAILED")
+                finally:
+                    try:
+                        owner.close()
+                    except BaseException:
+                        errors.append("HEALTHY_CONTROLLER_CLOSE_FAILED")
+                    finally:
+                        signal.setitimer(signal.ITIMER_REAL,0)
+            if sampler.thread.ident is not None:
+                try:
+                    sampler.close(output / "resource-samples.json")
+                except BaseException:
+                    errors.append("HEALTHY_RESOURCE_SAMPLER_CLOSURE_FAILED")
+        result["cleanup_details"] = errors
+        result["cleanup"] = "STOPPED_REAPED" if not errors else "FAILED"
+        if errors:
+            result["status"] = "FAIL"
+        try:
+            arm(end)
+            retain_unfinished(result,output)
+            atomic(output / "result.json",result,replace=True)
+            atomic(output / "raw-evidence-sha256.json",k.raw_evidence_hashes(output))
+            result["raw_evidence_index_sha256"] = digest(output / "raw-evidence-sha256.json")
+            atomic(output / "result.json",result,replace=True)
+            atomic(output / "aggregate.json",export_result(result))
+        finally:
+            signal.setitimer(signal.ITIMER_REAL,0)
+            for sig,handler in saved.items():
+                signal.signal(sig,handler)
+    return dict(status=result["status"],planned=1122,cleanup=result["cleanup"],attempt_id=value["attempt_id"])
+
+
 def export_result(result):
     """Construct the public allowlist; never recursively copy private trace data."""
     safe_cells = []
@@ -990,7 +1462,7 @@ def export_result(result):
                 "timely_spendable","late_spendable","timely_elapsed_ns","stage_intervals","unavailable_work_counters","unavailable_work_reason")}
         safe_cells.append(safe)
     output = dict(schema="cec-llwr-runtime-healthy-aggregate-v1",arm="B1",status=result["status"],planned=1122,
-        warmups=5,pilot_payments=2,cleanup=result["cleanup"],cells=safe_cells,
+        warmups=result.get("warmups",5),pilot_payments=result.get("pilot_payments",2),cleanup=result["cleanup"],cells=safe_cells,
         timing_policy="Late/native census never promotes timely completion; source stage clocks retained as bounds")
     if "monetary_census" in result:
         output["monetary_census"] = {key:result["monetary_census"][key] for key in
@@ -1000,12 +1472,21 @@ def export_result(result):
         if "signed_header_interval_ns" in result["monetary_census"]:
             output["monetary_census"]["signed_header_interval_ns"] = result["monetary_census"]["signed_header_interval_ns"]
     if "signed_replay" in result: output["signed_replay"] = result["signed_replay"]
+    if healthy_profile(result):
+        output.update(measurement_profile=HEALTHY_PROFILE,readiness_payments=10)
+        selection = result.get("m3_phase_selection")
+        if selection:
+            output["m3_phase_selection"] = {key:selection[key] for key in ("policy","admission_to_spendability_samples",
+                "maximum_service_ns","arrival_interval_ms","offered_interval_ms","action_seconds","drain_seconds",
+                "amended","comparison","clock_scope")}
     if "failure_code" in result: output["failure_code"] = result["failure_code"] if SAFE.fullmatch(result["failure_code"]) else "SAFE_UNCLASSIFIED_FAILURE"
     return output
 
 
 def execute(args):
     value, _, _, _, run = preflight(args,initialized=True,prepared=True)
+    if healthy_profile(value):
+        return execute_profile(args,value,run)
     common = load("scripts/cec-contention-recovery.py","llwr_healthy_outer")
     need(ctypes.CDLL(None,use_errno=True).prctl(36,1,0,0,0) == 0,"OUTER_SUBREAPER_REQUIRED")
     need(not k.owned_descendants(),"OUTER_NO_PREEXISTING_CHILDREN")
@@ -1064,6 +1545,38 @@ def execute(args):
     return {key:receipt[key] for key in ("status","cleanup","attempt_id")}
 
 
+def execute_profile(args, value, run):
+    """Maintained root supervision; no renewed whole timer or second debit."""
+    invoked = run.path / "evidence" / (value["attempt_id"] + "-healthy-invoked.json")
+    atomic(invoked,dict(schema="cec-llwr-b1-measurement-invoked-v1",attempt_id=value["attempt_id"],
+        plan_sha256=digest(args.plan),started_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()),
+        fresh_budget_precharged=True,additional_initializer_count=0,authorization_id=HEALTHY_PROFILE))
+    parent = Path("/proc/self/ns/net").stat()
+    origin = time.monotonic()
+    final = origin+value["deadlines"]["whole_seconds"]
+    deadline = final-CLEANUP-FINAL_PUBLICATION
+    argv = ["/usr/bin/unshare","--user","--map-current-user","--keep-caps","--net",sys.executable,"-B",
+        str(Path(__file__).resolve()),"_inner","--plan",str(args.plan.absolute()),
+        "--attempt-ledger",str(args.attempt_ledger.absolute()),"--descriptor-preflight",str(args.descriptor_preflight.absolute()),
+        "--parent-netns",f"{parent.st_dev}:{parent.st_ino}","--absolute-deadline",str(deadline)]
+    logs = run.path / "evidence" / (value["attempt_id"] + "-healthy-supervisor")
+    logs.mkdir(mode=0o700)
+    S = load("scripts/cec-llwr-owned-supervisor.py","llwr_healthy_root_supervisor")
+    receipt = S.supervise(argv,runtime_environment(),ROOT,logs,deadline-origin,CLEANUP,
+        publication_seconds=FINAL_PUBLICATION,whole_deadline=deadline,final_deadline=final)
+    safe = {key:receipt.get(key) for key in ("failure","primary_failure","cleanup_failure","finalization_failure",
+        "exit_code","elapsed_seconds","cleanup","resources_closed","whole_deadline_monotonic",
+        "cleanup_deadline_monotonic","publication_deadline_monotonic")}
+    safe.update(schema="cec-llwr-b1-healthy-supervisor-v1",attempt_id=value["attempt_id"],
+        plan_sha256=digest(args.plan),measurement_profile=HEALTHY_PROFILE)
+    atomic(logs / "receipt.json",safe)
+    path = Path(value["output_directory"]) / "result.json"
+    result = read(path) if path.exists() else {}
+    clean = receipt["resources_closed"] is True and receipt["cleanup"]["remaining_owned"] == 0 and receipt["cleanup"]["census_complete"] is True
+    passed = receipt["failure"] is None and receipt["exit_code"] == 0 and clean and result.get("status") == "PASS" and result.get("cleanup") == "STOPPED_REAPED"
+    return dict(status="PASS" if passed else "FAIL",cleanup="VERIFIED_STOPPED_REAPED" if clean else "FAILED",attempt_id=value["attempt_id"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command",required=True)
@@ -1072,12 +1585,17 @@ def main():
         item.add_argument("--"+name,type=Path,required=True)
     for name in ("runtime-build","auxiliary-build","attempt-id"):
         item.add_argument("--"+name,required=True)
+    item.add_argument("--measurement-profile",choices=(HEALTHY_PROFILE,))
+    item.add_argument("--authorization-grant",type=Path)
+    item.add_argument("--allowance-reference",type=Path)
     for command in ("preflight","prepare","execute","_inner"):
         item = sub.add_parser(command)
         for name in ("plan","attempt-ledger","descriptor-preflight"):
             item.add_argument("--"+name,type=Path,required=True)
         if command == "preflight": item.add_argument("--prepared",action="store_true")
-        if command == "_inner": item.add_argument("--parent-netns",required=True)
+        if command == "_inner":
+            item.add_argument("--parent-netns",required=True)
+            item.add_argument("--absolute-deadline",type=float)
     item = sub.add_parser("_census")
     item.add_argument("--plan",type=Path,required=True);item.add_argument("--verified",type=Path,required=True)
     args = parser.parse_args();os.umask(0o077)

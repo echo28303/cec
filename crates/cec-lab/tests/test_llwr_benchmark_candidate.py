@@ -1,12 +1,18 @@
 """Focused controller/data tests only; no native or wallet initialization."""
 import copy
+import base64
 import importlib.machinery
 import importlib.util
 import json
 import os
 from pathlib import Path
 import signal
+import subprocess
+import sys
 import tempfile
+import shutil
+import types
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -19,6 +25,253 @@ loader.exec_module(c)
 
 
 class CandidateTests(unittest.TestCase):
+    def test_modern_declaration_reports_actual_whole_and_prospective_m3(self):
+        with tempfile.TemporaryDirectory(prefix="hm-",dir=ROOT/".local") as directory:
+            base=Path(directory);base.chmod(0o700)
+            authorization=base/"authorization.json";c.atomic(authorization,{"scope":"DECLARATION_METADATA_COMPONENT_ONLY"})
+            reference=base/"reference.json";c.atomic(reference,{"scope":"DECLARATION_METADATA_COMPONENT_ONLY"})
+            args=SimpleNamespace(run_dir=base/"run",output_dir=base/"run/evidence/llwr-runtime-healthy",socket_root=base/"s",
+                attempt_id="B1-N9-04",runtime_build="1"*64,auxiliary_build="2"*64,measurement_profile=c.HEALTHY_PROFILE,
+                authorization_grant=authorization,allowance_reference=reference)
+            value=c.declaration(args)
+            self.assertEqual(value["deadlines"]["whole_seconds"],28800)
+            self.assertIn("Whole 28800-second cap",value["limitations"][0])
+            self.assertIn("M3 pacing is selected prospectively",value["limitations"][0])
+            self.assertIn("M4's 250-second offer",value["limitations"][0])
+            self.assertFalse(args.run_dir.exists())
+
+    def test_execute_profile_child_deadline_is_parent_workload_cutoff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base=Path(directory);base.chmod(0o700)
+            run=SimpleNamespace(path=base/"run")
+            evidence=run.path/"evidence";evidence.mkdir(parents=True,mode=0o700)
+            output=evidence/"component-output";output.mkdir(mode=0o700)
+            plan=base/"plan.json";c.atomic(plan,{"scope":"DEADLINE_INTERFACE_COMPONENT_ONLY"})
+            c.atomic(output/"result.json",dict(status="FAIL",cleanup="STOPPED_REAPED"))
+            value=dict(attempt_id="COMPONENT-DEADLINE-ONLY",output_directory=str(output),
+                       deadlines=dict(whole_seconds=28800))
+            args=SimpleNamespace(plan=plan,attempt_ledger=base/"ledger.json",descriptor_preflight=base/"descriptor.json")
+            calls=[]
+            class Supervisor:
+                def supervise(self,argv,env,cwd,logs,seconds,cleanup_seconds,**kwargs):
+                    calls.append(dict(argv=list(argv),seconds=seconds,cleanup_seconds=cleanup_seconds,**kwargs))
+                    # This test only captures the real launcher interface. It
+                    # deliberately returns failure and never executes a child.
+                    return dict(failure=None,exit_code=1,resources_closed=True,
+                                cleanup=dict(remaining_owned=0,census_complete=True))
+            with patch.object(c,"load",return_value=Supervisor()):
+                result=c.execute_profile(args,value,run)
+            self.assertEqual(result["status"],"FAIL")
+            self.assertEqual(len(calls),1)
+            call=calls[0]
+            child_end=float(call["argv"][call["argv"].index("--absolute-deadline")+1])
+            self.assertEqual(child_end,call["whole_deadline"])
+            self.assertLessEqual(child_end,call["whole_deadline"])
+            self.assertEqual(call["final_deadline"]-child_end,c.CLEANUP+c.FINAL_PUBLICATION)
+            self.assertEqual(call["seconds"],28800-c.CLEANUP-c.FINAL_PUBLICATION)
+            self.assertEqual(call["cleanup_seconds"],c.CLEANUP)
+            self.assertEqual(call["publication_seconds"],c.FINAL_PUBLICATION)
+            self.assertIn("_inner",call["argv"])
+
+    def test_live_verification_actual_run_context_nine_replays_and_changed_pin_refusal(self):
+        fixture_plan = os.environ.get("CEC_LLWR_PREFIX_TEST_PLAN")
+        if not fixture_plan:
+            self.skipTest("Explicit tiny signed public fixture plan required")
+        plan = c.read(fixture_plan)
+        fixture_run, corpus = Path(plan["run_directory"]),Path(plan["fixture_directory"])/"nine"
+        S = c.load("scripts/cec-llwr-owned-supervisor.py","healthy_live_replay_component_supervisor")
+        lab = c.load("scripts/cec-lab","healthy_live_replay_component_lab")
+        area = ROOT / ".local/llwr-v1.0-20261005/healthy-live-verification-component-20261008-01"
+        area.mkdir(mode=0o700,exist_ok=True)
+        base = Path(tempfile.mkdtemp(prefix="actual-run-context-",dir=area))
+        base.chmod(0o700)
+        runpath = base/"run";runpath.mkdir(mode=0o700)
+        for name in ("RUN-SENTINEL.json","engine-genesis.json","generated-public.json","network-descriptor.json","app-state.json"):
+            shutil.copyfile(fixture_run/name,runpath/name);(runpath/name).chmod(0o600)
+        sentinel=c.read(runpath/"RUN-SENTINEL.json")
+        sentinel["canonical_path"]=str(runpath)
+        c.atomic(runpath/"RUN-SENTINEL.json",sentinel,replace=True)
+        shutil.copytree(fixture_run/"profile",runpath/"profile")
+        (runpath/"evidence").mkdir(mode=0o700)
+        (runpath/"bin").mkdir(mode=0o700)
+        helper = c.read(fixture_run/"manifest.json")["binaries"]["helper"]
+        artifacts = c.load("scripts/cec_artifacts.py","healthy_live_replay_component_artifacts")
+        store = artifacts.Store(ROOT/".local/artifact-store")
+        roles = {}
+        for role,pin,filename in (("generator",plan["generator"],"generator"),("helper",helper,"cec-engine-observer")):
+            image = store.verify(pin["sha256"])
+            store.materialize(pin["sha256"],runpath/"bin"/filename,image.stat().st_size)
+            roles[role] = dict(sha256=pin["sha256"],bytes=image.stat().st_size,file="bin/"+filename)
+        manifest = c.read(fixture_run/"manifest.json")
+        manifest.update(run_id=sentinel["run_id"],canonical_path=str(runpath),sentinel_sha256=c.digest(runpath/"RUN-SENTINEL.json"),
+                        resources=dict(c.b.RESOURCES),binaries=roles)
+        for i,row in enumerate(manifest["validators"]):
+            row["api_address"] = f"127.0.0.1:{20000+i}"
+        c.atomic(runpath/"manifest.json",manifest)
+        (runpath/"operation.lock").touch(mode=0o600)
+        # PUBLIC_DATA component seam: create the real Run type with only saved
+        # fixture metadata. No initializer, signer, wallet or daemon is present.
+        run = object.__new__(lab.Run)
+        run.path,run.manifest,run.manifest_hash,run._context = runpath,manifest,c.digest(runpath/"manifest.json"),None
+        def public_status(self):
+            return dict(ready=True,nodes=[dict(health=dict(height=3)) for _ in range(9)])
+        run.status = types.MethodType(public_status,run)
+        logs=base/"bootstrap";logs.mkdir(mode=0o700)
+        summaries={}
+        for height in (1,2,3):
+            now=time.monotonic()
+            summaries[height]=c.isolated_command(S,[str(runpath/"bin/generator"),"__replay",str(runpath),str(corpus),str(height)],
+                logs,f"height-{height}",now+20,now+25,[],parse_json=True)
+        def checkpoint(address,body,timeout=5):
+            self.assertIn(address,{row["api_address"] for row in manifest["validators"]})
+            self.assertEqual(body["operation"],"get_checkpoint")
+            height=body["height"]
+            return dict(height=height,block_json_b64=base64.b64encode((corpus/f"block-{height}.json").read_bytes()).decode(),
+                commit_json_b64=base64.b64encode((corpus/f"commit-{height}.json").read_bytes()).decode(),
+                replay=dict(summaries[height],engine_block_hash_hex=summaries[height]["native_tip_hex"]))
+        runtime = dict(roles={name:{key:row[key] for key in ("sha256","bytes")} for name,row in roles.items()})
+        value=dict(runtime_build="a"*64,network_plan_sha256="b"*64,_scenario_plan_sha256="c"*64)
+        output=runpath/"evidence/component-output";output.mkdir(mode=0o700)
+        replay_logs=base/"actual-nine";replay_logs.mkdir(mode=0o700)
+        with patch.object(c,"runtime_for_replay",return_value=runtime),patch.object(lab,"request",side_effect=checkpoint):
+            live = c.LiveVerification(value,run,S,replay_logs,time.monotonic()+90)
+            self.assertEqual(len(live.calls),9)
+            self.assertTrue(all(row["exit_code"]==0 and row["cleanup"]["remaining_owned"]==0 for row in live.calls))
+            self.assertEqual(live.verified["validators"],9)
+            c.atomic(output/"prepared.json",dict(plan_sha256="c"*64,manifest_sha256=run.manifest_hash))
+            c.atomic(output/"signed-replay.json",live.verified)
+            before=len(live.calls)
+            live.close(value,live.verified,output)
+            self.assertEqual(len(live.calls),before)
+            changed=runpath/live.verified["evidence"]/"v008/commit-3.json"
+            changed.write_bytes(changed.read_bytes()+b" ")
+            with self.assertRaisesRegex(c.Refused,"LIVE_REPLAY_REUSE_CHANGED_INPUT"):
+                live.close(value,live.verified,output)
+        c.atomic(base/"component-result.json",dict(status="PASS_COMPONENT_ONLY",real_run_context=True,
+            actual_bootstrap_replays=3,actual_nine_node_replays=9,reuse_extra_replays=0,changed_input_refused=True,
+            native_fresh=0,native_retained=0,public_fixture_plan_sha256=c.digest(fixture_plan),
+            generator_sha256=roles["generator"]["sha256"],helper_sha256=roles["helper"]["sha256"]))
+
+    def test_opt_in_profile_keeps_original_and_orders_healthy_cells(self):
+        modern = c.shape(c.HEALTHY_PROFILE)
+        self.assertEqual((modern["measured"],modern["readiness_payments"],modern["warmups"],modern["pilot_payments"],modern["expected_full_effects"]),
+                         (1122,10,6,0,1138))
+        self.assertEqual(modern["funded_atomic"],113524)
+        self.assertEqual([row["cell"] for row in c.cells(c.HEALTHY_PROFILE)],
+                         ["READINESS","M1","M1","M1","M2","M5","M3","M4"])
+        self.assertFalse(any(w["name"].startswith("pilot-") for w in modern["network_plan"]["wallets"]))
+        self.assertEqual(c.shape()["expected_full_effects"],1129)
+        with self.assertRaisesRegex(c.Refused,"UNKNOWN_HEALTHY_MEASUREMENT_PROFILE"):
+            c.shape("wrong-profile")
+
+    def test_prospective_m3_selection_preserves_original_and_uses_service_clock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            cell = next(row for row in c.cells(c.HEALTHY_PROFILE) if row["cell"] == "M3")
+            value = dict(measurement_profile=c.HEALTHY_PROFILE,source_binding={"scope":"COMPONENT_ONLY"},**c.shape(c.HEALTHY_PROFILE))
+            original = base / "concurrent-plan.json"
+            c.atomic(original,c.concurrent_plan(cell,base / "reference-plan.json",value))
+            initial = c.digest(original)
+            rows = []
+            for i in range(10):
+                row = self.success(f"{i+1:064x}")
+                row.update(sample="measured",started_ns=0,finished_ns=(i+1)*10**9+10**10,deadline_ns=300*10**9,
+                           offsets_ns={"bounded_worker_admitted":(i+1)*10**9})
+                rows.append(row)
+            trace = base / "readiness.json"
+            c.atomic(trace,dict(observations=rows))
+            selected,path,receipt = c.select_m3_profile(value,cell,trace,original,base)
+            self.assertEqual(selected["arrival_interval_ms"],7500)
+            self.assertEqual(selected["offered_interval_ms"],750000)
+            self.assertTrue(receipt["amended"])
+            self.assertEqual(c.digest(original),initial)
+            self.assertEqual(c.read(path)["measurement_profile"],c.HEALTHY_PROFILE)
+            self.assertEqual(receipt["maximum_service_ns"],10**10)
+            self.assertEqual(c.read(path)["drain_seconds"],600)
+
+    def test_m3_unknown_service_and_out_of_capacity_refuse_before_plan_publication(self):
+        for latency,missing in ((50*10**9,False),(10**9,True)):
+            with tempfile.TemporaryDirectory() as directory:
+                base=Path(directory)
+                cell=next(row for row in c.cells(c.HEALTHY_PROFILE) if row["cell"] == "M3")
+                value=dict(measurement_profile=c.HEALTHY_PROFILE,source_binding={},**c.shape(c.HEALTHY_PROFILE))
+                row=self.success("1"*64)
+                row.update(sample="measured",finished_ns=latency,deadline_ns=300*10**9,offsets_ns={} if missing else {"bounded_worker_admitted":0})
+                trace=base/"readiness.json";c.atomic(trace,dict(observations=[row]*10))
+                with self.assertRaises(c.Refused):
+                    c.select_m3_profile(value,cell,trace,base/"original.json",base)
+                self.assertFalse((base/"concurrent-plan.selected.json").exists())
+
+    def test_profile_preparation_plans_match_real_actor_schema(self):
+        actor=os.environ.get("CEC_LLWR_PLAN_VALIDATION_ACTOR")
+        if not actor:
+            self.skipTest("Actual actor path not supplied; no schema qualification claim")
+        before=c.digest(actor)
+        with tempfile.TemporaryDirectory() as directory:
+            base=Path(directory);base.chmod(0o700)
+            run=SimpleNamespace(path=base/"run",manifest={"run_id":"1"*32},manifest_hash="2"*64)
+            output=base/"evidence";output.mkdir(mode=0o700)
+            value=dict(measurement_profile=c.HEALTHY_PROFILE,**c.shape(c.HEALTHY_PROFILE))
+            c.prepare_all(value,run,output,lambda _:"synthetic_component_address")
+            for cell in c.cells(value):
+                plans=output/cell["id"]/"plans"
+                argv=[actor,"--validate-plan","--cell",cell["cell"],"--plan",str(plans/"reference-plan.json"),"--socket-root",str(base/"socket")]
+                if cell["cell"] in ("READINESS","M3","M4"):
+                    argv += ["--concurrent-plan",str(plans/"concurrent-plan.json")]
+                result=subprocess.run(argv,stdin=subprocess.DEVNULL,capture_output=True,timeout=30)
+                self.assertEqual(result.returncode,0,(cell["cell"],result.stderr.decode()))
+                self.assertIn(b"LLWR_RUNTIME_HEALTHY_PLAN_VALIDATED_NO_EXECUTION",result.stdout)
+            m3=next(row for row in c.cells(value) if row["cell"] == "M3")
+            selected=dict(m3,arrival_interval_ms=7500,offered_interval_ms=750000)
+            plans=output/"M3/plans"
+            path=plans/"concurrent-plan.selected.json"
+            c.atomic(path,c.concurrent_plan(selected,plans/"reference-plan.json",value))
+            result=subprocess.run([actor,"--validate-plan","--cell","M3","--plan",str(plans/"reference-plan.json"),
+                "--socket-root",str(base/"socket"),"--concurrent-plan",str(path)],stdin=subprocess.DEVNULL,capture_output=True,timeout=30)
+            self.assertEqual(result.returncode,0,result.stderr.decode())
+            changed=c.read(path);changed["offered_interval_ms"]+=1
+            wrong=plans/"wrong-selected.json";c.atomic(wrong,changed)
+            result=subprocess.run([actor,"--validate-plan","--cell","M3","--plan",str(plans/"reference-plan.json"),
+                "--socket-root",str(base/"socket"),"--concurrent-plan",str(wrong)],stdin=subprocess.DEVNULL,capture_output=True,timeout=30)
+            self.assertNotEqual(result.returncode,0)
+        self.assertEqual(c.digest(actor),before)
+
+    def test_actual_profile_supervisor_preserves_parent_service_and_armed_timer(self):
+        script = r'''
+import importlib.machinery,importlib.util,json,os,signal,subprocess,sys,tempfile,time
+from pathlib import Path
+root=Path(sys.argv[1])
+loader=importlib.machinery.SourceFileLoader('profile_composition',str(root/'scripts/cec-llwr-benchmark-candidate.py'))
+spec=importlib.util.spec_from_loader(loader.name,loader);c=importlib.util.module_from_spec(spec);sys.modules[loader.name]=c;loader.exec_module(c)
+S=c.load('scripts/cec-llwr-owned-supervisor.py','profile_composition_supervisor')
+owner=S.Owner();service=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);owner.acquire(service.pid)
+previous=signal.signal(signal.SIGALRM,lambda *_:(_ for _ in ()).throw(AssertionError('UNEXPECTED_TIMER_EXPIRY')))
+signal.setitimer(signal.ITIMER_REAL,20)
+try:
+ with tempfile.TemporaryDirectory() as directory:
+  logs=Path(directory);logs.chmod(0o700);records=[];now=time.monotonic()
+  result=c.isolated_command(S,[sys.executable,'-c','print("{\\"component\\":true}")'],logs,'actor',now+4,now+8,records,parse_json=True)
+  assert result=={'component':True}
+  assert service.poll() is None and 0<signal.getitimer(signal.ITIMER_REAL)[0]<20
+  now=time.monotonic()
+  result=c.isolated_command(S,[sys.executable,'-c','import sys;sys.exit(7)'],logs,'failure',now+4,now+8,records,allow_failure=True)
+  assert result==7 and service.poll() is None
+  now=time.monotonic()
+  try:c.isolated_command(S,[sys.executable,'-c','import time;time.sleep(60)'],logs,'timeout',now+.5,now+4,records)
+  except c.Refused as error:assert str(error)=='HEALTHY_COMMAND_FAILED'
+  else:raise AssertionError('TIMEOUT_NOT_REFUSED')
+  assert service.poll() is None and signal.getitimer(signal.ITIMER_REAL)[0]>0
+finally:
+ signal.setitimer(signal.ITIMER_REAL,0);signal.signal(signal.SIGALRM,previous)
+ result=S.cleanup(owner,service,time.monotonic()+5);owner.close()
+ assert result['remaining_owned']==0 and result['census_complete'] is True
+ assert not S.direct_children(os.getpid())
+print('PASS_COMPONENT_ONLY_REAL_TIMER_PARENT_SERVICE_SUPERVISION')
+'''
+        result=subprocess.run([sys.executable,"-B","-c",script,str(ROOT)],stdin=subprocess.DEVNULL,capture_output=True,timeout=40)
+        self.assertEqual(result.returncode,0,result.stderr.decode())
+        self.assertIn(b"PASS_COMPONENT_ONLY_REAL_TIMER_PARENT_SERVICE_SUPERVISION",result.stdout)
+
     def test_exact_population_funding_and_ordinary_envelopes(self):
         value = c.shape()
         self.assertEqual((value['measured'],value['warmups'],value['pilot_payments'],value['expected_full_effects']), (1122,5,2,1129))
