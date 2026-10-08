@@ -203,6 +203,105 @@ impl Default for Budget {
     }
 }
 
+/// Fixed per-handle observations of existing operations. Wall intervals are
+/// inclusive; exclusive intervals remove measured nested children. Logical I/O
+/// counters remain in the work snapshot and do not describe device traffic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageStoreSpan {
+    pub calls: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub incomplete: u64,
+    pub wall_ns: u64,
+    pub exclusive_ns: u64,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageStoreObservation {
+    pub encode_validate: PageStoreSpan,
+    pub lookup_read: PageStoreSpan,
+    pub publication_write: PageStoreSpan,
+    pub file_sync: PageStoreSpan,
+    pub directory_sync: PageStoreSpan,
+}
+#[derive(Clone, Copy)]
+enum ObservationStage {
+    EncodeValidate,
+    LookupRead,
+    PublicationWrite,
+    FileSync,
+    DirectorySync,
+}
+impl PageStoreObservation {
+    fn span_mut(&mut self, stage: ObservationStage) -> &mut PageStoreSpan {
+        match stage {
+            ObservationStage::EncodeValidate => &mut self.encode_validate,
+            ObservationStage::LookupRead => &mut self.lookup_read,
+            ObservationStage::PublicationWrite => &mut self.publication_write,
+            ObservationStage::FileSync => &mut self.file_sync,
+            ObservationStage::DirectorySync => &mut self.directory_sync,
+        }
+    }
+    fn exclusive_ns(&self) -> u64 {
+        [
+            self.encode_validate.exclusive_ns,
+            self.lookup_read.exclusive_ns,
+            self.publication_write.exclusive_ns,
+            self.file_sync.exclusive_ns,
+            self.directory_sync.exclusive_ns,
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add)
+    }
+}
+// One fixed aggregate per handle, with no records or timestamps per hash/leaf.
+// A guard records unwound/omitted tails separately from returned failures.
+type Observations = std::sync::Arc<std::sync::Mutex<PageStoreObservation>>;
+struct ObservationGuard {
+    observations: Observations,
+    stage: ObservationStage,
+    started: std::time::Instant,
+    children_before: u64,
+    success: Option<bool>,
+}
+impl ObservationGuard {
+    fn new(observations: &Observations, stage: ObservationStage) -> Self {
+        let children_before = observations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .exclusive_ns();
+        Self {
+            observations: observations.clone(),
+            stage,
+            started: std::time::Instant::now(),
+            children_before,
+            success: None,
+        }
+    }
+}
+impl Drop for ObservationGuard {
+    fn drop(&mut self) {
+        let wall_ns = self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let mut observations = self
+            .observations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let children = observations
+            .exclusive_ns()
+            .saturating_sub(self.children_before);
+        let span = observations.span_mut(self.stage);
+        span.calls = span.calls.saturating_add(1);
+        span.wall_ns = span.wall_ns.saturating_add(wall_ns);
+        span.exclusive_ns = span
+            .exclusive_ns
+            .saturating_add(wall_ns.saturating_sub(children));
+        match self.success {
+            Some(true) => span.successes = span.successes.saturating_add(1),
+            Some(false) => span.failures = span.failures.saturating_add(1),
+            None => span.incomplete = span.incomplete.saturating_add(1),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Work {
     pub object_reads: u64,
@@ -221,6 +320,10 @@ pub struct Work {
     pub cache_encoded_bytes: u64,
     pub maximum_cache_encoded_bytes: u64,
     pub syncs: u64,
+    pub file_sync_attempts: u64,
+    pub file_syncs: u64,
+    pub directory_sync_attempts: u64,
+    pub directory_syncs: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -247,6 +350,7 @@ pub struct PageStore {
     cache: BTreeMap<Id, (Object, usize)>,
     order: VecDeque<Id>,
     work: Work,
+    observations: Option<Observations>,
     turn: Option<(Work, Budget)>,
     #[cfg(test)]
     fault: Option<TestFault>,
@@ -258,6 +362,16 @@ impl PageStore {
         context: Context,
         namespace: &str,
         coverage: Coverage,
+    ) -> Result<Self> {
+        Self::open_observed(directory, store, context, namespace, coverage, false)
+    }
+    pub fn open_observed(
+        directory: &Path,
+        store: Id,
+        context: Context,
+        namespace: &str,
+        coverage: Coverage,
+        observed: bool,
     ) -> Result<Self> {
         #[cfg(not(target_os = "linux"))]
         {
@@ -275,9 +389,19 @@ impl PageStore {
         check_ancestors(&objects)?;
         fs::create_dir_all(&objects).map_err(|_| Error::Io)?;
         let mut work = Work::default();
+        let observations: Option<Observations> = observed.then(Default::default);
         // Make all newly created directory bindings durable before returning.
         for path in objects.ancestors() {
-            sync_directory(path)?;
+            let mut guard = observations
+                .as_ref()
+                .map(|value| ObservationGuard::new(value, ObservationStage::DirectorySync));
+            work.directory_sync_attempts += 1;
+            let result = sync_directory(path);
+            if let Some(guard) = &mut guard {
+                guard.success = Some(result.is_ok());
+            }
+            result?;
+            work.directory_syncs += 1;
             work.syncs += 1;
             if path == existing {
                 break;
@@ -292,6 +416,7 @@ impl PageStore {
             cache: BTreeMap::new(),
             order: VecDeque::new(),
             work,
+            observations,
             turn: None,
             #[cfg(test)]
             fault: None,
@@ -306,6 +431,30 @@ impl PageStore {
             generation: 0,
             index: None,
         }
+    }
+    /// Starts fresh opt-in aggregates for subsequent operations on this handle.
+    pub fn enable_observations(&mut self) {
+        self.observations = Some(Default::default());
+    }
+    pub fn observation(&self) -> Option<PageStoreObservation> {
+        self.observations
+            .as_ref()
+            .map(|value| *value.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+    fn observe<T>(
+        &mut self,
+        stage: ObservationStage,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let mut guard = self
+            .observations
+            .as_ref()
+            .map(|value| ObservationGuard::new(value, stage));
+        let result = operation(self);
+        if let Some(guard) = &mut guard {
+            guard.success = Some(result.is_ok());
+        }
+        result
     }
     pub fn work(&self) -> Work {
         self.work
@@ -640,7 +789,7 @@ impl PageStore {
     fn read(&mut self, reference: &Reference) -> Result<Object> {
         check_reference(reference, self.coverage)?;
         let object = self.load(reference.hash)?;
-        let actual = object_reference(&object, reference.hash, self.coverage)?;
+        let actual = self.reference(&object, reference.hash)?;
         if &actual != reference {
             return Err(Error::Corrupt);
         }
@@ -672,125 +821,131 @@ impl PageStore {
             .max(self.work.cache_encoded_bytes);
     }
     fn load(&mut self, hash: Id) -> Result<Object> {
-        if let Some((object, _)) = self.cache.get(&hash) {
-            self.work.cache_hits += 1;
-            return Ok(object.clone());
-        }
-        self.admission(true, 0)?;
-        let path = self.directory.join(hex(&hash));
-        let before = fs::symlink_metadata(&path).map_err(|_| Error::Io)?;
-        if !before.is_file()
-            || before.file_type().is_symlink()
-            || before.len() > MAX_OBJECT as u64
-            || before.permissions().mode() & 0o222 != 0
-        {
-            return Err(Error::Bounds);
-        }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(NOFOLLOW)
-            .open(&path)
-            .map_err(|_| Error::Io)?;
-        let metadata = file.metadata().map_err(|_| Error::Io)?;
-        if !metadata.is_file()
-            || metadata.len() > MAX_OBJECT as u64
-            || metadata.dev() != before.dev()
-            || metadata.ino() != before.ino()
-            || metadata.permissions().mode() & 0o222 != 0
-        {
-            return Err(Error::Corrupt);
-        }
-        self.work.object_reads += 1;
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        let result = Read::by_ref(&mut file)
-            .take((MAX_OBJECT + 1) as u64)
-            .read_to_end(&mut bytes);
-        self.work.bytes_read += bytes.len() as u64;
-        result.map_err(|_| Error::Io)?;
-        if bytes.len() > MAX_OBJECT || digest(&bytes) != hash {
-            return Err(Error::Corrupt);
-        }
-        let object = decode_object(
-            &bytes,
-            self.store,
-            self.context,
-            &self.namespace,
-            self.coverage,
-        )?;
-        if !matches!(object, Object::Record { .. }) {
-            self.work.pages_decoded += 1;
-        }
-        self.remember(hash, &object, bytes.len());
-        Ok(object)
+        self.observe(ObservationStage::LookupRead, |this| {
+            if let Some((object, _)) = this.cache.get(&hash) {
+                this.work.cache_hits += 1;
+                return Ok(object.clone());
+            }
+            this.admission(true, 0)?;
+            let path = this.directory.join(hex(&hash));
+            let before = fs::symlink_metadata(&path).map_err(|_| Error::Io)?;
+            if !before.is_file()
+                || before.file_type().is_symlink()
+                || before.len() > MAX_OBJECT as u64
+                || before.permissions().mode() & 0o222 != 0
+            {
+                return Err(Error::Bounds);
+            }
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(NOFOLLOW)
+                .open(&path)
+                .map_err(|_| Error::Io)?;
+            let metadata = file.metadata().map_err(|_| Error::Io)?;
+            if !metadata.is_file()
+                || metadata.len() > MAX_OBJECT as u64
+                || metadata.dev() != before.dev()
+                || metadata.ino() != before.ino()
+                || metadata.permissions().mode() & 0o222 != 0
+            {
+                return Err(Error::Corrupt);
+            }
+            this.work.object_reads += 1;
+            let mut bytes = Vec::with_capacity(metadata.len() as usize);
+            let result = Read::by_ref(&mut file)
+                .take((MAX_OBJECT + 1) as u64)
+                .read_to_end(&mut bytes);
+            this.work.bytes_read += bytes.len() as u64;
+            result.map_err(|_| Error::Io)?;
+            let object = this.observe(ObservationStage::EncodeValidate, |this| {
+                if bytes.len() > MAX_OBJECT || digest(&bytes) != hash {
+                    return Err(Error::Corrupt);
+                }
+                decode_object(
+                    &bytes,
+                    this.store,
+                    this.context,
+                    &this.namespace,
+                    this.coverage,
+                )
+            })?;
+            if !matches!(object, Object::Record { .. }) {
+                this.work.pages_decoded += 1;
+            }
+            this.remember(hash, &object, bytes.len());
+            Ok(object)
+        })
     }
     fn write(&mut self, object: Object) -> Result<Id> {
-        let bytes = encode_object(&object, self.store, self.context, &self.namespace);
-        self.work.serialized_bytes += bytes.len() as u64;
-        if bytes.len() > MAX_OBJECT {
-            return Err(Error::Bounds);
-        }
-        let hash = digest(&bytes);
-        let path = self.directory.join(hex(&hash));
-        if path.symlink_metadata().is_ok() {
-            self.verify_existing(hash, &bytes)?;
-            // A prior publication may have failed after its final link. Reuse
-            // cannot acknowledge that object until directory durability retries.
-            self.sync_publication()?;
-            self.work.publication_reuses += 1;
-            return Ok(hash);
-        }
-        self.admission(false, bytes.len())?;
-        let (temporary, mut file) = self.temporary()?;
-        let mut offset = 0;
-        let halfway = (bytes.len() / 2).max(1);
-        while offset < bytes.len() {
-            let end = if offset < halfway {
-                halfway
-            } else {
-                bytes.len()
-            };
-            #[cfg(test)]
-            let end = if matches!(self.fault, Some(TestFault::ShortWrites)) {
-                end.min(offset + 7)
-            } else {
-                end
-            };
-            let size = file.write(&bytes[offset..end]).map_err(|_| Error::Io)?;
-            if size == 0 {
-                return Err(Error::Io);
+        self.observe(ObservationStage::PublicationWrite, |this| {
+            let (bytes, hash) = this.observe(ObservationStage::EncodeValidate, |this| {
+                let bytes = encode_object(&object, this.store, this.context, &this.namespace);
+                this.work.serialized_bytes += bytes.len() as u64;
+                if bytes.len() > MAX_OBJECT {
+                    return Err(Error::Bounds);
+                }
+                let hash = digest(&bytes);
+                Ok((bytes, hash))
+            })?;
+            let path = this.directory.join(hex(&hash));
+            if path.symlink_metadata().is_ok() {
+                this.verify_existing(hash, &bytes)?;
+                // A prior publication may have failed after its final link. Reuse
+                // cannot acknowledge that object until directory durability retries.
+                this.sync_publication()?;
+                this.work.publication_reuses += 1;
+                return Ok(hash);
             }
-            offset += size;
-            self.work.bytes_written += size as u64;
-            if offset == halfway {
-                self.publication_event(PublicationStage::PartialWrite)?;
+            this.admission(false, bytes.len())?;
+            let (temporary, mut file) = this.temporary()?;
+            let mut offset = 0;
+            let halfway = (bytes.len() / 2).max(1);
+            while offset < bytes.len() {
+                let end = if offset < halfway {
+                    halfway
+                } else {
+                    bytes.len()
+                };
+                #[cfg(test)]
+                let end = if matches!(this.fault, Some(TestFault::ShortWrites)) {
+                    end.min(offset + 7)
+                } else {
+                    end
+                };
+                let size = file.write(&bytes[offset..end]).map_err(|_| Error::Io)?;
+                if size == 0 {
+                    return Err(Error::Io);
+                }
+                offset += size;
+                this.work.bytes_written += size as u64;
+                if offset == halfway {
+                    this.publication_event(PublicationStage::PartialWrite)?;
+                }
             }
-        }
-        self.work.object_writes += 1;
-        file.sync_all().map_err(|_| Error::Io)?;
-        self.work.syncs += 1;
-        file.set_permissions(fs::Permissions::from_mode(0o444))
-            .map_err(|_| Error::Io)?;
-        file.sync_all().map_err(|_| Error::Io)?;
-        self.work.syncs += 1;
-        drop(file);
-        sync_directory(&self.directory)?;
-        self.work.syncs += 1;
-        self.publication_event(PublicationStage::TemporaryDurable)?;
-        // Same-filesystem hard linking atomically installs a complete immutable
-        // object and refuses replacement. Failed/successful temporary aliases
-        // remain read-only evidence; no cleanup or history deletion occurs here.
-        match fs::hard_link(&temporary, &path) {
-            Ok(()) => {
-                self.work.objects_published += 1;
+            this.work.object_writes += 1;
+            this.sync_file(&file)?;
+            file.set_permissions(fs::Permissions::from_mode(0o444))
+                .map_err(|_| Error::Io)?;
+            this.sync_file(&file)?;
+            drop(file);
+            this.sync_object_directory()?;
+            this.publication_event(PublicationStage::TemporaryDurable)?;
+            // Same-filesystem hard linking atomically installs a complete immutable
+            // object and refuses replacement. Failed/successful temporary aliases
+            // remain read-only evidence; no cleanup or history deletion occurs here.
+            match fs::hard_link(&temporary, &path) {
+                Ok(()) => {
+                    this.work.objects_published += 1;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return Err(Error::Io),
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => return Err(Error::Io),
-        }
-        self.publication_event(PublicationStage::Published)?;
-        self.verify_existing(hash, &bytes)?;
-        self.sync_publication()?;
-        self.remember(hash, &object, bytes.len());
-        Ok(hash)
+            this.publication_event(PublicationStage::Published)?;
+            this.verify_existing(hash, &bytes)?;
+            this.sync_publication()?;
+            this.remember(hash, &object, bytes.len());
+            Ok(hash)
+        })
     }
     fn temporary(&mut self) -> Result<(PathBuf, File)> {
         for _ in 0..64 {
@@ -828,16 +983,45 @@ impl PageStore {
             .map(|(_, size)| self.work.cache_encoded_bytes -= size as u64);
         self.order.retain(|id| id != &hash);
         let existing = self.load(hash)?;
-        if encode_object(&existing, self.store, self.context, &self.namespace) != bytes {
-            return Err(Error::Corrupt);
-        }
-        Ok(())
+        self.observe(ObservationStage::EncodeValidate, |this| {
+            if encode_object(&existing, this.store, this.context, &this.namespace) != bytes {
+                return Err(Error::Corrupt);
+            }
+            Ok(())
+        })
+    }
+    fn reference(&mut self, object: &Object, hash: Id) -> Result<Reference> {
+        self.observe(ObservationStage::EncodeValidate, |this| {
+            object_reference(object, hash, this.coverage)
+        })
+    }
+    fn sync_file(&mut self, file: &File) -> Result<()> {
+        self.observe(ObservationStage::FileSync, |this| {
+            this.work.file_sync_attempts += 1;
+            file.sync_all().map_err(|_| Error::Io)?;
+            this.work.file_syncs += 1;
+            this.work.syncs += 1;
+            Ok(())
+        })
+    }
+    fn sync_object_directory(&mut self) -> Result<()> {
+        self.observe(ObservationStage::DirectorySync, |this| {
+            this.work.directory_sync_attempts += 1;
+            sync_directory(&this.directory)?;
+            this.work.directory_syncs += 1;
+            this.work.syncs += 1;
+            Ok(())
+        })
     }
     fn sync_publication(&mut self) -> Result<()> {
-        self.publication_event(PublicationStage::DirectorySync)?;
-        sync_directory(&self.directory)?;
-        self.work.syncs += 1;
-        Ok(())
+        self.observe(ObservationStage::DirectorySync, |this| {
+            this.publication_event(PublicationStage::DirectorySync)?;
+            this.work.directory_sync_attempts += 1;
+            sync_directory(&this.directory)?;
+            this.work.directory_syncs += 1;
+            this.work.syncs += 1;
+            Ok(())
+        })
     }
     #[cfg(not(test))]
     fn publication_event(&mut self, _stage: PublicationStage) -> Result<()> {
@@ -868,15 +1052,15 @@ impl PageStore {
     }
     fn write_leaf(&mut self, rows: Vec<Row>) -> Result<Reference> {
         let object = Object::Leaf(rows);
-        object_reference(&object, [0; 32], self.coverage)?;
+        self.reference(&object, [0; 32])?;
         let hash = self.write(object.clone())?;
-        object_reference(&object, hash, self.coverage)
+        self.reference(&object, hash)
     }
     fn write_branch(&mut self, children: Vec<Reference>) -> Result<Reference> {
         let object = Object::Branch(children);
-        object_reference(&object, [0; 32], self.coverage)?;
+        self.reference(&object, [0; 32])?;
         let hash = self.write(object.clone())?;
-        object_reference(&object, hash, self.coverage)
+        self.reference(&object, hash)
     }
 }
 
@@ -1275,6 +1459,107 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(path, bytes).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    #[test]
+    fn observations_preserve_roots_records_and_work() {
+        let plain_fixture = Fixture::new();
+        let observed_fixture = Fixture::new();
+        let mut plain = plain_fixture.store(1, Coverage::Sparse);
+        let mut observed = PageStore::open_observed(
+            &observed_fixture.0,
+            [1; 32],
+            context(),
+            "committed-public-index",
+            Coverage::Sparse,
+            true,
+        )
+        .unwrap();
+        let plain_root = populate(&mut plain, 2);
+        let observed_root = populate(&mut observed, 2);
+        assert_eq!(plain.observation(), None);
+        assert_eq!(plain_root.encode(), observed_root.encode());
+        assert_eq!(plain.work(), observed.work());
+        for n in 0..3 {
+            assert_eq!(
+                plain.get(&plain_root, &key(n)).unwrap(),
+                observed.get(&observed_root, &key(n)).unwrap()
+            );
+        }
+        let observation = observed.observation().unwrap();
+        assert_eq!(
+            observation.file_sync.calls,
+            observed.work().file_sync_attempts
+        );
+        assert_eq!(
+            observation.directory_sync.calls,
+            observed.work().directory_sync_attempts
+        );
+        assert_eq!(observation.publication_write.failures, 0);
+        assert_eq!(observation.publication_write.incomplete, 0);
+        assert!(observation.encode_validate.calls > 0);
+    }
+    #[test]
+    fn observation_reimport_validates_reuses_and_syncs_objects() {
+        let fixture = Fixture::new();
+        let mut first = fixture.store(1, Coverage::Sparse);
+        let expected = populate(&mut first, 2);
+        drop(first);
+        let mut second = fixture.store(1, Coverage::Sparse);
+        second.enable_observations();
+        let actual = populate(&mut second, 2);
+        assert_eq!(actual.encode(), expected.encode());
+        assert_eq!(second.work().objects_published, 0);
+        assert_eq!(second.work().object_writes, 0);
+        assert_eq!(second.work().publication_reuses, 4);
+        assert!(second.work().object_reads > 0);
+        assert!(second.observation().unwrap().encode_validate.calls > 0);
+        assert!(second.observation().unwrap().directory_sync.calls > 0);
+    }
+    #[test]
+    fn observations_count_partial_publication_failure_without_success() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        store.enable_observations();
+        store.fault = Some(TestFault::PartialError);
+        assert_eq!(
+            store
+                .apply(&store.empty_root(), &[put(0)], Budget::default())
+                .err(),
+            Some(Error::Io)
+        );
+        let observation = store.observation().unwrap();
+        assert_eq!(observation.publication_write.calls, 1);
+        assert_eq!(observation.publication_write.failures, 1);
+        assert_eq!(observation.publication_write.successes, 0);
+        assert_eq!(observation.publication_write.incomplete, 0);
+        assert!(store.work().bytes_written > 0);
+        assert_eq!(store.work().objects_published, 0);
+    }
+    #[test]
+    fn observation_aggregate_excludes_nested_time_and_marks_omitted_tail() {
+        let observations: Observations = Default::default();
+        let mut parent = ObservationGuard::new(&observations, ObservationStage::PublicationWrite);
+        let mut child = ObservationGuard::new(&observations, ObservationStage::LookupRead);
+        child.success = Some(true);
+        drop(child);
+        parent.success = Some(true);
+        drop(parent);
+        drop(ObservationGuard::new(
+            &observations,
+            ObservationStage::EncodeValidate,
+        ));
+        let result = *observations.lock().unwrap();
+        assert_eq!(
+            result.publication_write.wall_ns,
+            result.publication_write.exclusive_ns + result.lookup_read.wall_ns
+        );
+        assert_eq!(result.encode_validate.incomplete, 1);
+        assert_eq!(result.encode_validate.successes, 0);
+        assert_eq!(result.encode_validate.failures, 0);
+        assert_eq!(
+            std::mem::size_of::<PageStoreObservation>(),
+            5 * std::mem::size_of::<PageStoreSpan>()
+        );
     }
     #[test]
     fn strict_root_and_object_codecs_reject_unknown_duplicate_noncanonical_bytes() {

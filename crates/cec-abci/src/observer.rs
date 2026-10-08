@@ -1,8 +1,8 @@
 //! Independently authenticated full and bounded suffix checkpoint replay.
 //! Native continuation data has no public constructor or snapshot authority.
 use crate::{
-    genesis::{decode_hex, ApplicationGenesis},
-    native::{NativeError, NativeProcess, VerifierPinWork, DEFAULT_NATIVE_WAIT},
+    genesis::{ApplicationGenesis, decode_hex},
+    native::{DEFAULT_NATIVE_WAIT, NativeError, NativeProcess, VerifierPinWork},
 };
 use cec_core::Id;
 use cec_ledger::Ledger;
@@ -11,7 +11,7 @@ use std::{
     collections::BTreeSet,
     ffi::OsStr,
     path::Path,
-    sync::{atomic::AtomicBool, Arc},
+    sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -95,6 +95,7 @@ impl TreeWorkSummary {
                 pages_read,
                 bytes_read,
                 pages_written,
+                publication_reuses,
                 bytes_written,
                 object_hash_calls,
                 orchard_hash_calls,
@@ -102,6 +103,8 @@ impl TreeWorkSummary {
                 cache_misses,
                 cache_evictions,
                 synchronous_flushes,
+                file_flush_attempts,
+                file_flushes,
                 directory_flush_attempts,
                 directory_flushes,
                 witnesses
@@ -122,6 +125,7 @@ impl TreeWorkSummary {
             pages_read,
             bytes_read,
             pages_written,
+            publication_reuses,
             bytes_written,
             object_hash_calls,
             orchard_hash_calls,
@@ -129,6 +133,8 @@ impl TreeWorkSummary {
             cache_misses,
             cache_evictions,
             synchronous_flushes,
+            file_flush_attempts,
+            file_flushes,
             directory_flush_attempts,
             directory_flushes,
             witnesses
@@ -792,12 +798,14 @@ mod accounting_tests {
             },
             ..Default::default()
         };
-        assert!(summary
-            .record(Some(cec_crypto::tree_pages::TreePageWork {
-                bytes_read: 1,
-                ..Default::default()
-            }))
-            .is_err());
+        assert!(
+            summary
+                .record(Some(cec_crypto::tree_pages::TreePageWork {
+                    bytes_read: 1,
+                    ..Default::default()
+                }))
+                .is_err()
+        );
         assert_eq!(summary.known.bytes_read, u64::MAX);
         assert_eq!(summary.attempts, 0);
     }

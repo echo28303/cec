@@ -775,6 +775,8 @@ pub struct GenesisImportObservation {
     pub started: Instant,
     pub finished: Instant,
     pub completed: bool,
+    /// Opt-in bounded cost DATA from the same recomputing import.
+    pub cost: serde_json::Value,
 }
 pub fn bootstrap_with_cancel_observed(
     genesis: &ApplicationGenesis,
@@ -847,12 +849,20 @@ fn full_from_genesis(
         deadline,
     )?;
     let import_started = import_observation.as_ref().map(|_| Instant::now());
-    let imported = PagedLedger::import_genesis_reusing_objects(directory, genesis.ledger());
+    let mut cost = import_observation
+        .as_ref()
+        .map(|_| cec_ledger::genesis_import_observation::GenesisImportObservation::new());
+    let imported = PagedLedger::import_genesis_reusing_objects_observed(
+        directory,
+        genesis.ledger(),
+        cost.as_mut(),
+    );
     if let (Some(observation), Some(started)) = (import_observation, import_started) {
         *observation = Some(GenesisImportObservation {
             started,
             finished: Instant::now(),
             completed: imported.is_ok(),
+            cost: cost.expect("observed import").snapshot(),
         });
     }
     let ledger =

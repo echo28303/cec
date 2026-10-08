@@ -102,6 +102,109 @@ fn root_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Fixed per-handle observations of existing operations. Wall intervals are
+/// inclusive; exclusive intervals remove measured nested children. Logical I/O
+/// counters remain in the work snapshot and do not describe device traffic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreePageSpan {
+    pub calls: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub incomplete: u64,
+    pub wall_ns: u64,
+    pub exclusive_ns: u64,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreePageObservation {
+    pub orchard_compute: TreePageSpan,
+    pub encode_validate: TreePageSpan,
+    pub lookup_read: TreePageSpan,
+    pub publication_write: TreePageSpan,
+    pub file_sync: TreePageSpan,
+    pub directory_sync: TreePageSpan,
+}
+#[derive(Clone, Copy)]
+enum ObservationStage {
+    OrchardCompute,
+    EncodeValidate,
+    LookupRead,
+    PublicationWrite,
+    FileSync,
+    DirectorySync,
+}
+impl TreePageObservation {
+    fn span_mut(&mut self, stage: ObservationStage) -> &mut TreePageSpan {
+        match stage {
+            ObservationStage::OrchardCompute => &mut self.orchard_compute,
+            ObservationStage::EncodeValidate => &mut self.encode_validate,
+            ObservationStage::LookupRead => &mut self.lookup_read,
+            ObservationStage::PublicationWrite => &mut self.publication_write,
+            ObservationStage::FileSync => &mut self.file_sync,
+            ObservationStage::DirectorySync => &mut self.directory_sync,
+        }
+    }
+    fn exclusive_ns(&self) -> u64 {
+        [
+            self.orchard_compute.exclusive_ns,
+            self.encode_validate.exclusive_ns,
+            self.lookup_read.exclusive_ns,
+            self.publication_write.exclusive_ns,
+            self.file_sync.exclusive_ns,
+            self.directory_sync.exclusive_ns,
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add)
+    }
+}
+// One fixed aggregate per handle, with no records or timestamps per hash/leaf.
+// A guard records unwound/omitted tails separately from returned failures.
+type Observations = std::sync::Arc<std::sync::Mutex<TreePageObservation>>;
+struct ObservationGuard {
+    observations: Observations,
+    stage: ObservationStage,
+    started: std::time::Instant,
+    children_before: u64,
+    success: Option<bool>,
+}
+impl ObservationGuard {
+    fn new(observations: &Observations, stage: ObservationStage) -> Self {
+        let children_before = observations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .exclusive_ns();
+        Self {
+            observations: observations.clone(),
+            stage,
+            started: std::time::Instant::now(),
+            children_before,
+            success: None,
+        }
+    }
+}
+impl Drop for ObservationGuard {
+    fn drop(&mut self) {
+        let wall_ns = self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let mut observations = self
+            .observations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let children = observations
+            .exclusive_ns()
+            .saturating_sub(self.children_before);
+        let span = observations.span_mut(self.stage);
+        span.calls = span.calls.saturating_add(1);
+        span.wall_ns = span.wall_ns.saturating_add(wall_ns);
+        span.exclusive_ns = span
+            .exclusive_ns
+            .saturating_add(wall_ns.saturating_sub(children));
+        match self.success {
+            Some(true) => span.successes = span.successes.saturating_add(1),
+            Some(false) => span.failures = span.failures.saturating_add(1),
+            None => span.incomplete = span.incomplete.saturating_add(1),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TreePageWork {
     pub pages_read: u64,
@@ -109,6 +212,8 @@ pub struct TreePageWork {
     /// This is not physical device bandwidth or an OS-cache-miss estimate.
     pub bytes_read: u64,
     pub pages_written: u64,
+    /// Exact existing objects authenticated and reused, never overwritten.
+    pub publication_reuses: u64,
     /// Actual bytes accepted by application writes, including partial writes.
     pub bytes_written: u64,
     pub object_hash_calls: u64,
@@ -119,6 +224,8 @@ pub struct TreePageWork {
     pub cache_evictions: u64,
     /// Successful file and directory fsync calls; failures do not count here.
     pub synchronous_flushes: u64,
+    pub file_flush_attempts: u64,
+    pub file_flushes: u64,
     /// Includes failed attempts, allowing exact retry evidence for directory binds.
     pub directory_flush_attempts: u64,
     pub directory_flushes: u64,
@@ -356,11 +463,20 @@ pub struct PagedCommitmentTree {
     cache_limit: usize,
     append_limit: usize,
     work: TreePageWork,
+    observations: Option<Observations>,
     #[cfg(test)]
     fail_next_directory_sync: bool,
 }
 impl PagedCommitmentTree {
     pub fn create(directory: &Path, cache_limit: usize, append_limit: usize) -> Result<Self> {
+        Self::create_observed(directory, cache_limit, append_limit, false)
+    }
+    pub fn create_observed(
+        directory: &Path,
+        cache_limit: usize,
+        append_limit: usize,
+        observed: bool,
+    ) -> Result<Self> {
         if !(1..=MAX_CACHE).contains(&cache_limit)
             || !(1..=MAX_PAGED_APPEND).contains(&append_limit)
         {
@@ -369,19 +485,17 @@ impl PagedCommitmentTree {
         let parent = directory.parent().ok_or(TreePageError::UnsafePath)?;
         root_directory(parent)?;
         io(fs::create_dir(directory))?;
-        let mut tree = Self::open(
+        let mut tree = Self::open_observed(
             directory,
             &TreePageDescriptor::empty(),
             cache_limit,
             append_limit,
+            observed,
         )?;
         // Both the empty directory inode and its name in the already-managed
         // parent must be durable before returning a usable tree handle.
         tree.sync_directory()?;
-        add(&mut tree.work.directory_flush_attempts, 1)?;
-        io(io(File::open(parent))?.sync_all())?;
-        add(&mut tree.work.directory_flushes, 1)?;
-        add(&mut tree.work.synchronous_flushes, 1)?;
+        tree.sync_directory_at(parent)?;
         Ok(tree)
     }
     /// Explicit cold rebuild, never an admission of a retained descriptor. The
@@ -393,6 +507,14 @@ impl PagedCommitmentTree {
         cache_limit: usize,
         append_limit: usize,
     ) -> Result<Self> {
+        Self::rebuild_empty_reusing_objects_observed(directory, cache_limit, append_limit, false)
+    }
+    pub fn rebuild_empty_reusing_objects_observed(
+        directory: &Path,
+        cache_limit: usize,
+        append_limit: usize,
+        observed: bool,
+    ) -> Result<Self> {
         if !(1..=MAX_CACHE).contains(&cache_limit)
             || !(1..=MAX_PAGED_APPEND).contains(&append_limit)
         {
@@ -402,24 +524,22 @@ impl PagedCommitmentTree {
         root_directory(parent)?;
         match fs::symlink_metadata(directory) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Self::create(directory, cache_limit, append_limit);
+                return Self::create_observed(directory, cache_limit, append_limit, observed);
             }
             Err(error) => return Err(TreePageError::Io(error)),
             Ok(_) => {}
         }
-        let mut tree = Self::open(
+        let mut tree = Self::open_observed(
             directory,
             &TreePageDescriptor::empty(),
             cache_limit,
             append_limit,
+            observed,
         )?;
         // An interrupted create may have made the directory visible without
         // durably binding its name. Re-establish both flushes before rebuilding.
         tree.sync_directory()?;
-        add(&mut tree.work.directory_flush_attempts, 1)?;
-        io(io(File::open(parent))?.sync_all())?;
-        add(&mut tree.work.directory_flushes, 1)?;
-        add(&mut tree.work.synchronous_flushes, 1)?;
+        tree.sync_directory_at(parent)?;
         Ok(tree)
     }
     pub fn open(
@@ -427,6 +547,15 @@ impl PagedCommitmentTree {
         descriptor: &TreePageDescriptor,
         cache_limit: usize,
         append_limit: usize,
+    ) -> Result<Self> {
+        Self::open_observed(directory, descriptor, cache_limit, append_limit, false)
+    }
+    pub fn open_observed(
+        directory: &Path,
+        descriptor: &TreePageDescriptor,
+        cache_limit: usize,
+        append_limit: usize,
+        observed: bool,
     ) -> Result<Self> {
         if !(1..=MAX_CACHE).contains(&cache_limit)
             || !(1..=MAX_PAGED_APPEND).contains(&append_limit)
@@ -442,6 +571,7 @@ impl PagedCommitmentTree {
             cache_limit,
             append_limit,
             work: TreePageWork::default(),
+            observations: observed.then(Default::default),
             #[cfg(test)]
             fail_next_directory_sync: false,
         };
@@ -461,6 +591,30 @@ impl PagedCommitmentTree {
     }
     pub fn root(&self) -> Result<Anchor> {
         self.descriptor.root()
+    }
+    /// Starts fresh opt-in aggregates for subsequent operations on this handle.
+    pub fn enable_observations(&mut self) {
+        self.observations = Some(Default::default());
+    }
+    pub fn observation(&self) -> Option<TreePageObservation> {
+        self.observations
+            .as_ref()
+            .map(|value| *value.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+    fn observe<T>(
+        &mut self,
+        stage: ObservationStage,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let mut guard = self
+            .observations
+            .as_ref()
+            .map(|value| ObservationGuard::new(value, stage));
+        let result = operation(self);
+        if let Some(guard) = &mut guard {
+            guard.success = Some(result.is_ok());
+        }
+        result
     }
     pub fn work(&self) -> TreePageWork {
         self.work
@@ -485,159 +639,200 @@ impl PagedCommitmentTree {
         }
     }
     fn load(&mut self, reference: Reference, height: u8, start: u64) -> Result<Arc<Page>> {
-        if let Some(i) = self
-            .cache
-            .iter()
-            .position(|(id, _)| *id == reference.object)
-        {
-            let (_, page) = self.cache.remove(i).ok_or(TreePageError::Corrupt)?;
-            ensure(page.height == height && page.start == start && page.count == reference.count)?;
-            // A caller's hash must match even when the object is already cached.
-            ensure(page.root_and_path(None, &mut self.work)?.0.to_bytes() == reference.hash)?;
-            self.cache.push_back((reference.object, page.clone()));
-            add(&mut self.work.cache_hits, 1)?;
-            return Ok(page);
-        }
-        add(&mut self.work.cache_misses, 1)?;
-        let path = self.path(&reference.object);
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(TreePageError::MissingPage);
+        self.observe(ObservationStage::LookupRead, |this| {
+            if let Some(i) = this
+                .cache
+                .iter()
+                .position(|(id, _)| *id == reference.object)
+            {
+                let (_, page) = this.cache.remove(i).ok_or(TreePageError::Corrupt)?;
+                ensure(
+                    page.height == height && page.start == start && page.count == reference.count,
+                )?;
+                // A caller's hash must match even when the object is already cached.
+                ensure(this.page_root(&page, None)?.0.to_bytes() == reference.hash)?;
+                this.cache.push_back((reference.object, page.clone()));
+                add(&mut this.work.cache_hits, 1)?;
+                return Ok(page);
             }
-            Err(e) => return Err(TreePageError::Io(e)),
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.mode() & 0o222 != 0 {
-            return Err(TreePageError::UnsafePath);
-        }
-        ensure(meta.len() <= MAX_PAGE as u64)?;
-        let file = io(OpenOptions::new()
-            .read(true)
-            .custom_flags(0x20000)
-            .open(&path))?; // Linux O_NOFOLLOW.
-        let opened = io(file.metadata())?;
-        ensure(
-            opened.is_file()
-                && opened.mode() & 0o222 == 0
-                && opened.ino() == meta.ino()
-                && opened.dev() == meta.dev()
-                && opened.len() == meta.len(),
-        )?;
-        let mut raw = Vec::with_capacity(meta.len() as usize);
-        let mut bounded = file.take((MAX_PAGE + 1) as u64);
-        let mut chunk = [0; 1024];
-        loop {
-            let count = io(bounded.read(&mut chunk))?;
-            if count == 0 {
-                break;
-            }
-            add(&mut self.work.bytes_read, count as u64)?;
-            raw.extend_from_slice(&chunk[..count]);
-        }
-        add(&mut self.work.pages_read, 1)?;
-        add(&mut self.work.object_hash_calls, 1)?;
-        ensure(raw.len() <= MAX_PAGE && digest(&raw) == reference.object)?;
-        let page = Arc::new(Page::decode(&raw)?);
-        ensure(page.height == height && page.start == start && page.count == reference.count)?;
-        ensure(page.root_and_path(None, &mut self.work)?.0.to_bytes() == reference.hash)?;
-        self.remember(reference.object, page.clone())?;
-        Ok(page)
-    }
-    fn sync_directory(&mut self) -> Result<()> {
-        add(&mut self.work.directory_flush_attempts, 1)?;
-        #[cfg(test)]
-        if std::mem::take(&mut self.fail_next_directory_sync) {
-            return Err(TreePageError::Io(std::io::Error::other(
-                "injected_directory_sync_failure",
-            )));
-        }
-        io(io(File::open(&self.directory))?.sync_all())?;
-        add(&mut self.work.directory_flushes, 1)?;
-        add(&mut self.work.synchronous_flushes, 1)
-    }
-    fn publish(&mut self, page: Page) -> Result<Reference> {
-        let hash = page.root_and_path(None, &mut self.work)?.0.to_bytes();
-        let raw = page.encode()?;
-        add(&mut self.work.object_hash_calls, 1)?;
-        let object = digest(&raw);
-        let reference = Reference {
-            object,
-            hash,
-            count: page.count,
-        };
-        let path = self.path(&object);
-        // Existing objects are authenticated through the same reader; never
-        // replace their bytes, permissions or aliases.
-        match fs::symlink_metadata(&path) {
-            Ok(_) => {
-                // Republish must inspect current durable bytes even if this
-                // process still has an authenticated older cached copy.
-                self.forget(object);
-                self.load(reference, page.height, page.start)?;
-                // A prior attempt may have linked the verified object then
-                // failed its final directory flush. Exact retry re-establishes
-                // durability rather than treating visible bytes as durable.
-                let file = io(OpenOptions::new()
-                    .read(true)
-                    .custom_flags(0x20000)
-                    .open(&path))?;
-                io(file.sync_all())?;
-                add(&mut self.work.synchronous_flushes, 1)?;
-                self.sync_directory()?;
-                return Ok(reference);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(TreePageError::Io(e)),
-        }
-        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary = self
-            .directory
-            .join(format!(".tree-{}-{sequence}.pending", std::process::id()));
-        let result = (|| -> Result<()> {
-            let mut file = io(OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(0x20000)
-                .open(&temporary))?;
-            let mut written = 0;
-            while written < raw.len() {
-                let count = io(file.write(&raw[written..]))?;
-                if count == 0 {
-                    return Err(TreePageError::Io(std::io::Error::from(
-                        std::io::ErrorKind::WriteZero,
-                    )));
-                }
-                add(&mut self.work.bytes_written, count as u64)?;
-                written += count;
-            }
-            io(file.set_permissions(fs::Permissions::from_mode(0o444)))?;
-            io(file.sync_all())?;
-            add(&mut self.work.synchronous_flushes, 1)?;
-            match fs::hard_link(&temporary, &path) {
-                Ok(()) => {
-                    add(&mut self.work.pages_written, 1)?;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    self.forget(object);
-                    self.load(reference, page.height, page.start)?;
+            add(&mut this.work.cache_misses, 1)?;
+            let path = this.path(&reference.object);
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(TreePageError::MissingPage);
                 }
                 Err(e) => return Err(TreePageError::Io(e)),
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.mode() & 0o222 != 0 {
+                return Err(TreePageError::UnsafePath);
             }
-            io(fs::remove_file(&temporary))?;
-            self.sync_directory()?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result?;
-        // An existing object could have entered the cache during a concurrent
-        // publication race; do not grow the cache with duplicate keys.
-        if !self.cache.iter().any(|(id, _)| *id == object) {
-            self.remember(object, Arc::new(page))?;
-        }
-        Ok(reference)
+            ensure(meta.len() <= MAX_PAGE as u64)?;
+            let file = io(OpenOptions::new()
+                .read(true)
+                .custom_flags(0x20000)
+                .open(&path))?; // Linux O_NOFOLLOW.
+            let opened = io(file.metadata())?;
+            ensure(
+                opened.is_file()
+                    && opened.mode() & 0o222 == 0
+                    && opened.ino() == meta.ino()
+                    && opened.dev() == meta.dev()
+                    && opened.len() == meta.len(),
+            )?;
+            let mut raw = Vec::with_capacity(meta.len() as usize);
+            let mut bounded = file.take((MAX_PAGE + 1) as u64);
+            let mut chunk = [0; 1024];
+            loop {
+                let count = io(bounded.read(&mut chunk))?;
+                if count == 0 {
+                    break;
+                }
+                add(&mut this.work.bytes_read, count as u64)?;
+                raw.extend_from_slice(&chunk[..count]);
+            }
+            add(&mut this.work.pages_read, 1)?;
+            let page = this.observe(ObservationStage::EncodeValidate, |this| {
+                add(&mut this.work.object_hash_calls, 1)?;
+                ensure(raw.len() <= MAX_PAGE && digest(&raw) == reference.object)?;
+                let page = Arc::new(Page::decode(&raw)?);
+                ensure(
+                    page.height == height && page.start == start && page.count == reference.count,
+                )?;
+                Ok(page)
+            })?;
+            ensure(this.page_root(&page, None)?.0.to_bytes() == reference.hash)?;
+            this.remember(reference.object, page.clone())?;
+            Ok(page)
+        })
+    }
+    fn page_root(
+        &mut self,
+        page: &Page,
+        index: Option<usize>,
+    ) -> Result<(MerkleHashOrchard, [MerkleHashOrchard; 8])> {
+        self.observe(ObservationStage::OrchardCompute, |this| {
+            page.root_and_path(index, &mut this.work)
+        })
+    }
+    fn sync_file(&mut self, file: &File) -> Result<()> {
+        self.observe(ObservationStage::FileSync, |this| {
+            add(&mut this.work.file_flush_attempts, 1)?;
+            io(file.sync_all())?;
+            add(&mut this.work.file_flushes, 1)?;
+            add(&mut this.work.synchronous_flushes, 1)
+        })
+    }
+    fn sync_directory_at(&mut self, path: &Path) -> Result<()> {
+        self.observe(ObservationStage::DirectorySync, |this| {
+            add(&mut this.work.directory_flush_attempts, 1)?;
+            io(io(File::open(path))?.sync_all())?;
+            add(&mut this.work.directory_flushes, 1)?;
+            add(&mut this.work.synchronous_flushes, 1)
+        })
+    }
+    fn sync_directory(&mut self) -> Result<()> {
+        self.observe(ObservationStage::DirectorySync, |this| {
+            add(&mut this.work.directory_flush_attempts, 1)?;
+            #[cfg(test)]
+            if std::mem::take(&mut this.fail_next_directory_sync) {
+                return Err(TreePageError::Io(std::io::Error::other(
+                    "injected_directory_sync_failure",
+                )));
+            }
+            io(io(File::open(&this.directory))?.sync_all())?;
+            add(&mut this.work.directory_flushes, 1)?;
+            add(&mut this.work.synchronous_flushes, 1)
+        })
+    }
+    fn publish(&mut self, page: Page) -> Result<Reference> {
+        self.observe(ObservationStage::PublicationWrite, |this| {
+            let hash = this.page_root(&page, None)?.0.to_bytes();
+            let (raw, object) = this.observe(ObservationStage::EncodeValidate, |this| {
+                let raw = page.encode()?;
+                add(&mut this.work.object_hash_calls, 1)?;
+                let object = digest(&raw);
+                Ok((raw, object))
+            })?;
+            let reference = Reference {
+                object,
+                hash,
+                count: page.count,
+            };
+            let path = this.path(&object);
+            // Existing objects are authenticated through the same reader; never
+            // replace their bytes, permissions or aliases.
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    // Republish must inspect current durable bytes even if this
+                    // process still has an authenticated older cached copy.
+                    this.forget(object);
+                    this.load(reference, page.height, page.start)?;
+                    // A prior attempt may have linked the verified object then
+                    // failed its final directory flush. Exact retry re-establishes
+                    // durability rather than treating visible bytes as durable.
+                    let file = io(OpenOptions::new()
+                        .read(true)
+                        .custom_flags(0x20000)
+                        .open(&path))?;
+                    this.sync_file(&file)?;
+                    this.sync_directory()?;
+                    add(&mut this.work.publication_reuses, 1)?;
+                    return Ok(reference);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(TreePageError::Io(e)),
+            }
+            let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let temporary = this
+                .directory
+                .join(format!(".tree-{}-{sequence}.pending", std::process::id()));
+            let result = (|| -> Result<()> {
+                let mut file = io(OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(0x20000)
+                    .open(&temporary))?;
+                let mut written = 0;
+                while written < raw.len() {
+                    let count = io(file.write(&raw[written..]))?;
+                    if count == 0 {
+                        return Err(TreePageError::Io(std::io::Error::from(
+                            std::io::ErrorKind::WriteZero,
+                        )));
+                    }
+                    add(&mut this.work.bytes_written, count as u64)?;
+                    written += count;
+                }
+                io(file.set_permissions(fs::Permissions::from_mode(0o444)))?;
+                this.sync_file(&file)?;
+                match fs::hard_link(&temporary, &path) {
+                    Ok(()) => {
+                        add(&mut this.work.pages_written, 1)?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        this.forget(object);
+                        this.load(reference, page.height, page.start)?;
+                        add(&mut this.work.publication_reuses, 1)?;
+                    }
+                    Err(e) => return Err(TreePageError::Io(e)),
+                }
+                io(fs::remove_file(&temporary))?;
+                this.sync_directory()?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(&temporary);
+            }
+            result?;
+            // An existing object could have entered the cache during a concurrent
+            // publication race; do not grow the cache with duplicate keys.
+            if !this.cache.iter().any(|(id, _)| *id == object) {
+                this.remember(object, Arc::new(page))?;
+            }
+            Ok(reference)
+        })
     }
     pub fn append(&mut self, commitments: &[[u8; 32]]) -> Result<()> {
         if commitments.len() > self.append_limit {
@@ -726,7 +921,7 @@ impl PagedCommitmentTree {
             let page = self.load(reference, height, start)?;
             let base = height - STRIDE;
             let index = ((position - start) / span(base)) as usize;
-            let (hash, siblings) = page.root_and_path(Some(index), &mut self.work)?;
+            let (hash, siblings) = self.page_root(&page, Some(index))?;
             ensure(hash.to_bytes() == reference.hash)?;
             path[base as usize..height as usize].copy_from_slice(&siblings);
             match &page.entries {
@@ -786,6 +981,107 @@ mod tests {
             .unwrap();
             assert_eq!(actual.root(cmx), reference.root());
         }
+    }
+    #[test]
+    fn observations_preserve_descriptor_work_and_genuine_witnesses() {
+        let directory = Directory::fresh();
+        let leaves = commitments(0, 2);
+        let mut plain = PagedCommitmentTree::create(&directory.0.join("plain"), 4, 8).unwrap();
+        let mut observed =
+            PagedCommitmentTree::create_observed(&directory.0.join("observed"), 4, 8, true)
+                .unwrap();
+        plain.append(&leaves).unwrap();
+        observed.append(&leaves).unwrap();
+        assert_eq!(plain.observation(), None);
+        assert_eq!(plain.descriptor().encode(), observed.descriptor().encode());
+        assert_eq!(plain.work(), observed.work());
+        let mut reference = CommitmentTree::default();
+        reference.append(&leaves).unwrap();
+        equivalent(&mut observed, &reference, &[0, 1]);
+        let observation = observed.observation().unwrap();
+        assert_eq!(
+            observation.publication_write.calls,
+            observed.work().pages_written
+        );
+        assert_eq!(observation.publication_write.failures, 0);
+        assert_eq!(observation.orchard_compute.calls, 20);
+        // Orchard combines greatly outnumber page-level observations.
+        assert!(observed.work().orchard_hash_calls > observation.orchard_compute.calls);
+        assert_eq!(
+            observation.file_sync.calls,
+            observed.work().file_flush_attempts
+        );
+        assert_eq!(
+            observation.directory_sync.calls,
+            observed.work().directory_flush_attempts
+        );
+    }
+    #[test]
+    fn observation_reimport_reuses_bytes_but_recomputes_and_syncs() {
+        let directory = Directory::fresh();
+        let objects = directory.0.join("objects");
+        let leaves = commitments(0, 2);
+        let mut first = PagedCommitmentTree::create(&objects, 4, 8).unwrap();
+        first.append(&leaves).unwrap();
+        let expected = first.descriptor();
+        drop(first);
+        let mut second =
+            PagedCommitmentTree::rebuild_empty_reusing_objects_observed(&objects, 4, 8, true)
+                .unwrap();
+        second.append(&leaves).unwrap();
+        assert_eq!(second.descriptor(), expected);
+        assert_eq!(second.work().pages_written, 0);
+        assert_eq!(second.work().publication_reuses, 4);
+        assert_eq!(second.work().file_flushes, 4);
+        assert!(second.observation().unwrap().orchard_compute.calls > 0);
+    }
+    #[test]
+    fn observations_count_failure_and_preserve_unselected_descriptor() {
+        let directory = Directory::fresh();
+        let mut tree =
+            PagedCommitmentTree::create_observed(&directory.0.join("objects"), 4, 8, true).unwrap();
+        tree.fail_next_directory_sync = true;
+        assert!(matches!(
+            tree.append(&commitments(0, 2)),
+            Err(TreePageError::Io(_))
+        ));
+        assert!(tree.is_empty());
+        let observation = tree.observation().unwrap();
+        assert_eq!(observation.directory_sync.failures, 1);
+        assert_eq!(observation.publication_write.failures, 1);
+        assert_eq!(observation.publication_write.successes, 0);
+        assert_eq!(observation.publication_write.incomplete, 0);
+        assert_eq!(
+            tree.work().directory_flush_attempts,
+            tree.work().directory_flushes + 1
+        );
+    }
+    #[test]
+    fn observation_aggregate_excludes_nested_time_and_marks_omitted_tail() {
+        let observations: Observations = Default::default();
+        let mut parent = ObservationGuard::new(&observations, ObservationStage::PublicationWrite);
+        let mut child = ObservationGuard::new(&observations, ObservationStage::EncodeValidate);
+        child.success = Some(true);
+        drop(child);
+        parent.success = Some(true);
+        drop(parent);
+        drop(ObservationGuard::new(
+            &observations,
+            ObservationStage::LookupRead,
+        ));
+        let result = *observations.lock().unwrap();
+        assert_eq!(
+            result.publication_write.wall_ns,
+            result.publication_write.exclusive_ns + result.encode_validate.wall_ns
+        );
+        assert_eq!(result.lookup_read.incomplete, 1);
+        assert_eq!(result.lookup_read.successes, 0);
+        assert_eq!(result.lookup_read.failures, 0);
+        // Storage is fixed, independent of leaves or number of operations.
+        assert_eq!(
+            std::mem::size_of::<TreePageObservation>(),
+            6 * std::mem::size_of::<TreePageSpan>()
+        );
     }
     #[test]
     fn explicit_cold_rebuild_reuses_complete_unselected_objects_from_empty() {

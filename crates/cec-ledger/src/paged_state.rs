@@ -1,6 +1,7 @@
 //! Paged complete PUBLIC ledger state. Selected descriptors are DATA, not
 //! independently authenticated native history. Only the observer's protected
 //! joint head may supply this state to a wallet's verified replay capability.
+use crate::genesis_import_observation::{GenesisImportObservation, Stage, measure};
 use crate::page_store::{self, Budget, Change, Coverage, Cursor, PageStore, Root};
 use crate::state_view::{
     self, Evaluation, Evaluator, MemoryView, SealData, StateSummary, StateView,
@@ -10,9 +11,9 @@ use crate::{
 };
 use cec_core::{cj, recovery_v2::Disposition};
 use cec_crypto::tree_pages::{
-    PagedCommitmentTree, TreePageDescriptor, TreePageWork, MAX_PAGED_APPEND,
+    MAX_PAGED_APPEND, PagedCommitmentTree, TreePageDescriptor, TreePageWork,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -491,6 +492,14 @@ pub struct PagedLedger {
 }
 impl PagedLedger {
     fn stores(directory: &Path, context: Context, genesis: Id) -> Result<Vec<PageStore>> {
+        Self::stores_observed(directory, context, genesis, false)
+    }
+    fn stores_observed(
+        directory: &Path,
+        context: Context,
+        genesis: Id,
+        observed: bool,
+    ) -> Result<Vec<PageStore>> {
         let pcontext = page_store::Context {
             network: context.network,
             config: context.config,
@@ -505,7 +514,7 @@ impl PagedLedger {
                 seed.extend(context.config);
                 seed.extend(name.as_bytes());
                 let store: Id = sha2::Sha256::digest(&seed).into();
-                PageStore::open(
+                PageStore::open_observed(
                     &directory.join(name),
                     store,
                     pcontext,
@@ -515,87 +524,154 @@ impl PagedLedger {
                     } else {
                         Coverage::Sparse
                     },
+                    observed,
                 )
                 .map_err(storage)
             })
             .collect()
     }
     pub fn import_genesis(directory: &Path, ledger: &Ledger) -> Result<Self> {
-        Self::rebuild_genesis(directory, ledger, false)
+        Self::rebuild_genesis(directory, ledger, false, None)
     }
     /// Explicit cold bootstrap/repair from an independently initialized genuine
     /// genesis Ledger. Existing immutable pages are merely reusable data; no
     /// supplied descriptor, selected root, or retained checkpoint is admitted.
     /// All genesis tree/index bytes are recomputed through the fresh import path.
     pub fn import_genesis_reusing_objects(directory: &Path, ledger: &Ledger) -> Result<Self> {
-        Self::rebuild_genesis(directory, ledger, true)
+        Self::import_genesis_reusing_objects_observed(directory, ledger, None)
     }
-    fn rebuild_genesis(directory: &Path, ledger: &Ledger, reuse_objects: bool) -> Result<Self> {
+    /// Same recomputing import; opt-in timing never accepts a saved descriptor.
+    pub fn import_genesis_reusing_objects_observed(
+        directory: &Path,
+        ledger: &Ledger,
+        mut observation: Option<&mut GenesisImportObservation>,
+    ) -> Result<Self> {
+        if let Some(value) = observation.as_deref_mut() {
+            value.begin();
+        }
+        let result = Self::rebuild_genesis(directory, ledger, true, observation.as_deref_mut());
+        if let Some(value) = observation {
+            value.finish(&result);
+        }
+        result
+    }
+    fn rebuild_genesis(
+        directory: &Path,
+        ledger: &Ledger,
+        reuse_objects: bool,
+        mut observation: Option<&mut GenesisImportObservation>,
+    ) -> Result<Self> {
         if ledger.height() != 0 {
             return Err(LedgerError::Height);
         }
-        let mut stores = Self::stores(directory, ledger.context(), ledger.genesis_hash())?;
-        let mut roots: [Root; 12] = stores
-            .iter()
-            .map(PageStore::empty_root)
-            .collect::<Vec<_>>()
-            .try_into()
-            .map_err(|_| LedgerError::Arithmetic)?;
-        let mut tree = if reuse_objects {
-            PagedCommitmentTree::rebuild_empty_reusing_objects(
-                &directory.join("orchard"),
-                8,
-                MAX_PAGED_APPEND,
-            )
-        } else {
-            PagedCommitmentTree::create(&directory.join("orchard"), 8, MAX_PAGED_APPEND)
-        }
-        .map_err(tree_error)?;
-        let leaves = ledger.commitments().iter().copied().collect::<Vec<_>>();
-        for chunk in leaves.chunks(MAX_PAGED_APPEND) {
-            tree.append(chunk).map_err(tree_error)?;
-        }
-        let changes = ledger
-            .spends()
-            .iter()
-            .map(|(nf, id)| Change::Put(nf.to_vec(), id.to_vec()))
-            .collect::<Vec<_>>();
-        Self::apply_chunks(&mut stores[SPENDS], &mut roots[SPENDS], changes)?;
-        let changes = leaves
-            .iter()
-            .enumerate()
-            .map(|(i, cm)| Change::Put(key_u64(i as u64), cm.to_vec()))
-            .collect::<Vec<_>>();
-        Self::apply_chunks(&mut stores[COMMITMENTS], &mut roots[COMMITMENTS], changes)?;
-        Self::apply_chunks(
-            &mut stores[ROOTS],
-            &mut roots[ROOTS],
-            vec![Change::Put(key_u64(0), ledger.root().to_vec())],
+        let observed = observation.is_some();
+        let (mut stores, mut roots) =
+            measure(&mut observation, Stage::IndexStoreInitialization, |_| {
+                let stores = Self::stores_observed(
+                    directory,
+                    ledger.context(),
+                    ledger.genesis_hash(),
+                    observed,
+                )?;
+                let roots: [Root; 12] = stores
+                    .iter()
+                    .map(PageStore::empty_root)
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .map_err(|_| LedgerError::Arithmetic)?;
+                Ok((stores, roots))
+            })?;
+        let (mut tree, leaves) = measure(
+            &mut observation,
+            Stage::TreeInitializationAndCommitmentCollection,
+            |_| {
+                let tree = if reuse_objects {
+                    PagedCommitmentTree::rebuild_empty_reusing_objects_observed(
+                        &directory.join("orchard"),
+                        8,
+                        MAX_PAGED_APPEND,
+                        observed,
+                    )
+                } else {
+                    PagedCommitmentTree::create_observed(
+                        &directory.join("orchard"),
+                        8,
+                        MAX_PAGED_APPEND,
+                        observed,
+                    )
+                }
+                .map_err(tree_error)?;
+                let leaves = ledger.commitments().iter().copied().collect::<Vec<_>>();
+                Ok((tree, leaves))
+            },
         )?;
-        Self::apply_chunks(
-            &mut stores[MEMBERSHIP],
-            &mut roots[MEMBERSHIP],
-            vec![Change::Put(ledger.root().to_vec(), vec![1])],
-        )?;
-        let head = PagedStateDescriptor {
-            context: ledger.context(),
-            genesis: ledger.genesis_hash(),
-            summary: MemoryView { ledger }.summary(),
-            recovery_digest: ledger.recovery_state_digest(),
-            tree: tree.descriptor(),
-            roots,
-        };
-        head.check_shape()?;
-        Ok(Self {
-            directory: directory.to_path_buf(),
-            descriptor: Arc::new(ledger.descriptor().clone()),
-            head,
-            stores,
-            work: PagedLedgerWork::default(),
-            tree,
-            previous_selected_tree_work: TreePageWork::default(),
-            selected_tree_work_unknown_attempts: 0,
-            last_candidate_tree_work: None,
+        measure(&mut observation, Stage::TreeAppendBuild, |_| {
+            for chunk in leaves.chunks(MAX_PAGED_APPEND) {
+                tree.append(chunk).map_err(tree_error)?;
+            }
+            Ok(())
+        })?;
+        measure(&mut observation, Stage::SpendIndex, |observation| {
+            let changes = measure(observation, Stage::SpendChanges, |_| {
+                Ok(ledger
+                    .spends()
+                    .iter()
+                    .map(|(nf, id)| Change::Put(nf.to_vec(), id.to_vec()))
+                    .collect::<Vec<_>>())
+            })?;
+            measure(observation, Stage::SpendApplication, |_| {
+                Self::apply_chunks(&mut stores[SPENDS], &mut roots[SPENDS], changes)
+            })
+        })?;
+        measure(&mut observation, Stage::CommitmentIndex, |observation| {
+            let changes = measure(observation, Stage::CommitmentChanges, |_| {
+                Ok(leaves
+                    .iter()
+                    .enumerate()
+                    .map(|(i, cm)| Change::Put(key_u64(i as u64), cm.to_vec()))
+                    .collect::<Vec<_>>())
+            })?;
+            measure(observation, Stage::CommitmentApplication, |_| {
+                Self::apply_chunks(&mut stores[COMMITMENTS], &mut roots[COMMITMENTS], changes)
+            })
+        })?;
+        measure(&mut observation, Stage::RootIndexes, |observation| {
+            measure(observation, Stage::RootHistoryApplication, |_| {
+                Self::apply_chunks(
+                    &mut stores[ROOTS],
+                    &mut roots[ROOTS],
+                    vec![Change::Put(key_u64(0), ledger.root().to_vec())],
+                )
+            })?;
+            measure(observation, Stage::RootMembershipApplication, |_| {
+                Self::apply_chunks(
+                    &mut stores[MEMBERSHIP],
+                    &mut roots[MEMBERSHIP],
+                    vec![Change::Put(ledger.root().to_vec(), vec![1])],
+                )
+            })
+        })?;
+        measure(&mut observation, Stage::DescriptorSummaryValidation, |_| {
+            let head = PagedStateDescriptor {
+                context: ledger.context(),
+                genesis: ledger.genesis_hash(),
+                summary: MemoryView { ledger }.summary(),
+                recovery_digest: ledger.recovery_state_digest(),
+                tree: tree.descriptor(),
+                roots,
+            };
+            head.check_shape()?;
+            Ok(Self {
+                directory: directory.to_path_buf(),
+                descriptor: Arc::new(ledger.descriptor().clone()),
+                head,
+                stores,
+                work: PagedLedgerWork::default(),
+                tree,
+                previous_selected_tree_work: TreePageWork::default(),
+                selected_tree_work_unknown_attempts: 0,
+                last_candidate_tree_work: None,
+            })
         })
     }
     pub fn open(
@@ -693,6 +769,13 @@ impl PagedLedger {
     }
     pub fn index_work(&self) -> Vec<page_store::Work> {
         self.stores.iter().map(PageStore::work).collect()
+    }
+    /// Per-handle opt-in import aggregates, sampled before verification/reopen.
+    pub fn index_observations(&self) -> Vec<Option<page_store::PageStoreObservation>> {
+        self.stores.iter().map(PageStore::observation).collect()
+    }
+    pub fn tree_observation(&self) -> Option<cec_crypto::tree_pages::TreePageObservation> {
+        self.tree.observation()
     }
     pub fn tree_work(&self) -> Result<TreePageWork> {
         add_tree_work(self.previous_selected_tree_work, self.tree.work())
@@ -1265,6 +1348,18 @@ impl StateView for PagedLedger {
 use sha2::Digest;
 
 fn add_tree_work(mut total: TreePageWork, next: TreePageWork) -> Result<TreePageWork> {
+    total.publication_reuses = total
+        .publication_reuses
+        .checked_add(next.publication_reuses)
+        .ok_or(LedgerError::Arithmetic)?;
+    total.file_flush_attempts = total
+        .file_flush_attempts
+        .checked_add(next.file_flush_attempts)
+        .ok_or(LedgerError::Arithmetic)?;
+    total.file_flushes = total
+        .file_flushes
+        .checked_add(next.file_flushes)
+        .ok_or(LedgerError::Arithmetic)?;
     total.pages_read = total
         .pages_read
         .checked_add(next.pages_read)
@@ -1356,6 +1451,48 @@ mod tests {
             l,
             include_bytes!("../../../artifacts/ledger-vectors/checkpoint-entry.bin").to_vec(),
         )
+    }
+    #[test]
+    #[ignore = "genuine public genesis; optimized isolated component test"]
+    fn observation_enabled_disabled_genesis_import_and_reimport_are_equivalent() {
+        let (_, memory, _) = fixture();
+        let plain_dir = Directory::new();
+        let observed_dir = Directory::new();
+        let plain = PagedLedger::import_genesis_reusing_objects(&plain_dir.0, &memory).unwrap();
+        assert!(plain.tree_observation().is_none());
+        assert!(plain.index_observations().iter().all(Option::is_none));
+        let expected = plain.descriptor().encode().unwrap();
+        let mut trace = GenesisImportObservation::new();
+        let first = PagedLedger::import_genesis_reusing_objects_observed(
+            &observed_dir.0,
+            &memory,
+            Some(&mut trace),
+        )
+        .unwrap();
+        assert_eq!(expected, first.descriptor().encode().unwrap());
+        assert!(first.tree_observation().is_some());
+        assert!(first.index_observations().iter().all(Option::is_some));
+        let snapshot = trace.snapshot();
+        assert_eq!(snapshot["status"], "completed");
+        assert_eq!(snapshot["spans"].as_array().unwrap().len(), 13);
+        assert_eq!(snapshot["not_run_outer"], json!([]));
+        assert_eq!(snapshot["omitted_spans"], 0);
+        drop(first);
+        let rebuilt = PagedLedger::import_genesis_reusing_objects_observed(
+            &observed_dir.0,
+            &memory,
+            Some(&mut trace),
+        )
+        .unwrap();
+        assert_eq!(expected, rebuilt.descriptor().encode().unwrap());
+        assert_eq!(rebuilt.tree_work().unwrap().pages_written, 0);
+        assert!(
+            rebuilt
+                .index_work()
+                .iter()
+                .all(|work| work.object_writes == 0)
+        );
+        assert_eq!(trace.snapshot()["spans"].as_array().unwrap().len(), 13);
     }
     #[test]
     #[ignore = "genuine native public fixture; run optimized component slot"]
@@ -1485,7 +1622,7 @@ mod tests {
     fn genuine_v2_seal_resolve_paged_memory_exact_hash_fee_scope_and_raw_proof_reopen() {
         use cec_core::recovery_v2::{Report, Seal};
         use cec_crypto::{
-            generate_spending_key, FullViewingKey, PaymentOutput, Scope, SpendInput, SpendingKey,
+            FullViewingKey, PaymentOutput, Scope, SpendInput, SpendingKey, generate_spending_key,
         };
         use ed25519_dalek::{Signer, SigningKey};
         use libp2p_identity::Keypair;
@@ -1682,11 +1819,13 @@ mod tests {
         paged.activate(&b).unwrap();
         assert!(paged.unresolved_seals(None, 16).unwrap().rows.is_empty());
         for nf in &scope {
-            assert!(paged
-                .unresolved_seals_for_nullifier(nf, None, 16)
-                .unwrap()
-                .rows
-                .is_empty());
+            assert!(
+                paged
+                    .unresolved_seals_for_nullifier(nf, None, 16)
+                    .unwrap()
+                    .rows
+                    .is_empty()
+            );
             assert_eq!(paged.sealed_by(nf).unwrap(), Some(seal_id));
         }
         // Old rooted DATA remains readable; deleting current refs deletes no
