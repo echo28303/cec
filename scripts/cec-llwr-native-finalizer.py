@@ -439,6 +439,27 @@ def retained_m4_census(c,S,module,scenario,native,run,verified,ids,authenticatio
     need(rows == S.read_json(output/"M4/private-observations.json",mode=0o600)[0], "NATIVE_RETAINED_ROWS_CHANGED")
     need(len(native["cells"]) == 1 and native["cells"][0].get("id") == "M4"
          and S.observe(trace_path)[0] == native["cells"][0].get("trace_sha256"), "NATIVE_RETAINED_CELL_BINDING")
+    journal = module.event_population(trace_path.parent/"events.jsonl",trace=trace)
+    need(journal == native["cells"][0].get("late_and_offer_events"), "NATIVE_RETAINED_JOURNAL_DISAGREEMENT")
+    if contract.get("prior_stage") is not None:
+        summary = native["cells"][0]
+        need(summary.get("new_offer_population") == 99 and summary.get("prior_offer_observation_population") == 1
+             and summary.get("newly_offered_selected") == sum(row.get("offered") is True for row in rows)
+             and summary.get("previously_offered_selected_observed") == sum(type(row.get("resumed_observation_started_ns")) is int for row in rows)
+             and summary.get("prior_stage") == contract["prior_stage"]
+             and summary.get("fixed_offer_ms") == trace["binding"]["offered_interval_ms"] == 24750,
+             "NATIVE_RETAINED_PRIOR_STAGE_DISAGREEMENT")
+        cell = next(cell for cell in module.cells(contract["original"]) if cell["cell"] == "M4")
+        measured = module.sample_populations(dict(cell,actions=cell["actions"][1:101]),rows,trace.get("execution_safety_end_ns"))["measured"]
+        stats = measured["authenticated_completion_elapsed_ns"]
+        need(summary.get("measured") == measured
+             and summary.get("selected_completion_count") == stats["completed_count"]
+             and summary.get("current_offer_completion_latency_samples") == stats["sample_count"]
+             and stats["sample_count"] <= 99,
+             "NATIVE_RETAINED_RESUMED_LATENCY_DISAGREEMENT")
+        if native.get("retained_stage_status") == "PASS":
+            need(stats["completed_count"] == 100 and stats["latency_unavailable_completed_count"] >= 1,
+                 "NATIVE_RETAINED_RESUMED_LATENCY_DISAGREEMENT")
     got,_ = module.monetary_census(contract["original"],module.retained_observed(contract,rows),verified,ids,
                                   module.read(run.path/"generated-public.json"))
     got.update(module.retained_effects(contract,rows,ids))
@@ -459,6 +480,9 @@ def retained_m4_census(c,S,module,scenario,native,run,verified,ids,authenticatio
         need(S.observe(output/name)[0] == native["monetary_census"][field], "NATIVE_CENSUS_CLOSURE_BINDING")
         closure = S.read_json(output/name,mode=0o600)[0]
         need(closure.get("status") == "PASS" and closure.get("before_after_equal") is True, "NATIVE_CENSUS_CLOSURE_REQUIRED")
+        if name == "census-inputs-sha256.json" and trace.get("release_capacity_observation",{}).get("public_age",{}).get("status") == "PASS_NATIVE_ANCESTRY_AGE_ONLY":
+            sidecar = trace_path.parent/"m4-public-age-driver-receipt.json"
+            need(str(sidecar.relative_to(run.path)) in closure["input_files_sha256"], "NATIVE_RETAINED_AGE_RECEIPT_CLOSURE_REQUIRED")
         for relative,digest in closure["input_files_sha256"].items():
             path = run.path/relative
             need(path.resolve(strict=True) == path and path.is_relative_to(run.path), "NATIVE_CLOSURE_SCOPE")

@@ -637,13 +637,311 @@ fn preserve_original_held_transaction(row: &mut Value, tx: &str) {
     row["construction_origin"] = json!("ORIGINAL_RETAINED_PROOF");
     row["new_proof_constructed"] = json!(false);
 }
+fn retained_prior_document(pin: &Value, bound: usize) -> Result<Value> {
+    let pin: InputPin = checked(serde_json::from_value(pin.clone()), "RETAINED_PRIOR_PIN")?;
+    pin_verified(&pin, bound as u64)?;
+    checked(
+        serde_json::from_slice(&read(&pin.path, bound)?),
+        "RETAINED_PRIOR_ENCODING",
+    )
+}
+// The sole supported already-offered shape is the demonstrated first Release
+// ACK failure followed by the age-event frame failure. This is not a recovery API.
+fn retained_prior_rows_match(rows: &[Value], original: &BTreeMap<usize, String>) -> bool {
+    rows.len() == RETAINED_STAGE_PAYMENTS
+        && rows.iter().enumerate().all(|(offset, row)| {
+            let index = offset + 1;
+            row["index"] == index
+                && row["sample"] == "measured"
+                && row["tx_id_hex"].as_str() == original.get(&index).map(String::as_str)
+                && row["original_retained_tx_id_hex"] == row["tx_id_hex"]
+                && row["constructed"] == true
+                && row["new_proof_constructed"] == false
+                && row["construction_origin"] == "ORIGINAL_RETAINED_PROOF"
+                && ["authenticated_final", "checkpointed", "spendable"]
+                    .iter()
+                    .all(|key| row[*key] == false)
+                && if index == 1 {
+                    row["status"] == "UNKNOWN"
+                        && row["offered"] == true
+                        && row["started_ns"].as_u64().is_some()
+                        && row["deadline_ns"]
+                            .as_u64()
+                            .zip(row["started_ns"].as_u64())
+                            .is_some_and(|(end, start)| end > start)
+                        && row["offsets_ns"]["request_retained"].as_u64().is_some()
+                } else {
+                    row["status"] == "NOT_DISPATCHED"
+                        && row["offered"] == false
+                        && (row["dispatched"].is_null() || row["dispatched"] == false)
+                        && row["started_ns"].is_null()
+                        && row["offsets_ns"]["request_retained"].is_null()
+                        && row["offsets_ns"]["actual_dispatch_observed"].is_null()
+                }
+        })
+}
+fn retained_prior_stage(
+    input: &RetainedM4Input,
+    originals: &BTreeMap<usize, String>,
+) -> Result<Value> {
+    let ledger = retained_prior_document(&json!(input.terminal_ledger), 64 * MAX_PLAN)?;
+    let row = ledger["attempts"].as_array().and_then(|rows| {
+        rows.iter()
+            .rev()
+            .find(|row| row["network_attempt_id"] == input.network_attempt_id)
+    });
+    let Some(row) = row else {
+        return Ok(Value::Null);
+    };
+    if row["attempt_id"] == input.network_attempt_id || row["controller_native_started"] != true {
+        // Original R11 and a pre-runtime failed continuation have no new offers.
+        need(
+            row["driver_trace"].is_null()
+                && ledger["attempts"].as_array().is_none_or(|rows| {
+                    !rows.iter().any(|prior| {
+                        prior["network_attempt_id"] == input.network_attempt_id
+                            && prior["controller_native_started"] == true
+                            && prior["driver_trace"].is_object()
+                    })
+                }),
+            "RETAINED_PRIOR_UNSUPPORTED_NATIVE_STATE",
+        )?;
+        return Ok(Value::Null);
+    }
+    need(
+        row["kind"] == "retained_continuation"
+            && row["attempt_id"]
+                .as_str()
+                .is_some_and(|id| id != input.attempt_id)
+            && row["end"].as_str().is_some()
+            && row["retained_stage_payment_count"] == 100
+            && row["selected_stage_population"] == 100
+            && row["driver_failure_code"] == "RETAINED_TRANSACTION_CHANGED"
+            && row["failure_code"] == "COMPLETE_BOUNDED_FINAL_EVENT_JOURNAL"
+            && row["full_m4_status"] == "INCOMPLETE"
+            && row["state_identity"]["run_directory"] == json!(input.run_directory)
+            && row["state_identity"]["run_id"] == input.run_id
+            && row["state_identity"]["manifest_sha256"] == input.manifest.sha256,
+        "RETAINED_PRIOR_UNSUPPORTED_NATIVE_STATE",
+    )?;
+    let trace_pin: InputPin = checked(
+        serde_json::from_value(row["driver_trace"].clone()),
+        "RETAINED_PRIOR_PIN",
+    )?;
+    inside(&input.run_directory.join("evidence"), &trace_pin.path)?;
+    need(
+        trace_pin.path != input.original_trace.path,
+        "RETAINED_PRIOR_TRACE_SCOPE",
+    )?;
+    let trace = retained_prior_document(&row["driver_trace"], 32 * MAX_PLAN)?;
+    let rows = trace["observations"]
+        .as_array()
+        .ok_or(Failure("RETAINED_PRIOR_ROWS"))?;
+    let binding = &trace["binding"];
+    need(
+        trace["schema"] == "cec-llwr-runtime-healthy-trace-v1"
+            && trace["cell"] == "M4"
+            && trace["arm"] == "B1"
+            && trace["status"] == "FAIL"
+            && trace["run_error"] == "RETAINED_TRANSACTION_CHANGED"
+            && binding["retained_mode"] == true
+            && binding["retained_stage_payments"] == 100
+            && binding["selected_action_indices"] == json!(input.selected_action_indices)
+            && binding["manifest_sha256"] == input.manifest.sha256
+            && binding["reference_plan_sha256"] == input.reference_plan.sha256
+            && binding["concurrent_plan_sha256"] == input.concurrent_plan.sha256
+            && binding["original_trace"] == json!(input.original_trace)
+            && binding["original_events"] == json!(input.original_events)
+            && binding["clock"] == "shared-process-monotonic-offsets"
+            && retained_prior_rows_match(rows, originals),
+        "RETAINED_PRIOR_ROWS",
+    )?;
+    need(
+        retained_prior_document(&row["selected_stage_population_evidence"], 32 * MAX_PLAN)?
+            == trace["observations"],
+        "RETAINED_PRIOR_PROJECTION",
+    )?;
+    let controller = retained_prior_document(&row["controller_accounting"], 32 * MAX_PLAN)?;
+    let finalizer =
+        retained_prior_document(&row["independent_finalizer_accounting"], 32 * MAX_PLAN)?;
+    let root = retained_prior_document(&row["outer_root_exit_confirmation"], MAX_PLAN)?;
+    let runner = retained_prior_document(&row["terminal_runner"], MAX_PLAN)?;
+    need(
+        controller["attempt_id"] == row["attempt_id"]
+            && controller["manifest_sha256"] == input.manifest.sha256
+            && controller["failure_code"] == "COMPLETE_BOUNDED_FINAL_EVENT_JOURNAL"
+            && controller["native_started"] == true
+            && controller["cleanup"] == "STOPPED_REAPED"
+            && finalizer["status"] == "FAIL"
+            && finalizer["failure_code"] == "NATIVE_RETAINED_CELL_BINDING"
+            && root["schema"] == "cec-llwr-healthy-root-exit-v1"
+            && root["exit_code"] == 1
+            && root["exit_status"] == "OBSERVED"
+            && root["resources_closed"] == true
+            && root["root_deadline_expired"] == false
+            && root["within_envelope"] == true
+            && root["cleanup"]["remaining_owned"] == 0
+            && root["cleanup"]["census_complete"] == true
+            && root["cleanup"]["errors"] == json!([])
+            && runner["schema"] == "cec-llwr-native-watchdog-receipt-v2"
+            && runner["status"] == "FAIL"
+            && runner["owned_remaining"] == 0
+            && runner["census_complete"] == true
+            && runner["phases"]
+                .as_object()
+                .is_some_and(|phases| phases.len() == 2)
+            && ["workload", "finalization"].iter().all(|phase| {
+                let p = &runner["phases"][*phase];
+                p["resources_closed"] == true
+                    && p["cleanup"]["remaining_owned"] == 0
+                    && p["cleanup"]["census_complete"] == true
+                    && p["cleanup"]["errors"] == json!([])
+            }),
+        "RETAINED_PRIOR_CLOSED_RECEIPTS",
+    )?;
+    let diagnostic = retained_prior_document(&row["diagnosis"], MAX_PLAN)?;
+    let ack = &diagnostic["first_release"];
+    need(
+        diagnostic["status"] == "PASS_READ_ONLY_CAUSAL_DIAGNOSIS"
+            && diagnostic["evidence_pins"]["trace"] == row["driver_trace"]
+            && diagnostic["evidence_pins"]["original_trace"] == json!(input.original_trace)
+            && ack["matched_journal_count"] == 1
+            && ack["request_type"] == "release"
+            && ack["response_schema"] == runtime_ipc::SCHEMA
+            && ack["response_status"] == "observed"
+            && ack["response_progress"] == "released"
+            && ack["response_error_none"] == true
+            && ack["response_transaction_id_null"] == true
+            && [
+                "command_matches_original_and_event",
+                "request_sha_matches_event",
+                "receipt_request_sha_matches_event",
+                "local_request_association_equal",
+                "response_command_equal",
+                "journal_before_after_bytes_equal",
+            ]
+            .iter()
+            .all(|key| ack[*key] == true),
+        "RETAINED_PRIOR_ACK_RECORD",
+    )?;
+    let old_input_pin = &diagnostic["evidence_pins"]["typed_input"];
+    let old_input = retained_prior_document(old_input_pin, 16 * MAX_PLAN)?;
+    need(
+        old_input["attempt_id"] == row["attempt_id"]
+            && old_input["network_attempt_id"] == input.network_attempt_id
+            && old_input["manifest"] == json!(input.manifest)
+            && old_input["original_trace"] == json!(input.original_trace)
+            && old_input["original_events"] == json!(input.original_events)
+            && old_input["selected_action_indices"] == json!(input.selected_action_indices)
+            && old_input["entries"].as_array().is_some_and(|entries| {
+                entries.len() == input.entries.len()
+                    && entries.iter().zip(&input.entries).all(|(old, new)| {
+                        old["action_index"] == new.action_index
+                            && old["command_sha256"] == new.command_sha256
+                            && old["prepare_request_sha256"] == new.prepare_request_sha256
+                            && old["retained_prepare_request"]
+                                == json!(new.retained_prepare_request)
+                            && old["client_context"] == json!(new.client_context)
+                            && old["closed_anchor_file"] == json!(new.closed_anchor_file)
+                    })
+            })
+            && binding["retained_input_sha256"] == old_input_pin["sha256"],
+        "RETAINED_PRIOR_INPUT",
+    )?;
+    let events_pin = &diagnostic["evidence_pins"]["events"];
+    let events_pin_typed: InputPin = checked(
+        serde_json::from_value(events_pin.clone()),
+        "RETAINED_PRIOR_PIN",
+    )?;
+    need(
+        events_pin_typed.path
+            == trace_pin
+                .path
+                .parent()
+                .ok_or(Failure("RETAINED_PRIOR_EVENT_SCOPE"))?
+                .join("events.jsonl"),
+        "RETAINED_PRIOR_EVENT_SCOPE",
+    )?;
+    let bytes = read(&events_pin_typed.path, 64 * MAX_PLAN)?;
+    need(
+        hash(&bytes) == events_pin_typed.sha256 && bytes.ends_with(b"\n"),
+        "RETAINED_PRIOR_EVENT_PIN",
+    )?;
+    need(
+        bytes
+            .split_inclusive(|b| *b == b'\n')
+            .filter(|line| line.len() > MAX_EVENT_LINE)
+            .count()
+            <= 1,
+        "RETAINED_PRIOR_EVENT_BOUND",
+    )?;
+    let events = bytes
+        .split_inclusive(|b| *b == b'\n')
+        .map(|line| {
+            // Pinned legacy age event is complete but exceeds the new event cap.
+            need(line.len() <= 1024 * 1024, "RETAINED_PRIOR_EVENT_BOUND")?;
+            let event: Value = checked(
+                serde_json::from_slice(line),
+                "RETAINED_PRIOR_EVENT_ENCODING",
+            )?;
+            need(
+                event["schema"] == "cec-llwr-runtime-event-v1"
+                    && (line.len() <= MAX_EVENT_LINE
+                        || event["stage"] == "m4_public_age_verified"
+                            && event["detail"]["anchor_population"] == 100
+                            && event["detail"]["status"] == "PASS_NATIVE_ANCESTRY_AGE_ONLY"),
+                "RETAINED_PRIOR_EVENT_BOUND",
+            )?;
+            Ok(event)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    need(
+        events.len() <= 200000
+            && events
+                .iter()
+                .filter(|e| e["stage"] == "user_action")
+                .all(|e| e["index"] == 1)
+            && events
+                .iter()
+                .filter(|e| e["stage"] == "request_retained")
+                .all(|e| e["index"] == 1),
+        "RETAINED_PRIOR_OFFER_EVENTS",
+    )?;
+    let offered = events
+        .iter()
+        .filter(|e| e["index"] == 1 && e["stage"] == "user_action")
+        .collect::<Vec<_>>();
+    let released = events
+        .iter()
+        .filter(|e| e["index"] == 1 && e["stage"] == "request_retained")
+        .collect::<Vec<_>>();
+    need(
+        offered.len() == 1
+            && offered[0]["offset_ns"] == rows[0]["started_ns"]
+            && released.len() == 1
+            && released[0]["detail"]["command_sha256"] == input.entries[0].command_sha256
+            && released[0]["offset_ns"] == rows[0]["offsets_ns"]["request_retained"]
+            && released[0]["detail"]["request_sha256"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64),
+        "RETAINED_PRIOR_OFFER_EVENTS",
+    )?;
+    Ok(
+        json!({"schema":"cec-llwr-retained-prior-offer-v1","attempt_id":row["attempt_id"],
+        "trace":row["driver_trace"],"events":events_pin,"typed_input":old_input_pin,"ack_evidence":row["diagnosis"],
+        "original_clock":binding["clock"],"resumed_indices":[1],"newly_offered_indices":(2..=100).collect::<Vec<_>>(),
+        "prior_offers":[{"index":1,"trace":row["driver_trace"],"clock":binding["clock"],
+            "started_ns":rows[0]["started_ns"],"deadline_ns":rows[0]["deadline_ns"],
+            "command_sha256":released[0]["detail"]["command_sha256"],"request_sha256":released[0]["detail"]["request_sha256"]}]}),
+    )
+}
 fn validate_retained(
     input: &RetainedM4Input,
     plan: &Plan,
     plan_path: &Path,
     concurrent_path: &Path,
     socket_root: &Path,
-) -> Result<(BTreeMap<usize, Preparation>, BTreeMap<usize, String>)> {
+) -> Result<(BTreeMap<usize, Preparation>, BTreeMap<usize, String>, Value)> {
     let _ = RETAINED_M4_INPUT_SCHEMA;
     need(retained_stage_shape(input), "RETAINED_STAGE100_REQUIRED")?;
     need(
@@ -766,7 +1064,7 @@ fn validate_retained(
             == 1000,
         "RETAINED_ORIGINAL_TRANSACTION_DUPLICATE",
     )?;
-    let selected_transactions = original_transactions
+    let selected_transactions: BTreeMap<usize, String> = original_transactions
         .into_iter()
         .filter(|(index, _)| *index <= RETAINED_STAGE_PAYMENTS)
         .collect();
@@ -990,7 +1288,8 @@ fn validate_retained(
             },
         );
     }
-    Ok((preparations, selected_transactions))
+    let prior_stage = retained_prior_stage(input, &selected_transactions)?;
+    Ok((preparations, selected_transactions, prior_stage))
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1617,6 +1916,57 @@ fn before_operation(log: &Log, deadline: Instant, legacy: &'static str) -> Resul
         },
     )
 }
+// A complete frame, including its newline, must fit the existing consumer cap.
+const MAX_EVENT_LINE: usize = 256 * 1024;
+fn public_age_event_detail(directory: &Path, detail: &Value) -> Result<Value> {
+    need(
+        detail["status"] == "PASS_NATIVE_ANCESTRY_AGE_ONLY"
+            && matches!(detail["anchor_population"].as_u64(), Some(100 | 1000)),
+        "M4_AGE_EVENT_BINDING",
+    )?;
+    // Store the complete driver receipt, including the verified helper receipt's
+    // anchors/input pins and every driver clock augmentation. The full value also
+    // remains in the trace; neither it nor the helper's age-evidence is truncated.
+    let path = directory.join("m4-public-age-driver-receipt.json");
+    let encoded = checked(serde_json::to_vec(detail), "M4_AGE_EVENT_ENCODING")?;
+    need(encoded.len() < 32 * MAX_PLAN, "M4_AGE_EVENT_RECEIPT_BOUND")?;
+    write_new(&path, detail)?;
+    let stored = read(&path, 32 * MAX_PLAN)?;
+    need(
+        checked(
+            serde_json::from_slice::<Value>(&stored),
+            "M4_AGE_EVENT_ENCODING",
+        )? == *detail,
+        "M4_AGE_EVENT_RECEIPT_CHANGED",
+    )?;
+    let mut compact = json!({
+        "schema":"cec-llwr-m4-age-journal-reference-v1",
+        "full_driver_receipt":{"path":checked(fs::canonicalize(&path),"M4_AGE_EVENT_PATH")?,
+            "sha256":hash(&stored)},
+        "full_driver_receipt_bytes":stored.len(),
+        "full_receipt_preserved_in_trace":true
+    });
+    for field in [
+        "status",
+        "anchor_population",
+        "authenticated_height",
+        "all_held_barrier_ns",
+        "age_phase_started_ns",
+        "preparation_clock_epoch",
+        "new_driver_age_call_started_ns",
+        "new_driver_live_held_barrier_ns",
+        "new_driver_original_recheck_completed_ns",
+        "new_driver_held_count",
+        "new_driver_previously_released_count",
+        "final_tip_observation_driver_bounds_ns",
+        "age_receipt_returned_ns",
+    ] {
+        if let Some(value) = detail.get(field) {
+            compact[field] = value.clone();
+        }
+    }
+    Ok(compact)
+}
 impl Evidence {
     fn emit(&mut self, index: usize, stage: &str, detail: Value) -> Result<()> {
         let at = detail
@@ -1628,7 +1978,13 @@ impl Evidence {
         {
             self.capacity_observation["public_age"] = detail.clone();
         }
-        if index == usize::MAX && stage == "all_genuine_proofs_held_before_offer" {
+        if index == usize::MAX && stage == "all_original_proofs_rechecked_before_new_offers" {
+            self.capacity_observation["original_proofs_rechecked"] = detail["count"].clone();
+            self.capacity_observation["original_proofs_rechecked_at_ns"] = json!(at);
+            self.capacity_observation["held_count"] = detail["held_count"].clone();
+            self.capacity_observation["previously_released_count"] =
+                detail["previously_released_count"].clone();
+        } else if index == usize::MAX && stage == "all_genuine_proofs_held_before_offer" {
             self.capacity_observation["held_count"] = detail["count"].clone();
             self.capacity_observation["held_at_ns"] = json!(at);
         } else if index == usize::MAX && stage == "fixed_offer_window_started" {
@@ -1639,12 +1995,16 @@ impl Evidence {
             self.capacity_observation["offered_interval_ms"] =
                 detail["offered_interval_ms"].clone();
         }
+        let journal_detail = if index == usize::MAX && stage == "m4_public_age_verified" {
+            public_age_event_detail(&self.directory, &detail)?
+        } else {
+            detail.clone()
+        };
         let event = json!({"schema":"cec-llwr-runtime-event-v1","index":index,
-            "stage":stage,"offset_ns":at,"detail":detail});
-        checked(
-            serde_json::to_writer(&mut self.journal, &event),
-            "JOURNAL_ENCODING",
-        )?;
+            "stage":stage,"offset_ns":at,"detail":journal_detail});
+        let encoded = checked(serde_json::to_vec(&event), "JOURNAL_ENCODING")?;
+        need(encoded.len() < MAX_EVENT_LINE, "JOURNAL_EVENT_LINE_BOUND")?;
+        checked(self.journal.write_all(&encoded), "JOURNAL_IO")?;
         checked(self.journal.write_all(b"\n"), "JOURNAL_IO")?;
         checked(self.journal.sync_all(), "JOURNAL_IO")?;
         if let Some(row) = self.rows.get_mut(index) {
@@ -1652,6 +2012,9 @@ impl Evidence {
                 row["offsets_ns"][stage] = json!(at);
             }
             match stage {
+                "prior_offer_observation_started" => {
+                    row["resumed_observation_started_ns"] = json!(at);
+                }
                 "user_action" => {
                     row["started_ns"] = json!(at);
                     row["deadline_ns"] = json!(at.saturating_add(ACTION_SECONDS * 1_000_000_000));
@@ -1709,6 +2072,14 @@ impl Evidence {
                     }
                     row["spendable"] = json!(true);
                     row["finished_ns"] = json!(at);
+                    if !row["prior_offer"].is_null() {
+                        row["resumed_observation_finished_ns"] = json!(at);
+                        row["resumed_observation_duration_ns"] =
+                            row["resumed_observation_started_ns"]
+                                .as_u64()
+                                .map(|start| at.saturating_sub(start))
+                                .map_or(Value::Null, |duration| json!(duration));
+                    }
                 }
                 "failure" => {
                     if self.execution_end.is_some() {
@@ -1759,9 +2130,14 @@ impl Evidence {
         }
         Ok(())
     }
-    fn response(&mut self, index: usize, response: &RuntimeResponse) -> Result<()> {
+    fn response(
+        &mut self,
+        index: usize,
+        response: &RuntimeResponse,
+        delivery: Option<&TypedRuntimeCommand>,
+    ) -> Result<()> {
         need(
-            retained_response_transaction_matches(&self.rows[index], response),
+            retained_response_role_matches(&self.rows[index], response, delivery),
             "RETAINED_TRANSACTION_CHANGED",
         )?;
         self.emit(
@@ -1776,6 +2152,28 @@ impl Evidence {
         }
         if matches!(response.status, ResponseStatus::Accepted) {
             self.emit(index, "locally_admitted", Value::Null)?;
+        }
+        if self.rows[index]["original_retained_tx_id_hex"]
+            .as_str()
+            .is_some()
+            && matches!(delivery, Some(TypedRuntimeCommand::Release { .. }))
+            && matches!(
+                response.command_progress,
+                Some(
+                    CommandProgress::Released
+                        | CommandProgress::AuthenticatedFinal
+                        | CommandProgress::CheckpointIncluded
+                        | CommandProgress::Spendable
+                )
+            )
+        {
+            // Nonquery ACK is delivery evidence only. Financial flags require
+            // a subsequent CommandStatus reply with the exact original tx ID.
+            return self.emit(
+                index,
+                "release_ack_observed",
+                json!({"progress":response.command_progress}),
+            );
         }
         match response.command_progress {
             Some(CommandProgress::ProvedHeld) => self.emit(index, "proof_held", Value::Null)?,
@@ -1832,7 +2230,35 @@ fn user_action(log: &Log, index: usize, started: Instant, mut detail: Value) -> 
     event(log, index, "user_action", detail)
 }
 fn response(log: &Log, index: usize, value: &RuntimeResponse) -> Result<()> {
-    checked(log.lock(), "JOURNAL_LOCK")?.response(index, value)
+    checked(log.lock(), "JOURNAL_LOCK")?.response(index, value, None)
+}
+fn delivery_response(
+    log: &Log,
+    index: usize,
+    value: &RuntimeResponse,
+    exact: &TypedRuntimeCommand,
+) -> Result<()> {
+    checked(log.lock(), "JOURNAL_LOCK")?.response(index, value, Some(exact))
+}
+fn validate_query_response(
+    log: &Log,
+    index: usize,
+    command: &str,
+    value: &RuntimeResponse,
+) -> Result<()> {
+    let evidence = checked(log.lock(), "JOURNAL_LOCK")?;
+    need(
+        retained_query_command_matches(&evidence.rows[index], value, command),
+        "RETAINED_COMMAND_CHANGED",
+    )?;
+    need(
+        retained_response_transaction_matches(&evidence.rows[index], value),
+        "RETAINED_TRANSACTION_CHANGED",
+    )
+}
+fn query_response(log: &Log, index: usize, command: &str, value: &RuntimeResponse) -> Result<()> {
+    validate_query_response(log, index, command, value)?;
+    checked(log.lock(), "JOURNAL_LOCK")?.response(index, value, None)
 }
 fn admit(
     environment: &RuntimeEnvironment,
@@ -2135,7 +2561,7 @@ fn retry_delivery(
         budget.max = finite_attempts(deadline, budget.interval);
     }
     let mut reply = checked(client.deliver_once(retained), "IPC_DELIVERY_UNKNOWN")?;
-    response(log, index, &reply)?;
+    delivery_response(log, index, &reply, &exact)?;
     for attempt in 0..retries {
         if !matches!(
             reply.status,
@@ -2166,7 +2592,7 @@ fn retry_delivery(
             json!({"attempt":attempt+1}),
         )?;
         reply = checked(client.deliver_once(&same), "IPC_DELIVERY_UNKNOWN")?;
-        response(log, index, &reply)?;
+        delivery_response(log, index, &reply, &exact)?;
     }
     need(
         !matches!(reply.status, ResponseStatus::Refused),
@@ -2204,13 +2630,16 @@ fn progress(
         )?;
         match client.command_status(id) {
             Ok(reply) => {
+                // Association validation applies to EVERY reply, including a
+                // response whose emitted status/progress/tx signature repeats.
+                validate_query_response(log, index, id, &reply)?;
                 let signature = hash(&checked(
                     serde_json::to_vec(&json!({"status":reply.status,
                     "progress":reply.command_progress,"tx":reply.transaction_id_hex})),
                     "IPC_ENCODING",
                 )?);
                 if signature != last {
-                    response(log, index, &reply)?;
+                    query_response(log, index, id, &reply)?;
                     last = signature;
                 }
                 if let Some(id) = reply.transaction_id_hex {
@@ -2504,9 +2933,14 @@ fn verify_held_age(
     output_directory: &Path,
 ) -> Result<Value> {
     let origin = checked(log.lock(), "JOURNAL_LOCK")?.origin;
-    let barrier = checked(log.lock(), "JOURNAL_LOCK")?.capacity_observation["held_at_ns"]
-        .as_u64()
-        .ok_or(Failure("M4_AGE_ALL_HELD_BARRIER"))?;
+    let resumed = !checked(log.lock(), "JOURNAL_LOCK")?.rows[1]["prior_offer"].is_null();
+    let barrier = checked(log.lock(), "JOURNAL_LOCK")?.capacity_observation[if resumed {
+        "original_proofs_rechecked_at_ns"
+    } else {
+        "held_at_ns"
+    }]
+    .as_u64()
+    .ok_or(Failure("M4_AGE_ALL_HELD_BARRIER"))?;
     let phase_started = ns(origin);
     let (historical_barrier, historical_age_start) = retained
         .map(|r| {
@@ -2521,7 +2955,10 @@ fn verify_held_age(
         log,
         usize::MAX,
         "m4_public_age_started",
-        json!({"all_held_barrier_ns":barrier,"age_phase_started_ns":phase_started,"held_count":prepared.len(),"offered_count":0,"maximum_phase_seconds":120,"scope":"extra_preparation_observation; native_header_age_only"}),
+        json!({"original_recheck_completed_ns":barrier,"age_phase_started_ns":phase_started,
+            "held_count":prepared.len()-usize::from(resumed),"previously_released_count":usize::from(resumed),
+            "selected_original_proofs":prepared.len(),"new_offered_count":0,"maximum_phase_seconds":120,
+            "scope":"extra_preparation_observation; native_header_age_only"}),
     )?;
     let anchors = (1..=retained.map_or(1000, |r| r.stage_payment_count))
         .map(|index| {
@@ -2617,7 +3054,13 @@ fn verify_held_age(
                 if retained.is_some() {
                     receipt["preparation_clock_epoch"] = json!("OLD_M4_DRIVER_OFFSET_EPOCH");
                     receipt["new_driver_age_call_started_ns"] = json!(phase_started);
-                    receipt["new_driver_live_held_barrier_ns"] = json!(barrier);
+                    if resumed {
+                        receipt["new_driver_original_recheck_completed_ns"] = json!(barrier);
+                        receipt["new_driver_held_count"] = json!(99);
+                        receipt["new_driver_previously_released_count"] = json!(1);
+                    } else {
+                        receipt["new_driver_live_held_barrier_ns"] = json!(barrier);
+                    }
                 }
                 receipt["total_preparation_observation_ns"] =
                     json!(ns(origin).saturating_sub(phase_started));
@@ -2706,8 +3149,165 @@ fn retained_response_transaction_matches(row: &Value, response: &RuntimeResponse
         ),
     }
 }
+// Runtime IPC exposes the public transaction ID only to CommandStatus queries.
+// Retained release acknowledgments must bind their typed request/command instead.
+fn retained_response_role_matches(
+    row: &Value,
+    response: &RuntimeResponse,
+    delivery: Option<&TypedRuntimeCommand>,
+) -> bool {
+    if row["original_retained_tx_id_hex"].as_str().is_some() {
+        if let Some(TypedRuntimeCommand::Release { command_id }) = delivery {
+            if response.transaction_id_hex.is_some()
+                || row["original_retained_command_sha256"]
+                    .as_str()
+                    .is_some_and(|expected| hash(command_id.as_bytes()) != expected)
+                || response
+                    .command_id
+                    .as_deref()
+                    .is_some_and(|seen| seen != command_id.as_str())
+            {
+                return false;
+            }
+            // Scan-active Release returns deferred() with neither command nor
+            // progress. An unavailable transport may likewise return Unknown.
+            // These are retryable gaps, never positive payment observations.
+            if matches!(
+                response.status,
+                ResponseStatus::Deferred | ResponseStatus::Unknown
+            ) && response.command_progress.is_none()
+            {
+                return true;
+            }
+            if response.command_id.as_deref() == Some(command_id.as_str())
+                && matches!(response.status, ResponseStatus::Observed)
+                && matches!(
+                    response.command_progress,
+                    Some(
+                        CommandProgress::Released
+                            | CommandProgress::AuthenticatedFinal
+                            | CommandProgress::CheckpointIncluded
+                            | CommandProgress::Spendable
+                    )
+                )
+                && response.error_code.is_none()
+            {
+                return true;
+            }
+        }
+    }
+    retained_response_transaction_matches(row, response)
+}
+fn retained_query_command_matches(row: &Value, response: &RuntimeResponse, command: &str) -> bool {
+    if row["original_retained_tx_id_hex"].as_str().is_none() {
+        return true;
+    }
+    match response.command_id.as_deref() {
+        Some(seen) => seen == command,
+        None => {
+            matches!(
+                response.status,
+                ResponseStatus::Deferred | ResponseStatus::Unknown
+            ) && response.command_progress.is_none()
+                && response.transaction_id_hex.is_none()
+        }
+    }
+}
 fn exact_retained_held_response(response: &RuntimeResponse, command_id: &str, tx: &str) -> bool {
     exact_held_response(response, command_id) && response.transaction_id_hex.as_deref() == Some(tx)
+}
+fn retained_no_progress_gap(response: &RuntimeResponse, command: &str) -> bool {
+    matches!(
+        response.status,
+        ResponseStatus::Deferred | ResponseStatus::Unknown
+    ) && response.command_progress.is_none()
+        && response.transaction_id_hex.is_none()
+        && response
+            .command_id
+            .as_deref()
+            .is_none_or(|seen| seen == command)
+}
+fn exact_retained_recheck_response(
+    response: &RuntimeResponse,
+    command: &str,
+    tx: &str,
+    resumed: bool,
+) -> bool {
+    response.command_id.as_deref() == Some(command)
+        && response.transaction_id_hex.as_deref() == Some(tx)
+        && response.error_code.is_none()
+        && matches!(
+            response.status,
+            ResponseStatus::Accepted | ResponseStatus::Observed
+        )
+        && if resumed {
+            matches!(
+                response.command_progress,
+                Some(
+                    CommandProgress::Released
+                        | CommandProgress::AuthenticatedFinal
+                        | CommandProgress::CheckpointIncluded
+                        | CommandProgress::Spendable
+                )
+            )
+        } else {
+            matches!(response.command_progress, Some(CommandProgress::ProvedHeld))
+        }
+}
+fn query_retained_original(
+    client: &RuntimeClient,
+    original: &RetainedCommand,
+    command: &str,
+    tx: &str,
+    resumed: bool,
+    log: &Log,
+    index: usize,
+    deadline: Instant,
+) -> Result<RuntimeResponse> {
+    let interval = checked(log.lock(), "JOURNAL_LOCK")?.poll.interval;
+    let ceiling = finite_attempts(deadline, interval);
+    for _ in 0..ceiling {
+        before_operation(log, deadline, "RETAINED_REOPEN_DEADLINE")?;
+        poll_count(log, index, "preparation_status")?;
+        let reply = checked(
+            client.query_original(original),
+            "RETAINED_HELD_QUERY_UNKNOWN",
+        )?;
+        need(
+            reply
+                .command_id
+                .as_deref()
+                .is_none_or(|seen| seen == command),
+            "RETAINED_COMMAND_CHANGED",
+        )?;
+        need(
+            reply
+                .transaction_id_hex
+                .as_deref()
+                .is_none_or(|seen| seen == tx),
+            "RETAINED_TRANSACTION_CHANGED",
+        )?;
+        if retained_no_progress_gap(&reply, command) {
+            if let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                thread::sleep(left.min(interval));
+            }
+            continue;
+        }
+        need(
+            reply.transaction_id_hex.as_deref() == Some(tx),
+            "RETAINED_TRANSACTION_CHANGED",
+        )?;
+        need(
+            exact_retained_recheck_response(&reply, command, tx, resumed),
+            if resumed {
+                "RETAINED_PRIOR_NOT_RELEASED"
+            } else {
+                "RETAINED_NOT_HELD"
+            },
+        )?;
+        return Ok(reply);
+    }
+    Err(Failure("RETAINED_RECHECK_UNKNOWN"))
 }
 fn issue(
     session: &Session,
@@ -2738,9 +3338,59 @@ fn issue(
                     .is_none_or(|h| old.request_sha256_hex() == h),
             "ORIGINAL_COMMAND_CHANGED",
         )?;
+        let prior = checked(log.lock(), "JOURNAL_LOCK")?.rows[index]["prior_offer"].clone();
+        if !prior.is_null() {
+            // The immutable failed attempt already offered/released this intent.
+            // Query its persisted progress; never retain/deliver another Release.
+            let tx =
+                checked(log.lock(), "JOURNAL_LOCK")?.rows[index]["original_retained_tx_id_hex"]
+                    .as_str()
+                    .ok_or(Failure("RETAINED_ORIGINAL_TRANSACTION"))?
+                    .to_owned();
+            query_retained_original(
+                &client,
+                &old,
+                &prepared.command_id,
+                &tx,
+                true,
+                log,
+                index,
+                deadline,
+            )?;
+            checked(log.lock(), "JOURNAL_LOCK")?
+                .resumes
+                .insert(index, prepared.command_id.clone());
+            event(
+                log,
+                index,
+                "prior_offer_observation_started",
+                json!({"prior_offer":prior,
+                "no_new_prepare_or_release":true}),
+            )?;
+            let result = progress(&client, &prepared.command_id, deadline, false, log, index);
+            session.snapshot_action(index, &prepared.command_id, before_backend)?;
+            return result;
+        }
         // Reopening must report the persisted genuine held outbox. We may not
         // manufacture a new proof when the saved preparation disappears.
-        let original = checked(client.query_original(&old), "ORIGINAL_HELD_QUERY_UNKNOWN")?;
+        let expected =
+            checked(log.lock(), "JOURNAL_LOCK")?.rows[index]["original_retained_tx_id_hex"]
+                .as_str()
+                .map(str::to_owned);
+        let original = if let Some(tx) = expected {
+            query_retained_original(
+                &client,
+                &old,
+                &prepared.command_id,
+                &tx,
+                false,
+                log,
+                index,
+                deadline,
+            )?
+        } else {
+            checked(client.query_original(&old), "ORIGINAL_HELD_QUERY_UNKNOWN")?
+        };
         need(
             exact_held_response(&original, &prepared.command_id),
             "ORIGINAL_NOT_HELD",
@@ -3147,6 +3797,14 @@ fn late_original_query(
     poll_count(log, index, "late_status")?;
     if let Ok(reply) = sender.client()?.command_status(command) {
         need(
+            retained_query_command_matches(
+                &checked(log.lock(), "JOURNAL_LOCK")?.rows[index],
+                &reply,
+                command,
+            ),
+            "RETAINED_COMMAND_CHANGED",
+        )?;
+        need(
             retained_response_transaction_matches(
                 &checked(log.lock(), "JOURNAL_LOCK")?.rows[index],
                 &reply,
@@ -3453,10 +4111,12 @@ fn bulk(
                         let command=checked(client.load_retained_file(&slot.client_state.join(format!("{}.request.json",prepared[&index].local_request_id))),"RETAINED_PREPARE_LOAD")?;
                         need(command.command_id()==Some(prepared[&index].command_id.as_str()) && command.request_sha256_hex()==associations[&index].2,"RETAINED_PREPARE_CHANGED")?;
                         before_operation(&log,preparation_phase_end,"RETAINED_REOPEN_DEADLINE")?;
-                        let reply=checked(client.query_original(&command),"RETAINED_HELD_QUERY_UNKNOWN")?;
-                        need(exact_held_response(&reply,&prepared[&index].command_id),"RETAINED_NOT_HELD")?;
-                        need(exact_retained_held_response(&reply,&prepared[&index].command_id,&associations[&index].3),"RETAINED_TRANSACTION_CHANGED")?;
-                        event(&log,index,"retained_held_preflight",json!({"command_sha256":hash(prepared[&index].command_id.as_bytes()),"request_sha256":command.request_sha256_hex(),"transaction_id_hex":reply.transaction_id_hex}))
+                        let resumed = !checked(log.lock(), "JOURNAL_LOCK")?.rows[index]["prior_offer"].is_null();
+                        let reply=query_retained_original(&client,&command,&prepared[&index].command_id,
+                            &associations[&index].3,resumed,&log,index,preparation_phase_end)?;
+                        event(&log,index,if resumed {"retained_prior_release_preflight"} else {"retained_held_preflight"},
+                            json!({"command_sha256":hash(prepared[&index].command_id.as_bytes()),"request_sha256":command.request_sha256_hex(),
+                                "transaction_id_hex":reply.transaction_id_hex,"current_progress":reply.command_progress,"no_new_proof":true}))
                     })();
                     let stopped=session.stop();
                     outcome?; stopped?;
@@ -3483,11 +4143,17 @@ fn bulk(
         workers.cancel.store(true, Ordering::Release);
         workers.join()?;
         need(rechecked.len() == count, "RETAINED_ALL_SELECTED_NOT_HELD")?;
+        let resumed = !checked(log.lock(), "JOURNAL_LOCK")?.rows[1]["prior_offer"].is_null();
         event(
             log,
             usize::MAX,
-            "all_genuine_proofs_held_before_offer",
-            json!({"count":count,"scope":"NEW_DRIVER_ALL_SELECTED_ORIGINAL_HELD_RECHECKED","historical_population":1000,"new_proof_jobs":0}),
+            if resumed {
+                "all_original_proofs_rechecked_before_new_offers"
+            } else {
+                "all_genuine_proofs_held_before_offer"
+            },
+            json!({"count":count,"held_count":if resumed {99} else {100},"previously_released_count":if resumed {1} else {0},
+                "scope":"NEW_DRIVER_SELECTED_ORIGINAL_IDENTITIES_RECHECKED","historical_population":1000,"new_proof_jobs":0}),
         )?;
         held_preparation_deadline = Some(
             (preparation_phase_end + Duration::from_secs(input.bounds.age_seconds))
@@ -3851,8 +4517,10 @@ fn bulk(
     }
     drop(ready);
     let interval = Duration::from_millis(concurrent.arrival_interval_ms);
+    let resumed = !checked(log.lock(), "JOURNAL_LOCK")?.rows[1]["prior_offer"].is_null();
+    let new_offer_count = count - usize::from(resumed);
     let offered_duration = Duration::from_millis(if retained.is_some() {
-        count as u64 * concurrent.arrival_interval_ms
+        new_offer_count as u64 * concurrent.arrival_interval_ms
     } else {
         concurrent.offered_interval_ms
     });
@@ -3898,13 +4566,17 @@ fn bulk(
     } else {
         None
     };
-    let mut offer_detail = json!({"count":count,
+    let mut offer_detail = json!({"count":new_offer_count,"selected_original_count":count,
+        "previously_offered_observed_count":usize::from(resumed),
         "arrival_interval_ms":concurrent.arrival_interval_ms,"offered_interval_ms":offered_duration.as_millis(),
         "drain_seconds":concurrent.drain_seconds});
     if let Some(gap) = age_to_offer {
         offer_detail["final_tip_observation_to_offer_origin_upper_bound_ns"] = json!(gap);
-        offer_detail["age_scope"] =
-            json!("bounded preoffer observation; head may advance after observation");
+        offer_detail["age_scope"] = json!(if resumed {
+            "bounded observation before99 new offers; prior1 already offered; head may advance"
+        } else {
+            "bounded preoffer observation; head may advance after observation"
+        });
     }
     event(log, usize::MAX, "fixed_offer_window_started", offer_detail)?;
     let (offers_log, actions, offer_slots, cancel) = (
@@ -3919,7 +4591,16 @@ fn bulk(
             if cancel.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let planned = offer_origin + interval * (index - 1) as u32;
+            if resumed && index == 1 {
+                let job = Job { index, action: actions[index].clone(),
+                    slot: offer_slots[&actions[index].sender_config].clone(),
+                    prepared: prepared.remove(&index), offered: Instant::now(),
+                    deadline: drain_end, target_deadline: offer_origin };
+                checked(send.send(job), "PRIOR_OBSERVATION_QUEUE")?;
+                continue;
+            }
+            let ordinal = index - 1 - usize::from(resumed);
+            let planned = offer_origin + interval * ordinal as u32;
             let due = next_offer_time(planned, last_offer, interval, observing);
             if let Some(left) = offer_wait_end(due,drain_end,observing).checked_duration_since(Instant::now()) {
                 thread::sleep(left);
@@ -3942,7 +4623,7 @@ fn bulk(
                 &offers_log,
                 index,
                 offered,
-                json!({"scheduled_offset_ms":interval.as_millis()*(index-1) as u128,
+                json!({"scheduled_offset_ms":interval.as_millis()*ordinal as u128,
                     "offer_lateness_ns":offered.duration_since(planned).as_nanos().to_string(),
                     "offered_after_target_window":offered>=offer_end,
                     "offered_after_target_drain":offered>=target_drain_end}),
@@ -4567,43 +5248,44 @@ fn run() -> Result<bool> {
         .as_ref()
         .map(|raw| checked(serde_json::from_slice(raw), "RETAINED_INPUT_ENCODING"))
         .transpose()?;
-    let (retained_preparations, retained_transactions) = if let Some(input) = &retained {
-        need(
-            cell == "M4"
-                && observation(&plan)
-                && concurrent
+    let (retained_preparations, retained_transactions, retained_prior) =
+        if let Some(input) = &retained {
+            need(
+                cell == "M4"
+                    && observation(&plan)
+                    && concurrent.as_ref().is_some_and(|c| {
+                        c.measured_actions == 1000 && c.arrival_interval_ms == 250
+                    }),
+                "RETAINED_M4_ONLY",
+            )?;
+            need(
+                retained_sha.as_ref().and_then(|s| s.to_str())
+                    == retained_raw.as_ref().map(|r| hash(r)).as_deref(),
+                "RETAINED_INPUT_HASH",
+            )?;
+            let preparations = validate_retained(
+                input,
+                &plan,
+                &plan_path,
+                &PathBuf::from(&args[7]),
+                &socket_root,
+            )?;
+            let control = input
+                .original_cells
+                .iter()
+                .find(|c| c.cell == "M4_CAPACITY")
+                .ok_or(Failure("RETAINED_CAPACITY_PRODUCER"))?;
+            verify_capacity_prerequisite_adapter(
+                concurrent
                     .as_ref()
-                    .is_some_and(|c| c.measured_actions == 1000 && c.arrival_interval_ms == 250),
-            "RETAINED_M4_ONLY",
-        )?;
-        need(
-            retained_sha.as_ref().and_then(|s| s.to_str())
-                == retained_raw.as_ref().map(|r| hash(r)).as_deref(),
-            "RETAINED_INPUT_HASH",
-        )?;
-        let preparations = validate_retained(
-            input,
-            &plan,
-            &plan_path,
-            &PathBuf::from(&args[7]),
-            &socket_root,
-        )?;
-        let control = input
-            .original_cells
-            .iter()
-            .find(|c| c.cell == "M4_CAPACITY")
-            .ok_or(Failure("RETAINED_CAPACITY_PRODUCER"))?;
-        verify_capacity_prerequisite_adapter(
-            concurrent
-                .as_ref()
-                .ok_or(Failure("CONCURRENT_PLAN_REQUIRED"))?,
-            &plan,
-            &control.producer.sha256,
-        )?;
-        preparations
-    } else {
-        (BTreeMap::new(), BTreeMap::new())
-    };
+                    .ok_or(Failure("CONCURRENT_PLAN_REQUIRED"))?,
+                &plan,
+                &control.producer.sha256,
+            )?;
+            preparations
+        } else {
+            (BTreeMap::new(), BTreeMap::new(), Value::Null)
+        };
     let evidence_directory = retained
         .as_ref()
         .map_or(plan.output_directory.clone(), |r| {
@@ -4779,6 +5461,21 @@ fn run() -> Result<bool> {
     }
     for (index, tx) in &retained_transactions {
         preserve_original_held_transaction(&mut rows[*index], tx);
+        rows[*index]["original_retained_command_sha256"] = json!(
+            retained
+                .as_ref()
+                .ok_or(Failure("RETAINED_ORIGINAL_COMMAND"))?
+                .entries[*index - 1]
+                .command_sha256
+        );
+    }
+    if !retained_prior.is_null() {
+        rows[1]["prior_offer"] = retained_prior["prior_offers"][0].clone();
+        rows[1]["offered"] = json!(false);
+        rows[1]["status"] = json!("UNKNOWN");
+        rows[1]["dispatched"] = Value::Null;
+        rows[1]["started_ns"] = Value::Null;
+        rows[1]["deadline_ns"] = Value::Null;
     }
     let origin = Instant::now();
     let log = Arc::new(Mutex::new(Evidence {
@@ -4856,7 +5553,15 @@ fn run() -> Result<bool> {
         metadata["historical_preparation_clock"] = json!(input.historical_preparation_clock);
         metadata["retained_input_sha256"] = json!(retained_raw.as_ref().map(|r| hash(r)));
         metadata["measured_denominator"] = json!(100);
-        metadata["offered_interval_ms"] = json!(25000);
+        metadata["prior_stage"] = retained_prior.clone();
+        metadata["new_offer_population"] = json!(if retained_prior.is_null() { 100 } else { 99 });
+        metadata["prior_offer_observation_population"] =
+            json!(if retained_prior.is_null() { 0 } else { 1 });
+        metadata["offered_interval_ms"] = json!(if retained_prior.is_null() {
+            25000
+        } else {
+            24750
+        });
         metadata["stage_scope"] =
             json!("OWNER_SELECTED_STAGE100_DIAGNOSTIC_ORIGINAL_FULL1000_PLAN_IMMUTABLE");
         metadata["m4_preparation_workers"] = json!(0);
@@ -5665,7 +6370,9 @@ mod plan_tests {
         }
         fs::write(evidence.join("file"), b"public fixture").unwrap();
         assert_eq!(
-            prospective_directory_inside(&root, &evidence.join("file/child")).unwrap_err().0,
+            prospective_directory_inside(&root, &evidence.join("file/child"))
+                .unwrap_err()
+                .0,
             "RETAINED_OUTPUT_ANCESTOR"
         );
         for (name, target) in [
@@ -5780,6 +6487,280 @@ mod plan_tests {
         ));
         reply.command_progress = Some(CommandProgress::Unknown);
         assert!(retained_response_transaction_matches(&saved, &reply));
+        drop(log);
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn retained_release_ack_is_bound_to_delivery_role_and_preserves_original_transaction() {
+        let id = "ab".repeat(16);
+        let tx = "cd".repeat(32);
+        let log = observation_log(2, Duration::from_secs(10));
+        preserve_original_held_transaction(&mut log.lock().unwrap().rows[1], &tx);
+        let exact = TypedRuntimeCommand::Release {
+            command_id: id.clone(),
+        };
+        let mut reply = RuntimeResponse::new(ResponseStatus::Observed);
+        reply.command_id = Some(id.clone());
+        reply.command_progress = Some(CommandProgress::Released);
+        let row = log.lock().unwrap().rows[1].clone();
+        assert!(!retained_response_role_matches(&row, &reply, None));
+        assert!(retained_response_role_matches(&row, &reply, Some(&exact)));
+        let wrong_role = TypedRuntimeCommand::CommandStatus {
+            command_id: id.clone(),
+        };
+        assert!(!retained_response_role_matches(
+            &row,
+            &reply,
+            Some(&wrong_role)
+        ));
+        reply.command_id = Some("ef".repeat(16));
+        assert!(!retained_response_role_matches(&row, &reply, Some(&exact)));
+        assert!(!retained_query_command_matches(&row, &reply, &id));
+        reply.command_id = Some(id.clone());
+        reply.transaction_id_hex = Some("ef".repeat(32));
+        assert!(!retained_response_role_matches(&row, &reply, Some(&exact)));
+        assert!(!retained_response_role_matches(&row, &reply, None));
+        reply.transaction_id_hex = Some(tx.clone());
+        assert!(!retained_response_role_matches(&row, &reply, Some(&exact)));
+        assert!(retained_response_role_matches(&row, &reply, None));
+        reply.transaction_id_hex = None;
+        delivery_response(&log, 1, &reply, &exact).unwrap();
+        assert_eq!(log.lock().unwrap().rows[1]["tx_id_hex"], tx);
+        assert_eq!(
+            query_response(&log, 1, &id, &reply).unwrap_err().0,
+            "RETAINED_TRANSACTION_CHANGED"
+        );
+        reply.transaction_id_hex = Some(tx);
+        reply.command_id = Some("ef".repeat(16));
+        assert_eq!(
+            query_response(&log, 1, &id, &reply).unwrap_err().0,
+            "RETAINED_COMMAND_CHANGED"
+        );
+        let directory = log.lock().unwrap().directory.clone();
+        drop(log);
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn retained_deferred_gaps_and_repeated_query_signatures_preserve_strict_identity() {
+        let id = "ab".repeat(16);
+        let tx = "cd".repeat(32);
+        let log = observation_log(2, Duration::from_secs(10));
+        preserve_original_held_transaction(&mut log.lock().unwrap().rows[1], &tx);
+        let exact = TypedRuntimeCommand::Release {
+            command_id: id.clone(),
+        };
+        let row = log.lock().unwrap().rows[1].clone();
+        for status in [ResponseStatus::Deferred, ResponseStatus::Unknown] {
+            // Exact response shape used by backend scan-active deferred().
+            let mut gap = RuntimeResponse::new(status);
+            assert!(retained_response_role_matches(&row, &gap, Some(&exact)));
+            assert!(retained_query_command_matches(&row, &gap, &id));
+            delivery_response(&log, 1, &gap, &exact).unwrap();
+            validate_query_response(&log, 1, &id, &gap).unwrap();
+            gap.command_id = Some("ef".repeat(16));
+            assert!(!retained_response_role_matches(&row, &gap, Some(&exact)));
+            assert_eq!(
+                validate_query_response(&log, 1, &id, &gap).unwrap_err().0,
+                "RETAINED_COMMAND_CHANGED"
+            );
+            gap.command_id = Some(id.clone());
+            gap.transaction_id_hex = Some("ef".repeat(32));
+            assert!(!retained_response_role_matches(&row, &gap, Some(&exact)));
+            assert_eq!(
+                validate_query_response(&log, 1, &id, &gap).unwrap_err().0,
+                "RETAINED_TRANSACTION_CHANGED"
+            );
+        }
+        let mut first = RuntimeResponse::new(ResponseStatus::Observed);
+        first.command_id = Some(id.clone());
+        first.command_progress = Some(CommandProgress::Released);
+        first.transaction_id_hex = Some(tx);
+        let signature = |reply: &RuntimeResponse| {
+            hash(
+                &serde_json::to_vec(
+                    &json!({"status":reply.status,"progress":reply.command_progress,
+                "tx":reply.transaction_id_hex}),
+                )
+                .unwrap(),
+            )
+        };
+        validate_query_response(&log, 1, &id, &first).unwrap();
+        let mut repeated = first.clone();
+        repeated.command_id = Some("ef".repeat(16));
+        assert_eq!(signature(&first), signature(&repeated));
+        // The exact validation invoked before de-duplication still refuses it.
+        assert_eq!(
+            validate_query_response(&log, 1, &id, &repeated)
+                .unwrap_err()
+                .0,
+            "RETAINED_COMMAND_CHANGED"
+        );
+        repeated.command_id = Some(id.clone());
+        repeated.transaction_id_hex = None;
+        assert_eq!(
+            validate_query_response(&log, 1, &id, &repeated)
+                .unwrap_err()
+                .0,
+            "RETAINED_TRANSACTION_CHANGED"
+        );
+        repeated.command_id = None;
+        assert!(!retained_response_role_matches(
+            &row,
+            &repeated,
+            Some(&exact)
+        ));
+        let directory = log.lock().unwrap().directory.clone();
+        drop(log);
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn retained_advanced_release_ack_never_supplies_financial_completion() {
+        let id = "ab".repeat(16);
+        let tx = "cd".repeat(32);
+        for stage in [
+            CommandProgress::Released,
+            CommandProgress::AuthenticatedFinal,
+            CommandProgress::CheckpointIncluded,
+            CommandProgress::Spendable,
+        ] {
+            let log = observation_log(2, Duration::from_secs(10));
+            {
+                let mut s = log.lock().unwrap();
+                preserve_original_held_transaction(&mut s.rows[1], &tx);
+                s.rows[1]["original_retained_command_sha256"] = json!(hash(id.as_bytes()));
+            }
+            let exact = TypedRuntimeCommand::Release {
+                command_id: id.clone(),
+            };
+            for status in [ResponseStatus::Deferred, ResponseStatus::Unknown] {
+                delivery_response(&log, 1, &RuntimeResponse::new(status), &exact).unwrap();
+            }
+            let mut ack = RuntimeResponse::new(ResponseStatus::Observed);
+            ack.command_id = Some(id.clone());
+            ack.command_progress = Some(stage);
+            delivery_response(&log, 1, &ack, &exact).unwrap();
+            {
+                let s = log.lock().unwrap();
+                assert_eq!(s.rows[1]["tx_id_hex"], tx);
+                assert_eq!(s.rows[1]["authenticated_final"], false);
+                assert_eq!(s.rows[1]["checkpointed"], false);
+                assert_eq!(s.rows[1]["spendable"], false);
+                assert!(s.rows[1]["offsets_ns"]["authenticated_final"].is_null());
+            }
+            assert_eq!(
+                query_response(&log, 1, &id, &ack).unwrap_err().0,
+                "RETAINED_TRANSACTION_CHANGED"
+            );
+            let foreign = TypedRuntimeCommand::Release {
+                command_id: "ef".repeat(16),
+            };
+            ack.command_id = Some("ef".repeat(16));
+            assert!(delivery_response(&log, 1, &ack, &foreign).is_err());
+            ack.command_id = Some(id.clone());
+            ack.transaction_id_hex = Some(tx.clone());
+            assert!(delivery_response(&log, 1, &ack, &exact).is_err());
+            query_response(&log, 1, &id, &ack).unwrap();
+            let directory = log.lock().unwrap().directory.clone();
+            drop(log);
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+    #[test]
+    fn retained_recheck_sequences_are_query_only_and_progress_ids_remain_exact() {
+        let id = "ab".repeat(16);
+        let tx = "cd".repeat(32);
+        for resumed in [false, true] {
+            let mut gap = RuntimeResponse::new(ResponseStatus::Deferred);
+            assert!(retained_no_progress_gap(&gap, &id));
+            gap.status = ResponseStatus::Unknown;
+            assert!(retained_no_progress_gap(&gap, &id));
+            gap.command_id = Some("ef".repeat(16));
+            assert!(!retained_no_progress_gap(&gap, &id));
+            let mut status = RuntimeResponse::new(ResponseStatus::Observed);
+            status.command_id = Some(id.clone());
+            status.transaction_id_hex = Some(tx.clone());
+            status.command_progress = Some(if resumed {
+                CommandProgress::Released
+            } else {
+                CommandProgress::ProvedHeld
+            });
+            let sequence = [
+                RuntimeResponse::new(ResponseStatus::Deferred),
+                status.clone(),
+            ];
+            let meaningful = sequence
+                .iter()
+                .find(|r| !retained_no_progress_gap(r, &id))
+                .unwrap();
+            assert!(exact_retained_recheck_response(
+                meaningful, &id, &tx, resumed
+            ));
+            assert!(!exact_retained_recheck_response(
+                meaningful, &id, &tx, !resumed
+            ));
+            status.transaction_id_hex = None;
+            assert!(!exact_retained_recheck_response(&status, &id, &tx, resumed));
+            assert!(!retained_no_progress_gap(&status, &id));
+            status.transaction_id_hex = Some("ef".repeat(32));
+            assert!(!exact_retained_recheck_response(&status, &id, &tx, resumed));
+        }
+    }
+    #[test]
+    fn prior_offer_shape_has_exactly_one_original_pending_offer_and99_unoffered() {
+        let originals = (1..=100)
+            .map(|i| (i, format!("{i:064x}")))
+            .collect::<BTreeMap<_, _>>();
+        let rows = (1..=100).map(|i|json!({"index":i,"sample":"measured","tx_id_hex":originals[&i],
+            "original_retained_tx_id_hex":originals[&i],"constructed":true,"new_proof_constructed":false,
+            "construction_origin":"ORIGINAL_RETAINED_PROOF","authenticated_final":false,"checkpointed":false,"spendable":false,
+            "status":if i==1{"UNKNOWN"}else{"NOT_DISPATCHED"},"offered":i==1,"dispatched":if i==1{Value::Null}else{json!(false)},
+            "started_ns":if i==1{json!(10)}else{Value::Null},"deadline_ns":if i==1{json!(610)}else{Value::Null},
+            "offsets_ns":{"request_retained":if i==1{json!(20)}else{Value::Null}}})).collect::<Vec<_>>();
+        assert!(retained_prior_rows_match(&rows, &originals));
+        for (index, key, value) in [
+            (1, "offered", json!(true)),
+            (0, "spendable", json!(true)),
+            (0, "tx_id_hex", json!("ef".repeat(32))),
+            (0, "started_ns", Value::Null),
+        ] {
+            let mut wrong = rows.clone();
+            wrong[index][key] = value;
+            assert!(!retained_prior_rows_match(&wrong, &originals));
+        }
+    }
+    #[test]
+    fn prior_offer_observation_cannot_create_fresh_offer_clock_or_timely_completion() {
+        let log = observation_log(2, Duration::from_secs(10));
+        {
+            let mut s = log.lock().unwrap();
+            s.rows[1]["prior_offer"] = json!({"index":1,"trace":{"path":"/synthetic/prior","sha256":"ab".repeat(32)},
+              "clock":"shared-process-monotonic-offsets","started_ns":10,"deadline_ns":610});
+            s.rows[1]["started_ns"] = Value::Null;
+            s.rows[1]["deadline_ns"] = Value::Null;
+            s.rows[1]["offered"] = json!(false);
+        }
+        event(&log, 1, "prior_offer_observation_started", Value::Null).unwrap();
+        event(&log, 1, "late_owned_recipient_witness", Value::Null).unwrap();
+        mark_finished(&log, 1).unwrap();
+        let s = log.lock().unwrap();
+        let row = &s.rows[1];
+        assert_eq!(row["status"], "LATE");
+        assert_eq!(row["timely"], false);
+        assert_eq!(row["offered"], false);
+        assert!(row["started_ns"].is_null() && row["deadline_ns"].is_null());
+        assert!(
+            row["offsets_ns"]["user_action"].is_null()
+                && row["offsets_ns"]["request_retained"].is_null()
+        );
+        assert_eq!(
+            row["resumed_observation_duration_ns"].as_u64(),
+            row["resumed_observation_finished_ns"]
+                .as_u64()
+                .zip(row["resumed_observation_started_ns"].as_u64())
+                .map(|(end, start)| end - start)
+        );
+        let directory = s.directory.clone();
+        drop(s);
         drop(log);
         fs::remove_dir_all(directory).unwrap();
     }
@@ -6233,6 +7214,63 @@ mod plan_tests {
         log.lock().unwrap().execution_end = None;
         assert_eq!(before_operation(&log, expired, code).unwrap_err().0, code);
         assert!(before_operation(&log, future, code).is_ok());
+    }
+    #[test]
+    fn full_age100_and1000_receipts_remain_pinned_with_bounded_event_lines() {
+        for population in [100, 1000] {
+            let log = observation_log(1, Duration::from_secs(10));
+            // Component-only public fixture, deliberately larger than one frame.
+            let receipt = json!({"status":"PASS_NATIVE_ANCESTRY_AGE_ONLY",
+                "anchor_population":population,"authenticated_height":2048,
+                "anchors":(0..population).map(|i| json!({"index":i,"fixture":"a".repeat(2048)})).collect::<Vec<_>>(),
+                "input_pins":(0..4096).map(|i| (format!("fixture-{i}"),json!("ab".repeat(32)))).collect::<BTreeMap<_,_>>()});
+            assert!(serde_json::to_vec(&receipt).unwrap().len() > MAX_EVENT_LINE);
+            event(&log, usize::MAX, "m4_public_age_verified", receipt.clone()).unwrap();
+            let state = log.lock().unwrap();
+            assert_eq!(state.capacity_observation["public_age"], receipt);
+            let directory = state.directory.clone();
+            drop(state);
+            let sidecar = directory.join("m4-public-age-driver-receipt.json");
+            let full = read(&sidecar, 32 * MAX_PLAN).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&full).unwrap(), receipt);
+            // Read the actual emitted event, not a separately generated projection.
+            let bytes = fs::read(directory.join("events.jsonl")).unwrap();
+            let line = bytes.split_inclusive(|b| *b == b'\n').last().unwrap();
+            assert!(line.ends_with(b"\n") && line.len() <= MAX_EVENT_LINE);
+            let value: Value = serde_json::from_slice(line).unwrap();
+            assert_eq!(
+                value["detail"]["full_driver_receipt"]["sha256"],
+                hash(&full)
+            );
+            assert_eq!(value["detail"]["anchor_population"], population);
+            assert!(value["detail"]["anchors"].is_null());
+            assert!(value["detail"]["input_pins"].is_null());
+            // create_new forbids substitution/reuse of a prior evidence sidecar.
+            assert!(public_age_event_detail(&directory, &receipt).is_err());
+            drop(log);
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+    #[test]
+    fn oversized_other_journal_events_are_refused_before_partial_frame_write() {
+        let log = observation_log(1, Duration::from_secs(10));
+        let directory = log.lock().unwrap().directory.clone();
+        let path = directory.join("events.jsonl");
+        let before = fs::read(&path).unwrap();
+        assert_eq!(
+            event(
+                &log,
+                usize::MAX,
+                "fixture_oversized",
+                json!({"fixture":"a".repeat(MAX_EVENT_LINE)})
+            )
+            .unwrap_err()
+            .0,
+            "JOURNAL_EVENT_LINE_BOUND"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(log);
+        fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn observation_main_trace_assembly_publishes_actual_event_age_without_control_gate() {

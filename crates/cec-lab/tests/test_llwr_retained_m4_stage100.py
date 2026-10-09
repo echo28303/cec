@@ -41,6 +41,234 @@ def fixture():
 
 
 class RetainedStage100(unittest.TestCase):
+    def _age_journal_fixture(self, directory):
+        directory.chmod(0o700)
+        age=dict(status='PASS_NATIVE_ANCESTRY_AGE_ONLY',anchor_population=100,authenticated_height=518,
+                 all_held_barrier_ns=11,age_phase_started_ns=12,preparation_clock_epoch='OLD_M4_DRIVER_OFFSET_EPOCH',
+                 new_driver_age_call_started_ns=13,new_driver_original_recheck_completed_ns=14,
+                 new_driver_held_count=99,new_driver_previously_released_count=1,age_receipt_returned_ns=15,
+                 anchors=[dict(index=i,public_evidence='x'*4096) for i in range(1,101)])
+        trace=dict(release_capacity_observation=dict(public_age=age))
+        sidecar=directory/'m4-public-age-driver-receipt.json';C.atomic(sidecar,age)
+        detail=dict(schema='cec-llwr-m4-age-journal-reference-v1',
+                    full_driver_receipt=dict(path=str(sidecar),sha256=C.digest(sidecar)),
+                    full_driver_receipt_bytes=sidecar.stat().st_size,full_receipt_preserved_in_trace=True)
+        for key in ('status','anchor_population','authenticated_height','all_held_barrier_ns','age_phase_started_ns',
+                    'preparation_clock_epoch','new_driver_age_call_started_ns','new_driver_live_held_barrier_ns',
+                    'new_driver_original_recheck_completed_ns','new_driver_held_count','new_driver_previously_released_count',
+                    'final_tip_observation_driver_bounds_ns','age_receipt_returned_ns'):
+            if key in age:detail[key]=age[key]
+        event=dict(schema='cec-llwr-runtime-event-v1',stage='m4_public_age_verified',detail=detail)
+        events=directory/'events.jsonl'
+        def publish(rows=None):
+            events.write_text(''.join(json.dumps(row)+'\n' for row in ([event] if rows is None else rows)))
+            events.chmod(0o600)
+        publish()
+        return trace,event,events,sidecar,publish
+
+    def test_compact_age_journal_authenticates_full100_receipt(self):
+        with tempfile.TemporaryDirectory(prefix='retained-age-journal-') as directory:
+            trace,event,events,sidecar,publish=self._age_journal_fixture(Path(directory))
+            self.assertGreater(sidecar.stat().st_size,256*1024)
+            self.assertLess(events.stat().st_size,256*1024)
+            got=C.event_population(events,trace=trace)
+            self.assertTrue(all(count==0 for count in got.values()))
+            self.assertEqual(C.read(sidecar,64*1024**2),trace['release_capacity_observation']['public_age'])
+            # Other event counters retain their existing semantics.
+            publish([event,dict(schema='cec-llwr-runtime-event-v1',stage='actual_dispatch_observed')])
+            self.assertEqual(C.event_population(events,trace=trace)['actual_dispatch_observed'],1)
+
+    def test_compact_age_journal_rejects_receipt_and_trace_changes(self):
+        for change in ('altered','missing','wrong_path','symlink','public_mode','size','oversize','trace','trace_type','compact','compact_type','duplicate_json','duplicate','missing_frame'):
+            with self.subTest(change=change),tempfile.TemporaryDirectory(prefix='retained-age-negative-') as directory:
+                trace,event,events,sidecar,publish=self._age_journal_fixture(Path(directory))
+                if change=='altered':
+                    raw=sidecar.read_bytes();sidecar.write_bytes(raw.replace(b'xxxx',b'yyyy',1))
+                elif change=='missing':sidecar.unlink()
+                elif change=='wrong_path':event['detail']['full_driver_receipt']['path']=str(Path(directory)/'elsewhere.json')
+                elif change=='symlink':
+                    moved=sidecar.with_name('different-receipt.json');sidecar.rename(moved);sidecar.symlink_to(moved)
+                elif change=='public_mode':sidecar.chmod(0o644)
+                elif change=='size':event['detail']['full_driver_receipt_bytes']+=1
+                elif change=='oversize':event['detail']['full_driver_receipt_bytes']=64*1024**2+1
+                elif change=='trace':trace['release_capacity_observation']['public_age']['authenticated_height']+=1
+                elif change=='trace_type':trace['release_capacity_observation']['public_age']['authenticated_height']=518.0
+                elif change=='compact':event['detail']['new_driver_held_count']=100
+                elif change=='compact_type':event['detail']['new_driver_held_count']=99.0
+                elif change=='duplicate_json':
+                    raw=sidecar.read_bytes();raw=raw.replace(b'{',b'{"duplicate":1,"duplicate":2,',1);sidecar.write_bytes(raw)
+                    event['detail']['full_driver_receipt_bytes']=len(raw);event['detail']['full_driver_receipt']['sha256']=C.digest(sidecar)
+                if change=='duplicate':publish([event,event])
+                elif change=='missing_frame':publish([])
+                else:publish()
+                with self.assertRaises(C.Refused):C.event_population(events,trace=trace)
+
+    def test_independent_finalizer_rechecks_age_journal_on_failed_stage(self):
+        with tempfile.TemporaryDirectory(prefix='retained-independent-age-') as directory:
+            run=Path(directory);output=run/'evidence'/'new';trace_dir=output/'M4/plans/trace'
+            trace_dir.mkdir(parents=True,mode=0o700)
+            trace,event,events,sidecar,publish=self._age_journal_fixture(trace_dir)
+            contract,rows,ids=fixture();contract['old_capture']={'height':509};prefix=dict(status='PASS')
+            native=dict(cells=[dict(id='M4',trace_sha256='a'*64,late_and_offer_events=C.event_population(events,trace=trace))],
+                        authenticated_retained_prefix=prefix,retained_stage_status='FAIL')
+            sup=SimpleNamespace(observe=lambda *a,**kw:('a'*64,{}),read_json=lambda *a,**kw:(rows,'a'*64))
+            with patch.object(C,'retained_closure',return_value=contract),patch.object(C,'validate_retained_trace',return_value=rows), \
+                 patch.object(C,'read',return_value=trace),patch.object(C,'monetary_census',side_effect=RuntimeError('AFTER_JOURNAL_VALIDATION')), \
+                 patch.dict(sys.modules,{'llwr_m4_prefix':SimpleNamespace(retained_prefix=lambda *a:prefix)}):
+                args=(dict(controller_output_directory=str(output)),sup,C,{},native,SimpleNamespace(path=run),{},ids,object())
+                with self.assertRaisesRegex(RuntimeError,'AFTER_JOURNAL_VALIDATION'):F.retained_m4_census(*args)
+                # A serialized native journal PASS/counter map cannot substitute for independently rereading bytes.
+                sidecar.write_bytes(sidecar.read_bytes().replace(b'xxxx',b'yyyy',1))
+                with self.assertRaisesRegex(C.Refused,'M4_AGE_JOURNAL_RECEIPT_CHANGED'):F.retained_m4_census(*args)
+                C.atomic(sidecar,trace['release_capacity_observation']['public_age'],replace=True)
+                native['cells'][0]['late_and_offer_events']={}
+                with self.assertRaisesRegex(F.Refused,'NATIVE_RETAINED_JOURNAL_DISAGREEMENT'):F.retained_m4_census(*args)
+
+    def _prior_closed_fixture(self, directory):
+        contract,_,_=fixture();old=contract['old_rows']['M4'];run=directory/'run';evidence=run/'evidence'/'prior'
+        evidence.mkdir(parents=True,mode=0o700)
+        serial=[0]
+        def document(value,name=None):
+            serial[0]+=1;path=(evidence/name if name else directory/f'doc-{serial[0]}.json')
+            path.write_text(json.dumps(value,sort_keys=True)+'\n');path.chmod(0o600)
+            return dict(path=str(path),sha256=C.digest(path))
+        data=dict(attempt_id='SYNTHETIC-NEXT',network_attempt_id='SYNTHETIC-NETWORK',run_id='SYNTHETIC-RUN',run_directory=str(run),
+                  manifest=document({}),reference_plan=document({}),concurrent_plan=document({}),
+                  original_trace=document({}),original_events=document({}),selected_action_indices=list(range(1,101)),
+                  entries=[dict(action_index=i,command_sha256=f'{500+i:064x}') for i in range(1,101)])
+        old_input=dict(data,attempt_id='SYNTHETIC-PRIOR');old_input_pin=document(old_input)
+        rows=[]
+        for i in range(1,101):
+            row=copy.deepcopy(old[i]);row.update(original_retained_tx_id_hex=row['tx_id_hex'],new_proof_constructed=False,
+                construction_origin='ORIGINAL_RETAINED_PROOF',offered=i==1,dispatched=None,
+                status='UNKNOWN' if i==1 else 'NOT_DISPATCHED',started_ns=10 if i==1 else None,deadline_ns=610 if i==1 else None,
+                offsets_ns={'request_retained':20} if i==1 else {})
+            rows.append(row)
+        binding=dict(retained_mode=True,retained_stage_payments=100,selected_action_indices=list(range(1,101)),
+                     manifest_sha256=data['manifest']['sha256'],reference_plan_sha256=data['reference_plan']['sha256'],
+                     concurrent_plan_sha256=data['concurrent_plan']['sha256'],original_trace=data['original_trace'],original_events=data['original_events'],
+                     retained_input_sha256=old_input_pin['sha256'],clock='shared-process-monotonic-offsets')
+        trace=dict(schema='cec-llwr-runtime-healthy-trace-v1',cell='M4',arm='B1',status='FAIL',run_error='RETAINED_TRANSACTION_CHANGED',observations=rows,binding=binding)
+        trace_pin=document(trace,'trace.json');rows_pin=document(rows)
+        events=[dict(schema='cec-llwr-runtime-event-v1',stage='user_action',index=1,offset_ns=10),dict(schema='cec-llwr-runtime-event-v1',stage='request_retained',index=1,offset_ns=20,
+                detail=dict(command_sha256=data['entries'][0]['command_sha256'],request_sha256='ef'*32))]
+        path=evidence/'events.jsonl';path.write_text(''.join(json.dumps(e)+'\n' for e in events));path.chmod(0o600)
+        events_pin=dict(path=str(path),sha256=C.digest(path))
+        cleanup=dict(remaining_owned=0,census_complete=True,errors=[]);phase=dict(resources_closed=True,cleanup=cleanup)
+        root=dict(phase,schema='cec-llwr-healthy-root-exit-v1',exit_code=1,exit_status='OBSERVED',root_deadline_expired=False,within_envelope=True)
+        runner=dict(schema='cec-llwr-native-watchdog-receipt-v2',status='FAIL',owned_remaining=0,census_complete=True,
+                    phases=dict(workload=phase,finalization=phase))
+        ack=dict(matched_journal_count=1,request_type='release',response_schema='cec-wallet-runtime-ipc-v1',response_status='observed',
+                 response_progress='released',response_error_none=True,response_transaction_id_null=True)
+        ack.update({k:True for k in ('command_matches_original_and_event','request_sha_matches_event','receipt_request_sha_matches_event',
+                                    'local_request_association_equal','response_command_equal','journal_before_after_bytes_equal')})
+        diagnostic=dict(status='PASS_READ_ONLY_CAUSAL_DIAGNOSIS',first_release=ack,
+                        evidence_pins=dict(trace=trace_pin,original_trace=data['original_trace'],typed_input=old_input_pin,events=events_pin))
+        row=dict(network_attempt_id=data['network_attempt_id'],attempt_id='SYNTHETIC-PRIOR',controller_native_started=True,kind='retained_continuation',
+                 end='SYNTHETIC-CLOSED',retained_stage_payment_count=100,selected_stage_population=100,
+                 driver_failure_code='RETAINED_TRANSACTION_CHANGED',failure_code='COMPLETE_BOUNDED_FINAL_EVENT_JOURNAL',full_m4_status='INCOMPLETE',
+                 state_identity=dict(run_directory=str(run),run_id=data['run_id'],manifest_sha256=data['manifest']['sha256']),driver_trace=trace_pin,
+                 selected_stage_population_evidence=rows_pin,controller_accounting=document(dict(attempt_id='SYNTHETIC-PRIOR',
+                    manifest_sha256=data['manifest']['sha256'],failure_code='COMPLETE_BOUNDED_FINAL_EVENT_JOURNAL',native_started=True,cleanup='STOPPED_REAPED')),
+                 independent_finalizer_accounting=document(dict(status='FAIL',failure_code='NATIVE_RETAINED_CELL_BINDING')),
+                 outer_root_exit_confirmation=document(root),terminal_runner=document(runner),diagnosis=document(diagnostic))
+        # Unrelated later row cannot become this network's prior context; no fixed
+        # row number or attempt-name convention is used to select the association.
+        ledger=dict(attempts=[row,dict(network_attempt_id='OTHER-NETWORK')]);data['terminal_ledger']=document(ledger)
+        return data,old,ledger,document
+
+    def test_last_same_network_closed_trace_derives_exact_one_resume_and99_new(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data,old,ledger,document=self._prior_closed_fixture(Path(directory));pins=[]
+            got=C.retained_prior_stage(data,old,pins)
+            self.assertEqual(got['attempt_id'],'SYNTHETIC-PRIOR');self.assertEqual(got['resumed_indices'],[1])
+            self.assertEqual(got['newly_offered_indices'],list(range(2,101)))
+            self.assertEqual(got['prior_offers'][0]['started_ns'],10)
+            self.assertEqual(got['prior_offers'][0]['trace'],ledger['attempts'][0]['driver_trace'])
+            self.assertEqual(len(pins),9)
+            for change in ('wrong_network_identity','unsupported_failure','not_closed','other_offer','old_completion','missing_pin'):
+                bad=copy.deepcopy(ledger);row=bad['attempts'][0]
+                if change=='wrong_network_identity':row['state_identity']['manifest_sha256']='00'*32
+                if change=='unsupported_failure':row['driver_failure_code']='UNRELATED_FAILURE'
+                if change=='not_closed':row['end']=None
+                if change=='missing_pin':row['diagnosis']={'path':'/missing/fixture','sha256':'00'*32}
+                if change in ('other_offer','old_completion'):
+                    trace=C.retained_document(row['driver_trace'])
+                    if change=='other_offer':trace['observations'][1]['offered']=True
+                    else:trace['observations'][0]['spendable']=True
+                    row['driver_trace']=document(trace,f'wrong-trace-{change}.json')
+                test=dict(data,terminal_ledger=document(bad))
+                with self.subTest(change=change),self.assertRaises((C.Refused,OSError)):C.retained_prior_stage(test,old,[])
+
+    def test_prior_context_pins_complete_legacy_events_and_refuses_replaced_or_partial_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data,old,ledger,document=self._prior_closed_fixture(Path(directory));got=C.retained_prior_stage(data,old,[])
+            path=Path(got['events']['path']);before=path.read_bytes();path.write_bytes(before[:-1])
+            with self.assertRaisesRegex(C.Refused,'RETAINED_PIN_CHANGED'):C.retained_prior_stage(data,old,[])
+            path.write_bytes(before)
+            # A new matching hash must still not authenticate an incomplete frame.
+            diag=C.retained_document(ledger['attempts'][0]['diagnosis']);path.write_bytes(before[:-1]);diag['evidence_pins']['events']['sha256']=C.digest(path)
+            ledger['attempts'][0]['diagnosis']=document(diag);data['terminal_ledger']=document(ledger)
+            with self.assertRaisesRegex(C.Refused,'RETAINED_PRIOR_EVENT_PIN'):C.retained_prior_stage(data,old,[])
+
+    def test_resumed_public_export_has99_new_window_and_no_private_prior_clock_copy(self):
+        contract,rows,_=fixture();cell=C.cells(contract['original'])[-1]
+        prior=dict(schema='cec-llwr-retained-prior-offer-v1',resumed_indices=[1],newly_offered_indices=list(range(2,101)),
+                   prior_offers=[dict(started_ns=123,request_sha256='ef'*32)])
+        summary=dict(id='M4',status='PASS',included_in_healthy=True,fixed_offer_ms=24750,new_offer_population=99,
+                     prior_offer_observation_population=1,newly_offered_selected=99,previously_offered_selected_observed=1,prior_stage=prior,
+                     **C.sample_populations(dict(cell,actions=cell['actions'][1:101]),rows))
+        result=dict(status='PARTIAL',retained_mode=C.RETAINED_MODE,cleanup='STOPPED_REAPED',cells=[summary])
+        got=C.export_result(result);self.assertEqual(got['cells'][0]['fixed_offer_ms'],24750)
+        self.assertEqual(got['cells'][0]['newly_offered_selected'],99)
+        self.assertEqual(got['cells'][0]['previously_offered_selected_observed'],1)
+        self.assertNotIn('prior_stage',got['cells'][0]);self.assertNotIn('request_sha256',json.dumps(got))
+        summary['fixed_offer_ms']=25000
+        with self.assertRaises(C.Refused):C.export_result(result)
+
+    def test_resumed_driver_trace_binds_prior_clock_without_fresh_first_offer(self):
+        contract,_,_=fixture();cell=next(c for c in C.cells(contract['original']) if c['cell']=='M4');data=contract['input']
+        contract['header']=dict(retained_input=dict(sha256='5'*64),manifest_sha256='3'*64)
+        data.update(reference_plan=dict(sha256='1'*64),concurrent_plan=dict(sha256='2'*64),
+            original_trace=dict(path='/public/oldtrace',sha256='6'*64),original_events=dict(path='/public/oldevents',sha256='7'*64),
+            historical_preparation_clock=dict(epoch='OLD_M4_DRIVER_OFFSET_EPOCH',held_barrier_ns=400,age_phase_started_ns=500,binding=dict(path='/public/oldtrace',sha256='6'*64)))
+        prior=dict(schema='cec-llwr-retained-prior-offer-v1',attempt_id='SYNTHETIC-PRIOR',trace=dict(path='/public/prior',sha256='8'*64),
+                   resumed_indices=[1],newly_offered_indices=list(range(2,101)),prior_offers=[dict(index=1,trace=dict(path='/public/prior',sha256='8'*64),
+                   clock='shared-process-monotonic-offsets',started_ns=10,deadline_ns=610,command_sha256='ab'*32,request_sha256='cd'*32)])
+        contract['prior_stage']=prior;trace=O.trace(dict(cell,actions=cell['actions'][1:101]))
+        for i,row in enumerate(trace['observations'],1):
+            tx=contract['old_rows']['M4'][i]['tx_id_hex'];row.update(index=i,tx_id_hex=tx,original_retained_tx_id_hex=tx,
+                construction_origin='ORIGINAL_RETAINED_PROOF',new_proof_constructed=False)
+            row['offsets_ns']['proof_held']=None;row['offset_intervals_ns']['constructed_durable']=None
+        first=trace['observations'][0];first.update(prior_offer=prior['prior_offers'][0],offered=False,started_ns=None,deadline_ns=None,
+            timely=False,status='LATE',finished_ns=30,resumed_observation_started_ns=20,resumed_observation_finished_ns=30,resumed_observation_duration_ns=10)
+        for k in ('user_action','request_retained','effective_action_deadline'):first['offsets_ns'][k]=None
+        trace['binding'].update(actual_sender_proof_jobs_bound=0,m4_preparation_workers=0,m4_preparation_proof_jobs_bound=0,
+            m4_preparation_sender_submission_pool_threads_allocated_bound=0,m4_preparation_shared_rayon_pool_width=None,m4_preparation_resources=None,
+            retained_preflight_workers=13,offered_interval_ms=24750,initializer_scope='HISTORICAL_DECLARATION_NO_INITIALIZATION_IN_CONTINUATION',
+            stage_scope='OWNER_SELECTED_STAGE100_DIAGNOSTIC_ORIGINAL_FULL1000_PLAN_IMMUTABLE',retained_mode=True,retained_input_sha256='5'*64,
+            original_trace=data['original_trace'],original_events=data['original_events'],retained_stage_payments=100,selected_action_indices=list(range(1,101)),
+            warmup_status='NOT_RUN_IN_CONTINUATION',out_of_stage=900,historical_preparation_clock=data['historical_preparation_clock'],
+            prior_stage=prior,new_offer_population=99,prior_offer_observation_population=1)
+        trace.update(measured_timely_spendable=99,status='FAIL',target_status='FAIL')
+        age=dict(status='PASS_NATIVE_ANCESTRY_AGE_ONLY',anchor_population=100,current_tip_bracket_equal=True,before_after_equal=True,
+            max_suffix_checkpoints=3,max_all_raw_suffix_entries=0,helper_exit_code=0,helper_reaped=True,timing_policy=C.TIMING_POLICY,target_status='PASS',
+            target_max_suffix_checkpoints=655,target_max_all_raw_suffix_entries=4,hard_max_authenticated_height=2048,authenticated_height=510,
+            public_export_bytes=1000,helper_mode='FULL_FROM_GENESIS_NATIVE_V0',application_validation='NOT_PERFORMED_NATIVE_AGE_ONLY',
+            new_driver_held_count=99,new_driver_previously_released_count=1,new_driver_original_recheck_completed_ns=12)
+        trace['release_capacity_observation'].update(public_age=age,original_proofs_rechecked=100,held_count=99,previously_released_count=1)
+        C.validate_retained_trace(contract,trace,'4'*64)
+        for change in ('missing_context','fresh_offer','fresh_clock','old_latency_join','false_all100held','counterfeit100window','false_timely'):
+            bad=copy.deepcopy(trace)
+            if change=='missing_context':bad['binding']['prior_stage']=None
+            if change=='fresh_offer':bad['observations'][0]['offered']=True
+            if change=='fresh_clock':bad['observations'][0]['started_ns']=10
+            if change=='old_latency_join':bad['observations'][0]['resumed_observation_duration_ns']=20
+            if change=='false_all100held':bad['release_capacity_observation']['held_count']=100
+            if change=='counterfeit100window':bad['binding']['offered_interval_ms']=25000
+            if change=='false_timely':bad['observations'][0]['status']='PASS'
+            with self.subTest(change=change),self.assertRaises(C.Refused):C.validate_retained_trace(contract,bad,'4'*64)
+
     def test_original_frozen_driver_profile_identity_matches_its_bytes(self):
         # Use the real lab profile validator in distinct frozen/current modules;
         # no generator command, Run construction, API or key access is needed.
@@ -353,7 +581,7 @@ class RetainedStage100(unittest.TestCase):
     def test_finalizer_exact_stage_census_and_false_complete_refusal(self):
         contract,rows,ids=fixture();prefix=dict(status='PASS')
         output=Path('/public/run/evidence/newstage')
-        native=dict(cells=[dict(id='M4',trace_sha256='a'*64,status='PASS')],retained_stage_status='PASS',status='PARTIAL',original_status='FAIL',
+        native=dict(cells=[dict(id='M4',trace_sha256='a'*64,status='PASS',late_and_offer_events={})],retained_stage_status='PASS',status='PARTIAL',original_status='FAIL',
             full_m4_status='INCOMPLETE',stage_payment_count=100,out_of_stage_payments=900,owner_decision_required=True,automatic_continuation_allowed=False,
             authenticated_retained_prefix=prefix)
         contract['old_capture']={'height':509}
@@ -370,10 +598,34 @@ class RetainedStage100(unittest.TestCase):
             return dict(status='PASS',before_after_equal=True,input_files_sha256={}), 'a'*64
         sup=SimpleNamespace(observe=lambda *a,**kw:('a'*64,{}),read_json=doc)
         cfg=dict(controller_output_directory=str(output));run=SimpleNamespace(path=Path('/public/run'))
-        with patch.object(C,'retained_closure',return_value=contract),patch.object(C,'validate_retained_trace',return_value=rows),             patch.object(C,'read',side_effect=lambda p,*a:generated if Path(p).name=='generated-public.json' else {}),             patch.object(C,'export_result',return_value={'stage':100}),patch.object(C,'validate_release_genesis_population'),             patch.dict(sys.modules,{'llwr_m4_prefix':SimpleNamespace(retained_prefix=lambda *a:prefix)}):
+        with patch.object(C,'event_population',return_value={}),patch.object(C,'retained_closure',return_value=contract),patch.object(C,'validate_retained_trace',return_value=rows),             patch.object(C,'read',side_effect=lambda p,*a:generated if Path(p).name=='generated-public.json' else {}),             patch.object(C,'export_result',return_value={'stage':100}),patch.object(C,'validate_release_genesis_population'),             patch.dict(sys.modules,{'llwr_m4_prefix':SimpleNamespace(retained_prefix=lambda *a:prefix)}):
             with patch.object(C,'trace_completed',return_value=True):
                 got=F.retained_m4_census(cfg,sup,C,{},native,run,verified,ids,object())
                 self.assertEqual(got['new_m4_effects'],100)
+                contract['prior_stage']=dict(schema='cec-llwr-retained-prior-offer-v1',resumed_indices=[1],newly_offered_indices=list(range(2,101)))
+                rows[0].update(resumed_observation_started_ns=1,started_ns=None)
+                for i,row in enumerate(rows):
+                    row.update(authenticated_final=True,checkpointed=True,spendable=True,finished_ns=i+10)
+                    if i:row.update(offered=True,started_ns=i)
+                cell=next(cell for cell in C.cells(contract['original']) if cell['cell']=='M4')
+                measured=C.sample_populations(dict(cell,actions=cell['actions'][1:101]),rows,10**13)['measured']
+                native['cells'][0].update(measured=measured,selected_completion_count=100,current_offer_completion_latency_samples=99)
+                native['cells'][0].update(new_offer_population=99,prior_offer_observation_population=1,
+                    newly_offered_selected=99,previously_offered_selected_observed=1,prior_stage=contract['prior_stage'],fixed_offer_ms=24750)
+                with patch.object(C,'read',side_effect=lambda p,*a:generated if Path(p).name=='generated-public.json' else dict(binding=dict(offered_interval_ms=24750),execution_safety_end_ns=10**13)):
+                    got=F.retained_m4_census(cfg,sup,C,{},native,run,verified,ids,object())
+                    self.assertEqual(got['new_m4_effects'],100)
+                    self.assertEqual(measured['authenticated_completion_elapsed_ns']['completed_count'],100)
+                    self.assertEqual(measured['authenticated_completion_elapsed_ns']['sample_count'],99)
+                    self.assertEqual(measured['authenticated_completion_elapsed_ns']['latency_unavailable_completed_count'],1)
+                    native['cells'][0]['current_offer_completion_latency_samples']=100
+                    with self.assertRaisesRegex(F.Refused,'NATIVE_RETAINED_RESUMED_LATENCY_DISAGREEMENT'):
+                        F.retained_m4_census(cfg,sup,C,{},native,run,verified,ids,object())
+                    native['cells'][0]['current_offer_completion_latency_samples']=99
+                    native['cells'][0]['newly_offered_selected']=100
+                    with self.assertRaisesRegex(F.Refused,'NATIVE_RETAINED_PRIOR_STAGE_DISAGREEMENT'):
+                        F.retained_m4_census(cfg,sup,C,{},native,run,verified,ids,object())
+                contract.pop('prior_stage')
             with patch.object(C,'trace_completed',return_value=False):
                 with self.assertRaisesRegex(F.Refused,'NATIVE_RETAINED_STAGE100_FALSE_PASS'):
                     F.retained_m4_census(cfg,sup,C,{},native,run,verified,ids,object())

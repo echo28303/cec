@@ -947,7 +947,7 @@ def validate_trace(cell, trace, reference_sha, concurrent_sha, manifest_sha, exe
                  and bind.get("initializer_scope") == "HISTORICAL_DECLARATION_NO_INITIALIZATION_IN_CONTINUATION"
                  and bind.get("stage_scope") == "OWNER_SELECTED_STAGE100_DIAGNOSTIC_ORIGINAL_FULL1000_PLAN_IMMUTABLE"
                  and bind["arrival_interval_ms"] == cell["arrival_interval_ms"]
-                 and bind["offered_interval_ms"] == 100*cell["arrival_interval_ms"], "ACTUAL_RETAINED_STAGE100_RESOURCES")
+                 and bind["offered_interval_ms"] == (100-cell.get("retained_resumed_payments",0))*cell["arrival_interval_ms"], "ACTUAL_RETAINED_STAGE100_RESOURCES")
         else:
             need(bind["active_sender_limit"] == cell.get("issuer_workers",2)
                  and bind["actual_sender_proof_jobs_bound"] == cell.get("issuer_workers",2)
@@ -1026,12 +1026,51 @@ def validate_trace(cell, trace, reference_sha, concurrent_sha, manifest_sha, exe
     return rows
 
 
-def event_population(path):
+def validate_age_journal_reference(path, detail, trace):
+    """Authenticate the compact live age event against its full private receipt."""
+    expected = trace.get("release_capacity_observation",{}).get("public_age")
+    need(type(expected) is dict and expected.get("status") == "PASS_NATIVE_ANCESTRY_AGE_ONLY"
+         and type(expected.get("anchor_population")) is int and expected["anchor_population"] in (100,1000),
+         "M4_AGE_JOURNAL_TRACE_BINDING")
+    need(type(detail) is dict and detail.get("schema") == "cec-llwr-m4-age-journal-reference-v1"
+         and detail.get("full_receipt_preserved_in_trace") is True,
+         "M4_AGE_JOURNAL_REFERENCE_SCHEMA")
+    pin = detail.get("full_driver_receipt")
+    size = detail.get("full_driver_receipt_bytes")
+    need(type(pin) is dict and set(pin) == {"path","sha256"} and type(pin["path"]) is str
+         and type(pin["sha256"]) is str and HEX.fullmatch(pin["sha256"])
+         and type(size) is int and 0 < size <= 64*1024**2, "M4_AGE_JOURNAL_REFERENCE_SCHEMA")
+    sibling = Path(path).parent/"m4-public-age-driver-receipt.json"
+    need(Path(path).is_absolute() and pin["path"] == str(sibling), "M4_AGE_JOURNAL_REFERENCE_PATH")
+    try:
+        need(sibling.resolve(strict=True) == sibling, "M4_AGE_JOURNAL_REFERENCE_PATH")
+        with os.fdopen(os.open(sibling,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW),"rb") as stream:
+            info = os.fstat(stream.fileno())
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0
+                 and info.st_size == size, "M4_AGE_JOURNAL_RECEIPT_METADATA")
+            raw = stream.read(size+1)
+        need(len(raw) == size and hashlib.sha256(raw).hexdigest() == pin["sha256"], "M4_AGE_JOURNAL_RECEIPT_CHANGED")
+        full = json.loads(raw,object_pairs_hook=b.pairs,
+            parse_constant=lambda _: (_ for _ in ()).throw(Refused("M4_AGE_JOURNAL_RECEIPT_ENCODING")))
+    except (OSError,ValueError,UnicodeError):
+        raise Refused("M4_AGE_JOURNAL_RECEIPT_UNREADABLE") from None
+    need(full == expected and encoded(full) == encoded(expected), "M4_AGE_JOURNAL_TRACE_DISAGREEMENT")
+    compact = dict(schema="cec-llwr-m4-age-journal-reference-v1",full_driver_receipt=pin,
+                   full_driver_receipt_bytes=size,full_receipt_preserved_in_trace=True)
+    for key in ("status","anchor_population","authenticated_height","all_held_barrier_ns","age_phase_started_ns",
+                "preparation_clock_epoch","new_driver_age_call_started_ns","new_driver_live_held_barrier_ns",
+                "new_driver_original_recheck_completed_ns","new_driver_held_count","new_driver_previously_released_count",
+                "final_tip_observation_driver_bounds_ns","age_receipt_returned_ns"):
+        if key in expected: compact[key] = expected[key]
+    need(detail == compact and encoded(detail) == encoded(compact), "M4_AGE_JOURNAL_COMPACT_DISAGREEMENT")
+
+
+def event_population(path, trace=None):
     allowed = {"late_verified_checkpoint","late_owned_recipient_witness","post_cutoff_recipient_data",
                "post_cutoff_original_status","post_cutoff_receipt_unobserved","fixed_drain_ended_before_cleanup",
                "serial_actions_ended_late_drain_started","serial_late_drain_ended_before_cleanup",
                "fixed_offer_window_started","fixed_offer_window_ended","actual_dispatch_observed","validator_admission_observed"}
-    counts, total, lines = Counter(),0,0
+    counts, total, lines, age_frames = Counter(),0,0,0
     with os.fdopen(os.open(path,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW),"rb") as stream:
         need(stat.S_ISREG(os.fstat(stream.fileno()).st_mode),"REGULAR_EVENT_EVIDENCE")
         while raw := stream.readline(256*1024+1):
@@ -1040,7 +1079,14 @@ def event_population(path):
                  and raw.endswith(b"\n"),"COMPLETE_BOUNDED_FINAL_EVENT_JOURNAL")
             row = json.loads(raw,object_pairs_hook=b.pairs)
             need(row.get("schema") == "cec-llwr-runtime-event-v1","FINAL_EVENT_SCHEMA")
+            if trace is not None and row.get("stage") == "m4_public_age_verified":
+                age_frames += 1
+                validate_age_journal_reference(path,row.get("detail"),trace)
             if row.get("stage") in allowed: counts[row["stage"]] += 1
+    if trace is not None:
+        expected = trace.get("release_capacity_observation",{}).get("public_age") or {}
+        need(type(expected) is dict, "M4_AGE_JOURNAL_TRACE_BINDING")
+        need(age_frames == int(expected.get("status") == "PASS_NATIVE_ANCESTRY_AGE_ONLY"), "M4_AGE_JOURNAL_FRAME_COUNT")
     return {stage:counts[stage] for stage in sorted(allowed)}
 
 
@@ -1545,6 +1591,9 @@ def census_files(value, verified, live=None, retained=None, authentication=None)
         for name in ("trace.json","initial-trace.json","binding.json","events.jsonl"):
             path = directory / "plans/trace" / name
             if path.exists(): inputs.append(path)
+        if retained is not None:
+            sidecar = directory / "plans/trace/m4-public-age-driver-receipt.json"
+            if sidecar.exists(): inputs.append(sidecar)
     if retained is not None:
         inputs += [Path(p["path"]) for p in retained["pins"] if Path(p["path"]).is_relative_to(run)]
     before_inputs = hash_corpus(run,inputs,1024**3)
@@ -2061,7 +2110,113 @@ def retained_closure(value):
          and old_capture.get("height") == 509 and int(old_capture["verified"]["burned_atomic"]) == 203,
          "RETAINED_OLD_CAPTURE_SCOPE")
     pins.append(dict(path=str(old_capture_path),sha256=digest(old_capture_path)))
-    return dict(header=value,original=original,input=data,pins=pins,old_rows=old_rows,prior=prior,old_capture=old_capture)
+    prior_stage = retained_prior_stage(data,old_m4,pins)
+    return dict(header=value,original=original,input=data,pins=pins,old_rows=old_rows,prior=prior,old_capture=old_capture,prior_stage=prior_stage)
+
+
+def retained_prior_stage(data, old_m4, pins):
+    """Only the demonstrated one prior Release/99 unoffered shape is supported."""
+    ledger = retained_document(data["terminal_ledger"])
+    attempts = ledger.get("attempts",[])
+    need(type(attempts) is list, "RETAINED_PRIOR_LEDGER")
+    row = next((r for r in reversed(attempts) if r.get("network_attempt_id") == data["network_attempt_id"]),None)
+    if row is None: return None
+    if row.get("attempt_id") == data["network_attempt_id"] or row.get("controller_native_started") is not True:
+        need(row.get("driver_trace") is None and not any(r.get("network_attempt_id") == data["network_attempt_id"]
+             and r.get("controller_native_started") is True and type(r.get("driver_trace")) is dict for r in attempts),
+             "RETAINED_PRIOR_UNSUPPORTED_NATIVE_STATE")
+        return None
+    need(row.get("kind") == "retained_continuation" and type(row.get("attempt_id")) is str
+         and row["attempt_id"] != data["attempt_id"] and type(row.get("end")) is str
+         and row.get("retained_stage_payment_count") == row.get("selected_stage_population") == 100
+         and row.get("driver_failure_code") == "RETAINED_TRANSACTION_CHANGED"
+         and row.get("failure_code") == "COMPLETE_BOUNDED_FINAL_EVENT_JOURNAL"
+         and row.get("full_m4_status") == "INCOMPLETE"
+         and row.get("state_identity") == dict(run_directory=data["run_directory"],run_id=data["run_id"],manifest_sha256=data["manifest"]["sha256"]),
+         "RETAINED_PRIOR_UNSUPPORTED_NATIVE_STATE")
+    def document(pin):
+        value = retained_document(pin);pins.append(pin);return value
+    trace_pin = row["driver_trace"]
+    path = retained_pin(trace_pin)
+    need(path.is_relative_to(Path(data["run_directory"])/"evidence") and trace_pin != data["original_trace"], "RETAINED_PRIOR_TRACE_SCOPE")
+    trace = document(trace_pin);rows = trace.get("observations");binding = trace.get("binding",{})
+    need(trace.get("schema") == "cec-llwr-runtime-healthy-trace-v1" and trace.get("cell") == "M4" and trace.get("arm") == "B1" and trace.get("status") == "FAIL"
+         and trace.get("run_error") == "RETAINED_TRANSACTION_CHANGED"
+         and binding.get("retained_mode") is True and binding.get("retained_stage_payments") == 100
+         and binding.get("selected_action_indices") == data["selected_action_indices"]
+         and binding.get("manifest_sha256") == data["manifest"]["sha256"]
+         and binding.get("reference_plan_sha256") == data["reference_plan"]["sha256"]
+         and binding.get("concurrent_plan_sha256") == data["concurrent_plan"]["sha256"]
+         and binding.get("original_trace") == data["original_trace"] and binding.get("original_events") == data["original_events"]
+         and binding.get("clock") == "shared-process-monotonic-offsets"
+         and type(rows) is list and len(rows) == 100, "RETAINED_PRIOR_ROWS")
+    for index,r in enumerate(rows,1):
+        need(r.get("index") == index and r.get("sample") == "measured"
+             and r.get("tx_id_hex") == old_m4[index]["tx_id_hex"] == r.get("original_retained_tx_id_hex")
+             and r.get("constructed") is True and r.get("new_proof_constructed") is False
+             and r.get("construction_origin") == "ORIGINAL_RETAINED_PROOF"
+             and all(r.get(k) is False for k in ("authenticated_final","checkpointed","spendable")), "RETAINED_PRIOR_ROWS")
+        if index == 1:
+            need(r.get("status") == "UNKNOWN" and r.get("offered") is True
+                 and type(r.get("started_ns")) is int and type(r.get("deadline_ns")) is int
+                 and r["deadline_ns"] > r["started_ns"] and type(r.get("offsets_ns",{}).get("request_retained")) is int,
+                 "RETAINED_PRIOR_ROWS")
+        else:
+            need(r.get("status") == "NOT_DISPATCHED" and r.get("offered") is False and (r.get("dispatched") is None or r.get("dispatched") is False)
+                 and r.get("started_ns") is None and r.get("offsets_ns",{}).get("request_retained") is None
+                 and r.get("offsets_ns",{}).get("actual_dispatch_observed") is None, "RETAINED_PRIOR_ROWS")
+    need(document(row["selected_stage_population_evidence"]) == rows, "RETAINED_PRIOR_PROJECTION")
+    controller = document(row["controller_accounting"]);finalizer = document(row["independent_finalizer_accounting"])
+    root = document(row["outer_root_exit_confirmation"]);runner = document(row["terminal_runner"])
+    need(controller.get("attempt_id") == row["attempt_id"] and controller.get("manifest_sha256") == data["manifest"]["sha256"]
+         and controller.get("failure_code") == "COMPLETE_BOUNDED_FINAL_EVENT_JOURNAL"
+         and controller.get("native_started") is True and controller.get("cleanup") == "STOPPED_REAPED"
+         and finalizer.get("status") == "FAIL" and finalizer.get("failure_code") == "NATIVE_RETAINED_CELL_BINDING"
+         and root.get("schema") == "cec-llwr-healthy-root-exit-v1" and root.get("exit_code") == 1
+         and root.get("exit_status") == "OBSERVED" and root.get("root_deadline_expired") is False and root.get("within_envelope") is True
+         and runner.get("schema") == "cec-llwr-native-watchdog-receipt-v2" and runner.get("status") == "FAIL"
+         and runner.get("owned_remaining") == 0 and runner.get("census_complete") is True,
+         "RETAINED_PRIOR_CLOSED_RECEIPTS")
+    retained_closed_receipt(root,"RETAINED_PRIOR_CLOSED_RECEIPTS")
+    need(type(runner.get("phases")) is dict and set(runner["phases"]) == {"workload","finalization"}, "RETAINED_PRIOR_CLOSED_RECEIPTS")
+    for phase in runner["phases"].values(): retained_closed_receipt(phase,"RETAINED_PRIOR_CLOSED_RECEIPTS")
+    diagnostic = document(row["diagnosis"]);ack = diagnostic.get("first_release",{});evidence = diagnostic.get("evidence_pins",{})
+    need(diagnostic.get("status") == "PASS_READ_ONLY_CAUSAL_DIAGNOSIS" and evidence.get("trace") == trace_pin
+         and evidence.get("original_trace") == data["original_trace"] and ack.get("matched_journal_count") == 1
+         and ack.get("request_type") == "release" and ack.get("response_schema") == "cec-wallet-runtime-ipc-v1"
+         and ack.get("response_status") == "observed" and ack.get("response_progress") == "released"
+         and ack.get("response_error_none") is True and ack.get("response_transaction_id_null") is True
+         and all(ack.get(k) is True for k in ("command_matches_original_and_event","request_sha_matches_event",
+             "receipt_request_sha_matches_event","local_request_association_equal","response_command_equal","journal_before_after_bytes_equal")),
+         "RETAINED_PRIOR_ACK_RECORD")
+    old_input = document(evidence["typed_input"])
+    need(old_input.get("attempt_id") == row["attempt_id"] and old_input.get("network_attempt_id") == data["network_attempt_id"]
+         and all(old_input.get(k) == data[k] for k in ("manifest","original_trace","original_events","selected_action_indices","entries"))
+         and binding.get("retained_input_sha256") == evidence["typed_input"]["sha256"], "RETAINED_PRIOR_INPUT")
+    events_pin = evidence["events"];event_path = retained_pin(events_pin);pins.append(events_pin)
+    need(event_path == path.parent/"events.jsonl", "RETAINED_PRIOR_EVENT_SCOPE")
+    raw = event_path.read_bytes()
+    need(raw.endswith(b"\n"), "RETAINED_PRIOR_EVENT_PIN")
+    # Known pinned legacy age frame was complete but larger than256KiB. The live
+    # journal's256KiB contract remains unchanged; this is historical input only.
+    lines = raw.splitlines();need(len(lines) <= 200000 and all(len(line)+1 <= 1024**2 for line in lines), "RETAINED_PRIOR_EVENT_BOUND")
+    events = [json.loads(line,object_pairs_hook=b.pairs) for line in lines]
+    need(all(e.get("schema") == "cec-llwr-runtime-event-v1" and (len(line)+1 <= 256*1024
+             or e.get("stage") == "m4_public_age_verified" and e.get("detail",{}).get("anchor_population") == 100
+                and e["detail"].get("status") == "PASS_NATIVE_ANCESTRY_AGE_ONLY") for line,e in zip(lines,events))
+         and sum(len(line)+1 > 256*1024 for line in lines) <= 1, "RETAINED_PRIOR_EVENT_BOUND")
+    need(all(e.get("index") == 1 for e in events if e.get("stage") in ("user_action","request_retained")), "RETAINED_PRIOR_OFFER_EVENTS")
+    offers = [e for e in events if e.get("index") == 1 and e.get("stage") == "user_action"]
+    releases = [e for e in events if e.get("index") == 1 and e.get("stage") == "request_retained"]
+    need(len(offers) == len(releases) == 1 and offers[0].get("offset_ns") == rows[0]["started_ns"]
+         and releases[0].get("offset_ns") == rows[0]["offsets_ns"]["request_retained"]
+         and releases[0].get("detail",{}).get("command_sha256") == data["entries"][0]["command_sha256"]
+         and HEX.fullmatch(releases[0]["detail"].get("request_sha256", "") or ""), "RETAINED_PRIOR_OFFER_EVENTS")
+    prior_offer = dict(index=1,trace=trace_pin,clock=binding["clock"],started_ns=rows[0]["started_ns"],deadline_ns=rows[0]["deadline_ns"],
+                       command_sha256=releases[0]["detail"]["command_sha256"],request_sha256=releases[0]["detail"]["request_sha256"])
+    return dict(schema="cec-llwr-retained-prior-offer-v1",attempt_id=row["attempt_id"],trace=trace_pin,events=events_pin,
+                typed_input=evidence["typed_input"],ack_evidence=row["diagnosis"],original_clock=binding["clock"],
+                resumed_indices=[1],newly_offered_indices=list(range(2,101)),prior_offers=[prior_offer])
 
 
 def retained_closed_receipt(receipt,code):
@@ -2197,7 +2352,29 @@ def validate_retained_trace(contract, trace, executable_sha):
          and binding.get("warmup_status") == "NOT_RUN_IN_CONTINUATION" and binding.get("out_of_stage") == 900
          and binding.get("historical_preparation_clock") == data["historical_preparation_clock"],
          "RETAINED_TRACE_LINEAGE")
-    selected = dict(cell,actions=cell["actions"][1:101],retained_stage_payments=100)
+    prior_stage = contract.get("prior_stage")
+    need(binding.get("prior_stage") == prior_stage, "RETAINED_PRIOR_STAGE_LINEAGE")
+    if prior_stage is not None:
+        row = rows[0]
+        need(binding.get("new_offer_population") == 99 and binding.get("prior_offer_observation_population") == 1
+             and row.get("prior_offer") == prior_stage["prior_offers"][0]
+             and row.get("offered") is False and row.get("started_ns") is None and row.get("deadline_ns") is None
+             and row.get("timely") is not True and row.get("status") != "PASS"
+             and all(row.get("offsets_ns",{}).get(k) is None for k in ("user_action","request_retained","effective_action_deadline")),
+             "RETAINED_RESUMED_OFFER_OR_CLOCK")
+        age = trace.get("release_capacity_observation",{}).get("public_age",{})
+        need(age.get("new_driver_held_count") == 99 and age.get("new_driver_previously_released_count") == 1
+             and type(age.get("new_driver_original_recheck_completed_ns")) is int
+             and age.get("new_driver_live_held_barrier_ns") is None, "RETAINED_RESUMED_AGE_SCOPE")
+        need(trace.get("release_capacity_observation",{}).get("original_proofs_rechecked") == 100
+             and trace["release_capacity_observation"].get("held_count") == 99
+             and trace["release_capacity_observation"].get("previously_released_count") == 1, "RETAINED_RESUMED_RECHECK_SCOPE")
+        if row.get("spendable") is True:
+            start,end,duration = (row.get(k) for k in ("resumed_observation_started_ns","resumed_observation_finished_ns","resumed_observation_duration_ns"))
+            need(row.get("status") == "LATE" and type(start) is int and type(end) is int and type(duration) is int
+                 and 0 <= start <= end == row.get("finished_ns") and duration == end-start,
+                 "RETAINED_RESUMED_OBSERVATION_CLOCK")
+    selected = dict(cell,actions=cell["actions"][1:101],retained_stage_payments=100,retained_resumed_payments=1 if prior_stage else 0)
     normalized = dict(trace,observations=[dict(row,index=i) for i,row in enumerate(rows)])
     validate_trace(selected,normalized,data["reference_plan"]["sha256"],data["concurrent_plan"]["sha256"],value["manifest_sha256"],executable_sha)
     return rows
@@ -2377,7 +2554,9 @@ def profile_controller(value, run, store, auxiliary, args, S, retained=None):
     else:
         result.update(planned=100,warmups=0,readiness_payments=0,release_control_actions=0,
                       retained_mode=RETAINED_MODE,original_status="FAIL",original_result=retained["input"]["original_result"],
-                      retained_input=retained["header"]["retained_input"],retained_status="RUNNING",fresh_debit=0,retained_debit=1)
+                      retained_input=retained["header"]["retained_input"],retained_status="RUNNING",fresh_debit=0,retained_debit=1,
+                      new_offer_population=99 if retained.get("prior_stage") else 100,
+                      prior_offer_observation_population=1 if retained.get("prior_stage") else 0)
         atomic(output / "prepared.json",dict(status="PREPARED",retained_release_only=True,
             plan_sha256=digest(args.plan),manifest_sha256=run.manifest_hash))
     atomic(output / "result.json",result)
@@ -2472,7 +2651,15 @@ def profile_controller(value, run, store, auxiliary, args, S, retained=None):
                     execution_status=trace["execution_status"], timing_policy=TIMING_POLICY,
                     execution_deadline_monotonic_ns=int(execution_end*10**9),
                     supervised_driver_deadline_monotonic_ns=int(driver_end*10**9), shutdown_report_reserve_seconds=120)
-            summary["late_and_offer_events"] = event_population(trace_path.parent / "events.jsonl")
+            if retained is not None:
+                summary.update(new_offer_population=99 if retained.get("prior_stage") else 100,
+                    prior_offer_observation_population=1 if retained.get("prior_stage") else 0,
+                    newly_offered_selected=sum(row.get("offered") is True for row in rows),
+                    previously_offered_selected_observed=sum(type(row.get("resumed_observation_started_ns")) is int for row in rows),
+                    prior_stage=retained.get("prior_stage"),
+                    selected_completion_count=summary["measured"]["authenticated_completion_elapsed_ns"]["completed_count"],
+                    current_offer_completion_latency_samples=summary["measured"]["authenticated_completion_elapsed_ns"]["sample_count"])
+            summary["late_and_offer_events"] = event_population(trace_path.parent / "events.jsonl",trace=trace if retained is not None else None)
             atomic(directory / "summary.json",summary)
             result["cells"].append(summary)
             atomic(output / "result.json",result,replace=True)
@@ -2587,8 +2774,22 @@ def export_result(result):
     for row in result["cells"]:
         safe = {key:row[key] for key in ("id","status","included_in_healthy")}
         if result.get("retained_mode") == RETAINED_MODE:
-            need(row["id"] == "M4" and row.get("fixed_offer_ms") == 25000, "RETAINED_STAGE100_EXPORT_WINDOW")
-            safe["fixed_offer_ms"] = row["fixed_offer_ms"]
+            new_population, prior_population = row.get("new_offer_population",100), row.get("prior_offer_observation_population",0)
+            need(type(new_population) is int and type(prior_population) is int
+                 and (new_population,prior_population) in ((100,0),(99,1))
+                 and row["id"] == "M4" and row.get("fixed_offer_ms") == new_population*250,
+                 "RETAINED_STAGE100_EXPORT_WINDOW")
+            safe.update(fixed_offer_ms=row["fixed_offer_ms"],new_offer_population=new_population,
+                        prior_offer_observation_population=prior_population)
+            if prior_population:
+                need(type(row.get("prior_stage")) is dict and row["prior_stage"].get("schema") == "cec-llwr-retained-prior-offer-v1"
+                     and row["prior_stage"].get("resumed_indices") == [1]
+                     and row["prior_stage"].get("newly_offered_indices") == list(range(2,101)), "RETAINED_STAGE100_EXPORT_SCOPE")
+            for key,maximum in (("newly_offered_selected",new_population),("previously_offered_selected_observed",prior_population),
+                                ("selected_completion_count",100),("current_offer_completion_latency_samples",new_population)):
+                if key in row:
+                    need(type(row[key]) is int and 0 <= row[key] <= maximum,"RETAINED_STAGE100_EXPORT_COUNT")
+                    safe[key]=row[key]
         for key in ("target_status", "completion_status", "execution_status", "timing_policy"):
             if key in row: safe[key] = row[key]
         if "late_and_offer_events" in row: safe["late_and_offer_events"] = row["late_and_offer_events"]
