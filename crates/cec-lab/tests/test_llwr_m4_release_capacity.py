@@ -170,7 +170,9 @@ class ReleaseCapacityTests(unittest.TestCase):
         self.assertEqual(C.capacity_gate(trace)["status"],"FAIL")
 
     def test_actual_cli_resolves_new_auto_profile_once_and_preserves_explicit12(self):
-        for available, flag, expected in [(32, [], 14), (28, [], 12), (32, ["issuer12-capacity64"], 12), (30, ["issuer13-capacity64-v3"], 13)]:
+        for available, flag, expected, timing in [(32, [], 14, None), (28, [], 12, None), (32, ["issuer12-capacity64"], 12, None),
+                (30, ["issuer13-capacity64-v3"], 13, None), (30, ["issuer13-capacity64-v3"], 13, "legacy-strict"),
+                (30, ["issuer13-capacity64-v3"], 13, C.TIMING_POLICY)]:
             with tempfile.TemporaryDirectory(prefix="r14-") as directory:
                 root=Path(directory);root.chmod(0o700);local=root/".local";local.mkdir(mode=0o700)
                 fixture=root/"crates/cec-lab/examples/llwr_descriptor_preflight.rs"
@@ -189,6 +191,7 @@ class ReleaseCapacityTests(unittest.TestCase):
                     "--runtime-build","1"*64,"--auxiliary-build","2"*64,"--measurement-profile",C.HEALTHY_PROFILE,
                     "--resource-config",str(policy),"--authorization-grant",str(authorization),"--allowance-reference",str(allowance),
                     "--m4-release-profile"]+flag
+                if timing is not None: argv += ["--timing-policy",timing]
                 common=Path(subprocess.check_output(["git","rev-parse","--git-common-dir"],cwd=ROOT,text=True).strip())
                 common=(ROOT/common).resolve() if not common.is_absolute() else common.resolve()
                 pack=common.parent.parent/"CEC-Long-Lived-Wallet-Runtime-v1.0"
@@ -197,6 +200,7 @@ class ReleaseCapacityTests(unittest.TestCase):
                         patch.object(sys,"argv",argv), redirect_stdout(io.StringIO()):
                     self.assertEqual(C.main(),0)
                 value=C.read(out)
+                self.assertEqual(value.get("timing_policy"), C.TIMING_POLICY if expected==13 and timing!="legacy-strict" else None)
                 self.assertEqual(value["m4_release_profile"],C.release_profile(expected,3 if expected==13 else 2))
                 self.assertEqual(value["workers"]["m4_release_issuer"],expected)
                 self.assertEqual(value["release_resource_scope"]["release_lane_cpu_threads"],2*expected+4)
@@ -450,7 +454,7 @@ class ReleaseCapacityTests(unittest.TestCase):
             self.assertEqual(result["partitions"],dict(measured=0,warmup=0,readiness=0,release_control=65))
             self.assertEqual(result["planned_partitions"],dict(measured=1122,warmup=6,readiness=10,release_control=65))
 
-    def controller_fixture(self, passes):
+    def controller_fixture(self, passes, observing=False, infrastructure=False, missing_held=False):
         """Exercise actual gate ordering, trace validation and publication.
 
         Workload calls produce synthetic DATA only; this verifies control flow,
@@ -459,7 +463,9 @@ class ReleaseCapacityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="llwr-public-capacity-controller-") as directory:
             root=Path(directory);run_path=root/"run";run_path.mkdir()
             output=run_path/"evidence/llwr-runtime-healthy";output.mkdir(parents=True,mode=0o700)
-            value=prospective();value.update(C.shape(value),output_directory=str(output),attempt_id="PUBLIC-COMPONENT",socket_root=str(root/"ipc"))
+            value=prospective(30) if observing else prospective()
+            if observing: value.update(m4_release_profile=C.release_profile(13,3),timing_policy=C.TIMING_POLICY)
+            value.update(C.shape(value),output_directory=str(output),attempt_id="PUBLIC-COMPONENT",socket_root=str(root/"ipc"))
             Path(value["socket_root"]).mkdir()
             run=MagicMock(path=run_path,manifest={"run_id":"1"*32},manifest_hash="3"*64)
             run.status.return_value=dict(ready=True,nodes=[dict(health=dict(height=1))])
@@ -481,6 +487,34 @@ class ReleaseCapacityTests(unittest.TestCase):
                 if name==C.CAPACITY_CELL and not passes:
                     trace["observations"][1]["offsets_ns"]["bounded_worker_admitted"]=10_250_000_001
                     trace["release_capacity_gate"]=C.capacity_gate(trace)
+                if observing:
+                    end=int(argv[argv.index("--execution-deadline-monotonic-ns")+1])
+                    seconds=C.release_action_seconds(cell)
+                    trace["binding"].update(timing_policy=C.TIMING_POLICY,action_seconds=seconds,
+                        max_polls_per_action_per_role=None,late_census_polls_per_original_per_role_max=None,
+                        target_max_polls_per_action_per_role=seconds,target_late_census_polls_per_original_per_role_max=600,
+                        operational_poll_attempt_ceiling_per_loop=10000,
+                        operational_poll_bound_scope="per_loop;actual_per_role_counts_in_rows.query_counts;errors_count;no_rearm",
+                        execution_deadline_ns=10**13,execution_deadline_monotonic_ns=end)
+                    for row in trace["observations"]: row.update(first_genuine_error_code=None,observed_error_codes=[])
+                    trace.update(genuine_failure_seen=False,target_status=trace["status"],completion_status="COMPLETE",execution_status="COMPLETE",
+                        execution_safety_end_ns=10**13,finished_ns=100*10**9)
+                    if name==C.CAPACITY_CELL:
+                        # Explicitly retain a diagnostic forecast miss while
+                        # all original owned completions remain genuine DATA.
+                        trace["observations"][1]["offsets_ns"]["issuer_cycle_complete"]+=600*10**9
+                        trace["release_capacity_gate"]=C.capacity_gate(trace)
+                        trace.update(status="FAIL",target_status="FAIL")
+                        if missing_held:
+                            trace["release_capacity_observation"]["held_count"]=63
+                            trace["release_capacity_gate"]=C.capacity_gate(trace)
+                        if infrastructure:
+                            trace["genuine_failure_seen"]=True
+                            trace["observations"][1].update(first_genuine_error_code="RUNTIME_REFUSED",observed_error_codes=["RUNTIME_REFUSED"])
+                            trace.update(completion_status="INCOMPLETE",execution_status="FAILED",run_error="RUNTIME_REFUSED")
+                            trace["observations"][1].update(status="UNKNOWN",error_code="RUNTIME_REFUSED",authenticated_final=None)
+                            trace["measured_timely_spendable"]=63
+                            trace["release_capacity_gate"]=C.capacity_gate(trace)
                 target=reference.parent/"trace";target.mkdir(mode=0o700)
                 C.atomic(target/"trace.json",trace);(target/"events.jsonl").write_bytes(b"")
                 return 0
@@ -495,9 +529,9 @@ class ReleaseCapacityTests(unittest.TestCase):
                 result=C.profile_controller(value,run,store,auxiliary,SimpleNamespace(plan=plan),supervisor)
             self.assertEqual(result["status"],"FAIL")
             retained=C.read(output/"result.json")
-            self.assertEqual(retained["m4_capacity_gate"]["status"],"PASS" if passes else "FAIL")
-            self.assertEqual("M4" in called,passes)
-            if not passes:
+            self.assertEqual(retained["m4_capacity_gate"]["status"],"FAIL" if observing else "PASS" if passes else "FAIL")
+            self.assertEqual("M4" in called,not (infrastructure or missing_held) if observing else passes)
+            if infrastructure or missing_held or not observing and not passes:
                 self.assertEqual(retained["failure_code"],"M4_PREPARED_RELEASE_CAPACITY_REFUSED")
                 main=next(row for row in retained["cells"] if row["id"]=="M4")
                 self.assertEqual(main["status"],"NOT_RUN")
@@ -507,6 +541,15 @@ class ReleaseCapacityTests(unittest.TestCase):
                 self.assertFalse((output/"M4/plans/trace").exists())
             self.assertTrue((output/"m4-capacity-gate.json").is_file())
             self.assertEqual(C.read(output/"aggregate.json")["status"],"FAIL")
+
+    def test_observational_controller_diagnostic_gate_miss_continues_main(self):
+        self.controller_fixture(False,observing=True)
+
+    def test_observational_controller_missing_held_corpus_does_not_continue(self):
+        self.controller_fixture(False,observing=True,missing_held=True)
+
+    def test_observational_controller_infrastructure_failure_does_not_continue(self):
+        self.controller_fixture(False,observing=True,infrastructure=True)
 
     def test_actual_controller_gate_failure_never_starts_main_driver(self):
         self.controller_fixture(False)

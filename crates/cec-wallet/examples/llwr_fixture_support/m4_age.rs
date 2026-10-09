@@ -31,6 +31,8 @@ const PUBLICATION: Duration = Duration::from_secs(5);
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Inputs {
+    #[serde(default)]
+    pub timing_policy: Option<String>,
     pub run_directory: PathBuf,
     pub run_id: String,
     pub manifest_sha256: String,
@@ -453,6 +455,14 @@ fn qualify(
     rows: &[Row],
     genesis_hash: &str,
 ) -> Result<(u64, u64, Value)> {
+    qualify_observed(anchors, rows, genesis_hash, false)
+}
+fn qualify_observed(
+    anchors: &[ClosedAnchor],
+    rows: &[Row],
+    genesis_hash: &str,
+    observing: bool,
+) -> Result<(u64, u64, Value)> {
     need(
         anchors.len() == 1000 && !rows.is_empty(),
         "M4_AGE_ANCHOR_POPULATION",
@@ -484,7 +494,10 @@ fn qualify(
         let count = rows[a.height as usize..].iter().try_fold(0u64, |v, r| {
             v.checked_add(r.entries).ok_or("M4_AGE_ENTRY_COUNTER")
         })?;
-        need(suffix <= 655 && count <= 4, "M4_AGE_ENVELOPE_REFUSED")?;
+        need(
+            observing || suffix <= 655 && count <= 4,
+            "M4_AGE_ENVELOPE_REFUSED",
+        )?;
         max_suffix = max_suffix.max(suffix);
         max_entries = max_entries.max(count);
         evidence.push(json!({"index":a.index,"slot_index":a.slot_index,"config_path":a.config_path,"config_sha256":a.config_sha256,"genesis_hash_hex":a.genesis_hash_hex,"anchor_height":a.height,"anchor_block_hash_hex":a.block_hash_hex,"snapshot_ns":a.snapshot_ns,"stop_ns":a.stop_ns,"public_record_hash_hex":a.public_record_hash_hex,"suffix_checkpoints":suffix,"all_raw_suffix_entries":count}));
@@ -585,6 +598,11 @@ fn observer(
 /// deadline is the caller's original <=120s absolute end, including cleanup/publication.
 /// Caller owns exact final pre-stop reports and successful stops; no report is reopened.
 pub fn verify(input: &Inputs, anchors: &[ClosedAnchor], deadline: Instant) -> Result<Value> {
+    need(
+        input.timing_policy.is_none()
+            || input.timing_policy.as_deref() == Some("completion-observation-v1"),
+        "M4_AGE_TIMING_POLICY",
+    )?;
     let origin = Instant::now();
     need(
         deadline
@@ -766,8 +784,11 @@ pub fn verify(input: &Inputs, anchors: &[ClosedAnchor], deadline: Instant) -> Re
     pins.insert(stdout.to_string_lossy().into_owned(), stdout_sha);
     let reader = File::open(&stdout).map_err(|_| "M4_AGE_NATIVE_OUTPUT")?;
     let rows = parse_stream(reader, input, &roster, head, &export, &mut pins, work)?;
-    let (max_suffix, max_entries, selected) =
-        qualify(anchors, &rows, &input.application_genesis_hash_hex)?;
+    let (max_suffix, max_entries, selected) = if input.timing_policy.is_some() {
+        qualify_observed(anchors, &rows, &input.application_genesis_hash_hex, true)?
+    } else {
+        qualify(anchors, &rows, &input.application_genesis_hash_hex)?
+    };
     let after = page(input.api_address, head, work)?;
     let (after_b, _) = checkpoint_bytes(&after)?;
     tip_equal(after.tip_height, head)?;
@@ -818,7 +839,7 @@ pub fn verify(input: &Inputs, anchors: &[ClosedAnchor], deadline: Instant) -> Re
     let final_observation_started_ns = origin.elapsed().as_nanos().to_string();
     current_tip_bracket(input.api_address, head, &before_hash, work)?;
     let final_observation_completed_ns = origin.elapsed().as_nanos().to_string();
-    let evidence = json!({"schema":"cec-llwr-m4-age-only-public-evidence-v1","status":"PASS_NATIVE_ANCESTRY_AGE_ONLY","run_id":input.run_id,"manifest_sha256":input.manifest_sha256,"authenticated_height":head,"authenticated_block_hash_hex":rows.last().ok_or("M4_AGE_HEAD_MISSING")?.hash,"anchor_population":1000,"all_held_barrier_ns":input.all_held_barrier_ns,"age_phase_started_ns":input.age_phase_started_ns,"max_suffix_checkpoints":max_suffix,"max_all_raw_suffix_entries":max_entries,"current_tip_bracket_equal":true,"final_tip_observation":{"scope":"POST_INPUT_AND_EXPORT_PIN_REVALIDATION_UNSIGNED_SEMANTIC_HEAD_MATCHES_AUTHENTICATED_FULL_HEAD","started_elapsed_ns":final_observation_started_ns,"completed_elapsed_ns":final_observation_completed_ns,"head_may_advance_after_return":true},"input_pins":pins,"public_export_bytes":total,"anchors":selected,"helper_mode":"FULL_FROM_GENESIS_NATIVE_V0","helper_exit_code":0,"helper_reaped":true,"before_after_equal":true,"application_validation":"NOT_PERFORMED_NATIVE_AGE_ONLY","elapsed_ns":origin.elapsed().as_nanos().to_string()});
+    let evidence = json!({"schema":"cec-llwr-m4-age-only-public-evidence-v1","status":"PASS_NATIVE_ANCESTRY_AGE_ONLY","timing_policy":input.timing_policy,"target_status":if max_suffix<=655 && max_entries<=4 {"PASS"}else{"FAIL"},"target_max_suffix_checkpoints":655,"target_max_all_raw_suffix_entries":4,"hard_max_authenticated_height":MAX_HEIGHT,"run_id":input.run_id,"manifest_sha256":input.manifest_sha256,"authenticated_height":head,"authenticated_block_hash_hex":rows.last().ok_or("M4_AGE_HEAD_MISSING")?.hash,"anchor_population":1000,"all_held_barrier_ns":input.all_held_barrier_ns,"age_phase_started_ns":input.age_phase_started_ns,"max_suffix_checkpoints":max_suffix,"max_all_raw_suffix_entries":max_entries,"current_tip_bracket_equal":true,"final_tip_observation":{"scope":"POST_INPUT_AND_EXPORT_PIN_REVALIDATION_UNSIGNED_SEMANTIC_HEAD_MATCHES_AUTHENTICATED_FULL_HEAD","started_elapsed_ns":final_observation_started_ns,"completed_elapsed_ns":final_observation_completed_ns,"head_may_advance_after_return":true},"input_pins":pins,"public_export_bytes":total,"anchors":selected,"helper_mode":"FULL_FROM_GENESIS_NATIVE_V0","helper_exit_code":0,"helper_reaped":true,"before_after_equal":true,"application_validation":"NOT_PERFORMED_NATIVE_AGE_ONLY","elapsed_ns":origin.elapsed().as_nanos().to_string()});
     publish(
         &input.output_directory.join("age-evidence.json"),
         &serde_json::to_vec_pretty(&evidence).map_err(|_| "M4_AGE_EVIDENCE_JSON")?,
@@ -864,6 +885,32 @@ mod tests {
         let a = anchors(212, &rows[211].hash);
         let (s, e, _) = qualify(&a, &rows, &"20".repeat(32)).unwrap();
         assert_eq!((s, e), (655, 4));
+    }
+    #[test]
+    fn observational_age_preserves_ancestry_but_records_dense_and_aged_target_misses() {
+        // Shape coverage only: signed FULL fixture is separately qualified.
+        let mut rows = history();
+        rows[866].entries = 314;
+        let a = anchors(813, &rows[812].hash);
+        assert_eq!(
+            qualify(&a, &rows, &"20".repeat(32)).unwrap_err(),
+            "M4_AGE_ENVELOPE_REFUSED"
+        );
+        let (suffix, raw, _) = qualify_observed(&a, &rows, &"20".repeat(32), true).unwrap();
+        assert_eq!((suffix, raw), (54, 314));
+        let a = anchors(211, &rows[210].hash);
+        assert_eq!(
+            qualify_observed(&a, &rows, &"20".repeat(32), true)
+                .unwrap()
+                .0,
+            656
+        );
+        let mut wrong = a;
+        wrong[0].block_hash_hex = "ff".repeat(32);
+        assert_eq!(
+            qualify_observed(&wrong, &rows, &"20".repeat(32), true).unwrap_err(),
+            "M4_AGE_ANCHOR_HASH"
+        );
     }
     #[test]
     fn missing_duplicate_foreign_wrong_hash_and_overbound_refuse() {
@@ -1033,6 +1080,7 @@ mod tests {
         publish(&root.join("block-1.json"), block, deadline).unwrap();
         publish(&root.join("commit-1.json"), commit, deadline).unwrap();
         let input = Inputs {
+            timing_policy: None,
             run_directory: root.clone(),
             run_id: "10".repeat(16),
             manifest_sha256: "20".repeat(32),
@@ -1104,6 +1152,8 @@ mod tests {
         test_image_sha256: String,
         height: u64,
         tamper_commit: bool,
+        #[serde(default)]
+        expected_refusal: Option<String>,
     }
     struct PublicFixtureServer {
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1304,12 +1354,30 @@ mod tests {
         input.api_address = server.address;
         let result = verify(&input, &plan.anchors, deadline);
         drop(server);
-        if plan.tamper_commit {
+        if let Some(expected) = &plan.expected_refusal {
+            assert!(
+                expected == "M4_AGE_ENVELOPE_REFUSED"
+                    && plan.inputs.timing_policy.is_none()
+                    && !plan.tamper_commit,
+                "M4_AGE_FIXTURE_EXPECTED_REFUSAL_SCOPE"
+            );
+            assert_eq!(result.unwrap_err(), expected.as_str());
+        } else if plan.tamper_commit {
             assert_eq!(result.unwrap_err(), "M4_AGE_NATIVE_INVALID_OR_EXIT");
         } else {
             let evidence = result.unwrap();
             assert_eq!(evidence["anchor_population"], 1000);
             assert_eq!(evidence["authenticated_height"], plan.height);
+            assert_eq!(
+                evidence["target_status"],
+                if evidence["max_suffix_checkpoints"].as_u64().unwrap() <= 655
+                    && evidence["max_all_raw_suffix_entries"].as_u64().unwrap() <= 4
+                {
+                    "PASS"
+                } else {
+                    "FAIL"
+                }
+            );
         }
         for (p, h) in &plan.source_files {
             assert_eq!(

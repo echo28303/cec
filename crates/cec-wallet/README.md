@@ -502,9 +502,16 @@ the operation unresolved. Preserve its data and report the exact fixed error
 code instead of treating a smaller scan or omitted entry as successful replay.
 ## Explicit native and privacy-test invocations
 
+New modern V3 declarations default to `--timing-policy completion-observation-v1`;
+use `--timing-policy legacy-strict` for a strict comparison. Stored plans keep
+their declared policy. Offer, action and drain targets remain measured, while
+verified late completion, failures and unresolved outcomes are reported separately.
+Execution uses finite original safety boundaries and retains resource,
+authentication and cleanup safeguards. This policy does not change the protocol.
+
 New healthy LLWR declarations resolve `cec-support/config/resource-policy.json`
-once. Its default ceilings allow up to 32 initializer and M4 preparation CPU
-threads; `CEC_RESOURCE_CONFIG` or `--resource-config` selects an explicit policy.
+once. Its configured ceilings currently allow up to 30 initializer and M4 preparation
+CPU threads; `CEC_RESOURCE_CONFIG` or `--resource-config` selects an explicit policy.
 If the default file is absent, the built-in ceiling is eight. The complete policy
 snapshot, config path/hash, CPU observations and selections are pinned in the
 declaration, and execution never reloads changed config.

@@ -385,6 +385,7 @@ pub(super) fn run(args: &[std::ffi::OsString]) -> Result<bool> {
         "ORDINARY_V0_SCOPE",
     )?;
     let template = Plan {
+        timing_policy: None,
         schema: String::new(),
         run_directory: p.run_directory.clone(),
         run_id: p.run_id.clone(),
@@ -467,7 +468,7 @@ pub(super) fn run(args: &[std::ffi::OsString]) -> Result<bool> {
         "JOURNAL_IO",
     )?;
     let origin = Instant::now();
-    let log = Arc::new(Mutex::new(Evidence {directory:p.output_directory.clone(),journal,
+    let log = Arc::new(Mutex::new(Evidence {execution_end:None,safety_deadline:None,directory:p.output_directory.clone(),journal,
         rows:(0..2).map(|index|json!({"index":index,"sample":"measured","status":"NOT_RUN","offsets_ns":{},"offset_intervals_ns":{},"query_counts":{},"recipient_query_error_counts":{},"tx_id_hex":null,"spendable":false})).collect(),
         failed:false,report_sequence:0,report_refs:vec![],capacity_observation:json!({}),origin,poll:PollBudget {interval:Duration::from_secs(1),max:300},resumes:BTreeMap::new()}));
     let admission_deadline = origin + Duration::from_secs(p.admission_seconds);
@@ -836,12 +837,14 @@ mod tests {
     #[test]
     fn pilot_argument_schema_refuses_extra_or_reordered_options_before_io() {
         assert!(run(&["--pilot-plan".into()]).is_err());
-        assert!(run(&[
-            "--pilot-plan".into(),
-            "/nonexistent".into(),
-            "--changed".into(),
-            "/nonexistent".into()
-        ])
-        .is_err());
+        assert!(
+            run(&[
+                "--pilot-plan".into(),
+                "/nonexistent".into(),
+                "--changed".into(),
+                "/nonexistent".into()
+            ])
+            .is_err()
+        );
     }
 }

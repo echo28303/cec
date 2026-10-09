@@ -139,6 +139,27 @@ def replay_applicability(c, S, runtime, runtime_sources, manifest_hash):
             S.observe(path, row["current"], bound=1024**3)
 
 
+def observation_contract(c, S):
+    """Bind an optional policy to the exact pinned healthy scenario and source."""
+    scenario, pin = S.read_json(Path(c["scenario"]["path"]), mode=0o600)
+    need(pin == c["scenario"]["sha256"], "NATIVE_TIMING_SCENARIO_PIN")
+    selected = scenario.get("timing_policy")
+    need(c.get("timing_policy") == selected, "NATIVE_TIMING_POLICY_BINDING")
+    if selected is None:
+        return None
+    need(c.get("recipe") == "healthy_b1" and selected == "completion-observation-v1",
+         "NATIVE_TIMING_POLICY_SCOPE")
+    controller = ROOT / "scripts/cec-llwr-benchmark-candidate.py"
+    need(S.observe(controller, c["controller"]["sha256"])[0] == c["controller"]["sha256"], "NATIVE_TIMING_CONTROLLER_PIN")
+    module = load(controller, "llwr_completion_observation_contract")
+    need(module.declared_timing_policy(scenario) == selected, "NATIVE_TIMING_POLICY_SCENARIO")
+    expected = module.shape(scenario)
+    need(all(scenario.get(key) == value for key, value in expected.items()), "NATIVE_OBSERVATION_CANONICAL_SCENARIO")
+    need(scenario["completion_observation_durations"] == module.completion_observation_durations(),
+         "NATIVE_OBSERVATION_DURATIONS")
+    return scenario["completion_observation_durations"]
+
+
 def configuration(path, S):
     c = S.read_json(path, mode=0o600)[0]
     keys = {"schema", "recipe", "context", "run_directory", "run_id", "controller", "scenario",
@@ -146,6 +167,9 @@ def configuration(path, S):
             "expected_validators", "immutable_roles", "source_pins", "replay_seconds",
             "historical_runtime", "replay_applicability"}
     keys.add("namespace_launcher")
+    if isinstance(c, dict) and "timing_policy" in c:
+        keys.add("timing_policy")
+        need(c["timing_policy"] == "completion-observation-v1" and c.get("recipe") == "healthy_b1", "NATIVE_TIMING_POLICY_SCOPE")
     need(type(c) is dict and set(c) == keys
          and c["schema"] == "cec-llwr-complete-native-config-v1" and c["recipe"] in RECIPES,
          "NATIVE_CONFIGURATION_SCHEMA")
@@ -195,6 +219,7 @@ def configuration(path, S):
     need(scenario.get("run_directory") == str(run)
          and scenario.get("output_directory") == str(output)
          and scenario.get("attempt_id") == c["context"], "NATIVE_SCENARIO_BINDING")
+    observation_contract(c, S)
     manifest = S.read_json(run / "manifest.json", mode=0o400)[0]
     sentinel = S.read_json(run / "RUN-SENTINEL.json", mode=0o400)[0]
     need(manifest.get("run_id") == sentinel.get("run_id") == c["run_id"]
@@ -295,6 +320,42 @@ def census(c, S, module, scenario, native, run, verified, authentication=None):
                  "NATIVE_HEALTHY_POPULATION")
         aggregate = S.read_json(output / "aggregate.json", mode=0o600)[0]
         need(aggregate == module.export_result(native), "NATIVE_EXPORT_DISAGREEMENT")
+        if scenario.get("timing_policy") == "completion-observation-v1":
+            need(c.get("timing_policy") == scenario["timing_policy"]
+                 and native.get("timing_policy") == scenario["timing_policy"]
+                 and native.get("target_status") in ("PASS", "FAIL")
+                 and native.get("completion_status") in ("COMPLETE", "INCOMPLETE")
+                 and native.get("execution_status") in ("COMPLETE", "SAFETY_LIMIT", "FAILED"),
+                 "NATIVE_COMPLETION_DIMENSIONS")
+            if native["completion_status"] == "COMPLETE":
+                expected_ids = {cell["id"] for cell in module.cells(scenario)}
+                need(type(native["cells"]) is list and all(type(row) is dict and type(row.get("id")) is str for row in native["cells"]),
+                     "NATIVE_COMPLETION_CELL_ROSTER")
+                summaries = {row["id"]:row for row in native["cells"]}
+                need(len(native["cells"]) == len(summaries) == len(expected_ids) and set(summaries) == expected_ids,
+                     "NATIVE_COMPLETION_CELL_ROSTER")
+                for cell, rows in observed:
+                    trace_path = output / cell["id"] / "plans/trace/trace.json"
+                    summary = summaries[cell["id"]]
+                    trace = module.read(trace_path,128*1024**2)
+                    trace_pin = S.observe(trace_path, bound=128*1024**2)[0]
+                    plans = trace_path.parent.parent
+                    concurrent = plans / "concurrent-plan.selected.json"
+                    if not concurrent.exists(): concurrent = plans / "concurrent-plan.json"
+                    adapter_sha = S.observe(output / "bin" / module.ROLE, bound=1024**3)[0]
+                    module.validate_trace(cell, trace, S.observe(plans / "reference-plan.json")[0],
+                        S.observe(concurrent)[0] if concurrent.exists() else None, run.manifest_hash, adapter_sha)
+                    need(summary.get("completion_status") == summary.get("execution_status") == "COMPLETE"
+                         and all(summary.get(key) == trace.get(key) for key in ("target_status", "completion_status", "execution_status"))
+                         and summary.get("timing_policy") == trace["binding"].get("timing_policy") == scenario["timing_policy"]
+                         and trace_pin == summary["trace_sha256"] and trace["observations"] == rows
+                         and trace["binding"]["manifest_sha256"] == run.manifest_hash
+                         and trace["binding"]["execution_deadline_monotonic_ns"] == summary["execution_deadline_monotonic_ns"]
+                         and module.trace_completed(trace), "NATIVE_AUTHENTICATED_COMPLETION_TRACE")
+                need(got["unique_effects"] == got["expected_full_effects"] == 1203
+                     and got["planned_partitions"] == got["partitions"] == dict(measured=1122, warmup=6, readiness=10, release_control=65)
+                     and got["unknown_monetary_outcomes"] == 0,
+                     "NATIVE_OBSERVATION_COMPLETE_CENSUS")
         for name, field in (("signed-input-closure.json", "signed_input_closure_sha256"),
                             ("census-inputs-sha256.json", "census_inputs_sha256")):
             need(S.observe(output / name)[0] == original[field], "NATIVE_CENSUS_CLOSURE_BINDING")
@@ -360,6 +421,21 @@ def offline_replay(S, argv, env, logs, seconds, expected, summary_path, deadline
         parse_constant=lambda _: (_ for _ in ()).throw(Refused("NATIVE_REPLAY_NONFINITE")))
     S.publish(summary_path, actual)
     need(S.read_json(summary_path, mode=0o600)[0] == expected, "NATIVE_OFFLINE_REPLAY_DISAGREEMENT")
+
+
+def healthy_m5_required(scenario, native):
+    observing = scenario.get("timing_policy") == "completion-observation-v1"
+    return any(row.get("id") == "M5" and (row.get("completion_status") == "COMPLETE"
+        if observing else row.get("status") == "PASS") for row in native["cells"])
+
+
+def verify_healthy_m5(c, S, module, scenario, native, run, verified, output, deadline):
+    if not healthy_m5_required(scenario, native):
+        return None
+    receipt = healthy_m5_inspections(c, S, module, scenario, run, verified, output, deadline)
+    need(receipt.get("status") == "PASS" and receipt.get("payments") == 16
+         and receipt.get("dependent_edges") == 14, "HEALTHY_M5_FULL_INDEPENDENT_VERIFICATION")
+    return receipt
 
 
 def healthy_m5_inspections(c, S, module, scenario, run, verified, output, deadline):
@@ -498,6 +574,8 @@ def finalize(config_path, output):
         native.get(k) for k in ("failure_code", "census_failure_code", "cleanup_details",
                                "cleanup_failure_codes", "cleanup_failure_stages"))
     scenario = S.read_json(Path(c["scenario"]["path"]), mode=0o600)[0]
+    if scenario.get("timing_policy") == "completion-observation-v1":
+        positive = positive and native.get("completion_status") == native.get("execution_status") == "COMPLETE"
     need(native.get("manifest_sha256") == S.observe(run / "manifest.json")[0]
          and native.get("plan_sha256", native.get("scenario_sha256")) == c["scenario"]["sha256"],
          "NATIVE_CONTROLLER_INPUT_BINDING")
@@ -582,8 +660,7 @@ def finalize(config_path, output):
             and monetary["unknown_monetary_outcomes"] == 0
         # A later large-cell failure must not prevent independent authentication
         # of already completed dependent chains in this same signed final prefix.
-        if any(row.get("id") == "M5" and row.get("status") == "PASS" for row in native["cells"]):
-            healthy_m5 = healthy_m5_inspections(c, S, module, scenario, run, verified, output, deadline)
+        healthy_m5 = verify_healthy_m5(c, S, module, scenario, native, run, verified, output, deadline)
     if c["recipe"] == "two_payment_pilot":
         need(pilot_pins == module.census_input_pins(scenario), "NATIVE_PILOT_EVIDENCE_CHANGED")
     need(before == {str(p): S.observe(p, bound=64*1024**2)[0] for p in paths}, "NATIVE_CAPTURE_CHANGED")
@@ -595,6 +672,14 @@ def finalize(config_path, output):
         controller_status="PASS" if positive else "FAIL", source_closure="MATCH", export_status="PASS",
         signed_replay=replay,
         monetary_census=monetary)
+    if scenario.get("timing_policy") == "completion-observation-v1":
+        need(c.get("timing_policy") == scenario["timing_policy"] and c["recipe"] == "healthy_b1", "NATIVE_TIMING_POLICY_BINDING")
+        result.update(timing_policy=scenario["timing_policy"], target_status=native.get("target_status"),
+            completion_status=native.get("completion_status"), execution_status=native.get("execution_status"))
+        need(result["target_status"] in ("PASS", "FAIL") and result["completion_status"] in ("COMPLETE", "INCOMPLETE")
+             and result["execution_status"] in ("COMPLETE", "SAFETY_LIMIT", "FAILED"), "NATIVE_COMPLETION_DIMENSIONS")
+        if positive:
+            need(result["completion_status"] == result["execution_status"] == "COMPLETE", "NATIVE_FALSE_COMPLETION")
     if healthy_m5 is not None:
         result["healthy_m5_independent_verification"] = healthy_m5
     S.publish(output / "result.json", result)

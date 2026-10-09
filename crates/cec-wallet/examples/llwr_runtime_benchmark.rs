@@ -50,8 +50,19 @@ const RELEASE_PLAN_SCHEMA14: &str = include_str!("llwr_runtime_bulk_plan-v2.sche
 const RELEASE_PROFILE_V3: &str = "CEC-LLWR-M4-ISSUER13-CAPACITY64-V3";
 const RELEASE_SCHEMA_V3: &str = "cec-llwr-runtime-bulk-plan-v3";
 const RELEASE_PLAN_SCHEMA_V3: &str = include_str!("llwr_runtime_bulk_plan-v3.schema.json");
+const OBSERVATION_POLICY: &str = "completion-observation-v1";
+const RELEASE_OBSERVATION_SCHEMA: &str = "cec-llwr-runtime-bulk-plan-v4";
+const RELEASE_PLAN_SCHEMA_V4: &str = include_str!("llwr_runtime_bulk_plan-v4.schema.json");
+fn observation(plan: &Plan) -> bool {
+    plan.timing_policy.as_deref() == Some(OBSERVATION_POLICY)
+}
 fn release_v3(plan: &Plan) -> bool {
     plan.schema == "cec-wallet-end-to-end-plan-v5"
+        || observation(plan)
+            && plan
+                .actions
+                .iter()
+                .any(|a| a.sample == Sample::Measured && a.deadline_seconds == 600)
 }
 fn release_seconds(plan: &Plan) -> u64 {
     if release_v3(plan) {
@@ -86,6 +97,22 @@ struct Failure(&'static str);
 type Result<T> = std::result::Result<T, Failure>;
 fn checked<T, E>(result: std::result::Result<T, E>, code: &'static str) -> Result<T> {
     result.map_err(|_| Failure(code))
+}
+fn checked_m5_inspection<T>(
+    result: std::result::Result<T, RuntimeError>,
+    code: &'static str,
+    observing: bool,
+    deadline: Instant,
+) -> Result<T> {
+    result.map_err(|error| {
+        Failure(
+            if observing && error == RuntimeError::Deadline && Instant::now() >= deadline {
+                "EXECUTION_SAFETY_LIMIT_UNKNOWN"
+            } else {
+                code
+            },
+        )
+    })
 }
 fn need(value: bool, code: &'static str) -> Result<()> {
     if value { Ok(()) } else { Err(Failure(code)) }
@@ -305,6 +332,8 @@ struct Action {
 #[serde(deny_unknown_fields)]
 struct Plan {
     schema: String,
+    #[serde(default)]
+    timing_policy: Option<String>,
     run_directory: PathBuf,
     run_id: String,
     run_manifest_sha256: String,
@@ -325,6 +354,8 @@ struct Plan {
 #[serde(deny_unknown_fields)]
 struct ConcurrentPlan {
     schema: String,
+    #[serde(default)]
+    timing_policy: Option<String>,
     #[serde(default)]
     measurement_profile: Option<String>,
     reference_plan_file: PathBuf,
@@ -394,6 +425,7 @@ fn release_plan_shape(value: &ConcurrentPlan, cell: &str) -> bool {
         RELEASE_PLAN_SCHEMA,
         RELEASE_PLAN_SCHEMA14,
         RELEASE_PLAN_SCHEMA_V3,
+        RELEASE_PLAN_SCHEMA_V4,
     );
     let paths = [
         &value.capacity_gate_trace_file,
@@ -402,7 +434,12 @@ fn release_plan_shape(value: &ConcurrentPlan, cell: &str) -> bool {
     ];
     if value.release_profile.is_none() {
         return cell != "M4_CAPACITY"
-            && value.schema == "cec-concurrent-load-plan-v5"
+            && value.schema
+                == if value.timing_policy.as_deref() == Some(OBSERVATION_POLICY) {
+                    "cec-concurrent-load-plan-v6"
+                } else {
+                    "cec-concurrent-load-plan-v5"
+                }
             && value.issuer_workers == 2
             && paths.iter().all(|p| p.is_none());
     }
@@ -410,7 +447,10 @@ fn release_plan_shape(value: &ConcurrentPlan, cell: &str) -> bool {
     else {
         return false;
     };
-    value.schema == schema
+    (value.schema == schema && value.timing_policy.is_none()
+        || value.schema == RELEASE_OBSERVATION_SCHEMA
+            && value.timing_policy.as_deref() == Some(OBSERVATION_POLICY)
+            && value.release_profile.as_deref() == Some(RELEASE_PROFILE_V3))
         && value.issuer_workers == workers
         && matches!(cell, "M4" | "M4_CAPACITY")
         && value
@@ -440,6 +480,7 @@ fn concurrent_shape(
     need(
         matches!(cell, "READINESS" | "M3" | "M4" | "M4_CAPACITY")
             && release_plan_shape(value, cell)
+            && value.timing_policy == plan.timing_policy
             && value.reference_plan_file == reference
             && value.kind
                 == if !matches!(cell, "M4" | "M4_CAPACITY") {
@@ -454,6 +495,7 @@ fn concurrent_shape(
                         == Some("LLWR-HEALTHY-M1M5-COMPLETION"))
             && (value.arrival_interval_ms == 250
                 || cell == "M3"
+                    && !observation(plan)
                     && value.measurement_profile.as_deref()
                         == Some("LLWR-HEALTHY-M1M5-COMPLETION")
                     && (250..=30000).contains(&value.arrival_interval_ms))
@@ -621,6 +663,11 @@ fn capacity_gate(trace: &Value) -> Value {
         "queue_bound_ns":250_000_000,"mean_cycle_bound_ns":2_500_000_000u64,
         "scope":"64_finite_prepared_controls; occupancy_not_CPU; not_1000_acceptance"})
 }
+fn publish_release_observation(trace: &mut Value, cell: &str, observation: &Value) {
+    if matches!(cell, "M4" | "M4_CAPACITY") {
+        trace["release_capacity_observation"] = observation.clone();
+    }
+}
 fn verify_capacity_prerequisite(value: &ConcurrentPlan, main: &Plan) -> Result<()> {
     let trace_path = value
         .capacity_gate_trace_file
@@ -690,7 +737,8 @@ fn verify_capacity_prerequisite(value: &ConcurrentPlan, main: &Plan) -> Result<(
         trace["schema"] == "cec-llwr-runtime-healthy-trace-v1"
             && trace["arm"] == "B1"
             && trace["cell"] == "M4_CAPACITY"
-            && trace["status"] == "PASS"
+            && (trace["status"] == "PASS" || observation(main) && trace["status"] == "FAIL")
+            && trace["binding"]["timing_policy"].as_str() == main.timing_policy.as_deref()
             && trace["binding"]["cell"] == "M4_CAPACITY"
             && trace["binding"]["release_profile"].as_str() == value.release_profile.as_deref()
             && trace["binding"]["reference_plan_sha256"] == hash(&reference_raw)
@@ -706,9 +754,76 @@ fn verify_capacity_prerequisite(value: &ConcurrentPlan, main: &Plan) -> Result<(
     )?;
     let gate = capacity_gate(&trace);
     need(
-        trace["release_capacity_gate"] == gate && gate["status"] == "PASS",
+        trace["release_capacity_gate"] == gate
+            && if observation(main) {
+                safe_control_continuation(&trace)
+            } else {
+                gate["status"] == "PASS"
+            },
         "M4_CAPACITY_GATE_REQUIRED_BEFORE_PREPARATION",
     )
+}
+fn safe_control_continuation(trace: &Value) -> bool {
+    if trace["binding"]["timing_policy"] != OBSERVATION_POLICY {
+        return false;
+    }
+    if trace["genuine_failure_seen"] != false {
+        return false;
+    }
+    let Some(end) = trace["execution_safety_end_ns"].as_u64() else {
+        return false;
+    };
+    let Some(rows) = trace["observations"].as_array() else {
+        return false;
+    };
+    if rows.len() != 65
+        || rows.iter().enumerate().any(|(i, r)| {
+            r["index"].as_u64() != Some(i as u64)
+                || r["sample"] != if i == 0 { "warmup" } else { "measured" }
+        })
+    {
+        return false;
+    }
+    let held = &trace["release_capacity_observation"];
+    if held["held_count"] != 64
+        || !held["held_at_ns"].as_u64().is_some_and(|n| {
+            n > 0
+                && n <= end
+                && trace["finished_ns"]
+                    .as_u64()
+                    .is_some_and(|finish| n <= finish)
+                && held["offer_started_ns"]
+                    .as_u64()
+                    .is_none_or(|offer| n <= offer)
+        })
+        || rows[1..].iter().any(|r| r["constructed"] != true)
+    {
+        return false;
+    }
+    let clean = |row: &Value| {
+        row["first_genuine_error_code"].is_null()
+            && row["observed_error_codes"].as_array().is_some_and(|codes| {
+                codes
+                    .iter()
+                    .all(|code| code.as_str().is_some_and(safety_error))
+            })
+            && (row["error_code"].is_null() || row["error_code"].as_str().is_some_and(safety_error))
+    };
+    if trace["execution_status"] == "COMPLETE" {
+        return trace["completion_status"] == "COMPLETE"
+            && trace["run_error"].is_null()
+            && rows.iter().all(|r| clean(r) && completed_row(r, end));
+    }
+    trace["execution_status"] == "SAFETY_LIMIT"
+        && trace["completion_status"] == "INCOMPLETE"
+        && trace["finished_ns"].as_u64().is_some_and(|n| n >= end)
+        && (trace["run_error"].is_null() || trace["run_error"].as_str().is_some_and(safety_error))
+        && rows.iter().all(|r| {
+            clean(r)
+                && (completed_row(r, end)
+                    || matches!(r["status"].as_str(), Some("UNKNOWN" | "NOT_DISPATCHED"))
+                        && r["error_code"].as_str().is_some_and(safety_error))
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -819,6 +934,71 @@ struct Evidence {
     poll: PollBudget,
     resumes: BTreeMap<usize, String>,
     capacity_observation: Value,
+    execution_end: Option<Instant>,
+    safety_deadline: Option<Instant>,
+}
+fn operational_end(log: &Log, target: Instant) -> Result<Instant> {
+    Ok(checked(log.lock(), "JOURNAL_LOCK")?
+        .execution_end
+        .unwrap_or(target))
+}
+fn is_observation(log: &Log) -> Result<bool> {
+    Ok(checked(log.lock(), "JOURNAL_LOCK")?.execution_end.is_some())
+}
+fn finite_attempts(deadline: Instant, interval: Duration) -> u32 {
+    let left = deadline
+        .saturating_duration_since(Instant::now())
+        .as_nanos();
+    u32::try_from(left / interval.as_nanos().max(1) + 1).unwrap_or(u32::MAX)
+}
+fn next_offer_time(
+    planned: Instant,
+    last: Option<Instant>,
+    interval: Duration,
+    observing: bool,
+) -> Instant {
+    if observing {
+        last.map_or(planned, |at| planned.max(at + interval))
+    } else {
+        planned
+    }
+}
+fn row_late(log: &Log, index: usize) -> Result<bool> {
+    let guard = checked(log.lock(), "JOURNAL_LOCK")?;
+    Ok(guard.rows[index]["deadline_ns"]
+        .as_u64()
+        .is_some_and(|end| ns(guard.origin) >= end))
+}
+fn offer_wait_end(due: Instant, safety_end: Instant, observing: bool) -> Instant {
+    if observing { due.min(safety_end) } else { due }
+}
+fn completed_row(row: &Value, execution_deadline_ns: u64) -> bool {
+    row["first_genuine_error_code"].is_null()
+        && matches!(row["status"].as_str(), Some("PASS" | "LATE"))
+        && ["authenticated_final", "checkpointed", "spendable"]
+            .iter()
+            .all(|k| row[*k] == true)
+        && row["finished_ns"]
+            .as_u64()
+            .is_some_and(|n| n <= execution_deadline_ns)
+}
+fn safety_error(code: &str) -> bool {
+    matches!(
+        code,
+        "EXECUTION_SAFETY_LIMIT_UNKNOWN"
+            | "QUEUE_EXECUTION_SAFETY_LIMIT"
+            | "EXECUTION_SAFETY_LIMIT_NOT_DISPATCHED"
+    )
+}
+fn before_operation(log: &Log, deadline: Instant, legacy: &'static str) -> Result<()> {
+    need(
+        Instant::now() < deadline,
+        if is_observation(log)? {
+            "EXECUTION_SAFETY_LIMIT_UNKNOWN"
+        } else {
+            legacy
+        },
+    )
 }
 impl Evidence {
     fn emit(&mut self, index: usize, stage: &str, detail: Value) -> Result<()> {
@@ -909,7 +1089,24 @@ impl Evidence {
                     row["finished_ns"] = json!(at);
                 }
                 "failure" => {
-                    row["error_code"] = detail.clone();
+                    if self.execution_end.is_some() {
+                        let genuine = !detail.as_str().is_some_and(safety_error);
+                        if genuine && row["first_genuine_error_code"].is_null() {
+                            row["first_genuine_error_code"] = detail.clone();
+                        }
+                        if let Some(codes) = row["observed_error_codes"].as_array_mut() {
+                            codes.push(detail.clone());
+                        } else {
+                            row["observed_error_codes"] = json!([detail.clone()]);
+                        }
+                        row["error_code"] = if row["first_genuine_error_code"].is_null() {
+                            detail.clone()
+                        } else {
+                            row["first_genuine_error_code"].clone()
+                        };
+                    } else {
+                        row["error_code"] = detail.clone();
+                    }
                     row["status"] =
                         json!(if detail.as_str().is_some_and(|v| v.ends_with("UNKNOWN")) {
                             "UNKNOWN"
@@ -921,6 +1118,9 @@ impl Evidence {
                 "preparation_no_offer" => {
                     row["dispatched"] = json!(false);
                     row["offered"] = json!(false);
+                    if detail == "EXECUTION_SAFETY_LIMIT_NOT_DISPATCHED" {
+                        row["error_code"] = detail.clone();
+                    }
                     row["preparation_outcome"] = detail;
                     if row["status"] == "NOT_RUN" {
                         row["status"] = json!("NOT_DISPATCHED");
@@ -1082,7 +1282,16 @@ fn admit(
                 "runtime_admission_failure",
                 json!({"outcome":"RUNTIME_ADMISSION_UNKNOWN","error_class":error}),
             )?;
-            Err(Failure("RUNTIME_ADMISSION_UNKNOWN"))
+            Err(Failure(
+                if error == RuntimeError::Deadline
+                    && Instant::now() >= deadline
+                    && is_observation(log)?
+                {
+                    "EXECUTION_SAFETY_LIMIT_UNKNOWN"
+                } else {
+                    "RUNTIME_ADMISSION_UNKNOWN"
+                },
+            ))
         }
     }
 }
@@ -1121,7 +1330,7 @@ impl Session {
             index,
         };
         let client = out.client()?;
-        need(Instant::now() < deadline, "RUNTIME_ADMISSION_UNKNOWN")?;
+        before_operation(log, deadline, "RUNTIME_ADMISSION_UNKNOWN")?;
         let sync = checked(client.sync(), "SYNC_REQUEST")?;
         let reply = checked(client.deliver_once(&sync), "SYNC_DELIVERY_UNKNOWN")?;
         event(
@@ -1294,8 +1503,11 @@ fn retry_delivery(
     index: usize,
     deadline: Instant,
 ) -> Result<RuntimeResponse> {
-    need(Instant::now() < deadline, "DELIVERY_DEADLINE_UNKNOWN")?;
-    let budget = checked(log.lock(), "JOURNAL_LOCK")?.poll;
+    before_operation(log, deadline, "DELIVERY_DEADLINE_UNKNOWN")?;
+    let mut budget = checked(log.lock(), "JOURNAL_LOCK")?.poll;
+    if is_observation(log)? {
+        budget.max = finite_attempts(deadline, budget.interval);
+    }
     let mut reply = checked(client.deliver_once(retained), "IPC_DELIVERY_UNKNOWN")?;
     response(log, index, &reply)?;
     for attempt in 0..retries {
@@ -1309,9 +1521,13 @@ fn retry_delivery(
         // payment/proof/reservation is authorized by the transport retry.
         let left = deadline
             .checked_duration_since(Instant::now())
-            .ok_or(Failure("DELIVERY_DEADLINE_UNKNOWN"))?;
+            .ok_or(Failure(if is_observation(log)? {
+                "EXECUTION_SAFETY_LIMIT_UNKNOWN"
+            } else {
+                "DELIVERY_DEADLINE_UNKNOWN"
+            }))?;
         thread::sleep(left.min(budget.interval));
-        need(Instant::now() < deadline, "DELIVERY_DEADLINE_UNKNOWN")?;
+        before_operation(log, deadline, "DELIVERY_DEADLINE_UNKNOWN")?;
         let same = checked(client.retain(exact.clone()), "EXACT_RETRY_JOURNAL")?;
         need(
             same.request_sha256_hex() == retained.request_sha256_hex(),
@@ -1341,7 +1557,9 @@ fn progress(
     index: usize,
 ) -> Result<String> {
     let mut budget = checked(log.lock(), "JOURNAL_LOCK")?.poll;
-    if held || checked(log.lock(), "JOURNAL_LOCK")?.rows[index]["sample"] == "warmup" {
+    if is_observation(log)? {
+        budget.max = finite_attempts(deadline, budget.interval);
+    } else if held || checked(log.lock(), "JOURNAL_LOCK")?.rows[index]["sample"] == "warmup" {
         budget.max = budget.max.min(300);
     }
     let mut attempts = 0;
@@ -1377,7 +1595,9 @@ fn progress(
                     "RUNTIME_REFUSED",
                 )?;
                 if Instant::now() >= deadline {
-                    return Err(Failure(if held {
+                    return Err(Failure(if is_observation(log)? {
+                        "EXECUTION_SAFETY_LIMIT_UNKNOWN"
+                    } else if held {
                         "PREPARATION_DEADLINE_UNKNOWN"
                     } else {
                         "ACTION_DEADLINE_UNKNOWN"
@@ -1410,7 +1630,9 @@ fn progress(
             thread::sleep(left.min(budget.interval));
         }
     }
-    Err(Failure(if held {
+    Err(Failure(if is_observation(log)? {
+        "EXECUTION_SAFETY_LIMIT_UNKNOWN"
+    } else if held {
         "PREPARATION_DEADLINE_UNKNOWN"
     } else {
         "ACTION_DEADLINE_UNKNOWN"
@@ -1479,6 +1701,13 @@ fn observe_recipient_payload(
         )?;
         return Ok(false);
     }
+    let late = late || is_observation(log)? && row_late(log, index)?;
+    if late {
+        let mut guard = checked(log.lock(), "JOURNAL_LOCK")?;
+        if guard.rows[index]["timed_status_before_drain"].is_null() {
+            guard.rows[index]["timed_status_before_drain"] = guard.rows[index]["status"].clone();
+        }
+    }
     if payload.included {
         event(
             log,
@@ -1518,11 +1747,21 @@ fn await_recipient(
     log: &Log,
     index: usize,
 ) -> Result<()> {
-    let budget = checked(log.lock(), "JOURNAL_LOCK")?.poll;
+    let mut budget = checked(log.lock(), "JOURNAL_LOCK")?.poll;
+    if is_observation(log)? {
+        budget.max = finite_attempts(deadline, budget.interval);
+    }
     let mut attempts = 0;
     while Instant::now() < deadline && attempts < budget.max {
         attempts += 1;
-        if recipient_query(session, tx, log, index, false, deadline)? {
+        if recipient_query(
+            session,
+            tx,
+            log,
+            index,
+            is_observation(log)? && row_late(log, index)?,
+            deadline,
+        )? {
             session.snapshot()?;
             return Ok(());
         }
@@ -1530,7 +1769,11 @@ fn await_recipient(
             thread::sleep(left.min(budget.interval));
         }
     }
-    Err(Failure("RECIPIENT_WITNESS_DEADLINE_UNKNOWN"))
+    Err(Failure(if is_observation(log)? {
+        "EXECUTION_SAFETY_LIMIT_UNKNOWN"
+    } else {
+        "RECIPIENT_WITNESS_DEADLINE_UNKNOWN"
+    }))
 }
 fn parse_request(action: &Action) -> Result<PrivateRequest> {
     checked(
@@ -1551,7 +1794,7 @@ fn prepare(
     let session = Session::open(environment, slot, index, log, deadline)?;
     let client = session.client()?;
     let request = parse_request(action)?;
-    need(Instant::now() < deadline, "PREPARATION_DEADLINE_UNKNOWN")?;
+    before_operation(log, deadline, "PREPARATION_DEADLINE_UNKNOWN")?;
     let retained = checked(
         client.prepare_send(request.address.clone(), request.amount),
         "PREPARE_REQUEST",
@@ -1709,6 +1952,7 @@ fn verify_held_age(
         application_genesis_hash_hex: text(&generated["genesis_hash_hex"])?,
         all_held_barrier_ns: barrier,
         age_phase_started_ns: phase_started,
+        timing_policy: plan.timing_policy.clone(),
     };
     let output_root = input.output_directory.clone();
     make_dir(&output_root)?;
@@ -1803,7 +2047,7 @@ fn issue(
         .and_then(|h| h.report_snapshot())
         .and_then(|report| report["elapsed_ns"].as_u64());
     let client = session.client()?;
-    need(Instant::now() < deadline, "ACTION_DEADLINE_UNKNOWN")?;
+    before_operation(log, deadline, "ACTION_DEADLINE_UNKNOWN")?;
     let (retained, exact, id) = if let Some(prepared) = prepared {
         let old = checked(
             client.load(&prepared.local_request_id),
@@ -1826,7 +2070,7 @@ fn issue(
             "original_held_reopened",
             json!({"command_sha256":hash(prepared.command_id.as_bytes())}),
         )?;
-        need(Instant::now() < deadline, "ACTION_DEADLINE_UNKNOWN")?;
+        before_operation(log, deadline, "ACTION_DEADLINE_UNKNOWN")?;
         let release = checked(
             client.release_prepared(&prepared.command_id),
             "RELEASE_REQUEST",
@@ -1840,7 +2084,7 @@ fn issue(
         )
     } else {
         let request = parse_request(action)?;
-        need(Instant::now() < deadline, "ACTION_DEADLINE_UNKNOWN")?;
+        before_operation(log, deadline, "ACTION_DEADLINE_UNKNOWN")?;
         let send = checked(
             client.retain_send(request.address.clone(), request.amount),
             "SEND_REQUEST",
@@ -1893,13 +2137,17 @@ fn serial(
     cell: &str,
     log: &Log,
 ) -> Result<()> {
+    let observing = observation(plan);
     let mut retained = BTreeMap::new();
     let mut chain_outputs: BTreeMap<usize, (String, String)> = BTreeMap::new();
     if cell == "M5" {
         make_dir(&plan.output_directory.join("m5-independent"))?;
     }
     if cell == "M2" {
-        let admission_deadline = Instant::now() + Duration::from_secs(PREPARATION_SECONDS);
+        let admission_deadline = operational_end(
+            log,
+            Instant::now() + Duration::from_secs(PREPARATION_SECONDS),
+        )?;
         for slot in slots.values() {
             retained.insert(
                 slot.index,
@@ -1914,18 +2162,25 @@ fn serial(
                 .unwrap_or(plan.actions.iter().map(|a| a.deadline_seconds).sum()),
         );
     for (index, action) in plan.actions.iter().enumerate() {
-        if Instant::now() >= serial_cutoff {
+        if Instant::now() >= operational_end(log, serial_cutoff)? {
             event(
                 log,
                 index,
                 "not_dispatched",
-                json!("SERIAL_COMPLETION_WINDOW_EXHAUSTED"),
+                json!(if observing {
+                    "EXECUTION_SAFETY_LIMIT_NOT_DISPATCHED"
+                } else {
+                    "SERIAL_COMPLETION_WINDOW_EXHAUSTED"
+                }),
             )?;
             continue;
         }
         if let Some(parent) = action.depends_on {
             let rows = checked(log.lock(), "JOURNAL_LOCK")?;
-            if rows.rows[parent]["spendable"] != true || rows.rows[parent]["status"] != "PASS" {
+            if rows.rows[parent]["spendable"] != true
+                || !(rows.rows[parent]["status"] == "PASS"
+                    || observing && rows.rows[parent]["status"] == "LATE")
+            {
                 drop(rows);
                 event(
                     log,
@@ -1950,7 +2205,9 @@ fn serial(
         } else {
             started
         };
-        let deadline = (started + Duration::from_secs(action.deadline_seconds)).min(serial_cutoff);
+        let target_deadline =
+            (started + Duration::from_secs(action.deadline_seconds)).min(serial_cutoff);
+        let deadline = operational_end(log, target_deadline)?;
         if already_started.is_none() {
             user_action(log, index, started, Value::Null)?;
         }
@@ -1960,7 +2217,7 @@ fn serial(
             index,
             "effective_action_deadline",
             json!({"deadline_ns":
-            u64::try_from(deadline.duration_since(origin).as_nanos()).unwrap_or(u64::MAX)}),
+            u64::try_from(target_deadline.duration_since(origin).as_nanos()).unwrap_or(u64::MAX)}),
         )?;
         let sender = &slots[&action.sender_config];
         let recipient = &slots[&action.recipient_config];
@@ -1999,17 +2256,21 @@ fn serial(
                         .cloned()
                         .ok_or(Failure("M5_COMMAND_MISSING"))?;
                     let local = checked(hex::decode(&command), "M5_COMMAND_ID")?;
-                    let inspection = checked(
+                    let inspection = checked_m5_inspection(
                         environment.inspect_command(
                             &sender.config,
                             checked(local.try_into(), "M5_COMMAND_ID")?,
                             deadline,
                         ),
                         "M5_COMMAND_INSPECTION",
+                        observing,
+                        deadline,
                     )?;
-                    let inventory = checked(
+                    let inventory = checked_m5_inspection(
                         environment.inspect_inventory(&recipient.config, deadline),
                         "M5_RECIPIENT_INSPECTION",
+                        observing,
+                        deadline,
                     )?;
                     let directory = plan.output_directory.join("m5-independent");
                     write_new(
@@ -2059,10 +2320,7 @@ fn serial(
                         "M5_DURABLE_RECEIVED_SPENDABILITY",
                     )?;
                     chain_outputs.insert(index, (tx, note.nullifier_hex.clone()));
-                    need(
-                        Instant::now() < deadline,
-                        "M5_INDEPENDENT_VERIFICATION_DEADLINE",
-                    )?;
+                    before_operation(log, deadline, "M5_INDEPENDENT_VERIFICATION_DEADLINE")?;
                     event(
                         log,
                         index,
@@ -2078,6 +2336,9 @@ fn serial(
         })();
         if let Err(error) = result {
             event(log, index, "failure", json!(error.0))?;
+            if observing && !safety_error(error.0) {
+                return Err(error);
+            }
         }
     }
     // Late-only census begins after normal serial actions, using original command
@@ -2089,8 +2350,10 @@ fn serial(
         }
     }
     let drain_started = Instant::now();
-    let drain_end =
-        drain_started + Duration::from_secs(plan.drain_seconds.ok_or(Failure("DRAIN_BUDGET"))?);
+    let drain_end = operational_end(
+        log,
+        drain_started + Duration::from_secs(plan.drain_seconds.ok_or(Failure("DRAIN_BUDGET"))?),
+    )?;
     event(
         log,
         usize::MAX,
@@ -2099,7 +2362,11 @@ fn serial(
         "serial_completion_seconds":plan.serial_completion_seconds,"drain_seconds":plan.drain_seconds}),
     )?;
     let budget = PollBudget::from_plan(plan);
-    let late_limit = (plan.drain_seconds.unwrap_or(0) * 1000 / plan.poll_interval_ms) as u32;
+    let late_limit = if observing {
+        finite_attempts(drain_end, budget.interval)
+    } else {
+        (plan.drain_seconds.unwrap_or(0) * 1000 / plan.poll_interval_ms) as u32
+    };
     let mut pending = {
         let guard = checked(log.lock(), "JOURNAL_LOCK")?;
         guard
@@ -2223,6 +2490,29 @@ struct Job {
     prepared: Option<Preparation>,
     offered: Instant,
     deadline: Instant,
+    target_deadline: Instant,
+}
+fn admit_queued_job(job: &Job, observing: bool, log: &Log) -> Result<bool> {
+    if Instant::now() >= job.deadline {
+        event(
+            log,
+            job.index,
+            "not_dispatched",
+            json!(if observing {
+                "QUEUE_EXECUTION_SAFETY_LIMIT"
+            } else {
+                "QUEUE_ACTION_DEADLINE"
+            }),
+        )?;
+        return Ok(false);
+    }
+    event(
+        log,
+        job.index,
+        "bounded_worker_admitted",
+        json!({"queue_wait_ns":job.offered.elapsed().as_nanos().to_string()}),
+    )?;
+    Ok(true)
 }
 struct Ready {
     index: usize,
@@ -2346,24 +2636,46 @@ fn bulk(
     cell: &str,
     log: &Log,
 ) -> Result<()> {
+    let observing = observation(plan);
+    let phase_started = Instant::now();
+    let preparation_phase_end = (phase_started
+        + Duration::from_secs(concurrent.preparation_deadline_seconds))
+    .min(operational_end(
+        log,
+        phase_started + Duration::from_secs(concurrent.preparation_deadline_seconds),
+    )?);
+    if observing {
+        checked(log.lock(), "JOURNAL_LOCK")?.safety_deadline = Some(preparation_phase_end);
+    }
     let budget = PollBudget::from_plan(plan);
     let warm = &plan.actions[0];
     let warm_start = Instant::now();
     user_action(log, 0, warm_start, Value::Null)?;
-    let deadline = warm_start + Duration::from_secs(warm.deadline_seconds);
-    let s = Session::open(environment, &slots[&warm.sender_config], 0, log, deadline)?;
-    let r = Session::open(
-        environment,
-        &slots[&warm.recipient_config],
-        0,
-        log,
-        deadline,
-    )?;
-    let tx = issue(&s, warm, 0, None, log, plan.max_exact_retries, deadline)?;
-    await_recipient(&r, &tx, deadline, log, 0)?;
-    mark_finished(log, 0)?;
-    s.stop()?;
-    r.stop()?;
+    let deadline = if observing {
+        preparation_phase_end
+    } else {
+        warm_start + Duration::from_secs(warm.deadline_seconds)
+    };
+    let warmed = (|| -> Result<()> {
+        let s = Session::open(environment, &slots[&warm.sender_config], 0, log, deadline)?;
+        let r = Session::open(
+            environment,
+            &slots[&warm.recipient_config],
+            0,
+            log,
+            deadline,
+        )?;
+        let tx = issue(&s, warm, 0, None, log, plan.max_exact_retries, deadline)?;
+        await_recipient(&r, &tx, deadline, log, 0)?;
+        mark_finished(log, 0)?;
+        s.stop()?;
+        r.stop()?;
+        Ok(())
+    })();
+    if let Err(error) = warmed {
+        event(log, 0, "failure", json!(error.0))?;
+        return Err(error);
+    }
     let count = concurrent.measured_actions;
     let mut prepared = BTreeMap::new();
     let mut held_preparation_deadline = None;
@@ -2403,8 +2715,11 @@ fn bulk(
         }
         let initial_resources = preparation_resources(&plan.run_directory);
         let preparation_started = Instant::now();
-        let preparation_deadline =
-            preparation_started + Duration::from_secs(concurrent.preparation_deadline_seconds);
+        let preparation_deadline = if observing {
+            preparation_phase_end
+        } else {
+            preparation_started + Duration::from_secs(concurrent.preparation_deadline_seconds)
+        };
         held_preparation_deadline = Some(preparation_deadline);
         let (send, receive) = mpsc::sync_channel::<usize>(count);
         let receive = Arc::new(Mutex::new(receive));
@@ -2426,8 +2741,12 @@ fn bulk(
             let capture_age = release_v3(plan);
             threads.spawn(move || {
                 while let Some(index) = next_job(&receive, &cancel) {
-                    let deadline = (Instant::now() + Duration::from_secs(ACTION_SECONDS))
-                        .min(preparation_deadline);
+                    let deadline = if observing {
+                        preparation_deadline
+                    } else {
+                        (Instant::now() + Duration::from_secs(ACTION_SECONDS))
+                            .min(preparation_deadline)
+                    };
                     let result = if Instant::now() < preparation_deadline {
                         prepare(
                             &environment,
@@ -2440,7 +2759,11 @@ fn bulk(
                             capture_age,
                         )
                     } else {
-                        Err(Failure("PREPARATION_WINDOW_EXHAUSTED"))
+                        Err(Failure(if observing {
+                            "EXECUTION_SAFETY_LIMIT_UNKNOWN"
+                        } else {
+                            "PREPARATION_WINDOW_EXHAUSTED"
+                        }))
                     };
                     if results.send((index, result)).is_err() {
                         break;
@@ -2474,6 +2797,7 @@ fn bulk(
             None
         };
         let mut completed = 0;
+        let mut preparation_genuine_failure = false;
         loop {
             let Some(left) = preparation_deadline.checked_duration_since(Instant::now()) else {
                 event(
@@ -2502,7 +2826,13 @@ fn bulk(
                 Ok(value) => {
                     prepared.insert(index, value);
                 }
-                Err(error) => event(log, index, "failure", json!(error.0))?,
+                Err(error) => {
+                    event(log, index, "failure", json!(error.0))?;
+                    if observing && !safety_error(error.0) {
+                        preparation_genuine_failure = true;
+                        threads.cancel.store(true, Ordering::Release);
+                    }
+                }
             }
             if completed == subset {
                 if let Some(send) = pending_sender.take() {
@@ -2520,7 +2850,9 @@ fn bulk(
                         subset,
                         count,
                     );
-                    let admitted = prepared.len() == subset && capacity && resource_capacity;
+                    let admitted =
+                        prepared.len() == subset && (observing || capacity) && resource_capacity;
+                    preparation_genuine_failure |= observing && !resource_capacity;
                     event(
                         log,
                         usize::MAX,
@@ -2535,7 +2867,8 @@ fn bulk(
                             "projection_margin_numerator":3,"projection_margin_denominator":2,
                             "preparation_reserve_seconds":120,"continue_full_corpus":admitted,
                             "subset_included_in_full_corpus":true,
-                            "reason":"measured_subset_linear_projection_is_capacity_gate_not_performance_claim"
+                            "timing_policy":plan.timing_policy,"time_forecast_fits":capacity,
+                            "reason":"time_projection_advisory_only_under_completion_observation; actual_resource_guard_retained"
                         }),
                     )?;
                     if admitted {
@@ -2551,7 +2884,7 @@ fn bulk(
         }
         drop(pending_sender);
         threads.cancel.store(true, Ordering::Release);
-        threads.join()?;
+        let preparation_joined = threads.join();
         let preparation_measurement = preparation_measurement.finish();
         if prepared.len() != count {
             event(
@@ -2565,15 +2898,31 @@ fn bulk(
                     log,
                     index,
                     "preparation_no_offer",
-                    json!(if prepared.contains_key(&index) {
+                    json!(if observing
+                        && !preparation_genuine_failure
+                        && Instant::now() >= preparation_deadline
+                    {
+                        "EXECUTION_SAFETY_LIMIT_NOT_DISPATCHED"
+                    } else if prepared.contains_key(&index) {
                         "PREPARATION_POPULATION_INCOMPLETE_HELD_NO_RELEASE"
                     } else {
                         "PREPARATION_FAILED_OR_NOT_REACHED_NO_OFFER"
                     }),
                 )?;
             }
-            return Err(Failure("GENUINE_HELD_POPULATION_INCOMPLETE"));
+            preparation_joined?;
+            return Err(Failure(
+                if observing
+                    && !preparation_genuine_failure
+                    && Instant::now() >= preparation_deadline
+                {
+                    "EXECUTION_SAFETY_LIMIT_UNKNOWN"
+                } else {
+                    "GENUINE_HELD_POPULATION_INCOMPLETE"
+                },
+            ));
         }
+        preparation_joined?;
         event(
             log,
             usize::MAX,
@@ -2590,7 +2939,9 @@ fn bulk(
         &slots[&plan.actions[1].recipient_config],
         usize::MAX,
         log,
-        if release_v3(plan) && cell == "M4" {
+        if observing {
+            preparation_phase_end
+        } else if release_v3(plan) && cell == "M4" {
             (Instant::now() + Duration::from_secs(concurrent.action_deadline_seconds))
                 .min(held_preparation_deadline.ok_or(Failure("M4_AGE_PREPARATION_DEADLINE"))?)
         } else {
@@ -2634,22 +2985,13 @@ fn bulk(
         let retries = concurrent.retry_rounds;
         threads.spawn(move || {
             while let Some(job) = next_job(&receive, &cancel) {
-                if Instant::now() >= job.deadline {
-                    event(
-                        &log,
-                        job.index,
-                        "not_dispatched",
-                        json!("QUEUE_ACTION_DEADLINE"),
-                    )?;
+                if observing && cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                if !admit_queued_job(&job, observing, &log)? {
                     continue;
                 }
                 let result = (|| -> Result<()> {
-                    event(
-                        &log,
-                        job.index,
-                        "bounded_worker_admitted",
-                        json!({"queue_wait_ns":job.offered.elapsed().as_nanos().to_string()}),
-                    )?;
                     let sender =
                         Session::open(&environment, &job.slot, job.index, &log, job.deadline)?;
                     let issued = issue(
@@ -2671,7 +3013,7 @@ fn bulk(
                     };
                     if let Some(tx) = tx {
                         checked(
-                            ready.send(Ready::new(job.index, tx, job.deadline)),
+                            ready.send(Ready::new(job.index, tx, job.target_deadline)),
                             "RECIPIENT_QUEUE",
                         )?;
                     }
@@ -2682,6 +3024,9 @@ fn bulk(
                 })();
                 if let Err(error) = result {
                     event(&log, job.index, "failure", json!(error.0))?;
+                    if observing && !safety_error(error.0) {
+                        return Err(error);
+                    }
                 }
             }
             Ok(())
@@ -2692,7 +3037,20 @@ fn bulk(
     let offered_duration = Duration::from_millis(concurrent.offered_interval_ms);
     let offer_origin = Instant::now();
     let offer_end = offer_origin + offered_duration;
-    let drain_end = offer_end + Duration::from_secs(concurrent.drain_seconds);
+    let target_drain_end = offer_end + Duration::from_secs(concurrent.drain_seconds);
+    let drain_end = if observing {
+        let original = operational_end(log, target_drain_end)?;
+        if matches!(cell, "M4" | "M4_CAPACITY") {
+            original.min(offer_origin + Duration::from_secs(if cell == "M4" { 7200 } else { 1800 }))
+        } else {
+            original
+        }
+    } else {
+        target_drain_end
+    };
+    if observing {
+        checked(log.lock(), "JOURNAL_LOCK")?.safety_deadline = Some(drain_end);
+    }
     let age_to_offer = if release_v3(plan) && cell == "M4" {
         let guard = checked(log.lock(), "JOURNAL_LOCK")?;
         let earliest =
@@ -2723,36 +3081,41 @@ fn bulk(
         threads.cancel.clone(),
     );
     threads.spawn(move || -> Result<()> {
+        let mut last_offer = None;
         for index in 1..=count {
             if cancel.load(Ordering::Acquire) {
                 return Ok(());
             }
             let planned = offer_origin + interval * (index - 1) as u32;
-            if let Some(left) = planned.checked_duration_since(Instant::now()) {
+            let due = next_offer_time(planned, last_offer, interval, observing);
+            if let Some(left) = offer_wait_end(due,drain_end,observing).checked_duration_since(Instant::now()) {
                 thread::sleep(left);
             }
             if cancel.load(Ordering::Acquire) {
                 return Ok(());
             }
-            if Instant::now() >= offer_end {
+            if Instant::now() >= if observing { drain_end } else { offer_end } {
                 event(
                     &offers_log,
                     index,
                     "not_dispatched",
-                    json!("FIXED_OFFER_WINDOW_MISSED"),
+                    json!(if observing { "EXECUTION_SAFETY_LIMIT_NOT_DISPATCHED" } else { "FIXED_OFFER_WINDOW_MISSED" }),
                 )?;
                 continue;
             }
             let offered = Instant::now();
+            last_offer = Some(offered);
             user_action(
                 &offers_log,
                 index,
                 offered,
                 json!({"scheduled_offset_ms":interval.as_millis()*(index-1) as u128,
-                    "offer_lateness_ns":offered.duration_since(planned).as_nanos().to_string()}),
+                    "offer_lateness_ns":offered.duration_since(planned).as_nanos().to_string(),
+                    "offered_after_target_window":offered>=offer_end,
+                    "offered_after_target_drain":offered>=target_drain_end}),
             )?;
-            let deadline = (offered + Duration::from_secs(actions[index].deadline_seconds)).min(drain_end);
-            if actions[index].deadline_seconds == 600 {
+            let deadline = (offered + Duration::from_secs(actions[index].deadline_seconds)).min(target_drain_end);
+            if observing || actions[index].deadline_seconds == 600 {
                 let origin = checked(offers_log.lock(), "JOURNAL_LOCK")?.origin;
                 event(&offers_log,index,"effective_action_deadline",json!({"deadline_ns":u64::try_from(deadline.duration_since(origin).as_nanos()).unwrap_or(u64::MAX)}))?;
             }
@@ -2762,7 +3125,8 @@ fn bulk(
                 slot: offer_slots[&actions[index].sender_config].clone(),
                 prepared: prepared.remove(&index),
                 offered,
-                deadline: (offered + Duration::from_secs(actions[index].deadline_seconds)).min(drain_end),
+                deadline: if observing { drain_end } else { deadline },
+                target_deadline: deadline,
             };
             if send.try_send(job).is_err() {
                 event(
@@ -2773,7 +3137,8 @@ fn bulk(
                 )?;
             }
         }
-        if let Some(left) = offer_end.checked_duration_since(Instant::now()) {
+        let producer_end = offer_wait_end(offer_end,drain_end,observing);
+        if let Some(left) = producer_end.checked_duration_since(Instant::now()) {
             thread::sleep(left);
         }
         event(
@@ -2785,11 +3150,38 @@ fn bulk(
         drop(send);
         Ok(())
     });
-    let late_limit = (concurrent.drain_seconds * 1000 / concurrent.history_poll_interval_ms) as u32;
+    let late_limit = if observing {
+        finite_attempts(drain_end, budget.interval)
+    } else {
+        (concurrent.drain_seconds * 1000 / concurrent.history_poll_interval_ms) as u32
+    };
     let mut pending = VecDeque::new();
     let mut ready_closed = false;
     let mut last_report = Instant::now();
+    let mut target_drain_recorded = false;
     while Instant::now() < drain_end {
+        if observing && threads.cancel.load(Ordering::Acquire) {
+            break;
+        }
+        if observing && !target_drain_recorded && Instant::now() >= target_drain_end {
+            let mut guard = checked(log.lock(), "JOURNAL_LOCK")?;
+            for row in &mut guard.rows {
+                if row["timed_status_before_drain"].is_null() {
+                    row["timed_status_before_drain"] = row["status"].clone();
+                }
+                row["target_status_at_drain_cutoff"] = row["status"].clone();
+            }
+            let target_ns = target_drain_end
+                .duration_since(guard.origin)
+                .as_nanos()
+                .to_string();
+            guard.emit(
+                usize::MAX,
+                "fixed_drain_target_ended_observation_continues",
+                json!({"target_cutoff_ns":target_ns}),
+            )?;
+            target_drain_recorded = true;
+        }
         loop {
             match ready_rx.try_recv() {
                 Ok(value) => pending.push_back(value),
@@ -2814,7 +3206,7 @@ fn bulk(
                 let late = now >= item.deadline;
                 item.attempted(now, budget);
                 queried += 1;
-                let cutoff = if release_v3(plan) && !late {
+                let cutoff = if !observing && release_v3(plan) && !late {
                     item.deadline.min(drain_end)
                 } else {
                     drain_end
@@ -2863,7 +3255,7 @@ fn bulk(
         json!({"cutoff_ns":cutoff_ns}),
     )?;
     threads.cancel.store(true, Ordering::Release);
-    threads.join()?;
+    let joined = threads.join();
     while let Ok(item) = ready_rx.try_recv() {
         event(
             log,
@@ -2878,10 +3270,18 @@ fn bulk(
             log,
             item.index,
             "failure",
-            json!("DRAIN_RECIPIENT_WITNESS_UNKNOWN"),
+            json!(if observing && joined.is_err() {
+                "GENUINE_FAILURE_INTERRUPTED_OBSERVATION_UNKNOWN"
+            } else if observing {
+                "EXECUTION_SAFETY_LIMIT_UNKNOWN"
+            } else {
+                "DRAIN_RECIPIENT_WITNESS_UNKNOWN"
+            }),
         )?;
     }
-    recipient.stop()?;
+    let stopped = recipient.stop();
+    joined?;
+    stopped?;
     Ok(())
 }
 
@@ -2897,13 +3297,46 @@ fn initializer_settings_match(resources: &Value, selected: Option<usize>) -> boo
 }
 fn shape(plan: &Plan, cell: &str) -> Result<()> {
     need(
+        (plan.timing_policy.is_none() && plan.schema != "cec-wallet-end-to-end-plan-v6")
+            || observation(plan) && plan.schema == "cec-wallet-end-to-end-plan-v6",
+        "TIMING_POLICY_SCHEMA_REQUIRED",
+    )?;
+    if observation(plan) {
+        need(
+            matches!(
+                cell,
+                "M1" | "M2" | "M3" | "M4" | "M4_CAPACITY" | "M5" | "READINESS"
+            ),
+            "OBSERVATION_HEALTHY_CELL_REQUIRED",
+        )?;
+        let target = if matches!(cell, "M4" | "M4_CAPACITY") {
+            600
+        } else {
+            300
+        };
+        need(
+            plan.max_polls_per_action == target as u32
+                && plan.actions.iter().all(|a| {
+                    a.deadline_seconds
+                        == if a.sample == Sample::Measured {
+                            target
+                        } else {
+                            300
+                        }
+                }),
+            "OBSERVATION_CELL_TARGET_CHANGED",
+        )?;
+    }
+    need(
         plan.initializer_proof_threads
             .is_none_or(|width| (1..=32).contains(&width)),
         "INITIALIZER_PLAN_WIDTH",
     )?;
     need(
         (plan.schema == "cec-wallet-end-to-end-plan-v4"
-            || release_v3(plan) && matches!(cell, "M4" | "M4_CAPACITY"))
+            || plan.schema == "cec-wallet-end-to-end-plan-v5"
+                && matches!(cell, "M4" | "M4_CAPACITY")
+            || observation(plan))
             && plan.run_id.len() == 32
             && plan.run_manifest_sha256.len() == 64,
         "REFERENCE_PLAN_IDENTITY",
@@ -2926,6 +3359,10 @@ fn shape(plan: &Plan, cell: &str) -> Result<()> {
                 }
         }),
         "ACTION_BUDGET_CHANGED",
+    )?;
+    need(
+        !release_v3(plan) || matches!(cell, "M4" | "M4_CAPACITY"),
+        "V3_RELEASE_CELL_REQUIRED",
     )?;
     let measured = plan
         .actions
@@ -3085,6 +3522,38 @@ fn validate_config(path: &Path, plan: &Plan, manifest: &Value) -> Result<(PathBu
     }
     Ok((wallet, keyring))
 }
+fn translate_execution_end(value: u64) -> Result<(Instant, Value)> {
+    let started = Instant::now();
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    need(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } == 0,
+        "EXECUTION_CLOCK_UNAVAILABLE",
+    )?;
+    let sampled = checked(u64::try_from(now.tv_sec), "EXECUTION_CLOCK_RANGE")?
+        .checked_mul(1_000_000_000)
+        .and_then(|s| s.checked_add(u64::try_from(now.tv_nsec).ok()?))
+        .ok_or(Failure("EXECUTION_CLOCK_RANGE"))?;
+    let remaining = value
+        .checked_sub(sampled)
+        .ok_or(Failure("EXECUTION_SAFETY_LIMIT_UNKNOWN"))?;
+    need(
+        remaining > 0 && remaining <= 55_534_000_000_000,
+        "EXECUTION_CLOCK_BOUND",
+    )?;
+    // Start was sampled before CLOCK_MONOTONIC: this conservative translation
+    // cannot extend the supplied absolute end by time spent sampling it.
+    let end = started + Duration::from_nanos(remaining);
+    Ok((
+        end,
+        json!({"clock":"Linux_CLOCK_MONOTONIC","absolute_end_ns":value,
+        "sampled_monotonic_ns":sampled,"remaining_at_sample_ns":remaining,
+        "translation_sampling_ns":started.elapsed().as_nanos().to_string(),
+        "translation":"single_conservative_Instant_translation_no_rearm"}),
+    ))
+}
 fn run() -> Result<bool> {
     let mut args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let validate_only = args.first().is_some_and(|a| a == "--validate-plan");
@@ -3102,6 +3571,20 @@ fn run() -> Result<bool> {
             let path = PathBuf::from(args.pop().ok_or(Failure("INITIALIZER_MANIFEST_PATH"))?);
             args.pop();
             Some(path)
+        } else {
+            None
+        };
+    let supplied_end =
+        if args.len() >= 2 && args[args.len() - 2] == "--execution-deadline-monotonic-ns" {
+            let value = args.pop().ok_or(Failure("EXECUTION_DEADLINE_REQUIRED"))?;
+            args.pop();
+            Some(checked(
+                value
+                    .to_str()
+                    .ok_or(Failure("EXECUTION_DEADLINE_ENCODING"))?
+                    .parse::<u64>(),
+                "EXECUTION_DEADLINE_ENCODING",
+            )?)
         } else {
             None
         };
@@ -3128,6 +3611,24 @@ fn run() -> Result<bool> {
     let raw = read(&plan_path, MAX_PLAN)?;
     let plan: Plan = checked(serde_json::from_slice(&raw), "PLAN_ENCODING")?;
     shape(&plan, &cell)?;
+    need(
+        if observation(&plan) {
+            validate_only || supplied_end.is_some()
+        } else {
+            supplied_end.is_none()
+        },
+        "EXECUTION_POLICY_DEADLINE_REQUIRED",
+    )?;
+    let (execution_end, execution_clock) = if !validate_only {
+        if let Some(value) = supplied_end {
+            let (end, record) = translate_execution_end(value)?;
+            (Some(end), record)
+        } else {
+            (None, Value::Null)
+        }
+    } else {
+        (None, Value::Null)
+    };
     if let Some(width) = plan.initializer_proof_threads {
         need(
             std::thread::available_parallelism()
@@ -3327,7 +3828,7 @@ fn run() -> Result<bool> {
             .open(plan.output_directory.join("events.jsonl")),
         "JOURNAL_IO",
     )?;
-    let rows=plan.actions.iter().enumerate().map(|(index,action)|json!({"index":index,"sample":action.sample,
+    let mut rows:Vec<Value>=plan.actions.iter().enumerate().map(|(index,action)|json!({"index":index,"sample":action.sample,
         "status":"NOT_RUN","error_code":null,"started_ns":null,"deadline_ns":null,"finished_ns":null,"timely":null,"observed_in_late_census":false,"timed_status_before_drain":null,
         "constructed":false,"offered":false,"dispatched":null,"admitted":null,"local_admitted":false,
         "authenticated_final":false,"checkpointed":false,"spendable":false,"tx_id_hex":null,
@@ -3335,6 +3836,12 @@ fn run() -> Result<bool> {
         "missing_observations":{"dispatch":"only actual backend submit invocation can establish dispatch",
         "admission":"local Accepted is not validator admission; inspect actual backend admission stage",
         "native_cec":"reported separately by actual completed native turn counters"}})).collect();
+    if observation(&plan) {
+        for row in &mut rows {
+            row["first_genuine_error_code"] = Value::Null;
+            row["observed_error_codes"] = json!([]);
+        }
+    }
     let origin = Instant::now();
     let log = Arc::new(Mutex::new(Evidence {
         directory: plan.output_directory.clone(),
@@ -3347,8 +3854,13 @@ fn run() -> Result<bool> {
         poll: PollBudget::from_plan(&plan),
         resumes: BTreeMap::new(),
         capacity_observation: json!({}),
+        execution_end,
+        safety_deadline: execution_end,
     }));
     let metadata = json!({"schema":"cec-llwr-runtime-benchmark-binding-v1","arm":"B1","cell":cell,
+        "timing_policy":plan.timing_policy,"execution_clock":execution_clock,
+        "execution_deadline_monotonic_ns":supplied_end,
+        "execution_deadline_ns":execution_end.map(|end|end.saturating_duration_since(origin).as_nanos().min(u64::MAX as u128) as u64),
         "reference_plan_sha256":hash(&raw),"concurrent_plan_sha256":concurrent_raw.as_ref().map(|v|hash(v)),
         "concurrent_reference_path_equal":concurrent.as_ref().map(|v|v.reference_plan_file == plan_path),
         "manifest_sha256":plan.run_manifest_sha256,
@@ -3376,11 +3888,15 @@ fn run() -> Result<bool> {
         "release_resource_scope":release_resource_scope(concurrent.as_ref().and_then(|v|v.release_profile.as_deref())),
         "offered_interval_ms":concurrent.as_ref().map(|v|v.offered_interval_ms),
         "status_poll_interval_ms":plan.poll_interval_ms,"recipient_poll_interval_ms":plan.poll_interval_ms,
-        "max_polls_per_action_per_role":plan.max_polls_per_action,
+        "max_polls_per_action_per_role":if observation(&plan){None}else{Some(plan.max_polls_per_action)},
+        "target_max_polls_per_action_per_role":if observation(&plan){Some(plan.max_polls_per_action)}else{None},
+        "operational_poll_attempt_ceiling_per_loop":execution_end.map(|end|finite_attempts(end,Duration::from_millis(plan.poll_interval_ms))),
+        "operational_poll_bound_scope":if observation(&plan){Some("per_loop;actual_per_role_counts_in_rows.query_counts;errors_count;no_rearm")}else{None},
         "reference_artifact_timeout_ms":plan.artifact_timeout_ms,
         "transport_architecture_difference":"RuntimeClient uses actual IPC framed-response bound1800ms plus framing/actor admission waits; reference2000ms HTTP artifact timeout is not applied to IPC",
         "late_census_never_promotes_timely_status":true,
-        "late_census_polls_per_original_per_role_max":plan.drain_seconds.unwrap_or(0)*1000/plan.poll_interval_ms,
+        "late_census_polls_per_original_per_role_max":if observation(&plan){None}else{Some(plan.drain_seconds.unwrap_or(0)*1000/plan.poll_interval_ms)},
+        "target_late_census_polls_per_original_per_role_max":if observation(&plan){Some(plan.drain_seconds.unwrap_or(0)*1000/plan.poll_interval_ms)}else{None},
         "baseline_observer_roles":concurrent.as_ref().map(|v|v.observer_roles),
         "observation_architecture_difference":"daemon owns automatic authenticated observation per admitted wallet; driver owns one shared recipient DATA query role; baseline observer_roles are not a claim of matched daemon worker topology",
         "serial_completion_seconds":plan.serial_completion_seconds,
@@ -3412,10 +3928,21 @@ fn run() -> Result<bool> {
         } else {
             Instant::now() + Duration::from_secs(PREPARATION_SECONDS)
         };
-        let environment = checked(
-            RuntimeEnvironment::load_until(&plan.actions[0].sender_config, setup_deadline),
-            "SHARED_BOOTSTRAP",
-        )?;
+        let setup_deadline = operational_end(&log, setup_deadline)?;
+        let environment =
+            RuntimeEnvironment::load_until(&plan.actions[0].sender_config, setup_deadline)
+                .map_err(|error| {
+                    Failure(
+                        if observation(&plan)
+                            && error == RuntimeError::Deadline
+                            && Instant::now() >= setup_deadline
+                        {
+                            "EXECUTION_SAFETY_LIMIT_UNKNOWN"
+                        } else {
+                            "SHARED_BOOTSTRAP"
+                        },
+                    )
+                })?;
         event(&log, usize::MAX, "shared_bootstrap_complete", Value::Null)?;
         if matches!(cell.as_str(), "READINESS" | "M3" | "M4" | "M4_CAPACITY") {
             bulk(
@@ -3436,6 +3963,18 @@ fn run() -> Result<bool> {
         event(&log, usize::MAX, "cell_failure", json!(error.0))?;
     }
     let mut state = checked(log.lock(), "JOURNAL_LOCK")?;
+    let safety_end = state.safety_deadline.unwrap_or(state.origin);
+    let safety_end_ns = safety_end
+        .saturating_duration_since(state.origin)
+        .as_nanos()
+        .min(u64::MAX as u128) as u64;
+    let safety_elapsed = observation(&plan) && Instant::now() >= safety_end;
+    let global_fatal = observation(&plan)
+        && (result.as_ref().err().is_some_and(|e| !safety_error(e.0))
+            || state
+                .rows
+                .iter()
+                .any(|r| !r["first_genuine_error_code"].is_null()));
     let mut unresolved = 0;
     let mut timely = 0;
     let mut late = 0;
@@ -3448,8 +3987,25 @@ fn run() -> Result<bool> {
             Some("FAIL") => refused += 1,
             Some("NOT_DISPATCHED") => not_dispatched += 1,
             _ => {
-                row["status"] = json!("UNKNOWN");
-                unresolved += 1;
+                if global_fatal
+                    && (row["status"] == "NOT_RUN"
+                        || row["status"] == "PENDING"
+                            && row["offsets_ns"]["bounded_worker_admitted"].is_null())
+                {
+                    row["status"] = json!("NOT_DISPATCHED");
+                    row["error_code"] = json!("GENUINE_FAILURE_CANCELLED_NOT_DISPATCHED");
+                    not_dispatched += 1;
+                } else if safety_elapsed && row["status"] == "NOT_RUN" {
+                    row["status"] = json!("NOT_DISPATCHED");
+                    row["error_code"] = json!("EXECUTION_SAFETY_LIMIT_NOT_DISPATCHED");
+                    not_dispatched += 1;
+                } else {
+                    row["status"] = json!("UNKNOWN");
+                    if safety_elapsed && row["error_code"].is_null() {
+                        row["error_code"] = json!("EXECUTION_SAFETY_LIMIT_UNKNOWN");
+                    }
+                    unresolved += 1;
+                }
             }
         }
     }
@@ -3465,6 +4021,27 @@ fn run() -> Result<bool> {
         .count();
     let mut pass =
         result.is_ok() && !state.failed && unresolved == 0 && measured_pass == denominator;
+    let completed = state
+        .rows
+        .iter()
+        .filter(|r| completed_row(r, safety_end_ns))
+        .count();
+    let known_error = state.rows.iter().any(|r| {
+        !r["first_genuine_error_code"].is_null()
+            || r["error_code"].as_str().is_some_and(|e| !safety_error(e))
+    });
+    let complete =
+        observation(&plan) && result.is_ok() && !known_error && completed == state.rows.len();
+    let execution_status = if complete {
+        "COMPLETE"
+    } else if safety_elapsed
+        && !known_error
+        && result.as_ref().err().is_none_or(|e| safety_error(e.0))
+    {
+        "SAFETY_LIMIT"
+    } else {
+        "FAILED"
+    };
     let mut final_value = json!({"schema":"cec-llwr-runtime-healthy-trace-v1","arm":"B1","cell":cell,
         "binding":metadata,"status":if pass{"PASS"}else{"FAIL"},"run_error":result.err().map(|e|e.0),
         "observations":state.rows,"actual_backend_report_files":state.report_refs,
@@ -3472,11 +4049,20 @@ fn run() -> Result<bool> {
             "not_dispatched":not_dispatched,"unknown":unresolved},
         "measured_denominator":denominator,"measured_timely_spendable":measured_pass,
         "finished_ns":ns(origin),"stage_metrics_unavailable_are_null":true});
+    publish_release_observation(&mut final_value, &cell, &state.capacity_observation);
     if cell == "M4_CAPACITY" {
-        final_value["release_capacity_observation"] = state.capacity_observation.clone();
         final_value["release_capacity_gate"] = capacity_gate(&final_value);
         pass &= final_value["release_capacity_gate"]["status"] == "PASS";
         final_value["status"] = json!(if pass { "PASS" } else { "FAIL" });
+    }
+    if observation(&plan) {
+        final_value["target_status"] = final_value["status"].clone();
+        final_value["completion_status"] = json!(if complete { "COMPLETE" } else { "INCOMPLETE" });
+        final_value["execution_status"] = json!(execution_status);
+        final_value["execution_safety_end_ns"] = json!(safety_end_ns);
+        final_value["genuine_failure_seen"] = json!(known_error || global_fatal);
+        final_value["completed_actions_including_warmups"] = json!(completed);
+        pass = complete;
     }
     checked(state.journal.sync_all(), "JOURNAL_IO")?;
     write_new(&plan.output_directory.join("trace.json"), &final_value)?;
@@ -3688,6 +4274,8 @@ mod plan_tests {
             },
             resumes: BTreeMap::new(),
             capacity_observation: json!({}),
+            execution_end: None,
+            safety_deadline: None,
         }));
         let legacy = RuntimeOpenOptions {
             migrate_legacy: true,
@@ -3918,6 +4506,7 @@ mod plan_tests {
     }
     fn plan(actions: Vec<Action>) -> Plan {
         Plan {
+            timing_policy: None,
             schema: "cec-wallet-end-to-end-plan-v4".into(),
             run_directory: PathBuf::from("/run"),
             run_id: "a".repeat(32),
@@ -3962,6 +4551,406 @@ mod plan_tests {
             reference.initializer_proof_threads = Some(width);
             assert!(shape(&reference, "M1").is_err());
         }
+    }
+    fn observation_log(count: usize, duration: Duration) -> Log {
+        let directory = std::env::temp_dir().join(format!(
+            "cec-observation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        make_dir(&directory).unwrap();
+        let origin = Instant::now();
+        Arc::new(Mutex::new(Evidence {
+            journal:OpenOptions::new().write(true).create_new(true).mode(0o600).open(directory.join("events.jsonl")).unwrap(),
+            directory, rows:(0..count).map(|index|json!({"index":index,"status":"NOT_RUN","error_code":null,"offsets_ns":{},"offset_intervals_ns":{},"query_counts":{},"authenticated_final":false,"checkpointed":false,"spendable":false,"observed_in_late_census":false})).collect(),
+            failed:false,report_sequence:0,report_refs:vec![],origin,poll:PollBudget{interval:Duration::from_secs(1),max:600},resumes:BTreeMap::new(),capacity_observation:json!({}),execution_end:Some(origin+duration),safety_deadline:Some(origin+duration),
+        }))
+    }
+    #[test]
+    fn observation_policy_requires_versioned_matching_plans_and_original_m3_schedule() {
+        let mut reference = plan(
+            (0..101)
+                .map(|i| {
+                    action(
+                        i,
+                        if i == 0 {
+                            Sample::Warmup
+                        } else {
+                            Sample::Measured
+                        },
+                    )
+                })
+                .collect(),
+        );
+        let mut bulk = concurrent("M3");
+        reference.schema = "cec-wallet-end-to-end-plan-v6".into();
+        assert!(shape(&reference, "M3").is_err());
+        reference.timing_policy = Some(OBSERVATION_POLICY.into());
+        assert!(shape(&reference, "M3").is_ok());
+        assert!(
+            concurrent_shape(&bulk, Path::new("/run/reference.json"), &reference, "M3").is_err()
+        );
+        bulk.schema = "cec-concurrent-load-plan-v6".into();
+        bulk.timing_policy = reference.timing_policy.clone();
+        assert!(
+            concurrent_shape(&bulk, Path::new("/run/reference.json"), &reference, "M3").is_ok()
+        );
+        bulk.measurement_profile = Some("LLWR-HEALTHY-M1M5-COMPLETION".into());
+        bulk.arrival_interval_ms = 1000;
+        bulk.offered_interval_ms = 100000;
+        assert!(
+            concurrent_shape(&bulk, Path::new("/run/reference.json"), &reference, "M3").is_err()
+        );
+        reference.schema = "cec-wallet-end-to-end-plan-v4".into();
+        assert!(shape(&reference, "M3").is_err());
+        let schema: Value = serde_json::from_str(RELEASE_PLAN_SCHEMA_V4).unwrap();
+        assert_eq!(schema["properties"]["issuer_workers"]["const"], 13);
+        assert_eq!(
+            schema["properties"]["timing_policy"]["const"],
+            OBSERVATION_POLICY
+        );
+    }
+    #[test]
+    fn observation_cell_targets_are_explicit_not_inferred_from_v6_schema() {
+        for (cell, count, target) in [
+            ("READINESS", 10, 300),
+            ("M3", 100, 300),
+            ("M4_CAPACITY", 64, 600),
+            ("M4", 1000, 600),
+        ] {
+            let mut reference = plan(
+                (0..=count)
+                    .map(|i| {
+                        let mut a = action(
+                            i,
+                            if i == 0 {
+                                Sample::Warmup
+                            } else {
+                                Sample::Measured
+                            },
+                        );
+                        if i > 0 {
+                            a.deadline_seconds = target;
+                        }
+                        a
+                    })
+                    .collect(),
+            );
+            reference.schema = "cec-wallet-end-to-end-plan-v6".into();
+            reference.timing_policy = Some(OBSERVATION_POLICY.into());
+            reference.max_polls_per_action = target as u32;
+            assert!(shape(&reference, cell).is_ok());
+            reference.actions[1].deadline_seconds = if target == 600 { 300 } else { 600 };
+            assert_eq!(
+                shape(&reference, cell).unwrap_err().0,
+                "OBSERVATION_CELL_TARGET_CHANGED"
+            );
+            reference.actions[1].deadline_seconds = target;
+            reference.actions[0].deadline_seconds = 600;
+            assert!(shape(&reference, cell).is_err());
+        }
+        let mut cold = plan(vec![action(0, Sample::Measured)]);
+        cold.schema = "cec-wallet-end-to-end-plan-v6".into();
+        cold.timing_policy = Some(OBSERVATION_POLICY.into());
+        assert!(shape(&cold, "M1").is_ok());
+        cold.actions[0].deadline_seconds = 600;
+        cold.max_polls_per_action = 600;
+        assert!(shape(&cold, "M1").is_err());
+    }
+    #[test]
+    fn observation_linux_monotonic_translation_is_actual_and_never_rearmed() {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) },
+            0
+        );
+        let absolute = now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64 + 50_000_000;
+        let (end, record) = translate_execution_end(absolute).unwrap();
+        assert_eq!(record["clock"], "Linux_CLOCK_MONOTONIC");
+        assert_eq!(record["absolute_end_ns"], absolute);
+        assert!(end > Instant::now());
+        assert!(end.saturating_duration_since(Instant::now()) <= Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(60));
+        assert!(Instant::now() >= end);
+        assert!(translate_execution_end(absolute).is_err());
+    }
+    #[test]
+    fn observation_real_thirteen_worker_queue_admits_all1000_late_once_without_offer_burst() {
+        // Real owned channel/thread/event path; no wallet, proof or native claim.
+        let log = observation_log(1001, Duration::from_secs(30));
+        let (origin, end) = {
+            let g = log.lock().unwrap();
+            (g.origin, g.execution_end.unwrap())
+        };
+        let target = origin;
+        let (send, recv) = mpsc::sync_channel::<Job>(1000);
+        let recv = Arc::new(Mutex::new(recv));
+        let seen = Arc::new(Mutex::new(BTreeSet::new()));
+        let mut owned = Threads::new();
+        for _ in 0..13 {
+            let (rx, l, s, c) = (
+                recv.clone(),
+                log.clone(),
+                seen.clone(),
+                owned.cancel.clone(),
+            );
+            owned.spawn(move || {
+                while let Some(job) = next_job(&rx, &c) {
+                    assert!(Instant::now() >= job.target_deadline);
+                    assert!(admit_queued_job(&job, true, &l)?);
+                    assert!(s.lock().unwrap().insert(job.index));
+                }
+                Ok(())
+            });
+        }
+        let interval = Duration::from_micros(50);
+        let mut last = None;
+        for index in 1..=1000 {
+            let planned = origin + interval * (index - 1) as u32;
+            let due = next_offer_time(planned, last, interval, true);
+            if let Some(left) = due.checked_duration_since(Instant::now()) {
+                thread::sleep(left);
+            }
+            let offered = Instant::now();
+            if let Some(previous) = last {
+                assert!(offered.duration_since(previous) >= interval);
+            }
+            last = Some(offered);
+            user_action(&log, index, offered, json!({"queue_component_only":true})).unwrap();
+            send.send(Job {
+                index,
+                action: action(index, Sample::Measured),
+                slot: Slot {
+                    index,
+                    config: PathBuf::from("/synthetic-unused"),
+                    socket: PathBuf::new(),
+                    client_state: PathBuf::new(),
+                },
+                prepared: None,
+                offered,
+                deadline: end,
+                target_deadline: target,
+            })
+            .unwrap();
+        }
+        drop(send);
+        owned.join().unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1000);
+        assert!(!owned.cancel.load(Ordering::Acquire));
+        let g = log.lock().unwrap();
+        for row in &g.rows[1..] {
+            assert!(
+                row["offsets_ns"]["bounded_worker_admitted"]
+                    .as_u64()
+                    .is_some()
+            );
+        }
+        let expired = Job {
+            index: 0,
+            action: action(0, Sample::Measured),
+            slot: Slot {
+                index: 0,
+                config: PathBuf::new(),
+                socket: PathBuf::new(),
+                client_state: PathBuf::new(),
+            },
+            prepared: None,
+            offered: origin,
+            deadline: origin,
+            target_deadline: origin,
+        };
+        drop(g);
+        assert!(!admit_queued_job(&expired, true, &log).unwrap());
+        assert_eq!(
+            log.lock().unwrap().rows[0]["error_code"],
+            "QUEUE_EXECUTION_SAFETY_LIMIT"
+        );
+    }
+    #[test]
+    fn observation_owned_payload_after_target_is_late_and_false_or_post_safety_never_completes() {
+        let log = observation_log(1, Duration::from_secs(10));
+        let end = log.lock().unwrap().execution_end.unwrap();
+        user_action(&log, 0, Instant::now(), Value::Null).unwrap();
+        log.lock().unwrap().rows[0]["deadline_ns"] = json!(0);
+        let mut payload = cec_wallet::runtime_ipc::ReceivedSpendabilityPayload {
+            included: true,
+            owned_output_count: 1,
+            witness_verified_output_count: 0,
+            verified_height: 7,
+            private_scan_height: 7,
+        };
+        assert!(!observe_recipient_payload(&payload, &log, 0, true, end).unwrap());
+        assert!(!completed_row(&log.lock().unwrap().rows[0], u64::MAX));
+        payload.witness_verified_output_count = 1;
+        assert!(!observe_recipient_payload(&payload, &log, 0, true, Instant::now()).unwrap());
+        event(&log, 0, "authenticated_final", Value::Null).unwrap();
+        assert!(observe_recipient_payload(&payload, &log, 0, true, end).unwrap());
+        mark_finished(&log, 0).unwrap();
+        assert_eq!(log.lock().unwrap().rows[0]["status"], "LATE");
+        assert!(completed_row(&log.lock().unwrap().rows[0], 10_000_000_000));
+        let mut row = log.lock().unwrap().rows[0].clone();
+        row["authenticated_final"] = json!(false);
+        assert!(!completed_row(&row, 10_000_000_000));
+    }
+    #[test]
+    fn observation_control_continuation_requires_complete_or_causal_typed_safety_only() {
+        let mut trace = capacity_fixture();
+        trace["binding"] = json!({"timing_policy":OBSERVATION_POLICY});
+        trace["genuine_failure_seen"] = json!(false);
+        trace["finished_ns"] = json!(100_000_000_000u64);
+        for row in trace["observations"].as_array_mut().unwrap() {
+            row["constructed"] = json!(true);
+            row["observed_error_codes"] = json!([]);
+            row["first_genuine_error_code"] = Value::Null;
+        }
+        trace["execution_safety_end_ns"] = json!(800_000_000_000u64);
+        trace["completion_status"] = json!("COMPLETE");
+        trace["execution_status"] = json!("COMPLETE");
+        assert!(safe_control_continuation(&trace));
+        trace["release_capacity_observation"]["held_count"] = json!(63);
+        assert!(!safe_control_continuation(&trace));
+        trace["release_capacity_observation"]["held_count"] = json!(64);
+        trace["observations"][2]["constructed"] = json!(false);
+        assert!(!safe_control_continuation(&trace));
+        trace["observations"][2]["constructed"] = json!(true);
+        trace["observations"][2]["status"] = json!("LATE");
+        trace["status"] = json!("FAIL");
+        assert!(safe_control_continuation(&trace));
+        trace["observations"][2]["error_code"] = json!("RUNTIME_ADMISSION_UNKNOWN");
+        assert!(!safe_control_continuation(&trace));
+        trace["observations"][2]["error_code"] = json!("EXECUTION_SAFETY_LIMIT_UNKNOWN");
+        trace["observations"][2]["status"] = json!("UNKNOWN");
+        trace["completion_status"] = json!("INCOMPLETE");
+        trace["execution_status"] = json!("SAFETY_LIMIT");
+        trace["run_error"] = json!("EXECUTION_SAFETY_LIMIT_UNKNOWN");
+        trace["finished_ns"] = json!(799_000_000_000u64);
+        assert!(!safe_control_continuation(&trace));
+        trace["finished_ns"] = json!(800_000_000_000u64);
+        assert!(safe_control_continuation(&trace));
+        trace["observations"][3]["status"] = json!("UNKNOWN");
+        assert!(!safe_control_continuation(&trace));
+    }
+    #[test]
+    fn observation_genuine_failure_is_sticky_across_safety_cleanup_and_late_witness() {
+        let log = observation_log(1, Duration::from_secs(10));
+        user_action(&log, 0, Instant::now(), Value::Null).unwrap();
+        event(&log, 0, "failure", json!("RUNTIME_REFUSED")).unwrap();
+        event(&log, 0, "failure", json!("EXECUTION_SAFETY_LIMIT_UNKNOWN")).unwrap();
+        let mut row = log.lock().unwrap().rows[0].clone();
+        assert_eq!(row["error_code"], "RUNTIME_REFUSED");
+        assert_eq!(row["first_genuine_error_code"], "RUNTIME_REFUSED");
+        assert_eq!(
+            row["observed_error_codes"],
+            json!(["RUNTIME_REFUSED", "EXECUTION_SAFETY_LIMIT_UNKNOWN"])
+        );
+        row["status"] = json!("LATE");
+        row["authenticated_final"] = json!(true);
+        row["checkpointed"] = json!(true);
+        row["spendable"] = json!(true);
+        row["finished_ns"] = json!(1);
+        assert!(!completed_row(&row, u64::MAX));
+    }
+    #[test]
+    fn observation_m5_inspection_deadline_requires_elapsed_operational_end() {
+        let now = Instant::now();
+        let expired = now - Duration::from_millis(1);
+        let future = now + Duration::from_secs(60);
+        for code in ["M5_COMMAND_INSPECTION", "M5_RECIPIENT_INSPECTION"] {
+            assert_eq!(
+                checked_m5_inspection::<()>(Err(RuntimeError::Deadline), code, true, expired)
+                    .unwrap_err()
+                    .0,
+                "EXECUTION_SAFETY_LIMIT_UNKNOWN"
+            );
+            assert_eq!(
+                checked_m5_inspection::<()>(Err(RuntimeError::Deadline), code, true, future)
+                    .unwrap_err()
+                    .0,
+                code
+            );
+            for deadline in [expired, future] {
+                assert_eq!(
+                    checked_m5_inspection::<()>(Err(RuntimeError::Deadline), code, false, deadline)
+                        .unwrap_err()
+                        .0,
+                    code
+                );
+            }
+            assert!(checked_m5_inspection(Ok(()), code, true, expired).is_ok());
+        }
+    }
+    #[test]
+    fn observation_m5_genuine_inspection_fault_after_deadline_remains_fatal() {
+        let expired = Instant::now() - Duration::from_millis(1);
+        for code in ["M5_COMMAND_INSPECTION", "M5_RECIPIENT_INSPECTION"] {
+            for error in [
+                RuntimeError::Configuration,
+                RuntimeError::Bootstrap,
+                RuntimeError::PrivateState,
+                RuntimeError::History,
+                RuntimeError::Busy,
+                RuntimeError::Admission,
+                RuntimeError::Stop,
+            ] {
+                let mapped =
+                    checked_m5_inspection::<()>(Err(error), code, true, expired).unwrap_err();
+                assert_eq!(mapped.0, code);
+                assert!(!safety_error(mapped.0));
+            }
+        }
+    }
+    #[test]
+    fn observation_m5_post_inspection_expiry_stays_incomplete_and_strict_unchanged() {
+        let log = observation_log(1, Duration::from_secs(60));
+        let expired = Instant::now() - Duration::from_millis(1);
+        let future = Instant::now() + Duration::from_secs(60);
+        let code = "M5_INDEPENDENT_VERIFICATION_DEADLINE";
+        assert!(before_operation(&log, future, code).is_ok());
+        let error = before_operation(&log, expired, code).unwrap_err();
+        assert_eq!(error.0, "EXECUTION_SAFETY_LIMIT_UNKNOWN");
+        event(&log, 0, "failure", json!(error.0)).unwrap();
+        assert!(!completed_row(&log.lock().unwrap().rows[0], u64::MAX));
+        log.lock().unwrap().execution_end = None;
+        assert_eq!(before_operation(&log, expired, code).unwrap_err().0, code);
+        assert!(before_operation(&log, future, code).is_ok());
+    }
+    #[test]
+    fn observation_main_trace_assembly_publishes_actual_event_age_without_control_gate() {
+        let log = observation_log(1, Duration::from_secs(10));
+        let receipt = json!({"status":"PASS_NATIVE_ANCESTRY_AGE_ONLY","authenticated_height":921,"anchor_population":1000,"structural_publication_component_only":true});
+        event(&log, usize::MAX, "m4_public_age_verified", receipt.clone()).unwrap();
+        let observation = log.lock().unwrap().capacity_observation.clone();
+        let mut trace = json!({"cell":"M4"});
+        publish_release_observation(&mut trace, "M4", &observation);
+        assert_eq!(trace["release_capacity_observation"]["public_age"], receipt);
+        assert!(trace["release_capacity_gate"].is_null());
+        let mut online = json!({"cell":"M3"});
+        publish_release_observation(&mut online, "M3", &observation);
+        assert!(online["release_capacity_observation"].is_null());
+    }
+    #[test]
+    fn observation_real_producer_wait_clips_short_safety_end_and_owned_join() {
+        let origin = Instant::now();
+        let target = origin + Duration::from_secs(2);
+        let end = origin + Duration::from_millis(30);
+        assert_eq!(offer_wait_end(target, end, false), target);
+        let mut owned = Threads::new();
+        owned.spawn(move || {
+            let waited = offer_wait_end(target, end, true);
+            if let Some(left) = waited.checked_duration_since(Instant::now()) {
+                thread::sleep(left);
+            }
+            Ok(())
+        });
+        owned.join().unwrap();
+        assert!(origin.elapsed() < Duration::from_millis(500));
+        assert!(Instant::now() >= end);
     }
     #[test]
     fn tiny_pipeline_requires_the_actual_recipient_successor() {
@@ -4175,6 +5164,7 @@ mod plan_tests {
             _ => 1000,
         };
         ConcurrentPlan {
+            timing_policy: None,
             schema: "cec-concurrent-load-plan-v5".into(),
             measurement_profile: None,
             reference_plan_file: PathBuf::from("/run/reference.json"),
@@ -4709,6 +5699,8 @@ mod plan_tests {
             },
             resumes: BTreeMap::new(),
             capacity_observation: json!({}),
+            execution_end: None,
+            safety_deadline: None,
         };
         evidence
             .emit(
@@ -4809,7 +5801,7 @@ mod plan_tests {
                 directory:root.clone(),journal:OpenOptions::new().write(true).create_new(true).mode(0o600).open(root.join("events.jsonl")).unwrap(),
                 rows:(0..=count).map(|_|json!({"status":"NOT_RUN","constructed":false,"offered":false,"offsets_ns":{},"offset_intervals_ns":{}})).collect(),
                 failed:false,report_sequence:0,report_refs:vec![],origin:Instant::now(),
-                poll:PollBudget{interval:Duration::from_secs(1),max:600},resumes:BTreeMap::new(),capacity_observation:json!({}),
+                poll:PollBudget{interval:Duration::from_secs(1),max:600},resumes:BTreeMap::new(),capacity_observation:json!({}),execution_end:None,safety_deadline:None,
             }));
             let mut prepared = BTreeMap::new();
             for index in 1..=count {
@@ -4948,6 +5940,8 @@ mod plan_tests {
             },
             resumes: BTreeMap::new(),
             capacity_observation: json!({}),
+            execution_end: None,
+            safety_deadline: None,
         }));
         user_action(&log, 0, Instant::now(), Value::Null).unwrap();
         event(&log, 0, "failure", json!("ACTION_DEADLINE_UNKNOWN")).unwrap();

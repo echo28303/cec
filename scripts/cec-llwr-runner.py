@@ -26,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SUPERVISOR = ROOT / "scripts/cec-llwr-owned-supervisor.py"
 FINALIZER = ROOT / "scripts/cec-llwr-native-finalizer.py"
 SCHEMA = "cec-llwr-native-watchdog-plan-v2"
+OBSERVATION_SCHEMA = "cec-llwr-native-watchdog-plan-v3"
+TIMING_POLICY = "completion-observation-v1"
 MAX_JSON = 4 * 1024 * 1024
 
 
@@ -96,6 +98,27 @@ def document(S, path):
     return S.read_json(Path(path), mode=0o600)[0]
 
 
+def load_finalizer():
+    spec = importlib.util.spec_from_file_location("llwr_native_finalizer", FINALIZER)
+    adapter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(adapter)
+    return adapter
+
+
+def observation_plan(value):
+    need(type(value) is dict, "PLAN_SCHEMA_REQUIRES_PROSPECTIVE_V2")
+    selected = value.get("schema") == OBSERVATION_SCHEMA
+    need(not selected or value.get("timing_policy") == TIMING_POLICY
+         and value.get("attempt_kind") == "fresh_initialization", "WATCHDOG_OBSERVATION_SCOPE")
+    return selected
+
+
+def deadline_ceiling(value):
+    # Preliminary parsing is bounded; full validation authenticates the scenario
+    # and exact duration dictionary before any workload can start.
+    return 46334 if observation_plan(value) else 43200
+
+
 def validate(plan, S, *, executing=False):
     """Metadata, role, command and compatibility checks; no process launch."""
     value = document(S, plan)
@@ -105,7 +128,10 @@ def validate(plan, S, *, executing=False):
                 "max_log_bytes", "output_directory", "required_result",
                 "helper_pins", "pins", "artifact_roles", "configuration",
                 "command_schema"}
-    need(type(value) is dict and set(value) == required and value["schema"] == SCHEMA,
+    observing = observation_plan(value)
+    if observing:
+        required.add("timing_policy")
+    need(type(value) is dict and set(value) == required and value["schema"] in (SCHEMA, OBSERVATION_SCHEMA),
          "PLAN_SCHEMA_REQUIRES_PROSPECTIVE_V2")
     need(type(value["id"]) is str and re.fullmatch(r"[A-Za-z0-9-]{1,96}", value["id"])
          and value["attempt_kind"] in ("component_fixture", "fresh_initialization",
@@ -113,7 +139,7 @@ def validate(plan, S, *, executing=False):
     for name in ("whole_seconds", "workload_seconds", "finalization_seconds",
                  "cleanup_seconds", "publication_seconds"):
         seconds = value[name]
-        need(type(seconds) in (int, float) and 0 < seconds <= 43200, "DEADLINE_SCHEMA")
+        need(type(seconds) in (int, float) and 0 < seconds <= deadline_ceiling(value), "DEADLINE_SCHEMA")
     # Reserve cleanup for BOTH commands, plus final validation/publication. A
     # workload timeout does not consume the final replay/accounting allowance.
     need(value["cleanup_seconds"] > value["publication_seconds"]
@@ -161,6 +187,7 @@ def validate(plan, S, *, executing=False):
             need(len(argv) >= 4 and argv[:3] == [str(roles["interpreter"]), "-B", str(roles[role])],
                  "COMMAND_ARTIFACT_ROLE")
     if value["attempt_kind"] == "component_fixture":
+        need(not observing, "WATCHDOG_OBSERVATION_SCOPE")
         need(value["run_directory"] is None and value["run_id"] is None
              and result["schema"] == "cec-llwr-process-fixture-result-v1"
              and value["command_schema"] == "cec-llwr-process-fixture-command-v1",
@@ -186,9 +213,7 @@ def validate(plan, S, *, executing=False):
         need(value["command_schema"] == "cec-llwr-complete-native-command-v1",
              "NATIVE_SPLIT_RECIPE_NOT_QUALIFIED")
         need(result["schema"] == "cec-llwr-complete-native-result-v1", "NATIVE_FINALIZER_ROLE")
-        spec = importlib.util.spec_from_file_location("llwr_native_finalizer", FINALIZER)
-        adapter = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(adapter)
+        adapter = load_finalizer()
         configuration = adapter.configuration(config, S)
         need(roles["finalizer"] == Path(configuration["immutable_roles"]["finalizer"]["path"])
              and rows["finalizer"]["sha256"] == S.observe(FINALIZER)[0], "NATIVE_FINALIZER_ROLE")
@@ -207,6 +232,15 @@ def validate(plan, S, *, executing=False):
         need(Path("/usr/bin/unshare") in paths, "NATIVE_NAMESPACE_EXECUTABLE_PIN")
         need(value["finalization_seconds"] >= configuration["replay_seconds"],
              "NATIVE_REPLAY_RESERVE")
+        duration = adapter.observation_contract(configuration, S)
+        need(observing == (duration is not None), "WATCHDOG_TIMING_POLICY_BINDING")
+        if observing:
+            need(configuration["recipe"] == "healthy_b1" and configuration.get("timing_policy") == value["timing_policy"], "WATCHDOG_OBSERVATION_SCOPE")
+            need(configuration["replay_seconds"] == duration["finalization_seconds"], "WATCHDOG_OBSERVATION_DURATIONS")
+            for field, key in (("whole_seconds", "runner_seconds"), ("workload_seconds", "workload_seconds"),
+                               ("finalization_seconds", "finalization_seconds"), ("cleanup_seconds", "cleanup_seconds"),
+                               ("publication_seconds", "publication_seconds")):
+                need(type(value[field]) is int and value[field] == duration[key], "WATCHDOG_OBSERVATION_DURATIONS")
     return value
 
 
@@ -264,9 +298,26 @@ def result_contract(S, value):
                  and census.get("successor_consumes_actual_P1_output") is True
                  and census.get("final_receiver_spendability") is True, "NATIVE_PILOT_ACCOUNTING")
         elif recipe == "healthy_b1":
-            need(census.get("unique_effects") == census.get("expected_full_effects") == 1129
-                 and census.get("planned_partitions") == dict(measured=1122, warmup=5, pilot=2)
-                 and census.get("unknown_monetary_outcomes") == 0, "NATIVE_ACCOUNTING_POPULATION")
+            if observation_plan(value):
+                adapter = load_finalizer()
+                configuration = adapter.configuration(Path(value["configuration"]["path"]), S)
+                need(adapter.observation_contract(configuration, S) is not None
+                     and result.get("timing_policy") == value["timing_policy"] == configuration["timing_policy"]
+                     and result.get("target_status") in ("PASS", "FAIL")
+                     and result.get("completion_status") == result.get("execution_status") == "COMPLETE",
+                     "NATIVE_OBSERVATION_RESULT_BINDING")
+                need(census.get("unique_effects") == census.get("expected_full_effects") == 1203
+                     and census.get("planned_partitions") == census.get("partitions") == dict(measured=1122, warmup=6, readiness=10, release_control=65)
+                     and census.get("known_producer_ids") == 1203
+                     and census.get("unknown_monetary_outcomes") == 0, "NATIVE_ACCOUNTING_POPULATION")
+                m5 = result.get("healthy_m5_independent_verification", {})
+                need(m5.get("status") == "PASS" and m5.get("payments") == 16
+                     and m5.get("dependent_edges") == 14, "NATIVE_M5_INDEPENDENT_VERIFICATION")
+            else:
+                need(result.get("timing_policy") is None and configuration.get("timing_policy") is None, "WATCHDOG_TIMING_POLICY_BINDING")
+                need(census.get("unique_effects") == census.get("expected_full_effects") == 1129
+                     and census.get("planned_partitions") == dict(measured=1122, warmup=5, pilot=2)
+                     and census.get("unknown_monetary_outcomes") == 0, "NATIVE_ACCOUNTING_POPULATION")
         elif recipe == "recovery_b1":
             need(census.get("actual_unique_monetary_effects") == 2 and census.get("fees_atomic") == "2"
                  and census.get("four_signed_replays") is True, "NATIVE_ACCOUNTING_POPULATION")
@@ -327,7 +378,7 @@ def execute(plan):
         need(not any(fresh_output.iterdir()), "FRESH_OUTPUT_REQUIRED")
         output = fresh_output
         if type(preliminary.get("whole_seconds")) in (int, float):
-            need(0 < preliminary["whole_seconds"] <= 43200, "DEADLINE_SCHEMA")
+            need(0 < preliminary["whole_seconds"] <= deadline_ceiling(preliminary), "DEADLINE_SCHEMA")
             overall_end = started + preliminary["whole_seconds"]
             terminal_end = overall_end
             signal.setitimer(signal.ITIMER_REAL, max(.001, min(30, overall_end - time.monotonic())))
@@ -337,6 +388,10 @@ def execute(plan):
                        supervisor_sha256=S.observe(SUPERVISOR)[0],
                        runner_sha256=S.observe(Path(__file__))[0],
                        overall_deadline_monotonic=overall_end)
+        if observation_plan(value):
+            receipt["timing_policy"] = value["timing_policy"]
+            receipt["completion_observation_durations"] = load_finalizer().observation_contract(
+                load_finalizer().configuration(Path(value["configuration"]["path"]), S), S)
         S.publish(output / "launch.json", dict(receipt, status="LAUNCH_RECORDED"))
         signal.setitimer(signal.ITIMER_REAL, 0)
         env = {k: v for k, v in os.environ.items() if k in
@@ -395,6 +450,8 @@ def execute(plan):
         receipt["required_result"] = "POSITIVE_OBSERVED"
         receipt["required_result_sha256"] = S.observe(Path(value["required_result"]["path"]))[0]
         receipt["observed_result_status"] = observed["status"]
+        if observation_plan(value):
+            receipt.update({key:observed[key] for key in ("target_status", "completion_status", "execution_status")})
         if value["attempt_kind"] != "component_fixture":
             receipt["native_started"] = True
         for row in [*value["pins"], *value["helper_pins"].values()]:

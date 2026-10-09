@@ -21,7 +21,7 @@ def digest(path):
 
 
 class HealthyFinalizerTests(unittest.TestCase):
-    def exercise(self, mutation=None):
+    def exercise(self, mutation=None, observational=False):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             source = base/'source'; source.mkdir()
@@ -57,12 +57,28 @@ class HealthyFinalizerTests(unittest.TestCase):
             config = dict(source_pins=[dict(path=str(pilot),sha256=digest(pilot))])
             final = base/'final'; final.mkdir()
             with patch.object(f,'ROOT',source), patch.object(f,'load',return_value=SimpleNamespace(payloads=lambda *_:payments)):
+                if observational:
+                    return f.verify_healthy_m5(config,supervisor,module,dict(output_directory=str(output),timing_policy="completion-observation-v1"),
+                        dict(cells=[dict(id="M5",status="FAIL",target_status="FAIL",completion_status="COMPLETE",execution_status="COMPLETE")]),
+                        base,dict(height=2,verified=dict(state_hash_hex="a"*64)),final,10**20)
                 return f.healthy_m5_inspections(config,supervisor,module,dict(output_directory=str(output)),
                     base,dict(height=2,verified=dict(state_hash_hex='a'*64)),final,10**20)
 
     def test_complete_synthetic_contract_has_sixteen_payments_fourteen_edges(self):
         result = self.exercise()
         self.assertEqual((result['payments'],result['dependent_edges']),(16,14))
+
+    def test_late_completed_m5_runs_actual_independent_all_sixteen_checks(self):
+        self.assertEqual(self.exercise(observational=True)["dependent_edges"],14)
+        with self.assertRaisesRegex(f.Refused,"SIGNED_RECIPIENT_SPENDABILITY"):
+            self.exercise(lambda files:files["15-recipient.json"]["notes"][0].update(reserved=True),observational=True)
+
+    def test_legacy_m5_target_failure_does_not_claim_completion(self):
+        native=dict(cells=[dict(id="M5",status="FAIL",completion_status="COMPLETE")])
+        self.assertFalse(f.healthy_m5_required({},native))
+        self.assertTrue(f.healthy_m5_required(dict(timing_policy="completion-observation-v1"),native))
+        native["cells"][0]["completion_status"]="INCOMPLETE"
+        self.assertFalse(f.healthy_m5_required(dict(timing_policy="completion-observation-v1"),native))
 
     def test_wrong_predecessor_refused(self):
         with self.assertRaisesRegex(f.Refused,'EXACT_SUCCESSOR_INPUT'):

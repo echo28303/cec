@@ -42,6 +42,8 @@ RELEASE_PROFILE14 = "CEC-LLWR-M4-ISSUER14-CAPACITY64-V2"
 RELEASE_SCHEMA14 = "cec-llwr-runtime-bulk-plan-v2"
 RELEASE_PROFILE_V3 = "CEC-LLWR-M4-ISSUER13-CAPACITY64-V3"
 RELEASE_SCHEMA_V3 = "cec-llwr-runtime-bulk-plan-v3"
+TIMING_POLICY = "completion-observation-v1"
+RELEASE_SCHEMA_OBSERVATION = "cec-llwr-runtime-bulk-plan-v4"
 CAPACITY_CELL = "M4_CAPACITY"
 CAPACITY_PHASE_SECONDS = 2836
 DRIVER = "crates/cec-wallet/examples/llwr_runtime_benchmark.rs"
@@ -255,6 +257,96 @@ def declared_release_profile(value):
     return selected
 
 
+def declared_timing_policy(value):
+    selected = value.get("timing_policy") if isinstance(value, dict) else None
+    if selected is not None:
+        need(selected == TIMING_POLICY and healthy_profile(value)
+             and declared_release_profile(value) == release_profile(13, 3), "TIMING_POLICY_BINDING")
+    return selected
+
+
+def completion_observation_durations():
+    return dict(schema="cec-llwr-completion-observation-durations-v1",
+        controller_seconds=39170, workload_seconds=39370, runner_seconds=46334,
+        root_seconds=46534, episode_seconds=55534, setup_seconds=9000,
+        finalization_seconds=5400, cleanup_seconds=150, publication_seconds=30,
+        capacity_release_seconds=1800, main_release_seconds=7200,
+        release_extra_reserve_seconds=7534)
+
+
+def completed(row, execution_deadline_ns):
+    """Authenticated original completion; a late result is never timely."""
+    return (row.get("status") in ("PASS", "LATE")
+        and all(row.get(key) is True for key in ("authenticated_final", "checkpointed", "spendable"))
+        and type(row.get("finished_ns")) is int and type(execution_deadline_ns) is int
+        and 0 <= row["finished_ns"] <= execution_deadline_ns)
+
+
+def no_genuine_failure(trace):
+    return (trace.get("genuine_failure_seen") is False
+        and all("first_genuine_error_code" in row and row["first_genuine_error_code"] is None
+            and type(row.get("observed_error_codes")) is list
+            and all(type(code) is str and code in SAFETY_ERRORS for code in row["observed_error_codes"])
+            for row in trace.get("observations", [])))
+
+
+def trace_completed(trace):
+    binding = trace.get("binding", {})
+    deadline = trace.get("execution_safety_end_ns")
+    global_end = binding.get("execution_deadline_ns")
+    rows = trace.get("observations", [])
+    return (binding.get("timing_policy") == TIMING_POLICY
+        and trace.get("completion_status") == "COMPLETE" and trace.get("execution_status") == "COMPLETE"
+        and type(deadline) is int and type(global_end) is int and 0 < deadline <= global_end
+        and trace.get("run_error") is None and no_genuine_failure(trace) and bool(rows)
+        and all((row.get("error_code") is None or row["error_code"] in SAFETY_ERRORS)
+                and completed(row, deadline) for row in rows))
+
+
+SAFETY_ERRORS = frozenset(("EXECUTION_SAFETY_LIMIT_UNKNOWN", "QUEUE_EXECUTION_SAFETY_LIMIT",
+                          "EXECUTION_SAFETY_LIMIT_NOT_DISPATCHED"))
+
+
+def continuation_allowed(trace):
+    """Only authenticated completion or explicitly elapsed safety censoring."""
+    if trace_completed(trace):
+        return True
+    binding = trace.get("binding", {})
+    end, global_end = trace.get("execution_safety_end_ns"), binding.get("execution_deadline_ns")
+    rows = trace.get("observations", [])
+    return (binding.get("timing_policy") == TIMING_POLICY and bool(rows) and no_genuine_failure(trace)
+        and trace.get("execution_status") == "SAFETY_LIMIT" and trace.get("completion_status") == "INCOMPLETE"
+        and type(end) is int and type(global_end) is int and 0 < end <= global_end
+        and type(trace.get("finished_ns")) is int and trace["finished_ns"] >= end
+        and (trace.get("run_error") is None or trace["run_error"] in SAFETY_ERRORS)
+        and all((row.get("error_code") is None or row["error_code"] in SAFETY_ERRORS)
+            and (completed(row, end) or row.get("status") in ("UNKNOWN", "NOT_DISPATCHED")
+                 and row.get("error_code") in SAFETY_ERRORS) for row in rows))
+
+
+def control_continuation_allowed(trace):
+    rows = trace.get("observations", [])
+    controls = [row for row in rows if row.get("sample") == "measured"]
+    held = trace.get("release_capacity_observation", {})
+    at, end, finish = held.get("held_at_ns"), trace.get("execution_safety_end_ns"), trace.get("finished_ns")
+    offered = held.get("offer_started_ns")
+    return (continuation_allowed(trace) and len(rows) == 65 and len(controls) == 64
+        and held.get("held_count") == 64 and all(row.get("constructed") is True for row in controls)
+        and all(type(n) is int for n in (at,end,finish)) and 0 <= at <= min(end,finish)
+        and (offered is None or type(offered) is int and at <= offered))
+
+
+def observation_outcome(result):
+    cells = result.get("cells", [])
+    target = "PASS" if cells and all(row.get("target_status") == "PASS" for row in cells) else "FAIL"
+    genuine_failure = any(result.get(key) for key in ("failure_code", "census_failure_code", "cleanup_details"))
+    genuine_failure |= any(row.get("execution_status") == "FAILED" for row in cells)
+    complete = result.get("status") == "PASS" and not genuine_failure
+    execution = "COMPLETE" if complete else "FAILED" if genuine_failure else "SAFETY_LIMIT" if any(
+        row.get("execution_status") == "SAFETY_LIMIT" for row in cells) else "FAILED"
+    return dict(target_status=target, completion_status="COMPLETE" if complete else "INCOMPLETE", execution_status=execution)
+
+
 def release_action_seconds(cell):
     return 600 if cell.get("release_profile") == RELEASE_PROFILE_V3 else 300
 
@@ -282,6 +374,8 @@ def cells(value=None):
             release_profile=release["schema"])
         selected[-1] = dict(selected[-1], issuer_workers=release["issuer_workers"], release_profile=release["schema"])
         selected.insert(len(selected)-1, control)
+    if declared_timing_policy(value):
+        selected = [dict(cell, timing_policy=TIMING_POLICY) for cell in selected]
     return selected
 
 
@@ -307,6 +401,9 @@ def concurrent_plan(cell, reference_path, value=None):
             plan.update(capacity_gate_trace_file=str(control / "trace/trace.json"),
                         capacity_reference_plan_file=str(control / "reference-plan.json"),
                         capacity_concurrent_plan_file=str(control / "concurrent-plan.json"))
+    if declared_timing_policy(value):
+        plan.update(timing_policy=TIMING_POLICY, schema=RELEASE_SCHEMA_OBSERVATION
+                    if cell["cell"] in ("M4", CAPACITY_CELL) else "cec-concurrent-load-plan-v6")
     return plan
 
 
@@ -383,6 +480,7 @@ def shape(profile=None):
     selected = cells(profile)
     policy = declared_resource_policy(profile)
     release = declared_release_profile(profile)
+    timing_policy = declared_timing_policy(profile)
     network = b.network_plan(selected) if modern else b.network_plan()
     if policy is not None:
         network["local"]["initializer_proof_threads"] = profile["initializer_proof_threads"]
@@ -432,6 +530,14 @@ def shape(profile=None):
                 combined_planned_cpu_opportunities=native+release["release_lane_cpu_threads"],
                 limitation="Planned opportunities, not measured CPU or an OS thread cap; idle proof pools, actor/helper/observer threads and OS overhead remain."))
         result["deadlines"].update(capacity_preparation_seconds=1800, capacity_phase_seconds=CAPACITY_PHASE_SECONDS)
+    if timing_policy:
+        durations = completion_observation_durations()
+        result.update(timing_policy=timing_policy, completion_observation_durations=durations)
+        result["deadlines"].update(whole_seconds=durations["controller_seconds"],
+            workload_seconds=durations["controller_seconds"]-FINAL_VERIFY-FINAL_CENSUS-CLEANUP-FINAL_PUBLICATION,
+            capacity_phase_seconds=4020)
+        result["driver_schemas"].update(reference="cec-wallet-end-to-end-plan-v6",
+            concurrent="cec-concurrent-load-plan-v6", release_bulk=RELEASE_SCHEMA_OBSERVATION)
     return result
 
 
@@ -463,6 +569,12 @@ def declaration(args):
                            m4_preparation_resources=m4_resources(ceiling, policy["effective_cpu_threads"]))
         if requested_release:
             prospective["m4_release_profile"] = select_release_profile(requested_release, policy)
+    timing_selection = getattr(args, "timing_policy", None)
+    if timing_selection is None and prospective.get("m4_release_profile") == release_profile(13,3):
+        timing_selection = TIMING_POLICY
+    if timing_selection not in (None, "legacy-strict"):
+        prospective["timing_policy"] = timing_selection
+        declared_timing_policy(prospective)
     value = dict(schema=SCHEMA, goal="CEC-LLWR-v1.0", phase="G5", arm="B1", status="NOT_RUN",
                  attempt_id=args.attempt_id, run_directory=str(run), output_directory=str(output),
                  socket_root=str(ipc), runtime_build=args.runtime_build, auxiliary_build=args.auxiliary_build,
@@ -480,6 +592,8 @@ def declaration(args):
               "action and drain windows, M4's 250-second offer and all denominators remain fixed; M3 pacing is selected prospectively from readiness service observations."
               if healthy_profile(profile) else
               f"Whole {value['deadlines']['whole_seconds']}-second cap includes cold preparation and signed census; original action/offer/drain windows and denominators remain fixed.")
+    if declared_timing_policy(value):
+        timing = "Completion observation: schedule/action/drain/forecast clocks are diagnostic targets; one finite original execution safety epoch and finalization reserves remain mandatory."
     value["limitations"] = [timing,
         "Observed unsigned tips are data; only actual native verification/private witnesses establish completion.",
         "Local Accepted is separate from observed validator admission. Stage clock intervals remain bounds.",
@@ -651,6 +765,8 @@ def prepare_all(value, run, output, provider):
             for action in reference["actions"]:
                 if action["sample"] == "measured":
                     action["deadline_seconds"] = 600
+        if declared_timing_policy(value):
+            reference.update(schema="cec-wallet-end-to-end-plan-v6", timing_policy=TIMING_POLICY)
         if declared_resource_policy(value) is not None:
             reference["initializer_proof_threads"] = value["initializer_proof_threads"]
         reference_path = plans / "reference-plan.json"
@@ -677,7 +793,8 @@ def validate_prepared(value, plan_path, run):
     for cell in cells(value):
         plans = output / cell["id"] / "plans"
         reference = read(plans / "reference-plan.json")
-        expected_schema = "cec-wallet-end-to-end-plan-v5" if cell.get("release_profile") == RELEASE_PROFILE_V3 else value["driver_schemas"]["reference"]
+        expected_schema = ("cec-wallet-end-to-end-plan-v6" if declared_timing_policy(value) else
+            "cec-wallet-end-to-end-plan-v5" if cell.get("release_profile") == RELEASE_PROFILE_V3 else value["driver_schemas"]["reference"])
         need(reference["schema"] == expected_schema
              and reference["run_directory"] == str(run.path) and reference["run_id"] == run.manifest["run_id"]
              and reference["run_manifest_sha256"] == run.manifest_hash
@@ -706,6 +823,8 @@ def validate_prepared(value, plan_path, run):
             max_polls_per_action=300,artifact_timeout_ms=2000,max_exact_retries=2,drain_seconds=600,actions=reference["actions"])
         if cell.get("release_profile") == RELEASE_PROFILE_V3:
             canonical.update(schema="cec-wallet-end-to-end-plan-v5",max_polls_per_action=600)
+        if declared_timing_policy(value):
+            canonical.update(schema="cec-wallet-end-to-end-plan-v6", timing_policy=TIMING_POLICY)
         if "serial_completion_seconds" in cell:
             canonical["serial_completion_seconds"] = cell["serial_completion_seconds"]
         if declared_resource_policy(value) is not None:
@@ -764,6 +883,7 @@ def validate_trace(cell, trace, reference_sha, concurrent_sha, manifest_sha, exe
     need(trace.get("schema") == "cec-llwr-runtime-healthy-trace-v1" and trace.get("arm") == "B1"
          and trace.get("cell") == cell["cell"] and trace.get("status") in ("PASS", "FAIL"), "PRODUCER_TRACE_SCHEMA")
     bind = trace["binding"]
+    observing = cell.get("timing_policy") == TIMING_POLICY
     need(bind["schema"] == "cec-llwr-runtime-benchmark-binding-v1" and bind["arm"] == "B1" and bind["cell"] == cell["cell"]
          and bind["reference_plan_sha256"] == reference_sha and bind["concurrent_plan_sha256"] == concurrent_sha
          and bind["manifest_sha256"] == manifest_sha and bind["adapter_sha256"] == executable_sha
@@ -772,8 +892,8 @@ def validate_trace(cell, trace, reference_sha, concurrent_sha, manifest_sha, exe
          and bind["runtime_retained"] == (cell["cell"] == "M2"), "ACTUAL_PRODUCER_BINDING")
     need(bind["per_admitted_wallet_proof_threads"] == 2
          and bind["status_poll_interval_ms"] == 1000 and bind["recipient_poll_interval_ms"] == 1000
-         and bind["max_polls_per_action_per_role"] == release_action_seconds(cell) and bind["reference_artifact_timeout_ms"] == 2000
-         and bind["late_census_polls_per_original_per_role_max"] == 600
+         and bind["max_polls_per_action_per_role"] == (None if observing else release_action_seconds(cell)) and bind["reference_artifact_timeout_ms"] == 2000
+         and bind["late_census_polls_per_original_per_role_max"] == (None if observing else 600)
          and bind["serial_completion_seconds"] == cell.get("serial_completion_seconds")
          and bind["active_actor_limit"] == (6 if cell["cell"] == "M2" else
              cell.get("issuer_workers",2)+1 if cell["cell"] in ("READINESS","M3","M4",CAPACITY_CELL) else 2),
@@ -793,6 +913,24 @@ def validate_trace(cell, trace, reference_sha, concurrent_sha, manifest_sha, exe
             need(bind.get("release_profile") == cell["release_profile"], "ACTUAL_M4_RELEASE_PROFILE")
             if cell["release_profile"] in (RELEASE_PROFILE14, RELEASE_PROFILE_V3):
                 need(bind.get("release_lane_cpu_opportunities") == (30 if cell["release_profile"] == RELEASE_PROFILE_V3 else 32), "ACTUAL_M4_RELEASE_CPU_BINDING")
+    observing = cell.get("timing_policy") == TIMING_POLICY
+    need(bind.get("timing_policy") == cell.get("timing_policy"), "ACTUAL_TIMING_POLICY_BINDING")
+    if observing:
+        need(bind.get("target_max_polls_per_action_per_role") == release_action_seconds(cell)
+             and bind.get("target_late_census_polls_per_original_per_role_max") == 600
+             and type(bind.get("operational_poll_attempt_ceiling_per_loop")) is int
+             and 0 < bind["operational_poll_attempt_ceiling_per_loop"] <= math.ceil(bind.get("execution_deadline_ns",0)/10**9)+1
+             and bind.get("operational_poll_bound_scope") == "per_loop;actual_per_role_counts_in_rows.query_counts;errors_count;no_rearm",
+             "ACTUAL_OPERATIONAL_POLL_BINDING")
+        need(type(trace.get("genuine_failure_seen")) is bool, "ACTUAL_STICKY_FAILURE_BINDING")
+        need(trace.get("target_status") == trace["status"]
+             and trace.get("completion_status") in ("COMPLETE", "INCOMPLETE")
+             and trace.get("execution_status") in ("COMPLETE", "SAFETY_LIMIT", "FAILED")
+             and type(bind.get("execution_deadline_ns")) is int and bind["execution_deadline_ns"] > 0
+             and type(bind.get("execution_deadline_monotonic_ns")) is int
+             and type(trace.get("execution_safety_end_ns")) is int
+             and 0 < trace["execution_safety_end_ns"] <= bind["execution_deadline_ns"],
+             "ACTUAL_EXECUTION_OBSERVATION_BINDING")
     rows = trace["observations"]
     need(type(rows) is list and len(rows) == len(cell["actions"]), "TRACE_COMPLETE_DENOMINATOR")
     expected = sum(a["sample"] == "measured" for a in cell["actions"])
@@ -804,18 +942,39 @@ def validate_trace(cell, trace, reference_sha, concurrent_sha, manifest_sha, exe
         need(row.get("tx_id_hex") is None or HEX.fullmatch(row["tx_id_hex"]), "PRIVATE_TRANSACTION_ID_SHAPE")
         need(row["status"] != "PASS" or timely(row), "FALSE_TIMELY_COMPLETION")
         need(row.get("error_code") is None or type(row["error_code"]) is str,"FIXED_SAFE_ERROR_FIELD")
+        if observing:
+            first = row.get("first_genuine_error_code")
+            need("first_genuine_error_code" in row and (first is None or type(first) is str and SAFE.fullmatch(first))
+                 and type(row.get("observed_error_codes")) is list
+                 and all(type(code) is str and SAFE.fullmatch(code) for code in row["observed_error_codes"]), "ACTUAL_STICKY_ROW_FAILURE_BINDING")
         for interval in row.get("offset_intervals_ns", {}).values():
             need(interval is None or (type(interval) is list and len(interval) == 2
                  and all(type(x) is int and x >= 0 for x in interval) and interval[0] <= interval[1]), "ACTUAL_STAGE_INTERVAL_BOUNDS")
     need(trace["measured_timely_spendable"] == sum(timely(r) for r in rows if r["sample"] == "measured"), "TRACE_TIMELY_COUNT")
-    if cell.get("release_profile") == RELEASE_PROFILE_V3 and cell["cell"] == "M4" and trace["status"] == "PASS":
+    if observing:
+        need(trace.get("completion_status") != "COMPLETE" or trace_completed(trace), "FALSE_AUTHENTICATED_COMPLETION")
+    if cell.get("release_profile") == RELEASE_PROFILE_V3 and cell["cell"] == "M4" and (trace["status"] == "PASS" or observing and trace_completed(trace)):
         age = trace.get("release_capacity_observation",{}).get("public_age",{})
         need(age.get("status") == "PASS_NATIVE_ANCESTRY_AGE_ONLY" and age.get("anchor_population") == 1000
              and age.get("current_tip_bracket_equal") is True and age.get("before_after_equal") is True
-             and type(age.get("max_suffix_checkpoints")) is int and 0 <= age["max_suffix_checkpoints"] <= 655
-             and type(age.get("max_all_raw_suffix_entries")) is int and 0 <= age["max_all_raw_suffix_entries"] <= 4
+             and type(age.get("max_suffix_checkpoints")) is int and age["max_suffix_checkpoints"] >= 0
+             and type(age.get("max_all_raw_suffix_entries")) is int and age["max_all_raw_suffix_entries"] >= 0
              and age.get("helper_exit_code") == 0 and age.get("helper_reaped") is True,
              "ACTUAL_V3_ALL_HELD_PUBLIC_AGE_BINDING")
+        if observing:
+            need(age.get("timing_policy") == TIMING_POLICY and age.get("target_status") in ("PASS", "FAIL")
+                 and age.get("target_status") == ("PASS" if age["max_suffix_checkpoints"] <= 655 and age["max_all_raw_suffix_entries"] <= 4 else "FAIL")
+                 and age.get("target_max_suffix_checkpoints") == 655 and age.get("target_max_all_raw_suffix_entries") == 4
+                 and age.get("hard_max_authenticated_height") == 2048
+                 and type(age.get("authenticated_height")) is int and 1 <= age["authenticated_height"] <= 2048
+                 and age["max_suffix_checkpoints"] <= age["authenticated_height"]
+                 and type(age.get("public_export_bytes")) is int and 0 < age["public_export_bytes"] <= 4*1024**3
+                 and age["max_all_raw_suffix_entries"] <= age["public_export_bytes"]
+                 and age.get("helper_mode") == "FULL_FROM_GENESIS_NATIVE_V0"
+                 and age.get("application_validation") == "NOT_PERFORMED_NATIVE_AGE_ONLY", "ACTUAL_OBSERVATIONAL_PUBLIC_AGE_BOUND")
+        else:
+            need(age["max_suffix_checkpoints"] <= 655 and age["max_all_raw_suffix_entries"] <= 4,
+                 "ACTUAL_V3_ALL_HELD_PUBLIC_AGE_BINDING")
     return rows
 
 
@@ -837,7 +996,7 @@ def event_population(path):
     return {stage:counts[stage] for stage in sorted(allowed)}
 
 
-def population(rows, sample, planned):
+def population(rows, sample, planned, execution_deadline_ns=None):
     selected = [r for r in rows if r["sample"] == sample]
     need(len(selected) == planned, "POPULATION_DENOMINATOR")
     terminal = {name:sum(r["status"] == name for r in selected) for name in TERMINALS}
@@ -852,19 +1011,34 @@ def population(rows, sample, planned):
         spans = [span for span in spans if span is not None]
         intervals[stage] = dict(observed=len(spans),driver_origin_bounds_ns=spans,
             explanation="Bounds retain backend clock origin uncertainty; no midpoint or summed shared work")
-    return dict(planned=planned,terminal_partition=terminal,lifecycle_counts_overlap=True,lifecycle=lifecycles,
+    result = dict(planned=planned,terminal_partition=terminal,lifecycle_counts_overlap=True,lifecycle=lifecycles,
         timely_spendable=sum(timely(r) for r in selected),late_spendable=sum(r["status"] == "LATE" and r.get("spendable") is True for r in selected),
         timely_elapsed_ns=dict(samples=elapsed,median=None if not elapsed else statistics.median(elapsed)),stage_intervals=intervals,
         unavailable_work_counters=None,unavailable_work_reason="No comparable exclusive production work-counter instrumentation")
+    if execution_deadline_ns is not None:
+        authenticated = [row for row in selected if completed(row, execution_deadline_ns)]
+        samples = sorted(row["finished_ns"]-row["started_ns"] for row in authenticated
+            if type(row.get("started_ns")) is int and 0 <= row["started_ns"] <= row["finished_ns"])
+        def rank(percent):
+            return samples[max(0,(len(samples)*percent+99)//100-1)] if samples else None
+        result["authenticated_completion_elapsed_ns"] = dict(samples=samples, sample_count=len(samples),
+            completed_count=len(authenticated), latency_unavailable_completed_count=len(authenticated)-len(samples),
+            p50=rank(50), p95=rank(95), p99=rank(99), maximum=max(samples) if samples else None,
+            incomplete_count=planned-len(authenticated),
+            unresolved_count=sum(row["status"] in ("UNKNOWN", "NOT_RUN") for row in selected),
+            censored_count=sum(row["status"] in ("UNKNOWN", "NOT_RUN", "NOT_DISPATCHED") for row in selected),
+            failed_count=sum(row["status"] == "FAIL" for row in selected),
+            quantile_method="nearest_rank", scope="actual_user_action_to_authenticated_owned_completion_including_LATE; driver_monotonic_offsets; no_throughput_bound")
+    return result
 
 
 def blank_rows(cell):
     return [dict(index=i,sample=a["sample"],status="NOT_RUN",tx_id_hex=None) for i,a in enumerate(cell["actions"])]
 
 
-def sample_populations(cell, rows):
-    measured = population(rows,"measured",sum(a["sample"] == "measured" for a in cell["actions"]))
-    warmup = population(rows,"warmup",sum(a["sample"] == "warmup" for a in cell["actions"]))
+def sample_populations(cell, rows, execution_deadline_ns=None):
+    measured = population(rows,"measured",sum(a["sample"] == "measured" for a in cell["actions"]),execution_deadline_ns)
+    warmup = population(rows,"warmup",sum(a["sample"] == "warmup" for a in cell["actions"]),execution_deadline_ns)
     return dict(control=measured,control_warmup=warmup) if cell["cell"] == CAPACITY_CELL else dict(measured=measured,warmup=warmup)
 
 
@@ -1005,7 +1179,7 @@ def retain_unfinished(result, output):
         if not path.exists(): atomic(path,rows)
         result["cells"].append(dict(id=cell["id"],status="UNKNOWN" if started else "NOT_RUN",
             included_in_healthy=cell["cell"] not in ("PILOT", "READINESS", CAPACITY_CELL),
-            **sample_populations(cell,rows)))
+            **sample_populations(cell,rows,0 if result.get("timing_policy") == TIMING_POLICY else None)))
 
 
 def validate_release_genesis_population(network, generated):
@@ -1463,6 +1637,8 @@ def inner(args):
             trace_path = plans / "trace/trace.json"
             trace = read(trace_path,128*1024**2)
             rows = validate_trace(cell,trace,digest(reference),digest(concurrent) if concurrent else None,run.manifest_hash,digest(executable))
+            if observing:
+                need(trace["binding"]["execution_deadline_monotonic_ns"] == int(execution_end*10**9), "ACTUAL_IMMUTABLE_EXECUTION_DEADLINE")
             atomic(directory / "private-observations.json",rows)
             measured = sum(a["sample"] == "measured" for a in cell["actions"])
             warmups = len(cell["actions"])-measured
@@ -1528,16 +1704,19 @@ def select_m3_profile(value, cell, readiness_trace, original_path, output):
     need(healthy_profile(value), "M3_PHASE_PROFILE_REQUIRED")
     trace = read(readiness_trace,128*1024**2)
     measured = [row for row in trace["observations"] if row["sample"] == "measured"]
-    need(len(measured) == 10 and all(timely(row) for row in measured), "READINESS_NOT_COMPLETE")
+    observing = declared_timing_policy(value) is not None
+    need(len(measured) == 10 and (observing or all(timely(row) for row in measured)), "READINESS_NOT_COMPLETE")
     services = []
     for row in measured:
         admitted, finished = row.get("offsets_ns", {}).get("bounded_worker_admitted"), row.get("finished_ns")
+        if observing and not (type(admitted) is int and type(finished) is int and 0 <= admitted <= finished):
+            continue
         need(type(admitted) is int and type(finished) is int and 0 <= admitted <= finished,
              "READINESS_SERVICE_OBSERVATION_MISSING")
         services.append(finished-admitted)
-    maximum = max(services)
-    original = maximum*75 <= 300*10**9
-    interval = 250 if original else max(250,(maximum*3+4*10**6-1)//(4*10**6))
+    maximum = max(services) if services else None
+    original = maximum is not None and maximum*75 <= 300*10**9
+    interval = 250 if observing or original else max(250,(maximum*3+4*10**6-1)//(4*10**6))
     need(interval <= 30000, "READINESS_CAPACITY_REQUIRES_COMPONENT_REPAIR")
     selected = dict(cell,arrival_interval_ms=interval,offered_interval_ms=100*interval)
     selected_path = output / "concurrent-plan.selected.json"
@@ -1547,10 +1726,10 @@ def select_m3_profile(value, cell, readiness_trace, original_path, output):
         readiness_trace=dict(path=str(readiness_trace),sha256=digest(readiness_trace)),
         original_concurrent_plan=dict(path=str(original_path),sha256=digest(original_path)),
         selected_concurrent_plan=dict(path=str(selected_path),sha256=digest(selected_path)),
-        admission_to_spendability_samples=10,maximum_service_ns=maximum,
+        admission_to_spendability_samples=len(services),maximum_service_ns=maximum,
         arrival_interval_ms=interval,offered_interval_ms=100*interval,action_seconds=300,drain_seconds=600,
-        amended=not original,source_binding_sha256=hashlib.sha256(encoded(value["source_binding"])).hexdigest(),
-        comparison="ORIGINAL_PACING" if original else "AMENDED_CANDIDATE_ONLY_NONCOMPARABLE_WITH_ORIGINAL_B0",
+        amended=False if observing else not original,source_binding_sha256=hashlib.sha256(encoded(value["source_binding"])).hexdigest(),
+        comparison="OBSERVATIONAL_ORIGINAL_PACING_TARGETS_ONLY" if observing else "ORIGINAL_PACING" if original else "AMENDED_CANDIDATE_ONLY_NONCOMPARABLE_WITH_ORIGINAL_B0",
         clock_scope="READINESS bounded_worker_admitted to durable recipient spendability; queue and all inclusive spans retained separately")
     atomic(output / "phase-selection.json",receipt)
     return selected,selected_path,receipt
@@ -1645,6 +1824,17 @@ def profile_controller(value, run, store, auxiliary, args, S):
         result.update(m4_release_profile=release,resource_policy=value["resource_policy"],
                       m4_preparation_resources=value["m4_preparation_resources"],initializer_proof_threads=value["initializer_proof_threads"],
                       release_control_actions=65,release_resource_scope=value["release_resource_scope"])
+    observing = declared_timing_policy(value) is not None
+    if observing:
+        result.update(timing_policy=TIMING_POLICY, completion_observation_durations=completion_observation_durations(),
+                      target_status="RUNNING", completion_status="INCOMPLETE", execution_status="FAILED",
+                      configured_internal_workload_seconds=deadlines["workload_seconds"],
+                      controller_origin_monotonic_ns=int(origin*10**9),
+                      actual_controller_end_monotonic_ns=int(end*10**9),
+                      actual_inner_workload_end_monotonic_ns=int(workload_end*10**9),
+                      actual_verification_end_monotonic_ns=int(verification_end*10**9),
+                      actual_census_end_monotonic_ns=int(census_end*10**9),
+                      actual_cleanup_end_monotonic_ns=int(cleanup_end*10**9))
     capacity_passed = release is None
     atomic(run.path / "LLWR-B1-HEALTHY-PHASE.json",dict(attempt_id=value["attempt_id"],plan_sha256=digest(args.plan),phase="MEASUREMENT_STARTED"))
     atomic(output / "result.json",result)
@@ -1697,35 +1887,51 @@ def profile_controller(value, run, store, auxiliary, args, S):
                         deadlines["preparation_seconds"] if cell["cell"] == "M4" else 7200)
                        +300+cell.get("offered_interval_ms",0)/1000+600+120 if concurrent else
                        cell.get("serial_completion_seconds",len(cell["actions"])*300)+600+120)
+            if observing and cell["cell"] in ("M4", CAPACITY_CELL):
+                duration = completion_observation_durations()
+                preparation = deadlines["capacity_preparation_seconds"] if cell["cell"] == CAPACITY_CELL else deadlines["preparation_seconds"]
+                release_seconds = duration["capacity_release_seconds"] if cell["cell"] == CAPACITY_CELL else duration["main_release_seconds"]
+                seconds = preparation+300+release_seconds+120
             driver_end = min(time.monotonic()+seconds,workload_end-35)
             if cell["cell"] == CAPACITY_CELL:
                 driver_end = min(driver_end,time.monotonic()+deadlines["capacity_phase_seconds"])
+            if observing:
+                execution_end = driver_end-120
+                need(execution_end > time.monotonic(), "HEALTHY_DRIVER_EXECUTION_RESERVE")
+                argv += ["--execution-deadline-monotonic-ns", str(int(execution_end*10**9))]
             code = isolated_command(S,argv,logs,"driver",driver_end,workload_end,result["commands"],allow_failure=True)
             trace_path = plans / "trace/trace.json"
             trace = read(trace_path,128*1024**2)
             rows = validate_trace(cell,trace,digest(reference),digest(concurrent) if concurrent else None,run.manifest_hash,digest(executable))
             atomic(directory / "private-observations.json",rows)
             measured = sum(a["sample"] == "measured" for a in cell["actions"])
-            summary = dict(id=cell["id"],status="PASS" if code == 0 and trace["status"] == "PASS" else "FAIL",
-                **sample_populations(cell,rows),
+            complete = trace_completed(trace) if observing else trace["status"] == "PASS"
+            summary = dict(id=cell["id"],status="PASS" if code == 0 and complete else "FAIL",
+                **sample_populations(cell,rows,trace.get("execution_safety_end_ns") if observing else None),
                 included_in_healthy=cell["cell"] not in ("READINESS",CAPACITY_CELL),driver_exit_code=code,trace_sha256=digest(trace_path),
                 fixed_offer_ms=cell.get("offered_interval_ms"),fixed_drain_limit_seconds=600,
                 starting_heights=[n["health"]["height"] for n in status["nodes"]],
                 ending_heights=[n["health"]["height"] for n in run.status()["nodes"]])
+            if observing:
+                summary.update(target_status=trace["target_status"], completion_status=trace["completion_status"],
+                    execution_status=trace["execution_status"], timing_policy=TIMING_POLICY,
+                    execution_deadline_monotonic_ns=int(execution_end*10**9),
+                    supervised_driver_deadline_monotonic_ns=int(driver_end*10**9), shutdown_report_reserve_seconds=120)
             summary["late_and_offer_events"] = event_population(trace_path.parent / "events.jsonl")
             atomic(directory / "summary.json",summary)
             result["cells"].append(summary)
             atomic(output / "result.json",result,replace=True)
             failed |= summary["status"] != "PASS"
-            need(cell["cell"] != "READINESS" or summary["status"] == "PASS", "READINESS_NOT_COMPLETE")
+            need(cell["cell"] != "READINESS" or (continuation_allowed(trace) if observing else summary["status"] == "PASS"), "READINESS_NOT_COMPLETE")
             if cell["cell"] == CAPACITY_CELL:
                 gate = capacity_gate(trace)
                 result["m4_capacity_gate"] = gate
                 atomic(output / "m4-capacity-gate.json",dict(gate=gate,control_trace_sha256=digest(trace_path)))
-                need(trace.get("release_capacity_gate") == gate and gate["status"] == "PASS"
-                     and summary["status"] == "PASS", "M4_PREPARED_RELEASE_CAPACITY_REFUSED")
+                need(trace.get("release_capacity_gate") == gate and
+                     (control_continuation_allowed(trace) if observing else gate["status"] == "PASS" and summary["status"] == "PASS"),
+                     "M4_PREPARED_RELEASE_CAPACITY_REFUSED")
                 capacity_passed = True
-            need(trace.get("run_error") is None, "PRODUCER_INFRASTRUCTURE_FAILURE")
+            need(continuation_allowed(trace) if observing else trace.get("run_error") is None, "PRODUCER_INFRASTRUCTURE_FAILURE")
     except BaseException as error:
         result["status"] = "FAIL"
         result["failure_code"] = str(error) if isinstance(error,Refused) and SAFE.fullmatch(str(error)) else "HEALTHY_INFRASTRUCTURE_OR_EVIDENCE_FAILURE"
@@ -1742,7 +1948,12 @@ def profile_controller(value, run, store, auxiliary, args, S):
         arm(census_end)
         result["monetary_census"] = census_files(value,verified,live=live)
         result["signed_replay"] = {key:verified[key] for key in ("status","validators","height")}
-        result["status"] = "PASS" if "failure_code" not in result and not failed and all(r["status"] == "PASS" for r in result["cells"]) and result["monetary_census"]["unique_effects"] == shape(value)["expected_full_effects"] else "FAIL"
+        result["status"] = ("PASS" if "failure_code" not in result and not failed and all(r["status"] == "PASS" for r in result["cells"]) and result["monetary_census"]["unique_effects"] == shape(value)["expected_full_effects"]
+            and (not observing or result["monetary_census"].get("unknown_monetary_outcomes") == 0
+                 and result["monetary_census"].get("partitions") == result["monetary_census"].get("planned_partitions")
+                     == dict(measured=1122,warmup=6,readiness=10,release_control=65)) else "FAIL")
+        if observing:
+            result.update(observation_outcome(result))
     except BaseException as error:
         result["status"] = "FAIL"
         result["census_status"] = "NOT_COMPLETED"
@@ -1787,6 +1998,8 @@ def profile_controller(value, run, store, auxiliary, args, S):
         try:
             arm(end)
             retain_unfinished(result,output)
+            if observing:
+                result.update(observation_outcome(result))
             atomic(output / "result.json",result,replace=True)
             atomic(output / "raw-evidence-sha256.json",k.raw_evidence_hashes(
                 output, maximum_files=shape(value)["evidence_budgets"]["raw_files"]))
@@ -1805,15 +2018,31 @@ def export_result(result):
     safe_cells = []
     for row in result["cells"]:
         safe = {key:row[key] for key in ("id","status","included_in_healthy")}
+        for key in ("target_status", "completion_status", "execution_status", "timing_policy"):
+            if key in row: safe[key] = row[key]
         if "late_and_offer_events" in row: safe["late_and_offer_events"] = row["late_and_offer_events"]
         for sample in (("control","control_warmup") if row["id"] == CAPACITY_CELL else ("measured","warmup")):
             p = row[sample]
             safe[sample] = {key:p[key] for key in ("planned","terminal_partition","lifecycle_counts_overlap","lifecycle",
                 "timely_spendable","late_spendable","timely_elapsed_ns","stage_intervals","unavailable_work_counters","unavailable_work_reason")}
+        for sample in (("control","control_warmup") if row["id"] == CAPACITY_CELL else ("measured","warmup")):
+            if "authenticated_completion_elapsed_ns" in row[sample]:
+                stats = row[sample]["authenticated_completion_elapsed_ns"]
+                counts = ("sample_count", "completed_count", "latency_unavailable_completed_count", "incomplete_count", "unresolved_count", "censored_count", "failed_count")
+                quantiles = ("p50", "p95", "p99", "maximum")
+                need(type(stats.get("samples")) is list and all(type(n) is int and n >= 0 for n in stats["samples"])
+                     and all(type(stats.get(key)) is int and stats[key] >= 0 for key in counts)
+                     and all(stats.get(key) is None or type(stats[key]) is int and stats[key] >= 0 for key in quantiles), "SAFE_COMPLETION_LATENCY_EXPORT")
+                safe[sample]["authenticated_completion_elapsed_ns"] = {key:stats[key] for key in ("samples", *counts, *quantiles)}
+                safe[sample]["authenticated_completion_elapsed_ns"].update(quantile_method="nearest_rank",
+                    scope="actual_user_action_to_authenticated_owned_completion_including_LATE; driver_monotonic_offsets; no_throughput_bound")
         safe_cells.append(safe)
     output = dict(schema="cec-llwr-runtime-healthy-aggregate-v1",arm="B1",status=result["status"],planned=1122,
         warmups=result.get("warmups",5),pilot_payments=result.get("pilot_payments",2),cleanup=result["cleanup"],cells=safe_cells,
         timing_policy="Late/native census never promotes timely completion; source stage clocks retained as bounds")
+    if result.get("timing_policy") == TIMING_POLICY:
+        output.update(timing_policy=TIMING_POLICY, completion_observation_durations=result["completion_observation_durations"],
+            target_status=result["target_status"], completion_status=result["completion_status"], execution_status=result["execution_status"])
     if "monetary_census" in result:
         output["monetary_census"] = {key:result["monetary_census"][key] for key in
             ("status","scope","expected_full_effects","unique_effects","partitions","planned_partitions","known_producer_ids",
@@ -1944,6 +2173,8 @@ def main():
     item.add_argument("--initializer-proof-threads",type=int,help="Lower new healthy initializer width within the policy ceiling")
     item.add_argument("--m4-preparation-cpu-threads",type=int,
         help="Lower new healthy M4 CPU planning budget within the policy ceiling; legacy plans retain four workers")
+    item.add_argument("--timing-policy", choices=(TIMING_POLICY,"legacy-strict"),
+        help="New modern healthy V3 declarations default to completion observation; legacy-strict explicitly retains strict timing. Existing stored plans are never inferred or rewritten.")
     item.add_argument("--m4-release-profile",nargs="?",const="auto",
         choices=("auto","issuer12-capacity64","issuer14-capacity64","issuer13-capacity64-v3"),
         help="Opt into64 prepared controls+warmup; explicit issuer13-capacity64-v3 selects the action600/CPU30 revision; auto retains14 at32 or12 at28")
