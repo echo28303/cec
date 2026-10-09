@@ -839,6 +839,16 @@ impl RuntimeBackend {
         let private = self.wallet.runtime_work();
         let stats = self.crypto.verification_stats();
         let history = self.work.history;
+        let selected_native_anchor =
+            self.view
+                .selected_native_anchor()
+                .ok()
+                .map(|(height, hash)| {
+                    serde_json::json!({"height":height,"block_hash_hex":hex::encode(hash),
+                "genesis_hash_hex":hex::encode(self.view.genesis_hash()),
+                "public_record_hash_hex":hex::encode(self.view.public_record_hash()),
+                "scope":"selected protected public view; observational DATA, not replay authority"})
+                });
         *slot = Some(BackendReport {
             data: serde_json::json!({"schema":"cec-wallet-runtime-report-v1",
             "clock_origin_id_hex":hex::encode(self.boot_epoch),
@@ -856,6 +866,7 @@ impl RuntimeBackend {
             "cancelled_worker_work_unknown_jobs":self.work.cancelled_worker_work_unknown_jobs,
             "private_store":private_work_json(private),
             "selected_public_height":self.view.height(),
+            "selected_native_anchor":selected_native_anchor,
             "selected_public_index":self.view.index_work().into_iter().map(index_json).collect::<Vec<_>>(),
             "selected_public_evidence":index_json(self.view.evidence_work()),
             "selected_public_tree":self.view.tree_work().ok().map(tree_json),

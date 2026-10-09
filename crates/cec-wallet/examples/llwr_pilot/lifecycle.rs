@@ -299,6 +299,7 @@ fn prepare_held(
         Preparation {
             local_request_id: retained.local_request_id().into(),
             command_id: command,
+            closed_anchor: None,
         },
         tx,
         retained.request_sha256_hex().into(),

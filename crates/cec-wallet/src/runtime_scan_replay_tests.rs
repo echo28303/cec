@@ -609,7 +609,28 @@ fn run_sync_cost_retained(
     prepared: Option<RuntimeBackend>,
     chunk_limit: usize,
 ) -> (serde_json::Value, RuntimeBackend) {
-    let mut backend = prepared.unwrap_or_else(|| fixture.migrate_at_height(plan.source_height));
+    run_sync_cost_retained_from(
+        plan,
+        fixture,
+        mode,
+        plan.source_height,
+        measured_target,
+        foreign,
+        prepared,
+        chunk_limit,
+    )
+}
+fn run_sync_cost_retained_from(
+    plan: &ScanPlan,
+    fixture: &Fixture,
+    mode: &str,
+    measured_source: u64,
+    measured_target: u64,
+    foreign: Option<&mut RuntimeBackend>,
+    prepared: Option<RuntimeBackend>,
+    chunk_limit: usize,
+) -> (serde_json::Value, RuntimeBackend) {
+    let mut backend = prepared.unwrap_or_else(|| fixture.migrate_at_height(measured_source));
     let server = SyncCostServer::new(plan.public_history.clone(), measured_target);
     let cache = plan.output.join(format!("{mode}-download-cache"));
     private_dir(&cache);
@@ -639,7 +660,7 @@ fn run_sync_cost_retained(
         RuntimeBackend::network(NativeNetworkJob::Sync {
             clock: clock.clone(),
             start,
-            start_height: plan.source_height,
+            start_height: measured_source,
             address: server.address,
             config: config.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -658,7 +679,7 @@ fn run_sync_cost_retained(
     };
     check(
         target == measured_target
-            && completed.source_height() == plan.source_height
+            && completed.source_height() == measured_source
             && completed.height() == target,
         "SYNC_COST_GENUINE_SUFFIX",
     );
@@ -691,7 +712,7 @@ fn run_sync_cost_retained(
     if let Some(other) = foreign {
         check(
             other.view.height() == backend.view.height()
-                && other.view.height() == plan.source_height
+                && other.view.height() == measured_source
                 && must(other.wallet.store.metadata(), "SCAN_OWNER_FOREIGN_COUNT")
                     .public_scan_count
                     == must(backend.wallet.store.metadata(), "SCAN_OWNER_SOURCE_COUNT")
@@ -804,7 +825,7 @@ fn run_sync_cost_retained(
             && metadata.active_recovery == 0,
         "SCAN_LOCAL_UNFUNDED_PRIVATE_CENSUS",
     );
-    let result = serde_json::json!({"schema":"cec-genuine-public-sync-cost-v1","status":"COMPONENT_PASS","source_height":plan.source_height,"target_height":target,"changed":{"worker_wall_ns":whole_ns,"download_cache_wall_ns":clock.sync_download_ns.load(Ordering::Acquire),"native_public_replay_wall_ns":clock.sync_replay_ns.load(Ordering::Acquire),"private_scan_commit_wall_ns":scan_ns,"scan_chunk_budget":chunk_limit,"scan_turns":turns,"fvk_probe":fvk_probe,"history_requests":history_work.requests_attempted,"history_bytes_written":history_work.bytes_written,"history_files_written":history_work.files_written,"native":native_fields,"crypto":crypto_work,"public_replay_counters":public_work},"nochange":{"worker_wall_ns":nochange_ns,"download_cache_wall_ns":nochange_clock.sync_download_ns.load(Ordering::Acquire),"native_public_replay_wall_ns":nochange_clock.sync_replay_ns.load(Ordering::Acquire),"history_requests":nochange_work.requests_attempted,"history_files_written":nochange_work.files_written},"private_census":census,"selected_public_state_sha256":hex::encode(backend.view.state_hash()),"limitations":"serial loopback genuine public corpus; no live node contention, signing, funded actions, gate or sustained rate claim","native_initializations":0,"old_network_api_calls":0});
+    let result = serde_json::json!({"schema":"cec-genuine-public-sync-cost-v1","status":"COMPONENT_PASS","source_height":measured_source,"target_height":target,"changed":{"worker_wall_ns":whole_ns,"download_cache_wall_ns":clock.sync_download_ns.load(Ordering::Acquire),"native_public_replay_wall_ns":clock.sync_replay_ns.load(Ordering::Acquire),"private_scan_commit_wall_ns":scan_ns,"scan_chunk_budget":chunk_limit,"scan_turns":turns,"fvk_probe":fvk_probe,"history_requests":history_work.requests_attempted,"history_bytes_written":history_work.bytes_written,"history_files_written":history_work.files_written,"native":native_fields,"crypto":crypto_work,"public_replay_counters":public_work},"nochange":{"worker_wall_ns":nochange_ns,"download_cache_wall_ns":nochange_clock.sync_download_ns.load(Ordering::Acquire),"native_public_replay_wall_ns":nochange_clock.sync_replay_ns.load(Ordering::Acquire),"history_requests":nochange_work.requests_attempted,"history_files_written":nochange_work.files_written},"private_census":census,"selected_public_state_sha256":hex::encode(backend.view.state_hash()),"limitations":"serial loopback genuine public corpus; no live node contention, signing, funded actions, gate or sustained rate claim","native_initializations":0,"old_network_api_calls":0});
     write600(
         &plan.output.join(format!("{mode}.json")),
         &must(serde_json::to_vec_pretty(&result), "SYNC_COST_RESULT_CODEC"),
@@ -1232,6 +1253,112 @@ fn genuine_aged_public_sync_commits_exact_r07_prefix() {
             "limitations":"serial loopback public fixture; fresh crypto state disclosed; no funded command/reopen/fullissuer/live contention/sustained1000 or gate acceptance claim"}),
             ),
             "AGED_RESULT_CODEC",
+        ),
+    );
+    plan.verify();
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DenseSuffixPlan {
+    schema: String,
+    authority: AgedSuffixPlan,
+    measured_source_height: u64,
+    measured_target_height: u64,
+}
+impl DenseSuffixPlan {
+    fn verify(&self) {
+        // Reuse the exact retained H921 authority without relaxing its original
+        // H212-to-H867 aged-component contract or accessing any old private state.
+        self.authority.verify();
+        check(
+            self.schema == "cec-dense-r07-public-suffix-plan-v1"
+                && self.measured_source_height == 867
+                && self.measured_target_height == 921,
+            "DENSE_EXACT_R07_SUFFIX",
+        );
+        let p = &self.authority.public;
+        let mut transactions = 0usize;
+        let mut nonempty = 0usize;
+        for height in 868..=921 {
+            let block: serde_json::Value = must(
+                serde_json::from_slice(&read_bounded(
+                    &p.public_history.join(format!("block-{height}.json")),
+                    48 * 1024 * 1024,
+                )),
+                "DENSE_BLOCK_CODEC",
+            );
+            let txs = block
+                .pointer("/result/block/data/txs")
+                .expect("DENSE_TXS_FIELD");
+            let count = if txs.is_null() {
+                0
+            } else {
+                txs.as_array().expect("DENSE_TXS_ARRAY").len()
+            };
+            transactions += count;
+            nonempty += usize::from(count != 0);
+        }
+        check(
+            transactions == 314 && nonempty == 30,
+            "DENSE_AUTHENTICATED_RAW_ENTRY_CENSUS",
+        );
+    }
+}
+#[test]
+#[ignore = "bounded genuine dense R07 public suffix; exact fresh pinned plan required"]
+fn genuine_dense_public_sync_commits_exact_r07_suffix() {
+    let path = PathBuf::from(
+        std::env::var_os("CEC_RUNTIME_DENSE_SYNC_PLAN").expect("DENSE_PLAN_REQUIRED"),
+    );
+    check(
+        must(fs::symlink_metadata(&path), "DENSE_PLAN_METADATA").mode() & 0o077 == 0,
+        "DENSE_PLAN_PRIVATE",
+    );
+    let plan: DenseSuffixPlan = must(
+        serde_json::from_slice(&read_bounded(&path, 4 * 1024 * 1024)),
+        "DENSE_PLAN_CODEC",
+    );
+    plan.verify();
+    let public = &plan.authority.public;
+    let fixture = public
+        .fixture_with_isolated_api("dense-fresh-wallet", Some("127.0.0.1:1".parse().unwrap()));
+    let (result, backend) = run_sync_cost_retained_from(
+        public,
+        &fixture,
+        "dense",
+        plan.measured_source_height,
+        plan.measured_target_height,
+        None,
+        None,
+        1,
+    );
+    check(
+        result["changed"]["native"]["checkpoints"] == 54
+            && result["changed"]["fvk_probe"]["calls"] == 1,
+        "DENSE_ACTUAL_54_CHECKPOINT_SYNC_AND_SCAN_LOCAL_KEY",
+    );
+    drop(backend);
+    let reopened = fixture.reopen();
+    check(
+        reopened.view.height() == 921
+            && hex::encode(reopened.view.state_hash()) == result["selected_public_state_sha256"]
+            && !reopened.wallet.store.synchronizing(),
+        "DENSE_AUTHENTICATED_DURABLE_PRIVATE_REOPEN",
+    );
+    drop(reopened);
+    write600(
+        &public.output.join("dense-result.json"),
+        &must(
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema":"cec-dense-r07-public-sync-component-v1", "status":"COMPONENT_PASS",
+                "authority_height":921, "source_height":867, "target_height":921,
+                "suffix_checkpoints":54, "raw_transactions":314, "nonempty_checkpoints":30,
+                "fresh_unfunded_wallet":true, "result":result, "native_debit":0,
+                "old_network_api_calls":0,
+                "limitations":"serial loopback public fixture; fresh unfunded wallet; raw entries are not claimed valid payments; no funded issuer/recipient or live contention/sustained1000/capacity qualification"
+            })),
+            "DENSE_RESULT_CODEC",
         ),
     );
     plan.verify();

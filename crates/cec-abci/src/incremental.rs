@@ -228,6 +228,13 @@ impl VerifiedIncremental {
     pub fn evidence_work(&self) -> page_store::Work {
         self.evidence.work()
     }
+    /// Observational public anchor only; copying it does not mint replay authority.
+    pub fn selected_native_anchor(&self) -> Result<(u64, Id), ReplayError> {
+        self.check_current()?;
+        let anchor = (self.height(), self.prefix.block_hash()?);
+        self.check_current()?;
+        Ok(anchor)
+    }
     /// Exact dense payment row count bound by the canonical public descriptor.
     pub fn payment_count(&self) -> u64 {
         self.ledger.descriptor().index_roots()[8].count()

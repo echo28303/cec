@@ -40,6 +40,8 @@ RELEASE_PROFILE = "CEC-LLWR-M4-ISSUER12-CAPACITY64-V1"
 RELEASE_SCHEMA = "cec-llwr-runtime-bulk-plan-v1"
 RELEASE_PROFILE14 = "CEC-LLWR-M4-ISSUER14-CAPACITY64-V2"
 RELEASE_SCHEMA14 = "cec-llwr-runtime-bulk-plan-v2"
+RELEASE_PROFILE_V3 = "CEC-LLWR-M4-ISSUER13-CAPACITY64-V3"
+RELEASE_SCHEMA_V3 = "cec-llwr-runtime-bulk-plan-v3"
 CAPACITY_CELL = "M4_CAPACITY"
 CAPACITY_PHASE_SECONDS = 2836
 DRIVER = "crates/cec-wallet/examples/llwr_runtime_benchmark.rs"
@@ -208,14 +210,21 @@ def expected_manifest_resources(value):
     return resources
 
 
-def release_profile(workers=12):
-    need(type(workers) is int and workers in (12,14), "M4_RELEASE_PROFILE_BINDING")
-    return dict(schema=RELEASE_PROFILE if workers == 12 else RELEASE_PROFILE14, issuer_workers=workers, prepared_controls=64,
+def release_profile(workers=12, version=2):
+    need(type(workers) is int and workers in (12,13,14), "M4_RELEASE_PROFILE_BINDING")
+    result = dict(schema=RELEASE_PROFILE if workers == 12 else RELEASE_PROFILE14, issuer_workers=workers, prepared_controls=64,
         control_warmups=1, arrival_interval_ms=250, offered_interval_ms=16000,
         preparation_seconds=1800, action_seconds=300, drain_seconds=600,
         phase_seconds=CAPACITY_PHASE_SECONDS, maximum_queue_wait_ns=250000000,
         maximum_mean_cycle_ns=2500000000, recipient_cpu_threads=2,
         sender_network_cpu_threads=2, reserved_cpu_threads=2, release_lane_cpu_threads=2*workers+4)
+    need(version in (2,3) and ((version == 3 and workers == 13) or (version == 2 and workers in (12,14))), "M4_RELEASE_PROFILE_BINDING")
+    if version == 3:
+        result.update(schema=RELEASE_PROFILE_V3, action_seconds=600, maximum_timely_polls=600,
+            aged_suffix_surcharge_ns=6090738361, recipient_margin_multiplier=2,
+            maximum_pre_offer_suffix_checkpoints=655, maximum_pre_offer_suffix_transactions=4)
+        del result["maximum_queue_wait_ns"], result["maximum_mean_cycle_ns"]
+    return result
 
 
 def select_release_profile(requested, policy):
@@ -223,25 +232,31 @@ def select_release_profile(requested, policy):
     if requested in (True, "auto"):
         workers = 14 if policy["effective_cpu_threads"] >= 32 else 12
     else:
-        need(requested in ("issuer12-capacity64", "issuer14-capacity64"), "M4_RELEASE_PROFILE_BINDING")
-        workers = 12 if requested == "issuer12-capacity64" else 14
-    result = release_profile(workers)
+        need(requested in ("issuer12-capacity64", "issuer14-capacity64", "issuer13-capacity64-v3"), "M4_RELEASE_PROFILE_BINDING")
+        workers = 13 if requested == "issuer13-capacity64-v3" else 12 if requested == "issuer12-capacity64" else 14
+    result = release_profile(workers, 3 if requested == "issuer13-capacity64-v3" else 2)
     need(policy["effective_cpu_threads"] >= result["release_lane_cpu_threads"], "M4_RELEASE_CPU_BUDGET")
     return result
 
 
 def release_schema(selected):
+    if selected["schema"] == RELEASE_PROFILE_V3:
+        return RELEASE_SCHEMA_V3
     return RELEASE_SCHEMA if selected["issuer_workers"] == 12 else RELEASE_SCHEMA14
 
 
 def declared_release_profile(value):
     selected = value.get("m4_release_profile") if isinstance(value, dict) else None
     if selected is not None:
-        need(healthy_profile(value) and type(selected) is dict and encoded(selected) == encoded(release_profile(selected.get("issuer_workers"))), "M4_RELEASE_PROFILE_BINDING")
+        need(healthy_profile(value) and type(selected) is dict and encoded(selected) == encoded(release_profile(selected.get("issuer_workers"),3 if selected.get("schema") == RELEASE_PROFILE_V3 else 2)), "M4_RELEASE_PROFILE_BINDING")
         policy = declared_resource_policy(value)
         need(policy is not None and policy["effective_cpu_threads"] >= selected["release_lane_cpu_threads"],
              "M4_RELEASE_CPU_BUDGET")
     return selected
+
+
+def release_action_seconds(cell):
+    return 600 if cell.get("release_profile") == RELEASE_PROFILE_V3 else 300
 
 
 def cells(value=None):
@@ -285,6 +300,7 @@ def concurrent_plan(cell, reference_path, value=None):
     release = declared_release_profile(value)
     if release is not None and cell["cell"] in ("M4", CAPACITY_CELL):
         plan.update(schema=release_schema(release), release_profile=release["schema"], issuer_workers=release["issuer_workers"])
+        plan["action_deadline_seconds"] = release["action_seconds"]
         if cell["cell"] == "M4":
             output = reference_path.parents[2]
             control = output / CAPACITY_CELL / "plans"
@@ -302,6 +318,7 @@ def compiled_inventory():
                ("cec-wallet", "cec-lab", "cec-core", "cec-crypto", "cec-ledger", "cec-abci", "cec-network", "cec-node")]
     visited, names = set(), {"Cargo.toml", "Cargo.lock", DRIVER, DESCRIPTOR,
                              "crates/cec-wallet/examples/llwr_fixture_support/trust_inputs.rs",
+                             "crates/cec-wallet/examples/llwr_fixture_support/m4_age.rs",
                              "crates/cec-wallet/examples/llwr_pilot/lifecycle.rs"}
     while pending:
         package = pending.pop().resolve(strict=True)
@@ -629,6 +646,11 @@ def prepare_all(value, run, output, provider):
         plans = directory / "plans"
         plans.mkdir(mode=0o700)
         reference = b.reference_plan(cell, run.path, run.manifest["run_id"], run.manifest_hash, plans, address)
+        if cell.get("release_profile") == RELEASE_PROFILE_V3:
+            reference.update(schema="cec-wallet-end-to-end-plan-v5", max_polls_per_action=600)
+            for action in reference["actions"]:
+                if action["sample"] == "measured":
+                    action["deadline_seconds"] = 600
         if declared_resource_policy(value) is not None:
             reference["initializer_proof_threads"] = value["initializer_proof_threads"]
         reference_path = plans / "reference-plan.json"
@@ -669,7 +691,7 @@ def validate_prepared(value, plan_path, run):
             request = plans / "requests" / f"{index:04}.json"
             need(action == dict(sample=expected["sample"], sender_config=str(run.path / f"wallet-configs/{expected['sender']}.json"),
                  recipient_config=str(run.path / f"wallet-configs/{expected['recipient']}.json"), request_file=str(request),
-                 deadline_seconds=300, depends_on=expected["depends_on"]), "PREPARED_ACTION_BINDING")
+                 deadline_seconds=release_action_seconds(cell) if expected["sample"] == "measured" else 300, depends_on=expected["depends_on"]), "PREPARED_ACTION_BINDING")
             data = read(request)
             need(set(data) == {"address", "amount"} and type(data["amount"]) is int
                  and data["amount"] == expected["amount"] and type(data["address"]) is str and 1 <= len(data["address"]) <= 4096
@@ -681,6 +703,8 @@ def validate_prepared(value, plan_path, run):
         canonical = dict(schema="cec-wallet-end-to-end-plan-v4",run_directory=str(run.path),run_id=run.manifest["run_id"],
             run_manifest_sha256=run.manifest_hash,output_directory=str(plans / "trace"),poll_interval_ms=1000,
             max_polls_per_action=300,artifact_timeout_ms=2000,max_exact_retries=2,drain_seconds=600,actions=reference["actions"])
+        if cell.get("release_profile") == RELEASE_PROFILE_V3:
+            canonical.update(schema="cec-wallet-end-to-end-plan-v5",max_polls_per_action=600)
         if "serial_completion_seconds" in cell:
             canonical["serial_completion_seconds"] = cell["serial_completion_seconds"]
         if declared_resource_policy(value) is not None:
@@ -743,11 +767,11 @@ def validate_trace(cell, trace, reference_sha, concurrent_sha, manifest_sha, exe
          and bind["reference_plan_sha256"] == reference_sha and bind["concurrent_plan_sha256"] == concurrent_sha
          and bind["manifest_sha256"] == manifest_sha and bind["adapter_sha256"] == executable_sha
          and bind["late_census_never_promotes_timely_status"] is True
-         and bind["action_seconds"] == 300 and bind["drain_seconds"] == 600
+         and bind["action_seconds"] == release_action_seconds(cell) and bind["drain_seconds"] == 600
          and bind["runtime_retained"] == (cell["cell"] == "M2"), "ACTUAL_PRODUCER_BINDING")
     need(bind["per_admitted_wallet_proof_threads"] == 2
          and bind["status_poll_interval_ms"] == 1000 and bind["recipient_poll_interval_ms"] == 1000
-         and bind["max_polls_per_action_per_role"] == 300 and bind["reference_artifact_timeout_ms"] == 2000
+         and bind["max_polls_per_action_per_role"] == release_action_seconds(cell) and bind["reference_artifact_timeout_ms"] == 2000
          and bind["late_census_polls_per_original_per_role_max"] == 600
          and bind["serial_completion_seconds"] == cell.get("serial_completion_seconds")
          and bind["active_actor_limit"] == (6 if cell["cell"] == "M2" else
@@ -766,8 +790,8 @@ def validate_trace(cell, trace, reference_sha, concurrent_sha, manifest_sha, exe
                 need(bind.get("m4_preparation_resources") == resources, "ACTUAL_M4_RESOURCE_BINDING")
         if cell.get("release_profile") is not None:
             need(bind.get("release_profile") == cell["release_profile"], "ACTUAL_M4_RELEASE_PROFILE")
-            if cell["release_profile"] == RELEASE_PROFILE14:
-                need(bind.get("release_lane_cpu_opportunities") == 32, "ACTUAL_M4_RELEASE_CPU_BINDING")
+            if cell["release_profile"] in (RELEASE_PROFILE14, RELEASE_PROFILE_V3):
+                need(bind.get("release_lane_cpu_opportunities") == (30 if cell["release_profile"] == RELEASE_PROFILE_V3 else 32), "ACTUAL_M4_RELEASE_CPU_BINDING")
     rows = trace["observations"]
     need(type(rows) is list and len(rows) == len(cell["actions"]), "TRACE_COMPLETE_DENOMINATOR")
     expected = sum(a["sample"] == "measured" for a in cell["actions"])
@@ -783,6 +807,14 @@ def validate_trace(cell, trace, reference_sha, concurrent_sha, manifest_sha, exe
             need(interval is None or (type(interval) is list and len(interval) == 2
                  and all(type(x) is int and x >= 0 for x in interval) and interval[0] <= interval[1]), "ACTUAL_STAGE_INTERVAL_BOUNDS")
     need(trace["measured_timely_spendable"] == sum(timely(r) for r in rows if r["sample"] == "measured"), "TRACE_TIMELY_COUNT")
+    if cell.get("release_profile") == RELEASE_PROFILE_V3 and cell["cell"] == "M4" and trace["status"] == "PASS":
+        age = trace.get("release_capacity_observation",{}).get("public_age",{})
+        need(age.get("status") == "PASS_NATIVE_ANCESTRY_AGE_ONLY" and age.get("anchor_population") == 1000
+             and age.get("current_tip_bracket_equal") is True and age.get("before_after_equal") is True
+             and type(age.get("max_suffix_checkpoints")) is int and 0 <= age["max_suffix_checkpoints"] <= 655
+             and type(age.get("max_all_raw_suffix_entries")) is int and 0 <= age["max_all_raw_suffix_entries"] <= 4
+             and age.get("helper_exit_code") == 0 and age.get("helper_reaped") is True,
+             "ACTUAL_V3_ALL_HELD_PUBLIC_AGE_BINDING")
     return rows
 
 
@@ -835,6 +867,27 @@ def sample_populations(cell, rows):
     return dict(control=measured,control_warmup=warmup) if cell["cell"] == CAPACITY_CELL else dict(measured=measured,warmup=warmup)
 
 
+def release_feasibility(cycle_max_ns, completion_max_ns):
+    """Empirical fixed-population envelope, not a service-time guarantee."""
+    if not all(type(value) is int and 0 <= value <= 600000000000 for value in (cycle_max_ns,completion_max_ns)):
+        return None
+    workers, maximum_response, last_completion = [0]*13, 0, 0
+    for index in range(1000):
+        offered = index*250000000
+        worker = min(range(13),key=lambda slot:(workers[slot],slot))
+        workers[worker] = max(offered,workers[worker])+cycle_max_ns+6090738361
+        complete = workers[worker]+2*completion_max_ns
+        maximum_response = max(maximum_response,complete-offered)
+        last_completion = max(last_completion,complete)
+    return dict(population=1000,issuer_workers=13,arrival_interval_ns=250000000,
+        maximum_control_issuer_cycle_ns=cycle_max_ns,maximum_control_offer_to_owned_ns=completion_max_ns,
+        aged_suffix_surcharge_ns=6090738361,recipient_margin_multiplier=2,
+        maximum_projected_response_ns=maximum_response,last_projected_completion_ns=last_completion,
+        action_bound_ns=600000000000,cutoff_bound_ns=850000000000,
+        fits=maximum_response <= 600000000000 and last_completion <= 850000000000,
+        scope="empirical_maxima_envelope; not_1000_acceptance_or_service_time_bound")
+
+
 def capacity_gate(trace):
     """Finite real-control evidence reducer; no throughput claim from mocks."""
     observation = trace.get("release_capacity_observation", {})
@@ -862,6 +915,21 @@ def capacity_gate(trace):
         and row.get("sample") == ("warmup" if index == 0 else "measured")
         and timely(row) and row.get("dispatched") is True and row.get("admitted") is True
         and row.get("authenticated_final") is True for index,row in enumerate(rows))
+    if trace.get("binding",{}).get("release_profile") == RELEASE_PROFILE_V3:
+        offered_in_window = len(controls) == 64 and valid_origin and all(
+            type(row.get("started_ns")) is int and origin <= row["started_ns"] < end for row in controls)
+        full_cycles = len(cycles) == 64 and all(
+            type(row.get("deadline_ns")) is int and row["offsets_ns"]["issuer_cycle_complete"] <= row["deadline_ns"] for row in controls)
+        completions = [row["finished_ns"]-row["started_ns"] for row in controls
+            if type(row.get("finished_ns")) is int and type(row.get("started_ns")) is int and row["finished_ns"] >= row["started_ns"]]
+        forecast = release_feasibility(max(cycles),max(completions)) if len(cycles) == len(completions) == 64 else None
+        return dict(schema="cec-llwr-m4-release-capacity-gate-v3",status="PASS" if held and offered_in_window and complete and full_cycles and forecast is not None and forecast["fits"] else "FAIL",
+            planned_controls=64,completed_controls=sum(timely(row) for row in controls),
+            maximum_queue_wait_ns=queue_max,issuer_cycle_count=len(cycles),issuer_cycle_total_ns=cycle_total,
+            mean_issuer_cycle_ns=cycle_total//64 if cycle_total is not None else None,
+            all_held_before_offer=bool(held),all_admitted_in_offer_window=bool(admitted),timely_complete=complete,
+            all_offered_in_offer_window=bool(offered_in_window),all_issuer_cycles_within_action=bool(full_cycles),
+            feasibility=forecast,scope="64_finite_full_lifecycle_controls; queue_and_mean_are_observations; not_1000_acceptance")
     passed = (held and admitted and complete and queue_max is not None and queue_max <= 250000000
               and cycle_total is not None and cycle_total <= 64*2500000000)
     return dict(schema="cec-llwr-m4-release-capacity-gate-v1",status="PASS" if passed else "FAIL",
@@ -1876,8 +1944,8 @@ def main():
     item.add_argument("--m4-preparation-cpu-threads",type=int,
         help="Lower new healthy M4 CPU planning budget within the policy ceiling; legacy plans retain four workers")
     item.add_argument("--m4-release-profile",nargs="?",const="auto",
-        choices=("auto","issuer12-capacity64","issuer14-capacity64"),
-        help="Opt into64 prepared controls+warmup; auto selects14 issuers at32 CPUs or12 at28; stored profiles stay exact")
+        choices=("auto","issuer12-capacity64","issuer14-capacity64","issuer13-capacity64-v3"),
+        help="Opt into64 prepared controls+warmup; explicit issuer13-capacity64-v3 selects the action600/CPU30 revision; auto retains14 at32 or12 at28")
     item.add_argument("--authorization-grant",type=Path)
     item.add_argument("--allowance-reference",type=Path)
     for command in ("preflight","prepare","execute","_inner"):
