@@ -35,6 +35,11 @@ import tomllib
 ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().parents[1]))).resolve(strict=True)
 SCHEMA = "cec-llwr-runtime-healthy-plan-v1"
 ROLE = "llwr_runtime_benchmark"
+M4_RESOURCES = "cec-llwr-m4-preparation-resources-v1"
+RELEASE_PROFILE = "CEC-LLWR-M4-ISSUER12-CAPACITY64-V1"
+RELEASE_SCHEMA = "cec-llwr-runtime-bulk-plan-v1"
+CAPACITY_CELL = "M4_CAPACITY"
+CAPACITY_PHASE_SECONDS = 2836
 DRIVER = "crates/cec-wallet/examples/llwr_runtime_benchmark.rs"
 DESCRIPTOR = "crates/cec-lab/examples/llwr_descriptor_preflight.rs"
 # Prospective whole-run allowance includes cold preparation and signed census.
@@ -44,7 +49,7 @@ FINAL_VERIFY, FINAL_CENSUS, FINAL_PUBLICATION = 1800, 1200, 30
 WORKLOAD_SECONDS = WHOLE - FINAL_VERIFY - FINAL_CENSUS - CLEANUP - FINAL_PUBLICATION
 FROZEN = {
     "scripts/cec-llwr-benchmark.py": "b2e2923a9a014a4da1975697337270c317aaf8f0c15a99b5532d890faaf44256",
-    "scripts/cec-llwr-baseline-continuation.py": "b41ae8b5b53ee0134262b12ba024b3aac06c94502a98824212b1793d6b4d242c",
+    "scripts/cec-llwr-baseline-continuation.py": "d36f65b6087d867c97791aca95b41b0b1f45f86f01f64a096d0a60d11037d107",
 }
 HELPERS = ("scripts/cec-lab", "scripts/cec_artifacts.py", "scripts/cec-nsr.py",
            "scripts/cec-p1-native.py", "scripts/cec-contention-recovery.py", "scripts/cec-net-exec.py",
@@ -52,7 +57,8 @@ HELPERS = ("scripts/cec-lab", "scripts/cec_artifacts.py", "scripts/cec-nsr.py",
            "artifacts/crypto-profile.json", "artifacts/crypto-lock.json", "artifacts/verification-key.bin",
            "artifacts/abci-observer-lock.json", "artifacts/abci-engine-lock.json",
            "scripts/cec_llwr_healthy_grant.py", "scripts/cec_llwr_prefix.py",
-           "scripts/cec-llwr-owned-supervisor.py", "scripts/cec-llwr-two-payment-pilot.py")
+           "scripts/cec-llwr-owned-supervisor.py", "scripts/cec-llwr-two-payment-pilot.py",
+           "scripts/cec_resource_policy.py")
 HEALTHY_PROFILE = "LLWR-HEALTHY-M1M5-COMPLETION"
 TERMINALS = ("PASS", "LATE", "FAIL", "NOT_DISPATCHED", "UNKNOWN", "NOT_RUN")
 HEX = re.compile(r"[0-9a-f]{64}")
@@ -78,6 +84,7 @@ def load(relative, name):
 b = load("scripts/cec-llwr-benchmark.py", "llwr_candidate_baseline")
 k = load("scripts/cec-llwr-baseline-continuation.py", "llwr_candidate_continuation")
 need, Refused, encoded = b.need, b.Refused, b.encoded
+rp = load("scripts/cec_resource_policy.py", "llwr_candidate_resource_policy")
 
 
 def read(path, maximum=4 * 1024**2):
@@ -134,6 +141,90 @@ def healthy_profile(value):
     return profile == HEALTHY_PROFILE
 
 
+def effective_cpu_count():
+    """Current CPU-only capacity check; never reread an existing plan's config."""
+    try:
+        return rp.detect_cpu_limits()["available_cpu_threads"]
+    except rp.ResourcePolicyError as error:
+        raise Refused(str(error)) from None
+
+
+def m4_resources(requested=32, available=None):
+    need(type(requested) is int and 4 <= requested <= 32, "M4_CPU_THREAD_CEILING")
+    available = effective_cpu_count() if available is None else available
+    need(type(available) is int and available >= 0, "M4_CPU_VISIBILITY")
+    budget = min(requested, available)
+    need(budget >= 5, "M4_CPU_BUDGET_TOO_SMALL")
+    workers = (budget - 2) // 3
+    return dict(schema=M4_RESOURCES, requested_cpu_threads=requested,
+        effective_cpu_count=available, cpu_budget=budget, reserved_cpu_threads=2, native_helper_cpu_threads=2,
+        preparation_workers=workers, shared_proof_threads=workers,
+        representative_subset=max(8, 2 * workers))
+
+
+def declared_m4_resources(value):
+    resources = value.get("m4_preparation_resources") if isinstance(value, dict) else None
+    if resources is not None:
+        need(healthy_profile(value) and type(resources) is dict, "M4_RESOURCE_PROFILE")
+        keys = {"schema", "requested_cpu_threads", "effective_cpu_count", "cpu_budget",
+                "reserved_cpu_threads", "native_helper_cpu_threads", "preparation_workers", "shared_proof_threads", "representative_subset"}
+        need(set(resources) == keys and all(type(resources[key]) is int for key in keys - {"schema"}),
+             "M4_RESOURCE_BINDING")
+        need(resources == m4_resources(resources.get("requested_cpu_threads"),
+                                      resources.get("effective_cpu_count")), "M4_RESOURCE_BINDING")
+    return resources
+
+
+def declared_resource_policy(value):
+    """Canonical stored policy and selections; no current config resolution."""
+    policy = value.get("resource_policy") if isinstance(value, dict) else None
+    resources = declared_m4_resources(value)
+    need((policy is None) == (resources is None), "RESOURCE_POLICY_BINDING")
+    if policy is None:
+        need(not isinstance(value, dict) or "initializer_proof_threads" not in value,
+             "RESOURCE_POLICY_BINDING")
+        return None
+    need(healthy_profile(value), "RESOURCE_POLICY_PROFILE")
+    try:
+        rp.validate_snapshot(policy)
+        initializer = rp.select_threads(policy, "initializer_proof_threads", value.get("initializer_proof_threads"))
+        ceiling = rp.select_threads(policy, "llwr_preparation_cpu_threads", resources["requested_cpu_threads"])
+    except rp.ResourcePolicyError as error:
+        raise Refused(str(error)) from None
+    need(type(value.get("initializer_proof_threads")) is int
+         and initializer == value["initializer_proof_threads"]
+         and resources == m4_resources(ceiling, policy["effective_cpu_threads"]),
+         "RESOURCE_POLICY_BINDING")
+    return policy
+
+
+def expected_manifest_resources(value):
+    """Exact frozen runtime settings with the canonical initializer selection."""
+    resources = dict(b.RESOURCES)
+    if declared_resource_policy(value) is not None:
+        resources["initializer_proof_threads"] = value["initializer_proof_threads"]
+    return resources
+
+
+def release_profile():
+    return dict(schema=RELEASE_PROFILE, issuer_workers=12, prepared_controls=64,
+        control_warmups=1, arrival_interval_ms=250, offered_interval_ms=16000,
+        preparation_seconds=1800, action_seconds=300, drain_seconds=600,
+        phase_seconds=CAPACITY_PHASE_SECONDS, maximum_queue_wait_ns=250000000,
+        maximum_mean_cycle_ns=2500000000, recipient_cpu_threads=2,
+        sender_network_cpu_threads=2, reserved_cpu_threads=2, release_lane_cpu_threads=28)
+
+
+def declared_release_profile(value):
+    selected = value.get("m4_release_profile") if isinstance(value, dict) else None
+    if selected is not None:
+        need(healthy_profile(value) and type(selected) is dict and encoded(selected) == encoded(release_profile()), "M4_RELEASE_PROFILE_BINDING")
+        policy = declared_resource_policy(value)
+        need(policy is not None and policy["effective_cpu_threads"] >= 28,
+             "M4_RELEASE_CPU_BUDGET")
+    return selected
+
+
 def cells(value=None):
     if not healthy_profile(value):
         return [b.pilot_cell()] + b.healthy_cells()
@@ -142,19 +233,42 @@ def cells(value=None):
             + [b.action(f"ready-s{i:02}", "ready-r") for i in range(10)],
         arrival_interval_ms=250, offered_interval_ms=2500, mode="online_proofs", runtime_retained=False)
     original = b.healthy_cells()
-    return [readiness] + [cell for name in ("M1", "M2", "M5", "M3", "M4")
-                         for cell in original if cell["cell"] == name]
+    selected = [readiness] + [cell for name in ("M1", "M2", "M5", "M3", "M4")
+                             for cell in original if cell["cell"] == name]
+    resources = declared_m4_resources(value)
+    if resources is not None:
+        selected[-1] = dict(selected[-1], preparation_resources=resources)
+    if declared_release_profile(value) is not None:
+        control = dict(id=CAPACITY_CELL, cell=CAPACITY_CELL, role="nsr_concurrent", kind="consensus_only",
+            actions=[b.action("m4-cap-warm-s", "m4-cap-warm-r", sample="warmup")]
+                + [b.action(f"m4-cap-s{i:04}", "m4-cap-r") for i in range(64)],
+            arrival_interval_ms=250, offered_interval_ms=16000, mode="genuine_prepared_control",
+            runtime_retained=False, preparation_resources=resources, issuer_workers=12)
+        selected[-1] = dict(selected[-1], issuer_workers=12)
+        selected.insert(len(selected)-1, control)
+    return selected
 
 
 def concurrent_plan(cell, reference_path, value=None):
-    if cell["cell"] == "READINESS":
+    if cell["cell"] in ("READINESS", CAPACITY_CELL):
         plan = b.concurrent_plan(dict(cell, cell="M3"), reference_path)
     else:
         plan = b.concurrent_plan(cell, reference_path)
-    if healthy_profile(value) and cell["cell"] == "M4":
-        plan["preparation_deadline_seconds"] = 14400
+    if healthy_profile(value) and cell["cell"] in ("M4", CAPACITY_CELL):
+        plan["preparation_deadline_seconds"] = 1800 if cell["cell"] == CAPACITY_CELL else 14400
+        resources = declared_m4_resources(value)
+        if resources is not None:
+            plan.update(preparation_workers=resources["preparation_workers"], preparation_resources=resources)
     if healthy_profile(value) and cell["cell"] == "M3":
         plan["measurement_profile"] = HEALTHY_PROFILE
+    if declared_release_profile(value) is not None and cell["cell"] in ("M4", CAPACITY_CELL):
+        plan.update(schema=RELEASE_SCHEMA, release_profile=RELEASE_PROFILE, issuer_workers=12)
+        if cell["cell"] == "M4":
+            output = reference_path.parents[2]
+            control = output / CAPACITY_CELL / "plans"
+            plan.update(capacity_gate_trace_file=str(control / "trace/trace.json"),
+                        capacity_reference_plan_file=str(control / "reference-plan.json"),
+                        capacity_concurrent_plan_file=str(control / "concurrent-plan.json"))
     return plan
 
 
@@ -226,20 +340,26 @@ def source_binding():
 
 def shape(profile=None):
     modern = healthy_profile(profile)
+    resources = declared_m4_resources(profile)
     selected = cells(profile)
+    policy = declared_resource_policy(profile)
+    release = declared_release_profile(profile)
     network = b.network_plan(selected) if modern else b.network_plan()
+    if policy is not None:
+        network["local"]["initializer_proof_threads"] = profile["initializer_proof_threads"]
     if modern:
         network["wallets"] = [row for row in network["wallets"] if not row["name"].startswith("pilot-")]
-    funded = 113524 if modern else 112514
-    whole = 28800 if modern else WHOLE
+    funded = (120089 if release else 113524) if modern else 112514
+    whole = 28800 + (CAPACITY_PHASE_SECONDS if release else 0) if modern else WHOLE
     need(sum(int(x) for w in network["wallets"] for x in w["allocations_atomic"]) == funded,
          "FUNDING_POPULATION_CHANGED")
     result = dict(healthy_cells=[cell for cell in selected if cell["cell"] != "PILOT"],
                 pilot=None if modern else b.pilot_cell(), network_plan=network,
                 funded_atomic=funded, measured=1122, readiness_payments=10 if modern else 0,
                 warmups=6 if modern else 5, pilot_payments=0 if modern else 2,
-                expected_full_effects=1138 if modern else 1129,
-                workers=dict(issuer=2, preparation=4, proof_threads_per_wallet=2),
+                expected_full_effects=(1203 if release else 1138) if modern else 1129,
+                workers=dict(issuer=2, preparation=resources["preparation_workers"] if resources else 4,
+                             proof_threads_per_wallet=2),
                 deadlines=dict(whole_seconds=whole, cleanup_seconds=CLEANUP,
                                preparation_seconds=14400 if modern else 7200,
                                workload_seconds=whole-FINAL_VERIFY-FINAL_CENSUS-CLEANUP-FINAL_PUBLICATION,
@@ -247,7 +367,7 @@ def shape(profile=None):
                                action_seconds=300, drain_seconds=600, command_seconds=120,
                                final_verification_seconds=1800, native_census_seconds=1200),
                 evidence_budgets=dict(event_file_bytes=1024**3,event_lines=2000000,event_line_bytes=256*1024,
-                                      trace_bytes=128*1024**2,raw_files=20000,raw_bytes=4*1024**3,
+                                      trace_bytes=128*1024**2,raw_files=65536,raw_bytes=4*1024**3,
                                       signed_files=73760,signed_total_bytes=9*1024**3,signed_height=4096),
                 driver_schemas=dict(reference="cec-wallet-end-to-end-plan-v4", concurrent="cec-concurrent-load-plan-v5"))
     if modern:
@@ -256,6 +376,23 @@ def shape(profile=None):
             maximum_selected_arrival_interval_ms=30000, service_margin_numerator=3,
             service_margin_denominator=2, issuer_workers=2, action_seconds=300,
             comparison="AMENDED_CANDIDATE_ONLY_NONCOMPARABLE_WITH_ORIGINAL_B0")
+    if resources is not None:
+        result["m4_preparation_resources"] = resources
+    if policy is not None:
+        result.update(resource_policy=policy, initializer_proof_threads=profile["initializer_proof_threads"])
+    if release:
+        result["workers"]["m4_release_issuer"] = 12
+        result["driver_schemas"]["release_bulk"] = RELEASE_SCHEMA
+        need(len(network["wallets"]) == 1216 and sum(len(w["allocations_atomic"]) for w in network["wallets"]) == 1189,
+             "RELEASE_CONTROL_GENESIS_POPULATION")
+        native = 9 * sum(network["local"][key] for key in
+                         ("verification_workers", "node_proof_threads", "collector_workers", "engine_workers"))
+        need(native + 28 <= network["local"]["aggregate_worker_budget"], "RELEASE_NATIVE_COEXECUTION_BUDGET")
+        result.update(m4_release_profile=release, release_control_actions=65,
+            release_resource_scope=dict(release_lane_cpu_threads=28, native_planned_cpu_opportunities=native,
+                combined_planned_cpu_opportunities=native+28,
+                limitation="Planned opportunities, not measured CPU or an OS thread cap; idle proof pools, actor/helper/observer threads and OS overhead remain."))
+        result["deadlines"].update(capacity_preparation_seconds=1800, capacity_phase_seconds=CAPACITY_PHASE_SECONDS)
     return result
 
 
@@ -268,10 +405,29 @@ def declaration(args):
     for build in (args.runtime_build, args.auxiliary_build):
         need(HEX.fullmatch(build or ""), "EXACT_BUILD_REQUIRED")
     profile = getattr(args, "measurement_profile", None)
+    requested = getattr(args, "m4_preparation_cpu_threads", None)
+    need(all(getattr(args, name, None) is None for name in
+             ("m4_preparation_cpu_threads", "initializer_proof_threads", "resource_config"))
+         or healthy_profile(profile), "M4_RESOURCE_PROFILE")
+    prospective = dict(measurement_profile=profile)
+    requested_release = getattr(args, "m4_release_profile", False)
+    need(not requested_release or healthy_profile(profile), "M4_RELEASE_PROFILE_BINDING")
+    if healthy_profile(profile):
+        try:
+            policy = rp.load_policy(getattr(args, "resource_config", None))
+            ceiling = rp.select_threads(policy, "llwr_preparation_cpu_threads", requested)
+            initializer = rp.select_threads(policy, "initializer_proof_threads",
+                                            getattr(args, "initializer_proof_threads", None))
+        except rp.ResourcePolicyError as error:
+            raise Refused(str(error)) from None
+        prospective.update(resource_policy=policy, initializer_proof_threads=initializer,
+                           m4_preparation_resources=m4_resources(ceiling, policy["effective_cpu_threads"]))
+        if requested_release:
+            prospective["m4_release_profile"] = release_profile()
     value = dict(schema=SCHEMA, goal="CEC-LLWR-v1.0", phase="G5", arm="B1", status="NOT_RUN",
                  attempt_id=args.attempt_id, run_directory=str(run), output_directory=str(output),
                  socket_root=str(ipc), runtime_build=args.runtime_build, auxiliary_build=args.auxiliary_build,
-                 source_binding=source_binding(), **shape(profile))
+                 source_binding=source_binding(), **shape(prospective))
     if healthy_profile(profile):
         value.update(measurement_profile=profile, attempt_kind="fresh_initialization", network_attempt_id=args.attempt_id,
                      authorization_grant=dict(path=str(private(args.authorization_grant)),sha256=digest(args.authorization_grant)),
@@ -350,8 +506,15 @@ def preflight(args, initialized=False, prepared=False, inner=False):
     need(value.get("schema") == SCHEMA and value.get("arm") == "B1" and value.get("phase") == "G5"
          and value.get("goal") == "CEC-LLWR-v1.0" and value.get("status") == "NOT_RUN"
          and re.fullmatch(r"B1-N9-[0-9]{2}",value.get("attempt_id", "")), "CANDIDATE_PLAN_REQUIRED")
-    for key, expected in shape(value.get("measurement_profile")).items():
+    for key, expected in shape(value).items():
         need(value.get(key) == expected, "CANONICAL_WORKLOAD_CHANGED")
+    resources = declared_m4_resources(value)
+    release = declared_release_profile(value)
+    if release:
+        need(effective_cpu_count() >= 28, "M4_RELEASE_CPU_BUDGET_UNAVAILABLE")
+    if resources is not None and not initialized:
+        need(effective_cpu_count() >= max(resources["cpu_budget"], value["initializer_proof_threads"]),
+             "RESOURCE_CPU_BUDGET_UNAVAILABLE")
     need(value["source_binding"] == source_binding(), "SOURCE_CLOSURE_CHANGED")
     need(value["network_plan_sha256"] == hashlib.sha256(encoded(value["network_plan"])).hexdigest(), "NETWORK_PLAN_HASH")
     descriptor_receipt = read(private(args.descriptor_preflight))
@@ -383,7 +546,7 @@ def preflight(args, initialized=False, prepared=False, inner=False):
         need(run.processes() == [], "NEVER_STARTED_RUN_REQUIRED")
         manifest = run.manifest
         need(manifest["schema"] == "cec-lab-manifest-v0" and manifest["mode"] == "cec"
-             and len(manifest["validators"]) == 9 and manifest["resources"] == b.RESOURCES, "ACTUAL_N9_MANIFEST")
+             and len(manifest["validators"]) == 9 and manifest["resources"] == expected_manifest_resources(value), "ACTUAL_N9_MANIFEST")
         for role, pin in runtime["roles"].items():
             need(manifest["binaries"].get(role, {}).get("sha256") == pin["sha256"], "INITIALIZED_RUNTIME_ROLE_CHANGED")
         configs = set()
@@ -444,10 +607,12 @@ def prepare_all(value, run, output, provider):
         plans = directory / "plans"
         plans.mkdir(mode=0o700)
         reference = b.reference_plan(cell, run.path, run.manifest["run_id"], run.manifest_hash, plans, address)
+        if declared_resource_policy(value) is not None:
+            reference["initializer_proof_threads"] = value["initializer_proof_threads"]
         reference_path = plans / "reference-plan.json"
         atomic(reference_path, reference)
         paths = [reference_path] + sorted((plans / "requests").glob("*.json"))
-        if cell["cell"] in ("READINESS", "M3", "M4"):
+        if cell["cell"] in ("READINESS", "M3", "M4", CAPACITY_CELL):
             concurrent_path = plans / "concurrent-plan.json"
             atomic(concurrent_path, concurrent_plan(cell, reference_path, value))
             paths.append(concurrent_path)
@@ -496,9 +661,11 @@ def validate_prepared(value, plan_path, run):
             max_polls_per_action=300,artifact_timeout_ms=2000,max_exact_retries=2,drain_seconds=600,actions=reference["actions"])
         if "serial_completion_seconds" in cell:
             canonical["serial_completion_seconds"] = cell["serial_completion_seconds"]
+        if declared_resource_policy(value) is not None:
+            canonical["initializer_proof_threads"] = value["initializer_proof_threads"]
         need(reference == canonical, "REFERENCE_RESOURCE_BUDGET_CHANGED")
         paths = [plans / "reference-plan.json"] + requests
-        if cell["cell"] in ("READINESS", "M3", "M4"):
+        if cell["cell"] in ("READINESS", "M3", "M4", CAPACITY_CELL):
             path = plans / "concurrent-plan.json"
             need(read(path) == concurrent_plan(cell, plans / "reference-plan.json", value), "EXACT_V5_WORKLOAD")
             paths.append(path)
@@ -561,14 +728,22 @@ def validate_trace(cell, trace, reference_sha, concurrent_sha, manifest_sha, exe
          and bind["max_polls_per_action_per_role"] == 300 and bind["reference_artifact_timeout_ms"] == 2000
          and bind["late_census_polls_per_original_per_role_max"] == 600
          and bind["serial_completion_seconds"] == cell.get("serial_completion_seconds")
-         and bind["active_actor_limit"] == (6 if cell["cell"] == "M2" else 3 if cell["cell"] in ("READINESS","M3","M4") else 2),
+         and bind["active_actor_limit"] == (6 if cell["cell"] == "M2" else
+             cell.get("issuer_workers",2)+1 if cell["cell"] in ("READINESS","M3","M4",CAPACITY_CELL) else 2),
          "ACTUAL_DRIVER_TIMEOUT_OBSERVATION_BINDING")
-    if cell["cell"] in ("READINESS", "M3", "M4"):
-        need(bind["active_sender_limit"] == 2 and bind["actual_sender_proof_jobs_bound"] == 2
-             and bind["m4_preparation_workers"] == 4 and bind["arrival_interval_ms"] == cell["arrival_interval_ms"]
+    if cell["cell"] in ("READINESS", "M3", "M4", CAPACITY_CELL):
+        resources = cell.get("preparation_resources") if cell["cell"] in ("M4",CAPACITY_CELL) else None
+        preparation_workers = resources["preparation_workers"] if resources else 4
+        need(bind["active_sender_limit"] == cell.get("issuer_workers",2)
+             and bind["actual_sender_proof_jobs_bound"] == cell.get("issuer_workers",2)
+             and bind["m4_preparation_workers"] == preparation_workers and bind["arrival_interval_ms"] == cell["arrival_interval_ms"]
              and bind["offered_interval_ms"] == cell["offered_interval_ms"], "ACTUAL_BULK_RESOURCE_BINDING")
-        if cell["cell"] == "M4":
-            need(bind["m4_preparation_shared_rayon_pool_width"] == 4, "ACTUAL_M4_SHARED_POOL")
+        if cell["cell"] in ("M4", CAPACITY_CELL):
+            need(bind["m4_preparation_shared_rayon_pool_width"] == preparation_workers, "ACTUAL_M4_SHARED_POOL")
+            if resources is not None:
+                need(bind.get("m4_preparation_resources") == resources, "ACTUAL_M4_RESOURCE_BINDING")
+        if cell.get("issuer_workers") == 12:
+            need(bind.get("release_profile") == RELEASE_PROFILE, "ACTUAL_M4_RELEASE_PROFILE")
     rows = trace["observations"]
     need(type(rows) is list and len(rows) == len(cell["actions"]), "TRACE_COMPLETE_DENOMINATOR")
     expected = sum(a["sample"] == "measured" for a in cell["actions"])
@@ -628,6 +803,50 @@ def population(rows, sample, planned):
 
 def blank_rows(cell):
     return [dict(index=i,sample=a["sample"],status="NOT_RUN",tx_id_hex=None) for i,a in enumerate(cell["actions"])]
+
+
+def sample_populations(cell, rows):
+    measured = population(rows,"measured",sum(a["sample"] == "measured" for a in cell["actions"]))
+    warmup = population(rows,"warmup",sum(a["sample"] == "warmup" for a in cell["actions"]))
+    return dict(control=measured,control_warmup=warmup) if cell["cell"] == CAPACITY_CELL else dict(measured=measured,warmup=warmup)
+
+
+def capacity_gate(trace):
+    """Finite real-control evidence reducer; no throughput claim from mocks."""
+    observation = trace.get("release_capacity_observation", {})
+    rows = trace.get("observations", [])
+    controls = rows[1:] if len(rows) == 65 else []
+    origin = observation.get("offer_started_ns")
+    valid_origin = type(origin) is int and origin >= 0
+    end = origin + 16000000000 if valid_origin else None
+    held_at = observation.get("held_at_ns")
+    held = (observation.get("held_count") == 64 and type(held_at) is int and valid_origin
+            and 0 <= held_at <= origin and observation.get("offer_count") == 64
+            and observation.get("arrival_interval_ms") == 250 and observation.get("offered_interval_ms") == 16000)
+    queues, cycles = [], []
+    admitted = len(controls) == 64 and valid_origin
+    for row in controls:
+        offsets = row.get("offsets_ns", {})
+        offered, start, finish = row.get("started_ns"), offsets.get("bounded_worker_admitted"), offsets.get("issuer_cycle_complete")
+        valid = all(type(v) is int for v in (offered,start,finish)) and offered <= start <= finish
+        if valid:
+            queues.append(start-offered); cycles.append(finish-start)
+        admitted = admitted and valid and origin <= offered < end and origin <= start < end
+    queue_max = max(queues) if len(queues) == 64 else None
+    cycle_total = sum(cycles) if len(cycles) == 64 else None
+    complete = len(rows) == 65 and all(type(row.get("index")) is int and row["index"] == index
+        and row.get("sample") == ("warmup" if index == 0 else "measured")
+        and timely(row) and row.get("dispatched") is True and row.get("admitted") is True
+        and row.get("authenticated_final") is True for index,row in enumerate(rows))
+    passed = (held and admitted and complete and queue_max is not None and queue_max <= 250000000
+              and cycle_total is not None and cycle_total <= 64*2500000000)
+    return dict(schema="cec-llwr-m4-release-capacity-gate-v1",status="PASS" if passed else "FAIL",
+        planned_controls=64,completed_controls=sum(timely(row) for row in controls),
+        maximum_queue_wait_ns=queue_max,issuer_cycle_count=len(cycles),issuer_cycle_total_ns=cycle_total,
+        mean_issuer_cycle_ns=cycle_total//64 if cycle_total is not None else None,
+        all_held_before_offer=bool(held),all_admitted_in_offer_window=bool(admitted),timely_complete=complete,
+        queue_bound_ns=250000000,mean_cycle_bound_ns=2500000000,
+        scope="64_finite_prepared_controls; occupancy_not_CPU; not_1000_acceptance")
 
 
 def partial_rows(cell, directory):
@@ -692,9 +911,8 @@ def retain_unfinished(result, output):
         path = directory / "private-observations.json"
         if not path.exists(): atomic(path,rows)
         result["cells"].append(dict(id=cell["id"],status="UNKNOWN" if started else "NOT_RUN",
-            included_in_healthy=cell["cell"] not in ("PILOT", "READINESS"),
-            measured=population(rows,"measured",sum(a["sample"] == "measured" for a in cell["actions"])),
-            warmup=population(rows,"warmup",sum(a["sample"] == "warmup" for a in cell["actions"]))))
+            included_in_healthy=cell["cell"] not in ("PILOT", "READINESS", CAPACITY_CELL),
+            **sample_populations(cell,rows)))
 
 
 def monetary_census(value, observed, verified, native_ids, generated):
@@ -705,7 +923,7 @@ def monetary_census(value, observed, verified, native_ids, generated):
     for cell, rows in observed:
         need(len(rows) == len(cell["actions"]), "CENSUS_ALL_PLANNED_ACTIONS")
         for row in rows:
-            sample = "pilot" if cell["cell"] == "PILOT" else "readiness" if cell["cell"] == "READINESS" and row["sample"] == "measured" else row["sample"]
+            sample = "release_control" if cell["cell"] == CAPACITY_CELL else "pilot" if cell["cell"] == "PILOT" else "readiness" if cell["cell"] == "READINESS" and row["sample"] == "measured" else row["sample"]
             planned_partitions[sample] += 1
             tx = row.get("tx_id_hex")
             included = tx is not None and tx in native_ids
@@ -721,17 +939,24 @@ def monetary_census(value, observed, verified, native_ids, generated):
             actions.append(dict(cell=cell["id"],sample=sample,tx_id_hex=tx,terminal=row["status"],timely=timely(row),native_height=native_ids.get(tx)))
     modern = healthy_profile(value)
     expected_partitions = dict(measured=1122,warmup=6,readiness=10) if modern else dict(measured=1122,warmup=5,pilot=2)
+    release = declared_release_profile(value)
+    if release:
+        expected_partitions["release_control"] = 65
     need(planned_partitions == expected_partitions, "CENSUS_DECLARED_FULL_DENOMINATORS")
     need(set(native_ids) <= set(known), "UNACCOUNTED_NATIVE_EFFECT")
     effects = len(native_ids)
     state = verified["verified"]
     slots = int(generated["tree_size"]) + 2*effects
-    funded = 113524 if modern else 112514
+    declared = shape(value)
+    funded = declared["funded_atomic"]
+    if release:
+        need(int(generated["tree_size"]) == sum(len(w["allocations_atomic"]) for w in declared["network_plan"]["wallets"]),
+             "RELEASE_CONTROL_ACTUAL_GENESIS_NOTES")
     need(value["funded_atomic"] == int(generated["issued_atomic"]) == int(state["issued_atomic"]) == funded
          and int(state["burned_atomic"]) == effects and int(state["spent_count"]) == slots
          and int(state["tree_size"]) == slots, "ACTUAL_LEDGER_FEE_SUPPLY_CONSERVATION")
     return dict(status="PASS",scope="ALL_ACTUAL_EFFECTS_AT_CAPTURED_NINE_SIGNED_HEADS",
-        expected_full_effects=1138 if modern else 1129,unique_effects=effects,partitions={key:partitions[key] for key in expected_partitions},
+        expected_full_effects=declared["expected_full_effects"],unique_effects=effects,partitions={key:partitions[key] for key in expected_partitions},
         planned_partitions=dict(planned_partitions),known_producer_ids=len(known),unknown_monetary_outcomes=unknown,
         issued_atomic=str(funded),burned_atomic=str(effects),conserved_unburned_atomic=str(funded-effects),
         spent_count=slots,tree_size=slots,genesis_slot_count=int(generated["tree_size"]),ordinary_added_slots=2*effects,
@@ -1114,7 +1339,7 @@ def inner(args):
         return seconds
     population_failed = False
     try:
-        result["timer_readbacks"] = nsr.check_timers(run,b.RESOURCES)
+        result["timer_readbacks"] = nsr.check_timers(run,expected_manifest_resources(value))
         run.start()
         for cell in cells():
             status = run.status();need(status["ready"],"NATIVE_NETWORK_NOT_READY")
@@ -1183,7 +1408,8 @@ def inner(args):
             result["status"] = "FAIL";result["failure_code"] = "PARTIAL_POPULATION_EVIDENCE_REFUSED"
         nsr.write(output / "result.json",result,replace=True)
         try:
-            atomic(output / "raw-evidence-sha256.json",k.raw_evidence_hashes(output))
+            atomic(output / "raw-evidence-sha256.json",k.raw_evidence_hashes(
+                output, maximum_files=shape(value)["evidence_budgets"]["raw_files"]))
             result["raw_evidence_index_sha256"] = digest(output / "raw-evidence-sha256.json")
         except BaseException:
             result["status"] = "FAIL";result["failure_code"] = "RAW_EVIDENCE_HASH_FAILED"
@@ -1308,6 +1534,12 @@ def profile_controller(value, run, store, auxiliary, args, S):
         readiness_payments=10,warmups=6,pilot_payments=0,measurement_profile=HEALTHY_PROFILE,
         attempt_id=value["attempt_id"],plan_sha256=digest(args.plan),manifest_sha256=run.manifest_hash,
         cells=[],cleanup="PENDING",commands=[],absolute_deadline_monotonic=end)
+    release = declared_release_profile(value)
+    if release:
+        result.update(m4_release_profile=release,resource_policy=value["resource_policy"],
+                      m4_preparation_resources=value["m4_preparation_resources"],initializer_proof_threads=value["initializer_proof_threads"],
+                      release_control_actions=65,release_resource_scope=value["release_resource_scope"])
+    capacity_passed = release is None
     atomic(run.path / "LLWR-B1-HEALTHY-PHASE.json",dict(attempt_id=value["attempt_id"],plan_sha256=digest(args.plan),phase="MEASUREMENT_STARTED"))
     atomic(output / "result.json",result)
     images = output / "bin"
@@ -1330,17 +1562,18 @@ def profile_controller(value, run, store, auxiliary, args, S):
         arm(min(origin+450,workload_end))
         owner = S.Owner()
         sampler.start()
-        result["timer_readbacks"] = load("scripts/cec-nsr.py","llwr_profile_timers").check_timers(run,b.RESOURCES)
+        result["timer_readbacks"] = load("scripts/cec-nsr.py","llwr_profile_timers").check_timers(run,expected_manifest_resources(value))
         run.start()
         result["native_started"] = True
         result["startup_elapsed_ns"] = int((time.monotonic()-origin)*1e9)
         for original_cell in cells(value):
             arm(workload_end)
             cell = original_cell
+            need(cell["cell"] != "M4" or capacity_passed, "M4_CAPACITY_GATE_REQUIRED_BEFORE_PREPARATION")
             directory = output / cell["id"]
             plans = directory / "plans"
             reference = plans / "reference-plan.json"
-            concurrent = plans / "concurrent-plan.json" if cell["cell"] in ("READINESS","M3","M4") else None
+            concurrent = plans / "concurrent-plan.json" if cell["cell"] in ("READINESS","M3","M4",CAPACITY_CELL) else None
             if cell["cell"] == "M3":
                 cell,concurrent,selection = select_m3_profile(value,cell,output / "READINESS/plans/trace/trace.json",concurrent,plans)
                 result["m3_phase_selection"] = selection
@@ -1354,10 +1587,13 @@ def profile_controller(value, run, store, auxiliary, args, S):
             argv = [str(executable),"--cell",cell["cell"],"--plan",str(reference),"--socket-root",str(socket_root)]
             if concurrent is not None:
                 argv += ["--concurrent-plan",str(concurrent)]
-            seconds = ((deadlines["preparation_seconds"] if cell["cell"] == "M4" else 7200)
+            seconds = ((deadlines["capacity_preparation_seconds"] if cell["cell"] == CAPACITY_CELL else
+                        deadlines["preparation_seconds"] if cell["cell"] == "M4" else 7200)
                        +300+cell.get("offered_interval_ms",0)/1000+600+120 if concurrent else
                        cell.get("serial_completion_seconds",len(cell["actions"])*300)+600+120)
             driver_end = min(time.monotonic()+seconds,workload_end-35)
+            if cell["cell"] == CAPACITY_CELL:
+                driver_end = min(driver_end,time.monotonic()+deadlines["capacity_phase_seconds"])
             code = isolated_command(S,argv,logs,"driver",driver_end,workload_end,result["commands"],allow_failure=True)
             trace_path = plans / "trace/trace.json"
             trace = read(trace_path,128*1024**2)
@@ -1365,8 +1601,8 @@ def profile_controller(value, run, store, auxiliary, args, S):
             atomic(directory / "private-observations.json",rows)
             measured = sum(a["sample"] == "measured" for a in cell["actions"])
             summary = dict(id=cell["id"],status="PASS" if code == 0 and trace["status"] == "PASS" else "FAIL",
-                measured=population(rows,"measured",measured),warmup=population(rows,"warmup",len(cell["actions"])-measured),
-                included_in_healthy=cell["cell"] != "READINESS",driver_exit_code=code,trace_sha256=digest(trace_path),
+                **sample_populations(cell,rows),
+                included_in_healthy=cell["cell"] not in ("READINESS",CAPACITY_CELL),driver_exit_code=code,trace_sha256=digest(trace_path),
                 fixed_offer_ms=cell.get("offered_interval_ms"),fixed_drain_limit_seconds=600,
                 starting_heights=[n["health"]["height"] for n in status["nodes"]],
                 ending_heights=[n["health"]["height"] for n in run.status()["nodes"]])
@@ -1376,6 +1612,13 @@ def profile_controller(value, run, store, auxiliary, args, S):
             atomic(output / "result.json",result,replace=True)
             failed |= summary["status"] != "PASS"
             need(cell["cell"] != "READINESS" or summary["status"] == "PASS", "READINESS_NOT_COMPLETE")
+            if cell["cell"] == CAPACITY_CELL:
+                gate = capacity_gate(trace)
+                result["m4_capacity_gate"] = gate
+                atomic(output / "m4-capacity-gate.json",dict(gate=gate,control_trace_sha256=digest(trace_path)))
+                need(trace.get("release_capacity_gate") == gate and gate["status"] == "PASS"
+                     and summary["status"] == "PASS", "M4_PREPARED_RELEASE_CAPACITY_REFUSED")
+                capacity_passed = True
             need(trace.get("run_error") is None, "PRODUCER_INFRASTRUCTURE_FAILURE")
     except BaseException as error:
         result["status"] = "FAIL"
@@ -1393,7 +1636,7 @@ def profile_controller(value, run, store, auxiliary, args, S):
         arm(census_end)
         result["monetary_census"] = census_files(value,verified,live=live)
         result["signed_replay"] = {key:verified[key] for key in ("status","validators","height")}
-        result["status"] = "PASS" if "failure_code" not in result and not failed and all(r["status"] == "PASS" for r in result["cells"]) and result["monetary_census"]["unique_effects"] == 1138 else "FAIL"
+        result["status"] = "PASS" if "failure_code" not in result and not failed and all(r["status"] == "PASS" for r in result["cells"]) and result["monetary_census"]["unique_effects"] == shape(value)["expected_full_effects"] else "FAIL"
     except BaseException as error:
         result["status"] = "FAIL"
         result["census_status"] = "NOT_COMPLETED"
@@ -1439,7 +1682,8 @@ def profile_controller(value, run, store, auxiliary, args, S):
             arm(end)
             retain_unfinished(result,output)
             atomic(output / "result.json",result,replace=True)
-            atomic(output / "raw-evidence-sha256.json",k.raw_evidence_hashes(output))
+            atomic(output / "raw-evidence-sha256.json",k.raw_evidence_hashes(
+                output, maximum_files=shape(value)["evidence_budgets"]["raw_files"]))
             result["raw_evidence_index_sha256"] = digest(output / "raw-evidence-sha256.json")
             atomic(output / "result.json",result,replace=True)
             atomic(output / "aggregate.json",export_result(result))
@@ -1456,7 +1700,7 @@ def export_result(result):
     for row in result["cells"]:
         safe = {key:row[key] for key in ("id","status","included_in_healthy")}
         if "late_and_offer_events" in row: safe["late_and_offer_events"] = row["late_and_offer_events"]
-        for sample in ("measured","warmup"):
+        for sample in (("control","control_warmup") if row["id"] == CAPACITY_CELL else ("measured","warmup")):
             p = row[sample]
             safe[sample] = {key:p[key] for key in ("planned","terminal_partition","lifecycle_counts_overlap","lifecycle",
                 "timely_spendable","late_spendable","timely_elapsed_ns","stage_intervals","unavailable_work_counters","unavailable_work_reason")}
@@ -1479,6 +1723,10 @@ def export_result(result):
             output["m3_phase_selection"] = {key:selection[key] for key in ("policy","admission_to_spendability_samples",
                 "maximum_service_ns","arrival_interval_ms","offered_interval_ms","action_seconds","drain_seconds",
                 "amended","comparison","clock_scope")}
+        if result.get("m4_release_profile"):
+            output.update(m4_release_profile=result["m4_release_profile"],release_control_actions=65,
+                          release_resource_scope=result["release_resource_scope"])
+            if "m4_capacity_gate" in result: output["m4_capacity_gate"] = result["m4_capacity_gate"]
     if "failure_code" in result: output["failure_code"] = result["failure_code"] if SAFE.fullmatch(result["failure_code"]) else "SAFE_UNCLASSIFIED_FAILURE"
     return output
 
@@ -1586,6 +1834,12 @@ def main():
     for name in ("runtime-build","auxiliary-build","attempt-id"):
         item.add_argument("--"+name,required=True)
     item.add_argument("--measurement-profile",choices=(HEALTHY_PROFILE,))
+    item.add_argument("--resource-config",type=Path,help="Resolve this resource policy once for a new healthy declaration")
+    item.add_argument("--initializer-proof-threads",type=int,help="Lower new healthy initializer width within the policy ceiling")
+    item.add_argument("--m4-preparation-cpu-threads",type=int,
+        help="Lower new healthy M4 CPU planning budget within the policy ceiling; legacy plans retain four workers")
+    item.add_argument("--m4-release-profile",action="store_true",
+        help="Explicit prospective M4 issuer12 profile with separately funded64 prepared controls and one control warmup")
     item.add_argument("--authorization-grant",type=Path)
     item.add_argument("--allowance-reference",type=Path)
     for command in ("preflight","prepare","execute","_inner"):

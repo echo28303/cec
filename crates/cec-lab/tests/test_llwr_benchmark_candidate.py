@@ -24,16 +24,95 @@ c = importlib.util.module_from_spec(spec)
 loader.exec_module(c)
 
 
+def policy_fixture(available=32, ceiling=32):
+    configured=dict(c.rp.BUILTIN, max_cpu_threads=ceiling, cargo_jobs=ceiling,
+                    initializer_proof_threads=ceiling, llwr_preparation_cpu_threads=ceiling)
+    effective=min(available,ceiling)
+    return dict(schema="cec-resource-policy-v1",config_path="/public/component/resource-policy.json",
+        config_sha256="3"*64,source="config",configured=configured,
+        cpu_detection=dict(affinity=list(range(available)),affinity_count=available,available_cpu_threads=available,
+            quota_cpu_threads=None,cgroups=[dict(path="/public/component/cgroup",cpu_max=None,root_unconstrained=True)]),
+        effective_cpu_threads=effective,ceilings={key:min(configured[key],effective) for key in c.rp.THREAD_KEYS})
+
+
+def future_fixture(requested=32, available=32):
+    policy=policy_fixture(available)
+    return dict(measurement_profile=c.HEALTHY_PROFILE,resource_policy=policy,
+        initializer_proof_threads=policy["ceilings"]["initializer_proof_threads"],
+        m4_preparation_resources=c.m4_resources(requested,policy["effective_cpu_threads"]))
+
+
 class CandidateTests(unittest.TestCase):
+    def test_future_m4_budget_is_cpu_aware_and_preserves_legacy_four_workers(self):
+        for available, requested, workers, subset in ((32,32,10,20),(16,16,4,8),(8,8,2,8),(32,14,4,8),(5,5,1,8)):
+            resources = c.m4_resources(requested, available)
+            self.assertEqual(resources["preparation_workers"],workers)
+            self.assertEqual(resources["shared_proof_threads"],workers)
+            self.assertEqual(resources["representative_subset"],subset)
+            value=future_fixture(requested,available)
+            shaped=c.shape(value)
+            cell=c.cells(value)[-1]
+            concurrent=c.concurrent_plan(cell,Path('/private/reference.json'),value)
+            self.assertEqual(concurrent["preparation_resources"],resources)
+            self.assertEqual(concurrent["preparation_workers"],workers)
+            self.assertEqual((concurrent["arrival_interval_ms"],concurrent["offered_interval_ms"],concurrent["drain_seconds"]),(250,250000,600))
+            self.assertEqual(shaped["workers"]["preparation"],workers)
+            for key in resources:
+                changed=copy.deepcopy(value)
+                changed["m4_preparation_resources"][key]=None
+                with self.assertRaises(c.Refused): c.shape(changed)
+        self.assertEqual(c.m4_resources(32,16)["cpu_budget"],16)
+        for requested,available in ((3,32),(33,32),(True,32),(32,4),(32,3),(32,0)):
+            with self.assertRaises(c.Refused): c.m4_resources(requested,available)
+        legacy=dict(measurement_profile=c.HEALTHY_PROFILE)
+        old=c.concurrent_plan(c.cells(legacy)[-1],Path('/private/reference.json'),legacy)
+        self.assertEqual(old["preparation_workers"],4)
+        self.assertNotIn("preparation_resources",old)
+
+    def test_stored_resource_policy_binds_selection_without_config_reread(self):
+        value=future_fixture()
+        with patch.object(c.rp,"load_policy",side_effect=AssertionError("CONFIG_REREAD")), \
+                patch.object(c.rp,"detect_cpu_limits",side_effect=AssertionError("CPU_REREAD")):
+            shaped=c.shape(value)
+            self.assertEqual(shaped["network_plan"]["local"]["initializer_proof_threads"],32)
+            self.assertEqual(shaped["resource_policy"],value["resource_policy"])
+            for key in ("effective_cpu_threads","ceilings","config_sha256"):
+                changed=copy.deepcopy(value);changed["resource_policy"][key]=None
+                with self.assertRaises(c.Refused): c.shape(changed)
+            for width in (True,0,33):
+                changed=copy.deepcopy(value);changed["initializer_proof_threads"]=width
+                with self.assertRaises(c.Refused): c.shape(changed)
+            changed=copy.deepcopy(value);changed.pop("resource_policy")
+            with self.assertRaises(c.Refused): c.shape(changed)
+        limited=policy_fixture(32,16)
+        with patch.object(c.rp,"load_policy",return_value=limited):
+            self.assertEqual(c.rp.select_threads(limited,"initializer_proof_threads"),16)
+            with self.assertRaises(c.rp.ResourcePolicyError): c.rp.select_threads(limited,"llwr_preparation_cpu_threads",32)
+        legacy=c.shape(c.HEALTHY_PROFILE)
+        self.assertEqual(legacy["network_plan"]["local"]["initializer_proof_threads"],8)
+        self.assertNotIn("resource_policy",legacy)
+
     def test_modern_declaration_reports_actual_whole_and_prospective_m3(self):
-        with tempfile.TemporaryDirectory(prefix="hm-",dir=ROOT/".local") as directory:
-            base=Path(directory);base.chmod(0o700)
+        # A short component checkout keeps the actual Unix socket and ignored
+        # path guards meaningful in long worktree paths. Source qualification
+        # is a separate test; this declaration checks metadata only.
+        with tempfile.TemporaryDirectory(prefix="hm-") as directory:
+            component_root=Path(directory);component_root.chmod(0o700)
+            base=component_root/".local";base.mkdir(mode=0o700)
+            fixture=component_root/"crates/cec-lab/examples/llwr_descriptor_preflight.rs"
+            fixture.parent.mkdir(parents=True,mode=0o700)
+            fixture.write_bytes((ROOT/"crates/cec-lab/examples/llwr_descriptor_preflight.rs").read_bytes())
             authorization=base/"authorization.json";c.atomic(authorization,{"scope":"DECLARATION_METADATA_COMPONENT_ONLY"})
             reference=base/"reference.json";c.atomic(reference,{"scope":"DECLARATION_METADATA_COMPONENT_ONLY"})
             args=SimpleNamespace(run_dir=base/"run",output_dir=base/"run/evidence/llwr-runtime-healthy",socket_root=base/"s",
                 attempt_id="B1-N9-04",runtime_build="1"*64,auxiliary_build="2"*64,measurement_profile=c.HEALTHY_PROFILE,
                 authorization_grant=authorization,allowance_reference=reference)
-            value=c.declaration(args)
+            with patch.object(c.rp,'load_policy',return_value=policy_fixture()), patch.object(c,'ROOT',component_root), \
+                    patch.object(c,'source_binding',return_value={"scope":"DECLARATION_METADATA_COMPONENT_ONLY"}):
+                value=c.declaration(args)
+            self.assertEqual(value["m4_preparation_resources"]["requested_cpu_threads"],32)
+            self.assertEqual(value["workers"]["preparation"],10)
+            self.assertEqual(value["network_plan"]["local"]["initializer_proof_threads"],32)
             self.assertEqual(value["deadlines"]["whole_seconds"],28800)
             self.assertIn("Whole 28800-second cap",value["limitations"][0])
             self.assertIn("M3 pacing is selected prospectively",value["limitations"][0])
@@ -221,6 +300,17 @@ class CandidateTests(unittest.TestCase):
                 result=subprocess.run(argv,stdin=subprocess.DEVNULL,capture_output=True,timeout=30)
                 self.assertEqual(result.returncode,0,(cell["cell"],result.stderr.decode()))
                 self.assertIn(b"LLWR_RUNTIME_HEALTHY_PLAN_VALIDATED_NO_EXECUTION",result.stdout)
+            available=c.effective_cpu_count()
+            if available >= 5:
+                for requested in (5,32):
+                    future=future_fixture(min(requested,available),available)
+                    m4=c.cells(future)[-1]
+                    plans=output/"M4/plans"
+                    path=plans/f"concurrent-plan.future-{requested}.json"
+                    c.atomic(path,c.concurrent_plan(m4,plans/"reference-plan.json",future))
+                    result=subprocess.run([actor,"--validate-plan","--cell","M4","--plan",str(plans/"reference-plan.json"),
+                        "--socket-root",str(base/"socket"),"--concurrent-plan",str(path)],stdin=subprocess.DEVNULL,capture_output=True,timeout=30)
+                    self.assertEqual(result.returncode,0,result.stderr.decode())
             m3=next(row for row in c.cells(value) if row["cell"] == "M3")
             selected=dict(m3,arrival_interval_ms=7500,offered_interval_ms=750000)
             plans=output/"M3/plans"

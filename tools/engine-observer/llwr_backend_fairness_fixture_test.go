@@ -1,9 +1,12 @@
 package main
 
-// Genesis-wrapper DATA construction, not native/CEC/wallet qualification. No
-// signing keys, validator initializer, network client, or block creation.
+// Fresh genesis DATA and optional two-height signed empty-prefix construction.
+// Fresh native seeds enter only bounded stdin RAM and are cleared on return;
+// no persisted seeds, validator initializer or network client. Rust independently
+// verifies native signatures and genuine CEC replay before protected selection.
 import (
 	"bytes"
+	stded25519 "crypto/ed25519"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
@@ -23,12 +26,13 @@ import (
 var llwrFairnessBuilderSource []byte
 
 type llwrFairnessRequest struct {
-	Schema       string          `json:"schema"`
-	Output       string          `json:"output"`
-	ChainID      string          `json:"chain_id"`
-	AppHash      string          `json:"app_hash_hex"`
-	AppState     json.RawMessage `json:"app_state"`
-	NativePublic []string        `json:"native_public_keys_hex"`
+	Schema          string            `json:"schema"`
+	Output          string            `json:"output"`
+	ChainID         string            `json:"chain_id"`
+	AppHash         string            `json:"app_hash_hex"`
+	AppState        json.RawMessage   `json:"app_state"`
+	NativePublic    []string          `json:"native_public_keys_hex"`
+	EmptyPrefixRows []llwrScheduleRow `json:"empty_prefix_rows,omitempty"`
 }
 type llwrFairnessApp struct {
 	Schema     string `json:"schema_version"`
@@ -148,6 +152,116 @@ func llwrFairnessWrap(raw []byte, requestPath string) ([]byte, string, error) {
 	}
 	return output, r.Output, nil
 }
+
+func llwrFairnessClearKeys(keys map[string]ed25519.PrivKey) {
+	for address, key := range keys {
+		for i := range key {
+			key[i] = 0
+		}
+		delete(keys, address)
+	}
+}
+func llwrFairnessNativeKeys(seeds []byte, public []string) (map[string]ed25519.PrivKey, error) {
+	keys := make(map[string]ed25519.PrivKey, 4)
+	ok := false
+	defer func() {
+		if !ok {
+			llwrFairnessClearKeys(keys)
+		}
+	}()
+	if len(seeds) != 128 || len(public) != 4 {
+		return nil, errors.New("T12_RAM_SIGNER_BOUND")
+	}
+	for i, expected := range public {
+		key := ed25519.PrivKey(stded25519.NewKeyFromSeed(seeds[i*32 : (i+1)*32]))
+		address := string(key.PubKey().Address())
+		if _, exists := keys[address]; exists {
+			for j := range key {
+				key[j] = 0
+			}
+			return nil, errors.New("T12_RAM_SIGNER_DUPLICATE")
+		}
+		keys[address] = key
+		if hex.EncodeToString(key.PubKey().Bytes()) != expected {
+			return nil, errors.New("T12_RAM_SIGNER_PUBLIC_BINDING")
+		}
+	}
+	ok = true
+	return keys, nil
+}
+func llwrFairnessAdvance(raw, genesisRaw []byte, requestPath string) error {
+	var request llwrFairnessRequest
+	if llwrDecode(raw, &request) != nil {
+		return errors.New("T12_EMPTY_PREFIX_REQUEST")
+	}
+	if len(request.EmptyPrefixRows) == 0 {
+		return nil
+	}
+	if len(request.EmptyPrefixRows) != 2 {
+		return errors.New("T12_EMPTY_PREFIX_BOUND")
+	}
+	genesis, roster, err := loadGenesis(genesisRaw)
+	if err != nil || len(roster.Validators) != 4 {
+		return errors.New("T12_EMPTY_PREFIX_GENESIS")
+	}
+	previous := hex.EncodeToString(genesis.AppHash)
+	for i, row := range request.EmptyPrefixRows {
+		if row.Schema != "cec-llwr-signed-schedule-row-v1" || row.Height != int64(i+1) || len(row.EntriesHex) != 0 || row.HeaderAppHashHex != previous {
+			return errors.New("T12_EMPTY_PREFIX_SHAPE")
+		}
+		if _, err := llwrHash(row.PostAppHashHex); err != nil {
+			return errors.New("T12_EMPTY_PREFIX_HASH")
+		}
+		previous = row.PostAppHashHex
+	}
+	// Exact finite seed frame. Rust closes the private pipe immediately after128
+	// bytes. Seeds and expanded keys are never persisted or sent to diagnostics.
+	seeds, err := io.ReadAll(io.LimitReader(os.Stdin, 129))
+	defer func() {
+		for i := range seeds {
+			seeds[i] = 0
+		}
+	}()
+	if err != nil || len(seeds) != 128 {
+		return errors.New("T12_RAM_SIGNER_BOUND")
+	}
+	keys, err := llwrFairnessNativeKeys(seeds, request.NativePublic)
+	if err != nil {
+		return err
+	}
+	defer llwrFairnessClearKeys(keys)
+	directory := filepath.Join(filepath.Dir(requestPath), "blocks")
+	if llwrCanonical(directory, false) != nil {
+		return errors.New("T12_EMPTY_PREFIX_PATH")
+	}
+	info, err := os.Lstat(directory)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		return errors.New("T12_EMPTY_PREFIX_DIRECTORY")
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || owner.Uid != uint32(os.Getuid()) {
+		return errors.New("T12_EMPTY_PREFIX_OWNER")
+	}
+	manifest, err := llwrBuildBlocks(genesis, roster, keys, request.EmptyPrefixRows, directory)
+	if err != nil {
+		return errors.New("T12_EMPTY_PREFIX_SIGNED_BUILD")
+	}
+	encoded, err := json.Marshal(manifest)
+	if err != nil || llwrWrite(filepath.Join(filepath.Dir(requestPath), "empty-prefix-manifest.json"), encoded) != nil {
+		return errors.New("T12_EMPTY_PREFIX_MANIFEST")
+	}
+	file, err := os.Open(directory)
+	if err != nil {
+		return errors.New("T12_EMPTY_PREFIX_DIRECTORY")
+	}
+	err = file.Sync()
+	closeErr := file.Close()
+	if err != nil || closeErr != nil {
+		return errors.New("T12_EMPTY_PREFIX_DIRECTORY_SYNC")
+	}
+	return nil
+}
+
 func TestLLWRBackendFairnessGenesisWrapper(t *testing.T) {
 	path := os.Getenv("CEC_LLWR_BACKEND_FAIRNESS_WRAPPER_REQUEST")
 	if path == "" {
@@ -169,6 +283,9 @@ func TestLLWRBackendFairnessGenesisWrapper(t *testing.T) {
 	}
 	if llwrWrite(target, output) != nil {
 		t.Fatal("T12_WRAPPER_PUBLICATION")
+	}
+	if llwrFairnessAdvance(raw, output, path) != nil {
+		t.Fatal("T12_EMPTY_PREFIX_FAILED")
 	}
 	directory, err := os.Open(filepath.Dir(target))
 	if err != nil {
@@ -199,5 +316,46 @@ func TestLLWRBackendFairnessWrapperRejectsWrongRoleAndExtraData(t *testing.T) {
 	}
 	if _, err := llwrHash(hex.EncodeToString([]byte{1})); err == nil {
 		t.Fatal("T12_WRAPPER_SHORT_HASH_ACCEPTED")
+	}
+}
+
+func TestLLWRBackendFairnessRAMSignerBoundsAndPublicBinding(t *testing.T) {
+	seeds := make([]byte, 128)
+	defer func() {
+		for i := range seeds {
+			seeds[i] = 0
+		}
+	}()
+	public := make([]string, 4)
+	for i := 0; i < 4; i++ {
+		for j := 0; j < 32; j++ {
+			seeds[i*32+j] = byte(i + 1)
+		}
+		key := stded25519.NewKeyFromSeed(seeds[i*32 : (i+1)*32])
+		public[i] = hex.EncodeToString(key[32:])
+		for j := range key {
+			key[j] = 0
+		}
+	}
+	keys, err := llwrFairnessNativeKeys(seeds, public)
+	if err != nil || len(keys) != 4 {
+		t.Fatal("T12_RAM_SIGNER_POSITIVE")
+	}
+	llwrFairnessClearKeys(keys)
+	if len(keys) != 0 {
+		t.Fatal("T12_RAM_SIGNER_CLEAR")
+	}
+	for _, bad := range [][]byte{seeds[:127], append(append([]byte{}, seeds...), 0)} {
+		if _, err := llwrFairnessNativeKeys(bad, public); err == nil {
+			t.Fatal("T12_RAM_SIGNER_BAD_BOUND_ACCEPTED")
+		}
+	}
+	wrong := append([]string{}, public...)
+	wrong[0] = public[1]
+	if _, err := llwrFairnessNativeKeys(seeds, wrong); err == nil {
+		t.Fatal("T12_RAM_SIGNER_WRONG_PUBLIC_ACCEPTED")
+	}
+	if _, err := llwrFairnessNativeKeys(seeds, public[:3]); err == nil {
+		t.Fatal("T12_RAM_SIGNER_SHORT_ROSTER_ACCEPTED")
 	}
 }

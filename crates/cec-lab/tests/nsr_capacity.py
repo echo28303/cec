@@ -126,10 +126,10 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(lab.initializer_proof_threads(self.plan), 8)
         self.plan["local"].pop("initializer_proof_threads")
         self.assertEqual(lab.initializer_proof_threads(self.plan), 8)
-        for value in (1, 2, 4, 8):
+        for value in (1, 2, 4, 8, 16, 32):
             self.plan["local"]["initializer_proof_threads"] = value
             self.assertEqual(lab.capacity_report(self.plan)["initialization_thread_opportunity"], value)
-        for value in (True, False, 0, -1, 9, 1.0, "8", None, 1 << 64):
+        for value in (True, False, 0, -1, 33, 1.0, "8", None, 1 << 64):
             self.plan["local"]["initializer_proof_threads"] = value
             with self.subTest(value=value), self.assertRaisesRegex(
                     lab.LabError, "INITIALIZER_PROOF_THREADS_BOUND"):
@@ -157,6 +157,10 @@ class CapacityTests(unittest.TestCase):
                 self.assertEqual(invocation.kwargs["timeout"], 900)
                 self.assertEqual(invocation.kwargs["env"]["RAYON_NUM_THREADS"], "8")
                 self.assertEqual(result["configured_environment"], dict(RAYON_NUM_THREADS="8", GOMAXPROCS="8"))
+                self.plan["local"]["initializer_proof_threads"] = 32
+                wider = lab.generation_command("synthetic-generator", request, Path(temporary) / "generator-wide.log", self.plan)
+                self.assertEqual(run.call_args.kwargs["env"]["RAYON_NUM_THREADS"], "32")
+                self.assertEqual(wider["configured_environment"], dict(RAYON_NUM_THREADS="32", GOMAXPROCS="32"))
                 runtime = lab.command(["synthetic-generator", "__validate"], Path(temporary) / "runtime.log", 120)
                 self.assertEqual(runtime["configured_environment"], dict(RAYON_NUM_THREADS="2", GOMAXPROCS="2"))
                 self.assertEqual(self.plan["local"]["proof_workers"], 2)

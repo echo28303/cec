@@ -41,9 +41,12 @@ struct Fixture {
 }
 impl Fixture {
     fn fresh(root: &Path, plan: &Plan) -> Self {
+        Self::fresh_with_prefix(root, plan, false)
+    }
+    fn fresh_with_prefix(root: &Path, plan: &Plan, advancing: bool) -> Self {
         check(root.is_absolute(), "T12_ABSOLUTE_ROOT");
         private_dir(root);
-        let (descriptor_bytes, native_public) = fresh_descriptor();
+        let (descriptor_bytes, native_public, native_seeds) = fresh_descriptor();
         let descriptor = must(
             cec_ledger::NetworkDescriptor::parse(&descriptor_bytes),
             "T12_DESCRIPTOR",
@@ -89,6 +92,34 @@ impl Fixture {
             genesis_bundles: generated.bundles,
             config_hash: ledger.context().config,
         };
+        let cache = root.join("blocks");
+        let pages = root.join("public-pages");
+        private_dir(&cache);
+        private_dir(&pages);
+        let mut prefix_rows = Vec::new();
+        if advancing {
+            let mut reference = ledger.clone();
+            for height in 1..=2 {
+                let previous = reference.state_hash();
+                let prepared = must(
+                    reference.prepare(&crypto, height, &[]),
+                    "T12_EMPTY_PREFIX_PREPARE",
+                );
+                must(reference.activate(&prepared), "T12_EMPTY_PREFIX_ACTIVATE");
+                prefix_rows.push(serde_json::json!({
+                    "schema":"cec-llwr-signed-schedule-row-v1", "height":height,
+                    "header_app_hash_hex":hex::encode(previous),
+                    "post_app_hash_hex":hex::encode(reference.state_hash()),
+                    "entries_hex":[]}));
+            }
+            check(
+                reference.issued() == 202
+                    && reference.burned() == 0
+                    && reference.tree_size() == 2
+                    && reference.applied().is_empty(),
+                "T12_EMPTY_PREFIX_NO_MONETARY_EFFECTS",
+            );
+        }
         let request = root.join("wrapper-request.json");
         let engine = root.join("engine-genesis.json");
         let app = must(wrapper.encode(), "T12_WRAPPER_DATA_CODEC");
@@ -97,16 +128,18 @@ impl Fixture {
                 &serde_json::json!({"schema":"cec-llwr-backend-fairness-wrapper-v1",
             "output":engine,"chain_id":ledger.chain_id(),"app_hash_hex":hex::encode(ledger.state_hash()),
             "app_state":must(serde_json::from_slice::<serde_json::Value>(&app),"T12_APP_STATE_CODEC"),
-            "native_public_keys_hex":native_public}),
+            "native_public_keys_hex":native_public,"empty_prefix_rows":prefix_rows}),
             ),
             "T12_WRAPPER_REQUEST_CODEC",
         );
         write600(&request, &raw);
-        run_wrapper(plan, &request, &sha(&raw), root);
-        let cache = root.join("blocks");
-        let pages = root.join("public-pages");
-        private_dir(&cache);
-        private_dir(&pages);
+        run_wrapper(
+            plan,
+            &request,
+            &sha(&raw),
+            root,
+            advancing.then_some(native_seeds.as_slice()),
+        );
         // Template supplies only pinned public profile/helper inputs. All private
         // and public repository locations and genesis/context pins are replaced
         // prospectively for this NEW fixture before real bootstrap.
@@ -884,6 +917,179 @@ fn genuine_production_backend_discovery_queue_and_reopen_fairness() {
     plan.verify();
 }
 
+#[test]
+#[ignore = "fresh genuine held proof and protected coherent scan; explicit pinned fixture plan required"]
+fn genuine_command_status_defers_during_scan_and_preserves_released_original() {
+    let plan = Plan::load();
+    plan.verify();
+    let fixture = Fixture::fresh_with_prefix(
+        &plan.fixture_root.join("command-status-active-scan"),
+        &plan,
+        true,
+    );
+    let local = [47; 16];
+    let mut backend = fixture.migrate();
+    let intent = prepare(&mut backend, &fixture.address, local);
+    let tx = publish_held(&mut backend);
+    let original = original_snapshot(&mut backend, tx);
+    drop(backend);
+    let mut backend = fixture.reopen();
+    let command = TypedRuntimeCommand::CommandStatus {
+        command_id: hex::encode(local),
+    };
+    let held = must(backend.commands(command.clone()), "T12_SCAN_REOPEN_STATUS");
+    check(
+        held.command_progress == Some(CommandProgress::ProvedHeld)
+            && held.transaction_id_hex == Some(hex::encode(tx)),
+        "T12_SCAN_REOPEN_HELD_ORIGINAL",
+    );
+    let released = must(
+        backend.commands(TypedRuntimeCommand::Release {
+            command_id: hex::encode(local),
+        }),
+        "T12_SCAN_RELEASE",
+    );
+    check(
+        released.command_progress == Some(CommandProgress::Released),
+        "T12_SCAN_RELEASE_DURABLE",
+    );
+    let retained_command = encoded(
+        &must(backend.row(&intent), "T12_SCAN_RETAINED_ROW")
+            .expect("T12_SCAN_RETAINED_ROW_PRESENT"),
+    );
+    let retained_policy = encoded(&backend.meta.policy);
+    let active = backend.meta.active;
+    // Advance the actual selected H0 with genuine signed empty H1/H2 blocks
+    // for this exact fresh genesis. Same-height completions are deliberately
+    // rejected by protected selection and never enter production Sync scans.
+    let target = 2;
+    check(backend.view.height() == 0, "T12_SCAN_SELECTED_GENESIS_ONLY");
+    let completed = must(
+        must(
+            backend
+                .wallet
+                .begin_runtime_suffix(&fixture.genesis, &fixture.pages()),
+            "T12_SCAN_AUTHENTICATED_BASIS",
+        )
+        .replay_with_cancel(
+            &fixture.genesis,
+            &fixture.pages(),
+            &fixture.config.native_observer,
+            &fixture.config.engine_genesis_file,
+            &fixture.config.history_cache,
+            target,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(30),
+        ),
+        "T12_SCAN_AUTHENTICATED_REPLAY",
+    );
+    check(
+        completed.height() == target
+            && target > backend.view.height()
+            && completed.payment_count() == 0,
+        "T12_SCAN_REAL_ADVANCING_NATIVE_AND_CEC_COMPLETION",
+    );
+    backend.requested_target = Some(target);
+    backend.scan = Some(must(
+        backend.wallet.begin_runtime_scan(completed),
+        "T12_SCAN_REAL_COHERENT_BEGIN",
+    ));
+    check(
+        backend.wallet.store.synchronizing(),
+        "T12_SCAN_REAL_BUSY_PRECONDITION",
+    );
+    check(
+        matches!(
+            backend.wallet.receiver_status(intent),
+            Err(WalletError::Busy)
+        ),
+        "T12_SCAN_RECEIVER_QUERY_BUSY_PRECONDITION",
+    );
+    // Keep malformed IDs rejected before the scan guard; the typed actor path
+    // also rejects this frame before calling the backend.
+    let malformed = TypedRuntimeCommand::CommandStatus {
+        command_id: "invalid".into(),
+    };
+    let malformed_request = RuntimeRequest {
+        schema: crate::runtime_ipc::SCHEMA.into(),
+        command: malformed.clone(),
+    };
+    check(
+        crate::runtime_ipc::decode_request(&encoded(&malformed_request)).is_err()
+            && backend.commands(malformed).is_err(),
+        "T12_SCAN_MALFORMED_ID_STILL_REJECTED",
+    );
+    let before = backend.wallet.runtime_work();
+    let deferred = must(
+        backend.execute(RuntimeRequest {
+            schema: crate::runtime_ipc::SCHEMA.into(),
+            command: command.clone(),
+        }),
+        "T12_SCAN_COMMAND_STATUS_MUST_NOT_FAIL_BACKEND",
+    );
+    check(
+        deferred.status == ResponseStatus::Deferred
+            && deferred.error_code == Some(ResponseCode::TransportBusy)
+            && deferred.command_progress.is_none()
+            && deferred.transaction_id_hex.is_none(),
+        "T12_SCAN_COMMAND_STATUS_SAFE_DEFERRED",
+    );
+    let after = backend.wallet.runtime_work();
+    check(
+        before.ciphertext_written == after.ciphertext_written && before.syncs == after.syncs,
+        "T12_SCAN_QUERY_MUST_NOT_PERSIST_NEW_HISTORY",
+    );
+    must(backend.advance_scan(), "T12_SCAN_REAL_COMMIT");
+    check(
+        backend.scan.is_none()
+            && backend.view.height() == target
+            && backend.verified_target == Some(target),
+        "T12_SCAN_COMMIT_FINISHED",
+    );
+    let observed = must(
+        backend.execute(RuntimeRequest {
+            schema: crate::runtime_ipc::SCHEMA.into(),
+            command,
+        }),
+        "T12_SCAN_QUERY_AFTER_COMMIT",
+    );
+    check(
+        observed.status == ResponseStatus::Observed
+            && observed.command_id == Some(hex::encode(local))
+            && observed.command_progress == Some(CommandProgress::Released)
+            && observed.transaction_id_hex == Some(hex::encode(tx)),
+        "T12_SCAN_EVENTUAL_SAME_RELEASED_ORIGINAL",
+    );
+    check(
+        retained_command.as_slice()
+            == encoded(
+                &must(backend.row(&intent), "T12_SCAN_AFTER_ROW")
+                    .expect("T12_SCAN_AFTER_ROW_PRESENT"),
+            )
+            .as_slice()
+            && retained_policy.as_slice() == encoded(&backend.meta.policy).as_slice()
+            && backend.meta.active == active
+            && original.as_slice() == original_snapshot(&mut backend, tx).as_slice(),
+        "T12_SCAN_COMMAND_POLICY_OUTBOX_RESERVATIONS_UNCHANGED",
+    );
+    drop(backend);
+    let mut reopened = fixture.reopen();
+    let observed = must(
+        reopened.commands(TypedRuntimeCommand::CommandStatus {
+            command_id: hex::encode(local),
+        }),
+        "T12_SCAN_DURABLE_REOPEN_QUERY",
+    );
+    check(
+        observed.command_progress == Some(CommandProgress::Released)
+            && observed.transaction_id_hex == Some(hex::encode(tx))
+            && original.as_slice() == original_snapshot(&mut reopened, tx).as_slice(),
+        "T12_SCAN_REOPEN_PRESERVES_ORIGINAL",
+    );
+    drop(reopened);
+    plan.verify();
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pin {
@@ -1094,16 +1300,18 @@ impl Plan {
         )
     }
 }
-fn fresh_descriptor() -> (Vec<u8>, Vec<String>) {
+fn fresh_descriptor() -> (Vec<u8>, Vec<String>, Zeroizing<Vec<u8>>) {
     use ed25519_dalek::SigningKey;
     let mut seed = Zeroizing::new([0u8; 32]);
     let mut native = Vec::with_capacity(4);
+    let mut native_seeds = Zeroizing::new(Vec::with_capacity(128));
     let mut members = Vec::with_capacity(4);
     for _ in 0..4 {
         must(OsRng.try_fill_bytes(&mut seed[..]), "T12_FRESH_ENTROPY");
         let cec = SigningKey::from_bytes(&seed).verifying_key();
         must(OsRng.try_fill_bytes(&mut seed[..]), "T12_FRESH_ENTROPY");
         let comet = SigningKey::from_bytes(&seed).verifying_key();
+        native_seeds.extend_from_slice(&seed[..]);
         native.push(hex::encode(comet.to_bytes()));
         must(OsRng.try_fill_bytes(&mut seed[..]), "T12_FRESH_ENTROPY");
         let peer = must(
@@ -1129,7 +1337,7 @@ fn fresh_descriptor() -> (Vec<u8>, Vec<String>) {
         ),
         "T12_DESCRIPTOR_CODEC",
     );
-    (bytes, native)
+    (bytes, native, native_seeds)
 }
 struct OwnedWrapperChild {
     child: std::process::Child,
@@ -1145,7 +1353,18 @@ impl Drop for OwnedWrapperChild {
         }
     }
 }
-fn run_wrapper(plan: &Plan, request: &Path, request_hash: &str, root: &Path) {
+fn run_wrapper(
+    plan: &Plan,
+    request: &Path,
+    request_hash: &str,
+    root: &Path,
+    native_seeds: Option<&[u8]>,
+) {
+    use std::io::Write;
+    check(
+        native_seeds.is_none_or(|seeds| seeds.len() == 128),
+        "T12_RAM_SIGNER_BOUND",
+    );
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::process::CommandExt;
     plan.read(&plan.wrapper_binary, 128 * 1024 * 1024);
@@ -1176,7 +1395,11 @@ fn run_wrapper(plan: &Plan, request: &Path, request_hash: &str, root: &Path) {
                 "CEC_LLWR_BACKEND_FAIRNESS_WRAPPER_SOURCE_SHA256",
                 &plan.wrapper_source.sha256,
             )
-            .stdin(std::process::Stdio::null())
+            .stdin(if native_seeds.is_some() {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
             .stdout(log("wrapper.stdout"))
             .stderr(log("wrapper.stderr"))
             .process_group(0)
@@ -1187,6 +1410,13 @@ fn run_wrapper(plan: &Plan, request: &Path, request_hash: &str, root: &Path) {
         child,
         terminal: false,
     };
+    // Fresh native seeds cross only a bounded same-owner private pipe. They
+    // never enter requests, environment, logs or retained files.
+    if let Some(seeds) = native_seeds {
+        let mut input = owned.child.stdin.take().expect("T12_RAM_SIGNER_PIPE");
+        must(input.write_all(seeds), "T12_RAM_SIGNER_WRITE");
+        drop(input);
+    }
     let end = Instant::now() + Duration::from_secs(300);
     loop {
         if let Some(status) = must(owned.child.try_wait(), "T12_WRAPPER_WAIT") {

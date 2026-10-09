@@ -395,6 +395,7 @@ pub(super) fn run(args: &[std::ffi::OsString]) -> Result<bool> {
         max_exact_retries: 0,
         drain_seconds: None,
         serial_completion_seconds: None,
+        initializer_proof_threads: None,
         actions: vec![],
     };
     let mut wallets = BTreeSet::new();
@@ -467,7 +468,7 @@ pub(super) fn run(args: &[std::ffi::OsString]) -> Result<bool> {
     let origin = Instant::now();
     let log = Arc::new(Mutex::new(Evidence {directory:p.output_directory.clone(),journal,
         rows:(0..2).map(|index|json!({"index":index,"sample":"measured","status":"NOT_RUN","offsets_ns":{},"offset_intervals_ns":{},"query_counts":{},"recipient_query_error_counts":{},"tx_id_hex":null,"spendable":false})).collect(),
-        failed:false,report_sequence:0,report_refs:vec![],origin,poll:PollBudget {interval:Duration::from_secs(1),max:300},resumes:BTreeMap::new()}));
+        failed:false,report_sequence:0,report_refs:vec![],capacity_observation:json!({}),origin,poll:PollBudget {interval:Duration::from_secs(1),max:300},resumes:BTreeMap::new()}));
     let admission_deadline = origin + Duration::from_secs(p.admission_seconds);
     let mut active = BTreeMap::new();
     let mut cleanup_errors = Vec::new();

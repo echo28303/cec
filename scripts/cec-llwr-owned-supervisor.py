@@ -32,7 +32,10 @@ STORE = ROOT / '.local/artifact-store'
 TEST = 'runtime_backend::runtime_backend_fairness_tests::genuine_production_backend_discovery_queue_and_reopen_fairness'
 HEX = re.compile(r'[0-9a-f]{64}')
 LOG_LIMIT = 16 * 1024 * 1024
-MAX_JSON = 4 * 1024 * 1024
+# Complete healthy-workload privacy and evidence receipts exceed 4 MiB. Keep
+# both maintained JSON reads and default pin observations on the same finite
+# limit, including callers that do not pass an explicit override.
+MAX_JSON = 16 * 1024 * 1024
 
 
 class Refused(Exception):

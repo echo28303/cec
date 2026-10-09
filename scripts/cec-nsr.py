@@ -254,7 +254,7 @@ def resources_for(plan):
 
 def resource_opportunities(plan, resources):
     initialization = resources["initializer_proof_threads"]
-    need(integer(initialization, 1, 8), "INITIALIZER_PROOF_THREADS_BOUND")
+    need(integer(initialization, 1, 32), "INITIALIZER_PROOF_THREADS_BOUND")
     runtime = 9 * (resources["verification_workers"] + resources["node_proof_threads"]
                    + resources["collector_workers"] + resources["engine_workers"]) \
               + max(2 * plan["issuer_workers"],

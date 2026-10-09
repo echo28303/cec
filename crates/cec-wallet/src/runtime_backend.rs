@@ -1994,6 +1994,12 @@ impl RuntimeBackend {
             }
             TypedRuntimeCommand::CommandStatus { command_id } => {
                 let id = self.id(&command_id)?;
+                // Coherent private replay excludes committed-only queries just
+                // like Receive and ReceivedSpendability. Busy is a temporary
+                // observation gap, not a fatal backend or changed command.
+                if self.scan.is_some() {
+                    return Ok(deferred());
+                }
                 if let Some(export) = self.export_row(&id)? {
                     return Ok(Self::export_response(&export, true));
                 }

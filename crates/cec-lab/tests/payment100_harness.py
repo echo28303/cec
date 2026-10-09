@@ -18,6 +18,37 @@ h=importlib.util.module_from_spec(spec)
 loader.exec_module(h)
 
 class Tests(unittest.TestCase):
+    def test_skip_build_does_not_reread_current_execution_config(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(h,'ROOT',Path(d)), \
+             mock.patch.object(h,'load_policy',side_effect=AssertionError('must not read')) as load, \
+             mock.patch.object(h,'host_preflight',side_effect=RuntimeError('HOST_PREFLIGHT_STOP')), \
+             mock.patch.object(h.os,'umask'), \
+             mock.patch.object(sys,'argv',['cec-bench-payment100.py','--skip-build']):
+            with self.assertRaisesRegex(RuntimeError,'HOST_PREFLIGHT_STOP'):
+                h.main()
+        load.assert_not_called()
+
+    def test_shared_policy_changes_build_jobs_only_and_records_snapshot(self):
+        original=dict(h.CONFIG)
+        policy=dict(config_path='/public/config.json',config_sha256='a'*64,
+                    effective_cpu_threads=32,ceilings=dict(cargo_jobs=32))
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(h,'ROOT',Path(d)), \
+             mock.patch.object(h,'load_policy',return_value=policy), \
+             mock.patch.object(h,'host_preflight',return_value={'memory_bytes':{}}), \
+             mock.patch.object(h.os,'umask'), \
+             mock.patch.object(sys,'argv',['cec-bench-payment100.py','--jobs','7']), \
+             mock.patch.object(h.Commands,'run',return_value={'exit_code':1}) as run:
+            self.assertEqual(h.main(),1)
+            preparations=list((Path(d)/'.local/payment100').glob('*/preparation.json'))
+            self.assertEqual(len(preparations),1)
+            snapshot=json.loads(preparations[0].read_text())['build_resource_policy']
+            self.assertEqual(snapshot['cargo_jobs'],7)
+            self.assertEqual(snapshot['policy'],policy)
+            for call in run.call_args_list:
+                argv=call.args[1]
+                self.assertEqual(argv[argv.index('--jobs')+1],'7')
+        self.assertEqual(h.CONFIG,original)
+
     def test_frame_budget_rejects_invalid_plan_before_signing(self):
         p=json.loads((ROOT/'crates/cec-lab/examples/local-plan.json').read_text())
         p['local']['max_pending']=128

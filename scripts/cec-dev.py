@@ -24,6 +24,9 @@ import time
 import tomllib
 
 SCRIPT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPT_ROOT / "scripts"))
+from cec_resource_policy import ResourcePolicyError, load_policy, select_threads
+
 LIFECYCLE = (
     "reference::concurrent_driver::workers::snapshot_tests::"
     "w07_after_warmup_checks_replace_stale_snapshot_and_allow_monotonic_replay"
@@ -165,7 +168,8 @@ def fixture_check(root, supplied):
 def doctor(root, support, args):
     problems = []
     facts = {"source": identity(root), "support": identity(support),
-             "resources": resource_snapshot(root)}
+             "resources": resource_snapshot(root),
+             "resource_policy": load_policy(getattr(args, "resource_config", None), support)}
     for label, fn in (
         ("schema_python", lambda: str(python_for(root, args.schema_python))),
         ("rustc", lambda: capture(["rustc", "--version"], root)),
@@ -334,18 +338,39 @@ def bounded_command(argv, root, output, label, timeout, env):
     return row
 
 
+def thread_settings(policy, jobs=None, rayon=None, test_threads=None):
+    jobs = select_threads(policy, "cargo_jobs", jobs)
+    rayon = select_threads(policy, "rayon_threads", rayon if rayon is not None else
+                           min(policy["ceilings"]["rayon_threads"], jobs,
+                               max(1, policy["effective_cpu_threads"] - 2)))
+    need(rayon <= jobs, "THREAD_BUDGET")
+    # Separate native helper processes may overlap Rayon activity. Reserve both
+    # opportunities rather than assume that their CPU phases never overlap.
+    per_test = rayon + 2
+    if test_threads is None:
+        test_threads = min(policy["ceilings"]["test_workers"], jobs,
+                           policy["effective_cpu_threads"] // per_test)
+    test_threads = select_threads(policy, "test_workers", test_threads)
+    need(test_threads <= jobs and test_threads * per_test <= policy["effective_cpu_threads"],
+         "NESTED_THREAD_BUDGET")
+    return dict(cargo_jobs=jobs, rayon_threads=rayon, test_threads=test_threads,
+                native_go_workers=2, aggregate_test_cpu_threads=test_threads * per_test,
+                aggregate_budget_rule="test_threads * (rayon_threads + native_go_workers)")
+
+
 def checks(root, support, args):
     args.scope = args.case
     report = doctor(root, support, args)
     need(report["result"] == "PASS", "PREFLIGHT:" + ",".join(report["problems"]))
-    need(1 <= args.jobs <= len(os.sched_getaffinity(0)) and 1 <= args.rayon <= args.jobs
-         and 1 <= args.test_threads <= args.jobs, "THREAD_BUDGET")
+    settings = thread_settings(report["resource_policy"], args.jobs, args.rayon, args.test_threads)
+    args.jobs, args.rayon, args.test_threads = (settings[key] for key in
+        ("cargo_jobs", "rayon_threads", "test_threads"))
     output = output_path(root, args.output)
     target = target_path(root, args.target_dir, output)
     output = private_output(root, output)
     env = os.environ.copy()
     env.update(CARGO_BUILD_JOBS=str(args.jobs), RAYON_NUM_THREADS=str(args.rayon),
-               CARGO_TARGET_DIR=str(target), PYTHONDONTWRITEBYTECODE="1")
+               GOMAXPROCS="2", CARGO_TARGET_DIR=str(target), PYTHONDONTWRITEBYTECODE="1")
     fixture = report.get("snapshot_fixture")
     if fixture:
         env["CEC_W07_SNAPSHOT_FIXTURE"] = fixture
@@ -375,8 +400,7 @@ def checks(root, support, args):
     ]
     report.update({"schema": "cec-development-check-v1", "case": args.case,
                    "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                   "settings": {"cargo_jobs": args.jobs, "rayon_threads": args.rayon,
-                                "test_threads": args.test_threads, "target_dir": str(target)},
+                   "settings": {**settings, "target_dir": str(target)},
                    "native_acceptance": "NOT_RUN", "commands": []})
     write_result(output / "START.json", report)
     for label, argv, limit in commands:
@@ -395,6 +419,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkout", type=Path, default=SCRIPT_ROOT)
     parser.add_argument("--support", type=Path)
+    parser.add_argument("--resource-config", type=Path,
+                        help="execution defaults for doctor/check; absent uses support config")
     sub = parser.add_subparsers(dest="command", required=True)
     doc = sub.add_parser("doctor", help="read-only development prerequisites; no wallet or network initialization")
     doc.add_argument("--scope", choices=("w07", "w08", "all"), default="all")
@@ -406,9 +432,9 @@ def main():
     check.add_argument("--schema-python", type=Path)
     check.add_argument("--output", type=Path, required=True)
     check.add_argument("--target-dir", type=Path, required=True)
-    check.add_argument("--jobs", type=int, default=8)
-    check.add_argument("--rayon", type=int, default=4)
-    check.add_argument("--test-threads", type=int, default=2)
+    check.add_argument("--jobs", type=int, help="lower override of configured Cargo ceiling")
+    check.add_argument("--rayon", type=int, help="lower override of configured Rayon ceiling")
+    check.add_argument("--test-threads", type=int, help="lower override within aggregate CPU ceiling")
     qualify = sub.add_parser("qualify", help="existing 19-stage producer, qualification and freeze")
     qualify.add_argument("operation", choices=("route", "stages", "qualify", "freeze", "publish"))
     qualify.add_argument("args", nargs=argparse.REMAINDER)
@@ -467,7 +493,7 @@ def main():
         os.chdir(root)
         os.execv(sys.executable, [sys.executable, "-B", str(modules / name), *forwarded])
     except (Refused, OSError, ValueError, subprocess.TimeoutExpired) as error:
-        print("CEC_DEV_REFUSED:" + (str(error) if isinstance(error, Refused) else type(error).__name__), file=sys.stderr)
+        print("CEC_DEV_REFUSED:" + (str(error) if isinstance(error, (Refused, ResourcePolicyError)) else type(error).__name__), file=sys.stderr)
         return 2
 
 

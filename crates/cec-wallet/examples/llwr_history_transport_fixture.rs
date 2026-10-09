@@ -410,22 +410,46 @@ mod tests {
         assert_eq!(result.target_height, 2);
     }
     #[test]
+    fn api_busy_beyond_old_cutoff_progresses_within_original_deadline() {
+        let mut replies = vec![Some(Code::Busy); 12];
+        replies.push(None);
+        let server = Server::with_behavior(1, 32, false, None, replies, false, None);
+        let config = history_config(&server, root());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = download_suffix(&config, 0, 1, Arc::new(AtomicBool::new(false)), deadline)
+            .ok()
+            .expect("explicit Busy must respect the original deadline, not an eight-read cutoff");
+        assert!(Instant::now() < deadline);
+        assert_eq!(result.work.requests_attempted, 13);
+        assert_eq!(result.work.api_busy_responses, 12);
+        assert_eq!(result.work.busy_read_retries, 12);
+        assert_eq!(result.work.files_written, 2);
+        assert_eq!(*server.requested.lock().unwrap(), vec![1; 13]);
+    }
+    #[test]
     fn permanent_api_busy_is_finite_and_preserves_partial_public_cache() {
         let server =
             Server::with_behavior(2, 32, false, None, vec![None, Some(Code::Busy)], true, None);
         let config = history_config(&server, root());
         let old = config.cache.join("block-0.json");
         fs::write(&old, b"RETAINED_PUBLIC_CANARY").unwrap();
-        let failure = download(&config, 0, 2).err().unwrap();
-        assert_eq!(failure.error, HistoryError::ApiBusy);
-        assert_eq!(failure.work.requests_attempted, 9);
-        assert_eq!(failure.work.api_busy_responses, 8);
-        assert_eq!(failure.work.busy_read_retries, 7);
+        let began = Instant::now();
+        let deadline = began + Duration::from_millis(150);
+        let failure = download_suffix(&config, 0, 2, Arc::new(AtomicBool::new(false)), deadline)
+            .err()
+            .unwrap();
+        assert_eq!(failure.error, HistoryError::Deadline);
+        assert!(Instant::now() >= deadline);
+        assert!(began.elapsed() < Duration::from_secs(1));
+        let busy = failure.work.api_busy_responses;
+        assert!((1..=6).contains(&busy));
+        assert_eq!(failure.work.requests_attempted, 1 + busy);
+        assert_eq!(failure.work.busy_read_retries, busy - 1);
         assert_eq!(failure.work.last_api_error_code, Some(Code::Busy as u16));
         assert_eq!(failure.work.files_written, 2);
         assert_eq!(
             *server.requested.lock().unwrap(),
-            [vec![1], vec![2; 8]].concat()
+            [vec![1], vec![2; busy as usize]].concat()
         );
         assert!(config.cache.join("block-1.json").exists());
         assert!(!config.cache.join("block-2.json").exists());
@@ -539,13 +563,12 @@ mod tests {
         assert_eq!(failure.work.files_written, 0);
         assert_eq!(*server.requested.lock().unwrap(), vec![1]);
     }
-    #[test]
-    fn four_cold_http_clients_complete_under_sustained_two_reader_contention() {
+    fn cold_http_clients_complete_under_sustained_two_reader_contention(client_count: usize) {
         const HEIGHT: u64 = 96;
         let server = Server::with_behavior(HEIGHT, 4096, false, None, Vec::new(), false, Some(2));
-        let start = Arc::new(Barrier::new(4));
+        let start = Arc::new(Barrier::new(client_count));
         let mut clients = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..client_count {
             let config = history_config(&server, root());
             let start = start.clone();
             clients.push(thread::spawn(move || {
@@ -561,6 +584,10 @@ mod tests {
                     result.work.requests_attempted,
                     HEIGHT + result.work.busy_read_retries
                 );
+                assert_eq!(
+                    result.work.api_busy_responses,
+                    result.work.busy_read_retries
+                );
                 result.work.api_busy_responses
             }));
         }
@@ -570,6 +597,10 @@ mod tests {
             .sum();
         assert!(busy > 0, "real HTTP Busy responses must be observed");
         assert_eq!(server.busy_responses.load(Ordering::Relaxed) as u64, busy);
+        assert_eq!(
+            server.requested.lock().unwrap().len() as u64,
+            client_count as u64 * HEIGHT + busy
+        );
         let busy_heights = server.busy_heights.lock().unwrap().len();
         assert!(
             busy_heights > 1,
@@ -577,12 +608,24 @@ mod tests {
         );
         eprintln!("STRUCTURAL_HTTP_CONTENTION_DISTINCT_BUSY_HEIGHTS={busy_heights}");
         eprintln!(
-            "STRUCTURAL_HTTP_CONTENTION clients=4 reader_limit=2 checkpoint_reads={} api_busy_responses={} request_attempts={} files_written={}",
-            4 * HEIGHT,
+            "STRUCTURAL_HTTP_CONTENTION clients={client_count} reader_limit=2 checkpoint_reads={} api_busy_responses={} request_attempts={} files_written={}",
+            client_count as u64 * HEIGHT,
             busy,
-            4 * HEIGHT + busy,
-            8 * HEIGHT
+            client_count as u64 * HEIGHT + busy,
+            2 * client_count as u64 * HEIGHT
         );
+    }
+    #[test]
+    fn four_cold_http_clients_complete_under_sustained_two_reader_contention() {
+        cold_http_clients_complete_under_sustained_two_reader_contention(4);
+    }
+    #[test]
+    fn ten_cold_http_clients_complete_under_sustained_two_reader_contention() {
+        cold_http_clients_complete_under_sustained_two_reader_contention(10);
+    }
+    #[test]
+    fn twelve_cold_http_clients_complete_under_sustained_two_reader_contention() {
+        cold_http_clients_complete_under_sustained_two_reader_contention(12);
     }
     #[test]
     #[ignore = "actual >1GiB structural public HTTP/cache I/O; not native monetary history"]

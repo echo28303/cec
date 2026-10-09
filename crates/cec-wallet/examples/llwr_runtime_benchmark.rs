@@ -39,6 +39,9 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_PLAN: usize = 2 * 1024 * 1024;
+const RELEASE_PROFILE: &str = "CEC-LLWR-M4-ISSUER12-CAPACITY64-V1";
+const RELEASE_SCHEMA: &str = "cec-llwr-runtime-bulk-plan-v1";
+const RELEASE_PLAN_SCHEMA: &str = include_str!("llwr_runtime_bulk_plan-v1.schema.json");
 const MAX_CONFIG: usize = 64 * 1024;
 const ACTION_SECONDS: u64 = 300;
 const PREPARATION_SECONDS: u64 = 7200;
@@ -279,6 +282,8 @@ struct Plan {
     drain_seconds: Option<u64>,
     #[serde(default)]
     serial_completion_seconds: Option<u64>,
+    #[serde(default)]
+    initializer_proof_threads: Option<usize>,
     actions: Vec<Action>,
 }
 #[derive(Deserialize)]
@@ -300,8 +305,84 @@ struct ConcurrentPlan {
     action_deadline_seconds: u64,
     preparation_deadline_seconds: u64,
     preparation_workers: usize,
+    #[serde(default)]
+    preparation_resources: Option<PreparationResources>,
     issuer_workers: usize,
+    #[serde(default)]
+    release_profile: Option<String>,
+    #[serde(default)]
+    capacity_gate_trace_file: Option<PathBuf>,
+    #[serde(default)]
+    capacity_reference_plan_file: Option<PathBuf>,
+    #[serde(default)]
+    capacity_concurrent_plan_file: Option<PathBuf>,
 }
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PreparationResources {
+    schema: String,
+    requested_cpu_threads: usize,
+    effective_cpu_count: usize,
+    cpu_budget: usize,
+    reserved_cpu_threads: usize,
+    native_helper_cpu_threads: usize,
+    preparation_workers: usize,
+    shared_proof_threads: usize,
+    representative_subset: usize,
+}
+// Pre-offer preparation concurrency never enlarges the historical drain batch.
+const RECIPIENT_QUERY_BATCH: usize = 4;
+
+fn preparation_resource_shape(value: &ConcurrentPlan, cell: &str) -> bool {
+    let Some(resources) = &value.preparation_resources else {
+        return value.preparation_workers == 4;
+    };
+    let budget = resources.cpu_budget;
+    matches!(cell, "M4" | "M4_CAPACITY")
+        && value.preparation_deadline_seconds == (if cell == "M4" { 14400 } else { 1800 })
+        && resources.schema == "cec-llwr-m4-preparation-resources-v1"
+        && (4..=32).contains(&resources.requested_cpu_threads)
+        && budget
+            == resources
+                .requested_cpu_threads
+                .min(resources.effective_cpu_count)
+        && (5..=32).contains(&budget)
+        && resources.reserved_cpu_threads == 2
+        && resources.native_helper_cpu_threads == 2
+        && resources.preparation_workers == (budget - 2) / 3
+        && value.preparation_workers == resources.preparation_workers
+        && resources.shared_proof_threads == resources.preparation_workers
+        && resources.representative_subset == 8.max(2 * resources.preparation_workers)
+}
+fn release_plan_shape(value: &ConcurrentPlan, cell: &str) -> bool {
+    let _ = RELEASE_PLAN_SCHEMA;
+    let paths = [
+        &value.capacity_gate_trace_file,
+        &value.capacity_reference_plan_file,
+        &value.capacity_concurrent_plan_file,
+    ];
+    if value.release_profile.is_none() {
+        return cell != "M4_CAPACITY"
+            && value.schema == "cec-concurrent-load-plan-v5"
+            && value.issuer_workers == 2
+            && paths.iter().all(|p| p.is_none());
+    }
+    value.release_profile.as_deref() == Some(RELEASE_PROFILE)
+        && value.schema == RELEASE_SCHEMA
+        && value.issuer_workers == 12
+        && matches!(cell, "M4" | "M4_CAPACITY")
+        && value
+            .preparation_resources
+            .as_ref()
+            .is_some_and(|resources| resources.effective_cpu_count >= 28)
+        && value.preparation_deadline_seconds == (if cell == "M4" { 14400 } else { 1800 })
+        && if cell == "M4" {
+            paths.iter().all(|p| p.is_some())
+        } else {
+            paths.iter().all(|p| p.is_none())
+        }
+}
+
 fn concurrent_shape(
     value: &ConcurrentPlan,
     reference: &Path,
@@ -310,15 +391,16 @@ fn concurrent_shape(
 ) -> Result<()> {
     let count = match cell {
         "READINESS" => 10,
+        "M4_CAPACITY" => 64,
         "M3" => 100,
         _ => 1000,
     };
     need(
-        matches!(cell, "READINESS" | "M3" | "M4")
-            && value.schema == "cec-concurrent-load-plan-v5"
+        matches!(cell, "READINESS" | "M3" | "M4" | "M4_CAPACITY")
+            && release_plan_shape(value, cell)
             && value.reference_plan_file == reference
             && value.kind
-                == if cell != "M4" {
+                == if !matches!(cell, "M4" | "M4_CAPACITY") {
                     "real_wallet"
                 } else {
                     "consensus_only"
@@ -341,12 +423,182 @@ fn concurrent_shape(
             && value.retry_rounds == plan.max_exact_retries
             && value.action_deadline_seconds == ACTION_SECONDS
             && (value.preparation_deadline_seconds == PREPARATION_SECONDS
-                || cell == "M4" && value.preparation_deadline_seconds == 14400)
-            && value.preparation_workers == 4
-            && value.issuer_workers == 2,
+                || cell == "M4" && value.preparation_deadline_seconds == 14400
+                || cell == "M4_CAPACITY" && value.preparation_deadline_seconds == 1800)
+            && preparation_resource_shape(value, cell),
         "CONCURRENT_REFERENCE_CHANGED",
     )
 }
+// A capacity claim uses actual completed retained-session cycles, including
+// wallet reopen, authenticated final observation and shutdown. It is occupancy,
+// not CPU time, and does not establish the 1,000-action measured outcome.
+fn capacity_timely(row: &Value) -> bool {
+    row["status"] == "PASS"
+        && row["timely"] == true
+        && row["observed_in_late_census"] != true
+        && ["checkpointed", "spendable"]
+            .iter()
+            .all(|key| row[*key] == true)
+        && row["finished_ns"]
+            .as_u64()
+            .zip(row["deadline_ns"].as_u64())
+            .is_some_and(|(finish, deadline)| finish <= deadline)
+}
+fn capacity_gate(trace: &Value) -> Value {
+    let observation = &trace["release_capacity_observation"];
+    let rows = trace["observations"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let controls = if rows.len() == 65 { &rows[1..] } else { &[] };
+    let origin = observation["offer_started_ns"].as_u64();
+    let end = origin.and_then(|n| n.checked_add(16_000_000_000));
+    let held = observation["held_count"] == 64
+        && observation["held_at_ns"]
+            .as_u64()
+            .zip(origin)
+            .is_some_and(|(held, origin)| held <= origin)
+        && observation["offer_count"] == 64
+        && observation["arrival_interval_ms"] == 250
+        && observation["offered_interval_ms"] == 16000;
+    let mut queues = Vec::new();
+    let mut cycles = Vec::new();
+    let mut admitted = controls.len() == 64 && origin.is_some() && end.is_some();
+    for row in controls {
+        let times = row["started_ns"]
+            .as_u64()
+            .zip(row["offsets_ns"]["bounded_worker_admitted"].as_u64())
+            .zip(row["offsets_ns"]["issuer_cycle_complete"].as_u64());
+        match times {
+            Some(((offered, start), finish)) if offered <= start && start <= finish => {
+                queues.push(start - offered);
+                cycles.push(finish - start);
+                admitted &= origin.zip(end).is_some_and(|(origin, end)| {
+                    origin <= offered && offered < end && origin <= start && start < end
+                });
+            }
+            _ => admitted = false,
+        }
+    }
+    let queue_max = (queues.len() == 64)
+        .then(|| queues.iter().copied().max())
+        .flatten();
+    let cycle_total = if cycles.len() == 64 {
+        cycles
+            .iter()
+            .try_fold(0u64, |total, cycle| total.checked_add(*cycle))
+    } else {
+        None
+    };
+    let complete = rows.len() == 65
+        && rows.iter().enumerate().all(|(index, row)| {
+            row["index"].as_u64() == Some(index as u64)
+                && row["sample"] == if index == 0 { "warmup" } else { "measured" }
+                && capacity_timely(row)
+                && ["dispatched", "admitted", "authenticated_final"]
+                    .iter()
+                    .all(|key| row[*key] == true)
+        });
+    let passed = held
+        && admitted
+        && complete
+        && queue_max.is_some_and(|n| n <= 250_000_000)
+        && cycle_total.is_some_and(|n| n <= 64 * 2_500_000_000);
+    json!({"schema":"cec-llwr-m4-release-capacity-gate-v1","status":if passed {"PASS"} else {"FAIL"},
+        "planned_controls":64,"completed_controls":controls.iter().filter(|row|capacity_timely(row)).count(),
+        "maximum_queue_wait_ns":queue_max,"issuer_cycle_count":cycles.len(),"issuer_cycle_total_ns":cycle_total,
+        "mean_issuer_cycle_ns":cycle_total.map(|n|n/64),"all_held_before_offer":held,
+        "all_admitted_in_offer_window":admitted,"timely_complete":complete,
+        "queue_bound_ns":250_000_000,"mean_cycle_bound_ns":2_500_000_000u64,
+        "scope":"64_finite_prepared_controls; occupancy_not_CPU; not_1000_acceptance"})
+}
+fn verify_capacity_prerequisite(value: &ConcurrentPlan, main: &Plan) -> Result<()> {
+    let trace_path = value
+        .capacity_gate_trace_file
+        .as_ref()
+        .ok_or(Failure("M4_CAPACITY_TRACE_REQUIRED"))?;
+    let reference_path = value
+        .capacity_reference_plan_file
+        .as_ref()
+        .ok_or(Failure("M4_CAPACITY_REFERENCE_REQUIRED"))?;
+    let concurrent_path = value
+        .capacity_concurrent_plan_file
+        .as_ref()
+        .ok_or(Failure("M4_CAPACITY_PLAN_REQUIRED"))?;
+    let episode = main
+        .output_directory
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .ok_or(Failure("M4_CAPACITY_EPISODE_PATH"))?;
+    let controls = episode.join("M4_CAPACITY/plans");
+    need(
+        *reference_path == controls.join("reference-plan.json")
+            && *concurrent_path == controls.join("concurrent-plan.json")
+            && *trace_path == controls.join("trace/trace.json"),
+        "M4_CAPACITY_EXACT_CONTROL_PATHS",
+    )?;
+    for path in [trace_path, reference_path, concurrent_path] {
+        inside(&main.run_directory, path)?;
+    }
+    let reference_raw = read(reference_path, MAX_PLAN)?;
+    let concurrent_raw = read(concurrent_path, MAX_PLAN)?;
+    let control: Plan = checked(
+        serde_json::from_slice(&reference_raw),
+        "M4_CAPACITY_REFERENCE_ENCODING",
+    )?;
+    let release: ConcurrentPlan = checked(
+        serde_json::from_slice(&concurrent_raw),
+        "M4_CAPACITY_PLAN_ENCODING",
+    )?;
+    shape(&control, "M4_CAPACITY")?;
+    concurrent_shape(&release, reference_path, &control, "M4_CAPACITY")?;
+    need(
+        control.output_directory == controls.join("trace")
+            && control.run_directory == main.run_directory
+            && control.run_id == main.run_id
+            && control.run_manifest_sha256 == main.run_manifest_sha256
+            && control.initializer_proof_threads == main.initializer_proof_threads
+            && control.actions.iter().all(|control_action| {
+                main.actions.iter().all(|main_action| {
+                    control_action.sender_config != main_action.sender_config
+                        && control_action.recipient_config != main_action.recipient_config
+                        && control_action.sender_config != main_action.recipient_config
+                        && control_action.recipient_config != main_action.sender_config
+                })
+            }),
+        "M4_CAPACITY_FRESH_CONTROL_BINDING",
+    )?;
+    let trace: Value = checked(
+        serde_json::from_slice(&read(trace_path, 128 * 1024 * 1024)?),
+        "M4_CAPACITY_TRACE_ENCODING",
+    )?;
+    let adapter = file_hash(&checked(std::env::current_exe(), "EXECUTABLE_PATH")?)?;
+    need(
+        trace["schema"] == "cec-llwr-runtime-healthy-trace-v1"
+            && trace["arm"] == "B1"
+            && trace["cell"] == "M4_CAPACITY"
+            && trace["status"] == "PASS"
+            && trace["binding"]["cell"] == "M4_CAPACITY"
+            && trace["binding"]["release_profile"] == RELEASE_PROFILE
+            && trace["binding"]["reference_plan_sha256"] == hash(&reference_raw)
+            && trace["binding"]["concurrent_plan_sha256"] == hash(&concurrent_raw)
+            && trace["binding"]["manifest_sha256"] == main.run_manifest_sha256
+            && trace["binding"]["adapter_sha256"] == adapter
+            && trace["binding"]["action_seconds"] == ACTION_SECONDS
+            && trace["binding"]["drain_seconds"] == DRAIN_SECONDS
+            && trace["binding"]["active_sender_limit"] == 12
+            && trace["binding"]["arrival_interval_ms"] == 250
+            && trace["binding"]["offered_interval_ms"] == 16000,
+        "M4_CAPACITY_TRACE_BINDING",
+    )?;
+    let gate = capacity_gate(&trace);
+    need(
+        trace["release_capacity_gate"] == gate && gate["status"] == "PASS",
+        "M4_CAPACITY_GATE_REQUIRED_BEFORE_PREPARATION",
+    )
+}
+
 #[derive(Clone, Copy)]
 struct PollBudget {
     interval: Duration,
@@ -453,6 +705,7 @@ struct Evidence {
     origin: Instant,
     poll: PollBudget,
     resumes: BTreeMap<usize, String>,
+    capacity_observation: Value,
 }
 impl Evidence {
     fn emit(&mut self, index: usize, stage: &str, detail: Value) -> Result<()> {
@@ -460,6 +713,17 @@ impl Evidence {
             .get("invocation_ns")
             .and_then(Value::as_u64)
             .unwrap_or_else(|| ns(self.origin));
+        if index == usize::MAX && stage == "all_genuine_proofs_held_before_offer" {
+            self.capacity_observation["held_count"] = detail["count"].clone();
+            self.capacity_observation["held_at_ns"] = json!(at);
+        } else if index == usize::MAX && stage == "fixed_offer_window_started" {
+            self.capacity_observation["offer_count"] = detail["count"].clone();
+            self.capacity_observation["offer_started_ns"] = json!(at);
+            self.capacity_observation["arrival_interval_ms"] =
+                detail["arrival_interval_ms"].clone();
+            self.capacity_observation["offered_interval_ms"] =
+                detail["offered_interval_ms"].clone();
+        }
         let event = json!({"schema":"cec-llwr-runtime-event-v1","index":index,
             "stage":stage,"offset_ns":at,"detail":detail});
         checked(
@@ -1770,15 +2034,24 @@ fn bulk(
     r.stop()?;
     let count = concurrent.measured_actions;
     let mut prepared = BTreeMap::new();
-    if cell == "M4" {
+    if matches!(cell, "M4" | "M4_CAPACITY") {
+        let proof_threads = concurrent
+            .preparation_resources
+            .as_ref()
+            .map(|v| v.shared_proof_threads)
+            .unwrap_or(4);
         let preparation_measurement =
             PreparationMeasurement::begin(checked(log.lock(), "JOURNAL_LOCK")?.origin);
         let shared_pool = Arc::new(checked(
             rayon::ThreadPoolBuilder::new()
-                .num_threads(concurrent.preparation_workers)
+                .num_threads(proof_threads)
                 .build(),
             "SHARED_PREPARATION_POOL",
         )?);
+        need(
+            shared_pool.current_num_threads() == proof_threads,
+            "SHARED_PREPARATION_POOL_READBACK",
+        )?;
         let preparation_environment = checked(
             environment.clone().with_shared_proof_pool(shared_pool),
             "SHARED_PREPARATION_ENVIRONMENT",
@@ -1788,7 +2061,8 @@ fn bulk(
             usize::MAX,
             "m4_shared_proof_pool_selected",
             json!({
-            "pool_width":concurrent.preparation_workers,"active_preparers":concurrent.preparation_workers,
+            "pool_width":proof_threads,"active_preparers":concurrent.preparation_workers,
+            "preparation_resources":concurrent.preparation_resources,
             "scope":"M4_before_offer_only","config_proof_threads_unchanged":2}),
         )?;
         let initial_resources = preparation_resources(&plan.run_directory);
@@ -1840,9 +2114,15 @@ fn bulk(
         drop(results);
         // The amended healthy profile validates a representative batch through
         // the same real preparation path before committing the remaining work.
-        // These eight held authorizations remain part of the declared corpus.
+        // All subset authorizations remain part of the declared corpus. New
+        // resource plans exercise at least two waves of selected preparers;
+        // field-absent historical healthy plans retain their eight-slot gate.
         let subset = if concurrent.preparation_deadline_seconds == 14400 {
-            8
+            concurrent
+                .preparation_resources
+                .as_ref()
+                .map(|v| v.representative_subset)
+                .unwrap_or(8)
         } else {
             count
         };
@@ -2029,7 +2309,8 @@ fn bulk(
                     }
                     let stopped = sender.stop();
                     issued?;
-                    stopped
+                    stopped?;
+                    event(&log, job.index, "issuer_cycle_complete", Value::Null)
                 })();
                 if let Err(error) = result {
                     event(&log, job.index, "failure", json!(error.0))?;
@@ -2141,7 +2422,7 @@ fn bulk(
                 pending.push_back(item);
                 break;
             }
-            if queried < concurrent.preparation_workers && item.due(now, budget, late_limit) {
+            if queried < RECIPIENT_QUERY_BATCH && item.due(now, budget, late_limit) {
                 let late = now >= item.deadline;
                 item.attempted(now, budget);
                 queried += 1;
@@ -2211,7 +2492,22 @@ fn bulk(
     Ok(())
 }
 
+fn initializer_settings_match(resources: &Value, selected: Option<usize>) -> bool {
+    let width = selected.unwrap_or(8);
+    (1..=32).contains(&width)
+        && *resources
+            == json!({
+        "checkpoint_interval_ms":15000,"proof_workers":2,"initializer_proof_threads":width,
+        "verification_workers":4,"node_proof_threads":1,"collector_workers":2,"max_pending":1024,
+        "max_per_peer":32,"request_timeout_ms":30000,"engine_workers":1,
+        "native_block_max_bytes":33554432,"aggregate_worker_budget":128})
+}
 fn shape(plan: &Plan, cell: &str) -> Result<()> {
+    need(
+        plan.initializer_proof_threads
+            .is_none_or(|width| (1..=32).contains(&width)),
+        "INITIALIZER_PLAN_WIDTH",
+    )?;
     need(
         plan.schema == "cec-wallet-end-to-end-plan-v4"
             && plan.run_id.len() == 32
@@ -2266,9 +2562,10 @@ fn shape(plan: &Plan, cell: &str) -> Result<()> {
                 )?;
             }
         }
-        "READINESS" | "M3" | "M4" => {
+        "READINESS" | "M3" | "M4" | "M4_CAPACITY" => {
             let count = match cell {
                 "READINESS" => 10,
+                "M4_CAPACITY" => 64,
                 "M3" => 100,
                 _ => 1000,
             };
@@ -2399,6 +2696,16 @@ fn run() -> Result<bool> {
         need(!validate_only, "VALIDATE_PLAN_HEALTHY_ONLY")?;
         return lifecycle::run(&args);
     }
+    // Offline validation can additionally bind the exact selected manifest;
+    // this mode never opens RuntimeEnvironment, wallets, native APIs or actors.
+    let initializer_manifest =
+        if validate_only && args.len() >= 2 && args[args.len() - 2] == "--initializer-manifest" {
+            let path = PathBuf::from(args.pop().ok_or(Failure("INITIALIZER_MANIFEST_PATH"))?);
+            args.pop();
+            Some(path)
+        } else {
+            None
+        };
     need(
         (args.len() == 6 || args.len() == 8)
             && args[0] == "--cell"
@@ -2422,11 +2729,20 @@ fn run() -> Result<bool> {
     let raw = read(&plan_path, MAX_PLAN)?;
     let plan: Plan = checked(serde_json::from_slice(&raw), "PLAN_ENCODING")?;
     shape(&plan, &cell)?;
+    if let Some(width) = plan.initializer_proof_threads {
+        need(
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(0)
+                >= width,
+            "INITIALIZER_PLAN_CPU_BUDGET_UNAVAILABLE",
+        )?;
+    }
     if !validate_only {
         private(&plan.run_directory, true)?;
         inside(&plan.run_directory, &plan_path)?;
     }
-    let concurrent_raw = if matches!(cell.as_str(), "READINESS" | "M3" | "M4") {
+    let concurrent_raw = if matches!(cell.as_str(), "READINESS" | "M3" | "M4" | "M4_CAPACITY") {
         need(args.len() == 8, "CONCURRENT_PLAN_REQUIRED")?;
         let path = PathBuf::from(&args[7]);
         if !validate_only {
@@ -2443,8 +2759,51 @@ fn run() -> Result<bool> {
         .transpose()?;
     if let Some(value) = &concurrent {
         concurrent_shape(value, &plan_path, &plan, &cell)?;
+        if value.release_profile.is_some() {
+            need(
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(0)
+                    >= 28,
+                "M4_RELEASE_CPU_BUDGET_UNAVAILABLE",
+            )?;
+            if cell == "M4" && !validate_only {
+                verify_capacity_prerequisite(value, &plan)?;
+            }
+        }
+        if let Some(resources) = &value.preparation_resources {
+            need(
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(0)
+                    >= resources.cpu_budget,
+                "PREPARATION_CPU_BUDGET_UNAVAILABLE",
+            )?;
+        }
     }
     if validate_only {
+        if let Some(path) = initializer_manifest {
+            let raw = read(&path, MAX_PLAN)?;
+            let manifest: Value = checked(
+                serde_json::from_slice(&raw),
+                "INITIALIZER_MANIFEST_ENCODING",
+            )?;
+            need(
+                hash(&raw) == plan.run_manifest_sha256
+                    && manifest["schema"] == "cec-lab-manifest-v0"
+                    && manifest["run_id"] == plan.run_id
+                    && manifest["mode"] == "cec"
+                    && initializer_settings_match(
+                        &manifest["resources"],
+                        plan.initializer_proof_threads,
+                    ),
+                "RUN_N9_SETTINGS",
+            )?;
+        }
+        println!(
+            "LLWR_RUNTIME_PLAN_INITIALIZER_THREADS={}",
+            plan.initializer_proof_threads.unwrap_or(8)
+        );
         return Ok(true);
     }
 
@@ -2469,12 +2828,7 @@ fn run() -> Result<bool> {
     )?;
     need(
         manifest["mode"] == "cec"
-            && manifest["resources"]
-                == json!({
-        "checkpoint_interval_ms":15000,"proof_workers":2,"initializer_proof_threads":8,
-        "verification_workers":4,"node_proof_threads":1,"collector_workers":2,"max_pending":1024,
-        "max_per_peer":32,"request_timeout_ms":30000,"engine_workers":1,
-        "native_block_max_bytes":33554432,"aggregate_worker_budget":128}),
+            && initializer_settings_match(&manifest["resources"], plan.initializer_proof_threads),
         "RUN_N9_SETTINGS",
     )?;
     let output_parent = plan
@@ -2591,11 +2945,13 @@ fn run() -> Result<bool> {
         origin,
         poll: PollBudget::from_plan(&plan),
         resumes: BTreeMap::new(),
+        capacity_observation: json!({}),
     }));
     let metadata = json!({"schema":"cec-llwr-runtime-benchmark-binding-v1","arm":"B1","cell":cell,
         "reference_plan_sha256":hash(&raw),"concurrent_plan_sha256":concurrent_raw.as_ref().map(|v|hash(v)),
         "concurrent_reference_path_equal":concurrent.as_ref().map(|v|v.reference_plan_file == plan_path),
         "manifest_sha256":plan.run_manifest_sha256,
+        "initializer_proof_threads":plan.initializer_proof_threads.unwrap_or(8),
         "adapter_sha256":file_hash(&checked(std::env::current_exe(),"EXECUTABLE_PATH")?)?,
         "clock":"shared-process-monotonic-offsets","runtime_retained":cell=="M2",
         "active_sender_limit":concurrent.as_ref().map(|v|v.issuer_workers).unwrap_or(1),
@@ -2604,15 +2960,19 @@ fn run() -> Result<bool> {
         "actual_sender_proof_jobs_bound":concurrent.as_ref().map(|v|v.issuer_workers).unwrap_or(1),
         "sender_submission_pool_threads_bound":if cell=="M2"{6}else{concurrent.as_ref().map(|v|v.issuer_workers*2).unwrap_or(2)},
         "recipient_submission_pool_threads_allocated_bound":if cell=="M2"{6}else{2},
-        "m4_preparation_shared_rayon_pool_width":if cell=="M4"{concurrent.as_ref().map(|v|v.preparation_workers)}else{None},
-        "m4_preparation_sender_submission_pool_threads_allocated_bound":if cell=="M4"{concurrent.as_ref().map(|v|v.preparation_workers*2)}else{None},
-        "m4_preparation_proof_jobs_bound":if cell=="M4"{concurrent.as_ref().map(|v|v.preparation_workers)}else{None},
+        "m4_preparation_shared_rayon_pool_width":if matches!(cell.as_str(),"M4"|"M4_CAPACITY"){concurrent.as_ref().map(|v|v.preparation_resources.as_ref().map(|r|r.shared_proof_threads).unwrap_or(4))}else{None},
+        "m4_preparation_resources":if matches!(cell.as_str(),"M4"|"M4_CAPACITY"){concurrent.as_ref().and_then(|v|v.preparation_resources.as_ref())}else{None},
+        "m4_preparation_sender_submission_pool_threads_allocated_bound":if matches!(cell.as_str(),"M4"|"M4_CAPACITY"){concurrent.as_ref().map(|v|v.preparation_workers*2)}else{None},
+        "m4_preparation_proof_jobs_bound":if matches!(cell.as_str(),"M4"|"M4_CAPACITY"){concurrent.as_ref().map(|v|v.preparation_workers)}else{None},
         "recipient_proof_jobs":0,"recipient_observation_workers_separate":true,
         "shared_genesis_crypto":true,"global_rayon_env":std::env::var("RAYON_NUM_THREADS").ok(),
         "client_transport_file_io":null,"client_transport_file_io_reason":"RuntimeClient_public_API_has_no_logical_IO_counters",
         "per_admitted_wallet_proof_threads":2,"measured_denominator":plan.actions.iter().filter(|a|a.sample==Sample::Measured).count(),
         "arrival_interval_ms":concurrent.as_ref().map(|v|v.arrival_interval_ms),
         "measurement_profile":concurrent.as_ref().and_then(|v|v.measurement_profile.as_deref()),
+        "release_profile":concurrent.as_ref().and_then(|v|v.release_profile.as_deref()),
+        "release_lane_cpu_opportunities":concurrent.as_ref().and_then(|v|v.release_profile.as_ref()).map(|_|28),
+        "release_resource_scope":"24_sender_network+2_recipient+2_reserve; native_coexecution72_separate; idle_OS_threads_unbounded_by_this_lane",
         "offered_interval_ms":concurrent.as_ref().map(|v|v.offered_interval_ms),
         "status_poll_interval_ms":plan.poll_interval_ms,"recipient_poll_interval_ms":plan.poll_interval_ms,
         "max_polls_per_action_per_role":plan.max_polls_per_action,
@@ -2656,7 +3016,7 @@ fn run() -> Result<bool> {
             "SHARED_BOOTSTRAP",
         )?;
         event(&log, usize::MAX, "shared_bootstrap_complete", Value::Null)?;
-        if matches!(cell.as_str(), "READINESS" | "M3" | "M4") {
+        if matches!(cell.as_str(), "READINESS" | "M3" | "M4" | "M4_CAPACITY") {
             bulk(
                 &environment,
                 &slots,
@@ -2702,14 +3062,21 @@ fn run() -> Result<bool> {
         .iter()
         .filter(|a| a.sample == Sample::Measured)
         .count();
-    let pass = result.is_ok() && !state.failed && unresolved == 0 && measured_pass == denominator;
-    let final_value = json!({"schema":"cec-llwr-runtime-healthy-trace-v1","arm":"B1","cell":cell,
+    let mut pass =
+        result.is_ok() && !state.failed && unresolved == 0 && measured_pass == denominator;
+    let mut final_value = json!({"schema":"cec-llwr-runtime-healthy-trace-v1","arm":"B1","cell":cell,
         "binding":metadata,"status":if pass{"PASS"}else{"FAIL"},"run_error":result.err().map(|e|e.0),
         "observations":state.rows,"actual_backend_report_files":state.report_refs,
         "counts_including_warmups":{"timely":timely,"late":late,"failed_or_refused":refused,
             "not_dispatched":not_dispatched,"unknown":unresolved},
         "measured_denominator":denominator,"measured_timely_spendable":measured_pass,
         "finished_ns":ns(origin),"stage_metrics_unavailable_are_null":true});
+    if cell == "M4_CAPACITY" {
+        final_value["release_capacity_observation"] = state.capacity_observation.clone();
+        final_value["release_capacity_gate"] = capacity_gate(&final_value);
+        pass &= final_value["release_capacity_gate"]["status"] == "PASS";
+        final_value["status"] = json!(if pass { "PASS" } else { "FAIL" });
+    }
     checked(state.journal.sync_all(), "JOURNAL_IO")?;
     write_new(&plan.output_directory.join("trace.json"), &final_value)?;
     Ok(pass)
@@ -2919,6 +3286,7 @@ mod plan_tests {
                 max: 10,
             },
             resumes: BTreeMap::new(),
+            capacity_observation: json!({}),
         }));
         let legacy = RuntimeOpenOptions {
             migrate_legacy: true,
@@ -3160,7 +3528,38 @@ mod plan_tests {
             max_exact_retries: 2,
             drain_seconds: Some(600),
             serial_completion_seconds: None,
+            initializer_proof_threads: None,
             actions,
+        }
+    }
+    #[test]
+    fn initializer_manifest_selection_is_exact_and_omitted_plans_stay_eight() {
+        let mut resources = json!({"checkpoint_interval_ms":15000,"proof_workers":2,"initializer_proof_threads":8,
+            "verification_workers":4,"node_proof_threads":1,"collector_workers":2,"max_pending":1024,
+            "max_per_peer":32,"request_timeout_ms":30000,"engine_workers":1,
+            "native_block_max_bytes":33554432,"aggregate_worker_budget":128});
+        assert!(initializer_settings_match(&resources, None));
+        assert!(!initializer_settings_match(&resources, Some(32)));
+        resources["initializer_proof_threads"] = json!(32);
+        assert!(initializer_settings_match(&resources, Some(32)));
+        assert!(!initializer_settings_match(&resources, None));
+        assert!(!initializer_settings_match(&resources, Some(31)));
+        resources["verification_workers"] = json!(5);
+        assert!(!initializer_settings_match(&resources, Some(32)));
+        for width in [0, 33] {
+            assert!(!initializer_settings_match(&resources, Some(width)));
+        }
+    }
+    #[test]
+    fn initializer_reference_shape_rejects_invalid_width_without_changing_actions() {
+        let mut reference = plan(vec![action(0, Sample::Measured)]);
+        for width in [1, 8, 32] {
+            reference.initializer_proof_threads = Some(width);
+            assert!(shape(&reference, "M1").is_ok());
+        }
+        for width in [0, 33] {
+            reference.initializer_proof_threads = Some(width);
+            assert!(shape(&reference, "M1").is_err());
         }
     }
     #[test]
@@ -3243,6 +3642,55 @@ mod plan_tests {
         let mut row = concurrent("M4");
         row.measurement_profile = Some("LLWR-HEALTHY-M1M5-COMPLETION".into());
         assert!(concurrent_shape(&row, reference, &value, "M4").is_err());
+    }
+    #[test]
+    fn healthy_m4_thread_budget_binds_workers_pool_subset_and_original_windows() {
+        assert_eq!(RECIPIENT_QUERY_BATCH, 4);
+        let value = plan(vec![]);
+        let reference = Path::new("/run/reference.json");
+        for budget in [5_usize, 8, 16, 32] {
+            let workers = (budget - 2) / 3;
+            let mut row = concurrent("M4");
+            row.preparation_deadline_seconds = 14400;
+            row.preparation_workers = workers;
+            row.preparation_resources = Some(PreparationResources {
+                schema: "cec-llwr-m4-preparation-resources-v1".into(),
+                requested_cpu_threads: 32,
+                effective_cpu_count: budget,
+                cpu_budget: budget,
+                reserved_cpu_threads: 2,
+                native_helper_cpu_threads: 2,
+                preparation_workers: workers,
+                shared_proof_threads: workers,
+                representative_subset: 8.max(2 * workers),
+            });
+            assert!(concurrent_shape(&row, reference, &value, "M4").is_ok());
+            row.preparation_resources
+                .as_mut()
+                .unwrap()
+                .shared_proof_threads += 1;
+            assert!(concurrent_shape(&row, reference, &value, "M4").is_err());
+            row.preparation_resources
+                .as_mut()
+                .unwrap()
+                .shared_proof_threads -= 1;
+            row.preparation_resources
+                .as_mut()
+                .unwrap()
+                .representative_subset += 1;
+            assert!(concurrent_shape(&row, reference, &value, "M4").is_err());
+            row.preparation_resources
+                .as_mut()
+                .unwrap()
+                .representative_subset -= 1;
+            row.offered_interval_ms += 1;
+            assert!(concurrent_shape(&row, reference, &value, "M4").is_err());
+            assert!(!preparation_resource_shape(&row, "M3"));
+        }
+        assert!(preparation_resource_shape(&concurrent("M4"), "M4"));
+        let mut legacy = concurrent("M4");
+        legacy.preparation_workers = 15;
+        assert!(!preparation_resource_shape(&legacy, "M4"));
     }
     #[test]
     fn subset_resource_gate_fails_closed_and_preserves_headroom() {
@@ -3346,9 +3794,330 @@ mod plan_tests {
             action_deadline_seconds: 300,
             preparation_deadline_seconds: 7200,
             preparation_workers: 4,
+            preparation_resources: None,
             issuer_workers: 2,
+            release_profile: None,
+            capacity_gate_trace_file: None,
+            capacity_reference_plan_file: None,
+            capacity_concurrent_plan_file: None,
         }
     }
+    fn release_concurrent(cell: &str) -> ConcurrentPlan {
+        let mut row = concurrent(cell);
+        row.schema = RELEASE_SCHEMA.into();
+        row.release_profile = Some(RELEASE_PROFILE.into());
+        row.issuer_workers = 12;
+        row.measured_actions = if cell == "M4_CAPACITY" { 64 } else { 1000 };
+        row.kind = "consensus_only".into();
+        row.offered_interval_ms = row.measured_actions as u64 * 250;
+        row.preparation_deadline_seconds = if cell == "M4_CAPACITY" { 1800 } else { 14400 };
+        row.preparation_workers = 10;
+        row.preparation_resources = Some(PreparationResources {
+            schema: "cec-llwr-m4-preparation-resources-v1".into(),
+            requested_cpu_threads: 32,
+            effective_cpu_count: 32,
+            cpu_budget: 32,
+            reserved_cpu_threads: 2,
+            native_helper_cpu_threads: 2,
+            preparation_workers: 10,
+            shared_proof_threads: 10,
+            representative_subset: 20,
+        });
+        if cell == "M4" {
+            row.capacity_gate_trace_file = Some(PathBuf::from("/run/control/trace.json"));
+            row.capacity_reference_plan_file = Some(PathBuf::from("/run/control/reference.json"));
+            row.capacity_concurrent_plan_file = Some(PathBuf::from("/run/control/concurrent.json"));
+        }
+        row
+    }
+    #[test]
+    fn prospective_release_shape_is_explicit_and_keeps_general_v5_unchanged() {
+        let reference = Path::new("/run/reference.json");
+        let value = plan(vec![]);
+        for cell in ["M4", "M4_CAPACITY"] {
+            let mut row = release_concurrent(cell);
+            assert!(concurrent_shape(&row, reference, &value, cell).is_ok());
+            row.arrival_interval_ms = 251;
+            row.offered_interval_ms = row.measured_actions as u64 * 251;
+            assert!(concurrent_shape(&row, reference, &value, cell).is_err());
+            row.arrival_interval_ms = 250;
+            row.offered_interval_ms = row.measured_actions as u64 * 250;
+            row.issuer_workers = 2;
+            assert!(concurrent_shape(&row, reference, &value, cell).is_err());
+        }
+        let mut old = concurrent("M4");
+        old.issuer_workers = 12;
+        assert!(concurrent_shape(&old, reference, &value, "M4").is_err());
+        let mut release = release_concurrent("M4");
+        release.capacity_gate_trace_file = None;
+        assert!(concurrent_shape(&release, reference, &value, "M4").is_err());
+        assert!(!release_plan_shape(
+            &release_concurrent("M4_CAPACITY"),
+            "M3"
+        ));
+        let schema: Value = serde_json::from_str(RELEASE_PLAN_SCHEMA).unwrap();
+        assert_eq!(schema["$id"], RELEASE_SCHEMA);
+        assert_eq!(schema["properties"]["issuer_workers"]["const"], 12);
+    }
+    fn capacity_fixture() -> Value {
+        let rows = (0usize..65).map(|index| {
+            let start = 10_000_000_000_u64 + index.saturating_sub(1) as u64 * 250_000_000;
+            json!({"index":index,"sample":if index==0 {"warmup"}else{"measured"},"status":"PASS","timely":true,"dispatched":true,"admitted":true,
+                "authenticated_final":true,"checkpointed":true,"spendable":true,
+                "observed_in_late_census":false,"started_ns":start,"finished_ns":start+1_000_000_000,
+                "deadline_ns":start+300_000_000_000_u64,
+                "offsets_ns":{"bounded_worker_admitted":start,"issuer_cycle_complete":start+1_000_000_000}})
+        }).collect::<Vec<_>>();
+        json!({"observations":rows,"release_capacity_observation":{"held_count":64,"held_at_ns":9_000_000_000_u64,
+            "offer_count":64,"offer_started_ns":10_000_000_000_u64,"arrival_interval_ms":250,"offered_interval_ms":16000}})
+    }
+    #[test]
+    fn capacity_gate_requires_held_population_admission_queue_full_cycles_and_timely_authentication()
+     {
+        let trace = capacity_fixture();
+        let gate = capacity_gate(&trace);
+        assert_eq!(gate["status"], "PASS");
+        assert_eq!(gate["issuer_cycle_total_ns"], 64_000_000_000_u64);
+        let mut changed = trace.clone();
+        changed["release_capacity_observation"]["held_count"] = json!(63);
+        assert_eq!(capacity_gate(&changed)["status"], "FAIL");
+        changed = trace.clone();
+        changed["observations"][1]["offsets_ns"]["bounded_worker_admitted"] =
+            json!(10_250_000_001_u64);
+        assert_eq!(capacity_gate(&changed)["status"], "FAIL");
+        changed = trace.clone();
+        changed["observations"][64]["offsets_ns"]["bounded_worker_admitted"] =
+            json!(26_000_000_000_u64);
+        assert_eq!(capacity_gate(&changed)["status"], "FAIL");
+        changed = trace.clone();
+        for row in changed["observations"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .skip(1)
+        {
+            row["offsets_ns"]["issuer_cycle_complete"] =
+                json!(row["started_ns"].as_u64().unwrap() + 2_500_000_001);
+        }
+        assert_eq!(capacity_gate(&changed)["status"], "FAIL");
+        for key in ["timely", "authenticated_final", "checkpointed", "spendable"] {
+            changed = trace.clone();
+            changed["observations"][0][key] = json!(false);
+            assert_eq!(capacity_gate(&changed)["status"], "FAIL");
+        }
+    }
+    #[test]
+    fn public_file_capacity_prerequisite_binds_episode_manifest_paths_adapter_and_presence() {
+        // Public synthetic DATA exercises the real pre-preparation guard. No
+        // RuntimeEnvironment, wallet, actor, native API or proof is opened.
+        let root = std::env::temp_dir().join(format!(
+            "cec-capacity-prerequisite-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        make_dir(&root).unwrap();
+        let controls = root.join("evidence/M4_CAPACITY/plans");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(controls.join("trace"))
+            .unwrap();
+        let reference_path = controls.join("reference-plan.json");
+        let concurrent_path = controls.join("concurrent-plan.json");
+        let trace_path = controls.join("trace/trace.json");
+        let mut main = plan(
+            (0..1001)
+                .map(|index| {
+                    let mut action = action(
+                        index,
+                        if index == 0 {
+                            Sample::Warmup
+                        } else {
+                            Sample::Measured
+                        },
+                    );
+                    action.sender_config = root.join(format!("wallet-configs/main-s{index}.json"));
+                    action.recipient_config = root.join("wallet-configs/main-recipient.json");
+                    action
+                })
+                .collect(),
+        );
+        main.run_directory = root.clone();
+        main.output_directory = root.join("evidence/M4/plans/trace");
+        main.initializer_proof_threads = Some(32);
+        let actions = (0..65).map(|index| json!({
+            "sample":if index == 0 {"warmup"}else{"measured"},
+            "sender_config":root.join(format!("wallet-configs/control-s{index}.json")),
+            "recipient_config":root.join(if index == 0 {"wallet-configs/control-warm-r.json"} else {"wallet-configs/control-r.json"}),
+            "request_file":controls.join(format!("requests/{index:04}.json")),
+            "deadline_seconds":300,"depends_on":null})).collect::<Vec<_>>();
+        let reference = json!({"schema":"cec-wallet-end-to-end-plan-v4","run_directory":root,
+            "run_id":main.run_id,"run_manifest_sha256":main.run_manifest_sha256,
+            "output_directory":controls.join("trace"),"poll_interval_ms":1000,"max_polls_per_action":300,
+            "artifact_timeout_ms":2000,"max_exact_retries":2,"drain_seconds":600,
+            "initializer_proof_threads":32,"actions":actions});
+        write_new(&reference_path, &reference).unwrap();
+        let resources = release_concurrent("M4_CAPACITY")
+            .preparation_resources
+            .unwrap();
+        let concurrent = json!({"schema":RELEASE_SCHEMA,"release_profile":RELEASE_PROFILE,
+            "reference_plan_file":reference_path,"kind":"consensus_only","measured_actions":64,
+            "arrival_interval_ms":250,"offered_interval_ms":16000,"drain_seconds":600,
+            "artifact_poll_interval_ms":1000,"history_poll_interval_ms":1000,"observer_roles":2,"retry_rounds":2,
+            "action_deadline_seconds":300,"preparation_deadline_seconds":1800,"preparation_workers":10,
+            "preparation_resources":resources,"issuer_workers":12});
+        write_new(&concurrent_path, &concurrent).unwrap();
+        let mut trace = capacity_fixture();
+        trace["schema"] = json!("cec-llwr-runtime-healthy-trace-v1");
+        trace["arm"] = json!("B1");
+        trace["cell"] = json!("M4_CAPACITY");
+        trace["status"] = json!("PASS");
+        trace["binding"] = json!({"cell":"M4_CAPACITY","release_profile":RELEASE_PROFILE,
+            "reference_plan_sha256":file_hash(&reference_path).unwrap(),
+            "concurrent_plan_sha256":file_hash(&concurrent_path).unwrap(),
+            "manifest_sha256":main.run_manifest_sha256,
+            "adapter_sha256":file_hash(&std::env::current_exe().unwrap()).unwrap(),
+            "action_seconds":300,"drain_seconds":600,"active_sender_limit":12,
+            "arrival_interval_ms":250,"offered_interval_ms":16000});
+        for (index, row) in trace["observations"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            row["tx_id_hex"] = json!(format!("{:064x}", index + 1));
+        }
+        trace["release_capacity_gate"] = capacity_gate(&trace);
+        write_new(&trace_path, &trace).unwrap();
+        let reference_raw = fs::read(&reference_path).unwrap();
+        let concurrent_raw = fs::read(&concurrent_path).unwrap();
+        let trace_raw = fs::read(&trace_path).unwrap();
+        let mut value = release_concurrent("M4");
+        value.capacity_reference_plan_file = Some(reference_path.clone());
+        value.capacity_concurrent_plan_file = Some(concurrent_path.clone());
+        value.capacity_gate_trace_file = Some(trace_path.clone());
+        assert!(verify_capacity_prerequisite(&value, &main).is_ok());
+
+        let mut foreign = reference.clone();
+        foreign["run_directory"] = json!(root.join("foreign"));
+        fs::write(&reference_path, serde_json::to_vec(&foreign).unwrap()).unwrap();
+        assert_eq!(
+            verify_capacity_prerequisite(&value, &main).unwrap_err().0,
+            "M4_CAPACITY_FRESH_CONTROL_BINDING"
+        );
+        fs::write(&reference_path, &reference_raw).unwrap();
+        foreign = reference.clone();
+        foreign["run_manifest_sha256"] = json!("c".repeat(64));
+        fs::write(&reference_path, serde_json::to_vec(&foreign).unwrap()).unwrap();
+        assert_eq!(
+            verify_capacity_prerequisite(&value, &main).unwrap_err().0,
+            "M4_CAPACITY_FRESH_CONTROL_BINDING"
+        );
+        fs::write(&reference_path, &reference_raw).unwrap();
+        foreign = reference.clone();
+        foreign["initializer_proof_threads"] = json!(8);
+        fs::write(&reference_path, serde_json::to_vec(&foreign).unwrap()).unwrap();
+        assert_eq!(
+            verify_capacity_prerequisite(&value, &main).unwrap_err().0,
+            "M4_CAPACITY_FRESH_CONTROL_BINDING"
+        );
+        fs::write(&reference_path, &reference_raw).unwrap();
+
+        value.capacity_gate_trace_file = Some(root.join("evidence/foreign/plans/trace/trace.json"));
+        assert_eq!(
+            verify_capacity_prerequisite(&value, &main).unwrap_err().0,
+            "M4_CAPACITY_EXACT_CONTROL_PATHS"
+        );
+        value.capacity_gate_trace_file = Some(trace_path.clone());
+        for field in [
+            "adapter_sha256",
+            "manifest_sha256",
+            "reference_plan_sha256",
+            "concurrent_plan_sha256",
+        ] {
+            let mut changed = trace.clone();
+            changed["binding"][field] = json!("0".repeat(64));
+            fs::write(&trace_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert_eq!(
+                verify_capacity_prerequisite(&value, &main).unwrap_err().0,
+                "M4_CAPACITY_TRACE_BINDING"
+            );
+        }
+        fs::write(&trace_path, &trace_raw).unwrap();
+        let mut changed = trace.clone();
+        changed["observations"][1]["authenticated_final"] = json!(false);
+        changed["release_capacity_gate"] = capacity_gate(&changed);
+        fs::write(&trace_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert_eq!(
+            verify_capacity_prerequisite(&value, &main).unwrap_err().0,
+            "M4_CAPACITY_GATE_REQUIRED_BEFORE_PREPARATION"
+        );
+        fs::write(&trace_path, &trace_raw).unwrap();
+        fs::rename(&trace_path, controls.join("trace/public-saved.json")).unwrap();
+        assert_eq!(
+            verify_capacity_prerequisite(&value, &main).unwrap_err().0,
+            "PATH_IO"
+        );
+        fs::rename(controls.join("trace/public-saved.json"), &trace_path).unwrap();
+        assert_eq!(fs::read(&reference_path).unwrap(), reference_raw);
+        assert_eq!(fs::read(&concurrent_path).unwrap(), concurrent_raw);
+        assert_eq!(fs::read(&trace_path).unwrap(), trace_raw);
+        assert!(verify_capacity_prerequisite(&value, &main).is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn capacity_observation_is_recorded_from_actual_global_events() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-capacity-events-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        make_dir(&root).unwrap();
+        let journal = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(root.join("events.jsonl"))
+            .unwrap();
+        let mut evidence = Evidence {
+            directory: root.clone(),
+            journal,
+            rows: vec![],
+            failed: false,
+            report_sequence: 0,
+            report_refs: vec![],
+            origin: Instant::now(),
+            poll: PollBudget {
+                interval: Duration::from_secs(1),
+                max: 300,
+            },
+            resumes: BTreeMap::new(),
+            capacity_observation: json!({}),
+        };
+        evidence
+            .emit(
+                usize::MAX,
+                "all_genuine_proofs_held_before_offer",
+                json!({"count":64,"invocation_ns":8}),
+            )
+            .unwrap();
+        evidence.emit(usize::MAX,"fixed_offer_window_started",json!({"count":64,"invocation_ns":9,"arrival_interval_ms":250,"offered_interval_ms":16000})).unwrap();
+        assert_eq!(
+            evidence.capacity_observation,
+            json!({"held_count":64,"held_at_ns":8,"offer_count":64,
+            "offer_started_ns":9,"arrival_interval_ms":250,"offered_interval_ms":16000})
+        );
+        drop(evidence);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn concurrent_binding_rejects_old_m3_cadence_foreign_reference_and_worker_swap() {
         let reference = Path::new("/run/reference.json");
@@ -3472,6 +4241,7 @@ mod plan_tests {
                 max: 300,
             },
             resumes: BTreeMap::new(),
+            capacity_observation: json!({}),
         }));
         user_action(&log, 0, Instant::now(), Value::Null).unwrap();
         event(&log, 0, "failure", json!("ACTION_DEADLINE_UNKNOWN")).unwrap();

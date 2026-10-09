@@ -1222,7 +1222,7 @@ class Run:
 
 def initializer_proof_threads(plan: dict) -> int:
     threads = plan["local"].get("initializer_proof_threads", 8)
-    require(type(threads) is int and 1 <= threads <= 8, "INITIALIZER_PROOF_THREADS_BOUND")
+    require(type(threads) is int and 1 <= threads <= 32, "INITIALIZER_PROOF_THREADS_BOUND")
     return threads
 
 

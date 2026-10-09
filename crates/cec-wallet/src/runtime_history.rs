@@ -21,7 +21,6 @@ const MAX_HTTP: usize = 64 * 1024 * 1024;
 const MAX_BLOCK: usize = 48 * 1024 * 1024;
 const MAX_COMMIT: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_TURN: u64 = 2048;
-const MAX_BUSY_READ_ATTEMPTS: u8 = 8;
 const BUSY_READ_BACKOFF: Duration = Duration::from_millis(25);
 
 #[derive(Clone)]
@@ -152,6 +151,9 @@ fn add(counter: &mut u64, amount: u64) -> Result<(), HistoryError> {
 /// Retry only an explicitly returned API Busy for the same public read. Cache
 /// leases, evidence checks, transport failures and signing are never retried.
 /// Every attempt and backoff remains inside the caller's original deadline.
+/// A separate small attempt ceiling would reject valid concurrent readers while
+/// capacity is temporarily occupied. The nonzero backoff bounds request rate;
+/// cancellation and the unchanged absolute deadline bound the entire wait.
 fn checkpoint_page(
     config: &HistoryConfig,
     height: u64,
@@ -159,12 +161,13 @@ fn checkpoint_page(
     deadline: Instant,
     work: &mut HistoryWork,
 ) -> Result<serde_json::Value, HistoryError> {
-    for attempt in 0..MAX_BUSY_READ_ATTEMPTS {
+    let mut retry = false;
+    loop {
         control(cancel, deadline)?;
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .ok_or(HistoryError::Deadline)?;
-        if attempt > 0 {
+        if retry {
             add(&mut work.busy_read_retries, 1)?;
         }
         add(&mut work.requests_attempted, 1)?;
@@ -190,9 +193,7 @@ fn checkpoint_page(
                 }
                 add(&mut work.api_busy_responses, 1)?;
                 control(cancel, deadline)?;
-                if attempt + 1 == MAX_BUSY_READ_ATTEMPTS {
-                    return Err(HistoryError::ApiBusy);
-                }
+                retry = true;
                 let remaining = deadline
                     .checked_duration_since(Instant::now())
                     .ok_or(HistoryError::Deadline)?;
@@ -200,7 +201,6 @@ fn checkpoint_page(
             }
         }
     }
-    Err(HistoryError::ApiBusy)
 }
 fn publish(
     cache: &Path,

@@ -502,6 +502,47 @@ the operation unresolved. Preserve its data and report the exact fixed error
 code instead of treating a smaller scan or omitted entry as successful replay.
 ## Explicit native and privacy-test invocations
 
+New healthy LLWR declarations resolve `cec-support/config/resource-policy.json`
+once. Its default ceilings allow up to 32 initializer and M4 preparation CPU
+threads; `CEC_RESOURCE_CONFIG` or `--resource-config` selects an explicit policy.
+If the default file is absent, the built-in ceiling is eight. The complete policy
+snapshot, config path/hash, CPU observations and selections are pinned in the
+declaration, and execution never reloads changed config.
+The planner intersects process affinity with every visible cgroup-v2 ancestor
+CPU quota, rounded down (a positive fractional CPU allows one worker). It selects `budget = min(ceiling, effective CPUs)`,
+reserves two CPU slots for other work, and gives both preparers and the shared
+proof pool `floor((budget - 2) / 3)` threads. Each native verifier child uses
+`GOMAXPROCS=2` independently of the controller environment, so two CPU slots
+per preparer account for that helper opportunity. A 32-CPU budget therefore
+selects 10 preparers and 10 shared proof threads. Budgets below five or unavailable
+non-root quota observations refuse before initialization. The cgroup root has
+no `cpu.max`, as specified by the [kernel cgroup-v2 interface](https://docs.kernel.org/admin-guide/cgroup-v2.html).
+
+Use `--m4-preparation-cpu-threads 8` on the maintained
+`scripts/cec-llwr-benchmark-candidate.py plan` command for a lower ceiling.
+Use `--initializer-proof-threads` for a lower initializer width within its policy
+ceiling. The initializer accepts 1..32 with exact pool readback before fresh keys;
+legacy absent fields still default to eight. Initialization and runtime are
+separate phases, so their aggregate opportunity is the maximum of the two.
+The healthy profile enables this policy by default; historical plans without
+`m4_preparation_resources` retain four preparers, a four-thread shared pool and
+the eight-action subset gate. New plans bind the CPU observation, selected
+workers/pool and `max(8, 2 * preparers)` subset before any debit. The subset's
+actual held proofs remain part of the original 1,000-action corpus.
+
+The shared policy applies to maintained launchers and new declarations. Direct
+Cargo commands and sensitive serial selectors retain their explicit values,
+including the conservative native-suite command below.
+
+This is a planning budget, not CPU enforcement or a limit of 32 operating-system
+threads. Native verification helpers, submission/control threads and validators
+also exist; other simultaneous jobs require a lower declared ceiling. Each
+wallet keeps its own sole writer, keys, durable intent and validated proof.
+The 250-second M4 offer, 300-second action and 600-second drain windows remain
+fixed. Worker counts and pools are constructed once; active episodes cannot
+resize. A changed declaration needs a new source/artifact qualification and
+authorized episode, and higher concurrency makes no speedup guarantee.
+
 The normal wallet native suite can include its real-proof test while excluding
 the separately configured export scan:
 

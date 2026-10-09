@@ -14,7 +14,7 @@ fn proof_builder_pool_boundary_routes_only_builder_and_restores_caller() {
         17
     });
     assert_eq!(legacy, 17);
-    for width in [1, 8] {
+    for width in [1, 8, 10, 32] {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(width)
             .build()

@@ -44,6 +44,43 @@ def row(pid, start=1, state='S'):
             'ppid': os.getpid(), 'group': pid, 'session': pid}
 
 
+class MetadataLimitRegressions(unittest.TestCase):
+    def test_default_read_and_pin_accept_large_complete_receipts(self):
+        with tempfile.TemporaryDirectory(prefix='llwr-public-metadata-') as directory:
+            path = Path(directory) / 'receipt.json'
+            prefix, suffix = b'{"public_fixture":"', b'"}'
+            for size in (9 * 1024**2, 16 * 1024**2):
+                with self.subTest(size=size):
+                    raw = prefix + b'x' * (size - len(prefix) - len(suffix)) + suffix
+                    path.write_bytes(raw)
+                    path.chmod(0o600)
+                    value, digest = S.read_json(path, mode=0o600)
+                    observed, count = S.observe(path, mode=0o600)
+                    self.assertEqual((observed, count), (digest, size))
+                    self.assertEqual(len(value['public_fixture']), size - len(prefix) - len(suffix))
+
+    def test_default_read_and_pin_refuse_above_new_finite_limit(self):
+        with tempfile.TemporaryDirectory(prefix='llwr-public-metadata-') as directory:
+            path = Path(directory) / 'oversized.json'
+            with path.open('wb') as stream:
+                stream.truncate(16 * 1024**2 + 1)
+            path.chmod(0o600)
+            with self.assertRaisesRegex(S.Refused, '^JSON_METADATA$'):
+                S.read_json(path, mode=0o600)
+            with self.assertRaisesRegex(S.Refused, '^PIN_METADATA$'):
+                S.observe(path, mode=0o600)
+
+    def test_json_permission_and_duplicate_checks_remain(self):
+        with tempfile.TemporaryDirectory(prefix='llwr-public-metadata-') as directory:
+            path = Path(directory) / 'receipt.json'
+            path.write_text('{"public_fixture":1,"public_fixture":2}')
+            path.chmod(0o400)
+            with self.assertRaisesRegex(S.Refused, '^JSON_MODE$'):
+                S.read_json(path, mode=0o600)
+            with self.assertRaisesRegex(S.Refused, '^JSON_DUPLICATE$'):
+                S.read_json(path, mode=0o400)
+
+
 class ProcObservationRegressions(unittest.TestCase):
     def test_real_disappeared_proc_inode_never_becomes_foreign_or_owned(self):
         # Retain a real lookup's inode across exit/getattr. Only the scheduling

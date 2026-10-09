@@ -29,6 +29,7 @@ import time
 import uuid
 
 from cec_payment100_stats import ResourceSampler, summarize_ns, interval_cpu
+from cec_resource_policy import load_policy, select_threads
 
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = Path('/media/echo/WD4TB1/privacy_coin/cec-support').resolve()
@@ -733,7 +734,9 @@ def export(base, smoke):
     dump(staging/'summary.json',result)
     dump(staging/'manifest.json',dict(run_name=base.name,code_commit=manifest['code_commit'],source=source,
         binaries={k:dict(sha256=v['sha256']) for k,v in manifest['binaries'].items()},
-        profile_id_hex=manifest['profile_id_hex'],configuration=CONFIG,plan_public={k:v for k,v in read(base/'plan.json').items() if k!='wallets'},
+        profile_id_hex=manifest['profile_id_hex'],configuration=CONFIG,
+        build_resource_policy=phases.get('build_resource_policy'),
+        plan_public={k:v for k,v in read(base/'plan.json').items() if k!='wallets'},
         monotonic_clock='CLOCK_MONOTONIC integer nanoseconds; same host, boot and time namespace; no wall clock subtraction'))
     dump(staging/'preparation.json',phases)
     shutil.copyfile(base/'preparation/generation-timings.json',staging/'generation-timings.json')
@@ -817,6 +820,8 @@ def main():
     parser.add_argument('--smoke',action='store_true')
     parser.add_argument('--worker',type=Path,help=argparse.SUPPRESS)
     parser.add_argument('--skip-build',action='store_true',help='reuse already source-matched optimized locked binaries')
+    parser.add_argument('--resource-config',type=Path,help='execution defaults; workload settings remain fixed')
+    parser.add_argument('--jobs',type=int,help='lower override of the configured Cargo ceiling')
     parser.add_argument('--export',type=Path,help='export an already stopped retained run')
     parser.add_argument('--rerun-of',type=Path,help='identify the one retained failed preparation/run this fresh rerun succeeds')
     args=parser.parse_args()
@@ -825,11 +830,16 @@ def main():
         export(args.export.resolve(),args.smoke);return 0
     if args.worker:
         return worker(args.worker.resolve(),args.smoke)
+    # Reusing source-matched binaries does not consume a new build budget or
+    # reinterpret a retained run through today's execution configuration.
+    policy=None if args.skip_build else load_policy(args.resource_config)
+    cargo_jobs=None if args.skip_build else select_threads(policy,'cargo_jobs',args.jobs)
     start=NS()
     name=time.strftime('%Y%m%dT%H%M%SZ',time.gmtime())+('-smoke-' if args.smoke else '-rerun02-' if args.rerun_of else '-measured-')+uuid.uuid4().hex[:8]
     base=ROOT/'.local/payment100'/name
     base.mkdir(mode=0o700,parents=True)
-    prep=dict(preparation_start_ns=start)
+    prep=dict(preparation_start_ns=start,
+              build_resource_policy=dict(policy=policy,cargo_jobs=cargo_jobs,build_requested=not args.skip_build))
     if args.rerun_of:
         if not (args.rerun_of.resolve()/'cleanup.json').exists():raise RuntimeError('RETAINED_STOPPED_PREDECESSOR_REQUIRED')
         prep['retained_predecessor']=args.rerun_of.name
@@ -837,9 +847,9 @@ def main():
     dump(base/'preparation.json',prep)
     commands=Commands(base)
     if not args.skip_build:
-        build=commands.run('build',['cargo','build','--locked','--offline','--release','--jobs','8',
+        build=commands.run('build',['cargo','build','--locked','--offline','--release','--jobs',str(cargo_jobs),
             '-p','cec-wallet','-p','cec-node','-p','cec-lab','--bins'],900)
-        privacy=commands.run('build-privacy',['cargo','build','--locked','--offline','--release','--jobs','8',
+        privacy=commands.run('build-privacy',['cargo','build','--locked','--offline','--release','--jobs',str(cargo_jobs),
             '-p','cec-wallet','--example','payment100_privacy'],600)
         if build['exit_code'] or privacy['exit_code']:return 1
         prep['build']=dict(start_ns=build['start_ns'],end_ns=privacy['end_ns'])

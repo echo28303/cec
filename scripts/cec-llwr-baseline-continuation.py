@@ -238,8 +238,12 @@ def diagnosis(prior_directory):
                 cause="NOT_ESTABLISHED_BY_COUNTS_ONLY", private_payloads_exported=False)
 
 
-def raw_evidence_hashes(output):
+def raw_evidence_hashes(output, maximum_files=65536):
     """Hash this new evidence tree only; content remains in private storage."""
+    # All maintained future callers share this finite allowance. Explicit lower
+    # limits remain possible; the byte and regular-file guards are unchanged.
+    need(type(maximum_files) is int and 1 <= maximum_files <= 65536,
+         "RAW_EVIDENCE_FILE_LIMIT")
     hashes, total = {}, 0
     for directory, dirs, files in os.walk(output, followlinks=False):
         for name in dirs:
@@ -251,7 +255,7 @@ def raw_evidence_hashes(output):
                 continue
             info = path.lstat(); total += info.st_size
             need(stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode)
-                 and len(hashes) < 20000 and total <= 4 * 1024**3, "RAW_EVIDENCE_BOUND")
+                 and len(hashes) < maximum_files and total <= 4 * 1024**3, "RAW_EVIDENCE_BOUND")
             hashes[relative] = digest(path)
     return hashes
 

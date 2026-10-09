@@ -9,11 +9,83 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 SPEC = importlib.util.spec_from_file_location("cec_dev", ROOT / "scripts/cec-dev.py")
 DEV = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(DEV)
+
+
+class DevelopmentResourceSettings(unittest.TestCase):
+    def policy(self, effective=32, rayon=4, tests=4):
+        return {"effective_cpu_threads": effective, "ceilings": {
+            "cargo_jobs": min(32, effective), "rayon_threads": min(rayon, effective),
+            "test_workers": min(tests, effective)}}
+
+    def test_defaults_and_explicit_lower_limits_account_for_helper_overlap(self):
+        selected = DEV.thread_settings(self.policy())
+        self.assertEqual(selected["aggregate_test_cpu_threads"], 24)
+        selected = DEV.thread_settings(self.policy(), jobs=8, rayon=2, test_threads=2)
+        self.assertEqual(selected["aggregate_test_cpu_threads"], 8)
+
+    def test_future_launch_rereads_raised_policy_and_replaces_old_environment(self):
+        # Exercise maintained command construction and receipts; child commands
+        # are intercepted so this is a launcher contract, not a native test.
+        with tempfile.TemporaryDirectory(dir=ROOT / ".local", prefix="dev-policy-") as tmp:
+            path = Path(tmp)
+            config = path / "policy.json"
+            (path / "target").mkdir()
+            (path / "target/CACHEDIR.TAG").write_bytes(b"Signature: 8a477f597d28d172789f06886806bc55")
+            launches = []
+            def child(argv, root, output, label, limit, env):
+                launches.append((list(argv), dict(env)))
+                return {"result": "PASS"}
+            def doctor(root, support, args):
+                return {"result": "PASS", "problems": [],
+                        "resource_policy": DEV.load_policy(config)}
+            cpu = {"available_cpu_threads": 32}
+            with mock.patch.object(DEV, "doctor", side_effect=doctor), \
+                 mock.patch.object(DEV, "bounded_command", side_effect=child), \
+                 mock.patch.object(DEV, "python_for", return_value=Path(sys.executable)), \
+                 mock.patch("cec_resource_policy.detect_cpu_limits", return_value=cpu), \
+                 mock.patch.dict(os.environ, {"CARGO_BUILD_JOBS": "8", "RAYON_NUM_THREADS": "2"}):
+                for ceiling, workers in ((8, 1), (32, 4)):
+                    config.write_text(json.dumps(dict(schema_version=1,
+                        max_cpu_threads=ceiling, cargo_jobs=ceiling,
+                        initializer_proof_threads=ceiling, llwr_preparation_cpu_threads=ceiling,
+                        test_workers=4, rayon_threads=4)))
+                    args = SimpleNamespace(case="w08", jobs=None, rayon=None, test_threads=None,
+                        output=path / f"run-{ceiling}", target_dir=path / "target", schema_python=None)
+                    launches.clear()
+                    self.assertEqual(DEV.checks(ROOT, ROOT.parent / "cec-support", args), 0)
+                    self.assertEqual(len(launches), 5)
+                    for argv, env in launches:
+                        self.assertEqual(env["CARGO_BUILD_JOBS"], str(ceiling))
+                        self.assertEqual(env["RAYON_NUM_THREADS"], "4")
+                        if argv[:2] == ["cargo", "test"]:
+                            self.assertIn(f"--test-threads={workers}", argv)
+                    receipt = json.loads((args.output / "RESULT.json").read_text())
+                    self.assertEqual(receipt["settings"]["cargo_jobs"], ceiling)
+                    self.assertEqual(receipt["resource_policy"]["configured"]["max_cpu_threads"], ceiling)
+
+    def test_nested_budget_refuses_individually_valid_oversubscription(self):
+        with self.assertRaisesRegex(DEV.Refused, "NESTED_THREAD_BUDGET"):
+            DEV.thread_settings(self.policy(effective=8), rayon=4, test_threads=2)
+        with self.assertRaisesRegex(DEV.ResourcePolicyError, "RESOURCE_THREAD_BUDGET"):
+            DEV.thread_settings(self.policy(), jobs=33)
+
+    def test_low_cpu_limits_reduce_defaults_and_refuse_unfit_native_helpers(self):
+        selected = DEV.thread_settings(self.policy(effective=8))
+        self.assertEqual(selected["test_threads"], 1)
+        self.assertEqual(selected["aggregate_test_cpu_threads"], 6)
+        selected = DEV.thread_settings(self.policy(effective=3))
+        self.assertEqual(selected["rayon_threads"], 1)
+        self.assertEqual(selected["test_threads"], 1)
+        self.assertEqual(selected["aggregate_test_cpu_threads"], 3)
+        with self.assertRaises(DEV.ResourcePolicyError):
+            DEV.thread_settings(self.policy(effective=2))
 
 
 class DevelopmentEntry(unittest.TestCase):

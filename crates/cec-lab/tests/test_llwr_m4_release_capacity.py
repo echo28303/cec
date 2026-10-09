@@ -1,0 +1,306 @@
+"""Prospective M4 control contracts only; synthetic DATA is not rate evidence."""
+import copy
+import base64
+import hashlib
+import importlib.util
+import json
+import os
+import subprocess
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).resolve().parents[3]
+SPEC = importlib.util.spec_from_file_location("llwr_release_subject", ROOT / "scripts/cec-llwr-benchmark-candidate.py")
+C = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(C)
+
+
+def prospective(available=32):
+    configured = dict(C.rp.BUILTIN, max_cpu_threads=32, cargo_jobs=32,
+                      initializer_proof_threads=32, llwr_preparation_cpu_threads=32)
+    effective = min(available, 32)
+    policy = dict(schema="cec-resource-policy-v1", config_path="/public/component/policy.json",
+        config_sha256="3"*64, source="config", configured=configured,
+        cpu_detection=dict(affinity=list(range(available)), affinity_count=available, available_cpu_threads=available,
+            quota_cpu_threads=None, cgroups=[dict(path="/public/component/cgroup", cpu_max=None, root_unconstrained=True)]),
+        effective_cpu_threads=effective, ceilings={key:min(configured[key],effective) for key in C.rp.THREAD_KEYS})
+    return dict(measurement_profile=C.HEALTHY_PROFILE, resource_policy=policy,
+        initializer_proof_threads=effective, m4_preparation_resources=C.m4_resources(effective,effective),
+        m4_release_profile=C.release_profile())
+
+
+def control_trace(cell=None, reference="1"*64, concurrent="2"*64, manifest="3"*64, adapter="4"*64):
+    if cell is None:
+        cell = C.cells(prospective())[-2]
+    rows = C.blank_rows(cell)
+    for index, row in enumerate(rows):
+        start = 10_000_000_000 + max(0,index-1)*250_000_000
+        row.update(status="PASS", timely=True, observed_in_late_census=False,
+            constructed=True, offered=True, local_admitted=True, dispatched=True, admitted=True,
+            authenticated_final=True, checkpointed=True, spendable=True,
+            started_ns=start, finished_ns=start+1_000_000_000, deadline_ns=start+300_000_000_000,
+            tx_id_hex=f"{index+1:064x}", offsets_ns=dict(bounded_worker_admitted=start,
+                issuer_cycle_complete=start+1_000_000_000), offset_intervals_ns={})
+    bulk = cell["cell"] in ("READINESS","M3","M4",C.CAPACITY_CELL)
+    workers = cell.get("issuer_workers",2)
+    resources = cell.get("preparation_resources")
+    binding = dict(schema="cec-llwr-runtime-benchmark-binding-v1", arm="B1", cell=cell["cell"],
+        reference_plan_sha256=reference, concurrent_plan_sha256=concurrent, manifest_sha256=manifest,
+        adapter_sha256=adapter, late_census_never_promotes_timely_status=True, action_seconds=300, drain_seconds=600,
+        runtime_retained=cell["cell"] == "M2", per_admitted_wallet_proof_threads=2, status_poll_interval_ms=1000,
+        recipient_poll_interval_ms=1000, max_polls_per_action_per_role=300, reference_artifact_timeout_ms=2000,
+        late_census_polls_per_original_per_role_max=600, serial_completion_seconds=cell.get("serial_completion_seconds"),
+        active_actor_limit=6 if cell["cell"] == "M2" else workers+1 if bulk else 2,
+        active_sender_limit=workers, actual_sender_proof_jobs_bound=workers,
+        m4_preparation_workers=resources["preparation_workers"] if resources else 4,
+        m4_preparation_shared_rayon_pool_width=resources["shared_proof_threads"] if resources else 4,
+        m4_preparation_resources=resources, arrival_interval_ms=cell.get("arrival_interval_ms"),
+        offered_interval_ms=cell.get("offered_interval_ms"), release_profile=C.RELEASE_PROFILE if workers==12 else None)
+    trace = dict(schema="cec-llwr-runtime-healthy-trace-v1", arm="B1", cell=cell["cell"], status="PASS",
+        run_error=None, binding=binding, observations=rows,
+        measured_denominator=sum(row["sample"]=="measured" for row in rows),
+        measured_timely_spendable=sum(row["sample"]=="measured" for row in rows),
+        release_capacity_observation=dict(held_count=64,held_at_ns=9_000_000_000,offer_count=64,
+            offer_started_ns=10_000_000_000,arrival_interval_ms=250,offered_interval_ms=16000))
+    trace["release_capacity_gate"] = C.capacity_gate(trace)
+    return trace
+
+
+class ReleaseCapacityTests(unittest.TestCase):
+    def test_opt_in_population_funding_and_distinct_controls_are_derived(self):
+        value = prospective()
+        with patch.object(C.rp,"load_policy",side_effect=AssertionError("NO_CONFIG_REREAD")):
+            shape = C.shape(value)
+        self.assertEqual([cell["cell"] for cell in C.cells(value)], ["READINESS","M1","M1","M1","M2","M5","M3",C.CAPACITY_CELL,"M4"])
+        network = shape["network_plan"]
+        self.assertEqual(len(network["wallets"]),1216)
+        self.assertEqual(sum(len(row["allocations_atomic"]) for row in network["wallets"]),1189)
+        self.assertEqual(sum(int(amount) for row in network["wallets"] for amount in row["allocations_atomic"]),120089)
+        self.assertEqual((shape["measured"],shape["warmups"],shape["readiness_payments"],shape["release_control_actions"],shape["expected_full_effects"]),(1122,6,10,65,1203))
+        controls, main = C.cells(value)[-2:]
+        control_wallets = {row[key] for row in controls["actions"] for key in ("sender","recipient")}
+        main_wallets = {row[key] for row in main["actions"] for key in ("sender","recipient")}
+        self.assertFalse(control_wallets & main_wallets)
+        self.assertEqual(len(controls["actions"]),65)
+        self.assertEqual((main["arrival_interval_ms"],main["offered_interval_ms"]),(250,250000))
+        self.assertEqual(shape["deadlines"]["whole_seconds"],31636)
+        self.assertEqual(shape["release_resource_scope"]["combined_planned_cpu_opportunities"],100)
+        legacy=C.shape(C.HEALTHY_PROFILE)
+        self.assertEqual((legacy["expected_full_effects"],legacy["funded_atomic"],legacy["deadlines"]["whole_seconds"]),(1138,113524,28800))
+        self.assertNotIn(C.CAPACITY_CELL,[cell["cell"] for cell in C.cells(C.HEALTHY_PROFILE)])
+
+    def test_release_profile_rejects_lower_cpu_and_policy_mutation(self):
+        with self.assertRaisesRegex(C.Refused,"M4_RELEASE_CPU_BUDGET"):
+            C.shape(prospective(27))
+        self.assertEqual(C.shape(prospective(28))["release_control_actions"],65)
+        for field in C.release_profile():
+            value=prospective();value["m4_release_profile"][field]=None
+            with self.subTest(field=field), self.assertRaises(C.Refused): C.shape(value)
+        value=prospective();value["m4_release_profile"]["control_warmups"]=True
+        with self.assertRaises(C.Refused): C.shape(value)
+
+    def test_actual_prepared_plans_bind_control_paths_schema_and_source_inventory(self):
+        value=prospective()
+        with tempfile.TemporaryDirectory(prefix="llwr-public-capacity-plans-") as directory:
+            root=Path(directory);run=SimpleNamespace(path=root/"run",manifest={"run_id":"1"*32},manifest_hash="2"*64)
+            output=run.path/"evidence/llwr-runtime-healthy";output.mkdir(parents=True,mode=0o700)
+            pins=C.prepare_all(value,run,output,lambda _:"public-component-address")
+            for cell in C.cells(value)[-2:]:
+                path=output/cell["id"]/"plans/concurrent-plan.json"
+                plan=C.read(path)
+                self.assertEqual(plan["schema"],C.RELEASE_SCHEMA)
+                self.assertEqual(plan["issuer_workers"],12)
+                self.assertEqual((plan["action_deadline_seconds"],plan["drain_seconds"]),(300,600))
+                self.assertEqual(pins[str(path.relative_to(output))],C.digest(path))
+                if cell["cell"]=="M4":
+                    self.assertEqual(plan["capacity_gate_trace_file"],str(output/C.CAPACITY_CELL/"plans/trace/trace.json"))
+                    self.assertEqual((plan["measured_actions"],plan["offered_interval_ms"],plan["preparation_deadline_seconds"]),(1000,250000,14400))
+                else:
+                    self.assertNotIn("capacity_gate_trace_file",plan)
+                    self.assertEqual((plan["measured_actions"],plan["offered_interval_ms"],plan["preparation_deadline_seconds"]),(64,16000,1800))
+        schema="crates/cec-wallet/examples/llwr_runtime_bulk_plan-v1.schema.json"
+        self.assertEqual(C.compiled_inventory()[schema],C.digest(ROOT/schema))
+        general=C.read(ROOT/"crates/cec-wallet/examples/concurrent_driver/plan-v5.schema.json")
+        self.assertEqual(general["properties"]["issuer_workers"]["maximum"],8)
+
+    def test_actual_actor_accepts_release_plans_and_refuses_wrong_width_and_gate_path(self):
+        actor = os.environ.get("CEC_LLWR_PLAN_VALIDATION_ACTOR")
+        if not actor:
+            self.skipTest("Actual actor not supplied; release schema qualification NOT_RUN")
+        before = C.digest(actor)
+        value = prospective()
+        with tempfile.TemporaryDirectory(prefix="llwr-public-release-actor-") as directory:
+            root = Path(directory)
+            root.chmod(0o700)
+            run = SimpleNamespace(path=root/"run", manifest={"run_id":"1"*32}, manifest_hash="2"*64)
+            output = run.path/"evidence/llwr-runtime-healthy"
+            output.mkdir(parents=True, mode=0o700)
+            C.prepare_all(value, run, output, lambda _: "public-component-address")
+            for cell in C.cells(value)[-2:]:
+                plans = output/cell["id"]/"plans"
+                reference = plans/"reference-plan.json"
+                concurrent = plans/"concurrent-plan.json"
+                self.assertEqual(C.read(reference)["initializer_proof_threads"], 32)
+                argv = [actor, "--validate-plan", "--cell", cell["cell"], "--plan", str(reference),
+                        "--socket-root", str(root/"socket"), "--concurrent-plan", str(concurrent)]
+                result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                self.assertIn(b"LLWR_RUNTIME_PLAN_INITIALIZER_THREADS=32", result.stdout)
+                self.assertIn(b"LLWR_RUNTIME_HEALTHY_PLAN_VALIDATED_NO_EXECUTION", result.stdout)
+                mutations = [dict(issuer_workers=13)]
+                if cell["cell"] == "M4":
+                    mutations.append(dict(capacity_gate_trace_file=None))
+                for index, mutation in enumerate(mutations):
+                    changed = C.read(concurrent)
+                    changed.update(mutation)
+                    wrong = plans/f"wrong-release-{index}.json"
+                    C.atomic(wrong, changed)
+                    refused = subprocess.run(argv[:-1]+[str(wrong)], stdin=subprocess.DEVNULL,
+                                             capture_output=True, timeout=30)
+                    self.assertNotEqual(refused.returncode, 0)
+            self.assertFalse((root/"socket").exists())
+        self.assertEqual(C.digest(actor), before)
+
+    def test_real_trace_validator_and_capacity_contract_refuse_incomplete_or_slow_data(self):
+        cell=C.cells(prospective())[-2];trace=control_trace(cell)
+        self.assertEqual(len(C.validate_trace(cell,trace,"1"*64,"2"*64,"3"*64,"4"*64)),65)
+        gate=C.capacity_gate(trace)
+        self.assertEqual((gate["status"],gate["issuer_cycle_count"],gate["mean_issuer_cycle_ns"]),("PASS",64,1_000_000_000))
+        mutations=[lambda t:t["release_capacity_observation"].update(held_count=63),
+            lambda t:t["release_capacity_observation"].update(held_at_ns=10_000_000_001),
+            lambda t:t["observations"][1]["offsets_ns"].update(bounded_worker_admitted=10_250_000_001),
+            lambda t:t["observations"][64]["offsets_ns"].update(bounded_worker_admitted=26_000_000_000),
+            lambda t:t["observations"][0].update(authenticated_final=False),
+            lambda t:t["observations"][1].update(observed_in_late_census=True),
+            lambda t:t["observations"].pop(),
+            lambda t:[row["offsets_ns"].update(issuer_cycle_complete=row["started_ns"]+2_500_000_001) for row in t["observations"][1:]]]
+        for mutate in mutations:
+            changed=copy.deepcopy(trace);mutate(changed)
+            self.assertEqual(C.capacity_gate(changed)["status"],"FAIL")
+        trace["binding"]["release_profile"]=None
+        with self.assertRaisesRegex(C.Refused,"ACTUAL_M4_RELEASE_PROFILE"):
+            C.validate_trace(cell,trace,"1"*64,"2"*64,"3"*64,"4"*64)
+
+    def test_census_keeps_all_65_controls_separate_and_checks_actual_genesis(self):
+        value=prospective();value.update(C.shape(value))
+        observed=[(cell,C.blank_rows(cell)) for cell in C.cells(value)]
+        control=observed[-2][1];control[0]=control_trace()["observations"][0]
+        verified=dict(status="PASS",validators=9,verified=dict(issued_atomic="120089",burned_atomic="1",spent_count=1191,tree_size=1191))
+        generated=dict(tree_size=1189,issued_atomic="120089")
+        census,rows=C.monetary_census(value,observed,verified,{"0"*63+"1":1},generated)
+        self.assertEqual(census["planned_partitions"],dict(measured=1122,warmup=6,readiness=10,release_control=65))
+        self.assertEqual(census["partitions"]["release_control"],1)
+        self.assertEqual(census["partitions"]["measured"],0)
+        self.assertEqual((len(rows),census["expected_full_effects"],census["genesis_slot_count"]),(1203,1203,1189))
+        generated["tree_size"]=1188
+        with self.assertRaisesRegex(C.Refused,"RELEASE_CONTROL_ACTUAL_GENESIS_NOTES"):
+            C.monetary_census(value,observed,verified,{"0"*63+"1":1},generated)
+
+    def test_actual_offline_finalizer_recomputes_65_control_partition(self):
+        # Exercise the maintained offline finalizer's census entry point and
+        # ordinary block decoding. Signed authentication and native throughput
+        # are explicitly outside this synthetic accounting fixture.
+        spec=importlib.util.spec_from_file_location("llwr_capacity_finalizer",ROOT/"scripts/cec-llwr-native-finalizer.py")
+        finalizer=importlib.util.module_from_spec(spec);spec.loader.exec_module(finalizer)
+        value=prospective();value.update(C.shape(value))
+        with tempfile.TemporaryDirectory(prefix="llwr-public-offline-control-census-") as directory:
+            root=Path(directory);run=SimpleNamespace(path=root)
+            output=root/"evidence/controller";output.mkdir(parents=True,mode=0o700)
+            observed=[(cell,control_trace(cell)["observations"] if cell["cell"]==C.CAPACITY_CELL else C.blank_rows(cell)) for cell in C.cells(value)]
+            control=observed[-2][1];ids={row["tx_id_hex"]:1 for row in control}
+            verified=dict(status="PASS",validators=9,height=1,evidence="evidence/signed",verified=dict(
+                issued_atomic="120089",burned_atomic="65",spent_count=1319,tree_size=1319))
+            generated=dict(tree_size=1189,issued_atomic="120089")
+            monetary,_=C.monetary_census(value,observed,verified,ids,generated)
+            for cell,rows in observed:
+                path=output/cell["id"];path.mkdir(mode=0o700)
+                C.atomic(path/"private-observations.json",rows)
+            C.atomic(root/"generated-public.json",generated)
+            signed=root/verified["evidence"]/"v000";signed.mkdir(parents=True,mode=0o700)
+            C.atomic(signed/"block-1.json",dict(block=dict(data=dict(txs=[base64.b64encode(tx.encode()).decode() for tx in ids]))))
+            for name,field in (("signed-input-closure.json","signed_input_closure_sha256"),
+                               ("census-inputs-sha256.json","census_inputs_sha256")):
+                C.atomic(output/name,dict(status="PASS",before_after_equal=True,input_files_sha256={}))
+                monetary[field]=C.digest(output/name)
+            native=dict(value,status="FAIL",cleanup="STOPPED_REAPED",cells=[],monetary_census=monetary)
+            native.pop("m3_phase_selection",None)
+            C.atomic(output/"aggregate.json",C.export_result(native))
+            supervisor=SimpleNamespace(read_json=lambda path,**_: (C.read(path),C.digest(path)),
+                observe=lambda path,*_args,**_kwargs:(C.digest(path),))
+            with patch.object(C.k,"native_entry_id",side_effect=lambda raw:raw.decode()):
+                result=finalizer.census(dict(recipe="healthy_b1",controller_output_directory=str(output)),
+                    supervisor,C,value,native,run,verified)
+            self.assertEqual(result["unique_effects"],65)
+            self.assertEqual(result["partitions"],dict(measured=0,warmup=0,readiness=0,release_control=65))
+            self.assertEqual(result["planned_partitions"],dict(measured=1122,warmup=6,readiness=10,release_control=65))
+
+    def controller_fixture(self, passes):
+        """Exercise actual gate ordering, trace validation and publication.
+
+        Workload calls produce synthetic DATA only; this verifies control flow,
+        and stops before any actual main preparation or native acceptance.
+        """
+        with tempfile.TemporaryDirectory(prefix="llwr-public-capacity-controller-") as directory:
+            root=Path(directory);run_path=root/"run";run_path.mkdir()
+            output=run_path/"evidence/llwr-runtime-healthy";output.mkdir(parents=True,mode=0o700)
+            value=prospective();value.update(C.shape(value),output_directory=str(output),attempt_id="PUBLIC-COMPONENT",socket_root=str(root/"ipc"))
+            Path(value["socket_root"]).mkdir()
+            run=MagicMock(path=run_path,manifest={"run_id":"1"*32},manifest_hash="3"*64)
+            run.status.return_value=dict(ready=True,nodes=[dict(health=dict(height=1))])
+            C.prepare_all(value,run,output,lambda _:"public-component-address")
+            plan=root/"plan.json";plan.write_text('{"public_fixture_only":true}')
+            binary=b"public-component-executable-data"
+            adapter=hashlib.sha256(binary).hexdigest()
+            store=MagicMock();store.materialize.side_effect=lambda _hash,path,_bytes:path.write_bytes(binary)
+            auxiliary=dict(roles={C.ROLE:dict(sha256=adapter,bytes=len(binary))})
+            sampler=MagicMock();sampler.thread.ident=None
+            supervisor=MagicMock();supervisor.cleanup.return_value=dict(errors=[],remaining_owned=0,census_complete=True)
+            called=[]
+            def driver(_supervisor,argv,*_args,**_kwargs):
+                name=argv[argv.index("--cell")+1];called.append(name)
+                if name=="M4": raise RuntimeError("COMPONENT_STOP_BEFORE_MAIN_PREPARATION")
+                cell=next(cell for cell in C.cells(value) if cell["cell"]==name)
+                reference=Path(argv[argv.index("--plan")+1]);concurrent=reference.parent/"concurrent-plan.json"
+                trace=control_trace(cell,C.digest(reference),C.digest(concurrent) if concurrent.exists() else None,run.manifest_hash,adapter)
+                if name==C.CAPACITY_CELL and not passes:
+                    trace["observations"][1]["offsets_ns"]["bounded_worker_admitted"]=10_250_000_001
+                    trace["release_capacity_gate"]=C.capacity_gate(trace)
+                target=reference.parent/"trace";target.mkdir(mode=0o700)
+                C.atomic(target/"trace.json",trace);(target/"events.jsonl").write_bytes(b"")
+                return 0
+            with ExitStack() as stack:
+                for name,replacement in (("ScopedSamples",lambda _:sampler),("isolated_command",driver),
+                    ("stop_owned",lambda *_:[]),
+                    ("load",lambda *_:SimpleNamespace(check_timers=lambda *_:{})),
+                    ("select_m3_profile",lambda _value,cell,_trace,path,_plans:(cell,path,None))):
+                    stack.enter_context(patch.object(C,name,side_effect=replacement))
+                stack.enter_context(patch.object(C,"LiveVerification",side_effect=RuntimeError("COMPONENT_NO_NATIVE_CENSUS")))
+                stack.enter_context(patch.object(C.signal,"signal"));stack.enter_context(patch.object(C.signal,"setitimer"))
+                result=C.profile_controller(value,run,store,auxiliary,SimpleNamespace(plan=plan),supervisor)
+            self.assertEqual(result["status"],"FAIL")
+            retained=C.read(output/"result.json")
+            self.assertEqual(retained["m4_capacity_gate"]["status"],"PASS" if passes else "FAIL")
+            self.assertEqual("M4" in called,passes)
+            if not passes:
+                self.assertEqual(retained["failure_code"],"M4_PREPARED_RELEASE_CAPACITY_REFUSED")
+                main=next(row for row in retained["cells"] if row["id"]=="M4")
+                self.assertEqual(main["status"],"NOT_RUN")
+                rows=C.read(output/"M4/private-observations.json")
+                self.assertEqual(len(rows),1001)
+                self.assertTrue(all(row["status"]=="NOT_RUN" and row.get("tx_id_hex") is None for row in rows))
+                self.assertFalse((output/"M4/plans/trace").exists())
+            self.assertTrue((output/"m4-capacity-gate.json").is_file())
+            self.assertEqual(C.read(output/"aggregate.json")["status"],"FAIL")
+
+    def test_actual_controller_gate_failure_never_starts_main_driver(self):
+        self.controller_fixture(False)
+
+    def test_actual_controller_passed_gate_allows_main_driver_only_after_controls(self):
+        self.controller_fixture(True)
+
+
+if __name__ == "__main__": unittest.main()

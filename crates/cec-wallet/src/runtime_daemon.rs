@@ -33,8 +33,8 @@ use std::{
 pub mod admission;
 #[path = "runtime_inspection.rs"]
 mod inspection;
-pub use inspection::{InventoryInspection, OwnedNoteInspection};
 use admission::{Branch, Stage, Trace};
+pub use inspection::{InventoryInspection, OwnedNoteInspection};
 
 type Id = [u8; 32];
 const LEGACY: &[u8] = b"CEC-WALLET-HEAD-v1\n";
@@ -149,7 +149,7 @@ impl RuntimeEnvironment {
     /// pool changes resource opportunity only; every wallet retains its own
     /// original keys, sole writer, durable intent and result revalidation.
     pub fn with_shared_proof_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Result<Self> {
-        if !(1..=4).contains(&pool.current_num_threads()) {
+        if !(1..=32).contains(&pool.current_num_threads()) {
             return Err(RuntimeError::Configuration);
         }
         self.shared_proof_pool = Some(pool);

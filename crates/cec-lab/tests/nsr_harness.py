@@ -66,11 +66,11 @@ class Planning(unittest.TestCase):
 
     def test_initializer_phase_width_is_finite_and_exact_integer(self):
         resources = nsr.resources_for(plan())
-        for value in (1, 2, 4, 8):
+        for value in (1, 2, 4, 8, 16, 32):
             resources["initializer_proof_threads"] = value
             self.assertEqual(nsr.resource_opportunities(plan(), resources)[
                 "planned_initialization_thread_opportunity"], value)
-        for value in (True, False, 0, -1, 9, 1.0, "8", None):
+        for value in (True, False, 0, -1, 33, 1.0, "8", None):
             resources["initializer_proof_threads"] = value
             with self.subTest(value=value), self.assertRaisesRegex(
                     nsr.Refused, "INITIALIZER_PROOF_THREADS_BOUND"):

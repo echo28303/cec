@@ -139,9 +139,12 @@ ordinary builds, publication or disposable fixture tests.
 
 ## Fresh initializer proof capacity
 
-New local plans normalize `local.initializer_proof_threads` to 8 when omitted,
-with an explicit finite range of 1 through 8. Before fresh keys, the generator
-checks actual Rayon pool width against the normalized plan and rejects mismatches;
+Local plans normalize `local.initializer_proof_threads` to 8 when omitted,
+with an explicit finite range of 1 through 32. New healthy LLWR declarations
+select and pin this value from `cec-support/config/resource-policy.json`, bounded
+by available CPUs; the supplied policy selects up to 32. Existing frozen plans
+keep their recorded width. Before fresh keys, the generator checks actual Rayon
+pool width against the normalized plan and rejects mismatches;
 its public capacity report records requested and actual widths. It controls only the Rayon pool in
 `__generate`, including genuine Orchard proving. Genesis bundles remain generated
 and verified in their original indexed order. Runtime `proof_workers`, node proof

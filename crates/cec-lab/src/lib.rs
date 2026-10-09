@@ -42,7 +42,7 @@ fn default_initializer_proof_threads() -> usize {
     8
 }
 fn require_initializer_pool_threads(requested: usize, actual: usize) -> Result<()> {
-    if !(1..=8).contains(&requested) || requested != actual {
+    if !(1..=32).contains(&requested) || requested != actual {
         return Err("LAB_INITIALIZER_PROOF_POOL_MISMATCH".into());
     }
     Ok(())
@@ -168,7 +168,7 @@ impl Plan {
             || !(1..=1024).contains(&limits.max_checkpoint_transactions)
             || !(100..=60_000).contains(&local.checkpoint_interval_ms)
             || !(1..=4).contains(&local.proof_workers)
-            || !(1..=8).contains(&local.initializer_proof_threads)
+            || !(1..=32).contains(&local.initializer_proof_threads)
             || !(1..=4).contains(&local.verification_workers)
             || !(1..=4).contains(&local.node_proof_threads)
             || !(1..=4).contains(&local.collector_workers)
@@ -1101,10 +1101,10 @@ mod tests {
 
     #[test]
     fn initializer_pool_readback_must_match_before_fresh_keys() {
-        for threads in [1, 2, 4, 8] {
+        for threads in [1, 2, 4, 8, 16, 32] {
             assert!(require_initializer_pool_threads(threads, threads).is_ok());
         }
-        for (requested, actual) in [(8, 2), (2, 8), (0, 0), (9, 9)] {
+        for (requested, actual) in [(8, 2), (2, 8), (0, 0), (33, 33)] {
             assert_eq!(
                 require_initializer_pool_threads(requested, actual)
                     .unwrap_err()
@@ -1126,12 +1126,12 @@ mod tests {
         let plan: Plan = serde_json::from_value(legacy).unwrap();
         assert_eq!(plan.local.initializer_proof_threads, 8);
         assert_eq!(plan.local.proof_workers, 2);
-        for threads in [1, 2, 4, 8] {
+        for threads in [1, 2, 4, 8, 16, 32] {
             let mut plan = plan.clone();
             plan.local.initializer_proof_threads = threads;
             assert!(plan.validate().is_ok());
         }
-        for threads in [0, 9, usize::MAX] {
+        for threads in [0, 33, usize::MAX] {
             let mut plan = plan.clone();
             plan.local.initializer_proof_threads = threads;
             assert!(plan.validate().is_err());
