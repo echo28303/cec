@@ -261,3 +261,146 @@ def require_fixed_budget(policy, *, cargo_jobs=1, rayon_threads=1,
     _need(go_package_jobs <= policy["ceilings"]["cargo_jobs"] and
           max(cargo_jobs, rayon_threads, go_package_jobs * go_cpu_threads, cpu_threads)
           <= policy["effective_cpu_threads"], "RESOURCE_FIXED_BUDGET")
+
+
+# These validation/enforcement functions are also frozen in cec-lab. They never
+# load current policy: a retained run authenticates its immutable stored inputs.
+def _cpu_ids(raw):
+    _need(isinstance(raw, str) and bool(raw.strip()), "RESOURCE_CPUSET_EMPTY")
+    numbers = []
+    for part in raw.strip().split(","):
+        _need(re.fullmatch(r"[0-9]+(?:-[0-9]+)?", part), "RESOURCE_CPUSET_INVALID")
+        bounds = [int(value) for value in part.split("-")]
+        first, last = bounds[0], bounds[-1]
+        _need(first <= last < 1048576, "RESOURCE_CPUSET_INVALID")
+        numbers.extend(range(first, last + 1))
+    _need(numbers == sorted(set(numbers)), "RESOURCE_CPUSET_INVALID")
+    return numbers
+
+
+def validate_cpu_envelope(envelope, policy):
+    """Pure validation against a recorded, authenticated policy snapshot."""
+    _need(isinstance(envelope, dict) and set(envelope) == {
+        "schema", "profile", "policy_sha256", "root_cpuset_path", "root_cpus",
+        "canonical_cpus", "selected_cpus", "observed_affinity", "effective_cpu_threads",
+        "host_headroom_logical_cpus"}, "RESOURCE_ENVELOPE_FIELDS")
+    _need(envelope["schema"] == "cec-cpu-envelope-v1" and
+          envelope["profile"] == "inherited-linux-affinity-v1", "RESOURCE_ENVELOPE_PROFILE")
+    encoded_policy = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
+    _need(envelope["policy_sha256"] == hashlib.sha256(encoded_policy).hexdigest(),
+          "RESOURCE_ENVELOPE_POLICY_BINDING")
+    for key in ("root_cpus", "canonical_cpus", "selected_cpus", "observed_affinity"):
+        values = envelope[key]
+        _need(isinstance(values, list) and bool(values) and
+              all(type(cpu) is int and 0 <= cpu < 1048576 for cpu in values) and
+              values == sorted(set(values)), "RESOURCE_ENVELOPE_CPUS")
+    root = envelope["root_cpus"]
+    canonical = root[:policy["configured"]["max_cpu_threads"]]
+    observed = policy["cpu_detection"]["affinity"]
+    selected = sorted(set(canonical).intersection(observed))
+    _need(envelope["canonical_cpus"] == canonical and envelope["observed_affinity"] == observed
+          and envelope["selected_cpus"] == selected and
+          len(selected) >= policy["effective_cpu_threads"], "RESOURCE_ENVELOPE_MASK_INCOMPATIBLE")
+    _need(type(envelope["effective_cpu_threads"]) is int and
+          envelope["effective_cpu_threads"] == policy["effective_cpu_threads"] and
+          type(envelope["host_headroom_logical_cpus"]) is int and
+          envelope["host_headroom_logical_cpus"] == len(root) - len(canonical),
+          "RESOURCE_ENVELOPE_CAPACITY")
+    path = Path(envelope["root_cpuset_path"])
+    _need(path.is_absolute() and ".." not in path.parts and
+          path == Path(policy["cpu_detection"]["cgroups"][-1]["path"]) / "cpuset.cpus.effective",
+          "RESOURCE_ENVELOPE_ROOT")
+    return envelope
+
+
+def _complete_root_cpus(path):
+    """Prove one kernel CPU pool; namespace IDs alone do not establish that pool.
+
+    Complete genuine covering mounts and equality with kernel online IDs prevent
+    shifted/subtree pools. This proves CPU identity, not hidden quota ancestry;
+    existing policy quota/affinity detection remains independently applicable.
+    """
+    raw = Path("/proc/self/mountinfo").read_text()
+    _need(len(raw) <= 4 * 1024**2, "RESOURCE_ENVELOPE_MOUNTINFO_LIMIT")
+    mounts = []
+    for line in raw.splitlines():
+        before, after = line.split(" - ", 1)
+        fields = before.split()
+        _need(len(fields) >= 6 and bool(after.split()), "RESOURCE_ENVELOPE_MOUNTINFO_INVALID")
+        def unescape(value):
+            return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value)
+        root, mount = Path(unescape(fields[3])), Path(unescape(fields[4]))
+        # nsfs roots are kernel namespace labels, not paths. Only covering
+        # CPU mounts need complete '/' roots; every mountpoint must be a path.
+        _need(mount.is_absolute() and ".." not in mount.parts,
+              "RESOURCE_ENVELOPE_MOUNTINFO_INVALID")
+        mounts.append((root, mount, after.split()[0]))
+    cpuset, online = Path(path), Path("/sys/devices/system/cpu/online")
+    for target, kind in ((cpuset, "cgroup2"), (online, "sysfs")):
+        resolved = target.resolve(strict=True)
+        _need(resolved == target, "RESOURCE_ENVELOPE_POOL_PATH_CHANGED")
+        covering = [row for row in mounts if resolved.is_relative_to(row[1])]
+        _need(bool(covering), "RESOURCE_ENVELOPE_ROOT_MOUNT_INCOMPLETE")
+        depth = max(len(row[1].parts) for row in covering)
+        deepest = [row for row in covering if len(row[1].parts) == depth]
+        _need(len(deepest) == 1 and deepest[0][0] == Path("/") and deepest[0][2] == kind,
+              "RESOURCE_ENVELOPE_ROOT_MOUNT_INCOMPLETE")
+    root = _cpu_ids(cpuset.read_text())
+    _need(root == _cpu_ids(online.read_text()), "RESOURCE_ENVELOPE_ROOT_INCOMPLETE")
+    return root
+
+
+def apply_cpu_envelope(envelope, policy):
+    """Constrain this dedicated launcher before threads/children, or verify inheritance.
+
+    Linux affinity is inherited by ordinary fork/exec descendants. This limits
+    shared logical CPU capacity, not OS thread count or other host applications.
+    There is no widening fallback or mutation of current configuration.
+    """
+    validate_cpu_envelope(envelope, policy)
+    try:
+        _need(callable(getattr(os, "sched_setaffinity", None)) and callable(getattr(os, "sched_getaffinity", None)),
+              "RESOURCE_ENVELOPE_PLATFORM_UNAVAILABLE")
+        _need(_complete_root_cpus(envelope["root_cpuset_path"]) == envelope["root_cpus"],
+              "RESOURCE_ENVELOPE_ROOT_CHANGED")
+        selected = set(envelope["selected_cpus"])
+        original = set(os.sched_getaffinity(0))
+        _need(selected <= original, "RESOURCE_ENVELOPE_ALLOWED_MASK_CHANGED")
+        tasks = list(Path("/proc/self/task").iterdir())
+        _need(all(not (task / "children").read_text().strip() for task in tasks),
+              "RESOURCE_ENVELOPE_LATE_LAUNCH_BOUNDARY")
+        if original != selected:
+            _need(len(tasks) == 1,
+                  "RESOURCE_ENVELOPE_LATE_LAUNCH_BOUNDARY")
+            os.sched_setaffinity(0, selected)
+        # Idempotent inherited verification is allowed after thread creation;
+        # every existing launcher thread must already share this envelope.
+        _need(all(set(os.sched_getaffinity(int(task.name))) <= selected for task in tasks),
+              "RESOURCE_ENVELOPE_THREAD_READBACK")
+        _need(set(os.sched_getaffinity(0)) == selected, "RESOURCE_ENVELOPE_READBACK")
+    except ResourcePolicyError:
+        raise
+    except (OSError, AttributeError, ValueError) as error:
+        raise ResourcePolicyError("RESOURCE_ENVELOPE_APPLY_UNAVAILABLE") from error
+    return envelope
+
+
+def cpu_envelope(policy):
+    """Select the same canonical pool for independent fresh invocations, without mutation."""
+    validate_snapshot(policy)
+    path = Path(policy["cpu_detection"]["cgroups"][-1]["path"]) / "cpuset.cpus.effective"
+    try:
+        root = _complete_root_cpus(path)
+    except ResourcePolicyError:
+        raise
+    except (OSError, AttributeError, ValueError) as error:
+        raise ResourcePolicyError("RESOURCE_ENVELOPE_SELECTION_UNAVAILABLE") from error
+    canonical = root[:policy["configured"]["max_cpu_threads"]]
+    observed = policy["cpu_detection"]["affinity"]
+    envelope = dict(schema="cec-cpu-envelope-v1", profile="inherited-linux-affinity-v1",
+        policy_sha256=hashlib.sha256(json.dumps(policy, sort_keys=True,
+            separators=(",", ":")).encode()).hexdigest(), root_cpuset_path=str(path), root_cpus=root,
+        canonical_cpus=canonical, selected_cpus=sorted(set(canonical).intersection(observed)),
+        observed_affinity=observed, effective_cpu_threads=policy["effective_cpu_threads"],
+        host_headroom_logical_cpus=len(root)-len(canonical))
+    return validate_cpu_envelope(envelope, policy)

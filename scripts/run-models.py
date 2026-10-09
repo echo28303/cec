@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse, datetime, hashlib, json, re, shutil, subprocess, time
 from pathlib import Path
 
-from cec_resource_policy import _default_support, load_policy, select_threads
+from cec_resource_policy import _default_support, load_policy, select_threads, cpu_envelope, apply_cpu_envelope
 
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = _default_support() / 'evidence' / 'p1-model'
@@ -27,6 +27,8 @@ def main() -> int:
     if not 1 <= a.seconds <= 3600: p.error('seconds must be in 1..3600')
     policy = load_policy(a.resource_config)
     workers = select_threads(policy, 'test_workers', a.workers)
+    envelope = cpu_envelope(policy)
+    apply_cpu_envelope(envelope, policy)
     lock = json.loads((ROOT / 'model/tool-lock.json').read_text())
     jar = ROOT / lock['tool_jar_path']
     if sha(jar) != lock['sha256']: raise SystemExit('TLC jar checksum mismatch')
@@ -59,7 +61,7 @@ def main() -> int:
                 'tool_sha256':sha(jar),'source_sha256':sha(source),'config_sha256':sha(cfg),
                 'model_only':True,'expected_reachability_witness':a.expect_witness,
                 'algorithm':'exhaustive breadth-first finite-state exploration',
-                'cpu_workers':workers,'resource_policy':policy,
+                'cpu_workers':workers,'resource_policy':policy,'cpu_envelope':envelope,
                 'max_java_heap':'4GiB','seed':20260916,'fingerprint_polynomial':0,
                 'timeout_is_not_pass':True,'started_utc':datetime.datetime.now(datetime.timezone.utc).isoformat()}
     (run/'run.json').write_text(json.dumps(manifest,indent=2)+'\n')

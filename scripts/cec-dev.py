@@ -26,7 +26,7 @@ import tomllib
 
 SCRIPT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPT_ROOT / "scripts"))
-from cec_resource_policy import ResourcePolicyError, load_policy, select_threads
+from cec_resource_policy import ResourcePolicyError, load_policy, select_threads, cpu_envelope, apply_cpu_envelope
 
 LIFECYCLE = (
     "reference::concurrent_driver::workers::snapshot_tests::"
@@ -347,6 +347,23 @@ def bounded_command(argv, root, output, label, timeout, env):
     return row
 
 
+def peer_process_command(argv, envelope):
+    """The user service manager does not inherit this launcher's affinity."""
+    need(isinstance(argv, list) and argv and Path(argv[0]).name == "systemd-run"
+         and "--user" in argv and "--" in argv, "PEER_PROCESS_SERVICE_BOUNDARY")
+    separator = argv.index("--")
+    need(not any("CPUAffinity=" in item or "AllowedCPUs=" in item for item in argv[:separator]),
+         "PEER_PROCESS_CPU_PROPERTY_CONFLICT")
+    selected = envelope["selected_cpus"]
+    # Property failure stops systemd-run. Actual affinity is checked before
+    # exec of the unchanged isolated payload; no shell or mutable helper import.
+    guard = ("import json,os,sys; expected=set(json.loads(sys.argv[1])); "
+             "sys.exit('RESOURCE_ENVELOPE_SERVICE_READBACK') if set(os.sched_getaffinity(0)) != expected else None; "
+             "os.execv(sys.argv[2],sys.argv[2:])")
+    return [*argv[:separator], "--property=CPUAffinity=" + " ".join(map(str,selected)), "--",
+            sys.executable, "-B", "-c", guard, json.dumps(selected), *argv[separator+1:]]
+
+
 def thread_settings(policy, jobs=None, rayon=None, test_threads=None):
     jobs = select_threads(policy, "cargo_jobs", jobs)
     rayon = select_threads(policy, "rayon_threads", rayon if rayon is not None else
@@ -377,6 +394,9 @@ def checks(root, support, args):
     settings = thread_settings(report["resource_policy"], args.jobs, args.rayon, args.test_threads)
     args.jobs, args.rayon, args.test_threads = (settings[key] for key in
         ("cargo_jobs", "rayon_threads", "test_threads"))
+    envelope = cpu_envelope(report["resource_policy"])
+    apply_cpu_envelope(envelope, report["resource_policy"])
+    report["cpu_envelope"] = envelope
     output = private_output(root, output)
     env = os.environ.copy()
     env.update(CARGO_BUILD_JOBS=str(args.jobs), RAYON_NUM_THREADS=str(args.rayon),
@@ -397,7 +417,7 @@ def checks(root, support, args):
                       "--skip", "w08", "--test-threads=" + str(args.test_threads)], 900),
             ("signed-history", ["cargo", "test", *common, LIFECYCLE, "--", "--ignored",
                                  "--exact", "--test-threads=1"], 180),
-            ("peer-process", fixture_module.barrier_command(), 150),
+            ("peer-process", peer_process_command(fixture_module.barrier_command(), envelope), 150),
         ]
     else:
         commands += [(label, ["cargo", "test", *common, "reference::concurrent_driver::" + part,

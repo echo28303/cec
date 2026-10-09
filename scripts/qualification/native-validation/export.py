@@ -445,6 +445,8 @@ def scanner_build(args) -> dict:
     # This is a fresh compiler/test workload, unlike descriptor-only export.
     # Preserve its pinned four-job/two-Rayon/serial-test recipe.
     B.require_fixed_budget(resource_policy, cargo_jobs=4, rayon_threads=2, cpu_threads=4)
+    envelope = B.cpu_envelope(resource_policy)
+    B.apply_cpu_envelope(envelope, resource_policy)
     image_root = ROOT / '.local' / 'native-validation-wallet-scanners'
     if not image_root.exists():
         image_root = create_private_directory(ROOT / '.local', 'native-validation-wallet-scanners')
@@ -500,7 +502,7 @@ def scanner_build(args) -> dict:
             runner_file: route['source_sha256'][runner_file]},
         'source_archive_sha256': route['source_archive']['sha256'],
         'cargo': {'executable': str(B.CARGO), 'version': before_tools['cargo']['version'],
-            'resource_policy': resource_policy,
+            'resource_policy': resource_policy, 'cpu_envelope': envelope,
             'command': command, 'environment_override_keys': sorted(cargo_environment),
             'environment_overrides_sha256': sha(encoded(cargo_environment)),
             'fresh': artifact['fresh'], 'compiler_artifact': artifact},

@@ -109,7 +109,8 @@ def observation_plan(value):
     need(type(value) is dict, "PLAN_SCHEMA_REQUIRES_PROSPECTIVE_V2")
     selected = value.get("schema") == OBSERVATION_SCHEMA
     need(not selected or value.get("timing_policy") == TIMING_POLICY
-         and value.get("attempt_kind") == "fresh_initialization", "WATCHDOG_OBSERVATION_SCOPE")
+         and (value.get("attempt_kind") == "fresh_initialization" or
+              value.get("attempt_kind") == "retained_continuation" and value.get("retained_mode") == "M4_RELEASE_ONLY_V1"), "WATCHDOG_OBSERVATION_SCOPE")
     return selected
 
 
@@ -131,6 +132,8 @@ def validate(plan, S, *, executing=False):
     observing = observation_plan(value)
     if observing:
         required.add("timing_policy")
+        if value.get("attempt_kind") == "retained_continuation":
+            required.add("retained_mode")
     need(type(value) is dict and set(value) == required and value["schema"] in (SCHEMA, OBSERVATION_SCHEMA),
          "PLAN_SCHEMA_REQUIRES_PROSPECTIVE_V2")
     need(type(value["id"]) is str and re.fullmatch(r"[A-Za-z0-9-]{1,96}", value["id"])
@@ -232,6 +235,11 @@ def validate(plan, S, *, executing=False):
         need(Path("/usr/bin/unshare") in paths, "NATIVE_NAMESPACE_EXECUTABLE_PIN")
         need(value["finalization_seconds"] >= configuration["replay_seconds"],
              "NATIVE_REPLAY_RESERVE")
+        scenario = document(S,Path(configuration["scenario"]["path"]))
+        retained = scenario.get("schema") == "cec-llwr-retained-m4-controller-plan-v1"
+        need((value["attempt_kind"] == "retained_continuation" and scenario.get("attempt_kind") == "retained_continuation"
+              and scenario.get("network_attempt_id") == "B1-N9-11" and value.get("retained_mode") == "M4_RELEASE_ONLY_V1") if retained else
+             not observing or value["attempt_kind"] == "fresh_initialization", "WATCHDOG_RETAINED_STAGE_SCOPE")
         duration = adapter.observation_contract(configuration, S)
         need(observing == (duration is not None), "WATCHDOG_TIMING_POLICY_BINDING")
         if observing:
@@ -282,8 +290,10 @@ def result_contract(S, value):
              and type(replay.get("capture_roles")) is list and "final" in replay["capture_roles"]
              and type(replay.get("height")) is int and 1 <= replay["height"] <= 4096,
              "NATIVE_RESULT_CONTEXT")
+        scenario = document(S,Path(configuration["scenario"]["path"]))
+        retained = configuration["recipe"] == "healthy_b1" and scenario.get("schema") == "cec-llwr-retained-m4-controller-plan-v1"
         need(result.get("export_status") == "PASS"
-             and result.get("controller_status") == "PASS"
+             and result.get("controller_status") == ("PARTIAL" if retained else "PASS")
              and result.get("cleanup_errors") == []
              and result.get("source_closure") == "MATCH", "NATIVE_FINAL_EVIDENCE")
         need(type(result.get("native_result_sha256")) is str
@@ -298,7 +308,16 @@ def result_contract(S, value):
                  and census.get("successor_consumes_actual_P1_output") is True
                  and census.get("final_receiver_spendability") is True, "NATIVE_PILOT_ACCOUNTING")
         elif recipe == "healthy_b1":
-            if observation_plan(value):
+            if retained:
+                need(observation_plan(value) and value.get("attempt_kind") == "retained_continuation"
+                     and value.get("retained_mode") == "M4_RELEASE_ONLY_V1", "NATIVE_RETAINED_RUNNER_SCOPE")
+                adapter = load_finalizer()
+                configuration = adapter.configuration(Path(value["configuration"]["path"]),S)
+                need(adapter.observation_contract(configuration,S) is not None
+                     and result.get("timing_policy") == value.get("timing_policy") == configuration["timing_policy"],
+                     "NATIVE_RETAINED_TIMING_BINDING")
+                retained_m4_result_contract(result,scenario)
+            elif observation_plan(value):
                 adapter = load_finalizer()
                 configuration = adapter.configuration(Path(value["configuration"]["path"]), S)
                 need(adapter.observation_contract(configuration, S) is not None
@@ -337,6 +356,36 @@ def result_contract(S, value):
         else:
             raise Refused("NATIVE_RESULT_RECIPE")
     return result
+
+
+def retained_m4_result_contract(result,scenario):
+    need(scenario.get("schema") == "cec-llwr-retained-m4-controller-plan-v1"
+         and scenario.get("attempt_kind") == "retained_continuation"
+         and result.get("scope") == "RETAINED_M4_STAGE100_ONLY"
+         and result.get("retained_stage_status") == "PASS" and result.get("controller_status") == "PARTIAL"
+         and result.get("original_status") == "FAIL" and result.get("full_m4_status") == "INCOMPLETE"
+         and result.get("completion_status") == "INCOMPLETE" and result.get("execution_status") == "COMPLETE"
+         and result.get("stage_payment_count") == 100 and result.get("out_of_stage_payments") == 900
+         and result.get("owner_decision_required") is True and result.get("automatic_continuation_allowed") is False,
+         "NATIVE_RETAINED_STAGE100_SCOPE")
+    census = result.get("monetary_census",{})
+    need(census.get("unique_effects") == census.get("expected_stage_effects") == 303
+         and census.get("expected_full_effects") == 1203 and census.get("prior_effects") == 203
+         and census.get("new_m4_effects") == 100 and census.get("known_producer_ids") == 1203
+         and census.get("partitions") == dict(measured=222,warmup=6,readiness=10,release_control=65)
+         and census.get("planned_partitions") == dict(measured=1122,warmup=6,readiness=10,release_control=65)
+         and census.get("unknown_monetary_outcomes") == 0
+         and census.get("issued_atomic") == "120089" and census.get("burned_atomic") == "303"
+         and census.get("conserved_unburned_atomic") == "119786", "NATIVE_RETAINED_STAGE100_CENSUS")
+    prefix = result.get("authenticated_retained_prefix",{})
+    need(prefix.get("status") == "PASS" and prefix.get("validators") == 9
+         and prefix.get("retained_height") == 509 and type(prefix.get("final_height")) is int
+         and prefix["final_height"] >= 509 and prefix.get("compared_heights") == 4581
+         and prefix.get("compared_files") == 9162
+         and prefix.get("contract") == "INDEPENDENT_AUTHENTICATION_COMMON_PREFIX", "NATIVE_RETAINED_PREFIX_REQUIRED")
+    m5 = result.get("healthy_m5_independent_verification",{})
+    need(m5.get("status") == "PASS" and m5.get("payments") == 16 and m5.get("dependent_edges") == 14,
+         "NATIVE_M5_INDEPENDENT_VERIFICATION")
 
 
 def summary(result):

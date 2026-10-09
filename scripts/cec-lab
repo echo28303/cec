@@ -92,6 +92,127 @@ def require(condition: bool, code: str) -> None:
         raise LabError(code)
 
 
+# Frozen CPU-envelope validator: no mutable helper/config dependency.
+def _cpu_ids(raw):
+    require(isinstance(raw, str) and bool(raw.strip()), "RESOURCE_CPUSET_EMPTY")
+    numbers = []
+    for part in raw.strip().split(","):
+        require(re.fullmatch(r"[0-9]+(?:-[0-9]+)?", part), "RESOURCE_CPUSET_INVALID")
+        bounds = [int(value) for value in part.split("-")]
+        first, last = bounds[0], bounds[-1]
+        require(first <= last < 1048576, "RESOURCE_CPUSET_INVALID")
+        numbers.extend(range(first, last + 1))
+    require(numbers == sorted(set(numbers)), "RESOURCE_CPUSET_INVALID")
+    return numbers
+
+
+def validate_cpu_envelope(envelope, policy):
+    """Pure validation against a recorded, authenticated policy snapshot."""
+    require(isinstance(envelope, dict) and set(envelope) == {
+        "schema", "profile", "policy_sha256", "root_cpuset_path", "root_cpus",
+        "canonical_cpus", "selected_cpus", "observed_affinity", "effective_cpu_threads",
+        "host_headroom_logical_cpus"}, "RESOURCE_ENVELOPE_FIELDS")
+    require(envelope["schema"] == "cec-cpu-envelope-v1" and
+          envelope["profile"] == "inherited-linux-affinity-v1", "RESOURCE_ENVELOPE_PROFILE")
+    encoded_policy = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
+    require(envelope["policy_sha256"] == hashlib.sha256(encoded_policy).hexdigest(),
+          "RESOURCE_ENVELOPE_POLICY_BINDING")
+    for key in ("root_cpus", "canonical_cpus", "selected_cpus", "observed_affinity"):
+        values = envelope[key]
+        require(isinstance(values, list) and bool(values) and
+              all(type(cpu) is int and 0 <= cpu < 1048576 for cpu in values) and
+              values == sorted(set(values)), "RESOURCE_ENVELOPE_CPUS")
+    root = envelope["root_cpus"]
+    canonical = root[:policy["configured"]["max_cpu_threads"]]
+    observed = policy["cpu_detection"]["affinity"]
+    selected = sorted(set(canonical).intersection(observed))
+    require(envelope["canonical_cpus"] == canonical and envelope["observed_affinity"] == observed
+          and envelope["selected_cpus"] == selected and
+          len(selected) >= policy["effective_cpu_threads"], "RESOURCE_ENVELOPE_MASK_INCOMPATIBLE")
+    require(type(envelope["effective_cpu_threads"]) is int and
+          envelope["effective_cpu_threads"] == policy["effective_cpu_threads"] and
+          type(envelope["host_headroom_logical_cpus"]) is int and
+          envelope["host_headroom_logical_cpus"] == len(root) - len(canonical),
+          "RESOURCE_ENVELOPE_CAPACITY")
+    path = Path(envelope["root_cpuset_path"])
+    require(path.is_absolute() and ".." not in path.parts and
+          path == Path(policy["cpu_detection"]["cgroups"][-1]["path"]) / "cpuset.cpus.effective",
+          "RESOURCE_ENVELOPE_ROOT")
+    return envelope
+
+
+def _complete_root_cpus(path):
+    """Prove one kernel CPU pool; namespace IDs alone do not establish that pool.
+
+    Complete genuine covering mounts and equality with kernel online IDs prevent
+    shifted/subtree pools. This proves CPU identity, not hidden quota ancestry;
+    existing policy quota/affinity detection remains independently applicable.
+    """
+    raw = Path("/proc/self/mountinfo").read_text()
+    require(len(raw) <= 4 * 1024**2, "RESOURCE_ENVELOPE_MOUNTINFO_LIMIT")
+    mounts = []
+    for line in raw.splitlines():
+        before, after = line.split(" - ", 1)
+        fields = before.split()
+        require(len(fields) >= 6 and bool(after.split()), "RESOURCE_ENVELOPE_MOUNTINFO_INVALID")
+        def unescape(value):
+            return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value)
+        root, mount = Path(unescape(fields[3])), Path(unescape(fields[4]))
+        # nsfs roots are kernel namespace labels, not paths. Only covering
+        # CPU mounts need complete '/' roots; every mountpoint must be a path.
+        require(mount.is_absolute() and ".." not in mount.parts,
+              "RESOURCE_ENVELOPE_MOUNTINFO_INVALID")
+        mounts.append((root, mount, after.split()[0]))
+    cpuset, online = Path(path), Path("/sys/devices/system/cpu/online")
+    for target, kind in ((cpuset, "cgroup2"), (online, "sysfs")):
+        resolved = target.resolve(strict=True)
+        require(resolved == target, "RESOURCE_ENVELOPE_POOL_PATH_CHANGED")
+        covering = [row for row in mounts if resolved.is_relative_to(row[1])]
+        require(bool(covering), "RESOURCE_ENVELOPE_ROOT_MOUNT_INCOMPLETE")
+        depth = max(len(row[1].parts) for row in covering)
+        deepest = [row for row in covering if len(row[1].parts) == depth]
+        require(len(deepest) == 1 and deepest[0][0] == Path("/") and deepest[0][2] == kind,
+              "RESOURCE_ENVELOPE_ROOT_MOUNT_INCOMPLETE")
+    root = _cpu_ids(cpuset.read_text())
+    require(root == _cpu_ids(online.read_text()), "RESOURCE_ENVELOPE_ROOT_INCOMPLETE")
+    return root
+
+
+def apply_cpu_envelope(envelope, policy):
+    """Constrain this dedicated launcher before threads/children, or verify inheritance.
+
+    Linux affinity is inherited by ordinary fork/exec descendants. This limits
+    shared logical CPU capacity, not OS thread count or other host applications.
+    There is no widening fallback or mutation of current configuration.
+    """
+    validate_cpu_envelope(envelope, policy)
+    try:
+        require(callable(getattr(os, "sched_setaffinity", None)) and callable(getattr(os, "sched_getaffinity", None)),
+              "RESOURCE_ENVELOPE_PLATFORM_UNAVAILABLE")
+        require(_complete_root_cpus(envelope["root_cpuset_path"]) == envelope["root_cpus"],
+              "RESOURCE_ENVELOPE_ROOT_CHANGED")
+        selected = set(envelope["selected_cpus"])
+        original = set(os.sched_getaffinity(0))
+        require(selected <= original, "RESOURCE_ENVELOPE_ALLOWED_MASK_CHANGED")
+        tasks = list(Path("/proc/self/task").iterdir())
+        require(all(not (task / "children").read_text().strip() for task in tasks),
+              "RESOURCE_ENVELOPE_LATE_LAUNCH_BOUNDARY")
+        if original != selected:
+            require(len(tasks) == 1,
+                  "RESOURCE_ENVELOPE_LATE_LAUNCH_BOUNDARY")
+            os.sched_setaffinity(0, selected)
+        # Idempotent inherited verification is allowed after thread creation;
+        # every existing launcher thread must already share this envelope.
+        require(all(set(os.sched_getaffinity(int(task.name))) <= selected for task in tasks),
+              "RESOURCE_ENVELOPE_THREAD_READBACK")
+        require(set(os.sched_getaffinity(0)) == selected, "RESOURCE_ENVELOPE_READBACK")
+    except LabError:
+        raise
+    except (OSError, AttributeError, ValueError) as error:
+        raise LabError("RESOURCE_ENVELOPE_APPLY_UNAVAILABLE") from error
+    return envelope
+
+
 def digest(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -644,6 +765,56 @@ class RunContext:
         return self._methods[operation](run, *args, **kwargs)
 
 
+def envelope_task_identity(path):
+    """The lab's existing start-tick identity, with proc inode and parent binding."""
+    try:
+        info = path.stat()
+        fields = (path / "stat").read_text().rsplit(")", 1)[1].split()
+        require(len(fields) >= 20, "RESOURCE_ENVELOPE_PROC_SHAPE")
+        return (fields[19], int(fields[1]), info.st_dev, info.st_ino)
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except (OSError, ValueError, IndexError):
+        raise LabError("RESOURCE_ENVELOPE_PROC_UNREADABLE") from None
+
+
+def envelope_task_observation(path, observe, *, start_ticks=None, parent_pid=None):
+    """Ignore only confirmed retirement; never read a replacement as the original."""
+    before = envelope_task_identity(path)
+    if before is None:
+        require(envelope_task_identity(path) is None, "RESOURCE_ENVELOPE_PROC_REPLACED")
+        return None
+    require((start_ticks is None or before[0] == start_ticks) and
+            (parent_pid is None or before[1] == parent_pid), "RESOURCE_ENVELOPE_PROC_REPLACED")
+    try:
+        value = observe()
+    except (FileNotFoundError, ProcessLookupError):
+        after = envelope_task_identity(path)
+        require(after is None or after == before, "RESOURCE_ENVELOPE_PROC_REPLACED")
+        require(after is None, "RESOURCE_ENVELOPE_PROC_UNREADABLE")
+        require(envelope_task_identity(path) is None, "RESOURCE_ENVELOPE_PROC_REPLACED")
+        return None
+    except OSError:
+        raise LabError("RESOURCE_ENVELOPE_PROC_UNREADABLE") from None
+    after = envelope_task_identity(path)
+    if after is None:
+        require(envelope_task_identity(path) is None, "RESOURCE_ENVELOPE_PROC_REPLACED")
+        return None
+    require(after == before, "RESOURCE_ENVELOPE_PROC_REPLACED")
+    return value
+
+
+def envelope_process_tasks(path, selected, *, start_ticks=None, parent_pid=None):
+    def observe():
+        tasks = list((path / "task").iterdir())
+        require(len(tasks) <= 4096, "RESOURCE_ENVELOPE_THREAD_BOUND")
+        for task in tasks:
+            mask = envelope_task_observation(task, lambda: set(os.sched_getaffinity(int(task.name))))
+            require(mask is None or mask <= selected, "RESOURCE_ENVELOPE_EXISTING_PROCESS_CHANGED")
+        return True
+    return envelope_task_observation(path, observe, start_ticks=start_ticks, parent_pid=parent_pid)
+
+
 class Run:
     def __init__(self, path: Path, *, context: RunContext | None = None):
         require(context is None or type(context) is RunContext, "RUN_CONTEXT_TYPE")
@@ -1117,12 +1288,50 @@ class Run:
         return {"schema": "cec-lab-status-v0", "run_id": self.manifest["run_id"],
                 "config_hash_hex": self.manifest["config_hash_hex"], "ready": ready, "nodes": nodes}
 
+    def enforce_workload_envelope(self):
+        if "cpu-envelope.json" not in self.manifest["immutable_files_sha256"]:
+            return  # Retained legacy resource contract.
+        envelope = read_json(self.path / "cpu-envelope.json")
+        policy = read_json(self.path / "resource-policy.json")
+        selected = set(envelope["selected_cpus"])
+        if set(os.sched_getaffinity(0)) != selected:
+            apply_cpu_envelope(envelope, policy)  # Refuses a late narrowing.
+        # Controllers can verify after starting their already-confined native
+        # children. This is pure inheritance verification, never late mutation.
+        validate_cpu_envelope(envelope, policy)
+        require(_complete_root_cpus(envelope["root_cpuset_path"]) == envelope["root_cpus"],
+                "RESOURCE_ENVELOPE_ROOT_CHANGED")
+        tasks = list(Path("/proc/self/task").iterdir())
+        require(len(tasks) <= 4096, "RESOURCE_ENVELOPE_THREAD_BOUND")
+        children = set()
+        for task in tasks:
+            def observe():
+                mask = set(os.sched_getaffinity(int(task.name)))
+                require(mask <= selected, "RESOURCE_ENVELOPE_EXISTING_PROCESS_CHANGED")
+                return (task / "children").read_text().split()
+            children.update(int(pid) for pid in envelope_task_observation(task, observe) or [])
+        require(len(children) <= 1024, "RESOURCE_ENVELOPE_PROCESS_BOUND")
+        for pid in children:
+            envelope_process_tasks(Path("/proc") / str(pid), selected, parent_pid=os.getpid())
+        for row in self.processes():
+            if self.check_process(row):
+                envelope_process_tasks(Path("/proc") / str(row["pid"]), selected, start_ticks=row["start_ticks"])
+
     def start(self) -> dict:
+        if "cpu-envelope.json" in self.manifest["immutable_files_sha256"]:
+            apply_cpu_envelope(read_json(self.path / "cpu-envelope.json"),
+                               read_json(self.path / "resource-policy.json"))
         require(getattr(self, "_context", None) is None, "RUN_CONTEXT_EXTERNAL_LIFECYCLE")
         with self.lock():
             self.require_reference_signing()
             processes, created = self.processes(), []
             initial_ids = {r["pid"] for r in processes if self.check_process(r)}
+            if "cpu-envelope.json" in self.manifest["immutable_files_sha256"]:
+                allowed = set(read_json(self.path / "cpu-envelope.json")["selected_cpus"])
+                for record in processes:
+                    if record["pid"] in initial_ids:
+                        envelope_process_tasks(Path("/proc") / str(record["pid"]), allowed,
+                                               start_ticks=record["start_ticks"])
             try:
                 for operator in self.manifest["validators"]:
                     existing = self.latest(processes, operator["operator_id"], "engine")
@@ -1189,6 +1398,7 @@ class Run:
 
     def verify(self) -> dict:
         with self.lock():
+            self.enforce_workload_envelope()
             status = self.status()
             require(status["ready"], "ALL_VALIDATORS_MUST_BE_READY")
             height = min(node["health"]["height"] for node in status["nodes"])
@@ -1353,7 +1563,7 @@ def initialize(args) -> dict:
     # Import only for maintained fresh initialization. Frozen lifecycle/replay
     # drivers must not gain an unpinned dependency on a mutable policy helper.
     sys.path.insert(0, str(ROOT / "scripts"))
-    from cec_resource_policy import load_policy, select_threads
+    from cec_resource_policy import load_policy, select_threads, cpu_envelope
     # Resolve the reviewed signing authority before store setup or children.
     candidate_path, candidate = reference_guard_candidate(getattr(args, "engine_guard_candidate", None))
     helper_source = Path(__file__).with_name("cec_artifacts.py")
@@ -1378,6 +1588,15 @@ def initialize(args) -> dict:
     # reviewed candidate is a failure, never permission to generate unguarded keys.
     reference, profile_command, profile_output = reference_profile_identity(Path(args.generator))
     resource_policy = load_policy(getattr(args, "resource_config", None))
+    expected_policy = vars(args).get("expected_resource_policy")
+    if expected_policy is not None:
+        # Nested fresh launches observe their inherited mask independently;
+        # the configured bytes/settings must still be the parent's selection.
+        require(isinstance(expected_policy, dict) and all(resource_policy[key] == expected_policy.get(key)
+            for key in ("config_path", "config_sha256", "source", "configured")),
+            "RESOURCE_CONFIG_CHANGED_DURING_LAUNCH")
+
+    resource_envelope = cpu_envelope(resource_policy)
     source = Path(args.input).resolve(strict=True)
     require(source.is_file() and source.stat().st_size <= MAX_LOCAL_PLAN, "LOCAL_PLAN_INPUT_LIMIT")
     input_plan = read_json(source)
@@ -1386,6 +1605,8 @@ def initialize(args) -> dict:
     select_threads(resource_policy, "initializer_proof_threads", initializer_proof_threads(input_plan))
     destination = Path(args.run_dir).absolute()
     require(destination.resolve().is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
+    # Keep the observed-before policy bytes truthful for declaration binding.
+    apply_cpu_envelope(resource_envelope, resource_policy)
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if destination.exists():
         private(destination, True)
@@ -1456,6 +1677,7 @@ def initialize(args) -> dict:
         # Policy is an admission ceiling; retained plans are never rewritten.
         select_threads(resource_policy, "initializer_proof_threads", initializer_proof_threads(plan))
         write_new(run / "resource-policy.json", encoded(resource_policy))
+        write_new(run / "cpu-envelope.json", encoded(resource_envelope))
         capacity_report(plan)
         proxy_enabled = getattr(args, "native_peer_proxies", False)
         choices = choose_ports(native_proxy_port_count(plan["validator_count"], proxy_enabled))
@@ -1610,7 +1832,7 @@ def initialize(args) -> dict:
             write_new(run / "wallet-configs" / (name + ".json"), encoded(config))
         public_files = ["RUN-SENTINEL.json", "network-descriptor.json", "genesis-public.json", "genesis-bundles.bin", "generated-public.json",
                         "key-possession.json", "app-state.json", "engine-genesis.json", "network-input.schema.json", "capacity-report.json",
-                        "resource-policy.json"]
+                        "resource-policy.json", "cpu-envelope.json"]
         public_files += [str(p.relative_to(run)) for p in sorted((run / "profile").iterdir())]
         public_files += [f"validators/{n['operator_id']}/comet-home/config/{name}" for n in nodes for name in ["genesis.json", "config.toml"]]
         public_files += ["guarded-engine-provenance.json", "original-engine-lock.json"]
@@ -1846,6 +2068,7 @@ def main() -> int:
                 elif args.command == "scenario":
                     run.require_reference_signing()
                     require(args.scenario_name in ["vertical", "outage"] and "scenario" in run.manifest["binaries"], "FROZEN_SCENARIO_DRIVER_REQUIRED")
+                    run.enforce_workload_envelope()
                     # The scenario owns its exclusive run lock. The parent must
                     # not hold it while waiting for this independently bounded job.
                     completed = subprocess.run([sys.executable, run.binary("scenario"), "--run-dir", str(run.path),

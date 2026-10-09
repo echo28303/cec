@@ -17,7 +17,7 @@ import urllib.request
 from datetime import datetime, timezone
 import uuid
 
-from cec_resource_policy import _default_support, load_policy, require_fixed_budget
+from cec_resource_policy import _default_support, load_policy, require_fixed_budget, cpu_envelope, apply_cpu_envelope
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +34,8 @@ def main() -> None:
     # Reconstruct the checked binary with its recorded flags; a smaller policy
     # refuses this recipe rather than silently producing a different build.
     require_fixed_budget(policy, go_package_jobs=4, go_cpu_threads=4)
+    envelope = cpu_envelope(policy)
+    apply_cpu_envelope(envelope, policy)
     lock = json.loads(MANIFEST.read_text())
     engine, toolchain = lock["engine"], lock["go_toolchain"]
     support = _default_support()
@@ -41,6 +43,7 @@ def main() -> None:
     evidence = support / "evidence/p0-abci/rebuild" / stamp
     evidence.mkdir(parents=True)
     (evidence / "resource-policy.json").write_text(json.dumps(policy, indent=2) + "\n")
+    (evidence / "cpu-envelope.json").write_text(json.dumps(envelope, indent=2) + "\n")
     records = []
     environment = os.environ.copy()
     environment.update({"GOTOOLCHAIN": "local", "GOMAXPROCS": "4",

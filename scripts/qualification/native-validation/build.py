@@ -25,7 +25,7 @@ ARTIFACT_HELPER_SHA256 = 'b01c0eb41dd1c6c3d7a493efb6d9e006f8d9783930231dd62027b2
 HERE = Path(__file__).resolve().parent
 R = HERE.parents[2]
 sys.path.insert(0, str(R/'scripts'))
-from cec_resource_policy import load_policy, require_fixed_budget
+from cec_resource_policy import load_policy, require_fixed_budget, cpu_envelope, apply_cpu_envelope
 
 RESOURCE_POLICY = None
 P = R.parent
@@ -897,6 +897,9 @@ def select_rows(text,stage,route):
 def stage(route,name):
     need(name in STAGES and Path.cwd()==R,'STAGE_CWD_NAME')
     before_guard=guard(route, fresh_execution=True);before=source_check(route);tools=tool_snapshot(route)
+    envelope = cpu_envelope(RESOURCE_POLICY)
+    apply_cpu_envelope(envelope, RESOURCE_POLICY)
+    before_guard["cpu_envelope"] = envelope
     runner=ref(Path(__file__))
     private_parent(Path(route['target']).parent)
     public_fixture=public_snapshot_fixture(route,create=True) if name=='examples-public' else None

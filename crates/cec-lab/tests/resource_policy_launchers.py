@@ -41,6 +41,11 @@ class PolicyLaunchers(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         self.selected = policy.load_policy(self.config)
+        for patch in (mock.patch.object(policy, '_complete_root_cpus', return_value=list(range(64))),
+                      mock.patch.object(policy, 'apply_cpu_envelope', side_effect=lambda envelope, snapshot:envelope)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
 
     def test_adjustable_builds_use_policy_and_explicit_scenario_scope(self):
         self.assertEqual(policy.build_settings(self.selected), dict(cargo_jobs=30, rayon_threads=4))
@@ -197,6 +202,9 @@ class PolicyLaunchers(unittest.TestCase):
     def test_fresh_lab_initialization_refuses_initializer_width_before_run_creation(self):
         with mock.patch.dict(os.environ, {'CEC_LAB_REPOSITORY':str(ROOT)}):
             module = script('cec-lab')
+        patch = mock.patch.object(module, 'apply_cpu_envelope', side_effect=lambda envelope, snapshot:envelope)
+        patch.start()
+        self.addCleanup(patch.stop)
         input_path = self.root / 'input.json'
         input_path.write_text(json.dumps(dict(local=dict(initializer_proof_threads=32))))
         args = mock.Mock(input=input_path,generator='/public/generator',artifact_build=None,
@@ -215,6 +223,9 @@ class PolicyLaunchers(unittest.TestCase):
     def test_lab_explicit_raised_policy_and_legacy_initializer_default_are_admitted(self):
         with mock.patch.dict(os.environ, {'CEC_LAB_REPOSITORY':str(ROOT)}):
             module = script('cec-lab')
+        patch = mock.patch.object(module, 'apply_cpu_envelope', side_effect=lambda envelope, snapshot:envelope)
+        patch.start()
+        self.addCleanup(patch.stop)
         raised_path = self.root / 'raised-policy.json'
         configured = dict(self.selected['configured'])
         configured.update(max_cpu_threads=32,cargo_jobs=32,initializer_proof_threads=32)

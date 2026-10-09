@@ -107,7 +107,13 @@ class CandidateTests(unittest.TestCase):
             args=SimpleNamespace(run_dir=base/"run",output_dir=base/"run/evidence/llwr-runtime-healthy",socket_root=base/"s",
                 attempt_id="B1-N9-04",runtime_build="1"*64,auxiliary_build="2"*64,measurement_profile=c.HEALTHY_PROFILE,
                 authorization_grant=authorization,allowance_reference=reference)
-            with patch.object(c.rp,'load_policy',return_value=policy_fixture()), patch.object(c,'ROOT',component_root), \
+            common=Path(subprocess.check_output(["git","rev-parse","--git-common-dir"],cwd=ROOT,text=True).strip())
+            common=(ROOT/common).resolve() if not common.is_absolute() else common.resolve()
+            pack=common.parent.parent/"CEC-Long-Lived-Wallet-Runtime-v1.0"
+            with patch.object(c.b,'PACK',pack), \
+                    patch.object(c.rp,'load_policy',return_value=policy_fixture()), patch.object(c,'ROOT',component_root), \
+                    patch.object(c.rp,'_complete_root_cpus',return_value=list(range(32))), \
+                    patch.object(c.rp,'apply_cpu_envelope',side_effect=AssertionError("DECLARATION_MUST_STAY_PURE")), \
                     patch.object(c,'source_binding',return_value={"scope":"DECLARATION_METADATA_COMPONENT_ONLY"}):
                 value=c.declaration(args)
             self.assertEqual(value["m4_preparation_resources"]["requested_cpu_threads"],32)
@@ -118,6 +124,9 @@ class CandidateTests(unittest.TestCase):
             self.assertIn("M3 pacing is selected prospectively",value["limitations"][0])
             self.assertIn("M4's 250-second offer",value["limitations"][0])
             self.assertFalse(args.run_dir.exists())
+            self.assertEqual(value["resource_policy"], policy_fixture())
+            self.assertEqual(value["cpu_envelope"]["selected_cpus"], list(range(32)))
+            c.rp.validate_cpu_envelope(value["cpu_envelope"], value["resource_policy"])
 
     def test_execute_profile_child_deadline_is_parent_workload_cutoff(self):
         with tempfile.TemporaryDirectory() as directory:

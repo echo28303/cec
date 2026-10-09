@@ -18,7 +18,9 @@ use cec_wallet::{
         RuntimeEnvironment, RuntimeError, RuntimeHandle, RuntimeOpenOptions,
         admission::{Stage, Trace},
     },
-    runtime_ipc::{CommandProgress, ResponseStatus, RuntimeResponse, TypedRuntimeCommand},
+    runtime_ipc::{
+        self, CommandProgress, ResponseStatus, RuntimeRequest, RuntimeResponse, TypedRuntimeCommand,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -53,6 +55,8 @@ const RELEASE_PLAN_SCHEMA_V3: &str = include_str!("llwr_runtime_bulk_plan-v3.sch
 const OBSERVATION_POLICY: &str = "completion-observation-v1";
 const RELEASE_OBSERVATION_SCHEMA: &str = "cec-llwr-runtime-bulk-plan-v4";
 const RELEASE_PLAN_SCHEMA_V4: &str = include_str!("llwr_runtime_bulk_plan-v4.schema.json");
+const RETAINED_M4_SCHEMA: &str = "cec-llwr-retained-m4-input-v1";
+const RETAINED_M4_INPUT_SCHEMA: &str = include_str!("llwr_retained_m4_input-v1.schema.json");
 fn observation(plan: &Plan) -> bool {
     plan.timing_policy.as_deref() == Some(OBSERVATION_POLICY)
 }
@@ -248,6 +252,37 @@ fn inside(root: &Path, path: &Path) -> Result<()> {
     }
     Ok(())
 }
+fn prospective_directory_inside(root: &Path, path: &Path) -> Result<()> {
+    need(
+        path.is_absolute()
+            && path.starts_with(root)
+            && path != root
+            && path
+                .components()
+                .all(|p| matches!(p, Component::RootDir | Component::Normal(_))),
+        "PATH_OUTSIDE_RUN",
+    )?;
+    let mut current = root.to_path_buf();
+    for component in checked(path.strip_prefix(root), "PATH_OUTSIDE_RUN")?.components() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                need(!metadata.file_type().is_symlink(), "SYMLINK_REJECTED")?;
+                need(
+                    metadata.is_dir()
+                        && metadata.uid() == unsafe { libc::geteuid() }
+                        && metadata.mode() & 0o077 == 0,
+                    "RETAINED_OUTPUT_ANCESTOR",
+                )?;
+            }
+            // Validation precedes controller directory creation. All existing
+            // ancestors are checked; an absent suffix is never created here.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(Failure("PATH_IO")),
+        }
+    }
+    Ok(())
+}
 fn read(path: &Path, bound: usize) -> Result<Vec<u8>> {
     private(path, false)?;
     let file = checked(
@@ -382,6 +417,580 @@ struct ConcurrentPlan {
     capacity_reference_plan_file: Option<PathBuf>,
     #[serde(default)]
     capacity_concurrent_plan_file: Option<PathBuf>,
+}
+// This adapter accepts one owner-selected stage only. The original plans remain
+// immutable; controller/finalizer closure objects are checked by their owners.
+const RETAINED_STAGE_PAYMENTS: usize = 100;
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct InputPin {
+    path: PathBuf,
+    sha256: String,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HistoricalPreparationClock {
+    epoch: String,
+    held_barrier_ns: u64,
+    age_phase_started_ns: u64,
+    binding: InputPin,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainedBounds {
+    reopen_seconds: u64,
+    age_seconds: u64,
+    release_seconds: u64,
+    join_seconds: u64,
+    driver_max_seconds: u64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeldAssociation {
+    action_index: usize,
+    slot_index: usize,
+    client_state_directory: PathBuf,
+    client_context: InputPin,
+    retained_prepare_request: InputPin,
+    original_action_request: InputPin,
+    sender_config: InputPin,
+    recipient_config: InputPin,
+    closed_anchor_file: InputPin,
+    closed_anchor: m4_age::ClosedAnchor,
+    command_sha256: String,
+    prepare_request_sha256: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OriginalCell {
+    cell: String,
+    reference_plan: InputPin,
+    concurrent_plan: Option<InputPin>,
+    trace: InputPin,
+    observations: InputPin,
+    summary: InputPin,
+    producer: InputPin,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainedM4Input {
+    schema: String,
+    timing_policy: String,
+    attempt_id: String,
+    attempt_kind: String,
+    prior_attempt_id: String,
+    network_attempt_id: String,
+    run_directory: PathBuf,
+    run_id: String,
+    manifest: InputPin,
+    reference_plan: InputPin,
+    concurrent_plan: InputPin,
+    original_trace: InputPin,
+    original_events: InputPin,
+    original_scenario: InputPin,
+    original_result: InputPin,
+    original_finalizer_result: InputPin,
+    original_root_cleanup: InputPin,
+    original_root_exit: InputPin,
+    original_runner_cleanup: InputPin,
+    original_signed_input_closure: InputPin,
+    terminal_ledger: InputPin,
+    original_capacity_gate: InputPin,
+    historical_runtime: InputPin,
+    new_auxiliary_role: InputPin,
+    source_applicability: InputPin,
+    original_cells: Vec<OriginalCell>,
+    original_socket_root: PathBuf,
+    new_output_directory: PathBuf,
+    historical_preparation_clock: HistoricalPreparationClock,
+    bounds: RetainedBounds,
+    stage_payment_count: usize,
+    selected_action_indices: Vec<usize>,
+    entries: Vec<HeldAssociation>,
+}
+fn retained_stage_shape(input: &RetainedM4Input) -> bool {
+    input.schema == RETAINED_M4_SCHEMA
+        && input.timing_policy == OBSERVATION_POLICY
+        && input.attempt_kind == "retained_continuation"
+        && !input.attempt_id.is_empty()
+        && !input.prior_attempt_id.is_empty()
+        && input.attempt_id != input.prior_attempt_id
+        && input.stage_payment_count == RETAINED_STAGE_PAYMENTS
+        && input.selected_action_indices == (1..=RETAINED_STAGE_PAYMENTS).collect::<Vec<_>>()
+        && input.entries.len() == RETAINED_STAGE_PAYMENTS
+        && input
+            .entries
+            .iter()
+            .enumerate()
+            .all(|(n, e)| e.action_index == n + 1)
+        && input.historical_preparation_clock.epoch == "OLD_M4_DRIVER_OFFSET_EPOCH"
+        && input.historical_preparation_clock.held_barrier_ns > 0
+        && input.historical_preparation_clock.held_barrier_ns
+            <= input.historical_preparation_clock.age_phase_started_ns
+        && input.bounds.reopen_seconds > 0
+        && input.bounds.reopen_seconds <= input.bounds.driver_max_seconds
+        && input.bounds.age_seconds == 120
+        && input.bounds.release_seconds >= 625
+        && input.bounds.release_seconds <= input.bounds.driver_max_seconds
+        && input.bounds.join_seconds > 0
+        && input.bounds.join_seconds <= 120
+        && input.bounds.driver_max_seconds <= 55_534
+        && input
+            .bounds
+            .reopen_seconds
+            .checked_add(input.bounds.age_seconds)
+            .and_then(|n| n.checked_add(input.bounds.release_seconds))
+            .and_then(|n| n.checked_add(input.bounds.join_seconds))
+            == Some(input.bounds.driver_max_seconds)
+}
+fn pin_bytes(pin: &InputPin, run: &Path, bound: usize) -> Result<Vec<u8>> {
+    let _ = run;
+    need(
+        pin.path.is_absolute()
+            && checked(pin.path.canonicalize(), "RETAINED_PIN_CANONICAL")? == pin.path,
+        "RETAINED_PIN_CANONICAL",
+    )?;
+    need(
+        pin.sha256.len() == 64
+            && pin
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "RETAINED_PIN_HASH",
+    )?;
+    let mut file = checked(
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&pin.path),
+        "RETAINED_PIN_IO",
+    )?;
+    let metadata = checked(file.metadata(), "RETAINED_PIN_IO")?;
+    need(
+        metadata.is_file()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o022 == 0
+            && metadata.len() <= bound as u64,
+        "RETAINED_PIN_BOUND",
+    )?;
+    let mut raw = Vec::new();
+    checked(
+        Read::by_ref(&mut file)
+            .take(bound as u64 + 1)
+            .read_to_end(&mut raw),
+        "RETAINED_PIN_IO",
+    )?;
+    need(
+        raw.len() <= bound && raw.len() as u64 == metadata.len(),
+        "RETAINED_PIN_BOUND",
+    )?;
+    need(hash(&raw) == pin.sha256, "RETAINED_PIN_CHANGED")?;
+    Ok(raw)
+}
+fn pin_verified(pin: &InputPin, bound: u64) -> Result<()> {
+    need(
+        pin.path.is_absolute()
+            && checked(pin.path.canonicalize(), "RETAINED_PIN_CANONICAL")? == pin.path,
+        "RETAINED_PIN_CANONICAL",
+    )?;
+    let metadata = checked(fs::symlink_metadata(&pin.path), "RETAINED_PIN_IO")?;
+    need(
+        metadata.is_file()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o022 == 0
+            && metadata.len() <= bound,
+        "RETAINED_PIN_BOUND",
+    )?;
+    need(
+        pin.sha256.len() == 64
+            && pin
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && file_hash(&pin.path)? == pin.sha256,
+        "RETAINED_PIN_CHANGED",
+    )
+}
+// File-only validation: never construct RuntimeClient here. Its open() can
+// create context.json when absent; only live charged execution uses that API.
+fn original_held_transaction(row: &Value, index: usize) -> Option<&str> {
+    let tx = row["tx_id_hex"].as_str()?;
+    (row["index"] == index
+        && row["sample"] == "measured"
+        && row["constructed"] == true
+        && row["offered"] == false
+        && row["dispatched"] == false
+        && row["status"] == "NOT_DISPATCHED"
+        && ["authenticated_final", "checkpointed", "spendable"]
+            .iter()
+            .all(|key| row[*key] == false)
+        && tx.len() == 64
+        && tx
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then_some(tx)
+}
+fn preserve_original_held_transaction(row: &mut Value, tx: &str) {
+    row["tx_id_hex"] = json!(tx);
+    row["original_retained_tx_id_hex"] = json!(tx);
+    row["constructed"] = json!(true);
+    row["construction_origin"] = json!("ORIGINAL_RETAINED_PROOF");
+    row["new_proof_constructed"] = json!(false);
+}
+fn validate_retained(
+    input: &RetainedM4Input,
+    plan: &Plan,
+    plan_path: &Path,
+    concurrent_path: &Path,
+    socket_root: &Path,
+) -> Result<(BTreeMap<usize, Preparation>, BTreeMap<usize, String>)> {
+    let _ = RETAINED_M4_INPUT_SCHEMA;
+    need(retained_stage_shape(input), "RETAINED_STAGE100_REQUIRED")?;
+    need(
+        observation(plan)
+            && plan.actions.len() == 1001
+            && input.run_directory == plan.run_directory
+            && input.run_id == plan.run_id
+            && input.manifest.path == plan.run_directory.join("manifest.json")
+            && input.manifest.sha256 == plan.run_manifest_sha256
+            && input.reference_plan.path == plan_path
+            && input.concurrent_plan.path == concurrent_path
+            && input.original_socket_root == socket_root
+            && input.original_trace.path == plan.output_directory.join("trace.json")
+            && input.original_events.path == plan.output_directory.join("events.jsonl")
+            && input.historical_preparation_clock.binding.path == input.original_trace.path
+            && input.historical_preparation_clock.binding.sha256 == input.original_trace.sha256,
+        "RETAINED_ORIGINAL_BINDING",
+    )?;
+    let run = &plan.run_directory;
+    private(run, true)?;
+    need(
+        checked(run.canonicalize(), "RETAINED_RUN_CANONICAL")? == *run,
+        "RETAINED_RUN_CANONICAL",
+    )?;
+    need(
+        input.new_output_directory.starts_with(run.join("evidence"))
+            && input.new_output_directory != plan.output_directory
+            && !input
+                .new_output_directory
+                .starts_with(&plan.output_directory)
+            && !plan
+                .output_directory
+                .starts_with(&input.new_output_directory)
+            && !input.new_output_directory.exists(),
+        "RETAINED_NEW_OUTPUT_REQUIRED",
+    )?;
+    prospective_directory_inside(run, &input.new_output_directory)?;
+    for pin in [
+        &input.manifest,
+        &input.reference_plan,
+        &input.concurrent_plan,
+        &input.original_scenario,
+        &input.original_result,
+        &input.original_finalizer_result,
+        &input.original_root_cleanup,
+        &input.original_root_exit,
+        &input.original_runner_cleanup,
+        &input.original_signed_input_closure,
+        &input.terminal_ledger,
+        &input.original_capacity_gate,
+        &input.historical_runtime,
+        &input.new_auxiliary_role,
+        &input.source_applicability,
+    ] {
+        pin_verified(pin, 1024 * 1024 * 1024)?;
+    }
+    need(
+        input.original_cells.len() == 9,
+        "RETAINED_ORIGINAL_CELL_ROSTER",
+    )?;
+    let mut cell_names = BTreeSet::new();
+    for cell in &input.original_cells {
+        need(
+            cell_names.insert(cell.cell.clone()),
+            "RETAINED_ORIGINAL_CELL_DUPLICATE",
+        )?;
+        for pin in [
+            &cell.reference_plan,
+            &cell.trace,
+            &cell.observations,
+            &cell.summary,
+        ] {
+            pin_bytes(pin, run, 64 * MAX_PLAN)?;
+        }
+        pin_verified(&cell.producer, 1024 * 1024 * 1024)?;
+        if let Some(pin) = &cell.concurrent_plan {
+            pin_bytes(pin, run, MAX_PLAN)?;
+        }
+    }
+    let trace: Value = checked(
+        serde_json::from_slice(&pin_bytes(&input.original_trace, run, 32 * MAX_PLAN)?),
+        "RETAINED_TRACE_ENCODING",
+    )?;
+    let rows = trace["observations"]
+        .as_array()
+        .ok_or(Failure("RETAINED_ORIGINAL_ROWS"))?;
+    need(
+        trace["schema"] == "cec-llwr-runtime-healthy-trace-v1"
+            && trace["arm"] == "B1"
+            && trace["cell"] == "M4"
+            && trace["status"] == "FAIL"
+            && trace["run_error"] == "M4_AGE_PUBLIC_PAGE"
+            && rows.len() == 1001
+            && trace["binding"]["reference_plan_sha256"] == input.reference_plan.sha256
+            && trace["binding"]["concurrent_plan_sha256"] == input.concurrent_plan.sha256
+            && trace["binding"]["manifest_sha256"] == input.manifest.sha256
+            && rows
+                .iter()
+                .enumerate()
+                .skip(1)
+                .all(|(i, r)| original_held_transaction(r, i).is_some()),
+        "RETAINED_ORIGINAL_NO_OFFERS",
+    )?;
+    let original_transactions = rows
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(index, row)| {
+            (
+                index,
+                original_held_transaction(row, index).unwrap().to_owned(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    need(
+        original_transactions
+            .values()
+            .collect::<BTreeSet<_>>()
+            .len()
+            == 1000,
+        "RETAINED_ORIGINAL_TRANSACTION_DUPLICATE",
+    )?;
+    let selected_transactions = original_transactions
+        .into_iter()
+        .filter(|(index, _)| *index <= RETAINED_STAGE_PAYMENTS)
+        .collect();
+    let event_bytes = pin_bytes(&input.original_events, run, 64 * MAX_PLAN)?;
+    let events = event_bytes
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            checked(
+                serde_json::from_slice::<Value>(l),
+                "RETAINED_EVENTS_ENCODING",
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let clock = &input.historical_preparation_clock;
+    need(
+        events
+            .iter()
+            .filter(|e| {
+                e["stage"] == "all_genuine_proofs_held_before_offer"
+                    && e["detail"]["count"] == 1000
+                    && e["offset_ns"] == clock.held_barrier_ns
+            })
+            .count()
+            == 1
+            && events
+                .iter()
+                .filter(|e| {
+                    e["stage"] == "m4_public_age_started"
+                        && e["detail"]["age_phase_started_ns"] == clock.age_phase_started_ns
+                })
+                .count()
+                == 1
+            && !events.iter().any(|e| {
+                e["index"].as_u64().is_some_and(|n| (1..=1000).contains(&n))
+                    && matches!(
+                        e["stage"].as_str(),
+                        Some(
+                            "user_action"
+                                | "request_retained"
+                                | "released"
+                                | "actual_dispatch_observed"
+                        )
+                    )
+            }),
+        "RETAINED_ORIGINAL_EVENT_BARRIER",
+    )?;
+    let configs = plan
+        .actions
+        .iter()
+        .flat_map(|a| [a.sender_config.clone(), a.recipient_config.clone()])
+        .collect::<BTreeSet<_>>();
+    let roster = configs
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| (p, i))
+        .collect::<BTreeMap<_, _>>();
+    let mut preparations = BTreeMap::new();
+    let (mut slots, mut commands, mut requests) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for entry in &input.entries {
+        let index = entry.action_index;
+        let action = &plan.actions[index];
+        let state = plan
+            .output_directory
+            .join("clients")
+            .join(entry.slot_index.to_string());
+        need(
+            roster.get(&action.sender_config) == Some(&entry.slot_index)
+                && entry.sender_config.path == action.sender_config
+                && entry.recipient_config.path == action.recipient_config
+                && entry.original_action_request.path == action.request_file
+                && entry.client_state_directory == state
+                && entry.client_context.path == state.join("context.json")
+                && entry.retained_prepare_request.path.parent() == Some(state.as_path())
+                && entry.closed_anchor_file.path
+                    == plan
+                        .output_directory
+                        .join("preparation-anchors")
+                        .join(format!("{index:04}.json"))
+                && slots.insert(entry.slot_index)
+                && commands.insert(entry.command_sha256.clone())
+                && requests.insert(entry.retained_prepare_request.path.clone()),
+            "RETAINED_ASSOCIATION",
+        )?;
+        for pin in [
+            &entry.sender_config,
+            &entry.recipient_config,
+            &entry.original_action_request,
+        ] {
+            pin_bytes(pin, run, MAX_CONFIG)?;
+        }
+        let context: Value = checked(
+            serde_json::from_slice(&pin_bytes(&entry.client_context, run, 4096)?),
+            "RETAINED_CONTEXT_ENCODING",
+        )?;
+        use std::os::unix::ffi::OsStrExt;
+        let socket = socket_root.join(format!("w{}.sock", entry.slot_index));
+        need(
+            context["schema"] == "cec-wallet-runtime-client-context-v1"
+                && context["socket_path_sha256_hex"] == hash(socket.as_os_str().as_bytes())
+                && context["owner_uid"] == unsafe { libc::geteuid() },
+            "RETAINED_CONTEXT_BINDING",
+        )?;
+        for pin in [
+            &entry.client_context,
+            &entry.retained_prepare_request,
+            &entry.original_action_request,
+            &entry.sender_config,
+            &entry.recipient_config,
+            &entry.closed_anchor_file,
+        ] {
+            inside(run, &pin.path)?;
+            private(&pin.path, false)?;
+        }
+        let anchor_file: Value = checked(
+            serde_json::from_slice(&pin_bytes(&entry.closed_anchor_file, run, MAX_CONFIG)?),
+            "RETAINED_ANCHOR_ENCODING",
+        )?;
+        need(
+            anchor_file["schema"] == "cec-llwr-preparation-closed-anchor-v1"
+                && anchor_file["snapshot_scope"] == "PRE_STOP"
+                && anchor_file["successful_stop"] == true
+                && anchor_file["index"] == index
+                && anchor_file["slot"] == entry.slot_index,
+            "RETAINED_ANCHOR_FILE",
+        )?;
+        let anchor: m4_age::ClosedAnchor = checked(
+            serde_json::from_value(anchor_file["anchor"].clone()),
+            "RETAINED_ANCHOR_ENCODING",
+        )?;
+        need(
+            anchor_file["snapshot_ns"] == anchor.snapshot_ns
+                && anchor_file["stop_ns"] == anchor.stop_ns,
+            "RETAINED_ANCHOR_FILE",
+        )?;
+        need(
+            checked(serde_json::to_value(&anchor), "RETAINED_ANCHOR_ENCODING")?
+                == checked(
+                    serde_json::to_value(&entry.closed_anchor),
+                    "RETAINED_ANCHOR_ENCODING",
+                )?
+                && anchor.index == index
+                && anchor.slot_index == entry.slot_index
+                && anchor.config_path == action.sender_config
+                && anchor.config_sha256 == entry.sender_config.sha256
+                && anchor.snapshot_ns > 0
+                && anchor.stop_ns > anchor.snapshot_ns
+                && anchor.stop_ns <= clock.held_barrier_ns,
+            "RETAINED_ANCHOR_BINDING",
+        )?;
+        let record: Value = checked(
+            serde_json::from_slice(&pin_bytes(
+                &entry.retained_prepare_request,
+                run,
+                MAX_CONFIG,
+            )?),
+            "RETAINED_PREPARE_ENCODING",
+        )?;
+        let encoded = checked(
+            serde_json::to_vec(&record["request"]),
+            "RETAINED_PREPARE_ENCODING",
+        )?;
+        let request = checked(
+            runtime_ipc::decode_request(&encoded),
+            "RETAINED_PREPARE_TYPE",
+        )?;
+        let id = request
+            .command
+            .command_id()
+            .ok_or(Failure("RETAINED_PREPARE_COMMAND"))?
+            .to_owned();
+        let parsed = parse_request(action)?;
+        let expected = RuntimeRequest {
+            schema: runtime_ipc::SCHEMA.into(),
+            command: TypedRuntimeCommand::Prepare {
+                command_id: id.clone(),
+                address: parsed.address.clone(),
+                amount: 100,
+            },
+        };
+        let expected_hash = hash(&checked(
+            serde_json::to_vec(&expected),
+            "RETAINED_PREPARE_ENCODING",
+        )?);
+        let local = record["local_request_id"]
+            .as_str()
+            .ok_or(Failure("RETAINED_PREPARE_LOCAL_ID"))?
+            .to_owned();
+        need(
+            parsed.amount == 100
+                && entry.command_sha256 == hash(id.as_bytes())
+                && expected_hash == entry.prepare_request_sha256
+                && record["request_sha256_hex"] == expected_hash
+                && record["socket_path_sha256_hex"] == context["socket_path_sha256_hex"]
+                && entry.retained_prepare_request.path
+                    == state.join(format!("{local}.request.json"))
+                && hash(&checked(
+                    serde_json::to_vec(&request),
+                    "RETAINED_PREPARE_ENCODING",
+                )?) == expected_hash
+                && events
+                    .iter()
+                    .filter(|e| {
+                        e["index"] == index
+                            && e["stage"] == "prepare_request_retained"
+                            && e["detail"]["command_sha256"] == entry.command_sha256
+                            && e["detail"]["request_sha256"] == entry.prepare_request_sha256
+                    })
+                    .count()
+                    == 1,
+            "RETAINED_PREPARE_BINDING",
+        )?;
+        preparations.insert(
+            index,
+            Preparation {
+                local_request_id: local,
+                command_id: id,
+                request_sha256: Some(entry.prepare_request_sha256.clone()),
+                closed_anchor: Some(anchor),
+            },
+        );
+    }
+    Ok((preparations, selected_transactions))
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -669,6 +1278,14 @@ fn publish_release_observation(trace: &mut Value, cell: &str, observation: &Valu
     }
 }
 fn verify_capacity_prerequisite(value: &ConcurrentPlan, main: &Plan) -> Result<()> {
+    let adapter = file_hash(&checked(std::env::current_exe(), "EXECUTABLE_PATH")?)?;
+    verify_capacity_prerequisite_adapter(value, main, &adapter)
+}
+fn verify_capacity_prerequisite_adapter(
+    value: &ConcurrentPlan,
+    main: &Plan,
+    adapter: &str,
+) -> Result<()> {
     let trace_path = value
         .capacity_gate_trace_file
         .as_ref()
@@ -732,7 +1349,6 @@ fn verify_capacity_prerequisite(value: &ConcurrentPlan, main: &Plan) -> Result<(
         serde_json::from_slice(&read(trace_path, 128 * 1024 * 1024)?),
         "M4_CAPACITY_TRACE_ENCODING",
     )?;
-    let adapter = file_hash(&checked(std::env::current_exe(), "EXECUTABLE_PATH")?)?;
     need(
         trace["schema"] == "cec-llwr-runtime-healthy-trace-v1"
             && trace["arm"] == "B1"
@@ -920,6 +1536,7 @@ struct Slot {
 struct Preparation {
     local_request_id: String,
     command_id: String,
+    request_sha256: Option<String>,
     closed_anchor: Option<m4_age::ClosedAnchor>,
 }
 
@@ -1065,6 +1682,11 @@ impl Evidence {
                     }
                 }
                 "proof_held" => row["constructed"] = json!(true),
+                "retained_held_preflight" => {
+                    row["constructed"] = json!(true);
+                    row["construction_origin"] = json!("ORIGINAL_RETAINED_PROOF");
+                    row["new_proof_constructed"] = json!(false);
+                }
                 "released" => row["constructed"] = json!(true),
                 "authenticated_final_durable_observed" => {
                     row["constructed"] = json!(true);
@@ -1138,6 +1760,10 @@ impl Evidence {
         Ok(())
     }
     fn response(&mut self, index: usize, response: &RuntimeResponse) -> Result<()> {
+        need(
+            retained_response_transaction_matches(&self.rows[index], response),
+            "RETAINED_TRANSACTION_CHANGED",
+        )?;
         self.emit(
             index,
             "ipc_observed",
@@ -1864,6 +2490,7 @@ fn prepare(
     Ok(Preparation {
         local_request_id: retained.local_request_id().into(),
         command_id: id,
+        request_sha256: Some(retained.request_sha256_hex().into()),
         closed_anchor,
     })
 }
@@ -1873,12 +2500,22 @@ fn verify_held_age(
     prepared: &BTreeMap<usize, Preparation>,
     log: &Log,
     preparation_deadline: Instant,
+    retained: Option<&RetainedM4Input>,
+    output_directory: &Path,
 ) -> Result<Value> {
     let origin = checked(log.lock(), "JOURNAL_LOCK")?.origin;
     let barrier = checked(log.lock(), "JOURNAL_LOCK")?.capacity_observation["held_at_ns"]
         .as_u64()
         .ok_or(Failure("M4_AGE_ALL_HELD_BARRIER"))?;
     let phase_started = ns(origin);
+    let (historical_barrier, historical_age_start) = retained
+        .map(|r| {
+            (
+                r.historical_preparation_clock.held_barrier_ns,
+                r.historical_preparation_clock.age_phase_started_ns,
+            )
+        })
+        .unwrap_or((barrier, phase_started));
     let deadline = (Instant::now() + Duration::from_secs(120)).min(preparation_deadline);
     event(
         log,
@@ -1886,7 +2523,7 @@ fn verify_held_age(
         "m4_public_age_started",
         json!({"all_held_barrier_ns":barrier,"age_phase_started_ns":phase_started,"held_count":prepared.len(),"offered_count":0,"maximum_phase_seconds":120,"scope":"extra_preparation_observation; native_header_age_only"}),
     )?;
-    let anchors = (1..=1000)
+    let anchors = (1..=retained.map_or(1000, |r| r.stage_payment_count))
         .map(|index| {
             let anchor = prepared
                 .get(&index)
@@ -1897,7 +2534,7 @@ fn verify_held_age(
                 anchor.index == index
                     && anchor.slot_index == slot.index
                     && anchor.config_path == slot.config
-                    && anchor.stop_ns <= barrier,
+                    && anchor.stop_ns <= historical_barrier,
                 "M4_AGE_CLOSED_ANCHOR_BINDING",
             )?;
             Ok(anchor)
@@ -1948,10 +2585,10 @@ fn verify_held_age(
         engine_genesis_sha256: text(&manifest["engine_genesis_sha256"])?,
         chain_id: text(&generated["chain_id"])?,
         api_address: checked(api.parse(), "M4_AGE_API_ADDRESS")?,
-        output_directory: plan.output_directory.join("public-age"),
+        output_directory: output_directory.join("public-age"),
         application_genesis_hash_hex: text(&generated["genesis_hash_hex"])?,
-        all_held_barrier_ns: barrier,
-        age_phase_started_ns: phase_started,
+        all_held_barrier_ns: historical_barrier,
+        age_phase_started_ns: historical_age_start,
         timing_policy: plan.timing_policy.clone(),
     };
     let output_root = input.output_directory.clone();
@@ -1959,7 +2596,12 @@ fn verify_held_age(
     for attempt in 1..=3 {
         input.output_directory = output_root.join(format!("attempt-{attempt:02}"));
         let attempt_started_ns = ns(origin);
-        match m4_age::verify(&input, &anchors, deadline) {
+        let verified = if retained.is_some() {
+            m4_age::verify_selected(&input, &anchors, deadline, RETAINED_STAGE_PAYMENTS)
+        } else {
+            m4_age::verify(&input, &anchors, deadline)
+        };
+        match verified {
             Ok(mut receipt) => {
                 let observed_elapsed = receipt["final_tip_observation"]["started_elapsed_ns"]
                     .as_str()
@@ -1972,6 +2614,11 @@ fn verify_held_age(
                     ns(origin)
                 ]);
                 receipt["attempt_count"] = json!(attempt);
+                if retained.is_some() {
+                    receipt["preparation_clock_epoch"] = json!("OLD_M4_DRIVER_OFFSET_EPOCH");
+                    receipt["new_driver_age_call_started_ns"] = json!(phase_started);
+                    receipt["new_driver_live_held_barrier_ns"] = json!(barrier);
+                }
                 receipt["total_preparation_observation_ns"] =
                     json!(ns(origin).saturating_sub(phase_started));
                 return Ok(receipt);
@@ -2032,6 +2679,36 @@ fn record_age_refusal(log: &Log, count: usize, error: Failure) -> Result<()> {
     }
     Ok(())
 }
+fn exact_held_response(response: &RuntimeResponse, command_id: &str) -> bool {
+    response.command_id.as_deref() == Some(command_id)
+        && matches!(response.command_progress, Some(CommandProgress::ProvedHeld))
+        && matches!(
+            response.status,
+            ResponseStatus::Accepted | ResponseStatus::Observed
+        )
+        && response.error_code.is_none()
+}
+fn retained_response_transaction_matches(row: &Value, response: &RuntimeResponse) -> bool {
+    let Some(expected) = row["original_retained_tx_id_hex"].as_str() else {
+        return true;
+    };
+    match response.transaction_id_hex.as_deref() {
+        Some(actual) => actual == expected,
+        None => !matches!(
+            response.command_progress,
+            Some(
+                CommandProgress::ProvedHeld
+                    | CommandProgress::Released
+                    | CommandProgress::AuthenticatedFinal
+                    | CommandProgress::CheckpointIncluded
+                    | CommandProgress::Spendable
+            )
+        ),
+    }
+}
+fn exact_retained_held_response(response: &RuntimeResponse, command_id: &str, tx: &str) -> bool {
+    exact_held_response(response, command_id) && response.transaction_id_hex.as_deref() == Some(tx)
+}
 fn issue(
     session: &Session,
     action: &Action,
@@ -2054,15 +2731,26 @@ fn issue(
             "ORIGINAL_PREPARE_REQUEST",
         )?;
         need(
-            old.command_id() == Some(prepared.command_id.as_str()),
+            old.command_id() == Some(prepared.command_id.as_str())
+                && prepared
+                    .request_sha256
+                    .as_ref()
+                    .is_none_or(|h| old.request_sha256_hex() == h),
             "ORIGINAL_COMMAND_CHANGED",
         )?;
         // Reopening must report the persisted genuine held outbox. We may not
         // manufacture a new proof when the saved preparation disappears.
         let original = checked(client.query_original(&old), "ORIGINAL_HELD_QUERY_UNKNOWN")?;
         need(
-            matches!(original.command_progress, Some(CommandProgress::ProvedHeld)),
+            exact_held_response(&original, &prepared.command_id),
             "ORIGINAL_NOT_HELD",
+        )?;
+        need(
+            retained_response_transaction_matches(
+                &checked(log.lock(), "JOURNAL_LOCK")?.rows[index],
+                &original,
+            ),
+            "RETAINED_TRANSACTION_CHANGED",
         )?;
         event(
             log,
@@ -2458,6 +3146,13 @@ fn late_original_query(
     }
     poll_count(log, index, "late_status")?;
     if let Ok(reply) = sender.client()?.command_status(command) {
+        need(
+            retained_response_transaction_matches(
+                &checked(log.lock(), "JOURNAL_LOCK")?.rows[index],
+                &reply,
+            ),
+            "RETAINED_TRANSACTION_CHANGED",
+        )?;
         if Instant::now() >= cutoff {
             event(
                 log,
@@ -2628,6 +3323,30 @@ fn preparation_resource_capacity(
     let projected = depletion * (count - subset) as u128 * 3 / (2 * subset as u128);
     projected + 1024_u128.pow(3) <= disk_after as u128
 }
+fn early_m4_page_probe(plan: &Plan, cell: &str, log: &Log, deadline: Instant) -> Result<()> {
+    if cell != "M4" || !release_v3(plan) {
+        return Ok(());
+    }
+    let config: Value = checked(
+        serde_json::from_slice(&read(&plan.actions[1].sender_config, MAX_CONFIG)?),
+        "M4_AGE_CONFIG_ENCODING",
+    )?;
+    let api = config["api_address"]
+        .as_str()
+        .ok_or(Failure("M4_AGE_API_ADDRESS"))?;
+    let address = checked(api.parse(), "M4_AGE_API_ADDRESS")?;
+    before_operation(log, deadline, "M4_AGE_PROBE_DEADLINE")?;
+    checked(
+        m4_age::probe_public_page(address, deadline),
+        "M4_AGE_PUBLIC_PAGE",
+    )?;
+    event(
+        log,
+        usize::MAX,
+        "m4_public_page_shape_probe",
+        json!({"scope":"SHAPE_ONLY_NOT_AUTHENTICATION","height":1,"before_warmup_preparation_or_retained_reopen":true}),
+    )
+}
 fn bulk(
     environment: &RuntimeEnvironment,
     slots: &BTreeMap<PathBuf, Slot>,
@@ -2635,51 +3354,146 @@ fn bulk(
     concurrent: &ConcurrentPlan,
     cell: &str,
     log: &Log,
+    retained: Option<&RetainedM4Input>,
+    retained_preparations: &BTreeMap<usize, Preparation>,
 ) -> Result<()> {
     let observing = observation(plan);
-    let phase_started = Instant::now();
-    let preparation_phase_end = (phase_started
-        + Duration::from_secs(concurrent.preparation_deadline_seconds))
-    .min(operational_end(
-        log,
-        phase_started + Duration::from_secs(concurrent.preparation_deadline_seconds),
-    )?);
+    let phase_started = if retained.is_some() {
+        checked(log.lock(), "JOURNAL_LOCK")?.origin
+    } else {
+        Instant::now()
+    };
+    let preparation_seconds = retained.map_or(concurrent.preparation_deadline_seconds, |r| {
+        r.bounds.reopen_seconds
+    });
+    let preparation_phase_end =
+        (phase_started + Duration::from_secs(preparation_seconds)).min(operational_end(
+            log,
+            phase_started + Duration::from_secs(preparation_seconds),
+        )?);
     if observing {
         checked(log.lock(), "JOURNAL_LOCK")?.safety_deadline = Some(preparation_phase_end);
     }
     let budget = PollBudget::from_plan(plan);
-    let warm = &plan.actions[0];
-    let warm_start = Instant::now();
-    user_action(log, 0, warm_start, Value::Null)?;
-    let deadline = if observing {
-        preparation_phase_end
-    } else {
-        warm_start + Duration::from_secs(warm.deadline_seconds)
-    };
-    let warmed = (|| -> Result<()> {
-        let s = Session::open(environment, &slots[&warm.sender_config], 0, log, deadline)?;
-        let r = Session::open(
-            environment,
-            &slots[&warm.recipient_config],
-            0,
-            log,
-            deadline,
-        )?;
-        let tx = issue(&s, warm, 0, None, log, plan.max_exact_retries, deadline)?;
-        await_recipient(&r, &tx, deadline, log, 0)?;
-        mark_finished(log, 0)?;
-        s.stop()?;
-        r.stop()?;
-        Ok(())
-    })();
-    if let Err(error) = warmed {
-        event(log, 0, "failure", json!(error.0))?;
-        return Err(error);
+    early_m4_page_probe(plan, cell, log, preparation_phase_end)?;
+    if retained.is_none() {
+        let warm = &plan.actions[0];
+        let warm_start = Instant::now();
+        user_action(log, 0, warm_start, Value::Null)?;
+        let deadline = if observing {
+            preparation_phase_end
+        } else {
+            warm_start + Duration::from_secs(warm.deadline_seconds)
+        };
+        let warmed = (|| -> Result<()> {
+            let s = Session::open(environment, &slots[&warm.sender_config], 0, log, deadline)?;
+            let r = Session::open(
+                environment,
+                &slots[&warm.recipient_config],
+                0,
+                log,
+                deadline,
+            )?;
+            let tx = issue(&s, warm, 0, None, log, plan.max_exact_retries, deadline)?;
+            await_recipient(&r, &tx, deadline, log, 0)?;
+            mark_finished(log, 0)?;
+            s.stop()?;
+            r.stop()?;
+            Ok(())
+        })();
+        if let Err(error) = warmed {
+            event(log, 0, "failure", json!(error.0))?;
+            return Err(error);
+        }
     }
-    let count = concurrent.measured_actions;
-    let mut prepared = BTreeMap::new();
+    let count = retained.map_or(concurrent.measured_actions, |r| r.stage_payment_count);
+    let mut prepared = retained_preparations.clone();
     let mut held_preparation_deadline = None;
-    if matches!(cell, "M4" | "M4_CAPACITY") {
+    if let Some(input) = retained {
+        let (send, receive) = mpsc::sync_channel::<usize>(count);
+        let receive = Arc::new(Mutex::new(receive));
+        let (results, result_rx) = mpsc::sync_channel::<usize>(count);
+        let mut workers = Threads::new();
+        let associations = input
+            .entries
+            .iter()
+            .map(|e| {
+                Ok((
+                    e.action_index,
+                    (
+                        e.client_context.clone(),
+                        e.retained_prepare_request.clone(),
+                        e.prepare_request_sha256.clone(),
+                        checked(log.lock(), "JOURNAL_LOCK")?.rows[e.action_index]["original_retained_tx_id_hex"].as_str().ok_or(Failure("RETAINED_ORIGINAL_TRANSACTION"))?.to_owned(),
+                    ),
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        for _ in 0..concurrent.issuer_workers {
+            let (receive, results, environment, slots, prepared, log, cancel) = (
+                receive.clone(),
+                results.clone(),
+                environment.clone(),
+                slots.clone(),
+                prepared.clone(),
+                log.clone(),
+                workers.cancel.clone(),
+            );
+            let associations = associations.clone();
+            workers.spawn(move || {
+                while let Some(index)=next_job(&receive,&cancel) {
+                    before_operation(&log,preparation_phase_end,"RETAINED_REOPEN_DEADLINE")?;
+                    let slot=slots.values().find(|s| prepared[&index].closed_anchor.as_ref().is_some_and(|a|a.slot_index==s.index)).ok_or(Failure("RETAINED_SLOT"))?;
+                    private(&slot.client_state.join("context.json"),false)?;
+                    pin_bytes(&associations[&index].0,Path::new("/"),4096)?;
+                    pin_bytes(&associations[&index].1,Path::new("/"),MAX_CONFIG)?;
+                    let session=Session::open(&environment,slot,index,&log,preparation_phase_end)?;
+                    let outcome=(|| -> Result<()> {
+                        let client=session.client()?;
+                        let command=checked(client.load_retained_file(&slot.client_state.join(format!("{}.request.json",prepared[&index].local_request_id))),"RETAINED_PREPARE_LOAD")?;
+                        need(command.command_id()==Some(prepared[&index].command_id.as_str()) && command.request_sha256_hex()==associations[&index].2,"RETAINED_PREPARE_CHANGED")?;
+                        before_operation(&log,preparation_phase_end,"RETAINED_REOPEN_DEADLINE")?;
+                        let reply=checked(client.query_original(&command),"RETAINED_HELD_QUERY_UNKNOWN")?;
+                        need(exact_held_response(&reply,&prepared[&index].command_id),"RETAINED_NOT_HELD")?;
+                        need(exact_retained_held_response(&reply,&prepared[&index].command_id,&associations[&index].3),"RETAINED_TRANSACTION_CHANGED")?;
+                        event(&log,index,"retained_held_preflight",json!({"command_sha256":hash(prepared[&index].command_id.as_bytes()),"request_sha256":command.request_sha256_hex(),"transaction_id_hex":reply.transaction_id_hex}))
+                    })();
+                    let stopped=session.stop();
+                    outcome?; stopped?;
+                    checked(results.send(index),"RETAINED_RECHECK_RESULTS")?;
+                }
+                Ok(())
+            });
+        }
+        drop(results);
+        for index in 1..=count {
+            checked(send.send(index), "RETAINED_RECHECK_QUEUE")?;
+        }
+        drop(send);
+        let mut rechecked = BTreeSet::new();
+        while Instant::now() < preparation_phase_end && rechecked.len() < count {
+            match result_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(index) => {
+                    need(rechecked.insert(index), "RETAINED_RECHECK_DUPLICATE")?;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        workers.cancel.store(true, Ordering::Release);
+        workers.join()?;
+        need(rechecked.len() == count, "RETAINED_ALL_SELECTED_NOT_HELD")?;
+        event(
+            log,
+            usize::MAX,
+            "all_genuine_proofs_held_before_offer",
+            json!({"count":count,"scope":"NEW_DRIVER_ALL_SELECTED_ORIGINAL_HELD_RECHECKED","historical_population":1000,"new_proof_jobs":0}),
+        )?;
+        held_preparation_deadline = Some(
+            (preparation_phase_end + Duration::from_secs(input.bounds.age_seconds))
+                .min(operational_end(log, preparation_phase_end)?),
+        );
+    } else if matches!(cell, "M4" | "M4_CAPACITY") {
         let proof_threads = concurrent
             .preparation_resources
             .as_ref()
@@ -2951,12 +3765,15 @@ fn bulk(
     // This is the ordinary recipient admission already required before offers.
     // No additional recipient Sync or wallet reopening is used for age evidence.
     if release_v3(plan) && cell == "M4" {
+        let output_directory = checked(log.lock(), "JOURNAL_LOCK")?.directory.clone();
         match verify_held_age(
             plan,
             slots,
             &prepared,
             log,
             held_preparation_deadline.ok_or(Failure("M4_AGE_PREPARATION_DEADLINE"))?,
+            retained,
+            &output_directory,
         ) {
             Ok(mut receipt) => {
                 receipt["age_receipt_returned_ns"] =
@@ -3034,14 +3851,30 @@ fn bulk(
     }
     drop(ready);
     let interval = Duration::from_millis(concurrent.arrival_interval_ms);
-    let offered_duration = Duration::from_millis(concurrent.offered_interval_ms);
+    let offered_duration = Duration::from_millis(if retained.is_some() {
+        count as u64 * concurrent.arrival_interval_ms
+    } else {
+        concurrent.offered_interval_ms
+    });
     let offer_origin = Instant::now();
     let offer_end = offer_origin + offered_duration;
     let target_drain_end = offer_end + Duration::from_secs(concurrent.drain_seconds);
     let drain_end = if observing {
         let original = operational_end(log, target_drain_end)?;
+        let original = retained.map_or(original, |r| {
+            original
+                .checked_sub(Duration::from_secs(r.bounds.join_seconds))
+                .unwrap_or(phase_started)
+        });
         if matches!(cell, "M4" | "M4_CAPACITY") {
-            original.min(offer_origin + Duration::from_secs(if cell == "M4" { 7200 } else { 1800 }))
+            original.min(if let Some(r) = retained {
+                phase_started
+                    + Duration::from_secs(
+                        r.bounds.reopen_seconds + r.bounds.age_seconds + r.bounds.release_seconds,
+                    )
+            } else {
+                offer_origin + Duration::from_secs(if cell == "M4" { 7200 } else { 1800 })
+            })
         } else {
             original
         }
@@ -3066,7 +3899,7 @@ fn bulk(
         None
     };
     let mut offer_detail = json!({"count":count,
-        "arrival_interval_ms":concurrent.arrival_interval_ms,"offered_interval_ms":concurrent.offered_interval_ms,
+        "arrival_interval_ms":concurrent.arrival_interval_ms,"offered_interval_ms":offered_duration.as_millis(),
         "drain_seconds":concurrent.drain_seconds});
     if let Some(gap) = age_to_offer {
         offer_detail["final_tip_observation_to_offer_origin_upper_bound_ns"] = json!(gap);
@@ -3554,7 +4387,19 @@ fn translate_execution_end(value: u64) -> Result<(Instant, Value)> {
         "translation":"single_conservative_Instant_translation_no_rearm"}),
     ))
 }
+fn export_stage_rows(rows: &[Value], retained: bool) -> Vec<Value> {
+    if retained {
+        rows.iter()
+            .skip(1)
+            .take(RETAINED_STAGE_PAYMENTS)
+            .cloned()
+            .collect()
+    } else {
+        rows.to_vec()
+    }
+}
 fn run() -> Result<bool> {
+    let driver_started = Instant::now();
     let mut args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let validate_only = args.first().is_some_and(|a| a == "--validate-plan");
     if validate_only {
@@ -3564,6 +4409,30 @@ fn run() -> Result<bool> {
         need(!validate_only, "VALIDATE_PLAN_HEALTHY_ONLY")?;
         return lifecycle::run(&args);
     }
+    let extract =
+        |args: &mut Vec<std::ffi::OsString>, flag: &str| -> Result<Option<std::ffi::OsString>> {
+            let positions = args
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| *a == flag)
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            need(positions.len() <= 1, "RETAINED_ARGUMENT_DUPLICATE")?;
+            if let Some(&i) = positions.first() {
+                need(i + 1 < args.len(), "RETAINED_ARGUMENT_VALUE")?;
+                let value = args.remove(i + 1);
+                args.remove(i);
+                Ok(Some(value))
+            } else {
+                Ok(None)
+            }
+        };
+    let retained_path = extract(&mut args, "--retained-m4-input")?.map(PathBuf::from);
+    let retained_sha = extract(&mut args, "--retained-m4-input-sha256")?;
+    need(
+        retained_path.is_some() == retained_sha.is_some(),
+        "RETAINED_FLAGS_REQUIRED_TOGETHER",
+    )?;
     // Offline validation can additionally bind the exact selected manifest;
     // this mode never opens RuntimeEnvironment, wallets, native APIs or actors.
     let initializer_manifest =
@@ -3629,7 +4498,10 @@ fn run() -> Result<bool> {
     } else {
         (None, Value::Null)
     };
-    if let Some(width) = plan.initializer_proof_threads {
+    if let Some(width) = plan
+        .initializer_proof_threads
+        .filter(|_| retained_path.is_none())
+    {
         need(
             std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -3669,11 +4541,15 @@ fn run() -> Result<bool> {
                         .2,
                 "M4_RELEASE_CPU_BUDGET_UNAVAILABLE",
             )?;
-            if cell == "M4" && !validate_only {
+            if cell == "M4" && !validate_only && retained_path.is_none() {
                 verify_capacity_prerequisite(value, &plan)?;
             }
         }
-        if let Some(resources) = &value.preparation_resources {
+        if let Some(resources) = value
+            .preparation_resources
+            .as_ref()
+            .filter(|_| retained_path.is_none())
+        {
             need(
                 std::thread::available_parallelism()
                     .map(|n| n.get())
@@ -3683,6 +4559,61 @@ fn run() -> Result<bool> {
             )?;
         }
     }
+    let retained_raw = retained_path
+        .as_ref()
+        .map(|path| read(path, 16 * MAX_PLAN))
+        .transpose()?;
+    let retained: Option<RetainedM4Input> = retained_raw
+        .as_ref()
+        .map(|raw| checked(serde_json::from_slice(raw), "RETAINED_INPUT_ENCODING"))
+        .transpose()?;
+    let (retained_preparations, retained_transactions) = if let Some(input) = &retained {
+        need(
+            cell == "M4"
+                && observation(&plan)
+                && concurrent
+                    .as_ref()
+                    .is_some_and(|c| c.measured_actions == 1000 && c.arrival_interval_ms == 250),
+            "RETAINED_M4_ONLY",
+        )?;
+        need(
+            retained_sha.as_ref().and_then(|s| s.to_str())
+                == retained_raw.as_ref().map(|r| hash(r)).as_deref(),
+            "RETAINED_INPUT_HASH",
+        )?;
+        let preparations = validate_retained(
+            input,
+            &plan,
+            &plan_path,
+            &PathBuf::from(&args[7]),
+            &socket_root,
+        )?;
+        let control = input
+            .original_cells
+            .iter()
+            .find(|c| c.cell == "M4_CAPACITY")
+            .ok_or(Failure("RETAINED_CAPACITY_PRODUCER"))?;
+        verify_capacity_prerequisite_adapter(
+            concurrent
+                .as_ref()
+                .ok_or(Failure("CONCURRENT_PLAN_REQUIRED"))?,
+            &plan,
+            &control.producer.sha256,
+        )?;
+        preparations
+    } else {
+        (BTreeMap::new(), BTreeMap::new())
+    };
+    let evidence_directory = retained
+        .as_ref()
+        .map_or(plan.output_directory.clone(), |r| {
+            r.new_output_directory.clone()
+        });
+    let execution_end = execution_end.map(|end| {
+        retained.as_ref().map_or(end, |r| {
+            end.min(driver_started + Duration::from_secs(r.bounds.driver_max_seconds))
+        })
+    });
     if validate_only {
         if let Some(path) = initializer_manifest {
             let raw = read(&path, MAX_PLAN)?;
@@ -3733,15 +4664,11 @@ fn run() -> Result<bool> {
             && initializer_settings_match(&manifest["resources"], plan.initializer_proof_threads),
         "RUN_N9_SETTINGS",
     )?;
-    let output_parent = plan
-        .output_directory
-        .parent()
-        .ok_or(Failure("OUTPUT_PATH"))?;
+    let output_parent = evidence_directory.parent().ok_or(Failure("OUTPUT_PATH"))?;
     inside(&plan.run_directory, output_parent)?;
     private(output_parent, true)?;
     need(
-        plan.output_directory
-            .starts_with(plan.run_directory.join("evidence")),
+        evidence_directory.starts_with(plan.run_directory.join("evidence")),
         "RUN_LOCAL_EVIDENCE_REQUIRED",
     )?;
     // No second experiment may open or alter these retained wallet/keyring pairs.
@@ -3789,16 +4716,24 @@ fn run() -> Result<bool> {
     if cell == "M2" {
         need(configs.len() == 6, "M2_SIX_DISTINCT_WALLETS")?;
     }
-    make_dir(&plan.output_directory)?;
-    make_dir(&plan.output_directory.join("clients"))?;
-    make_dir(&plan.output_directory.join("reports"))?;
+    make_dir(&evidence_directory)?;
+    if retained.is_none() {
+        make_dir(&evidence_directory.join("clients"))?;
+    }
+    make_dir(&evidence_directory.join("reports"))?;
     let mut slots = BTreeMap::new();
     for (index, config) in configs.into_iter().enumerate() {
         let state = plan
             .output_directory
             .join("clients")
             .join(index.to_string());
-        make_dir(&state)?;
+        if retained.is_none() {
+            make_dir(&state)?;
+        } else {
+            private(&state, true)?;
+            // Even recipient context must exist before RuntimeClient::open.
+            private(&state.join("context.json"), false)?;
+        }
         let socket = socket_root.join(format!("w{index}.sock"));
         need(
             !socket.exists()
@@ -3825,7 +4760,7 @@ fn run() -> Result<bool> {
             .create_new(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(plan.output_directory.join("events.jsonl")),
+            .open(evidence_directory.join("events.jsonl")),
         "JOURNAL_IO",
     )?;
     let mut rows:Vec<Value>=plan.actions.iter().enumerate().map(|(index,action)|json!({"index":index,"sample":action.sample,
@@ -3842,9 +4777,12 @@ fn run() -> Result<bool> {
             row["observed_error_codes"] = json!([]);
         }
     }
+    for (index, tx) in &retained_transactions {
+        preserve_original_held_transaction(&mut rows[*index], tx);
+    }
     let origin = Instant::now();
     let log = Arc::new(Mutex::new(Evidence {
-        directory: plan.output_directory.clone(),
+        directory: evidence_directory.clone(),
         journal,
         rows,
         failed: false,
@@ -3857,7 +4795,7 @@ fn run() -> Result<bool> {
         execution_end,
         safety_deadline: execution_end,
     }));
-    let metadata = json!({"schema":"cec-llwr-runtime-benchmark-binding-v1","arm":"B1","cell":cell,
+    let mut metadata = json!({"schema":"cec-llwr-runtime-benchmark-binding-v1","arm":"B1","cell":cell,
         "timing_policy":plan.timing_policy,"execution_clock":execution_clock,
         "execution_deadline_monotonic_ns":supplied_end,
         "execution_deadline_ns":execution_end.map(|end|end.saturating_duration_since(origin).as_nanos().min(u64::MAX as u128) as u64),
@@ -3906,11 +4844,37 @@ fn run() -> Result<bool> {
         "cleanup":"fixed offer/drain deadlines; native proof shutdown may wait for uncancellable native work; owned-process supervisor required",
         "shared_crypto_counters":"per-actor intervals overlap; do not sum shared crypto checks",
         "recovery":"healthy ordinary arm; no automatic recovery policy is enabled by this driver"});
-    write_new(&plan.output_directory.join("binding.json"), &metadata)?;
+    if let Some(input) = &retained {
+        metadata["retained_mode"] = json!(true);
+        metadata["retained_stage_payments"] = json!(100);
+        metadata["selected_action_indices"] = json!(input.selected_action_indices);
+        metadata["out_of_stage"] = json!(900);
+        metadata["out_of_stage_status"] = json!("NOT_RUN_IN_CONTINUATION_NOT_COUNTED_PASS");
+        metadata["warmup_status"] = json!("NOT_RUN_IN_CONTINUATION");
+        metadata["original_trace"] = json!(input.original_trace);
+        metadata["original_events"] = json!(input.original_events);
+        metadata["historical_preparation_clock"] = json!(input.historical_preparation_clock);
+        metadata["retained_input_sha256"] = json!(retained_raw.as_ref().map(|r| hash(r)));
+        metadata["measured_denominator"] = json!(100);
+        metadata["offered_interval_ms"] = json!(25000);
+        metadata["stage_scope"] =
+            json!("OWNER_SELECTED_STAGE100_DIAGNOSTIC_ORIGINAL_FULL1000_PLAN_IMMUTABLE");
+        metadata["m4_preparation_workers"] = json!(0);
+        metadata["m4_preparation_resources"] = Value::Null;
+        metadata["m4_preparation_sender_submission_pool_threads_allocated_bound"] = json!(0);
+        metadata["retained_preflight_workers"] =
+            json!(concurrent.as_ref().map(|c| c.issuer_workers));
+        metadata["initializer_scope"] =
+            json!("HISTORICAL_DECLARATION_NO_INITIALIZATION_IN_CONTINUATION");
+        metadata["actual_sender_proof_jobs_bound"] = json!(0);
+        metadata["m4_preparation_shared_rayon_pool_width"] = Value::Null;
+        metadata["m4_preparation_proof_jobs_bound"] = json!(0);
+    }
+    write_new(&evidence_directory.join("binding.json"), &metadata)?;
     write_new(
-        &plan.output_directory.join("initial-trace.json"),
+        &evidence_directory.join("initial-trace.json"),
         &json!({"schema":"cec-llwr-runtime-healthy-trace-v1",
-        "binding":metadata,"observations":checked(log.lock(),"JOURNAL_LOCK")?.rows}),
+        "binding":metadata,"observations":export_stage_rows(&checked(log.lock(),"JOURNAL_LOCK")?.rows,retained.is_some())}),
     )?;
     event(&log, usize::MAX, "shared_bootstrap_started", Value::Null)?;
     if cell == "M1" {
@@ -3929,20 +4893,25 @@ fn run() -> Result<bool> {
             Instant::now() + Duration::from_secs(PREPARATION_SECONDS)
         };
         let setup_deadline = operational_end(&log, setup_deadline)?;
-        let environment =
-            RuntimeEnvironment::load_until(&plan.actions[0].sender_config, setup_deadline)
-                .map_err(|error| {
-                    Failure(
-                        if observation(&plan)
-                            && error == RuntimeError::Deadline
-                            && Instant::now() >= setup_deadline
-                        {
-                            "EXECUTION_SAFETY_LIMIT_UNKNOWN"
-                        } else {
-                            "SHARED_BOOTSTRAP"
-                        },
-                    )
-                })?;
+        let setup_deadline = retained.as_ref().map_or(setup_deadline, |r| {
+            setup_deadline.min(origin + Duration::from_secs(r.bounds.reopen_seconds))
+        });
+        let environment = RuntimeEnvironment::load_until(
+            &plan.actions[if retained.is_some() { 1 } else { 0 }].sender_config,
+            setup_deadline,
+        )
+        .map_err(|error| {
+            Failure(
+                if observation(&plan)
+                    && error == RuntimeError::Deadline
+                    && Instant::now() >= setup_deadline
+                {
+                    "EXECUTION_SAFETY_LIMIT_UNKNOWN"
+                } else {
+                    "SHARED_BOOTSTRAP"
+                },
+            )
+        })?;
         event(&log, usize::MAX, "shared_bootstrap_complete", Value::Null)?;
         if matches!(cell.as_str(), "READINESS" | "M3" | "M4" | "M4_CAPACITY") {
             bulk(
@@ -3954,6 +4923,8 @@ fn run() -> Result<bool> {
                     .ok_or(Failure("CONCURRENT_PLAN_REQUIRED"))?,
                 &cell,
                 &log,
+                retained.as_ref(),
+                &retained_preparations,
             )
         } else {
             serial(&environment, &slots, &plan, &cell, &log)
@@ -3963,6 +4934,9 @@ fn run() -> Result<bool> {
         event(&log, usize::MAX, "cell_failure", json!(error.0))?;
     }
     let mut state = checked(log.lock(), "JOURNAL_LOCK")?;
+    if retained.is_some() {
+        state.rows = export_stage_rows(&state.rows, true);
+    }
     let safety_end = state.safety_deadline.unwrap_or(state.origin);
     let safety_end_ns = safety_end
         .saturating_duration_since(state.origin)
@@ -4014,11 +4988,15 @@ fn run() -> Result<bool> {
         .iter()
         .filter(|row| row["sample"] == "measured" && row["status"] == "PASS")
         .count();
-    let denominator = plan
-        .actions
-        .iter()
-        .filter(|a| a.sample == Sample::Measured)
-        .count();
+    let denominator = retained.as_ref().map_or_else(
+        || {
+            plan.actions
+                .iter()
+                .filter(|a| a.sample == Sample::Measured)
+                .count()
+        },
+        |r| r.stage_payment_count,
+    );
     let mut pass =
         result.is_ok() && !state.failed && unresolved == 0 && measured_pass == denominator;
     let completed = state
@@ -4065,7 +5043,7 @@ fn run() -> Result<bool> {
         pass = complete;
     }
     checked(state.journal.sync_all(), "JOURNAL_IO")?;
-    write_new(&plan.output_directory.join("trace.json"), &final_value)?;
+    write_new(&evidence_directory.join("trace.json"), &final_value)?;
     Ok(pass)
 }
 fn main() -> ExitCode {
@@ -4522,6 +5500,303 @@ mod plan_tests {
             actions,
         }
     }
+    fn retained_input_shape_fixture() -> Value {
+        let pin = json!({"path":"/public-synthetic/binding.json","sha256":"ab".repeat(32)});
+        let mut value = json!({"schema":RETAINED_M4_SCHEMA,"timing_policy":OBSERVATION_POLICY,
+            "attempt_id":"new-stage100","attempt_kind":"retained_continuation","prior_attempt_id":"closed-original",
+            "network_attempt_id":"public-synthetic-network","run_directory":"/public-synthetic","run_id":"a".repeat(32),
+            "original_socket_root":"/public-synthetic-sockets","new_output_directory":"/public-synthetic/evidence/new",
+            "original_cells":[],"historical_preparation_clock":{"epoch":"OLD_M4_DRIVER_OFFSET_EPOCH","held_barrier_ns":20,"age_phase_started_ns":21,"binding":pin},
+            "bounds":{"reopen_seconds":1200,"age_seconds":120,"release_seconds":7200,"join_seconds":120,"driver_max_seconds":8640},
+            "stage_payment_count":100,"selected_action_indices":(1..=100).collect::<Vec<_>>(),"entries":[]});
+        for key in [
+            "manifest",
+            "reference_plan",
+            "concurrent_plan",
+            "original_trace",
+            "original_events",
+            "original_scenario",
+            "original_result",
+            "original_finalizer_result",
+            "original_root_cleanup",
+            "original_root_exit",
+            "original_runner_cleanup",
+            "original_signed_input_closure",
+            "terminal_ledger",
+            "original_capacity_gate",
+            "historical_runtime",
+            "new_auxiliary_role",
+            "source_applicability",
+        ] {
+            value[key] = pin.clone();
+        }
+        value["entries"]=json!((1..=100).map(|index|json!({"action_index":index,"slot_index":index,"client_state_directory":format!("/public-synthetic/clients/{index}"),
+            "client_context":pin,"retained_prepare_request":pin,"original_action_request":pin,"sender_config":pin,"recipient_config":pin,"closed_anchor_file":pin,
+            "command_sha256":"cd".repeat(32),"prepare_request_sha256":"ef".repeat(32),
+            "closed_anchor":{"index":index,"slot_index":index,"config_path":format!("/public-synthetic/config-{index}"),"config_sha256":"ab".repeat(32),
+                "snapshot_ns":10,"stop_ns":11,"height":1,"block_hash_hex":"12".repeat(32),"genesis_hash_hex":"34".repeat(32),"public_record_hash_hex":"56".repeat(32)}})).collect::<Vec<_>>());
+        value
+    }
+    fn retained_fixture_shape(value: Value) -> bool {
+        serde_json::from_value::<RetainedM4Input>(value).is_ok_and(|v| retained_stage_shape(&v))
+    }
+    #[test]
+    fn retained_stage100_is_exact_and_never_automatically1000() {
+        let value = retained_input_shape_fixture();
+        assert!(retained_fixture_shape(value.clone()));
+        for count in [0, 99, 101, 1000] {
+            let mut wrong = value.clone();
+            wrong["stage_payment_count"] = json!(count);
+            assert!(!retained_fixture_shape(wrong));
+        }
+        for index in [0, 50, 1000] {
+            let mut wrong = value.clone();
+            wrong["selected_action_indices"][0] = json!(index);
+            assert!(!retained_fixture_shape(wrong));
+        }
+        let mut missing = value.clone();
+        missing["entries"].as_array_mut().unwrap().pop();
+        assert!(!retained_fixture_shape(missing));
+        let mut duplicate = value;
+        duplicate["entries"][1]["action_index"] = json!(1);
+        assert!(!retained_fixture_shape(duplicate));
+    }
+    #[test]
+    fn retained_stage_clock_and_absolute_bounds_do_not_rearm() {
+        let value = retained_input_shape_fixture();
+        for field in ["held_barrier_ns", "age_phase_started_ns"] {
+            let mut wrong = value.clone();
+            wrong["historical_preparation_clock"][field] = json!(0);
+            assert!(!retained_fixture_shape(wrong));
+        }
+        let mut mixed = value.clone();
+        mixed["historical_preparation_clock"]["epoch"] = json!("NEW_DRIVER_OFFSET_EPOCH");
+        assert!(!retained_fixture_shape(mixed));
+        let mut inverted = value.clone();
+        inverted["historical_preparation_clock"]["held_barrier_ns"] = json!(22);
+        assert!(!retained_fixture_shape(inverted));
+        let mut renewed = value.clone();
+        renewed["bounds"]["driver_max_seconds"] = json!(8641);
+        assert!(!retained_fixture_shape(renewed));
+        let mut overflowing = value;
+        overflowing["bounds"]["reopen_seconds"] = json!(u64::MAX);
+        assert!(!retained_fixture_shape(overflowing));
+    }
+    #[test]
+    fn retained_input_rejects_unknown_nested_and_duplicate_struct_fields() {
+        let value = retained_input_shape_fixture();
+        for place in ["top", "entry", "clock", "pin", "bounds"] {
+            let mut wrong = value.clone();
+            match place {
+                "top" => wrong["unexpected"] = json!(true),
+                "entry" => wrong["entries"][0]["unexpected"] = json!(true),
+                "clock" => wrong["historical_preparation_clock"]["unexpected"] = json!(true),
+                "pin" => wrong["manifest"]["unexpected"] = json!(true),
+                _ => wrong["bounds"]["unexpected"] = json!(true),
+            }
+            assert!(serde_json::from_value::<RetainedM4Input>(wrong).is_err());
+        }
+        let raw = serde_json::to_string(&value).unwrap();
+        let duplicate = raw.replacen("{", "{\"stage_payment_count\":100,", 1);
+        assert!(serde_json::from_str::<RetainedM4Input>(&duplicate).is_err());
+    }
+    #[test]
+    fn retained_recheck_refuses_nonheld_unknown_released_and_foreign_commands() {
+        let mut reply = RuntimeResponse::new(ResponseStatus::Observed);
+        reply.command_id = Some("synthetic-intent".into());
+        reply.command_progress = Some(CommandProgress::ProvedHeld);
+        assert!(exact_held_response(&reply, "synthetic-intent"));
+        assert!(!exact_held_response(&reply, "foreign-intent"));
+        for progress in [
+            None,
+            Some(CommandProgress::Unknown),
+            Some(CommandProgress::Queued),
+            Some(CommandProgress::IntentReserved),
+            Some(CommandProgress::Released),
+            Some(CommandProgress::AuthenticatedFinal),
+            Some(CommandProgress::CheckpointIncluded),
+            Some(CommandProgress::Spendable),
+        ] {
+            reply.command_progress = progress;
+            assert!(!exact_held_response(&reply, "synthetic-intent"));
+        }
+        reply.command_progress = Some(CommandProgress::ProvedHeld);
+        for status in [
+            ResponseStatus::Unknown,
+            ResponseStatus::Refused,
+            ResponseStatus::Deferred,
+        ] {
+            reply.status = status;
+            assert!(!exact_held_response(&reply, "synthetic-intent"));
+        }
+    }
+    #[test]
+    fn retained_prospective_output_checks_existing_ancestors_without_creating_state() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-retained-output-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        make_dir(&root).unwrap();
+        let evidence = root.join("evidence");
+        make_dir(&evidence).unwrap();
+        let output = evidence.join("new-controller/M4/plans/trace");
+        assert_eq!(
+            inside(&root, output.parent().unwrap()).unwrap_err().0,
+            "PATH_IO"
+        );
+        prospective_directory_inside(&root, &output).unwrap();
+        assert!(!evidence.join("new-controller").exists());
+        let escape = root.join("evidence/../escape");
+        let outside = root.parent().unwrap().join("foreign-output");
+        for invalid in [
+            root.as_path(),
+            escape.as_path(),
+            outside.as_path(),
+            Path::new("relative"),
+        ] {
+            assert_eq!(
+                prospective_directory_inside(&root, invalid).unwrap_err().0,
+                "PATH_OUTSIDE_RUN"
+            );
+        }
+        fs::write(evidence.join("file"), b"public fixture").unwrap();
+        assert_eq!(
+            prospective_directory_inside(&root, &evidence.join("file/child")).unwrap_err().0,
+            "RETAINED_OUTPUT_ANCESTOR"
+        );
+        for (name, target) in [
+            ("alias", evidence.clone()),
+            ("dangling", root.join("missing")),
+        ] {
+            let link = evidence.join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            for path in [link.clone(), link.join("child")] {
+                assert_eq!(
+                    prospective_directory_inside(&root, &path).unwrap_err().0,
+                    "SYMLINK_REJECTED"
+                );
+            }
+        }
+        assert!(!evidence.join("new-controller").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn retained_original_ids_require_canonical_held_rows_without_financial_success() {
+        let row = json!({"index":1,"sample":"measured","constructed":true,"offered":false,
+            "dispatched":false,"status":"NOT_DISPATCHED","tx_id_hex":"ab".repeat(32),
+            "authenticated_final":false,"checkpointed":false,"spendable":false});
+        assert_eq!(
+            original_held_transaction(&row, 1),
+            Some("ab".repeat(32).as_str())
+        );
+        assert!(original_held_transaction(&row, 2).is_none());
+        for key in [
+            "offered",
+            "dispatched",
+            "authenticated_final",
+            "checkpointed",
+            "spendable",
+        ] {
+            let mut wrong = row.clone();
+            wrong[key] = json!(true);
+            assert!(original_held_transaction(&wrong, 1).is_none());
+        }
+        for tx in [
+            Value::Null,
+            json!("AB".repeat(32)),
+            json!("ab".repeat(31)),
+            json!("gg".repeat(32)),
+        ] {
+            let mut wrong = row.clone();
+            wrong["tx_id_hex"] = tx;
+            assert!(original_held_transaction(&wrong, 1).is_none());
+        }
+        let mut wrong = row.clone();
+        wrong["status"] = json!("PASS");
+        assert!(original_held_transaction(&wrong, 1).is_none());
+        wrong = row;
+        wrong["constructed"] = json!(false);
+        assert!(original_held_transaction(&wrong, 1).is_none());
+    }
+    #[test]
+    fn retained_live_ids_bind_preflight_prerelease_and_all_later_progress() {
+        let tx = "ab".repeat(32);
+        let mut row = json!({});
+        preserve_original_held_transaction(&mut row, &tx);
+        let mut reply = RuntimeResponse::new(ResponseStatus::Observed);
+        reply.command_id = Some("synthetic-intent".into());
+        reply.command_progress = Some(CommandProgress::ProvedHeld);
+        reply.transaction_id_hex = Some(tx.clone());
+        assert!(exact_retained_held_response(
+            &reply,
+            "synthetic-intent",
+            &tx
+        ));
+        assert!(!exact_retained_held_response(&reply, "foreign-intent", &tx));
+        for progress in [
+            CommandProgress::ProvedHeld,
+            CommandProgress::Released,
+            CommandProgress::AuthenticatedFinal,
+            CommandProgress::CheckpointIncluded,
+            CommandProgress::Spendable,
+        ] {
+            reply.command_progress = Some(progress);
+            assert!(retained_response_transaction_matches(&row, &reply));
+            reply.transaction_id_hex = Some("cd".repeat(32));
+            assert!(!retained_response_transaction_matches(&row, &reply));
+            reply.transaction_id_hex = None;
+            assert!(!retained_response_transaction_matches(&row, &reply));
+            reply.transaction_id_hex = Some(tx.clone());
+        }
+        reply.command_progress = Some(CommandProgress::ProvedHeld);
+        reply.transaction_id_hex = Some("cd".repeat(32));
+        assert!(!exact_retained_held_response(
+            &reply,
+            "synthetic-intent",
+            &tx
+        ));
+        let log = observation_log(2, Duration::from_secs(10));
+        preserve_original_held_transaction(&mut log.lock().unwrap().rows[1], &tx);
+        assert_eq!(
+            response(&log, 1, &reply).unwrap_err().0,
+            "RETAINED_TRANSACTION_CHANGED"
+        );
+        let (saved, directory) = {
+            let s = log.lock().unwrap();
+            (s.rows[1].clone(), s.directory.clone())
+        };
+        assert_eq!(saved["tx_id_hex"], tx);
+        assert_eq!(saved["original_retained_tx_id_hex"], saved["tx_id_hex"]);
+        assert!(saved["offsets_ns"]["ipc_observed"].is_null());
+        reply.transaction_id_hex = None;
+        assert!(!exact_retained_held_response(
+            &reply,
+            "synthetic-intent",
+            &tx
+        ));
+        reply.command_progress = Some(CommandProgress::Unknown);
+        assert!(retained_response_transaction_matches(&saved, &reply));
+        drop(log);
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn retained_stage_exports_only_original_indices1_to100() {
+        let rows=(0..=1000).map(|i|json!({"index":i,"sample":if i==0{"warmup"}else{"measured"},"status":"NOT_RUN"})).collect::<Vec<_>>();
+        let stage = export_stage_rows(&rows, true);
+        assert_eq!(stage.len(), 100);
+        assert_eq!(stage.first().unwrap()["index"], 1);
+        assert_eq!(stage.last().unwrap()["index"], 100);
+        assert!(
+            stage
+                .iter()
+                .all(|r| r["sample"] == "measured" && r["status"] == "NOT_RUN")
+        );
+        assert_eq!(export_stage_rows(&rows, false), rows);
+    }
     #[test]
     fn initializer_manifest_selection_is_exact_and_omitted_plans_stay_eight() {
         let mut resources = json!({"checkpoint_interval_ms":15000,"proof_workers":2,"initializer_proof_threads":8,
@@ -4568,6 +5843,45 @@ mod plan_tests {
             directory, rows:(0..count).map(|index|json!({"index":index,"status":"NOT_RUN","error_code":null,"offsets_ns":{},"offset_intervals_ns":{},"query_counts":{},"authenticated_final":false,"checkpointed":false,"spendable":false,"observed_in_late_census":false})).collect(),
             failed:false,report_sequence:0,report_refs:vec![],origin,poll:PollBudget{interval:Duration::from_secs(1),max:600},resumes:BTreeMap::new(),capacity_observation:json!({}),execution_end:Some(origin+duration),safety_deadline:Some(origin+duration),
         }))
+    }
+    #[test]
+    fn retained_preflight_then_age_refusal_preserves100_original_held_proofs_no_offers() {
+        let log = observation_log(1001, Duration::from_secs(10));
+        for index in 1..=100 {
+            let tx = format!("{index:064x}");
+            preserve_original_held_transaction(&mut log.lock().unwrap().rows[index], &tx);
+            event(
+                &log,
+                index,
+                "retained_held_preflight",
+                json!({"command_sha256":"ab".repeat(32),"request_sha256":"cd".repeat(32),"transaction_id_hex":tx}),
+            )
+            .unwrap();
+        }
+        record_age_refusal(&log, 100, Failure("M4_AGE_PUBLIC_PAGE")).unwrap();
+        let (rows, directory) = {
+            let state = log.lock().unwrap();
+            (
+                export_stage_rows(&state.rows, true),
+                state.directory.clone(),
+            )
+        };
+        assert_eq!(rows.len(), 100);
+        assert!(rows.iter().all(|row| row["constructed"] == true
+            && row["construction_origin"] == "ORIGINAL_RETAINED_PROOF"
+            && row["new_proof_constructed"] == false
+            && row["offered"] == false
+            && row["dispatched"] == false
+            && row["status"] == "NOT_DISPATCHED"
+            && row["tx_id_hex"] == format!("{:064x}", row["index"].as_u64().unwrap())
+            && row["original_retained_tx_id_hex"] == row["tx_id_hex"]
+            && row["authenticated_final"] == false
+            && row["checkpointed"] == false
+            && row["spendable"] == false
+            && row["offsets_ns"]["proof_held"].is_null()
+            && row["offset_intervals_ns"]["constructed_durable"].is_null()));
+        drop(log);
+        fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn observation_policy_requires_versioned_matching_plans_and_original_m3_schedule() {
@@ -5811,6 +7125,7 @@ mod plan_tests {
                     Preparation {
                         local_request_id: "public-synthetic-request".into(),
                         command_id: "public-synthetic-command".into(),
+                        request_sha256: None,
                         closed_anchor: Some(m4_age::ClosedAnchor {
                             index,
                             slot_index: index,

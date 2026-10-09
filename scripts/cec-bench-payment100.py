@@ -29,7 +29,7 @@ import time
 import uuid
 
 from cec_payment100_stats import ResourceSampler, summarize_ns, interval_cpu
-from cec_resource_policy import load_policy, select_threads
+from cec_resource_policy import load_policy, select_threads, cpu_envelope, apply_cpu_envelope
 
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = Path('/media/echo/WD4TB1/privacy_coin/cec-support').resolve()
@@ -249,6 +249,10 @@ def worker(base, smoke):
         native_peer_proxies=False, node=str(ROOT/'target/release/cec-node'),
         wallet=str(ROOT/'target/release/cec-wallet'), generator=str(ROOT/'target/release/cec-lab'))
     phases = read(base/'preparation.json')
+    if 'cpu_envelope' in phases:
+        selected_policy = phases['build_resource_policy']['policy']
+        args.expected_resource_policy = selected_policy
+        args.resource_config = selected_policy['config_path'] if selected_policy['source'] == 'config' else None
     phase_start = NS()
     lab.initialize(args)
     phases['genesis_and_identity_setup'] = dict(start_ns=phase_start, end_ns=NS())
@@ -830,15 +834,18 @@ def main():
         export(args.export.resolve(),args.smoke);return 0
     if args.worker:
         return worker(args.worker.resolve(),args.smoke)
-    # Reusing source-matched binaries does not consume a new build budget or
-    # reinterpret a retained run through today's execution configuration.
-    policy=None if args.skip_build else load_policy(args.resource_config)
+    # --skip-build still creates a fresh environment. Retained worker/export
+    # dispatch above remains independent of current policy.
+    policy=load_policy(args.resource_config)
+    envelope=cpu_envelope(policy)
+    apply_cpu_envelope(envelope,policy)
     cargo_jobs=None if args.skip_build else select_threads(policy,'cargo_jobs',args.jobs)
     start=NS()
     name=time.strftime('%Y%m%dT%H%M%SZ',time.gmtime())+('-smoke-' if args.smoke else '-rerun02-' if args.rerun_of else '-measured-')+uuid.uuid4().hex[:8]
     base=ROOT/'.local/payment100'/name
     base.mkdir(mode=0o700,parents=True)
     prep=dict(preparation_start_ns=start,
+              cpu_envelope=envelope,
               build_resource_policy=dict(policy=policy,cargo_jobs=cargo_jobs,build_requested=not args.skip_build))
     if args.rerun_of:
         if not (args.rerun_of.resolve()/'cleanup.json').exists():raise RuntimeError('RETAINED_STOPPED_PREDECESSOR_REQUIRED')

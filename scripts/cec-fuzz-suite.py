@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from cec_resource_policy import _default_support, build_settings, load_policy
+from cec_resource_policy import _default_support, build_settings, load_policy, cpu_envelope, apply_cpu_envelope
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -329,6 +329,10 @@ def environment(policy: dict | None = None) -> dict[str, str]:
 
 def build() -> int:
     policy = load_policy()
+    envelope = cpu_envelope(policy)
+    if not set(range(12, 16)) <= set(envelope["canonical_cpus"]):
+        raise RuntimeError("RESOURCE_ENVELOPE_FIXED_FUZZ_CPUS")
+    apply_cpu_envelope(envelope, policy)
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     attempts = sorted(EVIDENCE.glob("build-*.log"))
     log = EVIDENCE / f"build-{len(attempts) + 1:02d}.log"
@@ -354,6 +358,7 @@ def build() -> int:
     record = {
         "schema": "cec-fuzz-build-v1",
         "resource_policy": policy,
+        "cpu_envelope": envelope,
         "command": command,
         "exit_code": code,
         "elapsed_seconds": elapsed,
@@ -368,6 +373,10 @@ def run_target(target: str) -> int:
     if target not in TARGETS:
         raise RuntimeError("UNKNOWN_TARGET")
     policy = load_policy()
+    envelope = cpu_envelope(policy)
+    if not set(range(12, 16)) <= set(envelope["canonical_cpus"]):
+        raise RuntimeError("RESOURCE_ENVELOPE_FIXED_FUZZ_CPUS")
+    apply_cpu_envelope(envelope, policy)
     if directory_bytes(EVIDENCE) > DISK_LIMIT:
         raise RuntimeError("FUZZ_EVIDENCE_DISK_BUDGET")
     runtime = EVIDENCE / "corpus" / target
@@ -422,6 +431,7 @@ def run_target(target: str) -> int:
     record = {
         "schema": "cec-fuzz-run-v1",
         "resource_policy": policy,
+        "cpu_envelope": envelope,
         "target": target,
         "status": "BOUNDED_CRASH_FREE" if code == 0 else "FAIL",
         "command": command,

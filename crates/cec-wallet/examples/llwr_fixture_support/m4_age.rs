@@ -185,10 +185,28 @@ fn publish(path: &Path, bytes: &[u8], deadline: Instant) -> Result<()> {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ReplayMetadata {
+    state_hash_hex: String,
+    root_hex: String,
+    #[serde(rename = "tree_size")]
+    _tree_size: u64,
+    engine_block_hash_hex: String,
+}
+impl ReplayMetadata {
+    fn valid_shape(&self) -> bool {
+        hex32(&self.state_hash_hex) && hex32(&self.root_hex) && hex32(&self.engine_block_hash_hex)
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Checkpoint {
     height: u64,
     block_json_b64: String,
     commit_json_b64: String,
+    // cec-node::checkpoint adds these public fields to Engine::checkpoint.
+    // Shape only: API assertions never replace the FULL native verifier or
+    // establish CEC state/root/tree/monetary acceptance in this module.
+    replay: ReplayMetadata,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -217,6 +235,10 @@ fn page(address: SocketAddr, height: u64, deadline: Instant) -> Result<Page> {
     check_deadline(deadline)?;
     let p: Page = serde_json::from_value(v).map_err(|_| "M4_AGE_PUBLIC_PAGE")?;
     need(
+        p.checkpoints.iter().all(|c| c.replay.valid_shape()),
+        "M4_AGE_PUBLIC_PAGE",
+    )?;
+    need(
         p.tip_height > 0
             && p.tip_height <= MAX_HEIGHT
             && p.checkpoints.len() == 1
@@ -235,6 +257,16 @@ fn tip_equal(observed: u64, target: u64) -> Result<()> {
     } else {
         Ok(())
     }
+}
+// Early shape-only compatibility probe. This carries no signature/age claim;
+// the full verifier below remains mandatory immediately before release.
+pub fn probe_public_page(address: SocketAddr, deadline: Instant) -> Result<()> {
+    need(
+        address.ip().is_loopback() && address.port() > 0,
+        "M4_AGE_API_ADDRESS",
+    )?;
+    check_deadline(deadline)?;
+    page(address, 1, deadline).map(|_| ())
 }
 fn current_tip_bracket(
     address: SocketAddr,
@@ -463,8 +495,19 @@ fn qualify_observed(
     genesis_hash: &str,
     observing: bool,
 ) -> Result<(u64, u64, Value)> {
+    qualify_population(anchors, rows, genesis_hash, observing, 1000)
+}
+fn qualify_population(
+    anchors: &[ClosedAnchor],
+    rows: &[Row],
+    genesis_hash: &str,
+    observing: bool,
+    expected_population: usize,
+) -> Result<(u64, u64, Value)> {
     need(
-        anchors.len() == 1000 && !rows.is_empty(),
+        matches!(expected_population, 100 | 1000)
+            && anchors.len() == expected_population
+            && !rows.is_empty(),
         "M4_AGE_ANCHOR_POPULATION",
     )?;
     let head = rows.len() as u64;
@@ -475,7 +518,7 @@ fn qualify_observed(
     let mut evidence = Vec::new();
     for a in anchors {
         need(
-            (1..=1000).contains(&a.index)
+            (1..=expected_population).contains(&a.index)
                 && indices.insert(a.index)
                 && slots.insert(a.slot_index)
                 && configs.insert(&a.config_path)
@@ -598,6 +641,29 @@ fn observer(
 /// deadline is the caller's original <=120s absolute end, including cleanup/publication.
 /// Caller owns exact final pre-stop reports and successful stops; no report is reopened.
 pub fn verify(input: &Inputs, anchors: &[ClosedAnchor], deadline: Instant) -> Result<Value> {
+    verify_population(input, anchors, deadline, 1000)
+}
+// The one retained stage selects original indices1..100. Fresh verify() still
+// requires all1000 and cannot be silently weakened by inferred input length.
+pub fn verify_selected(
+    input: &Inputs,
+    anchors: &[ClosedAnchor],
+    deadline: Instant,
+    expected_population: usize,
+) -> Result<Value> {
+    need(
+        expected_population == 100
+            && input.timing_policy.as_deref() == Some("completion-observation-v1"),
+        "M4_AGE_SELECTED_STAGE",
+    )?;
+    verify_population(input, anchors, deadline, expected_population)
+}
+fn verify_population(
+    input: &Inputs,
+    anchors: &[ClosedAnchor],
+    deadline: Instant,
+    expected_population: usize,
+) -> Result<Value> {
     need(
         input.timing_policy.is_none()
             || input.timing_policy.as_deref() == Some("completion-observation-v1"),
@@ -689,7 +755,10 @@ pub fn verify(input: &Inputs, anchors: &[ClosedAnchor], deadline: Instant) -> Re
     ] {
         pins.insert(p.to_string_lossy().into_owned(), h.clone());
     }
-    need(anchors.len() == 1000, "M4_AGE_ANCHOR_POPULATION")?;
+    need(
+        anchors.len() == expected_population,
+        "M4_AGE_ANCHOR_POPULATION",
+    )?;
     need(
         input.all_held_barrier_ns > 0
             && input.all_held_barrier_ns <= input.age_phase_started_ns
@@ -785,7 +854,13 @@ pub fn verify(input: &Inputs, anchors: &[ClosedAnchor], deadline: Instant) -> Re
     let reader = File::open(&stdout).map_err(|_| "M4_AGE_NATIVE_OUTPUT")?;
     let rows = parse_stream(reader, input, &roster, head, &export, &mut pins, work)?;
     let (max_suffix, max_entries, selected) = if input.timing_policy.is_some() {
-        qualify_observed(anchors, &rows, &input.application_genesis_hash_hex, true)?
+        qualify_population(
+            anchors,
+            &rows,
+            &input.application_genesis_hash_hex,
+            true,
+            expected_population,
+        )?
     } else {
         qualify(anchors, &rows, &input.application_genesis_hash_hex)?
     };
@@ -839,7 +914,7 @@ pub fn verify(input: &Inputs, anchors: &[ClosedAnchor], deadline: Instant) -> Re
     let final_observation_started_ns = origin.elapsed().as_nanos().to_string();
     current_tip_bracket(input.api_address, head, &before_hash, work)?;
     let final_observation_completed_ns = origin.elapsed().as_nanos().to_string();
-    let evidence = json!({"schema":"cec-llwr-m4-age-only-public-evidence-v1","status":"PASS_NATIVE_ANCESTRY_AGE_ONLY","timing_policy":input.timing_policy,"target_status":if max_suffix<=655 && max_entries<=4 {"PASS"}else{"FAIL"},"target_max_suffix_checkpoints":655,"target_max_all_raw_suffix_entries":4,"hard_max_authenticated_height":MAX_HEIGHT,"run_id":input.run_id,"manifest_sha256":input.manifest_sha256,"authenticated_height":head,"authenticated_block_hash_hex":rows.last().ok_or("M4_AGE_HEAD_MISSING")?.hash,"anchor_population":1000,"all_held_barrier_ns":input.all_held_barrier_ns,"age_phase_started_ns":input.age_phase_started_ns,"max_suffix_checkpoints":max_suffix,"max_all_raw_suffix_entries":max_entries,"current_tip_bracket_equal":true,"final_tip_observation":{"scope":"POST_INPUT_AND_EXPORT_PIN_REVALIDATION_UNSIGNED_SEMANTIC_HEAD_MATCHES_AUTHENTICATED_FULL_HEAD","started_elapsed_ns":final_observation_started_ns,"completed_elapsed_ns":final_observation_completed_ns,"head_may_advance_after_return":true},"input_pins":pins,"public_export_bytes":total,"anchors":selected,"helper_mode":"FULL_FROM_GENESIS_NATIVE_V0","helper_exit_code":0,"helper_reaped":true,"before_after_equal":true,"application_validation":"NOT_PERFORMED_NATIVE_AGE_ONLY","elapsed_ns":origin.elapsed().as_nanos().to_string()});
+    let evidence = json!({"schema":"cec-llwr-m4-age-only-public-evidence-v1","status":"PASS_NATIVE_ANCESTRY_AGE_ONLY","timing_policy":input.timing_policy,"target_status":if max_suffix<=655 && max_entries<=4 {"PASS"}else{"FAIL"},"target_max_suffix_checkpoints":655,"target_max_all_raw_suffix_entries":4,"hard_max_authenticated_height":MAX_HEIGHT,"run_id":input.run_id,"manifest_sha256":input.manifest_sha256,"authenticated_height":head,"authenticated_block_hash_hex":rows.last().ok_or("M4_AGE_HEAD_MISSING")?.hash,"anchor_population":expected_population,"all_held_barrier_ns":input.all_held_barrier_ns,"age_phase_started_ns":input.age_phase_started_ns,"max_suffix_checkpoints":max_suffix,"max_all_raw_suffix_entries":max_entries,"current_tip_bracket_equal":true,"final_tip_observation":{"scope":"POST_INPUT_AND_EXPORT_PIN_REVALIDATION_UNSIGNED_SEMANTIC_HEAD_MATCHES_AUTHENTICATED_FULL_HEAD","started_elapsed_ns":final_observation_started_ns,"completed_elapsed_ns":final_observation_completed_ns,"head_may_advance_after_return":true},"input_pins":pins,"public_export_bytes":total,"anchors":selected,"helper_mode":"FULL_FROM_GENESIS_NATIVE_V0","helper_exit_code":0,"helper_reaped":true,"before_after_equal":true,"application_validation":"NOT_PERFORMED_NATIVE_AGE_ONLY","elapsed_ns":origin.elapsed().as_nanos().to_string()});
     publish(
         &input.output_directory.join("age-evidence.json"),
         &serde_json::to_vec_pretty(&evidence).map_err(|_| "M4_AGE_EVIDENCE_JSON")?,
@@ -855,6 +930,167 @@ pub fn verify(input: &Inputs, anchors: &[ClosedAnchor], deadline: Instant) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn node_checkpoint(height: u64, block: &[u8], commit: &[u8]) -> Value {
+        // Exact cec-node::checkpoint public field contract. Replay values here
+        // are synthetic and grant no CEC acceptance; signed block/commit bytes
+        // are authenticated independently by the FULL native fixture helper.
+        json!({"height":height,"block_json_b64":cec_api::encode(block),"commit_json_b64":cec_api::encode(commit),
+            "replay":{"state_hash_hex":"00".repeat(32),"root_hex":"00".repeat(32),"tree_size":0,"engine_block_hash_hex":reported_block_hash(block).unwrap()}})
+    }
+    fn node_page() -> Value {
+        let block = serde_json::to_vec(&json!({"block_id":{"hash":"11".repeat(32)}})).unwrap();
+        json!({"checkpoints":[node_checkpoint(2,&block,b"{}")],"next_height":3,"tip_height":2})
+    }
+    fn real_http_page(value: Value) -> Result<Page> {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = loop {
+                assert!(Instant::now() < deadline, "M4_AGE_TEST_SERVER_DEADLINE");
+                match listener.accept() {
+                    Ok(v) => break v,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => panic!("M4_AGE_TEST_SERVER_ACCEPT"),
+                }
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            stream.set_read_timeout(Some(remaining)).unwrap();
+            stream.set_write_timeout(Some(remaining)).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut length = None;
+            let mut headers = 0usize;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                headers += line.len();
+                assert!(headers <= 8192, "M4_AGE_TEST_HEADERS");
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse::<usize>().ok();
+                }
+            }
+            let mut body = vec![0; length.filter(|n| *n <= 4096).unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<Request>(&body).unwrap(),
+                Request::StreamCheckpoints {
+                    from_height: 2,
+                    limit: 1
+                }
+            ));
+            drop(reader);
+            let bytes = serde_json::to_vec(&cec_api::Response::success(value)).unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                bytes.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&bytes).unwrap();
+        });
+        let result = page(address, 2, deadline);
+        server.join().unwrap();
+        result
+    }
+    #[test]
+    fn public_page_real_http_accepts_exact_node_replay_contract_without_trusting_metadata() {
+        let mut value = node_page();
+        // A validly shaped API hash is not native authority: retain the actual
+        // signed block bytes for independent verification instead of this hint.
+        value["checkpoints"][0]["replay"]["engine_block_hash_hex"] = json!("22".repeat(32));
+        let page = real_http_page(value).unwrap();
+        assert_eq!(page.tip_height, 2);
+        let (block, commit) = checkpoint_bytes(&page).unwrap();
+        assert_eq!(reported_block_hash(&block).unwrap(), "11".repeat(32));
+        assert_eq!(commit, b"{}");
+    }
+    #[test]
+    fn public_page_real_http_refuses_unknown_fields_at_every_contract_level() {
+        for pointer in ["", "/checkpoints/0", "/checkpoints/0/replay"] {
+            let mut value = node_page();
+            value
+                .pointer_mut(pointer)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("unknown".into(), json!(true));
+            assert_eq!(real_http_page(value).map(|_| ()), Err("M4_AGE_PUBLIC_PAGE"));
+        }
+    }
+    #[test]
+    fn public_page_real_http_refuses_missing_or_malformed_replay_metadata() {
+        let mut cases = Vec::new();
+        let mut missing = node_page();
+        missing["checkpoints"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("replay");
+        cases.push(missing);
+        for field in [
+            "state_hash_hex",
+            "root_hex",
+            "tree_size",
+            "engine_block_hash_hex",
+        ] {
+            let mut missing = node_page();
+            missing["checkpoints"][0]["replay"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            cases.push(missing);
+        }
+        for (field, malformed) in [
+            ("state_hash_hex", json!("00")),
+            ("root_hex", json!("gg".repeat(32))),
+            ("engine_block_hash_hex", json!("AA".repeat(32))),
+            ("tree_size", json!(-1)),
+            ("tree_size", json!("0")),
+        ] {
+            let mut value = node_page();
+            value["checkpoints"][0]["replay"][field] = malformed;
+            cases.push(value);
+        }
+        let mut null = node_page();
+        null["checkpoints"][0]["replay"] = Value::Null;
+        cases.push(null);
+        for value in cases {
+            assert_eq!(real_http_page(value).map(|_| ()), Err("M4_AGE_PUBLIC_PAGE"));
+        }
+    }
+    #[test]
+    fn public_page_real_http_preserves_checkpoint_count_height_and_tip_bounds() {
+        let mut cases = Vec::new();
+        for (pointer, malformed) in [
+            ("/checkpoints/0/height", json!(3)),
+            ("/next_height", json!(2)),
+            ("/tip_height", json!(MAX_HEIGHT + 1)),
+            ("/tip_height", json!(1)),
+            ("/checkpoints", json!([])),
+        ] {
+            let mut value = node_page();
+            *value.pointer_mut(pointer).unwrap() = malformed;
+            cases.push(value);
+        }
+        let mut duplicated = node_page();
+        let checkpoint = duplicated["checkpoints"][0].clone();
+        duplicated["checkpoints"]
+            .as_array_mut()
+            .unwrap()
+            .push(checkpoint);
+        cases.push(duplicated);
+        for value in cases {
+            assert_eq!(
+                real_http_page(value).map(|_| ()),
+                Err("M4_AGE_PUBLIC_PAGE_SHAPE")
+            );
+        }
+    }
     fn anchors(height: u64, hash: &str) -> Vec<ClosedAnchor> {
         (1..=1000)
             .map(|index| ClosedAnchor {
@@ -878,6 +1114,37 @@ mod tests {
                 entries: if h == 867 { 4 } else { 0 },
             })
             .collect()
+    }
+    #[test]
+    fn selected100_authenticates_exact_anchors_without_weakening_fresh1000() {
+        let rows = history();
+        let selected = anchors(212, &rows[211].hash)
+            .into_iter()
+            .take(100)
+            .collect::<Vec<_>>();
+        assert!(qualify_population(&selected, &rows, &"20".repeat(32), true, 100).is_ok());
+        assert_eq!(
+            qualify_observed(&selected, &rows, &"20".repeat(32), true).unwrap_err(),
+            "M4_AGE_ANCHOR_POPULATION"
+        );
+        let mut duplicate = selected.clone();
+        duplicate[99].index = 1;
+        assert_eq!(
+            qualify_population(&duplicate, &rows, &"20".repeat(32), true, 100).unwrap_err(),
+            "M4_AGE_ANCHOR_IDENTITY"
+        );
+        let mut changed = selected.clone();
+        changed[3].block_hash_hex = "ff".repeat(32);
+        assert_eq!(
+            qualify_population(&changed, &rows, &"20".repeat(32), true, 100).unwrap_err(),
+            "M4_AGE_ANCHOR_HASH"
+        );
+        let mut foreign = selected;
+        foreign[5].genesis_hash_hex = "ff".repeat(32);
+        assert_eq!(
+            qualify_population(&foreign, &rows, &"20".repeat(32), true, 100).unwrap_err(),
+            "M4_AGE_ANCHOR_IDENTITY"
+        );
     }
     #[test]
     fn all1000_exact_655_checkpoints_and_four_raw_entries_pass_shape() {
@@ -1007,7 +1274,7 @@ mod tests {
                 drop(reader);
                 let block = serde_json::to_vec(&json!({"block_id":{"hash":hash}})).unwrap();
                 let response = cec_api::Response::success(json!({
-                    "checkpoints":[{"height":2,"block_json_b64":cec_api::encode(&block),"commit_json_b64":cec_api::encode(b"{}") }],
+                    "checkpoints":[node_checkpoint(2,&block,b"{}")],
                     "next_height":3,"tip_height":tip
                 }));
                 let bytes = serde_json::to_vec(&response).unwrap();
@@ -1153,6 +1420,8 @@ mod tests {
         height: u64,
         tamper_commit: bool,
         #[serde(default)]
+        selected_population: Option<usize>,
+        #[serde(default)]
         expected_refusal: Option<String>,
     }
     struct PublicFixtureServer {
@@ -1279,7 +1548,7 @@ mod tests {
                     commit = corrupt_commit_signatures(&commit);
                 }
                 let value = cec_api::Response::success(
-                    json!({"checkpoints":[{"height":from_height,"block_json_b64":cec_api::encode(&block),"commit_json_b64":cec_api::encode(&commit)}],"next_height":from_height+1,"tip_height":height}),
+                    json!({"checkpoints":[node_checkpoint(from_height,&block,&commit)],"next_height":from_height+1,"tip_height":height}),
                 );
                 let bytes = serde_json::to_vec(&value).unwrap();
                 let header = format!(
@@ -1352,7 +1621,11 @@ mod tests {
         );
         let mut input = plan.inputs.clone();
         input.api_address = server.address;
-        let result = verify(&input, &plan.anchors, deadline);
+        let result = match plan.selected_population {
+            None => verify(&input, &plan.anchors, deadline),
+            Some(100) => verify_selected(&input, &plan.anchors, deadline, 100),
+            Some(_) => panic!("M4_AGE_FIXTURE_SELECTED_POPULATION"),
+        };
         drop(server);
         if let Some(expected) = &plan.expected_refusal {
             assert!(
@@ -1366,7 +1639,10 @@ mod tests {
             assert_eq!(result.unwrap_err(), "M4_AGE_NATIVE_INVALID_OR_EXIT");
         } else {
             let evidence = result.unwrap();
-            assert_eq!(evidence["anchor_population"], 1000);
+            assert_eq!(
+                evidence["anchor_population"],
+                plan.selected_population.unwrap_or(1000)
+            );
             assert_eq!(evidence["authenticated_height"], plan.height);
             assert_eq!(
                 evidence["target_status"],
@@ -1385,7 +1661,7 @@ mod tests {
                 *h
             )
         }
-        // These1000 records are synthetic public fixture bindings, not1000 actual
+        // These records are synthetic public fixture bindings, not actual
         // stopped native wallets. No key/private wallet state is read or cloned.
         println!(
             "PASS_GENUINE_SIGNED_PUBLIC_AGE_COMPONENT_NO_NATIVE_INITIALIZATION_SYNTHETIC_ANCHORS"

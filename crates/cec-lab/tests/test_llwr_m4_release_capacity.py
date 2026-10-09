@@ -197,6 +197,8 @@ class ReleaseCapacityTests(unittest.TestCase):
                 pack=common.parent.parent/"CEC-Long-Lived-Wallet-Runtime-v1.0"
                 with patch.object(C.b,"PACK",pack), patch.object(C,"ROOT",root), patch.object(C,"source_binding",return_value={"scope":"METADATA_ONLY"}), \
                         patch.object(C.rp,"detect_cpu_limits",return_value=prospective(available)["resource_policy"]["cpu_detection"]), \
+                        patch.object(C.rp,"_complete_root_cpus",return_value=list(range(32))), \
+                        patch.object(C.rp,"apply_cpu_envelope",side_effect=AssertionError("DECLARATION_MUST_STAY_PURE")), \
                         patch.object(sys,"argv",argv), redirect_stdout(io.StringIO()):
                     self.assertEqual(C.main(),0)
                 value=C.read(out)
@@ -209,6 +211,9 @@ class ReleaseCapacityTests(unittest.TestCase):
                     resources=value["m4_preparation_resources"]
                     self.assertEqual((resources["cpu_budget"],resources["preparation_workers"],resources["shared_proof_threads"],resources["representative_subset"]),(30,9,9,18))
                 self.assertFalse(run.exists())
+                self.assertEqual(value["resource_policy"]["cpu_detection"], prospective(available)["resource_policy"]["cpu_detection"])
+                self.assertEqual(value["cpu_envelope"]["selected_cpus"], list(range(min(available, configured["max_cpu_threads"]))))
+                C.rp.validate_cpu_envelope(value["cpu_envelope"], value["resource_policy"])
                 with patch.object(C.rp,"load_policy",side_effect=AssertionError("STORED_PROFILE_MUST_NOT_REROLL")):
                     self.assertEqual(C.shape(value)["m4_release_profile"]["issuer_workers"],expected)
 

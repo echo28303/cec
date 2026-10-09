@@ -51,11 +51,16 @@ class DevelopmentResourceSettings(unittest.TestCase):
             def doctor(root, support, args):
                 return {"result": "PASS", "problems": [],
                         "resource_policy": DEV.load_policy(config)}
-            cpu = {"available_cpu_threads": 32}
+            cpu = {"affinity": list(range(32)), "affinity_count": 32,
+                   "available_cpu_threads": 32, "quota_cpu_threads": None,
+                   "cgroups": [{"path": "/public/component/cgroup", "cpu_max": None,
+                                "root_unconstrained": True}]}
             with mock.patch.object(DEV, "doctor", side_effect=doctor), \
                  mock.patch.object(DEV, "bounded_command", side_effect=child), \
                  mock.patch.object(DEV, "python_for", return_value=Path(sys.executable)), \
                  mock.patch("cec_resource_policy.detect_cpu_limits", return_value=cpu), \
+                 mock.patch("cec_resource_policy._complete_root_cpus", return_value=list(range(32))), \
+                 mock.patch.object(DEV, "apply_cpu_envelope") as apply, \
                  mock.patch.dict(os.environ, {"CARGO_BUILD_JOBS": "8", "RAYON_NUM_THREADS": "2"}):
                 # Both raising and lowering the file must replace settings from
                 # the previous launch, including a stale larger environment.
@@ -67,6 +72,7 @@ class DevelopmentResourceSettings(unittest.TestCase):
                     args = SimpleNamespace(case="w08", jobs=None, rayon=None, test_threads=None,
                         output=path / f"run-{ceiling}", target_dir=path / "target", schema_python=None)
                     launches.clear()
+                    apply.reset_mock()
                     self.assertEqual(DEV.checks(ROOT, ROOT.parent / "cec-support", args), 0)
                     self.assertEqual(len(launches), 5)
                     for argv, env in launches:
@@ -77,6 +83,9 @@ class DevelopmentResourceSettings(unittest.TestCase):
                     receipt = json.loads((args.output / "RESULT.json").read_text())
                     self.assertEqual(receipt["settings"]["cargo_jobs"], ceiling)
                     self.assertEqual(receipt["resource_policy"]["configured"]["max_cpu_threads"], ceiling)
+                    self.assertEqual(receipt["resource_policy"]["cpu_detection"], cpu)
+                    self.assertEqual(receipt["cpu_envelope"]["selected_cpus"], list(range(ceiling)))
+                    apply.assert_called_once_with(receipt["cpu_envelope"], receipt["resource_policy"])
                     os.environ["CARGO_BUILD_JOBS"] = str(ceiling)
 
     def test_nested_budget_refuses_individually_valid_oversubscription(self):

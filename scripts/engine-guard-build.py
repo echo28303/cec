@@ -20,7 +20,7 @@ import signal
 import subprocess
 import sys
 
-from cec_resource_policy import _default_support, load_policy, require_fixed_budget
+from cec_resource_policy import _default_support, load_policy, require_fixed_budget, cpu_envelope, apply_cpu_envelope
 
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = _default_support()
@@ -55,6 +55,8 @@ def main() -> None:
         raise ValueError("invalid bounded build name/timeout")
     policy = load_policy()
     require_fixed_budget(policy, go_package_jobs=2, go_cpu_threads=2)
+    envelope = cpu_envelope(policy)
+    apply_cpu_envelope(envelope, policy)
     os.umask(0o077)
     lock_path = ROOT / "artifacts/abci-engine-lock.json"
     lock = json.loads(lock_path.read_text())
@@ -88,6 +90,7 @@ def main() -> None:
     evidence.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     run.mkdir(mode=0o700)
     evidence.mkdir(mode=0o700)
+    (evidence / "cpu-envelope.json").write_text(json.dumps(envelope, indent=2) + "\n")
     write_json(evidence / "resource-policy.json", policy)
     for name in ["src", "bin", "private-tests", "tmp"]:
         (run / name).mkdir(mode=0o700)

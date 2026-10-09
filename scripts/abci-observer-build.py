@@ -14,7 +14,7 @@ import subprocess
 import time
 import uuid
 
-from cec_resource_policy import _default_support, load_policy, require_fixed_budget
+from cec_resource_policy import _default_support, load_policy, require_fixed_budget, cpu_envelope, apply_cpu_envelope
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -30,6 +30,8 @@ def main():
     args = parser.parse_args()
     policy = load_policy()
     require_fixed_budget(policy, go_package_jobs=2, go_cpu_threads=2)
+    envelope = cpu_envelope(policy)
+    apply_cpu_envelope(envelope, policy)
     engine_lock_path = ROOT / 'artifacts/abci-engine-lock.json'
     engine_lock = json.loads(engine_lock_path.read_text())
     support = _default_support()
@@ -54,10 +56,12 @@ def main():
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex[:8]
     evidence = support / 'evidence/p3-abci' / ('observer-build-' + stamp)
     evidence.mkdir(parents=True)
+    (evidence / "cpu-envelope.json").write_text(json.dumps(envelope, indent=2) + "\n")
     (evidence / 'resource-policy.json').write_text(json.dumps(policy, indent=2) + '\n')
     environment = os.environ.copy()
     environment.update(GOTOOLCHAIN='local', GOMAXPROCS='2',
                        GOPATH=str(ROOT / '.local/go-mod'), GOCACHE=str(ROOT / '.local/go-cache'))
+    (evidence / "cpu-envelope.json").write_text(json.dumps(envelope, indent=2) + "\n")
     records = []
 
     def run(name, arguments, timeout=300):

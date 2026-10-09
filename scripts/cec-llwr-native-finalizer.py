@@ -90,8 +90,8 @@ def replay_applicability(c, S, runtime, runtime_sources, manifest_hash):
     and calls cec_abci::observer::VerifiedReplay. It does not call the wallet
     preparation/runtime routines. Preserve original whole-bundle provenance and
     exact compiled replay-role/Cargo/build inputs. Disclose changed wallet source
-    and, for healthy_b1 only, the two explicitly allowed Python accounting/control
-    sources with historical/current hashes; do not claim the old bundle is current.
+    and explicitly allowed Python controls with historical/current hashes; retained
+    stage controls have a separate healthy-only scope. The old bundle stays historical.
     """
     check_pin(S, c["historical_runtime"], True)
     check_pin(S, c["replay_applicability"], True)
@@ -131,7 +131,23 @@ def replay_applicability(c, S, runtime, runtime_sources, manifest_hash):
             accounting_control = (c.get("recipe") == "healthy_b1" and relative in
                                   {"scripts/cec-llwr-benchmark-candidate.py",
                                    "scripts/cec-llwr-native-finalizer.py"})
-            need((wallet_source or accounting_control)
+            retained_control = (c.get("recipe") == "healthy_b1" and c.get("retained_m4") is True
+                                and relative == "scripts/cec-lab")
+            # main.rs handles __replay before Python-driver dispatch. The runner
+            # is not embedded in the generator/helper; cec_resource_policy is
+            # imported only inside cec-lab.initialize, which replay never calls.
+            # Allow only these exact noncompiled controls for the already
+            # validated retained healthy scenario, with both byte hashes pinned.
+            retained_noncompiled_control = (c.get("recipe") == "healthy_b1" and c.get("retained_m4") is True
+                                            and relative in {"scripts/cec-llwr-runner.py", "scripts/cec_resource_policy.py"})
+            if retained_control:
+                run = Path(c["run_directory"])
+                manifest = S.read_json(run/"manifest.json")[0]
+                driver = manifest["binaries"]["driver"]
+                need(driver["sha256"] == historical_hash == manifest["driver_sha256"],
+                     "NATIVE_RETAINED_FROZEN_DRIVER_SOURCE")
+                S.observe(run/driver["file"],historical_hash,bound=1024**3)
+            need((wallet_source or accounting_control or retained_control or retained_noncompiled_control)
                  and type(row) is dict and set(row) == {"historical", "current"}
                  and row["historical"] == historical_hash
                  and type(row["current"]) is str and re.fullmatch(r"[0-9a-f]{64}", row["current"])
@@ -152,6 +168,9 @@ def observation_contract(c, S):
     controller = ROOT / "scripts/cec-llwr-benchmark-candidate.py"
     need(S.observe(controller, c["controller"]["sha256"])[0] == c["controller"]["sha256"], "NATIVE_TIMING_CONTROLLER_PIN")
     module = load(controller, "llwr_completion_observation_contract")
+    if scenario.get("schema") == module.RETAINED_SCHEMA:
+        contract = module.retained_closure(scenario)
+        return contract["original"]["completion_observation_durations"]
     need(module.declared_timing_policy(scenario) == selected, "NATIVE_TIMING_POLICY_SCENARIO")
     expected = module.shape(scenario)
     need(all(scenario.get(key) == value for key, value in expected.items()), "NATIVE_OBSERVATION_CANONICAL_SCENARIO")
@@ -244,7 +263,8 @@ def configuration(path, S):
     runtime_sources = provenance.get("source_manifest", provenance.get("source_files_sha256"))
     need(type(runtime_sources) is dict and 1 <= len(runtime_sources) <= 16384,
          "NATIVE_RUNTIME_SOURCE_PROVENANCE")
-    applicability = dict(c, runtime_build=scenario["runtime_build"])
+    applicability = dict(c, runtime_build=scenario["runtime_build"],
+                         retained_m4=scenario.get("schema") == "cec-llwr-retained-m4-controller-plan-v1")
     if c["recipe"] == "two_payment_pilot":
         pilot = load(ROOT / "scripts/cec-llwr-two-payment-pilot.py", "llwr_pilot_prospective_replay")
         pilot.replay_applicability(c, S, runtime, runtime_sources, scenario, manifest, source_map)
@@ -308,6 +328,8 @@ def census(c, S, module, scenario, native, run, verified, authentication=None):
                 tx = module.k.native_entry_id(base64.b64decode(encoded, validate=True))
                 need(tx not in ids, "NATIVE_DUPLICATE_EFFECT")
                 ids[tx] = height
+        if scenario.get("schema") == module.RETAINED_SCHEMA:
+            return retained_m4_census(c,S,module,scenario,native,run,verified,ids,authentication)
         observed = [(cell, module.read(output / cell["id"] / "private-observations.json", 128*1024**2))
                     for cell in module.cells(scenario)]
         got, _ = module.monetary_census(scenario, observed, verified, ids,
@@ -402,6 +424,58 @@ def census(c, S, module, scenario, native, run, verified, authentication=None):
         got = module.census(*arguments)
     need(got == native["monetary_census"], "NATIVE_CENSUS_DISAGREEMENT")
     return got
+
+
+def retained_m4_census(c,S,module,scenario,native,run,verified,ids,authentication):
+    contract = module.retained_closure(scenario)
+    need(authentication is not None, "NATIVE_RETAINED_AUTHENTICATION_REQUIRED")
+    pilot = sys.modules["llwr_m4_prefix"]
+    prefix = pilot.retained_prefix(run,contract["old_capture"],verified,authentication)
+    need(prefix == native.get("authenticated_retained_prefix"), "NATIVE_RETAINED_PREFIX_DISAGREEMENT")
+    output = Path(c["controller_output_directory"])
+    trace_path = output/"M4/plans/trace/trace.json"
+    trace = module.read(trace_path,128*1024**2)
+    rows = module.validate_retained_trace(contract,trace,S.observe(output/"bin"/module.ROLE,bound=1024**3)[0])
+    need(rows == S.read_json(output/"M4/private-observations.json",mode=0o600)[0], "NATIVE_RETAINED_ROWS_CHANGED")
+    need(len(native["cells"]) == 1 and native["cells"][0].get("id") == "M4"
+         and S.observe(trace_path)[0] == native["cells"][0].get("trace_sha256"), "NATIVE_RETAINED_CELL_BINDING")
+    got,_ = module.monetary_census(contract["original"],module.retained_observed(contract,rows),verified,ids,
+                                  module.read(run.path/"generated-public.json"))
+    got.update(module.retained_effects(contract,rows,ids))
+    need(all(native.get("monetary_census",{}).get(k) == v for k,v in got.items()), "NATIVE_RETAINED_CENSUS_DISAGREEMENT")
+    if native.get("retained_stage_status") == "PASS":
+        need(module.trace_completed(trace) and native["cells"][0].get("status") == "PASS"
+             and got["unique_effects"] == 303 and got["new_m4_effects"] == 100
+             and got["unknown_monetary_outcomes"] == 0
+             and got["partitions"] == dict(measured=222,warmup=6,readiness=10,release_control=65),
+             "NATIVE_RETAINED_STAGE100_FALSE_PASS")
+    need(native.get("status") in ("PARTIAL","FAIL") and native.get("original_status") == "FAIL"
+         and native.get("full_m4_status") == "INCOMPLETE" and native.get("stage_payment_count") == 100
+         and native.get("out_of_stage_payments") == 900 and native.get("owner_decision_required") is True
+         and native.get("automatic_continuation_allowed") is False, "NATIVE_RETAINED_STOP_REQUIRED")
+    need(S.read_json(output/"aggregate.json",mode=0o600)[0] == module.export_result(native), "NATIVE_EXPORT_DISAGREEMENT")
+    for name,field in (("signed-input-closure.json","signed_input_closure_sha256"),
+                       ("census-inputs-sha256.json","census_inputs_sha256")):
+        need(S.observe(output/name)[0] == native["monetary_census"][field], "NATIVE_CENSUS_CLOSURE_BINDING")
+        closure = S.read_json(output/name,mode=0o600)[0]
+        need(closure.get("status") == "PASS" and closure.get("before_after_equal") is True, "NATIVE_CENSUS_CLOSURE_REQUIRED")
+        for relative,digest in closure["input_files_sha256"].items():
+            path = run.path/relative
+            need(path.resolve(strict=True) == path and path.is_relative_to(run.path), "NATIVE_CLOSURE_SCOPE")
+            S.observe(path,digest,bound=1024**3)
+    return got
+
+
+def retained_m4_m5(contract,S):
+    final = S.read_json(Path(contract["input"]["original_finalizer_result"]["path"]),mode=0o600)[0]
+    receipt = final["healthy_m5_independent_verification"]
+    need(receipt.get("status") == "PASS" and receipt.get("payments") == 16
+         and receipt.get("dependent_edges") == 14, "NATIVE_RETAINED_M5_POPULATION")
+    for path,digest in receipt["input_files_sha256"].items():
+        S.observe(Path(path),digest,bound=128*1024**2)
+    return dict(status="PASS",payments=16,dependent_edges=14,
+                original_finalizer_result=contract["input"]["original_finalizer_result"],
+                scope="UNCHANGED_ORIGINAL_M5_PINS_IN_AUTHENTICATED_H509_PREFIX_NO_RERUN")
 
 
 def offline_replay(S, argv, env, logs, seconds, expected, summary_path, deadline=None):
@@ -567,14 +641,18 @@ def finalize(config_path, output):
     native_path = Path(c["controller_output_directory"]) / "result.json"
     native, native_hash = S.read_json(native_path, mode=0o600)
     _, schema, status, validators = RECIPES[c["recipe"]]
-    need(native.get("schema") == schema and native.get("status") in (status, "FAIL", "RUNNING")
+    scenario = S.read_json(Path(c["scenario"]["path"]), mode=0o600)[0]
+    retained = scenario.get("schema") == "cec-llwr-retained-m4-controller-plan-v1"
+    need(native.get("schema") == schema and native.get("status") in ((status, "FAIL", "RUNNING", "PARTIAL") if retained else (status, "FAIL", "RUNNING"))
          and native.get("attempt_id") == c["context"],
          "NATIVE_CONTROLLER_RESULT_REQUIRED")
     positive = native.get("status") == status and native.get("cleanup") == "STOPPED_REAPED" and not any(
         native.get(k) for k in ("failure_code", "census_failure_code", "cleanup_details",
                                "cleanup_failure_codes", "cleanup_failure_stages"))
-    scenario = S.read_json(Path(c["scenario"]["path"]), mode=0o600)[0]
-    if scenario.get("timing_policy") == "completion-observation-v1":
+    if retained:
+        need(c["recipe"] == "healthy_b1", "NATIVE_RETAINED_RECIPE_SCOPE")
+        positive = native.get("status") == "PARTIAL" and native.get("retained_stage_status") == "PASS" and native.get("cleanup") == "STOPPED_REAPED" and not any(native.get(k) for k in ("failure_code","census_failure_code","cleanup_details"))
+    elif scenario.get("timing_policy") == "completion-observation-v1":
         positive = positive and native.get("completion_status") == native.get("execution_status") == "COMPLETE"
     need(native.get("manifest_sha256") == S.observe(run / "manifest.json")[0]
          and native.get("plan_sha256", native.get("scenario_sha256")) == c["scenario"]["sha256"],
@@ -614,6 +692,14 @@ def finalize(config_path, output):
     env.update(CEC_ARTIFACT_STORE=str(ROOT / ".local/artifact-store"), RAYON_NUM_THREADS="2", GOMAXPROCS="1")
     module = load(Path(c["controller"]["path"]), "llwr_complete_native_controller")
     authentication = None
+    retained_contract = module.retained_closure(scenario) if retained else None
+    if retained:
+        captures.insert(0,retained_contract["old_capture"])
+        logs = output/"retained-prefix-authentication"; logs.mkdir(mode=0o700)
+        pilot,authentication = module.retained_authentication(retained_contract,
+            SimpleNamespace(path=run,manifest=manifest,manifest_hash=S.observe(run/"manifest.json")[0],
+                            binary=lambda role:str(run/manifest["binaries"][role]["file"])),S,logs,deadline)
+        pilot.retained_prefix(SimpleNamespace(path=run),retained_contract["old_capture"],verified,authentication)
     if c["recipe"] == "two_payment_pilot":
         logs = output / "prefix-authentication"
         logs.mkdir(mode=0o700)
@@ -654,8 +740,8 @@ def finalize(config_path, output):
                      SimpleNamespace(path=run, manifest=manifest, manifest_hash=S.observe(run / "manifest.json")[0]), verified,
                      authentication)
     need(monetary.get("status") == "PASS", "NATIVE_ACCOUNTING_REQUIRED")
-    healthy_m5 = None
-    if c["recipe"] == "healthy_b1" and scenario.get("measurement_profile") == "LLWR-HEALTHY-M1M5-COMPLETION":
+    healthy_m5 = retained_m4_m5(retained_contract,S) if retained else None
+    if not retained and c["recipe"] == "healthy_b1" and scenario.get("measurement_profile") == "LLWR-HEALTHY-M1M5-COMPLETION":
         positive = positive and monetary["unique_effects"] == module.shape(scenario)["expected_full_effects"] \
             and monetary["unknown_monetary_outcomes"] == 0
         # A later large-cell failure must not prevent independent authentication
@@ -678,8 +764,14 @@ def finalize(config_path, output):
             completion_status=native.get("completion_status"), execution_status=native.get("execution_status"))
         need(result["target_status"] in ("PASS", "FAIL") and result["completion_status"] in ("COMPLETE", "INCOMPLETE")
              and result["execution_status"] in ("COMPLETE", "SAFETY_LIMIT", "FAILED"), "NATIVE_COMPLETION_DIMENSIONS")
-        if positive:
+        if positive and not retained:
             need(result["completion_status"] == result["execution_status"] == "COMPLETE", "NATIVE_FALSE_COMPLETION")
+    if retained:
+        result["authenticated_retained_prefix"] = native["authenticated_retained_prefix"]
+        result.update(scope="RETAINED_M4_STAGE100_ONLY",controller_status="PARTIAL" if positive else "FAIL",
+                      retained_stage_status="PASS" if positive else "FAIL",stage_payment_count=100,
+                      original_status="FAIL",full_m4_status="INCOMPLETE",out_of_stage_payments=900,
+                      owner_decision_required=True,automatic_continuation_allowed=False)
     if healthy_m5 is not None:
         result["healthy_m5_independent_verification"] = healthy_m5
     S.publish(output / "result.json", result)
