@@ -14,6 +14,10 @@ from pathlib import Path
 import subprocess
 import tarfile
 import urllib.request
+from datetime import datetime, timezone
+import uuid
+
+from cec_resource_policy import _default_support, load_policy, require_fixed_budget
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,11 +30,17 @@ def sha(path: Path) -> str:
 
 def main() -> None:
     os.umask(0o077)
+    policy = load_policy()
+    # Reconstruct the checked binary with its recorded flags; a smaller policy
+    # refuses this recipe rather than silently producing a different build.
+    require_fixed_budget(policy, go_package_jobs=4, go_cpu_threads=4)
     lock = json.loads(MANIFEST.read_text())
     engine, toolchain = lock["engine"], lock["go_toolchain"]
-    support = ROOT.parent / "cec-support"
-    evidence = support / "evidence/p0-abci/rebuild"
-    evidence.mkdir(parents=True, exist_ok=True)
+    support = _default_support()
+    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex[:8]
+    evidence = support / "evidence/p0-abci/rebuild" / stamp
+    evidence.mkdir(parents=True)
+    (evidence / "resource-policy.json").write_text(json.dumps(policy, indent=2) + "\n")
     records = []
     environment = os.environ.copy()
     environment.update({"GOTOOLCHAIN": "local", "GOMAXPROCS": "4",

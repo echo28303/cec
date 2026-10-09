@@ -30,6 +30,22 @@ import urllib.request
 import uuid
 
 ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().parents[1]))).resolve()
+
+
+def support_directory() -> Path:
+    # Maintained worktrees resolve the main sibling explicitly. Frozen drivers
+    # retain their original root convention and require no mutable helper/Git.
+    if Path(__file__).resolve() != ROOT / "scripts/cec-lab":
+        return ROOT.parent / "cec-support"
+    common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                            cwd=ROOT, check=True, capture_output=True, text=True, timeout=15)
+    directory = Path(common.stdout.strip()).resolve(strict=True)
+    if directory.name != ".git":
+        raise ValueError("LAB_SUPPORT_COMMON_DIRECTORY")
+    return directory.parent.parent / "cec-support"
+
+
+SUPPORT = support_directory()
 SCHEMA = ROOT / "crates/cec-lab/schemas/network-input.schema.json"
 SCHEMA_PYTHON = ROOT / ".local/schema-venv/bin/python"
 MAX_RESPONSE = 64 * 1024 * 1024
@@ -50,7 +66,7 @@ GUARD_BINARY_SHA256 = "65cce87bc5ab05342286978f8ad47b27ecfc7d0f33a1ec60bd79a3591
 GUARD_ORIGINAL_LOCK_SHA256 = "e2baac2cf25f770403d8f7808b877fd1809cd3f9efa146680126a0320b88a097"
 GUARD_ORIGINAL_BINARY_SHA256 = "7208bc199d77a540652ae511eb7bb3d416b9bc3c9e495fd672f6fca6c8ae078c"
 GUARD_UPSTREAM_COMMIT = "94d77f9f51a72e2b7d832798859f6222f08028f8"
-DEFAULT_GUARD_CANDIDATE = ROOT.parent / "cec-support/evidence/native-guard/nsr-logging-candidate-01/candidate-lock.json"
+DEFAULT_GUARD_CANDIDATE = SUPPORT / "evidence/native-guard/nsr-logging-candidate-01/candidate-lock.json"
 GUARD_NATIVE_SYNC_CONTROL = {"schema": "cec-native-sync-control-v0", "socket_name": "sync-control.sock",
                              "status_epoch_barrier": True, "lifecycle": "guarded-same-inode-self-exec-v0"}
 GUARD_NATIVE_STORAGE_OBSERVATION = {"request_schema": "cec-native-storage-request-v1",
@@ -1334,6 +1350,10 @@ def initialize(args) -> dict:
     # Only the maintained source may initialize new runs. Frozen drivers are
     # replay/lifecycle inputs and must not become an alternate copy workflow.
     require(Path(__file__).resolve() == ROOT / "scripts/cec-lab", "FROZEN_DRIVER_CANNOT_INITIALIZE")
+    # Import only for maintained fresh initialization. Frozen lifecycle/replay
+    # drivers must not gain an unpinned dependency on a mutable policy helper.
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from cec_resource_policy import load_policy, select_threads
     # Resolve the reviewed signing authority before store setup or children.
     candidate_path, candidate = reference_guard_candidate(getattr(args, "engine_guard_candidate", None))
     helper_source = Path(__file__).with_name("cec_artifacts.py")
@@ -1357,8 +1377,13 @@ def initialize(args) -> dict:
     # Resolve trust before creating a run or touching any identity. An unavailable
     # reviewed candidate is a failure, never permission to generate unguarded keys.
     reference, profile_command, profile_output = reference_profile_identity(Path(args.generator))
+    resource_policy = load_policy(getattr(args, "resource_config", None))
     source = Path(args.input).resolve(strict=True)
     require(source.is_file() and source.stat().st_size <= MAX_LOCAL_PLAN, "LOCAL_PLAN_INPUT_LIMIT")
+    input_plan = read_json(source)
+    require(type(input_plan) is dict and type(input_plan.get("local")) is dict,
+            "LOCAL_PLAN_RESOURCE_SHAPE")
+    select_threads(resource_policy, "initializer_proof_threads", initializer_proof_threads(input_plan))
     destination = Path(args.run_dir).absolute()
     require(destination.resolve().is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1427,6 +1452,10 @@ def initialize(args) -> dict:
         commands.append(command([generator, "__plan", str(run / "input-plan.json"), str(run / "normalized-plan.json")],
                                 run / "logs/plan-validation.log", 30))
         plan = read_json(run / "normalized-plan.json")
+        # The plan pins its width, including the legacy schema's default8.
+        # Policy is an admission ceiling; retained plans are never rewritten.
+        select_threads(resource_policy, "initializer_proof_threads", initializer_proof_threads(plan))
+        write_new(run / "resource-policy.json", encoded(resource_policy))
         capacity_report(plan)
         proxy_enabled = getattr(args, "native_peer_proxies", False)
         choices = choose_ports(native_proxy_port_count(plan["validator_count"], proxy_enabled))
@@ -1580,7 +1609,8 @@ def initialize(args) -> dict:
                 "proof_threads": plan["local"]["proof_workers"]}
             write_new(run / "wallet-configs" / (name + ".json"), encoded(config))
         public_files = ["RUN-SENTINEL.json", "network-descriptor.json", "genesis-public.json", "genesis-bundles.bin", "generated-public.json",
-                        "key-possession.json", "app-state.json", "engine-genesis.json", "network-input.schema.json", "capacity-report.json"]
+                        "key-possession.json", "app-state.json", "engine-genesis.json", "network-input.schema.json", "capacity-report.json",
+                        "resource-policy.json"]
         public_files += [str(p.relative_to(run)) for p in sorted((run / "profile").iterdir())]
         public_files += [f"validators/{n['operator_id']}/comet-home/config/{name}" for n in nodes for name in ["genesis.json", "config.toml"]]
         public_files += ["guarded-engine-provenance.json", "original-engine-lock.json"]
@@ -1658,9 +1688,9 @@ def doctor(run: Run | None, args) -> dict:
 def report(run: Run, output: Path | None) -> dict:
     with run.lock(False):
         if output is None:
-            output = ROOT.parent / "cec-support/evidence/lab" / run.manifest["run_id"] / (time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:8])
+            output = SUPPORT / "evidence/lab" / run.manifest["run_id"] / (time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:8])
         output = output.absolute()
-        require(output.resolve().is_relative_to((ROOT.parent / "cec-support").resolve()), "REPORT_OUTSIDE_SUPPORT_TREE")
+        require(output.resolve().is_relative_to(SUPPORT.resolve()), "REPORT_OUTSIDE_SUPPORT_TREE")
         output.parent.mkdir(parents=True, exist_ok=True)
         require(not output.exists(), "REPORT_OUTPUT_ALREADY_EXISTS")
         destination = output
@@ -1785,9 +1815,12 @@ def main() -> int:
     parser.add_argument("--generator", default=os.environ.get("CEC_LAB_GENERATOR", str(ROOT / "target/release/cec-lab")))
     parser.add_argument("--artifact-store", type=Path, help="explicit canonical private shared store")
     parser.add_argument("--artifact-build", help="exact build ID or selector resolved once for new init")
+    parser.add_argument("--resource-config", type=Path,
+                        help="fresh init policy selection; forward the declaration's explicit selection")
     args = parser.parse_args()
     os.umask(0o077)
     try:
+        require(args.resource_config is None or args.command == "init", "RESOURCE_CONFIG_FRESH_INIT_ONLY")
         require(args.engine_guard_candidate is None or args.command == "init"
                 or (args.command == "doctor" and args.run_dir is None), "ENGINE_GUARD_SELECTION_REQUIRES_FRESH_INIT_OR_DOCTOR")
         require(not args.native_peer_proxies or args.command == "init", "NATIVE_PROXY_SELECTION_REQUIRES_FRESH_INIT")

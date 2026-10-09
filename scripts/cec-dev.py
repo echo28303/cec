@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 from pathlib import Path
 import selectors
 import shutil
@@ -53,7 +54,7 @@ def need(value, code):
         raise Refused(code)
 
 
-def capture(argv, cwd=None, timeout=15, code="COMMAND_PREREQUISITE"):
+def capture(argv, cwd=None, timeout=15, code="COMMAND_PREREQUISITE", failure_pattern=None):
     process = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, start_new_session=True)
     deadline = time.monotonic() + timeout
@@ -71,8 +72,14 @@ def capture(argv, cwd=None, timeout=15, code="COMMAND_PREREQUISITE"):
                 need(output.tell() + len(raw) <= 65536, code + "_OUTPUT_LIMIT")
                 output.write(raw)
         result = process.wait(timeout=max(0.1, deadline-time.monotonic()))
-        need(result == 0, code)
-        return output.getvalue().decode().strip()
+        text = output.getvalue().decode(errors="replace").strip()
+        if result != 0:
+            # Propagate only a single fixed, allowlisted class, never an
+            # unrestricted diagnostic from a prerequisite subprocess.
+            if failure_pattern and re.fullmatch(failure_pattern, text):
+                raise Refused(text)
+            raise Refused(code)
+        return text
     finally:
         process.stdout.close()
         try:
@@ -157,11 +164,13 @@ def python_for(root, supplied):
 
 def fixture_check(root, supplied):
     need(supplied, "W07_PUBLIC_SNAPSHOT_FIXTURE_MISSING")
-    path = Path(supplied).resolve(strict=True)
+    # Preserve the caller's path so the validator can reject symlink aliases.
+    path = Path(supplied).absolute()
     module_path = root / "scripts/qualification/native-validation/fixtures.py"
     need(module_path.is_file(), "W07_FIXTURE_VALIDATOR_MISSING")
     capture([sys.executable, "-B", str(module_path), "validate", "--fixture", str(path)],
-            root, timeout=60, code="W07_PUBLIC_SNAPSHOT_FIXTURE_INVALID")
+            root, timeout=60, code="W07_PUBLIC_SNAPSHOT_FIXTURE_INVALID",
+            failure_pattern=r"W07_[A-Z0-9_]+")
     return str(path)
 
 
@@ -359,14 +368,15 @@ def thread_settings(policy, jobs=None, rayon=None, test_threads=None):
 
 
 def checks(root, support, args):
+    # Refuse an invalid destination before probing tools or compiling anything.
+    output = output_path(root, args.output)
+    target = target_path(root, args.target_dir, output)
     args.scope = args.case
     report = doctor(root, support, args)
     need(report["result"] == "PASS", "PREFLIGHT:" + ",".join(report["problems"]))
     settings = thread_settings(report["resource_policy"], args.jobs, args.rayon, args.test_threads)
     args.jobs, args.rayon, args.test_threads = (settings[key] for key in
         ("cargo_jobs", "rayon_threads", "test_threads"))
-    output = output_path(root, args.output)
-    target = target_path(root, args.target_dir, output)
     output = private_output(root, output)
     env = os.environ.copy()
     env.update(CARGO_BUILD_JOBS=str(args.jobs), RAYON_NUM_THREADS=str(args.rayon),

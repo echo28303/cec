@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import importlib.util
+import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,12 +23,34 @@ SPEC.loader.exec_module(M)
 
 class PublicInputTests(unittest.TestCase):
     def test_tracked_public_bundle_matches_its_strict_manifest(self):
-        manifest = M._manifest()
+        manifest = M._public_manifest()
         self.assertEqual(manifest["schema"], M.INPUT_SCHEMA)
         self.assertEqual(manifest["history_heights"], [5, 6, 7])
         self.assertEqual(manifest["checkpoint_heights"], list(range(1, 8)))
         self.assertNotIn("native-observer", str(M.INPUTS))
         self.assertEqual(len(manifest["files"]), 19)
+
+    def test_selected_checkout_lock_is_checked_separately_before_descriptor_creation(self):
+        manifest = M._public_manifest()
+        with tempfile.TemporaryDirectory() as tmp:
+            source_lock = Path(tmp) / "Cargo.lock"
+            source_lock.write_bytes(b"inert-incompatible-source-lock\n")
+            with patch.dict(M.PUBLIC_PATHS, {"Cargo.lock": source_lock}):
+                with self.assertRaisesRegex(M.FixtureError, "W07_SNAPSHOT_SOURCE_LOCK_MISMATCH"):
+                    M.create_snapshot_descriptor("not-inspected", str(Path(tmp) / "never-created"))
+                self.assertFalse((Path(tmp) / "never-created").exists())
+                compatible = copy.deepcopy(manifest)
+                compatible["files"]["Cargo.lock"] = hashlib.sha256(source_lock.read_bytes()).hexdigest()
+                with patch.object(M, "_public_manifest", return_value=compatible):
+                    self.assertEqual(M._manifest(), compatible)
+
+    def test_changed_public_member_is_still_a_bundle_integrity_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            changed = Path(tmp) / "crypto-profile.json"
+            changed.write_bytes(b"{}\n")
+            with patch.dict(M.PUBLIC_PATHS, {"crypto-profile.json": changed}):
+                with self.assertRaisesRegex(M.FixtureError, "W07_SNAPSHOT_INPUTS_MEMBER_HASH"):
+                    M._public_manifest()
 
     def test_history_transactions_and_evidence_are_bound_to_reviewed_public_set(self):
         path = M.PUBLIC_PATHS["history/block-1.json"]
@@ -63,8 +87,27 @@ class PublicInputTests(unittest.TestCase):
 
 class DescriptorTests(unittest.TestCase):
     def setUp(self):
-        self.scratch = tempfile.TemporaryDirectory(prefix="w07-fixture-test-", dir=ROOT / ".local")
-        self.directory = Path(self.scratch.name)
+        self.scratch = tempfile.TemporaryDirectory(prefix="w07-fixture-test-")
+        self.checkout = Path(self.scratch.name)
+        (self.checkout / ".local").mkdir(mode=0o700)
+        self.directory = self.checkout / ".local"
+        self.root_patch = patch.object(M, "ROOT", self.checkout)
+        self.root_patch.start()
+        self.addCleanup(self.root_patch.stop)
+        # A purpose-built inert source lock and substitute public manifest let
+        # the real _manifest source check run in these path/schema tests. Real
+        # frozen public parsing and incompatibility are tested separately above;
+        # no historical replay or current qualification is asserted here.
+        source_lock = self.checkout / "Cargo.lock"
+        source_lock.write_bytes(b"inert-descriptor-test-source-lock\n")
+        manifest = copy.deepcopy(M._public_manifest())
+        manifest["files"]["Cargo.lock"] = hashlib.sha256(source_lock.read_bytes()).hexdigest()
+        self.paths_patch = patch.dict(M.PUBLIC_PATHS, {"Cargo.lock": source_lock})
+        self.paths_patch.start()
+        self.addCleanup(self.paths_patch.stop)
+        self.manifest_patch = patch.object(M, "_public_manifest", return_value=manifest)
+        self.manifest_patch.start()
+        self.addCleanup(self.manifest_patch.stop)
         self.observer = self.directory / "observer-image"
         self.observer.write_bytes(b"inert-public-test-image\n")
         self.observer.chmod(0o500)
@@ -130,6 +173,24 @@ class DescriptorTests(unittest.TestCase):
 
 
 class BarrierCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory(prefix="w07-barrier-command-")
+        self.addCleanup(self.scratch.cleanup)
+        self.checkout = Path(self.scratch.name)
+        (self.checkout / ".local").mkdir(mode=0o700)
+        # Copy only the public empty source sentinels required by command
+        # construction. The fixture is never launched by these tests.
+        for name in ("crates/cec-lab/tests/w07_barrier_peer_runtime.py",
+                     "scripts/ironwood-native-namespace-smoke.py",
+                     "scripts/cec-bench-concurrent.py", "scripts/cec-w07-barrier-peer.py",
+                     "crates/cec-lab/tests/w07_barrier_peer.py"):
+            path = self.checkout / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"")
+        self.root_patch = patch.object(M, "ROOT", self.checkout)
+        self.root_patch.start()
+        self.addCleanup(self.root_patch.stop)
+
     def test_real_process_command_uses_bounded_owned_service_and_parent_mode(self):
         with patch.object(M.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"):
             command = M.barrier_command()
@@ -144,7 +205,7 @@ class BarrierCommandTests(unittest.TestCase):
         boundary = command.index("--")
         self.assertEqual(command[boundary + 1:boundary + 6],
                          ["/usr/bin/unshare", "--user", "--net", "--map-current-user", "--keep-caps"])
-        self.assertEqual(command[-3:], ["-B", str(ROOT / "crates/cec-lab/tests/w07_barrier_peer_runtime.py"), "--parent"])
+        self.assertEqual(command[-3:], ["-B", str(self.checkout / "crates/cec-lab/tests/w07_barrier_peer_runtime.py"), "--parent"])
 
     def test_missing_user_service_launcher_is_a_named_early_failure(self):
         def locate(name):

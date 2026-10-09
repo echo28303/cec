@@ -14,13 +14,18 @@ import subprocess
 import sys
 import time
 
+from cec_resource_policy import _default_support, build_settings, load_policy
+
 
 ROOT = Path(__file__).resolve().parents[1]
 FUZZ = ROOT / "fuzz"
 PUBLIC = FUZZ / "public-corpus"
-EVIDENCE = ROOT.parent.parent / "cec-support/evidence/native-a4-daybreak-fuzz-20260919"
-CARGO_FUZZ_BIN = ROOT.parent.parent / "cec/.local/tools/bin/cargo-fuzz"
-CLANG = ROOT.parent.parent / "cec/.local/toolchains/clang18/usr/bin/clang-18"
+# The original dated campaign remains immutable. Future invocation evidence is
+# local to this checkout; tool installations are shared with the main checkout.
+EVIDENCE = ROOT / ".local/fuzz-evidence"
+MAIN_ROOT = _default_support().parent / "cec"
+CARGO_FUZZ_BIN = MAIN_ROOT / ".local/tools/bin/cargo-fuzz"
+CLANG = MAIN_ROOT / ".local/toolchains/clang18/usr/bin/clang-18"
 TARGET_DIR = FUZZ / "target"
 DISK_LIMIT = 2 * 1024**3
 MEMORY_GIB = 16
@@ -310,15 +315,20 @@ def run_logged(command: list[str], log: Path, env: dict[str, str]) -> tuple[int,
     return code, time.monotonic() - started
 
 
-def environment() -> dict[str, str]:
+def environment(policy: dict | None = None) -> dict[str, str]:
+    policy = load_policy() if policy is None else policy
+    # This exact fuzz recipe remains scoped to CPUS 12-15, independently of
+    # the workstation-wide planning ceiling. Targets still run serially.
+    settings = build_settings(policy, scope_cpu_threads=4)
     env = os.environ.copy()
     env["PATH"] = str(CARGO_FUZZ_BIN.parent) + os.pathsep + env["PATH"]
-    env["CARGO_BUILD_JOBS"] = "4"
-    env["RAYON_NUM_THREADS"] = "4"
+    env["CARGO_BUILD_JOBS"] = str(settings["cargo_jobs"])
+    env["RAYON_NUM_THREADS"] = str(settings["rayon_threads"])
     return env
 
 
 def build() -> int:
+    policy = load_policy()
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     attempts = sorted(EVIDENCE.glob("build-*.log"))
     log = EVIDENCE / f"build-{len(attempts) + 1:02d}.log"
@@ -340,9 +350,10 @@ def build() -> int:
             "1",
         ]),
     )
-    code, elapsed = run_logged(command, log, environment())
+    code, elapsed = run_logged(command, log, environment(policy))
     record = {
         "schema": "cec-fuzz-build-v1",
+        "resource_policy": policy,
         "command": command,
         "exit_code": code,
         "elapsed_seconds": elapsed,
@@ -356,6 +367,7 @@ def build() -> int:
 def run_target(target: str) -> int:
     if target not in TARGETS:
         raise RuntimeError("UNKNOWN_TARGET")
+    policy = load_policy()
     if directory_bytes(EVIDENCE) > DISK_LIMIT:
         raise RuntimeError("FUZZ_EVIDENCE_DISK_BUDGET")
     runtime = EVIDENCE / "corpus" / target
@@ -393,7 +405,7 @@ def run_target(target: str) -> int:
         f"fuzz-{target[:24].replace('_', '-')}", DURATION + 780, with_clang(fuzzer)
     )
     try:
-        code, elapsed = run_logged(command, log, environment())
+        code, elapsed = run_logged(command, log, environment(policy))
     finally:
         if target == "wallet_artifact_decoder":
             cleanup_wallet_scratch()
@@ -409,6 +421,7 @@ def run_target(target: str) -> int:
     failure_artifacts = [item for item in preserved_artifacts if item not in slow_unit_artifacts]
     record = {
         "schema": "cec-fuzz-run-v1",
+        "resource_policy": policy,
         "target": target,
         "status": "BOUNDED_CRASH_FREE" if code == 0 else "FAIL",
         "command": command,

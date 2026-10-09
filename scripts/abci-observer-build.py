@@ -14,6 +14,8 @@ import subprocess
 import time
 import uuid
 
+from cec_resource_policy import _default_support, load_policy, require_fixed_budget
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -26,9 +28,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--record-reviewed-build', action='store_true')
     args = parser.parse_args()
+    policy = load_policy()
+    require_fixed_budget(policy, go_package_jobs=2, go_cpu_threads=2)
     engine_lock_path = ROOT / 'artifacts/abci-engine-lock.json'
     engine_lock = json.loads(engine_lock_path.read_text())
-    source = ROOT.parent / 'cec-support/upstream/cometbft-v0.38.26-cec-reference'
+    support = _default_support()
+    source = support / 'upstream/cometbft-v0.38.26-cec-reference'
     source_files = [ROOT / 'tools/engine-observer' / name for name in [
         'main.go', 'main_test.go', 'llwr_suffix_test.go', 'llwr_history_fixture_test.go', 'llwr_competing_prefix_test.go']]
     # The signed 8192 fixture test explicitly skips without its exact compiled
@@ -47,8 +52,9 @@ def main():
     if sha(go) != engine_lock['go_toolchain']['bin_go_sha256']:
         raise RuntimeError('Go executable checksum mismatch')
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex[:8]
-    evidence = ROOT.parent / 'cec-support/evidence/p3-abci' / ('observer-build-' + stamp)
+    evidence = support / 'evidence/p3-abci' / ('observer-build-' + stamp)
     evidence.mkdir(parents=True)
+    (evidence / 'resource-policy.json').write_text(json.dumps(policy, indent=2) + '\n')
     environment = os.environ.copy()
     environment.update(GOTOOLCHAIN='local', GOMAXPROCS='2',
                        GOPATH=str(ROOT / '.local/go-mod'), GOCACHE=str(ROOT / '.local/go-cache'))

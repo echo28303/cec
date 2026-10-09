@@ -20,13 +20,24 @@ The tracked source is
 engine genesis, crypto profile and lock, public verification material, root
 `Cargo.lock`, and seven public block/commit pairs. The runtime observer is a
 qualified local build image and is deliberately not included in the repository.
-Select its exact path from the current build record; do not discover it by
-choosing the newest file under `.local`.
+Select its exact path from a build record compatible with this fixture family;
+do not discover it by choosing the newest file under `.local`.
+
+This is a frozen historical fixture family. Its source lock pin is
+`5893c9e049e3442332616ead725a868ad06c71280d8ec4ee209f393a5d537a46`.
+The validator checks the public bundle's integrity separately from compatibility
+with the selected checkout's `Cargo.lock`. An incompatible checkout refuses
+descriptor generation and validation with `W07_SNAPSHOT_SOURCE_LOCK_MISMATCH`,
+before inspecting an observer or creating output. Select an explicitly reviewed
+source/build/fixture family with the matching lock, or prepare and qualify a new
+public history family as separate work. Do not rewrite this manifest, its crypto
+lock or historical bytes to fit a new checkout. A passing public-bundle parsing
+test does not establish current-source fixture compatibility or signed replay.
 
 Generate a descriptor in ignored local storage and validate it before using it:
 
 ```sh
-OBSERVER=/absolute/path/to/current-qualified/cec-engine-observer
+OBSERVER=/absolute/path/to/fixture-compatible-qualified/cec-engine-observer
 FIXTURE=.local/native-validation/w07-snapshot-fixture.json
 python3 -B scripts/cec-dev.py fixtures snapshot --observer "$OBSERVER" --output "$FIXTURE"
 python3 -B scripts/cec-dev.py fixtures validate --fixture "$FIXTURE"
@@ -75,9 +86,15 @@ python3 -B scripts/qualification/native-validation/fixtures.py \
 ```
 
 It reports a fixed failure code for an absent/malformed descriptor, changed
-public input, mismatched profile/lock, unsafe path or missing observer. It does
-not query a wallet or call a node. A successful structural check does not
+public input, incompatible source lock, mismatched profile/lock, unsafe path or
+missing observer. It does not query a wallet or call a node. A successful structural check does not
 replace the Rust replay test.
+
+The inert Python descriptor tests use an isolated temporary checkout and an
+explicit substitute manifest to exercise path, observer and schema refusal
+boundaries. Separate tests exercise real frozen-bundle integrity and strict
+source-lock refusal. They need no populated `.local` directory, observer build
+or wallet state. They do not run the signed lifecycle test.
 
 ## Actual-process barrier fixture
 

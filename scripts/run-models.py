@@ -4,8 +4,10 @@ from __future__ import annotations
 import argparse, datetime, hashlib, json, re, shutil, subprocess, time
 from pathlib import Path
 
+from cec_resource_policy import _default_support, load_policy, select_threads
+
 ROOT = Path(__file__).resolve().parents[1]
-SUPPORT = ROOT.parent / 'cec-support' / 'evidence' / 'p1-model'
+SUPPORT = _default_support() / 'evidence' / 'p1-model'
 
 def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -16,11 +18,15 @@ def main() -> int:
     p.add_argument('--config', default=None)
     p.add_argument('--seconds', type=int, default=180)
     p.add_argument('--expect-witness', default=None)
+    p.add_argument('--resource-config', type=Path)
+    p.add_argument('--workers', type=int, help='lower override of policy test_workers')
     a = p.parse_args()
     if not re.fullmatch(r'[A-Za-z0-9_-]+', a.model): p.error('invalid model name')
     config = a.config or a.model + '.cfg'
     if not re.fullmatch(r'[A-Za-z0-9_.-]+', config): p.error('invalid configuration name')
     if not 1 <= a.seconds <= 3600: p.error('seconds must be in 1..3600')
+    policy = load_policy(a.resource_config)
+    workers = select_threads(policy, 'test_workers', a.workers)
     lock = json.loads((ROOT / 'model/tool-lock.json').read_text())
     jar = ROOT / lock['tool_jar_path']
     if sha(jar) != lock['sha256']: raise SystemExit('TLC jar checksum mismatch')
@@ -38,8 +44,8 @@ def main() -> int:
     # Auxiliary models are copied for exact source preservation as well.
     for item in (ROOT/'model').glob('*.tla'):
         if item.name != source.name: shutil.copyfile(item,run/item.name)
-    cmd = ['java','-Xmx4g','-XX:ActiveProcessorCount=2','-jar',str(jar),
-           '-workers','2','-fpmem','0.20','-seed','20260916','-fp','0',
+    cmd = ['java','-Xmx4g','-XX:ActiveProcessorCount='+str(workers),'-jar',str(jar),
+           '-workers',str(workers),'-fpmem','0.20','-seed','20260916','-fp','0',
            '-metadir',str(run/'states'),'-config',str(run/cfg.name)]
     cmd.append(str(run/source.name))
     git_commit = subprocess.run(['git','rev-parse','HEAD'],cwd=ROOT,capture_output=True,text=True)
@@ -53,7 +59,8 @@ def main() -> int:
                 'tool_sha256':sha(jar),'source_sha256':sha(source),'config_sha256':sha(cfg),
                 'model_only':True,'expected_reachability_witness':a.expect_witness,
                 'algorithm':'exhaustive breadth-first finite-state exploration',
-                'cpu_workers':2,'max_java_heap':'4GiB','seed':20260916,'fingerprint_polynomial':0,
+                'cpu_workers':workers,'resource_policy':policy,
+                'max_java_heap':'4GiB','seed':20260916,'fingerprint_polynomial':0,
                 'timeout_is_not_pass':True,'started_utc':datetime.datetime.now(datetime.timezone.utc).isoformat()}
     (run/'run.json').write_text(json.dumps(manifest,indent=2)+'\n')
     start=time.monotonic(); timed_out=False

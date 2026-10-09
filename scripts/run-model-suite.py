@@ -3,8 +3,9 @@
 from __future__ import annotations
 import datetime, hashlib, json, subprocess, time
 from pathlib import Path
+from cec_resource_policy import _default_support
 ROOT=Path(__file__).resolve().parents[1]
-EVIDENCE=ROOT.parent/'cec-support/evidence/p1-model'
+EVIDENCE=_default_support()/'evidence/p1-model'
 def main() -> int:
     plan=json.loads((ROOT/'model/run-plan.json').read_text())
     started=time.monotonic()
@@ -16,7 +17,8 @@ def main() -> int:
             results.append({'case':case,'status':'BLOCKED','reason':'suite declared time budget exhausted'})
             break
         cmd=['python3',str(ROOT/'scripts/run-models.py'),'--model',case['model'],
-             '--config',case['config'],'--seconds',str(min(remaining,plan['per_run_time_limit_seconds']))]
+             '--config',case['config'],'--seconds',str(min(remaining,plan['per_run_time_limit_seconds'])),
+             '--workers',str(plan['workers'])]
         if case.get('expected_witness'):
             cmd.extend(['--expect-witness',case['expected_witness']])
         proc=subprocess.run(cmd,cwd=ROOT,text=True,capture_output=True)

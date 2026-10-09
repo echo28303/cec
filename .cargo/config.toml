@@ -1,6 +1,9 @@
 [build]
+# Conservative direct-Cargo fallback. Cargo cannot read the JSON policy; named
+# launchers override this through CARGO_BUILD_JOBS after resolving that policy.
 jobs = 6
 
 [env]
+# The named launchers set this from ../cec-support/config/resource-policy.json.
 RAYON_NUM_THREADS = { value = "4", force = false }
 CLANG_PATH = { value = ".local/toolchains/clang18/usr/bin/clang-18", relative = true, force = false }

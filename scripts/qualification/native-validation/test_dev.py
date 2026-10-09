@@ -18,6 +18,12 @@ DEV = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(DEV)
 
 
+def setUpModule():
+    # A fresh linked checkout has no ignored runtime root. Tests create only
+    # their private scratch directory and never require a populated toolchain.
+    (ROOT / ".local").mkdir(mode=0o700, exist_ok=True)
+
+
 class DevelopmentResourceSettings(unittest.TestCase):
     def policy(self, effective=32, rayon=4, tests=4):
         return {"effective_cpu_threads": effective, "ceilings": {
@@ -108,13 +114,18 @@ class DevelopmentEntry(unittest.TestCase):
             retained.write_bytes(b"retained-state-must-not-be-opened-by-a-wallet")
             before = (retained.read_bytes(), retained.stat().st_mtime_ns)
             output = path / "never-created"
-            result = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/cec-dev.py"),
-                                     "check", "w07", "--target-dir", str(path / "unused-target"),
-                                     "--output", str(output)], capture_output=True, text=True, timeout=30)
-            self.assertEqual(result.returncode, 2)
-            self.assertIn("W07_PUBLIC_SNAPSHOT_FIXTURE_MISSING", result.stderr)
+            args = SimpleNamespace(case="w07", fixture=None, schema_python=None,
+                output=output, target_dir=ROOT / ".local/cargo-caches/dev-refusal/target")
+            # Exercise real doctor/check refusal ordering while intercepting
+            # tool/version/namespace probes; no installed venv or compiler is
+            # required for this missing-fixture regression.
+            with mock.patch.object(DEV, "identity", return_value={}), \
+                 mock.patch.object(DEV, "resource_snapshot", return_value={}), \
+                 mock.patch.object(DEV, "python_for", return_value=Path(sys.executable)), \
+                 mock.patch.object(DEV, "capture", return_value=""):
+                with self.assertRaisesRegex(DEV.Refused, "W07_PUBLIC_SNAPSHOT_FIXTURE_MISSING"):
+                    DEV.checks(ROOT, ROOT.parent / "cec-support", args)
             self.assertFalse(output.exists())
-            self.assertFalse((path / "unused-target").exists())
             self.assertEqual((retained.read_bytes(), retained.stat().st_mtime_ns), before)
 
     def test_existing_output_and_symlink_refused(self):
@@ -144,6 +155,37 @@ class DevelopmentEntry(unittest.TestCase):
     def test_doctor_capture_stops_excessive_output(self):
         with self.assertRaisesRegex(DEV.Refused, "COMMAND_PREREQUISITE_OUTPUT_LIMIT"):
             DEV.capture([sys.executable, "-c", "import os; os.write(1, b'x' * 131072)"], ROOT)
+
+    def test_fixture_capture_retains_only_fixed_error_classes(self):
+        with self.assertRaisesRegex(DEV.Refused, "^W07_SNAPSHOT_SOURCE_LOCK_MISMATCH$"):
+            DEV.capture([sys.executable, "-c",
+                "import sys;sys.stderr.write('W07_SNAPSHOT_SOURCE_LOCK_MISMATCH\\n');sys.exit(2)"],
+                ROOT, code="W07_PUBLIC_SNAPSHOT_FIXTURE_INVALID", failure_pattern=r"W07_[A-Z0-9_]+")
+        with self.assertRaisesRegex(DEV.Refused, "^W07_PUBLIC_SNAPSHOT_FIXTURE_INVALID$"):
+            DEV.capture([sys.executable, "-c",
+                "import sys;sys.stderr.write('unrestricted diagnostic\\n');sys.exit(2)"],
+                ROOT, code="W07_PUBLIC_SNAPSHOT_FIXTURE_INVALID", failure_pattern=r"W07_[A-Z0-9_]+")
+
+    def test_fixture_check_preserves_alias_for_validator_refusal(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / ".local", prefix="dev-fixture-alias-") as tmp:
+            path = Path(tmp)
+            fixture = path / "fixture.json"
+            fixture.write_bytes(b"{}")
+            alias = path / "alias.json"
+            alias.symlink_to(fixture)
+            with mock.patch.object(DEV, "capture", side_effect=DEV.Refused("W07_SNAPSHOT_FIXTURE_PATH")) as run:
+                with self.assertRaisesRegex(DEV.Refused, "W07_SNAPSHOT_FIXTURE_PATH"):
+                    DEV.fixture_check(ROOT, alias)
+            self.assertEqual(run.call_args.args[0][-1], str(alias))
+
+    def test_invalid_target_refuses_before_tool_or_fixture_preflight(self):
+        args = SimpleNamespace(output=ROOT / ".local/preflight-never-created",
+                               target_dir=ROOT / ".local/runs/retained/target")
+        with mock.patch.object(DEV, "doctor") as doctor:
+            with self.assertRaisesRegex(DEV.Refused, "TARGET_PRIVATE_SCOPE"):
+                DEV.checks(ROOT, ROOT.parent / "cec-support", args)
+            doctor.assert_not_called()
+        self.assertFalse(args.output.exists())
 
     def test_cache_tag_reads_bounded_regular_file_without_following_links(self):
         with tempfile.TemporaryDirectory(dir=ROOT / '.local', prefix='dev-tag-') as tmp:

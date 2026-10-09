@@ -20,8 +20,10 @@ import signal
 import subprocess
 import sys
 
+from cec_resource_policy import _default_support, load_policy, require_fixed_budget
+
 ROOT = Path(__file__).resolve().parents[1]
-SUPPORT = ROOT.parent / "cec-support"
+SUPPORT = _default_support()
 SOURCE_FILES = ["files.go", "journal.go", "guard.go", "provider.go", "main.go",
                 "sync_protocol.go", "sync_control.go", "sync_socket.go",
                 "sync_lifecycle.go", "sync_native.go", "native_storage.go", "native_storage_protocol.go"]
@@ -51,6 +53,8 @@ def main() -> None:
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", args.name) or not 30 <= args.timeout_seconds <= 600:
         raise ValueError("invalid bounded build name/timeout")
+    policy = load_policy()
+    require_fixed_budget(policy, go_package_jobs=2, go_cpu_threads=2)
     os.umask(0o077)
     lock_path = ROOT / "artifacts/abci-engine-lock.json"
     lock = json.loads(lock_path.read_text())
@@ -84,6 +88,7 @@ def main() -> None:
     evidence.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     run.mkdir(mode=0o700)
     evidence.mkdir(mode=0o700)
+    write_json(evidence / "resource-policy.json", policy)
     for name in ["src", "bin", "private-tests", "tmp"]:
         (run / name).mkdir(mode=0o700)
     sentinel = {"schema": "cec-native-guard-build-run-v0", "name": args.name,

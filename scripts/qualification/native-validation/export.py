@@ -441,6 +441,10 @@ def scanner_build(args) -> dict:
     need(type(args.timeout) is int and 1 <= args.timeout <= 7200, 'SCANNER_TIMEOUT_BOUND')
     need(re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', args.label) is not None,
          'EVIDENCE_LABEL_INVALID')
+    resource_policy = B.load_policy(support=args.support)
+    # This is a fresh compiler/test workload, unlike descriptor-only export.
+    # Preserve its pinned four-job/two-Rayon/serial-test recipe.
+    B.require_fixed_budget(resource_policy, cargo_jobs=4, rayon_threads=2, cpu_threads=4)
     image_root = ROOT / '.local' / 'native-validation-wallet-scanners'
     if not image_root.exists():
         image_root = create_private_directory(ROOT / '.local', 'native-validation-wallet-scanners')
@@ -496,6 +500,7 @@ def scanner_build(args) -> dict:
             runner_file: route['source_sha256'][runner_file]},
         'source_archive_sha256': route['source_archive']['sha256'],
         'cargo': {'executable': str(B.CARGO), 'version': before_tools['cargo']['version'],
+            'resource_policy': resource_policy,
             'command': command, 'environment_override_keys': sorted(cargo_environment),
             'environment_overrides_sha256': sha(encoded(cargo_environment)),
             'fresh': artifact['fresh'], 'compiler_artifact': artifact},

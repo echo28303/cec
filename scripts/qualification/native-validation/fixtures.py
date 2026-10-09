@@ -322,7 +322,8 @@ def _check_public_history_commit(value: object, height: int) -> None:
     _public_header(signed["header"], height)
 
 
-def _manifest() -> dict[str, object]:
+def _public_manifest() -> dict[str, object]:
+    """Validate the frozen public bundle independently of the selected checkout."""
     raw = _read_regular(INPUTS / "manifest.json", MAX_DESCRIPTOR_BYTES,
                         "W07_SNAPSHOT_INPUTS_MANIFEST")
     need(hashlib.sha256(raw).hexdigest() == MANIFEST_SHA256,
@@ -344,6 +345,10 @@ def _manifest() -> dict[str, object]:
     for name, path in PUBLIC_PATHS.items():
         want = files[name]
         need(_sha_text(want), "W07_SNAPSHOT_INPUTS_MANIFEST")
+        # Cargo.lock is an external source compatibility pin, not a member of
+        # this frozen bundle. Check it separately before descriptor use.
+        if name == "Cargo.lock":
+            continue
         actual = hashlib.sha256(_read_regular(path, MAX_INPUT_BYTES,
                                               "W07_SNAPSHOT_INPUTS_MEMBER")).hexdigest()
         need(actual == want, "W07_SNAPSHOT_INPUTS_MEMBER_HASH")
@@ -387,6 +392,14 @@ def _manifest() -> dict[str, object]:
                        "W07_SNAPSHOT_INPUTS_PUBLIC_SCHEMA")
         _check_public_history_block(block, height)
         _check_public_history_commit(commit, height)
+    return manifest
+
+
+def _manifest() -> dict[str, object]:
+    manifest = _public_manifest()
+    actual = hashlib.sha256(_read_regular(PUBLIC_PATHS["Cargo.lock"], MAX_INPUT_BYTES,
+                                          "W07_SNAPSHOT_SOURCE_LOCK_REQUIRED")).hexdigest()
+    need(actual == manifest["files"]["Cargo.lock"], "W07_SNAPSHOT_SOURCE_LOCK_MISMATCH")
     return manifest
 
 

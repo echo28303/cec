@@ -24,6 +24,10 @@ ARTIFACT_HELPER_SHA256 = 'b01c0eb41dd1c6c3d7a493efb6d9e006f8d9783930231dd62027b2
 
 HERE = Path(__file__).resolve().parent
 R = HERE.parents[2]
+sys.path.insert(0, str(R/'scripts'))
+from cec_resource_policy import load_policy, require_fixed_budget
+
+RESOURCE_POLICY = None
 P = R.parent
 SUPPORT_ROOT = P/'cec-support'
 S = SUPPORT_ROOT/'evidence'
@@ -164,7 +168,9 @@ def configure(checkout, support, output, target_dir, artifact_w07, artifact_w08,
     global GUARD_PATH, GUARD_SHA, TARGET, ARTIFACT, ARTIFACT_W07, CANDIDATE
     global CANDIDATE_W07, STAGE_EVIDENCE, ARCHIVE_COMMITTED, ARCHIVE_OPERATIONAL
     global CARGO, TOOLROOT, TOOLCHAIN_VERSION, CLANG, LIBCLANG, SCHEMA_PYTHON
-    global SCHEMA_REQUIREMENTS, SOURCE_VIEW_REFERENCE
+    global SCHEMA_REQUIREMENTS, SOURCE_VIEW_REFERENCE, RESOURCE_POLICY
+
+    RESOURCE_POLICY = None
 
     need((source_view_binding is None)==(source_view_binding_sha256 is None),
          'FORMAL_SOURCE_VIEW_REFERENCE_PAIR')
@@ -738,7 +744,14 @@ def cgroup_process_tree_swap(cg):
         'max_vm_swap_kib':max(swap_values,default=0)})
 
 
-def guard(route):
+def guard(route, *, fresh_execution=False):
+    global RESOURCE_POLICY
+    if fresh_execution:
+        if RESOURCE_POLICY is None:
+            RESOURCE_POLICY = load_policy(support=SUPPORT_ROOT)
+        # Retained qualification/freeze validates evidence, without selecting a
+        # fresh workload. Only actual stage execution admits today's policy.
+        require_fixed_budget(RESOURCE_POLICY, cargo_jobs=4, rayon_threads=2, cpu_threads=4)
     need(os.sched_getaffinity(0)==set(range(4)),'CPU_GUARD')
     cgroup=Path('/proc/self/cgroup').read_text().strip().split('::',1)
     need(len(cgroup)==2 and cgroup[1].startswith('/') and '..' not in Path(cgroup[1]).parts,
@@ -747,8 +760,11 @@ def guard(route):
     need((cg/'memory.max').read_text().strip()==str(16*1024**3),'MEMORY_GUARD')
     need(all((cg/n).read_text().strip()=='0' for n in ('memory.swap.max','memory.swap.current','memory.swap.peak')),'ZERO_SWAP')
     tree=cgroup_process_tree_swap(cg)
-    return {'cpus':list(range(4)),'memory_max_bytes':16*1024**3,'swap_bytes':0,
-            'process_tree_swap':tree}
+    result = {'cpus':list(range(4)),'memory_max_bytes':16*1024**3,'swap_bytes':0,
+              'process_tree_swap':tree}
+    if fresh_execution:
+        result['resource_policy'] = RESOURCE_POLICY
+    return result
 
 
 def tool_snapshot(route):
@@ -880,7 +896,7 @@ def select_rows(text,stage,route):
 
 def stage(route,name):
     need(name in STAGES and Path.cwd()==R,'STAGE_CWD_NAME')
-    before_guard=guard(route);before=source_check(route);tools=tool_snapshot(route)
+    before_guard=guard(route, fresh_execution=True);before=source_check(route);tools=tool_snapshot(route)
     runner=ref(Path(__file__))
     private_parent(Path(route['target']).parent)
     public_fixture=public_snapshot_fixture(route,create=True) if name=='examples-public' else None
@@ -905,7 +921,7 @@ def stage(route,name):
     after_fixture=validate_public_snapshot_fixture(route,public_fixture) if name=='examples-public' else None
     need(before==after and tools==tool_snapshot(route) and runner==ref(Path(__file__)),'STAGE_SOURCE_TOOL_DRIFT')
     need(public_fixture==after_fixture,'PUBLIC_FIXTURE_STAGE_DRIFT')
-    after_guard=guard(route)
+    after_guard=guard(route, fresh_execution=True)
     print(json.dumps({'schema':'cec-w07-w08-direct-stage-v1','phase':'after','stage':name,'source':after,
                       'tools':tools,'runner':runner,'selected':selected,'cargo_output_sha256':sha(bytes(output)),
                       'exit_code':0,'public_fixture':after_fixture,'guard':after_guard},sort_keys=True),flush=True)

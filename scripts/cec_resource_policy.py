@@ -233,3 +233,31 @@ def select_threads(policy, key, requested=None):
     value = ceiling if requested is None else requested
     _need(type(value) is int and 1 <= value <= ceiling, "RESOURCE_THREAD_BUDGET:" + key)
     return value
+
+
+def build_settings(policy, scope_cpu_threads=None):
+    """Select adjustable build defaults within an optional fixed scenario scope."""
+    scope = policy["effective_cpu_threads"]
+    if scope_cpu_threads is not None:
+        _need(type(scope_cpu_threads) is int and scope_cpu_threads > 0,
+              "RESOURCE_BUILD_SCOPE")
+        scope = min(scope, scope_cpu_threads)
+    return dict(cargo_jobs=min(select_threads(policy, "cargo_jobs"), scope),
+                rayon_threads=min(select_threads(policy, "rayon_threads"), scope))
+
+
+def require_fixed_budget(policy, *, cargo_jobs=1, rayon_threads=1,
+                         go_package_jobs=1, go_cpu_threads=1, cpu_threads=1):
+    """Admit pinned recipes without rewriting their flags or scenario semantics.
+
+    Go package compilation can overlap multiple compiler processes, each using
+    GOMAXPROCS. Account for their product instead of assigning the full budget
+    independently to both dimensions. Cargo and runtime phases are sequential.
+    """
+    select_threads(policy, "cargo_jobs", cargo_jobs)
+    select_threads(policy, "rayon_threads", rayon_threads)
+    _need(all(type(value) is int and value > 0 for value in
+              (go_package_jobs, go_cpu_threads, cpu_threads)), "RESOURCE_FIXED_BUDGET")
+    _need(go_package_jobs <= policy["ceilings"]["cargo_jobs"] and
+          max(cargo_jobs, rayon_threads, go_package_jobs * go_cpu_threads, cpu_threads)
+          <= policy["effective_cpu_threads"], "RESOURCE_FIXED_BUDGET")
