@@ -41,6 +41,80 @@ def fixture():
 
 
 class RetainedStage100(unittest.TestCase):
+    def test_original_frozen_driver_profile_identity_matches_its_bytes(self):
+        # Use the real lab profile validator in distinct frozen/current modules;
+        # no generator command, Run construction, API or key access is needed.
+        with tempfile.TemporaryDirectory(prefix='retained-driver-identity-') as directory:
+            run=Path(directory);run.chmod(0o700);(run/'bin').mkdir(mode=0o700)
+            driver=run/'bin/cec-lab-driver.py'
+            driver.write_bytes((ROOT/'scripts/cec-lab').read_bytes()+b'\n# frozen original fixture bytes\n');driver.chmod(0o500)
+            sha=C.digest(driver)
+            manifest=run/'manifest.json';C.atomic(manifest,dict(binaries={'driver':dict(file='bin/cec-lab-driver.py',sha256=sha)}))
+            value=dict(run_directory=str(run),manifest_sha256=C.digest(manifest));runtime=dict(roles={'driver':dict(sha256=sha)})
+            with patch.dict(os.environ,{'CEC_LAB_REPOSITORY':'/sentinel-caller-context'}):
+                frozen=C.retained_lab(value,runtime)
+                self.assertEqual(os.environ['CEC_LAB_REPOSITORY'],'/sentinel-caller-context')
+            self.assertEqual(frozen.ROOT,ROOT)
+            current=C.load('scripts/cec-lab','retained_identity_current_fixture')
+            expected={name:'a'*64 for name in current.PROFILE_FILES}
+            identity=dict(schema='cec-lab-profile-identity-v1',profile_name=current.ACTIVE_PROFILE_NAME,
+                profile_id_hex='b'*64,artifact_sha256=expected,driver_sha256=sha)
+            frozen.validate_profile_identity(identity,expected)
+            with self.assertRaisesRegex(current.LabError,'REFERENCE_PROFILE_IDENTITY_MISMATCH'):
+                current.validate_profile_identity(identity,expected)
+            for mutation in (dict(driver_sha256='0'*64),dict(profile_name='unqualified'),dict(artifact_sha256={})):
+                with self.subTest(mutation=mutation),self.assertRaises(frozen.LabError):
+                    frozen.validate_profile_identity(dict(identity,**mutation),expected)
+
+    def test_original_driver_role_bytes_and_path_refuse_before_import(self):
+        with tempfile.TemporaryDirectory(prefix='retained-driver-refusal-') as directory:
+            run=Path(directory);run.chmod(0o700);(run/'bin').mkdir(mode=0o700)
+            driver=run/'bin/cec-lab-driver.py';driver.write_bytes(b'INERT_NO_IMPORT\n');driver.chmod(0o500)
+            sha=C.digest(driver);manifest=run/'manifest.json'
+            runtime=dict(roles={'driver':dict(sha256=sha)})
+            for change in ('runtime_role','changed_bytes','escape','absolute','symlink'):
+                driver.chmod(0o600);driver.write_bytes(b'INERT_NO_IMPORT\n');driver.chmod(0o500)
+                entry=dict(file='bin/cec-lab-driver.py',sha256=sha);selected=copy.deepcopy(runtime)
+                if change=='runtime_role':selected['roles']['driver']['sha256']='0'*64
+                if change=='changed_bytes':
+                    driver.chmod(0o600);driver.write_bytes(b'CHANGED_INERT_NO_IMPORT\n');driver.chmod(0o500)
+                if change=='escape':entry['file']='bin/../bin/cec-lab-driver.py'
+                if change=='absolute':entry['file']=str(driver)
+                if change=='symlink':
+                    (run/'bin/alias.py').symlink_to(driver);entry['file']='bin/alias.py'
+                manifest.write_text(json.dumps(dict(binaries={'driver':entry})));manifest.chmod(0o600)
+                value=dict(run_directory=str(run),manifest_sha256=C.digest(manifest))
+                with self.subTest(change=change),patch.object(C,'load') as loader,self.assertRaises(C.Refused):
+                    C.retained_lab(value,selected)
+                loader.assert_not_called()
+
+    def test_predebit_public_profile_refusal_is_fixed_and_cannot_launch(self):
+        class ProfileError(Exception):pass
+        from unittest.mock import Mock
+        args=SimpleNamespace(plan=Path('/public/header'),attempt_ledger=Path('/public/ledger'))
+        header=dict(run_directory='/public/run',manifest_sha256='a'*64,runtime_build='old',auxiliary_build='new',
+            source_binding={'compiled_source_sha256':'b'*64})
+        runtime=dict(roles={'driver':{'sha256':'c'*64}});auxiliary=dict(roles={C.ROLE:{'sha256':'d'*64}})
+        contract=dict(input={'terminal_ledger':{'sha256':'a'*64},'new_auxiliary_role':{'sha256':'d'*64}})
+        grant=SimpleNamespace(validate=Mock(),claim_invocation=Mock())
+        store=SimpleNamespace(select=lambda build:(build,runtime if build=='old' else auxiliary))
+        run=SimpleNamespace(path=Path('/public/run'),manifest_hash='a'*64,
+            manifest={'binaries':{'driver':{'sha256':'c'*64}}},processes=lambda:[],check_process=Mock(),
+            require_active_profile=Mock(side_effect=ProfileError('PRIVATE_VALUES_MUST_NOT_ESCAPE')))
+        lab=SimpleNamespace(Run=lambda path:run,LabError=ProfileError)
+        def helper(path,name):
+            if path=='scripts/cec_llwr_healthy_grant.py':return grant
+            if path=='scripts/cec_artifacts.py':return SimpleNamespace(Store=lambda path:store)
+            self.fail('Profile refusal must precede other helpers')
+        with patch.object(C,'private',side_effect=lambda path,*a:path),patch.object(C,'read',return_value=header),\
+             patch.object(C,'digest',return_value='a'*64),patch.object(C,'retained_closure',return_value=contract),\
+             patch.object(C,'load',side_effect=helper),patch.object(C,'retained_lab',return_value=lab),\
+             patch.object(C,'provenance'),patch.object(C,'replay_images'),patch.object(C,'execute_profile') as launch:
+            with self.assertRaisesRegex(C.Refused,'^RETAINED_ORIGINAL_PROFILE_REFUSED$') as caught:
+                C.retained_preflight(args,charged=False)
+        self.assertIsNone(caught.exception.__cause__)
+        run.require_active_profile.assert_called_once_with();launch.assert_not_called();grant.claim_invocation.assert_not_called()
+
     def test_selection_refuses_warmup_full1000_partial_shift_and_boolean(self):
         good=dict(stage_payment_count=100,selected_action_indices=list(range(1,101)))
         self.assertEqual(C.retained_selection(good),100)

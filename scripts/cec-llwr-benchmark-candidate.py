@@ -2265,6 +2265,33 @@ def retained_ledger_prefix(value,ledger,snapshot):
         need(after[key] == before[key]+delta, "RETAINED_TERMINAL_GRANT_ACCOUNTING_CHANGED")
 
 
+def retained_lab(value, runtime):
+    """Load the original driver whose bytes the original generator authenticates."""
+    run = Path(value["run_directory"])
+    manifest = retained_document(dict(path=str(run / "manifest.json"),sha256=value["manifest_sha256"]))
+    entry = manifest.get("binaries",{}).get("driver")
+    role = runtime.get("roles",{}).get("driver")
+    need(type(entry) is dict and type(role) is dict and type(entry.get("file")) is str
+         and entry.get("sha256") == role.get("sha256"), "RETAINED_ORIGINAL_DRIVER_ROLE")
+    path = run / entry["file"]
+    need(path.parent == run / "bin" and not Path(entry["file"]).is_absolute()
+         and ".." not in Path(entry["file"]).parts, "RETAINED_ORIGINAL_DRIVER_PATH")
+    retained_pin(dict(path=str(path),sha256=role["sha256"]))
+    # Frozen drivers resolve their repository through this existing environment
+    # interface. Keep that context local to import and restore the caller's value.
+    previous = os.environ.get("CEC_LAB_REPOSITORY")
+    try:
+        os.environ["CEC_LAB_REPOSITORY"] = str(ROOT)
+        lab = load(path,"llwr_retained_original_lab")
+    finally:
+        if previous is None:
+            os.environ.pop("CEC_LAB_REPOSITORY",None)
+        else:
+            os.environ["CEC_LAB_REPOSITORY"] = previous
+    need(lab.ROOT == ROOT, "RETAINED_ORIGINAL_DRIVER_ROOT")
+    return lab
+
+
 def retained_preflight(args, charged=False, inner=False):
     value = read(private(args.plan))
     contract = retained_closure(value)
@@ -2280,12 +2307,18 @@ def retained_preflight(args, charged=False, inner=False):
     runtime,auxiliary = (store.select(value[name])[1] for name in ("runtime_build","auxiliary_build"))
     need(auxiliary["roles"][ROLE]["sha256"] == contract["input"]["new_auxiliary_role"]["sha256"], "RETAINED_NEW_DRIVER_ROLE")
     provenance(auxiliary,value["source_binding"]["compiled_source_sha256"])
-    lab = load("scripts/cec-lab","llwr_retained_lab")
+    lab = retained_lab(value,runtime)
     run = lab.Run(Path(value["run_directory"]))
     need(run.manifest_hash == value["manifest_sha256"] and not any(run.check_process(r) for r in run.processes()), "RETAINED_ORIGINAL_RUN_NOT_CLOSED")
     for role,pin in runtime["roles"].items():
         need(run.manifest["binaries"].get(role,{}).get("sha256") == pin["sha256"], "RETAINED_ORIGINAL_ROLE_CHANGED")
     replay_images(run.path,run.manifest,runtime)
+    # Public compiled-artifact query only: prove the selected original driver's
+    # profile binding before any debit or runtime launch, preserving its gate.
+    try:
+        run.require_active_profile()
+    except lab.LabError:
+        raise Refused("RETAINED_ORIGINAL_PROFILE_REFUSED") from None
     finalizer = load("scripts/cec-llwr-native-finalizer.py","llwr_m4_applicability")
     S = load("scripts/cec-llwr-owned-supervisor.py","llwr_m4_applicability_pins")
     sources = runtime["provenance"].get("source_manifest",runtime["provenance"].get("source_files_sha256"))
