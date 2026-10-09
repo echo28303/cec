@@ -23,6 +23,27 @@ use orchard::{
 use zeroize::Zeroizing;
 
 const SELECTION_ROWS: usize = 128;
+#[cfg(test)]
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub(crate) struct ScanFvkProbe {
+    pub calls: u64,
+    pub note_turns: u64,
+    pub metadata_seed_ns: u64,
+    pub zip32_ns: u64,
+    pub fvk_ns: u64,
+    pub used_metadata_seed_ns: u64,
+    pub used_zip32_ns: u64,
+    pub used_fvk_ns: u64,
+}
+#[cfg(test)]
+std::thread_local! {
+    static SCAN_FVK_PROBE: std::cell::Cell<ScanFvkProbe> = std::cell::Cell::new(ScanFvkProbe::default());
+    static SPENDING_KEY_PROBE: std::cell::Cell<(u64,u64)> = const { std::cell::Cell::new((0,0)) };
+}
+#[cfg(test)]
+pub(crate) fn take_scan_fvk_probe() -> ScanFvkProbe {
+    SCAN_FVK_PROBE.with(|v| v.replace(ScanFvkProbe::default()))
+}
 
 pub(crate) struct ReceivedSpendability {
     pub included: bool,
@@ -157,6 +178,14 @@ pub(crate) struct RuntimeReplayScan {
     completed: Option<cec_abci::incremental::CompletedReplay>,
     next: u64,
     pending: Option<ScanPayment>,
+    fvk: FullViewingKey,
+    scan_owner: Id,
+}
+#[cfg(test)]
+impl RuntimeReplayScan {
+    pub(crate) fn test_scan_cursor(&self) -> (u64, bool) {
+        (self.next, self.pending.is_some())
+    }
 }
 pub(crate) struct WalletV2 {
     pub(crate) store: WalletStore,
@@ -346,8 +375,8 @@ impl WalletV2 {
                 if resumed_scan_count > completed.payment_count() {
                     return Err(WalletError::History);
                 }
+                let fvk = wallet.scan_viewing_key()?;
                 wallet.store.begin_legacy_scan()?;
-                let fvk = FullViewingKey::from(&wallet.spending_key()?);
                 Ok((wallet, fvk, resumed_scan_count))
             })?;
         measure_wallet(trace, Stage::GenesisNoteDiscovery, || {
@@ -388,7 +417,14 @@ impl WalletV2 {
             }
             Ok(())
         })?;
+        let scan_owner = wallet
+            .store
+            .joint_head()?
+            .wallet_identity()
+            .map_err(history)?;
         let mut scan = RuntimeReplayScan {
+            fvk,
+            scan_owner,
             completed: Some(completed),
             next: resumed_scan_count,
             pending: None,
@@ -405,8 +441,8 @@ impl WalletV2 {
                 .ok_or(WalletError::Artifact)?;
             for nf in &operation.inputs {
                 let data = wallet.store.scan_note(nf)?.ok_or(WalletError::Note)?;
-                let note = reconstruct(&data, &fvk)?;
-                if note.nullifier(&fvk).to_bytes() != *nf
+                let note = reconstruct(&data, &scan.fvk)?;
+                if note.nullifier(&scan.fvk).to_bytes() != *nf
                     || completed
                         .commitment(data.position.ok_or(WalletError::Note)?)
                         .map_err(history)?
@@ -417,7 +453,7 @@ impl WalletV2 {
             }
             for nf in &record.candidate_scope {
                 if let Some(data) = wallet.store.scan_note(nf)? {
-                    if reconstruct(&data, &fvk)?.value().inner() > 0
+                    if reconstruct(&data, &scan.fvk)?.value().inner() > 0
                         && !operation.inputs.contains(nf)
                     {
                         return Err(WalletError::Note);
@@ -1675,9 +1711,17 @@ impl WalletV2 {
         {
             return Err(WalletError::JournalRollback);
         }
+        let scan_owner = self
+            .store
+            .joint_head()?
+            .wallet_identity()
+            .map_err(history)?;
+        let fvk = self.scan_viewing_key()?;
         self.store.begin_coherent_update()?;
         self.selection.clear();
         Ok(RuntimeReplayScan {
+            fvk,
+            scan_owner,
             completed: Some(completed),
             next,
             pending: None,
@@ -1693,7 +1737,18 @@ impl WalletV2 {
             return Err(WalletError::Limit);
         }
         let completed = scan.completed.as_mut().ok_or(WalletError::Artifact)?;
-        let fvk = FullViewingKey::from(&self.spending_key()?);
+        // Preserve current/protected-store validation on every bounded turn.
+        self.store.metadata()?;
+        if self
+            .store
+            .joint_head()?
+            .wallet_identity()
+            .map_err(history)?
+            != scan.scan_owner
+        {
+            return Err(WalletError::History);
+        }
+        let fvk = &scan.fvk;
         let context = completed_context(completed);
         let mut budget = limit;
         while budget > 0 && scan.next < completed.payment_count() {
@@ -1705,7 +1760,7 @@ impl WalletV2 {
                 {
                     return Err(WalletError::History);
                 }
-                let notes = payment_notes(&payment, &fvk, Some(row.first_position))?;
+                let notes = payment_notes(&payment, fvk, Some(row.first_position))?;
                 let mut spent = Vec::with_capacity(6);
                 for nf in payment.nullifiers() {
                     if completed.spend(nf).map_err(history)?.is_some() {
@@ -2677,9 +2732,49 @@ impl WalletV2 {
     ) -> Result<crate::wallet_store::HistoryPage> {
         self.store.history(kind, cursor, limit)
     }
+    // Call-local seed and spending key are dropped before the scan is returned.
+    // FVK is scan-local only and deliberately has no serialization/debug path.
+    fn scan_viewing_key(&mut self) -> Result<FullViewingKey> {
+        let sk = self.spending_key()?;
+        #[cfg(test)]
+        let (metadata_ns, zip32_ns) = SPENDING_KEY_PROBE.with(|v| v.get());
+        #[cfg(test)]
+        let started = std::time::Instant::now();
+        let fvk = FullViewingKey::from(&sk);
+        #[cfg(test)]
+        SCAN_FVK_PROBE.with(|v| {
+            let mut p = v.get();
+            p.calls += 1;
+            p.metadata_seed_ns += metadata_ns;
+            p.zip32_ns += zip32_ns;
+            p.fvk_ns += started.elapsed().as_nanos() as u64;
+            v.set(p);
+        });
+        Ok(fvk)
+    }
     fn spending_key(&mut self) -> Result<SpendingKey> {
-        SpendingKey::from_zip32_seed(self.store.seed_copy()?.as_ref(), 1, zip32::AccountId::ZERO)
+        #[cfg(not(test))]
+        {
+            SpendingKey::from_zip32_seed(
+                self.store.seed_copy()?.as_ref(),
+                1,
+                zip32::AccountId::ZERO,
+            )
             .map_err(|_| WalletError::Artifact)
+        }
+        #[cfg(test)]
+        {
+            let started = std::time::Instant::now();
+            let seed = self.store.seed_copy()?;
+            let metadata_ns = started.elapsed().as_nanos() as u64;
+            let started = std::time::Instant::now();
+            let sk = SpendingKey::from_zip32_seed(seed.as_ref(), 1, zip32::AccountId::ZERO)
+                .map_err(|_| WalletError::Artifact);
+            let zip32_ns = started.elapsed().as_nanos() as u64;
+            drop(seed);
+            SPENDING_KEY_PROBE.with(|v| v.set((metadata_ns, zip32_ns)));
+            sk
+        }
     }
     fn check_view(&mut self, view: &mut VerifiedIncremental) -> Result<PaymentContext> {
         let context = self.check_observer(view)?;

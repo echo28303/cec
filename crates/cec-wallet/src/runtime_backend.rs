@@ -703,6 +703,10 @@ pub(crate) struct JobClock {
     origin: Instant,
     started: AtomicU64,
     finished: AtomicU64,
+    #[cfg(test)]
+    sync_download_ns: AtomicU64,
+    #[cfg(test)]
+    sync_replay_ns: AtomicU64,
 }
 impl JobClock {
     fn new(origin: Instant) -> Self {
@@ -710,6 +714,10 @@ impl JobClock {
             origin,
             started: AtomicU64::new(0),
             finished: AtomicU64::new(0),
+            #[cfg(test)]
+            sync_download_ns: AtomicU64::new(0),
+            #[cfg(test)]
+            sync_replay_ns: AtomicU64::new(0),
         }
     }
     fn offset(&self) -> u64 {
@@ -2351,6 +2359,8 @@ impl Backend for RuntimeBackend {
                 let deadline = Instant::now()
                     .checked_add(config.job_timeout)
                     .ok_or(WorkerError::Failed)?;
+                #[cfg(test)]
+                let download_started = Instant::now();
                 let downloaded = match runtime_history::download_suffix(
                     &HistoryConfig {
                         address,
@@ -2370,6 +2380,11 @@ impl Backend for RuntimeBackend {
                         });
                     }
                 };
+                #[cfg(test)]
+                clock.sync_download_ns.store(
+                    download_started.elapsed().as_nanos() as u64,
+                    Ordering::Release,
+                );
                 let target = downloaded.target_height;
                 let hint = downloaded.observed_tip;
                 let history_work = downloaded.work;
@@ -2386,6 +2401,8 @@ impl Backend for RuntimeBackend {
                         native_work_unknown: false,
                     });
                 }
+                #[cfg(test)]
+                let replay_started = Instant::now();
                 let complete = start.replay_with_cancel(
                     &config.genesis,
                     &config.public_pages,
@@ -2395,6 +2412,11 @@ impl Backend for RuntimeBackend {
                     target,
                     cancel,
                     deadline,
+                );
+                #[cfg(test)]
+                clock.sync_replay_ns.store(
+                    replay_started.elapsed().as_nanos() as u64,
+                    Ordering::Release,
                 );
                 drop(downloaded); // retain the actual cache lease through verifier EOF/exit
                 match complete {
