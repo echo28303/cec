@@ -51,7 +51,9 @@ class DevelopmentResourceSettings(unittest.TestCase):
                  mock.patch.object(DEV, "python_for", return_value=Path(sys.executable)), \
                  mock.patch("cec_resource_policy.detect_cpu_limits", return_value=cpu), \
                  mock.patch.dict(os.environ, {"CARGO_BUILD_JOBS": "8", "RAYON_NUM_THREADS": "2"}):
-                for ceiling, workers in ((8, 1), (32, 4)):
+                # Both raising and lowering the file must replace settings from
+                # the previous launch, including a stale larger environment.
+                for ceiling, workers in ((8, 1), (32, 4), (30, 4)):
                     config.write_text(json.dumps(dict(schema_version=1,
                         max_cpu_threads=ceiling, cargo_jobs=ceiling,
                         initializer_proof_threads=ceiling, llwr_preparation_cpu_threads=ceiling,
@@ -69,6 +71,7 @@ class DevelopmentResourceSettings(unittest.TestCase):
                     receipt = json.loads((args.output / "RESULT.json").read_text())
                     self.assertEqual(receipt["settings"]["cargo_jobs"], ceiling)
                     self.assertEqual(receipt["resource_policy"]["configured"]["max_cpu_threads"], ceiling)
+                    os.environ["CARGO_BUILD_JOBS"] = str(ceiling)
 
     def test_nested_budget_refuses_individually_valid_oversubscription(self):
         with self.assertRaisesRegex(DEV.Refused, "NESTED_THREAD_BUDGET"):
