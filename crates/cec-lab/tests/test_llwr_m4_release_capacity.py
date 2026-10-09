@@ -96,6 +96,50 @@ class ReleaseCapacityTests(unittest.TestCase):
         low=prospective(29)
         with self.assertRaises(C.Refused): C.select_release_profile("issuer13-capacity64-v3",low["resource_policy"])
 
+    def test_actual_preparation_receipt_validation_all_cells_v3_and_legacy_profiles(self):
+        # The actual generator creates every cell/request; this publishes its
+        # normal marker/receipt DATA and calls the maintained prepared validator.
+        # No wallet API, keys, runtime driver or native network is used.
+        for workers,version,available in ((13,3,30),(12,2,32),(14,2,32)):
+            with self.subTest(workers=workers,version=version), tempfile.TemporaryDirectory(prefix="llwr-prepared-roundtrip-") as directory:
+                root=Path(directory);root.chmod(0o700)
+                value=prospective(available,12 if version==3 else workers)
+                value["m4_release_profile"]=C.release_profile(workers,version)
+                value.update(C.shape(value))
+                run=SimpleNamespace(path=root/"run",manifest={"run_id":"1"*32},manifest_hash="2"*64)
+                output=run.path/"evidence/llwr-runtime-healthy";output.mkdir(parents=True,mode=0o700)
+                value["output_directory"]=str(output)
+                plan=root/"plan.json";C.atomic(plan,value)
+                C.atomic(output/"preparation-once.json",dict(schema="cec-llwr-b1-preparation-once-v1",status="ATTEMPTED_NO_AUTORETRY",
+                    plan_sha256=C.digest(plan),manifest_sha256=run.manifest_hash))
+                pins=C.prepare_all(value,run,output,lambda _:"public-prepared-fixture-address")
+                receipt=dict(schema="cec-llwr-b1-prepared-v1",status="PREPARED",plan_sha256=C.digest(plan),manifest_sha256=run.manifest_hash,
+                    files_sha256=pins,address_commands_sha256=hashlib.sha256(C.encoded([])).hexdigest(),all_prepared_before_runtime_open=True)
+                C.atomic(output/"prepared.json",receipt)
+                self.assertEqual(C.validate_prepared(value,plan,run),receipt)
+                self.assertEqual(sum(len(C.read(output/cell["id"]/"plans/reference-plan.json")["actions"]) for cell in C.cells(value)),1203)
+                for cell in C.cells(value):
+                    path=output/cell["id"]/"plans/reference-plan.json"
+                    original=C.read(path)
+                    if cell["cell"] not in ("READINESS",C.CAPACITY_CELL,"M4"):
+                        continue
+                    measured=next(index for index,a in enumerate(original["actions"]) if a["sample"]=="measured")
+                    mutations=[(lambda v:v.update(schema="cec-wallet-end-to-end-plan-v4" if v["schema"].endswith("v5") else "cec-wallet-end-to-end-plan-v5"),"FRESH_EXACT_REFERENCE_PLAN"),
+                        (lambda v:v.update(max_polls_per_action=v["max_polls_per_action"]-1),"REFERENCE_RESOURCE_BUDGET_CHANGED"),
+                        (lambda v:v["actions"][measured].update(deadline_seconds=v["actions"][measured]["deadline_seconds"]-1),"PREPARED_ACTION_BINDING")]
+                    for mutate,error in mutations:
+                        changed=copy.deepcopy(original);mutate(changed)
+                        C.atomic(path,changed,replace=True)
+                        # Re-pin fixture DATA so refusal must come from the
+                        # semantic contract, rather than a stale checksum.
+                        receipt["files_sha256"][str(path.relative_to(output))]=C.digest(path)
+                        C.atomic(output/"prepared.json",receipt,replace=True)
+                        with self.assertRaisesRegex(C.Refused,error):C.validate_prepared(value,plan,run)
+                        C.atomic(path,original,replace=True)
+                        receipt["files_sha256"][str(path.relative_to(output))]=C.digest(path)
+                        C.atomic(output/"prepared.json",receipt,replace=True)
+                self.assertEqual(C.validate_prepared(value,plan,run),receipt)
+
     def test_v3_forecast_uses_full_population_maxima_and_fixed_cutoffs(self):
         old=C.release_feasibility(5_207_485_749,19_029_609_931)
         self.assertFalse(old["fits"])

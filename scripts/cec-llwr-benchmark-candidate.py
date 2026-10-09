@@ -677,7 +677,8 @@ def validate_prepared(value, plan_path, run):
     for cell in cells(value):
         plans = output / cell["id"] / "plans"
         reference = read(plans / "reference-plan.json")
-        need(reference["schema"] == value["driver_schemas"]["reference"]
+        expected_schema = "cec-wallet-end-to-end-plan-v5" if cell.get("release_profile") == RELEASE_PROFILE_V3 else value["driver_schemas"]["reference"]
+        need(reference["schema"] == expected_schema
              and reference["run_directory"] == str(run.path) and reference["run_id"] == run.manifest["run_id"]
              and reference["run_manifest_sha256"] == run.manifest_hash
              and reference["output_directory"] == str(plans / "trace") and not (plans / "trace").exists(), "FRESH_EXACT_REFERENCE_PLAN")
