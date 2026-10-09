@@ -38,6 +38,8 @@ ROLE = "llwr_runtime_benchmark"
 M4_RESOURCES = "cec-llwr-m4-preparation-resources-v1"
 RELEASE_PROFILE = "CEC-LLWR-M4-ISSUER12-CAPACITY64-V1"
 RELEASE_SCHEMA = "cec-llwr-runtime-bulk-plan-v1"
+RELEASE_PROFILE14 = "CEC-LLWR-M4-ISSUER14-CAPACITY64-V2"
+RELEASE_SCHEMA14 = "cec-llwr-runtime-bulk-plan-v2"
 CAPACITY_CELL = "M4_CAPACITY"
 CAPACITY_PHASE_SECONDS = 2836
 DRIVER = "crates/cec-wallet/examples/llwr_runtime_benchmark.rs"
@@ -206,21 +208,38 @@ def expected_manifest_resources(value):
     return resources
 
 
-def release_profile():
-    return dict(schema=RELEASE_PROFILE, issuer_workers=12, prepared_controls=64,
+def release_profile(workers=12):
+    need(type(workers) is int and workers in (12,14), "M4_RELEASE_PROFILE_BINDING")
+    return dict(schema=RELEASE_PROFILE if workers == 12 else RELEASE_PROFILE14, issuer_workers=workers, prepared_controls=64,
         control_warmups=1, arrival_interval_ms=250, offered_interval_ms=16000,
         preparation_seconds=1800, action_seconds=300, drain_seconds=600,
         phase_seconds=CAPACITY_PHASE_SECONDS, maximum_queue_wait_ns=250000000,
         maximum_mean_cycle_ns=2500000000, recipient_cpu_threads=2,
-        sender_network_cpu_threads=2, reserved_cpu_threads=2, release_lane_cpu_threads=28)
+        sender_network_cpu_threads=2, reserved_cpu_threads=2, release_lane_cpu_threads=2*workers+4)
+
+
+def select_release_profile(requested, policy):
+    # Selection happens once at NEW declaration. Stored shapes never use auto.
+    if requested in (True, "auto"):
+        workers = 14 if policy["effective_cpu_threads"] >= 32 else 12
+    else:
+        need(requested in ("issuer12-capacity64", "issuer14-capacity64"), "M4_RELEASE_PROFILE_BINDING")
+        workers = 12 if requested == "issuer12-capacity64" else 14
+    result = release_profile(workers)
+    need(policy["effective_cpu_threads"] >= result["release_lane_cpu_threads"], "M4_RELEASE_CPU_BUDGET")
+    return result
+
+
+def release_schema(selected):
+    return RELEASE_SCHEMA if selected["issuer_workers"] == 12 else RELEASE_SCHEMA14
 
 
 def declared_release_profile(value):
     selected = value.get("m4_release_profile") if isinstance(value, dict) else None
     if selected is not None:
-        need(healthy_profile(value) and type(selected) is dict and encoded(selected) == encoded(release_profile()), "M4_RELEASE_PROFILE_BINDING")
+        need(healthy_profile(value) and type(selected) is dict and encoded(selected) == encoded(release_profile(selected.get("issuer_workers"))), "M4_RELEASE_PROFILE_BINDING")
         policy = declared_resource_policy(value)
-        need(policy is not None and policy["effective_cpu_threads"] >= 28,
+        need(policy is not None and policy["effective_cpu_threads"] >= selected["release_lane_cpu_threads"],
              "M4_RELEASE_CPU_BUDGET")
     return selected
 
@@ -238,13 +257,15 @@ def cells(value=None):
     resources = declared_m4_resources(value)
     if resources is not None:
         selected[-1] = dict(selected[-1], preparation_resources=resources)
-    if declared_release_profile(value) is not None:
+    release = declared_release_profile(value)
+    if release is not None:
         control = dict(id=CAPACITY_CELL, cell=CAPACITY_CELL, role="nsr_concurrent", kind="consensus_only",
             actions=[b.action("m4-cap-warm-s", "m4-cap-warm-r", sample="warmup")]
                 + [b.action(f"m4-cap-s{i:04}", "m4-cap-r") for i in range(64)],
             arrival_interval_ms=250, offered_interval_ms=16000, mode="genuine_prepared_control",
-            runtime_retained=False, preparation_resources=resources, issuer_workers=12)
-        selected[-1] = dict(selected[-1], issuer_workers=12)
+            runtime_retained=False, preparation_resources=resources, issuer_workers=release["issuer_workers"],
+            release_profile=release["schema"])
+        selected[-1] = dict(selected[-1], issuer_workers=release["issuer_workers"], release_profile=release["schema"])
         selected.insert(len(selected)-1, control)
     return selected
 
@@ -261,8 +282,9 @@ def concurrent_plan(cell, reference_path, value=None):
             plan.update(preparation_workers=resources["preparation_workers"], preparation_resources=resources)
     if healthy_profile(value) and cell["cell"] == "M3":
         plan["measurement_profile"] = HEALTHY_PROFILE
-    if declared_release_profile(value) is not None and cell["cell"] in ("M4", CAPACITY_CELL):
-        plan.update(schema=RELEASE_SCHEMA, release_profile=RELEASE_PROFILE, issuer_workers=12)
+    release = declared_release_profile(value)
+    if release is not None and cell["cell"] in ("M4", CAPACITY_CELL):
+        plan.update(schema=release_schema(release), release_profile=release["schema"], issuer_workers=release["issuer_workers"])
         if cell["cell"] == "M4":
             output = reference_path.parents[2]
             control = output / CAPACITY_CELL / "plans"
@@ -381,16 +403,16 @@ def shape(profile=None):
     if policy is not None:
         result.update(resource_policy=policy, initializer_proof_threads=profile["initializer_proof_threads"])
     if release:
-        result["workers"]["m4_release_issuer"] = 12
-        result["driver_schemas"]["release_bulk"] = RELEASE_SCHEMA
+        result["workers"]["m4_release_issuer"] = release["issuer_workers"]
+        result["driver_schemas"]["release_bulk"] = release_schema(release)
         need(len(network["wallets"]) == 1216 and sum(len(w["allocations_atomic"]) for w in network["wallets"]) == 1189,
              "RELEASE_CONTROL_GENESIS_POPULATION")
         native = 9 * sum(network["local"][key] for key in
                          ("verification_workers", "node_proof_threads", "collector_workers", "engine_workers"))
-        need(native + 28 <= network["local"]["aggregate_worker_budget"], "RELEASE_NATIVE_COEXECUTION_BUDGET")
+        need(native + release["release_lane_cpu_threads"] <= network["local"]["aggregate_worker_budget"], "RELEASE_NATIVE_COEXECUTION_BUDGET")
         result.update(m4_release_profile=release, release_control_actions=65,
-            release_resource_scope=dict(release_lane_cpu_threads=28, native_planned_cpu_opportunities=native,
-                combined_planned_cpu_opportunities=native+28,
+            release_resource_scope=dict(release_lane_cpu_threads=release["release_lane_cpu_threads"], native_planned_cpu_opportunities=native,
+                combined_planned_cpu_opportunities=native+release["release_lane_cpu_threads"],
                 limitation="Planned opportunities, not measured CPU or an OS thread cap; idle proof pools, actor/helper/observer threads and OS overhead remain."))
         result["deadlines"].update(capacity_preparation_seconds=1800, capacity_phase_seconds=CAPACITY_PHASE_SECONDS)
     return result
@@ -423,7 +445,7 @@ def declaration(args):
         prospective.update(resource_policy=policy, initializer_proof_threads=initializer,
                            m4_preparation_resources=m4_resources(ceiling, policy["effective_cpu_threads"]))
         if requested_release:
-            prospective["m4_release_profile"] = release_profile()
+            prospective["m4_release_profile"] = select_release_profile(requested_release, policy)
     value = dict(schema=SCHEMA, goal="CEC-LLWR-v1.0", phase="G5", arm="B1", status="NOT_RUN",
                  attempt_id=args.attempt_id, run_directory=str(run), output_directory=str(output),
                  socket_root=str(ipc), runtime_build=args.runtime_build, auxiliary_build=args.auxiliary_build,
@@ -511,7 +533,7 @@ def preflight(args, initialized=False, prepared=False, inner=False):
     resources = declared_m4_resources(value)
     release = declared_release_profile(value)
     if release:
-        need(effective_cpu_count() >= 28, "M4_RELEASE_CPU_BUDGET_UNAVAILABLE")
+        need(effective_cpu_count() >= release["release_lane_cpu_threads"], "M4_RELEASE_CPU_BUDGET_UNAVAILABLE")
     if resources is not None and not initialized:
         need(effective_cpu_count() >= max(resources["cpu_budget"], value["initializer_proof_threads"]),
              "RESOURCE_CPU_BUDGET_UNAVAILABLE")
@@ -742,8 +764,10 @@ def validate_trace(cell, trace, reference_sha, concurrent_sha, manifest_sha, exe
             need(bind["m4_preparation_shared_rayon_pool_width"] == preparation_workers, "ACTUAL_M4_SHARED_POOL")
             if resources is not None:
                 need(bind.get("m4_preparation_resources") == resources, "ACTUAL_M4_RESOURCE_BINDING")
-        if cell.get("issuer_workers") == 12:
-            need(bind.get("release_profile") == RELEASE_PROFILE, "ACTUAL_M4_RELEASE_PROFILE")
+        if cell.get("release_profile") is not None:
+            need(bind.get("release_profile") == cell["release_profile"], "ACTUAL_M4_RELEASE_PROFILE")
+            if cell["release_profile"] == RELEASE_PROFILE14:
+                need(bind.get("release_lane_cpu_opportunities") == 32, "ACTUAL_M4_RELEASE_CPU_BINDING")
     rows = trace["observations"]
     need(type(rows) is list and len(rows) == len(cell["actions"]), "TRACE_COMPLETE_DENOMINATOR")
     expected = sum(a["sample"] == "measured" for a in cell["actions"])
@@ -1851,8 +1875,9 @@ def main():
     item.add_argument("--initializer-proof-threads",type=int,help="Lower new healthy initializer width within the policy ceiling")
     item.add_argument("--m4-preparation-cpu-threads",type=int,
         help="Lower new healthy M4 CPU planning budget within the policy ceiling; legacy plans retain four workers")
-    item.add_argument("--m4-release-profile",action="store_true",
-        help="Explicit prospective M4 issuer12 profile with separately funded64 prepared controls and one control warmup")
+    item.add_argument("--m4-release-profile",nargs="?",const="auto",
+        choices=("auto","issuer12-capacity64","issuer14-capacity64"),
+        help="Opt into64 prepared controls+warmup; auto selects14 issuers at32 CPUs or12 at28; stored profiles stay exact")
     item.add_argument("--authorization-grant",type=Path)
     item.add_argument("--allowance-reference",type=Path)
     for command in ("preflight","prepare","execute","_inner"):

@@ -6,7 +6,9 @@ import importlib.util
 import json
 import os
 import subprocess
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
+import io
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -19,7 +21,7 @@ C = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(C)
 
 
-def prospective(available=32):
+def prospective(available=32, workers=12):
     configured = dict(C.rp.BUILTIN, max_cpu_threads=32, cargo_jobs=32,
                       initializer_proof_threads=32, llwr_preparation_cpu_threads=32)
     effective = min(available, 32)
@@ -30,7 +32,7 @@ def prospective(available=32):
         effective_cpu_threads=effective, ceilings={key:min(configured[key],effective) for key in C.rp.THREAD_KEYS})
     return dict(measurement_profile=C.HEALTHY_PROFILE, resource_policy=policy,
         initializer_proof_threads=effective, m4_preparation_resources=C.m4_resources(effective,effective),
-        m4_release_profile=C.release_profile())
+        m4_release_profile=C.release_profile(workers))
 
 
 def control_trace(cell=None, reference="1"*64, concurrent="2"*64, manifest="3"*64, adapter="4"*64):
@@ -59,7 +61,8 @@ def control_trace(cell=None, reference="1"*64, concurrent="2"*64, manifest="3"*6
         m4_preparation_workers=resources["preparation_workers"] if resources else 4,
         m4_preparation_shared_rayon_pool_width=resources["shared_proof_threads"] if resources else 4,
         m4_preparation_resources=resources, arrival_interval_ms=cell.get("arrival_interval_ms"),
-        offered_interval_ms=cell.get("offered_interval_ms"), release_profile=C.RELEASE_PROFILE if workers==12 else None)
+        offered_interval_ms=cell.get("offered_interval_ms"), release_profile=cell.get("release_profile"),
+        release_lane_cpu_opportunities=2*workers+4 if cell.get("release_profile") else None)
     trace = dict(schema="cec-llwr-runtime-healthy-trace-v1", arm="B1", cell=cell["cell"], status="PASS",
         run_error=None, binding=binding, observations=rows,
         measured_denominator=sum(row["sample"]=="measured" for row in rows),
@@ -71,6 +74,58 @@ def control_trace(cell=None, reference="1"*64, concurrent="2"*64, manifest="3"*6
 
 
 class ReleaseCapacityTests(unittest.TestCase):
+    def test_actual_cli_resolves_new_auto_profile_once_and_preserves_explicit12(self):
+        for available, flag, expected in [(32, [], 14), (28, [], 12), (32, ["issuer12-capacity64"], 12)]:
+            with tempfile.TemporaryDirectory(prefix="r14-") as directory:
+                root=Path(directory);root.chmod(0o700);local=root/".local";local.mkdir(mode=0o700)
+                fixture=root/"crates/cec-lab/examples/llwr_descriptor_preflight.rs"
+                fixture.parent.mkdir(parents=True);fixture.write_bytes((ROOT/"crates/cec-lab/examples/llwr_descriptor_preflight.rs").read_bytes())
+                authorization=local/"authorization.json";C.atomic(authorization,{"scope":"METADATA_COMPONENT_ONLY"})
+                allowance=local/"allowance.json";C.atomic(allowance,{"scope":"METADATA_COMPONENT_ONLY"})
+                policy=local/"policy.json";C.atomic(policy,prospective()["resource_policy"]["configured"])
+                out=local/"plan.json";run=local/"run"
+                argv=["candidate","plan","--run-dir",str(run),"--output-dir",str(run/"evidence/llwr-runtime-healthy"),
+                    "--socket-root",str(local/"s"),"--output-plan",str(out),"--attempt-id","B1-N9-09",
+                    "--runtime-build","1"*64,"--auxiliary-build","2"*64,"--measurement-profile",C.HEALTHY_PROFILE,
+                    "--resource-config",str(policy),"--authorization-grant",str(authorization),"--allowance-reference",str(allowance),
+                    "--m4-release-profile"]+flag
+                common=Path(subprocess.check_output(["git","rev-parse","--git-common-dir"],cwd=ROOT,text=True).strip())
+                common=(ROOT/common).resolve() if not common.is_absolute() else common.resolve()
+                pack=common.parent.parent/"CEC-Long-Lived-Wallet-Runtime-v1.0"
+                with patch.object(C.b,"PACK",pack), patch.object(C,"ROOT",root), patch.object(C,"source_binding",return_value={"scope":"METADATA_ONLY"}), \
+                        patch.object(C.rp,"detect_cpu_limits",return_value=prospective(available)["resource_policy"]["cpu_detection"]), \
+                        patch.object(sys,"argv",argv), redirect_stdout(io.StringIO()):
+                    self.assertEqual(C.main(),0)
+                value=C.read(out)
+                self.assertEqual(value["m4_release_profile"],C.release_profile(expected))
+                self.assertEqual(value["workers"]["m4_release_issuer"],expected)
+                self.assertEqual(value["release_resource_scope"]["release_lane_cpu_threads"],2*expected+4)
+                self.assertFalse(run.exists())
+                with patch.object(C.rp,"load_policy",side_effect=AssertionError("STORED_PROFILE_MUST_NOT_REROLL")):
+                    self.assertEqual(C.shape(value)["m4_release_profile"]["issuer_workers"],expected)
+
+    def test_new14_exact_cpu_schema_and_trace_bindings_keep_old12(self):
+        value=prospective(workers=14);declared=C.shape(value)
+        self.assertEqual((declared["expected_full_effects"],declared["funded_atomic"],len(declared["network_plan"]["wallets"])),(1203,120089,1216))
+        self.assertEqual((declared["workers"]["m4_release_issuer"],declared["release_resource_scope"]["release_lane_cpu_threads"]),(14,32))
+        for available in (28,31):
+            with self.assertRaises(C.Refused): C.shape(prospective(available,14))
+        self.assertEqual(C.declared_release_profile(prospective(28,12))["issuer_workers"],12)
+        for cell in C.cells(value)[-2:]:
+            concurrent=C.concurrent_plan(cell,Path("/public/episode")/cell["id"]/"plans/reference-plan.json",value)
+            self.assertEqual((concurrent["schema"],concurrent["release_profile"],concurrent["issuer_workers"]),(C.RELEASE_SCHEMA14,C.RELEASE_PROFILE14,14))
+            trace=control_trace(cell)
+            C.validate_trace(cell,trace,"1"*64,"2"*64,"3"*64,"4"*64)
+            trace["binding"]["release_lane_cpu_opportunities"]=28
+            with self.assertRaises(C.Refused): C.validate_trace(cell,trace,"1"*64,"2"*64,"3"*64,"4"*64)
+            trace["binding"]["release_lane_cpu_opportunities"]=32
+            trace["binding"]["release_profile"]=C.RELEASE_PROFILE
+            with self.assertRaises(C.Refused): C.validate_trace(cell,trace,"1"*64,"2"*64,"3"*64,"4"*64)
+        schema=C.read(ROOT/"crates/cec-wallet/examples/llwr_runtime_bulk_plan-v2.schema.json")
+        self.assertEqual(schema["properties"]["issuer_workers"]["const"],14)
+        self.assertEqual(schema["properties"]["preparation_resources"]["properties"]["effective_cpu_count"]["minimum"],32)
+        self.assertEqual(C.compiled_inventory()["crates/cec-wallet/examples/llwr_runtime_bulk_plan-v2.schema.json"],C.digest(ROOT/"crates/cec-wallet/examples/llwr_runtime_bulk_plan-v2.schema.json"))
+
     def test_opt_in_population_funding_and_distinct_controls_are_derived(self):
         value = prospective()
         with patch.object(C.rp,"load_policy",side_effect=AssertionError("NO_CONFIG_REREAD")):
@@ -132,7 +187,12 @@ class ReleaseCapacityTests(unittest.TestCase):
         if not actor:
             self.skipTest("Actual actor not supplied; release schema qualification NOT_RUN")
         before = C.digest(actor)
-        value = prospective()
+        self._actual_actor_release_profile(actor,12)
+        self._actual_actor_release_profile(actor,14)
+        self.assertEqual(C.digest(actor), before)
+
+    def _actual_actor_release_profile(self, actor, workers):
+        value = prospective(workers=workers)
         with tempfile.TemporaryDirectory(prefix="llwr-public-release-actor-") as directory:
             root = Path(directory)
             root.chmod(0o700)
@@ -151,7 +211,17 @@ class ReleaseCapacityTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
                 self.assertIn(b"LLWR_RUNTIME_PLAN_INITIALIZER_THREADS=32", result.stdout)
                 self.assertIn(b"LLWR_RUNTIME_HEALTHY_PLAN_VALIDATED_NO_EXECUTION", result.stdout)
-                mutations = [dict(issuer_workers=13)]
+                mutations = [dict(issuer_workers=13),
+                    dict(release_profile=C.RELEASE_PROFILE if workers==14 else C.RELEASE_PROFILE14),
+                    dict(schema=C.RELEASE_SCHEMA if workers==14 else C.RELEASE_SCHEMA14)]
+                low_cpu=C.read(concurrent)
+                resources=low_cpu["preparation_resources"]
+                budget=31 if workers==14 else 27
+                resources.update(effective_cpu_count=budget,cpu_budget=budget,
+                    preparation_workers=(budget-2)//3,shared_proof_threads=(budget-2)//3,
+                    representative_subset=max(8,2*((budget-2)//3)))
+                low_cpu["preparation_workers"]=(budget-2)//3
+                mutations.append(low_cpu)
                 if cell["cell"] == "M4":
                     mutations.append(dict(capacity_gate_trace_file=None))
                 for index, mutation in enumerate(mutations):
@@ -163,7 +233,6 @@ class ReleaseCapacityTests(unittest.TestCase):
                                              capture_output=True, timeout=30)
                     self.assertNotEqual(refused.returncode, 0)
             self.assertFalse((root/"socket").exists())
-        self.assertEqual(C.digest(actor), before)
 
     def test_real_trace_validator_and_capacity_contract_refuse_incomplete_or_slow_data(self):
         cell=C.cells(prospective())[-2];trace=control_trace(cell)

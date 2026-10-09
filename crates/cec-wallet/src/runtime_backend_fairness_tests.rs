@@ -6,8 +6,8 @@ use super::*;
 #[path = "runtime_correctness_tests.rs"]
 pub(super) mod correctness_tests;
 use crate::{
-    cli::Config, indexed_store::IndexedStore, migration_v2::LockedLegacySource,
-    wallet_store::WalletStore, Wallet,
+    Wallet, cli::Config, indexed_store::IndexedStore, migration_v2::LockedLegacySource,
+    wallet_store::WalletStore,
 };
 use cec_abci::{
     incremental,
@@ -236,6 +236,9 @@ impl Fixture {
         }
     }
     fn migrate(&self) -> RuntimeBackend {
+        self.migrate_at_height(0)
+    }
+    fn migrate_at_height(&self, height: u64) -> RuntimeBackend {
         let objects = self.objects();
         let object_files = objects.join("objects");
         let pages = self.pages();
@@ -276,7 +279,7 @@ impl Fixture {
                 &self.config.native_observer,
                 &self.config.engine_genesis_file,
                 &self.config.history_cache,
-                0,
+                height,
                 Arc::new(AtomicBool::new(false)),
                 Instant::now() + Duration::from_secs(300),
             ),
@@ -1434,3 +1437,6 @@ fn run_wrapper(
         "T12_WRAPPER_REQUEST_CHANGED",
     );
 }
+
+#[path = "runtime_scan_replay_tests.rs"]
+mod scan_replay_tests;

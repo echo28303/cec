@@ -42,6 +42,25 @@ const MAX_PLAN: usize = 2 * 1024 * 1024;
 const RELEASE_PROFILE: &str = "CEC-LLWR-M4-ISSUER12-CAPACITY64-V1";
 const RELEASE_SCHEMA: &str = "cec-llwr-runtime-bulk-plan-v1";
 const RELEASE_PLAN_SCHEMA: &str = include_str!("llwr_runtime_bulk_plan-v1.schema.json");
+const RELEASE_PROFILE14: &str = "CEC-LLWR-M4-ISSUER14-CAPACITY64-V2";
+const RELEASE_SCHEMA14: &str = "cec-llwr-runtime-bulk-plan-v2";
+const RELEASE_PLAN_SCHEMA14: &str = include_str!("llwr_runtime_bulk_plan-v2.schema.json");
+fn release_spec(profile: &str) -> Option<(&'static str, usize, usize)> {
+    match profile {
+        RELEASE_PROFILE => Some((RELEASE_SCHEMA, 12, 28)),
+        RELEASE_PROFILE14 => Some((RELEASE_SCHEMA14, 14, 32)),
+        _ => None,
+    }
+}
+fn release_resource_scope(profile: Option<&str>) -> String {
+    let sender_network = profile
+        .and_then(release_spec)
+        .map(|spec| spec.1 * 2)
+        .unwrap_or(24);
+    format!(
+        "{sender_network}_sender_network+2_recipient+2_reserve; native_coexecution72_separate; idle_OS_threads_unbounded_by_this_lane"
+    )
+}
 const MAX_CONFIG: usize = 64 * 1024;
 const ACTION_SECONDS: u64 = 300;
 const PREPARATION_SECONDS: u64 = 7200;
@@ -355,7 +374,7 @@ fn preparation_resource_shape(value: &ConcurrentPlan, cell: &str) -> bool {
         && resources.representative_subset == 8.max(2 * resources.preparation_workers)
 }
 fn release_plan_shape(value: &ConcurrentPlan, cell: &str) -> bool {
-    let _ = RELEASE_PLAN_SCHEMA;
+    let _ = (RELEASE_PLAN_SCHEMA, RELEASE_PLAN_SCHEMA14);
     let paths = [
         &value.capacity_gate_trace_file,
         &value.capacity_reference_plan_file,
@@ -367,14 +386,17 @@ fn release_plan_shape(value: &ConcurrentPlan, cell: &str) -> bool {
             && value.issuer_workers == 2
             && paths.iter().all(|p| p.is_none());
     }
-    value.release_profile.as_deref() == Some(RELEASE_PROFILE)
-        && value.schema == RELEASE_SCHEMA
-        && value.issuer_workers == 12
+    let Some((schema, workers, lane)) = value.release_profile.as_deref().and_then(release_spec)
+    else {
+        return false;
+    };
+    value.schema == schema
+        && value.issuer_workers == workers
         && matches!(cell, "M4" | "M4_CAPACITY")
         && value
             .preparation_resources
             .as_ref()
-            .is_some_and(|resources| resources.effective_cpu_count >= 28)
+            .is_some_and(|resources| resources.effective_cpu_count >= lane)
         && value.preparation_deadline_seconds == (if cell == "M4" { 14400 } else { 1800 })
         && if cell == "M4" {
             paths.iter().all(|p| p.is_some())
@@ -554,7 +576,10 @@ fn verify_capacity_prerequisite(value: &ConcurrentPlan, main: &Plan) -> Result<(
     shape(&control, "M4_CAPACITY")?;
     concurrent_shape(&release, reference_path, &control, "M4_CAPACITY")?;
     need(
-        control.output_directory == controls.join("trace")
+        release.release_profile == value.release_profile
+            && release.schema == value.schema
+            && release.issuer_workers == value.issuer_workers
+            && control.output_directory == controls.join("trace")
             && control.run_directory == main.run_directory
             && control.run_id == main.run_id
             && control.run_manifest_sha256 == main.run_manifest_sha256
@@ -580,14 +605,14 @@ fn verify_capacity_prerequisite(value: &ConcurrentPlan, main: &Plan) -> Result<(
             && trace["cell"] == "M4_CAPACITY"
             && trace["status"] == "PASS"
             && trace["binding"]["cell"] == "M4_CAPACITY"
-            && trace["binding"]["release_profile"] == RELEASE_PROFILE
+            && trace["binding"]["release_profile"].as_str() == value.release_profile.as_deref()
             && trace["binding"]["reference_plan_sha256"] == hash(&reference_raw)
             && trace["binding"]["concurrent_plan_sha256"] == hash(&concurrent_raw)
             && trace["binding"]["manifest_sha256"] == main.run_manifest_sha256
             && trace["binding"]["adapter_sha256"] == adapter
             && trace["binding"]["action_seconds"] == ACTION_SECONDS
             && trace["binding"]["drain_seconds"] == DRAIN_SECONDS
-            && trace["binding"]["active_sender_limit"] == 12
+            && trace["binding"]["active_sender_limit"] == value.issuer_workers
             && trace["binding"]["arrival_interval_ms"] == 250
             && trace["binding"]["offered_interval_ms"] == 16000,
         "M4_CAPACITY_TRACE_BINDING",
@@ -2764,7 +2789,9 @@ fn run() -> Result<bool> {
                 std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(0)
-                    >= 28,
+                    >= release_spec(value.release_profile.as_deref().unwrap())
+                        .unwrap()
+                        .2,
                 "M4_RELEASE_CPU_BUDGET_UNAVAILABLE",
             )?;
             if cell == "M4" && !validate_only {
@@ -2971,8 +2998,8 @@ fn run() -> Result<bool> {
         "arrival_interval_ms":concurrent.as_ref().map(|v|v.arrival_interval_ms),
         "measurement_profile":concurrent.as_ref().and_then(|v|v.measurement_profile.as_deref()),
         "release_profile":concurrent.as_ref().and_then(|v|v.release_profile.as_deref()),
-        "release_lane_cpu_opportunities":concurrent.as_ref().and_then(|v|v.release_profile.as_ref()).map(|_|28),
-        "release_resource_scope":"24_sender_network+2_recipient+2_reserve; native_coexecution72_separate; idle_OS_threads_unbounded_by_this_lane",
+        "release_lane_cpu_opportunities":concurrent.as_ref().and_then(|v|v.release_profile.as_deref()).and_then(release_spec).map(|spec|spec.2),
+        "release_resource_scope":release_resource_scope(concurrent.as_ref().and_then(|v|v.release_profile.as_deref())),
         "offered_interval_ms":concurrent.as_ref().map(|v|v.offered_interval_ms),
         "status_poll_interval_ms":plan.poll_interval_ms,"recipient_poll_interval_ms":plan.poll_interval_ms,
         "max_polls_per_action_per_role":plan.max_polls_per_action,
@@ -3859,6 +3886,53 @@ mod plan_tests {
         assert_eq!(schema["$id"], RELEASE_SCHEMA);
         assert_eq!(schema["properties"]["issuer_workers"]["const"], 12);
     }
+    #[test]
+    fn issuer14_release_shape_is_versioned_exact_and_requires32_cpu_lane() {
+        assert_eq!(
+            release_resource_scope(Some(RELEASE_PROFILE)),
+            "24_sender_network+2_recipient+2_reserve; native_coexecution72_separate; idle_OS_threads_unbounded_by_this_lane"
+        );
+        assert_eq!(
+            release_resource_scope(Some(RELEASE_PROFILE14)),
+            "28_sender_network+2_recipient+2_reserve; native_coexecution72_separate; idle_OS_threads_unbounded_by_this_lane"
+        );
+        let reference = Path::new("/run/reference.json");
+        let value = plan(vec![]);
+        for cell in ["M4", "M4_CAPACITY"] {
+            let mut row = release_concurrent(cell);
+            row.schema = RELEASE_SCHEMA14.into();
+            row.release_profile = Some(RELEASE_PROFILE14.into());
+            row.issuer_workers = 14;
+            assert!(concurrent_shape(&row, reference, &value, cell).is_ok());
+            for wrong in [12, 13, 15] {
+                row.issuer_workers = wrong;
+                assert!(concurrent_shape(&row, reference, &value, cell).is_err());
+            }
+            row.issuer_workers = 14;
+            row.schema = RELEASE_SCHEMA.into();
+            assert!(concurrent_shape(&row, reference, &value, cell).is_err());
+            row.schema = RELEASE_SCHEMA14.into();
+            let r = row.preparation_resources.as_mut().unwrap();
+            r.effective_cpu_count = 28;
+            r.cpu_budget = 28;
+            r.preparation_workers = 8;
+            r.shared_proof_threads = 8;
+            r.representative_subset = 16;
+            row.preparation_workers = 8;
+            assert!(concurrent_shape(&row, reference, &value, cell).is_err());
+            row.schema = RELEASE_SCHEMA.into();
+            row.release_profile = Some(RELEASE_PROFILE.into());
+            row.issuer_workers = 12;
+            assert!(concurrent_shape(&row, reference, &value, cell).is_ok());
+        }
+        let schema: Value = serde_json::from_str(RELEASE_PLAN_SCHEMA14).unwrap();
+        assert_eq!(schema["$id"], RELEASE_SCHEMA14);
+        assert_eq!(schema["properties"]["issuer_workers"]["const"], 14);
+        assert_eq!(
+            schema["properties"]["preparation_resources"]["properties"]["effective_cpu_count"]["minimum"],
+            32
+        );
+    }
     fn capacity_fixture() -> Value {
         let rows = (0usize..65).map(|index| {
             let start = 10_000_000_000_u64 + index.saturating_sub(1) as u64 * 250_000_000;
@@ -3908,6 +3982,12 @@ mod plan_tests {
     }
     #[test]
     fn public_file_capacity_prerequisite_binds_episode_manifest_paths_adapter_and_presence() {
+        for profile in [RELEASE_PROFILE, RELEASE_PROFILE14] {
+            public_file_capacity_prerequisite_for_profile(profile);
+        }
+    }
+    fn public_file_capacity_prerequisite_for_profile(profile: &str) {
+        let (schema, workers, _) = release_spec(profile).unwrap();
         // Public synthetic DATA exercises the real pre-preparation guard. No
         // RuntimeEnvironment, wallet, actor, native API or proof is opened.
         let root = std::env::temp_dir().join(format!(
@@ -3963,24 +4043,24 @@ mod plan_tests {
         let resources = release_concurrent("M4_CAPACITY")
             .preparation_resources
             .unwrap();
-        let concurrent = json!({"schema":RELEASE_SCHEMA,"release_profile":RELEASE_PROFILE,
+        let concurrent = json!({"schema":schema,"release_profile":profile,
             "reference_plan_file":reference_path,"kind":"consensus_only","measured_actions":64,
             "arrival_interval_ms":250,"offered_interval_ms":16000,"drain_seconds":600,
             "artifact_poll_interval_ms":1000,"history_poll_interval_ms":1000,"observer_roles":2,"retry_rounds":2,
             "action_deadline_seconds":300,"preparation_deadline_seconds":1800,"preparation_workers":10,
-            "preparation_resources":resources,"issuer_workers":12});
+            "preparation_resources":resources,"issuer_workers":workers});
         write_new(&concurrent_path, &concurrent).unwrap();
         let mut trace = capacity_fixture();
         trace["schema"] = json!("cec-llwr-runtime-healthy-trace-v1");
         trace["arm"] = json!("B1");
         trace["cell"] = json!("M4_CAPACITY");
         trace["status"] = json!("PASS");
-        trace["binding"] = json!({"cell":"M4_CAPACITY","release_profile":RELEASE_PROFILE,
+        trace["binding"] = json!({"cell":"M4_CAPACITY","release_profile":profile,
             "reference_plan_sha256":file_hash(&reference_path).unwrap(),
             "concurrent_plan_sha256":file_hash(&concurrent_path).unwrap(),
             "manifest_sha256":main.run_manifest_sha256,
             "adapter_sha256":file_hash(&std::env::current_exe().unwrap()).unwrap(),
-            "action_seconds":300,"drain_seconds":600,"active_sender_limit":12,
+            "action_seconds":300,"drain_seconds":600,"active_sender_limit":workers,
             "arrival_interval_ms":250,"offered_interval_ms":16000});
         for (index, row) in trace["observations"]
             .as_array_mut()
@@ -3996,11 +4076,34 @@ mod plan_tests {
         let concurrent_raw = fs::read(&concurrent_path).unwrap();
         let trace_raw = fs::read(&trace_path).unwrap();
         let mut value = release_concurrent("M4");
+        value.schema = schema.into();
+        value.release_profile = Some(profile.into());
+        value.issuer_workers = workers;
         value.capacity_reference_plan_file = Some(reference_path.clone());
         value.capacity_concurrent_plan_file = Some(concurrent_path.clone());
         value.capacity_gate_trace_file = Some(trace_path.clone());
         assert!(verify_capacity_prerequisite(&value, &main).is_ok());
 
+        let (foreign_schema, foreign_workers, _) = release_spec(if profile == RELEASE_PROFILE {
+            RELEASE_PROFILE14
+        } else {
+            RELEASE_PROFILE
+        })
+        .unwrap();
+        let mut mixed = concurrent.clone();
+        mixed["schema"] = json!(foreign_schema);
+        mixed["release_profile"] = json!(if profile == RELEASE_PROFILE {
+            RELEASE_PROFILE14
+        } else {
+            RELEASE_PROFILE
+        });
+        mixed["issuer_workers"] = json!(foreign_workers);
+        fs::write(&concurrent_path, serde_json::to_vec(&mixed).unwrap()).unwrap();
+        assert_eq!(
+            verify_capacity_prerequisite(&value, &main).unwrap_err().0,
+            "M4_CAPACITY_FRESH_CONTROL_BINDING"
+        );
+        fs::write(&concurrent_path, &concurrent_raw).unwrap();
         let mut foreign = reference.clone();
         foreign["run_directory"] = json!(root.join("foreign"));
         fs::write(&reference_path, serde_json::to_vec(&foreign).unwrap()).unwrap();

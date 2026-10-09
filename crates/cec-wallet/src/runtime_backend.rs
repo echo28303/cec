@@ -6,6 +6,7 @@
 mod runtime_backend_fairness_tests;
 
 use crate::{
+    PaymentRequest, WalletError,
     indexed_store::{Cursor, ExportReport, FrozenExport},
     runtime_actor::{
         ActorError, Apply, Backend, DeferReason, JobTicket, Pool, WorkJob, WorkerError,
@@ -22,13 +23,12 @@ use crate::{
     wallet_v2::{
         CommandStatus, ProofIntent, ProofResult, ReservedSend, RuntimeReplayScan, WalletV2,
     },
-    PaymentRequest, WalletError,
 };
 use cec_abci::{
     genesis::ApplicationGenesis,
     incremental::{CompletedReplay, ReplayStart, VerifiedIncremental},
 };
-use cec_api::{http::post_blocking, ArtifactKind, Request};
+use cec_api::{ArtifactKind, Request, http::post_blocking};
 use cec_core::Id;
 use cec_crypto::NativeCrypto;
 use rand_core::{OsRng, RngCore};
@@ -39,8 +39,8 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -595,6 +595,8 @@ pub(crate) enum NativeNetworkResult {
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BackendWork {
+    pub scan_chunks_completed: u64,
+    pub scan_elapsed_ns: u64,
     pub history: HistoryWork,
     pub control_failed_jobs: u64,
     pub history_failed_jobs: u64,
@@ -666,6 +668,7 @@ pub(crate) struct RuntimeBackend {
     untrusted_target: Option<u64>,
     verified_target: Option<u64>,
     scan: Option<RuntimeReplayScan>,
+    background_progress: bool,
     pending_selection: Option<Id>,
     exports: BTreeMap<Id, FrozenExport>,
     export_cancel: Arc<AtomicBool>,
@@ -838,6 +841,7 @@ impl RuntimeBackend {
             "history":fields_json!(history;requests_attempted,response_json_bytes,block_bytes_downloaded,commit_bytes_downloaded,
                 files_written,bytes_written,file_sync_attempts,directory_sync_attempts),
             "control_failed_jobs":self.work.control_failed_jobs,
+            "scan_chunks_completed":self.work.scan_chunks_completed,"scan_elapsed_ns":self.work.scan_elapsed_ns,
             "history_failed_jobs":self.work.history_failed_jobs,"native_replay_failed_jobs":self.work.replay_failed_jobs,
             "failed_native_work_unknown_jobs":self.work.native_work_unknown_jobs,
             "failed_sync_worker_work_unknown_jobs":self.work.failed_sync_worker_work_unknown_jobs,
@@ -1046,6 +1050,7 @@ impl RuntimeBackend {
             untrusted_target: None,
             verified_target: None,
             scan: None,
+            background_progress: false,
             pending_selection: None,
             exports: BTreeMap::new(),
             export_cancel: Arc::new(AtomicBool::new(false)),
@@ -1747,6 +1752,7 @@ impl RuntimeBackend {
         let Some(mut scan) = self.scan.take() else {
             return Ok(());
         };
+        let started = Instant::now();
         let finished = match self.wallet.scan_runtime_chunk(&self.crypto, &mut scan, 1) {
             Ok(finished) => finished,
             Err(error) => {
@@ -1781,6 +1787,19 @@ impl RuntimeBackend {
         } else {
             self.scan = Some(scan);
         }
+        self.work.scan_chunks_completed = self
+            .work
+            .scan_chunks_completed
+            .checked_add(1)
+            .ok_or(ActorError::Counter)?;
+        self.work.scan_elapsed_ns = self
+            .work
+            .scan_elapsed_ns
+            .checked_add(
+                u64::try_from(started.elapsed().as_nanos()).map_err(|_| ActorError::Counter)?,
+            )
+            .ok_or(ActorError::Counter)?;
+        self.background_progress = true;
         Ok(())
     }
     fn history(
@@ -1978,7 +1997,7 @@ impl RuntimeBackend {
                         Ok(observed) => observed,
                         Err(error) if retryable(&error) => return Ok(deferred()),
                         Err(_) => {
-                            return Ok(RuntimeResponse::refused(ResponseCode::RuntimeRefused))
+                            return Ok(RuntimeResponse::refused(ResponseCode::RuntimeRefused));
                         }
                     };
                 self.phase(tx, "recipient_witness_eligibility_checked");
@@ -2107,6 +2126,9 @@ impl RuntimeBackend {
     }
 }
 impl Backend for RuntimeBackend {
+    fn take_background_progress(&mut self) -> bool {
+        std::mem::take(&mut self.background_progress)
+    }
     #[cfg(test)]
     fn before_actor_turn(&mut self) -> Result<(), ActorError> {
         if let Some(gate) = &self.turn_gate {
@@ -2345,7 +2367,7 @@ impl Backend for RuntimeBackend {
                         return Ok(NativeNetworkResult::SyncFailed {
                             history_work: failure.work,
                             native_work_unknown: false,
-                        })
+                        });
                     }
                 };
                 let target = downloaded.target_height;

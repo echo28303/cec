@@ -3,17 +3,17 @@
 //! lease, persisted scheduling cursor/backoff and selected public verification.
 //! Workers receive opaque bounded jobs, never the backend or a writable wallet.
 use crate::runtime_ipc::{
-    self, ActorMessage, ResponseCode, ResponseStatus, RuntimeChannels, RuntimeRequest,
-    RuntimeResponse, TypedRuntimeCommand, UnixServer, CONTROL_CAPACITY, EMERGENCY_CAPACITY,
-    NORMAL_CAPACITY,
+    self, ActorMessage, CONTROL_CAPACITY, EMERGENCY_CAPACITY, NORMAL_CAPACITY, ResponseCode,
+    ResponseStatus, RuntimeChannels, RuntimeRequest, RuntimeResponse, TypedRuntimeCommand,
+    UnixServer,
 };
 use std::{
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
-        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -107,6 +107,11 @@ pub(crate) trait Backend: Send + 'static {
         &mut self,
         pool: Pool,
     ) -> std::result::Result<Option<WorkJob<Self::ProofJob, Self::NetworkJob>>, ActorError>;
+    /// Consume completed bounded background work since the preceding actor turn.
+    /// No job was dispatched, but that turn must not be treated as idle.
+    fn take_background_progress(&mut self) -> bool {
+        false
+    }
     fn prove(job: Self::ProofJob) -> std::result::Result<Self::ProofResult, WorkerError>;
     fn network(job: Self::NetworkJob) -> std::result::Result<Self::NetworkResult, WorkerError>;
     fn apply_result(
@@ -123,6 +128,8 @@ pub(crate) trait Backend: Send + 'static {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ActorStats {
+    pub background_progress_turns: u64,
+    pub idle_sleep_turns: u64,
     pub normal_commands: u64,
     pub control_commands: u64,
     pub emergency_commands: u64,
@@ -773,7 +780,12 @@ fn run<B: Backend>(
                         }
                     }
                 }
+                if backend.take_background_progress() {
+                    progressed = true;
+                    increment(&mut stats.background_progress_turns)?;
+                }
                 if !progressed {
+                    increment(&mut stats.idle_sleep_turns)?;
                     thread::sleep(POLL);
                 }
             }
@@ -1235,3 +1247,7 @@ mod shutdown_race_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_scan_progress_tests.rs"]
+mod scan_progress_tests;
