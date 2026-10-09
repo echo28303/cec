@@ -915,6 +915,20 @@ def retain_unfinished(result, output):
             **sample_populations(cell,rows)))
 
 
+def validate_release_genesis_population(network, generated):
+    """Allocation notes differ from two-action genesis commitment slots."""
+    notes = sum(len(wallet["allocations_atomic"]) for wallet in network["wallets"])
+    capacity = generated.get("capacity")
+    need(type(capacity) is dict and type(capacity.get("genesis_allocation_count")) is int
+         and capacity["genesis_allocation_count"] == notes,
+         "RELEASE_CONTROL_ACTUAL_GENESIS_NOTES")
+    # Canonical generate_genesis chunks two outputs; the native builder pads
+    # a final single output to two actions, both retained by Ledger::initialize.
+    slots = 2 * ((notes + 1) // 2)
+    need(type(generated.get("tree_size")) is int and generated["tree_size"] == slots,
+         "RELEASE_CONTROL_ACTUAL_GENESIS_SLOTS")
+
+
 def monetary_census(value, observed, verified, native_ids, generated):
     """Pure accounting over independently authenticated Ledger results and IDs."""
     need(verified.get("status") == "PASS" and verified.get("validators") == 9, "NINE_INDEPENDENT_SIGNED_REPLAYS")
@@ -950,8 +964,7 @@ def monetary_census(value, observed, verified, native_ids, generated):
     declared = shape(value)
     funded = declared["funded_atomic"]
     if release:
-        need(int(generated["tree_size"]) == sum(len(w["allocations_atomic"]) for w in declared["network_plan"]["wallets"]),
-             "RELEASE_CONTROL_ACTUAL_GENESIS_NOTES")
+        validate_release_genesis_population(declared["network_plan"], generated)
     need(value["funded_atomic"] == int(generated["issued_atomic"]) == int(state["issued_atomic"]) == funded
          and int(state["burned_atomic"]) == effects and int(state["spent_count"]) == slots
          and int(state["tree_size"]) == slots, "ACTUAL_LEDGER_FEE_SUPPLY_CONSERVATION")

@@ -89,8 +89,9 @@ def replay_applicability(c, S, runtime, runtime_sources, manifest_hash):
     cec-lab __replay dispatches to cec_lab::replay, which loads committed genesis
     and calls cec_abci::observer::VerifiedReplay. It does not call the wallet
     preparation/runtime routines. Preserve original whole-bundle provenance and
-    require every non-wallet claim and all Cargo/build inputs to match; disclose
-    every changed wallet source rather than claiming the old bundle is current.
+    exact compiled replay-role/Cargo/build inputs. Disclose changed wallet source
+    and, for healthy_b1 only, the two explicitly allowed Python accounting/control
+    sources with historical/current hashes; do not claim the old bundle is current.
     """
     check_pin(S, c["historical_runtime"], True)
     check_pin(S, c["replay_applicability"], True)
@@ -121,8 +122,16 @@ def replay_applicability(c, S, runtime, runtime_sources, manifest_hash):
             S.observe(path, historical_hash, bound=1024**3)
         else:
             row = changed[relative]
-            need(relative.startswith("crates/cec-wallet/")
-                 and not relative.endswith(("Cargo.toml", "build.rs"))
+            # Rust __replay dispatches directly to cec_lab::replay and the
+            # pinned Go observer; these two Python accounting/control sources
+            # cannot execute in that role. Their changed bytes remain explicit
+            # historical/current pins, restricted to this healthy recipe.
+            wallet_source = (relative.startswith("crates/cec-wallet/")
+                             and not relative.endswith(("Cargo.toml", "build.rs")))
+            accounting_control = (c.get("recipe") == "healthy_b1" and relative in
+                                  {"scripts/cec-llwr-benchmark-candidate.py",
+                                   "scripts/cec-llwr-native-finalizer.py"})
+            need((wallet_source or accounting_control)
                  and type(row) is dict and set(row) == {"historical", "current"}
                  and row["historical"] == historical_hash
                  and type(row["current"]) is str and re.fullmatch(r"[0-9a-f]{64}", row["current"])

@@ -189,16 +189,52 @@ class ReleaseCapacityTests(unittest.TestCase):
         value=prospective();value.update(C.shape(value))
         observed=[(cell,C.blank_rows(cell)) for cell in C.cells(value)]
         control=observed[-2][1];control[0]=control_trace()["observations"][0]
-        verified=dict(status="PASS",validators=9,verified=dict(issued_atomic="120089",burned_atomic="1",spent_count=1191,tree_size=1191))
-        generated=dict(tree_size=1189,issued_atomic="120089")
+        verified=dict(status="PASS",validators=9,verified=dict(issued_atomic="120089",burned_atomic="1",spent_count=1192,tree_size=1192))
+        generated=dict(tree_size=1190,issued_atomic="120089",capacity=dict(genesis_allocation_count=1189))
         census,rows=C.monetary_census(value,observed,verified,{"0"*63+"1":1},generated)
         self.assertEqual(census["planned_partitions"],dict(measured=1122,warmup=6,readiness=10,release_control=65))
         self.assertEqual(census["partitions"]["release_control"],1)
         self.assertEqual(census["partitions"]["measured"],0)
-        self.assertEqual((len(rows),census["expected_full_effects"],census["genesis_slot_count"]),(1203,1203,1189))
+        self.assertEqual((len(rows),census["expected_full_effects"],census["genesis_slot_count"]),(1203,1203,1190))
         generated["tree_size"]=1188
-        with self.assertRaisesRegex(C.Refused,"RELEASE_CONTROL_ACTUAL_GENESIS_NOTES"):
+        with self.assertRaisesRegex(C.Refused,"RELEASE_CONTROL_ACTUAL_GENESIS_SLOTS"):
             C.monetary_census(value,observed,verified,{"0"*63+"1":1},generated)
+
+    def test_genesis_population_accepts_odd_even_padding_and_refuses_mutations(self):
+        for notes, slots in ((1,2),(2,2),(3,4),(4,4),(1188,1188),(1189,1190)):
+            network = dict(wallets=[dict(allocations_atomic=["101"] * notes)])
+            generated = dict(tree_size=slots,capacity=dict(genesis_allocation_count=notes))
+            C.validate_release_genesis_population(network,generated)
+            for changed_count in (None,True,str(notes),notes-1,notes+1):
+                changed = copy.deepcopy(generated)
+                changed["capacity"]["genesis_allocation_count"] = changed_count
+                with self.assertRaisesRegex(C.Refused,"RELEASE_CONTROL_ACTUAL_GENESIS_NOTES"):
+                    C.validate_release_genesis_population(network,changed)
+            for changed_slots in (None,True,str(slots),slots-1,slots+1,slots+2):
+                changed = copy.deepcopy(generated);changed["tree_size"] = changed_slots
+                with self.assertRaisesRegex(C.Refused,"RELEASE_CONTROL_ACTUAL_GENESIS_SLOTS"):
+                    C.validate_release_genesis_population(network,changed)
+            changed = copy.deepcopy(generated);changed.pop("capacity")
+            with self.assertRaisesRegex(C.Refused,"RELEASE_CONTROL_ACTUAL_GENESIS_NOTES"):
+                C.validate_release_genesis_population(network,changed)
+
+    @unittest.skipUnless(os.environ.get("CEC_LLWR_GENESIS_POPULATION_FIXTURES"),
+        "Explicit retained generated-public fixture pins required; no generation")
+    def test_actual_public_genesis_odd_even_population_applicability(self):
+        # Existing genuine generated-public summaries only: no replay, wallet
+        # access, fresh keys, signing, or acceptance promotion. Exact pins keep
+        # historical fixture provenance separate from this arithmetic check.
+        fixtures = json.loads(Path(os.environ["CEC_LLWR_GENESIS_POPULATION_FIXTURES"]).read_bytes())
+        self.assertEqual({row["allocation_count"] % 2 for row in fixtures}, {0,1})
+        for row in fixtures:
+            path = Path(row["path"]);self.assertLessEqual(path.stat().st_size,1024*1024)
+            before = path.read_bytes();self.assertEqual(hashlib.sha256(before).hexdigest(),row["sha256"])
+            generated = json.loads(before)
+            self.assertEqual((generated["capacity"]["genesis_allocation_count"],generated["tree_size"]),
+                (row["allocation_count"],row["commitment_slots"]))
+            network = dict(wallets=[dict(allocations_atomic=["101"] * row["allocation_count"])])
+            C.validate_release_genesis_population(network,generated)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),row["sha256"])
 
     def test_actual_offline_finalizer_recomputes_65_control_partition(self):
         # Exercise the maintained offline finalizer's census entry point and
@@ -213,8 +249,8 @@ class ReleaseCapacityTests(unittest.TestCase):
             observed=[(cell,control_trace(cell)["observations"] if cell["cell"]==C.CAPACITY_CELL else C.blank_rows(cell)) for cell in C.cells(value)]
             control=observed[-2][1];ids={row["tx_id_hex"]:1 for row in control}
             verified=dict(status="PASS",validators=9,height=1,evidence="evidence/signed",verified=dict(
-                issued_atomic="120089",burned_atomic="65",spent_count=1319,tree_size=1319))
-            generated=dict(tree_size=1189,issued_atomic="120089")
+                issued_atomic="120089",burned_atomic="65",spent_count=1320,tree_size=1320))
+            generated=dict(tree_size=1190,issued_atomic="120089",capacity=dict(genesis_allocation_count=1189))
             monetary,_=C.monetary_census(value,observed,verified,ids,generated)
             for cell,rows in observed:
                 path=output/cell["id"];path.mkdir(mode=0o700)

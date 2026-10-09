@@ -479,6 +479,49 @@ class ReplayApplicabilityContracts(unittest.TestCase):
             with self.assertRaisesRegex(A.Refused,"^"+codes[kind]+"$"):
                 A.replay_applicability(c,S,runtime,runtime["provenance"]["source_manifest"],"4"*64)
 
+    def check_controls(self, kind):
+        base = EVIDENCE / ("control-applicability-" + str(time.time_ns()))
+        base.mkdir(mode=0o700, parents=True)
+        A = load(ROOT / "scripts/cec-llwr-native-finalizer.py", "llwr_control_applicability_contract")
+        S = load(S_PATH, "llwr_control_applicability_supervisor")
+        sources = ["scripts/cec-llwr-benchmark-candidate.py", "scripts/cec-llwr-native-finalizer.py"]
+        alternate = dict(arbitrary_script="scripts/cec-dev.py", compiled_source="crates/cec-lab/src/lib.rs",
+                         consensus_source="crates/cec-ledger/src/lib.rs", cargo_source="crates/cec-wallet/Cargo.toml",wallet_build="crates/cec-wallet/build.rs")
+        if kind in alternate: sources = [alternate[kind]]
+        old = "1"*64
+        roles = {name:dict(sha256="2"*64,bytes=1) for name in ("generator","helper")}
+        runtime = dict(roles=roles,provenance=dict(source_manifest={source:old for source in sources}))
+        historical = base / "historical.json";put(historical,runtime,0o400)
+        changes = {source:dict(historical=old,current=sha(ROOT/source) if (ROOT/source).exists() else "6"*64) for source in sources}
+        if kind == "missing_partition": changes.pop(sources[0])
+        if kind == "historical_hash": changes[sources[0]]["historical"]="5"*64
+        if kind == "current_hash": changes[sources[0]]["current"]="6"*64
+        receipt = dict(schema="cec-llwr-offline-replay-applicability-v1",status="ROLE_CLOSURE_MATCH",
+            runtime_build="3"*64,historical_runtime_sha256=sha(historical),run_manifest_sha256="4"*64,
+            roles=roles,unchanged_source_sha256={},changed_source_sha256=changes)
+        applicability = base / "receipt.json";put(applicability,receipt,0o400)
+        c = dict(recipe="healthy_b1",runtime_build="3"*64,historical_runtime=pin(historical),replay_applicability=pin(applicability))
+        if kind == "wrong_recipe": c["recipe"]="two_payment_pilot"
+        if kind == "no_recipe": c.pop("recipe")
+        if kind == "valid":
+            A.replay_applicability(c,S,runtime,runtime["provenance"]["source_manifest"],"4"*64)
+        else:
+            code = "NATIVE_HISTORICAL_SOURCE_PARTITION" if kind=="missing_partition" else "PIN_SHA" if kind=="current_hash" else "NATIVE_REPLAY_ROLE_SOURCE_CHANGED"
+            with self.assertRaisesRegex((A.Refused,S.Refused),"^"+code+"$"):
+                A.replay_applicability(c,S,runtime,runtime["provenance"]["source_manifest"],"4"*64)
+
+    def test_exact_healthy_accounting_controls_disclosed(self):self.check_controls("valid")
+    def test_accounting_controls_wrong_recipe_refused(self):self.check_controls("wrong_recipe")
+    def test_accounting_controls_missing_recipe_refused(self):self.check_controls("no_recipe")
+    def test_arbitrary_control_script_refused(self):self.check_controls("arbitrary_script")
+    def test_compiled_nonwallet_source_refused(self):self.check_controls("compiled_source")
+    def test_control_consensus_source_refused(self):self.check_controls("consensus_source")
+    def test_control_cargo_source_refused(self):self.check_controls("cargo_source")
+    def test_wallet_build_source_refused(self):self.check_controls("wallet_build")
+    def test_control_missing_source_partition_refused(self):self.check_controls("missing_partition")
+    def test_control_historical_hash_mutation_refused(self):self.check_controls("historical_hash")
+    def test_control_current_hash_mutation_refused(self):self.check_controls("current_hash")
+
     def test_disclosed_wallet_change_only(self):self.check("wallet_change")
     def test_consensus_change_refused(self):self.check("consensus_change")
     def test_missing_historical_source_refused(self):self.check("missing_source")
