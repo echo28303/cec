@@ -2777,15 +2777,6 @@ def profile_controller(value, run, store, auxiliary, args, S, retained=None):
             argv = [str(executable),"--cell",cell["cell"],"--plan",str(reference),"--socket-root",str(socket_root)]
             if concurrent is not None:
                 argv += ["--concurrent-plan",str(concurrent)]
-            seconds = ((deadlines["capacity_preparation_seconds"] if cell["cell"] == CAPACITY_CELL else
-                        deadlines["preparation_seconds"] if cell["cell"] == "M4" else 7200)
-                       +300+cell.get("offered_interval_ms",0)/1000+600+120 if concurrent else
-                       cell.get("serial_completion_seconds",len(cell["actions"])*300)+600+120)
-            if observing and cell["cell"] in ("M4", CAPACITY_CELL):
-                duration = completion_observation_durations()
-                preparation = deadlines["capacity_preparation_seconds"] if cell["cell"] == CAPACITY_CELL else deadlines["preparation_seconds"]
-                release_seconds = duration["capacity_release_seconds"] if cell["cell"] == CAPACITY_CELL else duration["main_release_seconds"]
-                seconds = preparation+300+release_seconds+120
             if retained is not None:
                 bound = retained["input"]["bounds"]
                 seconds = bound["driver_max_seconds"]
@@ -2793,6 +2784,16 @@ def profile_controller(value, run, store, auxiliary, args, S, retained=None):
                     argv += ["--delivery-authenticated-height",str(before["height"])]
                 argv += ["--retained-m4-input",retained["header"]["retained_input"]["path"],
                          "--retained-m4-input-sha256",retained["header"]["retained_input"]["sha256"]]
+            else:
+                seconds = ((deadlines["capacity_preparation_seconds"] if cell["cell"] == CAPACITY_CELL else
+                            deadlines["preparation_seconds"] if cell["cell"] == "M4" else 7200)
+                           +300+cell.get("offered_interval_ms",0)/1000+600+120 if concurrent else
+                           cell.get("serial_completion_seconds",len(cell["actions"])*300)+600+120)
+                if observing and cell["cell"] in ("M4", CAPACITY_CELL):
+                    duration = completion_observation_durations()
+                    preparation = deadlines["capacity_preparation_seconds"] if cell["cell"] == CAPACITY_CELL else deadlines["preparation_seconds"]
+                    release_seconds = duration["capacity_release_seconds"] if cell["cell"] == CAPACITY_CELL else duration["main_release_seconds"]
+                    seconds = preparation+300+release_seconds+120
             driver_end = min(time.monotonic()+seconds,workload_end-35)
             if cell["cell"] == CAPACITY_CELL:
                 driver_end = min(driver_end,time.monotonic()+deadlines["capacity_phase_seconds"])

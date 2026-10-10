@@ -119,4 +119,111 @@ class CompletedCohort(unittest.TestCase):
         self.assertLessEqual(d['workload_seconds']+d['finalization_seconds']+2*d['cleanup_seconds']+d['publication_seconds'],d['runner_seconds'])
 
 
+class InnerDriverLaunchConstruction(unittest.TestCase):
+    """Real inner launch and supervisor, with no network or wallet capability."""
+    def test_c_generated_input_launch_is_supervised_and_missing_trace_fails(self):
+        import time
+        from contextlib import ExitStack
+
+        class NoPreparationDeadlines(dict):
+            def __init__(self, value):
+                super().__init__(value);self.reads=[]
+            def __getitem__(self, key):
+                self.reads.append(key)
+                if key in ('preparation_seconds', 'capacity_preparation_seconds'):
+                    raise AssertionError('C read a legacy preparation budget')
+                return super().__getitem__(key)
+
+        with tempfile.TemporaryDirectory(prefix='m4-c-inner-launch-component-') as temporary:
+            root=Path(temporary);root.chmod(0o700)
+            output=root/'controller';output.mkdir(mode=0o700)
+            runroot=root/'run';runroot.mkdir(mode=0o700)
+            sockets=root/'ipc';sockets.mkdir(mode=0o700);(sockets/'M4').mkdir(mode=0o700)
+            value=O.fixture()[0]['original']
+            value.update(execution_phase=M.PHASE,attempt_id='component-c-inner-launch',
+                output_directory=str(output),socket_root=str(sockets),deadlines=M.deadlines())
+            plan=root/'plan.json';C.atomic(plan,value)
+            # Read the generated JSON rather than supplying invented legacy budgets.
+            value=C.read(plan);value['deadlines']=NoPreparationDeadlines(value['deadlines'])
+            def put(name, document):
+                path=root/name;C.atomic(path,document)
+                return dict(path=str(path),sha256=C.digest(path))
+            data=dict(execution_phase=M.PHASE,bounds=M.driver_bounds(),
+                original_result=put('original-result.json',{'status':'FAIL'}),
+                reference_plan=put('reference-plan.json',{'fixture':'inert-original-reference'}),
+                concurrent_plan=put('concurrent-plan.json',{'fixture':'inert-original-concurrent'}),
+                completed_action1={'signed_capture':put('b2-capture.json',{'fixture':'capture-seam'})},
+                prior_continuations=[])
+            input_pin=put('retained-input.json',data)
+            retained=dict(input=C.read(Path(input_pin['path'])),header={'retained_input':input_pin},
+                old_capture={'fixture':'old-capture-seam'})
+            driver=root/'harmless-driver.py'
+            driver.write_text('#!'+sys.executable+'\nimport sys\nraise SystemExit(0)\n')
+            driver.chmod(0o700)
+            role=C.ROLE
+            auxiliary={'roles':{role:{'sha256':C.digest(driver),'bytes':driver.stat().st_size}}}
+            def materialize(sha, destination, size):
+                self.assertEqual((sha,size),(C.digest(driver),driver.stat().st_size))
+                destination.write_bytes(driver.read_bytes());destination.chmod(0o700)
+            store=SimpleNamespace(materialize=materialize)
+            run=SimpleNamespace(path=runroot,manifest_hash='a'*64,start=lambda:None,
+                status=lambda:dict(ready=True,nodes=[{'health':{'height':670}}]))
+            auth=SimpleNamespace(set_phase_deadline=lambda _:None)
+            pilot=SimpleNamespace(retained_prefix=lambda *a:dict(fixture='no-authentication-capability'))
+            verified=dict(status='PASS',validators=9,height=670,fixture='no-verification-capability')
+            launches=[]
+            actual_command=C.isolated_command
+            def harmless_command(supervisor,argv,logs,label,deadline,final_deadline,records,**kw):
+                launches.append(dict(argv=list(argv),deadline=deadline,final_deadline=final_deadline,
+                    called=time.monotonic(),label=label))
+                # Only replace the executable; retain constructed flags and deadlines.
+                code=actual_command(supervisor,[str(driver),*argv[1:]],logs,label,
+                    deadline,final_deadline,records,**kw)
+                self.assertEqual(code,0)
+                raise C.Refused('COMPONENT_DRIVER_CAPTURED')
+            actual_load=C.load
+            def select_load(path,name):
+                if path=='scripts/cec-nsr.py':
+                    return SimpleNamespace(check_timers=lambda *a:{'fixture':'no-native-timers'})
+                return actual_load(path,name)
+            observer=C.observation_module()
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(C,'enforce_declared_cpu_envelope'))
+                stack.enter_context(patch.object(C,'load',side_effect=select_load))
+                stack.enter_context(patch.object(C,'observation_module',return_value=observer))
+                stack.enter_context(patch.object(observer,'state_inventory',return_value={'fixture':'no-wallets'}))
+                stack.enter_context(patch.object(C,'LiveVerification',return_value=SimpleNamespace(verified=verified)))
+                stack.enter_context(patch.object(C,'retained_authentication',return_value=(pilot,auth)))
+                stack.enter_context(patch.object(C,'stop_owned',return_value=[]))
+                stack.enter_context(patch.object(C,'census_files',side_effect=C.Refused('COMPONENT_NO_PAYMENT_TRACE')))
+                stack.enter_context(patch.object(C,'isolated_command',side_effect=harmless_command))
+                result=C.profile_controller(value,run,store,auxiliary,SimpleNamespace(plan=plan),S,retained=retained)
+            raw=C.read(output/'result.json')
+            self.assertEqual(len(launches),1,dict(failure=raw.get('failure_code'),deadline_reads=value['deadlines'].reads,cleanup=result['cleanup']))
+            launch=launches[0];argv=launch['argv']
+            self.assertEqual(launch['label'],'driver')
+            self.assertEqual(argv[argv.index('--delivery-authenticated-height')+1],'670')
+            self.assertEqual(argv[argv.index('--retained-m4-input')+1],input_pin['path'])
+            self.assertEqual(argv[argv.index('--retained-m4-input-sha256')+1],input_pin['sha256'])
+            self.assertEqual(argv[argv.index('--concurrent-plan')+1],data['concurrent_plan']['path'])
+            self.assertAlmostEqual(launch['deadline']-launch['called'],M.driver_bounds()['driver_max_seconds'],delta=.5)
+            self.assertLessEqual(launch['deadline'],launch['final_deadline']-35)
+            self.assertAlmostEqual(int(argv[argv.index('--execution-deadline-monotonic-ns')+1])/1e9,
+                launch['deadline']-120,delta=1e-6)
+            self.assertFalse({'preparation_seconds','capacity_preparation_seconds'} & set(value['deadlines'].reads))
+            receipt=C.read(output/'M4/logs/driver/receipt.json')
+            self.assertEqual(receipt['exit_code'],0)
+            self.assertIs(receipt['resources_closed'],True)
+            self.assertEqual(receipt['cleanup']['remaining_owned'],0)
+            self.assertIs(receipt['cleanup']['census_complete'],True)
+            self.assertIsNone(receipt['failure'])
+            self.assertEqual((result['status'],result['cleanup']),('FAIL','STOPPED_REAPED'))
+            self.assertEqual(raw['failure_code'],'COMPONENT_DRIVER_CAPTURED')
+            self.assertEqual(raw['census_failure_code'],'COMPONENT_NO_PAYMENT_TRACE')
+            self.assertEqual(raw['retained_stage_status'],'FAIL')
+            self.assertEqual(raw['execution_status'],'FAILED')
+            self.assertFalse((output/'M4/plans/trace/trace.json').exists())
+            self.assertNotIn('monetary_census',raw)
+
+
 if __name__=='__main__':unittest.main()
