@@ -31,7 +31,8 @@ RECIPES = {
 }
 HELPERS = ("scripts/cec-lab", "scripts/cec_artifacts.py", "scripts/cec-contention-recovery.py",
            "scripts/cec-net-exec.py", "scripts/cec-llwr-runner.py",
-           "scripts/cec-llwr-native-finalizer.py", "scripts/cec-llwr-owned-supervisor.py")
+           "scripts/cec-llwr-native-finalizer.py", "scripts/cec-llwr-owned-supervisor.py",
+           "scripts/cec_llwr_m4_observation.py")
 
 
 class Refused(RuntimeError):
@@ -170,6 +171,8 @@ def observation_contract(c, S):
     module = load(controller, "llwr_completion_observation_contract")
     if scenario.get("schema") == module.RETAINED_SCHEMA:
         contract = module.retained_closure(scenario)
+        if module.observation_module().selected(scenario):
+            return module.observation_module().durations()
         return contract["original"]["completion_observation_durations"]
     need(module.declared_timing_policy(scenario) == selected, "NATIVE_TIMING_POLICY_SCENARIO")
     expected = module.shape(scenario)
@@ -656,6 +659,11 @@ def finalize(config_path, output):
     if preliminary.get("schema") == "cec-llwr-finalizer-process-fixture-config-v1":
         return process_fixture(preliminary, S, local(str(output)))
     c = configuration(config_path, S)
+    scenario = S.read_json(Path(c["scenario"]["path"]), mode=0o600)[0]
+    if scenario.get("execution_phase") is not None:
+        module = load(Path(c["controller"]["path"]), "llwr_complete_native_controller")
+        need(module.observation_module().selected(scenario), "M4_B_FINALIZER_SCOPE")
+        return module.observation_module().finalize(module, sys.modules[__name__], c, S, output, config_path)
     output = local(str(output))
     need(not output.exists(), "NATIVE_FINALIZATION_ONCE")
     output.mkdir(mode=0o700)

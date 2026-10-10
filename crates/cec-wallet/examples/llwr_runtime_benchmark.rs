@@ -56,6 +56,8 @@ const OBSERVATION_POLICY: &str = "completion-observation-v1";
 const RELEASE_OBSERVATION_SCHEMA: &str = "cec-llwr-runtime-bulk-plan-v4";
 const RELEASE_PLAN_SCHEMA_V4: &str = include_str!("llwr_runtime_bulk_plan-v4.schema.json");
 const RETAINED_M4_SCHEMA: &str = "cec-llwr-retained-m4-input-v1";
+const ACTION1_PHASE: &str = "observe_prior_action1";
+const ACTION1_TRACE_SCHEMA: &str = "cec-llwr-runtime-m4-action1-observation-trace-v1";
 const RETAINED_M4_INPUT_SCHEMA: &str = include_str!("llwr_retained_m4_input-v1.schema.json");
 fn observation(plan: &Plan) -> bool {
     plan.timing_policy.as_deref() == Some(OBSERVATION_POLICY)
@@ -474,6 +476,8 @@ struct OriginalCell {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetainedM4Input {
+    #[serde(default, deserialize_with = "observation_phase")]
+    execution_phase: Option<ObservationPhase>,
     schema: String,
     timing_policy: String,
     attempt_id: String,
@@ -508,6 +512,19 @@ struct RetainedM4Input {
     selected_action_indices: Vec<usize>,
     entries: Vec<HeldAssociation>,
 }
+#[derive(Deserialize, PartialEq, Eq)]
+enum ObservationPhase {
+    #[serde(rename = "observe_prior_action1")]
+    PriorAction1,
+}
+fn observation_phase<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<ObservationPhase>, D::Error> {
+    ObservationPhase::deserialize(deserializer).map(Some)
+}
+fn action1_only(input: Option<&RetainedM4Input>) -> bool {
+    input.is_some_and(|i| i.execution_phase == Some(ObservationPhase::PriorAction1))
+}
 fn retained_stage_shape(input: &RetainedM4Input) -> bool {
     input.schema == RETAINED_M4_SCHEMA
         && input.timing_policy == OBSERVATION_POLICY
@@ -529,12 +546,13 @@ fn retained_stage_shape(input: &RetainedM4Input) -> bool {
             <= input.historical_preparation_clock.age_phase_started_ns
         && input.bounds.reopen_seconds > 0
         && input.bounds.reopen_seconds <= input.bounds.driver_max_seconds
-        && input.bounds.age_seconds == 120
-        && input.bounds.release_seconds >= 625
+        && input.bounds.age_seconds == if action1_only(Some(input)) { 1 } else { 120 }
+        && input.bounds.release_seconds >= if action1_only(Some(input)) { 1 } else { 625 }
         && input.bounds.release_seconds <= input.bounds.driver_max_seconds
         && input.bounds.join_seconds > 0
         && input.bounds.join_seconds <= 120
         && input.bounds.driver_max_seconds <= 55_534
+        && (!action1_only(Some(input)) || input.bounds.driver_max_seconds <= 3600)
         && input
             .bounds
             .reopen_seconds
@@ -4005,6 +4023,209 @@ fn early_m4_page_probe(plan: &Plan, cell: &str, log: &Log, deadline: Instant) ->
         json!({"scope":"SHAPE_ONLY_NOT_AUTHENTICATION","height":1,"before_warmup_preparation_or_retained_reopen":true}),
     )
 }
+fn dispatch_observation_phase<T>(
+    observation_only: bool,
+    observe: impl FnOnce() -> Result<T>,
+    offers: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if observation_only {
+        observe()
+    } else {
+        offers()
+    }
+}
+fn action1_complete(row: &Value) -> bool {
+    let Ok(reply) =
+        serde_json::from_value::<RuntimeResponse>(row["exact_sender_command_status"].clone())
+    else {
+        return false;
+    };
+    row["authenticated_final"] == true
+        && row["checkpointed"] == true
+        && row["spendable"] == true
+        && row["offered"] == false
+        && row["started_ns"].is_null()
+        && row["deadline_ns"].is_null()
+        && reply.status == ResponseStatus::Observed
+        && reply.error_code.is_none()
+        && reply
+            .command_id
+            .as_deref()
+            .is_some_and(|id| row["original_retained_command_sha256"] == hash(id.as_bytes()))
+        && reply
+            .transaction_id_hex
+            .as_deref()
+            .is_some_and(|tx| row["original_retained_tx_id_hex"] == tx)
+        && matches!(
+            reply.command_progress,
+            Some(CommandProgress::CheckpointIncluded | CommandProgress::Spendable)
+        )
+}
+fn observe_action1(
+    environment: &RuntimeEnvironment,
+    slots: &BTreeMap<PathBuf, Slot>,
+    plan: &Plan,
+    input: &RetainedM4Input,
+    prepared: &BTreeMap<usize, Preparation>,
+    log: &Log,
+) -> Result<()> {
+    need(action1_only(Some(input)), "OBSERVATION_PHASE_REQUIRED")?;
+    let prior = checked(log.lock(), "JOURNAL_LOCK")?.rows[1]["prior_offer"].clone();
+    need(!prior.is_null(), "OBSERVATION_PRIOR_OFFER_REQUIRED")?;
+    let original = prepared
+        .get(&1)
+        .ok_or(Failure("OBSERVATION_ORIGINAL_REQUIRED"))?;
+    let local: [u8; 16] = checked(
+        checked(hex::decode(&original.command_id), "OBSERVATION_COMMAND_ID")?.try_into(),
+        "OBSERVATION_COMMAND_ID",
+    )?;
+    let tx_text = checked(log.lock(), "JOURNAL_LOCK")?.rows[1]["original_retained_tx_id_hex"]
+        .as_str()
+        .ok_or(Failure("OBSERVATION_ORIGINAL_TRANSACTION"))?
+        .to_owned();
+    let tx: [u8; 32] = checked(
+        checked(hex::decode(&tx_text), "OBSERVATION_TRANSACTION_ID")?.try_into(),
+        "OBSERVATION_TRANSACTION_ID",
+    )?;
+    let directory = checked(log.lock(), "JOURNAL_LOCK")?.directory.clone();
+    let origin = checked(log.lock(), "JOURNAL_LOCK")?.origin;
+    let reopen_end = operational_end(
+        log,
+        origin + Duration::from_secs(input.bounds.reopen_seconds),
+    )?;
+    let episode_end = operational_end(
+        log,
+        origin + Duration::from_secs(input.bounds.driver_max_seconds),
+    )?;
+    let observe_end = episode_end
+        .checked_sub(Duration::from_secs(input.bounds.join_seconds))
+        .ok_or(Failure("OBSERVATION_DEADLINE"))?;
+    checked(log.lock(), "JOURNAL_LOCK")?.safety_deadline = Some(observe_end);
+    let sender_slot = &slots[&plan.actions[1].sender_config];
+    let recipient_slot = &slots[&plan.actions[1].recipient_config];
+    let baseline = lifecycle::inspect(
+        environment,
+        sender_slot,
+        &original.command_id,
+        &directory.join("baseline-command.json"),
+        reopen_end,
+    )?;
+    need(
+        baseline.transaction_id_hex.as_deref() == Some(tx_text.as_str())
+            && baseline.kind == "prepare"
+            && baseline.outbox_sha256.is_some(),
+        "OBSERVATION_BASELINE_ASSOCIATION",
+    )?;
+    lifecycle::inventory(
+        environment,
+        recipient_slot,
+        &directory.join("baseline-recipient-inventory.json"),
+        reopen_end,
+    )?;
+    let sender_environment = environment.clone().with_observation_only(Some(local), tx);
+    let recipient_environment = environment.clone().with_observation_only(None, tx);
+    let sender = Session::open(&sender_environment, sender_slot, 1, log, reopen_end)?;
+    let recipient = Session::open(&recipient_environment, recipient_slot, 1, log, reopen_end)?;
+    let observe_end =
+        observe_end.min(Instant::now() + Duration::from_secs(input.bounds.release_seconds));
+    checked(log.lock(), "JOURNAL_LOCK")?.safety_deadline = Some(observe_end);
+    let result = (|| -> Result<()> {
+        let client = sender.client()?;
+        let old = checked(
+            client.load(&original.local_request_id),
+            "OBSERVATION_RETAINED_REQUEST",
+        )?;
+        need(
+            old.command_id() == Some(original.command_id.as_str())
+                && original.request_sha256.as_deref() == Some(old.request_sha256_hex()),
+            "OBSERVATION_ORIGINAL_CHANGED",
+        )?;
+        checked(log.lock(), "JOURNAL_LOCK")?
+            .resumes
+            .insert(1, original.command_id.clone());
+        event(
+            log,
+            1,
+            "prior_offer_observation_started",
+            json!({"prior_offer":prior,"execution_phase":ACTION1_PHASE,"new_financial_commands":0}),
+        )?;
+        let interval = checked(log.lock(), "JOURNAL_LOCK")?.poll.interval;
+        while Instant::now() < observe_end {
+            let mut sender_final = false;
+            poll_count(log, 1, "action_status")?;
+            match client.command_status(&original.command_id) {
+                Ok(reply) => {
+                    query_response(log, 1, &original.command_id, &reply)?;
+                    need(
+                        reply.status != ResponseStatus::Refused,
+                        "OBSERVATION_QUERY_REFUSED",
+                    )?;
+                    checked(log.lock(), "JOURNAL_LOCK")?.rows[1]["exact_sender_command_status"] =
+                        checked(serde_json::to_value(&reply), "OBSERVATION_STATUS_ENCODING")?;
+                    sender_final = reply.status == ResponseStatus::Observed
+                        && reply.error_code.is_none()
+                        && reply.command_id.as_deref() == Some(original.command_id.as_str())
+                        && reply.transaction_id_hex.as_deref() == Some(tx_text.as_str())
+                        && matches!(
+                            reply.command_progress,
+                            Some(CommandProgress::CheckpointIncluded | CommandProgress::Spendable)
+                        );
+                }
+                Err(_) => {
+                    checked(log.lock(), "JOURNAL_LOCK")?.rows[1]["exact_sender_command_status"] =
+                        Value::Null;
+                    event(
+                        log,
+                        1,
+                        "query_unknown",
+                        json!("exact_prior_command_no_replacement"),
+                    )?;
+                }
+            }
+            recipient_query(&recipient, &tx_text, log, 1, false, observe_end)?;
+            sender.snapshot()?;
+            recipient.snapshot()?;
+            let row = checked(log.lock(), "JOURNAL_LOCK")?.rows[1].clone();
+            if sender_final && row["checkpointed"] == true && row["spendable"] == true {
+                // A genuine verified checkpoint also authenticates finality.
+                event(log, 1, "authenticated_final", Value::Null)?;
+                break;
+            }
+            if let Some(left) = observe_end.checked_duration_since(Instant::now()) {
+                thread::sleep(left.min(interval));
+            }
+        }
+        Ok(())
+    })();
+    let sender_stop = sender.stop();
+    let recipient_stop = recipient.stop();
+    sender_stop?;
+    recipient_stop?;
+    let final_command = lifecycle::inspect(
+        environment,
+        sender_slot,
+        &original.command_id,
+        &directory.join("final-command.json"),
+        episode_end,
+    )?;
+    need(
+        lifecycle::same_command(&baseline, &final_command),
+        "OBSERVATION_ORIGINAL_AUTHORIZATION_CHANGED",
+    )?;
+    lifecycle::inventory(
+        environment,
+        recipient_slot,
+        &directory.join("final-recipient-inventory.json"),
+        episode_end,
+    )?;
+    lifecycle::inventory(
+        environment,
+        sender_slot,
+        &directory.join("final-sender-inventory.json"),
+        episode_end,
+    )?;
+    result
+}
 fn bulk(
     environment: &RuntimeEnvironment,
     slots: &BTreeMap<PathBuf, Slot>,
@@ -5286,6 +5507,16 @@ fn run() -> Result<bool> {
         } else {
             (BTreeMap::new(), BTreeMap::new(), Value::Null)
         };
+    let observation_only = action1_only(retained.as_ref());
+    if observation_only {
+        need(
+            !retained_prior.is_null()
+                && retained_prior["prior_offers"]
+                    .as_array()
+                    .is_some_and(|v| v.len() == 1 && v[0]["index"] == 1),
+            "OBSERVATION_PRIOR_OFFER_REQUIRED",
+        )?;
+    }
     let evidence_directory = retained
         .as_ref()
         .map_or(plan.output_directory.clone(), |r| {
@@ -5575,11 +5806,34 @@ fn run() -> Result<bool> {
         metadata["m4_preparation_shared_rayon_pool_width"] = Value::Null;
         metadata["m4_preparation_proof_jobs_bound"] = json!(0);
     }
+    if observation_only {
+        metadata["execution_phase"] = json!(ACTION1_PHASE);
+        metadata["measured_denominator"] = json!(1);
+        metadata["observed_action_indices"] = json!([1]);
+        metadata["new_offer_population"] = json!(0);
+        metadata["prior_offer_observation_population"] = json!(1);
+        metadata["offered_interval_ms"] = Value::Null;
+        metadata["stage_scope"] = json!("M4_ACTION1_OBSERVATION_ONLY_V1");
+        metadata["active_sender_limit"] = json!(1);
+        metadata["active_actor_limit"] = json!(2);
+        metadata["sender_submission_pool_threads_bound"] = json!(0);
+        metadata["retained_preflight_workers"] = json!(1);
+        metadata["observation_actor_slots"] = json!([
+            slots[&plan.actions[1].sender_config].index,
+            slots[&plan.actions[1].recipient_config].index
+        ]);
+        metadata["observation_actor_config_sha256"] = json!([
+            retained.as_ref().unwrap().entries[0].sender_config.sha256,
+            retained.as_ref().unwrap().entries[0]
+                .recipient_config
+                .sha256
+        ]);
+    }
     write_new(&evidence_directory.join("binding.json"), &metadata)?;
     write_new(
         &evidence_directory.join("initial-trace.json"),
-        &json!({"schema":"cec-llwr-runtime-healthy-trace-v1",
-        "binding":metadata,"observations":export_stage_rows(&checked(log.lock(),"JOURNAL_LOCK")?.rows,retained.is_some())}),
+        &json!({"schema":if observation_only { ACTION1_TRACE_SCHEMA } else { "cec-llwr-runtime-healthy-trace-v1" },
+        "binding":metadata,"observations":if observation_only { vec![checked(log.lock(),"JOURNAL_LOCK")?.rows[1].clone()] } else { export_stage_rows(&checked(log.lock(),"JOURNAL_LOCK")?.rows,retained.is_some()) }}),
     )?;
     event(&log, usize::MAX, "shared_bootstrap_started", Value::Null)?;
     if cell == "M1" {
@@ -5618,27 +5872,69 @@ fn run() -> Result<bool> {
             )
         })?;
         event(&log, usize::MAX, "shared_bootstrap_complete", Value::Null)?;
-        if matches!(cell.as_str(), "READINESS" | "M3" | "M4" | "M4_CAPACITY") {
-            bulk(
-                &environment,
-                &slots,
-                &plan,
-                concurrent
-                    .as_ref()
-                    .ok_or(Failure("CONCURRENT_PLAN_REQUIRED"))?,
-                &cell,
-                &log,
-                retained.as_ref(),
-                &retained_preparations,
-            )
-        } else {
-            serial(&environment, &slots, &plan, &cell, &log)
-        }
+        dispatch_observation_phase(
+            observation_only,
+            || {
+                observe_action1(
+                    &environment,
+                    &slots,
+                    &plan,
+                    retained
+                        .as_ref()
+                        .ok_or(Failure("OBSERVATION_INPUT_REQUIRED"))?,
+                    &retained_preparations,
+                    &log,
+                )
+            },
+            || {
+                if matches!(cell.as_str(), "READINESS" | "M3" | "M4" | "M4_CAPACITY") {
+                    bulk(
+                        &environment,
+                        &slots,
+                        &plan,
+                        concurrent
+                            .as_ref()
+                            .ok_or(Failure("CONCURRENT_PLAN_REQUIRED"))?,
+                        &cell,
+                        &log,
+                        retained.as_ref(),
+                        &retained_preparations,
+                    )
+                } else {
+                    serial(&environment, &slots, &plan, &cell, &log)
+                }
+            },
+        )
     })();
     if let Err(error) = result {
         event(&log, usize::MAX, "cell_failure", json!(error.0))?;
     }
     let mut state = checked(log.lock(), "JOURNAL_LOCK")?;
+    if observation_only {
+        let row = state.rows[1].clone();
+        need(
+            row["offered"] == false && row["started_ns"].is_null() && row["deadline_ns"].is_null(),
+            "OBSERVATION_NEW_OFFER_FORBIDDEN",
+        )?;
+        let complete = result.is_ok() && action1_complete(&row);
+        let mut row = row;
+        row["status"] = json!(if complete {
+            "OBSERVED_COMPLETE"
+        } else {
+            "UNKNOWN"
+        });
+        row["timely"] = Value::Null;
+        let value = json!({"schema":ACTION1_TRACE_SCHEMA,"arm":"B1","cell":"M4", "execution_phase":ACTION1_PHASE,
+            "binding":metadata,"status":if complete { "OBSERVED_COMPLETE" } else if result.is_err() { "FAILED" } else { "INCOMPLETE" },
+            "completion_status":if complete { "COMPLETE" } else { "INCOMPLETE" },
+            "execution_status":if result.is_ok() { "OBSERVATION_FINISHED" } else { "FAILED" },
+            "run_error":result.err().map(|e|e.0),"observations":[row],"actual_backend_report_files":state.report_refs,
+            "measured_denominator":1,"new_offers":0,"new_financial_commands":0,"new_latency_samples":0,
+            "selected100_status":"INCOMPLETE","actions2_to100":"NOT_RUN_IN_SLICE_B","finished_ns":ns(origin)});
+        checked(state.journal.sync_all(), "JOURNAL_IO")?;
+        write_new(&evidence_directory.join("trace.json"), &value)?;
+        return Ok(complete);
+    }
     if retained.is_some() {
         state.rows = export_stage_rows(&state.rows, true);
     }
@@ -6265,6 +6561,94 @@ mod plan_tests {
         let mut duplicate = value;
         duplicate["entries"][1]["action_index"] = json!(1);
         assert!(!retained_fixture_shape(duplicate));
+    }
+    #[test]
+    fn action1_actual_dispatch_router_never_enters_offer_producer_even_after_failure() {
+        let entered = std::cell::Cell::new(false);
+        for result in [Ok(()), Err(Failure("OBSERVATION_PENDING_FIXTURE"))] {
+            let routed = dispatch_observation_phase(
+                true,
+                || result,
+                || {
+                    entered.set(true);
+                    Ok(())
+                },
+            );
+            assert_eq!(routed.is_ok(), result.is_ok());
+            assert!(!entered.get());
+        }
+        assert!(dispatch_observation_phase(false, || panic!("wrong phase"), || Ok(())).is_ok());
+    }
+    #[test]
+    fn action1_completion_requires_exact_final_query_and_preserves_prior_offer_clock() {
+        let command = "47".repeat(16);
+        let tx = "57".repeat(32);
+        let mut reply = RuntimeResponse::new(ResponseStatus::Observed);
+        reply.command_id = Some(command.clone());
+        reply.transaction_id_hex = Some(tx.clone());
+        reply.command_progress = Some(CommandProgress::CheckpointIncluded);
+        let mut row = json!({"authenticated_final":true,"checkpointed":true,"spendable":true,"offered":false,"started_ns":null,"deadline_ns":null,
+            "original_retained_command_sha256":hash(command.as_bytes()),"original_retained_tx_id_hex":tx,"exact_sender_command_status":serde_json::to_value(&reply).unwrap()});
+        assert!(action1_complete(&row));
+        for progress in [
+            CommandProgress::Unknown,
+            CommandProgress::ProvedHeld,
+            CommandProgress::Released,
+        ] {
+            reply.command_progress = Some(progress);
+            row["exact_sender_command_status"] = serde_json::to_value(&reply).unwrap();
+            assert!(!action1_complete(&row));
+        }
+        reply.command_progress = Some(CommandProgress::CheckpointIncluded);
+        for wrong in ["command_id", "transaction_id_hex"] {
+            row["exact_sender_command_status"] = serde_json::to_value(&reply).unwrap();
+            row["exact_sender_command_status"][wrong] = json!("99".repeat(32));
+            assert!(!action1_complete(&row));
+        }
+        row["exact_sender_command_status"] = serde_json::to_value(&reply).unwrap();
+        row["started_ns"] = json!(1);
+        assert!(!action1_complete(&row));
+        row["started_ns"] = Value::Null;
+        row["exact_sender_command_status"] = Value::Null;
+        assert!(!action1_complete(&row));
+    }
+    #[test]
+    fn action1_phase_is_explicit_strict_and_retains_frozen100_population() {
+        let legacy = retained_input_shape_fixture();
+        assert!(retained_fixture_shape(legacy.clone()));
+        for invalid in [
+            Value::Null,
+            json!(false),
+            json!(true),
+            json!("observe_prior_action2"),
+            json!("selected100"),
+        ] {
+            let mut value = legacy.clone();
+            value["execution_phase"] = invalid;
+            assert!(serde_json::from_value::<RetainedM4Input>(value).is_err());
+        }
+        let mut value = legacy;
+        value["execution_phase"] = json!(ACTION1_PHASE);
+        value["bounds"] = json!({"reopen_seconds":180,"age_seconds":1,"release_seconds":599,"join_seconds":120,"driver_max_seconds":900});
+        let input: RetainedM4Input = serde_json::from_value(value.clone()).unwrap();
+        assert!(action1_only(Some(&input)) && retained_stage_shape(&input));
+        assert_eq!(input.entries.len(), 100);
+        assert_eq!(input.selected_action_indices, (1..=100).collect::<Vec<_>>());
+        value["stage_payment_count"] = json!(1);
+        assert!(!retained_fixture_shape(value));
+    }
+    #[test]
+    fn action1_phase_preserves_absolute_bounds_and_refuses_full_stage_budget() {
+        let mut value = retained_input_shape_fixture();
+        value["execution_phase"] = json!(ACTION1_PHASE);
+        assert!(!retained_fixture_shape(value.clone()));
+        value["bounds"] = json!({"reopen_seconds":180,"age_seconds":1,"release_seconds":599,"join_seconds":120,"driver_max_seconds":900});
+        assert!(retained_fixture_shape(value.clone()));
+        value["bounds"]["driver_max_seconds"] = json!(901);
+        assert!(!retained_fixture_shape(value.clone()));
+        value["bounds"]["driver_max_seconds"] = json!(900);
+        value["bounds"]["age_seconds"] = json!(120);
+        assert!(!retained_fixture_shape(value));
     }
     #[test]
     fn retained_stage_clock_and_absolute_bounds_do_not_rearm() {

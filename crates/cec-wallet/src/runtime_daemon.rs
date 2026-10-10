@@ -6,7 +6,7 @@ use crate::{
     indexed_store::IndexedStore,
     migration_v2::LockedLegacySource,
     runtime_actor::{ActorReport, RuntimeActor},
-    runtime_backend::{BackendReport, RuntimeBackend, RuntimeBackendConfig},
+    runtime_backend::{BackendReport, ObservationScope, RuntimeBackend, RuntimeBackendConfig},
     runtime_history::{self, HistoryConfig},
     secret_store,
     wallet_store::{IntentState, WalletStore},
@@ -107,6 +107,7 @@ pub struct RuntimeEnvironment {
     genesis: Arc<ApplicationGenesis>,
     inputs: TrustedInputs,
     shared_proof_pool: Option<Arc<rayon::ThreadPool>>,
+    observation_scope: Option<ObservationScope>,
 }
 impl RuntimeEnvironment {
     pub fn load(configuration: &Path) -> Result<Self> {
@@ -142,6 +143,7 @@ impl RuntimeEnvironment {
             genesis: Arc::new(genesis),
             inputs: TrustedInputs::from(&config),
             shared_proof_pool: None,
+            observation_scope: None,
         })
     }
     /// Explicit bounded computation sharing for multiple in-process wallets.
@@ -154,6 +156,14 @@ impl RuntimeEnvironment {
         }
         self.shared_proof_pool = Some(pool);
         Ok(self)
+    }
+    /// Restrict every actor admitted from this environment to authenticated
+    /// observation of one already offered ordinary transaction. This grants no
+    /// command, proof, submission, address or recovery authority. A recipient
+    /// uses None and cannot query or schedule any sender command.
+    pub fn with_observation_only(mut self, local_command: Option<[u8; 16]>, tx: [u8; 32]) -> Self {
+        self.observation_scope = Some(ObservationScope { local_command, tx });
+        self
     }
     pub fn start(
         &self,
@@ -217,6 +227,9 @@ impl RuntimeEnvironment {
         let object_files = objects.join("objects");
         let public_pages = public_pages(&config);
         let selected = selected_format(&config.keyring_dir)?;
+        if self.observation_scope.is_some() && selected != SelectedFormat::Joint {
+            return Err(RuntimeError::MigrationRequired);
+        }
         if let Some(trace) = trace {
             trace.branch(match selected {
                 SelectedFormat::Legacy => Branch::Legacy,
@@ -414,6 +427,11 @@ impl RuntimeEnvironment {
             .map_err(|_| RuntimeError::Admission)
         })?;
         backend.set_proof_pool(proof_pool);
+        if let Some(scope) = self.observation_scope {
+            backend
+                .set_observation_only(scope)
+                .map_err(|_| RuntimeError::Admission)?;
+        }
         backend.set_report_sink(report.clone());
         check_deadline(deadline)?;
         let actor = admission::measure(trace, Stage::ActorStart, || {

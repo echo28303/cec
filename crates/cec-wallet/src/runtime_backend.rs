@@ -642,7 +642,34 @@ fn add_history(total: &mut HistoryWork, next: HistoryWork) -> Result<(), ActorEr
 }
 /// Crate-private real backend. Only the daemon's pinned-genesis/rooted-store
 /// adapter constructs it; no raw bytes/head/boolean verification constructor.
+#[derive(Clone, Copy)]
+pub(crate) struct ObservationScope {
+    pub local_command: Option<[u8; 16]>,
+    pub tx: Id,
+}
+impl ObservationScope {
+    fn permits(&self, command: &TypedRuntimeCommand) -> bool {
+        match command {
+            TypedRuntimeCommand::Status
+            | TypedRuntimeCommand::Sync
+            | TypedRuntimeCommand::Stop
+            | TypedRuntimeCommand::History { .. } => true,
+            TypedRuntimeCommand::CommandStatus { command_id } => self
+                .local_command
+                .is_some_and(|local| local_id(command_id).is_ok_and(|id| id == local)),
+            TypedRuntimeCommand::ReceivedSpendability { tx_id_hex } => {
+                transaction_id(tx_id_hex).is_ok_and(|tx| tx == self.tx)
+            }
+            _ => false,
+        }
+    }
+}
 pub(crate) struct RuntimeBackend {
+    observation_scope: Option<ObservationScope>,
+    observation_refusals: u64,
+    financial_commands_started: u64,
+    address_allocation_invocations: u64,
+    financial_submissions: Arc<AtomicU64>,
     #[cfg(test)]
     turn_gate: Option<Arc<runtime_backend_fairness_tests::correctness_tests::WorkerGate>>,
     #[cfg(test)]
@@ -700,6 +727,7 @@ impl BackendReport {
     }
 }
 pub(crate) struct JobClock {
+    financial_submissions: Arc<AtomicU64>,
     origin: Instant,
     started: AtomicU64,
     finished: AtomicU64,
@@ -711,6 +739,7 @@ pub(crate) struct JobClock {
 impl JobClock {
     fn new(origin: Instant) -> Self {
         Self {
+            financial_submissions: Arc::new(AtomicU64::new(0)),
             origin,
             started: AtomicU64::new(0),
             finished: AtomicU64::new(0),
@@ -722,6 +751,10 @@ impl JobClock {
     }
     fn offset(&self) -> u64 {
         u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(0)
+    }
+    fn with_submission_counter(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.financial_submissions = counter;
+        self
     }
 }
 struct JobClockGuard(Arc<JobClock>);
@@ -762,6 +795,33 @@ fn index_json(work: cec_ledger::page_store::Work) -> serde_json::Value {
         cache_encoded_bytes,maximum_cache_encoded_bytes,syncs)
 }
 impl RuntimeBackend {
+    /// Installed once, before actor startup or any work dispatch. Never changes
+    /// retained scheduler policy, outboxes, reservations or signing history.
+    pub(crate) fn set_observation_only(
+        &mut self,
+        scope: ObservationScope,
+    ) -> Result<(), ActorError> {
+        if self.observation_scope.is_some() || !self.flights.is_empty() || self.scan.is_some() {
+            return Err(ActorError::Backend);
+        }
+        if let Some(local) = scope.local_command {
+            let intent = self.id(&hex::encode(local))?;
+            let row = self.row(&intent)?.ok_or(ActorError::Backend)?;
+            if !row.released
+                || row.tx != Some(scope.tx)
+                || row.association.original.is_some()
+                || row.association.kind != AssociationKind::Prepare
+            {
+                return Err(ActorError::Backend);
+            }
+            if !matches!(self.wallet.command_status(&intent).map_err(wallet_error)?, CommandStatus::Outbox { tx } if tx == scope.tx)
+            {
+                return Err(ActorError::Backend);
+            }
+        }
+        self.observation_scope = Some(scope);
+        Ok(())
+    }
     pub(crate) fn set_proof_pool(&mut self, pool: Arc<rayon::ThreadPool>) {
         self.proof_pool = pool;
         self.publish_report();
@@ -851,6 +911,11 @@ impl RuntimeBackend {
                 });
         *slot = Some(BackendReport {
             data: serde_json::json!({"schema":"cec-wallet-runtime-report-v1",
+            "observation_only":self.observation_scope.is_some(),
+            "observation_authority_refusals":self.observation_refusals,
+            "financial_command_dispatches":self.financial_commands_started,
+            "address_allocation_invocations":self.address_allocation_invocations,
+            "financial_network_submissions":self.financial_submissions.load(Ordering::Acquire),
             "clock_origin_id_hex":hex::encode(self.boot_epoch),
             "clock_scope":"one retained backend monotonic origin; different actor origins require driver observation offsets",
             "elapsed_ns":u64::try_from(self.report_origin.elapsed().as_nanos()).ok(),
@@ -1038,6 +1103,11 @@ impl RuntimeBackend {
         hash.update(context.profile);
         let sync_ticket = hash.finalize().into();
         let mut backend = Self {
+            observation_scope: None,
+            observation_refusals: 0,
+            financial_commands_started: 0,
+            address_allocation_invocations: 0,
+            financial_submissions: Arc::new(AtomicU64::new(0)),
             wallet,
             view,
             crypto,
@@ -1757,7 +1827,10 @@ impl RuntimeBackend {
             Flight {
                 ticket,
                 pool,
-                clock: Arc::new(JobClock::new(self.report_origin)),
+                clock: Arc::new(
+                    JobClock::new(self.report_origin)
+                        .with_submission_counter(self.financial_submissions.clone()),
+                ),
             },
         );
         Ok(ticket)
@@ -1938,6 +2011,28 @@ impl RuntimeBackend {
         Ok(response)
     }
     fn commands(&mut self, command: TypedRuntimeCommand) -> Result<RuntimeResponse, ActorError> {
+        if self
+            .observation_scope
+            .is_some_and(|scope| !scope.permits(&command))
+        {
+            self.observation_refusals = self
+                .observation_refusals
+                .checked_add(1)
+                .ok_or(ActorError::Counter)?;
+            return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
+        }
+        if matches!(
+            &command,
+            TypedRuntimeCommand::Prepare { .. }
+                | TypedRuntimeCommand::Send { .. }
+                | TypedRuntimeCommand::Recover { .. }
+                | TypedRuntimeCommand::Release { .. }
+        ) {
+            self.financial_commands_started = self
+                .financial_commands_started
+                .checked_add(1)
+                .ok_or(ActorError::Counter)?;
+        }
         match command {
             TypedRuntimeCommand::Status => {
                 let (status, _, generation) = self.wallet.runtime_status().map_err(wallet_error)?;
@@ -1986,6 +2081,10 @@ impl RuntimeBackend {
                 if self.row(&id)?.is_some() || self.export_row(&id)?.is_some() {
                     return Ok(RuntimeResponse::refused(ResponseCode::RuntimeRefused));
                 }
+                self.address_allocation_invocations = self
+                    .address_allocation_invocations
+                    .checked_add(1)
+                    .ok_or(ActorError::Counter)?;
                 let address = self.wallet.receive_for_command(id).map_err(wallet_error)?;
                 self.wallet
                     .refresh_view(&mut self.view)
@@ -2225,6 +2324,7 @@ impl Backend for RuntimeBackend {
                 ..
             } => {
                 let dispatch_ns = Some(clock.offset()).filter(|v| *v != 0);
+                clock.financial_submissions.fetch_add(1, Ordering::AcqRel);
                 let reported = post_blocking(
                     address,
                     &Request::ResolveRecovery {
@@ -2286,17 +2386,18 @@ impl Backend for RuntimeBackend {
                 let deadline = Instant::now()
                     .checked_add(config.job_timeout)
                     .ok_or(WorkerError::Failed)?;
-                let request = if recovery {
-                    Request::SubmitRecovery {
-                        payment_b64: cec_api::encode(&bytes),
-                    }
-                } else {
-                    Request::SubmitPayment {
-                        payment_b64: cec_api::encode(&bytes),
-                    }
-                };
                 let submit_invoked_ns = submit.then(|| clock.offset()).filter(|n| *n != 0);
                 let response = if submit {
+                    clock.financial_submissions.fetch_add(1, Ordering::AcqRel);
+                    let request = if recovery {
+                        Request::SubmitRecovery {
+                            payment_b64: cec_api::encode(&bytes),
+                        }
+                    } else {
+                        Request::SubmitPayment {
+                            payment_b64: cec_api::encode(&bytes),
+                        }
+                    };
                     post_blocking(
                         address,
                         &request,
@@ -2641,7 +2742,10 @@ impl RuntimeBackend {
                 Flight {
                     ticket,
                     pool: Pool::Network,
-                    clock: Arc::new(JobClock::new(self.report_origin)),
+                    clock: Arc::new(
+                        JobClock::new(self.report_origin)
+                            .with_submission_counter(self.financial_submissions.clone()),
+                    ),
                 },
             );
             self.export_inflight = true;
@@ -3323,7 +3427,10 @@ impl RuntimeBackend {
         };
         self.persist(None, false, false)?;
         let address = self.endpoint();
-        let clock = Arc::new(JobClock::new(self.report_origin));
+        let clock = Arc::new(
+            JobClock::new(self.report_origin)
+                .with_submission_counter(self.financial_submissions.clone()),
+        );
         self.flights.insert(
             id,
             Flight {
@@ -3347,6 +3454,9 @@ impl RuntimeBackend {
         &mut self,
         pool: Pool,
     ) -> Result<Option<WorkJob<NativeProofJob, NativeNetworkJob>>, ActorError> {
+        if self.observation_scope.is_some() && pool == Pool::Proof {
+            return Ok(None);
+        }
         if self.scan.is_some() {
             self.advance_scan()?;
             return Ok(None);
@@ -3383,7 +3493,10 @@ impl RuntimeBackend {
                 Flight {
                     ticket,
                     pool,
-                    clock: Arc::new(JobClock::new(self.report_origin)),
+                    clock: Arc::new(
+                        JobClock::new(self.report_origin)
+                            .with_submission_counter(self.financial_submissions.clone()),
+                    ),
                 },
             );
             return Ok(Some(WorkJob::Network {
@@ -3402,6 +3515,9 @@ impl RuntimeBackend {
                     cancel: self.sync_cancel.clone(),
                 },
             }));
+        }
+        if let Some(scope) = self.observation_scope {
+            return self.select_observation(scope);
         }
         if pool == Pool::Network {
             self.control_turn = !self.control_turn;
@@ -3648,6 +3764,77 @@ impl RuntimeBackend {
             }))
         }
     }
+
+    fn select_observation(
+        &mut self,
+        scope: ObservationScope,
+    ) -> Result<Option<WorkJob<NativeProofJob, NativeNetworkJob>>, ActorError> {
+        let Some(local) = scope.local_command else {
+            return Ok(None);
+        };
+        let intent = self.id(&hex::encode(local))?;
+        let mut row = self.row(&intent)?.ok_or(ActorError::Backend)?;
+        if !row.released || row.tx != Some(scope.tx) || row.association.original.is_some() {
+            return Err(ActorError::Backend);
+        }
+        if matches!(row.stage, Stage::CheckpointIncluded | Stage::Spendable)
+            || self.flights.contains_key(&intent)
+            || row.retry_after_ms > self.clock()?
+        {
+            return Ok(None);
+        }
+        // Genuine checkpoint inclusion is an observation commit. It is never a
+        // local timeout/ACK shortcut or permission to reserve another payment.
+        if self
+            .view
+            .applied(&scope.tx)
+            .map_err(|_| ActorError::Backend)?
+            .is_some()
+        {
+            let checked = self
+                .wallet
+                .inspect_inclusion(&self.crypto, &mut self.view, scope.tx)
+                .map_err(wallet_error)?;
+            self.wallet.apply_inclusion(checked).map_err(wallet_error)?;
+            self.wallet
+                .refresh_view(&mut self.view)
+                .map_err(wallet_error)?;
+            row.stage = Stage::CheckpointIncluded;
+            self.retire_runtime(&row)?;
+            self.phase(row.intent, "checkpoint_included_durable");
+            return Ok(None);
+        }
+        if row.stage == Stage::AuthenticatedFinal {
+            // Receipt authentication is durable, but checkpoint visibility can
+            // arrive in a later genuinely verified suffix. Retain the exact
+            // intent and wait for sync without another receipt or submission.
+            return Ok(None);
+        }
+        if row.stage != Stage::Outbox {
+            return Err(ActorError::Backend);
+        }
+        let ticket = self.flight(&mut row, Pool::Network)?;
+        let address = self.endpoint();
+        self.phase(row.intent, "observation_receipt_query_selected");
+        Ok(Some(WorkJob::Network {
+            ticket,
+            job: NativeNetworkJob::Outbox {
+                clock: self
+                    .flights
+                    .get(&intent)
+                    .ok_or(ActorError::Backend)?
+                    .clock
+                    .clone(),
+                submit: false,
+                ticket,
+                tx: scope.tx,
+                bytes: Zeroizing::new(Vec::new()),
+                recovery: false,
+                address,
+                config: self.config.clone(),
+            },
+        }))
+    }
 }
 
 impl RuntimeBackend {
@@ -3656,6 +3843,25 @@ impl RuntimeBackend {
         ticket: JobTicket,
         result: WorkerResult<ProofResult, NativeNetworkResult>,
     ) -> Result<Apply, ActorError> {
+        if let Some(scope) = self.observation_scope {
+            let permitted = ticket.id == self.sync_ticket
+                && matches!(
+                    &result,
+                    WorkerResult::Network(Ok(NativeNetworkResult::Sync { .. }
+                        | NativeNetworkResult::SyncNoChange { .. }
+                        | NativeNetworkResult::SyncFailed { .. }))
+                        | WorkerResult::Network(Err(_))
+                )
+                || scope.local_command.is_some_and(|local| {
+                    self.id(&hex::encode(local)).is_ok_and(|id| id == ticket.id)
+                }) && matches!(&result, WorkerResult::Network(Ok(NativeNetworkResult::Outbox { tx, submit_invoked_ns: None, admission_reported: false, .. })) if *tx == scope.tx)
+                || scope.local_command.is_some_and(|local| {
+                    self.id(&hex::encode(local)).is_ok_and(|id| id == ticket.id)
+                }) && matches!(&result, WorkerResult::Network(Err(_)));
+            if !permitted {
+                return Err(ActorError::Backend);
+            }
+        }
         let Some(flight) = self.flights.remove(&ticket.id) else {
             return Ok(Apply::StaleRetained);
         };

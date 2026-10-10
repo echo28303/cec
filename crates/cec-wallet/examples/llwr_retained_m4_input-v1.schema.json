@@ -40,6 +40,9 @@
     "entries"
   ],
   "properties": {
+    "execution_phase": {
+      "const": "observe_prior_action1"
+    },
     "attempt_id": {
       "type": "string",
       "minLength": 1
@@ -442,11 +445,14 @@
           "maximum": 55534
         },
         "age_seconds": {
-          "const": 120
+          "enum": [
+            1,
+            120
+          ]
         },
         "release_seconds": {
           "type": "integer",
-          "minimum": 625,
+          "minimum": 1,
           "maximum": 55534
         },
         "join_seconds": {
@@ -505,5 +511,42 @@
         }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "execution_phase"
+        ]
+      },
+      "then": {
+        "properties": {
+          "bounds": {
+            "properties": {
+              "age_seconds": {
+                "const": 1
+              },
+              "driver_max_seconds": {
+                "maximum": 3600
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "bounds": {
+            "properties": {
+              "age_seconds": {
+                "const": 120
+              },
+              "release_seconds": {
+                "minimum": 625
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
 }

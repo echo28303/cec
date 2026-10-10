@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import math
 import os
 from pathlib import Path
 import re
@@ -110,7 +111,8 @@ def observation_plan(value):
     selected = value.get("schema") == OBSERVATION_SCHEMA
     need(not selected or value.get("timing_policy") == TIMING_POLICY
          and (value.get("attempt_kind") == "fresh_initialization" or
-              value.get("attempt_kind") == "retained_continuation" and value.get("retained_mode") == "M4_RELEASE_ONLY_V1"), "WATCHDOG_OBSERVATION_SCOPE")
+              value.get("attempt_kind") == "retained_continuation" and value.get("retained_mode") in
+              ("M4_RELEASE_ONLY_V1", "M4_ACTION1_OBSERVATION_ONLY_V1")), "WATCHDOG_OBSERVATION_SCOPE")
     return selected
 
 
@@ -238,7 +240,8 @@ def validate(plan, S, *, executing=False):
         scenario = document(S,Path(configuration["scenario"]["path"]))
         retained = scenario.get("schema") == "cec-llwr-retained-m4-controller-plan-v1"
         need((value["attempt_kind"] == "retained_continuation" and scenario.get("attempt_kind") == "retained_continuation"
-              and scenario.get("network_attempt_id") == "B1-N9-11" and value.get("retained_mode") == "M4_RELEASE_ONLY_V1") if retained else
+              and scenario.get("network_attempt_id") == "B1-N9-11" and value.get("retained_mode") ==
+              ("M4_ACTION1_OBSERVATION_ONLY_V1" if scenario.get("execution_phase") == "observe_prior_action1" else "M4_RELEASE_ONLY_V1")) if retained else
              not observing or value["attempt_kind"] == "fresh_initialization", "WATCHDOG_RETAINED_STAGE_SCOPE")
         duration = adapter.observation_contract(configuration, S)
         need(observing == (duration is not None), "WATCHDOG_TIMING_POLICY_BINDING")
@@ -310,13 +313,18 @@ def result_contract(S, value):
         elif recipe == "healthy_b1":
             if retained:
                 need(observation_plan(value) and value.get("attempt_kind") == "retained_continuation"
-                     and value.get("retained_mode") == "M4_RELEASE_ONLY_V1", "NATIVE_RETAINED_RUNNER_SCOPE")
+                     and value.get("retained_mode") ==
+                     ("M4_ACTION1_OBSERVATION_ONLY_V1" if scenario.get("execution_phase") == "observe_prior_action1" else "M4_RELEASE_ONLY_V1"), "NATIVE_RETAINED_RUNNER_SCOPE")
                 adapter = load_finalizer()
                 configuration = adapter.configuration(Path(value["configuration"]["path"]),S)
                 need(adapter.observation_contract(configuration,S) is not None
                      and result.get("timing_policy") == value.get("timing_policy") == configuration["timing_policy"],
                      "NATIVE_RETAINED_TIMING_BINDING")
-                retained_m4_result_contract(result,scenario)
+                if scenario.get("execution_phase") == "observe_prior_action1":
+                    module = adapter.load(ROOT / "scripts/cec-llwr-benchmark-candidate.py", "llwr_m4_b_runner_contract")
+                    module.observation_module().result_contract(result,scenario)
+                else:
+                    retained_m4_result_contract(result,scenario)
             elif observation_plan(value):
                 adapter = load_finalizer()
                 configuration = adapter.configuration(Path(value["configuration"]["path"]), S)
@@ -398,9 +406,20 @@ def summary(result):
              "publication_deadline_monotonic")}
 
 
-def execute(plan):
+def observed_dimensions(value, observed):
+    if value.get("retained_mode") == "M4_ACTION1_OBSERVATION_ONLY_V1":
+        return dict(disposition=observed["disposition"],
+                    action1_payment_completion=observed["action1"]["payment_completion"],
+                    action1_recipient_spendability=observed["action1"]["recipient_spendability"])
+    return {key:observed[key] for key in ("target_status", "completion_status", "execution_status")}
+
+
+def execute(plan, absolute_deadline=None):
     S = supervisor()
     started = time.monotonic()
+    if absolute_deadline is not None:
+        need(type(absolute_deadline) in (int,float) and math.isfinite(absolute_deadline)
+             and absolute_deadline > started, "RUNNER_ABSOLUTE_DEADLINE")
     # A short preflight bound is included in the overall cap. The initial read
     # is bounded and does not run native commands or inspect private history.
     need(signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0), "TIMER_NOT_FRESH")
@@ -416,10 +435,10 @@ def execute(plan):
                "required_result": "NOT_OBSERVED", "phases": {},
                "budget_authority": "ROOT_LEDGER_ONLY", "native_started": False,
                "owned_remaining": None, "census_complete": False}
-    overall_end = started + 30
+    overall_end = min(started + 30, absolute_deadline) if absolute_deadline is not None else started + 30
     terminal_end = overall_end
     try:
-        signal.setitimer(signal.ITIMER_REAL, 30)
+        signal.setitimer(signal.ITIMER_REAL, max(.001, overall_end-time.monotonic()))
         # Establish a safe fresh receipt directory before validating the rest,
         # so deterministic configuration failures remain recorded too.
         preliminary = document(S, plan)
@@ -429,6 +448,8 @@ def execute(plan):
         if type(preliminary.get("whole_seconds")) in (int, float):
             need(0 < preliminary["whole_seconds"] <= deadline_ceiling(preliminary), "DEADLINE_SCHEMA")
             overall_end = started + preliminary["whole_seconds"]
+            if absolute_deadline is not None:
+                overall_end = min(overall_end, absolute_deadline)
             terminal_end = overall_end
             signal.setitimer(signal.ITIMER_REAL, max(.001, min(30, overall_end - time.monotonic())))
         value = validate(plan, S, executing=True)
@@ -500,7 +521,7 @@ def execute(plan):
         receipt["required_result_sha256"] = S.observe(Path(value["required_result"]["path"]))[0]
         receipt["observed_result_status"] = observed["status"]
         if observation_plan(value):
-            receipt.update({key:observed[key] for key in ("target_status", "completion_status", "execution_status")})
+            receipt.update(observed_dimensions(value,observed))
         if value["attempt_kind"] != "component_fixture":
             receipt["native_started"] = True
         for row in [*value["pins"], *value["helper_pins"].values()]:
@@ -550,10 +571,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("preflight", "execute"))
     parser.add_argument("--plan", required=True, type=Path)
+    parser.add_argument("--absolute-deadline",type=float)
     args = parser.parse_args()
     try:
         if args.command == "execute":
-            return execute(args.plan)
+            return execute(args.plan,args.absolute_deadline)
         validate(args.plan, supervisor())
         print("PREFLIGHT_PASS_NATIVE_NOT_STARTED")
         return 0

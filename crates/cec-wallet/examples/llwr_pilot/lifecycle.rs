@@ -54,7 +54,7 @@ fn counter_next(mut value: [u8; 11]) -> Result<[u8; 11]> {
     }
     Err(Failure("COUNTER_EXHAUSTED"))
 }
-fn inventory(
+pub(super) fn inventory(
     env: &RuntimeEnvironment,
     slot: &Slot,
     path: &Path,
@@ -70,7 +70,7 @@ fn inventory(
     )?;
     Ok(result)
 }
-fn inspect(
+pub(super) fn inspect(
     env: &RuntimeEnvironment,
     slot: &Slot,
     command: &str,
@@ -179,7 +179,7 @@ fn clean_inventory(i: &InventoryInspection) -> Result<()> {
         "SELECTED_WALLET_OBLIGATIONS",
     )
 }
-fn same_command(a: &CommandInspection, b: &CommandInspection) -> bool {
+pub(super) fn same_command(a: &CommandInspection, b: &CommandInspection) -> bool {
     a.command_id == b.command_id
         && a.kind == b.kind
         && a.payload_sha256 == b.payload_sha256

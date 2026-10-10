@@ -1093,6 +1093,350 @@ fn genuine_command_status_defers_during_scan_and_preserves_released_original() {
     plan.verify();
 }
 
+#[test]
+#[ignore = "fresh genuine protected synthetic wallet, one held proof, real actor IPC; explicit pinned component plan required"]
+fn genuine_action1_observation_only_dispatch_preserves_authority_and_outbox() {
+    let plan = Plan::load();
+    plan.verify();
+    let fixture = Fixture::fresh(&plan.fixture_root.join("action1-observation"), &plan);
+    let local = [71; 16];
+    let other = [72; 16];
+    let mut backend = fixture.migrate();
+    let intent = prepare(&mut backend, &fixture.address, local);
+    let tx = publish_held(&mut backend);
+    check(
+        backend
+            .set_observation_only(ObservationScope {
+                local_command: Some(local),
+                tx,
+            })
+            .is_err(),
+        "B_HELD_IS_NOT_PRIOR_OFFER",
+    );
+    must(
+        backend.commands(TypedRuntimeCommand::Release {
+            command_id: hex::encode(local),
+        }),
+        "B_PRIOR_RELEASE",
+    );
+    let queued = prepare(&mut backend, &fixture.address, other);
+    let financial = original_snapshot(&mut backend, tx);
+    let prior_intent = encoded(&must(
+        backend.wallet.store.intent_data(&intent),
+        "B_PRIOR_INTENT",
+    ));
+    let queued_intent = must(
+        backend.wallet.runtime_record(&key(COMMAND_PREFIX, &queued)),
+        "B_QUEUED_ROW",
+    )
+    .expect("B_QUEUED_PRESENT");
+    drop(backend);
+    let mut backend = fixture.reopen();
+    check(
+        backend
+            .set_observation_only(ObservationScope {
+                local_command: Some(local),
+                tx: [0; 32],
+            })
+            .is_err(),
+        "B_WRONG_TRANSACTION_REFUSED",
+    );
+    must(
+        backend.set_observation_only(ObservationScope {
+            local_command: Some(local),
+            tx,
+        }),
+        "B_SCOPE_BEFORE_ACTOR",
+    );
+    backend.meta.sync_after_ms = backend.clock().unwrap() + 100_000;
+    backend.meta.control_after_ms = 0;
+    backend.meta.discovery_after_ms = 0;
+    let scheduler_cursor = encoded(&(
+        &backend.control_turn,
+        &backend.meta.control_after_ms,
+        &backend.meta.discovery_after_ms,
+        &backend.meta.cursor,
+        &backend.meta.control_cursor,
+        &backend.meta.discovery_cursor,
+        &backend.meta.policy,
+    ));
+    check(
+        must(backend.select_work(Pool::Proof), "B_PROOF_SELECT").is_none(),
+        "B_NO_AUTOMATIC_PROOF",
+    );
+    let listener = must(
+        std::net::TcpListener::bind("127.0.0.1:0"),
+        "B_QUERY_TRANSPORT_BIND",
+    );
+    let mut config = fixture.backend_config();
+    config.endpoints = vec![listener.local_addr().unwrap()];
+    config.rpc_timeout = Duration::from_secs(3);
+    config.job_timeout = Duration::from_secs(5);
+    backend.config = Arc::new(config);
+    let responder = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, _) = listener.accept().expect("B_QUERY_TRANSPORT_ACCEPT");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut raw = Vec::new();
+        let mut block = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut block).expect("B_QUERY_TRANSPORT_READ");
+            check(n > 0 && raw.len() + n < 65536, "B_QUERY_TRANSPORT_BOUND");
+            raw.extend_from_slice(&block[..n]);
+            if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header = std::str::from_utf8(&raw[..split]).unwrap();
+                let length: usize = header
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(':')
+                            .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .map(|(_, value)| value.trim().parse().unwrap())
+                    })
+                    .expect("B_QUERY_TRANSPORT_LENGTH");
+                if raw.len() >= split + 4 + length {
+                    let request: serde_json::Value = must(
+                        serde_json::from_slice(&raw[split + 4..split + 4 + length]),
+                        "B_QUERY_TRANSPORT_CODEC",
+                    );
+                    check(
+                        request["operation"] == "get_artifact" && request["kind"] == "receipt",
+                        "B_ONLY_ACTUAL_RECEIPT_QUERY_NO_SUBMIT",
+                    );
+                    let body = must(
+                        serde_json::to_vec(&cec_api::Response::error(cec_api::Code::NotFound)),
+                        "B_QUERY_RESPONSE",
+                    );
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(header.as_bytes()).unwrap();
+                    stream.write_all(&body).unwrap();
+                    break;
+                }
+            }
+        }
+    });
+    let job = must(backend.select_work(Pool::Network), "B_QUERY_SELECT").expect("B_QUERY_SELECTED");
+    match job {
+        WorkJob::Network { ticket, job } => {
+            check(
+                matches!(&job, NativeNetworkJob::Outbox { submit: false, recovery: false, bytes, tx: exact, .. } if bytes.is_empty() && *exact == tx)
+                    && ticket.id == intent,
+                "B_EXACT_QUERY_ONLY_NO_PAYMENT_BYTES",
+            );
+            let result = must(RuntimeBackend::network(job), "B_ACTUAL_QUERY_WORKER");
+            must(responder.join(), "B_QUERY_TRANSPORT_JOIN");
+            check(
+                matches!(&result, NativeNetworkResult::Outbox { tx: exact, admission_reported: false, submit_invoked_ns: None, receipt: None, .. } if *exact == tx),
+                "B_QUERY_NOT_FINANCIAL_AUTHORITY",
+            );
+            must(
+                backend.apply_result(ticket, WorkerResult::Network(Ok(result))),
+                "B_QUERY_RESULT_REAL_BOUNDARY",
+            );
+        }
+        _ => panic!("B_WRONG_OBSERVATION_JOB"),
+    }
+    check(
+        scheduler_cursor.as_slice()
+            == encoded(&(
+                &backend.control_turn,
+                &backend.meta.control_after_ms,
+                &backend.meta.discovery_after_ms,
+                &backend.meta.cursor,
+                &backend.meta.control_cursor,
+                &backend.meta.discovery_cursor,
+                &backend.meta.policy,
+            ))
+            .as_slice(),
+        "B_NO_RECOVERY_OR_GENERAL_SCHEDULER_SWEEP",
+    );
+    let mut prior_row = must(backend.row(&intent), "B_ROW").unwrap();
+    prior_row.retry_after_ms = backend.clock().unwrap() + 100_000;
+    must(
+        backend.persist(Some(&prior_row), false, false),
+        "B_QUERY_BACKOFF",
+    );
+    let reports = Arc::new(std::sync::Mutex::new(None));
+    backend.set_report_sink(reports.clone());
+    let socket_root = PathBuf::from(
+        std::env::var_os("CEC_LLWR_M4B_SOCKET_ROOT").expect("B_SHORT_SOCKET_ROOT_REQUIRED"),
+    );
+    private_dir(&socket_root);
+    let socket = socket_root.join("w.sock");
+    let actor = must(
+        crate::runtime_actor::RuntimeActor::start(&socket, backend),
+        "B_REAL_ACTOR_START",
+    );
+    let blocked = vec![
+        TypedRuntimeCommand::Prepare {
+            command_id: hex::encode([73; 16]),
+            address: fixture.address.clone(),
+            amount: 100,
+        },
+        TypedRuntimeCommand::Send {
+            command_id: hex::encode([74; 16]),
+            address: fixture.address.clone(),
+            amount: 100,
+        },
+        TypedRuntimeCommand::Release {
+            command_id: hex::encode(local),
+        },
+        TypedRuntimeCommand::Recover {
+            command_id: hex::encode([75; 16]),
+            original_tx_id_hex: hex::encode(tx),
+        },
+        TypedRuntimeCommand::Receive {
+            command_id: hex::encode([76; 16]),
+        },
+        TypedRuntimeCommand::Resume,
+        TypedRuntimeCommand::Pause,
+        TypedRuntimeCommand::Policy {
+            policy: Scheduler::fresh([0; 32], [0; 32], [0; 32]).policy,
+        },
+        TypedRuntimeCommand::Export {
+            command_id: hex::encode([77; 16]),
+            path: plan
+                .fixture_root
+                .join("forbidden-export")
+                .display()
+                .to_string(),
+        },
+        TypedRuntimeCommand::CommandStatus {
+            command_id: hex::encode(other),
+        },
+        TypedRuntimeCommand::ReceivedSpendability {
+            tx_id_hex: hex::encode([0; 32]),
+        },
+    ];
+    let refusal_count = blocked.len();
+    for command in blocked {
+        let response = must(
+            crate::runtime_ipc::call(&socket, command),
+            "B_REAL_IPC_DISPATCH",
+        );
+        check(
+            response.status == ResponseStatus::Refused
+                && response.error_code == Some(ResponseCode::AuthorityGuarded),
+            "B_BEFORE_EFFECT_REFUSAL",
+        );
+    }
+    let observed = must(
+        crate::runtime_ipc::call(
+            &socket,
+            TypedRuntimeCommand::CommandStatus {
+                command_id: hex::encode(local),
+            },
+        ),
+        "B_EXACT_PRIOR_QUERY",
+    );
+    check(
+        observed.transaction_id_hex == Some(hex::encode(tx))
+            && observed.command_progress == Some(CommandProgress::Released),
+        "B_ACK_NOT_FINAL",
+    );
+    let result = must(actor.shutdown(), "B_REAL_ACTOR_SHUTDOWN");
+    check(
+        result.result.is_ok()
+            && result.stats.proof_jobs_started == 0
+            && result.stats.network_jobs_started == 0,
+        "B_ZERO_BACKGROUND_FINANCIAL_WORK",
+    );
+    let report = reports.lock().unwrap().as_ref().unwrap().as_json();
+    check(
+        report["observation_only"] == true
+            && report["observation_authority_refusals"] == refusal_count
+            && report["financial_command_dispatches"] == 0
+            && report["address_allocation_invocations"] == 0
+            && report["financial_network_submissions"] == 0,
+        "B_ACTUAL_DISPATCH_COUNTERS",
+    );
+    let mut backend = fixture.reopen();
+    check(
+        financial.as_slice() == original_snapshot(&mut backend, tx).as_slice()
+            && prior_intent.as_slice()
+                == encoded(&must(
+                    backend.wallet.store.intent_data(&intent),
+                    "B_PRIOR_INTENT_REOPEN",
+                ))
+                .as_slice()
+            && queued_intent.as_slice()
+                == must(
+                    backend.wallet.runtime_record(&key(COMMAND_PREFIX, &queued)),
+                    "B_QUEUED_REOPEN",
+                )
+                .unwrap()
+                .as_slice(),
+        "B_DURABLE_RESERVATIONS_OUTBOX_QUEUED_INTENT_UNCHANGED",
+    );
+    // Synthetic scheduler fixture for the state left by genuine receipt
+    // authentication. No receipt/network finality claim is made by this DATA.
+    must(
+        backend.set_observation_only(ObservationScope {
+            local_command: Some(local),
+            tx,
+        }),
+        "B_REOPEN_SCOPE",
+    );
+    backend.meta.sync_after_ms = backend.clock().unwrap() + 100_000;
+    let mut receipt_row = must(backend.row(&intent), "B_RECEIPT_ROW").unwrap();
+    receipt_row.observe_authenticated_final();
+    receipt_row.retry_after_ms = 0;
+    must(
+        backend.persist(Some(&receipt_row), false, false),
+        "B_RECEIPT_STAGE_FIXTURE",
+    );
+    check(
+        must(
+            backend.select_work(Pool::Network),
+            "B_RECEIPT_BEFORE_CHECKPOINT",
+        )
+        .is_none(),
+        "B_RECEIPT_RETAINS_NO_RESUBMIT_NO_FATAL",
+    );
+    check(
+        financial.as_slice() == original_snapshot(&mut backend, tx).as_slice(),
+        "B_RECEIPT_STAGE_NOT_UNLOCK_AUTHORITY",
+    );
+    backend.meta.sync_after_ms = 0;
+    let sync_job = must(
+        backend.select_work(Pool::Network),
+        "B_AUTHENTICATED_SUFFIX_SELECTION",
+    )
+    .expect("B_SUFFIX_JOB_SELECTED");
+    check(
+        matches!(
+            sync_job,
+            WorkJob::Network {
+                job: NativeNetworkJob::Sync { .. },
+                ..
+            }
+        ),
+        "B_REAL_SYNC_PATH_PRESERVED",
+    );
+    must(
+        backend.cancel_all_durable(DeferReason::Stopping),
+        "B_SUFFIX_CANCEL_RETAINS_LOCKS",
+    );
+    check(
+        !plan.fixture_root.join("forbidden-export").exists(),
+        "B_NO_FORBIDDEN_EXPORT",
+    );
+    write600(
+        &plan.fixture_root.join("observation-boundary-result.json"),
+        &must(
+            serde_json::to_vec(
+                &serde_json::json!({"schema":"cec-llwr-m4-action1-observation-component-v1","status":"PASS_COMPONENT","real_actor_ipc":true,"refused_commands":refusal_count,"automatic_proof_jobs":0,"financial_network_submissions":0,"exact_prior_receipt_query_only":true,"original_financial_authority_preserved":true,"native_continuations":0,"native_financial_outcome":"NOT_RUN"}),
+            ),
+            "B_RESULT_ENCODING",
+        ),
+    );
+    plan.verify();
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pin {

@@ -57,7 +57,7 @@ FROZEN = {
     "scripts/cec-llwr-benchmark.py": "b2e2923a9a014a4da1975697337270c317aaf8f0c15a99b5532d890faaf44256",
     "scripts/cec-llwr-baseline-continuation.py": "d36f65b6087d867c97791aca95b41b0b1f45f86f01f64a096d0a60d11037d107",
 }
-HELPERS = ("scripts/cec-lab", "scripts/cec_artifacts.py", "scripts/cec-nsr.py",
+HELPERS = ("scripts/cec-lab", "scripts/cec_artifacts.py", "scripts/cec-nsr.py", "scripts/cec_llwr_m4_observation.py",
            "scripts/cec-p1-native.py", "scripts/cec-contention-recovery.py", "scripts/cec-net-exec.py",
            "scripts/cec-scenarios.py", "tools/engine-observer/main.go",
            "artifacts/crypto-profile.json", "artifacts/crypto-lock.json", "artifacts/verification-key.bin",
@@ -1710,6 +1710,8 @@ def inner(args):
     load("scripts/cec-net-exec.py","llwr_candidate_net").drop_namespace_capabilities(libc)
     if healthy_profile(value):
         S = load("scripts/cec-llwr-owned-supervisor.py", "llwr_healthy_profile_supervisor")
+        if "execution_phase" in value and observation_module().selected(value):
+            return observation_module().controller(sys.modules[__name__], value, run, store, auxiliary, args, S, retained)
         return profile_controller(value, run, store, auxiliary, args, S, retained=retained)
     common = load("scripts/cec-contention-recovery.py","llwr_candidate_common")
     nsr = load("scripts/cec-nsr.py","llwr_candidate_nsr")
@@ -1923,6 +1925,11 @@ class ScopedSamples:
 RETAINED_SCHEMA = "cec-llwr-retained-m4-controller-plan-v1"
 RETAINED_INPUT_SCHEMA = "cec-llwr-retained-m4-input-v1"
 RETAINED_MODE = "M4_RELEASE_ONLY_V1"
+OBSERVATION_MODE = "M4_ACTION1_OBSERVATION_ONLY_V1"
+
+
+def observation_module():
+    return load("scripts/cec_llwr_m4_observation.py", "llwr_m4_observation")
 
 
 def retained_pin(row, maximum=128*1024**2):
@@ -1947,6 +1954,9 @@ def retained_closure(value):
         "run_directory", "output_directory", "socket_root", "original_scenario", "retained_input",
         "runtime_build", "auxiliary_build", "source_binding", "resource_policy", "cpu_envelope",
         "authorization_grant", "allowance_reference", "timing_policy", "deadlines"}
+    observation = "execution_phase" in value and observation_module().selected(value)
+    if observation:
+        required.add("execution_phase")
     need(type(value) is dict and set(value) == required and value["schema"] == RETAINED_SCHEMA
          and value.get("attempt_kind") == "retained_continuation" and value["network_attempt_id"] == "B1-N9-11"
          and value["attempt_id"] != value["network_attempt_id"] and value["timing_policy"] == TIMING_POLICY,
@@ -1962,7 +1972,7 @@ def retained_closure(value):
     # policy or written back. New envelope is only the continuation launch scope.
     expected = shape(original)
     need(all(original.get(k) == v for k,v in expected.items()), "RETAINED_ORIGINAL_SHAPE")
-    need(value["deadlines"] == original["deadlines"], "RETAINED_WHOLE_BOUNDS")
+    need(value["deadlines"] == (observation_module().deadlines() if observation else original["deadlines"]), "RETAINED_WHOLE_BOUNDS")
     try:
         rp.validate_snapshot(value["resource_policy"])
         rp.validate_cpu_envelope(value["cpu_envelope"], value["resource_policy"])
@@ -1975,6 +1985,9 @@ def retained_closure(value):
         "original_runner_cleanup","original_signed_input_closure","terminal_ledger","original_capacity_gate",
         "historical_runtime","new_auxiliary_role","source_applicability","original_cells","original_socket_root",
         "new_output_directory","historical_preparation_clock","bounds","entries","stage_payment_count","selected_action_indices"}
+    if observation:
+        keys.add("execution_phase")
+    need(("execution_phase" in data and observation_module().selected(data)) == observation, "M4_B_PHASE_BINDING")
     need(type(data) is dict and set(data) == keys and data["schema"] == RETAINED_INPUT_SCHEMA
          and all(data[k] == value[k] for k in ("timing_policy","attempt_id","attempt_kind","network_attempt_id","run_directory","run_id"))
          and data["prior_attempt_id"] == value["network_attempt_id"]
@@ -2101,7 +2114,10 @@ def retained_closure(value):
         matches = [e for e in events if e.get("index") == index and e.get("stage") == "prepare_request_retained"]
         need(len(matches) == 1 and matches[0].get("detail",{}).get("command_sha256") == entry["command_sha256"]
              and matches[0]["detail"].get("request_sha256") == entry["prepare_request_sha256"], "RETAINED_PREPARE_EVENT_BINDING")
-    retained_bounds(data["bounds"], value["deadlines"]["workload_seconds"])
+    if observation:
+        need(data["bounds"] == observation_module().driver_bounds(), "M4_B_DRIVER_BOUND")
+    else:
+        retained_bounds(data["bounds"], value["deadlines"]["workload_seconds"])
     old_capture_path = Path(original["output_directory"])/"signed-replay.json"
     need(signed.get("input_files_sha256",{}).get(str(old_capture_path.relative_to(run))) == digest(old_capture_path),
          "RETAINED_OLD_CAPTURE_CLOSURE")
@@ -2111,6 +2127,8 @@ def retained_closure(value):
          "RETAINED_OLD_CAPTURE_SCOPE")
     pins.append(dict(path=str(old_capture_path),sha256=digest(old_capture_path)))
     prior_stage = retained_prior_stage(data,old_m4,pins)
+    if observation:
+        need(prior_stage is not None and prior_stage["resumed_indices"] == [1], "M4_B_ORIGINAL_PRIOR_OFFER_REQUIRED")
     return dict(header=value,original=original,input=data,pins=pins,old_rows=old_rows,prior=prior,old_capture=old_capture,prior_stage=prior_stage)
 
 
@@ -2482,6 +2500,10 @@ def retained_preflight(args, charged=False, inner=False):
         need(digest(args.attempt_ledger) == contract["input"]["terminal_ledger"]["sha256"], "RETAINED_TERMINAL_LEDGER_CHANGED")
     store = load("scripts/cec_artifacts.py","llwr_retained_artifacts").Store(ROOT/".local/artifact-store")
     runtime,auxiliary = (store.select(value[name])[1] for name in ("runtime_build","auxiliary_build"))
+    if "execution_phase" in value and observation_module().selected(value):
+        descriptor_receipt = read(private(args.descriptor_preflight))
+        b.check_descriptor_preflight(contract["original"],descriptor_receipt)
+        descriptor_role_binding(descriptor_receipt,store.select(contract["original"]["auxiliary_build"])[1])
     need(auxiliary["roles"][ROLE]["sha256"] == contract["input"]["new_auxiliary_role"]["sha256"], "RETAINED_NEW_DRIVER_ROLE")
     provenance(auxiliary,value["source_binding"]["compiled_source_sha256"])
     lab = retained_lab(value,runtime)
@@ -2510,6 +2532,9 @@ def retained_preflight(args, charged=False, inner=False):
     effective = dict(contract["original"],attempt_id=value["attempt_id"],attempt_kind=value["attempt_kind"],
         output_directory=value["output_directory"],auxiliary_build=value["auxiliary_build"],source_binding=value["source_binding"],
         resource_policy=value["resource_policy"],cpu_envelope=value["cpu_envelope"],_retained_stage_mode=RETAINED_MODE)
+    if "execution_phase" in value and observation_module().selected(value):
+        effective.update(execution_phase=value["execution_phase"],deadlines=value["deadlines"],
+                         _retained_stage_mode=OBSERVATION_MODE)
     return effective,store,runtime,auxiliary,run,contract
 
 
@@ -2946,7 +2971,7 @@ def execute_profile(args, value, run):
     path = Path(value["output_directory"]) / "result.json"
     result = read(path) if path.exists() else {}
     clean = receipt["resources_closed"] is True and receipt["cleanup"]["remaining_owned"] == 0 and receipt["cleanup"]["census_complete"] is True
-    retained = value.get("_retained_stage_mode") == RETAINED_MODE
+    retained = value.get("_retained_stage_mode") in (RETAINED_MODE, OBSERVATION_MODE)
     expected_status = "PARTIAL" if retained else "PASS"
     passed = receipt["failure"] is None and receipt["exit_code"] == 0 and clean and result.get("status") == expected_status and result.get("cleanup") == "STOPPED_REAPED"
     return dict(status=expected_status if passed else "FAIL",cleanup="VERIFIED_STOPPED_REAPED" if clean else "FAILED",attempt_id=value["attempt_id"])
