@@ -1926,6 +1926,7 @@ RETAINED_SCHEMA = "cec-llwr-retained-m4-controller-plan-v1"
 RETAINED_INPUT_SCHEMA = "cec-llwr-retained-m4-input-v1"
 RETAINED_MODE = "M4_RELEASE_ONLY_V1"
 OBSERVATION_MODE = "M4_ACTION1_OBSERVATION_ONLY_V1"
+DELIVERY_MODE = "M4_ACTION1_ORIGINAL_DELIVERY_V1"
 
 
 def observation_module():
@@ -3052,7 +3053,7 @@ def execute_profile(args, value, run):
     path = Path(value["output_directory"]) / "result.json"
     result = read(path) if path.exists() else {}
     clean = receipt["resources_closed"] is True and receipt["cleanup"]["remaining_owned"] == 0 and receipt["cleanup"]["census_complete"] is True
-    retained = value.get("_retained_stage_mode") in (RETAINED_MODE, OBSERVATION_MODE)
+    retained = value.get("_retained_stage_mode") in (RETAINED_MODE, OBSERVATION_MODE, DELIVERY_MODE)
     expected_status = "PARTIAL" if retained else "PASS"
     passed = receipt["failure"] is None and receipt["exit_code"] == 0 and clean and result.get("status") == expected_status and result.get("cleanup") == "STOPPED_REAPED"
     return dict(status=expected_status if passed else "FAIL",cleanup="VERIFIED_STOPPED_REAPED" if clean else "FAILED",attempt_id=value["attempt_id"])

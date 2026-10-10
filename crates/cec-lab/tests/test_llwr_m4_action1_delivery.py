@@ -1,7 +1,14 @@
 """B2 accounting predicates; real scheduling/transport is exercised in Rust."""
 import copy
+import contextlib
+import io
 import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import test_llwr_m4_action1_observation as B
 C, M, R = B.C, B.M, B.R
@@ -75,6 +82,63 @@ class DeliveryAuthorityContracts(unittest.TestCase):
     def test_runner_mode_is_separate(self):
         self.assertEqual(R.retained_action_mode(dict(execution_phase=M.DELIVERY_PHASE)),M.DELIVERY_MODE)
         self.assertEqual(R.retained_action_mode(dict(execution_phase=M.PHASE)),M.MODE)
+
+
+class ControllerExitContracts(unittest.TestCase):
+    """Actual outer controller/CLI classification; no native payment fixture."""
+    def invoke(self, mode, *, status='PARTIAL', inner_exit=0, failure=None,
+               resources_closed=True, remaining=0, census_complete=True,
+               cleanup='STOPPED_REAPED', cli=False):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);(root/'evidence').mkdir();output=root/'controller';output.mkdir()
+            plan=root/'plan.json';C.atomic(plan,{})
+            C.atomic(output/'result.json',dict(status=status,cleanup=cleanup))
+            value=dict(attempt_id='component-delivery-exit',attempt_kind='retained_continuation',
+                output_directory=str(output),deadlines=dict(whole_seconds=2500),
+                _retained_stage_mode=mode)
+            args=SimpleNamespace(plan=plan,attempt_ledger=root/'ledger.json',
+                descriptor_preflight=root/'descriptor.json')
+            receipt=dict(failure=failure,exit_code=inner_exit,resources_closed=resources_closed,
+                cleanup=dict(remaining_owned=remaining,census_complete=census_complete))
+            supervisor=SimpleNamespace(supervise=lambda *a,**k:copy.deepcopy(receipt))
+            with patch.object(C,'enforce_declared_cpu_envelope'),patch.object(C,'runtime_environment',return_value={}), \
+                    patch.object(C,'load',return_value=supervisor):
+                if not cli:
+                    return C.execute_profile(args,value,SimpleNamespace(path=root))
+                argv=['candidate','execute','--plan',str(plan),'--attempt-ledger',str(args.attempt_ledger),
+                    '--descriptor-preflight',str(args.descriptor_preflight)]
+                stdout=io.StringIO()
+                with patch.object(sys,'argv',argv),contextlib.redirect_stdout(stdout), \
+                        patch.object(C,'execute',side_effect=lambda parsed:C.execute_profile(parsed,value,SimpleNamespace(path=root))):
+                    code=C.main()
+                return code,json.loads(stdout.getvalue())
+
+    def test_all_retained_modes_accept_clean_scoped_partial(self):
+        for mode in (C.RETAINED_MODE,M.MODE,M.DELIVERY_MODE):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.invoke(mode)['status'],'PARTIAL')
+
+    def test_delivery_cli_returns_zero_for_clean_scoped_partial(self):
+        code,result=self.invoke(M.DELIVERY_MODE,cli=True)
+        self.assertEqual(code,0)
+        self.assertEqual(result['status'],'PARTIAL')
+        self.assertEqual(result['cleanup'],'VERIFIED_STOPPED_REAPED')
+
+    def test_delivery_does_not_mask_failed_exit_or_incomplete_cleanup(self):
+        cases=[dict(inner_exit=1),dict(failure='CHILD_FAILED'),dict(resources_closed=False),
+               dict(remaining=1),dict(census_complete=False),dict(cleanup='FAILED'),
+               dict(status='FAIL'),dict(status='PASS')]
+        for case in cases:
+            with self.subTest(case=case):
+                code,result=self.invoke(M.DELIVERY_MODE,cli=True,**case)
+                self.assertEqual(code,1)
+                self.assertEqual(result['status'],'FAIL')
+
+    def test_ordinary_and_unknown_modes_still_require_pass(self):
+        for mode in (None,'UNRECOGNIZED_RETAINED_MODE'):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.invoke(mode)['status'],'FAIL')
+                self.assertEqual(self.invoke(mode,status='PASS')['status'],'PASS')
 
 
 if __name__=='__main__':unittest.main()
