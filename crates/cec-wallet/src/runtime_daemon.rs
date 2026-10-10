@@ -33,7 +33,9 @@ use std::{
 pub mod admission;
 #[path = "runtime_inspection.rs"]
 mod inspection;
-pub use crate::runtime_backend::{ReleasedDeliveryInspection, ReleasedDeliveryScope};
+pub use crate::runtime_backend::{
+    ReleasedDeliveryInspection, ReleasedDeliveryScope, SelectedOriginalReleaseScope,
+};
 use admission::{Branch, Stage, Trace};
 pub use inspection::{InventoryInspection, OwnedNoteInspection};
 
@@ -110,6 +112,8 @@ pub struct RuntimeEnvironment {
     shared_proof_pool: Option<Arc<rayon::ThreadPool>>,
     observation_scope: Option<ObservationScope>,
     delivery_scope: Option<ReleasedDeliveryScope>,
+    selected_release_scope: Option<SelectedOriginalReleaseScope>,
+    selected_recipient_transactions: Option<Vec<Id>>,
 }
 impl RuntimeEnvironment {
     pub fn load(configuration: &Path) -> Result<Self> {
@@ -147,6 +151,8 @@ impl RuntimeEnvironment {
             shared_proof_pool: None,
             observation_scope: None,
             delivery_scope: None,
+            selected_release_scope: None,
+            selected_recipient_transactions: None,
         })
     }
     /// Explicit bounded computation sharing for multiple in-process wallets.
@@ -173,12 +179,48 @@ impl RuntimeEnvironment {
     pub fn with_released_delivery(mut self, scope: ReleasedDeliveryScope) -> Result<Self> {
         if self.observation_scope.is_some()
             || self.delivery_scope.is_some()
+            || self.selected_release_scope.is_some()
             || (scope.network_id, scope.profile_id)
                 != (self.context().network, self.context().profile)
         {
             return Err(RuntimeError::Configuration);
         }
         self.delivery_scope = Some(scope);
+        Ok(self)
+    }
+    /// Release and deliver one exact selected original Prepare. The actor
+    /// refuses every other financial, address, proof, and recovery command.
+    pub fn with_selected_original_release(
+        mut self,
+        scope: SelectedOriginalReleaseScope,
+    ) -> Result<Self> {
+        if self.observation_scope.is_some()
+            || self.delivery_scope.is_some()
+            || self.selected_release_scope.is_some()
+            || (scope.delivery.network_id, scope.delivery.profile_id)
+                != (self.context().network, self.context().profile)
+        {
+            return Err(RuntimeError::Configuration);
+        }
+        self.selected_release_scope = Some(scope);
+        Ok(self)
+    }
+    /// Observation-only recipient for the exact remaining original payments.
+    pub fn with_selected_recipient_observation(mut self, transactions: Vec<Id>) -> Result<Self> {
+        if transactions.is_empty()
+            || transactions.len() > 99
+            || transactions
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != transactions.len()
+            || self.observation_scope.is_some()
+            || self.delivery_scope.is_some()
+            || self.selected_release_scope.is_some()
+        {
+            return Err(RuntimeError::Configuration);
+        }
+        self.selected_recipient_transactions = Some(transactions);
         Ok(self)
     }
     pub fn start(
@@ -453,6 +495,16 @@ impl RuntimeEnvironment {
         if let Some(scope) = self.delivery_scope {
             backend
                 .set_released_delivery(scope)
+                .map_err(|_| RuntimeError::Admission)?;
+        }
+        if let Some(scope) = self.selected_release_scope {
+            backend
+                .set_selected_original_release(scope)
+                .map_err(|_| RuntimeError::Admission)?;
+        }
+        if let Some(transactions) = &self.selected_recipient_transactions {
+            backend
+                .set_selected_recipient_observation(transactions.clone())
                 .map_err(|_| RuntimeError::Admission)?;
         }
         backend.set_report_sink(report.clone());

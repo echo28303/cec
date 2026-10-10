@@ -112,7 +112,7 @@ def observation_plan(value):
     need(not selected or value.get("timing_policy") == TIMING_POLICY
          and (value.get("attempt_kind") == "fresh_initialization" or
               value.get("attempt_kind") == "retained_continuation" and value.get("retained_mode") in
-              ("M4_RELEASE_ONLY_V1", "M4_ACTION1_OBSERVATION_ONLY_V1", "M4_ACTION1_ORIGINAL_DELIVERY_V1")), "WATCHDOG_OBSERVATION_SCOPE")
+              ("M4_RELEASE_ONLY_V1", "M4_ACTION1_OBSERVATION_ONLY_V1", "M4_ACTION1_ORIGINAL_DELIVERY_V1", "M4_COMPLETED1_REMAINING99_V1")), "WATCHDOG_OBSERVATION_SCOPE")
     return selected
 
 
@@ -123,7 +123,8 @@ def deadline_ceiling(value):
 
 
 def retained_action_mode(scenario):
-    return {"observe_prior_action1":"M4_ACTION1_OBSERVATION_ONLY_V1",
+    return {"complete_prior1_release_remaining99":"M4_COMPLETED1_REMAINING99_V1",
+            "observe_prior_action1":"M4_ACTION1_OBSERVATION_ONLY_V1",
             "deliver_prior_action1":"M4_ACTION1_ORIGINAL_DELIVERY_V1"}.get(
                 scenario.get("execution_phase"), "M4_RELEASE_ONLY_V1")
 
@@ -331,6 +332,9 @@ def result_contract(S, value):
                     module.observation_module().result_contract(result,scenario)
                 else:
                     retained_m4_result_contract(result,scenario)
+                    if scenario.get("execution_phase") == "complete_prior1_release_remaining99":
+                        module = adapter.load(ROOT / "scripts/cec-llwr-benchmark-candidate.py", "llwr_m4_c_runner_contract")
+                        module.completion_module().result_contract(module,result,scenario)
             elif observation_plan(value):
                 adapter = load_finalizer()
                 configuration = adapter.configuration(Path(value["configuration"]["path"]), S)

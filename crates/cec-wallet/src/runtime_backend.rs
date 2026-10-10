@@ -695,9 +695,18 @@ impl ReleasedDeliveryScope {
     }
     fn permits_bytes(self, tx: Id, bytes: &[u8]) -> bool {
         tx == self.transaction_id
+            && cec_crypto::transaction_id(bytes) == self.transaction_id
             && bytes.len() == cec_crypto::PAYMENT_BYTES
             && <Id>::from(Sha256::digest(bytes)) == self.outbox_sha256
     }
+}
+/// One original proved Prepare, selected by its exact retained request and bytes.
+/// This permits only releasing that original command; it never permits proving,
+/// preparing, changing recipients, allocating addresses, or enabling recovery.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SelectedOriginalReleaseScope {
+    pub delivery: ReleasedDeliveryScope,
+    pub prepare_request_sha256: Id,
 }
 /// Owner-local persisted DATA read before scheduler boot/backoff rebasing.
 #[derive(Serialize)]
@@ -858,6 +867,8 @@ pub(crate) fn inspect_released_delivery_state(
     })
 }
 pub(crate) struct RuntimeBackend {
+    selected_release_scope: Option<SelectedOriginalReleaseScope>,
+    selected_recipient_transactions: Option<Vec<Id>>,
     observation_scope: Option<ObservationScope>,
     delivery_scope: Option<ReleasedDeliveryScope>,
     delivery_refusals: u64,
@@ -1131,6 +1142,103 @@ impl RuntimeBackend {
         self.delivery_scope = Some(scope);
         Ok(())
     }
+    pub(crate) fn set_selected_original_release(
+        &mut self,
+        scope: SelectedOriginalReleaseScope,
+    ) -> Result<(), ActorError> {
+        if self.observation_scope.is_some()
+            || self.delivery_scope.is_some()
+            || !self.flights.is_empty()
+            || self.scan.is_some()
+            || (
+                scope.delivery.network_id,
+                scope.delivery.profile_id,
+                scope.delivery.wallet_id,
+            ) != (self.meta.network, self.meta.profile, self.meta.wallet)
+        {
+            return Err(ActorError::Backend);
+        }
+        self.validate_selected_original(scope)?;
+        self.delivery_scope = Some(scope.delivery);
+        self.selected_release_scope = Some(scope);
+        Ok(())
+    }
+    fn validate_selected_original(
+        &mut self,
+        scope: SelectedOriginalReleaseScope,
+    ) -> Result<(), ActorError> {
+        let row = self
+            .row(&scope.delivery.intent())?
+            .ok_or(ActorError::Backend)?;
+        if row.association.kind != AssociationKind::Prepare
+            || row.association.original.is_some()
+            || row.tx != Some(scope.delivery.transaction_id)
+            || !matches!(
+                row.stage,
+                Stage::Outbox
+                    | Stage::AuthenticatedFinal
+                    | Stage::CheckpointIncluded
+                    | Stage::Spendable
+            )
+            || !matches!(self.wallet.command_status(&row.intent).map_err(wallet_error)?, CommandStatus::Outbox { tx } if tx == scope.delivery.transaction_id)
+        {
+            return Err(ActorError::Backend);
+        }
+        let request = crate::runtime_ipc::RuntimeRequest {
+            schema: crate::runtime_ipc::SCHEMA.into(),
+            command: TypedRuntimeCommand::Prepare {
+                command_id: hex::encode(scope.delivery.local_command),
+                address: row.association.address.ok_or(ActorError::Backend)?,
+                amount: row.association.amount.ok_or(ActorError::Backend)?,
+            },
+        };
+        if <Id>::from(Sha256::digest(&*encode(&request)?)) != scope.prepare_request_sha256 {
+            return Err(ActorError::Backend);
+        }
+        let operation = self
+            .wallet
+            .store
+            .operation(&scope.delivery.transaction_id)
+            .map_err(wallet_error)?
+            .ok_or(ActorError::Backend)?;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(cec_crypto::PAYMENT_BYTES));
+        self.wallet
+            .store
+            .stream_blob(&operation.bytes, &mut *bytes)
+            .map_err(wallet_error)?;
+        if !scope
+            .delivery
+            .permits_bytes(scope.delivery.transaction_id, &bytes)
+        {
+            return Err(ActorError::Backend);
+        }
+        Ok(())
+    }
+    pub(crate) fn set_selected_recipient_observation(
+        &mut self,
+        transactions: Vec<Id>,
+    ) -> Result<(), ActorError> {
+        if transactions.is_empty()
+            || transactions.len() > 99
+            || transactions
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != transactions.len()
+            || self.observation_scope.is_some()
+            || self.delivery_scope.is_some()
+            || !self.flights.is_empty()
+            || self.scan.is_some()
+        {
+            return Err(ActorError::Backend);
+        }
+        self.observation_scope = Some(ObservationScope {
+            local_command: None,
+            tx: transactions[0],
+        });
+        self.selected_recipient_transactions = Some(transactions);
+        Ok(())
+    }
     fn restricted_observation(&self) -> Option<ObservationScope> {
         self.observation_scope
             .or_else(|| self.delivery_scope.map(ReleasedDeliveryScope::observation))
@@ -1259,7 +1367,14 @@ impl RuntimeBackend {
             "completed_native_turns":self.replay_turns,"completed_native_turn_evictions":self.replay_evictions,
             "receipt_authentication_only_ns":null,"receipt_authentication_only_ns_reason":"WalletV2 combines genuine authentication and coherent private receipt commit; combined duration is traced",
             "open_bootstrap_ns":null,"open_bootstrap_ns_reason":"startup occurs before this retained backend owns the selected wallet"});
-                let delivery = serde_json::json!({"released_delivery_only":self.delivery_scope.is_some(),
+                let delivery = serde_json::json!({"selected_original_release_only":self.selected_release_scope.is_some(),"released_delivery_only":self.delivery_scope.is_some(),
+                "selected_original_scope":self.selected_release_scope.map(|scope| serde_json::json!({
+                    "network_id_hex":hex::encode(scope.delivery.network_id),"profile_id_hex":hex::encode(scope.delivery.profile_id),
+                    "wallet_id_hex":hex::encode(scope.delivery.wallet_id),"command_id":hex::encode(scope.delivery.local_command),
+                    "transaction_id_hex":hex::encode(scope.delivery.transaction_id),"outbox_sha256":hex::encode(scope.delivery.outbox_sha256),
+                    "prepare_request_sha256":hex::encode(scope.prepare_request_sha256),"required_verified_height":scope.delivery.required_verified_height})),
+                "selected_recipient_observation_only":self.selected_recipient_transactions.is_some(),
+                "selected_recipient_transaction_count":self.selected_recipient_transactions.as_ref().map(Vec::len),
                 "released_delivery_authority_refusals":self.delivery_refusals,
                 "released_delivery_stop_reason":self.delivery_stop_reason,
                 "released_delivery_attempts":self.financial_submissions.load(Ordering::Acquire),
@@ -1433,6 +1548,8 @@ impl RuntimeBackend {
         hash.update(context.profile);
         let sync_ticket = hash.finalize().into();
         let mut backend = Self {
+            selected_release_scope: None,
+            selected_recipient_transactions: None,
             observation_scope: None,
             delivery_scope: None,
             delivery_refusals: 0,
@@ -2348,9 +2465,36 @@ impl RuntimeBackend {
         Ok(response)
     }
     fn commands(&mut self, command: TypedRuntimeCommand) -> Result<RuntimeResponse, ActorError> {
+        let selected_recipient_query =
+            self.selected_recipient_transactions
+                .as_ref()
+                .is_some_and(|txs| {
+                    matches!(&command, TypedRuntimeCommand::ReceivedSpendability { tx_id_hex }
+                if transaction_id(tx_id_hex).is_ok_and(|tx| txs.contains(&tx)))
+                });
+        // Selected-100 scopes expose only exact command/receipt observations.
+        // General History paging can include foreign commands and is refused.
+        let foreign_history = (self.selected_release_scope.is_some()
+            || self.selected_recipient_transactions.is_some())
+            && matches!(&command, TypedRuntimeCommand::History { .. });
+        let foreign_recipient = self
+            .selected_recipient_transactions
+            .as_ref()
+            .is_some_and(|txs| {
+                matches!(&command, TypedRuntimeCommand::ReceivedSpendability { tx_id_hex }
+                if !transaction_id(tx_id_hex).is_ok_and(|tx| txs.contains(&tx)))
+            });
+        let selected_release = self.selected_release_scope.is_some_and(|scope| {
+            matches!(&command, TypedRuntimeCommand::Release { command_id }
+                if local_id(command_id).is_ok_and(|id| id == scope.delivery.local_command))
+        });
         if self
             .restricted_observation()
             .is_some_and(|scope| !scope.permits(&command))
+            && !selected_release
+            && !selected_recipient_query
+            || foreign_history
+            || foreign_recipient
         {
             let refusals = if self.delivery_scope.is_some() {
                 &mut self.delivery_refusals
@@ -2569,6 +2713,9 @@ impl RuntimeBackend {
             TypedRuntimeCommand::Release { command_id } => {
                 if self.scan.is_some() {
                     return Ok(deferred());
+                }
+                if let Some(scope) = self.selected_release_scope {
+                    self.validate_selected_original(scope)?;
                 }
                 let id = self.id(&command_id)?;
                 let Some(mut row) = self.row(&id)? else {
@@ -4199,8 +4346,17 @@ impl RuntimeBackend {
         };
         let intent = self.id(&hex::encode(local))?;
         let mut row = self.row(&intent)?.ok_or(ActorError::Backend)?;
-        if !row.released || row.tx != Some(scope.tx) || row.association.original.is_some() {
+        if row.tx != Some(scope.tx) || row.association.original.is_some() {
             return Err(ActorError::Backend);
+        }
+        if !row.released {
+            if self.selected_release_scope.is_some() {
+                return Ok(None);
+            }
+            return Err(ActorError::Backend);
+        }
+        if let Some(selected) = self.selected_release_scope {
+            self.validate_selected_original(selected)?;
         }
         if matches!(row.stage, Stage::CheckpointIncluded | Stage::Spendable)
             || self.flights.contains_key(&intent)

@@ -43,7 +43,8 @@
     "execution_phase": {
       "enum": [
         "observe_prior_action1",
-        "deliver_prior_action1"
+        "deliver_prior_action1",
+        "complete_prior1_release_remaining99"
       ]
     },
     "attempt_id": {
@@ -280,6 +281,123 @@
         },
         "prior_signed_capture": {
           "$ref": "#/$defs/pin"
+        }
+      }
+    },
+    "completed_action1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "checkpoint",
+        "independent_result",
+        "payment_adjudication",
+        "signed_capture",
+        "final_command",
+        "final_recipient_inventory",
+        "final_sender_inventory",
+        "trace"
+      ],
+      "properties": {
+        "checkpoint": {
+          "$ref": "#/$defs/pin"
+        },
+        "independent_result": {
+          "$ref": "#/$defs/pin"
+        },
+        "payment_adjudication": {
+          "$ref": "#/$defs/pin"
+        },
+        "signed_capture": {
+          "$ref": "#/$defs/pin"
+        },
+        "final_command": {
+          "$ref": "#/$defs/pin"
+        },
+        "final_recipient_inventory": {
+          "$ref": "#/$defs/pin"
+        },
+        "final_sender_inventory": {
+          "$ref": "#/$defs/pin"
+        },
+        "trace": {
+          "$ref": "#/$defs/pin"
+        }
+      }
+    },
+    "remaining_bindings": {
+      "type": "array",
+      "minItems": 99,
+      "maxItems": 99,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "action_index",
+          "original_transaction_id_hex"
+        ],
+        "properties": {
+          "action_index": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 100
+          },
+          "original_transaction_id_hex": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "prior_continuations": {
+      "type": "array",
+      "maxItems": 17,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ledger",
+          "root",
+          "controller",
+          "trace",
+          "independent_result"
+        ],
+        "properties": {
+          "ledger": {
+            "$ref": "#/$defs/pin"
+          },
+          "root": {
+            "$ref": "#/$defs/pin"
+          },
+          "controller": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/pin"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "trace": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/pin"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "independent_result": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/pin"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
         }
       }
     }
@@ -540,7 +658,15 @@
       "if": {
         "required": [
           "execution_phase"
-        ]
+        ],
+        "properties": {
+          "execution_phase": {
+            "enum": [
+              "observe_prior_action1",
+              "deliver_prior_action1"
+            ]
+          }
+        }
       },
       "then": {
         "properties": {
@@ -591,6 +717,46 @@
         "not": {
           "required": [
             "delivery_binding"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "execution_phase": {
+            "const": "complete_prior1_release_remaining99"
+          }
+        },
+        "required": [
+          "execution_phase"
+        ]
+      },
+      "then": {
+        "required": [
+          "completed_action1",
+          "remaining_bindings",
+          "prior_continuations"
+        ]
+      },
+      "else": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "completed_action1"
+              ]
+            },
+            {
+              "required": [
+                "remaining_bindings"
+              ]
+            },
+            {
+              "required": [
+                "prior_continuations"
+              ]
+            }
           ]
         }
       }

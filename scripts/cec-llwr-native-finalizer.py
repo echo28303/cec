@@ -32,7 +32,7 @@ RECIPES = {
 HELPERS = ("scripts/cec-lab", "scripts/cec_artifacts.py", "scripts/cec-contention-recovery.py",
            "scripts/cec-net-exec.py", "scripts/cec-llwr-runner.py",
            "scripts/cec-llwr-native-finalizer.py", "scripts/cec-llwr-owned-supervisor.py",
-           "scripts/cec_llwr_m4_observation.py")
+           "scripts/cec_llwr_m4_observation.py", "scripts/cec_llwr_m4_completion.py")
 
 
 class Refused(RuntimeError):
@@ -171,6 +171,8 @@ def observation_contract(c, S):
     module = load(controller, "llwr_completion_observation_contract")
     if scenario.get("schema") == module.RETAINED_SCHEMA:
         contract = module.retained_closure(scenario)
+        if module.selected_completion(scenario):
+            return module.completion_module().durations()
         if module.observation_module().selected(scenario):
             return module.observation_module().durations()
         return contract["original"]["completion_observation_durations"]
@@ -446,7 +448,7 @@ def retained_m4_census(c,S,module,scenario,native,run,verified,ids,authenticatio
     need(journal == native["cells"][0].get("late_and_offer_events"), "NATIVE_RETAINED_JOURNAL_DISAGREEMENT")
     if contract.get("prior_stage") is not None:
         summary = native["cells"][0]
-        need(summary.get("new_offer_population") == 99 and summary.get("prior_offer_observation_population") == 1
+        need(summary.get("new_offer_population") == 99 and summary.get("prior_offer_observation_population") == (0 if module.selected_completion(scenario) else 1)
              and summary.get("newly_offered_selected") == sum(row.get("offered") is True for row in rows)
              and summary.get("previously_offered_selected_observed") == sum(type(row.get("resumed_observation_started_ns")) is int for row in rows)
              and summary.get("prior_stage") == contract["prior_stage"]
@@ -660,7 +662,7 @@ def finalize(config_path, output):
         return process_fixture(preliminary, S, local(str(output)))
     c = configuration(config_path, S)
     scenario = S.read_json(Path(c["scenario"]["path"]), mode=0o600)[0]
-    if scenario.get("execution_phase") is not None:
+    if scenario.get("execution_phase") in ("observe_prior_action1", "deliver_prior_action1"):
         module = load(Path(c["controller"]["path"]), "llwr_complete_native_controller")
         need(module.observation_module().selected(scenario), "M4_B_FINALIZER_SCOPE")
         return module.observation_module().finalize(module, sys.modules[__name__], c, S, output, config_path)
@@ -732,6 +734,14 @@ def finalize(config_path, output):
             SimpleNamespace(path=run,manifest=manifest,manifest_hash=S.observe(run/"manifest.json")[0],
                             binary=lambda role:str(run/manifest["binaries"][role]["file"])),S,logs,deadline)
         pilot.retained_prefix(SimpleNamespace(path=run),retained_contract["old_capture"],verified,authentication)
+        if module.selected_completion(scenario):
+            b2 = module.retained_document(retained_contract["input"]["completed_action1"]["signed_capture"])
+            b2_final = pilot.retained_prefix(SimpleNamespace(path=run),b2,verified,authentication)
+            before_capture = native["before_signed_replay"]
+            need(b2_final == native.get("b2_to_final")
+                and pilot.retained_prefix(SimpleNamespace(path=run),b2,before_capture,authentication) == native.get("b2_to_before")
+                and pilot.retained_prefix(SimpleNamespace(path=run),before_capture,verified,authentication) == native.get("before_to_final"),
+                "M4_C_PREFIX_DISAGREEMENT")
     if c["recipe"] == "two_payment_pilot":
         logs = output / "prefix-authentication"
         logs.mkdir(mode=0o700)
@@ -772,6 +782,11 @@ def finalize(config_path, output):
                      SimpleNamespace(path=run, manifest=manifest, manifest_hash=S.observe(run / "manifest.json")[0]), verified,
                      authentication)
     need(monetary.get("status") == "PASS", "NATIVE_ACCOUNTING_REQUIRED")
+    selected_payments = None
+    if retained and module.selected_completion(scenario):
+        selected_payments = module.completion_module().verify_payments(module,sys.modules[__name__],c,S,
+            retained_contract,native,SimpleNamespace(path=run),verified,output,deadline,authentication)
+        positive = positive and selected_payments["complete"] == 100
     healthy_m5 = retained_m4_m5(retained_contract,S) if retained else None
     if not retained and c["recipe"] == "healthy_b1" and scenario.get("measurement_profile") == "LLWR-HEALTHY-M1M5-COMPLETION":
         positive = positive and monetary["unique_effects"] == module.shape(scenario)["expected_full_effects"] \
@@ -804,6 +819,12 @@ def finalize(config_path, output):
                       retained_stage_status="PASS" if positive else "FAIL",stage_payment_count=100,
                       original_status="FAIL",full_m4_status="INCOMPLETE",out_of_stage_payments=900,
                       owner_decision_required=True,automatic_continuation_allowed=False)
+    if selected_payments is not None:
+        # Payment accounting survives a separate workload/wrapper failure.
+        # The outer runner still requires its own successful exit and cleanup.
+        result.update(disposition="PASS_M4_C_SELECTED100" if selected_payments["status"] == "PASS" else "PARTIAL_M4_C",
+            selected100_accounting=selected_payments,completed_before_c_count=1,new_offer_population=99,
+            b2_to_final=native["b2_to_final"],selected100_status="COMPLETE" if selected_payments["complete"] == 100 else "INCOMPLETE")
     if healthy_m5 is not None:
         result["healthy_m5_independent_verification"] = healthy_m5
     S.publish(output / "result.json", result)

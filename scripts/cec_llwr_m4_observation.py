@@ -226,7 +226,7 @@ def effect_census(C, contract, before, final, before_capture, final_capture, run
         spent_count=slots, tree_size=slots, new_authorized_payments=0, new_offered_payments=0)
 
 
-def state_inventory(C, contract):
+def state_inventory(C, contract, selected_indices=(1,)):
     """File-only selector/authorization census, without opening any wallet.
 
     Immutable rooted object contents are authenticated by wallet opening and
@@ -237,7 +237,7 @@ def state_inventory(C, contract):
     data = contract["input"]
     plan = C.retained_document(data["reference_plan"])
     configs = sorted({a[k] for a in plan["actions"] for k in ("sender_config","recipient_config")})
-    chosen = {plan["actions"][1][k] for k in ("sender_config","recipient_config")}
+    chosen = {plan["actions"][i][k] for i in selected_indices for k in ("sender_config","recipient_config")}
     selected_slots = sorted(configs.index(name) for name in chosen)
     protected, selected_files, retained_heads, directories, clients = {}, {}, {}, {}, {}
     roots = set()
@@ -294,7 +294,7 @@ def state_inventory(C, contract):
                 r"[0-9a-f]{32}\.(?:request\.json|receipt\.json|delivery\.lock)",child.name),"M4_B_CLIENT_FILE")
             file(child,selected_files if mutable else protected)
             if mutable:clients[str(child)]=selected_files[str(child)]
-    C.need(len(selected_slots) == 2,"M4_B_SELECTED_WALLET_COUNT")
+    C.need(len(selected_slots) == len(chosen) and len(selected_slots) >= 2,"M4_B_SELECTED_WALLET_COUNT")
     return dict(schema="cec-llwr-observation-protected-selectors-v1",protected=protected,selected=selected_files,
         selected_retained_heads=retained_heads,selected_slots=selected_slots,selected_clients=clients,
         protected_directories=directories,immutable_object_full_byte_census="NOT_RUN")

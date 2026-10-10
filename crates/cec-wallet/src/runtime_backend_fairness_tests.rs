@@ -1440,9 +1440,24 @@ fn genuine_action1_observation_only_dispatch_preserves_authority_and_outbox() {
 #[test]
 #[ignore = "fresh genuine protected wallet, released exact outbox, real actor and loopback transport; explicit pinned component plan required"]
 fn genuine_action1_released_delivery_exact_retry_boundary() {
+    exact_retry_boundary(false)
+}
+#[test]
+#[ignore = "fresh genuine two-original protected wallet, scoped actor and loopback transport; explicit pinned component plan required"]
+fn genuine_selected_original_release_restart_boundary() {
+    exact_retry_boundary(true)
+}
+fn exact_retry_boundary(selected: bool) {
     let plan = Plan::load();
     plan.verify();
-    let fixture = Fixture::fresh(&plan.fixture_root.join("action1-delivery"), &plan);
+    let fixture = Fixture::fresh(
+        &plan.fixture_root.join(if selected {
+            "selected-original-release"
+        } else {
+            "action1-delivery"
+        }),
+        &plan,
+    );
     let local = [81; 16];
     let foreign = [82; 16];
     let queued = [83; 16];
@@ -1464,6 +1479,48 @@ fn genuine_action1_released_delivery_exact_retry_boundary() {
         outbox_sha256: Sha256::digest(submission.bytes()).into(),
         required_verified_height: backend.view.height(),
     };
+    let prepare_request = |address: String, amount: u64| crate::runtime_ipc::RuntimeRequest {
+        schema: crate::runtime_ipc::SCHEMA.into(),
+        command: TypedRuntimeCommand::Prepare {
+            command_id: hex::encode(local),
+            address,
+            amount,
+        },
+    };
+    let prepare_digest: Id =
+        Sha256::digest(&*encoded(&prepare_request(fixture.address.clone(), 100))).into();
+    let selected_scope = SelectedOriginalReleaseScope {
+        delivery: scope,
+        prepare_request_sha256: prepare_digest,
+    };
+    if selected {
+        for wrong in [
+            prepare_request(format!("{}x", fixture.address), 100),
+            prepare_request(fixture.address.clone(), 99),
+        ] {
+            check(
+                backend
+                    .set_selected_original_release(SelectedOriginalReleaseScope {
+                        prepare_request_sha256: Sha256::digest(&*encoded(&wrong)).into(),
+                        ..selected_scope
+                    })
+                    .is_err(),
+                "C_WRONG_RECIPIENT_OR_VALUE_REFUSED",
+            );
+        }
+        must(
+            backend.set_selected_original_release(selected_scope),
+            "C_HELD_SCOPE",
+        );
+        backend.meta.sync_after_ms = backend.clock().unwrap() + 100_000;
+        check(
+            must(backend.select_work(Pool::Proof), "C_HELD_NO_PROOF").is_none()
+                && must(backend.select_work(Pool::Network), "C_HELD_NO_NETWORK").is_none(),
+            "C_HELD_SCOPE_WAIT_ONLY",
+        );
+        backend.selected_release_scope = None;
+        backend.delivery_scope = None;
+    }
     check(
         backend.set_released_delivery(scope).is_err(),
         "B2_UNRELEASED_REFUSED",
@@ -1557,15 +1614,33 @@ fn genuine_action1_released_delivery_exact_retry_boundary() {
         },
     ] {
         check(
-            backend.set_released_delivery(bad).is_err(),
+            (if selected {
+                backend.set_selected_original_release(SelectedOriginalReleaseScope {
+                    delivery: bad,
+                    ..selected_scope
+                })
+            } else {
+                backend.set_released_delivery(bad)
+            })
+            .is_err(),
             "B2_FOREIGN_SCOPE_REFUSED",
         );
     }
     must(
-        backend.set_released_delivery(ReleasedDeliveryScope {
-            required_verified_height: scope.required_verified_height + 1,
-            ..scope
-        }),
+        if selected {
+            backend.set_selected_original_release(SelectedOriginalReleaseScope {
+                delivery: ReleasedDeliveryScope {
+                    required_verified_height: scope.required_verified_height + 1,
+                    ..scope
+                },
+                ..selected_scope
+            })
+        } else {
+            backend.set_released_delivery(ReleasedDeliveryScope {
+                required_verified_height: scope.required_verified_height + 1,
+                ..scope
+            })
+        },
         "B2_PREFIX_GATE_SCOPE",
     );
     backend.meta.sync_after_ms = backend.clock().unwrap() + 100_000;
@@ -1682,7 +1757,11 @@ fn genuine_action1_released_delivery_exact_retry_boundary() {
         backend.config = Arc::new(config);
         backend.meta.sync_after_ms = backend.clock().unwrap() + 100_000;
         must(
-            backend.set_released_delivery(scope),
+            if selected {
+                backend.set_selected_original_release(selected_scope)
+            } else {
+                backend.set_released_delivery(scope)
+            },
             "B2_SCOPE_BEFORE_ACTOR",
         );
     };
@@ -1774,7 +1853,7 @@ fn genuine_action1_released_delivery_exact_retry_boundary() {
         "B2_ACTOR_FIRST",
     );
     let actor = crate::runtime_daemon::RuntimeHandle::fixture_actor(actor, reports.clone());
-    let blocked = vec![
+    let mut blocked = vec![
         TypedRuntimeCommand::Prepare {
             command_id: hex::encode([84; 16]),
             address: fixture.address.clone(),
@@ -1810,6 +1889,27 @@ fn genuine_action1_released_delivery_exact_retry_boundary() {
             tx_id_hex: hex::encode(foreign_tx),
         },
     ];
+    if selected {
+        blocked.retain(|command| !matches!(command, TypedRuntimeCommand::Release { command_id } if command_id == &hex::encode(local)));
+        blocked.push(TypedRuntimeCommand::History {
+            kind: crate::runtime_ipc::HistoryKind::Operations,
+            cursor: None,
+            limit: 10,
+        });
+        let r = must(
+            crate::runtime_ipc::call(
+                &socket,
+                TypedRuntimeCommand::Release {
+                    command_id: hex::encode(local),
+                },
+            ),
+            "C_EXACT_RELEASE_IPC",
+        );
+        check(
+            r.status == ResponseStatus::Observed && r.error_code.is_none(),
+            "C_EXACT_RELEASE_ALLOWED",
+        );
+    }
     let refused = blocked.len();
     for command in blocked {
         let response = must(crate::runtime_ipc::call(&socket, command), "B2_REAL_IPC");
@@ -1861,7 +1961,7 @@ fn genuine_action1_released_delivery_exact_retry_boundary() {
     let report = reports.lock().unwrap().as_ref().unwrap().as_json();
     check(
         report["released_delivery_authority_refusals"] == refused
-            && report["financial_command_dispatches"] == 0
+            && report["financial_command_dispatches"] == if selected { 1 } else { 0 }
             && report["address_allocation_invocations"] == 0
             && report["released_delivery_submissions"][0]["response_class"] == "TRANSPORT_UNKNOWN",
         "B2_ACTUAL_FIRST_BOUNDARY_EVIDENCE",
@@ -1980,6 +2080,56 @@ fn genuine_action1_released_delivery_exact_retry_boundary() {
         );
     }
     drop(backend);
+    if selected {
+        let mut recipient = fixture.reopen();
+        recipient.meta.sync_after_ms = recipient.clock().unwrap() + 100_000;
+        must(
+            recipient.set_selected_recipient_observation(vec![tx, foreign_tx]),
+            "C_RECIPIENT_SCOPE",
+        );
+        let recipient_reports = Arc::new(Mutex::new(None));
+        recipient.set_report_sink(recipient_reports.clone());
+        let recipient_socket = socket_root.join("recipient.sock");
+        let actor = must(
+            crate::runtime_actor::RuntimeActor::start(&recipient_socket, recipient),
+            "C_RECIPIENT_ACTOR",
+        );
+        let actor =
+            crate::runtime_daemon::RuntimeHandle::fixture_actor(actor, recipient_reports.clone());
+        for command in [
+            TypedRuntimeCommand::Release {
+                command_id: hex::encode(local),
+            },
+            TypedRuntimeCommand::CommandStatus {
+                command_id: hex::encode(local),
+            },
+            TypedRuntimeCommand::ReceivedSpendability {
+                tx_id_hex: hex::encode([0; 32]),
+            },
+            TypedRuntimeCommand::History {
+                kind: crate::runtime_ipc::HistoryKind::Operations,
+                cursor: None,
+                limit: 10,
+            },
+        ] {
+            let reply = must(
+                crate::runtime_ipc::call(&recipient_socket, command),
+                "C_RECIPIENT_IPC",
+            );
+            check(
+                reply.status == ResponseStatus::Refused
+                    && reply.error_code == Some(ResponseCode::AuthorityGuarded),
+                "C_RECIPIENT_OBSERVATION_ONLY",
+            );
+        }
+        let (_, report) = must(actor.shutdown_with_snapshot(), "C_RECIPIENT_CLOSE");
+        let report = report.expect("C_RECIPIENT_TERMINAL_REPORT");
+        check(
+            report["financial_network_submissions"] == 0
+                && report["financial_command_dispatches"] == 0,
+            "C_RECIPIENT_ZERO_AUTHORITY",
+        );
+    }
     let mut guarded = fixture.reopen();
     guarded.meta.sync_after_ms = guarded.clock().unwrap() + 100_000;
     must(
@@ -2048,12 +2198,14 @@ fn genuine_action1_released_delivery_exact_retry_boundary() {
     );
     drop(guarded);
     write600(
-        &plan
-            .fixture_root
-            .join("released-delivery-boundary-result.json"),
+        &plan.fixture_root.join(if selected {
+            "selected-original-release-boundary-result.json"
+        } else {
+            "released-delivery-boundary-result.json"
+        }),
         &must(
             serde_json::to_vec(
-                &serde_json::json!({"schema":"cec-llwr-m4-action1-delivery-component-v1","status":"PASS_COMPONENT","real_actor_ipc":true,"actual_original_exact_submissions":3,"response_loss_reopen_retry":true,"foreign_financial_jobs":0,"new_financial_commands":0,"new_proof_jobs":0,"address_allocations":0,"node_refusal_stops_retry":true,"native_financial_outcome":"NOT_RUN"}),
+                &serde_json::json!({"schema":if selected {"cec-llwr-m4-c-release-component-v1"} else {"cec-llwr-m4-action1-delivery-component-v1"},"status":"PASS_COMPONENT","real_actor_ipc":true,"actual_original_exact_submissions":3,"response_loss_reopen_retry":true,"foreign_financial_jobs":0,"new_financial_commands":if selected {1} else {0},"new_proof_jobs":0,"address_allocations":0,"node_refusal_stops_retry":true,"native_financial_outcome":"NOT_RUN"}),
             ),
             "B2_RESULT_CODEC",
         ),

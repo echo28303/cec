@@ -57,7 +57,7 @@ FROZEN = {
     "scripts/cec-llwr-benchmark.py": "b2e2923a9a014a4da1975697337270c317aaf8f0c15a99b5532d890faaf44256",
     "scripts/cec-llwr-baseline-continuation.py": "d36f65b6087d867c97791aca95b41b0b1f45f86f01f64a096d0a60d11037d107",
 }
-HELPERS = ("scripts/cec-lab", "scripts/cec_artifacts.py", "scripts/cec-nsr.py", "scripts/cec_llwr_m4_observation.py",
+HELPERS = ("scripts/cec-lab", "scripts/cec_artifacts.py", "scripts/cec-nsr.py", "scripts/cec_llwr_m4_observation.py", "scripts/cec_llwr_m4_completion.py",
            "scripts/cec-p1-native.py", "scripts/cec-contention-recovery.py", "scripts/cec-net-exec.py",
            "scripts/cec-scenarios.py", "tools/engine-observer/main.go",
            "artifacts/crypto-profile.json", "artifacts/crypto-lock.json", "artifacts/verification-key.bin",
@@ -298,6 +298,10 @@ def completion_observation_durations():
 
 def completed(row, execution_deadline_ns):
     """Authenticated original completion; a late result is never timely."""
+    if row.get("completed_before_c") is True:
+        return (row.get("status") == "LATE" and row.get("completion_evidence") is not None
+            and all(row.get(k) is True for k in ("authenticated_final","checkpointed","spendable"))
+            and all(row.get(k) is None for k in ("started_ns","deadline_ns","finished_ns")))
     return (row.get("status") in ("PASS", "LATE")
         and all(row.get(key) is True for key in ("authenticated_final", "checkpointed", "spendable"))
         and type(row.get("finished_ns")) is int and type(execution_deadline_ns) is int
@@ -945,7 +949,7 @@ def validate_trace(cell, trace, reference_sha, concurrent_sha, manifest_sha, exe
                  and bind.get("m4_preparation_shared_rayon_pool_width") is None
                  and bind.get("m4_preparation_resources") is None
                  and bind.get("initializer_scope") == "HISTORICAL_DECLARATION_NO_INITIALIZATION_IN_CONTINUATION"
-                 and bind.get("stage_scope") == "OWNER_SELECTED_STAGE100_DIAGNOSTIC_ORIGINAL_FULL1000_PLAN_IMMUTABLE"
+                 and bind.get("stage_scope") == ("M4_COMPLETED1_REMAINING99_V1" if cell.get("retained_completed_payments") == 1 else "OWNER_SELECTED_STAGE100_DIAGNOSTIC_ORIGINAL_FULL1000_PLAN_IMMUTABLE")
                  and bind["arrival_interval_ms"] == cell["arrival_interval_ms"]
                  and bind["offered_interval_ms"] == (100-cell.get("retained_resumed_payments",0))*cell["arrival_interval_ms"], "ACTUAL_RETAINED_STAGE100_RESOURCES")
         else:
@@ -984,6 +988,7 @@ def validate_trace(cell, trace, reference_sha, concurrent_sha, manifest_sha, exe
     expected = sum(a["sample"] == "measured" for a in cell["actions"])
     need(trace["measured_denominator"] == expected, "MEASURED_DENOMINATOR")
     for index, (row, action) in enumerate(zip(rows,cell["actions"])):
+        need(not row.get("completed_before_c") or cell.get("retained_completed_payments") == 1 and index == 0, "M4_C_CARRY_SCOPE")
         need(row["index"] == index and row["sample"] == action["sample"] and row["status"] in TERMINALS[:-1], "TRACE_ACTION_PARTITION")
         for key in ("dispatched", "admitted"):
             need(row.get(key) is None or type(row[key]) is bool, "OBSERVATION_TRISTATE")
@@ -1003,7 +1008,7 @@ def validate_trace(cell, trace, reference_sha, concurrent_sha, manifest_sha, exe
         need(trace.get("completion_status") != "COMPLETE" or trace_completed(trace), "FALSE_AUTHENTICATED_COMPLETION")
     if cell.get("release_profile") == RELEASE_PROFILE_V3 and cell["cell"] == "M4" and (trace["status"] == "PASS" or observing and trace_completed(trace)):
         age = trace.get("release_capacity_observation",{}).get("public_age",{})
-        need(age.get("status") == "PASS_NATIVE_ANCESTRY_AGE_ONLY" and age.get("anchor_population") == cell.get("retained_stage_payments",1000)
+        need(age.get("status") == "PASS_NATIVE_ANCESTRY_AGE_ONLY" and age.get("anchor_population") == cell.get("retained_age_population",cell.get("retained_stage_payments",1000))
              and age.get("current_tip_bracket_equal") is True and age.get("before_after_equal") is True
              and type(age.get("max_suffix_checkpoints")) is int and age["max_suffix_checkpoints"] >= 0
              and type(age.get("max_all_raw_suffix_entries")) is int and age["max_all_raw_suffix_entries"] >= 0
@@ -1030,7 +1035,7 @@ def validate_age_journal_reference(path, detail, trace):
     """Authenticate the compact live age event against its full private receipt."""
     expected = trace.get("release_capacity_observation",{}).get("public_age")
     need(type(expected) is dict and expected.get("status") == "PASS_NATIVE_ANCESTRY_AGE_ONLY"
-         and type(expected.get("anchor_population")) is int and expected["anchor_population"] in (100,1000),
+         and type(expected.get("anchor_population")) is int and expected["anchor_population"] in (99,100,1000),
          "M4_AGE_JOURNAL_TRACE_BINDING")
     need(type(detail) is dict and detail.get("schema") == "cec-llwr-m4-age-journal-reference-v1"
          and detail.get("full_receipt_preserved_in_trace") is True,
@@ -1710,7 +1715,7 @@ def inner(args):
     load("scripts/cec-net-exec.py","llwr_candidate_net").drop_namespace_capabilities(libc)
     if healthy_profile(value):
         S = load("scripts/cec-llwr-owned-supervisor.py", "llwr_healthy_profile_supervisor")
-        if "execution_phase" in value and observation_module().selected(value):
+        if "execution_phase" in value and not selected_completion(value) and observation_module().selected(value):
             return observation_module().controller(sys.modules[__name__], value, run, store, auxiliary, args, S, retained)
         return profile_controller(value, run, store, auxiliary, args, S, retained=retained)
     common = load("scripts/cec-contention-recovery.py","llwr_candidate_common")
@@ -1927,6 +1932,15 @@ RETAINED_INPUT_SCHEMA = "cec-llwr-retained-m4-input-v1"
 RETAINED_MODE = "M4_RELEASE_ONLY_V1"
 OBSERVATION_MODE = "M4_ACTION1_OBSERVATION_ONLY_V1"
 DELIVERY_MODE = "M4_ACTION1_ORIGINAL_DELIVERY_V1"
+COMPLETION_MODE = "M4_COMPLETED1_REMAINING99_V1"
+
+
+def completion_module():
+    return load("scripts/cec_llwr_m4_completion.py", "llwr_m4_completion")
+
+
+def selected_completion(value):
+    return completion_module().selected(value)
 
 
 def observation_module():
@@ -1955,7 +1969,10 @@ def retained_closure(value):
         "run_directory", "output_directory", "socket_root", "original_scenario", "retained_input",
         "runtime_build", "auxiliary_build", "source_binding", "resource_policy", "cpu_envelope",
         "authorization_grant", "allowance_reference", "timing_policy", "deadlines"}
-    observation = "execution_phase" in value and observation_module().selected(value)
+    completing = selected_completion(value)
+    observation = "execution_phase" in value and not completing and observation_module().selected(value)
+    if completing:
+        required.update(("execution_phase", "grant_terminal_ledger"))
     if observation:
         required.add("execution_phase")
         if "grant_terminal_ledger" in value or "grant_prior_admission_review" in value:
@@ -1975,7 +1992,7 @@ def retained_closure(value):
     # policy or written back. New envelope is only the continuation launch scope.
     expected = shape(original)
     need(all(original.get(k) == v for k,v in expected.items()), "RETAINED_ORIGINAL_SHAPE")
-    need(value["deadlines"] == (observation_module().deadlines() if observation else original["deadlines"]), "RETAINED_WHOLE_BOUNDS")
+    need(value["deadlines"] == (completion_module().deadlines() if completing else observation_module().deadlines() if observation else original["deadlines"]), "RETAINED_WHOLE_BOUNDS")
     try:
         rp.validate_snapshot(value["resource_policy"])
         rp.validate_cpu_envelope(value["cpu_envelope"], value["resource_policy"])
@@ -1988,11 +2005,14 @@ def retained_closure(value):
         "original_runner_cleanup","original_signed_input_closure","terminal_ledger","original_capacity_gate",
         "historical_runtime","new_auxiliary_role","source_applicability","original_cells","original_socket_root",
         "new_output_directory","historical_preparation_clock","bounds","entries","stage_payment_count","selected_action_indices"}
+    if completing:
+        keys.update(("execution_phase", "completed_action1", "remaining_bindings", "prior_continuations"))
     if observation:
         keys.add("execution_phase")
         if observation_module().delivery(value):
             keys.add("delivery_binding")
-    need(("execution_phase" in data and observation_module().selected(data)) == observation, "M4_B_PHASE_BINDING")
+    need(("execution_phase" in data and not selected_completion(data) and observation_module().selected(data)) == observation, "M4_B_PHASE_BINDING")
+    need(selected_completion(data) == completing, "M4_C_EXACT_PHASE_BINDING")
     need(not observation or data.get("execution_phase") == value["execution_phase"], "M4_B_EXACT_PHASE_BINDING")
     need(type(data) is dict and set(data) == keys and data["schema"] == RETAINED_INPUT_SCHEMA
          and all(data[k] == value[k] for k in ("timing_policy","attempt_id","attempt_kind","network_attempt_id","run_directory","run_id"))
@@ -2120,6 +2140,8 @@ def retained_closure(value):
         matches = [e for e in events if e.get("index") == index and e.get("stage") == "prepare_request_retained"]
         need(len(matches) == 1 and matches[0].get("detail",{}).get("command_sha256") == entry["command_sha256"]
              and matches[0]["detail"].get("request_sha256") == entry["prepare_request_sha256"], "RETAINED_PREPARE_EVENT_BINDING")
+    if completing:
+        need(data["bounds"] == completion_module().driver_bounds(), "M4_C_DRIVER_BOUND")
     if observation:
         need(data["bounds"] == observation_module().driver_bounds(), "M4_B_DRIVER_BOUND")
     else:
@@ -2146,6 +2168,8 @@ def retained_grant_baseline(value,data,pins):
     Only the source-bound, pre-native episode-budget refusal is supported. This
     does not skip a native observation or rearm any historical invocation.
     """
+    if selected_completion(value):
+        return completion_module().baseline(sys.modules[__name__], value, data, pins)
     if observation_module().delivery(value):
         return observation_module().delivery_baseline(sys.modules[__name__], value, data, pins)
     baseline = retained_document(data["terminal_ledger"])
@@ -2426,7 +2450,14 @@ def retained_effects(contract, measured, native_ids):
          "RETAINED_STAGE_DELTA_ASSOCIATION")
     need(all(native_ids[tx] <= 509 for tx in prior_ids) and all(native_ids[tx] > 509 for tx in delta),
          "RETAINED_H509_EFFECT_BOUNDARY")
-    return dict(prior_effects=203,new_m4_effects=len(delta),expected_stage_effects=303,
+    extra = {}
+    if selected_completion(contract["input"]):
+        tx = contract["old_rows"]["M4"][1]["tx_id_hex"]
+        need(native_ids.get(tx) == 655, "M4_C_COMPLETED_EFFECT_CHANGED")
+        extra = dict(completed_before_c_effects=1,remaining99_effects=len(delta-{tx}),
+            unselected900_effects=0,cumulative_selected_effects=len(delta),baseline_height=656,baseline_effects=204,
+            new_since_b2_effects=sum(h > 656 for h in native_ids.values()))
+    return dict(**extra,prior_effects=203,new_m4_effects=len(delta),expected_stage_effects=303,
                 prior_financial_ids=203,prior_held_ids=1000,unselected_held_ids=900,
                 original_status="FAIL",full_m4_status="INCOMPLETE",out_of_stage_payments=900)
 
@@ -2453,8 +2484,11 @@ def validate_retained_trace(contract, trace, executable_sha):
          and binding.get("historical_preparation_clock") == data["historical_preparation_clock"],
          "RETAINED_TRACE_LINEAGE")
     prior_stage = contract.get("prior_stage")
-    need(binding.get("prior_stage") == prior_stage, "RETAINED_PRIOR_STAGE_LINEAGE")
-    if prior_stage is not None:
+    need(binding.get("prior_stage") == prior_stage or selected_completion(data) and binding.get("prior_stage") is None, "RETAINED_PRIOR_STAGE_LINEAGE")
+    completing = selected_completion(data)
+    if completing:
+        completion_module().validate_carry(sys.modules[__name__],contract,trace)
+    if prior_stage is not None and not completing:
         row = rows[0]
         need(binding.get("new_offer_population") == 99 and binding.get("prior_offer_observation_population") == 1
              and row.get("prior_offer") == prior_stage["prior_offers"][0]
@@ -2475,6 +2509,9 @@ def validate_retained_trace(contract, trace, executable_sha):
                  and 0 <= start <= end == row.get("finished_ns") and duration == end-start,
                  "RETAINED_RESUMED_OBSERVATION_CLOCK")
     selected = dict(cell,actions=cell["actions"][1:101],retained_stage_payments=100,retained_resumed_payments=1 if prior_stage else 0)
+    if completing:
+        selected.update(retained_completed_payments=1,retained_age_population=99,
+            retained_resumed_payments=1+len(completion_module().prior_offers(sys.modules[__name__],data)))
     normalized = dict(trace,observations=[dict(row,index=i) for i,row in enumerate(rows)])
     validate_trace(selected,normalized,data["reference_plan"]["sha256"],data["concurrent_plan"]["sha256"],value["manifest_sha256"],executable_sha)
     return rows
@@ -2497,14 +2534,14 @@ def retained_recorded_prefix(contract,run):
     return result
 
 
-def retained_authentication(contract, run, S, logs, deadline):
+def retained_authentication(contract, run, S, logs, deadline, overall_deadline=None):
     pilot = load("scripts/cec-llwr-two-payment-pilot.py","llwr_m4_prefix")
     image = run.manifest["binaries"]["generator"]
     generator = dict(path=run.binary("generator"),sha256=image["sha256"])
     sources = {str(ROOT/name): digest(ROOT/name) for name in ("scripts/cec_llwr_prefix.py",
         "scripts/cec-llwr-two-payment-pilot.py","scripts/cec-llwr-owned-supervisor.py")}
     recorded = retained_recorded_prefix(contract,run.path)
-    session = pilot.prefix_session(run,generator,S,logs,deadline,sources,recorded_pins=recorded)
+    session = pilot.prefix_session(run,generator,S,logs,deadline,sources,recorded_pins=recorded,overall_deadline=overall_deadline)
     session.authenticate(contract["old_capture"])
     return pilot,session
 
@@ -2582,7 +2619,7 @@ def retained_preflight(args, charged=False, inner=False):
         need(digest(args.attempt_ledger) == value.get("grant_terminal_ledger",contract["input"]["terminal_ledger"])["sha256"], "RETAINED_TERMINAL_LEDGER_CHANGED")
     store = load("scripts/cec_artifacts.py","llwr_retained_artifacts").Store(ROOT/".local/artifact-store")
     runtime,auxiliary = (store.select(value[name])[1] for name in ("runtime_build","auxiliary_build"))
-    if "execution_phase" in value and observation_module().selected(value):
+    if "execution_phase" in value and (selected_completion(value) or observation_module().selected(value)):
         descriptor_receipt = read(private(args.descriptor_preflight))
         b.check_descriptor_preflight(contract["original"],descriptor_receipt)
         descriptor_role_binding(descriptor_receipt,store.select(contract["original"]["auxiliary_build"])[1])
@@ -2614,7 +2651,10 @@ def retained_preflight(args, charged=False, inner=False):
     effective = dict(contract["original"],attempt_id=value["attempt_id"],attempt_kind=value["attempt_kind"],
         output_directory=value["output_directory"],auxiliary_build=value["auxiliary_build"],source_binding=value["source_binding"],
         resource_policy=value["resource_policy"],cpu_envelope=value["cpu_envelope"],_retained_stage_mode=RETAINED_MODE)
-    if "execution_phase" in value and observation_module().selected(value):
+    if selected_completion(value):
+        effective.update(execution_phase=value["execution_phase"],deadlines=value["deadlines"],
+                         _retained_stage_mode=COMPLETION_MODE)
+    elif "execution_phase" in value and observation_module().selected(value):
         effective.update(execution_phase=value["execution_phase"],deadlines=value["deadlines"],
                          _retained_stage_mode=observation_module().mode(value))
     return effective,store,runtime,auxiliary,run,contract
@@ -2655,6 +2695,7 @@ def profile_controller(value, run, store, auxiliary, args, S, retained=None):
                       actual_cleanup_end_monotonic_ns=int(cleanup_end*10**9))
     if declared_cpu_envelope(value) is not None:
         result["cpu_envelope"] = value["cpu_envelope"]
+    completing = retained is not None and selected_completion(retained["input"])
     capacity_passed = release is None or retained is not None
     if retained is None:
         atomic(run.path / "LLWR-B1-HEALTHY-PHASE.json",dict(attempt_id=value["attempt_id"],plan_sha256=digest(args.plan),phase="MEASUREMENT_STARTED"))
@@ -2664,6 +2705,10 @@ def profile_controller(value, run, store, auxiliary, args, S, retained=None):
                       retained_input=retained["header"]["retained_input"],retained_status="RUNNING",fresh_debit=0,retained_debit=1,
                       new_offer_population=99 if retained.get("prior_stage") else 100,
                       prior_offer_observation_population=1 if retained.get("prior_stage") else 0)
+        if completing:
+            result.update(retained_mode=COMPLETION_MODE,completed_before_c_count=1,
+                new_offer_population=99,prior_offer_observation_population=0,
+                completion_observation_durations=completion_module().durations())
         atomic(output / "prepared.json",dict(status="PREPARED",retained_release_only=True,
             plan_sha256=digest(args.plan),manifest_sha256=run.manifest_hash))
     atomic(output / "result.json",result)
@@ -2673,6 +2718,7 @@ def profile_controller(value, run, store, auxiliary, args, S, retained=None):
     executable = images / ROLE
     store.materialize(pin["sha256"],executable,pin["bytes"])
     owner = None
+    initial_auth = None
     sampler = ScopedSamples(run)
     saved = {sig:signal.getsignal(sig) for sig in (signal.SIGALRM,signal.SIGTERM,signal.SIGINT)}
     def interrupted(_number,_frame):
@@ -2684,13 +2730,26 @@ def profile_controller(value, run, store, auxiliary, args, S, retained=None):
         signal.signal(sig,interrupted)
     failed = False
     try:
-        arm(min(origin+450,workload_end))
+        arm(min(origin+(600 if completing else 450),workload_end))
         owner = S.Owner()
         sampler.start()
+        if completing:
+            atomic(output/"state-before.json",observation_module().state_inventory(sys.modules[__name__],retained,selected_indices=range(2,101)))
         result["timer_readbacks"] = load("scripts/cec-nsr.py","llwr_profile_timers").check_timers(run,expected_manifest_resources(value))
         run.start()
         result["native_started"] = True
         result["startup_elapsed_ns"] = int((time.monotonic()-origin)*1e9)
+        if completing:
+            startup_end = min(origin+600,workload_end)
+            logs=output/"before-verification";logs.mkdir(mode=0o700)
+            before_live=LiveVerification(value,run,S,logs,startup_end)
+            before=before_live.verified
+            atomic(output/"before-signed-replay.json",before);result["before_signed_replay"]=before
+            logs=output/"initial-prefix-authentication";logs.mkdir(mode=0o700)
+            pilot,initial_auth=retained_authentication(retained,run,S,logs,startup_end,overall_deadline=end)
+            baseline=retained_document(retained["input"]["completed_action1"]["signed_capture"])
+            result["b2_to_before"]=pilot.retained_prefix(run,baseline,before,initial_auth)
+            atomic(output/"b2-to-before.json",result["b2_to_before"])
         for original_cell in (cells(value) if retained is None else [c for c in cells(value) if c["cell"] == "M4"]):
             arm(workload_end)
             cell = original_cell
@@ -2730,6 +2789,8 @@ def profile_controller(value, run, store, auxiliary, args, S, retained=None):
             if retained is not None:
                 bound = retained["input"]["bounds"]
                 seconds = bound["driver_max_seconds"]
+                if completing:
+                    argv += ["--delivery-authenticated-height",str(before["height"])]
                 argv += ["--retained-m4-input",retained["header"]["retained_input"]["path"],
                          "--retained-m4-input-sha256",retained["header"]["retained_input"]["sha256"]]
             driver_end = min(time.monotonic()+seconds,workload_end-35)
@@ -2766,6 +2827,10 @@ def profile_controller(value, run, store, auxiliary, args, S, retained=None):
                     prior_stage=retained.get("prior_stage"),
                     selected_completion_count=summary["measured"]["authenticated_completion_elapsed_ns"]["completed_count"],
                     current_offer_completion_latency_samples=summary["measured"]["authenticated_completion_elapsed_ns"]["sample_count"])
+            if completing:
+                summary.update(completed_before_c_count=1,new_offer_population=99,prior_offer_observation_population=0,
+                    current_planned_offer_count=trace["binding"]["current_planned_offer_count"],
+                    prior_c_offered_count=trace["binding"]["prior_c_offered_count"])
             summary["late_and_offer_events"] = event_population(trace_path.parent / "events.jsonl",trace=trace if retained is not None else None)
             atomic(directory / "summary.json",summary)
             result["cells"].append(summary)
@@ -2797,9 +2862,16 @@ def profile_controller(value, run, store, auxiliary, args, S, retained=None):
         atomic(output / "signed-replay.json",verified)
         if retained is not None:
             logs = output / "retained-prefix-authentication"; logs.mkdir(mode=0o700)
-            pilot,authentication = retained_authentication(retained,run,S,logs,verification_end)
+            if completing and initial_auth is not None:
+                authentication=initial_auth
+                authentication.set_phase_deadline(verification_end)
+            else:
+                pilot,authentication = retained_authentication(retained,run,S,logs,verification_end)
             result["authenticated_retained_prefix"] = pilot.retained_prefix(run,retained["old_capture"],verified,authentication)
             atomic(output / "authenticated-retained-prefix.json",result["authenticated_retained_prefix"])
+            if completing:
+                result["b2_to_final"]=pilot.retained_prefix(run,baseline,verified,authentication)
+                result["before_to_final"]=pilot.retained_prefix(run,before,verified,authentication)
         arm(census_end)
         result["monetary_census"] = census_files(value,verified,live=live,retained=retained,authentication=authentication)
         result["signed_replay"] = {key:verified[key] for key in ("status","validators","height")}
@@ -2857,6 +2929,8 @@ def profile_controller(value, run, store, auxiliary, args, S, retained=None):
         try:
             arm(end)
             if retained is None: retain_unfinished(result,output)
+            if completing:
+                atomic(output/"state-after.json",observation_module().state_inventory(sys.modules[__name__],retained,selected_indices=range(2,101)))
             if observing:
                 result.update(observation_outcome(result))
             atomic(output / "result.json",result,replace=True)
@@ -2880,20 +2954,26 @@ def export_result(result):
     safe_cells = []
     for row in result["cells"]:
         safe = {key:row[key] for key in ("id","status","included_in_healthy")}
-        if result.get("retained_mode") == RETAINED_MODE:
+        if result.get("retained_mode") in (RETAINED_MODE, COMPLETION_MODE):
             new_population, prior_population = row.get("new_offer_population",100), row.get("prior_offer_observation_population",0)
+            current_population = row.get("current_planned_offer_count") if result.get("retained_mode") == COMPLETION_MODE else new_population
             need(type(new_population) is int and type(prior_population) is int
-                 and (new_population,prior_population) in ((100,0),(99,1))
-                 and row["id"] == "M4" and row.get("fixed_offer_ms") == new_population*250,
+                 and (new_population,prior_population) in (((99,0),) if result.get("retained_mode") == COMPLETION_MODE else ((100,0),(99,1)))
+                 and type(current_population) is int and 0 <= current_population <= new_population
+                 and row["id"] == "M4" and row.get("fixed_offer_ms") == current_population*250,
                  "RETAINED_STAGE100_EXPORT_WINDOW")
             safe.update(fixed_offer_ms=row["fixed_offer_ms"],new_offer_population=new_population,
                         prior_offer_observation_population=prior_population)
+            if result.get("retained_mode") == COMPLETION_MODE:
+                need(row.get("prior_c_offered_count") == 99-current_population,"M4_C_CURRENT_OFFER_POPULATION")
+                safe.update(current_planned_offer_count=current_population,prior_c_offered_count=row["prior_c_offered_count"])
             if prior_population:
                 need(type(row.get("prior_stage")) is dict and row["prior_stage"].get("schema") == "cec-llwr-retained-prior-offer-v1"
                      and row["prior_stage"].get("resumed_indices") == [1]
                      and row["prior_stage"].get("newly_offered_indices") == list(range(2,101)), "RETAINED_STAGE100_EXPORT_SCOPE")
-            for key,maximum in (("newly_offered_selected",new_population),("previously_offered_selected_observed",prior_population),
-                                ("selected_completion_count",100),("current_offer_completion_latency_samples",new_population)):
+            resume_maximum = 99 if result.get("retained_mode") == COMPLETION_MODE else prior_population
+            for key,maximum in (("newly_offered_selected",current_population),("previously_offered_selected_observed",resume_maximum),
+                                ("selected_completion_count",100),("current_offer_completion_latency_samples",current_population)):
                 if key in row:
                     need(type(row[key]) is int and 0 <= row[key] <= maximum,"RETAINED_STAGE100_EXPORT_COUNT")
                     safe[key]=row[key]
@@ -2941,11 +3021,11 @@ def export_result(result):
             output.update(m4_release_profile=result["m4_release_profile"],release_control_actions=65,
                           release_resource_scope=result["release_resource_scope"])
             if "m4_capacity_gate" in result: output["m4_capacity_gate"] = result["m4_capacity_gate"]
-    if result.get("retained_mode") == RETAINED_MODE:
+    if result.get("retained_mode") in (RETAINED_MODE, COMPLETION_MODE):
         if "monetary_census" in result:
             output["monetary_census"].update({key:result["monetary_census"][key] for key in
                 ("prior_financial_ids","prior_held_ids","unselected_held_ids")})
-        output.update(retained_mode=RETAINED_MODE,original_status="FAIL",retained_status=result.get("retained_status","INCOMPLETE"),
+        output.update(retained_mode=result["retained_mode"],original_status="FAIL",retained_status=result.get("retained_status","INCOMPLETE"),
                       fresh_debit=0,retained_debit=1,scope="RETAINED_M4_STAGE100_AND_COMBINED_ACCOUNTING_ONLY",
                       planned=100,warmups=0,readiness_payments=0,release_control_actions=0,
                       original_measured_planned=1122,original_m4_payments=1000,
@@ -3053,9 +3133,11 @@ def execute_profile(args, value, run):
     path = Path(value["output_directory"]) / "result.json"
     result = read(path) if path.exists() else {}
     clean = receipt["resources_closed"] is True and receipt["cleanup"]["remaining_owned"] == 0 and receipt["cleanup"]["census_complete"] is True
-    retained = value.get("_retained_stage_mode") in (RETAINED_MODE, OBSERVATION_MODE, DELIVERY_MODE)
+    retained = value.get("_retained_stage_mode") in (RETAINED_MODE, OBSERVATION_MODE, DELIVERY_MODE, COMPLETION_MODE)
     expected_status = "PARTIAL" if retained else "PASS"
     passed = receipt["failure"] is None and receipt["exit_code"] == 0 and clean and result.get("status") == expected_status and result.get("cleanup") == "STOPPED_REAPED"
+    if value.get("_retained_stage_mode") == COMPLETION_MODE:
+        passed = passed and completion_module().controller_success(result)
     return dict(status=expected_status if passed else "FAIL",cleanup="VERIFIED_STOPPED_REAPED" if clean else "FAILED",attempt_id=value["attempt_id"])
 
 

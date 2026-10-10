@@ -505,7 +505,7 @@ fn qualify_population(
     expected_population: usize,
 ) -> Result<(u64, u64, Value)> {
     need(
-        matches!(expected_population, 100 | 1000)
+        matches!(expected_population, 99 | 100 | 1000)
             && anchors.len() == expected_population
             && !rows.is_empty(),
         "M4_AGE_ANCHOR_POPULATION",
@@ -518,7 +518,12 @@ fn qualify_population(
     let mut evidence = Vec::new();
     for a in anchors {
         need(
-            (1..=expected_population).contains(&a.index)
+            (if expected_population == 99 {
+                2..=100
+            } else {
+                1..=expected_population
+            })
+            .contains(&a.index)
                 && indices.insert(a.index)
                 && slots.insert(a.slot_index)
                 && configs.insert(&a.config_path)
@@ -643,7 +648,7 @@ fn observer(
 pub fn verify(input: &Inputs, anchors: &[ClosedAnchor], deadline: Instant) -> Result<Value> {
     verify_population(input, anchors, deadline, 1000)
 }
-// The one retained stage selects original indices1..100. Fresh verify() still
+// Retained A/B selects original indices1..100; C selects exact remaining2..100. Fresh verify() still
 // requires all1000 and cannot be silently weakened by inferred input length.
 pub fn verify_selected(
     input: &Inputs,
@@ -652,7 +657,7 @@ pub fn verify_selected(
     expected_population: usize,
 ) -> Result<Value> {
     need(
-        expected_population == 100
+        matches!(expected_population, 99 | 100)
             && input.timing_policy.as_deref() == Some("completion-observation-v1"),
         "M4_AGE_SELECTED_STAGE",
     )?;
@@ -1114,6 +1119,30 @@ mod tests {
                 entries: if h == 867 { 4 } else { 0 },
             })
             .collect()
+    }
+    #[test]
+    fn remaining99_authenticates_original_indices2_to100_and_excludes_completed1() {
+        let rows = history();
+        let selected = anchors(212, &rows[211].hash)
+            .into_iter()
+            .skip(1)
+            .take(99)
+            .collect::<Vec<_>>();
+        assert!(qualify_population(&selected, &rows, &"20".repeat(32), true, 99).is_ok());
+        let mut foreign = selected.clone();
+        foreign[0].index = 1;
+        assert_eq!(
+            qualify_population(&foreign, &rows, &"20".repeat(32), true, 99).unwrap_err(),
+            "M4_AGE_ANCHOR_IDENTITY"
+        );
+        assert_eq!(
+            qualify_population(&selected, &rows, &"20".repeat(32), true, 100).unwrap_err(),
+            "M4_AGE_ANCHOR_POPULATION"
+        );
+        assert_eq!(
+            qualify_observed(&selected, &rows, &"20".repeat(32), true).unwrap_err(),
+            "M4_AGE_ANCHOR_POPULATION"
+        );
     }
     #[test]
     fn selected100_authenticates_exact_anchors_without_weakening_fresh1000() {
