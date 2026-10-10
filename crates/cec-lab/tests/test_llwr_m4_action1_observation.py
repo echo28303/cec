@@ -320,4 +320,102 @@ class StateInventoryContracts(unittest.TestCase):
         with self.assertRaisesRegex(C.Refused,'DIRECTORY_METADATA'):self.inventory()
 
 
+class FailedAdmissionGrantContracts(unittest.TestCase):
+    """Real file/hash/ledger boundary, using only disposable synthetic records."""
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory(prefix='m4-b-admission-');self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name);self.pins=[]
+        self.before=dict(attempts=[dict(attempt_id=f'closed-{i}',end='closed') for i in range(40)],
+            schema='synthetic-ledger',goal='synthetic-goal',budget={},authorization_extension={},
+            supplemental_grant=dict(fresh_initializations_consumed=8,retained_continuations_consumed=3,
+                fresh_initializations_remaining=0,retained_continuations_remaining=21,
+                lifetime_fresh_initializations_consumed=20,lifetime_retained_continuations_consumed=20))
+        original=self.put('original-ledger.json',self.before)
+        self.data={k:{} for k in ('manifest','original_trace','original_events','reference_plan','concurrent_plan')}
+        self.data.update(terminal_ledger=original,entries=[{'synthetic':True}],selected_action_indices=list(range(1,101)),original_socket_root=str(self.root/'sockets'))
+        original_input=self.put('old-input.json',self.data)
+        state=dict(run_directory=str(self.root/'run'),run_id='original-run',manifest_sha256='01'*32)
+        self.header=dict(state,attempt_id='B1-N9-11-M4-B-ACTION1-cont02',network_attempt_id='B1-N9-11',
+            execution_phase=M.PHASE,original_scenario={'synthetic':'unchanged'})
+        previous=dict(self.header,attempt_id='B1-N9-11-M4-B-ACTION1-cont01',retained_input=original_input,
+            source_binding=dict(source_head='02'*20),output_directory=str(self.root/'absent-controller'))
+        previous_pin=self.put('previous-scenario.json',previous)
+        self.row=dict(attempt_id=previous['attempt_id'],kind='retained_continuation',network_attempt_id='B1-N9-11',
+            end='closed',outcome='BLOCKED_M4_B',execution_phase=M.PHASE,actual_native_debit=dict(fresh=0,retained=1),
+            budget_consumed=True,new_authorized_payments=0,new_offered_payments=0,previously_offered_payments=1,
+            automatic_continuation_allowed=False,state_identity=state,
+            absolute_episode_end_monotonic_ns=3610*10**9,
+            prospective_plan=dict(path=previous_pin['path'],plan_sha256=previous_pin['sha256']))
+        failure=self.put('root-execute-failure-r01.json',dict(status='BLOCKED_M4_B',failure_code='M4_B_EPISODE_PREREQUISITE_SHORTFALL',
+            started_ledger_exists=True,grant_invocation_exists=True))
+        self.row['root_episode']=failure;self.ledger=copy.deepcopy(self.before);self.ledger['attempts'].append(self.row)
+        self.ledger['supplemental_grant'].update(retained_continuations_consumed=4,retained_continuations_remaining=20,lifetime_retained_continuations_consumed=21)
+        started=copy.deepcopy(self.ledger);started['attempts'][-1].pop('root_episode');started['attempts'][-1].update(end=None,outcome='CONTINUATION_DECLARED')
+        start_pin=self.put('attempt-ledger.started.action1-r01.json',started)
+        invocation={k:self.row[k] for k in ('attempt_id','kind','network_attempt_id','state_identity','prospective_plan','budget_consumed')}
+        invocation['monotonic_ns']=11*10**9;inv_pin=self.put('invocation.json',invocation)
+        pre_pin=self.put('native-preflight.charged-r01.json',dict(status='PASS_CHARGED_STATIC_NATIVE_NOT_STARTED',network_started=False,
+            scenario=previous_pin,episode_origin_monotonic=10,absolute_episode_end_monotonic=3610,grant_invocation=inv_pin))
+        launcher=self.root/'root-b-episode-r01.py';launcher.write_text('# synthetic inert reviewed launcher\n');launcher.chmod(0o600)
+        review=dict(schema='cec-m4-b-distinct-launch-review-v1',kind='charged',status='PASS',findings=[],source_head='02'*20,
+            evidence_pins={r['path']:r['sha256'] for r in (previous_pin,start_pin,pre_pin,dict(path=str(launcher),sha256=C.digest(launcher)))})
+        self.header['grant_prior_admission_review']=self.put('review.json',review)
+        self.repin()
+
+    def put(self,name,value):
+        path=self.root/name;C.atomic(path,value,replace=path.exists());return dict(path=str(path),sha256=C.digest(path))
+
+    def repin(self):self.header['grant_terminal_ledger']=self.put('closed-ledger.json',self.ledger)
+    def check(self):return C.retained_grant_baseline(self.header,self.data,self.pins)
+
+    def test_exact_failed_admission_debit_preserved_financial_lineage_unchanged(self):
+        financial=copy.deepcopy(self.data);self.assertEqual(self.check(),self.ledger)
+        self.assertEqual(self.data,financial);self.assertEqual(self.check()['supplemental_grant']['retained_continuations_remaining'],20)
+
+    def test_arbitrary_extension_or_refund_refused(self):
+        self.ledger['supplemental_grant']['retained_continuations_remaining']=21;self.repin()
+        with self.assertRaisesRegex(C.Refused,'GRANT_ACCOUNTING_CHANGED'):self.check()
+        self.ledger['supplemental_grant']['retained_continuations_remaining']=20
+        self.ledger['attempts'].append(copy.deepcopy(self.row));self.repin()
+        with self.assertRaisesRegex(C.Refused,'ONE_FAILED_ADMISSION_ONLY'):self.check()
+
+    def test_open_or_financial_prior_cannot_be_skipped(self):
+        self.row['end']=None;self.repin()
+        with self.assertRaisesRegex(C.Refused,'FAILED_ADMISSION_ROW'):self.check()
+        self.row['end']='closed';self.row['new_offered_payments']=1;self.repin()
+        with self.assertRaisesRegex(C.Refused,'FAILED_ADMISSION_ROW'):self.check()
+
+    def test_other_failure_refused(self):
+        path=Path(self.row['root_episode']['path']);bad=C.read(path);bad['failure_code']='OTHER_FAILURE'
+        self.row['root_episode']=self.put(path.name,bad);self.repin()
+        with self.assertRaisesRegex(C.Refused,'PRE_NATIVE_REFUSAL_REQUIRED'):self.check()
+
+    def test_changed_original_input_refused(self):
+        self.data['entries']=[{'synthetic':'changed original intent'}]
+        with self.assertRaisesRegex(C.Refused,'FINANCIAL_LINEAGE_CHANGED'):self.check()
+
+    def test_restarted_deadline_refused_even_when_duration_is_unchanged(self):
+        review=C.retained_document(self.header['grant_prior_admission_review'])
+        path=self.root/'native-preflight.charged-r01.json';preflight=C.read(path)
+        preflight.update(episode_origin_monotonic=11,absolute_episode_end_monotonic=3611)
+        pin=self.put(path.name,preflight);review['evidence_pins'][pin['path']]=pin['sha256']
+        self.header['grant_prior_admission_review']=self.put('review.json',review)
+        with self.assertRaisesRegex(C.Refused,'FAILED_ADMISSION_CLOCK_LEDGER'):self.check()
+
+    def test_any_prior_native_marker_refuses(self):
+        for name in ('native-invocation-r01.json','root-owner','absent-controller'):
+            p=self.root/name;p.write_text('synthetic marker')
+            with self.subTest(name=name),self.assertRaisesRegex(C.Refused,'PRIOR_NATIVE_ACTIVITY_PRESENT'):self.check()
+            p.unlink()
+
+    def test_grant_overlay_requires_observation_and_both_pins(self):
+        self.header['execution_phase']='release'
+        with self.assertRaisesRegex(C.Refused,'GRANT_ADMISSION_PAIR'):self.check()
+        self.header['execution_phase']=M.PHASE
+        for key in ('grant_terminal_ledger','grant_prior_admission_review'):
+            pin=self.header.pop(key)
+            with self.subTest(key=key),self.assertRaisesRegex(C.Refused,'GRANT_ADMISSION_PAIR'):self.check()
+            self.header[key]=pin
+
+
 if __name__ == '__main__':unittest.main()

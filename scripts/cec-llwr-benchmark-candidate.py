@@ -1957,6 +1957,8 @@ def retained_closure(value):
     observation = "execution_phase" in value and observation_module().selected(value)
     if observation:
         required.add("execution_phase")
+        if "grant_terminal_ledger" in value or "grant_prior_admission_review" in value:
+            required.update(("grant_terminal_ledger", "grant_prior_admission_review"))
     need(type(value) is dict and set(value) == required and value["schema"] == RETAINED_SCHEMA
          and value.get("attempt_kind") == "retained_continuation" and value["network_attempt_id"] == "B1-N9-11"
          and value["attempt_id"] != value["network_attempt_id"] and value["timing_policy"] == TIMING_POLICY,
@@ -2129,7 +2131,81 @@ def retained_closure(value):
     prior_stage = retained_prior_stage(data,old_m4,pins)
     if observation:
         need(prior_stage is not None and prior_stage["resumed_indices"] == [1], "M4_B_ORIGINAL_PRIOR_OFFER_REQUIRED")
-    return dict(header=value,original=original,input=data,pins=pins,old_rows=old_rows,prior=prior,old_capture=old_capture,prior_stage=prior_stage)
+    grant_baseline = retained_grant_baseline(value,data,pins)
+    return dict(header=value,original=original,input=data,pins=pins,old_rows=old_rows,prior=prior,old_capture=old_capture,prior_stage=prior_stage,
+                grant_baseline=grant_baseline)
+
+
+def retained_grant_baseline(value,data,pins):
+    """Keep financial lineage fixed while preserving one failed B admission debit.
+
+    Only the source-bound, pre-native episode-budget refusal is supported. This
+    does not skip a native observation or rearm any historical invocation.
+    """
+    baseline = retained_document(data["terminal_ledger"])
+    if "grant_terminal_ledger" not in value:
+        need("grant_prior_admission_review" not in value,"M4_B_GRANT_ADMISSION_PAIR")
+        return baseline
+    need(value.get("execution_phase") == "observe_prior_action1" and "grant_prior_admission_review" in value,
+         "M4_B_GRANT_ADMISSION_PAIR")
+    def document(pin):
+        result=retained_document(pin);pins.append(pin);return result
+    ledger=document(value["grant_terminal_ledger"])
+    need(len(baseline.get("attempts",[])) == 40 and len(ledger.get("attempts",[])) == 41,"M4_B_ONE_FAILED_ADMISSION_ONLY")
+    row=ledger["attempts"][-1]
+    retained_ledger_prefix(dict(value,attempt_id=row.get("attempt_id")),ledger,baseline)
+    need(row.get("attempt_id") == "B1-N9-11-M4-B-ACTION1-cont01" and type(row.get("end")) is str
+         and row.get("outcome") == "BLOCKED_M4_B" and row.get("execution_phase") == "observe_prior_action1"
+         and row.get("actual_native_debit") == dict(fresh=0,retained=1) and row.get("budget_consumed") is True
+         and row.get("new_authorized_payments") == row.get("new_offered_payments") == 0
+         and row.get("previously_offered_payments") == 1 and row.get("automatic_continuation_allowed") is False
+         and row.get("state_identity") == {k:value[k] for k in ("run_directory","run_id","manifest_sha256")},
+         "M4_B_FAILED_ADMISSION_ROW")
+    failure=document(row["root_episode"])
+    need(failure == dict(status="BLOCKED_M4_B",failure_code="M4_B_EPISODE_PREREQUISITE_SHORTFALL",
+                        started_ledger_exists=True,grant_invocation_exists=True),"M4_B_PRE_NATIVE_REFUSAL_REQUIRED")
+    review=document(value["grant_prior_admission_review"])
+    need(review.get("schema") == "cec-m4-b-distinct-launch-review-v1" and review.get("kind") == "charged"
+         and review.get("status") == "PASS" and review.get("findings") == [],"M4_B_FAILED_ADMISSION_REVIEW")
+    evidence=review["evidence_pins"]; directory=Path(row["root_episode"]["path"]).parent
+    def reviewed(path):
+        need(str(path) in evidence,"M4_B_FAILED_ADMISSION_PIN_REQUIRED")
+        return document(dict(path=str(path),sha256=evidence[str(path)]))
+    prior_path=Path(row["prospective_plan"]["path"])
+    prior_header=reviewed(prior_path)
+    need(evidence[str(prior_path)] == row["prospective_plan"]["plan_sha256"]
+         and prior_header.get("attempt_id") == row["attempt_id"]
+         and prior_header.get("execution_phase") == "observe_prior_action1"
+         and "grant_terminal_ledger" not in prior_header
+         and prior_header.get("original_scenario") == value["original_scenario"]
+         and prior_header.get("source_binding",{}).get("source_head") == review.get("source_head"),
+         "M4_B_FAILED_ADMISSION_SCENARIO")
+    prior_input=document(prior_header["retained_input"])
+    need(all(prior_input.get(k) == data[k] for k in ("terminal_ledger","manifest","original_trace","original_events",
+        "reference_plan","concurrent_plan","entries","selected_action_indices","original_socket_root")),
+        "M4_B_FINANCIAL_LINEAGE_CHANGED")
+    preflight=reviewed(directory/"native-preflight.charged-r01.json")
+    started=reviewed(directory/"attempt-ledger.started.action1-r01.json")
+    expected_row={k:v for k,v in row.items() if k != "root_episode"}
+    expected_row.update(end=None,outcome="CONTINUATION_DECLARED")
+    need(started["attempts"] == baseline["attempts"]+[expected_row]
+         and started["supplemental_grant"] == ledger["supplemental_grant"]
+         and preflight.get("status") == "PASS_CHARGED_STATIC_NATIVE_NOT_STARTED"
+         and preflight.get("network_started") is False
+         and preflight.get("scenario") == dict(path=str(prior_path),sha256=evidence[str(prior_path)])
+         and preflight.get("absolute_episode_end_monotonic") == preflight.get("episode_origin_monotonic",0)+3600
+         and int(preflight["absolute_episode_end_monotonic"]*10**9) == row.get("absolute_episode_end_monotonic_ns"),
+         "M4_B_FAILED_ADMISSION_CLOCK_LEDGER")
+    launcher=directory/"root-b-episode-r01.py"
+    need(str(launcher) in evidence,"M4_B_FAILED_ADMISSION_LAUNCHER")
+    retained_pin(dict(path=str(launcher),sha256=evidence[str(launcher)]));pins.append(dict(path=str(launcher),sha256=evidence[str(launcher)]))
+    invocation=document(preflight["grant_invocation"])
+    need(all(invocation.get(k) == row.get(k) for k in ("attempt_id","kind","network_attempt_id","state_identity","prospective_plan","budget_consumed"))
+         and preflight["episode_origin_monotonic"] <= invocation["monotonic_ns"]/10**9 < preflight["absolute_episode_end_monotonic"],
+         "M4_B_FAILED_ADMISSION_INVOCATION")
+    need(not any(p.exists() or p.is_symlink() for p in (directory/"native-invocation-r01.json",directory/"root-owner",
+                Path(prior_header["output_directory"]))),"M4_B_PRIOR_NATIVE_ACTIVITY_PRESENT")
+    return ledger
 
 
 def retained_prior_stage(data, old_m4, pins):
@@ -2495,9 +2571,9 @@ def retained_preflight(args, charged=False, inner=False):
     G.validate(value,ledger,digest(args.plan),charged=charged,root=ROOT)
     if charged:
         need(G.validate(value,ledger,digest(args.plan),charged=True,root=ROOT)["invocation_recorded"], "RETAINED_INVOCATION_JOURNAL_REQUIRED")
-        retained_ledger_prefix(value,ledger,retained_document(contract["input"]["terminal_ledger"]))
+        retained_ledger_prefix(value,ledger,contract["grant_baseline"])
     else:
-        need(digest(args.attempt_ledger) == contract["input"]["terminal_ledger"]["sha256"], "RETAINED_TERMINAL_LEDGER_CHANGED")
+        need(digest(args.attempt_ledger) == value.get("grant_terminal_ledger",contract["input"]["terminal_ledger"])["sha256"], "RETAINED_TERMINAL_LEDGER_CHANGED")
     store = load("scripts/cec_artifacts.py","llwr_retained_artifacts").Store(ROOT/".local/artifact-store")
     runtime,auxiliary = (store.select(value[name])[1] for name in ("runtime_build","auxiliary_build"))
     if "execution_phase" in value and observation_module().selected(value):
