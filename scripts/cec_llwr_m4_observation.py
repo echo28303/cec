@@ -1,4 +1,4 @@
-"""One retained M4 action, observational authority only; no release producer.
+"""One retained M4 action, with explicit observation or original-byte delivery.
 
 This module deliberately has a separate result contract from selected100. All
 private projections remain in the retained run's owner-only evidence directory.
@@ -20,6 +20,26 @@ from types import SimpleNamespace
 PHASE = "observe_prior_action1"
 MODE = "M4_ACTION1_OBSERVATION_ONLY_V1"
 SCOPE = "M4_ACTION1_OBSERVATION_ONLY"
+DELIVERY_PHASE = "deliver_prior_action1"
+DELIVERY_MODE = "M4_ACTION1_ORIGINAL_DELIVERY_V1"
+DELIVERY_SCOPE = "M4_ACTION1_ORIGINAL_DELIVERY"
+
+
+def delivery(value):
+    return value.get("execution_phase") == DELIVERY_PHASE
+
+
+def mode(value):
+    return DELIVERY_MODE if delivery(value) else MODE
+
+
+def scope(value):
+    return DELIVERY_SCOPE if delivery(value) else SCOPE
+
+
+def trace_schema(value):
+    return ("cec-llwr-runtime-m4-action1-delivery-trace-v1" if delivery(value)
+            else "cec-llwr-runtime-m4-action1-observation-trace-v1")
 
 
 def need(ok, code):
@@ -30,7 +50,7 @@ def need(ok, code):
 def selected(value):
     if "execution_phase" not in value:
         return False
-    need(value["execution_phase"] == PHASE, "M4_B_EXECUTION_PHASE")
+    need(value["execution_phase"] in (PHASE, DELIVERY_PHASE), "M4_B_EXECUTION_PHASE")
     return True
 
 
@@ -66,15 +86,80 @@ def prior_capture(C, contract):
     return capture
 
 
+def delivery_baseline(C, header, data, pins):
+    """Authenticate the closed B handoff without changing its financial lineage."""
+    binding = data.get("delivery_binding")
+    C.need(type(binding) is dict and set(binding) == {
+        "prior_checkpoint", "prior_final_command", "prior_signed_capture"}, "M4_B2_DELIVERY_BINDING")
+    def document(pin):
+        value = C.retained_document(pin); pins.append(pin); return value
+    checkpoint = document(binding["prior_checkpoint"])
+    C.need(checkpoint.get("schema") == "cec-m4-b-checkpoint-final-v1"
+           and checkpoint.get("status") == "PARTIAL_M4_B_UNRESOLVED"
+           and checkpoint.get("native_attempts_closed") is True
+           and checkpoint.get("remaining") == dict(fresh=0, retained=19), "M4_B2_PRIOR_CHECKPOINT")
+    evidence = {p["path"]:p["sha256"] for p in checkpoint["root_and_evidence_pins"]}
+    ledger_pin = header["grant_terminal_ledger"]
+    C.need(evidence.get(ledger_pin["path"]) == ledger_pin["sha256"], "M4_B2_CLOSED_LEDGER_PIN")
+    ledger = document(ledger_pin)
+    C.need(len(ledger.get("attempts", [])) == 42
+           and all(r.get("end") is not None for r in ledger["attempts"]), "M4_B2_CLOSED42_REQUIRED")
+    last = ledger["attempts"][-1]
+    C.need(last.get("attempt_id") == "B1-N9-11-M4-B-ACTION1-cont02"
+           and last.get("outcome") == "PARTIAL_M4_B_UNRESOLVED"
+           and last.get("actual_native_debit") == dict(fresh=0, retained=1), "M4_B2_PRIOR_OUTCOME")
+    old_header = document(dict(path=last["prospective_plan"]["path"],
+                               sha256=last["prospective_plan"]["plan_sha256"]))
+    old_data = document(old_header["retained_input"])
+    C.need(old_header.get("execution_phase") == PHASE
+           and header["grant_prior_admission_review"] == old_header["grant_prior_admission_review"]
+           and all(data.get(k) == old_data.get(k) for k in (
+               "terminal_ledger", "manifest", "original_trace", "original_events", "reference_plan",
+               "concurrent_plan", "entries", "selected_action_indices", "original_socket_root")),
+           "M4_B2_ORIGINAL_FINANCIAL_LINEAGE")
+    previous_ledger = C.retained_grant_baseline(old_header, old_data, pins)
+    C.retained_ledger_prefix(old_header, ledger, previous_ledger)
+    independent = document(last["independent_accounting"])
+    C.need(evidence.get(last["independent_accounting"]["path"]) == last["independent_accounting"]["sha256"],
+           "M4_B2_PRIOR_INDEPENDENT_PIN")
+    result_contract(independent, old_header)
+    C.need(independent["signed_replay"]["height"] == 605
+           and independent["monetary_census"]["unique_effects"] == 203
+           and independent["authority"]["financial_submissions"] == 0,
+           "M4_B2_H605_BASELINE")
+    native = document(last["controller_accounting"])
+    C.need(independent["native_result_sha256"] == last["controller_accounting"]["sha256"],
+           "M4_B2_PRIOR_CONTROLLER_PIN")
+    directory = Path(last["controller_accounting"]["path"]).parent
+    raw = document(dict(path=str(directory/"raw-evidence-sha256.json"),
+                        sha256=native["raw_evidence_index_sha256"]))
+    C.need(binding["prior_signed_capture"] == dict(path=str(directory/"signed-replay.json"),
+               sha256=raw["signed-replay.json"])
+           and independent["private_input_pins"].get(binding["prior_final_command"]["path"])
+               == binding["prior_final_command"]["sha256"], "M4_B2_PRIOR_PAYLOAD_CAPTURE_PINS")
+    capture = document(binding["prior_signed_capture"])
+    command = document(binding["prior_final_command"])
+    C.need(capture.get("height") == 605 and capture.get("validators") == 9
+           and capture.get("status") == "PASS" and command.get("coherent") is True
+           and command.get("kind") == "prepare" and C.HEX.fullmatch(command.get("outbox_sha256", "")),
+           "M4_B2_ORIGINAL_PAYLOAD_REQUIRED")
+    root = document(last["root_episode"])
+    C.need(evidence.get(last["root_episode"]["path"]) == last["root_episode"]["sha256"]
+           and root.get("status") == "PASS" and root.get("resources_closed") is True
+           and root.get("cleanup", {}).get("remaining_owned") == 0,
+           "M4_B2_PRIOR_CLEANUP")
+    return ledger
+
+
 def validate_trace(C, contract, trace, executable_sha):
     data = contract["input"]
     C.need(selected(data), "M4_B_INPUT_PHASE")
     binding = trace.get("binding", {})
     rows = trace.get("observations")
-    C.need(trace.get("schema") == "cec-llwr-runtime-m4-action1-observation-trace-v1"
+    C.need(trace.get("schema") == trace_schema(data)
            and type(rows) is list and len(rows) == 1 and rows[0].get("index") == 1,
            "M4_B_TRACE_POPULATION")
-    C.need(binding.get("execution_phase") == PHASE and binding.get("measured_denominator") == 1
+    C.need(binding.get("execution_phase") == data["execution_phase"] and binding.get("measured_denominator") == 1
            and binding.get("observed_action_indices") == [1]
            and binding.get("selected_action_indices") == list(range(1, 101))
            and binding.get("new_offer_population") == 0
@@ -242,19 +327,47 @@ def authority_evidence(C, contract, trace, directory, before_state, after_state)
     reports = trace.get("actual_backend_report_files",[])
     C.need(type(reports) is list and reports,"M4_B_BACKEND_REPORTS_REQUIRED")
     report_slots=set()
+    delivering=delivery(contract.get("input", {}))
+    sender_slot=trace["binding"]["observation_actor_slots"][0] if delivering else None
+    original=C.retained_document(contract["input"]["delivery_binding"]["prior_final_command"]) if delivering else None
+    terminal_reports={}
+    submissions=0
     for ref in reports:
         C.need(ref.get("slot") in slots and ref.get("index") == 1
                and type(ref.get("file")) is str and Path(ref["file"]).parts[0] == "reports"
                and ".." not in Path(ref["file"]).parts,"M4_B_BACKEND_REPORT_SCOPE")
         report=C.read(directory/ref["file"])
         actual=report["actual"]
+        selected_sender=delivering and ref["slot"] == sender_slot
         C.need(report["slot"] == ref["slot"] and report["index"] == 1
-               and actual.get("observation_only") is True
+               and (actual.get("released_delivery_only") is True and actual.get("observation_only") is False
+                    if selected_sender else actual.get("observation_only") is True
+                    and actual.get("released_delivery_only", False) is False)
                and all(type(actual.get(k)) is int and actual[k] == 0 for k in
-                       ("financial_command_dispatches","address_allocation_invocations","financial_network_submissions")),
+                       (("financial_command_dispatches","address_allocation_invocations") if selected_sender else
+                        ("financial_command_dispatches","address_allocation_invocations","financial_network_submissions"))),
                "M4_B_FINANCIAL_SIDE_EFFECT")
+        if selected_sender:
+            count=actual.get("financial_network_submissions")
+            C.need(type(count) is int and submissions <= count <= 64
+                   and actual.get("released_delivery_attempts") == count
+                   and actual.get("released_delivery_submission_overflow") is False,
+                   "M4_B2_SUBMISSION_CENSUS")
+            records=actual.get("released_delivery_submissions")
+            C.need(type(records) is list and len(records) == count
+                   and [r.get("attempt") for r in records] == list(range(1,count+1))
+                   and all(r.get("transaction_id_hex") == original["transaction_id_hex"]
+                       and r.get("outbox_sha256") == original["outbox_sha256"] for r in records),
+                   "M4_B2_EXACT_BYTE_DISPATCH")
+            submissions=count
+        if ref.get("post_shutdown") is True:
+            C.need(ref["slot"] not in terminal_reports, "M4_B2_DUPLICATE_TERMINAL_REPORT")
+            C.need(actual.get("terminal_after_shutdown") is True, "M4_B2_TERMINAL_REPORT_REQUIRED")
+            terminal_reports[ref["slot"]]=actual
         report_slots.add(ref["slot"])
     C.need(report_slots == set(slots),"M4_B_BACKEND_REPORT_COVERAGE")
+    if delivering:
+        C.need(set(terminal_reports) == set(slots), "M4_B2_TERMINAL_REPORT_REQUIRED")
     requests=0
     for name in after_state["selected"].keys()-before_state["selected"].keys():
         if not name.endswith(".request.json"): continue
@@ -266,7 +379,7 @@ def authority_evidence(C, contract, trace, directory, before_state, after_state)
                and command.get("command") in ("status","sync","received_spendability","command_status","history","stop"),
                "M4_B_FORBIDDEN_RETAINED_REQUEST")
         requests+=1
-    return dict(status="PASS",wallet_runtime_opens=2,financial_commands=0,financial_submissions=0,
+    result=dict(status="PASS",wallet_runtime_opens=2,financial_commands=0,financial_submissions=submissions,
         address_allocations=0,proof_jobs=0,observed_new_client_requests=requests,
         protected_files=len(before_state["protected"]),protected_before_after_equal=True,
         selected_observation_files_changed=sum(before_state["selected"].get(k)!=v for k,v in after_state["selected"].items()),
@@ -274,6 +387,11 @@ def authority_evidence(C, contract, trace, directory, before_state, after_state)
         selected_retained_heads_added=len(after_state["selected_retained_heads"].keys()-before_state["selected_retained_heads"].keys()),
         immutable_object_full_byte_census="NOT_RUN",
         scope="Actual runtime counters and two-actor census; protected selectors, authorization/client bytes and directory identities")
+    if delivering:
+        result.update(exact_original_bytes_only=True, recipient_observation_only=True,
+            terminal_submission_report=True, submissions=terminal_reports[sender_slot]["released_delivery_submissions"],
+            delivery_stop_reason=terminal_reports[sender_slot].get("released_delivery_stop_reason"))
+    return result
 
 
 def controller(C, value, run, store, auxiliary, args, S, contract):
@@ -288,15 +406,16 @@ def controller(C, value, run, store, auxiliary, args, S, contract):
     cleanup_end, census_end, verify_end = end-30, end-180, end-270
     observation_end, startup_end = end-820, end-1720
     C.need(startup_end > started, "M4_B_STARTUP_RESERVE")
-    result = dict(schema="cec-llwr-runtime-healthy-result-v1", scope=SCOPE, status="RUNNING",
+    delivering = delivery(contract["input"])
+    result = dict(schema="cec-llwr-runtime-healthy-result-v1", scope=scope(value), status="RUNNING",
         attempt_id=value["attempt_id"], manifest_sha256=run.manifest_hash,
-        plan_sha256=C.digest(args.plan), retained_mode=MODE, execution_phase=PHASE,
+        plan_sha256=C.digest(args.plan), retained_mode=mode(value), execution_phase=value["execution_phase"],
         planned=1, prior_offer_observation_population=1, new_authorized_payments=0,
         new_offer_population=0, full_m4_status="INCOMPLETE", selected100_status="NOT_RUN",
         automatic_continuation_allowed=False, original_status="FAIL", cleanup="PENDING",
         commands=[], cells=[], observation_start_monotonic_ns=None, observation_end_monotonic_ns=None,
         episode_start_monotonic_ns=time.monotonic_ns(), absolute_deadline_monotonic=end)
-    C.atomic(output/"prepared.json", dict(status="PREPARED", execution_phase=PHASE,
+    C.atomic(output/"prepared.json", dict(status="PREPARED", execution_phase=value["execution_phase"],
         plan_sha256=C.digest(args.plan), manifest_sha256=run.manifest_hash))
     C.atomic(output/"result.json", result)
     images = output/"bin"; images.mkdir(mode=0o700)
@@ -335,6 +454,10 @@ def controller(C, value, run, store, auxiliary, args, S, contract):
         result["historical_h518_capture"] = previous
         result["h509_to_h518"] = pilot.retained_prefix(run,contract["old_capture"],previous,auth)
         result["h518_to_before"] = pilot.retained_prefix(run,previous,before,auth)
+        if delivering:
+            baseline = C.retained_document(contract["input"]["delivery_binding"]["prior_signed_capture"])
+            result["h518_to_h605"] = pilot.retained_prefix(run,previous,baseline,auth)
+            result["h605_to_before"] = pilot.retained_prefix(run,baseline,before,auth)
         arm(observation_end)
         directory = output/"M4"; directory.mkdir(mode=0o700)
         plans = directory/"plans"; plans.mkdir(mode=0o700)
@@ -346,15 +469,20 @@ def controller(C, value, run, store, auxiliary, args, S, contract):
             "--retained-m4-input", contract["header"]["retained_input"]["path"],
             "--retained-m4-input-sha256", contract["header"]["retained_input"]["sha256"],
             "--execution-deadline-monotonic-ns", str(int((driver_end-120)*10**9))]
+        if delivering:
+            argv.extend(["--delivery-authenticated-height", str(before["height"])])
         result["observation_start_monotonic_ns"] = time.monotonic_ns()
         code = C.isolated_command(S,argv,logs,"driver",driver_end-35,observation_end,result["commands"],allow_failure=True)
         result["observation_end_monotonic_ns"] = time.monotonic_ns()
         trace_path = plans/"trace/trace.json"
         trace = C.read(trace_path,128*1024**2)
         rows = validate_trace(C,contract,trace,pin["sha256"])
+        if delivering:
+            C.need(trace["binding"].get("delivery_authenticated_height") == before["height"],
+                   "M4_B2_CURRENT_HISTORY_BINDING")
         C.atomic(directory/"private-observations.json",rows)
         result["cells"] = [dict(id="M4", trace_sha256=C.digest(trace_path), driver_exit_code=code)]
-        C.need(trace.get("run_error") is None and trace.get("execution_status") == "OBSERVATION_FINISHED"
+        C.need(trace.get("run_error") is None and trace.get("execution_status") == ("DELIVERY_FINISHED" if delivering else "OBSERVATION_FINISHED")
                and (code,trace.get("status")) in ((0,"OBSERVED_COMPLETE"),(1,"INCOMPLETE")), "M4_B_OBSERVATION_DRIVER_FAILED")
     except BaseException as error:
         result["failure_code"] = str(error) if C.SAFE.fullmatch(str(error)) else "M4_B_OBSERVATION_FAILURE"
@@ -530,7 +658,7 @@ def finalize(C,F,c,S,output,config_path):
     C.need(selected(scenario) and c["recipe"] == "healthy_b1","M4_B_FINALIZER_SCOPE")
     root=Path(c["controller_output_directory"]); run=Path(c["run_directory"])
     native,native_sha=S.read_json(root/"result.json",mode=0o600)
-    C.need(native.get("scope") == SCOPE and native.get("attempt_id") == c["context"]
+    C.need(native.get("scope") == scope(scenario) and native.get("attempt_id") == c["context"]
            and native.get("plan_sha256") == c["scenario"]["sha256"]
            and native.get("manifest_sha256") == S.observe(run/"manifest.json")[0]
            and native.get("cleanup") == "STOPPED_REAPED" and native.get("cleanup_details") == [],"M4_B_CLOSED_CONTROLLER_REQUIRED")
@@ -550,14 +678,22 @@ def finalize(C,F,c,S,output,config_path):
         "h518_to_before":pilot.retained_prefix(selected_run,previous,before,auth),
         "before_to_final":pilot.retained_prefix(selected_run,before,final,auth),
         "authenticated_retained_prefix":pilot.retained_prefix(selected_run,contract["old_capture"],final,auth)}
+    if delivery(scenario):
+        baseline_capture=C.retained_document(contract["input"]["delivery_binding"]["prior_signed_capture"])
+        comparisons.update(h518_to_h605=pilot.retained_prefix(selected_run,previous,baseline_capture,auth),
+            h605_to_before=pilot.retained_prefix(selected_run,baseline_capture,before,auth))
     C.need(all(native.get(k) == v for k,v in comparisons.items()),"M4_B_PREFIX_DISAGREEMENT")
     replay=dict(status="PASS",kind="ACTUAL_SIGNED_OFFLINE",validators=9,height=final["height"],
         before_after_equal=True,captures=4,final_capture_present=True,capture_roles=["H509","H518","before","final"])
+    if delivery(scenario):
+        replay.update(captures=5,capture_roles=["H509","H518","H605","before","final"])
     S.publish(output/"signed-replay-complete.json",replay)
     directory=root/"M4/plans/trace"
     files=[directory/name for name in ("trace.json","events.jsonl","baseline-command.json","final-command.json",
         "baseline-recipient-inventory.json","final-recipient-inventory.json","final-sender-inventory.json")]
     files.extend([root/"state-before.json",root/"state-after.json"])
+    if delivery(scenario):
+        files.extend(directory/name for name in ("baseline-delivery.json", "final-delivery.json"))
     raw_index=C.retained_document(dict(path=str(root/"raw-evidence-sha256.json"),sha256=native["raw_evidence_index_sha256"]))
     pins={str(p):S.observe(p,bound=128*1024**2)[0] for p in files}
     C.need(all(raw_index.get(str(Path(p).relative_to(root))) == sha for p,sha in pins.items()),"M4_B_RAW_INPUT_CLOSURE")
@@ -575,34 +711,56 @@ def finalize(C,F,c,S,output,config_path):
     public=pilot.payloads(selected_run,final)
     census=effect_census(C,contract,pilot.payloads(selected_run,before),public,before,final,run)
     C.need(census == native.get("monetary_census"),"M4_B_CENSUS_DISAGREEMENT")
+    if delivery(scenario):
+        C.need(trace["binding"].get("delivery_authenticated_height") == before["height"]
+               and (not census["action1_included_before_observation"] or authority["financial_submissions"] == 0),
+               "M4_B2_KNOWN_COMPLETION_RESUBMITTED")
     get=lambda name:C.read(directory/name)
     baseline,command=get("baseline-command.json"),get("final-command.json")
     recipient,sender=get("final-recipient-inventory.json"),get("final-sender-inventory.json")
     old_recipient=get("baseline-recipient-inventory.json")
     payment=private_payment(C,contract,trace,baseline,command,recipient,sender,old_recipient,public)
+    if delivery(scenario):
+        original=C.retained_document(contract["input"]["delivery_binding"]["prior_final_command"])
+        C.need(all(original[k] == baseline[k] for k in ("command_id", "kind", "payload_sha256",
+            "outbox_sha256", "transaction_id_hex", "input_origins_hex", "input_nullifiers_hex",
+            "owned_input_value_atomic", "payment_amount_atomic", "change_amount_atomic", "fee_atomic",
+            "internal_counter_digest", "external_counter_digest")), "M4_B2_ORIGINAL_BYTES_CHANGED")
     cursors=cursor_verification(C,F,c,S,run,final,output,end,[old_recipient,recipient,sender])
     C.need(pins == {p:S.observe(Path(p),bound=128*1024**2)[0] for p in pins},"M4_B_PRIVATE_EVIDENCE_CHANGED")
     F.configuration(config_path,S)
     C.need(time.monotonic() < end,"M4_B_FINALIZATION_DEADLINE")
-    blocked=any(native.get(k) for k in ("failure_code","census_failure_code","preservation_failure_code"))
+    delivery_blocker=trace["observations"][0].get("delivery_blocker") if delivery(scenario) else None
+    if delivery(scenario) and not payment["payment_completion"]:
+        terminal_refusals=[r["response_class"] for r in authority["submissions"]
+                           if r.get("response_class") in ("NODE_REFUSED", "NODE_RESPONSE_MISMATCH")]
+        delivery_blocker=delivery_blocker or (terminal_refusals[-1] if terminal_refusals else None)
+    blocked=any(native.get(k) for k in ("failure_code","census_failure_code","preservation_failure_code")) or bool(delivery_blocker)
     disposition=("BLOCKED_M4_B" if blocked else "PASS_M4_B_RECONCILED" if payment["payment_completion"]
                  and census["other_delta_effects"] == 0 else "PARTIAL_M4_B_UNRESOLVED")
+    if delivery(scenario):
+        disposition=("BLOCKED_M4_B2" if blocked else "PASS_M4_B2_DELIVERED" if payment["payment_completion"]
+                     and census["other_delta_effects"] == 0 else "PARTIAL_M4_B2_UNRESOLVED")
     result=dict(schema="cec-llwr-complete-native-result-v1",status="FAIL" if blocked else "PASS",
         timing_policy=C.TIMING_POLICY,
-        disposition=disposition,scope=SCOPE,context=c["context"],recipe=c["recipe"],run_id=c["run_id"],
+        disposition=disposition,scope=scope(scenario),context=c["context"],recipe=c["recipe"],run_id=c["run_id"],
         native_result_sha256=native_sha,cleanup="STOPPED_REAPED",cleanup_errors=[],controller_status="PARTIAL",
         source_closure="MATCH",export_status="PASS",signed_replay=replay,monetary_census=census,
         action1=payment,authority=authority,wallet_cursors=cursors,private_input_pins=pins,
         new_authorized_payments=0,new_offered_payments=0,previously_offered_payments=1,
         full_m4_status="INCOMPLETE",selected100_status="NOT_RUN",automatic_continuation_allowed=False,
         observation_duration_ns=native.get("observation_duration_ns"),**comparisons)
+    if delivery(scenario):
+        result.update(delivery_blocker=delivery_blocker,
+            original_delivery_state=get("baseline-delivery.json"),final_delivery_state=get("final-delivery.json"),
+            timing_scope="Separate resume and backend transport clock offsets; original offer UNKNOWN unchanged")
     C.need(C.read(root/"aggregate.json") == export(native),"M4_B_EXPORT_DISAGREEMENT")
     S.publish(output/"result.json",result)
     return 1 if blocked else 0
 
 
 def result_contract(result,scenario):
-    need(selected(scenario) and result.get("scope") == SCOPE and result.get("status") == "PASS"
+    need(selected(scenario) and result.get("scope") == scope(scenario) and result.get("status") == "PASS"
          and result.get("new_authorized_payments") == result.get("new_offered_payments") == 0
          and result.get("previously_offered_payments") == 1 and result.get("selected100_status") == "NOT_RUN"
          and result.get("full_m4_status") == "INCOMPLETE" and result.get("automatic_continuation_allowed") is False,
@@ -610,11 +768,16 @@ def result_contract(result,scenario):
     payment=result.get("action1",{}); authority=result.get("authority",{}); census=result.get("monetary_census",{})
     need(authority.get("status") == census.get("status") == "PASS" and authority.get("wallet_runtime_opens") == 2
          and all(type(authority.get(k)) is int and authority[k] == 0 for k in
-                 ("financial_commands","financial_submissions","address_allocations","proof_jobs"))
+                 (("financial_commands","address_allocations","proof_jobs") if delivery(scenario) else
+                  ("financial_commands","financial_submissions","address_allocations","proof_jobs")))
          and census.get("prior_effects") == 203,"M4_B_RESULT_AUTHORITY")
+    if delivery(scenario):
+        need(type(authority.get("financial_submissions")) is int and authority["financial_submissions"] >= 0
+             and authority.get("exact_original_bytes_only") is True, "M4_B2_RESULT_DELIVERY")
     disposition=result.get("disposition")
-    need(disposition in ("PASS_M4_B_RECONCILED","PARTIAL_M4_B_UNRESOLVED"),"M4_B_RESULT_DISPOSITION")
-    if disposition == "PASS_M4_B_RECONCILED":
+    need(disposition in (("PASS_M4_B2_DELIVERED","PARTIAL_M4_B2_UNRESOLVED") if delivery(scenario) else
+                         ("PASS_M4_B_RECONCILED","PARTIAL_M4_B_UNRESOLVED")),"M4_B_RESULT_DISPOSITION")
+    if disposition in ("PASS_M4_B_RECONCILED", "PASS_M4_B2_DELIVERED"):
         need(all(payment.get(k) is True for k in ("payment_completion","exact_original_included",
             "exact_input_consumption_verified","recipient_spendability","sender_status_agrees"))
             and census.get("other_delta_effects") == 0,"M4_B_FALSE_RECONCILIATION")

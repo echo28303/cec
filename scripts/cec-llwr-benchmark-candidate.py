@@ -1989,7 +1989,10 @@ def retained_closure(value):
         "new_output_directory","historical_preparation_clock","bounds","entries","stage_payment_count","selected_action_indices"}
     if observation:
         keys.add("execution_phase")
+        if observation_module().delivery(value):
+            keys.add("delivery_binding")
     need(("execution_phase" in data and observation_module().selected(data)) == observation, "M4_B_PHASE_BINDING")
+    need(not observation or data.get("execution_phase") == value["execution_phase"], "M4_B_EXACT_PHASE_BINDING")
     need(type(data) is dict and set(data) == keys and data["schema"] == RETAINED_INPUT_SCHEMA
          and all(data[k] == value[k] for k in ("timing_policy","attempt_id","attempt_kind","network_attempt_id","run_directory","run_id"))
          and data["prior_attempt_id"] == value["network_attempt_id"]
@@ -2142,6 +2145,8 @@ def retained_grant_baseline(value,data,pins):
     Only the source-bound, pre-native episode-budget refusal is supported. This
     does not skip a native observation or rearm any historical invocation.
     """
+    if observation_module().delivery(value):
+        return observation_module().delivery_baseline(sys.modules[__name__], value, data, pins)
     baseline = retained_document(data["terminal_ledger"])
     if "grant_terminal_ledger" not in value:
         need("grant_prior_admission_review" not in value,"M4_B_GRANT_ADMISSION_PAIR")
@@ -2610,7 +2615,7 @@ def retained_preflight(args, charged=False, inner=False):
         resource_policy=value["resource_policy"],cpu_envelope=value["cpu_envelope"],_retained_stage_mode=RETAINED_MODE)
     if "execution_phase" in value and observation_module().selected(value):
         effective.update(execution_phase=value["execution_phase"],deadlines=value["deadlines"],
-                         _retained_stage_mode=OBSERVATION_MODE)
+                         _retained_stage_mode=observation_module().mode(value))
     return effective,store,runtime,auxiliary,run,contract
 
 

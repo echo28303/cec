@@ -41,7 +41,10 @@
   ],
   "properties": {
     "execution_phase": {
-      "const": "observe_prior_action1"
+      "enum": [
+        "observe_prior_action1",
+        "deliver_prior_action1"
+      ]
     },
     "attempt_id": {
       "type": "string",
@@ -258,6 +261,26 @@
       "maxItems": 100,
       "items": {
         "$ref": "#/$defs/heldAssociation"
+      }
+    },
+    "delivery_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "prior_checkpoint",
+        "prior_final_command",
+        "prior_signed_capture"
+      ],
+      "properties": {
+        "prior_checkpoint": {
+          "$ref": "#/$defs/pin"
+        },
+        "prior_final_command": {
+          "$ref": "#/$defs/pin"
+        },
+        "prior_signed_capture": {
+          "$ref": "#/$defs/pin"
+        }
       }
     }
   },
@@ -545,6 +568,30 @@
               }
             }
           }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "execution_phase": {
+            "const": "deliver_prior_action1"
+          }
+        },
+        "required": [
+          "execution_phase"
+        ]
+      },
+      "then": {
+        "required": [
+          "delivery_binding"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "delivery_binding"
+          ]
         }
       }
     }

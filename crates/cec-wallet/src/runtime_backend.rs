@@ -540,6 +540,7 @@ pub(crate) enum NativeNetworkJob {
     },
     Outbox {
         clock: Arc<JobClock>,
+        delivery_scope: Option<ReleasedDeliveryScope>,
         submit: bool,
         ticket: JobTicket,
         tx: Id,
@@ -572,6 +573,7 @@ pub(crate) enum NativeNetworkResult {
     Export(ExportReport),
     Outbox {
         tx: Id,
+        submission_class: &'static str,
         admission_reported: bool,
         submit_invoked_ns: Option<u64>,
         admission_reported_ns: Option<u64>,
@@ -664,8 +666,205 @@ impl ObservationScope {
         }
     }
 }
+/// Exact owner-selected scope for retrying one already released ordinary
+/// outbox. Identifiers and digest are bindings, never monetary validity proof.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ReleasedDeliveryScope {
+    pub network_id: Id,
+    pub profile_id: Id,
+    pub wallet_id: Id,
+    pub local_command: [u8; 16],
+    pub transaction_id: Id,
+    pub outbox_sha256: Id,
+    pub required_verified_height: u64,
+}
+impl ReleasedDeliveryScope {
+    fn observation(self) -> ObservationScope {
+        ObservationScope {
+            local_command: Some(self.local_command),
+            tx: self.transaction_id,
+        }
+    }
+    fn intent(self) -> Id {
+        expand_command(
+            &self.network_id,
+            &self.profile_id,
+            &self.wallet_id,
+            &self.local_command,
+        )
+    }
+    fn permits_bytes(self, tx: Id, bytes: &[u8]) -> bool {
+        tx == self.transaction_id
+            && bytes.len() == cec_crypto::PAYMENT_BYTES
+            && <Id>::from(Sha256::digest(bytes)) == self.outbox_sha256
+    }
+}
+/// Owner-local persisted DATA read before scheduler boot/backoff rebasing.
+#[derive(Serialize)]
+pub struct ReleasedDeliveryInspection {
+    pub schema: &'static str,
+    pub network_id_hex: String,
+    pub profile_id_hex: String,
+    pub wallet_id_hex: String,
+    pub command_id: String,
+    pub transaction_id_hex: String,
+    pub payload_sha256: String,
+    pub outbox_sha256: String,
+    pub stage: String,
+    pub released: bool,
+    pub command_generation: u64,
+    pub next_generation: u64,
+    pub failures: u8,
+    pub retry_after_ms: u64,
+    pub retry_epoch_hex: String,
+    pub paused: bool,
+    pub active_commands: u32,
+    pub process_flights: &'static str,
+    pub seed_only_guard: bool,
+    pub contradiction_guard: bool,
+    pub verified_height: u64,
+    pub private_scan_height: Option<u64>,
+    pub original_anchor_accepted: bool,
+    pub checkpoint_included: bool,
+    pub authenticated_candidate_spent_count: u16,
+    pub authenticated_candidate_sealed_count: u16,
+    pub retry_blocker: Option<&'static str>,
+}
+pub(crate) fn inspect_released_delivery_state(
+    store: &mut crate::wallet_store::WalletStore,
+    view: &mut VerifiedIncremental,
+    wallet: Id,
+    local: [u8; 16],
+) -> Result<ReleasedDeliveryInspection, ActorError> {
+    let metadata = store.metadata().map_err(wallet_error)?.clone();
+    let meta: Scheduler = decode(
+        &store
+            .runtime_record(META_KEY)
+            .map_err(wallet_error)?
+            .ok_or(ActorError::Backend)?,
+    )?;
+    meta.check(metadata.network, metadata.profile, wallet)?;
+    let intent = expand_command(&meta.network, &meta.profile, &wallet, &local);
+    let row: CommandRow = decode(
+        &store
+            .runtime_record(&key(COMMAND_PREFIX, &intent))
+            .map_err(wallet_error)?
+            .ok_or(ActorError::Backend)?,
+    )?;
+    row.check(&meta)?;
+    let tx = row.tx.ok_or(ActorError::Backend)?;
+    if row.association.original.is_some()
+        || row.association.kind != AssociationKind::Prepare
+        || !matches!(store.intent_state(&intent).map_err(wallet_error)?, Some(crate::wallet_store::IntentState::Proved { tx: actual }) if actual == tx)
+    {
+        return Err(ActorError::Backend);
+    }
+    let operation = store
+        .operation(&tx)
+        .map_err(wallet_error)?
+        .ok_or(ActorError::Backend)?;
+    let binding = metadata.binding.as_ref().ok_or(ActorError::Backend)?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(cec_crypto::PAYMENT_BYTES));
+    store
+        .stream_blob(&operation.bytes, &mut *bytes)
+        .map_err(wallet_error)?;
+    let anchor = cec_crypto::unverified_anchor_hint(
+        &bytes,
+        &cec_crypto::PaymentContext {
+            network_id: metadata.network,
+            config_hash: binding.config,
+            profile_id: metadata.profile,
+            fee: binding.fee,
+        },
+    )
+    .map_err(|_| ActorError::Backend)?
+    .root();
+    let accepted = view
+        .accepted_root(&anchor)
+        .map_err(|_| ActorError::Backend)?;
+    let included = view
+        .applied(&tx)
+        .map_err(|_| ActorError::Backend)?
+        .is_some();
+    let mut spent = 0u16;
+    let mut sealed = 0u16;
+    for nf in &operation.candidate_scope {
+        if view.spend(nf).map_err(|_| ActorError::Backend)?.is_some() {
+            spent = spent.checked_add(1).ok_or(ActorError::Counter)?;
+        }
+        if view
+            .sealed_by(nf)
+            .map_err(|_| ActorError::Backend)?
+            .is_some()
+        {
+            sealed = sealed.checked_add(1).ok_or(ActorError::Counter)?;
+        }
+    }
+    let durable_retry = store.outbox_retry_data(&tx);
+    let retry_blocker = if !row.released {
+        Some("NOT_RELEASED")
+    } else if metadata.seed_only_guard || metadata.contradiction_guard {
+        Some("WALLET_GUARDED")
+    } else if included {
+        Some("CHECKPOINT_INCLUDED")
+    } else if matches!(
+        row.stage,
+        Stage::AuthenticatedFinal | Stage::CheckpointIncluded | Stage::Spendable
+    ) {
+        Some("OBSERVATION_ONLY_STAGE")
+    } else if spent > 0 || sealed > 0 {
+        Some("INPUT_CONFLICT")
+    } else if !accepted {
+        Some("ANCHOR_NOT_ACCEPTED")
+    } else if durable_retry.is_err() {
+        Some("DURABLE_RETRY_GUARDED")
+    } else if meta.paused {
+        Some("SCHEDULER_PAUSED")
+    } else {
+        None
+    };
+    Ok(ReleasedDeliveryInspection {
+        schema: "cec-wallet-released-delivery-inspection-v1",
+        network_id_hex: hex::encode(meta.network),
+        profile_id_hex: hex::encode(meta.profile),
+        wallet_id_hex: hex::encode(wallet),
+        command_id: hex::encode(local),
+        transaction_id_hex: hex::encode(tx),
+        payload_sha256: hex::encode(row.payload_hash),
+        outbox_sha256: hex::encode(Sha256::digest(&bytes)),
+        stage: serde_json::to_value(row.stage)
+            .map_err(|_| ActorError::Backend)?
+            .as_str()
+            .ok_or(ActorError::Backend)?
+            .to_string(),
+        released: row.released,
+        command_generation: row.generation,
+        next_generation: meta.next_generation,
+        failures: row.failures,
+        retry_after_ms: row.retry_after_ms,
+        retry_epoch_hex: hex::encode(row.retry_epoch),
+        paused: meta.paused,
+        active_commands: meta.active,
+        process_flights: "NOT_PERSISTED_STOPPED_WRITER_REQUIRED",
+        seed_only_guard: metadata.seed_only_guard,
+        contradiction_guard: metadata.contradiction_guard,
+        verified_height: view.height(),
+        private_scan_height: metadata.private_floor.as_ref().map(|floor| floor.height),
+        original_anchor_accepted: accepted,
+        checkpoint_included: included,
+        authenticated_candidate_spent_count: spent,
+        authenticated_candidate_sealed_count: sealed,
+        retry_blocker,
+    })
+}
 pub(crate) struct RuntimeBackend {
     observation_scope: Option<ObservationScope>,
+    delivery_scope: Option<ReleasedDeliveryScope>,
+    delivery_refusals: u64,
+    delivery_stop_reason: Option<&'static str>,
+    delivery_transport: Arc<Mutex<VecDeque<DeliveryTransportObservation>>>,
+    delivery_retryable_results: u64,
+    delivery_last_submission_class: Option<&'static str>,
     observation_refusals: u64,
     financial_commands_started: u64,
     address_allocation_invocations: u64,
@@ -720,14 +919,53 @@ pub(crate) struct RuntimeBackend {
 #[derive(Clone)]
 pub(crate) struct BackendReport {
     data: serde_json::Value,
+    financial_submissions: Arc<AtomicU64>,
+    delivery_transport: Arc<Mutex<VecDeque<DeliveryTransportObservation>>>,
 }
 impl BackendReport {
     pub(crate) fn as_json(&self) -> serde_json::Value {
-        self.data.clone()
+        let mut data = self.data.clone();
+        if data["released_delivery_only"] == true {
+            match self.delivery_transport.lock() {
+                Ok(records) => {
+                    let attempts = self.financial_submissions.load(Ordering::Acquire);
+                    data["financial_network_submissions"] = attempts.into();
+                    data["released_delivery_attempts"] = attempts.into();
+                    data["released_delivery_submission_overflow"] = (attempts > 64).into();
+                    data["released_delivery_submissions"] =
+                        serde_json::to_value(&*records).unwrap_or(serde_json::Value::Null);
+                    data["released_delivery_retryable_results"] = records
+                        .iter()
+                        .filter(|record| {
+                            matches!(
+                                record.response_class,
+                                "TRANSPORT_UNKNOWN" | "NODE_RETRYABLE"
+                            )
+                        })
+                        .count()
+                        .into();
+                    if let Some(record) = records.back() {
+                        data["released_delivery_last_submission_class"] =
+                            record.response_class.into();
+                    }
+                }
+                Err(_) => {
+                    data["financial_network_submissions"] = serde_json::Value::Null;
+                    data["released_delivery_attempts"] = serde_json::Value::Null;
+                    data["released_delivery_submissions"] = serde_json::Value::Null;
+                }
+            }
+        } else {
+            data["financial_network_submissions"] =
+                self.financial_submissions.load(Ordering::Acquire).into();
+        }
+        data
     }
 }
 pub(crate) struct JobClock {
     financial_submissions: Arc<AtomicU64>,
+    delivery_scope: Option<ReleasedDeliveryScope>,
+    delivery_transport: Option<Arc<Mutex<VecDeque<DeliveryTransportObservation>>>>,
     origin: Instant,
     started: AtomicU64,
     finished: AtomicU64,
@@ -736,10 +974,20 @@ pub(crate) struct JobClock {
     #[cfg(test)]
     sync_replay_ns: AtomicU64,
 }
+#[derive(Clone, Serialize)]
+struct DeliveryTransportObservation {
+    attempt: u64,
+    offset_ns: u64,
+    transaction_id_hex: String,
+    outbox_sha256: String,
+    response_class: &'static str,
+}
 impl JobClock {
     fn new(origin: Instant) -> Self {
         Self {
             financial_submissions: Arc::new(AtomicU64::new(0)),
+            delivery_scope: None,
+            delivery_transport: None,
             origin,
             started: AtomicU64::new(0),
             finished: AtomicU64::new(0),
@@ -754,6 +1002,15 @@ impl JobClock {
     }
     fn with_submission_counter(mut self, counter: Arc<AtomicU64>) -> Self {
         self.financial_submissions = counter;
+        self
+    }
+    fn with_delivery(
+        mut self,
+        scope: Option<ReleasedDeliveryScope>,
+        observations: Arc<Mutex<VecDeque<DeliveryTransportObservation>>>,
+    ) -> Self {
+        self.delivery_scope = scope;
+        self.delivery_transport = scope.map(|_| observations);
         self
     }
 }
@@ -801,7 +1058,11 @@ impl RuntimeBackend {
         &mut self,
         scope: ObservationScope,
     ) -> Result<(), ActorError> {
-        if self.observation_scope.is_some() || !self.flights.is_empty() || self.scan.is_some() {
+        if self.observation_scope.is_some()
+            || self.delivery_scope.is_some()
+            || !self.flights.is_empty()
+            || self.scan.is_some()
+        {
             return Err(ActorError::Backend);
         }
         if let Some(local) = scope.local_command {
@@ -821,6 +1082,58 @@ impl RuntimeBackend {
         }
         self.observation_scope = Some(scope);
         Ok(())
+    }
+    /// Installed before actor startup. Validate retained association and exact
+    /// bytes without creating an intent, releasing it, or changing policy.
+    pub(crate) fn set_released_delivery(
+        &mut self,
+        scope: ReleasedDeliveryScope,
+    ) -> Result<(), ActorError> {
+        if self.observation_scope.is_some()
+            || self.delivery_scope.is_some()
+            || !self.flights.is_empty()
+            || self.scan.is_some()
+            || (scope.network_id, scope.profile_id, scope.wallet_id)
+                != (self.meta.network, self.meta.profile, self.meta.wallet)
+        {
+            return Err(ActorError::Backend);
+        }
+        let row = self.row(&scope.intent())?.ok_or(ActorError::Backend)?;
+        if !row.released
+            || row.tx != Some(scope.transaction_id)
+            || row.association.kind != AssociationKind::Prepare
+            || row.association.original.is_some()
+            || !matches!(
+                row.stage,
+                Stage::Outbox
+                    | Stage::AuthenticatedFinal
+                    | Stage::CheckpointIncluded
+                    | Stage::Spendable
+            )
+            || !matches!(self.wallet.command_status(&row.intent).map_err(wallet_error)?, CommandStatus::Outbox { tx } if tx == scope.transaction_id)
+        {
+            return Err(ActorError::Backend);
+        }
+        let operation = self
+            .wallet
+            .store
+            .operation(&scope.transaction_id)
+            .map_err(wallet_error)?
+            .ok_or(ActorError::Backend)?;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(cec_crypto::PAYMENT_BYTES));
+        self.wallet
+            .store
+            .stream_blob(&operation.bytes, &mut *bytes)
+            .map_err(wallet_error)?;
+        if !scope.permits_bytes(scope.transaction_id, &bytes) {
+            return Err(ActorError::Backend);
+        }
+        self.delivery_scope = Some(scope);
+        Ok(())
+    }
+    fn restricted_observation(&self) -> Option<ObservationScope> {
+        self.observation_scope
+            .or_else(|| self.delivery_scope.map(ReleasedDeliveryScope::observation))
     }
     pub(crate) fn set_proof_pool(&mut self, pool: Arc<rayon::ThreadPool>) {
         self.proof_pool = pool;
@@ -910,7 +1223,10 @@ impl RuntimeBackend {
                 "scope":"selected protected public view; observational DATA, not replay authority"})
                 });
         *slot = Some(BackendReport {
-            data: serde_json::json!({"schema":"cec-wallet-runtime-report-v1",
+            financial_submissions: self.financial_submissions.clone(),
+            delivery_transport: self.delivery_transport.clone(),
+            data: {
+                let mut data = serde_json::json!({"schema":"cec-wallet-runtime-report-v1",
             "observation_only":self.observation_scope.is_some(),
             "observation_authority_refusals":self.observation_refusals,
             "financial_command_dispatches":self.financial_commands_started,
@@ -942,7 +1258,21 @@ impl RuntimeBackend {
             "stages":self.stages,"stage_evictions":self.stage_evictions,
             "completed_native_turns":self.replay_turns,"completed_native_turn_evictions":self.replay_evictions,
             "receipt_authentication_only_ns":null,"receipt_authentication_only_ns_reason":"WalletV2 combines genuine authentication and coherent private receipt commit; combined duration is traced",
-            "open_bootstrap_ns":null,"open_bootstrap_ns_reason":"startup occurs before this retained backend owns the selected wallet"}),
+            "open_bootstrap_ns":null,"open_bootstrap_ns_reason":"startup occurs before this retained backend owns the selected wallet"});
+                let delivery = serde_json::json!({"released_delivery_only":self.delivery_scope.is_some(),
+                "released_delivery_authority_refusals":self.delivery_refusals,
+                "released_delivery_stop_reason":self.delivery_stop_reason,
+                "released_delivery_attempts":self.financial_submissions.load(Ordering::Acquire),
+                "released_delivery_retryable_results":self.delivery_retryable_results,
+                "released_delivery_last_submission_class":self.delivery_last_submission_class,
+                "released_delivery_submissions":self.delivery_transport.lock().ok().map(|records| records.clone()),
+                "released_delivery_submission_bound":64,
+                "released_delivery_submission_overflow":self.financial_submissions.load(Ordering::Acquire)>64});
+                data.as_object_mut()
+                    .unwrap()
+                    .extend(delivery.as_object().unwrap().clone());
+                data
+            },
         });
     }
 }
@@ -1104,6 +1434,12 @@ impl RuntimeBackend {
         let sync_ticket = hash.finalize().into();
         let mut backend = Self {
             observation_scope: None,
+            delivery_scope: None,
+            delivery_refusals: 0,
+            delivery_stop_reason: None,
+            delivery_transport: Arc::new(Mutex::new(VecDeque::new())),
+            delivery_retryable_results: 0,
+            delivery_last_submission_class: None,
             observation_refusals: 0,
             financial_commands_started: 0,
             address_allocation_invocations: 0,
@@ -1829,7 +2165,8 @@ impl RuntimeBackend {
                 pool,
                 clock: Arc::new(
                     JobClock::new(self.report_origin)
-                        .with_submission_counter(self.financial_submissions.clone()),
+                        .with_submission_counter(self.financial_submissions.clone())
+                        .with_delivery(self.delivery_scope, self.delivery_transport.clone()),
                 ),
             },
         );
@@ -2012,13 +2349,15 @@ impl RuntimeBackend {
     }
     fn commands(&mut self, command: TypedRuntimeCommand) -> Result<RuntimeResponse, ActorError> {
         if self
-            .observation_scope
+            .restricted_observation()
             .is_some_and(|scope| !scope.permits(&command))
         {
-            self.observation_refusals = self
-                .observation_refusals
-                .checked_add(1)
-                .ok_or(ActorError::Counter)?;
+            let refusals = if self.delivery_scope.is_some() {
+                &mut self.delivery_refusals
+            } else {
+                &mut self.observation_refusals
+            };
+            *refusals = refusals.checked_add(1).ok_or(ActorError::Counter)?;
             return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
         }
         if matches!(
@@ -2375,6 +2714,8 @@ impl Backend for RuntimeBackend {
                     .map_err(|_| WorkerError::Failed)
             }
             NativeNetworkJob::Outbox {
+                delivery_scope,
+                ticket,
                 submit,
                 tx,
                 bytes,
@@ -2383,12 +2724,52 @@ impl Backend for RuntimeBackend {
                 config,
                 ..
             } => {
+                if delivery_scope != clock.delivery_scope {
+                    return Err(WorkerError::Failed);
+                }
+                if let Some(scope) = clock.delivery_scope {
+                    let context = config.genesis.ledger().context();
+                    if recovery
+                        || ticket.id != scope.intent()
+                        || (context.network, context.profile)
+                            != (scope.network_id, scope.profile_id)
+                        || tx != scope.transaction_id
+                        || if submit {
+                            !scope.permits_bytes(tx, &bytes)
+                        } else {
+                            !bytes.is_empty()
+                        }
+                    {
+                        return Err(WorkerError::Failed);
+                    }
+                }
                 let deadline = Instant::now()
                     .checked_add(config.job_timeout)
                     .ok_or(WorkerError::Failed)?;
                 let submit_invoked_ns = submit.then(|| clock.offset()).filter(|n| *n != 0);
+                let mut attempt = None;
                 let response = if submit {
-                    clock.financial_submissions.fetch_add(1, Ordering::AcqRel);
+                    if let Some(records) = &clock.delivery_transport {
+                        let mut records = records.lock().map_err(|_| WorkerError::Failed)?;
+                        let sequence = clock
+                            .financial_submissions
+                            .fetch_add(1, Ordering::AcqRel)
+                            .checked_add(1)
+                            .ok_or(WorkerError::Failed)?;
+                        if records.len() == 64 {
+                            records.pop_front();
+                        }
+                        records.push_back(DeliveryTransportObservation {
+                            attempt: sequence,
+                            offset_ns: clock.offset(),
+                            transaction_id_hex: hex::encode(tx),
+                            outbox_sha256: hex::encode(Sha256::digest(&bytes)),
+                            response_class: "TRANSPORT_PENDING",
+                        });
+                        attempt = Some(sequence);
+                    } else {
+                        clock.financial_submissions.fetch_add(1, Ordering::AcqRel);
+                    }
                     let request = if recovery {
                         Request::SubmitRecovery {
                             payment_b64: cec_api::encode(&bytes),
@@ -2406,10 +2787,26 @@ impl Backend for RuntimeBackend {
                             .rpc_timeout
                             .min(deadline.saturating_duration_since(Instant::now())),
                     )
-                    .and_then(|r| r.into_result())
                 } else {
                     Err(cec_api::Code::NotFound)
                 };
+                let mut submission_class = match &response {
+                    _ if !submit => "NOT_SUBMITTED",
+                    Err(_) => "TRANSPORT_UNKNOWN",
+                    Ok(response) if response.ok => "ADMISSION_RESPONSE",
+                    Ok(response) => match response.code {
+                        Some(
+                            cec_api::Code::Busy
+                            | cec_api::Code::CapacityExhausted
+                            | cec_api::Code::Unavailable
+                            | cec_api::Code::NotReady
+                            | cec_api::Code::StorageFailure,
+                        ) => "NODE_RETRYABLE",
+                        Some(cec_api::Code::AlreadyCheckpointed) => "NODE_ALREADY_CHECKPOINTED",
+                        _ => "NODE_REFUSED",
+                    },
+                };
+                let response = response.and_then(|r| r.into_result());
                 let admission_reported = response.as_ref().is_ok_and(|v| {
                     v["tx_id_hex"].as_str() == Some(hex::encode(tx).as_str())
                         && matches!(
@@ -2417,6 +2814,32 @@ impl Backend for RuntimeBackend {
                             Some("PENDING_UNKNOWN" | "CHECKPOINTED" | "SEALED")
                         )
                 });
+                if submission_class == "ADMISSION_RESPONSE" && !admission_reported {
+                    submission_class = "NODE_RESPONSE_MISMATCH";
+                }
+                if let (Some(records), Some(sequence)) = (&clock.delivery_transport, attempt) {
+                    let mut records = records.lock().map_err(|_| WorkerError::Failed)?;
+                    let record = records
+                        .iter_mut()
+                        .find(|record| record.attempt == sequence)
+                        .ok_or(WorkerError::Failed)?;
+                    record.response_class = submission_class;
+                }
+                if delivery_scope.is_some()
+                    && matches!(
+                        submission_class,
+                        "NODE_REFUSED" | "NODE_ALREADY_CHECKPOINTED" | "NODE_RESPONSE_MISMATCH"
+                    )
+                {
+                    return Ok(NativeNetworkResult::Outbox {
+                        tx,
+                        submission_class,
+                        admission_reported,
+                        submit_invoked_ns,
+                        admission_reported_ns: None,
+                        receipt: None,
+                    });
+                }
                 if Instant::now() >= deadline {
                     return Err(WorkerError::Failed);
                 }
@@ -2454,6 +2877,7 @@ impl Backend for RuntimeBackend {
                 };
                 Ok(NativeNetworkResult::Outbox {
                     tx,
+                    submission_class,
                     admission_reported,
                     submit_invoked_ns,
                     admission_reported_ns,
@@ -3454,7 +3878,7 @@ impl RuntimeBackend {
         &mut self,
         pool: Pool,
     ) -> Result<Option<WorkJob<NativeProofJob, NativeNetworkJob>>, ActorError> {
-        if self.observation_scope.is_some() && pool == Pool::Proof {
+        if self.restricted_observation().is_some() && pool == Pool::Proof {
             return Ok(None);
         }
         if self.scan.is_some() {
@@ -3516,7 +3940,7 @@ impl RuntimeBackend {
                 },
             }));
         }
-        if let Some(scope) = self.observation_scope {
+        if let Some(scope) = self.restricted_observation() {
             return self.select_observation(scope);
         }
         if pool == Pool::Network {
@@ -3747,6 +4171,7 @@ impl RuntimeBackend {
             Ok(Some(WorkJob::Network {
                 ticket,
                 job: NativeNetworkJob::Outbox {
+                    delivery_scope: None,
                     clock: self
                         .flights
                         .get(&ticket.id)
@@ -3813,22 +4238,84 @@ impl RuntimeBackend {
         if row.stage != Stage::Outbox {
             return Err(ActorError::Backend);
         }
+        let bytes = if let Some(delivery) = self.delivery_scope {
+            if self.financial_submissions.load(Ordering::Acquire) >= 64 {
+                self.delivery_stop_reason = Some("SUBMISSION_BOUND_REACHED");
+            }
+            if self.meta.paused {
+                self.delivery_stop_reason = Some("SCHEDULER_PAUSED");
+            }
+            let (status, _, _) = self.wallet.runtime_status().map_err(wallet_error)?;
+            if status.seed_only_guard || status.contradiction_guard {
+                self.delivery_stop_reason = Some("WALLET_GUARDED");
+            }
+            if self.view.height() < delivery.required_verified_height
+                || status.private_floor.as_ref().map(|floor| floor.height)
+                    != Some(self.view.height())
+                || status.synchronizing
+                || self.sync_inflight
+                || self.sync_requested
+            {
+                return Ok(None);
+            }
+            if self.delivery_stop_reason.is_some() {
+                Zeroizing::new(Vec::new())
+            } else {
+                // Preserve native guard, accepted-root, input/lock, retry and proof
+                // validation on every attempt; no replacement or reproof path.
+                let submission =
+                    match self
+                        .wallet
+                        .selected_outbox(&self.crypto, &mut self.view, intent)
+                    {
+                        Ok(submission) => submission,
+                        Err(error) if retryable(&error) => {
+                            if matches!(
+                                error,
+                                WalletError::RecoveryGuarded
+                                    | WalletError::TerminalOperation
+                                    | WalletError::UnknownOperation
+                            ) {
+                                self.delivery_stop_reason = Some("OUTBOX_RETRY_GUARDED");
+                            } else {
+                                self.backoff(&mut row)?;
+                            }
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(wallet_error(error)),
+                    };
+                if !delivery.permits_bytes(*submission.tx_id(), submission.bytes()) {
+                    return Err(ActorError::Backend);
+                }
+                Zeroizing::new(submission.bytes().to_vec())
+            }
+        } else {
+            Zeroizing::new(Vec::new())
+        };
         let ticket = self.flight(&mut row, Pool::Network)?;
         let address = self.endpoint();
-        self.phase(row.intent, "observation_receipt_query_selected");
+        self.phase(
+            row.intent,
+            if self.delivery_scope.is_some() {
+                "released_delivery_outbox_selected"
+            } else {
+                "observation_receipt_query_selected"
+            },
+        );
         Ok(Some(WorkJob::Network {
             ticket,
             job: NativeNetworkJob::Outbox {
+                delivery_scope: self.delivery_scope,
                 clock: self
                     .flights
                     .get(&intent)
                     .ok_or(ActorError::Backend)?
                     .clock
                     .clone(),
-                submit: false,
+                submit: self.delivery_scope.is_some() && !bytes.is_empty(),
                 ticket,
                 tx: scope.tx,
-                bytes: Zeroizing::new(Vec::new()),
+                bytes,
                 recovery: false,
                 address,
                 config: self.config.clone(),
@@ -3843,7 +4330,7 @@ impl RuntimeBackend {
         ticket: JobTicket,
         result: WorkerResult<ProofResult, NativeNetworkResult>,
     ) -> Result<Apply, ActorError> {
-        if let Some(scope) = self.observation_scope {
+        if let Some(scope) = self.restricted_observation() {
             let permitted = ticket.id == self.sync_ticket
                 && matches!(
                     &result,
@@ -3854,7 +4341,7 @@ impl RuntimeBackend {
                 )
                 || scope.local_command.is_some_and(|local| {
                     self.id(&hex::encode(local)).is_ok_and(|id| id == ticket.id)
-                }) && matches!(&result, WorkerResult::Network(Ok(NativeNetworkResult::Outbox { tx, submit_invoked_ns: None, admission_reported: false, .. })) if *tx == scope.tx)
+                }) && matches!(&result, WorkerResult::Network(Ok(NativeNetworkResult::Outbox { tx, submit_invoked_ns, admission_reported, .. })) if *tx == scope.tx && (self.delivery_scope.is_some() || (submit_invoked_ns.is_none() && !admission_reported)))
                 || scope.local_command.is_some_and(|local| {
                     self.id(&hex::encode(local)).is_ok_and(|id| id == ticket.id)
                 }) && matches!(&result, WorkerResult::Network(Err(_)));
@@ -4056,11 +4543,29 @@ impl RuntimeBackend {
                 }
                 WorkerResult::Network(Ok(NativeNetworkResult::Outbox {
                     tx,
+                    submission_class,
                     admission_reported,
                     submit_invoked_ns,
                     admission_reported_ns,
                     receipt,
                 })) => {
+                    if self.delivery_scope.is_some() {
+                        if submission_class != "NOT_SUBMITTED" {
+                            self.delivery_last_submission_class = Some(submission_class);
+                        }
+                        if matches!(
+                            submission_class,
+                            "NODE_REFUSED" | "NODE_ALREADY_CHECKPOINTED" | "NODE_RESPONSE_MISMATCH"
+                        ) {
+                            self.delivery_stop_reason = Some(submission_class);
+                        } else if matches!(submission_class, "TRANSPORT_UNKNOWN" | "NODE_RETRYABLE")
+                        {
+                            self.delivery_retryable_results = self
+                                .delivery_retryable_results
+                                .checked_add(1)
+                                .ok_or(ActorError::Counter)?;
+                        }
+                    }
                     if let Some(offset_ns) = submit_invoked_ns {
                         self.record_stage(serde_json::json!({"id_hex":hex::encode(row.intent),"phase":"network_submit_invoked","local_command_id_hex":hex::encode(row.association.local_id),"offset_ns":offset_ns}));
                     }

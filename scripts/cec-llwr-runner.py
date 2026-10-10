@@ -112,7 +112,7 @@ def observation_plan(value):
     need(not selected or value.get("timing_policy") == TIMING_POLICY
          and (value.get("attempt_kind") == "fresh_initialization" or
               value.get("attempt_kind") == "retained_continuation" and value.get("retained_mode") in
-              ("M4_RELEASE_ONLY_V1", "M4_ACTION1_OBSERVATION_ONLY_V1")), "WATCHDOG_OBSERVATION_SCOPE")
+              ("M4_RELEASE_ONLY_V1", "M4_ACTION1_OBSERVATION_ONLY_V1", "M4_ACTION1_ORIGINAL_DELIVERY_V1")), "WATCHDOG_OBSERVATION_SCOPE")
     return selected
 
 
@@ -120,6 +120,12 @@ def deadline_ceiling(value):
     # Preliminary parsing is bounded; full validation authenticates the scenario
     # and exact duration dictionary before any workload can start.
     return 46334 if observation_plan(value) else 43200
+
+
+def retained_action_mode(scenario):
+    return {"observe_prior_action1":"M4_ACTION1_OBSERVATION_ONLY_V1",
+            "deliver_prior_action1":"M4_ACTION1_ORIGINAL_DELIVERY_V1"}.get(
+                scenario.get("execution_phase"), "M4_RELEASE_ONLY_V1")
 
 
 def validate(plan, S, *, executing=False):
@@ -241,7 +247,7 @@ def validate(plan, S, *, executing=False):
         retained = scenario.get("schema") == "cec-llwr-retained-m4-controller-plan-v1"
         need((value["attempt_kind"] == "retained_continuation" and scenario.get("attempt_kind") == "retained_continuation"
               and scenario.get("network_attempt_id") == "B1-N9-11" and value.get("retained_mode") ==
-              ("M4_ACTION1_OBSERVATION_ONLY_V1" if scenario.get("execution_phase") == "observe_prior_action1" else "M4_RELEASE_ONLY_V1")) if retained else
+              retained_action_mode(scenario)) if retained else
              not observing or value["attempt_kind"] == "fresh_initialization", "WATCHDOG_RETAINED_STAGE_SCOPE")
         duration = adapter.observation_contract(configuration, S)
         need(observing == (duration is not None), "WATCHDOG_TIMING_POLICY_BINDING")
@@ -314,13 +320,13 @@ def result_contract(S, value):
             if retained:
                 need(observation_plan(value) and value.get("attempt_kind") == "retained_continuation"
                      and value.get("retained_mode") ==
-                     ("M4_ACTION1_OBSERVATION_ONLY_V1" if scenario.get("execution_phase") == "observe_prior_action1" else "M4_RELEASE_ONLY_V1"), "NATIVE_RETAINED_RUNNER_SCOPE")
+                     retained_action_mode(scenario), "NATIVE_RETAINED_RUNNER_SCOPE")
                 adapter = load_finalizer()
                 configuration = adapter.configuration(Path(value["configuration"]["path"]),S)
                 need(adapter.observation_contract(configuration,S) is not None
                      and result.get("timing_policy") == value.get("timing_policy") == configuration["timing_policy"],
                      "NATIVE_RETAINED_TIMING_BINDING")
-                if scenario.get("execution_phase") == "observe_prior_action1":
+                if scenario.get("execution_phase") in ("observe_prior_action1", "deliver_prior_action1"):
                     module = adapter.load(ROOT / "scripts/cec-llwr-benchmark-candidate.py", "llwr_m4_b_runner_contract")
                     module.observation_module().result_contract(result,scenario)
                 else:
@@ -407,7 +413,7 @@ def summary(result):
 
 
 def observed_dimensions(value, observed):
-    if value.get("retained_mode") == "M4_ACTION1_OBSERVATION_ONLY_V1":
+    if value.get("retained_mode") in ("M4_ACTION1_OBSERVATION_ONLY_V1", "M4_ACTION1_ORIGINAL_DELIVERY_V1"):
         return dict(disposition=observed["disposition"],
                     action1_payment_completion=observed["action1"]["payment_completion"],
                     action1_recipient_spendability=observed["action1"]["recipient_spendability"])

@@ -15,7 +15,7 @@ mod trust_inputs;
 use cec_wallet::{
     runtime_client::{RetainedCommand, RuntimeClient},
     runtime_daemon::{
-        RuntimeEnvironment, RuntimeError, RuntimeHandle, RuntimeOpenOptions,
+        ReleasedDeliveryScope, RuntimeEnvironment, RuntimeError, RuntimeHandle, RuntimeOpenOptions,
         admission::{Stage, Trace},
     },
     runtime_ipc::{
@@ -58,6 +58,8 @@ const RELEASE_PLAN_SCHEMA_V4: &str = include_str!("llwr_runtime_bulk_plan-v4.sch
 const RETAINED_M4_SCHEMA: &str = "cec-llwr-retained-m4-input-v1";
 const ACTION1_PHASE: &str = "observe_prior_action1";
 const ACTION1_TRACE_SCHEMA: &str = "cec-llwr-runtime-m4-action1-observation-trace-v1";
+const ACTION1_DELIVERY_PHASE: &str = "deliver_prior_action1";
+const ACTION1_DELIVERY_TRACE_SCHEMA: &str = "cec-llwr-runtime-m4-action1-delivery-trace-v1";
 const RETAINED_M4_INPUT_SCHEMA: &str = include_str!("llwr_retained_m4_input-v1.schema.json");
 fn observation(plan: &Plan) -> bool {
     plan.timing_policy.as_deref() == Some(OBSERVATION_POLICY)
@@ -478,6 +480,8 @@ struct OriginalCell {
 struct RetainedM4Input {
     #[serde(default, deserialize_with = "observation_phase")]
     execution_phase: Option<ObservationPhase>,
+    #[serde(default)]
+    delivery_binding: Option<DeliveryBinding>,
     schema: String,
     timing_policy: String,
     attempt_id: String,
@@ -516,6 +520,15 @@ struct RetainedM4Input {
 enum ObservationPhase {
     #[serde(rename = "observe_prior_action1")]
     PriorAction1,
+    #[serde(rename = "deliver_prior_action1")]
+    DeliverPriorAction1,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeliveryBinding {
+    prior_checkpoint: InputPin,
+    prior_final_command: InputPin,
+    prior_signed_capture: InputPin,
 }
 fn observation_phase<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -523,10 +536,14 @@ fn observation_phase<'de, D: serde::Deserializer<'de>>(
     ObservationPhase::deserialize(deserializer).map(Some)
 }
 fn action1_only(input: Option<&RetainedM4Input>) -> bool {
-    input.is_some_and(|i| i.execution_phase == Some(ObservationPhase::PriorAction1))
+    input.is_some_and(|i| i.execution_phase.is_some())
+}
+fn action1_delivery(input: Option<&RetainedM4Input>) -> bool {
+    input.is_some_and(|i| i.execution_phase == Some(ObservationPhase::DeliverPriorAction1))
 }
 fn retained_stage_shape(input: &RetainedM4Input) -> bool {
     input.schema == RETAINED_M4_SCHEMA
+        && (input.delivery_binding.is_some() == action1_delivery(Some(input)))
         && input.timing_policy == OBSERVATION_POLICY
         && input.attempt_kind == "retained_continuation"
         && !input.attempt_id.is_empty()
@@ -2517,6 +2534,32 @@ impl Session {
             json!({"slot":self.slot.index,"actor":stats}),
         )
     }
+    fn stop_with_terminal_snapshot(mut self) -> Result<()> {
+        let (stats, report) = checked(
+            self.handle
+                .take()
+                .ok_or(Failure("RUNTIME_CLOSED"))?
+                .shutdown_with_snapshot(),
+            "RUNTIME_SHUTDOWN_UNKNOWN",
+        )?;
+        need(report.is_some(), "DELIVERY_TERMINAL_REPORT_REQUIRED")?;
+        {
+            let mut state = checked(self.log.lock(), "JOURNAL_LOCK")?;
+            state.report(&self.slot, self.index, self.bounds, report)?;
+            state
+                .report_refs
+                .last_mut()
+                .ok_or(Failure("DELIVERY_TERMINAL_REPORT_REQUIRED"))?["post_shutdown"] =
+                json!(true);
+        }
+        event(
+            &self.log,
+            self.index,
+            "runtime_stopped",
+            json!({"slot":self.slot.index,"actor":stats,
+            "backend_post_shutdown":true}),
+        )
+    }
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -4068,6 +4111,7 @@ fn observe_action1(
     input: &RetainedM4Input,
     prepared: &BTreeMap<usize, Preparation>,
     log: &Log,
+    authenticated_height: Option<u64>,
 ) -> Result<()> {
     need(action1_only(Some(input)), "OBSERVATION_PHASE_REQUIRED")?;
     let prior = checked(log.lock(), "JOURNAL_LOCK")?.rows[1]["prior_offer"].clone();
@@ -4103,6 +4147,23 @@ fn observe_action1(
     checked(log.lock(), "JOURNAL_LOCK")?.safety_deadline = Some(observe_end);
     let sender_slot = &slots[&plan.actions[1].sender_config];
     let recipient_slot = &slots[&plan.actions[1].recipient_config];
+    let delivering = action1_delivery(Some(input));
+    let delivery_inspection = if delivering {
+        let inspection = checked(
+            environment.inspect_released_delivery(&sender_slot.config, local, reopen_end),
+            "DELIVERY_ORIGINAL_STATE_INSPECTION",
+        )?;
+        write_new(
+            &directory.join("baseline-delivery.json"),
+            &checked(
+                serde_json::to_value(&inspection),
+                "DELIVERY_INSPECTION_ENCODING",
+            )?,
+        )?;
+        Some(inspection)
+    } else {
+        None
+    };
     let baseline = lifecycle::inspect(
         environment,
         sender_slot,
@@ -4122,7 +4183,74 @@ fn observe_action1(
         &directory.join("baseline-recipient-inventory.json"),
         reopen_end,
     )?;
-    let sender_environment = environment.clone().with_observation_only(Some(local), tx);
+    let sender_environment = if let Some(inspection) = &delivery_inspection {
+        let binding = input
+            .delivery_binding
+            .as_ref()
+            .ok_or(Failure("DELIVERY_BINDING_REQUIRED"))?;
+        let prior_command: Value = checked(
+            serde_json::from_slice(&pin_bytes(
+                &binding.prior_final_command,
+                &input.run_directory,
+                MAX_PLAN,
+            )?),
+            "DELIVERY_ORIGINAL_ENCODING",
+        )?;
+        let current = checked(
+            serde_json::to_value(&baseline),
+            "DELIVERY_INSPECTION_ENCODING",
+        )?;
+        for field in [
+            "command_id",
+            "kind",
+            "payload_sha256",
+            "outbox_sha256",
+            "transaction_id_hex",
+            "input_origins_hex",
+            "input_nullifiers_hex",
+            "owned_input_value_atomic",
+            "payment_amount_atomic",
+            "change_amount_atomic",
+            "fee_atomic",
+            "internal_counter_digest",
+            "external_counter_digest",
+        ] {
+            need(
+                prior_command[field] == current[field],
+                "DELIVERY_ORIGINAL_BYTES_CHANGED",
+            )?;
+        }
+        need(
+            inspection.command_id == original.command_id
+                && inspection.transaction_id_hex == tx_text
+                && baseline.outbox_sha256.as_deref() == Some(inspection.outbox_sha256.as_str())
+                && inspection.released,
+            "DELIVERY_ORIGINAL_RELEASE_REQUIRED",
+        )?;
+        let id = |text: &str| -> Result<[u8; 32]> {
+            checked(
+                checked(hex::decode(text), "DELIVERY_ID_ENCODING")?.try_into(),
+                "DELIVERY_ID_ENCODING",
+            )
+        };
+        checked(
+            environment
+                .clone()
+                .with_released_delivery(ReleasedDeliveryScope {
+                    network_id: id(&inspection.network_id_hex)?,
+                    profile_id: id(&inspection.profile_id_hex)?,
+                    wallet_id: id(&inspection.wallet_id_hex)?,
+                    local_command: local,
+                    transaction_id: tx,
+                    outbox_sha256: id(&inspection.outbox_sha256)?,
+                    required_verified_height: authenticated_height
+                        .ok_or(Failure("DELIVERY_CURRENT_HEIGHT_REQUIRED"))?,
+                }),
+            "DELIVERY_SCOPE_REFUSED",
+        )?
+    } else {
+        environment.clone().with_observation_only(Some(local), tx)
+    };
     let recipient_environment = environment.clone().with_observation_only(None, tx);
     let sender = Session::open(&sender_environment, sender_slot, 1, log, reopen_end)?;
     let recipient = Session::open(&recipient_environment, recipient_slot, 1, log, reopen_end)?;
@@ -4147,8 +4275,11 @@ fn observe_action1(
             log,
             1,
             "prior_offer_observation_started",
-            json!({"prior_offer":prior,"execution_phase":ACTION1_PHASE,"new_financial_commands":0}),
+            json!({"prior_offer":prior,"execution_phase":if delivering { ACTION1_DELIVERY_PHASE } else { ACTION1_PHASE },"new_financial_commands":0}),
         )?;
+        if delivering {
+            checked(log.lock(), "JOURNAL_LOCK")?.rows[1]["resume_started_ns"] = json!(ns(origin));
+        }
         let interval = checked(log.lock(), "JOURNAL_LOCK")?.poll.interval;
         while Instant::now() < observe_end {
             let mut sender_final = false;
@@ -4185,6 +4316,18 @@ fn observe_action1(
             recipient_query(&recipient, &tx_text, log, 1, false, observe_end)?;
             sender.snapshot()?;
             recipient.snapshot()?;
+            if delivering {
+                if let Some(report) = sender.handle.as_ref().and_then(|h| h.report_snapshot()) {
+                    if let Some(reason) = report["released_delivery_stop_reason"].as_str() {
+                        if reason != "NODE_ALREADY_CHECKPOINTED" {
+                            event(log, 1, "delivery_blocked", json!(reason))?;
+                            checked(log.lock(), "JOURNAL_LOCK")?.rows[1]["delivery_blocker"] =
+                                json!(reason);
+                            break;
+                        }
+                    }
+                }
+            }
             let row = checked(log.lock(), "JOURNAL_LOCK")?.rows[1].clone();
             if sender_final && row["checkpointed"] == true && row["spendable"] == true {
                 // A genuine verified checkpoint also authenticates finality.
@@ -4197,10 +4340,31 @@ fn observe_action1(
         }
         Ok(())
     })();
-    let sender_stop = sender.stop();
-    let recipient_stop = recipient.stop();
+    let sender_stop = if delivering {
+        sender.stop_with_terminal_snapshot()
+    } else {
+        sender.stop()
+    };
+    let recipient_stop = if delivering {
+        recipient.stop_with_terminal_snapshot()
+    } else {
+        recipient.stop()
+    };
     sender_stop?;
     recipient_stop?;
+    if delivering {
+        let inspection = checked(
+            environment.inspect_released_delivery(&sender_slot.config, local, episode_end),
+            "DELIVERY_FINAL_STATE_INSPECTION",
+        )?;
+        write_new(
+            &directory.join("final-delivery.json"),
+            &checked(
+                serde_json::to_value(&inspection),
+                "DELIVERY_INSPECTION_ENCODING",
+            )?,
+        )?;
+    }
     let final_command = lifecycle::inspect(
         environment,
         sender_slot,
@@ -5331,6 +5495,16 @@ fn run() -> Result<bool> {
         };
     let retained_path = extract(&mut args, "--retained-m4-input")?.map(PathBuf::from);
     let retained_sha = extract(&mut args, "--retained-m4-input-sha256")?;
+    let delivery_height = extract(&mut args, "--delivery-authenticated-height")?
+        .map(|v| {
+            checked(
+                v.to_str()
+                    .ok_or(Failure("DELIVERY_HEIGHT_ENCODING"))?
+                    .parse::<u64>(),
+                "DELIVERY_HEIGHT_ENCODING",
+            )
+        })
+        .transpose()?;
     need(
         retained_path.is_some() == retained_sha.is_some(),
         "RETAINED_FLAGS_REQUIRED_TOGETHER",
@@ -5508,6 +5682,42 @@ fn run() -> Result<bool> {
             (BTreeMap::new(), BTreeMap::new(), Value::Null)
         };
     let observation_only = action1_only(retained.as_ref());
+    let delivering = action1_delivery(retained.as_ref());
+    need(
+        if delivering {
+            validate_only && delivery_height.is_none() || delivery_height.is_some_and(|h| h >= 605)
+        } else {
+            delivery_height.is_none()
+        },
+        "DELIVERY_CURRENT_HEIGHT_REQUIRED",
+    )?;
+    let action1_phase = if delivering {
+        ACTION1_DELIVERY_PHASE
+    } else {
+        ACTION1_PHASE
+    };
+    let action1_schema = if delivering {
+        ACTION1_DELIVERY_TRACE_SCHEMA
+    } else {
+        ACTION1_TRACE_SCHEMA
+    };
+    if let Some(binding) = retained.as_ref().and_then(|r| r.delivery_binding.as_ref()) {
+        for pin in [
+            &binding.prior_checkpoint,
+            &binding.prior_final_command,
+            &binding.prior_signed_capture,
+        ] {
+            pin_verified(pin, (16 * MAX_PLAN) as u64)?;
+        }
+        let capture: Value = checked(
+            serde_json::from_slice(&read(&binding.prior_signed_capture.path, 16 * MAX_PLAN)?),
+            "DELIVERY_BASELINE_ENCODING",
+        )?;
+        need(
+            capture["height"] == 605 && capture["validators"] == 9 && capture["status"] == "PASS",
+            "DELIVERY_H605_BINDING",
+        )?;
+    }
     if observation_only {
         need(
             !retained_prior.is_null()
@@ -5807,16 +6017,21 @@ fn run() -> Result<bool> {
         metadata["m4_preparation_proof_jobs_bound"] = json!(0);
     }
     if observation_only {
-        metadata["execution_phase"] = json!(ACTION1_PHASE);
+        metadata["execution_phase"] = json!(action1_phase);
         metadata["measured_denominator"] = json!(1);
         metadata["observed_action_indices"] = json!([1]);
         metadata["new_offer_population"] = json!(0);
         metadata["prior_offer_observation_population"] = json!(1);
         metadata["offered_interval_ms"] = Value::Null;
-        metadata["stage_scope"] = json!("M4_ACTION1_OBSERVATION_ONLY_V1");
+        metadata["stage_scope"] = json!(if delivering {
+            "M4_ACTION1_ORIGINAL_DELIVERY_V1"
+        } else {
+            "M4_ACTION1_OBSERVATION_ONLY_V1"
+        });
+        metadata["delivery_authenticated_height"] = json!(delivery_height);
         metadata["active_sender_limit"] = json!(1);
         metadata["active_actor_limit"] = json!(2);
-        metadata["sender_submission_pool_threads_bound"] = json!(0);
+        metadata["sender_submission_pool_threads_bound"] = json!(if delivering { 1 } else { 0 });
         metadata["retained_preflight_workers"] = json!(1);
         metadata["observation_actor_slots"] = json!([
             slots[&plan.actions[1].sender_config].index,
@@ -5832,7 +6047,7 @@ fn run() -> Result<bool> {
     write_new(&evidence_directory.join("binding.json"), &metadata)?;
     write_new(
         &evidence_directory.join("initial-trace.json"),
-        &json!({"schema":if observation_only { ACTION1_TRACE_SCHEMA } else { "cec-llwr-runtime-healthy-trace-v1" },
+        &json!({"schema":if observation_only { action1_schema } else { "cec-llwr-runtime-healthy-trace-v1" },
         "binding":metadata,"observations":if observation_only { vec![checked(log.lock(),"JOURNAL_LOCK")?.rows[1].clone()] } else { export_stage_rows(&checked(log.lock(),"JOURNAL_LOCK")?.rows,retained.is_some()) }}),
     )?;
     event(&log, usize::MAX, "shared_bootstrap_started", Value::Null)?;
@@ -5884,6 +6099,7 @@ fn run() -> Result<bool> {
                         .ok_or(Failure("OBSERVATION_INPUT_REQUIRED"))?,
                     &retained_preparations,
                     &log,
+                    delivery_height,
                 )
             },
             || {
@@ -5924,13 +6140,13 @@ fn run() -> Result<bool> {
             "UNKNOWN"
         });
         row["timely"] = Value::Null;
-        let value = json!({"schema":ACTION1_TRACE_SCHEMA,"arm":"B1","cell":"M4", "execution_phase":ACTION1_PHASE,
+        let value = json!({"schema":action1_schema,"arm":"B1","cell":"M4", "execution_phase":action1_phase,
             "binding":metadata,"status":if complete { "OBSERVED_COMPLETE" } else if result.is_err() { "FAILED" } else { "INCOMPLETE" },
             "completion_status":if complete { "COMPLETE" } else { "INCOMPLETE" },
-            "execution_status":if result.is_ok() { "OBSERVATION_FINISHED" } else { "FAILED" },
+            "execution_status":if result.is_ok() { if delivering { "DELIVERY_FINISHED" } else { "OBSERVATION_FINISHED" } } else { "FAILED" },
             "run_error":result.err().map(|e|e.0),"observations":[row],"actual_backend_report_files":state.report_refs,
             "measured_denominator":1,"new_offers":0,"new_financial_commands":0,"new_latency_samples":0,
-            "selected100_status":"INCOMPLETE","actions2_to100":"NOT_RUN_IN_SLICE_B","finished_ns":ns(origin)});
+            "selected100_status":"INCOMPLETE","actions2_to100":if delivering { "NOT_RUN_IN_SLICE_B2" } else { "NOT_RUN_IN_SLICE_B" },"finished_ns":ns(origin)});
         checked(state.journal.sync_all(), "JOURNAL_IO")?;
         write_new(&evidence_directory.join("trace.json"), &value)?;
         return Ok(complete);
@@ -6648,6 +6864,22 @@ mod plan_tests {
         assert!(!retained_fixture_shape(value.clone()));
         value["bounds"]["driver_max_seconds"] = json!(900);
         value["bounds"]["age_seconds"] = json!(120);
+        assert!(!retained_fixture_shape(value));
+    }
+    #[test]
+    fn action1_delivery_requires_separate_original_payload_binding() {
+        let mut value = retained_input_shape_fixture();
+        value["execution_phase"] = json!(ACTION1_DELIVERY_PHASE);
+        value["bounds"] = json!({"reopen_seconds":180,"age_seconds":1,"release_seconds":599,"join_seconds":120,"driver_max_seconds":900});
+        assert!(!retained_fixture_shape(value.clone()));
+        let pin = value["manifest"].clone();
+        value["delivery_binding"] =
+            json!({"prior_checkpoint":pin,"prior_final_command":pin,"prior_signed_capture":pin});
+        let input: RetainedM4Input = serde_json::from_value(value.clone()).unwrap();
+        assert!(action1_delivery(Some(&input)) && retained_stage_shape(&input));
+        assert_eq!(input.entries.len(), 100);
+        assert_eq!(input.selected_action_indices, (1..=100).collect::<Vec<_>>());
+        value["execution_phase"] = json!(ACTION1_PHASE);
         assert!(!retained_fixture_shape(value));
     }
     #[test]

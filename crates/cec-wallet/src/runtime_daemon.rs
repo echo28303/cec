@@ -33,6 +33,7 @@ use std::{
 pub mod admission;
 #[path = "runtime_inspection.rs"]
 mod inspection;
+pub use crate::runtime_backend::{ReleasedDeliveryInspection, ReleasedDeliveryScope};
 use admission::{Branch, Stage, Trace};
 pub use inspection::{InventoryInspection, OwnedNoteInspection};
 
@@ -108,6 +109,7 @@ pub struct RuntimeEnvironment {
     inputs: TrustedInputs,
     shared_proof_pool: Option<Arc<rayon::ThreadPool>>,
     observation_scope: Option<ObservationScope>,
+    delivery_scope: Option<ReleasedDeliveryScope>,
 }
 impl RuntimeEnvironment {
     pub fn load(configuration: &Path) -> Result<Self> {
@@ -144,6 +146,7 @@ impl RuntimeEnvironment {
             inputs: TrustedInputs::from(&config),
             shared_proof_pool: None,
             observation_scope: None,
+            delivery_scope: None,
         })
     }
     /// Explicit bounded computation sharing for multiple in-process wallets.
@@ -164,6 +167,19 @@ impl RuntimeEnvironment {
     pub fn with_observation_only(mut self, local_command: Option<[u8; 16]>, tx: [u8; 32]) -> Self {
         self.observation_scope = Some(ObservationScope { local_command, tx });
         self
+    }
+    /// Retry only the exact original released outbox. All new financial
+    /// commands, address/proof/recovery work and foreign outboxes are refused.
+    pub fn with_released_delivery(mut self, scope: ReleasedDeliveryScope) -> Result<Self> {
+        if self.observation_scope.is_some()
+            || self.delivery_scope.is_some()
+            || (scope.network_id, scope.profile_id)
+                != (self.context().network, self.context().profile)
+        {
+            return Err(RuntimeError::Configuration);
+        }
+        self.delivery_scope = Some(scope);
+        Ok(self)
     }
     pub fn start(
         &self,
@@ -227,7 +243,9 @@ impl RuntimeEnvironment {
         let object_files = objects.join("objects");
         let public_pages = public_pages(&config);
         let selected = selected_format(&config.keyring_dir)?;
-        if self.observation_scope.is_some() && selected != SelectedFormat::Joint {
+        if (self.observation_scope.is_some() || self.delivery_scope.is_some())
+            && selected != SelectedFormat::Joint
+        {
             return Err(RuntimeError::MigrationRequired);
         }
         if let Some(trace) = trace {
@@ -432,6 +450,11 @@ impl RuntimeEnvironment {
                 .set_observation_only(scope)
                 .map_err(|_| RuntimeError::Admission)?;
         }
+        if let Some(scope) = self.delivery_scope {
+            backend
+                .set_released_delivery(scope)
+                .map_err(|_| RuntimeError::Admission)?;
+        }
         backend.set_report_sink(report.clone());
         check_deadline(deadline)?;
         let actor = admission::measure(trace, Stage::ActorStart, || {
@@ -567,6 +590,9 @@ impl RuntimeEnvironment {
         let mut result = CommandInspection {
             schema: "cec-wallet-command-inspection-v1",
             command_id: hex::encode(local_id),
+            network_id_hex: hex::encode(metadata.network),
+            profile_id_hex: hex::encode(metadata.profile),
+            wallet_id_hex: hex::encode(id),
             kind: "receive".to_string(),
             coherent: true,
             generation: store.generation(),
@@ -767,6 +793,51 @@ impl RuntimeEnvironment {
         Ok(result)
     }
 
+    /// Read original persisted delivery DATA before runtime boot/retry rebasing.
+    /// Requires the stopped original sole writer; performs no durable commit.
+    pub fn inspect_released_delivery(
+        &self,
+        configuration: &Path,
+        local_id: [u8; 16],
+        deadline: Instant,
+    ) -> Result<ReleasedDeliveryInspection> {
+        check_deadline(deadline)?;
+        let config = self.configuration(configuration)?;
+        owner_directory(&config.wallet_dir)?;
+        owner_directory(&config.keyring_dir)?;
+        check_cache_separation(&config)?;
+        if selected_format(&config.keyring_dir)? != SelectedFormat::Joint {
+            return Err(RuntimeError::PrivateState);
+        }
+        let id = wallet_identity(&config.keyring_dir)?;
+        let objects = config.wallet_dir.join("indexed-objects-v2");
+        let public = public_pages(&config);
+        check_public_separation(&config, &objects, &public)?;
+        let head = OpenedJointHead::open(
+            &config.keyring_dir,
+            &objects.join("objects"),
+            self.context(),
+            id,
+        )
+        .map_err(head_error)?;
+        let mut store = WalletStore::open_joint(&objects, head).map_err(wallet_error)?;
+        let mut view = VerifiedIncremental::restore(
+            &self.genesis,
+            store.joint_head().map_err(wallet_error)?,
+            &public,
+        )
+        .map_err(|_| RuntimeError::PublicCacheRepairRequired)?;
+        let snapshot = crate::runtime_backend::inspect_released_delivery_state(
+            &mut store, &mut view, id, local_id,
+        )
+        .map_err(|_| RuntimeError::PrivateState)?;
+        store
+            .check_joint_selection(view.selection_hash())
+            .map_err(wallet_error)?;
+        check_deadline(deadline)?;
+        Ok(snapshot)
+    }
+
     /// Complete an offline export under the same original writer after the
     /// actor has stopped. This also permits preserving authoritative private
     /// history while reconstructible public cache awaits explicit repair.
@@ -926,6 +997,9 @@ pub struct RuntimeMaintenanceReport {
 pub struct CommandInspection {
     pub schema: &'static str,
     pub command_id: String,
+    pub network_id_hex: String,
+    pub profile_id_hex: String,
+    pub wallet_id_hex: String,
     pub kind: String,
     pub coherent: bool,
     pub generation: u64,
@@ -1001,6 +1075,16 @@ fn inspection_hash(domain: &[u8], parts: &[&[u8]]) -> Id {
     hash.finalize().into()
 }
 impl RuntimeHandle {
+    #[cfg(test)]
+    pub(crate) fn fixture_actor(
+        actor: RuntimeActor,
+        report: Arc<Mutex<Option<BackendReport>>>,
+    ) -> Self {
+        Self {
+            actor: Some(actor),
+            report,
+        }
+    }
     /// Bounded owner-local work DATA. Never waits on the actor and exposes no
     /// seed, amount, recipient, or replay/spending capability.
     pub fn report_snapshot(&self) -> Option<serde_json::Value> {
@@ -1048,6 +1132,25 @@ impl RuntimeHandle {
             .shutdown()
             .map_err(|_| RuntimeError::Stop)?;
         finish(report)
+    }
+    /// Materialize actual submission counters/records after all owned workers
+    /// are joined. Missing/poisoned report data stays None, never a zero census.
+    pub fn shutdown_with_snapshot(mut self) -> Result<(RuntimeReport, Option<serde_json::Value>)> {
+        let report = self
+            .actor
+            .take()
+            .ok_or(RuntimeError::Stop)?
+            .shutdown()
+            .map_err(|_| RuntimeError::Stop)?;
+        let report = finish(report)?;
+        let snapshot = self.report.lock().ok().and_then(|slot| {
+            slot.as_ref().map(|report| {
+                let mut data = report.as_json();
+                data["terminal_after_shutdown"] = true.into();
+                data
+            })
+        });
+        Ok((report, snapshot))
     }
 }
 fn finish(report: ActorReport) -> Result<RuntimeReport> {

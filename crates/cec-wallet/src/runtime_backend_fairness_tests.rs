@@ -1437,6 +1437,838 @@ fn genuine_action1_observation_only_dispatch_preserves_authority_and_outbox() {
     plan.verify();
 }
 
+#[test]
+#[ignore = "fresh genuine protected wallet, released exact outbox, real actor and loopback transport; explicit pinned component plan required"]
+fn genuine_action1_released_delivery_exact_retry_boundary() {
+    let plan = Plan::load();
+    plan.verify();
+    let fixture = Fixture::fresh(&plan.fixture_root.join("action1-delivery"), &plan);
+    let local = [81; 16];
+    let foreign = [82; 16];
+    let queued = [83; 16];
+    let mut backend = fixture.migrate();
+    let intent = prepare(&mut backend, &fixture.address, local);
+    let tx = publish_held(&mut backend);
+    let submission = must(
+        backend
+            .wallet
+            .selected_outbox(&backend.crypto, &mut backend.view, intent),
+        "B2_RETAINED_BYTES",
+    );
+    let scope = ReleasedDeliveryScope {
+        network_id: backend.meta.network,
+        profile_id: backend.meta.profile,
+        wallet_id: backend.meta.wallet,
+        local_command: local,
+        transaction_id: tx,
+        outbox_sha256: Sha256::digest(submission.bytes()).into(),
+        required_verified_height: backend.view.height(),
+    };
+    check(
+        backend.set_released_delivery(scope).is_err(),
+        "B2_UNRELEASED_REFUSED",
+    );
+    must(
+        backend.commands(TypedRuntimeCommand::Release {
+            command_id: hex::encode(local),
+        }),
+        "B2_ORIGINAL_RELEASE",
+    );
+    let foreign_intent = prepare(&mut backend, &fixture.address, foreign);
+    let foreign_tx = publish_held(&mut backend);
+    let foreign_submission = must(
+        backend
+            .wallet
+            .selected_outbox(&backend.crypto, &mut backend.view, foreign_intent),
+        "B2_FOREIGN_FIXTURE_BYTES",
+    );
+    let foreign_scope = ReleasedDeliveryScope {
+        local_command: foreign,
+        transaction_id: foreign_tx,
+        outbox_sha256: Sha256::digest(foreign_submission.bytes()).into(),
+        ..scope
+    };
+    must(
+        backend.commands(TypedRuntimeCommand::Release {
+            command_id: hex::encode(foreign),
+        }),
+        "B2_FOREIGN_RELEASE_FIXTURE",
+    );
+    let queued_intent = prepare(&mut backend, &fixture.address, queued);
+    let original = original_snapshot(&mut backend, tx);
+    let other_original = original_snapshot(&mut backend, foreign_tx);
+    let queued_row = must(
+        backend
+            .wallet
+            .runtime_record(&key(COMMAND_PREFIX, &queued_intent)),
+        "B2_QUEUED_DATA",
+    )
+    .unwrap();
+    let foreign_row = must(
+        backend
+            .wallet
+            .runtime_record(&key(COMMAND_PREFIX, &foreign_intent)),
+        "B2_FOREIGN_DATA",
+    )
+    .unwrap();
+    let persisted_before = must(
+        inspect_released_delivery_state(
+            &mut backend.wallet.store,
+            &mut backend.view,
+            scope.wallet_id,
+            local,
+        ),
+        "B2_RAW_INSPECTION",
+    );
+    check(
+        persisted_before.released
+            && persisted_before.stage == "outbox"
+            && persisted_before.retry_blocker.is_none()
+            && persisted_before.original_anchor_accepted,
+        "B2_RELEASED_RAW_SNAPSHOT",
+    );
+    drop(backend);
+
+    let mut backend = fixture.reopen();
+    for bad in [
+        ReleasedDeliveryScope {
+            wallet_id: [0; 32],
+            ..scope
+        },
+        ReleasedDeliveryScope {
+            network_id: [0; 32],
+            ..scope
+        },
+        ReleasedDeliveryScope {
+            profile_id: [0; 32],
+            ..scope
+        },
+        ReleasedDeliveryScope {
+            local_command: queued,
+            ..scope
+        },
+        ReleasedDeliveryScope {
+            transaction_id: foreign_tx,
+            ..scope
+        },
+        ReleasedDeliveryScope {
+            outbox_sha256: [0; 32],
+            ..scope
+        },
+    ] {
+        check(
+            backend.set_released_delivery(bad).is_err(),
+            "B2_FOREIGN_SCOPE_REFUSED",
+        );
+    }
+    must(
+        backend.set_released_delivery(ReleasedDeliveryScope {
+            required_verified_height: scope.required_verified_height + 1,
+            ..scope
+        }),
+        "B2_PREFIX_GATE_SCOPE",
+    );
+    backend.meta.sync_after_ms = backend.clock().unwrap() + 100_000;
+    check(
+        must(backend.select_work(Pool::Proof), "B2_NO_PROOF").is_none()
+            && must(backend.select_work(Pool::Network), "B2_BEFORE_AUTH_PREFIX").is_none(),
+        "B2_NO_DELIVERY_BEFORE_REQUIRED_HEIGHT",
+    );
+    drop(backend);
+
+    let listener = must(
+        std::net::TcpListener::bind("127.0.0.1:0"),
+        "B2_TRANSPORT_BIND",
+    );
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_server = stop.clone();
+    let calls = Arc::new(AtomicU64::new(0));
+    let server_calls = calls.clone();
+    let queries = Arc::new(AtomicU64::new(0));
+    let server_queries = queries.clone();
+    let responder = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let end = Instant::now() + Duration::from_secs(30);
+        while !stop_server.load(Ordering::Acquire) {
+            check(Instant::now() < end, "B2_TRANSPORT_BOUNDED");
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => panic!("B2_TRANSPORT_ACCEPT"),
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut raw = Zeroizing::new(Vec::new());
+            let mut block = [0u8; 4096];
+            let request = loop {
+                let n = stream.read(&mut block).expect("B2_TRANSPORT_READ");
+                check(n > 0 && raw.len() + n < 1024 * 1024, "B2_TRANSPORT_BOUND");
+                raw.extend_from_slice(&block[..n]);
+                if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header = std::str::from_utf8(&raw[..split]).unwrap();
+                    let length: usize = header
+                        .lines()
+                        .find_map(|line| {
+                            line.split_once(':')
+                                .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                                .map(|(_, value)| value.trim().parse().unwrap())
+                        })
+                        .expect("B2_TRANSPORT_LENGTH");
+                    if raw.len() >= split + 4 + length {
+                        break must(
+                            serde_json::from_slice::<cec_api::Request>(
+                                &raw[split + 4..split + 4 + length],
+                            ),
+                            "B2_TRANSPORT_CODEC",
+                        );
+                    }
+                }
+            };
+            let response = match request {
+                cec_api::Request::SubmitPayment { payment_b64 } => {
+                    let bytes = Zeroizing::new(must(
+                        cec_api::decode(&payment_b64, cec_crypto::PAYMENT_BYTES),
+                        "B2_WIRE_BYTES",
+                    ));
+                    check(
+                        scope.permits_bytes(scope.transaction_id, &bytes),
+                        "B2_ONLY_ORIGINAL_EXACT_WIRE_BYTES",
+                    );
+                    let attempt = server_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                    match attempt {
+                        1 => continue, // Server accepted bytes; response is lost.
+                        2 => cec_api::Response::error(cec_api::Code::Busy),
+                        3 => cec_api::Response::error(cec_api::Code::InvalidProof),
+                        _ => panic!("B2_NO_RETRY_AFTER_DEFINITE_REFUSAL"),
+                    }
+                }
+                cec_api::Request::GetArtifact {
+                    tx_id_hex,
+                    kind: ArtifactKind::Receipt,
+                } => {
+                    check(
+                        tx_id_hex == hex::encode(scope.transaction_id),
+                        "B2_EXACT_RECEIPT_QUERY",
+                    );
+                    server_queries.fetch_add(1, Ordering::AcqRel);
+                    cec_api::Response::error(cec_api::Code::NotFound)
+                }
+                _ => panic!("B2_NO_FOREIGN_FINANCIAL_OR_SYNC_TRANSPORT"),
+            };
+            let body = must(serde_json::to_vec(&response), "B2_TRANSPORT_RESPONSE");
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    });
+    let socket_root = PathBuf::from(
+        std::env::var_os("CEC_LLWR_M4B2_SOCKET_ROOT").expect("B2_SHORT_SOCKET_ROOT_REQUIRED"),
+    );
+    private_dir(&socket_root);
+    let configure = |backend: &mut RuntimeBackend| {
+        let mut config = fixture.backend_config();
+        config.endpoints = vec![endpoint];
+        config.rpc_timeout = Duration::from_secs(3);
+        config.job_timeout = Duration::from_secs(5);
+        backend.config = Arc::new(config);
+        backend.meta.sync_after_ms = backend.clock().unwrap() + 100_000;
+        must(
+            backend.set_released_delivery(scope),
+            "B2_SCOPE_BEFORE_ACTOR",
+        );
+    };
+    // Mutate real selected jobs at the transport boundary; none may transmit.
+    let mut boundary = fixture.reopen();
+    configure(&mut boundary);
+    let work = must(
+        boundary.select_work(Pool::Network),
+        "B2_WORKER_BOUNDARY_SELECTED",
+    )
+    .expect("B2_WORKER_BOUNDARY_JOB");
+    if let WorkJob::Network {
+        ticket,
+        job:
+            NativeNetworkJob::Outbox {
+                clock,
+                bytes,
+                address,
+                config,
+                ..
+            },
+    } = work
+    {
+        for kind in 0..6 {
+            let mut altered = Zeroizing::new(bytes.to_vec());
+            if kind == 0 {
+                altered[0] ^= 1;
+            }
+            let job = NativeNetworkJob::Outbox {
+                clock: clock.clone(),
+                delivery_scope: if kind == 4 {
+                    None
+                } else if kind == 5 {
+                    Some(ReleasedDeliveryScope {
+                        wallet_id: [0; 32],
+                        ..scope
+                    })
+                } else {
+                    Some(scope)
+                },
+                submit: true,
+                ticket: if kind == 2 {
+                    JobTicket {
+                        id: foreign_intent,
+                        ..ticket
+                    }
+                } else {
+                    ticket
+                },
+                tx: if kind == 1 { foreign_tx } else { tx },
+                bytes: altered,
+                recovery: kind == 3,
+                address,
+                config: config.clone(),
+            };
+            check(
+                RuntimeBackend::network(job).is_err(),
+                "B2_MUTATED_FOREIGN_WORKER_REFUSED",
+            );
+        }
+        check(
+            boundary.financial_submissions.load(Ordering::Acquire) == 0
+                && calls.load(Ordering::Acquire) == 0,
+            "B2_REFUSED_BEFORE_ACTUAL_TRANSPORT",
+        );
+        check(
+            boundary
+                .apply_result(
+                    JobTicket {
+                        id: foreign_intent,
+                        ..ticket
+                    },
+                    WorkerResult::Network(Err(WorkerError::Failed)),
+                )
+                .is_err(),
+            "B2_FOREIGN_RESULT_REFUSED",
+        );
+    } else {
+        panic!("B2_WRONG_BOUNDARY_JOB");
+    }
+    drop(boundary); // Process-loss fixture: original generation is retained.
+    let reports = Arc::new(Mutex::new(None));
+    let mut backend = fixture.reopen();
+    configure(&mut backend);
+    backend.set_report_sink(reports.clone());
+    let socket = socket_root.join("first.sock");
+    let actor = must(
+        crate::runtime_actor::RuntimeActor::start(&socket, backend),
+        "B2_ACTOR_FIRST",
+    );
+    let actor = crate::runtime_daemon::RuntimeHandle::fixture_actor(actor, reports.clone());
+    let blocked = vec![
+        TypedRuntimeCommand::Prepare {
+            command_id: hex::encode([84; 16]),
+            address: fixture.address.clone(),
+            amount: 100,
+        },
+        TypedRuntimeCommand::Send {
+            command_id: hex::encode([85; 16]),
+            address: fixture.address.clone(),
+            amount: 100,
+        },
+        TypedRuntimeCommand::Release {
+            command_id: hex::encode(local),
+        },
+        TypedRuntimeCommand::Release {
+            command_id: hex::encode(foreign),
+        },
+        TypedRuntimeCommand::Recover {
+            command_id: hex::encode([86; 16]),
+            original_tx_id_hex: hex::encode(tx),
+        },
+        TypedRuntimeCommand::Receive {
+            command_id: hex::encode([87; 16]),
+        },
+        TypedRuntimeCommand::Pause,
+        TypedRuntimeCommand::Resume,
+        TypedRuntimeCommand::Policy {
+            policy: Scheduler::fresh([0; 32], [0; 32], [0; 32]).policy,
+        },
+        TypedRuntimeCommand::CommandStatus {
+            command_id: hex::encode(foreign),
+        },
+        TypedRuntimeCommand::ReceivedSpendability {
+            tx_id_hex: hex::encode(foreign_tx),
+        },
+    ];
+    let refused = blocked.len();
+    for command in blocked {
+        let response = must(crate::runtime_ipc::call(&socket, command), "B2_REAL_IPC");
+        check(
+            response.status == ResponseStatus::Refused
+                && response.error_code == Some(ResponseCode::AuthorityGuarded),
+            "B2_BEFORE_EFFECT_REFUSAL",
+        );
+    }
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        check(Instant::now() < end, "B2_LOST_RESPONSE_BOUND");
+        if let Some(report) = reports.lock().unwrap().as_ref() {
+            let report = report.as_json();
+            check(
+                report["financial_network_submissions"] == report["released_delivery_attempts"]
+                    && report["released_delivery_submissions"]
+                        .as_array()
+                        .unwrap()
+                        .len() as u64
+                        == report["released_delivery_attempts"].as_u64().unwrap(),
+                "B2_COHERENT_LIVE_SUBMISSION_SNAPSHOT",
+            );
+        }
+        if reports
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|report: &BackendReport| {
+                report.as_json()["released_delivery_last_submission_class"] == "TRANSPORT_UNKNOWN"
+            })
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (first, terminal_first) = must(
+        actor.shutdown_with_snapshot(),
+        "B2_STOP_AFTER_RESPONSE_LOSS",
+    );
+    check(
+        terminal_first.as_ref().is_some_and(|snapshot| {
+            snapshot["terminal_after_shutdown"] == true
+                && snapshot["released_delivery_attempts"] == 1
+        }) && first.proof_jobs_started == 0
+            && calls.load(Ordering::Acquire) == 1,
+        "B2_FIRST_EXACT_ATTEMPT_NO_REPROOF",
+    );
+    let report = reports.lock().unwrap().as_ref().unwrap().as_json();
+    check(
+        report["released_delivery_authority_refusals"] == refused
+            && report["financial_command_dispatches"] == 0
+            && report["address_allocation_invocations"] == 0
+            && report["released_delivery_submissions"][0]["response_class"] == "TRANSPORT_UNKNOWN",
+        "B2_ACTUAL_FIRST_BOUNDARY_EVIDENCE",
+    );
+    let mut backend = fixture.reopen();
+    let retry = must(
+        inspect_released_delivery_state(
+            &mut backend.wallet.store,
+            &mut backend.view,
+            scope.wallet_id,
+            local,
+        ),
+        "B2_REOPEN_RAW_RETRY",
+    );
+    check(
+        retry.failures == 1
+            && retry.command_generation > persisted_before.command_generation
+            && retry.next_generation > persisted_before.next_generation
+            && retry.retry_after_ms > 0
+            && retry.released
+            && retry.outbox_sha256 == hex::encode(scope.outbox_sha256),
+        "B2_DURABLE_RETRY_NOT_RESET",
+    );
+    configure(&mut backend);
+    let reports = Arc::new(Mutex::new(None));
+    backend.set_report_sink(reports.clone());
+    let actor = must(
+        crate::runtime_actor::RuntimeActor::start(&socket_root.join("second.sock"), backend),
+        "B2_ACTOR_REOPEN",
+    );
+    let actor = crate::runtime_daemon::RuntimeHandle::fixture_actor(actor, reports.clone());
+    let end = Instant::now() + Duration::from_secs(12);
+    loop {
+        check(Instant::now() < end, "B2_RETRY_BOUND");
+        if reports
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|report: &BackendReport| {
+                report.as_json()["released_delivery_stop_reason"] == "NODE_REFUSED"
+            })
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(2200));
+    let (second, terminal_second) = must(actor.shutdown_with_snapshot(), "B2_REOPEN_STOP");
+    check(
+        terminal_second.as_ref().is_some_and(|snapshot| {
+            snapshot["terminal_after_shutdown"] == true
+                && snapshot["released_delivery_attempts"] == 2
+        }) && second.proof_jobs_started == 0
+            && calls.load(Ordering::Acquire) == 3
+            && queries.load(Ordering::Acquire) >= 3,
+        "B2_EXACT_RETRIES_STOP_AFTER_DEFINITE_REFUSAL",
+    );
+    let report = reports.lock().unwrap().as_ref().unwrap().as_json();
+    check(
+        report["released_delivery_attempts"] == 2
+            && report["released_delivery_retryable_results"] == 1
+            && report["released_delivery_submissions"][0]["response_class"] == "NODE_RETRYABLE"
+            && report["released_delivery_submissions"][1]["response_class"] == "NODE_REFUSED"
+            && report["released_delivery_submissions"][1]["outbox_sha256"]
+                == hex::encode(scope.outbox_sha256),
+        "B2_ACTUAL_RETRY_TRANSPORT_EVIDENCE",
+    );
+    stop.store(true, Ordering::Release);
+    must(responder.join(), "B2_TRANSPORT_JOIN");
+    let mut backend = fixture.reopen();
+    configure(&mut backend);
+    check(
+        original.as_slice() == original_snapshot(&mut backend, tx).as_slice()
+            && other_original.as_slice() == original_snapshot(&mut backend, foreign_tx).as_slice()
+            && queued_row.as_slice()
+                == must(
+                    backend
+                        .wallet
+                        .runtime_record(&key(COMMAND_PREFIX, &queued_intent)),
+                    "B2_QUEUED_UNCHANGED",
+                )
+                .unwrap()
+                .as_slice()
+            && foreign_row.as_slice()
+                == must(
+                    backend
+                        .wallet
+                        .runtime_record(&key(COMMAND_PREFIX, &foreign_intent)),
+                    "B2_FOREIGN_UNCHANGED",
+                )
+                .unwrap()
+                .as_slice(),
+        "B2_ALL_ORIGINAL_AUTHORITY_UNCHANGED",
+    );
+    // Synthetic scheduler-only authenticated-final observation, no native
+    // receipt or financial finality claim. It must never authorize retransmit.
+    let mut row = must(backend.row(&intent), "B2_ROW").unwrap();
+    row.observe_authenticated_final();
+    must(
+        backend.persist(Some(&row), false, false),
+        "B2_AUTH_FINAL_STAGE_DATA",
+    );
+    check(
+        must(backend.select_work(Pool::Network), "B2_AUTH_FINAL_WAIT").is_none(),
+        "B2_AUTH_FINAL_ZERO_SUBMIT",
+    );
+    for stage in [Stage::CheckpointIncluded, Stage::Spendable] {
+        row.stage = stage;
+        must(
+            backend.persist(Some(&row), false, false),
+            "B2_COMPLETED_STAGE_DATA",
+        );
+        check(
+            must(backend.select_work(Pool::Network), "B2_COMPLETED_WAIT").is_none(),
+            "B2_COMPLETED_ZERO_SUBMIT",
+        );
+    }
+    drop(backend);
+    let mut guarded = fixture.reopen();
+    guarded.meta.sync_after_ms = guarded.clock().unwrap() + 100_000;
+    must(
+        guarded.set_released_delivery(foreign_scope),
+        "B2_FOREIGN_GUARD_FIXTURE_SCOPE",
+    );
+    must(
+        guarded
+            .wallet
+            .store
+            .record_current_state_data(foreign_tx, crate::wallet_store::CurrentState::Guarded),
+        "B2_DURABLE_GUARDED_FIXTURE_DATA",
+    );
+    must(
+        guarded.wallet.refresh_view(&mut guarded.view),
+        "B2_DURABLE_GUARD_VIEW",
+    );
+    check(
+        must(
+            guarded.select_work(Pool::Network),
+            "B2_DURABLE_GUARD_SELECT",
+        )
+        .is_none()
+            && guarded.delivery_stop_reason == Some("OUTBOX_RETRY_GUARDED"),
+        "B2_DURABLE_GUARD_NEVER_SUBMITS",
+    );
+    check(
+        matches!(must(guarded.select_work(Pool::Network),"B2_GUARDED_QUERY_SELECT"),Some(WorkJob::Network { job:NativeNetworkJob::Outbox { submit:false, bytes, .. }, .. }) if bytes.is_empty()),
+        "B2_GUARDED_ONLY_QUERY_AFTER_STOP",
+    );
+    drop(guarded);
+    // Explicit private DATA contradiction fixture, not authenticated receipt
+    // evidence. The genuine wallet guard must exclude financial selection.
+    let mut guarded = fixture.reopen();
+    let op = must(
+        guarded.wallet.store.operation(&foreign_tx),
+        "B2_GUARD_OPERATION",
+    )
+    .unwrap();
+    must(
+        guarded.wallet.store.retain_receipt_data(
+            foreign_tx,
+            b"test-only-data-not-authenticated",
+            op.candidate_scope,
+        ),
+        "B2_GUARD_RECEIPT_DATA",
+    );
+    must(
+        guarded.wallet.store.record_contradiction_data(foreign_tx),
+        "B2_CONTRADICTION_DATA",
+    );
+    must(
+        guarded.wallet.refresh_view(&mut guarded.view),
+        "B2_GUARD_REFRESH",
+    );
+    guarded.meta.sync_after_ms = guarded.clock().unwrap() + 100_000;
+    must(
+        guarded.set_released_delivery(foreign_scope),
+        "B2_CONTRADICTION_OBSERVATION_SCOPE",
+    );
+    check(
+        matches!(must(guarded.select_work(Pool::Network),"B2_CONTRADICTION_SELECT"),Some(WorkJob::Network { job:NativeNetworkJob::Outbox { submit:false, bytes, .. }, .. }) if bytes.is_empty())
+            && guarded.delivery_stop_reason == Some("WALLET_GUARDED")
+            && guarded.financial_submissions.load(Ordering::Acquire) == 0,
+        "B2_WALLET_GUARDED_QUERY_ONLY",
+    );
+    drop(guarded);
+    write600(
+        &plan
+            .fixture_root
+            .join("released-delivery-boundary-result.json"),
+        &must(
+            serde_json::to_vec(
+                &serde_json::json!({"schema":"cec-llwr-m4-action1-delivery-component-v1","status":"PASS_COMPONENT","real_actor_ipc":true,"actual_original_exact_submissions":3,"response_loss_reopen_retry":true,"foreign_financial_jobs":0,"new_financial_commands":0,"new_proof_jobs":0,"address_allocations":0,"node_refusal_stops_retry":true,"native_financial_outcome":"NOT_RUN"}),
+            ),
+            "B2_RESULT_CODEC",
+        ),
+    );
+    plan.verify();
+}
+
+#[test]
+#[ignore = "fresh genuine exact outbox and real loopback node response; explicit pinned component plan required"]
+fn genuine_action1_already_checkpointed_stops_submit_and_keeps_observation() {
+    let plan = Plan::load();
+    plan.verify();
+    let fixture = Fixture::fresh(
+        &plan.fixture_root.join("action1-checkpoint-response"),
+        &plan,
+    );
+    let mut backend = fixture.migrate();
+    let local = [91; 16];
+    let intent = prepare(&mut backend, &fixture.address, local);
+    let tx = publish_held(&mut backend);
+    must(
+        backend.commands(TypedRuntimeCommand::Release {
+            command_id: hex::encode(local),
+        }),
+        "B2_CHECKPOINT_RESPONSE_RELEASE",
+    );
+    let original = original_snapshot(&mut backend, tx);
+    let submission = must(
+        backend
+            .wallet
+            .selected_outbox(&backend.crypto, &mut backend.view, intent),
+        "B2_CHECKPOINT_RESPONSE_BYTES",
+    );
+    let scope = ReleasedDeliveryScope {
+        network_id: backend.meta.network,
+        profile_id: backend.meta.profile,
+        wallet_id: backend.meta.wallet,
+        local_command: local,
+        transaction_id: tx,
+        outbox_sha256: Sha256::digest(submission.bytes()).into(),
+        required_verified_height: backend.view.height(),
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = fixture.backend_config();
+    config.endpoints = vec![listener.local_addr().unwrap()];
+    config.rpc_timeout = Duration::from_secs(3);
+    config.job_timeout = Duration::from_secs(5);
+    backend.config = Arc::new(config);
+    let responder = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for expected in ["submit_payment", "get_artifact"] {
+            let (mut stream, _) = listener.accept().expect("B2_CHECKPOINT_RESPONSE_ACCEPT");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut bytes = Zeroizing::new(Vec::new());
+            let mut block = [0; 4096];
+            let request = loop {
+                let n = stream
+                    .read(&mut block)
+                    .expect("B2_CHECKPOINT_RESPONSE_READ");
+                check(
+                    n > 0 && bytes.len() + n < 1024 * 1024,
+                    "B2_CHECKPOINT_RESPONSE_BOUND",
+                );
+                bytes.extend_from_slice(&block[..n]);
+                if let Some(split) = bytes.windows(4).position(|row| row == b"\r\n\r\n") {
+                    let length: usize = std::str::from_utf8(&bytes[..split])
+                        .unwrap()
+                        .lines()
+                        .find_map(|line| {
+                            line.split_once(':')
+                                .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                                .map(|(_, value)| value.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    if bytes.len() >= split + 4 + length {
+                        break must(
+                            serde_json::from_slice::<serde_json::Value>(
+                                &bytes[split + 4..split + 4 + length],
+                            ),
+                            "B2_CHECKPOINT_RESPONSE_CODEC",
+                        );
+                    }
+                }
+            };
+            check(
+                request["operation"] == expected,
+                "B2_CHECKPOINT_RESPONSE_NO_RESUBMIT",
+            );
+            if expected == "submit_payment" {
+                let raw = Zeroizing::new(must(
+                    cec_api::decode(
+                        request["payment_b64"].as_str().unwrap(),
+                        cec_crypto::PAYMENT_BYTES,
+                    ),
+                    "B2_CHECKPOINT_RESPONSE_EXACT",
+                ));
+                check(
+                    scope.permits_bytes(tx, &raw),
+                    "B2_CHECKPOINT_RESPONSE_EXACT_BYTES",
+                );
+            } else {
+                check(
+                    request["tx_id_hex"] == hex::encode(tx) && request["kind"] == "receipt",
+                    "B2_CHECKPOINT_RESPONSE_EXACT_QUERY",
+                );
+            }
+            let code = if expected == "submit_payment" {
+                cec_api::Code::AlreadyCheckpointed
+            } else {
+                cec_api::Code::Unavailable
+            };
+            let body = serde_json::to_vec(&cec_api::Response::error(code)).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    });
+    backend.meta.sync_after_ms = backend.clock().unwrap() + 100_000;
+    must(
+        backend.set_released_delivery(scope),
+        "B2_CHECKPOINT_RESPONSE_SCOPE",
+    );
+    let reports = Arc::new(Mutex::new(None));
+    backend.set_report_sink(reports.clone());
+    let job = must(
+        backend.select_work(Pool::Network),
+        "B2_CHECKPOINT_RESPONSE_SELECT",
+    )
+    .unwrap();
+    let WorkJob::Network { ticket, job } = job else {
+        panic!("B2_CHECKPOINT_RESPONSE_WRONG_POOL")
+    };
+    let result = must(
+        RuntimeBackend::network(job),
+        "B2_CHECKPOINT_RESPONSE_WORKER",
+    );
+    check(
+        matches!(
+            &result,
+            NativeNetworkResult::Outbox {
+                submission_class: "NODE_ALREADY_CHECKPOINTED",
+                receipt: None,
+                ..
+            }
+        ),
+        "B2_SUBMIT_CLASS_SURVIVES_WITHOUT_RECEIPT",
+    );
+    must(
+        backend.apply_result(ticket, WorkerResult::Network(Ok(result))),
+        "B2_CHECKPOINT_RESPONSE_APPLY",
+    );
+    check(
+        backend.delivery_stop_reason == Some("NODE_ALREADY_CHECKPOINTED"),
+        "B2_CHECKPOINT_RESPONSE_SUBMIT_STOPPED",
+    );
+    std::thread::sleep(Duration::from_millis(510));
+    let job = must(
+        backend.select_work(Pool::Network),
+        "B2_CHECKPOINT_QUERY_SELECT",
+    )
+    .unwrap();
+    let WorkJob::Network { ticket, job } = job else {
+        panic!("B2_CHECKPOINT_QUERY_WRONG_POOL")
+    };
+    check(
+        matches!(&job,NativeNetworkJob::Outbox { submit:false,bytes,.. } if bytes.is_empty()),
+        "B2_CHECKPOINT_QUERY_NO_PAYMENT_PAYLOAD",
+    );
+    let result = RuntimeBackend::network(job);
+    check(result.is_err(), "B2_CHECKPOINT_QUERY_RESPONSE_LOSS");
+    must(
+        backend.apply_result(ticket, WorkerResult::Network(result)),
+        "B2_CHECKPOINT_QUERY_FAILURE_APPLY",
+    );
+    must(responder.join(), "B2_CHECKPOINT_RESPONSE_JOIN");
+    check(
+        backend.delivery_stop_reason == Some("NODE_ALREADY_CHECKPOINTED")
+            && original.as_slice() == original_snapshot(&mut backend, tx).as_slice(),
+        "B2_QUERY_FAILURE_PRESERVES_STOP_AND_AUTHORITY",
+    );
+    let report = reports.lock().unwrap().as_ref().unwrap().as_json();
+    check(
+        report["released_delivery_attempts"] == 1
+            && report["released_delivery_submissions"][0]["response_class"]
+                == "NODE_ALREADY_CHECKPOINTED",
+        "B2_CHECKPOINT_RESPONSE_ACTUAL_CENSUS",
+    );
+    backend.meta.sync_after_ms = 0;
+    check(
+        matches!(
+            must(
+                backend.select_work(Pool::Network),
+                "B2_CHECKPOINT_AUTH_SYNC"
+            ),
+            Some(WorkJob::Network {
+                job: NativeNetworkJob::Sync { .. },
+                ..
+            })
+        ),
+        "B2_CHECKPOINT_RESPONSE_AUTH_SYNC_REMAINS",
+    );
+    must(
+        backend.cancel_all_durable(DeferReason::Stopping),
+        "B2_CHECKPOINT_RESPONSE_CANCEL",
+    );
+    drop(backend);
+    plan.verify();
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pin {
