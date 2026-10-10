@@ -2040,7 +2040,7 @@ const MAX_EVENT_LINE: usize = 256 * 1024;
 fn public_age_event_detail(directory: &Path, detail: &Value) -> Result<Value> {
     need(
         detail["status"] == "PASS_NATIVE_ANCESTRY_AGE_ONLY"
-            && matches!(detail["anchor_population"].as_u64(), Some(100 | 1000)),
+            && matches!(detail["anchor_population"].as_u64(), Some(99 | 100 | 1000)),
         "M4_AGE_EVENT_BINDING",
     )?;
     // Store the complete driver receipt, including the verified helper receipt's
@@ -5216,26 +5216,36 @@ fn bulk(
     // This is the ordinary recipient admission already required before offers.
     // No additional recipient Sync or wallet reopening is used for age evidence.
     if release_v3(plan) && cell == "M4" {
-        let output_directory = checked(log.lock(), "JOURNAL_LOCK")?.directory.clone();
-        match verify_held_age(
-            plan,
-            slots,
-            &prepared,
-            log,
-            held_preparation_deadline.ok_or(Failure("M4_AGE_PREPARATION_DEADLINE"))?,
-            retained,
-            &output_directory,
-        ) {
-            Ok(mut receipt) => {
-                receipt["age_receipt_returned_ns"] =
-                    json!(ns(checked(log.lock(), "JOURNAL_LOCK")?.origin));
-                event(log, usize::MAX, "m4_public_age_verified", receipt)?;
+        let age_recorded = (|| -> Result<()> {
+            let output_directory = checked(log.lock(), "JOURNAL_LOCK")?.directory.clone();
+            match verify_held_age(
+                plan,
+                slots,
+                &prepared,
+                log,
+                held_preparation_deadline.ok_or(Failure("M4_AGE_PREPARATION_DEADLINE"))?,
+                retained,
+                &output_directory,
+            ) {
+                Ok(mut receipt) => {
+                    receipt["age_receipt_returned_ns"] =
+                        json!(ns(checked(log.lock(), "JOURNAL_LOCK")?.origin));
+                    event(log, usize::MAX, "m4_public_age_verified", receipt)?;
+                }
+                Err(error) => {
+                    record_age_refusal(log, count, error)?;
+                    return Err(error);
+                }
             }
-            Err(error) => {
-                record_age_refusal(log, count, error)?;
+            Ok(())
+        })();
+        if let Err(error) = age_recorded {
+            if completing_remaining {
+                recipient.stop_with_terminal_snapshot()?;
+            } else {
                 recipient.stop()?;
-                return Err(error);
             }
+            return Err(error);
         }
     }
     let (send, receive) = mpsc::sync_channel::<Job>(count);
@@ -8478,15 +8488,18 @@ mod plan_tests {
         assert!(before_operation(&log, future, code).is_ok());
     }
     #[test]
-    fn full_age100_and1000_receipts_remain_pinned_with_bounded_event_lines() {
-        for population in [100, 1000] {
+    fn full_age99_and100_and1000_receipts_remain_pinned_with_bounded_event_lines() {
+        for (population, oversized) in [(99, false), (99, true), (100, true), (1000, true)] {
             let log = observation_log(1, Duration::from_secs(10));
-            // Component-only public fixture, deliberately larger than one frame.
+            // Component-only small99 plus oversized99/100/1000 public receipts.
             let receipt = json!({"status":"PASS_NATIVE_ANCESTRY_AGE_ONLY",
                 "anchor_population":population,"authenticated_height":2048,
-                "anchors":(0..population).map(|i| json!({"index":i,"fixture":"a".repeat(2048)})).collect::<Vec<_>>(),
-                "input_pins":(0..4096).map(|i| (format!("fixture-{i}"),json!("ab".repeat(32)))).collect::<BTreeMap<_,_>>()});
-            assert!(serde_json::to_vec(&receipt).unwrap().len() > MAX_EVENT_LINE);
+                "anchors":(0..population).map(|i| json!({"index":i,"fixture":"a".repeat(if oversized {2048} else {8})})).collect::<Vec<_>>(),
+                "input_pins":(0..if oversized {4096} else {0}).map(|i| (format!("fixture-{i}"),json!("ab".repeat(32)))).collect::<BTreeMap<_,_>>()});
+            assert_eq!(
+                serde_json::to_vec(&receipt).unwrap().len() > MAX_EVENT_LINE,
+                oversized
+            );
             event(&log, usize::MAX, "m4_public_age_verified", receipt.clone()).unwrap();
             let state = log.lock().unwrap();
             assert_eq!(state.capacity_observation["public_age"], receipt);
@@ -8512,6 +8525,70 @@ mod plan_tests {
             drop(log);
             fs::remove_dir_all(directory).unwrap();
         }
+    }
+    #[test]
+    #[ignore = "requires a pinned captured age99 receipt and private replay output; no wallets/native"]
+    fn captured_remaining99_age_receipt_is_serialized_by_actual_journal() {
+        let input = PathBuf::from(std::env::var("CEC_LLWR_CAPTURED_AGE_RECEIPT").unwrap());
+        let expected = std::env::var("CEC_LLWR_CAPTURED_AGE_RECEIPT_SHA256").unwrap();
+        let output =
+            PathBuf::from(std::env::var("CEC_LLWR_CAPTURED_AGE_REPLAY_DIRECTORY").unwrap());
+        assert!(input.is_absolute() && output.is_absolute());
+        assert!(!output.exists());
+        let raw = read(&input, 32 * MAX_PLAN).unwrap();
+        assert_eq!(hash(&raw), expected);
+        let receipt: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(receipt["status"], "PASS_NATIVE_ANCESTRY_AGE_ONLY");
+        assert_eq!(receipt["anchor_population"], 99);
+        let anchors = receipt["anchors"].as_array().unwrap();
+        assert_eq!(anchors.len(), 99);
+        assert!(anchors.iter().enumerate().all(|(n, a)| a["index"] == n + 2));
+        assert!(raw.len() > MAX_EVENT_LINE);
+        private(output.parent().unwrap(), true).unwrap();
+        make_dir(&output).unwrap();
+        let log = observation_log(1, Duration::from_secs(10));
+        let original_directory = {
+            let mut state = log.lock().unwrap();
+            let original_directory = state.directory.clone();
+            state.directory = output.clone();
+            state.journal = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(output.join("events.jsonl"))
+                .unwrap();
+            original_directory
+        };
+        fs::remove_dir_all(original_directory).unwrap();
+        event(&log, usize::MAX, "m4_public_age_verified", receipt.clone()).unwrap();
+        let state = log.lock().unwrap();
+        assert_eq!(state.capacity_observation["public_age"], receipt);
+        write_new(
+            &output.join("trace.json"),
+            &json!({
+                "release_capacity_observation": state.capacity_observation.clone()
+            }),
+        )
+        .unwrap();
+        drop(state);
+        let full = read(
+            &output.join("m4-public-age-driver-receipt.json"),
+            32 * MAX_PLAN,
+        )
+        .unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&full).unwrap(), receipt);
+        let journal = fs::read(output.join("events.jsonl")).unwrap();
+        assert!(journal.ends_with(b"\n") && journal.len() <= MAX_EVENT_LINE);
+        let event: Value = serde_json::from_slice(&journal).unwrap();
+        assert_eq!(event["stage"], "m4_public_age_verified");
+        assert_eq!(event["detail"]["anchor_population"], 99);
+        assert_eq!(
+            event["detail"]["full_driver_receipt"]["sha256"],
+            hash(&full)
+        );
+        assert!(event["detail"]["anchors"].is_null());
+        assert!(event["detail"]["input_pins"].is_null());
+        // Retain actual producer files for the separate maintained Python consumer.
     }
     #[test]
     fn oversized_other_journal_events_are_refused_before_partial_frame_write() {
