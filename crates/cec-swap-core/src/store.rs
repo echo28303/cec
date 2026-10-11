@@ -41,11 +41,27 @@ pub struct EncryptedJournal {
     sequence: u64,
     head: Hash,
     poisoned: bool,
+    domain: String,
     #[cfg(test)]
     pub(crate) fail_after_append: bool,
 }
 impl EncryptedJournal {
     pub fn create(directory: &Path, keyring: &Path, initial: &[u8]) -> Result<Self> {
+        Self::create_domain(
+            directory,
+            keyring,
+            initial,
+            "CEC-SWAP-JOURNAL-v1",
+            |_, _| Ok(()),
+        )
+    }
+    pub(crate) fn create_domain(
+        directory: &Path,
+        keyring: &Path,
+        initial: &[u8],
+        domain: &str,
+        mut preflight: impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<Self> {
         if initial.len() > MAX_PLAINTEXT / 2 {
             return Err(Error::Limit);
         }
@@ -66,13 +82,34 @@ impl EncryptedJournal {
             sequence: 0,
             head: [0; 32],
             poisoned: false,
+            domain: domain.into(),
             #[cfg(test)]
             fail_after_append: false,
         };
-        s.append_inner(initial, false)?;
+        s.append_inner_checked(initial, false, &mut preflight)?;
         Ok(s)
     }
     pub fn open(directory: &Path, keyring: &Path) -> Result<(Self, Zeroizing<Vec<u8>>)> {
+        let mut latest = None;
+        let journal = Self::open_replay(
+            directory,
+            keyring,
+            "CEC-SWAP-JOURNAL-v1",
+            |_, payload, _, _| {
+                latest = Some(Zeroizing::new(payload.to_vec()));
+                Ok(())
+            },
+        )?;
+        Ok((journal, latest.ok_or(Error::Rollback)?))
+    }
+    /// Authenticate every committed historical link before yielding any record.
+    /// Only hashes/lengths are indexed; plaintext records are streamed in order.
+    pub(crate) fn open_replay(
+        directory: &Path,
+        keyring: &Path,
+        domain: &str,
+        mut visit: impl FnMut(u64, &[u8], usize, Hash) -> Result<()>,
+    ) -> Result<Self> {
         private_dir(directory)?;
         private_dir(keyring)?;
         separate(directory, keyring)?;
@@ -81,9 +118,7 @@ impl EncryptedJournal {
         let (sequence, head) = read_head(keyring)?;
         let mut expected = head;
         let mut seq = sequence;
-        let mut latest = None;
-        // Every retained committed link must exist, authenticate, and preserve
-        // its exact sequence/domain. Uncommitted orphans are retained, ignored.
+        let mut links = Vec::new();
         while seq > 0 {
             let cipher = read_private(
                 &directory.join(format!("{}.age", hex::encode(expected))),
@@ -93,33 +128,91 @@ impl EncryptedJournal {
                 return Err(Error::Rollback);
             }
             let raw = decrypt(&identity, &cipher)?;
-            let mut e: Entry = serde_json::from_slice(&raw).map_err(|_| Error::Rollback)?;
-            if e.domain != "CEC-SWAP-JOURNAL-v1" || e.sequence != seq {
+            let e: Entry = serde_json::from_slice(&raw).map_err(|_| Error::Rollback)?;
+            if e.domain != domain || e.sequence != seq {
                 return Err(Error::Rollback);
             }
-            if latest.is_none() {
-                latest = Some(Zeroizing::new(std::mem::take(&mut e.payload)));
-            }
+            links.push((expected, cipher.len()));
             expected = e.previous;
             seq -= 1;
         }
         if sequence == 0 || expected != [0; 32] {
             return Err(Error::Rollback);
         }
-        Ok((
-            Self {
-                directory: directory.into(),
-                keyring: keyring.into(),
-                identity,
-                _lease: lease,
-                sequence,
-                head,
-                poisoned: false,
-                #[cfg(test)]
-                fail_after_append: false,
-            },
-            latest.ok_or(Error::Rollback)?,
-        ))
+        for (index, (digest, length)) in links.iter().rev().enumerate() {
+            let cipher = read_private(
+                &directory.join(format!("{}.age", hex::encode(digest))),
+                MAX_CIPHER,
+            )?;
+            if hash(&cipher) != *digest {
+                return Err(Error::Rollback);
+            }
+            let raw = decrypt(&identity, &cipher)?;
+            let e: Entry = serde_json::from_slice(&raw).map_err(|_| Error::Rollback)?;
+            visit(index as u64 + 1, &e.payload, *length, *digest)?;
+        }
+        Ok(Self {
+            directory: directory.into(),
+            keyring: keyring.into(),
+            identity,
+            _lease: lease,
+            sequence,
+            head,
+            poisoned: false,
+            domain: domain.into(),
+            #[cfg(test)]
+            fail_after_append: false,
+        })
+    }
+    /// Account for immutable ciphertexts left by interrupted appends. They are
+    /// not committed transitions/audit events, but still consume retained space.
+    pub(crate) fn inspect_orphans(
+        &self,
+        mut visit: impl FnMut(&[u8], usize) -> Result<()>,
+    ) -> Result<()> {
+        let mut committed = std::collections::BTreeSet::new();
+        let mut current = self.head;
+        for _ in 0..self.sequence {
+            committed.insert(current);
+            let cipher = read_private(
+                &self.directory.join(format!("{}.age", hex::encode(current))),
+                MAX_CIPHER,
+            )?;
+            if hash(&cipher) != current {
+                return Err(Error::Rollback);
+            }
+            let raw = decrypt(&self.identity, &cipher)?;
+            let e: Entry = serde_json::from_slice(&raw).map_err(|_| Error::Rollback)?;
+            current = e.previous;
+        }
+        for item in fs::read_dir(&self.directory).map_err(|_| Error::Io)? {
+            let item = item.map_err(|_| Error::Io)?;
+            let name = item.file_name();
+            let Some(name) = name.to_str() else {
+                return Err(Error::Permissions);
+            };
+            if name.len() != 68 || !name.ends_with(".age") {
+                continue;
+            }
+            let digest: Hash = hex::decode(&name[..64])
+                .map_err(|_| Error::Rollback)?
+                .try_into()
+                .map_err(|_| Error::Rollback)?;
+            if committed.contains(&digest) {
+                continue;
+            }
+            let cipher = read_private(&item.path(), MAX_CIPHER)?;
+            if hash(&cipher) != digest {
+                return Err(Error::Rollback);
+            }
+            let raw = decrypt(&self.identity, &cipher)?;
+            let e: Entry = serde_json::from_slice(&raw).map_err(|_| Error::Rollback)?;
+            if e.domain != self.domain {
+                return Err(Error::Rollback);
+            }
+            visit(&e.payload, cipher.len())?;
+        }
+        Ok(())
     }
     pub fn sequence(&self) -> u64 {
         self.sequence
@@ -146,22 +239,36 @@ impl EncryptedJournal {
         Ok(())
     }
     pub fn append(&mut self, expected_sequence: u64, payload: &[u8]) -> Result<()> {
+        self.append_checked(expected_sequence, payload, |_, _| Ok(()))
+            .map(|_| ())
+    }
+    pub(crate) fn append_checked(
+        &mut self,
+        expected_sequence: u64,
+        payload: &[u8],
+        mut preflight: impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<usize> {
         self.check_current()?;
         if self.sequence != expected_sequence {
             return Err(Error::Cas);
         }
         self.poisoned = true;
-        self.append_inner(payload, true)?;
+        let length = self.append_inner_checked(payload, true, &mut preflight)?;
         self.poisoned = false;
-        Ok(())
+        Ok(length)
     }
-    fn append_inner(&mut self, payload: &[u8], replace: bool) -> Result<()> {
+    fn append_inner_checked(
+        &mut self,
+        payload: &[u8],
+        replace: bool,
+        preflight: &mut impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<usize> {
         if payload.len() > MAX_PLAINTEXT / 2 {
             return Err(Error::Limit);
         }
         let sequence = self.sequence.checked_add(1).ok_or(Error::Limit)?;
         let entry = Entry {
-            domain: "CEC-SWAP-JOURNAL-v1".into(),
+            domain: self.domain.clone(),
             sequence,
             previous: self.head,
             payload: payload.to_vec(),
@@ -171,6 +278,12 @@ impl EncryptedJournal {
             age::encrypt(&self.identity.to_public(), &raw).map_err(|_| Error::Encryption)?;
         if cipher.len() > MAX_CIPHER {
             return Err(Error::Limit);
+        }
+        // Measure encrypted bytes before any durable mutation. A rejected quota
+        // check is reversible and must not poison a healthy writer.
+        if let Err(error) = preflight(sequence, &cipher) {
+            self.poisoned = false;
+            return Err(error);
         }
         let head = hash(&cipher);
         write_new(
@@ -192,7 +305,7 @@ impl EncryptedJournal {
         }
         self.sequence = sequence;
         self.head = head;
-        Ok(())
+        Ok(cipher.len())
     }
     pub fn export(&self, path: &Path, payload: &[u8]) -> Result<()> {
         self.export_to(path, payload, &self.identity.to_public())
@@ -296,7 +409,7 @@ fn private_dir(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn open_private(path: &Path) -> Result<File> {
+pub(crate) fn open_private(path: &Path) -> Result<File> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -322,7 +435,7 @@ fn read_private(path: &Path, limit: usize) -> Result<Vec<u8>> {
     }
     Ok(b)
 }
-fn write_new(path: &Path, b: &[u8]) -> Result<()> {
+pub(crate) fn write_new(path: &Path, b: &[u8]) -> Result<()> {
     private_dir(path.parent().ok_or(Error::Io)?)?;
     let mut f = OpenOptions::new()
         .write(true)

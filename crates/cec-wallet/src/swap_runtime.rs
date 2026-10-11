@@ -369,6 +369,63 @@ impl WalletV2 {
 }
 
 impl WalletV2 {
+    /// Verifies the uniquely agreed payout action after authenticated branch
+    /// release and private scan completion. Owned change cannot substitute for
+    /// a spent, reserved or missing beneficiary payout.
+    pub(crate) fn native_public_recipient_spendable(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        crypto: &NativeCrypto,
+        lock: &VerifiedSwapLock,
+        record: &cec_ledger::SwapRecord,
+        branch: SwapBranch,
+        agreement: &cec_swap_core::terms::Agreement,
+    ) -> Result<bool> {
+        let metadata = self.store.metadata()?;
+        if metadata.seed_only_guard || metadata.contradiction_guard {
+            return Ok(false);
+        }
+        self.native_release_provenance(view, crypto, lock, record, branch, [0; 32], agreement)?;
+        let fvk = self.scan_viewing_key()?;
+        let raw: [u8; 43] = match branch {
+            SwapBranch::Claim => &agreement.cec_claim_destination,
+            SwapBranch::Refund => &agreement.cec_refund_destination,
+        }
+        .as_slice()
+        .try_into()
+        .map_err(|_| WalletError::Address)?;
+        let address = Option::<Address>::from(Address::from_raw_address_bytes(&raw))
+            .ok_or(WalletError::Address)?;
+        let scope = fvk
+            .scope_for_address(&address)
+            .ok_or(WalletError::Address)?;
+        let payout = lock
+            .check_private_output(
+                branch,
+                &fvk.to_ivk(scope),
+                &address,
+                agreement.cec_min_receive,
+            )
+            .map_err(|_| WalletError::Note)?;
+        let mut selected = None;
+        for received in lock.trial_decrypt(branch, &fvk.to_ivk(scope)) {
+            let data = received_data(
+                record.lock_id,
+                &lock.commitments(branch),
+                received,
+                &fvk,
+                scope,
+                record.first_position,
+            )?;
+            if usize::from(data.action) == payout.action_index {
+                if selected.replace(data.nullifier).is_some() {
+                    return Err(WalletError::Note);
+                }
+            }
+        }
+        let nf = selected.ok_or(WalletError::Note)?;
+        Ok(view.spend(&nf).map_err(history)?.is_none() && self.store.lock_data(&nf)?.is_none())
+    }
     /// Point-bounded owner observation from the protected selected release and
     /// ordinary checkpoint. Private notes/nullifiers never leave the wallet.
     pub(crate) fn native_release_provenance(

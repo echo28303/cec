@@ -13,6 +13,49 @@ use cec_swap_core::{
 };
 use sha2::{Digest, Sha256};
 
+/// Binds public evidence to the exact authenticated native cursor, consensus time,
+/// branch bytes and verified recipient readiness. No private note or witness leaves
+/// the wallet. A seconds-only legacy observation cannot supply this object.
+pub(crate) fn native_public_evidence(
+    state: LegState,
+    cursor: Cursor,
+    consensus_time: cec_core::block_context::ConsensusTime,
+    branches: [[u8; 32]; 2],
+    recipient_spendable: bool,
+    observed_at: u64,
+) -> Result<cec_swap_core::public_policy::CecVerifiedEvidence> {
+    use cec_swap_core::public_policy::{CecVerifiedEvidence, NativeTime};
+    let time = NativeTime {
+        seconds: u64::try_from(consensus_time.seconds).map_err(|_| Error::Observation)?,
+        nanoseconds: consensus_time.nanos,
+    };
+    time.validate()?;
+    if cursor.native_time != time.seconds {
+        return Err(Error::Observation);
+    }
+    let encoded = serde_json::to_vec(&(
+        &state,
+        &cursor,
+        time,
+        branches,
+        recipient_spendable,
+        observed_at,
+    ))
+    .map_err(|_| Error::Observation)?;
+    let mut binding = Sha256::new();
+    binding.update(b"cec-native-public-observation-v2\0");
+    binding.update(encoded);
+    Ok(CecVerifiedEvidence {
+        cursor,
+        time,
+        state,
+        observed_at,
+        branches,
+        recipient_spendable,
+        evidence_ref: binding.finalize().into(),
+    })
+}
+
 /// Read-only recognition binds the retained control's canonical bytes and its
 /// original locator. The caller must independently authenticate native finality.
 pub(crate) fn completed_control_binding(
@@ -214,7 +257,123 @@ pub fn validate_native_funding_time(
 /// Implementations refresh through the existing independently verifying wallet
 /// observer. Funding drives seal -> committed seal -> report/fence -> FundSwap;
 /// an acknowledgement remains pending until a later authenticated refresh.
+/// Complete configured native storage surfaces. These paths remain local DATA;
+/// the adapter compares wallet/keyring roots with its actual held store before
+/// the shared policy ledger can accept a physical census.
+pub struct NativePublicStoragePaths {
+    pub wallet_dir: std::path::PathBuf,
+    pub keyring_dir: std::path::PathBuf,
+    pub history_cache: std::path::PathBuf,
+    pub public_pages: Option<std::path::PathBuf>,
+}
+
+fn held_native_census_roots(
+    store: &crate::secret_store::EncryptedStore,
+    paths: &NativePublicStoragePaths,
+    role_root: &std::path::Path,
+) -> Result<Vec<cec_swap_core::public_store::NativeCensusRoot>> {
+    use cec_swap_core::public_store::{NativeCensusDomain, NativeCensusRoot};
+    let (wallet, keyring) = store
+        .native_census_paths()
+        .map_err(|_| Error::Persistence)?;
+    for (actual, configured) in [(&wallet, &paths.wallet_dir), (&keyring, &paths.keyring_dir)] {
+        if actual.canonicalize().map_err(|_| Error::Permissions)?
+            != configured.canonicalize().map_err(|_| Error::Permissions)?
+        {
+            return Err(Error::Terms);
+        }
+    }
+    let mut roots = Vec::new();
+    for (path, domain) in [
+        (&paths.keyring_dir, NativeCensusDomain::Metadata),
+        (&paths.wallet_dir, NativeCensusDomain::Native),
+        (&paths.history_cache, NativeCensusDomain::Native),
+    ]
+    .into_iter()
+    .chain(
+        paths
+            .public_pages
+            .as_ref()
+            .map(|p| (p, NativeCensusDomain::Native)),
+    ) {
+        let relative = path
+            .strip_prefix(role_root)
+            .map_err(|_| Error::Permissions)?;
+        if relative.as_os_str().is_empty()
+            || !relative
+                .components()
+                .all(|p| matches!(p, std::path::Component::Normal(_)))
+        {
+            return Err(Error::Permissions);
+        }
+        roots.push(NativeCensusRoot {
+            member: relative.to_str().ok_or(Error::Permissions)?.into(),
+            domain,
+        });
+    }
+    roots.sort_by(|a, b| a.member.cmp(&b.member));
+    roots.dedup();
+    Ok(roots)
+}
+
+fn measure_held_native_census(
+    store: &crate::secret_store::EncryptedStore,
+    paths: &NativePublicStoragePaths,
+    role_root: &std::path::Path,
+    height: u64,
+) -> Result<cec_swap_core::public_store::LiveNativeCensus> {
+    let roots = held_native_census_roots(store, paths, role_root)?;
+    let census =
+        cec_swap_core::public_store::measure_live_native_census(role_root, &roots, height)?;
+    // The lease was never released. Refuse a changed protected head before the
+    // census can be persisted as authority for a public operation.
+    store.check_current().map_err(|_| Error::Persistence)?;
+    Ok(census)
+}
+
+fn persist_held_native_census(
+    store: &crate::secret_store::EncryptedStore,
+    paths: &NativePublicStoragePaths,
+    a: &Agreement,
+    budget: &cec_swap_core::public_store::SharedRoleBudget,
+    height: u64,
+    class: cec_swap_core::public_store::WriteClass,
+) -> Result<()> {
+    let (root, _, _) = budget.paths()?;
+    let census = measure_held_native_census(store, paths, &root, height)?;
+    let binding = budget.native_census_binding(a, &census.roots)?;
+    budget.observe_live_native_census(census.usage, binding, &census.roots, class)?;
+    store.check_current().map_err(|_| Error::Persistence)?;
+    if class == cec_swap_core::public_store::WriteClass::Routine && !budget.exposure_capacity()? {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+
+fn native_census_wallet_height(wallet: &Wallet, a: &Agreement) -> Result<u64> {
+    a.validate()?;
+    let ledger = wallet.ledger.as_ref().ok_or(Error::Observation)?;
+    if (
+        a.cec_genesis,
+        a.cec_network,
+        a.cec_configuration,
+        a.native_profile,
+    ) != (
+        ledger.genesis_hash(),
+        ledger.context().network,
+        ledger.context().config,
+        ledger.context().profile,
+    ) {
+        return Err(Error::Network);
+    }
+    Ok(ledger.height())
+}
+
 pub trait NativeTransport {
+    /// Historical transports supply no public storage authority by default.
+    fn public_native_storage_paths(&self) -> Result<NativePublicStoragePaths> {
+        Err(Error::ProductionDisabled)
+    }
     /// Fresh upper common-time bound; used only to refuse unsafe activity.
     /// An old signed chain tip cannot supply its own observation freshness.
     fn safety_time(&mut self) -> Result<u64> {
@@ -246,6 +405,20 @@ pub trait NativeTransport {
         payload_digest: [u8; 32],
         permit: Option<&ExposurePermit<'_>>,
     ) -> Result<Receipt>;
+    /// Public-origin disclosure requires the actual held wallet at the body
+    /// guard. Historical transports cannot silently discard that authority.
+    fn release_with_storage_guard(
+        &mut self,
+        _wallet: &Wallet,
+        control: &Control,
+        payload_digest: [u8; 32],
+        permit: Option<&ExposurePermit<'_>>,
+    ) -> Result<Receipt> {
+        if permit.is_some_and(|p| p.public_native_storage().is_some()) {
+            return Err(Error::ProductionDisabled);
+        }
+        self.release(control, payload_digest, permit)
+    }
 }
 pub struct NativeCecWallet<'a, T> {
     wallet: &'a mut Wallet,
@@ -378,6 +551,27 @@ impl<'a, T: NativeTransport> NativeCecWallet<'a, T> {
     }
 }
 impl<T: NativeTransport> NativeCecLeg for NativeCecWallet<'_, T> {
+    fn refresh_native_public_census(
+        &mut self,
+        a: &Agreement,
+        budget: &cec_swap_core::public_store::SharedRoleBudget,
+        class: cec_swap_core::public_store::WriteClass,
+    ) -> Result<()> {
+        let height = native_census_wallet_height(self.wallet, a)?;
+        let expected_address: [u8; 20] = match self.role {
+            Role::CecContributor => a.external_claim_destination.as_slice(),
+            Role::ExternalContributor => a.external_refund_destination.as_slice(),
+        }
+        .try_into()
+        .map_err(|_| Error::Terms)?;
+        budget.check_identity(
+            cec_swap_core::public_policy::CHAIN_ID,
+            expected_address,
+            a.digest()?,
+        )?;
+        let paths = self.transport.public_native_storage_paths()?;
+        persist_held_native_census(&self.wallet.store, &paths, a, budget, height, class)
+    }
     fn confirmed_native_effect(
         &mut self,
         a: &Agreement,
@@ -476,6 +670,39 @@ impl<T: NativeTransport> NativeCecLeg for NativeCecWallet<'_, T> {
         }
         self.observed_agreement = Some(a.clone());
         Ok((state, cursor, latest, now))
+    }
+    fn observe_native_public(
+        &mut self,
+        a: &Agreement,
+    ) -> Result<(cec_swap_core::public_policy::CecVerifiedEvidence, u64)> {
+        let (state, cursor, latest, _) = self.observe_native(a)?;
+        let lock = self.verified(a, &self.lock)?;
+        let time = self
+            .wallet
+            .replay_tip
+            .as_ref()
+            .and_then(|t| t.consensus_time)
+            .ok_or(Error::Observation)?;
+        let selected = match (&state, self.role) {
+            (LegState::Claimed { .. }, Role::ExternalContributor) => Some(SwapBranch::Claim),
+            (LegState::Refunded { .. }, Role::CecContributor) => Some(SwapBranch::Refund),
+            _ => None,
+        };
+        let recipient_spendable = if let Some(branch) = selected {
+            self.wallet
+                .native_public_recipient_spendable(self.crypto, &lock, branch, a)
+                .map_err(|_| Error::Observation)?
+        } else {
+            false
+        };
+        let branches = [
+            Sha256::digest(lock.branch_bytes(SwapBranch::Claim)).into(),
+            Sha256::digest(lock.branch_bytes(SwapBranch::Refund)).into(),
+        ];
+        Ok((
+            native_public_evidence(state, cursor, time, branches, recipient_spendable, latest)?,
+            latest,
+        ))
     }
     fn validate_native_artifacts(
         &mut self,
@@ -667,7 +894,10 @@ impl<T: NativeTransport> NativeCecLeg for NativeCecWallet<'_, T> {
             }
             guard.check_disclosure_time()?;
         }
-        match self.transport.release(&c, e.payload_digest, permit) {
+        match self
+            .transport
+            .release_with_storage_guard(self.wallet, &c, e.payload_digest, permit)
+        {
             Err(Error::Adapter) => {
                 // An accepted exact control may still be in the native engine's
                 // pending cache after an ACK-before-journal crash. A duplicate
@@ -731,6 +961,33 @@ impl HttpNativeTransport {
     ) -> Result<()> {
         post_native_guarded(self.config.api_address, request, guard)
     }
+    fn public_storage_cache_lock(&self) -> Result<crate::cli::CacheLock> {
+        // Do not let CacheLock's historical create-on-open behavior turn an
+        // absent public census root into a zero-usage observation.
+        crate::secret_store::private_dir(&self.config.history_cache)
+            .map_err(|_| Error::Permissions)?;
+        crate::cli::CacheLock::open(&self.config).map_err(|_| Error::Persistence)
+    }
+    fn refresh_public_body_storage(
+        &self,
+        wallet: &Wallet,
+        loan: &cec_swap_core::public_policy::NativePublicStoragePermit,
+    ) -> Result<()> {
+        let a = loan.agreement_terms();
+        let height = native_census_wallet_height(wallet, a)?;
+        let paths = self.public_native_storage_paths()?;
+        persist_held_native_census(
+            &wallet.store,
+            &paths,
+            a,
+            &loan.budget(),
+            height,
+            loan.write_class(),
+        )?;
+        // Recompute from the original accepted basis after measuring growth;
+        // never reset the baseline or extend the accepted retention horizon.
+        loan.check()
+    }
     fn post_funding(
         &self,
         request: &cec_api::Request,
@@ -738,6 +995,11 @@ impl HttpNativeTransport {
         agreement: &Agreement,
         permit: &FundingPermit,
     ) -> Result<()> {
+        let loan = permit.public_native_storage();
+        // Retain this separate shared-cache writer lock through census,
+        // connect, every body-write callback and the response. Synchronization
+        // has already released its cache lock before entering this function.
+        let _cache = loan.map(|_| self.public_storage_cache_lock()).transpose()?;
         let context = wallet
             .synchronized_ledger()
             .map_err(|_| Error::Observation)?
@@ -748,6 +1010,9 @@ impl HttpNativeTransport {
             .ok_or(Error::Deadline)?
             .max(agreement.deadlines.clock_uncertainty);
         self.post_guarded(request, || {
+            if let Some(loan) = loan {
+                self.refresh_public_body_storage(wallet, loan)?;
+            }
             let wall = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(|_| Error::Stale)?;
@@ -760,8 +1025,62 @@ impl HttpNativeTransport {
             permit.check_funding_time()
         })
     }
+    fn release_guarded(
+        &self,
+        wallet: Option<&Wallet>,
+        control: &Control,
+        payload_digest: [u8; 32],
+        permit: Option<&ExposurePermit<'_>>,
+    ) -> Result<Receipt> {
+        let lock_id = match control {
+            Control::Claim { lock_id, secret } => {
+                let permit = permit.ok_or(Error::State)?;
+                let loan = permit.public_native_storage();
+                if loan.is_some() && wallet.is_none() {
+                    return Err(Error::ProductionDisabled);
+                }
+                let _cache = loan.map(|_| self.public_storage_cache_lock()).transpose()?;
+                permit.check_disclosure_time()?;
+                self.post_guarded(
+                    &cec_api::Request::ClaimSwap {
+                        lock_id_hex: hex::encode(lock_id),
+                        secret_b64: cec_api::encode(secret),
+                    },
+                    || {
+                        if let Some(loan) = loan {
+                            self.refresh_public_body_storage(
+                                wallet.ok_or(Error::ProductionDisabled)?,
+                                loan,
+                            )?;
+                        }
+                        permit.check_disclosure_time()
+                    },
+                )?;
+                *lock_id
+            }
+            Control::Refund { lock_id } => {
+                self.post(&cec_api::Request::RefundSwap {
+                    lock_id_hex: hex::encode(lock_id),
+                })?;
+                *lock_id
+            }
+            _ => return Err(Error::State),
+        };
+        Ok(Receipt {
+            locator: lock_id.to_vec(),
+            payload_digest,
+        })
+    }
 }
 impl NativeTransport for HttpNativeTransport {
+    fn public_native_storage_paths(&self) -> Result<NativePublicStoragePaths> {
+        Ok(NativePublicStoragePaths {
+            wallet_dir: self.config.wallet_dir.clone(),
+            keyring_dir: self.config.keyring_dir.clone(),
+            history_cache: self.config.history_cache.clone(),
+            public_pages: self.config.public_pages_v2.clone(),
+        })
+    }
     fn safety_time(&mut self) -> Result<u64> {
         let uncertainty = self
             .config
@@ -935,31 +1254,16 @@ impl NativeTransport for HttpNativeTransport {
         payload_digest: [u8; 32],
         permit: Option<&ExposurePermit<'_>>,
     ) -> Result<Receipt> {
-        let lock_id = match control {
-            Control::Claim { lock_id, secret } => {
-                let permit = permit.ok_or(Error::State)?;
-                permit.check_disclosure_time()?;
-                self.post_guarded(
-                    &cec_api::Request::ClaimSwap {
-                        lock_id_hex: hex::encode(lock_id),
-                        secret_b64: cec_api::encode(secret),
-                    },
-                    || permit.check_disclosure_time(),
-                )?;
-                *lock_id
-            }
-            Control::Refund { lock_id } => {
-                self.post(&cec_api::Request::RefundSwap {
-                    lock_id_hex: hex::encode(lock_id),
-                })?;
-                *lock_id
-            }
-            _ => return Err(Error::State),
-        };
-        Ok(Receipt {
-            locator: lock_id.to_vec(),
-            payload_digest,
-        })
+        self.release_guarded(None, control, payload_digest, permit)
+    }
+    fn release_with_storage_guard(
+        &mut self,
+        wallet: &Wallet,
+        control: &Control,
+        payload_digest: [u8; 32],
+        permit: Option<&ExposurePermit<'_>>,
+    ) -> Result<Receipt> {
+        self.release_guarded(Some(wallet), control, payload_digest, permit)
     }
 }
 
@@ -967,7 +1271,7 @@ impl NativeTransport for HttpNativeTransport {
 mod boundary_tests {
     use super::*;
     use cec_swap_core::terms::{DeadlinePolicy, ExternalNetwork, FeePolicy};
-    fn agreement() -> Agreement {
+    pub(super) fn agreement() -> Agreement {
         let epoch = 1_800_000_000;
         Agreement {
             schema: 1,
@@ -1328,5 +1632,442 @@ mod boundary_tests {
             validate_native_funding_time(&agreement, context, 1_800_000_001),
             Err(Error::Stale)
         ));
+    }
+}
+
+impl Wallet {
+    fn native_public_recipient_spendable(
+        &self,
+        crypto: &NativeCrypto,
+        lock: &VerifiedSwapLock,
+        branch: SwapBranch,
+        a: &Agreement,
+    ) -> crate::Result<bool> {
+        if self.healthy().is_err() {
+            return Ok(false);
+        }
+        let record = self.finalized_escrow(crypto, *lock.lock_id())?;
+        let expected_status = match branch {
+            SwapBranch::Claim => cec_ledger::SwapStatus::Claimed,
+            SwapBranch::Refund => cec_ledger::SwapStatus::Refunded,
+        };
+        if record.status != expected_status || record.scope != *lock.nullifiers() {
+            return Err(crate::WalletError::History);
+        }
+        let fvk = self.viewing_key()?;
+        let raw: [u8; 43] = match branch {
+            SwapBranch::Claim => &a.cec_claim_destination,
+            SwapBranch::Refund => &a.cec_refund_destination,
+        }
+        .as_slice()
+        .try_into()
+        .map_err(|_| crate::WalletError::Address)?;
+        let address =
+            Option::<orchard::Address>::from(orchard::Address::from_raw_address_bytes(&raw))
+                .ok_or(crate::WalletError::Address)?;
+        let scope = fvk
+            .scope_for_address(&address)
+            .ok_or(crate::WalletError::Address)?;
+        let payout = lock
+            .check_private_output(branch, &fvk.to_ivk(scope), &address, a.cec_min_receive)
+            .map_err(|_| crate::WalletError::Note)?;
+        let matching = self
+            .notes
+            .values()
+            .filter(|n| n.origin == *lock.lock_id() && n.action == payout.action_index)
+            .collect::<Vec<_>>();
+        if matching.len() != 1 {
+            return Err(crate::WalletError::Note);
+        }
+        let n = matching[0];
+        let l = self.synchronized_ledger()?;
+        let position = n.position.ok_or(crate::WalletError::Note)?;
+        let commitment = orchard::note::ExtractedNoteCommitment::from(n.note.commitment());
+        if n.note.recipient() != address
+            || n.note.value().inner() != a.cec_min_receive
+            || n.note.nullifier(&fvk).to_bytes() != n.nullifier
+            || commitment.to_bytes() != n.commitment
+            || l.commitments()
+                .get(usize::try_from(position).map_err(|_| crate::WalletError::Note)?)
+                != Some(&n.commitment)
+            || l.tree()
+                .witness(position)
+                .map_err(|_| crate::WalletError::Note)?
+                .root(commitment)
+                != l.tree().root()
+        {
+            return Err(crate::WalletError::Note);
+        }
+        Ok(n.state == crate::NoteState::Spendable && !l.spends().contains_key(&n.nullifier))
+    }
+}
+
+#[cfg(test)]
+mod public_evidence_tests {
+    use super::*;
+    #[test]
+    fn public_native_time_is_exact_and_not_legacy_seconds() {
+        let cursor = Cursor {
+            height: 2,
+            block_hash: [1; 32],
+            parent_hash: [2; 32],
+            native_time: 100,
+            undo_digest: [3; 32],
+        };
+        let observe = |nanos| {
+            native_public_evidence(
+                LegState::Unfunded,
+                cursor.clone(),
+                cec_core::block_context::ConsensusTime {
+                    seconds: 100,
+                    nanos,
+                },
+                [[4; 32], [5; 32]],
+                false,
+                101,
+            )
+        };
+        let subsecond = observe(7).unwrap();
+        assert_eq!(subsecond.time.nanoseconds, 7);
+        assert!(!subsecond.time.at_or_before(100));
+        assert!(subsecond.time.mature(100));
+        assert_ne!(subsecond.evidence_ref, observe(0).unwrap().evidence_ref);
+        assert!(observe(1_000_000_000).is_err());
+        assert!(
+            native_public_evidence(
+                LegState::Unfunded,
+                cursor,
+                cec_core::block_context::ConsensusTime {
+                    seconds: 99,
+                    nanos: 7
+                },
+                [[4; 32], [5; 32]],
+                false,
+                101
+            )
+            .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod public_storage_tests {
+    use super::*;
+    use cec_swap_core::public_store::{RoleLease, SharedRoleBudget, Usage, WriteClass};
+    use rand_core::RngCore;
+    use std::{fs, os::unix::fs::OpenOptionsExt, path::PathBuf};
+
+    struct Fixture {
+        root: PathBuf,
+        store: Option<crate::secret_store::EncryptedStore>,
+        paths: NativePublicStoragePaths,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "cec-public-native-census-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            crate::secret_store::create_private_dir(&root).unwrap();
+            let paths = NativePublicStoragePaths {
+                wallet_dir: root.join("wallet"),
+                keyring_dir: root.join("keys"),
+                history_cache: root.join("history"),
+                public_pages: Some(root.join("pages")),
+            };
+            let store = crate::secret_store::EncryptedStore::create(
+                &paths.wallet_dir,
+                &paths.keyring_dir,
+                b"synthetic census component payload",
+            )
+            .unwrap();
+            crate::secret_store::create_private_dir(&paths.history_cache).unwrap();
+            crate::secret_store::create_private_dir(paths.public_pages.as_ref().unwrap()).unwrap();
+            Self {
+                root,
+                store: Some(store),
+                paths,
+            }
+        }
+        fn store(&self) -> &crate::secret_store::EncryptedStore {
+            self.store.as_ref().unwrap()
+        }
+        fn cache_config(&self) -> crate::cli::Config {
+            // Only CacheLock consumes this component configuration. No genesis,
+            // observer, proof, signing or native monetary operation is invoked.
+            crate::cli::Config {
+                schema: "cec-wallet-cli-v1".into(),
+                wallet_dir: self.paths.wallet_dir.clone(),
+                keyring_dir: self.paths.keyring_dir.clone(),
+                api_address: "127.0.0.1:1".parse().unwrap(),
+                engine_genesis_file: self.root.join("unused-genesis"),
+                expected_engine_sha256: "00".repeat(32),
+                expected_config_hash: "00".repeat(32),
+                native_observer: self.root.join("unused-observer"),
+                crypto_profile: self.root.join("unused-profile"),
+                crypto_lock: self.root.join("unused-crypto-lock"),
+                verification_key: self.root.join("unused-vk"),
+                cargo_lock: self.root.join("unused-cargo-lock"),
+                history_cache: self.paths.history_cache.clone(),
+                public_pages_v2: self.paths.public_pages.clone(),
+                proof_threads: 1,
+                swap_clock_uncertainty_seconds: Some(1),
+            }
+        }
+        fn budget(&self) -> (Agreement, SharedRoleBudget) {
+            let mut a = boundary_tests::agreement();
+            let mut account = [0; 20];
+            rand_core::OsRng.try_fill_bytes(&mut account).unwrap();
+            a.schema = 2;
+            a.external = cec_swap_core::terms::ExternalNetwork::EthereumEth {
+                chain_id: cec_swap_core::public_policy::CHAIN_ID,
+                genesis: [6; 32],
+                contract: [7; 20],
+                bytecode: [8; 32],
+                template: [9; 32],
+            };
+            a.external_min_receive = a.external_gross;
+            a.fees.external_withdrawal_max = 10;
+            a.external_claim_destination = account.to_vec();
+            a.external_refund_destination = vec![2; 20];
+            // Ethereum uses >= expiry; unlike BTC CLTV, its conservative
+            // earliest refund envelope has no extra strict-threshold second.
+            a.deadlines.external_refund_earliest =
+                a.external_expiry - 2 * a.deadlines.clock_uncertainty;
+            let lease =
+                RoleLease::acquire(cec_swap_core::public_policy::CHAIN_ID, account).unwrap();
+            let budget = SharedRoleBudget::create(
+                &self.root,
+                &self.root.join("budget"),
+                &self.root.join("budget-keys"),
+                cec_swap_core::public_policy::policy_digest(),
+                Usage::default(),
+                lease,
+                a.digest().unwrap(),
+            )
+            .unwrap();
+            (a, budget)
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.store.take();
+            fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    #[test]
+    fn direct_public_census_persists_actual_held_roots_and_live_growth() {
+        use std::io::Write;
+        let fixture = Fixture::new();
+        let (a, budget) = fixture.budget();
+        assert!(
+            !budget.exposure_capacity().unwrap(),
+            "MISSING_NATIVE_CENSUS_REFUSES_EXPOSURE"
+        );
+        persist_held_native_census(
+            fixture.store(),
+            &fixture.paths,
+            &a,
+            &budget,
+            7,
+            WriteClass::Routine,
+        )
+        .unwrap();
+        let (_, roots, before) = budget.live_native_census().unwrap().unwrap();
+        assert_eq!(roots.len(), 4);
+        assert_eq!(before.native_heights, 7);
+        assert!(before.native_bytes > 0 && before.metadata_bytes > 0 && before.files > 0);
+        assert!(budget.exposure_capacity().unwrap());
+        assert!(
+            crate::secret_store::EncryptedStore::open(
+                &fixture.paths.wallet_dir,
+                &fixture.paths.keyring_dir
+            )
+            .is_err(),
+            "ORIGINAL_NATIVE_LEASE_REMAINS_HELD"
+        );
+        let file = fixture.paths.history_cache.join("new-native-frame");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)
+            .unwrap()
+            .write_all(b"abc")
+            .unwrap();
+        fs::hard_link(
+            &file,
+            fixture.paths.public_pages.as_ref().unwrap().join("alias"),
+        )
+        .unwrap();
+        persist_held_native_census(
+            fixture.store(),
+            &fixture.paths,
+            &a,
+            &budget,
+            8,
+            WriteClass::EssentialRecovery,
+        )
+        .unwrap();
+        let (_, _, after) = budget.live_native_census().unwrap().unwrap();
+        assert_eq!(after.files, before.files + 2);
+        assert_eq!(after.native_bytes, before.native_bytes + 6);
+        assert_eq!(after.native_heights, 8);
+        let mut other = a.clone();
+        other.nonce[0] ^= 1;
+        assert!(
+            persist_held_native_census(
+                fixture.store(),
+                &fixture.paths,
+                &other,
+                &budget,
+                8,
+                WriteClass::Routine
+            )
+            .is_err(),
+            "DIFFERENT_AGREEMENT_REFUSED"
+        );
+        assert_eq!(budget.live_native_census().unwrap().unwrap().2, after);
+    }
+
+    #[test]
+    fn direct_public_census_refuses_missing_and_substituted_native_roots() {
+        let mut fixture = Fixture::new();
+        let alternate = fixture.root.join("other-wallet");
+        crate::secret_store::create_private_dir(&alternate).unwrap();
+        fixture.paths.wallet_dir = alternate;
+        assert!(matches!(
+            measure_held_native_census(fixture.store(), &fixture.paths, &fixture.root, 7),
+            Err(Error::Terms)
+        ));
+        fixture.paths.wallet_dir = fixture.root.join("wallet");
+        fs::remove_dir(&fixture.paths.history_cache).unwrap();
+        assert!(
+            measure_held_native_census(fixture.store(), &fixture.paths, &fixture.root, 7).is_err(),
+            "ABSENT_NATIVE_ROOT_IS_NOT_ZERO_USAGE"
+        );
+    }
+
+    #[test]
+    fn direct_public_census_refuses_changed_original_native_head() {
+        let fixture = Fixture::new();
+        let (a, budget) = fixture.budget();
+        persist_held_native_census(
+            fixture.store(),
+            &fixture.paths,
+            &a,
+            &budget,
+            7,
+            WriteClass::Routine,
+        )
+        .unwrap();
+        let before = budget.live_native_census().unwrap().unwrap().2;
+        fs::write(
+            fixture.paths.keyring_dir.join("current-head"),
+            b"invalid changed head",
+        )
+        .unwrap();
+        assert!(matches!(
+            persist_held_native_census(
+                fixture.store(),
+                &fixture.paths,
+                &a,
+                &budget,
+                7,
+                WriteClass::Routine
+            ),
+            Err(Error::Persistence)
+        ));
+        assert_eq!(
+            budget.live_native_census().unwrap().unwrap().2,
+            before,
+            "CHANGED_NATIVE_HEAD_CANNOT_MINT_NEW_CENSUS"
+        );
+    }
+
+    #[test]
+    fn direct_public_native_growth_before_body_refuses_all_socket_bytes() {
+        use std::io::Read;
+        let fixture = Fixture::new();
+        let (a, budget) = fixture.budget();
+        let config = fixture.cache_config();
+        // Match the production outer-call lifetime: hold the shared-cache
+        // writer lease across both census checks and the actual socket write.
+        let cache = crate::cli::CacheLock::open(&config).unwrap();
+        persist_held_native_census(
+            fixture.store(),
+            &fixture.paths,
+            &a,
+            &budget,
+            7,
+            WriteClass::Routine,
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let received = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            socket.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        let mut checks = 0;
+        let result = post_native_guarded(
+            address,
+            &cec_api::Request::FundSwap {
+                seal_id_hex: "01".repeat(32),
+            },
+            || {
+                checks += 1;
+                assert!(
+                    crate::cli::CacheLock::open(&config).is_err(),
+                    "CACHE_LEASE_HELD_THROUGH_BODY_GUARD"
+                );
+                if checks == 2 {
+                    // A real sparse file's logical length is measured by the
+                    // same filesystem census. No large allocation or native
+                    // payment proof is claimed by this quota regression.
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(fixture.paths.history_cache.join("native-growth"))
+                        .unwrap()
+                        .set_len(4 * 1024 * 1024 * 1024 + 1)
+                        .unwrap();
+                }
+                persist_held_native_census(
+                    fixture.store(),
+                    &fixture.paths,
+                    &a,
+                    &budget,
+                    8,
+                    WriteClass::Routine,
+                )
+            },
+        );
+        assert!(
+            matches!(result, Err(Error::Limit)),
+            "FRESH_NATIVE_GROWTH_REFUSES_BODY"
+        );
+        assert!(checks >= 2);
+        assert!(
+            received.join().unwrap().is_empty(),
+            "NO_NATIVE_BODY_BYTES_WRITTEN"
+        );
+        assert!(!budget.exposure_capacity().unwrap());
+        drop(cache);
+        assert!(
+            crate::cli::CacheLock::open(&config).is_ok(),
+            "CACHE_LEASE_RELEASED_BEFORE_NEXT_SYNCHRONIZATION"
+        );
     }
 }

@@ -789,10 +789,15 @@ version = "0.1.0"
 dependencies = [
  "cec-swap-base",
  "cec-swap-core",
+ "ed25519-dalek",
  "hex",
+ "httpdate",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "url",
  "zeroize",
 ]
 
@@ -800,6 +805,7 @@ dependencies = [
 name = "cec-swap-lab"
 version = "0.1.0"
 dependencies = [
+ "age",
  "bitcoin",
  "cec-abci",
  "cec-api",
@@ -814,10 +820,13 @@ dependencies = [
  "cec-wallet",
  "ed25519-dalek",
  "hex",
+ "libc",
+ "libp2p-identity",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "zeroize",
 ]
 
 [[package]]

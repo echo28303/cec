@@ -1,3 +1,5 @@
+use crate::public_policy::{self, PublicObservation, PublicPermit, PublicPolicy};
+use crate::public_store::{PublicJournal, PublicRecord, SharedRoleBudget, Usage, WriteClass};
 use crate::{Error, Hash, Result, Secret, adapter::*, hash, store::EncryptedJournal, terms::*};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
@@ -302,11 +304,34 @@ struct Record {
     #[serde(default)]
     assumption_failures: Vec<AssumptionFailureEvidence>,
     observation: Option<Observation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_observation: Option<PublicObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_terminal_proof: Option<PublicTerminalProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_projection: Option<PublicProjection>,
     outbox: Vec<Outbox>,
     events: Vec<String>,
     #[serde(default)]
     cancelled: bool,
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicProjection {
+    baseline: Usage,
+    started: u64,
+    horizon_end: u64,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicTerminalProof {
+    eth_paid: bool,
+    cec_spendable: bool,
+    scan_complete: bool,
+    account_closed: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Intent {
@@ -322,17 +347,411 @@ struct State {
     intents: BTreeMap<Hash, Intent>,
 }
 
+#[derive(Clone, Debug)]
+pub struct PublicOperation {
+    pub intent: Hash,
+    pub action: Action,
+    pub payload_digest: Hash,
+    pub fee: u128,
+    pub signer: SignerRef,
+    pub acknowledged: bool,
+}
+
+/// Holds the complete restored linked stream and its exclusive writer lease for
+/// portable capture; only read/validation methods are exposed.
+pub struct PublicRecoverySnapshot {
+    engine: SwapEngine,
+}
+impl PublicRecoverySnapshot {
+    pub fn check_current(&self) -> Result<()> {
+        self.engine.journal.check_current()
+    }
+    pub fn swaps(&self) -> Vec<Hash> {
+        self.engine.state.records.keys().copied().collect()
+    }
+    pub fn status(&self, swap: Hash) -> Result<Status> {
+        self.engine.status(swap)
+    }
+    pub fn state_digest(&self) -> Result<Hash> {
+        self.check_current()?;
+        match &self.engine.journal {
+            EngineJournal::Public(j) => Ok(j.state_digest()),
+            _ => Err(Error::State),
+        }
+    }
+    pub fn retained_object_members(&self) -> Result<Vec<(String, Hash, Usage)>> {
+        self.check_current()?;
+        match &self.engine.journal {
+            EngineJournal::Public(j) => Ok(j.retained_object_members()),
+            _ => Err(Error::State),
+        }
+    }
+    pub fn budget(&self) -> Result<SharedRoleBudget> {
+        self.check_current()?;
+        match &self.engine.journal {
+            EngineJournal::Public(j) => Ok(j.budget()),
+            _ => Err(Error::State),
+        }
+    }
+}
+
+enum EngineJournal {
+    Local(EncryptedJournal),
+    Public(PublicJournal),
+}
+impl EngineJournal {
+    #[cfg(test)]
+    fn append(&mut self, expected: u64, raw: &[u8]) -> Result<()> {
+        match self {
+            Self::Local(j) => j.append(expected, raw),
+            Self::Public(_) => Err(Error::ProductionDisabled),
+        }
+    }
+    fn sequence(&self) -> u64 {
+        match self {
+            Self::Local(j) => j.sequence(),
+            Self::Public(j) => j.sequence(),
+        }
+    }
+    fn check_current(&self) -> Result<()> {
+        match self {
+            Self::Local(j) => j.check_current(),
+            Self::Public(j) => j.check_current(),
+        }
+    }
+    fn export(&self, path: &Path, payload: &[u8]) -> Result<()> {
+        match self {
+            Self::Local(j) => j.export(path, payload),
+            Self::Public(_) => Err(Error::ProductionDisabled),
+        }
+    }
+    fn export_to(
+        &self,
+        path: &Path,
+        payload: &[u8],
+        recipient: &age::x25519::Recipient,
+    ) -> Result<()> {
+        match self {
+            Self::Local(j) => j.export_to(path, payload, recipient),
+            Self::Public(_) => Err(Error::ProductionDisabled),
+        }
+    }
+}
+// Preserve the existing local-only fault fixture access without a public
+// production dereference or a public journal escape hatch.
+#[cfg(test)]
+impl std::ops::Deref for EngineJournal {
+    type Target = EncryptedJournal;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Local(j) => j,
+            Self::Public(_) => panic!("public journal has no local bypass"),
+        }
+    }
+}
+#[cfg(test)]
+impl std::ops::DerefMut for EngineJournal {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Local(j) => j,
+            Self::Public(_) => panic!("public journal has no local bypass"),
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicObservationDelta {
+    swap: Hash,
+    observation: PublicObservation,
+}
+
 /// One process/writer owns the durable lease. Public status is secret-free;
 /// status itself does not scan. `reconcile` is the explicit persistent scan.
 pub struct SwapEngine {
-    journal: EncryptedJournal,
+    journal: EngineJournal,
     state: State,
     policy: LocalPolicy,
+    public_policy: Option<PublicPolicy>,
+    // Runtime authority is never reconstructed from a raw backup. A coherent
+    // older stream cannot prove the absence of hidden signing history.
+    public_eth_resume_ready: bool,
 }
 // Stable frontend boundary carries separate CAS, intent, authority and adapter
 // arguments; keep those explicit rather than folding authority into a boolean.
 #[allow(clippy::too_many_arguments)]
 impl SwapEngine {
+    /// Shipped entry points deliberately cannot activate public execution.
+    pub fn create_public(
+        _directory: &Path,
+        _keyring: &Path,
+        _policy: PublicPolicy,
+        _budget: SharedRoleBudget,
+    ) -> Result<Self> {
+        Err(Error::ProductionDisabled)
+    }
+    pub fn open_public(
+        _directory: &Path,
+        _keyring: &Path,
+        _policy: PublicPolicy,
+        _budget: SharedRoleBudget,
+    ) -> Result<Self> {
+        Err(Error::ProductionDisabled)
+    }
+    #[cfg(test)]
+    pub(crate) fn create_public_fixture(
+        directory: &Path,
+        keyring: &Path,
+        policy: PublicPolicy,
+        budget: SharedRoleBudget,
+    ) -> Result<Self> {
+        policy.validate()?;
+        let state = State {
+            schema: 2,
+            records: BTreeMap::new(),
+            intents: BTreeMap::new(),
+        };
+        let raw = encode(&state)?;
+        let journal = PublicJournal::create(
+            directory,
+            keyring,
+            public_policy::policy_digest(),
+            &raw,
+            "PUBLIC_ENGINE_CREATED",
+            Usage::default(),
+            budget,
+        )?;
+        let local = LocalPolicy {
+            cec_genesis: policy.cec_genesis,
+            cec_network: policy.cec_network,
+            cec_configuration: policy.cec_configuration,
+            native_profile: policy.native_profile,
+            external: policy.external.clone(),
+        };
+        Ok(Self {
+            journal: EngineJournal::Public(journal),
+            state,
+            policy: local,
+            public_policy: Some(policy),
+            public_eth_resume_ready: true,
+        })
+    }
+    fn restore_public_reader(
+        directory: &Path,
+        keyring: &Path,
+        policy: PublicPolicy,
+        budget: SharedRoleBudget,
+    ) -> Result<Self> {
+        policy.validate()?;
+        let mut state: Option<State> = None;
+        let journal = PublicJournal::open(
+            directory,
+            keyring,
+            public_policy::policy_digest(),
+            |record: &PublicRecord| {
+                match &record.update {
+                    crate::public_store::Update::FullSnapshot { state: raw } => {
+                        let next = decode(raw)?;
+                        validate_public_replayed_state(&next, &policy)?;
+                        if let Some(previous) = &state {
+                            validate_public_retained_history(previous, &next)?;
+                        }
+                        state = Some(next);
+                    }
+                    crate::public_store::Update::ObservationUpdate { observation } => {
+                        let delta: PublicObservationDelta =
+                            serde_json::from_slice(observation).map_err(|_| Error::Rollback)?;
+                        let s = state.as_mut().ok_or(Error::Rollback)?;
+                        let r = s.records.get_mut(&delta.swap).ok_or(Error::Rollback)?;
+                        install_public_observation(r, delta.observation)?;
+                        r.events.clear();
+                    }
+                    crate::public_store::Update::RetainedObject { .. } => {}
+                }
+                let s = state.as_ref().ok_or(Error::Rollback)?;
+                for r in s.records.values() {
+                    policy.accepts(&r.quote.terms)?;
+                }
+                Ok(hash(&encode(s)?))
+            },
+            budget,
+        )?;
+        let local = LocalPolicy {
+            cec_genesis: policy.cec_genesis,
+            cec_network: policy.cec_network,
+            cec_configuration: policy.cec_configuration,
+            native_profile: policy.native_profile,
+            external: policy.external.clone(),
+        };
+        let s = Self {
+            journal: EngineJournal::Public(journal),
+            state: state.ok_or(Error::Rollback)?,
+            policy: local,
+            public_policy: Some(policy),
+            public_eth_resume_ready: false,
+        };
+        s.validate_state()?;
+        for (swap, r) in &s.state.records {
+            s.check_public_budget_identity(*swap, r.role)?;
+        }
+        Ok(s)
+    }
+    pub fn capture_public_recovery(
+        directory: &Path,
+        keyring: &Path,
+        policy: PublicPolicy,
+        budget: SharedRoleBudget,
+    ) -> Result<PublicRecoverySnapshot> {
+        Ok(PublicRecoverySnapshot {
+            engine: Self::restore_public_reader(directory, keyring, policy, budget)?,
+        })
+    }
+    /// Validate an untrusted standalone snapshot and return the maintained
+    /// canonical codec bytes. This grants no execution authority and does not
+    /// authenticate a journal history. Recovery of existing archives must use
+    /// the full immutable stream reader rather than rewrite retained bytes.
+    pub fn canonicalize_public_recovery_state(
+        raw: &[u8],
+        policy: &PublicPolicy,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        if raw.len() > crate::store::MAX_PLAINTEXT / 2 {
+            return Err(Error::Limit);
+        }
+        policy.validate()?;
+        let state = decode(raw)?;
+        validate_public_replayed_state(&state, policy)?;
+        encode(&state)
+    }
+    /// Authenticate/replay a raw v3-restored engine without activating signing.
+    pub fn validate_public_recovery(
+        directory: &Path,
+        keyring: &Path,
+        policy: PublicPolicy,
+        budget: SharedRoleBudget,
+    ) -> Result<Hash> {
+        let reader = Self::restore_public_reader(directory, keyring, policy, budget)?;
+        let EngineJournal::Public(j) = &reader.journal else {
+            return Err(Error::State);
+        };
+        Ok(j.state_digest())
+    }
+    #[cfg(test)]
+    pub(crate) fn open_public_fixture(
+        directory: &Path,
+        keyring: &Path,
+        policy: PublicPolicy,
+        budget: SharedRoleBudget,
+    ) -> Result<Self> {
+        Self::restore_public_reader(directory, keyring, policy, budget)
+    }
+    /// A raw replay is diagnostic only. This capability requires an independently
+    /// retained latest complete head, checked against the fully replayed stream.
+    /// No shipped public execution constructor uses this test-only authority.
+    #[cfg(test)]
+    pub(crate) fn open_public_fixture_trusted_head(
+        directory: &Path,
+        keyring: &Path,
+        policy: PublicPolicy,
+        budget: SharedRoleBudget,
+        independently_retained_head: Hash,
+    ) -> Result<Self> {
+        let mut reader = Self::restore_public_reader(directory, keyring, policy, budget)?;
+        if reader.public_retained_head()? != independently_retained_head {
+            return Err(Error::Rollback);
+        }
+        reader.public_eth_resume_ready = true;
+        Ok(reader)
+    }
+    pub fn public_eth_signing_ready(&self) -> bool {
+        self.public_policy.is_some() && self.public_eth_resume_ready
+    }
+    fn public_retained_head(&self) -> Result<Hash> {
+        let EngineJournal::Public(j) = &self.journal else {
+            return Err(Error::State);
+        };
+        j.check_current()?;
+        Ok(j.head())
+    }
+    fn require_public_signing_history(
+        &self,
+        action: Action,
+        independent_public: bool,
+    ) -> Result<()> {
+        // Independent protective CEC recovery does not require ETH history.
+        if action == Action::RefundCec || action == Action::ClaimCec && independent_public {
+            return Ok(());
+        }
+        if !self.public_eth_signing_ready() {
+            return Err(Error::SigningHistory);
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_state_digest(&self) -> Result<Hash> {
+        Ok(hash(&encode(&self.state)?))
+    }
+    fn append_state(&mut self, next: &mut State) -> Result<()> {
+        self.append_state_with_class(next, None)
+    }
+    fn append_state_with_class(
+        &mut self,
+        next: &mut State,
+        public_class: Option<WriteClass>,
+    ) -> Result<()> {
+        match &mut self.journal {
+            EngineJournal::Local(j) => j.append(j.sequence(), &encode(next)?),
+            EngineJournal::Public(j) => {
+                let mut audit = Vec::new();
+                for (id, r) in &mut next.records {
+                    let old = self
+                        .state
+                        .records
+                        .get(id)
+                        .map(|r| r.events.len())
+                        .unwrap_or(0);
+                    audit.extend(r.events.iter().skip(old).cloned());
+                    r.events.clear();
+                }
+                let audit = if audit.is_empty() {
+                    "PUBLIC_STATE_TRANSITION".to_owned()
+                } else {
+                    audit.join(";")
+                };
+                let raw = encode(next)?;
+                let new_exposure_effect = next.records.iter().any(|(id, r)| {
+                    r.outbox.iter().any(|out| {
+                        !self
+                            .state
+                            .records
+                            .get(id)
+                            .is_some_and(|old| old.outbox.iter().any(|x| x.intent == out.intent))
+                            && (matches!(out.effect.action, Action::FundCec | Action::FundExternal)
+                                || out.effect.action.carries_secret()
+                                    && r.public_evidence.is_none())
+                    })
+                });
+                let exposure = new_exposure_effect
+                    || audit.contains("PUBLIC_AGREEMENT_ACCEPTED")
+                    || next.intents.iter().any(|(id, i)| {
+                        !self.state.intents.contains_key(id)
+                            && matches!(i.action, Some(Action::FundCec | Action::FundExternal))
+                    })
+                    || audit.contains("PUBLIC_EXPOSURE_INTENT")
+                        && next.records.values().any(|r| r.public_evidence.is_none());
+                j.append_full_snapshot(
+                    j.sequence(),
+                    j.state_digest(),
+                    &raw,
+                    hash(&raw),
+                    &audit,
+                    public_class.unwrap_or(if exposure {
+                        WriteClass::Routine
+                    } else {
+                        WriteClass::EssentialRecovery
+                    }),
+                )
+            }
+        }
+    }
     pub fn create(directory: &Path, keyring: &Path, policy: LocalPolicy) -> Result<Self> {
         policy.validate()?;
         let state = State {
@@ -346,9 +765,11 @@ impl SwapEngine {
         };
         let raw = encode(&state)?;
         Ok(Self {
-            journal: EncryptedJournal::create(directory, keyring, &raw)?,
+            journal: EngineJournal::Local(EncryptedJournal::create(directory, keyring, &raw)?),
             state,
             policy,
+            public_policy: None,
+            public_eth_resume_ready: false,
         })
     }
     pub fn open(directory: &Path, keyring: &Path, policy: LocalPolicy) -> Result<Self> {
@@ -356,12 +777,66 @@ impl SwapEngine {
         let (journal, raw) = EncryptedJournal::open(directory, keyring)?;
         let state = decode(&raw)?;
         let s = Self {
-            journal,
+            journal: EngineJournal::Local(journal),
             state,
             policy,
+            public_policy: None,
+            public_eth_resume_ready: false,
         };
         s.validate_state()?;
         Ok(s)
+    }
+    pub fn public_observation(&self, swap: Hash) -> Result<PublicObservation> {
+        self.journal.check_current()?;
+        self.state
+            .records
+            .get(&swap)
+            .and_then(|r| r.public_observation.clone())
+            .ok_or(Error::Unknown)
+    }
+    pub fn agreement(&self, swap: Hash) -> Result<Agreement> {
+        self.journal.check_current()?;
+        self.state
+            .records
+            .get(&swap)
+            .map(|r| r.quote.terms.clone())
+            .ok_or(Error::Unknown)
+    }
+    pub fn role(&self, swap: Hash) -> Result<Role> {
+        self.state
+            .records
+            .get(&swap)
+            .map(|r| r.role)
+            .ok_or(Error::Unknown)
+    }
+    pub fn public_projection_basis(&self, swap: Hash) -> Result<(Usage, u64, u64)> {
+        self.journal.check_current()?;
+        let basis = self
+            .state
+            .records
+            .get(&swap)
+            .and_then(|r| r.public_projection.as_ref())
+            .ok_or(Error::Unknown)?;
+        Ok((basis.baseline, basis.started, basis.horizon_end))
+    }
+    pub fn public_operations(&self, swap: Hash) -> Result<Vec<PublicOperation>> {
+        self.journal.check_current()?;
+        Ok(self
+            .state
+            .records
+            .get(&swap)
+            .ok_or(Error::Unknown)?
+            .outbox
+            .iter()
+            .map(|x| PublicOperation {
+                intent: x.intent,
+                action: x.effect.action,
+                payload_digest: x.effect.payload_digest,
+                fee: x.effect.fee,
+                signer: x.effect.signer.clone(),
+                acknowledged: x.receipt.is_some(),
+            })
+            .collect())
     }
     pub fn version(&self) -> u64 {
         self.journal.sequence()
@@ -407,8 +882,17 @@ impl SwapEngine {
         signers: Vec<SignerRef>,
         adapter: &mut impl ChainAdapter,
     ) -> Result<Hash> {
+        if self.public_policy.is_some() {
+            return self.accept_public(
+                expected, intent, quote, role, secret, salt, branches, signers, adapter,
+            );
+        }
         let swap = quote.verify()?;
-        self.policy.accepts(&quote.terms)?;
+        if let Some(policy) = &self.public_policy {
+            policy.accepts(&quote.terms)?;
+        } else {
+            self.policy.accepts(&quote.terms)?;
+        }
         branches.validate()?;
         validate_signer_refs(&signers)?;
         self.adapter_matches(&quote.terms, adapter)?;
@@ -479,6 +963,9 @@ impl SwapEngine {
                 public_evidence: None,
                 assumption_failures: Vec::new(),
                 observation: Some(observation),
+                public_observation: None,
+                public_terminal_proof: None,
+                public_projection: None,
                 outbox: Vec::new(),
                 events: vec!["AGREEMENT_ACCEPTED".into()],
                 cancelled: false,
@@ -503,13 +990,38 @@ impl SwapEngine {
             .as_ref()
             .map(|o| (o.cec.clone(), o.external.clone()))
             .unwrap_or((LegState::Unknown, LegState::Unknown));
-        let workflow = if r.cancelled {
+        let mut workflow = if r.cancelled {
             Workflow::Cancelled
-        } else if native_refund_without_external_funding(&self.state, swap, r) {
+        } else if native_refund_without_external_funding(&self.state, swap, r)
+            && (self.public_policy.is_none() || public_external_absence_proven(r))
+        {
             Workflow::CecRefundedExternalUnfunded
         } else {
             workflow(&cec, &external, r.disclosure)
         };
+        if self.public_policy.is_some()
+            && matches!(
+                workflow,
+                Workflow::Completed | Workflow::Refunded | Workflow::MixedOutcome
+            )
+        {
+            let full = r.public_terminal_proof.as_ref().is_some_and(|p| {
+                p.eth_paid && p.cec_spendable && p.scan_complete && p.account_closed
+            }) && r.public_observation.as_ref().is_some_and(|o| {
+                !o.health.endpoint_quarantined
+                    && o.eth.as_ref().is_none_or(|e| e.unresolved_obligations == 0)
+            }) && r.outbox.iter().all(|out| out.receipt.is_some());
+            if !full {
+                workflow = Workflow::Confirming;
+            }
+        }
+        if self.public_policy.is_some()
+            && r.public_observation
+                .as_ref()
+                .is_some_and(|o| o.health.endpoint_quarantined)
+        {
+            workflow = Workflow::Attention;
+        }
         let next_action = if r.cancelled {
             None
         } else if let Some(action) = withdrawal_suggestion(r) {
@@ -593,6 +1105,9 @@ impl SwapEngine {
         swap: Hash,
         adapter: &mut impl ChainAdapter,
     ) -> Result<Status> {
+        if self.public_policy.is_some() {
+            return Err(Error::ProductionDisabled);
+        }
         self.journal.check_current()?;
         let r = self.state.records.get(&swap).ok_or(Error::Unknown)?;
         if r.cancelled {
@@ -634,6 +1149,9 @@ impl SwapEngine {
         swap: Hash,
         adapter: &mut impl ChainAdapter,
     ) -> Result<Status> {
+        if self.public_policy.is_some() {
+            return self.reconcile_public(expected, swap, adapter);
+        }
         self.check_version(expected)?;
         let r = self.state.records.get(&swap).ok_or(Error::Unknown)?;
         self.adapter_matches(&r.quote.terms, adapter)?;
@@ -702,6 +1220,18 @@ impl SwapEngine {
         signers: &mut impl SignerProvider,
         replacement: Option<(Hash, u128)>,
     ) -> Result<Receipt> {
+        if self.public_policy.is_some() {
+            return self.execute_public_inner(
+                expected,
+                intent,
+                swap,
+                action,
+                signer,
+                adapter,
+                signers,
+                replacement,
+            );
+        }
         let mut request = b"CEC-SWAP-EFFECT-INTENT-v1\0".to_vec();
         request.extend(swap);
         request.push(action.tag());
@@ -1047,9 +1577,11 @@ impl SwapEngine {
         let candidate = encode(&state)?;
         let journal = EncryptedJournal::create(directory, keyring, &candidate)?;
         let engine = Self {
-            journal,
+            journal: EngineJournal::Local(journal),
             state,
             policy,
+            public_policy: None,
+            public_eth_resume_ready: false,
         };
         engine.validate_state()?;
         Ok(engine)
@@ -1070,7 +1602,11 @@ impl SwapEngine {
             if r.quote.terms.schema != self.state.schema {
                 return Err(Error::Rollback);
             }
-            self.policy.accepts(&r.quote.terms)?;
+            if let Some(policy) = &self.public_policy {
+                policy.accepts(&r.quote.terms)?;
+            } else {
+                self.policy.accepts(&r.quote.terms)?;
+            }
             r.branches.validate()?;
             validate_assumption_failures(&r.quote.terms, &r.assumption_failures)?;
             validate_signer_refs(&r.signers)?;
@@ -1090,6 +1626,1010 @@ impl SwapEngine {
             }
         }
         Ok(())
+    }
+    fn accept_public(
+        &mut self,
+        expected: u64,
+        intent: Hash,
+        quote: SignedAgreement,
+        role: Role,
+        secret: Option<Secret>,
+        salt: Secret,
+        branches: BranchArtifacts,
+        signers: Vec<SignerRef>,
+        adapter: &mut impl ChainAdapter,
+    ) -> Result<Hash> {
+        let swap = quote.verify()?;
+        self.require_public_signing_history(Action::FundCec, false)?;
+        self.public_policy
+            .as_ref()
+            .ok_or(Error::ProductionDisabled)?
+            .accepts(&quote.terms)?;
+        branches.validate()?;
+        validate_signer_refs(&signers)?;
+        self.adapter_matches(&quote.terms, adapter)?;
+        let EngineJournal::Public(j) = &self.journal else {
+            return Err(Error::State);
+        };
+        let address: [u8; 20] = match role {
+            Role::CecContributor => quote.terms.external_claim_destination.as_slice(),
+            Role::ExternalContributor => quote.terms.external_refund_destination.as_slice(),
+        }
+        .try_into()
+        .map_err(|_| Error::Terms)?;
+        let budget = j.budget();
+        budget.check_identity(public_policy::CHAIN_ID, address, swap)?;
+        adapter.refresh_public_exposure_census(&quote.terms, &budget)?;
+        self.require_public_exposure_capacity()?;
+        if (role == Role::CecContributor
+            && secret.as_ref().map(Secret::hashlock) != Some(quote.terms.hashlock))
+            || (role == Role::ExternalContributor && secret.is_some())
+        {
+            return Err(Error::Terms);
+        }
+        let commitment = quote.terms.private_commitment(&salt)?;
+        let mut request = b"CEC-ETH-PUBLIC-ACCEPT-INTENT-v1\0".to_vec();
+        request.extend(swap);
+        request.push(role as u8);
+        request.extend(commitment);
+        request.extend(hash(&branches.lock));
+        for h in branches.hashes() {
+            request.extend(h);
+        }
+        for signer in &signers {
+            signer_bytes(&mut request, signer);
+        }
+        let digest = hash(&request);
+        if self.check_intent(intent, digest)?.is_some() {
+            return Ok(swap);
+        }
+        self.check_version(expected)?;
+        if !self.state.records.is_empty() || self.state.intents.len() >= MAX_INTENTS {
+            return Err(Error::Limit);
+        }
+        adapter.validate_artifacts(&quote.terms, &branches.claim, &branches.refund)?;
+        adapter.validate_lock(&quote.terms, &branches.lock)?;
+        let o = adapter.observe_public(&quote.terms)?;
+        o.validate(&quote.terms)?;
+        // Admission is bilateral regardless of the role opening its journal.
+        public_policy::authorize(
+            self.public_policy
+                .as_ref()
+                .ok_or(Error::ProductionDisabled)?,
+            &quote.terms,
+            Role::CecContributor,
+            Action::FundCec,
+            &o,
+            false,
+        )?;
+        if o.public_disclosure.is_some() {
+            return Err(Error::State);
+        }
+        let mut r = Record {
+            quote,
+            role,
+            secret,
+            salt,
+            private_commitment: commitment,
+            branches,
+            signers,
+            disclosure: DisclosureState::Private,
+            public_evidence: None,
+            assumption_failures: vec![],
+            observation: None,
+            public_observation: None,
+            public_terminal_proof: None,
+            public_projection: None,
+            outbox: vec![],
+            events: vec!["PUBLIC_AGREEMENT_ACCEPTED".into()],
+            cancelled: false,
+        };
+        let EngineJournal::Public(j) = &self.journal else {
+            return Err(Error::State);
+        };
+        r.public_projection = Some(PublicProjection {
+            baseline: j.budget().usage()?,
+            started: o.safety_now()?,
+            horizon_end: r
+                .quote
+                .terms
+                .cec_expiry
+                .checked_add(86400)
+                .ok_or(Error::Deadline)?,
+        });
+        install_public_observation(&mut r, o)?;
+        let mut next = self.state.clone();
+        next.records.insert(swap, r);
+        next.intents.insert(
+            intent,
+            Intent {
+                digest,
+                swap,
+                action: None,
+            },
+        );
+        self.commit(next)?;
+        Ok(swap)
+    }
+    /// Commit independently fetched bytes before asking another chain observer.
+    fn persist_public_disclosure(
+        &mut self,
+        swap: Hash,
+        adapter: &mut impl ChainAdapter,
+    ) -> Result<()> {
+        let r = self.state.records.get(&swap).ok_or(Error::Unknown)?;
+        if let Some(p) = adapter.collect_public_disclosure(&r.quote.terms)? {
+            public_policy::validate_public_disclosure(&r.quote.terms, &p)?;
+            if r.public_evidence == Some(p.evidence_digest) {
+                return Ok(());
+            }
+            let mut next = self.state.clone();
+            let r = next.records.get_mut(&swap).ok_or(Error::Unknown)?;
+            r.secret = Some(p.secret.clone());
+            r.disclosure = DisclosureState::ObservedPublic;
+            r.public_evidence = Some(p.evidence_digest);
+            if let Some(o) = &mut r.public_observation {
+                o.public_disclosure = Some(p);
+            }
+            r.events
+                .push("INDEPENDENT_PUBLIC_DISCLOSURE_DURABLE".into());
+            self.commit(next)?;
+        }
+        Ok(())
+    }
+    fn reconcile_public(
+        &mut self,
+        expected: u64,
+        swap: Hash,
+        adapter: &mut impl ChainAdapter,
+    ) -> Result<Status> {
+        self.check_version(expected)?;
+        let r = self.state.records.get(&swap).ok_or(Error::Unknown)?;
+        self.adapter_matches(&r.quote.terms, adapter)?;
+        self.persist_public_disclosure(swap, adapter)?;
+        let o = adapter.observe_public(&self.state.records[&swap].quote.terms)?;
+        self.refresh_public_projection(swap, o.safety_now()?)?;
+        let mut next = self.state.clone();
+        install_public_observation(
+            next.records.get_mut(&swap).ok_or(Error::Unknown)?,
+            o.clone(),
+        )?;
+        let r = next.records.get_mut(&swap).ok_or(Error::Unknown)?;
+        let mut reconciled_effect = false;
+        for out in &mut r.outbox {
+            if out.receipt.is_none() {
+                if let Some(receipt) = adapter.confirmed_public_effect(
+                    &r.quote.terms,
+                    &out.effect,
+                    r.public_observation.as_ref().ok_or(Error::Stale)?,
+                )? {
+                    if receipt.payload_digest != out.effect.payload_digest
+                        || receipt.locator.is_empty()
+                        || receipt.locator.len() > 512
+                    {
+                        return Err(Error::Adapter);
+                    }
+                    out.receipt = Some(receipt);
+                    reconciled_effect = true;
+                }
+            }
+        }
+        if reconciled_effect {
+            self.commit(next)?;
+        } else {
+            self.commit_public_refresh(
+                next,
+                swap,
+                WriteClass::Routine,
+                "PUBLIC_OBSERVATION_UPDATE",
+            )?;
+        }
+        self.status(swap)
+    }
+    /// A changing observation or identical ACK does not create a new financial
+    /// snapshot. Only actual monetary/disclosure/terminal-proof transitions do.
+    fn commit_public_refresh(
+        &mut self,
+        mut next: State,
+        swap: Hash,
+        class: WriteClass,
+        audit: &str,
+    ) -> Result<()> {
+        let before = self
+            .state
+            .records
+            .get(&swap)
+            .and_then(|r| r.observation.as_ref());
+        let after = next.records.get(&swap).and_then(|r| r.observation.as_ref());
+        let monetary = match (before, after) {
+            (Some(b), Some(a)) => b.cec != a.cec || b.external != a.external,
+            _ => true,
+        };
+        let previous_record = self.state.records.get(&swap).ok_or(Error::Unknown)?;
+        let next_record = next.records.get(&swap).ok_or(Error::Unknown)?;
+        let essential_change = previous_record.public_evidence != next_record.public_evidence
+            || previous_record.disclosure != next_record.disclosure
+            || previous_record.public_terminal_proof != next_record.public_terminal_proof
+            || next_record
+                .public_observation
+                .as_ref()
+                .is_some_and(|o| o.health.endpoint_quarantined)
+                && !previous_record
+                    .public_observation
+                    .as_ref()
+                    .is_some_and(|o| o.health.endpoint_quarantined);
+        if monetary || essential_change {
+            self.commit(next)?;
+            return Ok(());
+        }
+        let delta = PublicObservationDelta {
+            swap,
+            observation: next
+                .records
+                .get(&swap)
+                .and_then(|r| r.public_observation.clone())
+                .ok_or(Error::Stale)?,
+        };
+        let bytes = Zeroizing::new(serde_json::to_vec(&delta).map_err(|_| Error::Limit)?);
+        for r in next.records.values_mut() {
+            r.events.clear();
+        }
+        let digest = hash(&encode(&next)?);
+        let EngineJournal::Public(j) = &mut self.journal else {
+            return Err(Error::State);
+        };
+        let append =
+            j.append_observation(j.sequence(), j.state_digest(), &bytes, digest, audit, class);
+        match append {
+            Ok(()) => {}
+            Err(Error::Limit) if class == WriteClass::Routine => {
+                // Coalesce this uncommitted health poll. It consumes no audit
+                // or reserved observation slots and cannot admit new exposure.
+                // A recovery execution reobserves and commits its exact required
+                // evidence with the essential intent before any signing/action.
+                let r = next.records.get_mut(&swap).ok_or(Error::Unknown)?;
+                if let Some(o) = &mut r.public_observation {
+                    o.health.exposure_capacity = false;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        self.state = next;
+        Ok(())
+    }
+    fn public_permit<'a>(
+        &self,
+        r: &'a Record,
+        intent: Hash,
+        action: Action,
+    ) -> Result<PublicPermit<'a>> {
+        let swap = r.quote.terms.digest()?;
+        self.require_public_signing_history(action, r.public_evidence.is_some())?;
+        self.refresh_public_projection(
+            swap,
+            r.public_observation
+                .as_ref()
+                .ok_or(Error::Stale)?
+                .safety_now()?,
+        )?;
+        let retained = self.state.intents.get(&intent).ok_or(Error::Intent)?;
+        if retained.swap != swap || retained.action != Some(action) {
+            return Err(Error::Intent);
+        }
+        if matches!(action, Action::FundCec | Action::FundExternal)
+            && r.disclosure != DisclosureState::Private
+        {
+            return Err(Error::State);
+        }
+        if matches!(action, Action::FundCec | Action::FundExternal)
+            || action.carries_secret() && r.public_evidence.is_none()
+        {
+            self.require_public_exposure_capacity()?;
+        }
+        let authorization = public_policy::authorize(
+            self.public_policy
+                .as_ref()
+                .ok_or(Error::ProductionDisabled)?,
+            &r.quote.terms,
+            r.role,
+            action,
+            &public_execution_observation(r, action)?,
+            r.public_evidence.is_some(),
+        )?;
+        #[cfg(test)]
+        let test_now = authorization.safety_now;
+        Ok(PublicPermit {
+            authorization,
+            policy: public_policy::policy_digest(),
+            agreement: swap,
+            action,
+            destination: public_contract(&r.quote.terms)?,
+            intent,
+            journal_sequence: self.version(),
+            agreement_terms: &r.quote.terms,
+            budget: match &self.journal {
+                EngineJournal::Public(j) => j.budget(),
+                _ => return Err(Error::State),
+            },
+            projection: {
+                let p = r.public_projection.as_ref().ok_or(Error::Rollback)?;
+                (p.baseline, p.started, p.horizon_end)
+            },
+            secret: if action.carries_secret() {
+                Some(r.secret.as_ref().ok_or(Error::State)?)
+            } else {
+                None
+            },
+            value: if action == Action::FundExternal {
+                r.quote.terms.external_gross
+            } else {
+                0
+            },
+            issued: std::time::Instant::now(),
+            #[cfg(test)]
+            test_clock: Some(test_now),
+        })
+    }
+    fn execute_public_inner(
+        &mut self,
+        expected: u64,
+        intent: Hash,
+        swap: Hash,
+        action: Action,
+        signer: &SignerRef,
+        adapter: &mut impl ChainAdapter,
+        signers: &mut impl SignerProvider,
+        replacement: Option<(Hash, u128)>,
+    ) -> Result<Receipt> {
+        let mut request = b"CEC-ETH-PUBLIC-EFFECT-INTENT-v1\0".to_vec();
+        request.extend(swap);
+        request.push(action.tag());
+        if let Action::WithdrawExternal { destination } = action {
+            request.extend(destination);
+        }
+        signer_bytes(&mut request, signer);
+        if let Some((previous, fee)) = replacement {
+            request.extend(previous);
+            request.extend(fee.to_be_bytes());
+        }
+        let digest = hash(&request);
+        let retry = self.check_intent(intent, digest)?.is_some();
+        if !retry {
+            self.check_version(expected)?;
+        } else {
+            self.journal.check_current()?;
+        }
+        let r = self.state.records.get(&swap).ok_or(Error::Unknown)?;
+        self.require_public_signing_history(action, r.public_evidence.is_some())?;
+        self.adapter_matches(&r.quote.terms, adapter)?;
+        if !r.signers.contains(signer) || r.cancelled {
+            return Err(Error::Signer);
+        }
+        let scheme = match action {
+            Action::FundCec | Action::ClaimCec | Action::RefundCec => SignerScheme::CecNative,
+            _ => SignerScheme::EvmTransaction,
+        };
+        if signer.scheme != scheme {
+            return Err(Error::Signer);
+        }
+
+        if let Some((previous, _)) = replacement {
+            if !retry
+                && r.outbox
+                    .iter()
+                    .rev()
+                    .find(|x| x.effect.action == action)
+                    .map(|x| x.effect.payload_digest)
+                    != Some(previous)
+            {
+                return Err(Error::Intent);
+            }
+        }
+        self.persist_public_disclosure(swap, adapter)?;
+        let o = adapter.observe_public(&self.state.records[&swap].quote.terms)?;
+        self.refresh_public_projection(swap, o.safety_now()?)?;
+        let mut next = self.state.clone();
+        let r = next.records.get_mut(&swap).ok_or(Error::Unknown)?;
+        install_public_observation(r, o)?;
+        if !retry && replacement.is_none() {
+            let attempts = r
+                .outbox
+                .iter()
+                .filter(|x| x.effect.action == action && x.effect.replacement_of.is_none())
+                .count();
+            if attempts > 0 {
+                if attempts >= 2 {
+                    return Err(Error::Limit);
+                }
+                let current = r
+                    .outbox
+                    .iter()
+                    .rev()
+                    .find(|x| x.effect.action == action)
+                    .ok_or(Error::Intent)?;
+                if !adapter.canonically_failed_public_effect(
+                    &r.quote.terms,
+                    &current.effect,
+                    r.public_observation.as_ref().ok_or(Error::Stale)?,
+                )? {
+                    return Err(Error::Intent);
+                }
+            }
+        }
+        // An ACK is never confirmation. Only the adapter's exact finalized/native
+        // result proof can close a retained operation without another body write.
+        if let Some(out) = r.outbox.iter_mut().find(|x| x.intent == intent) {
+            if let Some(receipt) = adapter.confirmed_public_effect(
+                &r.quote.terms,
+                &out.effect,
+                r.public_observation.as_ref().ok_or(Error::Stale)?,
+            )? {
+                if receipt.payload_digest != out.effect.payload_digest
+                    || receipt.locator.is_empty()
+                    || receipt.locator.len() > 512
+                {
+                    return Err(Error::Adapter);
+                }
+                out.receipt = Some(receipt.clone());
+                self.commit(next)?;
+                return Ok(receipt);
+            }
+        }
+        if matches!(action, Action::FundCec | Action::FundExternal)
+            && r.disclosure != DisclosureState::Private
+        {
+            return Err(Error::State);
+        }
+        if matches!(action, Action::FundCec | Action::FundExternal)
+            || action.carries_secret() && r.public_evidence.is_none()
+        {
+            self.require_public_exposure_capacity()?;
+        }
+        let cap = signers.capabilities(signer)?;
+        let fee = fee_for(&r.quote.terms, action);
+        let successor = if matches!(action, Action::ClaimExternal | Action::RefundExternal) {
+            r.quote.terms.fees.external_withdrawal_max
+        } else {
+            0
+        };
+        let required = fee
+            .checked_add(successor)
+            .and_then(|x| {
+                x.checked_add(if scheme == SignerScheme::EvmTransaction {
+                    public_policy::EXTRA_RESERVE
+                } else {
+                    0
+                })
+            })
+            .ok_or(Error::Fee)?;
+        if cap.reference != *signer || !cap.supports(action) {
+            return Err(Error::Signer);
+        }
+        if cap.max_fee < fee || cap.available_fee_reserve < required {
+            return Err(Error::Fee);
+        }
+        public_policy::authorize(
+            self.public_policy
+                .as_ref()
+                .ok_or(Error::ProductionDisabled)?,
+            &r.quote.terms,
+            r.role,
+            action,
+            &public_execution_observation(r, action)?,
+            r.public_evidence.is_some(),
+        )?;
+        if !retry {
+            if next.intents.len() >= MAX_INTENTS {
+                return Err(Error::Limit);
+            }
+            next.intents.insert(
+                intent,
+                Intent {
+                    digest,
+                    swap,
+                    action: Some(action),
+                },
+            );
+        }
+        let r = next.records.get_mut(&swap).ok_or(Error::Unknown)?;
+        if action.carries_secret() && r.disclosure == DisclosureState::Private {
+            r.disclosure = DisclosureState::PossibleExposure;
+        }
+        r.events.push(
+            if action.carries_secret() {
+                "PUBLIC_EXPOSURE_INTENT"
+            } else {
+                "PUBLIC_EFFECT_INTENT"
+            }
+            .into(),
+        );
+        if retry {
+            let private_exposure = matches!(action, Action::FundCec | Action::FundExternal)
+                || action.carries_secret() && r.public_evidence.is_none();
+            let requires_financial_stage = private_exposure
+                || !r
+                    .outbox
+                    .iter()
+                    .any(|out| out.intent == intent && out.receipt.is_some());
+            let protected_known_ack = r
+                .outbox
+                .iter()
+                .any(|out| out.intent == intent && out.receipt.is_some())
+                && adapter.public_submission_audit(action)
+                    == PublicSubmissionAudit::ProtectedAdapterJournal;
+            let class = if protected_known_ack
+                || matches!(action, Action::FundCec | Action::FundExternal)
+                || action.carries_secret() && r.public_evidence.is_none()
+            {
+                WriteClass::Routine
+            } else {
+                WriteClass::EssentialRecovery
+            };
+            let audit = format!(
+                "PUBLIC_RETAINED_EFFECT_RETRY:{}:{}",
+                action.tag(),
+                hex::encode(intent)
+            );
+            if requires_financial_stage {
+                // A finite command-stage attempt is not a periodic health sample.
+                // Its immutable full snapshot counts against the fixed financial
+                // partition; private exposure never spends the recovery reserve.
+                self.commit_public_financial(next, class)?;
+            } else {
+                self.commit_public_refresh(next, swap, class, &audit)?;
+            }
+        } else {
+            self.commit(next)?;
+        }
+        if !self.state.records[&swap]
+            .outbox
+            .iter()
+            .any(|x| x.intent == intent)
+        {
+            self.persist_public_disclosure(swap, adapter)?;
+            let fresh = adapter.observe_public(&self.state.records[&swap].quote.terms)?;
+            let mut current = self.state.records[&swap].clone();
+            install_public_observation(&mut current, fresh)?;
+            let permit = self.public_permit(&current, intent, action)?;
+            permit.check()?;
+            let effect = if let Some((previous, fee)) = replacement {
+                let old = current
+                    .outbox
+                    .iter()
+                    .find(|x| x.effect.payload_digest == previous)
+                    .ok_or(Error::Unknown)?;
+                let effect = adapter.prepare_replacement_with_public_permit(
+                    &current.quote.terms,
+                    &old.effect,
+                    fee,
+                    intent,
+                    signer,
+                    &permit,
+                )?;
+                if effect.replacement_of != Some(previous)
+                    || effect.fee != fee
+                    || effect.payload_digest == previous
+                {
+                    return Err(Error::Adapter);
+                }
+                effect
+            } else {
+                adapter.prepare_with_public_permit(
+                    &current.quote.terms,
+                    action,
+                    intent,
+                    signer,
+                    &permit,
+                )?
+            };
+            validate_effect(&current.quote.terms, action, signer, &effect)?;
+            adapter.validate_effect(&current.quote.terms, &effect)?;
+            let mut next = self.state.clone();
+            let r = next.records.get_mut(&swap).ok_or(Error::Unknown)?;
+            if r.outbox.len() >= 128 {
+                return Err(Error::Limit);
+            }
+            r.outbox.push(Outbox {
+                intent,
+                effect,
+                receipt: None,
+            });
+            r.events.push("PUBLIC_EXACT_OUTBOX_DURABLE".into());
+            self.commit(next)?;
+        }
+        self.persist_public_disclosure(swap, adapter)?;
+        let fresh = adapter.observe_public(&self.state.records[&swap].quote.terms)?;
+        let mut current = self.state.records[&swap].clone();
+        install_public_observation(&mut current, fresh)?;
+        let permit = self.public_permit(&current, intent, action)?;
+        permit.check()?;
+        let out = current
+            .outbox
+            .iter()
+            .find(|x| x.intent == intent)
+            .ok_or(Error::Intent)?;
+        adapter.validate_effect(&current.quote.terms, &out.effect)?;
+        let receipt = adapter.submit_with_public_permit(&out.effect, &permit)?;
+        if receipt.payload_digest != out.effect.payload_digest
+            || receipt.locator.is_empty()
+            || receipt.locator.len() > 512
+        {
+            return Err(Error::Adapter);
+        }
+        let identical_ack = out.receipt.as_ref().is_some_and(|old| {
+            old.payload_digest == receipt.payload_digest && old.locator == receipt.locator
+        });
+        let protected_known_ack = identical_ack
+            && adapter.public_submission_audit(action)
+                == PublicSubmissionAudit::ProtectedAdapterJournal;
+        let class = if protected_known_ack
+            || matches!(action, Action::FundCec | Action::FundExternal)
+            || action.carries_secret() && current.public_evidence.is_none()
+        {
+            WriteClass::Routine
+        } else {
+            WriteClass::EssentialRecovery
+        };
+        let mut next = self.state.clone();
+        let r = next.records.get_mut(&swap).ok_or(Error::Unknown)?;
+        r.public_observation = current.public_observation;
+        r.observation = current.observation;
+        r.public_terminal_proof = current.public_terminal_proof;
+        r.outbox
+            .iter_mut()
+            .find(|x| x.intent == intent)
+            .ok_or(Error::Intent)?
+            .receipt = Some(receipt.clone());
+        r.events.push("PUBLIC_SUBMISSION_ACK_UNCONFIRMED".into());
+        if identical_ack
+            && !(matches!(action, Action::FundCec | Action::FundExternal)
+                || action.carries_secret() && self.state.records[&swap].public_evidence.is_none())
+        {
+            let audit = format!(
+                "PUBLIC_IDENTICAL_ACK_RETAINED:{}:{}",
+                action.tag(),
+                hex::encode(intent)
+            );
+            self.commit_public_refresh(next, swap, class, &audit)?;
+        } else {
+            self.commit_public_financial(next, class)?;
+        }
+        Ok(receipt)
+    }
+    /// Exact retained-nonce remedy. Never allocates a new asset intent or nonce.
+    pub fn retire_public_nonce(
+        &mut self,
+        expected: u64,
+        retirement_intent: Hash,
+        swap: Hash,
+        original_intent: Hash,
+        adapter: &mut impl ChainAdapter,
+    ) -> Result<Receipt> {
+        self.retire_public_nonce_inner(
+            expected,
+            retirement_intent,
+            swap,
+            original_intent,
+            None,
+            adapter,
+        )
+    }
+    /// Fee-only retirement keeps the exact original signed-plan lineage.
+    pub fn replace_retired_public_nonce(
+        &mut self,
+        expected: u64,
+        retirement_intent: Hash,
+        swap: Hash,
+        original_intent: Hash,
+        new_fee: u128,
+        adapter: &mut impl ChainAdapter,
+    ) -> Result<Receipt> {
+        self.retire_public_nonce_inner(
+            expected,
+            retirement_intent,
+            swap,
+            original_intent,
+            Some(new_fee),
+            adapter,
+        )
+    }
+    fn retire_public_nonce_inner(
+        &mut self,
+        expected: u64,
+        retirement_intent: Hash,
+        swap: Hash,
+        original_intent: Hash,
+        new_fee: Option<u128>,
+        adapter: &mut impl ChainAdapter,
+    ) -> Result<Receipt> {
+        if self.public_policy.is_none() {
+            return Err(Error::ProductionDisabled);
+        }
+        if !self.public_eth_signing_ready() {
+            return Err(Error::SigningHistory);
+        }
+        let original = self
+            .state
+            .intents
+            .get(&original_intent)
+            .ok_or(Error::Unknown)?;
+        if original.swap != swap {
+            return Err(Error::Intent);
+        }
+        let action = original.action.ok_or(Error::Intent)?;
+        let r = self.state.records.get(&swap).ok_or(Error::Unknown)?;
+        let existing = r.outbox.iter().find(|x| x.intent == original_intent);
+        let nonce = if let Some(out) = existing {
+            adapter.retained_public_nonce(&out.effect)?
+        } else {
+            adapter.retained_public_intent_nonce(&r.quote.terms, original_intent)?
+        };
+        let mut request = b"CEC-ETH-PUBLIC-NONCE-RETIREMENT-v1\0".to_vec();
+        request.extend(swap);
+        request.extend(original_intent);
+        request.extend(nonce.to_be_bytes());
+        if let Some(fee) = new_fee {
+            request.extend(fee.to_be_bytes());
+        }
+        let digest = hash(&request);
+        let retry = self.check_intent(retirement_intent, digest)?.is_some();
+        if !retry {
+            self.check_version(expected)?;
+        }
+        self.persist_public_disclosure(swap, adapter)?;
+        let r = &self.state.records[&swap];
+        let fresh = adapter.observe_public(&r.quote.terms)?;
+        let mut next = self.state.clone();
+        let r = next.records.get_mut(&swap).ok_or(Error::Unknown)?;
+        install_public_observation(r, fresh)?;
+        public_policy::authorize_nonce_retirement(
+            self.public_policy
+                .as_ref()
+                .ok_or(Error::ProductionDisabled)?,
+            &r.quote.terms,
+            r.role,
+            action,
+            r.public_observation.as_ref().ok_or(Error::Stale)?,
+            r.public_evidence.is_some(),
+            nonce,
+        )?;
+        if !retry {
+            if next.intents.len() >= MAX_INTENTS {
+                return Err(Error::Limit);
+            }
+            next.intents.insert(
+                retirement_intent,
+                Intent {
+                    digest,
+                    swap,
+                    action: Some(action),
+                },
+            );
+        }
+        next.records
+            .get_mut(&swap)
+            .ok_or(Error::Unknown)?
+            .events
+            .push("EXACT_NONCE_RETIREMENT_INTENT_DURABLE".into());
+        self.commit(next)?;
+        let use_intent = if new_fee.is_some() {
+            retirement_intent
+        } else {
+            original_intent
+        };
+        let needs_effect = !self.state.records[&swap]
+            .outbox
+            .iter()
+            .any(|x| x.intent == use_intent);
+        if needs_effect {
+            let r = &self.state.records[&swap];
+            let fresh = adapter.observe_public(&r.quote.terms)?;
+            let mut current = r.clone();
+            install_public_observation(&mut current, fresh)?;
+            let permit = self.nonce_retirement_permit(&current, use_intent, action, nonce)?;
+            permit.check()?;
+            let effect = if let Some(fee) = new_fee {
+                let old = current
+                    .outbox
+                    .iter()
+                    .filter(|x| x.effect.action == action)
+                    .last()
+                    .ok_or(Error::Unknown)?;
+                if fee <= old.effect.fee || fee > fee_for(&current.quote.terms, action) {
+                    return Err(Error::Fee);
+                }
+                let effect = adapter.prepare_replacement_with_public_permit(
+                    &current.quote.terms,
+                    &old.effect,
+                    fee,
+                    retirement_intent,
+                    &old.effect.signer,
+                    &permit,
+                )?;
+                if effect.replacement_of != Some(old.effect.payload_digest) || effect.fee != fee {
+                    return Err(Error::Adapter);
+                }
+                effect
+            } else {
+                let signer = current
+                    .signers
+                    .iter()
+                    .find(|s| s.scheme == SignerScheme::EvmTransaction)
+                    .ok_or(Error::Signer)?;
+                adapter.prepare_retained_public_intent(
+                    &current.quote.terms,
+                    original_intent,
+                    signer,
+                    &permit,
+                )?
+            };
+            validate_effect(&current.quote.terms, action, &effect.signer, &effect)?;
+            adapter.validate_effect(&current.quote.terms, &effect)?;
+            if adapter.retained_public_nonce(&effect)? != nonce {
+                return Err(Error::NonceConflict);
+            }
+            let mut next = self.state.clone();
+            let r = next.records.get_mut(&swap).ok_or(Error::Unknown)?;
+            if r.outbox.len() >= 128 {
+                return Err(Error::Limit);
+            }
+            r.outbox.push(Outbox {
+                intent: use_intent,
+                effect,
+                receipt: None,
+            });
+            r.events
+                .push("NONCE_RETIREMENT_EXACT_OUTBOX_DURABLE".into());
+            self.commit(next)?;
+        }
+        let r = &self.state.records[&swap];
+        let fresh = adapter.observe_public(&r.quote.terms)?;
+        let mut current = r.clone();
+        install_public_observation(&mut current, fresh)?;
+        let permit = self.nonce_retirement_permit(&current, use_intent, action, nonce)?;
+        let out = current
+            .outbox
+            .iter()
+            .find(|x| x.intent == use_intent)
+            .ok_or(Error::Unknown)?;
+        if adapter.retained_public_nonce(&out.effect)? != nonce {
+            return Err(Error::NonceConflict);
+        }
+        adapter.validate_effect(&current.quote.terms, &out.effect)?;
+        permit.check()?;
+        let receipt = adapter.submit_with_public_permit(&out.effect, &permit)?;
+        if receipt.payload_digest != out.effect.payload_digest
+            || receipt.locator.is_empty()
+            || receipt.locator.len() > 512
+        {
+            return Err(Error::Adapter);
+        }
+        let mut next = self.state.clone();
+        let r = next.records.get_mut(&swap).ok_or(Error::Unknown)?;
+        r.events
+            .push("NONCE_RETIREMENT_ACK_NOT_CONSUMPTION_PROOF".into());
+        self.commit(next)?;
+        Ok(receipt)
+    }
+    fn nonce_retirement_permit<'a>(
+        &self,
+        r: &'a Record,
+        intent: Hash,
+        action: Action,
+        nonce: u64,
+    ) -> Result<PublicPermit<'a>> {
+        let agreement = r.quote.terms.digest()?;
+        if !self.public_eth_signing_ready() {
+            return Err(Error::SigningHistory);
+        }
+        let retained = self.state.intents.get(&intent).ok_or(Error::Intent)?;
+        if retained.swap != agreement || retained.action != Some(action) {
+            return Err(Error::Intent);
+        }
+        let authorization = public_policy::authorize_nonce_retirement(
+            self.public_policy
+                .as_ref()
+                .ok_or(Error::ProductionDisabled)?,
+            &r.quote.terms,
+            r.role,
+            action,
+            r.public_observation.as_ref().ok_or(Error::Stale)?,
+            r.public_evidence.is_some(),
+            nonce,
+        )?;
+        #[cfg(test)]
+        let test_now = authorization.safety_now;
+        Ok(PublicPermit {
+            authorization,
+            policy: public_policy::policy_digest(),
+            agreement,
+            action,
+            destination: public_contract(&r.quote.terms)?,
+            intent,
+            journal_sequence: self.version(),
+            agreement_terms: &r.quote.terms,
+            budget: match &self.journal {
+                EngineJournal::Public(j) => j.budget(),
+                _ => return Err(Error::State),
+            },
+            projection: {
+                let p = r.public_projection.as_ref().ok_or(Error::Rollback)?;
+                (p.baseline, p.started, p.horizon_end)
+            },
+            secret: if action.carries_secret() {
+                Some(r.secret.as_ref().ok_or(Error::State)?)
+            } else {
+                None
+            },
+            value: if action == Action::FundExternal {
+                r.quote.terms.external_gross
+            } else {
+                0
+            },
+            issued: std::time::Instant::now(),
+            #[cfg(test)]
+            test_clock: Some(test_now),
+        })
+    }
+    fn commit_public_financial(&mut self, mut next: State, class: WriteClass) -> Result<()> {
+        if !matches!(self.journal, EngineJournal::Public(_)) {
+            return Err(Error::ProductionDisabled);
+        }
+        if next
+            .records
+            .values()
+            .any(|r| r.events.len() > MAX_INTENTS * 8)
+        {
+            return Err(Error::Limit);
+        }
+        self.append_state_with_class(&mut next, Some(class))?;
+        self.state = next;
+        Ok(())
+    }
+    fn require_public_exposure_capacity(&self) -> Result<()> {
+        let EngineJournal::Public(j) = &self.journal else {
+            return Err(Error::State);
+        };
+        let budget = j.budget();
+        if !budget.exposure_capacity()? {
+            return Err(Error::Limit);
+        }
+        Ok(())
+    }
+    fn refresh_public_projection(&self, swap: Hash, now: u64) -> Result<()> {
+        let r = self.state.records.get(&swap).ok_or(Error::Unknown)?;
+        let projection = r.public_projection.as_ref().ok_or(Error::Rollback)?;
+        let elapsed = now.checked_sub(projection.started).ok_or(Error::Rollback)?;
+        if elapsed == 0 {
+            return Ok(());
+        }
+        let remaining = projection.horizon_end.saturating_sub(now);
+        let EngineJournal::Public(j) = &self.journal else {
+            return Err(Error::State);
+        };
+        let budget = j.budget();
+        if budget.usage()?.watermark()? == crate::public_store::Watermark::RecoveryOnly {
+            // Actual counters are monotonic and already permanently close new
+            // exposure. Uncommitted routine polls must not debit the reserve
+            // merely to restate a forecast; protective actions still debit their
+            // required actual intent/outbox/evidence and native census strictly.
+            return Ok(());
+        }
+        budget.update_measured_projection(projection.baseline, elapsed, remaining)
+    }
+    fn check_public_budget_identity(&self, swap: Hash, role: Role) -> Result<()> {
+        let r = self.state.records.get(&swap).ok_or(Error::Unknown)?;
+        let address: [u8; 20] = match role {
+            Role::CecContributor => r.quote.terms.external_claim_destination.as_slice(),
+            Role::ExternalContributor => r.quote.terms.external_refund_destination.as_slice(),
+        }
+        .try_into()
+        .map_err(|_| Error::Terms)?;
+        let EngineJournal::Public(j) = &self.journal else {
+            return Err(Error::State);
+        };
+        j.budget()
+            .check_identity(public_policy::CHAIN_ID, address, swap)
     }
     fn adapter_matches(&self, a: &Agreement, adapter: &impl ChainAdapter) -> Result<()> {
         if adapter.external_network() != a.external || adapter.version() != a.adapter_version {
@@ -1130,6 +2670,7 @@ impl SwapEngine {
             common_anchor: o.common_now_latest.max(safety_upper(&r.quote.terms)?),
             issued: std::time::Instant::now(),
             clock_uncertainty: r.quote.terms.deadlines.clock_uncertainty,
+            public_native_storage: None,
         })
     }
     fn funding_permit(
@@ -1172,6 +2713,7 @@ impl SwapEngine {
             common_anchor: o.common_now_latest.max(safety_upper(a)?),
             issued: std::time::Instant::now(),
             clock_uncertainty: p.clock_uncertainty,
+            public_native_storage: None,
         })
     }
     fn check_version(&self, expected: u64) -> Result<()> {
@@ -1191,7 +2733,7 @@ impl SwapEngine {
         }
         Ok(None)
     }
-    fn commit(&mut self, next: State) -> Result<()> {
+    fn commit(&mut self, mut next: State) -> Result<()> {
         for r in next.records.values() {
             if r.events.len() > MAX_INTENTS * 8 {
                 return Err(Error::Limit);
@@ -1234,7 +2776,7 @@ impl SwapEngine {
                 crate::local_fault::checkpoint("completion-before", None)?;
             }
         }
-        self.journal.append(self.version(), &encode(&next)?)?;
+        self.append_state(&mut next)?;
         self.state = next;
         #[cfg(feature = "local-fault-tests")]
         {
@@ -1504,6 +3046,227 @@ fn validate_assumption_failures(
     }
     Ok(())
 }
+fn validate_public_replayed_state(s: &State, policy: &PublicPolicy) -> Result<()> {
+    if s.schema != 2 || s.records.len() > 1 || s.intents.len() > MAX_INTENTS {
+        return Err(Error::Limit);
+    }
+    for (id, r) in &s.records {
+        policy.accepts(&r.quote.terms)?;
+        if r.quote.verify()? != *id
+            || r.private_commitment != r.quote.terms.private_commitment(&r.salt)?
+        {
+            return Err(Error::Rollback);
+        }
+        r.branches.validate()?;
+        validate_signer_refs(&r.signers)?;
+        if !r.events.is_empty() || r.outbox.len() > 128 {
+            return Err(Error::Limit);
+        }
+        if r.secret
+            .as_ref()
+            .is_some_and(|secret| secret.hashlock() != r.quote.terms.hashlock)
+            || r.role == Role::CecContributor && r.secret.is_none()
+        {
+            return Err(Error::Rollback);
+        }
+        if let Some(o) = &r.public_observation {
+            o.validate(&r.quote.terms)?;
+        }
+        for out in &r.outbox {
+            validate_effect(
+                &r.quote.terms,
+                out.effect.action,
+                &out.effect.signer,
+                &out.effect,
+            )?;
+        }
+    }
+    for i in s.intents.values() {
+        if !s.records.contains_key(&i.swap) {
+            return Err(Error::Rollback);
+        }
+    }
+    Ok(())
+}
+fn validate_public_retained_history(before: &State, after: &State) -> Result<()> {
+    for (id, intent) in &before.intents {
+        let next = after.intents.get(id).ok_or(Error::Rollback)?;
+        if intent.digest != next.digest || intent.swap != next.swap || intent.action != next.action
+        {
+            return Err(Error::Rollback);
+        }
+    }
+    for (id, r) in &before.records {
+        let next = after.records.get(id).ok_or(Error::Rollback)?;
+        if r.quote.terms.digest() != next.quote.terms.digest()
+            || r.private_commitment != next.private_commitment
+            || r.role != next.role
+            || r.branches.hashes() != next.branches.hashes()
+        {
+            return Err(Error::Rollback);
+        }
+        if r.public_evidence.is_some() && next.public_evidence.is_none()
+            || r.disclosure != DisclosureState::Private
+                && next.disclosure == DisclosureState::Private
+        {
+            return Err(Error::Rollback);
+        }
+        for old in &r.outbox {
+            if !next.outbox.iter().any(|out| {
+                out.intent == old.intent
+                    && out.effect.payload_digest == old.effect.payload_digest
+                    && out.effect.payload == old.effect.payload
+                    && out.effect.replacement_of == old.effect.replacement_of
+                    && out.effect.signer == old.effect.signer
+                    && out.effect.fee == old.effect.fee
+            }) {
+                return Err(Error::Rollback);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn public_execution_observation(r: &Record, action: Action) -> Result<PublicObservation> {
+    let mut o = r.public_observation.clone().ok_or(Error::Stale)?;
+    if r.outbox.iter().any(|x| x.effect.action == action) {
+        if let Some(e) = &mut o.eth {
+            match (&mut e.latest_state, action) {
+                (s @ LegState::FundingPending { .. }, Action::FundExternal) => {
+                    *s = LegState::Unfunded
+                }
+                (
+                    LegState::WithdrawalCredit { withdrawal, .. },
+                    Action::WithdrawExternal { .. },
+                ) if matches!(withdrawal, WithdrawalState::Pending { .. }) => {
+                    *withdrawal = WithdrawalState::Unpaid
+                }
+                _ => {}
+            }
+        }
+        if let Some(c) = &mut o.cec_verified {
+            if action == Action::FundCec
+                && matches!(
+                    c.state,
+                    LegState::Preparing | LegState::FundingPending { .. }
+                )
+            {
+                c.state = LegState::Unfunded;
+            }
+        }
+    }
+    // Unknown/Reorged is never normalized into absence.
+    Ok(o)
+}
+
+fn public_contract(a: &Agreement) -> Result<[u8; 20]> {
+    match a.external {
+        ExternalNetwork::EthereumEth { contract, .. } => Ok(contract),
+        _ => Err(Error::Network),
+    }
+}
+
+fn install_public_observation(r: &mut Record, mut o: PublicObservation) -> Result<()> {
+    if let Some(previous) = &r.public_observation {
+        o.retained_safety_high_water = o.retained_safety_high_water.max(previous.safety_now()?);
+        if let (Some(old), Some(new)) = (&previous.eth, &o.eth) {
+            if new.extends_retained_finalized
+                && (new.finalized.height < old.finalized.height
+                    || new.finalized.height == old.finalized.height
+                        && new.finalized.block_hash != old.finalized.block_hash)
+            {
+                return Err(Error::Observation);
+            }
+        }
+    }
+    let a = &r.quote.terms;
+    o.validate(a)?;
+    if let Some(c) = &o.cec_verified {
+        if c.branches != r.branches.hashes() {
+            return Err(Error::Observation);
+        }
+    }
+    let old = r.observation.as_ref();
+    let saved_fact = |state: &LegState| {
+        matches!(state,LegState::Funded(f) if f.assurance.accepted())
+            || state.terminal()
+            || matches!(state,LegState::WithdrawalCredit{assurance,..} if assurance.accepted())
+    };
+    let cec = o
+        .cec_verified
+        .as_ref()
+        .map(|c| c.state.clone())
+        .or_else(|| old.filter(|x| saved_fact(&x.cec)).map(|x| x.cec.clone()))
+        .unwrap_or(LegState::Unknown);
+    let external = o
+        .eth
+        .as_ref()
+        .filter(|e| e.coherent && e.exact_identity && e.extends_retained_finalized)
+        .map(|e| e.finalized_state.clone())
+        .or_else(|| {
+            old.filter(|x| saved_fact(&x.external))
+                .map(|x| x.external.clone())
+        })
+        .unwrap_or(LegState::Unknown);
+    let empty = Cursor {
+        height: 0,
+        block_hash: [0; 32],
+        parent_hash: [0; 32],
+        native_time: 0,
+        undo_digest: [0; 32],
+    };
+    let cec_cursor = o
+        .cec_verified
+        .as_ref()
+        .map(|c| c.cursor.clone())
+        .or_else(|| old.map(|x| x.cec_cursor.clone()))
+        .unwrap_or(empty.clone());
+    let external_cursor = o
+        .eth
+        .as_ref()
+        .map(|e| e.finalized.clone())
+        .or_else(|| old.map(|x| x.external_cursor.clone()))
+        .unwrap_or(empty);
+    let compat = Observation {
+        agreement_digest: o.agreement_digest,
+        cec,
+        external,
+        cec_cursor,
+        external_cursor,
+        common_now_latest: o.safety_now()?,
+        observed_at: if o.eth.is_none() || o.cec_verified.is_none() {
+            old.map(|x| x.observed_at).unwrap_or(o.ended_at.seconds)
+        } else {
+            o.ended_at.seconds
+        },
+        public_disclosure: o.public_disclosure.clone(),
+        assumption_failures: vec![],
+    };
+    validate_observation(a, &r.branches, &compat)?;
+    if let Some(p) = &o.public_disclosure {
+        r.secret = Some(p.secret.clone());
+        r.disclosure = DisclosureState::ObservedPublic;
+        r.public_evidence = Some(p.evidence_digest);
+    }
+    let mut proof = r.public_terminal_proof.clone().unwrap_or_default();
+    if let Some(e) = &o.eth {
+        if e.coherent && e.exact_identity && e.extends_retained_finalized {
+            proof.eth_paid |= e.canonical_payment;
+            proof.account_closed |= e.canonical_payment && e.unresolved_obligations == 0;
+        }
+    }
+    if let Some(c) = &o.cec_verified {
+        proof.cec_spendable |= c.recipient_spendable;
+    }
+    proof.scan_complete |=
+        o.scan_coverage.complete && proof.eth_paid && proof.cec_spendable && proof.account_closed;
+    r.public_terminal_proof = Some(proof);
+    r.observation = Some(compat);
+    r.public_observation = Some(o);
+    r.events.push("PUBLIC_VERIFIED_OBSERVATION".into());
+    Ok(())
+}
+
 fn install_observation(r: &mut Record, o: Observation) -> Result<()> {
     // A diagnostic cannot manufacture public exposure. Require independent
     // disclosure bytes in this observation or the exact retained public proof.
@@ -2012,6 +3775,38 @@ fn native_refund_without_external_funding(state: &State, swap: Hash, r: &Record)
             .any(|i| i.swap == swap && i.action == Some(Action::FundExternal))
 }
 
+/// CEC-only public settlement requires current, complete finalized evidence
+/// that the ETH leg remained absent after its immutable funding expiry. Saved
+/// empty state or an incomplete scan cannot supply this terminal conclusion.
+fn public_external_absence_proven(r: &Record) -> bool {
+    let Some(o) = &r.public_observation else {
+        return false;
+    };
+    let Some(e) = &o.eth else {
+        return false;
+    };
+    let Ok(now) = o.safety_now() else {
+        return false;
+    };
+    r.public_terminal_proof
+        .as_ref()
+        .is_some_and(|p| p.cec_spendable)
+        && o.scan_coverage.complete
+        && !o.health.endpoint_quarantined
+        && e.coherent
+        && e.exact_identity
+        && e.extends_retained_finalized
+        && e.account_ready
+        && e.unresolved_obligations == 0
+        && e.latest_state == LegState::Unfunded
+        && e.finalized_state == LegState::Unfunded
+        && e.finalized.native_time >= r.quote.terms.external_expiry
+        && now.checked_sub(e.observed_at).is_some_and(|age| age <= 30)
+        && now
+            .checked_sub(e.latest.native_time)
+            .is_some_and(|lag| lag <= 90)
+}
+
 #[cfg(feature = "local-fault-tests")]
 fn completed_record(r: &Record) -> bool {
     let Some(o) = &r.observation else {
@@ -2033,3 +3828,7 @@ fn completed_record(r: &Record) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "engine/public_tests.rs"]
+pub(crate) mod public_tests;

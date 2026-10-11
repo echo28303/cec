@@ -46,8 +46,13 @@ impl Action {
 #[serde(deny_unknown_fields)]
 pub enum Assurance {
     Unconfirmed,
-    BitcoinConfirmations { count: u32, required: u32 },
+    BitcoinConfirmations {
+        count: u32,
+        required: u32,
+    },
     CanonicalFinalized,
+    /// Trusted endpoint claim, cross-checked locally; never light-client proof.
+    ProviderReportedFinalizedLocallyCrossChecked,
     LocalDevelopment,
 }
 impl Assurance {
@@ -55,7 +60,9 @@ impl Assurance {
         match self {
             Self::Unconfirmed => false,
             Self::BitcoinConfirmations { count, required } => *required > 0 && count >= required,
-            Self::CanonicalFinalized | Self::LocalDevelopment => true,
+            Self::CanonicalFinalized
+            | Self::ProviderReportedFinalizedLocallyCrossChecked
+            | Self::LocalDevelopment => true,
         }
     }
 }
@@ -244,6 +251,7 @@ pub struct ExposurePermit<'a> {
     pub(crate) common_anchor: u64,
     pub(crate) issued: std::time::Instant,
     pub(crate) clock_uncertainty: u64,
+    pub(crate) public_native_storage: Option<crate::public_policy::NativePublicStoragePermit>,
 }
 
 /// Opaque, nonsecret authorization for the originally accepted funding action.
@@ -258,8 +266,14 @@ pub struct FundingPermit {
     pub(crate) common_anchor: u64,
     pub(crate) issued: std::time::Instant,
     pub(crate) clock_uncertainty: u64,
+    pub(crate) public_native_storage: Option<crate::public_policy::NativePublicStoragePermit>,
 }
 impl FundingPermit {
+    pub fn public_native_storage(
+        &self,
+    ) -> Option<&crate::public_policy::NativePublicStoragePermit> {
+        self.public_native_storage.as_ref()
+    }
     pub fn agreement_digest(&self) -> Hash {
         self.agreement
     }
@@ -288,10 +302,18 @@ impl FundingPermit {
         if latest >= self.fresh_until {
             return Err(crate::Error::Stale);
         }
+        if let Some(public) = &self.public_native_storage {
+            public.check()?;
+        }
         Ok(())
     }
 }
 impl ExposurePermit<'_> {
+    pub fn public_native_storage(
+        &self,
+    ) -> Option<&crate::public_policy::NativePublicStoragePermit> {
+        self.public_native_storage.as_ref()
+    }
     pub fn secret(&self) -> &[u8; 32] {
         self.secret.as_bytes()
     }
@@ -329,6 +351,9 @@ impl ExposurePermit<'_> {
                 return Err(crate::Error::Stale);
             }
         }
+        if let Some(public) = &self.public_native_storage {
+            public.check()?;
+        }
         Ok(())
     }
 }
@@ -361,13 +386,118 @@ pub struct Receipt {
     pub payload_digest: Hash,
 }
 
+/// Ownership of pre-socket attempt audit for an already acknowledged exact
+/// outbox. An unchanged ACK is never canonical monetary confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicSubmissionAudit {
+    /// The engine must conservatively retain an essential retry audit.
+    EngineRequired,
+    /// Every actual body attempt is independently persisted before writing by
+    /// the protected adapter journal; engine health/identical ACK polls may coalesce.
+    ProtectedAdapterJournal,
+}
+
 /// Full pair adapter, normally a composition of CEC and BTC/Base adapters.
 /// `observe` and `validate_effect` must be secret-free independent verification.
 /// `prepare` may invoke a remote signer; a secret is supplied ONLY with permit.
 pub trait ChainAdapter {
     fn external_network(&self) -> ExternalNetwork;
+    fn public_submission_audit(&self, _action: Action) -> PublicSubmissionAudit {
+        PublicSubmissionAudit::EngineRequired
+    }
     fn version(&self) -> u32;
     fn observe(&mut self, agreement: &Agreement) -> Result<Observation>;
+    /// Independent public-byte collection commits before a potentially failing
+    /// two-chain observation. Never substitute local signed/private payloads.
+    fn collect_public_disclosure(
+        &mut self,
+        _agreement: &Agreement,
+    ) -> Result<Option<PublicDisclosure>> {
+        Ok(None)
+    }
+    /// Admission must sample genuine mutable native roots under their original
+    /// writer lease using this exact role budget. Cached bindings do not suffice.
+    fn refresh_public_exposure_census(
+        &mut self,
+        _agreement: &Agreement,
+        _budget: &crate::public_store::SharedRoleBudget,
+    ) -> Result<()> {
+        Err(crate::Error::ProductionDisabled)
+    }
+    fn observe_public(
+        &mut self,
+        _agreement: &Agreement,
+    ) -> Result<crate::public_policy::PublicObservation> {
+        Err(crate::Error::ProductionDisabled)
+    }
+    fn prepare_with_public_permit(
+        &mut self,
+        _agreement: &Agreement,
+        _action: Action,
+        _intent: Hash,
+        _signer: &SignerRef,
+        _permit: &crate::public_policy::PublicPermit<'_>,
+    ) -> Result<PreparedEffect> {
+        Err(crate::Error::ProductionDisabled)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_replacement_with_public_permit(
+        &mut self,
+        _agreement: &Agreement,
+        _previous: &PreparedEffect,
+        _new_fee: u128,
+        _intent: Hash,
+        _signer: &SignerRef,
+        _permit: &crate::public_policy::PublicPermit<'_>,
+    ) -> Result<PreparedEffect> {
+        Err(crate::Error::ProductionDisabled)
+    }
+    fn submit_with_public_permit(
+        &mut self,
+        _effect: &PreparedEffect,
+        _permit: &crate::public_policy::PublicPermit<'_>,
+    ) -> Result<Receipt> {
+        Err(crate::Error::ProductionDisabled)
+    }
+    fn canonically_failed_public_effect(
+        &mut self,
+        _agreement: &Agreement,
+        _effect: &PreparedEffect,
+        _observation: &crate::public_policy::PublicObservation,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    fn retained_public_intent_nonce(
+        &mut self,
+        _agreement: &Agreement,
+        _intent: Hash,
+    ) -> Result<u64> {
+        Err(crate::Error::ProductionDisabled)
+    }
+    fn prepare_retained_public_intent(
+        &mut self,
+        _agreement: &Agreement,
+        _intent: Hash,
+        _signer: &SignerRef,
+        _permit: &crate::public_policy::PublicPermit<'_>,
+    ) -> Result<PreparedEffect> {
+        Err(crate::Error::ProductionDisabled)
+    }
+    /// Decode the retained exact signed transaction, not an adopted live nonce.
+    fn retained_public_nonce(&mut self, _effect: &PreparedEffect) -> Result<u64> {
+        Err(crate::Error::ProductionDisabled)
+    }
+    /// Exact canonical retained receipt (success OR failure) and nonce
+    /// consumption. This closes dispatch uncertainty, never monetary state.
+    fn confirmed_public_effect(
+        &mut self,
+        _agreement: &Agreement,
+        _effect: &PreparedEffect,
+        _observation: &crate::public_policy::PublicObservation,
+    ) -> Result<Option<Receipt>> {
+        Ok(None)
+    }
+
     fn validate_artifacts(
         &mut self,
         agreement: &Agreement,
@@ -449,6 +579,26 @@ pub trait ChainAdapter {
 /// Bitcoin and Base pair composers, without a dependency back to the wallet.
 pub trait NativeCecLeg {
     fn observe_native(&mut self, agreement: &Agreement) -> Result<(LegState, Cursor, u64, u64)>;
+    /// Genuine authenticated native time and recipient spendability, separate
+    /// from the historical second-only local observer wire contract.
+    fn observe_native_public(
+        &mut self,
+        _agreement: &Agreement,
+    ) -> Result<(crate::public_policy::CecVerifiedEvidence, u64)> {
+        Err(crate::Error::ProductionDisabled)
+    }
+
+    /// Refresh and durably debit the complete live native roots under their
+    /// original writer lease. A cached census or caller assertion is insufficient.
+    fn refresh_native_public_census(
+        &mut self,
+        _agreement: &Agreement,
+        _budget: &crate::public_store::SharedRoleBudget,
+        _class: crate::public_store::WriteClass,
+    ) -> Result<()> {
+        Err(crate::Error::ProductionDisabled)
+    }
+
     fn validate_native_artifacts(
         &mut self,
         agreement: &Agreement,
@@ -456,6 +606,52 @@ pub trait NativeCecLeg {
         refund: &[u8],
     ) -> Result<()>;
     fn validate_native_lock(&mut self, agreement: &Agreement, lock: &[u8]) -> Result<()>;
+    /// Reuse genuine native execution with a chain-scoped durable public token.
+    /// Legacy guards remain opaque and bound to this token's short expiry.
+    fn prepare_native_with_public_permit(
+        &mut self,
+        agreement: &Agreement,
+        action: Action,
+        intent: Hash,
+        signer: &SignerRef,
+        permit: &crate::public_policy::PublicPermit<'_>,
+    ) -> Result<PreparedEffect> {
+        permit.check_native_binding(agreement, action, intent)?;
+        self.refresh_native_public_census(agreement, &permit.budget(), permit.write_class())?;
+        permit.check()?;
+        if action == Action::FundCec {
+            let guard = permit.native_funding_guard()?;
+            self.prepare_native_with_funding_guard(agreement, action, intent, signer, &guard)
+        } else {
+            let guard = permit.native_exposure_guard()?;
+            self.prepare_native(agreement, action, intent, signer, guard.as_ref())
+        }
+    }
+    fn submit_native_with_public_permit(
+        &mut self,
+        effect: &PreparedEffect,
+        permit: &crate::public_policy::PublicPermit<'_>,
+    ) -> Result<Receipt> {
+        if permit.authorization().chain != crate::public_policy::RecoveryChain::Cec
+            || permit.action() != effect.action
+            || permit.agreement_digest() != effect.agreement_digest
+        {
+            return Err(crate::Error::Intent);
+        }
+        self.refresh_native_public_census(
+            permit.agreement_terms(),
+            &permit.budget(),
+            permit.write_class(),
+        )?;
+        permit.check()?;
+        if effect.action == Action::FundCec {
+            let guard = permit.native_funding_guard()?;
+            self.submit_native_with_funding_guard(effect, &guard)
+        } else {
+            let guard = permit.native_exposure_guard()?;
+            self.submit_native(effect, guard.as_ref())
+        }
+    }
     fn prepare_native(
         &mut self,
         agreement: &Agreement,

@@ -781,6 +781,7 @@ impl RuntimeBackend {
         let context = match &command {
             SwapNativeCommand::ReceivedSpent { context, .. }
             | SwapNativeCommand::Observe { context }
+            | SwapNativeCommand::ObservePublic { context }
             | SwapNativeCommand::Prepare { context, .. }
             | SwapNativeCommand::Validate { context, .. }
             | SwapNativeCommand::Submit { context, .. }
@@ -808,6 +809,7 @@ impl RuntimeBackend {
                 .seconds,
         )
         .map_err(|_| ActorError::Backend)?;
+        let public_observation = matches!(&command, SwapNativeCommand::ObservePublic { .. });
         let result = match command {
             SwapNativeCommand::ReceivedSpent {
                 context,
@@ -1061,12 +1063,13 @@ impl RuntimeBackend {
                     },
                 }
             }
-            SwapNativeCommand::Observe { context } => {
+            SwapNativeCommand::Observe { context }
+            | SwapNativeCommand::ObservePublic { context } => {
                 let (block_hash, parent_hash) = self
                     .view
                     .authenticated_native_cursor()
                     .map_err(|_| ActorError::Backend)?;
-                let mut state = match record.map(|r| r.status) {
+                let mut state = match record.as_ref().map(|r| r.status) {
                     None => LegState::Unfunded,
                     Some(cec_ledger::SwapStatus::Sealed) => LegState::Preparing,
                     Some(cec_ledger::SwapStatus::Active) => LegState::Funded(FundedLeg {
@@ -1124,17 +1127,66 @@ impl RuntimeBackend {
                         }
                     }
                 }
-                SwapNativeResponse::Observation {
-                    state,
-                    cursor: NativeCursor {
-                        height: self.view.height(),
-                        block_hash,
-                        parent_hash,
-                        native_time: observed,
-                        undo_digest: self.view.state_hash(),
-                    },
-                    common_now_latest: self.native_safety_time()?,
-                    common_now_earliest: observed,
+                let cursor = NativeCursor {
+                    height: self.view.height(),
+                    block_hash,
+                    parent_hash,
+                    native_time: observed,
+                    undo_digest: self.view.state_hash(),
+                };
+                let latest = self.native_safety_time()?;
+                if public_observation {
+                    let selected = match (&state, context.role) {
+                        (
+                            LegState::Claimed { .. },
+                            cec_swap_core::terms::Role::ExternalContributor,
+                        ) => Some(SwapBranch::Claim),
+                        (LegState::Refunded { .. }, cec_swap_core::terms::Role::CecContributor) => {
+                            Some(SwapBranch::Refund)
+                        }
+                        _ => None,
+                    };
+                    let recipient_spendable = if let Some(branch) = selected {
+                        match self.wallet.native_public_recipient_spendable(
+                            &mut self.view,
+                            &self.crypto,
+                            &lock,
+                            record.as_ref().ok_or(ActorError::Backend)?,
+                            branch,
+                            &context.agreement,
+                        ) {
+                            Ok(ready) => ready,
+                            Err(_) => {
+                                return Ok(RuntimeResponse::refused(ResponseCode::HistoryNotReady));
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    let evidence = crate::swap_native::native_public_evidence(
+                        state,
+                        cursor,
+                        self.view.consensus_time().ok_or(ActorError::Backend)?,
+                        [
+                            Sha256::digest(lock.branch_bytes(SwapBranch::Claim)).into(),
+                            Sha256::digest(lock.branch_bytes(SwapBranch::Refund)).into(),
+                        ],
+                        recipient_spendable,
+                        latest,
+                    )
+                    .map_err(|_| ActorError::Backend)?;
+                    SwapNativeResponse::ObservationPublic {
+                        version: 2,
+                        evidence,
+                        common_now_latest: latest,
+                    }
+                } else {
+                    SwapNativeResponse::Observation {
+                        state,
+                        cursor,
+                        common_now_latest: latest,
+                        common_now_earliest: observed,
+                    }
                 }
             }
             SwapNativeCommand::Prepare {

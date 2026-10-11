@@ -26,3 +26,9 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
+age = { version = "=0.12.1", default-features = false }
+zeroize = "=1.9.0"
+libc = "=0.2.189"
+
+[dev-dependencies]
+libp2p-identity = { version = "=0.3.0", default-features = false, features = ["ed25519", "peerid", "rand"] }

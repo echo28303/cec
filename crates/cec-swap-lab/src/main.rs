@@ -6,6 +6,9 @@ mod capability_probe;
 #[cfg(feature = "local-fault-tests")]
 mod halted;
 mod operator;
+mod public_recovery;
+#[cfg(test)]
+mod public_workload;
 mod recovery_bundle;
 mod rooted;
 use bitcoin::{PublicKey, ScriptBuf, hashes::Hash as _, secp256k1::SecretKey};
@@ -61,6 +64,12 @@ fn random() -> Result<Hash> {
 fn digest(b: &[u8]) -> Hash {
     Sha256::digest(b).into()
 }
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PublicExecutionProfile {
+    Sepolia,
+    Mainnet,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ActorConfig {
@@ -81,6 +90,8 @@ struct ActorConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     eth_address: Option<[u8; 20]>,
     confirmations: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_profile: Option<PublicExecutionProfile>,
     engine_directory: Option<PathBuf>,
     engine_keyring: Option<PathBuf>,
     #[serde(default)]
@@ -128,7 +139,9 @@ impl ActorConfig {
             }
         } else {
             SignerRef {
-                provider: if self.pair == "eth" {
+                provider: if self.pair == "eth" && self.public_profile.is_some() {
+                    "public-eth-software-candidate"
+                } else if self.pair == "eth" {
                     "local-eth-software"
                 } else {
                     "local-anvil-unlocked"
@@ -902,6 +915,15 @@ fn native_accounting(
 
 fn run(config: &Path, op: Operation) -> Result<Value> {
     let c: ActorConfig = read(config)?;
+    if matches!(c.public_profile, Some(PublicExecutionProfile::Mainnet))
+        || c.public_profile.is_some()
+            && !matches!(
+                op.action.as_str(),
+                "export-public-bundle" | "import-public-bundle"
+            )
+    {
+        return Err(cec_swap_core::Error::ProductionDisabled.into());
+    }
     check(
         matches!(c.pair.as_str(), "btc" | "base" | "eth") && c.confirmations > 0,
         "SWAP_LAB_CONFIG",
@@ -917,6 +939,24 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
             "SWAP_LAB_CROSS_LANE_CONFIG",
         )?;
     }
+    if c.directory.join("restore-uncertain.json").is_file() {
+        let restored: Value = read(&c.directory.join("restore-uncertain.json"))?;
+        if restored["schema"] == public_recovery::SCHEMA
+            && matches!(
+                op.action.as_str(),
+                "init"
+                    | "accept"
+                    | "fund-cec"
+                    | "fund-external"
+                    | "claim"
+                    | "refund"
+                    | "withdraw"
+                    | "withdraw-to"
+            )
+        {
+            return Err(cec_swap_core::Error::ProductionDisabled.into());
+        }
+    }
     if op.action == "eth-identity" {
         check(c.pair == "eth", "SWAP_LAB_ETH_CONFIG")?;
         let escrow: [u8; 20] = read(op.request.as_deref().ok_or("SWAP_LAB_REQUEST")?)?;
@@ -924,6 +964,20 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
         return Ok(serde_json::to_value(cec_swap_eth::Identity::from_rpc(
             &rpc, escrow,
         )?)?);
+    }
+    if op.action == "export-public-bundle" {
+        return recovery_bundle::export_public_bundle(
+            config,
+            &c,
+            op.request.as_deref().ok_or("SWAP_LAB_REQUEST")?,
+        );
+    }
+    if op.action == "import-public-bundle" {
+        return recovery_bundle::import_public_bundle(
+            config,
+            &c,
+            op.request.as_deref().ok_or("SWAP_LAB_REQUEST")?,
+        );
     }
     if op.action == "export-bundle" {
         return recovery_bundle::export_bundle(
@@ -1592,7 +1646,7 @@ fn main() {
     if argsvec.as_slice() == ["--help"] || argsvec.as_slice() == ["--capabilities"] {
         println!(
             "{}",
-            json!({"schema":"cec-swap-lab-actor-v1","usage":"cec-swap-lab OWNER_ONLY_CONFIG_JSON < OWNER_ONLY_OPERATION_JSON","commands":["init","offer","sign","import","inspect-quote","list","status","prepare","accept","observe","watch","resume","fund-cec","fund-external","claim","refund","withdraw","withdraw-to","track-funding","accounting","external-accounting","signer-capabilities","respend-check","audit-final-history","cancel-unfunded","export-recovery","import-recovery","export-bundle","import-bundle","actor-status","actor-send","actor-stop"],"pairs":["btc","base","eth"],"production_enabled":false,"local_fault_tests":cfg!(feature="local-fault-tests"),"fault_exit":98,"faults":["before-prepare","after-prepare","before-submit","after-submit"]})
+            json!({"schema":"cec-swap-lab-actor-v1","usage":"cec-swap-lab OWNER_ONLY_CONFIG_JSON < OWNER_ONLY_OPERATION_JSON","commands":["init","offer","sign","import","inspect-quote","list","status","prepare","accept","observe","watch","resume","fund-cec","fund-external","claim","refund","withdraw","withdraw-to","track-funding","accounting","external-accounting","signer-capabilities","respend-check","audit-final-history","cancel-unfunded","export-recovery","import-recovery","export-bundle","import-bundle","export-public-bundle","import-public-bundle","actor-status","actor-send","actor-stop"],"pairs":["btc","base","eth"],"production_enabled":false,"local_fault_tests":cfg!(feature="local-fault-tests"),"fault_exit":98,"faults":["before-prepare","after-prepare","before-submit","after-submit"]})
         );
         return;
     }
@@ -1623,6 +1677,35 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_cli_sepolia_and_mainnet_activation_refuse_before_keys_or_network() {
+        for profile in ["sepolia", "mainnet"] {
+            let root = std::env::temp_dir().join(format!(
+                "cec-public-cli-{profile}-{}",
+                hex::encode(random().unwrap())
+            ));
+            fs::create_dir(&root).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            let config = root.join("config.json");
+            write(&config,&json!({"run":root.join("absent-run"),"directory":root.join("absent-actor"),"role":"CecContributor","pair":"eth","bitcoin_cli":null,"bitcoin_datadir":null,"bitcoin_port":null,"base_endpoint":null,"base_identity":null,"base_address":null,"eth_endpoint":"192.0.2.1:1","eth_identity":null,"eth_address":null,"confirmations":1,"public_profile":profile,"engine_directory":null,"engine_keyring":null,"actor_socket":null})).unwrap();
+            let error = run(
+                &config,
+                Operation {
+                    action: "init".into(),
+                    request: None,
+                    output: None,
+                    intent: None,
+                    transaction: None,
+                    fault: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), "SWAP_PRODUCTION_DISABLED");
+            assert!(!root.join("absent-run").exists());
+            assert!(!root.join("absent-actor").exists());
+        }
+    }
 
     #[test]
     fn negotiation_requires_public_metadata_match_retained_private_identity() {
@@ -1671,6 +1754,7 @@ mod tests {
             eth_identity: None,
             eth_address: None,
             confirmations: 1,
+            public_profile: None,
             engine_directory: None,
             engine_keyring: None,
             actor_socket: Some(root.join("absent.sock")),

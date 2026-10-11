@@ -252,6 +252,7 @@ mod tests {
             eth_identity: None,
             eth_address: None,
             confirmations: 1,
+            public_profile: None,
             engine_directory: None,
             engine_keyring: None,
             actor_socket: None,

@@ -375,6 +375,18 @@ impl ActorCecWallet {
     }
 }
 impl NativeCecLeg for ActorCecWallet {
+    fn refresh_native_public_census(
+        &mut self,
+        _agreement: &Agreement,
+        _budget: &cec_swap_core::public_store::SharedRoleBudget,
+        _class: cec_swap_core::public_store::WriteClass,
+    ) -> Result<()> {
+        // This process does not hold the actor's original native writer lease.
+        // A separate census RPC followed by a public operation would leave a
+        // mutation window; no delegated quota authority is implemented here.
+        // Genuine observation and historical actor commands stay independent.
+        Err(Error::ProductionDisabled)
+    }
     fn confirmed_native_effect(
         &mut self,
         a: &Agreement,
@@ -428,6 +440,64 @@ impl NativeCecLeg for ActorCecWallet {
         }
         let observed = cursor.native_time;
         Ok((state, cursor, common_now_latest, observed))
+    }
+    fn observe_native_public(
+        &mut self,
+        a: &Agreement,
+    ) -> Result<(cec_swap_core::public_policy::CecVerifiedEvidence, u64)> {
+        let reply = self.call(
+            SwapNativeCommand::ObservePublic {
+                context: self.context(a)?,
+            },
+            || Ok(()),
+        )?;
+        let SwapNativeResponse::ObservationPublic {
+            version: 2,
+            evidence,
+            common_now_latest,
+        } = reply
+        else {
+            return Err(Error::Observation);
+        };
+        evidence.time.validate()?;
+        let verified = crate::swap_native::native_public_evidence(
+            evidence.state.clone(),
+            evidence.cursor.clone(),
+            cec_core::block_context::ConsensusTime {
+                seconds: i64::try_from(evidence.time.seconds).map_err(|_| Error::Observation)?,
+                nanos: evidence.time.nanoseconds,
+            },
+            evidence.branches,
+            evidence.recipient_spendable,
+            evidence.observed_at,
+        )?;
+        let start = self
+            .lock
+            .len()
+            .checked_sub(2 * cec_crypto::GENESIS_BYTES)
+            .ok_or(Error::Terms)?;
+        let expected_branches = [
+            <[u8; 32]>::from(Sha256::digest(
+                &self.lock[start..start + cec_crypto::GENESIS_BYTES],
+            )),
+            <[u8; 32]>::from(Sha256::digest(
+                &self.lock[start + cec_crypto::GENESIS_BYTES..],
+            )),
+        ];
+        let owns_selected = matches!(
+            (&evidence.state, self.role),
+            (LegState::Claimed { .. }, Role::ExternalContributor)
+                | (LegState::Refunded { .. }, Role::CecContributor)
+        );
+        if evidence.evidence_ref != verified.evidence_ref
+            || evidence.branches != expected_branches
+            || evidence.time.seconds > common_now_latest
+            || evidence.observed_at > common_now_latest
+            || (evidence.recipient_spendable && !owns_selected)
+        {
+            return Err(Error::Observation);
+        }
+        Ok((evidence, common_now_latest))
     }
     fn validate_native_artifacts(
         &mut self,

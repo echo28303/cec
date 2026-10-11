@@ -91,6 +91,121 @@ pub fn sign_local(plan: &TransactionPlan, data: &[u8], key: &[u8; 32]) -> Result
     if data.len() > 1_000_000 || plan.chain != LOCAL_CHAIN || address_for_key(key)? != plan.signer {
         return Err(Error::Terms);
     }
+    sign_exact(plan, data, key)
+}
+/// Disabled-candidate signer. A capability can only be minted by the durable
+/// public-policy engine; a chain ID or caller-supplied digest is not authority.
+/// The existing local entry point keeps its 31337 restriction unchanged.
+pub fn sign_public_candidate(
+    plan: &TransactionPlan,
+    data: &[u8],
+    key: &[u8; 32],
+    permit: &cec_swap_core::public_policy::PublicPermit<'_>,
+    agreement: &cec_swap_core::terms::Agreement,
+) -> Result<Vec<u8>, Error> {
+    use cec_swap_core::{
+        adapter::Action,
+        public_policy::{CHAIN_ID, policy_digest},
+    };
+    permit.check().map_err(|_| Error::Terms)?;
+    agreement.validate().map_err(|_| Error::Terms)?;
+    if agreement.digest().map_err(|_| Error::Terms)? != permit.agreement_digest() {
+        return Err(Error::Terms);
+    }
+    let recipient: Address = agreement
+        .external_claim_destination
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Terms)?;
+    let funder: Address = agreement
+        .external_refund_destination
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Terms)?;
+    let domain = code_hash(b"CEC-NATIVE-ETH-SWAP-V1");
+    let id = code_hash(
+        &[
+            domain,
+            word(1),
+            word(plan.chain as u128),
+            addr(plan.to),
+            addr(funder),
+            addr(recipient),
+            addr(funder),
+            word(agreement.external_gross),
+            agreement.hashlock,
+            word(agreement.external_expiry as u128),
+            agreement.nonce,
+            permit.agreement_digest(),
+        ]
+        .concat(),
+    );
+    let (expected, index) = match permit.action() {
+        Action::FundExternal => (
+            calldata(
+                "fund(address,address,uint256,bytes32,uint64,bytes32,bytes32)",
+                &[
+                    addr(recipient),
+                    addr(funder),
+                    word(agreement.external_gross),
+                    agreement.hashlock,
+                    word(agreement.external_expiry as u128),
+                    agreement.nonce,
+                    permit.agreement_digest(),
+                ],
+            ),
+            0,
+        ),
+        Action::ClaimExternal => {
+            let secret = permit.secret().ok_or(Error::Terms)?;
+            if hash_secret(secret)? != agreement.hashlock {
+                return Err(Error::Terms);
+            }
+            (claim_calldata(id, secret)?, 1)
+        }
+        Action::RefundExternal => (refund_calldata(id), 2),
+        Action::WithdrawExternal { destination } => (
+            calldata("withdrawTo(bytes32,address)", &[id, addr(destination)]),
+            3,
+        ),
+        _ => return Err(Error::Terms),
+    };
+    use cec_swap_core::public_policy::{ACTION_FEE, GAS, MAX_FEE_PER_GAS, MAX_PRIORITY_FEE};
+    if plan.chain != CHAIN_ID
+        || plan.to != permit.destination()
+        || expected != data
+        || plan.gas == 0
+        || plan.gas > GAS[index]
+        || (index == 1 || index == 3) && plan.gas != GAS[index]
+        || plan.max_fee > MAX_FEE_PER_GAS
+        || plan.priority_fee > MAX_PRIORITY_FEE
+        || plan.l1_fee_cap != 0
+        || (plan.gas as u128)
+            .checked_mul(plan.max_fee)
+            .ok_or(Error::Reserve)?
+            > ACTION_FEE[index]
+        || permit.policy_digest() != policy_digest()
+        || permit.value() != plan.value
+        || data.len() > 1_000_000
+        || <sha2::Sha256 as sha2::Digest>::digest(data).as_slice() != plan.calldata_digest
+        || address_for_key(key)? != plan.signer
+        || permit
+            .authorization()
+            .nonce
+            .is_some_and(|n| n != plan.nonce)
+        || !matches!(
+            permit.action(),
+            Action::FundExternal
+                | Action::ClaimExternal
+                | Action::RefundExternal
+                | Action::WithdrawExternal { .. }
+        )
+    {
+        return Err(Error::Terms);
+    }
+    sign_exact(plan, data, key)
+}
+fn sign_exact(plan: &TransactionPlan, data: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, Error> {
     plan.maximum_cost()?;
     let key = SecretKey::from_slice(key).map_err(|_| Error::Terms)?;
     let unsigned = [
@@ -212,6 +327,47 @@ pub fn verify_signed(raw: &[u8], plan: &TransactionPlan, data: &[u8]) -> Result<
 
 #[cfg(test)]
 mod tests {
+    /// Disposable, owner-private fixture export. This is a unit-test-only
+    /// primitive; no production constructor or public signer bypass exists.
+    #[test]
+    fn emit_public_policy_signature_vectors() {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let Ok(request_path) = std::env::var("CEC_PUBLIC_VECTOR_REQUEST") else {
+            return;
+        };
+        let output_path = std::env::var("CEC_PUBLIC_VECTOR_OUTPUT").expect("output path required");
+        let metadata = std::fs::symlink_metadata(&request_path).expect("fixture request metadata");
+        assert!(metadata.is_file() && metadata.len() <= 1_048_576);
+        assert_eq!(metadata.permissions().mode() & 0o077, 0);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(request_path).unwrap())
+                .expect("fixture request schema");
+        let key: [u8; 32] =
+            serde_json::from_value(value["key"].clone()).expect("fixture key shape");
+        let plans = value["plans"].as_array_mut().expect("fixture plans array");
+        assert!(plans.len() <= 32);
+        for entry in plans {
+            let plan: TransactionPlan =
+                serde_json::from_value(entry["plan"].clone()).expect("fixture plan schema");
+            let input: Vec<u8> =
+                serde_json::from_value(entry["input"].clone()).expect("fixture calldata schema");
+            assert_eq!(plan.chain, 11_155_111);
+            let signed = super::sign_exact(&plan, &input, &key).expect("fixture signature");
+            super::verify_signed(&signed, &plan, &input).expect("fixture signature verification");
+            entry["signed"] = serde_json::to_value(signed).unwrap();
+        }
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(output_path)
+            .expect("exclusive private fixture output");
+        output
+            .write_all(&serde_json::to_vec(&value).unwrap())
+            .unwrap();
+        output.sync_all().unwrap();
+    }
     use super::*;
     use secp256k1::{PublicKey, SecretKey};
     fn encode(bytes: &[u8]) -> Vec<u8> {

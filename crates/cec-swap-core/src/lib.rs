@@ -5,6 +5,9 @@ mod amount;
 pub mod engine;
 #[cfg(feature = "local-fault-tests")]
 pub mod local_fault;
+pub mod public_monitor;
+pub mod public_policy;
+pub mod public_store;
 pub mod quote;
 pub mod store;
 pub mod terms;
@@ -49,6 +52,8 @@ pub enum Error {
     Stale,
     #[error("SWAP_UNSAFE_DEADLINE")]
     Deadline,
+    #[error("SWAP_TRUSTED_SIGNING_HISTORY_REQUIRED")]
+    SigningHistory,
     #[error("SWAP_UNSUPPORTED_SIGNER")]
     Signer,
     #[error("SWAP_INSUFFICIENT_FEE_RESERVE")]
@@ -57,6 +62,8 @@ pub enum Error {
     State,
     #[error("SWAP_OBSERVATION_INVALID")]
     Observation,
+    #[error("SWAP_CAPABILITY_UNSUPPORTED")]
+    CapabilityUnsupported,
     #[error("SWAP_ADAPTER_FAILURE")]
     Adapter,
     #[error("SWAP_EXTERNAL_NONCE_CONFLICT")]

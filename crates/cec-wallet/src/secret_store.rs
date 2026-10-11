@@ -180,6 +180,13 @@ impl EncryptedStore {
         Ok(())
     }
 
+    /// Actual retained paths under this store's original writer lease. A
+    /// transport configuration cannot substitute different census roots.
+    pub(crate) fn native_census_paths(&self) -> Result<(PathBuf, PathBuf)> {
+        self.check_current()?;
+        Ok((self.wallet_dir.clone(), self.keyring_dir.clone()))
+    }
+
     pub fn export_journal(&self, path: &Path) -> Result<()> {
         self.check_current()?;
         let ciphertext = read_private(&self.wallet_dir.join("wallet.age"), MAX_CIPHERTEXT_BYTES)?;

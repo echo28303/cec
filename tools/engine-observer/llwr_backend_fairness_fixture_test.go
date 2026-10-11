@@ -130,7 +130,7 @@ func llwrFairnessWrap(raw []byte, requestPath string) ([]byte, string, error) {
 	case "cec-network-descriptor-v3":
 		// Fresh v3 genesis only. The historical v2 signed empty-prefix
 		// schedule uses height-only hashes and cannot stand in for timed v3.
-		if d.SwapContract == nil || *d.SwapContract != "cec-frozen-native-swaps-v1" || d.SwapFeePolicy == nil || len(r.EmptyPrefixRows) != 0 {
+		if d.SwapContract == nil || (*d.SwapContract != "cec-frozen-native-swaps-v1" && *d.SwapContract != "cec-frozen-native-swaps-v1.1") || d.SwapFeePolicy == nil || len(r.EmptyPrefixRows) != 0 {
 			return nil, "", errors.New("T12_WRAPPER_SWAP_DESCRIPTOR")
 		}
 		if _, err = llwrHash(*d.SwapFeePolicy); err != nil {
@@ -399,10 +399,15 @@ func TestLLWRBackendFairnessFreshV2V3GenesisRoles(t *testing.T) {
 		return raw
 	}
 	path := filepath.Join(root, "request.json")
-	for _, version := range []string{"cec-network-descriptor-v2", "cec-network-descriptor-v3"} {
+	for _, selected := range []struct{ version, contract string }{
+		{"cec-network-descriptor-v2", ""},
+		{"cec-network-descriptor-v3", "cec-frozen-native-swaps-v1"},
+		{"cec-network-descriptor-v3", "cec-frozen-native-swaps-v1.1"},
+	} {
+		version := selected.version
 		descriptor["schema_version"] = version
 		if version == "cec-network-descriptor-v3" {
-			descriptor["swap_contract"] = "cec-frozen-native-swaps-v1"
+			descriptor["swap_contract"] = selected.contract
 			descriptor["swap_fee_policy_id_hex"] = config
 		}
 		raw := request(descriptor, nil)
@@ -427,7 +432,7 @@ func TestLLWRBackendFairnessFreshV2V3GenesisRoles(t *testing.T) {
 			t.Fatal("legacy genesis timestamp changed")
 		}
 	}
-	for _, mutate := range []func(map[string]interface{}){func(d map[string]interface{}) { delete(d, "swap_contract") }, func(d map[string]interface{}) { delete(d, "swap_fee_policy_id_hex") }, func(d map[string]interface{}) { d["swap_contract"] = "wrong" }, func(d map[string]interface{}) { d["swap_fee_policy_id_hex"] = "00" }, func(d map[string]interface{}) { d["schema_version"] = "cec-network-descriptor-v2" }, func(d map[string]interface{}) { d["schema_version"] = "cec-network-descriptor-v4" }} {
+	for _, mutate := range []func(map[string]interface{}){func(d map[string]interface{}) { delete(d, "swap_contract") }, func(d map[string]interface{}) { delete(d, "swap_fee_policy_id_hex") }, func(d map[string]interface{}) { d["swap_contract"] = "wrong" }, func(d map[string]interface{}) { d["swap_contract"] = "cec-frozen-native-swaps-v1.2" }, func(d map[string]interface{}) { d["swap_fee_policy_id_hex"] = "00" }, func(d map[string]interface{}) { d["schema_version"] = "cec-network-descriptor-v2" }, func(d map[string]interface{}) { d["schema_version"] = "cec-network-descriptor-v4" }} {
 		raw, _ := json.Marshal(descriptor)
 		var bad map[string]interface{}
 		json.Unmarshal(raw, &bad)

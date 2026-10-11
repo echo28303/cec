@@ -110,13 +110,24 @@ fn agreement_for_claim_with_amount(
     shift_seconds: u64,
     gross: u64,
 ) -> (SignedAgreement, Secret, Secret) {
+    agreement_for_claim_with_amount_at(f, claim_address, shift_seconds, gross, None)
+}
+fn agreement_for_claim_with_amount_at(
+    f: &Fixture,
+    claim_address: &str,
+    shift_seconds: u64,
+    gross: u64,
+    authenticated_epoch: Option<u64>,
+) -> (SignedAgreement, Secret, Secret) {
     let a = f.genesis.ledger();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("SWAP_COMMON_TIME")
-        .as_secs()
-        .checked_add(shift_seconds)
-        .expect("SWAP_COMPONENT_TIME_SHIFT");
+    let now = authenticated_epoch.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("SWAP_COMMON_TIME")
+            .as_secs()
+            .checked_add(shift_seconds)
+            .expect("SWAP_COMPONENT_TIME_SHIFT")
+    });
     let fresh = || {
         let mut seed = Zeroizing::new([0; 32]);
         must(OsRng.try_fill_bytes(&mut seed[..]), "SWAP_PARTY_ENTROPY");
@@ -633,9 +644,24 @@ fn lifecycle(
     branch: SwapBranch,
     migrate_active: bool,
     test_renewal: bool,
+    public_readiness: bool,
 ) {
     let mut f = Fixture::fresh_swap(root, plan);
-    let (quote, salt, secret) = agreement(&f);
+    // Past authenticated fixture time reaches refund maturity without a wall
+    // sleep or a future-dated chain. Freshness authorization is tested separately.
+    let fixture_time = public_readiness.then(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("PUBLIC_NATIVE_FIXTURE_TIME")
+            .as_secs()
+            .checked_sub(1100)
+            .expect("PUBLIC_NATIVE_FIXTURE_EPOCH")
+    });
+    let (quote, salt, secret) = if public_readiness {
+        agreement_for_claim_with_amount_at(&f, &f.address, 0, 101, fixture_time)
+    } else {
+        agreement(&f)
+    };
     let native_intent = [21; 32];
     let exact = {
         let mut legacy = must(
@@ -676,10 +702,12 @@ fn lifecycle(
         timestamp(1_700_000_000, 0, 1),
         vec![must(seal.encode_entry(), "SWAP_SEAL_ENTRY")],
     );
-    let time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("SWAP_NATIVE_TIME")
-        .as_secs();
+    let time = fixture_time.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("SWAP_NATIVE_TIME")
+            .as_secs()
+    });
     schedule.append(&f.genesis.crypto(), timestamp(time, 0, 2), vec![]);
     if migrate_active {
         let fund = must(
@@ -808,6 +836,29 @@ fn lifecycle(
     scan_to(&f, &mut backend, 4);
     let ctx = context(&quote, &salt, &exact, role);
     provenance(&mut backend, &ctx, branch_dto, [22; 32], false);
+    if public_readiness {
+        public_readiness_observation(
+            &mut backend,
+            &f.config.wallet_dir,
+            &ctx,
+            release_seconds,
+            2,
+            true,
+        );
+        let mut nonrecipient = ctx.clone();
+        nonrecipient.role = match role {
+            Role::ExternalContributor => Role::CecContributor,
+            Role::CecContributor => Role::ExternalContributor,
+        };
+        public_readiness_observation(
+            &mut backend,
+            &f.config.wallet_dir,
+            &nonrecipient,
+            release_seconds,
+            2,
+            false,
+        );
+    }
     drop(backend);
     let mut backend = f.reopen();
     backend.swap_clock_uncertainty = Some(1);
@@ -832,6 +883,18 @@ fn lifecycle(
         "SWAP_RECIPIENT_RESPEND_ADMITTED",
     );
     let tx = publish_held(&mut backend);
+    // Prepare acknowledges queue admission. The genuine proof selection and
+    // immutable outbox publication above establish the actual input locks.
+    if public_readiness {
+        public_readiness_observation(
+            &mut backend,
+            &f.config.wallet_dir,
+            &ctx,
+            release_seconds,
+            2,
+            false,
+        );
+    }
     let command_id = backend
         .id(&hex::encode(local))
         .expect("SWAP_ORDINARY_INTENT");
@@ -851,6 +914,16 @@ fn lifecycle(
     schedule.publish(&mut f, plan, "prefix-respend");
     scan_to(&f, &mut backend, 5);
     provenance(&mut backend, &ctx, branch_dto, tx, true);
+    if public_readiness {
+        public_readiness_observation(
+            &mut backend,
+            &f.config.wallet_dir,
+            &ctx,
+            release_seconds,
+            3,
+            false,
+        );
+    }
     check(
         schedule.ledger.issued() == 202
             && schedule.ledger.burned() == 2
@@ -877,6 +950,7 @@ fn genuine_actor_signed_release_respend_migration_and_authorization_renewal() {
         SwapBranch::Claim,
         false,
         true,
+        false,
     );
     lifecycle(
         &plan,
@@ -884,12 +958,14 @@ fn genuine_actor_signed_release_respend_migration_and_authorization_renewal() {
         SwapBranch::Claim,
         true,
         false,
+        false,
     );
     lifecycle(
         &plan,
         &plan.fixture_root.join("active-migration-refund"),
         SwapBranch::Refund,
         true,
+        false,
         false,
     );
     plan.verify();
@@ -902,3 +978,177 @@ mod unknown_operations;
 
 #[path = "runtime_swap_recovery_tests.rs"]
 mod recovery_tests;
+
+fn public_readiness_observation(
+    backend: &mut RuntimeBackend,
+    socket_parent: &Path,
+    ctx: &NativeSwapContext,
+    seconds: u64,
+    nanos: u32,
+    ready: bool,
+) {
+    let response = command(
+        backend,
+        SwapNativeCommand::ObservePublic {
+            context: ctx.clone(),
+        },
+    );
+    check(
+        response.status == ResponseStatus::Observed,
+        "PUBLIC_NATIVE_OBSERVED",
+    );
+    let Some(SwapNativeResponse::ObservationPublic {
+        version,
+        evidence,
+        common_now_latest,
+    }) = response.swap_native
+    else {
+        panic!("PUBLIC_NATIVE_V2_REQUIRED")
+    };
+    check(
+        version == 2 && evidence.time.seconds == seconds && evidence.time.nanoseconds == nanos,
+        "PUBLIC_NATIVE_AUTHENTICATED_NANOSECONDS",
+    );
+    check(
+        evidence.cursor.native_time == seconds
+            && evidence.cursor.undo_digest == backend.view.state_hash()
+            && evidence.evidence_ref != [0; 32]
+            && common_now_latest >= evidence.observed_at,
+        "PUBLIC_NATIVE_EXACT_CURSOR_BINDING",
+    );
+    check(
+        evidence.recipient_spendable == ready,
+        if ready {
+            "PUBLIC_NATIVE_RELEASE_PAYOUT_READY"
+        } else if nanos == 3 {
+            "PUBLIC_NATIVE_SPENT_PAYOUT_NOT_READY"
+        } else if matches!(
+            (&evidence.state, ctx.role),
+            (
+                cec_swap_core::adapter::LegState::Claimed { .. },
+                Role::ExternalContributor
+            ) | (
+                cec_swap_core::adapter::LegState::Refunded { .. },
+                Role::CecContributor
+            )
+        ) {
+            "PUBLIC_NATIVE_LOCKED_PAYOUT_NOT_READY"
+        } else {
+            "PUBLIC_NATIVE_NONRECIPIENT_PAYOUT_UNKNOWN"
+        },
+    );
+    // Exercise the actual adapter through owner-authenticated Unix IPC; the
+    // response is produced by this same genuine protected backend, not a DTO stub.
+    let socket = socket_parent.join("p.sock");
+    let (normal, normal_rx) = std::sync::mpsc::sync_channel(1);
+    let (control, _control_rx) = std::sync::mpsc::sync_channel(1);
+    let (emergency, _emergency_rx) = std::sync::mpsc::sync_channel(1);
+    let server = must(
+        crate::runtime_ipc::UnixServer::bind(
+            &socket,
+            crate::runtime_ipc::RuntimeChannels {
+                normal,
+                control,
+                emergency,
+            },
+        ),
+        "PUBLIC_NATIVE_AUTHENTICATED_SERVER",
+    );
+    let mut adapter = must(
+        crate::swap_actor_client::ActorCecWallet::new(
+            socket,
+            ctx.quote.clone(),
+            must(
+                cec_api::decode(&ctx.lock_b64, cec_crypto::swap::SWAP_LOCK_BYTES),
+                "PUBLIC_NATIVE_LOCK",
+            ),
+            Secret::from_bytes(
+                must(cec_api::decode(&ctx.salt_b64, 32), "PUBLIC_NATIVE_SALT")
+                    .try_into()
+                    .expect("PUBLIC_NATIVE_SALT_LENGTH"),
+            ),
+            ctx.role,
+        ),
+        "PUBLIC_NATIVE_ADAPTER",
+    );
+    let through_adapter = std::thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            cec_swap_core::adapter::NativeCecLeg::observe_native_public(
+                &mut adapter,
+                &ctx.agreement,
+            )
+        });
+        let message = must(
+            normal_rx.recv_timeout(Duration::from_secs(2)),
+            "PUBLIC_NATIVE_IPC_DELIVERY",
+        );
+        check(
+            matches!(
+                &message.command,
+                TypedRuntimeCommand::SwapNative {
+                    operation: SwapNativeCommand::ObservePublic { .. }
+                }
+            ),
+            "PUBLIC_NATIVE_VERSIONED_REQUEST",
+        );
+        let response = must(
+            backend.commands(message.command),
+            "PUBLIC_NATIVE_ACTOR_EXECUTION",
+        );
+        must(
+            message.reply.try_send(response),
+            "PUBLIC_NATIVE_IPC_RESPONSE",
+        );
+        must(
+            must(client.join(), "PUBLIC_NATIVE_CLIENT_JOIN"),
+            "PUBLIC_NATIVE_CLIENT_OBSERVATION",
+        )
+    });
+    check(
+        through_adapter.0.time == evidence.time
+            && through_adapter.0.cursor == evidence.cursor
+            && through_adapter.0.branches == evidence.branches
+            && through_adapter.0.recipient_spendable == ready
+            && through_adapter.1 >= common_now_latest,
+        "PUBLIC_NATIVE_ACTUAL_ADAPTER_MATCHES_PROTECTED_BACKEND",
+    );
+    drop(server);
+    // The old response remains seconds-only and has no synthesized public proof.
+    let historical = command(
+        backend,
+        SwapNativeCommand::Observe {
+            context: ctx.clone(),
+        },
+    );
+    check(
+        matches!(
+            historical.swap_native,
+            Some(SwapNativeResponse::Observation { .. })
+        ),
+        "PUBLIC_NATIVE_HISTORICAL_OBSERVATION_UNCHANGED",
+    );
+}
+
+#[test]
+#[ignore = "focused genuine signed native claim/refund, recipient witness readiness and nanos; immutable plan required"]
+fn genuine_public_native_time_and_recipient_readiness() {
+    let plan = Plan::load();
+    plan.verify();
+    lifecycle(
+        &plan,
+        &plan.fixture_root.join("public-native-claim"),
+        SwapBranch::Claim,
+        false,
+        false,
+        true,
+    );
+    lifecycle(
+        &plan,
+        &plan.fixture_root.join("public-native-refund"),
+        SwapBranch::Refund,
+        false,
+        false,
+        true,
+    );
+    plan.verify();
+}

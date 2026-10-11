@@ -1,6 +1,13 @@
 //! Native ETH escrow, restricted to a pinned local Anvil deployment. `latest`
 //! is a local qualification assumption; no public Ethereum finality is asserted.
 pub mod pair;
+pub mod public_account;
+pub mod public_adapter;
+pub mod public_evidence;
+pub mod public_monitor;
+#[cfg(test)]
+mod public_policy;
+pub mod public_rpc;
 use cec_swap_base::BaseRpc;
 pub use cec_swap_base::local_rpc::LocalRpc;
 pub use cec_swap_base::{
@@ -381,3 +388,6 @@ pub fn verify_funding_at(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod public_adapter_qualification;

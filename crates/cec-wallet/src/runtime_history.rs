@@ -350,3 +350,100 @@ pub(crate) fn download_suffix(
         Err(error) => Err(HistoryFailure { error, work }),
     }
 }
+
+#[cfg(test)]
+mod inner_limit_tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn native_block_48mib_ceiling_accepts_boundary_and_refuses_one_extra_byte() {
+        assert_eq!(MAX_BLOCK, 48 * 1024 * 1024);
+        // Exercise the canonical decoder used by download_suffix directly:
+        // the oversized block's outer base64 would first exceed MAX_HTTP.
+        // These are byte framing tests, with no claim of native validity.
+        let raw = vec![0x31; MAX_BLOCK + 1];
+        let boundary = cec_api::encode(&raw[..MAX_BLOCK]);
+        assert_eq!(
+            cec_api::decode(&boundary, MAX_BLOCK).unwrap(),
+            raw[..MAX_BLOCK]
+        );
+        drop(boundary);
+        let oversized = cec_api::encode(&raw);
+        assert!(cec_api::decode(&oversized, MAX_BLOCK).is_err());
+    }
+
+    #[test]
+    fn native_commit_4mib_ceiling_accepts_boundary_and_refuses_one_extra_byte() {
+        assert_eq!(MAX_COMMIT, 4 * 1024 * 1024);
+        let raw = vec![0x32; MAX_COMMIT + 1];
+        let boundary = cec_api::encode(&raw[..MAX_COMMIT]);
+        assert_eq!(
+            cec_api::decode(&boundary, MAX_COMMIT).unwrap(),
+            raw[..MAX_COMMIT]
+        );
+        drop(boundary);
+        let oversized = cec_api::encode(&raw);
+        assert!(cec_api::decode(&oversized, MAX_COMMIT).is_err());
+    }
+
+    #[test]
+    fn native_turn_2049_refused_before_cache_or_network() {
+        assert_eq!(MAX_TURN, 2048);
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "cec-history-limit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let cache = directory.join("cache");
+        let config = HistoryConfig {
+            address: listener.local_addr().unwrap(),
+            cache: cache.clone(),
+            request_timeout: Duration::from_millis(100),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let refused = match download_suffix(
+            &config,
+            0,
+            MAX_TURN + 1,
+            cancel.clone(),
+            Instant::now() + Duration::from_secs(1),
+        ) {
+            Err(refused) => refused,
+            Ok(_) => panic!("NATIVE_TURN_OVERFLOW_ACCEPTED"),
+        };
+        assert_eq!(refused.error, HistoryError::Configuration);
+        assert_eq!(refused.work.requests_attempted, 0);
+        assert_eq!(refused.work.files_written, 0);
+        assert_eq!(refused.work.bytes_written, 0);
+        assert!(!cache.exists());
+        fs::DirBuilder::new().mode(0o700).create(&cache).unwrap();
+        // The exact admitted boundary reaches one bounded HTTP request. The
+        // listener intentionally supplies no response, not an authenticated tip.
+        let admitted = match download_suffix(
+            &config,
+            0,
+            MAX_TURN,
+            cancel,
+            Instant::now() + Duration::from_secs(1),
+        ) {
+            Err(admitted) => admitted,
+            Ok(_) => panic!("NATIVE_UNANSWERED_REQUEST_SUCCEEDED"),
+        };
+        assert_eq!(admitted.error, HistoryError::Unavailable);
+        assert_eq!(admitted.work.requests_attempted, 1);
+        assert_eq!(admitted.work.files_written, 0);
+        drop(listener);
+        fs::remove_file(cache.join("cache.lock")).unwrap();
+        fs::remove_dir(cache).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+}

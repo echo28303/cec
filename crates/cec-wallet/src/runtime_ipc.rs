@@ -177,6 +177,10 @@ pub enum SwapNativeCommand {
         intent: [u8; 32],
         funding_valid_until: u64,
     },
+    /// Versioned authenticated evidence; the historical seconds-only response is unchanged.
+    ObservePublic {
+        context: NativeSwapContext,
+    },
 }
 #[derive(Clone, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
@@ -206,6 +210,11 @@ pub enum SwapNativeResponse {
     Validated,
     Queued {
         receipt: cec_swap_core::adapter::Receipt,
+    },
+    ObservationPublic {
+        version: u32,
+        evidence: cec_swap_core::public_policy::CecVerifiedEvidence,
+        common_now_latest: u64,
     },
 }
 
@@ -778,6 +787,7 @@ impl TypedRuntimeCommand {
                 let context = match operation {
                     SwapNativeCommand::ReceivedSpent { context, .. }
                     | SwapNativeCommand::Observe { context }
+                    | SwapNativeCommand::ObservePublic { context }
                     | SwapNativeCommand::Prepare { context, .. }
                     | SwapNativeCommand::Validate { context, .. }
                     | SwapNativeCommand::Submit { context, .. }
@@ -2599,6 +2609,10 @@ enum SwapNativeCommandWire {
         intent: [u8; 32],
         funding_valid_until: u64,
     },
+    /// Versioned authenticated evidence; the historical seconds-only response is unchanged.
+    ObservePublic {
+        context: NativeSwapContext,
+    },
 }
 impl<'de> Deserialize<'de> for SwapNativeCommand {
     fn deserialize<D: serde::Deserializer<'de>>(
@@ -2618,6 +2632,7 @@ impl<'de> Deserialize<'de> for SwapNativeCommand {
                 ordinary_txid,
             },
             SwapNativeCommandWire::Observe { context } => Self::Observe { context },
+            SwapNativeCommandWire::ObservePublic { context } => Self::ObservePublic { context },
             SwapNativeCommandWire::Prepare {
                 context,
                 action,
@@ -2693,6 +2708,11 @@ enum SwapNativeResponseWire {
     Queued {
         receipt: cec_swap_core::adapter::Receipt,
     },
+    ObservationPublic {
+        version: u32,
+        evidence: cec_swap_core::public_policy::CecVerifiedEvidence,
+        common_now_latest: u64,
+    },
 }
 impl<'de> Deserialize<'de> for SwapNativeResponse {
     fn deserialize<D: serde::Deserializer<'de>>(
@@ -2737,6 +2757,15 @@ impl<'de> Deserialize<'de> for SwapNativeResponse {
                 cursor,
                 common_now_latest,
                 common_now_earliest,
+            },
+            SwapNativeResponseWire::ObservationPublic {
+                version,
+                evidence,
+                common_now_latest,
+            } => Self::ObservationPublic {
+                version,
+                evidence,
+                common_now_latest,
             },
             SwapNativeResponseWire::Prepared { effect } => Self::Prepared { effect },
             SwapNativeResponseWire::Validated => Self::Validated,
@@ -3003,5 +3032,64 @@ mod lossless_native_codec_tests {
             "x".repeat(MAX_FRAME)
         );
         assert!(serde_json::from_str::<TypedRuntimeCommand>(&huge).is_err());
+    }
+}
+
+#[cfg(test)]
+mod public_native_codec_tests {
+    use super::*;
+    use cec_swap_core::adapter::{Cursor, LegState};
+    #[test]
+    fn public_native_response_is_versioned_and_never_upgrades_legacy_seconds() {
+        let cursor = Cursor {
+            height: 2,
+            block_hash: [1; 32],
+            parent_hash: [2; 32],
+            native_time: 100,
+            undo_digest: [3; 32],
+        };
+        let historical = SwapNativeResponse::Observation {
+            state: LegState::Unfunded,
+            cursor: cursor.clone(),
+            common_now_latest: 101,
+            common_now_earliest: 100,
+        };
+        let raw = serde_json::to_vec(&historical).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<SwapNativeResponse>(&raw).unwrap(),
+            SwapNativeResponse::Observation { .. }
+        ));
+        let evidence = crate::swap_native::native_public_evidence(
+            LegState::Unfunded,
+            cursor,
+            cec_core::block_context::ConsensusTime {
+                seconds: 100,
+                nanos: 19,
+            },
+            [[4; 32], [5; 32]],
+            false,
+            101,
+        )
+        .unwrap();
+        let response = SwapNativeResponse::ObservationPublic {
+            version: 2,
+            evidence,
+            common_now_latest: 101,
+        };
+        let raw = serde_json::to_vec(&response).unwrap();
+        let decoded = serde_json::from_slice::<SwapNativeResponse>(&raw).unwrap();
+        assert!(
+            matches!(decoded, SwapNativeResponse::ObservationPublic { version: 2, ref evidence, .. }
+            if evidence.time.nanoseconds == 19 && !evidence.recipient_spendable)
+        );
+        let mut omitted: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        omitted["evidence"]["time"]
+            .as_object_mut()
+            .unwrap()
+            .remove("nanoseconds");
+        assert!(serde_json::from_value::<SwapNativeResponse>(omitted).is_err());
+        let mut wrong: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        wrong["result"] = serde_json::json!("observation");
+        assert!(serde_json::from_value::<SwapNativeResponse>(wrong).is_err());
     }
 }
