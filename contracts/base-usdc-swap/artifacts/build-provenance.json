@@ -1,0 +1,66 @@
+{
+  "schema": "cec-base-contract-build-v1",
+  "source_sha256": "661531a9b0f579bfc2315f0f93ce66a3f272379c9bc47b2a3a3d73b28a96d7aa",
+  "foundry_config_sha256": "076c02259951ebd18d53c484f4eebb9d1159c991ff48fe9fbea02644ce44945d",
+  "openzeppelin_pin_sha256": "9b0281f37a35165d888d255ba46846f777cfeb77f8059a37e46735fdd911af22",
+  "compiler": "solc-0.8.30+commit.73712a01",
+  "foundry": "1.3.5-stable-9979a41b5daa5da1572d973d7ac5a3dd2afc0221",
+  "evm": "cancun",
+  "optimizer_runs": 200,
+  "creation_sha256": "e4b697813d2312b877643c202ab58879695935049249c129d4e5a7a66826031e",
+  "runtime_template_sha256": "20dd3a952608bfda954bfae7cf3c68c79c223001c143daf973b19ac88e50dfb6",
+  "immutable_references": {
+    "25": [
+      {
+        "start": 427,
+        "length": 32
+      },
+      {
+        "start": 567,
+        "length": 32
+      },
+      {
+        "start": 966,
+        "length": 32
+      },
+      {
+        "start": 1113,
+        "length": 32
+      },
+      {
+        "start": 1572,
+        "length": 32
+      },
+      {
+        "start": 1635,
+        "length": 32
+      },
+      {
+        "start": 1782,
+        "length": 32
+      },
+      {
+        "start": 2942,
+        "length": 32
+      },
+      {
+        "start": 3091,
+        "length": 32
+      },
+      {
+        "start": 3257,
+        "length": 32
+      },
+      {
+        "start": 3319,
+        "length": 32
+      },
+      {
+        "start": 3468,
+        "length": 32
+      }
+    ]
+  },
+  "abi_sha256": "cfffdc0804516a5ccabe58f469c8f57b33754c1747bfa1742a147c1fc1113f36",
+  "runtime_note": "Runtime token immutable must be patched to exact selected token before code comparison. Local hashes in ignored run evidence; no public deployment."
+}

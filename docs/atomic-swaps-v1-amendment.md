@@ -1,0 +1,61 @@
+# CEC Atomic Swaps v1 normative amendment
+
+Authority: the owner's current complete implementation request and the
+CEC-Atomic-Swaps-BTC-Base-USDC-v1.0 package (archive SHA-256
+`8b417414393badd3dfc2bdf43f1ac779a234bfafe23a088e28fb6a54e0fac401`).
+This is a new local goal. Historical LLWR/M4 and A0–A5 campaigns, evidence,
+allowances, and outcomes are unchanged.
+
+CEC remains a payment-only confidential-note protocol with its existing equal
+weight validators, genuine Ironwood cryptography, upstream Orchard 0.16.0,
+durable signing history, and checkpoint-based spendability. This amendment
+authorizes only the package's fixed-purpose native CEC/BTC and CEC/Base-USDC
+escrow, authorization, ledger, replay, wallet, API, and external-adapter changes.
+It introduces no VM, wrapped asset, custodian, AMM, partial fill, or CEX dependency.
+
+A new descriptor capability gates all swap operations. Existing network
+identities retain their legacy interpretation. New tests use fresh swap-enabled
+identities; existing signing state is never reset. Production profiles and
+mainnet writes stay disabled. Activation and local acceptance require genuine
+native construction qualification and resolution of material review findings.
+
+The CEC contributor generates the secret and funds CEC first. The external
+contributor funds the shorter BTC or USDC escrow second. Maker/taker labels do
+not change these asset roles. Before permanent funding, a swap seal/fence must
+honor prior valid ordinary publication entitlements using complete authenticated
+durable reports. Absence, elapsed time, or an RPC acknowledgement is insufficient.
+
+Both native branches prove the fixed-fee monetary relation over the same
+canonical input-nullifier set. Native spend and binding authorizations jointly
+bind all public terms and both unsigned proof-bearing bodies in an acyclic
+domain. Ordinary and recovery entry paths cannot authorize either branch.
+Finalized funding consumes original inputs permanently, charges the fee once,
+stores both verified branches, and reserves exactly two future output leaves.
+It appends neither branch. Exactly one later claim or refund appends its frozen
+outputs and consumes that reservation without another input spend or fee.
+Terminal records and branch artifacts remain durable. Expiry never unlocks inputs.
+
+Authenticated consensus seconds/nanoseconds accompany live validation, cache
+identity, durable checkpoints, full and incremental replay, and wallet history
+verification. CEC claims require time strictly before the signed expiry; refunds
+require time at or after expiry. Bitcoin's timestamp CLTV instead requires actual
+previous-block MTP strictly greater than locktime, and its claim branch remains
+valid afterward. Base uses strict claim-before/refund-at-or-after contract time.
+
+The encrypted wallet journal records exposure intent before any secret-bearing
+external effect. Possible exposure remains monotone after failure and reorg, but
+does not authorize a late first disclosure. Stale backups without authenticated
+current exposure history restore conservatively. Recovery retains original
+terms, branches, secrets, capabilities, locators, and suite identities.
+
+Qualification uses a fresh finite scenario plan, realistic 15-second checkpoints,
+measured two-proof resource bounds, the canonical immutable artifact store, and
+final nine-validator runs for both pairs using the actual descriptor quorum.
+Old 65,536-byte or six-transaction limits are not restored. Every required local
+acceptance row, independent material review, and the final standalone ordinary
+payment smoke must pass before `LOCAL_IMPLEMENTATION_PASS` is reported.
+
+Public deployment, paid resources, publication, and real funds are excluded.
+Base Sepolia commands and verification are prepared separately from execution.
+Finite liveness/finality/monitoring/fee assumptions and USDC issuer interference
+remain explicit limits on cross-chain safety; swaps are observably linkable.

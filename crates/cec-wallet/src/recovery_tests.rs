@@ -284,6 +284,9 @@ fn journal() -> WalletDisk {
         observed: None,
         operations: Vec::new(),
         receipts: Vec::new(),
+        escrows: Vec::new(),
+        escrow_preparations: Vec::new(),
+        swap_restore_uncertain: false,
     }
 }
 
@@ -929,6 +932,7 @@ fn recovery_history_prefix_rejects_incompatible_higher_history_and_missing_block
         block_hash: [1; 32],
         block_file_sha256: [2; 32],
         commit_file_sha256: [3; 32],
+        consensus_time: None,
         data_hash: [4; 32],
         validator_hash: [5; 32],
         result_hash: [6; 32],

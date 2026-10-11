@@ -57,7 +57,7 @@ class SourceInputsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'CRYPTO_SOURCE_CENSUS'):
                 check_crypto_source_census(root)
 
-    def test_only_the_two_reviewed_layouts_are_supported(self):
+    def test_only_exact_reviewed_layouts_are_supported(self):
         for layout, (runtime, tests) in SOURCE_LAYOUTS.items():
             with tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -69,6 +69,32 @@ class SourceInputsTests(unittest.TestCase):
                 self.assertEqual(actual, layout)
                 self.assertEqual(native, runtime | tests)
                 self.assertEqual(facts, runtime | {'crates/cec-crypto/examples/profile_facts.rs'})
+
+    def test_swap_runtime_and_tests_are_bound_in_all_required_sets(self):
+        runtime, tests = SOURCE_LAYOUTS['candidate-paged-swaps-v1']
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in runtime | tests:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            layout, native, facts, inputs = source_sets(root)
+            self.assertEqual(layout, 'candidate-paged-swaps-v1')
+            for module in ('swap.rs', 'tree_pages.rs'):
+                path = 'crates/cec-crypto/src/' + module
+                self.assertIn(path, native)
+                self.assertIn(path, facts)
+                self.assertIn(path, inputs)
+            swap_tests = 'crates/cec-crypto/src/swap_tests.rs'
+            self.assertIn(swap_tests, native)
+            self.assertIn(swap_tests, inputs)
+            self.assertNotIn(swap_tests, facts)
+            for missing in ('swap.rs', 'swap_tests.rs'):
+                path = root / 'crates/cec-crypto/src' / missing
+                path.unlink()
+                with self.assertRaisesRegex(ValueError, 'CRYPTO_SOURCE_CENSUS'):
+                    source_sets(root)
+                path.touch()
 
     def test_rust_compile_time_maps_match_qualification_census(self):
         root = Path(__file__).resolve().parents[2]

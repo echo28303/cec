@@ -101,24 +101,43 @@ func llwrFairnessWrap(raw []byte, requestPath string) ([]byte, string, error) {
 		return nil, "", errors.New("T12_WRAPPER_DESCRIPTOR")
 	}
 	var d struct {
-		Schema   string          `json:"schema_version"`
-		Contract string          `json:"recovery_contract"`
-		Protocol uint32          `json:"protocol_version"`
-		Epoch    uint64          `json:"epoch"`
-		Nonce    string          `json:"network_nonce_hex"`
-		Mode     string          `json:"mode"`
-		Profile  string          `json:"profile_id_hex"`
-		Fee      string          `json:"fixed_fee_atomic"`
-		Limits   json.RawMessage `json:"consensus_limits"`
-		Roster   []struct {
+		Schema        string          `json:"schema_version"`
+		Contract      string          `json:"recovery_contract"`
+		SwapContract  *string         `json:"swap_contract,omitempty"`
+		SwapFeePolicy *string         `json:"swap_fee_policy_id_hex,omitempty"`
+		Protocol      uint32          `json:"protocol_version"`
+		Epoch         uint64          `json:"epoch"`
+		Nonce         string          `json:"network_nonce_hex"`
+		Mode          string          `json:"mode"`
+		Profile       string          `json:"profile_id_hex"`
+		Fee           string          `json:"fixed_fee_atomic"`
+		Limits        json.RawMessage `json:"consensus_limits"`
+		Roster        []struct {
 			CEC   string `json:"cec_public_key_hex"`
 			Comet string `json:"comet_public_key_hex"`
 			Peer  string `json:"transport_peer_id"`
 		} `json:"roster"`
 	}
-	if llwrDecode(descriptor, &d) != nil || d.Schema != "cec-network-descriptor-v2" || d.Contract != "cec-recovery-convergence-v2" ||
+	if llwrDecode(descriptor, &d) != nil || d.Contract != "cec-recovery-convergence-v2" ||
 		d.Protocol != 0 || d.Epoch != 0 || d.Mode != "cec" || d.Fee != "1" || len(d.Roster) != 4 {
 		return nil, "", errors.New("T12_WRAPPER_ROSTER")
+	}
+	switch d.Schema {
+	case "cec-network-descriptor-v2":
+		if d.SwapContract != nil || d.SwapFeePolicy != nil {
+			return nil, "", errors.New("T12_WRAPPER_DESCRIPTOR")
+		}
+	case "cec-network-descriptor-v3":
+		// Fresh v3 genesis only. The historical v2 signed empty-prefix
+		// schedule uses height-only hashes and cannot stand in for timed v3.
+		if d.SwapContract == nil || *d.SwapContract != "cec-frozen-native-swaps-v1" || d.SwapFeePolicy == nil || len(r.EmptyPrefixRows) != 0 {
+			return nil, "", errors.New("T12_WRAPPER_SWAP_DESCRIPTOR")
+		}
+		if _, err = llwrHash(*d.SwapFeePolicy); err != nil {
+			return nil, "", errors.New("T12_WRAPPER_SWAP_FEE_POLICY")
+		}
+	default:
+		return nil, "", errors.New("T12_WRAPPER_DESCRIPTOR")
 	}
 	if _, err = llwrHash(d.Nonce); err != nil {
 		return nil, "", errors.New("T12_WRAPPER_NONCE")
@@ -357,5 +376,433 @@ func TestLLWRBackendFairnessRAMSignerBoundsAndPublicBinding(t *testing.T) {
 	}
 	if _, err := llwrFairnessNativeKeys(seeds, public[:3]); err == nil {
 		t.Fatal("T12_RAM_SIGNER_SHORT_ROSTER_ACCEPTED")
+	}
+}
+
+func TestLLWRBackendFairnessFreshV2V3GenesisRoles(t *testing.T) {
+	// Genesis DATA/codec compatibility only; Rust independently verifies CEC.
+	root := t.TempDir()
+	validators, keys := llwrKeys()
+	defer llwrFairnessClearKeys(keys)
+	public := make([]string, 4)
+	members := make([]map[string]interface{}, 4)
+	for i, v := range validators {
+		public[i] = hex.EncodeToString(v.PubKey.Bytes())
+		members[i] = map[string]interface{}{"cec_public_key_hex": public[i], "comet_public_key_hex": public[i], "transport_peer_id": "fixture-only"}
+	}
+	config := hex.EncodeToString(bytes.Repeat([]byte{9}, 32))
+	descriptor := map[string]interface{}{"schema_version": "cec-network-descriptor-v2", "recovery_contract": "cec-recovery-convergence-v2", "protocol_version": 0, "epoch": 0, "network_nonce_hex": hex.EncodeToString(bytes.Repeat([]byte{8}, 32)), "mode": "cec", "profile_id_hex": hex.EncodeToString(bytes.Repeat([]byte{7}, 32)), "fixed_fee_atomic": "1", "consensus_limits": map[string]interface{}{}, "roster": members}
+	request := func(d map[string]interface{}, rows []llwrScheduleRow) []byte {
+		encoded, _ := json.Marshal(d)
+		app, _ := json.Marshal(llwrFairnessApp{Schema: "cec-engine-app-state-v0", Descriptor: hex.EncodeToString(encoded), Config: config, Profile: "00", Metadata: "00", Bundles: "00"})
+		raw, _ := json.Marshal(llwrFairnessRequest{Schema: "cec-llwr-backend-fairness-wrapper-v1", Output: filepath.Join(root, "engine-genesis.json"), ChainID: "cec0-" + config[:40], AppHash: config, AppState: app, NativePublic: public, EmptyPrefixRows: rows})
+		return raw
+	}
+	path := filepath.Join(root, "request.json")
+	for _, version := range []string{"cec-network-descriptor-v2", "cec-network-descriptor-v3"} {
+		descriptor["schema_version"] = version
+		if version == "cec-network-descriptor-v3" {
+			descriptor["swap_contract"] = "cec-frozen-native-swaps-v1"
+			descriptor["swap_fee_policy_id_hex"] = config
+		}
+		raw := request(descriptor, nil)
+		encoded, target, err := llwrFairnessWrap(raw, path)
+		if err != nil || target != filepath.Join(root, "engine-genesis.json") {
+			t.Fatal("fresh genesis descriptor rejected", version, err)
+		}
+		genesis, _, err := loadGenesis(encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var app llwrFairnessApp
+		if llwrDecode(genesis.AppState, &app) != nil {
+			t.Fatal("app state changed")
+		}
+		expected, _ := json.Marshal(descriptor)
+		decoded, err := hex.DecodeString(app.Descriptor)
+		if err != nil || !bytes.Equal(decoded, expected) {
+			t.Fatal("descriptor version/bytes changed")
+		}
+		if !genesis.GenesisTime.Equal(time.Unix(1700000000, 0).UTC()) {
+			t.Fatal("legacy genesis timestamp changed")
+		}
+	}
+	for _, mutate := range []func(map[string]interface{}){func(d map[string]interface{}) { delete(d, "swap_contract") }, func(d map[string]interface{}) { delete(d, "swap_fee_policy_id_hex") }, func(d map[string]interface{}) { d["swap_contract"] = "wrong" }, func(d map[string]interface{}) { d["swap_fee_policy_id_hex"] = "00" }, func(d map[string]interface{}) { d["schema_version"] = "cec-network-descriptor-v2" }, func(d map[string]interface{}) { d["schema_version"] = "cec-network-descriptor-v4" }} {
+		raw, _ := json.Marshal(descriptor)
+		var bad map[string]interface{}
+		json.Unmarshal(raw, &bad)
+		mutate(bad)
+		if _, _, err := llwrFairnessWrap(request(bad, nil), path); err == nil {
+			t.Fatal("invalid descriptor accepted")
+		}
+	}
+	rows := []llwrScheduleRow{{Schema: "cec-llwr-signed-schedule-row-v1", Height: 1, HeaderAppHashHex: config, PostAppHashHex: config, EntriesHex: []string{}}, {Schema: "cec-llwr-signed-schedule-row-v1", Height: 2, HeaderAppHashHex: config, PostAppHashHex: config, EntriesHex: []string{}}}
+	if _, _, err := llwrFairnessWrap(request(descriptor, rows), path); err == nil {
+		t.Fatal("legacy height-only prefix accepted for v3")
+	}
+	delete(descriptor, "swap_contract")
+	delete(descriptor, "swap_fee_policy_id_hex")
+	descriptor["schema_version"] = "cec-network-descriptor-v2"
+	if _, _, err := llwrFairnessWrap(request(descriptor, rows), path); err != nil {
+		t.Fatal("legacy v2 prefix changed", err)
+	}
+}
+
+func TestS2BoundedSignedTimestampSchedules(t *testing.T) {
+	// Native signatures/times and finite schedules only. No CEC monetary claim.
+	validators, keys := llwrKeys()
+	defer llwrFairnessClearKeys(keys)
+	params := types.DefaultConsensusParams()
+	params.Block.MaxBytes = 32 * 1024 * 1024
+	params.ABCI.VoteExtensionsEnableHeight = 0
+	initial := bytes.Repeat([]byte{1}, 32)
+	genesis := &types.GenesisDoc{GenesisTime: time.Unix(1700000000, 0).UTC(), ChainID: "s2-timestamped-native-component", InitialHeight: 1, ConsensusParams: params, Validators: validators, AppHash: initial, AppState: json.RawMessage(`{}`)}
+	encoded, err := cmtjson.Marshal(genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked, roster, err := loadGenesis(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	times := []time.Time{genesis.GenesisTime, time.Unix(1700000000, 1).UTC(), time.Unix(1700000000, 999999999).UTC(), time.Unix(1700000001, 0).UTC(), time.Unix(1700000055, 500).UTC(), time.Unix(1700000060, 0).UTC()}
+	rows := make([]llwrScheduleRow, 6)
+	for i := range rows {
+		rows[i] = llwrScheduleRow{Schema: "cec-llwr-signed-schedule-row-v1", Height: int64(i + 1), HeaderAppHashHex: hex.EncodeToString(initial), PostAppHashHex: hex.EncodeToString(initial), EntriesHex: []string{}}
+	}
+	prefix := func(raw []byte, height int64) nativePrefix {
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		for {
+			var row struct {
+				Prefix nativePrefix `json:"prefix"`
+			}
+			err := decoder.Decode(&row)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if row.Prefix.Height == height {
+				return row.Prefix
+			}
+		}
+		t.Fatal("missing authenticated timestamp prefix")
+		return nativePrefix{}
+	}
+	for count := 1; count <= 6; count++ {
+		root := t.TempDir()
+		path := filepath.Join(root, "genesis.json")
+		directory := filepath.Join(root, "blocks")
+		if llwrWrite(path, encoded) != nil || os.Mkdir(directory, 0700) != nil {
+			t.Fatal("schedule storage")
+		}
+		if _, err := llwrBuildBlocksWithTimes(checked, roster, keys, rows[:count], times[:count], directory); err != nil {
+			t.Fatal(count, err)
+		}
+		var full bytes.Buffer
+		if err := runFrom(path, digest(encoded), directory, int64(count), nil, true, &full); err != nil {
+			t.Fatal(count, err)
+		}
+		tip := prefix(full.Bytes(), int64(count))
+		if tip.TimeSeconds != times[count-1].Unix() || tip.TimeNanos != int32(times[count-1].Nanosecond()) {
+			t.Fatal("exact scheduled time changed")
+		}
+		if count > 1 {
+			first := prefix(full.Bytes(), int64(count-1))
+			var suffix bytes.Buffer
+			if err := runFrom(path, digest(encoded), directory, int64(count), &first, true, &suffix); err != nil {
+				t.Fatal(err)
+			}
+			if prefix(suffix.Bytes(), int64(count)) != tip {
+				t.Fatal("signed suffix timestamp differs")
+			}
+		}
+	}
+	for _, bad := range [][]time.Time{times[:0], append(append([]time.Time{}, times...), times[5].Add(time.Second)), {times[0], times[0]}, {times[0].Add(time.Nanosecond)}, {times[0], time.Unix(-1, 0).UTC()}, {times[0], time.Unix(253402300800, 0).UTC()}} {
+		root := t.TempDir()
+		if _, err := llwrBuildBlocksWithTimes(checked, roster, keys, rows[:min(len(bad), 6)], bad, root); err == nil {
+			t.Fatal("invalid time schedule accepted")
+		}
+		files, _ := os.ReadDir(root)
+		if len(files) != 0 {
+			t.Fatal("invalid schedule published before validation")
+		}
+	}
+}
+
+// Separate explicit v3 signed-packet role. Post-state hashes and CEC entry
+// validity remain the CEC driver's responsibility; native replay authenticates
+// the exact offered bytes and consensus clocks here.
+type llwrSwapSignedRow struct {
+	Schema           string   `json:"schema"`
+	Height           int64    `json:"height"`
+	HeaderAppHashHex string   `json:"header_app_hash_hex"`
+	PostAppHashHex   string   `json:"post_app_hash_hex"`
+	EntriesHex       []string `json:"entries_hex"`
+	Seconds          *int64   `json:"time_seconds"`
+	Nanos            *int32   `json:"time_nanos"`
+}
+type llwrSwapSignedRequest struct {
+	Schema       string              `json:"schema"`
+	Genesis      string              `json:"engine_genesis_file"`
+	GenesisSHA   string              `json:"engine_genesis_sha256"`
+	Output       string              `json:"output_directory"`
+	NativePublic []string            `json:"native_public_keys_hex"`
+	Rows         []llwrSwapSignedRow `json:"rows"`
+}
+
+func llwrSwapSignedPacket(raw []byte, requestPath string, seedInput io.Reader) error {
+	var request llwrSwapSignedRequest
+	if llwrDecode(raw, &request) != nil || request.Schema != "cec-swap-signed-prefix-request-v1" || len(request.Rows) < 1 || len(request.Rows) > 6 ||
+		request.Genesis != filepath.Join(filepath.Dir(requestPath), "engine-genesis.json") || request.Output == request.Genesis ||
+		filepath.Dir(request.Output) != filepath.Dir(requestPath) || llwrCanonical(request.Output, true) != nil {
+		return errors.New("S2_SIGNED_REQUEST")
+	}
+	if _, err := os.Lstat(request.Output); !os.IsNotExist(err) {
+		return errors.New("S2_SIGNED_FRESH_OUTPUT")
+	}
+	parent, err := os.Lstat(filepath.Dir(request.Output))
+	if err != nil || !parent.IsDir() || parent.Mode().Perm() != 0700 {
+		return errors.New("S2_SIGNED_PRIVATE_DIRECTORY")
+	}
+	owner, ok := parent.Sys().(*syscall.Stat_t)
+	if !ok || owner.Uid != uint32(os.Getuid()) {
+		return errors.New("S2_SIGNED_DIRECTORY_OWNER")
+	}
+	genesisRaw, err := llwrFairnessRead(request.Genesis)
+	if err != nil || digest(genesisRaw) != request.GenesisSHA {
+		return errors.New("S2_SIGNED_GENESIS_PIN")
+	}
+	genesis, roster, err := loadGenesis(genesisRaw)
+	if err != nil {
+		return errors.New("S2_SIGNED_GENESIS")
+	}
+	var app llwrFairnessApp
+	if llwrDecode(genesis.AppState, &app) != nil {
+		return errors.New("S2_SIGNED_APP")
+	}
+	descriptor, err := llwrHex(app.Descriptor, 1024*1024)
+	if err != nil {
+		return errors.New("S2_SIGNED_DESCRIPTOR")
+	}
+	var role map[string]interface{}
+	if json.Unmarshal(descriptor, &role) != nil || role["schema_version"] != "cec-network-descriptor-v3" {
+		return errors.New("S2_SIGNED_V3_ROLE")
+	}
+	// Reuse strict fresh-wrapper binding; require exact existing genesis bytes,
+	// including its native roster, consensus parameters and initial timestamp.
+	wrapped, err := json.Marshal(llwrFairnessRequest{Schema: "cec-llwr-backend-fairness-wrapper-v1", Output: request.Genesis, ChainID: genesis.ChainID, AppHash: hex.EncodeToString(genesis.AppHash), AppState: genesis.AppState, NativePublic: request.NativePublic})
+	if err != nil {
+		return errors.New("S2_SIGNED_GENESIS")
+	}
+	canonical, _, err := llwrFairnessWrap(wrapped, requestPath)
+	if err != nil || !bytes.Equal(canonical, genesisRaw) {
+		return errors.New("S2_SIGNED_GENESIS_BINDING")
+	}
+	rows := make([]llwrScheduleRow, len(request.Rows))
+	times := make([]time.Time, len(rows))
+	previous := hex.EncodeToString(genesis.AppHash)
+	for i, row := range request.Rows {
+		if row.Schema != "cec-swap-signed-schedule-row-v1" || row.Height != int64(i+1) || row.HeaderAppHashHex != previous ||
+			row.Seconds == nil || row.Nanos == nil || *row.Seconds < 0 || *row.Seconds > 253402300799 || *row.Nanos < 0 || *row.Nanos >= 1000000000 || len(row.EntriesHex) > 16 {
+			return errors.New("S2_SIGNED_ROW")
+		}
+		if _, err := llwrHash(row.PostAppHashHex); err != nil {
+			return errors.New("S2_SIGNED_ROW_HASH")
+		}
+		for _, entry := range row.EntriesHex {
+			value, err := llwrHex(entry, 512*1024)
+			if err != nil || len(value) == 0 {
+				return errors.New("S2_SIGNED_ENTRY")
+			}
+		}
+		times[i] = time.Unix(*row.Seconds, int64(*row.Nanos)).UTC()
+		if (i == 0 && !times[i].Equal(genesis.GenesisTime)) || (i > 0 && !times[i].After(times[i-1])) ||
+			(i == len(rows)-1 && *row.Seconds == 253402300799 && *row.Nanos == 999999999) {
+			return errors.New("S2_SIGNED_TIME")
+		}
+		rows[i] = llwrScheduleRow{Schema: "cec-llwr-signed-schedule-row-v1", Height: row.Height, HeaderAppHashHex: row.HeaderAppHashHex, PostAppHashHex: row.PostAppHashHex, EntriesHex: row.EntriesHex}
+		previous = row.PostAppHashHex
+	}
+	seeds, err := io.ReadAll(io.LimitReader(seedInput, 129))
+	defer func() {
+		for i := range seeds {
+			seeds[i] = 0
+		}
+	}()
+	if err != nil || len(seeds) != 128 {
+		return errors.New("S2_SIGNED_RAM_SEED_BOUND")
+	}
+	keys, err := llwrFairnessNativeKeys(seeds, request.NativePublic)
+	if err != nil {
+		return err
+	}
+	defer llwrFairnessClearKeys(keys)
+	if err := os.Mkdir(request.Output, 0700); err != nil {
+		return errors.New("S2_SIGNED_OUTPUT_CREATE")
+	}
+	manifest, err := llwrBuildBlocksWithTimes(genesis, roster, keys, rows, times, request.Output)
+	if err != nil {
+		return errors.New("S2_SIGNED_BUILD")
+	}
+	var verified bytes.Buffer
+	if runFrom(request.Genesis, request.GenesisSHA, request.Output, int64(len(rows)), nil, true, &verified) != nil {
+		return errors.New("S2_SIGNED_NATIVE_VERIFICATION")
+	}
+	manifest["schema"] = "cec-swap-signed-native-prefix-fixture-v1"
+	manifest["status"] = "NATIVE_SIGNED_VERIFIED_CEC_NOT_EVALUATED"
+	manifest["request_sha256"] = digest(raw)
+	manifest["engine_genesis_sha256"] = request.GenesisSHA
+	manifest["request_builder_source_sha256"] = digest(llwrFairnessBuilderSource)
+	manifest["authenticated_prefix_stream_sha256"] = digest(verified.Bytes())
+	encoded, err := json.Marshal(manifest)
+	if err != nil || llwrWrite(filepath.Join(request.Output, "signed-swap-prefix-manifest.json"), encoded) != nil {
+		return errors.New("S2_SIGNED_MANIFEST")
+	}
+	for _, path := range []string{request.Output, filepath.Dir(request.Output)} {
+		f, err := os.Open(path)
+		if err != nil {
+			return errors.New("S2_SIGNED_DIRECTORY")
+		}
+		err = f.Sync()
+		closeErr := f.Close()
+		if err != nil || closeErr != nil {
+			return errors.New("S2_SIGNED_DIRECTORY_SYNC")
+		}
+	}
+	again, err := llwrFairnessRead(request.Genesis)
+	if err != nil || !bytes.Equal(again, genesisRaw) {
+		return errors.New("S2_SIGNED_GENESIS_CHANGED")
+	}
+	return nil
+}
+
+func TestLLWRBackendFairnessSignedSwapReplayFixture(t *testing.T) {
+	path := os.Getenv("CEC_S2_SIGNED_REPLAY_REQUEST")
+	if path == "" {
+		t.Skip("explicit private signed-v3 request absent")
+	}
+	if digest(llwrFairnessBuilderSource) != os.Getenv("CEC_S2_SIGNED_REPLAY_SOURCE_SHA256") {
+		t.Fatal("S2_SIGNED_SOURCE_PIN")
+	}
+	raw, err := llwrFairnessRead(path)
+	if err != nil || digest(raw) != os.Getenv("CEC_S2_SIGNED_REPLAY_REQUEST_SHA256") {
+		t.Fatal("S2_SIGNED_REQUEST_PIN")
+	}
+	if err := llwrSwapSignedPacket(raw, path, os.Stdin); err != nil {
+		t.Fatal(err.Error())
+	}
+	again, err := llwrFairnessRead(path)
+	if err != nil || !bytes.Equal(again, raw) {
+		t.Fatal("S2_SIGNED_REQUEST_CHANGED")
+	}
+}
+
+func TestS2SignedRequestRoleAndNativePacket(t *testing.T) {
+	validators, keys := llwrKeys()
+	defer llwrFairnessClearKeys(keys)
+	seeds := make([]byte, 0, 128)
+	defer func() {
+		for i := range seeds {
+			seeds[i] = 0
+		}
+	}()
+	public := make([]string, 4)
+	members := make([]map[string]interface{}, 4)
+	for i, v := range validators {
+		public[i] = hex.EncodeToString(v.PubKey.Bytes())
+		seeds = append(seeds, keys[string(v.Address)][:32]...)
+		members[i] = map[string]interface{}{"cec_public_key_hex": public[i], "comet_public_key_hex": public[i], "transport_peer_id": "fixture-only"}
+	}
+	config := hex.EncodeToString(bytes.Repeat([]byte{9}, 32))
+	fixture := func(version string) (llwrSwapSignedRequest, string) {
+		root := t.TempDir()
+		if os.Chmod(root, 0700) != nil {
+			t.Fatal("fixture private directory")
+		}
+		path := filepath.Join(root, "signed-request.json")
+		d := map[string]interface{}{"schema_version": version, "recovery_contract": "cec-recovery-convergence-v2", "protocol_version": 0, "epoch": 0, "network_nonce_hex": config, "mode": "cec", "profile_id_hex": config, "fixed_fee_atomic": "1", "consensus_limits": map[string]interface{}{}, "roster": members}
+		if version == "cec-network-descriptor-v3" {
+			d["swap_contract"] = "cec-frozen-native-swaps-v1"
+			d["swap_fee_policy_id_hex"] = config
+		}
+		desc, _ := json.Marshal(d)
+		app, _ := json.Marshal(llwrFairnessApp{Schema: "cec-engine-app-state-v0", Descriptor: hex.EncodeToString(desc), Config: config, Profile: "00", Metadata: "00", Bundles: "00"})
+		wrap, _ := json.Marshal(llwrFairnessRequest{Schema: "cec-llwr-backend-fairness-wrapper-v1", Output: filepath.Join(root, "engine-genesis.json"), ChainID: "cec0-" + config[:40], AppHash: config, AppState: app, NativePublic: public})
+		genesis, target, err := llwrFairnessWrap(wrap, path)
+		if err != nil || llwrWrite(target, genesis) != nil {
+			t.Fatal("fixture genesis")
+		}
+		rows := make([]llwrSwapSignedRow, 6)
+		for i := range rows {
+			sec, nano := int64(1700000000), int32(i)
+			rows[i] = llwrSwapSignedRow{Schema: "cec-swap-signed-schedule-row-v1", Height: int64(i + 1), HeaderAppHashHex: config, PostAppHashHex: config, EntriesHex: []string{"abcd"}, Seconds: &sec, Nanos: &nano}
+		}
+		return llwrSwapSignedRequest{Schema: "cec-swap-signed-prefix-request-v1", Genesis: target, GenesisSHA: digest(genesis), Output: filepath.Join(root, "signed-blocks"), NativePublic: public, Rows: rows}, path
+	}
+	request, path := fixture("cec-network-descriptor-v3")
+	raw, _ := json.Marshal(request)
+	if err := llwrSwapSignedPacket(raw, path, bytes.NewReader(seeds)); err != nil {
+		t.Fatal(err)
+	}
+	if err := llwrSwapSignedPacket(raw, path, bytes.NewReader(seeds)); err == nil {
+		t.Fatal("existing output accepted")
+	}
+	manifest, err := llwrFairnessRead(filepath.Join(request.Output, "signed-swap-prefix-manifest.json"))
+	if err != nil || !bytes.Contains(manifest, []byte("NATIVE_SIGNED_VERIFIED_CEC_NOT_EVALUATED")) {
+		t.Fatal("manifest role")
+	}
+	var commit types.SignedHeader
+	commitRaw, err := llwrFairnessRead(filepath.Join(request.Output, "commit-6.json"))
+	var envelope struct {
+		SignedHeader types.SignedHeader `json:"signed_header"`
+		Canonical    bool               `json:"canonical"`
+	}
+	if err != nil || cmtjson.Unmarshal(commitRaw, &envelope) != nil {
+		t.Fatal("commit read")
+	}
+	commit = envelope.SignedHeader
+	if !commit.Commit.Signatures[0].Timestamp.Equal(time.Unix(1700000000, 6).UTC()) {
+		t.Fatal("terminal canonical +1ns")
+	}
+	cases := []func(*llwrSwapSignedRequest){
+		func(r *llwrSwapSignedRequest) { r.Rows = nil },
+		func(r *llwrSwapSignedRequest) { r.Rows = append(r.Rows, r.Rows[5]) },
+		func(r *llwrSwapSignedRequest) { r.Rows[0].Seconds = nil },
+		func(r *llwrSwapSignedRequest) { v := int32(1000000000); r.Rows[0].Nanos = &v },
+		func(r *llwrSwapSignedRequest) { r.Rows[1].Nanos = r.Rows[0].Nanos },
+		func(r *llwrSwapSignedRequest) {
+			r.Rows[1].HeaderAppHashHex = hex.EncodeToString(bytes.Repeat([]byte{1}, 32))
+		},
+		func(r *llwrSwapSignedRequest) { r.Rows[0].EntriesHex = []string{"AB"} },
+		func(r *llwrSwapSignedRequest) { r.GenesisSHA = hex.EncodeToString(bytes.Repeat([]byte{1}, 32)) },
+		func(r *llwrSwapSignedRequest) { r.NativePublic = []string{} },
+	}
+	for i, mutate := range cases {
+		r, p := fixture("cec-network-descriptor-v3")
+		mutate(&r)
+		data, _ := json.Marshal(r)
+		if llwrSwapSignedPacket(data, p, bytes.NewReader(seeds)) == nil {
+			t.Fatal("negative request", i)
+		}
+		if _, err := os.Lstat(r.Output); !os.IsNotExist(err) {
+			t.Fatal("invalid request published", i)
+		}
+	}
+	for _, count := range []int{0, 127, 129} {
+		r, p := fixture("cec-network-descriptor-v3")
+		data, _ := json.Marshal(r)
+		if llwrSwapSignedPacket(data, p, bytes.NewReader(make([]byte, count))) == nil {
+			t.Fatal("seed frame", count)
+		}
+		if _, err := os.Lstat(r.Output); !os.IsNotExist(err) {
+			t.Fatal("invalid seeds published")
+		}
+	}
+	r, p := fixture("cec-network-descriptor-v2")
+	data, _ := json.Marshal(r)
+	if llwrSwapSignedPacket(data, p, bytes.NewReader(seeds)) == nil {
+		t.Fatal("legacy role relabeled")
 	}
 }

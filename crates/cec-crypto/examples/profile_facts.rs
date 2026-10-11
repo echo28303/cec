@@ -19,6 +19,14 @@ fn main() {
             include_bytes!("../src/tree.rs").as_slice(),
         ),
         (
+            "crates/cec-crypto/src/tree_pages.rs",
+            include_bytes!("../src/tree_pages.rs").as_slice(),
+        ),
+        (
+            "crates/cec-crypto/src/swap.rs",
+            include_bytes!("../src/swap.rs").as_slice(),
+        ),
+        (
             "crates/cec-crypto/src/verification.rs",
             include_bytes!("../src/verification.rs").as_slice(),
         ),

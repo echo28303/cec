@@ -129,6 +129,16 @@ impl VerifiedIncremental {
             &descriptor,
         )?;
         let prefix = NativePrefix::from_protected(head, genesis)?;
+        if data.height > 0
+            && genesis.ledger().descriptor().swaps_enabled()
+            && ledger.block_context()
+                != (cec_core::block_context::BlockContext {
+                    height: data.height,
+                    time: Some(prefix.consensus_time()),
+                })
+        {
+            return Err(ReplayError::ProtectedState);
+        }
         let mut evidence = evidence_store(directory, genesis)?;
         let evidence_root = storage(Root::decode(&data.block_evidence_descriptor))?;
         if evidence_root.count() != data.height
@@ -146,6 +156,12 @@ impl VerifiedIncremental {
                 || last.block_hash != data.block_hash
                 || last.result_hash != data.result_hash
                 || last.validator_hash != data.validators_hash
+                || last.consensus_time
+                    != genesis
+                        .ledger()
+                        .descriptor()
+                        .swaps_enabled()
+                        .then(|| prefix.consensus_time())
             {
                 return Err(ReplayError::ProtectedState);
             }
@@ -235,6 +251,22 @@ impl VerifiedIncremental {
         self.check_current()?;
         Ok(anchor)
     }
+    pub fn authenticated_native_cursor(&mut self) -> Result<(Id, Id), ReplayError> {
+        self.check_current()?;
+        let block = self.prefix.block_hash()?;
+        let parent = if self.height() <= 1 {
+            [0; 32]
+        } else {
+            evidence_at(
+                &mut self.evidence,
+                &self.evidence_root,
+                self.prefix.height() - 1,
+            )?
+            .block_hash
+        };
+        self.check_current()?;
+        Ok((block, parent))
+    }
     /// Exact dense payment row count bound by the canonical public descriptor.
     pub fn payment_count(&self) -> u64 {
         self.ledger.descriptor().index_roots()[8].count()
@@ -244,6 +276,21 @@ impl VerifiedIncremental {
         index: u64,
     ) -> Result<cec_ledger::paged_state::PublicPaymentRow, ReplayError> {
         self.read(|ledger| ledger.payment(index))
+    }
+    pub fn swap_record(&mut self, id: &Id) -> Result<Option<cec_ledger::SwapRecord>, ReplayError> {
+        self.read(|ledger| ledger.swap_record(id))
+    }
+    /// Exact dense release count authenticated by the paged state descriptor.
+    pub fn swap_release_count(&self) -> u64 {
+        self.ledger.swap_release_count()
+    }
+    /// Bounded rooted reads include the original frozen branch bytes and its
+    /// authenticated checkpoint/tree placement, under the current read lease.
+    pub fn swap_release(
+        &mut self,
+        index: u64,
+    ) -> Result<cec_ledger::paged_state::PublicSwapReleaseRow, ReplayError> {
+        self.read(|ledger| ledger.swap_release(index))
     }
     /// Rooted CURRENT references, distinct from permanent first-owner sealed_by.
     /// Every page checks the actual selected lease before and after storage I/O.
@@ -270,6 +317,13 @@ impl VerifiedIncremental {
     }
     pub fn genesis_hash(&self) -> Id {
         self.ledger.descriptor().genesis()
+    }
+    /// Swap time is read from the authenticated selected native prefix.
+    pub fn consensus_time(&self) -> Option<cec_core::block_context::ConsensusTime> {
+        self.ledger
+            .network_descriptor()
+            .swaps_enabled()
+            .then(|| self.prefix.consensus_time())
     }
     pub fn height(&self) -> u64 {
         self.ledger.height()
@@ -448,6 +502,20 @@ pub struct CompletedReplay {
     work: ReplayWork,
 }
 impl CompletedReplay {
+    pub fn authenticated_native_cursor(&mut self) -> Result<(Id, Id), ReplayError> {
+        let block = self.prefix.block_hash()?;
+        let parent = if self.height() <= 1 {
+            [0; 32]
+        } else {
+            evidence_at(
+                &mut self.evidence,
+                &self.evidence_root,
+                self.prefix.height() - 1,
+            )?
+            .block_hash
+        };
+        Ok((block, parent))
+    }
     /// Consumes a real observer completion under the actor's current lease.
     /// Private commits may have advanced the head, but its public record must
     /// still exactly equal the authenticated source. No DATA input mints a seal.
@@ -497,6 +565,13 @@ impl CompletedReplay {
     pub(crate) fn previous_app_hash(&self) -> Id {
         self.previous_app_hash
     }
+    /// Swap time is read from the authenticated selected native prefix.
+    pub fn consensus_time(&self) -> Option<cec_core::block_context::ConsensusTime> {
+        self.ledger
+            .network_descriptor()
+            .swaps_enabled()
+            .then(|| self.prefix.consensus_time())
+    }
     pub fn height(&self) -> u64 {
         self.ledger.height()
     }
@@ -517,6 +592,18 @@ impl CompletedReplay {
         index: u64,
     ) -> Result<cec_ledger::paged_state::PublicPaymentRow, ReplayError> {
         Ok(self.ledger.payment(index)?)
+    }
+    pub fn swap_record(&mut self, id: &Id) -> Result<Option<cec_ledger::SwapRecord>, ReplayError> {
+        Ok(self.ledger.swap_record(id)?)
+    }
+    pub fn swap_release_count(&self) -> u64 {
+        self.ledger.swap_release_count()
+    }
+    pub fn swap_release(
+        &mut self,
+        index: u64,
+    ) -> Result<cec_ledger::paged_state::PublicSwapReleaseRow, ReplayError> {
+        Ok(self.ledger.swap_release(index)?)
     }
     pub fn commitment(&mut self, position: u64) -> Result<Id, ReplayError> {
         Ok(self.ledger.commitment(position)?)
@@ -625,12 +712,12 @@ fn complete(
             end_height,
             cancel.clone(),
             deadline,
-            |height, app_hash, entries| {
+            |context, app_hash, entries| {
                 crate::native::check_control(&cancel, deadline)?;
                 if app_hash != ledger.state_hash() {
                     return Err(ReplayError::Evidence);
                 }
-                let prepared = ledger.prepare(&crypto, height, entries);
+                let prepared = ledger.prepare_with_context(&crypto, context, entries);
                 candidate_tree_work.record(ledger.last_candidate_tree_work())?;
                 let prepared = prepared.map_err(|source| ReplayError::PagedAttempt {
                     source,
@@ -1324,3 +1411,7 @@ mod repair_tests {
         assert!(observed.history_counters_complete);
     }
 }
+
+#[cfg(test)]
+#[path = "swap_replay_tests.rs"]
+mod swap_replay_tests;

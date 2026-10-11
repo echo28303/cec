@@ -281,8 +281,24 @@ func llwrCommit(chain string, height int64, blockID types.BlockID, roster *types
 }
 
 func llwrBuildBlocks(genesis *types.GenesisDoc, roster *types.ValidatorSet, keys map[string]ed25519.PrivKey, rows []llwrScheduleRow, directory string) (map[string]interface{}, error) {
+	return llwrBuildBlocksWithTimes(genesis, roster, keys, rows, nil, directory)
+}
+
+// Bounded explicit v3 clocks. Historical callers retain the original one-second
+// commit progression by passing no timestamps through llwrBuildBlocks.
+func llwrBuildBlocksWithTimes(genesis *types.GenesisDoc, roster *types.ValidatorSet, keys map[string]ed25519.PrivKey, rows []llwrScheduleRow, times []time.Time, directory string) (map[string]interface{}, error) {
 	if len(rows) < 1 || len(rows) > llwrFixtureHeights {
 		return nil, errors.New("LLWR_SCHEDULE_BOUND")
+	}
+	if times != nil {
+		if len(times) != len(rows) || len(times) > 6 || !times[0].Equal(genesis.GenesisTime) {
+			return nil, errors.New("S2_TIMESTAMP_SCHEDULE_BOUND")
+		}
+		for i, timestamp := range times {
+			if timestamp.Unix() < 0 || timestamp.Unix() > 253402300799 || (i == len(times)-1 && timestamp.Unix() == 253402300799 && timestamp.Nanosecond() == 999999999) || (i > 0 && !timestamp.After(times[i-1])) {
+				return nil, errors.New("S2_TIMESTAMP_SCHEDULE_ORDER")
+			}
+		}
 	}
 	previousID := types.BlockID{}
 	previousCommit := &types.Commit{}
@@ -290,7 +306,7 @@ func llwrBuildBlocks(genesis *types.GenesisDoc, roster *types.ValidatorSet, keys
 	var total int64
 	manifestHash := sha256.New()
 	var finalTime time.Time
-	for _, row := range rows {
+	for rowIndex, row := range rows {
 		txs := make([]types.Tx, len(row.EntriesHex))
 		results := make([]*abci.ExecTxResult, len(txs))
 		for index, entry := range row.EntriesHex {
@@ -312,6 +328,9 @@ func llwrBuildBlocks(genesis *types.GenesisDoc, roster *types.ValidatorSet, keys
 			}
 			block.Time = median
 		}
+		if times != nil && !block.Time.Equal(times[rowIndex]) {
+			return nil, errors.New("S2_TIMESTAMP_SCHEDULE_MEDIAN")
+		}
 		block.LastBlockID = previousID
 		block.ValidatorsHash = roster.Hash()
 		block.NextValidatorsHash = roster.Hash()
@@ -331,7 +350,14 @@ func llwrBuildBlocks(genesis *types.GenesisDoc, roster *types.ValidatorSet, keys
 			return nil, errors.New("LLWR_PART_SET")
 		}
 		blockID := types.BlockID{Hash: block.Hash(), PartSetHeader: parts.Header()}
-		commit, err := llwrCommit(genesis.ChainID, row.Height, blockID, roster, keys, block.Time.Add(time.Second))
+		commitTime := block.Time.Add(time.Second)
+		if times != nil {
+			commitTime = block.Time.Add(time.Nanosecond)
+			if rowIndex+1 < len(times) {
+				commitTime = times[rowIndex+1]
+			}
+		}
+		commit, err := llwrCommit(genesis.ChainID, row.Height, blockID, roster, keys, commitTime)
 		if err != nil {
 			return nil, err
 		}

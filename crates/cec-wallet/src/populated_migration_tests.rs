@@ -4,11 +4,11 @@
 //! Primary must review source/artifact/plan pins and supervise7200s/cleanup150s.
 use super::*;
 use crate::{
+    Wallet, WalletDisk,
     cli::Config,
     indexed_store::Failpoint,
     migration_v2::{LegacySource, LockedLegacySource},
     runtime_daemon::{RuntimeEnvironment, RuntimeOpenOptions},
-    Wallet, WalletDisk,
 };
 use cec_abci::{
     incremental::VerifiedIncremental,
@@ -29,7 +29,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{atomic::AtomicBool, Arc},
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 const ENV: &str = "CEC_LLWR_POPULATED_MIGRATION_PLAN600";

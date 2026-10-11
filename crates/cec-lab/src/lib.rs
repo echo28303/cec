@@ -134,6 +134,10 @@ pub struct Plan {
     pub local: LocalPlan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_contract: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_contract: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_fee_policy_id_hex: Option<String>,
 }
 fn identifier(value: &str) -> bool {
     !value.is_empty()
@@ -187,6 +191,18 @@ impl Plan {
             })
         {
             return Err("LAB_PLAN_OR_RESOURCE_LIMIT".into());
+        }
+        match (&self.swap_contract, &self.swap_fee_policy_id_hex) {
+            (None, None) => {}
+            (Some(contract), Some(policy))
+                if contract == cec_ledger::descriptor::SWAP_CONTRACT
+                    && self.mode == "cec"
+                    && self.recovery_contract.as_deref()
+                        == Some(cec_ledger::RECOVERY_V2_CONTRACT)
+                    && id(policy).is_ok()
+                    && limits.max_checkpoint_bytes >= cec_crypto::swap::SWAP_LOCK_BYTES + 32
+                    && limits.max_frame_bytes >= cec_crypto::swap::SWAP_LOCK_BYTES + 256 => {}
+            _ => return Err("LAB_SWAP_ACTIVATION_OR_CAPACITY".into()),
         }
         let workers = local
             .node_proof_threads
@@ -494,6 +510,11 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
             });
         descriptor_value["recovery_contract"] = json!(contract);
     }
+    if let Some(contract) = &plan.swap_contract {
+        descriptor_value["schema_version"] = json!("cec-network-descriptor-v3");
+        descriptor_value["swap_contract"] = json!(contract);
+        descriptor_value["swap_fee_policy_id_hex"] = json!(plan.swap_fee_policy_id_hex);
+    }
     let descriptor = cj::encode(&descriptor_value)?;
     let network = NetworkDescriptor::parse(&descriptor)?;
     network.roster().verify_possession(nonce, &possession)?;
@@ -612,6 +633,9 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
             "initializer_proof_threads_actual":initializer_threads,
             "certificate_max_bytes":Certificate::max_size(ledger.descriptor().roster())?,
             "payment_bytes":cec_crypto::PAYMENT_BYTES,
+            "swap_lock_bytes":cec_crypto::swap::SWAP_LOCK_BYTES,
+            "swaps_enabled":network.swaps_enabled(),
+            "quorum":network.roster().quorum(),
             "genesis_bundle_bytes":cec_crypto::GENESIS_BYTES,
             "app_state_bytes":app_state.len(),
             "genesis_allocation_count":allocations.len(),
@@ -989,6 +1013,27 @@ mod tests {
             }))
             .collect();
         plan
+    }
+
+    #[test]
+    fn swap_plan_requires_complete_activation_and_measured_capacity() {
+        let mut p: Plan =
+            serde_json::from_str(include_str!("../examples/swap-n9-plan.json")).unwrap();
+        p.validate().unwrap();
+        assert_eq!(p.validator_count, 9);
+        assert_eq!(p.local.checkpoint_interval_ms, 15000);
+        p.swap_fee_policy_id_hex = None;
+        assert!(p.validate().is_err());
+        p.swap_fee_policy_id_hex = Some("11".repeat(32));
+        p.consensus_limits.max_frame_bytes = cec_crypto::swap::SWAP_LOCK_BYTES + 255;
+        assert!(p.validate().is_err());
+        p.consensus_limits.max_frame_bytes = 1_048_576;
+        p.recovery_contract = None;
+        assert!(p.validate().is_err());
+        let legacy = benchmark_plan();
+        let value = serde_json::to_value(legacy).unwrap();
+        assert!(value.get("swap_contract").is_none());
+        assert!(value.get("swap_fee_policy_id_hex").is_none());
     }
 
     #[test]

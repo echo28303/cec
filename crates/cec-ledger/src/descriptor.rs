@@ -15,6 +15,7 @@ use std::{collections::BTreeSet, str::FromStr};
 pub const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 /// Explicit consensus amendment. Included in boot, genesis and config hashes.
 pub const RECOVERY_CONTRACT: &str = "cec-safe-contention-recovery-v1";
+pub const SWAP_CONTRACT: &str = "cec-frozen-native-swaps-v1";
 pub const RECOVERY_V2_CONTRACT: &str = "cec-recovery-convergence-v2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +50,8 @@ pub struct NetworkDescriptor {
     mode: Mode,
     recovery_enabled: bool,
     recovery_v2_enabled: bool,
+    swaps_enabled: bool,
+    swap_fee_policy_id: Option<Id>,
     fee: u64,
     limits: Limits,
     roster: Roster,
@@ -84,7 +87,9 @@ impl NetworkDescriptor {
     pub fn parse(raw: &[u8]) -> Result<Self> {
         let v = cj::parse(raw, MAX_DESCRIPTOR_BYTES)?;
         let recovery_enabled = v["schema_version"] == "cec-network-descriptor-v1";
-        let recovery_v2_enabled = v["schema_version"] == "cec-network-descriptor-v2";
+        let swaps_enabled = v["schema_version"] == "cec-network-descriptor-v3";
+        let recovery_v2_enabled =
+            v["schema_version"] == "cec-network-descriptor-v2" || swaps_enabled;
         let mut fields = vec![
             "schema_version",
             "protocol_version",
@@ -99,6 +104,9 @@ impl NetworkDescriptor {
         if recovery_enabled || recovery_v2_enabled {
             fields.push("recovery_contract");
         }
+        if swaps_enabled {
+            fields.extend(["swap_contract", "swap_fee_policy_id_hex"]);
+        }
         let m = cj::exact_fields(&v, &fields)?;
         if (!recovery_enabled
             && !recovery_v2_enabled
@@ -110,6 +118,14 @@ impl NetworkDescriptor {
         {
             return Err(LedgerError::Descriptor);
         }
+        if swaps_enabled && m["swap_contract"] != SWAP_CONTRACT {
+            return Err(LedgerError::Descriptor);
+        }
+        let swap_fee_policy_id = if swaps_enabled {
+            Some(hex_id(&m["swap_fee_policy_id_hex"])?)
+        } else {
+            None
+        };
         let nonce = hex_id(&m["network_nonce_hex"])?;
         let profile_id = hex_id(&m["profile_id_hex"])?;
         if profile_id != reference_profile_id() {
@@ -225,6 +241,12 @@ impl NetworkDescriptor {
                 return Err(LedgerError::Descriptor);
             }
         }
+        if swaps_enabled
+            && (limits.max_checkpoint_bytes < cec_crypto::swap::SWAP_LOCK_BYTES + 32
+                || limits.max_frame_bytes < cec_crypto::swap::SWAP_LOCK_BYTES + 256)
+        {
+            return Err(LedgerError::Descriptor);
+        }
         Ok(Self {
             raw: raw.to_vec(),
             network_id: hash("NETWORK", &[&nonce])?,
@@ -233,6 +255,8 @@ impl NetworkDescriptor {
             mode,
             recovery_enabled,
             recovery_v2_enabled,
+            swaps_enabled,
+            swap_fee_policy_id,
             fee,
             limits,
             roster,
@@ -259,6 +283,12 @@ impl NetworkDescriptor {
     }
     pub fn recovery_v2_enabled(&self) -> bool {
         self.recovery_v2_enabled
+    }
+    pub fn swaps_enabled(&self) -> bool {
+        self.swaps_enabled
+    }
+    pub fn swap_fee_policy_id(&self) -> Option<Id> {
+        self.swap_fee_policy_id
     }
     pub fn fee(&self) -> u64 {
         self.fee

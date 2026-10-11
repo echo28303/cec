@@ -1,0 +1,12 @@
+{
+  "status": "TEMPLATE_NOT_VERIFIED_NOT_DEPLOYED",
+  "chain_id": 84532,
+  "token": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+  "token_proxy_keccak": null,
+  "token_implementation": null,
+  "token_implementation_keccak": null,
+  "escrow": null,
+  "escrow_keccak": null,
+  "escrow_source_sha256": null,
+  "maximum_head_age_seconds": 3600
+}

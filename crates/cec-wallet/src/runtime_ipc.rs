@@ -16,10 +16,13 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 pub const SCHEMA: &str = "cec-wallet-runtime-ipc-v1";
-pub const MAX_FRAME: usize = 64 * 1024;
-pub const MAX_RESPONSE: usize = 64 * 1024;
+// A typed seal effect contains the exact frozen lock as JSON byte arrays
+// alongside its Base64 context. 128 KiB bounds the resulting native IPC frame.
+pub const MAX_FRAME: usize = 128 * 1024;
+pub const MAX_RESPONSE: usize = 128 * 1024;
 pub const NORMAL_CAPACITY: usize = 256;
 pub const CONTROL_CAPACITY: usize = 8;
 pub const EMERGENCY_CAPACITY: usize = 8;
@@ -53,7 +56,7 @@ pub struct RuntimePolicy {
     pub scope: Option<RecoveryScope>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TypedRuntimeCommand {
     Status,
@@ -77,6 +80,21 @@ pub enum TypedRuntimeCommand {
         address: String,
         amount: u64,
     },
+    /// Public escrow terms and destinations only; secrets remain in the shared
+    /// encrypted swap engine. This command authorizes preparation, never funding.
+    SwapPrepare {
+        command_id: String,
+        terms_hex: String,
+        claim_address: String,
+        refund_address: String,
+        amount: u64,
+    },
+    SwapPrepared {
+        command_id: String,
+    },
+    SwapNative {
+        operation: SwapNativeCommand,
+    },
     Release {
         command_id: String,
     },
@@ -98,6 +116,96 @@ pub enum TypedRuntimeCommand {
     Export {
         command_id: String,
         path: String,
+    },
+}
+
+/// Owner-local private data. No Debug: salt and a prepared claim may be secret.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeSwapContext {
+    pub agreement: cec_swap_core::terms::Agreement,
+    pub quote: cec_swap_core::terms::SignedAgreement,
+    pub role: cec_swap_core::terms::Role,
+    pub lock_b64: String,
+    pub salt_b64: String,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeBranch {
+    Claim,
+    Refund,
+}
+#[derive(Clone, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SwapNativeCommand {
+    ReceivedSpent {
+        context: NativeSwapContext,
+        branch: NativeBranch,
+        ordinary_txid: [u8; 32],
+    },
+    Observe {
+        context: NativeSwapContext,
+    },
+    Prepare {
+        context: NativeSwapContext,
+        action: cec_swap_core::adapter::Action,
+        intent: [u8; 32],
+        signer: cec_swap_core::adapter::SignerRef,
+        secret_b64: Option<String>,
+        #[serde(default)]
+        funding_valid_until: Option<u64>,
+        #[serde(default)]
+        disclosure_valid_until: Option<u64>,
+    },
+    Validate {
+        context: NativeSwapContext,
+        effect: cec_swap_core::adapter::PreparedEffect,
+    },
+    Submit {
+        context: NativeSwapContext,
+        effect: cec_swap_core::adapter::PreparedEffect,
+        #[serde(default)]
+        funding_valid_until: Option<u64>,
+        #[serde(default)]
+        disclosure_valid_until: Option<u64>,
+    },
+    /// Explicit owner-local authorization of the original native funding effect.
+    /// A timestamp only tightens the independently checked signed safety policy.
+    AuthorizeFunding {
+        context: NativeSwapContext,
+        effect: cec_swap_core::adapter::PreparedEffect,
+        intent: [u8; 32],
+        funding_valid_until: u64,
+    },
+}
+#[derive(Clone, Serialize)]
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SwapNativeResponse {
+    ReceivedSpent {
+        lock_id: [u8; 32],
+        branch: NativeBranch,
+        ordinary_txid: [u8; 32],
+        owned_outputs: u8,
+        spendable_outputs: u8,
+        consumed_by_ordinary_tx: u8,
+        ordinary_included: bool,
+        release_height: u64,
+        release_index: u32,
+        release_first_position: u64,
+        checkpoint: cec_swap_core::adapter::Cursor,
+    },
+    Observation {
+        state: cec_swap_core::adapter::LegState,
+        cursor: cec_swap_core::adapter::Cursor,
+        common_now_latest: u64,
+        common_now_earliest: u64,
+    },
+    Prepared {
+        effect: cec_swap_core::adapter::PreparedEffect,
+    },
+    Validated,
+    Queued {
+        receipt: cec_swap_core::adapter::Receipt,
     },
 }
 
@@ -234,6 +342,8 @@ pub enum CommandProgress {
     AuthenticatedFinal,
     CheckpointIncluded,
     Spendable,
+    SwapReserved,
+    SwapFrozen,
 }
 
 /// Archive-job observation only. Accepted means queued, never a completed
@@ -406,6 +516,18 @@ fn response_valid_context(
     spendability: bool,
 ) -> bool {
     response.schema == SCHEMA
+        && response
+            .swap_lock_id_hex
+            .as_ref()
+            .is_none_or(|lock| query && hex_id(lock, 64))
+        && response.swap_lock_b64.as_ref().is_none_or(|lock| {
+            query
+                && response.command_progress == Some(CommandProgress::SwapFrozen)
+                && response.swap_lock_id_hex.is_some()
+                && cec_api::decode(lock, cec_crypto::swap::SWAP_LOCK_BYTES).is_ok_and(|raw| {
+                    raw.len() == cec_crypto::swap::SWAP_LOCK_BYTES && cec_api::encode(&raw) == *lock
+                })
+        })
         && recovery_reason_response_valid(response)
         && response.payload.as_ref().is_none_or(StatusPayload::valid)
         && response
@@ -495,6 +617,13 @@ pub struct RuntimeResponse {
     pub receive_address: Option<String>,
     #[serde(default)]
     pub received_spendability: Option<ReceivedSpendabilityPayload>,
+    #[serde(default)]
+    pub swap_lock_id_hex: Option<String>,
+    /// Exact frozen encrypted branches, returned only by SwapPrepared.
+    #[serde(default)]
+    pub swap_lock_b64: Option<String>,
+    #[serde(default)]
+    pub swap_native: Option<SwapNativeResponse>,
 }
 
 impl RuntimeResponse {
@@ -512,6 +641,9 @@ impl RuntimeResponse {
             captured_generation: None,
             receive_address: None,
             received_spendability: None,
+            swap_lock_id_hex: None,
+            swap_lock_b64: None,
+            swap_native: None,
         }
     }
     pub fn refused(code: ResponseCode) -> Self {
@@ -624,6 +756,8 @@ impl TypedRuntimeCommand {
         match self {
             Self::Send { command_id, .. }
             | Self::Prepare { command_id, .. }
+            | Self::SwapPrepare { command_id, .. }
+            | Self::SwapPrepared { command_id }
             | Self::Release { command_id }
             | Self::Recover { command_id, .. }
             | Self::Export { command_id, .. }
@@ -640,6 +774,36 @@ impl TypedRuntimeCommand {
     }
     fn validate(&self) -> Result<()> {
         let valid = match self {
+            Self::SwapNative { operation } => {
+                let context = match operation {
+                    SwapNativeCommand::ReceivedSpent { context, .. }
+                    | SwapNativeCommand::Observe { context }
+                    | SwapNativeCommand::Prepare { context, .. }
+                    | SwapNativeCommand::Validate { context, .. }
+                    | SwapNativeCommand::Submit { context, .. }
+                    | SwapNativeCommand::AuthorizeFunding { context, .. } => context,
+                };
+                context.lock_b64.len() <= cec_crypto::swap::SWAP_LOCK_BYTES.div_ceil(3) * 4
+                    && context.salt_b64.len() == 44
+                    && context.agreement.validate().is_ok()
+                    && context.quote.verify().is_ok()
+                    && context.quote.terms.digest().ok() == context.agreement.digest().ok()
+            }
+            Self::SwapPrepare {
+                command_id,
+                terms_hex,
+                claim_address,
+                refund_address,
+                amount,
+            } => {
+                hex_id(command_id, 32)
+                    && hex_id(terms_hex, 2 * cec_crypto::swap::SWAP_TERMS_BYTES)
+                    && *amount > 0
+                    && [claim_address, refund_address].iter().all(|a| {
+                        !a.is_empty() && a.len() <= 512 && !a.chars().any(char::is_control)
+                    })
+            }
+            Self::SwapPrepared { command_id } => hex_id(command_id, 32),
             Self::Send {
                 command_id,
                 address,
@@ -903,6 +1067,53 @@ fn write_frame(stream: &mut UnixStream, bytes: &[u8]) -> Result<()> {
     write_before(stream, &(bytes.len() as u32).to_be_bytes(), deadline)?;
     write_before(stream, bytes, deadline)
 }
+fn write_frame_guarded(
+    stream: &mut UnixStream,
+    bytes: &[u8],
+    guard: &mut impl FnMut() -> Result<()>,
+) -> Result<()> {
+    if bytes.is_empty() || bytes.len() > MAX_FRAME {
+        return Err(IpcError::InvalidFrame);
+    }
+    stream.set_nonblocking(true).map_err(|_| IpcError::Io)?;
+    let deadline = Instant::now() + RESPONSE_WAIT;
+    for part in [&(bytes.len() as u32).to_be_bytes()[..], bytes] {
+        let mut offset = 0;
+        while offset < part.len() {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(IpcError::Io)?;
+            let mut fd = libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let timeout = i32::try_from(remaining.as_millis().max(1)).map_err(|_| IpcError::Io)?;
+            // SAFETY: poll receives one initialized descriptor for this stream.
+            let ready = unsafe { libc::poll(&mut fd, 1, timeout) };
+            if ready < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            if ready != 1 {
+                return Err(IpcError::Io);
+            }
+            guard()?;
+            match stream.write(&part[offset..]) {
+                Ok(0) => return Err(IpcError::Io),
+                Ok(count) => offset += count,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return Err(IpcError::Io),
+            }
+        }
+    }
+    stream.set_nonblocking(false).map_err(|_| IpcError::Io)
+}
 
 fn connect_before(path: &Path) -> Result<UnixStream> {
     // SAFETY: the returned descriptor is immediately owned by UnixStream; all
@@ -1023,12 +1234,17 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
     }
     let id = request.command.id();
     let history = request.command.history_request();
-    let explicit_query = matches!(request.command, TypedRuntimeCommand::CommandStatus { .. });
+    let explicit_query = matches!(
+        request.command,
+        TypedRuntimeCommand::CommandStatus { .. } | TypedRuntimeCommand::SwapPrepared { .. }
+    );
     let receive = matches!(request.command, TypedRuntimeCommand::Receive { .. });
     let spendability = matches!(
         request.command,
         TypedRuntimeCommand::ReceivedSpendability { .. }
     );
+    let native = matches!(request.command, TypedRuntimeCommand::SwapNative { .. });
+    let swap_query = matches!(request.command, TypedRuntimeCommand::SwapPrepared { .. });
     let sender = if matches!(request.command, TypedRuntimeCommand::Stop) {
         &channels.emergency
     } else if control {
@@ -1056,6 +1272,13 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
         }
     };
     let mut result = result;
+    if !native {
+        result.swap_native = None;
+    }
+    if !swap_query {
+        result.swap_lock_id_hex = None;
+        result.swap_lock_b64 = None;
+    }
     if !explicit_query {
         result.transaction_id_hex = None;
         result.export_progress = None;
@@ -1178,6 +1401,15 @@ impl Drop for UnixServer {
 
 /// Controls, including Status, always select the reserved control endpoint.
 pub fn call(path: &Path, command: TypedRuntimeCommand) -> Result<RuntimeResponse> {
+    call_guarded(path, command, || Ok(()))
+}
+/// Recheck a short-lived engine permit after connect/authentication and frame
+/// encoding, immediately before private bytes cross the owner-local socket.
+pub fn call_guarded(
+    path: &Path,
+    command: TypedRuntimeCommand,
+    mut guard: impl FnMut() -> Result<()>,
+) -> Result<RuntimeResponse> {
     command.validate()?;
     let endpoint = if command.control_lane() {
         control_path(path)
@@ -1196,18 +1428,26 @@ pub fn call(path: &Path, command: TypedRuntimeCommand) -> Result<RuntimeResponse
     authenticate(&stream)?;
     let id = command.id();
     let history = command.history_request();
-    let explicit_query = matches!(command, TypedRuntimeCommand::CommandStatus { .. });
+    let explicit_query = matches!(
+        command,
+        TypedRuntimeCommand::CommandStatus { .. } | TypedRuntimeCommand::SwapPrepared { .. }
+    );
     let receive = matches!(command, TypedRuntimeCommand::Receive { .. });
     let spendability = matches!(command, TypedRuntimeCommand::ReceivedSpendability { .. });
-    let bytes = serde_json::to_vec(&RuntimeRequest {
-        schema: SCHEMA.into(),
-        command,
-    })
-    .map_err(|_| IpcError::InvalidFrame)?;
+    let native = matches!(command, TypedRuntimeCommand::SwapNative { .. });
+    let swap_query = matches!(command, TypedRuntimeCommand::SwapPrepared { .. });
+    let bytes = zeroize::Zeroizing::new(
+        serde_json::to_vec(&RuntimeRequest {
+            schema: SCHEMA.into(),
+            command,
+        })
+        .map_err(|_| IpcError::InvalidFrame)?,
+    );
     if bytes.len() > MAX_FRAME {
         return Err(IpcError::InvalidFrame);
     }
-    if write_frame(&mut stream, &bytes).is_err()
+    guard()?;
+    if write_frame_guarded(&mut stream, &bytes, &mut guard).is_err()
         || stream.shutdown(std::net::Shutdown::Write).is_err()
     {
         return Ok(RuntimeResponse::unknown(id));
@@ -1229,7 +1469,9 @@ pub fn call(path: &Path, command: TypedRuntimeCommand) -> Result<RuntimeResponse
                 history,
                 receive,
                 spendability,
-            ) =>
+            ) && (native || response.swap_native.is_none())
+                && (swap_query
+                    || response.swap_lock_b64.is_none() && response.swap_lock_id_hex.is_none()) =>
         {
             Ok(response)
         }
@@ -1243,6 +1485,50 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    #[test]
+    fn guarded_request_refusal_after_authenticated_connect_sends_no_bytes() {
+        let directory = TestDirectory::new();
+        let listener = UnixListener::bind(directory.socket()).expect("guard listener");
+        fs::set_permissions(directory.socket(), Permissions::from_mode(0o600))
+            .expect("guard socket mode");
+        let receiver = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("guard accepted");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .expect("guard timeout");
+            let mut bytes = [0u8; 1];
+            stream.read(&mut bytes).expect("guard read")
+        });
+        let mut checked = false;
+        let result = call_guarded(&directory.socket(), send(), || {
+            checked = true;
+            Err(IpcError::InvalidFrame)
+        });
+        assert!(result.is_err());
+        assert!(checked);
+        assert_eq!(receiver.join().expect("guard receiver"), 0);
+    }
+    #[test]
+    fn guarded_frame_checks_again_between_header_and_private_body() {
+        let (mut sender, mut receiver) = UnixStream::pair().expect("guard pair");
+        let mut checks = 0;
+        assert!(
+            write_frame_guarded(&mut sender, b"private-body", &mut || {
+                checks += 1;
+                if checks > 1 {
+                    Err(IpcError::InvalidFrame)
+                } else {
+                    Ok(())
+                }
+            })
+            .is_err()
+        );
+        drop(sender);
+        let mut received = Vec::new();
+        receiver.read_to_end(&mut received).expect("guard drain");
+        assert_eq!(received, (12u32).to_be_bytes());
+        assert_eq!(checks, 2);
+    }
     struct TestDirectory {
         path: PathBuf,
         dev: u64,
@@ -1338,18 +1624,21 @@ mod tests {
                 .recv_timeout(Duration::from_secs(2))
                 .expect("control delivery");
             assert!(matches!(status.command, TypedRuntimeCommand::Status));
-            assert!(status
-                .reply
-                .try_send(RuntimeResponse::new(ResponseStatus::Observed))
-                .is_ok());
+            assert!(
+                status
+                    .reply
+                    .try_send(RuntimeResponse::new(ResponseStatus::Observed))
+                    .is_ok()
+            );
             let stop = emergency
                 .recv_timeout(Duration::from_secs(2))
                 .expect("emergency delivery");
             assert!(matches!(stop.command, TypedRuntimeCommand::Stop));
-            assert!(stop
-                .reply
-                .try_send(RuntimeResponse::new(ResponseStatus::Stopped))
-                .is_ok());
+            assert!(
+                stop.reply
+                    .try_send(RuntimeResponse::new(ResponseStatus::Stopped))
+                    .is_ok()
+            );
         });
         assert!(matches!(
             call(&directory.socket(), TypedRuntimeCommand::Status)
@@ -1407,10 +1696,12 @@ mod tests {
             UnixServer::bind(&endpoint, channels.clone()),
             Err(IpcError::AlreadyBound)
         ));
-        assert!(fs::symlink_metadata(&endpoint)
-            .expect("retained symlink")
-            .file_type()
-            .is_symlink());
+        assert!(
+            fs::symlink_metadata(&endpoint)
+                .expect("retained symlink")
+                .file_type()
+                .is_symlink()
+        );
         assert!(fs::remove_file(&endpoint).is_ok());
         let server = UnixServer::bind(&endpoint, channels.clone()).expect("first bind");
         let inode = fs::symlink_metadata(&endpoint).expect("bound socket").ino();
@@ -1488,13 +1779,15 @@ mod tests {
         let (channels, _normal, control, _emergency) = channels();
         for _ in 0..NORMAL_CAPACITY {
             let (reply, _response) = mpsc::sync_channel(1);
-            assert!(channels
-                .normal
-                .try_send(ActorMessage {
-                    command: send(),
-                    reply
-                })
-                .is_ok());
+            assert!(
+                channels
+                    .normal
+                    .try_send(ActorMessage {
+                        command: send(),
+                        reply
+                    })
+                    .is_ok()
+            );
         }
         let _server = UnixServer::bind(&directory.socket(), channels).expect("bind");
         let response = call(&directory.socket(), send()).expect("bounded normal call");
@@ -1503,10 +1796,12 @@ mod tests {
             let status = control
                 .recv_timeout(Duration::from_secs(2))
                 .expect("reserved status");
-            assert!(status
-                .reply
-                .try_send(RuntimeResponse::new(ResponseStatus::Observed))
-                .is_ok());
+            assert!(
+                status
+                    .reply
+                    .try_send(RuntimeResponse::new(ResponseStatus::Observed))
+                    .is_ok()
+            );
         });
         assert!(matches!(
             call(&directory.socket(), TypedRuntimeCommand::Status)
@@ -1539,10 +1834,12 @@ mod tests {
             let status = control
                 .recv_timeout(Duration::from_secs(2))
                 .expect("reserved status worker");
-            assert!(status
-                .reply
-                .try_send(RuntimeResponse::new(ResponseStatus::Observed))
-                .is_ok());
+            assert!(
+                status
+                    .reply
+                    .try_send(RuntimeResponse::new(ResponseStatus::Observed))
+                    .is_ok()
+            );
         });
         let started = Instant::now();
         assert!(matches!(
@@ -1613,18 +1910,22 @@ mod tests {
     fn policy_codec_keeps_limits_integral_and_scope_explicit() {
         let good = br#"{"schema":"cec-wallet-runtime-ipc-v1","command":{"command":"policy","policy":{"version":1,"enabled":false,"max_candidates_per_root":4,"max_fee_per_root":10,"aggregate_fee_limit":100,"max_active_roots":2}}}"#;
         assert!(decode_request(good).is_ok());
-        assert!(decode_request(
-            &String::from_utf8_lossy(good)
-                .replace("\"max_fee_per_root\":10", "\"max_fee_per_root\":1.5")
-                .into_bytes()
-        )
-        .is_err());
-        assert!(decode_request(
-            &String::from_utf8_lossy(good)
-                .replace("\"version\":1", "\"version\":1,\"version\":2")
-                .into_bytes()
-        )
-        .is_err());
+        assert!(
+            decode_request(
+                &String::from_utf8_lossy(good)
+                    .replace("\"max_fee_per_root\":10", "\"max_fee_per_root\":1.5")
+                    .into_bytes()
+            )
+            .is_err()
+        );
+        assert!(
+            decode_request(
+                &String::from_utf8_lossy(good)
+                    .replace("\"version\":1", "\"version\":1,\"version\":2")
+                    .into_bytes()
+            )
+            .is_err()
+        );
         let policy = RuntimePolicy {
             version: 1,
             enabled: true,
@@ -1668,26 +1969,32 @@ mod tests {
             .expect("fixed schema");
             assert!(decode_request(&bytes).is_ok());
         }
-        assert!(TypedRuntimeCommand::Recover {
-            command_id: local,
-            original_tx_id_hex: "02".repeat(16)
-        }
-        .validate()
-        .is_err());
-        assert!(TypedRuntimeCommand::History {
-            kind: HistoryKind::Events,
-            cursor: None,
-            limit: 33
-        }
-        .validate()
-        .is_err());
-        assert!(TypedRuntimeCommand::History {
-            kind: HistoryKind::Events,
-            cursor: Some("00".repeat(16)),
-            limit: 1
-        }
-        .validate()
-        .is_err());
+        assert!(
+            TypedRuntimeCommand::Recover {
+                command_id: local,
+                original_tx_id_hex: "02".repeat(16)
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            TypedRuntimeCommand::History {
+                kind: HistoryKind::Events,
+                cursor: None,
+                limit: 33
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            TypedRuntimeCommand::History {
+                kind: HistoryKind::Events,
+                cursor: Some("00".repeat(16)),
+                limit: 1
+            }
+            .validate()
+            .is_err()
+        );
         let policy = RuntimePolicy {
             version: 1,
             enabled: true,
@@ -1736,12 +2043,14 @@ mod tests {
         );
         let missing_id = br#"{"schema":"cec-wallet-runtime-ipc-v1","command":{"command":"export","path":"/owner-private/archive.age"}}"#;
         assert!(decode_request(missing_id).is_err());
-        assert!(TypedRuntimeCommand::Export {
-            command_id: "bad".into(),
-            path: "/owner-private/archive.age".into()
-        }
-        .validate()
-        .is_err());
+        assert!(
+            TypedRuntimeCommand::Export {
+                command_id: "bad".into(),
+                path: "/owner-private/archive.age".into()
+            }
+            .validate()
+            .is_err()
+        );
         let mut query = RuntimeResponse::new(ResponseStatus::Observed);
         query.command_id = Some("01".repeat(16));
         query.export_progress = Some(ExportProgress::Queued);
@@ -1856,21 +2165,27 @@ mod tests {
         assert!(receive.validate().is_ok());
         assert!(!receive.control_lane());
         assert!(TypedRuntimeCommand::Sync.control_lane());
-        assert!(TypedRuntimeCommand::Receive {
-            command_id: "01".repeat(32)
-        }
-        .validate()
-        .is_err());
-        assert!(TypedRuntimeCommand::ReceivedSpendability {
-            tx_id_hex: "02".repeat(32)
-        }
-        .validate()
-        .is_ok());
-        assert!(TypedRuntimeCommand::ReceivedSpendability {
-            tx_id_hex: "02".repeat(16)
-        }
-        .validate()
-        .is_err());
+        assert!(
+            TypedRuntimeCommand::Receive {
+                command_id: "01".repeat(32)
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            TypedRuntimeCommand::ReceivedSpendability {
+                tx_id_hex: "02".repeat(32)
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            TypedRuntimeCommand::ReceivedSpendability {
+                tx_id_hex: "02".repeat(16)
+            }
+            .validate()
+            .is_err()
+        );
         let bytes = serde_json::to_vec(&RuntimeRequest {
             schema: SCHEMA.into(),
             command: receive,
@@ -1878,11 +2193,13 @@ mod tests {
         .expect("fixed request");
         assert!(decode_request(&bytes).is_ok());
         let text = String::from_utf8(bytes).expect("fixed JSON");
-        assert!(decode_request(
-            text.replace("\"command_id\":", "\"amount\":1,\"command_id\":")
-                .as_bytes()
-        )
-        .is_err());
+        assert!(
+            decode_request(
+                text.replace("\"command_id\":", "\"amount\":1,\"command_id\":")
+                    .as_bytes()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2025,5 +2342,665 @@ mod tests {
         let decoded: RuntimeResponse = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(bytes, serde_json::to_vec(&decoded).unwrap());
         assert!(decoded.error_code.is_none());
+    }
+}
+
+// Serde's internally tagged Content buffer cannot deserialize u128. Preserve
+// the public wire exactly while dispatching bounded raw JSON into ordinary
+// externally tagged derives, so integers are never narrowed through Value/f64.
+// Raw pieces borrow the already bounded zeroizing frame; only the reconstructed
+// bounded JSON is copied, also into a zeroizing buffer. No parser detail leaves
+// the IPC boundary. All duplicate fields/tags and unknown variants refuse.
+fn lossless_tagged_json<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+    tag: &'static str,
+) -> std::result::Result<Zeroizing<String>, D::Error> {
+    use serde::de::{MapAccess, Visitor};
+    let raw = <&serde_json::value::RawValue>::deserialize(deserializer)?;
+    if raw.get().is_empty() || raw.get().len() > MAX_FRAME {
+        return Err(serde::de::Error::custom("RUNTIME_IPC_INVALID_FRAME"));
+    }
+    struct Tagged<'a> {
+        tag: &'a str,
+    }
+    impl<'de> Visitor<'de> for Tagged<'_> {
+        type Value = Zeroizing<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded typed runtime object")
+        }
+        fn visit_map<M: MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut kind: Option<String> = None;
+            let mut fields = Zeroizing::new(String::new());
+            while let Some(key) = map.next_key::<String>()? {
+                if seen.len() >= 64 || !seen.insert(key.clone()) {
+                    return Err(serde::de::Error::custom("RUNTIME_IPC_INVALID_FRAME"));
+                }
+                let value = map.next_value::<&'de serde_json::value::RawValue>()?;
+                if key == self.tag {
+                    kind = Some(
+                        serde_json::from_str::<String>(value.get())
+                            .map_err(serde::de::Error::custom)?,
+                    );
+                } else {
+                    if !fields.is_empty() {
+                        fields.push(',');
+                    }
+                    fields
+                        .push_str(&serde_json::to_string(&key).map_err(serde::de::Error::custom)?);
+                    fields.push(':');
+                    fields.push_str(value.get());
+                }
+            }
+            let kind = kind.ok_or_else(|| serde::de::Error::custom("RUNTIME_IPC_INVALID_FRAME"))?;
+            let kind = serde_json::to_string(&kind).map_err(serde::de::Error::custom)?;
+            let output = if fields.is_empty() {
+                Zeroizing::new(kind)
+            } else {
+                Zeroizing::new(format!("{{{kind}:{{{}}}}}", fields.as_str()))
+            };
+            if output.len() > MAX_FRAME + 128 {
+                return Err(serde::de::Error::custom("RUNTIME_IPC_INVALID_FRAME"));
+            }
+            Ok(output)
+        }
+    }
+    let mut parser = serde_json::Deserializer::from_str(raw.get());
+    let result = serde::Deserializer::deserialize_map(&mut parser, Tagged { tag })
+        .map_err(serde::de::Error::custom)?;
+    parser.end().map_err(serde::de::Error::custom)?;
+    Ok(result)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum TypedRuntimeCommandWire {
+    Status,
+    Sync,
+    Receive {
+        command_id: String,
+    },
+    ReceivedSpendability {
+        tx_id_hex: String,
+    },
+    Stop,
+    Pause,
+    Resume,
+    Send {
+        command_id: String,
+        address: String,
+        amount: u64,
+    },
+    Prepare {
+        command_id: String,
+        address: String,
+        amount: u64,
+    },
+    /// Public escrow terms and destinations only; secrets remain in the shared
+    /// encrypted swap engine. This command authorizes preparation, never funding.
+    SwapPrepare {
+        command_id: String,
+        terms_hex: String,
+        claim_address: String,
+        refund_address: String,
+        amount: u64,
+    },
+    SwapPrepared {
+        command_id: String,
+    },
+    SwapNative {
+        operation: SwapNativeCommand,
+    },
+    Release {
+        command_id: String,
+    },
+    Recover {
+        command_id: String,
+        original_tx_id_hex: String,
+    },
+    History {
+        kind: HistoryKind,
+        cursor: Option<String>,
+        limit: u16,
+    },
+    CommandStatus {
+        command_id: String,
+    },
+    Policy {
+        policy: RuntimePolicy,
+    },
+    Export {
+        command_id: String,
+        path: String,
+    },
+}
+impl<'de> Deserialize<'de> for TypedRuntimeCommand {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let external = lossless_tagged_json(deserializer, "command")?;
+        let wire: TypedRuntimeCommandWire =
+            serde_json::from_str(&external).map_err(serde::de::Error::custom)?;
+        Ok(match wire {
+            TypedRuntimeCommandWire::Status => Self::Status,
+            TypedRuntimeCommandWire::Sync => Self::Sync,
+            TypedRuntimeCommandWire::Receive { command_id } => Self::Receive { command_id },
+            TypedRuntimeCommandWire::ReceivedSpendability { tx_id_hex } => {
+                Self::ReceivedSpendability { tx_id_hex }
+            }
+            TypedRuntimeCommandWire::Stop => Self::Stop,
+            TypedRuntimeCommandWire::Pause => Self::Pause,
+            TypedRuntimeCommandWire::Resume => Self::Resume,
+            TypedRuntimeCommandWire::Send {
+                command_id,
+                address,
+                amount,
+            } => Self::Send {
+                command_id,
+                address,
+                amount,
+            },
+            TypedRuntimeCommandWire::Prepare {
+                command_id,
+                address,
+                amount,
+            } => Self::Prepare {
+                command_id,
+                address,
+                amount,
+            },
+            TypedRuntimeCommandWire::SwapPrepare {
+                command_id,
+                terms_hex,
+                claim_address,
+                refund_address,
+                amount,
+            } => Self::SwapPrepare {
+                command_id,
+                terms_hex,
+                claim_address,
+                refund_address,
+                amount,
+            },
+            TypedRuntimeCommandWire::SwapPrepared { command_id } => {
+                Self::SwapPrepared { command_id }
+            }
+            TypedRuntimeCommandWire::SwapNative { operation } => Self::SwapNative { operation },
+            TypedRuntimeCommandWire::Release { command_id } => Self::Release { command_id },
+            TypedRuntimeCommandWire::Recover {
+                command_id,
+                original_tx_id_hex,
+            } => Self::Recover {
+                command_id,
+                original_tx_id_hex,
+            },
+            TypedRuntimeCommandWire::History {
+                kind,
+                cursor,
+                limit,
+            } => Self::History {
+                kind,
+                cursor,
+                limit,
+            },
+            TypedRuntimeCommandWire::CommandStatus { command_id } => {
+                Self::CommandStatus { command_id }
+            }
+            TypedRuntimeCommandWire::Policy { policy } => Self::Policy { policy },
+            TypedRuntimeCommandWire::Export { command_id, path } => {
+                Self::Export { command_id, path }
+            }
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum SwapNativeCommandWire {
+    ReceivedSpent {
+        context: NativeSwapContext,
+        branch: NativeBranch,
+        ordinary_txid: [u8; 32],
+    },
+    Observe {
+        context: NativeSwapContext,
+    },
+    Prepare {
+        context: NativeSwapContext,
+        action: cec_swap_core::adapter::Action,
+        intent: [u8; 32],
+        signer: cec_swap_core::adapter::SignerRef,
+        secret_b64: Option<String>,
+        #[serde(default)]
+        funding_valid_until: Option<u64>,
+        #[serde(default)]
+        disclosure_valid_until: Option<u64>,
+    },
+    Validate {
+        context: NativeSwapContext,
+        effect: cec_swap_core::adapter::PreparedEffect,
+    },
+    Submit {
+        context: NativeSwapContext,
+        effect: cec_swap_core::adapter::PreparedEffect,
+        #[serde(default)]
+        funding_valid_until: Option<u64>,
+        #[serde(default)]
+        disclosure_valid_until: Option<u64>,
+    },
+    /// Explicit owner-local authorization of the original native funding effect.
+    /// A timestamp only tightens the independently checked signed safety policy.
+    AuthorizeFunding {
+        context: NativeSwapContext,
+        effect: cec_swap_core::adapter::PreparedEffect,
+        intent: [u8; 32],
+        funding_valid_until: u64,
+    },
+}
+impl<'de> Deserialize<'de> for SwapNativeCommand {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let external = lossless_tagged_json(deserializer, "operation")?;
+        let wire: SwapNativeCommandWire =
+            serde_json::from_str(&external).map_err(serde::de::Error::custom)?;
+        Ok(match wire {
+            SwapNativeCommandWire::ReceivedSpent {
+                context,
+                branch,
+                ordinary_txid,
+            } => Self::ReceivedSpent {
+                context,
+                branch,
+                ordinary_txid,
+            },
+            SwapNativeCommandWire::Observe { context } => Self::Observe { context },
+            SwapNativeCommandWire::Prepare {
+                context,
+                action,
+                intent,
+                signer,
+                secret_b64,
+                funding_valid_until,
+                disclosure_valid_until,
+            } => Self::Prepare {
+                context,
+                action,
+                intent,
+                signer,
+                secret_b64,
+                funding_valid_until,
+                disclosure_valid_until,
+            },
+            SwapNativeCommandWire::Validate { context, effect } => {
+                Self::Validate { context, effect }
+            }
+            SwapNativeCommandWire::Submit {
+                context,
+                effect,
+                funding_valid_until,
+                disclosure_valid_until,
+            } => Self::Submit {
+                context,
+                effect,
+                funding_valid_until,
+                disclosure_valid_until,
+            },
+            SwapNativeCommandWire::AuthorizeFunding {
+                context,
+                effect,
+                intent,
+                funding_valid_until,
+            } => Self::AuthorizeFunding {
+                context,
+                effect,
+                intent,
+                funding_valid_until,
+            },
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum SwapNativeResponseWire {
+    ReceivedSpent {
+        lock_id: [u8; 32],
+        branch: NativeBranch,
+        ordinary_txid: [u8; 32],
+        owned_outputs: u8,
+        spendable_outputs: u8,
+        consumed_by_ordinary_tx: u8,
+        ordinary_included: bool,
+        release_height: u64,
+        release_index: u32,
+        release_first_position: u64,
+        checkpoint: cec_swap_core::adapter::Cursor,
+    },
+    Observation {
+        state: cec_swap_core::adapter::LegState,
+        cursor: cec_swap_core::adapter::Cursor,
+        common_now_latest: u64,
+        common_now_earliest: u64,
+    },
+    Prepared {
+        effect: cec_swap_core::adapter::PreparedEffect,
+    },
+    Validated,
+    Queued {
+        receipt: cec_swap_core::adapter::Receipt,
+    },
+}
+impl<'de> Deserialize<'de> for SwapNativeResponse {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let external = lossless_tagged_json(deserializer, "result")?;
+        let wire: SwapNativeResponseWire =
+            serde_json::from_str(&external).map_err(serde::de::Error::custom)?;
+        Ok(match wire {
+            SwapNativeResponseWire::ReceivedSpent {
+                lock_id,
+                branch,
+                ordinary_txid,
+                owned_outputs,
+                spendable_outputs,
+                consumed_by_ordinary_tx,
+                ordinary_included,
+                release_height,
+                release_index,
+                release_first_position,
+                checkpoint,
+            } => Self::ReceivedSpent {
+                lock_id,
+                branch,
+                ordinary_txid,
+                owned_outputs,
+                spendable_outputs,
+                consumed_by_ordinary_tx,
+                ordinary_included,
+                release_height,
+                release_index,
+                release_first_position,
+                checkpoint,
+            },
+            SwapNativeResponseWire::Observation {
+                state,
+                cursor,
+                common_now_latest,
+                common_now_earliest,
+            } => Self::Observation {
+                state,
+                cursor,
+                common_now_latest,
+                common_now_earliest,
+            },
+            SwapNativeResponseWire::Prepared { effect } => Self::Prepared { effect },
+            SwapNativeResponseWire::Validated => Self::Validated,
+            SwapNativeResponseWire::Queued { receipt } => Self::Queued { receipt },
+        })
+    }
+}
+
+#[cfg(test)]
+mod lossless_native_codec_tests {
+    use super::*;
+    use cec_swap_core::adapter::{Action, PreparedEffect, SignerRef, SignerScheme};
+
+    use cec_swap_core::terms::{
+        Agreement, DeadlinePolicy, ExternalNetwork, FeePolicy, Role, SignedAgreement,
+    };
+    fn codec_agreement() -> Agreement {
+        let epoch = 1_800_000_000;
+        Agreement {
+            schema: 1,
+            protocol: 1,
+            cec_genesis: [1; 32],
+            cec_network: [2; 32],
+            cec_configuration: [3; 32],
+            native_suite: 1,
+            native_profile: [4; 32],
+            external: ExternalNetwork::Bitcoin {
+                genesis: hex::decode(
+                    "06226e46111a0b59caaf126043eb5bbf28c34f3a5e332a1fc7b2b73cf188910f",
+                )
+                .unwrap()
+                .try_into()
+                .unwrap(),
+                script_template: [4; 32],
+            },
+            cec_gross: 100,
+            cec_min_receive: 99,
+            external_gross: u128::MAX,
+            external_min_receive: u128::MAX - 1,
+            fees: FeePolicy {
+                cec_native_fee: 1,
+                external_funding_max: u128::MAX,
+                external_claim_max: u128::MAX,
+                external_refund_max: u128::MAX,
+                cec_payer: Role::CecContributor,
+                external_payer: Role::ExternalContributor,
+            },
+            cec_claim_destination: vec![1; 43],
+            cec_refund_destination: vec![2; 43],
+            external_claim_destination: vec![3; 22],
+            external_refund_destination: vec![4; 22],
+            hashlock: [7; 32],
+            cec_expiry: epoch + 500,
+            cec_activation_cutoff: epoch + 100,
+            cec_minimum_remaining: 200,
+            cec_fee_policy: [5; 32],
+            external_expiry: epoch + 200,
+            quote_expiry: epoch + 100,
+            confirmation_policy: [5; 32],
+            deadlines: DeadlinePolicy {
+                cec_refund_earliest: epoch + 498,
+                external_refund_earliest: epoch + 199,
+                external_refund_latest: epoch + 231,
+                external_resolution_budget: 30,
+                secret_observation_budget: 10,
+                cec_claim_budget: 20,
+                cec_recovery_budget: 20,
+                external_claim_budget: 10,
+                safety_margin: 5,
+                max_observation_age: 10,
+                cec_clock_lag_max: 60,
+                external_clock_lag_max: 30,
+                clock_uncertainty: 1,
+                latest_new_exposure: epoch + 180,
+            },
+            nonce: [6; 32],
+            cec_identity: [8; 32],
+            external_identity: [9; 32],
+            adapter_version: 1,
+        }
+    }
+    #[test]
+    fn native_signed_context_full_u128_request_is_lossless_and_closed() {
+        let mut agreement = codec_agreement();
+        let cec = ed25519_dalek::SigningKey::from_bytes(&[41; 32]);
+        let external = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
+        agreement.cec_identity = cec.verifying_key().to_bytes();
+        agreement.external_identity = external.verifying_key().to_bytes();
+        let quote = SignedAgreement::sign(agreement.clone(), &cec, &external).unwrap();
+        let request = RuntimeRequest {
+            schema: SCHEMA.into(),
+            command: TypedRuntimeCommand::SwapNative {
+                operation: SwapNativeCommand::Observe {
+                    context: NativeSwapContext {
+                        agreement,
+                        quote,
+                        role: Role::ExternalContributor,
+                        lock_b64: cec_api::encode(&vec![0; cec_crypto::swap::SWAP_LOCK_BYTES]),
+                        salt_b64: cec_api::encode(&[1; 32]),
+                    },
+                },
+            },
+        };
+        let raw = Zeroizing::new(serde_json::to_vec(&request).unwrap());
+        // decode_request validates whole signed agreement/context before data
+        // reaches actor; the zero lock is codec-only and grants no native proof.
+        let decoded = decode_request(&raw).unwrap();
+        let TypedRuntimeCommand::SwapNative {
+            operation: SwapNativeCommand::Observe { context },
+        } = &decoded.command
+        else {
+            panic!("CODEC_NATIVE_VARIANT");
+        };
+        assert_eq!(context.agreement.external_gross, u128::MAX);
+        assert_eq!(context.agreement.fees.external_funding_max, u128::MAX);
+        assert_eq!(
+            context.quote.verify().unwrap(),
+            context.agreement.digest().unwrap()
+        );
+        assert_eq!(
+            serde_json::to_vec(&decoded).unwrap().as_slice(),
+            raw.as_slice()
+        );
+        let text = Zeroizing::new(String::from_utf8(raw.to_vec()).unwrap());
+        assert!(
+            decode_request(
+                text.replace("\"operation\":", "\"operation\":\"observe\",\"operation\":")
+                    .as_bytes()
+            )
+            .is_err()
+        );
+        assert!(
+            decode_request(
+                text.replace(
+                    "\"external_gross\":",
+                    "\"external_gross\":1,\"external_gross\":"
+                )
+                .as_bytes()
+            )
+            .is_err()
+        );
+        assert!(
+            decode_request(
+                text.replace("\"external_gross\":", "\"unknown\":1,\"external_gross\":")
+                    .as_bytes()
+            )
+            .is_err()
+        );
+        assert!(
+            decode_request(
+                text.replace(
+                    &u128::MAX.to_string(),
+                    "340282366920938463463374607431768211456"
+                )
+                .as_bytes()
+            )
+            .is_err()
+        );
+        assert!(decode_request(text.replace(&u128::MAX.to_string(), "1e38").as_bytes()).is_err());
+        assert!(decode_request(text.replace(&u128::MAX.to_string(), "-1").as_bytes()).is_err());
+    }
+    #[test]
+    fn native_effect_u128_round_trip_rejects_duplicate_unknown_and_malformed() {
+        // Codec-only data, deliberately no native lock or monetary authority.
+        let effect = PreparedEffect {
+            action: Action::ClaimCec,
+            agreement_digest: [1; 32],
+            adapter_version: 1,
+            payload: vec![2; 32],
+            payload_digest: [3; 32],
+            signer: SignerRef {
+                provider: "test-codec".into(),
+                key_reference: "codec".into(),
+                scheme: SignerScheme::CecNative,
+            },
+            fee: u128::MAX,
+            replacement_of: None,
+        };
+        let response = SwapNativeResponse::Prepared { effect };
+        let bytes = serde_json::to_vec(&response).unwrap();
+        let decoded: SwapNativeResponse = serde_json::from_slice(&bytes).unwrap();
+        let SwapNativeResponse::Prepared { effect } = decoded else {
+            panic!("CODEC_VARIANT");
+        };
+        assert_eq!(effect.fee, u128::MAX);
+        assert_eq!(
+            serde_json::to_vec(&SwapNativeResponse::Prepared { effect }).unwrap(),
+            bytes
+        );
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            serde_json::from_str::<SwapNativeResponse>(
+                &text.replace("\"result\":", "\"result\":\"prepared\",\"result\":")
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<SwapNativeResponse>(
+                &text.replace("\"effect\":", "\"unknown\":1,\"effect\":")
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<SwapNativeResponse>(
+                &text.replace("\"fee\":", "\"fee\":1,\"fee\":")
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<SwapNativeResponse>(&text.replace(
+                &u128::MAX.to_string(),
+                "340282366920938463463374607431768211456"
+            ))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<SwapNativeResponse>(
+                &text.replace(&u128::MAX.to_string(), "1.5")
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<SwapNativeResponse>(&text.replace(&u128::MAX.to_string(), "-1"))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<SwapNativeResponse>(
+                &text.replace(&u128::MAX.to_string(), "\"1\"")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn typed_request_raw_dispatch_preserves_closed_wire_and_bounds() {
+        for command in [
+            TypedRuntimeCommand::Status,
+            TypedRuntimeCommand::Send {
+                command_id: "01".repeat(16),
+                address: "codec-only".into(),
+                amount: u64::MAX,
+            },
+        ] {
+            let request = RuntimeRequest {
+                schema: SCHEMA.into(),
+                command,
+            };
+            let bytes = serde_json::to_vec(&request).unwrap();
+            let decoded: RuntimeRequest = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
+        }
+        for raw in [
+            r#"{"command":"status","command":"stop"}"#,
+            r#"{"command":"status","unknown":1}"#,
+            r#"{"command":"send","command_id":"a","command_id":"b","address":"c","amount":1}"#,
+            r#"{"command":"not_a_command"}"#,
+            r#"{"command":1}"#,
+        ] {
+            assert!(serde_json::from_str::<TypedRuntimeCommand>(raw).is_err());
+        }
+        let huge = format!(
+            "{{\"command\":\"status\",\"unknown\":\"{}\"}}",
+            "x".repeat(MAX_FRAME)
+        );
+        assert!(serde_json::from_str::<TypedRuntimeCommand>(&huge).is_err());
     }
 }

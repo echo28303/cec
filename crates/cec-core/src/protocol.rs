@@ -155,6 +155,25 @@ impl LocalState {
         self.sealed.extend(scope);
         Ok(())
     }
+    /// Apply only a genuinely verified, authenticated committed swap funding
+    /// effect. This records exclusions; it does not create a payment receipt or
+    /// authorize deferred output release. Signing history is retained intact.
+    pub fn apply_committed_swap_lock(
+        &mut self,
+        lock_id: Id,
+        scope: [Id; 2],
+    ) -> Result<CheckpointOutcome> {
+        if !self.recovery_v2
+            || scope[0] >= scope[1]
+            || scope.iter().any(|nf| !self.sealed.contains(nf))
+        {
+            return Err(Error::InvalidState);
+        }
+        self.checkpoint(&[PaymentFacts {
+            tx: lock_id,
+            nullifiers: scope,
+        }])
+    }
     fn recovery_enabled(&self) -> bool {
         self.recovery_limit.is_some() || self.recovery_v2
     }
@@ -736,6 +755,38 @@ mod recovery_v2_durable_core_tests {
             key,
             roster,
         )
+    }
+    #[test]
+    fn committed_swap_consumption_requires_fence_and_preserves_history() {
+        let (mut state, _, _, _) = setup();
+        state.enable_recovery_v2().unwrap();
+        let payment = PaymentFacts {
+            tx: [44; 32],
+            nullifiers: [[45; 32], [46; 32]],
+        };
+        state.reserve(payment).unwrap();
+        let history = state.reserve_history().clone();
+        assert_eq!(
+            state.apply_committed_swap_lock([47; 32], payment.nullifiers),
+            Err(Error::InvalidState)
+        );
+        state.apply_committed_seal(payment.nullifiers).unwrap();
+        assert_eq!(
+            state
+                .apply_committed_swap_lock([47; 32], payment.nullifiers)
+                .unwrap(),
+            CheckpointOutcome::Applied
+        );
+        assert_eq!(*state.reserve_history(), history);
+        assert!(state.active_reservations().is_empty());
+        for nf in payment.nullifiers {
+            assert_eq!(state.checkpoint_spends().get(&nf), Some(&[47; 32]));
+        }
+        assert_eq!(
+            state.apply_committed_swap_lock([47; 32], payment.nullifiers),
+            Err(Error::AlreadyCheckpointed)
+        );
+        assert!(!state.signing_permitted(Phase::Reserve, payment.tx));
     }
     #[test]
     fn mixed_authority_refuses_in_both_enable_orders() {

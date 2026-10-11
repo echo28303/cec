@@ -16,6 +16,9 @@ pub const TAGS: &[&str] = &[
     "HISTORY",
     "STATE",
     "KEY-POSSESSION",
+    "SWAP-CONTROL-v1",
+    "SWAP-TIMED-STATE-v1",
+    "SWAP-PUBLIC-INDEX-v1",
 ];
 
 pub fn hash(tag: &str, fields: &[&[u8]]) -> Result<Id> {

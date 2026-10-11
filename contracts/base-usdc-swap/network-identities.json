@@ -1,0 +1,9 @@
+{
+  "schema": "cec-base-network-reference-v1",
+  "documentation_verified_date": "2026-10-11",
+  "sources": ["https://docs.base.org/get-started/connect-to-base", "https://developers.circle.com/stablecoins/usdc-contract-addresses", "https://github.com/circlefin/stablecoin-evm/blob/master/contracts/upgradeability/UpgradeabilityProxy.sol"],
+  "mainnet": {"chain_id":8453,"token":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","writes_enabled":false,"production_qualified":false},
+  "sepolia": {"chain_id":84532,"token":"0x036CbD53842c5426634e7929541eC2318f3dCF7e","writes_enabled":false,"execution_status":"NOT_RUN"},
+  "local": {"chain_id":31337,"token":"DEPLOY_AND_PIN","fixture":"TokenFixture-six-decimal-NOT-CIRCLE","finality":"SYNTHETIC_LOCAL_ONLY"},
+  "circle_implementation_slot":"0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3"
+}

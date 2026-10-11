@@ -933,7 +933,14 @@ impl IndexedStore {
                 stats.f_frsize
             };
             let available = u128::from(stats.f_bavail) * u128::from(fragment);
-            if fragment == 0 || available < u128::from(required) {
+            // Match maintenance admission: reserve potential object/head
+            // inodes as well as blocks before auxiliary/fresh financial work.
+            // Selected completion and recovery do not call this admission gate.
+            if fragment == 0
+                || available < u128::from(required)
+                || u128::from(stats.f_favail)
+                    < u128::from(required).div_ceil(u128::from(fragment)) + 16
+            {
                 return Err(WalletError::Limit);
             }
         }

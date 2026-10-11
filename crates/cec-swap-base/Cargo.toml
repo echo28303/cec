@@ -1,0 +1,28 @@
+[package]
+name = "cec-swap-base"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sha2.workspace = true
+sha3 = "=0.10.9"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+hex.workspace = true
+cec-swap-core = { path = "../cec-swap-core", optional = true }
+
+secp256k1 = { version = "=0.29.1", features = ["recovery"], optional = true }
+
+[features]
+engine-boundary = ["dep:cec-swap-core", "dep:secp256k1"]
+local-fault-tests = ["engine-boundary"]
+
+[[example]]
+name = "local_preparation_recovery"
+required-features = ["local-fault-tests"]
+
+[[example]]
+name = "local_coverage_closure"
+required-features = ["local-fault-tests"]

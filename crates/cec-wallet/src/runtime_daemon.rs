@@ -116,6 +116,10 @@ pub struct RuntimeEnvironment {
     selected_recipient_transactions: Option<Vec<Id>>,
 }
 impl RuntimeEnvironment {
+    /// The genuinely validated configuration genesis used by this runtime.
+    pub fn validated_genesis(&self) -> &ApplicationGenesis {
+        &self.genesis
+    }
     pub fn load(configuration: &Path) -> Result<Self> {
         Self::load_until(configuration, Instant::now() + START_TIMEOUT)
     }
@@ -466,6 +470,7 @@ impl RuntimeEnvironment {
             })
         })?;
         let report = Arc::new(Mutex::new(None));
+        let swap_clock_uncertainty = config.swap_clock_uncertainty_seconds;
         let mut backend = admission::measure(trace, Stage::BackendStart, || {
             RuntimeBackend::new(
                 wallet,
@@ -487,6 +492,7 @@ impl RuntimeEnvironment {
             .map_err(|_| RuntimeError::Admission)
         })?;
         backend.set_proof_pool(proof_pool);
+        backend.set_swap_clock_uncertainty(swap_clock_uncertainty);
         if let Some(scope) = self.observation_scope {
             backend
                 .set_observation_only(scope)
@@ -532,6 +538,27 @@ impl RuntimeEnvironment {
         archive: &Path,
         deadline: Instant,
     ) -> Result<RuntimeMaintenanceReport> {
+        self.restore_archive_inner(configuration, archive, deadline, false)
+    }
+
+    /// Whole-role swap bundles cannot infer external/engine authority from an
+    /// empty native queue. Preserve uncertainty even for an unfunded recipient.
+    pub fn restore_swap_archive(
+        &self,
+        configuration: &Path,
+        archive: &Path,
+        deadline: Instant,
+    ) -> Result<RuntimeMaintenanceReport> {
+        self.restore_archive_inner(configuration, archive, deadline, true)
+    }
+
+    fn restore_archive_inner(
+        &self,
+        configuration: &Path,
+        archive: &Path,
+        deadline: Instant,
+        whole_swap_role: bool,
+    ) -> Result<RuntimeMaintenanceReport> {
         let deadline = deadline.min(Instant::now() + START_TIMEOUT);
         check_deadline(deadline)?;
         let config = self.configuration(configuration)?;
@@ -556,6 +583,14 @@ impl RuntimeEnvironment {
         )
         .map_err(wallet_error)?;
         check_deadline(deadline)?;
+        let mut store =
+            crate::wallet_store::WalletStore::from_joint_engine(store).map_err(wallet_error)?;
+        if whole_swap_role {
+            crate::runtime_backend::mark_restored_swap_role_uncertain(&mut store)
+                .map_err(|_| RuntimeError::PrivateState)?;
+        }
+        crate::runtime_backend::mark_restored_native_funding_uncertain(&mut store)
+            .map_err(|_| RuntimeError::PrivateState)?;
         let head = store.joint_head().map_err(wallet_error)?;
         let height = head.replay_height().map_err(head_error)?;
         let generation = head.generation().map_err(head_error)?;
@@ -899,6 +934,19 @@ impl RuntimeEnvironment {
         destination: &Path,
         deadline: Instant,
     ) -> Result<RuntimeMaintenanceReport> {
+        let mut snapshot = self.export_archive_locked(configuration, destination, deadline)?;
+        snapshot.check_current()?;
+        Ok(*snapshot.report())
+    }
+
+    /// Retains the original wallet's sole writer lease while the caller captures
+    /// its matching keyring. The opaque result must remain alive through capture.
+    pub fn export_archive_locked(
+        &self,
+        configuration: &Path,
+        destination: &Path,
+        deadline: Instant,
+    ) -> Result<RuntimeArchiveSnapshot> {
         let deadline = deadline.min(Instant::now() + START_TIMEOUT);
         check_deadline(deadline)?;
         let config = self.configuration(configuration)?;
@@ -930,11 +978,16 @@ impl RuntimeEnvironment {
             return Err(RuntimeError::PrivateState);
         }
         check_deadline(deadline)?;
-        Ok(RuntimeMaintenanceReport {
-            private_generation: generation,
-            verified_height: height,
-            public_cache: PublicCacheState::NotChecked,
-        })
+        let mut snapshot = RuntimeArchiveSnapshot {
+            store,
+            report: RuntimeMaintenanceReport {
+                private_generation: generation,
+                verified_height: height,
+                public_cache: PublicCacheState::NotChecked,
+            },
+        };
+        snapshot.check_current()?;
+        Ok(snapshot)
     }
 
     /// Rebuild reconstructible public cache into a fresh directory by genuine
@@ -1042,6 +1095,27 @@ pub struct RuntimeMaintenanceReport {
     pub private_generation: u64,
     pub verified_height: u64,
     pub public_cache: PublicCacheState,
+}
+
+/// An exported private generation and its still-held sole writer lease.
+/// No private store, keys or mutable financial authority escape this object.
+pub struct RuntimeArchiveSnapshot {
+    store: WalletStore,
+    report: RuntimeMaintenanceReport,
+}
+impl RuntimeArchiveSnapshot {
+    pub fn report(&self) -> &RuntimeMaintenanceReport {
+        &self.report
+    }
+    pub fn check_current(&mut self) -> Result<()> {
+        // metadata rechecks the protected selected head and current encrypted
+        // store; comparing an in-memory generation alone is insufficient.
+        self.store.metadata().map_err(wallet_error)?;
+        if self.store.generation() != self.report.private_generation {
+            return Err(RuntimeError::PrivateState);
+        }
+        Ok(())
+    }
 }
 
 /// Bounded private inspection output. Keep it in owner-only evidence files.

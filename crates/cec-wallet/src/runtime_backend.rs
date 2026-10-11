@@ -1,9 +1,15 @@
-//! Inactive native binding of the serialized actor to the rooted WalletV2.
+//! Production native binding of the serialized actor to the rooted WalletV2.
 //! No mock evaluator, remote status assertion or caller-provided root grants
 //! monetary authority. Only native wallet checks and CompletedReplay do so.
 #[cfg(test)]
 #[path = "runtime_backend_fairness_tests.rs"]
 mod runtime_backend_fairness_tests;
+#[path = "swap_runtime_actor.rs"]
+mod swap_runtime_actor;
+use swap_runtime_actor::native_latest_time;
+pub(crate) use swap_runtime_actor::{
+    mark_restored_native_funding_uncertain, mark_restored_swap_role_uncertain,
+};
 
 use crate::{
     PaymentRequest, WalletError,
@@ -21,14 +27,18 @@ use crate::{
     },
     wallet_store::{self, EventData, HistoryItem},
     wallet_v2::{
-        CommandStatus, ProofIntent, ProofResult, ReservedSend, RuntimeReplayScan, WalletV2,
+        CommandStatus, ProofIntent, ProofResult, ReservedSend, RuntimeReplayScan, SwapProofIntent,
+        SwapProofResult, WalletV2,
     },
 };
 use cec_abci::{
     genesis::ApplicationGenesis,
     incremental::{CompletedReplay, ReplayStart, VerifiedIncremental},
 };
-use cec_api::{ArtifactKind, Request, http::post_blocking};
+use cec_api::{
+    ArtifactKind, Request,
+    http::{post_blocking, post_blocking_guarded},
+};
 use cec_core::Id;
 use cec_crypto::NativeCrypto;
 use rand_core::{OsRng, RngCore};
@@ -126,6 +136,14 @@ struct Scheduler {
     discovery_after_ms: u64,
     control_cursor: Option<Id>,
     control_after_ms: u64,
+    #[serde(default)]
+    swap_cursor: Option<Id>,
+    #[serde(default)]
+    swap_after_ms: u64,
+    #[serde(default)]
+    swap_network_active: u16,
+    #[serde(default)]
+    native_queue_cursor: Option<Id>,
 }
 impl Scheduler {
     fn fresh(network: Id, profile: Id, wallet: Id) -> Self {
@@ -155,6 +173,10 @@ impl Scheduler {
             discovery_after_ms: 0,
             control_cursor: None,
             control_after_ms: 0,
+            swap_cursor: None,
+            swap_after_ms: 0,
+            swap_network_active: 0,
+            native_queue_cursor: None,
         }
     }
     fn check(&self, network: Id, profile: Id, wallet: Id) -> Result<(), ActorError> {
@@ -163,6 +185,7 @@ impl Scheduler {
             || self.profile != profile
             || self.wallet != wallet
             || self.active > MAX_ACTIVE
+            || self.swap_network_active > 128
             || self
                 .cursor
                 .as_ref()
@@ -177,6 +200,7 @@ impl Scheduler {
         self.sync_after_ms = rebase_deadline(self.sync_after_ms, boot, SYNC_INTERVAL_MS)?;
         self.discovery_after_ms = rebase_deadline(self.discovery_after_ms, boot, 250)?;
         self.control_after_ms = rebase_deadline(self.control_after_ms, boot, 1000)?;
+        self.swap_after_ms = rebase_deadline(self.swap_after_ms, boot, 1000)?;
         Ok(())
     }
     fn generation(&mut self) -> Result<u64, ActorError> {
@@ -524,11 +548,31 @@ pub(crate) struct NativeProofJob {
     #[cfg(test)]
     gate: Option<Arc<runtime_backend_fairness_tests::correctness_tests::WorkerGate>>,
     pool: Arc<rayon::ThreadPool>,
-    intent: ProofIntent,
+    intent: NativeProofIntent,
     crypto: Arc<NativeCrypto>,
     clock: Arc<JobClock>,
 }
+pub(crate) enum NativeProofIntent {
+    Payment(ProofIntent),
+    Swap(SwapProofIntent),
+}
+pub(crate) enum NativeProofResult {
+    Payment(ProofResult),
+    Swap(SwapProofResult),
+}
 pub(crate) enum NativeNetworkJob {
+    Swap {
+        clock: Arc<JobClock>,
+        request: Request,
+        address: SocketAddr,
+        config: Arc<RuntimeBackendConfig>,
+        deadline_unix: Option<u64>,
+        uncertainty: u64,
+        funding: Option<(
+            cec_swap_core::terms::Agreement,
+            cec_core::block_context::BlockContext,
+        )>,
+    },
     Export {
         #[cfg(test)]
         gate: Option<Arc<runtime_backend_fairness_tests::correctness_tests::WorkerGate>>,
@@ -565,6 +609,9 @@ pub(crate) enum NativeNetworkJob {
     },
 }
 pub(crate) enum NativeNetworkResult {
+    Swap {
+        reported: bool,
+    },
     Resolve {
         seal: Id,
         dispatch_ns: Option<u64>,
@@ -867,6 +914,7 @@ pub(crate) fn inspect_released_delivery_state(
     })
 }
 pub(crate) struct RuntimeBackend {
+    swap_clock_uncertainty: Option<u64>,
     selected_release_scope: Option<SelectedOriginalReleaseScope>,
     selected_recipient_transactions: Option<Vec<Id>>,
     observation_scope: Option<ObservationScope>,
@@ -1548,6 +1596,7 @@ impl RuntimeBackend {
         hash.update(context.profile);
         let sync_ticket = hash.finalize().into();
         let mut backend = Self {
+            swap_clock_uncertainty: None,
             selected_release_scope: None,
             selected_recipient_transactions: None,
             observation_scope: None,
@@ -2507,6 +2556,7 @@ impl RuntimeBackend {
         if matches!(
             &command,
             TypedRuntimeCommand::Prepare { .. }
+                | TypedRuntimeCommand::SwapPrepare { .. }
                 | TypedRuntimeCommand::Send { .. }
                 | TypedRuntimeCommand::Recover { .. }
                 | TypedRuntimeCommand::Release { .. }
@@ -2517,6 +2567,90 @@ impl RuntimeBackend {
                 .ok_or(ActorError::Counter)?;
         }
         match command {
+            TypedRuntimeCommand::SwapNative { operation } => self.swap_native_command(operation),
+            TypedRuntimeCommand::SwapPrepare {
+                command_id,
+                terms_hex,
+                claim_address,
+                refund_address,
+                amount,
+            } => {
+                if self.scan.is_some() || self.meta.paused {
+                    return Ok(deferred());
+                }
+                let id = self.id(&command_id)?;
+                if self.row(&id)?.is_some() || self.export_row(&id)?.is_some() {
+                    return Ok(RuntimeResponse::refused(ResponseCode::RuntimeRefused));
+                }
+                let raw = hex::decode(terms_hex).map_err(|_| ActorError::Backend)?;
+                let terms = cec_crypto::swap::SwapPublicTerms::decode(&raw)
+                    .map_err(|_| ActorError::Backend)?;
+                let claim =
+                    PaymentRequest::from_address(&claim_address, &self.meta.network, amount)
+                        .map_err(wallet_error)?;
+                let refund =
+                    PaymentRequest::from_address(&refund_address, &self.meta.network, amount)
+                        .map_err(wallet_error)?;
+                let digest =
+                    WalletV2::swap_request_digest(&terms, &claim, &refund).map_err(wallet_error)?;
+                if let Some(old) = self.wallet.swap_outbox(id).map_err(wallet_error)? {
+                    if old.request_digest != digest {
+                        return Ok(RuntimeResponse::refused(ResponseCode::RuntimeRefused));
+                    }
+                } else {
+                    match self.wallet.reserve_swap_proof(
+                        &mut self.view,
+                        id,
+                        &terms,
+                        &claim,
+                        &refund,
+                    ) {
+                        Ok(_) => {}
+                        Err(WalletError::Consolidation) => {
+                            return Ok(RuntimeResponse::refused(
+                                ResponseCode::ConsolidationRequired,
+                            ));
+                        }
+                        Err(WalletError::NotSynchronized) => {
+                            return Ok(RuntimeResponse::refused(ResponseCode::HistoryNotReady));
+                        }
+                        Err(WalletError::Limit) => {
+                            return Ok(RuntimeResponse::refused(ResponseCode::CapacityDeferred));
+                        }
+                        Err(_) => {
+                            return Ok(RuntimeResponse::refused(ResponseCode::RuntimeRefused));
+                        }
+                    }
+                    self.meta.swap_after_ms = self.clock()?;
+                }
+                let mut response = RuntimeResponse::new(ResponseStatus::Accepted);
+                response.command_id = Some(command_id);
+                Ok(response)
+            }
+            TypedRuntimeCommand::SwapPrepared { command_id } => {
+                if self.scan.is_some() {
+                    return Ok(deferred());
+                }
+                let id = self.id(&command_id)?;
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.command_id = Some(command_id);
+                if let Some(outbox) = self.wallet.swap_outbox(id).map_err(wallet_error)? {
+                    response.command_progress = Some(CommandProgress::SwapFrozen);
+                    response.swap_lock_id_hex = Some(hex::encode(outbox.lock_id));
+                    response.swap_lock_b64 = Some(cec_api::encode(&outbox.bytes));
+                } else if self
+                    .wallet
+                    .store
+                    .swap_intent(&id)
+                    .map_err(wallet_error)?
+                    .is_some()
+                {
+                    response.command_progress = Some(CommandProgress::SwapReserved);
+                } else {
+                    response.command_progress = Some(CommandProgress::Unknown);
+                }
+                Ok(response)
+            }
             TypedRuntimeCommand::Status => {
                 let (status, _, generation) = self.wallet.runtime_status().map_err(wallet_error)?;
                 let mut response = RuntimeResponse::new(ResponseStatus::Observed);
@@ -2748,7 +2882,7 @@ impl Backend for RuntimeBackend {
     }
     type ProofJob = NativeProofJob;
     type NetworkJob = NativeNetworkJob;
-    type ProofResult = ProofResult;
+    type ProofResult = NativeProofResult;
     type NetworkResult = NativeNetworkResult;
     fn select_work(
         &mut self,
@@ -2761,7 +2895,7 @@ impl Backend for RuntimeBackend {
     fn apply_result(
         &mut self,
         ticket: JobTicket,
-        result: WorkerResult<ProofResult, NativeNetworkResult>,
+        result: WorkerResult<NativeProofResult, NativeNetworkResult>,
     ) -> Result<Apply, ActorError> {
         let result = self.apply_native_result(ticket, result);
         self.publish_report();
@@ -2778,7 +2912,7 @@ impl Backend for RuntimeBackend {
         result
     }
 
-    fn prove(job: NativeProofJob) -> Result<ProofResult, WorkerError> {
+    fn prove(job: NativeProofJob) -> Result<NativeProofResult, WorkerError> {
         let _clock = JobClockGuard::start(job.clock.clone());
         #[cfg(test)]
         if let Some(gate) = &job.gate {
@@ -2786,7 +2920,12 @@ impl Backend for RuntimeBackend {
         }
         let result = job
             .pool
-            .install(|| job.intent.prove(&job.crypto))
+            .install(|| match job.intent {
+                NativeProofIntent::Payment(p) => {
+                    p.prove(&job.crypto).map(NativeProofResult::Payment)
+                }
+                NativeProofIntent::Swap(p) => p.prove(&job.crypto).map(NativeProofResult::Swap),
+            })
             .map_err(|_| WorkerError::Failed);
         #[cfg(test)]
         if let Some(gate) = &job.gate {
@@ -2800,9 +2939,59 @@ impl Backend for RuntimeBackend {
             | NativeNetworkJob::Outbox { clock, .. }
             | NativeNetworkJob::Sync { clock, .. }
             | NativeNetworkJob::Resolve { clock, .. } => clock.clone(),
+            NativeNetworkJob::Swap { clock, .. } => clock.clone(),
         };
         let _clock = JobClockGuard::start(clock.clone());
         match job {
+            NativeNetworkJob::Swap {
+                request,
+                address,
+                config,
+                deadline_unix,
+                uncertainty,
+                funding,
+                ..
+            } => {
+                let issued = Instant::now();
+                let anchor = native_latest_time(uncertainty).map_err(|_| WorkerError::Failed)?;
+                let mut guard = || -> cec_api::Result<()> {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| cec_api::Code::Unavailable)?;
+                    let latest = now
+                        .as_secs()
+                        .checked_add(u64::from(now.subsec_nanos() > 0))
+                        .and_then(|s| s.checked_add(uncertainty))
+                        .ok_or(cec_api::Code::Unavailable)?;
+                    let elapsed = issued.elapsed();
+                    let latest = latest.max(
+                        anchor
+                            .saturating_add(elapsed.as_secs())
+                            .saturating_add(u64::from(elapsed.subsec_nanos() > 0)),
+                    );
+                    if deadline_unix.is_some_and(|deadline| latest >= deadline) {
+                        return Err(cec_api::Code::Unavailable);
+                    }
+                    if let Some((agreement, context)) = &funding {
+                        crate::swap_native::validate_native_funding_time(
+                            agreement, *context, latest,
+                        )
+                        .map_err(|_| cec_api::Code::Unavailable)?;
+                    }
+                    Ok(())
+                };
+                clock.financial_submissions.fetch_add(1, Ordering::AcqRel);
+                let reported = post_blocking_guarded(
+                    address,
+                    &request,
+                    config.max_response,
+                    config.rpc_timeout,
+                    &mut guard,
+                )
+                .and_then(|r| r.into_result())
+                .is_ok();
+                Ok(NativeNetworkResult::Swap { reported })
+            }
             NativeNetworkJob::Resolve {
                 seal,
                 address,
@@ -3130,6 +3319,20 @@ impl Backend for RuntimeBackend {
             row.stage = ExportProgress::Queued;
             return self.persist_export(&row, false, false);
         }
+        if self
+            .wallet
+            .store
+            .swap_intent(&ticket.id)
+            .map_err(wallet_error)?
+            .is_some()
+        {
+            self.meta.swap_after_ms = self.clock()?.checked_add(1000).ok_or(ActorError::Counter)?;
+            return Ok(());
+        }
+        if self.native_queue_row(ticket.id)? {
+            self.apply_swap_network(ticket, false)?;
+            return Ok(());
+        }
         if ticket.id == self.sync_ticket {
             self.sync_inflight = false;
             self.sync_cancel.store(true, Ordering::Release);
@@ -3343,7 +3546,7 @@ impl RuntimeBackend {
     fn apply_export(
         &mut self,
         ticket: JobTicket,
-        result: WorkerResult<ProofResult, NativeNetworkResult>,
+        result: WorkerResult<NativeProofResult, NativeNetworkResult>,
     ) -> Result<Apply, ActorError> {
         self.export_inflight = false;
         let mut row = self.export_row(&ticket.id)?.ok_or(ActorError::Backend)?;
@@ -4103,8 +4306,18 @@ impl RuntimeBackend {
                 return Ok(Some(job));
             }
         }
+        if pool == Pool::Network {
+            if let Some(job) = self.select_swap_network()? {
+                return Ok(Some(job));
+            }
+        }
         if pool == Pool::Proof && self.meta.paused {
             return Ok(None);
+        }
+        if pool == Pool::Proof && self.clock()? >= self.meta.swap_after_ms {
+            if let Some(job) = self.select_swap_proof()? {
+                return Ok(Some(job));
+            }
         }
         if pool == Pool::Proof {
             self.discover_recovery()?;
@@ -4292,7 +4505,7 @@ impl RuntimeBackend {
                         .ok_or(ActorError::Backend)?
                         .clock
                         .clone(),
-                    intent: native,
+                    intent: NativeProofIntent::Payment(native),
                     crypto: self.crypto.clone(),
                 },
             }))
@@ -4484,7 +4697,7 @@ impl RuntimeBackend {
     fn apply_native_result(
         &mut self,
         ticket: JobTicket,
-        result: WorkerResult<ProofResult, NativeNetworkResult>,
+        result: WorkerResult<NativeProofResult, NativeNetworkResult>,
     ) -> Result<Apply, ActorError> {
         if let Some(scope) = self.restricted_observation() {
             let permitted = ticket.id == self.sync_ticket
@@ -4553,11 +4766,58 @@ impl RuntimeBackend {
         if self.export_row(&ticket.id)?.is_some() {
             return self.apply_export(ticket, result);
         }
+        if self.native_queue_row(ticket.id)? {
+            if self.scan.is_some() {
+                return Ok(Apply::DeferredRetained);
+            }
+            return match result {
+                WorkerResult::Network(Ok(NativeNetworkResult::Swap { reported })) => {
+                    self.apply_swap_network(ticket, reported)
+                }
+                WorkerResult::Network(Err(_)) => self.apply_swap_network(ticket, false),
+                _ => Err(ActorError::Backend),
+            };
+        }
+        if self
+            .wallet
+            .store
+            .swap_intent(&ticket.id)
+            .map_err(wallet_error)?
+            .is_some()
+        {
+            if self.scan.is_some() {
+                return Ok(Apply::DeferredRetained);
+            }
+            return match result {
+                WorkerResult::Proof(Ok(NativeProofResult::Swap(proof)))
+                    if proof.id() == ticket.id =>
+                {
+                    let checked =
+                        match self
+                            .wallet
+                            .check_swap_proof(&self.crypto, &mut self.view, proof)
+                        {
+                            Ok(checked) => checked,
+                            Err(error) if retryable(&error) => return Ok(Apply::StaleRetained),
+                            Err(error) => return Err(wallet_error(error)),
+                        };
+                    self.wallet
+                        .publish_swap_proof(checked)
+                        .map_err(wallet_error)?;
+                    self.wallet
+                        .refresh_view(&mut self.view)
+                        .map_err(wallet_error)?;
+                    Ok(Apply::Applied)
+                }
+                WorkerResult::Proof(Err(_)) => Ok(Apply::DeferredRetained),
+                _ => Err(ActorError::Backend),
+            };
+        }
         if ticket.id == self.sync_ticket {
             self.sync_inflight = false;
             match result {
                 WorkerResult::Network(Ok(NativeNetworkResult::Sync {
-                    completed,
+                    mut completed,
                     target,
                     hint,
                     history_work,
@@ -4572,11 +4832,13 @@ impl RuntimeBackend {
                     }
                     self.requested_target = Some(target);
                     self.untrusted_target = Some(hint);
-                    self.scan = Some(
-                        self.wallet
-                            .begin_runtime_scan(completed)
-                            .map_err(wallet_error)?,
-                    );
+                    let (seal, fund) = self.completed_native_transitions(&mut completed)?;
+                    let mut scan = self
+                        .wallet
+                        .begin_runtime_scan(completed)
+                        .map_err(wallet_error)?;
+                    scan.native_transitions(seal, fund);
+                    self.scan = Some(scan);
                     Ok(Apply::Applied)
                 }
                 WorkerResult::Network(Ok(NativeNetworkResult::SyncNoChange {
@@ -4667,7 +4929,7 @@ impl RuntimeBackend {
                 return Ok(Apply::StaleRetained);
             }
             match result {
-                WorkerResult::Proof(Ok(proof)) => {
+                WorkerResult::Proof(Ok(NativeProofResult::Payment(proof))) => {
                     let started = Instant::now();
                     let checked = self.wallet.check_proof(&self.crypto, &mut self.view, proof);
                     self.duration_stage(row.intent, "proof_context_recheck", started);
@@ -4779,6 +5041,55 @@ impl RuntimeBackend {
 }
 
 impl RuntimeBackend {
+    fn select_swap_proof(
+        &mut self,
+    ) -> Result<Option<WorkJob<NativeProofJob, NativeNetworkJob>>, ActorError> {
+        let ids = self
+            .wallet
+            .swap_pending(self.meta.swap_cursor.as_ref())
+            .map_err(wallet_error)?;
+        if ids.is_empty() {
+            self.meta.swap_cursor = None;
+            self.meta.swap_after_ms = self.clock()?.checked_add(1000).ok_or(ActorError::Counter)?;
+            return Ok(None);
+        }
+        let id = ids[0];
+        self.meta.swap_cursor = Some(id);
+        self.meta.swap_after_ms = self.clock()?.checked_add(1000).ok_or(ActorError::Counter)?;
+        if self.flights.contains_key(&id) {
+            return Ok(None);
+        }
+        let intent = match self.wallet.retry_swap_proof(&mut self.view, id) {
+            Ok(intent) => intent,
+            Err(error) if retryable(&error) => return Ok(None),
+            Err(error) => return Err(wallet_error(error)),
+        };
+        let ticket = JobTicket {
+            id,
+            generation: self.meta.generation()?,
+        };
+        self.persist(None, false, false)?;
+        let clock = Arc::new(JobClock::new(self.report_origin));
+        self.flights.insert(
+            id,
+            Flight {
+                ticket,
+                pool: Pool::Proof,
+                clock: clock.clone(),
+            },
+        );
+        Ok(Some(WorkJob::Proof {
+            ticket,
+            job: NativeProofJob {
+                #[cfg(test)]
+                gate: self.proof_gate.clone(),
+                pool: self.proof_pool.clone(),
+                intent: NativeProofIntent::Swap(intent),
+                crypto: self.crypto.clone(),
+                clock,
+            },
+        }))
+    }
     fn cancel_native_durable(&mut self, _reason: DeferReason) -> Result<(), ActorError> {
         self.sync_cancel.store(true, Ordering::Release);
         self.export_cancel.store(true, Ordering::Release);

@@ -1,6 +1,9 @@
 //! Genuine CEC ABCI methods over one durable writer and committed snapshots.
 use crate::genesis::ApplicationGenesis;
-use cec_core::Id;
+use cec_core::{
+    Id,
+    block_context::{BlockContext, ConsensusTime},
+};
 use cec_ledger::{Ledger, LedgerError};
 use cec_store::DurableWriter;
 use std::{
@@ -62,13 +65,14 @@ impl TestApplicationWriter {
     ) -> Result<Option<cec_store::CheckpointRecord>, cec_store::StoreError> {
         self.durable().checkpoint_record(height)
     }
-    fn prepare_checkpoint(
+    fn prepare_checkpoint_with_context(
         &self,
-        height: u64,
+        context: BlockContext,
         entries: &[Vec<u8>],
         hash: Id,
     ) -> Result<cec_store::CheckpointRecord, cec_store::StoreError> {
-        self.durable().prepare_checkpoint(height, entries, hash)
+        self.durable()
+            .prepare_checkpoint_with_context(context, entries, hash)
     }
     fn stage_checkpoint(
         &self,
@@ -110,6 +114,70 @@ fn reject_or_stop(error: LedgerError) {
             )
     ) {
         require::<()>(Err(error));
+    }
+}
+
+// The ABCI request timestamp is authenticated by CometBFT proposal/finalize
+// processing. Legacy descriptors deliberately retain height-only semantics.
+fn block_context(
+    ledger: &Ledger,
+    height: u64,
+    time: Option<&tendermint_proto::google::protobuf::Timestamp>,
+) -> Result<BlockContext, &'static str> {
+    if !ledger.descriptor().swaps_enabled() {
+        return Ok(BlockContext { height, time: None });
+    }
+    Ok(BlockContext {
+        height,
+        time: Some(consensus_time(time)?),
+    })
+}
+fn consensus_time(
+    time: Option<&tendermint_proto::google::protobuf::Timestamp>,
+) -> Result<ConsensusTime, &'static str> {
+    let time = time.ok_or("CONSENSUS_TIME_MISSING")?;
+    let time = ConsensusTime {
+        seconds: time.seconds,
+        nanos: u32::try_from(time.nanos).map_err(|_| "CONSENSUS_TIME_INVALID")?,
+    };
+    time.validate().map_err(|_| "CONSENSUS_TIME_INVALID")
+}
+
+fn terminal_hint(entry: &[u8]) -> bool {
+    let Ok(mut outer) = cec_core::wire::Reader::new(entry, entry.len()) else {
+        return false;
+    };
+    let Ok(body) = outer.bytes(entry.len()) else {
+        return false;
+    };
+    if outer.finish().is_err() || !body.starts_with(cec_core::swap::ENTRY_PREFIX) {
+        return false;
+    }
+    let prefix = cec_core::swap::ENTRY_PREFIX.len();
+    matches!(body.get(prefix), Some(3)) && body.len() == prefix + 1 + 64
+        || matches!(body.get(prefix), Some(4)) && body.len() == prefix + 1 + 32
+}
+fn terminal_priority(control: Option<&cec_core::swap::Control>) -> u8 {
+    if matches!(
+        control,
+        Some(cec_core::swap::Control::Claim { .. } | cec_core::swap::Control::Refund { .. })
+    ) {
+        0
+    } else {
+        1
+    }
+}
+// Only invoked after common candidate verification. Deferred funding has no
+// ordinary payment token, but it consumes its exact scope and reserves leaves.
+fn swap_selection_effects(
+    control: Option<&cec_core::swap::Control>,
+    scope: Option<[Id; 2]>,
+) -> (Option<[Id; 2]>, usize) {
+    if matches!(control,Some(cec_core::swap::Control::Fund{resolution}) if resolution.disposition==cec_core::recovery_v2::Disposition::RecoverySelected)
+    {
+        (scope, 1)
+    } else {
+        (None, 0)
     }
 }
 
@@ -220,7 +288,13 @@ impl Application for CecApplication {
             });
         let snapshot = self.snapshot();
         crate::callback_metrics::state_recheck();
-        let result = snapshot.validate_checkpoint_entry(&self.crypto, &request.tx);
+        // Mempool admission uses the last authenticated committed timestamp.
+        // Proposal/finalize independently re-evaluate at their own exact time.
+        let result = snapshot.validate_checkpoint_entry_with_context(
+            &self.crypto,
+            snapshot.block_context(),
+            &request.tx,
+        );
         let code = match result {
             Ok(_) => 0,
             Err(error) => {
@@ -242,19 +316,26 @@ impl Application for CecApplication {
         {
             require::<()>(Err("unexpected native PrepareProposal height/bound"));
         }
+        let context = require(block_context(
+            &snapshot,
+            request.height as u64,
+            request.time.as_ref(),
+        ));
         crate::callback_metrics::native_prepare_limit(request.max_tx_bytes);
         let limits = snapshot.descriptor().limits();
         let crypto = self.crypto.clone();
-        let offered = request
-            .txs
-            .into_iter()
-            .take(limits.max_checkpoint_transactions.saturating_mul(4))
-            .collect::<Vec<_>>();
+        let mut offered = request.txs;
+        if snapshot.descriptor().swaps_enabled() {
+            // Reserve the finite verification window for completion-shaped
+            // entries first; the common evaluator still authenticates each.
+            offered.sort_by_key(|entry| !terminal_hint(entry));
+        }
+        offered.truncate(limits.max_checkpoint_transactions.saturating_mul(4));
         let raw = offered
             .iter()
             .map(|entry| entry.to_vec())
             .collect::<Vec<_>>();
-        let checked = snapshot.validate_checkpoint_candidates(&crypto, &raw);
+        let checked = snapshot.validate_checkpoint_candidates_with_context(&crypto, context, &raw);
         let mut candidates = offered
             .into_iter()
             .zip(checked)
@@ -266,12 +347,18 @@ impl Application for CecApplication {
                 }
             })
             .collect::<Vec<_>>();
-        candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        candidates.sort_unstable_by(|a, b| {
+            terminal_priority(a.2.swap_control())
+                .cmp(&terminal_priority(b.2.swap_control()))
+                .then(a.0.cmp(&b.0))
+                .then(a.1.cmp(&b.1))
+        });
         let mut ids = BTreeSet::new();
         let mut nullifiers = BTreeSet::new();
         let mut monetary_ids = BTreeSet::new();
         let mut work_ids = BTreeSet::new();
         let mut monetary_count = 0usize;
+        let mut new_lock_count = 0usize;
         let mut ordinary_count = 0u64;
         let mut includes_recovery = false;
         let mut bytes = 0_usize;
@@ -300,6 +387,20 @@ impl Application for CecApplication {
             if checked.seal_id().is_some_and(|id| work_ids.contains(&id)) {
                 continue;
             }
+            let scope = match checked.swap_control() {
+                Some(cec_core::swap::Control::Fund { resolution }) => snapshot
+                    .swap_records()
+                    .get(&resolution.seal_id)
+                    .map(|r| r.scope),
+                _ => None,
+            };
+            let (deferred_scope, new_locks) = swap_selection_effects(checked.swap_control(), scope);
+            if new_locks > 0 && deferred_scope.is_none() {
+                continue;
+            }
+            if deferred_scope.is_some_and(|scope| scope.iter().any(|nf| nullifiers.contains(nf))) {
+                continue;
+            }
             if checked.payments().iter().any(|p| {
                 p.nullifiers().iter().any(|nf| nullifiers.contains(nf))
                     || monetary_ids.contains(p.tx_id())
@@ -310,6 +411,9 @@ impl Application for CecApplication {
             }
             let Some(next_monetary_count) = monetary_count.checked_add(checked.payments().len())
             else {
+                continue;
+            };
+            let Some(next_lock_count) = new_lock_count.checked_add(new_locks) else {
                 continue;
             };
             let new_ordinary_count = checked
@@ -326,14 +430,18 @@ impl Application for CecApplication {
                     .iter()
                     .any(|p| p.kind() == cec_crypto::PaymentKind::Recovery);
             if snapshot
-                .checkpoint_capacity(
+                .checkpoint_capacity_with_swap_locks(
                     next_monetary_count,
                     next_ordinary_count,
                     next_includes_recovery,
+                    next_lock_count,
                 )
                 .is_err()
             {
                 continue;
+            }
+            if let Some(scope) = deferred_scope {
+                nullifiers.extend(scope);
             }
             for p in checked.payments() {
                 nullifiers.extend(p.nullifiers().iter().copied());
@@ -343,19 +451,26 @@ impl Application for CecApplication {
                 work_ids.insert(id);
             }
             monetary_count = next_monetary_count;
+            new_lock_count = next_lock_count;
             ordinary_count = next_ordinary_count;
             includes_recovery = next_includes_recovery;
             ids.insert(id);
             bytes = next_bytes;
             native_bytes = next_native;
-            selected.push(entry);
+            selected.push((id, entry));
         }
+        // Priority controls admission only. Consensus retains canonical ID order.
+        selected.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let selected = selected
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect::<Vec<_>>();
         let raw = selected
             .iter()
             .map(|entry| entry.to_vec())
             .collect::<Vec<_>>();
         // Verify the full selected batch, including arithmetic/root semantics.
-        let prepared = require(snapshot.prepare(&crypto, request.height as u64, &raw));
+        let prepared = require(snapshot.prepare_with_context(&crypto, context, &raw));
         require(
             self.candidates
                 .lock()
@@ -375,17 +490,22 @@ impl Application for CecApplication {
             .collect::<Vec<_>>();
         let valid = match u64::try_from(request.height) {
             Ok(height) => {
+                let Ok(context) = block_context(&snapshot, height, request.time.as_ref()) else {
+                    return ResponseProcessProposal {
+                        status: response_process_proposal::ProposalStatus::Reject as i32,
+                    };
+                };
                 let cached = require(
                     self.candidates
                         .lock()
                         .map_err(|_| "candidate cache lock poisoned"),
                 )
-                .get(&snapshot, height, &entries);
+                .get_with_context(&snapshot, context, &entries);
                 crate::callback_metrics::candidate(cached.is_some());
                 if cached.is_some() {
                     true
                 } else {
-                    match snapshot.prepare(&self.crypto, height, &entries) {
+                    match snapshot.prepare_with_context(&self.crypto, context, &entries) {
                         Ok(prepared) => {
                             require(
                                 self.candidates
@@ -416,6 +536,8 @@ impl Application for CecApplication {
     fn finalize_block(&self, request: RequestFinalizeBlock) -> ResponseFinalizeBlock {
         let _span = crate::callback_metrics::Span::new(4);
         let height = require(u64::try_from(request.height));
+        let snapshot = self.snapshot();
+        let context = require(block_context(&snapshot, height, request.time.as_ref()));
         let block_hash: Id = require(
             request
                 .hash
@@ -432,20 +554,25 @@ impl Application for CecApplication {
         // parent may already have advanced after an exact repeated FinalizeBlock.
         let existing = require(self.writer.checkpoint_record(height));
         let record = if existing.is_some() {
-            require(self.writer.prepare_checkpoint(height, &entries, block_hash))
+            require(
+                self.writer
+                    .prepare_checkpoint_with_context(context, &entries, block_hash),
+            )
         } else {
-            let snapshot = self.snapshot();
             let prepared = require(
                 self.candidates
                     .lock()
                     .map_err(|_| "candidate cache lock poisoned"),
             )
-            .get(&snapshot, height, &entries);
+            .get_with_context(&snapshot, context, &entries);
             crate::callback_metrics::candidate(prepared.is_some());
             if let Some(prepared) = prepared {
                 require(self.writer.stage_checkpoint(prepared, block_hash))
             } else {
-                require(self.writer.prepare_checkpoint(height, &entries, block_hash))
+                require(
+                    self.writer
+                        .prepare_checkpoint_with_context(context, &entries, block_hash),
+                )
             }
         };
         *require(
@@ -546,3 +673,129 @@ mod tests {
 
 #[cfg(test)]
 mod recovery_v2_tests;
+
+#[cfg(test)]
+mod consensus_time_tests {
+    use super::*;
+    use tendermint_proto::google::protobuf::Timestamp;
+    #[test]
+    fn consensus_time_proposal_prioritizes_only_framed_completion_hints() {
+        use cec_core::swap::Control;
+        let claim = Control::Claim {
+            lock_id: [1; 32],
+            secret: [2; 32],
+        };
+        let refund = Control::Refund { lock_id: [1; 32] };
+        let seal = Control::Seal { lock: vec![3; 10] };
+        for terminal in [&claim, &refund] {
+            let bytes = terminal.encode_entry().unwrap();
+            assert!(terminal_hint(&bytes));
+            assert_eq!(terminal_priority(Some(terminal)), 0);
+            assert!(!terminal_hint(&bytes[..bytes.len() - 1]));
+            let mut trailing = bytes;
+            trailing.push(0);
+            assert!(!terminal_hint(&trailing));
+        }
+        assert!(!terminal_hint(&seal.encode_entry().unwrap()));
+        assert_eq!(terminal_priority(Some(&seal)), 1);
+        assert_eq!(terminal_priority(None), 1);
+    }
+    #[test]
+    fn consensus_time_proposal_deferred_fund_reserves_exact_scope_and_leaves() {
+        use cec_core::{
+            recovery_v2::{Disposition, Resolve},
+            swap::Control,
+        };
+        let mut resolution = Resolve {
+            context: cec_core::wire::Context {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+            },
+            seal_id: [4; 32],
+            reports: vec![],
+            candidates: vec![],
+            selected: vec![],
+            disposition: Disposition::RecoverySelected,
+        };
+        let scope = [[5; 32], [6; 32]];
+        assert_eq!(
+            swap_selection_effects(
+                Some(&Control::Fund {
+                    resolution: resolution.clone()
+                }),
+                Some(scope)
+            ),
+            (Some(scope), 1)
+        );
+        // Missing authenticated storage retains a nonzero lock count so the
+        // caller rejects it rather than silently omitting its effects.
+        assert_eq!(
+            swap_selection_effects(
+                Some(&Control::Fund {
+                    resolution: resolution.clone()
+                }),
+                None
+            ),
+            (None, 1)
+        );
+        for disposition in [
+            Disposition::OrdinarySelected,
+            Disposition::AlreadyConsumed,
+            Disposition::Superseded,
+        ] {
+            resolution.disposition = disposition;
+            assert_eq!(
+                swap_selection_effects(
+                    Some(&Control::Fund {
+                        resolution: resolution.clone()
+                    }),
+                    Some(scope)
+                ),
+                (None, 0)
+            );
+        }
+        assert_eq!(
+            swap_selection_effects(Some(&Control::Refund { lock_id: [4; 32] }), Some(scope)),
+            (None, 0)
+        );
+    }
+    #[test]
+    fn consensus_time_requires_exact_valid_seconds_and_nanos() {
+        assert_eq!(consensus_time(None), Err("CONSENSUS_TIME_MISSING"));
+        for (seconds, nanos) in [
+            (-1, 0),
+            (253_402_300_800, 0),
+            (100, -1),
+            (100, 1_000_000_000),
+        ] {
+            assert_eq!(
+                consensus_time(Some(&Timestamp { seconds, nanos })),
+                Err("CONSENSUS_TIME_INVALID")
+            );
+        }
+        assert_eq!(
+            consensus_time(Some(&Timestamp {
+                seconds: 100,
+                nanos: 999_999_999
+            })),
+            Ok(ConsensusTime {
+                seconds: 100,
+                nanos: 999_999_999
+            })
+        );
+        assert_eq!(
+            consensus_time(Some(&Timestamp {
+                seconds: 101,
+                nanos: 0
+            })),
+            Ok(ConsensusTime {
+                seconds: 101,
+                nanos: 0
+            })
+        );
+    }
+}
+
+#[cfg(test)]
+mod swap_proposal_tests;

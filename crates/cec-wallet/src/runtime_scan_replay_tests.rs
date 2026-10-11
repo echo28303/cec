@@ -4,7 +4,7 @@
 use super::*;
 use crate::runtime_actor::{ActorReport, RuntimeActor};
 use crate::runtime_ipc::ActorMessage;
-use std::sync::{Condvar, mpsc};
+use std::sync::{mpsc, Condvar};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -153,6 +153,7 @@ impl ScanPlan {
             config,
             genesis,
             address,
+            signers: None,
         }
     }
 }
@@ -176,7 +177,7 @@ struct ReplayBackend {
 impl Backend for ReplayBackend {
     type ProofJob = NativeProofJob;
     type NetworkJob = NativeNetworkJob;
-    type ProofResult = ProofResult;
+    type ProofResult = NativeProofResult;
     type NetworkResult = NativeNetworkResult;
     fn before_actor_turn(&mut self) -> Result<(), ActorError> {
         let (lock, cv) = &*self.first_turn;
@@ -220,7 +221,7 @@ impl Backend for ReplayBackend {
         let progress = self.backend.take_background_progress();
         progress && !self.suppress
     }
-    fn prove(job: NativeProofJob) -> Result<ProofResult, WorkerError> {
+    fn prove(job: NativeProofJob) -> Result<NativeProofResult, WorkerError> {
         RuntimeBackend::prove(job)
     }
     fn network(job: NativeNetworkJob) -> Result<NativeNetworkResult, WorkerError> {
@@ -229,7 +230,7 @@ impl Backend for ReplayBackend {
     fn apply_result(
         &mut self,
         ticket: JobTicket,
-        result: WorkerResult<ProofResult, NativeNetworkResult>,
+        result: WorkerResult<NativeProofResult, NativeNetworkResult>,
     ) -> Result<Apply, ActorError> {
         self.backend.apply_result(ticket, result)
     }

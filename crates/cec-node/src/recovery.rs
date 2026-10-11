@@ -204,6 +204,10 @@ pub(crate) async fn report(node: Arc<Node>, seal_id: Id) -> Result<Value> {
         .clone()
         .blocking(move || node.writer.recovery_report(seal_id).map_err(error::store))
         .await?;
+    report_json(seal_id, &artifact)
+}
+
+pub(crate) fn report_json(seal_id: Id, artifact: &RecoveryReportArtifact) -> Result<Value> {
     Ok(
         json!({"seal_id_hex":hex::encode(seal_id),"report_b64":cec_api::encode(&artifact.report.encode().map_err(error::core)?),"candidates":artifact.candidates.iter().map(|candidate|Ok(json!({"candidate_id_hex":hex::encode(candidate.id),"payment_b64":cec_api::encode(&candidate.payment),"reserve_b64":cec_api::encode(&candidate.reserve.encode().map_err(error::core)?)}))).collect::<Result<Vec<_>>>()?}),
     )
@@ -237,6 +241,16 @@ fn validate_artifact(
         &artifact.report,
     )?;
     let ledger = node.writer.snapshot().map_err(error::store)?;
+    if ledger.swap_record(&seal_id).is_some() {
+        return ledger
+            .validate_swap_report(
+                &node.writer.crypto(),
+                &seal_id,
+                &artifact.report,
+                &artifact.candidates,
+            )
+            .map_err(error::ledger);
+    }
     ledger
         .validate_recovery_report(
             &node.writer.crypto(),
@@ -336,7 +350,7 @@ async fn fetch_report(
         .await?;
     Ok::<_, Code>(artifact)
 }
-async fn collect(node: Arc<Node>, seal_id: Id) -> Result<(Vec<Report>, Vec<Candidate>)> {
+pub(crate) async fn collect(node: Arc<Node>, seal_id: Id) -> Result<(Vec<Report>, Vec<Candidate>)> {
     let q = node.descriptor.roster().quorum();
     let n = node.descriptor.roster().len();
     collect_validated(n, q, move |signer| {

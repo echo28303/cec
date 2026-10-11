@@ -55,6 +55,9 @@ fn public_disk(profile: Id) -> WalletDisk {
         observed: None,
         operations: Vec::new(),
         receipts: Vec::new(),
+        escrows: Vec::new(),
+        escrow_preparations: Vec::new(),
+        swap_restore_uncertain: false,
     }
 }
 

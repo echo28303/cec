@@ -1,0 +1,27 @@
+[package]
+name = "cec-swap-lab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+local-fault-tests = ["cec-swap-core/local-fault-tests", "cec-wallet/local-fault-tests"]
+
+[dependencies]
+cec-lab = { path = "../cec-lab" }
+cec-wallet = { path = "../cec-wallet" }
+cec-core = { path = "../cec-core" }
+cec-crypto = { path = "../cec-crypto" }
+cec-ledger = { path = "../cec-ledger" }
+cec-abci = { path = "../cec-abci" }
+cec-api = { path = "../cec-api" }
+cec-swap-core = { path = "../cec-swap-core" }
+cec-swap-btc = { path = "../cec-swap-btc" }
+cec-swap-base = { path = "../cec-swap-base", features = ["engine-boundary"] }
+bitcoin = { version = "=0.32.7", features = ["serde"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+rand_core = { version = "=0.6.4", features = ["getrandom"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true

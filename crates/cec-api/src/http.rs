@@ -5,8 +5,18 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use std::{convert::Infallible, future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    future::Future,
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::{Semaphore, oneshot},
     task::JoinHandle,
@@ -117,6 +127,143 @@ pub fn post_blocking(
         .build()
         .map_err(|_| Code::Unavailable)?
         .block_on(post(address, request, max_response, timeout))
+}
+
+// The guard is evaluated when bytes can leave the process, including retries
+// after socket backpressure. Checking only before connect or queueing a Hyper
+// request would allow delayed writes to cross a signed funding/reveal cutoff.
+struct GuardedIo<S, F> {
+    stream: S,
+    guard: Box<F>,
+}
+impl<S: AsyncRead + Unpin, F> AsyncRead for GuardedIo<S, F> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+impl<S: AsyncWrite + Unpin, F: FnMut() -> Result<()>> AsyncWrite for GuardedIo<S, F> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if (this.guard)().is_err() {
+            return Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
+        }
+        Pin::new(&mut this.stream).poll_write(cx, buf)
+    }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if (this.guard)().is_err() {
+            return Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
+        }
+        Pin::new(&mut this.stream).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
+/// A bounded loopback request whose writes require fresh caller authorization.
+/// Guard failures stay fixed-class at this layer; callers can retain the
+/// specific nonsecret policy failure in their closure. No detached connection
+/// task outlives the borrowed guard or the operation timeout.
+pub async fn post_guarded<F: FnMut() -> Result<()>>(
+    address: SocketAddr,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+    mut guard: F,
+) -> Result<Response> {
+    if !address.ip().is_loopback()
+        || address.port() == 0
+        || max_response == 0
+        || max_response > MAX_RESPONSE
+        || timeout.is_zero()
+        || timeout > Duration::from_secs(120)
+    {
+        return Err(Code::Malformed);
+    }
+    guard()?;
+    let body = serde_json::to_vec(request).map_err(|_| Code::Malformed)?;
+    if body.len() > MAX_RESPONSE {
+        return Err(Code::Malformed);
+    }
+    let task = async {
+        let stream = TcpStream::connect(address)
+            .await
+            .map_err(|_| Code::Unavailable)?;
+        let stream = GuardedIo {
+            stream,
+            guard: Box::new(guard),
+        };
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|_| Code::Unavailable)?;
+        let exchange = async {
+            let request = hyper::Request::post("/v0")
+                .header("host", address.to_string())
+                .header("content-type", "application/json")
+                .header("connection", "close")
+                .body(Full::new(Bytes::from(body)))
+                .map_err(|_| Code::Malformed)?;
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|_| Code::Unavailable)?;
+            if !response.status().is_success() {
+                return Err(Code::Unavailable);
+            }
+            let raw = Limited::new(response.into_body(), max_response)
+                .collect()
+                .await
+                .map_err(|_| Code::Malformed)?
+                .to_bytes();
+            serde_json::from_slice(&raw).map_err(|_| Code::Malformed)
+        };
+        // Drive both borrowed futures. If the connection ends first, the
+        // response future still consumes its buffered response or channel error.
+        let drive = async {
+            let _ = connection.await;
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            result = exchange => result,
+            _ = drive => unreachable!(),
+        }
+    };
+    tokio::time::timeout(timeout, task)
+        .await
+        .map_err(|_| Code::Unavailable)?
+}
+
+pub fn post_blocking_guarded<F: FnMut() -> Result<()>>(
+    address: SocketAddr,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+    guard: F,
+) -> Result<Response> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Code::Unavailable)?
+        .block_on(post_guarded(address, request, max_response, timeout, guard))
 }
 
 pub struct Server {
@@ -241,6 +388,104 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn guarded_request_refuses_socket_write_after_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let received = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            bytes
+        });
+        let checks = Cell::new(0);
+        let result = post_guarded(
+            address,
+            &Request::ClaimSwap {
+                lock_id_hex: "01".repeat(32),
+                secret_b64: crate::encode(&[42; 32]),
+            },
+            1024,
+            Duration::from_secs(2),
+            || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 {
+                    Ok(())
+                } else {
+                    Err(Code::NotReady)
+                }
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), Code::Unavailable);
+        assert!(checks.get() >= 2);
+        assert!(received.await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn guarded_backpressure_rechecks_before_later_bytes() {
+        let (writer, mut reader) = tokio::io::duplex(1);
+        let allowed = Cell::new(true);
+        let mut writer = GuardedIo {
+            stream: writer,
+            guard: Box::new(|| {
+                if allowed.get() {
+                    Ok(())
+                } else {
+                    Err(Code::NotReady)
+                }
+            }),
+        };
+        let writing = async {
+            let result = writer.write_all(b"Hsecret").await;
+            drop(writer);
+            result
+        };
+        let reading = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            allowed.set(false);
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).await.unwrap();
+            bytes
+        };
+        let (result, bytes) = tokio::join!(writing, reading);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(bytes, b"H");
+    }
+
+    #[tokio::test]
+    async fn guarded_request_completes_with_live_authorization() {
+        let server = serve("127.0.0.1:0".parse().unwrap(), 128, 1, |_, _| async {
+            Response::success(serde_json::json!({"guarded":true}))
+        })
+        .await
+        .unwrap();
+        let checks = Cell::new(0);
+        let result = post_guarded(
+            server.address,
+            &Request::GetHealth,
+            1024,
+            Duration::from_secs(2),
+            || {
+                checks.set(checks.get() + 1);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap()
+        .into_result()
+        .unwrap();
+        assert_eq!(result["guarded"], true);
+        assert!(checks.get() >= 2);
+        server.shutdown().await;
+    }
+
     fn sized_response(bytes: usize) -> Response {
         let overhead = serde_json::to_vec(&Response::success(serde_json::json!({"payload":""})))
             .unwrap()

@@ -18,6 +18,17 @@ SOURCE_LAYOUTS = {
         CRYPTO_COMMON_SOURCES | {'crates/cec-crypto/src/reference_metrics.rs'},
         {'crates/cec-crypto/src/tests.rs'}),
 }
+# Preserve the exact historical candidate/reference sets. Paged-tree support
+# was already present in the swap baseline; swaps add one runtime module and
+# one test module. Each layout is an explicit complete Rust-file census.
+SOURCE_LAYOUTS['candidate-paged'] = (
+    SOURCE_LAYOUTS['candidate'][0] | {'crates/cec-crypto/src/tree_pages.rs'},
+    SOURCE_LAYOUTS['candidate'][1],
+)
+SOURCE_LAYOUTS['candidate-paged-swaps-v1'] = (
+    SOURCE_LAYOUTS['candidate-paged'][0] | {'crates/cec-crypto/src/swap.rs'},
+    SOURCE_LAYOUTS['candidate-paged'][1] | {'crates/cec-crypto/src/swap_tests.rs'},
+)
 CORE_VECTORS = {
     'genesis.bin', 'payment.bin', 'respend.bin', 'merge.bin',
     'duplicate-nullifier.bin', 'roundtrip.json',

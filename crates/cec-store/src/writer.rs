@@ -9,6 +9,7 @@ use crate::{
     performance::{Counter, PerformanceMetrics, Span, Timing},
     validation::Validated,
 };
+use cec_core::block_context::{BlockContext, ConsensusTime};
 use cec_core::{
     Id,
     certificate::{Certificate, Vote},
@@ -86,6 +87,7 @@ pub struct CommittedHead {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointRecord {
     pub height: u64,
+    pub time: Option<ConsensusTime>,
     pub input_hash: Id,
     pub previous_hash: Id,
     pub state_hash: Id,
@@ -288,6 +290,19 @@ pub struct PendingRecoveryWorkPage {
     /// Last examined ID; terminal records also advance the cursor.
     pub next: Option<Id>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwapWorkArtifact {
+    pub seal_id: Id,
+    pub lock_id: Id,
+    pub lock: Vec<u8>,
+    pub scope: [Id; 2],
+    pub first_height: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSwapWorkPage {
+    pub entries: Vec<SwapWorkArtifact>,
+    pub next: Option<Id>,
+}
 #[derive(Clone)]
 struct RetainedCandidate {
     facts: PaymentFacts,
@@ -422,7 +437,13 @@ fn recovery_bounds(
         .ok_or(StoreError::Limit)?;
     let stage_event = b
         .checked_add(k.checked_mul(4).ok_or(StoreError::Limit)?)
-        .and_then(|n| n.checked_add(214))
+        .and_then(|n| {
+            n.checked_add(if ledger.descriptor().swaps_enabled() {
+                226
+            } else {
+                214
+            })
+        })
         .ok_or(StoreError::Limit)?;
     let mut stage = 195u64;
     add_bound(&mut stage, record_wire_bytes(8, stage_event)?)?;
@@ -458,6 +479,22 @@ fn recovery_bounds(
             .checked_mul(2048)
             .ok_or(StoreError::Limit)?,
     )?;
+    if ledger.descriptor().swaps_enabled() {
+        // Fund and terminal records repeat the retained frozen lock even when
+        // the current control is small. Charge them independently of its bytes.
+        add_bound(
+            &mut activate,
+            u64::try_from(
+                k.checked_mul(
+                    cec_crypto::swap::SWAP_LOCK_BYTES
+                        .checked_add(512)
+                        .ok_or(StoreError::Limit)?,
+                )
+                .ok_or(StoreError::Limit)?,
+            )
+            .map_err(|_| StoreError::Limit)?,
+        )?;
+    }
     add_bound(&mut activate, 65536)?;
     let report_event = 6 + cec_core::recovery_v2::MAX_REPORT_BYTES;
     let report_batch = 195
@@ -473,7 +510,11 @@ fn recovery_bounds(
         .and_then(|n| n.checked_add((response as u64).checked_mul(2)?))
         .and_then(|n| n.checked_add(65536))
         .ok_or(StoreError::Limit)?;
-    let finish = derived_finish.max(floor);
+    let mut finish = derived_finish.max(floor);
+    if ledger.descriptor().swaps_enabled() {
+        // Admission prepays both funding and the later terminal checkpoint.
+        finish = finish.checked_mul(2).ok_or(StoreError::Limit)?;
+    }
     let halt_event = stage_event.checked_add(7).ok_or(StoreError::Limit)?;
     let mut emergency = 195u64;
     add_bound(&mut emergency, record_wire_bytes(32, halt_event)?)?;
@@ -685,6 +726,25 @@ fn ledger_records_reference_counted(
             l.ordinary_outcome_count().to_le_bytes(),
         ));
     }
+    if l.descriptor().swaps_enabled() {
+        for (id, swap) in l.swap_records() {
+            let record = swap_record(swap)?;
+            if previous
+                .and_then(|p| p.swap_records().get(id))
+                .map(swap_record)
+                .transpose()?
+                .as_ref()
+                != Some(&record)
+            {
+                out.push(record);
+            }
+        }
+        out.push(Record::new(
+            "meta",
+            b"swap/v1/reserved-leaves",
+            l.reserved_swap_leaves().to_le_bytes(),
+        ));
+    }
     if let Some(metrics) = metrics {
         metrics.add(Counter::LedgerRecordsEmitted, out.len() as u64);
     }
@@ -729,6 +789,11 @@ fn control_record(id: Id, height: u64, index: u32) -> Record {
     let mut value = height.to_le_bytes().to_vec();
     value.extend(index.to_le_bytes());
     Record::new("meta", key, value)
+}
+fn swap_record(record: &cec_ledger::SwapRecord) -> Result<Record, StoreError> {
+    let mut key = b"swap/v1/record/".to_vec();
+    key.extend(record.seal_id);
+    Ok(Record::new("meta", key, record.encode()?))
 }
 fn ledger_head_records(l: &Ledger) -> Vec<Record> {
     let mut head = vec![1];
@@ -871,6 +936,22 @@ fn ledger_records(
             l.ordinary_outcome_count().to_le_bytes(),
         ));
     }
+    if l.descriptor().swaps_enabled() {
+        if let Some(delta) = delta {
+            for swap in delta.swap_records() {
+                out.push(swap_record(swap)?);
+            }
+        } else {
+            for swap in l.swap_records().values() {
+                out.push(swap_record(swap)?);
+            }
+        }
+        out.push(Record::new(
+            "meta",
+            b"swap/v1/reserved-leaves",
+            l.reserved_swap_leaves().to_le_bytes(),
+        ));
+    }
     if let Some(metrics) = metrics {
         metrics.add(Counter::LedgerRecordsEmitted, out.len() as u64);
     }
@@ -1003,6 +1084,21 @@ impl State {
     /// A common committed prefix prevents honest nodes from pinning disjoint
     /// work solely because collectors chose different request orders. Heights
     /// are monotonic and all same-block Seals apply atomically before reports.
+    fn report_scope(&self, seal_id: &Id) -> Result<([Id; 2], u64, bool), StoreError> {
+        if let Some(seal) = self.ledger.recovery_seal(seal_id) {
+            return Ok((*seal.scope(), seal.first_height(), seal.resolve_applied()));
+        }
+        if self.ledger.descriptor().swaps_enabled() {
+            if let Some(swap) = self.ledger.swap_records().get(seal_id) {
+                return Ok((
+                    swap.scope,
+                    swap.first_height,
+                    swap.status != cec_ledger::SwapStatus::Sealed,
+                ));
+            }
+        }
+        Err(StoreError::NotFound)
+    }
     fn report_admission_permitted(&self, seal_id: Id, slots: usize) -> bool {
         // Includes every unresolved Seal, even when R is invalid or both scope
         // inputs are consumed: only its first committed Resolve retires work.
@@ -1015,6 +1111,16 @@ impl State {
             window.insert((seal.first_height(), *id));
             if window.len() > slots {
                 window.pop_last();
+            }
+        }
+        if self.ledger.descriptor().swaps_enabled() {
+            for (id, swap) in self.ledger.swap_records() {
+                if swap.status == cec_ledger::SwapStatus::Sealed {
+                    window.insert((swap.first_height, *id));
+                    if window.len() > slots {
+                        window.pop_last();
+                    }
+                }
             }
         }
         window.iter().any(|(_, id)| *id == seal_id)
@@ -1152,6 +1258,7 @@ impl State {
 
         let mut records = Vec::new();
         let mut outcome = None;
+        let mut swap_activation_credit = None;
         match event {
             Event::Initialize(b) => {
                 if seq != 1 || b != self.initialization.as_ref() {
@@ -1341,18 +1448,15 @@ impl State {
                     return Err(StoreError::Configuration);
                 }
                 let report = Report::decode(raw, &self.ledger.context())?;
-                let seal = self
-                    .ledger
-                    .recovery_seal(&report.seal_id)
-                    .ok_or(StoreError::NotFound)?;
+                let (scope, height, resolved) = self.report_scope(&report.seal_id)?;
                 if report.signer != self.signer
-                    || report.seal_height != seal.first_height()
-                    || report.scope != *seal.scope()
+                    || report.seal_height != height
+                    || report.scope != scope
                 {
                     return Err(StoreError::Integrity);
                 }
                 if matches!(event, Event::ReportIntent(_)) {
-                    if seal.resolve_applied()
+                    if resolved
                         || report.signature != [0; 64]
                         || self.report_intents.contains_key(&report.seal_id)
                     {
@@ -1409,6 +1513,7 @@ impl State {
             }
             Event::Stage {
                 height,
+                time,
                 input_hash,
                 previous_hash,
                 state_hash,
@@ -1425,7 +1530,12 @@ impl State {
                     .and_then(|v| v.prepared.as_ref())
                     .ok_or(StoreError::Integrity)?
                     .clone();
-                if prepared.input_hash() != *input_hash
+                if prepared.block_context()
+                    != (BlockContext {
+                        height: *height,
+                        time: *time,
+                    })
+                    || prepared.input_hash() != *input_hash
                     || prepared.previous_hash() != *previous_hash
                     || prepared.state_hash() != *state_hash
                     || prepared.root() != *root
@@ -1438,6 +1548,7 @@ impl State {
                     *height,
                     Arc::new(CheckpointRecord {
                         height: *height,
+                        time: *time,
                         input_hash: *input_hash,
                         previous_hash: *previous_hash,
                         state_hash: *state_hash,
@@ -1449,6 +1560,15 @@ impl State {
                         committed: false,
                     }),
                 );
+                for swap in prepared.delta().swap_records() {
+                    if swap.status == cec_ledger::SwapStatus::Active
+                        && !self.recovery_credits.contains_key(&swap.seal_id)
+                    {
+                        let bounds =
+                            recovery_bounds(&self.ledger, WriterResourceLimits::default())?;
+                        self.recovery_credits.insert(swap.seal_id, bounds.finish);
+                    }
+                }
                 self.staged.insert(*height, Arc::new(prepared));
                 records.push(Record::new(
                     "prepared",
@@ -1467,13 +1587,31 @@ impl State {
                     for seal in prepared.delta().recovery_seals() {
                         self.local.apply_committed_seal(*seal.scope())?;
                     }
+                    for swap in prepared.delta().swap_records() {
+                        self.local.apply_committed_seal(swap.scope)?;
+                        if swap.status == cec_ledger::SwapStatus::Active
+                            && previous
+                                .swap_records()
+                                .get(&swap.seal_id)
+                                .is_none_or(|old| old.status != cec_ledger::SwapStatus::Active)
+                        {
+                            self.local
+                                .apply_committed_swap_lock(swap.lock_id, swap.scope)?;
+                            if swap_activation_credit.is_none() {
+                                swap_activation_credit = Some(swap.seal_id);
+                            }
+                        }
+                    }
                     let finished = self
                         .recovery_credits
                         .keys()
                         .filter(|id| {
-                            self.ledger
-                                .recovery_seal(id)
-                                .is_some_and(|seal| seal.resolve_applied())
+                            self.report_scope(id).is_ok_and(|(_, _, resolved)| resolved)
+                                && self
+                                    .ledger
+                                    .swap_records()
+                                    .get(*id)
+                                    .is_none_or(|r| r.status != cec_ledger::SwapStatus::Active)
                         })
                         .copied()
                         .collect::<Vec<_>>();
@@ -1516,8 +1654,10 @@ impl State {
                         let mut outer = Reader::new(entry, limits.max_checkpoint_bytes)?;
                         let receipt = outer.bytes(limits.max_frame_bytes)?;
                         outer.finish()?;
-                        if self.ledger.descriptor().recovery_v2_enabled()
-                            && receipt.starts_with(cec_core::recovery_v2::ENTRY_PREFIX)
+                        if (self.ledger.descriptor().recovery_v2_enabled()
+                            && receipt.starts_with(cec_core::recovery_v2::ENTRY_PREFIX))
+                            || (self.ledger.descriptor().swaps_enabled()
+                                && receipt.starts_with(cec_core::swap::ENTRY_PREFIX))
                         {
                             continue;
                         }
@@ -1575,7 +1715,16 @@ impl State {
                         .filter(|seal| seal.resolve_applied())
                         .map(|seal| seal.seal_id())
                         .find(|id| self.recovery_credits.contains_key(id))
+                        .or_else(|| {
+                            p.delta()
+                                .swap_records()
+                                .iter()
+                                .filter(|r| r.status != cec_ledger::SwapStatus::Sealed)
+                                .map(|r| r.seal_id)
+                                .find(|id| self.recovery_credits.contains_key(id))
+                        })
                 }),
+                Event::Activate { .. } => swap_activation_credit,
                 _ => None,
             };
             if let Some(id) = finishing {
@@ -1598,6 +1747,7 @@ impl State {
 fn stage_event(p: &CheckpointRecord) -> Event {
     Event::Stage {
         height: p.height,
+        time: p.time,
         input_hash: p.input_hash,
         previous_hash: p.previous_hash,
         state_hash: p.state_hash,
@@ -1611,6 +1761,7 @@ fn stage_event(p: &CheckpointRecord) -> Event {
 fn record_for(prepared: &PreparedCheckpoint, engine_block_hash: Id) -> CheckpointRecord {
     CheckpointRecord {
         height: prepared.height(),
+        time: prepared.block_context().time,
         input_hash: prepared.input_hash(),
         previous_hash: prepared.previous_hash(),
         state_hash: prepared.state_hash(),
@@ -2616,19 +2767,47 @@ impl DurableWriter {
         entries: &[Vec<u8>],
         engine_block_hash: Id,
     ) -> Result<CheckpointRecord, StoreError> {
+        self.prepare_checkpoint_with_context(
+            BlockContext { height, time: None },
+            entries,
+            engine_block_hash,
+        )
+    }
+    /// The timestamp is supplied only by the consensus execution boundary.
+    /// Repeated finalization must match time, entries and native block identity.
+    pub fn prepare_checkpoint_with_context(
+        &self,
+        mut context: BlockContext,
+        entries: &[Vec<u8>],
+        engine_block_hash: Id,
+    ) -> Result<CheckpointRecord, StoreError> {
+        let snapshot = self.snapshot()?;
+        if !snapshot.descriptor().swaps_enabled() {
+            context.time = None;
+        } else {
+            context.time.ok_or(StoreError::Configuration)?.validate()?;
+        }
+        let height = context.height;
         if let Some(old) = self.checkpoint_record(height)? {
-            if old.entries == entries && old.engine_block_hash == engine_block_hash {
+            if old.time == context.time
+                && old.entries == entries
+                && old.engine_block_hash == engine_block_hash
+            {
                 return Ok(old);
             }
             let mut evidence = height.to_le_bytes().to_vec();
             evidence.extend(engine_block_hash);
+            if let Some(time) = context.time {
+                evidence.extend(time.seconds.to_le_bytes());
+                evidence.extend(time.nanos.to_le_bytes());
+            }
             for e in entries {
                 codec::bytes(&mut evidence, e)?;
             }
             self.lock()?.replay_halt(&self.crypto, evidence)?;
             unreachable!();
         }
-        let prepared = self.snapshot()?.prepare(&self.crypto, height, entries)?;
+        let prepared = snapshot.prepare_with_context(&self.crypto, context, entries)?;
         self.stage_checkpoint(prepared, engine_block_hash)
     }
     pub fn commit_checkpoint(
@@ -2768,22 +2947,16 @@ impl DurableWriter {
         if !g.state.ledger.descriptor().recovery_v2_enabled() {
             return Err(StoreError::Configuration);
         }
-        let seal = g
-            .state
-            .ledger
-            .recovery_seal(&seal_id)
-            .ok_or(StoreError::NotFound)?;
-        let scope = *seal.scope();
-        let height = seal.first_height();
+        let (scope, height, resolved) = g.state.report_scope(&seal_id)?;
         // A crash can retain an unsigned intent while other intact validators
         // complete this Seal. Activation retires its execution/storage credit;
         // never sign that obsolete intent after the committed decision. Exact
         // already-signed snapshots remain immutable historical retry evidence.
-        if seal.resolve_applied() && !g.state.reports.contains_key(&seal_id) {
+        if resolved && !g.state.reports.contains_key(&seal_id) {
             return Err(StoreError::Core(cec_core::Error::AlreadyCheckpointed));
         }
         if !g.state.report_intents.contains_key(&seal_id) {
-            if seal.resolve_applied() {
+            if resolved {
                 return Err(StoreError::Core(cec_core::Error::AlreadyCheckpointed));
             }
             let slots = recovery_bounds(&g.state.ledger, g.resources)?.slots;
@@ -2882,6 +3055,80 @@ impl DurableWriter {
         #[cfg(test)]
         g.hit(crate::tests::Point::BeforeReturn)?;
         Ok(RecoveryReportArtifact { report, candidates })
+    }
+    /// Typed swap report entry point; shares the durable intent/signature path
+    /// with recovery reports while requiring an actual committed swap seal.
+    pub fn swap_report(&self, seal_id: Id) -> Result<RecoveryReportArtifact, StoreError> {
+        {
+            let g = self.lock()?;
+            if !g.state.ledger.descriptor().swaps_enabled()
+                || !g.state.ledger.swap_records().contains_key(&seal_id)
+            {
+                return Err(StoreError::Configuration);
+            }
+        }
+        self.recovery_report(seal_id)
+    }
+    /// Bounded committed swap funding discovery. Terminal and already funded
+    /// records advance the cursor; neither are returned as unresolved seals.
+    pub fn pending_swap_work(
+        &self,
+        after: Option<Id>,
+        limit: usize,
+    ) -> Result<PendingSwapWorkPage, StoreError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        if !(1..=64).contains(&limit) {
+            return Err(StoreError::Limit);
+        }
+        let g = self.lock()?;
+        if !g.state.ledger.descriptor().swaps_enabled() {
+            return Err(StoreError::Configuration);
+        }
+        let mut swaps = g
+            .state
+            .ledger
+            .swap_records()
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+            .peekable();
+        let mut entries = Vec::new();
+        let mut bytes = 0usize;
+        let mut last = after;
+        for _ in 0..limit {
+            let Some((id, swap)) = swaps.next() else {
+                return Ok(PendingSwapWorkPage {
+                    entries,
+                    next: None,
+                });
+            };
+            if swap.status != cec_ledger::SwapStatus::Sealed {
+                last = Some(*id);
+                continue;
+            }
+            let size = swap.lock.len().checked_add(144).ok_or(StoreError::Limit)?;
+            let total = bytes.checked_add(size).ok_or(StoreError::Limit)?;
+            if total > g.state.ledger.descriptor().limits().max_checkpoint_bytes {
+                if entries.is_empty() {
+                    return Err(StoreError::Limit);
+                }
+                return Ok(PendingSwapWorkPage {
+                    entries,
+                    next: last,
+                });
+            }
+            bytes = total;
+            entries.push(SwapWorkArtifact {
+                seal_id: *id,
+                lock_id: swap.lock_id,
+                lock: swap.lock.clone(),
+                scope: swap.scope,
+                first_height: swap.first_height,
+            });
+            last = Some(*id);
+        }
+        Ok(PendingSwapWorkPage {
+            entries,
+            next: if swaps.peek().is_some() { last } else { None },
+        })
     }
     /// Fair public-work discovery is independent of private report admission.
     /// Full scheduler slots never remove or hide a valid committed Seal.
@@ -3288,3 +3535,7 @@ mod record_scaling_tests {
 #[cfg(test)]
 #[path = "recovery_v2_tests.rs"]
 mod recovery_v2_tests;
+
+#[cfg(test)]
+#[path = "swap_durability_tests.rs"]
+mod swap_durability_tests;

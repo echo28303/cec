@@ -21,12 +21,12 @@
 //! its finite outer owned-process watchdog in addition to the phase deadline.
 use super::*;
 use crate::{
+    Wallet,
     cli::Config,
     runtime_client::RuntimeClient,
     runtime_daemon::{RuntimeEnvironment, RuntimeOpenOptions},
     runtime_history::{self, HistoryConfig},
     wallet_store::{CurrentState, Metadata, OperationRecord},
-    Wallet,
 };
 use cec_abci::{
     genesis::ApplicationGenesis,
@@ -34,10 +34,10 @@ use cec_abci::{
     joint_head::{Context, OpenedJointHead},
     observer::VerifiedReplay,
 };
-use cec_api::{http::post_blocking, Request};
+use cec_api::{Request, http::post_blocking};
 use cec_ledger::paged_state::{PagedLedger, PagedStateDescriptor};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -46,7 +46,7 @@ use std::{
     net::SocketAddr,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, Arc},
+    sync::{Arc, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
 };

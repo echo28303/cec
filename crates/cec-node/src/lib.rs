@@ -10,6 +10,7 @@ mod peer;
 mod publication;
 mod recovery;
 pub mod runtime;
+mod swap;
 mod work;
 
 #[cfg(test)]
@@ -408,6 +409,16 @@ impl Node {
         authorization: Option<String>,
     ) -> Result<Value> {
         match request {
+            Request::GetSwapCapabilities => Ok(swap::capabilities(self)),
+            Request::SubmitSwapSeal { lock_b64 } => swap::seal(self.clone(), lock_b64).await,
+            Request::FundSwap { seal_id_hex } => swap::fund(self.clone(), cec_api::id(&seal_id_hex)?).await,
+            Request::ClaimSwap { lock_id_hex, secret_b64 } => {
+                let secret: [u8; 32] = cec_api::decode(&secret_b64, 32)?.try_into().map_err(|_| Code::Malformed)?;
+                swap::release(self.clone(), cec_api::id(&lock_id_hex)?, Some(secret)).await
+            },
+            Request::RefundSwap { lock_id_hex } => swap::release(self.clone(), cec_api::id(&lock_id_hex)?, None).await,
+            Request::GetSwap { lock_id_hex } => swap::status(self.clone(), cec_api::id(&lock_id_hex)?).await,
+            Request::GetSwapReport { seal_id_hex } => swap::report(self.clone(), cec_api::id(&seal_id_hex)?).await,
             Request::GetNetwork => Ok(
                 json!({"network_descriptor_b64":cec_api::encode(self.descriptor.bytes()),"crypto_profile_b64":cec_api::encode(include_bytes!("../../../artifacts/crypto-profile.json")),"network_id_hex":hex::encode(self.context.network),"config_hash_hex":hex::encode(self.context.config),"profile_id_hex":hex::encode(self.context.profile),"genesis_hash_hex":hex::encode(self.genesis.ledger().genesis_hash()),"engine_genesis_sha256_hex":hex::encode(self.genesis.engine_sha256()),"mode":if self.descriptor.mode()==Mode::Cec{"cec"}else{"bft-control"}}),
             ),

@@ -5,16 +5,19 @@ pub mod genesis_import_observation;
 pub mod page_store;
 pub mod paged_state;
 mod recovery_v2;
+mod swap;
+pub use cec_core::block_context::{BlockContext, ConsensusTime};
+pub use swap::{SwapRecord, SwapStatus};
 pub mod state_view;
 use cec_core::{
+    Id,
     certificate::Receipt,
     cj,
-    wire::{hash, put_bytes, Context, Reader},
-    Id,
+    wire::{Context, Reader, hash, put_bytes},
 };
 use cec_crypto::{
-    CommitmentTree, NativeCrypto, PaymentContext, PaymentOutput, RootMembership, VerifiedGenesis,
-    VerifiedPayment, GENESIS_BYTES, TREE_CAPACITY,
+    CommitmentTree, GENESIS_BYTES, NativeCrypto, PaymentContext, PaymentOutput, RootMembership,
+    TREE_CAPACITY, VerifiedGenesis, VerifiedPayment,
 };
 pub use descriptor::{Limits, Mode, NetworkDescriptor, RosterMember};
 pub use descriptor::{RECOVERY_CONTRACT, RECOVERY_V2_CONTRACT};
@@ -256,8 +259,16 @@ pub struct CheckpointDelta {
     recovery_seals: Vec<SealRecord>,
     recovery_controls: Vec<(Id, (u64, u32))>,
     ordinary_outcome_count: u64,
+    swap_records: Vec<SwapRecord>,
+    reserved_swap_leaves: u64,
 }
 impl CheckpointDelta {
+    pub fn swap_records(&self) -> &[SwapRecord] {
+        &self.swap_records
+    }
+    pub fn reserved_swap_leaves(&self) -> u64 {
+        self.reserved_swap_leaves
+    }
     pub fn sealed_nullifiers(&self) -> &[(Id, Id)] {
         &self.sealed_nullifiers
     }
@@ -305,6 +316,9 @@ struct State {
     payments: Vector<CommittedPayment>,
     recovery: recovery_v2::RecoveryState,
     recovery_v2_enabled: bool,
+    swaps: OrdMap<Id, SwapRecord>,
+    swaps_enabled: bool,
+    block_context: BlockContext,
 }
 #[derive(Clone)]
 pub struct Ledger {
@@ -329,6 +343,9 @@ pub struct PreparedCheckpoint {
     next: State,
 }
 impl PreparedCheckpoint {
+    pub fn block_context(&self) -> BlockContext {
+        self.next.block_context
+    }
     pub fn context(&self) -> Context {
         self.context
     }
@@ -396,7 +413,25 @@ fn state_hash(context: Context, state: &State) -> Result<Id> {
     if state.recovery_v2_enabled {
         fields.push(&recovery_digest);
     }
-    Ok(hash("STATE", &fields)?)
+    let base = hash("STATE", &fields)?;
+    if state.swaps_enabled {
+        let mut h = Sha256::new();
+        h.update(b"CEC-SWAP-STATE-v1\0");
+        h.update((state.swaps.len() as u64).to_le_bytes());
+        for r in state.swaps.values() {
+            h.update(r.digest()?);
+        }
+        let digest: Id = h.finalize().into();
+        let time = state
+            .block_context
+            .time
+            .map(|t| t.encode())
+            .transpose()?
+            .unwrap_or([0; 12]);
+        Ok(hash("SWAP-TIMED-STATE-v1", &[&base, &digest, &time])?)
+    } else {
+        Ok(base)
+    }
 }
 
 impl Ledger {
@@ -492,6 +527,9 @@ impl Ledger {
             payments: Vector::new(),
             recovery: recovery_v2::RecoveryState::default(),
             recovery_v2_enabled: descriptor.recovery_v2_enabled(),
+            swaps: OrdMap::new(),
+            swaps_enabled: descriptor.swaps_enabled(),
+            block_context: BlockContext::legacy(0),
         };
         state.hash = state_hash(context, &state)?;
         Ok(Self {
@@ -648,25 +686,47 @@ impl Ledger {
             self.validate_entry(crypto, &entries[i])
         })
     }
+    pub fn block_context(&self) -> BlockContext {
+        self.state.block_context
+    }
     pub fn prepare(
         &self,
         crypto: &NativeCrypto,
         height: u64,
         entries: &[Vec<u8>],
     ) -> Result<PreparedCheckpoint> {
+        if self.descriptor.swaps_enabled() {
+            return Err(cec_core::Error::InvalidState.into());
+        }
+        self.prepare_with_context(crypto, BlockContext::legacy(height), entries)
+    }
+    pub fn prepare_with_context(
+        &self,
+        crypto: &NativeCrypto,
+        block: BlockContext,
+        entries: &[Vec<u8>],
+    ) -> Result<PreparedCheckpoint> {
+        let height = block.height;
         let mut view = state_view::MemoryView { ledger: self };
         state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
+            .with_block_context(block)
             .preflight(height, entries)?;
         let checked = parallel_indexed(entries.len(), crypto.verification_workers(), |i| {
             let mut entry_view = state_view::MemoryView { ledger: self };
             state_view::Evaluator::new(&mut entry_view, self.descriptor(), self.context())
+                .with_block_context(block)
                 .validate_checkpoint_entry(crypto, &entries[i])
         });
         let evaluation = state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
+            .with_block_context(block)
             .evaluate_checked(height, entries, checked)?;
         let effects = evaluation.effects;
         let mut next = self.state.clone();
         next.height = height;
+        next.block_context = evaluation.block_context;
+        for (id, r) in &effects.swaps {
+            next.swaps.insert(*id, r.clone());
+        }
         next.tree.append(&effects.commitments)?;
         next.commitments.extend(effects.commitments.iter().copied());
         for (nf, id) in &effects.spends {
@@ -707,7 +767,7 @@ impl Ledger {
             next.payments.push_back(CommittedPayment {
                 height,
                 index: i as u32,
-                first_position: self.tree_size() + 2 * i as u64,
+                first_position: effects.payment_positions[i],
                 payment: p.clone(),
             });
         }
@@ -732,7 +792,18 @@ impl Ledger {
             self.descriptor.recovery_v2_enabled(),
             recovery,
         )?;
+        if self.descriptor.swaps_enabled() {
+            let digest = swap::swap_digest(&mut view, &effects)?;
+            let time = next
+                .block_context
+                .time
+                .ok_or(cec_core::Error::InvalidState)?
+                .encode()?;
+            next.hash = hash("SWAP-TIMED-STATE-v1", &[&next.hash, &digest, &time])?;
+        }
         let delta = CheckpointDelta {
+            swap_records: effects.swaps.values().cloned().collect(),
+            reserved_swap_leaves: next.swaps.values().map(SwapRecord::reserved_leaves).sum(),
             first_commitment_position: self.tree_size(),
             commitments: effects.commitments,
             spends: effects.spends.into_iter().collect(),
@@ -796,3 +867,6 @@ mod optimization_tests;
 
 #[cfg(test)]
 mod recovery_v2_tests;
+
+#[cfg(test)]
+mod swap_tests;

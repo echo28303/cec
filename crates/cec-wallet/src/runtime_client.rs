@@ -363,6 +363,12 @@ impl RuntimeClient {
     }
 
     pub fn retain(&self, command: TypedRuntimeCommand) -> Result<RetainedCommand> {
+        // The ordinary CLI delivery ledger is private plaintext DATA. Swap
+        // contexts can carry salt/preimages and belong only in the encrypted
+        // shared engine plus its guarded, non-retaining actor transport.
+        if matches!(command, TypedRuntimeCommand::SwapNative { .. }) {
+            return Err(ClientError::Invalid);
+        }
         private_directory(&self.state)?;
         let request = RuntimeRequest {
             schema: runtime_ipc::SCHEMA.into(),
@@ -398,6 +404,10 @@ impl RuntimeClient {
             serde_json::from_slice(&raw).map_err(|_| ClientError::Invalid)?;
         let bytes = encode(&record.request)?;
         if record.schema != REQUEST_SCHEMA
+            || matches!(
+                record.request.command,
+                TypedRuntimeCommand::SwapNative { .. }
+            )
             || record.local_request_id != local_request_id
             || record.socket_path_sha256_hex != self.socket_hash
             || record.request_sha256_hex != hash(&bytes)
@@ -628,8 +638,8 @@ mod tests {
     use super::*;
     use crate::runtime_ipc::UnixServer;
     use std::os::unix::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     struct Fixture {
@@ -695,10 +705,12 @@ mod tests {
             fs::metadata(&path).expect("private request").mode() & 0o777,
             0o600
         );
-        assert!(!client
-            .receipt_file(&retained)
-            .expect("receipt path")
-            .exists());
+        assert!(
+            !client
+                .receipt_file(&retained)
+                .expect("receipt path")
+                .exists()
+        );
         let reopened = fixture
             .client()
             .load(retained.local_request_id())
@@ -856,10 +868,12 @@ mod tests {
                 request.command,
                 TypedRuntimeCommand::History { limit: 1, .. }
             ));
-            assert!(request
-                .reply
-                .try_send(RuntimeResponse::new(ResponseStatus::Observed))
-                .is_ok());
+            assert!(
+                request
+                    .reply
+                    .try_send(RuntimeResponse::new(ResponseStatus::Observed))
+                    .is_ok()
+            );
         });
         assert!(matches!(
             client.history_page(HistoryKind::Events, None, 1),
@@ -957,10 +971,12 @@ mod tests {
             assert!(
                 matches!(&queued.command, TypedRuntimeCommand::Export { command_id, .. } if command_id == &expected_id)
             );
-            assert!(queued
-                .reply
-                .try_send(RuntimeResponse::new(ResponseStatus::Accepted))
-                .is_ok());
+            assert!(
+                queued
+                    .reply
+                    .try_send(RuntimeResponse::new(ResponseStatus::Accepted))
+                    .is_ok()
+            );
             let query = inbox
                 .normal
                 .recv_timeout(Duration::from_secs(2))
@@ -1005,10 +1021,12 @@ mod tests {
                 .recv_timeout(Duration::from_secs(2))
                 .expect("reserved status query");
             assert!(matches!(request.command, TypedRuntimeCommand::Status));
-            assert!(request
-                .reply
-                .try_send(RuntimeResponse::new(ResponseStatus::Observed))
-                .is_ok());
+            assert!(
+                request
+                    .reply
+                    .try_send(RuntimeResponse::new(ResponseStatus::Observed))
+                    .is_ok()
+            );
         });
         assert!(matches!(client.status_details(), Err(ClientError::Invalid)));
         assert!(peer.join().is_ok());
@@ -1075,10 +1093,12 @@ mod tests {
                 .recv_timeout(Duration::from_secs(2))
                 .expect("reserved sync lane");
             assert!(matches!(query.command, TypedRuntimeCommand::Sync));
-            assert!(query
-                .reply
-                .try_send(RuntimeResponse::new(ResponseStatus::Accepted))
-                .is_ok());
+            assert!(
+                query
+                    .reply
+                    .try_send(RuntimeResponse::new(ResponseStatus::Accepted))
+                    .is_ok()
+            );
         });
         let response = client.deliver_once(&retained).expect("bounded admission");
         assert!(matches!(response.status, ResponseStatus::Accepted));

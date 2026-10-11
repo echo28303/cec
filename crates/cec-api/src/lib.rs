@@ -90,6 +90,22 @@ impl TryFrom<u16> for Code {
 }
 pub type Result<T> = std::result::Result<T, Code>;
 
+#[cfg(test)]
+mod swap_envelope_tests {
+    use super::*;
+
+    #[test]
+    fn claim_request_never_formats_secret_and_remains_strict() {
+        let raw = br#"{"operation":"claim_swap","lock_id_hex":"id","secret_b64":"PRIVATE_CANARY"}"#;
+        let request: Request = serde_json::from_slice(raw).unwrap();
+        assert!(!format!("{request:?}").contains("PRIVATE_CANARY"));
+        assert!(matches!(request, Request::ClaimSwap { .. }));
+        assert!(serde_json::from_slice::<Request>(br#"{"operation":"claim_swap","lock_id_hex":"id","secret_b64":"one","secret_b64":"two"}"#).is_err());
+        assert!(serde_json::from_slice::<Request>(br#"{"operation":"refund_swap","lock_id_hex":"id","destination":"other"}"#).is_err());
+        assert!(serde_json::from_slice::<Request>(br#"{"operation":"get_swap_capabilities","secret":"extra"}"#).is_err());
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactKind {
@@ -100,9 +116,29 @@ pub enum ArtifactKind {
     Receipt,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Request {
+    GetSwapCapabilities,
+    SubmitSwapSeal {
+        lock_b64: String,
+    },
+    FundSwap {
+        seal_id_hex: String,
+    },
+    ClaimSwap {
+        lock_id_hex: String,
+        secret_b64: String,
+    },
+    RefundSwap {
+        lock_id_hex: String,
+    },
+    GetSwap {
+        lock_id_hex: String,
+    },
+    GetSwapReport {
+        seal_id_hex: String,
+    },
     GetNetwork,
     SubmitPayment {
         payment_b64: String,
@@ -140,11 +176,36 @@ pub enum Request {
     GetHealth,
     GetMetrics,
 }
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Request(REDACTED)")
+    }
+}
 // Empty struct variants retain unknown-field rejection; Serde's unit variants
 // intentionally discard extra fields even on a deny_unknown_fields enum.
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum StrictRequest {
+    GetSwapCapabilities {},
+    SubmitSwapSeal {
+        lock_b64: String,
+    },
+    FundSwap {
+        seal_id_hex: String,
+    },
+    ClaimSwap {
+        lock_id_hex: String,
+        secret_b64: String,
+    },
+    RefundSwap {
+        lock_id_hex: String,
+    },
+    GetSwap {
+        lock_id_hex: String,
+    },
+    GetSwapReport {
+        seal_id_hex: String,
+    },
     GetNetwork {},
     SubmitPayment {
         payment_b64: String,
@@ -187,6 +248,19 @@ impl<'de> Deserialize<'de> for Request {
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
         Ok(match StrictRequest::deserialize(deserializer)? {
+            StrictRequest::GetSwapCapabilities {} => Self::GetSwapCapabilities,
+            StrictRequest::SubmitSwapSeal { lock_b64 } => Self::SubmitSwapSeal { lock_b64 },
+            StrictRequest::FundSwap { seal_id_hex } => Self::FundSwap { seal_id_hex },
+            StrictRequest::ClaimSwap {
+                lock_id_hex,
+                secret_b64,
+            } => Self::ClaimSwap {
+                lock_id_hex,
+                secret_b64,
+            },
+            StrictRequest::RefundSwap { lock_id_hex } => Self::RefundSwap { lock_id_hex },
+            StrictRequest::GetSwap { lock_id_hex } => Self::GetSwap { lock_id_hex },
+            StrictRequest::GetSwapReport { seal_id_hex } => Self::GetSwapReport { seal_id_hex },
             StrictRequest::GetNetwork {} => Self::GetNetwork,
             StrictRequest::SubmitPayment { payment_b64 } => Self::SubmitPayment { payment_b64 },
             StrictRequest::SubmitRecovery { payment_b64 } => Self::SubmitRecovery { payment_b64 },

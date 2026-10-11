@@ -1,5 +1,5 @@
 //! Bounded, process-local ledger preparations. Private writer state is never retained.
-use cec_core::{Id, wire::Context};
+use cec_core::{Id, block_context::BlockContext, wire::Context};
 use cec_ledger::{Ledger, PreparedCheckpoint};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -45,14 +45,28 @@ impl Drop for CandidateCache {
     }
 }
 
+#[cfg(test)]
 fn key(context: Context, parent: Id, height: u64, entries: &[Vec<u8>]) -> Id {
+    key_with_context(
+        context,
+        parent,
+        BlockContext { height, time: None },
+        entries,
+    )
+}
+fn key_with_context(context: Context, parent: Id, block: BlockContext, entries: &[Vec<u8>]) -> Id {
     let mut digest = Sha256::new();
     digest.update(b"CEC-P1-CANDIDATE-v1\0");
     digest.update(context.network);
     digest.update(context.config);
     digest.update(context.profile);
     digest.update(parent);
-    digest.update(height.to_le_bytes());
+    digest.update(block.height.to_le_bytes());
+    if let Some(time) = block.time {
+        digest.update(b"CEC-CONSENSUS-TIME-v1\0");
+        digest.update(time.seconds.to_le_bytes());
+        digest.update(time.nanos.to_le_bytes());
+    }
     digest.update((entries.len() as u64).to_le_bytes());
     for entry in entries {
         digest.update((entry.len() as u64).to_le_bytes());
@@ -83,20 +97,29 @@ impl CandidateCache {
             crate::callback_metrics::CandidateRemoval::ObsoleteParent,
         );
     }
+    #[cfg(test)]
     pub(crate) fn get(
         &mut self,
         ledger: &Ledger,
         height: u64,
         entries: &[Vec<u8>],
     ) -> Option<PreparedCheckpoint> {
+        self.get_with_context(ledger, BlockContext { height, time: None }, entries)
+    }
+    pub(crate) fn get_with_context(
+        &mut self,
+        ledger: &Ledger,
+        block: BlockContext,
+        entries: &[Vec<u8>],
+    ) -> Option<PreparedCheckpoint> {
         self.retain_parent(ledger);
-        let lookup = key(ledger.context(), ledger.state_hash(), height, entries);
+        let lookup = key_with_context(ledger.context(), ledger.state_hash(), block, entries);
         let prepared = self
             .entries
             .iter()
             .find(|candidate| {
                 candidate.key == lookup
-                    && candidate.prepared.height() == height
+                    && candidate.prepared.block_context() == block
                     && candidate.prepared.entries() == entries
             })
             .map(|candidate| candidate.prepared.clone());
@@ -130,14 +153,16 @@ impl CandidateCache {
             crate::callback_metrics::candidate_retention_refused(charge.is_none());
             return;
         };
-        let lookup = key(
+        let lookup = key_with_context(
             ledger.context(),
             ledger.state_hash(),
-            prepared.height(),
+            prepared.block_context(),
             prepared.entries(),
         );
         if self.entries.iter().any(|candidate| {
-            candidate.key == lookup && candidate.prepared.entries() == prepared.entries()
+            candidate.key == lookup
+                && candidate.prepared.block_context() == prepared.block_context()
+                && candidate.prepared.entries() == prepared.entries()
         }) {
             return;
         }
@@ -191,6 +216,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn candidate_keys_bind_exact_consensus_time() {
+        use cec_core::block_context::ConsensusTime;
+        let context = Context {
+            network: [1; 32],
+            config: [2; 32],
+            profile: [3; 32],
+        };
+        let at = BlockContext {
+            height: 8,
+            time: Some(ConsensusTime {
+                seconds: 100,
+                nanos: 1,
+            }),
+        };
+        let raw = [vec![1, 2]];
+        let a = key_with_context(context, [4; 32], at, &raw);
+        assert_ne!(
+            a,
+            key_with_context(context, [4; 32], BlockContext { time: None, ..at }, &raw)
+        );
+        assert_ne!(
+            a,
+            key_with_context(
+                context,
+                [4; 32],
+                BlockContext {
+                    time: Some(ConsensusTime {
+                        seconds: 100,
+                        nanos: 2
+                    }),
+                    ..at
+                },
+                &raw
+            )
+        );
+        assert_ne!(
+            a,
+            key_with_context(
+                context,
+                [4; 32],
+                BlockContext {
+                    time: Some(ConsensusTime {
+                        seconds: 101,
+                        nanos: 1
+                    }),
+                    ..at
+                },
+                &raw
+            )
+        );
+        assert_eq!(a, key_with_context(context, [4; 32], at, &raw));
+    }
     #[test]
     fn candidate_keys_bind_context_parent_height_order_and_framing() {
         let context = Context {

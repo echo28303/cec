@@ -1,16 +1,16 @@
 //! Wallet process composition. HTTP returns public evidence; only the pinned
 //! native observer and independent CEC replay can make notes spendable.
 use crate::{
-    secret_store, timings::command_mark, CommandStage, CommandTimings, OperationStatus,
-    PaymentRequest, Submission, Wallet, WalletError,
+    CommandStage, CommandTimings, OperationStatus, PaymentRequest, Submission, Wallet, WalletError,
+    secret_store, timings::command_mark,
 };
 use cec_abci::{genesis::ApplicationGenesis, observer::VerifiedReplay};
-use cec_api::{http::post_blocking, ArtifactKind, Code, Request};
+use cec_api::{ArtifactKind, Code, Request, http::post_blocking};
 use cec_core::Id;
 use cec_crypto::ProfileArtifacts;
 use cec_ledger::Mode;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -63,6 +63,8 @@ pub enum CliError {
     #[error(transparent)]
     Api(#[from] Code),
     #[error(transparent)]
+    Swap(#[from] cec_swap_core::Error),
+    #[error(transparent)]
     Wallet(#[from] WalletError),
     #[error(transparent)]
     Runtime(#[from] crate::runtime_daemon::RuntimeError),
@@ -93,6 +95,9 @@ pub(crate) struct Config {
     pub(crate) public_pages_v2: Option<PathBuf>,
     #[serde(default = "default_threads")]
     pub(crate) proof_threads: usize,
+    /// Explicit upper uncertainty envelope for the refusal-only swap safety clock.
+    #[serde(default)]
+    pub(crate) swap_clock_uncertainty_seconds: Option<u64>,
 }
 fn default_threads() -> usize {
     2
@@ -105,6 +110,9 @@ impl Config {
             || !config.api_address.ip().is_loopback()
             || config.api_address.port() == 0
             || !(1..=4).contains(&config.proof_threads)
+            || config
+                .swap_clock_uncertainty_seconds
+                .is_some_and(|v| !(1..=3600).contains(&v))
             || cec_api::id(&config.expected_engine_sha256).is_err()
             || cec_api::id(&config.expected_config_hash).is_err()
         {
@@ -166,7 +174,7 @@ impl Config {
         )
         .map_err(|_| CliError::Bootstrap)
     }
-    fn request(&self, request: &Request) -> Result<Value> {
+    pub(crate) fn request(&self, request: &Request) -> Result<Value> {
         self.request_with_timeout(request, REQUEST_TIMEOUT)
     }
     fn request_with_timeout(&self, request: &Request, timeout: Duration) -> Result<Value> {
@@ -459,7 +467,7 @@ fn download_history(config: &Config, mut timings: Option<&mut CommandTimings>) -
     }
 }
 
-fn synchronize(
+pub(crate) fn synchronize(
     wallet: &mut Wallet,
     config: &Config,
     genesis: &ApplicationGenesis,
@@ -480,7 +488,40 @@ fn synchronize_snapshot(
     config: &Config,
     genesis: &ApplicationGenesis,
     offline: Option<u64>,
+    timings: Option<&mut CommandTimings>,
+) -> Result<HistorySnapshot> {
+    synchronize_snapshot_until(wallet, config, genesis, offline, timings, None)
+}
+
+pub(crate) fn synchronize_until(
+    wallet: &mut Wallet,
+    config: &Config,
+    genesis: &ApplicationGenesis,
+    deadline: Instant,
+) -> Result<u64> {
+    let mut timings = CommandTimings::new(Instant::now());
+    timings.begin_with_history_read_retry(deadline)?;
+    let snapshot = synchronize_snapshot_until(
+        wallet,
+        config,
+        genesis,
+        None,
+        Some(&mut timings),
+        Some(deadline),
+    )?;
+    if Instant::now() >= deadline {
+        return Err(CliError::HistorySyncDeadline);
+    }
+    Ok(snapshot.height)
+}
+
+fn synchronize_snapshot_until(
+    wallet: &mut Wallet,
+    config: &Config,
+    genesis: &ApplicationGenesis,
+    offline: Option<u64>,
     mut timings: Option<&mut CommandTimings>,
+    replay_deadline: Option<Instant>,
 ) -> Result<HistorySnapshot> {
     if let Some(timings) = timings.as_deref_mut() {
         timings.start_benchmark_history_retry()?;
@@ -527,13 +568,24 @@ fn synchronize_snapshot(
     } else {
         let replay_started =
             crate::bench_events::start("history_native_verification_ledger_replay");
-        let replay = VerifiedReplay::replay(
-            genesis,
-            &config.native_observer,
-            &config.engine_genesis_file,
-            &config.history_cache,
-            height,
-        )
+        let replay = if let Some(deadline) = replay_deadline {
+            VerifiedReplay::replay_until(
+                genesis,
+                &config.native_observer,
+                &config.engine_genesis_file,
+                &config.history_cache,
+                height,
+                deadline,
+            )
+        } else {
+            VerifiedReplay::replay(
+                genesis,
+                &config.native_observer,
+                &config.engine_genesis_file,
+                &config.history_cache,
+                height,
+            )
+        }
         .map_err(|_| CliError::History)?;
         crate::bench_events::end("history_native_verification_ledger_replay", replay_started);
         wallet.scan(&crypto, &replay)?;
@@ -557,14 +609,14 @@ pub struct Outcome {
     pub value: Value,
     pub exit_code: u8,
 }
-fn success(value: Value) -> Outcome {
+pub(crate) fn success(value: Value) -> Outcome {
     Outcome {
         value,
         exit_code: 0,
     }
 }
 
-fn submit(
+pub(crate) fn submit(
     config: &Config,
     submission: Submission,
     mut timings: Option<&mut CommandTimings>,
@@ -607,7 +659,7 @@ fn submit(
     }
 }
 
-fn parse_options(args: &[String]) -> Result<BTreeMap<&str, &str>> {
+pub(crate) fn parse_options(args: &[String]) -> Result<BTreeMap<&str, &str>> {
     if !args.len().is_multiple_of(2) {
         return Err(CliError::Command);
     }
@@ -768,10 +820,10 @@ fn resolve_operation_v2(
         "admission_reported":admitted.value["admission_reported"],"code":admitted.value["code"]}),
     )
 }
-fn take<'a>(values: &mut BTreeMap<&str, &'a str>, key: &str) -> Result<&'a str> {
+pub(crate) fn take<'a>(values: &mut BTreeMap<&str, &'a str>, key: &str) -> Result<&'a str> {
     values.remove(key).ok_or(CliError::Command)
 }
-fn done(values: &BTreeMap<&str, &str>) -> Result<()> {
+pub(crate) fn done(values: &BTreeMap<&str, &str>) -> Result<()> {
     if values.is_empty() {
         Ok(())
     } else {
@@ -1284,6 +1336,9 @@ fn finish_timed_run(result: Result<Outcome>, timings: &mut CommandTimings) -> Re
 }
 
 fn run_inner(args: &[String], mut timings: Option<&mut CommandTimings>) -> Result<Outcome> {
+    if args.first().is_some_and(|a| a == "swap") {
+        return crate::swap_cli::run(&args[1..]);
+    }
     let (command, rest) = args.split_first().ok_or(CliError::Command)?;
     if let Some(timings) = timings.as_deref_mut() {
         timings.command(command);
@@ -1666,7 +1721,7 @@ pub fn main_entry() -> ExitCode {
     };
     if args.is_empty() || args.as_slice() == ["--help"] {
         println!(
-            "cec-wallet create --wallet-dir DIR --keyring-dir DIR --network-id HEX --profile-id HEX\ncec-wallet address|scan|status --config FILE [--offline-height N (scan/status only)]\ncec-wallet send --config FILE --request PRIVATE_JSON\ncec-wallet receive --config FILE --request PRIVATE_JSON --tx-id HEX\ncec-wallet retry|recover --config FILE --tx-id HEX\ncec-wallet resolve --config FILE\ncec-wallet export --config FILE --kind journal|seed --output NEW_AGE_FILE\ncec-wallet restore --kind journal|seed --wallet-dir NEW_DIR --keyring-dir DIR --archive AGE_FILE [--source-keyring DIR (seed only)]\ncec-wallet runtime-start --config FILE --socket ABS [--migrate-legacy true] [--offline-height N]\ncec-wallet runtime-command --socket ABS --state PRIVATE_DIR --request PRIVATE_JSON|--query-retained PRIVATE_JSON --out NEW_PRIVATE_JSON\ncec-wallet runtime-export --config FILE --output NEW_PRIVATE_ARCHIVE\ncec-wallet runtime-restore --config FILE --archive EXACT_PRIVATE_ARCHIVE\ncec-wallet runtime-repair --config FILE --output FRESH_PUBLIC_CACHE_DIR"
+            "cec-wallet swap capabilities\ncec-wallet swap prepare --config FILE --request PRIVATE_JSON [--output NEW_PRIVATE_LOCK]\ncec-wallet swap seal --config FILE --intent-id HEX\ncec-wallet swap fund|accept|inspect|status|refund --config FILE --lock-id HEX [--request PRIVATE_JSON]\ncec-wallet swap engine-create|list|status|export-recovery|import-recovery --engine PRIVATE_CONFIG [--swap-id HEX] [--output NEW_AGE_FILE] [--archive AGE_FILE --source-keyring DIR]\ncec-wallet create --wallet-dir DIR --keyring-dir DIR --network-id HEX --profile-id HEX\ncec-wallet address|scan|status --config FILE [--offline-height N (scan/status only)]\ncec-wallet send --config FILE --request PRIVATE_JSON\ncec-wallet receive --config FILE --request PRIVATE_JSON --tx-id HEX\ncec-wallet retry|recover --config FILE --tx-id HEX\ncec-wallet resolve --config FILE\ncec-wallet export --config FILE --kind journal|seed --output NEW_AGE_FILE\ncec-wallet restore --kind journal|seed --wallet-dir NEW_DIR --keyring-dir DIR --archive AGE_FILE [--source-keyring DIR (seed only)]\ncec-wallet runtime-start --config FILE --socket ABS [--migrate-legacy true] [--offline-height N]\ncec-wallet runtime-command --socket ABS --state PRIVATE_DIR --request PRIVATE_JSON|--query-retained PRIVATE_JSON --out NEW_PRIVATE_JSON\ncec-wallet runtime-export --config FILE --output NEW_PRIVATE_ARCHIVE\ncec-wallet runtime-restore --config FILE --archive EXACT_PRIVATE_ARCHIVE\ncec-wallet runtime-repair --config FILE --output FRESH_PUBLIC_CACHE_DIR"
         );
         crate::bench_events::finish(true);
         crate::bench_events::resource_usage();
@@ -1895,14 +1950,16 @@ mod tests {
         assert!(parse_options(&args).is_err());
         let args = ["create", "--seed", "forbidden"].map(str::to_owned);
         assert!(run(&args).is_err());
-        assert!(serde_json::from_str::<LocalRequest>(
-            r#"{"address":"unused","amount":1,"seed":"forbidden"}"#
-        )
-        .is_err());
-        assert!(serde_json::from_str::<LocalRequest>(
-            r#"{"address":"unused","amount":1,"amount":2}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<LocalRequest>(
+                r#"{"address":"unused","amount":1,"seed":"forbidden"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<LocalRequest>(r#"{"address":"unused","amount":1,"amount":2}"#)
+                .is_err()
+        );
         assert!(
             serde_json::from_str::<LocalRequest>(r#"{"address":"unused","amount":1.0}"#).is_err()
         );
@@ -2061,10 +2118,12 @@ mod tests {
                 >= busy[0]["finished_ns"].as_u64().unwrap()
         );
         assert!(timings.offset(CommandStage::SubmitRequestStarted).is_none());
-        assert!(timings
-            .preparation()
-            .offset(crate::WalletStage::PrepareStarted)
-            .is_none());
+        assert!(
+            timings
+                .preparation()
+                .offset(crate::WalletStage::PrepareStarted)
+                .is_none()
+        );
     }
 
     #[test]
@@ -2198,10 +2257,12 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, CliError::Api(Code::Unavailable)));
         assert_eq!(calls, 1);
-        assert!(timings.public_json().unwrap()["history_read_retry"]["busy"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(
+            timings.public_json().unwrap()["history_read_retry"]["busy"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut timings = retry_test_timings(deadline);
@@ -2214,10 +2275,12 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, CliError::Wallet(WalletError::Busy)));
         assert_eq!(calls, 1);
-        assert!(timings.public_json().unwrap()["history_read_retry"]["busy"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(
+            timings.public_json().unwrap()["history_read_retry"]["busy"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2233,10 +2296,12 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, CliError::HistorySyncDeadline));
         assert_eq!(calls, 0);
-        assert!(timings.public_json().unwrap()["history_read_retry"]["busy"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(
+            timings.public_json().unwrap()["history_read_retry"]["busy"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2253,10 +2318,12 @@ mod tests {
             assert!(matches!(error, CliError::Command), "{command}");
             let public = timings.public_json().unwrap();
             assert_eq!(public["schema"], "cec-wallet-command-timings-v2");
-            assert!(public["history_read_retry"]["busy"]
-                .as_array()
-                .unwrap()
-                .is_empty());
+            assert!(
+                public["history_read_retry"]["busy"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
             assert!(timings.offset(CommandStage::WalletOpenStarted).is_none());
         }
     }

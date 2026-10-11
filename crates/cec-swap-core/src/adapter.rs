@@ -1,0 +1,448 @@
+//! Trusted adapter boundary: implementations verify actual chain history,
+//! descriptor, templates, payees, amounts and native branches independently.
+//! A JSON/RPC status copied into Observation is not a conforming adapter.
+use crate::{
+    Hash, Result, Secret,
+    terms::{Agreement, ExternalNetwork},
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Action {
+    FundCec,
+    FundExternal,
+    ClaimExternal,
+    ClaimCec,
+    RefundCec,
+    RefundExternal,
+}
+impl Action {
+    pub fn carries_secret(self) -> bool {
+        matches!(self, Self::ClaimExternal | Self::ClaimCec)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Assurance {
+    Unconfirmed,
+    BitcoinConfirmations { count: u32, required: u32 },
+    CanonicalFinalized,
+    LocalDevelopment,
+}
+impl Assurance {
+    pub fn accepted(&self) -> bool {
+        match self {
+            Self::Unconfirmed => false,
+            Self::BitcoinConfirmations { count, required } => *required > 0 && count >= required,
+            Self::CanonicalFinalized | Self::LocalDevelopment => true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cursor {
+    pub height: u64,
+    pub block_hash: Hash,
+    pub parent_hash: Hash,
+    pub native_time: u64,
+    pub undo_digest: Hash,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FundedLeg {
+    pub agreement_digest: Hash,
+    pub locator: Vec<u8>,
+    pub assurance: Assurance,
+    pub block_hash: Hash,
+    /// CEC adapters MUST return the exact two saved branch hashes here.
+    pub cec_branches: Option<[Hash; 2]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum LegState {
+    Unfunded,
+    Preparing,
+    FundingPending {
+        locator: Vec<u8>,
+    },
+    Funded(FundedLeg),
+    ClaimPending {
+        locator: Vec<u8>,
+    },
+    Claimed {
+        locator: Vec<u8>,
+        assurance: Assurance,
+    },
+    RefundEligible,
+    RefundPending {
+        locator: Vec<u8>,
+    },
+    Refunded {
+        locator: Vec<u8>,
+        assurance: Assurance,
+    },
+    Reorged {
+        previous_locator: Vec<u8>,
+    },
+    Unknown,
+    Attention,
+}
+impl LegState {
+    pub fn terminal(&self) -> bool {
+        matches!(self, Self::Claimed { assurance, .. } | Self::Refunded { assurance, .. } if assurance.accepted())
+    }
+}
+
+/// Secret-bearing evidence deliberately has no Debug implementation. Adapters
+/// MUST derive it from independently fetched public bytes (including reverted
+/// Base calldata or removed/evicted BTC claims), never a local signed payload.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicDisclosure {
+    pub secret: Secret,
+    pub transaction: Vec<u8>,
+    pub evidence_digest: Hash,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AssumptionFailureKind {
+    IssuerPaused,
+    RecipientDenied,
+    TransferFailed,
+}
+
+/// Diagnostic evidence, never execution or disclosure authority. A Base
+/// adapter independently verifies a failed exact public claim's canonical
+/// receipt, pinned token/escrow identity and issuer restriction. The cursor
+/// identifies that receipt's block; hashes contain no private claim bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssumptionFailureEvidence {
+    pub kind: AssumptionFailureKind,
+    pub agreement_digest: Hash,
+    pub cursor: Cursor,
+    pub transaction_hash: Hash,
+    pub evidence_digest: Hash,
+    pub public_claim_digest: Hash,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Observation {
+    pub agreement_digest: Hash,
+    pub cec: LegState,
+    pub external: LegState,
+    pub cec_cursor: Cursor,
+    pub external_cursor: Cursor,
+    /// Verified clock envelope, not a UI or caller-supplied wall clock.
+    pub common_now_latest: u64,
+    pub observed_at: u64,
+    pub public_disclosure: Option<PublicDisclosure>,
+    /// At most one evidence item per supported kind (three total).
+    #[serde(default)]
+    pub assumption_failures: Vec<AssumptionFailureEvidence>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignerRef {
+    pub provider: String,
+    pub key_reference: String,
+    pub scheme: SignerScheme,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignerScheme {
+    CecNative,
+    BitcoinP2wshV1,
+    EvmTransaction,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignerCapabilities {
+    pub reference: SignerRef,
+    pub actions: Vec<Action>,
+    pub max_fee: u128,
+    pub available_fee_reserve: u128,
+}
+
+pub trait SignerProvider {
+    fn capabilities(&mut self, reference: &SignerRef) -> Result<SignerCapabilities>;
+}
+
+/// Constructible only by the durable engine AFTER exposure intent commits.
+/// This scoped token prevents ordinary wallet/UI code from exporting a secret
+/// claim without taking the write-before-disclosure path. It grants no bypass
+/// of the fresh-state/reveal-cutoff checks on a later execution attempt.
+pub struct ExposurePermit<'a> {
+    pub(crate) secret: &'a Secret,
+    pub(crate) agreement: Hash,
+    pub(crate) journal_sequence: u64,
+    pub(crate) intent: Hash,
+    pub(crate) cutoff: Option<u64>,
+    pub(crate) fresh_until: Option<u64>,
+    pub(crate) common_anchor: u64,
+    pub(crate) issued: std::time::Instant,
+    pub(crate) clock_uncertainty: u64,
+}
+
+/// Opaque, nonsecret authorization for the originally accepted funding action.
+/// Expiration covers both signed cutoffs and captured observation freshness.
+/// Adapters MUST check it at each actual signing/export/broadcast boundary.
+pub struct FundingPermit {
+    pub(crate) agreement: Hash,
+    pub(crate) intent: Hash,
+    pub(crate) action: Action,
+    pub(crate) cutoff: u64,
+    pub(crate) fresh_until: u64,
+    pub(crate) common_anchor: u64,
+    pub(crate) issued: std::time::Instant,
+    pub(crate) clock_uncertainty: u64,
+}
+impl FundingPermit {
+    pub fn agreement_digest(&self) -> Hash {
+        self.agreement
+    }
+    pub fn intent(&self) -> Hash {
+        self.intent
+    }
+    pub fn action(&self) -> Action {
+        self.action
+    }
+    /// Refusal-only upper bound for queued work. Serializing this timestamp
+    /// does not preserve or confer the opaque permit's funding authority.
+    pub fn valid_until(&self) -> u64 {
+        self.cutoff.min(self.fresh_until)
+    }
+    pub fn check_funding_time(&self) -> Result<()> {
+        let elapsed = self.issued.elapsed();
+        let elapsed_ceil = elapsed
+            .as_secs()
+            .saturating_add(u64::from(elapsed.subsec_nanos() != 0));
+        let latest = crate::engine::safety_time()?
+            .saturating_add(self.clock_uncertainty)
+            .max(self.common_anchor.saturating_add(elapsed_ceil));
+        if latest >= self.cutoff {
+            return Err(crate::Error::Deadline);
+        }
+        if latest >= self.fresh_until {
+            return Err(crate::Error::Stale);
+        }
+        Ok(())
+    }
+}
+impl ExposurePermit<'_> {
+    pub fn secret(&self) -> &[u8; 32] {
+        self.secret.as_bytes()
+    }
+    pub fn agreement_digest(&self) -> Hash {
+        self.agreement
+    }
+    pub fn journal_sequence(&self) -> u64 {
+        self.journal_sequence
+    }
+    pub fn intent(&self) -> Hash {
+        self.intent
+    }
+    /// Refusal-only first-disclosure cutoff/freshness cap for queued work.
+    /// `None` identifies observed-public recovery; this timestamp never grants
+    /// disclosure authority or reconstructs an opaque permit.
+    pub fn valid_until(&self) -> Option<u64> {
+        self.cutoff
+            .map(|cutoff| cutoff.min(self.fresh_until.unwrap_or(cutoff)))
+    }
+    /// Must be called at EVERY secret-bearing remote/sign/export boundary,
+    /// after intervening nonce/gas/fsync work. A permit is not an indefinite
+    /// capability; an observed-public recovery permit alone has no first cutoff.
+    pub fn check_disclosure_time(&self) -> Result<()> {
+        if let Some(cutoff) = self.cutoff {
+            let elapsed = self.issued.elapsed();
+            let elapsed_ceil = elapsed
+                .as_secs()
+                .saturating_add(u64::from(elapsed.subsec_nanos() != 0));
+            let wall = crate::engine::safety_time()?.saturating_add(self.clock_uncertainty);
+            let latest = wall.max(self.common_anchor.saturating_add(elapsed_ceil));
+            if latest >= cutoff {
+                return Err(crate::Error::Deadline);
+            }
+            if self.fresh_until.is_some_and(|fresh| latest >= fresh) {
+                return Err(crate::Error::Stale);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Exact serialized effect, including signatures/nonces/input reservations.
+/// No Debug: it may contain a secret. Persisted before submit, reused verbatim.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedEffect {
+    pub action: Action,
+    pub agreement_digest: Hash,
+    pub adapter_version: u32,
+    pub payload: Vec<u8>,
+    pub payload_digest: Hash,
+    pub signer: SignerRef,
+    pub fee: u128,
+    pub replacement_of: Option<Hash>,
+}
+impl Drop for PreparedEffect {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.payload.zeroize();
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Receipt {
+    pub locator: Vec<u8>,
+    pub payload_digest: Hash,
+}
+
+/// Full pair adapter, normally a composition of CEC and BTC/Base adapters.
+/// `observe` and `validate_effect` must be secret-free independent verification.
+/// `prepare` may invoke a remote signer; a secret is supplied ONLY with permit.
+pub trait ChainAdapter {
+    fn external_network(&self) -> ExternalNetwork;
+    fn version(&self) -> u32;
+    fn observe(&mut self, agreement: &Agreement) -> Result<Observation>;
+    fn validate_artifacts(
+        &mut self,
+        agreement: &Agreement,
+        claim: &[u8],
+        refund: &[u8],
+    ) -> Result<()>;
+    fn validate_lock(&mut self, agreement: &Agreement, lock: &[u8]) -> Result<()>;
+    fn prepare(
+        &mut self,
+        agreement: &Agreement,
+        action: Action,
+        intent: Hash,
+        signer: &SignerRef,
+        permit: Option<&ExposurePermit<'_>>,
+    ) -> Result<PreparedEffect>;
+    /// Default refuses fee replacement. Implementations must preserve exact
+    /// outputs/minimum net amounts, payees, input/nonce ownership and context.
+    fn prepare_replacement(
+        &mut self,
+        _agreement: &Agreement,
+        _previous: &PreparedEffect,
+        _new_fee: u128,
+        _intent: Hash,
+        _signer: &SignerRef,
+        _permit: Option<&ExposurePermit<'_>>,
+    ) -> Result<PreparedEffect> {
+        Err(crate::Error::Adapter)
+    }
+    fn validate_effect(&mut self, agreement: &Agreement, effect: &PreparedEffect) -> Result<()>;
+    /// Read-only recovery of an already retained exact effect. Return a receipt
+    /// ONLY after independently binding these exact bytes to the observed
+    /// canonical accepted outcome and original locator. Never sign, simulate,
+    /// export private payloads, or submit here; no effect authority is supplied.
+    fn confirmed_effect(
+        &mut self,
+        _agreement: &Agreement,
+        _effect: &PreparedEffect,
+        _observation: &Observation,
+    ) -> Result<Option<Receipt>> {
+        Ok(None)
+    }
+    fn prepare_with_funding_guard(
+        &mut self,
+        _agreement: &Agreement,
+        _action: Action,
+        _intent: Hash,
+        _signer: &SignerRef,
+        _permit: &FundingPermit,
+    ) -> Result<PreparedEffect> {
+        Err(crate::Error::Adapter)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_replacement_with_funding_guard(
+        &mut self,
+        _agreement: &Agreement,
+        _previous: &PreparedEffect,
+        _new_fee: u128,
+        _intent: Hash,
+        _signer: &SignerRef,
+        _permit: &FundingPermit,
+    ) -> Result<PreparedEffect> {
+        Err(crate::Error::Adapter)
+    }
+    fn submit_with_funding_guard(
+        &mut self,
+        _effect: &PreparedEffect,
+        _permit: &FundingPermit,
+    ) -> Result<Receipt> {
+        Err(crate::Error::Adapter)
+    }
+    fn submit(
+        &mut self,
+        effect: &PreparedEffect,
+        permit: Option<&ExposurePermit<'_>>,
+    ) -> Result<Receipt>;
+}
+
+/// Native half of a pair adapter. Implemented by cec-wallet; shared by the
+/// Bitcoin and Base pair composers, without a dependency back to the wallet.
+pub trait NativeCecLeg {
+    fn observe_native(&mut self, agreement: &Agreement) -> Result<(LegState, Cursor, u64, u64)>;
+    fn validate_native_artifacts(
+        &mut self,
+        agreement: &Agreement,
+        claim: &[u8],
+        refund: &[u8],
+    ) -> Result<()>;
+    fn validate_native_lock(&mut self, agreement: &Agreement, lock: &[u8]) -> Result<()>;
+    fn prepare_native(
+        &mut self,
+        agreement: &Agreement,
+        action: Action,
+        intent: Hash,
+        signer: &SignerRef,
+        permit: Option<&ExposurePermit<'_>>,
+    ) -> Result<PreparedEffect>;
+    fn validate_native_effect(
+        &mut self,
+        agreement: &Agreement,
+        effect: &PreparedEffect,
+    ) -> Result<()>;
+    /// Secret-free confirmation of the exact retained native control against
+    /// independently verified protected finality and its original lock locator.
+    fn confirmed_native_effect(
+        &mut self,
+        _agreement: &Agreement,
+        _effect: &PreparedEffect,
+        _observed: &LegState,
+    ) -> Result<Option<Receipt>> {
+        Ok(None)
+    }
+    fn prepare_native_with_funding_guard(
+        &mut self,
+        _agreement: &Agreement,
+        _action: Action,
+        _intent: Hash,
+        _signer: &SignerRef,
+        _permit: &FundingPermit,
+    ) -> Result<PreparedEffect> {
+        Err(crate::Error::Adapter)
+    }
+    fn submit_native_with_funding_guard(
+        &mut self,
+        _effect: &PreparedEffect,
+        _permit: &FundingPermit,
+    ) -> Result<Receipt> {
+        Err(crate::Error::Adapter)
+    }
+    fn submit_native(
+        &mut self,
+        effect: &PreparedEffect,
+        permit: Option<&ExposurePermit<'_>>,
+    ) -> Result<Receipt>;
+}

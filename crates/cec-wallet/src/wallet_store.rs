@@ -2,12 +2,12 @@
 //! verified replay, authenticated finality or note-spendability capability.
 //! The owning Wallet must validate genuine payments/receipts/notes before use.
 use crate::{
-    indexed_store::{self, CurrentIndexKey, Cursor, IndexedStore, Work},
     Result, WalletError,
+    indexed_store::{self, CurrentIndexKey, Cursor, IndexedStore, Work},
 };
 use cec_abci::{incremental::CompletedReplay, joint_head::OpenedJointHead};
 use rand_core::{OsRng, RngCore};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
@@ -188,6 +188,8 @@ fn protected_space(metadata: &Metadata) -> Result<(u64, u64)> {
             .completion
             .object_remaining
             .checked_add(future_objects)
+            .and_then(|n| n.checked_add(metadata.swap_credit_objects))
+            .and_then(|n| n.checked_add(metadata.native_control_objects))
             .and_then(|n| n.checked_add(credit_sum(&emergency.objects, 0).ok()?))
             .and_then(|n| n.checked_add(CREDIT_ROW_OBJECT * MAX_BATCH_WRITES as u64))
             .ok_or(WalletError::Arithmetic)?,
@@ -195,6 +197,8 @@ fn protected_space(metadata: &Metadata) -> Result<(u64, u64)> {
             .completion
             .head_remaining
             .checked_add(future_heads)
+            .and_then(|n| n.checked_add(metadata.swap_credit_heads))
+            .and_then(|n| n.checked_add(metadata.native_control_heads))
             .and_then(|n| n.checked_add(credit_sum(&emergency.heads, 0).ok()?))
             .and_then(|n| n.checked_add(CREDIT_HEAD_COMMIT))
             .ok_or(WalletError::Arithmetic)?,
@@ -264,6 +268,144 @@ fn credit_sum(values: &[u64; CREDIT_PHASES], done: u8) -> Result<u64> {
         })
 }
 
+// Private bounded runtime completion accounting; these identities grant no
+// native authority. Every selected control has its own backing, including a
+// recipient with no locally prepared escrow. Credits are logical free-space
+// reservations, never a physical allocation or a disk availability guarantee.
+const NATIVE_CONTROL_LIMIT: u16 = 512;
+const NATIVE_CONTROL_CATEGORY_LIMIT: u16 = 128;
+const NATIVE_DISPATCH_LIMIT: u16 = 128;
+const NATIVE_CONTROL_EVENT_LIMIT: u16 = 2 * NATIVE_DISPATCH_LIMIT + 3;
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeControlIdentity {
+    pub id: Id,
+    pub agreement: Id,
+    pub payload: Id,
+    pub lock_id: Id,
+    pub action: u8,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum NativeControlPhase {
+    Queue,
+    ReserveRefund { funding: Id },
+    Select { generation: u64 },
+    Result { generation: u64 },
+    Terminal,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeControlBudget {
+    identity: NativeControlIdentity,
+    category: u8,
+    reserved: bool,
+    reserved_from: Option<Id>,
+    sequence: u16,
+    attempts: u16,
+    generation: u64,
+    result_pending: bool,
+    terminal: bool,
+    assigned: u16,
+    drawn: u16,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeControlEvent {
+    phase: NativeControlPhase,
+    budget: NativeControlBudget,
+}
+fn future_refund_identity(fund: &NativeControlIdentity) -> Result<NativeControlIdentity> {
+    let payload = cec_core::swap::Control::Refund {
+        lock_id: fund.lock_id,
+    }
+    .encode_entry()
+    .map_err(|_| WalletError::Artifact)?;
+    let payload: Id = Sha256::digest(payload).into();
+    let mut h = Sha256::new();
+    h.update(b"CEC-WALLET-NATIVE-OUTBOX-v1\0");
+    h.update(fund.agreement);
+    h.update(payload);
+    Ok(NativeControlIdentity {
+        id: h.finalize().into(),
+        agreement: fund.agreement,
+        payload,
+        lock_id: fund.lock_id,
+        action: 2,
+    })
+}
+fn native_commit_unit() -> Result<(u64, u64)> {
+    Ok((
+        CREDIT_ROW_OBJECT
+            .checked_mul(MAX_BATCH_WRITES as u64)
+            .and_then(|v| v.checked_add(CREDIT_MANIFEST_OBJECT))
+            .ok_or(WalletError::Arithmetic)?,
+        CREDIT_HEAD_COMMIT,
+    ))
+}
+fn advance_native_budget(b: &mut NativeControlBudget, phase: NativeControlPhase) -> Result<()> {
+    if b.identity.action > 2 || b.attempts > NATIVE_DISPATCH_LIMIT || b.drawn > b.assigned {
+        return Err(WalletError::Artifact);
+    }
+    match phase {
+        NativeControlPhase::Queue => {
+            if b.sequence == 0 {
+                b.assigned = 3;
+            } else if b.reserved && b.identity.action == 2 {
+                // Funding reserved this future protective queue's publication.
+                b.reserved = false;
+                b.drawn += 1;
+            } else {
+                return Err(WalletError::Artifact);
+            }
+        }
+        NativeControlPhase::ReserveRefund { funding } => {
+            if b.sequence != 0 || b.identity.action != 2 || b.category != 2 {
+                return Err(WalletError::Artifact);
+            }
+            b.assigned = 4;
+            b.reserved = true;
+            b.reserved_from = Some(funding);
+        }
+        NativeControlPhase::Select { generation } => {
+            if b.terminal
+                || b.attempts >= NATIVE_DISPATCH_LIMIT
+                || generation == 0
+                || (b.attempts != 0 && generation <= b.generation)
+            {
+                return Err(WalletError::Limit);
+            }
+            if b.attempts != 0 {
+                // An abandoned result keeps its reserved credit after a crash;
+                // fresh retry admission never restores/draws that allowance.
+                b.assigned = b.assigned.checked_add(2).ok_or(WalletError::Arithmetic)?;
+            }
+            b.attempts += 1;
+            b.generation = generation;
+            b.result_pending = true;
+            b.drawn += 1;
+        }
+        NativeControlPhase::Result { generation } => {
+            if b.terminal || !b.result_pending || b.generation != generation {
+                return Err(WalletError::Artifact);
+            }
+            b.result_pending = false;
+            b.drawn += 1;
+        }
+        NativeControlPhase::Terminal => {
+            if b.terminal {
+                return Err(WalletError::Artifact);
+            }
+            b.terminal = true;
+            b.drawn += 1;
+        }
+    }
+    b.sequence = b.sequence.checked_add(1).ok_or(WalletError::Arithmetic)?;
+    if b.drawn > b.assigned || b.sequence > NATIVE_CONTROL_EVENT_LIMIT {
+        return Err(WalletError::Artifact);
+    }
+    Ok(())
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CursorData {
@@ -293,6 +435,22 @@ pub struct Metadata {
     pub intent_count: u64,
     pub resolution_cursor: u64,
     pub public_scan_count: u64,
+    #[serde(default)]
+    pub swap_scan_count: u64,
+    #[serde(default)]
+    pub swap_credit_objects: u64,
+    #[serde(default)]
+    pub swap_credit_heads: u64,
+    #[serde(default)]
+    pub swap_count: u16,
+    #[serde(default)]
+    pub native_control_count: u16,
+    #[serde(default)]
+    pub native_control_objects: u64,
+    #[serde(default)]
+    pub native_control_heads: u64,
+    #[serde(default)]
+    pub native_control_counts: [u16; 4],
     pub active_ordinary: u16,
     pub active_recovery: u16,
     pub admission: Admission,
@@ -325,6 +483,18 @@ impl Metadata {
             return Err(WalletError::Artifact);
         }
         if self.schema != DOMAIN
+            || self.swap_count > 128
+            || self.native_control_count > NATIVE_CONTROL_LIMIT
+            || self
+                .native_control_counts
+                .iter()
+                .any(|n| *n > NATIVE_CONTROL_CATEGORY_LIMIT)
+            || self
+                .native_control_counts
+                .iter()
+                .map(|n| u32::from(*n))
+                .sum::<u32>()
+                != u32::from(self.native_control_count)
             || self.active_ordinary > self.admission.ordinary_active
             || self.active_recovery > self.admission.recovery_reserve
             || self.contradiction_guard != self.contradiction.is_some()
@@ -522,6 +692,36 @@ pub(crate) struct WitnessData {
 pub(crate) enum IntentState {
     Prepared,
     Proved { tx: Id },
+}
+
+/// Native escrow has its own authorization domain. Never interpret this row as
+/// an ordinary or recovery payment intent; its original inputs stay locked even
+/// when the frozen outputs are released or a transport result is lost.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SwapIntentData {
+    pub id: Id,
+    pub request_digest: Id,
+    pub terms: Vec<u8>,
+    pub claim_receiver: Vec<u8>,
+    pub refund_receiver: Vec<u8>,
+    pub amount: u64,
+    pub inputs: [Id; 2],
+    pub witnesses: Vec<WitnessData>,
+    pub anchor: Id,
+    pub snapshot: CursorData,
+    pub selection_hash: Id,
+    pub change: u64,
+    pub change_index: [u8; 11],
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SwapOutboxData {
+    pub id: Id,
+    pub request_digest: Id,
+    pub lock_id: Id,
+    pub inputs: [Id; 2],
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -734,6 +934,14 @@ impl WalletStore {
             intent_count: 0,
             resolution_cursor: disk.resolution_cursor as u64,
             public_scan_count: 0,
+            swap_scan_count: 0,
+            swap_credit_objects: 0,
+            swap_credit_heads: 0,
+            swap_count: 0,
+            native_control_count: 0,
+            native_control_objects: 0,
+            native_control_heads: 0,
+            native_control_counts: [0; 4],
             active_ordinary: 0,
             active_recovery: 0,
             completion: CompletionBudget::default(),
@@ -1019,6 +1227,68 @@ impl WalletStore {
                     )?;
                 }
             }
+            store.commit(batch)?;
+        }
+        // Native locks were genuinely decoded by WalletV2 before conversion.
+        // Retain their exact bytes and owner locks even after a terminal outcome;
+        // migration never turns a legacy active escrow into spendable inputs.
+        if disk.escrows.len() > 128 {
+            return Err(WalletError::Limit);
+        }
+        for old in &disk.escrows {
+            let mut batch = store.batch();
+            for nf in &old.inputs {
+                if store.lock_data(nf)?.is_some() {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                batch.current(
+                    lock_key(nf)?,
+                    &LockData {
+                        original: old.intent,
+                        current_child: None,
+                    },
+                )?;
+            }
+            batch.retained(
+                key(b"p/swap-outbox/", &old.intent),
+                &SwapOutboxData {
+                    id: old.intent,
+                    request_digest: old.request_digest,
+                    lock_id: old.lock_id,
+                    inputs: old.inputs,
+                    bytes: old.bytes.clone(),
+                },
+            )?;
+            let credit = completion_credit(
+                old.intent,
+                false,
+                cec_crypto::swap::SWAP_LOCK_BYTES as u64,
+                true,
+            )?;
+            batch.metadata.swap_count += 1;
+            batch.metadata.swap_credit_objects = batch
+                .metadata
+                .swap_credit_objects
+                .checked_add(credit_sum(&credit.objects, 0)?)
+                .ok_or(WalletError::Arithmetic)?;
+            batch.metadata.swap_credit_heads = batch
+                .metadata
+                .swap_credit_heads
+                .checked_add(credit_sum(&credit.heads, 0)?)
+                .ok_or(WalletError::Arithmetic)?;
+            store.commit(batch)?;
+        }
+        for preparation in &disk.escrow_preparations {
+            let mut batch = store.batch();
+            batch.retained(
+                key(b"p/swap-self-preparation/", &preparation.intent),
+                preparation,
+            )?;
+            store.commit(batch)?;
+        }
+        if disk.swap_restore_uncertain {
+            let mut batch = store.batch();
+            batch.current(runtime_key(b"native-restored-funding-guard")?, &true)?;
             store.commit(batch)?;
         }
         // Receipt scopes were genuinely decoded by WalletV2 before this data import.
@@ -1780,10 +2050,44 @@ impl WalletStore {
         batch.metadata.public_scan_count = scan_count;
         self.commit(batch)
     }
+    pub(crate) fn stage_swap_scan_chunk(
+        &mut self,
+        notes: &[NoteData],
+        spent: &[Id],
+        count: u64,
+    ) -> Result<()> {
+        if !self.synchronizing()
+            || notes.len() > 4
+            || spent.len() > 6
+            || count
+                != self
+                    .metadata
+                    .swap_scan_count
+                    .checked_add(1)
+                    .ok_or(WalletError::Limit)?
+        {
+            return Err(WalletError::Limit);
+        }
+        let mut batch = self.batch();
+        for note in notes {
+            self.stage_note(&mut batch, note)?;
+        }
+        for nf in spent {
+            if let Some(note) = self.optional::<NoteData>(current_key(b"note/", nf)?.as_bytes())? {
+                batch.bound()?;
+                batch.removed.push(note_value_key(note.value, nf)?);
+            }
+        }
+        batch.metadata.swap_scan_count = count;
+        self.commit(batch)
+    }
     /// Only a genuine completed native observer capability can advance the
     /// protected public slot. Metadata and private cursor become visible with it.
     pub(crate) fn select_completed_scan(&mut self, mut completed: CompletedReplay) -> Result<u64> {
-        if !self.synchronizing() || self.metadata.public_scan_count != completed.payment_count() {
+        if !self.synchronizing()
+            || self.metadata.public_scan_count != completed.payment_count()
+            || self.metadata.swap_scan_count != completed.swap_release_count()
+        {
             return Err(WalletError::NotSynchronized);
         }
         let context = completed.context();
@@ -1888,6 +2192,14 @@ impl WalletStore {
             intent_count: 0,
             resolution_cursor: 0,
             public_scan_count: 0,
+            swap_scan_count: 0,
+            swap_credit_objects: 0,
+            swap_credit_heads: 0,
+            swap_count: 0,
+            native_control_count: 0,
+            native_control_objects: 0,
+            native_control_heads: 0,
+            native_control_counts: [0; 4],
             active_ordinary: 0,
             active_recovery: 0,
             completion: CompletionBudget::default(),
@@ -2647,6 +2959,238 @@ impl WalletStore {
     }
     /// Only runtime CURRENT records can be edited, and removal is confined to
     /// derived active references. Canonical command/budget metadata is retained.
+    /// Fresh owner authorizations create retained audit rows. Admit their worst
+    /// bounded commit without consuming existing ordinary/native recovery backing.
+    pub(crate) fn native_authorization_headroom(&mut self) -> Result<()> {
+        self.ensure_committed()?;
+        self.metadata()?;
+        let (objects, heads) = protected_space(&self.metadata)?;
+        self.check_admission_headroom(
+            objects
+                .checked_add(
+                    2 * (CREDIT_ROW_OBJECT * MAX_BATCH_WRITES as u64 + CREDIT_MANIFEST_OBJECT),
+                )
+                .ok_or(WalletError::Arithmetic)?,
+            heads
+                .checked_add(2 * CREDIT_HEAD_COMMIT)
+                .ok_or(WalletError::Arithmetic)?,
+        )
+    }
+    /// Atomic runtime publication plus independently backed, bounded control
+    /// accounting. Existing queued controls are upgraded conservatively before
+    /// dispatch. First protective dispatch/result/terminal need no fresh gate
+    /// after admission; every auxiliary retry is freshly backed and drawn.
+    pub(crate) fn native_control_commit(
+        &mut self,
+        identity: &NativeControlIdentity,
+        phase: NativeControlPhase,
+        changes: &[(Vec<u8>, Option<Zeroizing<Vec<u8>>>)],
+    ) -> Result<()> {
+        self.ensure_committed()?;
+        self.metadata()?;
+        if matches!(phase, NativeControlPhase::ReserveRefund { .. }) {
+            return Err(WalletError::Artifact);
+        }
+        if changes.len() > MAX_BATCH_WRITES - 6 {
+            return Err(WalletError::Limit);
+        }
+        let budget_key = current_key(b"native-control-budget/", &identity.id)?;
+        let old: Option<NativeControlBudget> = self.optional(budget_key.as_bytes())?;
+        if old.as_ref().is_some_and(|b| b.identity != *identity) {
+            return Err(WalletError::Artifact);
+        }
+        if old.as_ref().is_some_and(|b| !b.reserved)
+            && phase == NativeControlPhase::Queue
+            && changes.is_empty()
+        {
+            return Ok(());
+        }
+        let (unit_objects, unit_heads) = native_commit_unit()?;
+        let initial = old.is_none();
+        let category = old.as_ref().map_or_else(
+            || match identity.action {
+                0 => Ok(0),
+                1 => Ok(1),
+                2 => self
+                    .swap_outbox_for_lock(&identity.lock_id)
+                    .map(|owned| if owned.is_some() { 2 } else { 3 }),
+                _ => Err(WalletError::Artifact),
+            },
+            |b| Ok(b.category),
+        )?;
+        if initial
+            && self.metadata.native_control_counts[usize::from(category)]
+                >= NATIVE_CONTROL_CATEGORY_LIMIT
+        {
+            return Err(WalletError::Limit);
+        }
+        if initial && matches!(phase, NativeControlPhase::Result { .. }) {
+            return Err(WalletError::Artifact);
+        }
+        let future = if initial && identity.action == 0 {
+            let refund = future_refund_identity(identity)?;
+            let existing: Option<NativeControlBudget> =
+                self.optional(current_key(b"native-control-budget/", &refund.id)?.as_bytes())?;
+            match existing {
+                Some(b) if b.identity == refund && b.category == 2 => None,
+                Some(_) => return Err(WalletError::Artifact),
+                None => {
+                    if self.metadata.native_control_counts[2] >= NATIVE_CONTROL_CATEGORY_LIMIT {
+                        return Err(WalletError::Limit);
+                    }
+                    Some(refund)
+                }
+            }
+        } else {
+            None
+        };
+        let mut budget = old.clone().unwrap_or(NativeControlBudget {
+            identity: identity.clone(),
+            category,
+            reserved: false,
+            reserved_from: None,
+            sequence: 0,
+            attempts: 0,
+            generation: 0,
+            result_pending: false,
+            terminal: false,
+            assigned: 0,
+            drawn: 0,
+        });
+        let retry = matches!(phase, NativeControlPhase::Select { .. }) && budget.attempts != 0;
+        let admitted_units = (if initial {
+            4u64
+        } else if retry {
+            2
+        } else {
+            0
+        }) + if future.is_some() { 4 } else { 0 };
+        if admitted_units != 0 {
+            let (objects, heads) = protected_space(&self.metadata)?;
+            self.check_admission_headroom(
+                objects
+                    .checked_add(
+                        unit_objects
+                            .checked_mul(admitted_units)
+                            .ok_or(WalletError::Arithmetic)?,
+                    )
+                    .ok_or(WalletError::Arithmetic)?,
+                heads
+                    .checked_add(
+                        unit_heads
+                            .checked_mul(admitted_units)
+                            .ok_or(WalletError::Arithmetic)?,
+                    )
+                    .ok_or(WalletError::Arithmetic)?,
+            )?;
+        }
+        let before_remaining = old.as_ref().map_or(0, |b| b.assigned - b.drawn);
+        let mut batch = self.batch();
+        if initial {
+            advance_native_budget(&mut budget, NativeControlPhase::Queue)?;
+            let mut event_key = key(b"p/native-control-event/", &identity.id);
+            event_key.extend(budget.sequence.to_be_bytes());
+            batch.retained(
+                event_key,
+                &NativeControlEvent {
+                    phase: NativeControlPhase::Queue,
+                    budget: budget.clone(),
+                },
+            )?;
+            batch.metadata.native_control_count += 1;
+            batch.metadata.native_control_counts[usize::from(category)] += 1;
+        }
+        if future.is_some() {
+            let refund = future.unwrap();
+            let mut reserved = NativeControlBudget {
+                identity: refund.clone(),
+                category: 2,
+                reserved: false,
+                reserved_from: None,
+                sequence: 0,
+                attempts: 0,
+                generation: 0,
+                result_pending: false,
+                terminal: false,
+                assigned: 0,
+                drawn: 0,
+            };
+            advance_native_budget(
+                &mut reserved,
+                NativeControlPhase::ReserveRefund {
+                    funding: identity.id,
+                },
+            )?;
+            let mut event_key = key(b"p/native-control-event/", &refund.id);
+            event_key.extend(reserved.sequence.to_be_bytes());
+            batch.retained(
+                event_key,
+                &NativeControlEvent {
+                    phase: NativeControlPhase::ReserveRefund {
+                        funding: identity.id,
+                    },
+                    budget: reserved.clone(),
+                },
+            )?;
+            batch.current(
+                current_key(b"native-control-budget/", &refund.id)?,
+                &reserved,
+            )?;
+            batch.metadata.native_control_count += 1;
+            batch.metadata.native_control_counts[2] += 1;
+            batch.metadata.native_control_objects = batch
+                .metadata
+                .native_control_objects
+                .checked_add(4 * unit_objects)
+                .ok_or(WalletError::Arithmetic)?;
+            batch.metadata.native_control_heads = batch
+                .metadata
+                .native_control_heads
+                .checked_add(4 * unit_heads)
+                .ok_or(WalletError::Arithmetic)?;
+        }
+        if phase != NativeControlPhase::Queue || old.as_ref().is_some_and(|b| b.reserved) {
+            advance_native_budget(&mut budget, phase)?;
+            let mut event_key = key(b"p/native-control-event/", &identity.id);
+            event_key.extend(budget.sequence.to_be_bytes());
+            batch.retained(
+                event_key,
+                &NativeControlEvent {
+                    phase,
+                    budget: budget.clone(),
+                },
+            )?;
+        }
+        let after_remaining = budget.assigned - budget.drawn;
+        batch.metadata.native_control_objects = batch
+            .metadata
+            .native_control_objects
+            .checked_sub(unit_objects * u64::from(before_remaining))
+            .and_then(|v| v.checked_add(unit_objects * u64::from(after_remaining)))
+            .ok_or(WalletError::Arithmetic)?;
+        batch.metadata.native_control_heads = batch
+            .metadata
+            .native_control_heads
+            .checked_sub(unit_heads * u64::from(before_remaining))
+            .and_then(|v| v.checked_add(unit_heads * u64::from(after_remaining)))
+            .ok_or(WalletError::Arithmetic)?;
+        batch.current(budget_key, &budget)?;
+        for (logical, value) in changes {
+            let k = runtime_key(logical)?;
+            match value {
+                Some(value) => {
+                    batch.bound()?;
+                    batch.current.push((k, value.clone()));
+                }
+                None if logical.starts_with(b"native-active/") && logical.len() == 14 + 32 => {
+                    batch.bound()?;
+                    batch.removed.push(k);
+                }
+                None => return Err(WalletError::Artifact),
+            }
+        }
+        self.commit(batch)
+    }
     pub(crate) fn runtime_commit(
         &mut self,
         changes: &[(Vec<u8>, Option<Zeroizing<Vec<u8>>>)],
@@ -2663,7 +3207,9 @@ impl WalletStore {
             match value {
                 Some(value) => transaction.put_current(&key, value)?,
                 None => {
-                    if !logical.starts_with(b"active/") || logical.len() != 7 + 32 {
+                    if !(logical.starts_with(b"active/") && logical.len() == 7 + 32
+                        || logical.starts_with(b"native-active/") && logical.len() == 14 + 32)
+                    {
                         return Err(WalletError::Artifact);
                     }
                     transaction.remove_current(&key)?;
@@ -2816,6 +3362,35 @@ impl WalletStore {
             ));
         }
         Ok(rows)
+    }
+    pub(crate) fn native_queue_ids(&mut self, after: Option<&Id>) -> Result<Vec<Id>> {
+        self.ensure_committed()?;
+        self.metadata()?;
+        let prefix = runtime_key(b"native-active/")?;
+        let mut lower = prefix.as_bytes().to_vec();
+        if let Some(after) = after {
+            lower.extend_from_slice(after);
+            lower.push(0);
+        }
+        let mut upper = prefix.as_bytes().to_vec();
+        *upper.last_mut().ok_or(WalletError::Artifact)? += 1;
+        let page = self
+            .engine
+            .range(Some(&lower), Some(&upper), None, 32, 64 * 1024)?;
+        page.rows
+            .into_iter()
+            .map(|(row_key, raw)| {
+                // Actor runtime records use bounded plain JSON, independently
+                // from the wallet's financial Record<T> envelope.
+                let id: Id = serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+                let mut expected = prefix.as_bytes().to_vec();
+                expected.extend_from_slice(&id);
+                if row_key != expected {
+                    return Err(WalletError::Artifact);
+                }
+                Ok(id)
+            })
+            .collect()
     }
     pub(crate) fn seed_copy(&mut self) -> Result<Zeroizing<[u8; 32]>> {
         self.metadata()?;
@@ -3072,6 +3647,193 @@ impl WalletStore {
         self.ensure_committed()?;
         self.optional(current_key(b"proof-intent/", id)?.as_bytes())
     }
+    pub(crate) fn swap_intent(&mut self, id: &Id) -> Result<Option<SwapIntentData>> {
+        self.ensure_committed()?;
+        self.optional(&key(b"p/swap-intent/", id))
+    }
+    pub(crate) fn swap_outbox(&mut self, id: &Id) -> Result<Option<SwapOutboxData>> {
+        self.ensure_committed()?;
+        self.optional(&key(b"p/swap-outbox/", id))
+    }
+    pub(crate) fn swap_outbox_for_lock(&mut self, lock: &Id) -> Result<Option<SwapOutboxData>> {
+        self.ensure_committed()?;
+        let mut cursor = None;
+        let mut count = 0usize;
+        let mut found = None;
+        loop {
+            let page = self.engine.prefix(
+                b"p/swap-outbox/",
+                cursor.as_ref(),
+                32,
+                indexed_store::MAX_PAGE_BYTES,
+            )?;
+            for (row, raw) in page.rows {
+                count += 1;
+                if count > 128 {
+                    return Err(WalletError::Artifact);
+                }
+                let outbox: SwapOutboxData = decode(&raw)?;
+                if row != key(b"p/swap-outbox/", &outbox.id) {
+                    return Err(WalletError::Artifact);
+                }
+                if &outbox.lock_id == lock {
+                    if found.is_some() {
+                        return Err(WalletError::Artifact);
+                    }
+                    found = Some(outbox);
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                return Ok(found);
+            }
+        }
+    }
+    /// One encrypted joint selection installs both real locks and the native
+    /// request. A worker receives spending material only after this succeeds.
+    pub(crate) fn reserve_swap(&mut self, mut intent: SwapIntentData) -> Result<SwapIntentData> {
+        self.ensure_committed()?;
+        self.metadata()?;
+        if self.metadata.seed_only_guard
+            || self.metadata.contradiction_guard
+            || intent.inputs[0] == intent.inputs[1]
+            || intent.witnesses.len() != 2
+            || intent.witnesses.iter().any(|w| w.siblings.len() != 32)
+            || intent.claim_receiver.len() != 43
+            || intent.refund_receiver.len() != 43
+            || intent.amount == 0
+            || intent.terms.len() != cec_crypto::swap::SWAP_TERMS_BYTES
+            || self.intent_state(&intent.id)?.is_some()
+            || self.swap_intent(&intent.id)?.is_some()
+            || self.swap_outbox(&intent.id)?.is_some()
+            || self.receiver_assignment(&intent.id)?.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if self.metadata.swap_count >= 128 {
+            return Err(WalletError::Limit);
+        }
+        // Keep native escrow completion backing separate from ordinary/recovery
+        // lineage credits. Until authenticated terminal compaction is supported,
+        // this conservative backing is retained through terminal tombstones.
+        let credit = completion_credit(
+            intent.id,
+            false,
+            cec_crypto::swap::SWAP_LOCK_BYTES as u64,
+            false,
+        )?;
+        let objects = credit_sum(&credit.objects, 0)?;
+        let heads = credit_sum(&credit.heads, 0)?;
+        let (protected_objects, protected_heads) = protected_space(&self.metadata)?;
+        self.check_admission_headroom(
+            protected_objects
+                .checked_add(objects)
+                .ok_or(WalletError::Arithmetic)?,
+            protected_heads
+                .checked_add(heads)
+                .ok_or(WalletError::Arithmetic)?,
+        )?;
+        let mut batch = self.batch();
+        batch.metadata.swap_credit_objects = batch
+            .metadata
+            .swap_credit_objects
+            .checked_add(objects)
+            .ok_or(WalletError::Arithmetic)?;
+        batch.metadata.swap_credit_heads = batch
+            .metadata
+            .swap_credit_heads
+            .checked_add(heads)
+            .ok_or(WalletError::Arithmetic)?;
+        batch.metadata.swap_count += 1;
+        intent.change_index = batch.metadata.next_change;
+        increment(&mut batch.metadata.next_change)?;
+        batch.event(EventData::Counter {
+            internal: true,
+            used: intent.change_index,
+        })?;
+        for nf in &intent.inputs {
+            if self.lock_data(nf)?.is_some() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let note = self.note_data(nf)?.ok_or(WalletError::Note)?;
+            if note.value == 0 {
+                return Err(WalletError::Note);
+            }
+            batch.current(
+                lock_key(nf)?,
+                &LockData {
+                    original: intent.id,
+                    current_child: None,
+                },
+            )?;
+            batch.removed.push(note_value_key(note.value, nf)?);
+        }
+        batch.retained(key(b"p/swap-intent/", &intent.id), &intent)?;
+        batch.current(current_key(b"swap-pending/", &intent.id)?, &intent.id)?;
+        crate::swap_fault::point("intent-before")?;
+        self.commit(batch)?;
+        crate::swap_fault::point("intent-after")?;
+        Ok(intent)
+    }
+    /// Exact frozen lock and pre-existing reservations become durable together;
+    /// retries compare all bytes and never consume another change address.
+    pub(crate) fn finish_swap(&mut self, outbox: &SwapOutboxData) -> Result<()> {
+        self.ensure_committed()?;
+        if let Some(old) = self.swap_outbox(&outbox.id)? {
+            return if old.lock_id == outbox.lock_id
+                && old.request_digest == outbox.request_digest
+                && old.inputs == outbox.inputs
+                && old.bytes == outbox.bytes
+            {
+                Ok(())
+            } else {
+                Err(WalletError::Artifact)
+            };
+        }
+        let intent = self
+            .swap_intent(&outbox.id)?
+            .ok_or(WalletError::UnknownOperation)?;
+        if outbox.request_digest != intent.request_digest
+            || outbox.inputs != intent.inputs
+            || outbox.bytes.len() != cec_crypto::swap::SWAP_LOCK_BYTES
+        {
+            return Err(WalletError::Artifact);
+        }
+        for nf in &outbox.inputs {
+            if self
+                .lock_data(nf)?
+                .is_none_or(|l| l.original != outbox.id || l.current_child.is_some())
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        let mut batch = self.batch();
+        batch.retained(key(b"p/swap-outbox/", &outbox.id), outbox)?;
+        batch
+            .removed
+            .push(current_key(b"swap-pending/", &outbox.id)?);
+        crate::swap_fault::point("branches-before")?;
+        self.commit(batch)?;
+        crate::swap_fault::point("branches-after")
+    }
+    pub(crate) fn pending_swaps(&mut self, after: Option<&Id>, limit: usize) -> Result<Vec<Id>> {
+        self.ensure_committed()?;
+        if !(1..=32).contains(&limit) {
+            return Err(WalletError::Limit);
+        }
+        let prefix = CurrentIndexKey::new(b"swap-pending/")?;
+        let mut lower = prefix.as_bytes().to_vec();
+        if let Some(after) = after {
+            lower.extend_from_slice(after);
+            lower.push(0);
+        }
+        let mut upper = prefix.as_bytes().to_vec();
+        *upper.last_mut().ok_or(WalletError::Artifact)? += 1;
+        let page = self
+            .engine
+            .range(Some(&lower), Some(&upper), None, limit, 64 * 1024)?;
+        page.rows.into_iter().map(|(_, raw)| decode(&raw)).collect()
+    }
     pub(crate) fn financial_metadata_bytes(&mut self) -> Result<Zeroizing<Vec<u8>>> {
         encode(self.metadata()?)
     }
@@ -3182,6 +3944,8 @@ impl WalletStore {
             return Err(WalletError::Limit);
         }
         if self.engine.read(&key(b"p/intent/", &intent.id))?.is_some()
+            || self.swap_intent(&intent.id)?.is_some()
+            || self.swap_outbox(&intent.id)?.is_some()
             || self.receiver_assignment(&intent.id)?.is_some()
         {
             return Err(WalletError::Artifact);
@@ -4390,6 +5154,8 @@ fn audit_recovery_budget_engine(engine: &mut IndexedStore, metadata: &Metadata) 
 
 fn audit_credit_engine(engine: &mut IndexedStore, metadata: &Metadata) -> Result<()> {
     audit_recovery_budget_engine(engine, metadata)?;
+    audit_native_swap_backing(engine, metadata)?;
+    audit_native_control_backing(engine, metadata)?;
     let prefix = CurrentIndexKey::new(b"completion/")?;
     let mut cursor = None;
     let mut objects = 0u64;
@@ -4539,6 +5305,182 @@ fn audit_credit_engine(engine: &mut IndexedStore, metadata: &Metadata) -> Result
     }
     Ok(())
 }
+fn audit_native_control_backing(engine: &mut IndexedStore, metadata: &Metadata) -> Result<()> {
+    let prefix = CurrentIndexKey::new(b"native-control-budget/")?;
+    let mut cursor = None;
+    let mut count = 0u16;
+    let mut remaining = 0u64;
+    let mut counts = [0u16; 4];
+    let mut identities = std::collections::BTreeMap::new();
+    loop {
+        let page = engine.prefix(
+            prefix.as_bytes(),
+            cursor.as_ref(),
+            32,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        for (row, raw) in page.rows {
+            let budget: NativeControlBudget = decode(&raw)?;
+            if row != current_key(b"native-control-budget/", &budget.identity.id)?.as_bytes()
+                || budget.sequence == 0
+                || budget.sequence > NATIVE_CONTROL_EVENT_LIMIT
+            {
+                return Err(WalletError::Artifact);
+            }
+            count = count.checked_add(1).ok_or(WalletError::Arithmetic)?;
+            if count > NATIVE_CONTROL_LIMIT {
+                return Err(WalletError::Artifact);
+            }
+            if usize::from(budget.category) >= counts.len() {
+                return Err(WalletError::Artifact);
+            }
+            counts[usize::from(budget.category)] += 1;
+            if counts[usize::from(budget.category)] > NATIVE_CONTROL_CATEGORY_LIMIT {
+                return Err(WalletError::Artifact);
+            }
+            let mut expected = NativeControlBudget {
+                identity: budget.identity.clone(),
+                category: budget.category,
+                reserved: false,
+                reserved_from: None,
+                sequence: 0,
+                attempts: 0,
+                generation: 0,
+                result_pending: false,
+                terminal: false,
+                assigned: 0,
+                drawn: 0,
+            };
+            for sequence in 1..=budget.sequence {
+                let mut k = key(b"p/native-control-event/", &budget.identity.id);
+                k.extend(sequence.to_be_bytes());
+                let event: NativeControlEvent =
+                    decode(&engine.read(&k)?.ok_or(WalletError::Artifact)?)?;
+                advance_native_budget(&mut expected, event.phase)?;
+                if event.budget != expected {
+                    return Err(WalletError::Artifact);
+                }
+            }
+            if budget != expected {
+                return Err(WalletError::Artifact);
+            }
+            if let Some(funding) = budget.reserved_from {
+                let parent: NativeControlBudget = decode(
+                    &engine
+                        .read(current_key(b"native-control-budget/", &funding)?.as_bytes())?
+                        .ok_or(WalletError::Artifact)?,
+                )?;
+                if parent.identity.action != 0
+                    || future_refund_identity(&parent.identity)? != budget.identity
+                {
+                    return Err(WalletError::Artifact);
+                }
+            }
+            identities.insert(budget.identity.id, budget.sequence);
+            remaining = remaining
+                .checked_add(u64::from(budget.assigned - budget.drawn))
+                .ok_or(WalletError::Arithmetic)?;
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let mut cursor = None;
+    let mut events = 0usize;
+    loop {
+        let page = engine.prefix(
+            b"p/native-control-event/",
+            cursor.as_ref(),
+            32,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        for (row, raw) in page.rows {
+            events += 1;
+            if events > usize::from(NATIVE_CONTROL_LIMIT) * usize::from(NATIVE_CONTROL_EVENT_LIMIT)
+            {
+                return Err(WalletError::Artifact);
+            }
+            let event: NativeControlEvent = decode(&raw)?;
+            let mut expected_key = key(b"p/native-control-event/", &event.budget.identity.id);
+            expected_key.extend(event.budget.sequence.to_be_bytes());
+            if row != expected_key
+                || identities
+                    .get(&event.budget.identity.id)
+                    .is_none_or(|last| event.budget.sequence == 0 || event.budget.sequence > *last)
+            {
+                return Err(WalletError::Artifact);
+            }
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let (objects, heads) = native_commit_unit()?;
+    if count != metadata.native_control_count
+        || counts != metadata.native_control_counts
+        || remaining.checked_mul(objects) != Some(metadata.native_control_objects)
+        || remaining.checked_mul(heads) != Some(metadata.native_control_heads)
+    {
+        return Err(WalletError::Artifact);
+    }
+    Ok(())
+}
+fn audit_native_swap_backing(engine: &mut IndexedStore, metadata: &Metadata) -> Result<()> {
+    let mut ids = std::collections::BTreeSet::new();
+    for prefix in [b"p/swap-intent/".as_slice(), b"p/swap-outbox/".as_slice()] {
+        let mut cursor = None;
+        loop {
+            let page = engine.prefix(prefix, cursor.as_ref(), 32, indexed_store::MAX_PAGE_BYTES)?;
+            for (row, raw) in page.rows {
+                let id = if prefix == b"p/swap-intent/" {
+                    let intent: SwapIntentData = decode(&raw)?;
+                    if intent.inputs[0] == intent.inputs[1]
+                        || intent.witnesses.len() != 2
+                        || intent.terms.len() != cec_crypto::swap::SWAP_TERMS_BYTES
+                    {
+                        return Err(WalletError::Artifact);
+                    }
+                    intent.id
+                } else {
+                    let outbox: SwapOutboxData = decode(&raw)?;
+                    if outbox.inputs[0] == outbox.inputs[1]
+                        || outbox.bytes.len() != cec_crypto::swap::SWAP_LOCK_BYTES
+                    {
+                        return Err(WalletError::Artifact);
+                    }
+                    outbox.id
+                };
+                if row != key(prefix, &id) {
+                    return Err(WalletError::Artifact);
+                }
+                ids.insert(id);
+                if ids.len() > 128 {
+                    return Err(WalletError::Artifact);
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+    }
+    let credit = completion_credit(
+        [0; 32],
+        false,
+        cec_crypto::swap::SWAP_LOCK_BYTES as u64,
+        false,
+    )?;
+    let count = u64::try_from(ids.len()).map_err(|_| WalletError::Arithmetic)?;
+    if ids.len() != usize::from(metadata.swap_count)
+        || credit_sum(&credit.objects, 0)?.checked_mul(count) != Some(metadata.swap_credit_objects)
+        || credit_sum(&credit.heads, 0)?.checked_mul(count) != Some(metadata.swap_credit_heads)
+    {
+        return Err(WalletError::Artifact);
+    }
+    Ok(())
+}
 
 fn encode<T: Serialize>(data: &T) -> Result<Zeroizing<Vec<u8>>> {
     let raw = Zeroizing::new(
@@ -4626,6 +5568,7 @@ fn select_draft_private(transaction: indexed_store::Transaction<'_>) -> Result<u
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
+    include!("wallet_store_swap_tests.rs");
 
     // Structural storage fixtures deliberately do not claim native proof,
     // authenticated receipt, spendability or network acceptance.
@@ -4691,9 +5634,11 @@ mod tests {
     }
     fn insert(store: &mut WalletStore, index: u64) -> (Id, [Id; 2]) {
         let (tx, raw, scope) = structural(index, false);
-        assert!(store
-            .retain_operation_data(tx, &raw, &[scope[0]], scope, None)
-            .unwrap());
+        assert!(
+            store
+                .retain_operation_data(tx, &raw, &[scope[0]], scope, None)
+                .unwrap()
+        );
         (tx, scope)
     }
     fn note() -> NoteData {
@@ -4749,9 +5694,11 @@ mod tests {
         let generation = store.generation();
         let (notes, locks) = store.inspection_notes_and_locks().unwrap();
         assert_eq!(notes.len(), 2);
-        assert!(notes
-            .iter()
-            .any(|n| n.nullifier == data.nullifier && n.value == 20));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.nullifier == data.nullifier && n.value == 20)
+        );
         assert!(notes.iter().any(|n| n.value == 0));
         assert_eq!(locks.len(), 1);
         assert_eq!(locks[0].0, data.nullifier);
@@ -4956,9 +5903,11 @@ mod tests {
             0
         );
         store.ensure_recovery_budget(parent, 3).unwrap();
-        assert!(store
-            .admission_credit([202; 32], Some(parent), MAX_BLOB)
-            .is_ok());
+        assert!(
+            store
+                .admission_credit([202; 32], Some(parent), MAX_BLOB)
+                .is_ok()
+        );
         let m = store.metadata().unwrap().clone();
         audit_credit_engine(&mut store.engine, &m).unwrap();
     }
@@ -5011,18 +5960,22 @@ mod tests {
         assert!(store.operation(&other).unwrap().is_none());
         // Genuine completion entrypoints bypass fresh admission. Structural
         // bytes exercise credit/index atomicity, not monetary proof acceptance.
-        assert!(store
-            .retain_receipt_data(parent, b"existing completion", scope)
-            .unwrap());
+        assert!(
+            store
+                .retain_receipt_data(parent, b"existing completion", scope)
+                .unwrap()
+        );
         let after_receipt = store.metadata().unwrap().completion.clone();
         assert!(after_receipt.object_remaining < initial.object_remaining);
         assert_eq!(
             after_receipt.object_assigned_highwater,
             initial.object_assigned_highwater
         );
-        assert!(store
-            .retain_receipt_data([246; 32], b"unexpected evidence", [[247; 32], [248; 32]])
-            .unwrap());
+        assert!(
+            store
+                .retain_receipt_data([246; 32], b"unexpected evidence", [[247; 32], [248; 32]])
+                .unwrap()
+        );
         assert!(
             store
                 .metadata()
@@ -5049,21 +6002,27 @@ mod tests {
             closed.object_assigned_highwater,
             closed.object_consumed_highwater
         );
-        assert!(store
-            .engine
-            .read(&key(b"p/credit-assignment/", &parent))
-            .unwrap()
-            .is_some());
-        assert!(store
-            .engine
-            .read(&key(b"p/credit-final/", &parent))
-            .unwrap()
-            .is_some());
-        assert!(store
-            .engine
-            .read(current_key(b"completion/", &parent).unwrap().as_bytes())
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .engine
+                .read(&key(b"p/credit-assignment/", &parent))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .engine
+                .read(&key(b"p/credit-final/", &parent))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .engine
+                .read(current_key(b"completion/", &parent).unwrap().as_bytes())
+                .unwrap()
+                .is_none()
+        );
         insert(&mut store, 1203);
         assert_eq!(store.metadata().unwrap().completion.ordinary_open, 1);
         assert!(
@@ -5259,10 +6218,12 @@ mod tests {
                 .tx,
             parent
         );
-        assert!(store
-            .retained_scope_operation(&[255; 32])
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .retained_scope_operation(&[255; 32])
+                .unwrap()
+                .is_none()
+        );
         let work = store.work();
         assert!(work.index_pages_decoded - before.index_pages_decoded <= 64);
         assert_eq!(work.encryption_calls - before.encryption_calls, 0);
@@ -5502,12 +6463,14 @@ mod tests {
         store
             .retain_operation_data(child, &raw, &[scope[1]], childscope, Some(parent))
             .unwrap();
-        assert!(store
-            .lock_data(&scope[0])
-            .unwrap()
-            .unwrap()
-            .current_child
-            .is_none());
+        assert!(
+            store
+                .lock_data(&scope[0])
+                .unwrap()
+                .unwrap()
+                .current_child
+                .is_none()
+        );
         assert_eq!(
             store.lock_data(&scope[1]).unwrap().unwrap().current_child,
             Some(child)
@@ -5519,9 +6482,11 @@ mod tests {
         assert!(store.lock_data(&scope[1]).unwrap().is_some());
         // Native ownership is exercised later by the genuine WalletV2 fixture;
         // this focused durable-store regression supplies its checked parent set.
-        assert!(store
-            .retire_included(child, Some(parent), &scope, None)
-            .unwrap());
+        assert!(
+            store
+                .retire_included(child, Some(parent), &scope, None)
+                .unwrap()
+        );
         assert!(store.lock_data(&scope[0]).unwrap().is_none());
         assert!(store.lock_data(&scope[1]).unwrap().is_none());
         assert_eq!(store.metadata().unwrap().active_ordinary, 0);
@@ -5561,20 +6526,24 @@ mod tests {
             state_hash: [9; 32],
         };
         assert!(store.retire_included(parent, None, &scope, None).is_err());
-        assert!(store
-            .retire_included(parent, None, &scope, Some(&evidence))
-            .unwrap());
+        assert!(
+            store
+                .retire_included(parent, None, &scope, Some(&evidence))
+                .unwrap()
+        );
         assert_eq!(store.metadata().unwrap().active_ordinary, 0);
         assert_eq!(store.metadata().unwrap().active_recovery, 0);
         assert!(store.active(None, 32).unwrap().rows.is_empty());
         assert!(store.live_child(&parent).unwrap().is_none());
         assert!(store.operation(&child).unwrap().is_some());
         assert!(store.state_data(&child).unwrap().unwrap().state == CurrentState::Conflicted);
-        assert!(store
-            .engine
-            .read(current_key(b"invalidation/", &child).unwrap().as_bytes())
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .engine
+                .read(current_key(b"invalidation/", &child).unwrap().as_bytes())
+                .unwrap()
+                .is_some()
+        );
         drop(store);
         let mut store = reopen(&root);
         assert!(store.live_child(&parent).unwrap().is_none());
@@ -5588,22 +6557,32 @@ mod tests {
         let (tx, scope) = insert(&mut store, 1);
         let (_, raw, _) = structural(1, false);
         let before = store.metadata().unwrap().event_count;
-        assert!(!store
-            .retain_operation_data(tx, &raw, &[scope[0]], scope, None)
-            .unwrap());
+        assert!(
+            !store
+                .retain_operation_data(tx, &raw, &[scope[0]], scope, None)
+                .unwrap()
+        );
         assert_eq!(store.metadata().unwrap().event_count, before);
-        assert!(store
-            .retain_operation_data(tx, &raw, &[scope[1]], scope, None)
-            .is_err());
-        assert!(store
-            .retain_receipt_data(tx, b"structural receipt canary", scope)
-            .unwrap());
-        assert!(!store
-            .retain_receipt_data(tx, b"structural receipt canary", scope)
-            .unwrap());
-        assert!(store
-            .retain_receipt_data(tx, b"changed receipt", scope)
-            .is_err());
+        assert!(
+            store
+                .retain_operation_data(tx, &raw, &[scope[1]], scope, None)
+                .is_err()
+        );
+        assert!(
+            store
+                .retain_receipt_data(tx, b"structural receipt canary", scope)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .retain_receipt_data(tx, b"structural receipt canary", scope)
+                .unwrap()
+        );
+        assert!(
+            store
+                .retain_receipt_data(tx, b"changed receipt", scope)
+                .is_err()
+        );
         assert_eq!(store.consume_counter(false).unwrap(), [0; 11]);
         let mut one = [0; 11];
         one[0] = 1;
@@ -5612,9 +6591,11 @@ mod tests {
         store
             .record_current_state_data(tx, CurrentState::Final)
             .unwrap();
-        assert!(store
-            .record_current_state_data(tx, CurrentState::Checkpointed)
-            .is_err());
+        assert!(
+            store
+                .record_current_state_data(tx, CurrentState::Checkpointed)
+                .is_err()
+        );
         assert!(store.lock_data(&scope[0]).unwrap().is_some());
         assert_eq!(store.metadata().unwrap().active_ordinary, 1);
         store.audit().unwrap();
@@ -5630,13 +6611,17 @@ mod tests {
         assert!(store.lock_data(&scope[0]).unwrap().is_some());
         let page = store.history(HistoryKind::Events, None, 2).unwrap();
         let cursor = page.next.unwrap();
-        assert!(store
-            .history(HistoryKind::Operations, Some(&cursor), 2)
-            .is_err());
+        assert!(
+            store
+                .history(HistoryKind::Operations, Some(&cursor), 2)
+                .is_err()
+        );
         insert(&mut store, 2);
-        assert!(store
-            .history(HistoryKind::Events, Some(&cursor), 2)
-            .is_err());
+        assert!(
+            store
+                .history(HistoryKind::Events, Some(&cursor), 2)
+                .is_err()
+        );
     }
     #[test]
     fn domain_active_limit_preserves_receipt_and_recovery_completion_room() {
@@ -5649,23 +6634,31 @@ mod tests {
             store.retain_operation_data(tx, &raw, &[third[0]], third, None),
             Err(WalletError::Limit)
         ));
-        assert!(store
-            .retain_receipt_data(original, b"completion at ordinary admission limit", scope)
-            .unwrap());
+        assert!(
+            store
+                .retain_receipt_data(original, b"completion at ordinary admission limit", scope)
+                .unwrap()
+        );
         let (child, raw, _) = structural(20, true);
-        assert!(store
-            .retain_operation_data(child, &raw, &[scope[0]], scope, Some(original))
-            .unwrap());
+        assert!(
+            store
+                .retain_operation_data(child, &raw, &[scope[0]], scope, Some(original))
+                .unwrap()
+        );
         let (second, raw, _) = structural(21, true);
-        assert!(store
-            .retain_operation_data(second, &raw, &[scope[0]], scope, Some(original))
-            .is_err());
+        assert!(
+            store
+                .retain_operation_data(second, &raw, &[scope[0]], scope, Some(original))
+                .is_err()
+        );
         let lock = store.lock_data(&scope[0]).unwrap().unwrap();
         assert_eq!(lock.original, original);
         assert_eq!(lock.current_child, Some(child));
-        assert!(store
-            .retain_receipt_data(child, b"recovery completion reserve", scope)
-            .unwrap());
+        assert!(
+            store
+                .retain_receipt_data(child, b"recovery completion reserve", scope)
+                .unwrap()
+        );
         let metadata = store.metadata().unwrap();
         assert_eq!(metadata.active_ordinary, 2);
         assert_eq!(metadata.active_recovery, 1);
@@ -5713,12 +6706,16 @@ mod tests {
         store.record_contradiction_data(tx).unwrap();
         assert!(store.consume_counter(true).is_err());
         let (next, raw, scope) = structural(33, false);
-        assert!(store
-            .retain_operation_data(next, &raw, &[scope[0]], scope, None)
-            .is_err());
-        assert!(store
-            .retain_receipt_data(next, b"preserved after guard", scope)
-            .unwrap());
+        assert!(
+            store
+                .retain_operation_data(next, &raw, &[scope[0]], scope, None)
+                .is_err()
+        );
+        assert!(
+            store
+                .retain_receipt_data(next, b"preserved after guard", scope)
+                .unwrap()
+        );
         drop(store);
         let mut store = reopen(&root);
         assert!(store.metadata().unwrap().contradiction_guard);
@@ -5743,12 +6740,16 @@ mod tests {
         let mut digest = blob.clone();
         digest.digest[0] ^= 1;
         assert!(store.stream_blob(&digest, &mut std::io::sink()).is_err());
-        assert!(store
-            .stage_blob(&mut std::io::Cursor::new([1; 4]), 5)
-            .is_err());
-        assert!(store
-            .stage_blob(&mut std::io::Cursor::new([1; 4]), 3)
-            .is_err());
+        assert!(
+            store
+                .stage_blob(&mut std::io::Cursor::new([1; 4]), 5)
+                .is_err()
+        );
+        assert!(
+            store
+                .stage_blob(&mut std::io::Cursor::new([1; 4]), 3)
+                .is_err()
+        );
         // Inject an authenticated-but-short chunk through the private test backend.
         // Domain's completeness check must fail even when encryption verifies.
         let mut tx = store.engine.transaction().unwrap();
@@ -6130,9 +7131,11 @@ mod tests {
         for (index, (parent, _, scope)) in parents.iter().take(2).enumerate() {
             let (child, raw, mut child_scope) = structural(5000 + index as u64, true);
             child_scope[0] = scope[0];
-            assert!(store
-                .retain_operation_data(child, &raw, &[scope[0]], child_scope, Some(*parent))
-                .unwrap());
+            assert!(
+                store
+                    .retain_operation_data(child, &raw, &[scope[0]], child_scope, Some(*parent))
+                    .unwrap()
+            );
         }
         assert_eq!(store.metadata().unwrap().active_recovery, 2);
         volume_work_report(
@@ -6161,9 +7164,11 @@ mod tests {
         let completion = store.metadata().unwrap().completion.clone();
         let before = store.work();
         let started = std::time::Instant::now();
-        assert!(store
-            .retain_receipt_data(parents[0].0, payload, parents[0].2)
-            .unwrap());
+        assert!(
+            store
+                .retain_receipt_data(parents[0].0, payload, parents[0].2)
+                .unwrap()
+        );
         volume_work_report(
             population,
             "completion_while_admission_full",
@@ -6203,9 +7208,11 @@ mod tests {
         for index in 0..population {
             let (tx, raw, scope) = structural(index, false);
             // Only this private fixture bypasses live admission for historical DTOs.
-            assert!(store
-                .retain_operation(tx, &raw, &[scope[0]], scope, None, false, None)
-                .unwrap());
+            assert!(
+                store
+                    .retain_operation(tx, &raw, &[scope[0]], scope, None, false, None)
+                    .unwrap()
+            );
             assert!(store.retain_receipt_data(tx, &payload, scope).unwrap());
         }
         if population == 2051 {
@@ -6268,9 +7275,11 @@ mod tests {
         let mut store = volume_reopen(&root, population, "new_operation_reopen_fresh_reader");
         let operation = store.operation(&new_tx).unwrap().unwrap();
         assert!(operation.owned_real_inputs == vec![new_scope[0]]);
-        assert!(store
-            .blob_equals(&operation.bytes, &structural(2052, false).1)
-            .unwrap());
+        assert!(
+            store
+                .blob_equals(&operation.bytes, &structural(2052, false).1)
+                .unwrap()
+        );
         let before = store.work();
         let started = std::time::Instant::now();
         let (ids, next) = store.recovery_original_ids(None, 2).unwrap();

@@ -4,7 +4,10 @@ use crate::{
     genesis::{ApplicationGenesis, decode_hex},
     native::{DEFAULT_NATIVE_WAIT, NativeError, NativeProcess, VerifierPinWork},
 };
-use cec_core::Id;
+use cec_core::{
+    Id,
+    block_context::{BlockContext, ConsensusTime},
+};
 use cec_ledger::Ledger;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -65,6 +68,8 @@ impl ReplayError {
 #[serde(deny_unknown_fields)]
 pub struct BlockEvidence {
     pub height: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consensus_time: Option<ConsensusTime>,
     pub block_hash: Id,
     pub block_file_sha256: Id,
     pub commit_file_sha256: Id,
@@ -228,6 +233,12 @@ pub(crate) struct NativePrefix {
     results_hash_hex: String,
 }
 impl NativePrefix {
+    pub(crate) fn consensus_time(&self) -> ConsensusTime {
+        ConsensusTime {
+            seconds: self.time_seconds,
+            nanos: self.time_nanos,
+        }
+    }
     fn validate(&self, genesis: &ApplicationGenesis) -> Result<(), ReplayError> {
         if self.schema != "cec-native-prefix-v1"
             || self.height > i64::MAX as u64
@@ -484,7 +495,7 @@ pub(crate) fn replay_batch_controlled(
     end_height: u64,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
-    mut apply: impl FnMut(u64, Id, &[Vec<u8>]) -> Result<Id, ReplayError>,
+    mut apply: impl FnMut(BlockContext, Id, &[Vec<u8>]) -> Result<Id, ReplayError>,
 ) -> Result<CompletedBatch, ReplayError> {
     let mut work = ReplayWork::default();
     let result = (|| {
@@ -604,9 +615,25 @@ pub(crate) fn replay_batch_controlled(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             last_header_app_hash = id(&block.header_app_hash_hex)?;
-            let state_hash = apply(height, last_header_app_hash, &entries)?;
+            let consensus_time = if genesis.ledger().descriptor().swaps_enabled() {
+                if block.prefix.time_seconds < 0 {
+                    return Err(ReplayError::Evidence);
+                }
+                Some(ConsensusTime {
+                    seconds: block.prefix.time_seconds,
+                    nanos: block.prefix.time_nanos,
+                })
+            } else {
+                None
+            };
+            let context = BlockContext {
+                height,
+                time: consensus_time,
+            };
+            let state_hash = apply(context, last_header_app_hash, &entries)?;
             let item = BlockEvidence {
                 height,
+                consensus_time,
                 block_hash: id(&block.block_hash_hex)?,
                 block_file_sha256: id(&block.block_file_sha256)?,
                 commit_file_sha256: id(&block.commit_file_sha256)?,
@@ -670,13 +697,32 @@ impl VerifiedReplay {
         blocks_directory: &Path,
         end_height: u64,
     ) -> Result<Self, ReplayError> {
+        Self::replay_until(
+            genesis,
+            helper,
+            engine_genesis_file,
+            blocks_directory,
+            end_height,
+            Instant::now() + DEFAULT_NATIVE_WAIT,
+        )
+    }
+    /// Replay with one absolute observer deadline shared by every streamed
+    /// batch, executable inspection and owned-child wait. Callers can include
+    /// prior download/poll time without renewing the observer allowance.
+    pub fn replay_until(
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine_genesis_file: &Path,
+        blocks_directory: &Path,
+        end_height: u64,
+        deadline: Instant,
+    ) -> Result<Self, ReplayError> {
         if end_height == 0 || end_height > i64::MAX as u64 {
             return Err(ReplayError::Evidence);
         }
         let crypto = genesis.crypto();
         let before = crypto.verification_stats();
         let cancel = Arc::new(AtomicBool::new(false));
-        let deadline = Instant::now() + DEFAULT_NATIVE_WAIT;
         let mut ledger = genesis.ledger().clone();
         let mut blocks = Vec::new();
         let mut prefix: Option<NativePrefix> = None;
@@ -699,11 +745,11 @@ impl VerifiedReplay {
                 target,
                 cancel.clone(),
                 deadline,
-                |height, app_hash, entries| {
+                |context, app_hash, entries| {
                     if app_hash != ledger.state_hash() {
                         return Err(ReplayError::Evidence);
                     }
-                    let prepared = ledger.prepare(&crypto, height, entries)?;
+                    let prepared = ledger.prepare_with_context(&crypto, context, entries)?;
                     ledger.activate(&prepared)?;
                     Ok(ledger.state_hash())
                 },
@@ -738,6 +784,14 @@ impl VerifiedReplay {
     pub(crate) fn into_full_ledger(self) -> Ledger {
         self.ledger
     }
+    /// Timestamp from the independently signed native header. Legacy histories
+    /// retain their existing evaluator semantics and expose no swap time.
+    pub fn consensus_time(&self) -> Option<ConsensusTime> {
+        self.ledger
+            .descriptor()
+            .swaps_enabled()
+            .then(|| self.prefix.consensus_time())
+    }
     pub fn native_tip(&self) -> Id {
         self.native_tip
     }
@@ -755,6 +809,45 @@ impl VerifiedReplay {
     }
     pub(crate) fn prefix(&self) -> &NativePrefix {
         &self.prefix
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires exact retained public S2 genesis; no signer or helper launch"]
+    fn expired_replay_deadline_refuses_before_executable_inspection() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("CEC_S2_PUBLIC_FIXTURE_ROOT").expect("exact public fixture root"),
+        );
+        assert!(root.is_absolute());
+        let crypto = Arc::new(cec_crypto::NativeCrypto::checked_new().unwrap());
+        let read = |name: &str| {
+            let path = root.join(name);
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+            assert!(metadata.len() <= 64 * 1024 * 1024);
+            std::fs::read(path).unwrap()
+        };
+        let ledger = Ledger::initialize(
+            &crypto,
+            &read("descriptor.json"),
+            &read("genesis.json"),
+            &read("genesis.bin"),
+        )
+        .unwrap();
+        let genesis = ApplicationGenesis::from_verified_ledger_for_test(ledger, crypto);
+        let missing = root.join("deadline-test-no-such-helper");
+        assert!(!missing.exists());
+        let result =
+            VerifiedReplay::replay_until(&genesis, &missing, &missing, &missing, 1, Instant::now());
+        let Err(ReplayError::Observed { source, work }) = result else {
+            panic!("expired absolute replay deadline was renewed");
+        };
+        assert!(matches!(*source, ReplayError::Native(NativeError::Timeout)));
+        assert_eq!(work.verifier_pin_files, 0);
+        assert_eq!(work.native_files, 0);
     }
 }
 

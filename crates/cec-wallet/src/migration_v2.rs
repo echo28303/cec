@@ -1,6 +1,6 @@
 //! STAGED only. Exact v1 evidence is DATA until the genuine native observer
 //! bootstrap reaches its preserved floor. No replay/spendability token is made.
-use crate::{secret_store::EncryptedStore, validate_disk, Result, WalletDisk, WalletError};
+use crate::{Result, WalletDisk, WalletError, secret_store::EncryptedStore, validate_disk};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -31,6 +31,9 @@ impl LockedLegacySource {
         let disk: WalletDisk =
             serde_json::from_slice(&plaintext).map_err(|_| WalletError::Artifact)?;
         validate_disk(&disk)?;
+        // Rooted migration verifies frozen native locks against protected roots
+        // and reconstructs each private owned input before importing permanent
+        // reservations, exact outboxes and self-preparation records.
         let (anchor, ciphertext) = owner.migration_snapshot()?;
         Ok(Self {
             owner,

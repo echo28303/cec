@@ -4,7 +4,7 @@ use crate::{
     StoreError,
     codec::{self, MAX_RECORD_BYTES},
 };
-use cec_core::{Id, wire::Reader};
+use cec_core::{Id, block_context::ConsensusTime, wire::Reader};
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Event {
     Initialize(Vec<u8>),
@@ -22,6 +22,7 @@ pub(crate) enum Event {
     ResourceRefusal(Id),
     Stage {
         height: u64,
+        time: Option<ConsensusTime>,
         input_hash: Id,
         previous_hash: Id,
         state_hash: Id,
@@ -87,6 +88,7 @@ impl Event {
             }
             Self::Stage {
                 height,
+                time,
                 input_hash,
                 previous_hash,
                 state_hash,
@@ -96,8 +98,13 @@ impl Event {
                 engine_block_hash,
                 entries,
             } => {
-                b.push(6);
+                b.push(if time.is_some() { 13 } else { 6 });
                 b.extend(height.to_le_bytes());
+                if let Some(time) = time {
+                    time.validate()?;
+                    b.extend(time.seconds.to_le_bytes());
+                    b.extend(time.nanos.to_le_bytes());
+                }
                 b.extend(input_hash);
                 b.extend(previous_hash);
                 b.extend(state_hash);
@@ -135,7 +142,8 @@ impl Event {
         if r.u8()? != 1 {
             return Err(StoreError::Integrity);
         }
-        let e = match r.u8()? {
+        let tag = r.u8()?;
+        let e = match tag {
             0 => Self::Initialize(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             1 => Self::Reserve(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             2 => Self::Publish {
@@ -145,8 +153,19 @@ impl Event {
             3 => Self::Receipt(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             4 => Self::Signed(r.bytes(cec_core::certificate::Vote::SIZE)?.to_vec()),
             5 => Self::Delivered(r.u64()?),
-            6 => {
+            6 | 13 => {
                 let height = r.u64()?;
+                let time = if tag == 13 {
+                    Some(
+                        ConsensusTime {
+                            seconds: i64::from_le_bytes(r.fixed()?),
+                            nanos: r.u32()?,
+                        }
+                        .validate()?,
+                    )
+                } else {
+                    None
+                };
                 let input_hash = r.fixed()?;
                 let previous_hash = r.fixed()?;
                 let state_hash = r.fixed()?;
@@ -164,6 +183,7 @@ impl Event {
                 }
                 Self::Stage {
                     height,
+                    time,
                     input_hash,
                     previous_hash,
                     state_hash,
@@ -190,5 +210,58 @@ impl Event {
         };
         r.finish()?;
         Ok(e)
+    }
+}
+
+#[cfg(test)]
+mod consensus_time_tests {
+    use super::*;
+    fn stage(time: Option<ConsensusTime>) -> Event {
+        Event::Stage {
+            height: 7,
+            time,
+            input_hash: [1; 32],
+            previous_hash: [2; 32],
+            state_hash: [3; 32],
+            root: [4; 32],
+            history: [5; 32],
+            tree_size: 8,
+            engine_block_hash: [6; 32],
+            entries: vec![vec![7, 8, 9]],
+        }
+    }
+    #[test]
+    fn consensus_time_event_is_versioned_and_exact() {
+        let legacy = stage(None).encode().unwrap();
+        assert_eq!(legacy[0..2], [1, 6]);
+        let time = ConsensusTime {
+            seconds: 123,
+            nanos: 456,
+        };
+        let timed = stage(Some(time)).encode().unwrap();
+        assert_eq!(timed[0..2], [1, 13]);
+        assert_eq!(timed.len(), legacy.len() + 12);
+        assert_eq!(&timed[10..18], &123i64.to_le_bytes());
+        assert_eq!(&timed[18..22], &456u32.to_le_bytes());
+        assert!(Event::decode(&timed).unwrap() == stage(Some(time)));
+        assert!(Event::decode(&legacy).unwrap() == stage(None));
+        assert_ne!(
+            timed,
+            stage(Some(ConsensusTime { nanos: 457, ..time }))
+                .encode()
+                .unwrap()
+        );
+        let mut malformed = timed.clone();
+        malformed[18..22].copy_from_slice(&1_000_000_000u32.to_le_bytes());
+        assert!(Event::decode(&malformed).is_err());
+        assert!(
+            stage(Some(ConsensusTime {
+                seconds: -1,
+                nanos: 0
+            }))
+            .encode()
+            .is_err()
+        );
+        assert!(Event::decode(&timed[..timed.len() - 1]).is_err());
     }
 }

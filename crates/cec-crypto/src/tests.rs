@@ -860,6 +860,18 @@ fn native_genesis_payment_respend_and_negative_matrix() {
                 include_bytes!("tree_tests.rs").as_slice(),
             ),
             (
+                "crates/cec-crypto/src/tree_pages.rs",
+                include_bytes!("tree_pages.rs").as_slice(),
+            ),
+            (
+                "crates/cec-crypto/src/swap.rs",
+                include_bytes!("swap.rs").as_slice(),
+            ),
+            (
+                "crates/cec-crypto/src/swap_tests.rs",
+                include_bytes!("swap_tests.rs").as_slice(),
+            ),
+            (
                 "crates/cec-crypto/src/verification.rs",
                 include_bytes!("verification.rs").as_slice(),
             ),

@@ -5,7 +5,7 @@
 //! framing/record/cursor/audit cases below are finite. Parser loops contain no
 //! retries, sleeps or fuzz-duration extensions; budget is256 iterations.
 use super::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
 
 const CODEC_SEEDS: [(&str, u64); 4] = [
@@ -79,6 +79,14 @@ fn synthetic_metadata(state: &mut u64) -> Metadata {
         intent_count: 0,
         resolution_cursor: 0,
         public_scan_count: 0,
+        swap_scan_count: 0,
+        swap_credit_objects: 0,
+        swap_credit_heads: 0,
+        swap_count: 0,
+        native_control_count: 0,
+        native_control_objects: 0,
+        native_control_heads: 0,
+        native_control_counts: [0; 4],
         active_ordinary: 0,
         active_recovery: 0,
         admission: Admission {
@@ -248,7 +256,10 @@ fn cursor_floor_event_and_state_codecs_refuse_malformed_data_without_authority()
     ] {
         assert!(decode::<CursorData>(&serde_json::to_vec(&malformed).unwrap()).is_err());
     }
-    let overflow = format!("{{\"schema\":\"{DOMAIN}\",\"data\":{{\"height\":18446744073709551616,\"state_hash\":{}}}}}",serde_json::to_string(&[9u8;32].to_vec()).unwrap());
+    let overflow = format!(
+        "{{\"schema\":\"{DOMAIN}\",\"data\":{{\"height\":18446744073709551616,\"state_hash\":{}}}}}",
+        serde_json::to_string(&[9u8; 32].to_vec()).unwrap()
+    );
     assert!(decode::<CursorData>(overflow.as_bytes()).is_err());
     let duplicate =
         std::str::from_utf8(&raw)

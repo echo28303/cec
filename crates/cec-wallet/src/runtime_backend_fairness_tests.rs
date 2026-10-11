@@ -6,8 +6,8 @@ use super::*;
 #[path = "runtime_correctness_tests.rs"]
 pub(super) mod correctness_tests;
 use crate::{
-    Wallet, cli::Config, indexed_store::IndexedStore, migration_v2::LockedLegacySource,
-    wallet_store::WalletStore,
+    cli::Config, indexed_store::IndexedStore, migration_v2::LockedLegacySource,
+    wallet_store::WalletStore, Wallet,
 };
 use cec_abci::{
     incremental,
@@ -38,15 +38,67 @@ struct Fixture {
     config: Config,
     genesis: Arc<ApplicationGenesis>,
     address: String,
+    signers: Option<FixtureSigners>,
+}
+struct FixtureSigners {
+    native: Zeroizing<Vec<u8>>,
+    cec: Zeroizing<Vec<u8>>,
+    public: Vec<String>,
 }
 impl Fixture {
     fn fresh(root: &Path, plan: &Plan) -> Self {
         Self::fresh_with_prefix(root, plan, false)
     }
     fn fresh_with_prefix(root: &Path, plan: &Plan, advancing: bool) -> Self {
+        Self::fresh_parameters(root, plan, advancing, false)
+    }
+    fn fresh_swap(root: &Path, plan: &Plan) -> Self {
+        Self::fresh_parameters(root, plan, false, true)
+    }
+    fn fresh_swap_four_notes(root: &Path, plan: &Plan) -> Self {
+        Self::fresh_parameters_notes(root, plan, false, true, 4)
+    }
+    fn fresh_swap_fee_pair(root: &Path, plan: &Plan) -> Self {
+        Self::fresh_parameters_values(root, plan, false, true, 2, 50)
+    }
+    fn fresh_parameters(root: &Path, plan: &Plan, advancing: bool, swaps: bool) -> Self {
+        Self::fresh_parameters_notes(root, plan, advancing, swaps, 2)
+    }
+    fn fresh_parameters_notes(
+        root: &Path,
+        plan: &Plan,
+        advancing: bool,
+        swaps: bool,
+        notes: usize,
+    ) -> Self {
+        Self::fresh_parameters_values(root, plan, advancing, swaps, notes, 101)
+    }
+    fn fresh_parameters_values(
+        root: &Path,
+        plan: &Plan,
+        advancing: bool,
+        swaps: bool,
+        notes: usize,
+        note_value: u64,
+    ) -> Self {
+        check(matches!(note_value, 50 | 101), "T12_GENESIS_VALUE_BOUND");
+        check(matches!(notes, 2 | 4), "T12_GENESIS_NOTE_BOUND");
         check(root.is_absolute(), "T12_ABSOLUTE_ROOT");
         private_dir(root);
-        let (descriptor_bytes, native_public, native_seeds) = fresh_descriptor();
+        let (mut descriptor_bytes, native_public, native_seeds, cec_seeds) = fresh_descriptor();
+        if swaps {
+            let mut value: serde_json::Value = must(
+                serde_json::from_slice(&descriptor_bytes),
+                "SWAP_ACTOR_DESCRIPTOR_CODEC",
+            );
+            value["schema_version"] = serde_json::json!("cec-network-descriptor-v3");
+            value["swap_contract"] = serde_json::json!(cec_ledger::descriptor::SWAP_CONTRACT);
+            value["swap_fee_policy_id_hex"] = serde_json::json!(hex::encode([87u8; 32]));
+            descriptor_bytes = must(
+                cec_core::cj::encode(&value),
+                "SWAP_ACTOR_DESCRIPTOR_CANONICAL",
+            );
+        }
         let descriptor = must(
             cec_ledger::NetworkDescriptor::parse(&descriptor_bytes),
             "T12_DESCRIPTOR",
@@ -69,10 +121,9 @@ impl Fixture {
             cec_ledger::generate_genesis(
                 &crypto,
                 &descriptor,
-                &[
-                    cec_crypto::PaymentOutput::new(receiver, 101),
-                    cec_crypto::PaymentOutput::new(receiver, 101),
-                ],
+                &(0..notes)
+                    .map(|_| cec_crypto::PaymentOutput::new(receiver, note_value))
+                    .collect::<Vec<_>>(),
             ),
             "T12_GENUINE_GENESIS_BUILD",
         );
@@ -179,9 +230,9 @@ impl Fixture {
         ));
         check(
             genesis.ledger().height() == 0
-                && genesis.ledger().issued() == 202
+                && genesis.ledger().issued() == u128::from(note_value) * notes as u128
                 && genesis.ledger().burned() == 0
-                && genesis.ledger().tree_size() == 2
+                && genesis.ledger().tree_size() == notes as u64
                 && genesis.ledger().context().network == network
                 && genesis.ledger().context().profile == profile
                 && genesis.ledger().descriptor().recovery_v2_enabled()
@@ -201,6 +252,11 @@ impl Fixture {
             config,
             genesis,
             address,
+            signers: Some(FixtureSigners {
+                native: native_seeds,
+                cec: cec_seeds,
+                public: native_public,
+            }),
         }
     }
     fn context(&self) -> Context {
@@ -917,6 +973,217 @@ fn genuine_production_backend_discovery_queue_and_reopen_fairness() {
     plan.verify();
     discovery(&Fixture::fresh(&plan.fixture_root.join("discovery"), &plan));
     queue_and_rebase(&Fixture::fresh(&plan.fixture_root.join("queue"), &plan));
+    plan.verify();
+}
+#[test]
+#[ignore = "fresh genuine v3 genesis, native proofs, protected migration and real Unix actor; exact immutable plan required"]
+fn genuine_swap_actor_proves_exact_lock_and_restarts_original_wallet() {
+    let plan = Plan::load();
+    plan.verify();
+    let fixture = Fixture::fresh_swap(&plan.fixture_root.join("swap-actor-genuine"), &plan);
+    let mut backend = fixture.migrate();
+    // This fixture has no native daemon or network transport. Disable all
+    // background public-history requests before the real actor starts.
+    backend.meta.sync_after_ms = u64::MAX;
+    backend.meta.discovery_after_ms = u64::MAX;
+    backend.meta.control_after_ms = u64::MAX;
+    must(
+        backend.persist(None, false, false),
+        "SWAP_ACTOR_LOCAL_ONLY_SCHEDULE",
+    );
+    let local = [88u8; 16];
+    let id = backend
+        .id(&hex::encode(local))
+        .expect("SWAP_ACTOR_LOCAL_ID");
+    let terms = cec_crypto::swap::SwapPublicTerms {
+        context: cec_crypto::PaymentContext {
+            network_id: backend.view.context().network,
+            config_hash: backend.view.context().config,
+            profile_id: backend.view.context().profile,
+            fee: backend.view.network_descriptor().fee(),
+        },
+        genesis_hash: backend.view.genesis_hash(),
+        capability_version: 1,
+        nonce: [89; 32],
+        secret_hash: [90; 32],
+        expiry_unix_seconds: 2000,
+        activation_cutoff_unix_seconds: 1500,
+        minimum_remaining_seconds: 10,
+        fee_policy_id: [87; 32],
+        private_terms_commitment: [91; 32],
+    };
+    let command = TypedRuntimeCommand::SwapPrepare {
+        command_id: hex::encode(local),
+        terms_hex: hex::encode(must(terms.encode(), "SWAP_ACTOR_TERMS")),
+        claim_address: fixture.address.clone(),
+        refund_address: fixture.address.clone(),
+        amount: 100,
+    };
+    let socket_root = PathBuf::from(
+        std::env::var_os("CEC_SWAP_ACTOR_SOCKET_ROOT")
+            .expect("SWAP_ACTOR_SHORT_SOCKET_ROOT_REQUIRED"),
+    );
+    private_dir(&socket_root);
+    let socket = socket_root.join("w.sock");
+    let actor = must(
+        crate::runtime_actor::RuntimeActor::start(&socket, backend),
+        "SWAP_ACTOR_START",
+    );
+    let response = must(
+        crate::runtime_ipc::call(&socket, command.clone()),
+        "SWAP_ACTOR_PREPARE_IPC",
+    );
+    check(
+        response.status == ResponseStatus::Accepted,
+        "SWAP_ACTOR_ACCEPTED",
+    );
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let frozen = loop {
+        check(Instant::now() < deadline, "SWAP_ACTOR_PROOF_DEADLINE");
+        let response = must(
+            crate::runtime_ipc::call(
+                &socket,
+                TypedRuntimeCommand::SwapPrepared {
+                    command_id: hex::encode(local),
+                },
+            ),
+            "SWAP_ACTOR_QUERY",
+        );
+        if response.command_progress == Some(CommandProgress::SwapFrozen) {
+            break response;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let exact = must(
+        cec_api::decode(
+            frozen
+                .swap_lock_b64
+                .as_deref()
+                .expect("SWAP_ACTOR_EXACT_BYTES"),
+            cec_crypto::swap::SWAP_LOCK_BYTES,
+        ),
+        "SWAP_ACTOR_EXACT_CODEC",
+    );
+    let report = must(actor.shutdown(), "SWAP_ACTOR_STOP");
+    check(
+        report.result.is_ok() && report.stats.network_jobs_dispatched == 0,
+        "SWAP_ACTOR_ZERO_NETWORK_JOBS",
+    );
+    let mut backend = fixture.reopen();
+    let saved = backend
+        .wallet
+        .swap_outbox(id)
+        .expect("SWAP_ACTOR_SAVED")
+        .expect("SWAP_ACTOR_PRESENT");
+    check(
+        saved.bytes == exact && frozen.swap_lock_id_hex == Some(hex::encode(saved.lock_id)),
+        "SWAP_ACTOR_EXACT_REOPEN",
+    );
+    let checked = must(
+        backend
+            .wallet
+            .verified_swap_lock(&backend.crypto, &mut backend.view, &exact),
+        "SWAP_ACTOR_GENUINE_NATIVE_PROOFS",
+    );
+    let mut canonical_inputs = saved.inputs;
+    canonical_inputs.sort();
+    check(
+        checked.terms() == &terms && *checked.nullifiers() == canonical_inputs,
+        "SWAP_ACTOR_NATIVE_BINDING",
+    );
+    for nf in &saved.inputs {
+        check(
+            backend
+                .wallet
+                .store
+                .lock_data(nf)
+                .expect("SWAP_ACTOR_LOCK")
+                .is_some_and(|l| l.original == id && l.current_child.is_none()),
+            "SWAP_ACTOR_BOTH_ORIGINAL_LOCKS",
+        );
+    }
+    check(
+        backend
+            .wallet
+            .store
+            .intent_state(&id)
+            .expect("SWAP_ACTOR_ORDINARY_DOMAIN")
+            .is_none(),
+        "SWAP_ACTOR_SEPARATE_NATIVE_DOMAIN",
+    );
+    let counter = backend
+        .wallet
+        .store
+        .metadata()
+        .expect("SWAP_ACTOR_COUNTER")
+        .next_change;
+    backend.meta.sync_after_ms = u64::MAX;
+    backend.meta.discovery_after_ms = u64::MAX;
+    backend.meta.control_after_ms = u64::MAX;
+    must(
+        backend.persist(None, false, false),
+        "SWAP_ACTOR_REOPEN_LOCAL_SCHEDULE",
+    );
+    let actor = must(
+        crate::runtime_actor::RuntimeActor::start(&socket, backend),
+        "SWAP_ACTOR_RESTART",
+    );
+    check(
+        must(
+            crate::runtime_ipc::call(&socket, command.clone()),
+            "SWAP_ACTOR_RETRY",
+        )
+        .status
+            == ResponseStatus::Accepted,
+        "SWAP_ACTOR_EXACT_RETRY_ACCEPTED",
+    );
+    let mut changed = command;
+    if let TypedRuntimeCommand::SwapPrepare { amount, .. } = &mut changed {
+        *amount = 99;
+    }
+    check(
+        must(
+            crate::runtime_ipc::call(&socket, changed),
+            "SWAP_ACTOR_CONFLICT",
+        )
+        .status
+            == ResponseStatus::Refused,
+        "SWAP_ACTOR_CONFLICT_REFUSED",
+    );
+    let again = must(
+        crate::runtime_ipc::call(
+            &socket,
+            TypedRuntimeCommand::SwapPrepared {
+                command_id: hex::encode(local),
+            },
+        ),
+        "SWAP_ACTOR_RESTART_QUERY",
+    );
+    check(
+        again.swap_lock_b64 == frozen.swap_lock_b64,
+        "SWAP_ACTOR_IPC_EXACT_RESTART",
+    );
+    let report = must(actor.shutdown(), "SWAP_ACTOR_RESTART_STOP");
+    check(
+        report.result.is_ok() && report.stats.network_jobs_dispatched == 0,
+        "SWAP_ACTOR_RESTART_ZERO_NETWORK_JOBS",
+    );
+    let mut backend = fixture.reopen();
+    check(
+        backend
+            .wallet
+            .store
+            .metadata()
+            .expect("SWAP_ACTOR_FINAL_COUNTER")
+            .next_change
+            == counter,
+        "SWAP_ACTOR_NO_EXTRA_CHANGE_FEE",
+    );
+    must(
+        backend.wallet.store.audit(),
+        "SWAP_ACTOR_FINAL_DURABLE_AUDIT",
+    );
+    drop(backend);
     plan.verify();
 }
 
@@ -2631,15 +2898,17 @@ impl Plan {
         )
     }
 }
-fn fresh_descriptor() -> (Vec<u8>, Vec<String>, Zeroizing<Vec<u8>>) {
+fn fresh_descriptor() -> (Vec<u8>, Vec<String>, Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>) {
     use ed25519_dalek::SigningKey;
     let mut seed = Zeroizing::new([0u8; 32]);
     let mut native = Vec::with_capacity(4);
     let mut native_seeds = Zeroizing::new(Vec::with_capacity(128));
+    let mut cec_seeds = Zeroizing::new(Vec::with_capacity(128));
     let mut members = Vec::with_capacity(4);
     for _ in 0..4 {
         must(OsRng.try_fill_bytes(&mut seed[..]), "T12_FRESH_ENTROPY");
         let cec = SigningKey::from_bytes(&seed).verifying_key();
+        cec_seeds.extend_from_slice(&seed[..]);
         must(OsRng.try_fill_bytes(&mut seed[..]), "T12_FRESH_ENTROPY");
         let comet = SigningKey::from_bytes(&seed).verifying_key();
         native_seeds.extend_from_slice(&seed[..]);
@@ -2668,7 +2937,7 @@ fn fresh_descriptor() -> (Vec<u8>, Vec<String>, Zeroizing<Vec<u8>>) {
         ),
         "T12_DESCRIPTOR_CODEC",
     );
-    (bytes, native, native_seeds)
+    (bytes, native, native_seeds, cec_seeds)
 }
 struct OwnedWrapperChild {
     child: std::process::Child,
@@ -2768,3 +3037,6 @@ fn run_wrapper(
 
 #[path = "runtime_scan_replay_tests.rs"]
 mod scan_replay_tests;
+
+#[path = "runtime_swap_qualification_tests.rs"]
+mod swap_qualification_tests;

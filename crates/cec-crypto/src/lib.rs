@@ -2,6 +2,7 @@
 //! Wallet secrets are native objects and deliberately excluded from Debug and Serde.
 mod anchor_hint;
 mod timings;
+pub mod swap;
 pub mod tree_pages;
 mod verification;
 pub use anchor_hint::{unverified_anchor_hint, UnverifiedAnchorHint};

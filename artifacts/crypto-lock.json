@@ -1,6 +1,6 @@
 {
   "bundle_selector": "BundleVersion::ironwood_v3",
-  "cargo_lock_sha256": "850109f2950faafc6bb28d978412bad862aac27caf958d6a58f8b44f102f8f59",
+  "cargo_lock_sha256": "9ceaf0182f1eeaec3cdec96bae3594ff446d13f4815ade73ce118ca5714bf9c4",
   "circuit_version": "PostNu6_3",
   "compatibility_report_path": "cec-support/reports/P0-ironwood-crypto-orchard016-continuation-20261002.md",
   "compatibility_report_sha256": "31dc29777399a040e9d07e1f820b564bc45cfeec90a150556a22253e9580b9df",

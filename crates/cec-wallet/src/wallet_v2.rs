@@ -23,6 +23,9 @@ use orchard::{
 use zeroize::Zeroizing;
 
 const SELECTION_ROWS: usize = 128;
+#[path = "swap_runtime.rs"]
+mod swap_runtime;
+pub(crate) use swap_runtime::{SwapProofIntent, SwapProofResult};
 #[cfg(test)]
 #[derive(Clone, Copy, Default, serde::Serialize)]
 pub(crate) struct ScanFvkProbe {
@@ -177,6 +180,9 @@ struct ScanPayment {
 pub(crate) struct RuntimeReplayScan {
     completed: Option<cec_abci::incremental::CompletedReplay>,
     next: u64,
+    swap_next: u64,
+    swap_seal_transition: bool,
+    swap_fund_transition: bool,
     pending: Option<ScanPayment>,
     fvk: FullViewingKey,
     scan_owner: Id,
@@ -190,6 +196,12 @@ impl RuntimeReplayScan {
 pub(crate) struct WalletV2 {
     pub(crate) store: WalletStore,
     selection: std::collections::BTreeMap<Id, SelectionContinuation>,
+}
+impl RuntimeReplayScan {
+    pub(crate) fn native_transitions(&mut self, seal: bool, fund: bool) {
+        self.swap_seal_transition = seal;
+        self.swap_fund_transition = fund;
+    }
 }
 impl WalletV2 {
     /// Backend must already be opened/migrated through the original joint lease.
@@ -235,6 +247,43 @@ impl WalletV2 {
                 }
             }
             let mut scopes = Vec::with_capacity(disk.operations.len() + disk.receipts.len() + 1);
+            for escrow in &disk.escrows {
+                let hints = cec_crypto::swap::unverified_swap_anchor_hints(
+                    &escrow.bytes,
+                    &context,
+                    &completed.genesis_hash(),
+                )
+                .map_err(|_| WalletError::Artifact)?;
+                struct Roots(Vec<Id>);
+                impl RootMembership for Roots {
+                    fn contains_root(&self, id: &Id) -> bool {
+                        self.0.contains(id)
+                    }
+                }
+                let mut roots = Vec::with_capacity(2);
+                for root in hints {
+                    if completed.accepted_root(&root).map_err(history)? {
+                        roots.push(root);
+                    }
+                }
+                let lock = crypto
+                    .verify_swap_lock(
+                        &escrow.bytes,
+                        &context,
+                        &completed.genesis_hash(),
+                        &Roots(roots),
+                    )
+                    .map_err(|_| WalletError::Crypto)?;
+                if lock.lock_id() != &escrow.lock_id
+                    || escrow.inputs[0] == escrow.inputs[1]
+                    || escrow
+                        .inputs
+                        .iter()
+                        .any(|nf| !lock.nullifiers().contains(nf))
+                {
+                    return Err(WalletError::Artifact);
+                }
+            }
             for operation in &disk.operations {
                 let payment =
                     verify_completed_payment(crypto, &mut completed, &context, &operation.bytes)?;
@@ -427,6 +476,9 @@ impl WalletV2 {
             scan_owner,
             completed: Some(completed),
             next: resumed_scan_count,
+            swap_next: wallet.store.metadata()?.swap_scan_count,
+            swap_seal_transition: false,
+            swap_fund_transition: false,
             pending: None,
         };
         measure_wallet(trace, Stage::HistoryNoteDiscovery, || {
@@ -458,6 +510,21 @@ impl WalletV2 {
                     {
                         return Err(WalletError::Note);
                     }
+                }
+            }
+        }
+        for escrow in &disk.escrows {
+            for nf in &escrow.inputs {
+                let data = wallet.store.scan_note(nf)?.ok_or(WalletError::Note)?;
+                let note = reconstruct(&data, &scan.fvk)?;
+                if note.value().inner() == 0
+                    || note.nullifier(&scan.fvk).to_bytes() != *nf
+                    || completed
+                        .commitment(data.position.ok_or(WalletError::Note)?)
+                        .map_err(history)?
+                        != data.commitment
+                {
+                    return Err(WalletError::Note);
                 }
             }
         }
@@ -559,6 +626,32 @@ impl WalletV2 {
             c.selection = after;
             true
         });
+        Ok(())
+    }
+    pub(crate) fn native_control_commit(
+        &mut self,
+        identity: &crate::wallet_store::NativeControlIdentity,
+        phase: crate::wallet_store::NativeControlPhase,
+        changes: &[(Vec<u8>, Option<Zeroizing<Vec<u8>>>)],
+    ) -> Result<()> {
+        let public = self
+            .store
+            .joint_head()?
+            .public_record_hash()
+            .map_err(history)?;
+        self.store.native_control_commit(identity, phase, changes)?;
+        let after = self.store.joint_head()?.selection_hash().map_err(history)?;
+        self.store.check_joint_selection(after)?;
+        self.selection.clear();
+        if self
+            .store
+            .joint_head()?
+            .public_record_hash()
+            .map_err(history)?
+            != public
+        {
+            return Err(WalletError::JournalRollback);
+        }
         Ok(())
     }
     pub(crate) fn runtime_intent_unallocated(&mut self, id: Id) -> Result<bool> {
@@ -1724,6 +1817,9 @@ impl WalletV2 {
             scan_owner,
             completed: Some(completed),
             next,
+            swap_next: self.store.metadata()?.swap_scan_count,
+            swap_seal_transition: false,
+            swap_fund_transition: false,
             pending: None,
         })
     }
@@ -1909,7 +2005,110 @@ impl WalletV2 {
                 }
             }
         }
-        Ok(scan.next == completed.payment_count() && scan.pending.is_none())
+        while budget > 0
+            && scan.next == completed.payment_count()
+            && scan.pending.is_none()
+            && scan.swap_next < completed.swap_release_count()
+        {
+            let row = completed.swap_release(scan.swap_next).map_err(history)?;
+            let record = completed
+                .swap_record(&row.lock_id)
+                .map_err(history)?
+                .ok_or(WalletError::History)?;
+            let expected_status = match row.branch {
+                cec_crypto::swap::SwapBranch::Claim => cec_ledger::SwapStatus::Claimed,
+                cec_crypto::swap::SwapBranch::Refund => cec_ledger::SwapStatus::Refunded,
+            };
+            if record.status != expected_status
+                || record.lock_id != row.lock_id
+                || record.seal_id != row.seal_id
+                || record.lock != row.lock
+                || record.resolution_height != Some(row.height)
+                || record.resolution_index != Some(row.index)
+                || record.first_position != Some(row.first_position)
+            {
+                return Err(WalletError::History);
+            }
+            let hints = cec_crypto::swap::unverified_swap_anchor_hints(
+                &row.lock,
+                &context,
+                &completed.genesis_hash(),
+            )
+            .map_err(|_| WalletError::Artifact)?;
+            let mut roots = Vec::with_capacity(2);
+            for root in hints {
+                if completed.accepted_root(&root).map_err(history)? {
+                    roots.push(root);
+                }
+            }
+            struct Roots(Vec<Id>);
+            impl RootMembership for Roots {
+                fn contains_root(&self, id: &Id) -> bool {
+                    self.0.contains(id)
+                }
+            }
+            let lock = crypto
+                .verify_swap_lock(
+                    &row.lock,
+                    &context,
+                    &completed.genesis_hash(),
+                    &Roots(roots),
+                )
+                .map_err(|_| WalletError::Crypto)?;
+            if *lock.lock_id() != row.lock_id || row.height > completed.height() {
+                return Err(WalletError::History);
+            }
+            let mut notes = Vec::with_capacity(4);
+            let mut spent = Vec::with_capacity(6);
+            for scope in [Scope::External, Scope::Internal] {
+                for received in lock.trial_decrypt(row.branch, &fvk.to_ivk(scope)) {
+                    let data = received_data(
+                        row.lock_id,
+                        &lock.commitments(row.branch),
+                        received,
+                        fvk,
+                        scope,
+                        Some(row.first_position),
+                    )?;
+                    let position = data.position.ok_or(WalletError::Note)?;
+                    if completed.commitment(position).map_err(history)? != data.commitment
+                        || completed
+                            .witness(position)
+                            .map_err(history)?
+                            .root(ExtractedNoteCommitment::from(
+                                reconstruct(&data, fvk)?.commitment(),
+                            ))
+                            .to_bytes()
+                            != completed.root()
+                    {
+                        return Err(WalletError::Note);
+                    }
+                    if completed.spend(&data.nullifier).map_err(history)?.is_some() {
+                        spent.push(data.nullifier);
+                    }
+                    if notes
+                        .iter()
+                        .any(|n: &NoteData| n.nullifier == data.nullifier)
+                    {
+                        return Err(WalletError::Note);
+                    }
+                    notes.push(data);
+                }
+            }
+            for nf in lock.nullifiers() {
+                if completed.spend(nf).map_err(history)?.is_none() {
+                    return Err(WalletError::History);
+                }
+                spent.push(*nf);
+            }
+            scan.swap_next = scan.swap_next.checked_add(1).ok_or(WalletError::Limit)?;
+            self.store
+                .stage_swap_scan_chunk(&notes, &spent, scan.swap_next)?;
+            budget -= 1;
+        }
+        Ok(scan.next == completed.payment_count()
+            && scan.pending.is_none()
+            && scan.swap_next == completed.swap_release_count())
     }
     /// At most two real inputs and one live child. The completed native view
     /// supplies winners, inclusion and root authority; private rows are checked
@@ -2028,8 +2227,16 @@ impl WalletV2 {
         pages: &std::path::Path,
     ) -> Result<VerifiedIncremental> {
         let completed = scan.completed.take().ok_or(WalletError::Artifact)?;
-        if scan.next != completed.payment_count() {
+        if scan.next != completed.payment_count()
+            || scan.swap_next != completed.swap_release_count()
+        {
             return Err(WalletError::NotSynchronized);
+        }
+        if scan.swap_seal_transition {
+            crate::swap_fault::point("wallet-seal-scan-before")?;
+        }
+        if scan.swap_fund_transition {
+            crate::swap_fault::point("wallet-fund-scan-before")?;
         }
         if let Err(error) = self.store.select_completed_scan(completed) {
             // Only an unchanged authenticated selected head permits discarding
@@ -2039,6 +2246,12 @@ impl WalletV2 {
                 .map_err(|_| WalletError::JournalRollback)?;
             self.selection.clear();
             return Err(error);
+        }
+        if scan.swap_seal_transition {
+            crate::swap_fault::point("wallet-seal-scan-after")?;
+        }
+        if scan.swap_fund_transition {
+            crate::swap_fault::point("wallet-fund-scan-after")?;
         }
         VerifiedIncremental::restore(genesis, self.store.joint_head()?, pages).map_err(history)
     }

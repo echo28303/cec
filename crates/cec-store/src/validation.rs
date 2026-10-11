@@ -104,8 +104,20 @@ impl Validated {
                 v.reserve = Some(receipt.reserve);
             }
             Event::Stage {
-                height, entries, ..
-            } => v.prepared = Some(ledger.prepare(crypto, *height, entries)?),
+                height,
+                time,
+                entries,
+                ..
+            } => {
+                v.prepared = Some(ledger.prepare_with_context(
+                    crypto,
+                    cec_core::block_context::BlockContext {
+                        height: *height,
+                        time: *time,
+                    },
+                    entries,
+                )?)
+            }
             _ => return Err(StoreError::Integrity),
         }
         Ok(v)

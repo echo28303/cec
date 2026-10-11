@@ -1,11 +1,13 @@
 //! Canonical CEC encoding and deterministic protocol transitions.
 
+pub mod block_context;
 pub mod certificate;
 mod certificate_cache;
 pub mod cj;
 pub mod protocol;
 pub mod recovery;
 pub mod recovery_v2;
+pub mod swap;
 pub mod wire;
 
 pub type Id = [u8; 32];

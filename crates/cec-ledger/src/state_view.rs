@@ -2,11 +2,11 @@
 //! metadata and decoded seals are DATA; only genuine native/certificate checks
 //! produce monetary effects. Every lookup is against the same prior snapshot.
 use crate::{
-    ensure_capacity, hash, Context, Id, Ledger, LedgerError, Mode, NativeCrypto, NetworkDescriptor,
-    PaymentContext, Reader, Receipt, Result, SealRecord, VerifiedPayment,
+    Context, Id, Ledger, LedgerError, Mode, NativeCrypto, NetworkDescriptor, PaymentContext,
+    Reader, Receipt, Result, SealRecord, VerifiedPayment, ensure_capacity, hash,
 };
-use cec_core::recovery_v2::{Candidate, Control, Disposition, Resolve, ENTRY_PREFIX};
-use cec_crypto::{unverified_anchor_hint, PaymentKind, RootMembership};
+use cec_core::recovery_v2::{Candidate, Control, Disposition, ENTRY_PREFIX, Resolve};
+use cec_crypto::{PaymentKind, RootMembership, unverified_anchor_hint};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,6 +56,18 @@ pub struct StateSummary {
 /// Absence is authenticated by the selected complete index. Missing/corrupt
 /// pages return errors; implementations must never turn them into absent rows.
 pub trait StateView {
+    fn genesis_hash(&self) -> Id {
+        [0; 32]
+    }
+    fn block_context(&self) -> crate::BlockContext {
+        crate::BlockContext::legacy(self.summary().height)
+    }
+    fn swap(&mut self, _id: &Id) -> Result<Option<crate::SwapRecord>> {
+        Err(LedgerError::PublicStateCorrupt)
+    }
+    fn visit_swaps(&mut self, _v: &mut dyn FnMut(crate::SwapRecord) -> Result<()>) -> Result<()> {
+        Err(LedgerError::PublicStateCorrupt)
+    }
     fn summary(&self) -> StateSummary;
     fn spend(&mut self, nf: &Id) -> Result<Option<Id>>;
     fn applied(&mut self, id: &Id) -> Result<Option<(u64, u32)>>;
@@ -69,12 +81,27 @@ pub trait StateView {
     fn visit_sealed(&mut self, visit: &mut dyn FnMut(Id, Id) -> Result<()>) -> Result<()>;
     fn visit_seals(&mut self, visit: &mut dyn FnMut(SealData) -> Result<()>) -> Result<()>;
     fn visit_controls(&mut self, visit: &mut dyn FnMut(Id, (u64, u32)) -> Result<()>)
-        -> Result<()>;
+    -> Result<()>;
 }
 pub(crate) struct MemoryView<'a> {
     pub ledger: &'a Ledger,
 }
 impl StateView for MemoryView<'_> {
+    fn genesis_hash(&self) -> Id {
+        self.ledger.genesis_hash()
+    }
+    fn block_context(&self) -> crate::BlockContext {
+        self.ledger.block_context()
+    }
+    fn swap(&mut self, id: &Id) -> Result<Option<crate::SwapRecord>> {
+        Ok(self.ledger.swap_record(id).cloned())
+    }
+    fn visit_swaps(&mut self, v: &mut dyn FnMut(crate::SwapRecord) -> Result<()>) -> Result<()> {
+        for r in self.ledger.swap_records().values() {
+            v(r.clone())?;
+        }
+        Ok(())
+    }
     fn summary(&self) -> StateSummary {
         let l = self.ledger;
         StateSummary {
@@ -151,6 +178,9 @@ pub struct CheckedEntry {
     pub(crate) payments: Vec<VerifiedPayment>,
     pub(crate) control: Option<Control>,
     pub(crate) seal_payment: Option<VerifiedPayment>,
+    pub(crate) swap_control: Option<cec_core::swap::Control>,
+    pub(crate) swap_verified: Option<cec_crypto::swap::VerifiedSwapLock>,
+    pub(crate) swap_work_id: Option<Id>,
 }
 impl CheckedEntry {
     pub fn entry_id(&self) -> Id {
@@ -163,6 +193,9 @@ impl CheckedEntry {
         self.control.as_ref()
     }
     pub fn seal_id(&self) -> Option<Id> {
+        if self.swap_control.is_some() {
+            return self.swap_work_id;
+        }
         self.control.as_ref().map(|c| match c {
             Control::Seal(_) => self.id,
             Control::Resolve(r) => r.seal_id,
@@ -171,8 +204,10 @@ impl CheckedEntry {
 }
 #[derive(Default)]
 pub struct Overlay {
+    pub(crate) swaps: BTreeMap<Id, crate::SwapRecord>,
     pub(crate) commitments: Vec<Id>,
     pub(crate) payments: Vec<VerifiedPayment>,
+    pub(crate) payment_positions: Vec<u64>,
     pub(crate) seal_verified: BTreeMap<Id, VerifiedPayment>,
     pub(crate) spends: BTreeMap<Id, Id>,
     pub(crate) applied: BTreeMap<Id, (u64, u32)>,
@@ -184,6 +219,7 @@ pub struct Overlay {
     pub(crate) burned: u128,
 }
 pub struct Evaluation {
+    pub(crate) block_context: crate::BlockContext,
     pub(crate) height: u64,
     pub(crate) input_hash: Id,
     pub(crate) history: Id,
@@ -192,9 +228,10 @@ pub struct Evaluation {
 /// This is the common executable evaluator. Memory and paged backends differ
 /// only in lookup/materialization; neither implements another payment predicate.
 pub struct Evaluator<'a, V: StateView> {
-    view: &'a mut V,
-    descriptor: &'a NetworkDescriptor,
+    pub(crate) view: &'a mut V,
+    pub(crate) descriptor: &'a NetworkDescriptor,
     context: Context,
+    pub(crate) block_context: crate::BlockContext,
 }
 impl<'a, V: StateView> Evaluator<'a, V> {
     pub fn new(view: &'a mut V, descriptor: &'a NetworkDescriptor, context: Context) -> Self {
@@ -202,7 +239,12 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             view,
             descriptor,
             context,
+            block_context: crate::BlockContext::legacy(0),
         }
+    }
+    pub fn with_block_context(mut self, block: crate::BlockContext) -> Self {
+        self.block_context = block;
+        self
     }
     pub fn payment_context(&self) -> PaymentContext {
         PaymentContext {
@@ -256,7 +298,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         let present = self.view.accepted_root(&root)?;
         Ok(crypto.verify_payment(raw, &context, &PreloadedRoot { root, present })?)
     }
-    fn unspent(&mut self, payment: &VerifiedPayment) -> Result<bool> {
+    pub(crate) fn unspent(&mut self, payment: &VerifiedPayment) -> Result<bool> {
         if self.view.applied(payment.tx_id())?.is_some() {
             return Ok(false);
         }
@@ -376,6 +418,20 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         crypto: &NativeCrypto,
         raw: &[u8],
     ) -> Result<CheckedEntry> {
+        let mut outer = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
+        let body = outer.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
+        outer.finish()?;
+        if body.starts_with(cec_core::swap::ENTRY_PREFIX) {
+            let control = cec_core::swap::Control::decode_entry(
+                raw,
+                &self.context,
+                self.descriptor.roster(),
+                self.descriptor.limits().max_transaction_bytes,
+                self.descriptor.limits().max_checkpoint_bytes,
+                cec_crypto::swap::SWAP_LOCK_BYTES,
+            )?;
+            return self.validate_swap(crypto, control);
+        }
         let Some(control) = self.control(raw)? else {
             let p = self.validate_payment(crypto, raw)?;
             return Ok(CheckedEntry {
@@ -383,6 +439,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 payments: vec![p],
                 control: None,
                 seal_payment: None,
+                swap_control: None,
+                swap_verified: None,
+                swap_work_id: None,
             });
         };
         let (id, payments, seal_payment) = match &control {
@@ -431,6 +490,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             payments,
             control: Some(control),
             seal_payment,
+            swap_control: None,
+            swap_verified: None,
+            swap_work_id: None,
         })
     }
     pub(crate) fn fold(
@@ -440,6 +502,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         height: u64,
         index: u32,
     ) -> Result<()> {
+        self.fold_swap(next, checked, height, index)?;
         let Some(control) = checked.control() else {
             return Ok(());
         };
@@ -512,6 +575,19 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         if base.height.checked_add(1) != Some(height) {
             return Err(LedgerError::Height);
         }
+        if self.descriptor.swaps_enabled() {
+            if self.block_context.height != height {
+                return Err(LedgerError::Height);
+            }
+            let time = self
+                .block_context
+                .time
+                .ok_or(cec_core::Error::InvalidState)?
+                .validate()?;
+            if self.view.block_context().time.is_some_and(|old| time < old) {
+                return Err(LedgerError::Height);
+            }
+        }
         let limits = self.descriptor.limits();
         if entries.len() > limits.max_checkpoint_transactions {
             return Err(cec_core::Error::LimitExceeded.into());
@@ -568,6 +644,14 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         input.update(b"CEC-PREPARED-v0\0");
         input.update(height.to_le_bytes());
         input.update(base.state_hash);
+        if self.descriptor.swaps_enabled() {
+            input.update(
+                self.block_context
+                    .time
+                    .ok_or(cec_core::Error::InvalidState)?
+                    .encode()?,
+            );
+        }
         input.update((entries.len() as u32).to_le_bytes());
         for (i, entry) in entries.iter().enumerate() {
             input.update((entry.len() as u32).to_le_bytes());
@@ -583,6 +667,19 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 return Err(LedgerError::Spent);
             }
             self.fold(&mut effects, &checked, height, i as u32)?;
+            if let Some(cec_core::swap::Control::Fund { resolution }) = &checked.swap_control {
+                if resolution.disposition == Disposition::RecoverySelected {
+                    let record = effects
+                        .swaps
+                        .get(&resolution.seal_id)
+                        .ok_or(cec_core::Error::InvalidState)?;
+                    for nf in record.scope {
+                        if !nfs.insert(nf) {
+                            return Err(LedgerError::Spent);
+                        }
+                    }
+                }
+            }
             for p in checked.payments() {
                 if !monetary.insert(*p.tx_id()) {
                     return Err(LedgerError::Spent);
@@ -592,6 +689,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                         return Err(LedgerError::Spent);
                     }
                 }
+                effects
+                    .payment_positions
+                    .push(base.tree_size + effects.commitments.len() as u64);
                 effects.commitments.extend_from_slice(p.commitments());
                 effects.payments.push(p.clone());
             }
@@ -601,7 +701,32 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 return Err(LedgerError::Spent);
             }
         }
-        ensure_capacity(base.tree_size, effects.payments.len())?;
+        if self.descriptor.swaps_enabled() {
+            let mut reserved = 0u64;
+            self.view.visit_swaps(&mut |old| {
+                if !effects.swaps.contains_key(&old.seal_id) {
+                    reserved = reserved
+                        .checked_add(old.reserved_leaves())
+                        .ok_or(LedgerError::Arithmetic)?;
+                }
+                Ok(())
+            })?;
+            for record in effects.swaps.values() {
+                reserved = reserved
+                    .checked_add(record.reserved_leaves())
+                    .ok_or(LedgerError::Arithmetic)?;
+            }
+            let size = base
+                .tree_size
+                .checked_add(effects.commitments.len() as u64)
+                .and_then(|s| s.checked_add(reserved))
+                .ok_or(LedgerError::Arithmetic)?;
+            if size > cec_crypto::TREE_CAPACITY {
+                return Err(LedgerError::Capacity);
+            }
+        } else {
+            ensure_capacity(base.tree_size, effects.payments.len())?;
+        }
         for (i, p) in effects.payments.iter().enumerate() {
             if self.descriptor.recovery_v2_enabled() && p.kind() == PaymentKind::Ordinary {
                 effects.ordinary_outcomes = effects
@@ -632,15 +757,42 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .iter()
                 .any(|p| p.kind() == PaymentKind::Recovery)
             {
+                let mut reserved = 0u64;
+                if self.descriptor.swaps_enabled() {
+                    self.view.visit_swaps(&mut |old| {
+                        if !effects.swaps.contains_key(&old.seal_id) {
+                            reserved = reserved
+                                .checked_add(old.reserved_leaves())
+                                .ok_or(LedgerError::Arithmetic)?;
+                        }
+                        Ok(())
+                    })?;
+                    for r in effects.swaps.values() {
+                        reserved = reserved
+                            .checked_add(r.reserved_leaves())
+                            .ok_or(LedgerError::Arithmetic)?;
+                    }
+                }
                 crate::recovery_v2::ensure_headroom(
-                    base.tree_size + effects.commitments.len() as u64,
+                    base.tree_size
+                        .checked_add(effects.commitments.len() as u64)
+                        .and_then(|n| n.checked_add(reserved))
+                        .ok_or(LedgerError::Arithmetic)?,
                     effects.ordinary_outcomes,
                     limit,
                 )?;
             }
         }
+        if effects.burned > base.issued {
+            return Err(LedgerError::Arithmetic);
+        }
         let history = hash("HISTORY", &[&base.history, &height.to_le_bytes(), &ids])?;
         Ok(Evaluation {
+            block_context: if self.descriptor.swaps_enabled() {
+                self.block_context
+            } else {
+                crate::BlockContext::legacy(height)
+            },
             height,
             input_hash: input.finalize().into(),
             history,

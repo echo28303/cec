@@ -1829,6 +1829,8 @@ def initialize(args) -> dict:
                 "crypto_lock": str(run / "profile/crypto-lock.json"), "verification_key": str(run / "profile/verification-key.bin"),
                 "cargo_lock": str(run / "profile/Cargo.lock"), "history_cache": str(run / "public-history" / name),
                 "proof_threads": plan["local"]["proof_workers"]}
+            if plan.get("swap_contract"):
+                config["swap_clock_uncertainty_seconds"] = 1
             write_new(run / "wallet-configs" / (name + ".json"), encoded(config))
         public_files = ["RUN-SENTINEL.json", "network-descriptor.json", "genesis-public.json", "genesis-bundles.bin", "generated-public.json",
                         "key-possession.json", "app-state.json", "engine-genesis.json", "network-input.schema.json", "capacity-report.json",

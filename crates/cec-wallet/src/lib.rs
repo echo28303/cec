@@ -11,21 +11,27 @@ pub mod note_shapes;
 mod runtime_actor;
 mod runtime_backend;
 #[cfg(test)]
-mod runtime_child_persistence_tests;
-#[cfg(test)]
 mod runtime_child_offline_tests;
 #[cfg(test)]
-mod runtime_competing_tip_tests;
+mod runtime_child_persistence_tests;
 pub mod runtime_client;
+#[cfg(test)]
+mod runtime_competing_tip_tests;
 #[cfg(test)]
 mod runtime_contract;
 pub mod runtime_daemon;
 mod runtime_history;
 #[cfg(test)]
 mod runtime_integration_tests;
+pub mod runtime_ipc;
 #[cfg(test)]
 mod runtime_privacy_tests;
-pub mod runtime_ipc;
+pub mod swap;
+mod swap_cli;
+pub mod swap_consumer;
+pub mod swap_actor_client;
+pub mod swap_native;
+mod swap_fault;
 mod timings;
 mod wallet_store;
 mod wallet_v2;
@@ -34,16 +40,16 @@ mod secret_store;
 
 use cec_abci::observer::VerifiedReplay;
 pub use cec_core::recovery::OperationStatus;
-use cec_core::{certificate::Receipt, Id};
+use cec_core::{Id, certificate::Receipt};
 use cec_crypto::{
-    NativeCrypto, PaymentKind, PaymentOutput, ReceivedNote, SpendInput, VerifiedPayment,
-    HEADER_BYTES, PAYMENT_BYTES,
+    HEADER_BYTES, NativeCrypto, PAYMENT_BYTES, PaymentKind, PaymentOutput, ReceivedNote,
+    SpendInput, VerifiedPayment,
 };
 use cec_ledger::{Ledger, Mode};
 use orchard::{
+    Address, Note,
     keys::{FullViewingKey, Scope, SpendingKey},
     note::ExtractedNoteCommitment,
-    Address, Note,
 };
 use rand_core::{OsRng, RngCore};
 use secret_store::EncryptedStore;
@@ -255,6 +261,12 @@ struct WalletDisk {
     observed: Option<Observed>,
     operations: Vec<Operation>,
     receipts: Vec<CachedReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    escrows: Vec<swap::EscrowOutbox>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    escrow_preparations: Vec<swap::SelfPreparationOutbox>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    swap_restore_uncertain: bool,
 }
 impl Drop for WalletDisk {
     fn drop(&mut self) {
@@ -298,6 +310,8 @@ pub struct Wallet {
     /// Public candidate scopes from genuine verification, rebuilt on reopen.
     operation_nullifiers: BTreeMap<Id, [Id; 2]>,
     uncertain: bool,
+    replay_tip: Option<cec_abci::observer::BlockEvidence>,
+    replay_parent_hash: Option<Id>,
 }
 
 impl Wallet {
@@ -325,6 +339,9 @@ impl Wallet {
             observed: None,
             operations: Vec::new(),
             receipts: Vec::new(),
+            escrows: Vec::new(),
+            escrow_preparations: Vec::new(),
+            swap_restore_uncertain: false,
         };
         let raw = encode(&disk)?;
         let store = EncryptedStore::create(wallet_dir, keyring_dir, &raw)?;
@@ -335,6 +352,8 @@ impl Wallet {
             notes: BTreeMap::new(),
             operation_nullifiers: BTreeMap::new(),
             uncertain: false,
+            replay_tip: None,
+            replay_parent_hash: None,
         })
     }
 
@@ -380,6 +399,9 @@ impl Wallet {
             observed: None,
             operations: Vec::new(),
             receipts: Vec::new(),
+            escrows: Vec::new(),
+            escrow_preparations: Vec::new(),
+            swap_restore_uncertain: false,
         };
         let store = EncryptedStore::create(wallet_dir, new_keyring_dir, &encode(&disk)?)?;
         Ok(Self {
@@ -389,6 +411,8 @@ impl Wallet {
             notes: BTreeMap::new(),
             operation_nullifiers: BTreeMap::new(),
             uncertain: false,
+            replay_tip: None,
+            replay_parent_hash: None,
         })
     }
 
@@ -404,6 +428,8 @@ impl Wallet {
             notes: BTreeMap::new(),
             operation_nullifiers: BTreeMap::new(),
             uncertain: false,
+            replay_tip: None,
+            replay_parent_hash: None,
         }
     }
 
@@ -456,7 +482,16 @@ impl Wallet {
     /// Only the native signed-block observer can construct this history token.
     pub fn scan(&mut self, crypto: &NativeCrypto, history: &VerifiedReplay) -> Result<()> {
         self.check_replay_prefix(history)?;
-        self.scan_verified(crypto, history.ledger())
+        self.scan_verified(crypto, history.ledger())?;
+        self.replay_tip = history.blocks().last().cloned();
+        self.replay_parent_hash = history
+            .blocks()
+            .iter()
+            .rev()
+            .nth(1)
+            .map(|b| b.block_hash)
+            .or_else(|| (history.ledger().height() == 1).then_some([0; 32]));
+        Ok(())
     }
 
     fn scan_verified(&mut self, crypto: &NativeCrypto, ledger: &Ledger) -> Result<()> {
@@ -510,6 +545,42 @@ impl Wallet {
         for committed in ledger.committed_payments() {
             let p = committed.payment();
             collect_payment(&mut notes, &fvk, p, Some(committed.first_position()))?;
+        }
+        for released in ledger.committed_swap_releases() {
+            let lock = crypto
+                .verify_swap_lock(
+                    &released.lock,
+                    &ledger.payment_context(),
+                    &ledger.genesis_hash(),
+                    ledger.accepted_roots(),
+                )
+                .map_err(|_| WalletError::Crypto)?;
+            if *lock.lock_id() != released.lock_id || *lock.nullifiers() != released.scope {
+                return Err(WalletError::History);
+            }
+            let branch = if released.status == cec_ledger::SwapStatus::Claimed {
+                cec_crypto::swap::SwapBranch::Claim
+            } else {
+                cec_crypto::swap::SwapBranch::Refund
+            };
+            let commitments = lock.commitments(branch);
+            let position = released.first_position.ok_or(WalletError::History)?;
+            collect_notes(
+                &mut notes,
+                &fvk,
+                released.lock_id,
+                &commitments,
+                lock.trial_decrypt(branch, &external_ivk),
+                Some(position),
+            )?;
+            collect_notes(
+                &mut notes,
+                &fvk,
+                released.lock_id,
+                &commitments,
+                lock.trial_decrypt(branch, &internal_ivk),
+                Some(position),
+            )?;
         }
         for cached in &next.receipts {
             let p = verify_receipt_native(crypto, ledger, &cached.bytes)?;
@@ -659,6 +730,25 @@ impl Wallet {
             if operation_locks_inputs(operation.state, ledger.descriptor().recovery_enabled()) {
                 locks.extend(operation.inputs.iter().copied());
             }
+        }
+        for escrow in &next.escrows {
+            let verified = crypto
+                .verify_swap_lock(
+                    &escrow.bytes,
+                    &ledger.payment_context(),
+                    &ledger.genesis_hash(),
+                    ledger.accepted_roots(),
+                )
+                .map_err(|_| WalletError::Artifact)?;
+            if *verified.lock_id() != escrow.lock_id
+                || escrow
+                    .inputs
+                    .iter()
+                    .any(|nf| !verified.nullifiers().contains(nf))
+            {
+                return Err(WalletError::Artifact);
+            }
+            locks.extend(escrow.inputs);
         }
         let witness_started = bench_events::start("wallet_scan_witness_reconstruction");
         for note in notes.values_mut() {
@@ -929,7 +1019,7 @@ impl Wallet {
         crypto: &NativeCrypto,
         request: &PaymentRequest,
     ) -> Result<Submission> {
-        self.prepare_payment_inner(crypto, request, None, None)
+        self.prepare_payment_inner(crypto, request, None, None, None)
     }
 
     /// The same durable production operation with optional public stage clocks.
@@ -940,7 +1030,7 @@ impl Wallet {
         request: &PaymentRequest,
         timings: &mut WalletTimings,
     ) -> Result<Submission> {
-        self.prepare_payment_inner(crypto, request, Some(timings), None)
+        self.prepare_payment_inner(crypto, request, Some(timings), None, None)
     }
 
     /// The same durable preparation with only native proof construction in a
@@ -953,7 +1043,7 @@ impl Wallet {
         timings: &mut WalletTimings,
         proof_pool: &rayon::ThreadPool,
     ) -> Result<Submission> {
-        self.prepare_payment_inner(crypto, request, Some(timings), Some(proof_pool))
+        self.prepare_payment_inner(crypto, request, Some(timings), Some(proof_pool), None)
     }
 
     fn prepare_payment_inner(
@@ -962,6 +1052,7 @@ impl Wallet {
         request: &PaymentRequest,
         mut timings: Option<&mut WalletTimings>,
         proof_pool: Option<&rayon::ThreadPool>,
+        escrow_preparation: Option<(Id, Id)>,
     ) -> Result<Submission> {
         if let Some(timings) = timings.as_deref_mut() {
             timings.begin();
@@ -1061,6 +1152,13 @@ impl Wallet {
             recovery_of: None,
             invalidated: None,
         });
+        if let Some((intent, request_digest)) = escrow_preparation {
+            next.escrow_preparations.push(swap::SelfPreparationOutbox {
+                intent,
+                request_digest,
+                transaction: tx,
+            });
+        }
         timings::wallet_mark(&mut timings, WalletStage::JournalSyncStarted);
         self.persist(next)?;
         timings::wallet_mark(&mut timings, WalletStage::JournalSyncComplete);
@@ -1841,6 +1939,27 @@ fn validate_disk(disk: &WalletDisk) -> Result<()> {
         })
     {
         return Err(WalletError::Artifact);
+    }
+    if disk.escrows.len() > MAX_OPERATIONS || disk.escrow_preparations.len() > MAX_OPERATIONS {
+        return Err(WalletError::Limit);
+    }
+    let mut escrow_intents = BTreeSet::new();
+    let mut escrow_inputs = BTreeSet::new();
+    for escrow in &disk.escrows {
+        if escrow.bytes.len() != cec_crypto::swap::SWAP_LOCK_BYTES
+            || !escrow_intents.insert(escrow.intent)
+            || escrow.inputs[0] == escrow.inputs[1]
+            || escrow.inputs.iter().any(|nf| !escrow_inputs.insert(*nf))
+        {
+            return Err(WalletError::Artifact);
+        }
+    }
+    for prep in &disk.escrow_preparations {
+        if !escrow_intents.insert(prep.intent)
+            || !disk.operations.iter().any(|op| op.tx == prep.transaction)
+        {
+            return Err(WalletError::Artifact);
+        }
     }
     let mut ids = BTreeSet::new();
     let mut operations = BTreeMap::new();

@@ -2,7 +2,7 @@
 use super::*;
 use cec_core::{
     protocol::reserve_budget,
-    recovery_v2::{Candidate, Control, Disposition, Report, Resolve, ENTRY_PREFIX},
+    recovery_v2::{Candidate, Control, Disposition, ENTRY_PREFIX, Report, Resolve},
 };
 use cec_crypto::PaymentKind;
 
@@ -63,8 +63,25 @@ pub struct ValidatedEntry {
     payments: Vec<VerifiedPayment>,
     control: Option<Control>,
     seal_payment: Option<VerifiedPayment>,
+    swap_control: Option<cec_core::swap::Control>,
+    swap_verified: Option<cec_crypto::swap::VerifiedSwapLock>,
+    swap_work_id: Option<Id>,
 }
 impl ValidatedEntry {
+    pub(crate) fn from_checked(c: state_view::CheckedEntry) -> Self {
+        Self {
+            entry_id: c.id,
+            payments: c.payments,
+            control: c.control,
+            seal_payment: c.seal_payment,
+            swap_control: c.swap_control,
+            swap_verified: c.swap_verified,
+            swap_work_id: c.swap_work_id,
+        }
+    }
+    pub fn swap_control(&self) -> Option<&cec_core::swap::Control> {
+        self.swap_control.as_ref()
+    }
     pub fn entry_id(&self) -> Id {
         self.entry_id
     }
@@ -75,8 +92,12 @@ impl ValidatedEntry {
         self.control.as_ref()
     }
     /// Permanent exactly-once work key, used by proposal selection as well as
-    /// the final block fold. An ordinary payment has no recovery work key.
+    /// the final block fold. Every swap transition uses the stored seal ID;
+    /// ordinary payments have no work key.
     pub fn seal_id(&self) -> Option<Id> {
+        if self.swap_control.is_some() {
+            return self.swap_work_id;
+        }
         self.control.as_ref().map(|c| match c {
             Control::Seal(_) => self.entry_id,
             Control::Resolve(r) => r.seal_id,
@@ -183,7 +204,38 @@ impl Ledger {
         ordinary_count: u64,
         includes_recovery: bool,
     ) -> Result<()> {
-        ensure_capacity(self.tree_size(), monetary_count)?;
+        self.checkpoint_capacity_with_swap_locks(
+            monetary_count,
+            ordinary_count,
+            includes_recovery,
+            0,
+        )
+    }
+    pub fn checkpoint_capacity_with_swap_locks(
+        &self,
+        monetary_count: usize,
+        ordinary_count: u64,
+        includes_recovery: bool,
+        new_lock_count: usize,
+    ) -> Result<()> {
+        if new_lock_count > 0 && !self.descriptor.swaps_enabled() {
+            return Err(cec_core::Error::InvalidState.into());
+        }
+        let future_slots = self
+            .reserved_swap_leaves()
+            .checked_add(
+                u64::try_from(new_lock_count)
+                    .ok()
+                    .and_then(|n| n.checked_mul(2))
+                    .ok_or(LedgerError::Arithmetic)?,
+            )
+            .ok_or(LedgerError::Arithmetic)?;
+        ensure_capacity(
+            self.tree_size()
+                .checked_add(future_slots)
+                .ok_or(LedgerError::Arithmetic)?,
+            monetary_count,
+        )?;
         if self.descriptor.recovery_v2_enabled() {
             let genesis_leaves = (self.genesis.len() as u64)
                 .checked_mul(2)
@@ -201,6 +253,7 @@ impl Ledger {
                     .ok()
                     .and_then(|n| n.checked_mul(2))
                     .and_then(|n| self.tree_size().checked_add(n))
+                    .and_then(|n| n.checked_add(future_slots))
                     .ok_or(LedgerError::Arithmetic)?;
                 ensure_headroom(size, count, limit)?;
             }
@@ -231,6 +284,31 @@ impl Ledger {
             payments: checked.payments,
             control: checked.control,
             seal_payment: checked.seal_payment,
+            swap_control: checked.swap_control,
+            swap_verified: checked.swap_verified,
+            swap_work_id: checked.swap_work_id,
+        })
+    }
+    pub fn validate_checkpoint_candidates_with_context(
+        &self,
+        crypto: &NativeCrypto,
+        block: BlockContext,
+        entries: &[Vec<u8>],
+    ) -> Vec<Result<ValidatedEntry>> {
+        if entries.len()
+            > self
+                .descriptor
+                .limits()
+                .max_checkpoint_transactions
+                .saturating_mul(4)
+        {
+            return entries
+                .iter()
+                .map(|_| Err(cec_core::Error::LimitExceeded.into()))
+                .collect();
+        }
+        parallel_indexed(entries.len(), crypto.verification_workers(), |i| {
+            self.validate_checkpoint_entry_with_context(crypto, block, &entries[i])
         })
     }
     /// Verify one complete authenticated response before it counts toward q.
@@ -320,6 +398,26 @@ impl Ledger {
         })
     }
     pub(crate) fn control_entry_id(&self, raw: &[u8]) -> Result<Option<Id>> {
+        let mut outer = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
+        let body = outer.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
+        outer.finish()?;
+        if body.starts_with(cec_core::swap::ENTRY_PREFIX) {
+            if !self.descriptor.swaps_enabled() {
+                return Err(cec_core::Error::InvalidState.into());
+            }
+            return Ok(Some(
+                cec_core::swap::Control::decode_entry(
+                    raw,
+                    &self.context(),
+                    self.descriptor().roster(),
+                    self.descriptor.limits().max_transaction_bytes,
+                    self.descriptor.limits().max_checkpoint_bytes,
+                    cec_crypto::swap::SWAP_LOCK_BYTES,
+                )?
+                .id()?,
+            ));
+        }
+
         self.control(raw)?
             .map(|c| match c {
                 Control::Seal(s) => s.id(),
@@ -360,6 +458,9 @@ impl Ledger {
             payments: checked.payments.clone(),
             control: checked.control.clone(),
             seal_payment: checked.seal_payment.clone(),
+            swap_control: checked.swap_control.clone(),
+            swap_verified: checked.swap_verified.clone(),
+            swap_work_id: checked.swap_work_id,
         };
         state_view::Evaluator::new(&mut view, self.descriptor(), self.context()).fold(
             &mut effects,
@@ -552,6 +653,9 @@ mod tests {
                 payments: vec![],
                 control: Some(Control::Resolve(resolve)),
                 seal_payment: None,
+                swap_control: None,
+                swap_verified: None,
+                swap_work_id: None,
             };
             ledger.fold_control(&mut next, &checked, i + 2, 0).unwrap();
             assert!(next.recovery.seals.get(&seal_id).unwrap().resolve_applied);
