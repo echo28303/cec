@@ -59,3 +59,27 @@ Public deployment, paid resources, publication, and real funds are excluded.
 Base Sepolia commands and verification are prepared separately from execution.
 Finite liveness/finality/monitoring/fee assumptions and USDC issuer interference
 remain explicit limits on cross-chain safety; swaps are observably linkable.
+
+## Capacity follow-up v1.1 (2026-10-11)
+
+Authority: the owner's atomic-swap ordinary-capacity correction goal. Fresh
+swap networks use the existing v3 descriptor field `swap_contract` with value
+`cec-frozen-native-swaps-v1.1`. For every prospective checkpoint, enforce
+`L + S + 2 * (O_max - O) <= 2^32` using checked arithmetic: `L` is the actual
+post-checkpoint leaf count, `S` is the outstanding Active output reservation,
+`O` is the post-checkpoint ordinary-outcome count, and `O_max` is the existing
+recovery-v2 ordinary limit derived from genesis leaves and the roster's reserve
+budget/quorum. Ordinary outcomes reduce this headroom as their outputs enter
+the tree. Funding a new Active swap adds two to `S` without changing `O`.
+Claim/refund adds two to `L` and removes the same two from `S`; it requires no
+fresh slots and burns no second fee. Seal, Guarded and OrdinarySelected records
+create no swap reservation; selected ordinary payments consume ordinary budget.
+
+This tightens consensus validity. The historical contract
+`cec-frozen-native-swaps-v1` keeps its original validation and replay rules;
+it is not silently upgraded. Both contracts remain parseable and bound through
+the existing descriptor/boot/genesis/config identities. Existing funded v1
+swaps retain completion and recovery under v1. New example plans default to
+v1.1 with fresh identities; this amendment introduces no in-place activation or
+state migration. Historical C14 qualification is unchanged, and does not qualify
+v1.1. Production capacity and native cryptographic checks are unchanged.

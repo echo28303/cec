@@ -701,6 +701,10 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 return Err(LedgerError::Spent);
             }
         }
+        let mut capacity_size = base
+            .tree_size
+            .checked_add(effects.commitments.len() as u64)
+            .ok_or(LedgerError::Arithmetic)?;
         if self.descriptor.swaps_enabled() {
             let mut reserved = 0u64;
             self.view.visit_swaps(&mut |old| {
@@ -716,12 +720,10 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                     .checked_add(record.reserved_leaves())
                     .ok_or(LedgerError::Arithmetic)?;
             }
-            let size = base
-                .tree_size
-                .checked_add(effects.commitments.len() as u64)
-                .and_then(|s| s.checked_add(reserved))
+            capacity_size = capacity_size
+                .checked_add(reserved)
                 .ok_or(LedgerError::Arithmetic)?;
-            if size > cec_crypto::TREE_CAPACITY {
+            if capacity_size > cec_crypto::TREE_CAPACITY {
                 return Err(LedgerError::Capacity);
             }
         } else {
@@ -752,32 +754,17 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             if effects.ordinary_outcomes > limit {
                 return Err(LedgerError::Arithmetic);
             }
-            if effects
-                .payments
-                .iter()
-                .any(|p| p.kind() == PaymentKind::Recovery)
+            if self.descriptor.swap_capacity_protected()
+                || effects
+                    .payments
+                    .iter()
+                    .any(|p| p.kind() == PaymentKind::Recovery)
             {
-                let mut reserved = 0u64;
-                if self.descriptor.swaps_enabled() {
-                    self.view.visit_swaps(&mut |old| {
-                        if !effects.swaps.contains_key(&old.seal_id) {
-                            reserved = reserved
-                                .checked_add(old.reserved_leaves())
-                                .ok_or(LedgerError::Arithmetic)?;
-                        }
-                        Ok(())
-                    })?;
-                    for r in effects.swaps.values() {
-                        reserved = reserved
-                            .checked_add(r.reserved_leaves())
-                            .ok_or(LedgerError::Arithmetic)?;
-                    }
-                }
+                // The prospective tree includes terminal outputs and only the
+                // reservations that survive this checkpoint. Ordinary outcomes
+                // above reduce the remaining protected budget exactly once.
                 crate::recovery_v2::ensure_headroom(
-                    base.tree_size
-                        .checked_add(effects.commitments.len() as u64)
-                        .and_then(|n| n.checked_add(reserved))
-                        .ok_or(LedgerError::Arithmetic)?,
+                    capacity_size,
                     effects.ordinary_outcomes,
                     limit,
                 )?;

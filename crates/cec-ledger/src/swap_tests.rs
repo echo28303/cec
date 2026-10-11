@@ -10,6 +10,8 @@ use cec_crypto::swap::{SwapBranch, SwapPublicTerms};
 use cec_crypto::{FullViewingKey, Scope, SpendInput, SpendingKey, generate_spending_key};
 use ed25519_dalek::{Signer, SigningKey};
 use libp2p_identity::Keypair;
+#[path = "swap_capacity_tests.rs"]
+mod capacity;
 fn descriptor() -> Vec<u8> {
     let members=(0..4u8).map(|i|json!({"cec_public_key_hex":hex::encode(SigningKey::from_bytes(&[i+1;32]).verifying_key().to_bytes()),"comet_public_key_hex":hex::encode(SigningKey::from_bytes(&[i+60;32]).verifying_key().to_bytes()),"transport_peer_id":Keypair::ed25519_from_bytes([i+120;32]).unwrap().public().to_peer_id().to_string()})).collect::<Vec<_>>();
     cj::encode(&json!({"schema_version":"cec-network-descriptor-v3","protocol_version":0,"epoch":0,"recovery_contract":RECOVERY_V2_CONTRACT,"swap_contract":descriptor::SWAP_CONTRACT,"swap_fee_policy_id_hex":hex::encode([9;32]),"network_nonce_hex":hex::encode([84;32]),"mode":"cec","profile_id_hex":hex::encode(cec_crypto::reference_profile_id()),"roster":members,"fixed_fee_atomic":"1","consensus_limits":{"max_transaction_bytes":10000,"max_frame_bytes":1048576,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64}})).unwrap()
@@ -401,17 +403,20 @@ fn genuine_swap_fencing_claim_refund_paged_replay_and_respend() {
             l.prepare_with_context(&c, block(2, 120, 0), &conflicting),
             Err(LedgerError::Spent)
         ));
-        let max_locks = ((TREE_CAPACITY - l.tree_size()) / 2) as usize;
+        let ordinary_headroom =
+            2 * crate::recovery_v2::ordinary_limit(initial.tree_size(), l.descriptor().roster())
+                .unwrap();
+        let max_locks = ((TREE_CAPACITY - l.tree_size() - ordinary_headroom) / 2) as usize;
         assert!(
             l.checkpoint_capacity_with_swap_locks(0, 0, false, max_locks)
                 .is_ok()
         );
         assert!(matches!(
-            l.checkpoint_capacity_with_swap_locks(1, 1, false, max_locks),
+            l.checkpoint_capacity_with_swap_locks(0, 0, false, max_locks + 1),
             Err(LedgerError::Capacity)
         ));
         assert!(matches!(
-            l.checkpoint_capacity_with_swap_locks(0, 0, true, max_locks),
+            l.checkpoint_capacity_with_swap_locks(1, 0, true, max_locks),
             Err(LedgerError::Capacity)
         ));
         let checked_fund = l

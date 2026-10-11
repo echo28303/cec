@@ -15,7 +15,9 @@ use std::{collections::BTreeSet, str::FromStr};
 pub const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 /// Explicit consensus amendment. Included in boot, genesis and config hashes.
 pub const RECOVERY_CONTRACT: &str = "cec-safe-contention-recovery-v1";
-pub const SWAP_CONTRACT: &str = "cec-frozen-native-swaps-v1";
+/// Historical capacity rules remain bound to existing descriptor bytes.
+pub const LEGACY_SWAP_CONTRACT: &str = "cec-frozen-native-swaps-v1";
+pub const SWAP_CONTRACT: &str = "cec-frozen-native-swaps-v1.1";
 pub const RECOVERY_V2_CONTRACT: &str = "cec-recovery-convergence-v2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +53,7 @@ pub struct NetworkDescriptor {
     recovery_enabled: bool,
     recovery_v2_enabled: bool,
     swaps_enabled: bool,
+    swap_capacity_protected: bool,
     swap_fee_policy_id: Option<Id>,
     fee: u64,
     limits: Limits,
@@ -118,9 +121,13 @@ impl NetworkDescriptor {
         {
             return Err(LedgerError::Descriptor);
         }
-        if swaps_enabled && m["swap_contract"] != SWAP_CONTRACT {
+        if swaps_enabled
+            && m["swap_contract"] != SWAP_CONTRACT
+            && m["swap_contract"] != LEGACY_SWAP_CONTRACT
+        {
             return Err(LedgerError::Descriptor);
         }
+        let swap_capacity_protected = swaps_enabled && m["swap_contract"] == SWAP_CONTRACT;
         let swap_fee_policy_id = if swaps_enabled {
             Some(hex_id(&m["swap_fee_policy_id_hex"])?)
         } else {
@@ -256,6 +263,7 @@ impl NetworkDescriptor {
             recovery_enabled,
             recovery_v2_enabled,
             swaps_enabled,
+            swap_capacity_protected,
             swap_fee_policy_id,
             fee,
             limits,
@@ -286,6 +294,10 @@ impl NetworkDescriptor {
     }
     pub fn swaps_enabled(&self) -> bool {
         self.swaps_enabled
+    }
+    /// v1.1 protects ordinary settlement headroom from every new swap lock.
+    pub fn swap_capacity_protected(&self) -> bool {
+        self.swap_capacity_protected
     }
     pub fn swap_fee_policy_id(&self) -> Option<Id> {
         self.swap_fee_policy_id

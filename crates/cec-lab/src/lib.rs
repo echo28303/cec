@@ -195,8 +195,11 @@ impl Plan {
         match (&self.swap_contract, &self.swap_fee_policy_id_hex) {
             (None, None) => {}
             (Some(contract), Some(policy))
-                if contract == cec_ledger::descriptor::SWAP_CONTRACT
-                    && self.mode == "cec"
+                if matches!(
+                    contract.as_str(),
+                    cec_ledger::descriptor::SWAP_CONTRACT
+                        | cec_ledger::descriptor::LEGACY_SWAP_CONTRACT
+                ) && self.mode == "cec"
                     && self.recovery_contract.as_deref()
                         == Some(cec_ledger::RECOVERY_V2_CONTRACT)
                     && id(policy).is_ok()
@@ -1022,6 +1025,15 @@ mod tests {
         p.validate().unwrap();
         assert_eq!(p.validator_count, 9);
         assert_eq!(p.local.checkpoint_interval_ms, 15000);
+        assert_eq!(
+            p.swap_contract.as_deref(),
+            Some(cec_ledger::descriptor::SWAP_CONTRACT)
+        );
+        p.swap_contract = Some(cec_ledger::descriptor::LEGACY_SWAP_CONTRACT.into());
+        p.validate().unwrap();
+        p.swap_contract = Some("unknown-swap-contract".into());
+        assert!(p.validate().is_err());
+        p.swap_contract = Some(cec_ledger::descriptor::SWAP_CONTRACT.into());
         p.swap_fee_policy_id_hex = None;
         assert!(p.validate().is_err());
         p.swap_fee_policy_id_hex = Some("11".repeat(32));

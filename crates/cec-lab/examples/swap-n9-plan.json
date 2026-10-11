@@ -41,6 +41,6 @@
     "aggregate_worker_budget": 128,
     "initializer_proof_threads": 8
   },
-  "swap_contract": "cec-frozen-native-swaps-v1",
+  "swap_contract": "cec-frozen-native-swaps-v1.1",
   "swap_fee_policy_id_hex": "1111111111111111111111111111111111111111111111111111111111111111"
 }

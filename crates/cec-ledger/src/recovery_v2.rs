@@ -248,7 +248,10 @@ impl Ledger {
             if count > limit {
                 return Err(LedgerError::Arithmetic);
             }
-            if includes_recovery {
+            // Ordinary outputs consume their protected budget; Active funding
+            // does not. Terminals exchange reserved leaves for actual leaves
+            // and are deliberately absent from monetary_count/new_lock_count.
+            if includes_recovery || self.descriptor.swap_capacity_protected() {
                 let size = u64::try_from(monetary_count)
                     .ok()
                     .and_then(|n| n.checked_mul(2))
