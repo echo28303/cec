@@ -1,0 +1,17 @@
+[package]
+name = "cec-swap-eth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cec-swap-base = { path = "../cec-swap-base", features = ["engine-boundary"] }
+cec-swap-core = { path = "../cec-swap-core" }
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+zeroize = "=1.9.0"
+
+[features]
+local-fault-tests = []

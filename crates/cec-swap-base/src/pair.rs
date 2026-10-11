@@ -2,6 +2,7 @@
 //! Public signing/broadcast remains disabled; synthetic assurance is explicit.
 use crate::{local_rpc::LocalRpc, *};
 use cec_swap_core::{
+    Secret,
     adapter::{
         self, Action, AssumptionFailureEvidence, AssumptionFailureKind, Assurance, ChainAdapter,
         Cursor, ExposurePermit, FundedLeg, FundingPermit, LegState, NativeCecLeg, Observation,
@@ -9,9 +10,8 @@ use cec_swap_core::{
     },
     store::EncryptedJournal,
     terms::{Agreement, ExternalNetwork},
-    Secret,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::Path;
 fn adapter_error(error: Error) -> cec_swap_core::Error {
     #[cfg(feature = "local-fault-tests")]
@@ -1496,8 +1496,8 @@ mod tests {
     #[test]
     fn observation_uses_one_captured_head_across_active_to_claimed_transition() {
         use std::sync::{
-            atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         };
         let identity = Identity {
             chain: LOCAL_CHAIN,
@@ -1837,6 +1837,7 @@ mod tests {
                 external_funding_max: 1000,
                 external_claim_max: 1000,
                 external_refund_max: 1000,
+                external_withdrawal_max: 0,
                 cec_payer: Role::CecContributor,
                 external_payer: Role::ExternalContributor,
             },
@@ -1991,7 +1992,7 @@ mod tests {
         };
         for action in [Action::FundCec, Action::ClaimCec, Action::RefundCec] {
             // Public routing fixture only; this does not prove native control validity.
-            let payload = vec![action as u8, 0];
+            let payload = vec![action.tag(), 0];
             let effect = PreparedEffect {
                 action,
                 agreement_digest: agreement,

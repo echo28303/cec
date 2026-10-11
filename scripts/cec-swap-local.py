@@ -249,6 +249,8 @@ class Driver:
         self.recovered_cuts=set()
         self.hit_faults=set()
         self.recovered_faults=set()
+        self.eth_resolution_receipt = None
+        self.eth_withdrawal_receipt = None
         self.stage = 'preflight'
         self.env = os.environ.copy()
         for key in ('CEC_SWAP_LOCAL_FAULT_POINT','CEC_SWAP_LOCAL_FAULT_MARKER'):
@@ -259,6 +261,9 @@ class Driver:
                        'user_role': args.user_role, 'scenario': args.scenario, 'attempt': args.attempt,
                        'native_validator_count': args.validator_count, 'required_quorum': 2*args.validator_count//3+1, 'checkpoint_interval_ms': 15000,
                        'base_assurance': 'SYNTHETIC_LOCAL_ONLY' if args.pair == 'base' else None}
+        if args.pair=='eth':
+            self.result['eth_assurance']='SYNTHETIC_LOCAL_ONLY'
+            self.result['eth_signer_scope']='FRESH_ENCRYPTED_SOFTWARE_EOA_LOCAL_ONLY'
         self.result['native_wallet_path']=self.native_wallet_path
         self.result['risk_schedule']=getattr(args,'risk_schedule',None)
         self.result['head_probe']=getattr(args,'head_probe',None)
@@ -716,7 +721,9 @@ class Driver:
         store = artifacts.Store(self.root/'.local/artifact-store')
         lab_id, lab_build = store.select(self.args.lab_build)
         swap_id, swap_build = store.select(self.args.swap_build)
-        required = {'swap_helper','swap_driver'} | ({'bitcoin_cli','bitcoind'} if self.args.pair=='btc' else {'anvil','base_escrow_bytecode','base_token_bytecode'})
+        required = {'swap_helper','swap_driver'} | ({'bitcoin_cli','bitcoind'} if self.args.pair=='btc' else
+                    {'anvil','eth_escrow_bytecode'} if self.args.pair=='eth' else
+                    {'anvil','base_escrow_bytecode','base_token_bytecode'})
         require(required <= set(swap_build['roles']), 'SWAP_BUILD_ROLES_MISSING')
         own = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
         require(own == swap_build['roles']['swap_driver']['sha256'], 'SWAP_DRIVER_SOURCE_CHANGED')
@@ -737,7 +744,8 @@ class Driver:
         require(init.returncode == 0, 'SWAP_NATIVE_INITIALIZER_FAILED')
         for role in required:
             name = {'swap_helper':'cec-swap-lab','swap_driver':'cec-swap-local.py','bitcoin_cli':'bitcoin-cli',
-                    'base_escrow_bytecode':'base-escrow.json','base_token_bytecode':'base-token.json'}.get(role,role)
+                    'base_escrow_bytecode':'base-escrow.json','base_token_bytecode':'base-token.json',
+                    'eth_escrow_bytecode':'eth-escrow.json'}.get(role,role)
             row = swap_build['roles'][role]
             store.materialize(row['sha256'],self.run/'bin'/name,row['bytes'])
         capabilities=self.command('swap-capabilities',[self.run/'bin/cec-swap-lab','--capabilities'])
@@ -749,6 +757,9 @@ class Driver:
         require(len(generated['validators'])==self.args.validator_count and generated['capacity']['quorum']==2*self.args.validator_count//3+1 and generated['capacity']['swap_lock_bytes']==18591,
                 'SWAP_NATIVE_CONFIGURATION')
         require(descriptor['schema_version']=='cec-network-descriptor-v3', 'SWAP_ACTIVATION_REQUIRED')
+        if self.args.pair=='eth':
+            require(descriptor.get('swap_contract')=='cec-frozen-native-swaps-v1.1',
+                    'SWAP_ETH_V11_REQUIRED')
         manifest = json.loads((self.run/'manifest.json').read_text())
         require(manifest['resources']['checkpoint_interval_ms']==15000, 'SWAP_CHECKPOINT_CADENCE')
         # Assign separate node APIs to the independent parties without changing pinned lab configs.
@@ -762,6 +773,9 @@ class Driver:
                                 'role':'CecContributor' if who=='A' else 'ExternalContributor','pair':self.args.pair,
                                 'bitcoin_cli':None,'bitcoin_datadir':None,'bitcoin_port':None,
                                 'base_endpoint':None,'base_identity':None,'base_address':None,'confirmations':1}
+        if self.args.pair=='eth':
+            for config in self.configs.values():
+                config.update(eth_endpoint=None,eth_identity=None,eth_address=None)
         # Each helper uses swap-wallet-A/B.json and independently replays its own node API.
         save(self.run/'swap-bindings.json',{'lab_build':lab_id,'swap_build':swap_id,'lab_roles':lab_build['roles'],
                                          'swap_roles':swap_build['roles'],'source_head':subprocess.check_output(['git','rev-parse','HEAD'],cwd=self.root,text=True).strip(),
@@ -799,6 +813,8 @@ class Driver:
             self.result['bitcoin_clock_preflight']=bitcoin_clock_preflight(info,header,int(time.time()))
             self.last_mined=time.monotonic()
             for c in self.configs.values():c.update(bitcoin_cli=str(self.run/'bin/bitcoin-cli'),bitcoin_datadir=str(datadir),bitcoin_port=self.rpcport)
+        elif self.args.pair=='eth':
+            self.external_eth()
         else:
             self.rpcport=port();self.url=f'http://127.0.0.1:{self.rpcport}'
             self.base_genesis_timestamp=int(time.time())
@@ -825,6 +841,81 @@ class Driver:
             self.send(accounts[0],self.token,'0x40c10f19'+accounts[1][2:].rjust(64,'0')+(1_000_000).to_bytes(32,'big').hex())
             self.send(accounts[1],self.token,'0x095ea7b3'+self.escrow[2:].rjust(64,'0')+(1_000_000).to_bytes(32,'big').hex())
         for who,c in self.configs.items():save(self.run/f'swap-{who}.json',c)
+
+    def external_eth(self):
+        self.rpcport=port();self.url=f'http://127.0.0.1:{self.rpcport}'
+        timestamp=int(time.time())
+        save(self.run/'swap-eth-chain-configuration.json',{'chain_id':31337,
+            'genesis_timestamp':timestamp,'endpoint':self.url,
+            'state_file':str(self.run/'anvil-state.json'),'historical_states':True,
+            'deployment_signer':'DISPOSABLE_RANDOM_ANVIL_ACCOUNT',
+            'participant_signers':'FRESH_ENCRYPTED_SOFTWARE_EOA',
+            'assurance':'SYNTHETIC_LOCAL_ONLY'})
+        self.command('anvil',[self.run/'bin/anvil','--host','127.0.0.1','--port',str(self.rpcport),
+            '--chain-id','31337','--block-time','15','--timestamp',str(timestamp),
+            '--mnemonic-random','--state',self.run/'anvil-state.json','--state-interval','1',
+            '--preserve-historical-states','--silent'],background=True)
+        for _ in range(100):
+            try:
+                accounts=self.rpc('eth_accounts');break
+            except (OSError,ValueError):time.sleep(.1)
+        else:raise Failure('SWAP_ANVIL_NOT_READY')
+        artifact=json.loads((self.run/'bin/eth-escrow.json').read_text())
+        creation=artifact.get('creation') or artifact.get('bytecode',{}).get('object')
+        require(isinstance(creation,str) and len(creation)>2,'SWAP_ETH_BYTECODE_REQUIRED')
+        deployed=self.send(accounts[0],None,creation)
+        self.escrow=deployed['contractAddress']
+        for c in self.configs.values():c['eth_endpoint']=f'127.0.0.1:{self.rpcport}'
+        request=self.run/'swap-eth-identity-input.json';save(request,list(bytes.fromhex(self.escrow[2:])))
+        config=self.run/'swap-A-bootstrap.json';save(config,self.configs['A'])
+        identity=self.command('eth-identity',[self.run/'bin/cec-swap-lab',config],
+            {'action':'eth-identity','request':str(request),'output':None,'intent':None,'transaction':None})
+        for c in self.configs.values():c['eth_identity']=identity
+        self.result['eth_deployment']={'transaction':deployed['transactionHash'],
+            'block_hash':deployed['blockHash'],'escrow':self.escrow,'identity':identity,
+            'native_ETH':True,'token_fixture':False}
+
+    def initialize_eth_addresses(self,peers):
+        # Init creates and encrypts independent EOA keys. Local faucet grants are
+        # setup only; principal settlement must later be proven by exact receipts.
+        accounts={a.lower() for a in self.rpc('eth_accounts')}
+        addresses=[]
+        for who,peer in zip(('A','B'),peers):
+            raw=peer.get('eth_address')
+            require(isinstance(raw,list) and len(raw)==20 and all(type(x) is int and 0<=x<=255 for x in raw),
+                    'SWAP_ETH_PUBLIC_ADDRESS')
+            address='0x'+bytes(raw).hex()
+            require(address not in accounts and address not in addresses and bytes(raw)!=bytes(20),
+                    'SWAP_ETH_SIGNER_NOT_INDEPENDENT')
+            addresses.append(address)
+            self.configs[who]['eth_address']=raw
+            path=self.actor_config(who);pending=path.with_name(path.name+'.initialized')
+            save(pending,self.configs[who]);os.replace(pending,path)
+            with Directory(path.parent) as directory:os.fsync(directory)
+            granted=10**20
+            self.rpc('anvil_setBalance',[address,hex(granted)])
+            require(int(self.rpc('eth_getBalance',[address,'latest']),16)==granted,'SWAP_ETH_FAUCET_BALANCE')
+        self.result['eth_local_faucet']={'addresses':addresses,'grant_wei':str(granted),
+            'scope':'LOCAL_SETUP_ONLY_NOT_PAYMENT_EVIDENCE','unlocked_account_signing':False}
+
+    def withdraw_eth(self,who,resolution,funding=None,restore=False):
+        self.wait('canonical ETH resolution creates unpaid credit',
+                  lambda:self.state(self.observe(who),'external','WithdrawalCredit'))
+        credit=self.observe(who)['external']['WithdrawalCredit']
+        require(credit['resolution']==resolution and credit['withdrawal']=='Unpaid',
+                'SWAP_ETH_UNPAID_CREDIT_STATE')
+        proof=self.external_accounting('credit',funding,who=who)
+        self.result.setdefault('eth_withdrawal_credits',[]).append(proof)
+        if restore:
+            self.portable_restore(who)
+            restored=self.observe(who)['external']['WithdrawalCredit']
+            require(restored['beneficiary']==credit['beneficiary'] and restored['amount']==credit['amount']
+                    and restored['resolution']==credit['resolution'],'SWAP_ETH_RESTORED_CREDIT_CHANGED')
+            self.result['portable_restores'][who]['unpaid_ETH_credit_preserved']=True
+        self.eth_withdrawal_receipt=self.actor(who,'withdraw',intent=self.intent('withdraw-'+resolution.lower()))
+        terminal='Claimed' if resolution=='Claim' else 'Refunded'
+        self.wait('canonical ETH withdrawal delivers principal',
+                  lambda:self.state(self.observe(who),'external',terminal))
 
     def send(self,sender,to,data):
         tx={'from':sender,'data':data,'gas':'0x4c4b40'}
@@ -1170,19 +1261,30 @@ class Driver:
                 'source':'ORIGINAL_PROTECTED_PUBLIC_HISTORY_CACHE_EXACT_PREFIX',
                 'live_head_substituted':False}
 
-    def external_accounting(self,stage,funding=None):
+    def external_accounting(self,stage,funding=None,who='B'):
         request=self.run/f'swap-external-{stage}-{len(self.commands)}-request.json'
-        save(request,{'stage':stage,'funding_locator':funding['locator'] if funding else None})
+        body={'stage':stage,'funding_locator':funding['locator'] if funding else None}
+        if self.args.pair=='eth':
+            body.update(resolution_locator=self.eth_resolution_receipt['locator'] if self.eth_resolution_receipt else None,
+                        withdrawal_locator=self.eth_withdrawal_receipt['locator'] if self.eth_withdrawal_receipt else None)
+        save(request,body)
         # Assurance fault cuts are observed on A before this independent read.
-        return self.actor('B','external-accounting',request=str(request))
+        return self.actor(who,'external-accounting',request=str(request))
 
     def user_capabilities(self,user):
         caps=self.actor(user,'signer-capabilities')
         expected={'A':({'FundCec','RefundCec'},{'ClaimExternal'}),
                   'B':({'ClaimCec'},{'FundExternal','RefundExternal'})}[user]
+        external_actions=caps['external']['actions']
+        if self.args.pair=='eth':
+            expected[1].add('WithdrawExternal')
+            withdrawals=[action for action in external_actions if isinstance(action,dict)]
+            require(withdrawals==[{'WithdrawExternal':{'destination':self.configs[user]['eth_address']}}],
+                    'SWAP_ETH_WITHDRAWAL_AUTHORITY')
+            external_actions=[next(iter(action)) if isinstance(action,dict) else action for action in external_actions]
         require(caps['role']==self.configs[user]['role']
                 and set(caps['native']['actions'])==expected[0]
-                and set(caps['external']['actions'])==expected[1],'SWAP_USER_ROLE_AUTHORITY')
+                and set(external_actions)==expected[1],'SWAP_USER_ROLE_AUTHORITY')
         self.result['user_signer_capabilities']=caps
 
     def capability_refusals(self,who,action):
@@ -1447,6 +1549,10 @@ class Driver:
         if selected in ('B','both'):self.portable_restore('B')
         save(self.run/'swap-original-A-financial-operation.json',{'action':'claim','intent':self.intent('claim-external')})
         original_claim=self.actor('A','claim',intent=self.intent('claim-external'))
+        if self.args.pair=='eth':
+            self.eth_resolution_receipt=original_claim
+            self.withdraw_eth('A','Claim',getattr(self,'eth_funding_receipt',None),restore=selected in ('A','both'))
+            return
         if self.args.pair=='btc':self.core('generatetoaddress',1,self.mine_address,wallet='funder')
         if selected in ('A','both'):
             self.wait('original disclosure independently confirmed before A restore',lambda:self.state(self.observe('A'),'external','Claimed'))
@@ -1703,6 +1809,7 @@ class Driver:
         self.result['user_engine_role']=self.configs[user]['role']
         self.actor(user,'init');self.actor(counterparty,'init')
         peers=[json.loads((self.run/f'actor-{p}/public.json').read_text()) for p in ['A','B']]
+        if self.args.pair=='eth':self.initialize_eth_addresses(peers)
         save(self.run/'swap-peers.json',peers)
         offer=self.run/'swap-offer-request.json';invite=self.run/'swap-invitation.json';signed=self.run/'swap-signed.json'
         save(offer,{'peer':str(self.run/'actor-B/public.json'),'output':str(invite),'external_delay':self.args.external_delay,'cec_delay':self.args.cec_delay})
@@ -1730,6 +1837,7 @@ class Driver:
                 self.base_prefund_snapshot=self.rpc('evm_snapshot')
             save(self.run/'swap-original-B-financial-operation.json',{'action':'fund-external','intent':self.intent('fund-external')})
             funding=self.actor('B','fund-external',intent=self.intent('fund-external'))
+            if self.args.pair=='eth':self.eth_funding_receipt=funding
             if self.args.pair=='btc':
                 txid=bytes(funding['locator']).decode()
                 self.actor('A','track-funding',transaction=txid)
@@ -1766,11 +1874,17 @@ class Driver:
                 self.wait('external actual refund maturity',lambda:self.observe('B')['external_refund_ready'])
                 if getattr(self.args,'btc_empty_refund_wallet',False):
                     self.drain_bitcoin_refund_wallet(external_funded,final=True)
-                self.actor('B','refund',intent=self.intent('refund-external'))
+                refund=self.actor('B','refund',intent=self.intent('refund-external'))
+                if self.args.pair=='eth':
+                    self.eth_resolution_receipt=refund
+                    self.withdraw_eth('B','Refund',funding,restore=getattr(self.args,'portable_restore',None) in ('B','both'))
                 if self.args.pair=='btc':self.core('generatetoaddress',1,self.mine_address,wallet='funder')
                 self.wait('external actual refund settlement',lambda:self.state(self.observe('B'),'external','Refunded'))
                 if getattr(self.args,'btc_empty_refund_wallet',False):self.qualify_bitcoin_refund_drains()
             self.wait('CEC fixed refund eligibility',lambda:self.observe('A')['cec_refund_ready'])
+            if self.args.pair=='eth' and getattr(self.args,'portable_restore',None) in ('A','both'):
+                save(self.run/'swap-original-A-financial-operation.json',{'action':'refund','intent':self.intent('refund-cec')})
+                self.portable_restore('A')
             self.actor('A','refund',intent=self.intent('refund-cec'))
             self.wait('CEC fixed refund finalized',lambda:self.state(self.observe('A'),'cec','Refunded'))
             self.observe('B')
@@ -1881,10 +1995,10 @@ class Driver:
             result=subprocess.run(['python3','-B',str(self.root/'scripts/cec-lab'),'stop','--run',str(self.run)],cwd=self.root,env=self.env,capture_output=True,timeout=self.cleanup_reserve)
             require(result.returncode==0,'SWAP_NATIVE_STOP_FAILED')
         self.result['external_direct_children_stopped']=all(p.poll() is not None for p in self.children)
-        if self.args.pair=='base':
+        if self.args.pair in ('base','eth'):
             state=self.run/'anvil-state.json'
             require(state.is_file() and not state.is_symlink() and state.stat().st_mode & 0o077==0,'SWAP_BASE_STATE_NOT_RETAINED')
-            self.result['base_state_retained']={'path':str(state),'bytes':state.stat().st_size,
+            self.result[f'{self.args.pair}_state_retained']={'path':str(state),'bytes':state.stat().st_size,
                 'sha256':hashlib.sha256(state.read_bytes()).hexdigest(),'restart_full_history_qualified':False}
         self.result['owned_descendant_census']='Lab stop result required; no inferred global zero'
         require(not resume_failed,'SWAP_HALT_CLEANUP_RESUME_UNPROVEN')
@@ -1896,14 +2010,14 @@ def main():
     parser.add_argument('--repository',type=Path,default=Path(__file__).resolve().parents[1])
     parser.add_argument('--run',type=Path,required=True)
     parser.add_argument('--lab-build',required=True);parser.add_argument('--swap-build',required=True)
-    parser.add_argument('--pair',choices=['btc','base'],required=True)
+    parser.add_argument('--pair',choices=['btc','base','eth'],required=True)
     parser.add_argument('--user-role',choices=['cec','external'],required=True)
     parser.add_argument('--scenario',choices=['success','refund','no-external'],default='success')
     parser.add_argument('--attempt',required=True)
     parser.add_argument('--validator-count',type=int,choices=[4,9],default=9)
     parser.add_argument('--timeout-seconds',type=int,default=5400)
     parser.add_argument('--external-delay',type=int,default=900);parser.add_argument('--cec-delay',type=int,default=1800)
-    parser.add_argument('--fault-action',choices=['fund-cec','fund-external','claim-external','claim-cec','refund-external','refund-cec'])
+    parser.add_argument('--fault-action',choices=['fund-cec','fund-external','claim-external','claim-cec','refund-external','refund-cec','withdraw-claim','withdraw-refund'])
     parser.add_argument('--fault-point',choices=['before-prepare','after-prepare','before-submit','after-submit'])
     parser.add_argument('--fault-case',type=int,action='append',choices=range(1,21),help='One exact S0 crash subcase; repeatable')
     parser.add_argument('--fault-cases',type=parse_fault_cases,action='append',help='Compatible queue, for example 1-16,19,20')
@@ -1924,7 +2038,9 @@ def main():
     require(bool(args.fault_action)==bool(args.fault_point),'SWAP_FAULT_SELECTORS_INCOMPLETE')
     cases=(args.fault_case or [])+[case for group in args.fault_cases or [] for case in group]
     require(not(cases and args.fault_action),'SWAP_FAULT_SELECTORS_CONFLICT')
-    require(not args.portable_restore or args.scenario=='success','SWAP_RESTORE_SCENARIO')
+    require(not args.portable_restore or args.scenario=='success' or args.pair=='eth' and args.scenario=='refund','SWAP_RESTORE_SCENARIO')
+    require(args.pair!='eth' or not(args.risk_schedule or args.capability_probe),
+            'SWAP_ETH_UNQUALIFIED_SCHEDULE')
     require(not args.offline_party or args.scenario=='success' and 15<=args.offline_seconds<=300,'SWAP_OFFLINE_SCENARIO')
     require(not args.risk_schedule or args.native_wallet_path=='legacy'
             and args.scenario==('success' if args.risk_schedule=='funding-reorg' and args.pair=='btc' else 'refund')

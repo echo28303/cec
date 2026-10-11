@@ -2,10 +2,10 @@
 //! No native preparation/submission or Circle/Base-finality evidence.
 use cec_swap_base::{local_rpc::LocalRpc, pair::PairAdapter, *};
 use cec_swap_core::{
+    Error as CoreError, Secret,
     adapter::*,
     engine::{BranchArtifacts, DisclosureState, LocalPolicy, SwapEngine},
     terms::*,
-    Error as CoreError, Secret,
 };
 use serde::Deserialize;
 use sha2::Digest;
@@ -136,6 +136,7 @@ fn run() -> cec_swap_core::Result<()> {
             external_funding_max: 1_000_000_000_000_000_000,
             external_claim_max: 1_000_000_000_000_000_000,
             external_refund_max: 1_000_000_000_000_000_000,
+            external_withdrawal_max: 0,
             cec_payer: Role::CecContributor,
             external_payer: Role::ExternalContributor,
         },
@@ -352,17 +353,19 @@ fn run() -> cec_swap_core::Result<()> {
         }
         "reserve-negative" => {
             pair.emergency_reserve = u128::MAX;
-            assert!(engine
-                .execute(
-                    engine.version(),
-                    [41; 32],
-                    swap,
-                    Action::FundExternal,
-                    &signer,
-                    &mut pair,
-                    &mut provider
-                )
-                .is_err());
+            assert!(
+                engine
+                    .execute(
+                        engine.version(),
+                        [41; 32],
+                        swap,
+                        Action::FundExternal,
+                        &signer,
+                        &mut pair,
+                        &mut provider
+                    )
+                    .is_err()
+            );
             println!(
                 "{}",
                 serde_json::json!({"status":"PASS","assertion":"actual ETH balance cannot cover emergency reserve; no signing or funding","native_cec":"FIXTURE_ONLY"})

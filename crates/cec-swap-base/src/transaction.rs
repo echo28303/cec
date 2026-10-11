@@ -1,8 +1,8 @@
 //! Strict bounded EIP-1559 local transaction parser. Empty access list only.
 use crate::*;
 use secp256k1::{
+    Message, PublicKey, Secp256k1, SecretKey,
     ecdsa::{RecoverableSignature, RecoveryId},
-    Message, Secp256k1,
 };
 fn item(input: &[u8]) -> Result<(&[u8], bool, usize), Error> {
     let first = *input.first().ok_or(Error::Terms)?;
@@ -57,6 +57,71 @@ fn list_prefix(length: usize) -> Vec<u8> {
     let mut out = vec![0xf7 + (bytes.len() - first) as u8];
     out.extend(&bytes[first..]);
     out
+}
+
+/// Address of a supported ordinary secp256k1 EOA. Never formats private input.
+pub fn address_for_key(key: &[u8; 32]) -> Result<Address, Error> {
+    let key = SecretKey::from_slice(key).map_err(|_| Error::Terms)?;
+    let public = PublicKey::from_secret_key(&Secp256k1::new(), &key).serialize_uncompressed();
+    Ok(code_hash(&public[1..])[12..]
+        .try_into()
+        .map_err(|_| Error::Terms)?)
+}
+
+fn encode_bytes(bytes: &[u8]) -> Vec<u8> {
+    if bytes.len() == 1 && bytes[0] < 0x80 {
+        return bytes.to_vec();
+    }
+    let mut prefix = list_prefix(bytes.len());
+    prefix[0] -= 0x40;
+    prefix.extend(bytes);
+    prefix
+}
+
+fn encode_number(n: u128) -> Vec<u8> {
+    let bytes = n.to_be_bytes();
+    let first = bytes.iter().position(|b| *b != 0).unwrap_or(bytes.len());
+    encode_bytes(&bytes[first..])
+}
+
+/// Local EOA signing for an exact type-2 plan, with no access list. Callers must
+/// first durably retain intent/nonce and obtain any required exposure permit.
+/// The same independent wire validator used for external signers checks output.
+pub fn sign_local(plan: &TransactionPlan, data: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, Error> {
+    if data.len() > 1_000_000 || plan.chain != LOCAL_CHAIN || address_for_key(key)? != plan.signer {
+        return Err(Error::Terms);
+    }
+    plan.maximum_cost()?;
+    let key = SecretKey::from_slice(key).map_err(|_| Error::Terms)?;
+    let unsigned = [
+        encode_number(plan.chain as u128),
+        encode_number(plan.nonce as u128),
+        encode_number(plan.priority_fee),
+        encode_number(plan.max_fee),
+        encode_number(plan.gas as u128),
+        encode_bytes(&plan.to),
+        encode_number(plan.value),
+        encode_bytes(data),
+        vec![0xc0],
+    ]
+    .concat();
+    let mut message = vec![2];
+    message.extend(list_prefix(unsigned.len()));
+    message.extend(&unsigned);
+    let signature =
+        Secp256k1::new().sign_ecdsa_recoverable(&Message::from_digest(code_hash(&message)), &key);
+    let (parity, compact) = signature.serialize_compact();
+    let mut body = unsigned;
+    body.extend(encode_number(parity.to_i32() as u128));
+    for component in compact.chunks_exact(32) {
+        let first = component.iter().position(|b| *b != 0).unwrap_or(32);
+        body.extend(encode_bytes(&component[first..]));
+    }
+    let mut raw = vec![2];
+    raw.extend(list_prefix(body.len()));
+    raw.extend(body);
+    verify_signed(&raw, plan, data)?;
+    Ok(raw)
 }
 pub fn verify_signed(raw: &[u8], plan: &TransactionPlan, data: &[u8]) -> Result<(), Error> {
     if raw.len() > 1_048_576 || raw.first() != Some(&2) {
@@ -234,5 +299,37 @@ mod tests {
         let mut corrupt = raw;
         corrupt[0] = 0;
         assert_eq!(verify_signed(&corrupt, &plan, &data), Err(Error::Terms));
+    }
+
+    #[test]
+    fn native_value_and_fee_caps_are_bound_in_local_signed_bytes() {
+        let (historical, mut plan, data) = signed_fixture();
+        assert_eq!(sign_local(&plan, &data, &[1; 32]).unwrap(), historical);
+        plan.value = 1_000_000_000_000_000_000;
+        let raw = sign_local(&plan, &data, &[1; 32]).unwrap();
+        verify_signed(&raw, &plan, &data).unwrap();
+        assert_ne!(raw, historical);
+        for changed in [
+            TransactionPlan {
+                value: plan.value - 1,
+                ..plan.clone()
+            },
+            TransactionPlan {
+                gas: plan.gas + 1,
+                ..plan.clone()
+            },
+            TransactionPlan {
+                max_fee: plan.max_fee + 1,
+                ..plan.clone()
+            },
+            TransactionPlan {
+                priority_fee: plan.priority_fee + 1,
+                ..plan.clone()
+            },
+        ] {
+            assert_eq!(verify_signed(&raw, &changed, &data), Err(Error::Terms));
+        }
+        assert!(sign_local(&plan, &data, &[2; 32]).is_err());
+        assert!(sign_local(&plan, b"different", &[1; 32]).is_err());
     }
 }

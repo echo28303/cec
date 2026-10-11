@@ -784,6 +784,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cec-swap-eth"
+version = "0.1.0"
+dependencies = [
+ "cec-swap-base",
+ "cec-swap-core",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "zeroize",
+]
+
+[[package]]
 name = "cec-swap-lab"
 version = "0.1.0"
 dependencies = [
@@ -797,6 +810,7 @@ dependencies = [
  "cec-swap-base",
  "cec-swap-btc",
  "cec-swap-core",
+ "cec-swap-eth",
  "cec-wallet",
  "ed25519-dalek",
  "hex",

@@ -21,6 +21,128 @@ use std::{
 };
 
 const SCHEMA: &str = "cec-local-pair-recovery-bundle-v1";
+// BTC/Base archives retain their v1 encoding and interpretation. Native ETH
+// requires the new lane and the actor's encrypted software EOA signing key.
+const ETH_SCHEMA: &str = "cec-local-pair-recovery-bundle-v2";
+fn schema_for_pair(pair: &str) -> Result<&'static str> {
+    match pair {
+        "btc" | "base" => Ok(SCHEMA),
+        "eth" => Ok(ETH_SCHEMA),
+        _ => Err("SWAP_BUNDLE_PAIR".into()),
+    }
+}
+
+fn check_actor_lane(c: &ActorConfig, s: &ActorState, public: &PublicActor) -> Result<()> {
+    use cec_swap_core::terms::ExternalNetwork;
+    let q = s.quote.as_ref().ok_or("SWAP_BUNDLE_QUOTE_REQUIRED")?;
+    match (&q.terms.external, c.pair.as_str()) {
+        (ExternalNetwork::Bitcoin { .. }, "btc") | (ExternalNetwork::BaseUsdc { .. }, "base") => {
+            check(
+                c.eth_identity.is_none()
+                    && c.eth_endpoint.is_none()
+                    && c.eth_address.is_none()
+                    && s.eth_signing.is_none()
+                    && public.eth_address.is_none(),
+                "SWAP_BUNDLE_PAIR",
+            )?;
+        }
+        (
+            ExternalNetwork::EthereumEth {
+                chain_id,
+                genesis,
+                contract,
+                bytecode,
+                template,
+            },
+            "eth",
+        ) => {
+            let identity = c.eth_identity.as_ref().ok_or("SWAP_BUNDLE_ETH_CONFIG")?;
+            identity.validate()?;
+            check(
+                c.eth_endpoint.is_some_and(|e| e.ip().is_loopback())
+                    && c.base_identity.is_none()
+                    && c.base_endpoint.is_none()
+                    && c.base_address.is_none()
+                    && public.base_address.is_none()
+                    && q.terms.schema == 2
+                    && *chain_id == identity.chain
+                    && *genesis == identity.genesis
+                    && *contract == identity.escrow
+                    && *bytecode == identity.escrow_code_hash
+                    && *template == cec_swap_eth::domain(),
+                "SWAP_BUNDLE_ETH_NETWORK",
+            )?;
+            let key = s.eth_signing.as_ref().ok_or("SWAP_BUNDLE_ETH_SIGNING")?;
+            let address = cec_swap_base::transaction::address_for_key(key.as_bytes())
+                .map_err(|_| "SWAP_BUNDLE_ETH_SIGNING")?;
+            let beneficiary = match c.role {
+                Role::CecContributor => &q.terms.external_claim_destination,
+                Role::ExternalContributor => &q.terms.external_refund_destination,
+            };
+            check(
+                public.eth_address == Some(address)
+                    && c.eth_address.is_none_or(|configured| configured == address)
+                    && beneficiary.as_slice() == address,
+                "SWAP_BUNDLE_ETH_SIGNER",
+            )?;
+        }
+        _ => return Err("SWAP_BUNDLE_PAIR".into()),
+    }
+    check(
+        public.role == c.role
+            && public.identity
+                == SigningKey::from_bytes(s.signing.as_bytes())
+                    .verifying_key()
+                    .to_bytes(),
+        "SWAP_BUNDLE_ACTOR_IDENTITY",
+    )?;
+    check(
+        match c.role {
+            Role::CecContributor => {
+                s.secret
+                    .as_ref()
+                    .is_some_and(|v| v.hashlock() == q.terms.hashlock)
+                    && public.identity == q.terms.cec_identity
+            }
+            Role::ExternalContributor => public.identity == q.terms.external_identity,
+        },
+        "SWAP_BUNDLE_ROLE",
+    )
+}
+
+fn check_adapter_lane(
+    c: &ActorConfig,
+    public: &PublicActor,
+    q: &cec_swap_core::terms::SignedAgreement,
+    raw: &[u8],
+) -> Result<()> {
+    if c.pair == "eth" {
+        let identity = c.eth_identity.as_ref().ok_or("SWAP_BUNDLE_ETH_CONFIG")?;
+        let address = public.eth_address.ok_or("SWAP_BUNDLE_ETH_SIGNER")?;
+        let terms = cec_swap_eth::Terms {
+            funder: q.terms.external_refund_destination.as_slice().try_into()?,
+            recipient: q.terms.external_claim_destination.as_slice().try_into()?,
+            refund_recipient: q.terms.external_refund_destination.as_slice().try_into()?,
+            amount: q.terms.external_gross,
+            hashlock: q.terms.hashlock,
+            refund_at: q.terms.external_expiry,
+            nonce: q.terms.nonce,
+            offer: q.verify()?,
+        };
+        let mut signer_config = c.clone();
+        signer_config.eth_address = Some(address);
+        cec_swap_eth::pair::validate_recovery(
+            raw,
+            identity,
+            &terms,
+            &signer_config.signer(),
+            address,
+            terms.offer,
+        )
+        .map_err(|_| "SWAP_BUNDLE_ETH_ADAPTER_IDENTITY")?;
+    }
+    Ok(())
+}
 // Hex encoding keeps JSON expansion predictable under the existing 16MiB vault cap.
 const MAX_BINARY: usize = 6 * 1024 * 1024;
 const MAX_FILES: usize = 1024;
@@ -30,6 +152,7 @@ const MAX_OBSERVER: u64 = 512 * 1024 * 1024;
 // Keep their existing encrypted objects in one manifest-authenticated sidecar.
 const MAX_NATIVE_ARCHIVE: u64 = 32 * 1024 * 1024;
 const NATIVE_SIDECAR: &str = "native.age";
+const ADAPTER_SIDECAR: &str = "adapter-history";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,6 +210,9 @@ fn native_source(path: &Path) -> Result<File> {
 }
 impl NativeSidecar {
     fn capture(path: &Path) -> Result<Self> {
+        Self::capture_named(path, NATIVE_SIDECAR)
+    }
+    fn capture_named(path: &Path, name: &str) -> Result<Self> {
         let mut file = native_source(path)?;
         let expected = file.metadata()?.len();
         let mut sha = Sha256::new();
@@ -106,29 +232,38 @@ impl NativeSidecar {
             "SWAP_BUNDLE_FILE_CHANGED",
         )?;
         Ok(Self {
-            name: NATIVE_SIDECAR.into(),
+            name: name.into(),
             bytes: length,
             sha256: sha.finalize().into(),
         })
     }
     fn validate(&self) -> Result<()> {
+        self.validate_named(NATIVE_SIDECAR)
+    }
+    fn validate_named(&self, expected: &str) -> Result<()> {
         check(
-            self.name == NATIVE_SIDECAR && self.bytes > 0 && self.bytes <= MAX_NATIVE_ARCHIVE,
+            self.name == expected && self.bytes > 0 && self.bytes <= MAX_NATIVE_ARCHIVE,
             "SWAP_BUNDLE_NATIVE_SIDECAR",
         )
     }
     fn check_file(&self, directory: &Path) -> Result<()> {
-        self.validate()?;
-        let actual = Self::capture(&directory.join(NATIVE_SIDECAR))?;
+        self.check_named_file(directory, NATIVE_SIDECAR)
+    }
+    fn check_named_file(&self, directory: &Path, expected: &str) -> Result<()> {
+        self.validate_named(expected)?;
+        let actual = Self::capture_named(&directory.join(expected), expected)?;
         check(
             actual.bytes == self.bytes && actual.sha256 == self.sha256,
             "SWAP_BUNDLE_MEMBER_HASH",
         )
     }
     fn copy_fresh(&self, directory: &Path, destination: &Path) -> Result<()> {
-        self.check_file(directory)?;
+        self.copy_named_fresh(directory, NATIVE_SIDECAR, destination)
+    }
+    fn copy_named_fresh(&self, directory: &Path, expected: &str, destination: &Path) -> Result<()> {
+        self.check_named_file(directory, expected)?;
         no_symlinks(destination)?;
-        let mut input = native_source(&directory.join(NATIVE_SIDECAR))?;
+        let mut input = native_source(&directory.join(expected))?;
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -157,8 +292,93 @@ impl NativeSidecar {
         )?;
         output.sync_all()?;
         File::open(destination.parent().ok_or("SWAP_BUNDLE_PARENT")?)?.sync_all()?;
-        self.check_file(directory)?;
+        self.check_named_file(directory, expected)?;
         Ok(())
+    }
+}
+// ETH observation journals retain every immutable encrypted snapshot. Keep that
+// exact ancestry outside JSON hex expansion, using the native sidecar's bounded
+// streaming/hash/copy checks. No state is decrypted, compacted or re-created.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdapterSidecar {
+    files: Vec<NativeSidecar>,
+}
+impl AdapterSidecar {
+    fn validate(&self) -> Result<()> {
+        check(
+            !self.files.is_empty() && self.files.len() <= MAX_FILES,
+            "SWAP_BUNDLE_FILES",
+        )?;
+        let mut names = BTreeSet::new();
+        let mut bytes = 0u64;
+        for member in &self.files {
+            check(
+                journal_name(&member.name) && names.insert(&member.name),
+                "SWAP_BUNDLE_MEMBER",
+            )?;
+            member.validate_named(&member.name)?;
+            bytes = bytes.checked_add(member.bytes).ok_or("SWAP_BUNDLE_SIZE")?;
+            check(bytes <= MAX_NATIVE_ARCHIVE, "SWAP_BUNDLE_SIZE")?;
+        }
+        Ok(())
+    }
+    fn capture(source: &Path, directory: &Path) -> Result<Self> {
+        let entries = private_entries(source)?;
+        let mut files = Vec::new();
+        let mut bytes = 0u64;
+        // Census and aggregate bound before creating or copying a sidecar.
+        for entry in entries {
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "SWAP_BUNDLE_MEMBER")?;
+            check(journal_name(&name), "SWAP_BUNDLE_MEMBER")?;
+            let meta = fs::symlink_metadata(entry.path())?;
+            check(
+                meta.is_file() && !meta.file_type().is_symlink(),
+                "SWAP_BUNDLE_REGULAR_FILE",
+            )?;
+            bytes = bytes.checked_add(meta.len()).ok_or("SWAP_BUNDLE_SIZE")?;
+            check(bytes <= MAX_NATIVE_ARCHIVE, "SWAP_BUNDLE_SIZE")?;
+            files.push(NativeSidecar::capture_named(&entry.path(), &name)?);
+        }
+        let sidecar = Self { files };
+        sidecar.validate()?;
+        sidecar.copy_directory(source, &directory.join(ADAPTER_SIDECAR))?;
+        Ok(sidecar)
+    }
+    fn check_directory(&self, directory: &Path) -> Result<()> {
+        self.validate()?;
+        let entries = private_entries(directory)?;
+        check(entries.len() == self.files.len(), "SWAP_BUNDLE_INCOMPLETE")?;
+        let expected: BTreeSet<_> = self.files.iter().map(|m| m.name.as_str()).collect();
+        for entry in entries {
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "SWAP_BUNDLE_MEMBER")?;
+            check(expected.contains(name.as_str()), "SWAP_BUNDLE_MEMBER")?;
+        }
+        for member in &self.files {
+            member.check_named_file(directory, &member.name)?;
+        }
+        Ok(())
+    }
+    fn copy_directory(&self, source: &Path, destination: &Path) -> Result<()> {
+        self.check_directory(source)?;
+        new_dir(destination)?;
+        for member in &self.files {
+            member.copy_named_fresh(source, &member.name, &destination.join(&member.name))?;
+        }
+        self.check_directory(source)?;
+        self.check_directory(destination)
+    }
+    fn check_file(&self, directory: &Path) -> Result<()> {
+        self.check_directory(&directory.join(ADAPTER_SIDECAR))
+    }
+    fn restore(&self, directory: &Path, destination: &Path) -> Result<()> {
+        self.copy_directory(&directory.join(ADAPTER_SIDECAR), destination)
     }
 }
 // Match the maintained CacheLock protocol. Keep this lease through capture,
@@ -270,6 +490,9 @@ struct Bundle {
     native_history: Option<NativeHistory>,
     #[serde(default)]
     native_sidecar: Option<NativeSidecar>,
+    // Absent in all v1 and original inline v2 archives; their interpretation stays unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adapter_sidecar: Option<AdapterSidecar>,
     files: Vec<PortableFile>,
 }
 
@@ -675,14 +898,29 @@ impl Bundle {
     }
     fn validate(&self) -> Result<()> {
         check(
-            self.schema == SCHEMA && matches!(self.pair.as_str(), "btc" | "base"),
+            self.schema == schema_for_pair(&self.pair)?,
             "SWAP_BUNDLE_SCHEMA",
         )?;
         check(self.files.len() <= MAX_FILES, "SWAP_BUNDLE_FILES")?;
         check(
-            self.files.len() + usize::from(self.native_sidecar.is_some()) <= MAX_FILES,
+            self.files.len()
+                + usize::from(self.native_sidecar.is_some())
+                + self.adapter_sidecar.as_ref().map_or(0, |s| s.files.len())
+                <= MAX_FILES,
             "SWAP_BUNDLE_FILES",
         )?;
+        if let Some(sidecar) = &self.adapter_sidecar {
+            check(
+                self.schema == ETH_SCHEMA
+                    && self.pair == "eth"
+                    && !self
+                        .files
+                        .iter()
+                        .any(|f| f.name.starts_with("adapter/private/")),
+                "SWAP_BUNDLE_ADAPTER_SIDECAR",
+            )?;
+            sidecar.validate()?;
+        }
         if let Some(sidecar) = &self.native_sidecar {
             sidecar.validate()?;
             check(
@@ -735,7 +973,8 @@ impl Bundle {
         }
         for prefix in ["actor/private/", "adapter/private/"] {
             check(
-                self.files.iter().any(|f| f.name.starts_with(prefix)),
+                (prefix == "adapter/private/" && self.adapter_sidecar.is_some())
+                    || self.files.iter().any(|f| f.name.starts_with(prefix)),
                 "SWAP_BUNDLE_INCOMPLETE",
             )?;
         }
@@ -917,39 +1156,9 @@ pub(super) fn export_bundle(
     let s: ActorState = serde_json::from_slice(&actor_raw)?;
     let q = s.quote.as_ref().ok_or("SWAP_BUNDLE_QUOTE_REQUIRED")?;
     let agreement = q.verify()?;
-    check(
-        matches!(
-            (&q.terms.external, c.pair.as_str()),
-            (cec_swap_core::terms::ExternalNetwork::Bitcoin { .. }, "btc")
-                | (
-                    cec_swap_core::terms::ExternalNetwork::BaseUsdc { .. },
-                    "base"
-                )
-        ),
-        "SWAP_BUNDLE_PAIR",
-    )?;
     let public_bytes = private_read(&c.directory.join("public.json"), MAX_CONFIG, true)?;
     let public: PublicActor = serde_json::from_slice(&public_bytes)?;
-    check(
-        public.role == c.role
-            && public.identity
-                == SigningKey::from_bytes(s.signing.as_bytes())
-                    .verifying_key()
-                    .to_bytes(),
-        "SWAP_BUNDLE_ACTOR_IDENTITY",
-    )?;
-    check(
-        match c.role {
-            Role::CecContributor => {
-                s.secret
-                    .as_ref()
-                    .is_some_and(|v| v.hashlock() == q.terms.hashlock)
-                    && public.identity == q.terms.cec_identity
-            }
-            Role::ExternalContributor => public.identity == q.terms.external_identity,
-        },
-        "SWAP_BUNDLE_ROLE",
-    )?;
+    check_actor_lane(c, &s, &public)?;
     let engine = SwapEngine::open(&engine_dir, &engine_keys, policy(&q.terms))?;
     check(
         engine.list()?.len() == 1 && engine.status(agreement)?.role == c.role,
@@ -961,6 +1170,7 @@ pub(super) fn export_bundle(
         recovery["agreement"] == serde_json::to_value(agreement)?,
         "SWAP_BUNDLE_ADAPTER_AGREEMENT",
     )?;
+    check_adapter_lane(c, &public, q, &adapter_raw)?;
     let wallet_bytes = private_read(&c.wallet_config(), MAX_CONFIG, true)?;
     let native: Value = serde_json::from_slice(&wallet_bytes)?;
     check(
@@ -1025,8 +1235,11 @@ pub(super) fn export_bundle(
     } else {
         None
     };
+    if native_format == NativeFormat::Legacy && c.pair == "eth" {
+        new_dir(&r.directory)?;
+    }
     let mut bundle = Bundle {
-        schema: SCHEMA.into(),
+        schema: schema_for_pair(&c.pair)?.into(),
         role: c.role,
         pair: c.pair.clone(),
         agreement,
@@ -1038,13 +1251,20 @@ pub(super) fn export_bundle(
         } else {
             None
         },
+        adapter_sidecar: if c.pair == "eth" {
+            Some(AdapterSidecar::capture(&stores[6], &r.directory)?)
+        } else {
+            None
+        },
         files: vec![],
     };
     // Private keys are nested inside the outer standard encrypted vault only.
     bundle.add_directory("actor/private", &stores[0])?;
     bundle.add_directory("actor/keyring", &stores[1])?;
     bundle.push("actor/public.json".into(), public_bytes)?;
-    bundle.add_directory("adapter/private", &stores[6])?;
+    if bundle.adapter_sidecar.is_none() {
+        bundle.add_directory("adapter/private", &stores[6])?;
+    }
     bundle.add_directory("adapter/keyring", &stores[7])?;
     bundle.add_directory("engine/keyring", &engine_keys)?;
     bundle.add_native_keyring(&native_keys)?;
@@ -1079,14 +1299,20 @@ pub(super) fn export_bundle(
                 && op.fault.is_none()
                 && matches!(
                     op.action.as_str(),
-                    "accept" | "fund-cec" | "fund-external" | "claim" | "refund"
+                    "accept"
+                        | "fund-cec"
+                        | "fund-external"
+                        | "claim"
+                        | "refund"
+                        | "withdraw"
+                        | "withdraw-to"
                 ),
             "SWAP_BUNDLE_OPERATION",
         )?;
         bundle.push(format!("metadata/operations/{i}.json"), b)?;
     }
     // These inner archives stay encrypted. No decrypted snapshot is staged on disk.
-    if native_format == NativeFormat::Legacy {
+    if native_format == NativeFormat::Legacy && c.pair != "eth" {
         new_dir(&r.directory)?;
     }
     let inner_engine = r.directory.join("engine.age");
@@ -1104,6 +1330,10 @@ pub(super) fn export_bundle(
     bundle.validate()?;
     actor.check_current()?;
     adapter.check_current()?;
+    if let Some(sidecar) = &bundle.adapter_sidecar {
+        sidecar.check_directory(&stores[6])?;
+        sidecar.check_file(&r.directory)?;
+    }
     engine.status(agreement)?;
     native_capture.check(&r.directory, &native_keys, &bundle)?;
     if let Some(capture) = &history_capture {
@@ -1118,20 +1348,23 @@ pub(super) fn export_bundle(
     let wrapping = EncryptedJournal::create(
         &r.directory.join("recovery-vault"),
         &r.recovery_keyring,
-        SCHEMA.as_bytes(),
+        bundle.schema.as_bytes(),
     )?;
     wrapping.export(&r.directory.join("bundle.age"), &raw)?;
+    if let Some(sidecar) = &bundle.adapter_sidecar {
+        sidecar.check_file(&r.directory)?;
+    }
     if let Some(sidecar) = &bundle.native_sidecar {
         sidecar.check_file(&r.directory)?;
     }
     write_new(
         &r.directory.join("complete.json"),
         &serde_json::to_vec(&json!({
-        "schema":SCHEMA,"archive_sha256":hex::encode(digest(&private_read(&r.directory.join("bundle.age"),
+        "schema":bundle.schema,"archive_sha256":hex::encode(digest(&private_read(&r.directory.join("bundle.age"),
             cec_swap_core::store::MAX_PLAINTEXT + 1024*1024,true)?)),"agreement":hex::encode(agreement)}))?,
     )?;
     Ok(
-        json!({"state":"PORTABLE_ROLE_BUNDLE_EXPORTED","schema":SCHEMA,"role":c.role,
+        json!({"state":"PORTABLE_ROLE_BUNDLE_EXPORTED","schema":bundle.schema,"role":c.role,
         "native_format":native_format,"native_archive_sidecar":bundle.native_sidecar.as_ref().map(|s|s.name.as_str()),
         "recovery_key_required":true,"native_observer_included":false,"external_signer_references_only":c.pair=="base"}),
     )
@@ -1160,7 +1393,7 @@ pub(super) fn import_bundle(
         true,
     )?)?;
     check(
-        complete["schema"] == SCHEMA
+        complete["schema"] == schema_for_pair(&c.pair)?
             && complete["archive_sha256"]
                 == hex::encode(digest(&private_read(
                     &archive,
@@ -1172,6 +1405,10 @@ pub(super) fn import_bundle(
     let raw = EncryptedJournal::read_archive(&r.recovery_keyring, &archive)?;
     let bundle: Bundle = serde_json::from_slice(&raw)?;
     bundle.validate()?;
+    check(complete["schema"] == bundle.schema, "SWAP_BUNDLE_SCHEMA")?;
+    if let Some(sidecar) = &bundle.adapter_sidecar {
+        sidecar.check_file(&r.directory)?;
+    }
     if let Some(sidecar) = &bundle.native_sidecar {
         sidecar.check_file(&r.directory)?;
     }
@@ -1199,7 +1436,9 @@ pub(super) fn import_bundle(
             && source_config.confirmations == c.confirmations
             && serde_json::to_value(&source_config.base_identity)?
                 == serde_json::to_value(&c.base_identity)?
-            && source_config.base_address == c.base_address,
+            && source_config.base_address == c.base_address
+            && source_config.eth_identity == c.eth_identity
+            && source_config.eth_address == c.eth_address,
         "SWAP_BUNDLE_NETWORK_SIGNER",
     )?;
     check(
@@ -1253,14 +1492,7 @@ pub(super) fn import_bundle(
     let q = state.quote.as_ref().ok_or("SWAP_BUNDLE_QUOTE_REQUIRED")?;
     check(q.verify()? == bundle.agreement, "SWAP_BUNDLE_QUOTE")?;
     let public: PublicActor = serde_json::from_slice(&bundle.get("actor/public.json")?)?;
-    check(
-        public.role == c.role
-            && public.identity
-                == SigningKey::from_bytes(state.signing.as_bytes())
-                    .verifying_key()
-                    .to_bytes(),
-        "SWAP_BUNDLE_ACTOR_IDENTITY",
-    )?;
+    check_actor_lane(c, &state, &public)?;
     bundle.restore_native_keyring(&native_keys)?;
     let native_archive = c.run.join("native-original.age");
     if let Some(sidecar) = &bundle.native_sidecar {
@@ -1279,7 +1511,11 @@ pub(super) fn import_bundle(
             None
         }
     };
-    bundle.restore_directory("adapter/private", &c.directory.join("adapter"))?;
+    if let Some(sidecar) = &bundle.adapter_sidecar {
+        sidecar.restore(&r.directory, &c.directory.join("adapter"))?;
+    } else {
+        bundle.restore_directory("adapter/private", &c.directory.join("adapter"))?;
+    }
     bundle.restore_directory("adapter/keyring", &c.directory.join("adapter-keyring"))?;
     let (adapter, adapter_raw) = EncryptedJournal::open(
         &c.directory.join("adapter"),
@@ -1290,6 +1526,7 @@ pub(super) fn import_bundle(
         recovery["agreement"] == serde_json::to_value(bundle.agreement)?,
         "SWAP_BUNDLE_ADAPTER_AGREEMENT",
     )?;
+    check_adapter_lane(c, &public, q, &adapter_raw)?;
     let old_engine_keys = c.directory.join("engine-source-keyring");
     bundle.restore_directory("engine/keyring", &old_engine_keys)?;
     let engine_archive = c.directory.join("engine-original.age");
@@ -1394,7 +1631,7 @@ pub(super) fn import_bundle(
     write_new(
         &c.directory.join("restore-uncertain.json"),
         &serde_json::to_vec(&json!({
-        "schema":SCHEMA,"agreement":hex::encode(bundle.agreement),"engine":"RestoreUncertain",
+        "schema":bundle.schema,"agreement":hex::encode(bundle.agreement),"engine":"RestoreUncertain",
         "native_format":bundle.native_format,"native_disclosure_uncertain":true,
         "native_restart_required":bundle.native_format==NativeFormat::Joint,
         "reconciliation_required":true}))?,
@@ -1406,7 +1643,7 @@ pub(super) fn import_bundle(
     Ok(
         json!({"state":if bundle.native_format==NativeFormat::Joint {
             "PORTABLE_ROOTED_ROLE_BUNDLE_IMPORTED_RESTART_RECONCILIATION_REQUIRED"
-        } else {"PORTABLE_ROLE_BUNDLE_IMPORTED_RECONCILIATION_REQUIRED"},"schema":SCHEMA,
+        } else {"PORTABLE_ROLE_BUNDLE_IMPORTED_RECONCILIATION_REQUIRED"},"schema":bundle.schema,
         "native_format":bundle.native_format,"native_report":native_report,"native_history":native_history_report,
         "role":c.role,"native_disclosure_uncertain":true,"engine_disclosure":"RestoreUncertain"}),
     )
@@ -1457,6 +1694,9 @@ mod tests {
                 base_endpoint: None,
                 base_identity: None,
                 base_address: None,
+                eth_endpoint: None,
+                eth_identity: None,
+                eth_address: None,
                 confirmations: 1,
                 engine_directory: None,
                 engine_keyring: None,
@@ -1507,6 +1747,7 @@ mod tests {
                     external_funding_max: 10,
                     external_claim_max: 10,
                     external_refund_max: 10,
+                    external_withdrawal_max: 0,
                     cec_payer: Role::CecContributor,
                     external_payer: Role::ExternalContributor,
                 },
@@ -1533,6 +1774,7 @@ mod tests {
             let state = ActorState {
                 signing: Secret::from_bytes([1; 32]),
                 bitcoin: Secret::from_bytes([3; 32]),
+                eth_signing: None,
                 secret: Some(secret.clone()),
                 salt: Some(salt.clone()),
                 quote: Some(quote.clone()),
@@ -1551,6 +1793,7 @@ mod tests {
                 receiver: vec![2; 43],
                 bitcoin_key: vec![3; 33],
                 base_address: None,
+                eth_address: None,
             };
             write_new(
                 &directory.join("public.json"),
@@ -1622,12 +1865,676 @@ mod tests {
             export_bundle(&self.config_path, &self.config, &req).unwrap();
             req
         }
+        // Encrypted storage fixture only. No mock journal is funding, canonical
+        // observation, an executed transaction, or a completed ETH withdrawal.
+        fn eth(role: Role) -> Self {
+            let mut f = Self::new();
+            f.config.pair = "eth".into();
+            f.config.role = role;
+            f.config.eth_endpoint = Some("127.0.0.1:8545".parse().unwrap());
+            let identity = cec_swap_eth::Identity {
+                chain: 31337,
+                genesis: [10; 32],
+                escrow: [11; 20],
+                escrow_code_hash: [12; 32],
+                local_fixture: true,
+            };
+            f.config.eth_identity = Some(identity.clone());
+            let cec_key = Secret::from_bytes([13; 32]);
+            let external_key = Secret::from_bytes([14; 32]);
+            let cec_address =
+                cec_swap_base::transaction::address_for_key(cec_key.as_bytes()).unwrap();
+            let external_address =
+                cec_swap_base::transaction::address_for_key(external_key.as_bytes()).unwrap();
+            let (key, address) = match role {
+                Role::CecContributor => (cec_key, cec_address),
+                Role::ExternalContributor => (external_key, external_address),
+            };
+            f.config.eth_address = Some(address);
+            let mut terms = f.quote.terms.clone();
+            terms.schema = 2;
+            terms.external = ExternalNetwork::EthereumEth {
+                chain_id: identity.chain,
+                genesis: identity.genesis,
+                contract: identity.escrow,
+                bytecode: identity.escrow_code_hash,
+                template: cec_swap_eth::domain(),
+            };
+            terms.external_min_receive = terms.external_gross;
+            terms.external_claim_destination = cec_address.to_vec();
+            terms.external_refund_destination = external_address.to_vec();
+            terms.fees.external_withdrawal_max = 10;
+            terms.deadlines =
+                super::super::local_deadlines(false, terms.external_expiry, terms.cec_expiry)
+                    .unwrap();
+            f.quote = SignedAgreement::sign(
+                terms,
+                &SigningKey::from_bytes(&[1; 32]),
+                &SigningKey::from_bytes(&[2; 32]),
+            )
+            .unwrap();
+            let id = f.quote.verify().unwrap();
+            if role == Role::ExternalContributor {
+                for prefix in ["wallets", "keyrings"] {
+                    fs::rename(
+                        f.config.run.join(prefix).join("A"),
+                        f.config.run.join(prefix).join("B"),
+                    )
+                    .unwrap();
+                }
+                let old_config = f.config.run.join("swap-wallet-A.json");
+                let mut native: Value =
+                    serde_json::from_slice(&private_read(&old_config, MAX_CONFIG, true).unwrap())
+                        .unwrap();
+                native["wallet_dir"] = json!(f.config.run.join("wallets/B"));
+                native["keyring_dir"] = json!(f.config.run.join("keyrings/B"));
+                write_new(
+                    &f.config.wallet_config(),
+                    &serde_json::to_vec(&native).unwrap(),
+                )
+                .unwrap();
+            }
+            let (mut actor, actor_raw) = EncryptedJournal::open(
+                &f.config.directory.join("private"),
+                &f.config.directory.join("keyring"),
+            )
+            .unwrap();
+            let mut state: ActorState = serde_json::from_slice(&actor_raw).unwrap();
+            state.eth_signing = Some(key);
+            state.signing = Secret::from_bytes(match role {
+                Role::CecContributor => [1; 32],
+                Role::ExternalContributor => [2; 32],
+            });
+            state.quote = Some(f.quote.clone());
+            if role == Role::ExternalContributor {
+                state.secret = None;
+                state.salt = None;
+            }
+            actor
+                .append(actor.sequence(), &serde_json::to_vec(&state).unwrap())
+                .unwrap();
+            drop(actor);
+            let mut public: PublicActor = serde_json::from_slice(
+                &private_read(&f.config.directory.join("public.json"), MAX_CONFIG, true).unwrap(),
+            )
+            .unwrap();
+            public.role = role;
+            public.identity = SigningKey::from_bytes(state.signing.as_bytes())
+                .verifying_key()
+                .to_bytes();
+            public.eth_address = Some(address);
+            fs::write(
+                f.config.directory.join("public.json"),
+                serde_json::to_vec(&public).unwrap(),
+            )
+            .unwrap();
+            let (mut engine, engine_raw) = EncryptedJournal::open(
+                &f.config.directory.join("engine"),
+                &f.config.directory.join("engine-keyring"),
+            )
+            .unwrap();
+            let mut records: Value = serde_json::from_slice(&engine_raw).unwrap();
+            records["schema"] = json!(2);
+            records["records"][0][0] = json!(id);
+            records["records"][0][1]["quote"] = json!(f.quote);
+            records["records"][0][1]["private_commitment"] = json!(
+                f.quote
+                    .terms
+                    .private_commitment(&Secret::from_bytes([8; 32]))
+                    .unwrap()
+            );
+            records["records"][0][1]["role"] = json!(role);
+            records["records"][0][1]["signers"] = json!(super::super::signers(&f.config));
+            let resolution = match role {
+                Role::CecContributor => cec_swap_core::adapter::ExternalResolution::Claim,
+                Role::ExternalContributor => cec_swap_core::adapter::ExternalResolution::Refund,
+            };
+            let credit = cec_swap_core::adapter::LegState::WithdrawalCredit {
+                locator: vec![16; 32],
+                assurance: cec_swap_core::adapter::Assurance::LocalDevelopment,
+                beneficiary: address,
+                amount: f.quote.terms.external_gross,
+                resolution,
+                withdrawal: cec_swap_core::adapter::WithdrawalState::Failed {
+                    locator: vec![17; 32],
+                },
+            };
+            let cursor = cec_swap_core::adapter::Cursor {
+                height: 1,
+                block_hash: [18; 32],
+                parent_hash: [19; 32],
+                native_time: f.quote.terms.quote_expiry - 1,
+                undo_digest: [20; 32],
+            };
+            // Structural storage fixture; these cursors provide no chain authority.
+            records["records"][0][1]["observation"] = json!(cec_swap_core::adapter::Observation {
+                agreement_digest: id,
+                cec: cec_swap_core::adapter::LegState::Unknown,
+                external: credit,
+                cec_cursor: cursor.clone(),
+                external_cursor: cursor,
+                common_now_latest: f.quote.terms.quote_expiry - 1,
+                observed_at: f.quote.terms.quote_expiry - 1,
+                public_disclosure: None,
+                assumption_failures: vec![],
+            });
+            engine
+                .append(engine.sequence(), &serde_json::to_vec(&records).unwrap())
+                .unwrap();
+            drop(engine);
+            let (mut adapter, _) = EncryptedJournal::open(
+                &f.config.directory.join("adapter"),
+                &f.config.directory.join("adapter-keyring"),
+            )
+            .unwrap();
+            let terms = cec_swap_eth::Terms {
+                funder: external_address,
+                recipient: cec_address,
+                refund_recipient: external_address,
+                amount: f.quote.terms.external_gross,
+                hashlock: f.quote.terms.hashlock,
+                refund_at: f.quote.terms.external_expiry,
+                nonce: f.quote.terms.nonce,
+                offer: id,
+            };
+            let input =
+                cec_swap_eth::withdraw_calldata(terms.id(identity.chain, identity.escrow), address);
+            let plan = cec_swap_base::TransactionPlan {
+                chain: identity.chain,
+                signer: address,
+                to: identity.escrow,
+                value: 0,
+                nonce: 17,
+                calldata_digest: digest(&input),
+                gas: 30_000,
+                max_fee: 2,
+                priority_fee: 1,
+                l1_fee_cap: 0,
+            };
+            let payload = cec_swap_base::transaction::sign_local(
+                &plan,
+                &input,
+                state.eth_signing.as_ref().unwrap().as_bytes(),
+            )
+            .unwrap();
+            let effect = cec_swap_core::adapter::PreparedEffect {
+                action: cec_swap_core::adapter::Action::WithdrawExternal {
+                    destination: address,
+                },
+                agreement_digest: id,
+                adapter_version: 1,
+                payload_digest: digest(&payload),
+                payload,
+                signer: f.config.signer(),
+                fee: 60_000,
+                replacement_of: None,
+            };
+            let intent = hex::encode([21; 32]);
+            let recovery = json!({"agreement":id,"identity":identity,"terms":terms,
+                "signer":f.config.signer(),"signer_address":address,"signer_nonce_origin":0,"funding":([22;32]),
+                "funding_proven":true,"nonces":{"pending":{"17":plan}},"scan_start":1,
+                "disclosure":null,"prepared":{(intent):{"intent":([21;32]),"action":effect.action,
+                "plan":plan,"input":input,"signed":effect,"replacement_of":null,
+                "broadcast_attempted":true}}});
+            adapter
+                .append(adapter.sequence(), &serde_json::to_vec(&recovery).unwrap())
+                .unwrap();
+            drop(adapter);
+            fs::write(&f.config_path, serde_json::to_vec(&f.config).unwrap()).unwrap();
+            f
+        }
         fn destination(&self, label: &str) -> ActorConfig {
             let mut c = self.config.clone();
             c.run = self.root.join(label);
             c.directory = c.run.join("actor-A");
             c
         }
+    }
+
+    #[test]
+    fn eth_encrypted_archive_restores_both_role_keys_pending_bytes_and_unpaid_credit_without_source()
+     {
+        for role in [Role::CecContributor, Role::ExternalContributor] {
+            let f = Fixture::eth(role);
+            let req = f.export("eth-bundle");
+            let request = request(&req).unwrap();
+            let raw = EncryptedJournal::read_archive(
+                &request.recovery_keyring,
+                &request.directory.join("bundle.age"),
+            )
+            .unwrap();
+            let mut bundle: Bundle = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(bundle.schema, ETH_SCHEMA);
+            bundle.schema = SCHEMA.into();
+            assert!(bundle.validate().is_err());
+            let (_, original_actor) = super::super::state(&f.config).unwrap();
+            let original_key = original_actor.eth_signing.unwrap();
+            let (_, original_adapter) = EncryptedJournal::open(
+                &f.config.directory.join("adapter"),
+                &f.config.directory.join("adapter-keyring"),
+            )
+            .unwrap();
+            // Original process/stores are unavailable; only encrypted bundle,
+            // separate recovery keyring and pinned public observer remain.
+            fs::rename(&f.config.run, f.root.join("unavailable-source")).unwrap();
+            let c = f.destination("restored-eth");
+            let result = import_bundle(&f.config_path, &c, &req).unwrap();
+            assert_eq!(result["schema"], ETH_SCHEMA);
+            assert_eq!(result["engine_disclosure"], "RestoreUncertain");
+            let (_, restored_actor) = super::super::state(&c).unwrap();
+            assert_eq!(
+                restored_actor.eth_signing.unwrap().as_bytes(),
+                original_key.as_bytes()
+            );
+            let (_, adapter_bytes) = EncryptedJournal::open(
+                &c.directory.join("adapter"),
+                &c.directory.join("adapter-keyring"),
+            )
+            .unwrap();
+            let restored: Value = serde_json::from_slice(&adapter_bytes).unwrap();
+            assert_eq!(adapter_bytes, original_adapter);
+            assert_eq!(restored["nonces"]["pending"]["17"]["nonce"], 17);
+            let preparation = &restored["prepared"][hex::encode([21; 32])];
+            assert_eq!(preparation["broadcast_attempted"], true);
+            assert!(
+                !preparation["signed"]["payload"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            // The original authenticated encrypted archive retains the observed
+            // credit. Imported live state remains uncertain until chain rescan.
+            let engine_bytes = EncryptedJournal::read_archive(
+                &c.directory.join("engine-source-keyring"),
+                &c.directory.join("engine-original.age"),
+            )
+            .unwrap();
+            let original_engine: Value = serde_json::from_slice(&engine_bytes).unwrap();
+            let credit =
+                &original_engine["records"][0][1]["observation"]["external"]["WithdrawalCredit"];
+            assert_eq!(credit["amount"], 1000);
+            assert_eq!(credit["beneficiary"], json!(c.eth_address.unwrap()));
+            assert!(credit["withdrawal"]["Failed"]["locator"].is_array());
+        }
+    }
+
+    #[test]
+    fn adapter_sidecar_streams_real_encrypted_history_above_failed_native_run_size() {
+        let f = Fixture::new();
+        let source = f.root.join("large-adapter-journal");
+        let keys = f.root.join("large-adapter-keyring");
+        // Standard encrypted journal transport fixture, not native chain evidence.
+        // 435 immutable objects match the failed run census; ciphertext exceeds
+        // its measured 6,676,757 bytes without raising the outer JSON/vault cap.
+        let payload = vec![7u8; 7500];
+        let mut journal = EncryptedJournal::create(&source, &keys, &payload).unwrap();
+        for _ in 1..435 {
+            journal.append(journal.sequence(), &payload).unwrap();
+        }
+        let head = journal.head();
+        let sequence = journal.sequence();
+        let archive = f.root.join("large-adapter-export");
+        new_dir(&archive).unwrap();
+        let sidecar = AdapterSidecar::capture(&source, &archive).unwrap();
+        assert_eq!(sidecar.files.len(), 435);
+        let bytes: u64 = sidecar.files.iter().map(|m| m.bytes).sum();
+        assert!(bytes >= 6_676_757 && bytes > MAX_BINARY as u64);
+        assert!(bytes <= MAX_NATIVE_ARCHIVE);
+        assert!(serde_json::to_vec(&sidecar).unwrap().len() < MAX_CONFIG);
+        sidecar.check_file(&archive).unwrap();
+        let destination = f.root.join("large-adapter-restored");
+        sidecar.restore(&archive, &destination).unwrap();
+        assert!(sidecar.restore(&archive, &destination).is_err());
+        drop(journal);
+        let (restored, raw) = EncryptedJournal::open(&destination, &keys).unwrap();
+        assert_eq!(raw.as_slice(), payload);
+        assert_eq!(restored.head(), head);
+        assert_eq!(restored.sequence(), sequence);
+        drop(restored);
+        let mut duplicate = sidecar.clone();
+        duplicate.files.push(duplicate.files[0].clone());
+        assert!(duplicate.validate().is_err());
+        let mut overflow = sidecar.clone();
+        overflow.files[0].bytes = MAX_NATIVE_ARCHIVE;
+        assert!(overflow.validate().is_err());
+        let mut oversized_census = sidecar.clone();
+        oversized_census.files = vec![sidecar.files[0].clone(); MAX_FILES + 1];
+        assert!(oversized_census.validate().is_err());
+        let mut traversal = sidecar.clone();
+        traversal.files[0].name = "../escaped.age".into();
+        assert!(traversal.validate().is_err());
+        let extra = archive
+            .join(ADAPTER_SIDECAR)
+            .join(format!("{}.age", hex::encode([255; 32])));
+        write_new(&extra, &[1]).unwrap();
+        assert!(sidecar.check_file(&archive).is_err());
+        fs::remove_file(&extra).unwrap();
+        let subdirectory = archive.join(ADAPTER_SIDECAR).join("unexpected-directory");
+        new_dir(&subdirectory).unwrap();
+        assert!(sidecar.check_file(&archive).is_err());
+        fs::remove_dir(&subdirectory).unwrap();
+        let object = archive.join(ADAPTER_SIDECAR).join(&sidecar.files[0].name);
+        let held = f.root.join("held-sidecar-object");
+        fs::rename(&object, &held).unwrap();
+        assert!(sidecar.check_file(&archive).is_err());
+        symlink(&held, &object).unwrap();
+        assert!(sidecar.check_file(&archive).is_err());
+        fs::remove_file(&object).unwrap();
+        fs::rename(&held, &object).unwrap();
+        fs::set_permissions(&object, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(sidecar.check_file(&archive).is_err());
+        fs::set_permissions(&object, fs::Permissions::from_mode(0o600)).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&object)
+            .unwrap()
+            .write_all(&[1])
+            .unwrap();
+        assert!(sidecar.check_file(&archive).is_err());
+        let refused = f.root.join("corrupt-sidecar-refused");
+        assert!(sidecar.restore(&archive, &refused).is_err());
+        assert!(!refused.exists());
+    }
+
+    #[test]
+    fn adapter_sidecar_rejects_aggregate_oversize_and_ambiguous_bundle_members() {
+        let f = Fixture::eth(Role::CecContributor);
+        let source = f.root.join("adapter-over-limit-source");
+        new_dir(&source).unwrap();
+        for value in [31u8, 32] {
+            let path = source.join(format!("{}.age", hex::encode([value; 32])));
+            write_new(&path, &[1]).unwrap();
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(MAX_NATIVE_ARCHIVE / 2 + 1)
+                .unwrap();
+        }
+        let archive = f.root.join("adapter-over-limit-export");
+        new_dir(&archive).unwrap();
+        assert!(AdapterSidecar::capture(&source, &archive).is_err());
+        assert!(!archive.join(ADAPTER_SIDECAR).exists());
+        let captured = f.export("bounded-sidecar");
+        let r = request(&captured).unwrap();
+        let raw =
+            EncryptedJournal::read_archive(&r.recovery_keyring, &r.directory.join("bundle.age"))
+                .unwrap();
+        let mut combined: Bundle = serde_json::from_slice(&raw).unwrap();
+        combined.adapter_sidecar.as_mut().unwrap().files = (0u64..MAX_FILES as u64)
+            .map(|value| NativeSidecar {
+                name: format!("{}.age", hex::encode(digest(&value.to_be_bytes()))),
+                bytes: 1,
+                sha256: [1; 32],
+            })
+            .collect();
+        combined
+            .adapter_sidecar
+            .as_ref()
+            .unwrap()
+            .validate()
+            .unwrap();
+        assert!(combined.validate().is_err()); // Combined inline + sidecar census.
+        let mut overlap: Bundle = serde_json::from_slice(&raw).unwrap();
+        overlap
+            .push(
+                format!("adapter/private/{}.age", hex::encode([33; 32])),
+                vec![1],
+            )
+            .unwrap();
+        assert!(overlap.validate().is_err());
+        let mut legacy: Bundle = serde_json::from_slice(&raw).unwrap();
+        legacy.schema = SCHEMA.into();
+        legacy.pair = "btc".into();
+        assert!(legacy.validate().is_err());
+    }
+
+    #[test]
+    fn original_inline_eth_v2_archive_still_restores_without_sidecar_reinterpretation() {
+        let f = Fixture::eth(Role::ExternalContributor);
+        let captured = f.export("sidecar-v2");
+        let r = request(&captured).unwrap();
+        let raw =
+            EncryptedJournal::read_archive(&r.recovery_keyring, &r.directory.join("bundle.age"))
+                .unwrap();
+        let mut inline: Bundle = serde_json::from_slice(&raw).unwrap();
+        let sidecar = inline.adapter_sidecar.take().unwrap();
+        for member in &sidecar.files {
+            inline
+                .add_file(
+                    &format!("adapter/private/{}", member.name),
+                    &r.directory.join(ADAPTER_SIDECAR).join(&member.name),
+                    true,
+                )
+                .unwrap();
+        }
+        inline.validate().unwrap();
+        let old_wire = serde_json::to_value(&inline).unwrap();
+        assert!(old_wire.get("adapter_sidecar").is_none());
+        let old_directory = f.root.join("original-inline-v2");
+        new_dir(&old_directory).unwrap();
+        let old_keys = f.root.join("original-inline-v2-recovery-keyring");
+        let wrapping = EncryptedJournal::create(
+            &old_directory.join("recovery-vault"),
+            &old_keys,
+            ETH_SCHEMA.as_bytes(),
+        )
+        .unwrap();
+        wrapping
+            .export(
+                &old_directory.join("bundle.age"),
+                &serde_json::to_vec(&old_wire).unwrap(),
+            )
+            .unwrap();
+        drop(wrapping);
+        write_new(
+            &old_directory.join("complete.json"),
+            &serde_json::to_vec(&json!({
+                "schema":ETH_SCHEMA,"agreement":hex::encode(inline.agreement),
+                "archive_sha256":hex::encode(digest(&private_read(&old_directory.join("bundle.age"),
+                    cec_swap_core::store::MAX_PLAINTEXT + 1024*1024, true).unwrap()))
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let request_path = f.root.join("original-inline-v2-import.json");
+        write_new(
+            &request_path,
+            &serde_json::to_vec(&json!({
+                "directory":old_directory,"recovery_keyring":old_keys
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::rename(&f.config.run, f.root.join("inline-v2-source-unavailable")).unwrap();
+        let destination = f.destination("inline-v2-restored");
+        let result = import_bundle(&f.config_path, &destination, &request_path).unwrap();
+        assert_eq!(result["schema"], ETH_SCHEMA);
+        let (_, state) = super::super::state(&destination).unwrap();
+        assert_eq!(state.quote.unwrap().verify().unwrap(), inline.agreement);
+        assert!(state.eth_signing.is_some());
+    }
+
+    #[test]
+    fn eth_bundle_rejects_key_address_role_lane_and_network_substitution() {
+        let f = Fixture::eth(Role::CecContributor);
+        let (_, state) = super::super::state(&f.config).unwrap();
+        let public: PublicActor = serde_json::from_slice(
+            &private_read(&f.config.directory.join("public.json"), MAX_CONFIG, true).unwrap(),
+        )
+        .unwrap();
+        check_actor_lane(&f.config, &state, &public).unwrap();
+        let mut wrong_state = state.clone();
+        wrong_state.eth_signing = None;
+        assert!(check_actor_lane(&f.config, &wrong_state, &public).is_err());
+        wrong_state.eth_signing = Some(Secret::from_bytes([15; 32]));
+        assert!(check_actor_lane(&f.config, &wrong_state, &public).is_err());
+        for field in ["genesis", "escrow", "escrow_code_hash"] {
+            let mut wrong = f.config.clone();
+            let identity = wrong.eth_identity.as_mut().unwrap();
+            match field {
+                "genesis" => identity.genesis[0] ^= 1,
+                "escrow" => identity.escrow[0] ^= 1,
+                _ => identity.escrow_code_hash[0] ^= 1,
+            }
+            assert!(check_actor_lane(&wrong, &state, &public).is_err());
+        }
+        let mut wrong = f.config.clone();
+        wrong.role = Role::ExternalContributor;
+        assert!(check_actor_lane(&wrong, &state, &public).is_err());
+        wrong = f.config.clone();
+        wrong.pair = "base".into();
+        assert!(check_actor_lane(&wrong, &state, &public).is_err());
+        wrong = f.config.clone();
+        wrong.eth_identity.as_mut().unwrap().local_fixture = false;
+        assert!(check_actor_lane(&wrong, &state, &public).is_err());
+        wrong = f.config.clone();
+        wrong.eth_endpoint = Some("192.0.2.1:8545".parse().unwrap());
+        assert!(check_actor_lane(&wrong, &state, &public).is_err());
+        let (_, raw) = EncryptedJournal::open(
+            &f.config.directory.join("adapter"),
+            &f.config.directory.join("adapter-keyring"),
+        )
+        .unwrap();
+        check_adapter_lane(&f.config, &public, &f.quote, &raw).unwrap();
+        let original: Value = serde_json::from_slice(&raw).unwrap();
+        for field in ["identity", "signer", "terms", "nonce", "value", "payload"] {
+            let mut altered = original.clone();
+            let intent = hex::encode([21; 32]);
+            match field {
+                "identity" => altered["identity"]["genesis"][0] = json!(99),
+                "signer" => altered["signer_address"][0] = json!(99),
+                "terms" => altered["terms"]["refund_recipient"][0] = json!(99),
+                "nonce" => altered["prepared"][&intent]["plan"]["nonce"] = json!(18),
+                "value" => altered["prepared"][&intent]["plan"]["value"] = json!(1),
+                _ => altered["prepared"][&intent]["signed"]["payload"][0] = json!(1),
+            }
+            assert!(
+                check_adapter_lane(
+                    &f.config,
+                    &public,
+                    &f.quote,
+                    &serde_json::to_vec(&altered).unwrap(),
+                )
+                .is_err(),
+                "altered {field} must fail before export/import reconciliation"
+            );
+        }
+        let request = f.export("network-bound");
+        wrong = f.destination("wrong-network-import");
+        wrong.eth_identity.as_mut().unwrap().genesis[0] ^= 1;
+        assert!(import_bundle(&f.config_path, &wrong, &request).is_err());
+        assert!(!wrong.run.exists());
+    }
+
+    #[test]
+    fn legacy_base_archive_restores_without_eth_fields_or_schema_reinterpretation() {
+        let mut f = Fixture::new();
+        f.config.pair = "base".into();
+        f.config.base_endpoint = Some("127.0.0.1:8545".parse().unwrap());
+        f.config.base_address = Some([23; 20]);
+        let identity = cec_swap_base::Identity {
+            chain: 31337,
+            token: [24; 20],
+            escrow: [25; 20],
+            token_code_hash: [26; 32],
+            escrow_code_hash: [27; 32],
+            implementation: None,
+            local_fixture: true,
+        };
+        f.config.base_identity = Some(identity.clone());
+        let mut terms = f.quote.terms.clone();
+        terms.external = ExternalNetwork::BaseUsdc {
+            chain_id: identity.chain,
+            token: identity.token,
+            contract: identity.escrow,
+            bytecode: identity.escrow_code_hash,
+            template: cec_swap_base::code_hash(b"CEC-BASE-USDC-SWAP-V1"),
+        };
+        terms.external_claim_destination = [23; 20].to_vec();
+        terms.external_refund_destination = [28; 20].to_vec();
+        terms.deadlines =
+            super::super::local_deadlines(false, terms.external_expiry, terms.cec_expiry).unwrap();
+        f.quote = SignedAgreement::sign(
+            terms,
+            &SigningKey::from_bytes(&[1; 32]),
+            &SigningKey::from_bytes(&[2; 32]),
+        )
+        .unwrap();
+        let id = f.quote.verify().unwrap();
+        let (mut actor, raw) = super::super::state(&f.config).unwrap();
+        let mut state: ActorState = raw;
+        state.quote = Some(f.quote.clone());
+        let old_state = serde_json::to_value(&state).unwrap();
+        assert!(old_state.get("eth_signing").is_none());
+        actor
+            .append(actor.sequence(), &serde_json::to_vec(&old_state).unwrap())
+            .unwrap();
+        drop(actor);
+        let public_path = f.config.directory.join("public.json");
+        let mut public: PublicActor =
+            serde_json::from_slice(&private_read(&public_path, MAX_CONFIG, true).unwrap()).unwrap();
+        public.base_address = f.config.base_address;
+        assert!(
+            serde_json::to_value(&public)
+                .unwrap()
+                .get("eth_address")
+                .is_none()
+        );
+        fs::write(public_path, serde_json::to_vec(&public).unwrap()).unwrap();
+        let (mut engine, raw) = EncryptedJournal::open(
+            &f.config.directory.join("engine"),
+            &f.config.directory.join("engine-keyring"),
+        )
+        .unwrap();
+        let mut records: Value = serde_json::from_slice(&raw).unwrap();
+        records["records"][0][0] = json!(id);
+        records["records"][0][1]["quote"] = json!(f.quote);
+        records["records"][0][1]["private_commitment"] = json!(
+            f.quote
+                .terms
+                .private_commitment(&Secret::from_bytes([8; 32]))
+                .unwrap()
+        );
+        records["records"][0][1]["signers"] = json!(super::super::signers(&f.config));
+        engine
+            .append(engine.sequence(), &serde_json::to_vec(&records).unwrap())
+            .unwrap();
+        drop(engine);
+        let (mut adapter, raw) = EncryptedJournal::open(
+            &f.config.directory.join("adapter"),
+            &f.config.directory.join("adapter-keyring"),
+        )
+        .unwrap();
+        let mut recovery: Value = serde_json::from_slice(&raw).unwrap();
+        recovery["agreement"] = json!(id);
+        adapter
+            .append(adapter.sequence(), &serde_json::to_vec(&recovery).unwrap())
+            .unwrap();
+        drop(adapter);
+        let config = serde_json::to_value(&f.config).unwrap();
+        assert!(config.get("eth_identity").is_none());
+        assert!(config.get("eth_endpoint").is_none());
+        assert!(config.get("eth_address").is_none());
+        fs::write(&f.config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let request_path = f.export("legacy-base");
+        let request = request(&request_path).unwrap();
+        let raw = EncryptedJournal::read_archive(
+            &request.recovery_keyring,
+            &request.directory.join("bundle.age"),
+        )
+        .unwrap();
+        let mut bundle: Bundle = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(bundle.schema, SCHEMA);
+        bundle.schema = ETH_SCHEMA.into();
+        assert!(bundle.validate().is_err());
+        fs::rename(&f.config.run, f.root.join("unavailable-base-source")).unwrap();
+        let destination = f.destination("restored-base");
+        let result = import_bundle(&f.config_path, &destination, &request_path).unwrap();
+        assert_eq!(result["schema"], SCHEMA);
+        let (_, restored) = super::super::state(&destination).unwrap();
+        assert!(restored.eth_signing.is_none());
+        assert_eq!(restored.quote.unwrap().verify().unwrap(), id);
     }
 
     #[test]
@@ -1830,6 +2737,7 @@ mod tests {
             native_format: NativeFormat::Legacy,
             native_history: None,
             native_sidecar: None,
+            adapter_sidecar: None,
             files: vec![],
         };
         assert!(bundle.add_directory("adapter/private", &directory).is_err());
@@ -1950,6 +2858,7 @@ mod tests {
             native_format: NativeFormat::Joint,
             native_history: None,
             native_sidecar: Some(descriptor),
+            adapter_sidecar: None,
             files: vec![],
         };
         ambiguous.push("native/wallet.age".into(), vec![1]).unwrap();
@@ -1995,6 +2904,7 @@ mod tests {
                 private_generation: 7,
             }),
             native_sidecar: None,
+            adapter_sidecar: None,
             files: vec![],
         };
         let lease = HistoryCapture::open(&directory).unwrap();
@@ -2119,6 +3029,7 @@ mod tests {
             native_format: NativeFormat::Joint,
             native_history: None,
             native_sidecar: None,
+            adapter_sidecar: None,
             files: vec![],
         };
         // Exact production member-layout regression only. This fixture's head
@@ -2192,6 +3103,7 @@ mod tests {
             native_format: NativeFormat::Joint,
             native_history: None,
             native_sidecar: None,
+            adapter_sidecar: None,
             files: vec![],
         };
         let mut bundle = empty();

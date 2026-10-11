@@ -15,6 +15,13 @@ pub enum ExternalNetwork {
         genesis: Hash,
         script_template: Hash,
     },
+    EthereumEth {
+        chain_id: u64,
+        genesis: Hash,
+        contract: [u8; 20],
+        bytecode: Hash,
+        template: Hash,
+    },
     BaseUsdc {
         chain_id: u64,
         token: [u8; 20],
@@ -31,8 +38,15 @@ pub struct FeePolicy {
     pub external_funding_max: u128,
     pub external_claim_max: u128,
     pub external_refund_max: u128,
+    /// Gas budget for delivery of resolved native ETH credit; never principal.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub external_withdrawal_max: u128,
     pub cec_payer: Role,
     pub external_payer: Role,
+}
+
+fn is_zero(value: &u128) -> bool {
+    *value == 0
 }
 
 /// Agreed conservative envelopes in common seconds, certified by adapters at
@@ -135,7 +149,16 @@ pub struct Agreement {
 }
 impl Agreement {
     pub fn validate(&self) -> Result<()> {
-        if self.schema != 1
+        let native_eth = matches!(self.external, ExternalNetwork::EthereumEth { .. });
+        if self.schema != if native_eth { 2 } else { 1 }
+            || (!native_eth && self.fees.external_withdrawal_max != 0)
+            || (native_eth
+                && (self.fees.external_withdrawal_max == 0
+                    || self.external_min_receive != self.external_gross
+                    || self.external_claim_destination.len() != 20
+                    || self.external_refund_destination.len() != 20
+                    || self.external_claim_destination.iter().all(|b| *b == 0)
+                    || self.external_refund_destination.iter().all(|b| *b == 0)))
             || self.protocol != 1
             || self.native_suite != 1
             || self.adapter_version != 1
@@ -215,7 +238,11 @@ impl Agreement {
     }
     pub fn canonical(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        let mut b = b"CEC-SWAP-WHOLE-ORDER-v1\0".to_vec();
+        let mut b = if self.schema == 1 {
+            b"CEC-SWAP-WHOLE-ORDER-v1\0".to_vec()
+        } else {
+            b"CEC-SWAP-WHOLE-ORDER-v2\0".to_vec()
+        };
         macro_rules! n {
             ($v:expr) => {
                 b.extend_from_slice(&$v.to_be_bytes())
@@ -236,6 +263,20 @@ impl Agreement {
                 b.push(0);
                 b.extend(genesis);
                 b.extend(script_template);
+            }
+            ExternalNetwork::EthereumEth {
+                chain_id,
+                genesis,
+                contract,
+                bytecode,
+                template,
+            } => {
+                b.push(2);
+                n!(chain_id);
+                b.extend(genesis);
+                b.extend(contract);
+                b.extend(bytecode);
+                b.extend(template);
             }
             ExternalNetwork::BaseUsdc {
                 chain_id,
@@ -260,6 +301,9 @@ impl Agreement {
         n!(self.fees.external_funding_max);
         n!(self.fees.external_claim_max);
         n!(self.fees.external_refund_max);
+        if self.schema == 2 {
+            n!(self.fees.external_withdrawal_max);
+        }
         b.push(self.fees.cec_payer as u8);
         b.push(self.fees.external_payer as u8);
         for d in [

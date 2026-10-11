@@ -4,7 +4,7 @@ pub mod local_rpc;
 #[cfg(feature = "engine-boundary")]
 pub mod pair;
 #[cfg(feature = "engine-boundary")]
-mod transaction;
+pub mod transaction;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use sha3::{Digest, Keccak256};
@@ -21,11 +21,7 @@ pub const SEPOLIA_TOKEN: Address = hex_literal_address("036cbd53842c5426634e7929
 pub const CIRCLE_IMPLEMENTATION_SLOT: Hash =
     hex_literal_hash("7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3");
 const fn nibble(c: u8) -> u8 {
-    if c <= b'9' {
-        c - b'0'
-    } else {
-        c - b'a' + 10
-    }
+    if c <= b'9' { c - b'0' } else { c - b'a' + 10 }
 }
 const fn hex_literal_address(s: &str) -> Address {
     let b = s.as_bytes();
@@ -1014,8 +1010,10 @@ mod tests {
                 .len(),
             2
         );
-        assert!(approval_plan([5; 20], [6; 20], 1_000_000, 1_000_000)
-            .unwrap()
-            .is_empty());
+        assert!(
+            approval_plan([5; 20], [6; 20], 1_000_000, 1_000_000)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

@@ -15,8 +15,28 @@ pub enum Action {
     ClaimCec,
     RefundCec,
     RefundExternal,
+    /// Exact beneficiary-authorized payout destination, bound into intent.
+    WithdrawExternal {
+        destination: [u8; 20],
+    },
 }
 impl Action {
+    /// Stable v1 tags are retained; withdrawal has a new tag and signed intent data.
+    pub fn tag(self) -> u8 {
+        match self {
+            Self::FundCec => 0,
+            Self::FundExternal => 1,
+            Self::ClaimExternal => 2,
+            Self::ClaimCec => 3,
+            Self::RefundCec => 4,
+            Self::RefundExternal => 5,
+            Self::WithdrawExternal { .. } => 6,
+        }
+    }
+    pub fn is_withdrawal(self) -> bool {
+        matches!(self, Self::WithdrawExternal { .. })
+    }
+
     pub fn carries_secret(self) -> bool {
         matches!(self, Self::ClaimExternal | Self::ClaimCec)
     }
@@ -61,6 +81,21 @@ pub struct FundedLeg {
     pub cec_branches: Option<[Hash; 2]>,
 }
 
+/// Resolution is permanent on the observed canonical chain, independently of payment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalResolution {
+    Claim,
+    Refund,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum WithdrawalState {
+    Unpaid,
+    Pending { locator: Vec<u8> },
+    Failed { locator: Vec<u8> },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum LegState {
@@ -84,6 +119,16 @@ pub enum LegState {
     Refunded {
         locator: Vec<u8>,
         assurance: Assurance,
+    },
+    WithdrawalCredit {
+        /// Original claim/refund resolution transaction, not a payment receipt.
+        locator: Vec<u8>,
+        assurance: Assurance,
+        beneficiary: [u8; 20],
+        #[serde(with = "crate::amount")]
+        amount: u128,
+        resolution: ExternalResolution,
+        withdrawal: WithdrawalState,
     },
     Reorged {
         previous_locator: Vec<u8>,
@@ -168,6 +213,17 @@ pub struct SignerCapabilities {
     pub actions: Vec<Action>,
     pub max_fee: u128,
     pub available_fee_reserve: u128,
+}
+
+impl SignerCapabilities {
+    /// Withdrawal capability covers payout destinations. Beneficiary ownership
+    /// and the exact authorized destination are checked by the engine/adapter;
+    /// the engine intent never treats distinct destinations as equivalent.
+    pub fn supports(&self, action: Action) -> bool {
+        self.actions.iter().any(|allowed| {
+            *allowed == action || (allowed.is_withdrawal() && action.is_withdrawal())
+        })
+    }
 }
 
 pub trait SignerProvider {

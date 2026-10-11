@@ -6,10 +6,10 @@ use cec_swap_base::{
     *,
 };
 use cec_swap_core::{
+    Error as CoreError, Secret,
     adapter::*,
     engine::{BranchArtifacts, DisclosureState, LocalPolicy, SwapEngine},
     terms::*,
-    Error as CoreError, Secret,
 };
 use serde::Deserialize;
 use sha2::Digest;
@@ -128,6 +128,7 @@ fn run() -> cec_swap_core::Result<()> {
             external_funding_max: 1_000_000_000_000_000_000,
             external_claim_max: 1_000_000_000_000_000_000,
             external_refund_max: 1_000_000_000_000_000_000,
+            external_withdrawal_max: 0,
             cec_payer: Role::CecContributor,
             external_payer: Role::ExternalContributor,
         },
@@ -283,7 +284,9 @@ fn run() -> cec_swap_core::Result<()> {
         assert!(matches!(observed.external, LegState::Reorged { .. }));
         let effect = pair.prepare_fixture_funding(&a, intent, &signer)?;
         assert!(pair.confirmed_effect(&a, &effect, &observed)?.is_none());
-        println!("{{\"status\":\"PASS\",\"assertion\":\"original receipt recognition refuses canonical removal\",\"native_cec\":\"FIXTURE_ONLY\"}}");
+        println!(
+            "{{\"status\":\"PASS\",\"assertion\":\"original receipt recognition refuses canonical removal\",\"native_cec\":\"FIXTURE_ONLY\"}}"
+        );
         return Ok(());
     }
     if input.phase.starts_with("public-") || input.phase == "identity-change" {

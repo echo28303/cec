@@ -1021,4 +1021,183 @@ while True:time.sleep(1)
                 run.authenticate_halt_prefix(status)
 
 
+    def test_eth_addresses_are_fresh_software_eoas_and_local_grants_are_setup_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'new'
+            run=driver.Driver(self.arguments(path,pair='eth'));path.mkdir()
+            run.configs={who:{'eth_address':None} for who in ('A','B')}
+            for who in ('A','B'):driver.save(path/f'swap-{who}.json',run.configs[who])
+            balances={};calls=[]
+            def rpc(method,params=None):
+                calls.append((method,params))
+                if method=='eth_accounts':return ['0x'+bytes([9]*20).hex()]
+                if method=='anvil_setBalance':balances[params[0]]=params[1];return True
+                if method=='eth_getBalance':return balances[params[0]]
+                self.fail('unexpected RPC')
+            run.rpc=rpc
+            peers=[{'eth_address':[1]*20},{'eth_address':[2]*20}]
+            run.initialize_eth_addresses(peers)
+            self.assertEqual(json.loads((path/'swap-A.json').read_text())['eth_address'],[1]*20)
+            self.assertEqual((path/'swap-A.json').stat().st_mode & 0o777,0o600)
+            self.assertEqual(run.result['eth_local_faucet']['scope'],'LOCAL_SETUP_ONLY_NOT_PAYMENT_EVIDENCE')
+            self.assertFalse(run.result['eth_local_faucet']['unlocked_account_signing'])
+            self.assertFalse(any(method in ('eth_sendTransaction','eth_signTransaction') for method,_ in calls))
+            for unsafe in ([9]*20,[0]*20,[1]*19,[True]*20):
+                with self.assertRaises(driver.Failure):run.initialize_eth_addresses([{'eth_address':unsafe},peers[1]])
+
+    def test_eth_claim_resolves_credit_then_restores_and_withdraws_before_terminal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'new'
+            run=driver.Driver(self.arguments(path,pair='eth',portable_restore='both'));path.mkdir()
+            run.configs={who:{'role':role} for who,role in [('A','CecContributor'),('B','ExternalContributor')]}
+            credit={'beneficiary':[1]*20,'amount':10**18,'resolution':'Claim','withdrawal':'Unpaid'}
+            terminal=[False];calls=[]
+            def actor(who,action,**fields):
+                calls.append((who,action))
+                if action=='withdraw':terminal[0]=True
+                return {'locator':[3 if action=='claim' else 4]*32,'payload_digest':[5]*32}
+            def restore(who):
+                calls.append(('restore',who));run.result.setdefault('portable_restores',{})[who]={}
+            run.actor=actor;run.portable_restore=restore
+            run.observe=lambda who:{'external':{'Claimed':{}} if terminal[0] else {'WithdrawalCredit':credit}}
+            run.wait=lambda label,predicate:predicate()
+            run.external_accounting=lambda stage,funding,who:calls.append(('accounting',stage,who)) or {'stage':stage}
+            run.success_external_claim()
+            self.assertEqual(calls,[('restore','B'),('A','claim'),('accounting','credit','A'),('restore','A'),('A','withdraw')])
+            self.assertEqual(run.eth_resolution_receipt['locator'],[3]*32)
+            self.assertEqual(run.eth_withdrawal_receipt['locator'],[4]*32)
+            self.assertTrue(run.result['portable_restores']['A']['unpaid_ETH_credit_preserved'])
+            self.assertEqual(run.result['eth_withdrawal_credits'],[{'stage':'credit'}])
+
+    def test_eth_wrong_resolution_never_reaches_withdraw_or_restore(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run=driver.Driver(self.arguments(Path(temporary)/'new',pair='eth'))
+            run.observe=lambda who:{'external':{'WithdrawalCredit':{'resolution':'Refund','withdrawal':'Unpaid'}}}
+            run.wait=lambda label,predicate:predicate();run.actor=mock.Mock();run.portable_restore=mock.Mock()
+            with self.assertRaisesRegex(driver.Failure,'UNPAID_CREDIT_STATE'):
+                run.withdraw_eth('A','Claim',restore=True)
+            run.actor.assert_not_called();run.portable_restore.assert_not_called()
+
+    def test_eth_accounting_uses_distinct_exact_funding_resolution_withdrawal_locators(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'new'
+            run=driver.Driver(self.arguments(path,pair='eth'));path.mkdir()
+            run.eth_resolution_receipt={'locator':[2]*32};run.eth_withdrawal_receipt={'locator':[3]*32}
+            request=[]
+            def actor(who,action,**fields):
+                self.assertEqual((who,action),('B','external-accounting'))
+                request.append(json.loads(Path(fields['request']).read_text()));return {'stage':'claimed'}
+            run.actor=actor
+            run.external_accounting('claimed',{'locator':[1]*32})
+            self.assertEqual(request,[{'stage':'claimed','funding_locator':[1]*32,
+                                      'resolution_locator':[2]*32,'withdrawal_locator':[3]*32}])
+
+    def test_eth_withdrawal_signer_capability_is_bound_to_its_own_address(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run=driver.Driver(self.arguments(Path(temporary)/'new',pair='eth'))
+            run.configs={'A':{'role':'CecContributor','eth_address':[1]*20}}
+            caps={'role':'CecContributor','native':{'actions':['FundCec','RefundCec']},
+                  'external':{'actions':['ClaimExternal',{'WithdrawExternal':{'destination':[1]*20}}]}}
+            run.actor=lambda who,action:caps
+            run.user_capabilities('A')
+            caps['external']['actions'][1]['WithdrawExternal']['destination']=[2]*20
+            with self.assertRaisesRegex(driver.Failure,'WITHDRAWAL_AUTHORITY'):run.user_capabilities('A')
+
+    def test_eth_helper_native_funding_is_integer_value_and_has_immutable_payees(self):
+        spec=importlib.util.spec_from_file_location('eth_local_helper',ROOT/'scripts/cec-swap-eth-local.py')
+        eth=importlib.util.module_from_spec(spec);spec.loader.exec_module(eth)
+        sender='0x'+bytes([1]*20).hex();recipient='0x'+bytes([2]*20).hex();escrow='0x'+bytes([3]*20).hex()
+        calls=[]
+        class Rpc:
+            def call(self,method,params=None):
+                calls.append((method,params));return [sender] if method=='eth_accounts' else '0x'+bytes([4]*32).hex()
+            def send(self,*args):calls.append(('send',args));return {'success':True}
+        request={'action':'fund','sender':sender,'escrow':escrow,'recipient':recipient,
+                 'refund_recipient':sender,'amount':10**18,'hashlock':bytes([5]*32).hex(),
+                 'refund_at':2000,'nonce':bytes([6]*32).hex(),'offer':bytes([7]*32).hex()}
+        with mock.patch.object(eth,'data',side_effect=lambda signature,words:signature+':'+','.join(words)):
+            result=eth.execute(Rpc(),request)
+        self.assertTrue(result['success'])
+        sent=next(params for method,params in calls if method=='send')
+        self.assertEqual(sent[0:2],(sender,escrow));self.assertEqual(sent[3],10**18)
+        self.assertTrue(sent[2].startswith('fund(address,address,uint256,bytes32,uint64,bytes32,bytes32)'))
+        self.assertFalse(any(method in ('mint','approve') for method,_ in calls))
+        for value in (1.0,True,-1,'1000000000000000000',1<<256):
+            with self.assertRaises(eth.LocalError):eth.word(value)
+        for url in ('https://127.0.0.1:8545','http://example.com','http://127.0.0.1:8545/path'):
+            with self.assertRaisesRegex(eth.LocalError,'LOCAL_RPC_REQUIRED'):eth.Rpc(url)
+
+
+    def test_eth_helper_refuses_redirects_before_any_off_loopback_connection(self):
+        import http.client
+        import http.server
+        import threading
+        spec=importlib.util.spec_from_file_location('eth_redirect_helper',ROOT/'scripts/cec-swap-eth-local.py')
+        eth=importlib.util.module_from_spec(spec);spec.loader.exec_module(eth)
+        received=[];redirect=[302];connections=[]
+        class RedirectServer(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                received.append(body)
+                if body['method']=='eth_chainId':
+                    payload=json.dumps({'jsonrpc':'2.0','id':1,'result':'0x7a69'}).encode()
+                    self.send_response(200);self.send_header('Content-Length',str(len(payload)))
+                    self.end_headers();self.wfile.write(payload)
+                else:
+                    self.send_response(redirect[0])
+                    self.send_header('Location','http://203.0.113.1:9/forbidden')
+                    self.send_header('Content-Length','0');self.end_headers()
+            def log_message(self,*unused):pass
+        server=http.server.HTTPServer(('127.0.0.1',0),RedirectServer)
+        worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
+        original_connect=http.client.HTTPConnection.connect
+        def guarded_connect(connection):
+            connections.append((connection.host,connection.port))
+            if connection.host!='127.0.0.1':raise AssertionError('off-loopback connection attempted')
+            return original_connect(connection)
+        try:
+            with mock.patch.object(http.client.HTTPConnection,'connect',guarded_connect):
+                rpc=eth.Rpc(f'http://127.0.0.1:{server.server_port}')
+                for code in (301,302,303,307,308):
+                    redirect[0]=code
+                    with self.subTest(status=code):
+                        with self.assertRaisesRegex(eth.LocalError,'LOCAL_RPC_REDIRECT_REFUSED'):
+                            rpc.call('eth_sendRawTransaction',['private-fixture-body'])
+            self.assertEqual(len(connections),6)
+            self.assertTrue(all(host=='127.0.0.1' and port==server.server_port for host,port in connections))
+            self.assertEqual([request['method'] for request in received],
+                             ['eth_chainId']+['eth_sendRawTransaction']*5)
+        finally:
+            server.shutdown();server.server_close();worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+
+
+    def test_eth_claim_credit_accounting_keeps_counterparty_offline_through_disclosure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'new'
+            run=driver.Driver(self.arguments(path,pair='eth',offline_party='B'));path.mkdir()
+            credit={'beneficiary':[1]*20,'amount':10**18,'resolution':'Claim','withdrawal':'Unpaid'}
+            completed=[False];calls=[]
+            def actor(who,action,**fields):
+                self.assertEqual(who,'A','counterparty helper must remain absent until offline catch-up')
+                calls.append((who,action))
+                if action=='external-accounting':
+                    request=json.loads(Path(fields['request']).read_text())
+                    self.assertEqual(request['stage'],'credit')
+                    self.assertEqual(request['resolution_locator'],[2]*32)
+                    return {'stage':'credit'}
+                if action=='withdraw':completed[0]=True
+                return {'locator':[2 if action=='claim' else 3]*32,'payload_digest':[4]*32}
+            def observe(who):
+                self.assertEqual(who,'A','counterparty must not observe secret before its offline interval')
+                calls.append((who,'observe'))
+                return {'external':{'Claimed':{}} if completed[0] else {'WithdrawalCredit':credit}}
+            run.actor=actor;run.observe=observe;run.wait=lambda label,predicate:predicate()
+            run.success_external_claim()
+            self.assertIn(('A','external-accounting'),calls)
+            self.assertIn(('A','withdraw'),calls)
+            self.assertEqual(run.result['eth_withdrawal_credits'],[{'stage':'credit'}])
+            self.assertTrue(all(who=='A' for who,action in calls))
+
+
 if __name__=='__main__':unittest.main()

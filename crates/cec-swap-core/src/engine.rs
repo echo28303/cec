@@ -41,6 +41,21 @@ impl LocalPolicy {
         ) {
             return Err(Error::ProductionDisabled);
         }
+        if let ExternalNetwork::EthereumEth {
+            chain_id,
+            genesis,
+            contract,
+            bytecode,
+            template,
+        } = self.external
+            && (chain_id != 31337
+                || genesis == [0; 32]
+                || contract == [0; 20]
+                || bytecode == [0; 32]
+                || template == [0; 32])
+        {
+            return Err(Error::ProductionDisabled);
+        }
         Ok(())
     }
     fn accepts(&self, a: &Agreement) -> Result<()> {
@@ -79,6 +94,9 @@ impl LocalPolicy {
                     template,
                 },
             ) => (c, t, d, b, v) == (chain_id, token, contract, bytecode, template),
+            (ExternalNetwork::EthereumEth { .. }, ExternalNetwork::EthereumEth { .. }) => {
+                self.external == a.external
+            }
             _ => false,
         };
         if !external_matches {
@@ -129,6 +147,8 @@ pub enum Workflow {
     /// Advisory last observation; external monitoring remains available.
     /// Does not mean both legs refunded or certify permanent funding absence.
     CecRefundedExternalUnfunded,
+    /// The ETH escrow resolved, but the beneficiary has not received payment.
+    WithdrawalRequired,
     Completed,
     Refunded,
     MixedOutcome,
@@ -136,7 +156,7 @@ pub enum Workflow {
     Cancelled,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Status {
     pub schema: u16,
@@ -159,8 +179,77 @@ pub struct Status {
     pub assumption_failures: Vec<AssumptionFailureEvidence>,
     pub cec_gross: u64,
     pub cec_min_receive: u64,
+    #[serde(deserialize_with = "crate::amount::deserialize")]
     pub external_gross: u128,
+    #[serde(deserialize_with = "crate::amount::deserialize")]
     pub external_min_receive: u128,
+}
+
+impl Serialize for Status {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        struct Amount {
+            value: u128,
+            schema: u16,
+        }
+        impl Serialize for Amount {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                if self.schema == 1 {
+                    serializer.serialize_u128(self.value)
+                } else {
+                    crate::amount::serialize(&self.value, serializer)
+                }
+            }
+        }
+        // Retain the exact v1 field order and numeric representation. Native
+        // ETH status can additionally pass through serde_json::Value losslessly.
+        let mut status = serializer.serialize_struct("Status", 21)?;
+        macro_rules! fields {
+            ($($field:ident),* $(,)?) => { $(status.serialize_field(stringify!($field), &self.$field)?;)* };
+        }
+        fields!(
+            schema,
+            swap_id,
+            version,
+            role,
+            cec,
+            external,
+            disclosure,
+            secret_exposed,
+            workflow,
+            cec_cursor,
+            external_cursor,
+            latest_new_exposure,
+            last_freshness_check,
+            pending_effects,
+            next_action,
+            reason,
+            assumption_failures,
+            cec_gross,
+            cec_min_receive
+        );
+        status.serialize_field(
+            "external_gross",
+            &Amount {
+                value: self.external_gross,
+                schema: self.schema,
+            },
+        )?;
+        status.serialize_field(
+            "external_min_receive",
+            &Amount {
+                value: self.external_min_receive,
+                schema: self.schema,
+            },
+        )?;
+        status.end()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -247,7 +336,11 @@ impl SwapEngine {
     pub fn create(directory: &Path, keyring: &Path, policy: LocalPolicy) -> Result<Self> {
         policy.validate()?;
         let state = State {
-            schema: 1,
+            schema: if matches!(policy.external, ExternalNetwork::EthereumEth { .. }) {
+                2
+            } else {
+                1
+            },
             records: BTreeMap::new(),
             intents: BTreeMap::new(),
         };
@@ -272,6 +365,21 @@ impl SwapEngine {
     }
     pub fn version(&self) -> u64 {
         self.journal.sequence()
+    }
+    /// The accepted immutable beneficiary for this local participant. Unlike a
+    /// current credit observation, this remains available for exact-intent
+    /// retries after a successful withdrawal whose acknowledgement was lost.
+    pub fn external_withdrawal_destination(&self, swap: Hash) -> Result<[u8; 20]> {
+        let record = self.state.records.get(&swap).ok_or(Error::Unknown)?;
+        let terms = &record.quote.terms;
+        if !matches!(terms.external, ExternalNetwork::EthereumEth { .. }) {
+            return Err(Error::State);
+        }
+        let destination = match record.role {
+            Role::CecContributor => &terms.external_claim_destination,
+            Role::ExternalContributor => &terms.external_refund_destination,
+        };
+        destination.as_slice().try_into().map_err(|_| Error::Terms)
     }
     pub fn production_enabled(&self) -> bool {
         false
@@ -404,6 +512,8 @@ impl SwapEngine {
         };
         let next_action = if r.cancelled {
             None
+        } else if let Some(action) = withdrawal_suggestion(r) {
+            Some(action)
         } else if let Some(action) = refund_suggestion(r) {
             Some(action)
         } else {
@@ -424,12 +534,12 @@ impl SwapEngine {
             }
         };
         Ok(Status {
-            schema: 1,
+            schema: r.quote.terms.schema,
             swap_id: swap,
             version: self.version(),
             role: r.role,
             cec,
-            external,
+            external: external.clone(),
             disclosure: r.disclosure,
             secret_exposed: r.disclosure != DisclosureState::Private,
             workflow,
@@ -440,10 +550,17 @@ impl SwapEngine {
             pending_effects: r.outbox.iter().filter(|o| o.receipt.is_none()).count(),
             next_action,
             assumption_failures: r.assumption_failures.clone(),
-            reason: if !r.assumption_failures.is_empty() {
+            reason: if let LegState::WithdrawalCredit { withdrawal, .. } = &external {
+                match withdrawal {
+                    WithdrawalState::Unpaid => "ETH_CREDIT_UNPAID_WITHDRAWAL_REQUIRED",
+                    WithdrawalState::Pending { .. } => "ETH_WITHDRAWAL_PENDING_PAYMENT_UNCONFIRMED",
+                    WithdrawalState::Failed { .. } => "ETH_WITHDRAWAL_FAILED_CREDIT_PRESERVED",
+                }
+            } else if !r.assumption_failures.is_empty() {
                 "EXTERNAL_ISSUER_RESTRICTION_ASSUMPTION_FAILURE"
             } else {
                 match workflow {
+                    Workflow::WithdrawalRequired => "ETH_CREDIT_UNPAID_WITHDRAWAL_REQUIRED",
                     Workflow::Completed => "BOTH_CLAIMS_AT_ASSURANCE",
                     Workflow::Refunded => "BOTH_REFUNDS_AT_ASSURANCE",
                     Workflow::MixedOutcome => "ASSUMPTION_FAILURE_MIXED_OUTCOME",
@@ -587,7 +704,10 @@ impl SwapEngine {
     ) -> Result<Receipt> {
         let mut request = b"CEC-SWAP-EFFECT-INTENT-v1\0".to_vec();
         request.extend(swap);
-        request.push(action as u8);
+        request.push(action.tag());
+        if let Action::WithdrawExternal { destination } = action {
+            request.extend(destination);
+        }
         signer_bytes(&mut request, signer);
         if let Some((previous, fee)) = replacement {
             request.extend(previous);
@@ -598,6 +718,7 @@ impl SwapEngine {
         let recovering = replacement.is_some() || retry;
         let r = self.state.records.get(&swap).ok_or(Error::Unknown)?;
         if replacement.is_none()
+            && !action.is_withdrawal()
             && r.outbox
                 .iter()
                 .any(|o| o.effect.action == action && o.intent != intent)
@@ -615,7 +736,8 @@ impl SwapEngine {
         {
             return Err(Error::Intent);
         }
-        if let Some(out) = r.outbox.iter().find(|o| o.intent == intent)
+        if !matches!(r.quote.terms.external, ExternalNetwork::EthereumEth { .. })
+            && let Some(out) = r.outbox.iter().find(|o| o.intent == intent)
             && let Some(receipt) = &out.receipt
         {
             return Ok(receipt.clone());
@@ -635,7 +757,9 @@ impl SwapEngine {
             Action::FundCec | Action::ClaimCec | Action::RefundCec => SignerScheme::CecNative,
             _ => match r.quote.terms.external {
                 ExternalNetwork::Bitcoin { .. } => SignerScheme::BitcoinP2wshV1,
-                ExternalNetwork::BaseUsdc { .. } => SignerScheme::EvmTransaction,
+                ExternalNetwork::BaseUsdc { .. } | ExternalNetwork::EthereumEth { .. } => {
+                    SignerScheme::EvmTransaction
+                }
             },
         };
         if signer.scheme != scheme {
@@ -646,6 +770,14 @@ impl SwapEngine {
         let mut next = self.state.clone();
         let r = next.records.get_mut(&swap).ok_or(Error::Unknown)?;
         install_observation(r, observation)?;
+        if action.is_withdrawal()
+            && replacement.is_none()
+            && !retry
+            && r.outbox.iter().any(|out| out.effect.action.is_withdrawal())
+            && !withdrawal_retryable(r, action)
+        {
+            return Err(Error::Intent);
+        }
         if retry && let Some(receipt) = confirm_retained_effect(r, intent, action, signer, adapter)?
         {
             self.commit(next)?;
@@ -655,11 +787,22 @@ impl SwapEngine {
         // funding authority. Every operation which could still create an effect
         // continues through the original capability, reserve and safety gates.
         let cap = signers.capabilities(signer)?;
-        if cap.reference != *signer || !cap.actions.contains(&action) {
+        if cap.reference != *signer || !cap.supports(action) {
             return Err(Error::Signer);
         }
         let required_fee = fee_for(&r.quote.terms, action);
-        if cap.max_fee < required_fee || cap.available_fee_reserve < required_fee {
+        let delivery_reserve =
+            if matches!(r.quote.terms.external, ExternalNetwork::EthereumEth { .. })
+                && matches!(action, Action::ClaimExternal | Action::RefundExternal)
+            {
+                r.quote.terms.fees.external_withdrawal_max
+            } else {
+                0
+            };
+        let required_reserve = required_fee
+            .checked_add(delivery_reserve)
+            .ok_or(Error::Fee)?;
+        if cap.max_fee < required_fee || cap.available_fee_reserve < required_reserve {
             return Err(Error::Fee);
         }
         if matches!(action, Action::FundCec | Action::FundExternal) {
@@ -870,8 +1013,13 @@ impl SwapEngine {
             })
             .collect::<Result<Vec<_>>>()?;
         let snapshot = WatchOnlySnapshot {
-            schema: 1,
-            kind: "CEC-SWAP-WATCH-ONLY-v1".into(),
+            schema: self.state.schema,
+            kind: if self.state.schema == 1 {
+                "CEC-SWAP-WATCH-ONLY-v1"
+            } else {
+                "CEC-SWAP-WATCH-ONLY-v2"
+            }
+            .into(),
             records,
         };
         let raw = Zeroizing::new(serde_json::to_vec(&snapshot).map_err(|_| Error::Limit)?);
@@ -907,7 +1055,7 @@ impl SwapEngine {
         Ok(engine)
     }
     fn validate_state(&self) -> Result<()> {
-        if self.state.schema != 1
+        if !matches!(self.state.schema, 1 | 2)
             || self.state.records.len() > MAX_SWAPS
             || self.state.intents.len() > MAX_INTENTS
         {
@@ -917,6 +1065,9 @@ impl SwapEngine {
             if r.quote.verify()? != *id
                 || r.private_commitment != r.quote.terms.private_commitment(&r.salt)?
             {
+                return Err(Error::Rollback);
+            }
+            if r.quote.terms.schema != self.state.schema {
                 return Err(Error::Rollback);
             }
             self.policy.accepts(&r.quote.terms)?;
@@ -1129,7 +1280,13 @@ fn decode(raw: &[u8]) -> Result<State> {
         intents: Vec<(Hash, Intent)>,
     }
     let e: Envelope = serde_json::from_slice(raw).map_err(|_| Error::Rollback)?;
-    if e.schema != 1 || e.records.len() > MAX_SWAPS || e.intents.len() > MAX_INTENTS {
+    if !matches!(e.schema, 1 | 2)
+        || e.records
+            .iter()
+            .any(|(_, r)| r.quote.terms.schema != e.schema)
+        || e.records.len() > MAX_SWAPS
+        || e.intents.len() > MAX_INTENTS
+    {
         return Err(Error::Limit);
     }
     let nr = e.records.len();
@@ -1172,13 +1329,16 @@ fn fee_for(a: &Agreement, action: Action) -> u128 {
         Action::FundExternal => a.fees.external_funding_max,
         Action::ClaimExternal => a.fees.external_claim_max,
         Action::RefundExternal => a.fees.external_refund_max,
+        Action::WithdrawExternal { .. } => a.fees.external_withdrawal_max,
         Action::ClaimCec | Action::RefundCec => 0,
     }
 }
 fn validate_recovery_signers(r: &Record, provider: &mut impl SignerProvider) -> Result<()> {
     let external = match r.quote.terms.external {
         ExternalNetwork::Bitcoin { .. } => SignerScheme::BitcoinP2wshV1,
-        ExternalNetwork::BaseUsdc { .. } => SignerScheme::EvmTransaction,
+        ExternalNetwork::BaseUsdc { .. } | ExternalNetwork::EthereumEth { .. } => {
+            SignerScheme::EvmTransaction
+        }
     };
     let required = match r.role {
         Role::CecContributor => [
@@ -1192,13 +1352,44 @@ fn validate_recovery_signers(r: &Record, provider: &mut impl SignerProvider) -> 
     };
     for (action, scheme) in required {
         let fee = fee_for(&r.quote.terms, action);
+        let withdrawal = withdrawal_suggestion_for_resolution(
+            r,
+            if r.role == Role::CecContributor {
+                ExternalResolution::Claim
+            } else {
+                ExternalResolution::Refund
+            },
+        );
+        let withdrawal_fee = if scheme == external && withdrawal.is_some() {
+            r.quote.terms.fees.external_withdrawal_max
+        } else {
+            0
+        };
+        // Funding gas and its recovery gas are distinct obligations. On the
+        // same EVM account, a per-operation check must not spend the reserve
+        // promised to refund and deliver the original principal.
+        let funding_fee = if scheme == external
+            && r.role == Role::ExternalContributor
+            && matches!(r.quote.terms.external, ExternalNetwork::EthereumEth { .. })
+        {
+            r.quote.terms.fees.external_funding_max
+        } else {
+            0
+        };
+        let reserve = fee
+            .checked_add(withdrawal_fee)
+            .and_then(|v| v.checked_add(funding_fee))
+            .ok_or(Error::Fee)?;
         let mut available = false;
         for reference in r.signers.iter().filter(|s| s.scheme == scheme) {
             if let Ok(cap) = provider.capabilities(reference)
                 && cap.reference == *reference
-                && cap.actions.contains(&action)
+                && cap.supports(action)
                 && cap.max_fee >= fee
-                && cap.available_fee_reserve >= fee
+                && cap.available_fee_reserve >= reserve
+                && (withdrawal_fee == 0
+                    || (cap.max_fee >= withdrawal_fee
+                        && withdrawal.is_some_and(|a| cap.supports(a))))
             {
                 available = true;
                 break;
@@ -1216,7 +1407,10 @@ fn validate_effect(
     signer: &SignerRef,
     e: &PreparedEffect,
 ) -> Result<()> {
-    if e.action != action
+    if (action.is_withdrawal()
+        && (!matches!(a.external, ExternalNetwork::EthereumEth { .. })
+            || matches!(action, Action::WithdrawExternal { destination } if destination == [0;20])))
+        || e.action != action
         || e.agreement_digest != a.digest()?
         || e.adapter_version != a.adapter_version
         || e.signer != *signer
@@ -1241,6 +1435,38 @@ fn validate_observation(a: &Agreement, branches: &BranchArtifacts, o: &Observati
                 || (cec && f.cec_branches != Some(branches.hashes())))
         {
             return Err(Error::Observation);
+        }
+    }
+    for (leg, cec) in [(&o.cec, true), (&o.external, false)] {
+        if let LegState::WithdrawalCredit {
+            locator,
+            beneficiary,
+            amount,
+            resolution,
+            withdrawal,
+            ..
+        } = leg
+        {
+            let expected = match resolution {
+                ExternalResolution::Claim => &a.external_claim_destination,
+                ExternalResolution::Refund => &a.external_refund_destination,
+            };
+            if cec
+                || !matches!(a.external, ExternalNetwork::EthereumEth { .. })
+                || locator.is_empty()
+                || locator.len() > 512
+                || expected.as_slice() != beneficiary
+                || *amount != a.external_gross
+                || *amount == 0
+            {
+                return Err(Error::Observation);
+            }
+            if let WithdrawalState::Pending { locator } | WithdrawalState::Failed { locator } =
+                withdrawal
+                && (locator.is_empty() || locator.len() > 512)
+            {
+                return Err(Error::Observation);
+            }
         }
     }
     if let Some(p) = &o.public_disclosure
@@ -1337,6 +1563,37 @@ fn effect_observed_at_assurance(o: &Observation, action: Action) -> bool {
             Action::FundCec | Action::FundExternal | Action::RefundCec | Action::RefundExternal,
             LegState::Refunded { assurance, .. },
         ) => assurance.accepted(),
+        (Action::FundExternal, LegState::WithdrawalCredit { assurance, .. }) => {
+            assurance.accepted()
+        }
+        (
+            Action::ClaimExternal,
+            LegState::WithdrawalCredit {
+                assurance,
+                resolution: ExternalResolution::Claim,
+                ..
+            },
+        )
+        | (
+            Action::RefundExternal,
+            LegState::WithdrawalCredit {
+                assurance,
+                resolution: ExternalResolution::Refund,
+                ..
+            },
+        ) => assurance.accepted(),
+        (
+            Action::WithdrawExternal { .. },
+            LegState::Claimed { assurance, .. } | LegState::Refunded { assurance, .. },
+        ) => assurance.accepted(),
+        (
+            Action::WithdrawExternal { .. },
+            LegState::WithdrawalCredit {
+                assurance,
+                withdrawal: WithdrawalState::Failed { .. },
+                ..
+            },
+        ) => assurance.accepted(),
         _ => false,
     }
 }
@@ -1372,6 +1629,99 @@ fn confirm_retained_effect(
     r.events.push("EXACT_EFFECT_CONFIRMED".into());
     Ok(Some(receipt))
 }
+fn withdrawal_suggestion_for_resolution(
+    r: &Record,
+    resolution: ExternalResolution,
+) -> Option<Action> {
+    if !matches!(r.quote.terms.external, ExternalNetwork::EthereumEth { .. }) {
+        return None;
+    }
+    let destination = match resolution {
+        ExternalResolution::Claim => &r.quote.terms.external_claim_destination,
+        ExternalResolution::Refund => &r.quote.terms.external_refund_destination,
+    };
+    Some(Action::WithdrawExternal {
+        destination: destination.as_slice().try_into().ok()?,
+    })
+}
+fn withdrawal_suggestion(r: &Record) -> Option<Action> {
+    let LegState::WithdrawalCredit {
+        assurance,
+        resolution,
+        withdrawal,
+        ..
+    } = &r.observation.as_ref()?.external
+    else {
+        return None;
+    };
+    let owner = match resolution {
+        ExternalResolution::Claim => Role::CecContributor,
+        ExternalResolution::Refund => Role::ExternalContributor,
+    };
+    if r.role != owner
+        || !assurance.accepted()
+        || matches!(withdrawal, WithdrawalState::Pending { .. })
+    {
+        return None;
+    }
+    withdrawal_suggestion_for_resolution(r, *resolution)
+}
+/// A fresh withdrawal intent is allowed only after the previous attempt's
+/// exact canonical failed transaction has been reconciled. Pending/uncertain
+/// original operations require their own intent retry before any new bytes.
+fn withdrawal_retryable(r: &Record, action: Action) -> bool {
+    if !action.is_withdrawal() {
+        return false;
+    }
+    let Some(Observation {
+        external:
+            LegState::WithdrawalCredit {
+                assurance,
+                withdrawal: WithdrawalState::Failed { locator },
+                ..
+            },
+        ..
+    }) = &r.observation
+    else {
+        return false;
+    };
+    if !assurance.accepted() {
+        return false;
+    }
+    let Some(mut index) = r
+        .outbox
+        .iter()
+        .rposition(|out| out.effect.action.is_withdrawal())
+    else {
+        return false;
+    };
+    let operation = r.outbox[index].effect.action;
+    loop {
+        let out = &r.outbox[index];
+        if out.effect.action != operation {
+            return false;
+        }
+        if out.receipt.as_ref().is_some_and(|receipt| {
+            receipt.locator == *locator && receipt.payload_digest == out.effect.payload_digest
+        }) {
+            return true;
+        }
+        // Follow only the most recent business operation's fee lineage. A
+        // distinct newer operation has no predecessor; an older failed nonce
+        // cannot authorize another payout while that newer operation is pending.
+        let Some(previous) = out.effect.replacement_of else {
+            return false;
+        };
+        let Some(predecessor) = r.outbox[..index]
+            .iter()
+            .rposition(|candidate| candidate.effect.payload_digest == previous)
+        else {
+            return false;
+        };
+        index = predecessor;
+    }
+}
+
 /// Advisory only: maturity comes from the retained authenticated native cursor,
 /// never wall time. Execution still refreshes observations and applies gates.
 fn refund_suggestion(r: &Record) -> Option<Action> {
@@ -1389,7 +1739,7 @@ fn refund_suggestion(r: &Record) -> Option<Action> {
                 ExternalNetwork::Bitcoin { .. } => {
                     o.external_cursor.native_time > a.external_expiry
                 }
-                ExternalNetwork::BaseUsdc { .. } => {
+                ExternalNetwork::BaseUsdc { .. } | ExternalNetwork::EthereumEth { .. } => {
                     o.external_cursor.native_time >= a.external_expiry
                 }
             }) && (assured_funding(&o.external) || o.external == LegState::RefundEligible) =>
@@ -1470,6 +1820,13 @@ fn effect_gates(r: &Record, action: Action, replacing: bool) -> Result<()> {
         Action::RefundExternal if matches!(o.external, LegState::RefundPending { .. }) => {
             o.external = LegState::RefundEligible
         }
+        Action::WithdrawExternal { .. } => {
+            if let LegState::WithdrawalCredit { withdrawal, .. } = &mut o.external
+                && matches!(withdrawal, WithdrawalState::Pending { .. })
+            {
+                *withdrawal = WithdrawalState::Unpaid;
+            }
+        }
         Action::RefundCec if matches!(o.cec, LegState::RefundPending { .. }) => {
             o.cec = LegState::RefundEligible
         }
@@ -1542,8 +1899,10 @@ fn gates(r: &Record, action: Action) -> Result<()> {
             {
                 return Err(Error::State);
             }
-            if matches!(a.external, ExternalNetwork::BaseUsdc { .. })
-                && o.external_cursor.native_time >= a.external_expiry
+            if matches!(
+                a.external,
+                ExternalNetwork::BaseUsdc { .. } | ExternalNetwork::EthereumEth { .. }
+            ) && o.external_cursor.native_time >= a.external_expiry
             {
                 return Err(Error::Deadline);
             }
@@ -1564,12 +1923,36 @@ fn gates(r: &Record, action: Action) -> Result<()> {
                 return Err(Error::Deadline);
             }
         }
+        Action::WithdrawExternal { destination } => {
+            let LegState::WithdrawalCredit {
+                assurance,
+                resolution,
+                withdrawal,
+                ..
+            } = &o.external
+            else {
+                return Err(Error::State);
+            };
+            let owner = match resolution {
+                ExternalResolution::Claim => Role::CecContributor,
+                ExternalResolution::Refund => Role::ExternalContributor,
+            };
+            if !matches!(a.external, ExternalNetwork::EthereumEth { .. })
+                || destination == [0; 20]
+                || r.role != owner
+                || !assurance.accepted()
+                || matches!(withdrawal, WithdrawalState::Pending { .. })
+            {
+                return Err(Error::State);
+            }
+            freshness_gate(a, o)?;
+        }
         Action::RefundExternal => {
             let mature = match a.external {
                 ExternalNetwork::Bitcoin { .. } => {
                     o.external_cursor.native_time > a.external_expiry
                 }
-                ExternalNetwork::BaseUsdc { .. } => {
+                ExternalNetwork::BaseUsdc { .. } | ExternalNetwork::EthereumEth { .. } => {
                     o.external_cursor.native_time >= a.external_expiry
                 }
             };
@@ -1585,6 +1968,9 @@ fn gates(r: &Record, action: Action) -> Result<()> {
 }
 fn workflow(c: &LegState, e: &LegState, d: DisclosureState) -> Workflow {
     match (c, e) {
+        (_, LegState::WithdrawalCredit { assurance, .. }) if assurance.accepted() => {
+            Workflow::WithdrawalRequired
+        }
         (LegState::Claimed { assurance: a, .. }, LegState::Claimed { assurance: b, .. })
             if a.accepted() && b.accepted() =>
         {

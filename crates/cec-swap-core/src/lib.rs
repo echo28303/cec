@@ -1,6 +1,7 @@
 //! Versioned local-only durable orchestration. Chain adapters remain responsible
 //! for independent consensus/receipt validation; RPC assertions are not evidence.
 pub mod adapter;
+mod amount;
 pub mod engine;
 #[cfg(feature = "local-fault-tests")]
 pub mod local_fault;
@@ -58,6 +59,8 @@ pub enum Error {
     Observation,
     #[error("SWAP_ADAPTER_FAILURE")]
     Adapter,
+    #[error("SWAP_EXTERNAL_NONCE_CONFLICT")]
+    NonceConflict,
 }
 
 pub(crate) fn hash(bytes: &[u8]) -> Hash {

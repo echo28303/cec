@@ -2781,6 +2781,7 @@ mod lossless_native_codec_tests {
                 external_funding_max: u128::MAX,
                 external_claim_max: u128::MAX,
                 external_refund_max: u128::MAX,
+                external_withdrawal_max: 0,
                 cec_payer: Role::CecContributor,
                 external_payer: Role::ExternalContributor,
             },

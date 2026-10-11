@@ -122,6 +122,7 @@ mod tests {
                 external_funding_max: 10,
                 external_claim_max: 10,
                 external_refund_max: 10,
+                external_withdrawal_max: 0,
                 cec_payer: Role::CecContributor,
                 external_payer: Role::ExternalContributor,
             },

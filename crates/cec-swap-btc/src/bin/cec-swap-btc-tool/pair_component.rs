@@ -277,6 +277,7 @@ pub(super) fn signed_fixture(
             external_funding_max: 100000,
             external_claim_max: 10000,
             external_refund_max: 10000,
+            external_withdrawal_max: 0,
             cec_payer: Role::CecContributor,
             external_payer: Role::ExternalContributor,
         },

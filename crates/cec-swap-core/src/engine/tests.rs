@@ -75,6 +75,7 @@ fn quote() -> SignedAgreement {
             external_funding_max: 10,
             external_claim_max: 10,
             external_refund_max: 10,
+            external_withdrawal_max: 0,
             cec_payer: Role::CecContributor,
             external_payer: Role::ExternalContributor,
         },
@@ -148,6 +149,9 @@ impl SignerProvider for Signers {
                 Action::ClaimCec,
                 Action::RefundCec,
                 Action::RefundExternal,
+                Action::WithdrawExternal {
+                    destination: [3; 20],
+                },
             ],
             max_fee: 100,
             available_fee_reserve: 100,
@@ -176,6 +180,7 @@ struct Mock {
     secret_exports: usize,
     delay_funding_ms: u64,
     confirmation_digest_override: Option<Hash>,
+    receipt_locator: Vec<u8>,
     validations: usize,
 }
 impl Mock {
@@ -202,6 +207,7 @@ impl Mock {
             secret_exports: 0,
             delay_funding_ms: 0,
             confirmation_digest_override: None,
+            receipt_locator: vec![9],
             validations: 0,
         }
     }
@@ -299,7 +305,10 @@ impl ChainAdapter for Mock {
         if self.prepare_fails {
             return Err(Error::Adapter);
         }
-        let mut payload = vec![action as u8];
+        let mut payload = vec![action.tag()];
+        if let Action::WithdrawExternal { destination } = action {
+            payload.extend(destination);
+        }
         if action.carries_secret() {
             let p = permit.ok_or(Error::State)?;
             let mut stream = self
@@ -420,7 +429,7 @@ impl ChainAdapter for Mock {
             return Err(Error::Adapter);
         }
         Ok(Receipt {
-            locator: vec![9],
+            locator: self.receipt_locator.clone(),
             payload_digest: p.payload_digest,
         })
     }
@@ -611,7 +620,9 @@ fn accepted_quote(f: &Fixture, role: Role, quote: SignedAgreement) -> (SwapEngin
     local.external = quote.terms.external.clone();
     let external_signer = match local.external {
         ExternalNetwork::Bitcoin { .. } => SignerScheme::BitcoinP2wshV1,
-        ExternalNetwork::BaseUsdc { .. } => SignerScheme::EvmTransaction,
+        ExternalNetwork::BaseUsdc { .. } | ExternalNetwork::EthereumEth { .. } => {
+            SignerScheme::EvmTransaction
+        }
     };
     let mut engine = SwapEngine::create(&dir, &key, local).unwrap();
     let mut adapter = Mock::new();
@@ -2446,4 +2457,817 @@ fn first_exposure_caps_each_signed_freshness_bound_and_public_recovery_is_exempt
         e.permit(&public, id, [33; 32], Action::ClaimExternal),
         Err(Error::Stale)
     ));
+}
+
+fn eth_quote() -> SignedAgreement {
+    let mut a = quote().terms;
+    a.schema = 2;
+    a.external = ExternalNetwork::EthereumEth {
+        chain_id: 31337,
+        genesis: [10; 32],
+        contract: [11; 20],
+        bytecode: [12; 32],
+        template: [13; 32],
+    };
+    a.external_min_receive = a.external_gross;
+    a.fees.external_withdrawal_max = 10;
+    a.external_claim_destination = vec![3; 20];
+    a.external_refund_destination = vec![4; 20];
+    a.deadlines.external_refund_earliest = epoch() + 198;
+    SignedAgreement::sign(
+        a,
+        &SigningKey::from_bytes(&[1; 32]),
+        &SigningKey::from_bytes(&[2; 32]),
+    )
+    .unwrap()
+}
+fn credit(resolution: ExternalResolution, withdrawal: WithdrawalState) -> LegState {
+    LegState::WithdrawalCredit {
+        locator: vec![9],
+        assurance: Assurance::LocalDevelopment,
+        beneficiary: match resolution {
+            ExternalResolution::Claim => [3; 20],
+            ExternalResolution::Refund => [4; 20],
+        },
+        amount: 1000,
+        resolution,
+        withdrawal,
+    }
+}
+
+#[test]
+fn static_historical_btc_base_canonical_signatures_and_archive_bytes_unchanged() {
+    for (signed, canonical, archive) in [
+        (
+            include_bytes!("../../fixtures/btc-v1-signed.json").as_slice(),
+            include_str!("../../fixtures/btc-v1-canonical.hex"),
+            include_bytes!("../../fixtures/btc-v1-archive.json").as_slice(),
+        ),
+        (
+            include_bytes!("../../fixtures/base-v1-signed.json").as_slice(),
+            include_str!("../../fixtures/base-v1-canonical.hex"),
+            include_bytes!("../../fixtures/base-v1-archive.json").as_slice(),
+        ),
+    ] {
+        let q = SignedAgreement::from_json(signed).unwrap();
+        assert_eq!(q.terms.schema, 1);
+        assert_eq!(q.terms.fees.external_withdrawal_max, 0);
+        assert_eq!(hex::encode(q.terms.canonical().unwrap()), canonical);
+        assert_eq!(serde_json::to_vec(&q).unwrap(), signed);
+        let state = decode(archive).unwrap();
+        assert_eq!(&*encode(&state).unwrap(), archive);
+        assert_eq!(
+            state.records.keys().next().copied(),
+            Some(q.verify().unwrap())
+        );
+        for r in state.records.values() {
+            assert_eq!(r.quote.verify().unwrap(), q.verify().unwrap());
+        }
+    }
+    for (action, tag) in [
+        (Action::FundCec, 0),
+        (Action::FundExternal, 1),
+        (Action::ClaimExternal, 2),
+        (Action::ClaimCec, 3),
+        (Action::RefundCec, 4),
+        (Action::RefundExternal, 5),
+    ] {
+        assert_eq!(action.tag(), tag);
+    }
+}
+
+#[test]
+fn eth_schema_fee_and_same_chain_id_lane_deployment_binding() {
+    let q = eth_quote();
+    let mut local = policy();
+    local.external = q.terms.external.clone();
+    assert!(local.accepts(&q.terms).is_ok());
+    assert!(
+        q.terms
+            .canonical()
+            .unwrap()
+            .starts_with(b"CEC-SWAP-WHOLE-ORDER-v2\0")
+    );
+    let mut altered = q.clone();
+    altered.terms.fees.external_withdrawal_max += 1;
+    assert_eq!(altered.verify(), Err(Error::Signature));
+    let mut altered = q.clone();
+    altered.terms.schema = 1;
+    assert_eq!(altered.terms.validate(), Err(Error::Terms));
+    let mut old = quote();
+    old.terms.fees.external_withdrawal_max = 1;
+    assert_eq!(old.terms.validate(), Err(Error::Terms));
+    old.terms.fees.external_withdrawal_max = 0;
+    old.terms.schema = 2;
+    assert_eq!(old.terms.validate(), Err(Error::Terms));
+    let mut base = q.terms.clone();
+    base.schema = 1;
+    base.fees.external_withdrawal_max = 0;
+    base.external = ExternalNetwork::BaseUsdc {
+        chain_id: 31337,
+        token: [5; 20],
+        contract: [11; 20],
+        bytecode: [12; 32],
+        template: [13; 32],
+    };
+    assert!(base.validate().is_ok());
+    assert_eq!(local.accepts(&base), Err(Error::Network));
+    assert_ne!(q.terms.digest().unwrap(), base.digest().unwrap());
+    for changed in [
+        ExternalNetwork::EthereumEth {
+            chain_id: 31337,
+            genesis: [20; 32],
+            contract: [11; 20],
+            bytecode: [12; 32],
+            template: [13; 32],
+        },
+        ExternalNetwork::EthereumEth {
+            chain_id: 31337,
+            genesis: [10; 32],
+            contract: [21; 20],
+            bytecode: [12; 32],
+            template: [13; 32],
+        },
+        ExternalNetwork::EthereumEth {
+            chain_id: 31337,
+            genesis: [10; 32],
+            contract: [11; 20],
+            bytecode: [22; 32],
+            template: [13; 32],
+        },
+        ExternalNetwork::EthereumEth {
+            chain_id: 31337,
+            genesis: [10; 32],
+            contract: [11; 20],
+            bytecode: [12; 32],
+            template: [23; 32],
+        },
+    ] {
+        let mut altered = q.clone();
+        altered.terms.external = changed;
+        assert_eq!(altered.verify(), Err(Error::Signature));
+        assert_eq!(local.accepts(&altered.terms), Err(Error::Network));
+    }
+    for denied in [
+        ExternalNetwork::EthereumEth {
+            chain_id: 1,
+            genesis: [10; 32],
+            contract: [11; 20],
+            bytecode: [12; 32],
+            template: [13; 32],
+        },
+        ExternalNetwork::EthereumEth {
+            chain_id: 31337,
+            genesis: [0; 32],
+            contract: [11; 20],
+            bytecode: [12; 32],
+            template: [13; 32],
+        },
+    ] {
+        local.external = denied;
+        assert_eq!(local.validate(), Err(Error::ProductionDisabled));
+    }
+}
+
+#[test]
+fn eth_credit_resolution_requires_delivery_and_authorizes_only_beneficiary_role() {
+    for (role, resolution, destination) in [
+        (Role::CecContributor, ExternalResolution::Claim, [3; 20]),
+        (
+            Role::ExternalContributor,
+            ExternalResolution::Refund,
+            [4; 20],
+        ),
+    ] {
+        let f = Fixture::new();
+        let (mut e, id, mut a) = accepted_quote(&f, role, eth_quote());
+        a.funded = true;
+        a.public = true;
+        a.external_override = Some(credit(resolution, WithdrawalState::Unpaid));
+        let status = e.reconcile(e.version(), id, &mut a).unwrap();
+        assert_eq!(status.workflow, Workflow::WithdrawalRequired);
+        assert!(!status.external.terminal());
+        assert_eq!(
+            status.next_action,
+            Some(Action::WithdrawExternal { destination })
+        );
+        let r = e.state.records.get(&id).unwrap();
+        assert!(
+            gates(
+                r,
+                Action::WithdrawExternal {
+                    destination: [8; 20]
+                }
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            gates(
+                r,
+                Action::WithdrawExternal {
+                    destination: [0; 20]
+                }
+            ),
+            Err(Error::State)
+        );
+        let mut other = r.clone();
+        other.role = if role == Role::CecContributor {
+            Role::ExternalContributor
+        } else {
+            Role::CecContributor
+        };
+        assert_eq!(
+            gates(&other, Action::WithdrawExternal { destination }),
+            Err(Error::State)
+        );
+        assert!(gates(&other, Action::ClaimCec).is_ok() || role == Role::ExternalContributor);
+        assert!(
+            gates(
+                r,
+                if resolution == ExternalResolution::Claim {
+                    Action::ClaimExternal
+                } else {
+                    Action::RefundExternal
+                }
+            )
+            .is_err()
+        );
+        let mut invalid = a.observe(&r.quote.terms).unwrap();
+        if let LegState::WithdrawalCredit { beneficiary, .. } = &mut invalid.external {
+            *beneficiary = [8; 20];
+        }
+        assert_eq!(
+            validate_observation(&r.quote.terms, &r.branches, &invalid),
+            Err(Error::Observation)
+        );
+        invalid = a.observe(&r.quote.terms).unwrap();
+        if let LegState::WithdrawalCredit { amount, .. } = &mut invalid.external {
+            *amount = 999;
+        }
+        assert_eq!(
+            validate_observation(&r.quote.terms, &r.branches, &invalid),
+            Err(Error::Observation)
+        );
+        a.external_override = Some(if resolution == ExternalResolution::Claim {
+            LegState::Claimed {
+                locator: vec![10],
+                assurance: Assurance::LocalDevelopment,
+            }
+        } else {
+            LegState::Refunded {
+                locator: vec![10],
+                assurance: Assurance::LocalDevelopment,
+            }
+        });
+        a.cec_override = a.external_override.clone();
+        let status = e.reconcile(e.version(), id, &mut a).unwrap();
+        assert_eq!(
+            status.workflow,
+            if resolution == ExternalResolution::Claim {
+                Workflow::Completed
+            } else {
+                Workflow::Refunded
+            }
+        );
+    }
+}
+
+#[test]
+fn eth_original_claim_retry_confirms_credit_without_reclaim_or_signer() {
+    let f = Fixture::new();
+    let (mut e, id, mut a) = accepted_quote(&f, Role::CecContributor, eth_quote());
+    a.funded = true;
+    a.lost_response = true;
+    assert_eq!(
+        e.execute(
+            e.version(),
+            [21; 32],
+            id,
+            Action::ClaimExternal,
+            &signer(SignerScheme::EvmTransaction),
+            &mut a,
+            &mut Signers
+        )
+        .err(),
+        Some(Error::Adapter)
+    );
+    let prepares = a.prepares;
+    let submits = a.submits;
+    a.external_override = Some(credit(ExternalResolution::Claim, WithdrawalState::Unpaid));
+    a.public = true;
+    struct Offline;
+    impl SignerProvider for Offline {
+        fn capabilities(&mut self, _: &SignerRef) -> Result<SignerCapabilities> {
+            Err(Error::Signer)
+        }
+    }
+    let receipt = e
+        .execute(
+            0,
+            [21; 32],
+            id,
+            Action::ClaimExternal,
+            &signer(SignerScheme::EvmTransaction),
+            &mut a,
+            &mut Offline,
+        )
+        .unwrap();
+    assert_eq!(receipt.locator, vec![9]);
+    assert_eq!(a.prepares, prepares);
+    assert_eq!(a.submits, submits);
+    assert_eq!(e.status(id).unwrap().workflow, Workflow::WithdrawalRequired);
+}
+
+#[test]
+fn eth_failed_withdrawal_requires_exact_reconciliation_before_alternate_intent() {
+    let f = Fixture::new();
+    let (mut e, id, mut a) = accepted_quote(&f, Role::CecContributor, eth_quote());
+    a.funded = true;
+    a.public = true;
+    a.external_override = Some(credit(ExternalResolution::Claim, WithdrawalState::Unpaid));
+    e.reconcile(e.version(), id, &mut a).unwrap();
+    a.lost_response = true;
+    let action = Action::WithdrawExternal {
+        destination: [3; 20],
+    };
+    let alternate = Action::WithdrawExternal {
+        destination: [8; 20],
+    };
+    assert_eq!(
+        e.execute(
+            e.version(),
+            [31; 32],
+            id,
+            action,
+            &signer(SignerScheme::EvmTransaction),
+            &mut a,
+            &mut Signers
+        )
+        .err(),
+        Some(Error::Adapter)
+    );
+    a.external_override = Some(credit(
+        ExternalResolution::Claim,
+        WithdrawalState::Failed { locator: vec![9] },
+    ));
+    assert_eq!(
+        e.execute(
+            e.version(),
+            [32; 32],
+            id,
+            alternate,
+            &signer(SignerScheme::EvmTransaction),
+            &mut a,
+            &mut Signers
+        )
+        .err(),
+        Some(Error::Intent)
+    );
+    let submits = a.submits;
+    e.execute(
+        0,
+        [31; 32],
+        id,
+        action,
+        &signer(SignerScheme::EvmTransaction),
+        &mut a,
+        &mut Signers,
+    )
+    .unwrap();
+    assert_eq!(a.submits, submits);
+    assert_eq!(
+        e.execute(
+            e.version(),
+            [31; 32],
+            id,
+            alternate,
+            &signer(SignerScheme::EvmTransaction),
+            &mut a,
+            &mut Signers
+        )
+        .err(),
+        Some(Error::Intent)
+    );
+    e.execute(
+        e.version(),
+        [32; 32],
+        id,
+        alternate,
+        &signer(SignerScheme::EvmTransaction),
+        &mut a,
+        &mut Signers,
+    )
+    .unwrap();
+    assert_eq!(a.submits, submits + 1);
+    a.external_override = Some(credit(
+        ExternalResolution::Claim,
+        WithdrawalState::Pending { locator: vec![10] },
+    ));
+    e.reconcile(e.version(), id, &mut a).unwrap();
+    assert_eq!(e.status(id).unwrap().next_action, None);
+    assert_eq!(
+        e.execute(
+            e.version(),
+            [33; 32],
+            id,
+            action,
+            &signer(SignerScheme::EvmTransaction),
+            &mut a,
+            &mut Signers
+        )
+        .err(),
+        Some(Error::Intent)
+    );
+    assert_eq!(
+        e.status(id).unwrap().external,
+        credit(
+            ExternalResolution::Claim,
+            WithdrawalState::Pending { locator: vec![10] }
+        )
+    );
+}
+
+#[test]
+fn eth_withdrawal_credit_portable_restore_preserves_exact_outbox_and_exposure() {
+    let f = Fixture::new();
+    let (mut e, id, mut a) = accepted_quote(&f, Role::CecContributor, eth_quote());
+    a.funded = true;
+    a.public = true;
+    a.external_override = Some(credit(ExternalResolution::Claim, WithdrawalState::Unpaid));
+    e.reconcile(e.version(), id, &mut a).unwrap();
+    a.lost_response = true;
+    let action = Action::WithdrawExternal {
+        destination: [8; 20],
+    };
+    assert!(
+        e.execute(
+            e.version(),
+            [31; 32],
+            id,
+            action,
+            &signer(SignerScheme::EvmTransaction),
+            &mut a,
+            &mut Signers
+        )
+        .is_err()
+    );
+    let archive = f.root.join("recovery.age");
+    e.export_recovery(&archive).unwrap();
+    let digest = e.state.records[&id].outbox[0].effect.payload_digest;
+    let policy = e.policy.clone();
+    drop(e);
+    let (_, key) = f.dirs();
+    let mut restored = SwapEngine::import_recovery(
+        &f.root.join("restored-journal"),
+        &f.root.join("restored-keyring"),
+        &key,
+        &archive,
+        policy,
+    )
+    .unwrap();
+    assert_eq!(restored.state.schema, 2);
+    assert_eq!(
+        restored.state.records[&id].outbox[0].effect.payload_digest,
+        digest
+    );
+    assert_eq!(restored.state.records[&id].outbox[0].effect.action, action);
+    assert!(restored.status(id).unwrap().secret_exposed);
+    let prepares = a.prepares;
+    restored
+        .execute(
+            0,
+            [31; 32],
+            id,
+            action,
+            &signer(SignerScheme::EvmTransaction),
+            &mut a,
+            &mut Signers,
+        )
+        .unwrap();
+    assert_eq!(a.prepares, prepares);
+    assert_eq!(
+        restored.status(id).unwrap().workflow,
+        Workflow::WithdrawalRequired
+    );
+}
+
+#[test]
+fn eth_funding_reserves_resolution_plus_delivery_gas_without_principal_reduction() {
+    struct Limited {
+        reserve: u128,
+        withdrawal: bool,
+    }
+    impl SignerProvider for Limited {
+        fn capabilities(&mut self, reference: &SignerRef) -> Result<SignerCapabilities> {
+            let mut cap = Signers.capabilities(reference)?;
+            cap.available_fee_reserve = self.reserve;
+            if !self.withdrawal {
+                cap.actions.retain(|a| !a.is_withdrawal());
+            }
+            Ok(cap)
+        }
+    }
+    for (role, required) in [(Role::CecContributor, 20), (Role::ExternalContributor, 30)] {
+        let f = Fixture::new();
+        let (e, id, _) = accepted_quote(&f, role, eth_quote());
+        let r = &e.state.records[&id];
+        assert_eq!(
+            validate_recovery_signers(
+                r,
+                &mut Limited {
+                    reserve: required - 1,
+                    withdrawal: true
+                }
+            ),
+            Err(Error::Signer)
+        );
+        assert!(
+            validate_recovery_signers(
+                r,
+                &mut Limited {
+                    reserve: required,
+                    withdrawal: true
+                }
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            validate_recovery_signers(
+                r,
+                &mut Limited {
+                    reserve: 100,
+                    withdrawal: false
+                }
+            ),
+            Err(Error::Signer)
+        );
+        assert_eq!(r.quote.terms.external_gross, 1000);
+        assert_eq!(r.quote.terms.external_min_receive, 1000);
+    }
+}
+
+#[test]
+fn eth_resolution_execution_keeps_delivery_gas_when_reserve_falls_after_funding() {
+    struct Limited;
+    impl SignerProvider for Limited {
+        fn capabilities(&mut self, reference: &SignerRef) -> Result<SignerCapabilities> {
+            let mut cap = Signers.capabilities(reference)?;
+            cap.available_fee_reserve = 19;
+            Ok(cap)
+        }
+    }
+    for (role, action) in [
+        (Role::CecContributor, Action::ClaimExternal),
+        (Role::ExternalContributor, Action::RefundExternal),
+    ] {
+        let f = Fixture::new();
+        let (mut e, id, mut a) = accepted_quote(&f, role, eth_quote());
+        a.funded = true;
+        let version = e.version();
+        assert_eq!(
+            e.execute(
+                version,
+                [81; 32],
+                id,
+                action,
+                &signer(SignerScheme::EvmTransaction),
+                &mut a,
+                &mut Limited
+            )
+            .err(),
+            Some(Error::Fee)
+        );
+        assert_eq!(a.prepares, 0);
+        assert_eq!(a.submits, 0);
+        assert_eq!(e.version(), version);
+    }
+}
+
+#[test]
+fn review_original_failed_after_replacement_allows_alternate_but_not_stale_operation() {
+    let f = Fixture::new();
+    let (mut e, id, mut a) = accepted_quote(&f, Role::CecContributor, eth_quote());
+    a.funded = true;
+    a.public = true;
+    a.external_override = Some(credit(ExternalResolution::Claim, WithdrawalState::Unpaid));
+    e.reconcile(e.version(), id, &mut a).unwrap();
+    let original = Action::WithdrawExternal {
+        destination: [3; 20],
+    };
+    let alternate = Action::WithdrawExternal {
+        destination: [8; 20],
+    };
+    let signer = signer(SignerScheme::EvmTransaction);
+    e.execute(
+        e.version(),
+        [61; 32],
+        id,
+        original,
+        &signer,
+        &mut a,
+        &mut Signers,
+    )
+    .unwrap();
+    let digest = e.state.records[&id].outbox[0].effect.payload_digest;
+    a.external_override = Some(credit(
+        ExternalResolution::Claim,
+        WithdrawalState::Pending { locator: vec![9] },
+    ));
+    a.receipt_locator = vec![10];
+    e.replace(
+        e.version(),
+        [62; 32],
+        id,
+        digest,
+        5,
+        &signer,
+        &mut a,
+        &mut Signers,
+    )
+    .unwrap();
+    assert_eq!(
+        e.state.records[&id].outbox[1].effect.replacement_of,
+        Some(digest)
+    );
+    // The original version is canonically mined and fails; the higher-fee
+    // replacement has only a submission acknowledgement, never a payment.
+    a.external_override = Some(credit(
+        ExternalResolution::Claim,
+        WithdrawalState::Failed { locator: vec![9] },
+    ));
+    a.receipt_locator = vec![11];
+    e.execute(
+        e.version(),
+        [63; 32],
+        id,
+        alternate,
+        &signer,
+        &mut a,
+        &mut Signers,
+    )
+    .unwrap();
+    assert_eq!(e.state.records[&id].outbox[2].effect.replacement_of, None);
+    // Even if an observation retained the old failed receipt, it cannot
+    // authorize another operation while the newer distinct operation exists.
+    assert_eq!(
+        e.execute(
+            e.version(),
+            [64; 32],
+            id,
+            original,
+            &signer,
+            &mut a,
+            &mut Signers
+        )
+        .err(),
+        Some(Error::Intent)
+    );
+    a.external_override = Some(credit(
+        ExternalResolution::Claim,
+        WithdrawalState::Pending { locator: vec![11] },
+    ));
+    assert_eq!(
+        e.execute(
+            e.version(),
+            [65; 32],
+            id,
+            original,
+            &signer,
+            &mut a,
+            &mut Signers
+        )
+        .err(),
+        Some(Error::Intent)
+    );
+}
+
+#[test]
+fn review_full_u128_eth_status_credit_and_archive_roundtrip_losslessly() {
+    for amount in [
+        u64::MAX as u128,
+        u64::MAX as u128 + 1,
+        100_000_000_000_000_000_000,
+        u128::MAX,
+    ] {
+        let f = Fixture::new();
+        let mut q = eth_quote();
+        q.terms.external_gross = amount;
+        q.terms.external_min_receive = amount;
+        let q = SignedAgreement::sign(
+            q.terms,
+            &SigningKey::from_bytes(&[1; 32]),
+            &SigningKey::from_bytes(&[2; 32]),
+        )
+        .unwrap();
+        let (mut e, id, mut a) = accepted_quote(&f, Role::CecContributor, q);
+        let mut credit = credit(ExternalResolution::Claim, WithdrawalState::Unpaid);
+        if let LegState::WithdrawalCredit {
+            amount: credited, ..
+        } = &mut credit
+        {
+            *credited = amount;
+        }
+        a.external_override = Some(credit.clone());
+        e.reconcile(e.version(), id, &mut a).unwrap();
+        let status = e.status(id).unwrap();
+        let value = serde_json::to_value(&status).unwrap();
+        let wrapped = serde_json::json!({"status": status});
+        assert_eq!(wrapped["status"], value);
+        if amount <= u64::MAX as u128 {
+            assert_eq!(value["external_gross"].as_u64(), Some(amount as u64));
+            assert_eq!(
+                value["external"]["WithdrawalCredit"]["amount"].as_u64(),
+                Some(amount as u64)
+            );
+        } else {
+            assert_eq!(
+                value["external_gross"].as_str(),
+                Some(amount.to_string().as_str())
+            );
+            assert_eq!(
+                value["external_min_receive"].as_str(),
+                Some(amount.to_string().as_str())
+            );
+            assert_eq!(
+                value["external"]["WithdrawalCredit"]["amount"].as_str(),
+                Some(amount.to_string().as_str())
+            );
+        }
+        let decoded: Status = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.external_gross, amount);
+        assert_eq!(decoded.external_min_receive, amount);
+        assert_eq!(decoded.external, credit);
+        let raw = encode(&e.state).unwrap();
+        let archived = decode(&raw).unwrap();
+        assert_eq!(archived.records[&id].quote.terms.external_gross, amount);
+        assert_eq!(
+            archived.records[&id].observation.as_ref().unwrap().external,
+            credit
+        );
+        assert_eq!(&*encode(&archived).unwrap(), &*raw);
+        let json = serde_json::to_vec(&credit).unwrap();
+        assert_eq!(serde_json::from_slice::<LegState>(&json).unwrap(), credit);
+    }
+}
+
+#[test]
+fn review_v1_large_status_stays_numeric_and_amount_codec_rejects_lossy_inputs() {
+    let f = Fixture::new();
+    let mut q = quote().terms;
+    q.external = ExternalNetwork::BaseUsdc {
+        chain_id: 31337,
+        token: [11; 20],
+        contract: [12; 20],
+        bytecode: [13; 32],
+        template: [14; 32],
+    };
+    q.external_gross = u128::MAX;
+    q.external_min_receive = u128::MAX;
+    q.deadlines.external_refund_earliest = epoch() + 198;
+    let q = SignedAgreement::sign(
+        q,
+        &SigningKey::from_bytes(&[1; 32]),
+        &SigningKey::from_bytes(&[2; 32]),
+    )
+    .unwrap();
+    let (e, id, _) = accepted_quote(&f, Role::CecContributor, q);
+    let status = e.status(id).unwrap();
+    let bytes = serde_json::to_vec(&status).unwrap();
+    let json = std::str::from_utf8(&bytes).unwrap();
+    assert!(json.contains(&format!("\"external_gross\":{}", u128::MAX)));
+    assert!(json.contains(&format!("\"external_min_receive\":{}", u128::MAX)));
+    let decoded: Status = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(decoded.schema, 1);
+    assert_eq!(decoded.external_gross, u128::MAX);
+    assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
+
+    let base =
+        serde_json::to_value(credit(ExternalResolution::Claim, WithdrawalState::Unpaid)).unwrap();
+    for rejected in [
+        serde_json::json!(1.0),
+        serde_json::json!(1e20),
+        serde_json::json!(-1),
+        serde_json::json!(true),
+        serde_json::Value::Null,
+        serde_json::json!(""),
+        serde_json::json!("00"),
+        serde_json::json!("+1"),
+        serde_json::json!("-1"),
+        serde_json::json!("1.0"),
+        serde_json::json!(" 1"),
+        serde_json::json!("1 "),
+        serde_json::json!("340282366920938463463374607431768211456"),
+    ] {
+        let mut value = base.clone();
+        value["WithdrawalCredit"]["amount"] = rejected;
+        assert!(serde_json::from_value::<LegState>(value).is_err());
+    }
+    for accepted in [serde_json::json!(1000), serde_json::json!("1000")] {
+        let mut value = base.clone();
+        value["WithdrawalCredit"]["amount"] = accepted;
+        assert_eq!(
+            serde_json::from_value::<LegState>(value).unwrap(),
+            credit(ExternalResolution::Claim, WithdrawalState::Unpaid)
+        );
+    }
 }

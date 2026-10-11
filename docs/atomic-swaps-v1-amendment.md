@@ -83,3 +83,46 @@ swaps retain completion and recovery under v1. New example plans default to
 v1.1 with fresh identities; this amendment introduces no in-place activation or
 state migration. Historical C14 qualification is unchanged, and does not qualify
 v1.1. Production capacity and native cryptographic checks are unchanged.
+
+
+## Native Ethereum ETH lane v1.0 (2026-10-11)
+
+Authority: the owner's native ETH atomic-swap implementation and local
+qualification goal. This adds native ETH on Ethereum L1 to the existing pair
+engine. Only isolated Anvil execution is enabled for this qualification; public
+Ethereum transport, signing policy and deployment remain disabled.
+
+The existing CEC contributor/secret-owner role, CEC-long first funding, ETH-short
+second funding, authenticated consensus time and conservative signed deadline
+budgets are unchanged. New qualification networks use
+`cec-frozen-native-swaps-v1.1`; the native escrow, fee and ordinary-capacity
+rules are unchanged. There is no consensus migration for funded historical swaps.
+
+ETH agreements use canonical whole-order schema 2 and a distinct native-ETH
+network tag, binding chain ID, genesis hash, escrow address, runtime code hash
+and protocol domain. Schema 1 BTC/Base signed bytes and archive interpretation
+retain their historical meaning. Principal and signed gas limits use exact
+integer wei. The ETH adapter supports ordinary local secp256k1 EOAs, EIP-1559
+transactions with empty access lists, and checked u128 wei. The Solidity escrow
+uses uint256. Contract-level hostile recipient tests do not establish arbitrary
+contract-wallet signing support.
+
+The immutable ETH contract funds by exact nonzero `msg.value`. Its identifier
+binds the versioned native-ETH domain, chain ID, contract address, actual funder,
+claim and refund beneficiaries, amount, SHA-256 hashlock, expiry, nonce and
+complete agreement commitment. Before expiry, claim resolves once; at or after
+expiry, refund resolves once. Resolution creates a per-swap withdrawal credit
+without calling a recipient. Only that credit's immutable beneficiary may
+withdraw or choose an alternate destination. Failed payment preserves full
+credit; successful payment consumes it once. Claim resolution permanently
+removes the refund right regardless of when withdrawal succeeds.
+
+The shared engine distinguishes funded escrow, resolved unpaid credit, pending
+or failed withdrawal, and completed payment. ETH delivery requires validated
+withdrawal evidence, not merely a claim/refund event. Exposure is persisted
+before secret-bearing effects, retained after failures or reorgs, and imported
+conservatively. ETH schema 2 portable bundles retain the participant's encrypted
+software key, original native history, exact adapter transactions and nonce state,
+credit observations and engine recovery state. Current canonical reconciliation
+is required after restore. Anvil's local latest-block assurance is not public
+Ethereum finality.

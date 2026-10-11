@@ -109,6 +109,28 @@ impl<A: ChainAdapter, S: SignerProvider> SwapConsumer<A, S> {
             signer,
         )
     }
+    /// Pay an already resolved native-ETH credit to its authorized beneficiary.
+    /// The engine verifies the local role and the adapter verifies EOA authority.
+    pub fn withdraw(&mut self, intent: Hash, swap: Hash, signer: &SignerRef) -> Result<Receipt> {
+        let beneficiary = self.engine.external_withdrawal_destination(swap)?;
+        self.withdraw_to(intent, swap, beneficiary, signer)
+    }
+    /// A different destination is an explicit part of this durable business
+    /// intent. It never changes who is authorized to consume the credit.
+    pub fn withdraw_to(
+        &mut self,
+        intent: Hash,
+        swap: Hash,
+        destination: [u8; 20],
+        signer: &SignerRef,
+    ) -> Result<Receipt> {
+        self.execute(
+            intent,
+            swap,
+            Action::WithdrawExternal { destination },
+            signer,
+        )
+    }
     pub fn cancel_unfunded(&mut self, swap: Hash) -> Result<Status> {
         self.engine
             .cancel_unfunded(self.engine.version(), swap, &mut self.adapter)

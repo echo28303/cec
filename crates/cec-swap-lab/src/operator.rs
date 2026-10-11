@@ -12,6 +12,8 @@ pub(super) struct FinancialTerms {
     external_funding_max: String,
     external_claim_max: String,
     external_refund_max: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_withdrawal_max: Option<String>,
 }
 fn decimal(text: &str) -> Result<u128> {
     check(
@@ -34,6 +36,8 @@ impl FinancialTerms {
             external_funding_max: a.fees.external_funding_max.to_string(),
             external_claim_max: a.fees.external_claim_max.to_string(),
             external_refund_max: a.fees.external_refund_max.to_string(),
+            external_withdrawal_max: (a.schema == 2)
+                .then(|| a.fees.external_withdrawal_max.to_string()),
         }
     }
     pub(super) fn apply(&self, a: &mut Agreement, native_fee: u64) -> Result<()> {
@@ -46,22 +50,34 @@ impl FinancialTerms {
         a.fees.external_funding_max = decimal(&self.external_funding_max)?;
         a.fees.external_claim_max = decimal(&self.external_claim_max)?;
         a.fees.external_refund_max = decimal(&self.external_refund_max)?;
+        a.fees.external_withdrawal_max = self
+            .external_withdrawal_max
+            .as_deref()
+            .map(decimal)
+            .transpose()?
+            .unwrap_or(0);
         a.validate()?;
         Ok(())
     }
     fn fixture(pair: &str) -> Result<Self> {
-        check(matches!(pair, "btc" | "base"), "SWAP_LAB_PAIR")?;
+        check(matches!(pair, "btc" | "base" | "eth"), "SWAP_LAB_PAIR")?;
         let btc = pair == "btc";
+        let gross = if pair == "eth" {
+            "1000000000000000000"
+        } else {
+            "1000000"
+        };
         let cap = if btc { "1000" } else { "5000000000000000" };
         Ok(Self {
             cec_gross: 100,
             cec_min_receive: 99,
             cec_native_fee: 1,
-            external_gross: "1000000".into(),
-            external_min_receive: if btc { "999000" } else { "1000000" }.into(),
+            external_gross: gross.into(),
+            external_min_receive: if btc { "999000" } else { gross }.into(),
             external_funding_max: cap.into(),
             external_claim_max: cap.into(),
             external_refund_max: cap.into(),
+            external_withdrawal_max: (pair == "eth").then(|| cap.into()),
         })
     }
 }

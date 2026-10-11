@@ -74,6 +74,12 @@ struct ActorConfig {
     base_endpoint: Option<std::net::SocketAddr>,
     base_identity: Option<cec_swap_base::Identity>,
     base_address: Option<[u8; 20]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    eth_endpoint: Option<std::net::SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    eth_identity: Option<cec_swap_eth::Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    eth_address: Option<[u8; 20]>,
     confirmations: u32,
     engine_directory: Option<PathBuf>,
     engine_keyring: Option<PathBuf>,
@@ -97,6 +103,22 @@ impl ActorConfig {
             port: self.bitcoin_port.ok_or("SWAP_LAB_BTC_CONFIG")?,
         })
     }
+    fn evm_endpoint(&self) -> Result<std::net::SocketAddr> {
+        (if self.pair == "eth" {
+            self.eth_endpoint
+        } else {
+            self.base_endpoint
+        })
+        .ok_or_else(|| "SWAP_LAB_EVM_CONFIG".into())
+    }
+    fn evm_address(&self) -> Result<[u8; 20]> {
+        (if self.pair == "eth" {
+            self.eth_address
+        } else {
+            self.base_address
+        })
+        .ok_or_else(|| "SWAP_LAB_EVM_SIGNER".into())
+    }
     fn signer(&self) -> SignerRef {
         if self.pair == "btc" {
             SignerRef {
@@ -106,8 +128,13 @@ impl ActorConfig {
             }
         } else {
             SignerRef {
-                provider: "local-anvil-unlocked".into(),
-                key_reference: format!("0x{}", hex::encode(self.base_address.unwrap_or([0; 20]))),
+                provider: if self.pair == "eth" {
+                    "local-eth-software"
+                } else {
+                    "local-anvil-unlocked"
+                }
+                .into(),
+                key_reference: format!("0x{}", hex::encode(self.evm_address().unwrap_or([0; 20]))),
                 scheme: SignerScheme::EvmTransaction,
             }
         }
@@ -135,6 +162,8 @@ impl ActorConfig {
 struct ActorState {
     signing: Secret,
     bitcoin: Secret,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    eth_signing: Option<Secret>,
     secret: Option<Secret>,
     salt: Option<Secret>,
     quote: Option<SignedAgreement>,
@@ -156,6 +185,8 @@ struct PublicActor {
     receiver: Vec<u8>,
     bitcoin_key: Vec<u8>,
     base_address: Option<[u8; 20]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    eth_address: Option<[u8; 20]>,
 }
 fn pubkey(s: &ActorState) -> Result<PublicKey> {
     Ok(
@@ -228,10 +259,16 @@ impl LocalSigner {
             (c.role, action),
             (
                 Role::CecContributor,
-                Action::FundCec | Action::RefundCec | Action::ClaimExternal
+                Action::FundCec
+                    | Action::RefundCec
+                    | Action::ClaimExternal
+                    | Action::WithdrawExternal { .. }
             ) | (
                 Role::ExternalContributor,
-                Action::FundExternal | Action::RefundExternal | Action::ClaimCec
+                Action::FundExternal
+                    | Action::RefundExternal
+                    | Action::ClaimCec
+                    | Action::WithdrawExternal { .. }
             )
         ) {
             return Err(cec_swap_core::Error::Signer);
@@ -275,7 +312,7 @@ fn public_capabilities(c: &SignerCapabilities) -> Value {
 }
 impl SignerProvider for LocalSigner {
     fn capabilities(&mut self, r: &SignerRef) -> cec_swap_core::Result<SignerCapabilities> {
-        let actions = if r == &self.c.native_signer() {
+        let mut actions = if r == &self.c.native_signer() {
             match self.c.role {
                 Role::CecContributor => vec![Action::FundCec, Action::RefundCec],
                 Role::ExternalContributor => vec![Action::ClaimCec],
@@ -288,6 +325,11 @@ impl SignerProvider for LocalSigner {
         } else {
             return Err(cec_swap_core::Error::Signer);
         };
+        if self.c.pair == "eth" && r == &self.c.signer() {
+            actions.push(Action::WithdrawExternal {
+                destination: self.c.eth_address.ok_or(cec_swap_core::Error::Signer)?,
+            });
+        }
         let (max_fee, reserve) = if r.scheme == SignerScheme::CecNative {
             (1, 1)
         } else if self.c.pair == "btc" {
@@ -310,7 +352,9 @@ impl SignerProvider for LocalSigner {
             (1000, reserve)
         } else {
             let rpc = cec_swap_base::local_rpc::LocalRpc::new(
-                self.c.base_endpoint.ok_or(cec_swap_core::Error::Signer)?,
+                self.c
+                    .evm_endpoint()
+                    .map_err(|_| cec_swap_core::Error::Signer)?,
             )
             .map_err(|_| cec_swap_core::Error::Signer)?;
             let v = rpc
@@ -319,7 +363,11 @@ impl SignerProvider for LocalSigner {
                     json!([
                         format!(
                             "0x{}",
-                            hex::encode(self.c.base_address.ok_or(cec_swap_core::Error::Signer)?)
+                            hex::encode(
+                                self.c
+                                    .evm_address()
+                                    .map_err(|_| cec_swap_core::Error::Signer)?
+                            )
                         ),
                         "latest"
                     ]),
@@ -393,7 +441,7 @@ impl<A: ChainAdapter> CrashAdapter<A> {
         if e.action == Action::ClaimExternal
             && matches!(
                 self.inner.external_network(),
-                ExternalNetwork::BaseUsdc { .. }
+                ExternalNetwork::BaseUsdc { .. } | ExternalNetwork::EthereumEth { .. }
             )
             && std::env::var("CEC_SWAP_LOCAL_FAULT_POINT").as_deref() == Ok("adapter-prepare-after")
         {
@@ -411,7 +459,7 @@ impl<A: ChainAdapter> CrashAdapter<A> {
                 return Err(cec_swap_core::Error::Terms);
             }
             let data = serde_json::to_vec(&json!({"schema":1,
-                "stage":"BASE_SECRET_RPC_SIGNED_VERIFIED_DURABLE_PREPARATION_RETURNED",
+                "stage":if matches!(self.inner.external_network(),ExternalNetwork::EthereumEth{..}) {"ETH_SECRET_SIGNED_VERIFIED_DURABLE_PREPARATION_RETURNED"} else {"BASE_SECRET_RPC_SIGNED_VERIFIED_DURABLE_PREPARATION_RETURNED"},
                 "action":"ClaimExternal","agreement_digest_hex":hex::encode(e.agreement_digest),
                 "payload_sha256":hex::encode(e.payload_digest),"signed_payload_bytes":e.payload.len(),
                 "transaction_type":2,"maximum_fee_wei":e.fee.to_string()}))
@@ -621,6 +669,20 @@ fn operate<A: ChainAdapter>(
         } else {
             Action::RefundExternal
         }),
+        "withdraw" | "withdraw-to" => {
+            check(c.pair == "eth", "SWAP_LAB_ETH_WITHDRAWAL_ONLY")?;
+            let destination = if op.action == "withdraw-to" {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Withdrawal {
+                    destination: [u8; 20],
+                }
+                read::<Withdrawal>(op.request.as_deref().ok_or("SWAP_LAB_REQUEST")?)?.destination
+            } else {
+                c.eth_address.ok_or("SWAP_LAB_ETH_SIGNER")?
+            };
+            Some(Action::WithdrawExternal { destination })
+        }
         #[cfg(feature = "local-fault-tests")]
         "capability-probe" => probe.as_ref().map(|p| p.action),
         _ => None,
@@ -707,7 +769,7 @@ fn operate<A: ChainAdapter>(
             )?;
             json!({"state":"ACCEPTED","swap_id":hex::encode(swap)})
         }
-        "observe" | "resume" => {
+        "observe" | "watch" | "resume" => {
             let status = consumer.watch(swap)?;
             let cec_ready = status
                 .cec_cursor
@@ -733,25 +795,8 @@ fn operate<A: ChainAdapter>(
             consumer.export_recovery(op.output.as_deref().ok_or("SWAP_LAB_OUTPUT")?)?;
             json!({"state":"ENCRYPTED_EXPORT_WRITTEN"})
         }
-        "fund-cec" | "fund-external" | "claim" | "refund" => {
-            let action = match op.action.as_str() {
-                "fund-cec" => Action::FundCec,
-                "fund-external" => Action::FundExternal,
-                "claim" => {
-                    if c.role == Role::CecContributor {
-                        Action::ClaimExternal
-                    } else {
-                        Action::ClaimCec
-                    }
-                }
-                _ => {
-                    if c.role == Role::CecContributor {
-                        Action::RefundCec
-                    } else {
-                        Action::RefundExternal
-                    }
-                }
-            };
+        "fund-cec" | "fund-external" | "claim" | "refund" | "withdraw" | "withdraw-to" => {
+            let action = executing_action.ok_or("SWAP_LAB_ACTION")?;
             let signer = if matches!(
                 action,
                 Action::FundCec | Action::ClaimCec | Action::RefundCec
@@ -858,9 +903,28 @@ fn native_accounting(
 fn run(config: &Path, op: Operation) -> Result<Value> {
     let c: ActorConfig = read(config)?;
     check(
-        matches!(c.pair.as_str(), "btc" | "base") && c.confirmations > 0,
+        matches!(c.pair.as_str(), "btc" | "base" | "eth") && c.confirmations > 0,
         "SWAP_LAB_CONFIG",
     )?;
+    if c.pair == "eth" {
+        check(
+            c.base_endpoint.is_none() && c.base_identity.is_none() && c.base_address.is_none(),
+            "SWAP_LAB_CROSS_LANE_CONFIG",
+        )?;
+    } else {
+        check(
+            c.eth_endpoint.is_none() && c.eth_identity.is_none() && c.eth_address.is_none(),
+            "SWAP_LAB_CROSS_LANE_CONFIG",
+        )?;
+    }
+    if op.action == "eth-identity" {
+        check(c.pair == "eth", "SWAP_LAB_ETH_CONFIG")?;
+        let escrow: [u8; 20] = read(op.request.as_deref().ok_or("SWAP_LAB_REQUEST")?)?;
+        let rpc = cec_swap_base::local_rpc::LocalRpc::new(c.evm_endpoint()?)?;
+        return Ok(serde_json::to_value(cec_swap_eth::Identity::from_rpc(
+            &rpc, escrow,
+        )?)?);
+    }
     if op.action == "export-bundle" {
         return recovery_bundle::export_bundle(
             config,
@@ -917,6 +981,11 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
         let s = ActorState {
             signing: Secret::generate()?,
             bitcoin: Secret::generate()?,
+            eth_signing: if c.pair == "eth" {
+                Some(Secret::generate()?)
+            } else {
+                None
+            },
             secret: if c.role == Role::CecContributor {
                 Some(Secret::generate()?)
             } else {
@@ -938,6 +1007,11 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
             receiver: raw,
             bitcoin_key: pubkey(&s)?.to_bytes(),
             base_address: c.base_address,
+            eth_address: s
+                .eth_signing
+                .as_ref()
+                .map(|key| cec_swap_base::transaction::address_for_key(key.as_bytes()))
+                .transpose()?,
         };
         EncryptedJournal::create(
             &c.directory.join("private"),
@@ -950,6 +1024,17 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
         );
     }
     let (mut j, mut s) = state(&c)?;
+    if c.pair == "eth" {
+        check(
+            cec_swap_base::transaction::address_for_key(
+                s.eth_signing
+                    .as_ref()
+                    .ok_or("SWAP_LAB_ETH_SIGNER")?
+                    .as_bytes(),
+            )? == c.evm_address()?,
+            "SWAP_LAB_ETH_SIGNER_IDENTITY",
+        )?;
+    }
     if matches!(op.action.as_str(), "list" | "status") {
         let path = c
             .engine_directory
@@ -1025,6 +1110,23 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
                 999_000,
                 1_000,
             )
+        } else if c.pair == "eth" {
+            let i = c.eth_identity.as_ref().ok_or("SWAP_LAB_ETH_CONFIG")?;
+            i.permit_write()?;
+            (
+                ExternalNetwork::EthereumEth {
+                    chain_id: i.chain,
+                    genesis: i.genesis,
+                    contract: i.escrow,
+                    bytecode: i.escrow_code_hash,
+                    template: cec_swap_eth::domain(),
+                },
+                me.eth_address.ok_or("SWAP_LAB_ETH_CONFIG")?.to_vec(),
+                peer.eth_address.ok_or("SWAP_LAB_ETH_CONFIG")?.to_vec(),
+                1_000_000_000_000_000_000,
+                1_000_000_000_000_000_000,
+                5_000_000_000_000_000,
+            )
         } else {
             let i = c.base_identity.as_ref().ok_or("SWAP_LAB_BASE_CONFIG")?;
             (
@@ -1045,7 +1147,7 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
         let deadlines = local_deadlines(c.pair == "btc", ext, end)?;
         let cutoff = deadlines.latest_new_exposure;
         let mut a = Agreement {
-            schema: 1,
+            schema: if c.pair == "eth" { 2 } else { 1 },
             protocol: 1,
             cec_genesis: l.genesis_hash(),
             cec_network: l.context().network,
@@ -1062,6 +1164,7 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
                 external_funding_max: claim_cap,
                 external_claim_max: claim_cap,
                 external_refund_max: claim_cap,
+                external_withdrawal_max: if c.pair == "eth" { claim_cap } else { 0 },
                 cec_payer: Role::CecContributor,
                 external_payer: Role::ExternalContributor,
             },
@@ -1084,6 +1187,13 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
             quote_expiry: cutoff,
             confirmation_policy: if c.pair == "btc" {
                 cec_swap_btc::pair::ConfirmationPolicy::local(c.confirmations).digest()
+            } else if c.pair == "eth" {
+                cec_swap_eth::FinalityPolicy {
+                    maximum_head_age: 60,
+                    maximum_ancestry: 8192,
+                    synthetic_local: true,
+                }
+                .digest(31337)
             } else {
                 cec_swap_base::FinalityPolicy {
                     maximum_head_age: 60,
@@ -1117,6 +1227,21 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
         let (w, _, _) = c.wallet()?;
         let ledger = w.synchronized_ledger()?;
         let a = &invitation.quote.terms;
+        if c.pair == "eth" {
+            let identity = c.eth_identity.as_ref().ok_or("SWAP_LAB_ETH_CONFIG")?;
+            identity.validate()?;
+            check(
+                a.external
+                    == ExternalNetwork::EthereumEth {
+                        chain_id: identity.chain,
+                        genesis: identity.genesis,
+                        contract: identity.escrow,
+                        bytecode: identity.escrow_code_hash,
+                        template: cec_swap_eth::domain(),
+                    },
+                "SWAP_LAB_NEGOTIATED_ETH_IDENTITY",
+            )?;
+        }
         check(
             (
                 a.cec_network,
@@ -1135,7 +1260,7 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
         let own_external = if c.pair == "btc" {
             ScriptBuf::new_p2wpkh(&pubkey(&s)?.wpubkey_hash()?).into_bytes()
         } else {
-            c.base_address.ok_or("SWAP_LAB_BASE_CONFIG")?.to_vec()
+            c.evm_address()?.to_vec()
         };
         check(
             match c.role {
@@ -1367,6 +1492,58 @@ fn pair_with_native<C: NativeCecLeg>(
             adapter.track_funding(tx, &q.terms)?;
         }
         operate(c, s, adapter, op, branches)
+    } else if c.pair == "eth" {
+        let identity = c.eth_identity.clone().ok_or("SWAP_LAB_ETH_CONFIG")?;
+        let terms = cec_swap_eth::Terms {
+            funder: q.terms.external_refund_destination.as_slice().try_into()?,
+            recipient: q.terms.external_claim_destination.as_slice().try_into()?,
+            refund_recipient: q.terms.external_refund_destination.as_slice().try_into()?,
+            amount: q.terms.external_gross,
+            hashlock: q.terms.hashlock,
+            refund_at: q.terms.external_expiry,
+            nonce: q.terms.nonce,
+            offer: q.verify()?,
+        };
+        let rpc = cec_swap_base::local_rpc::LocalRpc::new(c.evm_endpoint()?)?;
+        // The ETH adapter accounts for signed future resolution/withdrawal gas
+        // itself. No second copy of those obligations is added here.
+        let reserve = 0;
+        let mut adapter = if directory.exists() {
+            cec_swap_eth::pair::PairAdapter::open(
+                native,
+                rpc,
+                identity,
+                terms,
+                c.signer(),
+                c.evm_address()?,
+                reserve,
+                &directory,
+                &keys,
+            )?
+        } else {
+            cec_swap_eth::pair::PairAdapter::create(
+                native,
+                rpc,
+                identity,
+                terms,
+                c.signer(),
+                c.evm_address()?,
+                reserve,
+                &directory,
+                &keys,
+                q.verify()?,
+            )?
+        };
+        adapter.set_signer_key(s.eth_signing.clone().ok_or("SWAP_LAB_ETH_SIGNER")?)?;
+        if op.action == "track-funding" {
+            let transaction = op.transaction.as_ref().ok_or("SWAP_LAB_TRANSACTION")?;
+            adapter.track_funding(
+                hex::decode(transaction.strip_prefix("0x").unwrap_or(transaction))?
+                    .try_into()
+                    .map_err(|_| "SWAP_LAB_TRANSACTION")?,
+            )?;
+        }
+        operate(c, s, adapter, op, branches)
     } else {
         let identity = c.base_identity.clone().ok_or("SWAP_LAB_BASE_CONFIG")?;
         let terms = cec_swap_base::Terms {
@@ -1415,7 +1592,7 @@ fn main() {
     if argsvec.as_slice() == ["--help"] || argsvec.as_slice() == ["--capabilities"] {
         println!(
             "{}",
-            json!({"schema":"cec-swap-lab-actor-v1","usage":"cec-swap-lab OWNER_ONLY_CONFIG_JSON < OWNER_ONLY_OPERATION_JSON","commands":["init","offer","sign","import","inspect-quote","list","status","prepare","accept","observe","resume","fund-cec","fund-external","claim","refund","track-funding","accounting","external-accounting","signer-capabilities","respend-check","audit-final-history","cancel-unfunded","export-recovery","import-recovery","export-bundle","import-bundle","actor-status","actor-send","actor-stop"],"pairs":["btc","base"],"production_enabled":false,"local_fault_tests":cfg!(feature="local-fault-tests"),"fault_exit":98,"faults":["before-prepare","after-prepare","before-submit","after-submit"]})
+            json!({"schema":"cec-swap-lab-actor-v1","usage":"cec-swap-lab OWNER_ONLY_CONFIG_JSON < OWNER_ONLY_OPERATION_JSON","commands":["init","offer","sign","import","inspect-quote","list","status","prepare","accept","observe","watch","resume","fund-cec","fund-external","claim","refund","withdraw","withdraw-to","track-funding","accounting","external-accounting","signer-capabilities","respend-check","audit-final-history","cancel-unfunded","export-recovery","import-recovery","export-bundle","import-bundle","actor-status","actor-send","actor-stop"],"pairs":["btc","base","eth"],"production_enabled":false,"local_fault_tests":cfg!(feature="local-fault-tests"),"fault_exit":98,"faults":["before-prepare","after-prepare","before-submit","after-submit"]})
         );
         return;
     }
@@ -1490,6 +1667,9 @@ mod tests {
             base_endpoint: None,
             base_identity: None,
             base_address: None,
+            eth_endpoint: None,
+            eth_identity: None,
+            eth_address: None,
             confirmations: 1,
             engine_directory: None,
             engine_keyring: None,
@@ -1498,6 +1678,7 @@ mod tests {
         let state = ActorState {
             signing: Secret::from_bytes([1; 32]),
             bitcoin: Secret::from_bytes([3; 32]),
+            eth_signing: None,
             secret: Some(Secret::from_bytes([7; 32])),
             salt: Some(Secret::from_bytes([8; 32])),
             quote: Some(quote.clone()),
@@ -1600,6 +1781,7 @@ mod tests {
                 external_funding_max: 1000,
                 external_claim_max: 1000,
                 external_refund_max: 1000,
+                external_withdrawal_max: 0,
                 cec_payer: Role::CecContributor,
                 external_payer: Role::ExternalContributor,
             },

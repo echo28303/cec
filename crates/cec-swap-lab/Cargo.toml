@@ -18,6 +18,7 @@ cec-api = { path = "../cec-api" }
 cec-swap-core = { path = "../cec-swap-core" }
 cec-swap-btc = { path = "../cec-swap-btc" }
 cec-swap-base = { path = "../cec-swap-base", features = ["engine-boundary"] }
+cec-swap-eth = { path = "../cec-swap-eth" }
 bitcoin = { version = "=0.32.7", features = ["serde"] }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 rand_core = { version = "=0.6.4", features = ["getrandom"] }

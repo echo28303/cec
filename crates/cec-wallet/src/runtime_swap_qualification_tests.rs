@@ -12,8 +12,8 @@ use cec_core::{
 };
 use cec_crypto::swap::SwapBranch;
 use cec_swap_core::{
-    terms::{Agreement, DeadlinePolicy, ExternalNetwork, FeePolicy, Role, SignedAgreement},
     Secret,
+    terms::{Agreement, DeadlinePolicy, ExternalNetwork, FeePolicy, Role, SignedAgreement},
 };
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -158,6 +158,7 @@ fn agreement_for_claim_with_amount(
             external_funding_max: 10,
             external_claim_max: 10,
             external_refund_max: 10,
+            external_withdrawal_max: 0,
             cec_payer: Role::CecContributor,
             external_payer: Role::ExternalContributor,
         },
