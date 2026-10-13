@@ -9,16 +9,31 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 cec-crypto = { path = "../../crates/cec-crypto", features = ["pndr-private-candidate"] }
-# S05-qualified transitive version, required for private owned buffer cleanup.
-# Intentionally fail resolution rather than silently change either selected closure.
+# AMEND-004 combined experimental graph; qualified separately from both inputs.
 zeroize = "=1.9.1"
+cfg-if = { version = "=1.0.5", default-features = false }
+ctutils = { version = "=0.4.3", default-features = false }
+libc = { version = "=0.2.190", default-features = false }
+unicode-ident = { version = "=1.0.27", default-features = false }
 hpke = { version = "=0.14.1", default-features = false, features = ["alloc", "getrandom", "x25519", "mlkem", "hkdfsha2", "chacha"] }
 x-wing = { version = "=0.1.1", default-features = false, features = ["zeroize", "hazmat"] }
 rand_core = { version = "=0.10.1", default-features = false }
-getrandom = { version = "=0.4.2", default-features = false, features = ["sys_rng"] }
+getrandom = { version = "=0.4.3", default-features = false, features = ["sys_rng"] }
 # Feature unification enables available secret-zeroization paths without replacing HPKE.
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
 poly1305 = { version = "=0.9.1", default-features = false, features = ["zeroize"] }
 cipher = { version = "=0.5.2", default-features = false, features = ["zeroize"] }
 sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
 hmac = { version = "=0.13.0", default-features = false, features = ["zeroize"] }
+
+# Test-only sibling source, compiled against this workspace's combined lock.
+[[bin]]
+name = "pndr-s06b-hpke"
+path = "../../../cec-support/programs/CEC-PNDR/conformance/s05/rust/src/main.rs"
+test = false
+bench = false
+
+[[test]]
+name = "dependency_boundary"
+path = "tests/dependency_boundary.rs"
+harness = false
