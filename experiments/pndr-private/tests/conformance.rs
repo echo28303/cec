@@ -8,7 +8,7 @@ use std::{
     },
     time::Instant,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 type R<T> = Result<T, &'static str>;
 const CASES: [&str; 32] = [
@@ -45,7 +45,6 @@ const CASES: [&str; 32] = [
     "T08.package_128",
     "T08.envelope_128",
 ];
-static FIXTURE: OnceLock<R<Fixture>> = OnceLock::new();
 static PACKAGE_INPUTS: AtomicU64 = AtomicU64::new(0);
 static ENVELOPE_INPUTS: AtomicU64 = AtomicU64::new(0);
 fn need(b: bool, code: &'static str) -> R<()> {
@@ -76,9 +75,8 @@ struct Fixture {
     contexts: [p::Context; 2],
     frames: [Vec<u8>; 2],
 }
-fn fixture() -> R<&'static Fixture> {
-    FIXTURE
-        .get_or_init(|| std::panic::catch_unwind(build_fixture).unwrap_or(Err("FIXTURE_PANIC")))
+fn fixture(cell: &OnceLock<R<Fixture>>) -> R<&Fixture> {
+    cell.get_or_init(|| std::panic::catch_unwind(build_fixture).unwrap_or(Err("FIXTURE_PANIC")))
         .as_ref()
         .map_err(|e| *e)
 }
@@ -136,10 +134,14 @@ fn build_fixture() -> R<Fixture> {
         slot: packages[i].slot,
         generation: 1,
     });
-    let controls: [([u8; 32], [u8; 32]); 2] =
-        std::array::from_fn(|i| construction.outputs()[i].control_identity(&owners[i]));
-    let control_cmx = [controls[0].0, controls[1].0];
-    let control_nf = Zeroizing::new([controls[0].1, controls[1].1]);
+    let mut control_cmx = [[0; 32]; 2];
+    let mut control_nf = Zeroizing::new([[0; 32]; 2]);
+    for i in 0..2 {
+        let (cmx, mut nullifier) = construction.outputs()[i].control_identity(&owners[i]);
+        control_cmx[i] = cmx;
+        control_nf[i] = nullifier;
+        nullifier.zeroize();
+    }
     let mut ordered = [packages[0].clone(), packages[1].clone()];
     ordered.sort_by_key(|p| p.slot);
     let pair = ok(p::encode_set(&ordered), "PAIR_ENCODE")?;
@@ -292,8 +294,8 @@ fn valid_reference(f: &Fixture) -> R<(Zeroizing<Vec<u8>>, Vec<u8>)> {
 fn third_party(public_key: &[u8], plaintext: &[u8], context: &p::Context) -> p::Result<Vec<u8>> {
     p::seal(public_key, plaintext, context)
 }
-fn run_case(id: &str) -> R<()> {
-    let f = fixture()?;
+fn run_case(cell: &OnceLock<R<Fixture>>, id: &str) -> R<()> {
+    let f = fixture(cell)?;
     match id {
         "T01.recipient_roundtrip" => {
             valid(f, 0)?;
@@ -951,6 +953,9 @@ fn main() {
     // Do not expose panic payloads, notes, keys or upstream Error Debug output.
     std::panic::set_hook(Box::new(|_| {}));
     let start = Instant::now();
+    // A local cell caches success, failure and panic for every case, then drops
+    // owned private buffers before returning or calling process::exit.
+    let fixture_cell = OnceLock::new();
     let mut failed = false;
     let mut passed = 0;
     for id in CASES {
@@ -959,7 +964,9 @@ fn main() {
             continue;
         }
         println!("START {id}");
-        let result = std::panic::catch_unwind(|| run_case(id)).unwrap_or(Err("CASE_PANIC"));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case(&fixture_cell, id)))
+                .unwrap_or(Err("CASE_PANIC"));
         match result {
             Ok(()) => {
                 passed += 1;
@@ -971,6 +978,8 @@ fn main() {
             }
         }
     }
+    drop(fixture_cell);
+    println!("OBS OWNED_FIXTURE_DROP PASS");
     print_metrics();
     println!(
         "TOTAL pass={} fail={} not_run={} elapsed_ns={}",
