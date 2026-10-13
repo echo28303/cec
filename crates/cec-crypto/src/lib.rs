@@ -1026,3 +1026,6 @@ pub use tree::{CommitmentTree, TreeWorkSnapshot};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod pndr_split_tests;
