@@ -1,5 +1,7 @@
 //! Fixed Ironwood V3 adapter for CEC. No alternate verifier or mock mode.
 //! Wallet secrets are native objects and deliberately excluded from Debug and Serde.
+#[cfg(feature = "pndr-private-candidate")]
+pub mod pndr_private;
 mod anchor_hint;
 mod timings;
 pub mod swap;

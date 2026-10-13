@@ -37,3 +37,8 @@ bench = false
 name = "dependency_boundary"
 path = "tests/dependency_boundary.rs"
 harness = false
+
+[[test]]
+name = "conformance"
+path = "tests/conformance.rs"
+harness = false
